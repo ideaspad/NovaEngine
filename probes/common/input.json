@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "runs": [
+    {"name": "idle", "end": 2, "clicks": []},
+    {"name": "single", "end": 12, "clicks": [10]},
+    {"name": "restart", "end": 13, "clicks": [10, 13]},
+    {"name": "adjacent", "end": 14, "clicks": [10, 13, 14]},
+    {"name": "gap", "end": 15, "clicks": [10, 14, 15]},
+    {"name": "same_tick", "end": 14, "clicks": [10, 10]}
+  ]
+}

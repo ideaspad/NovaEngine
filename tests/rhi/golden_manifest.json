@@ -1,0 +1,65 @@
+{
+  "manifestVersion": 1,
+  "batchId": "m2-rhi-conformance-20261215-v1",
+  "registeredAt": "2026-12-15",
+  "format": "RGBA8Unorm",
+  "width": 64,
+  "height": 64,
+  "comparisonMetric": "maxChannelDiff bounds the absolute per-channel difference of every RGBA sample of every pixel; maxDiffPixels bounds the number of pixels whose channels differ at all from the reference. Widening either value requires a new batchId registered in verify.py.",
+  "scenes": [
+    {
+      "id": "scene_a",
+      "name": "four-corner colored quad (TL=Red, TR=Green, BL=Blue, BR=Yellow) + two-pass offscreen resampling",
+      "width": 64,
+      "height": 64,
+      "maxChannelDiff": 2,
+      "maxDiffPixels": 32,
+      "referenceSha256": "f5c29d3e9733016341cc2bdd352e81f1947ed18035e04dd516ced3431bde2d1e",
+      "samples": {
+        "TL": [255, 0, 0, 255],
+        "TR": [0, 255, 0, 255],
+        "BL": [0, 0, 255, 255],
+        "BR": [255, 255, 0, 255]
+      }
+    },
+    {
+      "id": "scene_b",
+      "name": "depth occlusion: near green quad in front of far red quad with depth test",
+      "width": 64,
+      "height": 64,
+      "maxChannelDiff": 2,
+      "maxDiffPixels": 32,
+      "referenceSha256": "9194843f7c8c09aa420b8e69410afc73098f61b4601b445d30af37a77043e385",
+      "samples": {
+        "corner": [255, 0, 0, 255],
+        "near_center": [0, 255, 0, 255],
+        "near_left_edge": [0, 255, 0, 255],
+        "near_right_edge": [0, 255, 0, 255],
+        "outside_center": [255, 0, 0, 255]
+      }
+    },
+    {
+      "id": "scene_c",
+      "name": "transparent alpha blend + scissor clipping region",
+      "width": 64,
+      "height": 64,
+      "maxChannelDiff": 3,
+      "maxDiffPixels": 512,
+      "referenceSha256": "e968b658f3392b928f063c74da0cc8358f95a535c1ab1ac11bbbeb83150189b9",
+      "samples": {
+        "background": [40, 80, 120, 255],
+        "blended_inside_scissor": [122, 66, 111, 128],
+        "inside_scissor_origin": [122, 66, 111, 128],
+        "outside_scissor_origin": [40, 80, 120, 255]
+      }
+    }
+  ],
+  "recovery": {
+    "scene": "scene_a",
+    "width": 64,
+    "height": 64,
+    "maxChannelDiff": 2,
+    "maxDiffPixels": 32,
+    "referenceSha256": "f5c29d3e9733016341cc2bdd352e81f1947ed18035e04dd516ced3431bde2d1e"
+  }
+}

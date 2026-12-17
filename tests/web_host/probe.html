@@ -1,0 +1,260 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<iframe src="index.html" title="Unmodified Web export" width="440" height="660"></iframe>
+<img hidden src="/wait" alt="">
+<pre></pre>
+<script>
+'use strict';
+const frame = document.querySelector('iframe');
+const next = () => new Promise(resolve => setTimeout(resolve, 30));
+function expect(condition, message) {
+  if (!condition) throw Error(message);
+}
+
+async function check() {
+  const game = frame.contentWindow;
+  while (!game.__novaRuntime2DReady) await next();
+  const ready = await game.__novaRuntime2DReady;
+  if (location.search === '?metadata') {
+    const reason = game.document.getElementById('nova-status').dataset.reason;
+    expect(!ready.ok && ready.reason === 'runtime_unavailable' && reason === ready.reason,
+      'expected metadata-only refusal, got ' + JSON.stringify(ready));
+    return {reason};
+  }
+  expect(ready.ok, JSON.stringify(ready));
+  const api = game.__novaRuntime2D;
+  api.stopLoop();
+  const doc = game.document;
+  const canvas = doc.getElementById('nova-canvas');
+  const gl = canvas.getContext('webgl2');
+  expect(!canvas.hidden && gl instanceof game.WebGL2RenderingContext, 'missing WebGL2 canvas');
+  document.body.dataset.backend = 'WebGL2';
+
+  // C22-03: Retired hardcoded clickButton API must not exist on generic host.
+  expect(typeof api.clickButton === 'undefined', 'retired clickButton API still exposed');
+  expect(typeof api.feedPointerCancel === 'function', 'missing feedPointerCancel');
+  expect(typeof api.setSuspendReason === 'function', 'missing setSuspendReason');
+  expect(typeof api.updateSurface === 'function', 'missing updateSurface');
+
+  // The builder's MINIMAL_DAS probe counts both key and HUD actions.
+  function point(snapshot, actions) {
+    expect(snapshot.levelProgress === actions * 5 && snapshot.score === actions * 15,
+      `expected actions=${actions}, got ${JSON.stringify(snapshot)}`);
+    expect(snapshot.webgl2.isWebGL2 && !snapshot.deviceLost && !snapshot.hasFatalError &&
+      snapshot.webgl2.glError === 0 && snapshot.uiDrawCommands > 0, 'invalid WebGL2 frame');
+  }
+  function keyboard(type, key, repeat = false) {
+    const code = 'Key' + key.toUpperCase();
+    game.dispatchEvent(new game.KeyboardEvent(type, {key, code, repeat, bubbles:true, cancelable:true}));
+  }
+  function toClient(x, y) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      clientX: rect.left + x * rect.width / canvas.width,
+      clientY: rect.top + y * rect.height / canvas.height,
+    };
+  }
+  function dispatchPointer(type, x, y, opts = {}) {
+    const pt = toClient(x, y);
+    canvas.dispatchEvent(new game.PointerEvent(type, {
+      clientX: pt.clientX,
+      clientY: pt.clientY,
+      pointerId: opts.pointerId ?? 1,
+      button: opts.button ?? 0,
+      pointerType: opts.pointerType ?? 'mouse',
+      bubbles: true,
+      cancelable: true,
+    }));
+  }
+  function boxCenter(name) {
+    const box = api.snapshot().hudLayout[name];
+    expect(box && box.width > 0 && box.height > 0, 'missing HUD box ' + name);
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  }
+  function tapHudBox(name, pointerId = 1) {
+    const c = boxCenter(name);
+    dispatchPointer('pointerdown', c.x, c.y, { pointerId });
+    dispatchPointer('pointerup', c.x, c.y, { pointerId });
+  }
+  function windowEvent(type) {
+    game.dispatchEvent(type.startsWith('page')
+      ? new game.PageTransitionEvent(type, {persisted:true}) : new game.FocusEvent(type));
+  }
+  function visibility(hidden) {
+    Object.defineProperty(doc, 'hidden', {configurable:true, value:hidden});
+    doc.dispatchEvent(new game.Event('visibilitychange'));
+  }
+  const nextFrame = () => new Promise(resolve => game.requestAnimationFrame(resolve));
+  async function stepOnce() {
+    await nextFrame();
+    return api.step();
+  }
+  async function pixels() {
+    await nextFrame();
+    api.render();
+    const data = new Uint8Array(canvas.width * canvas.height * 4);
+    gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    expect(gl.getError() === gl.NO_ERROR && data.some((v,i) => i%4 !== 3 && v > 0), 'empty canvas');
+    return data;
+  }
+
+  // 1. C23-01 / C22-03: buildId & 64-bit sessionId end-to-end propagation into Runtime2DApp.
+  const initial = await stepOnce();
+  point(initial, 0);
+  expect(initial.buildId === api.config.buildId && initial.buildId === api.manifest.buildId,
+    `buildId mismatch: snap=${initial.buildId} cfg=${api.config.buildId}`);
+  expect(initial.sessionId === api.sessionId && BigInt(initial.sessionId) > 0n,
+    `sessionId mismatch: snap=${initial.sessionId} api=${api.sessionId}`);
+
+  // 2. Manual pause independent of host focus/blur.
+  keyboard('keydown', 'p');
+  keyboard('keydown', 'p', true);
+  keyboard('keyup', 'p');
+  windowEvent('blur');
+  windowEvent('focus');
+  tapHudBox('actionBtn');
+  keyboard('keydown', 'j');
+  const paused = await stepOnce();
+  expect(paused.paused && paused.manualPaused && paused.simTick === initial.simTick, 'manual pause lost');
+  api.setPaused(false);
+  keyboard('keydown', 'j', true);
+  keyboard('keyup', 'j');
+  point(await stepOnce(), 0);
+
+  // 3. C05-01 PAL SuspendReason merging (blur + visibilitychange + pagehide/pageshow).
+  const beforeBackground = await pixels();
+  const beforeSuspend = api.snapshot();
+  const susp0 = beforeSuspend.hostSuspendTransitions;
+  const res0 = beforeSuspend.hostResumeTransitions;
+  windowEvent('blur');
+  visibility(true);
+  windowEvent('pagehide');
+  const overlapped = api.snapshot();
+  expect(!overlapped.focused && overlapped.hostBlocked, 'expected hostBlocked under overlapped reasons');
+  expect(overlapped.hostSuspendTransitions === susp0 + 1,
+    `expected 1 merged suspend transition, got ${overlapped.hostSuspendTransitions} vs ${susp0}`);
+  windowEvent('focus');
+  windowEvent('pageshow');
+  expect(!api.snapshot().focused && api.snapshot().hostBlocked, 'focus regained while hidden');
+  expect(api.snapshot().hostResumeTransitions === res0, 'premature resume while hidden');
+  keyboard('keydown', 'p');
+  keyboard('keyup', 'p');
+  keyboard('keydown', 'j');
+  keyboard('keyup', 'j');
+  tapHudBox('actionBtn');
+  const frozenTick = api.snapshot().simTick;
+  api.startLoop();
+  for (let i = 0; i < 4; i++) await nextFrame();
+  api.stopLoop();
+  expect(api.snapshot().simTick === frozenTick, 'simulation advanced in background');
+  visibility(false);
+  visibility(false);
+  const resumed = api.snapshot();
+  expect(resumed.focused && !resumed.hostBlocked && !resumed.paused, 'failed to resume');
+  expect(resumed.hostResumeTransitions === res0 + 1,
+    `expected 1 merged resume transition, got ${resumed.hostResumeTransitions} vs ${res0}`);
+
+  windowEvent('pagehide');
+  visibility(true);
+  windowEvent('blur');
+  visibility(false);
+  expect(!api.snapshot().focused && api.snapshot().hostBlocked, 'visibility resumed while blurred');
+  windowEvent('focus');
+  expect(!api.snapshot().focused && api.snapshot().hostBlocked, 'focus resumed a suspended page');
+  windowEvent('pageshow');
+  delete doc.hidden;
+  expect(api.snapshot().focused && !api.snapshot().hostBlocked, 'failed to restore focus');
+  const afterResume = await pixels();
+  expect(beforeBackground.every((v, i) => v === afterResume[i]), 'unexpected background mutation');
+  point(await stepOnce(), 0);
+
+  // 4. Lossless 64-bit timestamp (> 2^32, hostUsHi >= 2) through pointer and key paths.
+  const beforeAction = await pixels();
+  const bigMoveUs = (2n << 32n) | 0x12345678n;
+  expect(api.feedPointerMove(120, 120, 1, bigMoveUs), '64-bit pointer move rejected');
+  expect(api.snapshot().lastInputHostUs === bigMoveUs.toString(10),
+    `64-bit pointer timestamp mismatch: ${api.snapshot().lastInputHostUs}`);
+  const bigKeyUs = (3n << 32n) | 0x9ABCDEF0n;
+  expect(api.feedKey(74, true, false, bigKeyUs), '64-bit keydown rejected');
+  expect(api.snapshot().lastInputHostUs === bigKeyUs.toString(10),
+    `64-bit keydown timestamp mismatch: ${api.snapshot().lastInputHostUs}`);
+  point(await stepOnce(), 1);
+  expect(api.feedKey(74, false, false, bigKeyUs + 1000n), '64-bit keyup rejected');
+  expect(api.snapshot().lastInputHostUs === (bigKeyUs + 1000n).toString(10),
+    `64-bit keyup timestamp mismatch: ${api.snapshot().lastInputHostUs}`);
+  await stepOnce();
+  const changed = await pixels();
+  expect(beforeAction.some((v, i) => v !== changed[i]), 'HUD did not change');
+
+  // 5. Generic pointer routing: drag-out cancellation, pointercancel, modal isolation, then clean tap.
+  const act = boxCenter('actionBtn');
+  // 5a. Drag out of button and back in -> permanently cancels click.
+  dispatchPointer('pointerdown', act.x, act.y, { pointerId: 11 });
+  dispatchPointer('pointermove', 16, 340, { pointerId: 11 });
+  dispatchPointer('pointermove', act.x, act.y, { pointerId: 11 });
+  dispatchPointer('pointerup', act.x, act.y, { pointerId: 11 });
+  point(await stepOnce(), 1);
+
+  // 5b. Browser pointercancel cancels in-flight press; stale pointerup does not trigger; next tap triggers once.
+  dispatchPointer('pointerdown', act.x, act.y, { pointerId: 12 });
+  dispatchPointer('pointercancel', act.x, act.y, { pointerId: 12 });
+  dispatchPointer('pointerup', act.x, act.y, { pointerId: 12 });
+  point(await stepOnce(), 1);
+  tapHudBox('actionBtn', 13);
+  point(await stepOnce(), 2);
+  point(await stepOnce(), 2);
+
+  // 5c. Modal UI window blocks underlying HUD button coordinates until popped.
+  const modalRes = api.pushUiWindow(
+    'confirm_modal',
+    '<rml><head><title>Confirm</title></head><body><div id="dlg">Confirm</div></body></rml>',
+    'modal',
+    '#dlg { display: block; width: 200px; height: 80px; }'
+  );
+  expect(modalRes.ok && modalRes.snapshot.uiModalActive && modalRes.snapshot.uiWindowStackDepth === 1,
+    'failed to push modal UI window: ' + JSON.stringify(modalRes));
+  tapHudBox('actionBtn', 14);
+  point(await stepOnce(), 2);
+  const popRes = api.popUiWindow();
+  expect(popRes.ok && !popRes.snapshot.uiModalActive && popRes.snapshot.uiWindowStackDepth === 0,
+    'failed to pop modal UI window: ' + JSON.stringify(popRes));
+
+  // 6. C11 viewport rotation + safe-area update cancels in-flight press; recovery tap executes once.
+  const surf0 = api.snapshot().surfaceVersion;
+  dispatchPointer('pointerdown', act.x, act.y, { pointerId: 15 });
+  await nextFrame();
+  const rotated = api.updateSurface(480, 800, 2.0, { top: 24, bottom: 16, left: 0, right: 0 });
+  expect(rotated.width === 480 && rotated.height === 800 && rotated.surfaceVersion > surf0,
+    'rotation updateSurface failed: ' + JSON.stringify(rotated));
+  expect(Math.abs(rotated.rawDpr - 2.0) < 0.01 && Math.abs(rotated.effectiveDpr - 2.0) < 0.01,
+    'unexpected DPR after updateSurface');
+  dispatchPointer('pointerup', act.x, act.y, { pointerId: 15 });
+  point(await stepOnce(), 2);
+
+  await nextFrame();
+  const restored = api.updateSurface(640, 384, 1.0, { top: 0, bottom: 0, left: 0, right: 0 });
+  expect(restored.width === 640 && restored.height === 384 && restored.surfaceVersion > rotated.surfaceVersion,
+    'restore updateSurface failed: ' + JSON.stringify(restored));
+  tapHudBox('actionBtn', 16);
+  point(await stepOnce(), 3);
+  point(await stepOnce(), 3);
+
+  // 7. Generic pointer click on restart button resets score/progress cleanly.
+  tapHudBox('restartBtn', 17);
+  await stepOnce();
+  point(await stepOnce(), 0);
+
+  const shutdown = api.shutdown();
+  expect(shutdown.deviceClean && !shutdown.liveResources && !shutdown.pendingDeferred, 'resources leaked');
+  return {lifecycle:'ok', input:'ok', surface:'ok', identity:'ok', shutdown:'ok'};
+}
+
+check().then(result => {
+  document.body.dataset.result = 'pass';
+  fetch('/passed', {method:'POST', body:JSON.stringify(result)});
+}).catch(error => {
+  document.querySelector('pre').textContent = String(error);
+  fetch('/failed', {method:'POST', body:String(error) + '\n' + error.stack});
+});
+</script>

@@ -1,0 +1,106 @@
+# NovaEngine 变更记录
+
+## 2026-12-17 撤销鸿蒙支持（ADR-0027 Superseded）并删除 `ohos` 模板与代码，回归四平台正式交付目标（ADR-0024）
+
+依据项目负责人决定，撤销 [ADR-0027](docs/adr/0027-five-platform-delivery.md)（标记 `Superseded` 并永久保留编号），恢复 [ADR-0024](docs/adr/0024-four-platform-delivery.md) 为现行 `Accepted` 基线：**Windows、Android、iOS、Web（WASM + WebGL2）**四平台为正式游戏交付与开发验证目标，当前不纳入鸿蒙（HarmonyOS NEXT / `ohos`）支持。同步更新全仓 63 份活跃文档，并彻底删除 `templates/ohos/` 及 `tools/project_builder/`、`engine/packaging/`、`tests/export/`、`tests/harden_export/`、`tests/final-review/` 中的 `ohos` 活跃路径（保留枚举值与位掩码占位防 ABI 冲突并显式拒载）；保留并发渲染架构方案与历史 `evidence.md`，`product_release_gate` 维持 `BLOCKED`。
+
+## 2026-12-17 确立 Windows、Android、iOS、鸿蒙、Web 五平台正式交付与开发验证目标（ADR-0027）
+
+依据项目负责人明确指令，新增 [ADR-0027](docs/adr/0027-five-platform-delivery.md)（`Accepted`）取代 [ADR-0024](docs/adr/0024-four-platform-delivery.md)（`Superseded`）并延续取代 [ADR-0021](docs/adr/0021-drop-native-windows.md)：正式将**Windows、Android、iOS、鸿蒙（HarmonyOS NEXT / `ohos`）、Web（WASM + WebGL2）**统一确立为正式游戏交付与开发验证目标（保留 25 个核心领域、移出小游戏与自研动画、保持纯核心仓库定位与架构一致性原则）。同步完成全仓 63 份活跃文档（含 `ADR-0025/0026`、`RFC-0013/0014`、`RENDERING_ACCEPTANCE.md`、`specs/rendering-plan.md` 增补 `N05` 鸿蒙补齐项、`specs/rendering-work.md`、`docs/TASKS.md` 与 `docs/third-party.md`）整改；本次仅调整文档，保留历史 `evidence.md` 与 `product_release_gate = BLOCKED`。
+
+## 2026-12-17 渲染方案可执行性复核
+
+补充 [WP/G/N 人工派工台账](specs/rendering-work.md)、[Shader 包格式](docs/architecture/SHADER_PACKAGE.md)、原生目标档、全帧预检、批次和恢复边界。对齐同版切换、共享文件移交、容量反例和验收命令。仅修订文档，未实施渲染改造或新增设备验证结果。
+
+## 2026-12-17 二维渲染架构整改与分包
+
+[ADR-0025 架构一致性](docs/adr/0025-architecture-consistency.md) 已采纳。[渲染架构](docs/rfc/0013-rendering-architecture.md)、[原生后端](docs/rfc/0014-native-graphics.md)、[分包及 G01 六项契约](specs/rendering-plan.md)、[兼容表](docs/engineering/COMPATIBILITY.md)和[验收矩阵](docs/engineering/RENDERING_ACCEPTANCE.md)已同步定稿。更新项目原则、第三方边界、总纲、RHI、Renderer2D、Runtime2D、平台和导出规格。保留 RFC-0012 父包与 ADR-0024 四平台范围。仅交付文档，未变更运行时、依赖、构建或历史验收。
+
+## 2026-12-17 确立 Windows、Android、iOS、Web 四平台正式交付与开发验证目标（ADR-0024）
+
+依据项目负责人明确指令，新增 [ADR-0024](docs/adr/0024-four-platform-delivery.md)（`Accepted`）取代 [ADR-0021](docs/adr/0021-drop-native-windows.md)（`Superseded`）并修订 [ADR-0020](docs/adr/0020-core-scope.md) 的平台范围：确立 **Windows、Android、iOS、Web（WASM + WebGL2）** 均为正式游戏交付与开发验证目标（保留 25 个核心领域，继续移出小游戏与自研动画，保持纯核心仓库定位）。同步完成全仓活跃架构、产品、子系统、工程验收、规范与 CI 文档整改；本次仅调整文档，保留全部历史 `evidence.md` 实测档案，未更改源码或产品放行结论（`product_release_gate` 仍保持 `BLOCKED`），各原生平台重建与导出缺口单列于 ADR-0024。
+
+## 2026-12-17 明确本地工程验证范围和终审归档要求
+
+按 [ADR-0023](docs/adr/0023-drop-remote-ci-repro.md) 调整[任务索引](docs/TASKS.md)与[本地验证](ci/README.md)。[终审](tests/final-review/verify.py)支持 `--verify-archive <dir>` 独立回读，历史 M0/M1 样本逐项留痕。本批证据完整性、14 项性能门禁、本地发布中断恢复和产品独立审批继续执行。
+
+## 2026-12-16 确定核心实施基线
+
+在原模块文档中确定 25 个领域的结构、算法、所有权、失败边界与迁移顺序。按 [RFC-0008](docs/rfc/0008-production.md) 明确工程决定，在 [SPEC-009](specs/009-industrial/plan.md) 加入四个工作包、25 个分工范围和 30 个实施子项，原状态保留。仅交付文档。
+
+## 2026-12-16 ADR-0021 Wave 1–5 实施收口、核心缺陷修复与全仓门禁全绿
+
+- **ADR-0021 / RFC-0010 全面实施并验证（`Implemented & Verified`）**：完成 Wave 1–5 全部清理与收敛，彻底移出全部 Native Windows 运行与验证目标，确立“纯核心引擎仓库（[ADR-0022](docs/adr/0022-showcase-regression.md)）+ Web（WASM + WebGL2）唯一交付主线 + Android Native 唯一原生开发验证目标”定位：
+  - **W1（`#741` 独立复核 PASS）**：删除 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、`tests/ui/test_win32_glyph.cpp`、`engine/rendering/rhi/backends/vulkan/verify.{cpp,py}`、`engine/runtime_2d/tests/test_runtime_2d_vulkan.cpp` 与全部 Win32 Vulkan Surface / GDI 路径；无 `w64devkit` 下 `engine/runtime_2d/verify.py`（6/6）、`tests/ui/verify.py`（18/18）及 Android NDK `arm64-v8a` `libnova_rhi_vulkan.a`（`[21/21]` 0 告警）全绿。
+  - **W2（`#744` 独立复核 PASS）**：根 CMake、Presets、`cmake/check_foundation_links.py`、`ci/` 与 `tests/final-review/verify.py` 退役 Native Windows / MinGW（调用 `--native` / MinGW 均 fail-closed），收敛为纯 Emscripten WASM `30/30` CTest（`unit=19, purity=11`）、14 项核心 WASM 性能基线与 41 注册套件 + 47 批次外分类（`uncategorized=0`、`--gate-mode release` exit `2`）。
+  - **W3（`#749` 完成）与 W4（`#733` 独立复核 PASS）**：删除 `tests/asan_native/` 及 10 份核心测试 Native/Win32 Vulkan 入口，将磁盘全部 59 个核心测试目录与 `tools/{asset_baker,qa_cli}/` 收敛至纯 Emscripten WASM + Chrome WebGL2；`tests/sust01_container_san` 在无 MinGW 下通过 Emscripten WASM Release/ASan/UBSan/LSan 7 项 LIVE 负例探针与 `788/788` 零泄漏（`blockers=[]`）。
+- **核心引擎缺陷修复汇总（均经独立复核 PASS）**：汇总 `#704` Kernel 固定步 3 项时间边界修复、`#708` Web 宿主 `clearBufferfv`/REC-13 输入隔离/恢复首帧 VFX 3 项修复，以及 `#723` Vulkan `uploadedRows` 分块上传修复与 `CommandEncoder`/`Batcher2D` 稳态每帧堆分配 `8/654 -> 0/0` 归零修复。
+- **文档与看板收口**：更新 [ADR-0021](docs/adr/0021-drop-native-windows.md)、[RFC-0010](docs/rfc/0010-drop-native-windows.md)、[retired-0021](specs/retired-0021.md)、[ADR-0022](docs/adr/0022-showcase-regression.md)、[SUST-01](specs/009-industrial/work.md)（`Done`，IA–IE、IG 按现行范围计 `22/31`）、[25 领域交付总表](docs/engineering/PRODUCTION_READINESS.md)（`01 Foundation` 由 `阻塞` 转为 `待验`，保持 `L2 12 / L3 13`、0 个 L4/L5、`product_release_gate=BLOCKED`）、[TESTING.md](docs/engineering/TESTING.md)、[TECH_DEBT.md](docs/engineering/TECH_DEBT.md) 与 [HANDOFF.md](docs/HANDOFF.md)；全仓文档 0 断链，无 `w64devkit` 下仓外 [verify_clean_build.py](ci/verify_clean_build.py) 全项通过。
+
+## 2026-12-16 纯核心引擎方案与任务
+
+在[总体架构及模块规格](docs/architecture.md)中补充纯核心引擎的技术取舍，在[驱动边界](docs/architecture/GAME_BOUNDARY.md)和[恢复契约](docs/architecture/FAILURE_RECOVERY.md)中明确兼容与提交条件。[实施安排](specs/implementation.md)和[原任务表](specs/009-industrial/work.md)分别维护优先顺序与 25 个领域的交付要求。未增加任务、功能或发布承诺。
+
+## 2026-12-16 移除内置项目、示例与相关专项
+
+- Web 只装配项目提供的 Runtime2D 内容。Android 开发壳使用独立程序化星点探针。原开发包的真机成绩不适用于新探针。
+- 删除随附游戏、功能示例及关联的性能、图形与交付专项。同步清理 CI 与终审入口，保留其他引擎和工具测试。见[退役范围](docs/adr/0022-showcase-regression.md)。以下为各批次的历史记录。
+
+## 2026-12-16 ADR-0021 文档与迁移计划落地、WIRE-04 / T09 / BUD-01 r2 独立复核
+
+- **ADR-0021 彻底移出 Native Windows 运行与验证目标（仅文档与迁移清单，代码待下一批实施）**：新增 [ADR-0021](docs/adr/0021-drop-native-windows.md)（Accepted）、[RFC-0010](docs/rfc/0010-drop-native-windows.md) 与 [specs/retired-0021.md](specs/retired-0021.md)，并在仓外输出逐文件零冲突清理清单 `C:/AA/.temp/NovaEngine/adr0021_baseline/migration_map.json`；运行目标彻底收敛为唯一正式游戏交付主线 **Web（WASM + WebGL2）** + 唯一原生开发验证目标 **Android Native**（Redmi K20 Pro `4be26c9c`），Windows 宿主机仅作离线编译与工具机；同步更新 [platform.md](docs/platform.md)、[packaging.md](docs/packaging.md)（同时修复残留的旧参数 `release-2d-minigame-*` → `release-2d-web-*`）、[architecture.md](docs/architecture.md)、[EXTENSIONS.md](docs/architecture/EXTENSIONS.md)、[TESTING.md](docs/engineering/TESTING.md)、[PRODUCTION_READINESS.md](docs/engineering/PRODUCTION_READINESS.md) 与 [HANDOFF.md](docs/HANDOFF.md)。
+- **关键缺陷修复与独立复核同步**：登记 `WIRE-04` 为 `Done`（Web 首帧黑屏、设备丢失期输入隔离与恢复首帧 VFX 3 项修复独立复核 PASS，33 帧 `canvas==target` 0 差）；同步 `BUD-01` r2（40/40 桌面 Chrome 首帧可见与 0.49 MB Brotli PASS，诚实保留 3 次 `>= 1,500 ms` 尾样本与待测移动真机，维持 `Planned`）、`T09` Kernel 3 项时间边界缺陷修复独立复核 PASS（0 字节差 + `harden_kernel` 8,712 checks + 30/30 CTest）与 `SUST-01` 按 ADR-0021 移出 Win x64 ASan 转向 Emscripten WASM ASan/UBSan + Android NDK 复核；保持 **0 个 L4/L5** 与 `product_release_gate=BLOCKED`。
+
+## 2026-12-16 ADR-0020 Wave A/B 实施收口、Android 真机复核与专项回归矩阵
+
+- **ADR-0020 Wave A/B 实施收口**：彻底移除小游戏、Windows 玩家发行包与自研动画源码/模板/测试（[ADR-0020](docs/adr/0020-core-scope.md)、[RFC-0009](docs/rfc/0009-core-scope.md)）；更新 [CI 与 30/30 CTest 契约](ci/README.md)（Native x64 `30/30` + WASM `30/30`，`unit=19, purity=11`）并通过仓外干净重建；[终审聚合器](tests/final-review/verify.py) 收敛为 **53** 项注册套件（该批次历史数量），全仓 **`uncategorized == 0`**，`--gate-mode release` 保持 fail-closed（exit `2`）；清零全部 30 处 ADR-0020 文档断链（`scripts/check_docs.py` **0 断链**）。
+- **Android Native 物理真机与 2D 专项/示例独立复核**：[Android Native 开发壳](tests/android/evidence.md)在物理真机 Redmi K20 Pro（`4be26c9c`，Adreno 640）完成双 ABI APK、触控、前后台、旋转与零泄漏退出独立复核。
+- **诚实登记 7 项实测暴露的引擎待修缺陷**：在[当前交接](docs/HANDOFF.md)与[25 领域交付总表](docs/engineering/PRODUCTION_READINESS.md)登记 Web 宿主 `clearBufferfv` vs `clear` 黑屏（阻塞 `WIRE-04`/`BUD-01`）、设备丢失期点击未隔离、恢复首帧 VFX 丢失、T02 `1024×1024` Vulkan 图集环与 Win32 GDI 字体别名大小写、T09 Kernel 固定步 3 项边界缺陷及 BUD-03 B 组每帧 `+646` 次堆分配；保持 0 个 L4/L5 与 `product_release_gate=BLOCKED`。
+
+## 2026-12-16 Android Native 开发验证
+
+- [平台方案](docs/platform.md)补充 Android 真机原生开发验证及同机 Web 对照方法。原生测试壳、Vulkan 专项和正式 Web 包分别留证。仅调整文档，未扩大发行范围。
+
+## 2026-12-16 研发与质量验收统一交付
+
+- [25 领域交付总表](docs/engineering/PRODUCTION_READINESS.md)按领域关联实现任务、质量要求、复核证据和下一步。M0–M5 各里程碑直接纳入适用的 IA–IE、IG 要求。
+- 统一[任务登记](docs/engineering/WORK.md)、[证据](docs/templates/EVIDENCE.md)和[交接](docs/templates/HANDOFF.md)。保留原编号、历史数据及逐制品发布审批。未变更看板程序。
+
+## 2026-12-16 核心范围与交付方案调整
+
+- [ADR-0020](docs/adr/0020-core-scope.md) 明确 25 个核心领域和 Web 验收主线，移出小游戏、Windows 游戏包和自研动画。保留本机开发能力、通用时钟与 VFX。
+- [任务映射](specs/retired-0020.md)与[迁移计划](docs/rfc/0009-core-scope.md)记录后续源码、模板、依赖、样例和测试的处理。本次仅更新文档。现有工具、构建能力和实际制品未按新范围发布。
+
+## 2026-12-16 SPEC-009 工业化证据同步与终审 53 套件注册
+
+- **终审注册与双门禁**：[tests/final-review/verify.py](tests/final-review/verify.py) 新增注册 12 项 SPEC-009 独立复核套件（原批次），注册总数升至 **53** 套件，全仓 109 个验证脚本保持 **`uncategorized == 0`**，`--gate-mode release` 持续 fail-closed（exit `2`）。
+- **看板证据诚实同步（ADR-0019）**：
+  - [M4 执行表](specs/005-m4/work.md) 登记 `PROBE-08`、`PKG-05`、`EXPORT-09/10`、`BENCH-03/04` 为 `Done`（真机 `FINAL-01..03`、外部 `EXPORT-04/06/07`、`BLIND-03`、`REL-04` 保持原状）；[M5 执行表](specs/006-m5/work.md) 登记 `GAME-01/02`、`CHECK-01..04` 为 `Done`（`REG-01/02`、`AUD-01` 保持原状），M0–M5 研发交付更新至 **`377/400`**。
+  - [SPEC-009 执行表](specs/009-industrial/work.md) 登记 `FIX-01..06`、`WIRE-01/02/03/05/06/07`、`DATA-01..06`、`SUST-03/04` 为 `Done`（IA–IE、IG 按现行范围计 **`20/31`**）；如实记录 `BUD-02`（[双硬件峰值归因实测](tests/bud02_memory_attribution/evidence.md)已过，受 `TASK-009-02/WIRE-04` 前置约束暂保 `Planned`）、`SUST-01`（[容器 7 修与原生 x64 UBSan Trap LIVE 已过，原生 x64 ASan 缺库实质阻塞](tests/sust01_container_san/evidence.md)）、`BUD-01`（历史双包 `415 KB` 与 `431 KB` Web `nano-aot` Brotli 已复核，仍缺 20 次冷启与微信真机）及 `WIRE-04`/`BUD-03..04`/`SUST-02`/`PILOT-01..04` 剩余缺口。
+- **26 领域保守评估**：[生产就绪表](docs/engineering/PRODUCTION_READINESS.md) 保守更新为 **`L2 6 / L3 20`**（0 个 L4/L5），全 26 领域生产验收维持 **`待验 22 / 阻塞 4`**；同步更新[当前交接](docs/HANDOFF.md)，未批准任何产品放行（见[二维验收审计](reports/m5/audit.md)）。
+
+## 2026-12-16 工业化验收与工作分解
+
+- 新增 [Runtime2D 规格](docs/runtime-2d.md)、[生产就绪标准与 26 个领域](docs/engineering/PRODUCTION_READINESS.md)、跨模块契约、预算、兼容与生产验证规程。保留[首轮故障样本](docs/engineering/AUDIT_20261216.md)，[RFC-0008](docs/rfc/0008-production.md) 和三项 ADR 待评审。
+- [SPEC-009](specs/009-industrial/spec.md) 追加的质量任务按现行范围保留 IA–IE、IG 六个工作包和 31 个可追踪子项。[离线看板](docs/engineering/WORK.md) 分开显示原任务和新增任务，支持从成熟度、正式集成与生产验收清单定位主项。没有改变历史任务完成状态。
+
+## 未发布 · 2026-12-15
+
+- 正式确立 **26 个保留模块与工程领域**（纳入 **Testing & CI**）与 **9 个明确排除的系统**（音频、二维物理、Tilemap 地图、编辑器、二维导航、网络、游戏 AI、3D 相关系统、Save System 存档系统）及 **Diagnostics / AI Probe / Testing & CI / Packaging** 四方职责边界，落地至[范围与扩展边界](docs/architecture/EXTENSIONS.md)、[总体架构](docs/architecture.md)、[部署规程](docs/operations/DEPLOYMENT.md)与[当前交接](docs/HANDOFF.md)；在[验证指南与 Testing & CI 体系](docs/engineering/TESTING.md)补齐 15 项工业级能力规范、CI 三层执行策略、仓库真实套件映射与当前缺口台账。
+
+- 依据项目用户指令与 [RFC-0007](docs/rfc/0007-drop-save.md) / [ADR-0016](docs/adr/0016-drop-save.md) 移出玩家存档与持久化系统（`engine/save/`、`docs/save-system.md`、`TASK-005-06`、`SAVE-01..05`、`DUR-01..04`、`GAME-03` 及专属存档测试与模板桥接），保留历史编号空位且移出项不折算为完成；同步更新 CTest 清单（Native/WASM 各 32 项）、M4/M5 规格计划与[二维产品验收](reports/m5/audit.md)。
+
+- 根据两轮检查补充[正式导出计划](specs/005-m4/plan.md)与[验收对照](specs/006-m5/data-model.md)。新增 3 项构建和入口任务、4 项跨模块复验。修订软件帧、浏览器适配层与真实设备的证据范围，更新[技术债](docs/engineering/TECH_DEBT.md)。本次文档整理未新增运行通过结论。
+
+- [二维审计修复](reports/2d-repair.md)保护未来版存档和已确认的删除记录，修正分配器延迟回收峰值，扩大实体、脚本槽、动画及运行时资产容量。涉及对象布局调整，C++ 目标需要同步重编。
+- 启用按配置核对 CTest 清单与执行结果。导出命令区分模板、静态游戏及目标宿主证据，未实现的原生编译请求提前失败。微信真机和真实截帧分别进入交付验收。
+
+- 依据 [ADR-0015](docs/adr/0015-offline-2d.md) 将当前交付限定为离线二维。重建阶段目录、看板与回归清单，未来模块只保留[接入边界](docs/architecture/EXTENSIONS.md)。
+- 解决公共头组合冲突，增加实体桥、分波任务、分域计量、固定步阶段和诊断防重复消费。反射侧 C++ 类型与部分对象布局发生变化，依赖方须重新编译。
+- 扩展 v1 资产清单容量和读取索引，修复 WebGL2 索引缓冲及窗口尺寸变化，补充真实 Win32 字形配置；无整形后端的复杂文本明确拒绝。
+- 易失后端不再报告持久化。增加真实文件和浏览器存储验证，命令行导出支持运行当时的静态游戏 并校验输入，CTest 和二维终审重新划分验证范围。
+- 完成度口径与当前未通过项见[交接](docs/HANDOFF.md)及[二维产品验收](reports/m5/audit.md)。旧版成果随范围调整前快照留存，未作为新版本的复验成绩。
+
+## 2026-12-14
+
+建立跨端核心、基础库迁移与实验基线。长期有效的选型和编码规则保留在[决策登记册](docs/adr/README.md)。

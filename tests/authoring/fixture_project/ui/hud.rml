@@ -1,0 +1,1 @@
+<rml><body><span id="score">{{score}}</span><button id="hit">Hit</button></body></rml>

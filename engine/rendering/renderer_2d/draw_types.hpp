@@ -1,0 +1,708 @@
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "binding/pipeline.hpp"
+#include "device/handles.hpp"
+#include "device/rhi_types.hpp"
+#include "math/rect2.hpp"
+#include "math/transform2d.hpp"
+#include "math/vec2.hpp"
+#include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
+#include "sequence/span.hpp"
+
+namespace nova::render {
+
+inline constexpr uint32_t kMaxTextureSlotsPerBatch = 8u;
+inline constexpr uint32_t kDefaultMaxMeshVerticesPerBatch = 65535u;
+inline constexpr uint32_t kDefaultMaxMeshIndicesPerBatch = 65535u * 3u;
+inline constexpr uint32_t kDefaultUploadChunkBytes = 2u * 1024u * 1024u;
+inline constexpr int32_t kWorldCanvasDefaultOrder = 0;
+inline constexpr int32_t kScreenCanvasDefaultOrder = 100;
+inline constexpr int32_t kDebugOverlayDefaultOrder = 10000;
+
+enum class ShapeType2D : uint8_t {
+    Sprite = 0,
+    SDFRect = 1,
+    Glyph = 2,
+};
+
+enum class BlendMode2D : uint8_t {
+    Alpha = 0,
+    Opaque = 1,
+    Additive = 2,
+    PremultipliedAlpha = 3,
+    Multiply = 4,
+};
+
+enum class Draw2DKind : uint8_t {
+    InstancedQuad48B = 0,
+    IndexedMesh20B = 1,
+};
+
+enum class DrawGroupMode : uint8_t {
+    NormalPainterOrder = 0,
+    TransparentDepthBackToFront = 1,
+    ExplicitDepthOpaqueFrontToBack = 2,
+    LocalYSort = 3,
+};
+
+enum class MetricStatus : uint8_t {
+    Available = 0,
+    Unavailable = 1,
+};
+
+template <typename T>
+struct OptionalMetric {
+    T value{};
+    MetricStatus status = MetricStatus::Unavailable;
+
+    [[nodiscard]] constexpr bool IsAvailable() const noexcept { return status == MetricStatus::Available; }
+    [[nodiscard]] constexpr bool IsUnavailable() const noexcept { return status == MetricStatus::Unavailable; }
+
+    [[nodiscard]] static constexpr OptionalMetric Available(T v) noexcept {
+        return OptionalMetric{v, MetricStatus::Available};
+    }
+    [[nodiscard]] static constexpr OptionalMetric Unavailable() noexcept {
+        return OptionalMetric{T{}, MetricStatus::Unavailable};
+    }
+};
+
+// Channel A: 48-byte GPU instance layout (DRAW-02, docs/renderer-2d.md §2).
+// Shader contract:
+//   location 0: vec4  (x, y, sx, sy)         @ offset 0
+//   location 1: vec2  (rotation, zDepth)     @ offset 16
+//   location 2: u8x4  (colorRGBA UNORM8x4)   @ offset 24
+//   location 3: uint  (packedFlags integer!) @ offset 28
+//   location 4: vec4  (u0, v0, u1, v1)       @ offset 32
+struct alignas(16) Instance2D {
+    float x = 0.0f;
+    float y = 0.0f;
+    float sx = 1.0f;
+    float sy = 1.0f;
+    float rotation = 0.0f;
+    float zDepth = 0.0f;
+    uint32_t colorRGBA = 0xFFFFFFFFu;
+    uint32_t packedFlags = 0u;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 1.0f;
+    float v1 = 1.0f;
+};
+static_assert(sizeof(Instance2D) == 48);
+static_assert(alignof(Instance2D) == 16);
+static_assert(offsetof(Instance2D, x) == 0);
+static_assert(offsetof(Instance2D, y) == 4);
+static_assert(offsetof(Instance2D, sx) == 8);
+static_assert(offsetof(Instance2D, sy) == 12);
+static_assert(offsetof(Instance2D, rotation) == 16);
+static_assert(offsetof(Instance2D, zDepth) == 20);
+static_assert(offsetof(Instance2D, colorRGBA) == 24);
+static_assert(offsetof(Instance2D, packedFlags) == 28);
+static_assert(offsetof(Instance2D, u0) == 32);
+static_assert(offsetof(Instance2D, v0) == 36);
+static_assert(offsetof(Instance2D, u1) == 40);
+static_assert(offsetof(Instance2D, v1) == 44);
+
+// Channel B: 20-byte indexed 2D vertex (DRAW-03, docs/renderer-2d.md §2).
+// Shader contract:
+//   location 0: vec2  (x, y)                 @ offset 0
+//   location 1: u8x4  (colorRGBA UNORM8x4)   @ offset 8
+//   location 2: vec2  (u, v)                 @ offset 12
+struct Vertex2D {
+    float x = 0.0f;
+    float y = 0.0f;
+    uint32_t colorRGBA = 0xFFFFFFFFu;
+    float u = 0.0f;
+    float v = 0.0f;
+};
+static_assert(sizeof(Vertex2D) == 20);
+static_assert(offsetof(Vertex2D, x) == 0);
+static_assert(offsetof(Vertex2D, y) == 4);
+static_assert(offsetof(Vertex2D, colorRGBA) == 8);
+static_assert(offsetof(Vertex2D, u) == 12);
+static_assert(offsetof(Vertex2D, v) == 16);
+
+// Strict uint32 packedFlags helpers (no C++ bitfields).
+// Layout: [0..3: texSlot | 4..7: shapeType | 8..15: blendFlags | 16..31: cornerRadius8_8]
+[[nodiscard]] constexpr uint16_t EncodeCornerRadius8_8(float radius) noexcept {
+    if (!(radius > 0.0f)) {
+        return 0u;
+    }
+    const float scaled = radius * 256.0f + 0.5f;
+    if (scaled >= 65535.0f) {
+        return 65535u;
+    }
+    return static_cast<uint16_t>(scaled);
+}
+
+[[nodiscard]] constexpr uint32_t PackInstanceFlags(uint32_t texSlot, ShapeType2D shapeType, uint8_t blendFlags,
+                                                   uint16_t cornerRadius8_8 = 0u) noexcept {
+    return (texSlot & 0x0Fu) | ((static_cast<uint32_t>(shapeType) & 0x0Fu) << 4u) |
+           (static_cast<uint32_t>(blendFlags) << 8u) | (static_cast<uint32_t>(cornerRadius8_8) << 16u);
+}
+
+[[nodiscard]] constexpr uint32_t UnpackInstanceTexSlot(uint32_t packedFlags) noexcept { return packedFlags & 0x0Fu; }
+
+[[nodiscard]] constexpr ShapeType2D UnpackInstanceShapeType(uint32_t packedFlags) noexcept {
+    return static_cast<ShapeType2D>((packedFlags >> 4u) & 0x0Fu);
+}
+
+[[nodiscard]] constexpr uint8_t UnpackInstanceBlendFlags(uint32_t packedFlags) noexcept {
+    return static_cast<uint8_t>((packedFlags >> 8u) & 0xFFu);
+}
+
+[[nodiscard]] constexpr uint16_t UnpackInstanceCornerRadius8_8(uint32_t packedFlags) noexcept {
+    return static_cast<uint16_t>((packedFlags >> 16u) & 0xFFFFu);
+}
+
+// Overwrites only low 4 bits (texSlot) and preserves high 28 bits intact.
+[[nodiscard]] constexpr uint32_t WithInstanceTexSlot(uint32_t packedFlags, uint32_t texSlot) noexcept {
+    return (packedFlags & 0xFFFFFFF0u) | (texSlot & 0x0Fu);
+}
+
+// Memory-order RGBA8 packing: byte 0 = R, byte 1 = G, byte 2 = B, byte 3 = A.
+[[nodiscard]] constexpr uint32_t PackRGBA8(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) noexcept {
+    return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8u) | (static_cast<uint32_t>(b) << 16u) |
+           (static_cast<uint32_t>(a) << 24u);
+}
+
+[[nodiscard]] constexpr uint8_t UnpackColorR(uint32_t rgba) noexcept { return static_cast<uint8_t>(rgba & 0xFFu); }
+[[nodiscard]] constexpr uint8_t UnpackColorG(uint32_t rgba) noexcept {
+    return static_cast<uint8_t>((rgba >> 8u) & 0xFFu);
+}
+[[nodiscard]] constexpr uint8_t UnpackColorB(uint32_t rgba) noexcept {
+    return static_cast<uint8_t>((rgba >> 16u) & 0xFFu);
+}
+[[nodiscard]] constexpr uint8_t UnpackColorA(uint32_t rgba) noexcept {
+    return static_cast<uint8_t>((rgba >> 24u) & 0xFFu);
+}
+
+[[nodiscard]] inline uint32_t ApplyOpacityToRGBA8(uint32_t rgba, float opacity) noexcept {
+    float clamped = opacity;
+    if (!(clamped > 0.0f)) {
+        clamped = 0.0f;
+    } else if (clamped > 1.0f) {
+        clamped = 1.0f;
+    }
+    const float scaledAlpha = static_cast<float>(UnpackColorA(rgba)) * clamped + 0.5f;
+    uint32_t newAlpha = 0u;
+    if (scaledAlpha >= 255.0f) {
+        newAlpha = 255u;
+    } else if (scaledAlpha > 0.0f) {
+        newAlpha = static_cast<uint32_t>(scaledAlpha);
+    }
+    return (rgba & 0x00FFFFFFu) | (newAlpha << 24u);
+}
+
+// Explicit vertex layouts matching shader locations 0..4 (Instance2D) and 0..2 (Vertex2D).
+struct Instance2DVertexLayoutSpec {
+    FixedArray<rhi::VertexBufferLayout, 1> buffers{};
+    FixedArray<rhi::VertexAttribute, 5> attributes{};
+
+    [[nodiscard]] rhi::VertexLayoutDesc Desc() const noexcept {
+        return rhi::VertexLayoutDesc{buffers.AsSpan(), attributes.AsSpan()};
+    }
+};
+
+struct Vertex2DVertexLayoutSpec {
+    FixedArray<rhi::VertexBufferLayout, 1> buffers{};
+    FixedArray<rhi::VertexAttribute, 3> attributes{};
+
+    [[nodiscard]] rhi::VertexLayoutDesc Desc() const noexcept {
+        return rhi::VertexLayoutDesc{buffers.AsSpan(), attributes.AsSpan()};
+    }
+};
+
+[[nodiscard]] inline Instance2DVertexLayoutSpec MakeInstance2DVertexLayout(uint32_t bufferSlot = 0u) noexcept {
+    Instance2DVertexLayoutSpec spec;
+    spec.buffers[0] = rhi::VertexBufferLayout{bufferSlot, sizeof(Instance2D), true};
+    spec.attributes[0] = rhi::VertexAttribute{0u, bufferSlot, rhi::VertexFormat::Float32x4, offsetof(Instance2D, x)};
+    spec.attributes[1] =
+        rhi::VertexAttribute{1u, bufferSlot, rhi::VertexFormat::Float32x2, offsetof(Instance2D, rotation)};
+    spec.attributes[2] =
+        rhi::VertexAttribute{2u, bufferSlot, rhi::VertexFormat::Uint8x4, offsetof(Instance2D, colorRGBA)};
+    spec.attributes[3] =
+        rhi::VertexAttribute{3u, bufferSlot, rhi::VertexFormat::Uint32, offsetof(Instance2D, packedFlags)};
+    spec.attributes[4] = rhi::VertexAttribute{4u, bufferSlot, rhi::VertexFormat::Float32x4, offsetof(Instance2D, u0)};
+    return spec;
+}
+
+[[nodiscard]] inline Vertex2DVertexLayoutSpec MakeVertex2DVertexLayout(uint32_t bufferSlot = 0u) noexcept {
+    Vertex2DVertexLayoutSpec spec;
+    spec.buffers[0] = rhi::VertexBufferLayout{bufferSlot, sizeof(Vertex2D), false};
+    spec.attributes[0] = rhi::VertexAttribute{0u, bufferSlot, rhi::VertexFormat::Float32x2, offsetof(Vertex2D, x)};
+    spec.attributes[1] =
+        rhi::VertexAttribute{1u, bufferSlot, rhi::VertexFormat::Uint8x4, offsetof(Vertex2D, colorRGBA)};
+    spec.attributes[2] = rhi::VertexAttribute{2u, bufferSlot, rhi::VertexFormat::Float32x2, offsetof(Vertex2D, u)};
+    return spec;
+}
+
+[[nodiscard]] inline Result<void> ValidateInstance2DLayout(const rhi::VertexLayoutDesc& desc,
+                                                           uint32_t expectedSlot = 0u) noexcept {
+    const Instance2DVertexLayoutSpec expected = MakeInstance2DVertexLayout(expectedSlot);
+    const rhi::VertexBufferLayout* matchedBuffer = nullptr;
+    for (size_t i = 0; i < desc.buffers.Size(); ++i) {
+        if (desc.buffers[i].slot == expectedSlot) {
+            matchedBuffer = &desc.buffers[i];
+            break;
+        }
+    }
+    if (matchedBuffer == nullptr) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                           StringView("missing Instance2D vertex buffer slot"), 1});
+    }
+    if (matchedBuffer->stride != sizeof(Instance2D) || !matchedBuffer->perInstance) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                           StringView("Instance2D stride or perInstance step mismatch"), 2});
+    }
+    if (desc.attributes.Size() < expected.attributes.Size()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                           StringView("Instance2D missing required attributes 0..4"), 3});
+    }
+    for (size_t i = 0; i < expected.attributes.Size(); ++i) {
+        const rhi::VertexAttribute& want = expected.attributes[i];
+        bool found = false;
+        for (size_t j = 0; j < desc.attributes.Size(); ++j) {
+            const rhi::VertexAttribute& got = desc.attributes[j];
+            if (got.location == want.location) {
+                if (got.bufferSlot != want.bufferSlot || got.format != want.format || got.offset != want.offset) {
+                    return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                                       StringView("Instance2D attribute format or offset mismatch"),
+                                                       static_cast<uint32_t>(want.location + 10u)});
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                               StringView("Instance2D attribute location missing"),
+                                               static_cast<uint32_t>(want.location + 20u)});
+        }
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] inline Result<void> ValidateVertex2DLayout(const rhi::VertexLayoutDesc& desc,
+                                                         uint32_t expectedSlot = 0u) noexcept {
+    const Vertex2DVertexLayoutSpec expected = MakeVertex2DVertexLayout(expectedSlot);
+    const rhi::VertexBufferLayout* matchedBuffer = nullptr;
+    for (size_t i = 0; i < desc.buffers.Size(); ++i) {
+        if (desc.buffers[i].slot == expectedSlot) {
+            matchedBuffer = &desc.buffers[i];
+            break;
+        }
+    }
+    if (matchedBuffer == nullptr) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                           StringView("missing Vertex2D vertex buffer slot"), 1});
+    }
+    if (matchedBuffer->stride != sizeof(Vertex2D) || matchedBuffer->perInstance) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                           StringView("Vertex2D stride or perInstance step mismatch"), 2});
+    }
+    if (desc.attributes.Size() < expected.attributes.Size()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                           StringView("Vertex2D missing required attributes 0..2"), 3});
+    }
+    for (size_t i = 0; i < expected.attributes.Size(); ++i) {
+        const rhi::VertexAttribute& want = expected.attributes[i];
+        bool found = false;
+        for (size_t j = 0; j < desc.attributes.Size(); ++j) {
+            const rhi::VertexAttribute& got = desc.attributes[j];
+            if (got.location == want.location) {
+                if (got.bufferSlot != want.bufferSlot || got.format != want.format || got.offset != want.offset) {
+                    return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                                       StringView("Vertex2D attribute format or offset mismatch"),
+                                                       static_cast<uint32_t>(want.location + 10u)});
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Layout"),
+                                               StringView("Vertex2D attribute location missing"),
+                                               static_cast<uint32_t>(want.location + 20u)});
+        }
+    }
+    return Result<void>::Success();
+}
+
+// Indexed mesh payload (DRAW-03). Supports CPU vertices/indices (batched + relocated)
+// as well as cached GPU buffer references.
+struct Mesh2DData {
+    Span<const Vertex2D> vertices{};
+    Span<const uint16_t> indices16{};
+    Span<const uint32_t> indices32{};
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
+    rhi::BufferHandle vertexBuffer{};
+    rhi::BufferHandle indexBuffer{};
+    uint32_t vertexCount = 0;
+    uint32_t indexCount = 0;
+    uint32_t indexOffset = 0;
+    rhi::TextureHandle texture{};
+    rhi::SamplerHandle sampler{};
+    rhi::RenderPipelineHandle pipeline{};
+    uint32_t materialBindingId = 0;
+    uint8_t blendMode = static_cast<uint8_t>(BlendMode2D::Alpha);
+    Mat3 transform = Mat3::Identity();
+    float zDepth = 0.0f;
+    bool isOpaque = false;
+};
+
+struct NinePatchData {
+    rhi::TextureHandle texture{};
+    rhi::SamplerHandle sampler{};
+    rhi::RenderPipelineHandle pipeline{};
+    uint32_t materialBindingId = 0;
+    Rect2 dstRect{};
+    Rect2 uvRect{Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)};
+    float borderLeft = 0.0f;
+    float borderRight = 0.0f;
+    float borderTop = 0.0f;
+    float borderBottom = 0.0f;
+    float uvBorderLeft = 0.0f;
+    float uvBorderRight = 0.0f;
+    float uvBorderTop = 0.0f;
+    float uvBorderBottom = 0.0f;
+    uint32_t colorRGBA = 0xFFFFFFFFu;
+    uint8_t blendMode = static_cast<uint8_t>(BlendMode2D::Alpha);
+    float zDepth = 0.0f;
+    int16_t sortingLayer = 0;
+    int16_t zIndex = 0;
+    uint32_t groupOrder = 0;
+    bool isOpaque = false;
+};
+
+[[nodiscard]] inline bool IsFiniteFloat2D(float v) noexcept { return std::isfinite(v); }
+
+[[nodiscard]] inline bool IsFiniteMat3(const Mat3& m) noexcept {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (!IsFiniteFloat2D(m.m[r][c])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline Result<void> ValidateMesh2DData(const Mesh2DData& mesh) noexcept {
+    if (!IsFiniteMat3(mesh.transform) || !IsFiniteFloat2D(mesh.zDepth)) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                           StringView("mesh transform or zDepth is non-finite"), 1});
+    }
+    const bool hasCpuVertices = !mesh.vertices.IsEmpty();
+    const bool hasGpuBuffers = mesh.vertexBuffer.IsValid() && mesh.indexBuffer.IsValid();
+    if (!hasCpuVertices && !hasGpuBuffers) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                           StringView("mesh has neither CPU vertices nor GPU buffers"), 2});
+    }
+    const uint32_t effectiveVertexCount =
+        hasCpuVertices ? static_cast<uint32_t>(mesh.vertices.Size()) : mesh.vertexCount;
+    if (effectiveVertexCount == 0u) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                           StringView("mesh vertexCount is zero"), 3});
+    }
+    if (mesh.indexFormat == rhi::IndexFormat::Uint16 && !mesh.indices16.IsEmpty()) {
+        const uint32_t count =
+            mesh.indexCount != 0u ? mesh.indexCount : static_cast<uint32_t>(mesh.indices16.Size());
+        if (count == 0u || static_cast<uint64_t>(mesh.indexOffset) + count > mesh.indices16.Size()) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                               StringView("uint16 index slice out of bounds"), 4});
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t idx = static_cast<uint32_t>(mesh.indices16[mesh.indexOffset + i]);
+            if (idx >= effectiveVertexCount) {
+                return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                                   StringView("uint16 vertex index out of range"), i + 100u});
+            }
+        }
+        return Result<void>::Success();
+    }
+    if (mesh.indexFormat == rhi::IndexFormat::Uint32 && !mesh.indices32.IsEmpty()) {
+        const uint32_t count =
+            mesh.indexCount != 0u ? mesh.indexCount : static_cast<uint32_t>(mesh.indices32.Size());
+        if (count == 0u || static_cast<uint64_t>(mesh.indexOffset) + count > mesh.indices32.Size()) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                               StringView("uint32 index slice out of bounds"), 5});
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t idx = mesh.indices32[mesh.indexOffset + i];
+            if (idx >= effectiveVertexCount) {
+                return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                                   StringView("uint32 vertex index out of range"), i + 100u});
+            }
+        }
+        return Result<void>::Success();
+    }
+    if (hasGpuBuffers && mesh.indexCount > 0u) {
+        return Result<void>::Success();
+    }
+    return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Mesh"),
+                                       StringView("mesh index data missing or empty"), 6});
+}
+
+// Atlas tile metadata & UV calculation (DRAW-04).
+// (pixelX, pixelY, pixelW, pixelH) is the packed rectangle in atlas pixels.
+// If rotated90 is true, the tile is stored rotated 90 degrees clockwise in the atlas
+// (so untrimmed sprite +X maps to atlas +Y and sprite +Y maps to atlas -X).
+// (trimOffsetX, trimOffsetY) and (originalW, originalH) describe transparent border trimming.
+struct AtlasRegion {
+    uint32_t atlasWidth = 0;
+    uint32_t atlasHeight = 0;
+    uint32_t pixelX = 0;
+    uint32_t pixelY = 0;
+    uint32_t pixelW = 0;
+    uint32_t pixelH = 0;
+    uint32_t originalW = 0;
+    uint32_t originalH = 0;
+    float trimOffsetX = 0.0f;
+    float trimOffsetY = 0.0f;
+    bool rotated90 = false;
+};
+
+struct AtlasUVQuad {
+    Vec2 uvTL{};
+    Vec2 uvTR{};
+    Vec2 uvBR{};
+    Vec2 uvBL{};
+    // Normalized sub-rectangle inside the untrimmed destination rect [0..1] x [0..1].
+    Rect2 normalizedTrimRect{Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)};
+    bool rotated90 = false;
+    bool empty = false;
+};
+
+[[nodiscard]] inline Result<void> ComputeAtlasUV(const AtlasRegion& region, AtlasUVQuad& out) noexcept {
+    out = AtlasUVQuad{};
+    if (region.atlasWidth == 0u || region.atlasHeight == 0u) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Atlas"),
+                                           StringView("atlas dimensions must be positive"), 1});
+    }
+    if (!IsFiniteFloat2D(region.trimOffsetX) || !IsFiniteFloat2D(region.trimOffsetY)) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Atlas"),
+                                           StringView("atlas trim offset is non-finite"), 2});
+    }
+    if (region.pixelW == 0u || region.pixelH == 0u) {
+        out.empty = true;
+        out.normalizedTrimRect = Rect2(Vec2(0.0f, 0.0f), Vec2(0.0f, 0.0f));
+        return Result<void>::Success();
+    }
+    const uint64_t endX = static_cast<uint64_t>(region.pixelX) + static_cast<uint64_t>(region.pixelW);
+    const uint64_t endY = static_cast<uint64_t>(region.pixelY) + static_cast<uint64_t>(region.pixelH);
+    if (endX > region.atlasWidth || endY > region.atlasHeight) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.Atlas"),
+                                           StringView("atlas region exceeds atlas bounds"), 3});
+    }
+
+    const float invW = 1.0f / static_cast<float>(region.atlasWidth);
+    const float invH = 1.0f / static_cast<float>(region.atlasHeight);
+    const float uMin = static_cast<float>(region.pixelX) * invW;
+    const float vMin = static_cast<float>(region.pixelY) * invH;
+    const float uMax = static_cast<float>(endX) * invW;
+    const float vMax = static_cast<float>(endY) * invH;
+
+    out.rotated90 = region.rotated90;
+    out.empty = false;
+    if (!region.rotated90) {
+        out.uvTL = Vec2(uMin, vMin);
+        out.uvTR = Vec2(uMax, vMin);
+        out.uvBR = Vec2(uMax, vMax);
+        out.uvBL = Vec2(uMin, vMax);
+    } else {
+        // 90 degrees clockwise in atlas:
+        // Logical TL -> atlas TR (uMax, vMin)
+        // Logical TR -> atlas BR (uMax, vMax)
+        // Logical BR -> atlas BL (uMin, vMax)
+        // Logical BL -> atlas TL (uMin, vMin)
+        out.uvTL = Vec2(uMax, vMin);
+        out.uvTR = Vec2(uMax, vMax);
+        out.uvBR = Vec2(uMin, vMax);
+        out.uvBL = Vec2(uMin, vMin);
+    }
+
+    const float logicalTrimW = static_cast<float>(region.rotated90 ? region.pixelH : region.pixelW);
+    const float logicalTrimH = static_cast<float>(region.rotated90 ? region.pixelW : region.pixelH);
+    const float origW = region.originalW != 0u ? static_cast<float>(region.originalW) : logicalTrimW;
+    const float origH = region.originalH != 0u ? static_cast<float>(region.originalH) : logicalTrimH;
+    out.normalizedTrimRect = Rect2(Vec2(region.trimOffsetX / origW, region.trimOffsetY / origH),
+                                   Vec2(logicalTrimW / origW, logicalTrimH / origH));
+    return Result<void>::Success();
+}
+
+// Affine decomposition check for shear detection (DRAW-02).
+struct DecomposedAffine2D {
+    Vec2 translation{};
+    Vec2 scale{1.0f, 1.0f};
+    float rotation = 0.0f;
+    bool sheared = false;
+};
+
+[[nodiscard]] inline DecomposedAffine2D DecomposeAffine2D(const Mat3& m, float shearEpsilon = 1e-4f) noexcept {
+    DecomposedAffine2D out;
+    out.translation = Vec2(m.m[0][2], m.m[1][2]);
+    const Vec2 ex(m.m[0][0], m.m[1][0]);
+    const Vec2 ey(m.m[0][1], m.m[1][1]);
+    const float lenX = ex.Length();
+    const float lenY = ey.Length();
+    if (lenX <= 1e-7f || lenY <= 1e-7f) {
+        out.scale = Vec2(lenX, lenY);
+        out.rotation = 0.0f;
+        out.sheared = false;
+        return out;
+    }
+    const float dot = ex.x * ey.x + ex.y * ey.y;
+    const float cosAngle = dot / (lenX * lenY);
+    if (AbsFloat(cosAngle) > shearEpsilon) {
+        out.sheared = true;
+        out.scale = Vec2(lenX, lenY);
+        out.rotation = std::atan2(ex.y, ex.x);
+        return out;
+    }
+    const float cross = ex.x * ey.y - ex.y * ey.x;
+    out.sheared = false;
+    out.rotation = std::atan2(ex.y, ex.x);
+    out.scale = Vec2(lenX, cross < 0.0f ? -lenY : lenY);
+    return out;
+}
+
+// Batch key & draw item (BATCH-01..05, docs/renderer-2d.md §4).
+struct BatchKey {
+    rhi::RenderPipelineHandle pipeline{};
+    uint32_t materialBindingId = 0;
+    uint32_t textureBindingId = 0;
+    rhi::SamplerHandle sampler{};
+    uint8_t blendMode = 0;
+    uint32_t clipStateId = 0;
+    Draw2DKind vertexLayout = Draw2DKind::InstancedQuad48B;
+    uint16_t canvasId = 0;
+    uint16_t viewportId = 0;
+
+    [[nodiscard]] bool operator==(const BatchKey&) const noexcept = default;
+};
+
+struct DrawItem2D {
+    BatchKey batchKey{};
+    int32_t canvasOrder = 0;
+    uint32_t canvasCreateOrder = 0;
+    int16_t sortingLayer = 0;
+    int16_t zIndex = 0;
+    uint32_t groupOrder = 0;
+    DrawGroupMode groupMode = DrawGroupMode::NormalPainterOrder;
+    uint64_t stableOrder = 0;
+    uint64_t entityStableId = 0;
+    rhi::TextureHandle sourceTexture{};
+    float zDepth = 0.0f;
+    float sortY = 0.0f;
+    uint32_t payloadIndex = 0;
+    bool isOpaque = false;
+};
+
+// Diagnostics & break reason taxonomy (BATCH-07, BATCH-09).
+enum class BatchBreakReason : uint8_t {
+    None = 0,
+    FirstBatch,
+    CanvasOrViewport,
+    GroupBoundary,
+    Pipeline,
+    Material,
+    Sampler,
+    Blend,
+    Clip,
+    VertexLayout,
+    Texture,
+    TextureSlotsFull,
+    IndexCapacity,
+    UploadChunk,
+    Count,
+};
+
+[[nodiscard]] inline const char* BatchBreakReasonName(BatchBreakReason reason) noexcept {
+    switch (reason) {
+        case BatchBreakReason::None: return "None";
+        case BatchBreakReason::FirstBatch: return "FirstBatch";
+        case BatchBreakReason::CanvasOrViewport: return "CanvasOrViewport";
+        case BatchBreakReason::GroupBoundary: return "GroupBoundary";
+        case BatchBreakReason::Pipeline: return "Pipeline";
+        case BatchBreakReason::Material: return "Material";
+        case BatchBreakReason::Sampler: return "Sampler";
+        case BatchBreakReason::Blend: return "Blend";
+        case BatchBreakReason::Clip: return "Clip";
+        case BatchBreakReason::VertexLayout: return "VertexLayout";
+        case BatchBreakReason::Texture: return "Texture";
+        case BatchBreakReason::TextureSlotsFull: return "TextureSlotsFull";
+        case BatchBreakReason::IndexCapacity: return "IndexCapacity";
+        case BatchBreakReason::UploadChunk: return "UploadChunk";
+        case BatchBreakReason::Count: return "Count";
+    }
+    return "Unknown";
+}
+
+[[nodiscard]] constexpr uint32_t BatchBreakBit(BatchBreakReason reason) noexcept {
+    return 1u << static_cast<uint32_t>(reason);
+}
+
+struct BatchBreakRecord {
+    uint32_t batchIndex = 0;
+    uint32_t sortedItemIndex = 0;
+    BatchBreakReason primaryReason = BatchBreakReason::None;
+    uint32_t stateDiffMask = 0;
+};
+
+// Optional monotonic clock hook in nanoseconds (nullptr -> MetricStatus::Unavailable).
+using ClockNowNsFn = uint64_t (*)(void* userData) noexcept;
+
+struct ClockSource {
+    ClockNowNsFn nowNs = nullptr;
+    void* userData = nullptr;
+
+    [[nodiscard]] bool IsAvailable() const noexcept { return nowNs != nullptr; }
+    [[nodiscard]] uint64_t NowNs() const noexcept { return nowNs != nullptr ? nowNs(userData) : 0u; }
+};
+
+struct BatchStats {
+    uint32_t submittedItems = 0;
+    uint32_t drawCalls = 0;
+    uint32_t batchCount = 0;
+    uint32_t instancedBatchCount = 0;
+    uint32_t meshBatchCount = 0;
+    uint32_t instanceCount = 0;
+    uint32_t vertexCount = 0;
+    uint32_t indexCount = 0;
+    uint32_t uploadChunkCount = 0;
+    uint64_t uploadBytes = 0;
+    uint64_t cpuCopyBytes = 0;
+    FixedArray<uint32_t, static_cast<size_t>(BatchBreakReason::Count)> breakHistogram{};
+
+    OptionalMetric<uint64_t> extractTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    OptionalMetric<uint64_t> sortTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    OptionalMetric<uint64_t> batchTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    OptionalMetric<uint64_t> encodeUploadTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    OptionalMetric<uint64_t> gpuTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    OptionalMetric<uint64_t> vramBytes = OptionalMetric<uint64_t>::Unavailable();
+    // Planning (batchTimeNs) ends before writing the packed instance and relocated mesh arrays.
+    OptionalMetric<uint64_t> fillTimeNs = OptionalMetric<uint64_t>::Unavailable();
+
+    [[nodiscard]] uint32_t BreakCount(BatchBreakReason reason) const noexcept {
+        const size_t idx = static_cast<size_t>(reason);
+        return idx < breakHistogram.Size() ? breakHistogram[idx] : 0u;
+    }
+};
+
+struct TailFrameSample {
+    uint32_t frameIndex = 0;
+    uint32_t spriteCount = 0;
+    uint32_t batchCount = 0;
+    uint32_t chunkCount = 0;
+    uint64_t uploadBytes = 0;
+    uint64_t cpuCopyBytes = 0;
+    OptionalMetric<uint64_t> frameTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    bool overloaded = false;
+};
+
+} // namespace nova::render

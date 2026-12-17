@@ -1,0 +1,51 @@
+#include "aot_gpu_runner.hpp"
+#include "webgl2_device.hpp"
+
+namespace {
+
+using namespace nova;
+using namespace nova::rhi;
+using namespace nova::rhi::webgl2;
+using namespace nova::aot_test;
+
+Result<void> ReadWebGL2Texture(WebGL2Device& gl, TextureHandle source, Span<u8> dst) noexcept {
+    return gl.ReadTextureRGBA8TopLeft(source, 0u, dst);
+}
+
+} // namespace
+
+extern "C" int aot_gl_run() {
+    const BridgeInfo info = QueryScriptBridgeInfo();
+    bool ok = false;
+    {
+        WebGL2DeviceDesc desc{};
+        desc.width = kFrameWidth;
+        desc.height = kFrameHeight;
+        desc.highPerformance = true;
+        desc.failIfMajorPerformanceCaveat = true;
+        auto created = WebGL2Device::Create(g_heap.Context(), desc);
+        if (!CheckResult(created, "WebGL2Device.Create")) {
+            return 1;
+        }
+        Unique<WebGL2Device> device = static_cast<Unique<WebGL2Device>&&>(created.Value());
+        ok = RunEquivalenceSuite(*device.Get(), ReadWebGL2Texture, "webgl2");
+        const u32 glErr = device->PollGlError();
+        printf("WEBGL2 glErrors=%u isWebGL2=%d lost=%d\n",
+               glErr, device->GetContextInfo().isWebGL2 ? 1 : 0, device->IsContextLost() ? 1 : 0);
+        ok = ok && (glErr == 0u) && device->GetContextInfo().isWebGL2 && !device->IsContextLost();
+    }
+    const bool heapClean = HeapIsClean();
+    if (!ok || !heapClean) {
+        return 2;
+    }
+    printf("RESULT PASS mode=%s backend=webgl2\n", info.modeName);
+    return 0;
+}
+
+extern "C" const unsigned char* aot_gl_frame_ptr(unsigned index) {
+    return (index < kCaptureCount) ? g_capturedFrames[index] : nullptr;
+}
+
+extern "C" unsigned aot_gl_frame_bytes() {
+    return kFrameBytes;
+}

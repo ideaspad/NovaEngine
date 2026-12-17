@@ -1,0 +1,229 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "commands/command_encoder.hpp"
+#include "device/device.hpp"
+#include "draw_types.hpp"
+#include "graphics2d.hpp"
+#include "memory/allocator.hpp"
+#include "resources/upload_ring.hpp"
+#include "sequence/array.hpp"
+#include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
+#include "sequence/span.hpp"
+
+namespace nova::render {
+
+struct TextureVariantCandidate {
+    uint32_t slotCount = 1;
+    bool published = false;
+    bool supported = false;
+    const char* failureReason = "";
+};
+
+struct TextureVariantSelection {
+    uint32_t selectedK = 0;
+    uint32_t availableSlots = 0;
+    FixedArray<TextureVariantCandidate, 4> candidates{}; // K in {1, 2, 4, 8}
+};
+
+// Selects the largest published variant K in {1, 2, 4, 8} that fits within
+// (maxSampledTexturesPerShaderStage - reservedMaterialTextures) (BATCH-04).
+[[nodiscard]] Result<void> SelectTextureSlotVariant(uint32_t maxSampledTexturesPerShaderStage,
+                                                    uint32_t reservedMaterialTextures,
+                                                    Span<const uint32_t> publishedVariants,
+                                                    TextureVariantSelection& out) noexcept;
+
+struct BatcherConfig {
+    uint32_t maxTextureSlots = kMaxTextureSlotsPerBatch; // Effective K (1..8)
+    uint32_t maxMeshVerticesPerBatch = kDefaultMaxMeshVerticesPerBatch;
+    uint32_t maxMeshIndicesPerBatch = kDefaultMaxMeshIndicesPerBatch;
+    uint32_t uploadChunkBytes = kDefaultUploadChunkBytes;
+    uint32_t maxDiagnosticBreakRecords = 4096u;
+    bool hasDepthAttachment = false;
+    bool screenCanvasUI = false;
+    OptionalMetric<uint64_t> extractTimeNs = OptionalMetric<uint64_t>::Unavailable();
+};
+
+struct DrawBatch2D {
+    BatchKey key{};
+    int32_t canvasOrder = 0;
+    uint32_t canvasCreateOrder = 0;
+    int16_t sortingLayer = 0;
+    int16_t zIndex = 0;
+    uint32_t groupOrder = 0;
+    Draw2DKind kind = Draw2DKind::InstancedQuad48B;
+    uint32_t firstElement = 0; // Instance offset or merged index offset
+    uint32_t elementCount = 0; // Instance count or index count
+    uint32_t firstVertex = 0;  // Merged vertex offset (IndexedMesh20B)
+    uint32_t vertexCount = 0;  // Merged vertex count (IndexedMesh20B)
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
+    FixedArray<rhi::TextureHandle, kMaxTextureSlotsPerBatch> textureSlots{};
+    uint32_t textureSlotCount = 0;
+    uint32_t textureBindingId = 0;
+    uint32_t uploadByteSize = 0;
+    uint32_t chunkIndex = 0;
+    BatchBreakReason breakReason = BatchBreakReason::FirstBatch;
+    uint32_t stateDiffMask = 0;
+    rhi::BufferHandle externalVertexBuffer{};
+    rhi::BufferHandle externalIndexBuffer{};
+    uint32_t externalIndexOffset = 0;
+    bool usesExternalGpuBuffers = false;
+    DrawGroupMode groupMode = DrawGroupMode::NormalPainterOrder;
+};
+
+// Borrowed for SubmitToDevice. Groups follow pipeline layout order. Within the
+// texture group, sampled views follow slot order and share the batch sampler.
+struct BatchBindings2D {
+    Span<const rhi::BindGroupHandle> groups{};
+    uint32_t textureGroup = 0;
+};
+
+struct BatchUpload2D {
+    rhi::BufferHandle buffer{};
+    uint64_t offset = 0;
+    Span<const rhi::u8> bytes{};
+    uint32_t chunk = 0;
+};
+
+struct BatchSubmitConfig {
+    rhi::IDevice* device = nullptr;
+    rhi::TextureViewHandle colorTarget{};
+    rhi::TextureViewHandle depthTarget{};
+    rhi::Extent2D targetExtent{1280u, 720u};
+    rhi::BufferHandle instanceGpuBuffer{};
+    rhi::BufferHandle meshVertexGpuBuffer{};
+    rhi::BufferHandle meshIndex16GpuBuffer{};
+    rhi::BufferHandle meshIndex32GpuBuffer{};
+    rhi::LoadOp initialColorLoadOp = rhi::LoadOp::Clear;
+    rhi::ColorF clearColor{0.0f, 0.0f, 0.0f, 1.0f};
+    uint32_t uploadChunkBytes = kDefaultUploadChunkBytes;
+    size_t commandArenaBytes = 256u * 1024u;
+    // Only an explicitly synchronous caller may recycle destinations between chunks.
+    bool allowStallReclaim = false;
+    bool completeFinalSubmission = false;
+    // One record per compiled batch. May be omitted for pipelines with no groups.
+    Span<const BatchBindings2D> bindings{};
+    uint64_t instanceOffset = 0;
+    uint64_t meshVertexOffset = 0;
+    uint64_t meshIndex16Offset = 0;
+    uint64_t meshIndex32Offset = 0;
+    // Optional immutable per-slot constants. Bytes borrowed until the graph consumes Uploads().
+    BatchUpload2D constants{};
+};
+
+struct BatchSubmitResult {
+    uint32_t chunksSubmitted = 0;
+    uint32_t drawCallsEncoded = 0;
+    uint64_t uploadBytes = 0;
+    uint64_t cpuCopyBytes = 0;
+    rhi::SubmissionToken lastSubmissionToken{};
+    uint32_t instancedDrawsEncoded = 0;
+    uint32_t indexedDrawsEncoded = 0;
+};
+
+// Strict painter-order 2D batcher with index-only stable merge sort, multi-texture
+// slot assignment, mesh base-vertex relocation, bounded UploadRing chunking, and
+// per-break diagnostics (BATCH-01..07, BATCH-09).
+class Batcher2D {
+public:
+    Batcher2D() noexcept = default;
+    ~Batcher2D() = default;
+    Batcher2D(const Batcher2D&) = delete;
+    Batcher2D& operator=(const Batcher2D&) = delete;
+    Batcher2D(Batcher2D&&) noexcept = default;
+    Batcher2D& operator=(Batcher2D&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialItemCapacity = 1024,
+                                          size_t initialVertexCapacity = 4096,
+                                          size_t initialIndexCapacity = 6144) noexcept;
+
+    void Reset() noexcept;
+
+    // Step 1: Index-only stable sort + adjacent batching + multi-texture slot packing + mesh relocation.
+    [[nodiscard]] Result<void> Compile(const Graphics2D& graphics, const BatcherConfig& config,
+                                       ClockSource clock = ClockSource{}) noexcept;
+
+    // One batcher per outstanding graph pass. Prepare freezes groups, scissors and ranges.
+    // Prepare/Record never write or submit. Discard the encoder on error. Uploads and batches
+    // expire on next Prepare, Compile or Reset. Record includes Begin/End (also for empty clears).
+    [[nodiscard]] Result<void> Prepare(const Graphics2D& graphics, const BatchSubmitConfig& config) noexcept;
+    [[nodiscard]] Span<const BatchUpload2D> Uploads() const noexcept {
+        return m_prepared ? m_uploads.AsSpan() : Span<const BatchUpload2D>{};
+    }
+    [[nodiscard]] Result<BatchBindings2D> PreparedBindings(size_t batchIndex) const noexcept;
+    [[nodiscard]] Result<BatchSubmitResult> Record(rhi::CommandEncoder& encoder) const noexcept;
+    // Successful prefix even if a later chunk failed. Never present a failed frame.
+    [[nodiscard]] const BatchSubmitResult& SubmittedPrefix() const noexcept { return m_prefix; }
+
+    // Step 2: compatibility path with its own encoder and queue submission.
+    [[nodiscard]] Result<BatchSubmitResult> SubmitToDevice(const Graphics2D& graphics, const BatchSubmitConfig& config,
+                                                           ClockSource clock = ClockSource{}) noexcept;
+
+    // Inspection & verification accessors.
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] Span<const uint32_t> SortedIndices() const noexcept { return m_sortedIndices.AsSpan(); }
+    [[nodiscard]] Span<const DrawBatch2D> Batches() const noexcept { return m_batches.AsSpan(); }
+    [[nodiscard]] Span<const Instance2D> UploadInstances() const noexcept { return m_uploadInstances.AsSpan(); }
+    [[nodiscard]] Span<const Vertex2D> MergedVertices() const noexcept { return m_mergedVertices.AsSpan(); }
+    [[nodiscard]] Span<const uint16_t> MergedIndices16() const noexcept { return m_mergedIndices16.AsSpan(); }
+    [[nodiscard]] Span<const uint32_t> MergedIndices32() const noexcept { return m_mergedIndices32.AsSpan(); }
+    [[nodiscard]] Span<const BatchBreakRecord> BreakRecords() const noexcept { return m_breakRecords.AsSpan(); }
+    [[nodiscard]] const BatchStats& Stats() const noexcept { return m_stats; }
+    [[nodiscard]] uint64_t LastOrderHash() const noexcept { return m_lastOrderHash; }
+
+private:
+    struct ChunkBindingOffset {
+        uint64_t vertexByteOffset = 0u;
+        uint64_t indexByteOffset = 0u;
+        rhi::Rect2D scissor{};
+        size_t groupStart = 0;
+        uint32_t groupCount = 0;
+        uint32_t textureGroup = 0;
+    };
+    struct InFlightRange {
+        rhi::BufferHandle buffer{};
+        uint64_t start = 0;
+        uint64_t end = 0;
+        rhi::SubmissionToken token{};
+    };
+    [[nodiscard]] Result<void> Plan(const Graphics2D&, const BatchSubmitConfig&, bool streaming) noexcept;
+    [[nodiscard]] Result<BatchSubmitResult> RecordRange(rhi::CommandEncoder&, size_t begin, size_t end) const noexcept;
+
+    [[nodiscard]] Result<void> EnsureSortedCapacity(size_t count) noexcept;
+    [[nodiscard]] Result<void> EnsureUploadInstanceCapacity(size_t count) noexcept;
+    [[nodiscard]] Result<void> EnsureMergedMeshCapacity(size_t extraVerts, size_t extraIdx16,
+                                                        size_t extraIdx32) noexcept;
+    [[nodiscard]] Result<void> EnsureBatchCapacity(size_t extra) noexcept;
+    void RecordBreak(uint32_t batchIndex, uint32_t sortedItemIndex, BatchBreakReason primary,
+                     uint32_t diffMask, uint32_t maxRecords) noexcept;
+
+    AllocatorContext m_allocator{};
+    bool m_initialized = false;
+
+    Array<uint32_t> m_sortedIndices;
+    Array<uint32_t> m_mergeScratch;
+    Array<DrawBatch2D> m_batches;
+    Array<Instance2D> m_uploadInstances;
+    Array<Vertex2D> m_mergedVertices;
+    Array<uint16_t> m_mergedIndices16;
+    Array<uint32_t> m_mergedIndices32;
+    Array<BatchBreakRecord> m_breakRecords;
+    Array<ChunkBindingOffset> m_chunkOffsets;
+    Array<rhi::BindGroupHandle> m_groups;
+    Array<BatchUpload2D> m_uploads;
+    Array<InFlightRange> m_inFlight;
+    BatchSubmitConfig m_pass{};
+    BatchSubmitResult m_prefix{};
+    bool m_compiled = false;
+    bool m_prepared = false;
+    rhi::CommandEncoder m_encoder;
+    rhi::CommandBuffer m_commandBuffer;
+
+    BatchStats m_stats{};
+    uint64_t m_lastOrderHash = 0;
+};
+
+} // namespace nova::render

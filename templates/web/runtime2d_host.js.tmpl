@@ -1,0 +1,2255 @@
+// NovaEngine Web Runtime-2D Generic Delivery Host Loader
+// Verifies manifest + bootstrap.pak + script/UI/locale + glue JS + WASM digests before boot.
+// Drives EngineApp Kernel fixed-step via requestAnimationFrame, routes unified keyboard/pointer to InputSystem,
+// presents purely on GPU (gl.blitFramebuffer, ZERO per-frame readback), and supports on-demand RequestReadback().
+'use strict';
+
+const NOVA_WEB_EXECUTABLE = null;
+
+const NOVA_WEB_HOST_CONFIG = Object.freeze({
+  projectName: '{{PROJECT_NAME}}',
+  gameId: '{{GAME_ID}}',
+  buildId: '{{BUILD_ID}}',
+  target: '{{TARGET}}',
+  profile: '{{PROFILE}}',
+  runtimeMode: 'runtime-2d',
+  webScriptProfile: '{{WEB_SCRIPT_PROFILE}}',
+  scriptProfile: '{{SCRIPT_PROFILE}}',
+  scriptBackend: '{{SCRIPT_BACKEND}}',
+  programRepresentation: '{{PROGRAM_REPRESENTATION}}',
+  dynamicScriptAllowed: Boolean({{DYNAMIC_SCRIPT_ALLOWED}}),
+  wasmModule: '{{WASM_MODULE}}',
+  gpuBackend: '{{GPU_BACKEND}}',
+  bootstrapSha256: '{{LOGIC_CONTENT_DIGEST}}',
+  scriptAssetPath: '{{SCRIPT_ASSET_PATH}}',
+  scriptAssetSha256: '{{SCRIPT_ASSET_SHA256}}',
+  uiRmlPath: '{{UI_RML_PATH}}',
+  uiRmlSha256: '{{UI_RML_SHA256}}',
+  uiRcssPath: '{{UI_RCSS_PATH}}',
+  uiRcssSha256: '{{UI_RCSS_SHA256}}',
+  localeZhHansPath: '{{LOCALE_ZH_HANS_PATH}}',
+  localeZhHansSha256: '{{LOCALE_ZH_HANS_SHA256}}',
+  localeEnUsPath: '{{LOCALE_EN_US_PATH}}',
+  localeEnUsSha256: '{{LOCALE_EN_US_SHA256}}',
+  localeZhHantPath: '{{LOCALE_ZH_HANT_PATH}}',
+  localeZhHantSha256: '{{LOCALE_ZH_HANT_SHA256}}',
+  spritePngPath: '{{SPRITE_PNG_PATH}}',
+  spritePngSha256: '{{SPRITE_PNG_SHA256}}',
+  simulationMode: '{{SIMULATION_MODE}}',
+  apiSchemaSha256: '{{API_SCHEMA_SHA256}}',
+  aotProgramId: '{{AOT_PROGRAM_ID}}',
+  aotProgramHash: '{{AOT_PROGRAM_HASH}}',
+  vfxJsonPath: '{{VFX_JSON_PATH}}',
+  vfxJsonSha256: '{{VFX_JSON_SHA256}}',
+});
+
+// Matches engine/runtime_2d/runtime2d_types.hpp KeyCode.
+const KEY_MAP = Object.freeze({
+  Enter: 13,
+  Escape: 27,
+  Space: 32,
+  ArrowLeft: 37,
+  ArrowUp: 38,
+  ArrowRight: 39,
+  ArrowDown: 40,
+  KeyA: 65,
+  KeyD: 68,
+  KeyJ: 74,
+  KeyK: 75,
+  KeyP: 80,
+  KeyS: 83,
+  KeyW: 87,
+  KeyX: 88,
+  KeyZ: 90,
+});
+
+// Matches engine/runtime_2d/runtime2d_types.hpp HostSuspendReason (C05-01 / C22-03).
+const SUSPEND_REASON = Object.freeze({
+  BLUR: 1 << 0,
+  HIDDEN: 1 << 1,
+  PAGE_SUSPEND: 1 << 2,
+  HOST_SUSPEND: 1 << 3,
+  DEVICE_LOST: 1 << 4,
+  SURFACE_LOST: 1 << 5,
+});
+
+// Lossless 64-bit host microsecond timestamp split into unsigned (hi, lo) 32-bit words (C14-01 / C22-03).
+function splitHostTimestampUs(rawUs) {
+  if (typeof rawUs === 'bigint') {
+    const clamped = rawUs < 0n ? 0n : rawUs;
+    return {
+      hi: Number((clamped >> 32n) & 0xFFFFFFFFn) >>> 0,
+      lo: Number(clamped & 0xFFFFFFFFn) >>> 0,
+    };
+  }
+  const us = Number.isFinite(rawUs) && rawUs >= 0
+    ? Math.floor(rawUs)
+    : Math.floor((globalThis.performance ? globalThis.performance.now() : Date.now()) * 1000);
+  return {
+    hi: Math.floor(us / 4294967296) >>> 0,
+    lo: us >>> 0,
+  };
+}
+
+function resolvePointerButtonCode(ev) {
+  if (ev.button === 0) return 256; // MouseLeft
+  if (ev.button === 1) return 3;   // Middle
+  return 257;                      // MouseRight / Secondary
+}
+
+function failure(reason, detail) {
+  return detail ? { ok: false, reason, detail } : { ok: false, reason };
+}
+
+const HEX64_RE = /^[a-fA-F0-9]{64}$/;
+const ALLOWED_JS_ERROR_CODES = new Set([
+  'js_uncaught_error',
+  'js_unhandled_rejection',
+  'webgl_context_lost',
+  'runtime_error',
+  'boot_failed',
+]);
+
+// C23-01: BuildId/GameId validation (1..63 UTF-8 bytes, no NUL/CR/LF, never truncated).
+function isValidBuildId(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (value.includes('\0') || value.includes('\r') || value.includes('\n')) return false;
+  const bytes = new TextEncoder().encode(value);
+  return bytes.length >= 1 && bytes.length <= 63;
+}
+
+// C23-01: Lossless non-zero 64-bit sessionId split into (sessionIdLo, sessionIdHi) for JS/WASM crossing.
+function generateSessionId64(existingIds) {
+  const words = new Uint32Array(2);
+  for (let attempt = 0; attempt < 16; ++attempt) {
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(words);
+    } else {
+      words[0] = (Date.now() ^ (attempt + 1)) >>> 0;
+      words[1] = ((Math.floor(Math.random() * 0xFFFFFFFF) ^ 0xA5A5A5A5) >>> 0);
+    }
+    const sid = (BigInt(words[1]) << 32n) | BigInt(words[0]);
+    if (sid === 0n) continue;
+    const dec = sid.toString(10);
+    if (existingIds && typeof existingIds.has === 'function' && existingIds.has(dec)) continue;
+    return sid;
+  }
+  return 1n;
+}
+
+function splitSessionId64(sid) {
+  const big = typeof sid === 'bigint' ? sid : BigInt(sid);
+  if (big <= 0n || big > 0xFFFFFFFFFFFFFFFFn) {
+    throw failure('invalid_session_id');
+  }
+  const lo = Number(big & 0xFFFFFFFFn) >>> 0;
+  const hi = Number((big >> 32n) & 0xFFFFFFFFn) >>> 0;
+  return {
+    lo,
+    hi,
+    decimal: big.toString(10),
+    hex: big.toString(16).padStart(16, '0'),
+  };
+}
+
+// C23-01: Redact secrets/paths/tokens BEFORE truncating to 511 UTF-8 bytes; never persist raw stacks/objects.
+function redactJsErrorSummary(code, rawMessage) {
+  const safeCode = ALLOWED_JS_ERROR_CODES.has(code) ? code : 'runtime_error';
+  let text = typeof rawMessage === 'string' ? rawMessage : String(rawMessage || '');
+  text = text.replace(/[\r\n\0]+/g, ' ');
+  text = text.replace(/\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [REDACTED]');
+  text = text.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]');
+  text = text.replace(/\b(password|passwd|secret|api[_-]?key|access[_-]?token|cookie|set-cookie|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi, '$1=[REDACTED]');
+  text = text.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s@]+@/g, 'scheme://[REDACTED]@');
+  text = text.replace(/[A-Za-z]:(?:\\|\/)[^\s,;'"}\]]+/g, '[REDACTED_PATH]');
+  text = text.replace(/(?:file:\/\/|\/Users\/|\/home\/|\/var\/)[^\s,;'"}\]]+/g, '[REDACTED_PATH]');
+  const enc = new TextEncoder();
+  const bytes = enc.encode(text);
+  if (bytes.length > 511) {
+    let n = 511;
+    while (n > 0 && (bytes[n] & 0xC0) === 0x80) --n;
+    text = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, n));
+  }
+  return { code: safeCode, summary: text };
+}
+
+function fnv1a64Hex(text) {
+  let h = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const bytes = new TextEncoder().encode(text);
+  for (const b of bytes) {
+    h ^= BigInt(b);
+    h = (h * prime) & 0xFFFFFFFFFFFFFFFFn;
+  }
+  return h.toString(16).padStart(16, '0');
+}
+
+function computeCrashMarkerChecksum(rec) {
+  const canonical = JSON.stringify({
+    v: rec.v,
+    gameId: rec.gameId,
+    buildId: rec.buildId,
+    artifactDigest: rec.artifactDigest,
+    sessionId: rec.sessionId,
+    active: rec.active,
+    confirmedCrash: rec.confirmedCrash,
+    cleanShutdown: rec.cleanShutdown,
+    firstError: rec.firstError || null,
+  });
+  return fnv1a64Hex(canonical);
+}
+
+function inspectCrashMarkerRecord(rec) {
+  if (!rec || typeof rec !== 'object') return { ok: false, reason: 'corrupt_object' };
+  if (rec.v !== 1) return { ok: false, reason: 'version_mismatch' };
+  if (!isValidBuildId(rec.gameId) || !isValidBuildId(rec.buildId)) return { ok: false, reason: 'invalid_identity' };
+  if (typeof rec.artifactDigest !== 'string' || rec.artifactDigest.length === 0) return { ok: false, reason: 'invalid_artifact_digest' };
+  if (typeof rec.sessionId !== 'string' || !/^[1-9][0-9]*$/.test(rec.sessionId)) return { ok: false, reason: 'invalid_session_id' };
+  if (typeof rec.active !== 'boolean' || typeof rec.confirmedCrash !== 'boolean' || typeof rec.cleanShutdown !== 'boolean') {
+    return { ok: false, reason: 'invalid_flags' };
+  }
+  if (rec.active && rec.cleanShutdown) return { ok: false, reason: 'contradictory_flags' };
+  if (typeof rec.checksum !== 'string' || rec.checksum !== computeCrashMarkerChecksum(rec)) {
+    return { ok: false, reason: 'checksum_mismatch' };
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+// P1-01: Monotonic request-sequence + target/world/close/session generation guard for async host loads.
+function createAsyncRequestTracker() {
+  let nextSeq = 0;
+  let sessionGen = 1;
+  let worldGen = 1;
+  let windowStackGen = 1;
+  let closed = false;
+  const latestByKey = new Map();
+  const closedGenByKey = new Map();
+
+  function begin(targetKey) {
+    const key = String(targetKey || '');
+    const seq = ++nextSeq;
+    const closeGen = closedGenByKey.get(key) || 0;
+    if (closed) {
+      return {
+        key,
+        seq,
+        sessionGen,
+        worldGen,
+        windowStackGen,
+        closeGen,
+        rejectedAtStart: true,
+      };
+    }
+    latestByKey.set(key, seq);
+    return {
+      key,
+      seq,
+      sessionGen,
+      worldGen,
+      windowStackGen,
+      closeGen,
+      rejectedAtStart: false,
+    };
+  }
+
+  function supersede(targetKey) {
+    const key = String(targetKey || '');
+    const seq = ++nextSeq;
+    latestByKey.set(key, seq);
+    return seq;
+  }
+
+  function invalidateTarget(targetKey) {
+    const key = String(targetKey || '');
+    const seq = ++nextSeq;
+    latestByKey.set(key, seq);
+    closedGenByKey.set(key, (closedGenByKey.get(key) || 0) + 1);
+    return seq;
+  }
+
+  function invalidateWindowStack() {
+    ++windowStackGen;
+    ++nextSeq;
+  }
+
+  function invalidateWorld() {
+    ++worldGen;
+    ++nextSeq;
+  }
+
+  function closeSession() {
+    closed = true;
+    ++sessionGen;
+    ++nextSeq;
+  }
+
+  function check(ticket) {
+    if (!ticket || typeof ticket !== 'object') {
+      return { stale: true, reason: 'stale_invalid_ticket' };
+    }
+    if (closed || ticket.rejectedAtStart || ticket.sessionGen !== sessionGen) {
+      return { stale: true, reason: 'stale_session_closed' };
+    }
+    if (ticket.worldGen !== worldGen) {
+      return { stale: true, reason: 'stale_world_changed' };
+    }
+    if (ticket.key.startsWith('window:') && ticket.windowStackGen !== windowStackGen) {
+      return { stale: true, reason: 'stale_window_stack_changed' };
+    }
+    if ((closedGenByKey.get(ticket.key) || 0) !== ticket.closeGen) {
+      return { stale: true, reason: 'stale_target_closed' };
+    }
+    if (latestByKey.get(ticket.key) !== ticket.seq) {
+      return { stale: true, reason: 'stale_superseded' };
+    }
+    return { stale: false, reason: 'ok' };
+  }
+
+  return {
+    begin,
+    supersede,
+    invalidateTarget,
+    invalidateWindowStack,
+    invalidateWorld,
+    closeSession,
+    check,
+    get currentSeq() { return nextSeq; },
+    get worldGen() { return worldGen; },
+    get sessionGen() { return sessionGen; },
+    get closed() { return closed; },
+  };
+}
+
+// P1-05: Concurrent active-session lease registry (shared storage + BroadcastChannel + heartbeat TTL + memory fallback).
+const ACTIVE_SESSION_STORAGE_PREFIX = 'nova_active_session_v1:';
+const DEFAULT_SESSION_LEASE_TTL_MS = 15000;
+const DEFAULT_SESSION_HEARTBEAT_MS = 5000;
+const DEFAULT_SIBLING_PROBE_MS = 40;
+const SHARED_MEMORY_SESSION_LEASES = new Map();
+
+function resolveDefaultStorage() {
+  try {
+    if (typeof globalThis.localStorage !== 'undefined' && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    // Storage access blocked (e.g. restricted iframe or private mode).
+  }
+  return null;
+}
+
+function createActiveSessionRegistry({
+  gameId,
+  storageImpl,
+  broadcastChannelImpl,
+  sharedMemoryLeases,
+  leaseTtlMs = DEFAULT_SESSION_LEASE_TTL_MS,
+  heartbeatMs = DEFAULT_SESSION_HEARTBEAT_MS,
+  probeTimeoutMs = DEFAULT_SIBLING_PROBE_MS,
+  nowFn = () => Date.now(),
+} = {}) {
+  const safeGameId = String(gameId || '');
+  const keyPrefix = `${ACTIVE_SESSION_STORAGE_PREFIX}${safeGameId}:`;
+  const storage = storageImpl !== undefined ? storageImpl : resolveDefaultStorage();
+  const BroadcastCtor = broadcastChannelImpl !== undefined
+    ? broadcastChannelImpl
+    : (typeof globalThis.BroadcastChannel === 'function' ? globalThis.BroadcastChannel : null);
+  let memLeases = sharedMemoryLeases instanceof Map ? sharedMemoryLeases : null;
+  if (!memLeases) {
+    if (!SHARED_MEMORY_SESSION_LEASES.has(safeGameId)) {
+      SHARED_MEMORY_SESSION_LEASES.set(safeGameId, new Map());
+    }
+    memLeases = SHARED_MEMORY_SESSION_LEASES.get(safeGameId);
+  }
+  const ttl = Number.isFinite(leaseTtlMs) && leaseTtlMs > 0 ? leaseTtlMs : DEFAULT_SESSION_LEASE_TTL_MS;
+  const hbInterval = Number.isFinite(heartbeatMs) && heartbeatMs > 0 ? heartbeatMs : DEFAULT_SESSION_HEARTBEAT_MS;
+  const probeMs = Number.isFinite(probeTimeoutMs) && probeTimeoutMs >= 0 ? probeTimeoutMs : DEFAULT_SIBLING_PROBE_MS;
+
+  let ownedSessionId = null;
+  let heartbeatTimer = null;
+  let channel = null;
+
+  function makeStorageKey(sidStr) {
+    return `${keyPrefix}${sidStr}`;
+  }
+
+  function writeLease(sidStr) {
+    const now = nowFn();
+    const record = { gameId: safeGameId, sessionId: sidStr, updatedAt: now, expiresAt: now + ttl };
+    memLeases.set(sidStr, record);
+    if (storage) {
+      try {
+        storage.setItem(makeStorageKey(sidStr), JSON.stringify(record));
+      } catch {
+        // Fallback to memLeases + BroadcastChannel if storage quota/access fails.
+      }
+    }
+    return record;
+  }
+
+  function removeLease(sidStr) {
+    memLeases.delete(sidStr);
+    if (storage) {
+      try {
+        storage.removeItem(makeStorageKey(sidStr));
+      } catch {
+        // Ignore storage errors on cleanup.
+      }
+    }
+  }
+
+  function listActiveSessions(excludeSessionId = null) {
+    const now = nowFn();
+    const active = new Set();
+    for (const [sid, rec] of Array.from(memLeases.entries())) {
+      if (!rec || typeof rec.expiresAt !== 'number' || rec.expiresAt <= now) {
+        memLeases.delete(sid);
+        continue;
+      }
+      if (sid !== excludeSessionId) {
+        active.add(sid);
+      }
+    }
+    if (storage) {
+      try {
+        const keys = [];
+        for (let i = 0; i < storage.length; ++i) {
+          const k = storage.key(i);
+          if (typeof k === 'string' && k.startsWith(keyPrefix)) {
+            keys.push(k);
+          }
+        }
+        for (const k of keys) {
+          const raw = storage.getItem(k);
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch {
+            parsed = null;
+          }
+          if (!parsed || typeof parsed.sessionId !== 'string' || typeof parsed.expiresAt !== 'number' ||
+              parsed.expiresAt <= now) {
+            storage.removeItem(k);
+            continue;
+          }
+          if (parsed.sessionId !== excludeSessionId) {
+            active.add(parsed.sessionId);
+          }
+        }
+      } catch {
+        // Ignore storage enumeration failures; memLeases remains authoritative fallback.
+      }
+    }
+    return active;
+  }
+
+  function ensureChannel() {
+    if (channel || !BroadcastCtor) return channel;
+    try {
+      channel = new BroadcastCtor(`nova_active_sessions_v1:${safeGameId}`);
+      channel.onmessage = ev => {
+        const msg = ev?.data;
+        if (!msg || typeof msg !== 'object' || msg.gameId !== safeGameId) return;
+        if (msg.type === 'nova_session_ping' && ownedSessionId && msg.fromSessionId !== ownedSessionId) {
+          writeLease(ownedSessionId);
+          try {
+            channel.postMessage({
+              type: 'nova_session_pong',
+              gameId: safeGameId,
+              sessionId: ownedSessionId,
+              replyTo: msg.fromSessionId || '',
+            });
+          } catch {
+            // Ignore closed channel errors.
+          }
+        }
+      };
+    } catch {
+      channel = null;
+    }
+    return channel;
+  }
+
+  function acquireLease(sidStr) {
+    const id = String(sidStr || '');
+    if (!id) return false;
+    if (ownedSessionId && ownedSessionId !== id) {
+      releaseLease(ownedSessionId);
+    }
+    ownedSessionId = id;
+    writeLease(id);
+    ensureChannel();
+    if (!heartbeatTimer) {
+      heartbeatTimer = setInterval(() => {
+        if (ownedSessionId) {
+          writeLease(ownedSessionId);
+        }
+      }, hbInterval);
+      if (typeof heartbeatTimer?.unref === 'function') {
+        heartbeatTimer.unref();
+      }
+    }
+    return true;
+  }
+
+  function heartbeat(sidStr) {
+    const id = String(sidStr || ownedSessionId || '');
+    if (!id) return false;
+    writeLease(id);
+    return true;
+  }
+
+  function releaseLease(sidStr) {
+    const id = String(sidStr || ownedSessionId || '');
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (channel) {
+      try {
+        channel.close?.();
+      } catch {
+        // Ignore close errors.
+      }
+      channel = null;
+    }
+    if (id) {
+      removeLease(id);
+    }
+    if (!sidStr || sidStr === ownedSessionId) {
+      ownedSessionId = null;
+    }
+  }
+
+  async function discoverActiveSiblings(selfSessionId) {
+    const selfId = String(selfSessionId || ownedSessionId || '');
+    const active = listActiveSessions(selfId);
+    if (!BroadcastCtor) {
+      return active;
+    }
+    let probeCh = null;
+    try {
+      probeCh = new BroadcastCtor(`nova_active_sessions_v1:${safeGameId}`);
+      await new Promise(resolve => {
+        probeCh.onmessage = ev => {
+          const msg = ev?.data;
+          if (msg && msg.type === 'nova_session_pong' && msg.gameId === safeGameId &&
+              typeof msg.sessionId === 'string' && msg.sessionId.length > 0 && msg.sessionId !== selfId) {
+            active.add(msg.sessionId);
+          }
+        };
+        try {
+          probeCh.postMessage({
+            type: 'nova_session_ping',
+            gameId: safeGameId,
+            fromSessionId: selfId,
+          });
+        } catch {
+          resolve();
+          return;
+        }
+        setTimeout(resolve, probeMs);
+      });
+    } catch {
+      // Ignore BroadcastChannel probe failures and return storage/memory leases.
+    } finally {
+      try {
+        probeCh?.close?.();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    return active;
+  }
+
+  return {
+    acquireLease,
+    heartbeat,
+    releaseLease,
+    listActiveSessions,
+    discoverActiveSiblings,
+    get ownedSessionId() { return ownedSessionId; },
+    get hasPersistentStorage() { return Boolean(storage); },
+  };
+}
+
+// C23-01: Single-attribution cross-restart crash marker store (IndexedDB transaction with safe memory fallback).
+function createSessionCrashStore({
+  gameId,
+  buildId,
+  artifactDigest,
+  indexedDBImpl,
+  sharedMemoryStore,
+  activeSessionRegistry,
+}) {
+  const idb = indexedDBImpl !== undefined ? indexedDBImpl : (typeof globalThis.indexedDB !== 'undefined' ? globalThis.indexedDB : null);
+  const dbName = 'nova_diag_markers_v1';
+  const memMarkers = sharedMemoryStore?.markers instanceof Map ? sharedMemoryStore.markers : new Map();
+  const memDedup = sharedMemoryStore?.dedup instanceof Set ? sharedMemoryStore.dedup : new Set();
+  let storageAvailable = Boolean(idb);
+  let unavailableReason = storageAvailable ? null : 'storage_unavailable';
+  let dbPromise = null;
+  let pageSession = null;
+
+  function makeKey(sidStr) {
+    return `${gameId}|${artifactDigest}|${sidStr}`;
+  }
+
+  function openDb() {
+    if (!idb) return Promise.resolve(null);
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise(resolve => {
+      try {
+        const req = idb.open(dbName, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('markers')) db.createObjectStore('markers', { keyPath: 'key' });
+          if (!db.objectStoreNames.contains('dedup')) db.createObjectStore('dedup', { keyPath: 'key' });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => {
+          storageAvailable = false;
+          unavailableReason = 'storage_unavailable';
+          resolve(null);
+        };
+      } catch {
+        storageAvailable = false;
+        unavailableReason = 'storage_unavailable';
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  }
+
+  function idbGetAll(store) {
+    return new Promise((resolve, reject) => {
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function idbGet(store, key) {
+    return new Promise((resolve, reject) => {
+      const req = store.get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function reconcileAndBeginSession(newSessionIdStr, { activeSiblingSessions, sessionRegistry = activeSessionRegistry } = {}) {
+    const siblings = new Set();
+    if (activeSiblingSessions && typeof activeSiblingSessions[Symbol.iterator] === 'function') {
+      for (const sid of activeSiblingSessions) {
+        if (typeof sid === 'string' && sid.length > 0 && sid !== newSessionIdStr) {
+          siblings.add(sid);
+        }
+      }
+    }
+    if (activeSessionRegistry && typeof activeSessionRegistry.discoverActiveSiblings === 'function') {
+      const discovered = await activeSessionRegistry.discoverActiveSiblings(newSessionIdStr);
+      for (const sid of discovered) {
+        if (typeof sid === 'string' && sid.length > 0 && sid !== newSessionIdStr) {
+          siblings.add(sid);
+        }
+      }
+    }
+    const attributed = [];
+    let corruptedCount = 0;
+    let duplicateSuppressed = 0;
+    const newKey = makeKey(newSessionIdStr);
+    const activeRec = {
+      key: newKey,
+      v: 1,
+      gameId,
+      buildId,
+      artifactDigest,
+      sessionId: newSessionIdStr,
+      active: true,
+      confirmedCrash: false,
+      cleanShutdown: false,
+      firstError: null,
+    };
+    activeRec.checksum = computeCrashMarkerChecksum(activeRec);
+
+    const db = await openDb();
+    pageSession = { db, activeRec, confirmed: false };
+    // A suspended sibling may have resumed between our probe and the marker transaction.
+    function refreshSiblings() {
+      for (const id of sessionRegistry?.listActiveSessions?.(newSessionIdStr) || []) siblings.add(id);
+    }
+    if (!db) {
+      refreshSiblings();
+      for (const [k, rec] of Array.from(memMarkers.entries())) {
+        if (rec.gameId !== gameId || siblings.has(rec.sessionId)) continue;
+        const insp = inspectCrashMarkerRecord(rec);
+        if (!insp.ok) {
+          ++corruptedCount;
+          memMarkers.delete(k);
+          continue;
+        }
+        const dedupKey = `${rec.gameId}|${rec.artifactDigest}|${rec.sessionId}`;
+        if (rec.confirmedCrash || (rec.active && !rec.cleanShutdown)) {
+          if (memDedup.has(dedupKey)) {
+            ++duplicateSuppressed;
+          } else {
+            memDedup.add(dedupKey);
+            attributed.push({
+              kind: rec.confirmedCrash ? 'confirmed_crash' : 'unclean_exit',
+              sessionId: rec.sessionId,
+              buildId: rec.buildId,
+              artifactDigest: rec.artifactDigest,
+              crossVersion: rec.buildId !== buildId || rec.artifactDigest !== artifactDigest,
+              firstError: rec.firstError,
+            });
+          }
+        }
+        memMarkers.delete(k);
+      }
+      memMarkers.set(newKey, activeRec);
+      return {
+        crossRestartAttributionAvailable: false,
+        unavailableReason: unavailableReason || 'storage_unavailable',
+        attributed,
+        corruptedCount,
+        duplicateSuppressed,
+      };
+    }
+
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['markers', 'dedup'], 'readwrite');
+        const mStore = tx.objectStore('markers');
+        const dStore = tx.objectStore('dedup');
+        idbGetAll(mStore).then(async rows => {
+          refreshSiblings();
+          for (const rec of rows) {
+            if (rec?.gameId !== gameId || siblings.has(rec?.sessionId)) continue;
+            const insp = inspectCrashMarkerRecord(rec);
+            if (!insp.ok) {
+              ++corruptedCount;
+              mStore.delete(rec.key);
+              continue;
+            }
+            const dedupKey = `${rec.gameId}|${rec.artifactDigest}|${rec.sessionId}`;
+            const seen = await idbGet(dStore, dedupKey);
+            if (rec.confirmedCrash || (rec.active && !rec.cleanShutdown)) {
+              if (seen) {
+                ++duplicateSuppressed;
+              } else {
+                dStore.put({ key: dedupKey, attributedAtBuildId: buildId });
+                attributed.push({
+                  kind: rec.confirmedCrash ? 'confirmed_crash' : 'unclean_exit',
+                  sessionId: rec.sessionId,
+                  buildId: rec.buildId,
+                  artifactDigest: rec.artifactDigest,
+                  crossVersion: rec.buildId !== buildId || rec.artifactDigest !== artifactDigest,
+                  firstError: rec.firstError,
+                });
+              }
+            }
+            mStore.delete(rec.key);
+          }
+          mStore.put(activeRec);
+        }).catch(reject);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('tx_aborted'));
+      });
+      return {
+        crossRestartAttributionAvailable: true,
+        unavailableReason: null,
+        attributed,
+        corruptedCount,
+        duplicateSuppressed,
+      };
+    } catch {
+      storageAvailable = false;
+      unavailableReason = 'storage_transaction_failed';
+      pageSession.db = null;
+      memMarkers.set(newKey, activeRec);
+      return {
+        crossRestartAttributionAvailable: false,
+        unavailableReason,
+        attributed,
+        corruptedCount,
+        duplicateSuppressed,
+      };
+    }
+  }
+
+  async function recordConfirmedError(sessionIdStr, code, rawMessage) {
+    const key = makeKey(sessionIdStr);
+    if (pageSession?.activeRec.key === key) pageSession.confirmed = true;
+    const redacted = redactJsErrorSummary(code, rawMessage);
+    const db = await openDb();
+    if (!db) {
+      const rec = memMarkers.get(key);
+      if (rec && inspectCrashMarkerRecord(rec).ok) {
+        if (!rec.firstError) rec.firstError = redacted;
+        rec.confirmedCrash = true;
+        rec.cleanShutdown = false;
+        rec.checksum = computeCrashMarkerChecksum(rec);
+        memMarkers.set(key, rec);
+      }
+      return redacted;
+    }
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['markers'], 'readwrite');
+        const mStore = tx.objectStore('markers');
+        idbGet(mStore, key).then(rec => {
+          if (rec && inspectCrashMarkerRecord(rec).ok) {
+            if (!rec.firstError) rec.firstError = redacted;
+            rec.confirmedCrash = true;
+            rec.cleanShutdown = false;
+            rec.checksum = computeCrashMarkerChecksum(rec);
+            mStore.put(rec);
+          }
+        }).catch(reject);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('tx_aborted'));
+      });
+    } catch {
+      // Never throw on diagnostic error recording.
+    }
+    return redacted;
+  }
+
+  // pagehide may be the last turn before eviction. Queue the whole single-key
+  // transaction synchronously, without waiting for a read callback or heartbeat.
+  // Only the owner mutates its marker. Confirmed errors take precedence even
+  // when their transaction has not yet completed.
+  function setPageActive(sessionIdStr, active) {
+    if (!pageSession || pageSession.activeRec.key !== makeKey(sessionIdStr) || pageSession.confirmed) return;
+    const { db, activeRec } = pageSession;
+    if (!db) {
+      if (active) memMarkers.set(activeRec.key, activeRec);
+      else memMarkers.delete(activeRec.key);
+      return;
+    }
+    try {
+      const tx = db.transaction(['markers'], 'readwrite');
+      const markers = tx.objectStore('markers');
+      if (active) markers.put(activeRec);
+      else markers.delete(activeRec.key);
+      tx.commit?.();
+    } catch {
+      storageAvailable = false;
+      unavailableReason = 'storage_transaction_failed';
+    }
+  }
+
+  async function endSessionCleanly(sessionIdStr) {
+    const key = makeKey(sessionIdStr);
+    const db = await openDb();
+    if (!db) {
+      const rec = memMarkers.get(key);
+      if (rec && inspectCrashMarkerRecord(rec).ok && !rec.confirmedCrash) {
+        memMarkers.delete(key);
+      }
+      return;
+    }
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(['markers'], 'readwrite');
+        const mStore = tx.objectStore('markers');
+        idbGet(mStore, key).then(rec => {
+          if (rec && inspectCrashMarkerRecord(rec).ok && !rec.confirmedCrash) {
+            mStore.delete(key);
+          }
+        }).catch(reject);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('tx_aborted'));
+      });
+    } catch {
+      // Interrupted cleanup leaves marker for next boot to handle deterministically.
+    }
+  }
+
+  return {
+    reconcileAndBeginSession,
+    recordConfirmedError,
+    setPageActive,
+    endSessionCleanly,
+    get crossRestartAttributionAvailable() { return storageAvailable; },
+    get unavailableReason() { return unavailableReason; },
+  };
+}
+
+function verifyCapabilityAgreement(manifest) {
+  const config = NOVA_WEB_HOST_CONFIG;
+  const caps = manifest?.capabilityTable;
+  if (!caps) return failure('missing_capability_table');
+  if (manifest.schemaVersion !== 1 || manifest.engineABI !== 1) return failure('unsupported_version');
+  if (!isValidBuildId(config.buildId) || !isValidBuildId(manifest.buildId)) {
+    return failure('invalid_build_id');
+  }
+  if (manifest.buildId !== config.buildId || manifest.projectName !== config.projectName ||
+      manifest.gameId !== config.gameId) {
+    return failure('build_mismatch');
+  }
+  if (manifest.runtimeMode !== 'runtime-2d') return failure('runtime_mode_mismatch');
+  if (config.simulationMode !== 'script-driven') return failure('simulation_mode_mismatch');
+  if (manifest.delivery && manifest.delivery.simulationMode !== 'script-driven') {
+    return failure('simulation_mode_mismatch');
+  }
+  if (manifest.webScriptProfile && manifest.webScriptProfile !== config.webScriptProfile) {
+    return failure('script_profile_mismatch');
+  }
+  if (manifest.scriptBackend && manifest.scriptBackend !== config.scriptBackend) {
+    return failure('script_backend_mismatch');
+  }
+  if (config.apiSchemaSha256 && manifest.apiSchemaSha256 && manifest.apiSchemaSha256 !== config.apiSchemaSha256) {
+    return failure('api_schema_mismatch');
+  }
+  if (config.webScriptProfile === 'nano-aot' && config.aotProgramId) {
+    const spm = manifest.staticProgramManifest;
+    if (!spm || spm.programId !== config.aotProgramId ||
+        spm.apiSchemaSha256 !== config.apiSchemaSha256 ||
+        spm.programHash !== config.aotProgramHash ||
+        !HEX64_RE.test(spm.programHash)) {
+      return failure('static_program_manifest_mismatch');
+    }
+  }
+  if (manifest.target !== config.target || caps.target !== config.target) return failure('target_mismatch');
+  if (manifest.profile !== config.profile || caps.profile !== config.profile) return failure('profile_mismatch');
+  if (caps.scriptProfile !== config.scriptProfile) return failure('script_profile_mismatch');
+  if (caps.dynamicScriptAllowed !== config.dynamicScriptAllowed) {
+    return failure('dynamic_script_capability_mismatch');
+  }
+  if (caps.gpuBackend !== config.gpuBackend || caps.jitAllowed !== false ||
+      !Array.isArray(caps.abis) || caps.abis.length !== 1 || caps.abis[0] !== 'wasm32') {
+    return failure('platform_capability_mismatch');
+  }
+  const allowed = caps.allowedRepresentations;
+  if (caps.programRepresentation !== config.programRepresentation || !Array.isArray(allowed) ||
+      !allowed.includes(config.programRepresentation) ||
+      (!config.dynamicScriptAllowed && allowed.some(kind => kind !== 'DataOnly' && kind !== 'StaticAotOnly'))) {
+    return failure('program_representation_mismatch');
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+function tryLoadDynamicScript(manifest, scriptId) {
+  const agreement = verifyCapabilityAgreement(manifest);
+  if (!agreement.ok) {
+    return { loaded: false, reason: agreement.reason };
+  }
+  if (NOVA_WEB_HOST_CONFIG.webScriptProfile === 'nano-aot') {
+    return { loaded: false, reason: 'dynamic_script_refused_by_nano_aot_profile', scriptId };
+  }
+  if (!NOVA_WEB_HOST_CONFIG.dynamicScriptAllowed) {
+    return { loaded: false, reason: 'dynamic_script_refused_by_static_profile', scriptId };
+  }
+  return { loaded: false, reason: 'use_window_novaRuntime2D_tryReload', scriptId };
+}
+
+async function readBytes(base, path, limit, signal) {
+  const response = await fetch(new URL(path, base), {
+    mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
+  });
+  if (!response.ok || !response.body) throw failure('artifact_unavailable', path);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      await reader.cancel();
+      throw failure('size_limit_exceeded', path);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
+function artifact(manifest, path, bundleId) {
+  if (!Array.isArray(manifest.artifacts)) throw failure('missing_artifacts');
+  const entries = manifest.artifacts.filter(entry => entry?.path === path);
+  const entry = entries[0];
+  if (entries.length !== 1 || entry.bundleId !== bundleId ||
+      !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes <= 0 ||
+      typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) {
+    throw failure('invalid_artifact_record', path);
+  }
+  return entry;
+}
+
+async function sha256HexBytes(bytes) {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function checkedBytes(base, entry, signal) {
+  const bytes = await readBytes(base, entry.path, entry.sizeBytes, signal);
+  if (bytes.length !== entry.sizeBytes) throw failure('size_mismatch', entry.path);
+  const digest = await sha256HexBytes(bytes);
+  if (digest !== entry.sha256) throw failure('hash_mismatch', entry.path);
+  return bytes;
+}
+
+function decodeUtf8(bytes, reason) {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw failure(reason);
+  }
+}
+
+function decodeJson(bytes, reason) {
+  try {
+    return JSON.parse(decodeUtf8(bytes, reason));
+  } catch (err) {
+    if (err?.ok === false) throw err;
+    throw failure(reason);
+  }
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function allocUtf8(mod, text) {
+  const s = String(text || '');
+  const len = mod.lengthBytesUTF8(s);
+  const ptr = mod._malloc(len + 1);
+  if (!ptr) throw failure('wasm_oom');
+  mod.stringToUTF8(s, ptr, len + 1);
+  return { ptr, len };
+}
+
+function resolveKeyCode(ev) {
+  if (ev.code && KEY_MAP[ev.code]) return KEY_MAP[ev.code];
+  const k = String(ev.key || '');
+  if (k === ' ') return KEY_MAP.Space;
+  if (k === 'Enter') return KEY_MAP.Enter;
+  if (k === 'Escape') return KEY_MAP.Escape;
+  if (k === 'ArrowLeft') return KEY_MAP.ArrowLeft;
+  if (k === 'ArrowRight') return KEY_MAP.ArrowRight;
+  if (k === 'ArrowUp') return KEY_MAP.ArrowUp;
+  if (k === 'ArrowDown') return KEY_MAP.ArrowDown;
+  const up = k.toUpperCase();
+  const byLetter = KEY_MAP['Key' + up];
+  return byLetter || 0;
+}
+
+async function bootWebHost(base) {
+  if (!globalThis.crypto?.subtle) return failure('secure_context_required');
+  if (!globalThis.WebAssembly) return failure('wasm_unavailable');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const config = NOVA_WEB_HOST_CONFIG;
+    const manifestBytes = await readBytes(base, 'build-manifest.json', 4 * 1024 * 1024, controller.signal);
+    const manifest = decodeJson(manifestBytes, 'invalid_manifest');
+    const agreement = verifyCapabilityAgreement(manifest);
+    if (!agreement.ok) return agreement;
+
+    const bootstrap = artifact(manifest, 'content/bootstrap.pak', 'bootstrap');
+    const rmlArt = artifact(manifest, config.uiRmlPath, 'bootstrap');
+    const rcssArt = artifact(manifest, config.uiRcssPath, 'bootstrap');
+    const scriptArt = config.scriptAssetPath ? artifact(manifest, config.scriptAssetPath, 'bootstrap') : null;
+    const zhHansArt = config.localeZhHansPath ? artifact(manifest, config.localeZhHansPath, 'bootstrap') : null;
+    const enUsArt = config.localeEnUsPath ? artifact(manifest, config.localeEnUsPath, 'bootstrap') : null;
+    const zhHantArt = config.localeZhHantPath ? artifact(manifest, config.localeZhHantPath, 'bootstrap') : null;
+    const spritePngArt = config.spritePngPath ? artifact(manifest, config.spritePngPath, 'bootstrap') : null;
+    const vfxJsonArt = config.vfxJsonPath ? artifact(manifest, config.vfxJsonPath, 'bootstrap') : null;
+    const wasmArt = artifact(manifest, config.wasmModule, 'shell');
+
+    if (config.simulationMode === 'script-driven' && config.webScriptProfile !== 'nano-aot' && !scriptArt) {
+      return failure('missing_required_script');
+    }
+
+    const pack = manifest.subpackages?.bootstrap;
+    if (pack?.root !== bootstrap.path || pack.sha256 !== bootstrap.sha256 ||
+        bootstrap.sha256 !== config.bootstrapSha256 || pack.sizeBytes !== bootstrap.sizeBytes ||
+        !Array.isArray(pack.dependencies) || pack.dependencies.length !== 0) {
+      return failure('bootstrap_manifest_mismatch');
+    }
+    if (rmlArt.sha256 !== config.uiRmlSha256 || rcssArt.sha256 !== config.uiRcssSha256 ||
+        (scriptArt && scriptArt.sha256 !== config.scriptAssetSha256) ||
+        (zhHansArt && zhHansArt.sha256 !== config.localeZhHansSha256) ||
+        (enUsArt && enUsArt.sha256 !== config.localeEnUsSha256) ||
+        (zhHantArt && zhHantArt.sha256 !== config.localeZhHantSha256) ||
+        (spritePngArt && spritePngArt.sha256 !== config.spritePngSha256) ||
+        (vfxJsonArt && vfxJsonArt.sha256 !== config.vfxJsonSha256)) {
+      return failure('asset_manifest_mismatch');
+    }
+    if (bootstrap.sizeBytes > 16 * 1024 * 1024 || wasmArt.sizeBytes > 128 * 1024 * 1024) {
+      return failure('size_limit_exceeded');
+    }
+
+    const bundle = decodeJson(await checkedBytes(base, bootstrap, controller.signal), 'invalid_bootstrap');
+    if (bundle?.bundleId !== 'bootstrap' || bundle.buildId !== config.buildId ||
+        bundle.projectName !== config.projectName || bundle.gameId !== config.gameId ||
+        bundle.profile !== config.profile || bundle.runtimeMode !== 'runtime-2d') {
+      return failure('bootstrap_identity_mismatch');
+    }
+    // C22-01: Three-way simulationMode agreement across manifest, host config, and bootstrap.pak.
+    if (config.simulationMode !== 'script-driven' ||
+        manifest.delivery?.simulationMode !== 'script-driven' ||
+        bundle.runtime2d?.simulationMode !== 'script-driven') {
+      return failure('simulation_mode_mismatch');
+    }
+    if (config.apiSchemaSha256 && bundle.apiSchemaSha256 && bundle.apiSchemaSha256 !== config.apiSchemaSha256) {
+      return failure('api_schema_mismatch');
+    }
+    if (config.webScriptProfile === 'nano-aot' && config.aotProgramId) {
+      const bspm = bundle.staticProgramManifest;
+      if (!bspm || bspm.programId !== config.aotProgramId ||
+          bspm.apiSchemaSha256 !== config.apiSchemaSha256 ||
+          bspm.programHash !== config.aotProgramHash) {
+        return failure('static_program_manifest_mismatch');
+      }
+    }
+
+    const scriptUtf8 = scriptArt
+      ? decodeUtf8(await checkedBytes(base, scriptArt, controller.signal), 'invalid_script_utf8')
+      : '';
+    const rmlUtf8 = decodeUtf8(await checkedBytes(base, rmlArt, controller.signal), 'invalid_rml_utf8');
+    const rcssUtf8 = decodeUtf8(await checkedBytes(base, rcssArt, controller.signal), 'invalid_rcss_utf8');
+    const zhHansUtf8 = zhHansArt
+      ? decodeUtf8(await checkedBytes(base, zhHansArt, controller.signal), 'invalid_locale_utf8')
+      : '';
+    const enUsUtf8 = enUsArt
+      ? decodeUtf8(await checkedBytes(base, enUsArt, controller.signal), 'invalid_locale_utf8')
+      : '';
+    const zhHantUtf8 = zhHantArt
+      ? decodeUtf8(await checkedBytes(base, zhHantArt, controller.signal), 'invalid_locale_utf8')
+      : '';
+    const spritePngBytes = spritePngArt
+      ? await checkedBytes(base, spritePngArt, controller.signal)
+      : null;
+    const vfxJsonUtf8 = vfxJsonArt
+      ? decodeUtf8(await checkedBytes(base, vfxJsonArt, controller.signal), 'invalid_vfx_json_utf8')
+      : '';
+    const wasmBytes = await checkedBytes(base, wasmArt, controller.signal);
+
+    if (!NOVA_WEB_EXECUTABLE) {
+      const compiled = await WebAssembly.compile(wasmBytes);
+      const meta = WebAssembly.Module.customSections(compiled, 'nova_meta');
+      if (meta.length !== 1 || new TextDecoder().decode(meta[0]) !== config.projectName + ':' + config.profile) {
+        return failure('wasm_identity_mismatch');
+      }
+      return failure('runtime_unavailable');
+    }
+
+    if (wasmArt.sha256 !== NOVA_WEB_EXECUTABLE.sha256) {
+      return failure('runtime_identity_mismatch');
+    }
+    const glueArt = artifact(manifest, 'nova_web_runtime2d.js', 'shell');
+    if (glueArt.sha256 !== NOVA_WEB_EXECUTABLE.glueSha256) {
+      return failure('glue_identity_mismatch');
+    }
+    await checkedBytes(base, glueArt, controller.signal);
+
+    return await startRuntime2D({
+      base,
+      manifest,
+      bundle,
+      wasmBytes,
+      scriptUtf8,
+      rmlUtf8,
+      rcssUtf8,
+      zhHansUtf8,
+      enUsUtf8,
+      zhHantUtf8,
+      spritePngBytes,
+      vfxJsonUtf8,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error?.ok === false) return error;
+    if (error instanceof WebAssembly.CompileError) return failure('invalid_wasm');
+    return failure(controller.signal.aborted ? 'load_timeout' : 'load_failed', String(error?.message || error));
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+let activeController = null;
+
+async function startRuntime2D({
+  base, manifest, bundle, wasmBytes,
+  scriptUtf8, rmlUtf8, rcssUtf8, zhHansUtf8, enUsUtf8, zhHantUtf8, spritePngBytes, vfxJsonBytes, vfxJsonUtf8, signal,
+  activeSessionRegistry: injectedSessionRegistry,
+  crashStore: injectedCrashStore,
+  fetchImpl,
+}) {
+  void vfxJsonBytes;
+  const hostFetch = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+  if (typeof document === 'undefined') return failure('canvas_unavailable');
+  const glCanvas = document.getElementById('nova-canvas');
+  if (!glCanvas) return failure('canvas_unavailable');
+
+  if (typeof globalThis.createNovaRuntime2D !== 'function') {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = new URL('nova_web_runtime2d.js', base).href;
+      script.integrity = NOVA_WEB_EXECUTABLE.integrity;
+      script.crossOrigin = 'anonymous';
+      script.onload = resolve;
+      script.onerror = () => reject(failure('glue_unavailable'));
+      signal.addEventListener('abort', () => reject(failure('load_timeout')), { once: true });
+      document.head.appendChild(script);
+    });
+  }
+  if (signal.aborted) return failure('load_timeout');
+
+  // Observe WebGL2 FBO bindings & clear/draw calls so normal presentation blits GPU->GPU
+  // (zero glReadPixels!), staying hooked across init + webglcontextrestored rebuilds until shutdown().
+  let capturedGl = null;
+  let fboTracker = null;
+  let loseContextExt = null;
+  let contextLost = false;
+  let pendingLostResolvers = [];
+  let pendingRestoredResolvers = [];
+  function attachFboTracker(ctx) {
+    if (!ctx.__novaFboTracker) {
+      const tracker = { currentDrawFbo: null, lastRenderedFbo: null };
+      ctx.__novaFboTracker = tracker;
+      const origBind = ctx.bindFramebuffer.bind(ctx);
+      const origDelete = ctx.deleteFramebuffer.bind(ctx);
+      ctx.bindFramebuffer = function hookedBindFramebuffer(target, fb) {
+        if (target === ctx.FRAMEBUFFER || target === ctx.DRAW_FRAMEBUFFER) {
+          tracker.currentDrawFbo = fb || null;
+        }
+        return origBind(target, fb);
+      };
+      ctx.deleteFramebuffer = function hookedDeleteFramebuffer(fb) {
+        if (fb) {
+          if (tracker.currentDrawFbo === fb) tracker.currentDrawFbo = null;
+          if (tracker.lastRenderedFbo === fb) tracker.lastRenderedFbo = null;
+        }
+        return origDelete(fb);
+      };
+      for (const method of [
+        'clear',
+        'clearBufferfv',
+        'clearBufferiv',
+        'clearBufferuiv',
+        'clearBufferfi',
+        'drawArrays',
+        'drawElements',
+        'drawArraysInstanced',
+        'drawElementsInstanced',
+        'drawRangeElements',
+      ]) {
+        if (typeof ctx[method] === 'function') {
+          const origFn = ctx[method].bind(ctx);
+          ctx[method] = function hookedRenderOp(...args) {
+            if (tracker.currentDrawFbo !== null) {
+              tracker.lastRenderedFbo = tracker.currentDrawFbo;
+            }
+            return origFn(...args);
+          };
+        }
+      }
+    }
+    return ctx.__novaFboTracker;
+  }
+  const origGetContext = glCanvas.getContext.bind(glCanvas);
+  glCanvas.getContext = function hookedGetContext(type, attrs) {
+    const ctx = origGetContext(type, attrs);
+    if (type === 'webgl2' && ctx) {
+      capturedGl = ctx;
+      fboTracker = attachFboTracker(ctx);
+    }
+    return ctx;
+  };
+
+  let mod;
+  try {
+    mod = await globalThis.createNovaRuntime2D({ wasmBinary: wasmBytes });
+  } catch (err) {
+    glCanvas.getContext = origGetContext;
+    throw err;
+  }
+  if (signal.aborted) {
+    glCanvas.getContext = origGetContext;
+    return failure('load_timeout');
+  }
+
+  const r2dMeta = bundle?.runtime2d || {};
+  const width = Number.isInteger(r2dMeta.width) ? r2dMeta.width : (glCanvas.width || 640);
+  const height = Number.isInteger(r2dMeta.height) ? r2dMeta.height : (glCanvas.height || 384);
+  glCanvas.width = width;
+  glCanvas.height = height;
+  const dpr = 1.0;
+  const levelId = Number.isInteger(r2dMeta.initialLevelId) ? r2dMeta.initialLevelId : 1;
+  const sceneName = typeof r2dMeta.initialSceneName === 'string' && r2dMeta.initialSceneName ? r2dMeta.initialSceneName : 'stage_01';
+  const initialLocale = typeof r2dMeta.initialLocale === 'string' && r2dMeta.initialLocale ? r2dMeta.initialLocale : 'zh-Hans';
+
+  const sessionRegistry = injectedSessionRegistry || createActiveSessionRegistry({
+    gameId: NOVA_WEB_HOST_CONFIG.gameId,
+  });
+  const existingActiveIds = sessionRegistry.listActiveSessions();
+  const sessionId = generateSessionId64(existingActiveIds);
+  const sessionParts = splitSessionId64(sessionId);
+  sessionRegistry.acquireLease(sessionParts.decimal);
+  const activeSiblingSessions = await sessionRegistry.discoverActiveSiblings(sessionParts.decimal);
+  const crashStore = injectedCrashStore || createSessionCrashStore({
+    gameId: NOVA_WEB_HOST_CONFIG.gameId,
+    buildId: NOVA_WEB_HOST_CONFIG.buildId,
+    artifactDigest: NOVA_WEB_EXECUTABLE?.sha256 || NOVA_WEB_HOST_CONFIG.bootstrapSha256,
+  });
+  const attributionReport = await crashStore.reconcileAndBeginSession(sessionParts.decimal, {
+    activeSiblingSessions,
+    sessionRegistry,
+  });
+
+  const allocs = {
+    sel: allocUtf8(mod, '#nova-canvas'),
+    game: allocUtf8(mod, NOVA_WEB_HOST_CONFIG.gameId),
+    scene: allocUtf8(mod, sceneName),
+    loc: allocUtf8(mod, initialLocale),
+    scr: scriptUtf8 ? allocUtf8(mod, scriptUtf8) : { ptr: 0, len: 0 },
+    rml: allocUtf8(mod, rmlUtf8),
+    rcss: allocUtf8(mod, rcssUtf8),
+    zhHans: zhHansUtf8 ? allocUtf8(mod, zhHansUtf8) : { ptr: 0, len: 0 },
+    enUs: enUsUtf8 ? allocUtf8(mod, enUsUtf8) : { ptr: 0, len: 0 },
+    zhHant: zhHantUtf8 ? allocUtf8(mod, zhHantUtf8) : { ptr: 0, len: 0 },
+    buildId: allocUtf8(mod, NOVA_WEB_HOST_CONFIG.buildId),
+  };
+  let initOk = 0;
+  try {
+    initOk = mod._nova_r2d_init(
+      allocs.sel.ptr, allocs.game.ptr, allocs.scene.ptr, allocs.loc.ptr,
+      levelId, width, height, dpr,
+      allocs.scr.ptr, allocs.scr.len,
+      allocs.rml.ptr, allocs.rml.len,
+      allocs.rcss.ptr, allocs.rcss.len,
+      allocs.zhHans.ptr, allocs.zhHans.len,
+      allocs.enUs.ptr, allocs.enUs.len,
+      allocs.zhHant.ptr, allocs.zhHant.len,
+      allocs.buildId.ptr, sessionParts.lo, sessionParts.hi
+    );
+  } finally {
+    for (const a of Object.values(allocs)) {
+      if (a.ptr) mod._free(a.ptr);
+    }
+  }
+  if (!initOk) {
+    glCanvas.getContext = origGetContext;
+    const detail = mod.UTF8ToString(mod._nova_r2d_last_error());
+    await crashStore.recordConfirmedError(sessionParts.decimal, 'boot_failed', detail);
+    sessionRegistry.releaseLease(sessionParts.decimal);
+    return failure('game_init_failed', detail);
+  }
+
+  function blitToCanvasGpuOnly() {
+    const targetFbo = fboTracker ? fboTracker.lastRenderedFbo : null;
+    if (contextLost || !capturedGl || !targetFbo || capturedGl.isContextLost()) return;
+    const gl = capturedGl;
+    const w = gl.drawingBufferWidth || glCanvas.width;
+    const h = gl.drawingBufferHeight || glCanvas.height;
+    if (w <= 0 || h <= 0) return;
+    const scissorWasEnabled = gl.isEnabled(gl.SCISSOR_TEST);
+    if (scissorWasEnabled) gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targetFbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    if (scissorWasEnabled) gl.enable(gl.SCISSOR_TEST);
+  }
+
+  const statusEl = document.getElementById('nova-status');
+  function updateStatusText(snap) {
+    if (!statusEl || !snap) return;
+    statusEl.dataset.reason = 'playing';
+    statusEl.textContent = `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · ${snap.hudLevelUtf8} · ${snap.hudScoreUtf8} · ${snap.hudStatusUtf8} · Tick ${snap.simTick}`;
+  }
+
+  let gpuBackpressureFrames = 0;
+  function getSnapshot() {
+    const snap = JSON.parse(mod.UTF8ToString(mod._nova_r2d_snapshot_json()));
+    snap.gpuBackpressureFrames = gpuBackpressureFrames;
+    return snap;
+  }
+
+  function finishFrame(result, operation) {
+    // FrameResult in runtime2d_main.cpp. Never replay dt or blit a stale FBO.
+    if (result === 2) {
+      ++gpuBackpressureFrames;
+      return getSnapshot();
+    }
+    if (result !== 1) {
+      throw new Error(operation + '_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+    }
+    blitToCanvasGpuOnly();
+    const snap = getSnapshot();
+    updateStatusText(snap);
+    return snap;
+  }
+
+  function renderFrame() {
+    return finishFrame(mod._nova_r2d_render(), 'render');
+  }
+
+  function presentWhenStopped() {
+    // While running, coalesce event-driven changes into the next rAF.
+    return loopRunning ? getSnapshot() : renderFrame();
+  }
+
+  function advanceFrame(dtSeconds) {
+    return finishFrame(mod._nova_r2d_advance_frame(Number(dtSeconds)), 'advance');
+  }
+
+  function stepFixed(count = 1) {
+    return finishFrame(mod._nova_r2d_step_fixed(count | 0), 'step');
+  }
+
+  // Explicit on-demand screenshot readback (ONLY synchronizes/reads when requested!).
+  async function readbackRgba() {
+    mod._nova_r2d_request_readback();
+    const ptr = mod._nova_r2d_consume_readback();
+    if (!ptr) {
+      throw new Error('readback_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+    }
+    const w = mod._nova_r2d_width();
+    const h = mod._nova_r2d_height();
+    const bytes = mod.HEAPU8.slice(ptr, ptr + w * h * 4);
+    const digest = await sha256HexBytes(bytes);
+    return { width: w, height: h, sha256: digest, rgbaBase64: bytesToBase64(bytes), bytes };
+  }
+
+  let backgroundMask = 0;
+  function inputBlocked() {
+    return Boolean(backgroundMask !== 0 || contextLost || (capturedGl && capturedGl.isContextLost()));
+  }
+
+  function feedKey(code, down, repeat = false, hostUs) {
+    if (inputBlocked()) return false;
+    const ts = splitHostTimestampUs(hostUs);
+    return Boolean(mod._nova_r2d_feed_key(code >>> 0, down ? 1 : 0, repeat ? 1 : 0, ts.hi, ts.lo));
+  }
+
+  function feedPointerMove(x, y, pointerId = 1, hostUs) {
+    if (inputBlocked()) return false;
+    const ts = splitHostTimestampUs(hostUs);
+    return Boolean(mod._nova_r2d_feed_pointer_move(Number(x), Number(y), (pointerId || 1) >>> 0, ts.hi, ts.lo));
+  }
+
+  function feedPointerButton(buttonCode, down, x, y, pointerId = 1, hostUs) {
+    if (inputBlocked()) return false;
+    const ts = splitHostTimestampUs(hostUs);
+    return Boolean(mod._nova_r2d_feed_pointer_button(
+      buttonCode >>> 0, down ? 1 : 0, Number(x), Number(y), (pointerId || 1) >>> 0, ts.hi, ts.lo
+    ));
+  }
+
+  function feedPointerCancel(pointerId = 1, x = 0, y = 0, isTouch = false, hostUs) {
+    if (contextLost || (capturedGl && capturedGl.isContextLost())) return false;
+    const ts = splitHostTimestampUs(hostUs);
+    return Boolean(mod._nova_r2d_feed_pointer_cancel(
+      pointerId >>> 0, Number(x), Number(y), ts.hi, ts.lo, isTouch ? 1 : 0
+    ));
+  }
+
+  function clickAt(x, y) {
+    if (inputBlocked()) return { ok: false, hit: false };
+    const res = mod._nova_r2d_click_pointer(x | 0, y | 0);
+    return { ok: res >= 0, hit: res > 0 };
+  }
+
+  function setLocale(tag) {
+    cancelAllPointers();
+    const a = allocUtf8(mod, tag);
+    try {
+      if (!mod._nova_r2d_set_locale(a.ptr)) {
+        throw new Error('set_locale_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+      }
+    } finally {
+      mod._free(a.ptr);
+    }
+    return presentWhenStopped();
+  }
+
+  const asyncRequests = createAsyncRequestTracker();
+
+  function makeStaleAsyncResult(reason, ticket) {
+    return {
+      ok: false,
+      stale: true,
+      reason,
+      requestSeq: ticket ? ticket.seq : 0,
+      lastError: reason,
+      snapshot: asyncRequests.closed ? null : getSnapshot(),
+    };
+  }
+
+  function loadLevel(nextLevelId, nextSceneName = 'stage_01') {
+    asyncRequests.invalidateWorld();
+    cancelAllPointers();
+    const a = allocUtf8(mod, nextSceneName);
+    try {
+      if (!mod._nova_r2d_load_level(nextLevelId >>> 0, a.ptr)) {
+        throw new Error('load_level_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+      }
+    } finally {
+      mod._free(a.ptr);
+    }
+    return presentWhenStopped();
+  }
+
+  function applySpritePngBytes(pngInput) {
+    const bytes = pngInput instanceof Uint8Array ? pngInput : new Uint8Array(pngInput || []);
+    let ptr = 0;
+    if (bytes.length > 0) {
+      ptr = mod._malloc(bytes.length);
+      if (!ptr) throw failure('wasm_oom');
+      mod.HEAPU8.set(bytes, ptr);
+    }
+    let ok = 0;
+    try {
+      ok = mod._nova_r2d_load_sprite_png(ptr, bytes.length);
+    } finally {
+      if (ptr) mod._free(ptr);
+    }
+    return { ok: Boolean(ok), stale: false, lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
+  }
+
+  function loadSpritePngBytes(pngInput) {
+    asyncRequests.supersede('sprite:primary');
+    return applySpritePngBytes(pngInput);
+  }
+
+  async function loadSpritePngUrl(relUrl) {
+    const ticket = asyncRequests.begin('sprite:primary');
+    const pre = asyncRequests.check(ticket);
+    if (pre.stale) return makeStaleAsyncResult(pre.reason, ticket);
+    const resp = await hostFetch(new URL(relUrl, base), { mode: 'same-origin', cache: 'no-store' });
+    const afterFetch = asyncRequests.check(ticket);
+    if (afterFetch.stale) return makeStaleAsyncResult(afterFetch.reason, ticket);
+    if (!resp.ok) {
+      return { ok: false, stale: false, requestSeq: ticket.seq, lastError: 'fetch_failed:' + resp.status, snapshot: getSnapshot() };
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    const afterBody = asyncRequests.check(ticket);
+    if (afterBody.stale) return makeStaleAsyncResult(afterBody.reason, ticket);
+    return { ...applySpritePngBytes(buf), requestSeq: ticket.seq };
+  }
+
+  function applyVfxJson(jsonText) {
+    const a = allocUtf8(mod, String(jsonText || ''));
+    let ok = 0;
+    try {
+      ok = mod._nova_r2d_load_vfx_json(a.ptr, a.len);
+    } finally {
+      mod._free(a.ptr);
+    }
+    return { ok: Boolean(ok), stale: false, lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
+  }
+
+  function loadVfxJson(jsonText) {
+    asyncRequests.supersede('vfx:primary');
+    return applyVfxJson(jsonText);
+  }
+
+  async function loadVfxJsonUrl(relUrl) {
+    const ticket = asyncRequests.begin('vfx:primary');
+    const pre = asyncRequests.check(ticket);
+    if (pre.stale) return makeStaleAsyncResult(pre.reason, ticket);
+    const resp = await hostFetch(new URL(relUrl, base), { mode: 'same-origin', cache: 'no-store' });
+    const afterFetch = asyncRequests.check(ticket);
+    if (afterFetch.stale) return makeStaleAsyncResult(afterFetch.reason, ticket);
+    if (!resp.ok) {
+      return { ok: false, stale: false, requestSeq: ticket.seq, lastError: 'fetch_failed:' + resp.status, snapshot: getSnapshot() };
+    }
+    const text = await resp.text();
+    const afterBody = asyncRequests.check(ticket);
+    if (afterBody.stale) return makeStaleAsyncResult(afterBody.reason, ticket);
+    return { ...applyVfxJson(text), requestSeq: ticket.seq };
+  }
+
+  function applyPushUiWindow(windowId, rmlText, mode = 'modal', rcssText = '') {
+    cancelAllPointers();
+    const idA = allocUtf8(mod, String(windowId || ''));
+    const rmlA = allocUtf8(mod, String(rmlText || ''));
+    const rcssA = rcssText ? allocUtf8(mod, String(rcssText)) : { ptr: 0, len: 0 };
+    const modeCode = mode === 'overlay' ? 0 : (mode === 'exclusive' ? 2 : 1);
+    let ok = 0;
+    try {
+      ok = mod._nova_r2d_push_ui_window(idA.ptr, rmlA.ptr, rmlA.len, rcssA.ptr, rcssA.len, modeCode);
+    } finally {
+      if (rcssA.ptr) mod._free(rcssA.ptr);
+      mod._free(rmlA.ptr);
+      mod._free(idA.ptr);
+    }
+    return { ok: Boolean(ok), stale: false, lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
+  }
+
+  function pushUiWindow(windowId, rmlText, mode = 'modal', rcssText = '') {
+    asyncRequests.supersede(`window:${String(windowId || '')}`);
+    return applyPushUiWindow(windowId, rmlText, mode, rcssText);
+  }
+
+  async function pushUiWindowUrl(windowId, rmlUrl, mode = 'modal', rcssUrl = '') {
+    const targetKey = `window:${String(windowId || '')}`;
+    const ticket = asyncRequests.begin(targetKey);
+    const pre = asyncRequests.check(ticket);
+    if (pre.stale) return makeStaleAsyncResult(pre.reason, ticket);
+    const rmlResp = await hostFetch(new URL(rmlUrl, base), { mode: 'same-origin', cache: 'no-store' });
+    const afterRmlFetch = asyncRequests.check(ticket);
+    if (afterRmlFetch.stale) return makeStaleAsyncResult(afterRmlFetch.reason, ticket);
+    if (!rmlResp.ok) {
+      return { ok: false, stale: false, requestSeq: ticket.seq, lastError: 'fetch_failed:' + rmlResp.status, snapshot: getSnapshot() };
+    }
+    const rmlText = await rmlResp.text();
+    const afterRmlBody = asyncRequests.check(ticket);
+    if (afterRmlBody.stale) return makeStaleAsyncResult(afterRmlBody.reason, ticket);
+    let rcssText = '';
+    if (rcssUrl) {
+      const rcssResp = await hostFetch(new URL(rcssUrl, base), { mode: 'same-origin', cache: 'no-store' });
+      const afterRcssFetch = asyncRequests.check(ticket);
+      if (afterRcssFetch.stale) return makeStaleAsyncResult(afterRcssFetch.reason, ticket);
+      if (!rcssResp.ok) {
+        return { ok: false, stale: false, requestSeq: ticket.seq, lastError: 'fetch_failed:' + rcssResp.status, snapshot: getSnapshot() };
+      }
+      rcssText = await rcssResp.text();
+      const afterRcssBody = asyncRequests.check(ticket);
+      if (afterRcssBody.stale) return makeStaleAsyncResult(afterRcssBody.reason, ticket);
+    }
+    return { ...applyPushUiWindow(windowId, rmlText, mode, rcssText), requestSeq: ticket.seq };
+  }
+
+  function popUiWindow() {
+    asyncRequests.invalidateWindowStack();
+    cancelAllPointers();
+    const ok = Boolean(mod._nova_r2d_pop_ui_window());
+    return { ok, lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
+  }
+
+  function closeUiWindow(windowId) {
+    asyncRequests.invalidateTarget(`window:${String(windowId || '')}`);
+    cancelAllPointers();
+    const idA = allocUtf8(mod, String(windowId || ''));
+    let ok = 0;
+    try {
+      ok = mod._nova_r2d_close_ui_window(idA.ptr);
+    } finally {
+      mod._free(idA.ptr);
+    }
+    return { ok: Boolean(ok), lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
+  }
+
+  if (spritePngBytes && spritePngBytes.length > 0) {
+    const initPngRes = loadSpritePngBytes(spritePngBytes);
+    if (!initPngRes.ok) {
+      sessionRegistry.releaseLease(sessionParts.decimal);
+      return failure('sprite_png_load_failed', initPngRes.lastError);
+    }
+  }
+  if (vfxJsonUtf8) {
+    const initVfxRes = loadVfxJson(vfxJsonUtf8);
+    if (!initVfxRes.ok) {
+      sessionRegistry.releaseLease(sessionParts.decimal);
+      return failure('vfx_json_load_failed', initVfxRes.lastError);
+    }
+  }
+
+  function tryReload(name, dasSource) {
+    if (NOVA_WEB_HOST_CONFIG.webScriptProfile === 'nano-aot') {
+      return { ok: false, reason: 'dynamic_script_refused_by_nano_aot_profile', snapshot: getSnapshot() };
+    }
+    if (!NOVA_WEB_HOST_CONFIG.dynamicScriptAllowed) {
+      return { ok: false, reason: 'dynamic_script_refused_by_static_profile', snapshot: getSnapshot() };
+    }
+    const nameA = allocUtf8(mod, String(name || 'reload.das'));
+    const srcA = allocUtf8(mod, String(dasSource || ''));
+    let ok = 0;
+    try {
+      ok = mod._nova_r2d_try_reload(nameA.ptr, srcA.ptr, srcA.len);
+    } finally {
+      mod._free(srcA.ptr);
+      mod._free(nameA.ptr);
+    }
+    return { ok: Boolean(ok), lastError: mod.UTF8ToString(mod._nova_r2d_last_error()), snapshot: getSnapshot() };
+  }
+
+  // Continuous requestAnimationFrame loop driving Kernel fixed-step with hidden-tab/blur protection.
+  let rafId = 0;
+  let loopRunning = false;
+  let lastRafMs = null;
+
+  function rafTick(nowMs) {
+    if (!loopRunning) return;
+    if (backgroundMask !== 0 || document.hidden || contextLost) {
+      lastRafMs = null;
+      rafId = requestAnimationFrame(rafTick);
+      return;
+    }
+    let dt = 0.0;
+    if (lastRafMs !== null && nowMs >= lastRafMs) {
+      // Kernel owns catch-up limits and records the full discarded wall time.
+      dt = (nowMs - lastRafMs) / 1000.0;
+    }
+    lastRafMs = nowMs;
+    try {
+      advanceFrame(dt);
+    } catch (err) {
+      loopRunning = false;
+      console.error('[NovaRuntime2D] rAF error:', err);
+      return;
+    }
+    rafId = requestAnimationFrame(rafTick);
+  }
+
+  function startLoop() {
+    if (loopRunning) return;
+    loopRunning = true;
+    lastRafMs = null;
+    rafId = requestAnimationFrame(rafTick);
+  }
+
+  function stopLoop() {
+    loopRunning = false;
+    lastRafMs = null;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  // Unified browser keyboard, pointer, blur, and visibilitychange wiring into InputSystem.
+  activeController?.abort();
+  const listeners = activeController = new AbortController();
+  const lopts = { signal: listeners.signal };
+
+  function toCanvasCoords(ev) {
+    const box = glCanvas.getBoundingClientRect();
+    const x = (ev.clientX - box.left) * (glCanvas.width / Math.max(1, box.width));
+    const y = (ev.clientY - box.top) * (glCanvas.height / Math.max(1, box.height));
+    return { x, y };
+  }
+
+  // Generic pointer/surface forwarding: Runtime2DApp + UiWindowStack + InputRouter own hit-testing,
+  // drag-out click cancellation, modal isolation, and surface-version invalidation (C22-03).
+  const activePointers = new Map();
+  let currentDpr = dpr;
+
+  function insideCanvas(pt) {
+    return pt.x >= 0 && pt.y >= 0 && pt.x < glCanvas.width && pt.y < glCanvas.height;
+  }
+
+  function readSafeAreaInsets() {
+    const cs = globalThis.getComputedStyle ? globalThis.getComputedStyle(document.documentElement) : null;
+    function parsePx(prop) {
+      if (!cs) return 0;
+      const v = parseFloat(cs.getPropertyValue(prop));
+      return Number.isFinite(v) && v >= 0 ? v : 0;
+    }
+    return {
+      top: parsePx('--nova-safe-area-top'),
+      bottom: parsePx('--nova-safe-area-bottom'),
+      left: parsePx('--nova-safe-area-left'),
+      right: parsePx('--nova-safe-area-right'),
+    };
+  }
+
+  function cancelAllPointers(hostUs) {
+    if (activePointers.size === 0) return;
+    const entries = Array.from(activePointers.entries());
+    activePointers.clear();
+    const canNotify = !(contextLost || (capturedGl && capturedGl.isContextLost()));
+    const ts = canNotify ? splitHostTimestampUs(hostUs) : null;
+    for (const [pointerId, info] of entries) {
+      if (glCanvas.hasPointerCapture?.(info.rawPointerId)) {
+        glCanvas.releasePointerCapture(info.rawPointerId);
+      }
+      if (canNotify) {
+        mod._nova_r2d_feed_pointer_cancel(
+          pointerId >>> 0, info.x, info.y, ts.hi, ts.lo, info.isTouch ? 1 : 0
+        );
+      }
+    }
+  }
+
+  function handlePointerCancel(ev) {
+    const pointerId = ev.pointerId || 1;
+    const tracked = activePointers.get(pointerId);
+    activePointers.delete(pointerId);
+    if (glCanvas.hasPointerCapture?.(ev.pointerId)) glCanvas.releasePointerCapture(ev.pointerId);
+    if (contextLost || (capturedGl && capturedGl.isContextLost())) return;
+    const pt = toCanvasCoords(ev);
+    const x = Number.isFinite(pt.x) ? pt.x : (tracked ? tracked.x : 0);
+    const y = Number.isFinite(pt.y) ? pt.y : (tracked ? tracked.y : 0);
+    const ts = splitHostTimestampUs();
+    mod._nova_r2d_feed_pointer_cancel(
+      pointerId >>> 0, x, y, ts.hi, ts.lo,
+      (ev.pointerType === 'touch' || (tracked && tracked.isTouch)) ? 1 : 0
+    );
+  }
+
+  function handleLostCaptureOrLeave(ev) {
+    const pointerId = ev.pointerId || 1;
+    const tracked = activePointers.get(pointerId);
+    if (!tracked) return;
+    if (ev.type === 'pointerleave' && glCanvas.hasPointerCapture?.(ev.pointerId)) return;
+    handlePointerCancel(ev);
+  }
+
+  function updateSurface(nextWidth, nextHeight, nextDpr, safeArea) {
+    cancelAllPointers();
+    const w = Math.max(64, Math.floor(Number.isFinite(nextWidth) ? nextWidth : glCanvas.width));
+    const h = Math.max(64, Math.floor(Number.isFinite(nextHeight) ? nextHeight : glCanvas.height));
+    const resolvedDpr = Number.isFinite(nextDpr) && nextDpr > 0 ? Number(nextDpr) : currentDpr;
+    const sa = safeArea && typeof safeArea === 'object' ? safeArea : readSafeAreaInsets();
+    const top = Number.isFinite(sa.top) && sa.top >= 0 ? Number(sa.top) : 0;
+    const bottom = Number.isFinite(sa.bottom) && sa.bottom >= 0 ? Number(sa.bottom) : 0;
+    const left = Number.isFinite(sa.left) && sa.left >= 0 ? Number(sa.left) : 0;
+    const right = Number.isFinite(sa.right) && sa.right >= 0 ? Number(sa.right) : 0;
+    if (!mod._nova_r2d_update_surface(w | 0, h | 0, resolvedDpr, top, bottom, left, right)) {
+      throw new Error('update_surface_failed:' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+    }
+    glCanvas.width = w | 0;
+    glCanvas.height = h | 0;
+    currentDpr = resolvedDpr;
+    return presentWhenStopped();
+  }
+
+  function handleSurfaceEvent() {
+    cancelAllPointers();
+    if (contextLost || (capturedGl && capturedGl.isContextLost())) return;
+    const w = Math.max(64, glCanvas.width | 0);
+    const h = Math.max(64, glCanvas.height | 0);
+    const nextDpr = Number.isFinite(globalThis.devicePixelRatio) && globalThis.devicePixelRatio > 0
+      ? Number(globalThis.devicePixelRatio) : currentDpr;
+    const sa = readSafeAreaInsets();
+    if (mod._nova_r2d_update_surface(w, h, nextDpr, sa.top, sa.bottom, sa.left, sa.right)) {
+      currentDpr = nextDpr;
+    }
+  }
+
+  glCanvas.addEventListener('pointercancel', handlePointerCancel, lopts);
+  glCanvas.addEventListener('lostpointercapture', handleLostCaptureOrLeave, lopts);
+  glCanvas.addEventListener('pointerleave', handleLostCaptureOrLeave, lopts);
+  window.addEventListener('resize', handleSurfaceEvent, lopts);
+  window.addEventListener('orientationchange', handleSurfaceEvent, lopts);
+  globalThis.visualViewport?.addEventListener?.('resize', handleSurfaceEvent, lopts);
+  listeners.signal.addEventListener('abort', () => cancelAllPointers(), { once: true });
+
+  glCanvas.addEventListener('pointermove', ev => {
+    if (inputBlocked()) return;
+    const pt = toCanvasCoords(ev);
+    const pointerId = ev.pointerId || 1;
+    const tracked = activePointers.get(pointerId);
+    if (tracked) {
+      tracked.x = pt.x;
+      tracked.y = pt.y;
+    }
+    const ts = splitHostTimestampUs();
+    mod._nova_r2d_feed_pointer_move(pt.x, pt.y, pointerId >>> 0, ts.hi, ts.lo);
+  }, lopts);
+
+  glCanvas.addEventListener('pointerdown', ev => {
+    if (inputBlocked()) return;
+    if (ev.pointerType === 'touch' && ev.isPrimary === false) return;
+    const pt = toCanvasCoords(ev);
+    if (!insideCanvas(pt)) return;
+    const pointerId = ev.pointerId || 1;
+    activePointers.set(pointerId, {
+      rawPointerId: ev.pointerId,
+      x: pt.x,
+      y: pt.y,
+      isTouch: ev.pointerType === 'touch',
+    });
+    if (ev.isTrusted) glCanvas.setPointerCapture?.(ev.pointerId);
+    const ts = splitHostTimestampUs();
+    mod._nova_r2d_feed_pointer_button(
+      resolvePointerButtonCode(ev), 1, pt.x, pt.y, pointerId >>> 0, ts.hi, ts.lo
+    );
+  }, lopts);
+
+  glCanvas.addEventListener('pointerup', ev => {
+    const pointerId = ev.pointerId || 1;
+    activePointers.delete(pointerId);
+    if (glCanvas.hasPointerCapture?.(ev.pointerId)) glCanvas.releasePointerCapture(ev.pointerId);
+    if (inputBlocked()) return;
+    const pt = toCanvasCoords(ev);
+    const ts = splitHostTimestampUs();
+    mod._nova_r2d_feed_pointer_button(
+      resolvePointerButtonCode(ev), 0, pt.x, pt.y, pointerId >>> 0, ts.hi, ts.lo
+    );
+  }, lopts);
+
+  window.addEventListener('keydown', ev => {
+    if (inputBlocked() || ev.isComposing || ev.keyCode === 229) return;
+    const code = resolveKeyCode(ev);
+    if (!code) return;
+    if (code === KEY_MAP.Space || code === KEY_MAP.ArrowUp || code === KEY_MAP.ArrowDown ||
+        code === KEY_MAP.ArrowLeft || code === KEY_MAP.ArrowRight) {
+      ev.preventDefault();
+    }
+    if (code === KEY_MAP.KeyP && !ev.repeat) {
+      cancelAllPointers();
+      const cur = getSnapshot();
+      mod._nova_r2d_set_paused(cur.paused ? 0 : 1);
+    }
+    feedKey(code, true, Boolean(ev.repeat));
+  }, lopts);
+
+  window.addEventListener('keyup', ev => {
+    if (inputBlocked()) return;
+    const code = resolveKeyCode(ev);
+    if (!code) return;
+    feedKey(code, false, false);
+  }, lopts);
+
+  // C05-01 / C22-03: Map blur/visibility/pagehide/pageshow to independent PAL SuspendReason bits.
+  function setSuspendReason(reasonBit, active, hostUs) {
+    const bit = reasonBit >>> 0;
+    const wasBlocked = backgroundMask !== 0;
+    if (active) backgroundMask = (backgroundMask | bit) >>> 0;
+    else backgroundMask = (backgroundMask & ~bit) >>> 0;
+    const isBlocked = backgroundMask !== 0;
+    if (isBlocked) {
+      lastRafMs = null;
+      if (!wasBlocked) cancelAllPointers(hostUs);
+    }
+    const ts = splitHostTimestampUs(hostUs);
+    const ok = Boolean(mod._nova_r2d_set_suspend_reason(bit, active ? 1 : 0, ts.hi, ts.lo));
+    if (wasBlocked !== isBlocked) {
+      onNovaLifecycle(isBlocked ? 'background' : 'foreground');
+    }
+    return ok;
+  }
+  window.addEventListener('blur', () => setSuspendReason(SUSPEND_REASON.BLUR, true), lopts);
+  window.addEventListener('focus', () => setSuspendReason(SUSPEND_REASON.BLUR, false), lopts);
+  let inPageCache = false;
+  window.addEventListener('pagehide', ev => {
+    inPageCache = ev?.persisted === true;
+    // A frozen document cannot renew a lease or reply to BroadcastChannel.
+    // Disarm its marker before dropping the lease, even if it is never restored.
+    crashStore.setPageActive(sessionParts.decimal, false);
+    sessionRegistry.releaseLease(sessionParts.decimal);
+    setSuspendReason(SUSPEND_REASON.PAGE_SUSPEND, true);
+  }, lopts);
+  window.addEventListener('pageshow', ev => {
+    if (ev?.persisted === true && inPageCache && !asyncRequests.closed) {
+      inPageCache = false;
+      sessionRegistry.acquireLease(sessionParts.decimal);
+      crashStore.setPageActive(sessionParts.decimal, true);
+    }
+    setSuspendReason(SUSPEND_REASON.PAGE_SUSPEND, false);
+  }, lopts);
+  document.addEventListener('visibilitychange', () => setSuspendReason(SUSPEND_REASON.HIDDEN, Boolean(document.hidden)), lopts);
+  setSuspendReason(SUSPEND_REASON.HIDDEN, Boolean(document.hidden));
+
+  // C23-01: Redacted JS error & unhandledrejection hooks (never persist raw stacks or arbitrary objects).
+  window.addEventListener('error', ev => {
+    void crashStore.recordConfirmedError(sessionParts.decimal, 'js_uncaught_error', String(ev?.message || 'uncaught'));
+  }, lopts);
+  window.addEventListener('unhandledrejection', ev => {
+    const reasonMsg = typeof ev?.reason === 'string' ? ev.reason : String(ev?.reason?.message || 'rejection');
+    void crashStore.recordConfirmedError(sessionParts.decimal, 'js_unhandled_rejection', reasonMsg);
+  }, lopts);
+
+  // WebGL2 context loss & restoration listeners (WIRE-04 / REC-13).
+  let deviceRebuildPending = false;
+  function handleContextLost(ev) {
+    if (ev && typeof ev.preventDefault === 'function') {
+      ev.preventDefault();
+    }
+    cancelAllPointers();
+    deviceRebuildPending = false;
+    contextLost = true;
+    lastRafMs = null;
+    if (fboTracker) {
+      fboTracker.currentDrawFbo = null;
+      fboTracker.lastRenderedFbo = null;
+    }
+    mod._nova_r2d_context_lost();
+    if (statusEl) {
+      statusEl.dataset.reason = 'context_lost';
+      statusEl.textContent = `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Context Lost (waiting for restore)`;
+    }
+    onNovaLifecycle('context_lost');
+    const snap = getSnapshot();
+    const resolvers = pendingLostResolvers;
+    pendingLostResolvers = [];
+    for (const resolve of resolvers) {
+      resolve({ ok: true, event: 'webglcontextlost', snapshot: snap });
+    }
+  }
+
+  function rebuildDevice() {
+    lastRafMs = null;
+    if (fboTracker) {
+      fboTracker.currentDrawFbo = null;
+      fboTracker.lastRenderedFbo = null;
+    }
+    const restoredOk = Boolean(mod._nova_r2d_context_restored());
+    deviceRebuildPending = !restoredOk;
+    let snap = null;
+    let errDetail = '';
+    if (restoredOk) {
+      contextLost = false;
+      try {
+        snap = presentWhenStopped();
+      } catch (err) {
+        errDetail = String(err?.message || err);
+      }
+      onNovaLifecycle('context_restored');
+    } else {
+      errDetail = mod.UTF8ToString(mod._nova_r2d_last_error());
+      snap = getSnapshot();
+      if (statusEl) {
+        statusEl.dataset.reason = 'context_restore_failed';
+        statusEl.textContent = `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Restore Failed (${errDetail})`;
+      }
+    }
+    return { ok: restoredOk && !errDetail, lastError: errDetail, snapshot: snap || getSnapshot() };
+  }
+
+  function handleContextRestored() {
+    const result = rebuildDevice();
+    const resolvers = pendingRestoredResolvers;
+    pendingRestoredResolvers = [];
+    for (const resolve of resolvers) {
+      resolve({ event: 'webglcontextrestored', ...result });
+    }
+  }
+
+  glCanvas.addEventListener('webglcontextlost', handleContextLost, lopts);
+  glCanvas.addEventListener('webglcontextrestored', handleContextRestored, lopts);
+
+  function ensureLoseContextExtension() {
+    if (loseContextExt) return loseContextExt;
+    const gl = capturedGl || origGetContext('webgl2');
+    if (!gl || gl.isContextLost()) return null;
+    loseContextExt = gl.getExtension('WEBGL_lose_context');
+    return loseContextExt;
+  }
+
+  function triggerContextLoss(timeoutMs = 5000) {
+    const ext = ensureLoseContextExtension();
+    if (!ext) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'webgl_lose_context_unavailable',
+        snapshot: getSnapshot(),
+      });
+    }
+    if (contextLost) {
+      return Promise.resolve({
+        ok: true,
+        alreadyLost: true,
+        snapshot: getSnapshot(),
+      });
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({ ok: false, reason: 'context_lost_timeout', snapshot: getSnapshot() });
+        }
+      }, timeoutMs);
+      pendingLostResolvers.push(res => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        }
+      });
+      ext.loseContext();
+    });
+  }
+
+  function triggerContextRestore(timeoutMs = 5000) {
+    // A live GL context won't emit a second restore event. Retry only the failed
+    // engine rebuild, once per request, even if the loss was spontaneous.
+    if (deviceRebuildPending && !listeners.signal.aborted && capturedGl && !capturedGl.isContextLost()) {
+      return Promise.resolve(rebuildDevice());
+    }
+    if (!loseContextExt) {
+      return Promise.resolve({
+        ok: false,
+        reason: 'webgl_lose_context_unavailable',
+        snapshot: getSnapshot(),
+      });
+    }
+    if (!contextLost) {
+      return Promise.resolve({
+        ok: true,
+        alreadyRestored: true,
+        snapshot: getSnapshot(),
+      });
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve({ ok: false, reason: 'context_restored_timeout', snapshot: getSnapshot() });
+        }
+      }, timeoutMs);
+      pendingRestoredResolvers.push(res => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        }
+      });
+      loseContextExt.restoreContext();
+    });
+  }
+
+  function contextRecoveryState() {
+    const snap = getSnapshot();
+    const gl = snap?.webgl2 || {};
+    return {
+      contextLost: Boolean(contextLost || snap?.deviceLost || gl.contextLost),
+      contextLostCount: Number(gl.contextLostCount || 0),
+      contextRestoredCount: Number(gl.contextRestoredCount || 0),
+      deviceGeneration: Number(gl.deviceGeneration || 0),
+      rejectedLostSubmits: Number(gl.rejectedLostSubmits || 0),
+      hasLoseContextExtension: Boolean(loseContextExt || ensureLoseContextExtension()),
+    };
+  }
+
+  // Render initial frame on GPU (0 WaitIdle, 0 readback) and start rAF loop.
+  const initialSnapshot = renderFrame();
+  startLoop();
+
+  const api = {
+    ok: true,
+    reason: 'playing',
+    config: NOVA_WEB_HOST_CONFIG,
+    manifest,
+    sessionId: sessionParts.decimal,
+    sessionIdParts: { lo: sessionParts.lo, hi: sessionParts.hi },
+    activeSiblingSessions: Array.from(activeSiblingSessions),
+    crashAttribution: attributionReport,
+    glInfo: initialSnapshot.webgl2,
+    snapshot: getSnapshot,
+    advanceFrame,
+    step: stepFixed,
+    render: renderFrame,
+    readbackRgba,
+    startLoop,
+    stopLoop,
+    feedKey,
+    feedPointerMove,
+    feedPointerButton,
+    feedPointerCancel,
+    setSuspendReason,
+    focusLost() {
+      setSuspendReason(SUSPEND_REASON.HOST_SUSPEND, true);
+      return getSnapshot();
+    },
+    focusGained() {
+      setSuspendReason(SUSPEND_REASON.HOST_SUSPEND, false);
+      return getSnapshot();
+    },
+    setPaused(paused) {
+      cancelAllPointers();
+      mod._nova_r2d_set_paused(paused ? 1 : 0);
+      return getSnapshot();
+    },
+    setLocale,
+    loadLevel,
+    click: clickAt,
+    restart() {
+      asyncRequests.invalidateWorld();
+      cancelAllPointers();
+      if (!mod._nova_r2d_restart()) throw new Error('restart_failed');
+      return presentWhenStopped();
+    },
+    tryReload,
+    loadSpritePngBytes,
+    loadSpritePngUrl,
+    loadVfxJson,
+    loadVfxJsonUrl,
+    pushUiWindow,
+    pushUiWindowUrl,
+    popUiWindow,
+    closeUiWindow,
+    triggerContextLoss,
+    triggerContextRestore,
+    contextRecoveryState,
+    updateSurface,
+    resize(w, h, nextDpr = 1.0) {
+      return updateSurface(w, h, nextDpr, readSafeAreaInsets());
+    },
+    shutdown() {
+      asyncRequests.closeSession();
+      stopLoop();
+      listeners.abort();
+      glCanvas.getContext = origGetContext;
+      if (fboTracker) {
+        fboTracker.currentDrawFbo = null;
+        fboTracker.lastRenderedFbo = null;
+      }
+      loseContextExt = null;
+      sessionRegistry.releaseLease(sessionParts.decimal);
+      void crashStore.endSessionCleanly(sessionParts.decimal);
+      onNovaLifecycle('terminate');
+      return JSON.parse(mod.UTF8ToString(mod._nova_r2d_shutdown()));
+    },
+  };
+
+  globalThis.__novaRuntime2D = api;
+  onNovaLifecycle('boot');
+  return { ok: true, reason: 'playing', snapshot: initialSnapshot };
+}
+
+// NOVA_OVERLAY_BEGIN:web_lifecycle
+function onNovaLifecycle(eventName) {
+  return { target: NOVA_WEB_HOST_CONFIG.target, event: eventName };
+}
+// NOVA_OVERLAY_END:web_lifecycle
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    NOVA_WEB_HOST_CONFIG,
+    SUSPEND_REASON,
+    splitHostTimestampUs,
+    isValidBuildId,
+    generateSessionId64,
+    splitSessionId64,
+    redactJsErrorSummary,
+    inspectCrashMarkerRecord,
+    createAsyncRequestTracker,
+    createActiveSessionRegistry,
+    createSessionCrashStore,
+    startRuntime2D,
+    verifyCapabilityAgreement,
+    tryLoadDynamicScript,
+    bootWebHost,
+    onNovaLifecycle,
+  };
+}
+
+if (typeof document !== 'undefined' && document.currentScript?.hasAttribute('data-nova-boot')) {
+  const status = document.getElementById('nova-status');
+  globalThis.__novaRuntime2DReady = bootWebHost(document.currentScript.src).then(result => {
+    if (result.ok) return result;
+    globalThis.__novaRuntime2D = result;
+    if (status) {
+      status.dataset.reason = result.reason;
+      status.textContent = result.reason === 'runtime_unavailable'
+        ? 'The exported package contains metadata only. No game runtime is available.'
+        : 'Game package verification failed (' + result.reason + ').';
+    }
+    return result;
+  });
+}

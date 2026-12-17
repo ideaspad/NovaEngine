@@ -1,0 +1,27 @@
+// NovaEngine macOS Metal + AOT Host Template (Zero STL)
+// BuildId: {{BUILD_ID}} | Profile: {{PROFILE}}
+#include <stdint.h>
+
+namespace nova::macos_host {
+
+struct MacOsHostCaps {
+    const char* gpuBackend;
+    const char* scriptMode;
+    int jitAllowed;
+    const char* architectures;
+};
+
+static constexpr MacOsHostCaps kCaps = {
+    "Metal",
+    "{{SCRIPT_PROFILE}}",
+    0,
+    "arm64+x86_64",
+};
+
+// NOVA_OVERLAY_BEGIN:macos_lifecycle
+static void OnMacOsLifecycle(uint32_t eventCode) noexcept {
+    (void)eventCode;
+}
+// NOVA_OVERLAY_END:macos_lifecycle
+
+} // namespace nova::macos_host

@@ -1,0 +1,16 @@
+{
+  "templateVersion": "1.0.0",
+  "target": "android",
+  "displayName": "Android Gradle + Jetpack GameActivity + NDK (arm64-v8a / armeabi-v7a)",
+  "requiredToolchain": ["android-ndk", "gradle", "apksigner"],
+  "overlaySlots": ["android_permissions", "android_gradle_ext"],
+  "requiredFiles": ["AndroidManifest.xml", "build.gradle", "CMakeLists.txt", "nova_android_entry.cpp"],
+  "supportedAbis": ["arm64-v8a", "armeabi-v7a"],
+  "lifecycleEvents": ["boot", "background", "foreground", "terminate", "low_memory", "orientation"],
+  "files": [
+    {"src": "AndroidManifest.xml.tmpl", "dst": "AndroidManifest.xml"},
+    {"src": "build.gradle.tmpl", "dst": "build.gradle"},
+    {"src": "CMakeLists.txt.tmpl", "dst": "CMakeLists.txt"},
+    {"src": "nova_android_entry.cpp.tmpl", "dst": "nova_android_entry.cpp"}
+  ]
+}

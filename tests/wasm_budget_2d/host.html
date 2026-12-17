@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <title>NovaEngine P0-5 Web 2D WASM Budget Harness</title>
+  <style>
+    body { margin: 0; background: #0f172a; color: #f8fafc; font-family: sans-serif; }
+    canvas { display: block; image-rendering: pixelated; }
+    #nova-canvas { position: absolute; left: 0; top: 0; width: 640px; height: 384px; }
+    #nova-present { position: relative; width: 640px; height: 384px; }
+  </style>
+</head>
+<body>
+  <canvas id="nova-canvas" width="640" height="384"></canvas>
+  <canvas id="nova-present" width="640" height="384"></canvas>
+  <script type="module" src="./host_runtime.js"></script>
+</body>
+</html>

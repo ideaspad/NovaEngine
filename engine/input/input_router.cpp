@@ -1,0 +1,1650 @@
+#include "input_router.hpp"
+
+#include <math.h>
+
+namespace nova::input {
+namespace {
+constexpr uint32_t kCaptureCount = kMaxCaptures;
+constexpr uint32_t kContextCount = kMaxContexts;
+Error Bad(ErrorCode code, const char* message, uint32_t position = 0) {
+    return {code, "InputRouter", message, position};
+}
+Error WrongSource() {
+    return Bad(ErrorCode::InvalidState, "input source or session mismatch");
+}
+Error ReentrantError() {
+    return Bad(ErrorCode::InvalidState, "reentrant callback forbidden");
+}
+struct CallbackGuard {
+    bool& flag;
+    explicit CallbackGuard(bool& target) noexcept : flag(target) {
+        flag = true;
+    }
+    ~CallbackGuard() noexcept {
+        flag = false;
+    }
+    CallbackGuard(const CallbackGuard&) = delete;
+    CallbackGuard& operator=(const CallbackGuard&) = delete;
+};
+struct Control {
+    Sample sample{};
+    uint8_t physical = 0;
+    uint8_t latch = 0;
+    bool analogLatch = false;
+};
+struct Context {
+    uint64_t id = 0;
+    int32_t priority = 0;
+    ContextBlockMode mode{};
+    uint64_t mask = 0;
+};
+struct Capture {
+    PointerEvent pointer{};
+    uint32_t code = 0;
+    DeviceKind kind{};
+    bool clickEligible = false;
+    bool active = false;
+};
+struct Buffer {
+    uint64_t expires = 0;
+    bool consumed = false;
+    uint64_t pressTick = 0;
+};
+struct Rebind {
+    RebindState state{};
+    uint32_t index = 0;
+    uint32_t escape = 0;
+    uint64_t deadline = 0;
+    DeviceId device{};
+    uint32_t code = 0;
+    bool Active() const {
+        return state == RebindState::WaitingDown || state == RebindState::WaitingUp;
+    }
+};
+int32_t Quantize(float x, bool pointer) {
+    // Keep pointer coordinates in signed Q24.8. Limit oversized host
+    // coordinates before conversion. Ordinary actions are signed Q15.
+    const float limit = pointer ? 8000000.0f : 1.0f;
+    x = x > limit ? limit : (x < -limit ? -limit : x);
+    const float scaled = x * (pointer ? 256.0f : 32767.0f);
+    return int32_t(scaled + (scaled < 0 ? -0.5f : 0.5f));
+}
+uint8_t ControlBit(const InputBinding& b, uint32_t code) {
+    if (!code) {
+        return 0;
+    }
+    if (code == b.primaryCode) {
+        return 1;
+    }
+    if (code == b.negativeCode) {
+        return 2;
+    }
+    if (code == b.upCode) {
+        return 4;
+    }
+    if (code == b.downCode) {
+        return 8;
+    }
+    return 0;
+}
+Vec2 Composite(uint8_t mask) {
+    return {float(bool(mask & 1)) - float(bool(mask & 2)), float(bool(mask & 8)) - float(bool(mask & 4))};
+}
+} // namespace
+const ActionSnapshot* ActionFrame::Find(ActionId id) const {
+    for (uint32_t i = 0; i < m_count; ++i) {
+        if (m_actions[i].action == id) {
+            return &m_actions[i];
+        }
+    }
+    return nullptr;
+}
+
+struct RouterState {
+    InputSource mode{};
+    InputScope scope{};
+    RouteHooks hooks{};
+    camera::ScreenLayout layout{};
+    RawQueue queue;
+    ActionMap map;
+    ActionFrame next{};
+    ActionFrame candidate{};
+    ActionFrame published{};
+    StepPhase phase = StepPhase::Idle;
+    bool inCallback = false;
+    bool logicalReady = false;
+    bool edgeOverflow = false;
+    bool uiCommandOverflow = false;
+    bool latchNextFocusReset = false;
+    uint64_t routerResyncs = 0;
+    uint64_t routerDropped = 0;
+    uint64_t contextRevision = 1;
+    uint64_t tokenCounter = 0;
+    uint64_t lastInjectedTick = 0;
+    uint32_t actionIndex[kMaxBindings]{};
+    Control controls[kMaxBindings][kDeviceLimit]{};
+    Buffer buffers[kMaxActions]{};
+    Buffer candidateBuffersSnapshot[kMaxActions]{};
+    bool candidateConsumed[kMaxActions]{};
+    bool consumedPublished[kMaxActions]{};
+    UiCommandRecord nextUiCommands[kMaxUiCommands]{};
+    uint32_t nextUiCount = 0;
+    UiCommandRecord candidateUiCommands[kMaxUiCommands]{};
+    uint32_t candidateUiCount = 0;
+    uint32_t candidateUiCursor = 0;
+    UiCommandRecord publishedUiCommands[kMaxUiCommands]{};
+    uint32_t publishedUiCount = 0;
+    uint32_t publishedUiCursor = 0;
+    Context contexts[kContextCount]{};
+    Capture captures[kCaptureCount]{};
+    Rebind rebind{};
+    RouterMetrics metrics{};
+    uint32_t activeDevices = 0;
+    uint32_t peakDeviceCount = 0;
+    uint32_t peakCaptureCount = 0;
+    uint32_t peakContextCount = 0;
+    uint32_t peakEdgeCount = 0;
+    uint32_t peakUiCommandCount = 0;
+
+    RouteStamp Stamp() const {
+        const uint64_t nextTick = (phase == StepPhase::Idle) ? (published.m_tick + 1) : (candidate.m_tick + 1);
+        return {scope, nextTick, layout.metricsRevision, contextRevision, map.Revision()};
+    }
+    void Setup() {
+        next.m_scope = candidate.m_scope = published.m_scope = scope;
+        next.m_count = candidate.m_count = published.m_count = uint32_t(map.Actions().Size());
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            next.m_actions[i].action = map.Actions()[i].actionId;
+            next.m_actions[i].pointer = map.Actions()[i].type == ActionValueType::Pointer;
+            candidate.m_actions[i] = next.m_actions[i];
+            published.m_actions[i] = next.m_actions[i];
+        }
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            actionIndex[i] = map.ActionIndex(map.Bindings()[i].actionId);
+        }
+    }
+    void UpdateCapturePeak() noexcept {
+        uint32_t count = 0;
+        for (const auto& c : captures) {
+            if (c.active) {
+                ++count;
+            }
+        }
+        if (count > peakCaptureCount) {
+            peakCaptureCount = count;
+        }
+    }
+    void UpdateContextPeak() noexcept {
+        uint32_t count = 0;
+        for (const auto& c : contexts) {
+            if (c.id) {
+                ++count;
+            }
+        }
+        if (count > peakContextCount) {
+            peakContextCount = count;
+        }
+    }
+    uint64_t CallHitTest(Vec2 designPos) {
+        if (!hooks.hitTest) {
+            return 0;
+        }
+        ++metrics.hitTestCalls;
+        CallbackGuard guard(inCallback);
+        return hooks.hitTest(hooks.context, designPos);
+    }
+    void CallRecord(const RawEvent& raw) {
+        if (!hooks.record) {
+            return;
+        }
+        ++metrics.recordCallbacks;
+        CallbackGuard guard(inCallback);
+        hooks.record(hooks.context, raw);
+    }
+    void Notify(const PointerEvent& e) {
+        if (hooks.pointer) {
+            ++metrics.pointerCallbacks;
+            CallbackGuard guard(inCallback);
+            hooks.pointer(hooks.context, e);
+        }
+        if (hooks.emitUiCommand) {
+            UiCommandRecord cmd{};
+            bool emitted = false;
+            {
+                ++metrics.uiCommandCallbacks;
+                CallbackGuard guard(inCallback);
+                emitted = hooks.emitUiCommand(hooks.context, e, cmd);
+            }
+            if (emitted) {
+                cmd.world = scope.world;
+                cmd.targetTick = e.tick ? e.tick : Stamp().targetTick;
+                cmd.sourceSequence = e.sequence;
+                if (!cmd.target) {
+                    cmd.target = e.target;
+                }
+                if (nextUiCount == kMaxUiCommands) {
+                    uiCommandOverflow = true;
+                } else {
+                    nextUiCommands[nextUiCount++] = cmd;
+                    if (nextUiCount > peakUiCommandCount) {
+                        peakUiCommandCount = nextUiCount;
+                    }
+                }
+            }
+        }
+    }
+    bool Blocked(uint32_t index) const {
+        const Context* top = nullptr;
+        for (const auto& c : contexts) {
+            if (!c.id || !(c.mask & (uint64_t(1) << index))) {
+                continue;
+            }
+            if (!top || c.priority > top->priority || (c.priority == top->priority && c.id > top->id)) {
+                top = &c;
+            }
+        }
+        return top && top->mode != ContextBlockMode::PassThrough;
+    }
+    void Update(uint32_t index, uint64_t sequence, bool cancel = false) {
+        const auto& def = map.Actions()[index];
+        Sample result{};
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            ++metrics.bindingsVisited;
+            if (actionIndex[i] != index) {
+                continue;
+            }
+            for (const auto& c : controls[i]) {
+                Aggregate(result, c.sample, def.aggregate);
+            }
+        }
+        if (def.aggregate == AggregateMode::SumClamp) {
+            result.value = LimitMagnitude(result.value);
+            if (result.value.LengthSquared() == 0) {
+                result.held = false;
+            }
+        }
+        auto& a = next.m_actions[index];
+        a.x = Quantize(result.value.x, a.pointer);
+        a.y = Quantize(result.value.y, a.pointer);
+        if (a.held == result.held) {
+            return;
+        }
+        if (next.m_edgeCount == ActionFrame::kEdgeCapacity) {
+            edgeOverflow = true;
+            return;
+        }
+        a.held = result.held;
+        const auto kind = a.held ? EdgeKind::Press : (cancel ? EdgeKind::Cancel : EdgeKind::Release);
+        next.m_edges[next.m_edgeCount++] = {def.actionId, sequence, kind};
+        if (next.m_edgeCount > peakEdgeCount) {
+            peakEdgeCount = next.m_edgeCount;
+        }
+        if (a.held) {
+            a.justPressed = true;
+            if (def.bufferTicks) {
+                uint64_t last = published.m_tick;
+                buffers[index] = {last > UINT64_MAX - def.bufferTicks ? UINT64_MAX : last + def.bufferTicks, false,
+                                  last + 1};
+            }
+        } else {
+            a.justReleased = true;
+            a.heldTicks = 0;
+            if (cancel) {
+                buffers[index] = {};
+            }
+        }
+    }
+    bool PointerBlocked(DeviceKind kind, uint32_t code) const {
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            const auto& binding = map.Bindings()[i];
+            if (binding.device == kind && ControlBit(binding, code)) {
+                return Blocked(actionIndex[i]);
+            }
+        }
+        return false;
+    }
+    void ReleaseGamePointerControl(DeviceId device, DeviceKind kind, uint32_t code, uint64_t seq) {
+        const Capture* remaining = nullptr;
+        for (const auto& p : captures) {
+            if (p.active && p.pointer.device == device && !p.pointer.target && p.code == code &&
+                (!remaining || p.pointer.sequence > remaining->pointer.sequence)) {
+                remaining = &p;
+            }
+        }
+        RawEvent raw{};
+        raw.source = kind;
+        raw.sequence = seq;
+        raw.event.device = device;
+        raw.event.code = code;
+        if (remaining) {
+            raw.event.value = remaining->pointer.logical;
+            raw.event.kind = EventKind::TouchMove;
+            ControlEvent(raw, true);
+        } else {
+            raw.event.kind = EventKind::Cancel;
+            ControlEvent(raw, false);
+        }
+    }
+    void CancelPointers(uint64_t seq, uint32_t device = kNoSlot, bool blockedOnly = false, bool cancelUi = false) {
+        for (auto& c : captures) {
+            if (!c.active || (device != kNoSlot && c.pointer.device.index != device)) {
+                continue;
+            }
+            if (blockedOnly && (c.pointer.target ? !cancelUi : !PointerBlocked(c.kind, c.code))) {
+                continue;
+            }
+            c.pointer.kind = EventKind::Cancel;
+            c.pointer.sequence = seq;
+            c.pointer.tick = Stamp().targetTick;
+            c.pointer.clickEligible = false;
+            c.clickEligible = false;
+            c.active = false;
+            queue.ClearPressedPointer(c.pointer.device, c.pointer.pointer);
+            Notify(c.pointer);
+        }
+    }
+    void ClearAction(uint32_t index, uint64_t seq, bool latch) {
+        // Discard edges that have not reached First. Only a previously
+        // published hold has a corresponding consumer to cancel.
+        uint32_t keep = 0;
+        auto& action = next.m_actions[index];
+        for (uint32_t i = 0; i < next.m_edgeCount; ++i) {
+            if (next.m_edges[i].action != action.action) {
+                next.m_edges[keep++] = next.m_edges[i];
+            }
+        }
+        next.m_edgeCount = keep;
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            if (actionIndex[i] == index) {
+                for (auto& c : controls[i]) {
+                    const auto kind = map.Bindings()[i].device;
+                    if (latch && kind != DeviceKind::Touch && kind != DeviceKind::Mouse) {
+                        c.latch = c.physical;
+                        c.analogLatch = c.analogLatch || c.sample.value.LengthSquared() > 0;
+                        c.sample = {};
+                    } else {
+                        c = {};
+                    }
+                }
+            }
+        }
+        buffers[index] = {};
+        action = published.m_actions[index];
+        action.justPressed = false;
+        action.justReleased = false;
+        action.buffered = false;
+        Update(index, seq, true);
+    }
+    void Reset(uint64_t seq, bool latch = false) {
+        CancelPointers(seq);
+        queue.ClearAllPressedPointers();
+        next.m_edgeCount = 0;
+        nextUiCount = 0;
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            ClearAction(i, seq, latch);
+        }
+        if (rebind.Active()) {
+            rebind.state = RebindState::Canceled;
+        }
+    }
+    void Disconnect(uint32_t device, uint64_t seq) {
+        CancelPointers(seq, device);
+        if (rebind.Active() && rebind.device.index == device) {
+            rebind.state = RebindState::Canceled;
+        }
+        bool changed[kMaxActions]{};
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            auto& c = controls[i][device];
+            if (c.sample.binding || c.physical) {
+                changed[actionIndex[i]] = true;
+            }
+            c = {};
+        }
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            if (changed[i]) {
+                buffers[i] = {};
+                Update(i, seq, true);
+            }
+        }
+    }
+    void ClearPointerControls(uint64_t seq) {
+        bool changed[kMaxActions]{};
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            auto kind = map.Bindings()[i].device;
+            if (kind != DeviceKind::Mouse && kind != DeviceKind::Touch) {
+                continue;
+            }
+            for (auto& control : controls[i]) {
+                if (control.sample.binding || control.physical) {
+                    changed[actionIndex[i]] = true;
+                }
+                control = {};
+            }
+        }
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            if (changed[i]) {
+                if (next.m_actions[i].pointer) {
+                    ClearAction(i, seq, false);
+                } else {
+                    buffers[i] = {};
+                    Update(i, seq, true);
+                }
+            }
+        }
+    }
+    void SurfaceChanged() {
+        const uint64_t seq = queue.Sequence();
+        CancelPointers(seq);
+        ClearPointerControls(seq);
+    }
+    void ContextChanged(bool modal = false) {
+        ++contextRevision;
+        CancelPointers(queue.Sequence(), kNoSlot, true, modal);
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            if (Blocked(i)) {
+                ClearAction(i, queue.Sequence(), true);
+            }
+        }
+    }
+    void ControlEvent(const RawEvent& raw, bool pointerHeld = false) {
+        const auto& e = raw.event;
+        for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
+            ++metrics.bindingsVisited;
+            const auto& b = map.Bindings()[i];
+            const uint8_t bit = ControlBit(b, e.code);
+            if (!bit || b.device != raw.source || (b.padSlot != kNoSlot && b.padSlot != raw.padSlot)) {
+                continue;
+            }
+            const uint32_t index = actionIndex[i];
+            const auto type = map.Actions()[index].type;
+            auto& c = controls[i][e.device.index];
+            const bool blocked = Blocked(index);
+            Sample result{};
+            if (type == ActionValueType::Pointer) {
+                if (e.kind == EventKind::Axis) {
+                    continue;
+                }
+                if (pointerHeld && !blocked) {
+                    result = {e.value, true, raw.sequence, b.stableBindingId};
+                }
+            } else if (e.kind == EventKind::Axis) {
+                if (b.negativeCode) {
+                    continue;
+                }
+                result = Process(b, type, e.value, c.sample.held, raw.sequence);
+                if (blocked || c.analogLatch) {
+                    // Release is measured in the same deadzone as the binding.
+                    c.analogLatch = type == ActionValueType::Button ? AbsFloat(e.value.x) > b.calibration.inner
+                                                                    : result.value.x != 0 || result.value.y != 0;
+                    result = {};
+                }
+            } else {
+                if (e.kind != EventKind::Down && e.kind != EventKind::Up && e.kind != EventKind::Cancel) {
+                    continue;
+                }
+                if (e.kind == EventKind::Down) {
+                    if (c.physical & bit) {
+                        continue;
+                    }
+                    c.physical |= bit;
+                    if (blocked) {
+                        c.latch |= bit;
+                    }
+                } else {
+                    c.physical &= ~bit;
+                    c.latch &= ~bit;
+                }
+                if (!blocked) {
+                    result = Process(b, type, Composite(c.physical & ~c.latch), c.sample.held, raw.sequence);
+                }
+            }
+            if (c.sample.held == result.held && c.sample.value.x == result.value.x &&
+                c.sample.value.y == result.value.y) {
+                continue;
+            }
+            c.sample = result;
+            Update(index, raw.sequence, e.kind == EventKind::Cancel);
+        }
+    }
+    Result<void> Pointer(RawEvent raw) {
+        auto& e = raw.event;
+        Capture* active = nullptr;
+        Capture* freeSlot = nullptr;
+        for (auto& p : captures) {
+            if (!p.active) {
+                if (!freeSlot) {
+                    freeSlot = &p;
+                }
+                continue;
+            }
+            if (p.pointer.device == e.device && p.pointer.pointer == e.pointer) {
+                active = &p;
+            }
+        }
+        auto pos = layout.HostToDesign(e.value);
+        if (!active && !pos.IsInside()) {
+            return {};
+        }
+        if (!layout.active || layout.minimized || layout.scaleFactor <= 0.0f) {
+            return {};
+        }
+        if (!pos.IsInside()) {
+            pos.designPos = (e.value - layout.viewportOffset) / layout.scaleFactor;
+        }
+        if (!isfinite(pos.designPos.x) || !isfinite(pos.designPos.y)) {
+            return Bad(ErrorCode::InvalidArgument, "pointer bounds");
+        }
+        if (e.kind == EventKind::Down) {
+            if (active) {
+                return {};
+            }
+            if (!freeSlot) {
+                return Bad(ErrorCode::OutOfCapacity, "pointer capacity");
+            }
+            uint64_t target = CallHitTest(pos.designPos);
+            if (!target && PointerBlocked(raw.source, e.code)) {
+                return {};
+            }
+            bool clickEligible = target != 0;
+            if (target != 0) {
+                // Second pointer entering the same UI target cancels tap/click eligibility
+                // for both captures on that target without affecting independent targets.
+                for (auto& other : captures) {
+                    if (other.active && other.pointer.target == target) {
+                        other.clickEligible = false;
+                        other.pointer.clickEligible = false;
+                        clickEligible = false;
+                    }
+                }
+            }
+            *freeSlot = {{e.device, e.pointer, target, pos.designPos, e.kind, raw.sequence, raw.stamp.targetTick,
+                          e.code, clickEligible},
+                         e.code,
+                         raw.source,
+                         clickEligible,
+                         true};
+            active = freeSlot;
+            UpdateCapturePeak();
+        }
+        if (!active) {
+            if (e.kind == EventKind::MouseMove) {
+                uint64_t target = CallHitTest(pos.designPos);
+                Notify({e.device, e.pointer, target, pos.designPos, e.kind, raw.sequence, raw.stamp.targetTick, e.code,
+                        false});
+            }
+            return {};
+        }
+        // Secondary button release or mismatched button cancel must never complete or hijack primary capture.
+        if (e.kind == EventKind::Up && e.code != active->code) {
+            return {};
+        }
+        if (e.kind == EventKind::Cancel && e.code != 0 && e.code != active->code) {
+            return {};
+        }
+        if (e.kind == EventKind::Cancel) {
+            active->clickEligible = false;
+        } else if (active->pointer.target != 0 && active->clickEligible &&
+                   (e.kind == EventKind::MouseMove || e.kind == EventKind::TouchMove || e.kind == EventKind::Up)) {
+            if (!pos.IsInside()) {
+                active->clickEligible = false;
+            } else if (hooks.hitTest) {
+                if (CallHitTest(pos.designPos) != active->pointer.target) {
+                    active->clickEligible = false;
+                }
+            }
+        }
+        auto& point = active->pointer;
+        point.logical = pos.designPos;
+        point.kind = e.kind;
+        point.sequence = raw.sequence;
+        point.tick = raw.stamp.targetTick;
+        point.code = active->code;
+        point.clickEligible = active->clickEligible;
+        Notify(point);
+        bool release = e.kind == EventKind::Up || e.kind == EventKind::Cancel;
+        if (release) {
+            active->active = false;
+            queue.ClearPressedPointer(active->pointer.device, active->pointer.pointer);
+        }
+        if (point.target) {
+            return {};
+        }
+        e.code = active->code;
+        e.value = pos.designPos;
+        if (release) {
+            const Capture* remaining = nullptr;
+            for (const auto& p : captures) {
+                if (p.active && p.pointer.device == e.device && !p.pointer.target && p.code == e.code &&
+                    (!remaining || p.pointer.sequence > remaining->pointer.sequence)) {
+                    remaining = &p;
+                }
+            }
+            if (remaining) {
+                e.value = remaining->pointer.logical;
+                e.kind = EventKind::TouchMove;
+                ControlEvent(raw, true);
+                return {};
+            }
+        }
+        ControlEvent(raw, !release);
+        return {};
+    }
+    Result<void> Route(const RawEvent& raw);
+    Result<void> Pump();
+    void CopyFrame(ActionFrame& to, const ActionFrame& from) {
+        to.m_tick = from.m_tick;
+        to.m_scope = from.m_scope;
+        to.m_count = from.m_count;
+        to.m_edgeCount = from.m_edgeCount;
+        for (uint32_t i = 0; i < from.m_count; ++i) {
+            to.m_actions[i] = from.m_actions[i];
+        }
+        for (uint32_t i = 0; i < from.m_edgeCount; ++i) {
+            to.m_edges[i] = from.m_edges[i];
+        }
+    }
+    Result<const ActionFrame*> BeginStep(uint64_t tick) {
+        if (phase == StepPhase::CandidateOpen) {
+            return Bad(ErrorCode::InvalidState, "candidate step already open");
+        }
+        if (!tick || tick != published.m_tick + 1) {
+            return Bad(ErrorCode::InvalidArgument, "nonconsecutive tick");
+        }
+        if (phase == StepPhase::RollbackPendingRetry) {
+            if (candidate.m_tick != tick) {
+                return Bad(ErrorCode::InvalidState, "candidate retry tick mismatch");
+            }
+            for (uint32_t i = 0; i < kMaxActions; ++i) {
+                buffers[i] = candidateBuffersSnapshot[i];
+                candidateConsumed[i] = false;
+            }
+            candidateUiCursor = 0;
+            phase = StepPhase::CandidateOpen;
+            return &candidate;
+        }
+        if (mode == InputSource::LogicalReplay) {
+            if (!logicalReady) {
+                return Bad(ErrorCode::InvalidState, "missing logical frame");
+            }
+            for (uint32_t i = 0; i < kMaxActions; ++i) {
+                candidateBuffersSnapshot[i] = buffers[i];
+                candidateConsumed[i] = false;
+            }
+            CopyFrame(candidate, next);
+            candidate.m_tick = tick;
+            candidateUiCount = nextUiCount;
+            for (uint32_t i = 0; i < candidateUiCount; ++i) {
+                candidateUiCommands[i] = nextUiCommands[i];
+            }
+            candidateUiCursor = 0;
+            phase = StepPhase::CandidateOpen;
+            return &candidate;
+        }
+        auto r = Pump();
+        if (!r) {
+            return r.GetError();
+        }
+        for (uint32_t i = 0; i < kMaxActions; ++i) {
+            candidateBuffersSnapshot[i] = buffers[i];
+            candidateConsumed[i] = false;
+        }
+        CopyFrame(candidate, next);
+        candidate.m_tick = tick;
+        for (uint32_t i = 0; i < candidate.m_count; ++i) {
+            auto& a = candidate.m_actions[i];
+            if (a.held && a.heldTicks != UINT32_MAX) {
+                ++a.heldTicks;
+            }
+            a.buffered = buffers[i].expires >= tick && !buffers[i].consumed;
+        }
+        candidateUiCount = nextUiCount;
+        for (uint32_t i = 0; i < candidateUiCount; ++i) {
+            candidateUiCommands[i] = nextUiCommands[i];
+        }
+        candidateUiCursor = 0;
+        if (candidate.m_edgeCount > peakEdgeCount) {
+            peakEdgeCount = candidate.m_edgeCount;
+        }
+        if (candidateUiCount > peakUiCommandCount) {
+            peakUiCommandCount = candidateUiCount;
+        }
+        phase = StepPhase::CandidateOpen;
+        return &candidate;
+    }
+    Result<const ActionFrame*> CommitStep(uint64_t tick) {
+        if (phase != StepPhase::CandidateOpen || candidate.m_tick != tick) {
+            return Bad(ErrorCode::InvalidState, "no matching open candidate");
+        }
+        if (mode == InputSource::LogicalReplay) {
+            logicalReady = false;
+        } else if (rebind.Active() && tick >= rebind.deadline) {
+            rebind.state = RebindState::Canceled;
+        }
+        CopyFrame(published, candidate);
+        publishedUiCount = candidateUiCount;
+        publishedUiCursor = candidateUiCursor;
+        for (uint32_t i = 0; i < publishedUiCount; ++i) {
+            publishedUiCommands[i] = candidateUiCommands[i];
+        }
+        next.m_edgeCount = 0;
+        nextUiCount = 0;
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            next.m_actions[i].justPressed = false;
+            next.m_actions[i].justReleased = false;
+            next.m_actions[i].heldTicks = candidate.m_actions[i].heldTicks;
+            consumedPublished[i] = candidateConsumed[i];
+            if (mode == InputSource::LogicalReplay) {
+                buffers[i] = {published.m_actions[i].buffered && !candidateConsumed[i] ? tick : 0,
+                              candidateConsumed[i], tick};
+            } else if (candidateConsumed[i] && buffers[i].pressTick <= tick) {
+                buffers[i].consumed = true;
+            }
+        }
+        candidateUiCount = 0;
+        candidateUiCursor = 0;
+        phase = StepPhase::Idle;
+        return &published;
+    }
+    Result<void> RollbackStep(uint64_t tick) {
+        if (phase != StepPhase::CandidateOpen || candidate.m_tick != tick) {
+            return Bad(ErrorCode::InvalidState, "no matching open candidate");
+        }
+        for (uint32_t i = 0; i < kMaxActions; ++i) {
+            buffers[i] = candidateBuffersSnapshot[i];
+            candidateConsumed[i] = false;
+        }
+        candidateUiCursor = 0;
+        phase = StepPhase::RollbackPendingRetry;
+        return {};
+    }
+    void DiscardCandidate() {
+        if (phase == StepPhase::Idle) {
+            return;
+        }
+        for (uint32_t i = 0; i < kMaxActions; ++i) {
+            buffers[i] = candidateBuffersSnapshot[i];
+            candidateConsumed[i] = false;
+        }
+        candidateUiCount = 0;
+        candidateUiCursor = 0;
+        nextUiCount = 0;
+        next.m_edgeCount = 0;
+        for (uint32_t i = 0; i < next.m_count; ++i) {
+            next.m_actions[i] = published.m_actions[i];
+            next.m_actions[i].justPressed = false;
+            next.m_actions[i].justReleased = false;
+            next.m_actions[i].buffered = false;
+        }
+        logicalReady = false;
+        phase = StepPhase::Idle;
+    }
+    Result<const ActionFrame*> Step(uint64_t tick) {
+        auto begun = BeginStep(tick);
+        if (!begun) {
+            return begun.GetError();
+        }
+        return CommitStep(tick);
+    }
+    Result<void> Logical(const ActionFrame& frame, Span<const UiCommandRecord> uiCommands) {
+        if (phase != StepPhase::Idle || mode != InputSource::LogicalReplay || logicalReady || frame.m_scope != scope ||
+            frame.m_tick != Stamp().targetTick || !frame.m_tick || frame.m_count != next.m_count) {
+            return WrongSource();
+        }
+        if (uiCommands.Size() > kMaxUiCommands || (uiCommands.Size() && !uiCommands.Data())) {
+            return Bad(ErrorCode::OutOfCapacity, "ui command capacity");
+        }
+        for (uint32_t i = 0; i < frame.m_count; ++i) {
+            if (frame.m_actions[i].action != next.m_actions[i].action ||
+                frame.m_actions[i].pointer != next.m_actions[i].pointer) {
+                return Bad(ErrorCode::VersionMismatch, "frame schema", i + 1);
+            }
+        }
+        for (size_t i = 0; i < uiCommands.Size(); ++i) {
+            if ((uiCommands[i].world && uiCommands[i].world != scope.world) ||
+                (uiCommands[i].targetTick && uiCommands[i].targetTick != frame.m_tick)) {
+                return Bad(ErrorCode::VersionMismatch, "ui command scope or tick", uint32_t(i + 1));
+            }
+        }
+        CopyFrame(next, frame);
+        nextUiCount = uint32_t(uiCommands.Size());
+        for (uint32_t i = 0; i < nextUiCount; ++i) {
+            nextUiCommands[i] = uiCommands[i];
+        }
+        logicalReady = true;
+        return {};
+    }
+};
+
+Result<void> RouterState::Route(const RawEvent& raw) {
+    const auto& e = raw.event;
+    CallRecord(raw);
+    switch (e.kind) {
+        case EventKind::Connect:
+            ++activeDevices;
+            if (activeDevices > peakDeviceCount) {
+                peakDeviceCount = activeDevices;
+            }
+            return {};
+        case EventKind::Disconnect:
+            if (activeDevices > 0) {
+                --activeDevices;
+            }
+            Disconnect(e.device.index, raw.sequence);
+            return {};
+        case EventKind::FocusLost: {
+            const bool latch = latchNextFocusReset;
+            latchNextFocusReset = false;
+            Reset(raw.sequence, latch);
+            return {};
+        }
+        case EventKind::Resync:
+            latchNextFocusReset = false;
+            Reset(raw.sequence, false);
+            return {};
+        default:
+            break;
+    }
+    if (e.repeat) {
+        return {};
+    }
+    if (rebind.Active()) {
+        if (raw.source == DeviceKind::Keyboard && e.kind == EventKind::Down && e.code == rebind.escape) {
+            rebind.state = RebindState::Canceled;
+            return {};
+        }
+        const auto& b = map.Bindings()[rebind.index];
+        if (raw.source == b.device && (b.padSlot == kNoSlot || b.padSlot == raw.padSlot)) {
+            if (rebind.state == RebindState::WaitingDown && e.kind == EventKind::Down) {
+                rebind.device = e.device;
+                rebind.code = e.code;
+                rebind.state = RebindState::WaitingUp;
+            } else if (rebind.state == RebindState::WaitingUp && rebind.device == e.device && rebind.code == e.code) {
+                if (e.kind == EventKind::Cancel) {
+                    rebind.state = RebindState::Canceled;
+                }
+                if (e.kind == EventKind::Up) {
+                    auto result = map.Override({b.stableBindingId, e.code});
+                    rebind.state = result ? RebindState::Applied : RebindState::Conflict;
+                    if (!result) {
+                        return result;
+                    }
+                    for (auto& c : controls[rebind.index]) {
+                        c = {};
+                    }
+                }
+            }
+            return {};
+        }
+    }
+    if (raw.source == DeviceKind::Mouse || raw.source == DeviceKind::Touch) {
+        return Pointer(raw);
+    }
+    if (e.kind == EventKind::Cancel && !e.code) {
+        Disconnect(e.device.index, raw.sequence);
+        return {};
+    }
+    ControlEvent(raw);
+    return {};
+}
+Result<void> RouterState::Pump() {
+    RawEvent raw{};
+    Error first{};
+    while (queue.Pop(raw)) {
+        auto routed = Route(raw);
+        if (!routed && first.IsOk()) {
+            first = routed.GetError();
+        }
+        if (edgeOverflow || uiCommandOverflow || routed.Code() == ErrorCode::OutOfCapacity) {
+            if (edgeOverflow) {
+                ++metrics.edgeOverflowResyncs;
+            } else if (uiCommandOverflow) {
+                ++metrics.uiCommandOverflows;
+            } else {
+                ++metrics.captureOverflowResyncs;
+            }
+            ++routerResyncs;
+            ++routerDropped;
+            edgeOverflow = false;
+            uiCommandOverflow = false;
+            RawEvent discard{};
+            while (queue.Pop(discard)) {
+                ++routerDropped;
+            }
+            Reset(raw.sequence, false);
+            if (first.IsOk()) {
+                first = Bad(ErrorCode::OutOfCapacity, "capacity resynchronized");
+            }
+            break;
+        }
+    }
+    return first;
+}
+InputRouter::InputRouter() = default;
+InputRouter::~InputRouter() {
+    Shutdown();
+}
+void InputRouter::Shutdown() {
+    if (m_owner) {
+        m_owner->router = nullptr;
+        m_owner = {};
+    }
+    m_state = {};
+}
+Result<void> InputRouter::Initialize(AllocatorContext allocator, InputScope scope, const ActionMap& mapping,
+                                     InputSource source, uint32_t capacity, RouteHooks hooks) {
+    if (m_state || !allocator.IsValid() || !scope.session || !scope.world || source > InputSource::LogicalReplay) {
+        return Bad(ErrorCode::InvalidArgument, "router scope");
+    }
+    auto state = MakeUnique<RouterState>(allocator);
+    auto owner = MakeShared<TokenOwner>(allocator);
+    if (!state || !owner) {
+        return Bad(ErrorCode::OutOfMemory, "router");
+    }
+    Result<void> r{};
+    if (mapping.IsExplicitEmpty()) {
+        r = state->map.LoadEmpty(allocator);
+    } else {
+        r = state->map.Load(allocator, mapping.Actions(), mapping.Bindings());
+    }
+    if (!r) {
+        return r;
+    }
+    state->map.m_revision = mapping.Revision();
+    r = state->queue.Initialize(allocator, capacity);
+    if (!r) {
+        return r;
+    }
+    state->mode = source;
+    state->scope = scope;
+    state->hooks = hooks;
+    state->Setup();
+    owner->router = this;
+    m_owner = std::move(owner);
+    m_state = std::move(state);
+    return {};
+}
+Result<void> InputRouter::SetRouteHooks(RouteHooks hooks) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    if (m_state->phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot change hooks during pending step");
+    }
+    m_state->hooks = hooks;
+    return {};
+}
+Result<void> InputRouter::SetSurface(const camera::ScreenAdapter& adapter) {
+    if (!m_state || !adapter.HasCommittedMetrics()) {
+        return Bad(ErrorCode::InvalidState, "missing metrics");
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        return Bad(ErrorCode::InvalidState, "cannot change surface during open candidate");
+    }
+    if (adapter.MetricsRevision() <= s.layout.metricsRevision) {
+        return Bad(ErrorCode::VersionMismatch, "surface revision");
+    }
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        s.DiscardCandidate();
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    s.SurfaceChanged();
+    s.layout = adapter.Layout();
+    return {};
+}
+Result<DeviceId> InputRouter::Connect(DeviceKind kind, uint64_t hostUs) {
+    if (!m_state || m_state->mode != InputSource::Live) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot connect device during pending step");
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r.GetError();
+    }
+    auto id = s.queue.Connect(kind, hostUs, s.Stamp());
+    r = s.Pump();
+    if (!r) {
+        return r.GetError();
+    }
+    return id;
+}
+Result<uint32_t> InputRouter::PadSlot(DeviceId device) const {
+    if (!m_state) {
+        return WrongSource();
+    }
+    return m_state->queue.PadSlot(device);
+}
+Result<void> InputRouter::Collect(HostEvent event, uint64_t hostUs) {
+    return CollectForTick(event, hostUs, 0);
+}
+Result<void> InputRouter::CollectForTick(HostEvent event, uint64_t hostUs, uint64_t expectedTick) {
+    if (!m_state || m_state->mode != InputSource::Live) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    const bool candidatePending = s.phase != StepPhase::Idle;
+    const RouteStamp stamp = s.Stamp();
+    if (candidatePending || (expectedTick != 0 && expectedTick < stamp.targetTick)) {
+        ++s.metrics.lateEvents;
+    }
+    if (!candidatePending && (event.kind == EventKind::Disconnect || event.kind == EventKind::FocusLost)) {
+        auto r = s.Pump();
+        if (!r) {
+            return r;
+        }
+    }
+    auto pushed = s.queue.Push(event, hostUs, stamp);
+    if (pushed.Code() == ErrorCode::OutOfCapacity) {
+        if (!candidatePending) {
+            (void)s.Pump();
+        }
+        return pushed;
+    }
+    if (!pushed) {
+        return pushed;
+    }
+    if (!candidatePending && (event.kind == EventKind::Disconnect || event.kind == EventKind::FocusLost || s.rebind.Active())) {
+        return s.Pump();
+    }
+    return {};
+}
+Result<void> InputRouter::InjectBatch(InputScope expectedScope, uint64_t expectedTick, Span<const HostEvent> events,
+                                      Span<const uint64_t> hostUs) {
+    if (!m_state || m_state->mode != InputSource::Live) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot inject during pending step");
+    }
+    if (expectedScope != s.scope) {
+        return Bad(ErrorCode::VersionMismatch, "injected scope mismatch");
+    }
+    const RouteStamp stamp = s.Stamp();
+    if (!expectedTick || expectedTick != stamp.targetTick) {
+        return Bad(ErrorCode::VersionMismatch, "injected tick expired or out of order");
+    }
+    if (s.lastInjectedTick == expectedTick) {
+        return Bad(ErrorCode::AlreadyExists, "duplicate injection in same tick");
+    }
+    if (events.IsEmpty() || events.Size() != hostUs.Size()) {
+        return Bad(ErrorCode::InvalidArgument, "injected batch length");
+    }
+    if (events.Size() > size_t(s.queue.Capacity() - s.queue.Count())) {
+        return Bad(ErrorCode::OutOfCapacity, "injected batch exceeds queue capacity");
+    }
+    // Preflight every event before touching the queue (all-or-nothing, zero partial enqueue).
+    for (size_t i = 0; i < events.Size(); ++i) {
+        auto valid = s.queue.ValidateHostEvent(events[i]);
+        if (!valid) {
+            return Error{valid.Code(), "InputRouter", valid.GetError().message, uint32_t(i + 1)};
+        }
+    }
+    s.lastInjectedTick = expectedTick;
+    for (size_t i = 0; i < events.Size(); ++i) {
+        auto pushed = s.queue.Push(events[i], hostUs[i], stamp);
+        if (!pushed) {
+            return pushed;
+        }
+    }
+    return {};
+}
+Result<void> InputRouter::OnFocusLost(uint64_t hostUs) {
+    return Collect({{}, EventKind::FocusLost}, hostUs);
+}
+Result<void> InputRouter::OnHostSuspend(uint64_t hostUs, bool latchHeldControls) {
+    if (!m_state || m_state->mode != InputSource::Live) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        return Bad(ErrorCode::InvalidState, "cannot suspend during open candidate");
+    }
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        s.DiscardCandidate();
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    s.latchNextFocusReset = latchHeldControls;
+    auto pushed = s.queue.Push({{}, EventKind::FocusLost}, hostUs, s.Stamp());
+    if (pushed.Code() == ErrorCode::OutOfCapacity) {
+        s.latchNextFocusReset = false;
+        (void)s.Pump();
+        return pushed;
+    }
+    if (!pushed) {
+        s.latchNextFocusReset = false;
+        return pushed;
+    }
+    return s.Pump();
+}
+Result<void> InputRouter::CancelTarget(uint64_t target) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        return Bad(ErrorCode::InvalidState, "cannot cancel target during open candidate");
+    }
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        s.DiscardCandidate();
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    const uint64_t seq = s.queue.Sequence();
+    bool canceledGame = false;
+    for (auto& c : s.captures) {
+        if (!c.active || c.pointer.target != target) {
+            continue;
+        }
+        c.pointer.kind = EventKind::Cancel;
+        c.pointer.sequence = seq;
+        c.pointer.tick = s.Stamp().targetTick;
+        c.pointer.clickEligible = false;
+        c.clickEligible = false;
+        c.active = false;
+        s.queue.ClearPressedPointer(c.pointer.device, c.pointer.pointer);
+        s.Notify(c.pointer);
+        if (target == 0) {
+            canceledGame = true;
+        }
+    }
+    if (canceledGame) {
+        s.ClearPointerControls(seq);
+    }
+    return {};
+}
+Result<void> InputRouter::CancelCapture(DeviceId device, uint64_t pointer) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        return Bad(ErrorCode::InvalidState, "cannot cancel capture during open candidate");
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    const uint64_t seq = s.queue.Sequence();
+    for (auto& c : s.captures) {
+        if (!c.active || c.pointer.device != device || c.pointer.pointer != pointer) {
+            continue;
+        }
+        const uint64_t target = c.pointer.target;
+        const uint32_t code = c.code;
+        const DeviceKind kind = c.kind;
+        c.pointer.kind = EventKind::Cancel;
+        c.pointer.sequence = seq;
+        c.pointer.tick = s.Stamp().targetTick;
+        c.pointer.clickEligible = false;
+        c.clickEligible = false;
+        c.active = false;
+        s.queue.ClearPressedPointer(device, pointer);
+        s.Notify(c.pointer);
+        if (target == 0) {
+            s.ReleaseGamePointerControl(device, kind, code, seq);
+        }
+        break;
+    }
+    return {};
+}
+Result<void> InputRouter::CancelAllCaptures(bool uiOnly) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        return Bad(ErrorCode::InvalidState, "cannot cancel captures during open candidate");
+    }
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        s.DiscardCandidate();
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    ++s.contextRevision;
+    const uint64_t seq = s.queue.Sequence();
+    for (auto& c : s.captures) {
+        if (!c.active || (uiOnly && c.pointer.target == 0)) {
+            continue;
+        }
+        c.pointer.kind = EventKind::Cancel;
+        c.pointer.sequence = seq;
+        c.pointer.tick = s.Stamp().targetTick;
+        c.pointer.clickEligible = false;
+        c.clickEligible = false;
+        c.active = false;
+        s.queue.ClearPressedPointer(c.pointer.device, c.pointer.pointer);
+        s.Notify(c.pointer);
+    }
+    if (!uiOnly) {
+        s.ClearPointerControls(seq);
+    }
+    return {};
+}
+Result<void> InputRouter::StageUiCommand(const UiCommandRecord& command) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot stage ui command during pending step");
+    }
+    if (command.world && command.world != s.scope.world) {
+        return Bad(ErrorCode::VersionMismatch, "ui command world mismatch");
+    }
+    const uint64_t expectedTick = s.Stamp().targetTick;
+    if (command.targetTick && command.targetTick != expectedTick) {
+        return Bad(ErrorCode::VersionMismatch, "ui command tick mismatch");
+    }
+    if (s.nextUiCount == kMaxUiCommands) {
+        ++s.metrics.uiCommandOverflows;
+        return Bad(ErrorCode::OutOfCapacity, "ui command buffer full");
+    }
+    UiCommandRecord stamped = command;
+    stamped.world = s.scope.world;
+    stamped.targetTick = expectedTick;
+    s.nextUiCommands[s.nextUiCount++] = stamped;
+    if (s.nextUiCount > s.peakUiCommandCount) {
+        s.peakUiCommandCount = s.nextUiCount;
+    }
+    return {};
+}
+Result<void> InputRouter::ReplayRaw(const RawEvent& e) {
+    if (!m_state || m_state->mode != InputSource::RawReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot replay raw during pending step");
+    }
+    if (e.stamp != s.Stamp()) {
+        return Bad(ErrorCode::VersionMismatch, "wrong world, tick, layout or context");
+    }
+    auto r = s.queue.Replay(e);
+    if (!r) {
+        return r;
+    }
+    return s.Pump();
+}
+Result<void> InputRouter::ReplayLogical(const ActionFrame& frame) {
+    return ReplayLogicalWithUi(frame, {});
+}
+Result<void> InputRouter::ReplayLogicalWithUi(const ActionFrame& frame, Span<const UiCommandRecord> uiCommands) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    return m_state->Logical(frame, uiCommands);
+}
+Result<void> InputRouter::Pump() {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    if (m_state->phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot pump while step candidate is pending");
+    }
+    return m_state->Pump();
+}
+Result<const ActionFrame*> InputRouter::BeginStep(uint64_t tick) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    return m_state->BeginStep(tick);
+}
+Result<const ActionFrame*> InputRouter::CommitStep(uint64_t tick) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    return m_state->CommitStep(tick);
+}
+Result<void> InputRouter::RollbackStep(uint64_t tick) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    return m_state->RollbackStep(tick);
+}
+Result<void> InputRouter::DiscardCandidate() {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    m_state->DiscardCandidate();
+    return {};
+}
+Result<const ActionFrame*> InputRouter::Step(uint64_t tick) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    if (m_state->inCallback) {
+        return ReentrantError();
+    }
+    return m_state->Step(tick);
+}
+Result<ContextToken> InputRouter::PushContext(InputContext context) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot push context during pending step");
+    }
+    if ((context.actions.Size() && !context.actions.Data()) || context.mode > ContextBlockMode::BlockLower ||
+        context.actions.Size() > kMaxActions ||
+        (!context.actions.Size() && context.mode == ContextBlockMode::ConsumeMatched)) {
+        return Bad(ErrorCode::InvalidArgument, "context filter");
+    }
+    uint64_t mask = 0;
+    for (uint32_t i = 0; i < context.actions.Size(); ++i) {
+        uint32_t index = s.map.ActionIndex(context.actions[i]);
+        if (index == UINT32_MAX) {
+            return Bad(ErrorCode::NotFound, "context action", i + 1);
+        }
+        mask |= uint64_t(1) << index;
+    }
+    if (!mask && context.mode == ContextBlockMode::BlockLower) {
+        mask = UINT64_MAX;
+    }
+    if (s.tokenCounter == UINT64_MAX) {
+        return Bad(ErrorCode::OutOfCapacity, "token exhausted");
+    }
+    for (auto& c : s.contexts) {
+        if (!c.id) {
+            auto r = s.Pump();
+            if (!r) {
+                return r.GetError();
+            }
+            c = {++s.tokenCounter, context.priority, context.mode, mask};
+            s.UpdateContextPeak();
+            s.ContextChanged(context.mode == ContextBlockMode::BlockLower && mask == UINT64_MAX);
+            ContextToken token;
+            token.m_id = c.id;
+            token.m_owner = m_owner;
+            return token;
+        }
+    }
+    return Bad(ErrorCode::OutOfCapacity, "contexts");
+}
+void InputRouter::PopContext(ContextToken& token) {
+    if (!m_state || token.m_owner.Get() != m_owner.Get() || !token.m_id) {
+        return;
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return;
+    }
+    if (s.phase == StepPhase::Idle) {
+        (void)s.Pump();
+    }
+    for (auto& c : s.contexts) {
+        if (c.id == token.m_id) {
+            c = {};
+            s.ContextChanged();
+            break;
+        }
+    }
+    token.m_id = 0;
+    token.m_owner = {};
+}
+ContextToken::ContextToken(ContextToken&& other) noexcept : m_owner(std::move(other.m_owner)), m_id(other.m_id) {
+    other.m_id = 0;
+}
+ContextToken& ContextToken::operator=(ContextToken&& other) noexcept {
+    if (this != &other) {
+        Reset();
+        m_owner = std::move(other.m_owner);
+        m_id = other.m_id;
+        other.m_id = 0;
+    }
+    return *this;
+}
+ContextToken::~ContextToken() {
+    Reset();
+}
+void ContextToken::Reset() {
+    if (Active()) {
+        m_owner->router->PopContext(*this);
+    }
+    m_id = 0;
+    m_owner = {};
+}
+bool InputRouter::ConsumeBuffered(ActionId action) {
+    if (!m_state || m_state->inCallback) {
+        return false;
+    }
+    auto& s = *m_state;
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        return false;
+    }
+    const auto index = s.map.ActionIndex(action);
+    if (index == UINT32_MAX) {
+        return false;
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        const auto* snap = s.candidate.Find(action);
+        if (!snap || !snap->buffered || s.candidateConsumed[index]) {
+            return false;
+        }
+        s.candidateConsumed[index] = true;
+        return true;
+    }
+    const auto* snap = s.published.Find(action);
+    if (!snap || !snap->buffered) {
+        return false;
+    }
+    if (s.consumedPublished[index]) {
+        return false;
+    }
+    s.consumedPublished[index] = true;
+    // A zero-step Pump can already have staged a newer press.
+    auto& buffer = s.buffers[index];
+    if (buffer.pressTick <= s.published.Tick()) {
+        buffer.consumed = true;
+    }
+    return true;
+}
+bool InputRouter::ConsumeNextUiCommand(UiCommandRecord& outCommand) {
+    if (!m_state || m_state->inCallback) {
+        return false;
+    }
+    auto& s = *m_state;
+    if (s.phase == StepPhase::CandidateOpen) {
+        if (s.candidateUiCursor >= s.candidateUiCount) {
+            return false;
+        }
+        outCommand = s.candidateUiCommands[s.candidateUiCursor++];
+        return true;
+    }
+    if (s.phase == StepPhase::Idle) {
+        if (s.publishedUiCursor >= s.publishedUiCount) {
+            return false;
+        }
+        outCommand = s.publishedUiCommands[s.publishedUiCursor++];
+        return true;
+    }
+    return false;
+}
+Span<const UiCommandRecord> InputRouter::CandidateUiCommands() const {
+    if (!m_state || m_state->phase == StepPhase::Idle) {
+        return {};
+    }
+    return {m_state->candidateUiCommands, m_state->candidateUiCount};
+}
+Span<const UiCommandRecord> InputRouter::PublishedUiCommands() const {
+    if (!m_state) {
+        return {};
+    }
+    return {m_state->publishedUiCommands, m_state->publishedUiCount};
+}
+const ActionFrame* InputRouter::CandidateFrame() const {
+    if (!m_state || m_state->phase == StepPhase::Idle) {
+        return nullptr;
+    }
+    return &m_state->candidate;
+}
+const ActionFrame* InputRouter::PublishedFrame() const {
+    if (!m_state) {
+        return nullptr;
+    }
+    return &m_state->published;
+}
+StepPhase InputRouter::Phase() const {
+    return m_state ? m_state->phase : StepPhase::Idle;
+}
+Result<void> InputRouter::BeginRebind(BindingId id, uint32_t escape, uint32_t timeout) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot begin rebind during pending step");
+    }
+    const auto index = s.map.BindingIndex(id);
+    if (index == UINT32_MAX || !timeout || Tick() > UINT64_MAX - timeout) {
+        return Bad(ErrorCode::InvalidArgument, "rebind");
+    }
+    if (s.rebind.Active()) {
+        return Bad(ErrorCode::InvalidState, "already rebinding");
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    s.Reset(s.queue.Sequence());
+    s.rebind = {RebindState::WaitingDown, index, escape, Tick() + timeout};
+    ++s.contextRevision;
+    return {};
+}
+RebindState InputRouter::Rebinding() const {
+    return m_state ? m_state->rebind.state : RebindState::Idle;
+}
+uint32_t InputRouter::BindingCode(BindingId id) const {
+    if (!m_state) {
+        return 0;
+    }
+    uint32_t i = m_state->map.BindingIndex(id);
+    return i == UINT32_MAX ? 0 : m_state->map.Bindings()[i].primaryCode;
+}
+uint32_t InputRouter::CaptureCount() const {
+    uint32_t count = 0;
+    if (m_state) {
+        for (const auto& c : m_state->captures) {
+            if (c.active) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+QueueStats InputRouter::Stats() const {
+    if (!m_state) {
+        return {};
+    }
+    auto stats = m_state->queue.Stats();
+    stats.dropped += m_state->routerDropped;
+    stats.overflows += m_state->routerResyncs;
+    stats.resyncs += m_state->routerResyncs;
+    return stats;
+}
+RouterMetrics InputRouter::Metrics() const {
+    if (!m_state) {
+        return {};
+    }
+    RouterMetrics out = m_state->metrics;
+    out.queueHighWater = m_state->queue.HighWater();
+    return out;
+}
+RouterMemoryReport InputRouter::MemoryReport() const {
+    RouterMemoryReport out{};
+    if (!m_state) {
+        return out;
+    }
+    const auto& s = *m_state;
+    out.scope = s.scope;
+    out.queueCapacity = s.queue.Capacity();
+    out.rawEventBytes = sizeof(RawEvent);
+    out.queueBufferBytes = static_cast<uint64_t>(out.queueCapacity) * sizeof(RawEvent);
+    out.routerStateBytes = sizeof(RouterState);
+    out.actionFrameBytes = sizeof(ActionFrame);
+    out.actionMapBytes = static_cast<uint64_t>(s.map.Actions().Size()) * sizeof(ActionDef) +
+                         static_cast<uint64_t>(s.map.Bindings().Size()) * sizeof(InputBinding);
+    out.totalRouterBytes = out.routerStateBytes + sizeof(TokenOwner) + out.queueBufferBytes + out.actionMapBytes;
+    out.peakDeviceCount = s.peakDeviceCount;
+    out.peakCaptureCount = s.peakCaptureCount;
+    out.peakContextCount = s.peakContextCount;
+    out.peakEdgeCount = s.peakEdgeCount;
+    out.peakUiCommandCount = s.peakUiCommandCount;
+    out.queueHighWater = s.queue.HighWater();
+    return out;
+}
+uint64_t InputRouter::Tick() const {
+    return m_state ? m_state->published.Tick() : 0;
+}
+} // namespace nova::input

@@ -1,0 +1,15 @@
+{
+  "templateVersion": "1.0.0",
+  "target": "ios",
+  "displayName": "iOS Xcode Template (Metal + daScript AOT, Strictly No JIT)",
+  "requiredToolchain": ["xcodebuild", "codesign", "ios-provisioning"],
+  "overlaySlots": ["ios_entitlements", "ios_lifecycle"],
+  "requiredFiles": ["Info.plist", "entitlements.plist", "PrivacyInfo.xcprivacy", "host_ios.mm"],
+  "lifecycleEvents": ["boot", "background", "foreground", "terminate", "low_memory", "orientation"],
+  "files": [
+    {"src": "Info.plist.tmpl", "dst": "Info.plist"},
+    {"src": "entitlements.plist.tmpl", "dst": "entitlements.plist"},
+    {"src": "PrivacyInfo.xcprivacy.tmpl", "dst": "PrivacyInfo.xcprivacy"},
+    {"src": "host_ios.mm.tmpl", "dst": "host_ios.mm"}
+  ]
+}

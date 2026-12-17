@@ -1,0 +1,13 @@
+{
+  "target": "web",
+  "profile": "{{PROFILE}}",
+  "buildId": "{{BUILD_ID}}",
+  "recommendedHeaders": {
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+    "Content-Type-Wasm": "application/wasm",
+    "Cache-Control-Immutable": "public, max-age=31536000, immutable"
+  },
+  "httpsRequired": true,
+  "compressionFormats": ["br", "gzip"]
+}

@@ -1,0 +1,1226 @@
+#include "batcher2d.hpp"
+
+#include <cstring>
+
+#include "hash/hash.hpp"
+
+namespace nova::render {
+
+namespace {
+
+[[nodiscard]] Error MakeBatchError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
+    return Error{code, StringView("Renderer2D.Batcher2D"), StringView(message), position};
+}
+
+[[nodiscard]] Result<void> ValidateBatchBindings(rhi::IDevice& device, const DrawBatch2D& batch,
+                                                  const BatchBindings2D& binding, uint32_t position) noexcept {
+    const auto pipeline = device.GetRenderPipelineInfo(batch.key.pipeline);
+    if (!pipeline) {
+        return pipeline.GetError();
+    }
+    if (batch.groupMode == DrawGroupMode::ExplicitDepthOpaqueFrontToBack &&
+        pipeline.Value()->depthFormat == rhi::Format::Undefined) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "opaque depth group requires depth pipeline", position);
+    }
+    const auto layout = pipeline.Value()->layout;
+    const auto count = device.GetPipelineLayoutGroupCount(layout);
+    if (!count) {
+        return count.GetError();
+    }
+    if (binding.groups.Size() != count.Value()) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "missing or extra batch bind groups", position);
+    }
+    if (count.Value() == 0u) {
+        return Result<void>::Success();
+    }
+    if (binding.textureGroup >= count.Value()) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "batch texture group out of range", position);
+    }
+    for (uint32_t i = 0; i < count.Value(); ++i) {
+        const auto expected = device.GetPipelineLayoutGroup(layout, i);
+        const auto actual = device.GetBindGroupLayoutHandle(binding.groups[i]);
+        if (!expected || !actual) {
+            return !expected ? expected.GetError() : actual.GetError();
+        }
+        if (expected.Value() != actual.Value()) {
+            return MakeBatchError(ErrorCode::InvalidArgument, "incompatible batch bind group layout", position);
+        }
+    }
+    const auto entries = device.GetBindGroupEntries(binding.groups[binding.textureGroup]);
+    if (!entries) {
+        return entries.GetError();
+    }
+    // The RHI normalizes entries by binding number and retains their resources.
+    uint32_t slot = 0;
+    bool hasSampler = false;
+    for (size_t i = 0; i < entries.Value()->Size(); ++i) {
+        const auto& resource = entries.Value()->TryGet(i)->resource;
+        if (resource.kind == rhi::BindGroupResource::Kind::TextureView) {
+            const auto texture = device.GetTextureViewTexture(rhi::TextureViewHandle(resource.handle));
+            if (!texture) {
+                return texture.GetError();
+            }
+            if (slot < batch.textureSlotCount && texture.Value() != batch.textureSlots[slot]) {
+                return MakeBatchError(ErrorCode::InvalidArgument, "batch texture slot mismatch", position);
+            }
+            ++slot;
+        } else if (resource.kind == rhi::BindGroupResource::Kind::Sampler) {
+            if (resource.handle != batch.key.sampler.value) {
+                return MakeBatchError(ErrorCode::InvalidArgument, "batch sampler mismatch", position);
+            }
+            hasSampler = true;
+        }
+    }
+    if (slot < batch.textureSlotCount || !hasSampler) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "batch texture slots or sampler missing", position);
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] size_t NextGrowth(size_t current, size_t needed) noexcept {
+    size_t next = current > 0 ? current : 64u;
+    while (next < needed) {
+        if (next > (static_cast<size_t>(-1) / 2u)) {
+            return needed;
+        }
+        next *= 2u;
+    }
+    return next;
+}
+
+[[nodiscard]] bool SameGroup(const DrawItem2D& a, const DrawItem2D& b) noexcept {
+    return a.canvasOrder == b.canvasOrder && a.canvasCreateOrder == b.canvasCreateOrder &&
+           a.batchKey.canvasId == b.batchKey.canvasId && a.batchKey.viewportId == b.batchKey.viewportId &&
+           a.sortingLayer == b.sortingLayer && a.zIndex == b.zIndex && a.groupOrder == b.groupOrder;
+}
+
+// Strict weak ordering for DrawItem2D (BATCH-01).
+// Never compares sourceTexture so transparent items never interleave for texture grouping.
+[[nodiscard]] bool DrawItemBefore(const DrawItem2D& a, const DrawItem2D& b, bool screenCanvasUI) noexcept {
+    if (a.batchKey.viewportId != b.batchKey.viewportId) {
+        return a.batchKey.viewportId < b.batchKey.viewportId;
+    }
+    if (a.canvasOrder != b.canvasOrder) {
+        return a.canvasOrder < b.canvasOrder;
+    }
+    if (a.canvasCreateOrder != b.canvasCreateOrder) {
+        return a.canvasCreateOrder < b.canvasCreateOrder;
+    }
+    if (a.batchKey.canvasId != b.batchKey.canvasId) {
+        return a.batchKey.canvasId < b.batchKey.canvasId;
+    }
+    if (screenCanvasUI) {
+        return a.stableOrder < b.stableOrder;
+    }
+    if (a.sortingLayer != b.sortingLayer) {
+        return a.sortingLayer < b.sortingLayer;
+    }
+    if (a.zIndex != b.zIndex) {
+        return a.zIndex < b.zIndex;
+    }
+    if (a.groupOrder != b.groupOrder) {
+        return a.groupOrder < b.groupOrder;
+    }
+    // Conflicting declarations must still form a strict order until the
+    // adjacent-group validation rejects them. Never dispatch on one side alone.
+    if (a.groupMode != b.groupMode) {
+        return a.groupMode < b.groupMode;
+    }
+    switch (a.groupMode) {
+        case DrawGroupMode::NormalPainterOrder:
+            return a.stableOrder < b.stableOrder;
+        case DrawGroupMode::TransparentDepthBackToFront:
+            if (a.zDepth != b.zDepth) {
+                return a.zDepth > b.zDepth; // Far to near
+            }
+            return a.stableOrder < b.stableOrder;
+        case DrawGroupMode::ExplicitDepthOpaqueFrontToBack:
+            if (a.zDepth != b.zDepth) {
+                return a.zDepth < b.zDepth; // Near to far
+            }
+            return a.stableOrder < b.stableOrder;
+        case DrawGroupMode::LocalYSort:
+            if (a.sortY != b.sortY) {
+                return a.sortY < b.sortY;
+            }
+            return a.stableOrder < b.stableOrder;
+    }
+    return a.stableOrder < b.stableOrder;
+}
+
+[[nodiscard]] uint32_t ComputeSlotTableBindingId(const FixedArray<rhi::TextureHandle, kMaxTextureSlotsPerBatch>& slots,
+                                                 uint32_t count) noexcept {
+    uint64_t words[kMaxTextureSlotsPerBatch + 1u] = {};
+    words[0] = count;
+    for (uint32_t i = 0; i < count && i < kMaxTextureSlotsPerBatch; ++i) {
+        words[i + 1u] = slots[i].value;
+    }
+    const uint64_t h = Hash64(words, sizeof(uint64_t) * (count + 1u), UINT64_C(0x54534C54));
+    const uint32_t id = static_cast<uint32_t>(h ^ (h >> 32u));
+    return id != 0u ? id : 1u;
+}
+
+[[nodiscard]] bool TryClampScissorToExtent(const ClipState2D& clip, rhi::Extent2D extent, rhi::Rect2D& out) noexcept {
+    if (clip.empty || clip.rect.width == 0u || clip.rect.height == 0u || extent.width == 0u || extent.height == 0u) {
+        return false;
+    }
+    const int64_t x0 = clip.rect.x < 0 ? 0 : static_cast<int64_t>(clip.rect.x);
+    const int64_t y0 = clip.rect.y < 0 ? 0 : static_cast<int64_t>(clip.rect.y);
+    const int64_t rx1 = static_cast<int64_t>(clip.rect.x) + static_cast<int64_t>(clip.rect.width);
+    const int64_t ry1 = static_cast<int64_t>(clip.rect.y) + static_cast<int64_t>(clip.rect.height);
+    const int64_t x1 = rx1 > static_cast<int64_t>(extent.width) ? static_cast<int64_t>(extent.width) : rx1;
+    const int64_t y1 = ry1 > static_cast<int64_t>(extent.height) ? static_cast<int64_t>(extent.height) : ry1;
+    if (x1 <= x0 || y1 <= y0) {
+        return false;
+    }
+    out.x = static_cast<int32_t>(x0);
+    out.y = static_cast<int32_t>(y0);
+    out.width = static_cast<uint32_t>(x1 - x0);
+    out.height = static_cast<uint32_t>(y1 - y0);
+    return true;
+}
+
+} // namespace
+
+Result<void> SelectTextureSlotVariant(uint32_t maxSampledTexturesPerShaderStage, uint32_t reservedMaterialTextures,
+                                      Span<const uint32_t> publishedVariants, TextureVariantSelection& out) noexcept {
+    out = TextureVariantSelection{};
+    static constexpr uint32_t kCanonicalK[4] = {1u, 2u, 4u, 8u};
+    const uint32_t available = maxSampledTexturesPerShaderStage > reservedMaterialTextures
+                                   ? (maxSampledTexturesPerShaderStage - reservedMaterialTextures)
+                                   : 0u;
+    out.availableSlots = available;
+
+    for (size_t i = 0; i < 4; ++i) {
+        TextureVariantCandidate& cand = out.candidates[i];
+        cand.slotCount = kCanonicalK[i];
+        cand.published = false;
+        for (size_t j = 0; j < publishedVariants.Size(); ++j) {
+            if (publishedVariants[j] == cand.slotCount) {
+                cand.published = true;
+                break;
+            }
+        }
+        if (!cand.published) {
+            cand.supported = false;
+            cand.failureReason = "variant not published";
+        } else if (cand.slotCount > available) {
+            cand.supported = false;
+            cand.failureReason = "exceeds available sampled texture slots per stage";
+        } else {
+            cand.supported = true;
+            cand.failureReason = "";
+            out.selectedK = cand.slotCount;
+        }
+    }
+
+    if (out.selectedK == 0u) {
+        return Result<void>::Failure(MakeBatchError(ErrorCode::UnsupportedPlatform,
+                                                    "no published texture slot variant fits device stage limits", 1));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Batcher2D::Initialize(AllocatorContext allocator, size_t initialItemCapacity, size_t initialVertexCapacity,
+                                   size_t initialIndexCapacity) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeBatchError(ErrorCode::InvalidArgument, "invalid allocator for Batcher2D", 1));
+    }
+    m_allocator = allocator;
+    m_sortedIndices = Array<uint32_t>(allocator);
+    m_mergeScratch = Array<uint32_t>(allocator);
+    m_batches = Array<DrawBatch2D>(allocator);
+    m_uploadInstances = Array<Instance2D>(allocator);
+    m_mergedVertices = Array<Vertex2D>(allocator);
+    m_mergedIndices16 = Array<uint16_t>(allocator);
+    m_mergedIndices32 = Array<uint32_t>(allocator);
+    m_breakRecords = Array<BatchBreakRecord>(allocator);
+    m_chunkOffsets = Array<ChunkBindingOffset>(allocator);
+    m_uploads = Array<BatchUpload2D>(allocator);
+    m_groups = Array<rhi::BindGroupHandle>(allocator);
+    m_inFlight = Array<InFlightRange>(allocator);
+    m_encoder = rhi::CommandEncoder();
+    m_commandBuffer = rhi::CommandBuffer();
+
+    if ((initialItemCapacity > 0 && (!m_sortedIndices.Reserve(initialItemCapacity) ||
+                                     !m_mergeScratch.Reserve(initialItemCapacity) ||
+                                     !m_uploadInstances.Reserve(initialItemCapacity))) ||
+        !m_batches.Reserve(128u) || !m_breakRecords.Reserve(128u) || !m_chunkOffsets.Reserve(128u) ||
+        (initialVertexCapacity > 0 && !m_mergedVertices.Reserve(initialVertexCapacity)) ||
+        (initialIndexCapacity > 0 && !m_mergedIndices16.Reserve(initialIndexCapacity)) ||
+        !m_mergedIndices32.Reserve(64u)) {
+        return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfMemory, "Batcher2D initial reserve failed", 2));
+    }
+    m_initialized = true;
+    Reset();
+    return Result<void>::Success();
+}
+
+void Batcher2D::Reset() noexcept {
+    m_compiled = false;
+    m_prepared = false;
+    m_sortedIndices.Clear();
+    m_mergeScratch.Clear();
+    m_batches.Clear();
+    m_uploadInstances.Clear();
+    m_mergedVertices.Clear();
+    m_mergedIndices16.Clear();
+    m_mergedIndices32.Clear();
+    m_breakRecords.Clear();
+    m_stats = BatchStats{};
+    m_lastOrderHash = 0u;
+}
+
+Result<void> Batcher2D::EnsureSortedCapacity(size_t count) noexcept {
+    // A previous attempt can grow only the first array before running out of memory.
+    if (count > m_sortedIndices.Capacity() || count > m_mergeScratch.Capacity()) {
+        const size_t cap = NextGrowth(m_sortedIndices.Capacity(), count);
+        if (!m_sortedIndices.Reserve(cap) || !m_mergeScratch.Reserve(cap)) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfMemory, "sort index buffer growth failed", 1));
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Batcher2D::EnsureUploadInstanceCapacity(size_t count) noexcept {
+    if (count > m_uploadInstances.Capacity()) {
+        if (!m_uploadInstances.Reserve(NextGrowth(m_uploadInstances.Capacity(), count))) {
+            return Result<void>::Failure(
+                MakeBatchError(ErrorCode::OutOfMemory, "upload instance buffer growth failed", 2));
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Batcher2D::EnsureMergedMeshCapacity(size_t extraVerts, size_t extraIdx16, size_t extraIdx32) noexcept {
+    if (extraVerts > 0 && m_mergedVertices.Size() + extraVerts > m_mergedVertices.Capacity()) {
+        if (!m_mergedVertices.Reserve(NextGrowth(m_mergedVertices.Capacity(), m_mergedVertices.Size() + extraVerts))) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfMemory, "merged vertex growth failed", 3));
+        }
+    }
+    if (extraIdx16 > 0 && m_mergedIndices16.Size() + extraIdx16 > m_mergedIndices16.Capacity()) {
+        if (!m_mergedIndices16.Reserve(
+                NextGrowth(m_mergedIndices16.Capacity(), m_mergedIndices16.Size() + extraIdx16))) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfMemory, "merged index16 growth failed", 4));
+        }
+    }
+    if (extraIdx32 > 0 && m_mergedIndices32.Size() + extraIdx32 > m_mergedIndices32.Capacity()) {
+        if (!m_mergedIndices32.Reserve(
+                NextGrowth(m_mergedIndices32.Capacity(), m_mergedIndices32.Size() + extraIdx32))) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfMemory, "merged index32 growth failed", 5));
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> Batcher2D::EnsureBatchCapacity(size_t extra) noexcept {
+    if (m_batches.Size() + extra > m_batches.Capacity()) {
+        if (!m_batches.Reserve(NextGrowth(m_batches.Capacity(), m_batches.Size() + extra))) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfMemory, "batch array growth failed", 6));
+        }
+    }
+    return Result<void>::Success();
+}
+
+void Batcher2D::RecordBreak(uint32_t batchIndex, uint32_t sortedItemIndex, BatchBreakReason primary, uint32_t diffMask,
+                            uint32_t maxRecords) noexcept {
+    const size_t reasonIdx = static_cast<size_t>(primary);
+    if (reasonIdx < m_stats.breakHistogram.Size()) {
+        m_stats.breakHistogram[reasonIdx] += 1u;
+    }
+    if (m_breakRecords.Size() < maxRecords) {
+        if (m_breakRecords.Size() == m_breakRecords.Capacity()) {
+            const size_t nextCap = NextGrowth(m_breakRecords.Capacity(), m_breakRecords.Size() + 1u);
+            const size_t capped = nextCap > maxRecords ? maxRecords : nextCap;
+            (void)m_breakRecords.Reserve(capped);
+        }
+        BatchBreakRecord rec;
+        rec.batchIndex = batchIndex;
+        rec.sortedItemIndex = sortedItemIndex;
+        rec.primaryReason = primary;
+        rec.stateDiffMask = diffMask;
+        (void)m_breakRecords.TryPushBack(rec);
+    }
+}
+
+Result<void> Batcher2D::Compile(const Graphics2D& graphics, const BatcherConfig& config, ClockSource clock) noexcept {
+    m_compiled = false;
+    m_prepared = false;
+    const uint64_t sortStartNs = clock.NowNs();
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeBatchError(ErrorCode::InvalidState, "Batcher2D not initialized", 1));
+    }
+    if (config.maxTextureSlots == 0u || config.maxTextureSlots > kMaxTextureSlotsPerBatch) {
+        return Result<void>::Failure(MakeBatchError(ErrorCode::InvalidArgument, "maxTextureSlots must be in 1..8", 2));
+    }
+    if (config.uploadChunkBytes < sizeof(Instance2D)) {
+        return Result<void>::Failure(
+            MakeBatchError(ErrorCode::InvalidArgument, "uploadChunkBytes smaller than one Instance2D", 3));
+    }
+
+    Reset();
+    const Span<const DrawItem2D> items = graphics.Items();
+    const size_t itemCount = items.Size();
+    m_stats.submittedItems = static_cast<uint32_t>(itemCount);
+    m_stats.extractTimeNs = config.extractTimeNs;
+    m_stats.gpuTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    m_stats.vramBytes = OptionalMetric<uint64_t>::Unavailable();
+
+    if (itemCount == 0u) {
+        if (clock.IsAvailable()) {
+            m_stats.sortTimeNs = OptionalMetric<uint64_t>::Available(0u);
+            m_stats.batchTimeNs = OptionalMetric<uint64_t>::Available(0u);
+            m_stats.fillTimeNs = OptionalMetric<uint64_t>::Available(0u);
+        }
+        m_compiled = true;
+        return Result<void>::Success();
+    }
+
+    // Validate depth-group invariants before sorting.
+    for (size_t i = 0; i < itemCount; ++i) {
+        const DrawItem2D& item = items[i];
+        if (config.screenCanvasUI) {
+            continue;
+        }
+        if (item.groupMode > DrawGroupMode::LocalYSort ||
+            (item.groupMode == DrawGroupMode::LocalYSort && !IsFiniteFloat2D(item.sortY))) {
+            return MakeBatchError(ErrorCode::InvalidArgument, "invalid draw group mode or Y", static_cast<uint32_t>(i));
+        }
+        if (item.groupMode == DrawGroupMode::TransparentDepthBackToFront) {
+            if (!IsFiniteFloat2D(item.zDepth) || item.zDepth < 0.0f || item.zDepth > 1.0f) {
+                return Result<void>::Failure(MakeBatchError(
+                    ErrorCode::InvalidArgument, "transparent depth group requires finite zDepth in [0, 1]",
+                    static_cast<uint32_t>(i)));
+            }
+        } else if (item.groupMode == DrawGroupMode::ExplicitDepthOpaqueFrontToBack) {
+            const bool translucentInstance = item.batchKey.vertexLayout == Draw2DKind::InstancedQuad48B &&
+                item.payloadIndex < graphics.Instances().Size() &&
+                (graphics.Instances()[item.payloadIndex].colorRGBA >> 24u) != 255u;
+            if (!config.hasDepthAttachment || !item.isOpaque || translucentInstance ||
+                item.batchKey.blendMode != static_cast<uint8_t>(BlendMode2D::Opaque) ||
+                !IsFiniteFloat2D(item.zDepth) || item.zDepth < 0.0f || item.zDepth > 1.0f) {
+                return Result<void>::Failure(MakeBatchError(
+                    ErrorCode::InvalidArgument,
+                    "explicit depth requires depth attachment, opaque input and blend, and finite zDepth in [0,1]",
+                    static_cast<uint32_t>(i)));
+            }
+        }
+    }
+
+    // ---- Stage 1: Index-only bottom-up iterative stable merge sort (BATCH-01) ----
+    const Result<void> capSort = EnsureSortedCapacity(itemCount);
+    if (capSort.IsErr()) {
+        return capSort;
+    }
+    for (size_t i = 0; i < itemCount; ++i) {
+        if (!m_sortedIndices.TryPushBack(static_cast<uint32_t>(i)) ||
+            !m_mergeScratch.TryPushBack(static_cast<uint32_t>(i))) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfCapacity, "incomplete sort workspace"));
+        }
+    }
+
+    uint32_t* src = m_sortedIndices.Data();
+    uint32_t* dst = m_mergeScratch.Data();
+    bool swapped = false;
+    uint64_t sortCopyBytes = static_cast<uint64_t>(itemCount) * 2u * sizeof(uint32_t);
+    for (size_t width = 1u; width < itemCount; width *= 2u) {
+        for (size_t left = 0u; left < itemCount; left += 2u * width) {
+            const size_t mid = (left + width < itemCount) ? (left + width) : itemCount;
+            const size_t right = (left + 2u * width < itemCount) ? (left + 2u * width) : itemCount;
+            size_t i = left;
+            size_t j = mid;
+            size_t k = left;
+            while (i < mid && j < right) {
+                // Stable merge: take left when !(right < left).
+                if (DrawItemBefore(items[src[j]], items[src[i]], config.screenCanvasUI)) {
+                    dst[k++] = src[j++];
+                } else {
+                    dst[k++] = src[i++];
+                }
+            }
+            while (i < mid) {
+                dst[k++] = src[i++];
+            }
+            while (j < right) {
+                dst[k++] = src[j++];
+            }
+        }
+        uint32_t* tmp = src;
+        src = dst;
+        dst = tmp;
+        swapped = !swapped;
+        sortCopyBytes += static_cast<uint64_t>(itemCount) * sizeof(uint32_t);
+    }
+    if (swapped) {
+        std::memcpy(m_sortedIndices.Data(), m_mergeScratch.Data(), itemCount * sizeof(uint32_t));
+        sortCopyBytes += static_cast<uint64_t>(itemCount) * sizeof(uint32_t);
+    }
+
+    // Verify no group mixes conflicting group modes (prevents non-transitive sorting contracts).
+    for (size_t i = 1u; i < itemCount; ++i) {
+        const DrawItem2D& prev = items[m_sortedIndices.Data()[i - 1u]];
+        const DrawItem2D& cur = items[m_sortedIndices.Data()[i]];
+        if (!config.screenCanvasUI && SameGroup(prev, cur) && prev.groupMode != cur.groupMode) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::InvalidArgument,
+                                                        "conflicting DrawGroupMode inside the same draw group",
+                                                        static_cast<uint32_t>(i)));
+        }
+    }
+
+    // Compute deterministic order hash over sorted stableOrders + entity IDs + kinds.
+    uint64_t orderHash = UINT64_C(0x4F524452);
+    for (size_t i = 0; i < itemCount; ++i) {
+        const DrawItem2D& it = items[m_sortedIndices.Data()[i]];
+        const uint64_t words[4] = {
+            static_cast<uint64_t>(static_cast<uint32_t>(it.canvasOrder)) |
+                (static_cast<uint64_t>(static_cast<uint16_t>(it.sortingLayer)) << 32u) |
+                (static_cast<uint64_t>(static_cast<uint16_t>(it.zIndex)) << 48u),
+            it.stableOrder,
+            it.entityStableId,
+            static_cast<uint64_t>(it.batchKey.vertexLayout) | (static_cast<uint64_t>(it.batchKey.clipStateId) << 8u),
+        };
+        orderHash = Hash64(words, sizeof(words), orderHash);
+    }
+    m_lastOrderHash = orderHash;
+
+    if (clock.IsAvailable()) {
+        const uint64_t sortEndNs = clock.NowNs();
+        m_stats.sortTimeNs = OptionalMetric<uint64_t>::Available(sortEndNs >= sortStartNs ? sortEndNs - sortStartNs : 0u);
+    }
+
+    // ---- Stage 2: Adjacent batching, multi-texture slots, mesh relocation, chunk planning ----
+    const uint64_t batchStartNs = clock.IsAvailable() ? clock.NowNs() : 0u;
+    const Span<const Instance2D> srcInstances = graphics.Instances();
+    const Span<const RecordedMeshPayload> srcMeshes = graphics.MeshPayloads();
+    const Span<const Vertex2D> srcVerts = graphics.MeshVertices();
+    const Span<const uint16_t> srcIdx16 = graphics.MeshIndices16();
+    const Span<const uint32_t> srcIdx32 = graphics.MeshIndices32();
+
+    const Result<void> capInst = EnsureUploadInstanceCapacity(srcInstances.Size());
+    if (capInst.IsErr()) {
+        return capInst;
+    }
+
+    // The sorted indices now live in m_sortedIndices. Reuse the merge workspace for
+    // the final slot or mesh base vertex so timing needs no per-item clock calls.
+    uint32_t* const fillPlan = m_mergeScratch.Data();
+    uint32_t plannedVertices = 0u;
+    uint32_t plannedIndices16 = 0u;
+    uint32_t plannedIndices32 = 0u;
+    uint64_t batchCopyBytes = sortCopyBytes + static_cast<uint64_t>(itemCount) * sizeof(uint32_t);
+    uint32_t currentChunkIndex = 0u;
+    uint32_t currentChunkBytes = 0u;
+
+    auto sealCurrentBatch = [&]() {
+        if (m_batches.IsEmpty()) {
+            return;
+        }
+        DrawBatch2D& b = *m_batches.TryGet(m_batches.Size() - 1u);
+        if (b.kind == Draw2DKind::InstancedQuad48B) {
+            b.textureBindingId = ComputeSlotTableBindingId(b.textureSlots, b.textureSlotCount);
+            b.key.textureBindingId = b.textureBindingId;
+            b.uploadByteSize = b.elementCount * static_cast<uint32_t>(sizeof(Instance2D));
+        } else if (!b.usesExternalGpuBuffers) {
+            const uint32_t idxElemSize = (b.indexFormat == rhi::IndexFormat::Uint16) ? 2u : 4u;
+            b.uploadByteSize = b.vertexCount * static_cast<uint32_t>(sizeof(Vertex2D)) + b.elementCount * idxElemSize;
+        }
+    };
+
+    for (size_t sIdx = 0; sIdx < itemCount; ++sIdx) {
+        const DrawItem2D& item = items[m_sortedIndices.Data()[sIdx]];
+        const bool isInstance = (item.batchKey.vertexLayout == Draw2DKind::InstancedQuad48B);
+        if (isInstance && item.payloadIndex >= srcInstances.Size()) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::InvalidArgument, "instance payloadIndex out of bounds",
+                                                        static_cast<uint32_t>(sIdx)));
+        }
+        if (!isInstance && item.payloadIndex >= srcMeshes.Size()) {
+            return Result<void>::Failure(MakeBatchError(ErrorCode::InvalidArgument, "mesh payloadIndex out of bounds",
+                                                        static_cast<uint32_t>(sIdx)));
+        }
+
+        // A CPU mesh is indivisible. Enforce the per-item limits even when
+        // opening a batch for a state change or for the very first draw.
+        uint32_t incomingBytes = static_cast<uint32_t>(sizeof(Instance2D));
+        uint32_t maxVertices = config.maxMeshVerticesPerBatch;
+        if (!isInstance) {
+            const RecordedMeshPayload& mesh = srcMeshes[item.payloadIndex];
+            incomingBytes = 0u;
+            if (!mesh.usesExternalGpuBuffers) {
+                const bool narrow = mesh.indexFormat == rhi::IndexFormat::Uint16;
+                if (narrow && maxVertices > 65535u) {
+                    maxVertices = 65535u;
+                }
+                const uint64_t bytes = static_cast<uint64_t>(mesh.vertexCount) * sizeof(Vertex2D) +
+                                       static_cast<uint64_t>(mesh.indexCount) * (narrow ? 2u : 4u);
+                if (bytes > config.uploadChunkBytes || mesh.vertexCount > maxVertices ||
+                    mesh.indexCount > config.maxMeshIndicesPerBatch) {
+                    return MakeBatchError(ErrorCode::OutOfCapacity, "single mesh exceeds batch or chunk capacity",
+                                          static_cast<uint32_t>(sIdx));
+                }
+                incomingBytes = static_cast<uint32_t>(bytes);
+            }
+        }
+
+        BatchBreakReason primaryReason = BatchBreakReason::None;
+        uint32_t diffMask = 0u;
+        uint32_t matchedTexSlot = 0u;
+        bool needNewBatch = false;
+        const bool advanceChunk = incomingBytes > config.uploadChunkBytes - currentChunkBytes;
+
+        if (m_batches.IsEmpty()) {
+            needNewBatch = true;
+            primaryReason = BatchBreakReason::FirstBatch;
+            diffMask = BatchBreakBit(BatchBreakReason::FirstBatch);
+        } else {
+            DrawBatch2D& cur = *m_batches.TryGet(m_batches.Size() - 1u);
+            auto flagDiff = [&](BatchBreakReason reason) {
+                diffMask |= BatchBreakBit(reason);
+                if (primaryReason == BatchBreakReason::None) {
+                    primaryReason = reason;
+                }
+            };
+            if (cur.key.canvasId != item.batchKey.canvasId || cur.key.viewportId != item.batchKey.viewportId ||
+                cur.canvasOrder != item.canvasOrder || cur.canvasCreateOrder != item.canvasCreateOrder) {
+                flagDiff(BatchBreakReason::CanvasOrViewport);
+            }
+            if ((!config.screenCanvasUI && (cur.sortingLayer != item.sortingLayer || cur.zIndex != item.zIndex)) ||
+                cur.groupOrder != item.groupOrder) {
+                flagDiff(BatchBreakReason::GroupBoundary);
+            }
+            if (cur.key.pipeline != item.batchKey.pipeline) {
+                flagDiff(BatchBreakReason::Pipeline);
+            }
+            if (cur.key.materialBindingId != item.batchKey.materialBindingId) {
+                flagDiff(BatchBreakReason::Material);
+            }
+            if (cur.key.sampler != item.batchKey.sampler) {
+                flagDiff(BatchBreakReason::Sampler);
+            }
+            if (cur.key.blendMode != item.batchKey.blendMode) {
+                flagDiff(BatchBreakReason::Blend);
+            }
+            if (cur.key.clipStateId != item.batchKey.clipStateId) {
+                flagDiff(BatchBreakReason::Clip);
+            }
+            if (cur.kind != item.batchKey.vertexLayout) {
+                flagDiff(BatchBreakReason::VertexLayout);
+            }
+
+            if (primaryReason != BatchBreakReason::None) {
+                needNewBatch = true;
+            } else if (isInstance) {
+                // Check upload chunk byte limit first.
+                if (!advanceChunk) {
+                    // Check multi-texture slot table (BATCH-04).
+                    bool foundTex = false;
+                    for (uint32_t t = 0; t < cur.textureSlotCount; ++t) {
+                        if (cur.textureSlots[t] == item.sourceTexture) {
+                            matchedTexSlot = t;
+                            foundTex = true;
+                            break;
+                        }
+                    }
+                    if (!foundTex) {
+                        if (cur.textureSlotCount < config.maxTextureSlots) {
+                            matchedTexSlot = cur.textureSlotCount;
+                            cur.textureSlots[cur.textureSlotCount++] = item.sourceTexture;
+                        } else {
+                            flagDiff(BatchBreakReason::TextureSlotsFull);
+                            needNewBatch = true;
+                        }
+                    }
+                }
+            } else {
+                // IndexedMesh20B merging rules (BATCH-03, BATCH-05).
+                const RecordedMeshPayload& mesh = srcMeshes[item.payloadIndex];
+                if (cur.usesExternalGpuBuffers || mesh.usesExternalGpuBuffers) {
+                    flagDiff(BatchBreakReason::VertexLayout);
+                    needNewBatch = true;
+                } else if (cur.textureSlots[0] != item.sourceTexture) {
+                    flagDiff(BatchBreakReason::Texture);
+                    needNewBatch = true;
+                } else if (cur.indexFormat != mesh.indexFormat) {
+                    flagDiff(BatchBreakReason::VertexLayout);
+                    needNewBatch = true;
+                } else if (cur.vertexCount > maxVertices - mesh.vertexCount ||
+                           cur.elementCount > config.maxMeshIndicesPerBatch - mesh.indexCount) {
+                    flagDiff(BatchBreakReason::IndexCapacity);
+                    needNewBatch = true;
+                }
+            }
+            if (advanceChunk) {
+                flagDiff(BatchBreakReason::UploadChunk);
+                needNewBatch = true;
+            }
+        }
+
+        if (needNewBatch) {
+            sealCurrentBatch();
+            if (advanceChunk) {
+                ++currentChunkIndex;
+                currentChunkBytes = 0u;
+            }
+            const Result<void> capBatch = EnsureBatchCapacity(1u);
+            if (capBatch.IsErr()) {
+                return capBatch;
+            }
+            DrawBatch2D nb;
+            nb.key = item.batchKey;
+            nb.groupMode = config.screenCanvasUI ? DrawGroupMode::NormalPainterOrder : item.groupMode;
+            nb.canvasOrder = item.canvasOrder;
+            nb.canvasCreateOrder = item.canvasCreateOrder;
+            nb.sortingLayer = item.sortingLayer;
+            nb.zIndex = item.zIndex;
+            nb.groupOrder = item.groupOrder;
+            nb.kind = item.batchKey.vertexLayout;
+            nb.textureSlots[0] = item.sourceTexture;
+            nb.textureSlotCount = 1u;
+            nb.chunkIndex = currentChunkIndex;
+            nb.breakReason = primaryReason;
+            nb.stateDiffMask = diffMask;
+
+            if (isInstance) {
+                nb.firstElement = m_stats.instanceCount;
+                nb.elementCount = 0u;
+                matchedTexSlot = 0u;
+                m_stats.instancedBatchCount += 1u;
+            } else {
+                const RecordedMeshPayload& mesh = srcMeshes[item.payloadIndex];
+                nb.indexFormat = mesh.indexFormat;
+                nb.usesExternalGpuBuffers = mesh.usesExternalGpuBuffers;
+                if (mesh.usesExternalGpuBuffers) {
+                    nb.externalVertexBuffer = mesh.externalVertexBuffer;
+                    nb.externalIndexBuffer = mesh.externalIndexBuffer;
+                    nb.externalIndexOffset = mesh.externalIndexOffset;
+                    nb.firstVertex = 0u;
+                    nb.vertexCount = mesh.vertexCount;
+                    nb.firstElement = mesh.externalIndexOffset;
+                    nb.elementCount = mesh.indexCount;
+                } else {
+                    nb.firstVertex = plannedVertices;
+                    nb.vertexCount = 0u;
+                    nb.firstElement = mesh.indexFormat == rhi::IndexFormat::Uint16 ? plannedIndices16 : plannedIndices32;
+                    nb.elementCount = 0u;
+                }
+                m_stats.meshBatchCount += 1u;
+            }
+
+            const uint32_t newBatchIndex = static_cast<uint32_t>(m_batches.Size());
+            (void)m_batches.TryPushBack(nb);
+            RecordBreak(newBatchIndex, static_cast<uint32_t>(sIdx), primaryReason, diffMask,
+                        config.maxDiagnosticBreakRecords);
+        }
+
+        DrawBatch2D& active = *m_batches.TryGet(m_batches.Size() - 1u);
+        fillPlan[sIdx] = isInstance ? matchedTexSlot : active.vertexCount;
+        currentChunkBytes += incomingBytes;
+        if (isInstance) {
+            active.elementCount += 1u;
+            m_stats.instanceCount += 1u;
+        } else {
+            const RecordedMeshPayload& mesh = srcMeshes[item.payloadIndex];
+            if (!mesh.usesExternalGpuBuffers) {
+                uint32_t& indices = mesh.indexFormat == rhi::IndexFormat::Uint16 ? plannedIndices16 : plannedIndices32;
+                if (mesh.vertexCount > UINT32_MAX - plannedVertices || mesh.indexCount > UINT32_MAX - indices) {
+                    return Result<void>::Failure(MakeBatchError(ErrorCode::OutOfCapacity, "mesh offsets exceed 32 bits"));
+                }
+                plannedVertices += mesh.vertexCount;
+                indices += mesh.indexCount;
+                active.vertexCount += mesh.vertexCount;
+                active.elementCount += mesh.indexCount;
+            }
+            m_stats.vertexCount += mesh.vertexCount;
+            m_stats.indexCount += mesh.indexCount;
+        }
+    }
+    sealCurrentBatch();
+    const auto capMesh = EnsureMergedMeshCapacity(plannedVertices, plannedIndices16, plannedIndices32);
+    if (!capMesh) {
+        return capMesh;
+    }
+
+    // ---- Stage 3: Fill the reserved upload arrays once in final painter order. ----
+    const uint64_t fillStartNs = clock.NowNs();
+    for (size_t sIdx = 0; sIdx < itemCount; ++sIdx) {
+        const DrawItem2D& item = items[m_sortedIndices.Data()[sIdx]];
+        if (item.batchKey.vertexLayout == Draw2DKind::InstancedQuad48B) {
+            // Write texSlot ONLY into the upload copy (never mutates source cached Instance2D).
+            Instance2D copy = srcInstances[item.payloadIndex];
+            copy.packedFlags = WithInstanceTexSlot(copy.packedFlags, fillPlan[sIdx]);
+            (void)m_uploadInstances.TryPushBack(copy);
+            batchCopyBytes += sizeof(Instance2D);
+        } else {
+            const RecordedMeshPayload& mesh = srcMeshes[item.payloadIndex];
+            if (!mesh.usesExternalGpuBuffers) {
+                const bool isU16 = (mesh.indexFormat == rhi::IndexFormat::Uint16);
+                const uint32_t baseVertex = fillPlan[sIdx];
+                for (uint32_t v = 0; v < mesh.vertexCount; ++v) {
+                    (void)m_mergedVertices.TryPushBack(srcVerts[mesh.firstVertex + v]);
+                }
+                if (isU16) {
+                    for (uint32_t idx = 0; idx < mesh.indexCount; ++idx) {
+                        const uint32_t relocated = baseVertex + static_cast<uint32_t>(srcIdx16[mesh.firstIndex + idx]);
+                        (void)m_mergedIndices16.TryPushBack(static_cast<uint16_t>(relocated));
+                    }
+                    batchCopyBytes += static_cast<uint64_t>(mesh.vertexCount) * sizeof(Vertex2D) +
+                                      static_cast<uint64_t>(mesh.indexCount) * 2u;
+                } else {
+                    for (uint32_t idx = 0; idx < mesh.indexCount; ++idx) {
+                        const uint32_t relocated = baseVertex + srcIdx32[mesh.firstIndex + idx];
+                        (void)m_mergedIndices32.TryPushBack(relocated);
+                    }
+                    batchCopyBytes += static_cast<uint64_t>(mesh.vertexCount) * sizeof(Vertex2D) +
+                                      static_cast<uint64_t>(mesh.indexCount) * 4u;
+                }
+            }
+        }
+    }
+
+    m_stats.batchCount = static_cast<uint32_t>(m_batches.Size());
+    m_stats.drawCalls = m_stats.batchCount;
+    m_stats.uploadChunkCount = m_batches.IsEmpty() ? 0u : (currentChunkIndex + 1u);
+    uint64_t totalUploadBytes = 0u;
+    for (size_t i = 0; i < m_batches.Size(); ++i) {
+        totalUploadBytes += m_batches.TryGet(i)->uploadByteSize;
+    }
+    m_stats.uploadBytes = totalUploadBytes;
+    m_stats.cpuCopyBytes = batchCopyBytes;
+
+    if (clock.IsAvailable()) {
+        const uint64_t fillEndNs = clock.NowNs();
+        m_stats.batchTimeNs =
+            OptionalMetric<uint64_t>::Available(fillStartNs >= batchStartNs ? fillStartNs - batchStartNs : 0u);
+        m_stats.fillTimeNs =
+            OptionalMetric<uint64_t>::Available(fillEndNs >= fillStartNs ? fillEndNs - fillStartNs : 0u);
+    }
+    m_compiled = true;
+    return Result<void>::Success();
+}
+
+Result<void> Batcher2D::Prepare(const Graphics2D& graphics, const BatchSubmitConfig& config) noexcept {
+    const auto planned = Plan(graphics, config, false);
+    m_prepared = planned.IsOk();
+    return planned;
+}
+
+Result<void> Batcher2D::Plan(const Graphics2D& graphics, const BatchSubmitConfig& config, bool streaming) noexcept {
+    m_prepared = false;
+    m_groups.Clear();
+    m_chunkOffsets.Clear();
+    m_uploads.Clear();
+    if (!m_compiled) {
+        return MakeBatchError(ErrorCode::InvalidState, "successful Compile required");
+    }
+    if (!config.device || !config.colorTarget.IsValid() || !config.targetExtent.width || !config.targetExtent.height ||
+        (!config.bindings.IsEmpty() && config.bindings.Size() != m_batches.Size())) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "invalid pass target or batch binding count");
+    }
+    auto& device = *config.device;
+    device.Poll();
+    if (device.IsLost()) {
+        return MakeBatchError(ErrorCode::DeviceLost, "batch device lost");
+    }
+    const auto target = device.GetTextureViewTexture(config.colorTarget);
+    if (!target) return target.GetError();
+    if (config.depthTarget.IsValid()) {
+        const auto depth = device.GetTextureViewTexture(config.depthTarget);
+        if (!depth) return depth.GetError();
+    }
+    const auto& ring = device.GetUploadRing();
+    if (!ring.IsValid() || ring.DeviceEpoch() != device.GetEpoch()) {
+        return MakeBatchError(ErrorCode::InvalidState, "invalid upload ring");
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < m_inFlight.Size(); ++i) {
+        const auto& r = *m_inFlight.TryGet(i);
+        if (r.token.epoch == device.GetEpoch() && !device.IsComplete(r.token)) {
+            *m_inFlight.TryGet(kept++) = r;
+        }
+    }
+    while (m_inFlight.Size() > kept) m_inFlight.PopBack();
+
+    size_t groups = 0;
+    for (size_t i = 0; i < m_batches.Size(); ++i) {
+        const auto& b = *m_batches.TryGet(i);
+        const auto binding = config.bindings.IsEmpty() ? BatchBindings2D{} : config.bindings[i];
+        const auto valid = ValidateBatchBindings(device, b, binding, static_cast<uint32_t>(i + 1));
+        if (!valid) return valid.GetError();
+        if (binding.groups.Size() > rhi::kEncoderMaxBindGroups || binding.groups.Size() > SIZE_MAX - groups) {
+            return MakeBatchError(ErrorCode::OutOfCapacity, "batch group table overflow");
+        }
+        groups += binding.groups.Size();
+        if (b.groupMode == DrawGroupMode::ExplicitDepthOpaqueFrontToBack && !config.depthTarget.IsValid()) {
+            return MakeBatchError(ErrorCode::InvalidArgument, "depth group requires depth target");
+        }
+        if (b.usesExternalGpuBuffers) {
+            const auto vb = device.GetBufferDesc(b.externalVertexBuffer);
+            const auto ib = device.GetBufferDesc(b.externalIndexBuffer);
+            if (!vb) return vb.GetError();
+            if (!ib) return ib.GetError();
+            const uint64_t end = static_cast<uint64_t>(b.externalIndexOffset) + b.elementCount;
+            if (end > ib.Value().size / (b.indexFormat == rhi::IndexFormat::Uint16 ? 2u : 4u) ||
+                b.vertexCount > vb.Value().size / sizeof(Vertex2D)) {
+                return MakeBatchError(ErrorCode::OutOfCapacity, "external mesh exceeds buffer");
+            }
+        }
+    }
+    if (!m_groups.Reserve(groups) || !m_chunkOffsets.Reserve(m_batches.Size())) {
+        return MakeBatchError(ErrorCode::OutOfMemory, "batch plan reserve failed");
+    }
+
+    // DeviceBase::WriteBuffer uses 4-byte staging alignment. Model the cursor without
+    // reserving segments. RHI still arbitrates actual occupancy at graph execution.
+    uint64_t cursor = ring.Cursor();
+    uint64_t budget = ring.FreeBytes();
+    const auto capacityError = MakeBatchError(ErrorCode::OutOfCapacity, "upload range unavailable");
+    auto append = [&](rhi::BufferHandle buffer, uint64_t offset, const void* data, size_t size,
+                      rhi::BufferUsage usage, size_t unit, uint32_t chunk) -> Result<void> {
+        if (!size) return Result<void>::Success();
+        const auto desc = device.GetBufferDesc(buffer);
+        if (!desc) return desc.GetError();
+        const auto flags = desc.Value().usage;
+        if (!HasUsage(flags, usage) || (!HasUsage(flags, rhi::BufferUsage::CopyDst) &&
+                                        !HasUsage(flags, rhi::BufferUsage::MapWrite))) {
+            return MakeBatchError(ErrorCode::InvalidArgument, "incompatible batch buffer usage");
+        }
+        if (offset > desc.Value().size || size > desc.Value().size - offset || size > budget) return capacityError;
+        for (size_t i = 0; i < m_inFlight.Size(); ++i) {
+            const auto& r = *m_inFlight.TryGet(i);
+            if (r.buffer == buffer && offset < r.end && r.start < offset + size) return capacityError;
+        }
+        const auto* src = static_cast<const rhi::u8*>(data);
+        while (size) {
+            const uint64_t aligned = (cursor + 3u) & ~uint64_t{3};
+            const size_t tail = aligned < ring.CapacityBytes() ? ring.CapacityBytes() - aligned : 0u;
+            size_t n = size;
+            if (size > tail && tail >= unit) n = (tail / unit) * unit;
+            const uint64_t start = n <= tail ? aligned : 0u;
+            const uint64_t padding = start ? start - cursor : 0u;
+            if (n + padding > budget) return capacityError;
+            cursor = start + n;
+            budget -= n + padding;
+            if (m_uploads.Size() == m_uploads.Capacity() &&
+                !m_uploads.Reserve(NextGrowth(m_uploads.Capacity(), m_uploads.Size() + 1))) {
+                return MakeBatchError(ErrorCode::OutOfMemory, "batch write plan reserve failed");
+            }
+            (void)m_uploads.TryPushBack(BatchUpload2D{buffer, offset, {src, n}, chunk});
+            offset += n;
+            src += n;
+            size -= n;
+        }
+        return Result<void>::Success();
+    };
+
+    // The four streams and slot constants must be disjoint even when a caller
+    // suballocates them from a single buffer. Streaming only aliases the same
+    // stream after an explicit wait. Validate before forming any base + offset.
+    const auto& constants = config.constants;
+    struct Destination {
+        rhi::BufferHandle buffer;
+        uint64_t offset;
+        uint64_t size;
+    };
+    const Destination ranges[] = {
+        {config.instanceGpuBuffer, config.instanceOffset, m_uploadInstances.Size() * sizeof(Instance2D)},
+        {config.meshVertexGpuBuffer, config.meshVertexOffset, m_mergedVertices.Size() * sizeof(Vertex2D)},
+        {config.meshIndex16GpuBuffer, config.meshIndex16Offset, m_mergedIndices16.Size() * sizeof(uint16_t)},
+        {config.meshIndex32GpuBuffer, config.meshIndex32Offset, m_mergedIndices32.Size() * sizeof(uint32_t)},
+        {constants.buffer, constants.offset, constants.bytes.Size()},
+    };
+    for (size_t i = 0; i < 5; ++i) {
+        const auto& a = ranges[i];
+        if (!a.size) continue;
+        if (a.offset > UINT64_MAX - a.size) return capacityError;
+        for (size_t j = 0; j < i; ++j) {
+            const auto& b = ranges[j];
+            if (b.size && a.buffer.IsValid() && a.buffer == b.buffer &&
+                a.offset < b.offset + b.size && b.offset < a.offset + a.size) {
+                return MakeBatchError(ErrorCode::InvalidArgument, "overlapping batch upload destinations");
+            }
+        }
+    }
+    if (!constants.bytes.IsEmpty()) {
+        const auto align = device.GetLimits().minUniformBufferOffsetAlignment;
+        if (!constants.bytes.Data() || (align && constants.offset % align)) {
+            return MakeBatchError(ErrorCode::InvalidArgument, "invalid slot uniform range");
+        }
+        const auto added = append(constants.buffer, constants.offset, constants.bytes.Data(), constants.bytes.Size(),
+                                  rhi::BufferUsage::Uniform, constants.bytes.Size(), 0u);
+        if (!added) return added;
+    }
+    struct Stream {
+        rhi::BufferHandle buffer;
+        uint64_t base;
+        const void* data;
+        size_t stride;
+        size_t count;
+        size_t first;
+    };
+    for (size_t begin = 0; begin < m_batches.Size();) {
+        const uint32_t chunk = m_batches.TryGet(begin)->chunkIndex;
+        if (streaming && begin != 0) {
+            cursor = 0;
+            budget = ring.CapacityBytes();
+        }
+        Stream streams[] = {
+            {config.instanceGpuBuffer, config.instanceOffset, m_uploadInstances.Data(), sizeof(Instance2D), 0, 0},
+            {config.meshVertexGpuBuffer, config.meshVertexOffset, m_mergedVertices.Data(), sizeof(Vertex2D), 0, 0},
+            {config.meshIndex16GpuBuffer, config.meshIndex16Offset, m_mergedIndices16.Data(), 2, 0, 0},
+            {config.meshIndex32GpuBuffer, config.meshIndex32Offset, m_mergedIndices32.Data(), 4, 0, 0},
+        };
+        auto locate = [&](Stream& stream, size_t first, size_t count) {
+            if (!stream.count) stream.first = first;
+            stream.count += count;
+            return stream.base + (streaming ? first - stream.first : first) * stream.stride;
+        };
+        uint64_t chunkBytes = 0;
+        while (begin < m_batches.Size() && m_batches.TryGet(begin)->chunkIndex == chunk) {
+            const auto& b = *m_batches.TryGet(begin);
+            ChunkBindingOffset off{};
+            off.scissor = {0, 0, config.targetExtent.width, config.targetExtent.height};
+            if (b.key.clipStateId) {
+                const auto* clip = graphics.TryGetClipState(b.key.clipStateId);
+                if (!clip) return MakeBatchError(ErrorCode::InvalidArgument, "missing compiled clip");
+                if (!TryClampScissorToExtent(*clip, config.targetExtent, off.scissor)) off.scissor.width = 0;
+            }
+            if (!config.bindings.IsEmpty()) {
+                const auto& binding = config.bindings[begin];
+                off.textureGroup = binding.textureGroup;
+                off.groupStart = m_groups.Size();
+                off.groupCount = static_cast<uint32_t>(binding.groups.Size());
+                for (size_t i = 0; i < binding.groups.Size(); ++i) (void)m_groups.TryPushBack(binding.groups[i]);
+            }
+            if (b.kind == Draw2DKind::InstancedQuad48B) {
+                off.vertexByteOffset = locate(streams[0], b.firstElement, b.elementCount);
+            } else if (!b.usesExternalGpuBuffers) {
+                off.vertexByteOffset = locate(streams[1], b.firstVertex, b.vertexCount);
+                off.indexByteOffset = locate(streams[b.indexFormat == rhi::IndexFormat::Uint16 ? 2 : 3],
+                                             b.firstElement, b.elementCount);
+            }
+            (void)m_chunkOffsets.TryPushBack(off);
+            ++begin;
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            const auto& stream = streams[i];
+            if (!stream.count) continue;
+            const size_t bytes = stream.count * stream.stride;
+            chunkBytes += bytes;
+            if (chunkBytes > config.uploadChunkBytes || stream.base % (i == 2 ? 2 : 4)) return capacityError;
+            const size_t firstByte = stream.first * stream.stride;
+            const auto* src = static_cast<const rhi::u8*>(stream.data) + firstByte;
+            const auto result = append(stream.buffer, stream.base + (streaming ? 0 : firstByte), src, bytes,
+                                       i < 2 ? rhi::BufferUsage::Vertex : rhi::BufferUsage::Index,
+                                       i < 2 ? stream.stride : 3 * stream.stride, chunk);
+            if (!result) return result;
+        }
+    }
+    m_pass = config;
+    m_pass.bindings = {};
+    m_pass.constants = {};
+    return Result<void>::Success();
+}
+
+Result<BatchBindings2D> Batcher2D::PreparedBindings(size_t batchIndex) const noexcept {
+    if (!m_prepared) return MakeBatchError(ErrorCode::InvalidState, "Prepare required before binding inspection");
+    const auto* off = m_chunkOffsets.TryGet(batchIndex);
+    if (!off) return MakeBatchError(ErrorCode::InvalidArgument, "batch index out of range");
+    return BatchBindings2D{m_groups.AsSpan().Subspan(off->groupStart, off->groupCount), off->textureGroup};
+}
+
+Result<BatchSubmitResult> Batcher2D::Record(rhi::CommandEncoder& encoder) const noexcept {
+    if (!m_prepared) return MakeBatchError(ErrorCode::InvalidState, "Prepare required before Record");
+    return RecordRange(encoder, 0, m_batches.Size());
+}
+
+Result<BatchSubmitResult> Batcher2D::RecordRange(rhi::CommandEncoder& encoder, size_t batchCursor,
+                                                 size_t chunkEnd) const noexcept {
+    const auto& config = m_pass;
+    BatchSubmitResult result{};
+    rhi::RenderPassColorAttachment colorAtt;
+    colorAtt.view = config.colorTarget;
+    colorAtt.loadOp = (batchCursor == 0u) ? config.initialColorLoadOp : rhi::LoadOp::Load;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+    colorAtt.clearValue = config.clearColor;
+
+    rhi::RenderPassDepthStencilAttachment depthAtt;
+    rhi::RenderPassDesc passDesc;
+    passDesc.label = StringView("Renderer2D.Pass");
+    passDesc.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&colorAtt, 1u);
+    if (config.depthTarget.IsValid()) {
+        depthAtt.view = config.depthTarget;
+        depthAtt.depthLoadOp = (batchCursor == 0u) ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+        depthAtt.depthStoreOp = rhi::StoreOp::Store;
+        passDesc.depthStencil = &depthAtt;
+    }
+
+    const Result<void> passBegin = encoder.BeginRenderPass(passDesc);
+    if (passBegin.IsErr()) {
+        return Result<BatchSubmitResult>::Failure(passBegin.GetError());
+    }
+
+    rhi::ViewportRect vp;
+    vp.x = 0.0f;
+    vp.y = 0.0f;
+    vp.width = static_cast<float>(config.targetExtent.width);
+    vp.height = static_cast<float>(config.targetExtent.height);
+    const Result<void> setVp = encoder.SetViewport(vp);
+    if (setVp.IsErr()) {
+        return Result<BatchSubmitResult>::Failure(setVp.GetError());
+    }
+
+    rhi::RenderPipelineHandle activePipeline{};
+    uint32_t activeClipId = UINT32_MAX;
+    for (size_t bi = batchCursor; bi < chunkEnd; ++bi) {
+        const DrawBatch2D& b = *m_batches.TryGet(bi);
+        const ChunkBindingOffset& off = *m_chunkOffsets.TryGet(bi);
+
+        if (!off.scissor.width) continue;
+        const auto& scissor = off.scissor;
+        if (b.key.clipStateId != activeClipId) {
+            const Result<void> scRes = encoder.SetScissor(scissor);
+            if (scRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(scRes.GetError());
+            }
+            activeClipId = b.key.clipStateId;
+        }
+        if (b.key.pipeline != activePipeline) {
+            const Result<void> pipeRes = encoder.SetPipeline(b.key.pipeline);
+            if (pipeRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(pipeRes.GetError());
+            }
+            activePipeline = b.key.pipeline;
+        }
+        for (uint32_t group = 0; group < off.groupCount; ++group) {
+            const auto bound = encoder.SetBindGroup(group, *m_groups.TryGet(off.groupStart + group));
+            if (!bound) return bound.GetError();
+        }
+        if (b.kind == Draw2DKind::InstancedQuad48B) {
+            const Result<void> vbRes = encoder.SetVertexBuffer(0u, config.instanceGpuBuffer, off.vertexByteOffset);
+            if (vbRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(vbRes.GetError());
+            }
+            // 6 vertices per quad generated via vertexId, instanced with firstInstance = 0 (Tier 0 compatible).
+            const Result<void> drawRes = encoder.Draw(6u, b.elementCount, 0u, 0u);
+            if (drawRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(drawRes.GetError());
+            }
+            result.drawCallsEncoded += 1u;
+            result.instancedDrawsEncoded += 1u;
+        } else {
+            const rhi::BufferHandle vb =
+                b.usesExternalGpuBuffers ? b.externalVertexBuffer : config.meshVertexGpuBuffer;
+            const rhi::BufferHandle ib =
+                b.usesExternalGpuBuffers
+                    ? b.externalIndexBuffer
+                    : (b.indexFormat == rhi::IndexFormat::Uint16 ? config.meshIndex16GpuBuffer
+                                                                 : config.meshIndex32GpuBuffer);
+            const uint64_t vbOff = b.usesExternalGpuBuffers ? 0u : off.vertexByteOffset;
+            const uint64_t ibOff = b.usesExternalGpuBuffers ? 0u : off.indexByteOffset;
+            const uint32_t firstIndex = b.usesExternalGpuBuffers ? b.externalIndexOffset : 0u;
+
+            const Result<void> vbRes = encoder.SetVertexBuffer(0u, vb, vbOff);
+            if (vbRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(vbRes.GetError());
+            }
+            const Result<void> ibRes = encoder.SetIndexBuffer(ib, b.indexFormat, ibOff);
+            if (ibRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(ibRes.GetError());
+            }
+            const Result<void> drawRes = encoder.DrawIndexed(b.elementCount, 1u, firstIndex, 0, 0u);
+            if (drawRes.IsErr()) {
+                return Result<BatchSubmitResult>::Failure(drawRes.GetError());
+            }
+            result.drawCallsEncoded += 1u;
+            result.indexedDrawsEncoded += 1u;
+        }
+    }
+
+    const Result<void> passEnd = encoder.EndRenderPass();
+    if (passEnd.IsErr()) {
+        return Result<BatchSubmitResult>::Failure(passEnd.GetError());
+    }
+    return Result<BatchSubmitResult>::Success(result);
+}
+
+Result<BatchSubmitResult> Batcher2D::SubmitToDevice(const Graphics2D& graphics, const BatchSubmitConfig& config,
+                                                    ClockSource clock) noexcept {
+    m_prefix = {};
+    const uint64_t startNs = clock.IsAvailable() ? clock.NowNs() : 0;
+    // Never stall a presenting caller, including legacy callers setting allowStallReclaim alone.
+    const bool streaming = config.allowStallReclaim && config.completeFinalSubmission;
+    const auto planned = Plan(graphics, config, streaming);
+    if (!planned) return planned.GetError();
+    auto& device = *config.device;
+    if (m_uploads.Size() > SIZE_MAX - m_inFlight.Size() ||
+        !m_inFlight.Reserve(m_inFlight.Size() + m_uploads.Size())) {
+        return MakeBatchError(ErrorCode::OutOfMemory, "submission range reserve failed");
+    }
+    size_t upload = 0;
+    for (size_t begin = 0; begin < m_batches.Size();) {
+        const auto chunk = m_batches.TryGet(begin)->chunkIndex;
+        size_t end = begin;
+        size_t groups = 0;
+        while (end < m_batches.Size() && m_batches.TryGet(end)->chunkIndex == chunk) {
+            groups += m_chunkOffsets.TryGet(end)->groupCount;
+            ++end;
+        }
+        rhi::CommandEncoderDescriptor desc;
+        desc.label = StringView("Renderer2D.ChunkPass");
+        const uint64_t commands = static_cast<uint64_t>(end - begin) * 5u + groups + 16u;
+        if (commands > SIZE_MAX / rhi::kCommandRecordAlignment || commands > UINT32_MAX) {
+            return MakeBatchError(ErrorCode::OutOfCapacity, "encoder command capacity exceeded");
+        }
+        desc.commandLimit = static_cast<uint32_t>(commands);
+        const auto bytes = static_cast<size_t>(commands) * rhi::kCommandRecordAlignment;
+        desc.arenaCapacityBytes = bytes > config.commandArenaBytes ? bytes : config.commandArenaBytes;
+        const auto initialized = m_encoder.Initialize(device, m_allocator, desc);
+        if (!initialized) return initialized.GetError();
+        const auto recorded = RecordRange(m_encoder, begin, end);
+        if (!recorded) {
+            m_encoder.Abort();
+            return recorded.GetError();
+        }
+        const auto finished = m_encoder.FinishInto(m_commandBuffer);
+        if (!finished) return finished.GetError();
+        if (streaming && begin) {
+            const auto waited = device.WaitIdle();
+            if (!waited) return waited.GetError();
+        }
+        const size_t firstWrite = upload;
+        uint64_t written = 0;
+        while (upload < m_uploads.Size() && m_uploads.TryGet(upload)->chunk == chunk) {
+            const auto& write = *m_uploads.TryGet(upload++);
+            const auto sent = device.WriteBuffer(write.buffer, write.offset, write.bytes);
+            if (!sent) return sent.GetError();
+            written += write.bytes.Size();
+        }
+        const auto submitted = device.Submit(m_commandBuffer);
+        if (!submitted) return submitted.GetError();
+        for (size_t i = firstWrite; i < upload; ++i) {
+            const auto& write = *m_uploads.TryGet(i);
+            (void)m_inFlight.TryPushBack({write.buffer, write.offset, write.offset + write.bytes.Size(), submitted.Value()});
+        }
+        m_prefix.lastSubmissionToken = submitted.Value();
+        m_prefix.chunksSubmitted++;
+        m_prefix.drawCallsEncoded += recorded.Value().drawCallsEncoded;
+        m_prefix.instancedDrawsEncoded += recorded.Value().instancedDrawsEncoded;
+        m_prefix.indexedDrawsEncoded += recorded.Value().indexedDrawsEncoded;
+        m_prefix.uploadBytes += written;
+        m_prefix.cpuCopyBytes += written;
+        begin = end;
+    }
+    if (config.completeFinalSubmission && m_prefix.lastSubmissionToken.IsValid()) {
+        const auto waited = device.WaitIdle();
+        if (!waited) return waited.GetError();
+    }
+    m_stats.uploadChunkCount = m_prefix.chunksSubmitted;
+    m_stats.uploadBytes = m_prefix.uploadBytes;
+    m_stats.cpuCopyBytes += m_prefix.cpuCopyBytes;
+    if (clock.IsAvailable()) {
+        const uint64_t endNs = clock.NowNs();
+        m_stats.encodeUploadTimeNs = OptionalMetric<uint64_t>::Available(endNs >= startNs ? endNs - startNs : 0u);
+    }
+    return Result<BatchSubmitResult>::Success(m_prefix);
+}
+
+} // namespace nova::render

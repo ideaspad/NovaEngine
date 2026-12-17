@@ -1,0 +1,120 @@
+<!doctype html>
+<meta charset="utf-8">
+<canvas id="nova-webgl2-fixture" width="256" height="256"></canvas>
+<script src="check01_batcher_gpu.js"></script>
+<script>
+(async () => {
+    const canvas = document.querySelector('canvas');
+    const result = { logs: [], artifacts: [], events: [], draws: [], agent: navigator.userAgent };
+    const proto = WebGL2RenderingContext.prototype;
+    const origDrawArrays = proto.drawArrays;
+    const origDrawElements = proto.drawElements;
+    const origDrawArraysInstanced = proto.drawArraysInstanced;
+    const origDrawElementsInstanced = proto.drawElementsInstanced;
+
+    function recordDraw(gl, kind, count, instances, type = 0, offset = 0) {
+        const program = gl.getParameter(gl.CURRENT_PROGRAM);
+        const inputs = [];
+        const builtins = [];
+        const units = {};
+        for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_ATTRIBUTES); ++i) {
+            const attr = gl.getActiveAttrib(program, i);
+            const loc = gl.getAttribLocation(program, attr.name);
+            if (loc < 0) {
+                builtins.push([attr.name, attr.type, attr.size]);
+            } else {
+                inputs.push([loc, attr.type, attr.size]);
+            }
+        }
+        for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); ++i) {
+            const u = gl.getActiveUniform(program, i);
+            const location = gl.getUniformLocation(program, u.name);
+            units[u.name] = [u.type, gl.getUniform(program, location)];
+        }
+        const scissorBox = Array.from(gl.getParameter(gl.SCISSOR_BOX));
+        result.draws.push({
+            kind,
+            count,
+            instances,
+            restored: result.events.includes('webglcontextrestored'),
+            indexType: type,
+            indexOffset: offset,
+            indexBound: kind === 'indexed' && gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) !== null,
+            scissorEnabled: Boolean(gl.isEnabled(gl.SCISSOR_TEST)),
+            scissorBox,
+            inputs: inputs.sort((a, b) => a[0] - b[0]),
+            builtins,
+            units,
+        });
+    }
+
+    proto.drawArrays = function(mode, first, count) {
+        recordDraw(this, 'arrays', count, 1);
+        return origDrawArrays.call(this, mode, first, count);
+    };
+    proto.drawElements = function(mode, count, type, offset) {
+        recordDraw(this, 'indexed', count, 1, type, offset);
+        return origDrawElements.call(this, mode, count, type, offset);
+    };
+    proto.drawArraysInstanced = function(mode, first, count, instanceCount) {
+        recordDraw(this, 'instanced', count, instanceCount);
+        return origDrawArraysInstanced.call(this, mode, first, count, instanceCount);
+    };
+    proto.drawElementsInstanced = function(mode, count, type, offset, instanceCount) {
+        recordDraw(this, 'indexed', count, instanceCount, type, offset);
+        return origDrawElementsInstanced.call(this, mode, count, type, offset, instanceCount);
+    };
+
+    function once(name) {
+        return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error('Missing ' + name)), 12000);
+            canvas.addEventListener(name, event => {
+                event.preventDefault();
+                clearTimeout(timeout);
+                result.events.push(name);
+                resolve();
+            }, { once: true });
+        });
+    }
+
+    try {
+        const mod = await createNovaCheck01BatcherGpu({
+            print: s => result.logs.push(s),
+            printErr: s => result.logs.push('stderr ' + s),
+        });
+        const lost = once('webglcontextlost');
+        result.start = mod._check01_start();
+        if (result.start) throw Error('initial render failed: ' + result.start);
+        await lost;
+        await new Promise(resolve => setTimeout(resolve, 30));
+        const restored = once('webglcontextrestored');
+        window.__novaLoseExt.restoreContext();
+        await restored;
+        result.restore = mod._check01_restore();
+        if (result.restore) throw Error('restore failed: ' + result.restore);
+        const gl = canvas.getContext('webgl2');
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        result.renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+        result.version = gl.getParameter(gl.VERSION);
+        result.glError = gl.getError();
+        result.lost = gl.isContextLost();
+        for (let i = 0; i < 2; ++i) {
+            const ptr = mod._check01_image(i);
+            const data = mod.HEAPU8.subarray(ptr, ptr + 256 * 256 * 4);
+            let raw = '';
+            for (let pos = 0; pos < data.length; pos += 8192) {
+                raw += String.fromCharCode(...data.subarray(pos, pos + 8192));
+            }
+            result.artifacts.push(btoa(raw));
+        }
+    } catch (e) {
+        result.error = String(e) + '\n' + e.stack;
+    }
+
+    proto.drawArrays = origDrawArrays;
+    proto.drawElements = origDrawElements;
+    proto.drawArraysInstanced = origDrawArraysInstanced;
+    proto.drawElementsInstanced = origDrawElementsInstanced;
+    await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
+})();
+</script>

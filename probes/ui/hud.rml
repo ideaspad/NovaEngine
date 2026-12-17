@@ -1,0 +1,18 @@
+<rml>
+<head>
+    <title>NovaEngine M0 UI Probe</title>
+    <link type="text/rcss" href="hud.rcss"/>
+</head>
+<body id="hud_body" data-model="nova_hud">
+    <div id="hud_panel" class="hud-panel">
+        <div id="score_row" class="score-row">
+            <span id="score_label">得分 {{ score }}</span>
+            <span id="mixed_label">Score {{ score }} / 坐标 {{ sprite_x }}</span>
+        </div>
+        <div id="clip_box" class="clip-box">
+            <span id="clip_text">裁剪测试 Clip 123</span>
+        </div>
+        <button id="btn_add_score" class="btn-add" data-event-click="add_score()">加分</button>
+    </div>
+</body>
+</rml>

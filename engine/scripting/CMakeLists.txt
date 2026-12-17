@@ -1,0 +1,18 @@
+add_library(nova_scripting STATIC scripting.cpp mock_language.cpp)
+target_include_directories(nova_scripting PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(nova_scripting PUBLIC nova_scene PRIVATE nova_c99_mock)
+nova_apply_own_target_options(nova_scripting)
+target_compile_options(nova_scripting PRIVATE -Werror)
+
+if(NOVA_BUILD_SCRIPT_CAPACITY_TESTS)
+    add_executable(nova_script_capacity_tests tests/test_capacity.cpp)
+    target_link_libraries(nova_script_capacity_tests PRIVATE nova_scripting nova_c99_mock nova_extension)
+    nova_apply_own_target_options(nova_script_capacity_tests)
+    if(EMSCRIPTEN)
+        target_link_options(nova_script_capacity_tests PRIVATE
+            -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1)
+        set_target_properties(nova_script_capacity_tests PROPERTIES SUFFIX ".js")
+    elseif(MINGW)
+        target_link_options(nova_script_capacity_tests PRIVATE -static-libgcc -static-libstdc++)
+    endif()
+endif()

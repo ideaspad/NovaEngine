@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<canvas id="nova-webgl2-cold" width="256" height="256"></canvas>
+<canvas id="nova-webgl2-warm" width="256" height="256"></canvas>
+<script src="wire05_shader_prewarm.js"></script>
+<script>
+(async () => {
+    const canvas = document.getElementById('nova-webgl2-warm');
+    const result = {
+        logs: [],
+        artifacts: [],
+        compileCalls: 0,
+        linkCalls: 0,
+        drawCalls: 0,
+        agent: navigator.userAgent,
+    };
+    const proto = WebGL2RenderingContext.prototype;
+    const origCompile = proto.compileShader;
+    const origLink = proto.linkProgram;
+    const origDrawArrays = proto.drawArrays;
+    const origDrawArraysInstanced = proto.drawArraysInstanced;
+
+    proto.compileShader = function(shader) {
+        result.compileCalls += 1;
+        return origCompile.call(this, shader);
+    };
+    proto.linkProgram = function(program) {
+        result.linkCalls += 1;
+        return origLink.call(this, program);
+    };
+    proto.drawArrays = function(mode, first, count) {
+        result.drawCalls += 1;
+        return origDrawArrays.call(this, mode, first, count);
+    };
+    proto.drawArraysInstanced = function(mode, first, count, instanceCount) {
+        result.drawCalls += 1;
+        return origDrawArraysInstanced.call(this, mode, first, count, instanceCount);
+    };
+
+    try {
+        const mod = await createNovaWire05ShaderPrewarm({
+            print: s => result.logs.push(s),
+            printErr: s => result.logs.push('stderr ' + s),
+        });
+        result.exitCode = mod._wire05_run();
+        if (result.exitCode !== 0) {
+            throw Error('wire05_run failed with exitCode=' + result.exitCode);
+        }
+        const gl = canvas.getContext('webgl2');
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        result.renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+        result.version = gl.getParameter(gl.VERSION);
+        result.glError = gl.getError();
+        result.lost = gl.isContextLost();
+        for (let i = 0; i < 5; ++i) {
+            const ptr = mod._wire05_image(i);
+            const data = mod.HEAPU8.subarray(ptr, ptr + 256 * 256 * 4);
+            let raw = '';
+            for (let pos = 0; pos < data.length; pos += 8192) {
+                raw += String.fromCharCode(...data.subarray(pos, pos + 8192));
+            }
+            result.artifacts.push(btoa(raw));
+        }
+    } catch (e) {
+        result.error = String(e) + '\n' + e.stack;
+    }
+
+    proto.compileShader = origCompile;
+    proto.linkProgram = origLink;
+    proto.drawArrays = origDrawArrays;
+    proto.drawArraysInstanced = origDrawArraysInstanced;
+    await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
+})();
+</script>

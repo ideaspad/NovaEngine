@@ -1,0 +1,4 @@
+cmake_minimum_required(VERSION 3.22)
+project(NovaHeadlessPackage LANGUAGES CXX)
+add_executable(nova_headless_check main.cpp)
+target_compile_features(nova_headless_check PRIVATE cxx_std_20)

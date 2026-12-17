@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project({{PROJECT_NAME}}_android LANGUAGES CXX)
+add_library(nova_game SHARED nova_android_entry.cpp)
+target_compile_features(nova_game PRIVATE cxx_std_20)
+target_compile_options(nova_game PRIVATE -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti)

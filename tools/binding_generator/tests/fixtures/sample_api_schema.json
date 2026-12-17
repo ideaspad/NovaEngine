@@ -1,0 +1,331 @@
+{
+  "schemaVersion": 1,
+  "abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "sourcePath": "C:/secret/reflection/class_db.cpp",
+  "generatedAt": "2026-12-15T12:34:56Z",
+  "metadata": {
+    "host": "devbox",
+    "buildDir": "C:/secret/build"
+  },
+  "enums": [
+    {
+      "guid": "101",
+      "name": "EntityKind",
+      "values": [
+        {"name": "Player", "value": "1"},
+        {"name": "Enemy", "value": "2"},
+        {"name": "Boss", "value": "4"}
+      ]
+    }
+  ],
+  "types": [
+    {
+      "guid": "2001",
+      "name": "Player",
+      "schemaVersion": 1,
+      "size": 64,
+      "alignment": 8,
+      "triviallyRelocatable": true,
+      "properties": [
+        {
+          "stableFieldId": "8",
+          "name": "health",
+          "type": "Float64",
+          "exactTypeGuid": "0",
+          "flags": ["Export", "Save"],
+          "defaultValue": {"type": "Float64", "value": 100.0}
+        },
+        {
+          "stableFieldId": "7",
+          "name": "score",
+          "type": "Int64",
+          "exactTypeGuid": "0",
+          "flags": ["Save", "Writable", "Observe", "Readable"],
+          "defaultValue": {"type": "Int64", "value": "0"}
+        },
+        {
+          "stableFieldId": "10",
+          "name": "position",
+          "type": "Vec2",
+          "exactTypeGuid": "0",
+          "flags": ["Save", "Writable"],
+          "defaultValue": {"type": "Vec2", "value": [1.5, 2.5]}
+        },
+        {
+          "stableFieldId": "9",
+          "name": "active",
+          "type": "Bool",
+          "exactTypeGuid": "0",
+          "flags": ["Export", "Observe"],
+          "defaultValue": {"type": "Bool", "value": true}
+        }
+      ],
+      "methods": [
+        {
+          "name": "set_kind",
+          "returnType": "Int64",
+          "returnTypeGuid": "0",
+          "hasSideEffects": true,
+          "parameters": [
+            {
+              "name": "kind",
+              "type": "Int64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "101",
+              "mutableRef": false,
+              "hasDefault": false,
+              "defaultValue": null
+            }
+          ]
+        },
+        {
+          "name": "add_score",
+          "returnType": "Int64",
+          "returnTypeGuid": "0",
+          "hasSideEffects": true,
+          "parameters": [
+            {
+              "name": "delta",
+              "type": "Int64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": false,
+              "defaultValue": null
+            },
+            {
+              "name": "bonus",
+              "type": "Int64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": true,
+              "defaultValue": {"type": "Int64", "value": "5"}
+            },
+            {
+              "name": "cap",
+              "type": "Int64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": true,
+              "defaultValue": {"type": "Int64", "value": "100"}
+            }
+          ]
+        },
+        {
+          "name": "scale",
+          "returnType": "Int64",
+          "returnTypeGuid": "0",
+          "hasSideEffects": true,
+          "parameters": [
+            {
+              "name": "factor",
+              "type": "Int64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": false,
+              "defaultValue": null
+            }
+          ]
+        },
+        {
+          "name": "is_alive",
+          "returnType": "Bool",
+          "returnTypeGuid": "0",
+          "hasSideEffects": false,
+          "parameters": []
+        },
+        {
+          "name": "scale",
+          "returnType": "Float64",
+          "returnTypeGuid": "0",
+          "hasSideEffects": true,
+          "parameters": [
+            {
+              "name": "factor",
+              "type": "Float64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": false,
+              "defaultValue": null
+            }
+          ]
+        },
+        {
+          "name": "reset",
+          "returnType": "Nil",
+          "returnTypeGuid": "0",
+          "hasSideEffects": true,
+          "parameters": []
+        }
+      ],
+      "signals": [
+        {
+          "name": "score_changed",
+          "parameters": [
+            {
+              "name": "new_score",
+              "type": "Int64",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": false,
+              "defaultValue": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "guid": "2002",
+      "name": "Enemy",
+      "schemaVersion": 1,
+      "size": 32,
+      "alignment": 8,
+      "triviallyRelocatable": false,
+      "properties": [
+        {
+          "stableFieldId": "1",
+          "name": "target_name",
+          "type": "StringName",
+          "exactTypeGuid": "0",
+          "flags": ["Export"],
+          "defaultValue": {"type": "StringName", "value": "Player"}
+        },
+        {
+          "stableFieldId": "2",
+          "name": "kind",
+          "type": "Int64",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "Int64", "value": "1"}
+        }
+      ],
+      "methods": [
+        {
+          "name": "rename",
+          "returnType": "Nil",
+          "returnTypeGuid": "0",
+          "hasSideEffects": true,
+          "parameters": [
+            {
+              "name": "label",
+              "type": "String",
+              "exactTypeGuid": "0",
+              "enumTypeGuid": "0",
+              "mutableRef": false,
+              "hasDefault": false,
+              "defaultValue": null
+            }
+          ]
+        }
+      ],
+      "signals": []
+    },
+    {
+      "guid": "2003",
+      "name": "WorldMarker",
+      "schemaVersion": 1,
+      "size": 128,
+      "alignment": 8,
+      "triviallyRelocatable": true,
+      "properties": [
+        {
+          "stableFieldId": "1",
+          "name": "direction",
+          "type": "Vec3",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "Vec3", "value": [0.0, 1.0, 0.0]}
+        },
+        {
+          "stableFieldId": "2",
+          "name": "rotation",
+          "type": "Quat",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "Quat", "value": [0.0, 0.0, 0.0, 1.0]}
+        },
+        {
+          "stableFieldId": "3",
+          "name": "tint",
+          "type": "Color",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "Color", "value": [1.0, 0.5, 0.25, 1.0]}
+        },
+        {
+          "stableFieldId": "4",
+          "name": "scale4",
+          "type": "Vec4",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "Vec4", "value": [1.0, 2.0, 3.0, 4.0]}
+        },
+        {
+          "stableFieldId": "5",
+          "name": "area",
+          "type": "Rect2",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "Rect2", "value": [0.0, 0.0, 10.0, 20.0]}
+        },
+        {
+          "stableFieldId": "6",
+          "name": "owner",
+          "type": "EntityHandle",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "EntityHandle", "value": {"index": 1, "generation": 1}}
+        },
+        {
+          "stableFieldId": "7",
+          "name": "asset",
+          "type": "AssetHandle",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "AssetHandle", "value": "99"}
+        },
+        {
+          "stableFieldId": "8",
+          "name": "callback",
+          "type": "Callable",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {
+            "type": "Callable",
+            "value": {
+              "target": {"worldKey": "1", "index": 1, "generation": 1},
+              "methodId": 2,
+              "scriptSlot": 3
+            }
+          }
+        },
+        {
+          "stableFieldId": "9",
+          "name": "label",
+          "type": "String",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "String", "value": "marker"}
+        },
+        {
+          "stableFieldId": "10",
+          "name": "display_name",
+          "type": "StringName",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "StringName", "value": "Marker"}
+        }
+      ],
+      "methods": [],
+      "signals": []
+    }
+  ]
+}

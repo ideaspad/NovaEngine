@@ -1,0 +1,13 @@
+{
+  "templateVersion": "1.0.0",
+  "target": "headless",
+  "displayName": "Offline headless package check",
+  "requiredToolchain": ["cmake", "c++20"],
+  "overlaySlots": [],
+  "requiredFiles": ["main.cpp", "CMakeLists.txt"],
+  "lifecycleEvents": ["boot", "terminate"],
+  "files": [
+    {"src": "main.cpp.tmpl", "dst": "main.cpp"},
+    {"src": "CMakeLists.txt.tmpl", "dst": "CMakeLists.txt"}
+  ]
+}

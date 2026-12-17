@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NovaEngine · 研发任务看板</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f7;color:#172a37;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}header{background:#112634;color:white;padding:22px 4%;display:flex;justify-content:space-between;align-items:center;gap:16px}
+header strong{color:#79dfca;letter-spacing:1px}h1{font-size:23px;margin:3px 0}h2{font-size:19px;margin:12px 0}small,.dim{font-size:12px;color:#647786}header small{color:#cbdae1}
+main{width:94%;max-width:1600px;margin:20px auto}button,input,select{font:inherit;color:inherit;border:1px solid #d7e1e7;background:#fff;border-radius:7px;padding:7px 11px;min-width:0}button{cursor:pointer;text-align:left}button:hover,button:focus-visible{border-color:#098878;background:#f1fbf9}.on{border-color:#087667;background:#e4f6f0;color:#075c52}nav button{line-height:1.8;padding:9px 12px}nav b{font:600 13px Consolas,monospace;display:block}nav small{display:block}
+#tools{display:flex;gap:8px;margin:16px 0;flex-wrap:wrap}input{flex:2;min-width:210px}#stats{margin:12px 0;font-weight:600}section,aside{background:#fff;border:1px solid #dce4e8;border-radius:10px;min-width:0}article{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(355px,1fr);gap:15px}section{height:67vh;overflow:auto}aside{height:67vh;overflow:auto;padding:19px 21px;overflow-wrap:anywhere}
+.row{width:100%;border:0;border-radius:0;display:grid;grid-template-columns:1fr 2.15fr 1fr .85fr;align-items:center;padding:11px 15px;gap:9px;border-bottom:1px solid #e7edf0;overflow-wrap:anywhere}
+.label{background:#f7f9fa;position:sticky;top:0;color:#647786;font-size:12px}code{font:600 13px Consolas,monospace;color:#176a75}em{font-style:normal;color:#80520b;background:#fff2d8;padding:3px 7px;font-size:12px;border-radius:5px}.green{background:#daf3ed;color:#116253}.gray{background:#edf1f5;color:#486076}.red{color:#9d2933;background:#ffedef}
+.flow{text-align:center;color:#126b66;background:#e8f7f3;border-radius:8px;padding:3px;margin:8px 0}.flow+h3{border:0;margin:0;padding:0}h3{font-size:13px;color:#526779;margin:17px 0 4px;border-top:1px solid #e2e8ed;padding-top:12px}.link{font-size:12px;margin:3px 5px 3px 0}footer{margin:14px 0}#detail p{margin:6px 0}#empty{padding:24px}
+#overview{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:9px}
+.metric,#domains{background:#fff;border:1px solid #dce4e8;border-radius:9px;padding:11px 14px;overflow-wrap:anywhere}
+.metric h2{font-size:13px;color:#526779;margin:0 0 6px}
+.metric strong{font-size:17px;font-variant-numeric:tabular-nums;color:#075c52}
+.metric .pair{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.counts{display:flex;flex-wrap:wrap;gap:4px 10px}
+.counts span{background:#f3f7fa;border-radius:5px;padding:1px 6px}
+#domains{margin:9px 0 14px}summary{cursor:pointer;font-weight:600;color:#176a75}
+#matrix{max-height:52vh;overflow:auto;margin-top:8px}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}
+th,td{padding:7px 9px;border-bottom:1px solid #e7edf0;vertical-align:top;overflow-wrap:anywhere}
+th{position:sticky;top:0;background:#f3f7fa;color:#526779;white-space:nowrap}
+tbody tr:hover{background:#f6fbfa}td:first-child{min-width:165px;width:23%}td:last-child{min-width:210px}
+td button{display:block;width:100%;color:#075c52;font-weight:600;padding:5px 7px}
+td code{display:block;margin-top:3px}td details{margin-top:4px;font-size:12px;color:#526779}
+nav{display:flex;flex-direction:column;gap:7px}nav div{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:7px}nav .industry{grid-template-columns:repeat(7,minmax(0,1fr))}
+@media(max-width:1050px){nav div,nav .industry{grid-template-columns:repeat(4,minmax(0,1fr))}#overview{grid-template-columns:repeat(2,minmax(0,1fr))}article{grid-template-columns:minmax(0,1.4fr) minmax(300px,1fr)}}
+@media(max-width:540px){nav div,nav .industry{grid-template-columns:repeat(3,minmax(0,1fr))}#overview{grid-template-columns:1fr}.metric{padding:8px 12px}#domains{padding:7px}}
+@media(max-width:800px){main{width:96%}header{display:block;padding:14px}article{display:block}section{height:40vh}aside{margin-top:10px;height:auto}.row{font-size:12px;padding:9px 6px;grid-template-columns:1fr 1.7fr 1fr}.row span:last-child{display:none}nav button{font-size:12px;padding:6px}code{font-size:11px}#tools>*{max-width:100%}}
+</style></head>
+<body>
+<header><div><strong>NOVAENGINE</strong><h1>研发任务看板</h1><small id="total"></small></div><small>离线快照　@BUILD@<br>子项交付只用于调度。生产验收须核对正式制品、设备与预算证据。</small></header>
+<main>
+<div id="overview" role="region" aria-label="全局指标"></div>
+<details id="domains" hidden><summary id="domainTitle"></summary>
+<small>L0 未实现　L1 原型验证　L2 模块可用　L3 正式集成　L4 生产就绪　L5 生产验证</small>
+<div id="matrix"></div></details>
+<nav aria-label="选择阶段"></nav>
+<div id="tools"><input id="q" placeholder="搜索任务、负责人、编号、范围或章节" aria-label="搜索">
+<select id="module" aria-label="功能组"></select><select id="gate" aria-label="执行条件"></select>
+<select id="proof" aria-label="证据"><option value="">全部证据</option><option value="1">未附证据</option><option value="0">已附证据</option></select>
+<button id="reset">全部阶段</button></div>
+<div id="stats" aria-live="polite"></div>
+<article><section id="list" aria-label="任务列表"></section><aside id="detail" aria-label="任务详情"></aside></article>
+<footer class="dim">可准备表示已满足清单前置，仍需人工核对环境。工时为单人初估，不含等待。修改任务表后重新生成快照。</footer>
+</main>
+<script type="application/json" id="data">@REGISTRY@</script>
+<script>
+const data=JSON.parse(document.getElementById('data').textContent), all=data.units, packs=data.packages;
+const $=s=>document.querySelector(s), readiness=Array.isArray(data.readiness)?data.readiness:[];
+const milestones={M0:'选型验证',M1:'无头核心',M2:'二维渲染',M3:'完整玩法',M4:'工具与性能',M5:'二维交付终审'};
+const industry={IA:'可靠性',IB:'正式集成',IC:'内容',ID:'预算',IE:'长稳兼容',IG:'独立验证'};
+const words={Planned:'已规划',Ready:'已就绪',Review:'待复核',Active:'执行中',Blocked:'已阻塞',Done:'已交付'};
+const label=s=>words[s]||s, esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const tag=s=>'<em class="'+(['Ready','可准备','Done'].includes(s)?'green':['等前置','后续阶段','Planned'].includes(s)?'gray':s==='Blocked'?'red':'')+'">'+esc(label(s))+'</em>';
+const cnt=(a,s)=>a.filter(u=>u.status===s).length;
+let phase=data.phase,selected='',shown=[],trail=[];
+const byId=new Map(all.map(x=>[x.id,x]));
+const pick=(id,text)=>'<button class="link" data-key="'+esc(id)+'">'+esc(text)+'</button>';
+const mod=$('#module'), q=$('#q'), gate=$('#gate'), proof=$('#proof'), list=$('#list'), detail=$('#detail');
+$('#total').textContent=Object.keys(packs).length+' 个工作包　/　'+new Set(all.map(x=>x.group)).size+' 个功能组　/　'+all.length+' 个实施任务';
+function overview(){
+ const metric=(title,body)=>'<div class="metric"><h2>'+esc(title)+'</h2>'+body+'</div>';
+ const progress=(title,stages)=>{
+  const keys=Object.keys(stages), units=all.filter(x=>keys.includes(x.phase));
+  return '<div class="pair">'+esc(title)+'<strong>'+(units.length?cnt(units,'Done')+' / '+units.length:'未登记')+'</strong></div>'
+ };
+ const distribution=(key,levels=[])=>{
+  if(!readiness.length)return '<small>未提供领域评估</small>';
+  const counts=new Map(levels.map(k=>[k,0]));
+  for(const row of readiness){
+   const state=row[key]||'未登记';
+   counts.set(state,(counts.get(state)||0)+1)
+  }
+  return '<div class="counts">'+[...counts].map(([k,v])=>'<span>'+esc(k)+' <strong>'+v+'</strong></span>').join('')+'</div>'
+ };
+ $('#overview').innerHTML=metric('任务交付 · Done / 总数',progress('M0–M5',milestones)+progress('工业化新增 IA–IE、IG',industry))
+  +metric('领域初判 · L0–L5',distribution('level',['L0','L1','L2','L3','L4','L5']))
+  +metric('正式集成',distribution('integration'))+metric('生产验收',distribution('release'));
+ if(!readiness.length)return;
+ $('#domains').hidden=false;
+ $('#domainTitle').textContent=readiness.length+' 个领域 · 查看缺口与证据，点击领域定位任务';
+ $('#matrix').innerHTML='<table><thead><tr><th>领域与任务</th><th>初判</th><th>正式集成</th><th>生产验收</th><th>缺口与证据</th></tr></thead><tbody>'
+  +readiness.map(r=>{
+   const title=esc([r.id,r.name].filter(Boolean).join(' '));
+   const link=byId.has(r.unit)?'<button data-unit="'+esc(r.unit)+'">'+title+'<code>'+esc(r.unit)+' →</code></button>':title+'<small>　未关联任务</small>';
+   return '<tr><td>'+link+'</td>'+[r.level,r.integration,r.release].map(v=>'<td>'+esc(v||'未登记')+'</td>').join('')
+    +'<td>'+esc(r.gap||'—')+(r.evidence?'<details><summary>查看证据</summary>'+esc(r.evidence)+'</details>':'')+'</td></tr>'
+  }).join('')+'</tbody></table>';
+ $('#matrix').onclick=e=>{
+  const button=e.target.closest('button[data-unit]');
+  if(!button)return;
+  const u=byId.get(button.dataset.unit);
+  $('#domains').open=false;
+  scope(u.phase,u.id);
+  list.querySelector('button.on').focus();
+  $('article').scrollIntoView({block:'start'})
+ }
+}
+overview();
+function options(sel,pairs){sel.replaceChildren(...pairs.map(([v,t])=>new Option(t,v)))}
+options(gate,[['','全部执行条件'],...[...new Set(all.map(x=>x.gate))].map(k=>[k,label(k)])]);
+function scope(p,id=''){
+ phase=p;trail=[];selected=id;q.value=gate.value=proof.value='';
+ const groups=new Map(all.filter(u=>!phase||u.phase===phase).map(u=>{
+ const siblings=all.filter(x=>x.group===u.group);
+ return [u.group,u.group+' · '+u.module+' ('+cnt(siblings,'Done')+'/'+siblings.length+')']
+ }));
+ options(mod,[['','全部功能组'],...groups]);
+ const buttons=stages=>Object.entries(stages).map(([k,n])=>{
+  const a=all.filter(x=>x.phase===k);
+  return '<button data-phase="'+k+'" class="'+(k===p?'on':'')+'" aria-pressed="'+(k===p)+'"><b>'+k+'</b>'+n+'<small>'+cnt(a,'Done')+' / '+a.length+' 已交付</small></button>'
+ }).join('');
+ $('nav').innerHTML='<div>'+buttons(milestones)+'</div><div class="industry">'+buttons(industry)+'</div>';
+ render()
+}
+function render(){
+ const s=q.value.trim().toLowerCase();
+ shown=all.filter(x=>(!phase||phase===x.phase)&&(!mod.value||mod.value===x.group)&&(!gate.value||gate.value===x.gate)&&(!proof.value||+proof.value===+x.evidenceMissing)&&Object.values(x).join(' ').toLowerCase().includes(s));
+ $('#stats').textContent=shown.length+' 项　·　'+cnt(shown,'Done')+' 已交付　·　'+cnt(shown,'Review')+' 待复核　·　'+cnt(shown,'Blocked')+' 已阻塞　·　'+shown.filter(x=>x.evidenceMissing).length+' 未附证据';
+ list.innerHTML='<div class="row label"><span>编号</span><span>交付与功能</span><span>执行条件</span><span>负责人</span></div>'+shown.map(u=>'<button class="row" data-id="'+esc(u.id)+'"><code>'+esc(u.id)+'</code><span>'+esc(u.title)+'<br><small>'+esc(u.phase+' · '+u.module)+'</small></span><span>'+tag(u.gate)+'</span><span>'+esc(u.owner==='-'?'未分配':u.owner)+'</span></button>').join('');
+ list.scrollTop=0;trail=[];
+ if(!shown.length){list.innerHTML='<div id="empty">没有符合条件的任务</div>';detail.textContent='请调整筛选条件';selected='';return}
+ show(shown.some(u=>u.id===selected)?selected:shown[0].id)
+}
+function show(id){
+ selected=id;
+ const u=byId.get(id),p=packs[u?u.parent:id],children=all.filter(x=>x.parent===id);
+ list.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.id===id));
+ const up=u?u.deps:children.map(x=>x.id),down=all.filter(x=>x.deps.includes(id));
+ const refs=ids=>ids.map(k=>{
+ const x=byId.get(k)||packs[k];
+ return pick(k,k+' · '+(x.title||x.role)+' · '+label(x.status))
+ }).join('')||'无';
+ const line=(a,b)=>'<p><span class="dim">'+a+'　</span>'+esc(b)+'</p>';
+ const clean=v=>v.replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1 ($2)');
+ let html=(trail.length?'<button id="back">← 返回</button>　':'')+'<code>'+esc(id)+'</code>　'+tag((u||p).status);
+ if(u){
+ html+='<h2>'+esc(u.title)+'</h2>'+pick(u.parent,u.parent+' · '+p.role)+line('估算',['','0.5–1','1–3','3–5'][u.size]+' 人日')+line('独占条件',u.resource==='-'?'无另列设备':u.resource)
+ +'<h3>验收与反例</h3>'+line('预期',u.normal)+line('反例',u.fault)+line('范围',u.paths)+line('方案',u.design.replace(/\]\([^)]+\)/g,']').replace(/[\[\]]/g,''))
+ +'<h3>直接前置</h3>'+refs(up)
+ +'<div class="flow">↓<br><strong>'+esc(id)+'　'+esc(u.title)+'</strong><br>↓</div>'
+ }else html+='<h2>'+esc(p.role)+' · 工作包</h2>'+line('写入范围',p.scope)+'<h3>工作包前置</h3>'+refs(p.deps)+'<h3>所属实施任务</h3>'+refs(up);
+ html+='<h3>直接下游</h3>'+refs(down.map(x=>x.id))+'<h3>场景与证据</h3>'+line('追踪',[p.product,p.fr,p.test,p.experiment].join(' / '))+line('场景',p.scenario)+line('负责人',(u||p).owner)+line('证据',clean((u||p).proof))+line('登记位置',(u||p).source);
+ detail.innerHTML=html;detail.scrollTop=0
+}
+$('nav').onclick=e=>{const b=e.target.closest('button');if(b)scope(phase===b.dataset.phase?'':b.dataset.phase)};
+list.onclick=e=>{const b=e.target.closest('button');if(b){trail=[];show(b.dataset.id)}};
+detail.onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.id==='back')show(trail.pop());else{trail.push(selected);show(b.dataset.key)}};
+$('#reset').onclick=()=>scope('');[q,gate,mod,proof].forEach(e=>e.oninput=render);scope(phase)
+</script></body></html>

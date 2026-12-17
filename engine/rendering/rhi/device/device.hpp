@@ -1,0 +1,129 @@
+#pragma once
+
+#include "binding/binding.hpp"
+#include "binding/pipeline.hpp"
+#include "device/handles.hpp"
+#include "device/rhi_types.hpp"
+#include "device/surface.hpp"
+#include "resources/descriptors.hpp"
+#include "resources/format.hpp"
+#include "resources/upload_ring.hpp"
+#include "sequence/array.hpp"
+#include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
+#include "sequence/span.hpp"
+#include "text/string.hpp"
+
+namespace nova::rhi {
+
+class CommandBuffer;
+
+struct DeviceCaps {
+    BackendType backend = BackendType::Null;
+    DeviceTier tier = DeviceTier::Tier1;
+    Feature features = Feature::None;
+    Limits limits{};
+};
+
+struct DeviceDesc {
+    BackendType backend = BackendType::Auto;
+    Feature requiredFeatures = Feature::None;
+    Feature optionalFeatures = Feature::None;
+    Limits requestedLimits{};
+    bool enableValidation = true;
+    size_t uploadRingBytes = kDefaultUploadRingBytes;
+    u32 maxFramesInFlight = kMaxFramesInFlight;
+    u32 textureViewCacheSize = 64;
+};
+
+[[nodiscard]] RequirementReport CheckDeviceRequirements(const DeviceCaps& caps,
+                                                        const DeviceRequirements& requirements) noexcept;
+[[nodiscard]] Result<void> FormatRequirementMismatch(const RequirementMismatch& mismatch, AllocatorContext allocator,
+                                                     String& outDiagnostic) noexcept;
+
+struct RenderPipelineInfo {
+    PipelineLayoutHandle layout{};
+    ShaderModuleHandle vertexShader{};
+    ShaderModuleHandle fragmentShader{};
+    Array<NormalizedVertexBuffer> vertexBuffers;
+    Array<NormalizedVertexAttribute> vertexAttributes;
+    u64 vertexLayoutHash = 0;
+    FixedArray<Format, 4> colorFormats{};
+    u32 colorTargetCount = 0;
+    Format depthFormat = Format::Undefined;
+    u32 sampleCount = 1;
+    PipelineKey128 key{};
+};
+
+class IDevice {
+public:
+    virtual ~IDevice() = default;
+
+    [[nodiscard]] virtual BackendType GetBackendType() const noexcept = 0;
+    [[nodiscard]] virtual DeviceTier GetTier() const noexcept = 0;
+    [[nodiscard]] virtual Feature GetFeatures() const noexcept = 0;
+    [[nodiscard]] virtual const Limits& GetLimits() const noexcept = 0;
+    [[nodiscard]] virtual DeviceCaps GetCaps() const noexcept = 0;
+    [[nodiscard]] virtual FormatCapabilities GetFormatCapabilities(Format format) const noexcept = 0;
+    [[nodiscard]] virtual u32 GetEpoch() const noexcept = 0;
+    [[nodiscard]] virtual bool IsLost() const noexcept = 0;
+    [[nodiscard]] virtual ErrorCode LostReason() const noexcept = 0;
+
+    [[nodiscard]] virtual Result<BufferHandle> CreateBuffer(const BufferDesc& desc) = 0;
+    [[nodiscard]] virtual Result<TextureHandle> CreateTexture(const TextureDesc& desc) = 0;
+    [[nodiscard]] virtual Result<TextureViewHandle> CreateTextureView(TextureHandle texture,
+                                                                      const TextureViewDesc& desc) = 0;
+    [[nodiscard]] virtual Result<SamplerHandle> CreateSampler(const SamplerDesc& desc) = 0;
+    [[nodiscard]] virtual Result<ShaderModuleHandle> CreateShaderModule(const ShaderModuleDesc& desc) = 0;
+    [[nodiscard]] virtual Result<BindGroupLayoutHandle> CreateBindGroupLayout(const BindGroupLayoutDesc& desc) = 0;
+    [[nodiscard]] virtual Result<BindGroupHandle> CreateBindGroup(const BindGroupDesc& desc) = 0;
+    [[nodiscard]] virtual Result<PipelineLayoutHandle> CreatePipelineLayout(const PipelineLayoutDesc& desc) = 0;
+    [[nodiscard]] virtual Result<RenderPipelineHandle> CreateRenderPipeline(const RenderPipelineDesc& desc) = 0;
+    [[nodiscard]] virtual Result<FenceHandle> CreateFence(u64 initialValue = 0) = 0;
+    [[nodiscard]] virtual Result<SwapchainHandle> CreateSwapchain(const SwapchainDesc& desc) = 0;
+
+    [[nodiscard]] virtual Result<void> DestroyResource(ResourceKind kind, u64 handleRaw) = 0;
+    [[nodiscard]] virtual Result<void> DestroyBuffer(BufferHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyTexture(TextureHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyTextureView(TextureViewHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroySampler(SamplerHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyShaderModule(ShaderModuleHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyBindGroupLayout(BindGroupLayoutHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyBindGroup(BindGroupHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyPipelineLayout(PipelineLayoutHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyRenderPipeline(RenderPipelineHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroyFence(FenceHandle handle) = 0;
+    [[nodiscard]] virtual Result<void> DestroySwapchain(SwapchainHandle handle) = 0;
+
+    [[nodiscard]] virtual Result<NormalizedBufferDesc> GetBufferDesc(BufferHandle handle) const = 0;
+    [[nodiscard]] virtual Result<NormalizedTextureDesc> GetTextureDesc(TextureHandle handle) const = 0;
+    [[nodiscard]] virtual Result<TextureHandle> GetTextureViewTexture(TextureViewHandle view) const = 0;
+    [[nodiscard]] virtual Result<NormalizedTextureViewDesc> GetTextureViewDesc(TextureViewHandle view) const = 0;
+    [[nodiscard]] virtual Result<ShaderStage> GetShaderStage(ShaderModuleHandle shader) const = 0;
+    [[nodiscard]] virtual Result<const RenderPipelineInfo*> GetRenderPipelineInfo(RenderPipelineHandle pipeline) const = 0;
+    [[nodiscard]] virtual Result<BindGroupLayoutHandle> GetBindGroupLayoutHandle(BindGroupHandle group) const = 0;
+    [[nodiscard]] virtual Result<u32> GetBindGroupGroup(BindGroupHandle group) const = 0;
+    [[nodiscard]] virtual Result<const Array<NormalizedBindGroupEntry>*> GetBindGroupEntries(
+            BindGroupHandle group) const = 0;
+    [[nodiscard]] virtual Result<u32> GetPipelineLayoutGroupCount(PipelineLayoutHandle layout) const = 0;
+    [[nodiscard]] virtual Result<BindGroupLayoutHandle> GetPipelineLayoutGroup(PipelineLayoutHandle layout,
+                                                                              u32 groupIndex) const = 0;
+    [[nodiscard]] virtual Result<u64> GetFenceValue(FenceHandle fence) const = 0;
+
+    [[nodiscard]] virtual Result<void> WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> data) = 0;
+    [[nodiscard]] virtual Result<SubmissionToken> Submit(const CommandBuffer& commandBuffer) = 0;
+    [[nodiscard]] virtual bool IsComplete(SubmissionToken token) const noexcept = 0;
+    [[nodiscard]] virtual Result<void> WaitIdle() = 0;
+    virtual void Poll() noexcept = 0;
+    virtual void CollectGarbage() noexcept = 0;
+
+    [[nodiscard]] virtual Result<SwapchainImage> AcquireNextImage(SwapchainHandle swapchain) = 0;
+    [[nodiscard]] virtual Result<void> Present(SwapchainHandle swapchain, const SwapchainImage& image,
+                                               SubmissionToken token) = 0;
+    [[nodiscard]] virtual Result<void> ReconfigureSwapchain(SwapchainHandle swapchain, u32 width, u32 height) = 0;
+
+    [[nodiscard]] virtual UploadRing& GetUploadRing() noexcept = 0;
+    [[nodiscard]] virtual const UploadRing& GetUploadRing() const noexcept = 0;
+};
+
+} // namespace nova::rhi

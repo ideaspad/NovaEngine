@@ -1,0 +1,25 @@
+# 交付规格索引
+
+[派工台账](rendering-work.md)登记 WP、G、N 的实际锁和依赖。[二维渲染分包与交接](rendering-plan.md)沿用原功能编号和 WP。由[渲染架构](../docs/rfc/0013-rendering-architecture.md)与[原生后端](../docs/rfc/0014-native-graphics.md)定义跨层契约，由[验收矩阵](../docs/engineering/RENDERING_ACCEPTANCE.md)追溯各平台证据。
+
+当前实施包 [TASK-009-08 至 11](009-industrial/tasks.md) 复用 SPEC-009。按[先后顺序](implementation.md)、[执行说明](009-industrial/plan.md)、[子项清单](009-industrial/work.md)和[各组写入范围](coverage.md)分派。
+
+从 [25 领域交付总表](../docs/engineering/PRODUCTION_READINESS.md)查当前状态、缺口与证据。从[实施安排](implementation.md)查每个里程碑应同时验证的质量要求。研发与工业化共用一次交付和同一组原始记录。
+
+[ADR-0020](../docs/adr/0020-core-scope.md) 保留离线二维范围、25 个核心领域并移出小游戏与自研动画。[ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)，当前不支持鸿蒙）确立 **Windows、Android、iOS、Web（WASM + WebGL2，桌面与移动浏览器同一制品分测）均为正式游戏交付与开发验证目标**。已退役的内置工程与专项按 [ADR-0022](../docs/adr/0022-showcase-regression.md) 保留历史记录。
+
+[产品需求](../docs/product/PRD.md) · [实验矩阵与判据](../docs/roadmap.md) · [协作规则](../docs/engineering/COLLABORATION.md) · [下一份规格模板](TEMPLATE.md)
+
+M0–M5 表示交付里程碑。每个里程碑按涉及的能力选用 SPEC-009 的 IA–IE、IG 质量要求。按[工作包入口](../docs/TASKS.md)查登记位置、负责人和依赖，跨阶段任务只在原表登记。
+
+| 阶段 | 规格 | 设计输入 | 执行 |
+| --- | --- | --- | --- |
+| M0 | [SPEC-001 选型探针与 Web 同壳组合](001-m0/spec.md) | [调研](001-m0/research.md) · [计划](001-m0/plan.md) · [模型](001-m0/data-model.md) · [契约](001-m0/contracts/README.md) | [任务](001-m0/tasks.md) |
+| M1 | [SPEC-002 无头模拟、脚本与生命周期](002-m1/spec.md) | [调研](002-m1/research.md) · [计划](002-m1/plan.md) · [模型](002-m1/data-model.md) · [契约](002-m1/contracts/README.md) | [任务](002-m1/tasks.md) |
+| M2 | [SPEC-003 RHI 与二维渲染](003-m2/spec.md) | [调研](003-m2/research.md) · [计划](003-m2/plan.md) · [模型](003-m2/data-model.md) · [契约](003-m2/contracts/README.md) | [任务](003-m2/tasks.md) |
+| M3 | [SPEC-004 正式工程回放与跨端换包](004-m3/spec.md) | [调研](004-m3/research.md) · [计划](004-m3/plan.md) · [模型](004-m3/data-model.md) · [契约](004-m3/contracts/README.md) | [任务](004-m3/tasks.md) |
+| M4 | [SPEC-005 本地 AI、二维工具链与恢复](005-m4/spec.md) | [调研](005-m4/research.md) · [计划](005-m4/plan.md) · [模型](005-m4/data-model.md) · [契约](005-m4/contracts/README.md) | [任务](005-m4/tasks.md) |
+| M5 | [SPEC-006 二维交付与跨阶段评估](006-m5/spec.md) | [调研](006-m5/research.md) · [计划](006-m5/plan.md) · [模型](006-m5/data-model.md) · [契约](006-m5/contracts/README.md) | [任务](006-m5/tasks.md) |
+| M0–M5 共用 | [SPEC-009 质量与验收要求](009-industrial/spec.md) | [依据](009-industrial/research.md) · [适用条件](009-industrial/plan.md) · [记录](009-industrial/data-model.md) · [契约](009-industrial/contracts/README.md) | [任务](009-industrial/tasks.md) · [子项](009-industrial/work.md) |
+
+[当前实施顺序与 D4](implementation.md) · [按技术章节查任务](coverage.md)

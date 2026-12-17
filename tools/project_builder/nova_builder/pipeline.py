@@ -1,0 +1,2428 @@
+"""PKG-02/04, EXPORT-01..08: 9-stage offline build pipeline with staging, atomic publish & redacted logs."""
+from __future__ import annotations
+
+import datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+from typing import Any
+import zlib
+
+import brotli
+
+from .crypto import ed25519_public_key, ed25519_sign, sha256_hex
+from .manifest import canonical_json_bytes, compute_separate_digests, validate_manifest
+from .path_safety import PathTraversalError, safe_join, validate_identifier
+from .prewarm import build_pso_prewarm_table
+from .profiles import (
+    FEATURE_PROFILES,
+    PLATFORM_POLICIES,
+    ResolveError,
+    check_retired_profile,
+    check_retired_target,
+    resolve_feature_profile,
+)
+from .templates_engine import render_template_dir
+
+STAGES = (
+    "01_validate_config",
+    "02_resolve_profile",
+    "03_freeze_ids",
+    "04_cook_assets",
+    "05_plan_generate",
+    "06_compile_link",
+    "07_assemble_sign",
+    "08_validate_artifacts",
+    "09_smoke_report",
+)
+
+WEB_SCRIPT_PROFILES = ("interpreter", "nano-aot")
+RETIRED_ANIM_FIELDS = ("animJson", "animClip", "animation")
+
+
+def _check_retired_animation_fields(project_cfg: dict[str, Any]) -> None:
+    """Reject retired ADR-0020 animation fields in nova.project.json with a field-level migration hint."""
+    r2d = project_cfg.get("runtime2d")
+    r2d_dict = r2d if isinstance(r2d, dict) else {}
+    for container_prefix, container in (("", project_cfg), ("runtime2d.", r2d_dict)):
+        for field in RETIRED_ANIM_FIELDS:
+            if field in container and container[field] is not None:
+                qualified = f"{container_prefix}{field}"
+                if field == "animJson":
+                    msg = "animJson retired under ADR-0020; migrate animation markers to fixed-step script events"
+                else:
+                    msg = (
+                        f"{qualified} retired under ADR-0020 "
+                        "(animJson retired under ADR-0020; migrate animation markers to fixed-step script events)"
+                    )
+                raise PipelineError(
+                    "01_validate_config",
+                    "retired_field_adr0020",
+                    msg,
+                    {
+                        "field": qualified,
+                        "adr": "ADR-0020",
+                        "migration": "migrate animation markers to fixed-step script events",
+                    },
+                )
+
+_NON_AUTH_KEY_BODY = (
+    r"(?:private[_-]?key|signing[_-]?(?:key|seed)|secret[_-]?key|"
+    r"client[_-]?secret|app[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"session[_-]?(?:token|key)|id[_-]?token|api[_-]?key|apikey|x-api-key|"
+    r"seed[_-]?hex|seedhex|passwd|password|secret|token|set-cookie|cookie)"
+)
+_SENSITIVE_KEY_BODY = rf"(?:authorization|{_NON_AUTH_KEY_BODY})"
+_SENSITIVE_KEY_EXACT_RE = re.compile(rf"(?i)^{_SENSITIVE_KEY_BODY}$")
+_AUTH_SCHEME_RE = re.compile(r"(?i)^(bearer|basic|token|digest|apikey|api-key|oauth)\s+(.+)$")
+
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_JSON_SENSITIVE_KV_RE = re.compile(
+    rf'(?i)("{_SENSITIVE_KEY_BODY}"\s*:\s*")((?:[^"\\]|\\.)*)(")'
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+_AUTH_HEADER_RE = re.compile(
+    r'(?i)\b(authorization)(\s*[:=]\s*)'
+    r'(?:(basic|token|digest|apikey|api-key|oauth)\s+)?'
+    r'(?!(?:bearer|basic|token|digest|apikey|api-key|oauth)\s+\[REDACTED\]|\[REDACTED\])'
+    r'([^\s"\',}\];\\]+)'
+)
+_KV_QUOTED_RE = re.compile(
+    rf'(?i)\b({_NON_AUTH_KEY_BODY})(\s*[:=]\s*)(["\'])((?:[^"\'\\]|\\.)*)\3'
+)
+_KV_JSON_ESCAPED_QUOTED_RE = re.compile(
+    rf'(?i)\b({_NON_AUTH_KEY_BODY})(\s*[:=]\s*)\\"((?:[^"\\]|\\.)*)\\"'
+)
+_KV_UNQUOTED_RE = re.compile(
+    rf'(?i)\b({_NON_AUTH_KEY_BODY})(\s*[:=]\s*)(?!\[REDACTED\])([^\s"\',}}\];\\]+)'
+)
+_WIN_USER_PATH_RE = re.compile(r'(?i)[A-Z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[^/\\\s"\',}\];]+')
+_POSIX_USER_PATH_RE = re.compile(r'(?:/Users|/home)/[^/\s"\',}\];]+')
+
+SECRET_PATTERNS = (
+    _PEM_BLOCK_RE,
+    _JSON_SENSITIVE_KV_RE,
+    _BEARER_TOKEN_RE,
+    _AUTH_HEADER_RE,
+    _KV_QUOTED_RE,
+    _KV_JSON_ESCAPED_QUOTED_RE,
+    _KV_UNQUOTED_RE,
+)
+
+NOVA_FOUNDATION_LICENSE: dict[str, Any] = {
+    "name": "nova_foundation",
+    "license": "MIT (Godot Engine)",
+    "origin": "in-repo",
+    "licenseFile": "engine/foundation/upstream/LICENSE-Godot.txt",
+    "licenseSha256": "b0435e3b3e4e55238f05f4b306f30524a1b2e20147810d436eaa554fa6855c80",
+    "upstream": "Godot Engine 4.5.1-stable (f62fdbde15035c5576dad93e586201f4d41ef0cb)",
+}
+
+_MODULE_THIRD_PARTY_LICENSES: tuple[tuple[tuple[str, ...], dict[str, Any]], ...] = (
+    (
+        (
+            "dascript_aot_nano",
+            "dascript_interpreter",
+            "dascript_frontend",
+            "dascript_serialized_reader",
+            "dascript_jit",
+        ),
+        {
+            "name": "daScript",
+            "license": "BSD-3-Clause",
+            "origin": "third-party",
+            "upstream": "Gaijin Games Kft. daScript 0.6.6 (886801f9d006a878deb83de86f73f02545459338)",
+        },
+    ),
+    (
+        ("ui_rmlui", "ui_rmlui_nofreetype"),
+        {
+            "name": "RmlUi",
+            "license": "MIT",
+            "origin": "third-party",
+            "upstream": "RmlUi 6.1 (58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad)",
+        },
+    ),
+)
+
+
+class PipelineError(Exception):
+    def __init__(self, stage: str, code: str, message: str, details: dict[str, Any] | None = None):
+        super().__init__(f"[{stage}] {code}: {message}")
+        self.stage = stage
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
+def _redact_json_kv_match(match: re.Match[str]) -> str:
+    prefix, value, suffix = match.group(1), match.group(2), match.group(3)
+    scheme_match = _AUTH_SCHEME_RE.match(value.strip())
+    if scheme_match:
+        return f"{prefix}{scheme_match.group(1)} [REDACTED]{suffix}"
+    return f"{prefix}[REDACTED]{suffix}"
+
+
+def _redact_auth_header_match(match: re.Match[str]) -> str:
+    key, sep, scheme = match.group(1), match.group(2), match.group(3)
+    if scheme:
+        return f"{key}{sep}{scheme} [REDACTED]"
+    return f"{key}{sep}[REDACTED]"
+
+
+def redact_secrets(text: str, extra_secrets: list[str] | None = None) -> str:
+    """Redact credentials, Bearer/Authorization headers, key-value secrets, and user paths without breaking JSON."""
+    result = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    result = _JSON_SENSITIVE_KV_RE.sub(_redact_json_kv_match, result)
+    result = _BEARER_TOKEN_RE.sub(r"\1 [REDACTED]", result)
+    result = _AUTH_HEADER_RE.sub(_redact_auth_header_match, result)
+    result = _KV_QUOTED_RE.sub(r"\1\2\3[REDACTED]\3", result)
+    result = _KV_JSON_ESCAPED_QUOTED_RE.sub(r'\1\2\"[REDACTED]\"', result)
+    result = _KV_UNQUOTED_RE.sub(r"\1\2[REDACTED]", result)
+    result = _WIN_USER_PATH_RE.sub("[REDACTED_USER_DIR]", result)
+    result = _POSIX_USER_PATH_RE.sub("[REDACTED_USER_DIR]", result)
+    for secret in extra_secrets or ():
+        if secret and len(secret) >= 8:
+            result = re.sub(re.escape(secret), "[REDACTED]", result, flags=re.IGNORECASE)
+    return result
+
+
+def redact_structure(value: Any, extra_secrets: list[str] | None = None) -> Any:
+    """Recursively redact sensitive keys and string leaf values prior to JSON serialization."""
+    if isinstance(value, dict):
+        cleaned: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _SENSITIVE_KEY_EXACT_RE.match(k):
+                if isinstance(v, str):
+                    scheme_match = _AUTH_SCHEME_RE.match(v.strip())
+                    cleaned[k] = f"{scheme_match.group(1)} [REDACTED]" if scheme_match else "[REDACTED]"
+                else:
+                    cleaned[k] = "[REDACTED]"
+            else:
+                cleaned[k] = redact_structure(v, extra_secrets)
+        return cleaned
+    if isinstance(value, list):
+        return [redact_structure(item, extra_secrets) for item in value]
+    if isinstance(value, tuple):
+        return [redact_structure(item, extra_secrets) for item in value]
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets)
+    return value
+
+
+def _build_third_party_licenses(project_cfg: dict[str, Any], enabled_modules: list[str]) -> list[dict[str, Any]]:
+    """Build accurate third-party license manifest entries for nova_foundation and enabled modules."""
+    raw_entries = project_cfg.get("thirdPartyLicenses")
+    entries: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    if raw_entries is None:
+        if "foundation" in enabled_modules:
+            entries.append(dict(NOVA_FOUNDATION_LICENSE))
+            seen_names.add("nova_foundation")
+    else:
+        for item in raw_entries:
+            entry = dict(item)
+            name = str(entry.get("name", ""))
+            low_name = name.lower()
+            if low_name == "nova_foundation":
+                lic_val = str(entry.get("license", ""))
+                # Preserve explicit MISSING/UNKNOWN/empty for negative license-gate tests,
+                # while correcting the legacy Apache-2.0 mislabel to MIT (Godot Engine).
+                if lic_val and lic_val not in ("UNKNOWN", "MISSING"):
+                    if lic_val == "Apache-2.0":
+                        entry["license"] = NOVA_FOUNDATION_LICENSE["license"]
+                    entry.setdefault("origin", NOVA_FOUNDATION_LICENSE["origin"])
+                    entry.setdefault("licenseFile", NOVA_FOUNDATION_LICENSE["licenseFile"])
+                    entry.setdefault("licenseSha256", NOVA_FOUNDATION_LICENSE["licenseSha256"])
+                    entry.setdefault("upstream", NOVA_FOUNDATION_LICENSE["upstream"])
+            entries.append(entry)
+            if low_name:
+                seen_names.add(low_name)
+        if "foundation" in enabled_modules and "nova_foundation" not in seen_names:
+            entries.insert(0, dict(NOVA_FOUNDATION_LICENSE))
+            seen_names.add("nova_foundation")
+
+    enabled_set = set(enabled_modules)
+    for mod_names, license_meta in _MODULE_THIRD_PARTY_LICENSES:
+        if any(m in enabled_set for m in mod_names):
+            meta_name = str(license_meta["name"]).lower()
+            if meta_name not in seen_names:
+                entries.append(dict(license_meta))
+                seen_names.add(meta_name)
+
+    return entries
+
+
+def _run_tool_argv(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: int = 120) -> tuple[int, str]:
+    """Parameterized subprocess execution ONLY (shell=False strictly enforced)."""
+    completed = subprocess.run(
+        argv,
+        cwd=str(cwd),
+        env=env,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    return completed.returncode, completed.stdout.decode("utf-8", errors="replace")
+
+
+def _make_minimal_elf_so(abi: str, build_id: str) -> bytes:
+    """Create a deterministic minimal valid ELF shared object header tagged with the ABI's e_machine."""
+    machine_map = {"arm64-v8a": 0xB7, "armeabi-v7a": 0x28, "x86_64": 0x3E, "x86": 0x03}
+    ei_class = 2 if abi in ("arm64-v8a", "x86_64") else 1
+    e_machine = machine_map[abi]
+    header = bytearray(64)
+    header[0:4] = b"\x7fELF"
+    header[4] = ei_class
+    header[5] = 1  # little-endian
+    header[6] = 1  # EV_CURRENT
+    struct.pack_into("<HHI", header, 16, 3, e_machine, 1)  # ET_DYN, e_machine, EV_CURRENT
+    payload = f"NOVA_ABI={abi};BUILD={build_id}\n".encode("utf-8")
+    return bytes(header) + payload
+
+
+def _make_minimal_wasm(project_name: str, profile: str) -> bytes:
+    """Create a deterministic minimal valid WebAssembly binary module (magic + v1 + custom section)."""
+    name_bytes = b"nova_meta"
+    meta_body = f"{project_name}:{profile}".encode("utf-8")
+    sec_payload = bytes([len(name_bytes)]) + name_bytes + meta_body
+    return b"\x00asm\x01\x00\x00\x00" + bytes([0, len(sec_payload)]) + sec_payload
+
+
+def _default_toolchain_env(extra_paths: list[str] | None = None) -> dict[str, str]:
+    mirror = os.environ.get("NOVA_TOOLCHAIN_ROOT")
+    root = Path(mirror or "F:/")
+    candidates = [Path(path) for path in extra_paths or []]
+    candidates.extend(root / name for name in (
+        "ninja-win",
+        "emsdk/install/emscripten", "emsdk/install/bin",
+        "emsdk/upstream/emscripten", "emsdk/upstream/bin",
+    ))
+    if mirror and (root / "ninja.exe").is_file():
+        candidates.append(root)
+    path_parts = [path.as_posix() for path in candidates if path.is_dir()]
+    existing = os.environ.get("PATH", "")
+    full_path = os.pathsep.join([*path_parts, existing]) if path_parts else existing
+    return dict(os.environ, PATH=full_path, PYTHONDONTWRITEBYTECODE="1")
+
+
+def _probe_compiler_version(tool_name: str, env: dict[str, str], cwd: Path) -> str:
+    resolved = shutil.which(tool_name, path=env.get("PATH", ""))
+    if not resolved:
+        return "missing"
+    argv = [resolved, "--version"]
+    if resolved.lower().endswith((".bat", ".cmd")):
+        argv = ["cmd", "/c", *argv]
+    try:
+        rc, out = _run_tool_argv(argv, cwd=cwd, env=env, timeout=20)
+    except (subprocess.TimeoutExpired, OSError):
+        return "error"
+    if rc != 0:
+        return "error"
+    first_line = out.strip().splitlines()[0] if out.strip() else "unknown"
+    return first_line
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key '{k}'")
+        obj[k] = v
+    return obj
+
+
+def _load_project_config(project_dir: Path) -> dict[str, Any]:
+    cfg_path = project_dir / "nova.project.json"
+    if not cfg_path.is_file():
+        raise PipelineError("01_validate_config", "missing_project_config", f"Missing {cfg_path}")
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise PipelineError(
+            "01_validate_config",
+            "invalid_project_config",
+            f"Malformed nova.project.json: {exc}",
+            {"path": str(cfg_path)},
+        ) from exc
+    if not isinstance(raw, dict):
+        raise PipelineError(
+            "01_validate_config",
+            "invalid_project_config",
+            "nova.project.json root must be a JSON object",
+            {"path": str(cfg_path)},
+        )
+    return raw
+
+
+_EXPORT_SCHEMA_MODULE: Any | None = None
+
+
+def _load_export_schema_module() -> Any:
+    """Load tools/binding_generator/export_schema.py for C19-01 canonical digest & compatibility gate."""
+    global _EXPORT_SCHEMA_MODULE
+    if _EXPORT_SCHEMA_MODULE is not None:
+        return _EXPORT_SCHEMA_MODULE
+    repo_root = Path(__file__).resolve().parents[3]
+    mod_path = repo_root / "tools/binding_generator/export_schema.py"
+    if not mod_path.is_file():
+        raise PipelineError(
+            "03_freeze_ids",
+            "missing_export_schema_tool",
+            f"Missing C19-01 schema tool: {mod_path}",
+        )
+    spec = importlib.util.spec_from_file_location("_nova_export_schema", str(mod_path))
+    if spec is None or spec.loader is None:
+        raise PipelineError("03_freeze_ids", "missing_export_schema_tool", f"Cannot load {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _EXPORT_SCHEMA_MODULE = mod
+    return mod
+
+
+def _resolve_api_schema_and_gate(
+    project_cfg: dict[str, Any],
+    project_dir: Path,
+    validated_dep_paths: dict[str, Path],
+    baseline_api_schema_path: Path | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Canonicalize project api_schema, compute apiSchemaSha256, and enforce baseline compatibility (C19-01)."""
+    export_schema = _load_export_schema_module()
+    default_schema: dict[str, Any] = {
+        "schemaVersion": 1,
+        "abi": {"major": 1, "minor": 0},
+        "enums": [],
+        "types": [],
+    }
+    raw_candidate: Any = default_schema
+    if "apiSchema" in project_cfg and project_cfg["apiSchema"] is not None:
+        raw_candidate = project_cfg["apiSchema"]
+    elif "apiSchemaPath" in project_cfg and project_cfg["apiSchemaPath"] is not None:
+        rel = project_cfg["apiSchemaPath"]
+        if not isinstance(rel, str) or rel not in validated_dep_paths:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_api_schema",
+                f"apiSchemaPath '{rel}' must be listed in requiredProjectFiles",
+                {"field": "apiSchemaPath"},
+            )
+        try:
+            raw_candidate = json.loads(validated_dep_paths[rel].read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PipelineError(
+                "03_freeze_ids", "invalid_api_schema", f"Malformed apiSchemaPath '{rel}': {exc}"
+            ) from exc
+
+    try:
+        canonical_candidate = export_schema.canonicalize(raw_candidate)
+        canonical_text = export_schema.canonical_json(canonical_candidate)
+        api_schema_sha256 = export_schema.canonical_digest(canonical_text)
+    except export_schema.SchemaError as exc:
+        raise PipelineError("03_freeze_ids", "invalid_api_schema", f"Invalid api_schema: {exc}") from exc
+
+    raw_baseline: Any | None = None
+    if baseline_api_schema_path is not None:
+        try:
+            raw_baseline = json.loads(Path(baseline_api_schema_path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_baseline_api_schema",
+                f"Cannot read baseline api_schema '{baseline_api_schema_path}': {exc}",
+            ) from exc
+    elif "baselineApiSchema" in project_cfg and project_cfg["baselineApiSchema"] is not None:
+        raw_baseline = project_cfg["baselineApiSchema"]
+    elif "baselineApiSchemaPath" in project_cfg and project_cfg["baselineApiSchemaPath"] is not None:
+        base_rel = project_cfg["baselineApiSchemaPath"]
+        if not isinstance(base_rel, str) or not base_rel.strip():
+            raise PipelineError("03_freeze_ids", "invalid_baseline_api_schema", "baselineApiSchemaPath must be a non-empty string")
+        try:
+            base_path = safe_join(project_dir, base_rel, label="baselineApiSchemaPath")
+            raw_baseline = json.loads(base_path.read_text(encoding="utf-8"))
+        except (PathTraversalError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_baseline_api_schema",
+                f"Cannot read baselineApiSchemaPath '{base_rel}': {exc}",
+            ) from exc
+
+    if raw_baseline is not None:
+        try:
+            compat_errors = export_schema.check_schema_compatibility(raw_baseline, canonical_candidate)
+        except export_schema.SchemaError as exc:
+            raise PipelineError(
+                "03_freeze_ids", "invalid_baseline_api_schema", f"Invalid baseline api_schema: {exc}"
+            ) from exc
+        if compat_errors:
+            raise PipelineError(
+                "03_freeze_ids",
+                "api_schema_incompatible",
+                f"Candidate api_schema breaks baseline compatibility: {compat_errors[0]}",
+                {"firstError": compat_errors[0], "errors": compat_errors},
+            )
+
+    return api_schema_sha256, canonical_candidate
+
+
+_MAX_SCRIPT_FIELDS = 16
+_MAX_SCRIPT_TOMBSTONES = 32
+_UINT64_MAX = (1 << 64) - 1
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_SCRIPT_FIELD_FLAG_BITS: dict[str, int] = {
+    "Readable": 1 << 0,
+    "Writable": 1 << 1,
+    "Export": 1 << 2,
+    "Observe": 1 << 3,
+    "Transient": 1 << 4,
+    "Save": 1 << 5,
+}
+
+
+def _format_cpp_int64(value: int) -> str:
+    if value == _INT64_MIN:
+        return "(-9223372036854775807LL - 1LL)"
+    return f"{value}LL"
+
+
+def extract_runtime2d_script_field_schema(
+    project_cfg: dict[str, Any],
+    canonical_api_schema: dict[str, Any],
+    api_schema_sha256: str,
+) -> dict[str, Any]:
+    """Extract and validate frozen ScriptFieldSchemaDesc metadata from canonical api_schema (P1-04 / C19-01)."""
+    types = canonical_api_schema.get("types", [])
+    if not isinstance(types, list) or not types:
+        return {
+            "hasSchema": False,
+            "apiSchemaSha256": api_schema_sha256,
+            "typeGuid": 0,
+            "typeName": "",
+            "fields": [],
+            "tombstoneFieldIds": [],
+        }
+
+    r2d_cfg = project_cfg.get("runtime2d")
+    r2d_dict = r2d_cfg if isinstance(r2d_cfg, dict) else {}
+    target_selector = project_cfg.get("scriptFieldSchemaType")
+    if target_selector is None:
+        target_selector = r2d_dict.get("scriptFieldSchemaType")
+
+    selected: dict[str, Any] | None = None
+    if target_selector is not None:
+        sel_str = str(target_selector).strip()
+        for t in types:
+            if t.get("name") == sel_str or str(t.get("guid")) == sel_str:
+                selected = t
+                break
+        if selected is None:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_api_schema",
+                f"scriptFieldSchemaType '{sel_str}' not found in apiSchema.types",
+                {"scriptFieldSchemaType": sel_str},
+            )
+    else:
+        selected = types[0]
+
+    type_guid = int(selected["guid"])
+    if type_guid <= 0 or type_guid > _UINT64_MAX:
+        raise PipelineError(
+            "03_freeze_ids",
+            "invalid_api_schema",
+            f"apiSchema type '{selected.get('name')}' guid must be uint64 > 0",
+        )
+
+    raw_props = selected.get("properties", [])
+    raw_tombs = selected.get("tombstoneFieldIds", [])
+    if len(raw_props) > _MAX_SCRIPT_FIELDS:
+        raise PipelineError(
+            "03_freeze_ids",
+            "invalid_api_schema",
+            f"apiSchema type '{selected.get('name')}' exceeds {_MAX_SCRIPT_FIELDS}-field runtime2d limit ({len(raw_props)})",
+        )
+    if len(raw_tombs) > _MAX_SCRIPT_TOMBSTONES:
+        raise PipelineError(
+            "03_freeze_ids",
+            "invalid_api_schema",
+            f"apiSchema type '{selected.get('name')}' exceeds {_MAX_SCRIPT_TOMBSTONES} tombstone limit ({len(raw_tombs)})",
+        )
+
+    tombstones: list[int] = []
+    for raw_tb in raw_tombs:
+        tb_id = int(raw_tb)
+        if tb_id <= 0 or tb_id > _UINT64_MAX:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_api_schema",
+                f"tombstoneFieldId '{raw_tb}' must be uint64 > 0",
+            )
+        tombstones.append(tb_id)
+
+    fields: list[dict[str, Any]] = []
+    for prop in raw_props:
+        fid = int(prop["stableFieldId"])
+        if fid <= 0 or fid > _UINT64_MAX:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_api_schema",
+                f"field '{prop.get('name')}' stableFieldId must be uint64 > 0",
+            )
+        exact_guid = int(prop.get("exactTypeGuid", "0"))
+        if exact_guid < 0 or exact_guid > _UINT64_MAX:
+            raise PipelineError(
+                "03_freeze_ids",
+                "invalid_api_schema",
+                f"field '{prop.get('name')}' exactTypeGuid out of uint64 range",
+            )
+        prop_type = str(prop.get("type", ""))
+        default_obj = prop.get("defaultValue") or {}
+        if prop_type == "Int64":
+            default_i64 = int(default_obj.get("value", "0"))
+            if default_i64 < _INT64_MIN or default_i64 > _INT64_MAX:
+                raise PipelineError(
+                    "03_freeze_ids",
+                    "invalid_api_schema",
+                    f"field '{prop.get('name')}' Int64 defaultValue out of signed 64-bit range",
+                )
+        elif prop_type == "Bool":
+            default_i64 = 1 if bool(default_obj.get("value", False)) else 0
+        else:
+            raise PipelineError(
+                "03_freeze_ids",
+                "incompatible_script_field_type",
+                f"runtime-2d script field '{selected.get('name')}.{prop.get('name')}' uses unsupported type '{prop_type}' "
+                "(only Int64 and Bool map to ScriptFieldKV[16])",
+                {"field": prop.get("name"), "type": prop_type, "typeName": selected.get("name")},
+            )
+        flag_names = list(prop.get("flags", []))
+        flag_mask = 0
+        for flag_name in flag_names:
+            flag_mask |= _SCRIPT_FIELD_FLAG_BITS.get(flag_name, 0)
+        fields.append({
+            "stableFieldId": fid,
+            "name": str(prop.get("name", "")),
+            "type": prop_type,
+            "exactTypeGuid": exact_guid,
+            "defaultValue": default_i64,
+            "flags": flag_mask,
+            "flagNames": flag_names,
+            "readOnly": "Writable" not in flag_names,
+        })
+
+    return {
+        "hasSchema": True,
+        "apiSchemaSha256": api_schema_sha256,
+        "typeGuid": type_guid,
+        "typeName": str(selected.get("name", "")),
+        "fields": fields,
+        "tombstoneFieldIds": tombstones,
+    }
+
+
+def build_frozen_field_schema_template_vars(frozen_schema: dict[str, Any]) -> dict[str, str]:
+    """Render deterministic C++20 zero-STL initializers for ScriptFieldSchemaDesc template slots."""
+    has_schema = bool(frozen_schema.get("hasSchema"))
+    if not has_schema:
+        return {
+            "FROZEN_FIELD_SCHEMA_HAS": "false",
+            "FROZEN_FIELD_SCHEMA_TYPE_GUID": "0ULL",
+            "FROZEN_FIELD_SCHEMA_FIELD_COUNT": "0u",
+            "FROZEN_FIELD_SCHEMA_FIELDS_INIT": "{0ULL, 0ULL, 0LL, 0u}",
+            "FROZEN_FIELD_SCHEMA_TOMBSTONE_COUNT": "0u",
+            "FROZEN_FIELD_SCHEMA_TOMBSTONES_INIT": "0ULL",
+        }
+    fields = frozen_schema.get("fields", [])
+    tombs = frozen_schema.get("tombstoneFieldIds", [])
+    if fields:
+        field_inits = ",\n        ".join(
+            f"{{{int(f['stableFieldId'])}ULL, {int(f['exactTypeGuid'])}ULL, "
+            f"{_format_cpp_int64(int(f['defaultValue']))}, {int(f['flags'])}u}}"
+            for f in fields
+        )
+    else:
+        field_inits = "{0ULL, 0ULL, 0LL, 0u}"
+    if tombs:
+        tomb_inits = ", ".join(f"{int(tid)}ULL" for tid in tombs)
+    else:
+        tomb_inits = "0ULL"
+    return {
+        "FROZEN_FIELD_SCHEMA_HAS": "true",
+        "FROZEN_FIELD_SCHEMA_TYPE_GUID": f"{int(frozen_schema['typeGuid'])}ULL",
+        "FROZEN_FIELD_SCHEMA_FIELD_COUNT": f"{len(fields)}u",
+        "FROZEN_FIELD_SCHEMA_FIELDS_INIT": field_inits,
+        "FROZEN_FIELD_SCHEMA_TOMBSTONE_COUNT": f"{len(tombs)}u",
+        "FROZEN_FIELD_SCHEMA_TOMBSTONES_INIT": tomb_inits,
+    }
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_MAX_DIM = 4096
+_PNG_MAX_FILE_BYTES = 32 * 1024 * 1024
+_PNG_MAX_INFLATED_BYTES = 64 * 1024 * 1024
+_PNG_VALID_DEPTHS: dict[int, tuple[int, ...]] = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_ADAM7_X_START = (0, 4, 0, 2, 0, 1, 0)
+_ADAM7_Y_START = (0, 0, 4, 0, 2, 0, 1)
+_ADAM7_X_STEP = (8, 8, 4, 4, 2, 2, 1)
+_ADAM7_Y_STEP = (8, 8, 8, 4, 4, 2, 2)
+
+
+def _png_scanline_bytes(width: int, color_type: int, bit_depth: int) -> int:
+    bits = width * _PNG_CHANNELS[color_type] * bit_depth
+    return (bits + 7) // 8
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _unfilter_png_pass(
+    inflated: memoryview,
+    offset: int,
+    width: int,
+    height: int,
+    bpp: int,
+    row_bytes: int,
+    color_type: int,
+    bit_depth: int,
+    palette_count: int,
+    name: str,
+) -> int:
+    prev = bytearray(row_bytes)
+    for _y in range(height):
+        flt = inflated[offset]
+        offset += 1
+        if flt > 4:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"PNG '{name}' has invalid scanline filter type {flt}",
+            )
+        src = inflated[offset : offset + row_bytes]
+        offset += row_bytes
+        cur = bytearray(row_bytes)
+        if flt == 0:
+            cur[:] = src
+        elif flt == 1:
+            for i in range(row_bytes):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + left) & 0xFF
+        elif flt == 2:
+            for i in range(row_bytes):
+                cur[i] = (src[i] + prev[i]) & 0xFF
+        elif flt == 3:
+            for i in range(row_bytes):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((left + prev[i]) >> 1)) & 0xFF
+        else:
+            for i in range(row_bytes):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        if color_type == 3:
+            if bit_depth == 8:
+                for x in range(width):
+                    if cur[x] >= palette_count:
+                        raise PipelineError(
+                            "04_cook_assets",
+                            "invalid_runtime2d_assets",
+                            f"Indexed PNG '{name}' palette index {cur[x]} >= PLTE count {palette_count}",
+                        )
+            else:
+                ppb = 8 // bit_depth
+                mask = (1 << bit_depth) - 1
+                for x in range(width):
+                    bval = cur[x // ppb]
+                    shift = (ppb - 1 - (x % ppb)) * bit_depth
+                    idx = (bval >> shift) & mask
+                    if idx >= palette_count:
+                        raise PipelineError(
+                            "04_cook_assets",
+                            "invalid_runtime2d_assets",
+                            f"Indexed PNG '{name}' palette index {idx} >= PLTE count {palette_count}",
+                        )
+        prev = cur
+    return offset
+
+
+def _validate_png_bytes(data: bytes, name: str) -> tuple[int, int]:
+    """Perform full PNG chunk, CRC-32, IHDR, IEND, zlib inflate, and scanline unfilter validation (C12-01)."""
+    if len(data) < 8 + 12 + 13 + 12 or len(data) > _PNG_MAX_FILE_BYTES or not data.startswith(_PNG_SIGNATURE):
+        raise PipelineError(
+            "04_cook_assets",
+            "invalid_runtime2d_assets",
+            f"PNG asset '{name}' has invalid signature or truncated length ({len(data)} bytes)",
+        )
+    seen_ihdr = False
+    seen_iend = False
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = 0
+    interlace = 0
+    palette_count = 0
+    idat_parts: list[bytes] = []
+    idat_size = 0
+    pos = 8
+    total_len = len(data)
+
+    while pos < total_len:
+        if total_len - pos < 12:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"PNG asset '{name}' has truncated chunk header at offset {pos}",
+            )
+        chunk_len = struct.unpack(">I", data[pos : pos + 4])[0]
+        chunk_type = data[pos + 4 : pos + 8]
+        pos += 8
+        if chunk_len > total_len - pos or (total_len - pos - chunk_len) < 4:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"PNG asset '{name}' has truncated chunk payload for {chunk_type!r}",
+            )
+        chunk_data = data[pos : pos + chunk_len]
+        stored_crc = struct.unpack(">I", data[pos + chunk_len : pos + chunk_len + 4])[0]
+        computed_crc = zlib.crc32(data[pos - 4 : pos + chunk_len]) & 0xFFFFFFFF
+        if stored_crc != computed_crc:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"PNG asset '{name}' CRC-32 mismatch in chunk {chunk_type!r}",
+            )
+        pos += chunk_len + 4
+
+        if not seen_ihdr:
+            if chunk_type != b"IHDR" or chunk_len != 13:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"PNG asset '{name}' missing or malformed IHDR chunk",
+                )
+            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+            if width == 0 or height == 0 or width > _PNG_MAX_DIM or height > _PNG_MAX_DIM:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"PNG asset '{name}' dimensions out of range ({width}x{height})",
+                )
+            valid_depths = _PNG_VALID_DEPTHS.get(color_type)
+            if compression != 0 or filter_method != 0 or interlace not in (0, 1) or not valid_depths or bit_depth not in valid_depths:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"PNG asset '{name}' uses unsupported IHDR format (colorType={color_type}, bitDepth={bit_depth})",
+                )
+            seen_ihdr = True
+            continue
+
+        if chunk_type == b"PLTE":
+            if chunk_len == 0 or (chunk_len % 3) != 0 or chunk_len > 256 * 3:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"PNG asset '{name}' has malformed PLTE chunk",
+                )
+            palette_count = chunk_len // 3
+        elif chunk_type == b"tRNS":
+            if color_type == 3 and chunk_len > 256:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"PNG asset '{name}' malformed indexed tRNS")
+            if color_type == 0 and chunk_len != 2:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"PNG asset '{name}' malformed grayscale tRNS")
+            if color_type == 2 and chunk_len != 6:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"PNG asset '{name}' malformed RGB tRNS")
+        elif chunk_type == b"IDAT":
+            idat_size += chunk_len
+            if idat_size > _PNG_MAX_FILE_BYTES:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"PNG asset '{name}' IDAT stream too large")
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            if chunk_len != 0:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"PNG asset '{name}' has non-empty IEND chunk")
+            seen_iend = True
+            break
+
+    if not seen_ihdr or not seen_iend or idat_size == 0:
+        raise PipelineError(
+            "04_cook_assets",
+            "invalid_runtime2d_assets",
+            f"PNG asset '{name}' is incomplete (missing IHDR, IDAT, or IEND)",
+        )
+    if color_type == 3 and palette_count == 0:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Indexed PNG asset '{name}' missing PLTE chunk")
+
+    if interlace == 0:
+        expected_inflated = (_png_scanline_bytes(width, color_type, bit_depth) + 1) * height
+    else:
+        expected_inflated = 0
+        for p in range(7):
+            if width <= _ADAM7_X_START[p] or height <= _ADAM7_Y_START[p]:
+                continue
+            pw = (width - _ADAM7_X_START[p] + _ADAM7_X_STEP[p] - 1) // _ADAM7_X_STEP[p]
+            ph = (height - _ADAM7_Y_START[p] + _ADAM7_Y_STEP[p] - 1) // _ADAM7_Y_STEP[p]
+            expected_inflated += (_png_scanline_bytes(pw, color_type, bit_depth) + 1) * ph
+    if expected_inflated > _PNG_MAX_INFLATED_BYTES:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"PNG asset '{name}' inflated size exceeds limit")
+
+    try:
+        decomp = zlib.decompressobj()
+        inflated = decomp.decompress(b"".join(idat_parts), _PNG_MAX_INFLATED_BYTES + 1)
+        inflated += decomp.flush()
+    except zlib.error as exc:
+        raise PipelineError(
+            "04_cook_assets",
+            "invalid_runtime2d_assets",
+            f"PNG asset '{name}' failed zlib decompression: {exc}",
+        ) from exc
+    if not decomp.eof or len(inflated) != expected_inflated:
+        raise PipelineError(
+            "04_cook_assets",
+            "invalid_runtime2d_assets",
+            f"PNG asset '{name}' decoded size mismatch (got {len(inflated)}, expected {expected_inflated})",
+        )
+
+    bpp_bits = _PNG_CHANNELS[color_type] * bit_depth
+    bpp = bpp_bits // 8 if bpp_bits >= 8 else 1
+    view = memoryview(inflated)
+    if interlace == 0:
+        row_bytes = _png_scanline_bytes(width, color_type, bit_depth)
+        _unfilter_png_pass(view, 0, width, height, bpp, row_bytes, color_type, bit_depth, palette_count, name)
+    else:
+        off = 0
+        for p in range(7):
+            if width <= _ADAM7_X_START[p] or height <= _ADAM7_Y_START[p]:
+                continue
+            pw = (width - _ADAM7_X_START[p] + _ADAM7_X_STEP[p] - 1) // _ADAM7_X_STEP[p]
+            ph = (height - _ADAM7_Y_START[p] + _ADAM7_Y_STEP[p] - 1) // _ADAM7_Y_STEP[p]
+            row_bytes = _png_scanline_bytes(pw, color_type, bit_depth)
+            off = _unfilter_png_pass(view, off, pw, ph, bpp, row_bytes, color_type, bit_depth, palette_count, name)
+    return width, height
+
+
+def _resolve_web_simulation_mode(project_cfg: dict[str, Any]) -> str:
+    """Enforce C22-01 / docs/packaging.md §3 explicit simulationMode on Web (no default-sandbox fallback)."""
+    r2d_raw = project_cfg.get("runtime2d", {})
+    if not isinstance(r2d_raw, dict):
+        raise PipelineError(
+            "01_validate_config",
+            "invalid_project_config",
+            "'runtime2d' config must be a JSON object",
+            {"field": "runtime2d"},
+        )
+    has_top = "simulationMode" in project_cfg
+    has_r2d = "simulationMode" in r2d_raw
+    top_val = project_cfg.get("simulationMode")
+    r2d_val = r2d_raw.get("simulationMode")
+
+    if not has_top and not has_r2d:
+        raise PipelineError(
+            "01_validate_config",
+            "missing_simulation_mode",
+            "Web runtime-2d requires explicit 'simulationMode': 'script-driven' "
+            "(missing at 'simulationMode' and 'runtime2d.simulationMode'; implicit default-sandbox fallback was removed)",
+            {
+                "fields": ["simulationMode", "runtime2d.simulationMode"],
+                "migration": "Set \"simulationMode\": \"script-driven\" and explicit \"entryScript\" in nova.project.json",
+            },
+        )
+    if has_top and has_r2d and top_val != r2d_val:
+        raise PipelineError(
+            "01_validate_config",
+            "conflicting_simulation_mode",
+            f"Conflicting simulationMode values: root={top_val!r} vs runtime2d={r2d_val!r}",
+            {
+                "fields": ["simulationMode", "runtime2d.simulationMode"],
+                "rootValue": top_val,
+                "runtime2dValue": r2d_val,
+                "migration": "Keep only one or ensure both specify \"script-driven\"",
+            },
+        )
+    eff = top_val if has_top else r2d_val
+    field_path = "simulationMode" if has_top else "runtime2d.simulationMode"
+    if not isinstance(eff, str) or not eff.strip():
+        raise PipelineError(
+            "01_validate_config",
+            "invalid_simulation_mode",
+            f"Field '{field_path}' must be a non-empty string ('script-driven'), got {eff!r}",
+            {"field": field_path, "migration": "Set \"simulationMode\": \"script-driven\""},
+        )
+    if eff == "default-sandbox":
+        raise PipelineError(
+            "01_validate_config",
+            "legacy_sandbox_forbidden",
+            f"Field '{field_path}'='default-sandbox' is rejected for formal Web runtime-2d delivery; "
+            "migrate game rules into an explicit script-driven entryScript",
+            {"field": field_path, "migration": "Migrate rules out of default-sandbox and set \"simulationMode\": \"script-driven\""},
+        )
+    if eff != "script-driven":
+        raise PipelineError(
+            "01_validate_config",
+            "invalid_simulation_mode",
+            f"Unsupported '{field_path}' value '{eff}' (expected 'script-driven')",
+            {"field": field_path, "value": eff, "migration": "Set \"simulationMode\": \"script-driven\""},
+        )
+    return eff
+
+
+def _validate_subpackage_closure(project_cfg: dict[str, Any]) -> None:
+    """Validate subpackage names, dependency existence, and acyclicity (C12-01 + docs/packaging.md §4.2)."""
+    raw_list = project_cfg.get("subpackages", [])
+    if not isinstance(raw_list, list):
+        raise PipelineError("04_cook_assets", "invalid_subpackages", "'subpackages' must be a JSON array")
+    deps_by_name: dict[str, list[str]] = {"bootstrap": []}
+    for sp in raw_list:
+        if not isinstance(sp, dict):
+            raise PipelineError("04_cook_assets", "invalid_subpackages", "Each subpackage entry must be an object")
+        name = str(sp.get("name", ""))
+        if not name or name == "bootstrap" or name in deps_by_name:
+            raise PipelineError(
+                "04_cook_assets",
+                "duplicate_subpackage",
+                f"Invalid or duplicate subpackage name '{name}'",
+                {"subpackage": name},
+            )
+        deps = sp.get("dependencies", ["bootstrap"])
+        if not isinstance(deps, list) or not all(isinstance(d, str) and d for d in deps):
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_subpackages",
+                f"Subpackage '{name}' has invalid dependencies list",
+                {"subpackage": name},
+            )
+        deps_by_name[name] = list(deps)
+
+    for name, deps in sorted(deps_by_name.items()):
+        for dep in deps:
+            if dep not in deps_by_name:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "missing_subpackage_dependency",
+                    f"Subpackage '{name}' references undeclared dependency '{dep}'",
+                    {"subpackage": name, "missingDependency": dep, "chain": [name, dep]},
+                )
+
+    visiting: list[str] = []
+    visited: set[str] = set()
+
+    def _dfs(node: str) -> None:
+        if node in visited:
+            return
+        if node in visiting:
+            cycle = visiting[visiting.index(node):] + [node]
+            raise PipelineError(
+                "04_cook_assets",
+                "subpackage_dependency_cycle",
+                f"Cyclic subpackage dependency: {' -> '.join(cycle)}",
+                {"cycle": cycle},
+            )
+        visiting.append(node)
+        for dep in deps_by_name[node]:
+            _dfs(dep)
+        visiting.pop()
+        visited.add(node)
+
+    for name in sorted(deps_by_name):
+        _dfs(name)
+
+
+def _validate_and_load_build_cache(cache_dir: Path) -> dict[str, Any]:
+    """Validate an explicit build cache directory without ever borrowing ambient host caches."""
+    index_path = cache_dir / "build_cache.json"
+    if not index_path.exists():
+        return {"schemaVersion": 1, "entries": {}}
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_json_keys)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise PipelineError(
+            "04_cook_assets",
+            "corrupt_build_cache",
+            f"Corrupt build cache index '{index_path}': {exc}",
+            {"cacheDir": str(cache_dir)},
+        ) from exc
+    if not isinstance(data, dict) or data.get("schemaVersion") != 1 or not isinstance(data.get("entries"), dict):
+        raise PipelineError(
+            "04_cook_assets",
+            "corrupt_build_cache",
+            f"Invalid build cache schema in '{index_path}'",
+            {"cacheDir": str(cache_dir)},
+        )
+    for key, rec in data["entries"].items():
+        if not isinstance(rec, dict):
+            raise PipelineError("04_cook_assets", "corrupt_build_cache", f"Malformed cache entry '{key}'")
+        rel = rec.get("blobPath")
+        expected_size = rec.get("sizeBytes")
+        expected_sha = rec.get("sha256")
+        if not isinstance(rel, str) or type(expected_size) is not int or not isinstance(expected_sha, str):
+            raise PipelineError("04_cook_assets", "corrupt_build_cache", f"Incomplete cache entry '{key}'")
+        try:
+            blob = safe_join(cache_dir, rel, label="build cache blob")
+        except PathTraversalError as exc:
+            raise PipelineError("04_cook_assets", "corrupt_build_cache", str(exc)) from exc
+        if not blob.is_file():
+            raise PipelineError("04_cook_assets", "corrupt_build_cache", f"Missing cache blob '{rel}' for key '{key}'")
+        raw = blob.read_bytes()
+        if len(raw) != expected_size or sha256_hex(raw) != expected_sha:
+            raise PipelineError(
+                "04_cook_assets",
+                "corrupt_build_cache",
+                f"Corrupt cache blob '{rel}' for key '{key}' (size/SHA-256 mismatch)",
+                {"key": key, "blobPath": rel},
+            )
+    return data
+
+
+def _save_build_cache(cache_dir: Path, cache_data: dict[str, Any]) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_dir / ".build_cache.json.tmp"
+    final_path = cache_dir / "build_cache.json"
+    tmp_path.write_text(json.dumps(cache_data, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    os.replace(tmp_path, final_path)
+
+
+def _compute_template_fingerprint(templates_root: Path, target: str) -> str:
+    """Hash all files in templates/<target>/ so template edits produce a distinct buildId (docs/packaging.md §3)."""
+    tdir = templates_root / target
+    if not tdir.is_dir():
+        return ""
+    h_items: list[dict[str, str]] = []
+    for fpath in sorted(p for p in tdir.rglob("*") if p.is_file()):
+        h_items.append({
+            "path": fpath.relative_to(tdir).as_posix(),
+            "sha256": sha256_hex(fpath.read_bytes()),
+        })
+    return sha256_hex(canonical_json_bytes(h_items))
+
+
+def _check_publish_disk_space(parent_dir: Path, required_bytes: int) -> None:
+    """Verify sufficient free disk space before committing a staged package (docs/packaging.md §3)."""
+    if required_bytes <= 0:
+        return
+    usage = shutil.disk_usage(parent_dir)
+    if usage.free < required_bytes:
+        raise PipelineError(
+            "09_smoke_report",
+            "insufficient_disk_space",
+            f"Insufficient free disk space to publish package: free={usage.free} < required={required_bytes}",
+            {"freeBytes": usage.free, "requiredBytes": required_bytes},
+        )
+
+
+def _brotli_q11_size(data: bytes) -> int:
+    """Measure deterministic Brotli (quality=11, lgwin=22) compressed byte length with round-trip verification."""
+    compressed = brotli.compress(data, quality=11, lgwin=22)
+    if brotli.decompress(compressed) != data:
+        raise PipelineError("07_assemble_sign", "brotli_roundtrip_failed", "Brotli q=11 lgwin=22 round-trip mismatch")
+    return len(compressed)
+
+
+def _compute_web_brotli_budget(
+    package_stage: Path,
+    artifact_list: list[dict[str, Any]],
+    wasm_name: str,
+) -> dict[str, Any]:
+    """Compute honest Brotli (q=11, lgwin=22) sizes for WASM, JS glue/host, and all first-load assets."""
+    wasm_raw = 0
+    wasm_br = 0
+    js_raw = 0
+    js_br = 0
+    assets_raw = 0
+    assets_br = 0
+    server_raw = 0
+    server_br = 0
+    subpkg_raw = 0
+    subpkg_br = 0
+    files: list[dict[str, Any]] = []
+
+    for art in sorted(artifact_list, key=lambda a: a["path"]):
+        rel = str(art["path"])
+        raw = (package_stage / rel).read_bytes()
+        raw_len = len(raw)
+        br_len = _brotli_q11_size(raw)
+        low = rel.lower()
+        if rel == wasm_name or low.endswith(".wasm"):
+            cat = "wasm"
+            wasm_raw += raw_len
+            wasm_br += br_len
+        elif low.endswith(".js") or low.endswith(".mjs"):
+            cat = "js_glue"
+            js_raw += raw_len
+            js_br += br_len
+        elif low.startswith("subpackages/"):
+            cat = "subpackage"
+            subpkg_raw += raw_len
+            subpkg_br += br_len
+        elif low == "headers.json":
+            cat = "server_config"
+            server_raw += raw_len
+            server_br += br_len
+        else:
+            cat = "asset"
+            assets_raw += raw_len
+            assets_br += br_len
+        files.append({
+            "path": rel,
+            "category": cat,
+            "rawBytes": raw_len,
+            "brotliBytes": br_len,
+        })
+
+    return {
+        "brotliParams": {
+            "quality": 11,
+            "lgwin": 22,
+            "brotliVersion": str(getattr(brotli, "__version__", "unknown")),
+        },
+        "wasmRawBytes": wasm_raw,
+        "wasmBrotliBytes": wasm_br,
+        "jsGlueRawBytes": js_raw,
+        "jsGlueBrotliBytes": js_br,
+        "assetsRawBytes": assets_raw,
+        "assetsBrotliBytes": assets_br,
+        "firstLoadTotalRawBytes": wasm_raw + js_raw + assets_raw,
+        "firstLoadTotalBrotliBytes": wasm_br + js_br + assets_br,
+        "serverConfigRawBytes": server_raw,
+        "serverConfigBrotliBytes": server_br,
+        "subpackagesRawBytes": subpkg_raw,
+        "subpackagesBrotliBytes": subpkg_br,
+        "excludesManifestSelf": True,
+        "files": files,
+    }
+
+
+def _cook_runtime2d_assets(
+    project_cfg: dict[str, Any],
+    deps: dict[str, Path],
+    hashes: dict[str, str],
+    content_dir: Path,
+    *,
+    dynamic_script_allowed: bool,
+    web_script_profile: str = "interpreter",
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], str, bytes | None]:
+    """Cook generic runtime-2d project content with strict PKG-05 non-empty validation (zero sample fallback)."""
+    if not deps:
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_required_content",
+            "runtime-2d delivery requires non-empty requiredProjectFiles (UI layout and script/content); "
+            "refusing to fall back to built-in sample content",
+        )
+
+    def read_dep_bytes(name: str) -> bytes:
+        data = deps[name].read_bytes()
+        if sha256_hex(data) != hashes[name]:
+            raise PipelineError("04_cook_assets", "source_changed", f"Changed during export: {name}")
+        return data
+
+    def decode_non_empty_utf8(name: str, data: bytes, *, err_code: str, label: str) -> str:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise PipelineError("04_cook_assets", err_code, f"{label} '{name}' is not valid UTF-8: {exc}") from exc
+        if not text.strip():
+            raise PipelineError("04_cook_assets", err_code, f"{label} '{name}' must not be empty")
+        return text
+
+    # Validate any declared JSON data/level files in requiredProjectFiles (reject empty/corrupt JSON).
+    for dep_name in sorted(deps):
+        if dep_name.lower().endswith(".json"):
+            raw_json = decode_non_empty_utf8(
+                dep_name, read_dep_bytes(dep_name), err_code="invalid_runtime2d_assets", label="JSON asset"
+            )
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise PipelineError(
+                    "04_cook_assets", "invalid_runtime2d_assets", f"Malformed JSON asset '{dep_name}': {exc}"
+                ) from exc
+            if not isinstance(parsed, (dict, list)) or len(parsed) == 0:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "missing_or_empty_layout",
+                    f"JSON layout/data asset '{dep_name}' must be a non-empty JSON object or array",
+                )
+
+    # Validate UI layout (.rml & .rcss) strictly: NEVER fall back to sample HUD files!
+    rml_rel = project_cfg.get("uiRml") or next((n for n in sorted(deps) if n.lower().endswith(".rml")), None)
+    if not rml_rel or rml_rel not in deps:
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_or_empty_layout",
+            "runtime-2d delivery requires a non-empty .rml UI layout listed in requiredProjectFiles (uiRml)",
+        )
+    rml_bytes = read_dep_bytes(rml_rel)
+    rml_text = decode_non_empty_utf8(rml_rel, rml_bytes, err_code="missing_or_empty_layout", label="UI RML layout")
+    low_rml = rml_text.lower()
+    if "<rml" not in low_rml or "<body" not in low_rml:
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_or_empty_layout",
+            f"UI RML layout '{rml_rel}' must contain valid <rml> and <body> elements",
+        )
+
+    rcss_rel = project_cfg.get("uiRcss") or next((n for n in sorted(deps) if n.lower().endswith(".rcss")), None)
+    if not rcss_rel or rcss_rel not in deps:
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_or_empty_layout",
+            "runtime-2d delivery requires a non-empty .rcss stylesheet listed in requiredProjectFiles (uiRcss)",
+        )
+    rcss_bytes = read_dep_bytes(rcss_rel)
+    decode_non_empty_utf8(rcss_rel, rcss_bytes, err_code="missing_or_empty_layout", label="UI RCSS stylesheet")
+
+    # Simulation mode & runtime2d viewport/scene metadata (C22-01: explicit script-driven only, zero default-sandbox fallback).
+    r2d_raw = project_cfg.get("runtime2d", {})
+    if not isinstance(r2d_raw, dict):
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "'runtime2d' config must be a JSON object")
+    sim_mode = _resolve_web_simulation_mode(project_cfg)
+
+    # Validate explicit entryScript strictly (zero lexicographic .das fallback, must live in requiredProjectFiles & export on_step).
+    has_top_entry = "entryScript" in project_cfg and project_cfg.get("entryScript") is not None
+    has_r2d_entry = "entryScript" in r2d_raw and r2d_raw.get("entryScript") is not None
+    if has_top_entry and has_r2d_entry and project_cfg.get("entryScript") != r2d_raw.get("entryScript"):
+        raise PipelineError(
+            "04_cook_assets",
+            "conflicting_entry_script",
+            f"Conflicting entryScript values: root={project_cfg.get('entryScript')!r} vs runtime2d={r2d_raw.get('entryScript')!r}",
+            {"fields": ["entryScript", "runtime2d.entryScript"]},
+        )
+    script_rel = project_cfg.get("entryScript") if has_top_entry else r2d_raw.get("entryScript")
+    if not isinstance(script_rel, str) or not script_rel.strip() or script_rel not in deps:
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_or_empty_script",
+            "runtime-2d script-driven delivery requires an explicit non-empty 'entryScript' listed in requiredProjectFiles "
+            "(automatic fallback to lexicographically first .das file is disabled)",
+            {"field": "entryScript"},
+        )
+    script_bytes = read_dep_bytes(script_rel)
+    script_text = decode_non_empty_utf8(
+        script_rel, script_bytes, err_code="missing_or_empty_script", label="daScript entry"
+    )
+    if not re.search(r"(?m)\bdef\s+[A-Za-z_]\w*\s*\(", script_text):
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_or_empty_script",
+            f"daScript entry '{script_rel}' must define at least one 'def <fn>(...)' function",
+        )
+    if not re.search(r"(?m)\bdef\s+on_step\s*\(", script_text):
+        raise PipelineError(
+            "04_cook_assets",
+            "missing_or_empty_script",
+            f"script-driven entryScript '{script_rel}' must export 'def on_step(...)'",
+        )
+    if web_script_profile == "nano-aot":
+        if dynamic_script_allowed:
+            raise PipelineError(
+                "04_cook_assets",
+                "incompatible_web_script_profile",
+                "webScriptProfile 'nano-aot' requires a static profile (release-2d-web-static), not a source-hosted profile",
+                {"webScriptProfile": web_script_profile},
+            )
+        script_backend = "dascript_nano_aot"
+    else:
+        script_backend = "dascript" if dynamic_script_allowed else "none"
+    if script_backend == "none":
+        raise PipelineError(
+            "04_cook_assets",
+            "script_driven_requires_script_backend",
+            "simulationMode 'script-driven' requires an active script backend (source-hosted interpreter or static web nano-aot); "
+            "refusing to fall back to default sandbox",
+        )
+
+    # Optional localization CSV overrides (zh-Hans / en-US / zh-Hant).
+    loc_cfg = project_cfg.get("locales", {})
+    if not isinstance(loc_cfg, dict):
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "'locales' must be a JSON object")
+    locale_specs = (
+        ("localeZhHans", "zh-Hans", "content/locales/zh-Hans.csv", "zh-hans.csv"),
+        ("localeEnUs", "en-US", "content/locales/en-US.csv", "en-us.csv"),
+        ("localeZhHant", "zh-Hant", "content/locales/zh-Hant.csv", "zh-hant.csv"),
+    )
+    locale_payloads: list[tuple[str, str, bytes]] = []
+    for asset_key, tag, out_rel, suffix in locale_specs:
+        loc_rel = loc_cfg.get(tag) or next((n for n in sorted(deps) if n.lower().endswith(suffix)), None)
+        if loc_rel is not None:
+            if loc_rel not in deps:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"Locale '{tag}' file '{loc_rel}' must be listed in requiredProjectFiles",
+                )
+            loc_bytes = read_dep_bytes(loc_rel)
+            loc_text = decode_non_empty_utf8(
+                loc_rel, loc_bytes, err_code="invalid_runtime2d_assets", label=f"Locale CSV ({tag})"
+            )
+            if "," not in loc_text:
+                raise PipelineError(
+                    "04_cook_assets",
+                    "invalid_runtime2d_assets",
+                    f"Locale CSV '{loc_rel}' must contain comma-separated header and entries",
+                )
+            locale_payloads.append((asset_key, out_rel, loc_bytes))
+
+    # Optional external sprite PNG (primary sprite sheet + any extra .png assets in requiredProjectFiles).
+    # C12-01: Full PNG chunk/CRC-32/IHDR/IEND/zlib/unfilter validation (rejects 24B truncated & missing-IEND PNGs).
+    sprite_rel = project_cfg.get("spritePng") or project_cfg.get("externalSpritePng")
+    sprite_bytes: bytes | None = None
+    if sprite_rel is not None:
+        if not isinstance(sprite_rel, str) or sprite_rel not in deps:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"spritePng '{sprite_rel}' must be listed in requiredProjectFiles",
+            )
+        sprite_bytes = read_dep_bytes(sprite_rel)
+        _validate_png_bytes(sprite_bytes, sprite_rel)
+
+    extra_png_payloads: list[tuple[str, str, bytes]] = []
+    for dep_name in sorted(deps):
+        if dep_name.lower().endswith(".png"):
+            png_bytes = read_dep_bytes(dep_name)
+            _validate_png_bytes(png_bytes, dep_name)
+            extra_png_payloads.append((f"png:{dep_name}", f"content/{dep_name}", png_bytes))
+
+    # Optional data-driven VFX emitter JSON (animation clip JSON retired under ADR-0020).
+    vfx_rel = project_cfg.get("vfxJson") or r2d_raw.get("vfxJson")
+    vfx_bytes: bytes | None = None
+    if vfx_rel is not None:
+        if not isinstance(vfx_rel, str) or vfx_rel not in deps:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"vfxJson '{vfx_rel}' must be listed in requiredProjectFiles",
+            )
+        vfx_bytes = read_dep_bytes(vfx_rel)
+        vfx_text = decode_non_empty_utf8(
+            vfx_rel, vfx_bytes, err_code="invalid_runtime2d_assets", label="VFX emitter JSON"
+        )
+        try:
+            vfx_obj = json.loads(vfx_text)
+        except json.JSONDecodeError as exc:
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Malformed vfxJson '{vfx_rel}': {exc}") from exc
+        if not isinstance(vfx_obj, dict) or not vfx_obj:
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"vfxJson '{vfx_rel}' must be a non-empty JSON object")
+
+    extra_data_payloads: list[tuple[str, str, bytes]] = []
+    for dep_name in sorted(deps):
+        low_dep = dep_name.lower()
+        if low_dep.endswith(".json"):
+            extra_data_payloads.append((f"json:{dep_name}", f"content/{dep_name}", read_dep_bytes(dep_name)))
+        elif low_dep.endswith(".rml") and dep_name != rml_rel:
+            rml_extra = read_dep_bytes(dep_name)
+            rml_extra_txt = decode_non_empty_utf8(
+                dep_name, rml_extra, err_code="missing_or_empty_layout", label="Extra UI RML"
+            )
+            if "<rml" not in rml_extra_txt.lower() or "<body" not in rml_extra_txt.lower():
+                raise PipelineError(
+                    "04_cook_assets",
+                    "missing_or_empty_layout",
+                    f"Extra UI RML '{dep_name}' must contain valid <rml> and <body> elements",
+                )
+            extra_data_payloads.append((f"rml:{dep_name}", f"content/{dep_name}", rml_extra))
+        elif low_dep.endswith(".rcss") and dep_name != rcss_rel:
+            rcss_extra = read_dep_bytes(dep_name)
+            decode_non_empty_utf8(dep_name, rcss_extra, err_code="missing_or_empty_layout", label="Extra UI RCSS")
+            extra_data_payloads.append((f"rcss:{dep_name}", f"content/{dep_name}", rcss_extra))
+
+    # Runtime2D viewport & initial scene metadata.
+    initial_level = r2d_raw.get("initialLevelId", 1)
+    width = r2d_raw.get("width", 640)
+    height = r2d_raw.get("height", 384)
+    initial_scene = str(r2d_raw.get("initialSceneName", "stage_01"))
+    initial_locale = str(r2d_raw.get("initialLocale", "zh-Hans"))
+    if type(initial_level) is not int or not 1 <= initial_level <= 1000000:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.initialLevelId must be int in 1..1000000")
+    if type(width) is not int or not 64 <= width <= 4096:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.width must be int in 64..4096")
+    if type(height) is not int or not 64 <= height <= 4096:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.height must be int in 64..4096")
+    if not initial_scene.strip() or len(initial_scene) > 47:
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.initialSceneName must be 1..47 chars")
+    if initial_locale not in ("zh-Hans", "en-US", "zh-Hant"):
+        raise PipelineError(
+            "04_cook_assets", "invalid_runtime2d_assets", f"Unsupported runtime2d.initialLocale '{initial_locale}'"
+        )
+    r2d_meta: dict[str, Any] = {
+        "initialLevelId": initial_level,
+        "initialSceneName": initial_scene,
+        "initialLocale": initial_locale,
+        "width": width,
+        "height": height,
+        "scriptBackend": script_backend,
+        "simulationMode": sim_mode,
+        "entryScript": script_rel,
+    }
+    if web_script_profile == "nano-aot" and script_bytes is not None and script_rel is not None:
+        r2d_meta["webScriptProfile"] = "nano-aot"
+        r2d_meta["aotScriptSource"] = {
+            "path": script_rel,
+            "sizeBytes": len(script_bytes),
+            "sha256": sha256_hex(script_bytes),
+        }
+
+    cooked: dict[str, dict[str, Any]] = {}
+    items: list[tuple[str, str, bytes]] = [
+        ("uiRml", "content/ui/hud.rml", rml_bytes),
+        ("uiRcss", "content/ui/hud.rcss", rcss_bytes),
+    ]
+    if script_bytes is not None and web_script_profile != "nano-aot":
+        items.insert(0, ("script", "content/scripts/main.das", script_bytes))
+    if sprite_bytes is not None:
+        items.append(("spritePng", "content/sprites/sprite_atlas.png", sprite_bytes))
+    if vfx_bytes is not None:
+        items.append(("vfxJson", "content/data/vfx_emitter.json", vfx_bytes))
+    items.extend(locale_payloads)
+    items.extend(extra_png_payloads)
+    items.extend(extra_data_payloads)
+
+    for key, rel_out, payload in items:
+        dst = safe_join(content_dir.parent, rel_out, label=f"runtime2d asset {key}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(payload)
+        cooked[key] = {
+            "path": rel_out,
+            "sizeBytes": len(payload),
+            "sha256": sha256_hex(payload),
+        }
+    return r2d_meta, cooked, script_backend, (script_bytes if web_script_profile == "nano-aot" else None)
+
+
+def _resolve_runtime2d_deps(
+    target: str,
+    env: dict[str, str],
+    *,
+    enable_dascript: bool = True,
+    web_script_profile: str = "interpreter",
+) -> dict[str, Path]:
+    """Resolve locked RmlUi and optional daScript (interpreter or Nano AOT) paths for Web runtime-2d builds."""
+    base = Path("C:/AA/.temp/NovaEngine")
+    rmlui = Path(env.get("RMLUI_SOURCE_DIR") or (base / "deps/rmlui-58c75153")).resolve()
+    if not (rmlui / "CMakeLists.txt").is_file():
+        raise PipelineError("06_compile_link", "missing_runtime2d_dependency", f"Missing RMLUI_SOURCE_DIR: {rmlui}")
+    deps: dict[str, Path] = {"rmlui": rmlui}
+    need_dascript_dir = enable_dascript or (target == "web" and web_script_profile == "nano-aot")
+    if need_dascript_dir:
+        dascript = Path(env.get("DASCRIPT_DIR") or (base / "deps/dascript-886801f9")).resolve()
+        if not (dascript / "CMakeLists.txt").is_file():
+            raise PipelineError("06_compile_link", "missing_runtime2d_dependency", f"Missing DASCRIPT_DIR: {dascript}")
+        deps["dascript"] = dascript
+
+    if target == "web":
+        if web_script_profile == "nano-aot":
+            host_exe = Path(
+                env.get("NOVA_DASLANG_HOST") or (base / "TASK-001-01/run-20261215/native/nova_daslang_host.exe")
+            ).resolve()
+            nano_lib = Path(
+                env.get("NOVA_DAS_NANO_ARCHIVE") or (base / "TASK-001-01/run-20261215/wasm/libnova_das_nano.a")
+            ).resolve()
+            if not host_exe.is_file():
+                raise PipelineError("06_compile_link", "missing_runtime2d_dependency", f"Missing NOVA_DASLANG_HOST: {host_exe}")
+            if not nano_lib.is_file():
+                raise PipelineError("06_compile_link", "missing_runtime2d_dependency", f"Missing NOVA_DAS_NANO_ARCHIVE: {nano_lib}")
+            deps["das_host_exe"] = host_exe
+            deps["das_nano_archive"] = nano_lib
+        elif enable_dascript:
+            das_arch = Path(env.get("NOVA_DAS_ARCHIVE_DIR") or (base / "TASK-001-01/run-20261215/wasm")).resolve()
+            if (das_arch / "libnova_das_full.a").is_file() and (das_arch / "libnova_das_uriparser.a").is_file():
+                deps["das_wasm_archive"] = das_arch
+    return deps
+
+
+def _describe_delivery(
+    target: str,
+    compiled_entry: str | None,
+    *,
+    runtime_mode: str | None = None,
+    dynamic_script_allowed: bool = False,
+    script_backend: str = "none",
+    web_script_profile: str = "interpreter",
+    simulation_mode: str = "script-driven",
+) -> dict[str, Any]:
+    """Describe the produced files independently of the selected profile's allowed capabilities."""
+    kind = "template"
+    payload = None
+    if compiled_entry is not None:
+        kind = "web_wasm"
+    elif target == "web":
+        payload = "wasm_metadata"
+    elif target == "android":
+        payload = "elf_header"
+    if runtime_mode == "runtime-2d":
+        desc: dict[str, Any] = {
+            "kind": kind,
+            "runtimeMode": "runtime-2d",
+            "compiled": compiled_entry is not None,
+            "entryPoint": compiled_entry,
+            "templatePayload": payload,
+            "gameplay": "runtime_2d_generic" if compiled_entry is not None else None,
+            "renderBackend": "WebGL2" if kind == "web_wasm" else None,
+            "scriptBackend": script_backend,
+            "simulationMode": simulation_mode,
+            "dynamicScriptSupported": bool(dynamic_script_allowed and script_backend == "dascript") if compiled_entry is not None else False,
+            "execution": "not_run",
+            "browserExecuted": False,
+            "physicalDeviceExecuted": False,
+        }
+        if target == "web":
+            desc["webScriptProfile"] = web_script_profile
+        return desc
+    return {
+        "kind": kind,
+        "compiled": compiled_entry is not None,
+        "entryPoint": compiled_entry,
+        "templatePayload": payload,
+        "gameplay": None,
+        "renderBackend": None,
+        "dynamicScriptSupported": False,
+        "execution": "not_run",
+        "browserExecuted": False,
+        "physicalDeviceExecuted": False,
+    }
+
+
+def _classify_artifact_role(rel_path: str) -> str:
+    low = rel_path.lower()
+    if low.startswith("content/") or low.startswith("subpackages/"):
+        return "logic_content"
+    if low in ("pso_prewarm.json", "headers.json", "project.config.json", "module.json5"):
+        return "derived"
+    return "shell"
+
+
+def _check_runtime_mode(requested: Any, target: str) -> None:
+    if requested in ("static", "full-2d"):
+        raise PipelineError(
+            "01_validate_config", "retired_runtime_mode",
+            f"Runtime mode '{requested}' was removed. Migrate the project to runtime-2d "
+            "and provide its own UI layout, stylesheet and required content.",
+            {"runtimeMode": requested, "target": target, "replacement": "runtime-2d"},
+        )
+    if requested is not None and requested != "runtime-2d":
+        raise PipelineError(
+            "01_validate_config", "unknown_runtime_mode",
+            f"Unknown runtime mode '{requested}' (expected 'runtime-2d')",
+            {"runtimeMode": requested, "target": target},
+        )
+    if requested == "runtime-2d" and target != "web":
+        raise PipelineError(
+            "01_validate_config", "unsupported_runtime2d_target",
+            f"Runtime-2D delivery mode supports only the 'web' target under ADR-0020 (got '{target}')",
+            {"target": target, "supportedTargets": ["web"]},
+        )
+
+
+def _check_publish_directories(**directories: Path | None) -> None:
+    """Reject aliases and either direction of containment before even a recovery rename."""
+    checked: dict[str, Path] = {}
+    for name, directory in directories.items():
+        if directory is None:
+            continue
+        path = Path(os.path.normcase(os.path.realpath(directory)))
+        for other_name, other in checked.items():
+            if path.is_relative_to(other) or other.is_relative_to(path):
+                # Keep the existing CLI diagnostic for log vs. publish paths.
+                code = "stage_logs_inside_output" if name == "logs" else f"{name}_dir_overlaps_{other_name}"
+                raise PipelineError(
+                    "01_validate_config", code,
+                    f"{name} directory '{directory}' must not overlap {other_name} directory '{directories[other_name]}'",
+                )
+        checked[name] = path
+
+
+def _restore_interrupted_publish(out_dir: Path, backup_dir: Path) -> None:
+    # Before the install rename the backup is the only release. After it, the
+    # output is authoritative even if the process died during backup cleanup.
+    if not out_dir.exists() and backup_dir.is_dir():
+        os.replace(backup_dir, out_dir)
+
+
+def run_export_pipeline(
+    *,
+    project_dir: Path,
+    target: str,
+    profile: str,
+    out_dir: Path,
+    templates_root: Path,
+    overlay_dir: Path | None = None,
+    signing_key_path: Path | None = None,
+    compile_native: bool = False,
+    runtime_mode: str | None = None,
+    web_script_profile: str = "interpreter",
+    fail_at_stage: str | None = None,
+    injected_link_symbols: list[str] | None = None,
+    stage_logs_dir: Path | None = None,
+    baseline_api_schema_path: Path | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Execute the full 9-stage offline export pipeline with isolated staging and atomic publish."""
+    # Reject retired ADR-0020 targets/profiles and unsupported requests BEFORE creating staging,
+    # touching previous outputs, or probing tools.
+    try:
+        check_retired_target(target)
+        check_retired_profile(profile)
+    except ResolveError as exc:
+        raise PipelineError("01_validate_config", exc.code, exc.message, exc.details) from exc
+    if target not in PLATFORM_POLICIES:
+        raise PipelineError("01_validate_config", "unknown_target", f"Unknown export target '{target}'", {"target": target})
+    if profile not in FEATURE_PROFILES:
+        raise PipelineError("01_validate_config", "unknown_profile", f"Unknown FeatureProfile '{profile}'", {"profile": profile})
+    _check_runtime_mode(runtime_mode, target)
+    if web_script_profile not in WEB_SCRIPT_PROFILES:
+        raise PipelineError(
+            "01_validate_config", "unknown_web_script_profile",
+            f"Unknown --web-script-profile '{web_script_profile}' (expected one of {', '.join(WEB_SCRIPT_PROFILES)})",
+            {"webScriptProfile": web_script_profile, "target": target},
+        )
+    if web_script_profile != "interpreter" and target != "web":
+        raise PipelineError(
+            "01_validate_config", "unsupported_web_script_profile",
+            f"--web-script-profile '{web_script_profile}' requires --target web and --runtime-mode runtime-2d "
+            f"(got target='{target}', runtimeMode='{runtime_mode}')",
+            {"webScriptProfile": web_script_profile, "target": target, "runtimeMode": runtime_mode},
+        )
+    if compile_native and target != "web":
+        raise PipelineError(
+            "01_validate_config", "unsupported_compile_target",
+            f"No --compile-native implementation for {target}. Omit this flag for a template-only export.",
+            {"target": target, "supportedTargets": ["web"]},
+        )
+    # Resolve optional destinations once, before recovery can change their targets.
+    out_dir = out_dir.resolve()
+    backup_dir = out_dir.parent / f".nova_prev_{out_dir.name}"
+    staging_parent = out_dir.parent / f".nova_staging_{out_dir.name}"
+    resolved_stage_logs_dir = stage_logs_dir.resolve() if stage_logs_dir is not None else None
+    resolved_cache_dir = Path(cache_dir).resolve() if cache_dir is not None else None
+    _check_publish_directories(
+        output=out_dir, staging=staging_parent, backup=backup_dir,
+        logs=resolved_stage_logs_dir, cache=resolved_cache_dir,
+    )
+    _restore_interrupted_publish(out_dir, backup_dir)
+
+    # An explicit CLI mode must not mask a retired mode in the project manifest.
+    project_dir = project_dir.resolve()
+    project_cfg = _load_project_config(project_dir)
+    _check_runtime_mode(project_cfg.get("runtimeMode"), target)
+    runtime_mode = "runtime-2d" if target == "web" else None
+    templates_root = templates_root.resolve()
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+
+    # Isolated staging directory: NEVER writes half-built packages to out_dir!
+    if staging_parent.exists():
+        shutil.rmtree(staging_parent)
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    package_stage = staging_parent / "package"
+    stages_dir = staging_parent / "stages"
+    package_stage.mkdir(parents=True, exist_ok=True)
+    stages_dir.mkdir(parents=True, exist_ok=True)
+
+    secrets_to_redact: list[str] = []
+    signing_seed: bytes | None = None
+    signing_key_id = 1
+    if signing_key_path is not None:
+        key_data = json.loads(signing_key_path.read_text(encoding="utf-8"))
+        seed_hex = str(key_data["seedHex"])
+        secrets_to_redact.append(seed_hex)
+        signing_seed = bytes.fromhex(seed_hex)
+        signing_key_id = int(key_data.get("keyId", 1))
+
+    env = _default_toolchain_env()
+    stage_records: list[dict[str, Any]] = []
+
+    def _record_stage(stage_name: str, inputs: dict[str, Any], log_lines: list[str]) -> None:
+        sdir = stages_dir / stage_name
+        sdir.mkdir(parents=True, exist_ok=True)
+        safe_inputs = redact_structure(inputs, secrets_to_redact)
+        (sdir / "input.json").write_text(json.dumps(safe_inputs, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+        safe_log = redact_secrets("\n".join(log_lines) + "\n", secrets_to_redact)
+        (sdir / "stage.log").write_text(safe_log, encoding="utf-8", newline="\n")
+        stage_records.append({"stage": stage_name, "status": "ok"})
+        if fail_at_stage == stage_name:
+            raise PipelineError(stage_name, "injected_mid_stage_failure", f"Simulated interruption at stage {stage_name}")
+
+    try:
+        # ---- Stage 1: Validate config, lock SDK & PlatformPolicy ----
+        _check_retired_animation_fields(project_cfg)
+        web_simulation_mode: str | None = None
+        if runtime_mode == "runtime-2d":
+            web_simulation_mode = _resolve_web_simulation_mode(project_cfg)
+        project_name = str(project_cfg.get("projectName", "NovaSample"))
+        try:
+            project_name = validate_identifier(project_name, label="projectName")
+        except PathTraversalError as exc:
+            raise PipelineError("01_validate_config", "path_traversal_rejected", str(exc)) from exc
+        game_id = str(project_cfg.get("gameId", f"com.novaengine.{project_name.lower()}"))
+        if runtime_mode == "runtime-2d":
+            try:
+                game_id = validate_identifier(game_id, label="gameId")
+            except PathTraversalError as exc:
+                raise PipelineError("01_validate_config", "invalid_project_config", str(exc)) from exc
+            if game_id.endswith(".") or len(game_id.encode("utf-8")) > 63:
+                raise PipelineError(
+                    "01_validate_config", "invalid_project_config", f"Invalid gameId '{game_id}': trailing dot or >63B rejected"
+                )
+        raw_req_deps = project_cfg.get("requiredProjectFiles", [])
+        if not isinstance(raw_req_deps, list):
+            raise PipelineError("01_validate_config", "invalid_project_config", "'requiredProjectFiles' must be an array")
+        required_deps: list[str] = []
+        seen_req_deps: set[str] = set()
+        for dep in raw_req_deps:
+            if not isinstance(dep, str) or not dep.strip():
+                raise PipelineError("01_validate_config", "invalid_project_config", "requiredProjectFiles entries must be non-empty strings")
+            if dep in seen_req_deps:
+                raise PipelineError("01_validate_config", "invalid_project_config", f"Duplicate requiredProjectFiles entry '{dep}'")
+            seen_req_deps.add(dep)
+            required_deps.append(dep)
+        missing_deps: list[str] = []
+        validated_dep_paths: dict[str, Path] = {}
+        for dep in required_deps:
+            try:
+                dep_path = safe_join(project_dir, dep, label="requiredProjectFiles entry")
+            except PathTraversalError as exc:
+                raise PipelineError("01_validate_config", "path_traversal_rejected", str(exc), {"path": dep}) from exc
+            validated_dep_paths[dep] = dep_path
+            if not dep_path.is_file():
+                missing_deps.append(dep)
+        if missing_deps:
+            raise PipelineError(
+                "01_validate_config",
+                "missing_project_dependency",
+                f"Missing required project dependencies: {', '.join(missing_deps)}",
+                {"missingDependencies": missing_deps},
+            )
+        policy = PLATFORM_POLICIES.get(target)
+        if policy is None:
+            raise PipelineError("01_validate_config", "unknown_target", f"Unknown target '{target}'")
+        _record_stage(
+            "01_validate_config",
+            {"projectName": project_name, "target": target, "profile": profile, "policyVersion": policy["policyVersion"]},
+            [f"Validated project '{project_name}' for target={target} profile={profile} policy={policy['policyVersion']}"],
+        )
+
+        # ---- Stage 2: Resolve FeatureProfile dependency DAG ----
+        try:
+            resolved = resolve_feature_profile(target, profile, project_cfg)
+        except ResolveError as exc:
+            raise PipelineError("02_resolve_profile", exc.code, exc.message, exc.details) from exc
+        if runtime_mode == "runtime-2d":
+            req_rhi = "rhi_webgl2"
+            if req_rhi not in resolved["enabledModules"]:
+                raise PipelineError(
+                    "02_resolve_profile",
+                    "runtime2d_missing_rhi",
+                    f"{runtime_mode} delivery for '{target}' requires module '{req_rhi}' "
+                    f"(profile '{profile}' strips/forbids it; use e.g. 'release-2d-web-source', 'release-2d-web-static', or 'dev-desktop')",
+                    {"target": target, "profile": profile, "requiredModule": req_rhi},
+                )
+        _record_stage(
+            "02_resolve_profile",
+            {"target": target, "profile": profile, "runtimeMode": runtime_mode,
+             "featureSwitches": project_cfg.get("featureSwitches", {})},
+            [
+                f"Enabled modules ({len(resolved['enabledModules'])}): {', '.join(resolved['enabledModules'])}",
+                f"Stripped modules ({len(resolved['strippedModules'])}): {', '.join(resolved['strippedModules'])}",
+            ],
+        )
+
+        # ---- Stage 3: Freeze source/content IDs & Schema hashes ----
+        source_fingerprints: dict[str, str] = {}
+        for rel in sorted(required_deps):
+            dep_path = validated_dep_paths[rel]
+            source_fingerprints[rel] = sha256_hex(dep_path.read_bytes())
+        schema_hash = sha256_hex(canonical_json_bytes(project_cfg.get("schema", {"assetSchema": 1})))
+        api_schema_sha256, canonical_api_schema = _resolve_api_schema_and_gate(
+            project_cfg,
+            project_dir,
+            validated_dep_paths,
+            baseline_api_schema_path=baseline_api_schema_path,
+        )
+        frozen_script_field_schema = (
+            extract_runtime2d_script_field_schema(project_cfg, canonical_api_schema, api_schema_sha256)
+            if runtime_mode == "runtime-2d"
+            else {
+                "hasSchema": False,
+                "apiSchemaSha256": api_schema_sha256,
+                "typeGuid": 0,
+                "typeName": "",
+                "fields": [],
+                "tombstoneFieldIds": [],
+            }
+        )
+        feature_hash = sha256_hex(canonical_json_bytes(resolved["enabledModules"]))
+        template_digest = _compute_template_fingerprint(templates_root, target)
+        web_game = target == "web" and compile_native
+        if web_game:
+            from .web_runtime import toolchain_env
+            env = toolchain_env(env)
+        build_id_seed = canonical_json_bytes({
+            "projectName": project_name,
+            **({"gameId": game_id} if runtime_mode == "runtime-2d" else {}),
+            "target": target,
+            "profile": profile,
+            "compileNative": bool(compile_native),
+            "templateDigest": template_digest,
+            **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
+            **({"webScriptProfile": web_script_profile} if web_script_profile != "interpreter" else {}),
+            "schemaHash": schema_hash,
+            "apiSchemaSha256": api_schema_sha256,
+            "featureHash": feature_hash,
+            "sources": source_fingerprints,
+            **({"runtime2d": project_cfg.get("runtime2d", {})} if runtime_mode == "runtime-2d" else {}),
+            **({"simulationMode": web_simulation_mode} if runtime_mode == "runtime-2d" and web_simulation_mode is not None else {}),
+            **({"vfxJson": project_cfg.get("vfxJson")} if runtime_mode == "runtime-2d" and project_cfg.get("vfxJson") is not None else {}),
+            "policyVersion": policy["policyVersion"],
+        })
+        build_id = "nova-" + sha256_hex(build_id_seed)[:16]
+        _record_stage(
+            "03_freeze_ids",
+            {
+                "sources": source_fingerprints,
+                "schemaHash": schema_hash,
+                "apiSchemaSha256": api_schema_sha256,
+                "featureHash": feature_hash,
+                "templateDigest": template_digest,
+            },
+            [
+                f"Frozen deterministic buildId={build_id} schemaHash={schema_hash[:16]} "
+                f"apiSchemaSha256={api_schema_sha256[:16]} featureHash={feature_hash[:16]}"
+            ],
+        )
+
+        # ---- Stage 4: Cook assets, shader prewarm table & AOT metadata ----
+        build_cache_data: dict[str, Any] | None = None
+        if resolved_cache_dir is not None:
+            build_cache_data = _validate_and_load_build_cache(resolved_cache_dir)
+        _validate_subpackage_closure(project_cfg)
+
+        gpu_backend = resolved["capabilityTable"]["gpuBackend"]
+        try:
+            prewarm = build_pso_prewarm_table(
+                project_config=project_cfg,
+                target=target,
+                gpu_backend=gpu_backend,
+                build_id=build_id,
+            )
+        except ResolveError as exc:
+            raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
+
+        (package_stage / "pso_prewarm.json").write_text(
+            json.dumps(prewarm, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
+        )
+
+        # Cook deterministic content bundles (bootstrap + optional scene subpackages)
+        content_dir = package_stage / "content"
+        content_dir.mkdir(parents=True, exist_ok=True)
+        bootstrap: dict[str, Any] = {
+            "bundleId": "bootstrap",
+            "buildId": build_id,
+            "projectName": project_name,
+            "profile": profile,
+            "apiSchemaSha256": api_schema_sha256,
+            "sources": source_fingerprints,
+        }
+        runtime2d_assets: dict[str, dict[str, Any]] = {}
+        runtime2d_meta: dict[str, Any] = {}
+        runtime2d_script_backend = "none"
+        runtime2d_aot_script_bytes: bytes | None = None
+        static_program_manifest: dict[str, Any] | None = None
+        if runtime_mode == "runtime-2d":
+            runtime2d_meta, runtime2d_assets, runtime2d_script_backend, runtime2d_aot_script_bytes = _cook_runtime2d_assets(
+                project_cfg,
+                validated_dep_paths,
+                source_fingerprints,
+                content_dir,
+                dynamic_script_allowed=bool(resolved["capabilityTable"]["dynamicScriptAllowed"]),
+                web_script_profile=web_script_profile,
+            )
+            bootstrap["runtimeMode"] = "runtime-2d"
+            bootstrap["gameId"] = game_id
+            bootstrap["runtime2d"] = runtime2d_meta
+            bootstrap["deliveryAssets"] = runtime2d_assets
+            if frozen_script_field_schema["hasSchema"]:
+                bootstrap["scriptFieldSchema"] = frozen_script_field_schema
+            if web_script_profile == "nano-aot" and runtime2d_aot_script_bytes is not None:
+                entry_path = str(runtime2d_meta.get("entryScript", ""))
+                static_program_manifest = {
+                    "programId": f"{game_id}:{entry_path}",
+                    "apiSchemaSha256": api_schema_sha256,
+                    "programHash": sha256_hex(runtime2d_aot_script_bytes),
+                }
+                bootstrap["staticProgramManifest"] = static_program_manifest
+        bootstrap_payload = canonical_json_bytes(bootstrap)
+        (content_dir / "bootstrap.pak").write_bytes(bootstrap_payload)
+        if resolved_cache_dir is not None and build_cache_data is not None:
+            blob_rel = f"blobs/{build_id}_bootstrap.pak"
+            blob_path = safe_join(resolved_cache_dir, blob_rel, label="build cache blob")
+            blob_path.parent.mkdir(parents=True, exist_ok=True)
+            blob_path.write_bytes(bootstrap_payload)
+            build_cache_data["entries"][build_id] = {
+                "blobPath": blob_rel,
+                "sizeBytes": len(bootstrap_payload),
+                "sha256": sha256_hex(bootstrap_payload),
+            }
+            _save_build_cache(resolved_cache_dir, build_cache_data)
+
+        subpackage_table: dict[str, Any] = {
+            "bootstrap": {
+                "root": "content/bootstrap.pak",
+                "sizeBytes": len(bootstrap_payload),
+                "sha256": sha256_hex(bootstrap_payload),
+                "dependencies": [],
+            }
+        }
+        game_json_subpackages: list[dict[str, str]] = []
+        for sp in sorted(project_cfg.get("subpackages", []), key=lambda x: str(x.get("name", ""))):
+            try:
+                sp_name = validate_identifier(str(sp.get("name", "")), label="subpackage name")
+                sp_dir = safe_join(package_stage / "subpackages", sp_name, label="subpackage directory")
+                sp_dir.mkdir(parents=True, exist_ok=True)
+                sp_file = safe_join(sp_dir, f"{sp_name}.pak", label="subpackage file")
+            except PathTraversalError as exc:
+                raise PipelineError("04_cook_assets", "path_traversal_rejected", str(exc)) from exc
+            sp_bytes = canonical_json_bytes({
+                "bundleId": sp_name,
+                "buildId": build_id,
+                "assets": sorted(sp.get("assets", [])),
+            })
+            sp_file.write_bytes(sp_bytes)
+            subpackage_table[sp_name] = {
+                "root": f"subpackages/{sp_name}/{sp_name}.pak",
+                "sizeBytes": len(sp_bytes),
+                "sha256": sha256_hex(sp_bytes),
+                "dependencies": list(sp.get("dependencies", ["bootstrap"])),
+            }
+            game_json_subpackages.append({"name": sp_name, "root": f"subpackages/{sp_name}"})
+
+        _record_stage(
+            "04_cook_assets",
+            {"gpuBackend": gpu_backend, "subpackageNames": sorted(subpackage_table)},
+            [
+                f"Cooked bootstrap.pak ({len(bootstrap_payload)} bytes) and {len(game_json_subpackages)} subpackages",
+                f"Generated pso_prewarm.json for backend={gpu_backend} variants={prewarm['totalVariants']}",
+            ],
+        )
+
+        # ---- Stage 5: Plan subpackages & Generate target platform project (preserving user overlays) ----
+        caps = resolved["capabilityTable"]
+
+        template_vars = {
+            "PROJECT_NAME": project_name,
+            "GAME_ID": game_id,
+            "BUILD_ID": build_id,
+            "TARGET": target,
+            "PROFILE": profile,
+            "RUNTIME_MODE": runtime_mode or "",
+            "WEB_SCRIPT_PROFILE": web_script_profile,
+            "SCRIPT_PROFILE": caps["scriptProfile"],
+            "SCRIPT_BACKEND": runtime2d_script_backend,
+            "PROGRAM_REPRESENTATION": caps["programRepresentation"],
+            "DYNAMIC_SCRIPT_ALLOWED": "1" if caps["dynamicScriptAllowed"] else "0",
+            "GPU_BACKEND": gpu_backend,
+            "WASM_MODULE": f"{project_name.lower()}.wasm",
+            "SHELL_DIGEST": build_id,
+            "LOGIC_CONTENT_DIGEST": subpackage_table["bootstrap"]["sha256"],
+            "PREWARM_DIGEST": sha256_hex((package_stage / "pso_prewarm.json").read_bytes()),
+            "API_SCHEMA_SHA256": api_schema_sha256,
+            "AOT_PROGRAM_ID": static_program_manifest["programId"] if static_program_manifest else "",
+            "AOT_PROGRAM_HASH": static_program_manifest["programHash"] if static_program_manifest else "",
+            "SIGNING_PUBLIC_KEY": ed25519_public_key(signing_seed).hex() if signing_seed is not None else "",
+            "SUBPACKAGES_JSON": json.dumps(game_json_subpackages, sort_keys=True),
+        }
+        if runtime_mode == "runtime-2d":
+            def _opt_asset(k: str) -> tuple[str, str, str]:
+                info = runtime2d_assets.get(k)
+                if not info:
+                    return "", "", "0"
+                return str(info["path"]), str(info["sha256"]), str(info["sizeBytes"])
+
+            scr_p, scr_h, scr_s = _opt_asset("script")
+            zh_p, zh_h, _ = _opt_asset("localeZhHans")
+            en_p, en_h, _ = _opt_asset("localeEnUs")
+            ht_p, ht_h, _ = _opt_asset("localeZhHant")
+            spr_p, spr_h, _ = _opt_asset("spritePng")
+            vfx_p, vfx_h, _ = _opt_asset("vfxJson")
+            sim_mode = str(runtime2d_meta["simulationMode"])
+            sim_mode_enum = "SimulationMode::ScriptDriven"
+            template_vars.update({
+                "VIEWPORT_WIDTH": str(runtime2d_meta["width"]),
+                "VIEWPORT_HEIGHT": str(runtime2d_meta["height"]),
+                "SIMULATION_MODE": sim_mode,
+                "SIMULATION_MODE_ENUM": sim_mode_enum,
+                "SCRIPT_ASSET_PATH": scr_p,
+                "SCRIPT_ASSET_SHA256": scr_h,
+                "SCRIPT_ASSET_SIZE": scr_s,
+                "UI_RML_PATH": runtime2d_assets["uiRml"]["path"],
+                "UI_RML_SHA256": runtime2d_assets["uiRml"]["sha256"],
+                "UI_RML_SIZE": str(runtime2d_assets["uiRml"]["sizeBytes"]),
+                "UI_RCSS_PATH": runtime2d_assets["uiRcss"]["path"],
+                "UI_RCSS_SHA256": runtime2d_assets["uiRcss"]["sha256"],
+                "UI_RCSS_SIZE": str(runtime2d_assets["uiRcss"]["sizeBytes"]),
+                "LOCALE_ZH_HANS_PATH": zh_p,
+                "LOCALE_ZH_HANS_SHA256": zh_h,
+                "LOCALE_EN_US_PATH": en_p,
+                "LOCALE_EN_US_SHA256": en_h,
+                "LOCALE_ZH_HANT_PATH": ht_p,
+                "LOCALE_ZH_HANT_SHA256": ht_h,
+                "SPRITE_PNG_PATH": spr_p,
+                "SPRITE_PNG_SHA256": spr_h,
+                "VFX_JSON_PATH": vfx_p,
+                "VFX_JSON_SHA256": vfx_h,
+                **build_frozen_field_schema_template_vars(frozen_script_field_schema),
+            })
+        try:
+            tpl_result = render_template_dir(
+                templates_root=templates_root,
+                target=target,
+                staging_dir=package_stage,
+                variables=template_vars,
+                overlay_dir=overlay_dir,
+            )
+        except (ResolveError, PathTraversalError) as exc:
+            code = exc.code if isinstance(exc, ResolveError) else "path_traversal_rejected"
+            details = exc.details if isinstance(exc, ResolveError) else {}
+            raise PipelineError("05_plan_generate", code, str(exc), details) from exc
+
+        # Target-specific generated binary/loader artifacts
+        try:
+            if target == "web":
+                wasm_name = f"{project_name.lower()}.wasm"
+                wasm_path = safe_join(package_stage, wasm_name, label="wasm artifact")
+                if not web_game:
+                    wasm_path.write_bytes(_make_minimal_wasm(project_name, profile))
+            elif target == "android":
+                for abi in policy["abis"]:
+                    safe_abi = validate_identifier(str(abi), label="android abi")
+                    abi_dir = safe_join(package_stage / "libs", safe_abi, label="android abi directory")
+                    abi_dir.mkdir(parents=True, exist_ok=True)
+                    safe_join(abi_dir, "libnova_game.so", label="android native lib").write_bytes(
+                        _make_minimal_elf_so(safe_abi, build_id)
+                    )
+        except PathTraversalError as exc:
+            raise PipelineError("05_plan_generate", "path_traversal_rejected", str(exc)) from exc
+
+        _record_stage(
+            "05_plan_generate",
+            {"templateVersion": tpl_result["templateVersion"], "renderedFiles": tpl_result["renderedFiles"]},
+            [
+                f"Rendered template '{target}' v{tpl_result['templateVersion']} ({len(tpl_result['renderedFiles'])} files)",
+                f"Preserved user overlays: {len(tpl_result['preservedOverlays'])}",
+            ],
+        )
+
+        # ---- Stage 6: Compile & Link (parameterized subprocess ONLY) + symbol audit ----
+        toolchain_versions = {
+            "g++": _probe_compiler_version("g++", env, staging_parent),
+            "em++": _probe_compiler_version("em++", env, staging_parent),
+            "cmake": _probe_compiler_version("cmake", env, staging_parent),
+            "node": _probe_compiler_version("node", env, staging_parent),
+        }
+        env_gaps: list[dict[str, str]] = []
+        if policy.get("missingEnvRecovery"):
+            env_gaps.append({
+                "target": target,
+                "reason": "external_toolchain_or_device_unavailable_on_host",
+                "recoveryCondition": str(policy["missingEnvRecovery"]),
+            })
+
+        # The resolved module DAG is a build plan, not observed linker output.
+        link_map_symbols = list(injected_link_symbols or ())
+        link_map_evidence = "injected_test_symbols" if injected_link_symbols else "not_collected"
+
+        compiled_exe_rel: str | None = None
+        web_compile_meta: dict[str, Any] = {}
+        compile_logs: list[str] = [f"Toolchain versions: {json.dumps(toolchain_versions, sort_keys=True)}"]
+
+        if web_game:
+            from .web_runtime import compile_runtime2d_game
+            enable_das = runtime2d_script_backend == "dascript"
+            r2d_deps = _resolve_runtime2d_deps(
+                "web", env, enable_dascript=enable_das, web_script_profile=web_script_profile
+            )
+            try:
+                web_compile_meta = compile_runtime2d_game(
+                    package_stage, wasm_name, env, _run_tool_argv, compile_logs, r2d_deps, template_vars,
+                    templates_root=templates_root,
+                    is_release=bool(caps["isRelease"]),
+                    enable_dascript=enable_das,
+                    web_script_profile=web_script_profile,
+                    aot_script_bytes=runtime2d_aot_script_bytes,
+                )
+                if not injected_link_symbols and web_compile_meta.get("linkMapEvidence"):
+                    link_map_evidence = str(web_compile_meta["linkMapEvidence"])
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                err_code = "web_aot_compile_failed" if "daScript Nano AOT" in str(exc) else "web_compile_failed"
+                raise PipelineError("06_compile_link", err_code, str(exc)) from exc
+        else:
+            compile_logs.append(f"Skipped host native compilation for target={target} (compile_native={compile_native})")
+
+        delivery = _describe_delivery(
+            target,
+            wasm_name if web_game else compiled_exe_rel,
+            runtime_mode=runtime_mode,
+            dynamic_script_allowed=bool(caps["dynamicScriptAllowed"]),
+            script_backend=runtime2d_script_backend if runtime_mode == "runtime-2d" else "none",
+            web_script_profile=web_script_profile,
+            simulation_mode=str(runtime2d_meta["simulationMode"]) if runtime_mode == "runtime-2d" else "script-driven",
+        )
+        _record_stage(
+            "06_compile_link",
+            {"compileNative": compile_native, "compiledExecutable": compiled_exe_rel,
+             "entryPoint": delivery["entryPoint"], "kind": delivery["kind"]},
+            compile_logs,
+        )
+
+        # ---- Stage 7: Assemble & Sign ----
+        artifact_list: list[dict[str, Any]] = []
+        for file_path in sorted(p for p in package_stage.rglob("*") if p.is_file()):
+            rel = file_path.relative_to(package_stage).as_posix()
+            if rel == "build-manifest.json" or rel == ".build_stages" or rel.startswith(".build_stages/"):
+                continue
+            raw = file_path.read_bytes()
+            root_src = f"templates/{target}/{rel}" if rel in tpl_result["renderedFiles"] else f"project:{project_name}/{rel}"
+            artifact_list.append({
+                "path": rel,
+                "role": _classify_artifact_role(rel),
+                "rootSource": root_src,
+                "sizeBytes": len(raw),
+                "sha256": sha256_hex(raw),
+                "bundleId": "bootstrap" if rel.startswith("content/") else (
+                    rel.split("/")[1] if rel.startswith("subpackages/") else "shell"
+                ),
+            })
+
+        digests = compute_separate_digests(artifact_list)
+        third_party_licenses = _build_third_party_licenses(project_cfg, resolved["enabledModules"])
+        font_licenses = list(project_cfg.get("fontLicenses", [
+            {"name": "DejaVuSans-Subset", "license": "Bitstream-Vera", "subsettingPermitted": True},
+        ]))
+        privacy_manifest = dict(project_cfg.get("privacyManifest", {
+            "collectsTrackingData": False,
+            "requiredReasonApis": [],
+            "sdkPrivacyManifests": [],
+        }))
+
+        manifest: dict[str, Any] = {
+            "schemaVersion": 1,
+            "buildId": build_id,
+            "timestampUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "projectName": project_name,
+            "gameId": game_id,
+            "channel": str(project_cfg.get("channel", "local-dev")),
+            "target": target,
+            "profile": profile,
+            "engineABI": 1,
+            "schemaHash": schema_hash,
+            "apiSchemaSha256": api_schema_sha256,
+            "featureHash": feature_hash,
+            **({"staticProgramManifest": static_program_manifest} if static_program_manifest is not None else {}),
+            "shellDigest": digests["shellDigest"],
+            "logicContentDigest": digests["logicContentDigest"],
+            "derivedDigest": digests["derivedDigest"],
+            "enabledModules": resolved["enabledModules"],
+            "capabilityTableScope": "profile_policy",
+            "delivery": delivery,
+            "linkMapEvidence": link_map_evidence,
+            **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
+            **({"scriptBackend": runtime2d_script_backend} if runtime_mode == "runtime-2d" else {}),
+            **({"webScriptProfile": web_script_profile} if target == "web" and runtime_mode == "runtime-2d" else {}),
+            "strippedModules": resolved["strippedModules"],
+            "allowlist": resolved["allowlist"],
+            "capabilityTable": resolved["capabilityTable"],
+            "linkMapSymbols": sorted(link_map_symbols),
+            "subpackages": subpackage_table,
+            "artifacts": artifact_list,
+            "thirdPartyLicenses": third_party_licenses,
+            "fontLicenses": font_licenses,
+            "privacyManifest": privacy_manifest,
+            "sbom": {
+                "format": "nova-sbom-v1",
+                "components": [{"name": m, "type": "engine-module"} for m in resolved["enabledModules"]],
+            },
+            "toolchainVersions": toolchain_versions,
+            "environmentGaps": env_gaps,
+            "channelReview": dict(project_cfg.get("channelReview", {
+                "status": "pending_manual_review",
+                "reviewer": None,
+                "policyDate": "2026-12-15",
+            })),
+            "smokeResult": {
+                "status": "not_run",
+                "physicalDeviceExecuted": False,
+                "detail": "pending stage 09",
+            },
+        }
+
+        web_budget: dict[str, Any] | None = None
+        if target == "web":
+            web_budget = _compute_web_brotli_budget(package_stage, artifact_list, wasm_name)
+            manifest["webBudget"] = web_budget
+            manifest["wasmRawBytes"] = web_budget["wasmRawBytes"]
+            manifest["wasmBrotliBytes"] = web_budget["wasmBrotliBytes"]
+            manifest["jsGlueBrotliBytes"] = web_budget["jsGlueBrotliBytes"]
+            manifest["assetsBrotliBytes"] = web_budget["assetsBrotliBytes"]
+            manifest["firstLoadTotalBrotliBytes"] = web_budget["firstLoadTotalBrotliBytes"]
+            if web_compile_meta.get("linkerMapAudit"):
+                manifest["webLinkMapAudit"] = web_compile_meta["linkerMapAudit"]
+            if web_compile_meta.get("aotCodegen"):
+                manifest["webAotCodegen"] = web_compile_meta["aotCodegen"]
+
+        if target in ("macos", "ios"):
+            manifest["appleCapabilities"] = {
+                "gpuBackend": "Metal",
+                "scriptExecution": "daScript_AOT_Static" if target == "ios" else caps["scriptProfile"],
+                "jitAllowed": False,
+                "strictlyNoJit": target == "ios",
+                "architectures": list(policy["abis"]),
+                "signingEnvironmentPresent": False,
+                "xcodePresent": False,
+            }
+
+        # Write smokeResult before signing if we'll run smoke in stage 9, or update signature after smoke.
+        # Stage 7 signs the unsigned artifact manifest; smokeResult is finalized in Stage 9 and re-signed cleanly.
+        signing_block: dict[str, Any] = {"signed": False, "algorithm": "Ed25519", "keyId": None}
+        if signing_seed is not None:
+            pub_bytes = ed25519_public_key(signing_seed)
+            signing_block = {
+                "signed": True,
+                "algorithm": "Ed25519",
+                "keyId": signing_key_id,
+                "publicKeyHex": pub_bytes.hex(),
+            }
+            manifest["signing"] = dict(signing_block)
+            sig = ed25519_sign(signing_seed, canonical_json_bytes(manifest))
+            manifest["signing"]["signatureHex"] = sig.hex()
+        else:
+            manifest["signing"] = signing_block
+
+        manifest_stage_path = package_stage / "build-manifest.json"
+
+        def write_manifest() -> None:
+            data = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False).encode("utf-8")
+            manifest_stage_path.write_bytes(data)
+
+        write_manifest()
+        _record_stage(
+            "07_assemble_sign",
+            {"artifactCount": len(artifact_list), "signed": signing_seed is not None, "keyId": signing_key_id},
+            [
+                f"Assembled {len(artifact_list)} artifacts; shellDigest={digests['shellDigest'][:16]} "
+                f"logicContentDigest={digests['logicContentDigest'][:16]} derivedDigest={digests['derivedDigest'][:16]}",
+                f"Signing active={signing_seed is not None} (private key material redacted)",
+            ],
+        )
+
+        # ---- Stage 8: Validate artifacts, dev-tool leakage, ABI & licenses ----
+        validation = validate_manifest(manifest_stage_path, strict_licenses=False)
+        if not validation["ok"]:
+            raise PipelineError(
+                "08_validate_artifacts",
+                "manifest_validation_failed",
+                "; ".join(validation["errors"]),
+                {"errors": validation["errors"]},
+            )
+        _record_stage(
+            "08_validate_artifacts",
+            {"manifestPath": "build-manifest.json"},
+            [f"Validation PASSED: artifacts={validation['artifactCount']} signatureVerified={validation['signatureVerified']}"],
+        )
+
+        # ---- Stage 9: Smoke Test & Atomic Publish ----
+        smoke_logs: list[str] = []
+        if web_game:
+            try:
+                from .web_runtime import smoke_runtime2d_game
+                detail = smoke_runtime2d_game(package_stage, wasm_name, env, _run_tool_argv)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                raise PipelineError("09_smoke_report", "web_smoke_failed", str(exc)) from exc
+            smoke_logs.append(detail)
+            delivery["execution"] = "node_wasm"
+            manifest["smokeResult"] = {"status": "passed_node_wasm", "physicalDeviceExecuted": False, "detail": detail}
+        else:
+            manifest["smokeResult"] = {
+                "status": "blocked_missing_external_device" if policy.get("requiresPhysicalDeviceOutsideHost") else "not_run",
+                "physicalDeviceExecuted": False,
+                "detail": "Template only. No game runtime compiled or executed.",
+            }
+            smoke_logs.append(f"Smoke status={manifest['smokeResult']['status']}: {manifest['smokeResult']['detail']}")
+
+        # Re-sign after final smokeResult update so signature stays 100% valid on disk!
+        if signing_seed is not None:
+            manifest["signing"] = {k: v for k, v in manifest["signing"].items() if k != "signatureHex"}
+            sig = ed25519_sign(signing_seed, canonical_json_bytes(manifest))
+            manifest["signing"]["signatureHex"] = sig.hex()
+        write_manifest()
+
+        _record_stage("09_smoke_report", {"smokeStatus": manifest["smokeResult"]["status"]}, smoke_logs)
+
+        # Keep .build_stages OUT of the distributable release package; export separately only if requested.
+        if resolved_stage_logs_dir is not None:
+            if resolved_stage_logs_dir.exists():
+                shutil.rmtree(resolved_stage_logs_dir)
+            resolved_stage_logs_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(stages_dir, resolved_stage_logs_dir)
+
+        # Single writer per output. Each rename is atomic, the pair is not.
+        # Verify disk space before swap; remove a stale backup only while the committed release is visible.
+        staged_bytes = sum(p.stat().st_size for p in package_stage.rglob("*") if p.is_file())
+        _check_publish_disk_space(out_dir.parent, staged_bytes)
+        try:
+            if out_dir.is_dir():
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+                os.replace(out_dir, backup_dir)
+            os.replace(package_stage, out_dir)
+        except BaseException:
+            _restore_interrupted_publish(out_dir, backup_dir)
+            raise
+        # The install is committed. A busy backup can be cleaned next time.
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        shutil.rmtree(staging_parent, ignore_errors=True)
+
+        return {
+            "ok": True,
+            "buildId": build_id,
+            "target": target,
+            "profile": profile,
+            "outDir": str(out_dir),
+            "manifestPath": str(out_dir / "build-manifest.json"),
+            "apiSchemaSha256": api_schema_sha256,
+            "shellDigest": digests["shellDigest"],
+            "logicContentDigest": digests["logicContentDigest"],
+            "derivedDigest": digests["derivedDigest"],
+            "stagesCompleted": len(stage_records),
+            "delivery": delivery,
+            "smokeResult": manifest["smokeResult"],
+            **({"webBudget": web_budget} if web_budget is not None else {}),
+        }
+    except Exception:
+        # Leave out_dir completely untouched on ANY failure; preserve redacted failure logs in staging_parent!
+        raise

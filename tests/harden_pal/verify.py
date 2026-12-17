@@ -1,0 +1,439 @@
+"""PAL Clock/Input/FileTicket/Lifecycle hardening & property-regression verifier.
+
+Run from GameEngine root with Python 3.11+:
+    python -B tests/harden_pal/verify.py --output C:/AA/.temp/NovaEngine/unit-harden-6
+All temporary builds, logs, and summaries are written out-of-tree under --output.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-6")
+
+PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
+STANDALONE_FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
+NODE_FLAGS = "-sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1".split()
+
+SANITIZER_EXPECT = {
+    "undefined": ("-DNOVA_CHECK_UNDEFINED", "runtime error: signed integer overflow"),
+    "address": ("-DNOVA_CHECK_ADDRESS", "ERROR: AddressSanitizer: heap-buffer-overflow"),
+}
+
+FORBIDDEN_LINK = re.compile(
+    r"\b(?:user32|gdi32|vulkan|opengl|webgl|rmlui|d3d(?:9|11|12)|dxgi|"
+    r"winmm|xaudio|dsound|wasapi|webaudio|openal|miniaudio|mmdevapi|glfw|sdl2|"
+    r"dascript|luajit|quickjs|box2d|jolt|bulletphysics|physx|rapier|liblua|libv8|"
+    r"libgl|nova_(?:rhi|scene|ui|script|asset|input|physics|render|save|audio)|godot|webgpu)\b",
+    re.I,
+)
+
+ALLOWED_WASM_IMPORTS = {
+    "abort",
+    "exit",
+    "__handle_stack_overflow",
+    "emscripten_memcpy_big",
+    "emscripten_resize_heap",
+    "fd_write",
+    "fd_close",
+    "fd_seek",
+}
+
+
+def require(cond: bool, detail: str):
+    if not cond:
+        raise RuntimeError(detail)
+
+
+def build_env(out_dir: Path) -> dict:
+    env = dict(os.environ, TEMP=str(out_dir), TMP=str(out_dir), PYTHONDONTWRITEBYTECODE="1")
+    tc_root = os.environ.get("NOVA_TOOLCHAIN_ROOT")
+    if tc_root:
+        tc = Path(tc_root)
+        extra = [
+            tc,
+            tc / "emsdk" / "upstream" / "emscripten",
+            tc / "emsdk" / "upstream" / "bin",
+            tc / "emsdk" / "install" / "emscripten",
+            tc / "emsdk" / "install" / "bin",
+            tc / "emsdk" / "node",
+        ]
+        existing = [str(p) for p in extra if p.is_dir()]
+        if existing:
+            env["PATH"] = os.pathsep.join(existing) + os.pathsep + env.get("PATH", "")
+    if not env.get("EM_CACHE"):
+        em_cache = out_dir / "em_cache"
+        em_cache.mkdir(parents=True, exist_ok=True)
+        env["EM_CACHE"] = str(em_cache)
+    return env
+
+
+def invoke(log_dir: Path, base_env: dict, *args, check: bool = True, timeout: int = 300):
+    env = dict(base_env, TEMP=str(log_dir), TMP=str(log_dir), PYTHONDONTWRITEBYTECODE="1")
+    exe = shutil.which(str(args[0]), path=env.get("PATH")) or str(args[0])
+    cmd = [exe, *[str(a) for a in args[1:]]]
+    if cmd[0].lower().endswith((".bat", ".cmd")):
+        cmd = ["cmd", "/c", *cmd]
+    t0 = time.monotonic()
+    run = subprocess.run(
+        cmd,
+        cwd=log_dir,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    elapsed = time.monotonic() - t0
+    with (log_dir / "commands.log").open("a", encoding="utf-8") as log:
+        print(f"> [{elapsed:.2f}s] {subprocess.list2cmdline(cmd)}", file=log)
+        print(f"exit={run.returncode}", file=log)
+        if run.stdout:
+            print("STDOUT:\n" + run.stdout.rstrip(), file=log)
+        if run.stderr:
+            print("STDERR:\n" + run.stderr.rstrip(), file=log)
+        print("", file=log)
+    if check and run.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (exit {run.returncode}): {subprocess.list2cmdline(cmd)}\n"
+            f"STDOUT:\n{run.stdout[-2500:]}\nSTDERR:\n{run.stderr[-2500:]}"
+        )
+    return run, elapsed
+
+
+def parse_kv(line: str) -> dict:
+    out = {}
+    for token in line.strip().split()[1:]:
+        if "=" in token:
+            k, v = token.split("=", 1)
+            out[k] = v
+    return out
+
+
+def check_stl_purity():
+    pattern = re.compile(
+        r"std::(?!(?:atomic(?:_flag)?|memory_order_\w+|move|forward|swap|numeric_limits|is_trivially_copyable_v)\b)|"
+        r"#include\s*<(vector|map|unordered_map|set|unordered_set|array|string|string_view|memory|algorithm|span|"
+        r"functional|optional|variant|iostream|sstream|fstream|random)>",
+        re.M,
+    )
+    pal_core = ROOT / "engine" / "platform" / "core"
+    sources = sorted([*HERE.glob("*.cpp"), *HERE.glob("*.hpp"), *pal_core.glob("*.cpp"), *pal_core.glob("*.hpp")])
+    require(len(sources) >= 4, f"Expected C++ sources in {HERE} and {pal_core}")
+    for src in sources:
+        text = src.read_text(encoding="utf-8")
+        hit = pattern.search(text)
+        require(hit is None, f"ADR-0012 STL violation in {src.name}: {hit.group(0) if hit else ''}")
+
+
+def check_standalone_pal_header(out: Path, env: dict):
+    hdr_dir = out / "standalone_header"
+    hdr_dir.mkdir(parents=True, exist_ok=True)
+    header = ROOT / "engine" / "platform" / "core" / "host.hpp"
+    unit = hdr_dir / "host_standalone.cpp"
+    unit.write_text(f'#include "{header.as_posix()}"\n', encoding="utf-8")
+    inc = [f"-I{(ROOT / 'engine' / 'foundation').as_posix()}", f"-I{(ROOT / 'engine' / 'platform' / 'core').as_posix()}"]
+    obj = hdr_dir / "host_standalone_wasm.o"
+    invoke(hdr_dir, env, "em++", *STANDALONE_FLAGS, *inc, "-c", unit, "-o", obj)
+    print("[HEADER] engine/platform/core/host.hpp standalone compile: OK (wasm)", flush=True)
+
+
+def run_sanitizer_selfcheck(out: Path, env: dict) -> dict:
+    probe_dir = out / "sanitizer_selfcheck"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    target = "emscripten_wasm32"
+    results = {target: {}}
+
+    for mode, (define_flag, expected_msg) in SANITIZER_EXPECT.items():
+        extra_flags = [f"-fsanitize={mode}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+
+        defect_out = probe_dir / f"{target}_{mode}_defect.js"
+        comp, _ = invoke(
+            probe_dir,
+            env,
+            "em++",
+            *PROBE_FLAGS,
+            *extra_flags,
+            define_flag,
+            HERE / "sanitizer_probe.cpp",
+            *NODE_FLAGS,
+            "-o",
+            defect_out,
+            check=False,
+        )
+        if comp.returncode != 0:
+            err = (comp.stderr or comp.stdout).strip()
+            raise RuntimeError(f"Unexpected sanitizer probe compile failure ({target} {mode}):\n{err}")
+
+        run_defect, _ = invoke(probe_dir, env, "node", defect_out, check=False)
+        combined = run_defect.stdout + "\n" + run_defect.stderr
+        if run_defect.returncode == 0 or expected_msg not in combined:
+            raise RuntimeError(
+                f"Sanitizer probe failed to detect {mode} on {target} (exit={run_defect.returncode}):\n{combined}"
+            )
+
+        clean_out = probe_dir / f"{target}_{mode}_clean.js"
+        invoke(
+            probe_dir,
+            env,
+            "em++",
+            *PROBE_FLAGS,
+            *extra_flags,
+            "-DNOVA_CHECK_CLEAN",
+            HERE / "sanitizer_probe.cpp",
+            *NODE_FLAGS,
+            "-o",
+            clean_out,
+        )
+        run_clean, _ = invoke(probe_dir, env, "node", clean_out, check=True)
+        matched = next((ln.strip() for ln in combined.splitlines() if expected_msg in ln), expected_msg)
+        results[target][mode] = {
+            "status": "LIVE",
+            "defect_exit_code": run_defect.returncode,
+            "clean_exit_code": run_clean.returncode,
+            "matched_diagnostic": matched,
+        }
+        print(
+            f"[SAN-CHECK] {target} {mode}: LIVE (defect_exit={run_defect.returncode}, clean_exit={run_clean.returncode})",
+            flush=True,
+        )
+
+    (out / "sanitizer_selfcheck.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    return results
+
+
+def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
+    build_dir = out / f"build_{name}"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    cmake_cmd = [
+        "emcmake",
+        "cmake",
+        "-G",
+        "Ninja",
+        "-S",
+        HERE,
+        "-B",
+        build_dir,
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+    ]
+    if sanitizer:
+        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+    invoke(build_dir, env, *cmake_cmd)
+    invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "pal_harden_runner", "--parallel", "6")
+
+    # Verify compile flags on our own source files
+    expected_flags = [
+        "-std=c++20",
+        "-O1" if sanitizer else "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fno-rtti",
+        "-fno-exceptions",
+    ]
+    commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+    checked_own = 0
+    for item in commands:
+        src_path = Path(item["file"]).resolve()
+        if src_path.is_relative_to(HERE):
+            tokens = item["command"].split()
+            for flag in expected_flags:
+                require(flag in tokens, f"Missing {flag} for {src_path} in {name}")
+            checked_own += 1
+    require(checked_own >= 1, f"No own source entries in compile_commands.json for {name}")
+
+    # Verify link map has zero forbidden dependencies
+    map_path = build_dir / "pal_harden_runner.map"
+    map_text = map_path.read_text(encoding="utf-8", errors="replace")
+    hit = FORBIDDEN_LINK.search(map_text)
+    if hit:
+        snippet = map_text[max(0, hit.start() - 80) : hit.end() + 80]
+        raise RuntimeError(f"Forbidden link dependency in {map_path}: {snippet}")
+
+    # Release binary import & symbol checks
+    if not sanitizer:
+        nm_tool = "llvm-nm" if shutil.which("llvm-nm", path=env.get("PATH")) else "emnm"
+        nm_pal, _ = invoke(build_dir, env, nm_tool, "-C", build_dir / "platform_core" / "libnova_platform_core.a")
+        require(
+            not re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr)<", nm_pal.stdout),
+            "STL symbol detected in libnova_platform_core.a",
+        )
+        obj_dir = build_dir / "CMakeFiles" / "pal_harden_runner.dir"
+        obj_candidates = list(obj_dir.glob("*.o")) + list(obj_dir.glob("*.obj"))
+        require(len(obj_candidates) >= 1, "Missing pal_harden_runner object file")
+        nm_runner, _ = invoke(build_dir, env, nm_tool, "-C", obj_candidates[0])
+        require(
+            not re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr)<", nm_runner.stdout),
+            f"STL symbol detected in {obj_candidates[0].name}",
+        )
+        wasm_file = build_dir / "pal_harden_runner.wasm"
+        script = (
+            "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));"
+            "console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
+        )
+        imp_run, _ = invoke(build_dir, env, "node", "-e", script, wasm_file)
+        imports = json.loads(imp_run.stdout)
+        require(
+            all(item["name"] in ALLOWED_WASM_IMPORTS for item in imports),
+            f"Unexpected wasm release imports: {imports}",
+        )
+
+    print(f"[BUILD] {name}: OK (compile flags, link map, symbols & imports clean)", flush=True)
+    return build_dir
+
+
+def main():
+    parser = argparse.ArgumentParser(description="PAL Clock/Input/FileTicket/Lifecycle hardening verifier")
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--seed", default="0x202612159A100006")
+    parser.add_argument("--iters", type=int, default=2000)
+    args = parser.parse_args()
+
+    out = args.output.resolve()
+    require(not out.is_relative_to(ROOT), "Output directory must be outside GameEngine repository")
+    require(args.iters >= 500, "--iters must be >= 500")
+    out.mkdir(parents=True, exist_ok=True)
+    env = build_env(out)
+
+    check_stl_purity()
+
+    versions = {}
+    for tool in ("em++", "cmake", "ninja", "node", "python"):
+        r, _ = invoke(out, env, tool, "--version")
+        versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
+
+    check_standalone_pal_header(out, env)
+    san_check = run_sanitizer_selfcheck(out, env)
+
+    builds = {
+        "wasm": {"dir": build_config(out, env, "wasm"), "sanitizer": ""},
+    }
+    for mode in ("undefined", "address"):
+        if san_check["emscripten_wasm32"][mode]["status"] == "LIVE":
+            builds[f"wasm_{mode}"] = {
+                "dir": build_config(out, env, f"wasm_{mode}", sanitizer=mode),
+                "sanitizer": mode,
+            }
+
+    require(
+        "wasm_address" in builds and "wasm_undefined" in builds,
+        "Expected both Emscripten ASan and UBSan builds to be LIVE",
+    )
+
+    run_dir = out / "runs"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    results = {}
+    baseline_hashes = None
+    baseline_normalized = None
+
+    prefixes = (
+        "SUITE_CLOCK ",
+        "SUITE_LIFECYCLE ",
+        "SUITE_INPUT ",
+        "SUITE_VFS ",
+        "SUITE_TICKET ",
+        "SUITE_FUZZ ",
+        "SUITE_REASON_MERGE ",
+        "SUITE_ASYNC_SLOTS ",
+        "ALLOC_DETAIL ",
+        "NOVA_PAL_HARDEN_PASS ",
+    )
+
+    for cfg_name, info in builds.items():
+        exe = info["dir"] / "pal_harden_runner.js"
+        res, elapsed = invoke(run_dir, env, "node", exe, "--seed", args.seed, "--iters", str(args.iters), timeout=300)
+        lines = [ln.strip() for ln in res.stdout.replace("\r", "").splitlines() if ln.strip()]
+
+        found = {}
+        for pfx in prefixes:
+            match = next((ln for ln in lines if ln.startswith(pfx)), None)
+            require(match is not None, f"Missing {pfx.strip()} line in {cfg_name}:\n{res.stdout}")
+            found[pfx.strip()] = (match, parse_kv(match))
+
+        pass_kv = found["NOVA_PAL_HARDEN_PASS"][1]
+        alloc_kv = found["ALLOC_DETAIL"][1]
+
+        require(pass_kv["failures"] == "0", f"Failures in {cfg_name}: {pass_kv}")
+        require(int(pass_kv["iters"]) == args.iters, f"Iter count mismatch in {cfg_name}: {pass_kv}")
+        require(pass_kv["alloc_balanced"] == "1", f"Allocator unbalanced in {cfg_name}: {pass_kv}")
+        require(
+            pass_kv["active_count"] == "0"
+            and pass_kv["active_bytes"] == "0"
+            and pass_kv["invalid_deallocs"] == "0"
+            and pass_kv["cross_deallocs"] == "0",
+            f"Leak or invalid dealloc in {cfg_name}: {pass_kv}",
+        )
+        require(
+            alloc_kv["total_allocs"] == alloc_kv["total_frees"] and int(alloc_kv["total_allocs"]) > 0,
+            f"Allocation count mismatch in {cfg_name}: {alloc_kv}",
+        )
+
+        hashes = {
+            "clock_hash": found["SUITE_CLOCK"][1]["hash"],
+            "lifecycle_hash": found["SUITE_LIFECYCLE"][1]["hash"],
+            "input_hash": found["SUITE_INPUT"][1]["hash"],
+            "vfs_hash": found["SUITE_VFS"][1]["hash"],
+            "ticket_hash": found["SUITE_TICKET"][1]["hash"],
+            "fuzz_hash": found["SUITE_FUZZ"][1]["hash"],
+            "reason_merge_hash": found["SUITE_REASON_MERGE"][1]["hash"],
+            "async_slots_hash": found["SUITE_ASYNC_SLOTS"][1]["hash"],
+            "overall_hash": pass_kv["overall_hash"],
+        }
+        normalized = [found[pfx.strip()][0] for pfx in prefixes if pfx != "ALLOC_DETAIL "]
+        if baseline_hashes is None:
+            baseline_hashes = hashes
+            baseline_normalized = normalized
+        else:
+            require(hashes == baseline_hashes, f"Cross-target hash mismatch in {cfg_name}: {hashes} vs {baseline_hashes}")
+            require(
+                normalized == baseline_normalized,
+                f"Cross-target normalized output mismatch in {cfg_name}:\n{normalized}\nvs\n{baseline_normalized}",
+            )
+
+        results[cfg_name] = {
+            "elapsed_sec": round(elapsed, 3),
+            "clock": found["SUITE_CLOCK"][1],
+            "lifecycle": found["SUITE_LIFECYCLE"][1],
+            "input": found["SUITE_INPUT"][1],
+            "vfs": found["SUITE_VFS"][1],
+            "ticket": found["SUITE_TICKET"][1],
+            "fuzz": found["SUITE_FUZZ"][1],
+            "reason_merge": found["SUITE_REASON_MERGE"][1],
+            "async_slots": found["SUITE_ASYNC_SLOTS"][1],
+            "summary": pass_kv,
+            "alloc": alloc_kv,
+        }
+        print(
+            f"[RUN] {cfg_name}: checks={pass_kv['checks']} failures={pass_kv['failures']} "
+            f"allocs={alloc_kv['total_allocs']}/{alloc_kv['total_frees']} "
+            f"overall_hash={pass_kv['overall_hash']} ({elapsed:.2f}s)",
+            flush=True,
+        )
+
+    report = {
+        "seed": args.seed,
+        "iters": args.iters,
+        "versions": versions,
+        "sanitizer_selfcheck": san_check,
+        "hashes": baseline_hashes,
+        "runs": results,
+    }
+    (out / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(
+        f"PASS targets={len(results)} checks={results['wasm']['summary']['checks']} "
+        f"leaks=0 overall_hash={baseline_hashes['overall_hash']} identical across all targets",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

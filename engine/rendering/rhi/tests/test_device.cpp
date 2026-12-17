@@ -1,0 +1,520 @@
+#include <utility>
+
+#include "test_harness.hpp"
+
+namespace nova::rhi::test {
+
+namespace {
+
+[[nodiscard]] Result<Unique<NullDevice>> MakeDevice(AllocatorContext allocator, size_t ringBytes = 8192) {
+    DeviceDesc desc;
+    desc.uploadRingBytes = ringBytes;
+    return NullDevice::Create(allocator, desc);
+}
+
+void Dev01PublicSurface(TestContext& context) {
+    NOVA_CHECK(context, StringView(BackendTypeName(BackendType::Null)) == StringView("Null"));
+    NOVA_CHECK(context, StringView(BackendTypeName(BackendType::Vulkan)) == StringView("Vulkan"));
+    NOVA_CHECK(context, StringView(BackendTypeName(static_cast<BackendType>(200))) == StringView("Unknown"));
+    NOVA_CHECK(context, StringView(DeviceTierName(DeviceTier::Tier0)) == StringView("Tier0"));
+    NOVA_CHECK(context, StringView(DeviceTierName(DeviceTier::Tier3)) == StringView("Tier3"));
+    NOVA_CHECK(context, StringView(FeatureName(Feature::Compute)) == StringView("Compute"));
+    NOVA_CHECK(context, StringView(FeatureName(Feature::RayTracing)) == StringView("RayTracing"));
+    const char* names[24] = {};
+    const u32 count = AppendFeatureNames(Feature::Compute | Feature::RayTracing, names, 24);
+    NOVA_CHECK(context, count == 2 && StringView(names[0]) == StringView("Compute") &&
+                               StringView(names[1]) == StringView("RayTracing"));
+    const char* small[1] = {};
+    NOVA_CHECK(context, AppendFeatureNames(Feature::Compute | Feature::RayTracing, small, 1) == 1);
+    NOVA_CHECK(context, static_cast<u32>(PipelineStage::AllCommands) != 0u);
+    NOVA_CHECK(context, static_cast<u64>(AccessFlags::MemoryRead) != static_cast<u64>(AccessFlags::MemoryWrite));
+    NOVA_CHECK(context, StringView(ResourceLayoutName(ResourceLayout::ShaderReadOnly)) ==
+                               StringView("ShaderReadOnly"));
+    NOVA_CHECK(context, StringView(ResourceKindName(ResourceKind::BindGroup)) == StringView("BindGroup"));
+    NOVA_CHECK(context, sizeof(BufferHandle) == 8 && sizeof(SubmissionToken) == 16);
+    const BufferHandle example = MakeHandle<BufferTag>(3, 5, 7);
+    NOVA_CHECK(context, example.IsValid() && example.DeviceEpoch() == 3 && example.Index() == 5 &&
+                               example.Generation() == 7);
+}
+
+void Dev02RequirementAdapter(TestContext& context) {
+    TestAllocator allocator;
+    {
+    const DeviceCaps caps = NullDevice::NullCaps();
+    DeviceRequirements requirements;
+    requirements.backend = BackendType::Null;
+    requirements.requiredFeatures = Feature::BaseVertexFirstInst;
+    requirements.optionalFeatures = Feature::TextureCompressionBC;
+    RequirementReport report = CheckDeviceRequirements(caps, requirements);
+    NOVA_CHECK(context, report.satisfied);
+    NOVA_CHECK(context, report.mismatch.missingFeatures == Feature::None);
+    NOVA_CHECK(context, report.mismatch.missingOptionalFeatures == Feature::None);
+    NOVA_CHECK(context, report.mismatch.failedLimitCount == 0);
+
+    requirements.requiredFeatures = Feature::BaseVertexFirstInst | Feature::RayTracing;
+    requirements.optionalFeatures = Feature::MeshShader;
+    report = CheckDeviceRequirements(caps, requirements);
+    NOVA_CHECK(context, !report.satisfied);
+    NOVA_CHECK(context, HasFeature(report.mismatch.missingFeatures, Feature::RayTracing));
+    NOVA_CHECK(context, HasFeature(report.mismatch.missingOptionalFeatures, Feature::MeshShader));
+    String diagnostic(allocator.Context());
+    NOVA_CHECK(context, FormatRequirementMismatch(report.mismatch, allocator.Context(), diagnostic).IsOk());
+    NOVA_CHECK(context, diagnostic.View() == StringView(diagnostic.View()) && diagnostic.Size() > 10);
+    {
+        const char* requiredNames[8] = {};
+        const u32 requiredCount = AppendFeatureNames(report.mismatch.missingFeatures, requiredNames, 8);
+        NOVA_CHECK(context, requiredCount == 1 &&
+                                   StringView(requiredNames[0]) == StringView("RayTracing"));
+        NOVA_CHECK(context, diagnostic.View().StartsWith(StringView("missing required feature: ")));
+    }
+    String expected(allocator.Context());
+    (void)expected.TryAssign(StringView("missing required feature: RayTracing; "));
+    NOVA_CHECK(context, diagnostic.View().StartsWith(expected.View()));
+    String optionalDiag(allocator.Context());
+    (void)FormatRequirementMismatch(report.mismatch, allocator.Context(), optionalDiag);
+    String optionalNeedle(allocator.Context());
+    (void)optionalNeedle.TryAssign(StringView("missing optional feature: MeshShader; "));
+    NOVA_CHECK(context, optionalDiag.View().EndsWith(StringView("missing optional feature: MeshShader; ")));
+
+    // Backend and limit mismatches.
+    DeviceRequirements backendRequirements;
+    backendRequirements.backend = BackendType::Vulkan;
+    report = CheckDeviceRequirements(caps, backendRequirements);
+    NOVA_CHECK(context, !report.satisfied && report.mismatch.backendMismatch);
+    NOVA_CHECK(context, report.mismatch.requestedBackend == BackendType::Vulkan &&
+                               report.mismatch.actualBackend == BackendType::Null);
+    DeviceRequirements limitRequirements;
+    limitRequirements.requiredLimits.maxTextureDimension2D = 8192;
+    limitRequirements.requiredLimits.maxBindGroups = 8;
+    report = CheckDeviceRequirements(caps, limitRequirements);
+    NOVA_CHECK(context, !report.satisfied && report.mismatch.failedLimitCount == 2);
+    bool sawTextureLimit = false;
+    bool sawBindGroupLimit = false;
+    for (u32 i = 0; i < report.mismatch.failedLimitCount; ++i) {
+        if (StringView(report.mismatch.failedLimitFields[i]) == StringView("maxTextureDimension2D")) {
+            sawTextureLimit = report.mismatch.failedLimitRequested[i] == 8192 &&
+                              report.mismatch.failedLimitActual[i] == 4096;
+        }
+        if (StringView(report.mismatch.failedLimitFields[i]) == StringView("maxBindGroups")) {
+            sawBindGroupLimit = report.mismatch.failedLimitRequested[i] == 8 &&
+                                report.mismatch.failedLimitActual[i] == 4;
+        }
+    }
+    NOVA_CHECK(context, sawTextureLimit && sawBindGroupLimit);
+    String limitDiag(allocator.Context());
+    NOVA_CHECK(context, FormatRequirementMismatch(report.mismatch, allocator.Context(), limitDiag).IsOk());
+    String limitNeedle(allocator.Context());
+    (void)limitNeedle.TryAssign(
+            StringView("limit maxTextureDimension2D requested 8192 actual 4096; "));
+    NOVA_CHECK(context, limitDiag.View().StartsWith(limitNeedle.View()));
+
+    // CreateDevice negotiation rejects unsatisfied requests with diagnostics.
+    DeviceDesc request;
+    request.uploadRingBytes = 1024;
+    request.requiredFeatures = Feature::RayTracing;
+    String createDiagnostic(allocator.Context());
+    Result<Unique<NullDevice>> rejected =
+            NullDevice::Create(allocator.Context(), request, &createDiagnostic);
+    NOVA_CHECK(context, rejected.IsErr() && rejected.Code() == ErrorCode::UnsupportedPlatform);
+    String rayNeedle(allocator.Context());
+    (void)rayNeedle.TryAssign(StringView("missing required feature: RayTracing; "));
+    NOVA_CHECK(context, createDiagnostic.View().StartsWith(rayNeedle.View()));
+    DeviceDesc successful;
+    successful.uploadRingBytes = 1024;
+    successful.requiredFeatures = Feature::BaseVertexFirstInst;
+    successful.optionalFeatures = Feature::MeshShader;
+    String optionalCreateDiag(allocator.Context());
+    Result<Unique<NullDevice>> accepted =
+            NullDevice::Create(allocator.Context(), successful, &optionalCreateDiag);
+    NOVA_CHECK(context, accepted.IsOk());
+    if (accepted.IsOk()) {
+        NOVA_CHECK(context, accepted.Value()->GetBackendType() == BackendType::Null);
+        NOVA_CHECK(context, accepted.Value()->GetTier() == DeviceTier::Tier1);
+        NOVA_CHECK(context, HasFeature(accepted.Value()->GetFeatures(), Feature::BaseVertexFirstInst));
+        NOVA_CHECK(context, !HasFeature(accepted.Value()->GetFeatures(), Feature::RayTracing));
+        accepted.Value().Reset();
+    }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Dev03FormatCapabilities(TestContext& context) {
+    const FormatInfo rgba8 = GetFormatInfo(Format::RGBA8Unorm);
+    NOVA_CHECK(context, rgba8.known && rgba8.blockWidth == 1 && rgba8.blockHeight == 1 &&
+                               rgba8.bytesPerBlock == 4 && !rgba8.compressed && !rgba8.depth && !rgba8.stencil &&
+                               !rgba8.srgb);
+    const FormatCapabilities rgba8Caps = GetFormatCapabilities(Format::RGBA8Unorm);
+    NOVA_CHECK(context, rgba8Caps.status == CapabilityStatus::Supported && rgba8Caps.sampled &&
+                               rgba8Caps.linearFilter && rgba8Caps.renderAttachment && rgba8Caps.blendable &&
+                               rgba8Caps.storage && rgba8Caps.copySrc && rgba8Caps.copyDst && !rgba8Caps.vertex &&
+                               rgba8Caps.msaaSampleMask == 0x07u);
+    const FormatInfo srgb = GetFormatInfo(Format::RGBA8Srgb);
+    NOVA_CHECK(context, srgb.known && srgb.srgb && GetFormatCapabilities(Format::RGBA8Srgb).renderAttachment &&
+                               !GetFormatCapabilities(Format::RGBA8Srgb).storage);
+    const FormatInfo depth = GetFormatInfo(Format::D32Float);
+    NOVA_CHECK(context, depth.known && depth.depth && !depth.stencil && depth.bytesPerBlock == 4);
+    NOVA_CHECK(context, IsDepthFormat(Format::D32Float) && !IsColorFormat(Format::D32Float));
+    NOVA_CHECK(context, IsStencilFormat(Format::D24UnormS8Uint) && IsDepthFormat(Format::D24UnormS8Uint));
+    const FormatCapabilities depthCaps = GetFormatCapabilities(Format::D32Float);
+    NOVA_CHECK(context, depthCaps.status == CapabilityStatus::Supported && depthCaps.sampled &&
+                               depthCaps.renderAttachment && !depthCaps.blendable && depthCaps.msaaSampleMask == 0x07u);
+    const FormatInfo bc1 = GetFormatInfo(Format::BC1RGBAUnorm);
+    NOVA_CHECK(context, bc1.known && bc1.compressed && bc1.blockWidth == 4 && bc1.blockHeight == 4 &&
+                               bc1.bytesPerBlock == 8);
+    const FormatCapabilities bc1Tier1 = GetFormatCapabilities(Format::BC1RGBAUnorm, DeviceTier::Tier1);
+    NOVA_CHECK(context, bc1Tier1.status == CapabilityStatus::Supported && bc1Tier1.sampled && bc1Tier1.linearFilter &&
+                               !bc1Tier1.renderAttachment && !bc1Tier1.blendable && bc1Tier1.copySrc &&
+                               bc1Tier1.copyDst && bc1Tier1.msaaSampleMask == 0x01u);
+    const FormatCapabilities bc1Tier0 = GetFormatCapabilities(Format::BC1RGBAUnorm, DeviceTier::Tier0);
+    NOVA_CHECK(context, bc1Tier0.status == CapabilityStatus::Unavailable && !bc1Tier0.sampled &&
+                               !bc1Tier0.copySrc);
+    const FormatCapabilities unknown = GetFormatCapabilities(static_cast<Format>(9999));
+    NOVA_CHECK(context, unknown.status == CapabilityStatus::Unavailable && !unknown.sampled &&
+                               !unknown.renderAttachment && !unknown.blendable && !unknown.storage &&
+                               !unknown.copySrc && !unknown.copyDst && !unknown.linearFilter &&
+                               unknown.msaaSampleMask == 0);
+    const FormatInfo unknownInfo = GetFormatInfo(static_cast<Format>(9999));
+    NOVA_CHECK(context, !unknownInfo.known && unknownInfo.bytesPerBlock == 0);
+    NOVA_CHECK(context, !IsKnownFormat(Format::Undefined) && !IsKnownFormat(static_cast<Format>(9999)));
+    NOVA_CHECK(context, IsKnownFormat(Format::RGBA16Float) && IsCompressedFormat(Format::BC7RGBAUnorm) &&
+                               IsCompressedFormat(Format::ETC2RGBA8Unorm) &&
+                               IsCompressedFormat(Format::ASTC4x4Unorm));
+    NOVA_CHECK(context, StringView(FormatName(Format::BC7RGBAUnorm)) == StringView("BC7RGBAUnorm"));
+    NOVA_CHECK(context, StringView(FormatName(static_cast<Format>(9999))) == StringView("Undefined"));
+}
+
+void Dev04CreateDeviceAndEmptyFrame(TestContext& context) {
+    TestAllocator allocator;
+    // All-or-nothing allocator rejection leaves no partial objects behind.
+    {
+        allocator.FailAll();
+        DeviceDesc desc;
+        desc.uploadRingBytes = 1024;
+        Result<Unique<NullDevice>> rejected = NullDevice::Create(allocator.Context(), desc);
+        NOVA_CHECK(context, rejected.IsErr() && rejected.Code() == ErrorCode::OutOfMemory);
+        NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+        allocator.AllowAll();
+    }
+    // Fail each allocation attempt in turn; every failure must reclaim everything.
+    int failureCount = 0;
+    int successCount = 0;
+    for (uint64_t attempt = 1; attempt <= 64; ++attempt) {
+        TestAllocator attemptAllocator;
+        attemptAllocator.FailOnAttempt(attempt);
+        DeviceDesc desc;
+        desc.uploadRingBytes = 1024;
+        Result<Unique<NullDevice>> result = NullDevice::Create(attemptAllocator.Context(), desc);
+        if (result.IsOk()) {
+            ++successCount;
+            NOVA_CHECK(context, result.Value()->IsInitialized());
+            result.Value().Reset();
+            attemptAllocator.AllowAll();
+            NOVA_CHECK(context, attemptAllocator.ActiveBlocks() == 0);
+            break;
+        }
+        ++failureCount;
+        attemptAllocator.AllowAll();
+        NOVA_CHECK(context, attemptAllocator.ActiveBlocks() == 0);
+    }
+    NOVA_CHECK(context, failureCount > 0 && successCount == 1);
+
+    {
+        DeviceDesc desc;
+        desc.uploadRingBytes = 2048;
+        Result<Unique<NullDevice>> created = NullDevice::Create(allocator.Context(), desc);
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        NOVA_CHECK(context, device->GetBackendType() == BackendType::Null);
+        NOVA_CHECK(context, device->GetEpoch() != 0);
+        NOVA_CHECK(context, device->GetLimits().maxBindGroups == 4);
+        CommandEncoder encoder;
+        CommandEncoderDescriptor encoderDesc;
+        encoderDesc.arenaCapacityBytes = 1024;
+        NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), encoderDesc).IsOk());
+        Result<CommandBuffer> finished = encoder.Finish();
+        NOVA_CHECK(context, finished.IsOk() && finished.Value().IsSealed() && finished.Value().IsEmpty());
+        if (finished.IsErr()) {
+            return;
+        }
+        Result<SubmissionToken> submitted = device->Submit(finished.Value());
+        NOVA_CHECK(context, submitted.IsOk());
+        if (submitted.IsOk()) {
+            NOVA_CHECK(context, submitted.Value().IsValid() && submitted.Value().value == 1 &&
+                                       submitted.Value().epoch == device->GetEpoch());
+            NOVA_CHECK(context, !device->IsComplete(submitted.Value()));
+            NOVA_CHECK(context, device->WaitIdle().IsOk());
+            NOVA_CHECK(context, device->IsComplete(submitted.Value()));
+        }
+        NOVA_CHECK(context, device->Stats().submissionsSucceeded == 1);
+        NOVA_CHECK(context, device->Stats().commandsEncoded == 0);
+        NOVA_CHECK(context, device->LiveBufferCount() == 0);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Dev05GenerationalHandlesAndRebuild(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto createdA = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, createdA.IsOk());
+        if (createdA.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> deviceA = std::move(createdA.Value());
+        const u32 epochA = deviceA->GetEpoch();
+        BufferDesc desc;
+        desc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        desc.size = 64;
+        const Result<BufferHandle> bufferA = deviceA->CreateBuffer(desc);
+        const Result<BufferHandle> bufferB = deviceA->CreateBuffer(desc);
+        NOVA_CHECK(context, bufferA.IsOk() && bufferB.IsOk());
+        if (bufferA.IsErr() || bufferB.IsErr()) {
+            return;
+        }
+        const BufferHandle handleA = bufferA.Value();
+        const BufferHandle handleB = bufferB.Value();
+        NOVA_CHECK(context, handleA.IsValid() && handleB.IsValid());
+        NOVA_CHECK(context, handleA.DeviceEpoch() == epochA && handleB.DeviceEpoch() == epochA);
+        NOVA_CHECK(context, handleA.Index() != handleB.Index());
+        NOVA_CHECK(context, handleA.Generation() == 1 && handleB.Generation() == 1);
+        NOVA_CHECK(context, deviceA->GetBufferDesc(handleA).IsOk());
+        NOVA_CHECK(context, deviceA->DestroyBuffer(handleA).IsOk());
+        const ErrorCode staleError = deviceA->GetBufferDesc(handleA).Code();
+        NOVA_CHECK(context, staleError == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, deviceA->DestroyBuffer(handleA).IsErr());
+        const Result<BufferHandle> reused = deviceA->CreateBuffer(desc);
+        NOVA_CHECK(context, reused.IsOk());
+        if (reused.IsOk()) {
+            NOVA_CHECK(context, reused.Value().Index() == handleA.Index() &&
+                                       reused.Value().Generation() == handleA.Generation() + 1);
+            NOVA_CHECK(context, deviceA->GetBufferDesc(reused.Value()).IsOk());
+            NOVA_CHECK(context, deviceA->GetBufferDesc(handleA).Code() == ErrorCode::InvalidHandle);
+        }
+        NOVA_CHECK(context, deviceA->GetBufferDesc(BufferHandle()).Code() == ErrorCode::InvalidHandle);
+        const BufferHandle forged = MakeHandle<BufferTag>(epochA, handleB.Index(), handleB.Generation() + 7);
+        NOVA_CHECK(context, deviceA->GetBufferDesc(forged).Code() == ErrorCode::InvalidHandle);
+
+        auto createdB = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, createdB.IsOk());
+        if (createdB.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> deviceB = std::move(createdB.Value());
+        const u32 epochB = deviceB->GetEpoch();
+        NOVA_CHECK(context, epochB != epochA);
+        const Result<BufferHandle> bufferInB = deviceB->CreateBuffer(desc);
+        NOVA_CHECK(context, bufferInB.IsOk());
+        if (bufferInB.IsOk()) {
+            NOVA_CHECK(context, bufferInB.Value().DeviceEpoch() == epochB);
+            NOVA_CHECK(context, bufferInB.Value().DeviceEpoch() != handleB.DeviceEpoch());
+            NOVA_CHECK(context, deviceB->GetBufferDesc(bufferB.Value()).Code() == ErrorCode::CrossContext);
+            NOVA_CHECK(context, deviceA->GetBufferDesc(bufferInB.Value()).Code() == ErrorCode::CrossContext);
+            NOVA_CHECK(context, deviceB->DestroyBuffer(bufferInB.Value()).IsOk());
+        }
+        TextureDesc textureDesc = ColorTextureDesc(16, 16, Format::RGBA8Unorm);
+        const Result<TextureHandle> texture = deviceA->CreateTexture(textureDesc);
+        NOVA_CHECK(context, texture.IsOk() && texture.Value().DeviceEpoch() == epochA);
+        if (texture.IsOk()) {
+            NOVA_CHECK(context, deviceA->GetTextureDesc(texture.Value()).IsOk());
+            NOVA_CHECK(context, deviceB->GetTextureDesc(texture.Value()).Code() == ErrorCode::CrossContext);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Dev06ReleaseOwner(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        BufferDesc desc;
+        desc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        desc.size = 32;
+        const Result<BufferHandle> first = device->CreateBuffer(desc);
+        const Result<BufferHandle> second = device->CreateBuffer(desc);
+        NOVA_CHECK(context, first.IsOk() && second.IsOk());
+        if (first.IsErr() || second.IsErr()) {
+            return;
+        }
+        DeviceReleaseOwner owner;
+        NOVA_CHECK(context, owner.Initialize(*device, 7, allocator.Context()).IsOk());
+        NOVA_CHECK(context, owner.OwnerThreadId() == 7);
+        NOVA_CHECK(context, owner.Track(ResourceKind::Buffer, first.Value().value).IsOk());
+        NOVA_CHECK(context, owner.Track(ResourceKind::Buffer, first.Value().value).IsErr());
+        NOVA_CHECK(context, owner.CpuRefCount(ResourceKind::Buffer, first.Value().value) == 1);
+        NOVA_CHECK(context, owner.Retain(ResourceKind::Buffer, first.Value().value).IsOk());
+        NOVA_CHECK(context, owner.CpuRefCount(ResourceKind::Buffer, first.Value().value) == 2);
+        NOVA_CHECK(context, owner.Release(ResourceKind::Buffer, first.Value().value, 9) ==
+                                   ReleaseDisposition::Retained);
+        NOVA_CHECK(context, owner.Release(ResourceKind::Buffer, first.Value().value, 9) ==
+                                   ReleaseDisposition::DeferredToOwnerThread);
+        NOVA_CHECK(context, owner.PendingCrossThreadReleases() == 1 && owner.TransferredCount() == 1);
+        NOVA_CHECK(context, device->GetBufferDesc(first.Value()).IsOk());
+        NOVA_CHECK(context, owner.FlushOwnerThread(9) == 0);
+        NOVA_CHECK(context, owner.PendingCrossThreadReleases() == 1);
+        NOVA_CHECK(context, owner.FlushOwnerThread(7) == 1);
+        NOVA_CHECK(context, owner.PendingCrossThreadReleases() == 0 && owner.ReturnedCount() == 1);
+        NOVA_CHECK(context, device->GetBufferDesc(first.Value()).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, owner.Release(ResourceKind::Buffer, first.Value().value, 7) ==
+                                   ReleaseDisposition::Invalid);
+
+        NOVA_CHECK(context, owner.Track(ResourceKind::Buffer, second.Value().value).IsOk());
+        NOVA_CHECK(context, owner.Release(ResourceKind::Buffer, second.Value().value, 7) ==
+                                   ReleaseDisposition::ReturnedToDevice);
+        NOVA_CHECK(context, device->GetBufferDesc(second.Value()).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, owner.ReturnedCount() == 2 && owner.CpuRefCount(ResourceKind::Buffer,
+                                                                             second.Value().value) == 0);
+        NOVA_CHECK(context, owner.Track(ResourceKind::Buffer, 0).IsErr());
+        NOVA_CHECK(context, owner.Retain(ResourceKind::Buffer, 12345).IsErr());
+        DeviceReleaseOwner invalidOwner;
+        NOVA_CHECK(context, invalidOwner.Initialize(*device, 0, allocator.Context()).IsErr());
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void SurfaceLifecycleAndLoss(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        NullSurface surface(Extent2D{800, 600}, Format::BGRA8Unorm);
+        SwapchainDesc swapDesc;
+        swapDesc.surface = &surface;
+        swapDesc.imageCount = 2;
+        swapDesc.format = Format::BGRA8Unorm;
+        swapDesc.width = 800;
+        swapDesc.height = 600;
+        const Result<SwapchainHandle> swapchain = device->CreateSwapchain(swapDesc);
+        NOVA_CHECK(context, swapchain.IsOk());
+        if (swapchain.IsErr()) {
+            return;
+        }
+        const SwapchainHandle swap = swapchain.Value();
+        const Result<SwapchainImage> image0 = device->AcquireNextImage(swap);
+        NOVA_CHECK(context, image0.IsOk() && image0.Value().valid && image0.Value().imageIndex == 0 &&
+                                   image0.Value().epoch == device->GetEpoch());
+        NOVA_CHECK(context, device->AcquireNextImage(swap).Code() == ErrorCode::InvalidState);
+        CommandEncoder encoder;
+        CommandEncoderDescriptor encoderDesc;
+        encoderDesc.arenaCapacityBytes = 1024;
+        NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), encoderDesc).IsOk());
+        Result<CommandBuffer> command = encoder.Finish();
+        NOVA_CHECK(context, command.IsOk());
+        const Result<SubmissionToken> token1 = device->Submit(command.Value());
+        NOVA_CHECK(context, token1.IsOk());
+        NOVA_CHECK(context, device->Present(swap, image0.Value(), token1.Value()).IsOk());
+        NOVA_CHECK(context, device->Present(swap, image0.Value(), token1.Value()).Code() ==
+                                   ErrorCode::InvalidState);
+        const Result<SwapchainImage> image1 = device->AcquireNextImage(swap);
+        NOVA_CHECK(context, image1.IsOk() && image1.Value().imageIndex == 1);
+        NOVA_CHECK(context, device->Present(swap, image1.Value(), SubmissionToken{999, device->GetEpoch()}).Code() ==
+                                   ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, device->Present(swap, image1.Value(), token1.Value()).IsOk());
+        NOVA_CHECK(context, device->Stats().swapchainPresents == 2);
+
+        // SurfaceLost propagates without corrupting live resource handles.
+        BufferDesc bufferDesc;
+        bufferDesc.usage = BufferUsage::Vertex | BufferUsage::CopyDst;
+        bufferDesc.size = 32;
+        const Result<BufferHandle> liveBuffer = device->CreateBuffer(bufferDesc);
+        NOVA_CHECK(context, liveBuffer.IsOk());
+        surface.SetLost();
+        NOVA_CHECK(context, device->AcquireNextImage(swap).Code() == ErrorCode::SurfaceLost);
+        NOVA_CHECK(context, device->Present(swap, image0.Value(), token1.Value()).Code() ==
+                                   ErrorCode::SurfaceLost);
+        NOVA_CHECK(context, device->CreateSwapchain(swapDesc).Code() == ErrorCode::SurfaceLost);
+        if (liveBuffer.IsOk()) {
+            NOVA_CHECK(context, device->GetBufferDesc(liveBuffer.Value()).IsOk());
+            NOVA_CHECK(context, device->DestroyBuffer(liveBuffer.Value()).IsOk());
+        }
+        surface.Recover();
+        const Result<SwapchainImage> recovered = device->AcquireNextImage(swap);
+        NOVA_CHECK(context, recovered.IsOk());
+        if (recovered.IsOk()) {
+            CommandEncoder encoder2;
+            NOVA_CHECK(context, encoder2.Initialize(*device, allocator.Context(), encoderDesc).IsOk());
+            Result<CommandBuffer> empty2 = encoder2.Finish();
+            const Result<SubmissionToken> token2 = device->Submit(empty2.Value());
+            NOVA_CHECK(context, token2.IsOk());
+            NOVA_CHECK(context, device->Present(swap, recovered.Value(), token2.Value()).IsOk());
+        }
+        // Reconfigure creates new extent attachments and retires old ones.
+        const SwapchainImage oldImage = image0.Value();
+        const Result<NormalizedTextureDesc> oldDesc = device->GetTextureDesc(oldImage.texture);
+        NOVA_CHECK(context, oldDesc.IsOk());
+        surface.SetExtent(1024, 768);
+        NOVA_CHECK(context, device->AcquireNextImage(swap).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, device->ReconfigureSwapchain(swap, 1024, 768).IsOk());
+        NOVA_CHECK(context, device->GetTextureDesc(oldImage.texture).Code() == ErrorCode::InvalidHandle);
+        const Result<SwapchainImage> resizedImage = device->AcquireNextImage(swap);
+        NOVA_CHECK(context, resizedImage.IsOk());
+        if (resizedImage.IsOk()) {
+            const Result<NormalizedTextureDesc> resizedDesc = device->GetTextureDesc(resizedImage.Value().texture);
+            NOVA_CHECK(context, resizedDesc.IsOk() && resizedDesc.Value().extent.width == 1024 &&
+                                       resizedDesc.Value().extent.height == 768);
+            CommandEncoder encoder3;
+            NOVA_CHECK(context, encoder3.Initialize(*device, allocator.Context(), encoderDesc).IsOk());
+            Result<CommandBuffer> empty3 = encoder3.Finish();
+            const Result<SubmissionToken> token3 = device->Submit(empty3.Value());
+            NOVA_CHECK(context, token3.IsOk());
+            NOVA_CHECK(context, device->Present(swap, resizedImage.Value(), token3.Value()).IsOk());
+        }
+        NOVA_CHECK(context, device->DestroySwapchain(swap).IsOk());
+        NOVA_CHECK(context, device->AcquireNextImage(swap).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, device->DestroySwapchain(swap).IsErr());
+
+        // DeviceLost propagates and old device handles are rejected cross-device.
+        const Result<BufferHandle> lostHandle = device->CreateBuffer(bufferDesc);
+        NOVA_CHECK(context, lostHandle.IsOk());
+        CommandEncoder lostEncoder;
+        NOVA_CHECK(context, lostEncoder.Initialize(*device, allocator.Context(), encoderDesc).IsOk());
+        Result<CommandBuffer> lostCommand = lostEncoder.Finish();
+        NOVA_CHECK(context, lostCommand.IsOk());
+        const u32 oldEpoch = device->GetEpoch();
+        device->SimulateDeviceLost(ErrorCode::DeviceLost);
+        NOVA_CHECK(context, device->IsLost() && device->LostReason() == ErrorCode::DeviceLost);
+        NOVA_CHECK(context, device->CreateBuffer(bufferDesc).Code() == ErrorCode::DeviceLost);
+        NOVA_CHECK(context, device->Submit(lostCommand.Value()).Code() == ErrorCode::DeviceLost);
+        if (lostHandle.IsOk()) {
+            NOVA_CHECK(context, device->DestroyBuffer(lostHandle.Value()).Code() == ErrorCode::DeviceLost);
+            NOVA_CHECK(context, device->GetBufferDesc(lostHandle.Value()).IsOk());
+        }
+        NOVA_CHECK(context, device->GetEpoch() == oldEpoch);
+        auto createdNew = MakeDevice(allocator.Context());
+        if (createdNew.IsOk() && lostHandle.IsOk()) {
+            NOVA_CHECK(context, createdNew.Value()->GetEpoch() != oldEpoch);
+            NOVA_CHECK(context, createdNew.Value()->GetBufferDesc(lostHandle.Value()).Code() ==
+                                       ErrorCode::CrossContext);
+            createdNew.Value().Reset();
+        }
+        device->CompleteAllSubmissions();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+} // namespace
+
+void RunDeviceTests(TestContext& context) {
+    RunCase(context, "DEV-01 public RHI surface and type helpers", Dev01PublicSurface);
+    RunCase(context, "DEV-02 adapter capability negotiation and mismatch diff", Dev02RequirementAdapter);
+    RunCase(context, "DEV-03 format metadata and capability table", Dev03FormatCapabilities);
+    RunCase(context, "DEV-04 device creation, empty frame and partial failure reclaim", Dev04CreateDeviceAndEmptyFrame);
+    RunCase(context, "DEV-05 generational handles, stale/cross-device rejection and rebuild",
+            Dev05GenerationalHandlesAndRebuild);
+    RunCase(context, "DEV-06 release owner binding and wrong-thread handoff", Dev06ReleaseOwner);
+    RunCase(context, "SURFACE-01 swapchain lifecycle, resize, SurfaceLost and DeviceLost",
+            SurfaceLifecycleAndLoss);
+}
+
+} // namespace nova::rhi::test

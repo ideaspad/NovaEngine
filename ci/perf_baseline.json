@@ -1,0 +1,199 @@
+{
+  "schema_version": 1,
+  "description": "NovaEngine ADR-0020 / ADR-0021 Web-First core automated performance & budget regression baselines (Emscripten WASM core suites; retired MinGW native metrics archived under ADR-0021; removed external performance suites archived).",
+  "scope_honesty": {
+    "desktop_verified": true,
+    "physical_wechat_verified": false,
+    "physical_mobile_verified": false,
+    "android_native_dev_shell_verified": true,
+    "note": "Desktop baselines must never be extrapolated to physical mobile browsers. WeChat MiniGame was retired under ADR-0020 (physical_wechat_verified kept false for fail-closed compatibility); Native Windows / MinGW runtime gates were retired under ADR-0021; Android Native dev-shell verification on Redmi K20 Pro (4be26c9c) does not substitute for mobile browser WebGL2 or release approval."
+  },
+  "suites": {
+    "wasm_budget_2d": {
+      "description": "Web 2D release WASM Brotli (quality=11, lgwin=22) <= 1,200,000 B hard budget & zero compiler/animation symbols (ADR-0020 W5 verified).",
+      "source_evidence": "tests/wasm_budget_2d/evidence.md (ADR-0020 W5 #665 independent verification, default -Oz)",
+      "metrics": {
+        "tier_a_wasm_brotli_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 325320,
+          "hard_max": 1200000,
+          "max_regression_pct": 10.0,
+          "required": true
+        },
+        "tier_a_first_load_brotli_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 350790,
+          "hard_max": 1200000,
+          "max_regression_pct": 10.0,
+          "required": true
+        },
+        "tier_b_wasm_brotli_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 831666,
+          "hard_max": 1200000,
+          "max_regression_pct": 10.0,
+          "required": true
+        },
+        "tier_b_first_load_brotli_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 902955,
+          "hard_max": 1200000,
+          "max_regression_pct": 10.0,
+          "required": true
+        },
+        "tier_a_forbidden_compiler_symbols": {
+          "unit": "count",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "required": true
+        },
+        "tier_b_forbidden_compiler_symbols": {
+          "unit": "count",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "required": true
+        }
+      }
+    },
+    "check02_asset_evict": {
+      "description": "M5 CHECK-02 4,096-item intrusive LRU O(N) eviction scan cap & zero-overshoot staging budget guard (WASM active under ADR-0021; retired MinGW native metrics archived).",
+      "source_evidence": "tests/check02_asset_evict/evidence.md (P0-04 independent verification #521 & p0-fix-asset-p04/check02/summary.json)",
+      "metrics": {
+        "wasm_scan_passes": {
+          "unit": "passes",
+          "direction": "lower_is_better",
+          "baseline": 1,
+          "hard_min": 1,
+          "hard_max": 1,
+          "required": true
+        },
+        "wasm_slot_scans": {
+          "unit": "scans",
+          "direction": "lower_is_better",
+          "baseline": 4096,
+          "hard_max": 4096,
+          "required": true
+        },
+        "wasm_natural_transient_delta_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "wasm_sync_transient_delta_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "wasm_race_overshoot_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "wasm_wasted_allocs": {
+          "unit": "count",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "wasm_leaks": {
+          "unit": "count",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "wasm_evict4096_p50_us": {
+          "unit": "us",
+          "direction": "lower_is_better",
+          "baseline": 1163.6,
+          "hard_max": 10000.0,
+          "max_regression_pct": 50.0,
+          "required": true
+        }
+      },
+      "archived_adr0021_native_metrics": {
+        "native_scan_passes": {
+          "unit": "passes",
+          "direction": "lower_is_better",
+          "baseline": 1,
+          "hard_min": 1,
+          "hard_max": 1,
+          "required": true
+        },
+        "native_slot_scans": {
+          "unit": "scans",
+          "direction": "lower_is_better",
+          "baseline": 4096,
+          "hard_max": 4096,
+          "required": true
+        },
+        "native_natural_transient_delta_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "native_sync_transient_delta_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "native_race_overshoot_bytes": {
+          "unit": "B",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "native_wasted_allocs": {
+          "unit": "count",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "native_leaks": {
+          "unit": "count",
+          "direction": "lower_is_better",
+          "baseline": 0,
+          "hard_max": 0,
+          "zero_overshoot": true,
+          "required": true
+        },
+        "native_evict4096_p50_us": {
+          "unit": "us",
+          "direction": "lower_is_better",
+          "baseline": 1929.8,
+          "hard_max": 10000.0,
+          "max_regression_pct": 50.0,
+          "required": true
+        }
+      }
+    }
+  }
+}

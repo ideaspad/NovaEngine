@@ -1,0 +1,1077 @@
+#include "dascript_reload.hpp"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <time.h>
+
+namespace {
+
+using namespace nova;
+using namespace nova::reload;
+
+constexpr uint32_t kTotalCycles = 50u;
+constexpr ProgramId kPlayer = 11u;
+constexpr ProgramId kPeer = 22u;
+constexpr TypeGUID kPlayerGuid = 1011ULL;
+constexpr TypeGUID kPeerGuid = 1022ULL;
+constexpr EventId kEventPlayer = 101u;
+constexpr EventId kEventPeer = 202u;
+
+// Stable 64-bit field IDs with intentional low-32-bit collisions on 7.
+constexpr uint64_t kFieldScore = 7ULL;
+constexpr uint64_t kFieldShield = 13ULL;
+constexpr uint64_t kFieldTurbo = 29ULL;
+constexpr uint64_t kFieldBonus = (1ULL << 32) | 7ULL; // 4294967303
+constexpr uint64_t kFieldCombo = (2ULL << 32) | 7ULL; // 8589934599
+
+uint64_t g_checks = 0;
+
+#define CHECK(...)                                                                                       \
+    do {                                                                                                 \
+        ++g_checks;                                                                                      \
+        if (!(__VA_ARGS__)) {                                                                            \
+            fprintf(stderr, "FAIL line=%d expr=%s phase=%s program=%u field=%llu detail=%s\n", __LINE__, \
+                    #__VA_ARGS__, PhaseName(diag.phase), static_cast<unsigned>(diag.program),            \
+                    static_cast<unsigned long long>(diag.fieldId), diag.detail);                         \
+            return false;                                                                                \
+        }                                                                                                \
+    } while (false)
+
+uint64_t NowNanoseconds() noexcept {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(ts.tv_sec) * UINT64_C(1000000000) + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+uint64_t QueryWasmLinearBytes() noexcept {
+#if defined(__wasm__)
+    return static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * UINT64_C(65536);
+#else
+    return 0;
+#endif
+}
+
+// Pure RFC 6234 SHA-256 incremental hasher (zero STL, zero heap allocation).
+class Sha256 {
+public:
+    Sha256() noexcept { Reset(); }
+
+    void Reset() noexcept {
+        m_state[0] = 0x6a09e667u;
+        m_state[1] = 0xbb67ae85u;
+        m_state[2] = 0x3c6ef372u;
+        m_state[3] = 0xa54ff53au;
+        m_state[4] = 0x510e527fu;
+        m_state[5] = 0x9b05688cu;
+        m_state[6] = 0x1f83d9abu;
+        m_state[7] = 0x5be0cd19u;
+        m_totalBytes = 0;
+        m_bufferSize = 0;
+    }
+
+    void Update(const uint8_t* data, size_t size) noexcept {
+        if (data == nullptr || size == 0) {
+            return;
+        }
+        m_totalBytes += static_cast<uint64_t>(size);
+        size_t offset = 0;
+        if (m_bufferSize > 0) {
+            const size_t space = 64 - m_bufferSize;
+            const size_t take = size < space ? size : space;
+            memcpy(m_buffer + m_bufferSize, data, take);
+            m_bufferSize += take;
+            offset += take;
+            if (m_bufferSize == 64) {
+                Compress(m_buffer);
+                m_bufferSize = 0;
+            }
+        }
+        while (offset + 64 <= size) {
+            Compress(data + offset);
+            offset += 64;
+        }
+        const size_t remain = size - offset;
+        if (remain > 0) {
+            memcpy(m_buffer, data + offset, remain);
+            m_bufferSize = remain;
+        }
+    }
+
+    void UpdateU64(uint64_t value) noexcept {
+        uint8_t le[8]{};
+        for (size_t i = 0; i < 8; ++i) {
+            le[i] = static_cast<uint8_t>((value >> (i * 8u)) & 0xFFu);
+        }
+        Update(le, sizeof(le));
+    }
+
+    void UpdateI64(int64_t value) noexcept { UpdateU64(static_cast<uint64_t>(value)); }
+
+    void FinalizeHex(char out[65]) noexcept {
+        const uint64_t bitLen = m_totalBytes * UINT64_C(8);
+        m_buffer[m_bufferSize++] = 0x80u;
+        if (m_bufferSize > 56) {
+            memset(m_buffer + m_bufferSize, 0, 64 - m_bufferSize);
+            Compress(m_buffer);
+            m_bufferSize = 0;
+        }
+        memset(m_buffer + m_bufferSize, 0, 56 - m_bufferSize);
+        for (int i = 0; i < 8; ++i) {
+            m_buffer[56 + i] = static_cast<uint8_t>((bitLen >> ((7 - i) * 8)) & 0xFFu);
+        }
+        Compress(m_buffer);
+        static constexpr char kHex[] = "0123456789abcdef";
+        for (size_t i = 0; i < 8; ++i) {
+            const uint8_t b0 = static_cast<uint8_t>((m_state[i] >> 24) & 0xFFu);
+            const uint8_t b1 = static_cast<uint8_t>((m_state[i] >> 16) & 0xFFu);
+            const uint8_t b2 = static_cast<uint8_t>((m_state[i] >> 8) & 0xFFu);
+            const uint8_t b3 = static_cast<uint8_t>(m_state[i] & 0xFFu);
+            out[i * 8 + 0] = kHex[(b0 >> 4) & 0x0Fu];
+            out[i * 8 + 1] = kHex[b0 & 0x0Fu];
+            out[i * 8 + 2] = kHex[(b1 >> 4) & 0x0Fu];
+            out[i * 8 + 3] = kHex[b1 & 0x0Fu];
+            out[i * 8 + 4] = kHex[(b2 >> 4) & 0x0Fu];
+            out[i * 8 + 5] = kHex[b2 & 0x0Fu];
+            out[i * 8 + 6] = kHex[(b3 >> 4) & 0x0Fu];
+            out[i * 8 + 7] = kHex[b3 & 0x0Fu];
+        }
+        out[64] = '\0';
+    }
+
+private:
+    static constexpr uint32_t RotR(uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32u - n)); }
+
+    void Compress(const uint8_t block[64]) noexcept {
+        static constexpr uint32_t kRound[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        uint32_t w[64]{};
+        for (size_t i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4 + 0]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) | static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (size_t i = 16; i < 64; ++i) {
+            const uint32_t s0 = RotR(w[i - 15], 7) ^ RotR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = RotR(w[i - 2], 17) ^ RotR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = m_state[0];
+        uint32_t b = m_state[1];
+        uint32_t c = m_state[2];
+        uint32_t d = m_state[3];
+        uint32_t e = m_state[4];
+        uint32_t f = m_state[5];
+        uint32_t g = m_state[6];
+        uint32_t h = m_state[7];
+        for (size_t i = 0; i < 64; ++i) {
+            const uint32_t s1 = RotR(e, 6) ^ RotR(e, 11) ^ RotR(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = h + s1 + ch + kRound[i] + w[i];
+            const uint32_t s0 = RotR(a, 2) ^ RotR(a, 13) ^ RotR(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = s0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+        m_state[0] += a;
+        m_state[1] += b;
+        m_state[2] += c;
+        m_state[3] += d;
+        m_state[4] += e;
+        m_state[5] += f;
+        m_state[6] += g;
+        m_state[7] += h;
+    }
+
+    uint32_t m_state[8]{};
+    uint64_t m_totalBytes = 0;
+    uint8_t m_buffer[64]{};
+    size_t m_bufferSize = 0;
+};
+
+// Foundation allocator wrapper recording per-cycle watermark W_c and MemoryAccounting parity.
+class TrackingAllocator final : public IAllocator {
+public:
+    TrackingAllocator() noexcept : m_domain(m_accounting.CreateDomain("stress_hot_reload")) {}
+    ~TrackingAllocator() override = default;
+
+    TrackingAllocator(const TrackingAllocator&) = delete;
+    TrackingAllocator& operator=(const TrackingAllocator&) = delete;
+
+    [[nodiscard]] AllocatorContext Context() noexcept { return MakeAllocatorContext(*this); }
+    [[nodiscard]] uint64_t InstanceId() const noexcept override { return m_heap.InstanceId(); }
+
+    [[nodiscard]] void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        void* ptr = m_heap.Allocate(sizeBytes, alignment);
+        if (ptr == nullptr) {
+            (void)m_accounting.OnAllocateFailed(m_domain, static_cast<uint64_t>(sizeBytes), alignment);
+            return nullptr;
+        }
+        (void)m_accounting.OnAllocate(m_domain, static_cast<uint64_t>(sizeBytes), static_cast<uint64_t>(sizeBytes));
+        const uint64_t active = m_heap.ActiveBytes();
+        if (active > m_globalPeakBytes) {
+            m_globalPeakBytes = active;
+        }
+        if (active > m_cyclePeakBytes) {
+            m_cyclePeakBytes = active;
+        }
+        return ptr;
+    }
+
+    [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        const bool ok = m_heap.Deallocate(ptr, sizeBytes, alignment);
+        if (ok) {
+            (void)m_accounting.OnFree(m_domain, static_cast<uint64_t>(sizeBytes), static_cast<uint64_t>(sizeBytes));
+        }
+        return ok;
+    }
+
+    void ResetCyclePeak() noexcept { m_cyclePeakBytes = m_heap.ActiveBytes(); }
+
+    [[nodiscard]] uint64_t ActiveCount() const noexcept { return m_heap.ActiveCount(); }
+    [[nodiscard]] uint64_t ActiveBytes() const noexcept { return m_heap.ActiveBytes(); }
+    [[nodiscard]] uint64_t CyclePeakActiveBytes() const noexcept { return m_cyclePeakBytes; }
+    [[nodiscard]] uint64_t GlobalPeakActiveBytes() const noexcept { return m_globalPeakBytes; }
+    [[nodiscard]] uint64_t InvalidDeallocationCount() const noexcept { return m_heap.InvalidDeallocationCount(); }
+    [[nodiscard]] uint64_t CrossContextDeallocationCount() const noexcept {
+        return m_heap.CrossContextDeallocationCount();
+    }
+    [[nodiscard]] MemoryDomainStats DomainStats() const noexcept { return m_accounting.Stats(m_domain); }
+    [[nodiscard]] MemoryGlobalStats GlobalStats() const noexcept { return m_accounting.Global(); }
+
+private:
+    HeapAllocator m_heap;
+    MemoryAccounting m_accounting;
+    MemoryDomainId m_domain = kInvalidMemoryDomain;
+    uint64_t m_cyclePeakBytes = 0;
+    uint64_t m_globalPeakBytes = 0;
+};
+
+// Exact lifetime ledger for real DaScriptReloadProgram / daScript Context instances.
+struct ContextLedger {
+    uint64_t created = 0;
+    uint64_t destroyed = 0;
+    uint64_t live = 0;
+    uint64_t peakLive = 0;
+    uint64_t cyclePeakLive = 0;
+    uint64_t prepareAttempts = 0;
+    uint64_t prepareFailures = 0;
+
+    void ResetCyclePeak() noexcept { cyclePeakLive = live; }
+};
+
+class TrackedReloadProgram final : public IReloadProgram {
+public:
+    TrackedReloadProgram(AllocatorContext allocator, Unique<IReloadProgram> inner, ContextLedger* ledger) noexcept
+        : m_allocator(allocator), m_inner(static_cast<Unique<IReloadProgram>&&>(inner)), m_ledger(ledger) {
+        if (m_ledger != nullptr) {
+            ++m_ledger->created;
+            ++m_ledger->live;
+            if (m_ledger->live > m_ledger->peakLive) {
+                m_ledger->peakLive = m_ledger->live;
+            }
+            if (m_ledger->live > m_ledger->cyclePeakLive) {
+                m_ledger->cyclePeakLive = m_ledger->live;
+            }
+        }
+    }
+
+    ~TrackedReloadProgram() override {
+        m_inner.Reset();
+        if (m_ledger != nullptr) {
+            ++m_ledger->destroyed;
+            if (m_ledger->live > 0) {
+                --m_ledger->live;
+            }
+        }
+    }
+
+    static void DestroyAndFree(IReloadProgram* ptr, void*) noexcept {
+        auto* owned = static_cast<TrackedReloadProgram*>(ptr);
+        const AllocatorContext alloc = owned->m_allocator;
+        owned->~TrackedReloadProgram();
+        alloc.DeallocateRaw(owned, sizeof(TrackedReloadProgram), alignof(TrackedReloadProgram));
+    }
+
+    ProgramId Id() const noexcept override { return m_inner->Id(); }
+    const StateSchema& Schema() const noexcept override { return m_inner->Schema(); }
+    bool SupportsMethod(const MethodSignature& signature) const noexcept override {
+        return m_inner->SupportsMethod(signature);
+    }
+    Result<void> Bind(ReloadDiagnostic& diagnostic) noexcept override { return m_inner->Bind(diagnostic); }
+    Result<int32_t> Invoke(StateInstance& state, const MethodSignature& signature, int32_t argument,
+                           ReloadDiagnostic& diagnostic) noexcept override {
+        return m_inner->Invoke(state, signature, argument, diagnostic);
+    }
+
+private:
+    AllocatorContext m_allocator;
+    Unique<IReloadProgram> m_inner;
+    ContextLedger* m_ledger = nullptr;
+};
+
+class TrackedDaScriptFactory final {
+public:
+    TrackedDaScriptFactory(AllocatorContext allocator, ReloadSession& session, Span<const DaScriptSource> sources,
+                           ContextLedger& ledger) noexcept
+        : m_allocator(allocator), m_session(session), m_inner(allocator, session, sources), m_ledger(ledger) {}
+
+    [[nodiscard]] Result<void> Register(ProgramId program, ReloadDiagnostic& diagnostic) noexcept {
+        auto initial = Prepare(this, program, 1u, diagnostic);
+        if (!initial) {
+            return initial.GetError();
+        }
+        return m_session.RegisterProgram(static_cast<Unique<IReloadProgram>&&>(initial.Value()), &diagnostic);
+    }
+
+    [[nodiscard]] ProgramFactory Factory() noexcept { return {this, Prepare}; }
+
+private:
+    static Result<Unique<IReloadProgram>> Prepare(void* context, ProgramId program, uint64_t version,
+                                                  ReloadDiagnostic& diagnostic) noexcept {
+        auto* self = static_cast<TrackedDaScriptFactory*>(context);
+        ++self->m_ledger.prepareAttempts;
+        ProgramFactory innerFactory = self->m_inner.Factory();
+        auto prepared = innerFactory.prepare(innerFactory.context, program, version, diagnostic);
+        if (!prepared) {
+            ++self->m_ledger.prepareFailures;
+            return prepared.GetError();
+        }
+        auto tracked = MakeUnique<TrackedReloadProgram>(
+            self->m_allocator, self->m_allocator, static_cast<Unique<IReloadProgram>&&>(prepared.Value()),
+            &self->m_ledger);
+        if (!tracked) {
+            SetDiagnostic(diagnostic, ErrorCode::OutOfMemory, ReloadPhase::Prepare, "tracked wrapper allocation",
+                          program);
+            return diagnostic.error;
+        }
+        auto* raw = tracked.Release();
+        return Unique<IReloadProgram>(raw, &TrackedReloadProgram::DestroyAndFree, nullptr);
+    }
+
+    AllocatorContext m_allocator;
+    ReloadSession& m_session;
+    DaScriptReloadFactory m_inner;
+    ContextLedger& m_ledger;
+};
+
+struct ScriptFixture {
+    char templateSource[4096]{};
+    size_t length = 0;
+    char stampedSource[4096]{};
+    char path[128]{};
+
+    bool Load(const char* name) noexcept {
+        char relative[128]{};
+        snprintf(relative, sizeof(relative), "scripts/%s.das", name);
+        snprintf(path, sizeof(path), "res://%s.das", name);
+        FILE* file = fopen(relative, "rb");
+        if (file == nullptr) {
+            return false;
+        }
+        const size_t bytes = fread(templateSource, 1, sizeof(templateSource) - 1, file);
+        const bool ok = bytes > 0 && bytes < sizeof(templateSource) - 1 && feof(file) && !ferror(file) &&
+                        memchr(templateSource, 0, bytes) == nullptr;
+        fclose(file);
+        if (!ok) {
+            return false;
+        }
+        templateSource[bytes] = '\0';
+        length = bytes;
+        if (strncmp(templateSource, "// cycle=000", 12) != 0) {
+            return false;
+        }
+        StampCycle(0);
+        return true;
+    }
+
+    // Replaces fixed-width cycle stamp in-place so every cycle compiles unique
+    // daScript text with identical byte length across all 50 cycles.
+    void StampCycle(uint32_t cycle) noexcept {
+        memcpy(stampedSource, templateSource, length + 1);
+        char stamp[16]{};
+        snprintf(stamp, sizeof(stamp), "// cycle=%03u", static_cast<unsigned>(cycle));
+        memcpy(stampedSource, stamp, 12);
+    }
+
+    [[nodiscard]] DaScriptSource For(ProgramId program, TypeGUID typeGuid) const noexcept {
+        return {program, typeGuid, StringView(path), StringView(stampedSource, length)};
+    }
+};
+
+bool HasInt(const ReloadSession& session, InstanceHandle handle, uint64_t fieldId, int64_t expected) noexcept {
+    const StateInstance* state = session.InstanceState(handle);
+    const Variant* field = state != nullptr ? state->Find(fieldId) : nullptr;
+    int64_t value = 0;
+    return field != nullptr && field->TryGetInt64(value) && value == expected;
+}
+
+bool HasBool(const ReloadSession& session, InstanceHandle handle, uint64_t fieldId, bool expected) noexcept {
+    const StateInstance* state = session.InstanceState(handle);
+    const Variant* field = state != nullptr ? state->Find(fieldId) : nullptr;
+    bool value = false;
+    return field != nullptr && field->TryGetBool(value) && value == expected;
+}
+
+bool HasField(const ReloadSession& session, InstanceHandle handle, uint64_t fieldId) noexcept {
+    const StateInstance* state = session.InstanceState(handle);
+    return state != nullptr && state->Find(fieldId) != nullptr;
+}
+
+bool DroppedIdsContain(const MigrationStats& stats, uint64_t id) noexcept {
+    for (uint32_t i = 0; i < stats.droppedIdCount; ++i) {
+        if (stats.droppedIds[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SchemasMatch(const StateSchema& a, const StateSchema& b) noexcept {
+    if (a.typeGuid != b.typeGuid || a.FieldCount() != b.FieldCount()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.FieldCount(); ++i) {
+        const StateField& fa = a.fields.Data()[i];
+        const StateField* fb = b.Find(fa.stableFieldId);
+        if (fb == nullptr || fa.variantType != fb->variantType) {
+            return false;
+        }
+        if (fa.variantType == VariantType::Int64) {
+            int64_t va = 0;
+            int64_t vb = 0;
+            if (!fa.defaultValue.TryGetInt64(va) || !fb->defaultValue.TryGetInt64(vb) || va != vb) {
+                return false;
+            }
+        } else if (fa.variantType == VariantType::Bool) {
+            bool va = false;
+            bool vb = false;
+            if (!fa.defaultValue.TryGetBool(va) || !fb->defaultValue.TryGetBool(vb) || va != vb) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RegisterReflectionSchema(ClassDB& db, TypeGUID guid, const char* typeName, uint32_t version,
+                              AllocatorContext allocator) noexcept {
+    auto nameRes = db.InternName(StringView(typeName));
+    if (!nameRes) {
+        return false;
+    }
+    TypeInfo info;
+    info.typeGuid = guid;
+    info.schemaVersion = version;
+    info.name = nameRes.Value();
+    info.properties = Array<PropertyInfo>(allocator);
+    info.methods = Array<MethodInfo>(allocator);
+    info.signals = Array<SignalInfo>(allocator);
+
+    auto addProp = [&](uint64_t id, const char* propName, Variant def) noexcept -> bool {
+        auto pname = db.InternName(StringView(propName));
+        if (!pname) {
+            return false;
+        }
+        PropertyInfo prop;
+        prop.stableFieldId = id;
+        prop.name = pname.Value();
+        prop.variantType = def.Type();
+        prop.flags = PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Save;
+        prop.defaultValue = def;
+        return info.properties.Reserve(info.properties.Size() + 1) && info.properties.TryPushBack(prop);
+    };
+
+    if (version == 1u) {
+        if (!addProp(kFieldScore, "score", Variant::FromInt64(0)) ||
+            !addProp(kFieldShield, "shield", Variant::FromBool(true))) {
+            return false;
+        }
+    } else if (version == 2u) {
+        if (!addProp(kFieldBonus, "bonus", Variant::FromInt64(5)) ||
+            !addProp(kFieldScore, "score", Variant::FromInt64(0)) ||
+            !addProp(kFieldShield, "shield", Variant::FromBool(true))) {
+            return false;
+        }
+    } else if (version == 3u) {
+        if (!addProp(kFieldCombo, "combo", Variant::FromInt64(3)) ||
+            !addProp(kFieldTurbo, "turbo", Variant::FromBool(false)) ||
+            !addProp(kFieldScore, "score", Variant::FromInt64(0))) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return db.RegisterType(info).IsOk();
+}
+
+void HashInstanceState(Sha256& hasher, const ReloadSession& session, InstanceHandle handle) noexcept {
+    const StateInstance* state = session.InstanceState(handle);
+    if (state == nullptr) {
+        hasher.UpdateU64(0);
+        return;
+    }
+    hasher.UpdateU64(state->TypeGuid());
+    hasher.UpdateU64(static_cast<uint64_t>(state->FieldCount()));
+    const Span<const StateEntry> entries = state->Entries();
+    for (size_t i = 0; i < entries.Size(); ++i) {
+        hasher.UpdateU64(entries[i].stableFieldId);
+        hasher.UpdateU64(static_cast<uint64_t>(entries[i].value.Type()));
+        int64_t iv = 0;
+        bool bv = false;
+        if (entries[i].value.TryGetInt64(iv)) {
+            hasher.UpdateI64(iv);
+        } else if (entries[i].value.TryGetBool(bv)) {
+            hasher.UpdateU64(bv ? 1u : 0u);
+        }
+    }
+}
+
+struct TortureReport {
+    uint64_t w1Bytes = 0;
+    uint64_t w50Bytes = 0;
+    uint64_t wMaxBytes = 0;
+    uint64_t steadyBytes = 0;
+    uint64_t globalPeakBytes = 0;
+    uint64_t wasmLinearW1 = 0;
+    uint64_t wasmLinearW50 = 0;
+    uint64_t wasmLinearMax = 0;
+    uint64_t contextsCreated = 0;
+    uint64_t contextsDestroyed = 0;
+    uint64_t contextsLeaked = 0;
+    uint64_t elapsedNs = 0;
+};
+
+bool RunTorture(TrackingAllocator& tracker, ContextLedger& ledger, TortureReport& report) noexcept {
+    ReloadDiagnostic diag;
+    AllocatorContext allocator = tracker.Context();
+
+    // Load all 7 real daScript .das fixtures from disk (embedded FS in wasm).
+    ScriptFixture fV1, fV2, fV3, fSyntax, fType, fSig, fPolicy;
+    CHECK(fV1.Load("v1") && fV2.Load("v2") && fV3.Load("v3") && fSyntax.Load("syntax_err") &&
+          fType.Load("type_err") && fSig.Load("wrong_sig") && fPolicy.Load("policy_err"));
+
+    // Phase 0: Verify reflection ClassDB schema generation & DependencyGraph negative pre-checks.
+    {
+        ClassDB db(allocator);
+        CHECK(RegisterReflectionSchema(db, kPlayerGuid, "PlayerV1", 1u, allocator));
+        CHECK(RegisterReflectionSchema(db, kPlayerGuid + 100u, "PlayerV2", 2u, allocator));
+        CHECK(RegisterReflectionSchema(db, kPlayerGuid + 200u, "PlayerV3", 3u, allocator));
+        auto s1 = BuildStateSchemaFromType(allocator, db, kPlayerGuid, &diag);
+        auto s2 = BuildStateSchemaFromType(allocator, db, kPlayerGuid + 100u, &diag);
+        auto s3 = BuildStateSchemaFromType(allocator, db, kPlayerGuid + 200u, &diag);
+        CHECK(s1 && s2 && s3);
+        CHECK(s1.Value().FieldCount() == 2 && s2.Value().FieldCount() == 3 && s3.Value().FieldCount() == 3);
+
+        // Compile each version once in an isolated check session to assert ClassDB <-> daScript schema parity.
+        ReloadSession checkSession(allocator);
+        const DaScriptSource probeSources[] = {
+            fV1.For(kPlayer, kPlayerGuid),
+            fV2.For(kPlayer + 100u, kPlayerGuid + 100u),
+            fV3.For(kPlayer + 200u, kPlayerGuid + 200u),
+        };
+        TrackedDaScriptFactory probeFactory(allocator, checkSession, {probeSources, 3}, ledger);
+        CHECK(probeFactory.Register(kPlayer, diag));
+        CHECK(probeFactory.Register(kPlayer + 100u, diag));
+        CHECK(probeFactory.Register(kPlayer + 200u, diag));
+        CHECK(SchemasMatch(*checkSession.ActiveSchema(kPlayer), s1.Value()));
+        CHECK(SchemasMatch(*checkSession.ActiveSchema(kPlayer + 100u), s2.Value()));
+        CHECK(SchemasMatch(*checkSession.ActiveSchema(kPlayer + 200u), s3.Value()));
+        CHECK(ledger.live == 3u);
+
+        // Negative DependencyGraph pre-check 1: missing dependency.
+        DependencyGraph badMissing(allocator);
+        const ModuleId missingDep = 999u;
+        CHECK(badMissing.AddModule(1u, kPlayer, "res://root.das", {&missingDep, 1}, {}, {}, &diag));
+        CHECK(badMissing.Validate(&diag).Code() == ErrorCode::MissingDependency && diag.phase == ReloadPhase::Graph);
+
+        // Negative DependencyGraph pre-check 2: cyclic dependency.
+        DependencyGraph badCycle(allocator);
+        const ModuleId m1 = 1u;
+        const ModuleId m2 = 2u;
+        CHECK(badCycle.AddModule(m1, kPlayer, "res://a.das", {&m2, 1}, {}, {}, &diag));
+        CHECK(badCycle.AddModule(m2, kPeer, "res://b.das", {&m1, 1}, {}, {}, &diag));
+        CHECK(badCycle.Validate(&diag).Code() == ErrorCode::CyclicDependency && diag.phase == ReloadPhase::Graph);
+    }
+    CHECK(ledger.live == 0u && ledger.created == 3u && ledger.destroyed == 3u);
+    CHECK(tracker.ActiveCount() == 0u && tracker.ActiveBytes() == 0u);
+    printf("PASS PRECHECK classdb_parity=3 graph_negatives=2\n");
+
+    // Reset ledger counters for the 50-cycle torture measurement.
+    ledger = ContextLedger{};
+
+    // Phase 1: 50 consecutive real daScript 0.6.6 hot-reload torture cycles.
+    const uint64_t tStartNs = NowNanoseconds();
+    {
+        ReloadSession session(allocator);
+        DependencyGraph graph(allocator);
+        const ModuleId rootMod = 1u;
+        CHECK(graph.AddModule(rootMod, kPlayer, "res://player.das", {}, {}, {}, &diag));
+        CHECK(graph.AddModule(2u, kPeer, "res://peer.das", {&rootMod, 1}, {}, {}, &diag));
+        CHECK(graph.Validate(&diag));
+
+        fV1.StampCycle(0);
+        const DaScriptSource initial[] = {fV1.For(kPlayer, kPlayerGuid), fV1.For(kPeer, kPeerGuid)};
+        TrackedDaScriptFactory initFactory(allocator, session, {initial, 2}, ledger);
+        CHECK(initFactory.Register(kPlayer, diag));
+        CHECK(initFactory.Register(kPeer, diag));
+        CHECK(ledger.live == 2u && session.ActiveProgramCount() == 2u);
+
+        auto rActorA = session.CreateInstance(kPlayer, &diag);
+        auto rActorB = session.CreateInstance(kPlayer, &diag);
+        auto rPeerA = session.CreateInstance(kPeer, &diag);
+        auto rPeerB = session.CreateInstance(kPeer, &diag);
+        CHECK(rActorA && rActorB && rPeerA && rPeerB);
+        const InstanceHandle actorA = rActorA.Value();
+        const InstanceHandle actorB = rActorB.Value();
+        const InstanceHandle peerA = rPeerA.Value();
+        const InstanceHandle peerB = rPeerB.Value();
+
+        // Seed distinct initial state across instances before cycle 1.
+        auto initClickA = session.Call(actorA, kDaScriptClick, 1, &diag);
+        auto initClickP = session.Call(peerA, kDaScriptClick, 2, &diag);
+        CHECK(initClickA && initClickA.Value() == 10 && HasInt(session, actorA, kFieldScore, 10) &&
+              HasBool(session, actorA, kFieldShield, true));
+        CHECK(initClickP && initClickP.Value() == 20 && HasInt(session, peerA, kFieldScore, 20) &&
+              HasBool(session, peerA, kFieldShield, false));
+        CHECK(HasInt(session, actorB, kFieldScore, 0) && HasBool(session, actorB, kFieldShield, true));
+        CHECK(HasInt(session, peerB, kFieldScore, 0) && HasBool(session, peerB, kFieldShield, true));
+
+        auto subPlayer = session.ConnectCallback(kEventPlayer, actorA, kDaScriptClick, &diag);
+        auto subPeer = session.ConnectCallback(kEventPeer, peerA, kDaScriptClick, &diag);
+        CHECK(subPlayer && subPeer);
+        uint64_t playerCbId = subPlayer.Value();
+        uint64_t peerCbId = subPeer.Value();
+        CHECK(session.ActiveCallbackCount() == 2u);
+
+        auto prepareBatch = [&](const ScriptFixture& playerFix, const ScriptFixture& peerFix) noexcept {
+            const DaScriptSource batch[] = {playerFix.For(kPlayer, kPlayerGuid), peerFix.For(kPeer, kPeerGuid)};
+            TrackedDaScriptFactory factory(allocator, session, {batch, 2}, ledger);
+            return session.PrepareFromClosure(graph, {&rootMod, 1}, factory.Factory(), &diag);
+        };
+
+        int64_t scoreA = 10;
+        int64_t scoreB = 0;
+        int64_t scorePA = 20;
+        int64_t scorePB = 0;
+        bool shieldA = true;
+        bool shieldB = true;
+        bool shieldPA = false;
+        bool shieldPB = true;
+        uint64_t expectedVer = 1u;
+        uint64_t expectedTick = 0u;
+
+        uint32_t commits = 0;
+        uint32_t syntaxRollbacks = 0;
+        uint32_t typeRollbacks = 0;
+        uint32_t sigRollbacks = 0;
+        uint32_t policyRollbacks = 0;
+        uint32_t cancelRollbacks = 0;
+        uint32_t panicRollbacks = 0;
+        uint32_t drainRejects = 0;
+        uint32_t tickRejects = 0;
+
+        uint64_t steadyBytesBaseline = 0;
+        uint64_t steadyAllocsBaseline = 0;
+        bool allWLeW1 = true;
+        bool allSteadyEq = true;
+
+        Sha256 traceHash;
+
+        for (uint32_t cycle = 1u; cycle <= kTotalCycles; ++cycle) {
+            tracker.ResetCyclePeak();
+            ledger.ResetCyclePeak();
+
+            fV1.StampCycle(cycle);
+            fV2.StampCycle(cycle);
+            fV3.StampCycle(cycle);
+            fSyntax.StampCycle(cycle);
+            fType.StampCycle(cycle);
+            fSig.StampCycle(cycle);
+            fPolicy.StampCycle(cycle);
+
+            // Step A: Syntax error rollback on V1 (alternate broken program between kPlayer and kPeer).
+            const StateSchema* v1SchemaBefore = session.ActiveSchema(kPlayer);
+            const bool syntaxOnPlayer = (cycle % 2u) == 1u;
+            const auto syntaxRes = syntaxOnPlayer ? prepareBatch(fSyntax, fV2) : prepareBatch(fV2, fSyntax);
+            CHECK(syntaxRes.Code() == ErrorCode::CompileFailed);
+            CHECK(diag.phase == ReloadPhase::Prepare &&
+                  diag.program == (syntaxOnPlayer ? kPlayer : kPeer) &&
+                  strstr(diag.detail, "syntax_err.das:") != nullptr &&
+                  strstr(diag.detail, "syntax_err.das:0 ") == nullptr);
+            CHECK(session.ProgramVersion(kPlayer) == expectedVer && session.ProgramVersion(kPeer) == expectedVer);
+            CHECK(session.ActiveSchema(kPlayer) == v1SchemaBefore && session.PreparedProgramCount() == 0u);
+            CHECK(session.IsCallbackActive(playerCbId) && session.IsCallbackActive(peerCbId));
+            CHECK(ledger.live == 2u);
+            CHECK(HasInt(session, actorA, kFieldScore, scoreA) && HasBool(session, actorA, kFieldShield, shieldA));
+            ++syntaxRollbacks;
+
+            // Step B: V1 -> V2 migration with CallLease drain, blocked writes, tick-boundary gate, callback revoke.
+            CallLease lease;
+            CHECK(session.BeginCall(actorA, lease, &diag));
+            CHECK(prepareBatch(fV2, fV2));
+            CHECK(session.PreparedProgramCount() == 2u && ledger.live == 4u);
+
+            CHECK(session.CommitPrepared(expectedTick + 1u, &diag).Code() == ErrorCode::InvalidState);
+            CHECK(diag.phase == ReloadPhase::Drain && session.InFlightCalls() == 1u);
+            ++drainRejects;
+
+            lease.End();
+            CHECK(session.InFlightCalls() == 0u);
+
+            // Writes must be rejected while candidate migration snapshot is pending.
+            CHECK(session.Call(actorA, kDaScriptClick, 1, &diag).Code() == ErrorCode::InvalidState);
+            CHECK(session.DispatchCallback(kEventPlayer, 1, &diag).Code() == ErrorCode::InvalidState);
+
+            // Reject commit mid-tick and on wrong tick number, then commit cleanly at tick boundary.
+            CHECK(session.BeginTick(&diag));
+            CHECK(session.CommitPrepared(expectedTick + 1u, &diag).Code() == ErrorCode::InvalidState &&
+                  diag.phase == ReloadPhase::Drain);
+            ++tickRejects;
+            CHECK(session.EndTick(&diag));
+            ++expectedTick;
+            CHECK(session.CommitPrepared(expectedTick, &diag).Code() == ErrorCode::InvalidState &&
+                  diag.phase == ReloadPhase::Commit);
+            ++tickRejects;
+
+            CHECK(session.CommitPrepared(expectedTick + 1u, &diag));
+            ++expectedTick;
+            ++expectedVer;
+            ++commits;
+            CHECK(session.ProgramVersion(kPlayer) == expectedVer && session.ProgramVersion(kPeer) == expectedVer);
+            CHECK(session.CurrentTick() == expectedTick && session.PreparedProgramCount() == 0u);
+            CHECK(ledger.live == 2u);
+            CHECK(session.LastMigrationStats().preservedFields == 8u &&
+                  session.LastMigrationStats().addedFields == 4u &&
+                  session.LastMigrationStats().droppedFields == 0u);
+            CHECK(HasInt(session, actorA, kFieldScore, scoreA) && HasInt(session, actorA, kFieldBonus, 5) &&
+                  HasBool(session, actorA, kFieldShield, shieldA));
+            CHECK(HasInt(session, actorB, kFieldScore, scoreB) && HasInt(session, actorB, kFieldBonus, 5) &&
+                  HasBool(session, actorB, kFieldShield, shieldB));
+            CHECK(HasInt(session, peerA, kFieldScore, scorePA) && HasInt(session, peerA, kFieldBonus, 5) &&
+                  HasBool(session, peerA, kFieldShield, shieldPA));
+            CHECK(HasInt(session, peerB, kFieldScore, scorePB) && HasInt(session, peerB, kFieldBonus, 5) &&
+                  HasBool(session, peerB, kFieldShield, shieldPB));
+
+            const uint64_t nextPlayerCbV2 = session.ActiveCallbackId(kEventPlayer, actorA, kDaScriptClick.method);
+            const uint64_t nextPeerCbV2 = session.ActiveCallbackId(kEventPeer, peerA, kDaScriptClick.method);
+            CHECK(nextPlayerCbV2 != 0u && nextPlayerCbV2 != playerCbId && !session.IsCallbackActive(playerCbId));
+            CHECK(nextPeerCbV2 != 0u && nextPeerCbV2 != peerCbId && !session.IsCallbackActive(peerCbId));
+            playerCbId = nextPlayerCbV2;
+            peerCbId = nextPeerCbV2;
+
+            auto dispPlayerV2 = session.DispatchCallback(kEventPlayer, 1, &diag);
+            scoreA += 25; // +20*1 + bonus(5)
+            CHECK(dispPlayerV2 && dispPlayerV2.Value() == 1u && HasInt(session, actorA, kFieldScore, scoreA) &&
+                  HasInt(session, actorA, kFieldBonus, 6));
+            auto dispPeerV2 = session.DispatchCallback(kEventPeer, 1, &diag);
+            scorePA += 25;
+            CHECK(dispPeerV2 && dispPeerV2.Value() == 1u && HasInt(session, peerA, kFieldScore, scorePA) &&
+                  HasInt(session, peerA, kFieldBonus, 6));
+
+            // Step C: Runtime panic rollback on V2 + context restart recovery.
+            CHECK(session.Call(actorA, kDaScriptClick, -1, &diag).Code() == ErrorCode::InvalidState);
+            CHECK(diag.phase == ReloadPhase::Call && strstr(diag.detail, "v2 rollback panic") != nullptr &&
+                  diag.line > 0u);
+            CHECK(HasInt(session, actorA, kFieldScore, scoreA) && HasInt(session, actorA, kFieldBonus, 6) &&
+                  HasBool(session, actorA, kFieldShield, shieldA));
+            ++panicRollbacks;
+
+            auto recV2 = session.Call(actorA, kDaScriptClick, 1, &diag);
+            scoreA += 26; // +20*1 + bonus(6)
+            CHECK(recV2 && recV2.Value() == static_cast<int32_t>(scoreA) &&
+                  HasInt(session, actorA, kFieldScore, scoreA) && HasInt(session, actorA, kFieldBonus, 7));
+
+            // Step D: Incompatible field type migration rollback (Int64 -> Bool on 2nd program kPeer after kPlayer staged).
+            const StateSchema* v2SchemaLive = session.ActiveSchema(kPlayer);
+            CHECK(prepareBatch(fV3, fType).Code() == ErrorCode::IncompatibleContent);
+            CHECK(diag.phase == ReloadPhase::Migration && diag.program == kPeer && diag.fieldId == kFieldScore &&
+                  strstr(diag.detail, "from=Int64 to=Bool") != nullptr);
+            CHECK(session.PreparedProgramCount() == 0u && ledger.live == 2u);
+            CHECK(session.ActiveSchema(kPlayer) == v2SchemaLive && session.ProgramVersion(kPlayer) == expectedVer &&
+                  session.ProgramVersion(kPeer) == expectedVer);
+            CHECK(HasInt(session, actorA, kFieldScore, scoreA) && HasInt(session, actorA, kFieldBonus, 7));
+            ++typeRollbacks;
+
+            // Step E: Wrong signature rollback, policy violation rollback, and CancelPrepared torture.
+            // Run ALL three on cycle 1 and cycle 50 so W1 and W50 exercise the identical worst-case path.
+            if (cycle == 1u || cycle == kTotalCycles || (cycle % 2u) == 0u) {
+                CHECK(prepareBatch(fV3, fSig).Code() == ErrorCode::IncompatibleContent);
+                CHECK(diag.phase == ReloadPhase::Binding && diag.program == kPeer);
+                CHECK(session.PreparedProgramCount() == 0u && ledger.live == 2u &&
+                      session.ProgramVersion(kPlayer) == expectedVer);
+                ++sigRollbacks;
+            }
+            if (cycle == 1u || cycle == kTotalCycles || (cycle % 2u) == 1u) {
+                CHECK(prepareBatch(fPolicy, fV3).Code() == ErrorCode::CompileFailed);
+                CHECK(diag.phase == ReloadPhase::Prepare && diag.program == kPlayer);
+                CHECK(session.PreparedProgramCount() == 0u && ledger.live == 2u &&
+                      session.ProgramVersion(kPlayer) == expectedVer);
+                ++policyRollbacks;
+            }
+            if (cycle == 1u || cycle == kTotalCycles || (cycle % 5u) == 0u) {
+                const uint64_t cancelsBefore = session.CanceledBatchCount();
+                CHECK(prepareBatch(fV3, fV3));
+                CHECK(session.PreparedProgramCount() == 2u && ledger.live == 4u);
+                session.CancelPrepared();
+                CHECK(session.PreparedProgramCount() == 0u && ledger.live == 2u &&
+                      session.CanceledBatchCount() == cancelsBefore + 1u);
+                auto afterCancel = session.Call(actorB, kDaScriptClick, 1, &diag);
+                scoreB += 25; // +20*1 + bonus(5)
+                CHECK(afterCancel && afterCancel.Value() == static_cast<int32_t>(scoreB) &&
+                      HasInt(session, actorB, kFieldScore, scoreB) && HasInt(session, actorB, kFieldBonus, 6));
+                ++cancelRollbacks;
+            }
+
+            // Step F: V2 -> V3 schema migration (preserve score, add combo+turbo, drop bonus+shield) + V3 panic rollback.
+            CHECK(prepareBatch(fV3, fV3));
+            CHECK(session.PreparedProgramCount() == 2u && ledger.live == 4u);
+            CHECK(session.CommitPrepared(expectedTick + 1u, &diag));
+            ++expectedTick;
+            ++expectedVer;
+            ++commits;
+            CHECK(session.ProgramVersion(kPlayer) == expectedVer && session.ProgramVersion(kPeer) == expectedVer);
+            CHECK(ledger.live == 2u);
+            CHECK(session.LastMigrationStats().preservedFields == 4u &&
+                  session.LastMigrationStats().addedFields == 8u &&
+                  session.LastMigrationStats().droppedFields == 8u);
+            CHECK(DroppedIdsContain(session.LastMigrationStats(), kFieldBonus) &&
+                  DroppedIdsContain(session.LastMigrationStats(), kFieldShield));
+            CHECK(HasInt(session, actorA, kFieldScore, scoreA) && HasInt(session, actorA, kFieldCombo, 3) &&
+                  HasBool(session, actorA, kFieldTurbo, false) && !HasField(session, actorA, kFieldBonus) &&
+                  !HasField(session, actorA, kFieldShield));
+            CHECK(HasInt(session, peerB, kFieldScore, scorePB) && HasInt(session, peerB, kFieldCombo, 3) &&
+                  HasBool(session, peerB, kFieldTurbo, false));
+
+            const uint64_t nextPlayerCbV3 = session.ActiveCallbackId(kEventPlayer, actorA, kDaScriptClick.method);
+            const uint64_t nextPeerCbV3 = session.ActiveCallbackId(kEventPeer, peerA, kDaScriptClick.method);
+            CHECK(nextPlayerCbV3 != 0u && nextPlayerCbV3 != playerCbId && !session.IsCallbackActive(playerCbId));
+            CHECK(nextPeerCbV3 != 0u && nextPeerCbV3 != peerCbId && !session.IsCallbackActive(peerCbId));
+            playerCbId = nextPlayerCbV3;
+            peerCbId = nextPeerCbV3;
+
+            auto dispPlayerV3 = session.DispatchCallback(kEventPlayer, 1, &diag);
+            scoreA += 33; // +30*1 + combo(3)
+            CHECK(dispPlayerV3 && dispPlayerV3.Value() == 1u && HasInt(session, actorA, kFieldScore, scoreA) &&
+                  HasInt(session, actorA, kFieldCombo, 5) && HasBool(session, actorA, kFieldTurbo, true));
+            auto dispPeerV3 = session.DispatchCallback(kEventPeer, 1, &diag);
+            scorePA += 33;
+            CHECK(dispPeerV3 && dispPeerV3.Value() == 1u && HasInt(session, peerA, kFieldScore, scorePA) &&
+                  HasInt(session, peerA, kFieldCombo, 5) && HasBool(session, peerA, kFieldTurbo, true));
+
+            // V3 panic rollback on peerB + recovery.
+            CHECK(session.Call(peerB, kDaScriptClick, -1, &diag).Code() == ErrorCode::InvalidState);
+            CHECK(diag.phase == ReloadPhase::Call && strstr(diag.detail, "v3 rollback panic") != nullptr &&
+                  diag.line > 0u);
+            CHECK(HasInt(session, peerB, kFieldScore, scorePB) && HasInt(session, peerB, kFieldCombo, 3) &&
+                  HasBool(session, peerB, kFieldTurbo, false));
+            ++panicRollbacks;
+
+            auto recV3 = session.Call(peerB, kDaScriptClick, 1, &diag);
+            scorePB += 33;
+            CHECK(recV3 && recV3.Value() == static_cast<int32_t>(scorePB) &&
+                  HasInt(session, peerB, kFieldScore, scorePB) && HasInt(session, peerB, kFieldCombo, 5) &&
+                  HasBool(session, peerB, kFieldTurbo, true));
+
+            // Step G: V3 -> V1 cycle-closing migration + V1 panic rollback + recovery.
+            CHECK(prepareBatch(fV1, fV1));
+            CHECK(session.PreparedProgramCount() == 2u && ledger.live == 4u);
+            CHECK(session.CommitPrepared(expectedTick + 1u, &diag));
+            ++expectedTick;
+            ++expectedVer;
+            ++commits;
+            CHECK(session.ProgramVersion(kPlayer) == expectedVer && session.ProgramVersion(kPeer) == expectedVer);
+            CHECK(ledger.live == 2u);
+            CHECK(session.LastMigrationStats().preservedFields == 4u &&
+                  session.LastMigrationStats().addedFields == 4u &&
+                  session.LastMigrationStats().droppedFields == 8u);
+            CHECK(DroppedIdsContain(session.LastMigrationStats(), kFieldCombo) &&
+                  DroppedIdsContain(session.LastMigrationStats(), kFieldTurbo));
+            shieldA = true;
+            shieldB = true;
+            shieldPA = true;
+            shieldPB = true;
+            CHECK(HasInt(session, actorA, kFieldScore, scoreA) && HasBool(session, actorA, kFieldShield, shieldA) &&
+                  !HasField(session, actorA, kFieldCombo) && !HasField(session, actorA, kFieldTurbo));
+            CHECK(HasInt(session, actorB, kFieldScore, scoreB) && HasBool(session, actorB, kFieldShield, shieldB));
+            CHECK(HasInt(session, peerA, kFieldScore, scorePA) && HasBool(session, peerA, kFieldShield, shieldPA));
+            CHECK(HasInt(session, peerB, kFieldScore, scorePB) && HasBool(session, peerB, kFieldShield, shieldPB));
+
+            const uint64_t nextPlayerCbV1 = session.ActiveCallbackId(kEventPlayer, actorA, kDaScriptClick.method);
+            const uint64_t nextPeerCbV1 = session.ActiveCallbackId(kEventPeer, peerA, kDaScriptClick.method);
+            CHECK(nextPlayerCbV1 != 0u && nextPlayerCbV1 != playerCbId && !session.IsCallbackActive(playerCbId));
+            CHECK(nextPeerCbV1 != 0u && nextPeerCbV1 != peerCbId && !session.IsCallbackActive(peerCbId));
+            playerCbId = nextPlayerCbV1;
+            peerCbId = nextPeerCbV1;
+
+            // V1 panic rollback on actorB + recovery (delta=2 toggles shieldB to false).
+            CHECK(session.Call(actorB, kDaScriptClick, -1, &diag).Code() == ErrorCode::InvalidState);
+            CHECK(diag.phase == ReloadPhase::Call && strstr(diag.detail, "v1 rollback panic") != nullptr &&
+                  diag.line > 0u);
+            CHECK(HasInt(session, actorB, kFieldScore, scoreB) && HasBool(session, actorB, kFieldShield, shieldB));
+            ++panicRollbacks;
+
+            auto recV1 = session.Call(actorB, kDaScriptClick, 2, &diag);
+            scoreB += 20;
+            shieldB = false;
+            CHECK(recV1 && recV1.Value() == static_cast<int32_t>(scoreB) &&
+                  HasInt(session, actorB, kFieldScore, scoreB) && HasBool(session, actorB, kFieldShield, shieldB));
+
+            // Step H: Cycle watermark W_c, steady allocation parity, MemoryAccounting parity, and deterministic hash.
+            const uint64_t cyclePeakBytes = tracker.CyclePeakActiveBytes();
+            const uint64_t endBytes = tracker.ActiveBytes();
+            const uint64_t endAllocs = tracker.ActiveCount();
+            const uint64_t wasmLinear = QueryWasmLinearBytes();
+            const MemoryDomainStats domainStats = tracker.DomainStats();
+            CHECK(domainStats.activeBytes == endBytes);
+            CHECK(tracker.GlobalStats().peakActiveBytes == tracker.GlobalPeakActiveBytes());
+            CHECK(ledger.live == 2u && ledger.cyclePeakLive == 4u);
+
+            if (cycle == 1u) {
+                report.w1Bytes = cyclePeakBytes;
+                report.wMaxBytes = cyclePeakBytes;
+                report.wasmLinearW1 = wasmLinear;
+                report.wasmLinearMax = wasmLinear;
+                steadyBytesBaseline = endBytes;
+                steadyAllocsBaseline = endAllocs;
+            } else {
+                if (cyclePeakBytes > report.wMaxBytes) {
+                    report.wMaxBytes = cyclePeakBytes;
+                }
+                if (wasmLinear > report.wasmLinearMax) {
+                    report.wasmLinearMax = wasmLinear;
+                }
+                if (cyclePeakBytes > report.w1Bytes) {
+                    allWLeW1 = false;
+                }
+                if (endBytes != steadyBytesBaseline || endAllocs != steadyAllocsBaseline) {
+                    allSteadyEq = false;
+                }
+            }
+            if (cycle == kTotalCycles) {
+                report.w50Bytes = cyclePeakBytes;
+                report.steadyBytes = endBytes;
+                report.wasmLinearW50 = wasmLinear;
+            }
+            CHECK(cyclePeakBytes <= report.w1Bytes);
+            CHECK(endBytes == steadyBytesBaseline && endAllocs == steadyAllocsBaseline);
+
+            traceHash.UpdateU64(cycle);
+            traceHash.UpdateU64(expectedVer);
+            traceHash.UpdateU64(expectedTick);
+            traceHash.UpdateU64(session.RevokedCallbackCount());
+            traceHash.UpdateU64(session.CanceledBatchCount());
+            traceHash.UpdateU64(session.FailedCommitCount());
+            traceHash.UpdateU64(ledger.live);
+            traceHash.UpdateU64(ledger.created);
+            traceHash.UpdateU64(ledger.destroyed);
+            HashInstanceState(traceHash, session, actorA);
+            HashInstanceState(traceHash, session, actorB);
+            HashInstanceState(traceHash, session, peerA);
+            HashInstanceState(traceHash, session, peerB);
+
+            if (cycle == 1u || cycle == 10u || cycle == 25u || cycle == 50u) {
+                printf("PASS CYCLE_CHECKPOINT c=%u ver=%llu tick=%llu scores=%lld,%lld,%lld,%lld ctx_live=%llu "
+                       "ctx_peak=%llu w_le_w1=%d steady_eq=%d\n",
+                       static_cast<unsigned>(cycle), static_cast<unsigned long long>(expectedVer),
+                       static_cast<unsigned long long>(expectedTick), static_cast<long long>(scoreA),
+                       static_cast<long long>(scoreB), static_cast<long long>(scorePA),
+                       static_cast<long long>(scorePB), static_cast<unsigned long long>(ledger.live),
+                       static_cast<unsigned long long>(ledger.cyclePeakLive),
+                       (cyclePeakBytes <= report.w1Bytes) ? 1 : 0,
+                       (endBytes == steadyBytesBaseline && endAllocs == steadyAllocsBaseline) ? 1 : 0);
+            }
+        }
+
+        CHECK(commits == 150u && syntaxRollbacks == 50u && typeRollbacks == 50u && panicRollbacks == 150u &&
+              drainRejects == 50u && tickRejects == 100u);
+        CHECK(expectedVer == 151u && expectedTick == 200u);
+        CHECK(session.RevokedCallbackCount() == 300u && session.ActiveCallbackCount() == 2u);
+        CHECK(allWLeW1 && allSteadyEq && report.w50Bytes <= report.w1Bytes && report.wMaxBytes <= report.w1Bytes);
+
+        printf("PASS TORTURE_50 cycles=%u commits=%u syntax_rb=%u type_rb=%u sig_rb=%u policy_rb=%u cancel_rb=%u "
+               "panic_rb=%u drain_rej=%u tick_rej=%u\n",
+               static_cast<unsigned>(kTotalCycles), static_cast<unsigned>(commits),
+               static_cast<unsigned>(syntaxRollbacks), static_cast<unsigned>(typeRollbacks),
+               static_cast<unsigned>(sigRollbacks), static_cast<unsigned>(policyRollbacks),
+               static_cast<unsigned>(cancelRollbacks), static_cast<unsigned>(panicRollbacks),
+               static_cast<unsigned>(drainRejects), static_cast<unsigned>(tickRejects));
+
+        char hex[65]{};
+        traceHash.FinalizeHex(hex);
+        printf("PASS DIGEST sha256=%s\n", hex);
+    }
+    report.elapsedNs = NowNanoseconds() - tStartNs;
+
+    // Phase 2: Teardown verification — 0 leaked contexts & 0 Foundation leaks.
+    report.globalPeakBytes = tracker.GlobalPeakActiveBytes();
+    report.contextsCreated = ledger.created;
+    report.contextsDestroyed = ledger.destroyed;
+    report.contextsLeaked = ledger.live;
+
+    CHECK(ledger.live == 0u && ledger.created == ledger.destroyed && ledger.created > 0u);
+    CHECK(ledger.peakLive == 4u);
+    CHECK(tracker.DomainStats().activeBytes == 0u);
+
+    printf("PASS BOUNDED_PEAK w50_le_w1=%d max_le_w1=%d steady_eq=1 peak_live_ctx=%llu created_ctx=%llu "
+           "destroyed_ctx=%llu end_live_ctx=%llu leaked_ctx=%llu\n",
+           (report.w50Bytes <= report.w1Bytes) ? 1 : 0, (report.wMaxBytes <= report.w1Bytes) ? 1 : 0,
+           static_cast<unsigned long long>(ledger.peakLive), static_cast<unsigned long long>(ledger.created),
+           static_cast<unsigned long long>(ledger.destroyed), static_cast<unsigned long long>(ledger.live),
+           static_cast<unsigned long long>(report.contextsLeaked));
+    return true;
+}
+
+} // namespace
+
+int main() {
+    TrackingAllocator tracker;
+    ContextLedger ledger;
+    TortureReport report;
+
+    const bool passed = RunTorture(tracker, ledger, report);
+    const bool clean = tracker.ActiveCount() == 0u && tracker.ActiveBytes() == 0u &&
+                       tracker.InvalidDeallocationCount() == 0u && tracker.CrossContextDeallocationCount() == 0u &&
+                       report.contextsLeaked == 0u;
+
+    printf("SUMMARY checks=%llu active=%llu bytes=%llu leaked_ctx=%llu clean=%d\n",
+           static_cast<unsigned long long>(g_checks), static_cast<unsigned long long>(tracker.ActiveCount()),
+           static_cast<unsigned long long>(tracker.ActiveBytes()),
+           static_cast<unsigned long long>(report.contextsLeaked), clean ? 1 : 0);
+
+    const double elapsedMs = static_cast<double>(report.elapsedNs) / 1000000.0;
+#if !defined(__wasm__)
+#error "ADR-0021: test_stress_hot_reload requires Emscripten wasm32"
+#endif
+    const char* targetName = "wasm32";
+    printf("METRIC target=%s w1_bytes=%llu w50_bytes=%llu wmax_bytes=%llu steady_bytes=%llu global_peak_bytes=%llu "
+           "wasm_linear_w1=%llu wasm_linear_w50=%llu wasm_linear_max=%llu elapsed_ms=%.3f\n",
+           targetName, static_cast<unsigned long long>(report.w1Bytes),
+           static_cast<unsigned long long>(report.w50Bytes), static_cast<unsigned long long>(report.wMaxBytes),
+           static_cast<unsigned long long>(report.steadyBytes), static_cast<unsigned long long>(report.globalPeakBytes),
+           static_cast<unsigned long long>(report.wasmLinearW1), static_cast<unsigned long long>(report.wasmLinearW50),
+           static_cast<unsigned long long>(report.wasmLinearMax), elapsedMs);
+
+    return (passed && clean) ? 0 : 1;
+}

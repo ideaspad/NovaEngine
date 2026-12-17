@@ -1,0 +1,1130 @@
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "diagnostics.hpp"
+#include "memory/allocator.hpp"
+
+namespace {
+
+using namespace nova;
+using namespace nova::diag;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool condition, const char* label) noexcept {
+    ++g_checks;
+    if (!condition) {
+        ++g_failures;
+        printf("FAIL: %s\n", label);
+    }
+}
+
+bool ContainsSubstring(StringView haystack, const char* needle) noexcept {
+    if (needle == nullptr || needle[0] == '\0') {
+        return true;
+    }
+    const size_t needleLen = strlen(needle);
+    if (haystack.Data() == nullptr || needleLen > haystack.Size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needleLen <= haystack.Size(); ++i) {
+        if (memcmp(haystack.Data() + i, needle, needleLen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct CapturedAssertRecord {
+    uint32_t count = 0;
+    AssertEvent last{};
+    bool reenterResetHandler = false;
+};
+
+AssertAction TestAssertHandler(void* userData, const AssertEvent& event) noexcept {
+    CapturedAssertRecord* rec = static_cast<CapturedAssertRecord*>(userData);
+    ++rec->count;
+    rec->last = event;
+    if (rec->reenterResetHandler) {
+        rec->reenterResetHandler = false;
+        SetAssertHandler(nullptr, nullptr);
+    }
+#if NOVA_DIAG_IS_DEBUG
+    return AssertAction::Break;
+#elif NOVA_DIAG_IS_SHIPPING
+    return AssertAction::Degrade;
+#else
+    return AssertAction::Continue;
+#endif
+}
+
+[[maybe_unused]] uint64_t StepClockNs(void* userData) noexcept {
+    uint64_t* t = static_cast<uint64_t*>(userData);
+    const uint64_t current = *t;
+    *t += 250000u; // +0.25 ms per call
+    return current;
+}
+
+void TestDiag01ProfileAndAssertions() {
+    ResetAssertStats();
+    CapturedAssertRecord captured{};
+    SetAssertHandler(&TestAssertHandler, &captured);
+
+#if NOVA_DIAG_IS_DEBUG
+    Check(CurrentBuildProfile() == BuildProfile::Debug, "DIAG-01 profile Debug");
+    Check(NOVA_DIAG_ENABLE_DEBUG_DRAW == 1, "DIAG-01 debug draw enabled in Debug");
+#elif NOVA_DIAG_IS_DEVELOPMENT
+    Check(CurrentBuildProfile() == BuildProfile::Development, "DIAG-01 profile Development");
+    Check(NOVA_DIAG_ENABLE_DEBUG_DRAW == 1, "DIAG-01 debug draw enabled in Development");
+#else
+    Check(CurrentBuildProfile() == BuildProfile::Shipping, "DIAG-01 profile Shipping");
+    Check(NOVA_DIAG_ENABLE_DEBUG_DRAW == 0, "DIAG-01 debug draw disabled in Shipping");
+#endif
+
+    int debugEval = 0;
+    NOVA_DEBUG_ASSERT((++debugEval, false), "debug invariant");
+#if NOVA_DIAG_IS_DEBUG
+    Check(debugEval == 1, "DIAG-01 Debug evaluates NOVA_DEBUG_ASSERT");
+    Check(GetAssertStats().debugAssertFailures == 1, "DIAG-01 Debug records debug assert failure");
+    Check(GetAssertStats().breakRequests == 1, "DIAG-01 Debug requests break");
+    Check(!captured.last.redacted && captured.last.expression != nullptr, "DIAG-01 Debug keeps expr");
+#else
+    Check(debugEval == 0, "DIAG-01 Development/Shipping strips NOVA_DEBUG_ASSERT without eval");
+    Check(GetAssertStats().debugAssertFailures == 0, "DIAG-01 Development/Shipping zero debug assert failures");
+#endif
+
+    NOVA_ASSERT(false, "logic invariant");
+    Check(GetAssertStats().assertFailures == 1, "DIAG-01 NOVA_ASSERT failure recorded");
+#if NOVA_DIAG_IS_SHIPPING
+    Check(captured.last.redacted, "DIAG-01 Shipping redacts NOVA_ASSERT metadata");
+    Check(captured.last.expression == nullptr && captured.last.file == nullptr,
+          "DIAG-01 Shipping strips expr/file strings");
+    Check(GetAssertStats().degradeEvents >= 1, "DIAG-01 Shipping triggers controlled degrade");
+#else
+    Check(!captured.last.redacted && captured.last.expression != nullptr && captured.last.file != nullptr,
+          "DIAG-01 Debug/Development keeps NOVA_ASSERT metadata");
+#endif
+
+    int verifySideEffects = 0;
+    const ErrorCode okCode = NOVA_VERIFY((++verifySideEffects, true), ErrorCode::InvalidState, "ok verify");
+    const ErrorCode failCode = NOVA_VERIFY((++verifySideEffects, false), ErrorCode::InvalidState, "fail verify");
+    Check(verifySideEffects == 2, "DIAG-01 NOVA_VERIFY always preserves side effects in all profiles");
+    Check(okCode == ErrorCode::Ok, "DIAG-01 NOVA_VERIFY true returns Ok");
+    Check(failCode == ErrorCode::InvalidState, "DIAG-01 NOVA_VERIFY false returns ErrorCode");
+    Check(GetAssertStats().verifyFailures == 1, "DIAG-01 NOVA_VERIFY failure counted");
+
+    // Reentrant SetAssertHandler inside active callback must not deadlock and must detach cleanly.
+    captured.reenterResetHandler = true;
+    const uint32_t countBeforeReentrant = captured.count;
+    (void)NOVA_VERIFY(false, ErrorCode::InvalidArgument, "reentrant detach");
+    Check(captured.count == countBeforeReentrant + 1u && !captured.reenterResetHandler,
+          "DIAG-01 reentrant SetAssertHandler runs without deadlock");
+    (void)NOVA_VERIFY(false, ErrorCode::InvalidArgument, "after detach");
+    Check(captured.count == countBeforeReentrant + 1u, "DIAG-01 detached handler no longer invoked");
+
+    SetAssertHandler(nullptr, nullptr);
+
+    // Unavailable metric contract: never silently return Available 0 for missing/unsampled/unsupported metrics.
+    static DiagnosticsServer server;
+    server.Reset();
+    const MetricValue missing = server.QueryMetric(42u);
+    Check(missing.state == MetricState::Unavailable && missing.reason == UnavailableReason::MissingMetric,
+          "DIAG-01 missing metric returns Unavailable(MissingMetric)");
+
+    MetricDesc badCard{};
+    badCard.id = 1u;
+    badCard.kind = MetricKind::Counter;
+    badCard.unit = MetricUnit::Count;
+    badCard.name = "bad_cardinality";
+    badCard.maxLabelCardinality = 1000u;
+    Check(server.RegisterMetric(badCard) == ErrorCode::InvalidArgument, "DIAG-01 high label cardinality rejected");
+
+    MetricDesc drawCalls{};
+    drawCalls.id = 10u;
+    drawCalls.kind = MetricKind::Counter;
+    drawCalls.unit = MetricUnit::Count;
+    drawCalls.name = "draw_calls";
+    drawCalls.maxLabelCardinality = 8u;
+    Check(server.RegisterMetric(drawCalls) == ErrorCode::Ok, "DIAG-01 register counter metric");
+
+    const MetricValue unsampled = server.QueryMetric(10u);
+    Check(unsampled.state == MetricState::Unavailable && unsampled.reason == UnavailableReason::NoSamples,
+          "DIAG-01 unsampled metric returns Unavailable(NoSamples) not 0");
+
+    Check(server.Counter(10u, 0) == ErrorCode::Ok, "DIAG-01 record explicit zero sample");
+    const MetricValue validZero = server.QueryMetric(10u);
+    Check(validZero.state == MetricState::Available && validZero.value == 0.0,
+          "DIAG-01 explicit zero sample is Available(0.0)");
+
+    Check(server.MarkUnavailable(10u, UnavailableReason::UnsupportedBackend) == ErrorCode::Ok,
+          "DIAG-01 mark unsupported");
+    const MetricValue unsupported = server.QueryMetric(10u);
+    Check(unsupported.state == MetricState::Unavailable && unsupported.reason == UnavailableReason::UnsupportedBackend,
+          "DIAG-01 unsupported metric returns Unavailable(UnsupportedBackend)");
+}
+
+void TestDiag02DebugDraw(HeapAllocator& allocator, MemoryTagRegistry& memRegistry) {
+#if NOVA_DIAG_ENABLE_DEBUG_DRAW
+    DebugDrawCollector collector;
+    DebugDrawBudget tightBudget{};
+    tightBudget.maxLines2D = 16;
+    tightBudget.maxRects2D = 4;
+    tightBudget.maxCircles2D = 4;
+    tightBudget.maxMarkers2D = 4;
+
+    Check(collector.Initialize(allocator.Context(), tightBudget, &memRegistry) == ErrorCode::Ok,
+          "DIAG-02 initialize tight collector");
+    Check(memRegistry.TagStats(MemoryTag::Diagnostics).liveBytes == collector.AllocatedBytes(),
+          "DIAG-02 self-memory tracked under Diagnostics tag");
+    Check(memRegistry.IsDiagnosticsWithinBudget(), "DIAG-02 diagnostics self-memory <= 8 MiB");
+
+    collector.BeginFrame(1u, 0.016f);
+    // 2D primitives in World & Screen space + persistent line.
+    Check(collector.Draw2D().Line(Vec2(0.0f, 0.0f), Vec2(10.0f, 5.0f), ColorRGBA8(255, 0, 0), DebugDrawSpace::World,
+                                  100u, 1u, 0.0f),
+          "DIAG-02 2D world line");
+    Check(collector.Draw2D().Line(Vec2(1.0f, 2.0f), Vec2(3.0f, 4.0f), ColorRGBA8(0, 255, 0), DebugDrawSpace::Screen,
+                                  100u, 2u, 0.05f),
+          "DIAG-02 2D screen persistent line");
+    Check(collector.Draw2D().Rect(Rect2(Vec2(2.0f, 3.0f), Vec2(10.0f, 8.0f)), ColorRGBA8(0, 0, 255), false,
+                                  DebugDrawSpace::World, 100u),
+          "DIAG-02 2D rect");
+    Check(collector.Draw2D().Circle(Vec2(5.0f, 5.0f), 3.0f, ColorRGBA8(255, 255, 0), 24u, DebugDrawSpace::Screen, 200u),
+          "DIAG-02 2D circle world 200");
+    Check(collector.Draw2D().WireframeMarker(Vec2(8.0f, 9.0f), 2.5f, ColorRGBA8(255, 0, 255), DebugDrawSpace::World,
+                                             100u),
+          "DIAG-02 2D marker");
+    Check(collector.Draw2D().Circle(Vec2(2.0f, 3.0f), 1.5f, ColorRGBA8(40, 50, 60), 16u,
+                                    DebugDrawSpace::World, 200u, 0u, 0.05f),
+          "DIAG-02 persistent circle world 200");
+
+    // Push past maxLines2D = 16 cap (already have 2 lines, push 20 more -> 14 accepted, 6 dropped).
+    for (int i = 0; i < 20; ++i) {
+        (void)collector.Draw2D().Line(Vec2(static_cast<float>(i), 0.0f), Vec2(static_cast<float>(i), 1.0f),
+                                      ColorRGBA8(255, 255, 255), DebugDrawSpace::World, 100u);
+    }
+    collector.EndFrame();
+
+    const DebugDrawFrameStats f1 = collector.Stats();
+    Check(f1.lines2DCount == 16u, "DIAG-02 cap stops at 16 lines");
+    Check(f1.frameDroppedPrimitives == 6u, "DIAG-02 records 6 dropped lines");
+    Check(f1.budgetExceeded, "DIAG-02 marks budgetExceeded");
+    Check(f1.rects2DCount == 1u && f1.circles2DCount == 2u && f1.markers2DCount == 1u, "DIAG-02 2D counts");
+
+    // Next frame: single-frame primitives cleared; persistent ones (0.05s - 0.03s = 0.02s) remain.
+    collector.BeginFrame(2u, 0.03f);
+    collector.EndFrame();
+    const DebugDrawFrameStats f2 = collector.Stats();
+    Check(f2.lines2DCount == 1u, "DIAG-02 single-frame 2D lines cleared, persistent retained");
+    Check(f2.rects2DCount == 0u && f2.circles2DCount == 1u && f2.markers2DCount == 0u,
+          "DIAG-02 single-frame shapes cleared and persistent circle retained");
+    Check(f2.frameDroppedPrimitives == 0u && !f2.budgetExceeded, "DIAG-02 per-frame drop state reset");
+
+    // ClearWorld(200) clears world 200 circle while preserving world 100 line.
+    collector.ClearWorld(200u);
+    Check(collector.Circles2D().Size() == 0u && collector.Lines2D().Size() == 1u,
+          "DIAG-02 ClearWorld isolates destroyed world");
+
+    // Expire remaining persistent line on frame 3.
+    collector.BeginFrame(3u, 0.03f);
+    collector.EndFrame();
+    Check(collector.Lines2D().Size() == 0u, "DIAG-02 expired persistent line cleared");
+    collector.Shutdown();
+    Check(memRegistry.TagStats(MemoryTag::Diagnostics).liveBytes == 0u, "DIAG-02 tight collector zero leaked bytes");
+
+    // 10K Debug Lines stress test + budget cap + zero leaks.
+    DebugDrawBudget stressBudget{};
+    stressBudget.maxLines2D = 10000;
+    stressBudget.maxRects2D = 128;
+    stressBudget.maxCircles2D = 128;
+    stressBudget.maxMarkers2D = 128;
+
+    Check(collector.Initialize(allocator.Context(), stressBudget, &memRegistry) == ErrorCode::Ok,
+          "DIAG-02 10K lines collector init");
+    Check(memRegistry.IsDiagnosticsWithinBudget(), "DIAG-02 10K collector within 8 MiB self-budget");
+
+    for (uint64_t frame = 1; frame <= 3; ++frame) {
+        NOVA_DEBUG_DRAW_BEGIN_FRAME(collector, frame, 0.016f);
+        for (uint32_t i = 0; i < 10500u; ++i) {
+            const float x = static_cast<float>(i) * 0.1f;
+            NOVA_DEBUG_DRAW_LINE_2D(collector, Vec2(x, 0.0f), Vec2(x, 10.0f), ColorRGBA8(0, 255, 128),
+                                    DebugDrawSpace::World, 1u, 0u, 0.0f);
+        }
+        NOVA_DEBUG_DRAW_END_FRAME(collector);
+        const DebugDrawFrameStats s = collector.Stats();
+        Check(s.lines2DCount == 10000u, "DIAG-02 10K cap held deterministically");
+        Check(s.frameDroppedPrimitives == 500u && s.budgetExceeded, "DIAG-02 10K overflow counted (500)");
+    }
+    Check(collector.Stats().totalDroppedPrimitives == 1500u, "DIAG-02 cumulative drops across 3 frames == 1500");
+    // Non-finite +Inf radius/extent/cellSize/durationSec guards + repeated Shutdown idempotence.
+    collector.BeginFrame(4u, 0.016f);
+    Check(!collector.Draw2D().Circle(Vec2(0.0f, 0.0f), INFINITY, ColorRGBA8(255, 0, 0)),
+          "DIAG-02 Circle rejects +Inf radius");
+    Check(!collector.Draw2D().WireframeMarker(Vec2(0.0f, 0.0f), INFINITY, ColorRGBA8(255, 0, 0)),
+          "DIAG-02 Marker rejects +Inf extent");
+    Check(!collector.Draw2D().Grid(Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, 10.0f)), INFINITY, ColorRGBA8(255, 0, 0)),
+          "DIAG-02 Grid rejects +Inf cellSize");
+    Check(!collector.Draw2D().Polyline(Span<const Vec2>(nullptr, 3), ColorRGBA8(255, 0, 0)),
+          "DIAG-02 Polyline rejects null Span buffer");
+    Check(collector.Draw2D().Line(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f), ColorRGBA8(255, 0, 0), DebugDrawSpace::World, 1u,
+                                  0u, INFINITY),
+          "DIAG-02 Line sanitizes +Inf durationSec to single-frame");
+    collector.EndFrame();
+    collector.BeginFrame(5u, 0.016f);
+    collector.EndFrame();
+    Check(collector.Lines2D().Size() == 0u, "DIAG-02 +Inf durationSec line expires instead of sticking forever");
+    collector.Shutdown();
+    collector.Shutdown();
+    Check(memRegistry.TagStats(MemoryTag::Diagnostics).liveBytes == 0u, "DIAG-02 10K stress zero memory leaks");
+#else
+    (void)allocator;
+    (void)memRegistry;
+    int sideEffects = 0;
+    NOVA_DEBUG_DRAW(++sideEffects);
+    NOVA_DEBUG_DRAW_BEGIN_FRAME(dummy, ++sideEffects, 0.016f);
+    NOVA_DEBUG_DRAW_LINE_2D(dummy, (++sideEffects, Vec2(0.0f, 0.0f)), Vec2(1.0f, 1.0f), ColorRGBA8(255, 0, 0), 0, 1u,
+                            0u, 0.0f);
+    NOVA_DEBUG_DRAW_RECT_2D(dummy, (++sideEffects, Rect2()), ColorRGBA8(255, 0, 0), false, 0, 1u, 0u, 0.0f);
+    NOVA_DEBUG_DRAW_CIRCLE_2D(dummy, (++sideEffects, Vec2()), 1.0f, ColorRGBA8(255, 0, 0), 16u, 0, 1u, 0u, 0.0f);
+    NOVA_DEBUG_DRAW_MARKER_2D(dummy, (++sideEffects, Vec2()), 1.0f, ColorRGBA8(255, 0, 0), 0, 1u, 0u, 0.0f);
+    NOVA_DEBUG_DRAW_END_FRAME(dummy);
+    Check(sideEffects == 0, "DIAG-02 Shipping compiles out all DebugDraw macros with zero argument evaluation");
+#endif
+}
+
+void TestDiag03TelemetryAndGpuCorrelation() {
+    // 1. Ring buffer overflow (DropNewest and OverwriteOldest).
+    TelemetryRingBuffer<uint32_t, 4> dropRing(RingOverflowPolicy::DropNewest);
+    for (uint32_t i = 1; i <= 6; ++i) {
+        const bool pushed = dropRing.Push(i);
+        Check(pushed == (i <= 4), "DIAG-03 DropNewest push boundary");
+    }
+    Check(dropRing.Size() == 4u && dropRing.DroppedCount() == 2u, "DIAG-03 DropNewest dropped count == 2");
+    uint32_t val = 0;
+    Check(dropRing.Pop(val) && val == 1u, "DIAG-03 DropNewest retains oldest");
+
+    TelemetryRingBuffer<uint32_t, 4> overwriteRing(RingOverflowPolicy::OverwriteOldest);
+    for (uint32_t i = 1; i <= 6; ++i) {
+        Check(overwriteRing.Push(i), "DIAG-03 OverwriteOldest accepts push");
+    }
+    Check(overwriteRing.Size() == 4u && overwriteRing.OverwrittenCount() == 2u,
+          "DIAG-03 OverwriteOldest overwritten count == 2");
+    Check(overwriteRing.Pop(val) && val == 3u, "DIAG-03 OverwriteOldest keeps newest FIFO window");
+
+    // 2. Mergeable Histogram (NEVER average p95 across threads!).
+    Histogram emptyHist;
+    Check(!emptyHist.P50().IsAvailable() && emptyHist.P50().reason == UnavailableReason::NoSamples,
+          "DIAG-03 empty histogram reports Unavailable(NoSamples)");
+    Check(!emptyHist.RecordMs(-1.0) && !emptyHist.RecordMs(NAN) && emptyHist.InvalidCount() == 2u,
+          "DIAG-03 invalid samples rejected and counted");
+
+    Histogram threadA;
+    Histogram threadB;
+    for (int i = 0; i < 100; ++i) {
+        Check(threadA.RecordMs(1.0), "DIAG-03 record threadA 1ms");
+        Check(threadB.RecordMs(10.0), "DIAG-03 record threadB 10ms");
+    }
+    Histogram merged = threadA;
+    merged.Merge(threadB);
+    const MetricValue mergedP50 = merged.P50();
+    const MetricValue mergedP95 = merged.P95();
+    const MetricValue mergedP99 = merged.P99();
+    const MetricValue mergedMax = merged.Max();
+    Check(merged.Count() == 200u, "DIAG-03 merged count == 200");
+    Check(mergedP50.IsAvailable() && mergedP50.value >= 0.9 && mergedP50.value <= 1.2,
+          "DIAG-03 merged p50 reflects true distribution (~1ms)");
+    Check(mergedP95.IsAvailable() && mergedP95.value >= 9.5 && mergedP95.value <= 10.5,
+          "DIAG-03 merged p95 is ~10ms (not averaged 5.5ms)");
+    Check(mergedP99.IsAvailable() && mergedP99.value >= 9.5 && mergedP99.value <= 10.5, "DIAG-03 merged p99 ~10ms");
+    Check(mergedMax.IsAvailable() && fabs(mergedMax.value - 10.0) < 0.01, "DIAG-03 merged max == 10.0ms");
+
+    // 3. CPU Profiler & Cross-thread scope rejection & Shipping trace compile-out.
+    static CpuProfiler cpu;
+    cpu.Reset();
+    const CpuScopeToken t1 = cpu.BeginScope("SceneStep", 10u, 1u, 1000000u, 55u);
+    Check(t1.active, "DIAG-03 BeginScope active");
+    Check(cpu.EndScope(t1, 2u, 2000000u) == ErrorCode::CrossContext,
+          "DIAG-03 cross-thread EndScope rejected with CrossContext");
+    Check(cpu.CrossThreadRejectCount() == 1u, "DIAG-03 cross-thread reject counted");
+    Check(cpu.EndScope(t1, 1u, 3500000u) == ErrorCode::Ok, "DIAG-03 matching-thread EndScope succeeds");
+    const Histogram* sceneHist = cpu.FindScopeHistogram("SceneStep");
+    Check(sceneHist != nullptr && sceneHist->Count() == 1u && fabs(sceneHist->Max().value - 2.5) < 0.01,
+          "DIAG-03 CPU scope histogram records 2.5ms");
+
+    uint64_t macroClock = 1000000u;
+    {
+        NOVA_PROFILE_SCOPE(cpu, "MacroScope", 11u, 1u, &StepClockNs, &macroClock);
+    }
+#if NOVA_DIAG_ENABLE_HEAVY_TRACE
+    Check(macroClock == 1500000u, "DIAG-03 Development/Debug evaluates NOVA_PROFILE_SCOPE");
+    Check(cpu.FindScopeHistogram("MacroScope") != nullptr && cpu.FindScopeHistogram("MacroScope")->Count() == 1u,
+          "DIAG-03 NOVA_PROFILE_SCOPE records sample");
+#else
+    Check(macroClock == 1000000u, "DIAG-03 Shipping compiles out NOVA_PROFILE_SCOPE without clock eval");
+#endif
+
+    // 4. GPU Timestamp Delayed Readback Correlation (N+2 frames, wraparound, unsupported, disjoint, deviceLost).
+    static GpuTimestampCorrelator gpu;
+    gpu.Reset();
+    Check(gpu.SubmitPass(100u, 1u, "ShadowPass", 0u) == ErrorCode::Ok, "DIAG-03 submit frame 100 q1");
+    Check(gpu.SubmitPass(100u, 1u, "DupQuery", 0u) == ErrorCode::AlreadyExists, "DIAG-03 duplicate queryId rejected");
+    Check(gpu.SubmitPass(101u, 2u, "MainPass", 0u) == ErrorCode::Ok, "DIAG-03 submit frame 101 q2");
+    Check(gpu.SubmitPass(102u, 3u, "ComputePass", 1u) == ErrorCode::Ok, "DIAG-03 submit frame 102 q3");
+    Check(gpu.SubmitPass(103u, 4u, "PostPass", 0u) == ErrorCode::Ok, "DIAG-03 submit frame 103 q4");
+    Check(gpu.SubmitPass(104u, 5u, "InFlightPass", 0u) == ErrorCode::Ok, "DIAG-03 submit frame 104 q5");
+
+    // Delayed N+2 readback for frame 100 with 32-bit counter wraparound:
+    // delta = (0x00000100 - 0xFFFFFF00) & 0xFFFFFFFF = 0x200 = 512 ticks * 10000 ns = 5.12 ms
+    GpuReadbackResult rb1{};
+    rb1.queryId = 1u;
+    rb1.readbackFrameId = 102u;
+    rb1.startTicks = 0xFFFFFF00u;
+    rb1.endTicks = 0x00000100u;
+    rb1.tickWrapMask = 0xFFFFFFFFu;
+    rb1.timestampPeriodNs = 10000.0;
+    rb1.timestampSupported = true;
+    GpuPassSample s1{};
+    Check(gpu.CompleteReadback(rb1, s1) == ErrorCode::Ok, "DIAG-03 delayed readback q1 completes");
+    Check(s1.submissionFrameId == 100u && s1.readbackFrameId == 102u && s1.readbackLatencyFrames == 2u,
+          "DIAG-03 delayed readback correlates to exact submissionFrameId (N+2)");
+    Check(s1.durationMs.state == MetricState::Available && fabs(s1.durationMs.value - 5.12) < 0.001,
+          "DIAG-03 wrap-safe GPU timestamp duration == 5.12ms");
+
+    // Missing GPU timestamp support -> Unavailable(UnsupportedBackend), NEVER 0!
+    GpuReadbackResult rb2{};
+    rb2.queryId = 2u;
+    rb2.readbackFrameId = 103u;
+    rb2.timestampSupported = false;
+    GpuPassSample s2{};
+    Check(gpu.CompleteReadback(rb2, s2) == ErrorCode::Ok, "DIAG-03 unsupported backend readback completes");
+    Check(s2.submissionFrameId == 101u && s2.durationMs.state == MetricState::Unavailable &&
+                  s2.durationMs.reason == UnavailableReason::UnsupportedBackend,
+          "DIAG-03 missing GPU timestamp marks Unavailable(UnsupportedBackend) not 0");
+
+    // Disjoint clock -> Unavailable(GpuDisjoint), NEVER 0!
+    GpuReadbackResult rb3{};
+    rb3.queryId = 3u;
+    rb3.readbackFrameId = 104u;
+    rb3.startTicks = 100u;
+    rb3.endTicks = 900u;
+    rb3.timestampPeriodNs = 1000.0;
+    rb3.timestampSupported = true;
+    rb3.disjoint = true;
+    GpuPassSample s3{};
+    Check(gpu.CompleteReadback(rb3, s3) == ErrorCode::Ok, "DIAG-03 disjoint readback completes");
+    Check(s3.submissionFrameId == 102u && s3.durationMs.state == MetricState::Unavailable &&
+                  s3.durationMs.reason == UnavailableReason::GpuDisjoint,
+          "DIAG-03 disjoint GPU timestamp marks Unavailable(GpuDisjoint) not 0");
+
+    // DeviceLost on readback -> Unavailable(DeviceLost), plus remaining pending drained as DeviceLost.
+    GpuReadbackResult rb4{};
+    rb4.queryId = 4u;
+    rb4.readbackFrameId = 105u;
+    rb4.timestampSupported = true;
+    rb4.deviceLost = true;
+    GpuPassSample s4{};
+    Check(gpu.CompleteReadback(rb4, s4) == ErrorCode::Ok, "DIAG-03 deviceLost readback completes");
+    Check(s4.durationMs.state == MetricState::Unavailable && s4.durationMs.reason == UnavailableReason::DeviceLost,
+          "DIAG-03 deviceLost readback marks Unavailable(DeviceLost)");
+
+    gpu.OnDeviceLost(105u);
+    Check(gpu.PendingCount() == 0u, "DIAG-03 OnDeviceLost drains all pending queries");
+    GpuPassSample s5{};
+    Check(gpu.FindSampleByFrameAndQuery(104u, 5u, s5) && s5.durationMs.state == MetricState::Unavailable &&
+                  s5.durationMs.reason == UnavailableReason::DeviceLost,
+          "DIAG-03 pending query on DeviceLost recorded as Unavailable(DeviceLost)");
+    Check(gpu.UnavailableSampleCount() == 4u, "DIAG-03 unavailable GPU sample count == 4");
+
+    // 5. CpuProfiler 64-item EventRing DropNewest overflow & GpuTimestampCorrelator 64-pending/64-completed limits.
+    cpu.Reset();
+    for (uint32_t i = 0u; i < CpuProfiler::kEventRingCapacity + 5u; ++i) {
+        const CpuScopeToken tok = cpu.BeginScope("HotPass", static_cast<uint64_t>(i + 1u), 1u,
+                                                 static_cast<uint64_t>(i) * 100000u, static_cast<uint64_t>(i));
+        Check(tok.active, "DIAG-03 CpuProfiler BeginScope succeeds while closing each scope");
+        Check(cpu.EndScope(tok, 1u, static_cast<uint64_t>(i) * 100000u + 50000u) == ErrorCode::Ok,
+              "DIAG-03 CpuProfiler EndScope succeeds");
+    }
+    Check(cpu.EventRing().Size() == CpuProfiler::kEventRingCapacity && cpu.EventRing().DroppedCount() == 5u,
+          "DIAG-03 CpuProfiler 64-item event ring drops newest on overflow and counts drops");
+    const Histogram* hotHist = cpu.FindScopeHistogram("HotPass");
+    Check(hotHist != nullptr && hotHist->Count() == CpuProfiler::kEventRingCapacity + 5u,
+          "DIAG-03 CpuProfiler histogram still aggregates all 69 samples");
+
+    gpu.Reset();
+    for (uint32_t q = 1u; q <= GpuTimestampCorrelator::kMaxPendingQueries; ++q) {
+        Check(gpu.SubmitPass(static_cast<uint64_t>(q), q, "BatchPass", 0u) == ErrorCode::Ok,
+              "DIAG-03 GPU correlator accepts up to 64 pending queries");
+    }
+    Check(gpu.SubmitPass(65u, 65u, "OverflowPass", 0u) == ErrorCode::OutOfCapacity &&
+                  gpu.DroppedSubmissionCount() == 1u,
+          "DIAG-03 GPU correlator rejects 65th pending query with OutOfCapacity and counts drop");
+    for (uint32_t q = 1u; q <= GpuTimestampCorrelator::kMaxPendingQueries; ++q) {
+        GpuReadbackResult rb{};
+        rb.queryId = q;
+        rb.readbackFrameId = static_cast<uint64_t>(q) + 2u;
+        rb.startTicks = 1000u;
+        rb.endTicks = 2000u;
+        rb.timestampPeriodNs = 1000.0;
+        GpuPassSample out{};
+        Check(gpu.CompleteReadback(rb, out) == ErrorCode::Ok && out.submissionFrameId == static_cast<uint64_t>(q),
+              "DIAG-03 GPU correlator drains pending query back to exact submissionFrameId");
+    }
+    // Submit and complete 3 more to exercise 64-item completed ring overwrite.
+    for (uint32_t q = 101u; q <= 103u; ++q) {
+        Check(gpu.SubmitPass(static_cast<uint64_t>(q), q, "WrapPass", 0u) == ErrorCode::Ok,
+              "DIAG-03 GPU submit after drain");
+        GpuReadbackResult rb{};
+        rb.queryId = q;
+        rb.readbackFrameId = static_cast<uint64_t>(q) + 2u;
+        rb.startTicks = 1000u;
+        rb.endTicks = 2500u;
+        rb.timestampPeriodNs = 1000.0;
+        GpuPassSample out{};
+        Check(gpu.CompleteReadback(rb, out) == ErrorCode::Ok, "DIAG-03 GPU complete after drain");
+    }
+    Check(gpu.CompletedSamples().Size() == GpuTimestampCorrelator::kMaxCompletedSamples &&
+                  gpu.CompletedSamples().OverwrittenCount() == 3u,
+          "DIAG-03 GPU 64-item completed ring overwrites oldest and counts overwrites");
+}
+
+struct ReclaimTestState {
+    MemoryPressureController* controller = nullptr;
+    uint32_t callOrder[4]{};
+    uint32_t callCount = 0;
+    uint64_t coldCacheBytes = 0;
+    uint64_t glyphFreeableBytes = 0;
+    uint64_t glyphInFlightGpuBytes = 0;
+    uint64_t pinnedSnapshotBytes = 0;
+    bool testReentrancy = false;
+    ErrorCode reentrancyResult = ErrorCode::Ok;
+};
+
+constexpr uint64_t kMiB = UINT64_C(1024) * 1024u;
+
+ReclaimCallbackResult ReclaimColdAssets(void* userData, const ReclaimRequest& req,
+                                        MemoryTagRegistry& registry) noexcept {
+    ReclaimTestState* st = static_cast<ReclaimTestState*>(userData);
+    st->callOrder[st->callCount++] = 1u;
+    if (st->testReentrancy && st->controller != nullptr) {
+        ReclaimPassSummary nested{};
+        st->reentrancyResult = st->controller->EvaluateAndReclaim(registry, nested);
+    }
+    ReclaimCallbackResult res{};
+    res.requestedReleaseBytes = st->coldCacheBytes;
+    const uint64_t toFree = (st->coldCacheBytes <= req.targetReleaseBytes) ? st->coldCacheBytes : req.targetReleaseBytes;
+    if (toFree > 0 && registry.RecordFree(MemoryTag::Asset, toFree) == ErrorCode::Ok) {
+        st->coldCacheBytes -= toFree;
+        res.reclaimedNowBytes = toFree;
+    }
+    res.pendingFenceBytes = 0;
+    res.status = ErrorCode::Ok;
+    return res;
+}
+
+ReclaimCallbackResult ReclaimGlyphAtlas(void* userData, const ReclaimRequest& req,
+                                        MemoryTagRegistry& registry) noexcept {
+    (void)req;
+    ReclaimTestState* st = static_cast<ReclaimTestState*>(userData);
+    st->callOrder[st->callCount++] = 2u;
+    ReclaimCallbackResult res{};
+    res.requestedReleaseBytes = st->glyphFreeableBytes + st->glyphInFlightGpuBytes;
+    if (st->glyphFreeableBytes > 0 && registry.RecordFree(MemoryTag::GlyphAtlas, st->glyphFreeableBytes) == ErrorCode::Ok) {
+        res.reclaimedNowBytes = st->glyphFreeableBytes;
+        st->glyphFreeableBytes = 0;
+    }
+    // In-flight GPU glyph pages CANNOT be freed early: mark pending fence only!
+    if (st->glyphInFlightGpuBytes > 0) {
+        (void)registry.MarkPendingFence(MemoryTag::GlyphAtlas, st->glyphInFlightGpuBytes);
+        res.pendingFenceBytes = st->glyphInFlightGpuBytes;
+    }
+    res.status = ErrorCode::Ok;
+    return res;
+}
+
+ReclaimCallbackResult ReclaimPinnedUiSnapshots(void* userData, const ReclaimRequest& req,
+                                               MemoryTagRegistry& registry) noexcept {
+    (void)req;
+    (void)registry;
+    ReclaimTestState* st = static_cast<ReclaimTestState*>(userData);
+    st->callOrder[st->callCount++] = 3u;
+    // Both old and new UI snapshots are still referenced -> refuse reclaim cleanly!
+    ReclaimCallbackResult res{};
+    res.requestedReleaseBytes = st->pinnedSnapshotBytes;
+    res.reclaimedNowBytes = 0;
+    res.pendingFenceBytes = 0;
+    res.refusedPinnedObjects = 2u;
+    res.status = ErrorCode::Canceled;
+    return res;
+}
+
+void TestDiag04MemoryAccountingAndReclaim() {
+    MemoryTagRegistry reg;
+
+    // Peak separation test: Scene peaks at 6 MiB then frees to 1 MiB; VFX then peaks at 5 MiB.
+    // Independent peak sum = 11 MiB, simultaneous global high-water MUST be 6 MiB!
+    Check(reg.RecordAlloc(MemoryTag::Scene, 6u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc Scene 6 MiB");
+    Check(reg.RecordFree(MemoryTag::Scene, 5u * kMiB) == ErrorCode::Ok, "DIAG-04 free Scene 5 MiB");
+    Check(reg.RecordAlloc(MemoryTag::VFX, 5u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc VFX 5 MiB");
+    Check(reg.RecordAlloc(MemoryTag::RHI_GPU_Est, 32u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc GPU est 32 MiB");
+
+    const MemoryGlobalSummary peakCheck = reg.GlobalSummary();
+    Check(peakCheck.cpuLiveBytes == 6u * kMiB, "DIAG-04 CPU live == 6 MiB (excludes GPU est)");
+    Check(peakCheck.cpuHighWaterBytes == 6u * kMiB,
+          "DIAG-04 simultaneous global high-water == 6 MiB (not sum of peaks 11 MiB)");
+    Check(peakCheck.gpuEstLiveBytes == 32u * kMiB && peakCheck.gpuEstHighWaterBytes == 32u * kMiB,
+          "DIAG-04 GPU estimate tracked in separate ledger");
+    Check(reg.VerifyAllBalances(), "DIAG-04 all tag balances hold");
+
+    // Reset for Soft/Hard pressure reclaim test.
+    reg.Reset();
+    Check(reg.RecordAlloc(MemoryTag::Core, 4u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc Core 4 MiB");
+    Check(reg.RecordAlloc(MemoryTag::Asset, 3u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc Asset 3 MiB");
+    Check(reg.RecordAlloc(MemoryTag::GlyphAtlas, 4u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc GlyphAtlas 4 MiB");
+    Check(reg.RecordAlloc(MemoryTag::UI, 4u * kMiB) == ErrorCode::Ok, "DIAG-04 alloc UI pinned 4 MiB");
+    Check(reg.RecordAlloc(MemoryTag::Diagnostics, 512u * 1024u) == ErrorCode::Ok,
+          "DIAG-04 alloc Diagnostics 512 KiB");
+    Check(reg.IsDiagnosticsWithinBudget(), "DIAG-04 Diagnostics self-tag <= 8 MiB");
+
+    // Total CPU live = 15.5 MiB -> Hard pressure (>= 14 MiB Hard, >= 10 MiB Soft).
+    MemoryPressureController controller;
+    MemoryBudgetConfig cfg{};
+    cfg.softThresholdBytes = 10u * kMiB;
+    cfg.hardThresholdBytes = 14u * kMiB;
+    Check(controller.Configure(cfg) == ErrorCode::Ok, "DIAG-04 configure soft/hard thresholds");
+    Check(controller.ClassifyPressure(reg) == PressureLevel::Hard, "DIAG-04 classifies Hard pressure at 15.5 MiB");
+    Check(!controller.CanAdmitNonCriticalAllocation(reg, 1u * kMiB),
+          "DIAG-04 rejects non-critical load under Hard pressure");
+
+    ReclaimTestState st{};
+    st.controller = &controller;
+    st.coldCacheBytes = 3u * kMiB;
+    st.glyphFreeableBytes = 2u * kMiB;
+    st.glyphInFlightGpuBytes = 2u * kMiB;
+    st.pinnedSnapshotBytes = 4u * kMiB;
+    st.testReentrancy = true;
+
+    // Register intentionally out-of-order to verify priority sort (10 -> 20 -> 30).
+    Check(controller.RegisterCallback(MemoryTag::UI, 30, "UISnapshots", &ReclaimPinnedUiSnapshots, &st) == ErrorCode::Ok,
+          "DIAG-04 register UI callback prio 30");
+    Check(controller.RegisterCallback(MemoryTag::GlyphAtlas, 20, "GlyphAtlas", &ReclaimGlyphAtlas, &st) == ErrorCode::Ok,
+          "DIAG-04 register GlyphAtlas callback prio 20");
+    Check(controller.RegisterCallback(MemoryTag::Asset, 10, "ColdAssets", &ReclaimColdAssets, &st) == ErrorCode::Ok,
+          "DIAG-04 register Asset callback prio 10");
+
+    ReclaimPassSummary summary{};
+    Check(controller.EvaluateAndReclaim(reg, summary) == ErrorCode::Ok, "DIAG-04 EvaluateAndReclaim completes");
+    Check(st.reentrancyResult == ErrorCode::InvalidState, "DIAG-04 recursive reclaim rejected with InvalidState");
+    Check(st.callCount == 3u && st.callOrder[0] == 1u && st.callOrder[1] == 2u && st.callOrder[2] == 3u,
+          "DIAG-04 callbacks executed in deterministic priority order");
+
+    // Verify the 3 distinct byte figures across reclaim pass:
+    // Asset: req=3MiB, now=3MiB, fence=0
+    // Glyph: req=4MiB, now=2MiB, fence=2MiB
+    // UI:    req=4MiB, now=0,    fence=0, refused=2
+    Check(summary.totalRequestedReleaseBytes == 11u * kMiB, "DIAG-04 total requestedReleaseBytes == 11 MiB");
+    Check(summary.totalReclaimedNowBytes == 5u * kMiB, "DIAG-04 total reclaimedNowBytes == 5 MiB");
+    Check(summary.totalPendingFenceBytes == 2u * kMiB, "DIAG-04 total pendingFenceBytes == 2 MiB");
+    Check(summary.totalRefusedPinnedObjects == 2u && summary.callbacksFailedOrRefused == 1u,
+          "DIAG-04 refused pinned snapshots recorded without freeing");
+
+    // After reclaim: live = 15.5 - 5.0 = 10.5 MiB (still includes 2 MiB pending fence + 4 MiB pinned UI).
+    Check(summary.cpuLiveAfterBytes == 10u * kMiB + 512u * 1024u, "DIAG-04 live after reclaim == 10.5 MiB");
+    Check(summary.cpuPendingFenceAfterBytes == 2u * kMiB, "DIAG-04 pendingFenceBytes still accounted as occupied");
+    Check(reg.TagStats(MemoryTag::UI).liveBytes == 4u * kMiB, "DIAG-04 pinned UI snapshots untouched");
+
+    // Cannot free pending-fence bytes directly via RecordFree (must go through OnFenceCompleted).
+    Check(reg.RecordFree(MemoryTag::GlyphAtlas, 1u * kMiB) == ErrorCode::InvalidState,
+          "DIAG-04 early free of pending-fence bytes rejected");
+
+    // Pending-fence bytes MUST NOT be double-counted as free budget:
+    // 10.5 MiB occupied + 4.0 MiB new request = 14.5 MiB > 14 MiB Hard -> REJECTED!
+    Check(!controller.CanAdmitNonCriticalAllocation(reg, 4u * kMiB),
+          "DIAG-04 pending-fence bytes NOT double-counted as available capacity");
+
+    // Once GPU fence completes, those 2 MiB actually free (10.5 -> 8.5 MiB); now 4 MiB fits (12.5 <= 14 MiB).
+    Check(reg.OnFenceCompleted(MemoryTag::GlyphAtlas, 2u * kMiB) == ErrorCode::Ok, "DIAG-04 fence completed frees 2 MiB");
+    Check(reg.TagStats(MemoryTag::GlyphAtlas).liveBytes == 0u &&
+                  reg.TagStats(MemoryTag::GlyphAtlas).pendingFenceBytes == 0u,
+          "DIAG-04 GlyphAtlas pending & live drained cleanly");
+    Check(controller.CanAdmitNonCriticalAllocation(reg, 4u * kMiB),
+          "DIAG-04 allocation admitted after fence completes");
+    Check(reg.VerifyAllBalances(), "DIAG-04 all balances exact after fence release");
+}
+
+void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
+    // 1. Direct redaction of every secret category.
+    const char* rawSecrets =
+            "auth=Bearer eyJhbGciOiJIUzI1NiJ9.secretPayload token=tok_live_998877 "
+            "password=SuperSecretPass! passwd=\"p@ss with space\" "
+            "card=4111-2222-3333-4444 cvv=842 "
+            "chat=\"Meet behind tavern at midnight\" "
+            "win=C:\\Users\\Alice\\AppData\\Local\\save.dat "
+            "mac=/Users/bob/Desktop/private.key "
+            "lin=/home/carol/.ssh/id_ed25519 safe_code=OK_42";
+
+    char redactedBuf[1024]{};
+    RedactionStats rstats{};
+    const size_t written = RedactText(rawSecrets, redactedBuf, sizeof(redactedBuf), &rstats);
+    const StringView redactedView(redactedBuf, written);
+
+    Check(rstats.tokensRedacted >= 2u, "DIAG-05 auth tokens redacted");
+    Check(rstats.passwordsRedacted >= 2u, "DIAG-05 passwords redacted");
+    Check(rstats.paymentsRedacted >= 2u, "DIAG-05 payment credentials redacted");
+    Check(rstats.chatsRedacted >= 1u, "DIAG-05 chat payload redacted");
+    Check(rstats.pathsRedacted == 3u, "DIAG-05 all 3 personal local paths redacted (Win/macOS/Linux)");
+
+    const char* forbidden[] = {
+            "eyJhbGciOiJIUzI1NiJ9", "secretPayload",       "tok_live_998877", "SuperSecretPass!",
+            "p@ss with space",      "4111-2222-3333-4444", "842",             "Meet behind tavern",
+            "Alice",                "bob/Desktop",         "carol/.ssh",
+    };
+    for (const char* secret : forbidden) {
+        Check(!ContainsSubstring(redactedView, secret), "DIAG-05 secret absent from redacted text");
+    }
+    Check(ContainsSubstring(redactedView, "safe_code=OK_42"), "DIAG-05 non-sensitive payload preserved");
+
+    // 2. StructuredLogger: duplicate rate limiting + sensitive fields redaction.
+    static StructuredLogger logger;
+    logger.Reset();
+    RateLimitConfig rl{};
+    rl.windowMs = 1000u;
+    rl.maxDuplicatesPerWindow = 3u;
+    logger.ConfigureRateLimit(rl);
+
+    const LogField fields[3] = {
+            {"player_chat", "secret player chat text", false},
+            {"payment_card", "card=5500-0000-0000-0004 cvv=123", false},
+            {"custom_secret", "never_persist_me", true},
+    };
+
+    uint32_t emittedInWindow = 0;
+    for (uint64_t i = 0; i < 10; ++i) {
+        if (logger.Log(LogLevel::Error, "Asset", ErrorCode::IOError, "ui.err.asset_timeout",
+                       "Timeout loading C:\\Users\\Alice\\profile.json Bearer jwt_secret_1",
+                       Span<const LogField>(fields, 3), 100u + i * 50u, 10u + i, 20u + i)) {
+            ++emittedInWindow;
+        }
+    }
+    Check(emittedInWindow == 3u, "DIAG-05 rate limit allows 3 duplicates in window");
+    Check(logger.TotalSuppressedDuplicates() == 7u, "DIAG-05 suppresses 7 duplicates in window");
+
+    // Next window emits again and records suppressedSinceLastEmit == 7.
+    Check(logger.Log(LogLevel::Error, "Asset", ErrorCode::IOError, "ui.err.asset_timeout",
+                     "Timeout loading C:\\Users\\Alice\\profile.json Bearer jwt_secret_1",
+                     Span<const LogField>(fields, 3), 1200u, 25u, 40u),
+          "DIAG-05 emits after rate-limit window rolls over");
+    const LogRecord* latest = logger.RecordAt(logger.RecordCount() - 1u);
+    Check(latest != nullptr && latest->suppressedSinceLastEmit == 7u,
+          "DIAG-05 reports suppressed count on rollover");
+    const StringView logLine(latest->serializedLine);
+    Check(!ContainsSubstring(logLine, "secret player chat text") && !ContainsSubstring(logLine, "5500-0000") &&
+                  !ContainsSubstring(logLine, "never_persist_me") && !ContainsSubstring(logLine, "Alice") &&
+                  !ContainsSubstring(logLine, "jwt_secret_1"),
+          "DIAG-05 serialized structured log line contains zero sensitive data");
+    Check(ContainsSubstring(logLine, "loc=ui.err.asset_timeout"),
+          "DIAG-05 error code and localization key separated cleanly");
+
+    // A severity change is a distinct event. Reconfiguration can unblock an event before rollover.
+    logger.Reset();
+    logger.ConfigureRateLimit(RateLimitConfig{1000u, 1u});
+    const auto logRetry = [](LogLevel level, uint64_t now) {
+        return logger.Log(level, "Asset", ErrorCode::IOError, "ui.err.asset_timeout", "retry failed", {}, now);
+    };
+    Check(logRetry(LogLevel::Warn, 1u) && !logRetry(LogLevel::Warn, 2u),
+          "DIAG-05 duplicate warning suppressed");
+    Check(logRetry(LogLevel::Fatal, 3u) && !logRetry(LogLevel::Fatal, 4u),
+          "DIAG-05 warning quota cannot suppress the first fatal error");
+    logger.ConfigureRateLimit(RateLimitConfig{1000u, 2u});
+    LogRecord retry{};
+    Check(logRetry(LogLevel::Warn, 5u) && logger.CopyRecordAt(2u, retry) && retry.suppressedSinceLastEmit == 1u,
+          "DIAG-05 raising the quota reports outstanding warning suppressions immediately");
+    logger.ConfigureRateLimit(RateLimitConfig{0u, 0u});
+    Check(logRetry(LogLevel::Fatal, 6u) && logger.CopyRecordAt(3u, retry) && retry.suppressedSinceLastEmit == 1u,
+          "DIAG-05 disabling rate limiting flushes the matching pending count");
+    logger.ConfigureRateLimit(RateLimitConfig{1000u, 1u});
+    Check(logRetry(LogLevel::Fatal, 7u) && logger.CopyRecordAt(4u, retry) && retry.suppressedSinceLastEmit == 0u &&
+                  logger.TotalSuppressedDuplicates() == 2u,
+          "DIAG-05 no stale quota or double counting after re-enabling");
+    logger.Reset();
+    Check(logger.RecordCount() == 0u && logger.TotalSuppressedDuplicates() == 0u && logRetry(LogLevel::Fatal, 0u),
+          "DIAG-05 new session starts with clear records, quota and suppression totals");
+
+    // 3. Pre-allocated signal-safe FailureCaptureBuffer (first-error latch + redacted summary).
+    static FailureCaptureBuffer capture;
+    capture.Reset();
+    FailureCaptureInput first{};
+    first.errorCode = ErrorCode::DeviceLost;
+    first.signalOrExceptionCode = 11;
+    first.frameId = 88u;
+    first.simTick = 420u;
+    first.worldKey = 7u;
+    first.memoryHighWaterBytes = 12345678u;
+    first.diagnosticsSelfBytes = 262144u;
+    first.buildId = "nova-m4-0.4.0-abc123";
+    first.rawMessage =
+            "GPU fault token=tok_crash_777 password=crash_pw card=4111-1111 cvv=999 "
+            "chat=\"hello world\" /home/dave/dump.bin";
+
+    Check(capture.CaptureSignalSafe(first), "DIAG-05 first failure capture latches");
+    FailureCaptureInput second = first;
+    second.errorCode = ErrorCode::OutOfMemory;
+    second.simTick = 421u;
+    Check(!capture.CaptureSignalSafe(second), "DIAG-05 second failure does not overwrite first");
+    Check(capture.FirstErrorCode() == ErrorCode::DeviceLost && capture.SimTick() == 420u &&
+                  capture.SubsequentAttemptCount() == 1u,
+          "DIAG-05 first error code & tick preserved");
+
+    const StringView summary = capture.SerializedSummary();
+    char expectedFirstErr[32]{};
+    snprintf(expectedFirstErr, sizeof(expectedFirstErr), "first_error=%u",
+             static_cast<unsigned>(ErrorCode::DeviceLost));
+    Check(ContainsSubstring(summary, expectedFirstErr), "DIAG-05 serialized summary includes first_error");
+    Check(ContainsSubstring(summary, "build_id=nova-m4-0.4.0-abc123"), "DIAG-05 summary includes build_id");
+    Check(ContainsSubstring(summary, "tick=420") && ContainsSubstring(summary, "world=7"),
+          "DIAG-05 summary includes tick and world");
+    Check(ContainsSubstring(summary, "mem_high_water=12345678"), "DIAG-05 summary includes memory high-water");
+    Check(!ContainsSubstring(summary, "tok_crash_777") && !ContainsSubstring(summary, "crash_pw") &&
+                  !ContainsSubstring(summary, "4111-1111") && !ContainsSubstring(summary, "999") &&
+                  !ContainsSubstring(summary, "hello world") && !ContainsSubstring(summary, "/home/dave"),
+          "DIAG-05 failure capture serialized output contains ZERO sensitive fields");
+
+    // 4. Residual crash_marker state machine.
+    CrashMarkerRecord marker{};
+    PlatformExitEvidence noEvidence{};
+
+    // Clean shutdown -> CleanSession.
+    CrashMarkerStateMachine::BeginSession(marker, 1u, "nova-m4-0.4.0");
+    CrashMarkerStateMachine::EndSessionCleanly(marker, 500u);
+    Check(CrashMarkerStateMachine::VerifyIntegrity(marker), "DIAG-05 marker checksum valid");
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(marker, noEvidence) == CrashMarkerOutcome::CleanSession,
+          "DIAG-05 clean session classified as CleanSession");
+
+    // Residual marker ALONE -> UnknownInterrupt (NEVER ConfirmedCrash or OsMemoryTermination!).
+    CrashMarkerStateMachine::BeginSession(marker, 2u, "nova-m4-0.4.0");
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(marker, noEvidence) == CrashMarkerOutcome::UnknownInterrupt,
+          "DIAG-05 residual marker alone classifies as UnknownInterrupt (never OOM/crash)");
+
+    // Corrupted checksum -> UnknownInterrupt.
+    CrashMarkerRecord corrupted = marker;
+    corrupted.confirmedCrashFlag = 1; // tampered without recomputing checksum
+    Check(!CrashMarkerStateMachine::VerifyIntegrity(corrupted), "DIAG-05 corrupted marker detected");
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(corrupted, noEvidence) ==
+                  CrashMarkerOutcome::UnknownInterrupt,
+          "DIAG-05 corrupted marker safely falls back to UnknownInterrupt");
+
+    // Confirmed crash (handler flag or WASM trap).
+    CrashMarkerStateMachine::BeginSession(marker, 3u, "nova-m4-0.4.0");
+    CrashMarkerStateMachine::MarkConfirmedCrash(marker, ErrorCode::DeviceLost, 612u);
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(marker, noEvidence) == CrashMarkerOutcome::ConfirmedCrash,
+          "DIAG-05 confirmed crash flag classifies as ConfirmedCrash");
+
+    CrashMarkerStateMachine::BeginSession(marker, 4u, "nova-m4-0.4.0");
+    PlatformExitEvidence wasmTrap{};
+    wasmTrap.hasWasmTrap = true;
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(marker, wasmTrap) == CrashMarkerOutcome::ConfirmedCrash,
+          "DIAG-05 WASM trap evidence classifies as ConfirmedCrash");
+
+    // OS memory termination (requires explicit OS OOM evidence).
+    PlatformExitEvidence osOom{};
+    osOom.osReportedOomKill = true;
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(marker, osOom) == CrashMarkerOutcome::OsMemoryTermination,
+          "DIAG-05 OS OOM evidence classifies as OsMemoryTermination");
+
+    // User close (WM_CLOSE / SIGTERM / host quit).
+    CrashMarkerStateMachine::BeginSession(marker, 5u, "nova-m4-0.4.0");
+    CrashMarkerStateMachine::MarkUserCloseRequested(marker, 700u);
+    Check(CrashMarkerStateMachine::ClassifyResidualMarker(marker, noEvidence) == CrashMarkerOutcome::UserClosed,
+          "DIAG-05 user close signal classifies as UserClosed");
+
+    // 5. Hardening regressions: multi-pair Cookie, user_payload, JSON-escaped/file:// paths,
+    //    URL credentials, bare JWT, embedded NUL, truncation canary, logger ring overwrite count,
+    //    FailureCaptureBuffer reset semantics, CrashMarker padding invariance & crash-vs-clean precedence.
+    {
+        const char* extendedSecrets =
+                "Cookie: theme=dark; sid=RAW_SESSION_SECRET_98765; pref=1\n"
+                "Set-Cookie: Path=/; session_val=TOP_SECRET_COOKIE; HttpOnly\n"
+                "user_payload=\"PRIVATE_USER_PAYLOAD_XYZ\" chat_message=\"SECRET_CHAT_99\" "
+                "{\"p\":\"C:\\\\Users\\\\EscapedAlice\\\\AppData\\\\save.dat\"} "
+                "url=file:///Users/uri_bob/key.pem file:///home/uri_carol/.ssh/id_ed25519 "
+                "conn=https://alice:TopSecretPass99@api.example.com/v1?ok=1 "
+                "bare=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c "
+                "keep_ok=SAFE_77";
+        char extOut[1024]{};
+        RedactionStats extStats{};
+        const size_t extLen = RedactText(extendedSecrets, extOut, sizeof(extOut), &extStats);
+        const StringView extView(extOut, extLen);
+        const char* mustAbsent[] = {
+                "RAW_SESSION_SECRET_98765",
+                "TOP_SECRET_COOKIE",
+                "PRIVATE_USER_PAYLOAD_XYZ",
+                "SECRET_CHAT_99",
+                "EscapedAlice",
+                "uri_bob",
+                "uri_carol",
+                "TopSecretPass99",
+                "eyJzdWIi",
+                "SflKxwRJSMeKKF2QT4",
+        };
+        for (const char* s : mustAbsent) {
+            Check(!ContainsSubstring(extView, s), "DIAG-05 extended secret absent from redacted output");
+        }
+        Check(ContainsSubstring(extView, "@api.example.com/v1?ok=1"), "DIAG-05 URL host preserved after cred redact");
+        Check(ContainsSubstring(extView, "keep_ok=SAFE_77"), "DIAG-05 trailing safe key preserved");
+        Check(extStats.Total() >= 8u, "DIAG-05 extended redaction stats recorded");
+
+        // Embedded NUL sanitization & truncation canary bounds (cap = 0, 1, 2, 16, 64).
+        const char withNul[] = {'o', 'k', '\0', 't', 'o', 'k', 'e', 'n', '=', 'S', 'E', 'C', 'R', 'E', 'T', '9', '9'};
+        char nulOut[64]{};
+        const size_t nulLen = RedactText(StringView(withNul, sizeof(withNul)), nulOut, sizeof(nulOut));
+        Check(nulLen == strlen(nulOut), "DIAG-05 embedded NUL sanitized with zero C-string truncation");
+        Check(!ContainsSubstring(StringView(nulOut, nulLen), "SECRET99"), "DIAG-05 secret after embedded NUL redacted");
+
+        char canaryBuf[80];
+        const size_t caps[] = {0u, 1u, 2u, 16u, 64u};
+        for (size_t capSize : caps) {
+            memset(canaryBuf, 'K', sizeof(canaryBuf));
+            const size_t n = RedactText(extendedSecrets, canaryBuf, capSize);
+            if (capSize == 0u) {
+                Check(n == 0u && canaryBuf[0] == 'K', "DIAG-05 cap=0 writes zero bytes");
+            } else {
+                Check(n < capSize && canaryBuf[n] == '\0' && canaryBuf[capSize] == 'K',
+                      "DIAG-05 truncation bounded, NUL-terminated, canary intact");
+                Check(!ContainsSubstring(StringView(canaryBuf, n), "RAW_SESSION_SECRET_98765"),
+                      "DIAG-05 truncated buffer leaks zero secret bytes");
+            }
+        }
+
+        // StructuredLogger: user_payload field redaction, null Span guard, ring overflow overwritten count.
+        logger.Reset();
+        logger.ConfigureRateLimit(RateLimitConfig{0u, 0u});
+        const LogField payloadFields[2] = {
+                {"user_payload", "NEVER_DUMP_USER_PAYLOAD", false},
+                {"note\nforged", StringView(withNul, sizeof(withNul)), false},
+        };
+        Check(logger.Log(LogLevel::Warn, "Net", ErrorCode::IOError, "loc.net", "Cookie: a=1; sid=LEAK_COOKIE_42",
+                         Span<const LogField>(payloadFields, 2), 10u, 1u, 1u),
+              "DIAG-05 logger emits with user_payload and Cookie");
+        LogRecord snapRec{};
+        Check(logger.CopyRecordAt(0u, snapRec), "DIAG-05 CopyRecordAt retrieves sanitized record");
+        const StringView snapLine(snapRec.serializedLine);
+        Check(!ContainsSubstring(snapLine, "NEVER_DUMP_USER_PAYLOAD") && !ContainsSubstring(snapLine, "LEAK_COOKIE_42") &&
+                      !ContainsSubstring(snapLine, "SECRET99") && !ContainsSubstring(snapLine, "\n"),
+              "DIAG-05 logger sanitized Cookie, user_payload, embedded NUL, and newline key");
+        // Null Span fields guard + 49 additional logs -> 50 total, 32 kept, 18 overwritten.
+        for (uint32_t i = 0; i < 49u; ++i) {
+            Check(logger.Log(LogLevel::Info, "Ring", ErrorCode::Ok, "", "msg", Span<const LogField>(nullptr, 2),
+                             100u + i, i, i),
+                  "DIAG-05 logger handles null Span fields safely and bounds ring");
+        }
+        Check(logger.TotalEmitted() == 50u && logger.RecordCount() == StructuredLogger::kMaxRecords &&
+                      logger.OverwrittenRecordCount() == 18u,
+              "DIAG-05 logger records exact overwritten count (18) on ring saturation");
+
+        // FailureCaptureBuffer: empty getters after Reset, oversized secret redaction.
+        capture.Reset();
+        Check(!capture.HasCapturedFailure() && capture.SerializedSummary().IsEmpty() &&
+                      capture.RedactedMessage().IsEmpty() && capture.FirstErrorCode() == ErrorCode::Ok,
+              "DIAG-05 FailureCaptureBuffer getters empty after Reset");
+        FailureCaptureInput extCap = first;
+        extCap.rawMessage = extendedSecrets;
+        Check(capture.CaptureSignalSafe(extCap), "DIAG-05 FailureCaptureBuffer re-latches after Reset");
+        Check(!ContainsSubstring(capture.SerializedSummary(), "RAW_SESSION_SECRET_98765") &&
+                      !ContainsSubstring(capture.SerializedSummary(), "PRIVATE_USER_PAYLOAD_XYZ") &&
+                      !ContainsSubstring(capture.SerializedSummary(), "TopSecretPass99"),
+              "DIAG-05 FailureCaptureBuffer redacts Cookie/user_payload/URL creds");
+
+        // CrashMarkerRecord: padding byte invariance & ConfirmedCrash cannot be masked by EndSessionCleanly.
+        CrashMarkerRecord padA{};
+        CrashMarkerRecord padB{};
+        memset(static_cast<void*>(&padA), 0xAA, sizeof(padA));
+        memset(static_cast<void*>(&padB), 0x55, sizeof(padB));
+        CrashMarkerStateMachine::BeginSession(padA, 77u, "nova-pad-test");
+        CrashMarkerStateMachine::BeginSession(padB, 77u, "nova-pad-test");
+        Check(padA.checksum == padB.checksum && CrashMarkerStateMachine::VerifyIntegrity(padA),
+              "DIAG-05 CrashMarker checksum invariant to prior memory contents");
+        // Flip padding byte at offset 86 (after uint16_t firstErrorCode at offset 84..85).
+        CrashMarkerRecord padDirty = padA;
+        reinterpret_cast<unsigned char*>(&padDirty)[86] ^= 0xFFu;
+        Check(CrashMarkerStateMachine::VerifyIntegrity(padDirty),
+              "DIAG-05 CrashMarker ComputeChecksum ignores uninitialized struct padding bytes");
+
+        CrashMarkerRecord crashThenClean{};
+        CrashMarkerStateMachine::BeginSession(crashThenClean, 88u, "nova-crash-clean");
+        CrashMarkerStateMachine::MarkConfirmedCrash(crashThenClean, ErrorCode::DeviceLost, 900u);
+        CrashMarkerStateMachine::EndSessionCleanly(crashThenClean, 901u);
+        Check(CrashMarkerStateMachine::VerifyIntegrity(crashThenClean),
+              "DIAG-05 CrashMarker integrity preserved after crash+clean");
+        Check(CrashMarkerStateMachine::ClassifyResidualMarker(crashThenClean, noEvidence) ==
+                      CrashMarkerOutcome::ConfirmedCrash,
+              "DIAG-05 EndSessionCleanly never masks an already ConfirmedCrash");
+
+        // 6. C23-01 Identity validation, lossless dual-uint32 64-bit sessionId, strict buildId bounds,
+        //    marker integrity breakdown, 33rd log wrap, Warn-quota vs Fatal & FailureCaptureBuffer,
+        //    worldKey separation, and redact-before-truncate boundary guard.
+        const uint64_t hiSessionId = UINT64_C(0xF123456789ABCDEF);
+        const SessionIdParts parts = SplitSessionId64(hiSessionId);
+        Check(parts.low == 0x89ABCDEFu && parts.high == 0xF1234567u &&
+                      CombineSessionId64(parts.low, parts.high) == hiSessionId,
+              "C23-01 SplitSessionId64/CombineSessionId64 lossless round-trip above 2^53");
+        Check(!IsValidSessionId(0u) && IsValidSessionId(hiSessionId), "C23-01 zero sessionId rejected");
+
+        char exact63[64]{};
+        memset(exact63, 'b', 63u);
+        exact63[63] = '\0';
+        char over64[65]{};
+        memset(over64, 'c', 64u);
+        over64[64] = '\0';
+        const char embeddedNulBuild[] = {'b', 'l', 'd', '\0', '1'};
+        Check(IsValidBuildId(StringView(exact63, 63u)), "C23-01 63-byte buildId accepted");
+        Check(!IsValidBuildId(StringView()), "C23-01 empty buildId rejected");
+        Check(!IsValidBuildId(StringView(over64, 64u)), "C23-01 64-byte buildId rejected without truncation");
+        Check(!IsValidBuildId(StringView(embeddedNulBuild, sizeof(embeddedNulBuild))),
+              "C23-01 buildId with embedded NUL rejected");
+        Check(!IsValidBuildId("build\nforged"), "C23-01 buildId with newline rejected");
+        Check(ValidateSessionIdentity(SessionIdentity{"game_alpha", StringView(exact63, 63u), hiSessionId}) ==
+                      ErrorCode::Ok,
+              "C23-01 valid SessionIdentity accepted");
+        Check(ValidateSessionIdentity(SessionIdentity{"", "nova-1", hiSessionId}) == ErrorCode::InvalidArgument &&
+                      ValidateSessionIdentity(SessionIdentity{"game_alpha", StringView(over64, 64u), hiSessionId}) ==
+                              ErrorCode::InvalidArgument &&
+                      ValidateSessionIdentity(SessionIdentity{"game_alpha", "nova-1", 0u}) ==
+                              ErrorCode::InvalidArgument,
+              "C23-01 invalid SessionIdentity rejected");
+
+        CrashMarkerRecord badMarker{};
+        Check(CrashMarkerStateMachine::TryBeginSession(badMarker, 0u, "nova-1") == ErrorCode::InvalidArgument &&
+                      !CrashMarkerStateMachine::VerifyIntegrity(badMarker),
+              "C23-01 TryBeginSession rejects sessionId==0 and leaves record invalid");
+        Check(CrashMarkerStateMachine::TryBeginSession(badMarker, hiSessionId, StringView(over64, 64u)) ==
+                              ErrorCode::InvalidArgument &&
+                      !CrashMarkerStateMachine::VerifyIntegrity(badMarker),
+              "C23-01 TryBeginSession rejects >63B buildId without silently truncating");
+        Check(CrashMarkerStateMachine::TryBeginSession(badMarker, hiSessionId,
+                                                       StringView(embeddedNulBuild, sizeof(embeddedNulBuild))) ==
+                              ErrorCode::InvalidArgument &&
+                      !CrashMarkerStateMachine::VerifyIntegrity(badMarker),
+              "C23-01 TryBeginSession rejects embedded-NUL buildId");
+        // Calling MarkConfirmedCrash / EndSessionCleanly on an invalid marker MUST NOT forge a valid checksum.
+        CrashMarkerStateMachine::MarkConfirmedCrash(badMarker, ErrorCode::DeviceLost, 10u);
+        CrashMarkerStateMachine::EndSessionCleanly(badMarker, 11u);
+        Check(!CrashMarkerStateMachine::VerifyIntegrity(badMarker),
+              "C23-01 mutators cannot forge validity onto an invalid CrashMarkerRecord");
+
+        // InspectIntegrity catches forged-checksum invalid identity/flags records.
+        CrashMarkerRecord valid63{};
+        Check(CrashMarkerStateMachine::TryBeginSession(valid63, hiSessionId, StringView(exact63, 63u)) ==
+                              ErrorCode::Ok &&
+                      CrashMarkerStateMachine::InspectIntegrity(valid63) == CrashMarkerIntegrityStatus::Valid,
+              "C23-01 TryBeginSession accepts exact 63-byte buildId + full 64-bit sessionId");
+        {
+            CrashMarkerRecord forgedZeroSid = valid63;
+            forgedZeroSid.sessionId = 0u;
+            forgedZeroSid.checksum = CrashMarkerStateMachine::ComputeChecksum(forgedZeroSid);
+            Check(CrashMarkerStateMachine::InspectIntegrity(forgedZeroSid) ==
+                          CrashMarkerIntegrityStatus::InvalidSessionId &&
+                          !CrashMarkerStateMachine::VerifyIntegrity(forgedZeroSid),
+                  "C23-01 forged-checksum sessionId==0 rejected as InvalidSessionId");
+
+            CrashMarkerRecord forgedBadBuild = valid63;
+            memset(forgedBadBuild.buildId, 'X', sizeof(forgedBadBuild.buildId)); // missing NUL terminator
+            forgedBadBuild.checksum = CrashMarkerStateMachine::ComputeChecksum(forgedBadBuild);
+            Check(CrashMarkerStateMachine::InspectIntegrity(forgedBadBuild) ==
+                          CrashMarkerIntegrityStatus::InvalidBuildId,
+                  "C23-01 non-NUL-terminated buildId rejected as InvalidBuildId");
+
+            CrashMarkerRecord forgedTrail = valid63;
+            forgedTrail.buildId[4] = '\0';
+            forgedTrail.buildId[5] = 'Z'; // non-zero trailing garbage after NUL
+            forgedTrail.checksum = CrashMarkerStateMachine::ComputeChecksum(forgedTrail);
+            Check(CrashMarkerStateMachine::InspectIntegrity(forgedTrail) ==
+                          CrashMarkerIntegrityStatus::InvalidBuildId,
+                  "C23-01 trailing non-zero garbage after buildId NUL rejected");
+
+            CrashMarkerRecord forgedFlags = valid63;
+            forgedFlags.active = 1u;
+            forgedFlags.cleanShutdown = 1u;
+            forgedFlags.checksum = CrashMarkerStateMachine::ComputeChecksum(forgedFlags);
+            Check(CrashMarkerStateMachine::InspectIntegrity(forgedFlags) ==
+                          CrashMarkerIntegrityStatus::InvalidFlags,
+                  "C23-01 contradictory active+cleanShutdown flags rejected as InvalidFlags");
+        }
+
+        // Default quota (3 / 1000ms): Warn hits quota -> Fatal with SAME template still emitted AND
+        // FailureCaptureBuffer unaffected; worldKey recorded separately; exact 33rd log wraps ring.
+        logger.Reset();
+        logger.ConfigureRateLimit(RateLimitConfig{1000u, 3u});
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const bool ok = logger.Log(LogLevel::Warn, "Render", ErrorCode::DeviceLost, "loc.gpu.warn",
+                                       "gpu_retry_template", {}, 5000u + i * 50u, 100u + i, 200u, 777u);
+            Check(ok == (i < 3u), "C23-01 Warn emits 3 times then suppresses 4th within 1000ms");
+        }
+        Check(logger.Log(LogLevel::Fatal, "Render", ErrorCode::DeviceLost, "loc.gpu.fatal", "gpu_retry_template", {},
+                         5200u, 104u, 200u, 777u),
+              "C23-01 Fatal with same template as rate-limited Warn is still emitted");
+        LogRecord fatalRec{};
+        Check(logger.CopyRecordAt(3u, fatalRec) && fatalRec.level == LogLevel::Fatal && fatalRec.frameId == 104u &&
+                      fatalRec.simTick == 200u && fatalRec.worldKey == 777u &&
+                      ContainsSubstring(StringView(fatalRec.serializedLine), "frame=104 tick=200 world=777"),
+              "C23-01 LogRecord separates frameId, simTick, and worldKey independently");
+
+        // Exact 33rd log check (currently 4 records emitted; add 28 distinct -> 32, 0 overwrites; 33rd -> 1 overwrite).
+        for (uint32_t i = 4u; i < 32u; ++i) {
+            char cat[16]{};
+            snprintf(cat, sizeof(cat), "Wrap_%02u", static_cast<unsigned>(i));
+            Check(logger.Log(LogLevel::Info, cat, ErrorCode::Ok, "", "fill", {}, 6000u + i, i, i, 888u),
+                  "C23-01 fill ring up to 32 records");
+        }
+        Check(logger.RecordCount() == 32u && logger.OverwrittenRecordCount() == 0u,
+              "C23-01 32nd log has 0 overwrites");
+        Check(logger.Log(LogLevel::Info, "Wrap_32", ErrorCode::Ok, "", "overflow33", {}, 7000u, 33u, 33u, 999u),
+              "C23-01 33rd log accepted with oldest eviction");
+        LogRecord newest33{};
+        Check(logger.RecordCount() == 32u && logger.OverwrittenRecordCount() == 1u &&
+                      logger.CopyRecordAt(31u, newest33) && newest33.worldKey == 999u &&
+                      strcmp(newest33.category, "Wrap_32") == 0,
+              "C23-01 33rd log increments OverwrittenRecordCount==1 and keeps newest via CopyRecordAt");
+
+        // FailureCaptureBuffer redact-before-truncate boundary test (secret straddling byte 511 limit).
+        capture.Reset();
+        char boundaryMsg[640]{};
+        memset(boundaryMsg, 'p', 495u);
+        memcpy(boundaryMsg + 495u, " token=BOUNDARY_SECRET_99999 C:\\Users\\BoundaryAlice\\k.pem", 56u);
+        boundaryMsg[495u + 56u] = '\0';
+        FailureCaptureInput boundaryCap = first;
+        boundaryCap.rawMessage = StringView(boundaryMsg, 495u + 56u);
+        Check(capture.CaptureSignalSafe(boundaryCap), "C23-01 boundary redact-before-truncate latches");
+        Check(capture.RedactedMessage().Size() < FailureCaptureBuffer::kRedactedMessageCapacity &&
+                      capture.SerializedSummary().Size() < FailureCaptureBuffer::kSerializedSummaryCapacity,
+              "C23-01 message < 512B and summary < 1536B with NUL terminator");
+        Check(!ContainsSubstring(capture.RedactedMessage(), "BOUNDARY_SECRET") &&
+                      !ContainsSubstring(capture.RedactedMessage(), "BoundaryAlice") &&
+                      !ContainsSubstring(capture.SerializedSummary(), "BOUNDARY_SECRET") &&
+                      !ContainsSubstring(capture.SerializedSummary(), "BoundaryAlice") &&
+                      capture.LastRedactionStats().tokensRedacted >= 1u &&
+                      capture.LastRedactionStats().pathsRedacted >= 1u,
+              "C23-01 secret straddling 511B truncation boundary redacted before truncation with zero leak");
+    }
+}
+
+} // namespace
+
+int main() {
+    HeapAllocator allocator;
+    MemoryTagRegistry memRegistry;
+
+    TestDiag01ProfileAndAssertions();
+    TestDiag02DebugDraw(allocator, memRegistry);
+    TestDiag03TelemetryAndGpuCorrelation();
+    TestDiag04MemoryAccountingAndReclaim();
+    TestDiag05LogRedactionFailureCaptureAndCrashMarker();
+
+    const uint64_t leaks = allocator.ActiveCount() + allocator.ActiveBytes() + allocator.InvalidDeallocationCount() +
+                           allocator.CrossContextDeallocationCount();
+    Check(leaks == 0u, "GLOBAL zero allocator leaks");
+
+    printf("NOVA_DIAGNOSTICS_TESTS profile=%s groups=5 checks=%d failures=%d leaks=%llu\n",
+           BuildProfileName(CurrentBuildProfile()), g_checks, g_failures, static_cast<unsigned long long>(leaks));
+    return (g_failures == 0 && leaks == 0u) ? 0 : 1;
+}

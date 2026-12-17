@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NovaEngine PROBE-08 Real WebGL2 GPU Capture</title>
+</head>
+<body>
+<canvas id="nova-webgl2-fixture" width="256" height="256"></canvas>
+<script src="probe08_gpu.js"></script>
+<script>
+(async () => {
+    const logs = [];
+    const payload = {
+        agent: navigator.userAgent,
+        version: "",
+        renderer: "",
+        vendor: "",
+        glError: -1,
+        lost: true,
+        rc: -1,
+        reportJson: "",
+        logs,
+        error: null,
+    };
+
+    try {
+        const canvas = document.getElementById("nova-webgl2-fixture");
+        const mod = await createNovaProbe08Gpu({
+            print: (s) => logs.push(String(s)),
+            printErr: (s) => logs.push("[stderr] " + String(s)),
+        });
+
+        payload.rc = mod._probe08_run();
+        const ptr = mod._probe08_report_ptr();
+        const len = mod._probe08_report_len();
+        if (ptr && len > 0) {
+            const bytes = new Uint8Array(mod.HEAPU8.buffer, ptr, len);
+            payload.reportJson = new TextDecoder("utf-8").decode(bytes);
+        }
+        const gl = canvas.getContext("webgl2");
+        if (gl) {
+            const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+            payload.version = String(gl.getParameter(gl.VERSION) || "");
+            payload.vendor = dbg ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || "") : "";
+            payload.renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : "";
+            payload.glError = gl.getError();
+            payload.lost = gl.isContextLost();
+        }
+    } catch (err) {
+        payload.error = String(err && err.stack ? err.stack : err);
+    }
+
+    await fetch("/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+    });
+})();
+</script>
+</body>
+</html>

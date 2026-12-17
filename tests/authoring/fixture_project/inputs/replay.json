@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "seed": 42,
+  "fixedHz": 60,
+  "ticks": 24,
+  "locale": "en-US",
+  "events": [
+    {"tick": 2, "action": "hit"},
+    {"tick": 5, "action": "hit"},
+    {"tick": 9, "action": "hit"},
+    {"tick": 14, "action": "hit"},
+    {"tick": 20, "action": "hit"}
+  ]
+}

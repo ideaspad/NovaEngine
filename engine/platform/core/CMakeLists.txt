@@ -1,0 +1,4 @@
+add_library(nova_platform_core STATIC host.cpp)
+target_link_libraries(nova_platform_core PUBLIC nova_foundation)
+target_include_directories(nova_platform_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+nova_apply_own_target_options(nova_platform_core)

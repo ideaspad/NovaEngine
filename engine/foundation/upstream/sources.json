@@ -1,0 +1,49 @@
+{
+  "godot": {
+    "ref": "4.5.1-stable",
+    "commit": "f62fdbde15035c5576dad93e586201f4d41ef0cb",
+    "sha256": {
+      "core/typedefs.h": "22ba96fa63df721c55c5fce50e485de89ef28de74dedeb1a4bee16a570c06bd6",
+      "core/templates/ring_buffer.h": "2642657572ff9178fef82836eddbcb99bc57e0ace38c4a151c94d7a7ea946cf0",
+      "LICENSE.txt": "b0435e3b3e4e55238f05f4b306f30524a1b2e20147810d436eaa554fa6855c80"
+    },
+    "reviewed_headers": {
+      "core/math/math_defs.h": "4020e1e8f94b99001ad870aa6031d70b11a7386f7e421e6d4caebdd585da871f",
+      "core/math/math_funcs.h": "8d3cbb6e911894f86c1ada7341bb48a63b624293003470aaafefa615f6313090",
+      "core/math/random_pcg.h": "ff58558e27799dbad32f6a9e32fd275f58c2c0fbda303d60a4dc762d4c782289",
+      "core/math/rect2.h": "e276d7905a63b642e964d81850f217e201733c6852b8659ac4916b77fbff7702",
+      "core/math/vector2.h": "2290075836f7e4e2e4cd21edff9d350734e866748af7eeadc0110ed5a6efec60",
+      "core/object/worker_thread_pool.h": "726f1fdaf1fadf874dcd77e974f6271c87d2e24cc2a4262d95ad21af3f9482b6",
+      "core/os/memory.h": "1e5bf74e20a64a24090f0b1fcdc7c01b01ddddff09c9bacdba5da4830c8b61e7",
+      "core/string/string_name.h": "5147115da18ddd84795588a2b52e87f8c19027e181f2a80b133c1c880d444c8c",
+      "core/string/ustring.h": "b0a6b243eaa58399ac4d35270e186ca89cf9817f119a719eb4b4ee10734ecc1a",
+      "core/templates/bit_field.h": "1a8eff9a2ee9b65288c282f1804dab33393761edb96018e1ba53c43810334665",
+      "core/templates/cowdata.h": "05ffe68ea02497643071c04dbbf92c9c83c814be47ed4fc99c17bd26b988c792",
+      "core/templates/hash_map.h": "7034ed8278a0a887332633fa740b74c324a0538ef3d89458fbd071c1910ba97d",
+      "core/templates/hashfuncs.h": "3908acaa9c9b3c0ccc2074affa7ce88df2a139ea9410dc29664d806b1a12a077",
+      "core/templates/local_vector.h": "9572f6abf1d061b5ebc9c569c8c7f43d1c8ed83f141dbf3f08fd6e68652cd75f",
+      "core/templates/lru.h": "0db61e89fd3ff9e1f3581c62c37695fc365cfa95e5e2a6e593ab4e6a2d8ecc38",
+      "core/templates/paged_allocator.h": "dd0119295787f7aca86c48299d67c8a78ec27eda0b70111fb8597e0c989dcdc8",
+      "core/templates/rb_map.h": "19b675aa940a34ba7f2615557c72431a7ce5f426377647049d06eef3242c59ea",
+      "core/templates/rid_owner.h": "4a2f8de18856962e5807e9a18a46767bf11f92f07a840deb272fff621f1e5d6b",
+      "core/templates/safe_refcount.h": "39e75deb4091431b6cba74b307b1b6092c090157433cd5b6c412dd01fe27c7e0",
+      "core/templates/self_list.h": "796fedf727c46f93a500ca8593dea0f35f5f13679d56d3c18885ed870eaf3fdb",
+      "core/templates/sort_array.h": "8607f98156aa4ab392f4bc6c3710f6721a910c5f8eca8a393b535a68fce5c483",
+      "core/templates/span.h": "fc9387849cc3d4bb599607b39a5995dee4ba5e6efa515ea89f558d0f7d8e343a",
+      "core/templates/vector.h": "aef8afcdfdfa43167286f3a243d2a619cee05afc7c874836432ab6309d49e06e"
+    }
+  },
+  "RmlUi": {
+    "commit": "58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad",
+    "sha256": {
+      "RmlUi/Config/Config.h": "7cd882259b43868c89aab1eeb535552b6abafb9a52a1aed415dacff60487549c",
+      "RmlUi/Core/Containers/itlib/flat_map.hpp": "f184423ea40807e4b4235a84ad577b991211fed2ee70d1bb4ab0ee0e8102b989",
+      "RmlUi/Core/Containers/itlib/flat_set.hpp": "1c77b349a03095b9ef55b0fd11c06bd32a9c3213960b537151f92856af8a307e",
+      "RmlUi/Core/Containers/robin_hood.h": "4d6afc06de7c462b70c48d5dd000ec66c38edd653a56ac1130e83dc63248f5da",
+      "RmlUi/Core/Debug.h": "72400df450081c95d1723c529e147def5e55722bf8ee3e0db437bea901458910",
+      "RmlUi/Core/Header.h": "01c30b37fa2315271903cc4d6e2c6d624ce7b738d4de3b9ab5b3e8c24b4a029e",
+      "RmlUi/Core/Platform.h": "9f038c1a5016961c252fd27337dacb49f041ec0dcb4fc08c7599f17ae7e7fa12",
+      "RmlUi/Core/Span.h": "7a3c23bbaccc0ea0eb1dccd435aece2691c3bc5e465cd773a108a44d6418d074"
+    }
+  }
+}

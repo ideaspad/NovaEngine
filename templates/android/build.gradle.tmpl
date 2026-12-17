@@ -1,0 +1,16 @@
+// NovaEngine Android Gradle Template (EXPORT-05)
+// BuildId: {{BUILD_ID}} | Profile: {{PROFILE}}
+android {
+    compileSdk 34
+    defaultConfig {
+        applicationId "com.novaengine.{{PROJECT_NAME}}"
+        minSdk 26
+        targetSdk 34
+        ndk {
+            abiFilters "arm64-v8a", "armeabi-v7a"
+        }
+    }
+    // NOVA_OVERLAY_BEGIN:android_gradle_ext
+    // Project-specific signingConfig references come from external secret store only.
+    // NOVA_OVERLAY_END:android_gradle_ext
+}

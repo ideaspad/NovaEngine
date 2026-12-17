@@ -1,0 +1,227 @@
+#pragma once
+#include "action_map.hpp"
+#include "screen_adapter.hpp"
+
+namespace nova::input {
+enum class InputSource : uint8_t { Live, RawReplay, LogicalReplay };
+enum class ContextBlockMode : uint8_t { PassThrough, ConsumeMatched, BlockLower };
+enum class RebindState : uint8_t { Idle, WaitingDown, WaitingUp, Applied, Conflict, Canceled };
+enum class EdgeKind : uint8_t { Press, Release, Cancel };
+enum class StepPhase : uint8_t { Idle, CandidateOpen, RollbackPendingRetry };
+inline constexpr uint32_t kMaxCaptures = 32;
+inline constexpr uint32_t kMaxContexts = 16;
+inline constexpr uint32_t kMaxUiCommands = 64;
+struct Edge {
+    ActionId action = 0;
+    uint64_t sequence = 0;
+    EdgeKind kind{};
+    bool operator==(const Edge&) const = default;
+};
+// Pure value-type candidate UI business command staged without linking RmlUi or engine/ui.
+struct UiCommandRecord {
+    uint64_t world = 0;
+    uint64_t targetTick = 0;
+    uint64_t sourceSequence = 0;
+    uint64_t target = 0;
+    uint32_t commandId = 0;
+    uint32_t flags = 0;
+    int64_t arg0 = 0;
+    int64_t arg1 = 0;
+    bool operator==(const UiCommandRecord&) const = default;
+};
+struct RouterMetrics {
+    uint64_t bindingsVisited = 0;
+    uint64_t lateEvents = 0;
+    uint64_t hitTestCalls = 0;
+    uint64_t pointerCallbacks = 0;
+    uint64_t recordCallbacks = 0;
+    uint64_t uiCommandCallbacks = 0;
+    uint64_t edgeOverflowResyncs = 0;
+    uint64_t captureOverflowResyncs = 0;
+    uint64_t uiCommandOverflows = 0;
+    uint32_t queueHighWater = 0;
+};
+struct RouterMemoryReport {
+    InputScope scope{};
+    uint32_t deviceLimit = kDeviceLimit;
+    uint32_t padLimit = kPadLimit;
+    uint32_t captureLimit = kMaxCaptures;
+    uint32_t contextLimit = kMaxContexts;
+    uint32_t actionLimit = kMaxActions;
+    uint32_t bindingLimit = kMaxBindings;
+    uint32_t edgeLimit = 4096;
+    uint32_t uiCommandLimit = kMaxUiCommands;
+    uint32_t queueCapacity = 0;
+    uint64_t rawEventBytes = sizeof(RawEvent);
+    uint64_t queueBufferBytes = 0;
+    uint64_t routerStateBytes = 0;
+    uint64_t actionFrameBytes = 0;
+    uint64_t actionMapBytes = 0;
+    uint64_t totalRouterBytes = 0;
+    uint32_t peakDeviceCount = 0;
+    uint32_t peakCaptureCount = 0;
+    uint32_t peakContextCount = 0;
+    uint32_t peakEdgeCount = 0;
+    uint32_t peakUiCommandCount = 0;
+    uint32_t queueHighWater = 0;
+};
+struct ActionSnapshot {
+    ActionId action = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t heldTicks = 0;
+    bool held = false;
+    bool justPressed = false;
+    bool justReleased = false;
+    bool buffered = false;
+    bool pointer = false;
+    bool operator==(const ActionSnapshot&) const = default;
+    Vec2 Value() const {
+        float scale = pointer ? 256.0f : 32767.0f;
+        return {float(x) / scale, float(y) / scale};
+    }
+};
+struct RouterState;
+class ActionFrame {
+public:
+    InputScope Scope() const {
+        return m_scope;
+    }
+    uint64_t Tick() const {
+        return m_tick;
+    }
+    Span<const ActionSnapshot> Actions() const {
+        return {m_actions, m_count};
+    }
+    Span<const Edge> Edges() const {
+        return {m_edges, m_edgeCount};
+    }
+    const ActionSnapshot* Find(ActionId id) const;
+
+private:
+    friend struct RouterState;
+    static constexpr uint32_t kEdgeCapacity = 4096;
+    InputScope m_scope{};
+    uint64_t m_tick = 0;
+    uint32_t m_edgeCount = 0;
+    uint32_t m_count = 0;
+    ActionSnapshot m_actions[kMaxActions]{};
+    Edge m_edges[kEdgeCapacity]{};
+};
+struct PointerEvent {
+    DeviceId device{};
+    uint64_t pointer = 0;
+    uint64_t target = 0; // Zero denotes the game surface.
+    Vec2 logical{};
+    EventKind kind{};
+    uint64_t sequence = 0;
+    uint64_t tick = 0;
+    uint32_t code = 0;
+    bool clickEligible = false;
+};
+struct RouteHooks {
+    void* context = nullptr;
+    uint64_t (*hitTest)(void*, Vec2) = nullptr;
+    void (*pointer)(void*, const PointerEvent&) = nullptr;
+    void (*record)(void*, const RawEvent&) = nullptr;
+    bool (*emitUiCommand)(void*, const PointerEvent&, UiCommandRecord&) = nullptr;
+};
+struct InputContext {
+    int32_t priority = 0;
+    ContextBlockMode mode = ContextBlockMode::PassThrough;
+    // A higher explicit PassThrough match permits a system action. Empty
+    // BlockLower blocks all. Nonempty lists limit interception to those IDs.
+    Span<const ActionId> actions{};
+};
+class InputRouter;
+struct TokenOwner {
+    InputRouter* router = nullptr;
+};
+class ContextToken {
+public:
+    ContextToken() = default;
+    ~ContextToken();
+    ContextToken(const ContextToken&) = delete;
+    ContextToken& operator=(const ContextToken&) = delete;
+    ContextToken(ContextToken&& other) noexcept;
+    ContextToken& operator=(ContextToken&& other) noexcept;
+    void Reset();
+    bool Active() const {
+        return m_id && m_owner && m_owner->router;
+    }
+
+private:
+    friend class InputRouter;
+    Shared<TokenOwner> m_owner;
+    uint64_t m_id = 0;
+};
+
+// One player and world per router. All calls are serialized on the owner
+// thread. Screen layout is copied. Hooks are synchronous and non-reentrant.
+// Published frames are borrowed until the next successful Step. Copy to
+// allocator-backed storage for replay. No allocations after initialization.
+class InputRouter {
+public:
+    InputRouter();
+    ~InputRouter();
+    InputRouter(const InputRouter&) = delete;
+    InputRouter& operator=(const InputRouter&) = delete;
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, InputScope scope, const ActionMap& mapping,
+                                          InputSource source = InputSource::Live, uint32_t capacity = 4096,
+                                          RouteHooks hooks = {});
+    void Shutdown();
+    [[nodiscard]] Result<void> SetRouteHooks(RouteHooks hooks);
+    [[nodiscard]] Result<void> SetSurface(const camera::ScreenAdapter& adapter);
+    [[nodiscard]] Result<DeviceId> Connect(DeviceKind kind, uint64_t hostUs);
+    [[nodiscard]] Result<uint32_t> PadSlot(DeviceId device) const;
+    [[nodiscard]] Result<void> Collect(HostEvent event, uint64_t hostUs);
+    [[nodiscard]] Result<void> CollectForTick(HostEvent event, uint64_t hostUs, uint64_t expectedTick);
+    // All-or-nothing explicit batch injection: rejects wrong scope, expired/future tick,
+    // dual injection in the same tick, wrong source, or insufficient capacity without partial enqueue.
+    [[nodiscard]] Result<void> InjectBatch(InputScope expectedScope, uint64_t expectedTick,
+                                           Span<const HostEvent> events, Span<const uint64_t> hostUs);
+    [[nodiscard]] Result<void> OnFocusLost(uint64_t hostUs);
+    // Host suspend / background / device-loss release (aligned with PAL IInputBridge::ReleaseKeys).
+    // Cancels all captures once, clears buffers/rebind, resets clock baseline, and optionally latches held controls.
+    [[nodiscard]] Result<void> OnHostSuspend(uint64_t hostUs, bool latchHeldControls = true);
+    [[nodiscard]] Result<void> CancelTarget(uint64_t target);
+    [[nodiscard]] Result<void> CancelCapture(DeviceId device, uint64_t pointer);
+    [[nodiscard]] Result<void> CancelAllCaptures(bool uiOnly = false);
+    [[nodiscard]] Result<void> StageUiCommand(const UiCommandRecord& command);
+    [[nodiscard]] Result<void> ReplayRaw(const RawEvent& event);
+    [[nodiscard]] Result<void> ReplayLogical(const ActionFrame& frame);
+    [[nodiscard]] Result<void> ReplayLogicalWithUi(const ActionFrame& frame, Span<const UiCommandRecord> uiCommands);
+    [[nodiscard]] Result<void> Pump();
+    // Transactional fixed-step lifecycle (docs/input.md §4.3):
+    // BeginStep freezes ActionFrame + UiCommandRecord list + consumption cursors at Stage::First.
+    // CommitStep publishes and advances Tick() at Stage::PostUpdate success.
+    // RollbackStep preserves the previous published frame and restores cursors/buffers for identical retry.
+    [[nodiscard]] Result<const ActionFrame*> BeginStep(uint64_t simTick);
+    [[nodiscard]] Result<const ActionFrame*> CommitStep(uint64_t simTick);
+    [[nodiscard]] Result<void> RollbackStep(uint64_t simTick);
+    [[nodiscard]] Result<void> DiscardCandidate();
+    // Convenience atomic step (BeginStep + CommitStep).
+    [[nodiscard]] Result<const ActionFrame*> Step(uint64_t simTick);
+    [[nodiscard]] Result<ContextToken> PushContext(InputContext context);
+    void PopContext(ContextToken& token);
+    [[nodiscard]] bool ConsumeBuffered(ActionId action);
+    [[nodiscard]] bool ConsumeNextUiCommand(UiCommandRecord& outCommand);
+    [[nodiscard]] Span<const UiCommandRecord> CandidateUiCommands() const;
+    [[nodiscard]] Span<const UiCommandRecord> PublishedUiCommands() const;
+    [[nodiscard]] const ActionFrame* CandidateFrame() const;
+    [[nodiscard]] const ActionFrame* PublishedFrame() const;
+    [[nodiscard]] StepPhase Phase() const;
+    [[nodiscard]] Result<void> BeginRebind(BindingId id, uint32_t escapeCode = 27, uint32_t timeoutTicks = 300);
+    RebindState Rebinding() const;
+    uint32_t BindingCode(BindingId id) const;
+    uint32_t CaptureCount() const;
+    QueueStats Stats() const;
+    RouterMetrics Metrics() const;
+    RouterMemoryReport MemoryReport() const;
+    uint64_t Tick() const;
+
+private:
+    Unique<RouterState> m_state;
+    Shared<TokenOwner> m_owner;
+};
+} // namespace nova::input

@@ -1,0 +1,6 @@
+---
+description: NovaEngine 项目上下文与协作规则
+alwaysApply: true
+---
+
+处理 GameEngine 任务先读取 GameEngine 根目录的 AGENTS.md，再按 docs/INDEX.md 和 docs/TASKS.md 定位规格、任务与验证入口。

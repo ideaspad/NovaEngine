@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.22)
+project(NovaM0 LANGUAGES CXX)
+
+# Build the same entry points as a MinGW DLL and an import-free wasm reactor.
+if(EMSCRIPTEN)
+    add_executable(nova_m0 shell.cpp)
+    target_link_options(nova_m0 PRIVATE --no-entry -sSTANDALONE_WASM=1)
+    set_target_properties(nova_m0 PROPERTIES SUFFIX ".wasm")
+elseif(MINGW AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_library(nova_m0 SHARED shell.cpp)
+    set_target_properties(nova_m0 PROPERTIES PREFIX "")
+    target_link_options(nova_m0 PRIVATE -static-libgcc -Wl,--no-insert-timestamp)
+else()
+    message(FATAL_ERROR "TEST-001-00 requires MinGW x64 or emcmake")
+endif()
+
+target_compile_features(nova_m0 PRIVATE cxx_std_20)
+set_target_properties(nova_m0 PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(nova_m0 PRIVATE -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -nostdinc++)
+target_link_options(nova_m0 PRIVATE -O2 -nostdlib++ -Wl,-Map,nova_m0.map)

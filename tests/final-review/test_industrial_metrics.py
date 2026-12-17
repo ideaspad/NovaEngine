@@ -1,0 +1,168 @@
+"""Producer-shaped fixtures only. No runtime or device results are imported."""
+import copy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import verify
+
+
+TRIPLE = ("wasm", "wasm_address", "wasm_undefined")
+WASM32 = ("wasm32_release", "wasm32_asan", "wasm32_ubsan")
+LSAN = "LeakSanitizer: detected memory leaks"
+
+
+def sanitizers():
+    modes = {k: dict(status="LIVE", defect_exit_code=1, clean_exit_code=0, matched_diagnostic=k)
+             for k in ("address", "undefined")}
+    modes["leak"] = dict(status="LIVE", defect_exit_code=1, matched_diagnostic=LSAN)
+    return dict(emscripten_wasm32=modes)
+
+
+class IndustrialTests(unittest.TestCase):
+    def check(self, name, data, log, *changes, path="summary.json"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "run" / path
+            report.parent.mkdir(parents=True, exist_ok=True)
+            report.write_text(json.dumps(data), encoding="utf-8")
+            (root / "run.log").write_text(log, encoding="utf-8")
+            self.assertEqual(verify.suite_metrics(name, root), data)
+            (root / "run.log").write_text("", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify.suite_metrics(name, root)
+            (root / "run.log").write_text(log, encoding="utf-8")
+            for index, mutate in enumerate(changes):
+                with self.subTest(suite=name, mutation=index):
+                    bad = copy.deepcopy(data)
+                    mutate(bad)
+                    report.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        verify.suite_metrics(name, root)
+
+    def test_eviction_overshoot_and_digest_in_all_runs(self):
+        metrics = dict(CHECK02_S1_STAGING=dict(natural_transient_delta="0", sync_transient_delta="0",
+                                               race_overshoot="0", wasted_allocs="0"),
+                       CHECK02_S2_EVICT4096_FULL=dict(scan_passes="1", slot_scans="4096"),
+                       CHECK02_PASS=dict(checks="7", leaks="0", digest="abc"))
+        data = dict(baseline_digest="abc", runs={k: dict(metrics=copy.deepcopy(metrics)) for k in TRIPLE})
+        self.check("check02_asset_evict", data, "CHECK02_VERIFY_PASS digest=abc",
+                   lambda d: d["runs"]["wasm"]["metrics"]["CHECK02_S1_STAGING"].update(race_overshoot="16"),
+                   lambda d: d["runs"]["wasm_address"]["metrics"]["CHECK02_PASS"].update(digest="wrong"),
+                   lambda d: d["runs"].pop("wasm_undefined"),
+                   lambda d: d["runs"].update(native=d["runs"]["wasm"]))
+
+    def test_parity_profiles_and_mixed_hashes(self):
+        builds = {k: dict(wasm=True, sanitizer=k.partition("_")[2]) for k in TRIPLE}
+        configs = {k: dict(checks=10, failures=0, leaks=0, digest="d", stdout_sha256="h") for k in TRIPLE}
+        suite = dict(parity_byte_identical=True, parity_stdout_sha256="h", parity_digest="d", configs=configs)
+        for name in ("check03_bundle_peak", "shader_runtime", "data01_cook_runtime"):
+            modes = {k: dict(status="LIVE", defect_exit=1, clean_exit=0, diagnostic=k)
+                     for k in ("address", "undefined")}
+            modes["leak"] = dict(status="LIVE", defect_exit=1, diagnostic=LSAN)
+            data = dict(builds=builds, suite=suite, sanitizer_selfcheck=dict(emscripten_wasm32=modes))
+            if name == "data01_cook_runtime":
+                data["baker"] = dict(profiles=dict(web_webgl2=dict(tree="a")))
+            self.check(name, data, "ALL PASS:",
+                       lambda d: d["builds"].pop("wasm"),
+                       lambda d: d["sanitizer_selfcheck"]["emscripten_wasm32"].pop("address"),
+                       lambda d: d["suite"]["configs"].pop("wasm_address"),
+                       lambda d: d["suite"]["configs"]["wasm_undefined"].update(stdout_sha256="mixed"),
+                       lambda d: d["suite"]["configs"]["wasm"].update(checks=0))
+
+    def test_repeat_gameplay_not_native_parity(self):
+        result = dict(traj_hash="t", step_digest_sha256="s", final_score=1, final_alive=2)
+        data = dict(repeat_parity=dict(bit_identical_all_60_ticks=True, **result),
+                    wasm32_inline=dict(step_digest_count=60, **result))
+        self.check("check04_job_gameplay", data, "CHECK04 VERIFY PASS:",
+                   lambda d: d.update(cross_target_parity=d.pop("repeat_parity")),
+                   lambda d: d["wasm32_inline"].update(step_digest_count=59),
+                   lambda d: d["repeat_parity"].update(step_digest_sha256="mixed"))
+
+    def test_soak_profiles(self):
+        signature = dict(checks="2", overall_sha256="abc")
+        data = dict(status="PASS", cross_target_parity=True, parity_signature=signature,
+                    sanitizer_selfcheck=sanitizers(),
+                    profiles={p: dict(suites=dict(NOVA_SOAK_2D_LIFECYCLE_PASS=dict(failures="0", leaks="0",
+                                                                                  **signature))) for p in WASM32})
+        self.check("soak_2d_lifecycle", data, "PASS soak_2d_lifecycle",
+                   lambda d: d["profiles"].pop("wasm32_ubsan"),
+                   lambda d: d["profiles"]["wasm32_asan"]["suites"]["NOVA_SOAK_2D_LIFECYCLE_PASS"].update(leaks="1"))
+
+    def test_container_profiles_and_all_seven_live_controls(self):
+        run = dict(checks=788, overall_hash="abc",
+                   alloc=dict(active_count="0", active_bytes="0", invalid_deallocs="0", unexpected_cross="0",
+                              align_violations="0", total_allocs="72", total_frees="72"))
+        data = dict(result="PASS", blockers=[], baseline_checks=788, baseline_overall_hash="abc",
+                    zero_stl=dict(violations=0), runs={p: copy.deepcopy(run) for p in WASM32}, wasm_probes={})
+        for target, faults in (("wasm32_asan", ("asan_hbo", "asan_uaf", "asan_nova_uaf")),
+                               ("wasm32_ubsan", ("ub_overflow", "ub_shift", "ub_null")),
+                               ("wasm32_lsan", ("lsan_leak",))):
+            modes = {} if target == "wasm32_lsan" else dict(clean=dict(ok=True, exit=0))
+            modes.update({k: dict(caught=True, defect_exit=1, diagnostic=LSAN if k == "lsan_leak" else k)
+                          for k in faults})
+            data[target + "_status"] = "LIVE"
+            data["wasm_probes"][target] = dict(status="LIVE", modes=modes)
+        self.check("sust01_container_san", data, "RESULT PASS targets=3 checks=788 leaks=0 hash=abc",
+                   lambda d: d.update(native_x64_ubsan_status="LIVE_TRAP_MODE"),
+                   lambda d: d.update(native_x64_ubsan_status="BLOCKED"),
+                   lambda d: d["runs"].pop("wasm32_release"),
+                   lambda d: d["runs"]["wasm32_asan"].update(overall_hash="bad"),
+                   lambda d: d["runs"]["wasm32_ubsan"]["alloc"].update(active_count="1"),
+                   lambda d: d["wasm_probes"]["wasm32_asan"]["modes"].pop("asan_uaf"),
+                   lambda d: d["wasm_probes"]["wasm32_ubsan"].update(status="BLOCKED"),
+                   lambda d: d["wasm_probes"].pop("wasm32_lsan"),
+                   lambda d: d["wasm_probes"]["wasm32_lsan"]["modes"]["lsan_leak"].update(defect_exit=0))
+
+    def test_crash_diagnostics_four_wasm_profiles(self):
+        profiles = {p: dict(checks="2", failures="0", leaks="0", digest="b" if p == "wasm_ship" else "a")
+                    for p in ("wasm_dev", "wasm_ship", "wasm_dev_asan", "wasm_dev_ubsan")}
+        data = dict(status="PASS", bench_workload_checksum="x", builds={p: {} for p in profiles},
+                    cross_process_scenarios={p: dict(recover=True) for p in profiles},
+                    bench_profiles=dict(wasm_dev={}, wasm_ship={}), sanitizer_selfcheck=sanitizers(),
+                    session_parity=dict(dev_digest="a", ship_digest="b", profiles=profiles))
+        self.check("sust04_crash_diag", data, "PASS sust04_crash_diag",
+                   lambda d: d["sanitizer_selfcheck"]["emscripten_wasm32"]["leak"].update(defect_exit_code=0),
+                   lambda d: d["session_parity"]["profiles"]["wasm_dev_asan"].update(digest="bad"),
+                   lambda d: d["cross_process_scenarios"].pop("wasm_ship"))
+
+    def test_webgl_readbacks(self):
+        for name, marker, keys in (
+                ("wire03_rendergraph_2d", "WIRE-03 PASS:", ["gl_reference_vs_retry"]),
+                ("wire05_shader_prewarm", "WIRE-05 PASS", ["gl_cold_vs_warm", "gl_cold_vs_rebuilt_driver",
+                                                           "gl_cold_vs_rebuilt_build", "gl_cold_vs_retry"])):
+            data = dict(result="PASS", webgl2=dict(renderer="renderer"),
+                        comparisons={k: dict(maxChannel=0, pixels=0) for k in keys})
+            self.check(name, data, marker, lambda d: d["comparisons"][keys[0]].update(pixels=1),
+                       lambda d: d["comparisons"].update(reference_vk_vs_gl=d["comparisons"].pop(keys[0])),
+                       path="run-abc/report.json")
+
+    def test_wasm_generated_bindings(self):
+        row = dict(checks=2, leaks=0, overallHash="abc")
+        data = dict(workItem="WIRE-07", deterministic=True, targets=dict(wasm=dict(failures=0, **row)),
+                    wasmSanitizers={m: dict(schemaToolSelfTest="PASS", schemaToolGateExit=2, uiRmlUiProbeStatus="PASS")
+                                    for m in ("address", "undefined")}, **row)
+        self.check("wire07_generated_bindings", data, "PASS tests/wire07_generated_bindings",
+                   lambda d: d.update(parity=d.pop("deterministic")),
+                   lambda d: d["targets"].update(native=d["targets"]["wasm"]),
+                   lambda d: d["wasmSanitizers"]["address"].update(uiRmlUiProbeStatus="CONFLICT_RUNTIME"))
+
+    def test_webgl_autobind_recovery(self):
+        verified = dict(checks=8, failures=0, dirtyRefresh=dict(leftDiffPixels=123, rightDiffPixels=0),
+                        badBindingNegatives=dict(postBadBindFullDiffPixels=0), recoveryClick=dict(clicks=1))
+        data = dict(result="PASS", workItem="DATA-03", webgl2=dict(verified=verified, glError=0, lost=False))
+        self.check("data03_ui_autobind", data, "RESULT PASS",
+                   lambda d: d.update(vulkan=dict(verified=verified)),
+                   lambda d: d["webgl2"]["verified"]["recoveryClick"].update(clicks=2),
+                   path="run-abc/data03_summary.json")
+
+    def test_webgl_oom_and_never_zero(self):
+        data = dict(result="PASS", webgl2_summary=dict(t3_wasm_linear_memory_bytes=33554432),
+                    missing_counter_never_zero_selftest=dict(webgl2_vram_zero_rejected=dict(rejected=True)),
+                    comparisons=dict(gl_a_vs_neg_a=dict(pixels=0), gl_b_vs_neg_b=dict(pixels=0),
+                                     gl_bundle_a_vs_bundle_b=dict(pixels=10000)))
+        self.check("bud02_memory_attribution", data, "BUD-02 ALL PASS",
+                   lambda d: d["comparisons"]["gl_a_vs_neg_a"].update(pixels=2),
+                   lambda d: d["comparisons"].update(vk_b_vs_neg_b=d["comparisons"].pop("gl_b_vs_neg_b")),
+                   lambda d: d["missing_counter_never_zero_selftest"].clear())

@@ -1,0 +1,170 @@
+cmake_minimum_required(VERSION 3.22)
+# Prevent CMake from probing Emscripten with standalone -Wl,--help.
+set(CMAKE_CXX_LINKER_DEPFILE_SUPPORTED FALSE)
+project(NovaWebRuntime2D LANGUAGES C CXX)
+
+if(NOT EMSCRIPTEN)
+    message(FATAL_ERROR "Configure Web runtime-2d build using the Emscripten toolchain")
+endif()
+
+set(NOVA_ENGINE_ROOT "" CACHE PATH "Path to the NovaEngine source checkout")
+if(NOT EXISTS "${NOVA_ENGINE_ROOT}/cmake/NovaFoundation.cmake")
+    message(FATAL_ERROR "Set NOVA_ENGINE_ROOT to your NovaEngine source checkout")
+endif()
+
+option(NOVA_RUNTIME_2D_ENABLE_UI "Enable RmlUi 6.1 Chinese HUD inside nova_runtime_2d" ON)
+option(NOVA_RUNTIME_2D_ENABLE_DASCRIPT "Enable isolated daScript 0.6.6 script bridge (nova_runtime_2d_script_das)" ON)
+set(NOVA_BUILD_PROFILE "{{PROFILE}}" CACHE STRING "Nova FeatureProfile (e.g. release-2d-web-static, release-2d-web-source, dev-desktop)")
+set(NOVA_WEB_SCRIPT_PROFILE "interpreter" CACHE STRING "Web script profile: interpreter or nano-aot")
+option(NOVA_WEB_USE_LTO "Enable -flto size optimization for nano-aot web builds" OFF)
+
+# C23-01: Map release Web profiles to SHIPPING diagnostics BEFORE add_subdirectory(engine/runtime_2d)
+# so DebugDraw / ScopedCpuZone symbols are completely stripped from Shipping WASM artifacts.
+if(NOVA_BUILD_PROFILE STREQUAL "release-2d-web-static" OR NOVA_BUILD_PROFILE STREQUAL "release-2d-web-source")
+    set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
+elseif(NOVA_BUILD_PROFILE STREQUAL "dev-desktop")
+    set(NOVA_DIAG_PROFILE_MODE "DEVELOPMENT" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
+elseif(NOT DEFINED NOVA_DIAG_PROFILE_MODE OR NOVA_DIAG_PROFILE_MODE STREQUAL "")
+    set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
+endif()
+
+if(NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
+    # Nano AOT links libnova_das_nano.a with zero compiler frontend; never build full daScript bridge.
+    set(NOVA_RUNTIME_2D_ENABLE_DASCRIPT OFF CACHE BOOL "" FORCE)
+    if(NOT DEFINED DASCRIPT_DIR OR NOT EXISTS "${DASCRIPT_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "nano-aot requires -DDASCRIPT_DIR=/path/to/dascript-886801f9")
+    endif()
+    if(NOT DEFINED NOVA_AOT_GEN_DIR OR NOT EXISTS "${NOVA_AOT_GEN_DIR}/nova_project_rules.das.cpp")
+        message(FATAL_ERROR "nano-aot requires -DNOVA_AOT_GEN_DIR containing nova_project_rules.das.cpp")
+    endif()
+    if(NOT DEFINED NOVA_DAS_NANO_ARCHIVE OR NOT EXISTS "${NOVA_DAS_NANO_ARCHIVE}")
+        message(FATAL_ERROR "nano-aot requires -DNOVA_DAS_NANO_ARCHIVE=/path/to/libnova_das_nano.a")
+    endif()
+endif()
+
+set(NOVA_STRICT_WARNINGS ON CACHE BOOL "" FORCE)
+foreach(module
+    FOUNDATION CAMERA_2D INPUT RHI RENDER_CORE RENDERER_2D ASSET
+    VFX UI KERNEL SCENE PLATFORM LOCALIZATION
+    DIAGNOSTICS REFLECTION RELOAD RUNTIME_2D)
+    set(NOVA_BUILD_${module}_TESTS OFF CACHE BOOL "" FORCE)
+endforeach()
+set(NOVA_BUILD_RUNTIME_2D_GPU_VERIFY OFF CACHE BOOL "" FORCE)
+
+set(_nova_saved_src "${CMAKE_SOURCE_DIR}")
+set(CMAKE_SOURCE_DIR "${NOVA_ENGINE_ROOT}")
+include("${NOVA_ENGINE_ROOT}/cmake/NovaFoundation.cmake")
+set(CMAKE_SOURCE_DIR "${_nova_saved_src}")
+
+add_subdirectory("${NOVA_ENGINE_ROOT}/engine/runtime_2d" "engine/runtime_2d" EXCLUDE_FROM_ALL)
+add_subdirectory("${NOVA_ENGINE_ROOT}/engine/rendering/rhi/backends/webgl2"
+                 "engine/rendering/rhi/backends/webgl2" EXCLUDE_FROM_ALL)
+
+# Production generic Web runtime-2d WASM shell (zero sample coupling, zero dev-only modules).
+add_executable(nova_web_runtime2d main.cpp)
+target_link_libraries(nova_web_runtime2d PRIVATE
+    nova_runtime_2d
+    nova_rhi_webgl2
+)
+set(_nova_web_opt_flag -O2)
+if(NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
+    set(_nova_web_opt_flag -Oz)
+    set(_nova_size_flags -Oz -ffunction-sections -fdata-sections)
+    if(NOVA_WEB_USE_LTO)
+        list(APPEND _nova_size_flags -flto)
+    endif()
+    foreach(_t
+        nova_foundation nova_platform_core nova_kernel nova_scene nova_camera_2d
+        nova_input nova_localization nova_diagnostics nova_asset
+        nova_rhi nova_rhi_webgl2 nova_render_core nova_renderer_2d nova_vfx
+        nova_ui nova_runtime_2d rmlui_core)
+        if(TARGET ${_t})
+            target_compile_options(${_t} PRIVATE ${_nova_size_flags})
+        endif()
+    endforeach()
+    if(TARGET rmlui_core)
+        target_compile_options(rmlui_core PRIVATE -fno-exceptions -fno-rtti)
+    endif()
+
+    add_library(nova_das_nano_imp STATIC IMPORTED)
+    set_target_properties(nova_das_nano_imp PROPERTIES IMPORTED_LOCATION "${NOVA_DAS_NANO_ARCHIVE}")
+
+    add_library(nova_web_runtime2d_nano_aot STATIC
+        runtime2d_nano_aot_host.cpp
+        "${NOVA_AOT_GEN_DIR}/nova_project_rules.das.cpp"
+    )
+    target_compile_features(nova_web_runtime2d_nano_aot PRIVATE cxx_std_20)
+    target_include_directories(nova_web_runtime2d_nano_aot PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(nova_web_runtime2d_nano_aot SYSTEM BEFORE PRIVATE
+        "${DASCRIPT_DIR}/nano/include"
+        "${DASCRIPT_DIR}/include"
+        "${NOVA_AOT_GEN_DIR}"
+    )
+    target_link_libraries(nova_web_runtime2d_nano_aot PUBLIC nova_runtime_2d)
+    target_compile_definitions(nova_web_runtime2d_nano_aot PRIVATE
+        DAS_NO_ASSERTIONS=1
+        SIZE_OF_VOID_P=4
+        _EMSCRIPTEN_VER=1
+    )
+    target_compile_options(nova_web_runtime2d_nano_aot PRIVATE
+        ${_nova_size_flags}
+        -fno-exceptions -fno-rtti -fno-strict-aliasing -fwrapv
+        -msimd128 -mnontrapping-fptoint
+        -Wno-unused-parameter -Wno-unused-variable -Wno-missing-field-initializers
+    )
+    set_source_files_properties("${NOVA_AOT_GEN_DIR}/nova_project_rules.das.cpp" PROPERTIES COMPILE_OPTIONS "-w")
+
+    target_compile_definitions(nova_web_runtime2d PRIVATE
+        NOVA_RUNTIME2D_HAS_DASCRIPT=0
+        NOVA_RUNTIME2D_HAS_NANO_AOT=1
+    )
+    target_compile_options(nova_web_runtime2d PRIVATE ${_nova_size_flags})
+    target_link_libraries(nova_web_runtime2d PRIVATE
+        nova_web_runtime2d_nano_aot
+        nova_das_nano_imp
+    )
+    set(_nova_web_script_link_opts -sINITIAL_MEMORY=33554432 -sASSERTIONS=0)
+    if(NOVA_WEB_USE_LTO)
+        list(APPEND _nova_web_script_link_opts -flto)
+    endif()
+elseif(NOVA_RUNTIME_2D_ENABLE_DASCRIPT)
+    target_compile_definitions(nova_web_runtime2d PRIVATE
+        NOVA_RUNTIME2D_HAS_DASCRIPT=1
+        NOVA_RUNTIME2D_HAS_NANO_AOT=0
+    )
+    target_link_libraries(nova_web_runtime2d PRIVATE nova_runtime_2d_script_das)
+    set(_nova_web_script_link_opts -fwasm-exceptions -sINITIAL_MEMORY=67108864)
+else()
+    target_compile_definitions(nova_web_runtime2d PRIVATE
+        NOVA_RUNTIME2D_HAS_DASCRIPT=0
+        NOVA_RUNTIME2D_HAS_NANO_AOT=0
+    )
+    set(_nova_web_script_link_opts -sINITIAL_MEMORY=16777216)
+endif()
+if(NOVA_RUNTIME_2D_ENABLE_UI)
+    target_compile_definitions(nova_web_runtime2d PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+else()
+    target_compile_definitions(nova_web_runtime2d PRIVATE NOVA_RUNTIME2D_HAS_UI=0)
+endif()
+
+nova_apply_own_target_options(nova_web_runtime2d)
+target_compile_options(nova_web_runtime2d PRIVATE -ffp-contract=off)
+target_link_options(nova_web_runtime2d PRIVATE
+    --no-entry
+    ${_nova_web_opt_flag}
+    ${_nova_web_script_link_opts}
+    -Wl,--gc-sections
+    "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_web_runtime2d.map"
+    -sMODULARIZE=1
+    -sEXPORT_NAME=createNovaRuntime2D
+    -sINVOKE_RUN=0
+    -sENVIRONMENT=web,node
+    -sMIN_WEBGL_VERSION=2
+    -sMAX_WEBGL_VERSION=2
+    -sALLOW_MEMORY_GROWTH=1
+    -sSTACK_SIZE=2097152
+    -sEXIT_RUNTIME=0
+    "-sEXPORTED_FUNCTIONS=_malloc,_free,_nova_r2d_probe_wasm_ready,_nova_r2d_init,_nova_r2d_shutdown,_nova_r2d_advance_frame,_nova_r2d_step_fixed,_nova_r2d_render,_nova_r2d_request_readback,_nova_r2d_consume_readback,_nova_r2d_width,_nova_r2d_height,_nova_r2d_feed_key,_nova_r2d_feed_pointer_move,_nova_r2d_feed_pointer_button,_nova_r2d_feed_pointer_cancel,_nova_r2d_click_pointer,_nova_r2d_set_suspend_reason,_nova_r2d_focus_lost,_nova_r2d_focus_gained,_nova_r2d_set_paused,_nova_r2d_set_locale,_nova_r2d_load_level,_nova_r2d_restart,_nova_r2d_resize,_nova_r2d_update_surface,_nova_r2d_try_reload,_nova_r2d_load_sprite_png,_nova_r2d_load_vfx_json,_nova_r2d_push_ui_window,_nova_r2d_pop_ui_window,_nova_r2d_close_ui_window,_nova_r2d_context_lost,_nova_r2d_context_restored,_nova_r2d_snapshot_json,_nova_r2d_last_error"
+    -sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8
+)
+set_target_properties(nova_web_runtime2d PROPERTIES SUFFIX ".js")

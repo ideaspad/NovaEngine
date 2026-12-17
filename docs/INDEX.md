@@ -1,0 +1,61 @@
+# NovaEngine 文档地图
+
+## 研发与交付入口
+
+**二维渲染整改**　从[架构一致性](adr/0025-architecture-consistency.md)、[渲染架构](rfc/0013-rendering-architecture.md)与[原生后端](rfc/0014-native-graphics.md)了解取舍。在[派工台账](../specs/rendering-work.md)登记，按[分包表](../specs/rendering-plan.md)查范围，按[集成契约](architecture/RUNTIME_INTEGRATION.md)交接，按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)复核。
+
+历史 C 组从 [TASK-009-08 至 11 执行说明](../specs/009-industrial/plan.md)进入。各模块“实施决定”说明技术选择，C 组执行表规定交付结果，覆盖表规定写入范围。
+
+- [总体架构 §4–5](architecture.md)定义各模块的职责与依赖。技术取舍随各模块规格维护，跨模块问题查[方案评审](design-review.md)。按[实施顺序](../specs/implementation.md)查优先级，按[原任务表](../specs/009-industrial/work.md)查交付物。
+
+- **[25 领域交付总表](engineering/PRODUCTION_READINESS.md)** 统一列出每个领域的实现、验收、证据和下一步。查[工作包](TASKS.md)定位负责人和写入范围，查[完成标准](engineering/DEFINITION_OF_DONE.md)确定一次交接应提供的证据。
+- 从 [Runtime2D 规格](runtime-2d.md)查[正式调用链](architecture/RUNTIME_INTEGRATION.md)、[游戏职责](architecture/GAME_BOUNDARY.md)和[失败恢复](architecture/FAILURE_RECOVERY.md)。
+- 验收前核对[性能预算](engineering/PERFORMANCE_BUDGET.md)、[兼容与迁移](engineering/COMPATIBILITY.md)、[本地隔离构建与终审回读](operations/DEPLOYMENT.md)和[独立作者及设备验证](engineering/PRODUCTION_VALIDATION.md)。
+
+[项目入口与子系统目录](../README.md) · [Agent 入口](../AGENTS.md) · [当前交接](HANDOFF.md) · [任务索引](TASKS.md) · [变更记录](../CHANGELOG.md)
+
+[Claude Code 入口](../CLAUDE.md) 和 [Cursor 规则](../.cursor/rules/nova.mdc) 只指向公共指南。若工具从父仓库启动，显式提供 GameEngine/AGENTS.md 路径。
+
+## 按问题取用上下文
+
+| 要解决的问题 | 权威位置 | 维护责任与触发条件 |
+| --- | --- | --- |
+| 为什么做、给谁用、需要哪些能力 | [PRD](product/PRD.md) · [项目原则](CONSTITUTION.md) | 产品负责人确认目标，集成负责人同步范围变化 |
+| 怎样判定、分母是什么 | [实验矩阵与预算](roadmap.md) §2–4 · [非功能需求](architecture/NFR.md) | 验证负责人在实验前登记条件，改口径另开基线 |
+| 哪些技术仍有争议 | [选型评审 D1、D2、D5](design-review.md) · [RFC](rfc/README.md) · [ADR](adr/README.md)（现行平台范围：[ADR-0024](adr/0024-four-platform-delivery.md)） | 提案人记录备选，决策负责人记录结论与替代关系 |
+| 系统依赖和职责 | [总纲及运行图](architecture.md) · [25 保留领域 / 10 排除系统与四方边界](architecture/EXTENSIONS.md) · [边界图](architecture/diagrams/boundaries.md) · [领域](architecture/DOMAIN.md) · [术语](GLOSSARY.md) | 架构负责人维护跨模块边界，模块负责人维护各自规格 |
+| 基础库迁什么、第三方如何接入 | [Godot Core 迁移](foundation.md) · [内存](memory.md) · [任务调度](job-system.md) · [第三方边界](third-party.md) | 自有基础类型和依赖桥分开核对，实验范围见[迁移记录](../probes/foundation/evidence.md) |
+| 数据、兼容与调用 | [数据模型](architecture/DATA_MODEL.md) · [API](architecture/API.md) | 接口提供方和消费者共同审查，具体字段以链接的模块章节为准 |
+| 各模块何时做、依赖什么 | [实施安排与 D4](../specs/implementation.md) · [分阶段计划](../specs/README.md) | 跨阶段安排集中维护，各阶段 plan.md 细化执行与依赖 |
+| 当前进度与缺口 | [25 领域交付总表](engineering/PRODUCTION_READINESS.md) · [任务登记](TASKS.md) | 各领域只维护一行结论，具体负责人、状态和证据来源保留在原任务行 |
+| 怎样并行开发 | [分工与冲突处理](engineering/COLLABORATION.md) · [工程约定](engineering/CONVENTIONS.md) · [交接模板](templates/HANDOFF.md) | 集成负责人分配写入权，任务负责人交还证据 |
+| 怎样编写和评审 C++ | [C++ 编码规范](engineering/CPP_STYLE.md) | 模块负责人按改动核对命名、所有权、错误、跨端边界及回归用例 |
+| 质量、安全和债务 | [Testing & CI 工业级体系](engineering/TESTING.md) · [本地验证指南](../ci/README.md) · [ADR-0023](adr/0023-drop-remote-ci-repro.md) · [证据模板](templates/EVIDENCE.md) · [安全](engineering/SECURITY.md) · [技术债](engineering/TECH_DEBT.md) · [完成标准](engineering/DEFINITION_OF_DONE.md) | 测试与独立复核人检查，未决风险保留关闭条件 |
+| 构建交付与异常恢复 | [交付](operations/DEPLOYMENT.md) · [排障](operations/RUNBOOK.md) | 发布负责人按平台、版本和产物分别留证 |
+
+## 信息如何流转
+
+```mermaid
+flowchart LR
+    P["PRD 目标"] --> S["SPEC 行为与 TEST 场景"]
+    R["RFC 备选"] --> A["ADR 决策记录"]
+    A --> S
+    M["总纲与模块契约"] --> S
+    S --> T["同一 TASK · 实现与验收条件"]
+    T --> V["一份证据 · 正常、失败、恢复与预算"]
+    V --> D["领域交付总表 · 复核结论与缺口"]
+    D -->|缺口回到原任务| T
+    D --> H["交接与变更"]
+    D -->|逐制品审查| G["授权负责人决定是否发布"]
+    V -->|反例| R
+```
+
+技术方案说明能力边界、方案取舍、接口、算法与故障语义。运行时顺序、硬件能力档和协议版本属于技术契约。研发分期、开发优先级、并行安排与工作包统一放在 `specs/`。
+
+`docs/roadmap.md` 沿用原路径，维护实验编号、输入、反例和预算口径。原 §5 里程碑和各模块分期见[实施安排](../specs/implementation.md)。各阶段的 `spec.md` 定义行为与验收，`plan.md` 记录实施方法，`tasks.md` 登记工作包，`work.md` 记录具体执行子项。查[功能覆盖](../specs/coverage.md)、[审查与看板](engineering/WORK.md)及[实现方案补充](engineering/IMPLEMENTATION.md)。
+
+## 维护规则
+
+- 编号代表同一事项的历史。拆分时保留原行并指向后继，禁止重新分配旧编号。候选、批准、实现与验收分别记录。签字以可核对的决定为准。
+- 同一事实只在一处改定义。索引、图和摘要指向定义。发现冲突先给出来源、基线、受影响的测试和临时处理，产品取舍由产品负责人确认，技术分歧走 RFC，实验事实保留原记录。
+- 变更与相应规范、用例、迁移和交接一并评审。每次集成检查新增文件能否从本页经相对链接到达。每个里程碑复核过期提案、未关闭债务、缺测和新工具入口。

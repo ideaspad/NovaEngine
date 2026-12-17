@@ -1,0 +1,57 @@
+#pragma once
+
+#include <stdint.h>
+
+#include "runtime2d_types.hpp"
+#include "script_host_2d.hpp"
+
+namespace nova::web_r2d {
+
+struct NanoAotScriptHostImpl;
+
+// Pure Foundation Pimpl facade over daScript Standalone Nano AOT (zero compiler frontend).
+// Public header strictly contains zero daScript headers, zero STL, and zero exceptions (ADR-0012).
+class NanoAotScriptHost2D final : public nova::runtime2d::IScriptHost2D {
+public:
+    NanoAotScriptHost2D() noexcept = default;
+    ~NanoAotScriptHost2D() override;
+    NanoAotScriptHost2D(const NanoAotScriptHost2D&) = delete;
+    NanoAotScriptHost2D& operator=(const NanoAotScriptHost2D&) = delete;
+
+    [[nodiscard]] nova::Result<void> Initialize(nova::AllocatorContext allocator) noexcept;
+    void Shutdown() noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept;
+
+    // C20-01 / C19-01: Verify static AOT program identity (programId + apiSchemaSha256 + programHash)
+    // and bind frozen field schema (TypeGUID, stableFieldId, exactTypeGuid, read-only flags, defaults, tombstones).
+    [[nodiscard]] nova::Result<void> VerifyStaticProgramIdentity(nova::StringView programId,
+                                                                 nova::StringView apiSchemaSha256,
+                                                                 nova::StringView programHash) const noexcept;
+    [[nodiscard]] nova::Result<void> BindFieldSchema(nova::Span<const uint64_t> allowedFieldIds,
+                                                     nova::Span<const uint64_t> tombstoneFieldIds) noexcept;
+    [[nodiscard]] nova::Result<void> BindFieldSchema(
+        const nova::runtime2d::ScriptFieldSchemaDesc& schema,
+        nova::StringView expectedApiSchemaSha256 = nova::StringView()) noexcept;
+    [[nodiscard]] nova::Result<void> ValidateSchemaCompatibility(
+        const nova::runtime2d::ScriptFieldSchemaDesc& candidateSchema) const noexcept;
+    [[nodiscard]] bool HasBoundFieldSchema() const noexcept;
+    [[nodiscard]] uint64_t BoundTypeGuid() const noexcept;
+
+    [[nodiscard]] nova::Result<void> LoadSource(nova::StringView moduleName, nova::StringView dasSource) noexcept override;
+    [[nodiscard]] nova::Result<void> TryReload(nova::StringView moduleName, nova::StringView dasSource) noexcept override;
+    [[nodiscard]] nova::Result<void> Step(const nova::runtime2d::ScriptTickInput& input,
+                                          nova::runtime2d::ScriptTickOutput& out) noexcept override;
+    [[nodiscard]] nova::Result<void> ExportState(nova::Span<nova::runtime2d::ScriptFieldKV> outFields,
+                                                 uint32_t& outCount) const noexcept override;
+    [[nodiscard]] nova::Result<void> ImportState(nova::Span<const nova::runtime2d::ScriptFieldKV> fields) noexcept override;
+    [[nodiscard]] nova::Result<void> Reset() noexcept override;
+    [[nodiscard]] uint32_t CurrentVersion() const noexcept override;
+    [[nodiscard]] uint32_t BindingFailureCount() const noexcept override;
+    [[nodiscard]] nova::StringView LastDiagnostic() const noexcept override;
+
+private:
+    nova::AllocatorContext m_allocator{};
+    NanoAotScriptHostImpl* m_impl = nullptr;
+};
+
+} // namespace nova::web_r2d

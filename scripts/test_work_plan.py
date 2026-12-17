@@ -1,0 +1,201 @@
+"""Mutation tests for the four-level work registry, without writing to the real registry."""
+import json
+import unittest
+
+from board import render
+from check_docs import check_scopes, rows
+from work_plan import build, readiness
+
+
+def table(header, *records):
+    return "\n".join("| " + row + " |" for row in [header, *records])
+
+
+class WorkTests(unittest.TestCase):
+    def setUp(self):
+        self.docs = {
+            "docs/TASKS.md": table("阶段 | 项数 | 来源 | 顺序",
+                "[M0 a](p) | 1 | TASK-001-01 | a", "[M1 b](p) | 1 | TASK-002-01 | b"),
+            "docs/mod.md": "## 1. Values",
+            "specs/coverage.md": table("功能组 | stage | parent | name | spec | paths | n",
+                "ONE | M0 | TASK-001-01 | A | [mod](../docs/mod.md) §1 | engine/a/ | 2",
+                "TWO3 | M1 | TASK-002-01 | B | [mod](../docs/mod.md) §1 | engine/b/ | 1")
+        }
+        for stage, group, scope, dep in [(0, "ONE", "a", "-"), (1, "TWO3", "b", "TASK-001-01")]:
+            p = f"specs/00{stage+1}-m{stage}/"
+            key = f"00{stage+1}-01"
+            self.docs[p+"tasks.md"] = table("任务 | f | d | role | path | s | o | e",
+                f"TASK-{key} | FR-{key} | {dep} | Dev | engine/{scope}/ | Active | Alice | -")
+            self.docs[p+"spec.md"] = table("需求项 | p | a | e | t | g | w | t",
+                f"FR-{key} | PRD-001 | ADR-0001 | E01 | TEST-{key} | input | use | result")
+            self.docs[p+"work.md"] = table("子项 | name | d | yes | no | size | device | s | o | e",
+                f"{group}-01 | first | - | result | error | 2 | - | Planned | - | -")
+        self.work = "specs/001-m0/work.md"
+        self.docs[self.work] += "\n| ONE-02 | next | ONE-01 | ok | failed | 1 | GPU | Planned | - | - |"
+
+    def plan(self, expected=""):
+        errors = []
+        units, packages = build(self.docs, rows, check_scopes, errors)
+        if expected:
+            self.assertIn(expected, "\n".join(errors))
+        else:
+            self.assertEqual(errors, [])
+        return units, packages
+
+    def mutate(self, path, old, new, expected):
+        self.assertIn(old, self.docs[path])
+        self.docs[path] = self.docs[path].replace(old, new, 1)
+        self.plan(expected)
+
+    def test_dependencies(self):
+        u, _ = self.plan()
+        self.assertEqual([x["gate"] for x in u], ["可准备", "等前置", "等前置"])
+        self.assertEqual(u[2]["waiting"], ["TASK-001-01"])
+        self.assertEqual(u[2]["test"], "TEST-002-01")
+
+    def test_missing_child(self):
+        self.docs[self.work] = self.docs[self.work].rsplit("\n", 1)[0]
+        self.plan("missing child ONE-02")
+
+    def test_duplicate_child(self):
+        self.mutate(self.work, "ONE-02", "ONE-01", "duplicate unit")
+
+    def test_invalid_section(self):
+        self.mutate("specs/coverage.md", "§1", "§2", "missing section")
+
+    def test_new_chapter(self):
+        self.docs["docs/mod.md"] += "\n## 2. Extra"
+        self.plan("unmapped chapter")
+
+    def test_scope(self):
+        self.mutate("specs/coverage.md", "engine/a/", "engine/abc/", "outside TASK-001-01")
+
+    def test_missing_negative(self):
+        self.mutate(self.work, "| failed |", "| - |", "incomplete acceptance")
+
+    def test_unknown_dependency(self):
+        self.mutate(self.work, "next | ONE-01", "next | GHOST-01", "unknown prerequisite")
+
+    def test_cycle_through_parent(self):
+        self.mutate(self.work, "first | -", "first | TASK-001-01", "execution cycle")
+
+    def test_reverse_phase(self):
+        self.mutate(self.work, "first | -", "first | TWO3-01", "later phase prerequisite")
+
+    def test_index_mismatch(self):
+        self.mutate("docs/TASKS.md", "M0 a", "M1 a", "wrong phase")
+
+    def test_active_requires_owner(self):
+        self.mutate(self.work, "Planned", "Active", "missing owner")
+
+    def test_evidence(self):
+        self.mutate(self.work, "Planned | -", "Review | Alice", "missing evidence")
+
+    def test_reject_premature_ready(self):
+        self.mutate(self.work, "GPU | Planned", "GPU | Ready", "unfinished prerequisite")
+
+    def test_done_requires_children(self):
+        self.mutate("specs/001-m0/tasks.md", "Active", "Done", "unfinished child")
+
+    def test_device_conflict(self):
+        self.docs[self.work] = self.docs[self.work].replace("next | ONE-01", "next | -").replace(
+            "2 | - |", "2 | GPU |").replace("Planned | -", "Active | Alice")
+        self.plan("resource conflict")
+
+    def test_external_device(self):
+        self.docs[self.work] = self.docs[self.work].replace("2 | - |", "2 | GPU |")
+        self.assertEqual(self.plan()[0][0]["gate"], "待核环境")
+
+    def test_snapshot_contains_no_injected_script(self):
+        units, packages = self.plan()
+        units[0]["title"] = "</script><script>alert(1)</script>"
+        html = render(dict(units=units, packages=packages, phase=""))
+        self.assertNotIn(units[0]["title"], html)
+        payload = html.split('id="data">', 1)[1].split("</script>", 1)[0]
+        self.assertEqual(json.loads(payload)["units"], units)
+
+
+    def add_industrial(self):
+        self.docs["docs/TASKS.md"] += "\n| [IA correction](p) | 1 | TASK-009-01 | A |"
+        self.docs["specs/coverage.md"] += (
+            "\n| FIX | IA | TASK-009-01 | Recovery | [mod](../docs/mod.md) §1 | engine/f/ | 1 |")
+        for file in ("spec", "tasks", "work"):
+            src = self.docs[f"specs/002-m1/{file}.md"]
+            self.docs[f"specs/009-industrial/{file}.md"] = (
+                src.replace("002-01", "009-01").replace("engine/b/", "engine/f/")
+                .replace("TWO3-01", "FIX-01").replace("TASK-001-01", "-"))
+
+    def test_independent_industrial_task_while_milestone_pending(self):
+        self.add_industrial()
+        units, _ = self.plan()
+        self.assertEqual(units[-1]["gate"], "可准备")
+        self.assertEqual(units[2]["gate"], "等前置")
+        self.mutate("specs/009-industrial/work.md", "first | -", "first | GHOST-01",
+                    "unknown prerequisite")
+
+    def test_industrial_prerequisite_cannot_be_added_to_m5_or_earlier(self):
+        self.add_industrial()
+        self.mutate(self.work, "first | -", "first | FIX-01", "later phase prerequisite")
+
+
+class AssessmentTests(unittest.TestCase):
+    def setUp(self):
+        self.lines = [f"{i:02} | d{i} | L2 | 部分接入 | 待验 | FIX-01 | retry | [proof](p)"
+                      for i in range(1, 27)]
+        self.units = [dict(id="FIX-01", phase="IA", status="Planned")]
+
+    def assess(self, expected=""):
+        name = "docs/engineering/PRODUCTION_READINESS.md"
+        docs = {name: table("领域号 | 名称 | 等级 | 集成 | 生产 | 主项 | 缺口 | 证据", *self.lines)}
+        errors = []
+        result = readiness(docs, rows, self.units, errors)
+        if expected:
+            self.assertIn(expected, "\n".join(errors))
+        else:
+            self.assertEqual(errors, [])
+        return result
+
+    def test_done_does_not_imply_production(self):
+        self.units[0]["status"] = "Done"
+        self.assertEqual(self.assess()[0]["release"], "待验")
+
+    def test_archived_animation_is_validated_but_not_counted(self):
+        expected = [f"{i:02}" for i in range(1, 27) if i != 17]
+        self.assertEqual([row["id"] for row in self.assess()], expected)
+        self.lines.append(self.lines.pop(16))
+        self.assertEqual([row["id"] for row in self.assess()], expected)
+        self.lines[-1] = self.lines[-1].replace("L2", "L9")
+        self.assess("invalid maturity")
+        self.lines.pop()
+        self.assertEqual([row["id"] for row in self.assess()], expected)
+        self.lines.pop()
+        self.assess("expected domains")
+
+    def test_missing_and_duplicate_domain(self):
+        self.lines[-1] = self.lines[0]
+        self.assess("duplicate domain")
+        self.lines.pop()
+        self.assess("expected domains")
+
+    def test_maturity_and_production_require_separate_evidence(self):
+        self.lines[0] = self.lines[0].replace("L2", "L3")
+        self.assess("missing formal integration")
+        self.lines[0] = self.lines[0].replace("部分接入", "正式接入").replace("待验", "就绪")
+        self.assess("premature production")
+        self.lines[0] = self.lines[0].replace("L3", "L4")
+        self.assess("unfinished industrial unit")
+        self.units[0]["status"] = "Done"
+        self.assess()
+
+    def test_reject_invalid_assessment(self):
+        original = self.lines[0]
+        for old, new, error in [("L2", "L9", "invalid maturity"), ("部分接入", "?", "invalid integration"),
+                                ("待验", "?", "invalid production"), ("FIX-01", "BASE-01", "missing industrial"),
+                                ("[proof](p)", "-", "missing industrial")]:
+            with self.subTest(field=old):
+                self.lines[0] = original.replace(old, new)
+                self.assess(error)
+
+
+if __name__ == "__main__":
+    unittest.main()

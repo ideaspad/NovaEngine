@@ -1,0 +1,12 @@
+add_library(nova_jobs STATIC jobs/graph.cpp jobs/jobs.cpp)
+target_link_libraries(nova_jobs PUBLIC nova_foundation)
+target_include_directories(nova_jobs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/jobs)
+nova_apply_own_target_options(nova_jobs)
+if(EMSCRIPTEN)
+    target_compile_definitions(nova_jobs PRIVATE NOVA_SINGLE_THREADED=1)
+endif()
+
+add_library(nova_kernel STATIC core/kernel.cpp)
+target_include_directories(nova_kernel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core)
+target_link_libraries(nova_kernel PUBLIC nova_jobs nova_platform_core)
+nova_apply_own_target_options(nova_kernel)

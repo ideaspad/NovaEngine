@@ -1,0 +1,14 @@
+{
+  "templateVersion": "1.0.0",
+  "target": "macos",
+  "displayName": "macOS Universal .app Bundle (Metal + AOT)",
+  "requiredToolchain": ["xcodebuild", "codesign", "xcrun-notarytool"],
+  "overlaySlots": ["macos_entitlements", "macos_lifecycle"],
+  "requiredFiles": ["Info.plist", "entitlements.plist", "host_macos.mm"],
+  "lifecycleEvents": ["boot", "background", "foreground", "terminate", "low_memory", "orientation"],
+  "files": [
+    {"src": "Info.plist.tmpl", "dst": "Info.plist"},
+    {"src": "entitlements.plist.tmpl", "dst": "entitlements.plist"},
+    {"src": "host_macos.mm.tmpl", "dst": "host_macos.mm"}
+  ]
+}

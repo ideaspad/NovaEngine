@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "abi": {
+    "major": 1,
+    "minor": 0
+  },
+  "enums": [],
+  "types": [
+    {
+      "guid": "3001",
+      "name": "Player",
+      "schemaVersion": 1,
+      "size": 16,
+      "alignment": 8,
+      "triviallyRelocatable": true,
+      "properties": [
+        {
+          "stableFieldId": "1",
+          "name": "health",
+          "type": "BogusType",
+          "exactTypeGuid": "0",
+          "flags": ["Save"],
+          "defaultValue": {"type": "BogusType", "value": "0"}
+        }
+      ],
+      "methods": [],
+      "signals": []
+    }
+  ]
+}

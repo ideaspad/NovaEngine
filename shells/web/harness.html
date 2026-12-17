@@ -1,0 +1,435 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Nova Web Shell Verification</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #101010; }
+  #nova-canvas { display: block; border: 0; padding: 0; margin: 0; }
+</style>
+</head>
+<body>
+<canvas id="nova-canvas" width="640" height="480" style="width: 640px; height: 480px;"></canvas>
+<script src="nova_web_shell.js"></script>
+<script src="web_bridge.js"></script>
+<script>
+(async function () {
+  'use strict';
+  const logs = [];
+  const result = {
+    error: null,
+    logs: logs,
+    live: {},
+    web02: {},
+    web03: {},
+    web01: {},
+    initialization: {}
+  };
+  function log(text) {
+    const s = String(text);
+    logs.push(s);
+    console.log(s);
+  }
+  function recordError(stage, error) {
+    result.error = stage + ': ' + String(error) + '\n' + (error && error.stack ? error.stack : '');
+    logs.push('JS_ERROR ' + result.error);
+  }
+  const checkpoint = function (name, value) {
+    result[name] = value;
+  };
+  try {
+    const canvas = document.getElementById('nova-canvas');
+    const module = await createNovaWebShell({
+      print: function (text) { log(String(text)); },
+      printErr: function (text) { log('STDERR: ' + String(text)); }
+    });
+    window.__novaModule = module;
+    const bridge = window.NovaWebBridge;
+    const mem = new bridge.LinearMemoryView(module);
+
+    // ------------------------------------------------------------------
+    // WEB-01 live: real requestAnimationFrame drives WebGL2Device + Timeline
+    // ------------------------------------------------------------------
+    const initRc = module._nova_web_shell_init(640, 480, 1.0);
+    if (initRc !== 0) {
+      throw new Error('nova_web_shell_init failed rc=' + initRc);
+    }
+    let glInfo = null;
+    try {
+      const gl = canvas.getContext('webgl2');
+      if (gl) {
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        glInfo = {
+          version: gl.getParameter(gl.VERSION),
+          shadingLanguageVersion: gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
+          vendor: gl.getParameter(gl.VENDOR),
+          renderer: gl.getParameter(gl.RENDERER),
+          unmaskedVendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+          unmaskedRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
+          maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+          maxTextureImageUnits: gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS),
+          isContextLost: gl.isContextLost()
+        };
+      }
+    } catch (e) {
+      logs.push('GLINFO_ERROR ' + String(e));
+    }
+    result.glInfo = glInfo;
+    module._nova_web_shell_set_visible(1);
+    const rafFrames = await new Promise(function (resolve, reject) {
+      let count = 0;
+      const timeout = setTimeout(function () { reject(new Error('rAF timeout after ' + count + ' frames')); }, 8000);
+      function frame(ts) {
+        module._nova_web_shell_tick(ts, 1);
+        count++;
+        if (count >= 30) {
+          clearTimeout(timeout);
+          resolve(count);
+        } else {
+          requestAnimationFrame(frame);
+        }
+      }
+      requestAnimationFrame(frame);
+    });
+    const liveTick = module._nova_web_shell_sim_tick();
+    const liveRenderCalls = module._nova_web_shell_render_calls();
+    const liveTickCalls = module._nova_web_shell_tick_calls();
+    const pixelCaptured = module._nova_web_shell_capture_pixel();
+    const livePixel = [
+      module._nova_web_shell_pixel_r(),
+      module._nova_web_shell_pixel_g(),
+      module._nova_web_shell_pixel_b(),
+      module._nova_web_shell_pixel_a()
+    ];
+    result.live = {
+      rafFrames: rafFrames,
+      simTick: liveTick,
+      renderCalls: liveRenderCalls,
+      tickCalls: liveTickCalls,
+      pixelCaptured: pixelCaptured === 1,
+      pixel: livePixel
+    };
+    log('WEB01_LIVE raf_frames=' + rafFrames + ' sim_tick=' + liveTick +
+        ' render_calls=' + liveRenderCalls + ' tick_calls=' + liveTickCalls +
+        ' pixel_captured=' + (pixelCaptured === 1 ? 1 : 0) +
+        ' pixel=' + livePixel.join(','));
+
+    // Deterministic pump / replay / hidden tab tests inside the shell.
+    module._nova_web_shell_run_web01_tests();
+    result.web01 = {
+      completed: true,
+      replayMatch: logs.some(function (l) { return l.indexOf('WEB01_REPLAY') === 0 && l.indexOf('match=1') >= 0; }),
+      hiddenGapMatch: logs.some(function (l) { return l.indexOf('WEB01_HIDDEN_GAP') === 0 && l.indexOf('match=1') >= 0; }),
+      pass: logs.some(function (l) { return l.indexOf('WEB01 PASS') === 0; })
+    };
+
+    // ------------------------------------------------------------------
+    // WEB-02: linear WASM memory growth + re-entrant callbacks + stale handles
+    // ------------------------------------------------------------------
+    function failBridge(msg) {
+      throw new Error('WEB02 ' + msg);
+    }
+    const ticket1 = module._nova_web_bridge_begin(4096);
+    if (ticket1 <= 0) failBridge('begin ticket1 failed ' + ticket1);
+    const offset1 = module._nova_web_bridge_ticket_offset(ticket1);
+    const capacity1 = module._nova_web_bridge_ticket_capacity(ticket1);
+    const oldView = mem.refresh();
+    const oldLen = oldView.byteLength;
+    const payload1 = bridge.patternBytes(256, 37);
+    const growRc = module._nova_web_bridge_grow(40 * 1024 * 1024);
+    const detachedLen = mem.observeCached();
+    const freshLen = mem.refresh().byteLength;
+    let staleViewWriteRejected = false;
+    try {
+      oldView.set(payload1, 0);
+    } catch (e) {
+      staleViewWriteRejected = true;
+    }
+    mem.write(offset1, payload1);
+    const commit1 = module._nova_web_bridge_commit(ticket1, payload1.length);
+    const digest1 = module._nova_web_bridge_result_digest();
+    const expectedDigest1 = bridge.fnv1a32(payload1);
+    const size1 = module._nova_web_bridge_result_size();
+    const bytesOk1 = (function () {
+      for (let i = 0; i < payload1.length; ++i) {
+        if (module._nova_web_bridge_result_byte(i) !== payload1[i]) return false;
+      }
+      return true;
+    })();
+    result.web02.growth = {
+      ticket: ticket1, offset: offset1, capacity: capacity1, growRc: growRc,
+      oldLen: oldLen, detachedLen: detachedLen, freshLen: freshLen,
+      staleViewWriteRejected: staleViewWriteRejected,
+      commitRc: commit1, digest: digest1, expectedDigest: expectedDigest1,
+      size: size1, bytesOk: bytesOk1
+    };
+    log('WEB02_GROWTH old_len=' + oldLen + ' detached_len=' + detachedLen + ' new_len=' + freshLen +
+        ' grew=' + (freshLen > oldLen ? 1 : 0) + ' stale_write_rejected=' + (staleViewWriteRejected ? 1 : 0) +
+        ' commit=' + commit1 + ' digest=' + digest1 + ' expected=' + expectedDigest1 + ' bytes_ok=' + (bytesOk1 ? 1 : 0));
+
+    // Re-entrant C++ -> JS -> C++ callback that grows memory and writes again.
+    const ticket2 = module._nova_web_bridge_begin(2048);
+    if (ticket2 <= 0) failBridge('begin ticket2 failed ' + ticket2);
+    const offset2 = module._nova_web_bridge_ticket_offset(ticket2);
+    const payload2 = bridge.patternBytes(512, 53);
+    let reentrantGrew = false;
+    let reentrantFreshWrite = false;
+    let reentrantOldDetached = false;
+    const callbackCachedView = mem.refresh();
+    const callbackOldLen = callbackCachedView.byteLength;
+    globalThis.novaReentrantCallback = function (offset, length) {
+      const grow2 = module._nova_web_bridge_grow(32 * 1024 * 1024);
+      reentrantGrew = grow2 === 0 && module.HEAPU8.byteLength > callbackOldLen;
+      reentrantOldDetached = callbackCachedView.byteLength === 0;
+      mem.write(offset, payload2.subarray(0, length));
+      reentrantFreshWrite = true;
+      // Re-enter another WASM export from inside the JS callback.
+      module._nova_web_bridge_session();
+    };
+    const beforeReentrantLen = module.HEAPU8.byteLength;
+    const reentrantRc = module._nova_web_bridge_reentrant(ticket2, payload2.length);
+    delete globalThis.novaReentrantCallback;
+    const digest2 = module._nova_web_bridge_result_digest();
+    const expectedDigest2 = bridge.fnv1a32(payload2);
+    const size2 = module._nova_web_bridge_result_size();
+    const bytesOk2 = (function () {
+      for (let i = 0; i < payload2.length; ++i) {
+        if (module._nova_web_bridge_result_byte(i) !== payload2[i]) return false;
+      }
+      return true;
+    })();
+    result.web02.reentrant = {
+      ticket: ticket2, reentrantRc: reentrantRc, grew: reentrantGrew,
+      oldDetached: reentrantOldDetached, freshWrite: reentrantFreshWrite,
+      beforeLen: beforeReentrantLen, afterLen: module.HEAPU8.byteLength,
+      digest: digest2, expectedDigest: expectedDigest2, size: size2, bytesOk: bytesOk2
+    };
+    log('WEB02_REENTRANT ticket=' + ticket2 + ' commit=' + reentrantRc + ' grew=' + (reentrantGrew ? 1 : 0) +
+        ' old_detached=' + (reentrantOldDetached ? 1 : 0) + ' fresh_write=' + (reentrantFreshWrite ? 1 : 0) +
+        ' digest=' + digest2 + ' expected=' + expectedDigest2 + ' bytes_ok=' + (bytesOk2 ? 1 : 0));
+
+    // Stale/expired async callback handle release across session change.
+    const sessionA = module._nova_web_bridge_session();
+    const staleTicketA = module._nova_web_bridge_begin(1024);
+    const staleOffsetA = module._nova_web_bridge_ticket_offset(staleTicketA);
+    const staleViewBeforeSession = mem.refresh();
+    if (staleTicketA <= 0) failBridge('begin stale ticket failed ' + staleTicketA);
+    const sessionB = module._nova_web_bridge_new_session();
+    const ticketB = module._nova_web_bridge_begin(2048);
+    if (ticketB <= 0) failBridge('begin ticketB failed ' + ticketB);
+    const offsetB = module._nova_web_bridge_ticket_offset(ticketB);
+    const payloadB = bridge.patternBytes(333, 71);
+    mem.write(offsetB, payloadB);
+    const commitB = module._nova_web_bridge_commit(ticketB, payloadB.length);
+    const digestB = module._nova_web_bridge_result_digest();
+    const expectedDigestB = bridge.fnv1a32(payloadB);
+    // Force a growth so the stale session view is detached too.
+    module._nova_web_bridge_grow(24 * 1024 * 1024);
+    let staleDetachedRejected = false;
+    try {
+      staleViewBeforeSession.set(new Uint8Array([1, 2, 3, 4]), 0);
+    } catch (e) {
+      staleDetachedRejected = true;
+    }
+    // Stale callback knows only its ticket id, never a cached HEAP view.
+    const staleCallbackResult = {
+      commit: module._nova_web_bridge_commit(staleTicketA, 16),
+      release: module._nova_web_bridge_release(staleTicketA),
+      releaseAgain: module._nova_web_bridge_release(staleTicketA),
+      releaseCommitted: module._nova_web_bridge_release(ticket1)
+    };
+    const freesAfterReleases = module._nova_web_bridge_staging_frees();
+    const sizeAfterStale = module._nova_web_bridge_result_size();
+    const digestAfterStale = module._nova_web_bridge_result_digest();
+    const bytesAfterStaleOk = (function () {
+      if (sizeAfterStale !== payloadB.length) return false;
+      for (let i = 0; i < payloadB.length; ++i) {
+        if (module._nova_web_bridge_result_byte(i) !== payloadB[i]) return false;
+      }
+      return true;
+    })();
+    result.web02.stale = {
+      sessionA: sessionA, sessionB: sessionB,
+      staleTicketA: staleTicketA, staleOffsetA: staleOffsetA,
+      ticketB: ticketB, commitB: commitB, digestB: digestB,
+      expectedDigestB: expectedDigestB, sizeAfterStale: sizeAfterStale,
+      digestAfterStale: digestAfterStale, bytesAfterStaleOk: bytesAfterStaleOk,
+      staleDetachedRejected: staleDetachedRejected,
+      staleCommit: staleCallbackResult.commit,
+      staleRelease: staleCallbackResult.release,
+      staleReleaseAgain: staleCallbackResult.releaseAgain,
+      releaseCommitted: staleCallbackResult.releaseCommitted,
+      stagingFrees: freesAfterReleases,
+      staleRejects: module._nova_web_bridge_stale_rejects(),
+      safeReleases: module._nova_web_bridge_safe_releases()
+    };
+    log('WEB02_STALE session_a=' + sessionA + ' session_b=' + sessionB +
+        ' stale_commit=' + staleCallbackResult.commit +
+        ' stale_release=' + staleCallbackResult.release +
+        ' stale_release_again=' + staleCallbackResult.releaseAgain +
+        ' staging_frees=' + freesAfterReleases +
+        ' stale_rejects=' + module._nova_web_bridge_stale_rejects() +
+        ' safe_releases=' + module._nova_web_bridge_safe_releases() +
+        ' new_session_intact=' + (bytesAfterStaleOk && sizeAfterStale === payloadB.length &&
+                                  digestAfterStale === expectedDigestB ? 1 : 0) +
+        ' detached_view_rejected=' + (staleDetachedRejected ? 1 : 0));
+    module._nova_web_bridge_release_retained();
+
+    // ------------------------------------------------------------------
+    // WEB-03: canvas DPR/resize + ScreenAdapter pointer mapping + rotation
+    // ------------------------------------------------------------------
+    let pointerEventsObserved = 0;
+    function dispatchPointer(type, cssX, cssY, pointerId) {
+      const rect = canvas.getBoundingClientRect();
+      const event = new PointerEvent(type, {
+        clientX: rect.left + cssX,
+        clientY: rect.top + cssY,
+        pointerId: pointerId,
+        pointerType: 'mouse',
+        isPrimary: true,
+        bubbles: true,
+        cancelable: true
+      });
+      canvas.dispatchEvent(event);
+    }
+    function localPointerCoords(event) {
+      const rect = canvas.getBoundingClientRect();
+      return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    }
+    canvas.addEventListener('pointerdown', function (event) {
+      const local = localPointerCoords(event);
+      const rev = module._nova_web_shell_surface_revision();
+      const rc = module._nova_web_pointer_down(local.x, local.y, event.pointerId, rev);
+      pointerEventsObserved++;
+      event.__novaRc = rc;
+    });
+    canvas.addEventListener('pointermove', function (event) {
+      const local = localPointerCoords(event);
+      const rev = module._nova_web_shell_surface_revision();
+      const rc = module._nova_web_pointer_move(local.x, local.y, event.pointerId, rev);
+      pointerEventsObserved++;
+      event.__novaRc = rc;
+    });
+    canvas.addEventListener('pointerup', function (event) {
+      const local = localPointerCoords(event);
+      const rev = module._nova_web_shell_surface_revision();
+      const rc = module._nova_web_pointer_up(local.x, local.y, event.pointerId, rev);
+      pointerEventsObserved++;
+      event.__novaRc = rc;
+    });
+
+    function setCanvasSurface(cssW, cssH, dpr) {
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = cssH + 'px';
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+      return module._nova_web_shell_configure_surface(cssW, cssH, dpr);
+    }
+
+    // DPR=1 mapping.
+    const rev1 = setCanvasSurface(800, 600, 1.0);
+    const canvasPhysical1 = [canvas.width, canvas.height];
+    dispatchPointer('pointerdown', 300, 200, 7);
+    const design1 = [module._nova_web_pointer_last_x(), module._nova_web_pointer_last_y()];
+    const active1 = module._nova_web_pointer_active_id();
+    dispatchPointer('pointermove', 320, 220, 7);
+    const design1Move = [module._nova_web_pointer_last_x(), module._nova_web_pointer_last_y()];
+    dispatchPointer('pointerup', 320, 220, 7);
+    const clicksAfter1 = module._nova_web_shell_accepted_clicks();
+
+    // DPR=2 mapping for the same logical (CSS) surface and point.
+    const rev2 = setCanvasSurface(800, 600, 2.0);
+    const canvasPhysical2 = [canvas.width, canvas.height];
+    dispatchPointer('pointerdown', 300, 200, 8);
+    const design2 = [module._nova_web_pointer_last_x(), module._nova_web_pointer_last_y()];
+    dispatchPointer('pointerup', 300, 200, 8);
+    const clicksAfter2 = module._nova_web_shell_accepted_clicks();
+    const dpiMatch = Math.abs(design1[0] - design2[0]) < 1e-4 && Math.abs(design1[1] - design2[1]) < 1e-4;
+
+    // Mid-press rotation/resize invalidates active press/capture.
+    const captureClearedBeforeRotate = module._nova_web_shell_capture_cleared();
+    dispatchPointer('pointerdown', 350, 250, 9);
+    const activeBeforeRotate = module._nova_web_pointer_active_id();
+    const rev3 = setCanvasSurface(600, 800, 2.0);
+    const activeAfterRotate = module._nova_web_pointer_active_id();
+    const captureClearedAfterRotate = module._nova_web_shell_capture_cleared();
+    const staleBefore = module._nova_web_shell_stale_rejects();
+    const staleMove = module._nova_web_pointer_move(350, 250, 9, rev2);
+    const staleUp = module._nova_web_pointer_up(350, 250, 9, rev2);
+    const clicksAfterStale = module._nova_web_shell_accepted_clicks();
+    const staleAfter = module._nova_web_shell_stale_rejects();
+
+    // Fresh press on the rotated surface works and maps through ScreenAdapter.
+    dispatchPointer('pointerdown', 300, 400, 10);
+    const designRotated = [module._nova_web_pointer_last_x(), module._nova_web_pointer_last_y()];
+    const rotatedDownRc = module._nova_web_pointer_active_id() === 10 ? 1 : 0;
+    dispatchPointer('pointerup', 300, 400, 10);
+    const clicksAfterRotated = module._nova_web_shell_accepted_clicks();
+
+    // Explicit cancel of an active press.
+    dispatchPointer('pointerdown', 250, 500, 11);
+    const captureBeforeCancel = module._nova_web_shell_capture_cleared();
+    module._nova_web_pointer_cancel_capture();
+    const captureAfterCancel = module._nova_web_shell_capture_cleared();
+    const activeAfterCancel = module._nova_web_pointer_active_id();
+    const upAfterCancel = module._nova_web_pointer_up(250, 500, 11, rev3);
+    const clicksAfterCancel = module._nova_web_shell_accepted_clicks();
+
+    result.web03 = {
+      pointerEventsObserved: pointerEventsObserved,
+      rev1: rev1, rev2: rev2, rev3: rev3,
+      canvasPhysical1: canvasPhysical1, canvasPhysical2: canvasPhysical2,
+      logical: [module._nova_web_shell_logical_w(), module._nova_web_shell_logical_h()],
+      physical: [module._nova_web_shell_physical_w(), module._nova_web_shell_physical_h()],
+      design1: design1, design2: design2, design1Move: design1Move,
+      dpiMatch: dpiMatch,
+      active1: active1,
+      clicksAfter1: clicksAfter1, clicksAfter2: clicksAfter2,
+      activeBeforeRotate: activeBeforeRotate, activeAfterRotate: activeAfterRotate,
+      captureClearedBeforeRotate: captureClearedBeforeRotate,
+      captureClearedAfterRotate: captureClearedAfterRotate,
+      staleMove: staleMove, staleUp: staleUp,
+      staleBefore: staleBefore, staleAfter: staleAfter,
+      clicksAfterStale: clicksAfterStale,
+      designRotated: designRotated, rotatedDownRc: rotatedDownRc,
+      clicksAfterRotated: clicksAfterRotated,
+      captureBeforeCancel: captureBeforeCancel,
+      captureAfterCancel: captureAfterCancel,
+      activeAfterCancel: activeAfterCancel,
+      upAfterCancel: upAfterCancel,
+      clicksAfterCancel: clicksAfterCancel
+    };
+    log('WEB03_DPI dpr1_design=' + design1.join(',') + ' dpr2_design=' + design2.join(',') +
+        ' match=' + (dpiMatch ? 1 : 0) +
+        ' canvas_phys1=' + canvasPhysical1.join('x') + ' canvas_phys2=' + canvasPhysical2.join('x') +
+        ' physical_reported=' + module._nova_web_shell_physical_w() + 'x' + module._nova_web_shell_physical_h());
+    log('WEB03_MIDPRESS rev_before=' + rev2 + ' rev_after=' + rev3 +
+        ' active_before=' + activeBeforeRotate + ' active_after=' + activeAfterRotate +
+        ' capture_cleared=' + (captureClearedAfterRotate - captureClearedBeforeRotate) +
+        ' stale_move=' + staleMove + ' stale_up=' + staleUp +
+        ' stale_rejects_delta=' + (staleAfter - staleBefore) +
+        ' clicks_after_stale=' + clicksAfterStale +
+        ' rotated_press=' + rotatedDownRc + ' clicks_after_rotated=' + clicksAfterRotated);
+    log('WEB03_CANCEL active_after=' + activeAfterCancel +
+        ' capture_cleared_delta=' + (captureAfterCancel - captureBeforeCancel) +
+        ' up_after_cancel=' + upAfterCancel + ' clicks_after_cancel=' + clicksAfterCancel);
+
+    // Shutdown device cleanly.
+    module._nova_web_shell_shutdown();
+  } catch (e) {
+    recordError('harness', e);
+  }
+  try {
+    await fetch('/result', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(result)
+    });
+  } catch (e) {
+    console.error('POST failed', e);
+  }
+  document.title = 'DONE';
+})();
+</script>
+</body>
+</html>

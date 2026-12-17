@@ -1,0 +1,5 @@
+key,text,args,note
+ui.title,Nova 2D Arena,,Main HUD title
+ui.score,"Score: {score}",score:number,Score HUD readout
+ui.hit,Hit,,Primary score button
+ui.restart,Restart,,Restart button

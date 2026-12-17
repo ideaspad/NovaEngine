@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<canvas id="nova-webgl2-fixture" width="256" height="256"></canvas>
+<script>
+(async () => {
+    const params = new URLSearchParams(location.search);
+    const mode = params.get('mode') || 'aot';
+    const scriptName = mode === 'interp' ? 'dascript_aot_gl_interp.js' : 'dascript_aot_gl_aot.js';
+    const factoryName = mode === 'interp' ? 'createNovaAotInterp' : 'createNovaAotNano';
+    const result = { mode, logs: [], artifacts: [], agent: navigator.userAgent, error: null, rc: -1 };
+    try {
+        await new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = scriptName;
+            s.onload = resolve;
+            s.onerror = () => reject(new Error('Failed to load ' + scriptName));
+            document.head.appendChild(s);
+        });
+        const factory = window[factoryName];
+        if (!factory) throw new Error('Missing factory ' + factoryName);
+        const mod = await factory({
+            print: text => result.logs.push(String(text)),
+            printErr: text => result.logs.push('STDERR: ' + String(text))
+        });
+        result.rc = mod._aot_gl_run();
+        const canvas = document.getElementById('nova-webgl2-fixture');
+        const gl = canvas.getContext('webgl2');
+        if (gl) {
+            const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+            result.renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+            result.version = gl.getParameter(gl.VERSION);
+            result.glError = gl.getError();
+            result.lost = gl.isContextLost();
+        }
+        const frameBytes = mod._aot_gl_frame_bytes();
+        for (let i = 0; i < 5; ++i) {
+            const ptr = mod._aot_gl_frame_ptr(i);
+            const data = mod.HEAPU8.subarray(ptr, ptr + frameBytes);
+            let raw = '';
+            for (let pos = 0; pos < data.length; pos += 8192) {
+                raw += String.fromCharCode(...data.subarray(pos, pos + 8192));
+            }
+            result.artifacts.push(btoa(raw));
+        }
+    } catch (e) {
+        result.error = String(e) + '\n' + (e && e.stack ? e.stack : '');
+    }
+    await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
+})();
+</script>

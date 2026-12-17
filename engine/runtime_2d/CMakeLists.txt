@@ -1,0 +1,371 @@
+cmake_minimum_required(VERSION 3.22)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    # Prevent CMake from probing Emscripten with standalone -Wl,--help.
+    set(CMAKE_CXX_LINKER_DEPFILE_SUPPORTED FALSE)
+    project(NovaRuntime2D LANGUAGES C CXX)
+    get_filename_component(NOVA_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+    set(_nova_r2d_standalone ON)
+    set(NOVA_STRICT_WARNINGS ON CACHE BOOL "" FORCE)
+    foreach(component FOUNDATION CAMERA_2D INPUT RHI RENDER_CORE RENDERER_2D ASSET COOK_READER VFX UI KERNEL SCENE PLATFORM LOCALIZATION DIAGNOSTICS REFLECTION RELOAD EXTENSION)
+        set(NOVA_BUILD_${component}_TESTS OFF CACHE BOOL "" FORCE)
+    endforeach()
+
+    set(_nova_r2d_saved_src "${CMAKE_SOURCE_DIR}")
+    set(CMAKE_SOURCE_DIR "${NOVA_REPO_ROOT}")
+    include("${NOVA_REPO_ROOT}/cmake/NovaFoundation.cmake")
+    set(CMAKE_SOURCE_DIR "${_nova_r2d_saved_src}")
+else()
+    get_filename_component(NOVA_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
+    set(_nova_r2d_standalone OFF)
+endif()
+
+option(NOVA_SHIPPING "Build Shipping profile (strips AI Probe and debug symbols)" OFF)
+option(NOVA_RUNTIME_2D_ENABLE_UI "Enable real RmlUi 6.1 Chinese HUD inside nova_runtime_2d" ON)
+option(NOVA_RUNTIME_2D_ENABLE_DASCRIPT "Build isolated private daScript 0.6.6 script bridge (nova_runtime_2d_script_das)" OFF)
+option(NOVA_RUNTIME_2D_ENABLE_AI_PROBE "Inject C24-01 AI Probe development observation inside nova_runtime_2d (Dev only)" ON)
+option(NOVA_BUILD_RUNTIME_2D_TESTS "Build engine/runtime_2d self-tests" ${_nova_r2d_standalone})
+option(NOVA_BUILD_RUNTIME_2D_SHIPPING_PROBE "Build Shipping profile isolation probe" OFF)
+option(NOVA_BUILD_RUNTIME_2D_GPU_VERIFY "Build hardware GPU verification driver (WebGL2 on Emscripten)" OFF)
+
+if(NOVA_SHIPPING OR NOVA_DIAG_PROFILE_MODE STREQUAL "SHIPPING")
+    set(NOVA_SHIPPING ON CACHE BOOL "Build Shipping profile (strips AI Probe and debug symbols)" FORCE)
+    set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
+    set(NOVA_RUNTIME_2D_ENABLE_AI_PROBE OFF CACHE BOOL "Inject C24-01 AI Probe development observation inside nova_runtime_2d (Dev only)" FORCE)
+endif()
+
+set(NOVA_BUILD_COOK_READER_TESTS OFF CACHE BOOL "" FORCE)
+set(NOVA_BUILD_AI_PROBE_TESTS OFF CACHE BOOL "" FORCE)
+set(NOVA_BUILD_SCRIPT_CAPACITY_TESTS OFF CACHE BOOL "" FORCE)
+
+# Ensure required engine targets exist (zero external sample or test coupling).
+set(_nova_r2d_engine_subdirs
+    "platform/core:nova_platform_core"
+    "kernel:nova_kernel"
+    "scene:nova_scene"
+    "camera/2d:nova_camera_2d"
+    "input:nova_input"
+    "localization:nova_localization"
+    "diagnostics:nova_diagnostics"
+    "rendering/rhi:nova_rhi"
+    "rendering/shader:nova_shader_runtime"
+    "rendering/core:nova_render_core"
+    "rendering/renderer_2d:nova_renderer_2d"
+    "asset:nova_asset"
+    "asset/cook:nova_cook_reader"
+    "vfx:nova_vfx"
+)
+foreach(_entry ${_nova_r2d_engine_subdirs})
+    string(REPLACE ":" ";" _parts "${_entry}")
+    list(GET _parts 0 _sub)
+    list(GET _parts 1 _tgt)
+    if(NOT TARGET ${_tgt})
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/${_sub}" "${CMAKE_CURRENT_BINARY_DIR}/engine/${_sub}" EXCLUDE_FROM_ALL)
+    endif()
+endforeach()
+
+if(NOVA_RUNTIME_2D_ENABLE_AI_PROBE AND NOT NOVA_SHIPPING)
+    set(NOVA_BUILD_EXTENSION_TESTS OFF CACHE BOOL "" FORCE)
+    set(NOVA_BUILD_SCRIPT_CAPACITY_TESTS OFF CACHE BOOL "" FORCE)
+    set(NOVA_BUILD_AI_PROBE_TESTS OFF CACHE BOOL "" FORCE)
+    foreach(_probe_entry "extension:nova_extension" "scripting:nova_scripting" "ai_probe:nova_ai_probe")
+        string(REPLACE ":" ";" _parts "${_probe_entry}")
+        list(GET _parts 0 _sub)
+        list(GET _parts 1 _tgt)
+        if(NOT TARGET ${_tgt})
+            add_subdirectory("${NOVA_REPO_ROOT}/engine/${_sub}" "${CMAKE_CURRENT_BINARY_DIR}/engine/${_sub}" EXCLUDE_FROM_ALL)
+        endif()
+    endforeach()
+endif()
+
+if(NOVA_RUNTIME_2D_ENABLE_UI)
+    if(NOT TARGET nova_ui)
+        set(RMLUI_SOURCE_DIR "$ENV{RMLUI_SOURCE_DIR}" CACHE PATH "Path to locked RmlUi 6.1 checkout")
+        if(NOT RMLUI_SOURCE_DIR AND EXISTS "C:/AA/.temp/NovaEngine/deps/rmlui-58c75153/CMakeLists.txt")
+            set(RMLUI_SOURCE_DIR "C:/AA/.temp/NovaEngine/deps/rmlui-58c75153")
+        endif()
+        if(NOT RMLUI_SOURCE_DIR OR NOT EXISTS "${RMLUI_SOURCE_DIR}/CMakeLists.txt")
+            message(FATAL_ERROR "NOVA_RUNTIME_2D_ENABLE_UI=ON requires RMLUI_SOURCE_DIR (got '${RMLUI_SOURCE_DIR}')")
+        endif()
+        set(NOVA_BUILD_UI_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/ui" "${CMAKE_CURRENT_BINARY_DIR}/engine/ui" EXCLUDE_FROM_ALL)
+    endif()
+endif()
+
+# Embed default generic HUD RML/RCSS cleanly (zero cwd dependency; overridable via ProjectConfig).
+set(_nova_r2d_ui_inc "")
+foreach(_pair "default_hud.rml:defaultHudRmlBytes" "default_hud.rcss:defaultHudRcssBytes")
+    string(REPLACE ":" ";" _parts "${_pair}")
+    list(GET _parts 0 _fname)
+    list(GET _parts 1 _sym)
+    set(_path "${CMAKE_CURRENT_LIST_DIR}/ui/${_fname}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_path}")
+    file(READ "${_path}" _hex HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," _hex "${_hex}")
+    string(APPEND _nova_r2d_ui_inc "constexpr uint8_t ${_sym}[] = {${_hex}};\n")
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime2d_ui_assets.inc" CONTENT "${_nova_r2d_ui_inc}")
+
+if(EMSCRIPTEN)
+    set(_nova_r2d_shader_backend webgl2)
+else()
+    set(_nova_r2d_shader_backend vulkan)
+endif()
+
+# Core zero-STL, zero-examples 2D runtime static library.
+add_library(nova_runtime_2d STATIC
+    "${CMAKE_CURRENT_LIST_DIR}/vfx_canvas_output.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/input_system_2d.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/png_decoder_2d.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/renderer_2d.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_app.cpp"
+)
+target_include_directories(nova_runtime_2d
+    PUBLIC
+        "${CMAKE_CURRENT_LIST_DIR}"
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${CMAKE_CURRENT_LIST_DIR}/shaders/generated/${_nova_r2d_shader_backend}"
+)
+target_link_libraries(nova_runtime_2d
+    PUBLIC
+        nova_foundation
+        nova_rhi
+        nova_renderer_2d
+        nova_input
+        nova_camera_2d
+        nova_diagnostics
+    PRIVATE
+        nova_platform_core
+        nova_kernel
+        nova_scene
+        nova_localization
+        nova_render_core
+        nova_shader_runtime
+        nova_asset
+        nova_cook_reader
+        nova_vfx
+)
+if(NOVA_RUNTIME_2D_ENABLE_UI)
+    target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+    target_link_libraries(nova_runtime_2d PRIVATE nova_ui)
+else()
+    target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_UI=0)
+endif()
+if(NOVA_SHIPPING)
+    target_compile_definitions(nova_runtime_2d PRIVATE NOVA_SHIPPING=1 NOVA_RUNTIME2D_HAS_AI_PROBE=0)
+elseif(NOVA_RUNTIME_2D_ENABLE_AI_PROBE)
+    target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_AI_PROBE=1)
+    target_link_libraries(nova_runtime_2d PRIVATE nova_ai_probe)
+else()
+    target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_AI_PROBE=0)
+endif()
+nova_apply_own_target_options(nova_runtime_2d)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(nova_runtime_2d PRIVATE -ffp-contract=off)
+endif()
+
+# Optional isolated private daScript 0.6.6 script bridge (ADR-0012 compliant).
+if(NOVA_RUNTIME_2D_ENABLE_DASCRIPT)
+    set(DASCRIPT_DIR "$ENV{DASCRIPT_DIR}" CACHE PATH "Path to locked daScript 0.6.6 checkout")
+    if(NOT DASCRIPT_DIR AND EXISTS "C:/AA/.temp/NovaEngine/deps/dascript-886801f9/CMakeLists.txt")
+        set(DASCRIPT_DIR "C:/AA/.temp/NovaEngine/deps/dascript-886801f9")
+    endif()
+    if(NOT DASCRIPT_DIR OR NOT EXISTS "${DASCRIPT_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "NOVA_RUNTIME_2D_ENABLE_DASCRIPT=ON requires DASCRIPT_DIR (got '${DASCRIPT_DIR}')")
+    endif()
+
+    set(NOVA_DAS_ARCHIVE_DIR "$ENV{NOVA_DAS_ARCHIVE_DIR}" CACHE PATH
+        "Directory containing locked libnova_das_full.a and libnova_das_uriparser.a")
+    if(NOT NOVA_DAS_ARCHIVE_DIR)
+        if(EMSCRIPTEN)
+            set(_nova_r2d_das_dir "C:/AA/.temp/NovaEngine/TASK-001-01/run-20261215/wasm")
+            if(EXISTS "${_nova_r2d_das_dir}/libnova_das_full.a" AND EXISTS "${_nova_r2d_das_dir}/libnova_das_uriparser.a")
+                set(NOVA_DAS_ARCHIVE_DIR "${_nova_r2d_das_dir}")
+            endif()
+        endif()
+    endif()
+
+    set(_nova_r2d_das_inc "${CMAKE_CURRENT_BINARY_DIR}/das_gen/include")
+    file(MAKE_DIRECTORY "${_nova_r2d_das_inc}")
+    set(_nova_r2d_builtin_h "${_nova_r2d_das_inc}/nova_embedded_builtin_das.h")
+    if(NOT EXISTS "${_nova_r2d_builtin_h}")
+        file(READ "${DASCRIPT_DIR}/daslib/builtin.das" _builtin_hex HEX)
+        string(LENGTH "${_builtin_hex}" _builtin_hex_len)
+        math(EXPR _builtin_byte_len "${_builtin_hex_len} / 2")
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _builtin_csv "${_builtin_hex}")
+        file(WRITE "${_nova_r2d_builtin_h}"
+            "#pragma once\n"
+            "#include <stdint.h>\n"
+            "static const unsigned char kNovaBuiltinDasBytes[] = {${_builtin_csv}0x00};\n"
+            "static const uint32_t kNovaBuiltinDasLen = ${_builtin_byte_len}u;\n"
+        )
+    endif()
+
+    if(NOVA_DAS_ARCHIVE_DIR)
+        foreach(_lib nova_das_uriparser nova_das_full)
+            set(_arc "${NOVA_DAS_ARCHIVE_DIR}/lib${_lib}.a")
+            if(NOT EXISTS "${_arc}")
+                message(FATAL_ERROR "Missing daScript archive: ${_arc}")
+            endif()
+            if(NOT TARGET nova_r2d_${_lib}_imp)
+                add_library(nova_r2d_${_lib}_imp STATIC IMPORTED)
+                set_target_properties(nova_r2d_${_lib}_imp PROPERTIES IMPORTED_LOCATION "${_arc}")
+            endif()
+        endforeach()
+        set(_nova_r2d_das_libs
+            $<LINK_ONLY:nova_r2d_nova_das_full_imp>
+            $<LINK_ONLY:nova_r2d_nova_das_uriparser_imp>
+        )
+    else()
+        if(NOT TARGET nova_das_full)
+            add_subdirectory("${NOVA_REPO_ROOT}/probes/script" "${CMAKE_CURRENT_BINARY_DIR}/das_probe" EXCLUDE_FROM_ALL)
+        endif()
+        set(_nova_r2d_das_libs $<LINK_ONLY:nova_das_full> $<LINK_ONLY:nova_das_uriparser>)
+    endif()
+
+    add_library(nova_runtime_2d_script_das STATIC
+        "${CMAKE_CURRENT_LIST_DIR}/script_bridge_das.cpp"
+    )
+    target_include_directories(nova_runtime_2d_script_das
+        PUBLIC
+            "${CMAKE_CURRENT_LIST_DIR}"
+            "${NOVA_REPO_ROOT}/engine/input"
+            "${NOVA_REPO_ROOT}/engine/camera/2d"
+        PRIVATE
+            "${_nova_r2d_das_inc}"
+            "${DASCRIPT_DIR}/include"
+    )
+    target_link_libraries(nova_runtime_2d_script_das
+        PUBLIC
+            nova_foundation
+            nova_rhi
+        PRIVATE
+            ${_nova_r2d_das_libs}
+    )
+    target_compile_features(nova_runtime_2d_script_das PUBLIC cxx_std_20)
+    target_compile_options(nova_runtime_2d_script_das PRIVATE -Wall -Wextra -fexceptions -fno-rtti -Wno-unused-parameter)
+    target_compile_definitions(nova_runtime_2d_script_das PRIVATE
+        DAS_ENABLE_EXCEPTIONS=1
+        DAS_ENABLE_SMART_PTR_TRACKING=0
+        DAS_SMART_PTR_DEBUG=0
+        DAS_FUSION=1
+    )
+    if(EMSCRIPTEN)
+        target_compile_definitions(nova_runtime_2d_script_das PRIVATE DAS_NO_ASSERT=1)
+        target_compile_options(nova_runtime_2d_script_das PRIVATE -fwasm-exceptions -msimd128 -mnontrapping-fptoint)
+        target_link_options(nova_runtime_2d_script_das INTERFACE -fwasm-exceptions -sINITIAL_MEMORY=33554432)
+    endif()
+endif()
+
+# Unit tests & public header purity probe (Emscripten wasm32 Node.js and Android NDK).
+if(NOVA_BUILD_RUNTIME_2D_TESTS)
+    add_executable(nova_runtime_2d_purity_probe
+        "${CMAKE_CURRENT_LIST_DIR}/tests/purity_probe.cpp"
+    )
+    target_link_libraries(nova_runtime_2d_purity_probe PRIVATE nova_runtime_2d)
+    nova_apply_own_target_options(nova_runtime_2d_purity_probe)
+    if(EMSCRIPTEN)
+        target_link_options(nova_runtime_2d_purity_probe PRIVATE
+            -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1)
+        set_target_properties(nova_runtime_2d_purity_probe PROPERTIES SUFFIX ".js")
+    endif()
+
+    if(NOT TARGET nova_extension)
+        set(NOVA_BUILD_EXTENSION_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/extension" "${CMAKE_CURRENT_BINARY_DIR}/engine/extension" EXCLUDE_FROM_ALL)
+    endif()
+
+    add_executable(nova_runtime_2d_tests
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_runtime_2d.cpp"
+    )
+    target_link_libraries(nova_runtime_2d_tests PRIVATE nova_runtime_2d nova_extension nova_shader_runtime nova_cook_reader)
+    if(NOVA_RUNTIME_2D_ENABLE_DASCRIPT)
+        target_compile_definitions(nova_runtime_2d_tests PRIVATE NOVA_RUNTIME2D_HAS_DASCRIPT=1)
+        target_link_libraries(nova_runtime_2d_tests PRIVATE nova_runtime_2d_script_das)
+    endif()
+    if(NOVA_RUNTIME_2D_ENABLE_UI)
+        target_compile_definitions(nova_runtime_2d_tests PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+    endif()
+    if(NOVA_RUNTIME_2D_ENABLE_AI_PROBE AND NOT NOVA_SHIPPING)
+        target_compile_definitions(nova_runtime_2d_tests PRIVATE NOVA_RUNTIME2D_HAS_AI_PROBE=1)
+    endif()
+    nova_apply_own_target_options(nova_runtime_2d_tests)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(nova_runtime_2d_tests PRIVATE -ffp-contract=off)
+    endif()
+    set_target_properties(nova_runtime_2d_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    target_link_options(nova_runtime_2d_tests PRIVATE -O2 "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_runtime_2d_tests.map")
+    if(EMSCRIPTEN)
+        target_link_options(nova_runtime_2d_tests PRIVATE
+            -sENVIRONMENT=node
+            -sWASM_ASYNC_COMPILATION=0
+            -sEXIT_RUNTIME=1
+            -sALLOW_MEMORY_GROWTH=1
+            -sSTACK_SIZE=2097152
+        )
+        set_target_properties(nova_runtime_2d_tests PROPERTIES SUFFIX ".js")
+    endif()
+endif()
+
+# C22-05 Shipping profile isolation probe (NOVA_SHIPPING=1 + NOVA_DIAG_SHIPPING=1; 0 AI Probe / DebugDraw / ScopedCpuZone).
+if(NOVA_BUILD_RUNTIME_2D_SHIPPING_PROBE)
+    add_executable(nova_runtime_2d_shipping_probe
+        "${CMAKE_CURRENT_LIST_DIR}/tests/shipping_probe.cpp"
+    )
+    target_link_libraries(nova_runtime_2d_shipping_probe PRIVATE nova_runtime_2d)
+    if(NOVA_SHIPPING)
+        target_compile_definitions(nova_runtime_2d_shipping_probe PRIVATE NOVA_SHIPPING=1)
+    endif()
+    if(NOVA_RUNTIME_2D_ENABLE_UI)
+        target_compile_definitions(nova_runtime_2d_shipping_probe PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+    endif()
+    nova_apply_own_target_options(nova_runtime_2d_shipping_probe)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(nova_runtime_2d_shipping_probe PRIVATE -ffp-contract=off -ffunction-sections -fdata-sections)
+    endif()
+    set_target_properties(nova_runtime_2d_shipping_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    target_link_options(nova_runtime_2d_shipping_probe PRIVATE -O2 -Wl,--gc-sections
+        "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_runtime_2d_shipping_probe.map")
+    if(EMSCRIPTEN)
+        target_link_options(nova_runtime_2d_shipping_probe PRIVATE
+            -sENVIRONMENT=node
+            -sWASM_ASYNC_COMPILATION=0
+            -sEXIT_RUNTIME=1
+            -sALLOW_MEMORY_GROWTH=1
+            -sSTACK_SIZE=2097152
+        )
+        set_target_properties(nova_runtime_2d_shipping_probe PROPERTIES SUFFIX ".js")
+    endif()
+endif()
+
+# Optional hardware GPU verification executable (WebGL2 on Emscripten; Win32 Vulkan retired per ADR-0021).
+if(NOVA_BUILD_RUNTIME_2D_GPU_VERIFY)
+    if(EMSCRIPTEN)
+        if(NOT TARGET nova_rhi_webgl2)
+            add_subdirectory("${NOVA_REPO_ROOT}/engine/rendering/rhi/backends/webgl2"
+                             "${CMAKE_CURRENT_BINARY_DIR}/engine/rendering/rhi/backends/webgl2" EXCLUDE_FROM_ALL)
+        endif()
+        add_executable(nova_runtime_2d_webgl2_verify
+            "${CMAKE_CURRENT_LIST_DIR}/tests/test_runtime_2d_webgl2.cpp"
+        )
+        target_link_libraries(nova_runtime_2d_webgl2_verify PRIVATE nova_runtime_2d nova_rhi_webgl2)
+        if(NOVA_RUNTIME_2D_ENABLE_UI)
+            target_compile_definitions(nova_runtime_2d_webgl2_verify PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+        endif()
+        nova_apply_own_target_options(nova_runtime_2d_webgl2_verify)
+        target_compile_options(nova_runtime_2d_webgl2_verify PRIVATE -ffp-contract=off)
+        set_target_properties(nova_runtime_2d_webgl2_verify PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+            SUFFIX ".js")
+        target_link_options(nova_runtime_2d_webgl2_verify PRIVATE
+            -O2 --no-entry -sMODULARIZE=1 -sEXPORT_NAME=createNovaRuntime2DWebGL2 -sINVOKE_RUN=0
+            -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sALLOW_MEMORY_GROWTH=1
+            -sSTACK_SIZE=2097152 -sENVIRONMENT=web -sEXIT_RUNTIME=0 -sASSERTIONS=1
+            "-sEXPORTED_FUNCTIONS=_malloc,_free,_nova_r2d_webgl2_run,_nova_r2d_webgl2_begin,_nova_r2d_webgl2_step,_nova_r2d_webgl2_finish"
+            "-sEXPORTED_RUNTIME_METHODS=UTF8ToString"
+            "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_runtime_2d_webgl2_verify.map")
+    else()
+        message(FATAL_ERROR "NOVA_BUILD_RUNTIME_2D_GPU_VERIFY requires Emscripten WebGL2 (Win32 Vulkan retired per ADR-0021)")
+    endif()
+endif()

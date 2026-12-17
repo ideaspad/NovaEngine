@@ -1,0 +1,64 @@
+body {
+    font-family: NovaCJK;
+    font-size: 20px;
+    color: #ffffff;
+    width: 720px;
+    height: 1280px;
+    margin: 0px;
+    padding: 0px;
+    display: block;
+}
+
+.hud-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    width: 400px;
+    margin-left: 40px;
+    margin-top: 40px;
+    padding: 16px;
+    background-color: #1e2430;
+}
+
+.score-row {
+    display: flex;
+    flex-direction: column;
+    width: 360px;
+    margin-bottom: 12px;
+}
+
+#score_label {
+    display: block;
+    height: 28px;
+    color: #f5f7fa;
+}
+
+#mixed_label {
+    display: block;
+    height: 28px;
+    color: #b8c4d9;
+}
+
+.clip-box {
+    display: block;
+    width: 140px;
+    height: 28px;
+    overflow: hidden;
+    margin-bottom: 12px;
+    background-color: #2b3345;
+}
+
+#clip_text {
+    display: inline;
+    color: #d0dcf0;
+}
+
+.btn-add {
+    display: block;
+    width: 160px;
+    height: 48px;
+    padding: 10px 20px;
+    background-color: #2d6cdf;
+    color: #ffffff;
+    text-align: center;
+}

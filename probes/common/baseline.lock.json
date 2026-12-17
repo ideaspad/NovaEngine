@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "dependencies": {
+    "daScript": {
+      "url": "https://github.com/GaijinEntertainment/daScript.git",
+      "commit": "886801f9d006a878deb83de86f73f02545459338",
+      "license": "BSD-3-Clause",
+      "patches": [],
+      "cmake": {"DAS_LLVM_DISABLED": "ON"}
+    },
+    "RmlUi": {
+      "url": "https://github.com/mikke89/RmlUi.git",
+      "commit": "58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad",
+      "license": "MIT",
+      "patches": [],
+      "cmake": {
+        "RMLUI_FONT_ENGINE": "none",
+        "RMLUI_SVG_PLUGIN": "OFF",
+        "RMLUI_LOTTIE_PLUGIN": "OFF"
+      }
+    }
+  },
+  "exports": ["nova_reset", "nova_step", "nova_read"],
+  "hz": 60,
+  "brotli": {"quality": 11, "lgwin": 22}
+}

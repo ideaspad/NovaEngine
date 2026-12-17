@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<canvas id="nova-webgl2-fixture" width="256" height="256"></canvas>
+<script src="wire03_rendergraph_2d.js"></script>
+<script>
+(async () => {
+    const canvas = document.querySelector('canvas');
+    const result = { logs: [], artifacts: [], draws: [], agent: navigator.userAgent };
+    const proto = WebGL2RenderingContext.prototype;
+    const origDrawArrays = proto.drawArrays;
+    const origDrawElements = proto.drawElements;
+    const origDrawArraysInstanced = proto.drawArraysInstanced;
+    const origDrawElementsInstanced = proto.drawElementsInstanced;
+
+    function recordDraw(gl, kind, count, instances, type = 0, offset = 0) {
+        const scissorBox = Array.from(gl.getParameter(gl.SCISSOR_BOX));
+        result.draws.push({
+            kind,
+            count,
+            instances,
+            indexType: type,
+            indexOffset: offset,
+            indexBound: kind === 'indexed' && gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) !== null,
+            scissorEnabled: Boolean(gl.isEnabled(gl.SCISSOR_TEST)),
+            scissorBox,
+        });
+    }
+
+    proto.drawArrays = function(mode, first, count) {
+        recordDraw(this, 'arrays', count, 1);
+        return origDrawArrays.call(this, mode, first, count);
+    };
+    proto.drawElements = function(mode, count, type, offset) {
+        recordDraw(this, 'indexed', count, 1, type, offset);
+        return origDrawElements.call(this, mode, count, type, offset);
+    };
+    proto.drawArraysInstanced = function(mode, first, count, instanceCount) {
+        recordDraw(this, 'instanced', count, instanceCount);
+        return origDrawArraysInstanced.call(this, mode, first, count, instanceCount);
+    };
+    proto.drawElementsInstanced = function(mode, count, type, offset, instanceCount) {
+        recordDraw(this, 'indexed', count, instanceCount, type, offset);
+        return origDrawElementsInstanced.call(this, mode, count, type, offset, instanceCount);
+    };
+
+    try {
+        const mod = await createNovaWire03RenderGraph2D({
+            print: s => result.logs.push(s),
+            printErr: s => result.logs.push('stderr ' + s),
+        });
+        result.rc = mod._wire03_run();
+        if (result.rc !== 0) {
+            throw Error('wire03_run failed with code ' + result.rc);
+        }
+        const gl = canvas.getContext('webgl2');
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        result.renderer = gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+        result.version = gl.getParameter(gl.VERSION);
+        result.glError = gl.getError();
+        result.lost = gl.isContextLost();
+        for (let i = 0; i < 2; ++i) {
+            const ptr = mod._wire03_image(i);
+            const data = mod.HEAPU8.subarray(ptr, ptr + 256 * 256 * 4);
+            let raw = '';
+            for (let pos = 0; pos < data.length; pos += 8192) {
+                raw += String.fromCharCode(...data.subarray(pos, pos + 8192));
+            }
+            result.artifacts.push(btoa(raw));
+        }
+    } catch (e) {
+        result.error = String(e) + '\n' + e.stack;
+    }
+
+    proto.drawArrays = origDrawArrays;
+    proto.drawElements = origDrawElements;
+    proto.drawArraysInstanced = origDrawArraysInstanced;
+    proto.drawElementsInstanced = origDrawElementsInstanced;
+    await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
+})();
+</script>

@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 1,
+  "generatedAtUtc": "2026-12-16T09:26:23Z",
+  "purpose": "Engine test textures for the asset cooker and WASM size budget.",
+  "upstreams": [
+    {
+      "id": "pixijs",
+      "repo": "https://github.com/pixijs/pixijs",
+      "commit": "279e1bbe570ed75f24371425715f4ec175f4f69f",
+      "license": "MIT",
+      "licenseFile": "tests/fixtures/pixijs/LICENSE",
+      "licenseSha256": "5ce7447bc57f7349ffc48338782fbcabe613696e00712b20d66bc58e780f9473",
+      "importedFiles": 4
+    }
+  ],
+  "auditedExcludedSources": [
+    {
+      "repo": "https://github.com/pixijs/pixijs",
+      "commit": "279e1bbe570ed75f24371425715f4ec175f4f69f",
+      "excludedPaths": [
+        "examples/assets/bitmap-font/desyrel.png",
+        "examples/assets/bitmap-font/desyrel.xml"
+      ],
+      "reason": "Bitmap font renders the third-party 'Desyrel' typeface; excluded conservatively to keep imported asset provenance 100% unambiguous."
+    }
+  ],
+  "summary": {
+    "totalFiles": 4,
+    "pngFiles": 4,
+    "atlasJsonFiles": 0,
+    "totalAssetBytes": 6570,
+    "totalAssetKiB": 6.42,
+    "swapPairDiffPixels": {
+      "bunny_vs_bunny_saturated": {
+        "width": 26,
+        "height": 37,
+        "totalPixels": 962,
+        "differentRgbaPixels": 748
+      }
+    }
+  },
+  "files": [
+    {
+      "path": "bunny.png",
+      "repoPath": "tests/fixtures/pixijs/bunny.png",
+      "upstreamRepo": "https://github.com/pixijs/pixijs",
+      "upstreamCommit": "279e1bbe570ed75f24371425715f4ec175f4f69f",
+      "upstreamPath": "examples/assets/bunny.png",
+      "license": "MIT",
+      "copyright": "Copyright (c) 2013-2023 Mathew Groves, Chad Engler (PixiJS)",
+      "kind": "sprite",
+      "bytes": 449,
+      "sha256": "4e7654df0f43e97e921b2e32b134a10280a966fef489c446befdd46cd936c871",
+      "useCases": [
+        "data01_cook_runtime"
+      ],
+      "width": 26,
+      "height": 37,
+      "pngColorType": "RGBA",
+      "bitDepth": 8,
+      "interlaced": false,
+      "hasAlphaChannel": true,
+      "decodedFormat": "RGBA8",
+      "decodedChannels": 4,
+      "decodedRgbaBytes": 3848,
+      "alphaStats": {
+        "opaquePixels": 568,
+        "translucentPixels": 0,
+        "transparentPixels": 394
+      },
+      "chunksVerified": 4
+    },
+    {
+      "path": "bunny_saturated.png",
+      "repoPath": "tests/fixtures/pixijs/bunny_saturated.png",
+      "upstreamRepo": "https://github.com/pixijs/pixijs",
+      "upstreamCommit": "279e1bbe570ed75f24371425715f4ec175f4f69f",
+      "upstreamPath": "examples/assets/bunny_saturated.png",
+      "license": "MIT",
+      "copyright": "Copyright (c) 2013-2023 Mathew Groves, Chad Engler (PixiJS)",
+      "kind": "sprite",
+      "bytes": 360,
+      "sha256": "438af320248675362b7ce9dc86a8ff37703f8fa9a585b80606453aa7dcc7c0ca",
+      "useCases": [
+        "data01_cook_runtime"
+      ],
+      "width": 26,
+      "height": 37,
+      "pngColorType": "RGBA",
+      "bitDepth": 8,
+      "interlaced": false,
+      "hasAlphaChannel": true,
+      "decodedFormat": "RGBA8",
+      "decodedChannels": 4,
+      "decodedRgbaBytes": 3848,
+      "alphaStats": {
+        "opaquePixels": 568,
+        "translucentPixels": 0,
+        "transparentPixels": 394
+      },
+      "chunksVerified": 3
+    },
+    {
+      "path": "star.png",
+      "repoPath": "tests/fixtures/pixijs/star.png",
+      "upstreamRepo": "https://github.com/pixijs/pixijs",
+      "upstreamCommit": "279e1bbe570ed75f24371425715f4ec175f4f69f",
+      "upstreamPath": "examples/assets/star.png",
+      "license": "MIT",
+      "copyright": "Copyright (c) 2013-2023 Mathew Groves, Chad Engler (PixiJS)",
+      "kind": "particle",
+      "bytes": 5435,
+      "sha256": "7c13962cdc585e93c37a571c488e7ed8dd7e129a9d612427782166a4ebfba312",
+      "useCases": [
+        "wasm_budget_2d"
+      ],
+      "width": 128,
+      "height": 128,
+      "pngColorType": "RGBA",
+      "bitDepth": 8,
+      "interlaced": false,
+      "hasAlphaChannel": true,
+      "decodedFormat": "RGBA8",
+      "decodedChannels": 4,
+      "decodedRgbaBytes": 65536,
+      "alphaStats": {
+        "opaquePixels": 2176,
+        "translucentPixels": 10586,
+        "transparentPixels": 3622
+      },
+      "chunksVerified": 3
+    },
+    {
+      "path": "circle.png",
+      "repoPath": "tests/fixtures/pixijs/circle.png",
+      "upstreamRepo": "https://github.com/pixijs/pixijs",
+      "upstreamCommit": "279e1bbe570ed75f24371425715f4ec175f4f69f",
+      "upstreamPath": "examples/assets/circle.png",
+      "license": "MIT",
+      "copyright": "Copyright (c) 2013-2023 Mathew Groves, Chad Engler (PixiJS)",
+      "kind": "particle",
+      "bytes": 326,
+      "sha256": "f7a25232c39451702293c2de53afac2a0b323c037db03ac2fa838472f0788a54",
+      "useCases": [
+        "data01_cook_runtime"
+      ],
+      "width": 17,
+      "height": 17,
+      "pngColorType": "RGBA",
+      "bitDepth": 8,
+      "interlaced": false,
+      "hasAlphaChannel": true,
+      "decodedFormat": "RGBA8",
+      "decodedChannels": 4,
+      "decodedRgbaBytes": 1156,
+      "alphaStats": {
+        "opaquePixels": 206,
+        "translucentPixels": 43,
+        "transparentPixels": 40
+      },
+      "chunksVerified": 3
+    }
+  ]
+}

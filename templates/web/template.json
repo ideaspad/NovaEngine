@@ -1,0 +1,15 @@
+{
+  "templateVersion": "3.0.0",
+  "target": "web",
+  "runtimeMode": "runtime-2d",
+  "displayName": "Web Runtime-2D Generic Delivery (engine/runtime_2d + Emscripten WebGL2 + RmlUi 6.1)",
+  "requiredToolchain": ["em++", "node", "cmake", "ninja"],
+  "overlaySlots": ["html_head", "web_lifecycle"],
+  "requiredFiles": ["index.html", "nova_web_host.js", "headers.json"],
+  "lifecycleEvents": ["boot", "background", "foreground", "terminate", "low_memory", "orientation"],
+  "files": [
+    {"src": "runtime2d_index.html.tmpl", "dst": "index.html"},
+    {"src": "runtime2d_host.js.tmpl", "dst": "nova_web_host.js"},
+    {"src": "headers.json.tmpl", "dst": "headers.json"}
+  ]
+}

@@ -1,0 +1,57 @@
+# NovaEngine
+
+## 当前研发重点 · 纯核心引擎
+
+**二维渲染整改**　[架构原则](docs/adr/0025-architecture-consistency.md) · [渲染架构](docs/rfc/0013-rendering-architecture.md) · [原生后端](docs/rfc/0014-native-graphics.md) · [派工台账](specs/rendering-work.md) · [分包实施](specs/rendering-plan.md) · [验收矩阵](docs/engineering/RENDERING_ACCEPTANCE.md)
+
+**[总体架构与模块职责](docs/architecture.md) · [实施顺序](specs/implementation.md) · [现有任务与交付要求](specs/009-industrial/work.md) · [25 领域交付状态](docs/engineering/PRODUCTION_READINESS.md)**
+
+**历史交付基线 [TASK-009-08 至 11](specs/009-industrial/plan.md)**　25 个领域、30 个实施子项（`C01-01` 至 `C26-02`）已完成实施，原独立复核批次中 46/46 项执行通过，完整归档仍待复验（见[当前交接](docs/HANDOFF.md)），现进入纯核心引擎 Beta 候选稳定化、性能回归归因与跨模块异常加固阶段；产品发布门禁仍保持 `BLOCKED`。按[写入范围](specs/coverage.md)和[任务索引](docs/TASKS.md)认领，按[完成标准](docs/engineering/DEFINITION_OF_DONE.md)复核。
+
+当前聚焦离线二维引擎的独立复用、状态一致性和运行成本。优先核对驱动选择、固定步事务和真实消费者，再优化热路径。规则、关卡和界面内容由调用方提供。按 [ADR-0022](docs/adr/0022-showcase-regression.md) 移除的内置工程和对应专项不进入研发计划，已有引擎与工具验证继续保留。
+
+[ADR-0020](docs/adr/0020-core-scope.md) 保留 25 个领域，含 Testing & CI，并移出小游戏与自研动画。按 [ADR-0024](docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](docs/adr/0021-drop-native-windows.md)，鸿蒙不纳入当前范围），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品供桌面与移动浏览器分测）。当前仓库已具备 Emscripten WASM `30/30` CTest、Web 模板编译导出及 Android NDK/真机基础路径；Windows 原生运行壳/构建导出与 iOS 原生运行壳/后端/导出尚待重建或落地（详见 ADR-0024）。本轮 Kernel 固定步、Web 宿主恢复、Vulkan 分块上传及 `CommandEncoder`/`Batcher2D` 稳态零分配等核心修复均已落地并独立复核，但完整产品放行仍保持 `BLOCKED`。
+
+M0–M5 和 IA–IE、IG 继续用于原任务调度与追溯。核心模块可独立交接，完整产品验收需要外部调用方制品及实际设备证据。当前尚未放行。范围详见[扩展边界](docs/architecture/EXTENSIONS.md)。
+
+## 技术方案
+
+- [总体架构](./docs/architecture.md) 定义 A01–A10、模块关系、共享不变量和编译依赖。
+- [技术选型评审](./docs/design-review.md) 说明候选方案、取舍、反例与改变判断的条件。
+- [架构决策记录](./docs/adr/README.md) 和 [非功能需求](./docs/architecture/NFR.md) 分别说明决策状态和质量约束。
+
+### 基础设施与依赖
+
+- [Foundation 与 Godot Core 迁移](docs/foundation.md) · [内存所有权与失败恢复](docs/memory.md) · [Job System](docs/job-system.md)
+- [第三方依赖边界](docs/third-party.md) · [自有 C++ 规范](docs/engineering/CPP_STYLE.md) · [迁移与私有桥实验](probes/foundation/evidence.md)
+
+### 子系统规格
+
+| 领域 | 技术文档 |
+| --- | --- |
+| 核心与平台 | [微内核与基础库](./docs/kernel.md) · [全平台 PAL](./docs/platform.md) · [场景与实体](./docs/scene.md) |
+| 脚本与数据 | [脚本与反射](./docs/scripting.md) · [资产管线](./docs/asset.md) · [多语言本地化](./docs/localization.md) |
+| 图形与表现 | [图形 RHI](./docs/rhi.md) · [二维渲染](./docs/renderer-2d.md) · [界面系统](./docs/ui.md) · [特效系统](./docs/vfx.md) · [相机与屏幕适配](./docs/camera.md) |
+| 交互与模拟 | [输入动作系统](./docs/input.md) |
+| 工具与工程质量 | [诊断与剖析](./docs/diagnostics.md) · [AI Probe](./docs/ai-probe.md) · [导出与打包发布](./docs/packaging.md) · [Testing & CI](./docs/engineering/TESTING.md) · [本地验证指南](./ci/README.md) |
+
+## 验证标准与实验记录
+
+[验证标准与预算](./docs/roadmap.md) 定义 P0-1 至 P0-4、E01–E05、E07–E09、测量口径与反例。实际观察见[实验记录](probes/common/evidence.md)，覆盖范围以每份记录的环境与产物为准。
+
+## 实施与协作
+
+- [实施安排与里程碑](specs/implementation.md) 汇总跨模块分期和优先级。具体计划及任务分列在[阶段规格](specs/README.md)和[任务索引](docs/TASKS.md)。
+- [文档地图](docs/INDEX.md) · [工作指南](AGENTS.md) · [当前交接](docs/HANDOFF.md) · [变更记录](CHANGELOG.md)
+- [产品需求](docs/product/PRD.md) · [提案](docs/rfc/README.md) · [C++ 编码规范](docs/engineering/CPP_STYLE.md) · [测试指南](docs/engineering/TESTING.md)
+
+- [实施任务与自动看板](docs/engineering/WORK.md) · [模块实施补充](docs/engineering/IMPLEMENTATION.md) · [按技术章节查工作](specs/coverage.md)。在 GameEngine 运行 `python -B scripts/board.py` 查看调度摘要。
+
+按 [ADR-0023](docs/adr/0023-drop-remote-ci-repro.md) 保留本地隔离构建、CTest 发现检查、14 项性能回归、原子导出恢复和同版终审。按[部署规程](docs/operations/DEPLOYMENT.md)核验整批归档。历史平台探针只用于追溯原结论。
+
+在 GameEngine 目录使用 Python 3.11+ 检查文档和追踪关系。
+
+```sh
+python -B scripts/check_docs.py
+python -B -m unittest discover -s scripts -p "test_*.py"
+```

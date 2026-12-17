@@ -1,0 +1,48 @@
+# 统一交付任务索引
+
+[当前交接](HANDOFF.md) · [研发路线图](../specs/implementation.md) · [规格目录](../specs/README.md) · [角色与登记](engineering/COLLABORATION.md)
+
+**领到 WP、G、N 编号时从[派工台账](../specs/rendering-work.md)开始。** 先定位唯一写者、交接版本和依赖，再按下方分包与验收表执行。旧 C 组、历史任务表和看板不能用来认领这些新行。
+
+**二维渲染整改**　[分包与交接](../specs/rendering-plan.md)中的 G00 文档、G01 六项契约已一次交付。[渲染规格](rfc/0013-rendering-architecture.md)、[原生规格](rfc/0014-native-graphics.md)和[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)为同一版。G02–G16、N00–N04 用于日后代码实施与验证，本轮未启动，不增加历史任务分母。
+
+**当前 P0 精简加固与并行分包 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md)**　Wave 0（`WP-00`）已落地契约冻结与文档对齐；Phase A（`WP-01` 至 `WP-06` 六路并行止血瘦身）→ Gate A → Phase B（`WP-07` 至 `WP-14` 端到端闭环）待启动。性能超红线在实现阶段仅实测留档、不改基线阈值。
+
+**原核心实施包 [TASK-009-08 至 11](../specs/009-industrial/tasks.md)**　按[实施顺序](../specs/implementation.md)派发 25 个领域、30 个子项。先对照[写入范围](../specs/coverage.md)及[原表末尾 C 组](../specs/009-industrial/work.md)认领。技术方案见交付列链接，命令和交接规则见[执行说明](../specs/009-industrial/plan.md)。历史任务不重开。
+
+**先查[25 领域交付总表](engineering/PRODUCTION_READINESS.md)，再从该行定位已有任务。** 按功能组查[归属与写入范围](../specs/coverage.md)，在对应 `tasks.md` 查询工作包负责人，在 `work.md` 查询子项负责人、前置和证据。已有子项覆盖本次需求时沿用原编号。共同使用的测试或工具由一个任务维护，其他领域引用它的结果。
+
+| 需要做的工作 | 从哪里进入 | 交付时一并核对 |
+| --- | --- | --- |
+| 01–06 基础、内存、调度、平台、世界 | [M1](../specs/002-m1/work.md) · [M3](../specs/004-m3/work.md) | FIX、WIRE、BUD、SUST 对应的恢复、实际消费、峰值和长稳 |
+| 07–11 图形与相机 | [M2](../specs/003-m2/work.md) · [M5](../specs/006-m5/work.md) | 按[渲染矩阵](engineering/RENDERING_ACCEPTANCE.md)复核 WIRE、BUD、正式帧、恢复和实际呈现，四平台分开留证 |
+| 12–16、18 资产、界面、输入与特效 | [M3](../specs/004-m3/work.md) · [M4](../specs/005-m4/work.md) | DATA、FIX 对应的项目驱动、失败回滚和下一次输入 |
+| 19–22 反射、脚本、插件与 Runtime2D | [M0](../specs/001-m0/work.md) · [M1](../specs/002-m1/work.md) · [M4](../specs/005-m4/work.md) · [M5](../specs/006-m5/work.md) | WIRE、FIX、SUST、PILOT 对应的正式调用、兼容与独立项目 |
+| 23–26 诊断、Probe、构建与 CI | [M4](../specs/005-m4/work.md) · [M5](../specs/006-m5/work.md) | SUST、PILOT 对应的问题归因与盲测，C25 本地导出恢复、C26 同版工程门禁 |
+
+## 按原编号定位工作包
+
+下表保留 M0–M5 的 35 个工作包和 IA–IE、IG 的 10 个工作包供工具读取，范围见 [ADR-0023](adr/0023-drop-remote-ci-repro.md)。两组编号在同一交付过程中使用。表内旧平台与自研动画任务按[范围迁移规划](../specs/retired-0020.md)归档，不进入现行交付要求。
+
+| 阶段 | 项数 | 工作包与状态来源 | 执行顺序 |
+| --- | --- | --- | --- |
+| [M0 选型验证](../specs/001-m0/plan.md) | 10 | [TASK-001-00 至 09](../specs/001-m0/tasks.md) | 复核空壳和基础库，核对现行 Web 目标与 Shader，合并脚本与 UI 后同壳复测 |
+| [M1 无头核心](../specs/002-m1/plan.md) | 4 | [TASK-002-01 至 03、05](../specs/002-m1/tasks.md) | 装配 → 世界与本地回放 → 脚本 → 故障回归 |
+| [M2 二维渲染](../specs/003-m2/plan.md) | 3 | [TASK-003-01 至 03](../specs/003-m2/tasks.md) | 命令状态 → 两个真实后端与二维画序 |
+| [M3 完整二维玩法](../specs/004-m3/plan.md) | 5 | [TASK-004-01 至 05](../specs/004-m3/tasks.md) | 调用方输入 → UI 与资产 → 换包、真机和恢复 |
+| [M4 二维开发与性能](../specs/005-m4/plan.md) | 11 | [TASK-005-02 至 05](../specs/005-m4/tasks.md) · [TASK-005-07 至 11](../specs/005-m4/tasks.md) · [TASK-006-01、02](../specs/006-m5/tasks.md) | AI、热更与本地化并行，补资产、特效和诊断，命令行导出后做性能对照 |
+| [M5 二维交付终审](../specs/006-m5/plan.md) | 2 | [TASK-006-03、04](../specs/006-m5/tasks.md) | 独立运行、故障恢复与同制品预算复核，通过后再评估交付 |
+| [IA 正确性与故障恢复](../specs/009-industrial/plan.md) | 1 | [TASK-009-01](../specs/009-industrial/tasks.md) | 逐一触发 REC-01 至 05，覆盖启动和退出期间的迟到回调 |
+| [IB 正式运行时集成](../specs/009-industrial/plan.md) | 5 | [TASK-009-02、TASK-009-08 至 11](../specs/009-industrial/tasks.md) | 08 核心实现，09 开发观察，10 导出与宿主模板，11 工程复核，02 保留正式消费者验证。分批占用重叠范围 |
+| [IC 项目内容生产](../specs/009-industrial/plan.md) | 1 | [TASK-009-03](../specs/009-industrial/tasks.md) | 增量构建后在同一局热替换并注入末项错误 |
+| [ID 性能与资源预算](../specs/009-industrial/plan.md) | 1 | [TASK-009-04](../specs/009-industrial/tasks.md) | 记录体积、逐次启动、峰值、尾帧与专项相对回归 |
+| [IE 长稳与版本兼容](../specs/009-industrial/plan.md) | 1 | [TASK-009-05](../specs/009-industrial/tasks.md) | 执行失败迁移、插件重载、运行时检测与长稳压力 |
+| [IG 独立项目与发布验证](../specs/009-industrial/plan.md) | 1 | [TASK-009-07](../specs/009-industrial/tasks.md) | 外部作者提供独立工程后复核，交付同局画面与盲测及逐目标证据 |
+
+## 执行入口
+
+[各领域共用的验收项](../specs/009-industrial/work.md) · [25 领域交付总表](engineering/PRODUCTION_READINESS.md)
+
+[工作规则](engineering/WORK.md) · [功能覆盖](../specs/coverage.md) · [M0](../specs/001-m0/work.md) · [M1](../specs/002-m1/work.md) · [M2](../specs/003-m2/work.md) · [M3](../specs/004-m3/work.md) · [M4](../specs/005-m4/work.md) · [M5](../specs/006-m5/work.md)
+
+[验收记录](../reports/m5/audit.md)区分模块交付和产品可用。受理真实反例时先修复能复现的问题，随后用同一输入验证修复及恢复。

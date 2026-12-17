@@ -1,0 +1,75 @@
+body {
+    font-family: "Microsoft YaHei";
+    font-size: 16px;
+    width: 100%;
+    height: 100%;
+    background-color: transparent;
+    color: #f8fafc;
+}
+#hud_bar {
+    display: block;
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    width: 624px;
+    height: 80px;
+    background-color: #101c2e;
+}
+#hud_title {
+    display: block;
+    position: absolute;
+    left: 12px;
+    top: 8px;
+    width: 240px;
+    height: 24px;
+    color: #f8fafc;
+}
+#hud_level {
+    display: block;
+    position: absolute;
+    left: 256px;
+    top: 8px;
+    width: 120px;
+    height: 24px;
+    color: #a5f3fc;
+}
+#hud_score {
+    display: block;
+    position: absolute;
+    left: 12px;
+    top: 42px;
+    width: 160px;
+    height: 24px;
+    color: #fde047;
+}
+#hud_status {
+    display: block;
+    position: absolute;
+    left: 176px;
+    top: 42px;
+    width: 196px;
+    height: 24px;
+    color: #38bdf8;
+}
+button {
+    display: block;
+    position: absolute;
+    top: 16px;
+    width: 76px;
+    height: 36px;
+    padding-top: 10px;
+    padding-left: 6px;
+    color: #ffffff;
+}
+#action_btn {
+    left: 382px;
+    background-color: #2563eb;
+}
+#locale_btn {
+    left: 464px;
+    background-color: #0d9488;
+}
+#restart_btn {
+    left: 546px;
+    background-color: #dc2626;
+}

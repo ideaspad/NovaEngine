@@ -1,0 +1,3006 @@
+// Kernel Module DAG & Lifecycle hardening and property regression suite.
+// Covers:
+//   1. DAG_TOPOLOGY: 24 permutations of Diamond DAG + multi-diamond 16-node + 32-node kMaxNodes boundary,
+//      deterministic tie-breaking, dependency service visibility during Build & reverse Shutdown, LIFO cleanups.
+//   2. DAG_MALFORMED: self-loop, 2/3/4-cycles with upstream roots & blocked downstream tails (closed-loop
+//      diagnostic never blames blocked downstream nodes), missing deps, duplicates, bad descriptors, bad config/host.
+//   3. MID_INIT_ROLLBACK: exhaustive rollback matrix across every node k=0..7 and failure points (pre-effect,
+//      mid-effect, post-effect, CancelStartup, EffectScope capacity exhaustion, and deterministic OOM including
+//      post-Build JobSystem::Start failure), verifying zero leaks, exact reverse unwind, and same-app retry.
+//   4. CONTRACT_GUARDS: ServiceRegistry generation guard, lock enforcement, transactional full-scope rejection,
+//      EffectScope re-entrancy & Track-during-DisposeAll guard, 7-Stage ordering + headless filtering + Tick
+//      accumulator/backlog/pause, 64-slot stage/event capacity limits, Token epoch & TryEnter/Leave drain gate.
+//   5. RELOAD_200X: 200 full reload cycles (mixed same-app re-init + fresh-app recreate + periodic mid-init
+//      fault recovery + multi-diamond 8-plugin DAGs), verifying 0 Foundation leaks and bounded peak memory.
+// Strict ADR-0012 zero-STL C++20 compliance.
+
+#include <kernel.hpp>
+
+#include <math.h>
+#include <new>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <utility>
+
+namespace nova::harden_kernel {
+namespace {
+
+constexpr uint64_t kFnvOffset = UINT64_C(14695981039346656037);
+constexpr uint64_t kFnvPrime = UINT64_C(1099511628211);
+
+struct Hasher {
+    uint64_t value = kFnvOffset;
+
+    void MixU64(uint64_t v) noexcept {
+        for (unsigned i = 0; i < 8; ++i) {
+            value ^= static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+            value *= kFnvPrime;
+        }
+    }
+
+    void MixBytes(const void* data, size_t size) noexcept {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < size; ++i) {
+            value ^= bytes[i];
+            value *= kFnvPrime;
+        }
+    }
+
+    void MixStr(StringView sv) noexcept {
+        MixU64(static_cast<uint64_t>(sv.Size()));
+        if (!sv.IsEmpty()) {
+            MixBytes(sv.Data(), sv.Size());
+        }
+    }
+};
+
+struct RunnerState {
+    uint64_t checks = 0;
+    uint64_t failures = 0;
+};
+
+RunnerState g_runner{};
+
+#define CHECK(cond, msg)                                                                                               \
+    do {                                                                                                               \
+        ++g_runner.checks;                                                                                             \
+        if (!(cond)) {                                                                                                 \
+            ++g_runner.failures;                                                                                       \
+            fprintf(stderr, "FAIL [%s:%d] %s\n", __FILE__, __LINE__, msg);                                             \
+            return false;                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+// ============================================================================
+// Tracked Foundation IAllocator with MemoryAccounting + deterministic OOM hook
+// ============================================================================
+class TrackedAllocator final : public IAllocator {
+public:
+    TrackedAllocator(MemoryAccounting& accounting, MemoryDomainId domain) noexcept
+        : m_accounting(accounting), m_domain(domain) {}
+
+    [[nodiscard]] uint64_t InstanceId() const noexcept override {
+        return m_heap.InstanceId();
+    }
+
+    [[nodiscard]] AllocatorContext Context() noexcept {
+        return MakeAllocatorContext(*this);
+    }
+
+    void ArmFailAfter(uint32_t successfulBeforeFail) noexcept {
+        m_failArmed = true;
+        m_failCountdown = successfulBeforeFail;
+    }
+
+    void DisarmFail() noexcept {
+        m_failArmed = false;
+        m_failCountdown = 0;
+    }
+
+    [[nodiscard]] bool FailWasTriggered() const noexcept {
+        return !m_failArmed && m_triggeredThisArm;
+    }
+
+    void ResetArmTrigger() noexcept {
+        m_triggeredThisArm = false;
+    }
+
+    void* Allocate(size_t sizeBytes, size_t alignment) noexcept override {
+        if (m_failArmed) {
+            if (m_failCountdown == 0) {
+                m_failArmed = false;
+                m_triggeredThisArm = true;
+                ++m_injectedFailures;
+                (void)m_accounting.OnAllocateFailed(m_domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                    ErrorCode::OutOfMemory);
+                return nullptr;
+            }
+            --m_failCountdown;
+        }
+        void* ptr = m_heap.Allocate(sizeBytes, alignment);
+        if (!ptr) {
+            (void)m_accounting.OnAllocateFailed(m_domain, static_cast<uint64_t>(sizeBytes), alignment,
+                                                ErrorCode::OutOfMemory);
+            return nullptr;
+        }
+        (void)m_accounting.OnAllocate(m_domain, static_cast<uint64_t>(sizeBytes), static_cast<uint64_t>(sizeBytes));
+        return ptr;
+    }
+
+    bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
+        const bool ok = m_heap.Deallocate(ptr, sizeBytes, alignment);
+        if (ok) {
+            (void)m_accounting.OnFree(m_domain, static_cast<uint64_t>(sizeBytes), static_cast<uint64_t>(sizeBytes));
+        }
+        return ok;
+    }
+
+    uint64_t ActiveCount() const noexcept {
+        return m_heap.ActiveCount();
+    }
+    uint64_t ActiveBytes() const noexcept {
+        return m_heap.ActiveBytes();
+    }
+    uint64_t TotalAllocs() const noexcept {
+        return m_heap.TotalAllocationCount();
+    }
+    uint64_t TotalFrees() const noexcept {
+        return m_heap.TotalDeallocationCount();
+    }
+    uint64_t InvalidDeallocs() const noexcept {
+        return m_heap.InvalidDeallocationCount();
+    }
+    uint64_t CrossDeallocs() const noexcept {
+        return m_heap.CrossContextDeallocationCount();
+    }
+    uint64_t InjectedFailures() const noexcept {
+        return m_injectedFailures;
+    }
+
+private:
+    HeapAllocator m_heap;
+    MemoryAccounting& m_accounting;
+    MemoryDomainId m_domain = kInvalidMemoryDomain;
+    bool m_failArmed = false;
+    bool m_triggeredThisArm = false;
+    uint32_t m_failCountdown = 0;
+    uint64_t m_injectedFailures = 0;
+};
+
+template <class T, class... Args>
+Unique<IPlugin> OwnPlugin(TrackedAllocator& alloc, Args&&... args) {
+    void* mem = alloc.Allocate(sizeof(T), alignof(T));
+    if (!mem) {
+        return {};
+    }
+    T* obj = ::new (mem) T(std::forward<Args>(args)...);
+    return Unique<IPlugin>(
+        obj,
+        [](IPlugin* plugin, void* ctx) noexcept {
+            T* typed = static_cast<T*>(plugin);
+            typed->~T();
+            (void)static_cast<TrackedAllocator*>(ctx)->Deallocate(typed, sizeof(T), alignof(T));
+        },
+        &alloc);
+}
+
+// ============================================================================
+// Type-safe 32-slot ServiceBank (zero strict-aliasing violations, zero STL)
+// ============================================================================
+template <unsigned Tag>
+struct TaggedService {
+    uint32_t tag = Tag;
+    uint32_t stamp = 0;
+};
+
+template <unsigned N>
+struct ServiceSlot : ServiceSlot<N - 1> {
+    TaggedService<N - 1> svc{};
+};
+
+template <>
+struct ServiceSlot<0> {};
+
+struct ServiceBank : ServiceSlot<jobs::kMaxNodes> {};
+
+struct ServiceOps {
+    Result<void> (*registerFn)(ServiceRegistry&, ServiceBank&, EffectScope&, uint32_t stamp) = nullptr;
+    bool (*findAndVerifyFn)(const ServiceRegistry&, uint32_t expectedTag) = nullptr;
+    bool (*eraseFn)(ServiceRegistry&) = nullptr;
+};
+
+template <unsigned Tag>
+Result<void> RegisterSlot(ServiceRegistry& reg, ServiceBank& bank, EffectScope& scope, uint32_t stamp) {
+    TaggedService<Tag>& slot = static_cast<ServiceSlot<Tag + 1>&>(bank).svc;
+    slot.tag = Tag;
+    slot.stamp = stamp;
+    return reg.Register(&slot, scope);
+}
+
+template <unsigned Tag>
+bool FindAndVerifySlot(const ServiceRegistry& reg, uint32_t expectedTag) {
+    const TaggedService<Tag>* found = reg.Find<TaggedService<Tag>>();
+    return found != nullptr && found->tag == expectedTag;
+}
+
+template <unsigned Tag>
+bool EraseSlot(ServiceRegistry& reg) {
+    return reg.Erase<TaggedService<Tag>>();
+}
+
+template <unsigned Tag>
+constexpr ServiceOps MakeOps() {
+    return {&RegisterSlot<Tag>, &FindAndVerifySlot<Tag>, &EraseSlot<Tag>};
+}
+
+const ServiceOps kServiceOps[jobs::kMaxNodes] = {
+    MakeOps<0>(),  MakeOps<1>(),  MakeOps<2>(),  MakeOps<3>(),  MakeOps<4>(),  MakeOps<5>(),  MakeOps<6>(),
+    MakeOps<7>(),  MakeOps<8>(),  MakeOps<9>(),  MakeOps<10>(), MakeOps<11>(), MakeOps<12>(), MakeOps<13>(),
+    MakeOps<14>(), MakeOps<15>(), MakeOps<16>(), MakeOps<17>(), MakeOps<18>(), MakeOps<19>(), MakeOps<20>(),
+    MakeOps<21>(), MakeOps<22>(), MakeOps<23>(), MakeOps<24>(), MakeOps<25>(), MakeOps<26>(), MakeOps<27>(),
+    MakeOps<28>(), MakeOps<29>(), MakeOps<30>(), MakeOps<31>(),
+};
+
+// ============================================================================
+// Unified lifecycle trace & reusable DAG plugin
+// ============================================================================
+enum class TraceKind : uint8_t {
+    Build = 1,
+    Shutdown = 2,
+    Cleanup = 3,
+    Stage = 4,
+    Event = 5,
+};
+
+struct TraceRecord {
+    TraceKind kind = TraceKind::Build;
+    uint32_t nodeId = 0;
+    uint32_t detail = 0;
+};
+
+struct LifecycleTrace {
+    static constexpr size_t kCap = 512;
+    FixedArray<TraceRecord, kCap> records;
+    size_t count = 0;
+    int32_t livePlugins = 0;
+    int32_t livePayloads = 0;
+    uint32_t buildCount[jobs::kMaxNodes]{};
+    uint32_t shutdownCount[jobs::kMaxNodes]{};
+    uint32_t buildOrder[jobs::kMaxNodes]{};
+    unsigned buildOrderLen = 0;
+    uint32_t shutdownOrder[jobs::kMaxNodes]{};
+    unsigned shutdownOrderLen = 0;
+    bool serviceVisibilityError = false;
+
+    void ClearRun() noexcept {
+        count = 0;
+        buildOrderLen = 0;
+        shutdownOrderLen = 0;
+        serviceVisibilityError = false;
+        memset(buildCount, 0, sizeof(buildCount));
+        memset(shutdownCount, 0, sizeof(shutdownCount));
+    }
+
+    void Push(TraceKind kind, uint32_t nodeId, uint32_t detail) noexcept {
+        if (count < kCap) {
+            records[count++] = {kind, nodeId, detail};
+        }
+    }
+
+    void HashInto(Hasher& h) const noexcept {
+        h.MixU64(static_cast<uint64_t>(count));
+        for (size_t i = 0; i < count; ++i) {
+            h.MixU64((static_cast<uint64_t>(records[i].kind) << 48u) | (static_cast<uint64_t>(records[i].nodeId) << 24u) |
+                     static_cast<uint64_t>(records[i].detail));
+        }
+    }
+};
+
+enum class FaultMode : uint8_t {
+    None = 0,
+    FailPreEffect = 1,
+    FailMidEffect = 2,
+    FailAfterStage = 3,
+    FailAfterEvent = 4,
+    FailPostEffect = 5,
+    CancelStartup = 6,
+    ExhaustScope = 7,
+};
+
+struct PayloadSlot {
+    TrackedAllocator* alloc = nullptr;
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    LifecycleTrace* trace = nullptr;
+    uint32_t nodeId = 0;
+    uint32_t cleanupTag = 0;
+};
+
+void ReleasePayload(void* ctx) {
+    auto* slot = static_cast<PayloadSlot*>(ctx);
+    if (slot->trace) {
+        slot->trace->Push(TraceKind::Cleanup, slot->nodeId, slot->cleanupTag);
+    }
+    if (slot->ptr && slot->alloc) {
+        (void)slot->alloc->Deallocate(slot->ptr, slot->bytes, 16);
+        slot->ptr = nullptr;
+        if (slot->trace) {
+            --slot->trace->livePayloads;
+        }
+    }
+}
+
+struct NodeSpec {
+    StringView name;
+    uint32_t id = 0;
+    uint32_t depIds[4]{};
+    StringView depNames[4]{};
+    unsigned depCount = 0;
+    uint32_t dependentIds[4]{};
+    unsigned dependentCount = 0;
+    Stage stage = Stage::FixedUpdate;
+    int32_t stageOrder = 0;
+    size_t payload1Bytes = 96;
+    size_t payload2Bytes = 64;
+    bool registerSecondPayload = true;
+    bool registerStage = true;
+    bool registerEvent = true;
+};
+
+struct FaultControl {
+    FaultMode mode[jobs::kMaxNodes]{};
+    void Reset() noexcept {
+        for (unsigned i = 0; i < jobs::kMaxNodes; ++i) {
+            mode[i] = FaultMode::None;
+        }
+    }
+};
+
+class DagPlugin final : public IPlugin {
+public:
+    DagPlugin(NodeSpec spec, StringName eventId, TrackedAllocator& alloc, ServiceBank& bank, LifecycleTrace& trace,
+              FaultControl* faults) noexcept
+        : m_spec(spec),
+          m_eventId(eventId),
+          m_alloc(alloc),
+          m_bank(bank),
+          m_trace(trace),
+          m_faults(faults) {
+        ++m_trace.livePlugins;
+    }
+
+    ~DagPlugin() override {
+        --m_trace.livePlugins;
+    }
+
+    StringView Name() const override {
+        return m_spec.name;
+    }
+
+    Span<const StringView> Dependencies() const override {
+        return {m_spec.depNames, m_spec.depCount};
+    }
+
+    Result<void> Build(PluginContext& ctx) override {
+        ++m_trace.buildCount[m_spec.id];
+        if (m_trace.buildOrderLen < jobs::kMaxNodes) {
+            m_trace.buildOrder[m_trace.buildOrderLen++] = m_spec.id;
+        }
+        m_trace.Push(TraceKind::Build, m_spec.id, 0);
+
+        // Verify every declared dependency's service is already visible during Build().
+        for (unsigned d = 0; d < m_spec.depCount; ++d) {
+            const uint32_t depId = m_spec.depIds[d];
+            if (!kServiceOps[depId].findAndVerifyFn(ctx.Services(), depId)) {
+                m_trace.serviceVisibilityError = true;
+                return Error{ErrorCode::MissingDependency, "HardenKernel", "dep service invisible in Build"};
+            }
+        }
+
+        const FaultMode mode = m_faults ? m_faults->mode[m_spec.id] : FaultMode::None;
+        if (mode == FaultMode::FailPreEffect) {
+            return Error{ErrorCode::InternalError, "HardenKernel", "injected pre-effect failure"};
+        }
+
+        // Step 1: Allocate payload #1 and track cleanup #1.
+        if (m_spec.payload1Bytes > 0) {
+            void* p1 = m_alloc.Allocate(m_spec.payload1Bytes, 16);
+            if (!p1) {
+                return Error{ErrorCode::OutOfMemory, "HardenKernel", "payload1 alloc"};
+            }
+            memset(p1, static_cast<int>(0x10u + (m_spec.id & 0x3Fu)), m_spec.payload1Bytes);
+            ++m_trace.livePayloads;
+            m_payload1 = {&m_alloc, p1, m_spec.payload1Bytes, &m_trace, m_spec.id, 1};
+            Result<void> t1 = ctx.Scope().Track({&ReleasePayload, &m_payload1});
+            if (!t1) {
+                ReleasePayload(&m_payload1);
+                return t1;
+            }
+        }
+
+        // Step 2: Register own service into ServiceRegistry.
+        Result<void> regSvc = kServiceOps[m_spec.id].registerFn(ctx.Services(), m_bank, ctx.Scope(), m_spec.id + 100u);
+        if (!regSvc) {
+            return regSvc;
+        }
+
+        if (mode == FaultMode::FailMidEffect) {
+            return Error{ErrorCode::InternalError, "HardenKernel", "injected mid-effect failure"};
+        }
+
+        // Step 3: Register StageSystem (allocates String copy in host.memory).
+        if (m_spec.registerStage) {
+            m_stageCtx = {&m_trace, m_spec.id};
+            Result<void> regStage = ctx.RegisterStageSystem(
+                m_spec.stage, m_spec.name,
+                Callback<void(float)>{
+                    [](void* c, float) {
+                        auto* sc = static_cast<CallbackCtx*>(c);
+                        sc->trace->Push(TraceKind::Stage, sc->nodeId, 1);
+                    },
+                    &m_stageCtx},
+                m_spec.stageOrder);
+            if (!regStage) {
+                return regStage;
+            }
+        }
+
+        if (mode == FaultMode::FailAfterStage) {
+            return Error{ErrorCode::InternalError, "HardenKernel", "injected post-stage failure"};
+        }
+
+        // Step 4: Subscribe control event.
+        if (m_spec.registerEvent && m_eventId.IsValid()) {
+            m_eventCtx = {&m_trace, m_spec.id};
+            Result<void> subEvt = ctx.SubscribeControlEvent(
+                m_eventId, Callback<void(Span<const uint8_t>)>{
+                               [](void* c, Span<const uint8_t> payload) {
+                                   auto* ec = static_cast<CallbackCtx*>(c);
+                                   ec->trace->Push(TraceKind::Event, ec->nodeId, static_cast<uint32_t>(payload.Size()));
+                               },
+                               &m_eventCtx});
+            if (!subEvt) {
+                return subEvt;
+            }
+        }
+
+        if (mode == FaultMode::FailAfterEvent) {
+            return Error{ErrorCode::InternalError, "HardenKernel", "injected post-event failure"};
+        }
+
+        // Step 5: Allocate payload #2 and track cleanup #2.
+        if (m_spec.registerSecondPayload && m_spec.payload2Bytes > 0) {
+            void* p2 = m_alloc.Allocate(m_spec.payload2Bytes, 16);
+            if (!p2) {
+                return Error{ErrorCode::OutOfMemory, "HardenKernel", "payload2 alloc"};
+            }
+            memset(p2, static_cast<int>(0x80u + (m_spec.id & 0x3Fu)), m_spec.payload2Bytes);
+            ++m_trace.livePayloads;
+            m_payload2 = {&m_alloc, p2, m_spec.payload2Bytes, &m_trace, m_spec.id, 2};
+            Result<void> t2 = ctx.Scope().Track({&ReleasePayload, &m_payload2});
+            if (!t2) {
+                ReleasePayload(&m_payload2);
+                return t2;
+            }
+        }
+
+        if (mode == FaultMode::ExhaustScope) {
+            // Fill remaining EffectScope slots up to 16, then expect 17th to fail OutOfCapacity.
+            unsigned extraIdx = 0;
+            while (ctx.Scope().TrackedCount() < 16 && extraIdx < 16) {
+                m_extraCtx[extraIdx] = {&m_trace, m_spec.id, 100u + extraIdx};
+                Result<void> tr = ctx.Scope().Track({&RecordExtraCleanup, &m_extraCtx[extraIdx]});
+                if (!tr) {
+                    return tr;
+                }
+                ++extraIdx;
+            }
+            m_overflowCtx = {&m_trace, m_spec.id, 999u};
+            return ctx.Scope().Track({&RecordExtraCleanup, &m_overflowCtx});
+        }
+
+        if (mode == FaultMode::FailPostEffect) {
+            return Error{ErrorCode::InternalError, "HardenKernel", "injected post-effect failure"};
+        }
+        if (mode == FaultMode::CancelStartup) {
+            ctx.CancelStartup();
+        }
+        return {};
+    }
+
+    void Shutdown(PluginContext& ctx) override {
+        ++m_trace.shutdownCount[m_spec.id];
+        if (m_trace.shutdownOrderLen < jobs::kMaxNodes) {
+            m_trace.shutdownOrder[m_trace.shutdownOrderLen++] = m_spec.id;
+        }
+        m_trace.Push(TraceKind::Shutdown, m_spec.id, 0);
+
+        // During Shutdown(), all dependencies' services MUST still be alive!
+        for (unsigned d = 0; d < m_spec.depCount; ++d) {
+            const uint32_t depId = m_spec.depIds[d];
+            if (!kServiceOps[depId].findAndVerifyFn(ctx.Services(), depId)) {
+                m_trace.serviceVisibilityError = true;
+            }
+        }
+        // And all dependents (nodes that depended on us) MUST already have disposed their services!
+        for (unsigned u = 0; u < m_spec.dependentCount; ++u) {
+            const uint32_t userId = m_spec.dependentIds[u];
+            if (kServiceOps[userId].findAndVerifyFn(ctx.Services(), userId)) {
+                m_trace.serviceVisibilityError = true;
+            }
+        }
+    }
+
+private:
+    struct CallbackCtx {
+        LifecycleTrace* trace = nullptr;
+        uint32_t nodeId = 0;
+    };
+    struct ExtraCtx {
+        LifecycleTrace* trace = nullptr;
+        uint32_t nodeId = 0;
+        uint32_t tag = 0;
+    };
+    static void RecordExtraCleanup(void* c) {
+        auto* ex = static_cast<ExtraCtx*>(c);
+        ex->trace->Push(TraceKind::Cleanup, ex->nodeId, ex->tag);
+    }
+
+    NodeSpec m_spec{};
+    StringName m_eventId;
+    TrackedAllocator& m_alloc;
+    ServiceBank& m_bank;
+    LifecycleTrace& m_trace;
+    FaultControl* m_faults = nullptr;
+    PayloadSlot m_payload1{};
+    PayloadSlot m_payload2{};
+    CallbackCtx m_stageCtx{};
+    CallbackCtx m_eventCtx{};
+    ExtraCtx m_extraCtx[16]{};
+    ExtraCtx m_overflowCtx{};
+};
+
+class MinimalPlugin final : public IPlugin {
+public:
+    MinimalPlugin(StringView name, Span<const StringView> deps, uint32_t* buildCounter = nullptr) noexcept
+        : m_name(name),
+          m_depCount(deps.Size() <= 4 ? static_cast<unsigned>(deps.Size()) : 4u),
+          m_buildCounter(buildCounter) {
+        for (unsigned i = 0; i < m_depCount; ++i) {
+            m_deps[i] = deps[i];
+        }
+    }
+
+    StringView Name() const override {
+        return m_name;
+    }
+
+    Span<const StringView> Dependencies() const override {
+        return {m_deps, m_depCount};
+    }
+
+    Result<void> Build(PluginContext&) override {
+        if (m_buildCounter) {
+            ++(*m_buildCounter);
+        }
+        return {};
+    }
+
+private:
+    StringView m_name;
+    StringView m_deps[4]{};
+    unsigned m_depCount = 0;
+    uint32_t* m_buildCounter = nullptr;
+};
+
+// ============================================================================
+// Suite 1: DAG_TOPOLOGY (Diamond 24 perms + Multi-Diamond 16 + 32-Node Limit)
+// ============================================================================
+bool RunSuiteDagTopology(TrackedAllocator& alloc, StringName pulseEvent, uint64_t& outHash, uint32_t& outCases) {
+    Hasher h;
+    outCases = 0;
+
+    // 1A. All 24 permutations of Diamond DAG: A <- {B, C} <- D
+    // Indices: 0=A, 1=B, 2=C, 3=D
+    NodeSpec diamond[4]{};
+    diamond[0] = {"A", 0, {}, {}, 0, {1, 2}, 2, Stage::First, 10, 80, 48, true, true, true};
+    diamond[1] = {"B", 1, {0}, {"A"}, 1, {3}, 1, Stage::FixedUpdate, 20, 80, 48, true, true, true};
+    diamond[2] = {"C", 2, {0}, {"A"}, 1, {3}, 1, Stage::FixedUpdate, 30, 80, 48, true, true, true};
+    diamond[3] = {"D", 3, {1, 2}, {"B", "C"}, 2, {}, 0, Stage::PostUpdate, 40, 80, 48, true, true, true};
+
+    unsigned perm[4] = {0, 1, 2, 3};
+    unsigned permCount = 0;
+    for (unsigned p0 = 0; p0 < 4; ++p0) {
+        for (unsigned p1 = 0; p1 < 4; ++p1) {
+            if (p1 == p0) {
+                continue;
+            }
+            for (unsigned p2 = 0; p2 < 4; ++p2) {
+                if (p2 == p0 || p2 == p1) {
+                    continue;
+                }
+                const unsigned p3 = 6u - p0 - p1 - p2;
+                perm[0] = p0;
+                perm[1] = p1;
+                perm[2] = p2;
+                perm[3] = p3;
+                ++permCount;
+
+                const uint64_t baseAllocs = alloc.ActiveCount();
+                const uint64_t baseBytes = alloc.ActiveBytes();
+                {
+                    pal::HeadlessHost host;
+                    pal::PlatformHostServices hs = host.Services();
+                    hs.memory = &alloc;
+                    ServiceBank bank;
+                    LifecycleTrace trace;
+
+                    Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                    CHECK(static_cast<bool>(app), "diamond MakeUnique<EngineApp>");
+                    CHECK(app->Inject(hs).IsOk(), "diamond Inject");
+
+                    unsigned regPos[4]{};
+                    for (unsigned idx = 0; idx < 4; ++idx) {
+                        const unsigned node = perm[idx];
+                        regPos[node] = idx;
+                        CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, diamond[node], pulseEvent, alloc, bank, trace,
+                                                                  nullptr))
+                                  .IsOk(),
+                              "diamond AddPlugin");
+                    }
+
+                    CHECK(app->Initialize().IsOk(), "diamond Initialize");
+                    CHECK(app->Published() && !app->Stopped(), "diamond Published");
+                    CHECK(app->Services() == 4, "diamond 4 services registered");
+                    CHECK(!trace.serviceVisibilityError, "diamond Build service visibility");
+                    CHECK(trace.buildOrderLen == 4, "diamond 4 builds");
+                    CHECK(trace.buildOrder[0] == 0 && trace.buildOrder[3] == 3, "diamond A first, D last");
+                    // Registration-order tie-breaking for B(1) vs C(2):
+                    if (regPos[1] < regPos[2]) {
+                        CHECK(trace.buildOrder[1] == 1 && trace.buildOrder[2] == 2, "diamond tie B before C");
+                    } else {
+                        CHECK(trace.buildOrder[1] == 2 && trace.buildOrder[2] == 1, "diamond tie C before B");
+                    }
+
+                    const uint8_t payload[2] = {0xCA, 0xFE};
+                    app->Emit(pulseEvent, {payload, 2});
+                    CHECK(app->StepFixedTicks(1).IsOk(), "diamond StepFixedTicks");
+
+                    app->Shutdown();
+                    CHECK(app->Stopped() && !app->Published(), "diamond Stopped");
+                    CHECK(app->Services() == 0 && app->Effects() == 0, "diamond zero services/effects");
+                    CHECK(!trace.serviceVisibilityError, "diamond Shutdown reverse service visibility");
+                    CHECK(trace.shutdownOrderLen == 4, "diamond 4 shutdowns");
+                    for (unsigned k = 0; k < 4; ++k) {
+                        CHECK(trace.shutdownOrder[k] == trace.buildOrder[3u - k], "diamond exact reverse teardown");
+                    }
+
+                    // Verify per-plugin Shutdown immediately precedes LIFO cleanups (2 then 1).
+                    unsigned shSeen = 0;
+                    for (size_t r = 0; r < trace.count; ++r) {
+                        if (trace.records[r].kind == TraceKind::Shutdown) {
+                            const uint32_t nid = trace.records[r].nodeId;
+                            CHECK(r + 2 < trace.count, "diamond cleanup records follow Shutdown");
+                            CHECK(trace.records[r + 1].kind == TraceKind::Cleanup &&
+                                      trace.records[r + 1].nodeId == nid && trace.records[r + 1].detail == 2,
+                                  "diamond LIFO cleanup #2 first");
+                            CHECK(trace.records[r + 2].kind == TraceKind::Cleanup &&
+                                      trace.records[r + 2].nodeId == nid && trace.records[r + 2].detail == 1,
+                                  "diamond LIFO cleanup #1 second");
+                            ++shSeen;
+                        }
+                    }
+                    CHECK(shSeen == 4, "diamond 4 shutdown+cleanup groups");
+
+                    // Idempotent duplicate Shutdown
+                    app->Shutdown();
+                    for (unsigned k = 0; k < 4; ++k) {
+                        CHECK(trace.shutdownCount[k] == 1, "diamond Shutdown called once");
+                    }
+                    CHECK(trace.livePayloads == 0, "diamond 0 live payloads");
+                    trace.HashInto(h);
+                    CHECK(host.heap.ActiveCount() == 0 && host.heap.ActiveBytes() == 0, "diamond host heap 0 leaks");
+                }
+                CHECK(alloc.ActiveCount() == baseAllocs && alloc.ActiveBytes() == baseBytes, "diamond alloc balanced");
+                ++outCases;
+            }
+        }
+    }
+    CHECK(permCount == 24, "tested all 24 diamond permutations");
+
+    // 1B. 16-node Multi-Diamond DAG (registered in reverse order 15..0)
+    {
+        static const char* const kNames16[16] = {
+            "M00", "M01", "M02", "M03", "M04", "M05", "M06", "M07",
+            "M08", "M09", "M10", "M11", "M12", "M13", "M14", "M15",
+        };
+        NodeSpec nodes[16]{};
+        for (unsigned i = 0; i < 16; ++i) {
+            nodes[i].name = kNames16[i];
+            nodes[i].id = i;
+            nodes[i].stage = static_cast<Stage>(i % 7u);
+            nodes[i].stageOrder = static_cast<int32_t>(i * 3u);
+            nodes[i].payload1Bytes = 64 + (i % 4u) * 16u;
+            nodes[i].payload2Bytes = 32 + (i % 3u) * 16u;
+        }
+        auto addEdge = [&](unsigned child, unsigned dep) {
+            nodes[child].depIds[nodes[child].depCount] = dep;
+            nodes[child].depNames[nodes[child].depCount] = kNames16[dep];
+            ++nodes[child].depCount;
+            nodes[dep].dependentIds[nodes[dep].dependentCount++] = child;
+        };
+        // Tier 1 -> Root(0): 1,2,3,4
+        addEdge(1, 0);
+        addEdge(2, 0);
+        addEdge(3, 0);
+        addEdge(4, 0);
+        // Tier 2 cross-wired diamonds: 5->{1,2}, 6->{2,3}, 7->{3,4}, 8->{1,4}, 9->{1,3}, 10->{2,4}
+        addEdge(5, 1);
+        addEdge(5, 2);
+        addEdge(6, 2);
+        addEdge(6, 3);
+        addEdge(7, 3);
+        addEdge(7, 4);
+        addEdge(8, 1);
+        addEdge(8, 4);
+        addEdge(9, 1);
+        addEdge(9, 3);
+        addEdge(10, 2);
+        addEdge(10, 4);
+        // Tier 3: 11->{5,6}, 12->{6,7}, 13->{8,9}, 14->{9,10}
+        addEdge(11, 5);
+        addEdge(11, 6);
+        addEdge(12, 6);
+        addEdge(12, 7);
+        addEdge(13, 8);
+        addEdge(13, 9);
+        addEdge(14, 9);
+        addEdge(14, 10);
+        // Tier 4 sink: 15->{11,12,13,14}
+        addEdge(15, 11);
+        addEdge(15, 12);
+        addEdge(15, 13);
+        addEdge(15, 14);
+
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            ServiceBank bank;
+            LifecycleTrace trace;
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = false});
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "multi-diamond setup");
+            for (int i = 15; i >= 0; --i) {
+                CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, nodes[i], pulseEvent, alloc, bank, trace, nullptr))
+                          .IsOk(),
+                      "multi-diamond AddPlugin");
+            }
+            CHECK(app->Initialize().IsOk(), "multi-diamond Initialize");
+            CHECK(app->Services() == 16 && !trace.serviceVisibilityError, "multi-diamond Build services");
+            // Verify topological precedence for every edge.
+            unsigned posOf[16]{};
+            for (unsigned p = 0; p < 16; ++p) {
+                posOf[trace.buildOrder[p]] = p;
+            }
+            for (unsigned i = 0; i < 16; ++i) {
+                for (unsigned d = 0; d < nodes[i].depCount; ++d) {
+                    CHECK(posOf[nodes[i].depIds[d]] < posOf[i], "multi-diamond topological order violated");
+                }
+            }
+            app->Shutdown();
+            CHECK(app->Stopped() && app->Services() == 0 && app->Effects() == 0, "multi-diamond Shutdown clean");
+            CHECK(!trace.serviceVisibilityError, "multi-diamond Shutdown service visibility");
+            CHECK(trace.shutdownOrderLen == 16, "multi-diamond 16 shutdowns");
+            for (unsigned k = 0; k < 16; ++k) {
+                CHECK(trace.shutdownOrder[k] == trace.buildOrder[15u - k], "multi-diamond exact reverse teardown");
+            }
+            CHECK(trace.livePayloads == 0, "multi-diamond 0 live payloads");
+            trace.HashInto(h);
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs, "multi-diamond alloc balanced");
+        ++outCases;
+    }
+
+    // 1C. Exact kMaxNodes (32) boundary + 33rd plugin OutOfCapacity rejection without corruption
+    {
+        static const char* const kNames32[32] = {
+            "N00", "N01", "N02", "N03", "N04", "N05", "N06", "N07", "N08", "N09", "N10",
+            "N11", "N12", "N13", "N14", "N15", "N16", "N17", "N18", "N19", "N20", "N21",
+            "N22", "N23", "N24", "N25", "N26", "N27", "N28", "N29", "N30", "N31",
+        };
+        NodeSpec nodes[32]{};
+        for (unsigned i = 0; i < 32; ++i) {
+            nodes[i].name = kNames32[i];
+            nodes[i].id = i;
+            nodes[i].stage = Stage::FixedUpdate;
+            nodes[i].stageOrder = static_cast<int32_t>(i);
+            nodes[i].payload1Bytes = 32;
+            nodes[i].payload2Bytes = 0;
+            nodes[i].registerSecondPayload = false;
+            nodes[i].registerStage = (i < 16);
+            nodes[i].registerEvent = (i < 16);
+            if (i > 0) {
+                // Layered binary diamond: depends on (i-1)/2 and if i>=3 also (i-1)
+                const unsigned parent = (i - 1u) / 2u;
+                nodes[i].depIds[0] = parent;
+                nodes[i].depNames[0] = kNames32[parent];
+                nodes[i].depCount = 1;
+                if (nodes[parent].dependentCount < 4) {
+                    nodes[parent].dependentIds[nodes[parent].dependentCount++] = i;
+                }
+            }
+        }
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            ServiceBank bank;
+            LifecycleTrace trace;
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "32-node setup");
+            // Add in reverse order 31..0
+            for (int i = 31; i >= 0; --i) {
+                CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, nodes[i], pulseEvent, alloc, bank, trace, nullptr))
+                          .IsOk(),
+                      "32-node AddPlugin");
+            }
+            // 33rd plugin MUST be rejected with OutOfCapacity and leave the 32-node graph intact!
+            Result<void> over = app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "N32_Overflow", Span<const StringView>{}));
+            CHECK(!over && over.Code() == ErrorCode::OutOfCapacity, "33rd plugin rejected OutOfCapacity");
+
+            CHECK(app->Initialize().IsOk(), "32-node Initialize succeeds after 33rd rejection");
+            CHECK(app->Services() == 32 && trace.buildOrderLen == 32, "32-node all built");
+            app->Shutdown();
+            CHECK(app->Stopped() && app->Services() == 0 && app->Effects() == 0, "32-node Shutdown clean");
+            CHECK(trace.shutdownOrderLen == 32 && !trace.serviceVisibilityError, "32-node reverse visibility");
+            for (unsigned k = 0; k < 32; ++k) {
+                CHECK(trace.shutdownOrder[k] == trace.buildOrder[31u - k], "32-node exact reverse teardown");
+            }
+            trace.HashInto(h);
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs, "32-node alloc balanced");
+        ++outCases;
+    }
+
+    outHash = h.value;
+    return true;
+}
+
+// ============================================================================
+// Suite 2: DAG_MALFORMED (Cycles, Blocked Tails, Missing Deps, Bad Inputs)
+// ============================================================================
+bool RunSuiteDagMalformed(TrackedAllocator& alloc, uint64_t& outHash, uint32_t& outCases) {
+    Hasher h;
+    outCases = 0;
+
+    auto verifyClosedCycle = [&](const jobs::Chain& diag, Span<const StringView> allowedMembers,
+                                 unsigned expectedLen) -> bool {
+        CHECK(diag.size == expectedLen, "cycle diagnostic exact length");
+        CHECK(diag.names[0] == diag.names[diag.size - 1], "cycle diagnostic must be closed loop");
+        for (unsigned i = 0; i < diag.size; ++i) {
+            bool inCycle = false;
+            for (size_t m = 0; m < allowedMembers.Size(); ++m) {
+                if (diag.names[i] == allowedMembers[m]) {
+                    inCycle = true;
+                    break;
+                }
+            }
+            CHECK(inCycle, "cycle diagnostic must never include upstream or blocked downstream nodes");
+            h.MixStr(diag.names[i]);
+        }
+        return true;
+    };
+
+    pal::HeadlessHost host;
+    pal::PlatformHostServices hs = host.Services();
+    hs.memory = &alloc;
+
+    // 2A. Self-loop: Self -> Self
+    {
+        uint32_t builds = 0;
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "self-loop Inject");
+        const StringView d[1] = {"Self"};
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "Self", Span<const StringView>(d, 1), &builds)).IsOk(),
+              "self-loop AddPlugin");
+        Result<void> r = app->Initialize();
+        CHECK(!r && r.Code() == ErrorCode::CyclicDependency && builds == 0, "self-loop rejected before Build");
+        const StringView members[1] = {"Self"};
+        if (!verifyClosedCycle(app->Diagnostic(), {members, 1}, 2)) {
+            return false;
+        }
+        h.MixU64(static_cast<uint64_t>(r.Code()));
+        ++outCases;
+    }
+
+    // 2B. 2-cycle with upstream Root AND blocked downstream Tail & Leaf registered BEFORE cycle members!
+    {
+        uint32_t builds = 0;
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "2-cycle Inject");
+        const StringView dLeaf[1] = {"BlockedTail"};
+        const StringView dTail[1] = {"C1"};
+        const StringView dC1[2] = {"Root", "C2"};
+        const StringView dC2[1] = {"C1"};
+        // Register BlockedLeaf & BlockedTail FIRST so DFS hits them before C1/C2!
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "BlockedLeaf", Span<const StringView>(dLeaf, 1), &builds))
+                  .IsOk(),
+              "add BlockedLeaf");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "BlockedTail", Span<const StringView>(dTail, 1), &builds))
+                  .IsOk(),
+              "add BlockedTail");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "Root", Span<const StringView>{}, &builds)).IsOk(),
+              "add Root");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "C1", Span<const StringView>(dC1, 2), &builds)).IsOk(),
+              "add C1");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "C2", Span<const StringView>(dC2, 1), &builds)).IsOk(),
+              "add C2");
+
+        Result<void> r = app->Initialize();
+        CHECK(!r && r.Code() == ErrorCode::CyclicDependency && builds == 0, "2-cycle rejected before Build");
+        const StringView members[2] = {"C1", "C2"};
+        if (!verifyClosedCycle(app->Diagnostic(), {members, 2}, 3)) {
+            return false;
+        }
+        h.MixU64(static_cast<uint64_t>(r.Code()));
+        ++outCases;
+    }
+
+    // 2C. 3-cycle + valid diamond + downstream blocked fan-out
+    {
+        uint32_t builds = 0;
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "3-cycle Inject");
+        const StringView dD1[1] = {"D0"};
+        const StringView dD2[1] = {"D0"};
+        const StringView dD3[2] = {"D1", "D2"};
+        const StringView dOut[1] = {"CyA"};
+        const StringView dCyA[1] = {"CyB"};
+        const StringView dCyB[1] = {"CyC"};
+        const StringView dCyC[2] = {"CyA", "D3"};
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "BlockedOut", Span<const StringView>(dOut, 1), &builds))
+                  .IsOk(),
+              "add BlockedOut");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "D0", Span<const StringView>{}, &builds)).IsOk(), "add D0");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "D1", Span<const StringView>(dD1, 1), &builds)).IsOk(),
+              "add D1");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "D2", Span<const StringView>(dD2, 1), &builds)).IsOk(),
+              "add D2");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "D3", Span<const StringView>(dD3, 2), &builds)).IsOk(),
+              "add D3");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "CyA", Span<const StringView>(dCyA, 1), &builds)).IsOk(),
+              "add CyA");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "CyB", Span<const StringView>(dCyB, 1), &builds)).IsOk(),
+              "add CyB");
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "CyC", Span<const StringView>(dCyC, 2), &builds)).IsOk(),
+              "add CyC");
+        Result<void> r = app->Initialize();
+        CHECK(!r && r.Code() == ErrorCode::CyclicDependency && builds == 0, "3-cycle rejected");
+        const StringView members[3] = {"CyA", "CyB", "CyC"};
+        if (!verifyClosedCycle(app->Diagnostic(), {members, 3}, 4)) {
+            return false;
+        }
+        h.MixU64(static_cast<uint64_t>(r.Code()));
+        ++outCases;
+    }
+
+    // 2D. Missing dependency (with exact diagnostic pair [consumer, missingProducer])
+    {
+        uint32_t builds = 0;
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "missing-dep Inject");
+        const StringView dep[1] = {"GhostModule"};
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "Consumer", Span<const StringView>(dep, 1), &builds)).IsOk(),
+              "add Consumer");
+        Result<void> r = app->Initialize();
+        CHECK(!r && r.Code() == ErrorCode::MissingDependency && builds == 0, "missing dep rejected");
+        CHECK(app->Diagnostic().size == 2 && app->Diagnostic().names[0] == "Consumer" &&
+                  app->Diagnostic().names[1] == "GhostModule",
+              "missing dep diagnostic exact pair");
+        h.MixStr(app->Diagnostic().names[0]);
+        h.MixStr(app->Diagnostic().names[1]);
+        ++outCases;
+    }
+
+    // 2E. Duplicate plugin, null plugin, empty name, embedded NUL, invalid UTF-8
+    {
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "bad-desc Inject");
+        Result<void> nullRes = app->AddPlugin({});
+        CHECK(!nullRes && nullRes.Code() == ErrorCode::InvalidArgument, "null plugin rejected");
+
+        Result<void> emptyRes = app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "", Span<const StringView>{}));
+        CHECK(!emptyRes && emptyRes.Code() == ErrorCode::InvalidArgument, "empty name rejected");
+
+        const char nulName[8] = {'B', 'a', 'd', '\0', 'N', 'a', 'm', 'e'};
+        Result<void> nulRes =
+            app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, StringView(nulName, 8), Span<const StringView>{}));
+        CHECK(!nulRes && nulRes.Code() == ErrorCode::InvalidArgument, "embedded NUL name rejected");
+
+        const char badUtf8[3] = {static_cast<char>(0xFF), static_cast<char>(0xFE), 'A'};
+        Result<void> utfRes =
+            app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, StringView(badUtf8, 3), Span<const StringView>{}));
+        CHECK(!utfRes && utfRes.Code() == ErrorCode::InvalidArgument, "invalid UTF-8 name rejected");
+
+        uint32_t okBuilds = 0;
+        CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "ValidMod", Span<const StringView>{}, &okBuilds)).IsOk(),
+              "add ValidMod");
+        Result<void> dupRes = app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "ValidMod", Span<const StringView>{}));
+        CHECK(!dupRes && dupRes.Code() == ErrorCode::AlreadyExists, "duplicate plugin rejected");
+
+        // Graph remains valid and initializable after all rejections!
+        CHECK(app->Initialize().IsOk() && okBuilds == 1, "app initializes cleanly after rejected adds");
+
+        // State guards while Live: AddPlugin, Inject, Initialize must all fail InvalidState
+        Result<void> liveAdd = app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "LateMod", Span<const StringView>{}));
+        CHECK(!liveAdd && liveAdd.Code() == ErrorCode::InvalidState, "AddPlugin while Live rejected");
+        Result<void> liveInj = app->Inject(hs);
+        CHECK(!liveInj && liveInj.Code() == ErrorCode::InvalidState, "Inject while Live rejected");
+        Result<void> liveInit = app->Initialize();
+        CHECK(!liveInit && liveInit.Code() == ErrorCode::InvalidState, "double Initialize while Live rejected");
+
+        // Non-finite Tick rejected; negative Tick clamped to 0
+        const double zero = 0.0;
+        const double nanVal = zero / zero;
+        const double posInf = 1.0 / zero;
+        const double negInf = -1.0 / zero;
+        CHECK(!app->Tick(nanVal) && app->Tick(nanVal).Code() == ErrorCode::InvalidArgument, "Tick(NaN) rejected");
+        CHECK(!app->Tick(posInf) && app->Tick(posInf).Code() == ErrorCode::InvalidArgument, "Tick(+Inf) rejected");
+        CHECK(!app->Tick(negInf) && app->Tick(negInf).Code() == ErrorCode::InvalidArgument, "Tick(-Inf) rejected");
+        CHECK(app->Tick(-1.5).IsOk() && app->CurrentTick() == 0, "Tick(-1.5) clamped cleanly");
+
+        app->Shutdown();
+        CHECK(app->Stopped(), "bad-desc Shutdown");
+        h.MixU64(static_cast<uint64_t>(dupRes.Code()));
+        ++outCases;
+    }
+
+    // 2F. Missing host services (each of the 5 required fields nulled) + invalid EngineConfig values
+    {
+        // No Inject at all
+        {
+            Unique<EngineApp> uninjected = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{});
+            CHECK(static_cast<bool>(uninjected), "uninjected MakeUnique");
+            Result<void> rNoHost = uninjected->Initialize();
+            CHECK(!rNoHost && rNoHost.Code() == ErrorCode::MissingDependency, "Initialize without Inject rejected");
+        }
+
+        for (unsigned field = 0; field < 5; ++field) {
+            pal::PlatformHostServices bad = hs;
+            if (field == 0) {
+                bad.clock = nullptr;
+            } else if (field == 1) {
+                bad.memory = nullptr;
+            } else if (field == 2) {
+                bad.vfs = nullptr;
+            } else if (field == 3) {
+                bad.io = nullptr;
+            } else {
+                bad.lifecycle = nullptr;
+            }
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{});
+            CHECK(static_cast<bool>(app), "partial host MakeUnique");
+            Result<void> inj = app->Inject(bad);
+            CHECK(!inj && inj.Code() == ErrorCode::MissingDependency, "partial host Inject rejected");
+            Result<void> ini = app->Initialize();
+            CHECK(!ini && ini.Code() == ErrorCode::MissingDependency, "partial host Initialize rejected");
+            h.MixU64(field + 1u);
+        }
+
+        const double zero = 0.0;
+        const double nanVal = zero / zero;
+        const double infVal = 1.0 / zero;
+        const EngineConfig badConfigs[] = {
+            {.fixedDeltaSeconds = 0.0},
+            {.fixedDeltaSeconds = -0.01},
+            {.fixedDeltaSeconds = 1.5},
+            {.fixedDeltaSeconds = nanVal},
+            {.fixedDeltaSeconds = infVal},
+            {.maxFrameDelta = 0.0},
+            {.maxFrameDelta = -1.0},
+            {.maxFrameDelta = 3601.0},
+            {.maxFrameDelta = nanVal},
+            {.maxSubSteps = 0},
+        };
+        for (size_t i = 0; i < sizeof(badConfigs) / sizeof(badConfigs[0]); ++i) {
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), badConfigs[i]);
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "bad-config Inject");
+            uint32_t builds = 0;
+            CHECK(app->AddPlugin(OwnPlugin<MinimalPlugin>(alloc, "CfgMod", Span<const StringView>{}, &builds)).IsOk(),
+                  "bad-config AddPlugin");
+            Result<void> ini = app->Initialize();
+            CHECK(!ini && ini.Code() == ErrorCode::InvalidArgument && builds == 0, "bad EngineConfig rejected");
+            h.MixU64(static_cast<uint64_t>(i) + 100u);
+        }
+        ++outCases;
+    }
+
+    outHash = h.value;
+    return true;
+}
+
+// ============================================================================
+// Suite 3: MID_INIT_ROLLBACK (8-node DAG, every node k=0..7 x all fault modes)
+// ============================================================================
+void BuildEightNodeSpecs(NodeSpec (&specs)[8]) {
+    // 0 -> {1, 2} -> 3 -> {4, 5}, 4 -> 6, {5, 6} -> 7
+    specs[0] = {"P0", 0, {}, {}, 0, {1, 2}, 2, Stage::First, 10, 96, 48, true, true, true};
+    specs[1] = {"P1", 1, {0}, {"P0"}, 1, {3}, 1, Stage::FixedUpdate, 10, 96, 48, true, true, true};
+    specs[2] = {"P2", 2, {0}, {"P0"}, 1, {3}, 1, Stage::FixedUpdate, 20, 96, 48, true, true, true};
+    specs[3] = {"P3", 3, {1, 2}, {"P1", "P2"}, 2, {4, 5}, 2, Stage::Update, 10, 96, 48, true, true, true};
+    specs[4] = {"P4", 4, {3}, {"P3"}, 1, {6}, 1, Stage::PostUpdate, 10, 96, 48, true, true, true};
+    specs[5] = {"P5", 5, {3}, {"P3"}, 1, {7}, 1, Stage::PostUpdate, 20, 96, 48, true, true, true};
+    specs[6] = {"P6", 6, {4}, {"P4"}, 1, {7}, 1, Stage::Extract, 10, 96, 48, true, true, true};
+    specs[7] = {"P7", 7, {5, 6}, {"P5", "P6"}, 2, {}, 0, Stage::Last, 10, 96, 48, true, true, true};
+}
+
+bool RunSuiteMidInitRollback(TrackedAllocator& alloc, StringName pulseEvent, uint64_t& outHash, uint32_t& outCases) {
+    Hasher h;
+    outCases = 0;
+
+    NodeSpec specs[8]{};
+    BuildEightNodeSpecs(specs);
+
+    // 3A. Every node k = 0..7 x 7 fault modes (PreEffect, AfterService/MidEffect, AfterStage, AfterEvent, PostEffect,
+    //     CancelStartup, ExhaustScope)
+    const FaultMode modes[7] = {
+        FaultMode::FailPreEffect, FaultMode::FailMidEffect, FaultMode::FailAfterStage, FaultMode::FailAfterEvent,
+        FaultMode::FailPostEffect, FaultMode::CancelStartup, FaultMode::ExhaustScope,
+    };
+    const ErrorCode expectedCodes[7] = {
+        ErrorCode::InternalError, ErrorCode::InternalError, ErrorCode::InternalError, ErrorCode::InternalError,
+        ErrorCode::InternalError, ErrorCode::Canceled,      ErrorCode::OutOfCapacity,
+    };
+
+    for (unsigned failNode = 0; failNode < 8; ++failNode) {
+        for (unsigned m = 0; m < 7; ++m) {
+            const uint64_t baseAllocs = alloc.ActiveCount();
+            const uint64_t baseBytes = alloc.ActiveBytes();
+            {
+                pal::HeadlessHost host;
+                pal::PlatformHostServices hs = host.Services();
+                hs.memory = &alloc;
+                ServiceBank bank;
+                LifecycleTrace trace;
+                FaultControl faults;
+                faults.Reset();
+                faults.mode[failNode] = modes[m];
+
+                Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "rollback setup");
+                // Add in scrambled deterministic order (reverse) so topological sort is also active
+                for (int i = 7; i >= 0; --i) {
+                    CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, specs[i], pulseEvent, alloc, bank, trace, &faults))
+                              .IsOk(),
+                          "rollback AddPlugin");
+                }
+                const uint64_t appBaselineAllocs = alloc.ActiveCount();
+                const uint64_t appBaselineBytes = alloc.ActiveBytes();
+
+                Result<void> failRes = app->Initialize();
+                CHECK(!failRes && failRes.Code() == expectedCodes[m], "rollback returned expected ErrorCode");
+                CHECK(app->Stopped() && !app->Published(), "rollback returned app to Idle");
+                CHECK(app->Services() == 0 && app->Effects() == 0, "rollback cleared all services & effects");
+                CHECK(trace.livePayloads == 0, "rollback freed all plugin payload buffers");
+                CHECK(!trace.serviceVisibilityError, "rollback maintained service visibility invariants");
+                CHECK(alloc.ActiveCount() == appBaselineAllocs && alloc.ActiveBytes() == appBaselineBytes,
+                      "rollback left 0 leaked bytes on EngineApp");
+
+                // Find index of failNode in trace.buildOrder:
+                CHECK(trace.buildOrderLen > 0 && trace.buildOrder[trace.buildOrderLen - 1] == failNode,
+                      "failing node was last Build called");
+                const unsigned builtBeforeFail = trace.buildOrderLen - 1;
+                CHECK(trace.shutdownCount[failNode] == 0, "failing node must NOT receive Shutdown()");
+                CHECK(trace.shutdownOrderLen == builtBeforeFail, "exact count of prior built nodes received Shutdown");
+                for (unsigned k = 0; k < builtBeforeFail; ++k) {
+                    const uint32_t expectedNode = trace.buildOrder[builtBeforeFail - 1u - k];
+                    CHECK(trace.shutdownOrder[k] == expectedNode, "rollback unwind exact reverse order");
+                    CHECK(trace.shutdownCount[expectedNode] == 1, "prior node Shutdown called once");
+                }
+                // Nodes after failNode were never built or shut down:
+                unsigned totalBuilt = 0;
+                for (unsigned n = 0; n < 8; ++n) {
+                    totalBuilt += trace.buildCount[n];
+                }
+                CHECK(totalBuilt == trace.buildOrderLen, "no nodes built after failing node");
+
+                // Verify failing node's own partial cleanups ran BEFORE any prior node's Shutdown!
+                size_t firstShutdownPos = trace.count;
+                for (size_t r = 0; r < trace.count; ++r) {
+                    if (trace.records[r].kind == TraceKind::Shutdown) {
+                        firstShutdownPos = r;
+                        break;
+                    }
+                }
+                for (size_t r = 0; r < trace.count; ++r) {
+                    if (trace.records[r].kind == TraceKind::Cleanup && trace.records[r].nodeId == failNode) {
+                        CHECK(r < firstShutdownPos, "failing node EffectScope disposed BEFORE prior node Shutdown");
+                    }
+                }
+
+                // Post-rollback Emit & StepFixedTicks must NOT invoke any stale callbacks!
+                const size_t traceLenAfterFail = trace.count;
+                app->Emit(pulseEvent);
+                Result<void> staleStep = app->StepFixedTicks(1);
+                CHECK(!staleStep && staleStep.Code() == ErrorCode::InvalidState, "StepFixedTicks rejected after rollback");
+                CHECK(trace.count == traceLenAfterFail, "no stale event/stage callbacks invoked after rollback");
+
+                trace.HashInto(h);
+
+                // Immediate same-app retry after clearing fault MUST succeed cleanly!
+                faults.Reset();
+                trace.ClearRun();
+                CHECK(app->Initialize().IsOk() && app->Published(), "same-app retry Initialize succeeds");
+                CHECK(app->Services() == 8 && trace.buildOrderLen == 8 && !trace.serviceVisibilityError,
+                      "retry built all 8 plugins cleanly");
+                app->Emit(pulseEvent);
+                CHECK(app->StepFixedTicks(1).IsOk(), "retry StepFixedTicks succeeds");
+                app->Shutdown();
+                CHECK(app->Stopped() && app->Services() == 0 && app->Effects() == 0 && trace.livePayloads == 0,
+                      "retry Shutdown clean");
+                CHECK(trace.shutdownOrderLen == 8 && !trace.serviceVisibilityError, "retry 8 shutdowns clean");
+                for (unsigned k = 0; k < 8; ++k) {
+                    CHECK(trace.shutdownOrder[k] == trace.buildOrder[7u - k], "retry exact reverse teardown");
+                }
+                CHECK(alloc.ActiveCount() == appBaselineAllocs && alloc.ActiveBytes() == appBaselineBytes,
+                      "retry returned to exact app baseline");
+                trace.HashInto(h);
+            }
+            CHECK(alloc.ActiveCount() == baseAllocs && alloc.ActiveBytes() == baseBytes, "rollback case 0 leaks");
+            ++outCases;
+        }
+    }
+
+    // 3B. Deterministic OOM sweep across EVERY single allocation during Initialize()!
+    // Each of the 8 plugins does 3 tracked allocations (payload1, stage String name, payload2) = 24 allocs,
+    // PLUS 1 allocation in m_jobs.Start() for JobSystem::Pool = 25th allocation (index 24)!
+    // Sweeping failAfter = 0..24 hits EVERY plugin allocation AND post-all-built JobSystem::Start failure!
+    {
+        bool hitPostBuildPoolOom = false;
+        for (uint32_t failAfter = 0; failAfter < 28; ++failAfter) {
+            const uint64_t baseAllocs = alloc.ActiveCount();
+            {
+                pal::HeadlessHost host;
+                pal::PlatformHostServices hs = host.Services();
+                hs.memory = &alloc;
+                ServiceBank bank;
+                LifecycleTrace trace;
+
+                Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "oom sweep setup");
+                for (unsigned i = 0; i < 8; ++i) {
+                    CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, specs[i], pulseEvent, alloc, bank, trace, nullptr))
+                              .IsOk(),
+                          "oom sweep AddPlugin");
+                }
+                const uint64_t appBaseAllocs = alloc.ActiveCount();
+                const uint64_t appBaseBytes = alloc.ActiveBytes();
+
+                alloc.ResetArmTrigger();
+                alloc.ArmFailAfter(failAfter);
+                Result<void> res = app->Initialize();
+                alloc.DisarmFail();
+
+                if (alloc.FailWasTriggered()) {
+                    CHECK(!res && res.Code() == ErrorCode::OutOfMemory, "injected OOM returned OutOfMemory");
+                    CHECK(app->Stopped() && !app->Published(), "OOM returned app to Idle");
+                    CHECK(app->Services() == 0 && app->Effects() == 0 && trace.livePayloads == 0,
+                          "OOM rolled back all services/effects/payloads");
+                    CHECK(alloc.ActiveCount() == appBaseAllocs && alloc.ActiveBytes() == appBaseBytes,
+                          "OOM left 0 leaked allocations");
+                    if (trace.buildOrderLen == 8 && trace.shutdownOrderLen == 8) {
+                        // This was the m_jobs.Start() Pool OOM after all 8 plugins built!
+                        hitPostBuildPoolOom = true;
+                        for (unsigned k = 0; k < 8; ++k) {
+                            CHECK(trace.shutdownOrder[k] == trace.buildOrder[7u - k],
+                                  "post-build JobSystem::Start OOM unwound all 8 in exact reverse order");
+                        }
+                    } else {
+                        CHECK(trace.shutdownOrderLen == trace.buildOrderLen - 1,
+                              "mid-build OOM unwound exact prior built plugins");
+                    }
+                    // Retry after disarming OOM must succeed cleanly!
+                    trace.ClearRun();
+                    CHECK(app->Initialize().IsOk() && app->Published(), "retry after OOM succeeds");
+                    app->Shutdown();
+                    CHECK(app->Stopped() && trace.livePayloads == 0, "retry after OOM Shutdown clean");
+                    CHECK(alloc.ActiveCount() == appBaseAllocs && alloc.ActiveBytes() == appBaseBytes,
+                          "retry after OOM 0 leaks");
+                    h.MixU64(failAfter + 1u);
+                    h.MixU64(trace.shutdownOrderLen);
+                    ++outCases;
+                } else {
+                    // Beyond total allocation count of Initialize() -> succeeded cleanly
+                    CHECK(res.IsOk() && app->Published(), "Initialize succeeded beyond OOM count");
+                    app->Shutdown();
+                    break;
+                }
+            }
+            CHECK(alloc.ActiveCount() == baseAllocs, "oom sweep cycle 0 leaks");
+        }
+        CHECK(hitPostBuildPoolOom, "OOM sweep must have covered post-build JobSystem::Start rollback");
+    }
+
+    outHash = h.value;
+    return true;
+}
+
+// ============================================================================
+// Suite 4: CONTRACT_GUARDS (ServiceRegistry gen, EffectScope re-entrancy,
+//          7-Stage order/headless/Tick/Pause, 64-cap, Token & Drain Gate)
+// ============================================================================
+bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint64_t& outHash, uint32_t& outCases) {
+    Hasher h;
+    outCases = 0;
+
+    // 4A. ServiceRegistry generation guard, transactional full-scope reject, Lock/Unlock
+    {
+        ServiceRegistry reg;
+        struct SvcOne {
+            int v = 1;
+        };
+        struct SvcTwo {
+            int v = 2;
+        };
+        SvcOne s1a{11}, s1b{22};
+        SvcTwo s2{33};
+
+        EffectScope scopeA(4);
+        EffectScope scopeB(4);
+        EffectScope fullScope(1);
+
+        // Null pointer rejected
+        Result<void> nullReg = reg.Register<SvcOne>(nullptr, scopeA);
+        CHECK(!nullReg && nullReg.Code() == ErrorCode::InvalidArgument && reg.Count() == 0, "null service rejected");
+
+        // Register s1a into scopeA
+        CHECK(reg.Register(&s1a, scopeA).IsOk() && reg.Find<SvcOne>() == &s1a && reg.Count() == 1, "register s1a");
+
+        // Duplicate rejected without touching scopeB or existing binding
+        Result<void> dupReg = reg.Register(&s1b, scopeB);
+        CHECK(!dupReg && dupReg.Code() == ErrorCode::AlreadyExists && reg.Find<SvcOne>() == &s1a &&
+                  scopeB.TrackedCount() == 0,
+              "duplicate service rejected cleanly");
+
+        // Erase s1a, re-register s1b in scopeB (new generation!), then dispose scopeA -> s1b MUST survive!
+        CHECK(reg.Erase<SvcOne>() && reg.Count() == 0, "erase s1a");
+        CHECK(reg.Register(&s1b, scopeB).IsOk() && reg.Find<SvcOne>() == &s1b, "re-register s1b new gen");
+        scopeA.DisposeAll();
+        CHECK(reg.Find<SvcOne>() == &s1b && reg.Count() == 1, "stale generation scopeA must NOT remove s1b");
+
+        // Full EffectScope rejects registration transactionally (service NOT inserted!)
+        uint32_t dummyCalled = 0;
+        CHECK(fullScope.Track({[](void* c) { ++(*static_cast<uint32_t*>(c)); }, &dummyCalled}).IsOk(), "fill fullScope");
+        Result<void> fullReg = reg.Register(&s2, fullScope);
+        CHECK(!fullReg && fullReg.Code() == ErrorCode::OutOfCapacity, "full scope rejects Register");
+        CHECK(reg.Find<SvcTwo>() == nullptr && reg.Count() == 1, "failed Register leaves ServiceRegistry untouched");
+        fullScope.DisposeAll();
+        CHECK(dummyCalled == 1, "fullScope cleanup still ran");
+
+        // LockForRuntime blocks Find, Register, Erase
+        reg.LockForRuntime();
+        CHECK(reg.Find<SvcOne>() == nullptr, "locked Find returns nullptr");
+        CHECK(!reg.Erase<SvcOne>(), "locked Erase returns false");
+        Result<void> lockedReg = reg.Register(&s2, scopeB);
+        CHECK(!lockedReg && lockedReg.Code() == ErrorCode::InvalidState, "locked Register rejected");
+        reg.UnlockForShutdown();
+        CHECK(reg.Find<SvcOne>() == &s1b, "unlocked Find restored");
+
+        scopeB.DisposeAll();
+        CHECK(reg.Count() == 0 && reg.Find<SvcOne>() == nullptr, "scopeB removed s1b");
+        h.MixU64(0x4A01u);
+        ++outCases;
+    }
+
+    // 4B. EffectScope re-entrant DisposeAll & Track-during-DisposeAll guard & null callback rejection
+    {
+        EffectScope scope(8);
+        CHECK(!scope.Track({}) && scope.Track({}).Code() == ErrorCode::InvalidArgument, "null cleanup rejected");
+
+        struct ReentrantCtx {
+            EffectScope* scope = nullptr;
+            uint32_t log[8]{};
+            unsigned count = 0;
+            bool trackFailedDuringDispose = false;
+        } rctx{&scope};
+
+        CHECK(scope.Track({[](void* c) {
+                               auto* r = static_cast<ReentrantCtx*>(c);
+                               r->log[r->count++] = 1;
+                           },
+                           &rctx})
+                  .IsOk(),
+              "track 1");
+        CHECK(scope.Track({[](void* c) {
+                               auto* r = static_cast<ReentrantCtx*>(c);
+                               r->log[r->count++] = 2;
+                               // Re-entrant DisposeAll must be a safe no-op!
+                               r->scope->DisposeAll();
+                               // Track during DisposeAll must fail OutOfCapacity!
+                               Result<void> tr = r->scope->Track({[](void*) {}, nullptr});
+                               r->trackFailedDuringDispose = (!tr && tr.Code() == ErrorCode::OutOfCapacity);
+                           },
+                           &rctx})
+                  .IsOk(),
+              "track 2");
+        CHECK(scope.Track({[](void* c) {
+                               auto* r = static_cast<ReentrantCtx*>(c);
+                               r->log[r->count++] = 3;
+                           },
+                           &rctx})
+                  .IsOk(),
+              "track 3");
+
+        scope.DisposeAll();
+        CHECK(rctx.count == 3 && rctx.log[0] == 3 && rctx.log[1] == 2 && rctx.log[2] == 1,
+              "re-entrant DisposeAll ran exact LIFO 3,2,1 once");
+        CHECK(rctx.trackFailedDuringDispose, "Track during DisposeAll rejected");
+        CHECK(scope.TrackedCount() == 0, "scope empty after DisposeAll");
+        // Idempotent second DisposeAll
+        scope.DisposeAll();
+        CHECK(rctx.count == 3, "second DisposeAll is no-op");
+        h.MixU64(0x4B02u);
+        ++outCases;
+    }
+
+    // 4C. 7-Stage ordering, tie-breaking, headless filtering, Tick accumulator/backlog/pause
+    {
+        struct StageLog {
+            uint32_t seq[128]{};
+            unsigned count = 0;
+            void Push(uint32_t id) noexcept {
+                if (count < 128) {
+                    seq[count++] = id;
+                }
+            }
+        };
+        struct StageBind {
+            StageLog* log = nullptr;
+            uint32_t id = 0;
+        };
+        class SevenStagePlugin final : public IPlugin {
+        public:
+            explicit SevenStagePlugin(StageLog& log) noexcept : m_log(log) {}
+            StringView Name() const override {
+                return "SevenStage";
+            }
+            Result<void> Build(PluginContext& ctx) override {
+                // Register in scrambled stage & order values, including negative orders and ties!
+                struct Item {
+                    Stage stage;
+                    const char* name;
+                    int32_t order;
+                    uint32_t tag;
+                };
+                const Item items[11] = {
+                    {Stage::Last, "L_pos", 10, 72},
+                    {Stage::Render, "R_zero", 0, 61},
+                    {Stage::FixedUpdate, "FX_tie2", 5, 23},
+                    {Stage::First, "F_neg", -5, 11},
+                    {Stage::Extract, "E_zero", 0, 51},
+                    {Stage::FixedUpdate, "FX_neg", -10, 21},
+                    {Stage::PostUpdate, "PU_zero", 0, 41},
+                    {Stage::Update, "U_zero", 0, 31},
+                    {Stage::FixedUpdate, "FX_tie1", 5, 22},
+                    {Stage::Last, "L_neg", -1, 71},
+                    {Stage::First, "F_pos", 2, 12},
+                };
+                // Also verify invalid stage & invalid args are rejected cleanly without side effects
+                Result<void> badStage = ctx.RegisterStageSystem(static_cast<Stage>(7), "Bad", {[](void*, float) {}, nullptr});
+                if (badStage || badStage.Code() != ErrorCode::InvalidArgument) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected bad stage rejection"};
+                }
+                Result<void> badNull = ctx.RegisterStageSystem(Stage::First, "NullCb", {});
+                if (badNull || badNull.Code() != ErrorCode::InvalidArgument) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected null stage cb rejection"};
+                }
+                Result<void> badName = ctx.RegisterStageSystem(Stage::First, "", {[](void*, float) {}, nullptr});
+                if (badName || badName.Code() != ErrorCode::InvalidArgument) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected empty stage name rejection"};
+                }
+                Result<void> badEvt = ctx.SubscribeControlEvent({}, {[](void*, Span<const uint8_t>) {}, nullptr});
+                if (badEvt || badEvt.Code() != ErrorCode::InvalidArgument) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected invalid StringName rejection"};
+                }
+
+                for (unsigned i = 0; i < 11; ++i) {
+                    m_binds[i] = {&m_log, items[i].tag};
+                    Result<void> r = ctx.RegisterStageSystem(
+                        items[i].stage, items[i].name,
+                        Callback<void(float)>{
+                            [](void* c, float) {
+                                auto* b = static_cast<StageBind*>(c);
+                                b->log->Push(b->id);
+                            },
+                            &m_binds[i]},
+                        items[i].order);
+                    if (!r) {
+                        return r;
+                    }
+                }
+                return {};
+            }
+
+        private:
+            StageLog& m_log;
+            StageBind m_binds[11]{};
+        };
+
+        class BarrierPlugin final : public IPlugin {
+        public:
+            explicit BarrierPlugin(StageLog& log) : m_log(log) {}
+            StringView Name() const override {
+                return "FixedBarriers";
+            }
+            Result<void> Build(PluginContext& ctx) override {
+                const unsigned attempt = m_attempt++;
+                auto callback = [](void* c, float) {
+                    auto* b = static_cast<StageBind*>(c);
+                    b->log->Push(b->id);
+                };
+                // Reverse registration, and make every later phase numerically earlier.
+                for (unsigned i = 8; i > 0; --i) {
+                    if (attempt < 4 && i == 4 + attempt) {
+                        continue; // Omit commit, hierarchy, gather, simulate in turn.
+                    }
+                    m_entries[i] = {&m_log, i};
+                    Callback<void(float)> cb{callback, &m_entries[i]};
+                    Result<void> status = i == 1
+                        ? ctx.RegisterStageSystem(Stage::FixedUpdate, "Legacy", std::move(cb), INT32_MAX)
+                        : ctx.RegisterFixedSystem(static_cast<FixedPhase>(i - 1), "Fixed", std::move(cb),
+                                                  INT32_MIN + static_cast<int32_t>(8 - i));
+                    if (!status) {
+                        return status;
+                    }
+                }
+                if (attempt == 4) {
+                    return ctx.RegisterFixedSystem(FixedPhase::StructuralCommit, "Duplicate", {callback, &m_entries[4]});
+                }
+                if (attempt == 5) {
+                    return ctx.RegisterFixedSystem(static_cast<FixedPhase>(255), "Invalid", {callback, &m_entries[4]});
+                }
+                return {};
+            }
+
+        private:
+            StageLog& m_log;
+            StageBind m_entries[9]{};
+            unsigned m_attempt = 0;
+        };
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            StageLog log;
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context());
+            CHECK(app && app->Inject(hs).IsOk(), "fixed barriers host");
+            CHECK(app->AddPlugin(OwnPlugin<BarrierPlugin>(alloc, log)).IsOk(), "fixed barriers plugin");
+            for (unsigned attempt = 0; attempt < 6; ++attempt) {
+                const ErrorCode expected = attempt < 4 ? ErrorCode::MissingDependency
+                                          : attempt == 4 ? ErrorCode::AlreadyExists : ErrorCode::InvalidArgument;
+                CHECK(app->Initialize().Code() == expected, "reject invalid fixed phase graph");
+                CHECK(app->Stopped() && !app->Effects() && !log.count, "barrier rejection unwinds registration");
+            }
+            CHECK(app->Initialize().IsOk() && app->StepFixedTicks(2).IsOk(), "fixed barriers recover");
+            CHECK(log.count == 16, "fixed barrier callback count");
+            for (unsigned i = 0; i < 16; ++i) {
+                CHECK(log.seq[i] == 1 + i % 8, "fixed barriers override extreme order");
+            }
+            app->Shutdown();
+            CHECK(app->Stopped() && !app->Effects(), "fixed barrier shutdown");
+        }
+
+        for (unsigned headlessMode = 0; headlessMode < 2; ++headlessMode) {
+            const bool isHeadless = (headlessMode == 1);
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            StageLog slog;
+            EngineConfig cfg;
+            cfg.fixedDeltaSeconds = 0.05; // 20 Hz for clean exact binary math
+            cfg.maxFrameDelta = 0.25;
+            cfg.maxSubSteps = 3;
+            cfg.headless = isHeadless;
+
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "7stage Inject");
+            CHECK(app->AddPlugin(OwnPlugin<SevenStagePlugin>(alloc, slog)).IsOk(), "7stage AddPlugin");
+            CHECK(app->Initialize().IsOk(), "7stage Initialize");
+            CHECK(app->StepFixedTicks(2).IsOk() && app->CurrentTick() == 2, "7stage StepFixedTicks(2)");
+
+            // Expected per fixed tick: First(11,12), FixedUpdate(21,23,22 -> note tie2 registered before tie1!), PostUpdate(41)
+            // Then frame tail: Update(31), [Extract(51), Render(61) if !headless], Last(71,72)
+            const uint32_t expectedFull[18] = {
+                11, 12, 21, 23, 22, 41, // tick 1
+                11, 12, 21, 23, 22, 41, // tick 2
+                31, 51, 61, 71, 72, 0,
+            };
+            const uint32_t expectedHeadless[16] = {
+                11, 12, 21, 23, 22, 41, // tick 1
+                11, 12, 21, 23, 22, 41, // tick 2
+                31, 71, 72, 0,
+            };
+            const unsigned expLen = isHeadless ? 15u : 17u;
+            const uint32_t* expArr = isHeadless ? expectedHeadless : expectedFull;
+            CHECK(slog.count == expLen, "7stage exact execution length");
+            for (unsigned i = 0; i < expLen; ++i) {
+                CHECK(slog.seq[i] == expArr[i], "7stage exact stage/order/tie-break sequence");
+                h.MixU64(slog.seq[i]);
+            }
+
+            // Tick clamping & maxSubSteps backlog dropping: dt = 0.50 -> clamped to 0.25 (drops 0.25),
+            // 0.25 / 0.05 = 5 steps -> capped at maxSubSteps=3 (executes 3 ticks, drops remaining 0.10 => total dropped ~0.35)
+            CHECK(app->Tick(0.50).IsOk(), "Tick(0.50) clamp+cap");
+            CHECK(app->CurrentTick() == 5, "Tick(0.50) executed exactly 3 substeps");
+            CHECK(app->DroppedBacklogSeconds() > 0.34 && app->DroppedBacklogSeconds() < 0.36,
+                  "DroppedBacklogSeconds accounts for frame clamp + substep cap");
+
+            // Paused host suppresses fixed ticks and resets accumulator.
+            // Per Scene §4.2 IsPausedOrJustResumed, the first realtime frame after resume resets the time baseline
+            // without burst catch-up or backlog drop, and the subsequent frame resumes fixed stepping.
+            const double droppedBeforePause = app->DroppedBacklogSeconds();
+            host.NotifyPause(true);
+            CHECK(app->Tick(0.20).IsOk() && app->CurrentTick() == 5, "Paused Tick runs 0 fixed ticks");
+            host.NotifyPause(false);
+            CHECK(app->Tick(0.05).IsOk() && app->CurrentTick() == 5 &&
+                      app->DroppedBacklogSeconds() == droppedBeforePause,
+                  "First Tick after resume resets time baseline (0 ticks, 0 drop)");
+            CHECK(app->Tick(0.05).IsOk() && app->CurrentTick() == 6, "Subsequent unpaused Tick resumes cleanly");
+
+            app->Shutdown();
+            CHECK(app->Stopped(), "7stage Shutdown");
+        }
+        ++outCases;
+    }
+
+    // 4D. Stage (64) & ControlEvent (64) global capacity exhaustion (via 5 plugins x 13 registrations = 65th fails)
+    {
+        class CapFillerPlugin final : public IPlugin {
+        public:
+            CapFillerPlugin(StringView name, unsigned stagesToAdd, unsigned eventsToAdd, StringName evId,
+                            bool expectStageCap, bool expectEventCap, bool* observedOk) noexcept
+                : m_name(name),
+                  m_stages(stagesToAdd),
+                  m_events(eventsToAdd),
+                  m_evId(evId),
+                  m_expectStageCap(expectStageCap),
+                  m_expectEventCap(expectEventCap),
+                  m_observedOk(observedOk) {}
+
+            StringView Name() const override {
+                return m_name;
+            }
+            Result<void> Build(PluginContext& ctx) override {
+                for (unsigned i = 0; i < m_stages; ++i) {
+                    Result<void> r = ctx.RegisterStageSystem(Stage::Update, "S", {[](void*, float) {}, nullptr}, 0);
+                    if (!r) {
+                        if (m_expectStageCap && i + 1 == m_stages && r.Code() == ErrorCode::OutOfCapacity) {
+                            *m_observedOk = true;
+                        }
+                        return r;
+                    }
+                }
+                for (unsigned i = 0; i < m_events; ++i) {
+                    Result<void> r =
+                        ctx.SubscribeControlEvent(m_evId, {[](void*, Span<const uint8_t>) {}, nullptr});
+                    if (!r) {
+                        if (m_expectEventCap && i + 1 == m_events && r.Code() == ErrorCode::OutOfCapacity) {
+                            *m_observedOk = true;
+                        }
+                        return r;
+                    }
+                }
+                return {};
+            }
+
+        private:
+            StringView m_name;
+            unsigned m_stages = 0;
+            unsigned m_events = 0;
+            StringName m_evId;
+            bool m_expectStageCap = false;
+            bool m_expectEventCap = false;
+            bool* m_observedOk = nullptr;
+        };
+
+        // 5 plugins: 4 x 16 = 64 stages, 5th tries 1 stage -> OutOfCapacity, full unwind, 0 leaks!
+        {
+            const uint64_t baseAllocs = alloc.ActiveCount();
+            {
+                pal::HeadlessHost host;
+                pal::PlatformHostServices hs = host.Services();
+                hs.memory = &alloc;
+                Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "stage-cap Inject");
+                bool observed = false;
+                const char* names[5] = {"SF0", "SF1", "SF2", "SF3", "SF4"};
+                for (unsigned i = 0; i < 4; ++i) {
+                    CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[i], 16, 0, pulseEvent, false, false,
+                                                                    &observed))
+                              .IsOk(),
+                          "stage-cap add 16");
+                }
+                CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[4], 1, 0, pulseEvent, true, false,
+                                                                &observed))
+                          .IsOk(),
+                      "stage-cap add 65th");
+                Result<void> r = app->Initialize();
+                CHECK(!r && r.Code() == ErrorCode::OutOfCapacity && observed, "65th stage rejected OutOfCapacity");
+                CHECK(app->Stopped() && app->Effects() == 0, "stage-cap unwound cleanly");
+                h.MixU64(0x6457u);
+                CHECK(alloc.ActiveCount() == baseAllocs + 6u,
+                      "stage-cap only app + 5 plugin objects remain before app dtor");
+            }
+            CHECK(alloc.ActiveCount() == baseAllocs, "stage-cap 0 leaks after app dtor");
+        }
+        // 5 plugins: 4 x 16 = 64 events, 5th tries 1 event -> OutOfCapacity, full unwind, 0 leaks!
+        {
+            const uint64_t baseAllocs = alloc.ActiveCount();
+            {
+                pal::HeadlessHost host;
+                pal::PlatformHostServices hs = host.Services();
+                hs.memory = &alloc;
+                Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+                CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "event-cap Inject");
+                bool observed = false;
+                const char* names[5] = {"EF0", "EF1", "EF2", "EF3", "EF4"};
+                for (unsigned i = 0; i < 4; ++i) {
+                    CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[i], 0, 16, pulseEvent, false, false,
+                                                                    &observed))
+                              .IsOk(),
+                          "event-cap add 16");
+                }
+                CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[4], 0, 1, pulseEvent, false, true,
+                                                                &observed))
+                          .IsOk(),
+                      "event-cap add 65th");
+                Result<void> r = app->Initialize();
+                CHECK(!r && r.Code() == ErrorCode::OutOfCapacity && observed, "65th event rejected OutOfCapacity");
+                CHECK(app->Stopped() && app->Effects() == 0, "event-cap unwound cleanly");
+                h.MixU64(0x64E7u);
+                CHECK(alloc.ActiveCount() == baseAllocs + 6u,
+                      "event-cap only app + 5 plugin objects remain before app dtor");
+            }
+            CHECK(alloc.ActiveCount() == baseAllocs, "event-cap 0 leaks after app dtor");
+        }
+        ++outCases;
+    }
+
+    // 4E. Token epoch monotonicity, stale token rejection, 5x concurrent borrow drain gate,
+    //     mid-frame Shutdown() + mid-Emit Shutdown() deferral
+    {
+        struct GateState {
+            EngineApp* app = nullptr;
+            bool triggerStageShutdown = false;
+            bool triggerEventShutdown = false;
+            uint32_t stageFirstHits = 0;
+            uint32_t stagePostHits = 0;
+            uint32_t event1Hits = 0;
+            uint32_t event2Hits = 0;
+            uint32_t shutdownHits = 0;
+        };
+        class GatePlugin final : public IPlugin {
+        public:
+            GatePlugin(StringName evId, GateState& st) noexcept : m_evId(evId), m_st(st) {}
+            StringView Name() const override {
+                return "GateMod";
+            }
+            Result<void> Build(PluginContext& ctx) override {
+                Result<void> r1 = ctx.RegisterStageSystem(
+                    Stage::First, "G_First",
+                    Callback<void(float)>{
+                        [](void* c, float) {
+                            auto* s = static_cast<GateState*>(c);
+                            ++s->stageFirstHits;
+                            if (s->triggerStageShutdown) {
+                                s->app->Shutdown();
+                            }
+                        },
+                        &m_st},
+                    0);
+                if (!r1) {
+                    return r1;
+                }
+                Result<void> r2 = ctx.RegisterStageSystem(
+                    Stage::PostUpdate, "G_Post",
+                    Callback<void(float)>{[](void* c, float) { ++static_cast<GateState*>(c)->stagePostHits; }, &m_st},
+                    0);
+                if (!r2) {
+                    return r2;
+                }
+                Result<void> e1 = ctx.SubscribeControlEvent(
+                    m_evId, Callback<void(Span<const uint8_t>)>{
+                                [](void* c, Span<const uint8_t>) {
+                                    auto* s = static_cast<GateState*>(c);
+                                    ++s->event1Hits;
+                                    if (s->triggerEventShutdown) {
+                                        s->app->Shutdown();
+                                    }
+                                },
+                                &m_st});
+                if (!e1) {
+                    return e1;
+                }
+                return ctx.SubscribeControlEvent(
+                    m_evId, Callback<void(Span<const uint8_t>)>{
+                                [](void* c, Span<const uint8_t>) { ++static_cast<GateState*>(c)->event2Hits; }, &m_st});
+            }
+            void Shutdown(PluginContext&) override {
+                ++m_st.shutdownHits;
+            }
+
+        private:
+            StringName m_evId;
+            GateState& m_st;
+        };
+
+        pal::HeadlessHost host;
+        pal::PlatformHostServices hs = host.Services();
+        hs.memory = &alloc;
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = true});
+        CHECK(static_cast<bool>(app), "gate MakeUnique");
+        GateState gs{app.Get()};
+        CHECK(app->Inject(hs).IsOk(), "gate Inject");
+        CHECK(app->AddPlugin(OwnPlugin<GatePlugin>(alloc, pulseEvent, gs)).IsOk(), "gate AddPlugin");
+
+        // Epoch 1: 5 concurrent borrows defer Shutdown until 5th Leave + Shutdown retry
+        CHECK(app->Initialize().IsOk(), "gate Init #1");
+        const uint64_t tok1 = app->Token();
+        CHECK(tok1 == 1, "epoch 1 token");
+        for (unsigned i = 0; i < 5; ++i) {
+            CHECK(app->TryEnter(tok1), "TryEnter 5x");
+        }
+        CHECK(!app->TryEnter(tok1 + 99u), "wrong token rejected");
+        app->Shutdown();
+        CHECK(!app->Stopped() && !app->Published(), "Draining while 5 borrows active");
+        CHECK(!app->TryEnter(tok1), "TryEnter rejected during Draining");
+        CHECK(gs.shutdownHits == 0, "no Shutdown while borrowed");
+        // Emit and StepFixedTicks rejected during Draining
+        app->Emit(pulseEvent);
+        CHECK(gs.event1Hits == 0 && gs.event2Hits == 0, "Emit suppressed during Draining");
+        CHECK(!app->StepFixedTicks(1) && app->StepFixedTicks(1).Code() == ErrorCode::InvalidState,
+              "StepFixedTicks rejected during Draining");
+        for (unsigned i = 0; i < 4; ++i) {
+            app->Leave();
+            app->Shutdown();
+            CHECK(!app->Stopped() && gs.shutdownHits == 0, "still draining with remaining borrows");
+        }
+        app->Leave();
+        app->Shutdown();
+        CHECK(app->Stopped() && gs.shutdownHits == 1, "Shutdown completed after 5th Leave");
+
+        // Epoch 2: Stale tok1 rejected, mid-frame Shutdown stops remaining stages & returns Canceled
+        CHECK(app->Initialize().IsOk(), "gate Init #2");
+        const uint64_t tok2 = app->Token();
+        CHECK(tok2 == 2, "epoch 2 token strictly incremented");
+        CHECK(!app->TryEnter(tok1), "stale epoch 1 token rejected in epoch 2");
+        gs.triggerStageShutdown = true;
+        Result<void> midFrameRes = app->StepFixedTicks(2);
+        CHECK(!midFrameRes && midFrameRes.Code() == ErrorCode::Canceled, "mid-frame Shutdown returned Canceled");
+        CHECK(gs.stageFirstHits == 1 && gs.stagePostHits == 0, "subsequent stages skipped after mid-frame Shutdown");
+        CHECK(app->CurrentTick() == 0 && app->LastFrameReport().committedSteps == 0 &&
+                  app->LastFrameReport().failedStage == Stage::First &&
+                  app->LastFrameReport().firstError.code == ErrorCode::Canceled,
+              "incomplete step aborted by Shutdown must NOT advance CurrentTick");
+        CHECK(!app->Stopped() && gs.shutdownHits == 1, "deferred during frame borrow until retry Shutdown");
+        app->Shutdown();
+        CHECK(app->Stopped() && gs.shutdownHits == 2, "post-frame Shutdown retry unwound cleanly");
+
+        // Epoch 3: Mid-Emit Shutdown stops second subscriber, defers unload until Emit returns & Shutdown retried
+        gs.triggerStageShutdown = false;
+        gs.triggerEventShutdown = true;
+        CHECK(app->Initialize().IsOk(), "gate Init #3");
+        CHECK(app->Token() == 3, "epoch 3 token");
+        app->Emit(pulseEvent);
+        CHECK(gs.event1Hits == 1 && gs.event2Hits == 0, "second subscriber skipped after mid-Emit Shutdown");
+        CHECK(!app->Stopped() && gs.shutdownHits == 2, "deferred during Emit borrow");
+        app->Shutdown();
+        CHECK(app->Stopped() && gs.shutdownHits == 3, "post-Emit Shutdown retry unwound cleanly");
+
+        // Post-Shutdown Emit delivers 0 events
+        app->Emit(pulseEvent);
+        CHECK(gs.event1Hits == 1 && gs.event2Hits == 0, "post-Shutdown Emit is no-op");
+        h.MixU64(tok1);
+        h.MixU64(tok2);
+        h.MixU64(gs.shutdownHits);
+        ++outCases;
+    }
+
+    outHash = h.value;
+    return true;
+}
+
+// ============================================================================
+// Suite 5: RELOAD_200X (200 full reload cycles, 0 Foundation leaks, bounded peak)
+// ============================================================================
+bool RunSuiteReload200x(TrackedAllocator& alloc, MemoryAccounting& accounting, MemoryDomainId domain,
+                        StringName pulseEvent, uint64_t& outHash, uint32_t& outCycles, uint64_t& outPeakWindow1,
+                        uint64_t& outPeakWindow2) {
+    Hasher h;
+    outCycles = 0;
+    outPeakWindow1 = 0;
+    outPeakWindow2 = 0;
+
+    Pcg32 rng(UINT64_C(0x202612156E000005), 31);
+    NodeSpec specs[8]{};
+    BuildEightNodeSpecs(specs);
+
+    // Phase A: 100 fresh EngineApp create -> build -> tick -> drain -> shutdown -> destroy cycles
+    // Phase B: 100 same-EngineApp Initialize -> tick -> drain -> Shutdown reload cycles (on 10 app batches x 10 reloads)
+    // Total = 200 full reload cycles!
+    constexpr unsigned kFreshCycles = 100;
+    constexpr unsigned kReuseBatches = 10;
+    constexpr unsigned kReloadsPerBatch = 10;
+
+    auto runOneCycle = [&](EngineApp& app, LifecycleTrace& trace, FaultControl& faults,
+                           unsigned cycleIdx, uint64_t appBaseAllocs, uint64_t appBaseBytes) -> bool {
+        // Every 4th cycle injects a mid-init fault first, verifies full rollback, then retries!
+        if ((cycleIdx % 4u) == 0u) {
+            faults.Reset();
+            const unsigned failTarget = static_cast<unsigned>(cycleIdx % 8u);
+            const unsigned kind = (cycleIdx / 4u) % 3u;
+            trace.ClearRun();
+            if (kind == 0u) {
+                faults.mode[failTarget] = FaultMode::FailPostEffect;
+                Result<void> fr = app.Initialize();
+                CHECK(!fr && fr.Code() == ErrorCode::InternalError, "reload200x mid-init fail");
+            } else if (kind == 1u) {
+                faults.mode[failTarget] = FaultMode::CancelStartup;
+                Result<void> fr = app.Initialize();
+                CHECK(!fr && fr.Code() == ErrorCode::Canceled, "reload200x cancel startup");
+            } else {
+                alloc.ResetArmTrigger();
+                alloc.ArmFailAfter(static_cast<uint32_t>(cycleIdx % 25u));
+                Result<void> fr = app.Initialize();
+                alloc.DisarmFail();
+                CHECK(!fr && fr.Code() == ErrorCode::OutOfMemory, "reload200x OOM rollback");
+            }
+            CHECK(app.Stopped() && app.Services() == 0 && app.Effects() == 0 && trace.livePayloads == 0,
+                  "reload200x rollback zero residue");
+            CHECK(alloc.ActiveCount() == appBaseAllocs && alloc.ActiveBytes() == appBaseBytes,
+                  "reload200x rollback exact alloc baseline");
+            faults.Reset();
+        }
+
+        trace.ClearRun();
+        CHECK(app.Initialize().IsOk() && app.Published(), "reload200x Initialize");
+        CHECK(app.Services() == 8 && trace.buildOrderLen == 8 && !trace.serviceVisibilityError,
+              "reload200x 8 plugins built");
+
+        const uint64_t liveBytes = alloc.ActiveBytes();
+        if (cycleIdx < 100) {
+            if (liveBytes > outPeakWindow1) {
+                outPeakWindow1 = liveBytes;
+            }
+        } else {
+            if (liveBytes > outPeakWindow2) {
+                outPeakWindow2 = liveBytes;
+            }
+        }
+
+        const uint8_t tagBytes[4] = {
+            static_cast<uint8_t>(cycleIdx & 0xFFu),
+            static_cast<uint8_t>((cycleIdx >> 8u) & 0xFFu),
+            0xA5,
+            0x5A,
+        };
+        app.Emit(pulseEvent, {tagBytes, 4});
+        CHECK(app.Tick(0.05).IsOk(), "reload200x Tick");
+        CHECK(app.StepFixedTicks(2).IsOk(), "reload200x StepFixedTicks(2)");
+
+        // Exercise borrow gate during shutdown
+        const uint64_t tok = app.Token();
+        CHECK(app.TryEnter(tok), "reload200x TryEnter");
+        app.Shutdown();
+        CHECK(!app.Stopped(), "reload200x deferred while borrowed");
+        app.Leave();
+        app.Shutdown();
+        CHECK(app.Stopped() && app.Services() == 0 && app.Effects() == 0 && trace.livePayloads == 0,
+              "reload200x Shutdown zero residue");
+        CHECK(trace.shutdownOrderLen == 8 && !trace.serviceVisibilityError, "reload200x 8 shutdowns clean");
+        for (unsigned k = 0; k < 8; ++k) {
+            CHECK(trace.shutdownOrder[k] == trace.buildOrder[7u - k], "reload200x exact reverse teardown");
+        }
+        CHECK(alloc.ActiveCount() == appBaseAllocs && alloc.ActiveBytes() == appBaseBytes,
+              "reload200x post-Shutdown exact alloc baseline");
+        CHECK(alloc.InvalidDeallocs() == 0 && alloc.CrossDeallocs() == 0, "reload200x 0 invalid/cross deallocs");
+
+        h.MixU64(cycleIdx);
+        h.MixU64(app.CurrentTick());
+        h.MixU64(tok);
+        for (unsigned k = 0; k < 8; ++k) {
+            h.MixU64((static_cast<uint64_t>(trace.buildOrder[k]) << 8u) | trace.shutdownOrder[k]);
+        }
+        ++outCycles;
+        return true;
+    };
+
+    // Phase A: 100 fresh EngineApp cycles with deterministic Fisher-Yates shuffled registration order
+    for (unsigned c = 0; c < kFreshCycles; ++c) {
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        const uint64_t baseBytes = alloc.ActiveBytes();
+        unsigned order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        for (unsigned i = 7; i > 0; --i) {
+            const unsigned j = rng.NextU32() % (i + 1u);
+            std::swap(order[i], order[j]);
+        }
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            ServiceBank bank;
+            LifecycleTrace trace;
+            FaultControl faults;
+            faults.Reset();
+
+            Unique<EngineApp> app =
+                MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = ((c & 1u) == 0u), .workers = 0});
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "fresh200x setup");
+            for (unsigned i = 0; i < 8; ++i) {
+                const unsigned nid = order[i];
+                NodeSpec sp = specs[nid];
+                sp.payload1Bytes = 64u + ((c + nid) % 5u) * 32u;
+                sp.payload2Bytes = 48u + ((c + nid) % 4u) * 16u;
+                CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, sp, pulseEvent, alloc, bank, trace, &faults)).IsOk(),
+                      "fresh200x AddPlugin");
+            }
+            const uint64_t appBaseAllocs = alloc.ActiveCount();
+            const uint64_t appBaseBytes = alloc.ActiveBytes();
+            if (!runOneCycle(*app, trace, faults, c, appBaseAllocs, appBaseBytes)) {
+                return false;
+            }
+            CHECK(host.heap.ActiveCount() == 0 && host.heap.ActiveBytes() == 0, "fresh200x host heap 0 leaks");
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs && alloc.ActiveBytes() == baseBytes, "fresh200x cycle 0 leaks");
+    }
+
+    // Phase B: 10 batches x 10 same-app reloads = 100 same-app reload cycles
+    for (unsigned b = 0; b < kReuseBatches; ++b) {
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        const uint64_t baseBytes = alloc.ActiveBytes();
+        unsigned order[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        for (unsigned i = 7; i > 0; --i) {
+            const unsigned j = rng.NextU32() % (i + 1u);
+            std::swap(order[i], order[j]);
+        }
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            ServiceBank bank;
+            LifecycleTrace trace;
+            FaultControl faults;
+            faults.Reset();
+
+            Unique<EngineApp> app =
+                MakeUnique<EngineApp>(alloc.Context(), EngineConfig{.headless = ((b & 1u) == 0u), .workers = 0});
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "reuse200x setup");
+            for (unsigned i = 0; i < 8; ++i) {
+                CHECK(app->AddPlugin(OwnPlugin<DagPlugin>(alloc, specs[order[i]], pulseEvent, alloc, bank, trace,
+                                                          &faults))
+                          .IsOk(),
+                      "reuse200x AddPlugin");
+            }
+            const uint64_t appBaseAllocs = alloc.ActiveCount();
+            const uint64_t appBaseBytes = alloc.ActiveBytes();
+            for (unsigned r = 0; r < kReloadsPerBatch; ++r) {
+                const unsigned cycleIdx = kFreshCycles + b * kReloadsPerBatch + r;
+                if (!runOneCycle(*app, trace, faults, cycleIdx, appBaseAllocs, appBaseBytes)) {
+                    return false;
+                }
+            }
+            CHECK(host.heap.ActiveCount() == 0 && host.heap.ActiveBytes() == 0, "reuse200x host heap 0 leaks");
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs && alloc.ActiveBytes() == baseBytes, "reuse200x batch 0 leaks");
+    }
+
+    CHECK(outCycles == 200, "completed exact 200 reload cycles");
+    // Peak memory in second 100 cycles must stay bounded (no monotonic memory creep!)
+    CHECK(outPeakWindow1 > 0 && outPeakWindow2 > 0 && outPeakWindow2 <= outPeakWindow1,
+          "peak active bytes bounded across 200 reloads");
+    const MemoryDomainStats ds = accounting.Stats(domain);
+    CHECK(ds.allocationCount > 0 && ds.allocationCount >= ds.releaseCount, "domain stats active");
+
+    outHash = h.value;
+    return true;
+}
+
+// ============================================================================
+// Suite 6: FIXED_STEP_ACCOUNTING (docs/kernel.md §3.3-3.4 + C22-02 PostUpdate
+//          final confirmation boundary, integer conservation, first-error stop,
+//          pause/resume/StepFixedTicks isolation, 30/60/120 Hz invariance)
+// ============================================================================
+bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uint32_t& outCases) {
+    Hasher h;
+    outCases = 0;
+
+    auto checkConservation = [](const EngineApp& app, const FrameReport& r) noexcept -> bool {
+        if (!r.realtime || r.suppressed || r.droppedOverflowSeconds > 0.0) {
+            return true;
+        }
+        const uint64_t lhs = r.beginAccumulatorTicks + r.inputTicks;
+        const uint64_t rhs = static_cast<uint64_t>(r.committedSteps) * app.FixedStepTicks() + r.endAccumulatorTicks +
+                             r.clampDroppedTicks + r.substepDroppedTicks;
+        return lhs == rhs && (r.endTick - r.startTick) == r.committedSteps &&
+               r.endAccumulatorTicks == app.PendingBacklogTicks();
+    };
+
+    // 6A. Integer conservation equation (h=10ms, L=95ms, maxSteps=4, d=120ms -> 4 steps, 75ms drop, 5ms rem, +5ms -> 1 step)
+    //     plus 300ms 60Hz jitter exactness and 30/60/120 Hz identical step & event trajectory.
+    {
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{};
+            cfg.fixedDeltaSeconds = 0.010;
+            cfg.maxFrameDelta = 0.095;
+            cfg.maxSubSteps = 4;
+            cfg.headless = true;
+
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk() && app->Initialize().IsOk(), "6A setup");
+            CHECK(app->FixedStepTicks() == UINT64_C(1440000000000), "6A 10ms exact stepTicks");
+
+            const uint64_t allocsBeforeHot = alloc.TotalAllocs();
+            CHECK(app->Tick(0.120).IsOk(), "6A Tick(120ms)");
+            const FrameReport r1 = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 4 && r1.committedSteps == 4, "6A 120ms -> 4 steps");
+            CHECK(r1.clampDroppedTicks == UINT64_C(3600000000000), "6A clamp dropped exact 25ms");
+            CHECK(r1.substepDroppedTicks == UINT64_C(7200000000000), "6A substep dropped exact 50ms");
+            CHECK(app->PendingBacklogTicks() == UINT64_C(720000000000), "6A remainder exact 5ms");
+            CHECK(fabs(app->DroppedBacklogSeconds() - 0.075) == 0.0, "6A total dropped exact 75ms");
+            CHECK(fabs(app->PendingBacklogSeconds() - 0.005) == 0.0, "6A remainder seconds exact 5ms");
+            CHECK(checkConservation(*app, r1), "6A conservation 120ms");
+
+            CHECK(app->Tick(0.005).IsOk(), "6A Tick(5ms)");
+            const FrameReport r2 = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 5 && r2.committedSteps == 1, "6A +5ms -> exact 1 step");
+            CHECK(app->PendingBacklogTicks() == 0, "6A remainder 0 after +5ms");
+            CHECK(r2.clampDroppedTicks == 0 && r2.substepDroppedTicks == 0, "6A +5ms 0 new drop");
+            CHECK(fabs(app->DroppedBacklogSeconds() - 0.075) == 0.0, "6A dropped unchanged");
+            CHECK(checkConservation(*app, r2), "6A conservation +5ms");
+            CHECK(alloc.TotalAllocs() == allocsBeforeHot, "6A hot Tick performs 0 heap allocations");
+
+            h.MixU64(r1.clampDroppedTicks);
+            h.MixU64(r1.substepDroppedTicks);
+            h.MixU64(r1.endAccumulatorTicks);
+            app->Shutdown();
+            CHECK(app->Stopped(), "6A Shutdown");
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs, "6A 0 leaks");
+
+        // 300ms jittered 60Hz sequence (fix-kernel-t09 regression guard: must hit exact 18 ticks, not 17!)
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{};
+            cfg.fixedDeltaSeconds = 1.0 / 60.0;
+            cfg.maxFrameDelta = 0.25;
+            cfg.maxSubSteps = 4;
+            cfg.headless = true;
+
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk() && app->Initialize().IsOk(), "6A jitter setup");
+            const double jitterMs[18] = {15.0, 18.0, 17.0, 16.0, 19.0, 15.0, 17.0, 16.0, 17.0,
+                                         15.0, 18.0, 17.0, 16.0, 19.0, 15.0, 17.0, 16.0, 17.0}; // sum == 300.0 ms
+            for (unsigned i = 0; i < 18; ++i) {
+                CHECK(app->Tick(jitterMs[i] * 0.001).IsOk(), "6A jitter Tick");
+                CHECK(checkConservation(*app, app->LastFrameReport()), "6A jitter conservation");
+            }
+            CHECK(app->CurrentTick() == 18 && app->PendingBacklogTicks() == 0 && app->DroppedBacklogSeconds() == 0.0,
+                  "6A 300ms jitter at 60Hz produces exact 18 ticks and 0 remainder");
+            app->Shutdown();
+        }
+
+        // 30 / 60 / 120 Hz display-rate grouping with identical step-by-step state & event trajectory
+        {
+            struct SimState {
+                uint64_t stepHashes[128]{};
+                uint32_t eventCount = 0;
+                uint64_t accState = UINT64_C(0x123456789ABCDEF0);
+                uint64_t committedCount = 0;
+            };
+            class SimRatePlugin final : public IPlugin {
+            public:
+                explicit SimRatePlugin(SimState& st) noexcept : m_st(st) {}
+                StringView Name() const override { return "SimRate"; }
+                Result<void> Build(PluginContext& ctx) override {
+                    Result<void> r = ctx.RegisterFixedSystem(
+                        FixedPhase::Decision, "RateSim",
+                        {[](void* p, float) {
+                             auto* s = static_cast<SimState*>(p);
+                             const uint64_t next = s->committedCount + 1;
+                             s->accState = s->accState * UINT64_C(6364136223846793005) + next * 17u + 1u;
+                             if ((next % 5u) == 0u) {
+                                 ++s->eventCount;
+                             }
+                         },
+                         &m_st});
+                    if (!r) {
+                        return r;
+                    }
+                    return ctx.RegisterFixedStepCommit(
+                        {[](void* p, uint64_t tick) {
+                             auto* s = static_cast<SimState*>(p);
+                             if (tick > 0 && tick <= 128) {
+                                 s->stepHashes[tick - 1] = s->accState ^ (static_cast<uint64_t>(s->eventCount) << 32u);
+                             }
+                             s->committedCount = tick;
+                         },
+                         &m_st});
+                }
+
+            private:
+                SimState& m_st;
+            };
+
+            const unsigned rates[3] = {30u, 60u, 120u};
+            SimState results[3]{};
+            for (unsigned ri = 0; ri < 3; ++ri) {
+                pal::HeadlessHost host;
+                pal::PlatformHostServices hs = host.Services();
+                hs.memory = &alloc;
+                EngineConfig cfg{};
+                cfg.fixedDeltaSeconds = 1.0 / 60.0;
+                cfg.maxFrameDelta = 0.25;
+                cfg.maxSubSteps = 4;
+                cfg.headless = true;
+
+                Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+                CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "6A rate setup");
+                CHECK(app->AddPlugin(OwnPlugin<SimRatePlugin>(alloc, results[ri])).IsOk(), "6A rate plugin");
+                CHECK(app->Initialize().IsOk(), "6A rate init");
+                const unsigned frames = rates[ri] * 2u; // 2.0 seconds => 120 fixed ticks
+                const double frameDt = 1.0 / static_cast<double>(rates[ri]);
+                for (unsigned f = 0; f < frames; ++f) {
+                    CHECK(app->Tick(frameDt).IsOk(), "6A rate Tick");
+                    CHECK(checkConservation(*app, app->LastFrameReport()), "6A rate conservation");
+                }
+                CHECK(app->CurrentTick() == 120 && app->PendingBacklogTicks() == 0 &&
+                          app->DroppedBacklogSeconds() == 0.0,
+                      "6A rate exact 120 ticks");
+                app->Shutdown();
+            }
+            for (unsigned ri = 1; ri < 3; ++ri) {
+                CHECK(results[ri].committedCount == results[0].committedCount &&
+                          results[ri].eventCount == results[0].eventCount &&
+                          results[ri].accState == results[0].accState,
+                      "6A 30/60/120 Hz final state & event count identical");
+                for (unsigned step = 0; step < 120; ++step) {
+                    CHECK(results[ri].stepHashes[step] == results[0].stepHashes[step],
+                          "6A 30/60/120 Hz step-by-step trajectory identical");
+                }
+            }
+            h.MixU64(results[0].accState);
+        }
+        ++outCases;
+    }
+
+    // 6B & 6C. First-error stop (step 1/2/3 of 3 in First, FixedUpdate, PostUpdate, and LatePostUpdate plugin),
+    //          PostUpdate final confirmation boundary, rollback hook, Tick(0) backlog drain, clamp+fail interaction,
+    //          mid-step Shutdown rollback, and Render failure preserving committed prefix.
+    {
+        struct WorldHarness {
+            EngineApp* app = nullptr;
+            uint64_t committedWorldTick = 0;
+            uint64_t stagedWorldTick = 0;
+            uint32_t commitCalls = 0;
+            uint32_t rollbackCalls = 0;
+            uint64_t lastRollbackTick = 999;
+            Stage lastRollbackStage = Stage::Last;
+            ErrorCode lastRollbackCode = ErrorCode::Ok;
+            uint32_t updateCalls = 0;
+            uint32_t extractCalls = 0;
+            uint32_t renderCalls = 0;
+            uint32_t lastCalls = 0;
+            uint32_t seqLog[64]{};
+            unsigned seqLen = 0;
+            bool recordSeq = false;
+            bool abortInsideCommit = false;
+
+            // Fault injection controls
+            uint64_t failAtAttemptTick = 0; // 0 = disabled
+            Stage failStage = Stage::FixedUpdate;
+            bool failInLatePostPlugin = false;
+            bool failWithSecondAbort = false;
+            bool shutdownAtAttemptTick = false;
+            bool failInRender = false;
+            uint32_t committedHistory[16]{};
+            unsigned committedHistoryLen = 0;
+
+            void PushSeq(uint32_t tag) noexcept {
+                if (recordSeq && seqLen < 64) {
+                    seqLog[seqLen++] = tag;
+                }
+            }
+            void ClearFaults() noexcept {
+                failAtAttemptTick = 0;
+                failInLatePostPlugin = false;
+                failWithSecondAbort = false;
+                shutdownAtAttemptTick = false;
+                failInRender = false;
+            }
+        };
+
+        class OwnerWorldPlugin final : public IPlugin {
+        public:
+            explicit OwnerWorldPlugin(WorldHarness& w) noexcept : m_w(w) {}
+            StringView Name() const override { return "WorldOwner"; }
+            Result<void> Build(PluginContext& ctx) override {
+                // Verify RegisterFixedStepCommit rejects null onCommit
+                Result<void> badNull = ctx.RegisterFixedStepCommit({});
+                if (badNull || badNull.Code() != ErrorCode::InvalidArgument) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected null commit rejection"};
+                }
+                Result<void> r = ctx.RegisterStageSystem(
+                    Stage::First, "W_First",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(1);
+                         w->stagedWorldTick = w->app->CurrentTick();
+                         if (w->failAtAttemptTick == w->stagedWorldTick && w->failStage == Stage::First) {
+                             if (w->shutdownAtAttemptTick) {
+                                 w->app->Shutdown();
+                             } else {
+                                 w->app->AbortFrame(Error{ErrorCode::IOError, "Test", "first-err", 11});
+                                 if (w->failWithSecondAbort) {
+                                     w->app->AbortFrame(Error{ErrorCode::OutOfMemory, "Test", "second-ignored", 99});
+                                 }
+                             }
+                         }
+                     },
+                     &m_w},
+                    0);
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterFixedSystem(
+                    FixedPhase::Decision, "W_Fixed",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(2);
+                         if (w->failAtAttemptTick == w->stagedWorldTick && w->failStage == Stage::FixedUpdate) {
+                             if (w->shutdownAtAttemptTick) {
+                                 w->app->Shutdown();
+                             } else {
+                                 w->app->AbortFrame(Error{ErrorCode::InvalidArgument, "Test", "fixed-err", 22});
+                                 if (w->failWithSecondAbort) {
+                                     w->app->AbortFrame(Error{ErrorCode::OutOfMemory, "Test", "second-ignored", 99});
+                                 }
+                             }
+                         }
+                     },
+                     &m_w},
+                    0);
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterStageSystem(
+                    Stage::PostUpdate, "W_Post",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(3);
+                         if (w->failAtAttemptTick == w->stagedWorldTick && w->failStage == Stage::PostUpdate &&
+                             !w->failInLatePostPlugin) {
+                             if (w->shutdownAtAttemptTick) {
+                                 w->app->Shutdown();
+                             } else {
+                                 w->app->AbortFrame(Error{ErrorCode::InternalError, "Test", "post-err", 33});
+                             }
+                         }
+                     },
+                     &m_w},
+                    0);
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterFixedStepCommit(
+                    {[](void* p, uint64_t committedTick) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(5);
+                         w->committedWorldTick = committedTick;
+                         ++w->commitCalls;
+                         if (w->committedHistoryLen < 16) {
+                             w->committedHistory[w->committedHistoryLen++] = static_cast<uint32_t>(committedTick);
+                         }
+                         if (w->abortInsideCommit) {
+                             // Must be ignored by contract (infallible post-commit boundary)
+                             w->app->AbortFrame(Error{ErrorCode::InternalError, "Test", "ignored-in-commit", 77});
+                         }
+                     },
+                     &m_w},
+                    {[](void* p, uint64_t committedTick, Stage failedStage, Error firstErr) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(99);
+                         w->stagedWorldTick = committedTick;
+                         ++w->rollbackCalls;
+                         w->lastRollbackTick = committedTick;
+                         w->lastRollbackStage = failedStage;
+                         w->lastRollbackCode = firstErr.code;
+                     },
+                     &m_w});
+                if (!r) {
+                    return r;
+                }
+                // Duplicate RegisterFixedStepCommit must fail AlreadyExists and preserve original
+                Result<void> dupCommit = ctx.RegisterFixedStepCommit({[](void*, uint64_t) {}, nullptr});
+                if (dupCommit || dupCommit.Code() != ErrorCode::AlreadyExists) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected dup commit rejection"};
+                }
+                r = ctx.RegisterStageSystem(
+                    Stage::Update, "W_Update",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(6);
+                         ++w->updateCalls;
+                     },
+                     &m_w},
+                    0);
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterStageSystem(
+                    Stage::Extract, "W_Extract",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(7);
+                         ++w->extractCalls;
+                     },
+                     &m_w},
+                    0);
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterStageSystem(
+                    Stage::Render, "W_Render",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(8);
+                         ++w->renderCalls;
+                         if (w->failInRender) {
+                             w->app->AbortFrame(Error{ErrorCode::DeviceLost, "Test", "render-lost", 88});
+                         }
+                     },
+                     &m_w},
+                    0);
+                if (!r) {
+                    return r;
+                }
+                return ctx.RegisterStageSystem(
+                    Stage::Last, "W_Last",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(9);
+                         ++w->lastCalls;
+                     },
+                     &m_w},
+                    0);
+            }
+
+        private:
+            WorldHarness& m_w;
+        };
+
+        class LatePostPlugin final : public IPlugin {
+        public:
+            explicit LatePostPlugin(WorldHarness& w) noexcept : m_w(w) {}
+            StringView Name() const override { return "LatePost"; }
+            Span<const StringView> Dependencies() const override {
+                static const StringView deps[1] = {"WorldOwner"};
+                return {deps, 1};
+            }
+            Result<void> Build(PluginContext& ctx) override {
+                // Another plugin attempting to hijack the commit boundary must fail AlreadyExists
+                Result<void> dupCommit = ctx.RegisterFixedStepCommit({[](void*, uint64_t) {}, nullptr});
+                if (dupCommit || dupCommit.Code() != ErrorCode::AlreadyExists) {
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected cross-plugin dup commit rejection"};
+                }
+                return ctx.RegisterStageSystem(
+                    Stage::PostUpdate, "Late_Post",
+                    {[](void* p, float) {
+                         auto* w = static_cast<WorldHarness*>(p);
+                         w->PushSeq(4);
+                         if (w->failAtAttemptTick == w->stagedWorldTick && w->failStage == Stage::PostUpdate &&
+                             w->failInLatePostPlugin) {
+                             if (w->shutdownAtAttemptTick) {
+                                 w->app->Shutdown();
+                             } else {
+                                 w->app->AbortFrame(Error{ErrorCode::NotFound, "Test", "late-post-err", 44});
+                             }
+                         }
+                     },
+                     &m_w},
+                    100);
+            }
+
+        private:
+            WorldHarness& m_w;
+        };
+
+        // 6B.1: Verify exact callback order including ALL PostUpdate callbacks BEFORE onCommit, plus AbortFrame ignored in onCommit
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{.fixedDeltaSeconds = 0.010, .maxFrameDelta = 0.250, .maxSubSteps = 4, .headless = false};
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            WorldHarness w{};
+            w.app = app.Get();
+            w.recordSeq = true;
+            w.abortInsideCommit = true;
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "6B.1 setup");
+            CHECK(app->AddPlugin(OwnPlugin<OwnerWorldPlugin>(alloc, w)).IsOk(), "6B.1 owner");
+            CHECK(app->AddPlugin(OwnPlugin<LatePostPlugin>(alloc, w)).IsOk(), "6B.1 late");
+            CHECK(app->Initialize().IsOk(), "6B.1 init");
+            CHECK(app->Tick(0.010).IsOk(), "6B.1 Tick(10ms) ignores AbortFrame inside onCommit");
+            // Expected: First(1) -> Fixed(2) -> W_Post(3) -> Late_Post(4) -> onCommit(5) -> Update(6) -> Extract(7) -> Render(8) -> Last(9)
+            const uint32_t expected[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+            CHECK(w.seqLen == 9, "6B.1 exact 9-event sequence");
+            for (unsigned i = 0; i < 9; ++i) {
+                CHECK(w.seqLog[i] == expected[i], "6B.1 onCommit runs strictly after ALL PostUpdate callbacks");
+            }
+            CHECK(app->CurrentTick() == 1 && w.committedWorldTick == 1 && w.commitCalls == 1 && w.rollbackCalls == 0,
+                  "6B.1 step 1 committed cleanly");
+            // Shutdown + same-instance restart verifies RegisterFixedStepCommit is cleaned up by EffectScope!
+            app->Shutdown();
+            CHECK(app->Stopped() && app->Effects() == 0, "6B.1 Shutdown clean");
+            CHECK(app->Initialize().IsOk(), "6B.1 same-instance re-Initialize re-registers commit hook");
+            app->Shutdown();
+            ++outCases;
+        }
+
+        // 6B.2: 3 steps (30ms / 10ms) failing at step 1, 2, or 3 across First, FixedUpdate, Owner PostUpdate, and LatePostUpdate!
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            const Stage targetStage = mode == 0   ? Stage::First
+                                      : mode == 1 ? Stage::FixedUpdate
+                                                  : Stage::PostUpdate;
+            const bool latePost = (mode == 3);
+            const ErrorCode expectCode = mode == 0   ? ErrorCode::IOError
+                                         : mode == 1 ? ErrorCode::InvalidArgument
+                                         : mode == 2 ? ErrorCode::InternalError
+                                                     : ErrorCode::NotFound;
+            for (uint64_t failStep = 1; failStep <= 3; ++failStep) {
+                pal::HeadlessHost host;
+                pal::PlatformHostServices hs = host.Services();
+                hs.memory = &alloc;
+                EngineConfig cfg{.fixedDeltaSeconds = 0.010, .maxFrameDelta = 0.250, .maxSubSteps = 4, .headless = false};
+                Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+                WorldHarness w{};
+                w.app = app.Get();
+                w.failAtAttemptTick = failStep;
+                w.failStage = targetStage;
+                w.failInLatePostPlugin = latePost;
+                w.failWithSecondAbort = true;
+                CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "6B.2 setup");
+                CHECK(app->AddPlugin(OwnPlugin<OwnerWorldPlugin>(alloc, w)).IsOk(), "6B.2 owner");
+                CHECK(app->AddPlugin(OwnPlugin<LatePostPlugin>(alloc, w)).IsOk(), "6B.2 late");
+                CHECK(app->Initialize().IsOk(), "6B.2 init");
+
+                const uint64_t expectedCommitted = failStep - 1;
+                const uint64_t expectedRemTicks = (4 - failStep) * app->FixedStepTicks(); // 30ms, 20ms, 10ms
+
+                Result<void> res = app->Tick(0.030);
+                CHECK(!res && res.Code() == expectCode, "6B.2 first error preserved (second AbortFrame ignored)");
+                const FrameReport rf = app->LastFrameReport();
+                CHECK(app->CurrentTick() == expectedCommitted && w.committedWorldTick == expectedCommitted,
+                      "6B.2 committed prefix matches failStep-1");
+                CHECK(rf.committedSteps == expectedCommitted && rf.hasError && rf.failedStage == targetStage &&
+                          rf.failedAttemptTick == failStep && rf.firstError.code == expectCode,
+                      "6B.2 FrameReport captures exact first error & stage");
+                CHECK(w.commitCalls == expectedCommitted && w.rollbackCalls == 1 &&
+                          w.lastRollbackTick == expectedCommitted && w.lastRollbackStage == targetStage &&
+                          w.lastRollbackCode == expectCode && w.stagedWorldTick == expectedCommitted,
+                      "6B.2 onCommit & onRollback exact counts and rollback state");
+                CHECK(app->PendingBacklogTicks() == expectedRemTicks, "6B.2 remainder exact 30/20/10ms");
+                CHECK(app->DroppedBacklogSeconds() == 0.0 && rf.clampDroppedTicks == 0 && rf.substepDroppedTicks == 0,
+                      "6B.2 zero new dropped backlog on failure");
+                CHECK(w.updateCalls == 0 && w.extractCalls == 0 && w.renderCalls == 0 && w.lastCalls == 0,
+                      "6B.2 display stages skipped on fixed-step error");
+                CHECK(checkConservation(*app, rf), "6B.2 conservation holds on failure");
+
+                // Clear fault and drain backlog via Tick(0.0) without re-sending original frame delta!
+                w.ClearFaults();
+                CHECK(app->Tick(0.0).IsOk(), "6B.2 Tick(0) recovery drains remaining backlog");
+                const FrameReport rr = app->LastFrameReport();
+                CHECK(app->CurrentTick() == 3 && w.committedWorldTick == 3 && w.commitCalls == 3,
+                      "6B.2 recovery reaches exact 3 ticks");
+                CHECK(rr.committedSteps == (4 - failStep) && app->PendingBacklogTicks() == 0 &&
+                          app->DroppedBacklogSeconds() == 0.0,
+                      "6B.2 recovery drained exact remaining steps with 0 drop");
+                CHECK(w.committedHistoryLen == 3 && w.committedHistory[0] == 1 && w.committedHistory[1] == 2 &&
+                          w.committedHistory[2] == 3,
+                      "6B.2 committed history matches fault-free [1,2,3]");
+                CHECK(w.updateCalls == 1 && w.renderCalls == 1 && w.lastCalls == 1, "6B.2 display ran on recovery");
+                CHECK(checkConservation(*app, rr), "6B.2 conservation holds on recovery");
+
+                h.MixU64((mode << 8u) | static_cast<unsigned>(failStep));
+                app->Shutdown();
+            }
+        }
+        ++outCases;
+
+        // 6B.3: Clamp + mid-step fail (h=10ms, L=95ms, maxSteps=4, d=120ms, fail on step 2 -> 25ms clamp drop,
+        //       0 substep drop, 85ms remainder; Tick(0) executes 4 steps, drops 40ms, leaves 5ms)
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{.fixedDeltaSeconds = 0.010, .maxFrameDelta = 0.095, .maxSubSteps = 4, .headless = true};
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            WorldHarness w{};
+            w.app = app.Get();
+            w.failAtAttemptTick = 2;
+            w.failStage = Stage::PostUpdate;
+            w.failInLatePostPlugin = true;
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "6B.3 setup");
+            CHECK(app->AddPlugin(OwnPlugin<OwnerWorldPlugin>(alloc, w)).IsOk(), "6B.3 owner");
+            CHECK(app->AddPlugin(OwnPlugin<LatePostPlugin>(alloc, w)).IsOk(), "6B.3 late");
+            CHECK(app->Initialize().IsOk(), "6B.3 init");
+
+            Result<void> r = app->Tick(0.120);
+            CHECK(!r && r.Code() == ErrorCode::NotFound, "6B.3 step 2 late post fails");
+            const FrameReport rf = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 1 && rf.committedSteps == 1, "6B.3 1 step committed");
+            CHECK(rf.clampDroppedTicks == UINT64_C(3600000000000) && rf.substepDroppedTicks == 0,
+                  "6B.3 keeps 25ms clamp drop, skips substep drop on error");
+            CHECK(app->PendingBacklogTicks() == UINT64_C(12240000000000), "6B.3 85ms remainder preserved");
+            CHECK(checkConservation(*app, rf), "6B.3 conservation on clamp+fail");
+
+            w.ClearFaults();
+            CHECK(app->Tick(0.0).IsOk(), "6B.3 Tick(0) drains backlog");
+            const FrameReport rr = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 5 && rr.committedSteps == 4, "6B.3 Tick(0) commits 4 steps");
+            CHECK(rr.substepDroppedTicks == UINT64_C(5760000000000) &&
+                      app->PendingBacklogTicks() == UINT64_C(720000000000),
+                  "6B.3 Tick(0) drops 40ms substep excess and leaves 5ms");
+            CHECK(fabs(app->DroppedBacklogSeconds() - 0.065) == 0.0, "6B.3 total dropped 25ms + 40ms = 65ms");
+            CHECK(checkConservation(*app, rr), "6B.3 conservation on Tick(0) recovery");
+            app->Shutdown();
+            ++outCases;
+        }
+
+        // 6C.1: Render failure AFTER 3 fixed steps succeed -> 3 steps stay committed, no rollback, Last skipped,
+        //       recovery Tick(0) redraws without re-running simulation!
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{.fixedDeltaSeconds = 0.010, .maxFrameDelta = 0.250, .maxSubSteps = 4, .headless = false};
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            WorldHarness w{};
+            w.app = app.Get();
+            w.failInRender = true;
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "6C.1 setup");
+            CHECK(app->AddPlugin(OwnPlugin<OwnerWorldPlugin>(alloc, w)).IsOk(), "6C.1 owner");
+            CHECK(app->Initialize().IsOk(), "6C.1 init");
+
+            Result<void> res = app->Tick(0.030);
+            CHECK(!res && res.Code() == ErrorCode::DeviceLost, "6C.1 Render error returned");
+            const FrameReport rf = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 3 && w.committedWorldTick == 3 && w.commitCalls == 3 && w.rollbackCalls == 0,
+                  "6C.1 all 3 fixed steps remain committed on Render failure");
+            CHECK(rf.committedSteps == 3 && rf.hasError && rf.failedStage == Stage::Render &&
+                      rf.failedAttemptTick == 3 && rf.firstError.code == ErrorCode::DeviceLost,
+                  "6C.1 FrameReport blames Stage::Render while preserving committedSteps=3");
+            CHECK(w.updateCalls == 1 && w.extractCalls == 1 && w.renderCalls == 1 && w.lastCalls == 0,
+                  "6C.1 Last skipped on Render failure");
+
+            w.failInRender = false;
+            CHECK(app->Tick(0.0).IsOk(), "6C.1 recovery redraw Tick(0) succeeds");
+            CHECK(app->CurrentTick() == 3 && w.commitCalls == 3 && w.renderCalls == 2 && w.lastCalls == 1,
+                  "6C.1 recovery redraws committed snapshot without re-simulating");
+            app->Shutdown();
+            ++outCases;
+        }
+
+        // 6C.2: Mid-step Shutdown() during step 2 PostUpdate rolls back step 2 and preserves step 1 commit & accumulator
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{.fixedDeltaSeconds = 0.010, .maxFrameDelta = 0.250, .maxSubSteps = 4, .headless = true};
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            WorldHarness w{};
+            w.app = app.Get();
+            w.failAtAttemptTick = 2;
+            w.failStage = Stage::PostUpdate;
+            w.shutdownAtAttemptTick = true;
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "6C.2 setup");
+            CHECK(app->AddPlugin(OwnPlugin<OwnerWorldPlugin>(alloc, w)).IsOk(), "6C.2 owner");
+            CHECK(app->Initialize().IsOk(), "6C.2 init");
+
+            Result<void> res = app->Tick(0.030);
+            CHECK(!res && res.Code() == ErrorCode::Canceled, "6C.2 mid-step Shutdown returns Canceled");
+            const FrameReport rf = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 1 && w.committedWorldTick == 1 && w.commitCalls == 1 && w.rollbackCalls == 1 &&
+                      w.lastRollbackTick == 1 && w.lastRollbackStage == Stage::PostUpdate &&
+                      w.lastRollbackCode == ErrorCode::Canceled,
+                  "6C.2 step 1 committed, step 2 rolled back on mid-step Shutdown");
+            CHECK(app->PendingBacklogTicks() == UINT64_C(2880000000000) && rf.committedSteps == 1,
+                  "6C.2 step 2 time not deducted on mid-step Shutdown");
+            app->Shutdown();
+            CHECK(app->Stopped(), "6C.2 post-frame Shutdown completes cleanly");
+            ++outCases;
+        }
+    }
+
+    // 6D. Pause clears remainder without drop, background resume (revision change without paused Tick) suppresses
+    //     first realtime frame with 0 ticks & 0 drop, StepFixedTicks(n) ignores maxSubSteps and does not borrow backlog.
+    {
+        pal::HeadlessHost host;
+        pal::PlatformHostServices hs = host.Services();
+        hs.memory = &alloc;
+        EngineConfig cfg{.fixedDeltaSeconds = 0.010, .maxFrameDelta = 0.095, .maxSubSteps = 4, .headless = true};
+        Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+        CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk() && app->Initialize().IsOk(), "6D setup");
+
+        // Accumulate 5ms remainder, then pause -> clears remainder, 0 drop, StepFixedTicks paused -> 0 steps
+        CHECK(app->Tick(0.005).IsOk() && app->CurrentTick() == 0 &&
+                  app->PendingBacklogTicks() == UINT64_C(720000000000),
+              "6D accumulate 5ms");
+        host.NotifyPause(true);
+        CHECK(app->Tick(0.500).IsOk() && app->CurrentTick() == 0 && app->PendingBacklogTicks() == 0 &&
+                  app->DroppedBacklogSeconds() == 0.0 && app->LastFrameReport().suppressed,
+              "6D pause clears remainder without catchup or drop");
+        CHECK(app->StepFixedTicks(3).IsOk() && app->CurrentTick() == 0 && app->LastFrameReport().suppressed,
+              "6D StepFixedTicks suppressed while paused");
+        host.NotifyPause(false);
+        CHECK(app->Tick(3600.0).IsOk() && app->CurrentTick() == 0 && app->PendingBacklogTicks() == 0 &&
+                  app->DroppedBacklogSeconds() == 0.0 && app->LastFrameReport().suppressed,
+              "6D first realtime Tick after unpause resets baseline (0 steps, 0 drop)");
+        CHECK(app->Tick(0.015).IsOk() && app->CurrentTick() == 1 &&
+                  app->PendingBacklogTicks() == UINT64_C(720000000000),
+              "6D next realtime Tick resumes cleanly with 5ms remainder");
+
+        // Background pause+resume between two realtime frames (no paused Tick in between -> revision changed!)
+        host.NotifyPause(true);
+        host.NotifyPause(false);
+        CHECK(app->Tick(5.0).IsOk() && app->CurrentTick() == 1 && app->PendingBacklogTicks() == 0 &&
+                  app->DroppedBacklogSeconds() == 0.0 && app->LastFrameReport().suppressed,
+              "6D background revision jump suppresses catchup & drop on first realtime frame");
+        CHECK(app->Tick(0.015).IsOk() && app->CurrentTick() == 2 &&
+                  app->PendingBacklogTicks() == UINT64_C(720000000000),
+              "6D post-background next frame advances 1 step and keeps 5ms");
+
+        // StepFixedTicks(7) ignores maxSubSteps=4 AND does NOT borrow the 5ms realtime accumulator!
+        CHECK(app->StepFixedTicks(7).IsOk() && app->CurrentTick() == 9 &&
+                  app->LastFrameReport().committedSteps == 7 &&
+                  app->PendingBacklogTicks() == UINT64_C(720000000000) && app->DroppedBacklogSeconds() == 0.0,
+              "6D StepFixedTicks(7) ignores maxSubSteps and leaves realtime backlog untouched");
+        CHECK(app->Tick(0.005).IsOk() && app->CurrentTick() == 10 && app->PendingBacklogTicks() == 0,
+              "6D realtime backlog still intact after StepFixedTicks");
+
+        // StepFixedTicks(3) failing on step 2 -> commits 1 step, retry remaining StepFixedTicks(2) reaches 3 cleanly
+        {
+            struct ExactFailState {
+                EngineApp* app = nullptr;
+                uint64_t failTick = 2;
+                uint32_t commits = 0;
+                uint32_t rollbacks = 0;
+            };
+            class ExactFailPlugin final : public IPlugin {
+            public:
+                explicit ExactFailPlugin(ExactFailState& s) noexcept : m_s(s) {}
+                StringView Name() const override { return "ExactFail"; }
+                Result<void> Build(PluginContext& ctx) override {
+                    Result<void> r = ctx.RegisterFixedSystem(
+                        FixedPhase::Decision, "EF_Dec",
+                        {[](void* p, float) {
+                             auto* s = static_cast<ExactFailState*>(p);
+                             if (s->failTick != 0 && s->app->CurrentTick() == s->failTick) {
+                                 s->app->AbortFrame(Error{ErrorCode::IOError, "Test", "exact-step-fail", 2});
+                             }
+                         },
+                         &m_s});
+                    if (!r) {
+                        return r;
+                    }
+                    return ctx.RegisterFixedStepCommit(
+                        {[](void* p, uint64_t) { ++static_cast<ExactFailState*>(p)->commits; }, &m_s},
+                        {[](void* p, uint64_t, Stage, Error) { ++static_cast<ExactFailState*>(p)->rollbacks; }, &m_s});
+                }
+
+            private:
+                ExactFailState& m_s;
+            };
+            pal::HeadlessHost ehost;
+            pal::PlatformHostServices ehs = ehost.Services();
+            ehs.memory = &alloc;
+            Unique<EngineApp> eapp = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            ExactFailState es{eapp.Get(), 2, 0, 0};
+            CHECK(static_cast<bool>(eapp) && eapp->Inject(ehs).IsOk(), "6D exact-fail setup");
+            CHECK(eapp->AddPlugin(OwnPlugin<ExactFailPlugin>(alloc, es)).IsOk(), "6D exact-fail plugin");
+            CHECK(eapp->Initialize().IsOk(), "6D exact-fail init");
+            Result<void> rFail = eapp->StepFixedTicks(3);
+            CHECK(!rFail && rFail.Code() == ErrorCode::IOError && eapp->CurrentTick() == 1 && es.commits == 1 &&
+                      es.rollbacks == 1 && eapp->LastFrameReport().committedSteps == 1,
+                  "6D StepFixedTicks(3) step-2 fail commits 1 and rolls back step 2");
+            es.failTick = 0;
+            CHECK(eapp->StepFixedTicks(2).IsOk() && eapp->CurrentTick() == 3 && es.commits == 3,
+                  "6D retry remaining StepFixedTicks(2) reaches exact 3 ticks");
+            eapp->Shutdown();
+        }
+
+        // RegisterFixedStepCommit & RegisterStageSystem capacity guard when EffectScope is full (16/16):
+        // returns OutOfCapacity with ZERO heap allocation and preserves existing bindings!
+        {
+            class FullScopeCommitPlugin final : public IPlugin {
+            public:
+                explicit FullScopeCommitPlugin(TrackedAllocator& a, bool* verified) noexcept
+                    : m_alloc(a), m_verified(verified) {}
+                StringView Name() const override { return "FullScopeCommit"; }
+                Result<void> Build(PluginContext& ctx) override {
+                    for (unsigned i = 0; i < 16; ++i) {
+                        Result<void> t = ctx.Scope().Track({[](void*) {}, nullptr});
+                        if (!t) {
+                            return t;
+                        }
+                    }
+                    const uint64_t allocsBefore = m_alloc.TotalAllocs();
+                    Result<void> rStage =
+                        ctx.RegisterStageSystem(Stage::First, "OverflowStage", {[](void*, float) {}, nullptr});
+                    Result<void> rCommit = ctx.RegisterFixedStepCommit({[](void*, uint64_t) {}, nullptr});
+                    const uint64_t allocsAfter = m_alloc.TotalAllocs();
+                    if (!rStage && rStage.Code() == ErrorCode::OutOfCapacity && !rCommit &&
+                        rCommit.Code() == ErrorCode::OutOfCapacity && allocsBefore == allocsAfter) {
+                        *m_verified = true;
+                        return {};
+                    }
+                    return Error{ErrorCode::InternalError, "HardenKernel", "expected zero-alloc full-scope rejection"};
+                }
+
+            private:
+                TrackedAllocator& m_alloc;
+                bool* m_verified = nullptr;
+            };
+            pal::HeadlessHost fhost;
+            pal::PlatformHostServices fhs = fhost.Services();
+            fhs.memory = &alloc;
+            Unique<EngineApp> fapp = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            bool verified = false;
+            CHECK(static_cast<bool>(fapp) && fapp->Inject(fhs).IsOk(), "6D full-scope setup");
+            CHECK(fapp->AddPlugin(OwnPlugin<FullScopeCommitPlugin>(alloc, alloc, &verified)).IsOk(),
+                  "6D full-scope plugin");
+            CHECK(fapp->Initialize().IsOk() && verified && fapp->Effects() == 16,
+                  "6D full-scope RegisterStageSystem & RegisterFixedStepCommit reject with OutOfCapacity and 0 allocs");
+            fapp->Shutdown();
+            CHECK(fapp->Stopped() && fapp->Effects() == 0, "6D full-scope Shutdown clean");
+        }
+
+        app->Shutdown();
+        CHECK(app->Stopped(), "6D Shutdown");
+        h.MixU64(app->CurrentTick());
+        ++outCases;
+    }
+
+    outHash = h.value;
+    return true;
+}
+
+} // namespace
+} // namespace nova::harden_kernel
+
+int main() {
+    using namespace nova;
+    using namespace nova::harden_kernel;
+
+    MemoryAccounting accounting;
+    const MemoryDomainId rootDomain = accounting.CreateDomain("HardenKernelRoot");
+    const MemoryDomainId kernelDomain = accounting.CreateDomain("KernelLifecycle", rootDomain);
+    if (rootDomain == kInvalidMemoryDomain || kernelDomain == kInvalidMemoryDomain) {
+        fprintf(stderr, "FAIL: CreateDomain failed\n");
+        return 1;
+    }
+
+    TrackedAllocator alloc(accounting, kernelDomain);
+
+    uint64_t dagHash = 0;
+    uint32_t dagCases = 0;
+    uint64_t malformedHash = 0;
+    uint32_t malformedCases = 0;
+    uint64_t rollbackHash = 0;
+    uint32_t rollbackCases = 0;
+    uint64_t guardsHash = 0;
+    uint32_t guardsCases = 0;
+    uint64_t reloadHash = 0;
+    uint32_t reloadCycles = 0;
+    uint64_t peakWin1 = 0;
+    uint64_t peakWin2 = 0;
+    uint64_t fixedStepHash = 0;
+    uint32_t fixedStepCases = 0;
+
+    {
+        StringInternTable internTable(alloc.Context());
+        StringName pulseEvent;
+        if (!internTable.TryIntern("KernelHardenPulse", pulseEvent)) {
+            fprintf(stderr, "FAIL: TryIntern failed\n");
+            return 1;
+        }
+
+        if (!RunSuiteDagTopology(alloc, pulseEvent, dagHash, dagCases)) {
+            return 1;
+        }
+        if (!RunSuiteDagMalformed(alloc, malformedHash, malformedCases)) {
+            return 1;
+        }
+        if (!RunSuiteMidInitRollback(alloc, pulseEvent, rollbackHash, rollbackCases)) {
+            return 1;
+        }
+        if (!RunSuiteContractGuards(alloc, pulseEvent, guardsHash, guardsCases)) {
+            return 1;
+        }
+        if (!RunSuiteReload200x(alloc, accounting, kernelDomain, pulseEvent, reloadHash, reloadCycles, peakWin1,
+                                peakWin2)) {
+            return 1;
+        }
+        if (!RunSuiteFixedStepAccounting(alloc, fixedStepHash, fixedStepCases)) {
+            return 1;
+        }
+    }
+
+    const MemoryGlobalStats global = accounting.Global();
+    const MemoryDomainStats dom = accounting.Stats(kernelDomain);
+
+    const bool zeroLeaks = (alloc.ActiveCount() == 0) && (alloc.ActiveBytes() == 0) &&
+                           (alloc.TotalAllocs() == alloc.TotalFrees()) && (alloc.TotalAllocs() > 0) &&
+                           (alloc.InvalidDeallocs() == 0) && (alloc.CrossDeallocs() == 0) &&
+                           (global.activeBytes == 0) && (global.reservedBytes == 0) && (global.pendingFreeBytes == 0) &&
+                           (dom.allocationCount == dom.releaseCount) && (dom.allocationCount == alloc.TotalAllocs()) &&
+                           (global.failureCount == alloc.InjectedFailures()) && (alloc.InjectedFailures() > 0);
+    ++g_runner.checks;
+    if (!zeroLeaks) {
+        ++g_runner.failures;
+        fprintf(stderr,
+                "FAIL: leak or accounting mismatch active=%llu/%llu allocs=%llu/%llu invalid=%llu cross=%llu "
+                "global_active=%llu global_res=%llu\n",
+                static_cast<unsigned long long>(alloc.ActiveCount()),
+                static_cast<unsigned long long>(alloc.ActiveBytes()),
+                static_cast<unsigned long long>(alloc.TotalAllocs()),
+                static_cast<unsigned long long>(alloc.TotalFrees()),
+                static_cast<unsigned long long>(alloc.InvalidDeallocs()),
+                static_cast<unsigned long long>(alloc.CrossDeallocs()),
+                static_cast<unsigned long long>(global.activeBytes),
+                static_cast<unsigned long long>(global.reservedBytes));
+        return 1;
+    }
+
+    Hasher overall;
+    overall.MixU64(dagHash);
+    overall.MixU64(malformedHash);
+    overall.MixU64(rollbackHash);
+    overall.MixU64(guardsHash);
+    overall.MixU64(reloadHash);
+    overall.MixU64(fixedStepHash);
+    overall.MixU64(g_runner.checks);
+
+    printf("SUITE_DAG_TOPOLOGY cases=%u hash=%016llx\n", dagCases, static_cast<unsigned long long>(dagHash));
+    printf("SUITE_DAG_MALFORMED cases=%u hash=%016llx\n", malformedCases, static_cast<unsigned long long>(malformedHash));
+    printf("SUITE_MID_INIT_ROLLBACK cases=%u hash=%016llx\n", rollbackCases,
+           static_cast<unsigned long long>(rollbackHash));
+    printf("SUITE_CONTRACT_GUARDS cases=%u hash=%016llx\n", guardsCases, static_cast<unsigned long long>(guardsHash));
+    printf("SUITE_RELOAD_200X cycles=%u peak_w1=%llu peak_w2=%llu hash=%016llx\n", reloadCycles,
+           static_cast<unsigned long long>(peakWin1), static_cast<unsigned long long>(peakWin2),
+           static_cast<unsigned long long>(reloadHash));
+    printf("SUITE_FIXED_STEP_ACCOUNTING cases=%u hash=%016llx\n", fixedStepCases,
+           static_cast<unsigned long long>(fixedStepHash));
+    printf("ALLOC_DETAIL total_allocs=%llu total_frees=%llu active_count=%llu active_bytes=%llu "
+           "invalid_deallocs=%llu cross_deallocs=%llu injected_ooms=%llu global_peak_bytes=%llu\n",
+           static_cast<unsigned long long>(alloc.TotalAllocs()), static_cast<unsigned long long>(alloc.TotalFrees()),
+           static_cast<unsigned long long>(alloc.ActiveCount()), static_cast<unsigned long long>(alloc.ActiveBytes()),
+           static_cast<unsigned long long>(alloc.InvalidDeallocs()),
+           static_cast<unsigned long long>(alloc.CrossDeallocs()),
+           static_cast<unsigned long long>(alloc.InjectedFailures()),
+           static_cast<unsigned long long>(global.peakActiveBytes));
+    printf("NOVA_HARDEN_KERNEL_PASS checks=%llu failures=%llu leaks=0 reload_cycles=%u overall_hash=%016llx\n",
+           static_cast<unsigned long long>(g_runner.checks), static_cast<unsigned long long>(g_runner.failures),
+           reloadCycles, static_cast<unsigned long long>(overall.value));
+    return 0;
+}

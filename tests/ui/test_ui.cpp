@@ -1,0 +1,1341 @@
+#include <time.h>
+#include <math.h>
+#include "../../engine/localization/localization_server.hpp"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "backends/null/null_device.hpp"
+#include "memory/allocator.hpp"
+#include "renderer2d.hpp"
+#include "ui.hpp"
+
+namespace {
+
+using namespace nova;
+using namespace nova::ui;
+
+int g_failures = 0;
+int g_passedUnits = 0;
+
+void CheckCond(bool cond, const char* unit, const char* expr, int line) noexcept {
+    if (!cond) {
+        printf("FAIL [%s] line %d: %s\n", unit, line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(unit, expr) CheckCond((expr), (unit), #expr, __LINE__)
+
+struct TestRhiFixture {
+    HeapAllocator heap{};
+    AllocatorContext allocator = MakeAllocatorContext(heap);
+    Unique<rhi::NullDevice> device;
+    render::Graphics2D g2d;
+
+    bool Init() noexcept {
+        rhi::DeviceDesc desc{};
+        desc.backend = rhi::BackendType::Null;
+        Result<Unique<rhi::NullDevice>> devRes = rhi::NullDevice::Create(allocator, desc);
+        if (devRes.IsErr()) {
+            return false;
+        }
+        device = std::move(devRes.Value());
+        if (g2d.Initialize(allocator, 256u, 1024u, 2048u).IsErr()) {
+            return false;
+        }
+        return true;
+    }
+};
+
+static const char* kSimpleRcss =
+    "body { font-family: NovaCJK; font-size: 20px; width: 100%; height: 100%; }\n"
+    ".panel { display: block; width: 400px; height: 260px; padding: 12px; background-color: #202838; }\n"
+    "button { display: block; width: 180px; height: 48px; margin-top: 8px; background-color: #3a6ea5; color: #ffffff; }\n"
+    ".hidden-display { display: none; width: 120px; height: 40px; }\n"
+    ".hidden-vis { display: block; visibility: hidden; width: 120px; height: 40px; }\n";
+
+static const char* kSimpleRml =
+    "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+    "<body><div class=\"panel\">"
+    "<div id=\"title\">NovaUI Ready</div>"
+    "<button id=\"btn_ok\">OK</button>"
+    "</div></body></rml>";
+
+// ---- UI-01: Per-viewport context create/destroy + recoverable file load failure ----
+void TestUI01() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("UI-01", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("UI-01", ui.Initialize(cfg).IsOk());
+
+    CHECK("UI-01", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+    CHECK("UI-01", ui.SetMemoryFile(StringView("simple.rml"), StringView(kSimpleRml)).IsOk());
+
+    Result<UiContextHandle> mainRes = ui.CreateContext(StringView("vp_main"), 1280, 720, 1.0f);
+    Result<UiContextHandle> miniRes = ui.CreateContext(StringView("vp_minimap"), 320, 240, 1.0f);
+    CHECK("UI-01", mainRes.IsOk() && miniRes.IsOk());
+    const UiContextHandle vpMain = mainRes.Value();
+    const UiContextHandle vpMini = miniRes.Value();
+    CHECK("UI-01", ui.IsContextAlive(vpMain) && ui.IsContextAlive(vpMini));
+
+    // Inject file load failure -> must fail cleanly without corrupting context.
+    ui.SetFileLoadFailure(StringView("simple.rml"), true);
+    const Result<UiDocumentHandle> failDoc = ui.LoadDocumentFromFile(vpMain, StringView("simple.rml"));
+    CHECK("UI-01", failDoc.IsErr() && failDoc.Code() == ErrorCode::IOError);
+    CHECK("UI-01", ui.GetContextStats(vpMain).fileLoadFailures >= 1u);
+
+    // Clear failure and retry -> succeeds cleanly!
+    ui.SetFileLoadFailure(StringView("simple.rml"), false);
+    const Result<UiDocumentHandle> retryDoc = ui.LoadDocumentFromFile(vpMain, StringView("simple.rml"));
+    CHECK("UI-01", retryDoc.IsOk());
+    CHECK("UI-01", ui.UpdateContext(vpMain).IsOk());
+
+    // Destroy secondary viewport; primary remains alive and operational.
+    CHECK("UI-01", ui.DestroyContext(vpMini).IsOk());
+    CHECK("UI-01", !ui.IsContextAlive(vpMini));
+    CHECK("UI-01", ui.IsContextAlive(vpMain));
+    CHECK("UI-01", ui.DestroyContext(vpMini).IsErr());
+    CHECK("UI-01", ui.DestroyContext(vpMain).IsOk());
+    CHECK("UI-01", !ui.IsContextAlive(vpMain));
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS UI-01 contexts=2 retry_recovered=1\n");
+    }
+}
+
+// ---- UI-02: Stylesheet dependencies, input disabled until first layout, malformed RCSS preserves valid doc ----
+void TestUI02() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("UI-02", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("UI-02", ui.Initialize(cfg).IsOk());
+
+    CHECK("UI-02", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+    CHECK("UI-02", ui.SetMemoryFile(StringView("broken.rcss"), StringView("body { color: red; .unclosed {")).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("ui02_ctx"), 800, 600, 1.0f).Value();
+    const Result<UiDocumentHandle> docRes =
+        ui.LoadDocumentFromMemory(ctx, StringView(kSimpleRml), StringView("valid.rml"));
+    CHECK("UI-02", docRes.IsOk());
+    const UiDocumentHandle validDoc = docRes.Value();
+
+    // Input MUST stay disabled until initial UpdateContext layout completes.
+    CHECK("UI-02", !ui.IsInputEnabled(ctx));
+    const Result<bool> earlyClick = ui.ProcessPointerClick(ctx, 50, 50);
+    CHECK("UI-02", earlyClick.IsErr() && earlyClick.Code() == ErrorCode::InvalidState);
+    CHECK("UI-02", ui.GetContextStats(ctx).inputBlockedBeforeLayoutCount == 1u);
+
+    // Run initial layout -> input now enabled!
+    CHECK("UI-02", ui.UpdateContext(ctx).IsOk());
+    CHECK("UI-02", ui.IsInputEnabled(ctx));
+
+    // Attempt loading a document with malformed RCSS -> must fail AND preserve validDoc intact!
+    const char* badRml =
+        "<rml><head><link type=\"text/rcss\" href=\"broken.rcss\"/></head><body><div id=\"bad\">Bad</div></body></rml>";
+    const Result<UiDocumentHandle> badRes =
+        ui.LoadDocumentFromMemory(ctx, StringView(badRml), StringView("bad.rml"));
+    CHECK("UI-02", badRes.IsErr() && badRes.Code() == ErrorCode::CompileFailed);
+    CHECK("UI-02", ui.GetContextStats(ctx).malformedStyleRejections >= 1u);
+
+    // Previously loaded valid document is still alive and readable!
+    const Result<UiElementHandle> titleEl = ui.FindElementById(ctx, validDoc, StringView("title"));
+    CHECK("UI-02", titleEl.IsOk());
+    UiFixedText<256> titleText{};
+    CHECK("UI-02", ui.GetElementText(titleEl.Value(), titleText).IsOk());
+    CHECK("UI-02", titleText.Equals(StringView("NovaUI Ready")));
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS UI-02 input_gated=1 bad_rcss_preserved_old=1\n");
+    }
+}
+
+// ---- UI-03: Batched relayout (<=1 Update per frame) + late events ignored after close ----
+void TestUI03() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("UI-03", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("UI-03", ui.Initialize(cfg).IsOk());
+    CHECK("UI-03", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("ui03_ctx"), 800, 600, 1.0f).Value();
+    CHECK("UI-03", ui.CreateDataModel(ctx, StringView("hud")).IsOk());
+    CHECK("UI-03", ui.RegisterFieldInt32(ctx, StringView("hud"), StringView("score"), 0).IsOk());
+    CHECK("UI-03", ui.RegisterFieldInt32(ctx, StringView("hud"), StringView("hp"), 100).IsOk());
+
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+        "<body data-model=\"hud\"><div id=\"info\">Score {{ score }} HP {{ hp }}</div></body></rml>";
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("ui03.rml")).Value();
+    CHECK("UI-03", ui.UpdateContext(ctx).IsOk());
+
+    const UiElementHandle infoEl = ui.FindElementById(ctx, doc, StringView("info")).Value();
+    const UiContextStats before = ui.GetContextStats(ctx);
+
+    // Queue multiple mutations in the same frame: resize + 2 model fields + style class.
+    CHECK("UI-03", ui.ResizeContext(ctx, 1024, 768, 1.0f).IsOk());
+    CHECK("UI-03", ui.SetFieldInt32(ctx, StringView("hud"), StringView("score"), 50).IsOk());
+    CHECK("UI-03", ui.SetFieldInt32(ctx, StringView("hud"), StringView("hp"), 80).IsOk());
+    CHECK("UI-03", ui.SetElementClass(infoEl, StringView("active"), true).IsOk());
+
+    // Zero relayouts before UpdateContext().
+    CHECK("UI-03", ui.GetContextStats(ctx).layoutCount == before.layoutCount);
+    CHECK("UI-03", ui.GetContextStats(ctx).updatePassCount == before.updatePassCount);
+
+    // Single UpdateContext batches ALL mutations into at most ONE relayout pass!
+    CHECK("UI-03", ui.UpdateContext(ctx).IsOk());
+    const UiContextStats after = ui.GetContextStats(ctx);
+    CHECK("UI-03", after.updatePassCount == before.updatePassCount + 1u);
+    CHECK("UI-03", (after.layoutCount - before.layoutCount) <= 1u);
+
+    // Redundant UpdateContext with no mutations does zero extra passes.
+    CHECK("UI-03", ui.UpdateContext(ctx).IsOk());
+    CHECK("UI-03", ui.GetContextStats(ctx).updatePassCount == after.updatePassCount);
+
+    // Close document & destroy context: late events safely ignored!
+    CHECK("UI-03", ui.CloseDocument(ctx, doc).IsOk());
+    CHECK("UI-03", ui.ProcessPointerClick(ctx, 10, 10).IsErr());
+    CHECK("UI-03", ui.ProcessKeyEvent(ctx, 65u, true).IsErr());
+    CHECK("UI-03", ui.GetContextStats(ctx).lateEventsIgnored >= 2u);
+
+    CHECK("UI-03", ui.DestroyContext(ctx).IsOk());
+    CHECK("UI-03", ui.UpdateContext(ctx).IsErr());
+    CHECK("UI-03", ui.ProcessPointerMove(ctx, 5, 5).IsErr());
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS UI-03 batched_relayout_delta=%llu late_ignored=1\n",
+               static_cast<unsigned long long>(after.layoutCount - before.layoutCount));
+    }
+}
+
+// ---- GEOM-01: Geometry compilation to RHI buffers + Graphics2D::DrawMesh + index & stale texture rejection ----
+void TestGEOM01() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("GEOM-01", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("GEOM-01", ui.Initialize(cfg).IsOk());
+
+    // Register a synthetic 2x2 RGBA texture asset for LoadTexture verification.
+    const uint8_t rgba[16] = {
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    };
+    CHECK("GEOM-01", ui.RegisterTextureAsset(StringView("icon.rgba"), 2u, 2u, Span<const uint8_t>(rgba, 16u)).IsOk());
+    CHECK("GEOM-01", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+        "<body><div class=\"panel\"><img src=\"icon.rgba\" style=\"width:32px;height:32px;\"/>"
+        "<button id=\"b\">DrawTest</button></div></body></rml>";
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("geom01_ctx"), 800, 600, 1.0f).Value();
+    CHECK("GEOM-01", ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("geom01.rml")).IsOk());
+    CHECK("GEOM-01", ui.UpdateContext(ctx).IsOk());
+
+    fx.g2d.BeginFrame();
+    CHECK("GEOM-01", ui.RenderContext(ctx, &fx.g2d).IsOk());
+
+    const UiRenderStats rs = ui.GetRenderStats();
+    CHECK("GEOM-01", sizeof(render::Vertex2D) == 20u);
+    CHECK("GEOM-01", rs.compiledGeometries > 0u);
+    CHECK("GEOM-01", rs.drawCommandsLastFrame > 0u);
+    CHECK("GEOM-01", rs.graphics2DSubmissions == rs.drawCommandsLastFrame);
+    CHECK("GEOM-01", fx.g2d.Items().Size() == rs.drawCommandsLastFrame);
+    CHECK("GEOM-01", fx.g2d.MeshPayloads().Size() == rs.drawCommandsLastFrame);
+    CHECK("GEOM-01", fx.device->LiveBufferCount() >= rs.activeGeometries * 2u);
+
+    bool allExternalGpuBuffers = true;
+    for (size_t i = 0; i < fx.g2d.MeshPayloads().Size(); ++i) {
+        const render::RecordedMeshPayload& mp = fx.g2d.MeshPayloads()[i];
+        if (!mp.usesExternalGpuBuffers || !mp.externalVertexBuffer.IsValid() || !mp.externalIndexBuffer.IsValid()) {
+            allExternalGpuBuffers = false;
+        }
+    }
+    CHECK("GEOM-01", allExternalGpuBuffers);
+
+    // Counterexample 1: Invalid/negative index range MUST be rejected.
+    const Result<bool> idxTest = ui.TestInvalidIndexRejection();
+    CHECK("GEOM-01", idxTest.IsOk() && idxTest.Value());
+
+    // Counterexample 2: Stale/expired texture handle after slot reuse MUST be rejected!
+    const Result<UiStaleTextureTestResult> staleRes = ui.TestStaleTextureRejection();
+    CHECK("GEOM-01", staleRes.IsOk());
+    CHECK("GEOM-01", staleRes.Value().reusedSameSlot);
+    CHECK("GEOM-01", staleRes.Value().staleRejected);
+    CHECK("GEOM-01", staleRes.Value().newAccepted);
+    CHECK("GEOM-01", staleRes.Value().newTextureDrawHits == 1u);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS GEOM-01 draws=%u g2d_meshes=%u stale_rejected=1\n", rs.drawCommandsLastFrame,
+               static_cast<unsigned>(fx.g2d.MeshPayloads().Size()));
+    }
+}
+
+// ---- GEOM-02: Scissor replace semantics, SetTransform + reset, HiDPI DPR, zero clip leak to world ----
+void TestGEOM02() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("GEOM-02", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("GEOM-02", ui.Initialize(cfg).IsOk());
+
+    const char* rcss =
+        "body { font-family: NovaCJK; font-size: 20px; width: 100%; height: 100%; }\n"
+        "#clip_outer { display: block; position: absolute; left: 40dp; top: 30dp; width: 140dp; height: 60dp; overflow: hidden; background-color: #112233; }\n"
+        "#clip_inner { display: block; width: 300dp; height: 120dp; background-color: #334455; }\n"
+        "#xform_box { display: block; position: absolute; left: 10dp; top: 120dp; width: 80dp; height: 40dp; background-color: #556677; transform: translate(12px, 8px); }\n"
+        "#after_box { display: block; position: absolute; left: 10dp; top: 180dp; width: 80dp; height: 40dp; background-color: #778899; }\n";
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"clip.rcss\"/></head>"
+        "<body><div id=\"clip_outer\"><div id=\"clip_inner\">Clipped Content 1234567890</div></div>"
+        "<div id=\"xform_box\">Xform</div><div id=\"after_box\">Reset</div></body></rml>";
+
+    CHECK("GEOM-02", ui.SetMemoryFile(StringView("clip.rcss"), StringView(rcss)).IsOk());
+
+    // HiDPI DPR = 2.0
+    const UiContextHandle ctx = ui.CreateContext(StringView("geom02_ctx"), 800, 600, 2.0f).Value();
+    CHECK("GEOM-02", ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("clip.rml")).IsOk());
+    CHECK("GEOM-02", ui.UpdateContext(ctx).IsOk());
+
+    fx.g2d.BeginFrame();
+    CHECK("GEOM-02", ui.RenderContext(ctx, &fx.g2d).IsOk());
+
+    const UiRenderStats rs = ui.GetRenderStats();
+    CHECK("GEOM-02", rs.scissorEnableCalls > 0u);
+    CHECK("GEOM-02", rs.scissorSetCalls > 0u);
+    CHECK("GEOM-02", rs.transformSetCalls > 0u);
+    CHECK("GEOM-02", rs.transformResetCalls > 0u);
+    CHECK("GEOM-02", fx.g2d.ClipStackDepth() == 0u);
+
+    bool foundScaledClip = false;
+    const Span<const UiDrawRecord> draws = ui.LastFrameDraws();
+    for (size_t i = 0; i < draws.Size(); ++i) {
+        if (draws[i].scissorEnabled && draws[i].scissorRect.width > 0u && draws[i].scissorRect.height > 0u) {
+            foundScaledClip = true;
+            // With DPR=2.0, left=40dp -> 80px in RmlUi, scaled by DPR=2 -> >= 80px clip box.
+            CHECK("GEOM-02", draws[i].scissorRect.width >= 140u);
+        }
+    }
+    CHECK("GEOM-02", foundScaledClip);
+
+    // World Graphics2D draw AFTER UI render MUST have clipStateId == 0 (zero scissor leak!).
+    fx.g2d.SetActiveCanvas(1u, render::kWorldCanvasDefaultOrder, 0u, 1u);
+    const size_t itemsBeforeWorld = fx.g2d.Items().Size();
+    CHECK("GEOM-02", fx.g2d.DrawRect(Rect2(Vec2(0.0f, 0.0f), Vec2(64.0f, 64.0f)), 0xFF00FF00u).IsOk());
+    CHECK("GEOM-02", fx.g2d.Items().Size() == itemsBeforeWorld + 1u);
+    CHECK("GEOM-02", fx.g2d.Items()[itemsBeforeWorld].batchKey.clipStateId == 0u);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS GEOM-02 scissor_sets=%u xform_sets=%u world_clip_leak=0\n", rs.scissorSetCalls,
+               rs.transformSetCalls);
+    }
+}
+
+// ---- GEOM-03: DeferredDeletionQueue GPU lifetime + device epoch rebuild ----
+void TestGEOM03() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("GEOM-03", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("GEOM-03", ui.Initialize(cfg).IsOk());
+    CHECK("GEOM-03", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("geom03_ctx"), 800, 600, 1.0f).Value();
+    const UiDocumentHandle doc1 =
+        ui.LoadDocumentFromMemory(ctx, StringView(kSimpleRml), StringView("geom03_a.rml")).Value();
+    CHECK("GEOM-03", ui.UpdateContext(ctx).IsOk());
+    fx.g2d.BeginFrame();
+    CHECK("GEOM-03", ui.RenderContext(ctx, &fx.g2d).IsOk());
+
+    // Submit a real command buffer on NullDevice so we have an IN-FLIGHT SubmissionToken.
+    rhi::CommandEncoder enc;
+    CHECK("GEOM-03", enc.Initialize(*fx.device, fx.allocator).IsOk());
+    Result<rhi::CommandBuffer> cbRes = enc.Finish();
+    CHECK("GEOM-03", cbRes.IsOk());
+    const rhi::SubmissionToken inFlightToken = fx.device->Submit(cbRes.Value()).Value();
+    CHECK("GEOM-03", !fx.device->IsComplete(inFlightToken));
+    ui.NotifyFrameSubmitted(inFlightToken);
+
+    const size_t buffersBeforeClose = fx.device->LiveBufferCount();
+    CHECK("GEOM-03", buffersBeforeClose > 0u);
+
+    // Close document + Update triggers RmlUi ReleaseGeometry -> buffers MUST stay deferred while in-flight!
+    CHECK("GEOM-03", ui.CloseDocument(ctx, doc1).IsOk());
+    CHECK("GEOM-03", ui.UpdateContext(ctx).IsOk());
+
+    const UiRenderStats rsPending = ui.GetRenderStats();
+    CHECK("GEOM-03", rsPending.deferredPendingGeometries > 0u);
+    CHECK("GEOM-03", fx.device->LiveBufferCount() == buffersBeforeClose);
+
+    // Complete GPU submission and collect deferred deletions -> buffers now reclaimed!
+    fx.device->CompleteSubmissionsUpTo(inFlightToken.value);
+    CHECK("GEOM-03", fx.device->IsComplete(inFlightToken));
+    const size_t reclaimed = ui.CollectDeferredDeletions(inFlightToken);
+    CHECK("GEOM-03", reclaimed > 0u);
+    CHECK("GEOM-03", ui.GetRenderStats().deferredPendingGeometries == 0u);
+    CHECK("GEOM-03", fx.device->LiveBufferCount() < buffersBeforeClose);
+
+    // Device epoch change / rebuild: load doc on device 1, then rebind to device 2 (new epoch)!
+    const UiDocumentHandle doc2 =
+        ui.LoadDocumentFromMemory(ctx, StringView(kSimpleRml), StringView("geom03_b.rml")).Value();
+    (void)doc2;
+    CHECK("GEOM-03", ui.UpdateContext(ctx).IsOk());
+    fx.g2d.BeginFrame();
+    CHECK("GEOM-03", ui.RenderContext(ctx, &fx.g2d).IsOk());
+    const uint32_t epoch1 = fx.device->GetEpoch();
+
+    rhi::DeviceDesc desc2{};
+    desc2.backend = rhi::BackendType::Null;
+    Result<Unique<rhi::NullDevice>> dev2Res = rhi::NullDevice::Create(fx.allocator, desc2);
+    CHECK("GEOM-03", dev2Res.IsOk());
+    Unique<rhi::NullDevice> device2 = std::move(dev2Res.Value());
+    const uint32_t epoch2 = device2->GetEpoch();
+    CHECK("GEOM-03", epoch2 != epoch1);
+
+    CHECK("GEOM-03", ui.RebindDevice(device2.Get()).IsOk());
+    fx.g2d.BeginFrame();
+    CHECK("GEOM-03", ui.RenderContext(ctx, &fx.g2d).IsOk());
+
+    const UiRenderStats rsRebuilt = ui.GetRenderStats();
+    CHECK("GEOM-03", rsRebuilt.epochRebuiltGeometries > 0u);
+    const Span<const UiDrawRecord> draws2 = ui.LastFrameDraws();
+    CHECK("GEOM-03", !draws2.IsEmpty());
+    for (size_t i = 0; i < draws2.Size(); ++i) {
+        CHECK("GEOM-03", draws2[i].vertexBuffer.IsValid() && draws2[i].vertexBuffer.DeviceEpoch() == epoch2);
+        CHECK("GEOM-03", draws2[i].indexBuffer.IsValid() && draws2[i].indexBuffer.DeviceEpoch() == epoch2);
+    }
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS GEOM-03 deferred_reclaimed=%u epoch_rebuilt=%u\n", static_cast<unsigned>(reclaimed),
+               rsRebuilt.epochRebuiltGeometries);
+    }
+}
+
+// ---- FONT-01: Font metrics match rasterized font+scale + missing codepoint placeholder & separate counter ----
+void TestFONT01() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("FONT-01", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    CHECK("FONT-01", ui.Initialize(cfg).IsOk());
+
+    // U+5F97 '得', U+5206 '分'
+    const StringView sample("\xE5\xBE\x97\xE5\x88\x86 10");
+    const UiTextMetrics m1 = ui.MeasureText(sample, 20, 1.0f).Value();
+    const UiTextMetrics m2 = ui.MeasureText(sample, 20, 2.0f).Value();
+    CHECK("FONT-01", m1.cjkCount == 2u && m1.asciiCount == 3u && m1.missingCount == 0u);
+    CHECK("FONT-01", m1.widthPx == 20 + 20 + 10 + 12 + 12);
+    CHECK("FONT-01", m2.widthPx == m1.widthPx * 2);
+    CHECK("FONT-01", fabsf(m2.actualScale - 2.0f) < 1e-4f);
+
+    // Block '分' (U+5206) -> must fall back to visible placeholder with separate missing-glyph counter!
+    DesktopGlyphRasterizer* desk = ui.GetDesktopRasterizer();
+    CHECK("FONT-01", desk != nullptr);
+    CHECK("FONT-01", desk->BackendKind() == GlyphRasterizerBackend::DesktopDeterministic);
+    const int32_t verBefore = ui.GetPrimaryFontVersion(20);
+    desk->SetCodepointBlocked(0x5206u, true);
+    ui.InvalidateCodepointAndBumpFonts(0x5206u);
+
+    const UiTextMetrics mBlocked = ui.MeasureText(sample, 20, 1.0f).Value();
+    CHECK("FONT-01", mBlocked.missingCount == 1u);
+    CHECK("FONT-01", ui.GetAtlas()->Stats().missingCodepointCount >= 1u);
+    CHECK("FONT-01", ui.GetAtlas()->Stats().placeholderFallbackCount >= 1u);
+    CHECK("FONT-01", ui.GetAtlas()->Stats().hostRasterizeFailureCount == 0u);
+    CHECK("FONT-01", ui.GetPrimaryFontVersion(20) > verBefore);
+
+    // Unblock and recover!
+    desk->SetCodepointBlocked(0x5206u, false);
+    ui.InvalidateCodepointAndBumpFonts(0x5206u);
+    const UiTextMetrics mRecovered = ui.MeasureText(sample, 20, 1.0f).Value();
+    CHECK("FONT-01", mRecovered.missingCount == 0u);
+    CHECK("FONT-01", mRecovered.widthPx == m1.widthPx);
+
+    ui.Shutdown();
+#if defined(NOVA_UI_WIN32_GDI)
+    // A new context and atlas isolate system metrics from the deterministic replay above.
+    Win32GlyphRasterizer systemFont;
+    UiSystem systemUi;
+    cfg.rasterizer = &systemFont;
+    const bool initialized = systemUi.Initialize(cfg).IsOk();
+    CHECK("FONT-01", initialized);
+    if (initialized) {
+        const FontFaceMetrics face = systemFont.QueryFaceMetrics(StringView("NovaCJK"), 32, 400, 1.0f);
+        const auto measured = systemUi.MeasureText(sample, 32, 1.0f);
+        CHECK("FONT-01", measured.IsOk());
+        if (measured.IsOk()) {
+            CHECK("FONT-01", measured.Value().actualFontId == face.actualFontId && face.actualFontId != 0);
+            CHECK("FONT-01", measured.Value().missingCount == 0 && measured.Value().cjkCount == 2);
+            CHECK("FONT-01", measured.Value().widthPx > 0 && systemUi.GetAtlas()->Stats().glyphsRasterized >= 4);
+        }
+        systemUi.Shutdown();
+    }
+#endif
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS FONT-01 w1x=%d w2x=%d missing_recovered=1\n", m1.widthPx, m2.widthPx);
+    }
+}
+
+// ---- FONT-02: Desktop CJK + Latin + digits + punctuation baseline alignment + font-missing fallback ----
+void TestFONT02() noexcept {
+    const int failBefore = g_failures;
+    DesktopGlyphRasterizer raster;
+    uint8_t buf[64 * 64]{};
+    const Span<uint8_t> scratch(buf, sizeof(buf));
+
+    const FontFaceMetrics fm = raster.QueryFaceMetrics(StringView("NovaCJK"), 20u, 400u, 1.0f);
+    CHECK("FONT-02", fm.ascent == 16.0f && fm.descent == 4.0f && fm.lineSpacing == 24.0f);
+
+    const uint32_t cps[6] = {0x6682u, 'A', 'a', 'g', '9', ':'}; // '暂', 'A', 'a', 'g', '9', ':'
+    RasterizedGlyphInfo infos[6]{};
+    for (int i = 0; i < 6; ++i) {
+        GlyphRasterizeRequest req{};
+        req.family = StringView("NovaCJK");
+        req.codepoint = cps[i];
+        req.pixelSize = 20u;
+        req.scale = 1.0f;
+        CHECK("FONT-02", raster.RasterizeGlyph(req, scratch, infos[i]));
+        CHECK("FONT-02", infos[i].found && !infos[i].hostFailed);
+        CHECK("FONT-02", infos[i].bitmapWidth > 0 && infos[i].bitmapHeight > 0);
+    }
+
+    // Verify exact baseline alignment:
+    // Uppercase 'A', lowercase 'a', digit '9', punctuation ':' sit on baseline (bitmapHeight - bearingY == 0).
+    CHECK("FONT-02", infos[1].bitmapHeight - infos[1].bearingY == 0);
+    CHECK("FONT-02", infos[2].bitmapHeight - infos[2].bearingY == 0);
+    CHECK("FONT-02", infos[4].bitmapHeight - infos[4].bearingY == 0);
+    CHECK("FONT-02", infos[5].bitmapHeight - infos[5].bearingY == 0);
+    // Descender 'g' extends below baseline by (descent - 1) == 3px.
+    CHECK("FONT-02", infos[3].bitmapHeight - infos[3].bearingY == 3);
+    // CJK '暂' top sits at ascent - 1 and bottom at descent - 1.
+    CHECK("FONT-02", infos[0].bearingY == 15);
+    CHECK("FONT-02", infos[0].bitmapHeight - infos[0].bearingY == 3);
+
+    // Font missing simulation falls back cleanly to missing (found=false, not hostFailed).
+    raster.SetFontMissing(true);
+    RasterizedGlyphInfo missInfo{};
+    GlyphRasterizeRequest req{};
+    req.codepoint = 0x6682u;
+    req.pixelSize = 20u;
+    req.scale = 1.0f;
+    CHECK("FONT-02", !raster.RasterizeGlyph(req, scratch, missInfo));
+    CHECK("FONT-02", !missInfo.found && !missInfo.hostFailed);
+    raster.SetFontMissing(false);
+
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS FONT-02 baseline_cjk_latin_digits_punct=1\n");
+    }
+}
+
+// ---- FONT-03: Web Canvas-scale rasterizer + empty/failed host bitmap retry ----
+void TestFONT03() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("FONT-03", fx.Init());
+
+    CanvasGlyphRasterizer webRaster(GlyphRasterizerBackend::WebCanvasAdapter, 2.0f);
+    CHECK("FONT-03", webRaster.BackendKind() == GlyphRasterizerBackend::DesktopDeterministic);
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.rasterizer = &webRaster;
+    CHECK("FONT-03", ui.Initialize(cfg).IsOk());
+
+    // Canvas scale = 2.0: pixels and logical advance share exact scale.
+    const UiTextMetrics m2x = ui.MeasureText(StringView("\xE6\x9A\x82\xE5\x81\x9C A1"), 20, 1.0f).Value();
+    CHECK("FONT-03", fabsf(m2x.actualScale - 2.0f) < 1e-4f);
+    CHECK("FONT-03", m2x.widthPx == (40 + 40 + 20 + 24 + 24));
+    CHECK("FONT-03", m2x.missingCount == 0u);
+
+    // Inject empty/failed host bitmap on codepoint 'B' -> explicit hostRasterizeFailureCount + placeholder!
+    webRaster.SetCodepointHostFailure('B', true);
+    const UiTextMetrics mFail = ui.MeasureText(StringView("B"), 20, 1.0f).Value();
+    CHECK("FONT-03", mFail.missingCount == 1u);
+    CHECK("FONT-03", ui.GetAtlas()->Stats().hostRasterizeFailureCount == 1u);
+    CHECK("FONT-03", ui.GetAtlas()->Stats().placeholderFallbackCount >= 1u);
+
+    // Clear host failure and retry -> succeeds cleanly!
+    webRaster.SetCodepointHostFailure('B', false);
+    const UiTextMetrics mRetry = ui.MeasureText(StringView("B"), 20, 1.0f).Value();
+    CHECK("FONT-03", mRetry.missingCount == 0u);
+    CHECK("FONT-03", mRetry.widthPx == 24);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS FONT-03 canvas_2x_width=%d host_fail_retry=1\n", m2x.widthPx);
+    }
+}
+
+// ---- FONT-04: Multi-page R8Unorm Shelf-Skyline + dirty-rect partial upload + in-flight page lock ----
+void TestFONT04() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("FONT-04", fx.Init());
+
+    DynamicGlyphAtlas atlas;
+    GlyphAtlasConfig acfg{};
+    acfg.pageWidth = 128u;
+    acfg.pageHeight = 128u;
+    acfg.maxPages = 2u;
+    acfg.paddingPx = 1u;
+    CHECK("FONT-04", atlas.Initialize(fx.allocator, acfg, fx.device.Get()).IsOk());
+
+    DesktopGlyphRasterizer raster;
+    atlas.BeginFrame(1u);
+    for (uint32_t cp = 0x4E00u; cp < 0x4E04u; ++cp) {
+        GlyphKey k{1u, cp, 20u, 400u, 1000u, 0u, 1u};
+        const AtlasGlyphEntry e = atlas.ResolveGlyph(k, StringView("NovaCJK"), raster);
+        CHECK("FONT-04", !e.isPlaceholder && e.atlasX >= 1u && e.atlasY >= 1u);
+    }
+
+    // Dirty-rect partial upload MUST upload strictly less than full page (128*128 = 16384 bytes)!
+    rhi::SubmissionToken uploadTok1{};
+    const Result<uint32_t> up1 = atlas.FlushDirtyUploads(&uploadTok1);
+    CHECK("FONT-04", up1.IsOk() && up1.Value() == 1u);
+    CHECK("FONT-04", uploadTok1.IsValid());
+    CHECK("FONT-04", atlas.Stats().dirtyUploadCount == 1u);
+    const uint64_t firstDirtyBytes = atlas.Stats().lastDirtyUploadBytes;
+    CHECK("FONT-04", firstDirtyBytes > 0u && firstDirtyBytes < 128u * 128u);
+
+    // Fill page 0 and page 1 completely, then flush so BOTH pages have IN-FLIGHT GPU tokens!
+    for (uint32_t cp = 0x4E04u; cp < 0x4E48u; ++cp) {
+        GlyphKey k{1u, cp, 20u, 400u, 1000u, 0u, 1u};
+        (void)atlas.ResolveGlyph(k, StringView("NovaCJK"), raster);
+    }
+    CHECK("FONT-04", atlas.Stats().activePageCount == 2u);
+    rhi::SubmissionToken uploadTok2{};
+    CHECK("FONT-04", atlas.FlushDirtyUploads(&uploadTok2).IsOk());
+    CHECK("FONT-04", atlas.IsPageInFlight(0u) || atlas.IsPageInFlight(1u));
+    // Ensure BOTH pages carry an in-flight token.
+    atlas.NotifyPageSubmitted(0u, uploadTok2);
+    atlas.NotifyPageSubmitted(1u, uploadTok2);
+    CHECK("FONT-04", atlas.IsPageInFlight(0u) && atlas.IsPageInFlight(1u));
+
+    // Advance frame so pages are NOT pinned in current frame, yet STILL in-flight on GPU -> MUST NOT evict!
+    atlas.BeginFrame(2u);
+    const uint32_t gen0Before = atlas.PageGeneration(0u);
+    const uint32_t gen1Before = atlas.PageGeneration(1u);
+    bool sawBlocked = false;
+    for (uint32_t cp = 0x5000u; cp < 0x5040u; ++cp) {
+        GlyphKey k{1u, cp, 20u, 400u, 1000u, 0u, 1u};
+        bool evicted = false;
+        const AtlasGlyphEntry e = atlas.ResolveGlyph(k, StringView("NovaCJK"), raster, &evicted);
+        CHECK("FONT-04", !evicted);
+        if (e.isPlaceholder) {
+            sawBlocked = true;
+            break;
+        }
+    }
+    CHECK("FONT-04", sawBlocked);
+    CHECK("FONT-04", atlas.Stats().pagesEvicted == 0u);
+    CHECK("FONT-04", atlas.Stats().inFlightEvictionBlockedCount > 0u);
+    CHECK("FONT-04", atlas.Stats().atlasFullCount > 0u);
+    CHECK("FONT-04", atlas.PageGeneration(0u) == gen0Before && atlas.PageGeneration(1u) == gen1Before);
+
+    const uint64_t inFlightBlocked = atlas.Stats().inFlightEvictionBlockedCount;
+    atlas.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS FONT-04 dirty_bytes=%llu full_page=16384 inflight_blocked=%llu\n",
+               static_cast<unsigned long long>(firstDirtyBytes), static_cast<unsigned long long>(inFlightBlocked));
+    }
+}
+
+// ---- FONT-05: Idle page eviction bumps pageGeneration & RmlUi GetVersion(), rotating CJK/ASCII > 2 pages ----
+void TestFONT05() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("FONT-05", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    cfg.atlasConfig.pageWidth = 128u;
+    cfg.atlasConfig.pageHeight = 128u;
+    cfg.atlasConfig.maxPages = 2u;
+    cfg.atlasConfig.paddingPx = 1u;
+    CHECK("FONT-05", ui.Initialize(cfg).IsOk());
+    CHECK("FONT-05", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("font05_ctx"), 800, 600, 1.0f).Value();
+    CHECK("FONT-05", ui.CreateDataModel(ctx, StringView("screen")).IsOk());
+    CHECK("FONT-05", ui.RegisterFieldText(ctx, StringView("screen"), StringView("body_text"),
+                                          StringView("\xE9\xA6\x96\xE5\xB1\x8F\xE8\x8F\x9C\xE5\x8D\x95 HUD 01")).IsOk());
+
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+        "<body data-model=\"screen\"><div id=\"lbl\">{{ body_text }}</div></body></rml>";
+    CHECK("FONT-05", ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("font05.rml")).IsOk());
+    CHECK("FONT-05", ui.UpdateContext(ctx).IsOk());
+    fx.g2d.BeginFrame();
+    CHECK("FONT-05", ui.RenderContext(ctx, &fx.g2d).IsOk());
+    ui.NotifyBatchSubmitted({}, true); // Discard unsubmitted fixture draws.
+    rhi::SubmissionToken tok{};
+    CHECK("FONT-05", ui.FlushAtlasUploads(&tok).IsOk());
+    fx.device->CompleteAllSubmissions();
+
+    const int32_t fontVerStart = ui.GetPrimaryFontVersion(20);
+    const uint64_t genCallsStart = ui.GetContextStats(ctx).generateStringCalls;
+
+    // Rotate 6 distinct CJK screens (24 unique CJK codepoints each = 144 > 2 pages of 128x128 @ 20px!).
+    for (int screenIdx = 0; screenIdx < 6; ++screenIdx) {
+        char utf8Buf[128]{};
+        size_t pos = 0u;
+        const uint32_t baseCp = 0x4E10u + static_cast<uint32_t>(screenIdx * 24);
+        for (uint32_t j = 0; j < 24u; ++j) {
+            uint8_t enc[4]{};
+            const uint32_t n = EncodeUtf8(baseCp + j, enc);
+            if (pos + n + 1u < sizeof(utf8Buf)) {
+                memcpy(utf8Buf + pos, enc, n);
+                pos += n;
+            }
+        }
+        utf8Buf[pos] = '\0';
+        CHECK("FONT-05",
+              ui.SetFieldText(ctx, StringView("screen"), StringView("body_text"), StringView(utf8Buf, pos)).IsOk());
+        CHECK("FONT-05", ui.UpdateContext(ctx).IsOk());
+        fx.g2d.BeginFrame();
+        CHECK("FONT-05", ui.RenderContext(ctx, &fx.g2d).IsOk());
+        ui.NotifyBatchSubmitted({}, true); // Discard unsubmitted fixture draws.
+        rhi::SubmissionToken screenTok{};
+        CHECK("FONT-05", ui.FlushAtlasUploads(&screenTok).IsOk());
+        fx.device->CompleteAllSubmissions();
+    }
+
+    const GlyphAtlasStats stMid = ui.GetAtlas()->Stats();
+    CHECK("FONT-05", stMid.pagesEvicted >= 1u);
+    CHECK("FONT-05", stMid.pageGenerationBumps >= 1u);
+    CHECK("FONT-05", ui.GetPrimaryFontVersion(20) > fontVerStart);
+    CHECK("FONT-05", ui.GetContextStats(ctx).generateStringCalls > genCallsStart);
+
+    // Return to initial screen -> zero missing glyphs, bounded live count!
+    const StringView initialText("\xE9\xA6\x96\xE5\xB1\x8F\xE8\x8F\x9C\xE5\x8D\x95 HUD 01");
+    CHECK("FONT-05", ui.SetFieldText(ctx, StringView("screen"), StringView("body_text"), initialText).IsOk());
+    CHECK("FONT-05", ui.UpdateContext(ctx).IsOk());
+    fx.g2d.BeginFrame();
+    CHECK("FONT-05", ui.RenderContext(ctx, &fx.g2d).IsOk());
+    ui.NotifyBatchSubmitted({}, true); // Discard unsubmitted fixture draws.
+    const UiTextMetrics retMetrics = ui.MeasureText(initialText, 20, 1.0f).Value();
+    CHECK("FONT-05", retMetrics.missingCount == 0u);
+    CHECK("FONT-05", ui.GetAtlas()->Stats().activePageCount <= 2u);
+
+    const int32_t fontVerEnd = ui.GetPrimaryFontVersion(20);
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS FONT-05 evicted=%llu font_ver=%d return_missing=0\n",
+               static_cast<unsigned long long>(stMid.pagesEvicted), fontVerEnd);
+    }
+}
+
+// ---- FONT-06: IME preedit separation + failed theme swap preserves input value & focus ----
+void TestFONT06() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("FONT-06", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    CHECK("FONT-06", ui.Initialize(cfg).IsOk());
+
+    const char* lightCss = "body { font-family: NovaCJK; font-size: 20px; background-color: #ffffff; }\n"
+                           "#name_field { display: block; width: 220px; height: 36px; }\n";
+    const char* darkCss = "body { font-family: NovaCJK; font-size: 20px; background-color: #111111; color: #eeeeee; }\n"
+                          "#name_field { display: block; width: 220px; height: 36px; }\n";
+    const char* rml = "<rml><head><link type=\"text/rcss\" href=\"light.rcss\"/></head>"
+                      "<body><div id=\"name_field\" value=\"\xE7\x8E\xA9\xE5\xAE\xB6\">\xE7\x8E\xA9\xE5\xAE\xB6</div></body></rml>";
+
+    CHECK("FONT-06", ui.SetMemoryFile(StringView("light.rcss"), StringView(lightCss)).IsOk());
+    CHECK("FONT-06", ui.SetMemoryFile(StringView("dark.rcss"), StringView(darkCss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("font06_ctx"), 800, 600, 1.0f).Value();
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("ime.rml")).Value();
+    CHECK("FONT-06", ui.UpdateContext(ctx).IsOk());
+
+    const UiElementHandle field = ui.FindElementById(ctx, doc, StringView("name_field")).Value();
+    CHECK("FONT-06", ui.FocusElement(field).IsOk());
+
+    // Begin IME composition: preedit MUST stay strictly separate from committed value!
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("wanjia")).IsOk());
+    const UiImeState composing = ui.GetImeState(ctx);
+    CHECK("FONT-06", composing.composing);
+    CHECK("FONT-06", composing.preeditText.Equals(StringView("wanjia")));
+    CHECK("FONT-06", composing.committedValue.Equals(StringView("\xE7\x8E\xA9\xE5\xAE\xB6")));
+    CHECK("FONT-06", composing.focusedElementId.Equals(StringView("name_field")));
+
+    // Failed theme swap (malformed RCSS) MUST preserve input text, preedit, and focus!
+    const Result<void> badTheme = ui.ApplyThemeStylesheet(ctx, doc, StringView("body { color "), true);
+    CHECK("FONT-06", badTheme.IsErr() && badTheme.Code() == ErrorCode::CompileFailed);
+    const UiImeState afterBadTheme = ui.GetImeState(ctx);
+    CHECK("FONT-06", afterBadTheme.committedValue.Equals(StringView("\xE7\x8E\xA9\xE5\xAE\xB6")));
+    CHECK("FONT-06", afterBadTheme.preeditText.Equals(StringView("wanjia")));
+    CHECK("FONT-06", afterBadTheme.focusedElementId.Equals(StringView("name_field")));
+
+    // Commit IME text and apply valid dark theme -> committed text & focus preserved!
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("\xE4\xB8\x80")).IsOk());
+    const UiImeState committed = ui.GetImeState(ctx);
+    CHECK("FONT-06", !committed.composing && committed.preeditText.IsEmpty());
+    CHECK("FONT-06", committed.committedValue.Equals(StringView("\xE7\x8E\xA9\xE5\xAE\xB6\xE4\xB8\x80")));
+
+    CHECK("FONT-06", ui.ApplyThemeStylesheet(ctx, doc, StringView("dark.rcss"), false).IsOk());
+    CHECK("FONT-06", ui.UpdateContext(ctx).IsOk());
+    const UiImeState afterDarkTheme = ui.GetImeState(ctx);
+    CHECK("FONT-06", afterDarkTheme.committedValue.Equals(StringView("\xE7\x8E\xA9\xE5\xAE\xB6\xE4\xB8\x80")));
+    CHECK("FONT-06", afterDarkTheme.focusedElementId.Equals(StringView("name_field")));
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS FONT-06 ime_separated=1 failed_theme_preserved=1\n");
+    }
+}
+
+// ---- MODEL-01: DataModel reflection field binding + nonexistent field rejection ----
+void TestMODEL01() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("MODEL-01", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    CHECK("MODEL-01", ui.Initialize(cfg).IsOk());
+    CHECK("MODEL-01", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("model01_ctx"), 800, 600, 1.0f).Value();
+    CHECK("MODEL-01", ui.CreateDataModel(ctx, StringView("player")).IsOk());
+    CHECK("MODEL-01", ui.RegisterFieldInt32(ctx, StringView("player"), StringView("score"), 0).IsOk());
+    CHECK("MODEL-01", ui.RegisterFieldInt32(ctx, StringView("player"), StringView("hp"), 100).IsOk());
+    CHECK("MODEL-01", ui.RegisterFieldBool(ctx, StringView("player"), StringView("alive"), true).IsOk());
+    CHECK("MODEL-01",
+          ui.RegisterFieldText(ctx, StringView("player"), StringView("score_label"), StringView("\xE5\xBE\x97\xE5\x88\x86")).IsOk());
+
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+        "<body data-model=\"player\">"
+        "<div id=\"score_el\">{{ score_label }} {{ score }}</div>"
+        "<div id=\"hp_el\">HP {{ hp }}</div>"
+        "<div id=\"game_over\" data-if=\"!alive\">GAME OVER</div>"
+        "</body></rml>";
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("m1.rml")).Value();
+    CHECK("MODEL-01", ui.UpdateContext(ctx).IsOk());
+
+    UiDomSnapshot snap1{};
+    CHECK("MODEL-01", ui.CaptureDomSnapshot(ctx, doc, fx.allocator, snap1).IsOk());
+    const UiDomNodeSnapshot* scoreBefore = snap1.FindById(StringView("score_el"));
+    const UiDomNodeSnapshot* gameOverBefore = snap1.FindById(StringView("game_over"));
+    CHECK("MODEL-01", scoreBefore != nullptr && scoreBefore->text.Equals(StringView("\xE5\xBE\x97\xE5\x88\x86 0")));
+    CHECK("MODEL-01", gameOverBefore == nullptr || !gameOverBefore->visible);
+
+    const auto stable = ui.GetContextStats(ctx);
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", "candidate").IsOk());
+    CHECK("MODEL-01", ui.SetFieldInt32(ctx, "player", "score", 48).IsOk());
+    ui.DiscardPendingFields(ctx);
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView("\xE5\xBE", 2)).IsErr());
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView("x\0y", 3)).IsErr());
+    char full[128];
+    memset(full, 'x', sizeof(full));
+    CHECK("MODEL-01", ui.RegisterFieldText(ctx, "player", "oversize", StringView(full, 128)).IsErr());
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView(full, 128)).IsErr());
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView(full, 127)).IsOk());
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", "\xE5\xBE\x97\xE5\x88\x86").IsOk());
+    CHECK("MODEL-01", ui.UpdateContext(ctx).IsOk());
+    CHECK("MODEL-01", ui.GetContextStats(ctx).dirtyNotifications == stable.dirtyNotifications);
+    CHECK("MODEL-01", ui.GetContextStats(ctx).updatePassCount == stable.updatePassCount);
+
+    // Mutate bound fields -> rendered DOM refreshes cleanly!
+    CHECK("MODEL-01", ui.SetFieldInt32(ctx, StringView("player"), StringView("score"), 240).IsOk());
+    CHECK("MODEL-01", ui.SetFieldInt32(ctx, StringView("player"), StringView("hp"), 0).IsOk());
+    CHECK("MODEL-01", ui.SetFieldBool(ctx, StringView("player"), StringView("alive"), false).IsOk());
+    CHECK("MODEL-01", ui.UpdateContext(ctx).IsOk());
+
+    UiDomSnapshot snap2{};
+    CHECK("MODEL-01", ui.CaptureDomSnapshot(ctx, doc, fx.allocator, snap2).IsOk());
+    const UiDomNodeSnapshot* scoreAfter = snap2.FindById(StringView("score_el"));
+    const UiDomNodeSnapshot* hpAfter = snap2.FindById(StringView("hp_el"));
+    const UiDomNodeSnapshot* gameOverAfter = snap2.FindById(StringView("game_over"));
+    CHECK("MODEL-01", scoreAfter != nullptr && scoreAfter->text.Equals(StringView("\xE5\xBE\x97\xE5\x88\x86 240")));
+    CHECK("MODEL-01", hpAfter != nullptr && hpAfter->text.Equals(StringView("HP 0")));
+    CHECK("MODEL-01", gameOverAfter != nullptr && gameOverAfter->visible);
+
+    // Two generations, same model name. Late writes must never bind to the new document.
+    const auto reused = ui.CreateContext("reused", 320, 200).Value();
+    const char* digest = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    const UiProperty property{88, "Float32", 0, 8u, "1.5"};
+    const UiBinding binding{88, "meters", "length", "Float32", 0, UiFieldType::Float32};
+    UiBindingError error;
+    const auto mount = [&](StringView rml) {
+        return ui.LoadBoundDocument(reused, rml, "meters.rml", digest, digest, {&property, 1}, {&binding, 1}, {}, error);
+    };
+    const auto missingFont = mount("<rml><head></head><body data-model='meters'><div>{{length}}</div></body></rml>");
+    CHECK("MODEL-01", missingFont.Code() == ErrorCode::CompileFailed);
+    const char* valid = "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+                        "<body data-model=\"meters\"><div>{{length}}</div></body></rml>";
+    const auto first = mount(valid);
+    if (!first) printf("meters activation rejected code=%u field=%s\n", static_cast<unsigned>(first.Code()), error.field.CStr());
+    CHECK("MODEL-01", first && ui.UpdateContext(reused));
+    if (first) {
+        CHECK("MODEL-01", ui.SetBoundFloat32(first.Value(), 88, 5.0f).IsOk());
+        CHECK("MODEL-01", ui.CloseDocument(reused, first.Value()).IsOk());
+        const auto second = mount(valid);
+        CHECK("MODEL-01", second && second.Value() != first.Value() && ui.UpdateContext(reused));
+        CHECK("MODEL-01", ui.SetBoundFloat32(first.Value(), 88, 9.0f).IsErr());
+        if (second) {
+            CHECK("MODEL-01", ui.SetBoundFloat32(second.Value(), 88, 5.0f).IsOk());
+            CHECK("MODEL-01", ui.SetBoundFloat32(second.Value(), 88, 1.5f).IsOk());
+            CHECK("MODEL-01", ui.UpdateContext(reused) && ui.GetContextStats(reused).dirtyNotifications == 0);
+        }
+    }
+    CHECK("MODEL-01", ui.DestroyContext(reused).IsOk());
+
+    // Counterexample: mutating nonexistent/unregistered field MUST be explicitly rejected!
+    const Result<void> badField = ui.SetFieldInt32(ctx, StringView("player"), StringView("mana_missing"), 42);
+    CHECK("MODEL-01", badField.IsErr() && badField.Code() == ErrorCode::NotFound);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS MODEL-01 bound_refreshed=1 unregistered_rejected=1\n");
+    }
+}
+
+// ---- MODEL-02: Upstream action events to Stage::First + same-step deduplication ----
+void TestMODEL02() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("MODEL-02", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    CHECK("MODEL-02", ui.Initialize(cfg).IsOk());
+    CHECK("MODEL-02", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("model02_ctx"), 800, 600, 1.0f).Value();
+    CHECK("MODEL-02", ui.CreateDataModel(ctx, StringView("actions")).IsOk());
+    CHECK("MODEL-02", ui.BindActionCallback(ctx, StringView("actions"), StringView("restart_game"), 101u).IsOk());
+
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"simple.rcss\"/></head>"
+        "<body data-model=\"actions\"><div class=\"panel\">"
+        "<button id=\"btn_restart\" data-event-click=\"restart_game(42)\">Restart</button>"
+        "</div></body></rml>";
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("m2.rml")).Value();
+    CHECK("MODEL-02", ui.UpdateContext(ctx).IsOk());
+
+    const UiElementHandle btn = ui.FindElementById(ctx, doc, StringView("btn_restart")).Value();
+    const UiRectI rect = ui.GetElementRect(btn).Value();
+
+    CHECK("MODEL-02", ui.SetDispatchContext(ctx, 777u, 12u, 9001u).IsOk());
+    CHECK("MODEL-02", ui.BeginStep(ctx, 12u).IsOk());
+
+    // Dispatch click TWICE in the same step (tick 12) -> MUST be deduplicated and delivered ONCE!
+    CHECK("MODEL-02", ui.ProcessPointerClick(ctx, rect.CenterX(), rect.CenterY(), 10u).Value());
+    CHECK("MODEL-02", ui.ProcessPointerClick(ctx, rect.CenterX(), rect.CenterY(), 11u).Value());
+
+    const Span<const UiActionEvent> pending = ui.PendingActionEvents(ctx);
+    CHECK("MODEL-02", pending.Size() == 1u);
+    CHECK("MODEL-02", ui.GetContextStats(ctx).duplicateActionEventsDropped == 1u);
+    if (pending.Size() == 1u) {
+        CHECK("MODEL-02", pending[0].worldKey == 777u);
+        CHECK("MODEL-02", pending[0].targetTick == 12u);
+        CHECK("MODEL-02", pending[0].entityRef == 9001u);
+        CHECK("MODEL-02", pending[0].actionId == 101u);
+        CHECK("MODEL-02", pending[0].targetStage == UiDispatchStage::First);
+        CHECK("MODEL-02", pending[0].arg.type == UiActionArgType::Int64 && pending[0].arg.intValue == 42);
+        CHECK("MODEL-02", pending[0].sourceElementId.Equals(StringView("btn_restart")));
+    }
+
+    UiActionEvent drained[4]{};
+    CHECK("MODEL-02", ui.DrainActionEvents(ctx, Span<UiActionEvent>(drained, 4u)) == 1u);
+    CHECK("MODEL-02", ui.PendingActionEvents(ctx).IsEmpty());
+
+    // Next step (tick 13) delivers cleanly again.
+    CHECK("MODEL-02", ui.BeginStep(ctx, 13u).IsOk());
+    CHECK("MODEL-02", ui.ProcessPointerClick(ctx, rect.CenterX(), rect.CenterY(), 12u).Value());
+    CHECK("MODEL-02", ui.PendingActionEvents(ctx).Size() == 1u);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS MODEL-02 stage_first=1 dedup_dropped=1\n");
+    }
+}
+
+// ---- MODEL-03: Generational script element handles + immediate invalidation on document close ----
+void TestMODEL03() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("MODEL-03", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    CHECK("MODEL-03", ui.Initialize(cfg).IsOk());
+    CHECK("MODEL-03", ui.SetMemoryFile(StringView("simple.rcss"), StringView(kSimpleRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("model03_ctx"), 800, 600, 1.0f).Value();
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(kSimpleRml), StringView("m3.rml")).Value();
+    CHECK("MODEL-03", ui.UpdateContext(ctx).IsOk());
+
+    const UiElementHandle title = ui.FindElementById(ctx, doc, StringView("title")).Value();
+    CHECK("MODEL-03", title.IsValid());
+    CHECK("MODEL-03", ui.SetElementText(title, StringView("ScriptUpdated")).IsOk());
+    CHECK("MODEL-03", ui.UpdateContext(ctx).IsOk());
+
+    UiFixedText<256> readBack{};
+    CHECK("MODEL-03", ui.GetElementText(title, readBack).IsOk());
+    CHECK("MODEL-03", readBack.Equals(StringView("ScriptUpdated")));
+
+    // Closing document MUST immediately invalidate all script element handles!
+    CHECK("MODEL-03", ui.CloseDocument(ctx, doc).IsOk());
+    CHECK("MODEL-03", ui.SetElementText(title, StringView("StaleWrite")).Code() == ErrorCode::StaleLease);
+    CHECK("MODEL-03", ui.GetElementText(title, readBack).Code() == ErrorCode::StaleLease);
+    CHECK("MODEL-03", ui.GetElementRect(title).Code() == ErrorCode::StaleLease);
+    CHECK("MODEL-03", ui.FindElementById(ctx, doc, StringView("title")).Code() == ErrorCode::StaleLease);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS MODEL-03 handle_mutate=1 stale_after_close_rejected=1\n");
+    }
+}
+
+// ---- MODEL-04: Observable DOM snapshot exporter + hidden elements reject clicks ----
+void TestMODEL04() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("MODEL-04", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    CHECK("MODEL-04", ui.Initialize(cfg).IsOk());
+
+    const char* rcss =
+        "body { font-family: NovaCJK; font-size: 20px; width: 100%; height: 100%; }\n"
+        "#btn_vis { display: block; position: absolute; left: 20px; top: 20px; width: 160px; height: 48px; }\n"
+        "#btn_none { display: none; position: absolute; left: 20px; top: 90px; width: 160px; height: 48px; }\n"
+        "#btn_hidden { display: block; visibility: hidden; position: absolute; left: 20px; top: 160px; width: 160px; height: 48px; }\n";
+    const char* rml =
+        "<rml><head><link type=\"text/rcss\" href=\"m4.rcss\"/></head>"
+        "<body data-model=\"m4\">"
+        "<button id=\"btn_vis\" data-event-click=\"fire(1)\">Visible</button>"
+        "<button id=\"btn_none\" data-event-click=\"fire(2)\">None</button>"
+        "<button id=\"btn_hidden\" data-event-click=\"fire(3)\">Hidden</button>"
+        "</body></rml>";
+
+    CHECK("MODEL-04", ui.SetMemoryFile(StringView("m4.rcss"), StringView(rcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("model04_ctx"), 800, 600, 1.0f).Value();
+    CHECK("MODEL-04", ui.CreateDataModel(ctx, StringView("m4")).IsOk());
+    CHECK("MODEL-04", ui.BindActionCallback(ctx, StringView("m4"), StringView("fire"), 200u).IsOk());
+
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(rml), StringView("m4.rml")).Value();
+    CHECK("MODEL-04", ui.UpdateContext(ctx).IsOk());
+
+    UiDomSnapshot snap{};
+    CHECK("MODEL-04", ui.CaptureDomSnapshot(ctx, doc, fx.allocator, snap).IsOk());
+    CHECK("MODEL-04", snap.layoutVersion > 0u);
+
+    const UiDomNodeSnapshot* nVis = snap.FindById(StringView("btn_vis"));
+    const UiDomNodeSnapshot* nNone = snap.FindById(StringView("btn_none"));
+    const UiDomNodeSnapshot* nHidden = snap.FindById(StringView("btn_hidden"));
+    CHECK("MODEL-04", nVis != nullptr && nVis->visible && nVis->clickable);
+    CHECK("MODEL-04", nVis->hitRect.x == 20 && nVis->hitRect.y == 20 && nVis->hitRect.width == 160 &&
+                          nVis->hitRect.height == 48);
+    CHECK("MODEL-04", nNone != nullptr && !nNone->visible && !nNone->clickable);
+    CHECK("MODEL-04", nHidden != nullptr && !nHidden->visible && !nHidden->clickable);
+
+    // Click hidden (visibility:hidden) & display:none regions -> MUST reject and emit ZERO events!
+    CHECK("MODEL-04", ui.BeginStep(ctx, 1u).IsOk());
+    CHECK("MODEL-04", !ui.ProcessPointerClick(ctx, 100, 184).Value()); // inside #btn_hidden
+    CHECK("MODEL-04", !ui.ProcessPointerClick(ctx, 100, 114).Value()); // where #btn_none would be
+    CHECK("MODEL-04", ui.PendingActionEvents(ctx).IsEmpty());
+    CHECK("MODEL-04", ui.GetContextStats(ctx).hiddenClickRejections >= 1u);
+
+    // Click visible button -> accepted and emits event!
+    CHECK("MODEL-04", ui.ProcessPointerClick(ctx, nVis->hitRect.CenterX(), nVis->hitRect.CenterY()).Value());
+    CHECK("MODEL-04", ui.PendingActionEvents(ctx).Size() == 1u);
+    CHECK("MODEL-04", ui.PendingActionEvents(ctx)[0].arg.intValue == 1);
+
+    const uint64_t hiddenRej = ui.GetContextStats(ctx).hiddenClickRejections;
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        ++g_passedUnits;
+        printf("PASS MODEL-04 layout_ver=%llu visible=%u hidden_rejected=%llu\n",
+               static_cast<unsigned long long>(snap.layoutVersion), snap.visibleCount,
+               static_cast<unsigned long long>(hiddenRej));
+    }
+}
+
+// ---- HUD-01 & HUD-02: Chinese/ASCII pause menu @ tick 60, 120 zero-step frames, resume 61, key capture & modal ----
+void TestHUD01_And_HUD02() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("HUD-01", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    CHECK("HUD-01", ui.Initialize(cfg).IsOk());
+
+    const char* hudRcss =
+        "body { font-family: NovaCJK; font-size: 20px; width: 100%; height: 100%; }\n"
+        "#hud_top { display: block; position: absolute; left: 16px; top: 16px; width: 420px; height: 36px; }\n"
+        "#modal_backdrop { display: block; position: absolute; left: 0px; top: 0px; width: 720px; height: 1280px; background-color: rgba(0,0,0,160); }\n"
+        "#pause_box { display: block; position: absolute; left: 160px; top: 320px; width: 400px; height: 300px; background-color: #1f2b3d; }\n"
+        "#btn_sfx { display: block; position: absolute; left: 200px; top: 400px; width: 280px; height: 52px; }\n"
+        "#btn_resume { display: block; position: absolute; left: 200px; top: 472px; width: 280px; height: 52px; }\n";
+
+    const char* hudRml =
+        "<rml><head><link type=\"text/rcss\" href=\"pause.rcss\"/></head>"
+        "<body data-model=\"game_hud\">"
+        "<div id=\"hud_top\">\xE5\xBE\x97\xE5\x88\x86 {{ score }} | Tick {{ tick }} | SFX {{ sfx_label }}</div>"
+        "<div id=\"modal_backdrop\" data-if=\"paused\">"
+        "  <div id=\"pause_box\">\xE6\x9A\x82\xE5\x81\x9C\xE8\x8F\x9C\xE5\x8D\x95 PAUSE</div>"
+        "  <button id=\"btn_sfx\" data-event-click=\"toggle_sfx(1)\">\xE9\x9F\xB3\xE6\x95\x88\xE5\xBC\x80\xE5\x85\xB3 SFX</button>"
+        "  <button id=\"btn_resume\" data-event-click=\"resume_game(1)\">\xE7\xBB\xA7\xE7\xBB\xAD\xE6\xB8\xB8\xE6\x88\x8F Resume</button>"
+        "</div>"
+        "</body></rml>";
+
+    CHECK("HUD-01", ui.SetMemoryFile(StringView("pause.rcss"), StringView(hudRcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("hud_ctx"), 720, 1280, 1.0f).Value();
+    CHECK("HUD-01", ui.CreateDataModel(ctx, StringView("game_hud")).IsOk());
+    CHECK("HUD-01", ui.RegisterFieldInt32(ctx, StringView("game_hud"), StringView("score"), 0).IsOk());
+    CHECK("HUD-01", ui.RegisterFieldInt32(ctx, StringView("game_hud"), StringView("tick"), 0).IsOk());
+    CHECK("HUD-01", ui.RegisterFieldBool(ctx, StringView("game_hud"), StringView("paused"), false).IsOk());
+    CHECK("HUD-01", ui.RegisterFieldText(ctx, StringView("game_hud"), StringView("sfx_label"), StringView("ON")).IsOk());
+    CHECK("HUD-01", ui.BindActionCallback(ctx, StringView("game_hud"), StringView("toggle_sfx"), 301u).IsOk());
+    CHECK("HUD-01", ui.BindActionCallback(ctx, StringView("game_hud"), StringView("resume_game"), 302u).IsOk());
+
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, StringView(hudRml), StringView("pause.rml")).Value();
+    CHECK("HUD-01", ui.UpdateContext(ctx).IsOk());
+
+    constexpr uint32_t kKeyRight = 68u;
+    int32_t simTick = 0;
+    int32_t simScore = 0;
+    bool paused = false;
+    bool sfxOn = true;
+    int32_t gameplayClickThroughs = 0;
+
+    // Advance gameplay ticks 1..60.
+    for (int i = 1; i <= 60; ++i) {
+        simTick = i;
+        simScore += 5;
+        CHECK("HUD-01", ui.SetFieldInt32(ctx, StringView("game_hud"), StringView("tick"), simTick).IsOk());
+        CHECK("HUD-01", ui.SetFieldInt32(ctx, StringView("game_hud"), StringView("score"), simScore).IsOk());
+        CHECK("HUD-01", ui.UpdateContext(ctx, 1.0 / 60.0).IsOk());
+    }
+    CHECK("HUD-01", simTick == 60);
+
+    // Hold movement key BEFORE pausing, then enter pause at tick 60!
+    CHECK("HUD-02", ui.ProcessKeyEvent(ctx, kKeyRight, true).Value());
+    CHECK("HUD-02", ui.ConsumeGameplayKeyEdge(ctx, kKeyRight));
+
+    paused = true;
+    CHECK("HUD-01", ui.SetFieldBool(ctx, StringView("game_hud"), StringView("paused"), true).IsOk());
+    CHECK("HUD-02", ui.SetModalActive(ctx, true, StringView("modal_backdrop")).IsOk());
+    CHECK("HUD-01", ui.UpdateContext(ctx).IsOk());
+
+    UiDomSnapshot pauseSnap{};
+    CHECK("HUD-01", ui.CaptureDomSnapshot(ctx, doc, fx.allocator, pauseSnap).IsOk());
+    const UiDomNodeSnapshot* btnSfx = pauseSnap.FindById(StringView("btn_sfx"));
+    const UiDomNodeSnapshot* btnResume = pauseSnap.FindById(StringView("btn_resume"));
+    CHECK("HUD-01", btnSfx != nullptr && btnSfx->visible && btnSfx->clickable);
+    CHECK("HUD-01", btnResume != nullptr && btnResume->visible && btnResume->clickable);
+
+    // Run 120 consecutive ZERO-STEP frames while paused at tick 60!
+    int32_t sfxTogglesDuringPause = 0;
+    bool resumedFromUi = false;
+    for (int frame = 0; frame < 120; ++frame) {
+        // Simulation stays strictly frozen at tick 60 during zero-step frames!
+        CHECK("HUD-01", simTick == 60);
+        CHECK("HUD-01", ui.BeginStep(ctx, static_cast<uint64_t>(simTick)).IsOk());
+
+        // Frame 10: Click modal backdrop outside pause buttons -> MUST NOT pass through to gameplay!
+        if (frame == 10) {
+            const bool consumed = ui.ProcessPointerClick(ctx, 40, 1000).Value();
+            CHECK("HUD-02", consumed);
+            if (!consumed) {
+                ++gameplayClickThroughs;
+            }
+        }
+        // Frame 40: Toggle SFX button inside pause menu -> responsive during zero-step pause!
+        if (frame == 40) {
+            const bool consumed = ui.ProcessPointerClick(ctx, btnSfx->hitRect.CenterX(), btnSfx->hitRect.CenterY()).Value();
+            CHECK("HUD-01", consumed);
+            UiActionEvent evs[4]{};
+            const size_t n = ui.DrainActionEvents(ctx, Span<UiActionEvent>(evs, 4u));
+            for (size_t k = 0; k < n; ++k) {
+                if (evs[k].actionId == 301u) {
+                    sfxOn = !sfxOn;
+                    ++sfxTogglesDuringPause;
+                    CHECK("HUD-01",
+                          ui.SetFieldText(ctx, StringView("game_hud"), StringView("sfx_label"),
+                                          sfxOn ? StringView("ON") : StringView("OFF"))
+                              .IsOk());
+                }
+            }
+        }
+        // Frame 119: Click Resume button inside pause menu!
+        if (frame == 119) {
+            const bool consumed =
+                ui.ProcessPointerClick(ctx, btnResume->hitRect.CenterX(), btnResume->hitRect.CenterY()).Value();
+            CHECK("HUD-01", consumed);
+            UiActionEvent evs[4]{};
+            const size_t n = ui.DrainActionEvents(ctx, Span<UiActionEvent>(evs, 4u));
+            for (size_t k = 0; k < n; ++k) {
+                if (evs[k].actionId == 302u) {
+                    paused = false;
+                    resumedFromUi = true;
+                    CHECK("HUD-01", ui.SetFieldBool(ctx, StringView("game_hud"), StringView("paused"), false).IsOk());
+                    CHECK("HUD-02", ui.SetModalActive(ctx, false).IsOk());
+                }
+            }
+        }
+
+        CHECK("HUD-01", ui.UpdateContext(ctx, 1.0 / 60.0).IsOk());
+        fx.g2d.BeginFrame();
+        CHECK("HUD-01", ui.RenderContext(ctx, &fx.g2d).IsOk());
+    }
+
+    CHECK("HUD-01", sfxTogglesDuringPause == 1 && !sfxOn);
+    CHECK("HUD-01", resumedFromUi && !paused);
+    CHECK("HUD-02", gameplayClickThroughs == 0);
+    CHECK("HUD-02", ui.GetContextStats(ctx).modalBlockedClicks >= 1u);
+
+    // Resume simulation cleanly from tick 61, 62, 63!
+    // HUD-02: keyRight was STILL held across pause/resume -> MUST NOT emit a new edge until released & pressed again!
+    int32_t firstResumedTick = 0;
+    for (int step = 0; step < 3; ++step) {
+        ++simTick;
+        if (step == 0) {
+            firstResumedTick = simTick;
+            // Repeat key-down while still held -> suppressed!
+            CHECK("HUD-02", !ui.ProcessKeyEvent(ctx, kKeyRight, true).Value());
+            CHECK("HUD-02", !ui.ConsumeGameplayKeyEdge(ctx, kKeyRight));
+        } else if (step == 1) {
+            // Release key -> clears requiresRelease!
+            CHECK("HUD-02", !ui.ProcessKeyEvent(ctx, kKeyRight, false).Value());
+            CHECK("HUD-02", !ui.ConsumeGameplayKeyEdge(ctx, kKeyRight));
+        } else if (step == 2) {
+            // Press key again AFTER release -> emits fresh gameplay press edge!
+            CHECK("HUD-02", ui.ProcessKeyEvent(ctx, kKeyRight, true).Value());
+            CHECK("HUD-02", ui.ConsumeGameplayKeyEdge(ctx, kKeyRight));
+        }
+        CHECK("HUD-01", ui.SetFieldInt32(ctx, StringView("game_hud"), StringView("tick"), simTick).IsOk());
+        CHECK("HUD-01", ui.UpdateContext(ctx, 1.0 / 60.0).IsOk());
+    }
+
+    CHECK("HUD-01", firstResumedTick == 61 && simTick == 63);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        g_passedUnits += 2; // HUD-01 & HUD-02
+        printf("PASS HUD-01 pause_tick=60 zero_step_frames=120 resumed_tick=%d sfx_toggles=%d\n", firstResumedTick,
+               sfxTogglesDuringPause);
+        printf("PASS HUD-02 key_release_required=1 modal_click_through=0\n");
+    }
+}
+
+#include "c15_atlas.hpp"
+#include "c15_locale.hpp"
+#if defined(NOVA_UI_VERIFY_LOCALE)
+#include "c15_server.hpp"
+#endif
+#include "c15_cost.hpp"
+
+} // namespace
+
+int main() {
+    TestC15Atlas();
+    TestC15Locale();
+#if defined(NOVA_UI_VERIFY_LOCALE)
+    TestC15Server();
+#endif
+    TestC15Cost();
+    TestUI01();
+    TestUI02();
+    TestUI03();
+    TestGEOM01();
+    TestGEOM02();
+    TestGEOM03();
+    TestFONT01();
+    TestFONT02();
+    TestFONT03();
+    TestFONT04();
+    TestFONT05();
+    TestFONT06();
+    TestMODEL01();
+    TestMODEL02();
+    TestMODEL03();
+    TestMODEL04();
+    TestHUD01_And_HUD02();
+
+    printf("NOVA_UI_TESTS passed_units=%d/18 failures=%d\n", g_passedUnits, g_failures);
+    return (g_failures == 0 && g_passedUnits == 18) ? 0 : 1;
+}

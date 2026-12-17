@@ -1,0 +1,169 @@
+"""Private SPIRV-Cross C API access for exact sizes and combined sampler provenance."""
+import ctypes as ct
+import re
+
+from .request import ShaderError, STAGES
+
+# SPIRV-Cross C API controls and SPIR-V decorations from the pinned SDK.
+DEPTH, FLIP, VERSION, ES = 0x1000003, 0x1000004, 0x2000008, 0x2000009
+LOCATION, BINDING, SET = 30, 33, 34
+UBO, INPUT, OUTPUT = 1, 3, 4
+
+
+class Pair(ct.Structure):
+    _fields_ = [(field, ct.c_uint32) for field in ("combined", "image", "sampler")]
+
+
+class Resource(ct.Structure):
+    _fields_ = [("id", ct.c_uint32), ("base", ct.c_uint32), ("type", ct.c_uint32), ("name", ct.c_char_p)]
+
+
+class Cross:
+    def __init__(self, dll, binary, request):
+        self.lib = ct.CDLL(str(dll))
+        self.lib.spvc_context_get_last_error_string.restype = ct.c_char_p
+        self.lib.spvc_compiler_get_type_handle.restype = ct.c_void_p
+        self.lib.spvc_compiler_get_decoration.restype = ct.c_uint32
+        self.lib.spvc_compiler_set_name.restype = None
+        self.lib.spvc_context_destroy.restype = None
+        self.ctx = ct.c_void_p()
+        self.request = request
+        self.words = (ct.c_uint32 * (len(binary) // 4)).from_buffer_copy(binary)
+
+    def check(self, status):
+        if status:
+            reason = self.lib.spvc_context_get_last_error_string(self.ctx) if self.ctx else b"create context"
+            raise ShaderError("cross", (reason or b"unknown error").decode(), self.request.source)
+
+    def __enter__(self):
+        self.check(self.lib.spvc_context_create(ct.byref(self.ctx)))
+        return self
+
+    def __exit__(self, *_):
+        self.lib.spvc_context_destroy(self.ctx)
+
+    def compiler(self):
+        ir, compiler, options = ct.c_void_p(), ct.c_void_p(), ct.c_void_p()
+        lib = self.lib
+        self.check(lib.spvc_context_parse_spirv(self.ctx, self.words, ct.c_size_t(len(self.words)), ct.byref(ir)))
+        self.check(lib.spvc_context_create_compiler(self.ctx, 1, ir, 1, ct.byref(compiler)))
+        self.check(lib.spvc_compiler_create_compiler_options(compiler, ct.byref(options)))
+        self.check(lib.spvc_compiler_options_set_uint(options, VERSION, 300))
+        self.check(lib.spvc_compiler_options_set_bool(options, ES, 1))
+        if self.request.stage == "vertex":
+            self.check(lib.spvc_compiler_options_set_bool(options, DEPTH, 1))
+            self.check(lib.spvc_compiler_options_set_bool(options, FLIP, int(self.request.spec["surface"] == "fbo")))
+        self.check(lib.spvc_compiler_install_compiler_options(compiler, options))
+        return compiler
+
+    def sizes(self, compiler, type_key, length):
+        handle = ct.c_void_p(self.lib.spvc_compiler_get_type_handle(compiler, int(type_key.removeprefix("_"))))
+        if not handle:
+            raise ShaderError("reflection", f"unknown block {type_key}", self.request.source)
+        for index in range(length):
+            size = ct.c_size_t()
+            self.check(self.lib.spvc_compiler_get_declared_struct_member_size(compiler, handle, index, ct.byref(size)))
+            yield size.value
+
+    def resources(self, resources, kind):
+        values, count = ct.POINTER(Resource)(), ct.c_size_t()
+        self.check(self.lib.spvc_resources_get_resource_list_for_type(resources, kind, ct.byref(values), ct.byref(count)))
+        return values[:count.value]
+
+    def emit(self, compiler, rename):
+        lib = self.lib
+        resources = ct.c_void_p()
+        self.check(lib.spvc_compiler_create_shader_resources(compiler, ct.byref(resources)))
+        self.check(lib.spvc_compiler_build_combined_image_samplers(compiler))
+        pairs, count = ct.POINTER(Pair)(), ct.c_size_t()
+        self.check(lib.spvc_compiler_get_combined_image_samplers(compiler, ct.byref(pairs), ct.byref(count)))
+
+        def slot(resource):
+            return tuple(lib.spvc_compiler_get_decoration(compiler, resource, key) for key in (SET, BINDING))
+
+        pair_list = sorted((slot(p.image), slot(p.sampler), p.combined) for p in pairs[:count.value])
+        combined = []
+        for unit, (image, sampler, identifier) in enumerate(pair_list):
+            name = "novaTex_%d_%d_%d_%d" % (*image, *sampler)
+            if rename:
+                lib.spvc_compiler_set_name(compiler, identifier, name.encode())
+            combined.append(dict(image=list(image), sampler=list(sampler), uniform=name, textureUnit=unit))
+        blocks = []
+        for resource in sorted(self.resources(resources, UBO), key=lambda v: slot(v.id)):
+            group, binding = slot(resource.id)
+            name = f"NovaBlock_{group}_{binding}"
+            if rename:
+                lib.spvc_compiler_set_name(compiler, resource.base, name.encode())
+                lib.spvc_compiler_set_name(compiler, resource.id, f"novaUbo_{group}_{binding}".encode())
+            blocks.append(dict(group=group, binding=binding, block=name, uniformBlock=len(blocks)))
+        if rename:
+            for kind in (INPUT, OUTPUT):
+                for resource in self.resources(resources, kind):
+                    loc = lib.spvc_compiler_get_decoration(compiler, resource.id, LOCATION)
+                    varying = (kind == INPUT) == (self.request.stage == "fragment")
+                    prefix = "novaV" if varying else ("novaA" if kind == INPUT else "novaOut")
+                    lib.spvc_compiler_set_name(compiler, resource.id, f"{prefix}{loc}".encode())
+        data = ct.c_char_p()
+        self.check(lib.spvc_compiler_compile(compiler, ct.byref(data)))
+        return data.value.decode().replace("\r\n", "\n"), dict(uniformBlocks=blocks, combinedSamplers=combined)
+
+
+def export_es(tools, cross, manifest, folder):
+    request = cross.request
+    stage = request.stage
+    bindings = {(g["group"], e["binding"]): e for g in manifest["groups"] for e in g["entries"]}
+    if stage == "compute" or any("Storage" in e["type"] for e in bindings.values()):
+        raise ShaderError("webgl2", "compute and storage resources require a different target", request.source)
+    if manifest["pushConstants"] or any(e["count"] != 1 for e in bindings.values()):
+        raise ShaderError("webgl2", "push constants and descriptor arrays require explicit lowering", request.source)
+    flags = ["--es", "--version", "300"]
+    if stage == "vertex":
+        flags.append("--fixup-clipspace")
+        if request.spec["surface"] == "fbo":
+            flags.append("--flip-vert-y")
+    try:
+        cli = tools.run("spirv-cross", ["module.spv", *flags], folder, request.source)
+    except ShaderError as exc:
+        raise ShaderError("webgl2", str(exc), request.source) from exc
+    original, original_map = cross.emit(cross.compiler(), False)
+    # CLI assigns friendly names to synthetic uniforms while the C API uses
+    # numeric IDs. Compare the *whole* token stream modulo this bijection.
+    sampler_decl = r"\buniform\s+(?:\w+\s+)?[iu]?sampler\w*\s+(\w+);"
+    left, right = re.findall(sampler_decl, original), re.findall(sampler_decl, cli)
+    if len(left) != len(right) or len(set(left)) != len(left) or len(set(right)) != len(right):
+        raise ShaderError("webgl2", "non-bijective combined sampler names", request.source)
+    names = dict(zip(left, right))
+    original = re.sub(r"\b\w+\b", lambda m: names.get(m[0], m[0]), original)
+    if original.split() != cli.split():
+        raise ShaderError("webgl2", "SPIRV-Cross CLI/library translation mismatch", request.source)
+    source, remap = cross.emit(cross.compiler(), True)
+    if remap != original_map or not source.startswith("#version 300 es\n"):
+        raise ShaderError("webgl2", "unstable remap or wrong GLSL profile", request.source)
+    # ESSL 300 has no layout(binding=...). The link-time API consumes this explicit map.
+    if re.search(r"\blayout\s*\([^)]*\bbinding\s*=", source) or re.search(r"^#extension ", source, re.M):
+        raise ShaderError("webgl2", "unapproved extension or binding qualifier", request.source)
+    source = re.sub(r"^precision \w+ (?:float|int);\n", "", source, flags=re.M)
+    source = source.replace("#version 300 es\n", "#version 300 es\nprecision highp float;\nprecision highp int;\n", 1)
+    seen = set()
+    for block in remap["uniformBlocks"]:
+        key = block["group"], block["binding"]
+        if bindings.get(key, {}).get("type") != "UniformBuffer" or not re.search(
+                rf"\buniform\s+{block['block']}\s*\{{", source):
+            raise ShaderError("webgl2", f"uniform block mismatch {key}", request.source)
+        seen.add(key)
+    for pair in remap["combinedSamplers"]:
+        for field, descriptor in (("image", "SampledTexture"), ("sampler", "Sampler")):
+            key = tuple(pair[field])
+            if bindings.get(key, {}).get("type") != descriptor:
+                raise ShaderError("webgl2", f"sampler mapping mismatch {key}", request.source)
+            seen.add(key)
+        if not re.search(rf"\buniform\s+(?:\w+\s+)?[iu]?sampler\w*\s+{pair['uniform']};", source):
+            raise ShaderError("webgl2", "combined sampler declaration missing", request.source)
+    if seen != set(bindings) or len(remap["combinedSamplers"]) > 16:
+        raise ShaderError("webgl2", "unmapped descriptors or texture unit overflow", request.source)
+    remap.update(fixupClipspace=stage == "vertex", flipVertY="--flip-vert-y" in flags)
+    manifest["backendBindingRemap"] = remap
+    name = f"web.{STAGES[stage]}"
+    (folder / name).write_bytes(source.encode())
+    tools.run("glslangValidator", ["-S", STAGES[stage], name], folder, request.source)
+    return source.encode()

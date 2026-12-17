@@ -1,0 +1,5 @@
+key,text,args,note
+ui.title,星辰二维竞技场,,Main HUD title
+ui.score,"得分: {score}",score:number,Score HUD readout
+ui.hit,点击得分,,Primary score button
+ui.restart,再来一局,,Restart button

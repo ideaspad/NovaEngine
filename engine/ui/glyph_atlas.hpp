@@ -1,0 +1,423 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "device/device.hpp"
+#include "device/handles.hpp"
+#include "device/rhi_types.hpp"
+#include "hash/flat_hash_map.hpp"
+#include "hash/hash.hpp"
+#include "memory/allocator.hpp"
+#include "sequence/array.hpp"
+#include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
+#include "sequence/span.hpp"
+#include "text/string_view.hpp"
+
+namespace nova::ui {
+
+inline constexpr uint32_t kGlyphAtlasPaddingPx = 1u;
+inline constexpr uint32_t kDefaultAtlasPageWidth = 1024u;
+inline constexpr uint32_t kDefaultAtlasPageHeight = 1024u;
+inline constexpr uint32_t kDefaultAtlasMaxPages = 2u;
+inline constexpr uint32_t kMaxAtlasPagesHardLimit = 4u;
+
+enum class GlyphRasterizerBackend : uint8_t {
+    DesktopDeterministic = 0,
+    WebCanvasAdapter = 1,
+    // Value 2 reserved (retired MiniGameCanvasAdapter under ADR-0020).
+    // Value 3 reserved (retired under ADR-0021).
+};
+
+struct GlyphKey {
+    uint32_t fontFamilyHash = 0;
+    uint32_t codepoint = 0;
+    uint16_t pixelSize = 20;
+    uint16_t weight = 400;
+    uint16_t scaleMilli = 1000;
+    uint8_t style = 0;
+    uint8_t fontVersion = 1;
+
+    [[nodiscard]] constexpr bool operator==(const GlyphKey& other) const noexcept {
+        return fontFamilyHash == other.fontFamilyHash && codepoint == other.codepoint &&
+               pixelSize == other.pixelSize && weight == other.weight && scaleMilli == other.scaleMilli &&
+               style == other.style && fontVersion == other.fontVersion;
+    }
+    [[nodiscard]] constexpr bool operator!=(const GlyphKey& other) const noexcept { return !(*this == other); }
+};
+
+[[nodiscard]] inline uint64_t HashKey(const GlyphKey& key) noexcept {
+    const uint64_t words[2] = {
+        (static_cast<uint64_t>(key.fontFamilyHash) << 32u) | static_cast<uint64_t>(key.codepoint),
+        (static_cast<uint64_t>(key.pixelSize) << 48u) | (static_cast<uint64_t>(key.weight) << 32u) |
+            (static_cast<uint64_t>(key.scaleMilli) << 16u) | (static_cast<uint64_t>(key.style) << 8u) |
+            static_cast<uint64_t>(key.fontVersion),
+    };
+    return Hash64(words, sizeof(words), UINT64_C(0x474C5950));
+}
+
+struct FontFaceMetrics {
+    int32_t pixelSize = 20;
+    float scale = 1.0f;
+    float ascent = 16.0f;
+    float descent = 4.0f;
+    float lineSpacing = 24.0f;
+    float xHeight = 11.0f;
+    float underlinePosition = 2.0f;
+    float underlineThickness = 1.0f;
+    uint32_t actualFontId = 1;
+};
+
+struct GlyphRasterizeRequest {
+    StringView family{};
+    uint32_t fontFamilyHash = 0;
+    uint32_t codepoint = 0;
+    uint16_t pixelSize = 20;
+    uint16_t weight = 400;
+    float scale = 1.0f;
+    uint8_t style = 0;
+};
+
+struct RasterizedGlyphInfo {
+    int32_t advancePx = 0;
+    int32_t bitmapWidth = 0;
+    int32_t bitmapHeight = 0;
+    int32_t bearingX = 0;
+    int32_t bearingY = 0;
+    uint32_t actualFontId = 0;
+    float actualScale = 1.0f;
+    bool found = false;
+    bool hostFailed = false;
+    bool isWhitespace = false;
+};
+
+// Host-pluggable glyph rasterizer interface (FONT-02 / FONT-03).
+class IGlyphRasterizer {
+public:
+    virtual ~IGlyphRasterizer() = default;
+
+    [[nodiscard]] virtual GlyphRasterizerBackend BackendKind() const noexcept = 0;
+    [[nodiscard]] virtual FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
+                                                           float scale) const noexcept = 0;
+    // Writes R8 coverage pixels row-major into outR8Pixels (width * height bytes).
+    // Returns true if glyph metrics & bitmap were produced (even for whitespace where width==0);
+    // returns false when missing (found=false) or host failed (hostFailed=true).
+    [[nodiscard]] virtual bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
+                                              RasterizedGlyphInfo& outInfo) noexcept = 0;
+};
+
+[[nodiscard]] bool IsCjkCodepoint(uint32_t cp) noexcept;
+[[nodiscard]] bool IsAsciiPrintable(uint32_t cp) noexcept;
+[[nodiscard]] bool IsLineBreakableAfter(uint32_t cp) noexcept;
+
+// Synthetic test fixture. The generated patterns have no relationship to real glyph outlines.
+class DesktopGlyphRasterizer final : public IGlyphRasterizer {
+public:
+    static constexpr size_t kMaxBlockedCodepoints = 128;
+
+    DesktopGlyphRasterizer() noexcept = default;
+    ~DesktopGlyphRasterizer() override = default;
+
+    [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override {
+        return GlyphRasterizerBackend::DesktopDeterministic;
+    }
+    [[nodiscard]] FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
+                                                   float scale) const noexcept override;
+    [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
+                                      RasterizedGlyphInfo& outInfo) noexcept override;
+
+    void SetCodepointBlocked(uint32_t codepoint, bool blocked) noexcept;
+    [[nodiscard]] bool IsCodepointBlocked(uint32_t codepoint) const noexcept;
+    void ClearBlockedCodepoints() noexcept { m_blockedCount = 0; }
+    void SetFontMissing(bool missing) noexcept { m_fontMissing = missing; }
+    [[nodiscard]] bool IsFontMissing() const noexcept { return m_fontMissing; }
+
+private:
+    FixedArray<uint32_t, kMaxBlockedCodepoints> m_blocked{};
+    size_t m_blockedCount = 0;
+    bool m_fontMissing = false;
+};
+
+using CanvasHostRasterizeFn = bool (*)(void* userData, const GlyphRasterizeRequest& request,
+                                       Span<uint8_t> outR8Pixels, RasterizedGlyphInfo& outInfo) noexcept;
+
+// Browser Canvas 2D scale-aware glyph rasterizer adapter (FONT-03).
+class CanvasGlyphRasterizer final : public IGlyphRasterizer {
+public:
+    static constexpr size_t kMaxFailingCodepoints = 64;
+
+    explicit CanvasGlyphRasterizer(GlyphRasterizerBackend kind = GlyphRasterizerBackend::WebCanvasAdapter,
+                                   float canvasScale = 1.0f) noexcept
+        : m_backendKind(kind), m_canvasScale(canvasScale > 0.25f ? canvasScale : 1.0f) {}
+    ~CanvasGlyphRasterizer() override = default;
+
+    [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override {
+        return m_hostFn ? m_backendKind : GlyphRasterizerBackend::DesktopDeterministic;
+    }
+    [[nodiscard]] FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
+                                                   float scale) const noexcept override;
+    [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
+                                      RasterizedGlyphInfo& outInfo) noexcept override;
+
+    void SetCanvasScale(float scale) noexcept { m_canvasScale = scale > 0.25f ? scale : 1.0f; }
+    [[nodiscard]] float CanvasScale() const noexcept { return m_canvasScale; }
+    void SetHostCallback(CanvasHostRasterizeFn fn, void* userData) noexcept {
+        m_hostFn = fn;
+        m_hostUserData = userData;
+    }
+    void SetCodepointHostFailure(uint32_t codepoint, bool fail) noexcept;
+    void SetForceEmptyBitmap(bool empty) noexcept { m_forceEmptyBitmap = empty; }
+    [[nodiscard]] uint64_t HostCallCount() const noexcept { return m_hostCallCount; }
+
+private:
+    GlyphRasterizerBackend m_backendKind = GlyphRasterizerBackend::WebCanvasAdapter;
+    float m_canvasScale = 1.0f;
+    CanvasHostRasterizeFn m_hostFn = nullptr;
+    void* m_hostUserData = nullptr;
+    FixedArray<uint32_t, kMaxFailingCodepoints> m_failingCodepoints{};
+    size_t m_failingCount = 0;
+    bool m_forceEmptyBitmap = false;
+    uint64_t m_hostCallCount = 0;
+};
+
+// Browser Canvas 2D host callback & rasterizer adapter (FONT-03, Emscripten Web).
+// Public header exposes zero Emscripten, RmlUi, or STL dependencies (ADR-0012).
+// On non-Emscripten targets or JS runtimes without OffscreenCanvas/HTMLCanvasElement,
+// IsWebCanvasGlyphAvailable() returns false and callbacks report hostFailed cleanly.
+[[nodiscard]] bool IsWebCanvasGlyphAvailable() noexcept;
+
+[[nodiscard]] bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest& request,
+                                                  Span<uint8_t> outR8Pixels,
+                                                  RasterizedGlyphInfo& outInfo) noexcept;
+
+// Attaches WebCanvasHostRasterizeCallback to an existing CanvasGlyphRasterizer via SetHostCallback.
+// Returns true when the browser Canvas 2D host is available and attached.
+[[nodiscard]] bool AttachWebCanvasGlyphCallback(CanvasGlyphRasterizer& rasterizer) noexcept;
+
+// Browser Canvas 2D glyph rasterizer (OffscreenCanvas / HTMLCanvasElement) backed by
+// CanvasGlyphRasterizer + WebCanvasHostRasterizeCallback.
+// Supply via UiSystemConfig::rasterizer before initialization. The owner must outlive UiSystem.
+class WebCanvasGlyphRasterizer final : public IGlyphRasterizer {
+public:
+    explicit WebCanvasGlyphRasterizer(float canvasScale = 1.0f) noexcept;
+    ~WebCanvasGlyphRasterizer() override = default;
+    WebCanvasGlyphRasterizer(const WebCanvasGlyphRasterizer&) = delete;
+    WebCanvasGlyphRasterizer& operator=(const WebCanvasGlyphRasterizer&) = delete;
+
+    [[nodiscard]] GlyphRasterizerBackend BackendKind() const noexcept override;
+    [[nodiscard]] FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
+                                                   float scale) const noexcept override;
+    [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
+                                      RasterizedGlyphInfo& outInfo) noexcept override;
+
+    void SetCanvasScale(float scale) noexcept;
+    [[nodiscard]] float CanvasScale() const noexcept;
+    [[nodiscard]] bool IsHostAvailable() const noexcept;
+    [[nodiscard]] uint64_t HostCallCount() const noexcept;
+
+private:
+    CanvasGlyphRasterizer m_inner;
+    bool m_hostAttached = false;
+};
+
+struct AtlasDirtyRect {
+    uint32_t pageIndex = 0;
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+struct AtlasGlyphEntry {
+    GlyphKey key{};
+    uint32_t pageIndex = 0;
+    uint32_t pageGeneration = 0;
+    uint32_t atlasX = 0;
+    uint32_t atlasY = 0;
+    int32_t advancePx = 0;
+    int32_t bitmapWidth = 0;
+    int32_t bitmapHeight = 0;
+    int32_t bearingX = 0;
+    int32_t bearingY = 0;
+    uint32_t actualFontId = 0;
+    float actualScale = 1.0f;
+    bool isPlaceholder = false;
+    bool isWhitespace = false;
+    bool uploadComplete = false;
+};
+
+struct GlyphAtlasConfig {
+    uint32_t pageWidth = kDefaultAtlasPageWidth;
+    uint32_t pageHeight = kDefaultAtlasPageHeight;
+    uint32_t maxPages = kDefaultAtlasMaxPages;
+    uint32_t paddingPx = kGlyphAtlasPaddingPx;
+};
+
+struct GlyphAtlasStats {
+    uint32_t pageWidth = 0;
+    uint32_t pageHeight = 0;
+    uint32_t maxPages = 0;
+    uint32_t activePageCount = 0;
+    uint32_t paddingPx = 0;
+    uint32_t liveGlyphCount = 0;
+    uint32_t peakGlyphCount = 0;
+    uint64_t glyphsRasterized = 0;
+    uint64_t missingCodepointCount = 0;
+    uint64_t atlasFullCount = 0;
+    uint64_t hostRasterizeFailureCount = 0;
+    uint64_t uploadPendingCount = 0;
+    uint64_t placeholderFallbackCount = 0;
+    uint64_t pagesEvicted = 0;
+    uint64_t pageGenerationBumps = 0;
+    uint64_t inFlightEvictionBlockedCount = 0;
+    uint64_t dirtyUploadCount = 0;
+    uint64_t dirtyUploadBytes = 0;
+    uint64_t lastDirtyUploadBytes = 0;
+    uint64_t refilledGlyphCount = 0;
+    uint64_t atlasVersion = 1;
+    uint64_t pageSampleSubmissions = 0;
+    uint64_t rejectedPageSubmissions = 0;
+    uint64_t readerEvictionBlockedCount = 0;
+};
+
+struct AtlasPageInfo {
+    uint32_t pageIndex = 0;
+    uint32_t pageGeneration = 0;
+    uint64_t lastUsedFrame = 0;
+    rhi::TextureHandle rhiTexture{};
+    rhi::SubmissionToken lastSubmittedToken{};
+    bool active = false;
+    bool pinnedInFrame = false;
+    bool dirty = false;
+    AtlasDirtyRect dirtyRect{};
+    uint32_t glyphCount = 0;
+    // lastSubmittedToken tracks sampling. Uploads have an independent fence.
+    rhi::SubmissionToken lastUploadToken{};
+    uint32_t pendingReaders = 0;
+};
+
+// Multi-page R8Unorm Shelf-Skyline dynamic glyph atlas with 1px padding,
+// dirty-rect partial upload tracking, and in-flight-safe LRU eviction (FONT-04, FONT-05).
+class DynamicGlyphAtlas {
+public:
+    static constexpr size_t kMaxShelvesPerPage = 256;
+
+    DynamicGlyphAtlas() noexcept = default;
+    ~DynamicGlyphAtlas();
+    DynamicGlyphAtlas(const DynamicGlyphAtlas&) = delete;
+    DynamicGlyphAtlas& operator=(const DynamicGlyphAtlas&) = delete;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const GlyphAtlasConfig& config,
+                                          rhi::IDevice* device = nullptr) noexcept;
+    void Shutdown() noexcept;
+
+    // Rebinds RHI textures after device epoch change/rebuild (GEOM-03 / FONT-05).
+    [[nodiscard]] Result<void> RebindDevice(rhi::IDevice* newDevice) noexcept;
+
+    void BeginFrame(uint64_t frameIndex) noexcept;
+    // UI owner thread. Retain a layout or recorded draw until it is discarded or
+    // all of its successful submits have been reported. Pins survive BeginFrame.
+    [[nodiscard]] bool PinPage(uint32_t pageIndex, uint32_t pageGeneration) noexcept;
+    void UnpinPage(uint32_t pageIndex, uint32_t pageGeneration) noexcept;
+    // A successful submit does not release a pin. Report every submitted chunk
+    // even on partial failure. Out-of-order delivery cannot shorten the fence.
+    [[nodiscard]] bool NotifyPageSubmitted(uint32_t pageIndex, uint32_t pageGeneration,
+                                           rhi::SubmissionToken token) noexcept;
+    // For synchronous callers that own the current generation only.
+    void NotifyPageSubmitted(uint32_t pageIndex, rhi::SubmissionToken token) noexcept;
+
+    // Resolves or rasterizes a glyph. Never evicts a page pinned in the current frame or in-flight on GPU.
+    // Sets outPageEvicted = true when an idle LRU page was evicted and its pageGeneration incremented.
+    [[nodiscard]] AtlasGlyphEntry ResolveGlyph(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
+                                               bool* outPageEvicted = nullptr) noexcept;
+
+    // Invalidates cached entries matching a codepoint (e.g., when recovering from missing/host failure).
+    // Returns number of entries removed.
+    [[nodiscard]] uint32_t InvalidateCodepoint(uint32_t codepoint) noexcept;
+
+    // Uploads ONLY dirty sub-rectangles to RHI R8Unorm textures via staging buffer + CopyBufferToTexture.
+    // Returns the number of dirty pages and a distinct upload token when submitted.
+    [[nodiscard]] Result<uint32_t> FlushDirtyUploads(rhi::SubmissionToken* outToken = nullptr) noexcept;
+
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] const GlyphAtlasStats& Stats() const noexcept { return m_stats; }
+    [[nodiscard]] AtlasPageInfo GetPageInfo(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] Span<const uint8_t> PagePixelsR8(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] Span<const AtlasDirtyRect> LastFlushedDirtyRects() const noexcept {
+        return m_lastFlushedRects.AsSpan();
+    }
+    [[nodiscard]] uint32_t PageGeneration(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] bool IsPageInFlight(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] uint32_t InFlightPageCount() const noexcept;
+    [[nodiscard]] uint64_t AtlasVersion() const noexcept { return m_stats.atlasVersion; }
+    [[nodiscard]] uint32_t PlaceholderPageIndex() const noexcept { return 0; }
+    [[nodiscard]] AtlasGlyphEntry MakePlaceholderEntry(const GlyphKey& key, uint16_t pixelSize,
+                                                       float scale) const noexcept;
+
+private:
+    struct Shelf {
+        uint32_t y = 0;
+        uint32_t height = 0;
+        uint32_t cursorX = 0;
+    };
+
+    struct Page {
+        uint32_t pageIndex = 0;
+        uint32_t pageGeneration = 0;
+        uint64_t lastUsedFrame = 0;
+        rhi::TextureHandle rhiTexture{};
+        rhi::SubmissionToken lastSubmittedToken{};
+        rhi::SubmissionToken lastUploadToken{};
+        uint32_t pendingReaders = 0;
+        bool active = false;
+        bool pinnedInFrame = false;
+        bool dirty = false;
+        uint32_t dirtyMinX = 0;
+        uint32_t dirtyMinY = 0;
+        uint32_t dirtyMaxX = 0;
+        uint32_t dirtyMaxY = 0;
+        uint32_t nextShelfY = 0;
+        uint32_t glyphCount = 0;
+        Array<Shelf> shelves;
+        Array<uint8_t> pixelsR8;
+    };
+
+    [[nodiscard]] bool IsUploadComplete(const Page& page) const noexcept;
+    [[nodiscard]] Result<rhi::TextureHandle> AllocatePageTexture(rhi::IDevice& device) const noexcept;
+    [[nodiscard]] Result<void> CreatePageTexture(Page& page) noexcept;
+    void DestroyPageTexture(Page& page) noexcept;
+    void ResetPageLayout(Page& page, bool reservePlaceholder) noexcept;
+    void WritePlaceholderIntoPage0() noexcept;
+    [[nodiscard]] bool TryPackInPage(Page& page, uint32_t width, uint32_t height, uint32_t& outX,
+                                     uint32_t& outY) noexcept;
+    void BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY, uint32_t width, uint32_t height,
+                         Span<const uint8_t> srcR8) noexcept;
+    [[nodiscard]] int32_t FindEvictablePage(uint32_t width, uint32_t height) const noexcept;
+    void EvictPage(uint32_t pageIndex) noexcept;
+
+    AllocatorContext m_allocator{};
+    GlyphAtlasConfig m_config{};
+    rhi::IDevice* m_device = nullptr;
+    uint32_t m_deviceEpoch = 0;
+    bool m_initialized = false;
+    uint64_t m_currentFrame = 1;
+
+    FixedArray<Page, kMaxAtlasPagesHardLimit> m_pages{};
+    FlatHashMap<GlyphKey, AtlasGlyphEntry> m_glyphMap;
+    Array<GlyphKey> m_liveKeys;
+    Array<uint8_t> m_scratchPixels;
+    Array<AtlasDirtyRect> m_lastFlushedRects;
+    rhi::BufferHandle m_stagingBuffer{};
+    uint64_t m_stagingCapacity = 0;
+
+    // Reserved placeholder slot in page 0 (never overwritten by shelf packing).
+    uint32_t m_placeholderX = 1;
+    uint32_t m_placeholderY = 1;
+    uint32_t m_placeholderW = 14;
+    uint32_t m_placeholderH = 14;
+
+    GlyphAtlasStats m_stats{};
+};
+
+} // namespace nova::ui

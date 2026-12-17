@@ -1,0 +1,146 @@
+#pragma once
+#include "graph.hpp"
+#include <atomic>
+
+namespace nova::jobs {
+// Mark caller-held critical sections that cannot safely enter a pool barrier.
+class NoWaitScope {
+public:
+    NoWaitScope();
+    ~NoWaitScope();
+    NoWaitScope(const NoWaitScope&) = delete;
+    NoWaitScope& operator=(const NoWaitScope&) = delete;
+};
+struct Identity {
+    uint64_t session = 0;
+    uint64_t world = 0;
+    uint64_t request = 0;
+    uint64_t version = 0;
+    bool operator==(const Identity&) const = default;
+};
+struct Metrics {
+    unsigned claimed = 0;
+    unsigned returned = 0;
+    unsigned stolen = 0;
+    unsigned peakReady = 0;
+    uint64_t sleeps = 0;
+    uint64_t wakes = 0;
+    uint64_t emptyWakes = 0;
+    unsigned completion[kMaxNodes]{};
+};
+// The owner submits and drains one graph at a time. Workers borrow context until Wait.
+// Work writes isolated candidates. Release runs once per claim, including failed claims.
+class JobSystem {
+public:
+    using Work = Result<void> (*)(void*, unsigned);
+    using Release = void (*)(void*, unsigned);
+    JobSystem();
+    ~JobSystem();
+    void Close();
+    [[nodiscard]] bool Stop();
+    JobSystem(const JobSystem&) = delete;
+    JobSystem& operator=(const JobSystem&) = delete;
+    [[nodiscard]] Result<void> Start(AllocatorContext allocator, unsigned requested);
+    [[nodiscard]] Result<void> Submit(const Plan& plan, Identity ticket, Work work, void* context,
+                                      Release release = nullptr);
+    [[nodiscard]] Result<bool> Pump(unsigned budget);
+    [[nodiscard]] Result<void> Wait(Identity expected);
+    [[nodiscard]] Result<void> CancelAndDrain();
+    [[nodiscard]] unsigned Workers() const {
+        return m_workers;
+    }
+    [[nodiscard]] Metrics Last() const {
+        return m_last;
+    }
+    [[nodiscard]] Metrics Progress() const;
+    [[nodiscard]] bool CancellationRequested() const;
+    [[nodiscard]] bool Busy() const {
+        return m_active;
+    }
+
+private:
+    friend class Batch;
+    struct Pool;
+    Unique<Pool> m_pool;
+    Plan m_plan;
+    Metrics m_current{};
+    Metrics m_last{};
+    Identity m_ticket{};
+    Work m_work = nullptr;
+    Release m_release = nullptr;
+    void* m_context = nullptr;
+    FixedArray<Error, kMaxNodes> m_errors;
+    std::atomic<unsigned> m_remaining{0};
+    std::atomic<unsigned> m_dependencies[kMaxNodes]{};
+    unsigned m_workers = 0;
+    unsigned m_ready = 0;
+    unsigned m_running = 0;
+    bool m_active = false;
+    bool m_started = false;
+    bool m_closed = false;
+    bool m_cancel = false;
+    bool m_failed = false;
+    void Enqueue(unsigned node, unsigned owner);
+    unsigned Claim(unsigned worker);
+    void Execute(unsigned node);
+    unsigned Complete(unsigned node, unsigned worker);
+    void Worker(unsigned index);
+};
+
+struct Chunk {
+    unsigned start = 0;
+    unsigned count = 0;
+};
+struct Fact {
+    uint64_t tick = 0;
+    uint32_t phase = 0;
+    uint32_t producerOrder = 0;
+    uint64_t sourceKey = 0;
+    uint32_t ordinal = 0;
+    bool operator==(const Fact&) const = default;
+    bool Before(const Fact& other) const;
+};
+struct Output {
+    uint32_t value = 0;
+    Fact fact{};
+};
+// Input and staged results are owned by the batch. The job system outlives the batch.
+// Finish or cancel outside critical sections, on the submitting thread.
+// Inputs are frozen before dispatch. Only Finish can publish caller-visible bytes.
+class Batch {
+public:
+    using Transform = Result<void> (*)(void*, unsigned, Chunk, Span<const uint32_t>, Span<Output>);
+    explicit Batch(AllocatorContext allocator) : m_frozen(allocator), m_staged(allocator) {}
+    ~Batch();
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+    [[nodiscard]] Result<void> ParallelFor(JobSystem& jobs, Identity ticket, Span<const uint32_t> input,
+                                           unsigned resultSlots, Transform transform, void* context,
+                                           unsigned grain = 256);
+    // Owner-only. Freeze the entire input and dispatch up to slotsPerWave (1..kMaxNodes) chunks.
+    // Finish synchronously drives remaining waves. Chunks() and pool metrics describe one wave.
+    // Transform receives a global chunk index and input offset. Context must outlive Finish/Cancel.
+    // Transform must have no externally visible side effects. Only the final result can publish.
+    [[nodiscard]] Result<void> ParallelForWaves(JobSystem& jobs, Identity ticket, Span<const uint32_t> input,
+                                                unsigned slotsPerWave, Transform transform, void* context,
+                                                unsigned grain = 256);
+    [[nodiscard]] Result<void> Finish(Identity current, Span<uint32_t> values, Span<Fact> sorted);
+    [[nodiscard]] Result<void> Cancel();
+    [[nodiscard]] Span<const Chunk> Chunks() const {
+        return m_chunks.AsSpan().First(m_count);
+    }
+
+private:
+    static Result<void> Run(void* state, unsigned node);
+    [[nodiscard]] Result<void> SubmitWave(JobSystem& jobs, Identity ticket, unsigned slots);
+    Array<uint32_t> m_frozen;
+    Array<Output> m_staged;
+    FixedArray<Chunk, kMaxNodes> m_chunks;
+    unsigned m_count = 0;
+    unsigned m_firstNode = 0;
+    unsigned m_grain = 0;
+    Transform m_transform = nullptr;
+    void* m_context = nullptr;
+    JobSystem* m_jobs = nullptr;
+};
+} // namespace nova::jobs

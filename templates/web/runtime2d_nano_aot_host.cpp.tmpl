@@ -1,0 +1,728 @@
+// Private Standalone Nano AOT script host bridge for Web Runtime-2D (ADR-0012 compliant).
+// Vendor daScript Nano headers stay confined to this private TU; zero STL containers/strings,
+// zero C++ exceptions, and zero compiler frontend symbols.
+
+#include "runtime2d_nano_aot_host.hpp"
+
+#include "daScript/nano_print.h"
+#include "nova_project_rules.das.h"
+
+#include <new>
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static_assert(DAS_ENABLE_EXCEPTIONS == 0, "libDaScriptNano shadow das_config.h must disable exceptions");
+
+namespace nova::web_r2d {
+namespace {
+
+using namespace nova;
+using namespace nova::runtime2d;
+using GenCtx = das::nova_runtime2d::Runtime2DStepCtx;
+using GenStandalone = das::ctx_nova_project_rules::Standalone;
+static_assert(kMaxScriptFields == 16u, "Keep field capacity in sync with runtime2d_nano_aot_module.das");
+
+template <typename TStandalone, typename TCtx>
+concept HasOnStep = requires(TStandalone& s, TCtx& c) {
+    s.on_step(c);
+};
+
+template <typename TStandalone, typename TCtx>
+concept HasOnReset = requires(TStandalone& s, TCtx& c) {
+    s.on_reset(c);
+};
+
+static_assert(HasOnStep<GenStandalone, GenCtx>, "Nano AOT project script must export on_step(var ctx: Runtime2DStepCtx)");
+
+void QuietNanoPrint(const char* /*text*/) {
+}
+
+void CopyBoundedUtf8(char* dst, size_t cap, const char* src) noexcept {
+    if (dst == nullptr || cap == 0u) {
+        return;
+    }
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t len = strlen(src);
+    size_t n = len < (cap - 1u) ? len : (cap - 1u);
+    while (n > 0u && n < len && (static_cast<unsigned char>(src[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    if (n > 0u) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
+}
+
+[[nodiscard]] Error MakeAotScriptError(ErrorCode code, const char* message, uint32_t pos = 0u) noexcept {
+    return Error{code, StringView("Runtime2D.NanoAot"), StringView(message), pos};
+}
+
+[[nodiscard]] const ScriptFieldDesc* FindSchemaField(const ScriptFieldSchemaDesc& schema, uint64_t id) noexcept {
+    const uint32_t n = schema.fieldCount <= kMaxScriptFields ? schema.fieldCount : kMaxScriptFields;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (schema.fields[i].stableFieldId == id) {
+            return &schema.fields[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool IsSchemaTombstone(const ScriptFieldSchemaDesc& schema, uint64_t id) noexcept {
+    if (id == 0u) {
+        return false;
+    }
+    const uint32_t n = schema.tombstoneCount <= kMaxScriptTombstones ? schema.tombstoneCount : kMaxScriptTombstones;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (schema.tombstoneFieldIds[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] Result<void> ValidateSchemaDesc(const ScriptFieldSchemaDesc& schema, char* diag, size_t diagCap) noexcept {
+    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos) noexcept {
+        CopyBoundedUtf8(diag, diagCap, msg);
+        return Result<void>::Failure(MakeAotScriptError(code, msg, pos));
+    };
+    if (schema.typeGuid == 0u) {
+        return fail(ErrorCode::InvalidArgument, "script field schema missing non-zero TypeGUID", 20u);
+    }
+    if (schema.fieldCount > kMaxScriptFields) {
+        return fail(ErrorCode::OutOfCapacity, "script field schema exceeds 16-field limit", 17u);
+    }
+    if (schema.tombstoneCount > kMaxScriptTombstones) {
+        return fail(ErrorCode::OutOfCapacity, "script field schema tombstone count exceeded", 21u);
+    }
+    for (uint32_t i = 0u; i < schema.tombstoneCount; ++i) {
+        const uint64_t tomb = schema.tombstoneFieldIds[i];
+        if (tomb == 0u) {
+            return fail(ErrorCode::InvalidArgument, "script field schema has zero tombstoneFieldId", 22u);
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (schema.tombstoneFieldIds[j] == tomb) {
+                return fail(ErrorCode::AlreadyExists, "duplicate tombstoneFieldId in script field schema", 23u);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < schema.fieldCount; ++i) {
+        const ScriptFieldDesc& f = schema.fields[i];
+        if (f.stableFieldId == 0u) {
+            return fail(ErrorCode::InvalidArgument, "script field schema has zero stableFieldId", 24u);
+        }
+        if ((f.flags & ScriptFieldTransient) != 0u && (f.flags & ScriptFieldSave) != 0u) {
+            return fail(ErrorCode::InvalidArgument, "script field combines Transient and Save", 25u);
+        }
+        if (IsSchemaTombstone(schema, f.stableFieldId)) {
+            return fail(ErrorCode::IncompatibleContent, "script field schema reuses tombstoneFieldId", 26u);
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (schema.fields[j].stableFieldId == f.stableFieldId) {
+                return fail(ErrorCode::AlreadyExists, "duplicate stableFieldId in script field schema", 27u);
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> CheckSchemaTransition(const ScriptFieldSchemaDesc& current,
+                                                 const ScriptFieldSchemaDesc& candidate,
+                                                 char* diag, size_t diagCap) noexcept {
+    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos) noexcept {
+        CopyBoundedUtf8(diag, diagCap, msg);
+        return Result<void>::Failure(MakeAotScriptError(code, msg, pos));
+    };
+    Result<void> valid = ValidateSchemaDesc(candidate, diag, diagCap);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    if (current.typeGuid != candidate.typeGuid) {
+        return fail(ErrorCode::IncompatibleContent, "conflicting TypeGUID for ScriptFieldKV[16] array", 28u);
+    }
+    for (uint32_t i = 0u; i < current.tombstoneCount; ++i) {
+        const uint64_t tomb = current.tombstoneFieldIds[i];
+        if (FindSchemaField(candidate, tomb) != nullptr) {
+            return fail(ErrorCode::IncompatibleContent, "candidate schema reuses tombstoneFieldId", 29u);
+        }
+        if (!IsSchemaTombstone(candidate, tomb)) {
+            return fail(ErrorCode::IncompatibleContent, "candidate schema dropped tombstoneFieldId", 30u);
+        }
+    }
+    for (uint32_t i = 0u; i < current.fieldCount; ++i) {
+        const ScriptFieldDesc& oldField = current.fields[i];
+        const ScriptFieldDesc* nextField = FindSchemaField(candidate, oldField.stableFieldId);
+        if (nextField == nullptr) {
+            continue;
+        }
+        if (oldField.exactTypeGuid != nextField->exactTypeGuid) {
+            return fail(ErrorCode::IncompatibleContent, "candidate schema changed exactTypeGuid for stableFieldId", 31u);
+        }
+        if ((oldField.flags & ScriptFieldSave) != 0u && (nextField->flags & ScriptFieldSave) == 0u) {
+            return fail(ErrorCode::IncompatibleContent, "candidate schema lost Save contract flag", 32u);
+        }
+        if ((oldField.flags & ScriptFieldObserve) != 0u && (nextField->flags & ScriptFieldObserve) == 0u) {
+            return fail(ErrorCode::IncompatibleContent, "candidate schema lost Observe contract flag", 33u);
+        }
+    }
+    return Result<void>::Success();
+}
+
+} // namespace
+
+static constexpr char kCompiledProgramId[] = "{{AOT_PROGRAM_ID}}";
+static constexpr char kCompiledApiSchemaSha256[] = "{{API_SCHEMA_SHA256}}";
+static constexpr char kCompiledProgramHash[] = "{{AOT_PROGRAM_HASH}}";
+inline constexpr uint32_t kMaxStaticTombstones = kMaxScriptTombstones;
+
+struct NanoAotScriptHostImpl {
+    GenStandalone* ctx = nullptr;
+    uint32_t version = 1u;
+    uint32_t bindingFailures = 0u;
+    uint32_t fieldCount = 0u;
+    ScriptFieldKV fields[kMaxScriptFields]{};
+    bool hasFieldSchema = false;
+    bool hasRichSchema = false;
+    ScriptFieldSchemaDesc schema{};
+    uint32_t allowedFieldCount = 0u;
+    uint64_t allowedFieldIds[kMaxScriptFields]{};
+    uint32_t tombstoneCount = 0u;
+    uint64_t tombstoneFieldIds[kMaxStaticTombstones]{};
+    char lastDiag[256]{};
+
+    NanoAotScriptHostImpl() noexcept {
+        das::das_nano_set_print(&QuietNanoPrint);
+        ctx = new GenStandalone();
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+    }
+
+    ~NanoAotScriptHostImpl() noexcept {
+        delete ctx;
+        ctx = nullptr;
+    }
+
+    // BindFieldSchema validates the 16-field limit. Keep defaults out of mutable
+    // state so even a write of the same value to a read-only field is observable.
+    void CopySchemaDefaults(GenCtx& step) const noexcept {
+        if (!hasRichSchema) {
+            return;
+        }
+        step.defaultCount = schema.fieldCount;
+        for (uint32_t i = 0u; i < schema.fieldCount; ++i) {
+            step.defaultIds[i] = schema.fields[i].stableFieldId;
+            step.defaultValues[i] = schema.fields[i].defaultValue;
+        }
+    }
+
+    [[nodiscard]] bool IsTombstoneField(uint64_t fieldId) const noexcept {
+        if (hasRichSchema && IsSchemaTombstone(schema, fieldId)) {
+            return true;
+        }
+        for (uint32_t i = 0u; i < tombstoneCount; ++i) {
+            if (tombstoneFieldIds[i] == fieldId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool IsAllowedField(uint64_t fieldId) const noexcept {
+        if (!hasFieldSchema) {
+            return true;
+        }
+        if (hasRichSchema) {
+            return FindSchemaField(schema, fieldId) != nullptr;
+        }
+        for (uint32_t i = 0u; i < allowedFieldCount; ++i) {
+            if (allowedFieldIds[i] == fieldId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Result<void> FieldCapacityFailure() noexcept {
+        constexpr const char* message = "script field capacity exceeded";
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), message);
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfCapacity, message, 17u));
+    }
+
+    Result<void> FieldSchemaFailure(uint64_t fieldId, const char* reason) noexcept {
+        char msg[200]{};
+        snprintf(msg, sizeof(msg), "%s field=%llu", reason ? reason : "script field schema violation",
+                 static_cast<unsigned long long>(fieldId));
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), msg);
+        return Result<void>::Failure(
+            MakeAotScriptError(ErrorCode::IncompatibleContent, reason ? reason : "script field schema violation", 18u));
+    }
+};
+
+NanoAotScriptHost2D::~NanoAotScriptHost2D() {
+    Shutdown();
+}
+
+Result<void> NanoAotScriptHost2D::Initialize(AllocatorContext allocator) noexcept {
+    Shutdown();
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid allocator", 1u));
+    }
+    void* mem = allocator.allocate(allocator.state, sizeof(NanoAotScriptHostImpl), alignof(NanoAotScriptHostImpl));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfMemory, "NanoAotScriptHostImpl alloc failed", 2u));
+    }
+    m_allocator = allocator;
+    m_impl = new (mem) NanoAotScriptHostImpl();
+    if (m_impl->ctx == nullptr) {
+        Shutdown();
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfMemory, "Nano AOT context alloc failed", 3u));
+    }
+    return Result<void>::Success();
+}
+
+void NanoAotScriptHost2D::Shutdown() noexcept {
+    if (m_impl != nullptr) {
+        m_impl->~NanoAotScriptHostImpl();
+        m_allocator.deallocate(m_allocator.state, m_impl, sizeof(NanoAotScriptHostImpl), alignof(NanoAotScriptHostImpl));
+        m_impl = nullptr;
+    }
+    m_allocator = AllocatorContext{};
+}
+
+bool NanoAotScriptHost2D::IsInitialized() const noexcept {
+    return m_impl != nullptr && m_impl->ctx != nullptr;
+}
+
+Result<void> NanoAotScriptHost2D::VerifyStaticProgramIdentity(StringView programId,
+                                                              StringView apiSchemaSha256,
+                                                              StringView programHash) const noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 4u));
+    }
+    const StringView expectedId(kCompiledProgramId);
+    const StringView expectedSchema(kCompiledApiSchemaSha256);
+    const StringView expectedHash(kCompiledProgramHash);
+    if (expectedId.IsEmpty() || expectedSchema.IsEmpty() || expectedHash.IsEmpty()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "compiled static program identity missing", 6u));
+    }
+    if (programId != expectedId || apiSchemaSha256 != expectedSchema || programHash != expectedHash) {
+        return Result<void>::Failure(
+            MakeAotScriptError(ErrorCode::IncompatibleContent, "static nano-aot manifest identity mismatch", 7u));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::BindFieldSchema(Span<const uint64_t> allowedFieldIds,
+                                                  Span<const uint64_t> tombstoneFieldIds) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 8u));
+    }
+    if ((allowedFieldIds.Size() > 0u && allowedFieldIds.Data() == nullptr) ||
+        (tombstoneFieldIds.Size() > 0u && tombstoneFieldIds.Data() == nullptr)) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "null schema field span", 8u));
+    }
+    if (allowedFieldIds.Size() > kMaxScriptFields || tombstoneFieldIds.Size() > kMaxStaticTombstones) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfCapacity, "field schema exceeds static capacity", 8u));
+    }
+    uint64_t candAllowed[kMaxScriptFields]{};
+    uint64_t candTomb[kMaxStaticTombstones]{};
+    for (size_t i = 0u; i < tombstoneFieldIds.Size(); ++i) {
+        const uint64_t tid = tombstoneFieldIds[i];
+        if (tid == 0u) {
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "tombstone fieldId must be non-zero", 8u));
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (candTomb[j] == tid) {
+                return Result<void>::Failure(MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate tombstone fieldId", 8u));
+            }
+        }
+        candTomb[i] = tid;
+    }
+    for (size_t i = 0u; i < allowedFieldIds.Size(); ++i) {
+        const uint64_t fid = allowedFieldIds[i];
+        if (fid == 0u) {
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "schema fieldId must be non-zero", 8u));
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (candAllowed[j] == fid) {
+                return Result<void>::Failure(MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate schema fieldId", 8u));
+            }
+        }
+        for (size_t j = 0u; j < tombstoneFieldIds.Size(); ++j) {
+            if (candTomb[j] == fid) {
+                return Result<void>::Failure(MakeAotScriptError(ErrorCode::IncompatibleContent, "active field reuses tombstone fieldId", 8u));
+            }
+        }
+        candAllowed[i] = fid;
+    }
+    m_impl->allowedFieldCount = static_cast<uint32_t>(allowedFieldIds.Size());
+    for (uint32_t i = 0u; i < m_impl->allowedFieldCount; ++i) {
+        m_impl->allowedFieldIds[i] = candAllowed[i];
+    }
+    m_impl->tombstoneCount = static_cast<uint32_t>(tombstoneFieldIds.Size());
+    for (uint32_t i = 0u; i < m_impl->tombstoneCount; ++i) {
+        m_impl->tombstoneFieldIds[i] = candTomb[i];
+    }
+    m_impl->hasRichSchema = false;
+    m_impl->schema = ScriptFieldSchemaDesc{};
+    m_impl->hasFieldSchema = (m_impl->allowedFieldCount > 0u);
+    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::BindFieldSchema(const ScriptFieldSchemaDesc& candidateSchema,
+                                                  StringView expectedApiSchemaSha256) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 8u));
+    }
+    if (!expectedApiSchemaSha256.IsEmpty()) {
+        const StringView compiledSchema(kCompiledApiSchemaSha256);
+        if (compiledSchema.IsEmpty() || expectedApiSchemaSha256 != compiledSchema) {
+            ++m_impl->bindingFailures;
+            CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "apiSchemaSha256 mismatch during BindFieldSchema");
+            return Result<void>::Failure(
+                MakeAotScriptError(ErrorCode::IncompatibleContent, "apiSchemaSha256 mismatch during BindFieldSchema", 8u));
+        }
+    }
+    Result<void> check = m_impl->hasRichSchema
+                             ? CheckSchemaTransition(m_impl->schema, candidateSchema, m_impl->lastDiag,
+                                                     sizeof(m_impl->lastDiag))
+                             : ValidateSchemaDesc(candidateSchema, m_impl->lastDiag, sizeof(m_impl->lastDiag));
+    if (check.IsErr()) {
+        ++m_impl->bindingFailures;
+        return check;
+    }
+    const uint32_t curCount = m_impl->fieldCount <= kMaxScriptFields ? m_impl->fieldCount : kMaxScriptFields;
+    for (uint32_t i = 0u; i < curCount; ++i) {
+        const uint64_t fid = m_impl->fields[i].fieldId;
+        if (IsSchemaTombstone(candidateSchema, fid) || FindSchemaField(candidateSchema, fid) == nullptr) {
+            ++m_impl->bindingFailures;
+            return m_impl->FieldSchemaFailure(fid, "existing script field incompatible with bound schema");
+        }
+    }
+    m_impl->schema = candidateSchema;
+    m_impl->hasRichSchema = true;
+    m_impl->hasFieldSchema = true;
+    m_impl->allowedFieldCount = candidateSchema.fieldCount;
+    for (uint32_t i = 0u; i < candidateSchema.fieldCount; ++i) {
+        m_impl->allowedFieldIds[i] = candidateSchema.fields[i].stableFieldId;
+    }
+    m_impl->tombstoneCount = candidateSchema.tombstoneCount;
+    for (uint32_t i = 0u; i < candidateSchema.tombstoneCount; ++i) {
+        m_impl->tombstoneFieldIds[i] = candidateSchema.tombstoneFieldIds[i];
+    }
+    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::ValidateSchemaCompatibility(
+    const ScriptFieldSchemaDesc& candidateSchema) const noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 8u));
+    }
+    char scratchDiag[256]{};
+    return m_impl->hasRichSchema ? CheckSchemaTransition(m_impl->schema, candidateSchema, scratchDiag, sizeof(scratchDiag))
+                                 : ValidateSchemaDesc(candidateSchema, scratchDiag, sizeof(scratchDiag));
+}
+
+bool NanoAotScriptHost2D::HasBoundFieldSchema() const noexcept {
+    return IsInitialized() && m_impl->hasFieldSchema;
+}
+
+uint64_t NanoAotScriptHost2D::BoundTypeGuid() const noexcept {
+    return (IsInitialized() && m_impl->hasRichSchema) ? m_impl->schema.typeGuid : 0u;
+}
+
+Result<void> NanoAotScriptHost2D::LoadSource(StringView /*moduleName*/, StringView dasSource) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 4u));
+    }
+    // Static Nano AOT executes only the precompiled program; never pretend new dynamic source took effect (C20-01).
+    if (!dasSource.IsEmpty()) {
+        ++m_impl->bindingFailures;
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "dynamic source loading unsupported in nano-aot profile");
+        return Result<void>::Failure(
+            MakeAotScriptError(ErrorCode::UnsupportedPlatform, "dynamic source loading unsupported in nano-aot profile", 4u));
+    }
+    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::TryReload(StringView /*moduleName*/, StringView /*dasSource*/) noexcept {
+    if (m_impl != nullptr) {
+        ++m_impl->bindingFailures;
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "dynamic reload unsupported in nano-aot profile");
+    }
+    return Result<void>::Failure(
+        MakeAotScriptError(ErrorCode::UnsupportedPlatform, "dynamic reload unsupported in nano-aot profile", 5u));
+}
+
+Result<void> NanoAotScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutput& out) noexcept {
+    out = ScriptTickOutput{};
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 10u));
+    }
+    if (m_impl->fieldCount > kMaxScriptFields) {
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "corrupted script field count");
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "corrupted script field count", 10u));
+    }
+
+    // Commit the candidate only after checking for script panic and field overflow.
+    GenCtx dasCtx{};
+    memset(&dasCtx, 0, sizeof(dasCtx));
+    dasCtx.simTick = input.simTick;
+    dasCtx.moveX = input.moveX;
+    dasCtx.moveY = input.moveY;
+    dasCtx.levelId = input.levelId;
+    dasCtx.jumpPressed = input.jumpPressed ? 1 : 0;
+    dasCtx.primaryPressed = input.primaryPressed ? 1 : 0;
+    dasCtx.secondaryPressed = input.secondaryPressed ? 1 : 0;
+    dasCtx.uiActionClicked = input.uiActionClicked ? 1 : 0;
+    dasCtx.fieldCount = m_impl->fieldCount;
+    for (uint32_t i = 0u; i < m_impl->fieldCount; ++i) {
+        dasCtx.fieldIds[i] = m_impl->fields[i].fieldId;
+        dasCtx.fieldValues[i] = m_impl->fields[i].value;
+    }
+    m_impl->CopySchemaDefaults(dasCtx);
+    dasCtx.speedMultiplier = 1.0f;
+
+    jmp_buf env;
+    jmp_buf* prev = m_impl->ctx->throwBuf;
+    m_impl->ctx->throwBuf = &env;
+    m_impl->ctx->exception = nullptr;
+
+    bool panicked = false;
+    if (setjmp(env) == 0) {
+        m_impl->ctx->on_step(dasCtx);
+        if (m_impl->ctx->exception != nullptr) {
+            panicked = true;
+        }
+    } else {
+        panicked = true;
+    }
+    m_impl->ctx->throwBuf = prev;
+
+    if (panicked) {
+        const char* exc = m_impl->ctx->exception;
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
+                        (exc != nullptr && exc[0] != '\0') ? exc : "daScript nano-aot runtime exception");
+        m_impl->ctx->exception = nullptr;
+        out = ScriptTickOutput{};
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "daScript nano-aot runtime exception", 11u));
+    }
+
+    if (dasCtx.fieldCount > kMaxScriptFields) {
+        out = ScriptTickOutput{};
+        return m_impl->FieldCapacityFailure();
+    }
+    const uint32_t rawCount = dasCtx.fieldCount;
+    for (uint32_t i = 0u; i < rawCount; ++i) {
+        const uint64_t fid = dasCtx.fieldIds[i];
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (dasCtx.fieldIds[j] == fid) {
+                out = ScriptTickOutput{};
+                CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "duplicate script fieldId in Step");
+                return Result<void>::Failure(
+                    MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in Step", i));
+            }
+        }
+        if (m_impl->IsTombstoneField(fid)) {
+            out = ScriptTickOutput{};
+            return m_impl->FieldSchemaFailure(fid, "tombstoned script fieldId rejected in Step");
+        }
+        if (m_impl->hasFieldSchema && !m_impl->IsAllowedField(fid)) {
+            out = ScriptTickOutput{};
+            return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Step");
+        }
+        if (m_impl->hasRichSchema) {
+            const ScriptFieldDesc* desc = FindSchemaField(m_impl->schema, fid);
+            if (desc == nullptr) {
+                out = ScriptTickOutput{};
+                return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Step");
+            }
+            if ((desc->flags & ScriptFieldWritable) == 0u) {
+                out = ScriptTickOutput{};
+                return m_impl->FieldSchemaFailure(fid, "read-only script fieldId write rejected in Step");
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < rawCount; ++i) {
+        m_impl->fields[i] = ScriptFieldKV{dasCtx.fieldIds[i], dasCtx.fieldValues[i]};
+    }
+    m_impl->fieldCount = rawCount;
+
+    out.scoreDelta = dasCtx.scoreDelta;
+    out.progressDelta = dasCtx.progressDelta;
+    out.speedMultiplier = (dasCtx.speedMultiplier > 0.0f && dasCtx.speedMultiplier <= 10.0f) ? dasCtx.speedMultiplier : 1.0f;
+    out.scriptVersion = m_impl->version;
+    out.requestLevelAdvance = (dasCtx.requestLevelAdvance != 0);
+    out.statusUpdated = (dasCtx.statusUpdated != 0);
+    if (out.statusUpdated) {
+        CopyBoundedUtf8(out.statusUtf8, sizeof(out.statusUtf8), dasCtx.statusText);
+    }
+    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::ExportState(Span<ScriptFieldKV> outFields, uint32_t& outCount) const noexcept {
+    outCount = 0u;
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 12u));
+    }
+    if (m_impl->fieldCount > kMaxScriptFields) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "corrupted script field count", 12u));
+    }
+    if (m_impl->fieldCount > 0u && outFields.Data() == nullptr) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "null export state buffer", 12u));
+    }
+    if (outFields.Size() < m_impl->fieldCount) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfCapacity, "script state buffer too small", 13u));
+    }
+    for (uint32_t i = 0u; i < m_impl->fieldCount; ++i) {
+        outFields[i] = m_impl->fields[i];
+    }
+    outCount = m_impl->fieldCount;
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::ImportState(Span<const ScriptFieldKV> fields) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 14u));
+    }
+    if (fields.Size() > 0u && fields.Data() == nullptr) {
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "null import state buffer");
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "null import state buffer", 14u));
+    }
+    if (fields.Size() > kMaxScriptFields) {
+        return m_impl->FieldCapacityFailure();
+    }
+    // Validate into local candidate buffer first; commit only after duplicate/tombstone/schema checks pass (C20-01).
+    const uint32_t n = static_cast<uint32_t>(fields.Size());
+    ScriptFieldKV candidate[kMaxScriptFields]{};
+    for (uint32_t i = 0u; i < n; ++i) {
+        const ScriptFieldKV item = fields[i];
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (candidate[j].fieldId == item.fieldId) {
+                CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "duplicate script fieldId in ImportState");
+                return Result<void>::Failure(
+                    MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in ImportState", i));
+            }
+        }
+        if (m_impl->IsTombstoneField(item.fieldId)) {
+            return m_impl->FieldSchemaFailure(item.fieldId, "tombstoned script fieldId rejected in ImportState");
+        }
+        if (!m_impl->IsAllowedField(item.fieldId)) {
+            return m_impl->FieldSchemaFailure(item.fieldId, "undeclared script fieldId rejected by schema");
+        }
+        if (m_impl->hasRichSchema) {
+            const ScriptFieldDesc* desc = FindSchemaField(m_impl->schema, item.fieldId);
+            if (desc == nullptr) {
+                return m_impl->FieldSchemaFailure(item.fieldId, "undeclared script fieldId rejected by schema");
+            }
+            if ((desc->flags & ScriptFieldWritable) == 0u) {
+                return m_impl->FieldSchemaFailure(item.fieldId, "read-only script fieldId rejected in ImportState");
+            }
+        }
+        candidate[i] = item;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        m_impl->fields[i] = candidate[i];
+    }
+    m_impl->fieldCount = n;
+    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    return Result<void>::Success();
+}
+
+Result<void> NanoAotScriptHost2D::Reset() noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 15u));
+    }
+    if constexpr (HasOnReset<GenStandalone, GenCtx>) {
+        GenCtx dasCtx{};
+        memset(&dasCtx, 0, sizeof(dasCtx));
+        m_impl->CopySchemaDefaults(dasCtx);
+        dasCtx.speedMultiplier = 1.0f;
+
+        jmp_buf env;
+        jmp_buf* prev = m_impl->ctx->throwBuf;
+        m_impl->ctx->throwBuf = &env;
+        m_impl->ctx->exception = nullptr;
+
+        bool panicked = false;
+        if (setjmp(env) == 0) {
+            m_impl->ctx->on_reset(dasCtx);
+            if (m_impl->ctx->exception != nullptr) {
+                panicked = true;
+            }
+        } else {
+            panicked = true;
+        }
+        m_impl->ctx->throwBuf = prev;
+
+        if (panicked) {
+            const char* exc = m_impl->ctx->exception;
+            CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
+                            (exc != nullptr && exc[0] != '\0') ? exc : "daScript nano-aot reset exception");
+            m_impl->ctx->exception = nullptr;
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "daScript nano-aot reset exception", 15u));
+        }
+
+        if (dasCtx.fieldCount > kMaxScriptFields) {
+            return m_impl->FieldCapacityFailure();
+        }
+        const uint32_t commitCount = dasCtx.fieldCount;
+        ScriptFieldKV candidate[kMaxScriptFields]{};
+        for (uint32_t i = 0u; i < commitCount; ++i) {
+            const uint64_t fid = dasCtx.fieldIds[i];
+            for (uint32_t j = 0u; j < i; ++j) {
+                if (candidate[j].fieldId == fid) {
+                    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "duplicate script fieldId in Reset");
+                    return Result<void>::Failure(
+                        MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in Reset", i));
+                }
+            }
+            if (m_impl->IsTombstoneField(fid)) {
+                return m_impl->FieldSchemaFailure(fid, "tombstoned script fieldId rejected in Reset");
+            }
+            if (m_impl->hasFieldSchema && !m_impl->IsAllowedField(fid)) {
+                return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Reset");
+            }
+            if (m_impl->hasRichSchema) {
+                const ScriptFieldDesc* desc = FindSchemaField(m_impl->schema, fid);
+                if (desc == nullptr) {
+                    return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Reset");
+                }
+                if ((desc->flags & ScriptFieldWritable) == 0u) {
+                    return m_impl->FieldSchemaFailure(fid, "read-only script fieldId write rejected in Reset");
+                }
+            }
+            candidate[i] = ScriptFieldKV{fid, dasCtx.fieldValues[i]};
+        }
+        for (uint32_t i = 0u; i < commitCount; ++i) {
+            m_impl->fields[i] = candidate[i];
+        }
+        m_impl->fieldCount = commitCount;
+    } else {
+        m_impl->fieldCount = 0u;
+    }
+    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    return Result<void>::Success();
+}
+
+uint32_t NanoAotScriptHost2D::CurrentVersion() const noexcept {
+    return IsInitialized() ? m_impl->version : 0u;
+}
+
+uint32_t NanoAotScriptHost2D::BindingFailureCount() const noexcept {
+    return m_impl != nullptr ? m_impl->bindingFailures : 0u;
+}
+
+StringView NanoAotScriptHost2D::LastDiagnostic() const noexcept {
+    return m_impl != nullptr ? StringView(m_impl->lastDiag) : StringView();
+}
+
+} // namespace nova::web_r2d

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Strictly NO JIT / NO unsigned executable memory on iOS (Apple Review 2.5.2) -->
+  <key>com.apple.security.cs.allow-jit</key><false/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key><false/>
+  <!-- NOVA_OVERLAY_BEGIN:ios_entitlements -->
+  <!-- Add project-specific iOS entitlements here -->
+  <!-- NOVA_OVERLAY_END:ios_entitlements -->
+</dict>
+</plist>

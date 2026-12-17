@@ -1,0 +1,58 @@
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Stray runtime/browser crash logs and temporary files
+debug.log
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+
+# Build directories and CMake / Ninja outputs (all builds must stay out-of-repo)
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+CTestTestfile.cmake
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled objects, binaries, and linker maps
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.wasm
+*.map
+
+# Staging directories from packaging / QA tools
+.nova_staging*/
+.*.staging/
+.*.staging-*/
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
