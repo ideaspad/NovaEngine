@@ -2,6 +2,8 @@
 
 状态：Accepted
 
+> [ADR-0030](0030-pre-release-iteration.md) 更新了未发布期规则。下文涉及前代接口或制品的保留与回退要求不再适用。工程从当前源重建，同代切换失败仍保护活动实例。
+
 2026-12-18 起 Android Vulkan 下限由 [ADR-0028](0028-android-vulkan11.md) 修订为 1.1。下文 1.3 保留为原决定与增强路径。
 
 决定依据：2026-12-17 项目负责人明确确立 Windows 原生支持采用 **Direct3D 12（DX12）** 作为正式图形后端（非 Vulkan），与 [ADR-0024](0024-four-platform-delivery.md) 四平台正式交付范围及 [RFC-0014](../rfc/0014-native-graphics.md) 实施基线衔接；Android 维持 GLES3 与 Vulkan 1.3 分档，Web 维持 WASM + WebGL2，iOS 维持 Metal 推荐路线（iOS 后端真机签发与验证单列留证）。本文仅确立架构与工具链选型，不改变 [ADR-0019](0019-production-gates.md) 的成熟度与发布判定，亦不宣称尚未实现的后端或未实测平台已就绪。

@@ -2,6 +2,8 @@
 
 状态：定稿（文档实施基线）
 
+> [ADR-0030](../adr/0030-pre-release-iteration.md) 修订交付版本要求。§6 的 NVSH v1 与 v2 为原生分目标设计，记录各自载荷与校验。在 [P02/P08](../../specs/presentation-work.md) 切换[统一目标容器](../architecture/SHADER_PACKAGE.md)时保留平台语义，整批重生成，不保留前代读取器。
+
 2026-12-17　适用于 [ADR-0024](../adr/0024-four-platform-delivery.md) 的四平台交付范围（Windows、Android、iOS、Web；当前不支持鸿蒙）。依项目负责人 2026-12-17 明确架构决定与已接受的 [ADR-0026](../adr/0026-native-graphics.md)，本文确立 **Windows 原生图形后端采用 Direct3D 12（DX12，非 Vulkan）** 的完整实施规范，同时保留 Android（GLES3 + Vulkan 1.1 及以上）、iOS（Metal 推荐路线）实施要求和 Web 回归边界。源码实施、设备验收与发布分别记录，文档定稿未改变任何平台的当前可用状态或 `product_release_gate = BLOCKED` 结论。
 
 [RFC-0013 渲染架构](0013-rendering-architecture.md) · [N00–N04 分包](../../specs/rendering-plan.md) · [验收矩阵](../engineering/RENDERING_ACCEPTANCE.md) · [平台](../platform.md) · [打包](../packaging.md) · [第三方边界](../third-party.md)
@@ -41,7 +43,7 @@
 1. **输入锁。** 构建器对每个目标解析唯一工具链记录。记录源码快照、依赖及补丁摘要、主机系统与架构、目标三元组、最低运行系统、SDK 与组件构建号、编译器和链接器的完整版本、构建生成器、语言标准、运行库、配置、优化与调试选项。可执行文件和离线依赖记录来源与 SHA-256，系统 SDK 记录发行构建号及所用组件清单摘要。宿主绝对路径只用于定位。锁文件、构建参数和目标档的规范摘要进入 BuildId 输入。
 2. **分端字段。** Windows 记录 MSVC 工具集、Windows SDK（`d3d12.h`、`dxgi1_6.h`、`d3d12.lib`、`dxgi.lib`）、D3D12 Debug Layer / Agility SDK（若采用）、D3D12MA（或自研堆分配器修订）以及离线 DXIL 工具链（Slang、DXC、`dxil.dll` 校验器精确修订与摘要）。iOS 记录 macOS、Xcode build、Apple Clang、iPhoneOS SDK、部署目标、Metal 工具链和 MSL 语言档，模拟器单列。Android 记录 JDK、Gradle、AGP、SDK、NDK、构建工具、Vulkan headers/loader/验证层、VMA、ABI 与 min/target API。Web 保留 Emscripten、Node 和现有链接参数。四端共同记录 Slang 的精确修订与选项，非 DX12 目标记录 SPIRV-Tools、SPIRV-Cross 修订与摘要。设备系统、GPU、驱动和浏览器实测版本单列。
 3. **约束。** 首份锁取自对应受控构建机的实装清单，经目标维护人与复核人核对后作为只读构建输入。缺项、摘要漂移、错误架构或 SDK、目标与签发档冲突均在生成制品前拒绝，列期望与实值。禁止以环境默认版本、最新版本或模板样本补空。本文指定技术代际和目标，不虚填尚未采集的补丁号、最低 OS 或已测设备。
-4. **升级。** 工具或 SDK 变化创建新锁，隔离缓存目录，重生成受影响的 Shader、AOT、绑定和目标包。若公共格式或 ABI 改变，重编全部消费者并复查四端。保留旧锁、旧输入和旧制品用于整批回退。签发记录只存公开身份、配置指纹和验证结果，私钥与凭据由构建环境提供。
+4. **升级。** 工具或 SDK 变化创建新锁，隔离缓存目录，重生成受影响的 Shader、AOT、绑定和目标包。若公共格式或 ABI 改变，重编全部消费者并复查四端。保留原始诊断和输入用于追溯。失败修正后整套重建。签发记录只存公开身份、配置指纹和验证结果，私钥与凭据由构建环境提供。
 
 根构建仅对显式选中的目标导入相应 SDK。纯模拟、Web、Android NDK 配置不得探测或链接无关的 MSVC、Win32、Direct3D 12、Xcode 或 Metal 组件；Windows DX12 配置亦不得要求安装 Vulkan SDK 或 VMA。保持 [ADR-0012](../adr/0012-stl-boundary.md) 的自有 C++ 与供应商边界。按 [ADR-0025](../adr/0025-architecture-consistency.md) 将平台类型（`HWND`、`ID3D12*`、`IDXGI*`、`Vk*`、`EGL*`、`MTL*`、`UIKit`）留在私有桥和后端。
 
@@ -95,7 +97,7 @@
 1. **共用输入。** 内置和项目变体共用 Slang 源码、反射与布局摘要。Android Vulkan 读 SPIR-V 1.3（经 `spirv-val` 校验）；WebGL2 与 Android GLES3 分别使用各目标方向和绑定映射的 ESSL 300；**Windows D3D12** 由 Slang 直接产出或经 Slang → HLSL SM 6.0 → **DXC** 离线编译为 **DXIL（Shader Model 6.0+）** 并经 `dxil.dll` 签校验证，明确映射逻辑 `(group, binding)` 到 `space<group>` 寄存器并核对入口名、常量缓冲布局、矩阵主序与顶点语义；iOS 由 [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross#readme) 离线生成 MSL，按阶段显式映射组、绑定、数组元素到 Metal 索引，用锁定的 iPhoneOS 工具链[预编译 Metal 库](https://developer.apple.com/documentation/metal/building-a-shader-library-by-precompiling-source-files)，归档中间产物摘要。发布包只带所需目标载荷和元数据。
 2. **目标格式。** [现有阶段格式](../../engine/rendering/shader/shader_artifact.hpp#L28) 当前仅实现 `Spirv13 = 1` 与 `GlslEs300 = 2`，N00 接入 DX12 时新增 **`ShaderPayloadFormat::Dxil = 3`** 并在 `shader_artifact.cpp` 启用 `BackendType::D3D12 = 4` → `ShaderPayloadFormat::Dxil = 3` 校验（核对 `DXBC` 容器头 `0x43425844`、最小头长与 4 字节对齐，且不写 ESSL 映射表）。Web（`web/WebGL2`）、Android（`android/GLES3`、`android/Vulkan`）与 Windows（`windows/D3D12`）统一采用 **NVSH v1**，平台目标档、实际后端及表面方向须与清单联合校验。仅 `ios/Metal` 使用独立 **NVSH v2**（后端值 `5`，复用 v1 魔数/版本/总长上限与整包校验前缀，新增 Metal 库表、阶段入口与资源映射表）。库按摘要去重，先检查索引和区间边界，整数溢出、重名冲突、指向模拟器库、目标错配、槽冲突或摘要不符均在挂载前拒绝。禁止将 Metal 库伪装为 v1 阶段载荷。
 3. **运行时。** ShaderLibrary 持有目标包租约并解析版本。私有后端按目标载荷创建原生着色器（D3D12 消费已验证 DXIL 字节码与 canonical 根签名，Vulkan 消费 SPIR-V，GLES3/WebGL2 消费 ESSL，Metal 按库摘要及设备代次复用库并解析入口）。RHI 只接收中立描述与目标载荷。沿用 [RHI §10](../rhi.md) 的 `pso_prewarm.json` v2 和描述符迁移，清单版本独立于 NVSH。分别记录模块、程序、完整管线和首次真实绘制。缺失必需管线时保留上一可用集合，禁止运行时偷偷改用源码编译。
-4. **交接。** 原生增量由 N00 串行交给原写者。G07 先交 NVSH v1 `Dxil`/`D3D12` 扩展与 NVSH v2 Metal 读端、正反样本与拒载结果，G06 再交 DXIL 与 Metal 离线产物并与读端逐字节对照，G12 接入构建器与校验器，G13 复核实际装载与旧租约。变更 C++ 结构时同版重编所有消费者。旧工程由源重导，旧清单仅供模块回归。旧运行时必须拒绝未知版本与未启用后端。工具、产物、壳和清单一起回退。
+4. **交接。** 原生增量由 N00 串行交给原写者。G07 先交 NVSH v1 `Dxil`/`D3D12` 扩展与 NVSH v2 Metal 读端、正反样本与拒载结果，G06 再交 DXIL 与 Metal 离线产物并与读端逐字节对照，G12 接入构建器与校验器，G13 复核实际装载与旧租约。变更 C++ 结构时同版重编所有消费者。工具、产物、壳和清单按本代一起重建。用本代向量构造错配、区间溢出与未启用后端反例。
 
 ### 6.1 NVSH v2 线格式（仅 ios/Metal）
 

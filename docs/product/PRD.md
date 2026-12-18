@@ -1,5 +1,7 @@
 # NovaEngine 产品需求
 
+按 [ADR-0030](../adr/0030-pre-release-iteration.md)，首次正式发布前允许破坏式迭代。变更契约时同步更改生产端、消费者和测试，从源重建整套交付物。无需读取、迁移或回退前代制品。同代热换、失败恢复、平台分档及其验收继续执行。
+
 **评审稿** · [选型与待定问题](../design-review.md) · [性能预算](../roadmap.md) · [里程碑](../../specs/implementation.md) · [规格](../../specs/README.md)
 
 ## 产品问题
@@ -20,8 +22,10 @@
 
 ## 目标边界
 
+**二维表现**　调用方能够从工程资产创建 Spine 角色，给武器挂载特效，将同一姿态用于世界与 RmlUi 预览，暂停、换装、关窗和重建后继续使用。按[选型决定](../adr/0029-presentation.md)和[技术方案](../rfc/0016-presentation.md)补充现有需求，含 RenderTexture、离屏渲染与动态二维绘图。逐项对应见[验收矩阵](../engineering/PRESENTATION_ACCEPTANCE.md)。
+
 按 [ADR-0020](../adr/0020-core-scope.md) 聚焦 25 个领域。当前研发目标为[纯核心引擎独立复用](../architecture.md)。调用方负责规则、内容与界面绑定，核心负责确定性执行、资源生命周期、通用交互和绘制。按 [ADR-0022](../adr/0022-showcase-regression.md) 不随引擎维护内置工程及其配套专项。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）、[ADR-0026](../adr/0026-native-graphics.md) 与 [ADR-0028](../adr/0028-android-vulkan11.md)，**Windows（Direct3D 12）、Android（GLES3 / Vulkan 1.1 及以上）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品分验桌面与移动浏览器；各原生平台正式导出、运行壳与真机验收按目标分别留证）。小游戏平台与鸿蒙当前不纳入支持范围。
 
 领域 17 自研动画退出，编号留空。保留固定步、表现与 UI 时钟、VFX 和项目自行更新的可见属性。存档与持久化系统已按 [ADR-0016](../adr/0016-drop-save.md) 移出。扩展通过公开模块接口接入。评审稿不承诺发布日期、市场覆盖率、线上逻辑发行许可或 SDK 支持年限。
 
-**待确认**　主测设备和宿主版本的可获得性、目标产品是否必须线上增加逻辑、长期 ABI 兼容窗口、实际发行阈值。按[技术选型评审](../design-review.md)留证，未确认项不得由 Agent 代签。
+**待确认**　主测设备和宿主版本的可获得性、目标产品是否必须线上增加逻辑、首次正式发布后的 ABI 支持期、实际发行阈值。按[技术选型评审](../design-review.md)留证，未确认项不得由 Agent 代签。

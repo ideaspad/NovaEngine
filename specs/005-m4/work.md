@@ -22,9 +22,9 @@
 | BLIND-02 | 独立封题 | BLIND-01 | 参考解和隐藏断言分离 | 题面泄漏单列 | 2 | - | Done | Codex | [本地Probe与离线盲测实测](../../tests/blind/evidence.md) |
 | BLIND-03 | 汇总盲测回合 | BLIND-02,PROBE-08 | 状态布局与像素互证 | 失败和人工介入不删分母 | 3 | - | Blocked | Codex | [离线7轮盲测与待真实大模型在线盲测](../../tests/blind/evidence.md) |
 | RELOAD-01 | 识别变更闭包 | PROBE-07 | 关联程序同批处理 | 缺依赖不启动交换 | 2 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
-| RELOAD-02 | 按稳定字段迁移 | RELOAD-01 | 新增字段填入默认值 | 不兼容变更拒绝 | 2 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
+| RELOAD-02 | 按稳定字段交接同代状态 | RELOAD-01 | 契约允许的新增脚本字段填入默认值 | 字段身份或类型错配拒绝 | 2 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
 | RELOAD-03 | 原子替换多程序绑定 | RELOAD-02 | 旧调用排空后发布 | 末项失败整批撤销 | 3 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
-| HOT-01 | 核验得分迁移 | RELOAD-03 | 10分后改规则再点得30 | 失败分支仍只加10 | 2 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
+| HOT-01 | 核验热更得分交接 | RELOAD-03 | 10分后改规则再点得30 | 失败分支仍只加10 | 2 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
 | HOT-02 | 注入旧回调 | HOT-01 | 切换后新事件只到新实例 | 取消候选不改变旧程序 | 2 | - | Done | DSH | [事务热更双端72项实测](../../tests/reload/evidence.md) |
 | LANG-01 | 生成字符串表 | HUD-02 | 稳定键映射可复查 | 重复译文键定位源行 | 2 | - | Done | DSH | [本地化与CLDR复数双端711项实测](../../engine/localization/evidence.md) |
 | LANG-02 | 编译消息格式 | LANG-01 | 命名参数转义及复数正确 | 缺参数可诊断 | 2 | - | Done | DSH | [本地化与CLDR复数双端711项实测](../../engine/localization/evidence.md) |
@@ -45,7 +45,7 @@
 | COOK-03 | 构建依赖图 | COOK-02 | 叶节点修改只重做关联项 | 循环依赖打印路径 | 2 | - | Done | Codex | [资产烘焙与双端读者111项实测](../../tools/asset_baker/evidence.md) |
 | COOK-04 | 烘焙图集与纹理 | COOK-03 | 按目标输出可验证格式 | 越界图块拒绝 | 2 | - | Done | Codex | [资产烘焙与双端读者111项实测](../../tools/asset_baker/evidence.md) |
 | COOK-05 | 生成Prefab差量 | COOK-04 | 重套基础版本保持合法覆盖 | 已删字段给出冲突 | 2 | - | Done | Codex | [资产烘焙与双端读者111项实测](../../tools/asset_baker/evidence.md) |
-| COOK-06 | 对照全量与增量 | COOK-05 | 同输入发布清单一致 | 中断后继续使用上一版 | 2 | - | Done | Codex | [资产烘焙与双端读者111项实测](../../tools/asset_baker/evidence.md) |
+| COOK-06 | 对照全量与增量 | COOK-05 | 同输入发布清单一致 | 中断后保留同代活动产物 | 2 | - | Done | Codex | [资产烘焙与双端读者111项实测](../../tools/asset_baker/evidence.md) |
 | FX-01 | 编译发射器描述 | PLAY-05 | 固定种子可重放 | 非法生命周期拒绝 | 2 | - | Done | NovaLead-VFX | [二维粒子与拖尾双端实测](../../tests/vfx2d/evidence.md) |
 | FX-02 | 分配粒子列 | FX-01 | 预算内稳定复用 | 超额显式计数 | 2 | - | Done | NovaLead-VFX | [二维粒子与拖尾双端实测](../../tests/vfx2d/evidence.md) |
 | FX-03 | 实现CPU更新 | FX-02 | 相同输入得到相同粒子顺序 | 零步不重复生成 | 2 | - | Done | NovaLead-VFX | [二维粒子与拖尾双端实测](../../tests/vfx2d/evidence.md) |
@@ -73,7 +73,7 @@
 | EXPORT-09 | Windows 正式游戏入口 | EXPORT-01,PKG-05 | 终端样例单列，发行目录由同一游戏实例接收脚本、中文界面与 Vulkan | 缺绑定或坏包不得进入内建计分，恢复原包后首击有效 | 3 | GPU | Done | NovaLead-Pkg | [ADR-0020 归档](../retired-0020.md) |
 | EXPORT-10 | Web 正式游戏入口 | EXPORT-02,PKG-05 | 在浏览器用同源玩法、中文界面与 WebGL2 运行 | 仅 Node 冒烟或 Canvas2D 快照不计，坏包或上下文异常恢复后须能重开 | 3 | GPU | Done | NovaLead-Pkg | 同包交付[专项已退役](../../docs/adr/0022-showcase-regression.md)，缺正式 Web 入口证据 |
 | REL-01 | 区分内容与程序更新 | EXPORT-08 | 按制品声明核实能力 | 未经支持的程序表示拒绝 | 2 | - | Done | NovaLead-Pkg | [九平台导出与Ed25519发布实测](../../tests/export/evidence.md) |
-| REL-02 | 原子提交内容与版本 | REL-01 | 中断后仅恢复兼容内容组合 | 不兼容候选或吊销版本不盲退 | 3 | - | Done | NovaLead-Pkg | [九平台导出与Ed25519发布实测](../../tests/export/evidence.md) |
+| REL-02 | 原子提交内容与版本 | REL-01 | 中断后仅恢复同代完整有效集合 | 错配候选或已吊销集合拒绝启用 | 3 | - | Done | NovaLead-Pkg | [九平台导出与Ed25519发布实测](../../tests/export/evidence.md) |
 | REL-03 | 隔离平台扩展 | REL-02 | 回调匹配当前会话 | 重复结果不二次生效 | 2 | - | Done | NovaLead-Pkg | [九平台导出与Ed25519发布实测](../../tests/export/evidence.md) |
 | REL-04 | 核对发布清单 | REL-03 | 设备和渠道证据逐目标列出 | 缺许可禁止标注已获准 | 2 | - | Blocked | NovaLead-Pkg | [发行批准0/10与渠道证据缺口](../../reports/m5/audit.md) |
 | QA-01 | 串联命令行构建 | REL-03 | 固定工程可重复运行 | 步骤失败返回非零 | 2 | - | Done | NovaLead-QA | [QA CLI端到端回归实测](../../tests/authoring/evidence.md) |
@@ -84,5 +84,5 @@
 | BENCH-03 | 复现TS外部对照 | BENCH-02 | 同一场景同一指标采样 | 能力差异只比公共部分 | 3 | - | Done | Codex | [基准已退役](../006-m5/plan.md)，性能缺证 |
 | BENCH-04 | 归档帧间隔分布 | BENCH-03 | 分列实际呈现、帧回调与逐帧 CPU，归档四档尾帧 | 帧回调间隔不得代替呈现，保留超限和缺测 | 2 | - | Done | Codex | [基准已退役](../006-m5/plan.md)，性能缺证 |
 | FINAL-01 | 复查冷启和驻留 | - | 按构建脚本档分别算差值 | 超预算样本保留 | 2 | 微信主机 | Planned | - | [仅浏览器采样，待真机复核](../../tests/final-device/evidence.md) |
-| FINAL-02 | 重玩正式工程与换包 | FINAL-01,EXPORT-03,CROSS-04 | 移动浏览器冷启和换包，实测完整峰值与下载字节 | 坏包或加载失败时保留可运行旧包 | 3 | 主测机 | Planned | - | [仅浏览器采样，待真机复核](../../tests/final-device/evidence.md) |
+| FINAL-02 | 重玩正式工程与换包 | FINAL-01,EXPORT-03,CROSS-04 | 移动浏览器冷启和换包，实测完整峰值与下载字节 | 坏包或加载失败时保留同代有效活动包 | 3 | 主测机 | Planned | - | [仅浏览器采样，待真机复核](../../tests/final-device/evidence.md) |
 | FINAL-03 | 复测长稳温升 | FINAL-02 | 同负载对照真实呈现 | 无法采集项标明环境 | 3 | 微信主机 | Planned | - | [仅浏览器采样，待真机复核](../../tests/final-device/evidence.md) |

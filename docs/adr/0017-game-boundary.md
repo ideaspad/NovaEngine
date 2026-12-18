@@ -2,6 +2,8 @@
 
 状态：Accepted
 
+> [ADR-0030](0030-pre-release-iteration.md) 更新了未发布期规则。下文涉及前代接口或制品的保留与回退要求不再适用。工程从当前源重建，同代切换失败仍保护活动实例。
+
 [RFC-0008](../rfc/0008-production.md) · [游戏职责边界](../architecture/GAME_BOUNDARY.md) · PRD-001、PRD-004 · [ADR-0002](0002-scripting.md)、[ADR-0005](0005-scripting.md)
 
 ## 背景与选择

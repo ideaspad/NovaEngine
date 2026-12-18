@@ -1,5 +1,7 @@
 # 用户界面系统规范（RmlUi Integration）
 
+[ADR-0029](adr/0029-presentation.md) 已明确沿用 RmlUi。新增 [Spine、粒子、动态绘图与离屏结果接入](architecture/presentation/rmlui.md)复用本文的文档、布局和事件生命周期，见[验收 V16](engineering/PRESENTATION_ACCEPTANCE.md)。
+
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **二维渲染出口**：[renderer-2d.md](./renderer-2d.md) · **跨端字体 PAL**：[platform.md](./platform.md) · **反射数据源**：[scripting.md](./scripting.md)<br>
 > **核心理念**：UI 是建立在统一 `Graphics2D` 之上的布局与交互层；采用纯 C++ MIT 协议的 **`RmlUi`** 提供 HTML + CSS Flexbox 声明式界面，以无 FreeType 构建、可维护的 RML/RCSS 子集和脚本数据绑定为验证目标。
 

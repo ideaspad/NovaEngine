@@ -17,4 +17,4 @@
 
 [原独立游戏验证已退役](../../docs/adr/0022-showcase-regression.md)。相同内建规则可能让两端得到相同的错误分数，因此 WIRE-01 仍需两个自定规则不同的工程，PILOT-01 另需独立作者和不同玩法。
 
-[成本探针](../../probes/cost/evidence.md)适合定位增量。正式包要重新量绝对值。未确定的主测机、长期兼容窗口和正式预算仍由产品负责人确认。见[工程决定范围](../../docs/rfc/0008-production.md)。
+[成本探针](../../probes/cost/evidence.md)适合定位增量。正式包要重新量绝对值。未确定的主测机和正式预算仍由产品负责人确认。按 [ADR-0030](../../docs/adr/0030-pre-release-iteration.md)，首次发布或作出外部承诺前再决定兼容范围和期限。见[工程决定范围](../../docs/rfc/0008-production.md)。

@@ -1,5 +1,9 @@
 # 实施安排与里程碑
 
+**未发布期**　按 [ADR-0030](../docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](../docs/vfx.md) · [粒子实施拆解](vfx-plan.md) · [专项验收](../docs/engineering/VFX_ACCEPTANCE.md)。
+
+**二维表现**　[五阶段实施计划](presentation-plan.md)从数据与时间开始，依次接通角色、技能、正式工程与增强档。按[台账](presentation-work.md)推进，P23 先交兼容路径，P24 再接通过验证的 Compute 路径，P25 同版复核。
+
 [ADR-0020](../docs/adr/0020-core-scope.md) 保留离线二维范围、25 个核心领域并移出小游戏与自研动画。[ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)，当前不支持鸿蒙）确立 **Windows、Android、iOS、Web（WASM + WebGL2，桌面与移动浏览器同一制品分测）均为正式游戏交付与开发验证目标**。已退役的内置工程与专项按 [ADR-0022](../docs/adr/0022-showcase-regression.md) 保留历史记录。
 
 **二维渲染整改**　[渲染规格](../docs/rfc/0013-rendering-architecture.md)、[原生规格](../docs/rfc/0014-native-graphics.md)和[六项契约](rendering-plan.md)同时定稿。G00、G01 均为已交付文档。W0–W4 沿用原代码依赖，四平台分别提交真实制品与验证结果。

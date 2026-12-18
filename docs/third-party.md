@@ -1,5 +1,7 @@
 # 第三方依赖与自有实现边界
 
+按 [ADR-0029](adr/0029-presentation.md) 沿用 RmlUi，选用[官方 Spine Runtime](architecture/presentation/spine.md)作可选扩展。[P03](../specs/presentation-work.md) 先核版本、许可、再分发和禁用构建隔离。本次未引入供应商代码。Unity 7、PrimeTween 和 DOTween 仅作行为对照。
+
 [ADR-0025 架构一致性](adr/0025-architecture-consistency.md) · [ADR-0012](adr/0012-stl-boundary.md) · [编码规范](engineering/CPP_STYLE.md) · [Godot 迁移](foundation.md) · [验证标准](roadmap.md) · [第三方许可声明](../THIRD_PARTY_NOTICES.md)
 
 ## 1. 按所有权和接口划分

@@ -21,6 +21,10 @@
 
 ## 工程决策
 
+- [ADR-0030 首次正式发布前允许破坏式迭代](0030-pre-release-iteration.md) 局部修订 ADR-0017、0026 的跨版本义务。
+
+- [ADR-0029 二维表现的选型与实现边界](0029-presentation.md) 已接受（2026-12-18）。确定 RmlUi、官方 Spine、自研特效及行为对照，部分修订 ADR-0006、ADR-0020。[RFC-0016](../rfc/0016-presentation.md) 仍在评审。
+
 - [ADR-0027 纳入鸿蒙为第五正式交付目标（已撤销）](0027-five-platform-delivery.md) 已撤销（Superseded，2026-12-17）。当前不支持鸿蒙（HarmonyOS NEXT / `ohos`），回归现行 [ADR-0024](0024-four-platform-delivery.md) 四平台范围。
 - [ADR-0028 Android Vulkan 1.1 基线](0028-android-vulkan11.md) 已接受，取代 ADR-0026 中 Android Vulkan 的最低版本。
 - [ADR-0026 原生图形后端与工具链](0026-native-graphics.md) 已接受（Accepted，2026-12-17）。确立 Windows 原生图形后端采用 Direct3D 12（DX12，非 Vulkan），保留 WebGL2。Android Vulkan 下限由 ADR-0028 修订。另记录 iOS Metal 推荐路线与 [RFC-0014](../rfc/0014-native-graphics.md) 的替代及撤回条件。

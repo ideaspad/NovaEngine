@@ -1,5 +1,9 @@
 # 统一交付任务索引
 
+**未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
+
+**P00–P25 二维表现**　先看[阶段与共享写者](../specs/presentation-plan.md)，再查[工作包台账](../specs/presentation-work.md)和[验收行 V00–V17](engineering/PRESENTATION_ACCEPTANCE.md)。首包 P00 冻结输入。领写前同时核对渲染台账和实际登记。
+
 [当前交接](HANDOFF.md) · [研发路线图](../specs/implementation.md) · [规格目录](../specs/README.md) · [角色与登记](engineering/COLLABORATION.md)
 
 **领到 WP、G、N 编号时从[派工台账](../specs/rendering-work.md)开始。** 先定位唯一写者、交接版本和依赖，再按下方分包与验收表执行。旧 C 组、历史任务表和看板不能用来认领这些新行。
@@ -36,7 +40,7 @@
 | [IB 正式运行时集成](../specs/009-industrial/plan.md) | 5 | [TASK-009-02、TASK-009-08 至 11](../specs/009-industrial/tasks.md) | 08 核心实现，09 开发观察，10 导出与宿主模板，11 工程复核，02 保留正式消费者验证。分批占用重叠范围 |
 | [IC 项目内容生产](../specs/009-industrial/plan.md) | 1 | [TASK-009-03](../specs/009-industrial/tasks.md) | 增量构建后在同一局热替换并注入末项错误 |
 | [ID 性能与资源预算](../specs/009-industrial/plan.md) | 1 | [TASK-009-04](../specs/009-industrial/tasks.md) | 记录体积、逐次启动、峰值、尾帧与专项相对回归 |
-| [IE 长稳与版本兼容](../specs/009-industrial/plan.md) | 1 | [TASK-009-05](../specs/009-industrial/tasks.md) | 执行失败迁移、插件重载、运行时检测与长稳压力 |
+| [IE 长稳与同代契约](../specs/009-industrial/plan.md) | 1 | [TASK-009-05](../specs/009-industrial/tasks.md) | 执行失败迁移、插件重载、运行时检测与长稳压力 |
 | [IG 独立项目与发布验证](../specs/009-industrial/plan.md) | 1 | [TASK-009-07](../specs/009-industrial/tasks.md) | 外部作者提供独立工程后复核，交付同局画面与盲测及逐目标证据 |
 
 ## 执行入口

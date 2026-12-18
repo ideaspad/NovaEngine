@@ -4,7 +4,7 @@
 
 **BUILD** 构建与裁剪（[TASK-002-01](../002-m1/tasks.md)） · **MIG** Godot迁移（[TASK-002-01](../002-m1/tasks.md)） · **MEM** 分配器（[TASK-002-01](../002-m1/tasks.md)） · **STAT** 内存计量（[TASK-002-01](../002-m1/tasks.md)） · **ARR** 连续存储（[TASK-002-01](../002-m1/tasks.md)） · **HASH** 哈希容器（[TASK-002-01](../002-m1/tasks.md)） · **TEXT** 字符串（[TASK-002-01](../002-m1/tasks.md)） · **MATH** 二维数学（[TASK-002-01](../002-m1/tasks.md)） · **PAL** 平台注入（[TASK-002-01](../002-m1/tasks.md)） · **JOB** 任务调度（[TASK-002-01](../002-m1/tasks.md)） · **KERN** 微内核（[TASK-002-01](../002-m1/tasks.md)） · **HEAD** 无头运行（[TASK-002-01](../002-m1/tasks.md)） · **WORLD** 世界与实体（[TASK-002-02](../002-m1/tasks.md)） · **POOL** 组件存储（[TASK-002-02](../002-m1/tasks.md)） · **TREE** 二维层级（[TASK-002-02](../002-m1/tasks.md)） · **TICK** 固定步与事件（[TASK-002-02](../002-m1/tasks.md)） · **SNAP** 序列化与回放（[TASK-002-02](../002-m1/tasks.md)） · **REF** 反射注册（[TASK-002-03](../002-m1/tasks.md)） · **VAL** 反射值（[TASK-002-03](../002-m1/tasks.md)） · **CALL** 调用通道（[TASK-002-03](../002-m1/tasks.md)） · **GEN** 绑定生成（[TASK-002-03](../002-m1/tasks.md)） · **ABI** 纯C扩展（[TASK-002-03](../002-m1/tasks.md)） · **VM** 脚本抽象（[TASK-002-03](../002-m1/tasks.md)） · **DVM** daScript接入（[TASK-002-03](../002-m1/tasks.md)） · **FUZZ** 无头回归（[TASK-002-05](../002-m1/tasks.md)）
 
-前置列补充所属工作包的依赖。量级为初估，工期与证据分开核对。每项同时执行所属 TEST 的适用断言。
+前置列补充所属工作包的依赖。量级为初估，工期与证据分开核对。每项同时执行所属 TEST 的适用断言。按 [ADR-0030](../../docs/adr/0030-pre-release-iteration.md) 更新的同代 ABI 和反射断言需当批复测。原状态与证据保留，不能代替本批结论。
 
 | 子项 | 交付 | 前置 | 验收操作与预期 | 反例与恢复 | 量级 | 独占条件 | 状态 | 负责人 | 证据 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -92,7 +92,7 @@
 | SNAP-02 | 恢复层级与组件 | SNAP-01 | 候选世界验证后交换 | 孤儿引用保留旧世界 | 2 | - | Done | Codex | [Scene多世界与回放双端实测](../../engine/scene/evidence.md) |
 | SNAP-03 | 记录输入与随机流 | SNAP-02 | 相同输入跨显示帧可重演 | 格式版本不兼容拒绝 | 2 | - | Done | Codex | [Scene多世界与回放双端实测](../../engine/scene/evidence.md) |
 | SNAP-04 | 比较严格字节 | SNAP-03 | 跨端首个差异定位到字段 | 本地句柄不得混入指纹 | 2 | - | Done | Codex | [Scene多世界与回放双端实测](../../engine/scene/evidence.md) |
-| REF-01 | 区分稳定类型与稠密编号 | - | 注册顺序改变仍可读旧数据 | 重复稳定号拒绝 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
+| REF-01 | 区分稳定类型与稠密编号 | - | 注册顺序改变仍按稳定号读取同代数据 | 重复稳定号拒绝 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | REF-02 | 编译字段描述表 | REF-01 | 字段按稳定号枚举 | 同类型重号回滚 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | REF-03 | 编译方法签名 | REF-02 | 参数与返回类型可查 | 同名歧义拒绝 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | REF-04 | 默认参数与枚举 | REF-03 | 缺省参数按声明填充 | 非法枚举拒绝 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
@@ -106,7 +106,7 @@
 | GEN-01 | 导出规范Schema | REF-05 | 双次导出摘要一致 | 位置和时间不污染结果 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | GEN-02 | 生成语言绑定 | GEN-01 | 相同描述得到稳定入口 | 类型未映射直接报字段 | 3 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | GEN-03 | 校验生成代码 | GEN-02 | 自有生成单元独立编译 | 违规容器与私有头被拒 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
-| ABI-01 | 版本与结构前缀协商 | REF-05 | 短兼容前缀可用 | 错主版本拒载 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
+| ABI-01 | 同代 ABI 身份与长度 | REF-05 | 身份匹配且满足本代必需长度的结构可用 | 错主版本、布局错配或必需区过短拒载 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | ABI-02 | 函数查询与调用约定 | ABI-01 | 按能力返回合法入口 | 缺符号可诊断 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | ABI-03 | 分配与释放协议 | ABI-02 | 返回值由创建方释放 | 跨域释放被检出 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |
 | ABI-04 | 装配独立C99模拟语言 | ABI-03 | 可注册调用卸载 | 错误输入不破坏原语言 | 2 | - | Done | DSH-Reflection | [反射与C99扩展双端实测](../../engine/reflection/evidence.md) |

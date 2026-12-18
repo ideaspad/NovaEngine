@@ -1,6 +1,10 @@
 # NovaEngine 文档地图
 
+**未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
+
 ## 研发与交付入口
+
+**二维游戏表现**　[选型边界](adr/0029-presentation.md)确定 RmlUi、官方 Spine、自研特效与对照方向。[技术方案](rfc/0016-presentation.md)串联 01–12、RenderTexture、动态绘图和两项接入。按[实施计划](../specs/presentation-plan.md)查阶段，按[台账](../specs/presentation-work.md)领取 P00–P25，按[验收矩阵](engineering/PRESENTATION_ACCEPTANCE.md)复测。
 
 **二维渲染整改**　从[架构一致性](adr/0025-architecture-consistency.md)、[渲染架构](rfc/0013-rendering-architecture.md)与[原生后端](rfc/0014-native-graphics.md)了解取舍。在[派工台账](../specs/rendering-work.md)登记，按[分包表](../specs/rendering-plan.md)查范围，按[集成契约](architecture/RUNTIME_INTEGRATION.md)交接，按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)复核。
 

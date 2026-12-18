@@ -1,5 +1,9 @@
 # 交付规格索引
 
+**未发布期**　按 [ADR-0030](../docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](../docs/vfx.md) · [粒子实施拆解](vfx-plan.md) · [专项验收](../docs/engineering/VFX_ACCEPTANCE.md)。
+
+[二维表现设计](../docs/rfc/0016-presentation.md)按[实施计划](presentation-plan.md)分阶段交付。[P00–P25 台账](presentation-work.md)记录依赖和写者，[V00–V17](../docs/engineering/PRESENTATION_ACCEPTANCE.md)记录复测要求。
+
 [派工台账](rendering-work.md)登记 WP、G、N 的实际锁和依赖。[二维渲染分包与交接](rendering-plan.md)沿用原功能编号和 WP。由[渲染架构](../docs/rfc/0013-rendering-architecture.md)与[原生后端](../docs/rfc/0014-native-graphics.md)定义跨层契约，由[验收矩阵](../docs/engineering/RENDERING_ACCEPTANCE.md)追溯各平台证据。
 
 当前实施包 [TASK-009-08 至 11](009-industrial/tasks.md) 复用 SPEC-009。按[先后顺序](implementation.md)、[执行说明](009-industrial/plan.md)、[子项清单](009-industrial/work.md)和[各组写入范围](coverage.md)分派。

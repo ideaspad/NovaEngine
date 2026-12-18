@@ -1,6 +1,8 @@
-# RFC-0005 统一 EntityHandle / EntityRef 位布局与兼容迁移
+# RFC-0005 统一 EntityHandle / EntityRef 位布局与同代重建
 
 状态：Draft
+
+> [ADR-0030](../adr/0030-pre-release-iteration.md) 已确定免前版兼容。布局方案和具体字段仍处于草案评审。
 
 ### 2026-12-15 过渡修复的影响与迁移
 
@@ -53,7 +55,7 @@
 
 ### 2.3 受影响接口
 
-迁移需覆盖 Scene、Reflection、Scripting、绑定生成器及 daScript，再沿调用链核对 Renderer2D、动画、存档、资产、示例和测试。先查直接引用，再查传递包含和生成头，按实际消费者重编。检查引擎对外 C 结构和内部 C++ 名称时分开记录变更。
+同步检查 Scene、Reflection、Scripting、绑定生成器及 daScript，沿调用链核对 Renderer2D、资产、实际宿主和测试。分别记录 C 结构、内部 C++ 名称和生成头的变化。
 
 ### 2.4 强约束与范围外事项
 
@@ -69,7 +71,7 @@
 
 ## 3. 提案、维持现状与其他方案
 
-### 3.1 推荐提案（方案 A）：Foundation 单一权威 64-bit 打包布局 + 显式无损兼容桥 + 分阶段迁移
+### 3.1 推荐提案（方案 A）采用 Foundation 单一 64 位打包布局
 
 #### 3.1.1 权威落位与统一 64-bit 位布局
 
@@ -171,9 +173,9 @@ static_assert(std::is_standard_layout_v<EntityRef>);
 - `EntityHandle`（8B，align 8）、`EntityRef`（16B，align 8）与 `CallableRef { EntityRef target{}; uint32_t methodId = 0; uint32_t scriptSlot = 0; }`（24B，align 8）全部满足 `is_trivially_copyable_v`、`is_trivially_destructible_v`、`is_standard_layout_v`，放入 `Variant::Payload` 后 `sizeof(Payload) == 24`、`alignof(Payload) == 8`、`sizeof(Variant) == 32`、`alignof(Variant) == 8` 在 Native x64 与 wasm32 上保持**零字节增长**。
 - `raw = 0` 默认成员初始化器使 `EntityHandle` 在 union 外默认声明（如 `EntityHandle h;`、`EntityRef r;`）时自动归零，兼容现有 `scene` / `sync` / `terrain` 用法；在 `union Payload` 内虽然使隐式无参默认构造被删除，但 `Payload` 仍为 C++20 聚合体，`Variant` 既有的 `Payload m_data{};` 与 `m_data = Payload{};` 执行首成员零值聚合初始化，且 `Payload` 整体保持 `is_trivially_copyable_v<Payload> == true` 与 `is_trivially_destructible_v<Payload> == true`（24B 位拷贝零额外析构成本）。
 
-#### 3.1.3 双向无损兼容桥设计（过渡期零静默损耗）
+#### 3.1.3 历史原型中的双向转换
 
-为兼容过渡期中仍存在的两种旧视图，定义显式、带状态码（禁止静默截断）的兼容桥：
+以下两种转换是 §4 原型的对照说明。按 [ADR-0030](../adr/0030-pre-release-iteration.md)，目标布局获批后直接替换所有使用点。原型和失败输入保留作追溯，运行时无需实现其中任何前代读法。当前使用的反射与场景引用在统一前仍须正确核验槽位和代次。
 
 1. **Unified <-> Legacy Scene (`{uint64_t raw}`) 桥**：
    - 合法句柄与空哨兵（`raw == 0`）执行**零成本逐位恒等映射**（`out.raw == in.raw`），100% 保留 `index == 0`、`generation` 与 `typeTag`。
@@ -197,32 +199,32 @@ static_assert(std::is_standard_layout_v<EntityRef>);
        - 其余合法句柄 -> 无损输出 `{unified.Index(), unified.Generation()}` 并通过独立参数回传 `outTypeTag = unified.TypeTag()`（若调用方要求默认标签校验，可按需核对 `outTypeTag`）。
    - **EntityRef 桥**：同步校验 `WorldKey`（空引用 `{0, Null}` 返回 `Ok`；半空引用 `{world!=0, Null}` 或 `{0, valid}` 显式拒收 `CompatStatus::PartialEntityRef`）。
 
-#### 3.1.4 分阶段迁移路径
+#### 3.1.4 本代重建路径
 
-1. 先在 [兼容测试](../../tests/entity_handle_compat/evidence.md) 比较旧布局、过渡桥和候选统一布局。保留旧冲突作为负例，当前头组合必须编译通过。
+1. 取[历史反例](../../tests/entity_handle_compat/evidence.md)中的首槽、空值、半空引用、溢出、标签和跨世界组合，为本代构造等价输入。覆盖两个方向的头文件组合。
 2. 方案获批后，在 Foundation 引入单一值类型头。Scene 与 Reflection 同步引用，避免迁移中间态出现同名结构。验证各自及组合头独立编译，重跑首槽、失效代次、跨世界、标签及序列化反例。
-3. 若批准变更 C ABI，同步更新绑定生成器和 daScript 消费者。旧插件必须得到明确版本错误。
-4. 全量重编 Native 和 WASM 消费者，回放同一二维场景并检查存档迁移。确认旧数据及插件的兼容窗口后，才能移除过渡桥。回退时恢复上版类型、绑定及配套二进制。
+3. 若批准变更 C ABI，同步更新绑定生成器、插件和 daScript 消费者。接口身份或布局错配必须在调用前拒绝。
+4. 全量重编 Native 和 WASM 消费者，用本代同一场景回放，核实绑定值、引用、类型与回收。无需旧数据迁移、过渡期或前版二进制。
 
 #### 3.1.5 ABI、序列化与跨端影响矩阵
 
 | 边界 | 现状（v1） | 统一后（v2） | 兼容性判定与迁移要求 |
 | :--- | :--- | :--- | :--- |
 | C++ 内部布局（Native x64 / wasm32） | Scene `8B align 8` vs Reflection `8B align 4` | 统一 `8B align 8`；`EntityRef` 仍 `16B align 8`；`CallableRef` 仍 `24B align 8`；`Variant` 仍 `32B align 8` | Reflection 侧 `EntityHandle` 对齐由 4 升至 8，属于 C++ 内部 ABI 变更，同仓重编即可 |
-| C99 生成头 `engine_c_api.h` | `struct NovaEntityHandle { uint32_t index; uint32_t generation; };`、`NOVA_GEN_API_MAJOR = 1` | `struct NovaEntityHandle { uint64_t raw; };` + C99 `static inline` 解包/打包辅助函数，`struct NovaEntityRef { uint64_t world; NovaEntityHandle local; };`；**升 `NOVA_GEN_API_MAJOR = 2`** | **主版本不兼容变更**：按 [scripting.md](../scripting.md) §4 版本协商协议，v1 原生插件加载时将被主版本检查显式拒绝，不会发生静默内存错读 |
+| C99 生成头 `engine_c_api.h` | `struct NovaEntityHandle { uint32_t index; uint32_t generation; };`、`NOVA_GEN_API_MAJOR = 1` | `struct NovaEntityHandle { uint64_t raw; };` + C99 `static inline` 解包/打包辅助函数，`struct NovaEntityRef { uint64_t world; NovaEntityHandle local; };`；**升 `NOVA_GEN_API_MAJOR = 2`** | 变更时所有插件同时重编。按 [脚本规范](../scripting.md) 核对同代身份、布局与长度。即使编号一致，布局错配仍拒绝 |
 | `das_bindings.hpp` | `struct EntityHandle { uint32_t index; uint32_t generation; };` | `struct EntityHandle { uint64_t raw; };`（`static_assert(sizeof == 8 && alignof == 8)`），与 `nova::EntityHandle` 逐位一致 | daScript Fast Path 与 Dynamic Path 首次实现真正零转换同布局 |
 | `api_schema.json`（`schema_export.cpp` / `export_schema.py`） | `schemaVersion = 1`，默认值 `{"index": u32, "generation": u32}` | `schemaVersion = 2`，默认值统一写 `{"raw": "uint64_decimal_string"}`（或结构化 `{"index": u32, "generation": u32, "typeTag": u8}`）；按 [scripting.md](../scripting.md) §2.1，任何 64 位整数在 JSON 中均用十进制字符串，禁止经 JS Number 中转 | 生成器显式校验 `schemaVersion`，拒绝把 v1 无 `typeTag` 默认值静默解释为 v2 |
-| 场景存档 / 网络复制 / 回放 | 持久层使用 `EntityUUID`（128-bit）与 `NetEntityId`，不持久化运行期 `EntityHandle` | **无影响**（维持 [architecture.md](../architecture.md) §4.1 铁律） | 零破坏，存档与回放兼容基线不变 |
+| 持久标识与回放 | 瞬时句柄有世界和代次 | 以 EntityUUID 定位实体，重新解析当代引用 | 本代记录重放，不承诺跨版本读取 |
 
 ### 3.2 方案横向比较（同一判据）
 
-| 判据 | 方案 A（推荐）：Foundation 统一 64-bit 打包布局 + 兼容桥 | 方案 B：维持现状（Scene 与 Reflection 永久分立） | 方案 C：统一为 Reflection `{uint32_t index; uint32_t generation;}`（去 `typeTag`） | 方案 D：扩为 128-bit `{uint32_t index; uint32_t generation; uint8_t typeTag; ...}` |
+| 判据 | 方案 A（推荐）：Foundation 统一 64-bit 打包布局 + 同代重建 | 方案 B：维持现状（Scene 与 Reflection 永久分立） | 方案 C：统一为 Reflection `{uint32_t index; uint32_t generation;}`（去 `typeTag`） | 方案 D：扩为 128-bit `{uint32_t index; uint32_t generation; uint8_t typeTag; ...}` |
 | :--- | :--- | :--- | :--- | :--- |
 | **正确性** | 彻底消除 ODR 冲突；保留 `index == 0`、`24-bit gen`、`8-bit typeTag`；收紧畸形句柄校验 | 过渡改名已消除同名重定义，`index == 0` 与 `{0, gen}` 持续产生静默语义坑 | 破坏 [scene.md](../scene.md) §3.1 契约，丢失 `typeTag`，且仍需修正 `index == 0` 语义 | 语义完整，但 `EntityRef` 膨胀至 24B，`CallableRef` 膨胀至 32B，**击穿 24B `Variant::Payload` 预算** |
 | **性能与内存** | 8B 单寄存器传参，`Variant` 维持 32B、`ComponentPool` 密集数组无膨胀 | 跨层需反复手工转换且无统一校验 | 8B，但丢失类型标签需额外查表，热路径退化 | `Variant` 被迫扩至 40B/48B，`ComponentPool` 句柄数组内存翻倍，违反 [scripting.md](../scripting.md) §2.1 |
-| **安全与防误用** | `IsNull()` / `IsValid()` / `IsMalformed()` 三态分离；兼容桥拒收半零哨兵与 24-bit 溢出 | 绕过过渡桥时，跨边界误把 `{0, gen}` 当 0 号实体或丢弃 0 号实体 | 无法静态区分畸形 tag；需重写全仓 70+ Scene/Physics/Editor 文件 | 内存开销超标，不满足轻量化与小游戏包体/内存约束 |
-| **升级与 ABI** | C ABI / `api_schema.json` 明确升至 v2，主版本协商拒绝旧插件；仅改约 15 核心文件即可完成主体统一 | 维持现有 C ABI，跨模块引用须显式转换 | 需改写全部 70+ Scene/Physics/Editor/Tests 文件，需重跑二维场景测试 | 破坏 `Variant` 32B 与 `CallableRef` 24B 全套静态断言和 C ABI |
-| **撤回成本** | 按阶段恢复匹配的头、绑定及二进制 | 无撤回动作（债务持续累积） | 波及 70+ 文件，撤回成本极高 | 波及全反射与全场景，不可接受 |
+| **安全与防误用** | `IsNull()` / `IsValid()` / `IsMalformed()` 三态分离；本代入口拒收非法标签与 24-bit 溢出 | 绕过过渡桥时，跨边界误把 `{0, gen}` 当 0 号实体或丢弃 0 号实体 | 无法静态区分畸形 tag；需重写全仓 70+ Scene/Physics/Editor 文件 | 内存开销超标，不满足轻量化与小游戏包体/内存约束 |
+| **升级与 ABI** | C ABI / `api_schema.json` 明确升至 v2，同步生成与重编实际消费者，错布局拒绝 | 维持现有 C ABI，跨模块引用须显式转换 | 需改写全部 70+ Scene/Physics/Editor/Tests 文件，需重跑二维场景测试 | 破坏 `Variant` 32B 与 `CallableRef` 24B 全套静态断言和 C ABI |
+| **撤回成本** | 修正本代声明后重建头、绑定及二进制 | 无撤回动作（债务持续累积） | 波及 70+ 文件，撤回成本极高 | 波及全反射与全场景，不可接受 |
 | **长期维护** | 单一真相源（Foundation），符合 [architecture.md](../architecture.md) §5.1 依赖方向 | 永久维护两套同名异构结构，新人与 AI Probe 极易误用 | 与权威架构规格 [scene.md](../scene.md) 持续背离 | 违背定长 32B `Variant` 架构设计 |
 
 ---
@@ -230,7 +232,7 @@ static_assert(std::is_standard_layout_v<EntityRef>);
 ## 4. 计划实验、反例、测试环境、数据归属与缺测处理
 
 - **隔离原型与验证套件**：位于 [tests/entity_handle_compat/verify.py](../../tests/entity_handle_compat/verify.py) 与实测记录 [tests/entity_handle_compat/evidence.md](../../tests/entity_handle_compat/evidence.md)（临时构建隔离输出至 `C:/AA/.temp/NovaEngine/entity_handle_compat/`，不污染仓库）。
-- **验证项（Native x64 + wasm32 双端，零 STL C++20）**：
+- **历史原型验证项（Native x64 + wasm32 双端，零 STL C++20）**　下列 Legacy 项记录原型覆盖，正式方案用 §3.1.4 的同代反例复核。
   1. **静态布局与类型特征断言**：`sizeof`/`alignof`/`offsetof` 覆盖 `EntityHandle`(8B)、`EntityRef`(16B)、`CallableRef`(24B)、`VariantCompat`(32B，24B `Payload` union)，并断言 `is_trivially_copyable_v`、`is_trivially_destructible_v`、`is_standard_layout_v`。
   2. **无损转换正例**：覆盖 `index == 0` 首槽位、`index == UINT32_MAX` 最大槽位、`generation == 1` 与 `kMaxGeneration (0x00FFFFFFu)`、`typeTag == 1..255` 全边界在 Unified <-> Legacy Scene 与 Unified <-> Packed-Meta View 间 100% 逐位往返；覆盖 `index != 0` 句柄在 Unified <-> Legacy Reflection Semantic View 间无损往返并保留 `typeTag`。
   3. **哨兵值区分与必保反例**：
@@ -253,7 +255,7 @@ static_assert(std::is_standard_layout_v<EntityRef>);
 | 编号 | 议题 / 分歧点 | 候选选项 | 建议倾向与影响 |
 | :--- | :--- | :--- | :--- |
 | **Q1** | `EntityHandle` 是否保留 `uint64_t raw = 0;` 默认成员初始化器？ | (1) 保留 `= 0`（默认声明即安全归零，C++20 union 需用 `Payload{}` 聚合零初始化）；(2) 去掉 `= 0` 以同时满足 `std::is_trivial_v`（但 `EntityHandle h;` 会留下未初始化垃圾值） | 建议选 **(1)**：已有原型实测 GCC 15.1.0 + Emscripten 3.1.41 在 `Variant::Payload` 中完全兼容 `= 0`，且避免现有 `EntityHandle h;` 出现未初始化 UB |
-| **Q2** | `EntityRef` 成员名统一采用 Scene 口径还是保留别名访问器？ | (1) 成员名定为 `world` / `local`（与 [scene.md](../scene.md) 及 70+ 文件一致），过渡期可选提供只读 `WorldKeyValue()` / `LocalHandle()`；(2) 改名为 `worldKey` / `handle` | 建议选 **(1)**：修改量仅集中在 Reflection 6 个文件，避免波及 70+ Scene/Physics/Editor 文件 |
+| **Q2** | `EntityRef` 成员名统一采用 Scene 口径还是保留别名访问器？ | (1) 成员名定为 `world` / `local`（与 [scene.md](../scene.md) 及 70+ 文件一致），直接调整调用点；(2) 改名为 `worldKey` / `handle` | 建议选 **(1)**：修改量仅集中在 Reflection 6 个文件，避免波及 70+ Scene/Physics/Editor 文件 |
 | **Q3** | `api_schema.json v2` 中 `EntityHandle` 默认值编码格式 | (1) 结构化对象 `{"index": u32, "generation": u32, "typeTag": u8}`；(2) 单字符串 `{"raw": "decimal_u64_string"}` | 建议选 **(1)** 可读性更强且规避 JS 53-bit Number 精度陷阱，由 `export_schema.py` 校验范围并拒绝 `generation > 0x00FFFFFFu` 或 `typeTag > 255` |
 
 - **下一次评审触发条件**：

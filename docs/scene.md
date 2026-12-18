@@ -104,13 +104,13 @@ private:
 
 非零仅代表有值。`IsAlive` 验证索引边界、Alive、代次和类型，禁止外部直接调用 `Pack` 绕过校验。达到代次上限就退休，不截断再发号。持久引用和回放比较不依赖世界槽号的分配顺序。
 
-### 3.1.1 单世界容量与兼容范围
+### 3.1.1 单世界容量与格式边界
 
-`WorldManager::Create()` 保留 256 个实体的默认配额，`Create(capacity)` 在创建前指定 1 至 32768 个实体。规范快照为每个 UUID 的高低半部分分别写入一个 16 位字段索引，因此最后一个可表示的行号是 32767。更高容量需要新的线格式。既有 `kMaxEntities` 保留为默认规模的兼容常量，遍历当前世界应从 `Entities().Capacity()` 读取配额。`SceneWorld::Allocator()` 供绑定该世界的系统预分配，调用方必须在分配器失效前释放内存。事件、脚本实例与结构命令仍各自管理配额。
+`WorldManager::Create()` 保留 256 个实体的默认配额，`Create(capacity)` 在创建前指定 1 至 32768 个实体。规范快照为每个 UUID 的高低半部分分别写入一个 16 位字段索引，因此最后一个可表示的行号是 32767。更高容量需要新的线格式。当前 `kMaxEntities` 表示默认规模，遍历当前世界应从 `Entities().Capacity()` 读取配额。`SceneWorld::Allocator()` 供绑定该世界的系统预分配，调用方必须在分配器失效前释放内存。事件、脚本实例与结构命令仍各自管理配额。
 
 创建时由 Foundation 分配槽位、UUID、组件稀疏索引与两份层级表。分配失败不发布世界，提交预演复用独立层级表。容量固定至世界销毁，不在遍历期间扩容。已有无分配器的独立注册表仍适合 256 槽以内的调用方。扩展世界的组件池即使只预留少量密集行，也必须覆盖全部实体索引。
 
-JSON 恢复沿用目标世界配额，拒绝超额输入并保留旧世界。默认世界仍限制为 256 KiB，扩展世界按每槽 1 KiB 限制输入。既有 JSON、二进制字段、代际句柄和销毁顺序保持兼容。包含场景头的 C++ 目标需整体重编。回退前须先检查存档实体数与字节数，超出旧上限的场景应继续由扩展版本读取。容量正确性测试不作为 50K 同世界或吞吐保证。
+JSON 恢复沿用目标世界配额，拒绝超额输入并保留旧世界。默认世界仍限制为 256 KiB，扩展世界按每槽 1 KiB 限制输入。此次扩容沿用原 JSON、二进制字段、代际句柄和销毁顺序。按 [ADR-0030](adr/0030-pre-release-iteration.md)，场景契约换代时整体重编使用场景头的目标，从更新后的源工程全量重烘焙场景和 Prefab。拒绝异代数据和快照，保留同代进程内恢复。容量正确性测试不作为 50K 同世界或吞吐保证。
 
 ### 3.2 紧凑组件池（`ComponentPool<T>` — Dense 连续数组 + O(1) Swap-Remove）
 
@@ -248,7 +248,7 @@ struct ScriptComponent     { SmallVector<ScriptInstanceHandle, 2> instances; };
 
 ## 4. `DeferredQueue`、`EventQueue` 与确定性固定步长主循环
 
-[Bevy 延迟命令](https://docs.rs/bevy_ecs/latest/bevy_ecs/system/struct.EntityCommands.html) 提醒执行时目标可能已被删除。入队时合法的引用仍须在执行时复查世界身份与实体代次。当前源码的兼容样本按 [64 个参与者上限](../engine/runtime_2d/runtime2d_types.hpp) 下两两判重最多 2,016 次。优先判断集合未变时是否重复支付成本，不据此直接更换场景模型。
+[Bevy 延迟命令](https://docs.rs/bevy_ecs/latest/bevy_ecs/system/struct.EntityCommands.html) 提醒执行时目标可能已被删除。入队时合法的引用仍须在执行时复查世界身份与实体代次。当前源码按 [64 个参与者上限](../engine/runtime_2d/runtime2d_types.hpp) 下两两判重最多 2,016 次。优先判断集合未变时是否重复支付成本，不据此直接更换场景模型。
 
 ### 4.1 七个阶段与两个时间域
 
@@ -364,5 +364,5 @@ Result<void> EngineApp::StepFixedTicks(uint32_t count) {
 - **基于 `ClassDB` 稳定 `TypeGUID` + `Schema version`**：绝不将组件原始内存直接 `memcpy` 落盘；跨实体引用使用持久 `EntityUUID`，资产引用使用 `AssetGUID`，`res://` 路径仅作定位提示，实例化时自动做内部 Entity ID 重映射。
 - **JSON 场景与基础 Prefab**：开发期人类可读 JSON 场景与基础 Prefab 实例化，同时完整支持 `.das` Code-First 构建场景。
 - **Prefab Variant 与二进制场景**：
-  - Prefab Variant 基于 `{ targetEntityUUID, TypeGUID, stableFieldId, overrideValue }` 差量覆盖表实现（不拷贝整棵母 Prefab），兼容母 Prefab 升级；
+  - Prefab Variant 基于 `{ targetEntityUUID, TypeGUID, stableFieldId, overrideValue }` 差量覆盖表实现。同代母 Prefab 修改后重验目标实体、组件和字段类型，失效覆盖项须报错并阻止候选发布。
   - 发布构建由离线资产烘焙器将 JSON 场景编译为紧凑二进制块以加快冷启动与降低包体。

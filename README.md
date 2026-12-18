@@ -1,6 +1,10 @@
 # NovaEngine
 
+**未发布期**　按 [ADR-0030](docs/adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](docs/vfx.md) · [粒子实施拆解](specs/vfx-plan.md) · [专项验收](docs/engineering/VFX_ACCEPTANCE.md)。
+
 ## 当前研发重点 · 纯核心引擎
+
+**二维游戏表现**　[Spine 与 RmlUi 选型](docs/adr/0029-presentation.md) · [特效、组件与绘制方案](docs/rfc/0016-presentation.md) · [实施阶段](specs/presentation-plan.md) · [任务台账](specs/presentation-work.md) · [验收矩阵](docs/engineering/PRESENTATION_ACCEPTANCE.md)。选型已定，技术方案评审中。
 
 **二维渲染整改**　[架构原则](docs/adr/0025-architecture-consistency.md) · [渲染架构](docs/rfc/0013-rendering-architecture.md) · [原生后端](docs/rfc/0014-native-graphics.md) · [派工台账](specs/rendering-work.md) · [分包实施](specs/rendering-plan.md) · [验收矩阵](docs/engineering/RENDERING_ACCEPTANCE.md)
 

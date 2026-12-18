@@ -1,5 +1,7 @@
 # 离线二维核心范围与扩展边界（25 保留领域 / 10 排除系统）
 
+[ADR-0029](../adr/0029-presentation.md) 保留 25 个领域。官方 [Spine](presentation/spine.md) 是可选扩展，挂点由运行壳装配。[属性补间](presentation/tween.md)与[自研特效](presentation/vfx.md)只改变表现，均不恢复领域 17。[RmlUi](presentation/rmlui.md) 继续归领域 15、16。跨层写者见[实施台账](../../specs/presentation-work.md)。
+
 25 个领域的编号与[成熟度表](../engineering/PRODUCTION_READINESS.md)对应。下文列出职责范围，实际正式路径及缺口以[消费者表](RUNTIME_INTEGRATION.md)和[验收证据](../engineering/AUDIT_20261216.md)为准。领域 22 的装配和生命周期见 [Runtime2D](../runtime-2d.md)。
 
 依据 [ADR-0015](../adr/0015-offline-2d.md)、[ADR-0016](../adr/0016-drop-save.md)、[ADR-0020](../adr/0020-core-scope.md) 与 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)），NovaEngine 现行工业级建设范围锁定为 **25 个保留模块与工程领域**（正式纳入 **Testing & CI** 体系）以及 **10 个明确排除的系统**。本文统一定义现行范围边界、**Diagnostics / AI Probe / Testing & CI / Packaging** 四方独立职责、排除系统的未来接入约束及重新启用验收条件。

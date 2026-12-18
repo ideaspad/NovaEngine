@@ -65,14 +65,14 @@ Null 只提供命令、状态与寿命对照。WebGPU 风格描述显式资源�
 - **缓冲区。** 由 [BufferDesc](../engine/rendering/rhi/resources/descriptors.hpp) 声明用途、大小和内存要求。同步 `IDevice::WriteBuffer` 返回后调用方可以释放源字节。延后执行的写入计划须先复制输入或取得有效租约，区分 CPU 源数据和 GPU 目标区间的回收条件。
 - **纹理与视图。** `extent.depth` 表示纹理深度，`arrayLayers` 表示数组层数。普通二维纹理的深度为 1。`TextureView` 的子资源范围区分 aspect、Mip 和数组层，支持按设备能力管理图集层和 Bloom 采样链。
 - **单一格式元数据表（`FormatInfo`）**：覆盖 `R8 / RG8 / RGBA8[Srgb] / BGRA8[Srgb] / R16F / RG16F / RGBA16F / R32F / R32U / RGB10A2 / RG11B10F / Depth16 / Depth24Plus[Stencil8] / Depth32F / BC1..BC7 / ETC2 / ASTC4x4`，记录 `{ blockWidth, blockHeight, bytesPerBlock, compressed, depth, stencil, srgb }`，统一驱动各后端格式映射与校验。
-- **共享与局部更新。** 共享的 `Sampler`、`BindGroupLayout` 等不可变对象按规范描述去重并显式计数。最后持有者释放后按 §7 退役。补齐 `VertexFormat::Unorm8x4`。字形脏矩形沿用 `BufferTextureCopy` 描述区域，由 `CopyBufferToTexture` 上传，禁止同步读回 GPU。保留 `IDevice` 虚表，不新增纹理更新虚函数。
+- **共享与局部更新。** 共享的 `Sampler`、`BindGroupLayout` 等不可变对象按规范描述去重并显式计数。最后持有者释放后按 §7 退役。补齐 `VertexFormat::Unorm8x4`。字形脏矩形沿用 `BufferTextureCopy` 描述区域，由 `CopyBufferToTexture` 上传，禁止同步读回 GPU。区域上传复用现有拷贝命令。
 
 ---
 
 ## 4. BindGroup 资源绑定与 `WebGL2` 五大兼容红线
 
 ### 4.1 不可变 BindGroup 与四组默认频率约定
-采用 `BindGroupLayout → BindGroup → PipelineLayout`。四组是按更新频率划分的设计约定。当前 [Runtime2D](../engine/runtime_2d/renderer_2d.cpp) 内置绘制采用组 0 纹理与采样器、组 1 视口 UBO。迁移时保留已发布布局，具体组号以目标反射与管线布局为准。
+采用 `BindGroupLayout → BindGroup → PipelineLayout`。四组是按更新频率划分的设计约定。当前 [Runtime2D](../engine/runtime_2d/renderer_2d.cpp) 内置绘制采用组 0 纹理与采样器、组 1 视口 UBO。组号以本代目标反射与管线布局为准，改动后同步重编绑定端和各后端。
 - **Group 0 (`Global / Frame`)** 绑定二维相机矩阵、帧时间和全局环境色。
 - **Group 1 (`Pass`)** 绑定当前通道的输入纹理、遮罩及通道常量。
 - **Group 2 (`Material`)** 绑定材质常量、图集纹理和采样器。
@@ -195,7 +195,7 @@ Null 只提供命令、状态与寿命对照。WebGPU 风格描述显式资源�
 
 创建返回前深复制仍需使用的名称和区间，异步链接与缓存不得保留调用方指针。按字段内容规范化，排除指针、填充及调试名，保留参与链接的名称。离线变体键和程序摘要由[包规格](architecture/SHADER_PACKAGE.md)定义，不含运行设备句柄、GPU 或驱动身份。同一制品换设备时重新验证能力，用新设备代次创建模块和 §5.3 的运行时键。跨会话驱动缓存再核对 GPU、驱动、后端与构建身份。
 
-**省略描述的边界。** 仅允许原契约已完整表达的程序省略。需要组合映射的程序必须显式提供，禁止从绑定数量或名称推导。迁移前的[内置布局](../engine/runtime_2d/renderer_2d.cpp)可用作 G04 的显式输入。Quad 组 0 的图像 i 配采样器 4+i（i 为 0 至 3），Mesh 组 0 的图像 0 配采样器 1，两者均有组 1 绑定 0 的视口 UBO。调用方按实际变体构造，后端不按内置名称特判。按[分包表](../specs/rendering-plan.md)在 Gate A 前保留旧调用入口，仅以显式样本验证新映射。旧入口不能接收预热清单 v2。G13 完成迁移后同批切换强校验，G02、G04 配合复验。
+**省略描述的边界。** 仅允许基础字段已完整表达的程序省略。需要组合映射的程序必须显式提供，禁止从绑定数量或名称推导。基线[内置布局](../engine/runtime_2d/renderer_2d.cpp)可用作 G04 的显式输入。Quad 组 0 的图像 i 配采样器 4+i（i 为 0 至 3），Mesh 组 0 的图像 0 配采样器 1，两者均有组 1 绑定 0 的视口 UBO。调用方按实际变体构造，后端不按内置名称特判。按[分包表](../specs/rendering-plan.md)先验显式样本，再由 G13 对同代调用点启用完整校验，G02、G04 配合复验。
 
 ---
 
@@ -262,7 +262,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 
 ## 7. 内存、延迟销毁、交换链与提交协议
 
-按 [WebGL 恢复语义](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/webglcontextrestored_event)，上下文丢失后旧纹理和缓冲均失效。恢复从当前 CPU 内容重建有效设备对象。缓存命中仍须核对设备代次与资源身份，不能沿用旧绑定。普通资源更新保留旧版本的回退规则不能用于已丢失的设备。
+按 [WebGL 恢复语义](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/webglcontextrestored_event)，上下文丢失后旧纹理和缓冲均失效。恢复从当前 CPU 内容重建有效设备对象。缓存命中仍须核对设备代次与资源身份，不能沿用旧绑定。同代资源替换失败时可保留仍有效的原资源。此规则不能用于已丢失的设备。
 
 ### 7.1 GPU 内存管理与三态延迟销毁
 - **底层分配。** Android Vulkan 由 VMA 管理显存；Windows D3D12 在私有后端采用 D3D12MA（MIT）或自有 `ID3D12Heap` 放置式分配器；其余目标按实际后端记录 CPU 暂存与设备分配。
@@ -302,7 +302,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 3. **提交。** 全帧通过预检才执行实际写入。每段成功后发布该段末态和完成令牌。后段失败保留已提交前缀并撤回其余候选。可能被驱动改写的范围失效，重新上传或完整清屏后才能读。失败与超时均不得让后来者覆盖在途内存。
 4. **呈现。** [Web 宿主](../templates/web/runtime2d_host.js.tmpl) 当前通过 GPU blit 输出。默认帧缓冲的可见写入无法撤回。需要隔离后段失败、后处理或保留中间结果时使用受管目标，完整成功后再呈现。直出模式启用前必须满足失败可见性约束并关闭重复的宿主呈现。每帧只有一个呈现者。
 
-**整帧预检和单段提交的分界。** 现有 [ExecuteSegmentedFrame](../engine/rendering/core/render_pipeline.cpp) 在各段 `Submit` 前分别调用上传回调，[WebGL2](../engine/rendering/rhi/backends/webgl2/webgl2_commands.cpp) 的后端预检在单段 `Submit` 内。仅提前封口全部段仍可能在第一段写入后才发现第二段绑定错误。G02 在设备创建时配对提供同代的非虚预检入口，封装设备私有上下文和操作函数，保留 [IDevice](../engine/rendering/rhi/device/device.hpp) 虚表。代理须转发同一设备的预检和提交。缺入口的正式帧在写入前拒绝，禁止降级成逐段边验边写。
+**整帧预检和单段提交的分界。** 现有 [ExecuteSegmentedFrame](../engine/rendering/core/render_pipeline.cpp) 在各段 `Submit` 前分别调用上传回调，[WebGL2](../engine/rendering/rhi/backends/webgl2/webgl2_commands.cpp) 的后端预检在单段 `Submit` 内。仅提前封口全部段仍可能在第一段写入后才发现第二段绑定错误。G02 在设备创建时配对提供同代的非虚预检入口，封装[设备](../engine/rendering/rhi/device/device.hpp)私有上下文和操作函数。代理须转发同一设备的预检和提交。缺入口的正式帧在写入前拒绝，禁止降级成逐段边验边写。
 
 | 调用时点 | 输入、输出与不变量 |
 | --- | --- |
@@ -392,11 +392,13 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 
 **冷暖反例。** 同一包、设备和输入分别记录新上下文空引擎缓存下的首用、同条件提前预热后的首用、同代再次绘制及换代后重建。逐项计时从清单读取、模块编译、管线创建或链接、首次实际 Draw 提交到可见首帧，预热时间计入启动或切关。无法清除驱动缓存时注明。暖首用必需项新增模块与管线均为零，并核对输出像素和尾帧。分别替换同名片元内容、交换直通和预乘状态、改离屏方向、删除末项、模拟驱动换版，验证拒用错误对象、补包后绘制成功及下次命中。桌面与移动浏览器各自对照，Windows、Android 各后端和 iOS 原生结果分列。
 
-### 08 程序描述与预热清单 v2 迁移（RFC-0013）
+### 08 程序描述与预热清单（RFC-0013）
 
-1. **统一构建。** 内置与项目共用编译请求、反射和摘要规范。允许最小启动集合继续嵌入，其余从包加载。先保持 48 B 实例、20 B 网格、组号、入口和目标宏。现有 WebGL2 路径以浮点接收部分整数属性。保持字节布局，按反射对 flags 使用整数输入，禁止归一化，验证含高位标记的组合。颜色按约定单独归一化一次。顶点格式、Shader 输入和解释版本同步升级。
+按 [ADR-0030](adr/0030-pre-release-iteration.md)，下一代各目标使用[单一容器格式](architecture/SHADER_PACKAGE.md)，包含图形用途与按能力选用的 Compute 用途。设备接收已核验的中立描述。接口、结构、命令码和缓存键可重设，全体消费者与代理从源同代重编。以下 v2 清单与 NVSH 划分仅记录 G/N 基线，不能据此要求下一代支持原有文件或 ABI。
+
+1. **统一构建。** 内置与项目共用编译请求、反射和摘要规范。允许最小启动集合继续嵌入，其余从包加载。用 48 B 实例和 20 B 网格样本验证组号、入口和目标宏。按反射对 flags 使用整数输入，禁止归一化，验证含高位标记的组合。颜色按约定单独归一化一次。顶点格式、Shader 输入和解释版本同步升级。
 2. **按目标选载荷。** 现有 [构建分支](../engine/runtime_2d/CMakeLists.txt) 依 Emscripten 条件选择内置头，而 [GLES3 设备](../engine/platform/gles3/gles3_device.cpp) 归入 WebGL2 能力族。按设备所需语言与表面目标区分浏览器 ESSL、原生 GLES、Android Vulkan SPIR-V、Windows D3D12 DXIL 与 iOS Metal 离线库。禁止把全部原生构建导向 SPIR-V。内置视口 `flipV` 和[项目转译](../tools/shader_compiler/nova_shader/cross.py) 的方向转换逐入口核对，先通过 §5.2 的直接、离屏和再采样对照，再移除重复修正。
 3. **分开文件版本。** [NVSH v1](../engine/rendering/shader/shader_artifact.hpp) 保留现有阶段载荷、方向、UBO、组合采样器和布局摘要，并在 N00 为 Windows D3D12 增补 `BackendType::D3D12 = 4` 与 `ShaderPayloadFormat::Dxil = 3`（不含 ESSL 映射表，核对 `DXBC` 头与 4 字节对齐）。对照 [WIRE-05 打包样本](../tests/wire05_shader_prewarm/verify.py) 和 C++ 序列化结果核验正式导出字节。正式导出统一生成 `pso_prewarm.json` v2，显式保存 VS/FS 键对、材质与参数布局、程序级映射及摘要、顶点输入、目标方向、固定状态引用、附件、采样数和加载层级。引用项必须可解析。Web（`web/WebGL2`）、Android（`android/GLES3`、`android/Vulkan`）与 Windows（`windows/D3D12`）继续使用 NVSH v1。iOS Metal 的目标库、入口索引和分阶段绑定按 [RFC-0014](rfc/0014-native-graphics.md) 使用 NVSH v2，不套用 SPIR-V、DXIL 或 ESSL 枚举。
-4. **同批迁移。** [生成器](../tools/project_builder/nova_builder/prewarm.py)、[包校验器](../tools/project_builder/nova_builder/manifest.py)、[C++ 解析器](../engine/rendering/shader/warmup_manifest.cpp)、[Web 宿主](../templates/web/runtime2d_host.js.tmpl)、[设备桥](../templates/web/runtime2d_main.cpp.tmpl) 和目标壳同步更新。清单 v1 仅供旧版模块回归，正式工程一律从源重导为 v2。正式装载发现 v1、未知版本或缺必需内容时拒载。回退时整批恢复匹配的生成器、读取端与制品。GPU、驱动、后端、引擎缓存版或构建身份变化时，只对仍兼容的制品重建派生缓存。真实身份不可得时禁用跨会话复用。
-5. **反射与描述符 ABI。** [FindMountedVariant](../engine/rendering/shader/shader_runtime.hpp) 返回借用的阶段记录。[NVSH v1 的 ShaderVariantArtifact](../engine/rendering/shader/shader_artifact.hpp) 中的顶点属性数量、阶段映射及相关摘要无法独立还原顶点输入或常量块成员布局。按[着色器包规格 §3–4](architecture/SHADER_PACKAGE.md)，G06 产出反射，G12 将输入位置与类型、参数成员偏移、大小、步长、主序及所需名称等写入预热清单 v2。G07 持包租约按显式 VS/FS 键对关联两侧记录，重算并核对反射、布局及映射，缺字段或不一致时拒载。由 G07 按 §5.4–5.5 交中立描述，借用到创建返回。RHI 不解析 NVSH、JSON 或材质实例。所有直接与间接消费者、后端及测试代理同版重编，保留原 `IDevice` 虚表、64 位句柄和提交令牌契约。
+4. **同代重建。** [生成器](../tools/project_builder/nova_builder/prewarm_v2.py)、[包校验器](../tools/project_builder/nova_builder/manifest.py)、[挂载端](../engine/runtime_2d/renderer_shader_v2.inc)、[Web 宿主](../templates/web/runtime2d_host.js.tmpl)、[设备桥](../templates/web/runtime2d_main.cpp.tmpl) 和目标壳同步更新。格式、身份或必需内容不符时拒载，从当前源修复并重导。GPU、驱动、后端、引擎缓存版或构建身份变化时丢弃不匹配的派生缓存。真实身份不可得时禁用跨会话复用。
+5. **反射与描述符 ABI。** [FindMountedVariant](../engine/rendering/shader/shader_runtime.hpp) 返回借用的阶段记录。[NVSH v1 的 ShaderVariantArtifact](../engine/rendering/shader/shader_artifact.hpp) 中的顶点属性数量、阶段映射及相关摘要无法独立还原顶点输入或常量块成员布局。按[着色器包规格 §3–4](architecture/SHADER_PACKAGE.md)，G06 产出反射，G12 将输入位置与类型、参数成员偏移、大小、步长、主序及所需名称等写入预热清单 v2。G07 持包租约按显式 VS/FS 键对关联两侧记录，重算并核对反射、布局及映射，缺字段或不一致时拒载。由 G07 按 §5.4–5.5 交中立描述，借用到创建返回。RHI 不解析 NVSH、JSON 或材质实例。句柄和提交令牌须按本代契约核对资源身份、设备代次及完成状态。
 6. **预热与恢复。** 分列模块创建、程序链接或原生管线创建、完整 PSO 就绪、首次成功绘制。支持 [KHR_parallel_shader_compile](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile) 时跨帧查询完成，之后仍须检查链接结果。缺扩展时在加载阶段分批执行。项目清单、包、管线和索引全部就绪后才发布必需集合。重建时须传播挂载及预热失败，保留同会话重试。用非空项目材质验证末项缺失、映射篡改、首次创建失败和换代后第一次绘制，禁止用内置命中数代替项目首绘。

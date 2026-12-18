@@ -11,7 +11,7 @@
    - `engine/localization/`（`LocalizationServer`）负责语言选择、Fallback 图解析、消息格式化、资产变体解析与热切换事务通知；
    - 文本分段（Unicode segmentation）、双向排版（BiDi）、整形（Shaping）与字形光栅化由文本/字体层与 UI Backend（[ui.md](./ui.md) / [platform.md](./platform.md)）负责，不与文案业务耦合。
 2. **核心不变量**：
-   - **稳定 Key ≠ 源语言文案**：文案润色或翻译修改不得改变 `LocKey` 或破坏存档/引用；禁止把可翻译源文作为存档主键。
+   - **稳定 Key**　同代文案润色或翻译修改不得改变 `LocKey` 或破坏引用。禁止用可翻译源文作持久主键。
    - 支持独立配置 **UI 语言（UI Locale）** 与 **区域格式（Region，日期、货币和度量单位）**。
    - **逻辑语言无关**：玩法数值的解析与序列化一律采用 locale-independent 规则（如 `.` 小数点），i18n 仅作用于展示层；切换语言不得重启或重建 `SceneWorld`。
 
@@ -27,6 +27,8 @@
 | **`LocalePack`** | 规范化 BCP-47 `LocaleId`、显式 Fallback 配置、编译后消息字节码、字体/贴图变体索引、锁定版本的 **CLDR 数据版本** |
 | **`LocalizedString`** | `tableGUID + keyId + typed arguments`；**禁止跨 `generation` 缓存最终渲染字符串** |
 | **`LocaleSnapshot`** | 不可变快照（`LocaleId`、`generation`、已装载 `LocalePack` 集合、已解析 Fallback 链）；供渲染/UI 线程无锁读取，通过 `generation` 自动失效格式化与排版缓存 |
+
+按 [ADR-0030](adr/0030-pre-release-iteration.md)，键结构、参数契约或消息字节码换代时，同步更新调用点和绑定，从源表全量生成各语言包及动态键清单。加载时拒绝异代包。同代语言切换仍按下文原子发布，失败保留当前语言和布局。
 
 ### 2.2 核心接口契约
 
