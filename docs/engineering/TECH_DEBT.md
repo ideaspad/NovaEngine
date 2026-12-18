@@ -1,6 +1,6 @@
 # 工程欠项与风险
 
-2026-12-17 按[本地工程验证范围](../adr/0023-drop-remote-ci-repro.md)更新。以下区分专项记录、交付缺口与关闭条件。历史修复见[修复记录](../../reports/2d-repair.md)。关闭时补实际日期、同条件复测和复核人。
+2026-12-18 补充[正式游戏运行链复核](#正式游戏运行链复核)。从[派工顺序](WORK.md#正式游戏运行链派工)领取原工作包，按[复测用例](TESTING.md#正式游戏运行链复测)交证。沿用[本地工程验证范围](../adr/0023-drop-remote-ci-repro.md)。历史修复见[修复记录](../../reports/2d-repair.md)。关闭时补实际日期、同条件复测和复核人。
 
 | 编号 | 类型与影响 | 责任角色 | 关闭条件 |
 | --- | --- | --- | --- |
@@ -17,7 +17,26 @@
 | TD-012 | [PROBE-08](../../tests/probe08_gpu/evidence.md)已有 GPU 截帧专项。[软件截图](../../tests/authoring/evidence.md)与预设回合未覆盖独立作者盲测 | 工具与验证 | 复核同一会话实际 GPU 帧与 DOM 关联、Shipping 排除 Probe，BLIND-03 保留真实独立回合、失败、超时和人工介入分母 |
 | TD-013 | 历史桌面 WebGL2 对照仅记录帧回调间隔，目标设备实际呈现仍待核验 | 性能与验证 | BENCH-04、DEVICE-03、REG-02 分列实际呈现、逐帧 CPU、掉帧和长稳。缺少呈现时间戳时保留未测 |
 
+## 正式游戏运行链复核
+
+基线 `7a737b2`，对应 PRD-003、005、006、007。以下均开放，优先级只用于安排本轮开发。**源码差异**表示能直接核对的调用或容量差异，**待复现**表示需要在正式入口验证的后果，**待测**表示没有足够数据判断收益或退化。复核时先比对当前版本，保留首次失败或排除该风险的证据。沿用[架构一致性](../adr/0025-architecture-consistency.md)和[失败恢复](../adr/0018-failure-recovery.md)的唯一责任边界。
+
+| 欠项 | 基线事实与风险 | 关闭所需的正式结果 |
+| --- | --- | --- |
+| TD-014 · P1 整帧预检 | [Renderer2D](../../engine/runtime_2d/renderer_2d.cpp#L3509) 未传计划上传和预检句柄，[执行器](../../engine/rendering/core/render_pipeline.cpp#L3348) 仅在句柄有效时做整帧设备预检。后段拒绝前已有写入的风险待复现 | 正式多段帧预先可知的坏尾零写零提交。执行中故障保留成功前缀，热路径不重复上传 |
+| TD-015 · P1 内容有效范围 | [SeedTextureInTracker 和 SeedBufferInTracker](../../engine/runtime_2d/renderer_2d.cpp#L988) 会登记完整初始化。[外部资源入口](../../engine/runtime_2d/renderer_2d.cpp#L3498) 缺实际写入范围证明，需验证能否拦截未初始化读取 | 外部导入、局部更新和重建均只承认真实有效范围。计划写入只服务本帧推演，失败不污染已提交状态 |
+| TD-016 · P1 窗口事务 | [逐项执行窗口操作](../../engine/runtime_2d/runtime_app_sim.cpp#L1968) 后可能在同一步失败。[回滚](../../engine/runtime_2d/runtime_app_sim.cpp#L2966) 恢复动作队列，窗口等已发布副作用待复现 | 失败步无可见更改或外发回调，恢复后同一输入仅生效一次 |
+| TD-017 · P1 脚本输入 | [运行时](../../engine/runtime_2d/runtime_app_internal.hpp#L59) 每步 32 条，[Nano 宿主](../../templates/web/runtime2d_nano_aot_host.cpp.tmpl#L298) 与[脚本数组](../../templates/web/runtime2d_nano_aot_module.das#L387) 只有 16 条。容量差异已确认，连续失败待复现 | 解释档与静态档使用相同的入站动作上限、字段和顺序，余项有序，失败后可重试 |
+| TD-018 · P1 Web 恢复 | [宿主](../../templates/web/runtime2d_host.js.tmpl#L3060) 支持同代显式重试，[模拟测试](../../tests/web_host/check.cjs#L468) 已覆盖。正式浏览器首次重建失败后如何触发恢复待验 | 从交付页面可达重试，保留已提交步，完整首帧后第一次操作成功。可由宿主或用户触发 |
+| TD-019 · P1 项目材质 | [Web 构建器](../../tools/project_builder/nova_builder/pipeline.py#L2394) 明确拒绝非空项目 shaderPasses。[读端](../../engine/runtime_2d/renderer_shader_v2.inc#L61) 校验内置组合，[精灵路径](../../engine/runtime_2d/runtime_app_render.cpp#L229) 按混合选管线 | 接续 TD-002，实际导出项目着色器，同混合不同材质的绑定与像素可区分，重建后首绘正确 |
+| TD-020 · P2 物理通道 | [正式绘制](../../engine/runtime_2d/renderer_2d.cpp#L505) 使用自管通道的 Record，[RecordDraws](../../engine/rendering/renderer_2d/batcher2d.cpp#L1182) 可供图内绘制。实际通道数待测 | 路径 A 在可合并时单通道，B/C 保留必要边界，逐帧核对像素、通道和提交 |
+| TD-021 · P2 Vulkan 等待 | [WriteBuffer](../../engine/rendering/rhi/backends/vulkan/vulkan_device.cpp#L682) 调用对最近提交的等待。是否阻塞及损失待测 | 无关的空闲目标不依赖全局上一提交完成，在途范围仍安全。交 Android 真机等待和帧时数据 |
+| TD-022 · P2 UI 内存 | [Geometry 槽位复用](../../engine/ui/rmlui_render_bridge.cpp#L784) 已有有界查找。动态尺寸下容量和帧尾成本待测 | 对照同一交互，交容量曲线、查找成本、P99、长稳和关窗重开结果 |
+| TD-023 · 跨端复核 | G16、N00–N04 的旧登记有时间边界。[iOS 开发包](../../reports/ios-N03-device.md) 已有 iPhone 12 记录，基线为 `8195e75` 加本地修改。当前同版覆盖待补 | 接续 TD-003、010、013。按[原平台矩阵](RENDERING_ACCEPTANCE.md)逐端留证，未测项保留阻塞，集成负责人核实后同步交接与原台账 |
+
 ## 历史反例与待复核项
+
+以下平台进度和统计均为 2026-12-17 的记录。原生宿主、iOS 构建与真机链路已有后续实现，见表现台账交接（`specs/presentation-work.md`）和 TD-023。复核时按本代制品补差，保留历史失败与原始分母。
 
 - [工业化审计 REC-01 至 REC-05](AUDIT_20261216.md) 按首次触发的源码和输入留档。并发修订后逐项记录当前摘要、原输入重放、恢复后首次有效操作及独立复核。已修改但未按原条件复测的项保留待复核，历史失败不直接推断为当前缺陷。
 - [终审](../../tests/final-review/verify.py) 当前 Release 计划为 41 个验证器、4 项自检、1 档根构建（`wasm-2d`），共 46 项（另 47 个批次外入口全部结构化分类、`uncategorized=0`）。清点、完成工程回归、批准产品分别判读。按[交付规程](../operations/DEPLOYMENT.md)核对同批 `plan.json`、`budget_audit.json` 与发布阻塞原因，禁止用旧批次结果补齐新增项。
