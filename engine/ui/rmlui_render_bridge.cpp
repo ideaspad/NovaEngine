@@ -773,6 +773,34 @@ Rml::CompiledGeometryHandle NovaRmlRenderInterface::CompileGeometry(Rml::Span<co
         return 0;
     }
 
+    // On a CPU miss, try other idle slots before growing three retained arrays.
+    // Keep the original slot as fallback and bound lookahead to the reuse window.
+    if (cpu) {
+        const auto fits = [vCount, iCount](const GeometrySlot& item) noexcept {
+            return item.cpuVertices.Capacity() >= vCount && item.cpuIndices.Capacity() >= iCount &&
+                   (vCount > UINT16_MAX || item.cpuIndices16.Capacity() >= iCount);
+        };
+        const GeometrySlot& first = m_geometries[freeSlot];
+        if (first.cpuVertices.Capacity() != 0u && !fits(first)) {
+            uint32_t next = m_freeCursor;
+            size_t best = SIZE_MAX;
+            for (uint32_t n = 0u; n < m_cpuReuseEnd && n < 256u; ++n) {
+                if (next >= m_cpuReuseEnd) {
+                    next = 0u;
+                }
+                const GeometrySlot& other = m_geometries[next];
+                if (!other.alive && !other.drawnInCurrentFrame && !other.vertexBuffer.IsValid() &&
+                    !other.indexBuffer.IsValid() && other.cpuVertices.Capacity() < best && fits(other)) {
+                    freeSlot = next;
+                    best = other.cpuVertices.Capacity();
+                    if (best == vCount) {
+                        break;
+                    }
+                }
+                ++next;
+            }
+        }
+    }
     GeometrySlot& slot = m_geometries[freeSlot];
     RemoveCached(slot);
     slot.key = key;
