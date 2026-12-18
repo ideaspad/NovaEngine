@@ -1,5 +1,6 @@
 #pragma once
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <new>
@@ -56,92 +57,173 @@ struct Error {
 
 template <typename T>
 class Result {
+    static constexpr bool kNothrowTransfer = std::is_move_constructible_v<T>
+                                                 ? std::is_nothrow_move_constructible_v<T>
+                                                 : std::is_nothrow_copy_constructible_v<T>;
+
 public:
-    Result(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) : m_ok(true) {
+    Result(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>)
+        requires std::is_copy_constructible_v<T>
+        : m_storage(), m_ok(true) {
         ConstructValue(value);
     }
-    Result(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) : m_ok(true) {
-        ConstructValue(std::move(value));
+    Result(T&& value) noexcept(kNothrowTransfer)
+        requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+        : m_storage(), m_ok(true) {
+        ConstructFromStaged(value);
     }
-    Result(const Error& error) noexcept : m_ok(false), m_error(error) {}
-    Result(Error&& error) noexcept : m_ok(false), m_error(error) {}
+    Result(const Error& error) noexcept : m_storage(error), m_ok(false) {}
+    Result(Error&& error) noexcept : m_storage(std::move(error)), m_ok(false) {}
 
-    Result(const Result& other) noexcept(std::is_nothrow_copy_constructible_v<T>) : m_ok(other.m_ok), m_error(other.m_error) {
+    Result(const Result& other) noexcept(std::is_nothrow_copy_constructible_v<T>)
+        requires std::is_copy_constructible_v<T>
+        : m_storage(), m_ok(other.m_ok) {
         if (m_ok) {
             ConstructValue(*other.TryValue());
+        } else {
+            ConstructError(other.m_storage.error);
         }
     }
-    Result(Result&& other) noexcept(std::is_nothrow_move_constructible_v<T>) : m_ok(other.m_ok), m_error(other.m_error) {
+    Result(Result&& other) noexcept(kNothrowTransfer)
+        requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+        : m_storage(), m_ok(other.m_ok) {
         if (m_ok) {
-            ConstructValue(std::move(*other.TryValue()));
-            other.Reset();
+            ConstructFromStaged(*other.TryValue());
+            other.ResetToError(Error{});
+        } else {
+            ConstructError(std::move(other.m_storage.error));
         }
     }
-    Result& operator=(const Result& other) {
+    Result& operator=(const Result& other)
+        requires std::is_copy_constructible_v<T>
+    {
         if (this != &other) {
-            Reset();
-            m_ok = other.m_ok;
-            m_error = other.m_error;
-            if (m_ok) {
-                ConstructValue(*other.TryValue());
+            if (other.m_ok) {
+                // Stage from source before destroying *this to prevent self-nested assignment UAF.
+                T copy(*other.TryValue());
+                DestroyActive();
+                ConstructFromStaged(copy);
+                m_ok = true;
+            } else {
+                const Error error = other.m_storage.error;
+                DestroyActive();
+                ConstructError(error);
+                m_ok = false;
             }
         }
         return *this;
     }
-    Result& operator=(Result&& other) {
+    Result& operator=(Result&& other) noexcept(kNothrowTransfer)
+        requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+    {
         if (this != &other) {
-            Reset();
-            m_ok = other.m_ok;
-            m_error = other.m_error;
-            if (m_ok) {
-                ConstructValue(std::move(*other.TryValue()));
-                other.Reset();
+            if (other.m_ok) {
+                // Move/copy and reset source before destroying *this so a nested other is still alive.
+                if constexpr (std::is_move_constructible_v<T>) {
+                    T moved(std::move(*other.TryValue()));
+                    other.ResetToError(Error{});
+                    DestroyActive();
+                    ConstructValue(std::move(moved));
+                } else {
+                    T copy(static_cast<const T&>(*other.TryValue()));
+                    other.ResetToError(Error{});
+                    DestroyActive();
+                    ConstructValue(copy);
+                }
+                m_ok = true;
+            } else {
+                const Error error = std::move(other.m_storage.error);
+                DestroyActive();
+                ConstructError(error);
+                m_ok = false;
             }
         }
         return *this;
     }
-    ~Result() { Reset(); }
+    ~Result() { DestroyActive(); }
 
     [[nodiscard]] static Result Success(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
         return Result(value);
     }
-    [[nodiscard]] static Result Success(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
-        return Result(std::move(value));
+    [[nodiscard]] static Result Success(T&& value) noexcept(kNothrowTransfer) {
+        if constexpr (std::is_move_constructible_v<T>) {
+            return Result(std::move(value));
+        } else {
+            return Result(static_cast<const T&>(value));
+        }
     }
-    [[nodiscard]] static Result Failure(Error error) noexcept { return Result(error); }
+    [[nodiscard]] static Result Failure(Error error) noexcept { return Result(std::move(error)); }
 
     [[nodiscard]] bool IsOk() const noexcept { return m_ok; }
     [[nodiscard]] bool IsErr() const noexcept { return !m_ok; }
     [[nodiscard]] explicit operator bool() const noexcept { return m_ok; }
 
     [[nodiscard]] T* TryValue() noexcept {
-        return m_ok ? reinterpret_cast<T*>(m_storage) : nullptr;
+        return m_ok ? std::launder(&m_storage.value) : nullptr;
     }
     [[nodiscard]] const T* TryValue() const noexcept {
-        return m_ok ? reinterpret_cast<const T*>(m_storage) : nullptr;
+        return m_ok ? std::launder(&m_storage.value) : nullptr;
     }
-    [[nodiscard]] T& Value() noexcept { return *reinterpret_cast<T*>(m_storage); }
-    [[nodiscard]] const T& Value() const noexcept { return *reinterpret_cast<const T*>(m_storage); }
-    [[nodiscard]] const Error& GetError() const noexcept { return m_error; }
-    [[nodiscard]] ErrorCode Code() const noexcept { return m_ok ? ErrorCode::Ok : m_error.code; }
+    [[nodiscard]] T& Value() noexcept {
+        assert(m_ok && "Result::Value() called when Result holds an Error");
+        return *std::launder(&m_storage.value);
+    }
+    [[nodiscard]] const T& Value() const noexcept {
+        assert(m_ok && "Result::Value() called when Result holds an Error");
+        return *std::launder(&m_storage.value);
+    }
+    [[nodiscard]] const Error& GetError() const noexcept {
+        static constexpr Error kOkError{};
+        return m_ok ? kOkError : m_storage.error;
+    }
+    [[nodiscard]] ErrorCode Code() const noexcept { return m_ok ? ErrorCode::Ok : m_storage.error.code; }
 
 private:
-    void ConstructValue(const T& value) {
-        ::new (static_cast<void*>(m_storage)) T(value);
+    union Storage {
+        unsigned char uninit;
+        Error error;
+        T value;
+
+        Storage() noexcept : uninit(0) {}
+        explicit Storage(const Error& err) noexcept : error(err) {}
+        explicit Storage(Error&& err) noexcept : error(std::move(err)) {}
+        ~Storage() noexcept {}
+    };
+
+    void ConstructValue(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) {
+        ::new (static_cast<void*>(&m_storage.value)) T(value);
     }
-    void ConstructValue(T&& value) {
-        ::new (static_cast<void*>(m_storage)) T(std::move(value));
+    void ConstructValue(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) {
+        ::new (static_cast<void*>(&m_storage.value)) T(std::move(value));
     }
-    void Reset() noexcept {
-        if (m_ok) {
-            reinterpret_cast<T*>(m_storage)->~T();
-            m_ok = false;
+    void ConstructFromStaged(T& staged) noexcept(kNothrowTransfer) {
+        if constexpr (std::is_move_constructible_v<T>) {
+            ConstructValue(std::move(staged));
+        } else {
+            ConstructValue(static_cast<const T&>(staged));
         }
     }
+    void ConstructError(const Error& error) noexcept {
+        ::new (static_cast<void*>(&m_storage.error)) Error(error);
+    }
+    void ConstructError(Error&& error) noexcept {
+        ::new (static_cast<void*>(&m_storage.error)) Error(std::move(error));
+    }
+    void DestroyActive() noexcept {
+        if (m_ok) {
+            std::launder(&m_storage.value)->~T();
+        } else {
+            m_storage.error.~Error();
+        }
+    }
+    void ResetToError(Error error) noexcept {
+        DestroyActive();
+        ConstructError(std::move(error));
+        m_ok = false;
+    }
 
+    Storage m_storage;
     bool m_ok = false;
-    Error m_error{};
-    alignas(T) unsigned char m_storage[sizeof(T)]{};
 };
 
 template <>

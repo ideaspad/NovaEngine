@@ -1,0 +1,43 @@
+# The builder emits data and portable AOT translation units, never CMake code.
+set(gen "${NOVA_NATIVE_PACKAGE_DIR}")
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT IS_ABSOLUTE "${gen}" OR
+   NOT TARGET nova_das_nano OR NOT TARGET nova_runtime_2d)
+    message(FATAL_ERROR "Native package requires an absolute generated directory, Nano and Runtime2D")
+endif()
+file(READ "${gen}/native_package.json" metadata)
+foreach(field IN ITEMS target backend)
+    string(JSON actual GET "${metadata}" "${field}")
+    string(TOUPPER "${field}" upper)
+    if(NOT actual STREQUAL "${NOVA_${upper}}")
+        message(FATAL_ERROR "Native package ${field}=${actual}, expected ${NOVA_${upper}}")
+    endif()
+endforeach()
+foreach(unit IN ITEMS native_package.cpp runtime2d_nano_aot_host.cpp runtime2d_nano_aot_host.hpp
+                      nova_project_rules.das.cpp nova_project_rules.das.h)
+    string(JSON expected GET "${metadata}" files "${unit}")
+    file(SHA256 "${gen}/${unit}" actual)
+    if(NOT expected STREQUAL actual)
+        message(FATAL_ERROR "Native generated input changed: ${unit}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gen}/${unit}")
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${gen}/native_package.json")
+
+# Keep vendor headers private to the bridge and vendor-generated program.
+add_library(nova_native_aot STATIC "${gen}/nova_project_rules.das.cpp" "${gen}/runtime2d_nano_aot_host.cpp")
+target_compile_features(nova_native_aot PRIVATE cxx_std_20)
+target_include_directories(nova_native_aot SYSTEM BEFORE PRIVATE "${DASCRIPT_DIR}/nano/include"
+                           "${DASCRIPT_DIR}/include" "${gen}")
+target_link_libraries(nova_native_aot PRIVATE nova_das_nano nova_runtime_2d)
+target_compile_definitions(nova_native_aot PRIVATE DAS_NO_ASSERTIONS=1 SIZE_OF_VOID_P=8)
+if(MSVC)
+    target_compile_options(nova_native_aot PRIVATE /EHs-c- /GR- /bigobj /utf-8)
+else()
+    target_compile_options(nova_native_aot PRIVATE -fno-exceptions -fno-rtti -fno-strict-aliasing -fwrapv)
+endif()
+
+add_library(nova_native_package STATIC "${gen}/native_package.cpp")
+target_include_directories(nova_native_package PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(nova_native_package PUBLIC NOVA_NATIVE_PACKAGE=1)
+target_link_libraries(nova_native_package PUBLIC nova_runtime_2d PRIVATE nova_native_aot)
+nova_apply_own_target_options(nova_native_package)

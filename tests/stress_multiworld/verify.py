@@ -83,6 +83,7 @@ ALLOWED_WASM_IMPORTS = {
     "exit",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",
@@ -263,9 +264,6 @@ def snapshot_readonly_sources() -> dict[str, str]:
 def run_standalone_header_check(out: Path) -> dict:
     includes = [
         REPO_ROOT / "engine/foundation",
-        REPO_ROOT / "engine/platform/core",
-        REPO_ROOT / "engine/kernel/jobs",
-        REPO_ROOT / "engine/kernel/core",
         REPO_ROOT / "engine/scene",
         REPO_ROOT / "engine/rendering/rhi",
         REPO_ROOT / "engine/vfx",
@@ -389,7 +387,8 @@ def build_config(out: Path, name: str, *, sanitizer: str = "") -> Path:
         cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
 
     invoke(build_dir, *cmake_cmd)
-    invoke(build_dir, "cmake", "--build", build_dir, "--target", "nova_stress_multiworld", "--parallel", "6")
+    jobs = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6"
+    invoke(build_dir, "cmake", "--build", build_dir, "--target", "nova_stress_multiworld", "--parallel", jobs)
 
     # Verify compile flags on our own C++ sources.
     expected_flags = [

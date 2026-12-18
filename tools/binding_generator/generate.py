@@ -121,10 +121,19 @@ def check_type(type_name, context, allow_void=False):
 
 def build_enum_lookup(schema):
     lookup = {}
+    enum_macros = {}
     for enum in schema["enums"]:
         validate_identifier(enum["name"], f"enum '{enum['name']}'")
+        enum_snake = to_snake(enum["name"]).upper()
         for value in enum["values"]:
             validate_identifier(value["name"], f"enum '{enum['name']}' value '{value['name']}'")
+            macro_name = f"NOVA_ENUM_{enum_snake}_{to_snake(value['name']).upper()}"
+            owner = f"enum '{enum['name']}' value '{value['name']}'"
+            if macro_name in enum_macros:
+                raise SchemaError(
+                    f"generated C enum macro '{macro_name}' at {owner} collides with {enum_macros[macro_name]}"
+                )
+            enum_macros[macro_name] = owner
         lookup[enum["guid"]] = enum
     return lookup
 

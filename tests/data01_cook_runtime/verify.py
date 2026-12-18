@@ -5,7 +5,7 @@ Run from GameEngine root with Python 3.11+:
     python -B tests/data01_cook_runtime/verify.py
 
 All temporary builds, cooked workspaces, isolated EM_CACHE, and logs live in
-C:/AA/.temp/NovaEngine/spec009_data01/ (or --output).
+$TEMP/nova-data01-cook-runtime/ (or --output).
 """
 from __future__ import annotations
 
@@ -18,13 +18,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BAKER = ROOT / "tools" / "asset_baker" / "baker.py"
 PIXIS = ROOT / "tests" / "fixtures" / "pixijs"
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\spec009_data01")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-data01-cook-runtime"
 DEFAULT_TOOLCHAIN = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
 
 OWN_FLAGS_RELEASE = ("-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions")
@@ -83,12 +84,32 @@ def dir_tree_hash(directory: Path) -> str:
     return h.hexdigest()
 
 
+def _seed_em_cache(src_cache: Path, dst_cache: Path) -> None:
+    if not src_cache.is_dir() or (dst_cache / "sysroot_install.stamp").is_file():
+        return
+    dst_cache.mkdir(parents=True, exist_ok=True)
+    for item_name in ("sysroot", "symbol_lists", "sanity.txt", "sysroot_install.stamp"):
+        src_item = src_cache / item_name
+        dst_item = dst_cache / item_name
+        if src_item.is_dir():
+            shutil.copytree(src_item, dst_item, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock", "cache.lock"))
+        elif src_item.is_file():
+            shutil.copy2(src_item, dst_item)
+
+
 def build_env(out: Path) -> dict[str, str]:
     env = dict(os.environ)
+    dotnet_sdk = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+    dotnet_cache = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+    dotnet_py = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
+    seed_cache: Path | None = None
+    using_dotnet = False
+
     if os.name == "nt":
         tc_raw = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
         tc_root = Path(tc_raw) if tc_raw else (DEFAULT_TOOLCHAIN if DEFAULT_TOOLCHAIN.is_dir() else None)
         existing_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        extra_bins: list[str] = []
         if tc_root and tc_root.is_dir():
             env["NOVA_TOOLCHAIN_ROOT"] = str(tc_root)
             candidates = [
@@ -101,11 +122,30 @@ def build_env(out: Path) -> dict[str, str]:
             em_cfg = tc_root / "emsdk" / ".emscripten"
             if em_cfg.is_file():
                 env["EM_CONFIG"] = str(em_cfg)
-            tc_parts = [str(p) for p in candidates if p.is_dir()]
+            extra_bins.extend(str(p) for p in candidates if p.is_dir())
+            cand_cache = tc_root / "emsdk" / "install" / "emscripten" / "cache"
+            if cand_cache.is_dir():
+                seed_cache = cand_cache
             filtered_existing = [p for p in existing_parts if not p.strip(' "').upper().startswith("F:")]
-            ordered = [*tc_parts, *filtered_existing]
+            ordered = [*extra_bins, *filtered_existing]
         else:
             ordered = existing_parts
+
+        # Fallback to host dotnet Emscripten 3.1.56 pack if em++ is not already on PATH.
+        temp_path = os.pathsep.join(ordered)
+        if not shutil.which("em++", path=temp_path) and (dotnet_sdk / "emscripten" / "em++.bat").is_file():
+            ordered = [str(dotnet_sdk / "emscripten"), str(dotnet_sdk / "bin"), *ordered]
+            using_dotnet = True
+            if dotnet_cache.is_dir():
+                seed_cache = dotnet_cache
+            if dotnet_py.is_file():
+                env["EMSDK_PYTHON"] = str(dotnet_py)
+
+        # Also include ~/.nova_toolchains/bin if present on PATH discovery.
+        nova_tc_bin = Path.home() / ".nova_toolchains" / "bin"
+        if nova_tc_bin.is_dir():
+            ordered.append(str(nova_tc_bin))
+
         seen = set()
         deduped = []
         for entry in ordered:
@@ -115,20 +155,54 @@ def build_env(out: Path) -> dict[str, str]:
                 deduped.append(entry)
         env["PATH"] = os.pathsep.join(deduped)
 
+    # Reuse prebuilt EM_CACHE with ASan/UBSan sysroot libs intact when available (e.g. env3.ps1),
+    # otherwise isolate a writable EM_CACHE and strip FROZEN_CACHE so ASan/UBSan can build sysroot libs.
     em_cache_raw = env.get("EM_CACHE", "").strip()
-    em_cache = Path(em_cache_raw) if em_cache_raw else (out / "em_cache")
-    em_cache.mkdir(parents=True, exist_ok=True)
-    tc_raw_seed = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
-    if tc_raw_seed and not (em_cache / "sysroot_install.stamp").is_file():
-        src_cache = Path(tc_raw_seed) / "emsdk" / "install" / "emscripten" / "cache"
-        if src_cache.is_dir():
-            for item_name in ("sysroot", "symbol_lists", "sanity.txt", "sysroot_install.stamp"):
-                src_item = src_cache / item_name
-                dst_item = em_cache / item_name
-                if src_item.is_dir():
-                    shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
-                elif src_item.is_file():
-                    shutil.copy2(src_item, dst_item)
+    em_cache_prebuilt_san = bool(
+        em_cache_raw
+        and all(
+            (Path(em_cache_raw) / "sysroot" / "lib" / "wasm32-emscripten" / lib).is_file()
+            for lib in ("libasan_rt.a", "libubsan_rt.a", "libc-asan.a")
+        )
+    )
+    if em_cache_prebuilt_san:
+        em_cache = Path(em_cache_raw)
+    else:
+        frozen = env.pop("EM_FROZEN_CACHE", None)
+        readonly_hint = em_cache_raw and (
+            frozen == "1" or "program files" in em_cache_raw.lower() or not os.access(em_cache_raw, os.W_OK)
+        )
+        if em_cache_raw and not readonly_hint:
+            em_cache = Path(em_cache_raw)
+        else:
+            if em_cache_raw and Path(em_cache_raw).is_dir() and seed_cache is None:
+                seed_cache = Path(em_cache_raw)
+            em_cache = out / "em_cache"
+        em_cache.mkdir(parents=True, exist_ok=True)
+        if seed_cache is not None:
+            _seed_em_cache(seed_cache, em_cache)
+
+        em_cfg_raw = env.get("EM_CONFIG", "").strip()
+        if using_dotnet:
+            node_js = shutil.which("node", path=env.get("PATH")) or "node"
+            cfg_path = out / "emconfig_writable.py"
+            cfg_path.write_text(
+                f"LLVM_ROOT = r'{dotnet_sdk / 'bin'}'\n"
+                f"BINARYEN_ROOT = r'{dotnet_sdk}'\n"
+                f"NODE_JS = r'{node_js}'\n"
+                f"CACHE = r'{em_cache}'\n",
+                encoding="ascii",
+            )
+            env["EM_CONFIG"] = str(cfg_path)
+        elif em_cfg_raw and Path(em_cfg_raw).is_file():
+            cfg_text = Path(em_cfg_raw).read_text(encoding="utf-8", errors="replace")
+            if "FROZEN_CACHE" in cfg_text or readonly_hint:
+                lines = [ln for ln in cfg_text.splitlines() if "FROZEN_CACHE" not in ln and not ln.strip().startswith("CACHE")]
+                lines.append(f"CACHE = r'{em_cache}'")
+                cfg_path = out / "emconfig_writable.py"
+                cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                env["EM_CONFIG"] = str(cfg_path)
+
     tmp_dir = out / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env["EM_CACHE"] = str(em_cache)
@@ -407,17 +481,28 @@ def run_baker_pipeline(out: Path, env: dict[str, str]) -> dict:
         f"{profile} incremental vs clean equivalence mismatch!",
     )
 
-    # 5) Pre-commit --fail-last interruption preserves published Bundle B
+    # 5) Pre-commit NOVA_BAKER_TEST_FAIL_LAST=1 interruption preserves published Bundle B
+    #    and removed CLI flag --fail-last is rejected without mutating Bundle B.
     (src / "hero.png").write_bytes(bunny_bytes)
+    cli_reject_res, _ = invoke(
+        log_dir, f"{profile}_rec07_fail_last_cli_rejected", *cook_base, "--fail-last", cwd=ROOT, expected_code=2, env=env
+    )
+    require(
+        "unrecognized arguments: --fail-last" in cli_reject_res.stderr or "--fail-last" in cli_reject_res.stderr,
+        f"{profile} removed --fail-last flag should be rejected by argparse: {cli_reject_res.stderr}",
+    )
+    require(dir_tree_hash(out_live) == live_hash_b, f"{profile} rejected --fail-last mutated Bundle B!")
+
+    fail_last_env = {**env, "NOVA_BAKER_TEST_FAIL_LAST": "1"}
     fail_last_res, _ = invoke(
-        log_dir, f"{profile}_rec07_fail_last", *cook_base, "--fail-last", cwd=ROOT, expected_code=2, env=env
+        log_dir, f"{profile}_rec07_fail_last", *cook_base, cwd=ROOT, expected_code=2, env=fail_last_env
     )
     fail_last_diag = json.loads(fail_last_res.stderr)
     require(
         fail_last_diag.get("code") == "interrupted_before_commit" and fail_last_diag.get("guid") == guid_hex(9),
-        f"{profile} --fail-last unexpected diagnostic: {fail_last_diag}",
+        f"{profile} NOVA_BAKER_TEST_FAIL_LAST=1 unexpected diagnostic: {fail_last_diag}",
     )
-    require(dir_tree_hash(out_live) == live_hash_b, f"{profile} --fail-last mutated Bundle B!")
+    require(dir_tree_hash(out_live) == live_hash_b, f"{profile} NOVA_BAKER_TEST_FAIL_LAST=1 mutated Bundle B!")
     require((out_live / "cooked_manifest.json").read_bytes() == manifest_b_bytes, f"{profile} manifest B overwritten!")
 
     profiles_report[profile] = {
@@ -608,6 +693,12 @@ def audit_build(bdir: Path, log_dir: Path, name: str, sanitizer: str, env: dict[
     for expected_lib in ("libnova_asset.a", "libnova_cook_reader.a", "libnova_rhi.a", "libnova_scene.a"):
         require(expected_lib in map_text, f"{name}: link map missing required engine archive {expected_lib}")
 
+    asset_links = (bdir / "asset" / "asset_links.txt").read_text(encoding="utf-8").strip()
+    require(
+        asset_links == "nova_foundation",
+        f"{name}: nova_asset core dependency inversion regression (expected 'nova_foundation', got {asset_links!r})",
+    )
+
     for lib_rel in (
         "libnova_foundation.a",
         "rhi/libnova_rhi.a",
@@ -776,14 +867,16 @@ def run_repo_gates(out: Path, env: dict[str, str]) -> dict:
         "-p",
         "test_*.py",
         cwd=ROOT,
+        timeout=600,
         env=env,
     )
     unit_text = (unit_res.stdout + "\n" + unit_res.stderr).strip()
     m = re.search(r"Ran (\d+) tests?", unit_text)
     ran = int(m.group(1)) if m else 0
-    require(ran > 0 and unit_text.splitlines()[-1].strip() == "OK", f"scripts unittest failed:\n{unit_text}")
-    print(f"[GATES] check_docs: {docs_line} | scripts unittest: {ran}/{ran} OK", flush=True)
-    return {"check_docs": docs_line, "scripts_unittest_ran": ran, "scripts_unittest_ok": True}
+    last_line = unit_text.splitlines()[-1].strip() if unit_text else ""
+    require(ran > 0 and (last_line == "OK" or last_line.startswith("OK (")), f"scripts unittest failed:\n{unit_text}")
+    print(f"[GATES] check_docs: {docs_line} | scripts unittest: {ran}/{ran} {last_line}", flush=True)
+    return {"check_docs": docs_line, "scripts_unittest_ran": ran, "scripts_unittest_ok": True, "scripts_unittest_status": last_line}
 
 
 def main() -> None:
@@ -796,6 +889,13 @@ def main() -> None:
     require(not out.is_relative_to(ROOT), "--output must be outside the GameEngine repository")
     out.mkdir(parents=True, exist_ok=True)
     env = build_env(out)
+
+    required_tools = ("em++", "emcmake", "llvm-nm", "cmake", "ninja", "node", "python")
+    missing_tools = [t for t in required_tools if shutil.which(t, path=env.get("PATH")) is None]
+    require(
+        not missing_tools,
+        f"Missing required host tools on PATH: {', '.join(missing_tools)} (set NOVA_TOOLCHAIN_ROOT or install tools)",
+    )
 
     versions = {}
     for tool in ("em++", "llvm-nm", "cmake", "ninja", "node", "python"):

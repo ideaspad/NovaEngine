@@ -4,16 +4,26 @@
 
 namespace {
 unsigned calls = 0;
+void* lastMallocRaw = nullptr;
+size_t lastMallocBytes = 0;
+void* watchFreeRaw = nullptr;
+size_t watchMagicOffset = 0;
+bool watchFreeObserved = false;
+uint64_t watchMagicAtFree = UINT64_MAX;
 }
 
 extern "C" {
 void* __real_malloc(size_t);
 void* __real_calloc(size_t, size_t);
 void* __real_realloc(void*, size_t);
+void __real_free(void*);
 
 void* __wrap_malloc(size_t bytes) {
     ++calls;
-    return __real_malloc(bytes);
+    void* ptr = __real_malloc(bytes);
+    lastMallocRaw = ptr;
+    lastMallocBytes = bytes;
+    return ptr;
 }
 
 void* __wrap_calloc(size_t count, size_t bytes) {
@@ -24,6 +34,14 @@ void* __wrap_calloc(size_t count, size_t bytes) {
 void* __wrap_realloc(void* ptr, size_t bytes) {
     ++calls;
     return __real_realloc(ptr, bytes);
+}
+
+void __wrap_free(void* ptr) {
+    if (watchFreeRaw != nullptr && ptr == watchFreeRaw) {
+        watchFreeObserved = true;
+        memcpy(&watchMagicAtFree, static_cast<const unsigned char*>(ptr) + watchMagicOffset, sizeof(watchMagicAtFree));
+    }
+    __real_free(ptr);
 }
 }
 
@@ -85,9 +103,51 @@ int main() {
     if (calls != before || ledger.DroppedFailureRecordCount() != 16) {
         return 5;
     }
+    const unsigned steadyHeapCalls = calls - before;
+    // Verify HeapAllocator::Deallocate zeroes header magic BEFORE calling free(),
+    // inspected legally inside __wrap_free prior to __real_free (zero UAF, under -O2).
+    {
+        constexpr uint64_t kHeapMagic = UINT64_C(0x4E4F56414D454D31);
+        lastMallocRaw = nullptr;
+        lastMallocBytes = 0;
+        void* heapBlock = parent.Allocate(64, 16);
+        if (heapBlock == nullptr || lastMallocRaw == nullptr) {
+            return 6;
+        }
+        const unsigned char* rawBytes = static_cast<const unsigned char*>(lastMallocRaw);
+        const uintptr_t rawAddr = reinterpret_cast<uintptr_t>(lastMallocRaw);
+        const uintptr_t payloadAddr = reinterpret_cast<uintptr_t>(heapBlock);
+        if (payloadAddr < rawAddr + sizeof(uint64_t)) {
+            return 6;
+        }
+        const size_t headerWindow = static_cast<size_t>(payloadAddr - rawAddr);
+        bool foundMagic = false;
+        size_t magicOffset = 0;
+        for (size_t off = 0; off + sizeof(uint64_t) <= headerWindow; off += sizeof(uint64_t)) {
+            uint64_t word = 0;
+            memcpy(&word, rawBytes + off, sizeof(word));
+            if (word == kHeapMagic) {
+                foundMagic = true;
+                magicOffset = off;
+                break;
+            }
+        }
+        if (!foundMagic) {
+            return 7;
+        }
+        watchFreeRaw = lastMallocRaw;
+        watchMagicOffset = magicOffset;
+        watchFreeObserved = false;
+        watchMagicAtFree = UINT64_MAX;
+        const bool freed = parent.Deallocate(heapBlock, 64, 16);
+        watchFreeRaw = nullptr;
+        if (!freed || !watchFreeObserved || watchMagicAtFree != 0u) {
+            return 8;
+        }
+    }
     printf("COST PASS iterations=%u ledger_pair_ms=%.3f copy_ms=%.3f heap_calls=%u "
-           "ledger_bytes=%zu session_bytes=%zu snapshot_bytes=%zu\n",
-           kIterations, split - begin, end - split, calls - before,
+           "ledger_bytes=%zu session_bytes=%zu snapshot_bytes=%zu magic_zeroed=1\n",
+           kIterations, split - begin, end - split, steadyHeapCalls,
            sizeof(ledger), sizeof(session), sizeof(sample));
     return 0;
 }

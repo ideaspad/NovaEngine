@@ -534,6 +534,364 @@ void Null03DestroyOrderAndReclaimErrors(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void Null04InStreamBarriersAndZeroWritePreflight(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        BufferDesc bufDesc;
+        bufDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+        bufDesc.size = 64;
+        const Result<BufferHandle> src = device->CreateBuffer(bufDesc);
+        const Result<BufferHandle> dst = device->CreateBuffer(bufDesc);
+        TextureDesc texDesc;
+        texDesc.format = Format::RGBA8Unorm;
+        texDesc.extent = Extent3D{16, 16, 1};
+        texDesc.usage = TextureUsage::ColorAttachment | TextureUsage::Sampled;
+        const Result<TextureHandle> tex = device->CreateTexture(texDesc);
+        NOVA_CHECK(context, src.IsOk() && dst.IsOk() && tex.IsOk());
+        if (src.IsErr() || dst.IsErr() || tex.IsErr()) {
+            return;
+        }
+        TextureViewDesc viewDesc;
+        const Result<TextureViewHandle> view = device->CreateTextureView(tex.Value(), viewDesc);
+        NOVA_CHECK(context, view.IsOk());
+        if (view.IsErr()) {
+            return;
+        }
+
+        Barrier b[3]{};
+        b[0].kind = ResourceKind::Buffer;
+        b[0].handle = src.Value().value;
+        b[0].bufferSize = 64;
+        b[1].kind = ResourceKind::Buffer;
+        b[1].handle = dst.Value().value;
+        b[1].bufferSize = 64;
+        b[2].kind = ResourceKind::Texture;
+        b[2].handle = tex.Value().value;
+        b[2].newLayout = ResourceLayout::ColorAttachment;
+
+        // 1. Positive in-stream barrier ordering proof in NullDevice::AuditLog:
+        //    Pass1 -> Barriers(0,2) -> Copy -> Barriers(2,1) -> Pass2.
+        RenderPassColorAttachment att;
+        att.view = view.Value();
+        att.loadOp = LoadOp::Clear;
+        att.storeOp = StoreOp::Store;
+        RenderPassDesc passDesc;
+        passDesc.colorAttachments = Span<const RenderPassColorAttachment>(&att, 1);
+
+        CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        NOVA_CHECK(context, enc.BeginRenderPass(passDesc).IsOk());
+        NOVA_CHECK(context, enc.EndRenderPass().IsOk());
+        NOVA_CHECK(context, enc.RecordBarriers(Span<const Barrier>(b, 2)).IsOk());
+        NOVA_CHECK(context, enc.CopyBufferToBuffer(src.Value(), 0, dst.Value(), 0, 16).IsOk());
+        NOVA_CHECK(context, enc.RecordBarriers(Span<const Barrier>(b + 2, 1)).IsOk());
+        NOVA_CHECK(context, enc.BeginRenderPass(passDesc).IsOk());
+        NOVA_CHECK(context, enc.EndRenderPass().IsOk());
+        Result<CommandBuffer> ordered = enc.Finish();
+        NOVA_CHECK(context, ordered.IsOk());
+        const Result<SubmissionToken> tok = device->Submit(ordered.Value());
+        NOVA_CHECK(context, tok.IsOk() && tok.Value().value == 1u);
+
+        // Inspect AuditLog order: EndRenderPass1 < Barrier(b0) < Barrier(b1) < Copy < Barrier(b2) < BeginRenderPass2.
+        const Span<const NullAuditEvent> audit = device->AuditLog();
+        i64 endPass1Idx = -1;
+        i64 b0Idx = -1;
+        i64 b1Idx = -1;
+        i64 copyIdx = -1;
+        i64 b2Idx = -1;
+        i64 beginPass2Idx = -1;
+        for (size_t i = 0; i < audit.Size(); ++i) {
+            const NullAuditEvent& ev = audit[i];
+            if (ev.op == NullAuditOp::Command && ev.a == static_cast<u64>(CommandOp::EndRenderPass) &&
+                endPass1Idx < 0) {
+                endPass1Idx = static_cast<i64>(i);
+            } else if (ev.op == NullAuditOp::BarrierRecorded && ev.handle == b[0].handle && b0Idx < 0) {
+                b0Idx = static_cast<i64>(i);
+            } else if (ev.op == NullAuditOp::BarrierRecorded && ev.handle == b[1].handle && b1Idx < 0) {
+                b1Idx = static_cast<i64>(i);
+            } else if (ev.op == NullAuditOp::Command && ev.a == static_cast<u64>(CommandOp::CopyBufferToBuffer) &&
+                       copyIdx < 0) {
+                copyIdx = static_cast<i64>(i);
+            } else if (ev.op == NullAuditOp::BarrierRecorded && ev.handle == b[2].handle && b2Idx < 0) {
+                b2Idx = static_cast<i64>(i);
+            } else if (ev.op == NullAuditOp::Command && ev.a == static_cast<u64>(CommandOp::BeginRenderPass) &&
+                       b2Idx >= 0 && beginPass2Idx < 0) {
+                beginPass2Idx = static_cast<i64>(i);
+            }
+        }
+        NOVA_CHECK(context, endPass1Idx >= 0 && b0Idx > endPass1Idx && b1Idx > b0Idx && copyIdx > b1Idx &&
+                                   b2Idx > copyIdx && beginPass2Idx > b2Idx);
+
+        // Helper asserting zero device writes on rejected Submit.
+        auto expectZeroWriteReject = [&](const CommandBuffer& badCb, ErrorCode expectedCode, u32 expectedPos) {
+            const u64 subsOkBefore = device->Stats().submissionsSucceeded;
+            const u64 cmdsBefore = device->Stats().commandsEncoded;
+            const u64 barBefore = device->Stats().barriersRecorded;
+            const u64 tokBefore = device->LastSubmittedToken().value;
+            const Result<SubmissionToken> res = device->Submit(badCb);
+            NOVA_CHECK(context, res.IsErr() && res.Code() == expectedCode);
+            if (expectedPos != UINT32_MAX) {
+                NOVA_CHECK(context, res.GetError().position == expectedPos);
+            }
+            NOVA_CHECK(context, device->Stats().submissionsSucceeded == subsOkBefore &&
+                                       device->Stats().commandsEncoded == cmdsBefore &&
+                                       device->Stats().barriersRecorded == barBefore &&
+                                       device->LastSubmittedToken().value == tokBefore);
+        };
+
+        // Build a valid 2-record barrier baseline stream: Barriers(0,2) at 0, Barriers(2,1) at 64 (total 128B).
+        CommandEncoder baseEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        NOVA_CHECK(context, baseEnc.RecordBarriers(Span<const Barrier>(b, 2)).IsOk());
+        NOVA_CHECK(context, baseEnc.RecordBarriers(Span<const Barrier>(b + 2, 1)).IsOk());
+        Result<CommandBuffer> baseBuf = baseEnc.Finish();
+        NOVA_CHECK(context, baseBuf.IsOk() && baseBuf.Value().Bytes().Size() == 128u);
+        const u32 epoch = device->GetEpoch();
+
+        // 2a. Unknown opcode at byte offset 64.
+        {
+            u8 mutated[128]{};
+            memcpy(mutated, baseBuf.Value().Bytes().Data(), 128u);
+            CommandRecordHeader hdr{};
+            memcpy(&hdr, mutated + 64u, sizeof(hdr));
+            hdr.op = 99u;
+            memcpy(mutated + 64u, &hdr, sizeof(hdr));
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(mutated, 128u), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidArgument, 64u);
+        }
+
+        // 2b. Non-zero header flags at byte offset 0.
+        {
+            u8 mutated[128]{};
+            memcpy(mutated, baseBuf.Value().Bytes().Data(), 128u);
+            CommandRecordHeader hdr{};
+            memcpy(&hdr, mutated, sizeof(hdr));
+            hdr.flags = 1u;
+            memcpy(mutated, &hdr, sizeof(hdr));
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(mutated, 128u), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidArgument, 0u);
+        }
+
+        // 2c. Bad payload length at byte offset 64.
+        {
+            u8 mutated[128]{};
+            memcpy(mutated, baseBuf.Value().Bytes().Data(), 128u);
+            CommandRecordHeader hdr{};
+            memcpy(&hdr, mutated + 64u, sizeof(hdr));
+            hdr.payloadSize = 12u;
+            memcpy(mutated + 64u, &hdr, sizeof(hdr));
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(mutated, 128u), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidArgument, 64u);
+        }
+
+        // 2d. Non-zero padding byte at byte offset 0.
+        {
+            u8 mutated[128]{};
+            memcpy(mutated, baseBuf.Value().Bytes().Data(), 128u);
+            mutated[63u] = 0x5Au;
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(mutated, 128u), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidArgument, 0u);
+        }
+
+        // 2e. Truncated stream (100 bytes).
+        {
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(baseBuf.Value().Bytes().Data(), 100u),
+                    baseBuf.Value().Barriers(), baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(),
+                    2u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidArgument, 64u);
+        }
+
+        // 2f. Bad barrier ranges on 3-entry barrier table: (1,1), (3,1), (2,0) at byte offset 64.
+        const CommandBarriersPayload badRanges[3] = {{1u, 1u}, {3u, 1u}, {2u, 0u}};
+        for (u32 r = 0; r < 3u; ++r) {
+            u8 mutated[128]{};
+            memcpy(mutated, baseBuf.Value().Bytes().Data(), 128u);
+            memcpy(mutated + 64u + sizeof(CommandRecordHeader), &badRanges[r], sizeof(CommandBarriersPayload));
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(mutated, 128u), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidArgument, 64u);
+        }
+
+        // 2g. Deleted 2nd barrier op -> unconsumed tail barrier at bytes.Size() == 64.
+        {
+            Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), Span<const u8>(baseBuf.Value().Bytes().Data(), 64u),
+                    baseBuf.Value().Barriers(), baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(),
+                    1u, epoch);
+            NOVA_CHECK(context, syn.IsOk());
+            expectZeroWriteReject(syn.Value(), ErrorCode::InvalidState, 64u);
+        }
+
+        // 2h. Wrong FormatVersion (99), epoch 0, and cross-epoch (epoch + 1).
+        {
+            Result<CommandBuffer> badVer = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), baseBuf.Value().Bytes(), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch, 99u);
+            NOVA_CHECK(context, badVer.IsOk());
+            expectZeroWriteReject(badVer.Value(), ErrorCode::UnsupportedPlatform, 0u);
+
+            Result<CommandBuffer> zeroEpoch = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), baseBuf.Value().Bytes(), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, 0u);
+            NOVA_CHECK(context, zeroEpoch.IsOk());
+            expectZeroWriteReject(zeroEpoch.Value(), ErrorCode::CrossContext, 0u);
+
+            Result<CommandBuffer> crossEpoch = CommandBuffer::CreateSyntheticForTest(
+                    allocator.Context(), baseBuf.Value().Bytes(), baseBuf.Value().Barriers(),
+                    baseBuf.Value().UsageSummary(), baseBuf.Value().ReferencedHandles(), 2u, epoch + 1u);
+            NOVA_CHECK(context, crossEpoch.IsOk());
+            expectZeroWriteReject(crossEpoch.Value(), ErrorCode::CrossContext, 0u);
+        }
+
+        // 2i. Valid prefix + bad tail command (stale buffer handle on last CopyBufferToBuffer) -> zero device writes.
+        {
+            const Result<BufferHandle> tempBuf = device->CreateBuffer(bufDesc);
+            NOVA_CHECK(context, tempBuf.IsOk());
+            CommandEncoder tailEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            NOVA_CHECK(context, tailEnc.CopyBufferToBuffer(src.Value(), 0, dst.Value(), 0, 16).IsOk());
+            NOVA_CHECK(context, tailEnc.CopyBufferToBuffer(tempBuf.Value(), 0, dst.Value(), 16, 16).IsOk());
+            Result<CommandBuffer> tailBuf = tailEnc.Finish();
+            NOVA_CHECK(context, tailBuf.IsOk());
+            NOVA_CHECK(context, device->DestroyBuffer(tempBuf.Value()).IsOk());
+            expectZeroWriteReject(tailBuf.Value(), ErrorCode::InvalidHandle, UINT32_MAX);
+            const PlannedSegmentDesc tail{&tailBuf.Value(), 0};
+            SubmissionToken token{};
+            const u64 beforeTail = device->LastSubmittedToken().value;
+            const auto result = SubmitCommandSegments(
+                    *device, Span<const PlannedSegmentDesc>(&tail, 1), Span<SubmissionToken>(&token, 1));
+            NOVA_CHECK(context, !result.ok && result.error.code == ErrorCode::InvalidHandle &&
+                                       result.errorByteOffset == 64 && result.errorCommandPosition == 2);
+            NOVA_CHECK(context, !token.IsValid() && device->LastSubmittedToken().value == beforeTail);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void Null05SegmentedSubmitPreflightAndPrefix(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        BufferDesc bufDesc;
+        bufDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst;
+        bufDesc.size = 64;
+        const Result<BufferHandle> src = device->CreateBuffer(bufDesc);
+        const Result<BufferHandle> dst = device->CreateBuffer(bufDesc);
+        const Result<BufferHandle> staleTarget = device->CreateBuffer(bufDesc);
+        NOVA_CHECK(context, src.IsOk() && dst.IsOk() && staleTarget.IsOk());
+        if (src.IsErr() || dst.IsErr() || staleTarget.IsErr()) {
+            return;
+        }
+
+        CommandEncoder enc1 = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        NOVA_CHECK(context, enc1.CopyBufferToBuffer(src.Value(), 0, dst.Value(), 0, 16).IsOk());
+        Result<CommandBuffer> seg0 = enc1.Finish();
+
+        CommandEncoder enc2 = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        NOVA_CHECK(context, enc2.CopyBufferToBuffer(src.Value(), 16, dst.Value(), 16, 16).IsOk());
+        Result<CommandBuffer> seg1Valid = enc2.Finish();
+
+        CommandEncoder enc3 = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        NOVA_CHECK(context, enc3.CopyBufferToBuffer(staleTarget.Value(), 0, dst.Value(), 32, 16).IsOk());
+        Result<CommandBuffer> seg1Stale = enc3.Finish();
+        NOVA_CHECK(context, seg0.IsOk() && seg1Valid.IsOk() && seg1Stale.IsOk());
+
+        // 1. Bad 2nd segment (corrupted opcode at byte offset 0) => ZERO segments published, exact errorByteOffset.
+        u8 badBytes[64]{};
+        memcpy(badBytes, seg1Valid.Value().Bytes().Data(), 64u);
+        CommandRecordHeader badHdr{};
+        memcpy(&badHdr, badBytes, sizeof(badHdr));
+        badHdr.op = 77u;
+        memcpy(badBytes, &badHdr, sizeof(badHdr));
+        Result<CommandBuffer> seg1Corrupt = CommandBuffer::CreateSyntheticForTest(
+                allocator.Context(), Span<const u8>(badBytes, 64u), Span<const Barrier>(),
+                seg1Valid.Value().UsageSummary(), seg1Valid.Value().ReferencedHandles(), 1u, device->GetEpoch());
+        NOVA_CHECK(context, seg1Corrupt.IsOk());
+
+        const PlannedSegmentDesc badPair[2] = {{&seg0.Value(), 0}, {&seg1Corrupt.Value(), 1}};
+        SubmissionToken tokens[2]{};
+        const SegmentedSubmitResult preflightFail = SubmitCommandSegments(
+                *device, Span<const PlannedSegmentDesc>(badPair, 2), Span<SubmissionToken>(tokens, 2));
+        NOVA_CHECK(context, !preflightFail.ok && preflightFail.publishedSegmentCount == 0u &&
+                                   preflightFail.failedSegmentIndex == 1u && preflightFail.errorByteOffset == 0u &&
+                                   preflightFail.error.code == ErrorCode::InvalidArgument);
+        NOVA_CHECK(context, device->LastSubmittedToken().value == 0u && device->Stats().submissionsSucceeded == 0u);
+
+        // A zero device epoch is not a wildcard, even for an otherwise well-formed stream.
+        auto noEpoch = CommandBuffer::CreateSyntheticForTest(
+                allocator.Context(), seg1Valid.Value().Bytes(), seg1Valid.Value().Barriers(),
+                seg1Valid.Value().UsageSummary(), seg1Valid.Value().ReferencedHandles(), 1u, 0u);
+        NOVA_CHECK(context, noEpoch.IsOk());
+        if (noEpoch.IsOk()) {
+            const PlannedSegmentDesc wrongEpoch[2] = {{&seg0.Value(), 0}, {&noEpoch.Value(), 1}};
+            const auto rejected = SubmitCommandSegments(
+                    *device, Span<const PlannedSegmentDesc>(wrongEpoch, 2), Span<SubmissionToken>(tokens, 2));
+            NOVA_CHECK(context, !rejected.ok && rejected.error.code == ErrorCode::CrossContext &&
+                                       rejected.failedSegmentIndex == 1 && rejected.publishedSegmentCount == 0);
+            NOVA_CHECK(context, device->LastSubmittedToken().value == 0 && device->Stats().copyCalls == 0);
+        }
+
+        // 2. Invalidate the second segment only AFTER the first segment was published.
+        BufferHandle doomed = staleTarget.Value();
+        SegmentFaultInjection inject{};
+        inject.context = &doomed;
+        inject.beforeSubmit = [](IDevice& target, u32 index, void* data) {
+            if (index == 1u) {
+                (void)target.DestroyBuffer(*static_cast<BufferHandle*>(data));
+            }
+        };
+        const PlannedSegmentDesc partialPair[2] = {{&seg0.Value(), 0}, {&seg1Stale.Value(), 1}};
+        SubmissionToken partialTokens[2]{};
+        const SegmentedSubmitResult partialFail = SubmitCommandSegments(
+                *device, Span<const PlannedSegmentDesc>(partialPair, 2), Span<SubmissionToken>(partialTokens, 2), inject);
+        NOVA_CHECK(context, !partialFail.ok && partialFail.publishedSegmentCount == 1u &&
+                                   partialFail.failedSegmentIndex == 1u &&
+                                   partialFail.error.code == ErrorCode::InvalidHandle &&
+                                   partialTokens[0].value == 1u && partialTokens[1].value == 0u);
+        NOVA_CHECK(context, device->LastSubmittedToken().value == 1u && device->Stats().submissionsSucceeded == 1u);
+
+        // 3. The same stale input is now detectable at preflight. No prefix is published.
+        const SegmentedSubmitResult stale = SubmitCommandSegments(
+                *device, Span<const PlannedSegmentDesc>(partialPair, 2), Span<SubmissionToken>(tokens, 2));
+        NOVA_CHECK(context, !stale.ok && stale.publishedSegmentCount == 0 && stale.failedSegmentIndex == 1 &&
+                                   stale.error.code == ErrorCode::InvalidHandle && stale.errorByteOffset == 0);
+        NOVA_CHECK(context, device->LastSubmittedToken().value == 1 && device->Stats().copyCalls == 1);
+
+        // 4. Valid 2-segment submission publishes both in order.
+        const PlannedSegmentDesc okPair[2] = {{&seg0.Value(), 0}, {&seg1Valid.Value(), 1}};
+        SubmissionToken okTokens[2]{};
+        const SegmentedSubmitResult okRes = SubmitCommandSegments(
+                *device, Span<const PlannedSegmentDesc>(okPair, 2), Span<SubmissionToken>(okTokens, 2));
+        NOVA_CHECK(context, okRes.ok && okRes.publishedSegmentCount == 2u && okTokens[0].value == 2u &&
+                                   okTokens[1].value == 3u && device->LastSubmittedToken().value == 3u);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunNullTests(TestContext& context) {
@@ -543,6 +901,10 @@ void RunNullTests(TestContext& context) {
             Null02InjectSubmitFailureAndRetry);
     RunCase(context, "NULL-03 destroy order, zero live counts and duplicate reclaim diagnostics",
             Null03DestroyOrderAndReclaimErrors);
+    RunCase(context, "NULL-04 in-stream barrier audit ordering and zero-write pre-validation negatives",
+            Null04InStreamBarriersAndZeroWritePreflight);
+    RunCase(context, "NULL-05 segmented submit preflight zero-write and 1st-segment prefix publication",
+            Null05SegmentedSubmitPreflightAndPrefix);
 }
 
 } // namespace nova::rhi::test

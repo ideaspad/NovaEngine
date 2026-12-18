@@ -1,5 +1,9 @@
 #pragma once
 
+#include "device/rhi_types.hpp"
+
+#if NOVA_RHI_ENABLE_TEST_HOOKS
+
 #include "device/device.hpp"
 #include "device/device_base.hpp"
 #include "device/surface.hpp"
@@ -141,3 +145,5 @@ private:
 };
 
 } // namespace nova::rhi
+
+#endif // NOVA_RHI_ENABLE_TEST_HOOKS

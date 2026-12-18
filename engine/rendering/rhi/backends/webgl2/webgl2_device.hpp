@@ -66,6 +66,8 @@ struct WebGL2ContextInfo {
     char renderer[256] = {};
     char version[128] = {};
     char shadingLanguageVersion[128] = {};
+    bool hasFloatLinear = false;
+    bool hasParallelShaderCompile = false;
 };
 
 struct WebGL2UniformFieldDesc {
@@ -98,6 +100,17 @@ struct WebGL2FramebufferDesc {
     rhi::TextureViewHandle depthView = {};
 };
 
+struct WebGL2DefaultFramebuffer {
+    rhi::TextureHandle colorTexture{};
+    rhi::TextureViewHandle colorView{};
+    rhi::TextureHandle depthTexture{};
+    rhi::TextureViewHandle depthView{};
+    rhi::u32 width = 0;
+    rhi::u32 height = 0;
+    bool hasDepth = false;
+    bool hasStencil = false;
+};
+
 struct WebGL2TextureUpload {
     rhi::TextureHandle texture = {};
     rhi::u32 mipLevel = 0;
@@ -126,6 +139,23 @@ struct WebGL2StateCacheStats {
     rhi::u64 viewportApplies = 0;
     rhi::u64 viewportSkips = 0;
     rhi::u64 invalidations = 0;
+    rhi::u64 stencilApplies = 0;
+    rhi::u64 stencilSkips = 0;
+    rhi::u64 vaoApplies = 0;
+    rhi::u64 vaoSkips = 0;
+    rhi::u64 uboApplies = 0;
+    rhi::u64 uboSkips = 0;
+    rhi::u64 textureApplies = 0;
+    rhi::u64 textureSkips = 0;
+    rhi::u64 linkTimeUniformBindings = 0;
+    rhi::u64 drawTimeUniformBindings = 0;
+};
+
+struct WebGL2ProgramStats {
+    rhi::u64 programsLinked = 0;
+    rhi::u64 programCacheHits = 0;
+    rhi::u64 livePrograms = 0;
+    rhi::u64 programsDeleted = 0;
 };
 
 struct WebGL2SyncStats {
@@ -139,12 +169,17 @@ struct WebGL2SyncStats {
     rhi::u64 fenceWaitFailures = 0;
     rhi::u64 inFlightBatches = 0;
     bool syncFaulted = false;
+    rhi::u64 pboTextureUploads = 0;
+    rhi::u64 cpuTextureUploads = 0;
+    rhi::u64 bufferReadbacks = 0;
+    rhi::u64 inStreamBarriersConsumed = 0;
+    rhi::u64 defaultFramebufferPasses = 0;
 };
 
 // WebGL2 backend (Tier 0): derives from DeviceBase for generational handles,
 // resource validation and submission tokens, while creating and translating
 // real WebGL2 objects in Emscripten/Chrome. On native hosts Create() returns a
-// clean UnsupportedPlatform error and the header remains GL/Emscripten/STL-free.
+// clean UnsupportedPlatform error and the header remains SDK/STL-free.
 class WebGL2Device final : public DeviceBase {
 public:
     ~WebGL2Device() override;
@@ -162,13 +197,26 @@ public:
     [[nodiscard]] rhi::u32 PollGlError() noexcept;
     [[nodiscard]] rhi::u32 LastUnpackAlignment() const noexcept;
     [[nodiscard]] WebGL2StateCacheStats GetStateCacheStats() const noexcept;
+    [[nodiscard]] WebGL2ProgramStats GetProgramStats() const noexcept;
     [[nodiscard]] WebGL2SyncStats GetSyncStats() const noexcept;
     void InvalidateStateCache() noexcept;
+    void SetForceRebind(bool enabled) noexcept;
+    [[nodiscard]] bool ForceRebindEnabled() const noexcept;
+
+#if NOVA_RHI_ENABLE_TEST_HOOKS
     void SimulateExternalGlStateMutationForTest() noexcept;
     void SimulateNextFenceTimeoutsForTest(rhi::u32 timeoutPolls) noexcept;
     void SimulateNextFenceWaitFailureForTest() noexcept;
     void SimulateNextFenceCreateFailureForTest() noexcept;
     void SimulateNextRestoreFailureForTest() noexcept;
+    [[nodiscard]] Result<void> TriggerContextLossForTest() noexcept;
+    [[nodiscard]] Result<void> FinishContextRestoreForTest() noexcept;
+#endif
+
+    [[nodiscard]] Result<WebGL2DefaultFramebuffer> AcquireDefaultFramebuffer() noexcept;
+    [[nodiscard]] Result<void> ReleaseDefaultFramebuffer() noexcept;
+    [[nodiscard]] bool IsDefaultFramebufferView(rhi::TextureViewHandle view) const noexcept;
+    [[nodiscard]] Result<void> GenerateMipmaps(rhi::TextureHandle texture) noexcept;
 
     [[nodiscard]] Result<void> ReadBufferRange(BufferHandle buffer, rhi::u64 offset, rhi::u64 size,
                                                Span<rhi::u8> out) noexcept;
@@ -187,8 +235,6 @@ public:
                                                           rhi::u32 bufferBindingOffset) const noexcept;
     [[nodiscard]] Result<void> RecompilePipeline(RenderPipelineHandle pipeline, StringView vertexSource,
                                                  StringView fragmentSource) noexcept;
-    [[nodiscard]] Result<void> TriggerContextLossForTest() noexcept;
-    [[nodiscard]] Result<void> FinishContextRestoreForTest() noexcept;
 
     [[nodiscard]] Result<BufferHandle> CreateBuffer(const BufferDesc& desc) override;
     [[nodiscard]] Result<TextureHandle> CreateTexture(const TextureDesc& desc) override;
@@ -204,17 +250,22 @@ public:
 
 private:
     WebGL2Device(AllocatorContext allocator, const DeviceCaps& caps, const DeviceDesc& desc,
-                 const WebGL2ContextInfo& contextInfo, int contextHandle) noexcept;
+                 const WebGL2ContextInfo& contextInfo, int contextHandle, bool defaultDepth,
+                 bool defaultStencil) noexcept;
     [[nodiscard]] Result<void> ValidateCommandBuffer(const CommandBuffer& commandBuffer) const noexcept;
     [[nodiscard]] Result<void> ExecuteCommandBuffer(const CommandBuffer& commandBuffer,
                                                     bool& outIssuedNativeCommands,
                                                     rhi::u32& outExecutedCommands) noexcept;
+    void RetireDrainedInFlightSyncs() noexcept;
 
     detail::Impl* m_impl = nullptr;
     mutable WebGL2ContextInfo m_contextInfo{};
     int m_contextHandle = 0;
 
 protected:
+    [[nodiscard]] Result<void> OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept override;
+    void OnBackendRetire(ResourceKind kind, rhi::u64 handleRaw, rhi::u64 backendId,
+                         SubmissionToken retireAfter) noexcept override;
     void OnBackendDestroy(ResourceKind kind, rhi::u64 handleRaw, rhi::u64 backendId) noexcept override;
 };
 

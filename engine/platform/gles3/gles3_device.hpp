@@ -140,6 +140,8 @@ public:
 
     [[nodiscard]] Result<void> WriteBuffer(BufferHandle buffer, rhi::u64 offset, Span<const rhi::u8> data) override;
     [[nodiscard]] Result<SubmissionToken> Submit(const CommandBuffer& commandBuffer) override;
+    void Poll() noexcept override;
+    [[nodiscard]] Result<SwapchainImage> AcquireNextImage(SwapchainHandle swapchain) override;
     [[nodiscard]] Result<void> WaitIdle() override;
     [[nodiscard]] Result<void> Present(SwapchainHandle swapchain, const SwapchainImage& image,
                                        SubmissionToken token) override;

@@ -1,8 +1,11 @@
 // Private Standalone Nano AOT script host bridge for Web Runtime-2D (ADR-0012 compliant).
 // Vendor daScript Nano headers stay confined to this private TU; zero STL containers/strings,
 // zero C++ exceptions, and zero compiler frontend symbols.
+// Supports both unified G13/G14 IScriptWorldContext (Runtime2DWorldCtx, 5 core primitive groups)
+// and legacy Runtime2DStepCtx scripts seamlessly via C++20 concept detection.
 
 #include "runtime2d_nano_aot_host.hpp"
+#include "script_world_api.hpp"
 
 #include "daScript/nano_print.h"
 #include "nova_project_rules.das.h"
@@ -16,26 +19,57 @@
 
 static_assert(DAS_ENABLE_EXCEPTIONS == 0, "libDaScriptNano shadow das_config.h must disable exceptions");
 
+// In daScript 886801f9 string comparisons in sim_policy.h use this sentinel.
+// Nano omits runtime_string.cpp, the full interpreter's definition owner.
+namespace das {
+const char* rts_null = "";
+}
+
+// Forward-declare both context types so unused structs pruned by Nano AOT codegen
+// remain incomplete without causing compile errors in concept guards.
+namespace das::nova_runtime2d {
+struct Runtime2DStepCtx;
+struct Runtime2DWorldCtx;
+} // namespace das::nova_runtime2d
+
 namespace nova::web_r2d {
 namespace {
 
 using namespace nova;
 using namespace nova::runtime2d;
-using GenCtx = das::nova_runtime2d::Runtime2DStepCtx;
+using GenLegacyCtx = das::nova_runtime2d::Runtime2DStepCtx;
+using GenWorldCtx = das::nova_runtime2d::Runtime2DWorldCtx;
 using GenStandalone = das::ctx_nova_project_rules::Standalone;
 static_assert(kMaxScriptFields == 16u, "Keep field capacity in sync with runtime2d_nano_aot_module.das");
 
+template <typename T>
+concept IsCompleteType = requires { sizeof(T); };
+
 template <typename TStandalone, typename TCtx>
-concept HasOnStep = requires(TStandalone& s, TCtx& c) {
+concept HasOnStep = IsCompleteType<TCtx> && requires(TStandalone& s, TCtx& c) {
     s.on_step(c);
 };
 
 template <typename TStandalone, typename TCtx>
-concept HasOnReset = requires(TStandalone& s, TCtx& c) {
+concept HasOnReset = IsCompleteType<TCtx> && requires(TStandalone& s, TCtx& c) {
     s.on_reset(c);
 };
 
-static_assert(HasOnStep<GenStandalone, GenCtx>, "Nano AOT project script must export on_step(var ctx: Runtime2DStepCtx)");
+// Keep member lookup dependent when the script exports only on_step.
+template <typename TStandalone, typename TCtx>
+void InvokeOptionalReset(TStandalone& script, TCtx& context) {
+    if constexpr (HasOnReset<TStandalone, TCtx>) {
+        script.on_reset(context);
+    }
+}
+
+inline constexpr bool kHasWorldStep = HasOnStep<GenStandalone, GenWorldCtx>;
+inline constexpr bool kHasWorldReset = HasOnReset<GenStandalone, GenWorldCtx>;
+inline constexpr bool kHasLegacyStep = HasOnStep<GenStandalone, GenLegacyCtx>;
+inline constexpr bool kHasLegacyReset = HasOnReset<GenStandalone, GenLegacyCtx>;
+
+static_assert(kHasWorldStep || kHasLegacyStep,
+              "Nano AOT project script must export on_step(var world: Runtime2DWorldCtx) or on_step(var ctx: Runtime2DStepCtx)");
 
 void QuietNanoPrint(const char* /*text*/) {
 }
@@ -57,6 +91,28 @@ void CopyBoundedUtf8(char* dst, size_t cap, const char* src) noexcept {
         memcpy(dst, src, n);
     }
     dst[n] = '\0';
+}
+
+[[maybe_unused]] void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
+    if (dst == nullptr || cap == 0u) {
+        return;
+    }
+    if (src.Data() == nullptr || src.Size() == 0u) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = src.Size() < (cap - 1u) ? src.Size() : (cap - 1u);
+    while (n > 0u && n < src.Size() && (static_cast<unsigned char>(src.Data()[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    if (n > 0u) {
+        memcpy(dst, src.Data(), n);
+    }
+    dst[n] = '\0';
+}
+
+[[maybe_unused, nodiscard]] StringView SafeView(const char* text) noexcept {
+    return text != nullptr ? StringView(text, strlen(text)) : StringView();
 }
 
 [[nodiscard]] Error MakeAotScriptError(ErrorCode code, const char* message, uint32_t pos = 0u) noexcept {
@@ -173,6 +229,103 @@ void CopyBoundedUtf8(char* dst, size_t cap, const char* src) noexcept {
     return Result<void>::Success();
 }
 
+[[maybe_unused, nodiscard]] bool DecodeShapeKind(int32_t raw, ScriptShapeKind& out) noexcept {
+    if (raw == 0) {
+        out = ScriptShapeKind::Sprite;
+        return true;
+    }
+    if (raw == 1) {
+        out = ScriptShapeKind::SdfRect;
+        return true;
+    }
+    return false;
+}
+
+[[maybe_unused, nodiscard]] bool DecodeBlendMode(int32_t raw, ScriptBlendMode& out) noexcept {
+    switch (raw) {
+        case 0: out = ScriptBlendMode::Alpha; return true;
+        case 1: out = ScriptBlendMode::Opaque; return true;
+        case 2: out = ScriptBlendMode::Additive; return true;
+        case 3: out = ScriptBlendMode::PremultipliedAlpha; return true;
+        case 4: out = ScriptBlendMode::Multiply; return true;
+        default: return false;
+    }
+}
+
+[[maybe_unused, nodiscard]] bool DecodeSamplerMode(int32_t raw, ScriptSamplerMode& out) noexcept {
+    if (raw == 0) {
+        out = ScriptSamplerMode::Linear;
+        return true;
+    }
+    if (raw == 1) {
+        out = ScriptSamplerMode::Nearest;
+        return true;
+    }
+    return false;
+}
+
+[[maybe_unused, nodiscard]] bool DecodeUiLayerMode(int32_t raw, UiLayerMode& out) noexcept {
+    switch (raw) {
+        case 0: out = UiLayerMode::Overlay; return true;
+        case 1: out = UiLayerMode::Modal; return true;
+        case 2: out = UiLayerMode::Exclusive; return true;
+        default: return false;
+    }
+}
+
+[[maybe_unused, nodiscard]] bool DecodeUiWindowKind(int32_t raw, ScriptUiWindowCommandKind& out) noexcept {
+    switch (raw) {
+        case 0: out = ScriptUiWindowCommandKind::Push; return true;
+        case 1: out = ScriptUiWindowCommandKind::Pop; return true;
+        case 2: out = ScriptUiWindowCommandKind::Close; return true;
+        case 3: out = ScriptUiWindowCommandKind::PopTo; return true;
+        default: return false;
+    }
+}
+
+// The exporter freezes keys and storage bounds, never translations. Resolve through
+// the same active locale and fallback chain as the interpreter on each entry.
+constexpr const char* kLocaleKeys[] = {
+    {{FROZEN_LOCALE_KEYS_INIT}}
+    nullptr
+};
+constexpr uint32_t kLocaleKeyCount = sizeof(kLocaleKeys) / sizeof(kLocaleKeys[0]) - 1u;
+constexpr size_t kLocaleBufferBytes = {{FROZEN_LOCALE_BUFFER_BYTES}};
+static_assert(kLocaleKeyCount <= 256u && kLocaleBufferBytes > 0u);
+
+// Persistent string backing buffers for WorldCtx inputs (UI events + active locale tag).
+struct WorldInputStringScratch {
+    static constexpr uint32_t kMaxUiEvents = 16u;
+    char localeTag[64]{};
+    char uiWindowId[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
+    char uiActionName[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
+    char uiSourceId[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
+    char uiArgUtf8[kMaxUiEvents][kScriptMaxUiActionArgBytes]{};
+};
+
+// Nano's restart() only clears execution state. A rootless script can also
+// recycle its two linear heaps once the host has copied all outputs. Keep this
+// guard outside the setjmp region so the panic path copies its diagnostic first.
+struct InvocationCleanup {
+    GenStandalone* context;
+
+    ~InvocationCleanup() noexcept {
+        if (!context || context->insideContext != 0u || context->throwBuf != nullptr) {
+            return;
+        }
+        context->restart();
+        // A script panic may have jumped past the generated stack pop.
+        if (!context->stack.empty()) {
+            context->stack.reset();
+        }
+        context->stringDisposeQue = nullptr;
+        context->tempStringBusy = false;
+        context->tempStringWanted = false;
+        context->heap->reset();
+        context->stringHeap->reset();
+    }
+};
+
 } // namespace
 
 static constexpr char kCompiledProgramId[] = "{{AOT_PROGRAM_ID}}";
@@ -181,11 +334,21 @@ static constexpr char kCompiledProgramHash[] = "{{AOT_PROGRAM_HASH}}";
 inline constexpr uint32_t kMaxStaticTombstones = kMaxScriptTombstones;
 
 struct NanoAotScriptHostImpl {
+    AllocatorContext allocator{};
     GenStandalone* ctx = nullptr;
+    bool recycleInvocationHeaps = false;
+    void* worldCtxStorage = nullptr;
+    size_t worldCtxBytes = 0u;
+    size_t worldCtxAlign = 0u;
+    WorldInputStringScratch worldStrings{};
+    char localeBuffer[kHasWorldStep ? kLocaleBufferBytes : 1u]{};
     uint32_t version = 1u;
     uint32_t bindingFailures = 0u;
     uint32_t fieldCount = 0u;
     ScriptFieldKV fields[kMaxScriptFields]{};
+    uint32_t fieldKinds[kMaxScriptFields]{};
+    double fieldF64[kMaxScriptFields]{};
+    int32_t fieldBool[kMaxScriptFields]{};
     bool hasFieldSchema = false;
     bool hasRichSchema = false;
     ScriptFieldSchemaDesc schema{};
@@ -195,20 +358,46 @@ struct NanoAotScriptHostImpl {
     uint64_t tombstoneFieldIds[kMaxStaticTombstones]{};
     char lastDiag[256]{};
 
-    NanoAotScriptHostImpl() noexcept {
+    explicit NanoAotScriptHostImpl(AllocatorContext alloc) noexcept : allocator(alloc) {
         das::das_nano_set_print(&QuietNanoPrint);
-        ctx = new GenStandalone();
+        ctx = new (std::nothrow) GenStandalone();
+        // Do not invalidate globals, shared values or storage retained by an
+        // initializer. Constants live on the separate read-only string heap.
+        recycleInvocationHeaps = ctx && !ctx->persistent && ctx->getTotalVariables() == 0 &&
+                                 ctx->getGlobalSize() == 0u && ctx->getSharedSize() == 0u &&
+                                 ctx->heap->bytesAllocated() == 0u && ctx->stringHeap->bytesAllocated() == 0u;
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
     }
 
     ~NanoAotScriptHostImpl() noexcept {
+        if (worldCtxStorage != nullptr && allocator.IsValid()) {
+            allocator.deallocate(allocator.state, worldCtxStorage, worldCtxBytes, worldCtxAlign);
+            worldCtxStorage = nullptr;
+            worldCtxBytes = 0u;
+            worldCtxAlign = 0u;
+        }
         delete ctx;
         ctx = nullptr;
     }
 
-    // BindFieldSchema validates the 16-field limit. Keep defaults out of mutable
-    // state so even a write of the same value to a read-only field is observable.
-    void CopySchemaDefaults(GenCtx& step) const noexcept {
+    template <typename TWorldCtx>
+    [[nodiscard]] TWorldCtx* EnsureWorldCtx() noexcept {
+        if (worldCtxStorage == nullptr) {
+            if (!allocator.IsValid()) {
+                return nullptr;
+            }
+            worldCtxStorage = allocator.allocate(allocator.state, sizeof(TWorldCtx), alignof(TWorldCtx));
+            if (worldCtxStorage == nullptr) {
+                return nullptr;
+            }
+            worldCtxBytes = sizeof(TWorldCtx);
+            worldCtxAlign = alignof(TWorldCtx);
+        }
+        return static_cast<TWorldCtx*>(worldCtxStorage);
+    }
+
+    template <typename TLegacyCtx>
+    void CopySchemaDefaults(TLegacyCtx& step) const noexcept {
         if (!hasRichSchema) {
             return;
         }
@@ -260,6 +449,764 @@ struct NanoAotScriptHostImpl {
         return Result<void>::Failure(
             MakeAotScriptError(ErrorCode::IncompatibleContent, reason ? reason : "script field schema violation", 18u));
     }
+
+    template <typename TWorldCtx>
+    Result<void> PopulateWorldCtx(IScriptWorldContext& world, TWorldCtx& wctx) noexcept {
+        memset(&wctx, 0, sizeof(TWorldCtx));
+        memset(&worldStrings, 0, sizeof(worldStrings));
+
+        const ScriptStepInfo info = world.StepInfo();
+        wctx.worldKey = info.worldKey;
+        wctx.simTick = info.simTick;
+        wctx.fixedDt = info.fixedDt;
+        wctx.levelId = info.levelId;
+        wctx.scriptVersion = info.scriptVersion;
+        wctx.isResetPhase = (info.phase == ScriptCallPhase::ResetCandidate) ? 1 : 0;
+        wctx.paused = info.paused ? 1 : 0;
+        wctx.viewportWidth = info.viewportWidth;
+        wctx.viewportHeight = info.viewportHeight;
+        wctx.dpr = info.dpr;
+
+        wctx.rngState = world.CurrentRngState();
+        wctx.rngInc = world.CurrentRngIncrement();
+        wctx.rngStepsConsumed = 0u;
+
+        const uint32_t declaredActions = world.DeclaredActionCount();
+        const uint32_t ptrCount = world.ActivePointerCount();
+        const uint32_t evCount = world.UiActionEventCount();
+        if (declaredActions > 32u || ptrCount > 16u || evCount > WorldInputStringScratch::kMaxUiEvents) {
+            return Result<void>::Failure(MakeAotScriptError(
+                ErrorCode::OutOfCapacity, "NanoAOT input snapshot overflow", 40u));
+        }
+
+        // Snapshot held W3C keycodes (0..511) into 64-byte bitset.
+        for (uint32_t k = 0u; k < 512u; ++k) {
+            const Result<bool> held = world.IsKeyHeld(k);
+            if (held.IsErr()) {
+                return held.GetError();
+            }
+            if (held.Value()) {
+                wctx.keyBits[k >> 6u] |= (UINT64_C(1) << (k & 63u));
+            }
+        }
+
+        // Snapshot declared actions strictly via DeclaredActionCount/ReadActionAt
+        // (never blindly probe undeclared actionIds via ReadAction, which latches NotFound).
+        uint32_t actOut = 0u;
+        for (uint32_t i = 0u; i < declaredActions; ++i) {
+            const Result<ScriptActionState> st = world.ReadActionAt(i);
+            if (st.IsErr()) {
+                return st.GetError();
+            }
+            {
+                const ScriptActionState& a = st.Value();
+                wctx.actions[actOut].actionId = a.actionId;
+                wctx.actions[actOut].x = a.x;
+                wctx.actions[actOut].y = a.y;
+                wctx.actions[actOut].held = a.held ? 1 : 0;
+                wctx.actions[actOut].justPressed = a.justPressed ? 1 : 0;
+                wctx.actions[actOut].justReleased = a.justReleased ? 1 : 0;
+                wctx.actions[actOut].buffered = a.buffered ? 1 : 0;
+                ++actOut;
+            }
+        }
+        wctx.actionCount = actOut;
+
+        // Snapshot active pointers.
+        uint32_t ptrOut = 0u;
+        for (uint32_t i = 0u; i < ptrCount; ++i) {
+            const Result<ScriptPointerState> pRes = world.ReadPointer(i);
+            if (pRes.IsErr()) {
+                return pRes.GetError();
+            }
+            {
+                const ScriptPointerState& p = pRes.Value();
+                wctx.pointers[ptrOut].pointerId = p.pointerId;
+                wctx.pointers[ptrOut].logicalX = p.logicalX;
+                wctx.pointers[ptrOut].logicalY = p.logicalY;
+                wctx.pointers[ptrOut].worldX = p.worldX;
+                wctx.pointers[ptrOut].worldY = p.worldY;
+                wctx.pointers[ptrOut].wheelDeltaX = p.wheelDeltaX;
+                wctx.pointers[ptrOut].wheelDeltaY = p.wheelDeltaY;
+                wctx.pointers[ptrOut].primaryDown = p.primaryDown ? 1 : 0;
+                wctx.pointers[ptrOut].primaryJustPressed = p.primaryJustPressed ? 1 : 0;
+                wctx.pointers[ptrOut].secondaryDown = p.secondaryDown ? 1 : 0;
+                wctx.pointers[ptrOut].secondaryJustPressed = p.secondaryJustPressed ? 1 : 0;
+                wctx.pointers[ptrOut].middleDown = p.middleDown ? 1 : 0;
+                wctx.pointers[ptrOut].hovered = p.hovered ? 1 : 0;
+                wctx.pointers[ptrOut].isTouch = p.isTouch ? 1 : 0;
+                wctx.pointers[ptrOut].active = p.active ? 1 : 0;
+                ++ptrOut;
+            }
+        }
+        wctx.pointerCount = ptrOut;
+
+        // Snapshot UI action events.
+        uint32_t evOut = 0u;
+        for (uint32_t i = 0u; i < evCount; ++i) {
+            const Result<ScriptUiActionEvent> evRes = world.ReadUiActionEvent(i);
+            if (evRes.IsErr()) {
+                return evRes.GetError();
+            }
+            {
+                const ScriptUiActionEvent& ev = evRes.Value();
+                CopyBoundedUtf8(worldStrings.uiWindowId[evOut], sizeof(worldStrings.uiWindowId[evOut]), ev.windowId);
+                CopyBoundedUtf8(worldStrings.uiActionName[evOut], sizeof(worldStrings.uiActionName[evOut]), ev.actionName);
+                CopyBoundedUtf8(worldStrings.uiSourceId[evOut], sizeof(worldStrings.uiSourceId[evOut]), ev.sourceId);
+                CopyBoundedUtf8(worldStrings.uiArgUtf8[evOut], sizeof(worldStrings.uiArgUtf8[evOut]), ev.argUtf8);
+                wctx.uiEvents[evOut].sequence = ev.sequence;
+                wctx.uiEvents[evOut].actionId = ev.actionId;
+                wctx.uiEvents[evOut].windowId = worldStrings.uiWindowId[evOut];
+                wctx.uiEvents[evOut].actionName = worldStrings.uiActionName[evOut];
+                wctx.uiEvents[evOut].sourceId = worldStrings.uiSourceId[evOut];
+                wctx.uiEvents[evOut].argUtf8 = worldStrings.uiArgUtf8[evOut];
+                ++evOut;
+            }
+        }
+        wctx.uiEventCount = evOut;
+
+        // Snapshot step-start entities (up to 512 — breaks historic 64-actor / Web actorCount=0 lock!).
+        const uint32_t eCount = world.EntityCount();
+        if (eCount > 512u) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "world entity count exceeds NanoAOT 512 snapshot capacity");
+            const Error err = MakeAotScriptError(ErrorCode::OutOfCapacity, "NanoAOT entity snapshot overflow", 40u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        wctx.entityCapacity = world.EntityCapacity();
+        uint32_t eOut = 0u;
+        for (uint32_t i = 0u; i < eCount; ++i) {
+            const Result<ScriptEntitySnapshot> eRes = world.ReadEntityAt(i);
+            if (eRes.IsErr()) {
+                return eRes.GetError();
+            }
+            {
+                const ScriptEntitySnapshot& e = eRes.Value();
+                wctx.entities[eOut].uuidHigh = e.uuid.high;
+                wctx.entities[eOut].uuidLow = e.uuid.low;
+                wctx.entities[eOut].parentUuidHigh = e.parentUuid.high;
+                wctx.entities[eOut].parentUuidLow = e.parentUuid.low;
+                wctx.entities[eOut].kind = e.kind;
+                wctx.entities[eOut].flags = e.flags;
+                wctx.entities[eOut].localX = e.local.x;
+                wctx.entities[eOut].localY = e.local.y;
+                wctx.entities[eOut].localRotation = e.local.rotation;
+                wctx.entities[eOut].localScaleX = e.local.scaleX;
+                wctx.entities[eOut].localScaleY = e.local.scaleY;
+                wctx.entities[eOut].worldX = e.world.x;
+                wctx.entities[eOut].worldY = e.world.y;
+                wctx.entities[eOut].worldRotation = e.world.rotation;
+                wctx.entities[eOut].vx = e.vx;
+                wctx.entities[eOut].vy = e.vy;
+                wctx.entities[eOut].width = e.width;
+                wctx.entities[eOut].height = e.height;
+                wctx.entities[eOut].hp = e.hp;
+                wctx.entities[eOut].alive = e.alive ? 1 : 0;
+                wctx.entities[eOut].custom0 = e.custom[0];
+                wctx.entities[eOut].custom1 = e.custom[1];
+                wctx.entities[eOut].custom2 = e.custom[2];
+                wctx.entities[eOut].custom3 = e.custom[3];
+                ++eOut;
+            }
+        }
+        wctx.entityCount = eOut;
+
+        // Snapshot persistent instance field mirror & active locale tag.
+        wctx.scriptTypeGuid = world.ScriptTypeGuid();
+        const uint32_t fLimit = wctx.isResetPhase ? 0u : fieldCount;
+        wctx.fieldCount = fLimit;
+        for (uint32_t i = 0u; i < fLimit; ++i) {
+            const uint64_t fid = fields[i].fieldId;
+            const uint32_t fkind = fieldKinds[i];
+            wctx.fieldIds[i] = fid;
+            wctx.fieldKinds[i] = fkind;
+            if (fkind == 1u) {
+                const Result<double> r = world.ReadFieldF64(wctx.scriptTypeGuid, fid, fieldF64[i]);
+                if (r.IsErr()) {
+                    return r.GetError();
+                }
+                wctx.fieldF64[i] = r.Value();
+                wctx.fieldI64[i] = 0;
+                wctx.fieldBool[i] = 0;
+            } else if (fkind == 2u) {
+                const Result<bool> r = world.ReadFieldBool(wctx.scriptTypeGuid, fid, fieldBool[i] != 0);
+                if (r.IsErr()) {
+                    return r.GetError();
+                }
+                wctx.fieldBool[i] = r.Value() ? 1 : 0;
+                wctx.fieldI64[i] = wctx.fieldBool[i];
+                wctx.fieldF64[i] = 0.0;
+            } else {
+                const Result<int64_t> r = world.ReadFieldI64(wctx.scriptTypeGuid, fid, fields[i].value);
+                if (r.IsErr()) {
+                    return r.GetError();
+                }
+                wctx.fieldI64[i] = r.Value();
+                if (fkind == 3u) {
+                    memcpy(&wctx.fieldF64[i], &wctx.fieldI64[i], sizeof(double));
+                }
+                wctx.fieldBool[i] = wctx.fieldI64[i] != 0 ? 1 : 0;
+            }
+        }
+        CopyBoundedView(worldStrings.localeTag, sizeof(worldStrings.localeTag), world.ActiveLocaleTag());
+        wctx.activeLocaleTag = worldStrings.localeTag;
+        // StringView is borrowed and need not be NUL-terminated. Keep the copies
+        // alive through command replay, without allocating on the WASM stack.
+        size_t used = 0u;
+        for (uint32_t i = 0u; i < kLocaleKeyCount; ++i) {
+            const StringView key(kLocaleKeys[i]);
+            const StringView value = world.ResolveLocalizedText(key);
+            const size_t remaining = sizeof(localeBuffer) - used;
+            if (key.Size() + 2u > remaining || value.Size() > remaining - key.Size() - 2u) {
+                return Result<void>::Failure(MakeAotScriptError(
+                    ErrorCode::OutOfCapacity, "NanoAOT locale snapshot overflow", 40u));
+            }
+            if (value.ContainsEmbeddedNul() || !value.CheckUtf8().IsValid()) {
+                return Result<void>::Failure(MakeAotScriptError(
+                    ErrorCode::IncompatibleContent, "NanoAOT invalid locale text", 40u));
+            }
+            wctx.locKeys[i] = localeBuffer + used;
+            CopyBoundedView(localeBuffer + used, key.Size() + 1u, key);
+            used += key.Size() + 1u;
+            wctx.locValues[i] = localeBuffer + used;
+            CopyBoundedView(localeBuffer + used, value.Size() + 1u, value);
+            used += value.Size() + 1u;
+        }
+        wctx.locCount = kLocaleKeyCount;
+        wctx.hasPendingLifecycle = world.HasPendingLifecycleRequest() ? 1 : 0;
+        wctx.errorLatched = world.ErrorLatch().hasError ? 1 : 0;
+        return Result<void>::Success();
+    }
+
+    template <typename TWorldCtx>
+    Result<void> ReplayWorldOps(IScriptWorldContext& world, const TWorldCtx& wctx) noexcept {
+        if (wctx.cmdOverflow != 0 || wctx.opCount > 2048u || wctx.fieldCount > kMaxScriptFields) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT world command buffer overflow");
+            const Error err = MakeAotScriptError(ErrorCode::OutOfCapacity, "NanoAOT world command buffer overflow", 41u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        if (wctx.errorLatched != 0) {
+            ErrorCode code = ErrorCode::InvalidState;
+            switch (wctx.faultCode) {
+                case 1u: code = ErrorCode::InvalidArgument; break;
+                case 2u: code = ErrorCode::InvalidArgument; break;
+                case 3u: code = ErrorCode::NotFound; break;
+                case 4u: code = ErrorCode::InvalidState; break;
+                case 5u: code = ErrorCode::IncompatibleContent; break;
+                case 6u: code = ErrorCode::OutOfCapacity; break;
+                default: code = ErrorCode::InvalidState; break;
+            }
+            const char* msg = (wctx.faultMessage != nullptr && wctx.faultMessage[0] != '\0')
+                                  ? wctx.faultMessage
+                                  : "NanoAOT script world fault";
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), msg);
+            const Error err = MakeAotScriptError(code, lastDiag, 44u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+
+        // Advance host candidate RNG in exact lockstep with NanoAOT Pcg32 steps consumed.
+        for (uint32_t r = 0u; r < wctx.rngStepsConsumed; ++r) {
+            const Result<uint32_t> stepRes = world.NextRandomU32();
+            if (stepRes.IsErr()) {
+                CopyBoundedView(lastDiag, sizeof(lastDiag), stepRes.GetError().message);
+                return stepRes.GetError();
+            }
+        }
+
+        // Replay every queued command in exact script call order so validation & opIndex latch match Interpreter 1:1.
+        for (uint32_t oi = 0u; oi < wctx.opCount; ++oi) {
+            const uint32_t kind = wctx.opKinds[oi];
+            const uint32_t idx = wctx.opIndices[oi];
+            Result<void> res = Result<void>::Success();
+
+            switch (kind) {
+                case 1u: { // Spawn
+                    if (idx >= wctx.spawnCount || idx >= 512u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid spawn op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.spawns[idx];
+                    ScriptSpawnEntityDesc desc{};
+                    desc.uuid = ScriptEntityUuid{c.uuidHigh, c.uuidLow};
+                    desc.parentUuid = ScriptEntityUuid{c.parentHigh, c.parentLow};
+                    desc.kind = c.kind;
+                    desc.flags = c.flags;
+                    desc.local = ScriptTransform2D{c.x, c.y, c.rotation, c.scaleX, c.scaleY};
+                    desc.width = c.width;
+                    desc.height = c.height;
+                    desc.hp = c.hp;
+                    res = world.QueueSpawnEntity(desc);
+                    break;
+                }
+                case 2u: { // Destroy
+                    if (idx >= wctx.destroyCount || idx >= 512u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid destroy op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.destroys[idx];
+                    res = world.QueueDestroyEntityByUuid(ScriptEntityUuid{c.uuidHigh, c.uuidLow});
+                    break;
+                }
+                case 3u: { // SetParent
+                    if (idx >= wctx.parentCount || idx >= 256u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid parent op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.parents[idx];
+                    res = world.QueueSetParentByUuid(ScriptEntityUuid{c.childHigh, c.childLow},
+                                                     ScriptEntityUuid{c.parentHigh, c.parentLow});
+                    break;
+                }
+                case 4u: { // SetLocalTransform
+                    if (idx >= wctx.transformCount || idx >= 512u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid transform op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.transforms[idx];
+                    res = world.QueueSetLocalTransformByUuid(ScriptEntityUuid{c.uuidHigh, c.uuidLow},
+                                                             ScriptTransform2D{c.x, c.y, c.rotation, c.scaleX, c.scaleY});
+                    break;
+                }
+                case 5u: { // SetEntityProps
+                    if (idx >= wctx.propCount || idx >= 512u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid props op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.props[idx];
+                    ScriptEntityPropsPatch patch{};
+                    patch.kind = c.kind;
+                    patch.flags = c.flags;
+                    patch.vx = c.vx;
+                    patch.vy = c.vy;
+                    patch.width = c.width;
+                    patch.height = c.height;
+                    patch.hp = c.hp;
+                    patch.custom[0] = c.custom0;
+                    patch.custom[1] = c.custom1;
+                    patch.custom[2] = c.custom2;
+                    patch.custom[3] = c.custom3;
+                    res = world.QueueSetEntityPropsByUuid(ScriptEntityUuid{c.uuidHigh, c.uuidLow}, patch);
+                    break;
+                }
+                case 6u: { // StageSpriteVisual
+                    if (idx >= wctx.spriteCount || idx >= 512u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid sprite op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.sprites[idx];
+                    ScriptSpriteVisualDesc desc{};
+                    if (!DecodeShapeKind(c.shape, desc.shape) || !DecodeBlendMode(c.blend, desc.blend) ||
+                        !DecodeSamplerMode(c.sampler, desc.sampler)) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum", oi));
+                        world.LatchScriptFault(res.GetError());
+                        break;
+                    }
+                    desc.textureAssetId = c.textureAssetId;
+                    desc.atlasTileIndex = c.atlasTileIndex;
+                    desc.u0 = c.u0;
+                    desc.v0 = c.v0;
+                    desc.u1 = c.u1;
+                    desc.v1 = c.v1;
+                    desc.useExplicitUv = (c.useExplicitUv != 0);
+                    desc.colorRgba = c.colorRgba;
+                    desc.cornerRadius = c.cornerRadius;
+                    desc.materialSlotId = c.materialSlotId;
+                    desc.zOrder = c.zOrder;
+                    desc.sortLayer = c.sortLayer;
+                    desc.visible = (c.visible != 0);
+                    res = world.StageSpriteVisualByUuid(ScriptEntityUuid{c.uuidHigh, c.uuidLow}, desc);
+                    break;
+                }
+                case 7u: { // StageCameraRequest
+                    if (idx >= wctx.cameraCount || idx >= 16u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid camera op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.cameras[idx];
+                    ScriptCameraRequest req{};
+                    req.x = c.x;
+                    req.y = c.y;
+                    req.zoom = c.zoom;
+                    req.rotation = c.rotation;
+                    req.setPosition = (c.setPosition != 0);
+                    req.setZoom = (c.setZoom != 0);
+                    req.setRotation = (c.setRotation != 0);
+                    req.snapImmediate = (c.snapImmediate != 0);
+                    res = world.StageCameraRequest(req);
+                    break;
+                }
+                case 8u: { // StageVfxEvent
+                    if (idx >= wctx.vfxCount || idx >= 64u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid vfx op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.vfxEvents[idx];
+                    ScriptVfxEventRequest ev{};
+                    ev.effectAssetId = c.effectAssetId;
+                    ev.attachEntityUuid = ScriptEntityUuid{c.attachHigh, c.attachLow};
+                    ev.x = c.x;
+                    ev.y = c.y;
+                    ev.dirX = c.dirX;
+                    ev.dirY = c.dirY;
+                    ev.burstCount = c.burstCount;
+                    ev.tintRgba = c.tintRgba;
+                    ev.scale = c.scale;
+                    res = world.StageVfxEvent(ev);
+                    break;
+                }
+                case 9u: { // WriteField
+                    if (idx >= wctx.fieldWriteCount || idx >= 64u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid field op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.fieldWrites[idx];
+                    if (c.kind == 0u) {
+                        res = world.WriteFieldI64(c.typeGuid, c.fieldId, c.i64Val);
+                    } else if (c.kind == 1u) {
+                        res = world.WriteFieldF64(c.typeGuid, c.fieldId, c.f64Val);
+                    } else {
+                        res = world.WriteFieldBool(c.typeGuid, c.fieldId, c.boolVal != 0);
+                    }
+                    break;
+                }
+                case 10u: { // StageUiBind
+                    if (idx >= wctx.uiBindCount || idx >= 64u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui bind op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.uiBinds[idx];
+                    if (c.kind == 0u) {
+                        res = world.StageUiBindInt32(SafeView(c.modelName), SafeView(c.fieldName), c.i32Val);
+                    } else if (c.kind == 1u) {
+                        res = world.StageUiBindFloat32(SafeView(c.modelName), SafeView(c.fieldName), c.f32Val);
+                    } else if (c.kind == 2u) {
+                        res = world.StageUiBindBool(SafeView(c.modelName), SafeView(c.fieldName), c.boolVal != 0);
+                    } else {
+                        res = world.StageUiBindText(SafeView(c.modelName), SafeView(c.fieldName), SafeView(c.textVal));
+                    }
+                    break;
+                }
+                case 11u: { // StageUiWindow
+                    if (idx >= wctx.uiWindowCount || idx >= 16u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui window op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.uiWindows[idx];
+                    ScriptUiWindowCommand cmd{};
+                    if (!DecodeUiWindowKind(c.kind, cmd.kind) ||
+                        (cmd.kind == ScriptUiWindowCommandKind::Push && !DecodeUiLayerMode(c.layerMode, cmd.layerMode))) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui window enum", oi));
+                        world.LatchScriptFault(res.GetError());
+                        break;
+                    }
+                    cmd.windowId = SafeView(c.windowId);
+                    cmd.rmlAssetOrContent = SafeView(c.rmlAsset);
+                    cmd.styleAssetOrContent = SafeView(c.styleAsset);
+                    cmd.defaultFocusElementId = SafeView(c.defaultFocusId);
+                    cmd.backdropElementId = SafeView(c.backdropId);
+                    cmd.isInlineRml = false;
+                    cmd.isInlineStyle = false;
+                    cmd.handleBackAction = (c.handleBack != 0);
+                    cmd.closeOnBackdropClick = (c.closeOnBackdrop != 0);
+                    res = world.StageUiWindowCommand(cmd);
+                    break;
+                }
+                case 12u: { // StageLocaleSwitch
+                    if (idx >= wctx.localeSwitchCount || idx >= 8u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid locale op index", oi));
+                        break;
+                    }
+                    res = world.StageLocaleSwitch(SafeView(wctx.localeSwitches[idx]));
+                    break;
+                }
+                case 13u: { // RequestLevelSwitch
+                    if (idx >= wctx.lifecycleCmdCount || idx >= 8u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid lifecycle op index", oi));
+                        break;
+                    }
+                    const auto& c = wctx.lifecycleCmds[idx];
+                    res = world.RequestLevelSwitch(c.targetLevelId, SafeView(c.targetSceneName));
+                    break;
+                }
+                case 14u: { // RequestRestart
+                    res = world.RequestRestart();
+                    break;
+                }
+                case 15u: { // RequestSetPaused
+                    if (idx >= wctx.lifecycleCmdCount || idx >= 8u) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid pause op index", oi));
+                        break;
+                    }
+                    res = world.RequestSetPaused(wctx.lifecycleCmds[idx].pauseState != 0);
+                    break;
+                }
+                default:
+                    res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "unknown NanoAOT op kind", oi));
+                    world.LatchScriptFault(res.GetError());
+                    break;
+            }
+
+            if (res.IsErr()) {
+                CopyBoundedView(lastDiag, sizeof(lastDiag), res.GetError().message);
+                return res;
+            }
+        }
+
+        const ScriptErrorLatch latch = world.ErrorLatch();
+        if (latch.hasError) {
+            CopyBoundedView(lastDiag, sizeof(lastDiag), latch.firstError.message);
+            return Result<void>::Failure(latch.firstError);
+        }
+
+        // Commit local mirror of typed persistent fields after all world ops succeeded.
+        const uint32_t commitCount = wctx.fieldCount <= kMaxScriptFields ? wctx.fieldCount : kMaxScriptFields;
+        for (uint32_t i = 0u; i < commitCount; ++i) {
+            fieldKinds[i] = wctx.fieldKinds[i];
+            fieldF64[i] = wctx.fieldF64[i];
+            fieldBool[i] = wctx.fieldBool[i];
+            fields[i] = ScriptFieldKV{wctx.fieldIds[i],
+                                      wctx.fieldKinds[i] == 2u ? static_cast<int64_t>(wctx.fieldBool[i])
+                                                               : wctx.fieldI64[i]};
+            if (wctx.fieldKinds[i] == 1u) {
+                memcpy(&fields[i].value, &wctx.fieldF64[i], sizeof(double));
+            }
+        }
+        fieldCount = commitCount;
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+        return Result<void>::Success();
+    }
+
+    template <typename TWorldCtx, bool IsReset>
+    Result<void> RunWorldEntry(IScriptWorldContext& world) noexcept {
+        TWorldCtx* wctx = EnsureWorldCtx<TWorldCtx>();
+        if (wctx == nullptr) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT Runtime2DWorldCtx alloc failed");
+            const Error err = MakeAotScriptError(ErrorCode::OutOfMemory, "NanoAOT world ctx OOM", 42u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+        Result<void> popRes = PopulateWorldCtx(world, *wctx);
+        if (popRes.IsErr()) {
+            CopyBoundedView(lastDiag, sizeof(lastDiag), popRes.GetError().message);
+            if (!world.ErrorLatch().hasError) {
+                world.LatchScriptFault(popRes.GetError());
+            }
+            return popRes;
+        }
+
+        InvocationCleanup cleanup{recycleInvocationHeaps ? ctx : nullptr};
+        jmp_buf env;
+        jmp_buf* prev = ctx->throwBuf;
+        ctx->throwBuf = &env;
+        ctx->exception = nullptr;
+
+        bool panicked = false;
+        if (setjmp(env) == 0) {
+            if constexpr (IsReset) {
+                if constexpr (kHasWorldReset) {
+                    InvokeOptionalReset(*ctx, *wctx);
+                }
+            } else {
+                ctx->on_step(*wctx);
+            }
+            if (ctx->exception != nullptr) {
+                panicked = true;
+            }
+        } else {
+            panicked = true;
+        }
+        ctx->throwBuf = prev;
+
+        if (panicked) {
+            const char* exc = ctx->exception;
+            const char* fallbackMsg = IsReset ? "daScript nano-aot world reset exception"
+                                              : "daScript nano-aot world step exception";
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), (exc != nullptr && exc[0] != '\0') ? exc : fallbackMsg);
+            ctx->exception = nullptr;
+            const Error err = MakeAotScriptError(ErrorCode::InvalidState, fallbackMsg, 43u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+
+        return ReplayWorldOps(world, *wctx);
+    }
+
+    template <typename TLegacyCtx>
+    Result<void> RunLegacyStep(const ScriptTickInput& input, ScriptTickOutput& out) noexcept {
+        if (fieldCount > kMaxScriptFields) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "corrupted script field count");
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "corrupted script field count", 10u));
+        }
+
+        TLegacyCtx dasCtx{};
+        memset(&dasCtx, 0, sizeof(dasCtx));
+        dasCtx.simTick = input.simTick;
+        dasCtx.moveX = input.moveX;
+        dasCtx.moveY = input.moveY;
+        dasCtx.levelId = input.levelId;
+        dasCtx.jumpPressed = input.jumpPressed ? 1 : 0;
+        dasCtx.primaryPressed = input.primaryPressed ? 1 : 0;
+        dasCtx.secondaryPressed = input.secondaryPressed ? 1 : 0;
+        dasCtx.uiActionClicked = input.uiActionClicked ? 1 : 0;
+        dasCtx.fieldCount = fieldCount;
+        for (uint32_t i = 0u; i < fieldCount; ++i) {
+            dasCtx.fieldIds[i] = fields[i].fieldId;
+            dasCtx.fieldValues[i] = fields[i].value;
+        }
+        CopySchemaDefaults(dasCtx);
+        dasCtx.speedMultiplier = 1.0f;
+
+        InvocationCleanup cleanup{recycleInvocationHeaps ? ctx : nullptr};
+        jmp_buf env;
+        jmp_buf* prev = ctx->throwBuf;
+        ctx->throwBuf = &env;
+        ctx->exception = nullptr;
+
+        bool panicked = false;
+        if (setjmp(env) == 0) {
+            ctx->on_step(dasCtx);
+            if (ctx->exception != nullptr) {
+                panicked = true;
+            }
+        } else {
+            panicked = true;
+        }
+        ctx->throwBuf = prev;
+
+        if (panicked) {
+            const char* exc = ctx->exception;
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
+                            (exc != nullptr && exc[0] != '\0') ? exc : "daScript nano-aot runtime exception");
+            ctx->exception = nullptr;
+            out = ScriptTickOutput{};
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "daScript nano-aot runtime exception", 11u));
+        }
+
+        if (dasCtx.fieldCount > kMaxScriptFields) {
+            out = ScriptTickOutput{};
+            return FieldCapacityFailure();
+        }
+        const uint32_t rawCount = dasCtx.fieldCount;
+        for (uint32_t i = 0u; i < rawCount; ++i) {
+            const uint64_t fid = dasCtx.fieldIds[i];
+            for (uint32_t j = 0u; j < i; ++j) {
+                if (dasCtx.fieldIds[j] == fid) {
+                    out = ScriptTickOutput{};
+                    CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "duplicate script fieldId in Step");
+                    return Result<void>::Failure(
+                        MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in Step", i));
+                }
+            }
+            if (IsTombstoneField(fid)) {
+                out = ScriptTickOutput{};
+                return FieldSchemaFailure(fid, "tombstoned script fieldId rejected in Step");
+            }
+            if (hasFieldSchema && !IsAllowedField(fid)) {
+                out = ScriptTickOutput{};
+                return FieldSchemaFailure(fid, "undeclared script fieldId rejected in Step");
+            }
+            if (hasRichSchema) {
+                const ScriptFieldDesc* desc = FindSchemaField(schema, fid);
+                if (desc == nullptr) {
+                    out = ScriptTickOutput{};
+                    return FieldSchemaFailure(fid, "undeclared script fieldId rejected in Step");
+                }
+                if ((desc->flags & ScriptFieldWritable) == 0u) {
+                    out = ScriptTickOutput{};
+                    return FieldSchemaFailure(fid, "read-only script fieldId write rejected in Step");
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < rawCount; ++i) {
+            fields[i] = ScriptFieldKV{dasCtx.fieldIds[i], dasCtx.fieldValues[i]};
+        }
+        fieldCount = rawCount;
+
+        out.scoreDelta = dasCtx.scoreDelta;
+        out.progressDelta = dasCtx.progressDelta;
+        out.speedMultiplier = (dasCtx.speedMultiplier > 0.0f && dasCtx.speedMultiplier <= 10.0f) ? dasCtx.speedMultiplier : 1.0f;
+        out.scriptVersion = version;
+        out.requestLevelAdvance = (dasCtx.requestLevelAdvance != 0);
+        out.statusUpdated = (dasCtx.statusUpdated != 0);
+        if (out.statusUpdated) {
+            CopyBoundedUtf8(out.statusUtf8, sizeof(out.statusUtf8), dasCtx.statusText);
+        }
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+        return Result<void>::Success();
+    }
+
+    template <typename TLegacyCtx>
+    Result<void> RunLegacyReset() noexcept {
+        TLegacyCtx dasCtx{};
+        memset(&dasCtx, 0, sizeof(dasCtx));
+        CopySchemaDefaults(dasCtx);
+        dasCtx.speedMultiplier = 1.0f;
+
+        InvocationCleanup cleanup{recycleInvocationHeaps ? ctx : nullptr};
+        jmp_buf env;
+        jmp_buf* prev = ctx->throwBuf;
+        ctx->throwBuf = &env;
+        ctx->exception = nullptr;
+
+        bool panicked = false;
+        if (setjmp(env) == 0) {
+            InvokeOptionalReset(*ctx, dasCtx);
+            if (ctx->exception != nullptr) {
+                panicked = true;
+            }
+        } else {
+            panicked = true;
+        }
+        ctx->throwBuf = prev;
+
+        if (panicked) {
+            const char* exc = ctx->exception;
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
+                            (exc != nullptr && exc[0] != '\0') ? exc : "daScript nano-aot reset exception");
+            ctx->exception = nullptr;
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "daScript nano-aot reset exception", 15u));
+        }
+
+        if (dasCtx.fieldCount > kMaxScriptFields) {
+            return FieldCapacityFailure();
+        }
+        const uint32_t commitCount = dasCtx.fieldCount;
+        ScriptFieldKV candidate[kMaxScriptFields]{};
+        for (uint32_t i = 0u; i < commitCount; ++i) {
+            const uint64_t fid = dasCtx.fieldIds[i];
+            for (uint32_t j = 0u; j < i; ++j) {
+                if (candidate[j].fieldId == fid) {
+                    CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "duplicate script fieldId in Reset");
+                    return Result<void>::Failure(
+                        MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in Reset", i));
+                }
+            }
+            if (IsTombstoneField(fid)) {
+                return FieldSchemaFailure(fid, "tombstoned script fieldId rejected in Reset");
+            }
+            if (hasFieldSchema && !IsAllowedField(fid)) {
+                return FieldSchemaFailure(fid, "undeclared script fieldId rejected in Reset");
+            }
+            if (hasRichSchema) {
+                const ScriptFieldDesc* desc = FindSchemaField(schema, fid);
+                if (desc == nullptr) {
+                    return FieldSchemaFailure(fid, "undeclared script fieldId rejected in Reset");
+                }
+                if ((desc->flags & ScriptFieldWritable) == 0u) {
+                    return FieldSchemaFailure(fid, "read-only script fieldId write rejected in Reset");
+                }
+            }
+            candidate[i] = ScriptFieldKV{fid, dasCtx.fieldValues[i]};
+        }
+        for (uint32_t i = 0u; i < commitCount; ++i) {
+            fields[i] = candidate[i];
+        }
+        fieldCount = commitCount;
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+        return Result<void>::Success();
+    }
 };
 
 NanoAotScriptHost2D::~NanoAotScriptHost2D() {
@@ -276,10 +1223,16 @@ Result<void> NanoAotScriptHost2D::Initialize(AllocatorContext allocator) noexcep
         return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfMemory, "NanoAotScriptHostImpl alloc failed", 2u));
     }
     m_allocator = allocator;
-    m_impl = new (mem) NanoAotScriptHostImpl();
+    m_impl = new (mem) NanoAotScriptHostImpl(allocator);
     if (m_impl->ctx == nullptr) {
         Shutdown();
         return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfMemory, "Nano AOT context alloc failed", 3u));
+    }
+    if constexpr (kHasWorldStep) {
+        if (m_impl->EnsureWorldCtx<GenWorldCtx>() == nullptr) {
+            Shutdown();
+            return Result<void>::Failure(MakeAotScriptError(ErrorCode::OutOfMemory, "Nano AOT world ctx alloc failed", 3u));
+        }
     }
     return Result<void>::Success();
 }
@@ -295,6 +1248,36 @@ void NanoAotScriptHost2D::Shutdown() noexcept {
 
 bool NanoAotScriptHost2D::IsInitialized() const noexcept {
     return m_impl != nullptr && m_impl->ctx != nullptr;
+}
+
+bool NanoAotScriptHost2D::SupportsWorldContext() const noexcept {
+    return IsInitialized() && kHasWorldStep;
+}
+
+Result<void> NanoAotScriptHost2D::ResetWorld(IScriptWorldContext& world) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 40u));
+    }
+    if constexpr (kHasWorldStep) {
+        return m_impl->RunWorldEntry<GenWorldCtx, true>(world);
+    } else {
+        (void)world;
+        return Result<void>::Failure(
+            MakeAotScriptError(ErrorCode::UnsupportedPlatform, "compiled NanoAOT script does not implement Runtime2DWorldCtx", 40u));
+    }
+}
+
+Result<void> NanoAotScriptHost2D::StepWorld(IScriptWorldContext& world) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 40u));
+    }
+    if constexpr (kHasWorldStep) {
+        return m_impl->RunWorldEntry<GenWorldCtx, false>(world);
+    } else {
+        (void)world;
+        return Result<void>::Failure(
+            MakeAotScriptError(ErrorCode::UnsupportedPlatform, "compiled NanoAOT script does not implement Runtime2DWorldCtx", 40u));
+    }
 }
 
 Result<void> NanoAotScriptHost2D::VerifyStaticProgramIdentity(StringView programId,
@@ -466,106 +1449,13 @@ Result<void> NanoAotScriptHost2D::Step(const ScriptTickInput& input, ScriptTickO
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 10u));
     }
-    if (m_impl->fieldCount > kMaxScriptFields) {
-        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "corrupted script field count");
-        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "corrupted script field count", 10u));
-    }
-
-    // Commit the candidate only after checking for script panic and field overflow.
-    GenCtx dasCtx{};
-    memset(&dasCtx, 0, sizeof(dasCtx));
-    dasCtx.simTick = input.simTick;
-    dasCtx.moveX = input.moveX;
-    dasCtx.moveY = input.moveY;
-    dasCtx.levelId = input.levelId;
-    dasCtx.jumpPressed = input.jumpPressed ? 1 : 0;
-    dasCtx.primaryPressed = input.primaryPressed ? 1 : 0;
-    dasCtx.secondaryPressed = input.secondaryPressed ? 1 : 0;
-    dasCtx.uiActionClicked = input.uiActionClicked ? 1 : 0;
-    dasCtx.fieldCount = m_impl->fieldCount;
-    for (uint32_t i = 0u; i < m_impl->fieldCount; ++i) {
-        dasCtx.fieldIds[i] = m_impl->fields[i].fieldId;
-        dasCtx.fieldValues[i] = m_impl->fields[i].value;
-    }
-    m_impl->CopySchemaDefaults(dasCtx);
-    dasCtx.speedMultiplier = 1.0f;
-
-    jmp_buf env;
-    jmp_buf* prev = m_impl->ctx->throwBuf;
-    m_impl->ctx->throwBuf = &env;
-    m_impl->ctx->exception = nullptr;
-
-    bool panicked = false;
-    if (setjmp(env) == 0) {
-        m_impl->ctx->on_step(dasCtx);
-        if (m_impl->ctx->exception != nullptr) {
-            panicked = true;
-        }
+    if constexpr (kHasLegacyStep) {
+        return m_impl->RunLegacyStep<GenLegacyCtx>(input, out);
     } else {
-        panicked = true;
+        (void)input;
+        return Result<void>::Failure(
+            MakeAotScriptError(ErrorCode::UnsupportedPlatform, "compiled NanoAOT script requires StepWorld(IScriptWorldContext)", 10u));
     }
-    m_impl->ctx->throwBuf = prev;
-
-    if (panicked) {
-        const char* exc = m_impl->ctx->exception;
-        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
-                        (exc != nullptr && exc[0] != '\0') ? exc : "daScript nano-aot runtime exception");
-        m_impl->ctx->exception = nullptr;
-        out = ScriptTickOutput{};
-        return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "daScript nano-aot runtime exception", 11u));
-    }
-
-    if (dasCtx.fieldCount > kMaxScriptFields) {
-        out = ScriptTickOutput{};
-        return m_impl->FieldCapacityFailure();
-    }
-    const uint32_t rawCount = dasCtx.fieldCount;
-    for (uint32_t i = 0u; i < rawCount; ++i) {
-        const uint64_t fid = dasCtx.fieldIds[i];
-        for (uint32_t j = 0u; j < i; ++j) {
-            if (dasCtx.fieldIds[j] == fid) {
-                out = ScriptTickOutput{};
-                CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "duplicate script fieldId in Step");
-                return Result<void>::Failure(
-                    MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in Step", i));
-            }
-        }
-        if (m_impl->IsTombstoneField(fid)) {
-            out = ScriptTickOutput{};
-            return m_impl->FieldSchemaFailure(fid, "tombstoned script fieldId rejected in Step");
-        }
-        if (m_impl->hasFieldSchema && !m_impl->IsAllowedField(fid)) {
-            out = ScriptTickOutput{};
-            return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Step");
-        }
-        if (m_impl->hasRichSchema) {
-            const ScriptFieldDesc* desc = FindSchemaField(m_impl->schema, fid);
-            if (desc == nullptr) {
-                out = ScriptTickOutput{};
-                return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Step");
-            }
-            if ((desc->flags & ScriptFieldWritable) == 0u) {
-                out = ScriptTickOutput{};
-                return m_impl->FieldSchemaFailure(fid, "read-only script fieldId write rejected in Step");
-            }
-        }
-    }
-    for (uint32_t i = 0u; i < rawCount; ++i) {
-        m_impl->fields[i] = ScriptFieldKV{dasCtx.fieldIds[i], dasCtx.fieldValues[i]};
-    }
-    m_impl->fieldCount = rawCount;
-
-    out.scoreDelta = dasCtx.scoreDelta;
-    out.progressDelta = dasCtx.progressDelta;
-    out.speedMultiplier = (dasCtx.speedMultiplier > 0.0f && dasCtx.speedMultiplier <= 10.0f) ? dasCtx.speedMultiplier : 1.0f;
-    out.scriptVersion = m_impl->version;
-    out.requestLevelAdvance = (dasCtx.requestLevelAdvance != 0);
-    out.statusUpdated = (dasCtx.statusUpdated != 0);
-    if (out.statusUpdated) {
-        CopyBoundedUtf8(out.statusUtf8, sizeof(out.statusUtf8), dasCtx.statusText);
-    }
-    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
-    return Result<void>::Success();
 }
 
 Result<void> NanoAotScriptHost2D::ExportState(Span<ScriptFieldKV> outFields, uint32_t& outCount) const noexcept {
@@ -631,6 +1521,10 @@ Result<void> NanoAotScriptHost2D::ImportState(Span<const ScriptFieldKV> fields) 
     }
     for (uint32_t i = 0u; i < n; ++i) {
         m_impl->fields[i] = candidate[i];
+        // A restored ScriptFieldKV carries raw bits, without an i64/f64/bool discriminator.
+        m_impl->fieldKinds[i] = 3u;
+        m_impl->fieldF64[i] = 0.0;
+        m_impl->fieldBool[i] = candidate[i].value != 0 ? 1 : 0;
     }
     m_impl->fieldCount = n;
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
@@ -641,76 +1535,13 @@ Result<void> NanoAotScriptHost2D::Reset() noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "NanoAotScriptHost2D not initialized", 15u));
     }
-    if constexpr (HasOnReset<GenStandalone, GenCtx>) {
-        GenCtx dasCtx{};
-        memset(&dasCtx, 0, sizeof(dasCtx));
-        m_impl->CopySchemaDefaults(dasCtx);
-        dasCtx.speedMultiplier = 1.0f;
-
-        jmp_buf env;
-        jmp_buf* prev = m_impl->ctx->throwBuf;
-        m_impl->ctx->throwBuf = &env;
-        m_impl->ctx->exception = nullptr;
-
-        bool panicked = false;
-        if (setjmp(env) == 0) {
-            m_impl->ctx->on_reset(dasCtx);
-            if (m_impl->ctx->exception != nullptr) {
-                panicked = true;
-            }
-        } else {
-            panicked = true;
-        }
-        m_impl->ctx->throwBuf = prev;
-
-        if (panicked) {
-            const char* exc = m_impl->ctx->exception;
-            CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
-                            (exc != nullptr && exc[0] != '\0') ? exc : "daScript nano-aot reset exception");
-            m_impl->ctx->exception = nullptr;
-            return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidState, "daScript nano-aot reset exception", 15u));
-        }
-
-        if (dasCtx.fieldCount > kMaxScriptFields) {
-            return m_impl->FieldCapacityFailure();
-        }
-        const uint32_t commitCount = dasCtx.fieldCount;
-        ScriptFieldKV candidate[kMaxScriptFields]{};
-        for (uint32_t i = 0u; i < commitCount; ++i) {
-            const uint64_t fid = dasCtx.fieldIds[i];
-            for (uint32_t j = 0u; j < i; ++j) {
-                if (candidate[j].fieldId == fid) {
-                    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "duplicate script fieldId in Reset");
-                    return Result<void>::Failure(
-                        MakeAotScriptError(ErrorCode::AlreadyExists, "duplicate script fieldId in Reset", i));
-                }
-            }
-            if (m_impl->IsTombstoneField(fid)) {
-                return m_impl->FieldSchemaFailure(fid, "tombstoned script fieldId rejected in Reset");
-            }
-            if (m_impl->hasFieldSchema && !m_impl->IsAllowedField(fid)) {
-                return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Reset");
-            }
-            if (m_impl->hasRichSchema) {
-                const ScriptFieldDesc* desc = FindSchemaField(m_impl->schema, fid);
-                if (desc == nullptr) {
-                    return m_impl->FieldSchemaFailure(fid, "undeclared script fieldId rejected in Reset");
-                }
-                if ((desc->flags & ScriptFieldWritable) == 0u) {
-                    return m_impl->FieldSchemaFailure(fid, "read-only script fieldId write rejected in Reset");
-                }
-            }
-            candidate[i] = ScriptFieldKV{fid, dasCtx.fieldValues[i]};
-        }
-        for (uint32_t i = 0u; i < commitCount; ++i) {
-            m_impl->fields[i] = candidate[i];
-        }
-        m_impl->fieldCount = commitCount;
+    if constexpr (kHasLegacyReset) {
+        return m_impl->RunLegacyReset<GenLegacyCtx>();
     } else {
         m_impl->fieldCount = 0u;
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+        return Result<void>::Success();
     }
-    CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
-    return Result<void>::Success();
 }
 
 uint32_t NanoAotScriptHost2D::CurrentVersion() const noexcept {

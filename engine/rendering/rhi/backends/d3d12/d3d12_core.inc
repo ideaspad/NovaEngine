@@ -1,0 +1,456 @@
+// Private implementation, included only by d3d12_device.cpp.
+D3D12Device::D3D12Device(AllocatorContext allocator) noexcept
+    : DeviceBase(allocator, {BackendType::D3D12, DeviceTier::Tier1}, {}) {
+    m_ready = m_initialized;
+    m_initialized = false;
+}
+Result<void> D3D12Device::Open(D3D12Surface& surface, D3D12Diagnostics& diagnostics, bool validation) {
+    if (!m_ready || m_impl || surface.State() == SurfaceState::Lost)
+        return Fail("invalid D3D12 startup");
+    void* mem = m_allocator.AllocateRaw(sizeof(Impl), alignof(Impl));
+    if (!mem)
+        return Fail("device allocation", ErrorCode::OutOfMemory);
+    diagnostics = {};
+    m_impl = new (mem) Impl{*this, surface, diagnostics};
+    auto r = m_impl->Init(validation);
+    m_initialized = r.IsOk();
+    return r;
+}
+D3D12Device::~D3D12Device() {
+    if (!m_impl)
+        return;
+    auto& p = *m_impl;
+    if (m_initialized && !IsLost())
+        (void)WaitIdle();
+    EnqueueAllDeferredForTeardown();
+    for (auto& f : p.frames) {
+        Drop(f.list);
+        Drop(f.allocator);
+        Drop(f.views.heap);
+        Drop(f.samplers.heap);
+        Drop(f.staging);
+    }
+    for (auto& obj : p.objects)
+        if (obj.raw)
+            p.Release(obj);
+    Drop(p.chain);
+    Drop(p.dsv.heap);
+    Drop(p.rtv.heap);
+    Drop(p.queue);
+    Drop(p.fence);
+    if (p.event)
+        CloseHandle(p.event);
+    p.Audit();
+    Drop(p.info);
+    Drop(p.dev);
+    Drop(p.factory);
+    p.~Impl();
+    m_allocator.DeallocateRaw(m_impl, sizeof(Impl), alignof(Impl));
+}
+Result<void> D3D12Device::Impl::Status(HRESULT hr, const char* origin) {
+    if (SUCCEEDED(hr))
+        return Ok();
+    if (dev && (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                FAILED(dev->GetDeviceRemovedReason())))
+        owner.MarkDeviceLost(ErrorCode::DeviceLost);
+    return Fail(origin,
+                owner.IsLost()        ? ErrorCode::DeviceLost
+                : hr == E_OUTOFMEMORY ? ErrorCode::OutOfMemory
+                                      : ErrorCode::InternalError,
+                static_cast<u32>(hr));
+}
+void D3D12Device::OnDeviceLostMarked(ErrorCode) noexcept {
+    auto& p = *m_impl;
+    p.log.removedReason = p.dev->GetDeviceRemovedReason();
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (p.log.validation && SUCCEEDED(p.dev->QueryInterface(IID_PPV_ARGS(&dred)))) {
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT data{};
+        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&data))) {
+            for (auto* entry = data.pHeadAutoBreadcrumbNode; entry; entry = entry->pNext)
+                ++p.log.dredBreadcrumbs;
+        }
+        D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)))
+            p.log.faultAddress = fault.PageFaultVA;
+        Drop(dred);
+    }
+#endif
+}
+void D3D12Device::Impl::Audit() {
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (!info)
+        return;
+    alignas(D3D12_MESSAGE) u8 mem[2048]{};
+    for (u64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(mem);
+        SIZE_T bytes = sizeof(mem);
+        if (FAILED(info->GetMessage(i, msg, &bytes))) {
+            ++log.errors;
+            continue;
+        }
+        if (msg->Severity <= D3D12_MESSAGE_SEVERITY_ERROR)
+            ++log.errors;
+        else if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING)
+            ++log.warnings;
+        if (msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING)
+            OutputDebugStringA(msg->pDescription);
+    }
+    info->ClearStoredMessages();
+#endif
+}
+FormatCapabilities D3D12Device::GetFormatCapabilities(Format format) const noexcept {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT data{NativeFormat(format)};
+    if (!m_impl || !m_impl->dev || !data.Format ||
+        FAILED(m_impl->dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &data, sizeof(data))))
+        return {};
+    auto caps = DeviceBase::GetFormatCapabilities(format);
+    caps.msaaSampleMask &= 1u;
+    caps.storage = false;
+    caps.sampled &= (data.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0;
+    caps.linearFilter &= caps.sampled;
+    caps.renderAttachment &= (data.Support1 & (IsDepthFormat(format) ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL
+                                                                     : D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) != 0;
+    caps.blendable &= (data.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
+    return caps;
+}
+Result<void> D3D12Device::Impl::Init(bool validation) {
+    if (validation) {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+        return Fail("validation requires a development build", ErrorCode::UnsupportedPlatform);
+#else
+        ID3D12Debug1* debug = nullptr;
+        const HRESULT debugHr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug));
+        if (FAILED(debugHr)) {
+            return Fail("D3D12 Debug Layer and GBV unavailable", ErrorCode::UnsupportedPlatform,
+                        static_cast<u32>(debugHr));
+        }
+        debug->EnableDebugLayer();
+        debug->SetEnableGPUBasedValidation(TRUE);
+        Drop(debug);
+        ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
+        const HRESULT dredHr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
+        if (FAILED(dredHr)) {
+            return Fail("DRED unavailable", ErrorCode::UnsupportedPlatform, static_cast<u32>(dredHr));
+        }
+        settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        Drop(settings);
+#endif
+    }
+    HRESULT hr = CreateDXGIFactory2(validation ? DXGI_CREATE_FACTORY_DEBUG : 0, IID_PPV_ARGS(&factory));
+    if (FAILED(hr))
+        return Status(hr, "DXGI factory");
+    for (u32 i = 0;; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        hr = factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter));
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr))
+            return Status(hr, "DXGI adapter enumeration");
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+            FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)))) {
+            Drop(adapter);
+            continue;
+        }
+        Drop(adapter);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_0};
+        if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts)))) {
+            log.bindingTier = static_cast<u32>(opts.ResourceBindingTier);
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, log.adapter, sizeof(log.adapter), nullptr, nullptr);
+            if (log.bindingTier >= 2 &&
+                SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_0 &&
+                owner.GetFormatCapabilities(Format::RGBA8Unorm).renderAttachment &&
+                owner.GetFormatCapabilities(Format::BGRA8Unorm).renderAttachment &&
+                owner.GetFormatCapabilities(Format::D32Float).renderAttachment &&
+                owner.GetFormatCapabilities(Format::D24UnormS8Uint).renderAttachment)
+                break;
+        }
+        Drop(dev);
+    }
+    if (!dev)
+        return Fail("hardware FL12_0 SM6 Tier2 RGBA8/BGRA8 D32 D24S8 required", ErrorCode::UnsupportedPlatform);
+    if (validation) {
+        hr = dev->QueryInterface(IID_PPV_ARGS(&info));
+        if (FAILED(hr))
+            return Fail("InfoQueue unavailable", ErrorCode::InvalidState, static_cast<u32>(hr));
+    }
+    log.validation = validation;
+    D3D12_COMMAND_QUEUE_DESC q{};
+    hr = dev->CreateCommandQueue(&q, IID_PPV_ARGS(&queue));
+    if (SUCCEEDED(hr))
+        hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    if (SUCCEEDED(hr))
+        hr = rtv.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kSlots, false);
+    if (SUCCEEDED(hr))
+        hr = dsv.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kSlots, false);
+    if (FAILED(hr))
+        return Status(hr, "D3D12 queue/fence/attachment heap");
+    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event)
+        return Fail("fence event");
+    for (auto& f : frames) {
+        hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocator));
+        if (SUCCEEDED(hr))
+            hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, f.allocator, nullptr, IID_PPV_ARGS(&f.list));
+        if (SUCCEEDED(hr))
+            hr = f.list->Close();
+        if (SUCCEEDED(hr))
+            hr = f.views.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kResources, true);
+        if (SUCCEEDED(hr))
+            hr = f.samplers.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplers, true);
+        if (FAILED(hr))
+            return Status(hr, "D3D12 frame creation");
+    }
+    owner.m_caps.limits.maxUniformBufferBindingSize = 65536;
+    owner.m_caps.limits.maxTextureDimension2D = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    owner.m_caps.limits.maxTextureArrayLayers = 1;
+    return Ok();
+}
+
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#error This probe is restricted to the standalone D3D12 recovery test.
+#endif
+Result<void> D3D12Device::RemoveLocalTestDevice() {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return ready;
+    auto& p = *m_impl;
+    DWORD process = 0;
+    const HWND window = static_cast<HWND>(p.surface.Window());
+    if (GetWindowThreadProcessId(window, &process) != GetCurrentThreadId() || process != GetCurrentProcessId() ||
+        IsWindowVisible(window) || !p.chain || !p.log.presents || p.acquired.valid)
+        return Fail("expected a private idle test window");
+    auto idle = WaitIdle();
+    if (idle.IsErr())
+        return idle;
+    ID3D12Device5* local = nullptr;
+    const HRESULT hr = p.dev->QueryInterface(IID_PPV_ARGS(&local));
+    if (FAILED(hr))
+        return Fail("ID3D12Device5 unavailable", ErrorCode::UnsupportedPlatform, static_cast<u32>(hr));
+    // Let the ordinary Poll path observe fence completion. Never mark loss on the test's behalf.
+    local->RemoveDevice();
+    Drop(local);
+    return Ok();
+}
+#endif
+
+void D3D12Device::Poll() noexcept {
+    if (!m_initialized || IsLost())
+        return;
+    auto& p = *m_impl;
+    const u64 completed = p.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        MarkDeviceLost(ErrorCode::DeviceLost);
+        return;
+    }
+    for (auto& s : p.signals) {
+        if (s.serial <= completed && s.token > m_completedValue)
+            SetCompletedSubmissionValue(s.token);
+    }
+    DeviceBase::Poll();
+}
+Result<void> D3D12Device::Impl::Wait(u64 value) {
+    owner.Poll();
+    if (owner.IsLost())
+        return Fail("device removed", ErrorCode::DeviceLost);
+    if (fence->GetCompletedValue() < value) {
+        ++log.fenceWaits;
+        HRESULT hr = fence->SetEventOnCompletion(value, event);
+        if (FAILED(hr))
+            return Status(hr, "SetEventOnCompletion");
+        if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0 || fence->GetCompletedValue() < value) {
+            owner.MarkDeviceLost(ErrorCode::DeviceLost);
+            return Fail("fence timeout", ErrorCode::DeviceLost);
+        }
+    }
+    owner.Poll();
+    if (owner.IsLost())
+        return Fail("device removed", ErrorCode::DeviceLost);
+    Audit();
+    return Ok();
+}
+Result<void> D3D12Device::WaitIdle() {
+    auto r = EnsureOperational();
+    if (r.IsErr())
+        return r;
+    auto& p = *m_impl;
+    HRESULT hr = p.queue->Signal(p.fence, ++p.serial);
+    if (FAILED(hr))
+        return p.Status(hr, "idle signal");
+    return p.Wait(p.serial);
+}
+void D3D12Device::Impl::Release(Native& n) {
+    Drop(n.resource);
+    Drop(n.pso);
+    Drop(n.root);
+    if (n.shadow)
+        owner.m_allocator.DeallocateRaw(n.shadow, n.bytes, 16);
+    if (n.block) {
+        --log.allocations;
+        n.block->mask &= ~n.mask;
+        if (!n.block->mask) {
+            Drop(n.block->heap);
+            --log.memoryBlocks;
+        }
+    }
+    n = {};
+}
+void D3D12Device::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
+    if (!m_impl || (kind != ResourceKind::Texture && kind != ResourceKind::Buffer &&
+                    kind != ResourceKind::PipelineLayout && kind != ResourceKind::RenderPipeline))
+        return;
+    if (auto* n = m_impl->Find(kind, raw))
+        m_impl->Release(*n);
+}
+Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags) {
+    const auto size = dev->GetResourceAllocationInfo(0, 1, &desc);
+    if (size.SizeInBytes == UINT64_MAX || size.Alignment != kGranule)
+        return Fail("unsupported allocation");
+    const u64 pages = Align(size.SizeInBytes, kGranule) / kGranule;
+    const u64 bits = pages >= 64 ? UINT64_MAX : (UINT64_C(1) << pages) - 1;
+    HeapBlock* empty = nullptr;
+    u32 offset = 0;
+    for (auto& block : blocks) {
+        if (!block.heap) {
+            if (!empty)
+                empty = &block;
+            continue;
+        }
+        if (block.flags != flags)
+            continue;
+        for (u32 i = 0; i + pages <= 64; ++i) {
+            if (!(block.mask & (bits << i))) {
+                n.block = &block;
+                offset = i;
+                break;
+            }
+        }
+        if (n.block)
+            break;
+    }
+    if (!n.block) {
+        if (!empty)
+            return Fail("heap block limit", ErrorCode::OutOfCapacity);
+        D3D12_HEAP_DESC h{};
+        h.SizeInBytes = (pages > 64 ? pages : 64) * kGranule;
+        h.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        h.Flags = flags;
+        auto hr = dev->CreateHeap(&h, IID_PPV_ARGS(&empty->heap));
+        if (FAILED(hr))
+            return Status(hr, "CreateHeap");
+        empty->flags = flags;
+        ++log.memoryBlocks;
+        n.block = empty;
+    }
+    n.mask = bits << offset;
+    n.block->mask |= n.mask;
+    ++log.allocations;
+    auto hr = dev->CreatePlacedResource(n.block->heap, offset * kGranule, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                        IID_PPV_ARGS(&n.resource));
+    return Status(hr, "CreatePlacedResource");
+}
+Result<BufferHandle> D3D12Device::CreateBuffer(const BufferDesc& d) {
+    auto h = DeviceBase::CreateBuffer(d);
+    if (h.IsErr())
+        return h;
+    auto* n = m_impl->Find(ResourceKind::Buffer, h.Value().value, true);
+    if (n) {
+        n->bytes = Align(d.size, 256);
+        n->shadow = static_cast<u8*>(m_allocator.AllocateRaw(n->bytes, 16));
+        if (n->shadow) {
+            memset(n->shadow, 0, n->bytes);
+            auto r = m_impl->Allocate(*n, BufferResource(n->bytes), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+            if (r.IsOk())
+                return h;
+            (void)DestroyBuffer(h.Value());
+            return Result<BufferHandle>::Failure(r.GetError());
+        }
+    }
+    (void)DestroyBuffer(h.Value());
+    return Fail<BufferHandle>("buffer storage unavailable", ErrorCode::OutOfMemory);
+}
+Result<void> D3D12Device::WriteBuffer(BufferHandle h, u64 offset, Span<const u8> bytes) {
+    auto d = GetBufferDesc(h);
+    if (d.IsErr())
+        return Result<void>::Failure(d.GetError());
+    auto* n = m_impl->Find(ResourceKind::Buffer, h.value);
+    if (!n || !bytes.Data() || !bytes.Size() || (n->gpuWritten && (offset || bytes.Size() != d.Value().size)))
+        return Fail("buffer requires complete refresh");
+    auto r = ValidateAndTrackDirectBufferWrite(h, offset, bytes.Size());
+    if (r.IsErr())
+        return r;
+    memcpy(n->shadow + offset, bytes.Data(), bytes.Size());
+    n->gpuWritten = false;
+    n->modified = n->modified > offset + bytes.Size() ? n->modified : offset + bytes.Size();
+    return Ok();
+}
+Result<TextureHandle> D3D12Device::CreateTexture(const TextureDesc& d) {
+    const auto caps = GetFormatCapabilities(d.format);
+    if ((d.mipLevels == 0 && (d.extent.width > 1 || d.extent.height > 1)) ||
+        (HasUsage(d.usage, TextureUsage::Sampled) && !caps.sampled) ||
+        ((HasUsage(d.usage, TextureUsage::ColorAttachment) ||
+          HasUsage(d.usage, TextureUsage::DepthStencilAttachment)) &&
+         !caps.renderAttachment) ||
+        d.dimension != TextureDimension::Dim2D || d.extent.depth != 1 || d.arrayLayers != 1 || d.sampleCount != 1 ||
+        d.mipLevels > 1 || NativeFormat(d.format) == DXGI_FORMAT_UNKNOWN ||
+        (HasUsage(d.usage, TextureUsage::Present) && (!m_impl || !m_impl->changing)))
+        return Fail<TextureHandle>("unsupported texture", ErrorCode::UnsupportedPlatform);
+    auto h = DeviceBase::CreateTexture(d);
+    if (h.IsErr())
+        return h;
+    auto* n = m_impl->Find(ResourceKind::Texture, h.Value().value, true);
+    if (!n) {
+        (void)DestroyTexture(h.Value());
+        return Fail<TextureHandle>("texture budget", ErrorCode::OutOfCapacity);
+    }
+    auto& p = *m_impl;
+    auto r = Ok();
+    if (HasUsage(d.usage, TextureUsage::Present)) {
+        n->backbuffer = true;
+        r = p.Status(p.chain->GetBuffer(p.importing++, IID_PPV_ARGS(&n->resource)), "GetBuffer");
+    } else {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = d.extent.width;
+        desc.Height = d.extent.height;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.Format = NativeFormat(d.format);
+        desc.SampleDesc.Count = 1;
+        if (HasUsage(d.usage, TextureUsage::ColorAttachment))
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (HasUsage(d.usage, TextureUsage::DepthStencilAttachment))
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        r = p.Allocate(*n, desc,
+                       desc.Flags ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
+                                  : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES);
+    }
+    if (r.IsErr()) {
+        (void)DestroyTexture(h.Value());
+        return Result<TextureHandle>::Failure(r.GetError());
+    }
+    const auto slot = static_cast<u32>(n - p.objects);
+    if (HasUsage(d.usage, TextureUsage::ColorAttachment))
+        p.dev->CreateRenderTargetView(n->resource, nullptr, p.rtv.Cpu(slot));
+    if (IsDepthFormat(d.format))
+        p.dev->CreateDepthStencilView(n->resource, nullptr, p.dsv.Cpu(slot));
+    return h;
+}
+Result<TextureViewHandle> D3D12Device::CreateTextureView(TextureHandle h, const TextureViewDesc& d) {
+    auto tex = GetTextureDesc(h);
+    if (tex.IsErr())
+        return Result<TextureViewHandle>::Failure(tex.GetError());
+    if (HasUsage(tex.Value().usage, TextureUsage::Present) && !m_impl->changing)
+        return Fail<TextureViewHandle>("borrowed swapchain image");
+    return DeviceBase::CreateTextureView(h, d);
+}
+Result<void> D3D12Device::DestroyTextureView(TextureViewHandle h) {
+    auto* n = m_impl ? m_impl->View(h) : nullptr;
+    if (n && n->backbuffer && !m_impl->changing)
+        return Fail("borrowed swapchain view");
+    return DeviceBase::DestroyTextureView(h);
+}

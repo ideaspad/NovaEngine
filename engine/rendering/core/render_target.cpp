@@ -2,7 +2,161 @@
 
 #include <utility>
 
+#include "resources/format.hpp"
+
 namespace nova::render {
+
+namespace {
+
+[[nodiscard]] bool MulU64(rhi::u64 a, rhi::u64 b, rhi::u64& out) noexcept {
+    if (a != 0u && b > UINT64_MAX / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] bool AddU64(rhi::u64 a, rhi::u64 b, rhi::u64& out) noexcept {
+    if (b > UINT64_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] rhi::u64 EstimateAttachmentBytes(rhi::Extent2D extent, rhi::Format format, rhi::u32 sampleCount) noexcept {
+    if (extent.width == 0u || extent.height == 0u || format == rhi::Format::Undefined) {
+        return 0u;
+    }
+    const rhi::FormatInfo info = rhi::GetFormatInfo(format);
+    if (!info.known || info.bytesPerBlock == 0u || info.blockWidth == 0u || info.blockHeight == 0u) {
+        return 0u;
+    }
+    const rhi::u64 blocksX = (static_cast<rhi::u64>(extent.width) + info.blockWidth - 1u) / info.blockWidth;
+    const rhi::u64 blocksY = (static_cast<rhi::u64>(extent.height) + info.blockHeight - 1u) / info.blockHeight;
+    rhi::u64 blocks = 0u;
+    rhi::u64 singleSample = 0u;
+    rhi::u64 total = 0u;
+    const rhi::u64 samples = sampleCount == 0u ? 1u : static_cast<rhi::u64>(sampleCount);
+    if (!MulU64(blocksX, blocksY, blocks) || !MulU64(blocks, info.bytesPerBlock, singleSample) ||
+        !MulU64(singleSample, samples, total)) {
+        return UINT64_MAX;
+    }
+    return total;
+}
+
+} // namespace
+
+const char* OutputTargetRouteName(OutputTargetRoute route) noexcept {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    (void)route;
+    return "";
+#else
+    switch (route) {
+        case OutputTargetRoute::SuspendedZeroArea: return "SuspendedZeroArea";
+        case OutputTargetRoute::DirectDefaultFramebuffer: return "DirectDefaultFramebuffer";
+        case OutputTargetRoute::ManagedOffscreenTarget: return "ManagedOffscreenTarget";
+    }
+    return "Unknown";
+#endif
+}
+
+const char* PrimaryDirectOutputBlockerName(DirectOutputBlocker blockers) noexcept {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    return blockers == DirectOutputBlocker::None ? "None" : "";
+#else
+    if (blockers == DirectOutputBlocker::None) {
+        return "None";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::ZeroExtent)) {
+        return "ZeroExtent";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::DirectOutputDisabled)) {
+        return "DirectOutputDisabled";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::SurfaceUnavailable)) {
+        return "SurfaceUnavailable";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::HostBlitActive)) {
+        return "HostBlitActive";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::RequiresRollbackIsolation)) {
+        return "RequiresRollbackIsolation";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::RequiresReadback)) {
+        return "RequiresReadback";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::RequiresPostProcess)) {
+        return "RequiresPostProcess";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::RequiresIntermediateSample)) {
+        return "RequiresIntermediateSample";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::RequiresResolutionScaling)) {
+        return "RequiresResolutionScaling";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::RequiresColorConversion)) {
+        return "RequiresColorConversion";
+    }
+    if (HasDirectOutputBlocker(blockers, DirectOutputBlocker::SampleCountMismatch)) {
+        return "SampleCountMismatch";
+    }
+    return "Unknown";
+#endif
+}
+
+OutputTargetDecision SelectOutputTargetRoute(const OutputTargetRequest& request) noexcept {
+    OutputTargetDecision decision{};
+    if (request.surfaceExtent.width == 0u || request.surfaceExtent.height == 0u) {
+        decision.route = OutputTargetRoute::SuspendedZeroArea;
+        decision.blockers = DirectOutputBlocker::ZeroExtent;
+        decision.singlePresenterConfirmed = true;
+        return decision;
+    }
+
+    DirectOutputBlocker blockers = DirectOutputBlocker::None;
+    if (!request.allowDirectDefaultFramebuffer) {
+        blockers = blockers | DirectOutputBlocker::DirectOutputDisabled;
+    }
+    if (!request.surfaceAvailable) {
+        blockers = blockers | DirectOutputBlocker::SurfaceUnavailable;
+    }
+    if (request.hostBlitActive) {
+        blockers = blockers | DirectOutputBlocker::HostBlitActive;
+    }
+    if (request.hasPostProcess) {
+        blockers = blockers | DirectOutputBlocker::RequiresPostProcess;
+    }
+    if (request.requiresIntermediateSample) {
+        blockers = blockers | DirectOutputBlocker::RequiresIntermediateSample;
+    }
+    if ((request.renderExtent.width != 0u || request.renderExtent.height != 0u) &&
+        (request.renderExtent.width != request.surfaceExtent.width ||
+         request.renderExtent.height != request.surfaceExtent.height)) {
+        blockers = blockers | DirectOutputBlocker::RequiresResolutionScaling;
+    }
+    if (request.requiresColorConversion) {
+        blockers = blockers | DirectOutputBlocker::RequiresColorConversion;
+    }
+    if (request.hasReadback) {
+        blockers = blockers | DirectOutputBlocker::RequiresReadback;
+    }
+    if (request.requiresRollbackIsolation) {
+        blockers = blockers | DirectOutputBlocker::RequiresRollbackIsolation;
+    }
+    const rhi::u32 targetSamples = request.targetSampleCount == 0u ? 1u : request.targetSampleCount;
+    const rhi::u32 surfaceSamples = request.surfaceSampleCount == 0u ? 1u : request.surfaceSampleCount;
+    if (targetSamples != surfaceSamples) {
+        blockers = blockers | DirectOutputBlocker::SampleCountMismatch;
+    }
+
+    decision.blockers = blockers;
+    decision.route = (blockers == DirectOutputBlocker::None) ? OutputTargetRoute::DirectDefaultFramebuffer
+                                                             : OutputTargetRoute::ManagedOffscreenTarget;
+    decision.singlePresenterConfirmed = !(decision.route == OutputTargetRoute::DirectDefaultFramebuffer &&
+                                          request.hostBlitActive);
+    return decision;
+}
 
 RenderTarget::RenderTarget(RenderTarget&& other) noexcept
     : m_color(other.m_color), m_depth(other.m_depth), m_colorView(other.m_colorView),
@@ -40,6 +194,19 @@ void RenderTarget::ResetFields() noexcept {
     m_sampleCount = 1;
     m_generation = 0;
     m_hasDepth = false;
+}
+
+rhi::u64 RenderTarget::EstimatedBytes() const noexcept {
+    if (!IsValid()) {
+        return 0u;
+    }
+    const rhi::u64 colorBytes = EstimateAttachmentBytes(m_extent, m_colorFormat, m_sampleCount);
+    if (!m_hasDepth) {
+        return colorBytes;
+    }
+    const rhi::u64 depthBytes = EstimateAttachmentBytes(m_extent, m_depthFormat, m_sampleCount);
+    rhi::u64 sum = 0u;
+    return AddU64(colorBytes, depthBytes, sum) ? sum : UINT64_MAX;
 }
 
 Result<void> RenderTarget::Create(rhi::IDevice& device, const RenderTargetDesc& desc) noexcept {
@@ -215,6 +382,269 @@ Result<void> WindowRenderTargets::Release(rhi::IDevice& device) noexcept {
     m_extent = rhi::Extent2D{0, 0};
     ++m_generation;
     return released;
+}
+
+// ---- TransientRenderTargetPool --------------------------------------------
+
+Result<void> TransientRenderTargetPool::Initialize(AllocatorContext allocator, rhi::u32 maxEntries,
+                                                   rhi::u64 maxResidentBytes) noexcept {
+    if (!allocator.IsValid() || maxEntries == 0u || maxResidentBytes == 0u) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.TransientPool"),
+                                           StringView("invalid transient render target pool parameters"), 0});
+    }
+    m_allocator = allocator;
+    m_entries = Array<PoolEntry>(allocator);
+    if (!m_entries.Reserve(maxEntries)) {
+        m_entries.Reset();
+        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("Render.TransientPool"),
+                                           StringView("pool entry allocation failed"), 1});
+    }
+    m_maxEntries = maxEntries;
+    m_maxResidentBytes = maxResidentBytes;
+    m_activeCount = 0u;
+    m_residentBytes = 0u;
+    m_activeBytes = 0u;
+    m_peakConcurrentBytes = 0u;
+    m_acquireHits = 0u;
+    m_acquireMisses = 0u;
+    m_initialized = true;
+    return Result<void>::Success();
+}
+
+Result<rhi::u32> TransientRenderTargetPool::Acquire(rhi::IDevice& device, const RenderTargetDesc& desc) noexcept {
+    if (!m_initialized) {
+        return Result<rhi::u32>::Failure(Error{ErrorCode::InvalidState, StringView("Render.TransientPool"),
+                                               StringView("transient pool not initialized"), 0});
+    }
+    if (device.IsLost()) {
+        return Result<rhi::u32>::Failure(Error{ErrorCode::DeviceLost, StringView("Render.TransientPool"),
+                                               StringView("device is lost"), 0});
+    }
+    const rhi::u32 epoch = device.GetEpoch();
+
+    // Reuse an idle entry with exact descriptor match ONLY if same device epoch AND GPU fence completed.
+    for (size_t i = 0; i < m_entries.Size(); ++i) {
+        PoolEntry* entry = m_entries.TryGet(i);
+        if (entry->inUse || !entry->target.IsValid()) {
+            continue;
+        }
+        if (entry->deviceEpoch != epoch || entry->desc != desc) {
+            continue;
+        }
+        if (entry->hasRetireToken && !device.IsComplete(entry->retireToken)) {
+            continue;
+        }
+        entry->inUse = true;
+        entry->hasRetireToken = false;
+        entry->retireToken = rhi::SubmissionToken{};
+        ++m_activeCount;
+        rhi::u64 nextActive = 0u;
+        m_activeBytes = AddU64(m_activeBytes, entry->estimatedBytes, nextActive) ? nextActive : UINT64_MAX;
+        if (m_activeBytes > m_peakConcurrentBytes) {
+            m_peakConcurrentBytes = m_activeBytes;
+        }
+        ++m_acquireHits;
+        return Result<rhi::u32>::Success(static_cast<rhi::u32>(i));
+    }
+
+    // Reclaim completed idle entries if we are at entry cap or would exceed residency budget.
+    const rhi::u64 colorEst = EstimateAttachmentBytes(desc.extent, desc.colorFormat, desc.sampleCount);
+    const rhi::u64 depthEst = desc.hasDepth ? EstimateAttachmentBytes(desc.extent, desc.depthFormat, desc.sampleCount) : 0u;
+    rhi::u64 neededBytes = 0u;
+    if (!AddU64(colorEst, depthEst, neededBytes)) {
+        return Result<rhi::u32>::Failure(Error{ErrorCode::SizeOverflow, StringView("Render.TransientPool"),
+                                               StringView("transient target size overflow"), 1});
+    }
+    if (neededBytes > m_maxResidentBytes) {
+        return Result<rhi::u32>::Failure(Error{ErrorCode::OutOfCapacity, StringView("Render.TransientPool"),
+                                               StringView("transient target exceeds pool residency budget"), 2});
+    }
+    size_t validCount = 0u;
+    for (size_t i = 0; i < m_entries.Size(); ++i) {
+        if (m_entries.TryGet(i)->target.IsValid()) {
+            ++validCount;
+        }
+    }
+    if (validCount >= m_maxEntries ||
+        (m_residentBytes > m_maxResidentBytes - neededBytes)) {
+        const rhi::u64 targetResidency = m_maxResidentBytes - neededBytes;
+        const Result<void> reclaimed = ReclaimCompleted(device, targetResidency);
+        if (reclaimed.IsErr()) {
+            return Result<rhi::u32>::Failure(reclaimed.GetError());
+        }
+    }
+
+    // Find an empty/destroyed slot or append if under m_maxEntries.
+    size_t targetSlot = m_entries.Size();
+    for (size_t i = 0; i < m_entries.Size(); ++i) {
+        if (!m_entries.TryGet(i)->inUse && !m_entries.TryGet(i)->target.IsValid()) {
+            targetSlot = i;
+            break;
+        }
+    }
+    if (targetSlot == m_entries.Size() && m_entries.Size() >= m_maxEntries) {
+        return Result<rhi::u32>::Failure(Error{ErrorCode::OutOfCapacity, StringView("Render.TransientPool"),
+                                               StringView("transient target pool entry capacity exhausted"), 3});
+    }
+    if (m_residentBytes > m_maxResidentBytes - neededBytes) {
+        return Result<rhi::u32>::Failure(Error{ErrorCode::OutOfCapacity, StringView("Render.TransientPool"),
+                                               StringView("transient target pool residency budget exhausted"), 4});
+    }
+
+    PoolEntry fresh{};
+    const Result<void> created = fresh.target.Create(device, desc);
+    if (created.IsErr()) {
+        return Result<rhi::u32>::Failure(created.GetError());
+    }
+    fresh.desc = desc;
+    fresh.deviceEpoch = epoch;
+    fresh.estimatedBytes = fresh.target.EstimatedBytes();
+    fresh.inUse = true;
+    fresh.hasRetireToken = false;
+
+    if (targetSlot == m_entries.Size()) {
+        if (!m_entries.Reserve(m_entries.Size() + 1u)) {
+            (void)fresh.target.Destroy(device);
+            return Result<rhi::u32>::Failure(Error{ErrorCode::OutOfMemory, StringView("Render.TransientPool"),
+                                                   StringView("pool entry reserve failed"), 5});
+        }
+        (void)m_entries.TryPushBack(std::move(fresh));
+    } else {
+        *m_entries.TryGet(targetSlot) = std::move(fresh);
+    }
+
+    const rhi::u64 addedBytes = m_entries.TryGet(targetSlot)->estimatedBytes;
+    ++m_activeCount;
+    rhi::u64 nextResident = 0u;
+    rhi::u64 nextActive = 0u;
+    m_residentBytes = AddU64(m_residentBytes, addedBytes, nextResident) ? nextResident : UINT64_MAX;
+    m_activeBytes = AddU64(m_activeBytes, addedBytes, nextActive) ? nextActive : UINT64_MAX;
+    if (m_activeBytes > m_peakConcurrentBytes) {
+        m_peakConcurrentBytes = m_activeBytes;
+    }
+    ++m_acquireMisses;
+    return Result<rhi::u32>::Success(static_cast<rhi::u32>(targetSlot));
+}
+
+Result<void> TransientRenderTargetPool::Release(rhi::u32 entryIndex, rhi::SubmissionToken retireToken) noexcept {
+    if (!m_initialized || entryIndex >= m_entries.Size()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.TransientPool"),
+                                           StringView("invalid transient pool entry index"), entryIndex});
+    }
+    PoolEntry* entry = m_entries.TryGet(entryIndex);
+    if (!entry->inUse) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("Render.TransientPool"),
+                                           StringView("transient pool entry is not currently acquired"), entryIndex});
+    }
+    if (retireToken.IsValid() && retireToken.epoch != entry->deviceEpoch) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.TransientPool"),
+                                           StringView("retire token epoch mismatches transient pool entry"),
+                                           entryIndex});
+    }
+    entry->inUse = false;
+    entry->retireToken = retireToken;
+    entry->hasRetireToken = retireToken.IsValid();
+    if (m_activeCount > 0u) {
+        --m_activeCount;
+    }
+    m_activeBytes = m_activeBytes >= entry->estimatedBytes ? (m_activeBytes - entry->estimatedBytes) : 0u;
+    return Result<void>::Success();
+}
+
+Result<void> TransientRenderTargetPool::ReclaimCompleted(rhi::IDevice& device,
+                                                         rhi::u64 targetMaxResidentBytes) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Success();
+    }
+    const rhi::u32 epoch = device.GetEpoch();
+    const bool deviceLost = device.IsLost();
+    size_t validCount = 0u;
+    for (size_t i = 0; i < m_entries.Size(); ++i) {
+        if (m_entries.TryGet(i)->target.IsValid()) {
+            ++validCount;
+        }
+    }
+    Error firstError{};
+    bool failed = false;
+    for (size_t i = 0; i < m_entries.Size(); ++i) {
+        PoolEntry* entry = m_entries.TryGet(i);
+        if (entry->inUse || !entry->target.IsValid()) {
+            continue;
+        }
+        const bool crossEpoch = entry->deviceEpoch != epoch;
+        const bool fenceDone = !entry->hasRetireToken || deviceLost || device.IsComplete(entry->retireToken);
+        if (!crossEpoch && !fenceDone) {
+            continue;
+        }
+        if (!crossEpoch && !deviceLost && targetMaxResidentBytes > 0u &&
+            m_residentBytes <= targetMaxResidentBytes && validCount < m_maxEntries) {
+            continue;
+        }
+        if (!crossEpoch && !deviceLost) {
+            const Result<void> destroyed = entry->target.Destroy(device);
+            if (destroyed.IsErr() && !failed) {
+                failed = true;
+                firstError = destroyed.GetError();
+            }
+        } else {
+            // Cross-epoch or lost-device handles cannot be destroyed on the active device.
+            entry->target = RenderTarget{};
+        }
+        if (validCount > 0u) {
+            --validCount;
+        }
+        m_residentBytes = m_residentBytes >= entry->estimatedBytes ? (m_residentBytes - entry->estimatedBytes) : 0u;
+        entry->estimatedBytes = 0u;
+        entry->hasRetireToken = false;
+        entry->retireToken = rhi::SubmissionToken{};
+        entry->deviceEpoch = 0u;
+    }
+    if (failed) {
+        return Result<void>::Failure(firstError);
+    }
+    return Result<void>::Success();
+}
+
+Result<void> TransientRenderTargetPool::Reset(rhi::IDevice& device) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Success();
+    }
+    const rhi::u32 epoch = device.GetEpoch();
+    const bool deviceLost = device.IsLost();
+    Error firstError{};
+    bool failed = false;
+    for (size_t i = 0; i < m_entries.Size(); ++i) {
+        PoolEntry* entry = m_entries.TryGet(i);
+        if (entry->target.IsValid()) {
+            if (entry->deviceEpoch == epoch && !deviceLost) {
+                const Result<void> destroyed = entry->target.Destroy(device);
+                if (destroyed.IsErr() && !failed) {
+                    failed = true;
+                    firstError = destroyed.GetError();
+                }
+            } else {
+                entry->target = RenderTarget{};
+            }
+        }
+    }
+    m_entries.Clear();
+    m_activeCount = 0u;
+    m_residentBytes = 0u;
+    m_activeBytes = 0u;
+    if (failed) {
+        return Result<void>::Failure(firstError);
+    }
+    return Result<void>::Success();
+}
+
+const RenderTarget* TransientRenderTargetPool::TryGet(rhi::u32 entryIndex) const noexcept {
+    const PoolEntry* entry = m_entries.TryGet(entryIndex);
+    return (entry != nullptr && entry->target.IsValid()) ? &entry->target : nullptr;
+}
+
+RenderTarget* TransientRenderTargetPool::TryGet(rhi::u32 entryIndex) noexcept {
+    PoolEntry* entry = m_entries.TryGet(entryIndex);
+    return (entry != nullptr && entry->target.IsValid()) ? &entry->target : nullptr;
 }
 
 } // namespace nova::render

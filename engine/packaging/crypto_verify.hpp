@@ -68,10 +68,19 @@ void FormatDigestHex(const Digest32& digest, char outHex[65]) noexcept;
 // Constant-time byte comparison.
 [[nodiscard]] bool ConstantTimeEquals(const uint8_t* lhs, const uint8_t* rhs, size_t length) noexcept;
 
-// RFC 8032 Ed25519 asymmetric signature verification (strict canonical S < L).
+// RFC 8032 Ed25519 asymmetric signature verification (strict canonical S < L and canonical Y < p).
 [[nodiscard]] bool Ed25519Verify(const PublicKey32& publicKey,
                                  Span<const uint8_t> message,
                                  const Signature64& signature) noexcept;
+
+// Streaming callback sink for zero-copy, zero-large-stack Ed25519 verification.
+using ByteSinkFn = bool (*)(void* sinkCtx, const uint8_t* data, size_t size) noexcept;
+using ByteFeedFn = bool (*)(void* userCtx, ByteSinkFn sink, void* sinkCtx) noexcept;
+
+[[nodiscard]] bool Ed25519VerifyFed(const PublicKey32& publicKey,
+                                    const Signature64& signature,
+                                    ByteFeedFn feedFn,
+                                    void* userCtx) noexcept;
 
 struct KeyRingEntry {
     uint32_t keyId = 0;
@@ -104,9 +113,15 @@ public:
     [[nodiscard]] size_t KeyCount() const noexcept { return m_keyCount; }
     [[nodiscard]] size_t RevokedContentCount() const noexcept { return m_revokedCount; }
 
+    [[nodiscard]] const KeyRingEntry* FindKey(uint32_t keyId) const noexcept;
     [[nodiscard]] KeyVerifyStatus VerifyDetached(uint32_t keyId,
                                                  Span<const uint8_t> message,
                                                  const Signature64& signature) const noexcept;
+    [[nodiscard]] KeyVerifyStatus VerifyDetachedFed(uint32_t keyId,
+                                                    const Signature64& signature,
+                                                    ByteFeedFn feedFn,
+                                                    void* userCtx,
+                                                    uint32_t* outMinSecurityVersion = nullptr) const noexcept;
 
 private:
     KeyRingEntry m_keys[kMaxKeyRingKeys]{};

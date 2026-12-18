@@ -67,6 +67,15 @@ public:
     [[nodiscard]] Result<void> AdvanceFrame(double realDeltaSeconds) noexcept;
     [[nodiscard]] Result<void> AdvanceToMonotonicTime(double nowSeconds) noexcept;
     [[nodiscard]] Result<void> StepFixedTicks(uint32_t count) noexcept;
+    // Formal G13 -> G15 frame result protocol (RUNTIME_INTEGRATION.md: 0=Failed, 1=Presented, 2=Busy, 3=NoOutput).
+    [[nodiscard]] RuntimeFrameResultCode AdvanceFrameWithResult(double realDeltaSeconds) noexcept;
+    [[nodiscard]] RuntimeFrameResultCode RenderFrameWithResult(rhi::TextureViewHandle overrideColorView = {}) noexcept;
+    [[nodiscard]] RuntimeFrameResult LastFrameResult() const noexcept;
+    // Valid only for a completed frame on the current device and surface.
+    [[nodiscard]] rhi::SubmissionToken LastSubmissionToken() const noexcept;
+    // Four clock domains (RFC-0012 Pillar 1 / WP-02 / WP-11): fixedDt, visualDt, uiUnscaledDt, interpolationAlpha.
+    [[nodiscard]] RuntimeClockState CurrentClockState() const noexcept;
+    [[nodiscard]] float InterpolationAlpha() const noexcept;
 
     // Lifecycle, focus & GPU device-loss recovery controls (REC-13 / WIRE-04 / C05-01).
     void SetPaused(bool paused) noexcept;
@@ -93,10 +102,24 @@ public:
     void SetReadbackProvider(IReadbackProvider* provider) noexcept;
 
     // Unified raw input ingestion (routed through InputSystem2D -> nova::input::InputRouter, C14-01).
+    // Platform text is UTF-8. Deliver a commit once, separately from physical key events.
+    [[nodiscard]] bool WantsTextInput() const noexcept;
+    [[nodiscard]] Result<void> FeedTextInput(StringView utf8) noexcept;
+    [[nodiscard]] Result<void> ImeSetComposition(StringView preeditUtf8) noexcept;
+    [[nodiscard]] Result<void> ImeCommitComposition(StringView commitUtf8) noexcept;
+    [[nodiscard]] Result<void> ImeCancelComposition() noexcept;
     [[nodiscard]] Result<void> FeedKey(uint32_t keyCode, bool down, bool repeat = false,
                                        uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> FeedKeyHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t hostUsHi,
                                            uint32_t hostUsLo) noexcept;
+    [[nodiscard]] Result<void> FeedKeyWithModifiers(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
+                                                    uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedKeyWithModifiersHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
+                                                        uint32_t hostUsHi, uint32_t hostUsLo) noexcept;
+    [[nodiscard]] Result<void> FeedWheel(float deltaX, float deltaY, float logicalX, float logicalY,
+                                         uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedWheelHiLo(float deltaX, float deltaY, float logicalX, float logicalY,
+                                             uint32_t hostUsHi, uint32_t hostUsLo) noexcept;
     [[nodiscard]] Result<void> FeedPointerMove(float logicalX, float logicalY, uint64_t pointerId = 1u,
                                                uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> FeedPointerMoveHiLo(float logicalX, float logicalY, uint64_t pointerId,
@@ -124,12 +147,15 @@ public:
     [[nodiscard]] Result<void> LoadLevel(uint32_t levelId, StringView sceneName) noexcept;
     [[nodiscard]] Result<void> Restart() noexcept;
 
-    // Localization control (joint C13/C15/C16 checked transaction for HUD + UiWindowStack).
+    // Localization control (joint C13/C15/C16 checked transaction; supports arbitrary project locales).
+    [[nodiscard]] Result<void> RegisterLocaleCsv(StringView localeTag, StringView csvUtf8) noexcept;
     [[nodiscard]] Result<void> SetLocale(StringView localeTag) noexcept;
     [[nodiscard]] Result<void> SetLocaleWithWindowOverrides(
         StringView localeTag, Span<const UiWindowLocaleReloadItem> windowOverrides) noexcept;
     void SetHudLocaleCandidateRmlOverride(StringView rmlUtf8) noexcept;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     void SetHudLastFieldFaultForTest(bool enable) noexcept;
+#endif
     [[nodiscard]] uint32_t LastLocalePrepareBoundWrites() const noexcept;
     [[nodiscard]] uint64_t LocaleGeneration() const noexcept;
     [[nodiscard]] uint64_t HudLocaleAppliedGeneration() const noexcept;
@@ -161,6 +187,12 @@ public:
     [[nodiscard]] Result<void> LoadExternalSpriteTextureFromPngBytes(Span<const uint8_t> pngBytes) noexcept;
     [[nodiscard]] Result<void> LoadExternalSpriteTextureRGBA8(uint32_t width, uint32_t height,
                                                               Span<const uint8_t> rgbaPixels) noexcept;
+    [[nodiscard]] Result<void> RegisterProjectTextureRGBA8(uint64_t assetId, uint32_t width, uint32_t height,
+                                                           Span<const uint8_t> rgbaPixels,
+                                                           bool premultiplied = false) noexcept;
+    [[nodiscard]] Result<void> UnregisterProjectTexture(uint64_t assetId) noexcept;
+    void InvalidateExternalTextureViews() noexcept;
+    [[nodiscard]] ExternalViewCacheStats ExternalViewStats() const noexcept;
     [[nodiscard]] Result<void> LoadCookedSpriteBundle(StringView manifestJson, uint64_t rootGuid,
                                                       Span<const CookedArtifactBlob> blobs) noexcept;
     [[nodiscard]] Result<StagedSpriteUploadTicket> StageExternalSpriteUploadRGBA8(
@@ -184,7 +216,13 @@ public:
     [[nodiscard]] uint64_t ActiveVfxEmitterHash() const noexcept;
     [[nodiscard]] StringView ActiveVfxEmitterName() const noexcept;
     [[nodiscard]] VfxRenderStats LastVfxRenderStats() const noexcept;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     [[nodiscard]] Result<void> SetActiveVfxPositionForTest(float x, float y) noexcept;
+#endif
+
+    // Install project-relative RML/RCSS after Initialize and before the first fixed step.
+    // The UI owns the bytes. Discard the unpublished session on registration failure.
+    [[nodiscard]] Result<void> RegisterProjectUiFile(StringView path, StringView contentUtf8) noexcept;
 
     // Multi-document UI window stack controls (wraps nova::ui::UiWindowStack with modal input isolation).
     [[nodiscard]] Result<void> PushUiWindow(const UiWindowRequest& request) noexcept;
@@ -217,23 +255,34 @@ public:
     [[nodiscard]] RenderGraphTelemetry LastRenderGraphTelemetry() const noexcept;
     [[nodiscard]] uint32_t ActiveDeviceGeneration() const noexcept;
 
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     // C22-04 deterministic fault injection hooks for RenderGraph / StageExtract / VFX device rebuild counterexamples.
     void SetRenderGraphFaultModeForTest(RenderGraphFaultMode mode) noexcept;
     void SetExtractFaultForTest(bool failNextExtract) noexcept;
     void SetVfxRebuildFaultForTest(bool failNextRebuild) noexcept;
+#endif
 
     // C22-05 / P0-02 / P1-02: Active scene entity handle inspection & pending UI action diagnostics.
     [[nodiscard]] uint32_t QueryActiveSceneEntities(Span<ActiveSceneEntityInfo> outEntities) const noexcept;
     [[nodiscard]] bool IsSceneEntityAlive(uint64_t rawHandle) const noexcept;
     [[nodiscard]] uint32_t PendingUiActionCount() const noexcept;
 
-    // C22-05: Owner-thread PAL AsyncReadQueue integration (retires on world switch & Shutdown).
+    // C22-05 / G13 -> G15: Owner-thread PAL AsyncReadQueue integration (retires on world switch & Shutdown).
+    void SetAsyncReadProducerHooks(RuntimeAsyncReadProducerHooks hooks) noexcept;
     [[nodiscard]] Result<RuntimeAsyncReadTicket> SubmitAsyncRead(
         StringView path, uint64_t declaredBytes, void* callbackCtx,
         void (*callbackFn)(void* ctx, RuntimeAsyncReadTicket ticket, ErrorCode err,
                            Span<const uint8_t> bytes) noexcept) noexcept;
+    [[nodiscard]] bool CompleteAsyncRead(RuntimeAsyncReadTicket ticket, ErrorCode err,
+                                         Span<const uint8_t> payload) noexcept;
+    [[nodiscard]] bool CompleteAsyncReadHiLo(uint32_t sessionHi, uint32_t sessionLo, uint32_t worldHi,
+                                             uint32_t worldLo, uint32_t requestHi, uint32_t requestLo,
+                                             uint32_t versionHi, uint32_t versionLo, ErrorCode err,
+                                             Span<const uint8_t> payload) noexcept;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     [[nodiscard]] bool CompleteAsyncReadProducerForTest(RuntimeAsyncReadTicket ticket, ErrorCode err,
                                                         Span<const uint8_t> payload) noexcept;
+#endif
     [[nodiscard]] bool CancelAsyncRead(RuntimeAsyncReadTicket ticket) noexcept;
     void PumpAsyncReads() noexcept;
     [[nodiscard]] RuntimeAsyncReadMetrics AsyncReadMetrics() const noexcept;
@@ -247,7 +296,9 @@ public:
     [[nodiscard]] Result<DevObservationTicket> BeginDevGpuObservation(uint32_t maxWidth = 640u) noexcept;
     [[nodiscard]] Result<DevObservationFrameSummary> CompleteDevGpuObservation(DevObservationTicket ticket) noexcept;
     [[nodiscard]] Result<void> ResetDevObservation(uint64_t seed) noexcept;
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     void SetDevObservationFaultForTest(DevObservationFaultMode mode) noexcept;
+#endif
     [[nodiscard]] DevObservationStats QueryDevObservationStats() const noexcept;
 
     // Two-phase step-boundary script / extension reload (C20-01 + C21-01 drain order).
@@ -273,6 +324,13 @@ public:
     [[nodiscard]] uint64_t PresentFrameId() const noexcept;
     [[nodiscard]] uint64_t ModalBarrierChangeCount() const noexcept;
     [[nodiscard]] UiRenderCostStats LastUiRenderCostStats() const noexcept;
+    struct UiGlyphStats {
+        uint64_t fullPageRebuilds = 0u;
+        uint64_t regularWaitIdleCount = 0u;
+        uint64_t dirtyUploads = 0u;
+    };
+    // Cumulative within this UI session. An unavailable UI is not a zero-count sample.
+    [[nodiscard]] bool QueryUiGlyphStats(UiGlyphStats& out) const noexcept;
     [[nodiscard]] WorldSnapshotData ExportWorldSnapshot() const noexcept;
     [[nodiscard]] Result<WorldSnapshotData> TryExportWorldSnapshot() const noexcept;
     [[nodiscard]] Result<void> ApplyWorldSnapshot(const WorldSnapshotData& snapshot) noexcept;
@@ -288,10 +346,12 @@ public:
     [[nodiscard]] const MemoryAccounting* MemoryLedger() const noexcept;
 
 private:
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     // Exercise asynchronous stack delivery without exposing UI implementation headers.
     friend Result<uint64_t> BeginWindowForTest(Runtime2DApp&, StringView, StringView) noexcept;
     friend Result<void> CompleteWindowForTest(Runtime2DApp&, uint64_t) noexcept;
     friend bool WindowPreparingForTest(Runtime2DApp&, StringView) noexcept;
+#endif
 
     AllocatorContext m_allocator{};
     Runtime2DAppImpl* m_impl = nullptr;

@@ -1,18 +1,42 @@
 #pragma once
 #include "../world/entity.hpp"
-#include <kernel.hpp>
 #include <type_traits>
 
 namespace nova {
 class SceneWorld;
+
+enum class SceneStage : uint8_t {
+    First = 0,
+    FixedUpdate = 1,
+    Update = 2,
+    PostUpdate = 3,
+    Extract = 4,
+    Render = 5,
+    Last = 6
+};
+
+struct TimelineConfig {
+    double fixedDeltaSeconds = 1.0 / 60.0;
+    double maxFrameDelta = 0.25;
+    uint32_t maxSubSteps = 4;
+    bool headless = false;
+};
+
 struct ExternalCommand {
     uint64_t targetTick = 0;
-    uint32_t sourceOrder = 0;
     uint64_t sequence = 0;
+    uint32_t sourceOrder = 0;
     int32_t amount = 0;
+
+    constexpr ExternalCommand() noexcept = default;
+    constexpr ExternalCommand(uint64_t tick, uint32_t source, uint64_t seq, int32_t value) noexcept
+        : targetTick(tick), sequence(seq), sourceOrder(source), amount(value) {}
+
     bool operator==(const ExternalCommand&) const = default;
 };
 static_assert(std::is_trivially_copyable_v<ExternalCommand>);
+static_assert(sizeof(ExternalCommand) == 24);
+
 struct ReplayHeader {
     uint32_t format = 1;
     uint32_t build = 1;
@@ -28,6 +52,7 @@ struct ReplayHeader {
     uint32_t floatMode = 0;
     bool operator==(const ReplayHeader&) const = default;
 };
+
 class InputLog {
 public:
     static constexpr uint32_t kInlineCapacity = 128;
@@ -82,10 +107,38 @@ private:
     bool m_copyFailed = false;
 };
 
+// Standalone deterministic ordering key for SceneEvent (decoupled from nova_kernel jobs::Fact).
+struct SceneEventKey {
+    uint64_t tick = 0;
+    uint32_t phase = 0;
+    uint32_t producerOrder = 0;
+    uint64_t sourceKey = 0;
+    uint32_t ordinal = 0;
+    bool operator==(const SceneEventKey&) const = default;
+    [[nodiscard]] constexpr bool Before(const SceneEventKey& other) const noexcept {
+        if (tick != other.tick) {
+            return tick < other.tick;
+        }
+        if (phase != other.phase) {
+            return phase < other.phase;
+        }
+        if (producerOrder != other.producerOrder) {
+            return producerOrder < other.producerOrder;
+        }
+        if (sourceKey != other.sourceKey) {
+            return sourceKey < other.sourceKey;
+        }
+        return ordinal < other.ordinal;
+    }
+};
+static_assert(std::is_trivially_copyable_v<SceneEventKey>);
+
 struct SceneEvent {
-    jobs::Fact key{};
+    SceneEventKey key{};
     int32_t amount = 0;
 };
+static_assert(std::is_trivially_copyable_v<SceneEvent>);
+
 class EventQueue {
 public:
     [[nodiscard]] Result<void> Push(SceneEvent event);
@@ -99,48 +152,7 @@ private:
     unsigned m_size[2]{};
     unsigned m_read = 0;
 };
-enum class EditKind : uint8_t { Destroy, Reparent };
-struct StructuralCommand {
-    EditKind kind = EditKind::Destroy;
-    EntityHandle subject{};
-    EntityHandle parent{};
-    uint64_t sequence = 0;
-};
-class DeferredQueue {
-public:
-    static constexpr uint32_t kInlineCapacity = 32;
-    Span<const StructuralCommand> Pending() const {
-        return Span<const StructuralCommand>(PageData(m_write), m_size[m_write]);
-    }
-    [[nodiscard]] uint32_t Capacity() const noexcept {
-        return m_limit;
-    }
 
-private:
-    friend class SceneWorld;
-    [[nodiscard]] Result<void> Reserve(AllocatorContext allocator, uint32_t pageCapacity);
-    [[nodiscard]] Result<void> Push(StructuralCommand command);
-    Span<const StructuralCommand> Freeze();
-    void ClearPending() noexcept {
-        m_size[m_write] = 0;
-    }
-    void ResetDynamic() noexcept {
-        m_dynamic.Reset();
-        m_limit = kInlineCapacity;
-    }
-    StructuralCommand* PageData(unsigned page) noexcept {
-        return m_dynamic.Size() ? (m_dynamic.Data() + static_cast<size_t>(page) * m_limit) : m_inline[page].Data();
-    }
-    const StructuralCommand* PageData(unsigned page) const noexcept {
-        return m_dynamic.Size() ? (m_dynamic.Data() + static_cast<size_t>(page) * m_limit) : m_inline[page].Data();
-    }
-    FixedArray<StructuralCommand, kInlineCapacity> m_inline[2];
-    Array<StructuralCommand> m_dynamic;
-    uint32_t m_limit = kInlineCapacity;
-    unsigned m_size[2]{};
-    unsigned m_write = 0;
-    uint64_t m_next = 0;
-};
 struct TickState {
     uint64_t tick = 0;
     int32_t total = 0;
@@ -151,13 +163,31 @@ struct TickState {
     int32_t remainder = 0;
     int32_t velocity = -1;
 };
+
+// Optional standalone fixed-step replay/timeline driver (decoupled from SceneWorld member).
 class Timeline {
 public:
     using Observer = Callback<Result<void>(const SceneWorld&)>;
-    using StageHook = Callback<void(Stage)>;
+    using StageHook = Callback<void(SceneStage)>;
+
+    Timeline() noexcept = default;
+    explicit Timeline(AllocatorContext allocator) noexcept {
+        m_log.BindAllocator(allocator);
+    }
+
+    void BindAllocator(AllocatorContext allocator) noexcept {
+        m_log.BindAllocator(allocator);
+    }
     [[nodiscard]] Result<void> Configure(const ReplayHeader& expected, const InputLog& input, bool replay);
     [[nodiscard]] Result<void> Submit(ExternalCommand command);
-    [[nodiscard]] Result<void> Frame(SceneWorld& world, double dt, bool paused, const EngineConfig& config);
+    [[nodiscard]] Result<void> Frame(SceneWorld& world, double dt, bool paused, const TimelineConfig& config);
+    template <class ConfigT,
+              std::enable_if_t<!std::is_same_v<std::decay_t<ConfigT>, TimelineConfig>, int> = 0>
+    [[nodiscard]] Result<void> Frame(SceneWorld& world, double dt, bool paused, const ConfigT& config) {
+        return Frame(world, dt, paused,
+                     TimelineConfig{config.fixedDeltaSeconds, config.maxFrameDelta, config.maxSubSteps,
+                                    config.headless});
+    }
     [[nodiscard]] Result<void> StepFixedTicks(SceneWorld& world, uint32_t count);
     [[nodiscard]] Result<void> Emit(SceneEvent event);
     const TickState& State() const {
@@ -197,12 +227,8 @@ public:
     Callback<void()> control;
 
 private:
-    friend class SceneWorld;
-    void BindAllocator(AllocatorContext allocator) noexcept {
-        m_log.BindAllocator(allocator);
-    }
     Result<void> Single(SceneWorld& world);
-    void Invoke(Stage stage);
+    void Invoke(SceneStage stage);
     InputLog m_log;
     TickState m_state;
     EventQueue m_events;

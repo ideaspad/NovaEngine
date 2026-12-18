@@ -1,16 +1,49 @@
-// NovaEngine Android Gradle Template (EXPORT-05)
-// BuildId: {{BUILD_ID}} | Profile: {{PROFILE}}
+buildscript {
+    repositories {
+        maven { url = uri(System.getenv("NOVA_ANDROID_MAVEN_REPO")) }
+    }
+    dependencies { classpath "com.android.tools.build:gradle:8.5.2" }
+}
+apply plugin: 'com.android.application'
+repositories { maven { url = uri(System.getenv("NOVA_ANDROID_MAVEN_REPO")) } }
+
+def game = '{{GAME_ID}}'
+def backend = '{{GPU_BACKEND}}'
+if (!(backend in ['GLES3', 'Vulkan'])) throw new GradleException("Unsupported Android backend: " + backend)
+def gameSuffix = java.security.MessageDigest.getInstance('SHA-256').digest(game.getBytes('UTF-8')).encodeHex().toString().substring(0, 24)
+
 android {
+    namespace "com.novaengine.game"
     compileSdk 34
+    buildToolsVersion "34.0.0"
     defaultConfig {
-        applicationId "com.novaengine.{{PROJECT_NAME}}"
-        minSdk 26
+        applicationId "com.novaengine.game.g" + gameSuffix
+        minSdk 29
         targetSdk 34
-        ndk {
-            abiFilters "arm64-v8a", "armeabi-v7a"
+        versionCode 1
+        versionName "1.0"
+        ndk { abiFilters "arm64-v8a" }
+        manifestPlaceholders = [requireGles: backend == "GLES3", requireVulkan: backend == "Vulkan"]
+    }
+    sourceSets.main {
+        manifest.srcFile "AndroidManifest.xml"
+        java.srcDirs = ["java"]
+        jniLibs.srcDirs = ["jniLibs"]
+    }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ["**/libnova_android_shell.so"]
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            debuggable false
+            signingConfig null
         }
     }
     // NOVA_OVERLAY_BEGIN:android_gradle_ext
-    // Project-specific signingConfig references come from external secret store only.
+    // Keep credentials outside generated projects.
     // NOVA_OVERLAY_END:android_gradle_ext
 }

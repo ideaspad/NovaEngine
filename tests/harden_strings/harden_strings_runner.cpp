@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "foundation.hpp"
+#include "hash/flat_hash_map.hpp"
 #include "hash/hash.hpp"
 #include "math/pcg32.hpp"
 #include "memory/allocator.hpp"
@@ -21,6 +22,7 @@ using nova::AllocatorContext;
 using nova::DecodeUtf8;
 using nova::EncodeUtf8;
 using nova::Fnv1a64;
+using nova::FlatHashMap;
 using nova::FoundationVersionTag;
 using nova::Hash64;
 using nova::HashKey;
@@ -984,6 +986,46 @@ uint64_t RunSuiteStringOwning(RunnerStats& stats, AllocTotals& totals) noexcept 
         HARDEN_CHECK(stats, oomStr.IsEmpty() && oomStr.Capacity() == 0 && oomStr.StorageGeneration() == 0);
         HARDEN_CHECK(stats, oomStr.TryAssign(StringView("reborn")) && oomStr.StorageGeneration() == 1);
         fp.MixView(oomStr.View());
+
+        // 4b. String::Reserve() exact sizing, zero-alloc append, OOM rollback, overflow guard, and FlatHashMap<String>.
+        {
+            String reserved(alloc.Context());
+            HARDEN_CHECK(stats, reserved.Reserve(0) && reserved.Capacity() == 0);
+            HARDEN_CHECK(stats, reserved.Reserve(48) && reserved.Capacity() == 48 && reserved.StorageGeneration() == 1);
+            const uint64_t resAttempts = alloc.Attempts();
+            const char* resPtr = reserved.Data();
+            HARDEN_CHECK(stats, reserved.Reserve(24) && reserved.Reserve(48));
+            HARDEN_CHECK(stats, alloc.Attempts() == resAttempts && reserved.Data() == resPtr);
+            HARDEN_CHECK(stats, reserved.TryAssign(StringView("prefix")) && reserved.TryAppend(StringView("_suffix")));
+            HARDEN_CHECK(stats, alloc.Attempts() == resAttempts && reserved.View() == StringView("prefix_suffix"));
+            HARDEN_CHECK(stats, !reserved.Reserve(SIZE_MAX) && alloc.Attempts() == resAttempts);
+            alloc.FailNext();
+            HARDEN_CHECK(stats, !reserved.Reserve(128) && reserved.Capacity() == 48 && reserved.Data() == resPtr &&
+                                    reserved.View() == StringView("prefix_suffix"));
+            alloc.AllowAll();
+            HARDEN_CHECK(stats, reserved.Reserve(128) && reserved.Capacity() == 128 &&
+                                    reserved.View() == StringView("prefix_suffix"));
+            fp.MixU64(HashKey(reserved));
+
+            using StrU64Map = FlatHashMap<String, uint64_t>;
+            StrU64Map strMap(alloc.Context());
+            const char* mapKeys[] = {"alpha", "beta", "gamma", "delta", "\xE4\xB8\xAD\xE6\x96\x87", "k0", "k1", "k2"};
+            for (size_t i = 0; i < 8; ++i) {
+                String mk(alloc.Context());
+                HARDEN_CHECK(stats, mk.TryAssign(StringView(mapKeys[i])));
+                HARDEN_CHECK(stats, strMap.TryInsert(std::move(mk), static_cast<uint64_t>(i + 100u)) ==
+                                        StrU64Map::MapStatus::Ok);
+            }
+            for (size_t i = 0; i < 8; ++i) {
+                String lookup(alloc.Context());
+                HARDEN_CHECK(stats, lookup.TryAssign(StringView(mapKeys[i])));
+                const uint64_t* v = strMap.Find(lookup);
+                HARDEN_CHECK(stats, v != nullptr && *v == static_cast<uint64_t>(i + 100u));
+                if (v != nullptr) {
+                    fp.MixU64(*v);
+                }
+            }
+        }
     }
     HARDEN_CHECK(stats, alloc.ActiveCount() == 0 && alloc.ActiveBytes() == 0 && alloc.InvalidDeallocs() == 0 &&
                             alloc.CrossDeallocs() == 0);
@@ -1278,6 +1320,8 @@ uint64_t RunSuiteStringIntern(RunnerStats& stats, AllocTotals& totals) noexcept 
             firstTable->~StringInternTable();
         }
         HARDEN_CHECK(stats, abaHeap.ActiveCount() == 0 && abaHeap.ActiveBytes() == 0);
+        // Dangling table safety while storage is dead: View() and Hash() MUST NOT dereference dead table.
+        HARDEN_CHECK(stats, nameFromFirst.View().IsEmpty() && nameFromFirst.Hash() == 0);
 
         StringName nameFromSecond;
         {
@@ -1292,11 +1336,34 @@ uint64_t RunSuiteStringIntern(RunnerStats& stats, AllocTotals& totals) noexcept 
             HARDEN_CHECK(stats, nameFromFirst.Index() == nameFromSecond.Index());
             HARDEN_CHECK(stats, nameFromFirst.TableInstanceId() != nameFromSecond.TableInstanceId());
             HARDEN_CHECK(stats, nameFromFirst != nameFromSecond);
+            HARDEN_CHECK(stats, nameFromFirst.View().IsEmpty() && nameFromFirst.Hash() == 0);
+            HARDEN_CHECK(stats, nameFromSecond.View() == StringView("aba_token"));
+            // FlatHashMap<StringName, uint64_t> hash key support.
+            using NameU64Map = FlatHashMap<StringName, uint64_t>;
+            NameU64Map nameMap(abaHeap.Context());
+            HARDEN_CHECK(stats, nameMap.TryInsert(nameFromSecond, UINT64_C(777)) == NameU64Map::MapStatus::Ok);
+            const uint64_t* foundVal = nameMap.Find(nameFromSecond);
+            HARDEN_CHECK(stats, foundVal != nullptr && *foundVal == UINT64_C(777));
+            HARDEN_CHECK(stats, nameMap.Find(nameFromFirst) == nullptr);
             // Different seeds produce different hashes for identical text.
             HARDEN_CHECK(stats, secondTable->EntryHash(1) == (Fnv1a64(StringView("aba_token")) ^ UINT64_C(222)));
             fp.MixU64(secondTable->EntryHash(1));
             secondTable->~StringInternTable();
         }
+        HARDEN_CHECK(stats, nameFromSecond.View().IsEmpty() && nameFromSecond.Hash() == 0);
+
+        // Heap-allocated StringInternTable destroyed & freed: ASan proves zero UAF on View()/Hash().
+        StringName heapDangling;
+        void* heapTableMem = malloc(sizeof(StringInternTable));
+        HARDEN_CHECK(stats, heapTableMem != nullptr);
+        if (heapTableMem != nullptr) {
+            StringInternTable* heapTable = ::new (heapTableMem) StringInternTable(abaHeap.Context());
+            HARDEN_CHECK(stats, heapTable->TryIntern(StringView("heap_uaf_guard"), heapDangling));
+            HARDEN_CHECK(stats, heapDangling.View() == StringView("heap_uaf_guard") && heapDangling.Hash() != 0);
+            heapTable->~StringInternTable();
+            free(heapTableMem);
+        }
+        HARDEN_CHECK(stats, heapDangling.View().IsEmpty() && heapDangling.Hash() == 0 && HashKey(heapDangling) == 0);
     }
     HARDEN_CHECK(stats, abaHeap.ActiveCount() == 0 && abaHeap.ActiveBytes() == 0 &&
                             abaHeap.InvalidDeallocationCount() == 0 && abaHeap.CrossContextDeallocationCount() == 0);

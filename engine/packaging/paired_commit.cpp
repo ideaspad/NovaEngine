@@ -234,10 +234,16 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
     // Stage 3: Download Staging (check quota & fault injection)
     report.finalStage = UpdateStage::DownloadingStaging;
     uint64_t totalBytes = 0;
+    bool sizeOverflow = false;
     for (size_t i = 0; i < params.manifest.itemCount; ++i) {
-        totalBytes += params.manifest.items[i].sizeBytes;
+        const uint64_t itemSize = params.manifest.items[i].sizeBytes;
+        if (itemSize > UINT64_MAX - totalBytes) {
+            sizeOverflow = true;
+            break;
+        }
+        totalBytes += itemSize;
     }
-    if (params.injectFault == FaultPoint::QuotaExhausted || totalBytes > m_store.QuotaBytes()) {
+    if (sizeOverflow || params.injectFault == FaultPoint::QuotaExhausted || totalBytes > m_store.QuotaBytes()) {
         m_store.ClearStaging();
         report.updateError = ErrorCode::QuotaExceeded;
         report.finalStage = UpdateStage::RollingBack;
@@ -259,6 +265,14 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
     if (formalSave == nullptr) {
         report.updateError = ErrorCode::NotFound;
         report.finalStage = UpdateStage::RepairRequired;
+        return report;
+    }
+    if (params.targetSavePartitionId == 0u || params.targetSavePartitionId == currentActive.savePartitionId) {
+        m_store.ClearStaging();
+        report.updateError = ErrorCode::InvalidArgument;
+        report.finalStage = UpdateStage::RollingBack;
+        report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
+        report.activePair = currentActive;
         return report;
     }
     uint64_t migrationBaselineRev = formalSave->saveRevision;
@@ -332,23 +346,50 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
 
     // Check if formal save advanced while preparing in background; if so, re-migrate under write lock!
     if (params.simulatedConcurrentFormalSaveRev > migrationBaselineRev) {
-        (void)m_store.WriteFormalSave(currentActive.savePartitionId,
-                                      params.simulatedConcurrentFormalSaveRev,
-                                      currentActive.contentVersion,
-                                      currentActive.minReadableContentVersion,
-                                      Mix64(params.simulatedConcurrentFormalSaveRev));
+        const ErrorCode formalErr = m_store.WriteFormalSave(currentActive.savePartitionId,
+                                                            params.simulatedConcurrentFormalSaveRev,
+                                                            currentActive.contentVersion,
+                                                            currentActive.minReadableContentVersion,
+                                                            Mix64(params.simulatedConcurrentFormalSaveRev));
+        if (formalErr != ErrorCode::Ok) {
+            m_store.ClearStaging();
+            m_store.ClearTrialMarker();
+            report.updateError = formalErr;
+            report.finalStage = UpdateStage::RollingBack;
+            report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
+            report.activePair = currentActive;
+            return report;
+        }
         const SavePartitionState* updatedFormal = m_store.FindPartition(currentActive.savePartitionId);
         if (updatedFormal != nullptr) {
             migrationBaselineRev = updatedFormal->saveRevision;
             candidateSave.saveRevision = migrationBaselineRev;
             candidateSave.payloadChecksum = Mix64(updatedFormal->payloadChecksum ^ params.manifest.contentVersion);
-            (void)m_store.AllocateOrUpdatePartition(candidateSave);
+            const ErrorCode remigErr = m_store.AllocateOrUpdatePartition(candidateSave);
+            if (remigErr != ErrorCode::Ok) {
+                m_store.ClearStaging();
+                m_store.ClearTrialMarker();
+                report.updateError = remigErr;
+                report.finalStage = UpdateStage::RollingBack;
+                report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
+                report.activePair = currentActive;
+                return report;
+            }
             report.remigratedOnConcurrentSave = true;
         }
     }
 
     // Stage 8: Atomic Commit via dual-slot commit voucher
     report.finalStage = UpdateStage::Committing;
+    if (currentActive.commitGen == UINT64_MAX) {
+        m_store.ClearStaging();
+        m_store.ClearTrialMarker();
+        report.updateError = ErrorCode::OutOfCapacity;
+        report.finalStage = UpdateStage::RollingBack;
+        report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
+        report.activePair = currentActive;
+        return report;
+    }
     PairedRecord nextPair{};
     nextPair.contentDigest = params.manifest.logicContentDigest;
     nextPair.contentVersion = params.manifest.contentVersion;
@@ -372,14 +413,30 @@ UpdateTransactionReport PairedUpdateCoordinator::ExecuteUpdate(const ShellCapabi
     if (params.injectFault == FaultPoint::AfterCommitVoucherBeforeIndex) {
         // Power loss AFTER commit voucher is durably written, BEFORE active index pointer flips ->
         // next boot must recognize higher commitGen voucher and complete/recover complete B!
-        (void)m_store.WriteCommitVoucher(nextPair, false);
+        if (!m_store.WriteCommitVoucher(nextPair, false)) {
+            m_store.ClearStaging();
+            m_store.ClearTrialMarker();
+            report.updateError = ErrorCode::IOError;
+            report.finalStage = UpdateStage::RollingBack;
+            report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
+            report.activePair = currentActive;
+            return report;
+        }
         m_store.SimulatePowerLoss();
         UpdateTransactionReport rec = RecoverOnBoot();
         rec.updateError = ErrorCode::IOError;
         return rec;
     }
 
-    (void)m_store.WriteCommitVoucher(nextPair, true);
+    if (!m_store.WriteCommitVoucher(nextPair, true)) {
+        m_store.ClearStaging();
+        m_store.ClearTrialMarker();
+        report.updateError = ErrorCode::IOError;
+        report.finalStage = UpdateStage::RollingBack;
+        report.recoveryOutcome = RecoveryOutcome::RecoveredPreviousPair;
+        report.activePair = currentActive;
+        return report;
+    }
     m_store.ClearStaging();
     TrialMarker confirmed = m_store.GetTrialMarker();
     confirmed.healthConfirmed = true;
@@ -481,10 +538,27 @@ UpdateTransactionReport PairedUpdateCoordinator::RecoverOnBoot() noexcept {
             return report;
         }
         // Safe rollback to previous compatible non-revoked pair.
+        if (latest.commitGen == UINT64_MAX) {
+            report.committed = false;
+            report.finalStage = UpdateStage::RepairRequired;
+            report.updateError = ErrorCode::OutOfCapacity;
+            report.recoveryOutcome = RecoveryOutcome::RepairRequiredPreservedNewSave;
+            report.activePair = latest;
+            report.preservedSaveRevision = currentSaveRev;
+            return report;
+        }
         PairedRecord rolledBack = previous;
         rolledBack.commitGen = latest.commitGen + 1u;
         rolledBack.minSecurityVersion = m_store.TrustedMinSecurityVersion();
-        (void)m_store.WriteCommitVoucher(rolledBack, true);
+        if (!m_store.WriteCommitVoucher(rolledBack, true)) {
+            report.committed = false;
+            report.finalStage = UpdateStage::RepairRequired;
+            report.updateError = ErrorCode::IOError;
+            report.recoveryOutcome = RecoveryOutcome::RepairRequiredPreservedNewSave;
+            report.activePair = latest;
+            report.preservedSaveRevision = currentSaveRev;
+            return report;
+        }
         m_store.ClearTrialMarker();
         report.committed = false;
         report.finalStage = UpdateStage::RollingBack;

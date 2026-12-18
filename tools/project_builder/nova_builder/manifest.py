@@ -8,9 +8,13 @@ import re
 import struct
 from typing import Any
 
+from .baker_bridge import BakerBridgeError, verify_cooked_bundle_dir
 from .crypto import ed25519_verify, sha256_hex
 from .path_safety import PathTraversalError, safe_join
-from .profiles import DEV_ONLY_MODULES, FEATURE_PROFILES, PLATFORM_POLICIES, RETIRED_PROFILES, RETIRED_TARGETS
+from .prewarm_v2 import ShaderPackageError, validate_pso_prewarm_v2
+from .profiles import (
+    DEV_ONLY_MODULES, FEATURE_PROFILES, RETIRED_PROFILES, RETIRED_TARGETS, ResolveError, resolve_feature_profile,
+)
 
 DEV_LEAK_TOKENS = (
     "ai_probe",
@@ -90,7 +94,10 @@ def _check_elf_abi(so_path: Path, expected_abi: str) -> str | None:
     expected_machine = ELF_MACHINE_BY_ABI.get(expected_abi)
     if expected_machine is None:
         return f"unsupported ABI directory '{expected_abi}'"
-    data = so_path.read_bytes()
+    if so_path.is_symlink():
+        return f"{so_path.as_posix()} is a symlink (symlinks forbidden in package artifacts)"
+    with so_path.open("rb") as fh:
+        data = fh.read(64)
     if len(data) < 20 or data[:4] != b"\x7fELF":
         return f"{so_path.as_posix()} is not a valid ELF binary"
     ei_data = data[5]
@@ -106,7 +113,167 @@ def _check_elf_abi(so_path: Path, expected_abi: str) -> str | None:
     return None
 
 
-def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> dict[str, Any]:
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = {}
+    for name, value in pairs:
+        if name in obj:
+            raise ValueError(f"duplicate JSON field '{name}'")
+        obj[name] = value
+    return obj
+
+
+def _validate_target_identity(manifest: dict[str, Any], errors: list[str]) -> str | None:
+    """Re-resolve the declared combination before using it to derive package paths."""
+    target, profile = manifest["target"], manifest["profile"]
+    caps = manifest["capabilityTable"]
+    backend = caps.get("gpuBackend")
+    if not isinstance(backend, str) or not backend:
+        errors.append("TARGET_ERROR: capabilityTable.gpuBackend must identify the actual backend")
+        return None
+    try:
+        resolved = resolve_feature_profile(target, profile, {}, backend=None if target == "headless" else backend)
+    except ResolveError as exc:
+        errors.append(f"TARGET_ERROR [{exc.code}]: {exc.message}")
+        return None
+
+    expected = resolved["capabilityTable"]
+    for field in ("target", "profile", "gpuBackend", "abis", "isRelease", "scriptProfile",
+                  "programRepresentation", "dynamicScriptAllowed", "jitAllowed"):
+        value = caps.get(field)
+        if type(value) is not type(expected[field]) or value != expected[field]:
+            errors.append(f"TARGET_ERROR: capabilityTable.{field} disagrees with {target}/{backend} and {profile}")
+    required = [m for m in resolved["enabledModules"] if m.startswith("rhi_")]
+    enabled = [m for m in manifest["enabledModules"] if m.startswith("rhi_")]
+    if enabled != required or any(m in manifest["strippedModules"] for m in required):
+        errors.append(f"TARGET_ERROR: expected RHI modules {required}, got {enabled} for {target}/{backend}")
+
+    delivery = manifest.get("delivery", {})
+    if delivery.get("renderBackend") not in (None, backend):
+        errors.append("TARGET_ERROR: delivery.renderBackend disagrees with capabilityTable.gpuBackend")
+    # Pre-N00 Web builds remain readable. Native compiled deliveries must identify their exact lock.
+    native = target in ("windows", "android", "ios")
+    if native and type(delivery.get("compiled")) is not bool:
+        errors.append("TARGET_ERROR: native delivery.compiled must be a boolean")
+    if "nativeBuildInputs" in delivery or "nativePackageSha256" in manifest:
+        digest = manifest.get("nativePackageSha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append("TARGET_ERROR: native build inputs require a valid nativePackageSha256")
+        status = "locked_candidate" if "toolchainLockSha256" in manifest else "unlocked_candidate"
+        if not native or delivery.get("nativeBuildInputs") != status:
+            errors.append("TARGET_ERROR: delivery.nativeBuildInputs disagrees with target or toolchain lock")
+    if ("toolchainLockSha256" in manifest or "toolchainTarget" in manifest
+            or (native and delivery.get("compiled") is True)):
+        lock = manifest.get("toolchainLockSha256")
+        identity = manifest.get("toolchainTarget")
+        if not isinstance(lock, str) or not re.fullmatch(r"[0-9a-f]{64}", lock):
+            errors.append("TARGET_ERROR: missing or invalid toolchainLockSha256")
+        if len(expected["abis"]) != 1 or identity != {
+            "target": target, "backendType": backend, "profile": profile,
+            "abi": expected["abis"][0], "configuration": "Release",
+        }:
+            errors.append("TARGET_ERROR: toolchainTarget disagrees with resolved graphics profile, ABI or configuration")
+    return expected["gpuBackend"]
+
+
+def _validate_shader_package(
+    manifest: dict[str, Any], root: Path, artifacts: dict[str, dict[str, Any]], backend: str, errors: list[str],
+    *, expected_min_ios: int | None, expected_msl: int | None,
+) -> None:
+    """Check the selected shader subtree and bootstrap against the outer artifact registry."""
+    target = manifest["target"]
+    delivery = manifest.get("delivery", {})
+    declared = {s for s in artifacts if s.lower().startswith("shaders/")
+                or s.lower().endswith(".nvsh") or s.lower().split("/")[-1] == "pso_prewarm.json"}
+    # Discover unregistered files for rejection only. Selection always uses the resolved pair.
+    present = set()
+    pending = [root / "shaders"] if (root / "shaders").exists() else []
+    try:
+        while pending:
+            item = pending.pop()
+            if item.is_symlink() or item.resolve() != item:
+                errors.append(f"PREWARM_ERROR: shader path must not be a link: {item.relative_to(root)}")
+                return
+            if item.is_dir():
+                pending.extend(item.iterdir())
+            else:
+                present.add(item.relative_to(root).as_posix())
+    except (OSError, RuntimeError) as exc:
+        errors.append(f"PREWARM_ERROR: cannot inspect shader files: {exc}")
+        return
+    if (root / "pso_prewarm.json").exists():
+        present.add("pso_prewarm.json")
+    if present - declared:
+        errors.append(f"PREWARM_ERROR [shader_artifact]: unregistered shader files {sorted(present - declared)}")
+    if backend == "None":
+        if declared or "prewarmManifest" in manifest:
+            errors.append("PREWARM_ERROR: headless packages cannot include graphics artifacts")
+        return
+    bootstrap_path = "content/bootstrap.pak"
+    if artifacts.get(bootstrap_path, {}).get("role") != "logic_content":
+        errors.append("PREWARM_ERROR: bootstrap must be registered as logic_content")
+        return
+    try:
+        bootstrap = json.loads(safe_join(root, bootstrap_path).read_bytes(), object_pairs_hook=_unique_fields)
+    except (OSError, ValueError) as exc:
+        errors.append(f"PREWARM_ERROR: cannot read bootstrap identity: {exc}")
+        return
+    if (not isinstance(bootstrap, dict) or bootstrap.get("buildId") != manifest.get("buildId")
+            or bootstrap.get("profile") != manifest["profile"]):
+        errors.append("PREWARM_ERROR: bootstrap buildId or profile does not match manifest")
+        return
+    # Native build inputs also travel in uncompiled templates. Only plain templates can omit shaders.
+    if (target in ("ios", "macos", "windows") and delivery.get("kind") == "template"
+            and delivery.get("compiled") is False and delivery.get("entryPoint") is None
+            and "nativeBuildInputs" not in delivery and "nativePackageSha256" not in manifest
+            and not declared and not present and "prewarmManifest" not in manifest
+            and "prewarmManifest" not in bootstrap):
+        return
+
+    path = f"shaders/{target}/{backend}/pso_prewarm.json"
+    if "pso_prewarm.json" in declared:
+        errors.append("PREWARM_ERROR: formal GPU package must not ship legacy v1 'pso_prewarm.json'")
+    if path not in artifacts:
+        errors.append(f"PREWARM_ERROR: formal GPU package missing required v2 prewarm manifest '{path}'")
+        return
+    # Metal deployment versions come from the trusted target lock, never the package itself.
+    versions = {"expected_min_ios": expected_min_ios, "expected_msl": expected_msl} if backend == "Metal" else {}
+    try:
+        package = validate_pso_prewarm_v2(
+            safe_join(root, path).read_bytes(), package_root=root,
+            expected_target=target, expected_backend=backend, expected_build_id=manifest.get("buildId"),
+            manifest_rel_path=path, **versions,
+        )
+    except ShaderPackageError as exc:
+        errors.append(f"PREWARM_ERROR [{exc.code}]: {exc.message}")
+        return
+    except (OSError, PathTraversalError) as exc:
+        errors.append(f"PREWARM_ERROR: cannot read prewarm manifest: {exc}")
+        return
+    expected = {
+        "schemaVersion": 2, "path": path, "sha256": artifacts[path].get("sha256"),
+        "target": target, "backendType": backend, "totalVariants": package["totalVariants"],
+        "programCount": len(package["programs"]), "pipelineCount": len(package["pipelines"]),
+    }
+    for source, container in (("build manifest", manifest), ("bootstrap", bootstrap)):
+        if canonical_json_bytes(container.get("prewarmManifest")) != canonical_json_bytes(expected):
+            errors.append(f"PREWARM_ERROR: {source} prewarm summary does not match shader package")
+    # Both v1 stages and v2 Metal libraries are registered once per distinct bundle.
+    required = {path} | {stage["bundlePath"] for stage in package["stages"]}
+    for name in sorted(required):
+        if artifacts.get(name, {}).get("role") != "derived":
+            errors.append(f"PREWARM_ERROR [shader_artifact]: '{name}' must be registered as derived")
+    if declared - required:
+        errors.append(f"PREWARM_ERROR [shader_artifact]: unused or cross-target files {sorted(declared - required)}")
+
+
+def validate_manifest(
+    manifest_path: Path,
+    *,
+    strict_licenses: bool = False,
+    trusted_public_keys_hex: set[str] | list[str] | tuple[str, ...] | None = None,
+    expected_min_ios: int | None = None,
+    expected_msl: int | None = None,
+) -> dict[str, Any]:
     """Validate build-manifest.json integrity, dev-tool leakage, ABI purity, licenses, and signature (PKG-03)."""
     manifest_path = manifest_path.resolve()
     root_dir = manifest_path.parent
@@ -116,9 +283,22 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
     if not manifest_path.is_file():
         return {"ok": False, "errors": [f"Manifest not found: {manifest_path}"], "warnings": []}
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "errors": [f"Malformed build-manifest.json: {exc}"], "warnings": []}
+    if not isinstance(manifest, dict):
+        return {"ok": False, "errors": ["Malformed build-manifest.json: root must be a JSON object"], "warnings": []}
     target = manifest.get("target", "")
     profile = manifest.get("profile", "")
+    if (not isinstance(target, str) or not target or not isinstance(profile, str) or not profile
+            or not isinstance(manifest.get("capabilityTable"), dict)
+            or not isinstance(manifest.get("delivery", {}), dict)
+            or any(not isinstance(manifest.get(key), list) or not all(isinstance(m, str) for m in manifest[key])
+                   for key in ("enabledModules", "strippedModules"))):
+        return {"ok": False, "errors": ["TARGET_ERROR: malformed target, profile, capabilities, modules or delivery"],
+                "warnings": []}
+
     is_release = bool(FEATURE_PROFILES.get(profile, {}).get("isRelease", True))
 
     # 1. Required top-level fields & separate digests
@@ -144,36 +324,58 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
 
     # 2. Verify every artifact on disk + root traceability + duplicate path check + digest recomputation
     artifacts = manifest.get("artifacts", [])
+    valid_artifacts_for_digest: list[dict[str, Any]] = []
     if not isinstance(artifacts, list) or not artifacts:
         errors.append("Manifest has empty artifacts list")
+        artifacts = []
     else:
         seen_paths: set[str] = set()
         for art in artifacts:
+            if not isinstance(art, dict):
+                errors.append(f"Malformed artifact entry (expected object): {art!r}")
+                continue
             rel_path = art.get("path", "")
             root_source = art.get("rootSource", "")
-            if not rel_path or not root_source:
+            if not isinstance(rel_path, str) or not rel_path or not isinstance(root_source, str) or not root_source:
                 errors.append(f"Artifact missing path or rootSource traceability: {art}")
                 continue
-            if rel_path in seen_paths:
-                errors.append(f"DUPLICATE_ARTIFACT_PATH: duplicate artifact path '{rel_path}'")
-                continue
-            seen_paths.add(rel_path)
             try:
                 disk_path = safe_join(root_dir, rel_path, label="manifest artifact path")
             except PathTraversalError as exc:
                 errors.append(f"PATH_TRAVERSAL_ERROR: {exc}")
                 continue
+            norm_rel = disk_path.relative_to(root_dir).as_posix()
+            if rel_path != norm_rel:
+                errors.append(f"NON_CANONICAL_ARTIFACT_PATH: '{rel_path}' must be normalized POSIX '{norm_rel}'")
+                continue
+            if norm_rel in seen_paths:
+                errors.append(f"DUPLICATE_ARTIFACT_PATH: duplicate artifact path '{rel_path}'")
+                continue
+            seen_paths.add(norm_rel)
+            unres = root_dir.joinpath(*norm_rel.split("/"))
+            if unres.is_symlink() or disk_path.is_symlink():
+                errors.append(f"SYMLINK_ARTIFACT_REJECTED: '{rel_path}' must not be a symlink")
+                continue
             if not disk_path.is_file():
                 errors.append(f"Missing artifact on disk: {rel_path}")
                 continue
             raw = disk_path.read_bytes()
-            if len(raw) != int(art.get("sizeBytes", -1)):
-                errors.append(f"Artifact size mismatch for {rel_path}: expected {art.get('sizeBytes')}, got {len(raw)}")
+            declared_size = art.get("sizeBytes")
+            if isinstance(declared_size, bool) or not isinstance(declared_size, int):
+                errors.append(f"Artifact sizeBytes must be integer for {rel_path}: got {declared_size!r}")
+                continue
+            if len(raw) != declared_size:
+                errors.append(f"Artifact size mismatch for {rel_path}: expected {declared_size}, got {len(raw)}")
+            declared_sha = art.get("sha256")
             actual_hash = sha256_hex(raw)
-            if actual_hash != art.get("sha256"):
-                errors.append(f"Artifact SHA-256 mismatch for {rel_path}: expected {art.get('sha256')}, got {actual_hash}")
+            if not isinstance(declared_sha, str) or actual_hash != declared_sha:
+                errors.append(f"Artifact SHA-256 mismatch for {rel_path}: expected {declared_sha}, got {actual_hash}")
+            if isinstance(declared_sha, str) and isinstance(art.get("role"), str):
+                valid_artifacts_for_digest.append(art)
+            else:
+                errors.append(f"Malformed artifact hash or role: {rel_path}")
 
-        recomputed = compute_separate_digests(artifacts)
+        recomputed = compute_separate_digests(valid_artifacts_for_digest)
         for key, expected_val in recomputed.items():
             if manifest.get(key) != expected_val:
                 errors.append(f"Digest mismatch for {key}: manifest={manifest.get(key)} vs recomputed={expected_val}")
@@ -193,7 +395,7 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
                 if tok in low:
                     errors.append(f"DEV_TOOL_LEAK: link map symbol '{sym}' matches forbidden dev token '{tok}'")
                     break
-        for art in artifacts:
+        for art in valid_artifacts_for_digest:
             low_path = str(art.get("path", "")).lower()
             low_src = str(art.get("rootSource", "")).lower()
             for tok in DEV_LEAK_TOKENS:
@@ -209,18 +411,7 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
             )
 
     # 4. Capability consistency with profile & policy
-    caps = manifest.get("capabilityTable", {})
-    prof_spec = FEATURE_PROFILES.get(profile)
-    pol_spec = PLATFORM_POLICIES.get(target)
-    if prof_spec:
-        if caps.get("scriptProfile") != prof_spec["scriptProfile"]:
-            errors.append(
-                f"Capability mismatch: scriptProfile={caps.get('scriptProfile')} != profile {prof_spec['scriptProfile']}"
-            )
-        if bool(caps.get("dynamicScriptAllowed")) != bool(prof_spec["dynamicScriptAllowed"]):
-            errors.append("Capability mismatch: dynamicScriptAllowed disagrees with FeatureProfile")
-    if pol_spec and pol_spec.get("strictlyNoJit") and caps.get("jitAllowed"):
-        errors.append(f"Policy violation: target '{target}' strictly forbids JIT")
+    gpu_backend = _validate_target_identity(manifest, errors)
 
     # 5. EXPORT-03 Subpackage closure check
     subpackages = manifest.get("subpackages", {})
@@ -239,6 +430,8 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
         if libs_root.is_dir():
             for abi_dir in sorted(p for p in libs_root.iterdir() if p.is_dir()):
                 for so_file in sorted(abi_dir.glob("*.so")):
+                    if abi_dir.name != "arm64-v8a":
+                        errors.append(f"ANDROID_ABI_ERROR: unexpected ABI directory {abi_dir.name}")
                     abi_err = _check_elf_abi(so_file, abi_dir.name)
                     if abi_err:
                         errors.append(f"ANDROID_ABI_ERROR: {abi_err}")
@@ -284,8 +477,8 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
                         f"WEB_BUDGET_ERROR: firstLoadTotalBrotliBytes ({vals['firstLoadTotalBrotliBytes']}) != "
                         f"wasmBrotliBytes + jsGlueBrotliBytes + assetsBrotliBytes ({expected_total})"
                     )
-                wasm_arts = [a for a in artifacts if str(a.get("path", "")).lower().endswith(".wasm")]
-                if wasm_arts and sum(int(a.get("sizeBytes", 0)) for a in wasm_arts) != vals["wasmRawBytes"]:
+                wasm_arts = [a for a in valid_artifacts_for_digest if str(a.get("path", "")).lower().endswith(".wasm")]
+                if sum(int(a.get("sizeBytes", 0)) for a in wasm_arts) != vals["wasmRawBytes"]:
                     errors.append("WEB_BUDGET_ERROR: wasmRawBytes disagrees with .wasm artifact sizeBytes")
 
     # 7c. Web explicit driver & static program identity verification (C22-01 + C20-01 + C19-01)
@@ -314,54 +507,47 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
                 if not isinstance(phash, str) or not HEX64_RE.fullmatch(phash):
                     errors.append("STATIC_PROGRAM_ERROR: staticProgramManifest.programHash invalid")
 
-    # 7d. Shader prewarm manifest consistency (C08-01 §5.3)
-    prewarm_path = root_dir / "pso_prewarm.json"
-    if isinstance(artifacts, list) and any(a.get("path") == "pso_prewarm.json" for a in artifacts) and prewarm_path.is_file():
-        try:
-            pw = json.loads(prewarm_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"PREWARM_ERROR: malformed pso_prewarm.json: {exc}")
+    # 7d. Shader prewarm manifest v2 consistency (G12 / SHADER_PACKAGE.md) & legacy v1 rejection on formal GPU packages
+    artifact_by_path = {art["path"]: art for art in valid_artifacts_for_digest}
+    if gpu_backend is not None:
+        _validate_shader_package(
+            manifest, root_dir, artifact_by_path, gpu_backend, errors,
+            expected_min_ios=expected_min_ios, expected_msl=expected_msl,
+        )
+
+    # 7e. CookedBundle verification (WP-10 / nova_baker multi-asset bundle integrity)
+    cooked_meta = manifest.get("cookedBundle")
+    if cooked_meta is not None:
+        if not isinstance(cooked_meta, dict):
+            errors.append("COOKED_BUNDLE_ERROR: cookedBundle must be a JSON object")
         else:
-            if not isinstance(pw, dict) or pw.get("schemaVersion") != 1:
-                errors.append("PREWARM_ERROR: pso_prewarm.json requires schemaVersion == 1")
+            if target in ("web", "windows", "android", "ios") and gpu_backend is not None:
+                expected_profile = f"{target}_{gpu_backend.lower()}"
+                if cooked_meta.get("profile") != expected_profile:
+                    errors.append(f"COOKED_BUNDLE_ERROR: expected target profile '{expected_profile}'")
+            cm_path = cooked_meta.get("manifestPath")
+            if not isinstance(cm_path, str) or cm_path not in artifact_by_path:
+                errors.append(f"COOKED_BUNDLE_ERROR: cookedBundle.manifestPath '{cm_path}' missing from artifacts")
             else:
-                tiers = pw.get("tiers")
-                if not isinstance(tiers, dict):
-                    errors.append("PREWARM_ERROR: pso_prewarm.json missing tiers object")
-                else:
-                    seen_vkeys: set[str] = set()
-                    actual_total = 0
-                    for tier_name, entries in tiers.items():
-                        if not isinstance(entries, list):
-                            errors.append(f"PREWARM_ERROR: tier '{tier_name}' must be a list")
-                            continue
-                        for item in entries:
-                            actual_total += 1
-                            vkey = item.get("variantKey") if isinstance(item, dict) else None
-                            bhash = item.get("binaryHash") if isinstance(item, dict) else None
-                            if not isinstance(vkey, str) or not vkey:
-                                errors.append("PREWARM_ERROR: variant entry missing variantKey")
-                            elif vkey in seen_vkeys:
-                                errors.append(f"PREWARM_ERROR: duplicate variantKey '{vkey}' across tiers")
-                            else:
-                                seen_vkeys.add(vkey)
-                            if not isinstance(bhash, str) or not HEX64_RE.fullmatch(bhash) or bhash == ("0" * 64):
-                                errors.append(f"PREWARM_ERROR: variant '{vkey}' has invalid binaryHash")
-                    if pw.get("totalVariants") != actual_total:
-                        errors.append(
-                            f"PREWARM_ERROR: totalVariants ({pw.get('totalVariants')}) != actual ({actual_total})"
-                        )
-                    req_vars = pw.get("requiredVariants")
-                    if isinstance(req_vars, list):
-                        for rk in req_vars:
-                            if rk not in seen_vkeys:
-                                errors.append(f"PREWARM_ERROR: required variant '{rk}' missing from pso_prewarm.json")
-                    if pw.get("backendType") != "None" and "builtinPipelinesRequired" in pw:
-                        if pw.get("builtinPipelinesRequired") != 4:
-                            errors.append(
-                                f"PREWARM_ERROR: builtinPipelinesRequired must be 4 for GPU backend "
-                                f"(got {pw.get('builtinPipelinesRequired')!r})"
-                            )
+                if artifact_by_path[cm_path].get("role") != "logic_content":
+                    errors.append(f"COOKED_BUNDLE_ERROR: '{cm_path}' must have role 'logic_content'")
+                try:
+                    cm_disk = safe_join(root_dir, cm_path, label="cookedBundle.manifestPath")
+                    cm_data = verify_cooked_bundle_dir(
+                        cm_disk.parent,
+                        expected_profile=cooked_meta.get("profile"),
+                        expected_tree=cooked_meta.get("tree"),
+                    )
+                    tree_sha = cm_data["tree"]
+                    cooked_rel_dir = cm_path.rsplit("/", 1)[0]
+                    for row in cm_data["assets"]:
+                        blob_rel = f"{cooked_rel_dir}/versions/{tree_sha}/{row['guid']}.bin"
+                        if blob_rel not in artifact_by_path:
+                            errors.append(f"COOKED_BUNDLE_ERROR: cooked blob '{blob_rel}' missing from manifest artifacts")
+                        elif artifact_by_path[blob_rel].get("sha256") != row["sha256"]:
+                            errors.append(f"COOKED_BUNDLE_ERROR: cooked blob '{blob_rel}' digest disagrees with cooked_manifest.json")
+                except (PathTraversalError, BakerBridgeError) as exc:
+                    errors.append(f"COOKED_BUNDLE_ERROR: {exc}")
 
     # 8. License & privacy checks
     licenses_complete = True
@@ -392,34 +578,46 @@ def validate_manifest(manifest_path: Path, *, strict_licenses: bool = False) -> 
     # 9. Verify optional Ed25519 signature over canonical unsigned payload
     signing = manifest.get("signing", {})
     signature_verified = False
-    has_sig = bool(signing and signing.get("signatureHex"))
-    has_pub = bool(signing and signing.get("publicKeyHex"))
-    if signing and signing.get("signed") and not (has_sig and has_pub):
+    signing_key_trusted = False
+    trusted_set = (
+        {str(k).strip().lower() for k in trusted_public_keys_hex}
+        if trusted_public_keys_hex is not None
+        else None
+    )
+    has_sig = bool(isinstance(signing, dict) and signing.get("signatureHex"))
+    has_pub = bool(isinstance(signing, dict) and signing.get("publicKeyHex"))
+    if isinstance(signing, dict) and signing.get("signed") and not (has_sig and has_pub):
         errors.append("Ed25519 manifest signing block declares signed=true but is missing signatureHex or publicKeyHex")
     elif has_sig != has_pub:
         errors.append("Ed25519 manifest signing block is incomplete (requires both signatureHex and publicKeyHex)")
     elif has_sig and has_pub:
-        unsigned = copy.deepcopy(manifest)
-        unsigned["signing"] = {k: v for k, v in signing.items() if k != "signatureHex"}
-        payload = canonical_json_bytes(unsigned)
-        try:
-            pub = bytes.fromhex(signing["publicKeyHex"])
-            sig = bytes.fromhex(signing["signatureHex"])
-            if not ed25519_verify(pub, payload, sig):
-                errors.append("Ed25519 manifest signature verification FAILED")
-            else:
-                signature_verified = True
-        except ValueError as exc:
-            errors.append(f"Invalid hex in signing block: {exc}")
+        pub_hex_norm = str(signing["publicKeyHex"]).strip().lower()
+        if trusted_set is not None and pub_hex_norm not in trusted_set:
+            errors.append(f"UNTRUSTED_SIGNING_KEY: manifest publicKeyHex '{pub_hex_norm}' is not in trusted keyring")
+        else:
+            unsigned = copy.deepcopy(manifest)
+            unsigned["signing"] = {k: v for k, v in signing.items() if k != "signatureHex"}
+            payload = canonical_json_bytes(unsigned)
+            try:
+                pub = bytes.fromhex(pub_hex_norm)
+                sig = bytes.fromhex(str(signing["signatureHex"]))
+                if not ed25519_verify(pub, payload, sig):
+                    errors.append("Ed25519 manifest signature verification FAILED")
+                else:
+                    signature_verified = True
+                    signing_key_trusted = trusted_set is not None
+            except ValueError as exc:
+                errors.append(f"Invalid hex in signing block: {exc}")
 
     return {
         "ok": len(errors) == 0,
         "manifestPath": str(manifest_path),
         "target": target,
         "profile": profile,
-        "artifactCount": len(artifacts),
+        "artifactCount": len(artifacts) if isinstance(artifacts, list) else 0,
         "licensesComplete": licenses_complete,
         "signatureVerified": signature_verified,
+        "signingKeyTrusted": signing_key_trusted,
         "errors": errors,
         "warnings": warnings,
     }

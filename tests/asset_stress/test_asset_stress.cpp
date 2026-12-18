@@ -1,5 +1,7 @@
 #include "asset.hpp"
 #include "backends/null/null_device.hpp"
+#include "hydration.hpp"
+#include "world/world.hpp"
 
 #include <atomic>
 #include <stdint.h>
@@ -16,6 +18,168 @@
 namespace {
 using namespace nova;
 using namespace nova::asset;
+
+// Test-local mount/bundle coordinator composing Manifest + SceneWorld + AssetManager + Hydration.
+class Mount {
+public:
+    Mount(AllocatorContext allocator, Domain domain, Manifest&& manifest)
+        : m_manifest(std::move(manifest)), m_world(domain.world, allocator), m_assets(allocator, domain),
+          m_visual(allocator, m_assets), m_bindings(allocator) {}
+    const Manifest& Registry() const {
+        return m_manifest;
+    }
+    SceneWorld& World() {
+        return m_world;
+    }
+    AssetManager& Assets() {
+        return m_assets;
+    }
+    Hydration& Visual() {
+        return m_visual;
+    }
+    [[nodiscard]] Result<String> SaveKey(AllocatorContext allocator, StringView key) const {
+        return m_manifest.SaveKey(allocator, key);
+    }
+    const ReadLease* Binding(AssetGUID guid) const {
+        const auto* entry = m_manifest.Find(guid);
+        if (!entry) {
+            return nullptr;
+        }
+        const auto* lease = m_bindings.TryGet(size_t(entry - m_manifest.Entries().Data()));
+        return lease && *lease ? lease : nullptr;
+    }
+
+private:
+    friend class BundleRuntime;
+    Manifest m_manifest;
+    SceneWorld m_world;
+    AssetManager m_assets;
+    Hydration m_visual;
+    Array<ReadLease> m_bindings;
+};
+
+struct Binder {
+    void* context = nullptr;
+    Result<ReadLease> (*bind)(void*, Mount&, const BundleEntry&) = nullptr;
+    Result<void> (*finalize)(void*, Mount&) = nullptr;
+};
+
+class BundleRuntime {
+public:
+    BundleRuntime(AllocatorContext allocator, uint64_t session) : m_allocator(allocator), m_session(session) {}
+    Mount* Active() const {
+        return m_active.Get();
+    }
+    [[nodiscard]] Result<void> Prepare(StringView json, bool layoutAvailable = false) {
+        if (!m_session || m_candidate) {
+            return Error{ErrorCode::InvalidState, "Bundle", "prepare"};
+        }
+        auto manifest = Manifest::Parse(m_allocator, json, layoutAvailable);
+        if (!manifest) {
+            return manifest.GetError();
+        }
+        static std::atomic<uint64_t> epoch{0};
+        const uint64_t next = epoch.fetch_add(1) + 1;
+        if (!next || next > kMaxWorldGeneration) {
+            return Error{ErrorCode::OutOfCapacity, "Bundle", "world generation"};
+        }
+        Domain domain{m_session, next, PackWorld(1, next)};
+        auto mount = MakeUnique<Mount>(m_allocator, m_allocator, domain, std::move(manifest.Value()));
+        if (!mount || !mount->Assets().IsValid()) {
+            return Error{ErrorCode::OutOfMemory, "Bundle", "candidate"};
+        }
+        const auto count = mount->Registry().Entries().Size();
+        if (!mount->m_bindings.Reserve(count)) {
+            return Error{ErrorCode::OutOfMemory, "Bundle", "bindings"};
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!mount->m_bindings.TryEmplaceBack()) {
+                return Error{ErrorCode::OutOfCapacity, "Bundle", "bindings"};
+            }
+        }
+        auto init = mount->World().Initialize();
+        if (!init) {
+            return init;
+        }
+        m_candidate = std::move(mount);
+        return {};
+    }
+    [[nodiscard]] Result<void> Bind(Binder binder) {
+        if (!m_candidate || m_bound || m_binding || !binder.bind) {
+            return Error{ErrorCode::InvalidState, "Bundle", "bind"};
+        }
+        m_binding = true;
+        auto& mount = *m_candidate;
+        const auto& manifest = mount.Registry();
+        const auto order = manifest.Closure();
+        for (size_t n = 0; n < order.Size(); ++n) {
+            const auto index = order[n];
+            const auto& entry = manifest.Entries()[index];
+            auto lease = binder.bind(binder.context, mount, entry);
+            if (!lease || lease.Value().Ticket().key != entry.key || !mount.Assets().IsCurrent(lease.Value().Ticket())) {
+                m_binding = false;
+                Rollback();
+                return lease ? Error{ErrorCode::IncompatibleContent, "Bundle", "unbound", uint32_t(n)}
+                             : lease.GetError();
+            }
+            if (entry.width) {
+                const auto bytes = lease.Value().Bytes();
+                if (bytes.Size() < 8 || bytes[4] + 256u * bytes[5] != entry.width ||
+                    bytes[6] + 256u * bytes[7] != entry.height) {
+                    m_binding = false;
+                    Rollback();
+                    return Error{ErrorCode::IncompatibleContent, "Bundle", "dimensions", uint32_t(n)};
+                }
+            }
+            mount.m_bindings.Data()[index] = std::move(lease.Value());
+        }
+        auto result = binder.finalize ? binder.finalize(binder.context, mount) : Result<void>{};
+        m_binding = false;
+        if (!result) {
+            Rollback();
+            return result;
+        }
+        m_bound = true;
+        return {};
+    }
+    [[nodiscard]] Result<void> AtomicCommit() {
+        if (!m_bound || !m_candidate || m_binding || !m_candidate->World().CanReplace() ||
+            (m_active && !m_active->World().CanReplace())) {
+            return Error{ErrorCode::InvalidState, "Bundle", "commit"};
+        }
+        auto order = m_candidate->Registry().Closure();
+        for (size_t i = 0; i < order.Size(); ++i) {
+            if (!m_candidate->Assets().IsCurrent(m_candidate->m_bindings.Data()[order[i]].Ticket())) {
+                Rollback();
+                return Error{ErrorCode::StaleLease, "Bundle", "changed"};
+            }
+        }
+        auto retired = std::move(m_active);
+        m_active = std::move(m_candidate);
+        m_bound = false;
+        return {};
+    }
+    void Rollback() {
+        if (!m_binding) {
+            m_candidate.Reset();
+            m_bound = false;
+        }
+    }
+    [[nodiscard]] Result<void> Complete(LoadTicket t, Span<const uint8_t> bytes) {
+        if (!m_active || m_active->Assets().Identity() != t.domain) {
+            return Error{ErrorCode::StaleLease, "Bundle", "retired mount"};
+        }
+        return m_active->Assets().Complete(t, bytes);
+    }
+
+private:
+    AllocatorContext m_allocator;
+    uint64_t m_session = 0;
+    Unique<Mount> m_active;
+    Unique<Mount> m_candidate;
+    bool m_bound = false;
+    bool m_binding = false;
+};
 
 std::atomic<uint64_t> g_checks{0};
 uint64_t g_fingerprint = 0xcbf29ce484222325ull;

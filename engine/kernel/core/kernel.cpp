@@ -86,6 +86,49 @@ void EffectScope::DisposeAll() {
     }
     m_disposing = false;
 }
+bool ServiceRegistry::SetAllocator(AllocatorContext allocator) noexcept {
+    if (m_locked || Count() != 0) {
+        return false;
+    }
+    m_services.Release();
+    m_inlineEntries.Fill({});
+    m_inlineCount = 0;
+    m_services = FlatHashMap<uint64_t, Binding>(allocator);
+    return true;
+}
+void ServiceRegistry::Release() noexcept {
+    if (m_locked || Count() != 0) {
+        return;
+    }
+    m_services.Release();
+    m_inlineEntries.Fill({});
+    m_inlineCount = 0;
+}
+void* ServiceRegistry::FindRaw(uint64_t key) const noexcept {
+    if (HasInjectedAllocator()) {
+        const Binding* entry = m_services.Find(key);
+        return entry ? entry->service : nullptr;
+    }
+    for (size_t i = 0; i < m_inlineEntries.Size(); ++i) {
+        if (m_inlineEntries[i].occupied && m_inlineEntries[i].key == key) {
+            return m_inlineEntries[i].binding.service;
+        }
+    }
+    return nullptr;
+}
+bool ServiceRegistry::EraseRaw(uint64_t key) noexcept {
+    if (HasInjectedAllocator()) {
+        return m_services.TryRemove(key);
+    }
+    for (size_t i = 0; i < m_inlineEntries.Size(); ++i) {
+        if (m_inlineEntries[i].occupied && m_inlineEntries[i].key == key) {
+            m_inlineEntries[i] = {};
+            --m_inlineCount;
+            return true;
+        }
+    }
+    return false;
+}
 Result<void> ServiceRegistry::RegisterRaw(uint64_t key, void* service, EffectScope& owner) {
     if (m_locked) {
         return Fail(ErrorCode::InvalidState, "runtime");
@@ -93,30 +136,60 @@ Result<void> ServiceRegistry::RegisterRaw(uint64_t key, void* service, EffectSco
     if (!service) {
         return Fail(ErrorCode::InvalidArgument, "service");
     }
-    if (m_services.Contains(key)) {
+    if (FindRaw(key) != nullptr) {
         return Fail(ErrorCode::AlreadyExists, "service");
     }
     if (!owner.HasSpace() || m_next == UINT64_MAX) {
         return Fail(ErrorCode::OutOfCapacity, "cleanup");
     }
-    if (!m_services.Reserve(m_services.Size() + 1)) {
-        return Fail(ErrorCode::OutOfMemory, "registry");
+    if (HasInjectedAllocator()) {
+        if (!m_services.Reserve(m_services.Size() + 1)) {
+            return Fail(ErrorCode::OutOfMemory, "registry");
+        }
+        // No allocation or callouts between reserving the cleanup record and publishing it.
+        EffectScope::Entry& entry = owner.m_entries[owner.m_count];
+        entry = {EffectScope::CleanupFn{}, this, key, m_next + 1};
+        if (m_services.TryInsert(key, Binding{service, entry.generation}) != decltype(m_services)::MapStatus::Ok) {
+            entry = {};
+            return Fail(ErrorCode::OutOfCapacity, "binding");
+        }
+        ++owner.m_count;
+        ++m_next;
+        return {};
     }
-    // No allocation or callouts between reserving the cleanup record and publishing it.
+    size_t freeIdx = m_inlineEntries.Size();
+    for (size_t i = 0; i < m_inlineEntries.Size(); ++i) {
+        if (!m_inlineEntries[i].occupied) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == m_inlineEntries.Size()) {
+        return Fail(ErrorCode::OutOfCapacity, "registry");
+    }
     EffectScope::Entry& entry = owner.m_entries[owner.m_count];
     entry = {EffectScope::CleanupFn{}, this, key, m_next + 1};
-    if (m_services.TryInsert(key, Binding{service, entry.generation}) != decltype(m_services)::MapStatus::Ok) {
-        entry = {};
-        return Fail(ErrorCode::OutOfCapacity, "binding");
-    }
+    m_inlineEntries[freeIdx] = {key, Binding{service, entry.generation}, true};
+    ++m_inlineCount;
     ++owner.m_count;
     ++m_next;
     return {};
 }
 void ServiceRegistry::Remove(uint64_t key, uint64_t generation) {
-    const Binding* found = m_services.Find(key);
-    if (found && found->generation == generation) {
-        (void)m_services.TryRemove(key);
+    if (HasInjectedAllocator()) {
+        const Binding* found = m_services.Find(key);
+        if (found && found->generation == generation) {
+            (void)m_services.TryRemove(key);
+        }
+        return;
+    }
+    for (size_t i = 0; i < m_inlineEntries.Size(); ++i) {
+        if (m_inlineEntries[i].occupied && m_inlineEntries[i].key == key &&
+            m_inlineEntries[i].binding.generation == generation) {
+            m_inlineEntries[i] = {};
+            --m_inlineCount;
+            return;
+        }
     }
 }
 Result<void> ModuleGraph::Add(IPlugin& plugin) {
@@ -154,7 +227,7 @@ Result<void> PluginContext::RegisterFixedSystem(FixedPhase phase, StringView nam
 }
 Result<void> PluginContext::RegisterFixedStepCommit(Callback<void(uint64_t)> onCommit,
                                                     Callback<void(uint64_t, Stage, Error)> onRollback) {
-    if (m_app.m_state != EngineApp::State::Building || m_app.m_cancel) {
+    if (m_app.m_state.load(std::memory_order_acquire) != EngineApp::State::Building || m_app.m_cancel) {
         return Fail(ErrorCode::InvalidState, "fixed step commit");
     }
     if (!onCommit) {
@@ -176,14 +249,15 @@ Result<void> PluginContext::RegisterFixedStepCommit(Callback<void(uint64_t)> onC
 }
 Result<void> PluginContext::Register(Stage stage, FixedPhase phase, StringView name, Callback<void(float)> cb,
                                     int32_t order) {
-    if (m_app.m_state != EngineApp::State::Building || m_app.m_cancel) {
+    if (m_app.m_state.load(std::memory_order_acquire) != EngineApp::State::Building || m_app.m_cancel ||
+        !m_app.m_runtime) {
         return Fail(ErrorCode::InvalidState, "stage registration");
     }
     if (!cb || name.IsEmpty() || name.ContainsEmbeddedNul() || !name.CheckUtf8().IsValid() ||
         static_cast<unsigned>(stage) > 6 || phase > FixedPhase::ApplyResults) {
         return Fail(ErrorCode::InvalidArgument, "stage");
     }
-    if (m_app.m_registered == m_app.m_stages.Size()) {
+    if (m_app.m_registered == m_app.m_runtime->stages.Size()) {
         return Fail(ErrorCode::OutOfCapacity, "stage");
     }
     if (!m_scope.HasSpace()) {
@@ -193,7 +267,7 @@ Result<void> PluginContext::Register(Stage stage, FixedPhase phase, StringView n
     if (!copy.TryAssign(name)) {
         return Fail(ErrorCode::OutOfMemory, "stage name");
     }
-    StageSystemEntry& slot = m_app.m_stages[m_app.m_registered];
+    StageSystemEntry& slot = m_app.m_runtime->stages[m_app.m_registered];
     Result<void> status = m_scope.Track({ClearStage, &slot});
     if (!status) {
         return status;
@@ -202,16 +276,17 @@ Result<void> PluginContext::Register(Stage stage, FixedPhase phase, StringView n
     return {};
 }
 Result<void> PluginContext::SubscribeControlEvent(StringName eventId, Callback<void(Span<const uint8_t>)> cb) {
-    if (m_app.m_state != EngineApp::State::Building || m_app.m_cancel) {
+    if (m_app.m_state.load(std::memory_order_acquire) != EngineApp::State::Building || m_app.m_cancel ||
+        !m_app.m_runtime) {
         return Fail(ErrorCode::InvalidState, "event registration");
     }
     if (!eventId.IsValid() || !cb) {
         return Fail(ErrorCode::InvalidArgument, "event");
     }
-    if (m_app.m_subscribed == m_app.m_events.Size()) {
+    if (m_app.m_subscribed == m_app.m_runtime->events.Size()) {
         return Fail(ErrorCode::OutOfCapacity, "events");
     }
-    ControlEntry& slot = m_app.m_events[m_app.m_subscribed];
+    ControlEntry& slot = m_app.m_runtime->events[m_app.m_subscribed];
     Result<void> status = m_scope.Track({ClearEvent, &slot});
     if (!status) {
         return status;
@@ -232,6 +307,11 @@ Result<void> EngineApp::Inject(pal::PlatformHostServices host) {
         return Fail(ErrorCode::InvalidState, "host");
     }
     m_host = host;
+    if (m_host.memory != nullptr) {
+        (void)m_services.SetAllocator(MakeAllocatorContext(*m_host.memory));
+    } else {
+        (void)m_services.SetAllocator({});
+    }
     return m_host.Validate();
 }
 Result<void> EngineApp::AddPlugin(Unique<IPlugin> plugin) {
@@ -264,35 +344,49 @@ Result<void> EngineApp::Initialize() {
     if (!plan) {
         return plan.GetError();
     }
+    if (!m_services.SetAllocator(MakeAllocatorContext(*m_host.memory))) {
+        return Fail(ErrorCode::InvalidState, "registry");
+    }
+    Unique<RuntimeTables> runtime = MakeUnique<RuntimeTables>(MakeAllocatorContext(*m_host.memory));
+    if (!runtime) {
+        return Fail(ErrorCode::OutOfMemory, "runtime tables");
+    }
+    m_runtime = std::move(runtime);
     m_plan = plan.Value();
     m_cancel = false;
-    m_state = State::Building;
+    m_deferredShutdown = false;
+    m_state.store(State::Building, std::memory_order_release);
     m_tick = 0;
+    m_committedTick = 0;
     m_accumulatorTicks = 0;
     m_stepTicks = SecondsToTicks(m_config.fixedDeltaSeconds);
     if (m_stepTicks == 0) {
         m_stepTicks = 1;
     }
     m_maxFrameTicks = SecondsToTicks(m_config.maxFrameDelta);
+    if (m_maxFrameTicks == 0) {
+        m_maxFrameTicks = 1;
+    }
     m_droppedWholeSeconds = 0;
     m_droppedSubSecondTicks = 0;
     m_droppedOverflowSeconds = 0.0;
+    m_frameTime = {m_config.fixedDeltaSeconds, 0.0f, 0.0f, 0.0f};
     m_lastFrame = {};
     m_stepCommit = {};
     m_wasPaused = m_host.lifecycle->Paused();
     m_lifecycleRevision = m_host.lifecycle->Revision();
     for (; m_built < m_plan.count; ++m_built) {
         const unsigned i = m_plan.order[m_built];
-        PluginContext ctx(*this, m_scopes[i]);
+        PluginContext ctx(*this, m_runtime->scopes[i]);
         Result<void> status = m_plugins[i]->Build(ctx);
         if (!status || m_cancel) {
-            m_state = State::Disposing;
-            m_scopes[i].DisposeAll();
+            m_state.store(State::Disposing, std::memory_order_release);
+            m_runtime->scopes[i].DisposeAll();
             Unwind();
             return status ? Result<void>(Fail(ErrorCode::Canceled, "startup")) : status;
         }
     }
-    Result<void> barriers = ValidateBarriers(m_stages.AsSpan().Subspan(0, m_registered));
+    Result<void> barriers = ValidateBarriers(m_runtime->stages.AsSpan().Subspan(0, m_registered));
     if (!barriers) {
         Unwind();
         return barriers;
@@ -303,56 +397,71 @@ Result<void> EngineApp::Initialize() {
         return pool;
     }
     for (unsigned i = 0; i < m_registered; ++i) {
-        StageSystemEntry* entry = &m_stages[i];
+        StageSystemEntry* entry = &m_runtime->stages[i];
         unsigned j = i;
-        while (j && RunsAfter(*m_schedule[j - 1], *entry)) {
-            m_schedule[j] = m_schedule[j - 1];
+        while (j && RunsAfter(*m_runtime->schedule[j - 1], *entry)) {
+            m_runtime->schedule[j] = m_runtime->schedule[j - 1];
             --j;
         }
-        m_schedule[j] = entry;
+        m_runtime->schedule[j] = entry;
     }
     for (unsigned first = 0; first < m_registered;) {
-        const Stage stage = m_schedule[first]->stage;
+        const Stage stage = m_runtime->schedule[first]->stage;
         unsigned end = first + 1;
-        while (end < m_registered && m_schedule[end]->stage == stage) {
+        while (end < m_registered && m_runtime->schedule[end]->stage == stage) {
             ++end;
         }
-        m_stageRanges[static_cast<unsigned>(stage)] = m_schedule.AsSpan().Subspan(first, end - first);
+        m_stageRanges[static_cast<unsigned>(stage)] = m_runtime->schedule.AsSpan().Subspan(first, end - first);
         first = end;
     }
     m_services.LockForRuntime();
-    m_state = State::Live;
+    m_state.store(State::Live, std::memory_order_release);
     m_epoch.fetch_add(1, std::memory_order_release);
     m_gate.store(0, std::memory_order_release);
     return {};
 }
 void EngineApp::Unwind() {
-    m_state = State::Disposing;
+    m_state.store(State::Disposing, std::memory_order_release);
     m_services.UnlockForShutdown();
-    while (m_built) {
-        const unsigned i = m_plan.order[--m_built];
-        PluginContext ctx(*this, m_scopes[i]);
-        m_plugins[i]->Shutdown(ctx);
-        m_scopes[i].DisposeAll();
+    if (m_runtime) {
+        while (m_built) {
+            const unsigned i = m_plan.order[--m_built];
+            PluginContext ctx(*this, m_runtime->scopes[i]);
+            m_plugins[i]->Shutdown(ctx);
+            m_runtime->scopes[i].DisposeAll();
+        }
+    } else {
+        m_built = 0;
     }
+    m_services.Release();
     m_subscribed = 0;
     m_registered = 0;
     m_stepCommit = {};
-    m_schedule.Fill(nullptr);
     m_stageRanges.Fill({});
-    m_state = State::Idle;
+    m_runtime.Reset();
+    m_frameTime = {};
+    // CurrentTick and the frame report remain available for post-shutdown
+    // diagnostics. Keep the same committed prefix until Initialize resets both.
+    m_deferredShutdown = false;
+    m_state.store(State::Idle, std::memory_order_release);
 }
 void EngineApp::Shutdown() {
-    if (m_state == State::Building) {
+    const State state = m_state.load(std::memory_order_acquire);
+    if (state == State::Building) {
         m_cancel = true;
         return;
     }
-    if (m_state == State::Live) {
-        m_state = State::Draining;
+    if (m_inCommitBoundary) {
+        m_deferredShutdown = true;
+        return;
+    }
+    if (state == State::Live) {
+        m_state.store(State::Draining, std::memory_order_release);
         m_gate.fetch_or(kClosed, std::memory_order_acq_rel);
         m_jobs.Close();
     }
-    if (m_state != State::Draining || m_gate.load(std::memory_order_acquire) != kClosed) {
+    if (m_state.load(std::memory_order_acquire) != State::Draining ||
+        m_gate.load(std::memory_order_acquire) != kClosed) {
         return;
     }
     if (m_jobs.Stop()) {
@@ -362,8 +471,8 @@ void EngineApp::Shutdown() {
 bool EngineApp::TryEnter(uint64_t token) {
     uint32_t count = m_gate.load(std::memory_order_acquire);
     while (count < kClosed - 1) {
-        if (m_gate.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel)) {
-            if (Token() == token) {
+        if (m_gate.compare_exchange_weak(count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (Token() == token && Published()) {
                 return true;
             }
             Leave();
@@ -376,9 +485,12 @@ void EngineApp::Leave() {
     m_gate.fetch_sub(1, std::memory_order_release);
 }
 size_t EngineApp::Effects() const {
+    if (!m_runtime) {
+        return 0;
+    }
     size_t count = 0;
     for (unsigned i = 0; i < m_graph.Count(); ++i) {
-        count += m_scopes[i].TrackedCount();
+        count += m_runtime->scopes[i].TrackedCount();
     }
     return count;
 }
@@ -386,9 +498,11 @@ void EngineApp::Emit(StringName id, Span<const uint8_t> payload) {
     if (!TryEnter(Token())) {
         return;
     }
-    for (unsigned i = 0; i < m_subscribed && Published(); ++i) {
-        if (m_events[i].eventId == id) {
-            m_events[i].callback.Invoke(payload);
+    if (m_runtime) {
+        for (unsigned i = 0; i < m_subscribed && Published(); ++i) {
+            if (m_runtime->events[i].eventId == id) {
+                m_runtime->events[i].callback.Invoke(payload);
+            }
         }
     }
     Leave();
@@ -399,6 +513,23 @@ double EngineApp::PendingBacklogSeconds() const {
 double EngineApp::DroppedBacklogSeconds() const {
     return static_cast<double>(m_droppedWholeSeconds) +
            static_cast<double>(m_droppedSubSecondTicks) / kTicksPerSecondF + m_droppedOverflowSeconds;
+}
+float EngineApp::ComputeInterpolationAlpha() const noexcept {
+    if (m_stepTicks == 0 || m_accumulatorTicks == 0) {
+        return 0.0f;
+    }
+    if (m_accumulatorTicks >= m_stepTicks) {
+        return 1.0f;
+    }
+    const double ratio = static_cast<double>(m_accumulatorTicks) / static_cast<double>(m_stepTicks);
+    const float alpha = static_cast<float>(ratio);
+    if (!(alpha > 0.0f)) {
+        return 0.0f;
+    }
+    if (alpha >= 1.0f) {
+        return 1.0f;
+    }
+    return alpha;
 }
 void EngineApp::AddDroppedTicks(uint64_t ticks) {
     const uint64_t addWhole = ticks / kTicksPerSecond;
@@ -457,6 +588,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
 
     const double step = m_config.fixedDeltaSeconds;
     const bool realtime = dt >= 0;
+    const double clampedUiDt = realtime ? (dt > m_config.maxFrameDelta ? m_config.maxFrameDelta : dt) : 0.0;
     FrameReport report{};
     report.startTick = m_tick;
     report.endTick = m_tick;
@@ -470,6 +602,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         report.failedStage = Stage::First;
         report.failedAttemptTick = m_tick;
         report.firstError = shutErr;
+        m_frameTime = {step, 0.0f, 0.0f, ComputeInterpolationAlpha()};
         m_lastFrame = report;
         m_frameError = {};
         m_frame = false;
@@ -538,6 +671,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         report.failedStage = Stage::First;
         report.failedAttemptTick = m_tick;
         report.firstError = ovErr;
+        m_frameTime = {step, 0.0f, static_cast<float>(clampedUiDt), ComputeInterpolationAlpha()};
         m_lastFrame = report;
         m_frameError = {};
         m_frame = false;
@@ -558,9 +692,16 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
     report.clampDroppedTicks = clampDropTicks;
     report.droppedOverflowSeconds = clampOverflowSec;
 
+    const float frameDelta = dt < 0 ? 0.0f : static_cast<float>(dt);
+    m_frameTime.fixedDt = step;
+    m_frameTime.visualDt = frameDelta;
+    m_frameTime.uiUnscaledDt = static_cast<float>(clampedUiDt);
+    m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
+
     for (uint32_t i = 0; i < count && Published() && m_frameError.IsOk(); ++i) {
         const uint64_t prevTick = m_tick;
-        ++m_tick;
+        const uint64_t attemptTick = prevTick + 1;
+        m_tick = attemptTick;
         m_currentStage = Stage::First;
         Invoke(Stage::First, static_cast<float>(step));
         if (m_frameError.IsOk() && Published()) {
@@ -577,23 +718,33 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
             const Stage failStage = !m_frameError.IsOk() ? m_failedStage : m_currentStage;
             report.hasError = true;
             report.failedStage = failStage;
-            report.failedAttemptTick = prevTick + 1;
+            report.failedAttemptTick = attemptTick;
             report.firstError = stepErr;
             if (m_stepCommit.onRollback) {
                 m_inCommitBoundary = true;
                 m_stepCommit.onRollback.Invoke(prevTick, failStage, stepErr);
                 m_inCommitBoundary = false;
+                if (m_deferredShutdown) {
+                    m_deferredShutdown = false;
+                    Shutdown();
+                }
             }
             break;
         }
         if (realtime && !suppressed) {
             m_accumulatorTicks -= stepTicks;
         }
+        m_committedTick = attemptTick;
         ++report.committedSteps;
+        m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
         if (m_stepCommit.onCommit) {
             m_inCommitBoundary = true;
-            m_stepCommit.onCommit.Invoke(m_tick);
+            m_stepCommit.onCommit.Invoke(attemptTick);
             m_inCommitBoundary = false;
+            if (m_deferredShutdown) {
+                m_deferredShutdown = false;
+                Shutdown();
+            }
         }
     }
     if (realtime && !suppressed && Published() && m_frameError.IsOk() && m_accumulatorTicks >= stepTicks) {
@@ -603,7 +754,7 @@ Result<void> EngineApp::Frame(uint32_t count, double dt) {
         report.substepDroppedTicks = substepDropTicks;
         m_accumulatorTicks = remainderTicks;
     }
-    const float frameDelta = dt < 0 ? 0 : static_cast<float>(dt);
+    m_frameTime.interpolationAlpha = ComputeInterpolationAlpha();
     if (m_frameError.IsOk() && Published()) {
         m_currentStage = Stage::Update;
         Invoke(Stage::Update, frameDelta);

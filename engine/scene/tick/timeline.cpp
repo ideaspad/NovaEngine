@@ -441,38 +441,6 @@ void EventQueue::Publish() {
     m_size[m_read] = 0;
     m_read = 1 - m_read;
 }
-Result<void> DeferredQueue::Reserve(AllocatorContext allocator, uint32_t pageCapacity) {
-    if (pageCapacity <= kInlineCapacity) {
-        return {};
-    }
-    if (m_size[0] || m_size[1] || !allocator.IsValid() || pageCapacity > kWorldEntityCapacityLimit) {
-        return scene::Fail(ErrorCode::InvalidArgument, "deferred capacity");
-    }
-    Array<StructuralCommand> storage(allocator);
-    if (!scene::PrepareColumn(storage, pageCapacity * 2u)) {
-        return scene::Fail(ErrorCode::OutOfMemory, "commands");
-    }
-    m_dynamic = std::move(storage);
-    m_limit = pageCapacity;
-    return {};
-}
-Result<void> DeferredQueue::Push(StructuralCommand command) {
-    if (m_size[m_write] == m_limit) {
-        return scene::Fail(ErrorCode::OutOfCapacity, "commands");
-    }
-    if (m_next == UINT64_MAX) {
-        return scene::Fail(ErrorCode::Overflow, "sequence");
-    }
-    command.sequence = ++m_next;
-    PageData(m_write)[m_size[m_write]++] = command;
-    return {};
-}
-Span<const StructuralCommand> DeferredQueue::Freeze() {
-    const Span<const StructuralCommand> batch = Pending();
-    m_write = 1 - m_write;
-    m_size[m_write] = 0;
-    return batch;
-}
 
 Result<void> Timeline::Configure(const ReplayHeader& expected, const InputLog& input, bool replay) {
     if (m_state.tick || m_running || m_failed) {
@@ -506,7 +474,7 @@ Result<void> Timeline::Emit(SceneEvent event) {
     }
     return added;
 }
-void Timeline::Invoke(Stage stage) {
+void Timeline::Invoke(SceneStage stage) {
     if (onStage) {
         onStage.Invoke(stage);
     }
@@ -520,12 +488,14 @@ Result<void> Timeline::Single(SceneWorld& world) {
     // The caller stops the timeline on a failed step. Confirm only after observation.
     {
         Guard step(m_inStep);
+        Guard worldStep(world.m_inStep);
+        world.m_stepQueueFailed = false;
         const Span<const ExternalCommand> log = m_log.Commands();
         unsigned end = before;
         while (end < log.Size() && log[end].targetTick == m_state.tick) {
             ++end;
         }
-        Invoke(Stage::First);
+        Invoke(SceneStage::First);
         const auto facts = m_events.Read();
         if (facts.Size() > UINT32_MAX - m_state.delivered) {
             return scene::Fail(ErrorCode::Overflow, "fact count");
@@ -547,10 +517,11 @@ Result<void> Timeline::Single(SceneWorld& world) {
             }
             ++m_state.consumed;
         }
-        if (m_failed) {
+        if (m_failed || world.m_stepQueueFailed) {
+            m_failed = m_state.tick;
             return scene::Fail(ErrorCode::InvalidState, "producer failure");
         }
-        Invoke(Stage::FixedUpdate);
+        Invoke(SceneStage::FixedUpdate);
         m_state.random = m_rng.NextU32();
         const int64_t n = int64_t{m_state.remainder} + m_state.velocity;
         const int64_t hz = m_log.Header().hz;
@@ -560,22 +531,25 @@ Result<void> Timeline::Single(SceneWorld& world) {
             return scene::Fail(ErrorCode::Overflow, "position");
         }
         m_state.remainder = static_cast<int32_t>(n - delta * hz);
-        if (m_failed) {
+        if (m_failed || world.m_stepQueueFailed) {
+            m_failed = m_state.tick;
             return scene::Fail(ErrorCode::InvalidState, "producer failure");
         }
         Result<void> commit = world.CommitInternal();
         if (!commit) {
             return commit;
         }
-        if (m_failed) {
+        if (m_failed || world.m_stepQueueFailed) {
+            m_failed = m_state.tick;
             return scene::Fail(ErrorCode::InvalidState, "commit callback");
         }
         Result<unsigned> refresh = world.Refresh();
         if (!refresh) {
             return refresh.GetError();
         }
-        Invoke(Stage::PostUpdate);
-        if (m_failed) {
+        Invoke(SceneStage::PostUpdate);
+        if (m_failed || world.m_stepQueueFailed) {
+            m_failed = m_state.tick;
             return scene::Fail(ErrorCode::InvalidState, "producer failure");
         }
         refresh = world.Refresh();
@@ -599,7 +573,7 @@ Result<void> Timeline::Single(SceneWorld& world) {
     return {};
 }
 Result<void> Timeline::StepFixedTicks(SceneWorld& world, uint32_t count) {
-    if (this != &world.time || m_running || m_failed || !world.CanReplace()) {
+    if (m_running || m_failed || !world.CanReplace()) {
         return scene::Fail(ErrorCode::InvalidState, "step");
     }
     Guard owner(world.m_stepping);
@@ -613,9 +587,9 @@ Result<void> Timeline::StepFixedTicks(SceneWorld& world, uint32_t count) {
     }
     return {};
 }
-Result<void> Timeline::Frame(SceneWorld& world, double dt, bool paused, const EngineConfig& config) {
+Result<void> Timeline::Frame(SceneWorld& world, double dt, bool paused, const TimelineConfig& config) {
     const double step = config.fixedDeltaSeconds;
-    if (this != &world.time || m_running || m_failed || !world.CanReplace()) {
+    if (m_running || m_failed || !world.CanReplace()) {
         return scene::Fail(ErrorCode::InvalidState, "frame");
     }
     if (!isfinite(dt) || dt < 0 || !isfinite(step) || step <= 0 || !isfinite(config.maxFrameDelta) ||
@@ -657,12 +631,12 @@ Result<void> Timeline::Frame(SceneWorld& world, double dt, bool paused, const En
             m_accumulator = left;
         }
     }
-    Invoke(Stage::Update);
+    Invoke(SceneStage::Update);
     if (!config.headless) {
-        Invoke(Stage::Extract);
-        Invoke(Stage::Render);
+        Invoke(SceneStage::Extract);
+        Invoke(SceneStage::Render);
     }
-    Invoke(Stage::Last);
+    Invoke(SceneStage::Last);
     return {};
 }
 } // namespace nova

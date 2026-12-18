@@ -50,16 +50,21 @@ public:
     }
     FlatHashMap& operator=(FlatHashMap&& other) noexcept {
         if (this != &other) {
-            Release();
-            m_allocator = other.m_allocator;
-            m_slots = other.m_slots;
-            m_capacity = other.m_capacity;
-            m_size = other.m_size;
-            m_generation = other.m_generation;
+            const AllocatorContext nextAllocator = other.m_allocator;
+            Slot* nextSlots = other.m_slots;
+            const uint32_t nextCapacity = other.m_capacity;
+            const uint32_t nextSize = other.m_size;
+            const uint32_t nextGeneration = other.m_generation;
             other.m_slots = nullptr;
             other.m_capacity = 0;
             other.m_size = 0;
             other.m_generation = 0;
+            Release();
+            m_allocator = nextAllocator;
+            m_slots = nextSlots;
+            m_capacity = nextCapacity;
+            m_size = nextSize;
+            m_generation = nextGeneration;
         }
         return *this;
     }
@@ -80,16 +85,16 @@ public:
     [[nodiscard]] bool Contains(const K& key) const noexcept { return FindSlot(key) != nullptr; }
 
     [[nodiscard]] MapStatus TryInsert(const K& key, const V& value) noexcept {
-        return InsertInternal(key, value, false);
+        return InsertInternal<false>(key, value);
     }
     [[nodiscard]] MapStatus TryInsert(K&& key, V&& value) noexcept {
-        return InsertInternal(std::move(key), std::move(value), false);
+        return InsertInternal<false>(std::move(key), std::move(value));
     }
     [[nodiscard]] MapStatus TryInsertOrAssign(const K& key, const V& value) noexcept {
-        return InsertInternal(key, value, true);
+        return InsertInternal<true>(key, value);
     }
     [[nodiscard]] MapStatus TryInsertOrAssign(K&& key, V&& value) noexcept {
-        return InsertInternal(std::move(key), std::move(value), true);
+        return InsertInternal<true>(std::move(key), std::move(value));
     }
 
     [[nodiscard]] bool TryRemove(const K& key, V* removedValue = nullptr) noexcept {
@@ -97,17 +102,17 @@ public:
             return false;
         }
         const uint64_t hash = HashOf(key);
-        const size_t mask = m_capacity - 1;
+        const size_t mask = static_cast<size_t>(m_capacity) - 1;
         size_t index = static_cast<size_t>(hash) & mask;
-        uint32_t distance = 0;
+        size_t distance = 0;
         size_t found = m_capacity;
-        while (m_slots[index].occupied) {
+        while (m_slots[index].IsOccupied()) {
             const Slot& slot = m_slots[index];
             if (slot.hash == hash && *slot.KeyPtr() == key) {
                 found = index;
                 break;
             }
-            if (slot.distance < distance) {
+            if (ProbeDistance(slot.hash, index, mask) < distance) {
                 break;
             }
             index = (index + 1) & mask;
@@ -117,17 +122,15 @@ public:
             return false;
         }
         if (removedValue != nullptr) {
-            *removedValue = std::move(*m_slots[found].ValuePtr());
+            detail::TransferAssignElement(removedValue, *m_slots[found].ValuePtr());
         }
         size_t hole = found;
         size_t next = (hole + 1) & mask;
-        while (m_slots[next].occupied) {
-            const size_t ideal = static_cast<size_t>(m_slots[next].hash) & mask;
-            if (next == ideal) {
+        while (m_slots[next].IsOccupied()) {
+            if (ProbeDistance(m_slots[next].hash, next, mask) == 0) {
                 break;
             }
             MoveSlotInto(m_slots[hole], m_slots[next]);
-            m_slots[hole].distance -= 1;
             hole = next;
             next = (next + 1) & mask;
         }
@@ -166,7 +169,7 @@ public:
         }
         size_t count = 0;
         for (size_t i = 0; i < m_capacity; ++i) {
-            if (m_slots[i].occupied) {
+            if (m_slots[i].IsOccupied()) {
                 outEntries[count].key = m_slots[i].KeyPtr();
                 outEntries[count].value = m_slots[i].ValuePtr();
                 ++count;
@@ -218,13 +221,14 @@ public:
     }
 
 private:
+    // Occupied state is encoded by hash != 0; probe distance is computed on the
+    // fly from (index - hash) & mask so slots carry no redundant distance/flag fields.
     struct Slot {
         alignas(K) unsigned char keyStorage[sizeof(K)];
         alignas(V) unsigned char valueStorage[sizeof(V)];
         uint64_t hash = 0;
-        uint32_t distance = 0;
-        bool occupied = false;
 
+        [[nodiscard]] bool IsOccupied() const noexcept { return hash != 0; }
         [[nodiscard]] K* KeyPtr() noexcept { return std::launder(reinterpret_cast<K*>(keyStorage)); }
         [[nodiscard]] const K* KeyPtr() const noexcept {
             return std::launder(reinterpret_cast<const K*>(keyStorage));
@@ -237,6 +241,10 @@ private:
     static constexpr uint64_t kHashSeed = UINT64_C(0xCBF29CE484222325);
     static constexpr bool kCopyKeyOnRelocate =
         detail::HasPreferCopyOnRelocate<K>::value || std::is_copy_constructible_v<K>;
+
+    [[nodiscard]] static size_t ProbeDistance(uint64_t hash, size_t index, size_t mask) noexcept {
+        return (index - static_cast<size_t>(hash)) & mask;
+    }
 
     template <typename KeyLess>
     static void SiftDownExportEntries(ExportEntry* entries, size_t root, size_t heapSize, KeyLess& keyLess) noexcept {
@@ -255,41 +263,75 @@ private:
         }
     }
 
-    template <typename KeyArg, typename ValueArg>
-    static void ConstructSlot(Slot& slot, KeyArg&& key, ValueArg&& value, uint64_t hash, uint32_t distance) noexcept {
-        ::new (static_cast<void*>(slot.keyStorage)) K(std::forward<KeyArg>(key));
-        ::new (static_cast<void*>(slot.valueStorage)) V(std::forward<ValueArg>(value));
+    template <typename Target, typename Arg>
+    static void ConstructFromArg(Target* destination, std::remove_reference_t<Arg>& arg) noexcept {
+        if constexpr (!std::is_lvalue_reference_v<Arg> && std::is_move_constructible_v<Target>) {
+            ::new (static_cast<void*>(destination)) Target(std::move(arg));
+        } else {
+            ::new (static_cast<void*>(destination)) Target(static_cast<const Target&>(arg));
+        }
+    }
+
+    template <typename Target, typename Arg>
+    static void AssignFromArg(Target* destination, std::remove_reference_t<Arg>& arg) noexcept {
+        if (static_cast<const void*>(destination) == static_cast<const void*>(&arg)) {
+            return;
+        }
+        if constexpr (!std::is_lvalue_reference_v<Arg>) {
+            detail::TransferAssignElement(destination, arg);
+        } else if constexpr (std::is_copy_assignable_v<Target>) {
+            *destination = static_cast<const Target&>(arg);
+        } else {
+            ArrayRelocator<Target>::Destroy(destination);
+            ::new (static_cast<void*>(destination)) Target(static_cast<const Target&>(arg));
+        }
+    }
+
+    template <typename T>
+    static void SwapElement(T* a, T* b) noexcept {
+        alignas(T) unsigned char tempStorage[sizeof(T)];
+        T* rawTemp = reinterpret_cast<T*>(tempStorage);
+        detail::TransferConstructElement(rawTemp, *a);
+        T* temp = std::launder(rawTemp);
+        detail::TransferAssignElement(a, *b);
+        detail::TransferAssignElement(b, *temp);
+        ArrayRelocator<T>::Destroy(temp);
+    }
+
+    static void ConstructSlot(Slot& slot, K& key, V& value, uint64_t hash) noexcept {
+        detail::TransferConstructElement(reinterpret_cast<K*>(slot.keyStorage), key);
+        detail::TransferConstructElement(reinterpret_cast<V*>(slot.valueStorage), value);
         slot.hash = hash;
-        slot.distance = distance;
-        slot.occupied = true;
     }
 
     static void DestroySlot(Slot& slot) noexcept {
-        if (slot.occupied) {
+        if (slot.IsOccupied()) {
             ArrayRelocator<V>::Destroy(slot.ValuePtr());
             ArrayRelocator<K>::Destroy(slot.KeyPtr());
-            slot.occupied = false;
-            slot.distance = 0;
             slot.hash = 0;
         }
     }
 
-    [[nodiscard]] static uint64_t HashOf(const K& key) noexcept { return Mix64(HashKey(key) ^ kHashSeed); }
+    [[nodiscard]] static uint64_t HashOf(const K& key) noexcept {
+        const uint64_t mixed = Mix64(HashKey(key) ^ kHashSeed);
+        // Reserve 0 for empty slots while preserving all low bucket bits (< 2^63).
+        return mixed != 0 ? mixed : (UINT64_C(1) << 63);
+    }
 
     [[nodiscard]] Slot* FindSlot(const K& key) noexcept {
         if (m_capacity == 0) {
             return nullptr;
         }
         const uint64_t hash = HashOf(key);
-        const size_t mask = m_capacity - 1;
+        const size_t mask = static_cast<size_t>(m_capacity) - 1;
         size_t index = static_cast<size_t>(hash) & mask;
-        uint32_t distance = 0;
-        while (m_slots[index].occupied) {
+        size_t distance = 0;
+        while (m_slots[index].IsOccupied()) {
             Slot& slot = m_slots[index];
             if (slot.hash == hash && *slot.KeyPtr() == key) {
                 return &slot;
             }
-            if (slot.distance < distance) {
+            if (ProbeDistance(slot.hash, index, mask) < distance) {
                 return nullptr;
             }
             index = (index + 1) & mask;
@@ -303,15 +345,15 @@ private:
             return nullptr;
         }
         const uint64_t hash = HashOf(key);
-        const size_t mask = m_capacity - 1;
+        const size_t mask = static_cast<size_t>(m_capacity) - 1;
         size_t index = static_cast<size_t>(hash) & mask;
-        uint32_t distance = 0;
-        while (m_slots[index].occupied) {
+        size_t distance = 0;
+        while (m_slots[index].IsOccupied()) {
             const Slot& slot = m_slots[index];
             if (slot.hash == hash && *slot.KeyPtr() == key) {
                 return &slot;
             }
-            if (slot.distance < distance) {
+            if (ProbeDistance(slot.hash, index, mask) < distance) {
                 return nullptr;
             }
             index = (index + 1) & mask;
@@ -325,6 +367,7 @@ private:
             outCapacity = 0;
             return true;
         }
+        constexpr size_t kMaxCapacity = static_cast<size_t>(UINT32_C(1) << 31);
         size_t capacity = 8;
         for (;;) {
             const size_t maxEntries = capacity - capacity / 4;
@@ -332,54 +375,51 @@ private:
                 outCapacity = capacity;
                 return true;
             }
-            if (capacity > (static_cast<size_t>(1) << (sizeof(size_t) * 8 - 2))) {
+            if (capacity >= kMaxCapacity) {
                 return false;
             }
             capacity *= 2;
         }
     }
 
-    static void SwapFields(Slot& slot, K& key, V& value, uint64_t& hash, uint32_t& distance) noexcept {
-        K tempKey(std::move(*slot.KeyPtr()));
-        *slot.KeyPtr() = std::move(key);
-        key = std::move(tempKey);
-        V tempValue(std::move(*slot.ValuePtr()));
-        *slot.ValuePtr() = std::move(value);
-        value = std::move(tempValue);
+    static void SwapFields(Slot& slot, K* key, V* value, uint64_t& hash) noexcept {
+        SwapElement(slot.KeyPtr(), key);
+        SwapElement(slot.ValuePtr(), value);
         const uint64_t tempHash = slot.hash;
         slot.hash = hash;
         hash = tempHash;
-        const uint32_t tempDistance = slot.distance;
-        slot.distance = distance;
-        distance = tempDistance;
     }
 
     static void MoveSlotInto(Slot& destination, Slot& source) noexcept {
-        *destination.KeyPtr() = std::move(*source.KeyPtr());
-        *destination.ValuePtr() = std::move(*source.ValuePtr());
+        detail::TransferAssignElement(destination.KeyPtr(), *source.KeyPtr());
+        detail::TransferAssignElement(destination.ValuePtr(), *source.ValuePtr());
         destination.hash = source.hash;
-        destination.distance = source.distance;
-        destination.occupied = true;
     }
 
-    [[nodiscard]] bool IsInsideSlots(const void* ptr) const noexcept {
+    [[nodiscard]] bool LocateInsideSlots(const void* ptr, size_t& outSlotIndex, size_t& outByteOffset) const noexcept {
         if (m_slots == nullptr || m_capacity == 0 || ptr == nullptr) {
             return false;
         }
         const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
         const uintptr_t begin = reinterpret_cast<uintptr_t>(m_slots);
-        const uintptr_t end = begin + m_capacity * sizeof(Slot);
-        return addr >= begin && addr < end;
+        const uintptr_t end = begin + static_cast<size_t>(m_capacity) * sizeof(Slot);
+        if (addr < begin || addr >= end) {
+            return false;
+        }
+        const uintptr_t delta = addr - begin;
+        outSlotIndex = static_cast<size_t>(delta / sizeof(Slot));
+        outByteOffset = static_cast<size_t>(delta % sizeof(Slot));
+        return true;
     }
 
     [[nodiscard]] static bool TryRelocateSlotInto(Slot* slots, size_t capacity, size_t* originIndices,
-                                                  size_t sourceIndex, Slot& entry) noexcept {
+                                                  size_t sourceIndex, Slot& entry, const size_t* trackedSrc,
+                                                  size_t* trackedDst, size_t trackedCount) noexcept {
         alignas(V) unsigned char valueBuf[sizeof(V)];
         V* rawValue = reinterpret_cast<V*>(valueBuf);
         if (!detail::RelocateConstructElement(rawValue, *entry.ValuePtr())) {
             return false;
         }
-        V* stagedValue = std::launder(rawValue);
         alignas(K) unsigned char keyBuf[sizeof(K)];
         K* rawKey = reinterpret_cast<K*>(keyBuf);
         bool keyOk = false;
@@ -389,42 +429,70 @@ private:
             keyOk = detail::RelocateConstructElement(rawKey, *entry.KeyPtr());
         }
         if (!keyOk) {
-            detail::RollbackRelocatedElement(entry.ValuePtr(), stagedValue);
+            detail::RollbackRelocatedElement(entry.ValuePtr(), std::launder(rawValue));
             return false;
         }
-        K* stagedKey = std::launder(rawKey);
         uint64_t currentHash = entry.hash;
         size_t currentOrigin = sourceIndex;
+        uint8_t stagedTrackMask = 0;
+        for (size_t t = 0; t < trackedCount; ++t) {
+            if (trackedSrc[t] == sourceIndex) {
+                stagedTrackMask |= static_cast<uint8_t>(1u << t);
+            }
+        }
         const size_t mask = capacity - 1;
         size_t index = static_cast<size_t>(currentHash) & mask;
-        uint32_t distance = 0;
+        size_t distance = 0;
         for (;;) {
             Slot& target = slots[index];
-            if (!target.occupied) {
-                ConstructSlot(target, std::move(*stagedKey), std::move(*stagedValue), currentHash, distance);
+            if (!target.IsOccupied()) {
+                ConstructSlot(target, *std::launder(rawKey), *std::launder(rawValue), currentHash);
                 if (originIndices != nullptr) {
                     originIndices[index] = currentOrigin;
                 }
+                for (size_t t = 0; t < trackedCount; ++t) {
+                    if ((stagedTrackMask & static_cast<uint8_t>(1u << t)) != 0) {
+                        trackedDst[t] = index;
+                    }
+                }
                 break;
             }
-            if (target.distance < distance) {
-                SwapFields(target, *stagedKey, *stagedValue, currentHash, distance);
+            const size_t targetDistance = ProbeDistance(target.hash, index, mask);
+            if (targetDistance < distance) {
+                SwapFields(target, std::launder(rawKey), std::launder(rawValue), currentHash);
+                distance = targetDistance;
                 if (originIndices != nullptr) {
                     const size_t tempOrigin = originIndices[index];
                     originIndices[index] = currentOrigin;
                     currentOrigin = tempOrigin;
                 }
+                if (trackedCount != 0) {
+                    uint8_t targetMask = 0;
+                    for (size_t t = 0; t < trackedCount; ++t) {
+                        if (trackedDst[t] == index) {
+                            targetMask |= static_cast<uint8_t>(1u << t);
+                            trackedDst[t] = capacity;
+                        }
+                    }
+                    for (size_t t = 0; t < trackedCount; ++t) {
+                        if ((stagedTrackMask & static_cast<uint8_t>(1u << t)) != 0) {
+                            trackedDst[t] = index;
+                        }
+                    }
+                    stagedTrackMask = targetMask;
+                }
             }
             index = (index + 1) & mask;
             ++distance;
         }
-        stagedValue->~V();
-        stagedKey->~K();
+        ArrayRelocator<V>::Destroy(std::launder(rawValue));
+        ArrayRelocator<K>::Destroy(std::launder(rawKey));
         return true;
     }
 
-    [[nodiscard]] bool RehashTo(size_t newCapacity) noexcept {
-        if (!m_allocator.IsValid()) {
+    [[nodiscard]] bool RehashTo(size_t newCapacity, const size_t* trackedSrc = nullptr, size_t* trackedDst = nullptr,
+                                size_t trackedCount = 0) noexcept {
+        if (!m_allocator.IsValid() || newCapacity > UINT32_MAX) {
             return false;
         }
         size_t bytes = 0;
@@ -432,9 +500,12 @@ private:
             return false;
         }
         size_t originBytes = 0;
-        const bool needOriginIndices = (!kCopyKeyOnRelocate) && (m_size != 0);
-        if (needOriginIndices && !CheckByteSize(newCapacity, sizeof(size_t), originBytes)) {
-            return false;
+        bool needOriginIndices = false;
+        if constexpr (!kCopyKeyOnRelocate) {
+            needOriginIndices = (m_size != 0);
+            if (needOriginIndices && !CheckByteSize(newCapacity, sizeof(size_t), originBytes)) {
+                return false;
+            }
         }
         void* storage = m_allocator.AllocateRaw(bytes, alignof(Slot));
         if (storage == nullptr) {
@@ -452,14 +523,18 @@ private:
                 originIndices[i] = m_capacity;
             }
         }
+        for (size_t t = 0; t < trackedCount; ++t) {
+            trackedDst[t] = newCapacity;
+        }
         Slot* newSlots = static_cast<Slot*>(storage);
         for (size_t i = 0; i < newCapacity; ++i) {
             ::new (static_cast<void*>(newSlots + i)) Slot();
         }
         bool relocatedAll = true;
         for (size_t i = 0; i < m_capacity; ++i) {
-            if (m_slots[i].occupied) {
-                if (!TryRelocateSlotInto(newSlots, newCapacity, originIndices, i, m_slots[i])) {
+            if (m_slots[i].IsOccupied()) {
+                if (!TryRelocateSlotInto(newSlots, newCapacity, originIndices, i, m_slots[i], trackedSrc, trackedDst,
+                                         trackedCount)) {
                     relocatedAll = false;
                     break;
                 }
@@ -468,7 +543,7 @@ private:
         if (!relocatedAll) {
             for (size_t i = newCapacity; i > 0; --i) {
                 Slot& candidate = newSlots[i - 1];
-                if (!candidate.occupied) {
+                if (!candidate.IsOccupied()) {
                     continue;
                 }
                 Slot* original = nullptr;
@@ -487,8 +562,6 @@ private:
                     } else {
                         detail::RollbackRelocatedElement(original->KeyPtr(), candidate.KeyPtr());
                     }
-                    candidate.occupied = false;
-                    candidate.distance = 0;
                     candidate.hash = 0;
                     continue;
                 }
@@ -517,84 +590,113 @@ private:
             }
         }
         m_slots = newSlots;
-        m_capacity = newCapacity;
+        m_capacity = static_cast<uint32_t>(newCapacity);
         ++m_generation;
         return true;
     }
 
-    template <typename KeyArg, typename ValueArg>
-    [[nodiscard]] MapStatus InsertInternal(KeyArg&& key, ValueArg&& value, bool overwriteExisting) noexcept {
+    template <bool OverwriteExisting, typename KeyArg, typename ValueArg>
+    [[nodiscard]] MapStatus InsertInternal(KeyArg&& key, ValueArg&& value) noexcept {
         Slot* existing = FindSlot(key);
         if (existing != nullptr) {
-            if (!overwriteExisting) {
+            if constexpr (!OverwriteExisting) {
                 return MapStatus::AlreadyExists;
+            } else {
+                AssignFromArg<V, ValueArg>(existing->ValuePtr(), value);
+                return MapStatus::Ok;
             }
-            *existing->ValuePtr() = std::forward<ValueArg>(value);
-            return MapStatus::Ok;
         }
-        const bool needsRehash = (m_capacity == 0 || m_size + 1 > m_capacity - m_capacity / 4);
+        using KeyRaw = std::remove_reference_t<KeyArg>;
+        using ValueRaw = std::remove_reference_t<ValueArg>;
+        KeyRaw* keyPtr = &key;
+        ValueRaw* valuePtr = &value;
+
+        const bool needsRehash = (m_capacity == 0 || static_cast<size_t>(m_size) + 1 > m_capacity - m_capacity / 4);
         if (needsRehash) {
             size_t target = 0;
-            if (!ComputeCapacity(m_size + 1, target)) {
+            if (!ComputeCapacity(static_cast<size_t>(m_size) + 1, target)) {
                 return MapStatus::OutOfCapacity;
             }
-            if (IsInsideSlots(&key) || IsInsideSlots(&value)) {
-                uint64_t currentHash = HashOf(key);
-                K currentKey(std::forward<KeyArg>(key));
-                V currentValue(std::forward<ValueArg>(value));
-                if (!RehashTo(target)) {
-                    return MapStatus::OutOfMemory;
-                }
-                uint32_t currentDistance = 0;
-                const size_t mask = m_capacity - 1;
-                size_t index = static_cast<size_t>(currentHash) & mask;
-                for (size_t probes = 0; probes < m_capacity; ++probes) {
-                    Slot& slot = m_slots[index];
-                    if (!slot.occupied) {
-                        ConstructSlot(slot, std::move(currentKey), std::move(currentValue), currentHash,
-                                      currentDistance);
-                        ++m_size;
-                        return MapStatus::Ok;
-                    }
-                    if (slot.distance < currentDistance) {
-                        SwapFields(slot, currentKey, currentValue, currentHash, currentDistance);
-                    }
-                    index = (index + 1) & mask;
-                    ++currentDistance;
-                }
-                return MapStatus::OutOfCapacity;
+            // Track self-referencing arguments across rehash without moving from old slots first,
+            // so a failed rehash leaves the existing table completely untouched.
+            size_t keySrcSlot = 0;
+            size_t keyByteOffset = 0;
+            const bool keyInside = LocateInsideSlots(keyPtr, keySrcSlot, keyByteOffset);
+            size_t valSrcSlot = 0;
+            size_t valByteOffset = 0;
+            const bool valInside = LocateInsideSlots(valuePtr, valSrcSlot, valByteOffset);
+
+            size_t trackedSrc[2] = {0, 0};
+            size_t trackedDst[2] = {0, 0};
+            size_t trackedCount = 0;
+            size_t keyTrackIdx = 2;
+            size_t valTrackIdx = 2;
+            if (keyInside) {
+                keyTrackIdx = trackedCount;
+                trackedSrc[trackedCount++] = keySrcSlot;
             }
-            if (!RehashTo(target)) {
+            if (valInside) {
+                valTrackIdx = trackedCount;
+                trackedSrc[trackedCount++] = valSrcSlot;
+            }
+            if (!RehashTo(target, trackedCount != 0 ? trackedSrc : nullptr, trackedCount != 0 ? trackedDst : nullptr,
+                          trackedCount)) {
                 return MapStatus::OutOfMemory;
             }
+            if (keyInside) {
+                if (trackedDst[keyTrackIdx] >= m_capacity) {
+                    return MapStatus::OutOfCapacity;
+                }
+                using KeyBytePtr = std::conditional_t<std::is_const_v<KeyRaw>, const unsigned char*, unsigned char*>;
+                KeyBytePtr base = reinterpret_cast<KeyBytePtr>(&m_slots[trackedDst[keyTrackIdx]]);
+                keyPtr = std::launder(reinterpret_cast<KeyRaw*>(base + keyByteOffset));
+            }
+            if (valInside) {
+                if (trackedDst[valTrackIdx] >= m_capacity) {
+                    return MapStatus::OutOfCapacity;
+                }
+                using ValBytePtr = std::conditional_t<std::is_const_v<ValueRaw>, const unsigned char*, unsigned char*>;
+                ValBytePtr base = reinterpret_cast<ValBytePtr>(&m_slots[trackedDst[valTrackIdx]]);
+                valuePtr = std::launder(reinterpret_cast<ValueRaw*>(base + valByteOffset));
+            }
         }
-        uint64_t currentHash = HashOf(key);
-        K currentKey(std::forward<KeyArg>(key));
-        V currentValue(std::forward<ValueArg>(value));
-        uint32_t currentDistance = 0;
-        const size_t mask = m_capacity - 1;
+        uint64_t currentHash = HashOf(*keyPtr);
+        alignas(K) unsigned char currentKeyBuf[sizeof(K)];
+        alignas(V) unsigned char currentValueBuf[sizeof(V)];
+        K* rawCurrentKey = reinterpret_cast<K*>(currentKeyBuf);
+        V* rawCurrentValue = reinterpret_cast<V*>(currentValueBuf);
+        ConstructFromArg<K, KeyArg>(rawCurrentKey, *keyPtr);
+        ConstructFromArg<V, ValueArg>(rawCurrentValue, *valuePtr);
+        size_t currentDistance = 0;
+        const size_t mask = static_cast<size_t>(m_capacity) - 1;
         size_t index = static_cast<size_t>(currentHash) & mask;
         for (size_t probes = 0; probes < m_capacity; ++probes) {
             Slot& slot = m_slots[index];
-            if (!slot.occupied) {
-                ConstructSlot(slot, std::move(currentKey), std::move(currentValue), currentHash, currentDistance);
+            if (!slot.IsOccupied()) {
+                ConstructSlot(slot, *std::launder(rawCurrentKey), *std::launder(rawCurrentValue), currentHash);
+                ArrayRelocator<V>::Destroy(std::launder(rawCurrentValue));
+                ArrayRelocator<K>::Destroy(std::launder(rawCurrentKey));
                 ++m_size;
                 return MapStatus::Ok;
             }
-            if (slot.distance < currentDistance) {
-                SwapFields(slot, currentKey, currentValue, currentHash, currentDistance);
+            const size_t slotDistance = ProbeDistance(slot.hash, index, mask);
+            if (slotDistance < currentDistance) {
+                SwapFields(slot, std::launder(rawCurrentKey), std::launder(rawCurrentValue), currentHash);
+                currentDistance = slotDistance;
             }
             index = (index + 1) & mask;
             ++currentDistance;
         }
+        ArrayRelocator<V>::Destroy(std::launder(rawCurrentValue));
+        ArrayRelocator<K>::Destroy(std::launder(rawCurrentKey));
         return MapStatus::OutOfCapacity;
     }
 
     AllocatorContext m_allocator{};
     Slot* m_slots = nullptr;
-    size_t m_capacity = 0;
-    size_t m_size = 0;
-    uint64_t m_generation = 0;
+    uint32_t m_capacity = 0;
+    uint32_t m_size = 0;
+    uint32_t m_generation = 0;
 };
 
 } // namespace nova

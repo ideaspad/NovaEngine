@@ -170,6 +170,14 @@ class DocsTests(unittest.TestCase):
         self.replace(TASKS, "engine/ui2/", "../sibling/")
         self.expect_error("invalid scope")
 
+    def test_invalid_scope_components(self):
+        original = (self.root / TASKS).read_text(encoding="utf-8")
+        for path in ("Engine/UI.", "engine/UI./widget.cpp", "engine/.Git/config",
+                     "engine/\x01ui", "engine/./ui", "engine//ui", "engine/../ui"):
+            with self.subTest(path=path):
+                self.write(TASKS, original.replace("engine/ui2/", path))
+                self.expect_error("invalid scope")
+
     def test_review_requires_evidence(self):
         self.replace(TASKS, "Active", "Review")
         self.expect_error("missing evidence link")

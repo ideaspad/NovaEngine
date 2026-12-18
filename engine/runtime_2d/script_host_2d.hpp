@@ -61,11 +61,17 @@ public:
     [[nodiscard]] uint32_t CurrentVersion() const noexcept override;
     [[nodiscard]] uint32_t BindingFailureCount() const noexcept override;
 
+    // Unified G13/G14 IScriptWorldContext bridge (RFC-0012 Pillar 6 / WP-12).
+    [[nodiscard]] bool SupportsWorldContext() const noexcept override;
+    [[nodiscard]] Result<void> ResetWorld(IScriptWorldContext& world) noexcept override;
+    [[nodiscard]] Result<void> StepWorld(IScriptWorldContext& world) noexcept override;
+    [[nodiscard]] bool IsWorldContextProgram() const noexcept;
+
     // Frozen field schema binding (consumes C19-01 TypeGUID / stableFieldId / exactTypeGuid / tombstones).
     [[nodiscard]] Result<void> BindFieldSchema(const ScriptFieldSchemaDesc& schema) noexcept;
     [[nodiscard]] Result<void> ValidateSchemaCompatibility(const ScriptFieldSchemaDesc& candidateSchema) const noexcept;
     [[nodiscard]] bool HasBoundFieldSchema() const noexcept;
-    [[nodiscard]] uint64_t BoundTypeGuid() const noexcept;
+    [[nodiscard]] uint64_t BoundTypeGuid() const noexcept override;
 
     // Two-phase transactional hot reload on an isolated candidate context.
     // Active program, context, and fields stay untouched until CommitPreparedReload().

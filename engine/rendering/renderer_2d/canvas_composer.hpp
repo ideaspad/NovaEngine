@@ -32,12 +32,20 @@ struct CanvasEntry2D {
     Mat3 projectionToScreen = Mat3::Identity();
     Mat3 screenToNdc = Mat3::Identity();
     Vec2 screenLogicalSize{1280.0f, 720.0f};
+    Vec2 cameraPosition{};
+    float cameraZoom = 1.0f;
+    float cameraRotation = 0.0f;
+    float interpolationAlpha = 1.0f;
+    float nearZ = -1000.0f;
+    float farZ = 1000.0f;
+    Rect2 safeArea{};
     float effectiveDpr = 1.0f;
     bool cameraBound = false;
     bool active = true;
 };
 
-struct HealthBarProjection {
+// Game-agnostic world-to-screen coordinate projection for any caller-drawn overlay anchor.
+struct WorldAnchorProjection2D {
     EntityUUID targetEntity{};
     Vec2 worldAnchor{};
     Vec2 screenAnchor{};
@@ -103,6 +111,23 @@ public:
         uint16_t canvasId, const camera::Camera2DSnapshot& snapshot,
         camera::CameraSample sample = camera::CameraSample::InterpolatedVisual) noexcept;
 
+    // Bind subframe-interpolated camera (alpha in [0, 1]) between previous & current fixed ticks.
+    [[nodiscard]] Result<void> BindInterpolatedCamera(uint16_t canvasId, const camera::Camera2DState& prevFixed,
+                                                      const camera::Camera2DState& currFixed,
+                                                      const camera::ScreenLayout& layout,
+                                                      float interpolationAlpha) noexcept;
+
+    // Build GPU frame-level Camera2DUboData for a bound canvas (WorldCanvas uses camera/interpolated
+    // ViewProj; ScreenCanvas uses fixed screen ortho independent of camera movement).
+    [[nodiscard]] Result<void> BuildCanvasCameraUbo(uint16_t canvasId, bool flipV, Camera2DUboData& out) const noexcept;
+
+    // Build GPU frame-level Camera2DUboData directly from two fixed-tick camera states and alpha in [0, 1].
+    [[nodiscard]] static Result<void> BuildInterpolatedCameraUbo(const camera::Camera2DState& prevFixed,
+                                                                 const camera::Camera2DState& currFixed,
+                                                                 const camera::ScreenLayout& layout,
+                                                                 float interpolationAlpha, bool flipV,
+                                                                 Camera2DUboData& out) noexcept;
+
     // Project a point authored in canvas space into host logical screen coordinates.
     // Moving Camera2D changes ONLY WorldCanvas projections; ScreenCanvas stays fixed.
     [[nodiscard]] Result<Vec2> ProjectPoint(uint16_t canvasId, Vec2 canvasPoint) const noexcept;
@@ -113,19 +138,14 @@ public:
     // Returns registered canvas IDs sorted by (canvasOrder, creationOrder).
     [[nodiscard]] Result<uint32_t> CollectOrderedCanvasIds(Span<uint16_t> outIds) const noexcept;
 
-    // CAN-02: Project 2D world entity anchor through Camera2DSystem::WorldToScreen2D onto ScreenCanvas.
-    // Destroyed / hidden entities are cleanly marked hidden (visible = false) and omitted.
-    [[nodiscard]] static Result<void> ProjectEntityHealthBar(const SceneWorld& world, EntityHandle target,
-                                                             Vec2 worldOffset, bool entityVisible,
-                                                             const camera::Camera2DSystem& cameraSystem,
-                                                             const camera::SnapshotToken& token,
-                                                             camera::CameraSample sample,
-                                                             HealthBarProjection& out) noexcept;
-
-    [[nodiscard]] Result<bool> EmitHealthBarIfVisible(Graphics2D& graphics, uint16_t screenCanvasId,
-                                                      const HealthBarProjection& projection, Vec2 barSize,
-                                                      float fillRatio, uint32_t bgRGBA, uint32_t fgRGBA,
-                                                      const DrawSubmitOptions& options = DrawSubmitOptions{}) const noexcept;
+    // CAN-02: Generic world entity anchor projection through Camera2DSystem::WorldToScreen2D.
+    // Destroyed / hidden entities are cleanly marked hidden (visible = false). Caller draws any marker.
+    [[nodiscard]] static Result<void> ProjectEntityAnchor(const SceneWorld& world, EntityHandle target,
+                                                          Vec2 worldOffset, bool entityVisible,
+                                                          const camera::Camera2DSystem& cameraSystem,
+                                                          const camera::SnapshotToken& token,
+                                                          camera::CameraSample sample,
+                                                          WorldAnchorProjection2D& out) noexcept;
 
     // CAN-03: Offscreen RenderTarget lifecycle, rebuild guard, and resolution/DPR-aware compositing.
     [[nodiscard]] Result<uint64_t> CreateOffscreenTarget(rhi::IDevice& device, uint16_t slotId,

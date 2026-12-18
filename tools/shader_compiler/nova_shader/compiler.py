@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from .cross import Cross, export_es
 from .reflection import reflect
-from .request import ROOT, ShaderError, canonical, digest, normalize, relative, Request
+from .request import ROOT, ShaderError, canonical, digest, normalize, parse_strict_json, relative, Request
 from .toolchain import Toolchain
 
 SCHEMA = 1
@@ -33,13 +33,15 @@ def _read_index(output):
     if not path.exists():
         return {"schema": SCHEMA, "variants": {}}
     try:
-        index = json.loads(path.read_bytes())
-        if index["schema"] != SCHEMA or not isinstance(index["variants"], dict):
+        index = parse_strict_json(path.read_bytes(), require_canonical=False, error_code="index")
+        if not isinstance(index, dict) or index["schema"] != SCHEMA or not isinstance(index["variants"], dict):
             raise ValueError("unknown variant index schema")
         for variants in index["variants"].values():
             if not isinstance(variants, dict) or not all(isinstance(r, dict) for r in variants.values()):
                 raise ValueError("invalid variant table")
         return index
+    except ShaderError:
+        raise
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise ShaderError("index", f"invalid {INDEX}: {exc}") from exc
 
@@ -92,11 +94,14 @@ def _load(folder, record, shader_id, variant, expected=None, root=None):
         if digest(blob) != record.get(kind):
             raise ShaderError("stale", f"{kind} mismatch for {name}")
         blobs[name] = blob
-    manifest = json.loads(blobs["reflection.json"])
+    if not isinstance(record.get("depDigests"), dict):
+        raise ShaderError("stale", "malformed depDigests in variant record")
+    manifest = parse_strict_json(blobs["reflection.json"], require_canonical=False, error_code="stale")
     if (not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA
             or manifest.get("inputDigest") != record.get("inputDigest")
             or manifest.get("layoutSha256") != record.get("layoutSha256")
-            or manifest["request"]["depDigests"] != record["depDigests"]
+            or not isinstance(manifest.get("request"), dict)
+            or manifest["request"].get("depDigests") != record["depDigests"]
             or _variant_identities(manifest) != record.get("variantIdentities")):
         raise ShaderError("stale", "reflection does not describe this variant")
     if root is not None:
@@ -131,6 +136,8 @@ def _compile(request, tools, folder, input_digest):
     with Cross(tools.dll, binary, request) as cross:
         manifest = reflect(request, raw, cross)
         manifest.update(request=request.spec, inputDigest=input_digest, toolchain=tools.identity, policy=POLICY)
+        if request.stage in ("vertex", "fragment"):
+            manifest["combinedSamplerPairs"] = cross.combined_pairs(cross.compiler())
         es = export_es(tools, cross, manifest, work) if "glsl_es300" in request.spec["profiles"] else None
     reflection = canonical(manifest)
     record = dict(shaderId=request.shader_id, variantKey=request.variant, inputDigest=input_digest,

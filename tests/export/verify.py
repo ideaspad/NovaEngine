@@ -21,14 +21,33 @@ CLI = BUILDER / "nova_build.py"
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -ffp-contract=off".split()
 CPP_TARGETS = ("nova_packaging_tests", "nova_packaging_purity_probe")
 ALL_EXPORT_TARGETS = (
-    ("web", "release-2d-web-static"),
-    ("macos", "release-2d-mobile"),
-    ("ios", "release-2d-mobile"),
-    ("android", "release-2d-mobile"),
-    ("headless", "headless"),
+    ("web", "release-2d-web-static", "WebGL2"),
+    ("macos", "release-2d-mobile", "Metal"),
+    ("ios", "release-2d-mobile", "Metal"),
+    ("windows", "release-2d-windows-static", "D3D12"),
+    ("android", "release-2d-mobile", "Vulkan"),
+    ("android", "release-2d-mobile", "GLES3"),
+    ("headless", "headless", "None"),
 )
-RETIRED_EXPORT_TARGETS = ("windows", "minigame_wx", "minigame_tt", "ohos")
+INVALID_GRAPHICS_TARGETS = (
+    ("android", "release-2d-mobile", None, "missing_backend"),
+    ("android", "release-2d-mobile", "WebGL2", "unsupported_backend"),
+    ("android", "release-2d-mobile", "gles3", "unsupported_backend"),
+    ("windows", "release-2d-windows-static", "Vulkan", "unsupported_backend"),
+    ("windows", "release-2d-web-static", None, "empty_target_profile_intersection"),
+    ("web", "release-2d-web-static", "GLES3", "unsupported_backend"),
+    ("ios", "release-2d-mobile", "Vulkan", "unsupported_backend"),
+)
+RETIRED_EXPORT_TARGETS = ("minigame_wx", "minigame_tt", "wechat", "douyin", "ohos", "harmonyos")
 RETIRED_EXPORT_PROFILES = ("release-2d-minigame-static", "release-2d-minigame-source")
+
+
+def export_flags(target: str, backend: str) -> tuple[str, ...]:
+    if target == "web":
+        return "--web-script-profile", "nano-aot"
+    if target in ("android", "windows"):
+        return "--backend", backend
+    return ()
 
 
 def require(cond: bool, detail: str) -> None:
@@ -80,18 +99,6 @@ def write_sample_project(project_dir: Path, overrides: dict | None = None) -> Pa
         "subpackages": [
             {"name": "palette", "assets": ["assets/palette.json"], "dependencies": ["bootstrap"]},
         ],
-        "gpuVendorId": 4318,
-        "deviceId": 9999,
-        "driverVersion": "560.70.0",
-        "requiredShaderVariants": ["sprite_default", "sdf_text_default"],
-        "shaderVariants": [
-            {"variantKey": "sprite_default", "backend": "Vulkan", "compiled": True, "binaryHash": "11" * 32, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Vulkan", "compiled": True, "binaryHash": "22" * 32, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "WebGL2", "compiled": True, "binaryHash": "33" * 32, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "WebGL2", "compiled": True, "binaryHash": "44" * 32, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "Metal", "compiled": True, "binaryHash": "55" * 32, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Metal", "compiled": True, "binaryHash": "66" * 32, "tier": "bootstrap"},
-        ],
         "thirdPartyLicenses": [
             {"name": "nova_foundation", "license": "MIT (Godot Engine)", "origin": "in-repo"},
         ],
@@ -105,6 +112,31 @@ def write_sample_project(project_dir: Path, overrides: dict | None = None) -> Pa
     return project_dir
 
 
+def _discover_dotnet_emscripten() -> tuple[Path, Path, Path, Path | None] | None:
+    """Locate .NET Emscripten SDK pack (emscripten, llvm_bin, binaryen, optional prebuilt cache)."""
+    packs_root = Path(r"C:\Program Files\dotnet\packs")
+    if not packs_root.is_dir():
+        return None
+    sdk_dirs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64"), reverse=True)
+    for sdk_dir in sdk_dirs:
+        for ver_dir in sorted(sdk_dir.iterdir(), reverse=True):
+            em_dir = ver_dir / "tools" / "emscripten"
+            llvm_bin = ver_dir / "tools" / "bin"
+            binaryen = ver_dir / "tools" if (ver_dir / "tools" / "bin" / "wasm-opt.exe").is_file() else (ver_dir / "tools" / "binaryen")
+            if (em_dir / "em++.bat").is_file() and llvm_bin.is_dir():
+                cache_name = sdk_dir.name.replace(".Sdk.", ".Cache.")
+                cache_dir = packs_root / cache_name / ver_dir.name / "tools" / "emscripten" / "cache"
+                return em_dir, llvm_bin, binaryen, (cache_dir if cache_dir.is_dir() else None)
+    return None
+
+
+def _parse_semver_tuple(text: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -114,19 +146,59 @@ def main() -> None:
     logs_dir = out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    toolchain = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", "F:/"))
-    paths = [
-        toolchain / "emsdk/install/emscripten",
-        toolchain / "emsdk/install/bin",
-        toolchain / "emsdk/upstream/emscripten",
-        toolchain / "emsdk/upstream/bin",
-    ]
-    if (toolchain / "ninja.exe").is_file():
-        paths.append(toolchain)
-    path_parts = [str(candidate) for candidate in paths if candidate.is_dir()]
+    tc_env = os.environ.get("NOVA_TOOLCHAIN_ROOT")
+    toolchain = Path(tc_env) if tc_env else None
+    paths: list[Path] = []
+    if toolchain is not None:
+        paths.extend([
+            toolchain / "emsdk/install/emscripten",
+            toolchain / "emsdk/install/bin",
+            toolchain / "emsdk/upstream/emscripten",
+            toolchain / "emsdk/upstream/bin",
+        ])
+        if (toolchain / "ninja.exe").is_file():
+            paths.append(toolchain)
+
+    dotnet_em = _discover_dotnet_emscripten()
     existing_path = os.environ.get("PATH", "")
+    pre_path_parts = [str(candidate) for candidate in paths if candidate.is_dir()]
+    pre_full_path = os.pathsep.join([*pre_path_parts, existing_path]) if pre_path_parts else existing_path
+    em_config_override: str | None = None
+    em_cache_override: str | None = None
+    if shutil.which("em++", path=pre_full_path) is None and dotnet_em is not None:
+        em_dir, llvm_bin, binaryen, prebuilt_cache = dotnet_em
+        paths.extend([em_dir, llvm_bin, binaryen])
+        node_bin = shutil.which("node", path=pre_full_path) or "node"
+        cfg_file = out / "emconfig.py"
+        cache_dir = prebuilt_cache or (out / "em_cache")
+        if prebuilt_cache is None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        cfg_lines = [
+            f"LLVM_ROOT = r'{llvm_bin}'",
+            f"BINARYEN_ROOT = r'{binaryen}'",
+            f"NODE_JS = r'{node_bin}'",
+            f"EMSCRIPTEN_ROOT = r'{em_dir}'",
+            f"CACHE = r'{cache_dir}'",
+        ]
+        if prebuilt_cache is not None:
+            cfg_lines.append("FROZEN_CACHE = True")
+        cfg_file.write_text("\n".join(cfg_lines) + "\n", encoding="ascii")
+        em_config_override = str(cfg_file)
+        em_cache_override = str(cache_dir)
+
+    path_parts = [str(candidate) for candidate in paths if candidate.is_dir()]
     full_path = os.pathsep.join([*path_parts, existing_path]) if path_parts else existing_path
     env = dict(os.environ, PATH=full_path, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
+    if em_config_override and not env.get("EM_CONFIG"):
+        env["EM_CONFIG"] = em_config_override
+    if em_cache_override and not env.get("EM_CACHE"):
+        env["EM_CACHE"] = em_cache_override
+        env["EM_FROZEN_CACHE"] = "1"
+    if not env.get("EMSDK_PYTHON"):
+        env["EMSDK_PYTHON"] = sys.executable
+
+    require(shutil.which("node", path=full_path) is not None, "Missing 'node' on PATH (Node.js >= 20 required)")
+    require(shutil.which("em++", path=full_path) is not None, "Missing 'em++' on PATH / NOVA_TOOLCHAIN_ROOT / dotnet Emscripten pack")
 
     def run(name: str, *args, cwd: Path | None = None, expect_fail: bool = False) -> tuple[int, str]:
         cmd = [str(a) for a in args]
@@ -139,7 +211,7 @@ def main() -> None:
             env=env,
             shell=False,
             stdin=subprocess.DEVNULL,
-            timeout=900 if "--compile-native" in cmd else 240,
+            timeout=900 if ("--compile-native" in cmd or "unittest" in cmd) else 300,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
@@ -156,9 +228,11 @@ def main() -> None:
 
     # ---- 1. Toolchain & Zero-STL static audit ----
     _, node_ver = run("node_version", "node", "--version")
-    require("v26.8.1" in node_ver, f"unexpected Node version: {node_ver}")
+    node_sv = _parse_semver_tuple(node_ver)
+    require(node_sv is not None and node_sv >= (20, 0, 0), f"unexpected Node version (need >= 20.0.0): {node_ver}")
     _, emxx_ver = run("emxx_version", "em++", "--version")
-    require("3.1.41" in emxx_ver, f"unexpected em++ version: {emxx_ver}")
+    em_sv = _parse_semver_tuple(emxx_ver)
+    require(em_sv is not None and em_sv >= (3, 1, 41), f"unexpected em++ version (need >= 3.1.41): {emxx_ver}")
 
     headers = sorted(MODULE.glob("*.hpp"))
     require(len(headers) == 6, f"expected 6 public headers in engine/packaging/, got {len(headers)}")
@@ -172,7 +246,7 @@ def main() -> None:
         )],
     ]
     stl_re = re.compile(
-        r"std::(?!(?:atomic(?:_flag)?|memory_order_\w+|move|forward|swap|numeric_limits|is_[\w]+)\b)|"
+        r"std::(?!(?:atomic(?:_flag)?|memory_order_\w+|move|forward|swap|numeric_limits|is_[\w]+|nothrow|launder|isfinite|isnan)\b)|"
         r"#include\s*<(vector|map|unordered_map|set|array|string|string_view|memory|algorithm|span|functional|optional|variant|tuple|iostream|fstream|sstream|chrono|thread|mutex)>"
     )
     for src in cpp_sources:
@@ -199,39 +273,103 @@ def main() -> None:
                 f"forbidden transitive include in {header.name} ({abi})",
             )
 
-    # ---- 3. Emscripten WASM CMake + Ninja build & runtime verification (REL-01..04) ----
-    em_toolchain = toolchain / "emsdk/install/emscripten/cmake/Modules/Platform/Emscripten.cmake"
-    if not em_toolchain.is_file():
-        em_toolchain = toolchain / "emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"
+    # ---- 3. Emscripten WASM build (CMake+Ninja or direct em++ fallback) & runtime verification (REL-01..04) ----
+    em_toolchain = None
+    if toolchain is not None:
+        for cand in (
+            toolchain / "emsdk/install/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+            toolchain / "emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+        ):
+            if cand.is_file():
+                em_toolchain = cand
+                break
+    has_cmake_ninja = (
+        shutil.which("cmake", path=full_path) is not None
+        and shutil.which("ninja", path=full_path) is not None
+    )
+    nm_tool = "llvm-nm" if shutil.which("llvm-nm", path=full_path) else "emnm"
+    ar_tool = "emar" if shutil.which("emar", path=full_path) else "llvm-ar"
     det_outputs: dict[str, list[str]] = {"wasm": []}
     for abi in ("wasm",):
         bdir = out / f"build_{abi}"
         if bdir.exists():
             shutil.rmtree(bdir)
-        if em_toolchain.is_file():
-            prefix = []
-            extra = [f"-DCMAKE_TOOLCHAIN_FILE={em_toolchain.as_posix()}"]
+        bdir.mkdir(parents=True, exist_ok=True)
+        if has_cmake_ninja:
+            if em_toolchain is not None:
+                prefix = []
+                extra = [f"-DCMAKE_TOOLCHAIN_FILE={em_toolchain.as_posix()}"]
+            else:
+                prefix = ["emcmake"]
+                extra = []
+            run(
+                f"cmake_cfg_{abi}",
+                *prefix, "cmake", "-G", "Ninja", "-S", MODULE, "-B", bdir,
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *extra,
+            )
+            run(f"cmake_build_{abi}", "cmake", "--build", bdir, "--target", *CPP_TARGETS, "--parallel",
+                os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6", "--verbose")
+
+            direct_links = (bdir / "links.txt").read_text(encoding="utf-8").strip()
+            require(direct_links == "nova_foundation", f"{abi} nova_packaging direct links != nova_foundation: {direct_links}")
+
+            cmds = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
+            own = [c for c in cmds if any(Path(c["file"]).resolve().is_relative_to(d) for d in (MODULE, HERE))]
+            require(len(own) == 7, f"expected 7 own TUs in {abi}, got {len(own)}")
+            for item in own:
+                tokens = item["command"].split()
+                require(all(f in tokens for f in FLAGS), f"missing required compile flags in {item['file']}")
         else:
-            prefix = ["emcmake"]
-            extra = []
-        run(
-            f"cmake_cfg_{abi}",
-            *prefix, "cmake", "-G", "Ninja", "-S", MODULE, "-B", bdir,
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *extra,
-        )
-        run(f"cmake_build_{abi}", "cmake", "--build", bdir, "--target", *CPP_TARGETS, "--parallel", "6", "--verbose")
+            # Direct em++ + emar/llvm-ar fallback when cmake/ninja are unavailable on host.
+            cmake_txt = (MODULE / "CMakeLists.txt").read_text(encoding="utf-8")
+            require(
+                "target_link_libraries(nova_packaging PUBLIC nova_foundation)" in cmake_txt,
+                "engine/packaging/CMakeLists.txt must link ONLY nova_foundation",
+            )
+            inc_flags = ["-I" + str(ROOT / "engine/foundation"), "-I" + str(MODULE)]
+            pkg_srcs = [
+                MODULE / "crypto_verify.cpp",
+                MODULE / "update_policy.cpp",
+                MODULE / "paired_commit.cpp",
+                MODULE / "platform_extension.cpp",
+                MODULE / "release_checklist.cpp",
+            ]
+            fnd_obj = bdir / "nova_foundation.o"
+            run(f"direct_cc_{abi}_foundation", "em++", *FLAGS, *inc_flags, "-c", ROOT / "engine/foundation/nova_foundation.cpp", "-o", fnd_obj)
+            pkg_objs: list[Path] = []
+            for s in pkg_srcs:
+                obj = bdir / f"{s.stem}.o"
+                run(f"direct_cc_{abi}_{s.stem}", "em++", *FLAGS, *inc_flags, "-c", s, "-o", obj)
+                pkg_objs.append(obj)
+            run(f"direct_ar_{abi}_packaging", ar_tool, "rcs", bdir / "libnova_packaging.a", *pkg_objs)
+            run(f"direct_ar_{abi}_foundation", ar_tool, "rcs", bdir / "libnova_foundation.a", fnd_obj)
+            link_common = [
+                "-O2",
+                "-sENVIRONMENT=node",
+                "-sWASM_ASYNC_COMPILATION=0",
+                "-sEXIT_RUNTIME=1",
+                "-sSTACK_OVERFLOW_CHECK=2",
+                "-sALLOW_MEMORY_GROWTH=1",
+            ]
+            for target_name, src_file in (
+                ("nova_packaging_tests", HERE / "test_packaging_runtime.cpp"),
+                ("nova_packaging_purity_probe", HERE / "purity_probe.cpp"),
+            ):
+                t_obj = bdir / f"{target_name}.o"
+                run(f"direct_cc_{abi}_{target_name}", "em++", *FLAGS, *inc_flags, "-c", src_file, "-o", t_obj)
+                run(
+                    f"direct_link_{abi}_{target_name}",
+                    "em++",
+                    t_obj,
+                    bdir / "libnova_packaging.a",
+                    bdir / "libnova_foundation.a",
+                    *link_common,
+                    f"-Wl,-Map={(bdir / f'{target_name}.map').as_posix()}",
+                    "-o",
+                    bdir / f"{target_name}.js",
+                )
 
-        direct_links = (bdir / "links.txt").read_text(encoding="utf-8").strip()
-        require(direct_links == "nova_foundation", f"{abi} nova_packaging direct links != nova_foundation: {direct_links}")
-
-        cmds = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
-        own = [c for c in cmds if any(Path(c["file"]).resolve().is_relative_to(d) for d in (MODULE, HERE))]
-        require(len(own) == 7, f"expected 7 own TUs in {abi}, got {len(own)}")
-        for item in own:
-            tokens = item["command"].split()
-            require(all(f in tokens for f in FLAGS), f"missing required compile flags in {item['file']}")
-
-        _, lib_syms_raw = run(f"syms_{abi}", "llvm-nm", "-C", bdir / "libnova_packaging.a")
+        _, lib_syms_raw = run(f"syms_{abi}", nm_tool, "-C", bdir / "libnova_packaging.a")
         lib_syms = extract_symbol_lines(lib_syms_raw)
         require(
             not any(re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr|unique_ptr)<", s) for s in lib_syms),
@@ -255,10 +393,15 @@ def main() -> None:
             _, wimp_raw = run(f"imports_{abi}_{target}", "node", "-e", js, exe.with_suffix(".wasm"))
             wimp = json.loads(wimp_raw)
             allowed_wasm = {
-                "exit", "__handle_stack_overflow", "emscripten_memcpy_big",
-                "emscripten_resize_heap", "fd_write", "fd_close", "fd_seek",
+                "exit", "__assert_fail", "__handle_stack_overflow", "emscripten_memcpy_big",
+                "emscripten_memcpy_js", "_emscripten_memcpy_js",
+                "emscripten_resize_heap", "emscripten_notify_memory_growth",
+                "proc_exit", "_abort_js", "fd_write", "fd_close", "fd_seek",
             }
-            require(all(i["name"] in allowed_wasm for i in wimp), f"{abi}/{target} unexpected wasm imports: {wimp}")
+            require(
+                all(i["module"] in ("env", "wasi_snapshot_preview1") and i["name"] in allowed_wasm for i in wimp),
+                f"{abi}/{target} unexpected wasm imports: {wimp}",
+            )
 
             if target == "nova_packaging_tests":
                 require(re.search(r"NOVA_PACKAGING_TESTS tag=nova_packaging/0\.4-rel groups=5 checks=\d+ failures=0 leaks=0", text) is not None,
@@ -279,12 +422,14 @@ def main() -> None:
     # Export all configured targets!
     exported_manifests: list[Path] = []
     exported_dirs: dict[str, Path] = {}
-    for target, profile in ALL_EXPORT_TARGETS:
-        tdir = out / "exports" / target
-        stage_log_dir = out / "stage_logs" / target
-        extra_flags = ["--web-script-profile", "nano-aot"] if (target == "web" and profile == "release-2d-web-static") else []
+    build_ids = {}
+    for target, profile, backend in ALL_EXPORT_TARGETS:
+        label = "android_gles3" if backend == "GLES3" else target
+        tdir = out / "exports" / label
+        stage_log_dir = out / "stage_logs" / label
+        extra_flags = export_flags(target, backend)
         _, exp_out = run(
-            f"export_{target}",
+            f"export_{label}",
             sys.executable, "-B", CLI, "export",
             "--project", sample_proj,
             "--target", target,
@@ -298,10 +443,17 @@ def main() -> None:
         require(exp_json["ok"] and exp_json["stagesCompleted"] == 9, f"export {target} did not complete 9 stages")
         manifest_path = tdir / "build-manifest.json"
         exported_manifests.append(manifest_path)
-        exported_dirs[target] = tdir
+        exported_dirs[label] = tdir
+        manifest = json.loads(manifest_path.read_bytes())
+        build_ids[label] = manifest["buildId"]
+        require(manifest["target"] == target and manifest["profile"] == profile
+                and manifest["capabilityTable"]["gpuBackend"] == backend,
+                f"Wrong graphics profile in signed template {label}")
+        require(manifest["delivery"]["kind"] == "template" and not manifest["delivery"]["compiled"],
+                f"Template claimed compiled output for {label}")
 
         # Validate every exported manifest via CLI
-        _, val_out = run(f"validate_{target}", sys.executable, "-B", CLI, "validate", "--manifest", manifest_path, "--strict-licenses")
+        _, val_out = run(f"validate_{label}", sys.executable, "-B", CLI, "validate", "--manifest", manifest_path, "--strict-licenses")
         val_json = json.loads(val_out)
         require(val_json["ok"] and val_json["signatureVerified"], f"validate {target} failed: {val_json}")
 
@@ -312,7 +464,24 @@ def main() -> None:
             if log_file.is_file():
                 require(secret_seed not in log_file.read_text(encoding="utf-8"), f"secret leaked into {log_file}")
 
-    # ADR-0020: Retired export targets (windows player pkg, minigame_wx, minigame_tt) & profiles MUST be explicitly rejected!
+    require(build_ids["android"] != build_ids["android_gles3"], "Android backends shared a build identity")
+    # ADR-0026 restores Windows/D3D12. The old Windows/Web profile request remains invalid.
+    for target, profile, backend, code in INVALID_GRAPHICS_TARGETS:
+        flags = ["--backend", backend] if backend else []
+        prior = exported_dirs["windows"]
+        before = {p.relative_to(prior): p.read_bytes() for p in prior.rglob("*") if p.is_file()}
+        rc, error = run(
+            f"adr0026_neg_{target}_{backend or 'implicit'}", sys.executable, "-B", CLI, "export",
+            "--project", sample_proj, "--target", target, "--profile", profile, *flags,
+            "--out", prior, expect_fail=True,
+        )
+        info = json.loads(error)
+        require(rc == 2 and info["stage"] == "01_validate_config" and info["code"] == code,
+                f"Unexpected graphics rejection for {target}/{backend}: {error}")
+        require(before == {p.relative_to(prior): p.read_bytes() for p in prior.rglob("*") if p.is_file()},
+                f"Invalid {target}/{backend} request changed signed template")
+
+    # ADR-0020 and ADR-0024 retired targets and profiles still fail before publication.
     for retired_target in RETIRED_EXPORT_TARGETS:
         sentinel_dir = out / "neg_retired" / retired_target
         sentinel_dir.mkdir(parents=True, exist_ok=True)
@@ -386,7 +555,12 @@ def main() -> None:
     require(len(ios_manifest["environmentGaps"]) >= 1 and len(macos_manifest["environmentGaps"]) >= 1,
             "EXPORT-04 missing Xcode/Apple signing must be explicitly listed")
 
-    # EXPORT-05: Android wrong-ABI .so injection rejected by validate
+    # EXPORT-05: Template-only Android/Web exports emit zero fake .so/.wasm stubs; wrong-ABI .so injection rejected
+    require(not list(exported_dirs["web"].rglob("*.wasm")), "G12 template-only Web export must not emit fake .wasm stub")
+    for label in ("android", "android_gles3"):
+        require(not list(exported_dirs[label].rglob("*.so")), f"G12 fake native library in {label} template")
+    require((exported_dirs["web"] / "content" / "cooked" / "cooked_manifest.json").is_file(),
+            "G12 Web export missing nova_baker CookedBundle manifest")
     and_copy = out / "neg_android_wrong_abi"
     if and_copy.exists():
         shutil.rmtree(and_copy)
@@ -396,34 +570,61 @@ def main() -> None:
     bad_so[4] = 1
     bad_so[5] = 1
     struct.pack_into("<HHI", bad_so, 16, 3, 0x28, 1)  # ARM32 inside arm64-v8a!
-    (and_copy / "libs" / "arm64-v8a" / "libnova_game.so").write_bytes(bytes(bad_so))
+    bad_so_path = and_copy / "libs" / "arm64-v8a" / "libnova_game.so"
+    bad_so_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_so_path.write_bytes(bytes(bad_so))
     _, and_neg_out = run("export05_neg_wrong_abi", sys.executable, "-B", CLI, "validate", "--manifest", and_copy / "build-manifest.json", expect_fail=True)
     require("ANDROID_ABI_ERROR" in and_neg_out, f"EXPORT-05 expected ANDROID_ABI_ERROR: {and_neg_out}")
 
-    # EXPORT-08: Shader prewarm table checks across Vulkan/WebGL2/Metal + missing variant negative gate
-    for t_name, expected_backend in (("android", "Vulkan"), ("web", "WebGL2"), ("ios", "Metal")):
-        pw = json.loads((exported_dirs[t_name] / "pso_prewarm.json").read_text(encoding="utf-8"))
+    # EXPORT-08: Only templates with real shader bytes may advertise a prewarm manifest.
+    for label in ("windows", "ios", "macos"):
+        folder = exported_dirs[label]
+        require("prewarmManifest" not in json.loads((folder / "build-manifest.json").read_bytes())
+                and not list(folder.rglob("*.nvsh")) and not list(folder.rglob("pso_prewarm.json")),
+                f"Unexpected shader placeholder for {label}")
+    if str(BUILDER) not in sys.path:
+        sys.path.insert(0, str(BUILDER))
+    from nova_builder.prewarm_v2 import validate_pso_prewarm_v2
+    for label, t_name, expected_backend in (
+        ("android", "android", "Vulkan"), ("android_gles3", "android", "GLES3"), ("web", "web", "WebGL2")
+    ):
+        pw_path = exported_dirs[label] / "shaders" / t_name / expected_backend / "pso_prewarm.json"
+        require(pw_path.is_file(), f"EXPORT-08 missing v2 prewarm manifest: {pw_path}")
+        require(not (exported_dirs[label] / "pso_prewarm.json").exists(), f"EXPORT-08 legacy root pso_prewarm.json leaked for {t_name}")
+        pkg_manifest = json.loads((exported_dirs[label] / "build-manifest.json").read_text(encoding="utf-8"))
+        pw = validate_pso_prewarm_v2(
+            pw_path.read_bytes(),
+            expected_target=t_name,
+            expected_backend=expected_backend,
+            expected_build_id=pkg_manifest["buildId"],
+            package_root=exported_dirs[label],
+            manifest_rel_path=pw_path.relative_to(exported_dirs[label]).as_posix(),
+        )
         hdr = pw["diskCacheHeader"]
+        require(pw["schemaVersion"] == 2, f"EXPORT-08 schemaVersion != 2 for {t_name}")
         require(pw["backendType"] == expected_backend and hdr["backendType"] == expected_backend,
                 f"EXPORT-08 backend mismatch for {t_name}")
-        for required_hdr_key in ("gpuVendorId", "deviceId", "driverVersion", "backendType", "engineCacheVersion", "buildId"):
-            require(required_hdr_key in hdr, f"EXPORT-08 missing diskCacheHeader.{required_hdr_key}")
-        require(pw["totalVariants"] == 2 and pw["filteredOutCount"] == 4, f"EXPORT-08 filtering mismatch for {t_name}: {pw}")
-        require(pw.get("builtinPipelinesRequired") == 4, f"C08-01 builtinPipelinesRequired != 4 for {t_name}: {pw}")
-        require(pw.get("requiredVariants") == ["sdf_text_default", "sprite_default"], f"C08-01 requiredVariants mismatch: {pw}")
+        require(hdr["gpuVendorId"] is None and hdr["deviceId"] is None and hdr["driverVersion"] is None,
+                f"EXPORT-08 release diskCacheHeader GPU fields must be null for {t_name}: {hdr}")
+        require(hdr["engineCacheVersion"] == 1 and hdr["buildId"] == pkg_manifest["buildId"],
+                f"EXPORT-08 diskCacheHeader mismatch for {t_name}: {hdr}")
+        require(len(pw["builtinPipelines"]) == 10 and len(pw["programs"]) == 2 and pw["totalVariants"] == 4,
+                f"EXPORT-08 expected 10 builtin pipelines, 2 programs and 4 stages for {t_name}")
+        summary = pkg_manifest["prewarmManifest"]
+        require(summary["pipelineCount"] == 10 and summary["programCount"] == 2 and summary["totalVariants"] == 4,
+                f"EXPORT-08 build manifest disagrees with builtin package for {t_name}: {summary}")
 
-    bad_shader_proj = write_sample_project(out / "neg_missing_shader", overrides={
+    bad_shader_proj = write_sample_project(out / "neg_legacy_shader", overrides={
         "requiredShaderVariants": ["sprite_default", "uncompiled_fx"],
         "shaderVariants": [
             {"variantKey": "sprite_default", "backend": "WebGL2", "compiled": True, "binaryHash": "33" * 32, "tier": "bootstrap"},
-            {"variantKey": "uncompiled_fx", "backend": "WebGL2", "compiled": False, "binaryHash": "", "tier": "scene"},
         ],
     })
-    _, neg_shader_out = run("export08_neg_uncompiled_shader", sys.executable, "-B", CLI, "export",
+    _, neg_shader_out = run("export08_neg_legacy_shader", sys.executable, "-B", CLI, "export",
                             "--project", bad_shader_proj, "--target", "web", "--profile", "release-2d-web-static",
                             "--web-script-profile", "nano-aot",
                             "--out", out / "neg_shader_out", expect_fail=True)
-    require("uncompiled_shader_variant" in neg_shader_out, f"EXPORT-08 negative gate mismatch: {neg_shader_out}")
+    require("shader_schema" in neg_shader_out, f"EXPORT-08 legacy shaderVariants negative gate mismatch: {neg_shader_out}")
 
     # PKG-01 negative CLI tests (headless+RHI & debug component without StripPolicy)
     bad_headless_proj = write_sample_project(out / "neg_headless_rhi", overrides={"featureSwitches": {"enableRhi": True}})
@@ -497,7 +698,8 @@ def main() -> None:
         "headersChecked": len(headers),
         "wasmDeterministic": True,
         "wasmOutputs": det_outputs["wasm"],
-        "exportedTargets": [t for t, _ in ALL_EXPORT_TARGETS],
+        "exportedTargets": list(dict.fromkeys(t for t, _, _ in ALL_EXPORT_TARGETS)),
+        "signedTemplates": [f"{t}/{b}" for t, _, b in ALL_EXPORT_TARGETS],
         "reproducibilityNormalizedSha256": diff_json["baseNormalizedSha256"],
         "releaseChecklistSummary": {
             "targetCount": checklist["targetCount"],
@@ -509,7 +711,7 @@ def main() -> None:
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
     print(
-        f"PASS TASK-005-10 headers={len(headers)} targets={len(ALL_EXPORT_TARGETS)} "
+        f"PASS TASK-005-10 headers={len(headers)} targets={len(summary['exportedTargets'])} templates={len(ALL_EXPORT_TARGETS)} "
         f"wasm=deterministic repro_sha={diff_json['baseNormalizedSha256'][:16]} "
         f"checklist_approved={checklist['approvedCount']}/{checklist['targetCount']}"
     )

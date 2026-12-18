@@ -59,6 +59,14 @@ public:
                                        uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> FeedKeyHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t hostUsHi,
                                            uint32_t hostUsLo) noexcept;
+    [[nodiscard]] Result<void> FeedKeyWithModifiers(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
+                                                    uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedKeyWithModifiersHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
+                                                        uint32_t hostUsHi, uint32_t hostUsLo) noexcept;
+    [[nodiscard]] Result<void> FeedWheel(float deltaX, float deltaY, float logicalX, float logicalY,
+                                         uint64_t hostUs = 0u) noexcept;
+    [[nodiscard]] Result<void> FeedWheelHiLo(float deltaX, float deltaY, float logicalX, float logicalY,
+                                             uint32_t hostUsHi, uint32_t hostUsLo) noexcept;
     [[nodiscard]] Result<void> FeedPointerMove(float logicalX, float logicalY, uint64_t pointerId = 1u,
                                                uint64_t hostUs = 0u) noexcept;
     [[nodiscard]] Result<void> FeedPointerMoveHiLo(float logicalX, float logicalY, uint64_t pointerId,
@@ -99,7 +107,7 @@ public:
 
     // Pumps pending raw events through InputRouter without advancing simulation tick (used during pause/modal).
     [[nodiscard]] Result<void> PumpOnly() noexcept;
-    void ClearPointerDown() noexcept { m_pointerDown = false; }
+    void ClearPointerDown() noexcept;
 
     // Transactional fixed-step candidate API (target C22-03 contract, exact caller simTick, zero swallowed errors).
     [[nodiscard]] Result<void> StageUiCommand(const input::UiCommandRecord& command) noexcept;
@@ -122,6 +130,9 @@ public:
 
     [[nodiscard]] const input::ActionFrame* CandidateFrame() const noexcept { return m_router.CandidateFrame(); }
     [[nodiscard]] const input::ActionFrame* LastFrame() const noexcept { return m_lastFrame; }
+    [[nodiscard]] const input::ActionFrame* CurrentFrame() const noexcept {
+        return StepPhase() == input::StepPhase::CandidateOpen ? CandidateFrame() : LastFrame();
+    }
     [[nodiscard]] Span<const input::UiCommandRecord> CandidateUiCommands() const noexcept {
         return m_router.CandidateUiCommands();
     }
@@ -144,24 +155,63 @@ public:
     [[nodiscard]] uint64_t FocusLostCount() const noexcept { return m_focusLostCount; }
     [[nodiscard]] uint64_t SynthesizedCancelEdges() const noexcept { return m_synthesizedCancelEdges; }
     [[nodiscard]] bool AnyActionHeld() const noexcept;
+    [[nodiscard]] bool IsKeyCurrentlyHeld(uint32_t keyCode) const noexcept;
+    [[nodiscard]] Vec2 LastPointerLogical() const noexcept { return m_lastPointerLogical; }
+    [[nodiscard]] bool PrimaryMouseDown() const noexcept { return m_primaryMouseDown; }
+    [[nodiscard]] bool SecondaryMouseDown() const noexcept { return m_secondaryMouseDown; }
+    [[nodiscard]] bool PrimaryMouseJustPressed() const noexcept { return m_primaryPressed; }
+    [[nodiscard]] bool SecondaryMouseJustPressed() const noexcept { return m_secondaryPressed; }
+    [[nodiscard]] bool MiddleMouseDown() const noexcept { return m_middleMouseDown; }
+    [[nodiscard]] bool MouseHovered() const noexcept { return m_mouseHovered; }
+    [[nodiscard]] Vec2 StepWheelDelta() const noexcept { return m_stepWheelDelta; }
+    [[nodiscard]] uint32_t ActiveTouchCount() const noexcept { return m_activeTouchCount; }
+    struct TrackedTouch {
+        uint64_t pointerId = 0u;
+        Vec2 logicalPos{};
+        bool active = false;
+        bool justPressed = false;
+    };
+    [[nodiscard]] TrackedTouch GetActiveTouch(uint32_t index) const noexcept {
+        return index < m_activeTouchCount ? m_activeTouches[index] : TrackedTouch{};
+    }
 
 private:
+    static constexpr uint32_t kMaxTrackedKeys = 512u;
+    static constexpr uint32_t kMaxTrackedTouches = input::ActionFrame::kMaxTouchPoints;
+
     [[nodiscard]] uint64_t ResolveHostUs(uint64_t hostUs) noexcept;
     void RecordError(Error err) noexcept;
     void CountCancelEdges(const input::ActionFrame* frame) noexcept;
+    void ClearTrackedPhysicalState() noexcept;
+    void ClearStepEdges() noexcept;
+    [[nodiscard]] input::RouteHooks TrackingHooks(input::RouteHooks consumer) noexcept;
+    void TrackRaw(const input::RawEvent& raw) noexcept;
+    void TrackPointer(const input::PointerEvent& event) noexcept;
+    void UpdateTrackedTouch(input::EventKind kind, uint64_t pointerId, Vec2 pos) noexcept;
 
     bool m_initialized = false;
     InputMappingPolicy m_mappingPolicy = InputMappingPolicy::LegacyDefaultFallback;
     input::ActionMap m_actionMap;
     input::InputRouter m_router;
+    input::RouteHooks m_consumer{};
+    Vec2 m_rawPointerLogical{};
     input::DeviceId m_keyboardDevice{};
     input::DeviceId m_mouseDevice{};
     input::DeviceId m_touchDevice{};
     const input::ActionFrame* m_lastFrame = nullptr;
     Vec2 m_lastPointerLogical{};
     bool m_pointerDown = false;
+    bool m_primaryMouseDown = false;
+    bool m_secondaryMouseDown = false;
+    bool m_primaryPressed = false;
+    bool m_secondaryPressed = false;
+    bool m_middleMouseDown = false;
+    bool m_mouseHovered = false;
+    Vec2 m_stepWheelDelta{};
+    uint64_t m_heldKeysBitmap[kMaxTrackedKeys / 64u]{};
+    TrackedTouch m_activeTouches[kMaxTrackedTouches]{};
+    uint32_t m_activeTouchCount = 0u;
     uint64_t m_lastHostUs = 0u;
-    uint64_t m_routerTick = 0u;
     uint64_t m_focusLostCount = 0u;
     uint64_t m_synthesizedCancelEdges = 0u;
     Error m_lastError{};

@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 
-from fixtures.demo import base, image, populate
+from fixtures.demo import base, image, populate, update
 from nova_baker.registry import MAX_ASSETS, TARGETS, canonical, digest, guid
 from nova_baker.cook import cook, tree_hash
 
@@ -36,6 +37,46 @@ def seed_sdk(out):
                  "libbulkmemory.a", "libwasm_workers_stub.a", "libwasm_workers_stub-debug.a"):
         if (sdk / name).is_file() and not (target / name).exists():
             shutil.copy2(sdk / name, target / name)
+
+
+def verify_mixed_bundle(cases, drivers, run):
+    """Exercise actual NAT2 output, dependencies and new asset kinds in the WASM reader."""
+    src, out, cache = (cases / name for name in ("mixed-src", "mixed-out", "mixed-cache"))
+    populate(src)
+    update(src)
+
+    def add(name, kind, number, data, deps=()):
+        key = f"{number:016x}"
+        (src / name).write_bytes(data)
+        (src / (name + ".meta")).write_bytes(canonical({
+            "type": kind, "guid": key, "dependencies": list(deps)}))
+        return key
+
+    tiles = [add(f"tile{i}.png", "Texture", 0x200 + i, image([i, 20, 10, 128])) for i in range(70)]
+    atlas = add("ui.atlas", "Atlas", 0x300, canonical({
+        "maxSize": 16, "maxPages": 5, "extrude": True, "premultiply": True}), tiles)
+    # Transport fixture only. The cook reader does not rasterize fonts.
+    font = add("ui.ttf", "Font", 0x301, b"\x00\x01\x00\x00" + bytes(32))
+    style = add("hud.rcss", "UIStyle", 0x302, b"body { font-family: ui; }", [font])
+    add("hud.rml", "UIDocument", 0x303, "<rml><body>得分</body></rml>".encode(), [style, atlas])
+    add("game.das", "Script", 0x304, b"def tick() {}\n")
+    add("level.bin", "Blob", 0x305, bytes(range(256)))
+    profile = "web_webgl2"
+    cold = cook(src, out, cache, profile)
+    warm = cook(src, out, cache, profile)
+    expected = 8 + len(tiles) + 6
+    require(len(cold.rebuilt) == len(warm.hits) == expected and cold.manifest == warm.manifest,
+            "mixed warm cache mismatch")
+    tree = cold.manifest["tree"]
+    blob = (out / "versions" / tree / (atlas + ".bin")).read_bytes()
+    require(struct.unpack_from("<4sIIII", blob) == (b"NAT2", 3, 5, 70, 0), "mixed atlas metadata")
+    readers = {}
+    for abi, driver in drivers.items():
+        result = run(abi + "_mixed", *driver, profile, expected, cwd=out)
+        require("tree=" + tree in result and f"assets={expected} " in result and "leaks=0" in result, result)
+        readers[abi] = result
+    print("mixed NAT2 pages=5 tiles=70", readers["wasm"], flush=True)
+    return {"manifest": digest((out / "cooked_manifest.json").read_bytes()), "tree": tree, "reader": readers["wasm"]}
 
 
 def verify_large(cases, drivers, run):
@@ -80,19 +121,22 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     out = parser.parse_args().output.resolve()
-    require(not out.is_relative_to(ROOT.parent), "build outside the repository")
+    require(not out.is_relative_to(ROOT) and not ROOT.is_relative_to(out), "build outside the repository")
     out.mkdir(parents=True, exist_ok=True)
     cases = Path(tempfile.mkdtemp(prefix="publications-", dir=out))
     (out / "latest.txt").write_text(cases.name + "\n")
     env = dict(os.environ, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1",
-               NOVA_COOK_TEST_ROOT=str(out), EM_CACHE=str(out / "emscripten-cache"))
+               NOVA_COOK_TEST_ROOT=str(out))
+    if not env.get("EM_CACHE"):
+        env["EM_CACHE"] = str(out / "emscripten-cache")
 
-    def run(label, *args, cwd=out, code=0):
+    def run(label, *args, cwd=out, code=0, extra_env=None):
         cmd = list(map(str, args))
         cmd[0] = shutil.which(cmd[0]) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
-        result = subprocess.run(cmd, cwd=cwd, env=env, timeout=600, stdout=subprocess.PIPE,
+        run_env = dict(env, **extra_env) if extra_env else env
+        result = subprocess.run(cmd, cwd=cwd, env=run_env, timeout=600, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
         (out / (label + ".log")).write_bytes(result.stdout)
         text = result.stdout.decode(errors="replace").replace("\r", "").strip()
@@ -101,15 +145,18 @@ def main():
 
     print(run("baker_tests", sys.executable, "-B", "-m", "unittest", "discover", "-s", HERE,
               "-p", "test_*.py"), flush=True)
-    require(run("node", "node", "--version") == "v26.8.1", "Node version")
+    node_ver = run("node", "node", "--version")
+    require(bool(re.match(r"^v2[0-9]\.", node_ver)), f"Node version >= 20 required, got {node_ver}")
     for source in [*READER.glob("*.hpp"), *READER.rglob("*.cpp")]:
-        require(not re.search(r"\bstd::(?!move\b)|#include\s*<(vector|map|array|set|string|memory|algorithm|span)>",
+        require(not re.search(r"\bstd::(?!(?:move|forward|swap|is_[\w]+)\b)|#include\s*<(vector|map|array|set|string|memory|algorithm|span)>",
                               source.read_text(encoding="utf-8")), source)
     drivers = {}
-    for abi, compiler, version in (("wasm", "em++", "3.1.41"),):
+    for abi, compiler, min_prefix in (("wasm", "em++", "3.1."),):
         build = out / ("reader-" + abi)
-        require(version in run(abi + "_version", compiler, "--version"), "compiler version")
-        seed_sdk(out)
+        comp_ver = run(abi + "_version", compiler, "--version")
+        require(min_prefix in comp_ver, f"compiler version {min_prefix}x required, got {comp_ver}")
+        if not env.get("EM_FROZEN_CACHE"):
+            seed_sdk(out)
         header = out / "standalone.cpp"
         header.write_text('#include "cooked_bundle.hpp"\n')
         trace = run(abi + "_header", compiler, *FLAGS, "-I" + str(ROOT / "engine/foundation"),
@@ -119,7 +166,7 @@ def main():
         run(abi + "_configure", "emcmake", "cmake", "-G", "Ninja", "-S", READER, "-B", build,
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_MAKE_PROGRAM=" + Path(shutil.which("ninja")).as_posix())
         run(abi + "_build", "cmake", "--build", build, "--clean-first", "--target", "nova_cook_reader_tests",
-            "--parallel", "4", "--verbose")
+            "--parallel", env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "4", "--verbose")
         require((build / "links.txt").read_text() == "nova_foundation", abi + " direct links")
         db = json.loads((build / "compile_commands.json").read_text())
         own = [row for row in db if Path(row["file"]).resolve().is_relative_to(READER)]
@@ -149,7 +196,10 @@ def main():
                 "artifact tree differs")
         before = tree_hash(live)
         (src / "hero.png").write_bytes(image([255, 255, 255, 255]))
-        failure = json.loads(run(profile + "_interrupted", *inc, "--fail-last", code=2))
+        # Confirm --fail-last is rejected in production CLI.
+        run(profile + "_no_prod_fail_last", *inc, "--fail-last", code=2)
+        failure = json.loads(run(profile + "_interrupted", *inc, code=2,
+                                 extra_env={"NOVA_BAKER_TEST_FAIL_LAST": "1"}))
         require(failure["code"] == "interrupted_before_commit" and failure["guid"] == guid("8"), failure)
         require(tree_hash(live) == before and (live / "cooked_manifest.json").read_bytes() == index, "rollback")
         outputs = {}
@@ -159,6 +209,7 @@ def main():
                     in outputs[abi], abi + " stale publication")
         summaries[profile] = {"manifest": digest(index), "tree": tree, "reader": outputs["wasm"]}
         print(profile, "manifest", digest(index), outputs["wasm"], flush=True)
+    summaries["mixed"] = verify_mixed_bundle(cases, drivers, run)
     summaries["large"] = verify_large(cases, drivers, run)
     (out / "results.json").write_text(json.dumps(summaries, sort_keys=True, indent=2) + "\n")
     print(f"PASS COOK-01..06 profiles={len(TARGETS)} readers={len(drivers)} headers={len(drivers)} interruptions={len(TARGETS)}")

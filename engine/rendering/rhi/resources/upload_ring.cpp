@@ -9,7 +9,8 @@ UploadRing::~UploadRing() { Release(); }
 Result<void> UploadRing::Initialize(AllocatorContext allocator, size_t capacityBytes, uint32_t deviceEpoch,
                                     size_t maxSegments) noexcept {
     Release();
-    if (!allocator.IsValid() || capacityBytes == 0 || maxSegments == 0 || deviceEpoch == 0) {
+    if (!allocator.IsValid() || capacityBytes == 0 || maxSegments == 0 || deviceEpoch == 0 ||
+        deviceEpoch > kHandleEpochMask) {
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.UploadRing"), StringView("invalid ring parameters"), 1});
     }
@@ -75,10 +76,15 @@ Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, Submission
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.UploadRing"), StringView("invalid size or alignment"), 2});
     }
-    if (retireAfter.value != 0 && retireAfter.epoch != 0 && retireAfter.epoch != m_epoch) {
+    if (retireAfter.value == 0 && retireAfter.epoch != 0) {
+        ++m_failureCount;
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.UploadRing"),
+                                           StringView("zero submission token must have zero epoch"), 3});
+    }
+    if (retireAfter.value != 0 && retireAfter.epoch != m_epoch) {
         ++m_failureCount;
         return Result<void>::Failure(Error{ErrorCode::CrossContext, StringView("RHI.UploadRing"),
-                                           StringView("submission token belongs to another device epoch"), 3});
+                                           StringView("submission token belongs to another or zero device epoch"), 3});
     }
     if (sizeBytes > m_capacity || m_segments.Size() >= m_segments.Capacity()) {
         ++m_failureCount;

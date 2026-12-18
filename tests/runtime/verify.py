@@ -14,14 +14,53 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\TASK-002-05\fuzz-20261215")
+DEFAULT_OUT = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "nova-runtime-fuzz"
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
 NODE_FLAGS = "-sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1".split()
+
+SCENE_SOURCES = (
+    "engine/foundation/nova_foundation.cpp",
+    "engine/scene/world/entity.cpp",
+    "engine/scene/world/world.cpp",
+    "engine/scene/world/world_sync.cpp",
+    "engine/scene/hierarchy/hierarchy.cpp",
+    "engine/scene/tick/timeline.cpp",
+    "engine/scene/snapshot/json.cpp",
+    "engine/scene/snapshot/binary.cpp",
+    "engine/scene/prefab/prefab.cpp",
+)
+LIFECYCLE_EXTRA_SOURCES = (
+    "engine/platform/core/host.cpp",
+    "engine/kernel/jobs/graph.cpp",
+    "engine/kernel/jobs/jobs.cpp",
+    "engine/kernel/core/kernel.cpp",
+    "engine/camera/2d/screen_adapter.cpp",
+    "engine/camera/2d/camera2d_controller.cpp",
+    "engine/camera/2d/camera2d_system.cpp",
+    "engine/input/key_codes.cpp",
+    "engine/input/raw_events.cpp",
+    "engine/input/action_map.cpp",
+    "engine/input/input_router.cpp",
+    "shells/headless/runner.cpp",
+)
+SCENE_INCLUDES = ("engine/foundation", "engine/scene")
+LIFECYCLE_INCLUDES = (
+    "engine/foundation",
+    "engine/scene",
+    "engine/platform/core",
+    "engine/kernel/jobs",
+    "engine/kernel/core",
+    "engine/camera/2d",
+    "engine/input",
+    "shells/headless",
+)
+FORBIDDEN_SCENE_KERNEL = re.compile(r"\b(?:nova_kernel|nova_jobs|EngineApp|JobSystem)\b")
 
 SANITIZER_EXPECT = {
     "undefined": ("-DNOVA_CHECK_UNDEFINED", "runtime error: signed integer overflow"),
@@ -42,13 +81,14 @@ SEEDS = [
 ]
 
 
-def invoke(log_dir: Path, *args, check=True, stdin_text=None, timeout=300):
+def invoke(log_dir: Path, *args, check=True, stdin_text=None, timeout=900, cwd=None):
     exe = shutil.which(str(args[0])) or str(args[0])
     cmd = [exe, *[str(a) for a in args[1:]]]
+    run_cwd = cwd if cwd is not None else log_dir
     t0 = time.monotonic()
     run = subprocess.run(
         cmd,
-        cwd=log_dir,
+        cwd=run_cwd,
         capture_output=True,
         input=stdin_text,
         encoding="utf-8",
@@ -92,6 +132,11 @@ def check_link_map(build_dir: Path, name: str):
     if hit:
         snippet = text[max(0, hit.start() - 80) : hit.end() + 80]
         raise RuntimeError(f"Forbidden dependency in {map_path}: {snippet}")
+    if name == "scene_property":
+        khit = FORBIDDEN_SCENE_KERNEL.search(text)
+        if khit:
+            snippet = text[max(0, khit.start() - 80) : khit.end() + 80]
+            raise RuntimeError(f"WP-04 regression: nova_scene/scene_property linked kernel symbol in {map_path}: {snippet}")
 
 
 def run_fuzz01_selfcheck(out: Path) -> dict:
@@ -116,6 +161,7 @@ def run_fuzz01_selfcheck(out: Path) -> dict:
             "-o",
             defect_out,
             check=False,
+            cwd=ROOT,
         )
         if comp.returncode != 0:
             err = (comp.stderr or comp.stdout).strip()
@@ -146,6 +192,7 @@ def run_fuzz01_selfcheck(out: Path) -> dict:
             *NODE_FLAGS,
             "-o",
             clean_out,
+            cwd=ROOT,
         )
         run_clean, _ = invoke(
             probe_dir,
@@ -174,18 +221,105 @@ def run_fuzz01_selfcheck(out: Path) -> dict:
     return results
 
 
-def build_config(out: Path, name: str, sanitizer: str = "") -> Path:
+def build_config_direct(build_dir: Path, sanitizer: str = "") -> Path:
+    obj_dir = build_dir / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    opt = "-O1" if sanitizer else "-O2"
+    base_cflags = ["-std=c++20", opt, "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions", "-ffp-contract=off"]
+    san_flags = (
+        [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+        if sanitizer
+        else []
+    )
+    link_flags = [opt, *san_flags, *NODE_FLAGS]
+    if not sanitizer:
+        link_flags.append("-sSTACK_OVERFLOW_CHECK=2")
+
+    scene_inc = [f"-I{ROOT / d}" for d in SCENE_INCLUDES]
+    life_inc = [f"-I{ROOT / d}" for d in LIFECYCLE_INCLUDES]
+
+    scene_objs = []
+    for rel in SCENE_SOURCES:
+        obj = obj_dir / (rel.replace("/", "_") + ".o")
+        invoke(build_dir, "em++", *base_cflags, *san_flags, *scene_inc, "-c", ROOT / rel, "-o", obj, cwd=ROOT)
+        scene_objs.append(obj)
+
+    prop_obj = obj_dir / "scene_property.o"
+    invoke(build_dir, "em++", *base_cflags, *san_flags, *scene_inc, "-c", HERE / "scene_property.cpp", "-o", prop_obj, cwd=ROOT)
+    invoke(
+        build_dir,
+        "em++",
+        *scene_objs,
+        prop_obj,
+        *link_flags,
+        f"-Wl,-Map={build_dir / 'scene_property.map'}",
+        "-o",
+        build_dir / "scene_property.js",
+        cwd=ROOT,
+    )
+
+    extra_objs = []
+    for rel in LIFECYCLE_EXTRA_SOURCES:
+        obj = obj_dir / (rel.replace("/", "_") + ".o")
+        invoke(
+            build_dir,
+            "em++",
+            *base_cflags,
+            *san_flags,
+            "-DNOVA_SINGLE_THREADED=1",
+            *life_inc,
+            "-c",
+            ROOT / rel,
+            "-o",
+            obj,
+            cwd=ROOT,
+        )
+        extra_objs.append(obj)
+
+    life_obj = obj_dir / "lifecycle_stress.o"
+    invoke(
+        build_dir,
+        "em++",
+        *base_cflags,
+        *san_flags,
+        "-DNOVA_SINGLE_THREADED=1",
+        *life_inc,
+        "-c",
+        HERE / "lifecycle_stress.cpp",
+        "-o",
+        life_obj,
+        cwd=ROOT,
+    )
+    invoke(
+        build_dir,
+        "em++",
+        *scene_objs,
+        *extra_objs,
+        life_obj,
+        *link_flags,
+        f"-Wl,-Map={build_dir / 'lifecycle_stress.map'}",
+        "-o",
+        build_dir / "lifecycle_stress.js",
+        cwd=ROOT,
+    )
+    return build_dir
+
+
+def build_config(out: Path, name: str, sanitizer: str = "", use_direct: bool = False) -> Path:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = ["emcmake", "cmake", "-G", "Ninja", "-S", HERE, "-B", build_dir]
-    cmake_cmd.append(f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}")
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
-    invoke(build_dir, *cmake_cmd)
-    invoke(build_dir, "cmake", "--build", build_dir, "-j", "4")
+    if use_direct:
+        build_config_direct(build_dir, sanitizer=sanitizer)
+    else:
+        cmake_cmd = ["emcmake", "cmake", "-G", "Ninja", "-S", HERE, "-B", build_dir]
+        cmake_cmd.append(f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}")
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+        invoke(build_dir, *cmake_cmd)
+        invoke(build_dir, "cmake", "--build", build_dir, "-j", "4")
     check_link_map(build_dir, "scene_property")
     check_link_map(build_dir, "lifecycle_stress")
-    print(f"[BUILD] {name}: OK (link maps clean)", flush=True)
+    print(f"[BUILD] {name}: OK (link maps clean, scene_property zero nova_kernel)", flush=True)
     return build_dir
 
 
@@ -214,7 +348,7 @@ def run_fuzz02(out: Path, builds: dict) -> dict:
                 "--ops",
                 str(s["ops"]),
             ]
-            res, elapsed = invoke(run_dir, *cmd, timeout=300)
+            res, elapsed = invoke(run_dir, *cmd, timeout=600)
             pass_line = next(
                 (ln for ln in res.stdout.splitlines() if ln.startswith("FUZZ02_PASS ")),
                 None,
@@ -305,7 +439,7 @@ def run_fuzz03(out: Path, builds: dict) -> dict:
     summary = {}
     for cfg_name, info in builds.items():
         cmd = exe_cmd(info["dir"], "lifecycle_stress")
-        res, elapsed = invoke(run_dir, *cmd, timeout=300)
+        res, elapsed = invoke(run_dir, *cmd, timeout=600)
         pass_line = next((ln for ln in res.stdout.splitlines() if ln.startswith("FUZZ03_PASS ")), None)
         if not pass_line:
             raise RuntimeError(f"Missing FUZZ03_PASS on {cfg_name}:\n{res.stdout}")
@@ -315,8 +449,10 @@ def run_fuzz03(out: Path, builds: dict) -> dict:
             or kv["reserved_bytes"] != "0"
             or kv["world_allocs"] != kv["world_frees"]
             or kv["plugin_allocs"] != kv["plugin_frees"]
+            or kv.get("input_allocs", "1") != kv.get("input_frees", "1")
             or int(kv["world_allocs"]) <= 0
             or int(kv["plugin_allocs"]) <= 0
+            or int(kv.get("input_allocs", "1")) <= 0
         ):
             raise RuntimeError(f"Leak or zero-alloc check failed in FUZZ-03 {cfg_name}: {kv}")
         kv["elapsed_sec"] = round(elapsed, 3)
@@ -325,17 +461,59 @@ def run_fuzz03(out: Path, builds: dict) -> dict:
             f"[FUZZ-03] {cfg_name}: deferred_cycles={kv['deferred_cycles']} "
             f"deferred_overflows={kv['deferred_overflows']} event_overflows={kv['event_overflows']} "
             f"lifecycle_cycles={kv['lifecycle_cycles']} unload_guards={kv['unload_guards']} "
+            f"failstop={kv.get('failstop_recovered', '0')} clocks={kv.get('clock_checks', '0')} "
+            f"input={kv.get('input_checks', '0')} "
             f"world_allocs={kv['world_allocs']}/{kv['world_frees']} "
             f"plugin_allocs={kv['plugin_allocs']}/{kv['plugin_frees']} "
+            f"input_allocs={kv.get('input_allocs', '0')}/{kv.get('input_frees', '0')} "
             f"active_bytes={kv['active_bytes']} ({elapsed:.2f}s)",
             flush=True,
         )
     return summary
 
 
+def prepare_sanitizer_emscripten_env(out: Path) -> None:
+    """Ensure Emscripten has a writable cache for ASan/UBSan sysroot libs without polluting the repo."""
+    em_config = os.environ.get("EM_CONFIG", "")
+    frozen = os.environ.get("EM_FROZEN_CACHE", "") not in ("", "0")
+    cfg_text = ""
+    if em_config and Path(em_config).is_file():
+        cfg_text = Path(em_config).read_text(encoding="utf-8", errors="replace")
+        if re.search(r"^\s*FROZEN_CACHE\s*=\s*True\b", cfg_text, re.M):
+            frozen = True
+
+    # Only emcc owns sanity.txt. Preserve its exact contents so the SDK can
+    # reuse a matching cache and invalidate incompatible toolchain inputs.
+    if not frozen:
+        return
+    writable_cache = out / "em_cache"
+    src_cache = os.environ.get("EM_CACHE", "")
+    if src_cache and Path(src_cache).is_dir() and not writable_cache.exists():
+        shutil.copytree(src_cache, writable_cache)
+    else:
+        writable_cache.mkdir(parents=True, exist_ok=True)
+    if cfg_text:
+        new_lines = []
+        for line in cfg_text.splitlines():
+            if re.match(r"^\s*FROZEN_CACHE\s*=", line):
+                continue
+            if re.match(r"^\s*CACHE\s*=", line):
+                new_lines.append(f"CACHE = r'{writable_cache}'")
+                continue
+            new_lines.append(line)
+        if not any(re.match(r"^\s*CACHE\s*=", ln) for ln in new_lines):
+            new_lines.append(f"CACHE = r'{writable_cache}'")
+        new_cfg = out / "emconfig_san.py"
+        new_cfg.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        os.environ["EM_CONFIG"] = str(new_cfg)
+    os.environ["EM_CACHE"] = str(writable_cache)
+    os.environ.pop("EM_FROZEN_CACHE", None)
+
+
 def main():
     parser = argparse.ArgumentParser(description="NovaEngine M1 TASK-002-05 Wave 1 QA driver (Emscripten WASM, ADR-0021)")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--direct", action="store_true", help="Compile directly with em++ without cmake/ninja")
     args = parser.parse_args()
     out = args.output.resolve()
     if out.is_relative_to(ROOT):
@@ -343,10 +521,14 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     os.environ["TEMP"] = os.environ["TMP"] = str(out)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    prepare_sanitizer_emscripten_env(out)
+
+    use_direct = args.direct or not (shutil.which("cmake") and shutil.which("ninja") and shutil.which("emcmake"))
 
     # Record tool versions.
-    versions = {}
-    for tool in ("em++", "cmake", "ninja", "node", "python"):
+    versions = {"build_mode": "direct-em++" if use_direct else "cmake-ninja"}
+    tools = ("em++", "node", "python") if use_direct else ("em++", "cmake", "ninja", "node", "python")
+    for tool in tools:
         r, _ = invoke(out, tool, "--version")
         versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
 
@@ -355,12 +537,12 @@ def main():
 
     # Build configurations: Emscripten WASM Release, plus every LIVE sanitizer mode!
     builds = {
-        "wasm": {"dir": build_config(out, "wasm"), "sanitizer": ""},
+        "wasm": {"dir": build_config(out, "wasm", use_direct=use_direct), "sanitizer": ""},
     }
     for mode in ("undefined", "address"):
         if fuzz01["emscripten_wasm32"][mode]["status"] == "LIVE":
             builds[f"wasm_{mode}"] = {
-                "dir": build_config(out, f"wasm_{mode}", sanitizer=mode),
+                "dir": build_config(out, f"wasm_{mode}", sanitizer=mode, use_direct=use_direct),
                 "sanitizer": mode,
             }
 

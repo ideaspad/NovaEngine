@@ -142,6 +142,7 @@ struct DrawSubmitOptions {
     rhi::SamplerHandle sampler{};
     uint32_t materialBindingId = 0;
     uint8_t blendMode = static_cast<uint8_t>(BlendMode2D::Alpha);
+    FilterMode2D filterMode = FilterMode2D::Nearest;
     int16_t sortingLayer = 0;
     int16_t zIndex = 0;
     uint32_t groupOrder = 0;
@@ -176,7 +177,13 @@ public:
                          uint16_t viewportId = 1) noexcept;
     void SetDefaultPipelines(rhi::RenderPipelineHandle instancedPipeline,
                              rhi::RenderPipelineHandle meshPipeline) noexcept;
+    void SetBlendPipelines(const BlendPipelineSet2D& instancedPipelines,
+                           const BlendPipelineSet2D& meshPipelines) noexcept;
     void SetDefaultSampler(rhi::SamplerHandle sampler) noexcept { m_defaultSampler = sampler; }
+    void SetDefaultSamplers(rhi::SamplerHandle nearestSampler, rhi::SamplerHandle linearSampler) noexcept {
+        m_defaultSampler = nearestSampler;
+        m_linearSampler = linearSampler;
+    }
     void SetWhiteTexture(rhi::TextureHandle whiteTexture) noexcept { m_whiteTexture = whiteTexture; }
 
     // Unified state stack (DRAW-05, CAN-04).
@@ -208,6 +215,9 @@ public:
                                                const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
     [[nodiscard]] Result<void> DrawRect(Rect2 dst, uint32_t rgba, float cornerRadius = 0.0f, float zDepth = 0.0f,
                                         const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
+    [[nodiscard]] Result<void> DrawRoundedRect(Rect2 dst, uint32_t rgba, float cornerRadius, float rotation = 0.0f,
+                                               float zDepth = 0.0f,
+                                               const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
     [[nodiscard]] Result<void> DrawInstances(rhi::TextureHandle texture, Span<const Instance2D> instances,
                                              const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
 
@@ -241,6 +251,12 @@ public:
     [[nodiscard]] uint64_t CpuCopyBytes() const noexcept { return m_cpuCopyBytes; }
 
 private:
+    [[nodiscard]] rhi::RenderPipelineHandle ResolveInstancedPipeline(
+        rhi::RenderPipelineHandle explicitPipeline, uint8_t blendMode) const noexcept;
+    [[nodiscard]] rhi::RenderPipelineHandle ResolveMeshPipeline(
+        rhi::RenderPipelineHandle explicitPipeline, uint8_t blendMode) const noexcept;
+    [[nodiscard]] rhi::SamplerHandle ResolveSampler(rhi::SamplerHandle explicitSampler,
+                                                    FilterMode2D filterMode) const noexcept;
     [[nodiscard]] Result<void> EnsureInitialized() const noexcept;
     [[nodiscard]] Result<void> EnsureItemCapacity(size_t extra) noexcept;
     [[nodiscard]] Result<void> EnsureInstanceCapacity(size_t extra) noexcept;
@@ -262,7 +278,10 @@ private:
 
     rhi::RenderPipelineHandle m_defaultInstancedPipeline{};
     rhi::RenderPipelineHandle m_defaultMeshPipeline{};
+    BlendPipelineSet2D m_instancedBlendPipelines{};
+    BlendPipelineSet2D m_meshBlendPipelines{};
     rhi::SamplerHandle m_defaultSampler{};
+    rhi::SamplerHandle m_linearSampler{};
     rhi::TextureHandle m_whiteTexture{};
 
     FixedArray<Mat3, kMaxStackDepth> m_transformStack{};

@@ -2,6 +2,8 @@
 
 #include <foundation.hpp>
 
+#include "key_codes.hpp"
+
 namespace nova::input {
 inline constexpr uint32_t kDeviceLimit = 16;
 inline constexpr uint32_t kPadLimit = 4;
@@ -16,7 +18,19 @@ constexpr void SplitHostUs(uint64_t hostUs, uint32_t& outHi, uint32_t& outLo) no
     outLo = static_cast<uint32_t>(hostUs & UINT64_C(0xFFFFFFFF));
 }
 enum class DeviceKind : uint8_t { Keyboard, Mouse, Touch, Gamepad, Virtual };
-enum class EventKind : uint8_t { Connect, Disconnect, Down, Up, Cancel, MouseMove, TouchMove, Axis, Resync, FocusLost };
+enum class EventKind : uint8_t {
+    Connect,
+    Disconnect,
+    Down,
+    Up,
+    Cancel,
+    MouseMove,
+    TouchMove,
+    Axis,
+    Resync,
+    FocusLost,
+    Wheel
+};
 struct DeviceId {
     uint32_t index = UINT32_MAX;
     uint32_t generation = 0;
@@ -38,6 +52,7 @@ struct RouteStamp {
 };
 // code is a normalized control, not an OS key code. Pointer values are
 // host logical pixels. Axis values are finite signed samples in [-1,1].
+// Wheel values are finite signed scroll deltas (deltaX, deltaY).
 struct HostEvent {
     DeviceId device{};
     EventKind kind = EventKind::Down;
@@ -45,6 +60,7 @@ struct HostEvent {
     Vec2 value{};
     uint64_t pointer = 0;
     bool repeat = false;
+    uint8_t modifiers = kModNone;
 };
 struct RawEvent {
     HostEvent event{};

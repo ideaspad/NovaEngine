@@ -1,7 +1,6 @@
-# Android tests need an installed app and a device runner. Do not launch an
-# Android executable on the build host or count it as a passing smoke test.
-if(ANDROID)
-    message(STATUS "Nova CTest: Android requires a device runner")
+# Never count cross-compiled mobile executables as host smoke tests.
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    message(STATUS "Nova CTest: ${NOVA_TARGET_PLATFORM} requires a device runner")
     return()
 endif()
 if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)

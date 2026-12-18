@@ -25,7 +25,7 @@
 | 资源管理 | 谁持有载荷，谁确定可复用时点，谁执行最终释放 | 两端都能销毁同一纹理，或把 CPU 上传完成当作 GPU 已停止访问 |
 | 调度 | 谁推进时钟、决定顺序和提交结果，内部任务如何交回结果 | 供应商循环和 Kernel 各推进一次同一帧，或两个调度者都可改变已确定的透明画序 |
 
-第三方内部可以维护对象、缓存、引用、工作队列和线程。只要其影响受模块契约约束，私有机制可以独立演进。例如 VMA 管理显存分配，RHI 决定何时允许退役资源，两者分工明确。若计划把职责完整交给第三方，说明原入口何时停止写入、如何排空旧请求以及失败时如何恢复唯一有效实现。隔离对照可并行执行，只有选中的实现能发布结果或产生外部副作用。
+第三方内部可以维护对象、缓存、引用、工作队列和线程。只要其影响受模块契约约束，私有机制可以独立演进。例如 Android Vulkan 的 VMA 与 Windows Direct3D 12 的 D3D12MA（或自研 `ID3D12Heap` 放置式子分配器）分别管理显存分配，RHI 决定何时允许退役资源，两者分工明确。若计划把职责完整交给第三方，说明原入口何时停止写入、如何排空旧请求以及失败时如何恢复唯一有效实现。隔离对照可并行执行，只有选中的实现能发布结果或产生外部副作用。
 
 ## 2. 边界上的数据与异常
 
@@ -41,8 +41,9 @@
 | Godot Core 源码迁移 | 容器算法、槽与引用管理、数学原语 | [迁入代码](foundation.md)由项目维护。不得透传 Godot Object、全局状态或原始容器布局 |
 | daScript 编译器、解释器、Nano | 语言、编译与执行实现。锁定版本的[平台头](https://github.com/GaijinEntertainment/daScript/blob/886801f9d006a878deb83de86f73f02545459338/include/daScript/misc/platform.h#L93)引入原子原语 | HostState、绑定、调用预算和热更新事务由 Nova 负责。P0-1 比较解释、静态与程序恢复路径，核对前端依赖、状态迁移和失败后的真实调用 |
 | RmlUi | 布局与交互。[默认配置](https://github.com/mikke89/RmlUi/blob/58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad/Include/RmlUi/Config/Config.h#L40-L80)内部的标准容器可以保留 | Nova 持有字体、数据和绘制桥。P0-2/3 检查中文度量、真实触控、重排和字形生命周期。私有 Span 编译通过不能证明布局库可用 |
-| Slang、SPIRV-Tools、SPIRV-Cross | 离线编译、验证、翻译 | 工具依赖与目标运行库分开。Nova 定义反射布局、后端绑定表、Shader 包格式和版本。P0-4 比较四类真实回读 |
-| VMA | 设备内存分配 | RHI 后端管理资源身份、分配统计和设备恢复。核对分配域、线程与释放时序 |
+| Slang、SPIRV-Tools、SPIRV-Cross、DXC（`dxil.dll`） | 离线编译、验证、翻译与 DXIL 签校 | 工具依赖与目标运行库分开。DXC / `dxil.dll` 仅用于 Windows `windows/D3D12` 离线编译档，不随游戏包分发。Nova 定义反射布局、后端绑定表、Shader 包格式和版本。P0-4 比较四类真实回读 |
+| VMA（Android Vulkan） | Vulkan 设备内存分配 | 仅限 Android Vulkan 私有后端（`engine/rendering/rhi/backends/vulkan/`）。RHI 管理资源身份、分配统计和设备恢复。核对分配域、线程与释放时序 |
+| D3D12MA（Windows Direct3D 12，MIT；或自研 `ID3D12Heap` 放置分配器） | D3D12 显存堆子分配与放置资源管理 | 仅限 Windows D3D12 私有后端（`engine/rendering/rhi/backends/d3d12/`），公共头不暴露 COM/D3D12/D3D12MA 类型。RHI 独占资源身份、预算计数、设备丢失清理与基于 `ID3D12Fence` 完成值的延迟退役；若采用 D3D12 Agility SDK 须在 Windows 工具链锁中独立锁定且隔离于非 Windows 目标 |
 | PixiJS（仅算法对照） | 对照二维画序、断批条件和纹理槽分配 | 对照样本独立运行。Nova 游戏制品不由此引入 PixiJS 运行时、场景树、资源管理器或帧循环。算法对照不构成技术选型、源码迁入或 ABI 批准 |
 | 渠道 SDK | 目标平台服务 | 只在使用它的工具或平台目标中装配。查纯模拟壳链接图、回调线程和退出后迟到结果 |
 

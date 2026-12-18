@@ -53,16 +53,17 @@ uint32_t Bits(float x) {
     return bits;
 }
 } // namespace
-Result<Bytes> Canonical(const SceneWorld& world, AllocatorContext allocator) {
+Result<Bytes> CanonicalImpl(const SceneWorld& world, const Timeline* timeline, AllocatorContext allocator) {
     auto snapshot = world.ReadSnapshot();
     if (!snapshot) {
         return snapshot.GetError();
     }
     Writer out(allocator);
-    const TickState& s = world.time.State();
-    const Pcg32State rng = world.time.Random();
+    const TickState defaultState{};
+    const TickState& s = timeline ? timeline->State() : defaultState;
+    const Pcg32State rng = timeline ? timeline->Random() : Pcg32{42, 54}.Snapshot();
     const auto rows = snapshot.Value().Rows();
-    const auto events = world.time.Facts();
+    const Span<const SceneEvent> events = timeline ? timeline->Facts() : Span<const SceneEvent>{};
     const auto commands = world.Pending();
     out.ok = out.bytes.Reserve(11 * (13 + rows.Size() * 13 + events.Size() * 6 + commands.Size() * 6));
     out.Value(Field::Tick, s.tick);
@@ -109,6 +110,12 @@ Result<Bytes> Canonical(const SceneWorld& world, AllocatorContext allocator) {
         out.Value(Field::Sequence, cmd.sequence, i);
     }
     return out.Finish();
+}
+Result<Bytes> Canonical(const SceneWorld& world, const Timeline& timeline, AllocatorContext allocator) {
+    return CanonicalImpl(world, &timeline, allocator);
+}
+Result<Bytes> Canonical(const SceneWorld& world, AllocatorContext allocator) {
+    return CanonicalImpl(world, nullptr, allocator);
 }
 Result<Optional<Difference>> Compare(Span<const uint8_t> expected, Span<const uint8_t> actual) {
     if (expected.IsEmpty() || actual.IsEmpty() || expected.Size() % 11 || actual.Size() % 11 ||
@@ -193,7 +200,7 @@ Result<InputLog> LoadReplayImpl(Span<const uint8_t> bytes, const ReplayHeader& e
         bytes.Size() != totalBytes) {
         return Fail(ErrorCode::InvalidEncoding, "replay length");
     }
-    InputLog log = allocator.IsValid() ? InputLog(h, allocator) : InputLog(h);
+    InputLog log(h, allocator);
     if (count > InputLog::kInlineCapacity) {
         Result<void> reserved = log.Reserve(count);
         if (!reserved) {

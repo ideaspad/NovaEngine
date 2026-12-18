@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <string.h>
+#include <type_traits>
 
 namespace nova::diag {
 namespace {
@@ -340,7 +341,12 @@ ErrorCode MemoryPressureController::EvaluateAndReclaim(MemoryTagRegistry& regist
     }
 
     m_inReclaim = true;
-    outSummary = ReclaimPassSummary{};
+    static_assert(std::is_trivially_copyable_v<ReclaimPassSummary>);
+    memset(&outSummary, 0, sizeof(outSummary));
+    outSummary.beforeSnapshot.allBalanced = true;
+    outSummary.beforeSnapshot.global.diagnosticsWithinBudget = true;
+    outSummary.afterSnapshot.allBalanced = true;
+    outSummary.afterSnapshot.global.diagnosticsWithinBudget = true;
     outSummary.beforeSnapshot = registry.CaptureSnapshot();
     outSummary.cpuLiveBeforeBytes = outSummary.beforeSnapshot.global.cpuLiveBytes;
     outSummary.cpuPendingFenceBeforeBytes = outSummary.beforeSnapshot.global.cpuPendingFenceBytes;

@@ -579,6 +579,10 @@ bool ParseBackendTypeName(StringView text, rhi::BackendType& outBackend) noexcep
         outBackend = rhi::BackendType::WebGL2;
         return true;
     }
+    if (text == StringView("D3D12")) {
+        outBackend = rhi::BackendType::D3D12;
+        return true;
+    }
     if (text == StringView("Metal")) {
         outBackend = rhi::BackendType::Metal;
         return true;

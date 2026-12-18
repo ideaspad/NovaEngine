@@ -27,7 +27,7 @@
 
 如果第三方项目能通过现有接口承担一项完整职责，或能明确替代旧模块，可以考虑直接引入。若需要长期并存两套管理机制，先比较同步、失效、恢复和升级成本。优先在现有模块内吸收算法。确需保留额外机制时，评审稿要说明收益、责任边界和退出方案。
 
-按 [ADR-0024](../adr/0024-four-platform-delivery.md)，Windows、Android、iOS、Web 同为正式游戏交付与开发验证目标。Web 桌面和移动共用制品，分别采证。Android 分 GLES3 和 Vulkan。[原生设计](0014-native-graphics.md)选用 Windows x64 / Win32 / Vulkan 1.3 与 iOS arm64 / Metal，D3D12 与 MoltenVK 仅作替代方案比较。正式决定见 [ADR-0026](../adr/0026-native-graphics.md)。Null 只检查契约。
+按 [ADR-0024](../adr/0024-four-platform-delivery.md)，Windows、Android、iOS、Web 同为正式游戏交付与开发验证目标。Web 桌面和移动共用制品，分别采证。Android 按 [ADR-0028](../adr/0028-android-vulkan11.md) 分 GLES3 和 Vulkan 1.1 及以上。[原生设计](0014-native-graphics.md)选用 Windows x64 / Win32 / Direct3D 12，iOS arm64 推荐 Metal，MoltenVK 仅作备选。正式决定见 [ADR-0026](../adr/0026-native-graphics.md)。Null 只检查契约。
 
 表中路线按职责选择一个主要参考。Godot 基础库迁移已有决定，Unity 和 Filament 仅提供设计参照。外部工具和库的引入按[第三方边界](../third-party.md)登记版本、许可、更新和退出路径。
 
@@ -271,7 +271,7 @@ ShaderLibrary → 材质模板 → 绑定快照 → 图形管线 → 批次
 | 完成 | [glFenceSync 和跨帧 Poll](../../engine/rendering/rhi/backends/webgl2/webgl2_commands.cpp#L835)，超时让回事件循环，禁止同一任务内忙等 | [vkQueueSubmit2 和时间线轮询](../../engine/rendering/rhi/backends/vulkan/vulkan_device.cpp#L1853)，另管呈现与交换链有效性 |
 | 特性缺失 | 明确选择已发布降档路径，必要能力缺失则报告上下文 | Null 只核验契约，原生运行结果与 Web 分开记录 |
 
-Windows 复用 Vulkan 命令与 SPIR-V 目标。iOS 映射到 Metal 命令编码、附件动作与完成回调，使用离线生成的目标库。两端按[原生设计](0014-native-graphics.md)单独记录格式、方向和能力。未注册目标禁止借用其他平台制品或静默回落到 Null。
+Windows 按 [ADR-0026](../adr/0026-native-graphics.md) 映射到 Direct3D 12（DX12）命令编码、根签名、DXGI 交换链与围栏完成，使用离线生成的 DXIL 目标（NVSH v1）；iOS 映射到 Metal 命令编码、附件动作与完成回调，使用离线生成的目标库（NVSH v2）。两端按[原生设计](0014-native-graphics.md)单独记录格式、方向和能力。未注册目标禁止借用其他平台制品或静默回落到 Null。
 
 ### 屏障记录与预检
 

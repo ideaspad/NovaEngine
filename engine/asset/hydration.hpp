@@ -1,98 +1,115 @@
 #pragma once
-#include "asset_manager.hpp"
-#include "device/device.hpp"
+
+#include "texture_hydrator.hpp"
 
 namespace nova::asset {
-struct VisualRequest {
-    Request<Texture> request{};
-    rhi::TextureHandle visual{};
-};
-struct UploadTicket {
-    LoadTicket cpu{};
-    rhi::SubmissionToken gpu{};
-    bool operator==(const UploadTicket&) const = default;
-};
-struct HydrationBudget {
-    uint64_t frameUploadBytes = UINT64_MAX;
-    uint64_t gpuResidencyBytes = UINT64_MAX;
-};
-struct HydrationStats {
-    uint64_t placeholderBytes = 0;
-    uint64_t displayedGpuBytes = 0;
-    uint64_t pendingGpuBytes = 0;
-    uint64_t currentGpuBytes = 0;
-    uint64_t peakGpuBytes = 0;
-    uint64_t frameUploadedBytes = 0;
-    uint64_t deferredCount = 0;
-    uint64_t budgetShortfallBytes = 0;
-};
 
-// One logical texture binding. The render owner serializes RequestTexture,
-// Upload, Finish and Rebuild with CPU publication. Neither Scene nor gameplay
-// data participates in a visual swap. The allocator, manager and current device
-// outlive the binding. Rebuild while the previous device object is still alive.
+// Single-texture convenience facade backed directly by TextureHydrator.
+// Kept header-only so nova_asset core has zero RHI link dependency, while
+// preserving source compatibility for consumers migrating to TextureHydrator.
 class Hydration {
 public:
-    Hydration(AllocatorContext allocator, AssetManager& assets) : m_allocator(allocator), m_assets(assets) {}
-    ~Hydration();
+    Hydration(AllocatorContext allocator, AssetManager& assets) noexcept : m_hydrator(allocator, assets) {}
+    ~Hydration() = default;
     Hydration(const Hydration&) = delete;
     Hydration& operator=(const Hydration&) = delete;
-    [[nodiscard]] Result<void> Rebuild(rhi::IDevice& device);
-    [[nodiscard]] Result<VisualRequest> RequestTexture(AssetKey key, Content content);
-    [[nodiscard]] Result<void> Cancel();
-    // Retry Upload on OutOfCapacity. Upload is idempotent while submitted.
-    [[nodiscard]] Result<UploadTicket> Upload();
-    [[nodiscard]] Result<void> Finish(UploadTicket ticket);
-    rhi::TextureHandle Visual() const;
+
+    [[nodiscard]] Result<void> Rebuild(rhi::IDevice& device) {
+        return m_hydrator.Rebuild(device);
+    }
+
+    [[nodiscard]] Result<VisualRequest> RequestTexture(AssetKey key, Content content, uint16_t pageIndex = 0u) {
+        if (m_hasKey && (m_key != key || m_pageIndex != pageIndex)) {
+            return Error{ErrorCode::InvalidArgument, "Hydration", "one asset per binding"};
+        }
+        auto res = m_hydrator.RequestTexture(key, content, pageIndex);
+        if (res) {
+            m_key = key;
+            m_pageIndex = pageIndex;
+            m_hasKey = true;
+        }
+        return res;
+    }
+
+    [[nodiscard]] Result<void> Cancel() {
+        if (!m_hasKey) {
+            return Error{ErrorCode::InvalidState, "Hydration", "no request"};
+        }
+        auto res = m_hydrator.Cancel(m_key, m_pageIndex);
+        if (res) {
+            m_key = {};
+            m_pageIndex = 0u;
+            m_hasKey = false;
+        }
+        return res;
+    }
+
+    [[nodiscard]] Result<UploadTicket> Upload() {
+        if (!m_hasKey) {
+            return m_hydrator.Placeholder().IsValid()
+                       ? Result<UploadTicket>::Failure(Error{ErrorCode::InvalidState, "Hydration", "no queued texture"})
+                       : Result<UploadTicket>::Failure(Error{ErrorCode::DeviceLost, "Hydration", "device epoch"});
+        }
+        return m_hydrator.Upload(m_key, m_pageIndex);
+    }
+
+    [[nodiscard]] Result<void> Finish(UploadTicket ticket) {
+        return m_hydrator.Finish(ticket);
+    }
+
+    [[nodiscard]] Result<void> DrainRetired() noexcept {
+        return m_hydrator.DrainRetired();
+    }
+
+    [[nodiscard]] rhi::TextureHandle Visual() const noexcept {
+        return m_hasKey ? m_hydrator.Visual(m_key, m_pageIndex).texture : m_hydrator.Placeholder().texture;
+    }
+
+    [[nodiscard]] rhi::TextureViewHandle VisualView() const noexcept {
+        return m_hasKey ? m_hydrator.Visual(m_key, m_pageIndex).view : m_hydrator.Placeholder().view;
+    }
+
     void SetBudget(HydrationBudget budget) noexcept {
-        m_budget = budget;
+        m_hydrator.SetBudget(budget);
     }
-    HydrationBudget Budget() const noexcept {
-        return m_budget;
+
+    [[nodiscard]] HydrationBudget Budget() const noexcept {
+        return m_hydrator.Budget();
     }
+
     void BeginFrame() noexcept {
-        m_frameUploadedBytes = 0;
-        m_lastShortfallBytes = 0;
+        m_hydrator.BeginFrame();
     }
-    HydrationStats Stats() const noexcept;
-    uint64_t DeferredCount() const {
-        return m_deferred;
+
+    [[nodiscard]] HydrationStats Stats() const noexcept {
+        return m_hydrator.Stats();
     }
-    bool NeedsUpload() const {
-        return m_queued;
+
+    [[nodiscard]] uint64_t DeferredCount() const noexcept {
+        return m_hydrator.DeferredCount();
+    }
+
+    [[nodiscard]] bool NeedsUpload() const noexcept {
+        return m_hasKey && m_hydrator.NeedsUpload(m_key, m_pageIndex);
+    }
+
+    [[nodiscard]] size_t PendingRetiredCount() const noexcept {
+        return m_hydrator.PendingRetiredCount();
+    }
+
+    [[nodiscard]] uint64_t DestroyErrorCount() const noexcept {
+        return m_hydrator.DestroyErrorCount();
+    }
+
+    [[nodiscard]] ErrorCode LastDestroyError() const noexcept {
+        return m_hydrator.LastDestroyError();
     }
 
 private:
-    struct Transfer {
-        rhi::TextureHandle texture{};
-        rhi::SubmissionToken token{};
-    };
-    Result<Transfer> Copy(rhi::IDevice& device, uint32_t width, uint32_t height, Span<const uint8_t> pixels);
-    void Drop(rhi::TextureHandle& texture);
-    void DropPending();
-    void ReleaseDevice();
-    bool IsAcceptableCpu(LoadTicket ticket) const;
-    AllocatorContext m_allocator;
-    AssetManager& m_assets;
-    rhi::IDevice* m_device = nullptr;
-    uint32_t m_epoch = 0;
-    Request<Texture> m_request{};
-    rhi::TextureHandle m_placeholder{};
-    rhi::TextureHandle m_visual{};
-    rhi::TextureHandle m_pending{};
-    UploadTicket m_ticket{};
-    LoadTicket m_displayed{};
-    LoadTicket m_committedCpu{};
-    Shared<uint8_t> m_pin;
-    ReadLease m_cpu;
-    HydrationBudget m_budget{};
-    uint64_t m_placeholderBytes = 0;
-    uint64_t m_displayedGpuBytes = 0;
-    uint64_t m_pendingGpuBytes = 0;
-    uint64_t m_peakGpuBytes = 0;
-    uint64_t m_frameUploadedBytes = 0;
-    uint64_t m_lastShortfallBytes = 0;
-    uint64_t m_deferred = 0;
-    bool m_queued = false;
+    TextureHydrator m_hydrator;
+    AssetKey m_key{};
+    uint16_t m_pageIndex = 0u;
+    bool m_hasKey = false;
 };
+
 } // namespace nova::asset

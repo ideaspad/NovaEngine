@@ -37,9 +37,6 @@ target_include_directories(nova_foundation PUBLIC "${root}/engine/foundation")
 nova_apply_own_target_options(nova_foundation)
 
 add_subdirectory("${root}/engine/rendering/rhi" rhi EXCLUDE_FROM_ALL)
-add_subdirectory("${root}/engine/platform/core" platform EXCLUDE_FROM_ALL)
-add_subdirectory("${root}/engine/kernel" kernel EXCLUDE_FROM_ALL)
-add_subdirectory("${root}/engine/scene" scene EXCLUDE_FROM_ALL)
 add_subdirectory("${root}/engine/asset" asset EXCLUDE_FROM_ALL)
 add_subdirectory("${root}/engine/asset/cook" asset_cook EXCLUDE_FROM_ALL)
 add_subdirectory("${root}/engine/packaging" packaging EXCLUDE_FROM_ALL)
@@ -50,7 +47,7 @@ endif()
 
 add_executable(e2e_asset_bake_runtime test_e2e_asset_bake.cpp)
 target_link_libraries(e2e_asset_bake_runtime PRIVATE
-    nova_asset
+    nova_asset_hydration
     nova_cook_reader
     nova_packaging
 )

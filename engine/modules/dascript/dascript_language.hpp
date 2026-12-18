@@ -1,5 +1,6 @@
 #pragma once
 #include "../../scripting/scripting.hpp"
+#include "dascript_runtime_lease.hpp"
 
 namespace nova::script {
 // Single owner thread. Contexts are released before the language and allocator.
@@ -17,6 +18,6 @@ public:
 private:
     AllocatorContext m_allocator;
     uint32_t m_id;
-    bool m_active = false;
+    nova::dascript::DasRuntimeLease m_lease;
 };
 } // namespace nova::script

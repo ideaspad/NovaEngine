@@ -170,11 +170,11 @@ struct BudgetAppImpl {
     runtime2d::CanvasTrailOutput2D trailOut;
     vfx::EffectInstanceHandle vfxHandle{};
 
-    // Real RmlUi 6.1 Chinese HUD with WebCanvasGlyphRasterizer
+    // Real RmlUi 6.1 Chinese HUD with WebCanvasGlyphRasterizer (Shipping WebGL2 only)
 #if defined(__EMSCRIPTEN__)
     Unique<ui::WebCanvasGlyphRasterizer> ownedRasterizer;
 #else
-    Unique<ui::DesktopGlyphRasterizer> ownedRasterizer;
+#error "tests/wasm_budget_2d requires Emscripten (__EMSCRIPTEN__)"
 #endif
     ui::IGlyphRasterizer* activeRasterizer = nullptr;
     ui::UiSystem uiSystem;
@@ -317,8 +317,28 @@ struct BudgetAppImpl {
         return step;
     }
 
+    static void OnUiTextureInvalidated(void* userData, rhi::TextureHandle texture,
+                                       ui::UiBridgeTextureInvalidationReason) noexcept {
+        auto* self = static_cast<BudgetAppImpl*>(userData);
+        if (self == nullptr) {
+            return;
+        }
+        if (texture.IsValid()) {
+            self->renderer.InvalidateExternalTextureView(texture);
+        } else {
+            self->renderer.InvalidateAllExternalTextureViews();
+        }
+    }
+
     void ShutdownAll() noexcept {
+        if (device != nullptr && !device->IsLost()) {
+            (void)device->WaitIdle();
+        }
+        // Release cached external texture views (e.g., RmlUi glyph atlas pages)
+        // before UiSystem destroys its textures, matching Runtime2DApp::Shutdown().
+        renderer.ReleaseExternalTextureViews();
         if (uiSystem.IsInitialized()) {
+            uiSystem.SetTextureInvalidationCallback(nullptr, nullptr);
             if (uiDoc.IsValid()) {
                 (void)uiSystem.CloseDocument(uiCtx, uiDoc);
                 uiDoc = ui::UiDocumentHandle{};
@@ -341,6 +361,10 @@ struct BudgetAppImpl {
         batcher.Reset();
         graphics.ResetState();
         renderer.Shutdown();
+        if (device != nullptr && !device->IsLost()) {
+            (void)device->WaitIdle();
+            device->CollectGarbage();
+        }
         if (scriptBackendReady) {
             ShutdownScriptBackend();
             scriptBackendReady = false;
@@ -433,7 +457,7 @@ Result<void> BudgetApp::Initialize(const BudgetAppConfig& config) noexcept {
 #if defined(__EMSCRIPTEN__)
         impl->ownedRasterizer = MakeUnique<ui::WebCanvasGlyphRasterizer>(impl->allocator, impl->dpr);
 #else
-        impl->ownedRasterizer = MakeUnique<ui::DesktopGlyphRasterizer>(impl->allocator);
+#error "tests/wasm_budget_2d requires Emscripten (__EMSCRIPTEN__)"
 #endif
         impl->activeRasterizer = impl->ownedRasterizer.Get();
         if (impl->activeRasterizer == nullptr) {
@@ -455,6 +479,9 @@ Result<void> BudgetApp::Initialize(const BudgetAppConfig& config) noexcept {
         ucfg.uiViewportId = 1u;
         ucfg.meshSubmitMode = ui::UiMeshSubmitMode::Auto;
         step = impl->uiSystem.Initialize(ucfg);
+    }
+    if (step.IsOk()) {
+        impl->uiSystem.SetTextureInvalidationCallback(&BudgetAppImpl::OnUiTextureInvalidated, impl);
     }
     if (step.IsOk()) {
         step = impl->uiSystem.SetMemoryFile(StringView("ui/hud.rml"), StringView(kHudRml));

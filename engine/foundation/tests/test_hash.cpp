@@ -6,6 +6,7 @@
 #include "test_harness.hpp"
 #include "../hash/flat_hash_map.hpp"
 #include "../hash/hash.hpp"
+#include "../sequence/optional.hpp"
 
 namespace nova::test {
 
@@ -762,6 +763,248 @@ void FlatHashMapMoveOnlyKeyRecoveryAndWrapDelete(TestContext& context) {
     NOVA_CHECK(context, mapAlloc.ActiveBlocks() == 0 && keyAlloc.ActiveBlocks() == 0 && valAlloc.ActiveBlocks() == 0);
 }
 
+struct ZeroMixHashKey {
+    uint64_t id = 0;
+    bool operator==(const ZeroMixHashKey& other) const noexcept { return id == other.id; }
+};
+
+inline uint64_t HashKey(const ZeroMixHashKey&) noexcept {
+    // Forces HashKey(key) ^ kFnvOffsetBasis64 == 0 -> Mix64(0) == 0.
+    return kFnvOffsetBasis64;
+}
+
+void FlatHashMapSelfReferencingRvalueAndCompactSlots(TestContext& context) {
+    TestAllocator mapAlloc;
+    TestAllocator valAlloc;
+
+    // 1) Compact slot footprint: no stored distance/occupied bloat (8B key + 8B val + 8B hash = 24B/slot).
+    {
+        FlatHashMap<uint64_t, uint64_t> compactMap(mapAlloc.Context());
+        NOVA_CHECK(context, compactMap.Reserve(6) && compactMap.Capacity() == 8);
+        NOVA_CHECK(context, mapAlloc.ActiveBytes() == 8u * 24u);
+    }
+    NOVA_CHECK(context, mapAlloc.ActiveBlocks() == 0);
+
+    // 2) Zero-Mix64 preimage key must never be treated as an empty slot.
+    {
+        FlatHashMap<ZeroMixHashKey, int> zeroMap(mapAlloc.Context());
+        NOVA_CHECK(context, zeroMap.TryInsert(ZeroMixHashKey{1}, 10) == FlatHashMap<ZeroMixHashKey, int>::MapStatus::Ok);
+        NOVA_CHECK(context, zeroMap.TryInsert(ZeroMixHashKey{2}, 20) == FlatHashMap<ZeroMixHashKey, int>::MapStatus::Ok);
+        NOVA_CHECK(context, zeroMap.Size() == 2 && *zeroMap.Find(ZeroMixHashKey{1}) == 10 &&
+                                *zeroMap.Find(ZeroMixHashKey{2}) == 20);
+        int removed = 0;
+        NOVA_CHECK(context, zeroMap.TryRemove(ZeroMixHashKey{1}, &removed) && removed == 10);
+        NOVA_CHECK(context, zeroMap.Find(ZeroMixHashKey{1}) == nullptr && *zeroMap.Find(ZeroMixHashKey{2}) == 20);
+    }
+    NOVA_CHECK(context, mapAlloc.ActiveBlocks() == 0);
+
+    // 3) Self-referencing rvalue insert across rehash failure MUST NOT corrupt old table,
+    //    and across rehash success MUST transfer payload cleanly without UAF.
+    MoveOnlyMapValue::live = 0;
+    MoveOnlyMapValue::relocateCalls = 0;
+    MoveOnlyMapValue::failAtCall = -1;
+    {
+        using Map = FlatHashMap<uint64_t, MoveOnlyMapValue>;
+        Map map(mapAlloc.Context());
+        NOVA_CHECK(context, map.Reserve(6) && map.Capacity() == 8);
+        uint64_t* origPayloads[6] = {};
+        for (uint64_t i = 0; i < 6; ++i) {
+            MoveOnlyMapValue v(valAlloc.Context(), (i + 1) * 100u);
+            origPayloads[i] = v.payload;
+            NOVA_CHECK(context, map.TryInsert(i + 1, std::move(v)) == Map::MapStatus::Ok);
+        }
+
+        // 3A) OOM during rehash on self-referencing rvalue: key 3 must stay 100% intact!
+        mapAlloc.FailNext();
+        MoveOnlyMapValue* slot3 = map.Find(3);
+        NOVA_CHECK(context, slot3 != nullptr);
+        NOVA_CHECK(context, map.TryInsert(99, std::move(*slot3)) == Map::MapStatus::OutOfMemory);
+        mapAlloc.AllowAll();
+        NOVA_CHECK(context, map.Size() == 6 && map.Capacity() == 8 && map.Find(99) == nullptr);
+        for (uint64_t i = 0; i < 6; ++i) {
+            const MoveOnlyMapValue* found = map.Find(i + 1);
+            NOVA_CHECK(context, found != nullptr && found->value == (i + 1) * 100u &&
+                                    found->payload == origPayloads[i] &&
+                                    *found->payload == (i + 1) * 100u * 17u + 3u);
+        }
+
+        // 3B) Relocation k-th failure during rehash on self-referencing rvalue: key 3 must stay 100% intact!
+        MoveOnlyMapValue::relocateCalls = 0;
+        MoveOnlyMapValue::failAtCall = 3;
+        slot3 = map.Find(3);
+        NOVA_CHECK(context, map.TryInsert(99, std::move(*slot3)) == Map::MapStatus::OutOfMemory);
+        MoveOnlyMapValue::failAtCall = -1;
+        NOVA_CHECK(context, map.Size() == 6 && map.Capacity() == 8 && map.Find(99) == nullptr);
+        for (uint64_t i = 0; i < 6; ++i) {
+            const MoveOnlyMapValue* found = map.Find(i + 1);
+            NOVA_CHECK(context, found != nullptr && found->value == (i + 1) * 100u &&
+                                    found->payload == origPayloads[i] &&
+                                    *found->payload == (i + 1) * 100u * 17u + 3u);
+        }
+
+        // 3C) Self-assign overwrite on existing key keeps value intact.
+        slot3 = map.Find(3);
+        NOVA_CHECK(context, map.TryInsertOrAssign(3, std::move(*slot3)) == Map::MapStatus::Ok);
+        NOVA_CHECK(context, map.Find(3)->value == 300u && map.Find(3)->payload == origPayloads[2]);
+
+        // 3D) Rehash succeeds on self-referencing rvalue: key 99 receives key 3's payload cleanly!
+        slot3 = map.Find(3);
+        NOVA_CHECK(context, map.TryInsert(99, std::move(*slot3)) == Map::MapStatus::Ok);
+        NOVA_CHECK(context, map.Size() == 7 && map.Capacity() == 16);
+        const MoveOnlyMapValue* moved99 = map.Find(99);
+        NOVA_CHECK(context, moved99 != nullptr && moved99->value == 300u && moved99->payload == origPayloads[2] &&
+                                *moved99->payload == 300u * 17u + 3u);
+        const MoveOnlyMapValue* movedFrom3 = map.Find(3);
+        NOVA_CHECK(context, movedFrom3 != nullptr && movedFrom3->payload == nullptr);
+    }
+    NOVA_CHECK(context, MoveOnlyMapValue::live == 0 && mapAlloc.ActiveBlocks() == 0 && valAlloc.ActiveBlocks() == 0);
+}
+
+struct CopyOnlyMapKey {
+    uint64_t id = 0;
+    CopyOnlyMapKey() noexcept = default;
+    explicit CopyOnlyMapKey(uint64_t v) noexcept : id(v) {}
+    CopyOnlyMapKey(const CopyOnlyMapKey& other) noexcept : id(other.id) {}
+    CopyOnlyMapKey& operator=(const CopyOnlyMapKey& other) noexcept {
+        id = other.id;
+        return *this;
+    }
+    CopyOnlyMapKey(CopyOnlyMapKey&&) = delete;
+    CopyOnlyMapKey& operator=(CopyOnlyMapKey&&) = delete;
+    bool operator==(const CopyOnlyMapKey& other) const noexcept { return id == other.id; }
+};
+
+inline uint64_t HashKey(const CopyOnlyMapKey& key) noexcept { return key.id % 3; }
+
+struct CopyOnlyMapVal {
+    int value = 0;
+    CopyOnlyMapVal() noexcept = default;
+    explicit CopyOnlyMapVal(int v) noexcept : value(v) {}
+    CopyOnlyMapVal(const CopyOnlyMapVal& other) noexcept : value(other.value) {}
+    CopyOnlyMapVal& operator=(const CopyOnlyMapVal& other) noexcept {
+        value = other.value;
+        return *this;
+    }
+    CopyOnlyMapVal(CopyOnlyMapVal&&) = delete;
+    CopyOnlyMapVal& operator=(CopyOnlyMapVal&&) = delete;
+};
+
+struct MoveConstructOnlyMapKey {
+    uint64_t id = 0;
+    MoveConstructOnlyMapKey() noexcept = default;
+    explicit MoveConstructOnlyMapKey(uint64_t v) noexcept : id(v) {}
+    MoveConstructOnlyMapKey(const MoveConstructOnlyMapKey&) = delete;
+    MoveConstructOnlyMapKey& operator=(const MoveConstructOnlyMapKey&) = delete;
+    MoveConstructOnlyMapKey(MoveConstructOnlyMapKey&& other) noexcept : id(other.id) { other.id = 0; }
+    MoveConstructOnlyMapKey& operator=(MoveConstructOnlyMapKey&&) = delete;
+    bool operator==(const MoveConstructOnlyMapKey& other) const noexcept { return id == other.id; }
+};
+
+inline uint64_t HashKey(const MoveConstructOnlyMapKey& key) noexcept { return key.id % 3; }
+
+struct MoveConstructOnlyMapVal {
+    int value = 0;
+    MoveConstructOnlyMapVal() noexcept = default;
+    explicit MoveConstructOnlyMapVal(int v) noexcept : value(v) {}
+    MoveConstructOnlyMapVal(const MoveConstructOnlyMapVal&) = delete;
+    MoveConstructOnlyMapVal& operator=(const MoveConstructOnlyMapVal&) = delete;
+    MoveConstructOnlyMapVal(MoveConstructOnlyMapVal&& other) noexcept : value(other.value) { other.value = -1; }
+    MoveConstructOnlyMapVal& operator=(MoveConstructOnlyMapVal&&) = delete;
+};
+
+struct OptMoveOnlyPayload {
+    uint64_t id = 0;
+    explicit OptMoveOnlyPayload(uint64_t v = 0) noexcept : id(v) {}
+    OptMoveOnlyPayload(const OptMoveOnlyPayload&) = delete;
+    OptMoveOnlyPayload& operator=(const OptMoveOnlyPayload&) = delete;
+    OptMoveOnlyPayload(OptMoveOnlyPayload&& other) noexcept : id(other.id) { other.id = 0; }
+    OptMoveOnlyPayload& operator=(OptMoveOnlyPayload&& other) noexcept {
+        if (this != &other) {
+            id = other.id;
+            other.id = 0;
+        }
+        return *this;
+    }
+};
+
+struct OptMoveOnlyKey {
+    Optional<OptMoveOnlyPayload> inner;
+    explicit OptMoveOnlyKey(uint64_t v) noexcept { inner.Emplace(v); }
+    bool operator==(const OptMoveOnlyKey& other) const noexcept {
+        return inner.HasValue() == other.inner.HasValue() &&
+               (!inner.HasValue() || inner.Value().id == other.inner.Value().id);
+    }
+};
+
+inline uint64_t HashKey(const OptMoveOnlyKey& key) noexcept {
+    return key.inner.HasValue() ? key.inner.Value().id : 0u;
+}
+
+void FlatHashMapSpecialValueSemantics(TestContext& context) {
+    TestAllocator alloc;
+
+    // 1) CopyOnly key + CopyOnly value (rvalue and lvalue insert/assign, colliding Robin Hood swaps, rehash, remove).
+    {
+        using Map = FlatHashMap<CopyOnlyMapKey, CopyOnlyMapVal>;
+        Map map(alloc.Context());
+        for (uint64_t i = 1; i <= 10; ++i) {
+            CopyOnlyMapKey k(i);
+            CopyOnlyMapVal v(static_cast<int>(i * 10));
+            NOVA_CHECK(context, map.TryInsert(k, v) == Map::MapStatus::Ok);
+        }
+        NOVA_CHECK(context, map.TryInsert(CopyOnlyMapKey(11), CopyOnlyMapVal(110)) == Map::MapStatus::Ok);
+        NOVA_CHECK(context, map.TryInsert(CopyOnlyMapKey(5), CopyOnlyMapVal(999)) == Map::MapStatus::AlreadyExists);
+        NOVA_CHECK(context, map.TryInsertOrAssign(CopyOnlyMapKey(5), CopyOnlyMapVal(555)) == Map::MapStatus::Ok);
+        CopyOnlyMapKey k6(6);
+        CopyOnlyMapVal v6(666);
+        NOVA_CHECK(context, map.TryInsertOrAssign(k6, v6) == Map::MapStatus::Ok);
+        NOVA_CHECK(context, map.Reserve(32));
+        NOVA_CHECK(context, map.Find(CopyOnlyMapKey(5))->value == 555);
+        NOVA_CHECK(context, map.Find(CopyOnlyMapKey(6))->value == 666);
+        NOVA_CHECK(context, map.Find(CopyOnlyMapKey(11))->value == 110);
+        CopyOnlyMapVal removed(0);
+        NOVA_CHECK(context, map.TryRemove(CopyOnlyMapKey(5), &removed) && removed.value == 555);
+        NOVA_CHECK(context, map.Find(CopyOnlyMapKey(5)) == nullptr && map.Size() == 10);
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+
+    // 2) MoveConstructOnly key + MoveConstructOnly value (TryInsert, TryInsertOrAssign, Robin Hood swap, rehash, remove).
+    {
+        using Map = FlatHashMap<MoveConstructOnlyMapKey, MoveConstructOnlyMapVal>;
+        Map map(alloc.Context());
+        for (uint64_t i = 1; i <= 10; ++i) {
+            NOVA_CHECK(context, map.TryInsert(MoveConstructOnlyMapKey(i),
+                                              MoveConstructOnlyMapVal(static_cast<int>(i * 10))) == Map::MapStatus::Ok);
+        }
+        NOVA_CHECK(context, map.TryInsert(MoveConstructOnlyMapKey(4), MoveConstructOnlyMapVal(999)) ==
+                                Map::MapStatus::AlreadyExists);
+        NOVA_CHECK(context, map.TryInsertOrAssign(MoveConstructOnlyMapKey(4), MoveConstructOnlyMapVal(444)) ==
+                                Map::MapStatus::Ok);
+        NOVA_CHECK(context, map.Reserve(32));
+        NOVA_CHECK(context, map.Find(MoveConstructOnlyMapKey(4))->value == 444);
+        MoveConstructOnlyMapVal removed(0);
+        NOVA_CHECK(context, map.TryRemove(MoveConstructOnlyMapKey(4), &removed) && removed.value == 444);
+        NOVA_CHECK(context, map.Find(MoveConstructOnlyMapKey(4)) == nullptr && map.Size() == 9);
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+
+    // 3) Key wrapping Optional<MoveOnly> (must have std::is_copy_constructible_v == false and relocate by move).
+    static_assert(!std::is_copy_constructible_v<OptMoveOnlyKey>);
+    {
+        using Map = FlatHashMap<OptMoveOnlyKey, int>;
+        Map map(alloc.Context());
+        for (uint64_t i = 1; i <= 12; ++i) {
+            NOVA_CHECK(context, map.TryInsert(OptMoveOnlyKey(i), static_cast<int>(i * 7)) == Map::MapStatus::Ok);
+        }
+        NOVA_CHECK(context, map.Reserve(32) && map.Size() == 12);
+        for (uint64_t i = 1; i <= 12; ++i) {
+            const int* found = map.Find(OptMoveOnlyKey(i));
+            NOVA_CHECK(context, found != nullptr && *found == static_cast<int>(i * 7));
+        }
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunHashTests(TestContext& context) {
@@ -771,6 +1014,10 @@ void RunHashTests(TestContext& context) {
     RunCase(context, "HASH-04 sorted export rejects duplicate persistent keys", FlatHashMapExportSorted);
     RunCase(context, "HASH-03/02 move-only key rehash rollback and cross-tail delete",
             FlatHashMapMoveOnlyKeyRecoveryAndWrapDelete);
+    RunCase(context, "HASH-03 self-referencing rvalue rehash safety and compact slots",
+            FlatHashMapSelfReferencingRvalueAndCompactSlots);
+    RunCase(context, "HASH CopyOnly, MoveConstructOnly and Optional<MoveOnly> key support",
+            FlatHashMapSpecialValueSemantics);
 }
 
 } // namespace nova::test

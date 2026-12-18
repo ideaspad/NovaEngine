@@ -1,87 +1,183 @@
 #pragma once
 
+#include <assert.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <new>
 #include <type_traits>
 #include <utility>
 
 namespace nova {
 
+namespace detail {
+
+// Reset may invalidate the constructor arguments, including a nested
+// reference to the active object. A copy-only type can also be staged.
+template <typename T>
+inline constexpr bool kNothrowTransfer = std::is_move_constructible_v<T>
+                                               ? std::is_nothrow_move_constructible_v<T>
+                                               : std::is_nothrow_copy_constructible_v<T>;
+
+template <typename T>
+decltype(auto) TransferSource(T& staged) noexcept {
+    if constexpr (std::is_move_constructible_v<T>) {
+        return std::move(staged);
+    } else {
+        return static_cast<const T&>(staged);
+    }
+}
+
+template <typename T>
+T* ConstructStaged(void* storage, T& staged) noexcept(kNothrowTransfer<T>) {
+    return ::new (storage) T(TransferSource(staged));
+}
+
+template <typename Arg>
+[[nodiscard]] inline bool PointsInsideStorage(const void* storage, size_t storageBytes, const Arg& arg) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(__builtin_addressof(arg));
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(storage);
+    return addr >= begin && addr < begin + storageBytes;
+}
+
+} // namespace detail
+
 // Optional<T> (kernel.md §2.1): explicit empty state, only the active value is
 // constructed and destroyed. Empty is distinct from a stored zero value.
 template <typename T>
 class Optional {
+    struct InPlaceTag {};
+
 public:
     Optional() noexcept = default;
-    explicit Optional(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>) : m_hasValue(true) {
-        ::new (static_cast<void*>(m_storage)) T(value);
+    explicit Optional(const T& value) noexcept(std::is_nothrow_copy_constructible_v<T>)
+        requires std::is_copy_constructible_v<T>
+        : m_hasValue(true) {
+        ::new (static_cast<void*>(&m_storage.value)) T(value);
     }
-    explicit Optional(T&& value) noexcept(std::is_nothrow_move_constructible_v<T>) : m_hasValue(true) {
-        ::new (static_cast<void*>(m_storage)) T(std::move(value));
+    explicit Optional(T&& value) noexcept(detail::kNothrowTransfer<T>)
+        requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+        : m_hasValue(true) {
+        detail::ConstructStaged(static_cast<void*>(&m_storage.value), value);
     }
-    Optional(const Optional& other) : m_hasValue(other.m_hasValue) {
+    Optional(const Optional& other) noexcept(std::is_nothrow_copy_constructible_v<T>)
+        requires std::is_copy_constructible_v<T>
+        : m_hasValue(other.m_hasValue) {
         if (m_hasValue) {
-            ::new (static_cast<void*>(m_storage)) T(*other.TryGet());
+            ::new (static_cast<void*>(&m_storage.value)) T(*other.TryGet());
         }
     }
-    Optional(Optional&& other) noexcept(std::is_nothrow_move_constructible_v<T>) : m_hasValue(other.m_hasValue) {
+    Optional(Optional&& other) noexcept(detail::kNothrowTransfer<T>)
+        requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+        : m_hasValue(other.m_hasValue) {
         if (m_hasValue) {
-            ::new (static_cast<void*>(m_storage)) T(std::move(*other.TryGet()));
+            detail::ConstructStaged(static_cast<void*>(&m_storage.value), *other.TryGet());
             other.Reset();
         }
     }
-    Optional& operator=(const Optional& other) {
+    Optional& operator=(const Optional& other)
+        requires std::is_copy_constructible_v<T>
+    {
         if (this != &other) {
-            Reset();
             if (other.m_hasValue) {
-                ::new (static_cast<void*>(m_storage)) T(*other.TryGet());
+                // Stage copy before Reset() to prevent self-nested assignment UAF.
+                T copy(*other.TryGet());
+                Reset();
+                detail::ConstructStaged(static_cast<void*>(&m_storage.value), copy);
                 m_hasValue = true;
+            } else {
+                Reset();
             }
         }
         return *this;
     }
-    Optional& operator=(Optional&& other) {
+    Optional& operator=(Optional&& other) noexcept(detail::kNothrowTransfer<T>)
+        requires(std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>)
+    {
         if (this != &other) {
-            Reset();
             if (other.m_hasValue) {
-                ::new (static_cast<void*>(m_storage)) T(std::move(*other.TryGet()));
-                m_hasValue = true;
+                // Move and reset source before destroying *this so a nested other is still alive.
+                T moved(detail::TransferSource(*other.TryGet()));
                 other.Reset();
+                Reset();
+                detail::ConstructStaged(static_cast<void*>(&m_storage.value), moved);
+                m_hasValue = true;
+            } else {
+                Reset();
             }
         }
         return *this;
     }
     ~Optional() { Reset(); }
 
+    // Prvalue factory so even an immovable T is constructed directly in place.
+    template <typename... Args>
+    [[nodiscard]] static Optional Make(Args&&... args) {
+        return Optional(InPlaceTag{}, std::forward<Args>(args)...);
+    }
+
     [[nodiscard]] bool HasValue() const noexcept { return m_hasValue; }
     [[nodiscard]] explicit operator bool() const noexcept { return m_hasValue; }
 
-    [[nodiscard]] T* TryGet() noexcept { return m_hasValue ? reinterpret_cast<T*>(m_storage) : nullptr; }
+    [[nodiscard]] T* TryGet() noexcept { return m_hasValue ? std::launder(&m_storage.value) : nullptr; }
     [[nodiscard]] const T* TryGet() const noexcept {
-        return m_hasValue ? reinterpret_cast<const T*>(m_storage) : nullptr;
+        return m_hasValue ? std::launder(&m_storage.value) : nullptr;
     }
-    [[nodiscard]] T& Value() noexcept { return *reinterpret_cast<T*>(m_storage); }
-    [[nodiscard]] const T& Value() const noexcept { return *reinterpret_cast<const T*>(m_storage); }
+    [[nodiscard]] T& Value() noexcept {
+        assert(m_hasValue && "Optional::Value() called when Optional is empty");
+        return *std::launder(&m_storage.value);
+    }
+    [[nodiscard]] const T& Value() const noexcept {
+        assert(m_hasValue && "Optional::Value() called when Optional is empty");
+        return *std::launder(&m_storage.value);
+    }
     [[nodiscard]] T& operator*() noexcept { return Value(); }
     [[nodiscard]] const T& operator*() const noexcept { return Value(); }
 
     void Reset() noexcept {
         if (m_hasValue) {
-            reinterpret_cast<T*>(m_storage)->~T();
+            std::launder(&m_storage.value)->~T();
             m_hasValue = false;
         }
     }
 
+    // For movable or copyable T, Emplace stages the replacement before Reset() so arguments
+    // may safely reference the old value. For immovable T, replacement must be built in place:
+    // callers MUST ensure all arguments remain valid after Reset() destroys the active value.
     template <typename... Args>
     T& Emplace(Args&&... args) {
-        Reset();
-        T* object = ::new (static_cast<void*>(m_storage)) T(std::forward<Args>(args)...);
+        if (m_hasValue) {
+            if constexpr (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T>) {
+                T staged(std::forward<Args>(args)...);
+                Reset();
+                T* object = detail::ConstructStaged(static_cast<void*>(&m_storage.value), staged);
+                m_hasValue = true;
+                return *object;
+            } else {
+                assert((!detail::PointsInsideStorage(&m_storage, sizeof(m_storage), args) && ...) &&
+                       "Immovable Optional::Emplace argument aliases active storage");
+                Reset();
+            }
+        }
+        T* object = ::new (static_cast<void*>(&m_storage.value)) T(std::forward<Args>(args)...);
         m_hasValue = true;
         return *object;
     }
 
 private:
-    alignas(T) unsigned char m_storage[sizeof(T)]{};
+    template <typename... Args>
+    explicit Optional(InPlaceTag, Args&&... args) : m_hasValue(true) {
+        ::new (static_cast<void*>(&m_storage.value)) T(std::forward<Args>(args)...);
+    }
+
+    union Storage {
+        unsigned char empty;
+        T value;
+
+        constexpr Storage() noexcept : empty(0) {}
+        ~Storage() noexcept {}
+    };
+
+    Storage m_storage{};
     bool m_hasValue = false;
 };
 
@@ -133,19 +229,33 @@ public:
     static constexpr size_t kEmptyIndex = static_cast<size_t>(-1);
 
     Choice() noexcept = default;
-    Choice(const Choice& other) { CopyFrom(other); }
-    Choice(Choice&& other) noexcept { MoveFrom(other); }
-    Choice& operator=(const Choice& other) {
+    Choice(const Choice& other)
+        requires(std::is_copy_constructible_v<Ts> && ...)
+    {
+        CopyFrom(other);
+    }
+    Choice(Choice&& other) noexcept((detail::kNothrowTransfer<Ts> && ...))
+        requires((std::is_move_constructible_v<Ts> || std::is_copy_constructible_v<Ts>) && ...)
+    {
+        MoveFrom(other);
+    }
+    Choice& operator=(const Choice& other)
+        requires(std::is_copy_constructible_v<Ts> && ...)
+    {
         if (this != &other) {
+            Choice staged(other);
             Reset();
-            CopyFrom(other);
+            MoveFrom(staged);
         }
         return *this;
     }
-    Choice& operator=(Choice&& other) noexcept {
+    Choice& operator=(Choice&& other) noexcept((detail::kNothrowTransfer<Ts> && ...))
+        requires((std::is_move_constructible_v<Ts> || std::is_copy_constructible_v<Ts>) && ...)
+    {
         if (this != &other) {
+            Choice staged(std::move(other));
             Reset();
-            MoveFrom(other);
+            MoveFrom(staged);
         }
         return *this;
     }
@@ -153,16 +263,29 @@ public:
 
     template <size_t Index, typename... Args>
     [[nodiscard]] static Choice Make(Args&&... args) {
-        Choice result;
-        result.Emplace<Index>(std::forward<Args>(args)...);
-        return result;
+        return Choice(std::integral_constant<size_t, Index>{}, std::forward<Args>(args)...);
     }
 
+    // For movable or copyable Alternative, Emplace stages the replacement before Reset().
+    // For immovable Alternative, replacement is built in place: callers MUST ensure all
+    // arguments survive Reset() and do not alias storage inside *this.
     template <size_t Index, typename... Args>
     typename detail::ListAt<Index, Types>::Type& Emplace(Args&&... args) {
         static_assert(Index < sizeof...(Ts), "Choice index out of range");
-        Reset();
         using Alternative = typename detail::ListAt<Index, Types>::Type;
+        if (m_index != kEmptyIndex) {
+            if constexpr (std::is_move_constructible_v<Alternative> || std::is_copy_constructible_v<Alternative>) {
+                Alternative staged(std::forward<Args>(args)...);
+                Reset();
+                Alternative* object = detail::ConstructStaged(static_cast<void*>(m_storage), staged);
+                m_index = Index;
+                return *object;
+            } else {
+                assert((!detail::PointsInsideStorage(m_storage, sizeof(m_storage), args) && ...) &&
+                       "Immovable Choice::Emplace argument aliases active storage");
+                Reset();
+            }
+        }
         Alternative* object = ::new (static_cast<void*>(m_storage)) Alternative(std::forward<Args>(args)...);
         m_index = Index;
         return *object;
@@ -195,6 +318,12 @@ public:
     }
 
 private:
+    // Return a prvalue from Make so even an immovable alternative is constructed in place.
+    template <size_t Index, typename... Args>
+    explicit Choice(std::integral_constant<size_t, Index>, Args&&... args) {
+        Emplace<Index>(std::forward<Args>(args)...);
+    }
+
     template <size_t Index = 0>
     static void DestroyAt(size_t activeIndex, void* storage) noexcept {
         if constexpr (Index < sizeof...(Ts)) {
@@ -226,7 +355,7 @@ private:
             if (activeIndex == Index) {
                 using Alternative = typename detail::ListAt<Index, Types>::Type;
                 Alternative* from = std::launder(reinterpret_cast<Alternative*>(source));
-                ::new (destination) Alternative(std::move(*from));
+                detail::ConstructStaged(destination, *from);
             } else {
                 MoveAt<Index + 1>(activeIndex, destination, source);
             }
@@ -248,7 +377,7 @@ private:
         }
     }
 
-    alignas(detail::ChoiceStorage<Ts...>::kAlign) unsigned char m_storage[detail::ChoiceStorage<Ts...>::kSize]{};
+    alignas(detail::ChoiceStorage<Ts...>::kAlign) unsigned char m_storage[detail::ChoiceStorage<Ts...>::kSize];
     size_t m_index = kEmptyIndex;
 };
 

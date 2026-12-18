@@ -14,8 +14,31 @@ namespace {
 inline constexpr size_t kBundleRawAlignment = 8u;
 inline constexpr size_t kBundleChecksumOffset = 56u;
 inline constexpr uint32_t kMinSpirvVersion = 0x00010000u;
-inline constexpr uint32_t kMaxSpirvVersion = 0x00010600u;
+inline constexpr uint32_t kMaxSpirvVersion = 0x00010300u;  // Spirv13 on Vulkan 1.1 (ADR-0028).
 inline constexpr size_t kMaxEntryPointBytes = 127u;
+
+// Root targets select a single backend. The standalone Web export template
+// also builds Shipping without a NOVA_BACKEND_* define. Host tests read all
+// wire formats, including those of platforms unavailable on the test host.
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+constexpr auto kReaderBackend = rhi::BackendType::Auto;
+#elif defined(NOVA_BACKEND_WEBGL2) || defined(NOVA_BACKEND_GLES3)
+constexpr auto kReaderBackend = rhi::BackendType::WebGL2;
+#elif defined(NOVA_BACKEND_VULKAN)
+constexpr auto kReaderBackend = rhi::BackendType::Vulkan;
+#elif defined(NOVA_BACKEND_D3D12)
+constexpr auto kReaderBackend = rhi::BackendType::D3D12;
+#elif defined(NOVA_BACKEND_METAL)
+constexpr auto kReaderBackend = rhi::BackendType::Metal;
+#elif defined(__EMSCRIPTEN__)
+constexpr auto kReaderBackend = rhi::BackendType::WebGL2;
+#else
+constexpr auto kReaderBackend = rhi::BackendType::Null;
+#endif
+
+[[nodiscard]] constexpr bool CanRead(rhi::BackendType backend) noexcept {
+    return kReaderBackend == rhi::BackendType::Auto || kReaderBackend == backend;
+}
 
 [[nodiscard]] Error MakeArtifactError(ErrorCode code, const char* message, uint32_t pos = 0) noexcept {
     return Error{code, StringView("Shader.Artifact"), StringView(message), pos};
@@ -63,15 +86,18 @@ void WriteLe64(uint8_t* p, uint64_t v) noexcept {
 }
 
 [[nodiscard]] bool IsValidPayloadFormat(ShaderPayloadFormat fmt) noexcept {
-    return fmt == ShaderPayloadFormat::Spirv13 || fmt == ShaderPayloadFormat::GlslEs300;
+    return (CanRead(rhi::BackendType::Vulkan) && fmt == ShaderPayloadFormat::Spirv13) ||
+           (CanRead(rhi::BackendType::WebGL2) && fmt == ShaderPayloadFormat::GlslEs300) ||
+           (CanRead(rhi::BackendType::D3D12) && fmt == ShaderPayloadFormat::Dxil);
 }
 
 [[nodiscard]] bool IsValidSurfaceKind(ShaderSurfaceKind kind) noexcept {
     return kind == ShaderSurfaceKind::Direct || kind == ShaderSurfaceKind::OffscreenFbo;
 }
 
-[[nodiscard]] bool IsValidBundleHeaderBackend(rhi::BackendType backend) noexcept {
-    return backend == rhi::BackendType::Auto || IsSupportedShaderBackend(backend);
+[[nodiscard]] bool IsValidBundleHeaderBackend(rhi::BackendType backend, bool allowLegacyAuto) noexcept {
+    return (CanRead(rhi::BackendType::Auto) && allowLegacyAuto && backend == rhi::BackendType::Auto) ||
+           IsSupportedNvshV1Backend(backend);
 }
 
 [[nodiscard]] bool StartsWith(StringView text, StringView prefix) noexcept {
@@ -221,17 +247,74 @@ template <typename T>
     return (value + 3u) & ~static_cast<size_t>(3u);
 }
 
+// DXC may emit odd-length signature parts (including ISG1). Only the NVSH
+// payload offset is aligned. Read each DXBC field as individual bytes.
+// Signature verification belongs to the locked offline dxil.dll validator.
+[[nodiscard]] bool HasDxilProgram(Span<const uint8_t> payload, uint32_t partCount,
+                                  rhi::ShaderStage stage) noexcept {
+    constexpr uint32_t kDxil = 0x4c495844u;
+    const uint8_t* raw = payload.Data();
+    const uint8_t unsignedDigest[16]{};
+    if (memcmp(raw + 4, unsignedDigest, sizeof(unsignedDigest)) == 0) {
+        return false;
+    }
+    uint64_t cursor = 32u + 4ull * partCount;
+    bool found = false;
+    for (uint32_t i = 0; i < partCount; ++i) {
+        const uint32_t offset = ReadLe32(raw + 32u + 4u * i);
+        if (offset != cursor || cursor + 8u > payload.Size()) {
+            return false;
+        }
+        const uint8_t* part = raw + offset;
+        const uint32_t length = ReadLe32(part + 4);
+        cursor += 8ull + length;
+        if (cursor > payload.Size()) {
+            return false;
+        }
+        if (ReadLe32(part) != kDxil) {
+            continue;
+        }
+        if (found || length < 28u) {
+            return false;
+        }
+        const uint8_t* program = part + 8;
+        const uint32_t kind = stage == rhi::ShaderStage::Vertex ? 1u : (stage == rhi::ShaderStage::Fragment ? 0u : 5u);
+        const uint32_t profile = ReadLe32(program);
+        const uint32_t bitcodeOffset = ReadLe32(program + 16);
+        const uint32_t bitcodeSize = ReadLe32(program + 20);
+        const uint64_t bitcodeEnd = 8ull + bitcodeOffset + bitcodeSize;
+        if ((profile >> 16u) != kind || (profile & 0xfff0u) != 0x60u ||
+            ReadLe32(program + 4) * 4ull != length || ReadLe32(program + 8) != kDxil ||
+            (ReadLe32(program + 12) >> 8u) != 1u || bitcodeOffset < 16u || bitcodeSize < 4u ||
+            bitcodeEnd > length || length - bitcodeEnd > 3u ||
+            ReadLe32(program + 8u + bitcodeOffset) != 0xdec04342u) {
+            return false;
+        }
+        found = true;
+    }
+    return found && cursor == payload.Size();
+}
+
 } // namespace
 
 bool IsSupportedShaderBackend(rhi::BackendType backend) noexcept {
-    return backend == rhi::BackendType::Vulkan || backend == rhi::BackendType::WebGL2 ||
-           backend == rhi::BackendType::Metal;
+    return IsSupportedNvshV1Backend(backend) || (CanRead(rhi::BackendType::Metal) && backend == rhi::BackendType::Metal);
+}
+
+bool IsSupportedNvshV1Backend(rhi::BackendType backend) noexcept {
+    return CanRead(backend) && (backend == rhi::BackendType::Vulkan || backend == rhi::BackendType::WebGL2 ||
+                                backend == rhi::BackendType::D3D12);
 }
 
 ShaderPayloadFormat ExpectedPayloadFormatForBackend(rhi::BackendType backend) noexcept {
+    if (!CanRead(backend)) {
+        return ShaderPayloadFormat::Unknown;
+    }
     switch (backend) {
         case rhi::BackendType::Vulkan: return ShaderPayloadFormat::Spirv13;
         case rhi::BackendType::WebGL2: return ShaderPayloadFormat::GlslEs300;
+        case rhi::BackendType::D3D12: return ShaderPayloadFormat::Dxil;
+        case rhi::BackendType::Metal: return ShaderPayloadFormat::MetalLibrary;
         default: return ShaderPayloadFormat::Unknown;
     }
 }
@@ -279,8 +362,16 @@ Result<void> ValidatePayloadForTarget(rhi::BackendType targetBackend,
                                       rhi::ShaderStage stage,
                                       Span<const uint8_t> payload,
                                       StringView entryPoint) noexcept {
-    if (!IsSupportedShaderBackend(targetBackend)) {
-        return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "unsupported shader target backend", 1));
+    if (CanRead(rhi::BackendType::Metal) && targetBackend == rhi::BackendType::Metal) {
+        if (payloadFormat != ShaderPayloadFormat::MetalLibrary || payload.IsEmpty() ||
+            (stage != rhi::ShaderStage::Vertex && stage != rhi::ShaderStage::Fragment) ||
+            entryPoint.IsEmpty() || entryPoint.ContainsEmbeddedNul() || !entryPoint.CheckUtf8().IsValid()) {
+            return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid Metal library stage"));
+        }
+        return Result<void>::Success();
+    }
+    if (!IsSupportedNvshV1Backend(targetBackend)) {
+        return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "unsupported NVSH v1 target backend", 1));
     }
     if (!IsValidPayloadFormat(payloadFormat)) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "unknown shader payload format", 2));
@@ -296,12 +387,12 @@ Result<void> ValidatePayloadForTarget(rhi::BackendType targetBackend,
     }
 
     const ShaderPayloadFormat expectedFormat = ExpectedPayloadFormatForBackend(targetBackend);
-    if (expectedFormat != ShaderPayloadFormat::Unknown && payloadFormat != expectedFormat) {
+    if (expectedFormat == ShaderPayloadFormat::Unknown || payloadFormat != expectedFormat) {
         return Result<void>::Failure(MakeArtifactError(
                 ErrorCode::IncompatibleContent, "shader payload format does not match target backend", 6));
     }
 
-    if (payloadFormat == ShaderPayloadFormat::Spirv13) {
+    if (CanRead(rhi::BackendType::Vulkan) && payloadFormat == ShaderPayloadFormat::Spirv13) {
         if (payload.Size() < 20u || (payload.Size() % 4u) != 0u) {
             return Result<void>::Failure(
                     MakeArtifactError(ErrorCode::IncompatibleContent, "truncated or unaligned SPIR-V payload", 7));
@@ -312,7 +403,7 @@ Result<void> ValidatePayloadForTarget(rhi::BackendType targetBackend,
                     MakeArtifactError(ErrorCode::IncompatibleContent, "invalid SPIR-V magic word", 8));
         }
         const uint32_t spvVersion = ReadLe32(payload.Data() + 4u);
-        if (spvVersion < kMinSpirvVersion || spvVersion > kMaxSpirvVersion) {
+        if (spvVersion < kMinSpirvVersion || spvVersion > kMaxSpirvVersion || (spvVersion & 0xffu) != 0u) {
             return Result<void>::Failure(
                     MakeArtifactError(ErrorCode::VersionMismatch, "unsupported SPIR-V version", 9));
         }
@@ -321,6 +412,35 @@ Result<void> ValidatePayloadForTarget(rhi::BackendType targetBackend,
         if (bound == 0u || schema != 0u) {
             return Result<void>::Failure(
                     MakeArtifactError(ErrorCode::IncompatibleContent, "malformed SPIR-V header fields", 10));
+        }
+        return Result<void>::Success();
+    }
+
+    if (CanRead(rhi::BackendType::D3D12) && payloadFormat == ShaderPayloadFormat::Dxil) {
+        // DXIL lives in a DXBC container (minimum 32 bytes: magic + 16B digest + ver=1 + totalSize + partCount).
+        // Real DXC / Slang signed DXBC containers are not always 4-byte multiples in byte length;
+        // inter-payload alignment inside NVSH v1 is handled by AlignUp4(payloadOffset).
+        if (payload.Size() < 32u) {
+            return Result<void>::Failure(
+                    MakeArtifactError(ErrorCode::IncompatibleContent, "truncated DXIL payload", 16));
+        }
+        const uint32_t magic = ReadLe32(payload.Data());
+        if (magic != kDxbcMagic) {
+            return Result<void>::Failure(
+                    MakeArtifactError(ErrorCode::IncompatibleContent, "invalid DXBC magic word for DXIL payload", 17));
+        }
+        const uint32_t dxbcVersion = ReadLe32(payload.Data() + 20u);
+        const uint32_t declaredSize = ReadLe32(payload.Data() + 24u);
+        const uint32_t partCount = ReadLe32(payload.Data() + 28u);
+        const size_t maxParts = (payload.Size() - 32u) / 4u;
+        if (dxbcVersion != 1u || declaredSize != payload.Size() || partCount == 0u ||
+            static_cast<size_t>(partCount) > maxParts) {
+            return Result<void>::Failure(
+                    MakeArtifactError(ErrorCode::IncompatibleContent, "malformed DXBC container header fields", 18));
+        }
+        if (!HasDxilProgram(payload, partCount, stage)) {
+            return Result<void>::Failure(
+                    MakeArtifactError(ErrorCode::IncompatibleContent, "missing or malformed DXIL stage program", 19));
         }
         return Result<void>::Success();
     }
@@ -358,7 +478,7 @@ Result<void> SerializeShaderBundle(AllocatorContext allocator,
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::InvalidArgument, "invalid allocator", 1));
     }
-    if (!IsValidBundleHeaderBackend(bundleBackend)) {
+    if (!IsValidBundleHeaderBackend(bundleBackend, true)) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "invalid bundle backend", 2));
     }
     if (variants.Size() > kMaxBundleVariants) {
@@ -408,6 +528,9 @@ Result<void> SerializeShaderBundle(AllocatorContext allocator,
     size_t payloadCursor = 0;
     for (size_t i = 0; i < variants.Size(); ++i) {
         const ShaderVariantInput& in = variants[i];
+        if (in.targetBackend == rhi::BackendType::Metal || in.payloadFormat == ShaderPayloadFormat::MetalLibrary) {
+            return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "Metal requires NVSH v2"));
+        }
         WireEntryMeta meta{};
         if (!AppendString(stringTable, in.shaderId, meta.shaderIdOff, meta.shaderIdLen) ||
             !AppendString(stringTable, in.variantKey, meta.variantKeyOff, meta.variantKeyLen) ||
@@ -614,7 +737,11 @@ ShaderArtifactBundle::ShaderArtifactBundle(ShaderArtifactBundle&& other) noexcep
       m_order(std::move(other.m_order)),
       m_uniformBlocks(std::move(other.m_uniformBlocks)),
       m_combinedSamplers(std::move(other.m_combinedSamplers)),
+      m_metalBindings(std::move(other.m_metalBindings)),
+      m_metalKeys(std::move(other.m_metalKeys)),
+      m_metalLibraryCount(other.m_metalLibraryCount),
       m_loaded(other.m_loaded) {
+    other.m_metalLibraryCount = 0;
     other.m_rawBuffer = nullptr;
     other.m_rawSize = 0;
     other.m_bundleBackend = rhi::BackendType::Auto;
@@ -634,6 +761,10 @@ ShaderArtifactBundle& ShaderArtifactBundle::operator=(ShaderArtifactBundle&& oth
         m_order = std::move(other.m_order);
         m_uniformBlocks = std::move(other.m_uniformBlocks);
         m_combinedSamplers = std::move(other.m_combinedSamplers);
+        m_metalBindings = std::move(other.m_metalBindings);
+        m_metalKeys = std::move(other.m_metalKeys);
+        m_metalLibraryCount = other.m_metalLibraryCount;
+        other.m_metalLibraryCount = 0;
         m_loaded = other.m_loaded;
         other.m_rawBuffer = nullptr;
         other.m_rawSize = 0;
@@ -649,6 +780,9 @@ void ShaderArtifactBundle::Reset() noexcept {
     m_entries.Reset();
     m_uniformBlocks.Reset();
     m_combinedSamplers.Reset();
+    m_metalBindings.Reset();
+    m_metalKeys.Reset();
+    m_metalLibraryCount = 0;
     if (m_rawBuffer != nullptr && m_allocator.IsValid()) {
         (void)m_allocator.DeallocateRaw(m_rawBuffer, m_rawSize, kBundleRawAlignment);
     }
@@ -659,13 +793,15 @@ void ShaderArtifactBundle::Reset() noexcept {
     m_loaded = false;
 }
 
+#include "shader/shader_metal_v2.inc"
+
 Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
                                                  Span<const uint8_t> bytes,
                                                  const BundleLoadOptions& options) noexcept {
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::InvalidArgument, "invalid allocator", 1));
     }
-    if (bytes.Size() < kShaderBundleHeaderSize) {
+    if (bytes.Size() < 8u || !bytes.Data()) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "truncated shader bundle header", 2));
     }
     if (bytes.Size() > kMaxBundleBytes) {
@@ -678,15 +814,22 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
         return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid NVSH bundle magic", 4));
     }
     const uint16_t version = ReadLe16(src + 4u);
-    if (version != kShaderBundleVersion) {
+    const bool metal = CanRead(rhi::BackendType::Metal) && options.expectedBackend == rhi::BackendType::Metal;
+    if (version != (metal ? kMetalBundleVersion : kShaderBundleVersion) || ReadLe16(src + 6u) != 0u) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::VersionMismatch, "unsupported NVSH bundle version", 5));
+    }
+    if (bytes.Size() < kShaderBundleHeaderSize) {
+        return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "truncated shader bundle header", 2));
     }
     const uint32_t headerSize = ReadLe32(src + 8u);
     if (headerSize != kShaderBundleHeaderSize) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid NVSH header size", 6));
     }
     const auto bundleBackend = static_cast<rhi::BackendType>(src[12u]);
-    if (!IsValidBundleHeaderBackend(bundleBackend)) {
+    if (options.expectedBackend != rhi::BackendType::Auto && bundleBackend != options.expectedBackend) {
+        return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "unexpected NVSH backend", 7));
+    }
+    if (!metal && !IsValidBundleHeaderBackend(bundleBackend, options.allowLegacyAutoBackend)) {
         return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "invalid bundle backend type", 7));
     }
     const uint32_t totalSize = ReadLe32(src + 16u);
@@ -695,6 +838,9 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
                 MakeArtifactError(ErrorCode::IncompatibleContent, "bundle size does not match header totalSize", 8));
     }
 
+    if (metal) {
+        return LoadMetalV2(allocator, bytes, options);
+    }
     const uint32_t variantCount = ReadLe32(src + 20u);
     const uint32_t entryTableOffset = ReadLe32(src + 24u);
     const uint32_t uniformRemapCount = ReadLe32(src + 28u);
@@ -704,6 +850,10 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
     const uint32_t stringTableOffset = ReadLe32(src + 44u);
     const uint32_t stringTableSize = ReadLe32(src + 48u);
     const uint32_t payloadRegionOffset = ReadLe32(src + 52u);
+    if (CanRead(rhi::BackendType::D3D12) && bundleBackend == rhi::BackendType::D3D12 &&
+        (variantCount == 0u || uniformRemapCount != 0u || samplerRemapCount != 0u)) {
+        return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid DXIL tables"));
+    }
 
     if (variantCount > kMaxBundleVariants || uniformRemapCount > kMaxBundleRemaps ||
         samplerRemapCount > kMaxBundleRemaps) {
@@ -828,8 +978,8 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
         if (!IsValidStage(art.stage)) {
             return Result<void>::Failure(MakeArtifactError(ErrorCode::InvalidArgument, "invalid variant shader stage", pos));
         }
-        if (!IsSupportedShaderBackend(art.targetBackend)) {
-            return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "invalid variant target backend", pos));
+        if (!IsSupportedNvshV1Backend(art.targetBackend)) {
+            return Result<void>::Failure(MakeArtifactError(ErrorCode::UnsupportedPlatform, "invalid variant target backend for NVSH v1", pos));
         }
         if (bundleBackend != rhi::BackendType::Auto && art.targetBackend != bundleBackend) {
             return Result<void>::Failure(
@@ -843,6 +993,11 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
         art.compiled = HasEntryFlag(flags, ShaderEntryFlags::Compiled);
         art.fixupClipspace = HasEntryFlag(flags, ShaderEntryFlags::FixupClipspace);
         art.flipVertY = HasEntryFlag(flags, ShaderEntryFlags::FlipVertY);
+        if (CanRead(rhi::BackendType::D3D12) && art.targetBackend == rhi::BackendType::D3D12 &&
+            (art.payloadFormat != ShaderPayloadFormat::Dxil || art.fixupClipspace || art.flipVertY ||
+             (art.stage == rhi::ShaderStage::Fragment && art.surfaceKind != ShaderSurfaceKind::Direct))) {
+            return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid DXIL stage flags", pos));
+        }
         art.samplerSlotCount = ReadLe16(e + 36u);
         art.uniformBlockCount = ReadLe16(e + 38u);
         art.vertexAttributeCount = ReadLe16(e + 40u);
@@ -857,9 +1012,10 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
             return Result<void>::Failure(
                     MakeArtifactError(ErrorCode::IncompatibleContent, "variant payload out of bounds", pos));
         }
-        if (art.payloadFormat == ShaderPayloadFormat::Spirv13 && (payloadOffset % 4u) != 0u) {
+        if ((art.payloadFormat == ShaderPayloadFormat::Spirv13 || art.payloadFormat == ShaderPayloadFormat::Dxil) &&
+            (payloadOffset % 4u) != 0u) {
             return Result<void>::Failure(
-                    MakeArtifactError(ErrorCode::InvalidAlignment, "SPIR-V payload offset is not 4-byte aligned", pos));
+                    MakeArtifactError(ErrorCode::InvalidAlignment, "binary shader payload offset is not 4-byte aligned", pos));
         }
         art.payload = Span<const uint8_t>(raw + payloadOffset, payloadSize);
 
@@ -867,6 +1023,10 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
         const uint32_t uniformLen = ReadLe32(e + 56u);
         const uint32_t samplerStart = ReadLe32(e + 60u);
         const uint32_t samplerLen = ReadLe32(e + 64u);
+        if (art.targetBackend != rhi::BackendType::WebGL2 && (uniformLen != 0u || samplerLen != 0u)) {
+            return Result<void>::Failure(MakeArtifactError(
+                    ErrorCode::IncompatibleContent, "non-WebGL2 NVSH v1 variant must not carry ESSL remap tables", pos));
+        }
         if (!CheckRange(staged.m_uniformBlocks.Size(), uniformStart, uniformLen) ||
             !CheckRange(staged.m_combinedSamplers.Size(), samplerStart, samplerLen)) {
             return Result<void>::Failure(
@@ -876,6 +1036,55 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
                 uniformLen > 0 ? staged.m_uniformBlocks.Data() + uniformStart : nullptr, uniformLen);
         art.combinedSamplers = Span<const CombinedSamplerRemap>(
                 samplerLen > 0 ? staged.m_combinedSamplers.Data() + samplerStart : nullptr, samplerLen);
+        if (art.targetBackend == rhi::BackendType::WebGL2) {
+            if (uniformLen != static_cast<uint32_t>(art.uniformBlockCount) ||
+                samplerLen != static_cast<uint32_t>(art.samplerSlotCount)) {
+                return Result<void>::Failure(MakeArtifactError(
+                        ErrorCode::IncompatibleContent, "WebGL2 NVSH v1 remap table length disagrees with entry count", pos));
+            }
+            for (size_t ui = 0; ui < art.uniformBlocks.Size(); ++ui) {
+                const UniformBlockRemap& u = art.uniformBlocks[ui];
+                if (u.group >= rhi::kDefaultMaxBindGroups || u.binding >= rhi::kDefaultMaxBindingsPerBindGroup) {
+                    return Result<void>::Failure(MakeArtifactError(
+                            ErrorCode::IncompatibleContent, "NVSH v1 uniform block remap group or binding out of range", pos));
+                }
+                for (size_t uk = 0; uk < ui; ++uk) {
+                    const UniformBlockRemap& prev = art.uniformBlocks[uk];
+                    if ((prev.group == u.group && prev.binding == u.binding) ||
+                        prev.uniformBlockIndex == u.uniformBlockIndex ||
+                        prev.blockName == u.blockName) {
+                        return Result<void>::Failure(MakeArtifactError(
+                                ErrorCode::IncompatibleContent, "duplicate NVSH v1 uniform block remap entry or name", pos));
+                    }
+                }
+            }
+            for (size_t si = 0; si < art.combinedSamplers.Size(); ++si) {
+                const CombinedSamplerRemap& s = art.combinedSamplers[si];
+                if (s.imageGroup >= rhi::kDefaultMaxBindGroups ||
+                    s.imageBinding >= rhi::kDefaultMaxBindingsPerBindGroup ||
+                    s.samplerGroup >= rhi::kDefaultMaxBindGroups ||
+                    s.samplerBinding >= rhi::kDefaultMaxBindingsPerBindGroup) {
+                    return Result<void>::Failure(MakeArtifactError(
+                            ErrorCode::IncompatibleContent, "NVSH v1 combined sampler remap group or binding out of range", pos));
+                }
+                for (size_t sk = 0; sk < si; ++sk) {
+                    const CombinedSamplerRemap& prev = art.combinedSamplers[sk];
+                    if (prev.textureUnit == s.textureUnit ||
+                        (prev.imageGroup == s.imageGroup && prev.imageBinding == s.imageBinding &&
+                         prev.samplerGroup == s.samplerGroup && prev.samplerBinding == s.samplerBinding) ||
+                        prev.uniformName == s.uniformName) {
+                        return Result<void>::Failure(MakeArtifactError(
+                                ErrorCode::IncompatibleContent, "duplicate NVSH v1 combined sampler remap unit, pair, or name", pos));
+                    }
+                }
+                for (size_t ui = 0; ui < art.uniformBlocks.Size(); ++ui) {
+                    if (art.uniformBlocks[ui].blockName == s.uniformName) {
+                        return Result<void>::Failure(MakeArtifactError(
+                                ErrorCode::IncompatibleContent, "NVSH v1 combined sampler name collides with uniform block name", pos));
+                    }
+                }
+            }
+        }
 
         art.variantHash64 = ReadLe64(e + 72u);
         memcpy(art.payloadSha256.bytes, e + 80u, kSha256Size);

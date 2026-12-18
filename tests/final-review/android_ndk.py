@@ -43,14 +43,34 @@ def ndk_metrics(name, run_dir, log, track=Path):
     return data
 
 
+def vulkan_link_ok(pal, linked):
+    # The PAL borrows the driver's instance. Newer entry points must be
+    # dynamically resolved on API 29, even when compiled with a newer NDK.
+    dynamic = ("vkGetSemaphoreCounterValue", "vkWaitSemaphores", "vkCmdBeginRendering",
+               "vkCmdEndRendering", "vkCmdPipelineBarrier2", "vkQueueSubmit2")
+    return ("VulkanDevice::Open(" in pal and "vkCreateInstance" not in pal
+            and "vkGetDeviceProcAddr" in linked and not any(s in linked for s in dynamic)
+            and all(s in linked for s in SUITES["vulkan_android"][-1].split()))
+
+
 def verify(name, out):
     # Reuse only definitions, never invoke the mixed Windows/Android main().
     source = ROOT / "tests" / name
     rules = runpy.run_path(str(source / "verify.py"))
     module, header, library, probe, required, symbols = SUITES[name]
-    ndk = Path(os.environ.get("ANDROID_NDK_ROOT", rules["DEFAULT_NDK"]))
+    ndk_override = next((os.environ.get(k, "").strip() for k in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK")
+                         if os.environ.get(k, "").strip()), "")
+    ndk = Path(ndk_override) if ndk_override else Path(rules["DEFAULT_NDK"])
+    if not ndk.is_dir():
+        raise ValueError(f"{name}: Android NDK not found at {ndk} (set ANDROID_NDK_HOME or ANDROID_NDK_ROOT)")
     tools = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
     env = dict(os.environ, TMP=str(out), TEMP=str(out), TMPDIR=str(out))
+    options = []
+    if name == "vulkan_android":
+        vma = Path(env.get("NOVA_VMA_INCLUDE", ""))
+        if not vma.is_absolute() or not (vma / "vk_mem_alloc.h").is_file():
+            raise ValueError("vulkan_android requires NOVA_VMA_INCLUDE pointing to the locked VMA headers")
+        options.append(f"-DNOVA_VMA_INCLUDE={vma.as_posix()}")
     logs = out / "logs"
     logs.mkdir(parents=True)
     details, artifacts = [], {}
@@ -80,7 +100,7 @@ def verify(name, out):
         build = out / f"android-{abi}"
         run(f"{abi}/configure", "cmake", "-G", "Ninja", "-S", source, "-B", build,
             f"-DCMAKE_TOOLCHAIN_FILE={ndk.as_posix()}/build/cmake/android.toolchain.cmake",
-            f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-29", "-DCMAKE_BUILD_TYPE=Release")
+            f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-29", "-DCMAKE_BUILD_TYPE=Release", *options)
         check(f"{abi}/configure", (build / "build.ninja").is_file())
         run(f"{abi}/build", "cmake", "--build", build, "--target", probe, "--parallel", "4")
         archive = build / module / f"lib{library}.a"
@@ -93,7 +113,12 @@ def verify(name, out):
         needed = set(re.findall(r"Shared library:\s*\[([^\]]+)\]", dyn))
         check(f"{abi}/needed", required <= needed and not any(s.startswith(("libc++", "libstdc++")) for s in needed))
         nm = run(f"{abi}/symbols", tools / "llvm-nm.exe", "-C", archive)
-        check(f"{abi}/symbols", all(s in nm for s in symbols.split()) and not rules["STL_SYMBOL"].search(nm))
+        if name == "vulkan_android":
+            linked = run(f"{abi}/linked", tools / "llvm-nm.exe", "-D", "-C", so)
+            valid = vulkan_link_ok(nm, linked)
+        else:
+            valid = all(s in nm for s in symbols.split())
+        check(f"{abi}/symbols", valid and not rules["STL_SYMBOL"].search(nm))
         artifacts[abi] = sha256(so.read_bytes()).hexdigest()
     data = dict(suite=name, target="android-29", passed=len(details), checks=len(details), failed=0,
                 details=details, artifacts=artifacts)

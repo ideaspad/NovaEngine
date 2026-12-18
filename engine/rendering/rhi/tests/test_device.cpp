@@ -12,6 +12,61 @@ namespace {
     return NullDevice::Create(allocator, desc);
 }
 
+// CPU-only contract fixture. No native API or platform surface is created.
+class ProfileDevice final : public DeviceBase {
+public:
+    ProfileDevice(AllocatorContext allocator, BackendType backend, const DeviceDesc& desc) noexcept
+        : DeviceBase(allocator, DeviceCaps{backend}, desc) {}
+};
+
+void DeviceFactoryProfiles(TestContext& context) {
+    static_assert(static_cast<u8>(BackendType::WebGL2) == 2u && static_cast<u8>(BackendType::Vulkan) == 3u &&
+                  static_cast<u8>(BackendType::D3D12) == 4u && static_cast<u8>(BackendType::Metal) == 5u);
+    using Profile = GraphicsProfile;
+    NOVA_CHECK(context, ResolveGraphicsProfile("web", "WebGL2") == Profile::WebWebGL2);
+    NOVA_CHECK(context, ResolveGraphicsProfile("android", "GLES3") == Profile::AndroidGLES3);
+    NOVA_CHECK(context, ResolveGraphicsProfile("android", "Vulkan") == Profile::AndroidVulkan);
+    NOVA_CHECK(context, ResolveGraphicsProfile("windows", "D3D12") == Profile::WindowsD3D12);
+    NOVA_CHECK(context, ResolveGraphicsProfile("ios", "Metal") == Profile::IosMetal);
+    NOVA_CHECK(context, ResolveGraphicsProfile("windows", "Vulkan") == Profile::Invalid);
+    NOVA_CHECK(context, ResolveGraphicsProfile("android", "") == Profile::Invalid);
+    NOVA_CHECK(context, ResolveGraphicsProfile("web", "GLES3") == Profile::Invalid);
+    NOVA_CHECK(context, ResolveGraphicsProfile("ios", "metal") == Profile::Invalid);
+    NOVA_CHECK(context, ResolveGraphicsProfile("ios", StringView("Metal\0", 6)) == Profile::Invalid);
+    NOVA_CHECK(context, GraphicsBackend(Profile::AndroidGLES3) == GraphicsBackend(Profile::WebWebGL2));
+    NOVA_CHECK(context, GraphicsBackend(static_cast<Profile>(255u)) == BackendType::Auto);
+
+    TestAllocator allocator;
+    u32 calls = 0;
+    BackendType actual = BackendType::WebGL2;
+    auto create = [&allocator, &calls, &actual](const DeviceDesc& desc) noexcept -> Result<Unique<ProfileDevice>> {
+        ++calls;
+        return MakeUnique<ProfileDevice>(allocator.Context(), allocator.Context(), actual, desc);
+    };
+    DeviceDesc desc{};
+    desc.uploadRingBytes = 8192;
+    NOVA_CHECK(context, CreateGraphicsDevice<Profile::WebWebGL2>(Profile::WebWebGL2, desc, create).IsErr());
+    desc.backend = BackendType::WebGL2;
+    NOVA_CHECK(context, CreateGraphicsDevice<Profile::WebWebGL2>(Profile::AndroidGLES3, desc, create).IsErr());
+    NOVA_CHECK(context, CreateGraphicsDevice<Profile::WebWebGL2>(Profile::Invalid, desc, create).IsErr());
+    NOVA_CHECK(context, calls == 0u);
+    RequirementReport report{};
+    {
+        auto result = CreateGraphicsDevice<Profile::AndroidGLES3>(Profile::AndroidGLES3, desc, create, &report);
+        NOVA_CHECK(context, result.IsOk() && calls == 1u && report.satisfied);
+    }
+    actual = BackendType::Vulkan;
+    NOVA_CHECK(context, CreateGraphicsDevice<Profile::AndroidGLES3>(Profile::AndroidGLES3, desc, create, &report)
+                            .Code() == ErrorCode::UnsupportedPlatform);
+    NOVA_CHECK(context, !report.satisfied && report.mismatch.backendMismatch && calls == 2u);
+    desc.backend = BackendType::Vulkan;
+    desc.requiredFeatures = Feature::RayTracing;
+    NOVA_CHECK(context, CreateGraphicsDevice<Profile::AndroidVulkan>(Profile::AndroidVulkan, desc, create, &report)
+                            .Code() == ErrorCode::UnsupportedPlatform);
+    NOVA_CHECK(context, report.mismatch.missingFeatures == Feature::RayTracing && calls == 3u);
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+
 void Dev01PublicSurface(TestContext& context) {
     NOVA_CHECK(context, StringView(BackendTypeName(BackendType::Null)) == StringView("Null"));
     NOVA_CHECK(context, StringView(BackendTypeName(BackendType::Vulkan)) == StringView("Vulkan"));
@@ -513,6 +568,7 @@ void RunDeviceTests(TestContext& context) {
     RunCase(context, "DEV-05 generational handles, stale/cross-device rejection and rebuild",
             Dev05GenerationalHandlesAndRebuild);
     RunCase(context, "DEV-06 release owner binding and wrong-thread handoff", Dev06ReleaseOwner);
+    RunCase(context, "N00-G02 graphics profiles and device factory", DeviceFactoryProfiles);
     RunCase(context, "SURFACE-01 swapchain lifecycle, resize, SurfaceLost and DeviceLost",
             SurfaceLifecycleAndLoss);
 }

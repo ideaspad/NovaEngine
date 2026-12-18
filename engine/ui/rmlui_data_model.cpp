@@ -1,0 +1,879 @@
+#define NOVA_UI_INTERNAL_BRIDGE 1
+#include "rmlui_bridge_private.h"
+
+namespace nova::ui {
+
+namespace detail {
+
+bool ValidFieldText(StringView text) noexcept {
+    return text.Size() <= kMaxModelFieldTextBytes && ValidateUtf8(text.Data(), text.Size()).IsValid() &&
+           (text.IsEmpty() || memchr(text.Data(), 0, text.Size()) == nullptr);
+}
+
+void QueueField(ContextSlot& ctx, ModelFieldSlot& field) noexcept {
+    if (!field.pending) {
+        field.nextPending = ctx.pendingFields;
+        ctx.pendingFields = &field;
+        field.pending = true;
+    }
+}
+
+void FinishFields(ContextSlot& ctx, bool publish) noexcept {
+    while (ctx.pendingFields != nullptr) {
+        ModelFieldSlot& f = *ctx.pendingFields;
+        ctx.pendingFields = f.nextPending;
+        f.pending = false;
+        if (!publish) {
+            continue;
+        }
+        switch (f.kind) {
+        case ModelFieldKind::Int32:
+            if (f.intValue == f.pendingInt) {
+                continue;
+            }
+            f.intValue = f.pendingInt;
+            break;
+        case ModelFieldKind::Bool:
+            if (f.boolValue == f.pendingBool) {
+                continue;
+            }
+            f.boolValue = f.pendingBool;
+            break;
+        case ModelFieldKind::Float32:
+            if (f.floatValue == f.pendingFloat) {
+                continue;
+            }
+            f.floatValue = f.pendingFloat;
+            break;
+        case ModelFieldKind::Text:
+            if (f.textValue.View() == f.pendingText.View()) {
+                continue;
+            }
+            // O(1) swap avoids allocation inside the commit/flush path and reuses both String capacities.
+            std::swap(f.textValue, f.pendingText);
+            break;
+        }
+        f.owner->handle.DirtyVariable(Rml::String(f.name.CStr(), f.name.length));
+        ++ctx.stats.dirtyNotifications;
+        ctx.dirty = true;
+    }
+}
+
+void Unsubscribe(ContextSlot& ctx) noexcept {
+    if (ctx.subscription.IsValid()) {
+        FinishFields(ctx, false);
+        ctx.subscription = {};
+        ctx.sources.Fill(nullptr);
+        ctx.actionQueueCount = 0;
+        ctx.stepDedupCount = 0;
+    }
+}
+
+} // namespace detail
+
+namespace {
+
+using namespace detail;
+
+struct BindingDefault {
+    int32_t integer = 0;
+    float real = 0.0f;
+    bool boolean = false;
+    StringView text{};
+};
+
+[[nodiscard]] bool ReadDefault(const UiBinding& binding, const UiProperty& prop, BindingDefault& out) noexcept {
+    const auto repr = prop.defaultRepr;
+    if (!(prop.flags & (1u << 3)) || prop.typeName != binding.typeName ||
+        prop.exactTypeGuid != binding.exactTypeGuid || !ValidFieldText(repr)) {
+        return false;
+    }
+    UiFixedText<128> buffer{};
+    char* end = nullptr;
+    switch (binding.target) {
+    case UiFieldType::Int32: {
+        if (repr.Size() >= 128u) {
+            return false;
+        }
+        buffer.Assign(repr);
+        if (prop.typeName != "Int32" && !(prop.typeName == "Int64" && prop.exactTypeGuid)) {
+            return false;
+        }
+        const auto n = strtoll(buffer.CStr(), &end, 10);
+        if (repr.IsEmpty() || *end || n < INT32_MIN || n > INT32_MAX) {
+            return false;
+        }
+        out.integer = static_cast<int32_t>(n);
+        return true;
+    }
+    case UiFieldType::Float32:
+        if (repr.Size() >= 128u) {
+            return false;
+        }
+        buffer.Assign(repr);
+        if (prop.typeName != "Float32" && !(prop.typeName == "Float64" && prop.exactTypeGuid)) {
+            return false;
+        }
+        out.real = strtof(buffer.CStr(), &end);
+        return !repr.IsEmpty() && !*end && std::isfinite(out.real);
+    case UiFieldType::Bool:
+        out.boolean = repr == "true";
+        return prop.typeName == "Bool" && (out.boolean || repr == "false");
+    case UiFieldType::Text:
+        out.text = repr;
+        return prop.typeName == "String";
+    }
+    return false;
+}
+
+[[nodiscard]] bool ValidBindingName(StringView name) noexcept {
+    return !name.IsEmpty() && name.Size() < 64u && ValidFieldText(name);
+}
+
+[[nodiscard]] size_t SourceBucket(uint64_t id) noexcept { return (id ^ (id >> 32u)) & 255u; }
+
+template <class Write>
+Result<void> QueueBound(UiSystemImpl* impl, UiDocumentHandle doc, uint64_t id, ModelFieldKind kind,
+                        Write write) noexcept {
+    ContextSlot* ctx = impl ? impl->ResolveContext({doc.contextSlot, doc.contextGeneration}) : nullptr;
+    if (!ctx || ctx->localeBlocked || !doc.IsValid() || doc != ctx->subscription ||
+        !impl->ResolveDocumentHandle(*ctx, doc)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::StaleLease, "expired UI subscription"));
+    }
+    bool found = false;
+    for (auto* f = ctx->sources[SourceBucket(id)]; f; f = f->nextSource) {
+        if (f->sourceId != id) {
+            continue;
+        }
+        if (f->kind != kind) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "source type mismatch"));
+        }
+        if (!write(*f)) {
+            return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "UI text staging allocation failed"));
+        }
+        QueueField(*ctx, *f);
+        found = true;
+    }
+    if (!found) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::NotFound, "unbound stable field"));
+    }
+    return Result<void>::Success();
+}
+
+[[nodiscard]] NOVA_UI_NOINLINE Result<ModelFieldSlot*> PrepareModelFieldSlot(UiSystemImpl* impl,
+                                                                             UiContextHandle context,
+                                                                             StringView modelName, StringView fieldName,
+                                                                             ModelFieldKind kind,
+                                                                             DataModelSlot** outModel) noexcept {
+    if (impl == nullptr) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
+    }
+    DataModelSlot* model = impl->FindDataModel(*ctx, modelName);
+    if (model == nullptr) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::NotFound, "data model not found", 3));
+    }
+    if (fieldName.IsEmpty() || fieldName.Size() >= 64u || impl->FindModelField(*model, fieldName) != nullptr) {
+        return Result<ModelFieldSlot*>::Failure(
+            MakeUiError(ErrorCode::AlreadyExists, "field empty or already registered", 4));
+    }
+    if (model->fieldCount >= kMaxFieldsPerModel || !model->fields.TryEmplaceBack()) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "max fields reached", 5));
+    }
+    const uint32_t fIdx = model->fieldCount++;
+    ModelFieldSlot& f = model->fields.Data()[fIdx];
+    f.owner = model;
+    f.used = true;
+    f.name.Assign(fieldName);
+    f.kind = kind;
+    *outModel = model;
+    return Result<ModelFieldSlot*>::Success(&f);
+}
+
+NOVA_UI_NOINLINE void RollbackModelFieldSlot(DataModelSlot& model) noexcept {
+    model.fields.PopBack();
+    --model.fieldCount;
+}
+
+NOVA_UI_NOINLINE void CommitModelFieldSlot(DataModelSlot& model, ModelFieldSlot& f, StringView fieldName) noexcept {
+    auto& head = model.byName[HashStringView32(fieldName) & 255u];
+    f.nextName = head;
+    head = &f;
+}
+
+[[nodiscard]] NOVA_UI_NOINLINE Result<ModelFieldSlot*> ResolveMutableFieldSlot(UiSystemImpl* impl,
+                                                                               UiContextHandle context,
+                                                                               StringView modelName,
+                                                                               StringView fieldName,
+                                                                               ModelFieldKind expectedKind,
+                                                                               ContextSlot** outCtx) noexcept {
+    if (impl == nullptr) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        ++impl->globalLateEventsIgnored;
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
+    }
+    DataModelSlot* model = impl->FindDataModel(*ctx, modelName);
+    if (model == nullptr) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::NotFound, "data model not found", 3));
+    }
+    ModelFieldSlot* field = impl->FindModelField(*model, fieldName);
+    if (field == nullptr) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::NotFound, "unregistered field rejected", 4));
+    }
+    if (field->kind != expectedKind) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::InvalidArgument, "field type mismatch", 5));
+    }
+    if (field->sourceId != 0) {
+        return Result<ModelFieldSlot*>::Failure(MakeUiError(ErrorCode::InvalidState, "use document subscription"));
+    }
+    *outCtx = ctx;
+    return Result<ModelFieldSlot*>::Success(field);
+}
+
+void ReleaseBoundModels(ContextSlot& ctx) noexcept {
+    ctx.sources.Fill(nullptr);
+    for (size_t i = 0; i < kMaxDataModelsPerContext; ++i) {
+        auto& model = ctx.dataModels[i];
+        if (!model.used) {
+            continue;
+        }
+        ctx.rmlContext->RemoveDataModel(Rml::String(model.name.CStr(), model.name.length));
+        model.used = false;
+        model.fields.Reset();
+    }
+}
+
+} // namespace
+
+detail::DataModelSlot* UiSystemImpl::FindDataModel(detail::ContextSlot& ctx, StringView modelName) noexcept {
+    for (uint32_t i = 0; i < detail::kMaxDataModelsPerContext; ++i) {
+        if (ctx.dataModels[i].used && ctx.dataModels[i].name.Equals(modelName)) {
+            return &ctx.dataModels[i];
+        }
+    }
+    return nullptr;
+}
+
+detail::ModelFieldSlot* UiSystemImpl::FindModelField(detail::DataModelSlot& model, StringView fieldName) noexcept {
+    for (auto* field = model.byName[detail::HashStringView32(fieldName) & 255u]; field; field = field->nextName) {
+        if (field->name.Equals(fieldName)) {
+            return field;
+        }
+    }
+    return nullptr;
+}
+
+void UiSystemImpl::PushActionEvent(detail::ContextSlot& ctx, uint32_t actionId, StringView actionName,
+                                   Rml::Event& event, const Rml::VariantList& args) noexcept {
+    UiFixedText<64> srcId{};
+    UiFixedText<64> winId{};
+    Rml::Element* srcEl = event.GetCurrentElement();
+    if (srcEl == nullptr) {
+        srcEl = event.GetTargetElement();
+    }
+    if (srcEl != nullptr) {
+        const Rml::String& id = srcEl->GetId();
+        srcId.Assign(StringView(id.c_str(), id.size()));
+        if (Rml::ElementDocument* ownerDoc = srcEl->GetOwnerDocument(); ownerDoc != nullptr) {
+            const Rml::String docWinId = ownerDoc->GetAttribute<Rml::String>("data-window-id", "");
+            if (!docWinId.empty()) {
+                winId.Assign(StringView(docWinId.c_str(), docWinId.size()));
+            } else {
+                const Rml::String& docId = ownerDoc->GetId();
+                winId.Assign(StringView(docId.c_str(), docId.size()));
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < ctx.stepDedupCount; ++i) {
+        if (ctx.stepDedup[i].targetTick == ctx.targetTick && ctx.stepDedup[i].actionId == actionId &&
+            ctx.stepDedup[i].sourceElementId.Equals(srcId.View())) {
+            ++ctx.stats.duplicateActionEventsDropped;
+            return;
+        }
+    }
+    if (ctx.stepDedupCount < detail::kMaxStepDedup) {
+        ctx.stepDedup[ctx.stepDedupCount].targetTick = ctx.targetTick;
+        ctx.stepDedup[ctx.stepDedupCount].actionId = actionId;
+        ctx.stepDedup[ctx.stepDedupCount].sourceElementId = srcId;
+        ++ctx.stepDedupCount;
+    }
+
+    if (ctx.actionQueueCount >= detail::kMaxActionQueue) {
+        return;
+    }
+    UiActionEvent ev{};
+    ev.worldKey = ctx.worldKey;
+    ev.targetTick = ctx.targetTick;
+    ev.sourceSequence = ctx.nextSourceSequence++;
+    ev.actionId = actionId;
+    ev.entityRef = ctx.entityRef;
+    ev.targetStage = UiDispatchStage::First;
+    ev.windowId = winId;
+    ev.actionName.Assign(actionName);
+    ev.sourceElementId = srcId;
+
+    if (!args.empty()) {
+        const Rml::Variant& v = args[0];
+        switch (v.GetType()) {
+            case Rml::Variant::BOOL:
+                ev.arg.type = UiActionArgType::Bool;
+                ev.arg.boolValue = v.Get<bool>();
+                break;
+            case Rml::Variant::BYTE:
+            case Rml::Variant::CHAR:
+            case Rml::Variant::INT:
+            case Rml::Variant::INT64:
+            case Rml::Variant::UINT:
+            case Rml::Variant::UINT64:
+                ev.arg.type = UiActionArgType::Int64;
+                ev.arg.intValue = v.Get<int64_t>();
+                break;
+            case Rml::Variant::FLOAT:
+            case Rml::Variant::DOUBLE: {
+                const double dv = v.Get<double>();
+                if (!std::isfinite(dv)) {
+                    ev.arg.type = UiActionArgType::Float64;
+                    ev.arg.floatValue = 0.0;
+                    break;
+                }
+                const double rounded = floor(dv);
+                if (dv == rounded && dv >= -9007199254740992.0 && dv <= 9007199254740992.0) {
+                    ev.arg.type = UiActionArgType::Int64;
+                    ev.arg.intValue = static_cast<int64_t>(dv);
+                    ev.arg.floatValue = dv;
+                } else {
+                    ev.arg.type = UiActionArgType::Float64;
+                    ev.arg.floatValue = dv;
+                }
+                break;
+            }
+            case Rml::Variant::STRING: {
+                ev.arg.type = UiActionArgType::Text;
+                const Rml::String s = v.Get<Rml::String>();
+                ev.arg.textValue.Assign(StringView(s.c_str(), s.size()));
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    ctx.actionQueue[ctx.actionQueueCount++] = ev;
+}
+
+Result<UiDocumentHandle> UiSystem::LoadBoundDocument(
+    UiContextHandle context, StringView rml, StringView source, StringView expectedSha, StringView actualSha,
+    Span<const UiProperty> properties, Span<const UiBinding> bindings, Span<const UiActionBinding> actions,
+    UiBindingError& error) noexcept {
+    using Load = Result<UiDocumentHandle>;
+    error = {};
+    error.document.Assign(source);
+    auto reject = [](ErrorCode code, const char* message) { return Load::Failure(MakeUiError(code, message)); };
+    if (expectedSha.Size() != 64 || expectedSha != actualSha) {
+        return reject(ErrorCode::VersionMismatch, "UI schema digest mismatch");
+    }
+    for (size_t i = 0; i < expectedSha.Size(); ++i) {
+        const char c = expectedSha[i];
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) {
+            return reject(ErrorCode::VersionMismatch, "invalid schema digest");
+        }
+    }
+    auto* ctx = m_impl ? m_impl->ResolveContext(context) : nullptr;
+    if (!ctx) {
+        return reject(ErrorCode::InvalidHandle, "invalid binding context");
+    }
+    Array<BindingDefault> defaults(m_impl->allocator);
+    if (bindings.Size() > kMaxFieldsPerModel * kMaxDataModelsPerContext ||
+        actions.Size() > kMaxActionsPerModel * kMaxDataModelsPerContext || !defaults.Reserve(bindings.Size())) {
+        return reject(ErrorCode::OutOfCapacity, "binding table too large");
+    }
+    for (size_t i = 0; i < bindings.Size(); ++i) {
+        const auto& b = bindings[i];
+        error.id = b.id;
+        error.field.Assign(b.variable);
+        if (!b.id || !ValidBindingName(b.model) || !ValidBindingName(b.variable)) {
+            return reject(ErrorCode::InvalidArgument, "invalid model variable");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (bindings[j].model == b.model && bindings[j].variable == b.variable) {
+                return reject(ErrorCode::DuplicateKey, "multiple writers for UI variable");
+            }
+        }
+        const UiProperty* found = nullptr;
+        for (size_t p = 0; p < properties.Size(); ++p) {
+            if (properties[p].id != b.id) {
+                continue;
+            }
+            if (found) {
+                return reject(ErrorCode::DuplicateKey, "ambiguous source field");
+            }
+            found = &properties[p];
+        }
+        if (!found) {
+            return reject(ErrorCode::NotFound, "missing source field");
+        }
+        BindingDefault value;
+        if (!ReadDefault(b, *found, value) || !defaults.TryPushBack(value)) {
+            return reject(ErrorCode::IncompatibleContent, "unobservable field or incompatible type/default");
+        }
+    }
+    for (size_t i = 0; i < actions.Size(); ++i) {
+        const auto& a = actions[i];
+        error.id = a.actionId;
+        error.field.Assign(a.callback);
+        if (!a.actionId || !ValidBindingName(a.model) || !ValidBindingName(a.callback)) {
+            return reject(ErrorCode::InvalidArgument, "invalid UI action");
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (actions[j].actionId == a.actionId ||
+                (actions[j].model == a.model && actions[j].callback == a.callback)) {
+                return reject(ErrorCode::DuplicateKey, "duplicate UI action");
+            }
+        }
+        for (size_t j = 0; j < bindings.Size(); ++j) {
+            if (bindings[j].model == a.model && bindings[j].variable == a.callback) {
+                return reject(ErrorCode::DuplicateKey, "action conflicts with UI variable");
+            }
+        }
+    }
+    if (ctx->rmlContext->GetNumDocuments()) {
+        return reject(ErrorCode::InvalidState, "use isolated candidate context");
+    }
+    for (size_t i = 0; i < kMaxDataModelsPerContext; ++i) {
+        if (ctx->dataModels[i].used && !ctx->dataModels[i].declared) {
+            return reject(ErrorCode::InvalidState, "candidate context has explicit models");
+        }
+    }
+    if (ctx->dataModels[0].used) {
+        FinishFields(*ctx, false);
+        ctx->rmlContext->Update();
+        ReleaseBoundModels(*ctx);
+    }
+
+    for (size_t i = 0; i < bindings.Size() + actions.Size(); ++i) {
+        const auto* b = i < bindings.Size() ? &bindings[i] : nullptr;
+        const auto* a = b ? nullptr : &actions[i - bindings.Size()];
+        const auto name = b ? b->model : a->model;
+        error.field.Assign(b ? b->variable : a->callback);
+        error.id = b ? b->id : a->actionId;
+        auto result = m_impl->FindDataModel(*ctx, name) ? Result<void>::Success() : CreateDataModel(context, name);
+        if (result.IsOk() && b) {
+            const auto& v = defaults.Data()[i];
+            switch (b->target) {
+            case UiFieldType::Int32: result = RegisterFieldInt32(context, name, b->variable, v.integer); break;
+            case UiFieldType::Bool: result = RegisterFieldBool(context, name, b->variable, v.boolean); break;
+            case UiFieldType::Text: result = RegisterFieldText(context, name, b->variable, v.text); break;
+            case UiFieldType::Float32: result = RegisterFieldFloat32(context, name, b->variable, v.real); break;
+            }
+            if (result.IsOk()) {
+                auto& model = *m_impl->FindDataModel(*ctx, name);
+                model.declared = true;
+                auto& f = model.fields.Data()[model.fieldCount - 1];
+                auto& head = ctx->sources[SourceBucket(b->id)];
+                f.sourceId = b->id;
+                f.nextSource = head;
+                head = &f;
+            }
+        } else if (result.IsOk()) {
+            m_impl->FindDataModel(*ctx, name)->declared = true;
+            result = BindActionCallback(context, name, a->callback, a->actionId);
+        }
+        if (result.IsErr()) {
+            ReleaseBoundModels(*ctx);
+            return Load::Failure(result.GetError());
+        }
+    }
+    const auto warnings = m_impl->systemInterface.WarningCount();
+    auto loaded = LoadDocumentFromMemory(context, rml, source);
+    if (!loaded || m_impl->systemInterface.WarningCount() != warnings) {
+        if (loaded) {
+            (void)CloseDocument(context, loaded.Value());
+        }
+        ctx->rmlContext->Update();
+        ReleaseBoundModels(*ctx);
+        return loaded ? reject(ErrorCode::CompileFailed, "RML binding warning") : loaded;
+    }
+    ctx->subscription = loaded.Value();
+    error = {};
+    return loaded;
+}
+
+void UiSystem::DiscardPendingFields(UiContextHandle context) noexcept {
+    if (auto* ctx = m_impl ? m_impl->ResolveContext(context) : nullptr) {
+        FinishFields(*ctx, false);
+    }
+}
+
+Result<void> UiSystem::SetBoundText(UiDocumentHandle doc, uint64_t id, StringView value) noexcept {
+    if (!ValidFieldText(value)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid UI text"));
+    }
+    return QueueBound(m_impl, doc, id, ModelFieldKind::Text,
+                      [value](ModelFieldSlot& f) noexcept -> bool { return f.pendingText.TryAssign(value); });
+}
+
+Result<void> UiSystem::SetBoundInt32(UiDocumentHandle doc, uint64_t id, int32_t value) noexcept {
+    return QueueBound(m_impl, doc, id, ModelFieldKind::Int32, [value](ModelFieldSlot& f) noexcept -> bool {
+        f.pendingInt = value;
+        return true;
+    });
+}
+
+Result<void> UiSystem::SetBoundFloat32(UiDocumentHandle doc, uint64_t id, float value) noexcept {
+    if (!std::isfinite(value)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "non-finite UI float rejected"));
+    }
+    return QueueBound(m_impl, doc, id, ModelFieldKind::Float32, [value](ModelFieldSlot& f) noexcept -> bool {
+        f.pendingFloat = value;
+        return true;
+    });
+}
+
+Result<void> UiSystem::SetBoundBool(UiDocumentHandle doc, uint64_t id, bool value) noexcept {
+    return QueueBound(m_impl, doc, id, ModelFieldKind::Bool, [value](ModelFieldSlot& f) noexcept -> bool {
+        f.pendingBool = value;
+        return true;
+    });
+}
+
+Result<void> UiSystem::CreateDataModel(UiContextHandle context, StringView modelName) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
+    }
+    if (modelName.IsEmpty() || modelName.Size() >= 64u) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "empty data model name", 3));
+    }
+    if (m_impl->FindDataModel(*ctx, modelName) != nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::AlreadyExists, "data model already exists", 4));
+    }
+    uint32_t freeIdx = kMaxDataModelsPerContext;
+    for (uint32_t i = 0; i < kMaxDataModelsPerContext; ++i) {
+        if (!ctx->dataModels[i].used) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx >= kMaxDataModelsPerContext) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "max data models reached", 5));
+    }
+
+    DataModelSlot& slot = ctx->dataModels[freeIdx];
+    slot.fields = Array<ModelFieldSlot>(m_impl->allocator);
+    if (!slot.fields.Reserve(kMaxFieldsPerModel)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "model storage unavailable"));
+    }
+    Rml::DataModelConstructor ctor = ctx->rmlContext->CreateDataModel(Rml::String(modelName.Data(), modelName.Size()));
+    if (!ctor) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml CreateDataModel failed", 6));
+    }
+
+    slot.used = true;
+    slot.name.Assign(modelName);
+    slot.constructor = ctor;
+    slot.byName.Fill(nullptr);
+    slot.declared = false;
+    slot.handle = ctor.GetModelHandle();
+    slot.fieldCount = 0u;
+    slot.actionCount = 0u;
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::RegisterFieldInt32(UiContextHandle context, StringView modelName, StringView fieldName,
+                                          int32_t initialValue) noexcept {
+    DataModelSlot* model = nullptr;
+    Result<ModelFieldSlot*> prep =
+        PrepareModelFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Int32, &model);
+    if (prep.IsErr()) {
+        return prep.GetError();
+    }
+    ModelFieldSlot* fieldPtr = prep.Value();
+    fieldPtr->intValue = initialValue;
+
+    const bool bound = model->constructor.BindFunc(
+        ToRmlStringSafe(fieldName),
+        [fieldPtr](Rml::Variant& out) { out = fieldPtr->intValue; },
+        [fieldPtr](const Rml::Variant& in) {
+            if (fieldPtr->sourceId == 0) {
+                fieldPtr->intValue = in.Get<int32_t>();
+            }
+        });
+    if (!bound) {
+        RollbackModelFieldSlot(*model);
+        return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml BindFunc Int32 failed", 6));
+    }
+    CommitModelFieldSlot(*model, *fieldPtr, fieldName);
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::RegisterFieldFloat32(UiContextHandle context, StringView modelName, StringView fieldName,
+                                            float initialValue) noexcept {
+    DataModelSlot* model = nullptr;
+    Result<ModelFieldSlot*> prep =
+        PrepareModelFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Float32, &model);
+    if (prep.IsErr()) {
+        return prep.GetError();
+    }
+    ModelFieldSlot* fieldPtr = prep.Value();
+    fieldPtr->floatValue = initialValue;
+
+    const bool bound = model->constructor.BindFunc(
+        ToRmlStringSafe(fieldName),
+        [fieldPtr](Rml::Variant& out) { out = fieldPtr->floatValue; },
+        [fieldPtr](const Rml::Variant& in) {
+            if (fieldPtr->sourceId == 0) {
+                fieldPtr->floatValue = in.Get<float>();
+            }
+        });
+    if (!bound) {
+        RollbackModelFieldSlot(*model);
+        return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml BindFunc Float32 failed", 6));
+    }
+    CommitModelFieldSlot(*model, *fieldPtr, fieldName);
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::RegisterFieldBool(UiContextHandle context, StringView modelName, StringView fieldName,
+                                         bool initialValue) noexcept {
+    DataModelSlot* model = nullptr;
+    Result<ModelFieldSlot*> prep =
+        PrepareModelFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Bool, &model);
+    if (prep.IsErr()) {
+        return prep.GetError();
+    }
+    ModelFieldSlot* fieldPtr = prep.Value();
+    fieldPtr->boolValue = initialValue;
+
+    const bool bound = model->constructor.BindFunc(
+        ToRmlStringSafe(fieldName),
+        [fieldPtr](Rml::Variant& out) { out = fieldPtr->boolValue; },
+        [fieldPtr](const Rml::Variant& in) {
+            if (fieldPtr->sourceId == 0) {
+                fieldPtr->boolValue = in.Get<bool>();
+            }
+        });
+    if (!bound) {
+        RollbackModelFieldSlot(*model);
+        return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml BindFunc Bool failed", 6));
+    }
+    CommitModelFieldSlot(*model, *fieldPtr, fieldName);
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::RegisterFieldText(UiContextHandle context, StringView modelName, StringView fieldName,
+                                         StringView initialValue) noexcept {
+    DataModelSlot* model = nullptr;
+    Result<ModelFieldSlot*> prep =
+        PrepareModelFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Text, &model);
+    if (prep.IsErr()) {
+        return prep.GetError();
+    }
+    if (!ValidFieldText(initialValue)) {
+        RollbackModelFieldSlot(*model);
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid model text or capacity"));
+    }
+    ModelFieldSlot* fieldPtr = prep.Value();
+    fieldPtr->textValue = String(m_impl->allocator);
+    fieldPtr->pendingText = String(m_impl->allocator);
+    if (!fieldPtr->textValue.TryAssign(initialValue)) {
+        RollbackModelFieldSlot(*model);
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "model text allocation failed", 6));
+    }
+
+    const bool bound = model->constructor.BindFunc(
+        ToRmlStringSafe(fieldName),
+        [fieldPtr](Rml::Variant& out) { out = ToRmlStringSafe(fieldPtr->textValue.View()); },
+        [fieldPtr](const Rml::Variant& in) {
+            const Rml::String s = in.Get<Rml::String>();
+            const StringView text(s.c_str(), s.size());
+            if (fieldPtr->sourceId == 0 && ValidFieldText(text)) {
+                (void)fieldPtr->textValue.TryAssign(text);
+            }
+        });
+    if (!bound) {
+        RollbackModelFieldSlot(*model);
+        return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml BindFunc Text failed", 7));
+    }
+    CommitModelFieldSlot(*model, *fieldPtr, fieldName);
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::BindActionCallback(UiContextHandle context, StringView modelName, StringView callbackName,
+                                          uint32_t actionId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
+    }
+    DataModelSlot* model = m_impl->FindDataModel(*ctx, modelName);
+    if (model == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::NotFound, "data model not found", 3));
+    }
+    if (callbackName.IsEmpty() || callbackName.Size() >= 64u || model->actionCount >= kMaxActionsPerModel) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid callback name or limit", 4));
+    }
+    UiFixedText<64> nameCopy{};
+    nameCopy.Assign(callbackName);
+    UiSystemImpl* impl = m_impl;
+    const bool bound = model->constructor.BindEventCallback(
+        Rml::String(callbackName.Data(), callbackName.Size()),
+        [impl, context, actionId, nameCopy, declared = model->declared](Rml::DataModelHandle /*handle*/,
+                                                                        Rml::Event& event,
+                                                                        const Rml::VariantList& args) {
+            ContextSlot* liveCtx = impl->ResolveContext(context);
+            if (liveCtx == nullptr || liveCtx->localeBlocked || liveCtx->activeDocument == nullptr ||
+                (declared && (!liveCtx->subscription.IsValid() || event.GetTargetElement() == nullptr ||
+                              event.GetTargetElement()->GetOwnerDocument() != liveCtx->primaryDocument))) {
+                ++impl->globalLateEventsIgnored;
+                return;
+            }
+            impl->PushActionEvent(*liveCtx, actionId, nameCopy.View(), event, args);
+        });
+    if (!bound) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml BindEventCallback failed", 5));
+    }
+    ++model->actionCount;
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::SetFieldInt32(UiContextHandle context, StringView modelName, StringView fieldName,
+                                     int32_t value) noexcept {
+    ContextSlot* ctx = nullptr;
+    Result<ModelFieldSlot*> res =
+        ResolveMutableFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Int32, &ctx);
+    if (res.IsErr()) {
+        return res.GetError();
+    }
+    res.Value()->pendingInt = value;
+    QueueField(*ctx, *res.Value());
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::SetFieldFloat32(UiContextHandle context, StringView modelName, StringView fieldName,
+                                       float value) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    if (!std::isfinite(value)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "non-finite UI float rejected", 6));
+    }
+    ContextSlot* ctx = nullptr;
+    Result<ModelFieldSlot*> res =
+        ResolveMutableFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Float32, &ctx);
+    if (res.IsErr()) {
+        return res.GetError();
+    }
+    res.Value()->pendingFloat = value;
+    QueueField(*ctx, *res.Value());
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::SetFieldBool(UiContextHandle context, StringView modelName, StringView fieldName,
+                                    bool value) noexcept {
+    ContextSlot* ctx = nullptr;
+    Result<ModelFieldSlot*> res =
+        ResolveMutableFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Bool, &ctx);
+    if (res.IsErr()) {
+        return res.GetError();
+    }
+    res.Value()->pendingBool = value;
+    QueueField(*ctx, *res.Value());
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::SetFieldText(UiContextHandle context, StringView modelName, StringView fieldName,
+                                    StringView value) noexcept {
+    ContextSlot* ctx = nullptr;
+    Result<ModelFieldSlot*> res =
+        ResolveMutableFieldSlot(m_impl, context, modelName, fieldName, ModelFieldKind::Text, &ctx);
+    if (res.IsErr()) {
+        return res.GetError();
+    }
+    if (!ValidFieldText(value)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid model text or capacity"));
+    }
+    if (!res.Value()->pendingText.TryAssign(value)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "model text staging OOM", 6));
+    }
+    QueueField(*ctx, *res.Value());
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::SetDispatchContext(UiContextHandle context, uint64_t worldKey, uint64_t targetTick,
+                                          uint64_t entityRef) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
+    }
+    if (ctx->worldKey != worldKey || ctx->entityRef != entityRef) {
+        Unsubscribe(*ctx);
+        ctx->actionQueueCount = 0;
+        ctx->stepDedupCount = 0;
+    }
+    ctx->worldKey = worldKey;
+    ctx->targetTick = targetTick;
+    ctx->entityRef = entityRef;
+    return Result<void>::Success();
+}
+
+Result<void> UiSystem::BeginStep(UiContextHandle context, uint64_t targetTick) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid context handle", 2));
+    }
+    ctx->targetTick = targetTick;
+    ctx->stepDedupCount = 0u;
+    return Result<void>::Success();
+}
+
+Span<const UiActionEvent> UiSystem::PendingActionEvents(UiContextHandle context) const noexcept {
+    if (!IsInitialized()) {
+        return Span<const UiActionEvent>{};
+    }
+    const ContextSlot* ctx = m_impl->ResolveContextConst(context);
+    if (ctx == nullptr) {
+        return Span<const UiActionEvent>{};
+    }
+    return Span<const UiActionEvent>(ctx->actionQueue.Data(), ctx->actionQueueCount);
+}
+
+size_t UiSystem::DrainActionEvents(UiContextHandle context, Span<UiActionEvent> outEvents) noexcept {
+    if (!IsInitialized()) {
+        return 0u;
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    if (ctx == nullptr || ctx->actionQueueCount == 0u) {
+        return 0u;
+    }
+    const size_t count =
+        outEvents.Size() < ctx->actionQueueCount ? outEvents.Size() : static_cast<size_t>(ctx->actionQueueCount);
+    for (size_t i = 0; i < count; ++i) {
+        outEvents[i] = ctx->actionQueue[i];
+    }
+    const uint32_t remaining = ctx->actionQueueCount - static_cast<uint32_t>(count);
+    for (uint32_t i = 0; i < remaining; ++i) {
+        ctx->actionQueue[i] = ctx->actionQueue[i + count];
+    }
+    ctx->actionQueueCount = remaining;
+    return count;
+}
+
+} // namespace nova::ui

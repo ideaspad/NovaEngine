@@ -129,30 +129,43 @@ int32_t nova_abi_compat_verify_c99_layout(NovaAbiLayoutReport* out_report) {
     }
     memset(out_report, 0, sizeof(*out_report));
 
-    if (offsetof(NovaExtensionInitInfo, struct_size) == 0u &&
-        offsetof(NovaExtensionInitInfoV1_1, struct_size) == 0u &&
-        offsetof(NovaExtensionInitInfoV1_2, struct_size) == 0u) {
-        passed += 1u;
-    }
-    if (offsetof(NovaExtensionInitInfo, library_token) == offsetof(NovaExtensionInitInfoV1_1, library_token) &&
-        offsetof(NovaExtensionInitInfo, library_token) == offsetof(NovaExtensionInitInfoV1_2, library_token)) {
-        passed += 1u;
-    }
-    if (offsetof(NovaLanguageTableV1, struct_size) == 0u &&
-        offsetof(NovaLanguageTableV1_1, struct_size) == 0u &&
-        offsetof(NovaLanguageTableV1_2, struct_size) == 0u) {
-        passed += 1u;
-    }
-    if (offsetof(NovaLanguageTableV1, restore) == offsetof(NovaLanguageTableV1_1, restore) &&
-        offsetof(NovaLanguageTableV1, restore) == offsetof(NovaLanguageTableV1_2, restore)) {
-        passed += 1u;
-    }
-    if (offsetof(NovaLanguageTableV1_1, on_hot_reload) == offsetof(NovaLanguageTableV1_2, on_hot_reload)) {
-        passed += 1u;
-    }
-    if (sizeof(NovaLanguageTableV1) < sizeof(NovaLanguageTableV1_1) &&
-        sizeof(NovaLanguageTableV1_1) < sizeof(NovaLanguageTableV1_2)) {
-        passed += 1u;
+    {
+        size_t o_i10_sz = offsetof(NovaExtensionInitInfo, struct_size);
+        size_t o_i11_sz = offsetof(NovaExtensionInitInfoV1_1, struct_size);
+        size_t o_i12_sz = offsetof(NovaExtensionInitInfoV1_2, struct_size);
+        size_t o_i10_tok = offsetof(NovaExtensionInitInfo, library_token);
+        size_t o_i11_tok = offsetof(NovaExtensionInitInfoV1_1, library_token);
+        size_t o_i12_tok = offsetof(NovaExtensionInitInfoV1_2, library_token);
+        size_t o_t10_sz = offsetof(NovaLanguageTableV1, struct_size);
+        size_t o_t11_sz = offsetof(NovaLanguageTableV1_1, struct_size);
+        size_t o_t12_sz = offsetof(NovaLanguageTableV1_2, struct_size);
+        size_t o_t10_res = offsetof(NovaLanguageTableV1, restore);
+        size_t o_t11_res = offsetof(NovaLanguageTableV1_1, restore);
+        size_t o_t12_res = offsetof(NovaLanguageTableV1_2, restore);
+        size_t o_t11_hr = offsetof(NovaLanguageTableV1_1, on_hot_reload);
+        size_t o_t12_hr = offsetof(NovaLanguageTableV1_2, on_hot_reload);
+        size_t s_t10 = sizeof(NovaLanguageTableV1);
+        size_t s_t11 = sizeof(NovaLanguageTableV1_1);
+        size_t s_t12 = sizeof(NovaLanguageTableV1_2);
+
+        if (o_i10_sz == 0u && o_i11_sz == 0u && o_i12_sz == 0u) {
+            passed += 1u;
+        }
+        if (o_i10_tok == o_i11_tok && o_i10_tok == o_i12_tok) {
+            passed += 1u;
+        }
+        if (o_t10_sz == 0u && o_t11_sz == 0u && o_t12_sz == 0u) {
+            passed += 1u;
+        }
+        if (o_t10_res == o_t11_res && o_t10_res == o_t12_res) {
+            passed += 1u;
+        }
+        if (o_t11_hr == o_t12_hr) {
+            passed += 1u;
+        }
+        if (s_t10 < s_t11 && s_t11 < s_t12) {
+            passed += 1u;
+        }
     }
 
     out_report->pointer_size = (uint32_t)sizeof(void*);

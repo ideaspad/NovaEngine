@@ -40,7 +40,11 @@ if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))
     message(FATAL_ERROR "NovaShaderRuntimeTests requires Emscripten wasm32")
 endif()
 
-add_executable(shader_runtime_tests test_shader_runtime.cpp)
+add_executable(shader_runtime_tests
+    test_shader_runtime.cpp
+    "${root}/engine/rendering/core/pipeline_cache.cpp"
+)
+target_include_directories(shader_runtime_tests PRIVATE "${root}/engine/rendering")
 target_link_libraries(shader_runtime_tests PRIVATE nova_shader_runtime nova_rhi nova_foundation)
 nova_apply_own_target_options(shader_runtime_tests)
 

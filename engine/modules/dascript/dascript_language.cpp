@@ -19,7 +19,6 @@ MAKE_TYPE_FACTORY(HostState, nova::script::Invocation);
 namespace {
 using namespace nova;
 using namespace nova::script;
-unsigned g_languages = 0;
 
 Field* Lookup(Invocation& frame, int32_t id) {
     if (!frame.host.Resolve()) {
@@ -68,6 +67,30 @@ REGISTER_MODULE(Module_NovaScript);
 
 namespace nova::script {
 namespace {
+void InitDasCoreModules() {
+    das::setDasRoot(".");
+    NEED_MODULE(Module_BuiltIn);
+    NEED_FUSION;
+}
+
+void RegisterNovaScriptModule() {
+    if (das::Module::require("nova_host") == nullptr) {
+        NEED_MODULE(Module_NovaScript);
+    }
+}
+
+void FinalizeDasInit() {
+    das::Module::Initialize();
+}
+
+void ShutdownDasModules() {
+    try {
+        das::Module::Shutdown();
+    } catch (...) {
+        // No exception may escape a runtime lease destructor.
+    }
+}
+
 das::CodeOfPolicies Policies() {
     das::CodeOfPolicies policy;
     policy.no_unsafe = true;
@@ -85,7 +108,9 @@ das::CodeOfPolicies Policies() {
 class Interpreter final : public ScriptContext {
 public:
     Interpreter(const ScriptAsset& asset, uint64_t version, WorldKey key, AllocatorContext allocator)
-        : ScriptContext(asset, version, key), m_source(allocator) {}
+        : ScriptContext(asset, version, key),
+          m_lease(&InitDasCoreModules, &RegisterNovaScriptModule, &FinalizeDasInit, &ShutdownDasModules),
+          m_source(allocator) {}
     ~Interpreter() override { delete m_context; }
 
     Result<void> Compile(const ScriptAsset& asset, ScriptDiagnostic& diagnostic) {
@@ -178,6 +203,8 @@ private:
         return diagnostic.error;
     }
 
+    // Constructed before m_group/m_code/m_context so shutdown always occurs after their destruction.
+    nova::dascript::DasRuntimeLease m_lease;
     char m_path[128]{};
     String m_source;
     das::ModuleGroup m_group;
@@ -188,13 +215,7 @@ private:
 } // namespace
 
 DaScriptLanguage::~DaScriptLanguage() {
-    if (m_active && --g_languages == 0) {
-        try {
-            das::Module::Shutdown();
-        } catch (...) {
-            // No exception may escape an adapter destructor.
-        }
-    }
+    m_lease.Release();
 }
 
 Result<ScriptContext*> DaScriptLanguage::Prepare(const ScriptAsset& asset, uint64_t version, WorldKey world,
@@ -202,17 +223,7 @@ Result<ScriptContext*> DaScriptLanguage::Prepare(const ScriptAsset& asset, uint6
     diagnostic = {};
     Interpreter* next = nullptr;
     try {
-        if (!m_active) {
-            if (!g_languages) {
-                das::setDasRoot(".");
-                NEED_MODULE(Module_BuiltIn);
-                NEED_FUSION;
-                NEED_MODULE(Module_NovaScript);
-                das::Module::Initialize();
-            }
-            ++g_languages;
-            m_active = true;
-        }
+        m_lease.Acquire(&InitDasCoreModules, &RegisterNovaScriptModule, &FinalizeDasInit, &ShutdownDasModules);
         next = new Interpreter(asset, version, world, m_allocator);
         const auto compiled = next->Compile(asset, diagnostic);
         if (compiled) {

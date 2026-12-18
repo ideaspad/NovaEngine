@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from runpy import run_path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -148,9 +149,26 @@ class PublishRecovery(unittest.TestCase):
     def test_publish_directory_aliases_rejected(self):
         staging = self.root / ".nova_staging_web"
         alias = self.root / "alias"
+
+        def make_alias(link, target):
+            try:
+                link.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                if sys.platform != "win32" or exc.winerror != 1314:
+                    raise
+                # Windows without SeCreateSymbolicLinkPrivilege still supports
+                # directory junctions. Exercise the same real path collisions.
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))
+                self.assertEqual(link.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
+                self.assertTrue(link.samefile(target))
+                return True
+            self.assertTrue(link.is_symlink())
+            return False
+
         try:
-            alias.symlink_to(self.out, target_is_directory=True)
-        except (OSError, NotImplementedError) as exc:
+            make_alias(alias, self.out)
+        except NotImplementedError as exc:
             self.skipTest(f"directory symlinks unavailable: {exc}")
         for options in ({"cache_dir": alias / "missing"}, {"stage_logs_dir": alias}):
             with self.subTest(options=options):
@@ -166,13 +184,20 @@ class PublishRecovery(unittest.TestCase):
         ):
             with self.subTest(link=link, target=target):
                 target.mkdir(exist_ok=True)
-                link.symlink_to(target, target_is_directory=True)
+                junction = make_alias(link, target)
                 with self.assertRaises(pipeline.PipelineError) as failure:
                     export(self.root)
                 self.assertEqual(failure.exception.code, code)
-                self.assertTrue(link.is_symlink())
+                if junction:
+                    self.assertEqual(link.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
+                else:
+                    self.assertTrue(link.is_symlink())
+                self.assertTrue(link.samefile(target))
                 self.assertEqual(snapshot(self.out), self.previous)
-                link.unlink()
+                if junction:
+                    link.rmdir()
+                else:
+                    link.unlink()
 
     def test_logs_cannot_replace_the_validated_package_or_overlap_staging(self):
         staging = self.root / ".nova_staging_web"

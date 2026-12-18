@@ -20,7 +20,7 @@ NovaEngine 面向离线二维单机游戏，确立以下四个正式游戏交付
 | 平台目标 | 定位 | 运行壳与构建入口（目标） | 图形后端与平台适配边界 | 验证与发布门禁归属 |
 | --- | --- | --- | --- | --- |
 | **Web（WASM + WebGL2）** | **正式游戏交付与开发验证目标** | `templates/web/`、`shells/web/`、Emscripten WASM | Canvas + WebGL2、rAF、Canvas 2D 字形、`fetch`/清单异步 VFS；桌面浏览器与移动浏览器使用同一 Web 制品分开验证 | Emscripten WASM `30/30` CTest、WASM ASan/UBSan/LSan、桌面与移动真机浏览器实测与预算门禁 |
-| **Windows（Native）** | **正式游戏交付与开发验证目标**（同时承担开发宿主机离线工具运行） | `shells/windows_vulkan/`（待重建）、`templates/windows/`（待重建）、Windows x64 原生工具链 | Win32 窗口表面、Vulkan 1.3（可选 D3D12 远期扩展）、平台字形光栅化、键鼠/手柄输入、本地异步 VFS | Windows 原生核心单测/CTest、原生 Sanitizer/内存检测、GPU 画面/恢复与正式可运行包验收 |
+| **Windows（Native）** | **正式游戏交付与开发验证目标**（同时承担开发宿主机离线工具运行） | `shells/windows_dx12/`（待新建）、`templates/windows/`（待重建）、Windows x64 MSVC C++20 原生工具链 | Win32 窗口表面、**Direct3D 12（DX12，DXGI Flip Model、DXIL；见 [ADR-0026](0026-native-graphics.md)）**、平台字形光栅化、键鼠/手柄输入、本地异步 VFS | Windows 原生核心单测/CTest、原生 Sanitizer/内存检测、D3D12 Debug Layer/GBV 画面与恢复验收、正式可运行包验收 |
 | **Android（Native）** | **正式游戏交付与开发验证目标** | `shells/android/`、`templates/android/`、Android NDK（`arm64-v8a` 等目标 ABI） | `ANativeWindow` + GLES3 / Android Vulkan、`Choreographer`、触控/IME/安全区/前后台生命周期、平台字体桥、`AAssetManager` 异步 VFS | Android NDK 构建、物理真机 GLES3/Vulkan 图形与生命周期、正式可编译签名 APK/AAB 导出与长稳验收 |
 | **iOS（Native）** | **正式游戏交付与开发验证目标** | `shells/ios/`（待新建）、`templates/ios/`、macOS + Xcode / Apple Clang 工具链 | UIKit + `CADisplayLink`、Metal（或经评估的 Vulkan/MoltenVK 方案，须另立架构评审冻结）、触控/IME/安全区/生命周期、CoreText 字体桥、App Bundle 异步 VFS、静态扩展注册 | macOS/Xcode 交叉构建、iOS 真机图形/触控/旋转/前后台/长稳与正式可签名 IPA 导出验收 |
 
@@ -33,7 +33,7 @@ NovaEngine 面向离线二维单机游戏，确立以下四个正式游戏交付
 
 1. **Web（WASM + WebGL2）**：核心运行壳、`templates/web/`、`nova_build.py --compile-native`、Emscripten `30/30` CTest 与 `14/14` 性能基线已存在；仍待补齐 Google Chrome Android、iOS Safari 真机验证、30 分钟物理真机长稳及独立作者盲测。
 2. **Android（Native）**：仓库现存 `shells/android/`、`engine/platform/gles3/`、`engine/platform/vulkan_android/`、`engine/rendering/rhi/backends/vulkan/` 及历史 GLES3 开发壳真机实测；升格为正式游戏交付目标后，需将 `tools/project_builder` 的 `android` 目标从当前模板/ELF 头样本与拒载编译升级为真实可编译签名交付包（APK/AAB），并补齐正式游戏工程在真机上的 GLES3/Vulkan、字体、前后台与 30 分钟长稳验证。
-3. **Windows（Native）**：因历史 [ADR-0021](0021-drop-native-windows.md) Wave 1–4 实施清理，原 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Vulkan Surface、`templates/windows/`、`tests/asan_native/` 及 CMake/CI 中的 Native Windows 路径已被删除或置为 fail-closed 拒载；后续须另开实施计划重建 Windows 运行壳、Win32 Vulkan Surface、平台字形适配器、原生构建/CTest/Sanitizer 与 `project_builder` Windows 正式交付导出。
+3. **Windows（Native）**：因历史 [ADR-0021](0021-drop-native-windows.md) Wave 1–4 实施清理，原 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Vulkan Surface、`templates/windows/`、`tests/asan_native/` 及 CMake/CI 中的 Native Windows 路径已被删除或置为 fail-closed 拒载；依 2026-12-17 确立的 [ADR-0026](0026-native-graphics.md) 与 [RFC-0014](../rfc/0014-native-graphics.md)，Windows 原生路径按 **Win32 + Direct3D 12（DX12）** 重建（新建 `engine/rendering/rhi/backends/d3d12/`、`shells/windows_dx12/`、`engine/ui/win32_glyph.cpp`、`templates/windows/`、`tests/rhi_d3d12/`、`tests/asan_native/` 及 `project_builder` `windows/D3D12` 正式交付导出），不再恢复 Win32 Vulkan。
 4. **iOS（Native）**：当前仓库仅存 `tools/project_builder` 候选模板框架且 `--compile-native` 仍拒载，尚无 `shells/ios/` 原生运行壳、Metal（或 MoltenVK）正式图形后端与 macOS/Xcode 真机流水线；后续须另开 RFC 确定 iOS 图形后端（Metal vs MoltenVK）、工具链基线与真机签发流程。
 
 ## 验收与合规约束
@@ -44,4 +44,4 @@ NovaEngine 面向离线二维单机游戏，确立以下四个正式游戏交付
 
 ## 重审条件
 
-- 若新增或退出正式交付平台，或冻结 iOS 图形后端（Metal 对比 MoltenVK）与 Windows 正式工具链/图形后端（Vulkan 1.3 / D3D12）选型时，另开 RFC 与新 ADR 评审；关联验证见 [platform.md](../platform.md)、[packaging.md](../packaging.md)、[TESTING.md](../engineering/TESTING.md) 与 [PRODUCTION_VALIDATION.md](../engineering/PRODUCTION_VALIDATION.md)。
+- 若新增或退出正式交付平台，或变更已确立的 Windows 图形后端（[ADR-0026](0026-native-graphics.md) Direct3D 12）或冻结 iOS 图形后端（Metal 对比 MoltenVK）真机评审结论时，另开 RFC 与新 ADR 评审；关联验证见 [platform.md](../platform.md)、[packaging.md](../packaging.md)、[TESTING.md](../engineering/TESTING.md) 与 [PRODUCTION_VALIDATION.md](../engineering/PRODUCTION_VALIDATION.md)。

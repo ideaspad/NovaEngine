@@ -83,7 +83,12 @@ def require_bool(value, context):
     return value
 
 
-def parse_int(value, context, allow_negative=True):
+MIN_INT64 = -(1 << 63)
+MAX_INT64 = (1 << 63) - 1
+MAX_UINT64 = (1 << 64) - 1
+
+
+def parse_int(value, context, allow_negative=True, min_value=None, max_value=None):
     if isinstance(value, bool):
         raise SchemaError(f"{context}: expected integer, got boolean")
     if isinstance(value, int):
@@ -94,11 +99,15 @@ def parse_int(value, context, allow_negative=True):
         raise SchemaError(f"{context}: expected integer or decimal string")
     if not allow_negative and result < 0:
         raise SchemaError(f"{context}: negative value {result} is not allowed")
+    if min_value is not None and result < min_value:
+        raise SchemaError(f"{context}: integer {result} below minimum {min_value}")
+    if max_value is not None and result > max_value:
+        raise SchemaError(f"{context}: integer {result} exceeds maximum {max_value}")
     return result
 
 
 def parse_id(value, context, allow_zero=False):
-    result = parse_int(value, context, allow_negative=False)
+    result = parse_int(value, context, allow_negative=False, max_value=MAX_UINT64)
     if result == 0 and not allow_zero:
         raise SchemaError(f"{context}: identifier must be non-zero")
     return str(result)
@@ -115,7 +124,9 @@ def normalize_default(default, context):
     elif type_name == "Bool":
         normalized_value = require_bool(raw_value, f"{context} default.value")
     elif type_name == "Int64":
-        normalized_value = str(parse_int(raw_value, f"{context} default.value"))
+        normalized_value = str(
+            parse_int(raw_value, f"{context} default.value", min_value=MIN_INT64, max_value=MAX_INT64)
+        )
     elif type_name == "Float64":
         if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
             raise SchemaError(f"{context} default.value: expected number")
@@ -147,7 +158,9 @@ def normalize_default(default, context):
             ),
         }
     elif type_name == "AssetHandle":
-        normalized_value = str(parse_int(raw_value, f"{context} default.value", allow_negative=False))
+        normalized_value = str(
+            parse_int(raw_value, f"{context} default.value", allow_negative=False, max_value=MAX_UINT64)
+        )
     elif type_name == "Callable":
         callable_obj = require_object(raw_value, f"{context} default.value")
         target = require_object(callable_obj.get("target"), f"{context} default.value.target")
@@ -308,7 +321,12 @@ def canonicalize(raw):
             value_name = require_str(value_obj.get("name"), f"{value_context}.name")
             if value_name == "":
                 raise SchemaError(f"{value_context}.name: empty enum value name")
-            value_number = parse_int(value_obj.get("value"), f"enum '{name}' value '{value_name}'")
+            value_number = parse_int(
+                value_obj.get("value"),
+                f"enum '{name}' value '{value_name}'",
+                min_value=MIN_INT64,
+                max_value=MAX_INT64,
+            )
             if value_name in value_names:
                 raise SchemaError(f"enum '{name}': duplicate value name '{value_name}'")
             if value_number in value_numbers:

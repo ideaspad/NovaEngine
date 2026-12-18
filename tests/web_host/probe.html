@@ -31,18 +31,22 @@ async function check() {
   expect(!canvas.hidden && gl instanceof game.WebGL2RenderingContext, 'missing WebGL2 canvas');
   document.body.dataset.backend = 'WebGL2';
 
-  // C22-03: Retired hardcoded clickButton API must not exist on generic host.
+  // C22-03 & G15: Retired hardcoded clickButton API & JS FBO monkey-patch must not exist on generic host.
   expect(typeof api.clickButton === 'undefined', 'retired clickButton API still exposed');
+  expect(typeof gl.__novaFboTracker === 'undefined', 'retired JS FBO monkey-patch still attached');
+  expect(typeof api.feedTouch === 'function', 'missing feedTouch');
+  expect(typeof api.feedWheel === 'function', 'missing feedWheel');
   expect(typeof api.feedPointerCancel === 'function', 'missing feedPointerCancel');
   expect(typeof api.setSuspendReason === 'function', 'missing setSuspendReason');
   expect(typeof api.updateSurface === 'function', 'missing updateSurface');
 
-  // The builder's MINIMAL_DAS probe counts both key and HUD actions.
+  // The pure RFC-0012 Runtime2DWorldCtx probe advances primaryActorX (+40/action) & updates HUD/sprite.
   function point(snapshot, actions) {
-    expect(snapshot.levelProgress === actions * 5 && snapshot.score === actions * 15,
-      `expected actions=${actions}, got ${JSON.stringify(snapshot)}`);
+    expect(snapshot.activeActorCount >= 1 && Math.round(snapshot.primaryActorX) === 100 + actions * 40,
+      `expected actions=${actions} (x=${100 + actions * 40}), got ${JSON.stringify(snapshot)}`);
     expect(snapshot.webgl2.isWebGL2 && !snapshot.deviceLost && !snapshot.hasFatalError &&
-      snapshot.webgl2.glError === 0 && snapshot.uiDrawCommands > 0, 'invalid WebGL2 frame');
+      snapshot.webgl2.glError === 0 && snapshot.uiDrawCommands > 0,
+      'invalid WebGL2 frame: ' + JSON.stringify(snapshot));
   }
   function keyboard(type, key, repeat = false) {
     const code = 'Key' + key.toUpperCase();
@@ -86,13 +90,35 @@ async function check() {
     doc.dispatchEvent(new game.Event('visibilitychange'));
   }
   const nextFrame = () => new Promise(resolve => game.requestAnimationFrame(resolve));
-  async function stepOnce() {
+  // A busy slot can follow an already committed tick. Retry presentation only,
+  // and only when this call (not an earlier event) reported G13 result 2.
+  async function frameOnce(draw) {
     await nextFrame();
-    return api.step();
+    const committed = draw();
+    let frame = committed;
+    for (let retry = 0; ; ++retry) {
+      expect(frame.webgl2.isWebGL2 && !frame.webgl2.contextLost && !frame.deviceLost &&
+        !frame.hostBlocked && !frame.hasFatalError && frame.webgl2.glError === 0,
+        'invalid frame state: ' + JSON.stringify(frame));
+      if (retry) {
+        expect(frame.simTick === committed.simTick && frame.kernelTick === committed.kernelTick &&
+          frame.worldStateHash === committed.worldStateHash &&
+          frame.surfaceVersion === committed.surfaceVersion &&
+          frame.webgl2.deviceGeneration === committed.webgl2.deviceGeneration,
+          'redraw changed committed frame: ' + JSON.stringify(frame));
+      }
+      if (frame.frameResultCode === 1 && !frame.awaitingFirstFrame) return frame;
+      expect(frame.frameResultCode === 2 && retry < 8,
+        'missing output or persistent backpressure: ' + JSON.stringify(frame));
+      await nextFrame();
+      frame = api.render();
+    }
+  }
+  function stepOnce() {
+    return frameOnce(() => api.step());
   }
   async function pixels() {
-    await nextFrame();
-    api.render();
+    await frameOnce(() => api.render());
     const data = new Uint8Array(canvas.width * canvas.height * 4);
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, data);
     expect(gl.getError() === gl.NO_ERROR && data.some((v,i) => i%4 !== 3 && v > 0), 'empty canvas');
@@ -107,10 +133,11 @@ async function check() {
   expect(initial.sessionId === api.sessionId && BigInt(initial.sessionId) > 0n,
     `sessionId mismatch: snap=${initial.sessionId} api=${api.sessionId}`);
 
-  // 2. Manual pause independent of host focus/blur.
+  // 2. G15: KeyP must NOT hijack host pause; manual pause via setPaused is independent of focus/blur.
   keyboard('keydown', 'p');
-  keyboard('keydown', 'p', true);
   keyboard('keyup', 'p');
+  expect(!api.snapshot().manualPaused && !api.snapshot().paused, 'KeyP unexpectedly hijacked manual pause');
+  api.setPaused(true);
   windowEvent('blur');
   windowEvent('focus');
   tapHudBox('actionBtn');
@@ -206,25 +233,28 @@ async function check() {
   point(await stepOnce(), 2);
 
   // 5c. Modal UI window blocks underlying HUD button coordinates until popped.
+  const baseWindowDepth = api.snapshot().uiWindowStackDepth;
   const modalRes = api.pushUiWindow(
     'confirm_modal',
     '<rml><head><title>Confirm</title></head><body><div id="dlg">Confirm</div></body></rml>',
     'modal',
     '#dlg { display: block; width: 200px; height: 80px; }'
   );
-  expect(modalRes.ok && modalRes.snapshot.uiModalActive && modalRes.snapshot.uiWindowStackDepth === 1,
+  expect(modalRes.ok && modalRes.snapshot.uiModalActive &&
+    modalRes.snapshot.uiWindowStackDepth === baseWindowDepth + 1,
     'failed to push modal UI window: ' + JSON.stringify(modalRes));
   tapHudBox('actionBtn', 14);
   point(await stepOnce(), 2);
   const popRes = api.popUiWindow();
-  expect(popRes.ok && !popRes.snapshot.uiModalActive && popRes.snapshot.uiWindowStackDepth === 0,
+  expect(popRes.ok && !popRes.snapshot.uiModalActive &&
+    popRes.snapshot.uiWindowStackDepth === baseWindowDepth,
     'failed to pop modal UI window: ' + JSON.stringify(popRes));
 
   // 6. C11 viewport rotation + safe-area update cancels in-flight press; recovery tap executes once.
   const surf0 = api.snapshot().surfaceVersion;
   dispatchPointer('pointerdown', act.x, act.y, { pointerId: 15 });
-  await nextFrame();
-  const rotated = api.updateSurface(480, 800, 2.0, { top: 24, bottom: 16, left: 0, right: 0 });
+  const rotated = await frameOnce(() =>
+    api.updateSurface(480, 800, 2.0, { top: 24, bottom: 16, left: 0, right: 0 }));
   expect(rotated.width === 480 && rotated.height === 800 && rotated.surfaceVersion > surf0,
     'rotation updateSurface failed: ' + JSON.stringify(rotated));
   expect(Math.abs(rotated.rawDpr - 2.0) < 0.01 && Math.abs(rotated.effectiveDpr - 2.0) < 0.01,
@@ -232,15 +262,42 @@ async function check() {
   dispatchPointer('pointerup', act.x, act.y, { pointerId: 15 });
   point(await stepOnce(), 2);
 
-  await nextFrame();
-  const restored = api.updateSurface(640, 384, 1.0, { top: 0, bottom: 0, left: 0, right: 0 });
+  const restored = await frameOnce(() =>
+    api.updateSurface(640, 384, 1.0, { top: 0, bottom: 0, left: 0, right: 0 }));
   expect(restored.width === 640 && restored.height === 384 && restored.surfaceVersion > rotated.surfaceVersion,
     'restore updateSurface failed: ' + JSON.stringify(restored));
   tapHudBox('actionBtn', 16);
   point(await stepOnce(), 3);
   point(await stepOnce(), 3);
 
-  // 7. Generic pointer click on restart button resets score/progress cleanly.
+  // 7. G15: Blur with missing keyup -> focus -> first key press works; true multi-touch + pointercancel;
+  //    and WEBGL_lose_context -> input blocked -> restore redraw -> first tap fires once.
+  keyboard('keydown', 'j');
+  windowEvent('blur');
+  windowEvent('focus');
+  keyboard('keydown', 'j');
+  keyboard('keyup', 'j');
+  point(await stepOnce(), 4);
+
+  // True multi-touch: 2 concurrent touch pointers, cancel finger 1, release finger 2.
+  dispatchPointer('pointerdown', 120, 120, { pointerId: 21, pointerType: 'touch' });
+  dispatchPointer('pointerdown', 200, 140, { pointerId: 22, pointerType: 'touch' });
+  dispatchPointer('pointermove', 210, 150, { pointerId: 22, pointerType: 'touch' });
+  dispatchPointer('pointercancel', 120, 120, { pointerId: 21, pointerType: 'touch' });
+  dispatchPointer('pointerup', 210, 150, { pointerId: 22, pointerType: 'touch' });
+  point(await stepOnce(), 4);
+
+  if (api.contextRecoveryState().hasLoseContextExtension) {
+    const lost = await api.triggerContextLoss();
+    expect(lost.ok && api.contextRecoveryState().contextLost, 'context loss failed');
+    tapHudBox('actionBtn', 23);
+    const rest = await api.triggerContextRestore();
+    expect(rest.ok && !rest.awaitingFirstFrame && !api.contextRecoveryState().contextLost,
+      'context restore failed: ' + JSON.stringify(rest));
+    point(await stepOnce(), 4);
+  }
+
+  // 8. Generic pointer click on restart button resets score/progress cleanly.
   tapHudBox('restartBtn', 17);
   await stepOnce();
   point(await stepOnce(), 0);

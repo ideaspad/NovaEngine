@@ -35,7 +35,7 @@ struct Session {
     char buildId[kMaxBuildIdLength + 1]{};
 };
 struct Request {
-    uint64_t sessionId, worldEpoch, requestId;
+    uint64_t sessionId = 0, worldEpoch = 0, requestId = 0;
 };
 struct FileUpdate {
     StringView virtualPath, content;
@@ -60,8 +60,8 @@ struct StepReport {
 };
 enum class Action { Hit, Click };
 struct Injection {
-    uint64_t targetTick;
-    Action action;
+    uint64_t targetTick = 0;
+    Action action = Action::Hit;
     int x = 0, y = 0;
 };
 struct ReloadReport {
@@ -75,9 +75,9 @@ struct ViewState {
     bool bindScore = true;
 };
 struct Element {
-    StringView id, tag, text;
-    int x, y, w, h;
-    bool visible, clickable;
+    StringView id{}, tag{}, text{};
+    int x = 0, y = 0, w = 0, h = 0;
+    bool visible = false, clickable = false;
 };
 struct Layout {
     unsigned width = 0, height = 0;
@@ -230,8 +230,10 @@ struct GpuCaptureSource {
     virtual Result<Pixels> PollGpuCapture(uint64_t taskId) = 0;
     virtual void CancelGpuCapture(uint64_t taskId) noexcept = 0;
 };
+struct WorldStateSource;
+
 struct Config {
-    uint64_t sessionId, bundleDigest;
+    uint64_t sessionId = 0, bundleDigest = 0;
     BuildProfile profile = BuildProfile::Development;
     unsigned protocolVersion = 1, permissions = kAll;
     bool local = true;
@@ -243,6 +245,7 @@ struct Config {
     DiagnosticsSources diagnostics{};
     ClockNsFn clockNs = nullptr;
     void* clockUser = nullptr;
+    WorldStateSource* worldSource = nullptr;
 };
 struct IAIProbe {
     virtual ~IAIProbe() = default;
@@ -261,6 +264,102 @@ struct IAIProbe {
 // Owner-thread control pump. Request IDs increase across resets. Task completion
 // is correlated with the acceptance envelope, and never advances the timeline.
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+enum class ObservedValueKind : uint8_t {
+    Null = 0,
+    Int64 = 1,
+    Double = 2,
+    Bool = 3,
+    Text = 4,
+};
+
+struct ObservedField {
+    StringView name{};
+    ObservedValueKind kind = ObservedValueKind::Null;
+    int64_t intValue = 0;
+    double doubleValue = 0.0;
+    bool boolValue = false;
+    StringView textValue{};
+
+    static constexpr ObservedField Null(StringView key) noexcept {
+        ObservedField f{};
+        f.name = key;
+        f.kind = ObservedValueKind::Null;
+        return f;
+    }
+    static constexpr ObservedField Int(StringView key, int64_t v) noexcept {
+        ObservedField f{};
+        f.name = key;
+        f.kind = ObservedValueKind::Int64;
+        f.intValue = v;
+        return f;
+    }
+    static constexpr ObservedField Number(StringView key, double v) noexcept {
+        ObservedField f{};
+        f.name = key;
+        f.kind = ObservedValueKind::Double;
+        f.doubleValue = v;
+        return f;
+    }
+    static constexpr ObservedField Bool(StringView key, bool v) noexcept {
+        ObservedField f{};
+        f.name = key;
+        f.kind = ObservedValueKind::Bool;
+        f.boolValue = v;
+        return f;
+    }
+    static constexpr ObservedField Text(StringView key, StringView v) noexcept {
+        ObservedField f{};
+        f.name = key;
+        f.kind = ObservedValueKind::Text;
+        f.textValue = v;
+        return f;
+    }
+};
+
+struct ObservedEntity {
+    uint64_t handle = 0;
+    StringView name{};
+    StringView tag{};
+    double posX = 0.0;
+    double posY = 0.0;
+    bool hasAabb = false;
+    double aabbMinX = 0.0;
+    double aabbMinY = 0.0;
+    double aabbMaxX = 0.0;
+    double aabbMaxY = 0.0;
+    Span<const ObservedField> observed{};
+};
+
+struct RuntimeStatsSnapshot {
+    uint32_t aliveEntities = 0;
+    Optional<uint32_t> drawCalls{};
+    Optional<uint32_t> batchBreaks{};
+    Optional<double> cpuFrameMs{};
+    Optional<uint64_t> scriptHeapBytes{};
+    Optional<uint32_t> deferredOverflowCount{};
+    Optional<double> droppedBacklogSeconds{};
+};
+
+struct WorldSnapshotView {
+    uint64_t tick = 0;
+    uint64_t worldKey = 0;
+    uint64_t stateHash = 0;
+    uint64_t revision = 1;
+    uint64_t inputAccepted = 0;
+    uint64_t inputConsumed = 0;
+    uint64_t inputLastSequence = 0;
+    StringView lastHitElementId{};
+    RuntimeStatsSnapshot stats{};
+    Span<const ObservedEntity> entities{};
+};
+
+// Generic runtime/world inspection provider (non-Shipping only).
+// Borrowed provider outlives LocalProbe; returned spans remain valid until the next QueryWorld() call.
+struct WorldStateSource {
+    virtual ~WorldStateSource() = default;
+    virtual WorldSnapshotView QueryWorld() = 0;
+};
+
 class LocalProbe final : public IAIProbe {
 public:
     LocalProbe();

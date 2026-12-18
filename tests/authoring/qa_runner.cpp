@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <tick/timeline.hpp>
 #include <utility>
 
 namespace {
@@ -528,11 +529,12 @@ ReplayBundleResult RunReplayCore(AllocatorContext alloc, const CliOptions& opts)
     }
     const WorldKey worldKey = worldKeyRes.Value();
     SceneWorld* world = worlds.Find(worldKey);
+    Unique<Timeline> timeline = MakeUnique<Timeline>(alloc, world->Allocator());
     ReplayHeader hdr{};
     hdr.hz = 60u;
     hdr.seed = opts.seed;
     auto hPlayer = world->Spawn({1u, 1u}, {}, Transform2D::Translation({16.0f, 16.0f}));
-    if (!hPlayer || !world->Refresh() || !world->time.Configure(hdr, InputLog(hdr), false)) {
+    if (!hPlayer || !world->Refresh() || !timeline || !timeline->Configure(hdr, InputLog(hdr), false)) {
         (void)res.failModule.TryAssign("scene");
         (void)res.failMessage.TryAssign("failed to initialize headless entities");
         return res;
@@ -578,16 +580,16 @@ ReplayBundleResult RunReplayCore(AllocatorContext alloc, const CliOptions& opts)
         uint32_t fixedStepEvents = 0u;
         uint32_t simTick = 0u;
     } stepHooks{world, playerHandle, kFnvOffset, 0u, 0u};
-    world->time.onStage = {[](void* user, Stage stage) {
+    timeline->onStage = {[](void* user, SceneStage stage) {
                                auto* h = static_cast<FixedStepHooks*>(user);
-                               if (stage == Stage::FixedUpdate) {
+                               if (stage == SceneStage::FixedUpdate) {
                                    ++h->simTick;
                                    const uint32_t phase = h->simTick % 10u;
                                    if (phase == 1u || phase == 9u) {
                                        ++h->fixedStepEvents;
                                        MixU64(h->simDigest, (static_cast<uint64_t>(h->simTick) << 8u) | phase);
                                    }
-                               } else if (stage == Stage::PostUpdate) {
+                               } else if (stage == SceneStage::PostUpdate) {
                                    MixU64(h->simDigest, static_cast<uint64_t>(h->world->Key()));
                                    MixU64(h->simDigest, static_cast<uint64_t>(h->player.Index()));
                                }
@@ -609,7 +611,7 @@ ReplayBundleResult RunReplayCore(AllocatorContext alloc, const CliOptions& opts)
         lastProbeHash = sr.stateHash;
 
         // Advance SceneWorld fixed tick (fires deterministic fixed-step gameplay hooks).
-        if (!world->time.StepFixedTicks(*world, 1u)) {
+        if (!timeline->StepFixedTicks(*world, 1u)) {
             (void)res.failModule.TryAssign("scene");
             res.failTick = t;
             (void)res.failMessage.TryAssign("SceneWorld fixed-step hook failed");

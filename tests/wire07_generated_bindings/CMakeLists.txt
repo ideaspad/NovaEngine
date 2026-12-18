@@ -101,8 +101,12 @@ if(NOVA_WIRE07_BUILD_FULL OR NOVA_WIRE07_BUILD_UI_SAN_PROBE)
         if(TARGET rmlui_core)
             target_compile_options(rmlui_core PRIVATE -fno-sanitize=alignment)
         endif()
+        set(_wire07_ui_ubsan_sources "${NOVA_REPO_ROOT}/engine/ui/rmlui_bridge.cpp")
+        if(EXISTS "${NOVA_REPO_ROOT}/engine/ui/rmlui_data_model.cpp")
+            list(APPEND _wire07_ui_ubsan_sources "${NOVA_REPO_ROOT}/engine/ui/rmlui_data_model.cpp")
+        endif()
         set_source_files_properties(
-            "${NOVA_REPO_ROOT}/engine/ui/rmlui_bridge.cpp"
+            ${_wire07_ui_ubsan_sources}
             TARGET_DIRECTORY nova_ui
             PROPERTIES COMPILE_OPTIONS "-fno-sanitize=alignment"
         )
@@ -189,7 +193,7 @@ if(NOVA_WIRE07_BUILD_FULL)
         )
         set_target_properties(nova_wire07_generated_bindings PROPERTIES SUFFIX ".js")
     else()
-        message(FATAL_ERROR "nova_wire07_generated_bindings requires Emscripten wasm32 (ADR-0021)")
+        message(FATAL_ERROR "nova_wire07_generated_bindings requires Emscripten wasm32 (ADR-0024 WASM leg)")
     endif()
 endif()
 

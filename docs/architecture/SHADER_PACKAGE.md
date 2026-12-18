@@ -13,10 +13,10 @@ G12 在已有 `build-manifest.json` v1 的 `artifacts` 中登记每个文件的�
 | web | WebGL2 | 1 | WebGL2、GlslEs300 |
 | android | GLES3 | 1 | WebGL2、GlslEs300，沿用 v1 的 ESSL 族编码 |
 | android | Vulkan | 1 | Vulkan、Spirv13 |
-| windows | Vulkan | 1 | Vulkan、Spirv13 |
+| windows | D3D12 | 1 | D3D12（`4`）、Dxil（`3`，SM 6.0+ 已签校验 DXIL），按 [RFC-0014 §2.1、§6](../rfc/0014-native-graphics.md) |
 | ios | Metal | 2 | Metal、设备库，按 [RFC-0014 §6](../rfc/0014-native-graphics.md) |
 
-二元组同时进入阶段键。即使载荷格式相同，跨档替换也须拒载。v1 的布局、枚举、表长、内部校验与阶段查找遵守 [NVSH 头](../../engine/rendering/shader/shader_artifact.hpp)和[序列化器](../../engine/rendering/shader/shader_artifact.cpp)，整包和条目后端均用表中值，不写 Auto。G06 交付下文的阶段记录和对应二进制，G12 写包前按同一键核对。G07 解析并交给 G13 持有，宿主传已校验的只读字节与租约，禁止在 JS、平台层或 RHI 重配阶段。
+二元组同时进入阶段键。即使载荷格式相同，跨档替换也须拒载。v1 的布局、枚举、表长、内部校验与阶段查找遵守 [NVSH 头](../../engine/rendering/shader/shader_artifact.hpp)和[序列化器](../../engine/rendering/shader/shader_artifact.cpp)（N00 为 `windows/D3D12` 增补 `ShaderPayloadFormat::Dxil = 3` 与 `DXBC` 头 `0x43425844` / 4 字节对齐校验），整包和条目后端均用表中值（`2`/`3`/`4`），不写 Auto。G06 交付下文的阶段记录和对应二进制，G12 写包前按同一键核对。G07 解析并交给 G13 持有，宿主传已校验的只读字节与租约，禁止在 JS、平台层或 RHI 重配阶段。
 
 **编码。** 下文花括号内为对象的全部字段，方括号内逗号分隔的多项为定长元组，`T[]` 为数组。字段必填，拒绝重名、未知字段、缺字段、隐式转换及未明确允许的空值。整数均为十进制无符号 32 位，布尔只用 JSON true/false。名称与路径为非空 UTF-8 字符串，拒绝控制字符与孤立代理项，不折叠大小写或 Unicode。枚举用所列字面值。所有键和摘要均为由 64 个小写十六进制字符组成的**字符串**，对应 32 字节且不全为零，禁止经浮点或短 ID 中转。
 
@@ -108,7 +108,7 @@ NVSH v1 的 [ShaderVariantArtifact](../../engine/rendering/shader/shader_artifac
 | pairs | 每个实际采样组合的 `[imageGroup,imageBinding,samplerGroup,samplerBinding,name,mayOptimize]`，前四列唯一升序，双方必须解析到正确资源。ESSL 使用转译后的组合 uniform 名，其他目标 name 取空字符串，mayOptimize 为 false |
 | metalBindings | 仅 Metal 为每个资源提供 `[group,binding,element,kind,index]`，按前三列唯一升序，element 为 0，kind 与资源一致，index 遵守 [RFC-0014 §6](../rfc/0014-native-graphics.md)。其他后端为空数组 |
 
-v1 的 `vertexAttributeCount`、`uniformBlockCount`、`samplerSlotCount` 分别等于该阶段的 inputs、blocks、pairs 长度。ESSL 的 NVSH 两张映射表使用上述阶段顺序，块和组合各从 0 连续编号，名称与逻辑点逐项相同。Vulkan v1 不写 ESSL 映射表。离线端先按阶段去除完全相同的组合，逻辑点相同而定义不同则失败。
+v1 的 `vertexAttributeCount`、`uniformBlockCount`、`samplerSlotCount` 分别等于该阶段的 inputs、blocks、pairs 长度。ESSL 的 NVSH 两张映射表使用上述阶段顺序，块和组合各从 0 连续编号，名称与逻辑点逐项相同。Android Vulkan 与 Windows D3D12 的 NVSH v1 均不写 ESSL 映射表；D3D12 在运行时依据 `materialLayout` 按 canonical 规则确定性映射 `(group, binding)` 至 HLSL 寄存器空间（`b<binding>, space<group>` 为 CBV，`t<binding>, space<group>` 为 SRV，`s<binding>, space<group>` 为 Sampler），`metalBindings` 为空数组。离线端先按阶段去除完全相同的组合，逻辑点相同而定义不同则失败。
 
 **程序合并顺序。** 先 VS 再 FS，阶段位分别为 1、2。相同组和绑定的资源须完整相等，合并可见性用按位或。`materialLayout` 是按逻辑点排序的合并资源数组，每项在 resources 元组尾追加可见性整数。它包含全局及材质参数的布局，不含任一实例值。
 

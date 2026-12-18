@@ -36,6 +36,10 @@ public:
 
     [[nodiscard]] Result<void> RegisterBuffer(u64 handleRaw, u64 sizeBytes) noexcept;
     [[nodiscard]] Result<void> RegisterTexture(u64 handleRaw, const NormalizedTextureDesc& desc) noexcept;
+    [[nodiscard]] bool UnregisterBuffer(u64 handleRaw) noexcept;
+    [[nodiscard]] bool UnregisterTexture(u64 handleRaw) noexcept;
+    [[nodiscard]] bool UnregisterResource(ResourceKind kind, u64 handleRaw) noexcept;
+    void Reset() noexcept;
     [[nodiscard]] bool HasResource(ResourceKind kind, u64 handleRaw) const noexcept;
 
     [[nodiscard]] Result<void> BeginScope(u64 scopeId) noexcept;

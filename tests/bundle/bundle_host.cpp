@@ -16,50 +16,59 @@ struct BindContext {
     StringView bundle;
 };
 
+const asset::ReadLease* FindBinding(const Array<asset::ReadLease>& bindings, asset::AssetGUID guid) noexcept {
+    for (size_t i = 0; i < bindings.Size(); ++i) {
+        if (bindings[i] && bindings[i].Ticket().key.guid == guid) {
+            return &bindings[i];
+        }
+    }
+    return nullptr;
+}
+
 template <class T>
-Result<asset::ReadLease> BindAsset(asset::Mount& mount, const asset::BundleEntry& entry,
+Result<asset::ReadLease> BindAsset(asset::AssetManager& assets, const asset::BundleEntry& entry,
                                    Span<const uint8_t> bytes) {
     const asset::Content content{1, static_cast<uint32_t>(bytes.Size()), Fnv1a64(bytes.Data(), bytes.Size())};
-    auto request = mount.Assets().Load<T>(entry.key, content);
+    auto request = assets.Load<T>(entry.key, content);
     if (!request) {
         return request.GetError();
     }
     const asset::LoadTicket ticket = request.Value().subscription.ticket;
-    auto completed = mount.Assets().Complete(ticket, bytes);
+    auto completed = assets.Complete(ticket, bytes);
     if (!completed) {
         return completed.GetError();
     }
-    auto published = mount.Assets().Publish(ticket);
+    auto published = assets.Publish(ticket);
     if (!published) {
         return published.GetError();
     }
-    return mount.Assets().Acquire(request.Value().handle);
+    return assets.Acquire(request.Value().handle);
 }
 
-Result<asset::ReadLease> BindEntry(void* context, asset::Mount& mount, const asset::BundleEntry& entry) {
-    auto* ctx = static_cast<BindContext*>(context);
-    if (ctx == nullptr || ctx->files == nullptr || ctx->package == nullptr) {
+Result<asset::ReadLease> BindEntry(const BindContext& ctx, asset::AssetManager& assets,
+                                   const Array<asset::ReadLease>& bindings, const asset::BundleEntry& entry) {
+    if (ctx.files == nullptr || ctx.package == nullptr) {
         return HostError(ErrorCode::InvalidState, "invalid binding context");
     }
-    const Array<uint8_t>* file = ctx->files->Find(ctx->bundle, entry.path);
+    const Array<uint8_t>* file = ctx.files->Find(ctx.bundle, entry.path);
     if (file == nullptr) {
         return HostError(ErrorCode::NotFound, "bundle binding file missing");
     }
     const Span<const uint8_t> bytes(file->Data(), file->Size());
-    if (entry.path == ctx->package->entry.View() && entry.key.type == asset::AssetType::Script) {
+    if (entry.path == ctx.package->entry.View() && entry.key.type == asset::AssetType::Script) {
         if (bytes.Size() <= 4 || memcmp(bytes.Data(), "NSR1", 4) != 0) {
             return HostError(ErrorCode::IncompatibleContent, "invalid NSR1 script binding");
         }
-        return BindAsset<asset::Script>(mount, entry, bytes);
+        return BindAsset<asset::Script>(assets, entry, bytes);
     }
-    if (entry.path == ctx->package->rules.View() && entry.key.type == asset::AssetType::Scene) {
-        if (mount.Binding(1) == nullptr) {
+    if (entry.path == ctx.package->rules.View() && entry.key.type == asset::AssetType::Scene) {
+        if (FindBinding(bindings, 1) == nullptr) {
             return HostError(ErrorCode::MissingDependency, "rules requires script entry binding");
         }
         if (bytes.Size() <= 4 || memcmp(bytes.Data(), "NSC1", 4) != 0) {
             return HostError(ErrorCode::IncompatibleContent, "invalid NSC1 rules binding");
         }
-        return BindAsset<asset::Scene>(mount, entry, bytes);
+        return BindAsset<asset::Scene>(assets, entry, bytes);
     }
     return HostError(ErrorCode::IncompatibleContent, "unexpected bundle asset");
 }
@@ -113,6 +122,10 @@ ScriptOutcome RunOutcome(AllocatorContext allocator, const GameRules& rules, Str
 }
 
 } // namespace
+
+const asset::ReadLease* BundleHost::Loaded::Binding(asset::AssetGUID guid) const noexcept {
+    return FindBinding(bindings, guid);
+}
 
 BundleHost::BundleHost(AllocatorContext allocator, VirtualFs& files, RenderAdapter renderer) noexcept
     : m_allocator(allocator), m_files(files), m_renderer(renderer), m_activeName(allocator) {}
@@ -182,28 +195,26 @@ Result<void> BundleHost::BuildCandidate(StringView bundle, Unique<Loaded>& out) 
             return HostError(ErrorCode::MissingDependency, "closure asset file missing");
         }
     }
-    Unique<asset::BundleRuntime> runtime = MakeUnique<asset::BundleRuntime>(m_allocator, m_allocator, m_nextSession++);
-    if (!runtime) {
-        return HostError(ErrorCode::OutOfMemory, "bundle runtime allocation");
+    const asset::Domain domain{m_nextSession++, 1u, 1u};
+    Unique<asset::AssetManager> assets = MakeUnique<asset::AssetManager>(m_allocator, m_allocator, domain);
+    if (!assets || !assets->IsValid()) {
+        return HostError(ErrorCode::OutOfMemory, "asset manager allocation");
     }
-    auto prepared = runtime->Prepare(manifestText, false);
-    if (!prepared) {
-        runtime->Rollback();
-        return prepared.GetError();
+    if (!candidate->bindings.Reserve(closure.Size())) {
+        return HostError(ErrorCode::OutOfMemory, "bundle binding storage");
     }
-    BindContext bindContext{&m_files, &candidate->package, bundle};
-    asset::Binder binder{&bindContext, &BindEntry, nullptr};
-    auto bound = runtime->Bind(binder);
-    if (!bound) {
-        runtime->Rollback();
-        return bound.GetError();
+    const BindContext bindContext{&m_files, &candidate->package, bundle};
+    for (size_t i = 0; i < closure.Size(); ++i) {
+        const asset::BundleEntry& entry = entries[closure[i]];
+        auto bound = BindEntry(bindContext, *assets, candidate->bindings, entry);
+        if (!bound) {
+            return bound.GetError();
+        }
+        if (!candidate->bindings.TryPushBack(std::move(bound.Value()))) {
+            return HostError(ErrorCode::OutOfMemory, "bundle binding list");
+        }
     }
-    auto committed = runtime->AtomicCommit();
-    if (!committed) {
-        runtime->Rollback();
-        return committed.GetError();
-    }
-    candidate->runtime = std::move(runtime);
+    candidate->assets = std::move(assets);
     auto rulesBytes = ReadBundleFile(m_files, bundle, candidate->package.rules.View());
     if (!rulesBytes) {
         return rulesBytes.GetError();
@@ -261,14 +272,14 @@ Result<void> BundleHost::StartSession() noexcept {
 }
 
 Result<void> BundleHost::CreatePendingUpload(Span<const uint8_t> payload, asset::LoadTicket& outTicket) noexcept {
-    if (!m_active || !m_active->runtime || m_active->runtime->Active() == nullptr) {
+    if (!m_active || !m_active->assets) {
         return HostError(ErrorCode::InvalidState, "no active asset mount");
     }
     asset::AssetKey key{};
     key.guid = 0x77;
     key.type = asset::AssetType::Blob;
     const asset::Content content{1, static_cast<uint32_t>(payload.Size()), Fnv1a64(payload.Data(), payload.Size())};
-    auto request = m_active->runtime->Active()->Assets().Load<asset::Blob>(key, content);
+    auto request = m_active->assets->Load<asset::Blob>(key, content);
     if (!request) {
         return request.GetError();
     }
@@ -277,19 +288,18 @@ Result<void> BundleHost::CreatePendingUpload(Span<const uint8_t> payload, asset:
 }
 
 Result<void> BundleHost::CompleteLateUpload(asset::LoadTicket ticket, Span<const uint8_t> payload) noexcept {
-    if (!m_active || !m_active->runtime) {
+    if (!m_active || !m_active->assets) {
         return HostError(ErrorCode::InvalidState, "no active bundle runtime");
     }
-    return m_active->runtime->Complete(ticket, payload);
+    return m_active->assets->Complete(ticket, payload);
 }
 
 bool BundleHost::ActiveAssetsIntact() const noexcept {
-    if (!m_active || !m_active->runtime || m_active->runtime->Active() == nullptr) {
+    if (!m_active || !m_active->assets) {
         return false;
     }
-    asset::Mount* mount = m_active->runtime->Active();
-    const asset::ReadLease* rules = mount->Binding(2);
-    if (rules == nullptr || !mount->Assets().IsCurrent(rules->Ticket())) {
+    const asset::ReadLease* rules = m_active->Binding(2);
+    if (rules == nullptr || !m_active->assets->IsCurrent(rules->Ticket())) {
         return false;
     }
     const Span<const uint8_t> bytes = rules->Bytes();

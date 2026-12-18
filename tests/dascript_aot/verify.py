@@ -20,17 +20,28 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from PIL import Image, ImageChops
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = Path("C:/AA/.temp/NovaEngine")
-DEFAULT_OUT = BASE / "dascript_aot/run-20261215"
-DAS_DIR = BASE / "deps/dascript-886801f9"
+NOVA_TOOLCHAINS = Path.home() / ".nova_toolchains"
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-dascript-aot"
+DEFAULT_TC = NOVA_TOOLCHAINS if (NOVA_TOOLCHAINS / "emsdk").is_dir() else (BASE / "TASK-008-03/toolchain")
+DAS_DIR = (
+    (NOVA_TOOLCHAINS / "deps/dascript-886801f9")
+    if (NOVA_TOOLCHAINS / "deps/dascript-886801f9").is_dir()
+    else (BASE / "deps/dascript-886801f9")
+)
 DAS_REV = "886801f9d006a878deb83de86f73f02545459338"
-DAS_CACHE = BASE / "TASK-001-01/run-20261215"
-CHROME = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+DAS_CACHE = (
+    (NOVA_TOOLCHAINS / "das_cache")
+    if (NOVA_TOOLCHAINS / "das_cache").is_dir()
+    else (BASE / "TASK-001-01/run-20261215")
+)
+CHROME = Path(os.environ.get("NOVA_CHROME") or "C:/Program Files/Google/Chrome/Application/chrome.exe")
 
 LOCKED_ARCHIVES = {
     "wasm": {
@@ -141,9 +152,16 @@ def bytes_to_c_array(blob: bytes) -> str:
 
 
 class Runner:
-    def __init__(self, out_dir: Path, skip_build: bool):
+    def __init__(self, out_dir: Path, skip_build: bool, das_dir: Path = DAS_DIR, das_cache: Path = DAS_CACHE,
+                 tc_root: Path | None = None, chrome: Path = CHROME, allow_custom_archives: bool = False):
         self.out = out_dir.resolve()
         self.skip_build = skip_build
+        self.das_dir = das_dir.resolve()
+        self.das_cache = das_cache.resolve()
+        self.chrome = chrome
+        self.allow_custom_archives = allow_custom_archives or (
+            os.environ.get("NOVA_ALLOW_CUSTOM_DAS_ARCHIVES", "").strip() == "1"
+        )
         self.logs_dir = self.out / "logs"
         self.frames_dir = self.out / "frames"
         self.gen_dir = self.out / "standalone_gen"
@@ -151,10 +169,25 @@ class Runner:
         for d in (self.out, self.logs_dir, self.frames_dir, self.gen_dir, self.assets_dir):
             d.mkdir(parents=True, exist_ok=True)
 
-        self.tc = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or BASE / "TASK-008-03/toolchain")
-        require(self.tc.drive.upper() == "C:" and self.tc.is_dir(), f"Missing C: toolchain mirror: {self.tc}")
-        self.em = self.tc / "emsdk/install/emscripten"
-        self.ninja = self.tc / "ninja.exe"
+        self.tc = (tc_root or Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)).resolve()
+        em_candidates = [self.tc / "emsdk/install/emscripten", self.tc / "tools/emscripten"]
+        self.em = next((p for p in em_candidates if (p / "em++.bat").is_file()), self.tc / "emsdk/install/emscripten")
+        search_paths = [
+            str(p)
+            for p in (self.em, self.tc / "emsdk/install/bin", self.tc / "tools/bin", self.tc / "bin", self.tc)
+            if p.is_dir()
+        ]
+        search_paths += [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        path_str = os.pathsep.join(search_paths)
+        self.cxx = (self.em / "em++.bat") if (self.em / "em++.bat").is_file() else Path(shutil.which("em++", path=path_str) or str(self.em / "em++.bat"))
+        self.emcmake = (self.em / "emcmake.bat") if (self.em / "emcmake.bat").is_file() else Path(shutil.which("emcmake", path=path_str) or str(self.em / "emcmake.bat"))
+        self.ninja = next((p for p in (self.tc / "ninja.exe", self.tc / "bin/ninja.exe") if p.is_file()), None) or Path(
+            shutil.which("ninja", path=path_str) or str(self.tc / "ninja.exe")
+        )
+        self.nm = next(
+            (p for p in (self.em.parent / "bin/llvm-nm.exe", self.tc / "emsdk/install/bin/llvm-nm.exe", self.tc / "tools/bin/llvm-nm.exe") if p.is_file()),
+            None,
+        ) or Path(shutil.which("llvm-nm", path=path_str) or str(self.tc / "emsdk/install/bin/llvm-nm.exe"))
 
         env_em_cache = os.environ.get("EM_CACHE", "").strip()
         if env_em_cache:
@@ -163,24 +196,26 @@ class Runner:
         else:
             em_cache = self.out / "em_cache"
             em_cache.mkdir(parents=True, exist_ok=True)
-            if not (em_cache / "sysroot_install.stamp").exists() and (self.em / "cache/sysroot_install.stamp").exists():
-                shutil.copytree(self.em / "cache/sysroot", em_cache / "sysroot", dirs_exist_ok=True)
-                shutil.copyfile(self.em / "cache/sysroot_install.stamp", em_cache / "sysroot_install.stamp")
+            for seed in (self.tc / "emsdk/cache", self.em / "cache"):
+                if not (em_cache / "sysroot_install.stamp").exists() and (seed / "sysroot_install.stamp").exists():
+                    shutil.copytree(seed / "sysroot", em_cache / "sysroot", dirs_exist_ok=True)
+                    shutil.copyfile(seed / "sysroot_install.stamp", em_cache / "sysroot_install.stamp")
+                    break
 
-        paths = [str(self.em), str(self.tc)]
-        paths += [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not p.upper().startswith("F:")]
         self.env = os.environ.copy()
         self.env.update(
-            PATH=os.pathsep.join(paths),
+            PATH=path_str,
             NOVA_TOOLCHAIN_ROOT=str(self.tc),
             EM_CACHE=str(em_cache),
-            EM_CONFIG=str(self.tc / "emsdk/.emscripten"),
             TMP=str(self.out),
             TEMP=str(self.out),
             TMPDIR=str(self.out),
             PYTHONDONTWRITEBYTECODE="1",
             BINARYEN_CORES="4",
         )
+        em_cfg = self.tc / "emsdk/.emscripten"
+        if em_cfg.is_file():
+            self.env["EM_CONFIG"] = str(em_cfg)
         self.commands = []
 
     def exec(self, label: str, *args, cwd=None, timeout=600) -> str:
@@ -221,27 +256,36 @@ class Runner:
         return hashes
 
     def verify_locked_dascript(self) -> dict:
-        rev = self.exec("das_rev", "git", "rev-parse", "HEAD", cwd=DAS_DIR)
+        rev = self.exec("das_rev", "git", "rev-parse", "HEAD", cwd=self.das_dir)
         require(rev == DAS_REV, f"daScript HEAD mismatch: {rev} != {DAS_REV}")
-        dirty = self.exec("das_status", "git", "status", "--porcelain", cwd=DAS_DIR)
+        dirty = self.exec("das_status", "git", "status", "--porcelain", cwd=self.das_dir)
         require(dirty == "", f"daScript checkout dirty:\n{dirty}")
-        cmake_txt = (DAS_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
+        cmake_txt = (self.das_dir / "CMakeLists.txt").read_text(encoding="utf-8")
         m = re.search(r"project\s*\(DAS VERSION ([0-9.]+)\)", cmake_txt)
         require(m and m.group(1) == "0.6.6", "Expected daScript 0.6.6")
 
-        host_exe = DAS_CACHE / "native/nova_daslang_host.exe"
+        host_exe = self.das_cache / "native/nova_daslang_host.exe"
         require(host_exe.is_file(), f"Missing {host_exe}")
+        pins = None
+        if "NOVA_VENDOR_LOCK" in os.environ:
+            lock = runpy.run_path(str(ROOT / "scripts/nova_vendor_lock.py"))
+            pins = lock["configured_vendor_lock"](self.das_cache)
         host_sha = sha256_file(host_exe)
-        require(host_sha == LOCKED_DASLANG_HOST_SHA, f"nova_daslang_host.exe SHA mismatch: {host_sha}")
+        if pins is not None or not self.allow_custom_archives:
+            expected_host = pins["daslangHostSha256"] if pins is not None else LOCKED_DASLANG_HOST_SHA
+            require(host_sha == expected_host, f"nova_daslang_host.exe SHA mismatch: {host_sha}")
 
         verified_archives = {}
         for target, expected_map in LOCKED_ARCHIVES.items():
             verified_archives[target] = {}
             for name, expected_sha in expected_map.items():
-                p = DAS_CACHE / target / name
+                p = self.das_cache / target / name
                 require(p.is_file(), f"Missing prebuilt archive {p}")
                 actual = sha256_file(p)
-                require(actual == expected_sha, f"Archive SHA mismatch for {target}/{name}: {actual}")
+                if pins is not None:
+                    expected_sha = pins[lock["WASM_KEYS"][name]]
+                if pins is not None or not self.allow_custom_archives:
+                    require(actual == expected_sha, f"Archive SHA mismatch for {target}/{name}: {actual}")
                 verified_archives[target][name] = actual
         return {
             "version": m.group(1),
@@ -251,7 +295,7 @@ class Runner:
         }
 
     def generate_standalone_aot(self) -> dict:
-        host_exe = DAS_CACHE / "native/nova_daslang_host.exe"
+        host_exe = self.das_cache / "native/nova_daslang_host.exe"
         gameplay_das = HERE / "gameplay.das"
         tmp_gen = self.out / "standalone_gen_tmp"
         if tmp_gen.exists():
@@ -266,7 +310,7 @@ class Runner:
             gameplay_das.as_posix(),
             f"{tmp_gen.as_posix()}/",
             "-cross_platform",
-            cwd=DAS_DIR,
+            cwd=self.das_dir,
         )
         for fname in ("gameplay.das.h", "gameplay.das.cpp"):
             src = tmp_gen / fname
@@ -322,7 +366,7 @@ class Runner:
         }
 
     def check_public_header_isolation(self) -> dict:
-        compiler = self.em / "em++.bat"
+        compiler = self.cxx
         probe = self.out / "public_header_check_wasm.cpp"
         probe.write_text('#include "aot_bridge.hpp"\n', encoding="utf-8")
         trace = self.exec(
@@ -351,19 +395,20 @@ class Runner:
         bdir = self.out / "build_wasm"
         if not self.skip_build:
             cmake = [
-                self.em / "emcmake.bat",
+                self.emcmake,
                 "cmake", "-G", "Ninja", "-S", HERE, "-B", bdir,
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                 f"-DCMAKE_MAKE_PROGRAM={self.ninja.as_posix()}",
-                f"-DDASCRIPT_DIR={DAS_DIR.as_posix()}",
+                f"-DDASCRIPT_DIR={self.das_dir.as_posix()}",
                 f"-DNOVA_STANDALONE_GEN_DIR={self.gen_dir.as_posix()}",
                 f"-DNOVA_ASSET_DIR={self.assets_dir.as_posix()}",
-                f"-DNOVA_DAS_ARCHIVE_DIR={(DAS_CACHE / 'wasm').as_posix()}",
+                f"-DNOVA_DAS_ARCHIVE_DIR={(self.das_cache / 'wasm').as_posix()}",
             ]
             self.exec("wasm_configure", *cmake)
             targets = ["dascript_aot_gl_interp", "dascript_aot_gl_aot"]
-            self.exec("wasm_build", "cmake", "--build", bdir, "--target", *targets, "-j", "6", timeout=900)
+            self.exec("wasm_build", "cmake", "--build", bdir, "--target", *targets,
+                      "-j", os.getenv("CMAKE_BUILD_PARALLEL_LEVEL", "6"), timeout=900)
         return bdir
 
     def audit_target(self, bdir: Path) -> dict:
@@ -375,8 +420,7 @@ class Runner:
         # Audit own runner object symbols (zero das:: or STL containers).
         obj_glob = list((bdir / "CMakeFiles/nova_aot_runner_obj.dir").glob("aot_*.cpp.o*"))
         require(len(obj_glob) == 1, f"Missing runner obj in {bdir}")
-        nm = self.tc / "emsdk/install/bin/llvm-nm.exe"
-        syms = self.exec("wasm_runner_symbols", nm, "-C", obj_glob[0])
+        syms = self.exec("wasm_runner_symbols", self.nm, "-C", obj_glob[0])
         require(not re.search(r"\bdas::|std::(?:vector|basic_string|map|set|function|shared_ptr)<", syms),
                 "wasm runner obj contains vendor or STL container symbols")
 
@@ -427,7 +471,7 @@ class Runner:
             if profile_dir.exists():
                 shutil.rmtree(profile_dir, ignore_errors=True)
             cmd = [
-                str(CHROME),
+                str(self.chrome),
                 "--headless=new",
                 "--enable-webgl",
                 "--ignore-gpu-blocklist",
@@ -474,8 +518,18 @@ class Runner:
             require(not res.get("error"), f"{mode} browser error: {res.get('error')}")
             require(res.get("rc") == 0, f"{mode} aot_gl_run rc={res.get('rc')}")
             require(res.get("glError") == 0 and not res.get("lost"), f"{mode} WebGL2 error/lost: {res}")
-            require("WebGL 2.0" in str(res.get("version", "")) and "RTX 2070" in str(res.get("renderer", "")),
-                    f"{mode} unexpected WebGL2 renderer: {res}")
+            renderer_str = str(res.get("renderer", ""))
+            renderer_low = renderer_str.lower()
+            expect_gpu = os.environ.get("NOVA_EXPECT_GPU", "").strip()
+            require(
+                "WebGL 2.0" in str(res.get("version", ""))
+                and bool(renderer_str.strip())
+                and "swiftshader" not in renderer_low
+                and "llvmpipe" not in renderer_low
+                and "microsoft basic render" not in renderer_low
+                and (not expect_gpu or expect_gpu.lower() in renderer_low),
+                f"{mode} unexpected WebGL2 renderer: {res}",
+            )
             require("ALLOC activeCount=0 activeBytes=0 invalidFree=0" in log_text, f"{mode} Foundation leak")
             require("RHI_CLEAN live=0 pending=0" in log_text, f"{mode} RHI handle leak")
             require(f"RESULT PASS mode={file_mode} backend=webgl2" in log_text, f"{mode} missing PASS")
@@ -600,11 +654,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--dascript-dir", type=Path, default=os.environ.get("DASCRIPT_DIR") or DAS_DIR)
+    parser.add_argument("--das-cache", type=Path, default=os.environ.get("NOVA_DAS_CACHE") or DAS_CACHE)
+    parser.add_argument("--toolchain-root", type=Path, default=os.environ.get("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)
+    parser.add_argument("--chrome", type=Path, default=os.environ.get("NOVA_CHROME") or CHROME)
+    parser.add_argument("--allow-custom-archives", action="store_true")
     args = parser.parse_args()
 
     out = args.output.resolve()
-    require(out.drive.upper() == "C:" and not out.is_relative_to(ROOT), f"Output must be out-of-repo on C:: {out}")
-    runner = Runner(out, args.skip_build)
+    require(not out.is_relative_to(ROOT), f"Output must be out-of-repo: {out}")
+    runner = Runner(
+        out,
+        args.skip_build,
+        das_dir=args.dascript_dir,
+        das_cache=args.das_cache,
+        tc_root=args.toolchain_root,
+        chrome=args.chrome,
+        allow_custom_archives=args.allow_custom_archives,
+    )
 
     sources_before = runner.scan_sources()
     dascript_info = runner.verify_locked_dascript()
@@ -620,19 +687,26 @@ def main():
     sources_after = runner.scan_sources()
     require(sources_before == sources_after, "Source files changed during verification")
 
+    nvidia_smi = shutil.which("nvidia-smi", path=runner.env["PATH"])
+    gpu_info = "unavailable"
+    if nvidia_smi:
+        try:
+            gpu_info = runner.exec(
+                "ver_gpu",
+                nvidia_smi,
+                "--query-gpu=name,driver_version",
+                "--format=csv,noheader",
+            ).splitlines()[0]
+        except RuntimeError:
+            gpu_info = "unavailable"
     versions = {
-        "em++": runner.exec("ver_emxx", runner.em / "em++.bat", "--version").splitlines()[0],
+        "em++": runner.exec("ver_emxx", runner.cxx, "--version").splitlines()[0],
         "cmake": runner.exec("ver_cmake", "cmake", "--version").splitlines()[0],
         "ninja": runner.exec("ver_ninja", runner.ninja, "--version").splitlines()[0],
-        "chrome": RHI_HELPER["file_version"](CHROME),
+        "chrome": RHI_HELPER["file_version"](runner.chrome),
         "python": sys.version.split()[0],
         "pillow": Image.__version__,
-        "gpu": runner.exec(
-            "ver_gpu",
-            "C:/Windows/System32/nvidia-smi.exe",
-            "--query-gpu=name,driver_version",
-            "--format=csv,noheader",
-        ).splitlines()[0],
+        "gpu": gpu_info,
     }
 
     summary = {

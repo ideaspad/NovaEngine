@@ -86,11 +86,11 @@ struct SuiteResult {
     return vfx::CompileEffectAsset(assetDesc, alloc);
 }
 
-// SceneWorld::time.onStage trampoline driving fixed-step gameplay transform + VFX.
-void OnWorldStage(void* ctx, Stage stage) {
+// Timeline onStage trampoline driving fixed-step gameplay transform + VFX.
+void OnWorldStage(void* ctx, SceneStage stage) {
     FullWorld* fw = static_cast<FullWorld*>(ctx);
     if (fw == nullptr || !fw->alive || fw->activeWorldMgr == nullptr ||
-        fw->activeCounter == nullptr) {
+        fw->activeCounter == nullptr || !fw->timeline) {
         return;
     }
     CheckCounter& cc = *fw->activeCounter;
@@ -100,9 +100,9 @@ void OnWorldStage(void* ctx, Stage stage) {
         return;
     }
 
-    const uint64_t tick = scene->time.State().tick;
+    const uint64_t tick = fw->timeline->State().tick;
 
-    if (stage == Stage::FixedUpdate) {
+    if (stage == SceneStage::FixedUpdate) {
         // 1. Fixed-step periodic gameplay phase & event cadence (20-tick cycle).
         const uint64_t cycle = tick % 20u;
         if (cycle == 4u || cycle == 10u || cycle == 15u) {
@@ -127,7 +127,7 @@ void OnWorldStage(void* ctx, Stage stage) {
             fw->stepFailed = true;
             return;
         }
-    } else if (stage == Stage::PostUpdate) {
+    } else if (stage == SceneStage::PostUpdate) {
         // 3. Read refreshed world transforms from Scene Hierarchy and drive VFX.
         const HierarchyComponent* heroNode = scene->Tree().Get(fw->heroEntity);
         const HierarchyComponent* propNode = scene->Tree().Get(fw->propEntity);
@@ -200,8 +200,13 @@ void OnWorldStage(void* ctx, Stage stage) {
         cmd.amount = static_cast<int32_t>(10 + worldIndex * 3 + k);
         MW_CHECK(cc, initLog.Record(cmd).IsOk());
     }
-    MW_CHECK(cc, scene->time.Configure(hdr, initLog, false).IsOk());
-    scene->time.SetVelocity(static_cast<int32_t>(worldIndex + 1u));
+    fw.timeline = MakeUnique<Timeline>(fw.worldAlloc.Context(), fw.worldAlloc.Context());
+    MW_CHECK(cc, static_cast<bool>(fw.timeline));
+    if (!fw.timeline) {
+        return false;
+    }
+    MW_CHECK(cc, fw.timeline->Configure(hdr, initLog, false).IsOk());
+    fw.timeline->SetVelocity(static_cast<int32_t>(worldIndex + 1u));
 
     const uint64_t uuidHi = UINT64_C(0xA000000000000000) | (static_cast<uint64_t>(worldIndex + 1u) << 32u) |
                             (sessionGen & 0xFFFFFFFFu);
@@ -262,8 +267,8 @@ void OnWorldStage(void* ctx, Stage stage) {
         fw.vfxInstance = spawnVfx.Value();
     }
 
-    // Bind SceneWorld callbacks cleanly to this FullWorld.
-    scene->time.onStage = Callback<void(Stage)>(&OnWorldStage, &fw);
+    // Bind Timeline callbacks cleanly to this FullWorld.
+    fw.timeline->onStage = Callback<void(SceneStage)>(&OnWorldStage, &fw);
 
     fw.alive = true;
     return true;
@@ -282,7 +287,7 @@ void AdvanceFullWorldTick(FullWorld& fw, WorldManager& worldMgr, CheckCounter& c
 
     fw.activeWorldMgr = &worldMgr;
     fw.activeCounter = &cc;
-    auto stepRes = scene->time.StepFixedTicks(*scene, 1u);
+    auto stepRes = fw.timeline->StepFixedTicks(*scene, 1u);
     fw.activeWorldMgr = nullptr;
     fw.activeCounter = nullptr;
 
@@ -318,15 +323,18 @@ void AdvanceFullWorldTick(FullWorld& fw, WorldManager& worldMgr, CheckCounter& c
         }
     }
 
-    // 2. Unbind SceneWorld callbacks BEFORE stopping SceneWorld (CPP_STYLE §3).
+    // 2. Unbind Timeline & SceneWorld callbacks BEFORE stopping SceneWorld (CPP_STYLE §3).
+    if (fw.timeline) {
+        fw.timeline->onFact.Reset();
+        fw.timeline->onStage.Reset();
+        fw.timeline->onTick.Reset();
+    }
     if (scene != nullptr) {
-        scene->time.onFact.Reset();
-        scene->time.onStage.Reset();
-        scene->time.onTick.Reset();
         scene->onDestroy.Reset();
     }
 
-    // 3. Destroy all per-world owned subsystems (VFX).
+    // 3. Destroy all per-world owned subsystems (Timeline + VFX).
+    fw.timeline.Reset();
     if (fw.vfxSys) {
         fw.vfxSys->UnregisterOutput(vfx::OutputType::CanvasQuad);
         fw.vfxSys->UnregisterOutput(vfx::OutputType::CanvasTrail);
@@ -423,11 +431,11 @@ void DigestTickSnapshot(Sha256& hasher, uint64_t globalTick, const FullWorld* wo
             continue;
         }
         const SceneWorld* scene = worldMgr.Find(fw.key);
-        if (scene != nullptr) {
-            hasher.UpdateU64(scene->time.State().tick);
-            hasher.UpdateU32(static_cast<uint32_t>(scene->time.State().total));
-            hasher.UpdateU32(scene->time.State().random);
-            hasher.UpdateU32(static_cast<uint32_t>(scene->time.State().position));
+        if (scene != nullptr && fw.timeline) {
+            hasher.UpdateU64(fw.timeline->State().tick);
+            hasher.UpdateU32(static_cast<uint32_t>(fw.timeline->State().total));
+            hasher.UpdateU32(fw.timeline->State().random);
+            hasher.UpdateU32(static_cast<uint32_t>(fw.timeline->State().position));
             const HierarchyComponent* hNode = scene->Tree().Get(fw.heroEntity);
             const HierarchyComponent* pNode = scene->Tree().Get(fw.propEntity);
             if (hNode != nullptr) {
@@ -720,7 +728,7 @@ SuiteResult RunSuiteCrossWorldMatrix(uint64_t seed) noexcept {
             Array<uint8_t>(sharedAlloc.Context()),
         };
         for (size_t i = 0u; i < 4u; ++i) {
-            auto cRes = scene::Canonical(*worldMgr.Find(worlds[i].key), sharedAlloc.Context());
+            auto cRes = scene::Canonical(*worldMgr.Find(worlds[i].key), *worlds[i].timeline, sharedAlloc.Context());
             MW_CHECK(cc, cRes.IsOk());
             if (cRes.IsOk()) {
                 beforeCanonical[i] = std::move(cRes.Value());
@@ -760,7 +768,7 @@ SuiteResult RunSuiteCrossWorldMatrix(uint64_t seed) noexcept {
 
         // Verify ALL 4 worlds have IDENTICAL canonical bytes after the 12-pair cross-world attack matrix!
         for (size_t i = 0u; i < 4u; ++i) {
-            auto afterRes = scene::Canonical(*worldMgr.Find(worlds[i].key), sharedAlloc.Context());
+            auto afterRes = scene::Canonical(*worldMgr.Find(worlds[i].key), *worlds[i].timeline, sharedAlloc.Context());
             MW_CHECK(cc, afterRes.IsOk());
             if (afterRes.IsOk()) {
                 auto diffRes = scene::Compare(beforeCanonical[i].AsSpan(), afterRes.Value().AsSpan());

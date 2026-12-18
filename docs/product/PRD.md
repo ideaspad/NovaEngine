@@ -20,7 +20,7 @@
 
 ## 目标边界
 
-按 [ADR-0020](../adr/0020-core-scope.md) 聚焦 25 个领域。当前研发目标为[纯核心引擎独立复用](../architecture.md)。调用方负责规则、内容与界面绑定，核心负责确定性执行、资源生命周期、通用交互和绘制。按 [ADR-0022](../adr/0022-showcase-regression.md) 不随引擎维护内置工程及其配套专项。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品分验桌面与移动浏览器；各原生平台正式导出、运行壳与真机验收按目标分别留证）。小游戏平台与鸿蒙当前不纳入支持范围。
+按 [ADR-0020](../adr/0020-core-scope.md) 聚焦 25 个领域。当前研发目标为[纯核心引擎独立复用](../architecture.md)。调用方负责规则、内容与界面绑定，核心负责确定性执行、资源生命周期、通用交互和绘制。按 [ADR-0022](../adr/0022-showcase-regression.md) 不随引擎维护内置工程及其配套专项。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）、[ADR-0026](../adr/0026-native-graphics.md) 与 [ADR-0028](../adr/0028-android-vulkan11.md)，**Windows（Direct3D 12）、Android（GLES3 / Vulkan 1.1 及以上）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品分验桌面与移动浏览器；各原生平台正式导出、运行壳与真机验收按目标分别留证）。小游戏平台与鸿蒙当前不纳入支持范围。
 
 领域 17 自研动画退出，编号留空。保留固定步、表现与 UI 时钟、VFX 和项目自行更新的可见属性。存档与持久化系统已按 [ADR-0016](../adr/0016-drop-save.md) 移出。扩展通过公开模块接口接入。评审稿不承诺发布日期、市场覆盖率、线上逻辑发行许可或 SDK 支持年限。
 

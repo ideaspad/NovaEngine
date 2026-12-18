@@ -1,7 +1,9 @@
 #include "ui_window_stack.hpp"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <utility>
 
@@ -17,9 +19,20 @@ namespace {
 constexpr uint32_t kMaxScrollEntriesPerWindow = 8u;
 constexpr uint32_t kMaxTrackedPointers = 8u;
 constexpr uint32_t kMaxRequiredHitTargets = 8u;
+constexpr uint32_t kMaxInvalidationQueue = 8u;
+constexpr uint32_t kMaxActionQueue = 64u;
+constexpr uint32_t kMaxStepDedup = 64u;
 
 [[nodiscard]] Error MakeStackError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("UI.WindowStack"), StringView(message), position};
+}
+
+// Guards against std::string(nullptr, 0) UB when converting empty/null StringView to Rml::String.
+[[nodiscard]] Rml::String MakeRmlString(StringView sv) noexcept {
+    if (sv.Data() == nullptr || sv.Size() == 0u) {
+        return Rml::String();
+    }
+    return Rml::String(sv.Data(), sv.Size());
 }
 
 [[nodiscard]] uint32_t BumpGen(uint32_t gen) noexcept {
@@ -33,6 +46,21 @@ constexpr uint32_t kMaxRequiredHitTargets = 8u;
                           (static_cast<uint64_t>((slotIdx + 1u) & 0xFFFFu) << 32u);
     const uint64_t low = static_cast<uint64_t>(windowGen == 0u ? 1u : windowGen);
     return high | low;
+}
+
+[[nodiscard]] UiBridgeTextureInvalidationReason MapBridgeInvalidationReason(
+    UiTextureInvalidationReason reason) noexcept {
+    switch (reason) {
+        case UiTextureInvalidationReason::LocaleChanged:
+            return UiBridgeTextureInvalidationReason::LocaleChanged;
+        case UiTextureInvalidationReason::FontChanged:
+            return UiBridgeTextureInvalidationReason::FontChanged;
+        case UiTextureInvalidationReason::WindowClosed:
+        case UiTextureInvalidationReason::StackCleared:
+        case UiTextureInvalidationReason::StackShutdown:
+        default:
+            return UiBridgeTextureInvalidationReason::DocumentClosed;
+    }
 }
 
 [[nodiscard]] bool IsInteractiveTag(const Rml::String& tag) noexcept {
@@ -207,7 +235,7 @@ struct FocusResolution {
     if (doc == nullptr || id.IsEmpty()) {
         return nullptr;
     }
-    return doc->GetElementById(Rml::String(id.Data(), id.Size()));
+    return doc->GetElementById(MakeRmlString(id));
 }
 
 void AssignElementId(const Rml::Element* el, UiFixedText<64>& outId) noexcept {
@@ -221,8 +249,244 @@ void AssignElementId(const Rml::Element* el, UiFixedText<64>& outId) noexcept {
     }
 }
 
+void AssignNearestElementId(const Rml::Element* el, UiFixedText<64>& outId) noexcept {
+    outId.Clear();
+    const Rml::Element* cur = el;
+    while (cur != nullptr) {
+        const Rml::String& id = cur->GetId();
+        if (!id.empty()) {
+            outId.Assign(StringView(id.c_str(), id.size()));
+            return;
+        }
+        cur = cur->GetParentNode();
+    }
+}
+
 void FormatZIndex(int32_t value, char (&buf)[16]) noexcept {
     (void)snprintf(buf, sizeof(buf), "%d", static_cast<int>(value));
+}
+
+[[nodiscard]] bool IsValidUtf8NoNul(StringView s) noexcept {
+    const char* p = s.Data();
+    const size_t n = s.Size();
+    if (n == 0u) {
+        return true;
+    }
+    if (p == nullptr) {
+        return false;
+    }
+    size_t i = 0u;
+    while (i < n) {
+        const uint8_t b0 = static_cast<uint8_t>(p[i]);
+        if (b0 == 0x00u) {
+            return false;
+        }
+        if (b0 <= 0x7Fu) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= n) {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+            if ((b1 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2u;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= n) {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(p[i + 2u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if (b0 == 0xE0u && b1 < 0xA0u) {
+                return false;
+            }
+            if (b0 == 0xEDu && b1 >= 0xA0u) {
+                return false;
+            }
+            i += 3u;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= n) {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(p[i + 2u]);
+            const uint8_t b3 = static_cast<uint8_t>(p[i + 3u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if (b0 == 0xF0u && b1 < 0x90u) {
+                return false;
+            }
+            if (b0 == 0xF4u && b1 > 0x8Fu) {
+                return false;
+            }
+            i += 4u;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool AppendToArena(Array<char>& arena, StringView src, size_t& outOffset, size_t& outLen) noexcept {
+    outOffset = arena.Size();
+    outLen = src.Size();
+    if (outLen == 0u) {
+        return true;
+    }
+    if (src.Data() == nullptr) {
+        return false;
+    }
+    const size_t needed = outOffset + outLen;
+    if (needed < outOffset) {
+        return false;
+    }
+    if (needed > arena.Capacity()) {
+        size_t nextCap = arena.Capacity() == 0u ? 128u : arena.Capacity() * 2u;
+        while (nextCap < needed) {
+            if (nextCap > (static_cast<size_t>(-1) / 2u)) {
+                nextCap = needed;
+                break;
+            }
+            nextCap *= 2u;
+        }
+        if (!arena.Reserve(nextCap)) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < outLen; ++i) {
+        (void)arena.TryPushBack(src.Data()[i]);
+    }
+    return true;
+}
+
+// Injection-free plain text assignment: removes all existing child nodes and inserts a literal
+// Rml::ElementText node via CreateTextNode without running the RML/XML parser.
+void SetElementPlainText(Rml::ElementDocument* doc, Rml::Element* el, StringView utf8Text) noexcept {
+    if (el == nullptr) {
+        return;
+    }
+    if (el->GetTagName() == "#text") {
+        if (Rml::ElementText* textEl = rmlui_dynamic_cast<Rml::ElementText*>(el); textEl != nullptr) {
+            textEl->SetText(MakeRmlString(utf8Text));
+        }
+        return;
+    }
+    while (el->GetNumChildren(true) > 0) {
+        Rml::Element* child = el->GetChild(el->GetNumChildren(true) - 1);
+        if (child == nullptr) {
+            break;
+        }
+        Rml::ElementPtr removed = el->RemoveChild(child);
+        removed.reset();
+    }
+    if (utf8Text.Data() != nullptr && utf8Text.Size() > 0u && doc != nullptr) {
+        Rml::ElementPtr textNode = doc->CreateTextNode(MakeRmlString(utf8Text));
+        if (textNode) {
+            (void)el->AppendChild(std::move(textNode));
+        }
+    }
+}
+
+[[nodiscard]] bool ReadElementLocaleKey(const Rml::Element* el, UiFixedText<128>& outKey) noexcept {
+    outKey.Clear();
+    if (el == nullptr) {
+        return false;
+    }
+    static constexpr const char* kAttrNames[3] = {"data-l10n", "data-loc-key", "data-i18n"};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (el->HasAttribute(kAttrNames[i])) {
+            const Rml::String val = el->GetAttribute<Rml::String>(kAttrNames[i], Rml::String());
+            if (!val.empty()) {
+                outKey.Assign(StringView(val.c_str(), val.size()));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Safely unpacks Rml::Variant into UiActionArg without misaligned 8-byte GetReference<double/int64_t>
+// in locked RmlUi 6.1 Variant.inl on 32-bit wasm32.
+void DecodeRmlVariantArg(const Rml::Variant& v, UiActionArg& outArg) noexcept {
+    outArg = UiActionArg{};
+    switch (v.GetType()) {
+        case Rml::Variant::BOOL:
+            outArg.type = UiActionArgType::Bool;
+            outArg.boolValue = v.Get<bool>();
+            break;
+        case Rml::Variant::BYTE:
+        case Rml::Variant::CHAR:
+        case Rml::Variant::INT:
+            outArg.type = UiActionArgType::Int64;
+            outArg.intValue = static_cast<int64_t>(v.Get<int>());
+            break;
+        case Rml::Variant::UINT:
+            outArg.type = UiActionArgType::Int64;
+            outArg.intValue = static_cast<int64_t>(v.Get<unsigned int>());
+            break;
+        case Rml::Variant::INT64:
+        case Rml::Variant::UINT64: {
+            const Rml::String s = v.Get<Rml::String>();
+            char* endPtr = nullptr;
+            const long long parsed = strtoll(s.c_str(), &endPtr, 10);
+            outArg.type = UiActionArgType::Int64;
+            outArg.intValue = static_cast<int64_t>(parsed);
+            break;
+        }
+        case Rml::Variant::FLOAT: {
+            const double dv = static_cast<double>(v.Get<float>());
+            if (!isfinite(dv)) {
+                break;
+            }
+            const double rounded = floor(dv);
+            if (dv == rounded && dv >= -9007199254740992.0 && dv <= 9007199254740992.0) {
+                outArg.type = UiActionArgType::Int64;
+                outArg.intValue = static_cast<int64_t>(dv);
+                outArg.floatValue = dv;
+            } else {
+                outArg.type = UiActionArgType::Float64;
+                outArg.floatValue = dv;
+            }
+            break;
+        }
+        case Rml::Variant::DOUBLE: {
+            const Rml::String s = v.Get<Rml::String>();
+            char* endPtr = nullptr;
+            const double dv = strtod(s.c_str(), &endPtr);
+            if (!isfinite(dv)) {
+                break;
+            }
+            const double rounded = floor(dv);
+            if (dv == rounded && dv >= -9007199254740992.0 && dv <= 9007199254740992.0) {
+                outArg.type = UiActionArgType::Int64;
+                outArg.intValue = static_cast<int64_t>(dv);
+                outArg.floatValue = dv;
+            } else {
+                outArg.type = UiActionArgType::Float64;
+                outArg.floatValue = dv;
+            }
+            break;
+        }
+        case Rml::Variant::STRING: {
+            const Rml::String s = v.Get<Rml::String>();
+            outArg.type = UiActionArgType::Text;
+            outArg.textValue.Assign(StringView(s.c_str(), s.size()));
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 // Verifies an element in a live or isolated candidate document with full IsHitTarget semantics:
@@ -278,6 +542,8 @@ struct BackgroundPointerRecord {
     uint64_t downWorldKey = 0u;
 };
 
+// Dynamically allocated ONLY while a slot is Preparing/Active/Closing; freed to nullptr on Idle
+// so an empty UiWindowStack holds zero per-slot memory!
 struct WindowSlot {
     UiWindowState state = UiWindowState::Idle;
     uint32_t generation = 1u;
@@ -289,6 +555,7 @@ struct WindowSlot {
 
     UiFixedText<64> windowId{};
     UiWindowMode mode = UiWindowMode::Overlay;
+    bool isHudLayer = false;
     bool handleBackAction = true;
     bool closeOnBackdropClick = false;
     bool visible = false;
@@ -327,9 +594,9 @@ struct WindowSlot {
     Rml::SharedPtr<Rml::StyleSheetContainer> candidateSheet{};
 
     explicit WindowSlot(AllocatorContext alloc) noexcept : inlineRml(alloc), inlineStyle(alloc) {}
-    WindowSlot() noexcept = default;
 };
 
+// Dynamically allocated ONLY during an active BeginLocaleRefresh transaction; freed immediately on commit/rollback.
 struct StagedRefreshSlot {
     bool active = false;
     uint32_t slotIndex = 0u;
@@ -350,7 +617,57 @@ struct StagedRefreshSlot {
     Rml::SharedPtr<Rml::StyleSheetContainer> candidateSheet{};
 
     explicit StagedRefreshSlot(AllocatorContext alloc) noexcept : newInlineRml(alloc), newInlineStyle(alloc) {}
-    StagedRefreshSlot() noexcept = default;
+};
+
+struct DynamicField {
+    UiFixedText<64> name{};
+    UiFieldType kind = UiFieldType::Int32;
+    int32_t intValue = 0;
+    float floatValue = 0.0f;
+    bool boolValue = false;
+    String textValue;
+    bool hasLocaleKey = false;
+    UiFixedText<128> localeKey{};
+
+    explicit DynamicField(AllocatorContext alloc) noexcept : textValue(alloc) {}
+};
+
+struct DynamicAction {
+    UiFixedText<64> actionName{};
+    uint32_t actionId = 0u;
+    UiWindowStackImpl* owner = nullptr;
+};
+
+struct DynamicModel {
+    UiFixedText<64> name{};
+    Rml::DataModelConstructor constructor{};
+    Rml::DataModelHandle handle{};
+    Array<DynamicField*> fields;
+    Array<DynamicAction*> actions;
+
+    explicit DynamicModel(AllocatorContext alloc) noexcept : fields(alloc), actions(alloc) {}
+};
+
+struct StepDedupKey {
+    uint64_t targetTick = 0u;
+    UiFixedText<64> windowId{};
+    UiFixedText<64> actionName{};
+    UiFixedText<64> sourceElementId{};
+};
+
+struct PendingElementLocaleUpdate {
+    Rml::ElementDocument* doc = nullptr;
+    Rml::Element* element = nullptr;
+    size_t textOffset = 0u;
+    size_t textLen = 0u;
+    bool isCandidateDoc = false;
+};
+
+struct PendingFieldLocaleUpdate {
+    DynamicModel* model = nullptr;
+    DynamicField* field = nullptr;
+    size_t textOffset = 0u;
+    size_t textLen = 0u;
 };
 
 } // namespace
@@ -360,17 +677,29 @@ struct UiWindowStackImpl {
     UiSystem* ui = nullptr;
     UiContextHandle context{};
     UiWindowStackCallbacks callbacks{};
+    UiLocaleResolver localeResolver{};
     bool initialized = false;
     uint32_t stackGeneration = 1u;
     uint64_t interactionGeneration = 1u;
     uint64_t surfaceVersion = 1u;
     uint64_t worldKey = 1u;
+    uint64_t dispatchWorldKey = 1u;
+    uint64_t dispatchTargetTick = 0u;
+    uint64_t dispatchEntityRef = 0u;
+    uint64_t nextActionSequence = 1u;
     uint64_t stackMutationEpoch = 1u;
     uint64_t nextRequestSeq = 0u;
     uint64_t nextCloseRequestSeq = 0u;
     uint64_t nextDocumentVersion = 0u;
+    uint64_t textureInvalidationEpoch = 0u;
+    bool deferBeginHitValidation = false;
+    bool suppressCommitTextureInvalidation = false;
 
-    FixedArray<WindowSlot, UiWindowStack::kMaxWindowStackDepth> slots{};
+    // On-demand slot pointers (nullptr when Idle -> zero per-slot memory on empty stack!).
+    // Slot & document generations stay persistent across frees so stale handles are always caught.
+    FixedArray<WindowSlot*, UiWindowStack::kMaxWindowStackDepth> slotPtrs{};
+    FixedArray<uint32_t, UiWindowStack::kMaxWindowStackDepth> slotGenerations{};
+    FixedArray<uint32_t, UiWindowStack::kMaxWindowStackDepth> slotDocGenerations{};
     FixedArray<uint32_t, UiWindowStack::kMaxWindowStackDepth> order{};
     uint32_t count = 0u;
 
@@ -378,7 +707,7 @@ struct UiWindowStackImpl {
     int32_t cachedModalBarrierIndex = -1;
     int32_t cachedExclusiveBaseIndex = 0;
 
-    // Bounded pending reopen queue (indices into slots[] that are Preparing & waitingForOldClose).
+    // Bounded pending reopen queue (indices into slotPtrs[] that are Preparing & waitingForOldClose).
     FixedArray<uint32_t, UiWindowStack::kMaxPendingRequests> pendingReopenSlots{};
     uint32_t pendingReopenCount = 0u;
 
@@ -408,7 +737,7 @@ struct UiWindowStackImpl {
     // Tracks non-captured primary pointers pressed on empty background (to reject stale Up after modal pops!).
     FixedArray<BackgroundPointerRecord, kMaxTrackedPointers> bgPointers{};
 
-    // Active locale metadata & staged checked transaction state.
+    // Active locale metadata & on-demand staged checked transaction state (0 bytes when idle).
     UiFixedText<64> activeLocaleTag{};
     uint64_t activeLocaleGeneration = 0u;
     bool hasPendingRefresh = false;
@@ -422,18 +751,77 @@ struct UiWindowStackImpl {
     UiFixedText<64> stagedLocaleTag{};
     uint64_t stagedLocaleGeneration = 0u;
     UiImeState stagedImeState{};
-    FixedArray<StagedRefreshSlot, UiWindowStack::kMaxWindowStackDepth> staged{};
+    StagedRefreshSlot* stagedSlots = nullptr;
+    uint32_t stagedCapacity = 0u;
     uint32_t stagedCount = 0u;
+
+    // Bounded external-texture invalidation event ring (zero heap allocations during close/pop!).
+    FixedArray<UiTextureInvalidationEvent, kMaxInvalidationQueue> invalidationQueue{};
+    uint32_t invalidationCount = 0u;
+
+    // On-demand dynamic UiDataModel & UiActionEvent queues (0 bytes when unused!).
+    Array<DynamicModel*> dynamicModels;
+    Array<UiActionEvent> actionQueue;
+    Array<StepDedupKey> stepDedup;
 
     UiWindowStackStats stats{};
 
-    explicit UiWindowStackImpl(AllocatorContext alloc) noexcept : allocator(alloc) {
+    explicit UiWindowStackImpl(AllocatorContext alloc) noexcept
+        : allocator(alloc), dynamicModels(alloc), actionQueue(alloc), stepDedup(alloc) {
         for (uint32_t i = 0; i < UiWindowStack::kMaxWindowStackDepth; ++i) {
-            slots[i].inlineRml = String(alloc);
-            slots[i].inlineStyle = String(alloc);
-            staged[i].newInlineRml = String(alloc);
-            staged[i].newInlineStyle = String(alloc);
+            slotPtrs[i] = nullptr;
+            slotGenerations[i] = 1u;
+            slotDocGenerations[i] = 1u;
         }
+    }
+
+    [[nodiscard]] WindowSlot* AllocateWindowSlot(uint32_t slotIdx) noexcept {
+        if (slotIdx >= UiWindowStack::kMaxWindowStackDepth || slotPtrs[slotIdx] != nullptr) {
+            return nullptr;
+        }
+        void* mem = allocator.AllocateRaw(sizeof(WindowSlot), alignof(WindowSlot));
+        if (mem == nullptr) {
+            return nullptr;
+        }
+        WindowSlot* ws = ::new (mem) WindowSlot(allocator);
+        ws->generation = slotGenerations[slotIdx];
+        ws->documentGeneration = slotDocGenerations[slotIdx];
+        slotPtrs[slotIdx] = ws;
+        return ws;
+    }
+
+    [[nodiscard]] bool AllocateStagedSlots(uint32_t needed) noexcept {
+        FreeStagedSlots();
+        if (needed == 0u) {
+            return true;
+        }
+        void* mem = allocator.AllocateRaw(sizeof(StagedRefreshSlot) * static_cast<size_t>(needed),
+                                          alignof(StagedRefreshSlot));
+        if (mem == nullptr) {
+            return false;
+        }
+        stagedSlots = static_cast<StagedRefreshSlot*>(mem);
+        stagedCapacity = needed;
+        for (uint32_t i = 0u; i < needed; ++i) {
+            ::new (&stagedSlots[i]) StagedRefreshSlot(allocator);
+        }
+        return true;
+    }
+
+    void FreeStagedSlots() noexcept {
+        if (stagedSlots == nullptr) {
+            stagedCapacity = 0u;
+            stagedCount = 0u;
+            return;
+        }
+        for (uint32_t i = 0u; i < stagedCapacity; ++i) {
+            stagedSlots[i].~StagedRefreshSlot();
+        }
+        allocator.DeallocateRaw(stagedSlots, sizeof(StagedRefreshSlot) * static_cast<size_t>(stagedCapacity),
+                                alignof(StagedRefreshSlot));
+        stagedSlots = nullptr;
+        stagedCapacity = 0u;
+        stagedCount = 0u;
     }
 
     [[nodiscard]] Rml::Context* ResolveLiveRmlContext() noexcept {
@@ -450,31 +838,66 @@ struct UiWindowStackImpl {
         return UiWindowStackBridge::GetRmlContextConst(*ui, context);
     }
 
+    void EmitTextureInvalidation(UiTextureInvalidationReason reason, UiWindowHandle handle,
+                                 StringView windowId) noexcept {
+        ++textureInvalidationEpoch;
+        ++stats.textureInvalidationCount;
+
+        UiTextureInvalidationEvent ev{};
+        ev.reason = reason;
+        ev.invalidationEpoch = textureInvalidationEpoch;
+        ev.localeGeneration = activeLocaleGeneration;
+        ev.surfaceVersion = surfaceVersion;
+        ev.worldKey = worldKey;
+        ev.windowHandle = handle;
+        ev.windowId.Assign(windowId);
+        ev.context = context;
+
+        if (invalidationCount < kMaxInvalidationQueue) {
+            invalidationQueue[invalidationCount++] = ev;
+        } else {
+            for (uint32_t i = 0u; i + 1u < kMaxInvalidationQueue; ++i) {
+                invalidationQueue[i] = invalidationQueue[i + 1u];
+            }
+            invalidationQueue[kMaxInvalidationQueue - 1u] = ev;
+        }
+
+        if (callbacks.onExternalTextureInvalidated != nullptr) {
+            callbacks.onExternalTextureInvalidated(callbacks.userData, ev);
+        }
+        if (ui != nullptr && ui->IsInitialized()) {
+            ui->NotifyExternalTextureInvalidation(rhi::TextureHandle{}, MapBridgeInvalidationReason(reason));
+        }
+    }
+
     void UpdateResourcePeaks() noexcept {
         uint32_t activeDocs = 0u;
         uint32_t activeSubs = 0u;
         uint32_t pendingReqs = 0u;
         uint32_t inFlightCand = 0u;
         for (uint32_t i = 0; i < UiWindowStack::kMaxWindowStackDepth; ++i) {
-            const WindowSlot& ws = slots[i];
-            if (ws.state == UiWindowState::Active || ws.state == UiWindowState::Closing) {
-                if (ws.document != nullptr) {
+            const WindowSlot* ws = slotPtrs[i];
+            if (ws == nullptr) {
+                continue;
+            }
+            if (ws->state == UiWindowState::Active || ws->state == UiWindowState::Closing) {
+                if (ws->document != nullptr) {
                     ++activeDocs;
                 }
             }
-            if (ws.state == UiWindowState::Active && ws.subscriptionsActive) {
+            if (ws->state == UiWindowState::Active && ws->subscriptionsActive) {
                 ++activeSubs;
             }
-            if (ws.state == UiWindowState::Preparing || ws.state == UiWindowState::Closing) {
+            if (ws->state == UiWindowState::Preparing || ws->state == UiWindowState::Closing) {
                 ++pendingReqs;
             }
-            if (ws.state == UiWindowState::Preparing && ws.candidateDocument != nullptr) {
+            if (ws->state == UiWindowState::Preparing && ws->candidateDocument != nullptr) {
                 ++inFlightCand;
             }
         }
-        if (hasPendingRefresh && !stagedInvalidated) {
+        if (hasPendingRefresh && !stagedInvalidated && stagedSlots != nullptr) {
             for (uint32_t i = 0; i < stagedCount; ++i) {
-                if (staged[i].active && staged[i].candidateDoc != nullptr) {
+                if (stagedSlots[i].active && stagedSlots[i].candidateDoc != nullptr) {
                     ++inFlightCand;
                 }
             }
@@ -502,14 +925,14 @@ struct UiWindowStackImpl {
         int32_t newBarrier = -1;
         int32_t newExclusive = 0;
         for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
-            const WindowSlot& ws = slots[order[static_cast<uint32_t>(i)]];
-            if (ws.state != UiWindowState::Active && ws.state != UiWindowState::Closing) {
+            const WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(i)]];
+            if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing)) {
                 continue;
             }
-            if (newBarrier < 0 && (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive)) {
+            if (newBarrier < 0 && (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive)) {
                 newBarrier = i;
             }
-            if (ws.mode == UiWindowMode::Exclusive) {
+            if (ws->mode == UiWindowMode::Exclusive) {
                 newExclusive = i;
                 break;
             }
@@ -522,14 +945,46 @@ struct UiWindowStackImpl {
         }
     }
 
+    [[nodiscard]] bool HasOtherHudSlot(StringView ignoreWindowId = StringView()) const noexcept {
+        for (uint32_t i = 0u; i < UiWindowStack::kMaxWindowStackDepth; ++i) {
+            const WindowSlot* ws = slotPtrs[i];
+            if (ws == nullptr || !ws->isHudLayer) {
+                continue;
+            }
+            if (!ignoreWindowId.IsEmpty() && ws->state == UiWindowState::Closing &&
+                ws->windowId.Equals(ignoreWindowId)) {
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool HasActiveHudSlot() const noexcept {
+        return count > 0u && slotPtrs[order[0u]] != nullptr && slotPtrs[order[0u]]->isHudLayer;
+    }
+
     [[nodiscard]] int32_t FindOrderIndexById(StringView windowId) const noexcept {
         if (windowId.IsEmpty()) {
             return -1;
         }
         for (uint32_t i = 0; i < count; ++i) {
-            const WindowSlot& ws = slots[order[i]];
-            if ((ws.state == UiWindowState::Active || ws.state == UiWindowState::Closing) &&
-                ws.windowId.Equals(windowId)) {
+            const WindowSlot* ws = slotPtrs[order[i]];
+            if (ws != nullptr && (ws->state == UiWindowState::Active || ws->state == UiWindowState::Closing) &&
+                ws->windowId.Equals(windowId)) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    }
+
+    [[nodiscard]] int32_t FindOrderIndexByDocument(const Rml::ElementDocument* doc) const noexcept {
+        if (doc == nullptr) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const WindowSlot* ws = slotPtrs[order[i]];
+            if (ws != nullptr && ws->document == doc) {
                 return static_cast<int32_t>(i);
             }
         }
@@ -541,7 +996,8 @@ struct UiWindowStackImpl {
             return -1;
         }
         for (uint32_t i = 0; i < UiWindowStack::kMaxWindowStackDepth; ++i) {
-            if (slots[i].state == UiWindowState::Preparing && slots[i].windowId.Equals(windowId)) {
+            const WindowSlot* ws = slotPtrs[i];
+            if (ws != nullptr && ws->state == UiWindowState::Preparing && ws->windowId.Equals(windowId)) {
                 return static_cast<int32_t>(i);
             }
         }
@@ -554,9 +1010,9 @@ struct UiWindowStackImpl {
             return -1;
         }
         const uint32_t slotIdx = handle.slot - 1u;
-        const WindowSlot& ws = slots[slotIdx];
-        if ((ws.state != UiWindowState::Active && ws.state != UiWindowState::Closing) ||
-            ws.generation != handle.generation) {
+        const WindowSlot* ws = slotPtrs[slotIdx];
+        if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing) ||
+            ws->generation != handle.generation) {
             return -1;
         }
         for (uint32_t i = 0; i < count; ++i) {
@@ -573,8 +1029,8 @@ struct UiWindowStackImpl {
             return -1;
         }
         const uint32_t slotIdx = handle.slot - 1u;
-        const WindowSlot& ws = slots[slotIdx];
-        if (ws.state == UiWindowState::Preparing && ws.generation == handle.generation) {
+        const WindowSlot* ws = slotPtrs[slotIdx];
+        if (ws != nullptr && ws->state == UiWindowState::Preparing && ws->generation == handle.generation) {
             return static_cast<int32_t>(slotIdx);
         }
         return -1;
@@ -582,7 +1038,7 @@ struct UiWindowStackImpl {
 
     [[nodiscard]] uint32_t FindFreeSlot() const noexcept {
         for (uint32_t i = 0; i < UiWindowStack::kMaxWindowStackDepth; ++i) {
-            if (slots[i].state == UiWindowState::Idle) {
+            if (slotPtrs[i] == nullptr) {
                 return i;
             }
         }
@@ -601,55 +1057,34 @@ struct UiWindowStackImpl {
         }
     }
 
-    void ClearWindowSlotToIdle(WindowSlot& ws, Rml::Context* rmlCtx) noexcept {
-        if (ws.candidateDocument != nullptr) {
+    void ClearWindowSlotToIdle(uint32_t slotIdx, Rml::Context* rmlCtx) noexcept {
+        if (slotIdx >= UiWindowStack::kMaxWindowStackDepth) {
+            return;
+        }
+        WindowSlot* ws = slotPtrs[slotIdx];
+        if (ws == nullptr) {
+            return;
+        }
+        if (ws->candidateDocument != nullptr) {
             if (rmlCtx != nullptr) {
-                rmlCtx->UnfocusDocument(ws.candidateDocument);
-                ws.candidateDocument->Close();
+                rmlCtx->UnfocusDocument(ws->candidateDocument);
+                ws->candidateDocument->Close();
             }
-            ws.candidateDocument = nullptr;
+            ws->candidateDocument = nullptr;
         }
-        ws.candidateSheet.reset();
-        if (ws.document != nullptr) {
+        ws->candidateSheet.reset();
+        if (ws->document != nullptr) {
             if (rmlCtx != nullptr) {
-                rmlCtx->UnfocusDocument(ws.document);
-                ws.document->Close();
+                rmlCtx->UnfocusDocument(ws->document);
+                ws->document->Close();
             }
-            ws.document = nullptr;
+            ws->document = nullptr;
         }
-        ws.state = UiWindowState::Idle;
-        ws.visible = false;
-        ws.acceptingActions = false;
-        ws.subscriptionsActive = false;
-        ws.waitingForOldClose = false;
-        ws.autoActivateOnOldClose = false;
-        ws.payloadReady = false;
-        ws.waitCloseSlot = 0u;
-        ws.waitCloseGen = 0u;
-        ws.generation = BumpGen(ws.generation);
-        ws.documentGeneration = BumpGen(ws.documentGeneration);
-        ws.requestSeq = 0u;
-        ws.closeRequestSeq = 0u;
-        ws.documentVersion = 0u;
-        ws.targetId = 0u;
-        ws.windowId.Clear();
-        ws.rmlPath.Clear();
-        ws.inlineRml.Release();
-        ws.stylePath.Clear();
-        ws.inlineStyle.Release();
-        ws.defaultFocusElementId.Clear();
-        ws.backdropElementId.Clear();
-        ws.savedFocusElementId.Clear();
-        ws.savedFocusWasRoot = false;
-        ws.requiredHitCount = 0u;
-        for (uint32_t k = 0; k < kMaxRequiredHitTargets; ++k) {
-            ws.requiredHitIds[k].Clear();
-        }
-        ws.savedScrollLeft = 0.0f;
-        ws.savedScrollTop = 0.0f;
-        for (uint32_t k = 0; k < kMaxScrollEntriesPerWindow; ++k) {
-            ws.trackedScrolls[k] = ScrollRecord{};
-        }
+        slotGenerations[slotIdx] = BumpGen(ws->generation);
+        slotDocGenerations[slotIdx] = BumpGen(ws->documentGeneration);
+        slotPtrs[slotIdx] = nullptr;
+        ws->~WindowSlot();
+        allocator.DeallocateRaw(ws, sizeof(WindowSlot), alignof(WindowSlot));
     }
 
     void MarkBackgroundPointersCanceled() noexcept {
@@ -719,7 +1154,7 @@ struct UiWindowStackImpl {
         }
         const uint64_t errBefore = UiWindowStackBridge::GetSystemErrorCount(*ui);
         Rml::SharedPtr<Rml::StyleSheetContainer> sheet =
-            Rml::Factory::InstanceStyleSheetString(Rml::String(cssView.Data(), cssView.Size()));
+            Rml::Factory::InstanceStyleSheetString(MakeRmlString(cssView));
         if (!sheet || UiWindowStackBridge::GetSystemErrorCount(*ui) > errBefore) {
             UiWindowStackBridge::RecordMalformedStyleRejection(*ui, context);
             return Result<Rml::SharedPtr<Rml::StyleSheetContainer>>::Failure(
@@ -755,15 +1190,14 @@ struct UiWindowStackImpl {
             }
         }
 
-        const Result<void> cssValid = UiWindowStackBridge::ValidateRmlStylesheets(*ui, context, rmlView);
+        const Result<void> cssValid = UiWindowStackBridge::ValidateRmlStylesheets(*ui, context, rmlView, sourceUrl);
         if (cssValid.IsErr()) {
             return Result<Rml::ElementDocument*>::Failure(cssValid.GetError());
         }
 
         Rml::Factory::ClearStyleSheetCache();
         const uint64_t errBefore = UiWindowStackBridge::GetSystemErrorCount(*ui);
-        Rml::ElementDocument* doc = rmlCtx->LoadDocumentFromMemory(
-            Rml::String(rmlView.Data(), rmlView.Size()), Rml::String(sourceUrl.Data(), sourceUrl.Size()));
+        Rml::ElementDocument* doc = rmlCtx->LoadDocumentFromMemory(MakeRmlString(rmlView), MakeRmlString(sourceUrl));
         if (doc == nullptr || UiWindowStackBridge::GetSystemErrorCount(*ui) > errBefore) {
             if (doc != nullptr) {
                 doc->Close();
@@ -777,6 +1211,48 @@ struct UiWindowStackImpl {
         doc->UpdateDocument();
         ++stats.documentRebuildCount;
         return Result<Rml::ElementDocument*>::Success(doc);
+    }
+
+    void ApplyBestEffortInitialLocalization(Rml::ElementDocument* doc) noexcept {
+        if (doc == nullptr || localeResolver.resolveText == nullptr || activeLocaleTag.IsEmpty()) {
+            return;
+        }
+        Array<Rml::Element*> stack(allocator);
+        if (!stack.Reserve(32u)) {
+            return;
+        }
+        bool anyChanged = false;
+        (void)stack.TryPushBack(doc);
+        while (!stack.IsEmpty()) {
+            Rml::Element* cur = stack.Data()[stack.Size() - 1u];
+            stack.PopBack();
+            if (cur == nullptr) {
+                continue;
+            }
+            UiFixedText<128> key{};
+            if (ReadElementLocaleKey(cur, key)) {
+                StringView resolved{};
+                if (localeResolver.resolveText(localeResolver.userData, activeLocaleTag.View(), key.View(), resolved)) {
+                    SetElementPlainText(doc, cur, resolved);
+                    anyChanged = true;
+                }
+            }
+            const int childCount = cur->GetNumChildren(false);
+            for (int i = childCount - 1; i >= 0; --i) {
+                Rml::Element* child = cur->GetChild(i);
+                if (child != nullptr && child->GetTagName() != "#text") {
+                    if (stack.Size() >= stack.Capacity()) {
+                        if (!stack.Reserve(stack.Capacity() * 2u + 16u)) {
+                            break;
+                        }
+                    }
+                    (void)stack.TryPushBack(child);
+                }
+            }
+        }
+        if (anyChanged) {
+            doc->UpdateDocument();
+        }
     }
 
     void SaveScrollState(WindowSlot& ws) noexcept {
@@ -883,22 +1359,23 @@ struct UiWindowStackImpl {
         const int32_t exclusiveBase = cachedExclusiveBaseIndex;
         const int32_t barrierIdx = cachedModalBarrierIndex;
         for (uint32_t i = 0; i < count; ++i) {
-            WindowSlot& ws = slots[order[i]];
-            if ((ws.state != UiWindowState::Active && ws.state != UiWindowState::Closing) || ws.document == nullptr) {
+            WindowSlot* ws = slotPtrs[order[i]];
+            if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing) ||
+                ws->document == nullptr) {
                 continue;
             }
             const bool shouldShow = static_cast<int32_t>(i) >= exclusiveBase;
-            ws.visible = shouldShow;
+            ws->visible = shouldShow;
             char zBuf[16]{};
             FormatZIndex(100 + static_cast<int32_t>(i) * 10, zBuf);
-            ws.document->SetProperty("z-index", Rml::String(zBuf));
+            ws->document->SetProperty("z-index", Rml::String(zBuf));
             if (shouldShow) {
                 const bool rmlModal =
                     (barrierIdx >= 0 && static_cast<int32_t>(i) == barrierIdx && i + 1u == count);
-                ws.document->Show(rmlModal ? Rml::ModalFlag::Modal : Rml::ModalFlag::None, Rml::FocusFlag::None);
-                ws.document->PullToFront();
+                ws->document->Show(rmlModal ? Rml::ModalFlag::Modal : Rml::ModalFlag::None, Rml::FocusFlag::None);
+                ws->document->PullToFront();
             } else {
-                ws.document->Hide();
+                ws->document->Hide();
             }
         }
     }
@@ -914,15 +1391,18 @@ struct UiWindowStackImpl {
             UiWindowStackBridge::SyncContextState(*ui, context, nullptr, false, StringView(), nullptr, markDirty, false);
             return;
         }
-        const WindowSlot& topWs = slots[order[count - 1u]];
+        const WindowSlot* topWs = slotPtrs[order[count - 1u]];
         const int32_t barrierIdx = cachedModalBarrierIndex;
         StringView backdropId{};
         if (barrierIdx >= 0) {
-            backdropId = slots[order[static_cast<uint32_t>(barrierIdx)]].backdropElementId.View();
+            const WindowSlot* bws = slotPtrs[order[static_cast<uint32_t>(barrierIdx)]];
+            if (bws != nullptr) {
+                backdropId = bws->backdropElementId.View();
+            }
         }
         Rml::Element* liveFocus = rmlCtx != nullptr ? rmlCtx->GetFocusElement() : nullptr;
-        UiWindowStackBridge::SyncContextState(*ui, context, topWs.document, barrierIdx >= 0, backdropId, liveFocus,
-                                              markDirty, true);
+        UiWindowStackBridge::SyncContextState(*ui, context, topWs != nullptr ? topWs->document : nullptr,
+                                              barrierIdx >= 0, backdropId, liveFocus, markDirty, true);
     }
 
     [[nodiscard]] FocusResolution ResolveFocusTarget(WindowSlot& ws, bool preferSaved) noexcept {
@@ -1003,10 +1483,10 @@ struct UiWindowStackImpl {
             }
         }
         for (uint32_t i = 0; i < count; ++i) {
-            WindowSlot& cur = slots[order[i]];
-            if ((cur.state == UiWindowState::Active || cur.state == UiWindowState::Closing) && cur.visible &&
-                cur.document != nullptr) {
-                cur.document->PullToFront();
+            WindowSlot* cur = slotPtrs[order[i]];
+            if (cur != nullptr && (cur->state == UiWindowState::Active || cur->state == UiWindowState::Closing) &&
+                cur->visible && cur->document != nullptr) {
+                cur->document->PullToFront();
             }
         }
     }
@@ -1019,11 +1499,11 @@ struct UiWindowStackImpl {
             return;
         }
         for (int32_t i = static_cast<int32_t>(count) - 1; i >= 0; --i) {
-            WindowSlot& ws = slots[order[static_cast<uint32_t>(i)]];
-            if (ws.state == UiWindowState::Active && ws.visible && ws.document != nullptr) {
-                const FocusResolution res = ResolveFocusTarget(ws, preferSaved);
+            WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(i)]];
+            if (ws != nullptr && ws->state == UiWindowState::Active && ws->visible && ws->document != nullptr) {
+                const FocusResolution res = ResolveFocusTarget(*ws, preferSaved);
                 if (res.element != nullptr) {
-                    ApplyFocusToWindow(rmlCtx, ws, res.element, res.kind, preferSaved);
+                    ApplyFocusToWindow(rmlCtx, *ws, res.element, res.kind, preferSaved);
                     return;
                 }
             }
@@ -1031,6 +1511,29 @@ struct UiWindowStackImpl {
         focusedWindowId.Clear();
         focusedElementId.Clear();
         focusedOnRoot = false;
+    }
+
+    void RestoreFocusPreservingWindow(Rml::Context* rmlCtx, StringView preferredWindowId, bool preferSaved) noexcept {
+        if (rmlCtx == nullptr || count == 0u) {
+            focusedWindowId.Clear();
+            focusedElementId.Clear();
+            focusedOnRoot = false;
+            return;
+        }
+        if (!preferredWindowId.IsEmpty()) {
+            const int32_t prefIdx = FindOrderIndexById(preferredWindowId);
+            if (prefIdx >= 0 && (cachedModalBarrierIndex < 0 || prefIdx >= cachedModalBarrierIndex)) {
+                WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(prefIdx)]];
+                if (ws != nullptr && ws->state == UiWindowState::Active && ws->visible && ws->document != nullptr) {
+                    const FocusResolution res = ResolveFocusTarget(*ws, preferSaved);
+                    if (res.element != nullptr) {
+                        ApplyFocusToWindow(rmlCtx, *ws, res.element, res.kind, preferSaved);
+                        return;
+                    }
+                }
+            }
+        }
+        RestoreFocusToTopVisible(rmlCtx, preferSaved);
     }
 
     struct HitTestOutcome {
@@ -1042,7 +1545,8 @@ struct UiWindowStackImpl {
         uint64_t targetId = 0u;
     };
 
-    [[nodiscard]] HitTestOutcome HitTestAllowed(Rml::Context* rmlCtx, int32_t x, int32_t y) noexcept {
+    [[nodiscard]] HitTestOutcome HitTestAllowed(Rml::Context* rmlCtx, int32_t x, int32_t y,
+                                                 bool checkBackdrop = false) noexcept {
         HitTestOutcome out{};
         if (rmlCtx == nullptr || count == 0u) {
             return out;
@@ -1057,100 +1561,133 @@ struct UiWindowStackImpl {
         const int32_t minIdx = barrierIdx >= 0 ? barrierIdx : 0;
 
         for (int32_t i = static_cast<int32_t>(count) - 1; i >= minIdx; --i) {
-            WindowSlot& ws = slots[order[static_cast<uint32_t>(i)]];
-            if ((ws.state != UiWindowState::Active && ws.state != UiWindowState::Closing) || !ws.visible ||
-                ws.document == nullptr) {
+            WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(i)]];
+            if (ws == nullptr || (ws->state != UiWindowState::Active && ws->state != UiWindowState::Closing) ||
+                !ws->visible || ws->document == nullptr) {
                 continue;
             }
             // Closing windows stop accepting new actions while keeping their modal barrier!
-            if (ws.state == UiWindowState::Closing || !ws.acceptingActions) {
-                if (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive) {
+            if (ws->state == UiWindowState::Closing || !ws->acceptingActions) {
+                if (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive) {
                     out.orderIndex = i;
                     out.element = nullptr;
                     out.blockedByModal = true;
-                    out.hitBackdrop = true;
-                    out.targetId = ws.targetId;
+                    out.hitBackdrop = false;
+                    out.targetId = ws->targetId;
                     return out;
                 }
                 continue;
             }
 
             Rml::Element* hit =
-                rmlCtx->GetElementAtPoint(Rml::Vector2f(static_cast<float>(x), static_cast<float>(y)), nullptr, ws.document);
+                rmlCtx->GetElementAtPoint(Rml::Vector2f(static_cast<float>(x), static_cast<float>(y)), nullptr,
+                                          ws->document);
             if (hit != nullptr && !IsElementVisibleAndInteractiveChain(hit)) {
                 UiWindowStackBridge::RecordHiddenClickRejection(*ui, context);
                 hit = nullptr;
             }
-            if (hit != nullptr && hit != ws.document && IsPointClippedByAncestorsOrViewport(hit, x, y, vpW, vpH)) {
+            bool clippedOnThisLayer = false;
+            if (hit != nullptr && hit != ws->document && IsPointClippedByAncestorsOrViewport(hit, x, y, vpW, vpH)) {
                 ++stats.clippedHitRejections;
                 out.clippedOut = true;
+                clippedOnThisLayer = true;
                 hit = nullptr;
             }
-            const bool isBackdrop =
-                hit != nullptr && !ws.backdropElementId.IsEmpty() &&
-                StringView(hit->GetId().c_str(), hit->GetId().size()) == ws.backdropElementId.View();
+            bool isBackdrop =
+                hit != nullptr && !ws->backdropElementId.IsEmpty() &&
+                StringView(hit->GetId().c_str(), hit->GetId().size()) == ws->backdropElementId.View();
+            // RmlUi can already have discarded the clipped control and returned its
+            // backdrop. Check that subtree only on a potential modal dismissal.
+            if (checkBackdrop && isBackdrop && ws->mode != UiWindowMode::Overlay && ws->closeOnBackdropClick) {
+                Rml::Element* child = hit->GetFirstChild();
+                while (child != nullptr) {
+                    if (IsInteractiveTag(child->GetTagName()) && IsElementVisibleAndInteractiveChain(child) &&
+                        child->IsPointWithinElement(Rml::Vector2f(static_cast<float>(x), static_cast<float>(y))) &&
+                        IsPointClippedByAncestorsOrViewport(child, x, y, vpW, vpH)) {
+                        ++stats.clippedHitRejections;
+                        out.clippedOut = true;
+                        clippedOnThisLayer = true;
+                        isBackdrop = false;
+                        hit = nullptr;
+                        break;
+                    }
+                    if (child->GetFirstChild() != nullptr) {
+                        child = child->GetFirstChild();
+                        continue;
+                    }
+                    while (child != hit && child->GetNextSibling() == nullptr) {
+                        child = child->GetParentNode();
+                    }
+                    child = child == hit ? nullptr : child->GetNextSibling();
+                }
+            }
 
-            if (ws.mode == UiWindowMode::Overlay) {
-                if (hit != nullptr && hit != ws.document && !isBackdrop) {
+            if (ws->mode == UiWindowMode::Overlay) {
+                if (hit != nullptr && hit != ws->document && !isBackdrop) {
                     out.orderIndex = i;
                     out.element = hit;
-                    out.targetId = ws.targetId;
+                    out.targetId = ws->targetId;
                     return out;
                 }
                 if (isBackdrop) {
                     out.orderIndex = i;
                     out.element = hit;
                     out.hitBackdrop = true;
-                    out.targetId = ws.targetId;
+                    out.targetId = ws->targetId;
                     return out;
                 }
                 continue;
             }
 
             // Modal or Exclusive barrier reached: NEVER search below this index!
-            if (hit != nullptr && hit != ws.document && !isBackdrop) {
+            if (hit != nullptr && hit != ws->document && !isBackdrop) {
                 out.orderIndex = i;
                 out.element = hit;
-                out.targetId = ws.targetId;
+                out.targetId = ws->targetId;
                 return out;
             }
             out.orderIndex = i;
             out.element = isBackdrop ? hit : nullptr;
             out.blockedByModal = true;
-            out.hitBackdrop = true;
-            out.targetId = ws.targetId;
+            // A clipped child inside a modal MUST NOT falsely count as a backdrop close click!
+            out.hitBackdrop = isBackdrop || (!clippedOnThisLayer && (hit == nullptr || hit == ws->document));
+            out.targetId = ws->targetId;
             return out;
         }
 
         if (barrierIdx >= 0) {
+            const WindowSlot* bws = slotPtrs[order[static_cast<uint32_t>(barrierIdx)]];
             out.orderIndex = barrierIdx;
             out.blockedByModal = true;
-            out.hitBackdrop = true;
-            out.targetId = slots[order[static_cast<uint32_t>(barrierIdx)]].targetId;
+            out.hitBackdrop = !out.clippedOut;
+            out.targetId = bws != nullptr ? bws->targetId : 0u;
         }
         return out;
     }
 
-    // Invalidates a staged locale refresh when a control event (close / blur / surface / world change) arrives
-    // mid-preparation, per docs/ui.md §5.2 ("候选准备期间到达的关窗和失焦先使候选失效，再处理控制事件").
+    // Invalidates a staged locale refresh when a control event (close / blur / surface / world change / activation)
+    // arrives mid-preparation, per docs/ui.md §5.2.
     void InvalidatePendingLocaleRefresh(Rml::Context* rmlCtx) noexcept {
         if (!hasPendingRefresh || stagedInvalidated) {
             return;
         }
-        for (uint32_t i = 0; i < stagedCount; ++i) {
-            if (staged[i].candidateDoc != nullptr) {
-                if (rmlCtx != nullptr) {
-                    staged[i].candidateDoc->Close();
+        if (stagedSlots != nullptr) {
+            for (uint32_t i = 0; i < stagedCount; ++i) {
+                if (stagedSlots[i].candidateDoc != nullptr) {
+                    if (rmlCtx != nullptr) {
+                        stagedSlots[i].candidateDoc->Close();
+                    }
+                    stagedSlots[i].candidateDoc = nullptr;
                 }
-                staged[i].candidateDoc = nullptr;
+                stagedSlots[i].candidateSheet.reset();
+                stagedSlots[i].newInlineRml.Release();
+                stagedSlots[i].newInlineStyle.Release();
+                stagedSlots[i].newRmlPath.Clear();
+                stagedSlots[i].newStylePath.Clear();
+                stagedSlots[i].requiredHitCount = 0u;
+                stagedSlots[i].active = false;
             }
-            staged[i].candidateSheet.reset();
-            staged[i].newInlineRml.Release();
-            staged[i].newInlineStyle.Release();
-            staged[i].newRmlPath.Clear();
-            staged[i].newStylePath.Clear();
-            staged[i].requiredHitCount = 0u;
-            staged[i].active = false;
+            FreeStagedSlots();
         }
         stagedInvalidated = true;
         stagedValidated = false;
@@ -1199,76 +1736,108 @@ struct UiWindowStackImpl {
     // Executes Preparing -> Active for a slot that is ready (not waiting on an older closing instance).
     [[nodiscard]] Result<UiWindowHandle> ActivatePreparingSlot(Rml::Context* rmlCtx, uint32_t slotIdx,
                                                                const UiWindowPreparedPayload* payload) noexcept {
-        WindowSlot& ws = slots[slotIdx];
-        if (ws.state != UiWindowState::Preparing) {
+        WindowSlot* ws = slotPtrs[slotIdx];
+        if (ws == nullptr || ws->state != UiWindowState::Preparing) {
             return Result<UiWindowHandle>::Failure(MakeStackError(ErrorCode::InvalidState, "slot is not Preparing", 1));
         }
+        if (count >= UiWindowStack::kMaxWindowStackDepth) {
+            ClearWindowSlotToIdle(slotIdx, rmlCtx);
+            UpdateResourcePeaks();
+            return Result<UiWindowHandle>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "window stack full", 12));
+        }
+        if (FindOrderIndexById(ws->windowId.View()) >= 0) {
+            ClearWindowSlotToIdle(slotIdx, rmlCtx);
+            UpdateResourcePeaks();
+            return Result<UiWindowHandle>::Failure(
+                MakeStackError(ErrorCode::AlreadyExists, "duplicate active windowId on complete", 13));
+        }
+        if (ws->isHudLayer && HasActiveHudSlot()) {
+            ClearWindowSlotToIdle(slotIdx, rmlCtx);
+            UpdateResourcePeaks();
+            return Result<UiWindowHandle>::Failure(
+                MakeStackError(ErrorCode::AlreadyExists, "Layer 0 HUD already active", 14));
+        }
 
-        // Apply optional payload overrides into slot before loading.
+        // Apply optional payload overrides into slot before loading, invalidating any stale preloaded candidate.
         if (payload != nullptr) {
             if (payload->useOverrideRml) {
-                ws.isInlineRml = payload->isInlineRml;
-                ws.rmlPath.Assign(payload->rmlPath);
-                if (payload->isInlineRml) {
-                    if (!ws.inlineRml.TryAssign(payload->rmlContent)) {
-                        ClearWindowSlotToIdle(ws, rmlCtx);
-                        UpdateResourcePeaks();
-                        return Result<UiWindowHandle>::Failure(
-                            MakeStackError(ErrorCode::OutOfMemory, "payload inline RML OOM", 2));
+                String tmpRml(allocator);
+                if (payload->isInlineRml && !tmpRml.TryAssign(payload->rmlContent)) {
+                    ClearWindowSlotToIdle(slotIdx, rmlCtx);
+                    UpdateResourcePeaks();
+                    return Result<UiWindowHandle>::Failure(
+                        MakeStackError(ErrorCode::OutOfMemory, "payload inline RML OOM", 2));
+                }
+                if (ws->candidateDocument != nullptr) {
+                    if (rmlCtx != nullptr) {
+                        rmlCtx->UnfocusDocument(ws->candidateDocument);
+                        ws->candidateDocument->Close();
                     }
+                    ws->candidateDocument = nullptr;
+                }
+                ws->isInlineRml = payload->isInlineRml;
+                ws->rmlPath.Assign(payload->rmlPath);
+                if (payload->isInlineRml) {
+                    ws->inlineRml = std::move(tmpRml);
                 } else {
-                    ws.inlineRml.Release();
+                    ws->inlineRml.Release();
                 }
             }
             if (payload->applyStyle) {
-                ws.hasCustomStyle = true;
-                ws.isInlineStyle = payload->isInlineStyle;
+                String tmpStyle(allocator);
+                if (payload->isInlineStyle && !tmpStyle.TryAssign(payload->stylePathOrContent)) {
+                    ClearWindowSlotToIdle(slotIdx, rmlCtx);
+                    UpdateResourcePeaks();
+                    return Result<UiWindowHandle>::Failure(
+                        MakeStackError(ErrorCode::OutOfMemory, "payload inline style OOM", 3));
+                }
+                ws->candidateSheet.reset();
+                ws->hasCustomStyle = true;
+                ws->isInlineStyle = payload->isInlineStyle;
                 if (payload->isInlineStyle) {
-                    ws.stylePath.Clear();
-                    if (!ws.inlineStyle.TryAssign(payload->stylePathOrContent)) {
-                        ClearWindowSlotToIdle(ws, rmlCtx);
-                        UpdateResourcePeaks();
-                        return Result<UiWindowHandle>::Failure(
-                            MakeStackError(ErrorCode::OutOfMemory, "payload inline style OOM", 3));
-                    }
+                    ws->stylePath.Clear();
+                    ws->inlineStyle = std::move(tmpStyle);
                 } else {
-                    ws.stylePath.Assign(payload->stylePathOrContent);
-                    ws.inlineStyle.Release();
+                    ws->stylePath.Assign(payload->stylePathOrContent);
+                    ws->inlineStyle.Release();
                 }
             }
             if (!payload->requiredHitElementIds.IsEmpty()) {
-                ws.requiredHitCount = 0u;
-                const size_t n = payload->requiredHitElementIds.Size() < kMaxRequiredHitTargets
-                                     ? payload->requiredHitElementIds.Size()
-                                     : kMaxRequiredHitTargets;
-                for (size_t k = 0; k < n; ++k) {
-                    ws.requiredHitIds[ws.requiredHitCount++].Assign(payload->requiredHitElementIds[k]);
+                if (payload->requiredHitElementIds.Size() > kMaxRequiredHitTargets) {
+                    ClearWindowSlotToIdle(slotIdx, rmlCtx);
+                    UpdateResourcePeaks();
+                    return Result<UiWindowHandle>::Failure(
+                        MakeStackError(ErrorCode::OutOfCapacity, "too many requiredHitElementIds (max 8)", 15));
+                }
+                ws->requiredHitCount = 0u;
+                for (size_t k = 0; k < payload->requiredHitElementIds.Size(); ++k) {
+                    ws->requiredHitIds[ws->requiredHitCount++].Assign(payload->requiredHitElementIds[k]);
                 }
             }
         }
 
         // Parse stylesheet if needed.
-        Rml::SharedPtr<Rml::StyleSheetContainer> sheet = ws.candidateSheet;
-        if (ws.hasCustomStyle && !sheet) {
-            const StringView styleSrc = ws.isInlineStyle ? ws.inlineStyle.View() : ws.stylePath.View();
-            Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes = ParseStyleSheet(styleSrc, ws.isInlineStyle);
+        Rml::SharedPtr<Rml::StyleSheetContainer> sheet = ws->candidateSheet;
+        if (ws->hasCustomStyle && !sheet) {
+            const StringView styleSrc = ws->isInlineStyle ? ws->inlineStyle.View() : ws->stylePath.View();
+            Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes = ParseStyleSheet(styleSrc, ws->isInlineStyle);
             if (sRes.IsErr()) {
-                ClearWindowSlotToIdle(ws, rmlCtx);
+                ClearWindowSlotToIdle(slotIdx, rmlCtx);
                 UpdateResourcePeaks();
                 return Result<UiWindowHandle>::Failure(sRes.GetError());
             }
             sheet = std::move(sRes.Value());
         }
 
-        // Load candidate document if not preloaded.
-        Rml::ElementDocument* doc = ws.candidateDocument;
-        ws.candidateDocument = nullptr;
-        ws.candidateSheet.reset();
+        // Load candidate document if not preloaded (or invalidated by payload->useOverrideRml).
+        Rml::ElementDocument* doc = ws->candidateDocument;
+        ws->candidateDocument = nullptr;
+        ws->candidateSheet.reset();
         if (doc == nullptr) {
             Result<Rml::ElementDocument*> docRes =
-                LoadCandidateDocument(rmlCtx, ws.rmlPath.View(), ws.inlineRml.View(), ws.isInlineRml);
+                LoadCandidateDocument(rmlCtx, ws->rmlPath.View(), ws->inlineRml.View(), ws->isInlineRml);
             if (docRes.IsErr()) {
-                ClearWindowSlotToIdle(ws, rmlCtx);
+                ClearWindowSlotToIdle(slotIdx, rmlCtx);
                 UpdateResourcePeaks();
                 return Result<UiWindowHandle>::Failure(docRes.GetError());
             }
@@ -1279,70 +1848,92 @@ struct UiWindowStackImpl {
             doc->UpdateDocument();
         }
 
+        // Apply active locale to data-l10n / data-loc-key / data-i18n elements if a resolver is installed.
+        ApplyBestEffortInitialLocalization(doc);
+
         // Verify first layout & required hit targets before touching live stack!
-        if (ws.requiredHitCount > 0u) {
-            Result<void> hitCheck = ValidateCandidateHitTargets(rmlCtx, doc, ws.requiredHitIds, ws.requiredHitCount,
-                                                                ws.defaultFocusElementId.View(), false);
+        if (ws->requiredHitCount > 0u) {
+            Result<void> hitCheck = ValidateCandidateHitTargets(rmlCtx, doc, ws->requiredHitIds, ws->requiredHitCount,
+                                                                ws->defaultFocusElementId.View(), false);
             if (hitCheck.IsErr()) {
                 doc->Close();
-                ClearWindowSlotToIdle(ws, rmlCtx);
+                ClearWindowSlotToIdle(slotIdx, rmlCtx);
                 UiWindowStackBridge::FlushContextUpdate(*ui, context);
                 UpdateResourcePeaks();
                 return Result<UiWindowHandle>::Failure(hitCheck.GetError());
             }
         }
 
-        // Save previous top window's focus & scroll before publishing the new active layer.
-        if (count > 0u) {
-            WindowSlot& prevTop = slots[order[count - 1u]];
-            if (prevTop.state == UiWindowState::Active) {
-                SaveCurrentWindowFocus(rmlCtx, prevTop);
+        // Invalidate any pending locale refresh before mutating the live stack!
+        InvalidatePendingLocaleRefresh(rmlCtx);
+
+        const bool insertAtBase = ws->isHudLayer && (count > 0u);
+
+        // Save previous top window's focus & scroll when publishing a new topmost layer.
+        if (!insertAtBase && count > 0u) {
+            WindowSlot* prevTop = slotPtrs[order[count - 1u]];
+            if (prevTop != nullptr && prevTop->state == UiWindowState::Active) {
+                SaveCurrentWindowFocus(rmlCtx, *prevTop);
             }
         }
 
-        // Cancel active pointer capture preempted by stack activation.
-        CancelActivePointerCapture(true, true);
+        // Cancel active pointer capture preempted by stack activation (skip if inserting hidden HUD beneath Exclusive).
+        const bool preemptsInput = !insertAtBase;
+        if (preemptsInput) {
+            CancelActivePointerCapture(true, true);
+        }
 
         const bool hadBarrier = cachedModalBarrierIndex >= 0;
 
-        ws.document = doc;
-        ws.documentGeneration = BumpGen(ws.documentGeneration);
-        ws.state = UiWindowState::Active;
-        ws.visible = true;
-        ws.acceptingActions = true;
-        ws.subscriptionsActive = true;
-        ws.waitingForOldClose = false;
-        ws.autoActivateOnOldClose = false;
-        ws.payloadReady = false;
-        ws.savedFocusElementId.Clear();
-        ws.savedFocusWasRoot = false;
+        ws->document = doc;
+        ws->documentGeneration = BumpGen(ws->documentGeneration);
+        slotDocGenerations[slotIdx] = ws->documentGeneration;
+        ws->state = UiWindowState::Active;
+        ws->visible = true;
+        ws->acceptingActions = true;
+        ws->subscriptionsActive = true;
+        ws->waitingForOldClose = false;
+        ws->autoActivateOnOldClose = false;
+        ws->payloadReady = false;
+        ws->savedFocusElementId.Clear();
+        ws->savedFocusWasRoot = false;
 
-        order[count++] = slotIdx;
+        if (insertAtBase) {
+            for (uint32_t k = count; k > 0u; --k) {
+                order[k] = order[k - 1u];
+            }
+            order[0u] = slotIdx;
+            ++count;
+        } else {
+            order[count++] = slotIdx;
+        }
         ++stackMutationEpoch;
         ++stats.pushCount;
         ++stats.prepareCompletedCount;
 
         RecomputeBarrierCache();
         const bool hasBarrierNow = cachedModalBarrierIndex >= 0;
-        if (hasBarrierNow && (!hadBarrier || ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive)) {
+        if (hasBarrierNow && (!hadBarrier || ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive)) {
             UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(*ui, context);
         }
 
         SyncVisibilityAndZOrder();
-        const FocusResolution focusRes = ResolveFocusTarget(ws, false);
-        if (focusRes.element != nullptr) {
-            ApplyFocusToWindow(rmlCtx, ws, focusRes.element, focusRes.kind, false);
+        if (!insertAtBase) {
+            const FocusResolution focusRes = ResolveFocusTarget(*ws, false);
+            if (focusRes.element != nullptr) {
+                ApplyFocusToWindow(rmlCtx, *ws, focusRes.element, focusRes.kind, false);
+            }
         }
         SyncUiSystemContext(rmlCtx, true);
         UpdateResourcePeaks();
 
-        return Result<UiWindowHandle>::Success(UiWindowHandle{slotIdx + 1u, ws.generation, stackGeneration});
+        return Result<UiWindowHandle>::Success(UiWindowHandle{slotIdx + 1u, ws->generation, stackGeneration});
     }
 
     // Active -> Closing transition: revokes capture/subscriptions/actions, preserves modal barrier!
     [[nodiscard]] UiWindowCloseTicket TransitionActiveToClosing(Rml::Context* /*rmlCtx*/, uint32_t orderIdx) noexcept {
         const uint32_t slotIdx = order[orderIdx];
-        WindowSlot& ws = slots[slotIdx];
+        WindowSlot& ws = *slotPtrs[slotIdx];
         if (ws.state == UiWindowState::Closing) {
             ++stats.duplicateCloseConsumed;
             UiWindowCloseTicket existing{};
@@ -1382,14 +1973,15 @@ struct UiWindowStackImpl {
     }
 
     // Closing -> Idle transition: exactly-once cleanup, focus restoration / middle-layer chain repair,
-    // and queued same-ID reopen promotion!
+    // external-texture invalidation emission, and queued same-ID reopen promotion!
     void FinishClosingAtOrderIndex(Rml::Context* rmlCtx, uint32_t orderIdx, bool flushUpdate) noexcept {
         const uint32_t slotIdx = order[orderIdx];
-        WindowSlot& ws = slots[slotIdx];
+        WindowSlot& ws = *slotPtrs[slotIdx];
         const bool wasTop = (orderIdx + 1u == count);
         const bool wasBarrier = (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive);
         const bool closedHadFocus = focusedWindowId.Equals(ws.windowId.View());
         const uint32_t closedGen = ws.generation;
+        const UiWindowHandle closedHandle{slotIdx + 1u, closedGen, stackGeneration};
         const UiFixedText<64> closedWinId = ws.windowId;
 
         if (captureActive && capturedSlotIndex == slotIdx) {
@@ -1399,7 +1991,7 @@ struct UiWindowStackImpl {
             MarkBackgroundPointersCanceled();
         }
 
-        ClearWindowSlotToIdle(ws, rmlCtx);
+        ClearWindowSlotToIdle(slotIdx, rmlCtx);
 
         for (uint32_t i = orderIdx; i + 1u < count; ++i) {
             order[i] = order[i + 1u];
@@ -1431,16 +2023,19 @@ struct UiWindowStackImpl {
         SyncUiSystemContext(rmlCtx, true);
         UpdateResourcePeaks();
 
+        // Notify Runtime2D / GPU cache to retire any external texture views tied to the closed window.
+        EmitTextureInvalidation(UiTextureInvalidationReason::WindowClosed, closedHandle, closedWinId.View());
+
         // Check pending same-ID reopen queue for any Preparing window waiting on this closed instance!
         for (uint32_t i = 0; i < pendingReopenCount; ++i) {
             const uint32_t queuedSlotIdx = pendingReopenSlots[i];
-            WindowSlot& qws = slots[queuedSlotIdx];
-            if (qws.state == UiWindowState::Preparing && qws.waitingForOldClose &&
-                ((qws.waitCloseSlot == slotIdx && qws.waitCloseGen == closedGen) ||
-                 qws.windowId.Equals(closedWinId.View()))) {
+            WindowSlot* qws = slotPtrs[queuedSlotIdx];
+            if (qws != nullptr && qws->state == UiWindowState::Preparing && qws->waitingForOldClose &&
+                ((qws->waitCloseSlot == slotIdx && qws->waitCloseGen == closedGen) ||
+                 qws->windowId.Equals(closedWinId.View()))) {
                 RemovePendingReopenEntry(queuedSlotIdx);
-                qws.waitingForOldClose = false;
-                if (rmlCtx != nullptr && (qws.autoActivateOnOldClose || qws.payloadReady)) {
+                qws->waitingForOldClose = false;
+                if (rmlCtx != nullptr && (qws->autoActivateOnOldClose || qws->payloadReady)) {
                     (void)ActivatePreparingSlot(rmlCtx, queuedSlotIdx, nullptr);
                 }
                 break;
@@ -1454,20 +2049,23 @@ struct UiWindowStackImpl {
     }
 
     void CleanupStagedRefresh(Rml::Context* rmlCtx, bool flushUpdate) noexcept {
-        for (uint32_t i = 0; i < stagedCount; ++i) {
-            if (staged[i].candidateDoc != nullptr) {
-                if (rmlCtx != nullptr) {
-                    staged[i].candidateDoc->Close();
+        if (stagedSlots != nullptr) {
+            for (uint32_t i = 0; i < stagedCount; ++i) {
+                if (stagedSlots[i].candidateDoc != nullptr) {
+                    if (rmlCtx != nullptr) {
+                        stagedSlots[i].candidateDoc->Close();
+                    }
+                    stagedSlots[i].candidateDoc = nullptr;
                 }
-                staged[i].candidateDoc = nullptr;
+                stagedSlots[i].candidateSheet.reset();
+                stagedSlots[i].newInlineRml.Release();
+                stagedSlots[i].newInlineStyle.Release();
+                stagedSlots[i].newRmlPath.Clear();
+                stagedSlots[i].newStylePath.Clear();
+                stagedSlots[i].requiredHitCount = 0u;
+                stagedSlots[i].active = false;
             }
-            staged[i].candidateSheet.reset();
-            staged[i].newInlineRml.Release();
-            staged[i].newInlineStyle.Release();
-            staged[i].newRmlPath.Clear();
-            staged[i].newStylePath.Clear();
-            staged[i].requiredHitCount = 0u;
-            staged[i].active = false;
+            FreeStagedSlots();
         }
         stagedCount = 0u;
         hasPendingRefresh = false;
@@ -1481,18 +2079,213 @@ struct UiWindowStackImpl {
             if (!focusedWindowId.IsEmpty()) {
                 const int32_t fIdx = FindOrderIndexById(focusedWindowId.View());
                 if (fIdx >= 0) {
-                    WindowSlot& ws = slots[order[static_cast<uint32_t>(fIdx)]];
-                    Rml::Element* curFocus =
-                        focusedOnRoot ? static_cast<Rml::Element*>(ws.document)
-                                      : FindElementByIdSafe(ws.document, focusedElementId.View());
-                    if (curFocus != nullptr && rmlCtx->GetFocusElement() != curFocus) {
-                        (void)curFocus->Focus();
+                    WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(fIdx)]];
+                    if (ws != nullptr && ws->document != nullptr) {
+                        Rml::Element* curFocus =
+                            focusedOnRoot ? static_cast<Rml::Element*>(ws->document)
+                                          : FindElementByIdSafe(ws->document, focusedElementId.View());
+                        if (curFocus != nullptr && rmlCtx->GetFocusElement() != curFocus) {
+                            (void)curFocus->Focus();
+                        }
                     }
                 }
             }
             SyncUiSystemContext(rmlCtx, false);
         }
         UpdateResourcePeaks();
+    }
+
+    // ---- Generic Dynamic UiDataModel helpers ----
+
+    [[nodiscard]] DynamicModel* FindDynamicModel(StringView modelName) noexcept {
+        for (size_t i = 0u; i < dynamicModels.Size(); ++i) {
+            if (dynamicModels.Data()[i]->name.Equals(modelName)) {
+                return dynamicModels.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const DynamicModel* FindDynamicModelConst(StringView modelName) const noexcept {
+        for (size_t i = 0u; i < dynamicModels.Size(); ++i) {
+            if (dynamicModels.Data()[i]->name.Equals(modelName)) {
+                return dynamicModels.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] static DynamicField* FindDynamicField(DynamicModel& model, StringView fieldName) noexcept {
+        for (size_t i = 0u; i < model.fields.Size(); ++i) {
+            if (model.fields.Data()[i]->name.Equals(fieldName)) {
+                return model.fields.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] static const DynamicField* FindDynamicFieldConst(const DynamicModel& model,
+                                                                   StringView fieldName) noexcept {
+        for (size_t i = 0u; i < model.fields.Size(); ++i) {
+            if (model.fields.Data()[i]->name.Equals(fieldName)) {
+                return model.fields.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] static DynamicAction* FindDynamicAction(DynamicModel& model, StringView actionName) noexcept {
+        for (size_t i = 0u; i < model.actions.Size(); ++i) {
+            if (model.actions.Data()[i]->actionName.Equals(actionName)) {
+                return model.actions.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] Result<DynamicModel*> EnsureDynamicModelInternal(Rml::Context* rmlCtx,
+                                                                   StringView modelName) noexcept {
+        if (modelName.IsEmpty() || modelName.Size() >= 64u) {
+            return Result<DynamicModel*>::Failure(
+                MakeStackError(ErrorCode::InvalidArgument, "invalid data model name", 1));
+        }
+        if (DynamicModel* existing = FindDynamicModel(modelName); existing != nullptr) {
+            return Result<DynamicModel*>::Success(existing);
+        }
+        if (dynamicModels.Size() >= dynamicModels.Capacity()) {
+            const size_t nextCap = dynamicModels.Capacity() == 0u ? 4u : dynamicModels.Capacity() * 2u;
+            if (!dynamicModels.Reserve(nextCap)) {
+                return Result<DynamicModel*>::Failure(
+                    MakeStackError(ErrorCode::OutOfMemory, "dynamicModels array OOM", 2));
+            }
+        }
+        void* mem = allocator.AllocateRaw(sizeof(DynamicModel), alignof(DynamicModel));
+        if (mem == nullptr) {
+            return Result<DynamicModel*>::Failure(MakeStackError(ErrorCode::OutOfMemory, "DynamicModel alloc OOM", 3));
+        }
+        DynamicModel* model = ::new (mem) DynamicModel(allocator);
+        model->name.Assign(modelName);
+        Rml::DataModelConstructor ctor = rmlCtx->CreateDataModel(MakeRmlString(modelName));
+        if (!ctor) {
+            model->~DynamicModel();
+            allocator.DeallocateRaw(model, sizeof(DynamicModel), alignof(DynamicModel));
+            return Result<DynamicModel*>::Failure(
+                MakeStackError(ErrorCode::AlreadyExists, "Rml CreateDataModel failed or name already in use", 4));
+        }
+        model->constructor = ctor;
+        model->handle = ctor.GetModelHandle();
+        (void)dynamicModels.TryPushBack(model);
+        stats.dynamicModelCount = static_cast<uint32_t>(dynamicModels.Size());
+        return Result<DynamicModel*>::Success(model);
+    }
+
+    void DispatchDynamicActionEvent(const DynamicAction& act, Rml::Event& event,
+                                    const Rml::VariantList& args) noexcept {
+        if (!initialized || ResolveLiveRmlContext() == nullptr) {
+            ++stats.actionEventsDropped;
+            return;
+        }
+        Rml::Element* target = event.GetTargetElement();
+        Rml::ElementDocument* ownerDoc = target != nullptr ? target->GetOwnerDocument() : nullptr;
+        const int32_t orderIdx = FindOrderIndexByDocument(ownerDoc);
+        if (orderIdx < 0) {
+            ++stats.actionEventsDropped;
+            return;
+        }
+        const WindowSlot* ws = slotPtrs[order[static_cast<uint32_t>(orderIdx)]];
+        if (ws == nullptr || ws->state != UiWindowState::Active || !ws->acceptingActions || !ws->visible ||
+            (cachedModalBarrierIndex >= 0 && orderIdx < cachedModalBarrierIndex)) {
+            ++stats.actionEventsDropped;
+            return;
+        }
+
+        UiFixedText<64> srcId{};
+        AssignNearestElementId(target, srcId);
+
+        // Same-step deduplication per MODEL-02.
+        for (size_t i = 0u; i < stepDedup.Size(); ++i) {
+            const StepDedupKey& dk = stepDedup.Data()[i];
+            if (dk.targetTick == dispatchTargetTick && dk.windowId.Equals(ws->windowId.View()) &&
+                dk.actionName.Equals(act.actionName.View()) && dk.sourceElementId.Equals(srcId.View())) {
+                ++stats.actionEventsDropped;
+                return;
+            }
+        }
+        if (stepDedup.Size() < kMaxStepDedup) {
+            if (stepDedup.Size() >= stepDedup.Capacity()) {
+                (void)stepDedup.Reserve(stepDedup.Capacity() == 0u ? 16u : stepDedup.Capacity() * 2u);
+            }
+            if (stepDedup.Size() < stepDedup.Capacity()) {
+                StepDedupKey dk{};
+                dk.targetTick = dispatchTargetTick;
+                dk.windowId = ws->windowId;
+                dk.actionName = act.actionName;
+                dk.sourceElementId = srcId;
+                (void)stepDedup.TryPushBack(dk);
+            }
+        }
+
+        if (actionQueue.Size() >= kMaxActionQueue) {
+            ++stats.actionEventsDropped;
+            return;
+        }
+        if (actionQueue.Size() >= actionQueue.Capacity()) {
+            const size_t nextCap = actionQueue.Capacity() == 0u ? 16u : actionQueue.Capacity() * 2u;
+            if (!actionQueue.Reserve(nextCap > kMaxActionQueue ? kMaxActionQueue : nextCap)) {
+                ++stats.actionEventsDropped;
+                return;
+            }
+        }
+
+        UiActionEvent ev{};
+        ev.worldKey = dispatchWorldKey;
+        ev.targetTick = dispatchTargetTick;
+        ev.sourceSequence = nextActionSequence++;
+        ev.actionId = act.actionId;
+        ev.entityRef = dispatchEntityRef;
+        ev.targetStage = UiDispatchStage::First;
+        ev.windowId = ws->windowId;
+        ev.actionName = act.actionName;
+        ev.sourceElementId = srcId;
+        if (!args.empty()) {
+            DecodeRmlVariantArg(args[0], ev.arg);
+        }
+
+        (void)actionQueue.TryPushBack(ev);
+        ++stats.actionEventsDispatched;
+    }
+
+    void DestroyAllDynamicModels(Rml::Context* rmlCtx) noexcept {
+        for (size_t m = 0u; m < dynamicModels.Size(); ++m) {
+            DynamicModel* model = dynamicModels.Data()[m];
+            if (model == nullptr) {
+                continue;
+            }
+            if (rmlCtx != nullptr) {
+                (void)rmlCtx->RemoveDataModel(Rml::String(model->name.CStr(), model->name.length));
+            }
+            for (size_t f = 0u; f < model->fields.Size(); ++f) {
+                DynamicField* fld = model->fields.Data()[f];
+                if (fld != nullptr) {
+                    fld->~DynamicField();
+                    allocator.DeallocateRaw(fld, sizeof(DynamicField), alignof(DynamicField));
+                }
+            }
+            for (size_t a = 0u; a < model->actions.Size(); ++a) {
+                DynamicAction* act = model->actions.Data()[a];
+                if (act != nullptr) {
+                    act->~DynamicAction();
+                    allocator.DeallocateRaw(act, sizeof(DynamicAction), alignof(DynamicAction));
+                }
+            }
+            model->~DynamicModel();
+            allocator.DeallocateRaw(model, sizeof(DynamicModel), alignof(DynamicModel));
+        }
+        dynamicModels.Reset();
+        actionQueue.Reset();
+        stepDedup.Reset();
+        stats.dynamicModelCount = 0u;
+        stats.dynamicModelFieldCount = 0u;
     }
 };
 
@@ -1520,11 +2313,13 @@ Result<void> UiWindowStack::Initialize(const UiWindowStackConfig& config) noexce
     impl->ui = config.uiSystem;
     impl->context = config.context;
     impl->callbacks = config.callbacks;
+    impl->localeResolver = config.localeResolver;
     impl->initialized = true;
     impl->activeLocaleTag.Assign(config.initialLocaleTag.IsEmpty() ? StringView("en-US") : config.initialLocaleTag);
     impl->activeLocaleGeneration = config.initialLocaleGeneration;
     impl->surfaceVersion = config.initialSurfaceVersion == 0u ? 1u : config.initialSurfaceVersion;
     impl->worldKey = config.initialWorldKey == 0u ? 1u : config.initialWorldKey;
+    impl->dispatchWorldKey = impl->worldKey;
     m_impl = impl;
     return Result<void>::Success();
 }
@@ -1538,22 +2333,27 @@ void UiWindowStack::Shutdown() noexcept {
 
     if (impl->initialized) {
         Rml::Context* rmlCtx = impl->ResolveLiveRmlContext();
+        const bool hadLiveWindows = impl->count > 0u;
         if (impl->hasPendingRefresh) {
             impl->CleanupStagedRefresh(rmlCtx, rmlCtx != nullptr);
         }
         impl->CancelActivePointerCapture(false, true, true);
         for (uint32_t i = 0; i < kMaxWindowStackDepth; ++i) {
-            if (impl->slots[i].state != UiWindowState::Idle) {
-                impl->ClearWindowSlotToIdle(impl->slots[i], rmlCtx);
+            if (impl->slotPtrs[i] != nullptr) {
+                impl->ClearWindowSlotToIdle(i, rmlCtx);
             }
         }
         impl->count = 0u;
         impl->pendingReopenCount = 0u;
         impl->cachedModalBarrierIndex = -1;
         impl->cachedExclusiveBaseIndex = 0;
+        impl->DestroyAllDynamicModels(rmlCtx);
         if (rmlCtx != nullptr) {
             UiWindowStackBridge::FlushContextUpdate(*impl->ui, impl->context);
             impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        if (hadLiveWindows) {
+            impl->EmitTextureInvalidation(UiTextureInvalidationReason::StackShutdown, UiWindowHandle{}, StringView());
         }
         impl->initialized = false;
     }
@@ -1571,6 +2371,584 @@ void UiWindowStack::SetCallbacks(UiWindowStackCallbacks callbacks) noexcept {
     }
 }
 
+void UiWindowStack::SetLocaleResolver(UiLocaleResolver resolver) noexcept {
+    if (IsInitialized()) {
+        m_impl->localeResolver = resolver;
+    }
+}
+
+UiContextHandle UiWindowStack::GetContext() const noexcept {
+    return IsInitialized() ? m_impl->context : UiContextHandle{};
+}
+
+bool UiWindowStack::HasHudWindow() const noexcept { return IsInitialized() && m_impl->HasActiveHudSlot(); }
+
+StringView UiWindowStack::GetHudWindowId() const noexcept {
+    if (!IsInitialized() || !m_impl->HasActiveHudSlot()) {
+        return StringView();
+    }
+    return m_impl->slotPtrs[m_impl->order[0u]]->windowId.View();
+}
+
+Result<void> UiWindowStack::Update(double advanceSeconds) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (!isfinite(advanceSeconds) || advanceSeconds < 0.0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid advanceSeconds", 3));
+    }
+    if (m_impl->ResolveLiveRmlContext() == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    return m_impl->ui->UpdateContext(m_impl->context, advanceSeconds);
+}
+
+Result<void> UiWindowStack::Render(render::Graphics2D* overrideGraphics2D) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (m_impl->ResolveLiveRmlContext() == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    return m_impl->ui->RenderContext(m_impl->context, overrideGraphics2D);
+}
+
+// ---- Generic dynamic UiDataModel & UiActionEvent implementations ----
+
+Result<void> UiWindowStack::EnsureDataModel(StringView modelName) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    Result<DynamicModel*> mRes = m_impl->EnsureDynamicModelInternal(rmlCtx, modelName);
+    if (mRes.IsErr()) {
+        return Result<void>::Failure(mRes.GetError());
+    }
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::SetModelInt32(StringView modelName, StringView fieldName, int32_t value) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (fieldName.IsEmpty() || fieldName.Size() >= 64u) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid field name", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    Result<DynamicModel*> mRes = m_impl->EnsureDynamicModelInternal(rmlCtx, modelName);
+    if (mRes.IsErr()) {
+        return Result<void>::Failure(mRes.GetError());
+    }
+    DynamicModel* model = mRes.Value();
+    DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
+    if (field != nullptr) {
+        if (field->kind != UiFieldType::Int32) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+        }
+        if (field->intValue != value) {
+            field->intValue = value;
+            model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
+            ++m_impl->stats.dynamicModelDirtyNotifications;
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        return Result<void>::Success();
+    }
+    if (model->fields.Size() >= model->fields.Capacity()) {
+        const size_t nextCap = model->fields.Capacity() == 0u ? 8u : model->fields.Capacity() * 2u;
+        if (!model->fields.Reserve(nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model fields array OOM", 5));
+        }
+    }
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(DynamicField), alignof(DynamicField));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "DynamicField alloc OOM", 6));
+    }
+    DynamicField* f = ::new (mem) DynamicField(m_impl->allocator);
+    f->name.Assign(fieldName);
+    f->kind = UiFieldType::Int32;
+    f->intValue = value;
+    const bool bound = model->constructor.BindFunc(
+        MakeRmlString(fieldName),
+        [f](Rml::Variant& out) { out = f->intValue; },
+        [f](const Rml::Variant& in) { f->intValue = in.Get<int32_t>(); });
+    if (!bound) {
+        f->~DynamicField();
+        m_impl->allocator.DeallocateRaw(f, sizeof(DynamicField), alignof(DynamicField));
+        return Result<void>::Failure(MakeStackError(ErrorCode::InternalError, "Rml BindFunc Int32 failed", 7));
+    }
+    (void)model->fields.TryPushBack(f);
+    ++m_impl->stats.dynamicModelFieldCount;
+    model->handle.DirtyVariable(Rml::String(f->name.CStr(), f->name.length));
+    ++m_impl->stats.dynamicModelDirtyNotifications;
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::SetModelFloat32(StringView modelName, StringView fieldName, float value) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (fieldName.IsEmpty() || fieldName.Size() >= 64u || !isfinite(value)) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "invalid field name or non-finite float", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    Result<DynamicModel*> mRes = m_impl->EnsureDynamicModelInternal(rmlCtx, modelName);
+    if (mRes.IsErr()) {
+        return Result<void>::Failure(mRes.GetError());
+    }
+    DynamicModel* model = mRes.Value();
+    DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
+    if (field != nullptr) {
+        if (field->kind != UiFieldType::Float32) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+        }
+        if (field->floatValue != value) {
+            field->floatValue = value;
+            model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
+            ++m_impl->stats.dynamicModelDirtyNotifications;
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        return Result<void>::Success();
+    }
+    if (model->fields.Size() >= model->fields.Capacity()) {
+        const size_t nextCap = model->fields.Capacity() == 0u ? 8u : model->fields.Capacity() * 2u;
+        if (!model->fields.Reserve(nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model fields array OOM", 5));
+        }
+    }
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(DynamicField), alignof(DynamicField));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "DynamicField alloc OOM", 6));
+    }
+    DynamicField* f = ::new (mem) DynamicField(m_impl->allocator);
+    f->name.Assign(fieldName);
+    f->kind = UiFieldType::Float32;
+    f->floatValue = value;
+    const bool bound = model->constructor.BindFunc(
+        MakeRmlString(fieldName),
+        [f](Rml::Variant& out) { out = f->floatValue; },
+        [f](const Rml::Variant& in) {
+            const float v = in.Get<float>();
+            if (isfinite(v)) {
+                f->floatValue = v;
+            }
+        });
+    if (!bound) {
+        f->~DynamicField();
+        m_impl->allocator.DeallocateRaw(f, sizeof(DynamicField), alignof(DynamicField));
+        return Result<void>::Failure(MakeStackError(ErrorCode::InternalError, "Rml BindFunc Float32 failed", 7));
+    }
+    (void)model->fields.TryPushBack(f);
+    ++m_impl->stats.dynamicModelFieldCount;
+    model->handle.DirtyVariable(Rml::String(f->name.CStr(), f->name.length));
+    ++m_impl->stats.dynamicModelDirtyNotifications;
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::SetModelBool(StringView modelName, StringView fieldName, bool value) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (fieldName.IsEmpty() || fieldName.Size() >= 64u) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid field name", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    Result<DynamicModel*> mRes = m_impl->EnsureDynamicModelInternal(rmlCtx, modelName);
+    if (mRes.IsErr()) {
+        return Result<void>::Failure(mRes.GetError());
+    }
+    DynamicModel* model = mRes.Value();
+    DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
+    if (field != nullptr) {
+        if (field->kind != UiFieldType::Bool) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+        }
+        if (field->boolValue != value) {
+            field->boolValue = value;
+            model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
+            ++m_impl->stats.dynamicModelDirtyNotifications;
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        return Result<void>::Success();
+    }
+    if (model->fields.Size() >= model->fields.Capacity()) {
+        const size_t nextCap = model->fields.Capacity() == 0u ? 8u : model->fields.Capacity() * 2u;
+        if (!model->fields.Reserve(nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model fields array OOM", 5));
+        }
+    }
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(DynamicField), alignof(DynamicField));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "DynamicField alloc OOM", 6));
+    }
+    DynamicField* f = ::new (mem) DynamicField(m_impl->allocator);
+    f->name.Assign(fieldName);
+    f->kind = UiFieldType::Bool;
+    f->boolValue = value;
+    const bool bound = model->constructor.BindFunc(
+        MakeRmlString(fieldName),
+        [f](Rml::Variant& out) { out = f->boolValue; },
+        [f](const Rml::Variant& in) { f->boolValue = in.Get<bool>(); });
+    if (!bound) {
+        f->~DynamicField();
+        m_impl->allocator.DeallocateRaw(f, sizeof(DynamicField), alignof(DynamicField));
+        return Result<void>::Failure(MakeStackError(ErrorCode::InternalError, "Rml BindFunc Bool failed", 7));
+    }
+    (void)model->fields.TryPushBack(f);
+    ++m_impl->stats.dynamicModelFieldCount;
+    model->handle.DirtyVariable(Rml::String(f->name.CStr(), f->name.length));
+    ++m_impl->stats.dynamicModelDirtyNotifications;
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::SetModelText(StringView modelName, StringView fieldName, StringView utf8Text) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (fieldName.IsEmpty() || fieldName.Size() >= 64u) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid field name", 2));
+    }
+    if (!IsValidUtf8NoNul(utf8Text)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid UTF-8 text", 10));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    Result<DynamicModel*> mRes = m_impl->EnsureDynamicModelInternal(rmlCtx, modelName);
+    if (mRes.IsErr()) {
+        return Result<void>::Failure(mRes.GetError());
+    }
+    DynamicModel* model = mRes.Value();
+    DynamicField* field = UiWindowStackImpl::FindDynamicField(*model, fieldName);
+    if (field != nullptr) {
+        if (field->kind != UiFieldType::Text) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+        }
+        if (field->textValue.View() != utf8Text) {
+            if (!field->textValue.TryAssign(utf8Text)) {
+                return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model text OOM", 5));
+            }
+            model->handle.DirtyVariable(Rml::String(field->name.CStr(), field->name.length));
+            ++m_impl->stats.dynamicModelDirtyNotifications;
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        return Result<void>::Success();
+    }
+    if (model->fields.Size() >= model->fields.Capacity()) {
+        const size_t nextCap = model->fields.Capacity() == 0u ? 8u : model->fields.Capacity() * 2u;
+        if (!model->fields.Reserve(nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model fields array OOM", 6));
+        }
+    }
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(DynamicField), alignof(DynamicField));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "DynamicField alloc OOM", 7));
+    }
+    DynamicField* f = ::new (mem) DynamicField(m_impl->allocator);
+    f->name.Assign(fieldName);
+    f->kind = UiFieldType::Text;
+    if (!f->textValue.TryAssign(utf8Text)) {
+        f->~DynamicField();
+        m_impl->allocator.DeallocateRaw(f, sizeof(DynamicField), alignof(DynamicField));
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model text OOM", 8));
+    }
+    const bool bound = model->constructor.BindFunc(
+        MakeRmlString(fieldName),
+        [f](Rml::Variant& out) { out = MakeRmlString(f->textValue.View()); },
+        [f](const Rml::Variant& in) {
+            const Rml::String s = in.Get<Rml::String>();
+            const StringView sv(s.c_str(), s.size());
+            if (IsValidUtf8NoNul(sv)) {
+                (void)f->textValue.TryAssign(sv);
+            }
+        });
+    if (!bound) {
+        f->~DynamicField();
+        m_impl->allocator.DeallocateRaw(f, sizeof(DynamicField), alignof(DynamicField));
+        return Result<void>::Failure(MakeStackError(ErrorCode::InternalError, "Rml BindFunc Text failed", 9));
+    }
+    (void)model->fields.TryPushBack(f);
+    ++m_impl->stats.dynamicModelFieldCount;
+    model->handle.DirtyVariable(Rml::String(f->name.CStr(), f->name.length));
+    ++m_impl->stats.dynamicModelDirtyNotifications;
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::GetModelInt32(StringView modelName, StringView fieldName,
+                                          int32_t& outValue) const noexcept {
+    outValue = 0;
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const DynamicModel* model = m_impl->FindDynamicModelConst(modelName);
+    if (model == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
+    }
+    const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
+    if (f == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
+    }
+    if (f->kind != UiFieldType::Int32) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+    }
+    outValue = f->intValue;
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::GetModelFloat32(StringView modelName, StringView fieldName,
+                                            float& outValue) const noexcept {
+    outValue = 0.0f;
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const DynamicModel* model = m_impl->FindDynamicModelConst(modelName);
+    if (model == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
+    }
+    const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
+    if (f == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
+    }
+    if (f->kind != UiFieldType::Float32) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+    }
+    outValue = f->floatValue;
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::GetModelBool(StringView modelName, StringView fieldName, bool& outValue) const noexcept {
+    outValue = false;
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const DynamicModel* model = m_impl->FindDynamicModelConst(modelName);
+    if (model == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
+    }
+    const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
+    if (f == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
+    }
+    if (f->kind != UiFieldType::Bool) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+    }
+    outValue = f->boolValue;
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::GetModelText(StringView modelName, StringView fieldName,
+                                         UiFixedText<256>& outText) const noexcept {
+    outText.Clear();
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const DynamicModel* model = m_impl->FindDynamicModelConst(modelName);
+    if (model == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "data model not found", 2));
+    }
+    const DynamicField* f = UiWindowStackImpl::FindDynamicFieldConst(*model, fieldName);
+    if (f == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "field not found", 3));
+    }
+    if (f->kind != UiFieldType::Text) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "field type mismatch", 4));
+    }
+    outText.Assign(f->textValue.View());
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::BindModelLocalizedText(StringView modelName, StringView fieldName,
+                                                   StringView localeKey) noexcept {
+    if (localeKey.IsEmpty() || localeKey.Size() >= 128u) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid localeKey", 1));
+    }
+    StringView initialText = localeKey;
+    if (IsInitialized() && m_impl->localeResolver.resolveText != nullptr && !m_impl->activeLocaleTag.IsEmpty()) {
+        StringView resolved{};
+        if (m_impl->localeResolver.resolveText(m_impl->localeResolver.userData, m_impl->activeLocaleTag.View(),
+                                               localeKey, resolved)) {
+            initialText = resolved;
+        }
+    }
+    const Result<void> setRes = SetModelText(modelName, fieldName, initialText);
+    if (setRes.IsErr()) {
+        return setRes;
+    }
+    DynamicModel* model = m_impl->FindDynamicModel(modelName);
+    DynamicField* field = model != nullptr ? UiWindowStackImpl::FindDynamicField(*model, fieldName) : nullptr;
+    if (field != nullptr) {
+        field->hasLocaleKey = true;
+        field->localeKey.Assign(localeKey);
+    }
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::BindModelAction(StringView modelName, StringView actionName, uint32_t actionId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (actionName.IsEmpty() || actionName.Size() >= 64u) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid action name", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    Result<DynamicModel*> mRes = m_impl->EnsureDynamicModelInternal(rmlCtx, modelName);
+    if (mRes.IsErr()) {
+        return Result<void>::Failure(mRes.GetError());
+    }
+    DynamicModel* model = mRes.Value();
+    if (DynamicAction* existing = UiWindowStackImpl::FindDynamicAction(*model, actionName); existing != nullptr) {
+        existing->actionId = actionId;
+        return Result<void>::Success();
+    }
+    if (model->actions.Size() >= model->actions.Capacity()) {
+        const size_t nextCap = model->actions.Capacity() == 0u ? 8u : model->actions.Capacity() * 2u;
+        if (!model->actions.Reserve(nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "model actions array OOM", 4));
+        }
+    }
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(DynamicAction), alignof(DynamicAction));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "DynamicAction alloc OOM", 5));
+    }
+    DynamicAction* act = ::new (mem) DynamicAction{};
+    act->actionName.Assign(actionName);
+    act->actionId = actionId;
+    act->owner = m_impl;
+    const bool bound = model->constructor.BindEventCallback(
+        MakeRmlString(actionName),
+        [act](Rml::DataModelHandle /*handle*/, Rml::Event& event, const Rml::VariantList& args) {
+            if (act->owner != nullptr) {
+                act->owner->DispatchDynamicActionEvent(*act, event, args);
+            }
+        });
+    if (!bound) {
+        act->~DynamicAction();
+        m_impl->allocator.DeallocateRaw(act, sizeof(DynamicAction), alignof(DynamicAction));
+        return Result<void>::Failure(MakeStackError(ErrorCode::InternalError, "Rml BindEventCallback failed", 6));
+    }
+    (void)model->actions.TryPushBack(act);
+    return Result<void>::Success();
+}
+
+void UiWindowStack::SetDispatchContext(uint64_t worldKey, uint64_t targetTick, uint64_t entityRef) noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    const bool targetSwitched = (worldKey != m_impl->dispatchWorldKey) || (entityRef != m_impl->dispatchEntityRef);
+    m_impl->dispatchWorldKey = worldKey;
+    m_impl->dispatchTargetTick = targetTick;
+    m_impl->dispatchEntityRef = entityRef;
+    if (targetSwitched) {
+        m_impl->stats.actionEventsDropped += static_cast<uint64_t>(m_impl->actionQueue.Size());
+        m_impl->actionQueue.Clear();
+        m_impl->stepDedup.Clear();
+    }
+    if (m_impl->ui != nullptr && m_impl->ui->IsInitialized()) {
+        (void)m_impl->ui->SetDispatchContext(m_impl->context, worldKey, targetTick, entityRef);
+    }
+}
+
+void UiWindowStack::BeginStep(uint64_t targetTick) noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    m_impl->dispatchTargetTick = targetTick;
+    m_impl->stepDedup.Clear();
+    if (m_impl->ui != nullptr && m_impl->ui->IsInitialized()) {
+        (void)m_impl->ui->BeginStep(m_impl->context, targetTick);
+    }
+}
+
+Span<const UiActionEvent> UiWindowStack::PendingActionEvents() const noexcept {
+    if (!IsInitialized() || m_impl->actionQueue.IsEmpty()) {
+        return Span<const UiActionEvent>{};
+    }
+    return Span<const UiActionEvent>(m_impl->actionQueue.Data(), m_impl->actionQueue.Size());
+}
+
+size_t UiWindowStack::DrainActionEvents(Span<UiActionEvent> outEvents) noexcept {
+    if (!IsInitialized() || m_impl->actionQueue.IsEmpty() || outEvents.IsEmpty()) {
+        return 0u;
+    }
+    const size_t n =
+        m_impl->actionQueue.Size() < outEvents.Size() ? m_impl->actionQueue.Size() : outEvents.Size();
+    for (size_t i = 0u; i < n; ++i) {
+        outEvents.Data()[i] = m_impl->actionQueue.Data()[i];
+    }
+    const size_t rem = m_impl->actionQueue.Size() - n;
+    for (size_t i = 0u; i < rem; ++i) {
+        m_impl->actionQueue.Data()[i] = m_impl->actionQueue.Data()[i + n];
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        m_impl->actionQueue.PopBack();
+    }
+    return n;
+}
+
+// ---- External-texture invalidation hooks ----
+
+void UiWindowStack::NotifyFontChanged() noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    m_impl->CancelActivePointerCapture(true, true, true);
+    if (rmlCtx != nullptr) {
+        m_impl->SyncUiSystemContext(rmlCtx, true);
+    }
+    m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::FontChanged, UiWindowHandle{}, StringView());
+}
+
+uint64_t UiWindowStack::GetTextureInvalidationEpoch() const noexcept {
+    return IsInitialized() ? m_impl->textureInvalidationEpoch : 0u;
+}
+
+Span<const UiTextureInvalidationEvent> UiWindowStack::PendingTextureInvalidations() const noexcept {
+    if (!IsInitialized() || m_impl->invalidationCount == 0u) {
+        return Span<const UiTextureInvalidationEvent>{};
+    }
+    return Span<const UiTextureInvalidationEvent>(m_impl->invalidationQueue.Data(), m_impl->invalidationCount);
+}
+
+size_t UiWindowStack::DrainTextureInvalidations(Span<UiTextureInvalidationEvent> outEvents) noexcept {
+    if (!IsInitialized() || m_impl->invalidationCount == 0u || outEvents.IsEmpty()) {
+        return 0u;
+    }
+    const size_t avail = static_cast<size_t>(m_impl->invalidationCount);
+    const size_t n = avail < outEvents.Size() ? avail : outEvents.Size();
+    for (size_t i = 0u; i < n; ++i) {
+        outEvents.Data()[i] = m_impl->invalidationQueue[i];
+    }
+    const size_t rem = avail - n;
+    for (size_t i = 0u; i < rem; ++i) {
+        m_impl->invalidationQueue[i] = m_impl->invalidationQueue[i + n];
+    }
+    m_impl->invalidationCount = static_cast<uint32_t>(rem);
+    return n;
+}
+
+// ---- Window stack lifecycle operations ----
+
 Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc& desc, bool preloadCandidate) noexcept {
     if (!IsInitialized()) {
         return Result<UiWindowPrepareTicket>::Failure(
@@ -1585,13 +2963,25 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
         return Result<UiWindowPrepareTicket>::Failure(
             MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
     }
-    if (desc.windowId.IsEmpty()) {
+    if (desc.windowId.IsEmpty() || desc.windowId.Size() >= 64u) {
         return Result<UiWindowPrepareTicket>::Failure(
-            MakeStackError(ErrorCode::InvalidArgument, "windowId cannot be empty", 4));
+            MakeStackError(ErrorCode::InvalidArgument, "windowId empty or exceeds 63 bytes", 4));
+    }
+    if (desc.requiredHitElementIds.Size() > kMaxRequiredHitTargets) {
+        return Result<UiWindowPrepareTicket>::Failure(
+            MakeStackError(ErrorCode::OutOfCapacity, "requiredHitElementIds exceeds max 8", 14));
+    }
+    if (desc.isHudLayer && desc.mode != UiWindowMode::Overlay) {
+        return Result<UiWindowPrepareTicket>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "Layer 0 HUD must use UiWindowMode::Overlay", 11));
     }
     if (m_impl->FindPreparingSlotById(desc.windowId) >= 0) {
         return Result<UiWindowPrepareTicket>::Failure(
             MakeStackError(ErrorCode::AlreadyExists, "windowId already preparing", 5));
+    }
+    if (desc.isHudLayer && m_impl->HasOtherHudSlot(desc.windowId)) {
+        return Result<UiWindowPrepareTicket>::Failure(
+            MakeStackError(ErrorCode::AlreadyExists, "Layer 0 HUD already exists", 12));
     }
 
     bool queuedBehindClosing = false;
@@ -1600,15 +2990,15 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
     const int32_t existingOrderIdx = m_impl->FindOrderIndexById(desc.windowId);
     if (existingOrderIdx >= 0) {
         const uint32_t existSlot = m_impl->order[static_cast<uint32_t>(existingOrderIdx)];
-        const WindowSlot& ews = m_impl->slots[existSlot];
-        if (ews.state == UiWindowState::Closing) {
+        const WindowSlot* ews = m_impl->slotPtrs[existSlot];
+        if (ews != nullptr && ews->state == UiWindowState::Closing) {
             if (m_impl->pendingReopenCount >= kMaxPendingRequests) {
                 return Result<UiWindowPrepareTicket>::Failure(
                     MakeStackError(ErrorCode::OutOfCapacity, "pending reopen queue exhausted", 6));
             }
             queuedBehindClosing = true;
             waitCloseSlot = existSlot;
-            waitCloseGen = ews.generation;
+            waitCloseGen = ews->generation;
         } else {
             return Result<UiWindowPrepareTicket>::Failure(
                 MakeStackError(ErrorCode::AlreadyExists, "duplicate active windowId", 5));
@@ -1625,23 +3015,24 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
             MakeStackError(ErrorCode::OutOfCapacity, "no free window slot", 8));
     }
 
-    WindowSlot& ws = m_impl->slots[freeSlot];
+    WindowSlot* ws = m_impl->AllocateWindowSlot(freeSlot);
+    if (ws == nullptr) {
+        return Result<UiWindowPrepareTicket>::Failure(
+            MakeStackError(ErrorCode::OutOfMemory, "WindowSlot allocation failed", 13));
+    }
     if (desc.isInlineRml) {
-        if (!ws.inlineRml.TryAssign(desc.rmlContent)) {
+        if (!ws->inlineRml.TryAssign(desc.rmlContent)) {
+            m_impl->ClearWindowSlotToIdle(freeSlot, rmlCtx);
             return Result<UiWindowPrepareTicket>::Failure(
                 MakeStackError(ErrorCode::OutOfMemory, "inline RML copy OOM", 9));
         }
-    } else {
-        ws.inlineRml.Release();
     }
     if (desc.applyInitialStyle && desc.isInlineStyle) {
-        if (!ws.inlineStyle.TryAssign(desc.stylePathOrContent)) {
-            ws.inlineRml.Release();
+        if (!ws->inlineStyle.TryAssign(desc.stylePathOrContent)) {
+            m_impl->ClearWindowSlotToIdle(freeSlot, rmlCtx);
             return Result<UiWindowPrepareTicket>::Failure(
                 MakeStackError(ErrorCode::OutOfMemory, "inline style copy OOM", 10));
         }
-    } else {
-        ws.inlineStyle.Release();
     }
 
     // Optional early preload of candidate stylesheet + hidden document (isolated from input & focus!).
@@ -1652,8 +3043,7 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
             Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes =
                 m_impl->ParseStyleSheet(desc.stylePathOrContent, desc.isInlineStyle);
             if (sRes.IsErr()) {
-                ws.inlineRml.Release();
-                ws.inlineStyle.Release();
+                m_impl->ClearWindowSlotToIdle(freeSlot, rmlCtx);
                 return Result<UiWindowPrepareTicket>::Failure(sRes.GetError());
             }
             preSheet = std::move(sRes.Value());
@@ -1661,8 +3051,7 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
         Result<Rml::ElementDocument*> dRes =
             m_impl->LoadCandidateDocument(rmlCtx, desc.rmlPath, desc.rmlContent, desc.isInlineRml);
         if (dRes.IsErr()) {
-            ws.inlineRml.Release();
-            ws.inlineStyle.Release();
+            m_impl->ClearWindowSlotToIdle(freeSlot, rmlCtx);
             return Result<UiWindowPrepareTicket>::Failure(dRes.GetError());
         }
         preDoc = dRes.Value();
@@ -1672,45 +3061,44 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
         }
     }
 
-    ws.state = UiWindowState::Preparing;
-    ws.requestSeq = ++m_impl->nextRequestSeq;
-    ws.closeRequestSeq = 0u;
-    ws.documentVersion = ++m_impl->nextDocumentVersion;
-    ws.targetId = EncodeWindowTargetId(m_impl->stackGeneration, freeSlot, ws.generation);
-    ws.windowId.Assign(desc.windowId);
-    ws.mode = desc.mode;
-    ws.handleBackAction = desc.handleBackAction;
-    ws.closeOnBackdropClick = desc.closeOnBackdropClick;
-    ws.visible = false;
-    ws.acceptingActions = false;
-    ws.subscriptionsActive = false;
-    ws.waitingForOldClose = queuedBehindClosing;
-    ws.autoActivateOnOldClose = false;
-    ws.payloadReady = false;
-    ws.waitCloseSlot = waitCloseSlot;
-    ws.waitCloseGen = waitCloseGen;
-    ws.isInlineRml = desc.isInlineRml;
-    ws.rmlPath.Assign(desc.rmlPath);
-    ws.hasCustomStyle = desc.applyInitialStyle;
-    ws.isInlineStyle = desc.isInlineStyle;
+    ws->state = UiWindowState::Preparing;
+    ws->requestSeq = ++m_impl->nextRequestSeq;
+    ws->closeRequestSeq = 0u;
+    ws->documentVersion = ++m_impl->nextDocumentVersion;
+    ws->targetId = EncodeWindowTargetId(m_impl->stackGeneration, freeSlot, ws->generation);
+    ws->windowId.Assign(desc.windowId);
+    ws->mode = desc.mode;
+    ws->isHudLayer = desc.isHudLayer;
+    ws->handleBackAction = desc.handleBackAction;
+    ws->closeOnBackdropClick = desc.closeOnBackdropClick;
+    ws->visible = false;
+    ws->acceptingActions = false;
+    ws->subscriptionsActive = false;
+    ws->waitingForOldClose = queuedBehindClosing;
+    ws->autoActivateOnOldClose = false;
+    ws->payloadReady = false;
+    ws->waitCloseSlot = waitCloseSlot;
+    ws->waitCloseGen = waitCloseGen;
+    ws->isInlineRml = desc.isInlineRml;
+    ws->rmlPath.Assign(desc.rmlPath);
+    ws->hasCustomStyle = desc.applyInitialStyle;
+    ws->isInlineStyle = desc.isInlineStyle;
     if (desc.applyInitialStyle && !desc.isInlineStyle) {
-        ws.stylePath.Assign(desc.stylePathOrContent);
+        ws->stylePath.Assign(desc.stylePathOrContent);
     } else {
-        ws.stylePath.Clear();
+        ws->stylePath.Clear();
     }
-    ws.defaultFocusElementId.Assign(desc.defaultFocusElementId);
-    ws.backdropElementId.Assign(desc.backdropElementId);
-    ws.savedFocusElementId.Clear();
-    ws.savedFocusWasRoot = false;
-    ws.requiredHitCount = 0u;
-    const size_t nReq = desc.requiredHitElementIds.Size() < kMaxRequiredHitTargets ? desc.requiredHitElementIds.Size()
-                                                                                   : kMaxRequiredHitTargets;
-    for (size_t k = 0; k < nReq; ++k) {
-        ws.requiredHitIds[ws.requiredHitCount++].Assign(desc.requiredHitElementIds[k]);
+    ws->defaultFocusElementId.Assign(desc.defaultFocusElementId);
+    ws->backdropElementId.Assign(desc.backdropElementId);
+    ws->savedFocusElementId.Clear();
+    ws->savedFocusWasRoot = false;
+    ws->requiredHitCount = 0u;
+    for (size_t k = 0; k < desc.requiredHitElementIds.Size(); ++k) {
+        ws->requiredHitIds[ws->requiredHitCount++].Assign(desc.requiredHitElementIds[k]);
     }
-    ws.document = nullptr;
-    ws.candidateDocument = preDoc;
-    ws.candidateSheet = std::move(preSheet);
+    ws->document = nullptr;
+    ws->candidateDocument = preDoc;
+    ws->candidateSheet = std::move(preSheet);
 
     if (queuedBehindClosing) {
         m_impl->pendingReopenSlots[m_impl->pendingReopenCount++] = freeSlot;
@@ -1720,10 +3108,10 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
     m_impl->UpdateResourcePeaks();
 
     UiWindowPrepareTicket ticket{};
-    ticket.handle = UiWindowHandle{freeSlot + 1u, ws.generation, m_impl->stackGeneration};
-    ticket.requestSeq = ws.requestSeq;
-    ticket.documentVersion = ws.documentVersion;
-    ticket.windowId = ws.windowId;
+    ticket.handle = UiWindowHandle{freeSlot + 1u, ws->generation, m_impl->stackGeneration};
+    ticket.requestSeq = ws->requestSeq;
+    ticket.documentVersion = ws->documentVersion;
+    ticket.windowId = ws->windowId;
     return Result<UiWindowPrepareTicket>::Success(ticket);
 }
 
@@ -1746,45 +3134,74 @@ Result<UiWindowHandle> UiWindowStack::CompletePushWindow(UiWindowPrepareTicket t
             MakeStackError(ErrorCode::StaleLease, "stale prepare ticket (stack/slot)", 3));
     }
     const uint32_t slotIdx = ticket.handle.slot - 1u;
-    WindowSlot& ws = m_impl->slots[slotIdx];
-    if (ws.state != UiWindowState::Preparing || ws.generation != ticket.handle.generation ||
-        ws.requestSeq != ticket.requestSeq || ws.documentVersion != ticket.documentVersion) {
+    WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+    if (ws == nullptr || ws->state != UiWindowState::Preparing || ws->generation != ticket.handle.generation ||
+        ws->requestSeq != ticket.requestSeq || ws->documentVersion != ticket.documentVersion) {
         ++m_impl->stats.staleAsyncCompletionsRejected;
         return Result<UiWindowHandle>::Failure(
             MakeStackError(ErrorCode::StaleLease, "stale prepare ticket (gen/req/docVer)", 4));
     }
 
-    if (ws.waitingForOldClose) {
-        // Store payload if supplied and defer activation until old Closing instance reaches Idle.
+    if (ws->waitingForOldClose) {
+        // Deferred activation leaves the slot Preparing, but its completion is still single-use.
+        if (ws->payloadReady || ws->autoActivateOnOldClose) {
+            ++m_impl->stats.staleAsyncCompletionsRejected;
+            return MakeStackError(ErrorCode::StaleLease, "prepare completion already accepted", 8);
+        }
+        // Stage payload copies FIRST so OOM never leaves partial mutations, and invalidate stale preloaded candidate!
         if (payload != nullptr) {
+            if (payload->requiredHitElementIds.Size() > kMaxRequiredHitTargets) {
+                return Result<UiWindowHandle>::Failure(
+                    MakeStackError(ErrorCode::OutOfCapacity, "deferred payload requiredHitElementIds exceeds max 8", 7));
+            }
+            String stagedRml(m_impl->allocator);
+            String stagedStyle(m_impl->allocator);
+            if (payload->useOverrideRml && payload->isInlineRml) {
+                if (!stagedRml.TryAssign(payload->rmlContent)) {
+                    return Result<UiWindowHandle>::Failure(
+                        MakeStackError(ErrorCode::OutOfMemory, "deferred payload RML OOM", 5));
+                }
+            }
+            if (payload->applyStyle && payload->isInlineStyle) {
+                if (!stagedStyle.TryAssign(payload->stylePathOrContent)) {
+                    return Result<UiWindowHandle>::Failure(
+                        MakeStackError(ErrorCode::OutOfMemory, "deferred payload style OOM", 6));
+                }
+            }
             if (payload->useOverrideRml) {
-                ws.isInlineRml = payload->isInlineRml;
-                ws.rmlPath.Assign(payload->rmlPath);
+                if (ws->candidateDocument != nullptr) {
+                    rmlCtx->UnfocusDocument(ws->candidateDocument);
+                    ws->candidateDocument->Close();
+                    ws->candidateDocument = nullptr;
+                }
+                ws->isInlineRml = payload->isInlineRml;
+                ws->rmlPath.Assign(payload->rmlPath);
                 if (payload->isInlineRml) {
-                    if (!ws.inlineRml.TryAssign(payload->rmlContent)) {
-                        return Result<UiWindowHandle>::Failure(
-                            MakeStackError(ErrorCode::OutOfMemory, "deferred payload RML OOM", 5));
-                    }
+                    ws->inlineRml = std::move(stagedRml);
                 } else {
-                    ws.inlineRml.Release();
+                    ws->inlineRml.Release();
                 }
             }
             if (payload->applyStyle) {
-                ws.hasCustomStyle = true;
-                ws.isInlineStyle = payload->isInlineStyle;
+                ws->candidateSheet.reset();
+                ws->hasCustomStyle = true;
+                ws->isInlineStyle = payload->isInlineStyle;
                 if (payload->isInlineStyle) {
-                    ws.stylePath.Clear();
-                    if (!ws.inlineStyle.TryAssign(payload->stylePathOrContent)) {
-                        return Result<UiWindowHandle>::Failure(
-                            MakeStackError(ErrorCode::OutOfMemory, "deferred payload style OOM", 6));
-                    }
+                    ws->stylePath.Clear();
+                    ws->inlineStyle = std::move(stagedStyle);
                 } else {
-                    ws.stylePath.Assign(payload->stylePathOrContent);
-                    ws.inlineStyle.Release();
+                    ws->stylePath.Assign(payload->stylePathOrContent);
+                    ws->inlineStyle.Release();
+                }
+            }
+            if (!payload->requiredHitElementIds.IsEmpty()) {
+                ws->requiredHitCount = 0u;
+                for (size_t k = 0; k < payload->requiredHitElementIds.Size(); ++k) {
+                    ws->requiredHitIds[ws->requiredHitCount++].Assign(payload->requiredHitElementIds[k]);
                 }
             }
         }
-        ws.payloadReady = true;
+        ws->payloadReady = true;
         return Result<UiWindowHandle>::Success(ticket.handle);
     }
 
@@ -1801,16 +3218,16 @@ Result<void> UiWindowStack::CancelPreparingWindow(UiWindowPrepareTicket ticket) 
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale prepare ticket", 2));
     }
     const uint32_t slotIdx = ticket.handle.slot - 1u;
-    WindowSlot& ws = m_impl->slots[slotIdx];
-    if (ws.state != UiWindowState::Preparing || ws.generation != ticket.handle.generation ||
-        ws.requestSeq != ticket.requestSeq || ws.documentVersion != ticket.documentVersion) {
+    WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+    if (ws == nullptr || ws->state != UiWindowState::Preparing || ws->generation != ticket.handle.generation ||
+        ws->requestSeq != ticket.requestSeq || ws->documentVersion != ticket.documentVersion) {
         ++m_impl->stats.staleAsyncCompletionsRejected;
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale prepare ticket", 3));
     }
 
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     m_impl->RemovePendingReopenEntry(slotIdx);
-    m_impl->ClearWindowSlotToIdle(ws, rmlCtx);
+    m_impl->ClearWindowSlotToIdle(slotIdx, rmlCtx);
     ++m_impl->stats.prepareCanceledCount;
     if (rmlCtx != nullptr) {
         UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
@@ -1831,8 +3248,9 @@ Result<UiWindowHandle> UiWindowStack::PushWindow(const UiWindowDesc& desc) noexc
     }
     const UiWindowPrepareTicket ticket = prepRes.Value();
     const uint32_t slotIdx = ticket.handle.slot - 1u;
-    if (m_impl->slots[slotIdx].waitingForOldClose) {
-        m_impl->slots[slotIdx].autoActivateOnOldClose = true;
+    WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+    if (ws != nullptr && ws->waitingForOldClose) {
+        ws->autoActivateOnOldClose = true;
         return Result<UiWindowHandle>::Success(ticket.handle);
     }
     return CompletePushWindow(ticket, nullptr);
@@ -1855,7 +3273,7 @@ Result<UiWindowCloseTicket> UiWindowStack::BeginCloseWindow(StringView windowId)
     const int32_t prepSlot = m_impl->FindPreparingSlotById(windowId);
     const int32_t orderIdx = m_impl->FindOrderIndexById(windowId);
     if (orderIdx < 0 && prepSlot >= 0) {
-        WindowSlot& pws = m_impl->slots[static_cast<uint32_t>(prepSlot)];
+        const WindowSlot& pws = *m_impl->slotPtrs[static_cast<uint32_t>(prepSlot)];
         UiWindowPrepareTicket pt{};
         pt.handle = UiWindowHandle{static_cast<uint32_t>(prepSlot) + 1u, pws.generation, m_impl->stackGeneration};
         pt.requestSeq = pws.requestSeq;
@@ -1890,7 +3308,7 @@ Result<UiWindowCloseTicket> UiWindowStack::BeginCloseWindow(UiWindowHandle handl
 
     const int32_t prepSlot = m_impl->FindPreparingSlotByHandle(handle);
     if (prepSlot >= 0) {
-        WindowSlot& pws = m_impl->slots[static_cast<uint32_t>(prepSlot)];
+        const WindowSlot& pws = *m_impl->slotPtrs[static_cast<uint32_t>(prepSlot)];
         UiWindowPrepareTicket pt{};
         pt.handle = handle;
         pt.requestSeq = pws.requestSeq;
@@ -1928,9 +3346,9 @@ Result<void> UiWindowStack::CompleteCloseWindow(UiWindowCloseTicket ticket, UiWi
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale close ticket", 3));
     }
     const uint32_t slotIdx = ticket.handle.slot - 1u;
-    const WindowSlot& ws = m_impl->slots[slotIdx];
-    if (ws.state != UiWindowState::Closing || ws.generation != ticket.handle.generation ||
-        ws.closeRequestSeq != ticket.closeRequestSeq || ws.documentVersion != ticket.documentVersion) {
+    const WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+    if (ws == nullptr || ws->state != UiWindowState::Closing || ws->generation != ticket.handle.generation ||
+        ws->closeRequestSeq != ticket.closeRequestSeq || ws->documentVersion != ticket.documentVersion) {
         ++m_impl->stats.staleCloseCompletionsRejected;
         return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "stale or duplicate close completion", 4));
     }
@@ -1983,25 +3401,69 @@ Result<uint32_t> UiWindowStack::PopTo(StringView windowId) noexcept {
         return Result<uint32_t>::Failure(MakeStackError(ErrorCode::NotFound, "PopTo target windowId not found", 3));
     }
     const uint32_t targetU = static_cast<uint32_t>(targetIdx);
+    const WindowSlot* targetSlot = m_impl->slotPtrs[m_impl->order[targetU]];
+    if (targetSlot == nullptr || targetSlot->state != UiWindowState::Active) {
+        return Result<uint32_t>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "PopTo target window is closing", 4));
+    }
     const uint32_t toPop = m_impl->count - 1u - targetU;
     if (toPop == 0u) {
         return Result<uint32_t>::Success(0u);
     }
 
+    const uint64_t prevCaptureTarget = m_impl->captureActive ? m_impl->capturedTargetId : 0u;
     m_impl->CancelActivePointerCapture(true, true);
     bool crossedBarrier = false;
+
+    FixedArray<UiWindowHandle, kMaxWindowStackDepth> closedHandles{};
+    FixedArray<UiFixedText<64>, kMaxWindowStackDepth> closedIds{};
+    uint32_t closedEventCount = 0u;
+
     for (uint32_t k = 0; k < toPop; ++k) {
         const uint32_t topOrderIdx = m_impl->count - 1u;
         const uint32_t slotIdx = m_impl->order[topOrderIdx];
-        WindowSlot& ws = m_impl->slots[slotIdx];
+        WindowSlot& ws = *m_impl->slotPtrs[slotIdx];
+        const bool wasClosing = (ws.state == UiWindowState::Closing);
+        const uint32_t closedGen = ws.generation;
+        const uint64_t poppedTargetId = ws.targetId;
+        const UiFixedText<64> poppedWinId = ws.windowId;
+        const UiWindowHandle poppedHandle{slotIdx + 1u, closedGen, m_impl->stackGeneration};
+
         if (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive) {
             crossedBarrier = true;
         }
-        ++m_impl->stats.closeStartedCount;
-        m_impl->ClearWindowSlotToIdle(ws, rmlCtx);
+        if (!wasClosing) {
+            ++m_impl->stats.closeStartedCount;
+        }
+        if (m_impl->callbacks.onCancelTarget != nullptr && poppedTargetId != 0u &&
+            poppedTargetId != prevCaptureTarget) {
+            m_impl->callbacks.onCancelTarget(m_impl->callbacks.userData, poppedTargetId);
+        }
+
+        // Cancel any orphaned queued reopen waiting on this popped window so no Preparing slot leaks!
+        for (uint32_t r = 0u; r < m_impl->pendingReopenCount;) {
+            const uint32_t qSlot = m_impl->pendingReopenSlots[r];
+            WindowSlot* qws = m_impl->slotPtrs[qSlot];
+            if (qws != nullptr && qws->state == UiWindowState::Preparing && qws->waitingForOldClose &&
+                ((qws->waitCloseSlot == slotIdx && qws->waitCloseGen == closedGen) ||
+                 qws->windowId.Equals(poppedWinId.View()))) {
+                m_impl->RemovePendingReopenEntry(qSlot);
+                m_impl->ClearWindowSlotToIdle(qSlot, rmlCtx);
+                ++m_impl->stats.prepareCanceledCount;
+                continue;
+            }
+            ++r;
+        }
+
+        m_impl->ClearWindowSlotToIdle(slotIdx, rmlCtx);
         --m_impl->count;
         ++m_impl->stats.popCount;
         ++m_impl->stats.closeCompletedCount;
+        if (closedEventCount < kMaxWindowStackDepth) {
+            closedHandles[closedEventCount] = poppedHandle;
+            closedIds[closedEventCount] = poppedWinId;
+            ++closedEventCount;
+        }
     }
     ++m_impl->stackMutationEpoch;
     m_impl->RecomputeBarrierCache();
@@ -2015,6 +3477,11 @@ Result<uint32_t> UiWindowStack::PopTo(StringView windowId) noexcept {
     m_impl->RestoreFocusToTopVisible(rmlCtx, true);
     m_impl->SyncUiSystemContext(rmlCtx, true);
     m_impl->UpdateResourcePeaks();
+
+    for (uint32_t e = 0u; e < closedEventCount; ++e) {
+        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::WindowClosed, closedHandles[e],
+                                        closedIds[e].View());
+    }
     return Result<uint32_t>::Success(toPop);
 }
 
@@ -2032,7 +3499,7 @@ Result<void> UiWindowStack::CloseWindow(StringView windowId) noexcept {
     if (orderIdx < 0) {
         const int32_t prepSlot = m_impl->FindPreparingSlotById(windowId);
         if (prepSlot >= 0) {
-            WindowSlot& pws = m_impl->slots[static_cast<uint32_t>(prepSlot)];
+            const WindowSlot& pws = *m_impl->slotPtrs[static_cast<uint32_t>(prepSlot)];
             UiWindowPrepareTicket pt{};
             pt.handle = UiWindowHandle{static_cast<uint32_t>(prepSlot) + 1u, pws.generation, m_impl->stackGeneration};
             pt.requestSeq = pws.requestSeq;
@@ -2064,7 +3531,7 @@ Result<void> UiWindowStack::CloseWindow(UiWindowHandle handle) noexcept {
 
     const int32_t prepSlot = m_impl->FindPreparingSlotByHandle(handle);
     if (prepSlot >= 0) {
-        WindowSlot& pws = m_impl->slots[static_cast<uint32_t>(prepSlot)];
+        const WindowSlot& pws = *m_impl->slotPtrs[static_cast<uint32_t>(prepSlot)];
         UiWindowPrepareTicket pt{};
         pt.handle = handle;
         pt.requestSeq = pws.requestSeq;
@@ -2095,12 +3562,13 @@ void UiWindowStack::ClearAll() noexcept {
     if (m_impl->hasPendingRefresh) {
         m_impl->CleanupStagedRefresh(rmlCtx, false);
     }
+    const bool hadLiveWindows = m_impl->count > 0u;
     const bool hadBarrier = m_impl->cachedModalBarrierIndex >= 0;
     m_impl->CancelActivePointerCapture(true, true, true);
 
     for (uint32_t i = 0; i < kMaxWindowStackDepth; ++i) {
-        if (m_impl->slots[i].state != UiWindowState::Idle) {
-            m_impl->ClearWindowSlotToIdle(m_impl->slots[i], rmlCtx);
+        if (m_impl->slotPtrs[i] != nullptr) {
+            m_impl->ClearWindowSlotToIdle(i, rmlCtx);
         }
     }
     m_impl->count = 0u;
@@ -2121,6 +3589,9 @@ void UiWindowStack::ClearAll() noexcept {
         m_impl->focusedOnRoot = false;
     }
     m_impl->UpdateResourcePeaks();
+    if (hadLiveWindows) {
+        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::StackCleared, UiWindowHandle{}, StringView());
+    }
 }
 
 Result<void> UiWindowStack::FocusWindowElement(StringView windowId, StringView elementId) noexcept {
@@ -2140,19 +3611,19 @@ Result<void> UiWindowStack::FocusWindowElement(StringView windowId, StringView e
         return Result<void>::Failure(
             MakeStackError(ErrorCode::InvalidState, "cannot focus window blocked by active modal barrier", 4));
     }
-    WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
-    if (ws.state != UiWindowState::Active || !ws.visible || ws.document == nullptr) {
+    WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    if (ws == nullptr || ws->state != UiWindowState::Active || !ws->visible || ws->document == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "window is hidden or closing", 5));
     }
     Rml::Element* target =
-        elementId.IsEmpty() ? static_cast<Rml::Element*>(ws.document) : FindElementByIdSafe(ws.document, elementId);
+        elementId.IsEmpty() ? static_cast<Rml::Element*>(ws->document) : FindElementByIdSafe(ws->document, elementId);
     if (target == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "focus target element not found", 6));
     }
     if (!IsElementFocusable(target)) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "target element is not focusable", 7));
     }
-    m_impl->ApplyFocusToWindow(rmlCtx, ws, target, FocusCandidateKind::Default, false);
+    m_impl->ApplyFocusToWindow(rmlCtx, *ws, target, FocusCandidateKind::Default, false);
     m_impl->SyncUiSystemContext(rmlCtx, true);
     return Result<void>::Success();
 }
@@ -2228,7 +3699,10 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerMove(uint32_t pointerId,
         res.blockedByModal = true;
         res.hitBackdrop = hit.hitBackdrop;
         if (hit.orderIndex >= 0) {
-            res.hitWindowId = m_impl->slots[m_impl->order[static_cast<uint32_t>(hit.orderIndex)]].windowId;
+            const WindowSlot* hws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(hit.orderIndex)]];
+            if (hws != nullptr) {
+                res.hitWindowId = hws->windowId;
+            }
         }
         AssignElementId(hit.element, res.hitElementId);
         return Result<UiInputRouteResult>::Success(res);
@@ -2238,7 +3712,10 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerMove(uint32_t pointerId,
         (void)rmlCtx->ProcessMouseMove(x, y, 0);
         res.consumed = true;
         res.hitBackdrop = hit.hitBackdrop;
-        res.hitWindowId = m_impl->slots[m_impl->order[static_cast<uint32_t>(hit.orderIndex)]].windowId;
+        const WindowSlot* hws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(hit.orderIndex)]];
+        if (hws != nullptr) {
+            res.hitWindowId = hws->windowId;
+        }
         AssignElementId(hit.element, res.hitElementId);
         return Result<UiInputRouteResult>::Success(res);
     }
@@ -2286,7 +3763,10 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId,
         res.hitTargetId = secHit.targetId;
         res.consumed = res.blockedByModal || (secHit.orderIndex >= 0 && secHit.element != nullptr);
         if (secHit.orderIndex >= 0) {
-            res.hitWindowId = m_impl->slots[m_impl->order[static_cast<uint32_t>(secHit.orderIndex)]].windowId;
+            const WindowSlot* hws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(secHit.orderIndex)]];
+            if (hws != nullptr) {
+                res.hitWindowId = hws->windowId;
+            }
         }
         AssignElementId(secHit.element, res.hitElementId);
         return Result<UiInputRouteResult>::Success(res);
@@ -2314,7 +3794,7 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId,
         m_impl->captureCanceled = false;
     }
 
-    const UiWindowStackImpl::HitTestOutcome hit = m_impl->HitTestAllowed(rmlCtx, x, y);
+    const UiWindowStackImpl::HitTestOutcome hit = m_impl->HitTestAllowed(rmlCtx, x, y, true);
     res.clippedOut = hit.clippedOut;
     res.hitTargetId = hit.targetId;
 
@@ -2326,25 +3806,28 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId,
         res.hitBackdrop = hit.hitBackdrop;
         if (hit.orderIndex >= 0) {
             const uint32_t slotIdx = m_impl->order[static_cast<uint32_t>(hit.orderIndex)];
-            const WindowSlot& ws = m_impl->slots[slotIdx];
-            res.hitWindowId = ws.windowId;
-            if (ws.state == UiWindowState::Active && ws.acceptingActions && ws.closeOnBackdropClick) {
-                m_impl->captureActive = true;
-                m_impl->captureIsBackdrop = true;
-                m_impl->captureClickEligible = true;
-                m_impl->capturedPointerId = pointerId;
-                m_impl->capturedSlotIndex = slotIdx;
-                m_impl->capturedWindowGen = ws.generation;
-                m_impl->capturedDocGen = ws.documentGeneration;
-                m_impl->capturedDocVersion = ws.documentVersion;
-                m_impl->capturedInteractionGen = m_impl->interactionGeneration;
-                m_impl->capturedSurfaceVersion = m_impl->surfaceVersion;
-                m_impl->capturedWorldKey = m_impl->worldKey;
-                m_impl->capturedTargetId = ws.targetId;
-                m_impl->capturedWindowId = ws.windowId;
-                m_impl->capturedElementId = ws.backdropElementId;
-                m_impl->capturedElementPtr = nullptr;
-                res.captureStarted = true;
+            const WindowSlot* ws = m_impl->slotPtrs[slotIdx];
+            if (ws != nullptr) {
+                res.hitWindowId = ws->windowId;
+                if (hit.hitBackdrop && ws->state == UiWindowState::Active && ws->acceptingActions &&
+                    ws->closeOnBackdropClick) {
+                    m_impl->captureActive = true;
+                    m_impl->captureIsBackdrop = true;
+                    m_impl->captureClickEligible = true;
+                    m_impl->capturedPointerId = pointerId;
+                    m_impl->capturedSlotIndex = slotIdx;
+                    m_impl->capturedWindowGen = ws->generation;
+                    m_impl->capturedDocGen = ws->documentGeneration;
+                    m_impl->capturedDocVersion = ws->documentVersion;
+                    m_impl->capturedInteractionGen = m_impl->interactionGeneration;
+                    m_impl->capturedSurfaceVersion = m_impl->surfaceVersion;
+                    m_impl->capturedWorldKey = m_impl->worldKey;
+                    m_impl->capturedTargetId = ws->targetId;
+                    m_impl->capturedWindowId = ws->windowId;
+                    m_impl->capturedElementId = ws->backdropElementId;
+                    m_impl->capturedElementPtr = nullptr;
+                    res.captureStarted = true;
+                }
             }
         }
         AssignElementId(hit.element, res.hitElementId);
@@ -2357,7 +3840,7 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(uint32_t pointerId,
     }
 
     const uint32_t slotIdx = m_impl->order[static_cast<uint32_t>(hit.orderIndex)];
-    WindowSlot& ws = m_impl->slots[slotIdx];
+    WindowSlot& ws = *m_impl->slotPtrs[slotIdx];
     UiFixedText<64> hitId{};
     AssignElementId(hit.element, hitId);
 
@@ -2496,13 +3979,15 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(uint32_t pointerId, U
     // Verify full identity tuple: window handle/gen, document gen/ver, interaction gen, surface/world, barrier!
     const int32_t capOrderIdx = m_impl->FindOrderIndexById(capWinId.View());
     const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
+    const WindowSlot* capWs = (capSlot < kMaxWindowStackDepth) ? m_impl->slotPtrs[capSlot] : nullptr;
     const bool identityValid = (capOrderIdx >= 0) &&
                                (m_impl->order[static_cast<uint32_t>(capOrderIdx)] == capSlot) &&
-                               (m_impl->slots[capSlot].state == UiWindowState::Active) &&
-                               (m_impl->slots[capSlot].acceptingActions) &&
-                               (m_impl->slots[capSlot].generation == capGen) &&
-                               (m_impl->slots[capSlot].documentGeneration == capDocGen) &&
-                               (m_impl->slots[capSlot].documentVersion == capDocVer) &&
+                               (capWs != nullptr) &&
+                               (capWs->state == UiWindowState::Active) &&
+                               (capWs->acceptingActions) &&
+                               (capWs->generation == capGen) &&
+                               (capWs->documentGeneration == capDocGen) &&
+                               (capWs->documentVersion == capDocVer) &&
                                (capIntGen == m_impl->interactionGeneration) &&
                                (capSurfVer == m_impl->surfaceVersion) &&
                                (capWorldKey == m_impl->worldKey) &&
@@ -2517,17 +4002,16 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(uint32_t pointerId, U
         return Result<UiInputRouteResult>::Success(res);
     }
 
-    const UiWindowStackImpl::HitTestOutcome hit = m_impl->HitTestAllowed(rmlCtx, x, y);
+    const UiWindowStackImpl::HitTestOutcome hit = m_impl->HitTestAllowed(rmlCtx, x, y, wasBackdrop);
     res.clippedOut = hit.clippedOut;
     res.hitTargetId = hit.targetId;
 
     if (wasBackdrop) {
         res.consumed = true;
-        res.hitBackdrop = true;
-        res.blockedByModal = modalActive;
+        res.hitBackdrop = hit.hitBackdrop;
+        res.blockedByModal = (capWs->mode != UiWindowMode::Overlay);
         res.hitWindowId = capWinId;
-        if (wasClickEligible && hit.orderIndex == capOrderIdx && hit.hitBackdrop &&
-            m_impl->slots[capSlot].closeOnBackdropClick) {
+        if (wasClickEligible && hit.orderIndex == capOrderIdx && hit.hitBackdrop && capWs->closeOnBackdropClick) {
             ++m_impl->stats.popCount;
             m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(capOrderIdx), true);
             res.backdropClosedWindow = true;
@@ -2542,8 +4026,7 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(uint32_t pointerId, U
         if (!capElId.IsEmpty()) {
             sameTarget = releaseId.Equals(capElId.View());
         } else {
-            sameTarget =
-                (hit.element == capElPtr) && IsElementInDocumentFast(m_impl->slots[capSlot].document, capElPtr);
+            sameTarget = (hit.element == capElPtr) && IsElementInDocumentFast(capWs->document, capElPtr);
         }
     }
 
@@ -2663,8 +4146,31 @@ void UiWindowStack::OnWorldChanged(uint64_t newWorldKey) noexcept {
     } else {
         m_impl->worldKey = newWorldKey;
     }
+    m_impl->dispatchWorldKey = m_impl->worldKey;
+    m_impl->stats.actionEventsDropped += static_cast<uint64_t>(m_impl->actionQueue.Size());
+    m_impl->actionQueue.Clear();
+    m_impl->stepDedup.Clear();
+    if (m_impl->ui != nullptr && m_impl->ui->IsInitialized()) {
+        (void)m_impl->ui->SetDispatchContext(m_impl->context, m_impl->dispatchWorldKey, m_impl->dispatchTargetTick,
+                                             m_impl->dispatchEntityRef);
+    }
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    // A world change also cancels reopens waiting behind a closing document. Their tickets
+    // carry slot and document generations but cannot establish the new world's identity.
+    bool canceled = false;
+    for (uint32_t i = 0u; i < kMaxWindowStackDepth; ++i) {
+        const WindowSlot* slot = m_impl->slotPtrs[i];
+        if (slot != nullptr && slot->state == UiWindowState::Preparing) {
+            m_impl->ClearWindowSlotToIdle(i, rmlCtx);
+            ++m_impl->stats.prepareCanceledCount;
+            canceled = true;
+        }
+    }
+    m_impl->pendingReopenCount = 0u;
+    if (canceled && rmlCtx != nullptr) {
+        UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    }
     m_impl->CancelActivePointerCapture(true, true, true);
     if (rmlCtx != nullptr) {
         UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(*m_impl->ui, m_impl->context);
@@ -2721,21 +4227,31 @@ Result<UiKeyRouteResult> UiWindowStack::ProcessKeyEvent(uint32_t keyCode, bool p
         UiWindowStackBridge::ProcessKeyCapture(*m_impl->ui, m_impl->context, keyCode, pressed, modalBarrier);
     res.focusedElementId = m_impl->focusedElementId;
 
+    // Resolve topmost active target window (preferring focused window if active, else topmost active).
+    auto pickTopActiveWindowId = [this]() noexcept -> UiFixedText<64> {
+        for (int32_t i = static_cast<int32_t>(m_impl->count) - 1; i >= 0; --i) {
+            const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(i)]];
+            if (ws != nullptr && ws->state == UiWindowState::Active) {
+                return ws->windowId;
+            }
+        }
+        if (m_impl->count > 0u && m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]] != nullptr) {
+            return m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
+        }
+        return UiFixedText<64>{};
+    };
+
     if (modalBarrier) {
         res.consumedByUi = true;
         res.blockedByModal = true;
         res.gameplayKeyEdge = false;
-        if (m_impl->count > 0u) {
-            res.targetWindowId = m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId;
-        }
+        res.targetWindowId = pickTopActiveWindowId();
         ++m_impl->stats.modalBlockedKeys;
         return Result<UiKeyRouteResult>::Success(res);
     }
 
     if (m_impl->count > 0u) {
-        res.targetWindowId = m_impl->focusedWindowId.IsEmpty()
-                                 ? m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId
-                                 : m_impl->focusedWindowId;
+        res.targetWindowId = m_impl->focusedWindowId.IsEmpty() ? pickTopActiveWindowId() : m_impl->focusedWindowId;
     }
     return Result<UiKeyRouteResult>::Success(res);
 }
@@ -2765,27 +4281,30 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
     // Walk top-down: find first eligible window; Closing consumes once & stops;
     // non-dismissible Modal/Exclusive consumes & stops; single Back closes at most ONE layer!
     for (int32_t i = static_cast<int32_t>(m_impl->count) - 1; i >= minIdx; --i) {
-        const WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(i)]];
-        if (ws.state == UiWindowState::Closing) {
+        const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(i)]];
+        if (ws == nullptr) {
+            continue;
+        }
+        if (ws->state == UiWindowState::Closing) {
             res.handled = true;
             res.consumedWhileClosing = true;
             res.closedWindow = false;
-            res.blockedByModal = (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive);
-            res.handledByWindowId = ws.windowId;
-            res.newTopWindowId = m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId;
+            res.blockedByModal = (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive);
+            res.handledByWindowId = ws->windowId;
+            res.newTopWindowId = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
             res.restoredFocusElementId = m_impl->focusedElementId;
             ++m_impl->stats.duplicateCloseConsumed;
             ++m_impl->stats.backActionsHandled;
             return Result<UiBackActionResult>::Success(res);
         }
-        if (ws.state != UiWindowState::Active || !ws.visible) {
+        if (ws->state != UiWindowState::Active || !ws->visible) {
             continue;
         }
-        if (ws.handleBackAction) {
+        if (ws->handleBackAction) {
             res.handled = true;
             res.closedWindow = true;
-            res.handledByWindowId = ws.windowId;
-            res.closedWindowId = ws.windowId;
+            res.handledByWindowId = ws->windowId;
+            res.closedWindowId = ws->windowId;
             if (static_cast<uint32_t>(i) + 1u < m_impl->count) {
                 ++m_impl->stats.closeMiddleCount;
             } else {
@@ -2794,17 +4313,17 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
             ++m_impl->stats.backActionsHandled;
             m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(i), true);
             if (m_impl->count > 0u) {
-                res.newTopWindowId = m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId;
+                res.newTopWindowId = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
             }
             res.restoredFocusElementId = m_impl->focusedElementId;
             return Result<UiBackActionResult>::Success(res);
         }
-        if (ws.mode == UiWindowMode::Modal || ws.mode == UiWindowMode::Exclusive) {
+        if (ws->mode == UiWindowMode::Modal || ws->mode == UiWindowMode::Exclusive) {
             res.handled = true;
             res.blockedByModal = true;
             res.closedWindow = false;
-            res.handledByWindowId = ws.windowId;
-            res.newTopWindowId = m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId;
+            res.handledByWindowId = ws->windowId;
+            res.newTopWindowId = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
             res.restoredFocusElementId = m_impl->focusedElementId;
             ++m_impl->stats.modalBlockedBackActions;
             ++m_impl->stats.backActionsHandled;
@@ -2815,14 +4334,16 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
     if (barrierIdx >= 0) {
         res.handled = true;
         res.blockedByModal = true;
-        res.handledByWindowId = m_impl->slots[m_impl->order[static_cast<uint32_t>(barrierIdx)]].windowId;
-        res.newTopWindowId = m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId;
+        res.handledByWindowId = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(barrierIdx)]]->windowId;
+        res.newTopWindowId = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
         res.restoredFocusElementId = m_impl->focusedElementId;
         ++m_impl->stats.modalBlockedBackActions;
         ++m_impl->stats.backActionsHandled;
     }
     return Result<UiBackActionResult>::Success(res);
 }
+
+// ---- Atomic two-phase locale refresh & high-level SetLocale() auto-relocalization ----
 
 Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& request) noexcept {
     if (!IsInitialized()) {
@@ -2842,10 +4363,17 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "localeTag cannot be empty", 4));
     }
 
-    // Verify all overrides refer to live Active windows before staging anything.
+    // Verify all overrides refer to live Active windows and fit requiredHitElementIds cap before staging anything.
     for (size_t k = 0; k < request.overrides.Size(); ++k) {
+        if (request.overrides[k].requiredHitElementIds.Size() > kMaxRequiredHitTargets) {
+            ++m_impl->stats.localeRefreshFailures;
+            ++m_impl->stats.localeRollbacks;
+            return Result<void>::Failure(MakeStackError(
+                ErrorCode::OutOfCapacity, "locale refresh override requiredHitElementIds exceeds max 8", 10));
+        }
         const int32_t idx = m_impl->FindOrderIndexById(request.overrides[k].windowId);
-        if (idx < 0 || m_impl->slots[m_impl->order[static_cast<uint32_t>(idx)]].state != UiWindowState::Active) {
+        if (idx < 0 ||
+            m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(idx)]]->state != UiWindowState::Active) {
             ++m_impl->stats.localeRefreshFailures;
             ++m_impl->stats.localeRollbacks;
             return Result<void>::Failure(
@@ -2866,6 +4394,12 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
         globalSheet = std::move(gRes.Value());
     }
 
+    if (!m_impl->AllocateStagedSlots(m_impl->count)) {
+        ++m_impl->stats.localeRefreshFailures;
+        ++m_impl->stats.localeRollbacks;
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "staged refresh slots OOM", 9));
+    }
+
     // Snapshot IME, scroll, and identity state WITHOUT mutating live windows or canceling live capture!
     m_impl->stagedImeState = m_impl->ui->GetImeState(m_impl->context);
     m_impl->stagedSurfaceVersion = m_impl->surfaceVersion;
@@ -2879,10 +4413,10 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
     m_impl->stagedCount = m_impl->count;
     for (uint32_t i = 0; i < m_impl->count; ++i) {
         const uint32_t slotIdx = m_impl->order[i];
-        WindowSlot& ws = m_impl->slots[slotIdx];
+        WindowSlot& ws = *m_impl->slotPtrs[slotIdx];
         m_impl->SaveScrollState(ws);
 
-        StagedRefreshSlot& st = m_impl->staged[i];
+        StagedRefreshSlot& st = m_impl->stagedSlots[i];
         st.active = true;
         st.slotIndex = slotIdx;
         st.expectedWindowGen = ws.generation;
@@ -2994,7 +4528,8 @@ Result<void> UiWindowStack::BeginLocaleRefresh(const UiLocaleRefreshRequest& req
 
             // C15-01 §5.2 item 2: verify critical interactive elements with IsHitTarget semantics!
             const bool willBeVisible = static_cast<int32_t>(i) >= exclusiveBase;
-            if (willBeVisible && (st.requiredHitCount > 0u || request.verifyCriticalHitTargets)) {
+            if (!m_impl->deferBeginHitValidation && willBeVisible &&
+                (st.requiredHitCount > 0u || request.verifyCriticalHitTargets)) {
                 Result<void> hitValid = m_impl->ValidateCandidateHitTargets(
                     rmlCtx, st.candidateDoc, st.requiredHitIds, st.requiredHitCount, ws.defaultFocusElementId.View(),
                     request.verifyCriticalHitTargets);
@@ -3065,14 +4600,14 @@ Result<void> UiWindowStack::ValidateBeforeCommitLocaleRefresh(uint64_t expectedL
 
     const int32_t exclusiveBase = m_impl->cachedExclusiveBaseIndex;
     for (uint32_t i = 0; i < m_impl->stagedCount; ++i) {
-        const StagedRefreshSlot& st = m_impl->staged[i];
+        const StagedRefreshSlot& st = m_impl->stagedSlots[i];
         if (!st.active || m_impl->order[i] != st.slotIndex) {
             m_impl->stagedValidated = false;
             return Result<void>::Failure(MakeStackError(ErrorCode::StaleLease, "window order changed before commit", 8));
         }
-        const WindowSlot& ws = m_impl->slots[st.slotIndex];
-        if (ws.state != UiWindowState::Active || ws.generation != st.expectedWindowGen ||
-            ws.documentGeneration != st.expectedDocGen || ws.documentVersion != st.expectedDocVersion) {
+        const WindowSlot* ws = m_impl->slotPtrs[st.slotIndex];
+        if (ws == nullptr || ws->state != UiWindowState::Active || ws->generation != st.expectedWindowGen ||
+            ws->documentGeneration != st.expectedDocGen || ws->documentVersion != st.expectedDocVersion) {
             m_impl->stagedValidated = false;
             return Result<void>::Failure(
                 MakeStackError(ErrorCode::StaleLease, "window instance/document generation changed", 9));
@@ -3085,14 +4620,14 @@ Result<void> UiWindowStack::ValidateBeforeCommitLocaleRefresh(uint64_t expectedL
             const bool willBeVisible = static_cast<int32_t>(i) >= exclusiveBase;
             if (willBeVisible && (st.requiredHitCount > 0u || m_impl->stagedVerifyHitTargets)) {
                 Result<void> hitRes = m_impl->ValidateCandidateHitTargets(
-                    rmlCtx, st.candidateDoc, st.requiredHitIds, st.requiredHitCount, ws.defaultFocusElementId.View(),
+                    rmlCtx, st.candidateDoc, st.requiredHitIds, st.requiredHitCount, ws->defaultFocusElementId.View(),
                     m_impl->stagedVerifyHitTargets);
                 if (hitRes.IsErr()) {
                     m_impl->stagedValidated = false;
                     return hitRes;
                 }
             }
-        } else if (ws.document == nullptr) {
+        } else if (ws->document == nullptr) {
             m_impl->stagedValidated = false;
             return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "live window document missing", 11));
         }
@@ -3113,53 +4648,59 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
 
     // Preserve currently focused window's saved focus, scroll, and IME state before swapping.
     const UiImeState savedIme = m_impl->ui->GetImeState(m_impl->context);
+    const UiFixedText<64> prevFocusedWindowId = m_impl->focusedWindowId;
     for (uint32_t i = 0; i < m_impl->count; ++i) {
-        m_impl->SaveScrollState(m_impl->slots[m_impl->order[i]]);
+        m_impl->SaveScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
     }
     if (m_impl->count > 0u) {
-        const int32_t focusOrderIdx = m_impl->FindOrderIndexById(m_impl->focusedWindowId.View());
+        const int32_t focusOrderIdx = m_impl->FindOrderIndexById(prevFocusedWindowId.View());
         if (focusOrderIdx >= 0) {
-            m_impl->SaveCurrentWindowFocus(rmlCtx, m_impl->slots[m_impl->order[static_cast<uint32_t>(focusOrderIdx)]]);
+            m_impl->SaveCurrentWindowFocus(rmlCtx,
+                                           *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusOrderIdx)]]);
         }
     }
 
     // Cancel old press/capture so stale pointer Up can NEVER fire on post-locale-switch layout!
     m_impl->CancelActivePointerCapture(true, true, true);
 
-    for (uint32_t i = 0; i < m_impl->stagedCount; ++i) {
-        StagedRefreshSlot& st = m_impl->staged[i];
-        if (!st.active) {
-            continue;
-        }
-        WindowSlot& ws = m_impl->slots[st.slotIndex];
-        if (st.replaceDocument && st.candidateDoc != nullptr) {
-            if (ws.document != nullptr) {
-                rmlCtx->UnfocusDocument(ws.document);
-                ws.document->Close();
+    if (m_impl->stagedSlots != nullptr) {
+        for (uint32_t i = 0; i < m_impl->stagedCount; ++i) {
+            StagedRefreshSlot& st = m_impl->stagedSlots[i];
+            if (!st.active) {
+                continue;
             }
-            ws.document = st.candidateDoc;
-            st.candidateDoc = nullptr;
-            ws.documentGeneration = BumpGen(ws.documentGeneration);
-            ws.documentVersion = ++m_impl->nextDocumentVersion;
-            ws.isInlineRml = st.newIsInlineRml;
-            ws.rmlPath = st.newRmlPath;
-            ws.inlineRml = std::move(st.newInlineRml);
-        } else if (st.replaceStyle && st.candidateSheet && ws.document != nullptr) {
-            ws.document->SetStyleSheetContainer(st.candidateSheet);
-        }
+            WindowSlot& ws = *m_impl->slotPtrs[st.slotIndex];
+            if (st.replaceDocument && st.candidateDoc != nullptr) {
+                if (ws.document != nullptr) {
+                    rmlCtx->UnfocusDocument(ws.document);
+                    ws.document->Close();
+                }
+                ws.document = st.candidateDoc;
+                st.candidateDoc = nullptr;
+                ws.documentGeneration = BumpGen(ws.documentGeneration);
+                m_impl->slotDocGenerations[st.slotIndex] = ws.documentGeneration;
+                ws.documentVersion = ++m_impl->nextDocumentVersion;
+                ws.isInlineRml = st.newIsInlineRml;
+                ws.rmlPath = st.newRmlPath;
+                ws.inlineRml = std::move(st.newInlineRml);
+            } else if (st.replaceStyle && st.candidateSheet && ws.document != nullptr) {
+                ws.document->SetStyleSheetContainer(st.candidateSheet);
+            }
 
-        if (st.replaceStyle) {
-            ws.hasCustomStyle = true;
-            ws.isInlineStyle = st.newIsInlineStyle;
-            ws.stylePath = st.newStylePath;
-            ws.inlineStyle = std::move(st.newInlineStyle);
-        }
+            if (st.replaceStyle) {
+                ws.hasCustomStyle = true;
+                ws.isInlineStyle = st.newIsInlineStyle;
+                ws.stylePath = st.newStylePath;
+                ws.inlineStyle = std::move(st.newInlineStyle);
+            }
 
-        st.candidateSheet.reset();
-        st.newInlineRml.Release();
-        st.newInlineStyle.Release();
-        st.requiredHitCount = 0u;
-        st.active = false;
+            st.candidateSheet.reset();
+            st.newInlineRml.Release();
+            st.newInlineStyle.Release();
+            st.requiredHitCount = 0u;
+            st.active = false;
+        }
+        m_impl->FreeStagedSlots();
     }
 
     m_impl->activeLocaleTag = m_impl->stagedLocaleTag;
@@ -3174,9 +4715,9 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
 
     UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
     m_impl->SyncVisibilityAndZOrder();
-    m_impl->RestoreFocusToTopVisible(rmlCtx, true);
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
     for (uint32_t i = 0; i < m_impl->count; ++i) {
-        m_impl->RestoreScrollState(m_impl->slots[m_impl->order[i]]);
+        m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
     }
     m_impl->SyncUiSystemContext(rmlCtx, true);
 
@@ -3189,6 +4730,9 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
         }
     }
     m_impl->UpdateResourcePeaks();
+    if (!m_impl->suppressCommitTextureInvalidation) {
+        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
+    }
 }
 
 Result<void> UiWindowStack::CommitLocaleRefresh() noexcept {
@@ -3228,6 +4772,288 @@ Result<void> UiWindowStack::RefreshLocaleAndStyles(const UiLocaleRefreshRequest&
     return Result<void>::Success();
 }
 
+Result<void> UiWindowStack::SetLocale(StringView localeTag, uint64_t localeGeneration,
+                                      const UiLocaleRefreshRequest* optionalRefresh) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (m_impl->hasPendingRefresh && !m_impl->stagedInvalidated) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "cannot call SetLocale while locale refresh is pending", 2));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    if (localeTag.IsEmpty() || localeTag.Size() >= 64u || !IsValidUtf8NoNul(localeTag)) {
+        ++m_impl->stats.localeRefreshFailures;
+        ++m_impl->stats.localeRollbacks;
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "localeTag invalid or empty", 4));
+    }
+
+    const uint64_t nextGen =
+        (localeGeneration != 0u) ? localeGeneration : (m_impl->activeLocaleGeneration + 1u);
+
+    const bool hasRefresh = (optionalRefresh != nullptr);
+    UiLocaleRefreshRequest req{};
+    if (hasRefresh) {
+        req = *optionalRefresh;
+        if (req.localeTag.IsEmpty()) {
+            req.localeTag = localeTag;
+        }
+        if (req.localeGeneration == 0u) {
+            req.localeGeneration = nextGen;
+        }
+        // Defer hit-target validation until after candidate docs are localized when a resolver is active.
+        m_impl->deferBeginHitValidation = (m_impl->localeResolver.resolveText != nullptr);
+        const Result<void> beginRes = BeginLocaleRefresh(req);
+        m_impl->deferBeginHitValidation = false;
+        if (beginRes.IsErr()) {
+            return beginRes;
+        }
+    }
+
+    auto failAndRollback = [&](const Error& err) noexcept -> Result<void> {
+        if (hasRefresh) {
+            RollbackLocaleRefresh();
+            ++m_impl->stats.localeRefreshFailures;
+        } else {
+            ++m_impl->stats.localeRefreshFailures;
+            ++m_impl->stats.localeRollbacks;
+        }
+        return Result<void>::Failure(err);
+    };
+
+    // Phase 1: Stage & validate all element and DataModel text resolutions into an owned arena
+    // BEFORE mutating any live DOM/models! Protects against scratch-buffer UiLocaleResolver reuse.
+    Array<char> resolvedArena(m_impl->allocator);
+    Array<PendingElementLocaleUpdate> elemUpdates(m_impl->allocator);
+    Array<PendingFieldLocaleUpdate> fieldUpdates(m_impl->allocator);
+
+    if (m_impl->localeResolver.resolveText != nullptr) {
+        Array<Rml::Element*> traverseStack(m_impl->allocator);
+        for (uint32_t i = 0u; i < m_impl->count; ++i) {
+            Rml::ElementDocument* targetDoc = nullptr;
+            bool isCandidateDoc = false;
+            if (hasRefresh && m_impl->stagedSlots != nullptr && i < m_impl->stagedCount &&
+                m_impl->stagedSlots[i].active && m_impl->stagedSlots[i].replaceDocument &&
+                m_impl->stagedSlots[i].candidateDoc != nullptr) {
+                targetDoc = m_impl->stagedSlots[i].candidateDoc;
+                isCandidateDoc = true;
+            } else {
+                WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+                if (ws == nullptr || ws->state != UiWindowState::Active || ws->document == nullptr) {
+                    continue;
+                }
+                targetDoc = ws->document;
+            }
+            traverseStack.Clear();
+            if (traverseStack.Capacity() == 0u && !traverseStack.Reserve(32u)) {
+                return failAndRollback(MakeStackError(ErrorCode::OutOfMemory, "relocalize traverse OOM", 5));
+            }
+            (void)traverseStack.TryPushBack(targetDoc);
+            while (!traverseStack.IsEmpty()) {
+                Rml::Element* cur = traverseStack.Data()[traverseStack.Size() - 1u];
+                traverseStack.PopBack();
+                if (cur == nullptr) {
+                    continue;
+                }
+                UiFixedText<128> key{};
+                if (ReadElementLocaleKey(cur, key)) {
+                    StringView resolved{};
+                    if (!m_impl->localeResolver.resolveText(m_impl->localeResolver.userData, localeTag, key.View(),
+                                                            resolved)) {
+                        return failAndRollback(
+                            MakeStackError(ErrorCode::NotFound, "SetLocale missing translation key for element", 6));
+                    }
+                    if (!IsValidUtf8NoNul(resolved)) {
+                        return failAndRollback(MakeStackError(
+                            ErrorCode::InvalidArgument, "SetLocale resolver returned invalid UTF-8 for element", 12));
+                    }
+                    size_t textOff = 0u;
+                    size_t textLen = 0u;
+                    if (!AppendToArena(resolvedArena, resolved, textOff, textLen)) {
+                        return failAndRollback(
+                            MakeStackError(ErrorCode::OutOfMemory, "relocalize arena OOM for element", 7));
+                    }
+                    if (elemUpdates.Size() >= elemUpdates.Capacity()) {
+                        const size_t nextCap = elemUpdates.Capacity() == 0u ? 16u : elemUpdates.Capacity() * 2u;
+                        if (!elemUpdates.Reserve(nextCap)) {
+                            return failAndRollback(
+                                MakeStackError(ErrorCode::OutOfMemory, "relocalize element stage OOM", 7));
+                        }
+                    }
+                    (void)elemUpdates.TryPushBack(
+                        PendingElementLocaleUpdate{targetDoc, cur, textOff, textLen, isCandidateDoc});
+                }
+                const int childCount = cur->GetNumChildren(false);
+                for (int c = childCount - 1; c >= 0; --c) {
+                    Rml::Element* child = cur->GetChild(c);
+                    if (child != nullptr && child->GetTagName() != "#text") {
+                        if (traverseStack.Size() >= traverseStack.Capacity()) {
+                            if (!traverseStack.Reserve(traverseStack.Capacity() * 2u + 16u)) {
+                                return failAndRollback(
+                                    MakeStackError(ErrorCode::OutOfMemory, "relocalize traverse grow OOM", 8));
+                            }
+                        }
+                        (void)traverseStack.TryPushBack(child);
+                    }
+                }
+            }
+        }
+
+        for (size_t m = 0u; m < m_impl->dynamicModels.Size(); ++m) {
+            DynamicModel* model = m_impl->dynamicModels.Data()[m];
+            for (size_t f = 0u; f < model->fields.Size(); ++f) {
+                DynamicField* fld = model->fields.Data()[f];
+                if (fld->kind == UiFieldType::Text && fld->hasLocaleKey) {
+                    StringView resolved{};
+                    if (!m_impl->localeResolver.resolveText(m_impl->localeResolver.userData, localeTag,
+                                                            fld->localeKey.View(), resolved)) {
+                        return failAndRollback(MakeStackError(
+                            ErrorCode::NotFound, "SetLocale missing translation key for model field", 9));
+                    }
+                    if (!IsValidUtf8NoNul(resolved)) {
+                        return failAndRollback(MakeStackError(
+                            ErrorCode::InvalidArgument, "SetLocale resolver returned invalid UTF-8 for model field",
+                            13));
+                    }
+                    size_t textOff = 0u;
+                    size_t textLen = 0u;
+                    if (!AppendToArena(resolvedArena, resolved, textOff, textLen)) {
+                        return failAndRollback(
+                            MakeStackError(ErrorCode::OutOfMemory, "relocalize arena OOM for field", 10));
+                    }
+                    if (fieldUpdates.Size() >= fieldUpdates.Capacity()) {
+                        const size_t nextCap = fieldUpdates.Capacity() == 0u ? 16u : fieldUpdates.Capacity() * 2u;
+                        if (!fieldUpdates.Reserve(nextCap)) {
+                            return failAndRollback(
+                                MakeStackError(ErrorCode::OutOfMemory, "relocalize field stage OOM", 10));
+                        }
+                    }
+                    // Pre-reserve field String capacity so Phase 2 commit cannot fail OOM!
+                    if (fld->textValue.View() != resolved && !fld->textValue.Reserve(resolved.Size())) {
+                        return failAndRollback(
+                            MakeStackError(ErrorCode::OutOfMemory, "relocalize field buffer OOM", 11));
+                    }
+                    (void)fieldUpdates.TryPushBack(PendingFieldLocaleUpdate{model, fld, textOff, textLen});
+                }
+            }
+        }
+    }
+
+    auto arenaSlice = [&resolvedArena](size_t off, size_t len) noexcept -> StringView {
+        if (len == 0u) {
+            return StringView();
+        }
+        return StringView(resolvedArena.Data() + off, len);
+    };
+
+    const UiFixedText<64> prevFocusedWindowId = m_impl->focusedWindowId;
+
+    if (hasRefresh) {
+        // Apply staged localization to offscreen candidate documents BEFORE hit-target validation & commit!
+        for (size_t i = 0u; i < elemUpdates.Size(); ++i) {
+            const PendingElementLocaleUpdate& u = elemUpdates.Data()[i];
+            if (u.isCandidateDoc) {
+                SetElementPlainText(u.doc, u.element, arenaSlice(u.textOffset, u.textLen));
+            }
+        }
+        if (m_impl->stagedSlots != nullptr) {
+            for (uint32_t i = 0u; i < m_impl->stagedCount; ++i) {
+                if (m_impl->stagedSlots[i].active && m_impl->stagedSlots[i].replaceDocument &&
+                    m_impl->stagedSlots[i].candidateDoc != nullptr) {
+                    m_impl->stagedSlots[i].candidateDoc->UpdateDocument();
+                }
+            }
+        }
+        const Result<void> validRes = ValidateBeforeCommitLocaleRefresh(req.localeGeneration, m_impl->surfaceVersion);
+        if (validRes.IsErr()) {
+            return failAndRollback(validRes.GetError());
+        }
+
+        // Phase 2: Atomic commit (suppress inner LocaleChanged until live docs & models are also updated).
+        m_impl->suppressCommitTextureInvalidation = true;
+        CommitValidatedLocaleRefreshNoFail();
+        m_impl->suppressCommitTextureInvalidation = false;
+
+        bool appliedPostCommit = false;
+        for (size_t i = 0u; i < elemUpdates.Size(); ++i) {
+            const PendingElementLocaleUpdate& u = elemUpdates.Data()[i];
+            if (!u.isCandidateDoc) {
+                SetElementPlainText(u.doc, u.element, arenaSlice(u.textOffset, u.textLen));
+                appliedPostCommit = true;
+            }
+        }
+        for (size_t i = 0u; i < fieldUpdates.Size(); ++i) {
+            const PendingFieldLocaleUpdate& u = fieldUpdates.Data()[i];
+            const StringView text = arenaSlice(u.textOffset, u.textLen);
+            if (u.field->textValue.View() != text) {
+                (void)u.field->textValue.TryAssign(text);
+                u.model->handle.DirtyVariable(Rml::String(u.field->name.CStr(), u.field->name.length));
+                ++m_impl->stats.dynamicModelDirtyNotifications;
+                appliedPostCommit = true;
+            }
+        }
+        ++m_impl->stats.autoRelocalizeCount;
+        if (appliedPostCommit) {
+            UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+            m_impl->SyncVisibilityAndZOrder();
+            m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
+            for (uint32_t i = 0u; i < m_impl->count; ++i) {
+                m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+            }
+            m_impl->SyncUiSystemContext(rmlCtx, true);
+        }
+        m_impl->UpdateResourcePeaks();
+        m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
+        return Result<void>::Success();
+    }
+
+    // Phase 2 (in-place relocalization): preserve scroll/focus, cancel active capture, apply plain text & model updates!
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        m_impl->SaveScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+    }
+    if (m_impl->count > 0u) {
+        const int32_t focusOrderIdx = m_impl->FindOrderIndexById(prevFocusedWindowId.View());
+        if (focusOrderIdx >= 0) {
+            m_impl->SaveCurrentWindowFocus(rmlCtx,
+                                           *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusOrderIdx)]]);
+        }
+    }
+    m_impl->CancelActivePointerCapture(true, true, true);
+
+    for (size_t i = 0u; i < elemUpdates.Size(); ++i) {
+        const PendingElementLocaleUpdate& u = elemUpdates.Data()[i];
+        SetElementPlainText(u.doc, u.element, arenaSlice(u.textOffset, u.textLen));
+    }
+    for (size_t i = 0u; i < fieldUpdates.Size(); ++i) {
+        const PendingFieldLocaleUpdate& u = fieldUpdates.Data()[i];
+        const StringView text = arenaSlice(u.textOffset, u.textLen);
+        if (u.field->textValue.View() != text) {
+            (void)u.field->textValue.TryAssign(text);
+            u.model->handle.DirtyVariable(Rml::String(u.field->name.CStr(), u.field->name.length));
+            ++m_impl->stats.dynamicModelDirtyNotifications;
+        }
+    }
+
+    m_impl->activeLocaleTag.Assign(localeTag);
+    m_impl->activeLocaleGeneration = nextGen;
+    ++m_impl->stats.localeRefreshSuccesses;
+    ++m_impl->stats.autoRelocalizeCount;
+
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+    }
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->UpdateResourcePeaks();
+    m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::LocaleChanged, UiWindowHandle{}, StringView());
+    return Result<void>::Success();
+}
+
 bool UiWindowStack::HasPendingLocaleRefresh() const noexcept { return IsInitialized() && m_impl->hasPendingRefresh; }
 
 bool UiWindowStack::IsPendingLocaleRefreshInvalidated() const noexcept {
@@ -3242,6 +5068,8 @@ uint64_t UiWindowStack::GetActiveLocaleGeneration() const noexcept {
     return IsInitialized() ? m_impl->activeLocaleGeneration : 0u;
 }
 
+// ---- Per-window DOM inspection & mutation helpers ----
+
 Result<void> UiWindowStack::GetWindowElementText(StringView windowId, StringView elementId,
                                                  UiFixedText<256>& outText) const noexcept {
     outText.Clear();
@@ -3255,7 +5083,7 @@ Result<void> UiWindowStack::GetWindowElementText(StringView windowId, StringView
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    const WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    const WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el = FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "elementId not found", 4));
@@ -3269,6 +5097,9 @@ Result<void> UiWindowStack::SetWindowElementText(StringView windowId, StringView
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
     }
+    if (!IsValidUtf8NoNul(utf8Text)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid UTF-8 text", 5));
+    }
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     if (rmlCtx == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
@@ -3277,12 +5108,13 @@ Result<void> UiWindowStack::SetWindowElementText(StringView windowId, StringView
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el = FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "elementId not found", 4));
     }
-    el->SetInnerRML(Rml::String(utf8Text.Data(), utf8Text.Size()));
+    SetElementPlainText(ws.document, el, utf8Text);
+    ws.document->UpdateDocument();
     m_impl->SyncUiSystemContext(rmlCtx, true);
     return Result<void>::Success();
 }
@@ -3299,13 +5131,42 @@ Result<void> UiWindowStack::SetWindowElementVisible(StringView windowId, StringV
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el = FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "elementId not found", 4));
     }
-    el->SetProperty("display", visible ? "block" : "none");
-    ws.document->UpdateDocument();
+    // Preserve display:flex / inline-flex / inline-block (both stylesheet & inline) across hide/show!
+    if (!visible) {
+        if (el->GetComputedValues().display() != Rml::Style::Display::None && !el->HasAttribute("__nova_prev_display")) {
+            if (const Rml::Property* localDisp = el->GetLocalProperty(Rml::PropertyId::Display); localDisp != nullptr) {
+                const Rml::String prev = localDisp->ToString();
+                if (!prev.empty() && prev != "none") {
+                    el->SetAttribute("__nova_prev_display", prev);
+                }
+            }
+        }
+        el->SetProperty(Rml::PropertyId::Display, Rml::Property(Rml::Style::Display::None));
+        ws.document->UpdateDocument();
+    } else {
+        if (el->HasAttribute("__nova_prev_display")) {
+            const Rml::String prev = el->GetAttribute<Rml::String>("__nova_prev_display", Rml::String());
+            el->RemoveAttribute("__nova_prev_display");
+            if (!prev.empty() && prev != "none") {
+                el->SetProperty("display", prev);
+            } else {
+                el->RemoveProperty(Rml::PropertyId::Display);
+            }
+        } else {
+            el->RemoveProperty(Rml::PropertyId::Display);
+        }
+        ws.document->UpdateDocument();
+        // Only fall back to display:block if the stylesheet itself hid the element with display:none.
+        if (el->GetComputedValues().display() == Rml::Style::Display::None) {
+            el->SetProperty(Rml::PropertyId::Display, Rml::Property(Rml::Style::Display::Block));
+            ws.document->UpdateDocument();
+        }
+    }
     m_impl->SyncUiSystemContext(rmlCtx, true);
     return Result<void>::Success();
 }
@@ -3321,10 +5182,13 @@ Result<UiRectI> UiWindowStack::GetWindowElementRect(StringView windowId, StringV
     if (orderIdx < 0) {
         return Result<UiRectI>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    const WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    const WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el = FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
         return Result<UiRectI>::Failure(MakeStackError(ErrorCode::NotFound, "elementId not found", 4));
+    }
+    if (!UiWindowStackBridge::IsElementVisibleChain(el)) {
+        return Result<UiRectI>::Success(UiRectI{});
     }
     return Result<UiRectI>::Success(UiWindowStackBridge::ReadElementBorderRect(el));
 }
@@ -3341,7 +5205,7 @@ bool UiWindowStack::IsWindowElementHitTarget(StringView windowId, StringView ele
     if (orderIdx < 0) {
         return false;
     }
-    const WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    const WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     if (ws.state != UiWindowState::Active || !ws.visible || ws.document == nullptr) {
         return false;
     }
@@ -3362,6 +5226,9 @@ Result<void> UiWindowStack::SetWindowElementScroll(StringView windowId, StringVi
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
     }
+    if (!isfinite(scrollLeft) || !isfinite(scrollTop)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "non-finite scroll offset", 5));
+    }
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     if (rmlCtx == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
@@ -3370,7 +5237,7 @@ Result<void> UiWindowStack::SetWindowElementScroll(StringView windowId, StringVi
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el =
         elementId.IsEmpty() ? static_cast<Rml::Element*>(ws.document) : FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
@@ -3416,7 +5283,7 @@ Result<void> UiWindowStack::GetWindowElementScroll(StringView windowId, StringVi
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    const WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    const WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el =
         elementId.IsEmpty() ? static_cast<Rml::Element*>(ws.document) : FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
@@ -3439,7 +5306,7 @@ Result<void> UiWindowStack::RemoveWindowElement(StringView windowId, StringView 
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 3));
     }
-    WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     Rml::Element* el = FindElementByIdSafe(ws.document, elementId);
     if (el == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "elementId not found", 4));
@@ -3487,7 +5354,7 @@ Result<void> UiWindowStack::CaptureWindowDomSnapshot(StringView windowId, Alloca
     if (orderIdx < 0) {
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 4));
     }
-    const WindowSlot& ws = m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    const WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
     if (ws.document == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "window document missing", 5));
     }
@@ -3537,10 +5404,12 @@ Result<void> UiWindowStack::CaptureWindowDomSnapshot(StringView windowId, Alloca
         const bool visChain = ws.visible && UiWindowStackBridge::IsElementVisibleChain(el);
         node.zeroSize = node.hitRect.IsEmpty();
         node.visible = visChain && !node.zeroSize;
+        const int64_t rectRight = static_cast<int64_t>(node.hitRect.x) + static_cast<int64_t>(node.hitRect.width);
+        const int64_t rectBottom = static_cast<int64_t>(node.hitRect.y) + static_cast<int64_t>(node.hitRect.height);
         node.overflowsViewport = node.visible &&
                                  (node.hitRect.x < 0 || node.hitRect.y < 0 ||
-                                  (node.hitRect.x + node.hitRect.width) > vpW ||
-                                  (node.hitRect.y + node.hitRect.height) > vpH);
+                                  rectRight > static_cast<int64_t>(vpW) ||
+                                  rectBottom > static_cast<int64_t>(vpH));
         const bool hasClickAttr = el->HasAttribute("data-event-click") || tagName == "button" || tagName == "input";
         node.clickable = node.visible && hasClickAttr;
 
@@ -3565,9 +5434,15 @@ Result<void> UiWindowStack::CaptureWindowDomSnapshot(StringView windowId, Alloca
             Rml::Element* child = el->GetChild(i);
             if (child != nullptr && child->GetTagName() != "#text") {
                 if (stack.Size() >= stack.Capacity()) {
-                    (void)stack.Reserve(stack.Capacity() * 2u + 32u);
+                    if (!stack.Reserve(stack.Capacity() * 2u + 32u)) {
+                        return Result<void>::Failure(
+                            MakeStackError(ErrorCode::OutOfMemory, "DOM traverse stack grow failed", 9));
+                    }
                 }
-                (void)stack.TryPushBack(child);
+                if (!stack.TryPushBack(child)) {
+                    return Result<void>::Failure(
+                        MakeStackError(ErrorCode::OutOfMemory, "DOM traverse stack push failed", 10));
+                }
             }
         }
     }
@@ -3575,20 +5450,24 @@ Result<void> UiWindowStack::CaptureWindowDomSnapshot(StringView windowId, Alloca
     return Result<void>::Success();
 }
 
+// ---- Stack introspection & diagnostics ----
+
 uint32_t UiWindowStack::GetStackDepth() const noexcept { return IsInitialized() ? m_impl->count : 0u; }
 
 StringView UiWindowStack::GetWindowIdAt(uint32_t stackIndex) const noexcept {
     if (!IsInitialized() || stackIndex >= m_impl->count) {
         return StringView();
     }
-    return m_impl->slots[m_impl->order[stackIndex]].windowId.View();
+    const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[stackIndex]];
+    return ws != nullptr ? ws->windowId.View() : StringView();
 }
 
 StringView UiWindowStack::GetTopWindowId() const noexcept {
     if (!IsInitialized() || m_impl->count == 0u) {
         return StringView();
     }
-    return m_impl->slots[m_impl->order[m_impl->count - 1u]].windowId.View();
+    const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]];
+    return ws != nullptr ? ws->windowId.View() : StringView();
 }
 
 UiWindowState UiWindowStack::GetWindowState(StringView windowId) const noexcept {
@@ -3597,7 +5476,7 @@ UiWindowState UiWindowStack::GetWindowState(StringView windowId) const noexcept 
     }
     const int32_t orderIdx = m_impl->FindOrderIndexById(windowId);
     if (orderIdx >= 0) {
-        return m_impl->slots[m_impl->order[static_cast<uint32_t>(orderIdx)]].state;
+        return m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]]->state;
     }
     const int32_t prepSlot = m_impl->FindPreparingSlotById(windowId);
     if (prepSlot >= 0) {
@@ -3611,8 +5490,8 @@ UiWindowState UiWindowStack::GetWindowState(UiWindowHandle handle) const noexcep
         handle.slot > kMaxWindowStackDepth) {
         return UiWindowState::Idle;
     }
-    const WindowSlot& ws = m_impl->slots[handle.slot - 1u];
-    return (ws.generation == handle.generation) ? ws.state : UiWindowState::Idle;
+    const WindowSlot* ws = m_impl->slotPtrs[handle.slot - 1u];
+    return (ws != nullptr && ws->generation == handle.generation) ? ws->state : UiWindowState::Idle;
 }
 
 bool UiWindowStack::IsWindowAlive(StringView windowId) const noexcept {
@@ -3631,7 +5510,8 @@ bool UiWindowStack::IsWindowVisible(StringView windowId) const noexcept {
     if (idx < 0) {
         return false;
     }
-    return m_impl->slots[m_impl->order[static_cast<uint32_t>(idx)]].visible;
+    const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(idx)]];
+    return ws != nullptr && ws->visible;
 }
 
 Result<void> UiWindowStack::GetWindowInfo(StringView windowId, UiWindowInfo& outInfo) const noexcept {
@@ -3643,16 +5523,16 @@ Result<void> UiWindowStack::GetWindowInfo(StringView windowId, UiWindowInfo& out
     if (orderIdx < 0) {
         const int32_t prepSlot = m_impl->FindPreparingSlotById(windowId);
         if (prepSlot >= 0) {
-            const WindowSlot& ws = m_impl->slots[static_cast<uint32_t>(prepSlot)];
+            const WindowSlot& ws = *m_impl->slotPtrs[static_cast<uint32_t>(prepSlot)];
             outInfo.windowId = ws.windowId;
             outInfo.handle =
                 UiWindowHandle{static_cast<uint32_t>(prepSlot) + 1u, ws.generation, m_impl->stackGeneration};
             outInfo.mode = ws.mode;
-            outInfo.stackIndex = m_impl->count;
+            outInfo.stackIndex = ws.isHudLayer ? 0u : m_impl->count;
             outInfo.documentGeneration = ws.documentGeneration;
             outInfo.visible = false;
             outInfo.isTop = false;
-            outInfo.blockedByModal = false;
+            outInfo.blockedByModal = ws.isHudLayer && (m_impl->cachedModalBarrierIndex >= 0);
             outInfo.handleBackAction = ws.handleBackAction;
             outInfo.closeOnBackdropClick = ws.closeOnBackdropClick;
             outInfo.savedFocusElementId = ws.savedFocusElementId;
@@ -3664,12 +5544,13 @@ Result<void> UiWindowStack::GetWindowInfo(StringView windowId, UiWindowInfo& out
             outInfo.targetId = ws.targetId;
             outInfo.acceptingActions = false;
             outInfo.subscriptionsActive = false;
+            outInfo.isHudLayer = ws.isHudLayer;
             return Result<void>::Success();
         }
         return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "windowId not found", 2));
     }
     const uint32_t slotIdx = m_impl->order[static_cast<uint32_t>(orderIdx)];
-    const WindowSlot& ws = m_impl->slots[slotIdx];
+    const WindowSlot& ws = *m_impl->slotPtrs[slotIdx];
     const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
 
     outInfo.windowId = ws.windowId;
@@ -3693,6 +5574,7 @@ Result<void> UiWindowStack::GetWindowInfo(StringView windowId, UiWindowInfo& out
     outInfo.subscriptionsActive = ws.subscriptionsActive;
     outInfo.savedScrollLeft = ws.savedScrollLeft;
     outInfo.savedScrollTop = ws.savedScrollTop;
+    outInfo.isHudLayer = ws.isHudLayer;
     return Result<void>::Success();
 }
 

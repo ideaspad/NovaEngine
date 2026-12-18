@@ -40,13 +40,14 @@ FORBIDDEN_LINK = re.compile(
 )
 
 ALLOWED_WASM_IMPORTS = {
-    "exit",
-    "__handle_stack_overflow",
-    "emscripten_memcpy_big",
-    "emscripten_resize_heap",
-    "fd_write",
-    "fd_close",
-    "fd_seek",
+    ("env", "exit"),
+    ("env", "__handle_stack_overflow"),
+    ("env", "emscripten_memcpy_big"),
+    ("env", "emscripten_memcpy_js"),
+    ("env", "emscripten_resize_heap"),
+    ("wasi_snapshot_preview1", "fd_write"),
+    ("wasi_snapshot_preview1", "fd_close"),
+    ("wasi_snapshot_preview1", "fd_seek"),
 }
 
 
@@ -201,6 +202,14 @@ def run_sanitizer_selfcheck(out: Path, base_env: dict[str, str]) -> dict:
     return results
 
 
+def verify_wasm_imports(imports: list[dict]) -> None:
+    for item in imports:
+        require(
+            item["kind"] == "function" and (item["module"], item["name"]) in ALLOWED_WASM_IMPORTS,
+            f"Unexpected wasm release import: {item}",
+        )
+
+
 def build_config(out: Path, base_env: dict[str, str], name: str, sanitizer: str = "") -> Path:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -270,11 +279,7 @@ def build_config(out: Path, base_env: dict[str, str], name: str, sanitizer: str 
             "console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
         )
         imp_run, _ = invoke(build_dir, base_env, "node", "-e", script, wasm_file)
-        imports = json.loads(imp_run.stdout)
-        require(
-            all(item["name"] in ALLOWED_WASM_IMPORTS for item in imports),
-            f"Unexpected wasm release imports: {imports}",
-        )
+        verify_wasm_imports(json.loads(imp_run.stdout))
 
     print(f"[BUILD] {name}: OK (compile flags, link map, symbols & imports clean)", flush=True)
     return build_dir
@@ -296,21 +301,60 @@ def verify_canonical_schema_json(
     sha256_hex = hashlib.sha256(rel_text.encode("utf-8")).hexdigest()
     (schema_dir / "canonical_schema.json").write_text(rel_text, encoding="utf-8", newline="\n")
 
-    parsed = json.loads(rel_text)
-    require(parsed.get("schemaVersion") == 1, f"Unexpected schemaVersion: {parsed.get('schemaVersion')}")
-    require(parsed.get("abi") == {"major": 1, "minor": 0}, f"Unexpected abi: {parsed.get('abi')}")
+    parsed = validate_canonical_schema(rel_text)
+    print(
+        f"[SCHEMA] RFC-8259 JSON valid, sorted, runtime-ID-free, wasm==wasm_undefined sha256={sha256_hex}",
+        flush=True,
+    )
+    return {
+        "sha256": sha256_hex,
+        "bytes": len(rel_text.encode("utf-8")),
+        "enums": len(parsed["enums"]),
+        "types": len(parsed["types"]),
+    }
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    obj = {}
+    for key, value in pairs:
+        require(key not in obj, f"Duplicate schema key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(token: str) -> None:
+    raise RuntimeError(f"Invalid JSON constant: {token}")
+
+
+def _schema_id(value: object, label: str) -> int:
+    # ClassDB exports stable identifiers as decimal strings to preserve all 64 bits.
+    require(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value) is not None,
+            f"Invalid {label}: {value!r}")
+    number = int(value)
+    require(number < 1 << 64, f"Out-of-range {label}: {value}")
+    return number
+
+
+def validate_canonical_schema(text: str) -> dict:
+    parsed = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    require(isinstance(parsed, dict), "Expected a schema object")
+    version = parsed.get("schemaVersion")
+    require(type(version) is int and version == 1, f"Unexpected schemaVersion: {version}")
+    abi = parsed.get("abi")
+    require(abi == {"major": 1, "minor": 0} and all(type(v) is int for v in abi.values()),
+            f"Unexpected abi: {abi}")
 
     enums = parsed.get("enums", [])
     require(len(enums) == 4, f"Expected 4 enums, got {len(enums)}")
-    enum_guids = [int(e["guid"]) for e in enums]
+    enum_guids = [_schema_id(e["guid"], "enum GUID") for e in enums]
     require(enum_guids == sorted(enum_guids) and len(set(enum_guids)) == len(enum_guids), f"Unsorted enum GUIDs: {enum_guids}")
     for e in enums:
         vals = [int(v["value"]) for v in e["values"]]
-        require(vals == sorted(vals), f"Unsorted enum values in {e['name']}: {vals}")
+        require(vals == sorted(set(vals)), f"Unsorted or duplicate enum values in {e['name']}: {vals}")
 
     types = parsed.get("types", [])
     require(len(types) == 6, f"Expected 6 types, got {len(types)}")
-    type_guids = [int(t["guid"]) for t in types]
+    type_guids = [_schema_id(t["guid"], "type GUID") for t in types]
     require(type_guids == sorted(type_guids) and len(set(type_guids)) == len(type_guids), f"Unsorted type GUIDs: {type_guids}")
 
     found_escaped_label = False
@@ -318,8 +362,8 @@ def verify_canonical_schema_json(
         for forbidden_key in ("typeId", "propertyId", "methodId", "signalId", "byteOffset"):
             require(forbidden_key not in t, f"Forbidden key {forbidden_key} on type {t.get('name')}")
         props = t.get("properties", [])
-        fids = [int(p["stableFieldId"]) for p in props]
-        require(fids == sorted(fids), f"Unsorted stableFieldId in {t['name']}: {fids}")
+        fids = [_schema_id(p["stableFieldId"], "stableFieldId") for p in props]
+        require(fids == sorted(set(fids)), f"Unsorted or duplicate stableFieldId in {t['name']}: {fids}")
         for p in props:
             for forbidden_key in ("propertyId", "byteOffset"):
                 require(forbidden_key not in p, f"Forbidden key {forbidden_key} on property {p.get('name')}")
@@ -330,20 +374,19 @@ def verify_canonical_schema_json(
                 )
                 found_escaped_label = True
         methods = t.get("methods", [])
+        # ClassDB rejects ambiguous overloads, so name and argument types identify each method.
+        signatures = [(m["name"], tuple(p["type"] for p in m["parameters"])) for m in methods]
+        require(signatures == sorted(set(signatures)), f"Unsorted or duplicate methods in {t['name']}: {signatures}")
         for m in methods:
             require("methodId" not in m, f"Forbidden key methodId on method {m.get('name')}")
         signals = t.get("signals", [])
         sig_names = [s["name"] for s in signals]
-        require(sig_names == sorted(sig_names), f"Unsorted signals in {t['name']}: {sig_names}")
+        require(sig_names == sorted(set(sig_names)), f"Unsorted or duplicate signals in {t['name']}: {sig_names}")
         for s in signals:
             require("signalId" not in s, f"Forbidden key signalId on signal {s.get('name')}")
 
     require(found_escaped_label, "Missing EntityLinks.label escaped string verification")
-    print(
-        f"[SCHEMA] RFC-8259 JSON valid, sorted, runtime-ID-free, wasm==wasm_undefined sha256={sha256_hex}",
-        flush=True,
-    )
-    return {"sha256": sha256_hex, "bytes": len(rel_text.encode("utf-8")), "enums": len(enums), "types": len(types)}
+    return parsed
 
 
 def main() -> int:

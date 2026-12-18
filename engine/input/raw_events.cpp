@@ -97,7 +97,7 @@ Result<DeviceId> RawQueue::Connect(DeviceKind kind, uint64_t now, RouteStamp sta
     return Bad(ErrorCode::OutOfCapacity, "device slots");
 }
 bool RawQueue::Valid(const HostEvent& e, DeviceKind kind) const {
-    if (!isfinite(e.value.x) || !isfinite(e.value.y) || e.kind > EventKind::FocusLost) {
+    if (!isfinite(e.value.x) || !isfinite(e.value.y) || e.kind > EventKind::Wheel || (e.modifiers & ~kModAll) != 0u) {
         return false;
     }
     if (e.repeat && (e.kind != EventKind::Down || kind != DeviceKind::Keyboard)) {
@@ -111,6 +111,9 @@ bool RawQueue::Valid(const HostEvent& e, DeviceKind kind) const {
     }
     if (e.kind == EventKind::TouchMove) {
         return kind == DeviceKind::Touch;
+    }
+    if (e.kind == EventKind::Wheel) {
+        return kind == DeviceKind::Mouse || kind == DeviceKind::Virtual;
     }
     if (e.kind == EventKind::Down || e.kind == EventKind::Up) {
         return e.code != 0;
@@ -186,7 +189,10 @@ void RawQueue::TrackPointerState(const HostEvent& event, DeviceKind source) noex
         }
         return;
     }
-    if (event.kind == EventKind::Up) {
+    // A mouse Cancel with a button code ends only that button, like Up.
+    // A code-less pointercancel still clears every button on the pointer.
+    if (event.kind == EventKind::Up ||
+        (source == DeviceKind::Mouse && event.kind == EventKind::Cancel && event.code != 0u)) {
         for (auto& p : m_pressed) {
             if (p.active && p.device == event.device && p.pointer == event.pointer) {
                 if (p.depth > 1u) {
@@ -290,7 +296,8 @@ Result<void> RawQueue::Enqueue(RawEvent r, bool allowCoalesce) {
     if (allowCoalesce && m_count && Move(r.event.kind)) {
         auto& last = m_ring.Data()[(m_head + m_count - 1) % Capacity()];
         if (last.stamp == r.stamp && last.event.kind == r.event.kind && last.event.device == r.event.device &&
-            last.event.pointer == r.event.pointer && last.event.code == r.event.code) {
+            last.event.pointer == r.event.pointer && last.event.code == r.event.code &&
+            last.event.modifiers == r.event.modifiers) {
             last = r;
             ++m_stats.coalesced;
             return {};

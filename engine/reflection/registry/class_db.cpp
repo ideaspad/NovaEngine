@@ -95,8 +95,43 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     return true;
 }
 
+[[nodiscard]] bool DeepCopyDefaultVariant(const Variant& source, AllocatorContext allocator, StringInternTable& names,
+                                          Variant& destination, const char* what, Error& error) noexcept {
+    if (source.Validate().IsErr()) {
+        error = MakeError(ErrorCode::InvalidArgument, what, 0);
+        return false;
+    }
+    if (source.Type() == VariantType::String) {
+        if (!destination.TrySetString(allocator, source.AsStringView())) {
+            error = MakeError(ErrorCode::OutOfMemory, "default string allocation failed", 0);
+            return false;
+        }
+        return true;
+    }
+    if (source.Type() == VariantType::StringName) {
+        StringName sourceName;
+        if (!source.TryGetStringName(sourceName)) {
+            error = MakeError(ErrorCode::InvalidArgument, what, 0);
+            return false;
+        }
+        StringName interned;
+        if (!names.TryIntern(sourceName.View(), interned)) {
+            error = MakeError(ErrorCode::OutOfMemory, "default StringName intern allocation failed", 0);
+            return false;
+        }
+        destination.SetStringName(interned);
+        return true;
+    }
+    const Result<void> copied = destination.TryCopyFrom(source);
+    if (copied.IsErr()) {
+        error = MakeError(ErrorCode::InvalidArgument, what, 0);
+        return false;
+    }
+    return true;
+}
+
 [[nodiscard]] bool CopyParameters(const Array<ParameterInfo>& source, Array<ParameterInfo>& destination,
-                                  StringInternTable& names, Error& error) noexcept {
+                                  AllocatorContext allocator, StringInternTable& names, Error& error) noexcept {
     if (!destination.Reserve(source.Size())) {
         error = MakeError(ErrorCode::OutOfMemory, "parameter array allocation failed", 0);
         return false;
@@ -113,9 +148,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         to.isMutableRef = from.isMutableRef;
         to.hasDefaultValue = from.hasDefaultValue;
         if (from.hasDefaultValue) {
-            const Result<void> copied = to.defaultValue.TryCopyFrom(from.defaultValue);
-            if (copied.IsErr()) {
-                error = MakeError(ErrorCode::InvalidArgument, "invalid parameter default value", 0);
+            if (!DeepCopyDefaultVariant(from.defaultValue, allocator, names, to.defaultValue,
+                                        "invalid parameter default value", error)) {
                 return false;
             }
         }
@@ -162,9 +196,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
             !InternOptional(names, from.hint.tooltip, to.hint.tooltip, error)) {
             return false;
         }
-        const Result<void> copied = to.defaultValue.TryCopyFrom(from.defaultValue);
-        if (copied.IsErr()) {
-            error = MakeError(ErrorCode::InvalidArgument, "invalid property default value", 0);
+        if (!DeepCopyDefaultVariant(from.defaultValue, allocator, names, to.defaultValue,
+                                    "invalid property default value", error)) {
             return false;
         }
         if (!destination.properties.TryPushBack(to)) {
@@ -190,7 +223,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
             return false;
         }
         to.parameters = Array<ParameterInfo>(allocator);
-        if (!CopyParameters(from.parameters, to.parameters, names, error)) {
+        if (!CopyParameters(from.parameters, to.parameters, allocator, names, error)) {
             return false;
         }
         if (!destination.methods.TryPushBack(std::move(to))) {
@@ -211,7 +244,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
             return false;
         }
         to.payloadFields = Array<ParameterInfo>(allocator);
-        if (!CopyParameters(from.payloadFields, to.payloadFields, names, error)) {
+        if (!CopyParameters(from.payloadFields, to.payloadFields, allocator, names, error)) {
             return false;
         }
         if (!destination.signals.TryPushBack(std::move(to))) {
@@ -344,7 +377,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     return true;
 }
 
-[[nodiscard]] bool ValidateProperties(const Array<PropertyInfo>& properties, Error& error) noexcept {
+[[nodiscard]] bool ValidateProperties(const Array<PropertyInfo>& properties, size_t typeSize, Error& error) noexcept {
     for (size_t i = 0; i < properties.Size(); ++i) {
         const PropertyInfo& property = *properties.TryGet(i);
         if (!IsValidRequiredName(property.name)) {
@@ -384,6 +417,27 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         }
         if (!HasFiniteDefaultValue(property.defaultValue)) {
             error = MakeError(ErrorCode::InvalidArgument, "property default value must be finite",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        if (!isfinite(property.hint.minValue) || !isfinite(property.hint.maxValue) || !isfinite(property.hint.step)) {
+            error = MakeError(ErrorCode::InvalidArgument, "property hint bounds must be finite",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        if (property.hint.minValue > property.hint.maxValue) {
+            error = MakeError(ErrorCode::InvalidArgument, "property hint minValue exceeds maxValue",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        if (property.hint.step < 0.0) {
+            error = MakeError(ErrorCode::InvalidArgument, "property hint step must be non-negative",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        // A schema-only property has no POD storage. Only concrete offsets index the object.
+        if (property.byteOffset != UINT32_MAX && property.byteOffset >= typeSize) {
+            error = MakeError(ErrorCode::InvalidArgument, "property byteOffset out of range",
                               static_cast<uint32_t>(i));
             return false;
         }
@@ -526,7 +580,7 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         error = MakeError(ErrorCode::InvalidAlignment, "type alignment must be a power of two", 0);
         return false;
     }
-    if (!ValidateProperties(type.properties, error)) {
+    if (!ValidateProperties(type.properties, type.size, error)) {
         return false;
     }
     if (!ValidateTombstones(type.properties, type.tombstoneFieldIds, error)) {
@@ -828,6 +882,9 @@ Result<MethodID> ClassDB::ResolveMethod(TypeID typeId, StringName name,
     if (!name.IsValid()) {
         return Result<MethodID>::Failure(MakeError(ErrorCode::InvalidArgument, "method name is invalid"));
     }
+    if (argTypes.Size() > 0 && argTypes.Data() == nullptr) {
+        return Result<MethodID>::Failure(MakeError(ErrorCode::InvalidArgument, "argument types buffer is null"));
+    }
     const TypeInfo* type = FindById(typeId);
     if (type == nullptr) {
         return Result<MethodID>::Failure(MakeError(ErrorCode::NotFound, "unknown type id"));
@@ -879,11 +936,11 @@ Result<ClassDB::CachedType> ClassDB::CacheType(TypeID id) const noexcept {
     if (info == nullptr) {
         return Result<CachedType>::Failure(MakeError(ErrorCode::NotFound, "unknown type id"));
     }
-    return Result<CachedType>::Success(CachedType{id, m_generation, info});
+    return Result<CachedType>::Success(CachedType{id, m_generation, info, this});
 }
 
 const TypeInfo* ClassDB::Resolve(const CachedType& cached) const noexcept {
-    if (cached.generation != m_generation || cached.info == nullptr) {
+    if (cached.owner != this || cached.generation != m_generation || cached.info == nullptr) {
         return nullptr;
     }
     const TypeInfo* current = FindById(cached.id);

@@ -9,6 +9,14 @@
 #include "sequence/span.hpp"
 #include "text/string_view.hpp"
 
+#if !defined(NOVA_RHI_ENABLE_TEST_HOOKS)
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_RHI_ENABLE_TEST_HOOKS 0
+#else
+#define NOVA_RHI_ENABLE_TEST_HOOKS 1
+#endif
+#endif
+
 namespace nova::rhi {
 
 using u8 = uint8_t;
@@ -32,13 +40,67 @@ inline constexpr u32 kCommandRecordAlignment = 64u;
 
 enum class BackendType : u8 {
     Auto = 0,
-    Null,
-    WebGL2,
-    Vulkan,
-    D3D12,
-    Metal,
-    WebGPU,
+    Null = 1,
+    WebGL2 = 2,
+    Vulkan = 3,
+    D3D12 = 4,
+    Metal = 5,
+    WebGPU = 6,
 };
+
+// A backend number identifies an encoding family, not the full deployment profile.
+// In particular, Android GLES3 and WebGL2 both use value 2 for ESSL.
+enum class GraphicsProfile : u8 {
+    Invalid,
+    WebWebGL2,
+    AndroidGLES3,
+    AndroidVulkan,
+    WindowsD3D12,
+    IosMetal,
+};
+
+// One stage's offline Metal binding. This is a value, not a serialized record.
+struct MetalBindingRemap {
+    u32 group = 0;
+    u32 binding = 0;
+    u32 element = 0;
+    u32 kind = 0; // 1 buffer, 2 texture, 3 sampler
+    u32 index = 0;
+};
+
+// Only resolved package identities are legal here. CLI defaults belong to the exporter.
+[[nodiscard]] inline GraphicsProfile ResolveGraphicsProfile(StringView target, StringView backend) noexcept {
+    if (target == StringView("web") && backend == StringView("WebGL2")) {
+        return GraphicsProfile::WebWebGL2;
+    }
+    if (target == StringView("android")) {
+        if (backend == StringView("GLES3")) {
+            return GraphicsProfile::AndroidGLES3;
+        }
+        if (backend == StringView("Vulkan")) {
+            return GraphicsProfile::AndroidVulkan;
+        }
+    }
+    if (target == StringView("windows") && backend == StringView("D3D12")) {
+        return GraphicsProfile::WindowsD3D12;
+    }
+    if (target == StringView("ios") && backend == StringView("Metal")) {
+        return GraphicsProfile::IosMetal;
+    }
+    return GraphicsProfile::Invalid;
+}
+
+[[nodiscard]] constexpr BackendType GraphicsBackend(GraphicsProfile profile) noexcept {
+    switch (profile) {
+        case GraphicsProfile::WebWebGL2:
+        case GraphicsProfile::AndroidGLES3: return BackendType::WebGL2;
+        case GraphicsProfile::AndroidVulkan: return BackendType::Vulkan;
+        case GraphicsProfile::WindowsD3D12: return BackendType::D3D12;
+        case GraphicsProfile::IosMetal: return BackendType::Metal;
+        case GraphicsProfile::Invalid: break;
+    }
+    return BackendType::Auto;
+}
 
 [[nodiscard]] inline const char* BackendTypeName(BackendType type) noexcept {
     switch (type) {

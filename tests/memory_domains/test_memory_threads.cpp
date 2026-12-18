@@ -124,6 +124,63 @@ bool CheckConcurrentInvalidation() noexcept {
            sample.trust.lastTrustedDomains[right].activeBytes == 63;
 }
 
+struct LockContentionState {
+    nova::MemoryAccounting& ledger;
+    nova::MemoryDomainId domain;
+    std::atomic<unsigned> started{0};
+    std::atomic<bool> failed{false};
+};
+
+void* ContendLedgerLockWorker(void* arg) noexcept {
+    auto& s = *static_cast<LockContentionState*>(arg);
+    s.started.fetch_add(1u, std::memory_order_acq_rel);
+    while (s.started.load(std::memory_order_acquire) < 2u) {
+    }
+    constexpr unsigned kOps = 8192u;
+    for (unsigned i = 0u; i < kOps; ++i) {
+        if (!s.ledger.OnAllocate(s.domain, 32u, 64u) || !s.ledger.OnFree(s.domain, 32u, 64u, false)) {
+            s.failed.store(true, std::memory_order_relaxed);
+            break;
+        }
+    }
+    return nullptr;
+}
+
+bool CheckContendedAccountingLock() noexcept {
+    nova::MemoryAccounting ledger;
+    const auto root = ledger.CreateDomain("lock_root");
+    const auto leaf = ledger.CreateDomain("lock_leaf", root);
+    if (root == nova::kInvalidMemoryDomain || leaf == nova::kInvalidMemoryDomain) {
+        return false;
+    }
+    LockContentionState state{ledger, leaf};
+    pthread_t threads[2]{};
+    for (unsigned i = 0u; i < 2u; ++i) {
+        if (pthread_create(&threads[i], nullptr, ContendLedgerLockWorker, &state) != 0) {
+            if (i != 0u) {
+                pthread_join(threads[0], nullptr);
+            }
+            return false;
+        }
+    }
+    for (pthread_t t : threads) {
+        if (pthread_join(t, nullptr) != 0) {
+            return false;
+        }
+    }
+    const auto leafStats = ledger.Stats(leaf);
+    const auto rootStats = ledger.Stats(root);
+    const auto globalStats = ledger.Global();
+    constexpr uint64_t kExpectedOps = 2u * 8192u;
+    return !state.failed.load(std::memory_order_relaxed) &&
+           leafStats.allocationCount == kExpectedOps && leafStats.releaseCount == kExpectedOps &&
+           rootStats.allocationCount == kExpectedOps && rootStats.releaseCount == kExpectedOps &&
+           leafStats.activeBytes == 0u && leafStats.reservedBytes == 0u &&
+           globalStats.activeBytes == 0u && globalStats.reservedBytes == 0u &&
+           leafStats.totalRequestedBytes == kExpectedOps * 32u &&
+           leafStats.peakActiveBytes >= 64u && leafStats.peakActiveBytes <= 128u;
+}
+
 } // namespace
 
 int main() {
@@ -174,6 +231,8 @@ int main() {
              allocator.TotalAllocations() == 2 * kIterations && allocator.TotalDeallocations() == 2 * kIterations &&
              allocator.PeakReservedBytes() == 128;
     valid &= CheckConcurrentInvalidation();
-    printf("THREADS %s workers=2 blocks=%u concurrent_debits=2 copies=%u\n", valid ? "PASS" : "FAIL", 2 * kIterations, copies);
+    valid &= CheckContendedAccountingLock();
+    printf("THREADS %s workers=2 blocks=%u concurrent_debits=2 lock_ops=%u copies=%u\n", valid ? "PASS" : "FAIL",
+           2 * kIterations, 2u * 8192u, copies);
     return valid ? 0 : 4;
 }

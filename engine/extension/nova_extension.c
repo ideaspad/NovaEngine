@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Internal DoS bounds (keep frozen v1 host/token layouts unchanged). */
+#define NOVA_EXT_MAX_INSTANCES 1024u
+#define NOVA_EXT_MAX_ALLOC_BYTES (64u * 1024u * 1024u)
+
 /* Serialized owner-thread scopes. Keep all extra state outside the frozen
  * v1 host/token. Entry has no access to prior instances or other hosts. */
 typedef struct EntryScope {
@@ -30,7 +34,7 @@ struct NovaExtensionGeneration {
     uint32_t count;
     int retired;
     int revoked;
-    ExtensionInstance instances[];
+    ExtensionInstance* instances;
 };
 
 static EntryScope* entry_scope;
@@ -46,6 +50,16 @@ static NovaExtensionGeneration* managed(const NovaExtensionHost* host) {
         }
     }
     return NULL;
+}
+
+static int live_generation(const NovaExtensionGeneration* target) {
+    const NovaExtensionGeneration* g;
+    for (g = generations; g != NULL; g = g->next) {
+        if (g == target) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int pinned(const NovaExtensionToken* token) {
@@ -337,8 +351,9 @@ int32_t nova_alloc_v1(void* library_token, uint32_t owner_domain, uint32_t size_
         return NOVA_EXT_ERR_OUT_OF_CAPACITY;
     }
     total = (uint64_t)size_bytes + (uint64_t)alignment - 1u;
-    if (total > (uint64_t)SIZE_MAX || size_bytes > UINT32_MAX - host->active_alloc_bytes) {
-        set_diagnostic_text(host, "allocation size overflow", NOVA_EXT_ERR_OUT_OF_MEMORY);
+    if (total > (uint64_t)SIZE_MAX || size_bytes > NOVA_EXT_MAX_ALLOC_BYTES ||
+        size_bytes > NOVA_EXT_MAX_ALLOC_BYTES - host->active_alloc_bytes) {
+        set_diagnostic_text(host, "allocation size overflow or exceeds host budget", NOVA_EXT_ERR_OUT_OF_MEMORY);
         return NOVA_EXT_ERR_OUT_OF_MEMORY;
     }
     base = malloc((size_t)total);
@@ -764,7 +779,6 @@ int32_t NovaExtension_Prepare(NovaExtensionSlot* slot, const NovaExtensionIdenti
     const char* error;
     int32_t status;
     uint32_t i;
-    size_t total;
     if (slot == NULL || host == NULL || image == NULL || image->entry == NULL || image->library == NULL ||
         (count != 0u && states == NULL)) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
@@ -785,7 +799,10 @@ int32_t NovaExtension_Prepare(NovaExtensionSlot* slot, const NovaExtensionIdenti
         snprintf(slot->diagnostic, sizeof(slot->diagnostic), "incompatible %s", error);
         return NOVA_EXT_ERR_ABI_MISMATCH;
     }
-    if ((uint64_t)count * sizeof(ExtensionInstance) + sizeof(*g) > SIZE_MAX) {
+    if (count > NOVA_EXT_MAX_INSTANCES) {
+        return NOVA_EXT_ERR_OUT_OF_CAPACITY;
+    }
+    if (count != 0u && (size_t)count > SIZE_MAX / sizeof(ExtensionInstance)) {
         return NOVA_EXT_ERR_OUT_OF_MEMORY;
     }
     for (i = 0; i < count; ++i) {
@@ -794,16 +811,23 @@ int32_t NovaExtension_Prepare(NovaExtensionSlot* slot, const NovaExtensionIdenti
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
     }
-    total = sizeof(*g) + count * sizeof(ExtensionInstance);
-    g = (NovaExtensionGeneration*)calloc(1u, total);
+    g = (NovaExtensionGeneration*)calloc(1u, sizeof(*g));
     if (g == NULL) {
         return NOVA_EXT_ERR_OUT_OF_MEMORY;
+    }
+    if (count != 0u) {
+        g->instances = (ExtensionInstance*)calloc((size_t)count, sizeof(ExtensionInstance));
+        if (g->instances == NULL) {
+            free(g);
+            return NOVA_EXT_ERR_OUT_OF_MEMORY;
+        }
     }
     NovaExtensionHost_Init(&g->host);
     g->previous = slot->active;
     g->revision = slot->revision;
     g->image = *image;
     if (NovaExtensionHost_IssueToken(&g->host, &g->token) == NULL) {
+        free(g->instances);
         free(g);
         return NOVA_EXT_ERR_INVALID_STATE;
     }
@@ -855,7 +879,7 @@ int32_t NovaExtension_Acquire(NovaExtensionSlot* slot, uint32_t index, NovaExten
 
 int32_t NovaExtension_Return(NovaExtensionLease* lease) {
     NovaExtensionLease** link;
-    if (lease == NULL || lease->generation == NULL || in_callback()) {
+    if (lease == NULL || lease->generation == NULL || in_callback() || !live_generation(lease->generation)) {
         return NOVA_EXT_ERR_INVALID_STATE;
     }
     link = &lease->generation->leases;
@@ -944,6 +968,7 @@ static int32_t retire_generation(NovaExtensionGeneration* g) {
                 return host->last_status;
             }
         }
+        NovaExtensionHost_ClearDiagnostic(host);
         for (i = NOVA_EXT_MAX_ALLOCATIONS; i-- > 0u;) {
             NovaLanguageAllocation* a = &host->allocations[i];
             if (a->in_use) {
@@ -1000,11 +1025,14 @@ int32_t NovaExtension_Cleanup(NovaExtensionSlot* slot) {
     slot->cleanup_status = retire_generation(g);
     if (slot->cleanup_status == NOVA_EXT_OK) {
         link = &generations;
-        while (*link != g) {
+        while (*link != NULL && *link != g) {
             link = &(*link)->next;
         }
-        *link = g->next;
+        if (*link != NULL) {
+            *link = g->next;
+        }
         slot->retired = NULL;
+        free(g->instances);
         free(g);
     }
     return slot->cleanup_status;

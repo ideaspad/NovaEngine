@@ -37,9 +37,9 @@ public:
     BundleHost& operator=(const BundleHost&) = delete;
 
     // Transactional candidate activation: package validation (path traversal,
-    // missing dynamic dependencies, SHA-256), engine asset BundleRuntime
-    // Prepare/Bind/AtomicCommit, rules parse. On any error the previous active
-    // bundle and live session stay untouched.
+    // missing dynamic dependencies, SHA-256), engine Manifest + AssetManager
+    // candidate bind/publish, rules parse, and atomic swap. On any error the
+    // previous active bundle and live session stay untouched.
     [[nodiscard]] Result<void> ActivateBundle(StringView bundle) noexcept;
     [[nodiscard]] Result<void> StartSession() noexcept;
     [[nodiscard]] Result<void> CreatePendingUpload(Span<const uint8_t> payload,
@@ -62,8 +62,10 @@ private:
     struct Loaded {
         BundlePackage package;
         GameRules rules;
-        Unique<asset::BundleRuntime> runtime;
-        explicit Loaded(AllocatorContext allocator) noexcept : package(allocator) {}
+        Unique<asset::AssetManager> assets;
+        Array<asset::ReadLease> bindings;
+        explicit Loaded(AllocatorContext allocator) noexcept : package(allocator), bindings(allocator) {}
+        [[nodiscard]] const asset::ReadLease* Binding(asset::AssetGUID guid) const noexcept;
     };
 
     [[nodiscard]] Result<void> BuildCandidate(StringView bundle, Unique<Loaded>& out) noexcept;

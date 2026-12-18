@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <atomic>
 #include <limits>
 
 #include "../sequence/error.hpp"
@@ -64,6 +65,34 @@ public:
     static constexpr size_t kMaxNameLength = 31;
 
     MemoryAccounting() noexcept = default;
+    MemoryAccounting(const MemoryAccounting& other) noexcept
+        : m_global(other.m_global), m_domainCount(other.m_domainCount),
+          m_failureRecordCount(other.m_failureRecordCount), m_droppedFailures(other.m_droppedFailures),
+          m_failureSequence(other.m_failureSequence) {
+        for (size_t i = 0; i < kMaxDomains; ++i) {
+            m_domains[i] = other.m_domains[i];
+        }
+        for (size_t i = 0; i < kMaxFailureRecords; ++i) {
+            m_failures[i] = other.m_failures[i];
+        }
+    }
+    MemoryAccounting& operator=(const MemoryAccounting& other) noexcept {
+        if (this != &other) {
+            m_global = other.m_global;
+            for (size_t i = 0; i < kMaxDomains; ++i) {
+                m_domains[i] = other.m_domains[i];
+            }
+            for (size_t i = 0; i < kMaxFailureRecords; ++i) {
+                m_failures[i] = other.m_failures[i];
+            }
+            m_domainCount = other.m_domainCount;
+            m_failureRecordCount = other.m_failureRecordCount;
+            m_droppedFailures = other.m_droppedFailures;
+            m_failureSequence = other.m_failureSequence;
+            m_lock.store(0u, std::memory_order_relaxed);
+        }
+        return *this;
+    }
 
     // Finish domain creation before starting workers. Names and parent links
     // are immutable thereafter. Borrow records or copy/reset only at rest.
@@ -118,21 +147,44 @@ private:
     friend class DomainBoundAllocator;
     friend class TrackedMemorySession;
 
-    // One byte of private Domain tail padding, preserving the ledger's value
-    // layout and quiescent copy semantics. Both Android and WASM use Clang.
-    // Only the first slot owns the instance lock. Never enter a callback here.
+    // Standard C++20 TTAS atomic spinlock with bounded exponential backoff.
+    // Never enter an allocator, diagnostic, or device callback while held.
     class Guard {
     public:
-        explicit Guard(const MemoryAccounting& ledger) noexcept : m_lock(ledger.m_domains[0].lock) {
-            while (__atomic_test_and_set(&m_lock, __ATOMIC_ACQUIRE)) {
+        explicit Guard(const MemoryAccounting& ledger) noexcept : m_lock(ledger.m_lock) {
+            uint32_t spins = 1u;
+            for (;;) {
+                if (m_lock.exchange(1u, std::memory_order_acquire) == 0u) {
+                    return;
+                }
+                do {
+                    const uint32_t limit = spins < 64u ? spins : 64u;
+                    for (uint32_t i = 0u; i < limit; ++i) {
+                        CpuPause();
+                    }
+                    if (spins < 64u) {
+                        spins <<= 1u;
+                    }
+                } while (m_lock.load(std::memory_order_relaxed) != 0u);
             }
         }
-        ~Guard() noexcept { __atomic_clear(&m_lock, __ATOMIC_RELEASE); }
+        ~Guard() noexcept { m_lock.store(0u, std::memory_order_release); }
         Guard(const Guard&) = delete;
         Guard& operator=(const Guard&) = delete;
 
     private:
-        uint8_t& m_lock;
+        static void CpuPause() noexcept {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+            __builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__aarch64__) || defined(__arm__))
+            __asm__ __volatile__("yield" ::: "memory");
+#else
+            volatile uint32_t sink = 0u;
+            (void)sink;
+#endif
+        }
+
+        std::atomic<uint8_t>& m_lock;
     };
 
     [[nodiscard]] bool AllocateLocked(MemoryDomainId domain, uint64_t requestedBytes, uint64_t reservedBytes) noexcept {
@@ -325,11 +377,11 @@ public:
         return m_domains[domain].name;
     }
 
-    [[nodiscard]] size_t DomainCount() const noexcept { return m_domainCount; }
+    [[nodiscard]] size_t DomainCount() const noexcept { return static_cast<size_t>(m_domainCount); }
     [[nodiscard]] const MemoryFailureRecord* FailureRecords() const noexcept { return m_failures; }
     [[nodiscard]] size_t FailureRecordCount() const noexcept {
         Guard guard(*this);
-        return m_failureRecordCount;
+        return static_cast<size_t>(m_failureRecordCount);
     }
     [[nodiscard]] uint64_t DroppedFailureRecordCount() const noexcept {
         Guard guard(*this);
@@ -346,10 +398,13 @@ private:
         MemoryDomainId parent = kInvalidMemoryDomain;
         char name[kMaxNameLength + 1]{};
         bool valid = false;
-        mutable uint8_t lock = 0;
     };
 
     [[nodiscard]] bool IsValidDomain(MemoryDomainId domain) const noexcept {
+        // Check physical capacity before MSVC can fold the count and slot tests into an eager load.
+        if (domain >= kMaxDomains) {
+            return false;
+        }
         return domain < m_domainCount && m_domains[domain].valid;
     }
 
@@ -378,8 +433,9 @@ private:
     MemoryGlobalStats m_global{};
     Domain m_domains[kMaxDomains]{};
     MemoryFailureRecord m_failures[kMaxFailureRecords]{};
-    size_t m_domainCount = 0;
-    size_t m_failureRecordCount = 0;
+    uint32_t m_domainCount = 0;
+    uint16_t m_failureRecordCount = 0;
+    mutable std::atomic<uint8_t> m_lock{0};
     uint64_t m_droppedFailures = 0;
     uint64_t m_failureSequence = 0;
 };

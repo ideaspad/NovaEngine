@@ -22,7 +22,8 @@
 ## 工程决策
 
 - [ADR-0027 纳入鸿蒙为第五正式交付目标（已撤销）](0027-five-platform-delivery.md) 已撤销（Superseded，2026-12-17）。当前不支持鸿蒙（HarmonyOS NEXT / `ohos`），回归现行 [ADR-0024](0024-four-platform-delivery.md) 四平台范围。
-- [ADR-0026 原生图形后端与工具链](0026-native-graphics.md) 记录 [RFC-0014](../rfc/0014-native-graphics.md) 的平台路线和替代条件。
+- [ADR-0028 Android Vulkan 1.1 基线](0028-android-vulkan11.md) 已接受，取代 ADR-0026 中 Android Vulkan 的最低版本。
+- [ADR-0026 原生图形后端与工具链](0026-native-graphics.md) 已接受（Accepted，2026-12-17）。确立 Windows 原生图形后端采用 Direct3D 12（DX12，非 Vulkan），保留 WebGL2。Android Vulkan 下限由 ADR-0028 修订。另记录 iOS Metal 推荐路线与 [RFC-0014](../rfc/0014-native-graphics.md) 的替代及撤回条件。
 - [ADR-0025 保持整个引擎的架构一致性](0025-architecture-consistency.md) 已接受（2026-12-17）。第三方接入和替换须核对对象身份、生命周期、资源管理与调度。技术选型另行评审。
 - [ADR-0024 确立 Windows、Android、iOS、Web 四平台正式交付与开发验证目标](0024-four-platform-delivery.md) 已接受（Accepted，2026-12-17）。取代 [ADR-0021](0021-drop-native-windows.md) 并修订 [ADR-0020](0020-core-scope.md) 的平台交付边界，确立 Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标（当前不支持鸿蒙与小游戏）。
 - [ADR-0023 纯核心仓库的本地工程门禁范围](0023-drop-remote-ci-repro.md) 已接受（Accepted，2026-12-17）。保留本地隔离构建、性能门禁、原子发布恢复和同版本终审。

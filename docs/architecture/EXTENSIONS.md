@@ -13,7 +13,7 @@
 按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**：
 
 - **Web（WASM + WebGL2）**：桌面与移动浏览器使用同一制品，真机分别验证触控、软键盘、屏幕旋转、安全区、前后台切换、上下文恢复与帧间隔；Emscripten WASM `30/30` CTest + WASM ASan/UBSan/LSan 承担 Web 端核心单测与消毒回归。
-- **Windows（Native）**：正式桌面游戏交付与开发验证目标（同时承担宿主机离线工具链运行）。因历史 [ADR-0021](../adr/0021-drop-native-windows.md) Wave 1–5 已删除原 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Surface、`templates/windows/` 与 MinGW CTest/ASan 路径，后续需按 ADR-0024 与 [RFC-0014](../rfc/0014-native-graphics.md) 重建 Windows 原生运行壳、Vulkan 图形后端、系统字形桥、原生测试门禁与正式导出。
+- **Windows（Native）**：正式桌面游戏交付与开发验证目标（同时承担宿主机离线工具链运行）。因历史 [ADR-0021](../adr/0021-drop-native-windows.md) Wave 1–5 已删除原 `shells/windows_vulkan/`、`engine/ui/win32_glyph.cpp`、Win32 Surface、`templates/windows/` 与 MinGW CTest/ASan 路径，后续按 [ADR-0024](../adr/0024-four-platform-delivery.md)、[ADR-0026](../adr/0026-native-graphics.md) 与 [RFC-0014](../rfc/0014-native-graphics.md) 落地 Direct3D 12（DX12）图形后端（`engine/rendering/rhi/backends/d3d12/`）、`shells/windows_dx12/`、系统字形桥、原生测试门禁与正式导出。
 - **Android（Native）**：正式移动游戏交付与开发验证目标（[platform.md](../platform.md)，`shells/android/`、GLES3 / Android Vulkan、物理真机验证）。在现有原生壳基础上，需补齐正式 APK/AAB 可编译导出、字体、签名与真机长稳验收，不替代移动浏览器 WebGL2 验收。
 - **iOS（Native）**：正式移动游戏交付与开发验证目标。当前仓库仅具 `tools/project_builder` 模板骨架，后续需新建 `shells/ios/`、冻结 Metal/MoltenVK 图形后端与 CoreText 字形桥，并补齐 macOS/Xcode 交叉构建、真机验证与正式 IPA 导出。
 - **纯核心仓库与不纳入当前范围的平台**：按 [ADR-0022](../adr/0022-showcase-regression.md) 保持纯核心引擎仓库定位，不在仓内维护内置 `examples/` 与 Showcase 专项；按 [ADR-0020](../adr/0020-core-scope.md) 微信/抖音小游戏平台保持退出状态；鸿蒙（HarmonyOS NEXT / `ohos`）不纳入当前支持范围（见已撤销的 [ADR-0027](../adr/0027-five-platform-delivery.md)）。将来如接入其他平台，须复用核心并通过 PAL、运行壳与 Packaging 独立适配验证。
@@ -32,7 +32,7 @@
 | 4 | 核心与平台 | **Kernel（微内核与主循环）** | `engine/kernel/core/` | [kernel.md](../kernel.md) | `ModuleGraph`、`EffectScope`、`ServiceRegistry`、生命周期装配与固定步调度 |
 | 5 | 核心与平台 | **PAL（平台抽象层）** | `engine/platform/` | [platform.md](../platform.md) | 窗口表面、帧驱动、原始输入、VFS、时钟与宿主字形注入（原生头隔离在适配层） |
 | 6 | 核心与平台 | **Scene & Multi-World（场景与多世界）** | `engine/scene/` | [scene.md](../scene.md) | 多世界隔离、`WorldKey`、组件池、层级变换、Prefab、确定性时间线与结构提交点 |
-| 7 | 图形与二维渲染 | **RHI（图形硬件抽象与后端）** | `engine/rendering/rhi/` | [rhi.md](../rhi.md) | WebGPU 风格三层 RHI、Tier 0–3 能力档、`Null` / `Vulkan 1.3` / `WebGL2` / `GLES3` 后端 |
+| 7 | 图形与二维渲染 | **RHI（图形硬件抽象与后端）** | `engine/rendering/rhi/` | [rhi.md](../rhi.md) | WebGPU 风格三层 RHI、Tier 0–3 能力档、`Null` / `Vulkan 1.1 及以上` / `WebGL2` / `GLES3` 后端 |
 | 8 | 图形与二维渲染 | **Shader Pipeline（着色器离线编译与管线）** | `engine/rendering/shader/`、`tools/shader_compiler/` | [rhi.md](../rhi.md) | 两段式离线编译（首选 Slang，GLSL 450 对照）、SPIR-V 校验、反射与运行时管线缓存 |
 | 9 | 图形与二维渲染 | **RenderCore & RenderGraph（渲染调度核心）** | `engine/rendering/core/` | [renderer-2d.md](../renderer-2d.md) | `RenderWorld`、`Viewport`、`Canvas`、`RenderTarget`、有序 Pass 资源读写声明与屏障生成 |
 | 10 | 图形与二维渲染 | **Renderer2D / Graphics2D（二维渲染合批）** | `engine/rendering/renderer_2d/` | [renderer-2d.md](../renderer-2d.md) | 48 B 实例与 20 B 网格、保序合批、9-Slice、混合模式、Scissor 裁剪与外部 PNG 上传 |

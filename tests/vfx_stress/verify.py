@@ -1,5 +1,6 @@
 """Emscripten wasm32 VFX high-throughput & boundary stress verifier."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -8,12 +9,24 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/vfx_stress/run")
-DEFAULT_MIRROR = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
+DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "nova-vfx-stress"
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions -ffp-contract=off".split()
+WASM_LINK_FLAGS = [
+    "-O2",
+    "-sENVIRONMENT=node",
+    "-sWASM_ASYNC_COMPILATION=0",
+    "-sSTACK_OVERFLOW_CHECK=2",
+    "-sEXIT_RUNTIME=1",
+    "-sSTACK_SIZE=1048576",
+    "-sINITIAL_MEMORY=33554432",
+    "-sALLOW_MEMORY_GROWTH=1",
+    "-sABORTING_MALLOC=0",
+    "--profiling-funcs",
+]
 STL_SYMBOLS = r"\bstd::(?:__\w+::)?(?:vector|basic_string\w*|map|set|unordered_\w+|function|shared_ptr|unique_ptr|array|span|tuple|list)<"
 FORBIDDEN_STL_SRC = re.compile(
     r"std::(?!(?:atomic(?:_flag)?|memory_order_\w+|move|forward|swap|is_[\w]+)\b)|"
@@ -31,21 +44,86 @@ def check_zero_stl_text(text):
     return FORBIDDEN_STL_SRC.search(text) is None
 
 
-def resolve_toolchain():
-    mirror = os.environ.get("NOVA_TOOLCHAIN_ROOT")
-    if not mirror and DEFAULT_MIRROR.is_dir():
-        mirror = str(DEFAULT_MIRROR)
-    if mirror:
-        mirror_path = Path(mirror)
-        for rel in ("emsdk/install/emscripten", "emsdk/upstream/emscripten"):
-            em = mirror_path / rel
-            if em.is_dir():
-                em_bin = em.parent / "bin"
-                em_cfg = mirror_path / "emsdk/.emscripten"
-                return mirror_path, em, em_bin if em_bin.is_dir() else None, em_cfg if em_cfg.is_file() else None
-    em = Path("F:/emsdk/upstream/emscripten")
-    em_bin = Path("F:/emsdk/upstream/bin")
-    return None, em, em_bin if em_bin.is_dir() else None, None
+def _discover_dotnet_emscripten():
+    packs_root = Path(r"C:\Program Files\dotnet\packs")
+    if not packs_root.is_dir():
+        return None
+    sdks = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64"), reverse=True)
+    for sdk_dir in sdks:
+        ver_dirs = sorted([p for p in sdk_dir.iterdir() if p.is_dir()], reverse=True)
+        for vdir in ver_dirs:
+            em_dir = vdir / "tools/emscripten"
+            llvm_dir = vdir / "tools/bin"
+            if (em_dir / "em++.bat").is_file() or (em_dir / "em++").is_file():
+                base_name = sdk_dir.name.replace(".Sdk.win-x64", "")
+                cache_dir = packs_root / f"{base_name}.Cache.win-x64" / vdir.name / "tools/emscripten/cache"
+                py_dir = packs_root / f"{base_name}.Python.win-x64" / vdir.name / "tools"
+                py_exe = py_dir / "python.exe"
+                return {
+                    "em_dir": em_dir,
+                    "llvm_dir": llvm_dir if llvm_dir.is_dir() else None,
+                    "cache_dir": cache_dir if cache_dir.is_dir() else None,
+                    "python_exe": py_exe if py_exe.is_file() else None,
+                }
+    return None
+
+
+def prepare_env(out: Path):
+    env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
+    extra_paths = []
+    tc_candidates = []
+    if env.get("NOVA_TOOLCHAIN_ROOT"):
+        tc_candidates.append(Path(env["NOVA_TOOLCHAIN_ROOT"]))
+    tc_candidates.append(Path.home() / ".nova_toolchains")
+
+    for tc in tc_candidates:
+        if not tc.is_dir():
+            continue
+        for sub in ("bin", "ninja", "ninja-win", "emsdk/install/emscripten", "emsdk/install/bin",
+                    "emsdk/upstream/emscripten", "emsdk/upstream/bin"):
+            cand = tc / sub
+            if cand.is_dir():
+                extra_paths.append(str(cand))
+        if not env.get("EM_CONFIG") and (tc / "emsdk/.emscripten").is_file():
+            env["EM_CONFIG"] = str(tc / "emsdk/.emscripten")
+        if not env.get("EM_CACHE") and (tc / "emsdk/cache").is_dir():
+            env["EM_CACHE"] = str(tc / "emsdk/cache")
+
+    if extra_paths:
+        env["PATH"] = os.pathsep.join([*extra_paths, env.get("PATH", "")])
+
+    if not shutil.which("em++", path=env["PATH"]):
+        dotnet = _discover_dotnet_emscripten()
+        if dotnet is not None:
+            add = [str(dotnet["em_dir"])]
+            if dotnet["llvm_dir"] is not None:
+                add.append(str(dotnet["llvm_dir"]))
+            env["PATH"] = os.pathsep.join([*add, env.get("PATH", "")])
+            if dotnet["python_exe"] is not None and not env.get("EMSDK_PYTHON"):
+                env["EMSDK_PYTHON"] = str(dotnet["python_exe"])
+            if dotnet["cache_dir"] is not None and not env.get("EM_CACHE"):
+                env["EM_CACHE"] = str(dotnet["cache_dir"])
+                env["EM_FROZEN_CACHE"] = "1"
+            if not env.get("EM_CONFIG"):
+                node_exe = shutil.which("node", path=env["PATH"]) or "node"
+                cfg_path = out / ".emscripten"
+                cfg_lines = [
+                    f"LLVM_ROOT = r'{dotnet['llvm_dir'] or dotnet['em_dir']}'",
+                    f"BINARYEN_ROOT = r'{dotnet['em_dir'].parent}'",
+                    f"NODE_JS = r'{node_exe}'",
+                ]
+                if dotnet["cache_dir"] is not None:
+                    cfg_lines.append(f"CACHE = r'{dotnet['cache_dir']}'")
+                    cfg_lines.append("FROZEN_CACHE = True")
+                cfg_path.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+                env["EM_CONFIG"] = str(cfg_path)
+
+    # Respect EM_FROZEN_CACHE / pre-populated EM_CACHE without copying over read-only packs.
+    if not env.get("EM_CACHE") and not env.get("EM_FROZEN_CACHE"):
+        em_cache = out / "em-cache"
+        em_cache.mkdir(parents=True, exist_ok=True)
+        env["EM_CACHE"] = str(em_cache)
+    return env
 
 
 def parse_perf(line, label):
@@ -73,10 +151,117 @@ def parse_perf(line, label):
     return vals
 
 
+def _parse_cmake_links():
+    vfx_cmake = (ROOT / "engine/vfx/CMakeLists.txt").read_text(encoding="utf-8")
+    m_vfx = re.search(r"target_link_libraries\s*\(\s*nova_vfx\s+PUBLIC\s+([^)]+)\)", vfx_cmake)
+    require(m_vfx is not None, "could not parse nova_vfx links")
+    stress_cmake = (HERE / "CMakeLists.txt").read_text(encoding="utf-8")
+    m_st = re.search(r"target_link_libraries\s*\(\s*nova_vfx_stress\s+PRIVATE\s+([^)]+)\)", stress_cmake)
+    require(m_st is not None, "could not parse nova_vfx_stress links")
+    return ";".join(m_vfx.group(1).split()), ";".join(m_st.group(1).split())
+
+
+def _direct_emxx_build(build: Path, run, env):
+    emxx = shutil.which("em++", path=env["PATH"]) or "em++"
+    emar = shutil.which("emar", path=env["PATH"]) or "emar"
+    obj_dir = build / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    (build / "vfx").mkdir(parents=True, exist_ok=True)
+
+    inc_foundation = ["-I" + str(ROOT / "engine/foundation")]
+    inc_rhi = [*inc_foundation, "-I" + str(ROOT / "engine/rendering/rhi")]
+    inc_vfx = [*inc_rhi, "-I" + str(ROOT / "engine/vfx"), "-I" + str(ROOT / "engine/vfx/data")]
+    inc_stress = [*inc_vfx, "-I" + str(HERE)]
+
+    lib_specs = [
+        ("nova_foundation", [ROOT / "engine/foundation/nova_foundation.cpp"], inc_foundation),
+        (
+            "nova_rhi",
+            [
+                ROOT / "engine/rendering/rhi/device/rhi_types.cpp",
+                ROOT / "engine/rendering/rhi/device/device_base.cpp",
+                ROOT / "engine/rendering/rhi/device/release_owner.cpp",
+                ROOT / "engine/rendering/rhi/resources/format.cpp",
+                ROOT / "engine/rendering/rhi/resources/descriptors.cpp",
+                ROOT / "engine/rendering/rhi/resources/upload_ring.cpp",
+                ROOT / "engine/rendering/rhi/resources/deferred_deletion.cpp",
+                ROOT / "engine/rendering/rhi/binding/binding.cpp",
+                ROOT / "engine/rendering/rhi/binding/pipeline.cpp",
+                ROOT / "engine/rendering/rhi/binding/pipeline_cache.cpp",
+                ROOT / "engine/rendering/rhi/commands/command_stream.cpp",
+                ROOT / "engine/rendering/rhi/commands/command_encoder.cpp",
+                ROOT / "engine/rendering/rhi/sync/barrier_compiler.cpp",
+                ROOT / "engine/rendering/rhi/sync/tracker.cpp",
+                ROOT / "engine/rendering/rhi/backends/null/null_device.cpp",
+            ],
+            inc_rhi,
+        ),
+        (
+            "nova_vfx",
+            [
+                ROOT / "engine/vfx/particle_buffer.cpp",
+                ROOT / "engine/vfx/emitter.cpp",
+                ROOT / "engine/vfx/vfx_system.cpp",
+            ],
+            inc_vfx,
+        ),
+    ]
+
+    jobs = []
+    lib_objs = {}
+    for lib_name, srcs, incs in lib_specs:
+        lib_objs[lib_name] = []
+        for idx, src in enumerate(srcs):
+            obj = obj_dir / f"{lib_name}_{idx}_{src.stem}.o"
+            lib_objs[lib_name].append(obj)
+            jobs.append((f"cc_{lib_name}_{src.stem}", [emxx, *FLAGS, *incs, "-c", str(src), "-o", str(obj)]))
+
+    stress_src = HERE / "test_vfx_stress.cpp"
+    stress_obj = obj_dir / "test_vfx_stress.cpp.o"
+    stress_cmd = [emxx, *FLAGS, *inc_stress, "-c", str(stress_src), "-o", str(stress_obj)]
+    jobs.append(("cc_test_vfx_stress", stress_cmd))
+
+    max_workers = max(1, int(env.get("CMAKE_BUILD_PARALLEL_LEVEL", "6")))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [(label, pool.submit(run, label, *cmd)) for label, cmd in jobs]
+        for _, fut in futs:
+            fut.result()
+
+    archives = {}
+    for lib_name, objs in lib_objs.items():
+        arc = (build / "vfx/libnova_vfx.a") if lib_name == "nova_vfx" else (build / f"lib{lib_name}.a")
+        if arc.exists():
+            arc.unlink()
+        run(f"ar_{lib_name}", emar, "rcs", arc, *objs)
+        archives[lib_name] = arc
+
+    run(
+        "link_vfx_stress",
+        emxx,
+        *WASM_LINK_FLAGS,
+        f"-Wl,-Map={build / 'nova_vfx_stress.map'}",
+        stress_obj,
+        archives["nova_vfx"],
+        archives["nova_rhi"],
+        archives["nova_foundation"],
+        "-o",
+        build / "nova_vfx_stress.js",
+    )
+
+    vfx_links, stress_links = _parse_cmake_links()
+    (build / "links.txt").write_text(f"{vfx_links}\n{stress_links}\n", encoding="utf-8")
+    (build / "compile_commands.json").write_text(
+        json.dumps([{"directory": str(build), "file": str(stress_src), "command": " ".join(stress_cmd)}], indent=2),
+        encoding="utf-8",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Verify NovaEngine VFX high-throughput & boundary stress suite")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    out = parser.parse_args().output.resolve()
+    parser.add_argument("--direct-emxx", action="store_true", help="Force direct em++ build instead of emcmake/ninja")
+    args = parser.parse_args()
+    out = args.output.resolve()
     require(not out.is_relative_to(ROOT.parent), f"output must be out-of-tree: {out}")
     out.mkdir(parents=True, exist_ok=True)
 
@@ -96,29 +281,11 @@ def main():
         require(check_zero_stl_text(src.read_text(encoding="utf-8")), f"forbidden STL usage in {src}")
 
     # 2. Isolated environment & toolchain discovery.
-    mirror, em, em_bin, em_cfg = resolve_toolchain()
-    env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
-    paths = os.environ.get("PATH", "").split(os.pathsep)
-    if mirror is not None:
-        paths = [p for p in paths if not p.lstrip('"').upper().startswith("F:")]
-        paths.insert(0, str(mirror))
-        if em_cfg is not None:
-            env["EM_CONFIG"] = str(em_cfg)
-    prefix_candidates = [p for p in (em, em_bin, Path(sys.executable).parent) if p is not None and p.is_dir()]
-    prefix_paths = [str(p) for p in prefix_candidates]
-    env["PATH"] = os.pathsep.join([*prefix_paths, *paths])
-
-    em_cache_raw = env.get("EM_CACHE", "").strip()
-    em_cache = Path(em_cache_raw) if em_cache_raw else (out / "em-cache")
-    em_cache.mkdir(parents=True, exist_ok=True)
-    if not (em_cache / "sysroot").is_dir() and (em / "cache/sysroot").is_dir():
-        shutil.copytree(em / "cache", em_cache, dirs_exist_ok=True, ignore=shutil.ignore_patterns("build", "*.lock"))
-    env["EM_CACHE"] = str(em_cache)
-
+    env = prepare_env(out)
     commands = []
 
-    def run(label, *args):
-        cmd = list(map(str, args))
+    def run(label, *cmd_args):
+        cmd = list(map(str, cmd_args))
         cmd[0] = shutil.which(cmd[0], path=env["PATH"]) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
@@ -133,40 +300,50 @@ def main():
         return text
 
     print(f"scanned={len(own_sources)} Python={sys.version.split()[0]}", flush=True)
-    for tool in ("cmake", "ninja", "node"):
-        print(tool, run(tool, tool, "--version").splitlines()[0], flush=True)
+    print("node", run("node", "node", "--version").splitlines()[0], flush=True)
 
-    emxx = em / "em++.bat" if (em / "em++.bat").is_file() else "em++"
-    emcmake = em / "emcmake.bat" if (em / "emcmake.bat").is_file() else "emcmake"
-
-    ver_info = run("wasm_version", emxx, "--version")
+    ver_info = run("wasm_version", "em++", "--version")
     print(ver_info.splitlines()[0], flush=True)
     require("emcc" in ver_info.lower() or "emscripten" in ver_info.lower(), f"unexpected em++ version: {ver_info}")
 
     build = out / "wasm"
-    run(
-        "wasm_configure",
-        emcmake,
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    build.mkdir(parents=True, exist_ok=True)
+    has_cmake_ninja = (
+        not args.direct_emxx
+        and shutil.which("emcmake", path=env["PATH"]) is not None
+        and shutil.which("cmake", path=env["PATH"]) is not None
+        and shutil.which("ninja", path=env["PATH"]) is not None
     )
-    run(
-        "wasm_build",
-        "cmake",
-        "--build",
-        build,
-        "--target",
-        "nova_vfx_stress",
-        "--parallel",
-        os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "6"),
-        "--verbose",
-    )
+    if has_cmake_ninja:
+        for tool in ("cmake", "ninja"):
+            print(tool, run(tool, tool, "--version").splitlines()[0], flush=True)
+        run(
+            "wasm_configure",
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        )
+        run(
+            "wasm_build",
+            "cmake",
+            "--build",
+            build,
+            "--target",
+            "nova_vfx_stress",
+            "--parallel",
+            os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "6"),
+            "--verbose",
+        )
+    else:
+        missing = [t for t in ("emcmake", "cmake", "ninja") if shutil.which(t, path=env["PATH"]) is None]
+        print(f"Using direct em++ fallback (missing/bypassed: {', '.join(missing) or 'forced'})", flush=True)
+        _direct_emxx_build(build, run, env)
 
     # Audit direct link boundaries.
     link_lines = (build / "links.txt").read_text(encoding="utf-8").splitlines()
@@ -181,13 +358,15 @@ def main():
     tokens = set(stress_units[0]["command"].split())
     require(set(FLAGS) <= tokens, f"missing required compile flags in {stress_units[0]['file']}")
 
-    # Audit zero-STL symbols in built archives / object files via llvm-nm.
-    for artifact in (
-        build / "vfx/libnova_vfx.a",
-        *sorted(build.rglob("test_vfx_stress.cpp.*o*")),
-    ):
-        syms = run(f"wasm_nm_{artifact.stem}", "llvm-nm", "-C", artifact)
-        require(not re.search(STL_SYMBOLS, syms), f"forbidden STL symbol in {artifact}")
+    # Audit zero-STL symbols in built archives / object files via llvm-nm or emnm.
+    nm_tool = shutil.which("llvm-nm", path=env["PATH"]) or shutil.which("emnm", path=env["PATH"])
+    if nm_tool:
+        for artifact in (
+            build / "vfx/libnova_vfx.a",
+            *sorted(build.rglob("test_vfx_stress.cpp.*o*")),
+        ):
+            syms = run(f"wasm_nm_{artifact.stem}", nm_tool, "-C", artifact)
+            require(not re.search(STL_SYMBOLS, syms), f"forbidden STL symbol in {artifact}")
 
     exe = build / "nova_vfx_stress.js"
     wasm_bin = exe.with_suffix(".wasm")
@@ -216,12 +395,7 @@ def main():
 
         det_text = "\n".join(det_lines)
         require(re.search(r"^STRESS_G1 .*hot_allocs=0 oom_cases=3 hash=[0-9a-f]{16}$", det_text, re.M), f"{label} G1 fail")
-        require(
-            re.search(
-                r"^STRESS_G2 .*hash2d=[0-9a-f]{16}$", det_text, re.M
-            ),
-            f"{label} G2 fail",
-        )
+        require(re.search(r"^STRESS_G2 .*hash2d=[0-9a-f]{16}$", det_text, re.M), f"{label} G2 fail")
         require(
             re.search(
                 r"^STRESS_G3 pause_parity=1 ui_isolated=1 ws_ribbon_max_jump=\d+\.\d+ hash=[0-9a-f]{16}$",

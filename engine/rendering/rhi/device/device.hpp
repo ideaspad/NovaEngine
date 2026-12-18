@@ -53,7 +53,16 @@ struct RenderPipelineInfo {
     Format depthFormat = Format::Undefined;
     u32 sampleCount = 1;
     PipelineKey128 key{};
+    PrimitiveState primitive{};
+    DepthStencilState depthStencil{};
+    FixedArray<ColorTargetState, 4> colorTargets{};
+    bool hasProgramDesc = false;
+    OwnedPipelineProgramDesc programDesc{};
 };
+
+// Full canonical descriptor comparison (never relies on 128-bit hash alone).
+[[nodiscard]] bool RenderPipelineDescMatchesInfo(const RenderPipelineDesc& desc,
+                                                 const RenderPipelineInfo& info) noexcept;
 
 class IDevice {
 public:

@@ -34,20 +34,43 @@ import subprocess
 import tempfile
 from typing import Any
 
-from PIL import Image, ImageChops
+try:
+    from PIL import Image, ImageChops
+except ImportError:
+    Image = None
+    ImageChops = None
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 GEN_DIR = ROOT / "tools/binding_generator"
-BASE = Path("C:/AA/.temp/NovaEngine")
-DEFAULT_OUT = BASE / "spec009_data03"
-DEFAULT_TOOLCHAIN = BASE / "TASK-008-03/toolchain"
-RMLUI_DIR = BASE / "deps/rmlui-58c75153"
-SDK = BASE / "tools/vulkan-sdk-1.4.363.1"
-SLANG = BASE / "tools/slang-2026.24/bin/slangc.exe"
-CROSS = SDK / "Bin/spirv-cross.exe"
-VAL = SDK / "Bin/spirv-val.exe"
-CHROME = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_data03_ui_autobind"
+
+
+def _find_tool(env_vars: tuple[str, ...], names: tuple[str, ...], fallbacks: tuple[Path, ...]) -> Path | None:
+    for var in env_vars:
+        val = os.environ.get(var, "").strip()
+        if val:
+            p = Path(val)
+            if p.is_file():
+                return p
+    for name in names:
+        hit = shutil.which(name)
+        if hit:
+            return Path(hit)
+    for p in fallbacks:
+        if p.is_file():
+            return p
+    return None
+
+
+def _is_hardware_renderer(renderer: str) -> bool:
+    if not renderer or not renderer.strip():
+        return False
+    low = renderer.lower()
+    for sw in ("swiftshader", "llvmpipe", "software", "microsoft basic render driver", "warp"):
+        if sw in low:
+            return False
+    return True
 
 RHI = runpy.run_path(str(ROOT / "tests/rhi/verify.py"))
 CHECK_DOCS = runpy.run_path(str(ROOT / "scripts/check_docs.py"))
@@ -113,18 +136,67 @@ def audit_forbidden_link_symbols(text: str, label: str) -> None:
 
 
 class Runner:
-    def __init__(self, out_dir: Path) -> None:
+    def __init__(self, out_dir: Path, *, rmlui_dir: Path | None = None) -> None:
         self.out = out_dir
         self.run = Path(tempfile.mkdtemp(prefix="run-", dir=out_dir))
-        self.tc = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TOOLCHAIN)
-        require(self.tc.is_dir(), f"toolchain mirror missing: {self.tc}")
+        tc_env = os.environ.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+        self.tc = Path(tc_env) if tc_env else (Path.home() / ".nova_toolchains")
         self.em = self.tc / "emsdk/install/emscripten"
-        self.ninja = self.tc / "ninja.exe"
-        require(self.em.is_dir() and self.ninja.is_file(), "incomplete C: toolchain")
-        require(RMLUI_DIR.is_dir(), f"RmlUi 6.1 checkout missing: {RMLUI_DIR}")
-        require(SDK.is_dir() and SLANG.is_file() and CROSS.is_file() and VAL.is_file(),
-                "missing offline shader tools (Slang / spirv-val / spirv-cross)")
-        require(CHROME.is_file(), f"Chrome missing: {CHROME}")
+        if not self.em.is_dir():
+            em_hit = shutil.which("em++")
+            if em_hit:
+                self.em = Path(em_hit).resolve().parent
+        self.ninja = _find_tool(
+            ("NOVA_NINJA",),
+            ("ninja", "ninja.exe"),
+            (self.tc / "ninja.exe", self.tc / "bin/ninja.exe", self.tc / "ninja/ninja.exe"),
+        )
+        rml_env = os.environ.get("RMLUI_SOURCE_DIR", "").strip()
+        self.rmlui_dir = rmlui_dir or (Path(rml_env) if rml_env else (self.tc / "deps/rmlui-58c75153"))
+        self.slang = _find_tool(
+            ("NOVA_SLANG", "SLANGC"),
+            ("slangc", "slangc.exe"),
+            (self.tc / "slang-2026.24.1/bin/slangc.exe", self.tc / "bin/slangc.exe"),
+        )
+        vk_sdk = Path(os.environ.get("VULKAN_SDK", "").strip()) if os.environ.get("VULKAN_SDK", "").strip() else self.tc
+        self.cross = _find_tool(
+            ("NOVA_SPIRV_CROSS", "SPIRV_CROSS"),
+            ("spirv-cross", "spirv-cross.exe"),
+            (vk_sdk / "Bin/spirv-cross.exe", self.tc / "bin/spirv-cross.exe"),
+        )
+        self.val = _find_tool(
+            ("NOVA_SPIRV_VAL", "SPIRV_VAL"),
+            ("spirv-val", "spirv-val.exe"),
+            (vk_sdk / "Bin/spirv-val.exe", self.tc / "bin/spirv-val.exe"),
+        )
+        self.chrome = _find_tool(
+            ("NOVA_CHROME",),
+            ("chrome", "chrome.exe"),
+            (Path("C:/Program Files/Google/Chrome/Application/chrome.exe"),),
+        )
+        self.llvm_nm = _find_tool(
+            ("NOVA_LLVM_NM",),
+            ("llvm-nm", "llvm-nm.exe", "emnm"),
+            (self.tc / "emsdk/install/bin/llvm-nm.exe", self.em.parent / "bin/llvm-nm.exe"),
+        )
+        missing: list[str] = []
+        if not self.em.is_dir():
+            missing.append("emscripten (em++)")
+        if self.ninja is None:
+            missing.append("ninja")
+        if not (self.rmlui_dir / "CMakeLists.txt").is_file():
+            missing.append(f"RMLUI_SOURCE_DIR ({self.rmlui_dir})")
+        if self.slang is None:
+            missing.append("slangc")
+        if self.cross is None:
+            missing.append("spirv-cross")
+        if self.val is None:
+            missing.append("spirv-val")
+        if self.chrome is None:
+            missing.append("chrome (NOVA_CHROME)")
+        if Image is None:
+            missing.append("Pillow (pip install pillow)")
+        require(not missing, "missing prerequisites: " + ", ".join(missing))
 
         # Respect external EM_CACHE if set; otherwise use isolated cache inside out_dir.
         env_em_cache = os.environ.get("EM_CACHE", "").strip()
@@ -139,17 +211,25 @@ class Runner:
             self.em_cache.mkdir(parents=True, exist_ok=True)
 
         self.env = os.environ.copy()
-        inherited = [p for p in self.env.get("PATH", "").split(os.pathsep) if p and Path(p).drive.upper() != "F:"]
+        extra_paths = [str(self.em)]
+        if self.tc.is_dir():
+            extra_paths.append(str(self.tc))
+        if (self.tc / "bin").is_dir():
+            extra_paths.append(str(self.tc / "bin"))
+        if (self.tc / "emsdk/install/bin").is_dir():
+            extra_paths.append(str(self.tc / "emsdk/install/bin"))
         self.env.update(
             NOVA_TOOLCHAIN_ROOT=str(self.tc),
-            PATH=os.pathsep.join([str(self.em), str(self.tc), *inherited]),
-            EM_CONFIG=str(self.tc / "emsdk/.emscripten"),
+            PATH=os.pathsep.join([*extra_paths, self.env.get("PATH", "")]),
             EM_CACHE=str(self.em_cache),
             TEMP=str(self.run),
             TMP=str(self.run),
             TMPDIR=str(self.run),
             PYTHONDONTWRITEBYTECODE="1",
         )
+        em_cfg = self.tc / "emsdk/.emscripten"
+        if em_cfg.is_file() and not self.env.get("EM_CONFIG"):
+            self.env["EM_CONFIG"] = str(em_cfg)
         print("Run:", self.run, flush=True)
 
     def execute(self, label: str, *args: Any, cwd: Path | None = None, expect_rc: int | None = 0,
@@ -259,11 +339,11 @@ class Runner:
             key = f"ui_mesh.{short}"
             spv = self.run / f"{key}.spv"
             glsl = self.run / f"{key}.glsl"
-            self.execute(key, SLANG, source, "-entry", stage + "Main", "-stage", stage,
+            self.execute(key, self.slang, source, "-entry", stage + "Main", "-stage", stage,
                          "-target", "spirv", "-profile", "spirv_1_3", "-O1", "-o", spv)
             require(spv.read_bytes()[4:8] == b"\x00\x03\x01\x00", f"{key}: SPIR-V 1.3 required")
-            self.execute(key + ".val", VAL, "--target-env", "vulkan1.3", spv)
-            _, refl_out = self.execute(key + ".reflect", CROSS, spv, "--reflect")
+            self.execute(key + ".val", self.val, "--target-env", "vulkan1.3", spv)
+            _, refl_out = self.execute(key + ".reflect", self.cross, spv, "--reflect")
             refl = json.loads(refl_out)
             require(refl["entryPoints"] == [{"name": "main", "mode": short}], key)
             inputs = sorted((v["location"], v["type"]) for v in refl.get("inputs", []))
@@ -276,7 +356,7 @@ class Runner:
             flags = ["--fixup-clipspace"] if short == "vert" else []
             for loc, _ in varyings or []:
                 flags.extend(["--rename-interface-variable", "out" if short == "vert" else "in", str(loc), f"varying{loc}"])
-            self.execute(key + ".cross", CROSS, spv, "--es", "--version", "300", *flags, "--output", glsl)
+            self.execute(key + ".cross", self.cross, spv, "--es", "--version", "300", *flags, "--output", glsl)
             require(glsl.read_text(encoding="utf-8").startswith("#version 300 es"), f"{key} GLSL ES 300 required")
             data[key] = {"spvSha256": sha256_file(spv), "glslSha256": sha256_file(glsl)}
             webgl2_modules.append(glsl.read_bytes())
@@ -311,7 +391,7 @@ class Runner:
             "-DNOVA_DATA03_BUILD_GPU=ON",
             f"-DNOVA_DATA03_GENERATED_DIR={bindings_dir.as_posix()}",
             f"-DNOVA_DATA03_SHADER_DIR={(self.out / 'shaders').as_posix()}",
-            f"-DRMLUI_SOURCE_DIR={RMLUI_DIR.as_posix()}",
+            f"-DRMLUI_SOURCE_DIR={self.rmlui_dir.as_posix()}",
             f"-DCMAKE_MAKE_PROGRAM={self.ninja.as_posix()}",
         ]
         print(f"Building {label} GPU target...", flush=True)
@@ -333,7 +413,7 @@ class Runner:
                 audited_own_tu += 1
         require(audited_own_tu == 1, f"{label}: expected 1 audited own TU, got {audited_own_tu}")
 
-        nm = self.tc / "emsdk/install/bin/llvm-nm.exe"
+        nm = self.llvm_nm or (self.tc / "emsdk/install/bin/llvm-nm.exe")
         obj = next((build_dir / "CMakeFiles/data03_ui_autobind_gpu.dir").glob("data03_*.cpp.o*"))
         _, syms = self.execute(f"{label}_nm", nm, "-C", obj)
         require(not STL_SYMBOL_RE.search(syms), f"{label}: STL or Rml:: symbol leaked in own object")
@@ -358,7 +438,7 @@ class Runner:
         server = RHI["ResultServer"](web_bin)
         server.start()
         cmd = [
-            str(CHROME), "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist",
+            str(self.chrome), "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist",
             "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
             f"--user-data-dir={self.run / 'chrome_profile'}",
             f"http://127.0.0.1:{server.port}/",
@@ -524,9 +604,10 @@ def verify_and_archive_report(report: dict[str, Any], out_png_dir: Path, label: 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--rmlui-dir", type=Path, default=None)
     args = parser.parse_args()
     out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), f"--output must stay outside repository: {out}")
+    require(not out.is_relative_to(ROOT), f"--output must stay outside repository: {out}")
     out.mkdir(parents=True, exist_ok=True)
 
     # 0. Strict ADR-0012 zero-STL scan on all own C++/H files using repo check_docs.cpp_violations.
@@ -538,7 +619,7 @@ def main() -> int:
         scanned.append(rel)
     print(f"PASS zero-STL static scan ({len(scanned)} files)", flush=True)
 
-    runner = Runner(out)
+    runner = Runner(out, rmlui_dir=args.rmlui_dir.resolve() if args.rmlui_dir else None)
 
     # 1. Stage 1: ClassDB -> tools/binding_generator/ deterministic generation & compiler verification.
     bindings_dir, gen_info = runner.run_stage1_generate_bindings()
@@ -554,7 +635,7 @@ def main() -> int:
     require(not browser.get("error") and browser.get("rc") == 0 and browser.get("glError") == 0
             and browser.get("lost") is False
             and "WebGL 2.0" in browser.get("version", "")
-            and "RTX 2070" in browser.get("renderer", "")
+            and _is_hardware_renderer(browser.get("renderer", ""))
             and any("PASS DATA03_WEBGL2" in line for line in browser.get("logs", []))
             and any("live=0 pending=0" in line for line in browser.get("logs", []))
             and any("leaks=0 bytes=0 invalid=0" in line for line in browser.get("logs", [])),

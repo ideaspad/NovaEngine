@@ -11,20 +11,23 @@ Error Bad(const char* reason, uint32_t position = 0) {
 Error Missing() {
     return {ErrorCode::NotFound, "CookedBundle", "unknown identifier"};
 }
-uint64_t Le(const uint8_t* p, unsigned count) {
+uint64_t Le(const uint8_t* p, unsigned count) noexcept {
     uint64_t value = 0;
     for (unsigned i = 0; i < count; ++i) {
         value |= uint64_t(p[i]) << (8 * i);
     }
     return value;
 }
-uint16_t U16(const uint8_t* p) {
+uint16_t U16(const uint8_t* p) noexcept {
     return uint16_t(Le(p, 2));
 }
-uint32_t U32(const uint8_t* p) {
+uint32_t U32(const uint8_t* p) noexcept {
     return uint32_t(Le(p, 4));
 }
-bool Hex(StringView text, unsigned length) {
+uint64_t U64(const uint8_t* p) noexcept {
+    return Le(p, 8);
+}
+bool Hex(StringView text, unsigned length) noexcept {
     if (text.Size() != length) {
         return false;
     }
@@ -36,12 +39,12 @@ bool Hex(StringView text, unsigned length) {
     }
     return true;
 }
-uint32_t Rotate(uint32_t x, unsigned n) {
+uint32_t Rotate(uint32_t x, unsigned n) noexcept {
     return (x >> n) | (x << (32 - n));
 }
 // SHA-256 compression over explicit big-endian words. One block of scratch,
 // independent of artifact size. Check integrity against a trusted manifest.
-bool Matches(Bytes bytes, StringView digest) {
+bool Matches(Bytes bytes, StringView digest) noexcept {
     constexpr uint32_t k[] = {
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -100,25 +103,40 @@ bool Matches(Bytes bytes, StringView digest) {
     return true;
 }
 
+template <class T> bool PushGrow(Array<T>& arr, T value) noexcept {
+    if (arr.Size() == arr.Capacity()) {
+        const size_t nextCap = arr.Capacity() ? arr.Capacity() * 2u : 16u;
+        if (!arr.Reserve(nextCap)) {
+            return false;
+        }
+    }
+    return arr.TryPushBack(value);
+}
+
 // A narrow grammar for the baker's canonical JSON v1. No filesystem path
 // comes from unvalidated text. Tree and object names are fixed-length hex.
 struct Reader {
+    static constexpr size_t kMaxTotalDeps = 1048576u;
+
     StringView text;
     size_t pos = 0;
-    bool Take(StringView token) {
+    bool oom = false;
+
+    bool Take(StringView token) noexcept {
         if (token.Size() > text.Size() - pos || memcmp(text.Data() + pos, token.Data(), token.Size())) {
             return false;
         }
         pos += token.Size();
         return true;
     }
-    bool String(StringView& out) {
+    bool String(StringView& out) noexcept {
         if (!Take("\"")) {
             return false;
         }
         const size_t start = pos;
         while (pos < text.Size() && text[pos] != '"') {
-            if (text[pos] < ' ' || text[pos] == '\\') {
+            const uint8_t b = static_cast<uint8_t>(text[pos]);
+            if (b < 0x20u || b == 0x7Fu || b == '\\') {
                 return false;
             }
             ++pos;
@@ -126,7 +144,7 @@ struct Reader {
         out = {text.Data() + start, pos - start};
         return Take("\"");
     }
-    bool Guid(uint64_t& guid) {
+    bool Guid(uint64_t& guid) noexcept {
         StringView v;
         if (!String(v) || !Hex(v, 16)) {
             return false;
@@ -137,7 +155,7 @@ struct Reader {
         }
         return guid != 0;
     }
-    bool Size(uint32_t& n) {
+    bool Size(uint32_t& n) noexcept {
         if (pos >= text.Size() || text[pos] < '1' || text[pos] > '9') {
             return false;
         }
@@ -151,27 +169,40 @@ struct Reader {
         }
         return n <= 128u * 1024 * 1024;
     }
-    bool Row(Entry& e, const CookedBundle& seen) {
+    bool Row(Entry& e, const FlatHashMap<uint64_t, uint32_t>& byGuid, Array<uint64_t>& depGuids,
+             Array<uint32_t>& depIndices) noexcept {
         if (!Take("{\"dependencies\":[")) {
             return false;
         }
+        e.dependencyOffset = uint32_t(depGuids.Size());
+        e.count = 0;
+        uint64_t prevDep = 0;
         if (!Take("]")) {
             do {
                 uint64_t id = 0;
-                if (e.count == 64 || !Guid(id) || !seen.Find(id) || (e.count && e.dependencies[e.count - 1] >= id)) {
+                if (e.count >= CookedBundle::kMaxDepsPerEntry || depGuids.Size() >= kMaxTotalDeps || !Guid(id)) {
                     return false;
                 }
-                e.dependencies[e.count++] = id;
+                const uint32_t* depIdx = byGuid.Find(id);
+                if (!depIdx || (e.count && prevDep >= id)) {
+                    return false;
+                }
+                if (!PushGrow(depGuids, id) || !PushGrow(depIndices, *depIdx)) {
+                    oom = true;
+                    return false;
+                }
+                prevDep = id;
+                ++e.count;
             } while (Take(","));
             if (!Take("]")) {
                 return false;
             }
         }
         StringView type;
-        if (!Take(",\"format\":") || !String(e.format) || !Take(",\"guid\":") || !Guid(e.guid) || seen.Find(e.guid) ||
-            !Take(",\"key\":") || !String(e.key) || !Hex(e.key, 64) || !Take(",\"sha256\":") || !String(e.sha256) ||
-            !Hex(e.sha256, 64) || !Take(",\"size\":") || !Size(e.size) || !Take(",\"type\":") || !String(type) ||
-            !Take("}")) {
+        if (!Take(",\"format\":") || !String(e.format) || !Take(",\"guid\":") || !Guid(e.guid) ||
+            byGuid.Find(e.guid) != nullptr || !Take(",\"key\":") || !String(e.key) || !Hex(e.key, 64) ||
+            !Take(",\"sha256\":") || !String(e.sha256) || !Hex(e.sha256, 64) || !Take(",\"size\":") || !Size(e.size) ||
+            !Take(",\"type\":") || !String(type) || !Take("}")) {
             return false;
         }
         if (type == "Texture") {
@@ -184,18 +215,53 @@ struct Reader {
             e.kind = Kind::Prefab;
         } else if (type == "Scene") {
             e.kind = Kind::Scene;
+        } else if (type == "Font") {
+            e.kind = Kind::Font;
+        } else if (type == "UIDocument") {
+            e.kind = Kind::UIDocument;
+        } else if (type == "UIStyle") {
+            e.kind = Kind::UIStyle;
+        } else if (type == "Script") {
+            e.kind = Kind::Script;
+        } else if (type == "Blob") {
+            e.kind = Kind::Blob;
         } else {
             return false;
         }
         return true;
     }
 };
+
+StringView ExpectedFormatForKind(Kind kind, StringView pixelFormat) noexcept {
+    switch (kind) {
+        case Kind::Texture:
+        case Kind::Atlas:
+            return pixelFormat;
+        case Kind::Material:
+        case Kind::Scene:
+            return "JSON";
+        case Kind::Prefab:
+            return "NPF1";
+        case Kind::Font:
+            return "FONT";
+        case Kind::UIDocument:
+            return "RML";
+        case Kind::UIStyle:
+            return "RCSS";
+        case Kind::Script:
+            return "DAS";
+        case Kind::Blob:
+            return "RAW";
+    }
+    return {};
+}
 } // namespace
 
 const Entry* CookedBundle::Find(uint64_t id) const {
     const auto* index = m_byGuid.Find(id);
     return index ? m_entries.Data() + *index : nullptr;
 }
+
 Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView text) {
     // v1 limits match nova_baker.registry. Reserve once, proportional to the
     // actual rows, without growing a second table during WASM startup.
@@ -221,6 +287,8 @@ Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView 
     }
     CookedBundle bundle;
     bundle.m_entries = Array<Entry>(allocator);
+    bundle.m_depGuids = Array<uint64_t>(allocator);
+    bundle.m_depIndices = Array<uint32_t>(allocator);
     bundle.m_byGuid = FlatHashMap<uint64_t, uint32_t>(allocator);
     if (!bundle.m_entries.Reserve(rows) || !bundle.m_byGuid.Reserve(rows)) {
         return Error{ErrorCode::OutOfMemory, "CookedBundle", "entries"};
@@ -228,7 +296,10 @@ Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView 
     uint64_t totalBytes = 0;
     do {
         Entry entry;
-        if (!r.Row(entry, bundle)) {
+        if (!r.Row(entry, bundle.m_byGuid, bundle.m_depGuids, bundle.m_depIndices)) {
+            if (r.oom) {
+                return Error{ErrorCode::OutOfMemory, "CookedBundle", "dependencies"};
+            }
             return Bad("asset row", uint32_t(r.pos));
         }
         totalBytes += entry.size;
@@ -250,22 +321,23 @@ Result<CookedBundle> CookedBundle::Parse(AllocatorContext allocator, StringView 
         return Bad("trailing bytes");
     }
     StringView pixels;
-    if (bundle.m_profile == "web_webgl2") {
+    if (bundle.m_profile == "web_webgl2" || bundle.m_profile == "android_gles3" ||
+        bundle.m_profile == "android_vulkan" || bundle.m_profile == "windows_d3d12" ||
+        bundle.m_profile == "ios_metal") {
         pixels = "RGBA8";
     } else {
         return Bad("target profile");
     }
     for (size_t i = 0; i < bundle.Entries().Size(); ++i) {
         const auto& e = bundle.Entries()[i];
-        StringView expected = e.kind == Kind::Texture || e.kind == Kind::Atlas
-                                  ? pixels
-                                  : StringView(e.kind == Kind::Prefab ? "NPF1" : "JSON");
+        const StringView expected = ExpectedFormatForKind(e.kind, pixels);
         if (e.format != expected) {
             return Bad("target format", uint32_t(i));
         }
     }
     return bundle;
 }
+
 Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
     auto* entry = Find(guid);
     if (!entry) {
@@ -274,22 +346,24 @@ Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
     if (bytes.Size() != entry->size || !Matches(bytes, entry->sha256)) {
         return Bad("artifact size or SHA-256");
     }
+    const auto deps = Dependencies(*entry);
     if (entry->kind == Kind::Texture) {
         if (bytes.Size() < 8 || memcmp(bytes.Data(), "NRG1", 4)) {
             return Bad("texture header");
         }
         uint32_t w = U16(bytes.Data() + 4), h = U16(bytes.Data() + 6);
-        if (!w || !h || w > 4096 || h > 4096 || bytes.Size() != 8 + 4 * w * h) {
+        if (!w || !h || w > 4096 || h > 4096 || bytes.Size() != 8ull + 4ull * w * h) {
             return Bad("texture dimensions");
         }
     } else if (entry->kind == Kind::Atlas) {
         auto atlas = AtlasView::Parse(bytes);
-        if (!atlas || atlas.Value().Count() != entry->count) {
+        if (!atlas || atlas.Value().Count() != deps.Size()) {
             return Bad("atlas metadata");
         }
-        for (unsigned i = 0; i < entry->count; ++i) {
-            auto id = entry->dependencies[i];
-            if (Find(id)->kind != Kind::Texture || !atlas.Value().Find(id)) {
+        for (size_t i = 0; i < deps.Size(); ++i) {
+            const uint64_t id = deps[i];
+            const Entry* depEntry = Find(id);
+            if (!depEntry || depEntry->kind != Kind::Texture || !atlas.Value().Find(id)) {
                 return Bad("atlas tile dependency");
             }
         }
@@ -301,13 +375,43 @@ Result<void> CookedBundle::Verify(uint64_t guid, Bytes bytes) const {
         const auto base = prefab.Value().Base();
         if (base) {
             bool linked = false;
-            for (unsigned i = 0; i < entry->count; ++i) {
-                if (entry->dependencies[i] == base) {
+            for (size_t i = 0; i < deps.Size(); ++i) {
+                if (deps[i] == base) {
                     linked = true;
+                    break;
                 }
             }
-            if (!linked || Find(base)->kind != Kind::Prefab) {
+            const Entry* baseEntry = Find(base);
+            if (!linked || !baseEntry || baseEntry->kind != Kind::Prefab) {
                 return Bad("base dependency");
+            }
+        }
+    } else if (entry->kind == Kind::Material || entry->kind == Kind::Scene) {
+        if (!bytes.Data() || bytes.Size() < 2u ||
+            !ValidateUtf8(reinterpret_cast<const char*>(bytes.Data()), bytes.Size()).IsValid()) {
+            return Bad("utf8 json artifact");
+        }
+    } else if (entry->kind == Kind::Font) {
+        if (!bytes.Data() || bytes.Size() < 12u) {
+            return Bad("font artifact header");
+        }
+        const uint8_t* p = bytes.Data();
+        const bool okMagic = (p[0] == 0x00u && p[1] == 0x01u && p[2] == 0x00u && p[3] == 0x00u) ||
+                             memcmp(p, "OTTO", 4u) == 0 || memcmp(p, "true", 4u) == 0 ||
+                             memcmp(p, "ttcf", 4u) == 0 || memcmp(p, "wOFF", 4u) == 0 ||
+                             memcmp(p, "wOF2", 4u) == 0;
+        if (!okMagic) {
+            return Bad("font artifact header");
+        }
+    } else if (entry->kind == Kind::UIDocument || entry->kind == Kind::UIStyle || entry->kind == Kind::Script) {
+        if (!bytes.Data() || bytes.Size() == 0u ||
+            !ValidateUtf8(reinterpret_cast<const char*>(bytes.Data()), bytes.Size()).IsValid()) {
+            return Bad("utf8 text artifact");
+        }
+        for (size_t i = 0; i < bytes.Size(); ++i) {
+            const uint8_t b = bytes[i];
+            if (b < 0x20u && b != '\t' && b != '\n' && b != '\r') {
+                return Bad("text control byte");
             }
         }
     }
@@ -337,17 +441,19 @@ Result<Array<uint32_t>> CookedBundle::CollectClosure(AllocatorContext allocator,
         needed.Data()[*idx] = 1u;
     }
     // CookedBundle::Parse guarantees every dependency appears strictly earlier in m_entries.
+    // CSR m_depIndices enables direct O(V + E) traversal with zero hash lookups.
     for (size_t i = total; i > 0; --i) {
         if (!needed.Data()[i - 1]) {
             continue;
         }
         const Entry& e = m_entries.Data()[i - 1];
-        for (uint32_t j = 0; j < e.count; ++j) {
-            const auto* dep = m_byGuid.Find(e.dependencies[j]);
-            if (!dep) {
+        const auto depIdxSpan = DependencyIndices(e);
+        for (size_t j = 0; j < depIdxSpan.Size(); ++j) {
+            const uint32_t depIdx = depIdxSpan[j];
+            if (depIdx >= total) {
                 return Missing();
             }
-            needed.Data()[*dep] = 1u;
+            needed.Data()[depIdx] = 1u;
         }
     }
     size_t closureCount = 0;
@@ -371,59 +477,230 @@ Result<Array<uint32_t>> CookedBundle::CollectClosure(AllocatorContext allocator,
     return order;
 }
 
-Tile AtlasView::At(unsigned index) const {
-    const uint8_t* p = m_table.Data() + index * 16;
-    Tile t{Le(p, 8), U16(p + 8), U16(p + 10), U16(p + 12), U16(p + 14)};
-    t.uv = {{float(t.x) / m_width, float(t.y) / m_height}, {float(t.width) / m_width, float(t.height) / m_height}};
+uint16_t AtlasView::PageWidth(uint32_t pageIndex) const noexcept {
+    if (!m_isNat2) {
+        return m_width;
+    }
+    return U16(m_pages.Data() + size_t(pageIndex) * 16u);
+}
+
+uint16_t AtlasView::PageHeight(uint32_t pageIndex) const noexcept {
+    if (!m_isNat2) {
+        return m_height;
+    }
+    return U16(m_pages.Data() + size_t(pageIndex) * 16u + 2u);
+}
+
+uint64_t AtlasView::GuidAt(uint32_t index) const noexcept {
+    const size_t stride = m_isNat2 ? 20u : 16u;
+    return Le(m_table.Data() + size_t(index) * stride, 8u);
+}
+
+Tile AtlasView::At(uint32_t index) const noexcept {
+    if (!m_isNat2) {
+        const uint8_t* p = m_table.Data() + size_t(index) * 16u;
+        Tile t{Le(p, 8), U16(p + 8), U16(p + 10), U16(p + 12), U16(p + 14), 0u, {}};
+        t.uv = {{float(t.x) / m_width, float(t.y) / m_height}, {float(t.width) / m_width, float(t.height) / m_height}};
+        return t;
+    }
+    const uint8_t* p = m_table.Data() + size_t(index) * 20u;
+    const uint16_t page = U16(p + 16);
+    const uint16_t pw = PageWidth(page);
+    const uint16_t ph = PageHeight(page);
+    Tile t{Le(p, 8), U16(p + 8), U16(p + 10), U16(p + 12), U16(p + 14), page, {}};
+    t.uv = {{float(t.x) / pw, float(t.y) / ph}, {float(t.width) / pw, float(t.height) / ph}};
     return t;
 }
+
+Result<AtlasPage> AtlasView::Page(uint32_t pageIndex) const {
+    if (pageIndex >= m_pageCount) {
+        return Bad("atlas page index", pageIndex);
+    }
+    if (!m_isNat2) {
+        return AtlasPage{m_width, m_height, m_pixels};
+    }
+    const uint8_t* desc = m_pages.Data() + size_t(pageIndex) * 16u;
+    const uint16_t w = U16(desc + 0u);
+    const uint16_t h = U16(desc + 2u);
+    const uint32_t off = U32(desc + 4u);
+    const uint32_t len = U32(desc + 8u);
+    return AtlasPage{w, h, {m_raw.Data() + off, len}};
+}
+
+Result<Tile> AtlasView::TileAt(uint32_t index) const {
+    if (index >= m_count) {
+        return Bad("tile index", index);
+    }
+    return At(index);
+}
+
 Result<AtlasView> AtlasView::Parse(Bytes bytes) {
     const auto* p = bytes.Data();
-    if (bytes.Size() < 16 || memcmp(p, "NAT1", 4)) {
+    if (!p || bytes.Size() < 16u) {
         return Bad("atlas header");
     }
-    AtlasView atlas;
-    atlas.m_width = U16(p + 4);
-    atlas.m_height = U16(p + 6);
-    atlas.m_premultiplied = U32(p + 8) != 0;
-    atlas.m_count = U32(p + 12);
-    if (!atlas.m_count || atlas.m_count > 64 || U32(p + 8) > 1 || atlas.m_width < 3 || atlas.m_height < 3 ||
-        atlas.m_width > 4096 || atlas.m_height > 4096) {
-        return Bad("atlas bounds");
-    }
-    const size_t offset = 16 + atlas.m_count * 16;
-    if (bytes.Size() != offset + 4u * atlas.m_width * atlas.m_height) {
-        return Bad("atlas size");
-    }
-    atlas.m_table = {p + 16, offset - 16};
-    atlas.m_pixels = {p + offset, bytes.Size() - offset};
-    uint64_t previous = 0;
-    for (unsigned i = 0; i < atlas.m_count; ++i) {
-        const Tile t = atlas.At(i);
-        if (t.guid <= previous || !t.width || !t.height || !t.x || !t.y || t.x + t.width >= atlas.m_width ||
-            t.y + t.height >= atlas.m_height) {
-            return Bad("tile bounds", i);
+    if (memcmp(p, "NAT1", 4u) == 0) {
+        AtlasView atlas;
+        atlas.m_raw = bytes;
+        atlas.m_isNat2 = false;
+        atlas.m_width = U16(p + 4);
+        atlas.m_height = U16(p + 6);
+        const uint32_t premul = U32(p + 8);
+        atlas.m_premultiplied = premul != 0;
+        atlas.m_extruded = false;
+        atlas.m_pageCount = 1u;
+        atlas.m_count = U32(p + 12);
+        if (!atlas.m_count || atlas.m_count > kMaxTiles || premul > 1u || atlas.m_width < 3u || atlas.m_height < 3u ||
+            atlas.m_width > 4096u || atlas.m_height > 4096u) {
+            return Bad("atlas bounds");
         }
-        previous = t.guid;
-        for (unsigned j = 0; j < i; ++j) {
-            const Tile o = atlas.At(j);
-            if (t.x < o.x + o.width + 2 && o.x < t.x + t.width + 2 && t.y < o.y + o.height + 2 &&
-                o.y < t.y + t.height + 2) {
-                return Bad("tile padding", i);
+        const uint64_t offset = 16ull + uint64_t(atlas.m_count) * 16ull;
+        const uint64_t pixelBytes = 4ull * uint64_t(atlas.m_width) * uint64_t(atlas.m_height);
+        if (offset > bytes.Size() || pixelBytes != bytes.Size() - offset) {
+            return Bad("atlas size");
+        }
+        atlas.m_table = {p + 16u, size_t(offset - 16u)};
+        atlas.m_pixels = {p + size_t(offset), size_t(pixelBytes)};
+        uint64_t previous = 0;
+        const uint8_t* const tablePtr = atlas.m_table.Data();
+        for (uint32_t i = 0; i < atlas.m_count; ++i) {
+            const uint8_t* const ti = tablePtr + size_t(i) * 16u;
+            const uint64_t guid = U64(ti);
+            const uint32_t tx = U16(ti + 8u);
+            const uint32_t ty = U16(ti + 10u);
+            const uint32_t tw = U16(ti + 12u);
+            const uint32_t th = U16(ti + 14u);
+            if (guid <= previous || !tw || !th || !tx || !ty || tx + tw >= atlas.m_width ||
+                ty + th >= atlas.m_height) {
+                return Bad("tile bounds", i);
+            }
+            previous = guid;
+            const uint32_t tx2 = tx + tw + 2u;
+            const uint32_t ty2 = ty + th + 2u;
+            for (uint32_t j = 0; j < i; ++j) {
+                const uint8_t* const oj = tablePtr + size_t(j) * 16u;
+                const uint32_t ox = U16(oj + 8u);
+                const uint32_t ow = U16(oj + 12u);
+                if (tx < ox + ow + 2u && ox < tx2) {
+                    const uint32_t oy = U16(oj + 10u);
+                    const uint32_t oh = U16(oj + 14u);
+                    if (ty < oy + oh + 2u && oy < ty2) {
+                        return Bad("tile padding", i);
+                    }
+                }
             }
         }
+        return atlas;
     }
-    return atlas;
+    if (bytes.Size() >= 20u && memcmp(p, "NAT2", 4u) == 0) {
+        AtlasView atlas;
+        atlas.m_raw = bytes;
+        atlas.m_isNat2 = true;
+        const uint32_t flags = U32(p + 4);
+        atlas.m_pageCount = U32(p + 8);
+        atlas.m_count = U32(p + 12);
+        const uint32_t reserved = U32(p + 16);
+        if ((flags & ~3u) != 0u || reserved != 0u || !atlas.m_pageCount || atlas.m_pageCount > kMaxPages ||
+            !atlas.m_count || atlas.m_count > kMaxTiles) {
+            return Bad("atlas bounds");
+        }
+        atlas.m_premultiplied = (flags & 1u) != 0u;
+        atlas.m_extruded = (flags & 2u) != 0u;
+        const uint64_t pageTableOff = 20ull;
+        const uint64_t tileTableOff = pageTableOff + uint64_t(atlas.m_pageCount) * 16ull;
+        const uint64_t pixelStart = tileTableOff + uint64_t(atlas.m_count) * 20ull;
+        if (pixelStart > bytes.Size()) {
+            return Bad("atlas size");
+        }
+        atlas.m_pages = {p + size_t(pageTableOff), size_t(atlas.m_pageCount) * 16u};
+        atlas.m_table = {p + size_t(tileTableOff), size_t(atlas.m_count) * 20u};
+        uint64_t cursor = pixelStart;
+        for (uint32_t pg = 0; pg < atlas.m_pageCount; ++pg) {
+            const uint8_t* desc = atlas.m_pages.Data() + size_t(pg) * 16u;
+            const uint16_t pw = U16(desc + 0u);
+            const uint16_t ph = U16(desc + 2u);
+            const uint32_t pOff = U32(desc + 4u);
+            const uint32_t pBytes = U32(desc + 8u);
+            const uint32_t pRes = U32(desc + 12u);
+            if (pRes != 0u || pw < 3u || ph < 3u || pw > 4096u || ph > 4096u) {
+                return Bad("atlas page bounds", pg);
+            }
+            const uint64_t expectedBytes = 4ull * uint64_t(pw) * uint64_t(ph);
+            if (uint64_t(pOff) != cursor || uint64_t(pBytes) != expectedBytes ||
+                expectedBytes > bytes.Size() - cursor) {
+                return Bad("atlas size", pg);
+            }
+            if (pg == 0u) {
+                atlas.m_width = pw;
+                atlas.m_height = ph;
+                atlas.m_pixels = {p + pOff, pBytes};
+            }
+            cursor += expectedBytes;
+        }
+        if (cursor != bytes.Size()) {
+            return Bad("atlas size");
+        }
+        uint64_t previous = 0;
+        const uint8_t* const tablePtr = atlas.m_table.Data();
+        for (uint32_t i = 0; i < atlas.m_count; ++i) {
+            const uint8_t* const rawTile = tablePtr + size_t(i) * 20u;
+            const uint64_t guid = U64(rawTile);
+            const uint32_t tx = U16(rawTile + 8u);
+            const uint32_t ty = U16(rawTile + 10u);
+            const uint32_t tw = U16(rawTile + 12u);
+            const uint32_t th = U16(rawTile + 14u);
+            const uint16_t pageIdx = U16(rawTile + 16u);
+            const uint16_t tileRes = U16(rawTile + 18u);
+            if (tileRes != 0u || pageIdx >= atlas.m_pageCount) {
+                return Bad("tile page", i);
+            }
+            const uint16_t pw = atlas.PageWidth(pageIdx);
+            const uint16_t ph = atlas.PageHeight(pageIdx);
+            if (guid <= previous || !tw || !th || !tx || !ty || tx + tw >= pw || ty + th >= ph) {
+                return Bad("tile bounds", i);
+            }
+            previous = guid;
+            const uint32_t tx2 = tx + tw + 2u;
+            const uint32_t ty2 = ty + th + 2u;
+            for (uint32_t j = 0; j < i; ++j) {
+                const uint8_t* const oj = tablePtr + size_t(j) * 20u;
+                if (U16(oj + 16u) != pageIdx) {
+                    continue;
+                }
+                const uint32_t ox = U16(oj + 8u);
+                const uint32_t ow = U16(oj + 12u);
+                if (tx < ox + ow + 2u && ox < tx2) {
+                    const uint32_t oy = U16(oj + 10u);
+                    const uint32_t oh = U16(oj + 14u);
+                    if (ty < oy + oh + 2u && oy < ty2) {
+                        return Bad("tile padding", i);
+                    }
+                }
+            }
+        }
+        return atlas;
+    }
+    return Bad("atlas header");
 }
+
 Result<Tile> AtlasView::Find(uint64_t id) const {
-    for (unsigned i = 0; i < m_count; ++i) {
-        Tile t = At(i);
-        if (t.guid == id) {
-            return t;
+    uint32_t lo = 0;
+    uint32_t hi = m_count;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const uint64_t midGuid = GuidAt(mid);
+        if (midGuid == id) {
+            return At(mid);
+        }
+        if (midGuid < id) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
         }
     }
     return Missing();
 }
+
 Result<int64_t> Field::Integer() const {
     if (type != FieldType::Integer || value.Size() != 8) {
         return Bad("integer field");
@@ -456,13 +733,13 @@ Result<StringView> Field::Text() const {
     return StringView{reinterpret_cast<const char*>(value.Data()), value.Size()};
 }
 namespace {
-Field ReadField(const uint8_t* p) {
+Field ReadField(const uint8_t* p) noexcept {
     return {Le(p, 8), FieldType(p[8]), p[9] != 0, {p + 14, U32(p + 10)}};
 }
 } // namespace
 Result<PrefabView> PrefabView::Parse(Bytes bytes) {
     const auto* data = bytes.Data();
-    if (bytes.Size() < 20 || memcmp(data, "NPF1", 4)) {
+    if (!data || bytes.Size() < 20 || memcmp(data, "NPF1", 4)) {
         return Bad("prefab header");
     }
     PrefabView view;

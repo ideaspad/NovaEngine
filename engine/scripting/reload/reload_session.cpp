@@ -756,9 +756,16 @@ Result<uint32_t> ReloadSession::DispatchCallback(EventId event, int32_t argument
         ReloadDiagnostic invokeDiag{};
         auto invoked = program->program->Invoke(draft, subscription.method, argument, invokeDiag);
         if (!invoked) {
+            if (diagnostic != nullptr) {
+                const StringView detail = !invokeDiag.error.message.IsEmpty() ? invokeDiag.error.message
+                                                                              : StringView("callback invocation failed");
+                SetDiagnostic(*diagnostic, invoked.Code(), ReloadPhase::Callback, detail, instance->program,
+                              invokeDiag.module, invokeDiag.fieldId, StringView(invokeDiag.file), invokeDiag.line);
+                return Result<uint32_t>::Failure(diagnostic->error);
+            }
             return Result<uint32_t>::Failure(
-                Fail(diagnostic, invoked.Code(), ReloadPhase::Callback, "callback invocation failed",
-                     instance->program, 0, invokeDiag.error.message));
+                Fail(nullptr, invoked.Code(), ReloadPhase::Callback, "callback invocation failed",
+                     instance->program, invokeDiag.fieldId, invokeDiag.error.message));
         }
         instance->state = std::move(draft);
         ++delivered;

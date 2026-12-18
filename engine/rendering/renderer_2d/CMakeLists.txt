@@ -5,8 +5,14 @@ add_library(nova_renderer_2d STATIC
     ${CMAKE_CURRENT_LIST_DIR}/canvas_composer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/batcher2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/batch_frames2d.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/debug_draw2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/material_slots2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/texture_view_cache2d.cpp
 )
+if(NOT NOVA_SHIPPING)
+    target_sources(nova_renderer_2d PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/debug_draw2d.cpp
+    )
+endif()
 target_include_directories(nova_renderer_2d PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(nova_renderer_2d PUBLIC
     nova_foundation
@@ -58,6 +64,8 @@ if(NOVA_BUILD_RENDERER_2D_TESTS)
     )
 
     if(EMSCRIPTEN)
+        # The combined G09 fixtures keep several complete draw lists on the stack.
+        target_link_options(nova_renderer_2d_tests PRIVATE -sSTACK_SIZE=131072)
         foreach(test_target nova_renderer_2d_tests nova_renderer_2d_purity_probe)
             target_link_options(${test_target} PRIVATE
                 -O2
@@ -70,7 +78,7 @@ if(NOVA_BUILD_RENDERER_2D_TESTS)
             )
             set_target_properties(${test_target} PROPERTIES SUFFIX ".js")
         endforeach()
-    else()
+    elseif(NOT MSVC)
         foreach(test_target nova_renderer_2d_tests nova_renderer_2d_purity_probe)
             target_link_options(${test_target} PRIVATE
                 -O2

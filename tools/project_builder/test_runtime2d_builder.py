@@ -26,6 +26,7 @@ from nova_builder.manifest import diff_builds, validate_manifest
 from nova_builder.pipeline import (
     PipelineError,
     _default_toolchain_env,
+    _frozen_locale_template_vars,
     _resolve_runtime2d_deps,
     _run_tool_argv,
     build_frozen_field_schema_template_vars,
@@ -175,13 +176,6 @@ def _make_runtime2d_project(root: Path, *, include_script: bool = True, include_
             "height": 384,
         },
         "requiredProjectFiles": req_files,
-        "requiredShaderVariants": ["sprite_default", "sdf_text_default"],
-        "shaderVariants": [
-            {"variantKey": "sprite_default", "backend": "Vulkan", "compiled": True, "binaryHash": "a" * 64, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Vulkan", "compiled": True, "binaryHash": "b" * 64, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "WebGL2", "compiled": True, "binaryHash": "c" * 64, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "WebGL2", "compiled": True, "binaryHash": "d" * 64, "tier": "bootstrap"},
-        ],
         "thirdPartyLicenses": [{"name": "nova_foundation", "license": "MIT (Godot Engine)"}],
         "fontLicenses": [{"name": "SystemCJK", "license": "OS-Provided"}],
     }
@@ -203,8 +197,40 @@ def _make_runtime2d_project(root: Path, *, include_script: bool = True, include_
 
 
 class Runtime2DBuilderTests(unittest.TestCase):
+    def test_compiled_web_rejects_incompatible_runtime_inputs_before_publish(self):
+        from nova_builder.prewarm_v2 import read_builtin_passes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "dist"
+            out.mkdir()
+            (out / "previous").write_bytes(b"keep")
+            before = _snapshot_tree(out)
+            row = read_builtin_passes()[0]
+            row["materialId"] = "project.tint"
+            row["vertex"] = ["tint.v", "shaders/tint.slang", "vertexMain"]
+            row["fragment"] = ["tint.f", "shaders/tint.slang", "fragmentMain"]
+            for i, (game_id, passes, code) in enumerate((
+                ("com.indie.starfield", [], "invalid_project_config"),
+                ("x" * 48, [], "invalid_project_config"),
+                ("x" * 47, [row], "shader_coverage"),
+            )):
+                with self.subTest(game_id=game_id):
+                    project = _make_runtime2d_project(
+                        root / str(i), overrides={"gameId": game_id, "shaderPasses": passes})
+                    (project / "shaders").mkdir(exist_ok=True)
+                    (project / "shaders/tint.slang").write_text("// input only", encoding="utf-8")
+                    with self.assertRaises(PipelineError) as error:
+                        run_export_pipeline(
+                            project_dir=project, target="web", profile="release-2d-web-source",
+                            web_script_profile="interpreter", runtime_mode="runtime-2d", compile_native=True,
+                            out_dir=out, templates_root=REPO_ROOT / "templates",
+                        )
+                    self.assertEqual(error.exception.code, code, str(error.exception))
+                    self.assertEqual(_snapshot_tree(out), before)
+
     def test_runtime2d_templates_zero_sample_refs_zero_anim_zero_stl_and_webgl2_recovery_hooks(self):
-        self.assertFalse((REPO_ROOT / "templates/windows").exists(), "templates/windows/ must not exist after ADR-0020")
+        self.assertFalse((REPO_ROOT / "templates/web/host_windows.cpp.tmpl").exists())
         tpl_files = [
             REPO_ROOT / "templates/web/template.json",
             REPO_ROOT / "templates/web/runtime2d_CMakeLists.txt.tmpl",
@@ -301,11 +327,14 @@ class Runtime2DBuilderTests(unittest.TestCase):
             self.assertEqual(manifest["capabilityTable"]["scriptProfile"], "source-hosted")
 
             for rel in (
-                "index.html", "nova_web_host.js", "headers.json", "starfieldindie.wasm",
+                "index.html", "nova_web_host.js", "headers.json",
+                "shaders/web/WebGL2/pso_prewarm.json", "shaders/web/WebGL2/builtin_runtime2d.nvsh",
+                "content/cooked/cooked_manifest.json",
                 "content/scripts/main.das", "content/ui/hud.rml", "content/ui/hud.rcss",
                 "content/locales/zh-Hans.csv", "content/locales/en-US.csv",
             ):
                 self.assertTrue((out_dir / rel).is_file(), f"Missing expected artifact: {rel}")
+            self.assertFalse((out_dir / "starfieldindie.wasm").exists(), "Template-only export must not emit fake stub .wasm")
 
             # The entire output must be independent of the sample and test trees.
             for fpath in out_dir.rglob("*"):
@@ -425,12 +454,12 @@ class Runtime2DBuilderTests(unittest.TestCase):
             (p_corrupt_cfg / "nova.project.json").write_text("{broken json", encoding="utf-8")
             cases.append(("corrupt_project_json", "web", "release-2d-web-source", "invalid_project_config", p_corrupt_cfg, "runtime-2d"))
 
-            cases.append(("retired_target_windows", "windows", "release-2d-web-source", "retired_target_adr0020", good_proj, "runtime-2d"))
+            cases.append(("windows_with_web_profile", "windows", "release-2d-web-source", "empty_target_profile_intersection", good_proj, "runtime-2d"))
             cases.append(("retired_target_minigame_wx", "minigame_wx", "release-2d-web-source", "retired_target_adr0020", good_proj, "runtime-2d"))
             cases.append(("retired_target_minigame_tt", "minigame_tt", "release-2d-web-source", "retired_target_adr0020", good_proj, "runtime-2d"))
             cases.append(("retired_target_ohos", "ohos", "release-2d-web-source", "retired_target_adr0020", good_proj, "runtime-2d"))
             cases.append(("retired_profile_minigame", "web", "release-2d-minigame-source", "retired_profile_adr0020", good_proj, "runtime-2d"))
-            cases.append(("unsupported_target_android", "android", "release-2d-web-static", "unsupported_runtime2d_target", good_proj, "runtime-2d"))
+            cases.append(("android_missing_backend", "android", "release-2d-web-static", "missing_backend", good_proj, "runtime-2d"))
             cases.append(("unsupported_target_headless", "headless", "headless", "unsupported_runtime2d_target", good_proj, "runtime-2d"))
 
             for name, target, prof, expected_code, proj_dir, rmode in cases:
@@ -454,6 +483,15 @@ class Runtime2DBuilderTests(unittest.TestCase):
                     # Previous published output directory MUST remain 100% intact!
                     self.assertEqual(_snapshot_tree(out_dir), baseline_tree, f"Case {name} corrupted previous out_dir")
 
+    def test_web_mixed_lto_keeps_virtual_interfaces_together(self):
+        # Emscripten 3.1.41 otherwise links a null CreatePipelineLayout slot.
+        cmake = (REPO_ROOT / "templates/web/runtime2d_CMakeLists.txt.tmpl").read_text(encoding="utf-8")
+        objects = set(re.search(r"set\(_nova_object_targets\s+([^)]+)\)", cmake).group(1).split())
+        bitcode = set(re.search(r"set\(_nova_lto_targets\s+([^)]+)\)", cmake).group(1).split())
+        self.assertTrue(objects.isdisjoint(bitcode))
+        self.assertTrue({"nova_rhi", "nova_rhi_webgl2", "nova_ui", "rmlui_core"} <= objects)
+        self.assertIn("-Wl,--fatal-warnings", cmake)
+
     def test_web_runtime2d_linker_map_rejects_retired_animation_sample_and_dev_libs(self):
         with tempfile.TemporaryDirectory() as tmp:
             m = Path(tmp) / "nova_web_runtime2d.map"
@@ -464,6 +502,13 @@ class Runtime2DBuilderTests(unittest.TestCase):
             ])
             m.write_text(clean_map, encoding="utf-8")
             audit_web_runtime2d_linker_map(m, is_release=True, enable_dascript=True)
+
+            # A merged LTO object does not establish which required module was linked.
+            for lib in clean_map.splitlines():
+                with self.subTest(missing=lib):
+                    m.write_text(clean_map.replace(lib, "lto.tmp"), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "missing required library"):
+                        audit_web_runtime2d_linker_map(m, is_release=True, enable_dascript=True)
 
             m.write_text(clean_map + "\nlibnova_animation.a\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "nova_animation"):
@@ -528,6 +573,181 @@ class Runtime2DBuilderTests(unittest.TestCase):
                     )
             self.assertEqual(ctx.exception.code, "invalid_runtime2d_assets")
 
+    def test_nano_locale_key_union_uses_cooked_digests_and_never_truncates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = {}
+
+            def add(name, text):
+                path = root / (name + ".csv")
+                data = text.encode("utf-8")
+                path.write_bytes(data)
+                assets[name] = {"path": path.name, "sha256": sha256_hex(data)}
+
+            self.assertEqual(_frozen_locale_template_vars(root, assets), {
+                "FROZEN_LOCALE_KEYS_INIT": "", "FROZEN_LOCALE_BUFFER_BYTES": "1",
+            })
+            add("localeZhHans", '\ufeff\nkey,text,args,note\r\nz,"a,\r\nb",,\r\n\u754c,x,,\r\n')
+            add("localeEnUs", "a,alpha\nz,zed\n")
+            add("localeZhHant", "key,text\nb,beta\n")
+            add("locale:fr", "ignored,texte\n")
+            table = _frozen_locale_template_vars(root, assets)
+            self.assertEqual(table["FROZEN_LOCALE_KEYS_INIT"], r'"\x61","\x62","\x7A","\xE7\x95\x8C",')
+            self.assertEqual(table["FROZEN_LOCALE_BUFFER_BYTES"], "30")
+            (root / "localeEnUs.csv").write_bytes(b"tampered,changed")
+            with self.assertRaises(PipelineError) as error:
+                _frozen_locale_template_vars(root, assets)
+            self.assertEqual(error.exception.code, "source_changed")
+            assets.clear()
+            full = "".join(f"key{i},word\n" for i in range(256))
+            add("localeZhHans", full)
+            self.assertEqual(_frozen_locale_template_vars(root, assets)["FROZEN_LOCALE_KEYS_INIT"].count('",'), 256)
+            add("localeEnUs", "key256,overflow\n")
+            with self.assertRaisesRegex(PipelineError, "256"):
+                _frozen_locale_template_vars(root, assets)
+
+    def test_project_atlas_bootstrap_refs_and_rejected_replacements(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("nova_builder.pipeline._probe_compiler_version", return_value="mocked"),
+              patch("nova_builder.pipeline._default_toolchain_env", return_value={})):
+            root = Path(tmp)
+            proj = _make_runtime2d_project(root / "atlas")
+            cfg_file = proj / "nova.project.json"
+            cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            atlas = "data/sprites.json"
+            png = "data/icon.png"
+            (proj / png).write_bytes(_pixel_png())
+            cfg["requiredProjectFiles"].extend([atlas, png])
+            for alias in ("data/icon#alt.png", "data/icon%20.png"):
+                (proj / alias).write_bytes(_pixel_png())
+                cfg["requiredProjectFiles"].append(alias)
+            for index in range(4):
+                for ext, text in (("rml", MINIMAL_RML), ("rcss", MINIMAL_RCSS)):
+                    rel = f"ui/panel{index}.{ext}"
+                    (proj / rel).write_text(text, encoding="utf-8", newline="\n")
+                    cfg["requiredProjectFiles"].append(rel)
+            texture = {"path": png, "width": 1, "height": 1, "textureAssetId": 42}
+            valid = {"schemaVersion": 1, "textures": [texture]}
+
+            def export(out, declaration, document, script="interpreter"):
+                cfg["runtime2d"]["atlasManifestJson"] = declaration
+                cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+                (proj / atlas).write_text(json.dumps(document), encoding="utf-8")
+                return run_export_pipeline(
+                    project_dir=proj, target="web", out_dir=out, templates_root=REPO_ROOT / "templates",
+                    profile="release-2d-web-source" if script == "interpreter" else "release-2d-web-static",
+                    web_script_profile=script,
+                )
+
+            for script in ("interpreter", "nano-aot"):
+                out = root / script
+                self.assertTrue(export(out, atlas, valid, script)["ok"])
+                boot = json.loads((out / "content/bootstrap.pak").read_bytes())
+                self.assertEqual(boot["runtime2d"]["atlasManifestJson"], atlas)
+                manifest = json.loads((out / "build-manifest.json").read_bytes())
+                entries = {entry["path"]: entry for entry in manifest["artifacts"]}
+                for kind, rel in (("json", atlas), ("png", png), ("json", "data/stages.json")):
+                    record = boot["deliveryAssets"][kind + ":" + rel]
+                    self.assertEqual(record["path"], "content/" + rel)
+                    self.assertEqual(record["sha256"], sha256_hex((proj / rel).read_bytes()))
+                    self.assertEqual(entries[record["path"]]["sha256"], record["sha256"])
+                    self.assertEqual(entries[record["path"]]["bundleId"], "bootstrap")
+                self._verify_project_asset_readers(out)
+
+            out = root / "interpreter"
+            previous = (out / "build-manifest.json").read_bytes()
+            for field, doc in (
+                (None, valid), ("data/undeclared.json", valid), (png, valid),
+                (atlas, {**valid, "schemaVersion": True}),
+                (atlas, {**valid, "extra": float("nan")}),
+                (atlas, {**valid, "extra": float("inf")}),
+                (atlas, {**valid, "textures": [{**texture, "path": "data/icon#alt.png"}]}),
+                (atlas, {**valid, "textures": [{**texture, "path": "data/icon%20.png"}]}),
+                (atlas, {**valid, "textures": []}),
+                (atlas, {**valid, "textures": [texture, texture]}),
+                (atlas, {**valid, "textures": [{**texture, "path": "../icon.png"}]}),
+                (atlas, {**valid, "textures": [{**texture, "width": 2}]}),
+                (atlas, {**valid, "textures": [{**texture, "premultiplied": 1}]}),
+                (atlas, {**valid, "textures": [{**texture, "textureAssetId": 1 << 53}]}),
+            ):
+                with self.subTest(field=field, document=doc):
+                    with self.assertRaises(PipelineError) as exc:
+                        export(out, field, doc)
+                    self.assertEqual(exc.exception.code, "invalid_runtime2d_assets")
+                    self.assertEqual((out / "build-manifest.json").read_bytes(), previous)
+
+            for extra, body in (
+                ("ui/bad.RCSS", b"body{}"),
+                ("ui/not#literal.rcss", b"body{}"),
+                ("ui/bad.rcss", b"body{}\x00"),
+                ("ui/too_big.rcss", b" " * (16 * 1024 * 1024) + b"body{}"),
+            ):
+                with self.subTest(extra=extra):
+                    (proj / extra).write_bytes(body)
+                    cfg["requiredProjectFiles"].append(extra)
+                    with self.assertRaises(PipelineError) as exc:
+                        export(out, atlas, valid)
+                    self.assertEqual(exc.exception.code, "invalid_runtime2d_assets")
+                    self.assertEqual((out / "build-manifest.json").read_bytes(), previous)
+                    cfg["requiredProjectFiles"].pop()
+
+    def _verify_project_asset_readers(self, out: Path) -> None:
+        # Exercise the production readers without adding a test API to the shipped host.
+        script = r"""
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const base = require("node:url").pathToFileURL(process.cwd() + "/");
+const source = fs.readFileSync("nova_web_host.js", "utf8");
+const readers = new Function("fetch", source + "\nreturn {readProjectUiFiles, readProjectAtlas, checkedBytes};")(
+  async url => new Response(fs.readFileSync(url))
+);
+const boot = JSON.parse(fs.readFileSync("content/bootstrap.pak"));
+const manifest = JSON.parse(fs.readFileSync("build-manifest.json"));
+const ui = (m = manifest, b = boot) => readers.readProjectUiFiles(base, m, b);
+const atlas = (m = manifest, b = boot) => readers.readProjectAtlas(base, m, b);
+(async () => {
+  const files = await ui();
+  assert.equal(files.length, 8);
+  for (const file of files) assert.equal(file.source, fs.readFileSync("content/" + file.path, "utf8"));
+  const [texture] = await atlas();
+  assert.equal(texture.id, 42);
+  assert.equal(texture.entry.path, "content/data/icon.png");
+  await readers.checkedBytes(base, texture.entry);
+  assert.deepEqual(await ui(manifest, {}), []);
+  assert.deepEqual(await atlas(manifest, {}), []);
+  for (const path of ["../bad.rml", "ui/%2e%2e/bad.rml", "ui/a.rml?b.rml", "/bad.rml", "ui/a.rcss"]) {
+    const deliveryAssets = {["rml:" + path]: {path: "content/" + path}};
+    await assert.rejects(ui(manifest, {deliveryAssets}), {reason: "invalid_ui_path"});
+  }
+  for (const path of ["../bad.json", "data/./a.json", "data/%23.json", "data/a#b.json"]) {
+    await assert.rejects(atlas(manifest, {runtime2d: {atlasManifestJson: path}}),
+                         {reason: "invalid_project_asset_path"});
+  }
+  for (const [read, key, reason] of [
+    [ui, "rml:ui/panel0.rml", "asset_manifest_mismatch"],
+    [atlas, "json:data/sprites.json", "project_asset_mismatch"],
+    [atlas, "png:data/icon.png", "project_asset_mismatch"],
+  ]) {
+    const spec = boot.deliveryAssets[key];
+    const missing = manifest.artifacts.filter(a => a.path !== spec.path);
+    await assert.rejects(read({artifacts: missing}), {reason: "invalid_artifact_record"});
+    const drift = {...spec, sha256: "a".repeat(64)};
+    const changed = {...boot, deliveryAssets: {...boot.deliveryAssets, [key]: drift}};
+    await assert.rejects(read(manifest, changed), {reason});
+    const bad = {artifacts: [...missing, {...drift, bundleId: "bootstrap"}]};
+    if (key.startsWith("png:")) {
+      const [asset] = await read(bad, changed);
+      await assert.rejects(readers.checkedBytes(base, asset.entry), {reason: "hash_mismatch"});
+    } else {
+      await assert.rejects(read(bad, changed), {reason: "hash_mismatch"});
+    }
+  }
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-e", script], cwd=out, capture_output=True,
+                                text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_web_script_profile_validation_manifest_budget_and_zero_sample_refs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -586,7 +806,10 @@ class Runtime2DBuilderTests(unittest.TestCase):
             ):
                 self.assertIn(key_name, manifest)
                 self.assertEqual(manifest[key_name], wb[key_name])
-                self.assertGreater(wb[key_name], 0)
+                if key_name in ("wasmRawBytes", "wasmBrotliBytes"):
+                    self.assertEqual(wb[key_name], 0)
+                else:
+                    self.assertGreater(wb[key_name], 0)
             self.assertEqual(
                 wb["firstLoadTotalBrotliBytes"],
                 wb["wasmBrotliBytes"] + wb["jsGlueBrotliBytes"] + wb["assetsBrotliBytes"],
@@ -622,8 +845,8 @@ class Runtime2DBuilderTests(unittest.TestCase):
             # 2. Parameter validation rejects unsupported combinations & preserves previous output intact.
             baseline_tree = _snapshot_tree(out_a)
             invalid_combos = [
-                ("windows", "runtime-2d", "nano-aot", "retired_target_adr0020"),
-                ("android", "runtime-2d", "nano-aot", "unsupported_runtime2d_target"),
+                ("windows", "runtime-2d", "nano-aot", "unsupported_web_script_profile"),
+                ("android", "runtime-2d", "nano-aot", "unsupported_web_script_profile"),
                 ("android", None, "nano-aot", "unsupported_web_script_profile"),
                 ("web", "static", "nano-aot", "retired_runtime_mode"),
                 ("web", "full-2d", "nano-aot", "retired_runtime_mode"),
@@ -635,7 +858,9 @@ class Runtime2DBuilderTests(unittest.TestCase):
                         run_export_pipeline(
                             project_dir=proj,
                             target=target,
-                            profile="release-2d-web-static",
+                            profile={"android": "release-2d-mobile", "windows": "release-2d-windows-static"}.get(
+                                target, "release-2d-web-static"),
+                            backend="GLES3" if target == "android" else None,
                             out_dir=out_a,
                             templates_root=REPO_ROOT / "templates",
                             runtime_mode=rmode,
@@ -660,6 +885,14 @@ class Runtime2DBuilderTests(unittest.TestCase):
                 m, is_release=True, enable_dascript=False, web_script_profile="nano-aot"
             )
             self.assertEqual(audit["compilerFrontendSymbolTotalHits"], 0)
+
+            for lib in clean_map.splitlines():
+                with self.subTest(missing=lib):
+                    m.write_text(clean_map.replace(lib, "lto.tmp"), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, "missing required library"):
+                        audit_web_runtime2d_linker_map(
+                            m, is_release=True, enable_dascript=False, web_script_profile="nano-aot"
+                        )
 
             for sym in FORBIDDEN_NANO_AOT_COMPILER_SYMBOLS:
                 with self.subTest(forbidden_symbol=sym):
@@ -692,7 +925,7 @@ class Runtime2DBuilderTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             baseline_tree = _snapshot_tree(out_dir)
 
-            bad_proj = _make_runtime2d_project(root / "bad_aot_proj")
+            bad_proj = _make_runtime2d_project(root / "bad_aot_proj", overrides={"gameId": "bad_aot_proj"})
             (bad_proj / "scripts/rules.das").write_text(
                 "options gen2\nrequire nova_runtime2d\n[export]\ndef on_step(var ctx: Runtime2DStepCtx) { BROKEN SYNTAX @@@ }\n",
                 encoding="utf-8",
@@ -1019,7 +1252,10 @@ class Runtime2DBuilderTests(unittest.TestCase):
         self.assertIn('release-2d-web-source', cmake_txt)
         self.assertIn('NOVA_DIAG_PROFILE_MODE "DEVELOPMENT"', cmake_txt)
         self.assertNotIn("_nova_r2d_click_button", cmake_txt)
-        for exp in ("_nova_r2d_feed_pointer_cancel", "_nova_r2d_set_suspend_reason", "_nova_r2d_update_surface"):
+        for exp in (
+            "_nova_r2d_feed_pointer_cancel", "_nova_r2d_set_suspend_reason", "_nova_r2d_update_surface",
+            "_nova_r2d_register_project_png", "_nova_r2d_submit_level_read",
+        ):
             self.assertIn(exp, cmake_txt)
 
         # 2. Nano AOT static host C20-01 transaction guards
@@ -1243,6 +1479,12 @@ assert.ok(Buffer.byteLength(red.summary, 'utf8') <= 511);
     def test_gpu_backpressure_keeps_raf_running_and_coalesces_events(self):
         self._run_runtime_host_case("backpressure")
 
+    def test_boot_failure_rollback_and_retired_level_ticket(self):
+        self._run_runtime_host_case("rollback")
+
+    def test_dpr_only_change_without_resize_event(self):
+        self._run_runtime_host_case("dpr")
+
     def _run_runtime_host_case(self, case):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1358,7 +1600,7 @@ function makeFakeHostEnv() {
   const canvas = Object.assign(makeEventTarget(), {
     width: 640,
     height: 384,
-    getContext() { return null; },
+    getContext() { assert.equal(this, canvas); return null; },
     getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 384 }; },
   });
   const statusEl = { dataset: {}, textContent: '' };
@@ -1409,7 +1651,7 @@ function makeFakeHostEnv() {
     indexedDBImpl: null,
   });
   const ctrl = new AbortController();
-  const bootRes = await host.startRuntime2D({
+  const options = {
     base: 'https://example.invalid/app/',
     manifest,
     bundle,
@@ -1426,7 +1668,151 @@ function makeFakeHostEnv() {
     activeSessionRegistry: reg,
     crashStore,
     fetchImpl,
-  });
+  };
+  if (process.argv[2] === 'rollback') {
+    const bytes = Buffer.from('asset');
+    const entry = { path: 'content/stage.json', sizeBytes: bytes.length,
+      sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex') };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(bytes);
+    for (const scenario of ['ui_oom', 'sprite', 'vfx', 'digest_abort', 'render']) {
+      const { mod } = makeFakeHostEnv();
+      const canvas = document.getElementById('nova-canvas');
+      const getContext = canvas.getContext;
+      const pending = new Set();
+      let releases = 0, shutdowns = 0, registrations = 0, listenerSignal;
+      const ctrl = new AbortController();
+      const args = { ...options, signal: ctrl.signal,
+        projectUiFiles: [{path: 'ui/test.rml', source: '<rml/>'}],
+        crashStore: { ...crashStore, async recordConfirmedError() { ++releases; } } };
+      const originalMalloc = mod._malloc;
+      mod._malloc = n => {
+        if (scenario === 'ui_oom' && n === Buffer.byteLength('ui/test.rml') + 1) return 0;
+        const ptr = originalMalloc(n); pending.add(ptr); return ptr;
+      };
+      mod._free = ptr => { assert.ok(pending.delete(ptr)); };
+      mod._nova_r2d_shutdown = () => { ++shutdowns; return 0; };
+      mod._nova_r2d_register_project_png = () => { ++registrations; return 1; };
+      canvas.addEventListener = (name, cb, opts) => { listenerSignal = opts.signal; };
+      if (scenario === 'sprite') {
+        args.spritePngBytes = bytes;
+        mod._nova_r2d_load_sprite_png = () => 0;
+      } else if (scenario === 'vfx') {
+        args.vfxJsonUtf8 = '{}';
+        mod._nova_r2d_load_vfx_json = () => 0;
+      } else if (scenario === 'render') {
+        mod._nova_r2d_render = () => 0;
+      } else if (scenario === 'digest_abort') {
+        args.projectAtlas = [{ id: 1, width: 1, height: 1, entry }];
+        const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+        crypto.subtle.digest = async (...a) => { ctrl.abort(); return realDigest(...a); };
+      }
+      const result = await host.startRuntime2D(args).catch(err => ({reason: err.message}));
+      if (scenario === 'digest_abort') delete crypto.subtle.digest;
+      assert.match(result.reason, new RegExp(({ ui_oom: 'wasm_oom', sprite: 'sprite_png_load_failed',
+        vfx: 'vfx_json_load_failed', digest_abort: 'load_timeout', render: 'render_failed' })[scenario]));
+      assert.equal(releases, 1);
+      assert.equal(pending.size, 0);
+      assert.equal(sharedLeases.size, 0);
+      assert.equal(canvas.getContext, getContext);
+      assert.equal(shutdowns, scenario === 'ui_oom' ? 0 : 1);
+      assert.equal(registrations, 0);
+      assert.equal(pendingFrames.size, 0);
+      assert.equal(globalThis.__novaRuntime2D, undefined);
+      if (scenario === 'render') assert.equal(listenerSignal.aborted, true);
+    }
+    const { mod } = makeFakeHostEnv();
+    mod._nova_r2d_submit_level_read = (ptr, n) =>
+      mod.novaOnAsyncReadSubmit(0, 1, 0, 2, 0, 3, 0, 4, mod.UTF8ToString(ptr), 0, n);
+    let retired = 0;
+    mod._nova_r2d_async_vfs_begin_write = () => 0;
+    mod._nova_r2d_async_vfs_fail = () => { ++retired; return 0; };
+    const retry = await host.startRuntime2D({ ...options, manifest: { artifacts: [entry] },
+      fetchImpl: globalThis.fetch });
+    assert.equal(retry.ok, true);
+    const api = globalThis.__novaRuntime2D;
+    assert.equal(api.contextRecoveryState().hasLoseContextExtension, false);
+    const result = await Promise.race([
+      api.loadLevelAsync({path: 'res://' + entry.path}),
+      new Promise((_, reject) => setTimeout(() => reject(Error('retired ticket hung')), 1500).unref()),
+    ]);
+    assert.equal(result.staleDropped, true);
+    assert.equal(retired, 1);
+    mod._malloc = () => 0;
+    assert.equal((await api.loadLevelAsync({path: 'res://' + entry.path})).reason, 'wasm_oom');
+    api.shutdown();
+    globalThis.fetch = originalFetch;
+    console.log('NODE_HOST_ROLLBACK_OK');
+    return;
+  }
+  if (process.argv[2] === 'dpr') {
+    const canvas = document.getElementById('nova-canvas');
+    let reads = 0, advances = 0, renders = 0, observer, cssWidth = 640;
+    Object.defineProperties(canvas, {
+      clientWidth: { get() { ++reads; return cssWidth; } },
+      clientHeight: { get() { ++reads; return 384; } },
+    });
+    globalThis.getComputedStyle = () => { ++reads; return { getPropertyValue() { return '0px'; } }; };
+    globalThis.ResizeObserver = class {
+      constructor(cb) { observer = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    globalThis.devicePixelRatio = 2;
+    const surfaces = [];
+    let failOnce = false;
+    env.mod._nova_r2d_update_surface = (w, h, scale) => {
+      surfaces.push([w, h, scale]);
+      if (failOnce) { failOnce = false; return 0; }
+      return 1;
+    };
+    env.mod._nova_r2d_advance_frame = () => { ++advances; return 1; };
+    env.mod._nova_r2d_render = () => { ++renders; return 1; };
+    const boot = await host.startRuntime2D(options);
+    assert.equal(boot.ok, true);
+    const api = globalThis.__novaRuntime2D;
+    function tick() {
+      assert.equal(pendingFrames.size, 1);
+      const [id, cb] = pendingFrames.entries().next().value;
+      pendingFrames.delete(id);
+      cb(id * 16);
+    }
+    assert.deepEqual([canvas.width, canvas.height], [1280, 768]);
+    const initialReads = reads;
+    tick(); tick();
+    assert.equal(reads, initialReads);
+    globalThis.devicePixelRatio = 1;
+    tick();
+    assert.deepEqual(surfaces, [[640, 384, 1]]);
+    assert.equal(renders, 2);
+    assert.equal(advances, 2);
+    // An explicit render scale must survive both steady polling and a delayed observer.
+    api.updateSurface(960, 576, 1.5);
+    observer([{ contentRect: { width: cssWidth, height: 384 } }]);
+    const explicitReads = reads;
+    tick(); tick();
+    assert.equal(reads, explicitReads);
+    assert.deepEqual([canvas.width, canvas.height], [960, 576]);
+    assert.equal(surfaces.length, 2);
+    // A failed automatic resize preserves the old drawing buffer and retries before simulation.
+    failOnce = true;
+    globalThis.devicePixelRatio = 2;
+    tick();
+    assert.deepEqual([canvas.width, canvas.height], [960, 576]);
+    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    tick();
+    assert.deepEqual(surfaces.slice(-2), [[1280, 768, 2], [1280, 768, 2]]);
+    assert.equal(advances, 3);
+    assert.equal(api.snapshot().awaitingFirstFrame, false);
+    cssWidth = 768;
+    observer([{ contentRect: { width: cssWidth, height: 384 } }]);
+    tick();
+    assert.deepEqual(surfaces.at(-1), [1536, 768, 2]);
+    api.shutdown();
+    console.log('NODE_HOST_DPR_OK');
+    return;
+  }
+  const bootRes = await host.startRuntime2D(options);
   assert.equal(bootRes.ok, true);
   const api = globalThis.__novaRuntime2D;
 
@@ -1443,10 +1829,19 @@ function makeFakeHostEnv() {
       pendingFrames.delete(id);
       cb(now);
     }
+    // G15 requires a complete redraw of the committed frame after resize,
+    // before the next simulation advance. Resize still must not render inline.
+    api.resize(800, 480);
+    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    assert.equal(renders, 0);
+    tick(80);
+    assert.equal(renders, 1);
+    assert.deepEqual(deltas, []);
+    assert.equal(api.snapshot().awaitingFirstFrame, false);
+    renders = 0;
     api.setLocale('en-US');
     api.loadLevel(2);
     api.restart();
-    api.resize(800, 480);
     assert.equal(renders, 0);
     tick(100);
     tick(116);
@@ -1587,7 +1982,8 @@ function makeFakeHostEnv() {
                 capture_output=True, text=True, encoding="utf-8", check=False, timeout=30,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn("NODE_HOST_P1_01_OK" if case == "async" else "NODE_HOST_BACKPRESSURE_OK", proc.stdout)
+            self.assertIn({"async": "NODE_HOST_P1_01_OK", "rollback": "NODE_HOST_ROLLBACK_OK",
+                           "backpressure": "NODE_HOST_BACKPRESSURE_OK", "dpr": "NODE_HOST_DPR_OK"}[case], proc.stdout)
 
     def test_p1_05_concurrent_tabs_and_memory_fallback_crash_attribution(self):
         """P1-05: Concurrent live tabs produce 0 false crash attributions; dead/expired sessions attribute once."""
@@ -2057,6 +2453,7 @@ function makeMockIdb() {
                         "API_SCHEMA_SHA256": res["apiSchemaSha256"],
                         "AOT_PROGRAM_ID": "com.indie.starfield:scripts/rules.das",
                         "AOT_PROGRAM_HASH": "a" * 64,
+                        **_frozen_locale_template_vars(out_dir, boot["deliveryAssets"]),
                         **build_frozen_field_schema_template_vars(sfs),
                     }
                     src_dir = root / f"cpp_{wsp}"
@@ -2139,11 +2536,15 @@ def on_step(var ctx: Runtime2DStepCtx) {
     }
     let cur = get_field(ctx, 1l, 0l)
     let ro = get_field(ctx, 2l, 0l)
+    if ("score {int(cur)}" == "score -1") {
+        return
+    }
     set_field(ctx, 1l, cur + 10l)
     add_score(ctx, int(ro))
 }
 """
         harness_cpp = r"""
+#include <malloc.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -2290,6 +2691,23 @@ int main() {
         if (host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsErr() ||
             count != 1u || !FindField(exported, count, 1ULL, val) || val != 25LL) {
             printf("FAIL recovery_val\n"); return 21;
+        }
+        // Interpolation writes to the vendor string allocator, outside HeapAllocator.
+        // Keep this host alive across enough steps to overflow its initial chunk.
+        const auto baseline = mallinfo().uordblks;
+        for (uint32_t tick = 6u; tick < 16390u; ++tick) {
+            in.simTick = tick;
+            if (host.Step(in, out).IsErr() || out.scoreDelta != 100) {
+                printf("FAIL temporary_step %u\n", tick); return 22;
+            }
+        }
+        const auto live = mallinfo().uordblks;
+        if (live > baseline + 4096) {
+            printf("FAIL temporary_heap %u -> %u\n", unsigned(baseline), unsigned(live)); return 23;
+        }
+        if (host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsErr() ||
+            count != 1u || !FindField(exported, count, 1ULL, val) || val != 25LL + 16384LL * 10LL) {
+            printf("FAIL temporary_state\n"); return 24;
         }
         host.Shutdown();
     }
@@ -2443,6 +2861,8 @@ int main() {
                     "API_SCHEMA_SHA256": api_sha,
                     "AOT_PROGRAM_ID": prog_id,
                     "AOT_PROGRAM_HASH": prog_hash,
+                    "FROZEN_LOCALE_KEYS_INIT": "",
+                    "FROZEN_LOCALE_BUFFER_BYTES": "1",
                     **build_frozen_field_schema_template_vars({"hasSchema": False}),
                 },
                 web_script_profile="nano-aot",

@@ -20,6 +20,73 @@ def junit():
 
 
 class CTestEvidenceTests(unittest.TestCase):
+    def test_target_matrix_rejects_ambiguous_and_foreign_backends(self):
+        profile = checker["target_profile"]
+        for target, backend, label, archive in (
+            ("web", "WebGL2", "wasm32-emscripten", "nova_rhi_webgl2"),
+            ("android", "GLES3", "android-arm64-v8a", "nova_rhi_gles3"),
+            ("android", "Vulkan", "android-arm64-v8a", "nova_rhi_vulkan"),
+            ("windows", "D3D12", "windows-x64-msvc", "nova_rhi_d3d12"),
+            ("ios", "Metal", "ios-arm64", "nova_rhi_metal"),
+        ):
+            with self.subTest(target=target, backend=backend):
+                self.assertEqual(profile(target, backend), (label, backend, archive))
+                if target != "android":
+                    self.assertEqual(profile(target), profile(target, backend))
+        for target, backend in (("android", None), ("android", "WebGL2"), ("web", "GLES3"),
+                                ("windows", "Vulkan"), ("windows", "d3d12"), ("ios", ""),
+                                ("Windows", "D3D12"), ("unknown", None)):
+            with self.subTest(target=target, backend=backend), self.assertRaises(ValueError):
+                profile(target, backend)
+        for label in ("android-arm64-v8a", "ios-arm64"):
+            with self.assertRaisesRegex(ValueError, "device runner"):
+                expected_tests(platform=label)
+
+    def test_windows_profile_rejects_mislabeled_or_foreign_binaries_and_incomplete_runs(self):
+        platform = "windows-x64-msvc"
+        names = expected_tests(platform=platform)
+        self.assertEqual(len(names), 16)
+        report = ET.Element("testsuite", tests="16")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            tests = []
+            header = bytearray(90)
+            header[:2], header[60] = b"MZ", 64
+            header[64:70] = b"PE\0\0\x64\x86"
+            header[86], header[88:90] = 2, b"\x0b\x02"
+            for name, group in names.items():
+                path = root / (name + ".exe")
+                path.write_bytes(header)
+                tests.append(dict(name=name, command=[str(path)],
+                                  properties=[dict(name="LABELS", value=[group, platform])]))
+                ET.SubElement(report, "testcase", name=name, status="run")
+
+            def verify():
+                check_discovery({"tests": tests}, build_dir=root, verify_artifacts=True, platform=platform)
+
+            verify()
+            check_results(report, platform=platform)
+            report[-1].set("status", "notrun")
+            with self.assertRaisesRegex(ValueError, "successful execution"):
+                check_results(report, platform=platform)
+            first = tests[0]
+            exe = Path(first["command"][0])
+            first["properties"][0]["value"][1] = "wasm32-emscripten"
+            with self.assertRaisesRegex(ValueError, "wrong labels"):
+                verify()
+            first["properties"][0]["value"][1] = platform
+            for command in (["node", str(exe)], [str(root.parent / exe.name)], [str(exe.with_suffix(".js"))]):
+                first["command"] = command
+                with self.subTest(command=command), self.assertRaises(ValueError):
+                    verify()
+            first["command"] = [str(exe)]
+            for pos, value in ((68, 0x4c), (87, 0x20), (89, 1)):
+                bad = header.copy()
+                bad[pos] = value
+                exe.write_bytes(bad)
+                with self.subTest(pos=pos), self.assertRaisesRegex(ValueError, "PE32"):
+                    verify()
+
     def test_execution_denominator_and_recovery(self):
         with self.assertRaisesRegex(ValueError, "missing="):
             check_results(ET.Element("testsuite", tests="0"))

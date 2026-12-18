@@ -4,7 +4,7 @@
 
 ## 25 个领域的消费者
 
-按 [ADR-0020](../adr/0020-core-scope.md) 保留领域 17 空位。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)），Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标。[核心任务](../../specs/009-industrial/work.md)可先核对模块交接和调用方边界。通用宿主合成输入只验证宿主行为，专项内适配器不替代正式消费者。有外部制品后，须按各自目标平台与制品摘要分别验证（其中 Web 以同一制品摘要分测桌面和移动浏览器）。
+按 [ADR-0020](../adr/0020-core-scope.md) 保留领域 17 空位。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）与 [ADR-0026](../adr/0026-native-graphics.md)，Windows（Direct3D 12）、Android（GLES3 / Vulkan 1.1 及以上）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标。[核心任务](../../specs/009-industrial/work.md)可先核对模块交接和调用方边界。通用宿主合成输入只验证宿主行为，专项内适配器不替代正式消费者。有外部制品后，须按各自目标平台与制品摘要分别验证（其中 Web 以同一制品摘要分测桌面和移动浏览器）。
 
 从 [构建选项](../../engine/runtime_2d/CMakeLists.txt)、[主循环](../../engine/runtime_2d/runtime_app.cpp)和[提交代码](../../engine/runtime_2d/renderer_2d.cpp)区分已有入口与待验行为。
 

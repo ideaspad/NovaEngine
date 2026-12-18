@@ -1,4 +1,5 @@
 #include "aot_bridge.hpp"
+#include "../../engine/modules/dascript/dascript_runtime_lease.hpp"
 
 #include "daScript/daScript.h"
 #include "nova_embedded_builtin_das.h"
@@ -12,7 +13,7 @@ namespace {
 
 using namespace nova::aot_test;
 
-bool g_modulesInit = false;
+nova::dascript::DasRuntimeLease g_runtimeLease;
 bool g_runtimeInit = false;
 das::ModuleGroup* g_moduleGroup = nullptr;
 das::ProgramPtr g_program = nullptr;
@@ -20,6 +21,23 @@ das::Context* g_context = nullptr;
 das::SimFunction* g_fnInit = nullptr;
 das::SimFunction* g_fnStep = nullptr;
 das::SimFunction* g_fnPanic = nullptr;
+
+void InitAotInterpCore() {
+    das::setDasRoot(".");
+    NEED_MODULE(Module_BuiltIn);
+    NEED_FUSION;
+}
+
+void FinalizeAotInterpInit() {
+    das::Module::Initialize();
+}
+
+void ShutdownAotInterpModules() {
+    try {
+        das::Module::Shutdown();
+    } catch (...) {
+    }
+}
 
 class SilentTextWriter final : public das::TextWriter {
 public:
@@ -145,13 +163,7 @@ int32_t InitializeScriptBridge(const char* scriptSource, uint32_t scriptLength) 
     }
     ShutdownScriptBridge();
     try {
-        if (!g_modulesInit) {
-            das::setDasRoot(".");
-            NEED_MODULE(Module_BuiltIn);
-            NEED_FUSION;
-            das::Module::Initialize();
-            g_modulesInit = true;
-        }
+        g_runtimeLease.Acquire(&InitAotInterpCore, nullptr, &FinalizeAotInterpInit, &ShutdownAotInterpModules);
         g_moduleGroup = new das::ModuleGroup();
         auto fAccess = MakeInMemoryFileAccess("gameplay.das", scriptSource, scriptLength);
         das::TextWriter errLog;
@@ -305,10 +317,7 @@ void ShutdownScriptBridge() noexcept {
         g_program = nullptr;
         delete g_moduleGroup;
         g_moduleGroup = nullptr;
-        if (g_modulesInit) {
-            das::Module::Shutdown();
-            g_modulesInit = false;
-        }
+        g_runtimeLease.Release();
     } catch (...) {
     }
     g_runtimeInit = false;

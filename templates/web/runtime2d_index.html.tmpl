@@ -2,17 +2,58 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>{{PROJECT_NAME}} ({{PROFILE}} · Runtime-2D)</title>
   <style>
-    body { margin:0; background:#091323; color:#e9f5fa; font:16px/1.5 "Microsoft YaHei",system-ui,sans-serif }
-    main { width:min(94vw,760px); margin:3vh auto }
-    h1 { font-size:clamp(22px,4vw,32px); margin:0 0 6px }
-    #nova-status { color:#8fe5de; font-variant-numeric:tabular-nums; margin:0 0 12px }
-    .stage { position:relative; width:640px; max-width:100%; aspect-ratio:640/384; }
-    #nova-canvas { display:block; width:100%; height:100%; border:1px solid #354961;
-      border-radius:10px; box-sizing:border-box; cursor:pointer; background:#101826; touch-action:none; }
-    .controls { margin-top:10px; color:#94a3b8; font-size:13px; }
+    :root {
+      --nova-safe-area-top: env(safe-area-inset-top, 0px);
+      --nova-safe-area-bottom: env(safe-area-inset-bottom, 0px);
+      --nova-safe-area-left: env(safe-area-inset-left, 0px);
+      --nova-safe-area-right: env(safe-area-inset-right, 0px);
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #091323;
+      color: #e9f5fa;
+      font: 14px/1.4 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    .nova-stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    #nova-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #101826;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      outline: none;
+    }
+    #nova-status {
+      position: fixed;
+      left: max(12px, var(--nova-safe-area-left));
+      top: max(12px, var(--nova-safe-area-top));
+      right: max(12px, var(--nova-safe-area-right));
+      margin: 0;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(9, 19, 35, 0.86);
+      color: #8fe5de;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #nova-status[hidden] {
+      display: none;
+    }
   </style>
   <!-- NOVA_OVERLAY_BEGIN:html_head -->
   <meta name="nova-build-id" content="{{BUILD_ID}}">
@@ -21,14 +62,10 @@
   <!-- NOVA_OVERLAY_END:html_head -->
 </head>
 <body>
-  <main>
-    <h1>{{PROJECT_NAME}}</h1>
-    <p role="status" id="nova-status">正在校验交付包与 WebGL2 运行时…</p>
-    <div class="stage">
-      <canvas id="nova-canvas" width="{{VIEWPORT_WIDTH}}" height="{{VIEWPORT_HEIGHT}}" aria-label="Nova2D WebGL2 Viewport"></canvas>
-    </div>
-    <p class="controls">WASD / 方向键移动 · Space 跳跃 · J 主动作 · P 暂停 · 点击画布按钮切换语言或重置</p>
-  </main>
+  <div class="nova-stage" id="nova-stage">
+    <canvas id="nova-canvas" width="{{VIEWPORT_WIDTH}}" height="{{VIEWPORT_HEIGHT}}" tabindex="0" aria-label="{{PROJECT_NAME}} WebGL2 Viewport"></canvas>
+  </div>
+  <p role="status" id="nova-status">Initializing WebGL2 runtime…</p>
   <script src="nova_web_host.js" data-nova-boot></script>
 </body>
 </html>

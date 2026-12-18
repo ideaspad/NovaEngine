@@ -25,12 +25,23 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/unit-harden-1")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_math"
+
+MATH_HEADERS = (
+    "math/vec2.hpp",
+    "math/rect2.hpp",
+    "math/transform2d.hpp",
+    "math/integer_math.hpp",
+    "math/pcg32.hpp",
+    "math/color.hpp",
+    "math/mat4.hpp",
+)
 
 OWN_HEADERS = ("test_harness.hpp",)
 OWN_SOURCES = (
@@ -112,31 +123,64 @@ def require(cond: bool, message: str) -> None:
 def build_env(out: Path) -> dict[str, str]:
     env = dict(os.environ)
     override = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    candidates: list[Path] = []
     if override:
         tc_root = Path(override)
-        candidates = [
+        candidates.extend([
             tc_root / "emsdk" / "install" / "emscripten",
             tc_root / "emsdk" / "install" / "bin",
             tc_root / "emsdk" / "upstream" / "emscripten",
             tc_root / "emsdk" / "upstream" / "bin",
+            tc_root / "tools" / "emscripten",
+            tc_root / "tools" / "bin",
             tc_root,
-        ]
+        ])
         em_cfg = tc_root / "emsdk" / ".emscripten"
-        if em_cfg.is_file():
+        if em_cfg.is_file() and not env.get("EM_CONFIG"):
             env["EM_CONFIG"] = str(em_cfg)
-        base_path = ";".join(p for p in env.get("PATH", "").split(";") if p and not p.upper().startswith("F:"))
-    else:
-        candidates = [Path(r"F:\emsdk\upstream\emscripten"), Path(r"F:\emsdk\upstream\bin"), Path(r"F:\ninja-win")]
-        base_path = env.get("PATH", "")
+    base_path = env.get("PATH", "")
     parts = [str(p) for p in candidates if p.is_dir()]
-    if os.name == "nt":
-        env["PATH"] = ";".join(parts + ([base_path] if base_path else []))
+    if parts:
+        env["PATH"] = os.pathsep.join(parts + ([base_path] if base_path else []))
     env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(out)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if not env.get("EM_CACHE"):
         em_cache = out / "em_cache"
         em_cache.mkdir(parents=True, exist_ok=True)
         env["EM_CACHE"] = str(em_cache)
+    return env
+
+
+def build_sanitizer_env(base_env: dict[str, str], out: Path) -> dict[str, str]:
+    env = dict(base_env)
+    em_cache_str = env.get("EM_CACHE", "")
+    if em_cache_str:
+        lib_dir = Path(em_cache_str) / "sysroot" / "lib" / "wasm32-emscripten"
+        if all((lib_dir / lib).is_file() for lib in ("libasan_rt.a", "libubsan_rt.a", "liblsan_common_rt.a", "libc-asan.a")):
+            return env
+    frozen = env.pop("EM_FROZEN_CACHE", None)
+    em_cfg_path = env.get("EM_CONFIG", "")
+    needs_writable = bool(frozen)
+    if em_cfg_path and Path(em_cfg_path).is_file():
+        cfg_text = Path(em_cfg_path).read_text(encoding="utf-8", errors="replace")
+        if "FROZEN_CACHE" in cfg_text:
+            needs_writable = True
+    if not needs_writable:
+        return env
+    san_cache = out / "em_cache_san"
+    san_cache.mkdir(parents=True, exist_ok=True)
+    env["EM_CACHE"] = str(san_cache)
+    if em_cfg_path and Path(em_cfg_path).is_file():
+        lines = []
+        for ln in Path(em_cfg_path).read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("FROZEN_CACHE") or stripped.startswith("CACHE"):
+                continue
+            lines.append(ln)
+        lines.append(f"CACHE = r'{san_cache}'")
+        san_cfg = out / "emconfig_san.py"
+        san_cfg.write_text("\n".join(lines) + "\n", encoding="ascii")
+        env["EM_CONFIG"] = str(san_cfg)
     return env
 
 
@@ -196,6 +240,34 @@ def verify_stl_and_selftest() -> None:
         scan_stl(text, rel)
         violations = list(check_docs.cpp_violations(rel, text))
         require(not violations, f"check_docs.cpp_violations reported: {violations}")
+    for hdr in MATH_HEADERS:
+        path = ROOT / "engine" / "foundation" / hdr
+        require(path.is_file(), f"missing math header {path}")
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        scan_stl(text, rel)
+        violations = list(check_docs.cpp_violations(rel, text))
+        require(not violations, f"check_docs.cpp_violations reported: {violations}")
+
+
+def verify_standalone_math_headers(out: Path, env: dict[str, str]) -> list[str]:
+    hdr_dir = out / "header_standalone"
+    hdr_dir.mkdir(parents=True, exist_ok=True)
+    foundation_inc = ROOT / "engine" / "foundation"
+    checked: list[str] = []
+    for rel in MATH_HEADERS:
+        stem = Path(rel).stem
+        tu = hdr_dir / f"standalone_{stem}.cpp"
+        tu.write_text(f'#include "{rel}"\nint nova_math_hdr_probe_{stem}() noexcept {{ return 0; }}\n', encoding="utf-8")
+        run_cmd(
+            out,
+            f"standalone_{stem}",
+            ["em++", *WASM_REL_FLAGS, f"-I{foundation_inc}", "-fsyntax-only", str(tu)],
+            env,
+        )
+        checked.append(rel)
+    print(f"HEADERS-CHECK PASS ({len(checked)} math headers standalone OK)", flush=True)
+    return checked
 
 
 def parse_output(text: str, label: str) -> tuple[list[str], dict[str, str]]:
@@ -231,21 +303,34 @@ def main() -> int:
 
     out = args.output.resolve()
     require(not out.is_relative_to(ROOT), f"output directory must be outside repository: {out}")
-    if out.exists():
-        shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
+    for sub in ("header_standalone", "wasm_release", "wasm_asan", "lsan_probe"):
+        sub_path = out / sub
+        if sub_path.exists():
+            shutil.rmtree(sub_path)
     env = build_env(out)
+    san_env = build_sanitizer_env(env, out)
+
+    require(
+        shutil.which("em++", path=env.get("PATH")) is not None,
+        "em++ not found on PATH (set PATH / NOVA_TOOLCHAIN_ROOT / EM_CONFIG to Emscripten toolchain)",
+    )
+    require(shutil.which("node", path=env.get("PATH")) is not None, "node not found on PATH")
 
     # 1. Zero-STL static audit + negative self-test
     verify_stl_and_selftest()
-    print(f"STL-CHECK PASS ({len(OWN_HEADERS) + len(OWN_SOURCES)} files clean, negative self-test verified)", flush=True)
+    print(
+        f"STL-CHECK PASS ({len(OWN_HEADERS) + len(OWN_SOURCES) + len(MATH_HEADERS)} files clean, negative self-test verified)",
+        flush=True,
+    )
 
-    # 2. Record tool versions
+    # 2. Record tool versions & verify standalone math headers
     _, emxx_ver = run_cmd(out, "emxx_version", ["em++", "--version"], env)
     _, node_ver = run_cmd(out, "node_version", ["node", "--version"], env)
     emxx_line = emxx_ver.splitlines()[0]
     node_line = node_ver.strip()
     print(f"TOOLS em++={emxx_line} | node={node_line}", flush=True)
+    checked_headers = verify_standalone_math_headers(out, env)
 
     includes = [f"-I{ROOT / d}" for d in INCLUDE_DIRS]
     sources = [str(ROOT / s) for s in ENGINE_SOURCES] + [str(HERE / s) for s in OWN_SOURCES]
@@ -310,9 +395,9 @@ def main() -> int:
             "-o",
             str(wasm_san_js),
         ],
-        env,
+        san_env,
     )
-    _, wasm_san_out = run_cmd(out, "wasm_asan_run", ["node", str(wasm_san_js)], env)
+    _, wasm_san_out = run_cmd(out, "wasm_asan_run", ["node", str(wasm_san_js)], san_env)
     require("ERROR:" not in wasm_san_out and "runtime error:" not in wasm_san_out, f"sanitizer error:\n{wasm_san_out}")
     wasm_san_cases, wasm_san_summary = parse_output(wasm_san_out, "wasm_asan")
     require(wasm_san_summary["ptr_bits"] == "32", f"wasm_asan expected 32-bit, got {wasm_san_summary['ptr_bits']}")
@@ -343,9 +428,9 @@ def main() -> int:
         out,
         "lsan_probe_build",
         ["em++", *WASM_SAN_FLAGS, str(probe_cpp), *WASM_SAN_LINK_FLAGS, "-o", str(probe_js)],
-        env,
+        san_env,
     )
-    rc, probe_out = run_cmd(out, "lsan_probe_run", ["node", str(probe_js)], env, check=False)
+    rc, probe_out = run_cmd(out, "lsan_probe_run", ["node", str(probe_js)], san_env, check=False)
     require(
         rc != 0 and "LeakSanitizer: detected memory leaks" in probe_out,
         f"LSan negative self-test failed (rc={rc}):\n{probe_out}",
@@ -369,6 +454,10 @@ def main() -> int:
     summary_payload = {
         "result": "PASS",
         "suite": "tests/harden_math",
+        "passed": int(wasm_rel_summary["cases"]),
+        "failed": 0,
+        "failures": 0,
+        "checked_headers": checked_headers,
         "tools": {"em++": emxx_line, "node": node_line},
         "wasm_release": wasm_rel_summary,
         "wasm_asan": wasm_san_summary,
@@ -378,9 +467,9 @@ def main() -> int:
         "cases_sha256": cases_sha,
         "cases": wasm_rel_cases,
     }
-    (out / "verification_summary.json").write_text(
-        json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
+    summary_text = json.dumps(summary_payload, indent=2) + "\n"
+    (out / "verification_summary.json").write_text(summary_text, encoding="utf-8", newline="\n")
+    (out / "summary.json").write_text(summary_text, encoding="utf-8", newline="\n")
     print(
         f"RESULT PASS WASM Release vs ASan/UBSan/LSan bitwise parity verified: cases={wasm_rel_summary['cases']} "
         f"checks={wasm_rel_summary['checks']} failures=0 leaks=0 "

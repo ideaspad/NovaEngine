@@ -617,6 +617,57 @@ void TestFlatHashMapRollbackAndAliasing(TestStats& ctx) {
     g_ledger.Absorb(moMapGate);
     g_ledger.Absorb(moKeyGate);
     g_ledger.Absorb(moValGate);
+
+    // 4D. Self-referencing rvalue TryInsert across rehash failure (OOM & k-th rollback) and success!
+    MoveOnlyResourcePayload::Reset();
+    AllocationGate rvMapGate;
+    AllocationGate rvValGate;
+    {
+        using RvalMap = FlatHashMap<uint64_t, MoveOnlyResourcePayload>;
+        RvalMap map(rvMapGate.Context());
+        SUST01_CHECK(ctx, map.Reserve(6) && map.Capacity() == 8);
+        uint64_t* origBufs[6] = {};
+        for (uint64_t i = 0; i < 6; ++i) {
+            MoveOnlyResourcePayload v(rvValGate.Context(), static_cast<int>((i + 1) * 100), 4);
+            origBufs[i] = v.buffer;
+            SUST01_CHECK(ctx, map.TryInsert(i + 1, std::move(v)) == RvalMap::MapStatus::Ok);
+        }
+        // OOM during rehash must leave the aliased slot 3 untouched!
+        rvMapGate.FailNext();
+        MoveOnlyResourcePayload* slot3 = map.Find(3);
+        SUST01_CHECK(ctx, slot3 != nullptr);
+        SUST01_CHECK(ctx, map.TryInsert(99, std::move(*slot3)) == RvalMap::MapStatus::OutOfMemory);
+        rvMapGate.AllowAll();
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.Find(99) == nullptr);
+        for (uint64_t i = 0; i < 6; ++i) {
+            const MoveOnlyResourcePayload* f = map.Find(i + 1);
+            SUST01_CHECK(ctx, f != nullptr && f->VerifyIntact(static_cast<int>((i + 1) * 100), 4) &&
+                                  f->buffer == origBufs[i]);
+        }
+        // k-th relocation failure during rehash must also leave the aliased slot 3 untouched!
+        MoveOnlyResourcePayload::relocateCalls = 0;
+        MoveOnlyResourcePayload::failAtCall = 3;
+        slot3 = map.Find(3);
+        SUST01_CHECK(ctx, map.TryInsert(99, std::move(*slot3)) == RvalMap::MapStatus::OutOfMemory);
+        MoveOnlyResourcePayload::failAtCall = -1;
+        SUST01_CHECK(ctx, map.Size() == 6 && map.Capacity() == 8 && map.Find(99) == nullptr);
+        for (uint64_t i = 0; i < 6; ++i) {
+            const MoveOnlyResourcePayload* f = map.Find(i + 1);
+            SUST01_CHECK(ctx, f != nullptr && f->VerifyIntact(static_cast<int>((i + 1) * 100), 4) &&
+                                  f->buffer == origBufs[i]);
+        }
+        // Retry with rehash succeeding: must move cleanly without UAF under ASan!
+        slot3 = map.Find(3);
+        SUST01_CHECK(ctx, map.TryInsert(99, std::move(*slot3)) == RvalMap::MapStatus::Ok);
+        SUST01_CHECK(ctx, map.Size() == 7 && map.Capacity() == 16);
+        const MoveOnlyResourcePayload* moved99 = map.Find(99);
+        SUST01_CHECK(ctx, moved99 != nullptr && moved99->VerifyIntact(300, 4) && moved99->buffer == origBufs[2]);
+        ctx.MixU64(map.Size());
+    }
+    SUST01_CHECK(ctx, MoveOnlyResourcePayload::live == 0 && MoveOnlyResourcePayload::corruptions == 0 &&
+                          rvMapGate.IsClean() && rvValGate.IsClean());
+    g_ledger.Absorb(rvMapGate);
+    g_ledger.Absorb(rvValGate);
 }
 
 // ============================================================================
@@ -690,6 +741,40 @@ void TestQueueAndSnapshotKthRollback(TestStats& ctx) {
         SUST01_CHECK(ctx, readerV2.Size() == 4 && readerV2.View()[3].VerifyIntact(400, 3));
         SUST01_CHECK(ctx, readerV1.Size() == 3 && readerV1.View()[0].VerifyIntact(100, 3));
         ctx.MixU64(pub.PublishedGeneration());
+
+        // 5C. Self-nested Optional<T>, Result<T>, and Choice<...> assignment under ASan/UBSan (no UAF!).
+        struct NestedOpt {
+            int id = 0;
+            Unique<Optional<NestedOpt>> child;
+        };
+        struct NestedRes {
+            int id = 0;
+            Unique<Result<NestedRes>> child;
+        };
+        {
+            Optional<NestedOpt> root;
+            auto leaf = MakeUnique<Optional<NestedOpt>>(pubGate.Context());
+            leaf->Emplace(NestedOpt{33, {}});
+            auto mid = MakeUnique<Optional<NestedOpt>>(pubGate.Context());
+            mid->Emplace(NestedOpt{22, std::move(leaf)});
+            root.Emplace(NestedOpt{11, std::move(mid)});
+            root = std::move(*root.Value().child);
+            SUST01_CHECK(ctx, root.HasValue() && root.Value().id == 22 && root.Value().child &&
+                                  root.Value().child->Value().id == 33);
+            root.Emplace(std::move(root.Value().child->Value()));
+            SUST01_CHECK(ctx, root.HasValue() && root.Value().id == 33 && !root.Value().child);
+
+            auto errLeaf = MakeUnique<Result<NestedRes>>(
+                pubGate.Context(), Error{ErrorCode::NotFound, "SUST01", "nested_err", 9});
+            auto midRes = MakeUnique<Result<NestedRes>>(pubGate.Context(), NestedRes{200, std::move(errLeaf)});
+            Result<NestedRes> resRoot = Result<NestedRes>::Success(NestedRes{100, std::move(midRes)});
+            resRoot = std::move(*resRoot.Value().child);
+            SUST01_CHECK(ctx, resRoot.IsOk() && resRoot.Value().id == 200);
+            resRoot = std::move(*resRoot.Value().child);
+            SUST01_CHECK(ctx, resRoot.IsErr() && resRoot.Code() == ErrorCode::NotFound &&
+                                  resRoot.GetError().position == 9);
+            ctx.MixU64(static_cast<uint64_t>(resRoot.GetError().position));
+        }
     }
     SUST01_CHECK(ctx, CopyPreferredResourcePayload::live == 0 && CopyPreferredResourcePayload::corruptions == 0);
     SUST01_CHECK(ctx, payloadGate.IsClean() && pubGate.IsClean());

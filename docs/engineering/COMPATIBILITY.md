@@ -11,7 +11,7 @@
 | 边界 | 同版组合 | 不兼容处理 |
 |---|---|---|
 | 预热清单 | [工程声明及生成规则](../architecture/SHADER_PACKAGE.md)统一 `shaderPasses` 输入与预热清单 v2。内置入口、生成器和宿主均按同一规则处理 | 正式入口拒绝 v1 和未知版，旧工程将非空 `shaderVariants` 和 `requiredShaderVariants` 迁移成显式配对的源声明后重新导出。保留旧版工具与对应包用于回归 |
-| Shader 载荷 | Web、Android、Windows 的 SPIR-V 或 ESSL 使用 NVSH v1。iOS Metal 目标库使用 NVSH v2 | 版本正确仍须匹配语言、目标、方向、入口与摘要。错配拒载，禁止套用另一端载荷 |
+| Shader 载荷 | Web（ESSL）、Android（GLES3 ESSL / Vulkan SPIR-V）、Windows（D3D12 DXIL）使用 NVSH v1。iOS Metal 目标库使用 NVSH v2 | 版本正确仍须匹配语言、目标、方向、入口与摘要。错配拒载，禁止套用另一端载荷 |
 | 内部 C++ | 管线描述尾部增加版本化可选引用，设备虚表及外部 C ABI 保持不变 | 引擎、后端、运行壳、工具、直接与间接调用者和测试代理同版重编。禁止跨二进制边界按旧尺寸读取 |
 | 设备命令和缓存 | 流、屏障表、上传区间及完成令牌限同构建、同设备代次 | 排空或走丢失流程，销毁旧派生缓存。只凭 CPU 侧资产与包描述重建，不能回放失效流 |
 

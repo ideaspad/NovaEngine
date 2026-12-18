@@ -60,7 +60,7 @@ Result<void> DeviceReleaseOwner::Track(ResourceKind kind, u64 handleRaw) noexcep
         return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.ReleaseOwner"),
                                            StringView("resource is already tracked by this release owner"), 2});
     }
-    if (!m_entries.Reserve(m_entries.Size() + 1)) {
+    if (m_entries.Size() == SIZE_MAX || !m_entries.Reserve(m_entries.Size() + 1)) {
         return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.ReleaseOwner"),
                                            StringView("track allocation failed"), 3});
     }
@@ -89,28 +89,28 @@ Result<void> DeviceReleaseOwner::Retain(ResourceKind kind, u64 handleRaw) noexce
 
 ReleaseDisposition DeviceReleaseOwner::Release(ResourceKind kind, u64 handleRaw, u64 currentThreadId) noexcept {
     Entry* entry = FindEntry(kind, handleRaw);
-    if (entry == nullptr || entry->released || entry->refCount == 0) {
+    if (entry == nullptr || entry->released || entry->refCount == 0 || m_device == nullptr) {
         return ReleaseDisposition::Invalid;
     }
-    --entry->refCount;
-    if (entry->refCount != 0) {
+    if (entry->refCount > 1) {
+        --entry->refCount;
         return ReleaseDisposition::Retained;
-    }
-    entry->released = true;
-    if (m_device == nullptr) {
-        return ReleaseDisposition::Invalid;
     }
     if (currentThreadId == m_ownerThreadId) {
         const Result<void> destroyed = m_device->DestroyResource(kind, handleRaw);
         if (destroyed.IsErr()) {
             return ReleaseDisposition::Invalid;
         }
+        entry->refCount = 0;
+        entry->released = true;
         ++m_returnedCount;
         return ReleaseDisposition::ReturnedToDevice;
     }
-    if (!m_ownerQueue.Reserve(m_ownerQueue.Size() + 1)) {
+    if (m_ownerQueue.Size() == SIZE_MAX || !m_ownerQueue.Reserve(m_ownerQueue.Size() + 1)) {
         return ReleaseDisposition::Invalid;
     }
+    entry->refCount = 0;
+    entry->released = true;
     OwnerRelease pending;
     pending.kind = kind;
     pending.handleRaw = handleRaw;

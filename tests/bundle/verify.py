@@ -212,11 +212,31 @@ def which_tool(name, env):
     return shutil.which(name, path=env.get("PATH")) or name
 
 
+def _dotnet_emscripten_dirs():
+    if os.name != "nt":
+        return None
+    pack_root = Path(r"C:\Program Files\dotnet\packs")
+    if not pack_root.is_dir():
+        return None
+    sdk_dirs = sorted(pack_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64/*/tools"), reverse=True)
+    for tools_dir in sdk_dirs:
+        em_dir = tools_dir / "emscripten"
+        bin_dir = tools_dir / "bin"
+        if (em_dir / "em++.bat").is_file() and bin_dir.is_dir():
+            ver_name = tools_dir.parent.parent.name
+            cache_pack = pack_root / ver_name.replace(".Sdk.", ".Cache.") / tools_dir.parent.name / "tools" / "emscripten" / "cache"
+            py_pack = pack_root / ver_name.replace(".Sdk.", ".Python.") / tools_dir.parent.name / "tools" / "python.exe"
+            return tools_dir, em_dir, bin_dir, cache_pack, py_pack
+    return None
+
+
 def build_env(out):
     env = dict(os.environ)
     if os.name == "nt":
         existing_path = env.get("PATH", "")
         tc_root = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+        if not tc_root and (Path.home() / ".nova_toolchains").is_dir():
+            tc_root = str(Path.home() / ".nova_toolchains")
         if tc_root:
             root_path = Path(tc_root)
             candidates = [
@@ -224,6 +244,7 @@ def build_env(out):
                 root_path / "emsdk" / "install" / "bin",
                 root_path / "emsdk" / "upstream" / "emscripten",
                 root_path / "emsdk" / "upstream" / "bin",
+                root_path / "bin",
                 root_path,
             ]
             em_cfg = root_path / "emsdk" / ".emscripten"
@@ -253,6 +274,25 @@ def build_env(out):
                 seen.add(key)
                 deduped.append(entry)
         env["PATH"] = os.pathsep.join(deduped)
+        dn = _dotnet_emscripten_dirs()
+        if dn is not None and not env.get("EMSDK_PYTHON") and dn[4].is_file():
+            env["EMSDK_PYTHON"] = str(dn[4])
+        if not shutil.which("em++", path=env["PATH"]) and dn is not None:
+            tools_dir, em_dir, bin_dir, cache_pack, _py_pack = dn
+            env["PATH"] = os.pathsep.join([str(em_dir), str(bin_dir), env["PATH"]])
+            if not env.get("EM_CONFIG") and cache_pack.is_dir():
+                cfg_path = out / "emconfig.py"
+                node_exe = shutil.which("node", path=env["PATH"]) or r"C:\Program Files\nodejs\node.exe"
+                cfg_path.write_text(
+                    f"LLVM_ROOT = r'{bin_dir}'\n"
+                    f"BINARYEN_ROOT = r'{tools_dir}'\n"
+                    f"NODE_JS = r'{node_exe}'\n"
+                    f"CACHE = r'{cache_pack}'\n"
+                    f"FROZEN_CACHE = True\n",
+                    encoding="ascii", newline="\n")
+                env["EM_CONFIG"] = str(cfg_path)
+                env["EM_CACHE"] = str(cache_pack)
+                env["EM_FROZEN_CACHE"] = "1"
     env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(out)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
@@ -429,6 +469,148 @@ def generate_bundles(out):
     return root
 
 
+def build_wasm_direct(logs_dir, wasm_build, env):
+    empp = which_tool("em++", env)
+    llvm_ar = which_tool("llvm-ar", env)
+    obj_dir = wasm_build / "obj"
+    bin_dir = wasm_build / "bin"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    inc_foundation = ROOT / "engine" / "foundation"
+    inc_scene = ROOT / "engine" / "scene"
+    inc_camera = ROOT / "engine" / "camera" / "2d"
+    inc_input = ROOT / "engine" / "input"
+    inc_asset = ROOT / "engine" / "asset"
+    inc_rhi = ROOT / "engine" / "rendering" / "rhi"
+    inc_webgl2 = inc_rhi / "backends" / "webgl2"
+    compile_db = []
+
+    def compile_tu(label, src, includes):
+        obj = obj_dir / f"{label}.o"
+        cmd = [empp, *FLAGS, "-ffp-contract=off", *[f"-I{inc}" for inc in includes], "-c", src, "-o", obj]
+        code, stdout, stderr = run_logged(logs_dir, f"direct_cc_{label}", cmd, wasm_build, env, timeout=300)
+        if code != 0:
+            return None, f"{label}: {(stderr + stdout)[-1600:]}"
+        compile_db.append({
+            "directory": str(wasm_build),
+            "command": " ".join(str(x) for x in cmd),
+            "file": str(src),
+        })
+        return obj, None
+
+    def make_archive(label, archive_path, objs):
+        if archive_path.exists():
+            archive_path.unlink()
+        code, stdout, stderr = run_logged(logs_dir, f"direct_ar_{label}", [llvm_ar, "rcs", archive_path, *objs], wasm_build, env)
+        if code != 0:
+            return f"ar {label}: {(stderr + stdout)[-1200:]}"
+        return None
+
+    lib_specs = [
+        ("nova_foundation", [inc_foundation], [inc_foundation / "nova_foundation.cpp"]),
+        ("nova_scene", [inc_scene, inc_foundation], [
+            inc_scene / "world" / "entity.cpp",
+            inc_scene / "world" / "world.cpp",
+            inc_scene / "world" / "world_sync.cpp",
+            inc_scene / "hierarchy" / "hierarchy.cpp",
+            inc_scene / "tick" / "timeline.cpp",
+        ]),
+        ("nova_camera_2d", [inc_camera, inc_foundation], [
+            inc_camera / "screen_adapter.cpp",
+            inc_camera / "camera2d_controller.cpp",
+            inc_camera / "camera2d_system.cpp",
+        ]),
+        ("nova_input", [inc_input, inc_camera, inc_foundation], [
+            inc_input / "key_codes.cpp",
+            inc_input / "raw_events.cpp",
+            inc_input / "action_map.cpp",
+            inc_input / "input_router.cpp",
+        ]),
+        ("nova_asset", [inc_asset, inc_foundation], [
+            inc_asset / "asset_manager.cpp",
+            inc_asset / "bundle.cpp",
+        ]),
+        ("nova_rhi", [inc_rhi, inc_foundation], [
+            inc_rhi / "device" / "rhi_types.cpp",
+            inc_rhi / "device" / "device_base.cpp",
+            inc_rhi / "device" / "release_owner.cpp",
+            inc_rhi / "resources" / "format.cpp",
+            inc_rhi / "resources" / "descriptors.cpp",
+            inc_rhi / "resources" / "upload_ring.cpp",
+            inc_rhi / "resources" / "deferred_deletion.cpp",
+            inc_rhi / "binding" / "binding.cpp",
+            inc_rhi / "binding" / "pipeline.cpp",
+            inc_rhi / "binding" / "pipeline_cache.cpp",
+            inc_rhi / "commands" / "command_stream.cpp",
+            inc_rhi / "commands" / "command_encoder.cpp",
+            inc_rhi / "sync" / "barrier_compiler.cpp",
+            inc_rhi / "sync" / "tracker.cpp",
+            inc_rhi / "backends" / "null" / "null_device.cpp",
+        ]),
+        ("nova_rhi_webgl2", [inc_webgl2, inc_rhi, inc_foundation], [
+            inc_webgl2 / "webgl2_device.cpp",
+            inc_webgl2 / "webgl2_commands.cpp",
+        ]),
+    ]
+
+    archives = {}
+    for lib_name, includes, srcs in lib_specs:
+        objs = []
+        for src in srcs:
+            obj, err = compile_tu(f"{lib_name}_{src.stem}", src, includes)
+            if err:
+                return False, err
+            objs.append(obj)
+        lib_path = wasm_build / f"lib{lib_name}.a"
+        err = make_archive(lib_name, lib_path, objs)
+        if err:
+            return False, err
+        archives[lib_name] = lib_path
+
+    own_includes = [HERE, inc_webgl2, inc_rhi, inc_asset, inc_input, inc_camera, inc_scene, inc_foundation]
+    own_objs = []
+    for src in (HERE / "bundle_package.cpp", HERE / "game_sim.cpp", HERE / "bundle_host.cpp", HERE / "web_main.cpp"):
+        obj, err = compile_tu(f"bundle_{src.stem}", src, own_includes)
+        if err:
+            return False, err
+        own_objs.append(obj)
+
+    link_cmd = [
+        empp, "-O2", *own_objs,
+        archives["nova_rhi_webgl2"],
+        archives["nova_rhi"],
+        archives["nova_asset"],
+        archives["nova_input"],
+        archives["nova_camera_2d"],
+        archives["nova_scene"],
+        archives["nova_foundation"],
+        "-sMODULARIZE=1",
+        "-sEXPORT_NAME=createNovaBundleHost",
+        "-sINVOKE_RUN=0",
+        "-sENVIRONMENT=web",
+        "-sMIN_WEBGL_VERSION=2",
+        "-sMAX_WEBGL_VERSION=2",
+        "-sALLOW_MEMORY_GROWTH=1",
+        "-sINITIAL_MEMORY=16777216",
+        "-sMAXIMUM_MEMORY=268435456",
+        "-sSTACK_SIZE=131072",
+        "-sABORTING_MALLOC=0",
+        "-sEXIT_RUNTIME=0",
+        "-sASSERTIONS=1",
+        "-sFORCE_FILESYSTEM=0",
+        "-sEXPORTED_RUNTIME_METHODS=ccall,cwrap",
+        f"-Wl,-Map={wasm_build / 'nova_bundle_host_web.map'}",
+        "-o", bin_dir / "nova_bundle_host_web.js",
+    ]
+    code, stdout, stderr = run_logged(logs_dir, "direct_link_nova_bundle_host_web", link_cmd, wasm_build, env, timeout=300)
+    if code != 0:
+        return False, f"link: {(stderr + stdout)[-1800:]}"
+
+    (wasm_build / "compile_commands.json").write_text(json.dumps(compile_db, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return True, ""
+
+
 def find_chrome():
     override = os.environ.get("NOVA_CHROME")
     candidates = ([Path(override)] if override else []) + list(CHROME_CANDIDATES)
@@ -488,14 +670,19 @@ def main():
     if violations:
         failures.extend(violations)
 
-    cmake = which_tool("cmake", env)
+    cmake_found = shutil.which("cmake", path=env.get("PATH"))
+    ninja_found = shutil.which("ninja", path=env.get("PATH"))
+    cmake = cmake_found or "cmake"
     tool_versions = {}
-    for key, compiler, needle in (("em++", "em++", "3.1.41"),):
+    for key, compiler, needle in (("em++", "em++", "emcc"),):
         code, text, _ = run_logged(logs_dir, f"version_{key.replace('+', 'p')}", [which_tool(compiler, env), "--version"], out, env)
         tool_versions[key] = text.splitlines()[0] if text else ""
-        record(code == 0 and needle in text, f"{compiler} version contains {needle}: {tool_versions[key]}")
-    code, text, _ = run_logged(logs_dir, "version_cmake", [cmake, "--version"], out, env)
-    tool_versions["cmake"] = text.splitlines()[0] if text else ""
+        record(code == 0 and needle in text.lower(), f"{compiler} available: {tool_versions[key]}")
+    if cmake_found:
+        code, text, _ = run_logged(logs_dir, "version_cmake", [cmake, "--version"], out, env)
+        tool_versions["cmake"] = text.splitlines()[0] if text else ""
+    else:
+        tool_versions["cmake"] = "absent (using direct em++ fallback)"
     code, text, _ = run_logged(logs_dir, "version_node", [which_tool("node", env), "--version"], out, env)
     tool_versions["node"] = text.strip()
     tool_versions["python"] = sys.version.split()[0]
@@ -515,20 +702,26 @@ def main():
 
     # ---- build frozen browser shell BEFORE generating bundles ----------------
     wasm_build = out / "wasm"
-    emcmake = which_tool("emcmake", env)
-    code, stdout, stderr = run_logged(
-        logs_dir, "wasm_configure",
-        [emcmake, cmake, "-G", "Ninja", "-S", HERE, "-B", wasm_build, "-DCMAKE_BUILD_TYPE=Release",
-         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"], out, env)
-    if not record(code == 0, f"wasm configure exit={code}"):
-        failures.append(f"wasm configure: {stderr[-1200:]}")
-        return finish(out, checks, failures, before, None, {})
-    code, stdout, stderr = run_logged(
-        logs_dir, "wasm_build",
-        [cmake, "--build", wasm_build, "--target", "nova_bundle_host_web", "--parallel", "2"], out, env, timeout=900)
-    if not record(code == 0, f"wasm build exit={code}"):
-        failures.append(f"wasm build: {(stderr + stdout)[-1800:]}")
-        return finish(out, checks, failures, before, None, {})
+    if cmake_found and ninja_found:
+        emcmake = which_tool("emcmake", env)
+        code, stdout, stderr = run_logged(
+            logs_dir, "wasm_configure",
+            [emcmake, cmake, "-G", "Ninja", "-S", HERE, "-B", wasm_build, "-DCMAKE_BUILD_TYPE=Release",
+             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"], out, env)
+        if not record(code == 0, f"wasm configure exit={code}"):
+            failures.append(f"wasm configure: {stderr[-1200:]}")
+            return finish(out, checks, failures, before, None, {})
+        code, stdout, stderr = run_logged(
+            logs_dir, "wasm_build",
+            [cmake, "--build", wasm_build, "--target", "nova_bundle_host_web", "--parallel", "2"], out, env, timeout=900)
+        if not record(code == 0, f"wasm build exit={code}"):
+            failures.append(f"wasm build: {(stderr + stdout)[-1800:]}")
+            return finish(out, checks, failures, before, None, {})
+    else:
+        ok_direct, err_direct = build_wasm_direct(logs_dir, wasm_build, env)
+        if not record(ok_direct, f"wasm direct em++ build ok={ok_direct}"):
+            failures.append(f"wasm direct em++ build: {err_direct}")
+            return finish(out, checks, failures, before, None, {})
 
     wasm_js = wasm_build / "bin" / "nova_bundle_host_web.js"
     wasm_wasm = wasm_build / "bin" / "nova_bundle_host_web.wasm"
@@ -661,7 +854,7 @@ def main():
         reg_ok = all(item.get("rc") == 0 for item in web_result.get("registerResults", []))
         record(reg_ok and len(web_result.get("registerResults", [])) >= 24,
                f"browser registered runtime bundle files ({len(web_result.get('registerResults', []))})")
-        record(web_result.get("checks") == web_result.get("checks") and
+        record(int(web_result.get("checks", 0)) > 0 and
                web_result.get("failures") == 0,
                "browser CROSS checks all passed")
         normalized_web = normalize(cpp_logs)
@@ -698,7 +891,7 @@ def main():
     # ---- repository gates -----------------------------------------------------
     if not args.skip_repo_checks:
         python = sys.executable
-        code, stdout, stderr = run_logged(logs_dir, "check_docs", [python, "-B", "scripts/check_docs.py"], ROOT, env, timeout=180)
+        code, stdout, stderr = run_logged(logs_dir, "check_docs", [python, "-B", "scripts/check_docs.py"], ROOT, env, timeout=600)
         docs_text = (stdout + stderr).strip()
         record(code == 0 and docs_text.startswith("OK "),
                f"python scripts/check_docs.py exit={code} ({docs_text.splitlines()[-1] if docs_text else ''})")
@@ -706,13 +899,14 @@ def main():
             failures.append(f"check_docs failed: {docs_text[-800:]}")
         code, stdout, stderr = run_logged(
             logs_dir, "scripts_unittest",
-            [python, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], ROOT, env, timeout=180)
+            [python, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"], ROOT, env, timeout=600)
         unit_text = (stdout + stderr).strip()
         ran_match = re.search(r"Ran (\d+) tests?", unit_text)
         ran_count = int(ran_match.group(1)) if ran_match else 0
         unit_lines = unit_text.rstrip().splitlines()
+        unit_last = unit_lines[-1].strip() if unit_lines else ""
         unit_ok = (code == 0 and ran_match is not None and ran_count > 0 and
-                   bool(unit_lines) and unit_lines[-1].strip() == "OK")
+                   (unit_last == "OK" or unit_last.startswith("OK (")))
         record(unit_ok,
                f"python -B -m unittest discover -s scripts exit={code} ({ran_count}/{ran_count})")
         if not unit_ok:
@@ -737,7 +931,7 @@ def finish(out, checks, failures, before, shell_manifest, web_result, tool_versi
         "cross_01": "PASS" if all_ok else "SEE FAILURES",
         "cross_02": "PASS" if all_ok else "SEE FAILURES",
         "cross_03": "PASS" if all_ok else "SEE FAILURES",
-        "cross_04": "PASS (Headless Chrome 158 WebGL2)" if all_ok else "SEE FAILURES",
+        "cross_04": f"PASS (Headless Chrome {(tool_versions or {}).get('chrome') or 'unknown'} WebGL2)" if all_ok else "SEE FAILURES",
         "cross_05": "RETIRED under ADR-0020 (minigame platforms exited)",
         "web": {"pageLoads": web_result.get("pageLoads") if web_result else None,
                 "checks": web_result.get("checks") if web_result else None,

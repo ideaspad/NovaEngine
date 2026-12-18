@@ -1,5 +1,6 @@
 #include "asset.hpp"
 #include "backends/null/null_device.hpp"
+#include "hydration.hpp"
 
 #include <atomic>
 #include <limits.h>
@@ -447,7 +448,7 @@ void RunScenario1FullQueueStaging() {
     limits.pendingBytes = kPendingLimit;
     limits.maxDimension = 4096u;
 
-    const Domain domain{201, 1, PackWorld(1, 1)};
+    const Domain domain{201, 1, UINT64_C(0x10001)};
 
 #if !defined(__EMSCRIPTEN__)
     ParallelRunner pool(kConcurrent);
@@ -845,7 +846,7 @@ void RunScenario2Evict4096() {
     // and Native spinlock contention blocking time.
     // -----------------------------------------------------------------------
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 1, PackWorld(1, 2)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 1, UINT64_C(0x20001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 
@@ -937,8 +938,9 @@ void RunScenario2Evict4096() {
 #endif
 
             C02_CHECK(freed == kAllPayloadBytes);
-            // Each of the 4,096 evicted slots frees live Payload + String buffer + pin (>= 3 frees/slot).
-            C02_CHECK(freesAfter - freesBefore >= uint64_t(kCap) * 3u);
+            // WP-06 allocates a pin only on PinTextureSlot. A blob owns exactly
+            // the live Payload and its String buffer, with no per-slot pin.
+            C02_CHECK(freesAfter - freesBefore == uint64_t(kCap) * 2u);
             if (round == 0) {
                 fullAllFreeCalls = freesAfter - freesBefore;
                 // O(N) intrusive LRU single-pass reclaim telemetry directly from AssetManager.
@@ -966,7 +968,7 @@ void RunScenario2Evict4096() {
     // Subtest 2B: Chunked 4,096 Eviction (64 calls x 64 items) + Exact LRU Order
     // -----------------------------------------------------------------------
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 2, PackWorld(1, 2)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 2, UINT64_C(0x20001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 
@@ -1023,7 +1025,7 @@ void RunScenario2Evict4096() {
     // Subtest 2C: Single-Item Reclaim(1) at N=4096 (64 samples) + N=512 Scaling
     // -----------------------------------------------------------------------
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 3, PackWorld(1, 2)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 3, UINT64_C(0x20001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 
@@ -1048,7 +1050,7 @@ void RunScenario2Evict4096() {
     {
         // N = 512 comparison baseline (513 * 512 = 262,656 scans vs 16,781,312 at N = 4096)
         constexpr uint32_t kSmallN = 512u;
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 4, PackWorld(1, 2)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 4, UINT64_C(0x20001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
         for (uint32_t i = 0; i < kSmallN; ++i) {
@@ -1065,7 +1067,7 @@ void RunScenario2Evict4096() {
 
     // -----------------------------------------------------------------------
     // Subtest 2D: Mixed 4,096-Item Partial Eviction
-    //   2,048 reclaimable + 1,024 active ReadLease (768 v1 + 256 old-v1 after v2)
+    //   2,048 reclaimable + 1,024 pinned slots (768 v1 + 256 v2 with surviving v1 readers)
     //   + 1,024 in-flight (512 initial + 256 reloading + 256 staged candidate)
     // -----------------------------------------------------------------------
     uint64_t mixedPasses = 0;
@@ -1073,7 +1075,7 @@ void RunScenario2Evict4096() {
     double mixedLockHoldUs = 0.0;
     uint32_t mixedReusedGenChanged = 0;
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 5, PackWorld(1, 2)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{202, 5, UINT64_C(0x20001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 
@@ -1090,6 +1092,7 @@ void RunScenario2Evict4096() {
         Array<AssetHandle<Blob>> reclaimHandles(scCtx);
         Array<AssetHandle<Blob>> leaseHandles(scCtx);
         Array<ReadLease> activeLeases(scCtx);
+        Array<ReadLease> oldLeases(scCtx);
         Array<Request<Blob>> initReqs(scCtx);
         Array<Request<Blob>> reloadReqs(scCtx);
         Array<Request<Blob>> stagedReqs(scCtx);
@@ -1097,6 +1100,7 @@ void RunScenario2Evict4096() {
         C02_CHECK(reclaimHandles.Reserve(kReclaimable));
         C02_CHECK(leaseHandles.Reserve(kTotalLeases));
         C02_CHECK(activeLeases.Reserve(kTotalLeases));
+        C02_CHECK(oldLeases.Reserve(kLeaseOldV1OnV2));
         C02_CHECK(initReqs.Reserve(kInFlightInit));
         C02_CHECK(reloadReqs.Reserve(kInFlightReload));
         C02_CHECK(stagedReqs.Reserve(kInFlightStaged));
@@ -1131,7 +1135,9 @@ void RunScenario2Evict4096() {
             C02_CHECK(mgr.Publish(req2.subscription.ticket));
             C02_CHECK(oldLease.Ticket().version == 1u);
             C02_CHECK(leaseHandles.TryPushBack(req1.handle));
-            C02_CHECK(activeLeases.TryEmplaceBack(std::move(oldLease)));
+            // The old reader protects v1 bytes only. Pin the actual v2 slot for this workload.
+            C02_CHECK(oldLeases.TryEmplaceBack(std::move(oldLease)));
+            C02_CHECK(activeLeases.TryEmplaceBack(C02_GET(mgr.Acquire(req2.handle))));
         }
         // 4) 512 in-flight initial loads (pre-Complete)
         for (uint32_t i = 0; i < kInFlightInit; ++i) {
@@ -1178,11 +1184,14 @@ void RunScenario2Evict4096() {
         for (uint32_t i = 0; i < kTotalLeases; ++i) {
             const auto st = C02_GET(mgr.Inspect(leaseHandles.Data()[i]));
             C02_CHECK(st.state == State::Loaded);
-            C02_CHECK(BytesEqual(activeLeases.Data()[i].Bytes(), sharedBlob.AsSpan()));
             if (i >= kLeaseV1) {
                 C02_CHECK(st.published == 2u);
+                C02_CHECK(BytesEqual(oldLeases.Data()[i - kLeaseV1].Bytes(), sharedBlob.AsSpan()));
+                C02_CHECK(BytesEqual(activeLeases.Data()[i].Bytes(), sharedBlobV2.AsSpan()));
                 auto liveV2 = C02_GET(mgr.Acquire(leaseHandles.Data()[i]));
                 C02_CHECK(BytesEqual(liveV2.Bytes(), sharedBlobV2.AsSpan()));
+            } else {
+                C02_CHECK(BytesEqual(activeLeases.Data()[i].Bytes(), sharedBlob.AsSpan()));
             }
         }
         // Verify ZERO of 1,024 in-flight slots were evicted & PendingBytes unchanged!
@@ -1231,6 +1240,10 @@ void RunScenario2Evict4096() {
             activeLeases.Data()[i] = {};
         }
         C02_CHECK(mgr.Reclaim(UINT64_MAX) == uint64_t(kTotalLeases) * kBlobBytes);
+        for (uint32_t i = 0; i < kLeaseOldV1OnV2; ++i) {
+            C02_CHECK(mgr.Inspect(leaseHandles.Data()[i + kLeaseV1]).Code() == ErrorCode::InvalidHandle);
+            C02_CHECK(BytesEqual(oldLeases.Data()[i].Bytes(), sharedBlob.AsSpan()));
+        }
         C02_CHECK(mgr.Reclaim(UINT64_MAX) == 0u);
     }
 
@@ -1292,7 +1305,7 @@ void RunScenario3CancelFailRetryBudget() {
     uint32_t stormRounds = 0;
 
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{203, 1, PackWorld(1, 3)}, ReadSource{}, limits);
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{203, 1, UINT64_C(0x30001)}, ReadSource{}, limits);
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 
@@ -1647,7 +1660,7 @@ void RunScenario4LeaseInFlightGuard() {
 
     // 4A: Concurrent aggressive Reclaim(UINT64_MAX) vs active ReadLeases & in-flight loads
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{204, 1, PackWorld(1, 4)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{204, 1, UINT64_C(0x40001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 
@@ -1655,7 +1668,7 @@ void RunScenario4LeaseInFlightGuard() {
         constexpr uint32_t kCycles = 48u;
         constexpr uint32_t kPrePinned = 64u;
 
-        // Pre-pin 64 slots (32 v1 + 32 reloaded to v2 while holding old v1 ReadLease)
+        // Pre-pin 64 slots (32 v1 + 32 reloaded to v2 holding current v2 ReadLease)
         // BEFORE starting aggressive concurrent Reclaim(UINT64_MAX) so 100% of them
         // endure the entire concurrent reclaim storm!
         Array<AssetHandle<Blob>> prePinnedHandles(scCtx);
@@ -1673,6 +1686,8 @@ void RunScenario4LeaseInFlightGuard() {
                 C02_CHECK(r2.handle == r1.handle);
                 C02_CHECK(mgr.Complete(r2.subscription.ticket, blobV2.AsSpan()));
                 C02_CHECK(mgr.Publish(r2.subscription.ticket));
+                // Acquire current v2 lease (decoupled ReadLease: old v1 lease does not pin v2).
+                lease = C02_GET(mgr.Acquire(r1.handle));
             }
             C02_CHECK(prePinnedHandles.TryPushBack(r1.handle));
             C02_CHECK(prePinnedLeases.TryEmplaceBack(std::move(lease)));
@@ -1775,17 +1790,24 @@ void RunScenario4LeaseInFlightGuard() {
                         c.leaseViolations->fetch_add(1, std::memory_order_relaxed);
                     }
                 }
-                // Upgrade to v2 while holding v1Lease; drop v1Clone, keep v1Lease -> still pinned!
+                // Upgrade to v2 while holding v1Lease; acquire v2Lease to pin v2 while
+                // keeping v1Lease readable across concurrent reclaims!
                 auto l2 = c.mgr->Load<Blob>(lsKey, c.spec2);
                 if (!l2 || l2.Value().handle != l1.Value().handle ||
                     !c.mgr->Complete(l2.Value().subscription.ticket, c.v2Bytes) ||
                     !c.mgr->Publish(l2.Value().subscription.ticket)) {
                     c.leaseViolations->fetch_add(1, std::memory_order_relaxed);
                 } else {
+                    auto v2Res = c.mgr->Acquire(l1.Value().handle);
                     v1Clone = {};
                     std::this_thread::yield();
-                    auto st2 = c.mgr->Inspect(l1.Value().handle);
-                    if (!st2 || st2.Value().published != 2u || !BytesEqual(v1Lease.Bytes(), c.v1Bytes)) {
+                    if (v2Res) {
+                        auto st2 = c.mgr->Inspect(l1.Value().handle);
+                        if (!st2 || st2.Value().published != 2u || !BytesEqual(v1Lease.Bytes(), c.v1Bytes) ||
+                            !BytesEqual(v2Res.Value().Bytes(), c.v2Bytes)) {
+                            c.leaseViolations->fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (!BytesEqual(v1Lease.Bytes(), c.v1Bytes)) {
                         c.leaseViolations->fetch_add(1, std::memory_order_relaxed);
                     }
                     c.leaseVerified->fetch_add(1, std::memory_order_relaxed);
@@ -1839,16 +1861,22 @@ void RunScenario4LeaseInFlightGuard() {
             C02_CHECK(l2.handle == fl.handle);
             C02_CHECK(mgr.Complete(l2.subscription.ticket, blobV2.AsSpan()));
             C02_CHECK(mgr.Publish(l2.subscription.ticket));
+            auto v2Lease = C02_GET(mgr.Acquire(fl.handle));
             v1Clone = {};
-            // Old v1Lease still pins the v2 slot!
+            // Active v2Lease pins the v2 slot while old v1Lease stays readable!
             C02_CHECK(mgr.Reclaim(UINT64_MAX) == 0u);
             ++reclaimCalls;
             C02_CHECK(C02_GET(mgr.Inspect(fl.handle)).published == 2u);
             C02_CHECK(BytesEqual(v1Lease.Bytes(), blobV1.AsSpan()));
-            v1Lease = {};
-            // Now unpinned -> immediate reclaim succeeds!
-            baitEvictedBytes += mgr.Reclaim(UINT64_MAX);
+            C02_CHECK(BytesEqual(v2Lease.Bytes(), blobV2.AsSpan()));
+            // Decoupled ReadLease: dropping v2Lease lets v2 reclaim even while v1Lease is STILL held!
+            v2Lease = {};
+            const uint64_t evictedV2 = mgr.Reclaim(UINT64_MAX);
+            C02_CHECK(evictedV2 == blobV2.Size());
+            C02_CHECK(BytesEqual(v1Lease.Bytes(), blobV1.AsSpan()));
+            baitEvictedBytes += evictedV2;
             ++reclaimCalls;
+            v1Lease = {};
             ++leaseRoundsVerified;
         }
         C02_CHECK(baitEvictedBytes > 0u);
@@ -1857,8 +1885,9 @@ void RunScenario4LeaseInFlightGuard() {
         for (uint32_t i = 0; i < kPrePinned; ++i) {
             const auto st = C02_GET(mgr.Inspect(prePinnedHandles.Data()[i]));
             C02_CHECK(st.state == State::Loaded);
-            C02_CHECK(st.published == (i >= kPrePinned / 2u ? 2u : 1u));
-            C02_CHECK(BytesEqual(prePinnedLeases.Data()[i].Bytes(), blobV1.AsSpan()));
+            const bool isV2 = (i >= kPrePinned / 2u);
+            C02_CHECK(st.published == (isV2 ? 2u : 1u));
+            C02_CHECK(BytesEqual(prePinnedLeases.Data()[i].Bytes(), isV2 ? blobV2.AsSpan() : blobV1.AsSpan()));
         }
         for (uint32_t i = 0; i < kPrePinned; ++i) {
             prePinnedLeases.Data()[i] = {};
@@ -1872,7 +1901,7 @@ void RunScenario4LeaseInFlightGuard() {
     // 4B: Hydration texture pin protection & ReadLease survival past AssetManager destruction
     ReadLease survivor;
     {
-        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{204, 2, PackWorld(1, 4)});
+        auto mgrHolder = MakeUnique<AssetManager>(asCtx, asCtx, Domain{204, 2, UINT64_C(0x40001)});
         C02_CHECK(mgrHolder && mgrHolder->IsValid());
         AssetManager& mgr = *mgrHolder;
 

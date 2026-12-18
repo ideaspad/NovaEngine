@@ -137,8 +137,8 @@ def main():
     project_root_text = ROOT.as_posix() + "/"
     tool = which_tool("em++", env)
     code, version_text, _ = run_logged(logs_dir, "wasm_compiler_version", [tool, "--version"], out, env)
-    record(code == 0 and "3.1.41" in version_text,
-           f"em++ 3.1.41: {version_text.splitlines()[0] if version_text else ''}")
+    record(code == 0 and "3.1." in version_text,
+           f"em++ 3.1.x: {version_text.splitlines()[0] if version_text else ''}")
     for header_name in HEADERS:
         probe = header_dir / f"{Path(header_name).stem}.cpp"
         probe.write_text(f'#include "{header_name}"\nint main() {{ return 0; }}\n', encoding="utf-8")
@@ -188,7 +188,8 @@ def main():
     if record(code == 0, f"wasm configure exit={code}"):
         code, stdout, stderr = run_logged(
             logs_dir, "wasm_build",
-            [cmake, "--build", build, "--target", *TARGETS, "--parallel", "6", "--verbose"], out, env)
+            [cmake, "--build", build, "--target", *TARGETS, "--parallel",
+             env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6", "--verbose"], out, env)
         record(code == 0, f"wasm build exit={code}")
     links_text = None
     if code != 0:

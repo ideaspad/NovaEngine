@@ -583,6 +583,39 @@ bool ParseCanvasTarget(StringView s, CanvasTarget& out) noexcept {
     return false;
 }
 
+bool ParseDrawOrderMode(StringView s, DrawOrderMode& out) noexcept {
+    if (s == StringView("auto")) { out = DrawOrderMode::Auto; return true; }
+    if (s == StringView("painter") || s == StringView("normal_painter")) {
+        out = DrawOrderMode::NormalPainterOrder;
+        return true;
+    }
+    if (s == StringView("transparent_depth_back_to_front") || s == StringView("transparent_back_to_front") ||
+        s == StringView("back_to_front")) {
+        out = DrawOrderMode::TransparentDepthBackToFront;
+        return true;
+    }
+    if (s == StringView("explicit_depth_opaque_front_to_back") || s == StringView("opaque_front_to_back") ||
+        s == StringView("front_to_back")) {
+        out = DrawOrderMode::ExplicitDepthOpaqueFrontToBack;
+        return true;
+    }
+    if (s == StringView("local_y_sort") || s == StringView("y_sort")) {
+        out = DrawOrderMode::LocalYSort;
+        return true;
+    }
+    return false;
+}
+
+bool ParseCurveInterpMode(StringView s, CurveInterpMode& out) noexcept {
+    if (s == StringView("linear")) { out = CurveInterpMode::Linear; return true; }
+    if (s == StringView("step")) { out = CurveInterpMode::Step; return true; }
+    if (s == StringView("smoothstep") || s == StringView("smooth_step")) {
+        out = CurveInterpMode::SmoothStep;
+        return true;
+    }
+    return false;
+}
+
 bool ParseAttrBit(StringView s, uint32_t& outBit) noexcept {
     if (s == StringView("position")) { outBit = Attr_Position; return true; }
     if (s == StringView("velocity")) { outBit = Attr_Velocity; return true; }
@@ -765,6 +798,41 @@ bool ParseColorKeyObject(JsonReader& r, ColorKey& out) noexcept {
     return true;
 }
 
+bool ParseAlphaKeyObject(JsonReader& r, AlphaKey& out) noexcept {
+    if (!r.BeginObject()) return false;
+    AlphaKey k{};
+    uint32_t seen = 0u;
+    constexpr uint32_t kT = 1u << 0;
+    constexpr uint32_t kAlpha = 1u << 1;
+
+    if (r.Peek() != '}') {
+        for (;;) {
+            char keyBuf[32]{};
+            size_t keyLen = 0u;
+            if (!r.ReadString(keyBuf, sizeof(keyBuf), keyLen) || !r.ExpectColon()) return false;
+            const StringView key(keyBuf, keyLen);
+            if (key == StringView("t")) {
+                if (seen & kT) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaKey.t");
+                seen |= kT;
+                if (!r.ReadFloat(k.t)) return false;
+            } else if (key == StringView("alpha")) {
+                if (seen & kAlpha) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaKey.alpha");
+                seen |= kAlpha;
+                if (!r.ReadFloat(k.alpha)) return false;
+            } else {
+                return r.Fail(ErrorCode::InvalidArgument, "unknown field in alphaOverLife key");
+            }
+            if (!r.ConsumeChar(',')) break;
+        }
+    }
+    if (!r.EndObject()) return false;
+    if ((seen & (kT | kAlpha)) != (kT | kAlpha)) {
+        return r.Fail(ErrorCode::InvalidArgument, "alphaOverLife key missing t or alpha");
+    }
+    out = k;
+    return true;
+}
+
 bool ParseSubUvObject(JsonReader& r, SubUvConfig& out) noexcept {
     if (!r.BeginObject()) return false;
     SubUvConfig s{};
@@ -825,6 +893,8 @@ bool ParseRibbonObject(JsonReader& r, RibbonTrailConfig& out) noexcept {
     constexpr uint32_t kCStart = 1u << 6;
     constexpr uint32_t kCEnd = 1u << 7;
     constexpr uint32_t kZDepth = 1u << 8;
+    constexpr uint32_t kAlphaOverLife = 1u << 9;
+    constexpr uint32_t kAlphaCurveMode = 1u << 10;
 
     if (r.Peek() != '}') {
         for (;;) {
@@ -868,6 +938,30 @@ bool ParseRibbonObject(JsonReader& r, RibbonTrailConfig& out) noexcept {
                 if (seen & kZDepth) return r.Fail(ErrorCode::DuplicateKey, "duplicate ribbon.zDepth");
                 seen |= kZDepth;
                 if (!r.ReadFloat(rb.zDepth)) return false;
+            } else if (key == StringView("alphaOverLife")) {
+                if (seen & kAlphaOverLife) return r.Fail(ErrorCode::DuplicateKey, "duplicate ribbon.alphaOverLife");
+                seen |= kAlphaOverLife;
+                if (!r.BeginArray()) return false;
+                if (r.Peek() != ']') {
+                    for (;;) {
+                        if (rb.alphaOverLife.keyCount >= kMaxCurveKeys) {
+                            return r.Fail(ErrorCode::OutOfCapacity, "ribbon.alphaOverLife exceeds kMaxCurveKeys");
+                        }
+                        if (!ParseAlphaKeyObject(r, rb.alphaOverLife.keys[rb.alphaOverLife.keyCount])) return false;
+                        ++rb.alphaOverLife.keyCount;
+                        if (!r.ConsumeChar(',')) break;
+                    }
+                }
+                if (!r.EndArray()) return false;
+            } else if (key == StringView("alphaCurveMode")) {
+                if (seen & kAlphaCurveMode) return r.Fail(ErrorCode::DuplicateKey, "duplicate ribbon.alphaCurveMode");
+                seen |= kAlphaCurveMode;
+                char buf[32]{};
+                size_t len = 0u;
+                if (!r.ReadString(buf, sizeof(buf), len) ||
+                    !ParseCurveInterpMode(StringView(buf, len), rb.alphaOverLife.interpMode)) {
+                    return r.Fail(ErrorCode::InvalidArgument, "unknown ribbon.alphaCurveMode");
+                }
             } else {
                 return r.Fail(ErrorCode::InvalidArgument, "unknown field in ribbon");
             }
@@ -922,6 +1016,7 @@ bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKey
     constexpr uint32_t kZDepth = 1u << 10;
     constexpr uint32_t kSortB2F = 1u << 11;
     constexpr uint32_t kOpaque = 1u << 12;
+    constexpr uint32_t kDrawOrder = 1u << 13;
 
     if (r.Peek() != '}') {
         for (;;) {
@@ -1001,6 +1096,14 @@ bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKey
                 if (seen & kOpaque) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.isOpaque");
                 seen |= kOpaque;
                 if (!r.ReadBool(o.isOpaque)) return false;
+            } else if (key == StringView("drawOrderMode")) {
+                if (seen & kDrawOrder) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.drawOrderMode");
+                seen |= kDrawOrder;
+                char buf[sizeof("explicit_depth_opaque_front_to_back")]{};
+                size_t len = 0u;
+                if (!r.ReadString(buf, sizeof(buf), len) || !ParseDrawOrderMode(StringView(buf, len), o.drawOrderMode)) {
+                    return r.Fail(ErrorCode::InvalidArgument, "unknown output.drawOrderMode");
+                }
             } else {
                 return r.Fail(ErrorCode::InvalidArgument, "unknown field in output");
             }
@@ -1008,8 +1111,11 @@ bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKey
         }
     }
     if (!r.EndObject()) return false;
-    if (!(seen & kOpaque) && rk.blendMode == 1u) {
+    if (!(seen & kOpaque) && IsOpaqueBlendMode(rk.blendMode)) {
         o.isOpaque = true;
+    }
+    if (!(seen & kSortB2F) && IsOpaqueBlendMode(rk.blendMode)) {
+        o.sortBackToFront = false;
     }
     ResolveOutputKeys(o, rk, resolver);
     outCfg = o;
@@ -1177,13 +1283,14 @@ void ApplyQualityTier(EmitterDesc& desc, const FixedArray<VfxTierOverride, stati
 
 bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& options,
                       LoadedEmitterAsset& outAsset) noexcept {
+    outAsset = LoadedEmitterAsset{};
     if (!r.BeginObject()) return false;
 
-    VfxKey name{};
-    EmitterDesc desc{};
-    FixedArray<VfxTierOverride, static_cast<size_t>(VfxQualityTier::Count)> tiers{};
-    FixedArray<VfxOutputResourceKeys, kMaxOutputsPerEmitter> outputKeys{};
-    uint32_t outputKeyCount = 0u;
+    VfxKey& name = outAsset.name;
+    EmitterDesc& desc = outAsset.compiled.desc;
+    auto& tiers = outAsset.tierOverrides;
+    auto& outputKeys = outAsset.outputKeys;
+    uint32_t& outputKeyCount = outAsset.outputKeyCount;
 
     VfxOutputResourceKeys shorthandKeys{};
     bool hasShorthandMat = false;
@@ -1234,6 +1341,10 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
     constexpr uint64_t kBlendMode = UINT64_C(1) << 36;
     constexpr uint64_t kQualityTiers = UINT64_C(1) << 37;
     constexpr uint64_t kDeathSubEmitterKey = UINT64_C(1) << 38;
+    constexpr uint64_t kAlphaOverLife = UINT64_C(1) << 39;
+    constexpr uint64_t kSizeCurveMode = UINT64_C(1) << 40;
+    constexpr uint64_t kColorCurveMode = UINT64_C(1) << 41;
+    constexpr uint64_t kAlphaCurveMode = UINT64_C(1) << 42;
 
     if (r.Peek() != '}') {
         for (;;) {
@@ -1518,6 +1629,48 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                 if (!r.ReadU64(desc.deathSubEmitterKey) || desc.deathSubEmitterKey == 0u) {
                     return r.Fail(ErrorCode::InvalidArgument, "deathSubEmitterKey must be > 0");
                 }
+            } else if (key == StringView("alphaOverLife")) {
+                if (seen & kAlphaOverLife) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaOverLife");
+                seen |= kAlphaOverLife;
+                if (!r.BeginArray()) return false;
+                if (r.Peek() != ']') {
+                    for (;;) {
+                        if (desc.alphaOverLife.keyCount >= kMaxCurveKeys) {
+                            return r.Fail(ErrorCode::OutOfCapacity, "alphaOverLife keyCount exceeds kMaxCurveKeys");
+                        }
+                        if (!ParseAlphaKeyObject(r, desc.alphaOverLife.keys[desc.alphaOverLife.keyCount])) return false;
+                        ++desc.alphaOverLife.keyCount;
+                        if (!r.ConsumeChar(',')) break;
+                    }
+                }
+                if (!r.EndArray()) return false;
+            } else if (key == StringView("sizeCurveMode")) {
+                if (seen & kSizeCurveMode) return r.Fail(ErrorCode::DuplicateKey, "duplicate sizeCurveMode");
+                seen |= kSizeCurveMode;
+                char buf[32]{};
+                size_t len = 0u;
+                if (!r.ReadString(buf, sizeof(buf), len) ||
+                    !ParseCurveInterpMode(StringView(buf, len), desc.sizeOverLife.interpMode)) {
+                    return r.Fail(ErrorCode::InvalidArgument, "unknown sizeCurveMode");
+                }
+            } else if (key == StringView("colorCurveMode")) {
+                if (seen & kColorCurveMode) return r.Fail(ErrorCode::DuplicateKey, "duplicate colorCurveMode");
+                seen |= kColorCurveMode;
+                char buf[32]{};
+                size_t len = 0u;
+                if (!r.ReadString(buf, sizeof(buf), len) ||
+                    !ParseCurveInterpMode(StringView(buf, len), desc.colorOverLife.interpMode)) {
+                    return r.Fail(ErrorCode::InvalidArgument, "unknown colorCurveMode");
+                }
+            } else if (key == StringView("alphaCurveMode")) {
+                if (seen & kAlphaCurveMode) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaCurveMode");
+                seen |= kAlphaCurveMode;
+                char buf[32]{};
+                size_t len = 0u;
+                if (!r.ReadString(buf, sizeof(buf), len) ||
+                    !ParseCurveInterpMode(StringView(buf, len), desc.alphaOverLife.interpMode)) {
+                    return r.Fail(ErrorCode::InvalidArgument, "unknown alphaCurveMode");
+                }
             } else {
                 return r.Fail(ErrorCode::InvalidArgument, "unknown field in emitter");
             }
@@ -1550,7 +1703,10 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
         quadOut.type = OutputType::CanvasQuad;
         quadOut.canvasTarget = CanvasTarget::WorldCanvas;
         quadOut.zDepth = desc.defaultZDepth;
-        quadOut.isOpaque = (shorthandKeys.blendMode == 1u);
+        quadOut.isOpaque = IsOpaqueBlendMode(shorthandKeys.blendMode);
+        if (quadOut.isOpaque) {
+            quadOut.sortBackToFront = false;
+        }
         ResolveOutputKeys(quadOut, shorthandKeys, options.resolver);
         desc.outputs[desc.outputCount++] = quadOut;
         outputKeys[outputKeyCount++] = shorthandKeys;
@@ -1565,30 +1721,32 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
     }
 
     // Validate authored emitter BEFORE tier scaling so bad authored values never hide behind a disabled tier.
-    const Result<CompiledEmitter> authoredCheck = CompileEmitter(desc);
-    if (authoredCheck.IsErr()) {
-        return r.Fail(authoredCheck.GetError().code, "emitter failed validation");
+    {
+        const Result<CompiledEmitter> authoredCheck = CompileEmitter(desc);
+        if (authoredCheck.IsErr()) {
+            const ErrorCode errCode = authoredCheck.GetError().code;
+            outAsset = LoadedEmitterAsset{};
+            return r.Fail(errCode, "emitter failed validation");
+        }
     }
 
     const uint32_t authoredMaxParticles = desc.simulation.maxParticles;
     ApplyQualityTier(desc, tiers, options);
 
-    const Result<CompiledEmitter> compiled = CompileEmitter(desc);
-    if (compiled.IsErr()) {
-        return r.Fail(compiled.GetError().code, "degraded emitter failed compilation");
+    {
+        const Result<CompiledEmitter> compiled = CompileEmitter(desc);
+        if (compiled.IsErr()) {
+            const ErrorCode errCode = compiled.GetError().code;
+            outAsset = LoadedEmitterAsset{};
+            return r.Fail(errCode, "degraded emitter failed compilation");
+        }
+        outAsset.compiled = compiled.Value();
     }
 
-    LoadedEmitterAsset asset{};
-    asset.name = name;
-    asset.compiled = compiled.Value();
-    asset.appliedTier = options.tier;
-    asset.authoredMaxParticles = authoredMaxParticles;
-    asset.tierOverrides = tiers;
-    asset.outputKeys = outputKeys;
-    asset.outputKeyCount = outputKeyCount;
-    asset.valid = true;
-    asset.dataHash = ComputeLoadedEmitterDataHash(asset);
-    outAsset = asset;
+    outAsset.appliedTier = options.tier;
+    outAsset.authoredMaxParticles = authoredMaxParticles;
+    outAsset.valid = true;
+    outAsset.dataHash = ComputeLoadedEmitterDataHash(outAsset);
     return true;
 }
 

@@ -55,14 +55,21 @@ struct Transform2D {
 
     [[nodiscard]] constexpr float Determinant() const noexcept { return m00 * m11 - m01 * m10; }
 
-    // Singular (or near-singular within |det| <= 1e-12) matrices fail and leave
-    // out unchanged.
+    // Singular (or near-singular within |det| <= 1e-12), non-finite, or
+    // overflow-producing matrices fail and leave out unchanged.
     [[nodiscard]] bool TryInverse(Transform2D& out) const noexcept {
+        if (!IsFiniteFloat(m00) || !IsFiniteFloat(m01) || !IsFiniteFloat(m02) ||
+            !IsFiniteFloat(m10) || !IsFiniteFloat(m11) || !IsFiniteFloat(m12)) {
+            return false;
+        }
         const float determinant = Determinant();
-        if (!(determinant > 1e-12f) && !(determinant < -1e-12f)) {
+        if (!IsFiniteFloat(determinant) || (!(determinant > 1e-12f) && !(determinant < -1e-12f))) {
             return false;
         }
         const float invDet = 1.0f / determinant;
+        if (!IsFiniteFloat(invDet)) {
+            return false;
+        }
         Transform2D inverse;
         inverse.m00 = m11 * invDet;
         inverse.m01 = -m01 * invDet;
@@ -70,6 +77,10 @@ struct Transform2D {
         inverse.m11 = m00 * invDet;
         inverse.m02 = -(inverse.m00 * m02 + inverse.m01 * m12);
         inverse.m12 = -(inverse.m10 * m02 + inverse.m11 * m12);
+        if (!IsFiniteFloat(inverse.m00) || !IsFiniteFloat(inverse.m01) || !IsFiniteFloat(inverse.m02) ||
+            !IsFiniteFloat(inverse.m10) || !IsFiniteFloat(inverse.m11) || !IsFiniteFloat(inverse.m12)) {
+            return false;
+        }
         out = inverse;
         return true;
     }
@@ -128,13 +139,23 @@ struct Mat3 {
                m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
     }
 
-    // Singular matrices fail and leave out unchanged.
+    // Singular, non-finite, or overflow-producing matrices fail and leave out unchanged.
     [[nodiscard]] bool TryInverse(Mat3& out) const noexcept {
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                if (!IsFiniteFloat(m[row][column])) {
+                    return false;
+                }
+            }
+        }
         const float det = Determinant();
-        if (!(det > 1e-12f) && !(det < -1e-12f)) {
+        if (!IsFiniteFloat(det) || (!(det > 1e-12f) && !(det < -1e-12f))) {
             return false;
         }
         const float invDet = 1.0f / det;
+        if (!IsFiniteFloat(invDet)) {
+            return false;
+        }
         Mat3 inverse;
         inverse.m[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * invDet;
         inverse.m[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * invDet;
@@ -145,6 +166,13 @@ struct Mat3 {
         inverse.m[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * invDet;
         inverse.m[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * invDet;
         inverse.m[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * invDet;
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                if (!IsFiniteFloat(inverse.m[row][column])) {
+                    return false;
+                }
+            }
+        }
         out = inverse;
         return true;
     }
@@ -152,7 +180,7 @@ struct Mat3 {
     [[nodiscard]] bool ApproxEquals(const Mat3& other, float epsilon = 1e-5f) const noexcept {
         for (int row = 0; row < 3; ++row) {
             for (int column = 0; column < 3; ++column) {
-                if (AbsFloat(m[row][column] - other.m[row][column]) > epsilon) {
+                if (!(AbsFloat(m[row][column] - other.m[row][column]) <= epsilon)) {
                     return false;
                 }
             }

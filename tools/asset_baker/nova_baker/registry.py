@@ -7,8 +7,12 @@ from pathlib import Path
 import re
 import tempfile
 
-TARGETS = {"web_webgl2": "RGBA8"}
-KINDS = ("Texture", "Atlas", "Material", "Prefab", "Scene")
+# Identical pixel encoding does not make publications interchangeable.
+# The profile scopes each cache key. Equal payloads still share a content tree.
+TARGETS = {profile: "RGBA8" for profile in (
+    "web_webgl2", "android_gles3", "android_vulkan", "windows_d3d12", "ios_metal",
+)}
+KINDS = ("Texture", "Atlas", "Material", "Prefab", "Scene", "Font", "UIDocument", "UIStyle", "Script", "Blob")
 # Per-publication safety ceilings. Keep v1 row and manifest limits in sync
 # with engine/asset/cook/cooked_bundle.cpp.
 MAX_ASSETS = 16_384
@@ -16,7 +20,7 @@ MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 MAX_FILE_BYTES = 128 * 1024 * 1024
 MAX_SOURCE_BYTES = 1024 * 1024 * 1024
 MAX_METADATA_BYTES = 32 * 1024 * 1024
-MAX_DEPS = 64
+MAX_DEPS = 4096
 
 
 class CookError(ValueError):
@@ -34,7 +38,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def document(data, path):
+def document(data, path, *, array=False):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -49,7 +53,10 @@ def document(data, path):
         if isinstance(exc, CookError):
             raise
         raise CookError("invalid_json", path=path, reason=str(exc)) from exc
-    if not isinstance(obj, dict):
+    if array:
+        if not isinstance(obj, list):
+            raise CookError("expected_array", path=path)
+    elif not isinstance(obj, dict):
         raise CookError("expected_object", path=path)
     return obj
 
@@ -89,18 +96,7 @@ def _sidecar(path):
     return path.with_name(path.name + ".meta")
 
 
-def register(root, relative, kind, *, asset_id=None, dependencies=(), params=None):
-    """Allocate once. An existing sidecar remains the source of truth."""
-    path = _file(root, relative)
-    if kind not in KINDS or not path.is_file():
-        raise CookError("invalid_source", path=str(relative), type=kind)
-    meta = _sidecar(path)
-    if meta.exists():
-        saved = document(meta.read_bytes(), str(meta))
-        if saved.get("type") != kind or (asset_id and guid(saved.get("guid")) != guid(asset_id)):
-            raise CookError("already_registered", path=str(relative))
-        return guid(saved.get("guid"))
-    initial = path.relative_to(root.resolve()).as_posix()
+def _registered_ids(root):
     existing = {}
     for other in sorted(root.rglob("*.meta")):
         other_id = guid(document(other.read_bytes(), str(other)).get("guid"))
@@ -108,6 +104,10 @@ def register(root, relative, kind, *, asset_id=None, dependencies=(), params=Non
         if other_id in existing:
             raise CookError("duplicate_guid", guid=other_id, paths=[existing[other_id], other_name])
         existing[other_id] = other_name
+    return existing
+
+
+def _reserve_id(existing, initial, kind, asset_id):
     if asset_id is not None:
         identity = guid(asset_id)
         if identity in existing:
@@ -120,10 +120,90 @@ def register(root, relative, kind, *, asset_id=None, dependencies=(), params=Non
             if int(identity, 16) and identity not in existing:
                 break
             nonce += 1
-    atomic_write(meta, canonical({"guid": identity, "type": kind,
-                                  "dependencies": sorted(guid(d) for d in dependencies),
-                                  "import": params or {}}) + b"\n")
+    existing[identity] = initial
     return identity
+
+
+def _publish_sidecars(root, writes):
+    """Stage everything first. Publish with create-only links, never replace a peer's file."""
+    if not writes:
+        return
+    with tempfile.TemporaryDirectory(prefix=".register-", dir=root) as temp:
+        staged = []
+        for index, (meta, payload) in enumerate(writes):
+            path = Path(temp) / str(index)
+            atomic_write(path, payload)
+            staged.append((path, meta, payload))
+        created = []
+        try:
+            for path, meta, payload in staged:
+                os.link(path, meta)
+                created.append((path, meta, payload))
+        except BaseException as error:
+            for path, meta, payload in reversed(created):
+                try:
+                    # A later writer may have replaced or edited the file.
+                    if os.path.samestat(path.stat(), meta.lstat()) and meta.read_bytes() == payload:
+                        meta.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as cleanup_error:
+                    error.add_note(f"could not remove {meta}: {cleanup_error}")
+            raise
+
+
+def register_batch(root, specs, *, resolve_paths=True):
+    """Reserve identities once, resolve forward references, then write new sidecars."""
+    if not isinstance(specs, list) or not 0 < len(specs) <= MAX_ASSETS:
+        raise CookError("invalid_batch", limit=MAX_ASSETS)
+    root = root.resolve()
+    existing = _registered_ids(root)
+    known = {name: identity for identity, name in existing.items()}
+    ids, pending, seen = {}, [], set()
+    for index, spec in enumerate(specs):
+        if (not isinstance(spec, dict) or set(spec) - {"path", "kind", "guid", "dependencies", "params"}
+                or not isinstance(spec.get("path"), str) or "\0" in spec["path"]):
+            raise CookError("invalid_registration", index=index)
+        relative, kind, asset_id = spec["path"], spec.get("kind"), spec.get("guid")
+        path = _file(root, relative)
+        if kind not in KINDS or not path.is_file():
+            raise CookError("invalid_source", path=relative, type=kind)
+        if path in seen:
+            raise CookError("duplicate_path", path=relative)
+        seen.add(path)
+        meta = _sidecar(path)
+        if meta.exists():
+            saved = document(meta.read_bytes(), str(meta))
+            identity = guid(saved.get("guid"))
+            if saved.get("type") != kind or (asset_id is not None and identity != guid(asset_id)):
+                raise CookError("already_registered", path=relative)
+        else:
+            identity = _reserve_id(existing, path.relative_to(root).as_posix(), kind, asset_id)
+            pending.append((meta, identity, spec))
+        ids[relative] = identity
+    known.update(ids)
+    writes = []
+    for meta, identity, spec in pending:
+        params, deps = spec.get("params"), spec.get("dependencies", [])
+        if params is not None and not isinstance(params, dict):
+            raise CookError("invalid_params", path=spec["path"])
+        if not isinstance(deps, list) or len(deps) > MAX_DEPS or any(not isinstance(dep, str) for dep in deps):
+            raise CookError("invalid_dependencies", path=spec["path"])
+        resolved = sorted(guid(known.get(dep, dep) if resolve_paths else dep) for dep in deps)
+        if len(resolved) != len(set(resolved)):
+            raise CookError("duplicate_dependency", path=spec["path"])
+        payload = canonical({"guid": identity, "type": spec["kind"],
+                             "dependencies": resolved, "import": params or {}}) + b"\n"
+        writes.append((meta, payload))
+    _publish_sidecars(root, writes)
+    return ids
+
+
+def register(root, relative, kind, *, asset_id=None, dependencies=(), params=None):
+    """Allocate once. An existing sidecar remains the source of truth."""
+    spec = {"path": str(relative), "kind": kind, "guid": asset_id,
+            "dependencies": list(dependencies), "params": params}
+    return register_batch(root, [spec], resolve_paths=False)[str(relative)]
 
 
 def move(root, old, new):

@@ -10,6 +10,7 @@ Supports --check mode for deterministic parity verification.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -18,8 +19,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 BASE = Path("C:/AA/.temp/NovaEngine")
-SDK = BASE / "tools/vulkan-sdk-1.4.363.1"
-SLANGC = BASE / "tools/slang-2026.24/bin/slangc.exe"
+SDK = Path(os.environ.get("VULKAN_SDK") or str(BASE / "tools/vulkan-sdk-1.4.363.1"))
+SLANGC = Path(
+    os.environ.get("NOVA_SLANGC")
+    or os.environ.get("NOVA_SLANG")
+    or os.environ.get("SLANGC")
+    or str(BASE / "tools/slang-2026.24/bin/slangc.exe")
+)
 SPIRV_VAL = SDK / "Bin/spirv-val.exe"
 SPIRV_CROSS = SDK / "Bin/spirv-cross.exe"
 
@@ -59,7 +65,15 @@ def sanitize_glsl_es300(glsl: str, stage: str) -> str:
         text = re.sub(r"layout\s*\(\s*std140\s*,\s*binding\s*=\s*\d+\s*\)", "layout(std140)", text)
     if stage == "fragment":
         text = re.sub(r"layout\s*\(\s*binding\s*=\s*\d+\s*\)\s*", "", text)
-    return text
+    # Compact only directive-free SPIRV-Cross output after the version line.
+    # Keep original formatting if removing whitespace could join two operators.
+    version, _, body = text.partition("\n")
+    if (version != "#version 300 es" or any(token in body for token in ("#", "//", "/*", "\\"))
+            or re.search(r"[<>!=*&|+/%^-]\s+[=<>*&|/]", body)):
+        return text
+    body = " ".join(body.split())
+    body = re.sub(r"\s*([{}();,=<>?:*&|])\s*", r"\1", body)
+    return version + "\n" + body + "\n"
 
 
 def format_glsl_literal(name: str, text: str) -> str:
@@ -119,16 +133,19 @@ def build_headers() -> tuple[str, str]:
                     str(vk_spv),
                 ]
             )
-            run_checked([str(SPIRV_VAL), "--target-env", "vulkan1.3", str(vk_spv)])
-            vk_parts.append(format_spirv_array(sym, vk_spv.read_bytes()))
+            # ADR-0028: the same SPIR-V 1.3 payload runs on Vulkan 1.1 and newer.
+            vk_bytes = vk_spv.read_bytes()
+            if vk_bytes[:8] != bytes.fromhex("0302230700030100"):
+                raise RuntimeError(f"{src_name}:{entry} did not emit SPIR-V 1.3")
+            run_checked([str(SPIRV_VAL), "--target-env", "vulkan1.1", str(vk_spv)])
+            vk_parts.append(format_spirv_array(sym, vk_bytes))
             vk_parts.append("")
 
-            # 2. WebGL2 SPIR-V -> GLSL ES 3.00 (float4/float vertex inputs matching WebGL2 glVertexAttribPointer)
+            # 2. WebGL2 SPIR-V -> GLSL ES 3.00 (uvec4/uint inputs bound by WebGL2 glVertexAttribIPointer)
             run_checked(
                 [
                     str(SLANGC),
                     str(src_path),
-                    "-DNOVA_WEBGL2=1",
                     "-target",
                     "spirv",
                     "-profile",
@@ -179,6 +196,8 @@ def build_headers() -> tuple[str, str]:
                         "novaV1",
                     ]
                 )
+            if sym in ("kQuadVs", "kQuadFs"):
+                cross_cmd.extend(["--rename-interface-variable", "out" if stage == "vertex" else "in", "2", "novaV2"])
             run_checked(cross_cmd)
             glsl = sanitize_glsl_es300(gl_out.read_text(encoding="utf-8"), stage)
             gl_parts.append(format_glsl_literal(sym, glsl))

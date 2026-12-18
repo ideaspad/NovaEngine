@@ -1,6 +1,7 @@
 #pragma once
 
 #include "device/device_base.hpp"
+#include "vulkan_requirements.hpp"
 
 namespace nova::rhi {
 
@@ -12,6 +13,7 @@ struct VulkanDiagnostics {
     u32 hazards = 0;
     u32 rejectedFamilies = 0;
     u32 imageCount = 0;
+    u32 surfaceTransform = 0;
     u32 views = 0;
     u32 pipelines = 0;
     u32 imageBarriers = 0;
@@ -25,6 +27,7 @@ struct VulkanDiagnostics {
     u64 flushBytes = 0;
     bool coherent = false;
     char adapter[256]{};
+    vulkan::Startup startup{};
 };
 
 class VulkanDevice final : public DeviceBase {
@@ -66,7 +69,7 @@ private:
     void OnDeviceLostMarked(ErrorCode reason) noexcept override;
     void OnBackendDestroy(ResourceKind kind, u64 raw, u64 id) noexcept override;
     template <class HandleType, class Build>
-    Result<HandleType> Materialize(ResourceKind kind, Result<HandleType> result, Build build);
+    [[nodiscard]] Result<HandleType> Materialize(ResourceKind kind, Result<HandleType> result, Build build);
     void FailNextAllocation() noexcept;
     void OmitNextTransferDependency() noexcept;
     void SimulateDeviceLost() noexcept;

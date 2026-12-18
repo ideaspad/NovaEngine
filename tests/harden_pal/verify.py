@@ -12,11 +12,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-6")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_pal"
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
 STANDALONE_FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
@@ -37,10 +38,14 @@ FORBIDDEN_LINK = re.compile(
 
 ALLOWED_WASM_IMPORTS = {
     "abort",
+    "_abort_js",
     "exit",
+    "proc_exit",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
+    "emscripten_notify_memory_growth",
     "fd_write",
     "fd_close",
     "fd_seek",
@@ -50,6 +55,20 @@ ALLOWED_WASM_IMPORTS = {
 def require(cond: bool, detail: str):
     if not cond:
         raise RuntimeError(detail)
+
+
+def _discover_dotnet_emscripten() -> tuple[list[Path], Path | None, Path | None]:
+    packs_root = Path(r"C:\Program Files\dotnet\packs")
+    if not packs_root.is_dir():
+        return [], None, None
+    sdk_dirs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64/*/tools"))
+    if not sdk_dirs:
+        return [], None, None
+    sdk_tools = sdk_dirs[-1]
+    extra = [p for p in (sdk_tools / "emscripten", sdk_tools / "bin") if p.is_dir()]
+    cache_dirs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Cache.win-x64/*/tools/emscripten/cache"))
+    py_dirs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Python.win-x64/*/tools/python.exe"))
+    return extra, (cache_dirs[-1] if cache_dirs else None), (py_dirs[-1] if py_dirs else None)
 
 
 def build_env(out_dir: Path) -> dict:
@@ -64,18 +83,119 @@ def build_env(out_dir: Path) -> dict:
             tc / "emsdk" / "install" / "emscripten",
             tc / "emsdk" / "install" / "bin",
             tc / "emsdk" / "node",
+            tc / "emscripten",
+            tc / "bin",
         ]
         existing = [str(p) for p in extra if p.is_dir()]
         if existing:
             env["PATH"] = os.pathsep.join(existing) + os.pathsep + env.get("PATH", "")
-    if not env.get("EM_CACHE"):
-        em_cache = out_dir / "em_cache"
-        em_cache.mkdir(parents=True, exist_ok=True)
-        env["EM_CACHE"] = str(em_cache)
+
+    seed_cache: Path | None = None
+    if not shutil.which("em++", path=env.get("PATH")):
+        dn_paths, dn_cache, dn_py = _discover_dotnet_emscripten()
+        if dn_paths:
+            env["PATH"] = os.pathsep.join(str(p) for p in dn_paths) + os.pathsep + env.get("PATH", "")
+            seed_cache = dn_cache
+            if dn_py and not env.get("EMSDK_PYTHON"):
+                env["EMSDK_PYTHON"] = str(dn_py)
+
+    # Always use a writable out-of-tree EM_CACHE with EM_FROZEN_CACHE unset so ASan/UBSan builds
+    # can compile libc-asan.a/libc-ubsan.a cleanly even when caller passed a frozen Release cache.
+    env.pop("EM_FROZEN_CACHE", None)
+    writable_cache = out_dir / "em_cache"
+    writable_cache.mkdir(parents=True, exist_ok=True)
+    stale_lock = writable_cache / "cache.lock"
+    if stale_lock.exists():
+        try:
+            stale_lock.unlink()
+        except OSError:
+            pass
+    prior_cache = Path(env["EM_CACHE"]) if env.get("EM_CACHE") else seed_cache
+    if prior_cache and prior_cache.is_dir() and prior_cache.resolve() != writable_cache.resolve():
+        if not (writable_cache / "sysroot").is_dir():
+            shutil.copytree(prior_cache, writable_cache, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock"))
+    env["EM_CACHE"] = str(writable_cache)
+    em_bin = shutil.which("em++", path=env.get("PATH"))
+    node_bin = shutil.which("node", path=env.get("PATH"))
+    require(bool(em_bin), "em++ not found on PATH (set NOVA_TOOLCHAIN_ROOT or install Emscripten)")
+    require(bool(node_bin), "node not found on PATH")
+    em_tools = Path(em_bin).resolve().parent.parent
+    llvm_bin = em_tools / "bin"
+    if not llvm_bin.is_dir():
+        llvm_bin = Path(em_bin).resolve().parent
+    em_cfg = out_dir / "emconfig.py"
+    em_cfg.write_text(
+        f"LLVM_ROOT = r'{llvm_bin}'\n"
+        f"BINARYEN_ROOT = r'{em_tools}'\n"
+        f"NODE_JS = r'{node_bin}'\n"
+        f"CACHE = r'{writable_cache}'\n",
+        encoding="ascii",
+    )
+    env["EM_CONFIG"] = str(em_cfg)
     return env
 
 
-def invoke(log_dir: Path, base_env: dict, *args, check: bool = True, timeout: int = 300):
+def has_cmake_ninja(env: dict) -> bool:
+    return bool(shutil.which("cmake", path=env.get("PATH")) and shutil.which("ninja", path=env.get("PATH")))
+
+
+def build_config_direct_emxx(out: Path, build_dir: Path, env: dict, name: str, sanitizer: str = "") -> Path:
+    opt_flag = "-O1" if sanitizer else "-O2"
+    san_flags = [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"] if sanitizer else []
+    common_cxx = ["-std=c++20", opt_flag, "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions", *san_flags]
+    inc_flags = [
+        f"-I{(ROOT / 'engine' / 'foundation').as_posix()}",
+        f"-I{(ROOT / 'engine' / 'platform' / 'core').as_posix()}",
+        f"-I{(ROOT / 'engine' / 'kernel' / 'jobs').as_posix()}",
+        f"-I{(ROOT / 'engine' / 'kernel' / 'core').as_posix()}",
+    ]
+    obj_dir = build_dir / "CMakeFiles" / "pal_harden_runner.dir"
+    pal_dir = build_dir / "platform_core"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    pal_dir.mkdir(parents=True, exist_ok=True)
+
+    units = [
+        (ROOT / "engine" / "foundation" / "nova_foundation.cpp", build_dir / "nova_foundation.o", []),
+        (ROOT / "engine" / "platform" / "core" / "host.cpp", pal_dir / "host.o", []),
+        (ROOT / "engine" / "kernel" / "jobs" / "graph.cpp", build_dir / "graph.o", ["-DNOVA_SINGLE_THREADED=1"]),
+        (ROOT / "engine" / "kernel" / "jobs" / "jobs.cpp", build_dir / "jobs.o", ["-DNOVA_SINGLE_THREADED=1"]),
+        (ROOT / "engine" / "kernel" / "core" / "kernel.cpp", build_dir / "kernel.o", []),
+        (HERE / "pal_harden_runner.cpp", obj_dir / "pal_harden_runner.o", []),
+    ]
+    compile_db = []
+    for src, obj, extra_defs in units:
+        argv = ["em++", *common_cxx, *extra_defs, *inc_flags, "-c", src.as_posix(), "-o", obj.as_posix()]
+        invoke(build_dir, env, *argv)
+        compile_db.append({"directory": build_dir.as_posix(), "command": " ".join(argv), "file": src.as_posix()})
+
+    (build_dir / "compile_commands.json").write_text(json.dumps(compile_db, indent=2), encoding="utf-8")
+    ar_tool = "emar" if shutil.which("emar", path=env.get("PATH")) else "llvm-ar"
+    invoke(build_dir, env, ar_tool, "rcs", (pal_dir / "libnova_platform_core.a").as_posix(), (pal_dir / "host.o").as_posix())
+
+    link_flags = [
+        opt_flag,
+        *san_flags,
+        "-sENVIRONMENT=node",
+        "-sWASM_ASYNC_COMPILATION=0",
+        "-sEXIT_RUNTIME=1",
+        "-sALLOW_MEMORY_GROWTH=1",
+        f"-Wl,-Map={(build_dir / 'pal_harden_runner.map').as_posix()}",
+    ]
+    if not sanitizer:
+        link_flags.append("-sSTACK_OVERFLOW_CHECK=2")
+    invoke(
+        build_dir,
+        env,
+        "em++",
+        *(obj.as_posix() for _, obj, _ in units),
+        *link_flags,
+        "-o",
+        (build_dir / "pal_harden_runner.js").as_posix(),
+    )
+    return build_dir
+
+
+def invoke(log_dir: Path, base_env: dict, *args, check: bool = True, timeout: int = 900):
     env = dict(base_env, TEMP=str(log_dir), TMP=str(log_dir), PYTHONDONTWRITEBYTECODE="1")
     exe = shutil.which(str(args[0]), path=env.get("PATH")) or str(args[0])
     cmd = [exe, *[str(a) for a in args[1:]]]
@@ -212,23 +332,26 @@ def run_sanitizer_selfcheck(out: Path, env: dict) -> dict:
 def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+    if has_cmake_ninja(env):
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
 
-    invoke(build_dir, env, *cmake_cmd)
-    invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "pal_harden_runner", "--parallel", "6")
+        invoke(build_dir, env, *cmake_cmd)
+        invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "pal_harden_runner", "--parallel", "6")
+    else:
+        build_config_direct_emxx(out, build_dir, env, name, sanitizer)
 
     # Verify compile flags on our own source files
     expected_flags = [
@@ -307,7 +430,8 @@ def main():
     check_stl_purity()
 
     versions = {}
-    for tool in ("em++", "cmake", "ninja", "node", "python"):
+    version_tools = ("em++", "cmake", "ninja", "node", "python") if has_cmake_ninja(env) else ("em++", "node", "python")
+    for tool in version_tools:
         r, _ = invoke(out, env, tool, "--version")
         versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
 

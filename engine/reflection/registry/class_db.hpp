@@ -69,6 +69,7 @@ public:
         TypeID id = kInvalidTypeId;
         uint64_t generation = 0;
         const TypeInfo* info = nullptr;
+        const ClassDB* owner = nullptr;
     };
 
     [[nodiscard]] AllocatorContext Allocator() const noexcept { return m_allocator; }

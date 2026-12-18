@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "test_harness.hpp"
+#include "../foundation.hpp"
 #include "../accounting/memory_accounting.hpp"
 
 namespace nova::test {
@@ -79,6 +80,14 @@ void DomainAccountingParentRollup(TestContext& context) {
     }
     NOVA_CHECK(context, allValid);
     NOVA_CHECK(context, limited.CreateDomain("overflow") == kInvalidMemoryDomain);
+    constexpr MemoryDomainId limit = static_cast<MemoryDomainId>(MemoryAccounting::kMaxDomains);
+    NOVA_CHECK(context, limited.OnAllocate(limit - 1u, 8u, 8u));
+    NOVA_CHECK(context, !limited.OnAllocate(limit, 1u, 1u));
+    NOVA_CHECK(context, !limited.OnFree(kInvalidMemoryDomain, 8u, 8u, false));
+    NOVA_CHECK(context, limited.ParentOf(limit) == kInvalidMemoryDomain);
+    NOVA_CHECK(context, limited.Stats(kInvalidMemoryDomain).activeBytes == 0u);
+    NOVA_CHECK(context, limited.Global().activeBytes == 8u);
+    NOVA_CHECK(context, limited.OnFree(limit - 1u, 8u, 8u, false));
 }
 
 void SameInstantGlobalPeakAndDeferredReload(TestContext& context) {
@@ -215,6 +224,49 @@ void FailureDiagnosticsPreallocated(TestContext& context) {
     NOVA_CHECK(context, accounting.Stats(root).activeBytes == 64);
 }
 
+void AccountingLockQuiescentCopyAndSession(TestContext& context) {
+    MemoryAccounting original;
+    const MemoryDomainId root = original.CreateDomain("root");
+    const MemoryDomainId child = original.CreateDomain("child", root);
+    NOVA_CHECK(context, original.OnAllocate(child, 128, 128));
+    NOVA_CHECK(context, original.OnAllocateFailed(child, 512, 32, ErrorCode::OutOfMemory));
+
+    // Quiescent copy construction & copy assignment must leave the new ledger's
+    // atomic Guard lock unlocked and independently usable.
+    MemoryAccounting copied(original);
+    NOVA_CHECK(context, copied.DomainCount() == 2);
+    NOVA_CHECK(context, copied.Stats(child).activeBytes == 128 && copied.Stats(root).activeBytes == 128);
+    NOVA_CHECK(context, copied.FailureRecordCount() == 1);
+    NOVA_CHECK(context, copied.OnAllocate(child, 64, 64));
+    NOVA_CHECK(context, copied.Stats(child).activeBytes == 192 && original.Stats(child).activeBytes == 128);
+    NOVA_CHECK(context, copied.OnFree(child, 192, 192, false));
+    NOVA_CHECK(context, copied.Global().activeBytes == 0 && copied.Global().peakActiveBytes == 192);
+
+    MemoryAccounting assigned;
+    assigned = original;
+    NOVA_CHECK(context, assigned.Stats(child).activeBytes == 128);
+    NOVA_CHECK(context, assigned.OnFree(child, 128, 128, false));
+    NOVA_CHECK(context, assigned.Global().activeBytes == 0);
+
+    // TrackedMemorySession is exposed via foundation.hpp umbrella header.
+    HeapAllocator heap;
+    MemoryAccounting sessionLedger;
+    const MemoryDomainId sRoot = sessionLedger.CreateDomain("s_root");
+    const MemoryDomainId sLeaf = sessionLedger.CreateDomain("s_leaf", sRoot);
+    TrackedMemorySession session(sessionLedger, heap.Context());
+    void* block = session.Allocate(sLeaf, 48, 16, 100);
+    NOVA_CHECK(context, block != nullptr);
+    TrackedMemorySnapshot snap{};
+    session.CopySnapshot(snap);
+    NOVA_CHECK(context, snap.global.activeBytes == 48 && snap.domains[sRoot].activeBytes == 48 &&
+                            snap.trust.GlobalTrusted() && snap.DomainTrusted(sLeaf));
+    TrackedMemorySnapshot oversizedSnap{};
+    oversizedSnap.domainCount = MemoryAccounting::kMaxDomains + 8;
+    NOVA_CHECK(context, !oversizedSnap.DomainTrusted(static_cast<MemoryDomainId>(MemoryAccounting::kMaxDomains)));
+    NOVA_CHECK(context, session.Release(sLeaf, block, 48, 16, 200) == TrackedRelease::Released);
+    NOVA_CHECK(context, sessionLedger.Global().activeBytes == 0 && heap.ActiveCount() == 0);
+}
+
 } // namespace
 
 void RunAccountingTests(TestContext& context) {
@@ -222,6 +274,7 @@ void RunAccountingTests(TestContext& context) {
     RunCase(context, "STAT-02 same-instant global peak and deferred reload", SameInstantGlobalPeakAndDeferredReload);
     RunCase(context, "STAT-02 overflow/underflow rejection leaves state intact", AccountingOverflowUnderflowNoMutation);
     RunCase(context, "STAT-03 preallocated failure diagnostics", FailureDiagnosticsPreallocated);
+    RunCase(context, "STAT-04 atomic backoff lock quiescent copy and tracked session", AccountingLockQuiescentCopyAndSession);
 }
 
 } // namespace nova::test

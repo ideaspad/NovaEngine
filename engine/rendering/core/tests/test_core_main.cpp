@@ -397,12 +397,14 @@ void Pass02AttachmentReadsAndDisabledClear(TestContext& context) {
         if (buffer.IsOk()) {
             rhi::CommandStreamReader reader = buffer.Value().Reader();
             rhi::CommandRecordView record;
+            NOVA_CHECK(context, reader.Next(record) && record.op == rhi::CommandOp::Barriers);
             NOVA_CHECK(context, reader.Next(record) && record.op == rhi::CommandOp::BeginRenderPass);
             const rhi::CommandBeginRenderPassPayload* begin = record.TryAs<rhi::CommandBeginRenderPassPayload>();
             NOVA_CHECK(context, begin != nullptr && begin->colorCount == 1 &&
                                        begin->colorAttachments[0].loadOp == rhi::LoadOp::Clear &&
                                        begin->colorAttachments[0].storeOp == rhi::StoreOp::Store);
             NOVA_CHECK(context, reader.Next(record) && record.op == rhi::CommandOp::EndRenderPass);
+            NOVA_CHECK(context, reader.Next(record) && record.op == rhi::CommandOp::Barriers);
             NOVA_CHECK(context, reader.Next(record) && record.op == rhi::CommandOp::BeginRenderPass);
             begin = record.TryAs<rhi::CommandBeginRenderPassPayload>();
             NOVA_CHECK(context, begin != nullptr && begin->colorAttachments[0].loadOp == rhi::LoadOp::Load);
@@ -563,7 +565,7 @@ void Pass03OffscreenAndFeedback(TestContext& context) {
         Result<rhi::CommandBuffer> buffer = encoder.Finish();
         NOVA_CHECK(context, buffer.IsOk());
         if (buffer.IsOk()) {
-            NOVA_CHECK(context, buffer.Value().CommandCount() == 2 &&
+            NOVA_CHECK(context, buffer.Value().CommandCount() == 4 &&
                                        buffer.Value().Barriers().Size() == 3);
             if (buffer.Value().Barriers().Size() == 3) {
                 const rhi::Barrier& colorToSample = buffer.Value().Barriers()[2];
@@ -764,7 +766,7 @@ void Pass04ViewportScalingAndZeroArea(TestContext& context) {
         ctx.encoder = &resumedEncoder;
         NOVA_CHECK(context, pipeline.Render(ctx).IsOk());
         NOVA_CHECK(context, pipeline.LastExecutedPassCount() == 1 && clearPass.executeCount == 1 &&
-                                   pipeline.RenderCount() == 1 && resumedEncoder.CommandCount() == 2);
+                                   pipeline.RenderCount() == 1 && resumedEncoder.CommandCount() == 3);
         Result<rhi::CommandBuffer> resumedBuffer = resumedEncoder.Finish();
         NOVA_CHECK(context, resumedBuffer.IsOk() &&
                                    device->Submit(resumedBuffer.Value()).IsOk());
@@ -1340,9 +1342,9 @@ void C0902ReverseChecksAndNegativeRejections(TestContext& context) {
         // 3. Same texture handle, DIFFERENT subresource (mip 1 bound as attachment while mip 0 declared) -> REJECTED!
         {
             struct AttData {
-                rhi::TextureViewHandle view;
-                rhi::LoadOp loadOp;
-                rhi::StoreOp storeOp;
+                rhi::TextureViewHandle view{};
+                rhi::LoadOp loadOp = rhi::LoadOp::Clear;
+                rhi::StoreOp storeOp = rhi::StoreOp::Store;
             };
             AttData data{viewMip1Layer0, rhi::LoadOp::Clear, rhi::StoreOp::Store};
             CustomExecPass mipMismatch("MipAttachmentMismatch", PassSlot::PreWorld2D);
@@ -1429,10 +1431,10 @@ void C0902ReverseChecksAndNegativeRejections(TestContext& context) {
                             .Value();
 
             struct DrawData {
-                rhi::TextureViewHandle rtView;
-                rhi::RenderPipelineHandle pipe;
-                rhi::BindGroupHandle bg;
-                rhi::u32 dynOffset;
+                rhi::TextureViewHandle rtView{};
+                rhi::RenderPipelineHandle pipe{};
+                rhi::BindGroupHandle bg{};
+                rhi::u32 dynOffset = 0u;
             };
             DrawData dd{targetView, rpo, bgLayer1, 0u};
 
@@ -1514,11 +1516,11 @@ void C0902ReverseChecksAndNegativeRejections(TestContext& context) {
             const rhi::BufferHandle dstBuf = device->CreateBuffer(bdesc).Value();
 
             struct CopyData {
-                rhi::BufferHandle src;
-                rhi::BufferHandle dst;
-                rhi::TextureHandle tex;
-                bool doTexCopy;
-                u32 mip;
+                rhi::BufferHandle src{};
+                rhi::BufferHandle dst{};
+                rhi::TextureHandle tex{};
+                bool doTexCopy = false;
+                u32 mip = 0u;
             };
             CopyData cd{srcBuf, dstBuf, tex, false, 1u};
             CountingUsagePass seedBuf("SeedBuf", PassSlot::PreWorld2D);
@@ -1920,7 +1922,8 @@ void C0904DeferredAndSegmentedPartialSubmitFailure(TestContext& context) {
             auto preSubmit = [](u32 segIdx, void* ud) noexcept -> Result<void> {
                 InjectCtx* ic = static_cast<InjectCtx*>(ud);
                 if (ic->injectSecond && segIdx == 1u) {
-                    ic->dev->SimulateNextSubmitPartialFailure(1u, ErrorCode::InternalError);
+                    // Command 0 in cmd1 is CommandOp::Barriers; command 1 is BeginRenderPass(finalRt).
+                    ic->dev->SimulateNextSubmitPartialFailure(2u, ErrorCode::InternalError);
                 }
                 return Result<void>::Success();
             };
@@ -1979,6 +1982,1197 @@ void C0904DeferredAndSegmentedPartialSubmitFailure(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+struct FlexibleG08Pass final : IRenderPass {
+    const char* name = "Flex";
+    PassSlot slot = PassSlot::World2DOpaque;
+    bool enabled = true;
+    PassFlags passFlags = PassFlags::None;
+    bool provideRenderPassDesc = false;
+    RenderPassAttachmentDesc rpDesc{};
+    PassUsage usages[8]{};
+    u32 usageCount = 0u;
+    Result<void> (*execFn)(RenderContext&, void*) noexcept = nullptr;
+    void* userData = nullptr;
+    mutable u32 executeCount = 0u;
+
+    FlexibleG08Pass(const char* passName, PassSlot passSlot, PassFlags flags = PassFlags::None) noexcept
+        : name(passName), slot(passSlot), passFlags(flags) {}
+
+    void ClearUsages() noexcept { usageCount = 0u; }
+    void AddUsage(const PassUsage& u) noexcept {
+        if (usageCount < 8u) {
+            usages[usageCount++] = u;
+        }
+    }
+
+    [[nodiscard]] StringView Name() const override { return StringView(name); }
+    [[nodiscard]] PassSlot Slot() const override { return slot; }
+    [[nodiscard]] bool IsEnabled(const RenderContext&) const override { return enabled; }
+    [[nodiscard]] PassFlags Flags(const RenderContext&) const override { return passFlags; }
+    [[nodiscard]] bool DescribeRenderPass(const RenderContext&, RenderPassAttachmentDesc& outDesc) const override {
+        if (!provideRenderPassDesc) {
+            return false;
+        }
+        outDesc = rpDesc;
+        return true;
+    }
+    [[nodiscard]] Result<void> DescribeUses(const RenderContext&, PassUsageList& out) const override {
+        for (u32 i = 0; i < usageCount; ++i) {
+            const Result<void> s = out.Add(usages[i]);
+            if (s.IsErr()) {
+                return s;
+            }
+        }
+        return Result<void>::Success();
+    }
+    [[nodiscard]] Result<void> Execute(RenderContext& ctx) override {
+        ++executeCount;
+        if (execFn != nullptr) {
+            return execFn(ctx, userData);
+        }
+        return Result<void>::Success();
+    }
+};
+
+void G0801DeadBranchCullingAndSideEffects(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        Unique<rhi::NullDevice> device = std::move(created.Value());
+
+        rhi::TextureHandle transientA{};
+        rhi::TextureViewHandle transientAView{};
+        rhi::TextureHandle blurXTex{};
+        rhi::TextureViewHandle blurXView{};
+        rhi::TextureHandle blurYTex{};
+        rhi::TextureViewHandle blurYView{};
+        rhi::TextureHandle finalRt{};
+        rhi::TextureViewHandle finalRtView{};
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, transientA, transientAView));
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, blurXTex, blurXView));
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, blurYTex, blurYView));
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, finalRt, finalRtView));
+
+        rhi::BufferDesc uploadBufDesc{};
+        uploadBufDesc.size = 256u;
+        uploadBufDesc.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
+        uploadBufDesc.memory = rhi::MemoryType::CPUToGPU;
+        const rhi::BufferHandle deadOnlyBuf = device->CreateBuffer(uploadBufDesc).Value();
+
+        // 1. Minimal counterexample (docs/renderer-2d.md sec.4):
+        //    Pass 0 (cullable) clears transientA, Pass 1 (cullable) clears transientA (WAW overwrite, no load),
+        //    Pass 2 (PresentBlit side-effect) samples transientA -> Pass 0 MUST be culled!
+        {
+            FlexibleG08Pass p0("DeadProducer", PassSlot::PreWorld2D, PassFlags::AllowCulling);
+            p0.AddUsage(PassUsage::TransientColorAttachmentClear(transientA.value));
+            p0.AddUsage(PassUsage::BufferRead(deadOnlyBuf.value, rhi::PipelineStage::FragmentShader,
+                                              rhi::AccessFlags::UniformRead, 0u, 64u));
+
+            FlexibleG08Pass p1("LiveOverwriter", PassSlot::World2DOpaque, PassFlags::AllowCulling);
+            p1.AddUsage(PassUsage::TransientColorAttachmentClear(transientA.value));
+
+            FlexibleG08Pass p2("PresentRoot", PassSlot::PresentBlit, PassFlags::HasSideEffect);
+            p2.AddUsage(PassUsage::SampledTextureRead(transientA.value));
+            p2.AddUsage(PassUsage::ColorAttachmentClear(finalRt.value));
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p0).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p1).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p2).IsOk());
+
+            uint8_t uploadBytes[64]{};
+            for (size_t i = 0; i < 64u; ++i) uploadBytes[i] = static_cast<uint8_t>(i + 1u);
+            PlannedBufferUpload deadUpload{};
+            deadUpload.buffer = deadOnlyBuf;
+            deadUpload.offset = 0u;
+            deadUpload.bytes = Span<const rhi::u8>(uploadBytes, 64u);
+            deadUpload.beforePassIndex = 0u;
+            deadUpload.exclusiveToPass = true;
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            rhi::CommandBuffer cmd{};
+            FrameSegmentSpec seg{0u, 3u, &enc, &cmd};
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(&deadUpload, 1u);
+            ctx.enableDeadPassCulling = true;
+
+            const rhi::u64 uploadsBefore = device->Stats().uploadBytes;
+            SegmentedSubmitResult res{};
+            NOVA_CHECK(context,
+                       pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr, nullptr, res)
+                               .IsOk());
+            NOVA_CHECK(context, res.allSucceeded && p0.executeCount == 0u && p1.executeCount == 1u &&
+                                       p2.executeCount == 1u);
+            NOVA_CHECK(context, pipe.LastPlanStats().culledPassCount == 1u &&
+                                       pipe.LastPlanStats().livePassCount == 2u &&
+                                       pipe.LastPlanStats().skippedPlannedUploadCount == 1u);
+            // Exclusive planned upload for culled pass MUST be skipped (0 WriteBuffer bytes)!
+            NOVA_CHECK(context, device->Stats().uploadBytes == uploadsBefore);
+
+            // When Pass 1 switches from Clear -> Load on transientA, Pass 0 becomes live (RAW consumer)!
+            p1.ClearUsages();
+            p1.AddUsage(PassUsage::TransientColorAttachmentLoad(transientA.value));
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 1u;
+            SegmentedSubmitResult loadRes{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, loadRes)
+                                        .IsOk());
+            NOVA_CHECK(context, loadRes.allSucceeded && p0.executeCount == 1u && p1.executeCount == 2u &&
+                                       p2.executeCount == 2u);
+            NOVA_CHECK(context, pipe.LastPlanStats().culledPassCount == 0u &&
+                                       pipe.LastPlanStats().livePassCount == 3u &&
+                                       pipe.LastPlanStats().skippedPlannedUploadCount == 0u);
+            NOVA_CHECK(context, device->Stats().uploadBytes == uploadsBefore + 64u);
+
+            // Intra-pass conflict (feedback loop) inside a DEAD cullable pass MUST STILL be rejected BEFORE culling!
+            p1.ClearUsages();
+            p1.AddUsage(PassUsage::TransientColorAttachmentClear(transientA.value));
+            p1.AddUsage(PassUsage::SampledTextureRead(transientA.value));
+            p2.enabled = false; // Even with root disabled (p1 would be culled), feedback loop MUST fail!
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 2u;
+            ctx.plannedUploads = {};
+            SegmentedSubmitResult deadFbRes{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, deadFbRes)
+                                        .Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, pipe.LastFailedPassName() == StringView("LiveOverwriter"));
+        }
+
+        // 2. Popup Blur chain (Path B): BlurX -> BlurY -> UI.
+        //    When UI samples BlurY, both kept; when UI stops sampling BlurY, both culled;
+        //    side-effect / readback / non-cullable passes are NEVER culled.
+        {
+            FlexibleG08Pass blurX("PopupBlurX", PassSlot::PostProcess, PassFlags::AllowCulling);
+            blurX.AddUsage(PassUsage::TransientColorAttachmentClear(blurXTex.value));
+
+            FlexibleG08Pass blurY("PopupBlurY", PassSlot::PostProcess, PassFlags::AllowCulling);
+            blurY.AddUsage(PassUsage::SampledTextureRead(blurXTex.value));
+            blurY.AddUsage(PassUsage::TransientColorAttachmentClear(blurYTex.value));
+
+            FlexibleG08Pass ui("ScreenUI", PassSlot::ScreenCanvasUI, PassFlags::HasSideEffect);
+            ui.AddUsage(PassUsage::SampledTextureRead(blurYTex.value));
+            ui.AddUsage(PassUsage::ColorAttachmentClear(finalRt.value));
+
+            FlexibleG08Pass readbackPass("ReadbackRoot", PassSlot::Overlay,
+                                         PassFlags::AllowCulling | PassFlags::Readback);
+            readbackPass.AddUsage(PassUsage::ReadbackTextureRead(finalRt.value));
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&blurX).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&blurY).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&ui).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&readbackPass).IsOk());
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            ctx.enableDeadPassCulling = true;
+
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, blurX.executeCount == 1u && blurY.executeCount == 1u && ui.executeCount == 1u &&
+                                       readbackPass.executeCount == 1u && pipe.LastPlanStats().culledPassCount == 0u);
+
+            // UI stops sampling BlurY -> BlurY AND BlurX both culled, UI + ReadbackRoot NEVER culled!
+            ui.ClearUsages();
+            ui.AddUsage(PassUsage::ColorAttachmentClear(finalRt.value));
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 1u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, blurX.executeCount == 1u && blurY.executeCount == 1u && ui.executeCount == 2u &&
+                                       readbackPass.executeCount == 2u && pipe.LastPlanStats().culledPassCount == 2u &&
+                                       pipe.LastPlanStats().livePassCount == 2u);
+
+            // Control: enableDeadPassCulling = false keeps BlurX and BlurY alive.
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 2u;
+            ctx.enableDeadPassCulling = false;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, blurX.executeCount == 2u && blurY.executeCount == 2u &&
+                                       pipe.LastPlanStats().culledPassCount == 0u);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void G0802PlannedUploadsPreflightAndVersions(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        Unique<rhi::NullDevice> device = std::move(created.Value());
+
+        rhi::TextureHandle rt0{};
+        rhi::TextureViewHandle rt0View{};
+        rhi::TextureHandle rt1{};
+        rhi::TextureViewHandle rt1View{};
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 32, 32, rt0, rt0View));
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 32, 32, rt1, rt1View));
+
+        rhi::BufferDesc buf4kDesc{};
+        buf4kDesc.size = 4096u;
+        buf4kDesc.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        buf4kDesc.memory = rhi::MemoryType::CPUToGPU;
+        const rhi::BufferHandle buf4k = device->CreateBuffer(buf4kDesc).Value();
+        const rhi::BufferHandle seg1Buf = device->CreateBuffer(buf4kDesc).Value();
+
+        uint8_t data48[48]{};
+        for (size_t i = 0; i < 48u; ++i) data48[i] = static_cast<uint8_t>(0xA0u + (i & 0x3Fu));
+
+        // 1. 4 KiB buffer + planned write [0, 48):
+        //    - Pass reading [0, 96) MUST be rejected BEFORE any WriteBuffer or Submit (0 writes, 0 submits, version=0).
+        //    - Pass reading [0, 48) succeeds and advances ContentVersion ONLY on successful commit!
+        {
+            FlexibleG08Pass readerPass("Read4k", PassSlot::World2DOpaque);
+            readerPass.AddUsage(PassUsage::BufferRead(buf4k.value, rhi::PipelineStage::VertexShader,
+                                                      rhi::AccessFlags::UniformRead, 0u, 96u));
+            readerPass.AddUsage(PassUsage::ColorAttachmentClear(rt0.value));
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&readerPass).IsOk());
+            NOVA_CHECK(context, pipe.ContentVersion(rhi::ResourceKind::Buffer, buf4k.value) == 0u);
+
+            PlannedBufferUpload upload48{};
+            upload48.buffer = buf4k;
+            upload48.offset = 0u;
+            upload48.bytes = Span<const rhi::u8>(data48, 48u);
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            rhi::CommandBuffer cmd{};
+            FrameSegmentSpec seg{0u, 1u, &enc, &cmd};
+
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.preflightHandle = device->GetPreflightHandle();
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(&upload48, 1u);
+
+            const rhi::u64 writesBefore = device->Stats().uploadBytes;
+            const rhi::u64 submitsBefore = device->Stats().submissionsSucceeded;
+            SegmentedSubmitResult bad96{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, bad96)
+                                        .Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, readerPass.executeCount == 0u && device->Stats().uploadBytes == writesBefore &&
+                                       device->Stats().submissionsSucceeded == submitsBefore &&
+                                       pipe.ContentVersion(rhi::ResourceKind::Buffer, buf4k.value) == 0u);
+
+            // Empty placeholder / null data / OOB planned uploads -> rejected with 0 writes.
+            PlannedBufferUpload emptyUp{};
+            emptyUp.buffer = buf4k;
+            emptyUp.offset = 0u;
+            emptyUp.bytes = Span<const rhi::u8>();
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(&emptyUp, 1u);
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            SegmentedSubmitResult badEmpty{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, badEmpty)
+                                        .Code() == ErrorCode::InvalidArgument);
+            NOVA_CHECK(context, device->Stats().uploadBytes == writesBefore);
+
+            PlannedBufferUpload oobUp{};
+            oobUp.buffer = buf4k;
+            oobUp.offset = 4080u;
+            oobUp.bytes = Span<const rhi::u8>(data48, 48u);
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(&oobUp, 1u);
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            SegmentedSubmitResult badOob{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, badOob)
+                                        .Code() == ErrorCode::InvalidArgument);
+            NOVA_CHECK(context, device->Stats().uploadBytes == writesBefore);
+
+            // Shrink read to [0, 48) -> succeeds! Deferred Render() must NOT advance version until CommitFrameSubmission.
+            readerPass.ClearUsages();
+            readerPass.AddUsage(PassUsage::BufferRead(buf4k.value, rhi::PipelineStage::VertexShader,
+                                                      rhi::AccessFlags::UniformRead, 0u, 48u));
+            readerPass.AddUsage(PassUsage::ColorAttachmentClear(rt0.value));
+
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.encoder = &enc;
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(&upload48, 1u);
+            ctx.deferStateCommit = true;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, pipe.ContentVersion(rhi::ResourceKind::Buffer, buf4k.value) == 0u &&
+                                       pipe.ContentVersion(rhi::ResourceKind::Texture, rt0.value) == 0u);
+            pipe.AbortFrameSubmission();
+            NOVA_CHECK(context, pipe.ContentVersion(rhi::ResourceKind::Buffer, buf4k.value) == 0u);
+
+            // ExecuteSegmentedFrame with DevicePreflightHandle -> writes 48B, submits, advances ContentVersion!
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.deferStateCommit = false;
+            ctx.frameIndex = 2u;
+            SegmentedSubmitResult good48{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, good48)
+                                        .IsOk());
+            NOVA_CHECK(context, good48.allSucceeded && good48.succeededPlannedUploads == 1u &&
+                                       device->Stats().uploadBytes == writesBefore + 48u &&
+                                       pipe.ContentVersion(rhi::ResourceKind::Buffer, buf4k.value) == 1u &&
+                                       pipe.ContentVersion(rhi::ResourceKind::Texture, rt0.value) == 1u);
+
+            // A structural cache hit must expose this frame's initial versions.
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(&seg, 1u), nullptr,
+                                                           nullptr, good48).IsOk());
+            NOVA_CHECK(context, pipe.LastPlanStats().cacheHit && pipe.CompiledLifetimes().Size() == 2u);
+            for (const ResourceLifetimeEntry& entry : pipe.CompiledLifetimes()) {
+                NOVA_CHECK(context, entry.contentVersion == 1u && pipe.ContentVersion(entry.kind, entry.handle) == 2u);
+            }
+        }
+
+        // 2. Two-segment frame where Segment 1 fails Submit:
+        //    Segment 0's planned upload + rt0 advance ContentVersion and stay valid;
+        //    Segment 1's rt1 does NOT advance ContentVersion and is invalidated!
+        {
+            const rhi::BufferHandle bufS0 = device->CreateBuffer(buf4kDesc).Value();
+            const rhi::BufferHandle bufS1 = device->CreateBuffer(buf4kDesc).Value();
+
+            ClearColorPass p0("Seg0Clear", PassSlot::PreWorld2D, rt0.value, rt0View);
+            ClearColorPass p1("Seg1Clear", PassSlot::World2DOpaque, rt1.value, rt1View);
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p0).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p1).IsOk());
+
+            PlannedBufferUpload ups[2]{};
+            ups[0].buffer = bufS0;
+            ups[0].offset = 0u;
+            ups[0].bytes = Span<const rhi::u8>(data48, 48u);
+            ups[0].segmentIndex = 0u;
+            ups[1].buffer = bufS1;
+            ups[1].offset = 0u;
+            ups[1].bytes = Span<const rhi::u8>(data48, 48u);
+            ups[1].segmentIndex = 1u;
+
+            CommandEncoder enc0 = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            CommandEncoder enc1 = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            rhi::CommandBuffer cmd0{};
+            rhi::CommandBuffer cmd1{};
+            FrameSegmentSpec segs[2]{
+                    {0u, 1u, &enc0, &cmd0},
+                    {1u, 1u, &enc1, &cmd1},
+            };
+
+            auto preSubmit = [](u32 segIdx, void* ud) noexcept -> Result<void> {
+                auto* dev = static_cast<rhi::NullDevice*>(ud);
+                if (segIdx == 1u) {
+                    dev->SimulateNextSubmitPartialFailure(2u, ErrorCode::InternalError);
+                }
+                return Result<void>::Success();
+            };
+
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.preflightHandle = device->GetPreflightHandle();
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(ups, 2u);
+            SegmentedSubmitResult segRes{};
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(segs, 2u), preSubmit,
+                                                           device.Get(), segRes)
+                                        .Code() == ErrorCode::InternalError);
+            NOVA_CHECK(context, segRes.succeededSegments == 1u && segRes.failedSegmentIndex == 1u &&
+                                       segRes.succeededPlannedUploads == 2u && segRes.lastValidPrefixToken.IsValid());
+            // Segment 0 committed version == 1; Segment 1's rt1 remained at 0 and invalidated!
+            NOVA_CHECK(context, pipe.ContentVersion(rhi::ResourceKind::Texture, rt0.value) == 1u &&
+                                       pipe.ContentVersion(rhi::ResourceKind::Texture, rt1.value) == 0u &&
+                                       pipe.ContentVersion(rhi::ResourceKind::Buffer, bufS0.value) == 1u);
+            const Result<rhi::ResourceSnapshot> rt1Snap =
+                    pipe.StateTracker().Query(rhi::ResourceKind::Texture, rt1.value);
+            NOVA_CHECK(context, rt1Snap.IsOk() && !rt1Snap.Value().contentsValid);
+            NOVA_CHECK(context, pipe.ContentVersion(rhi::ResourceKind::Buffer, bufS1.value) == 1u);
+        }
+
+        // 3. A future segment cannot initialize a read by an earlier segment. Even without
+        // a device preflight hook the graph must reject bad schedules before recording.
+        {
+            FlexibleG08Pass reader("EarlyRead", PassSlot::PreWorld2D);
+            reader.AddUsage(PassUsage::BufferRead(seg1Buf.value, rhi::PipelineStage::VertexShader,
+                                                  rhi::AccessFlags::UniformRead, 0u, 48u));
+            reader.AddUsage(PassUsage::ColorAttachmentClear(rt0.value));
+            ClearColorPass second("LaterClear", PassSlot::World2DOpaque, rt1.value, rt1View);
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&reader).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&second).IsOk());
+            PlannedBufferUpload ups[2]{};
+            ups[0].buffer = seg1Buf;
+            ups[0].bytes = Span<const rhi::u8>(data48, 48u);
+            ups[0].segmentIndex = 1u;
+            ups[1] = ups[0];
+            ups[1].segmentIndex = 0u;
+            CommandEncoder encoders[2]{};
+            rhi::CommandBuffer cmds[2]{};
+            const FrameSegmentSpec segs[2]{{0u, 1u, &encoders[0], &cmds[0]}, {1u, 1u, &encoders[1], &cmds[1]}};
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            SegmentedSubmitResult result{};
+            const rhi::u64 bytesBefore = device->Stats().uploadBytes;
+            const rhi::u64 submitsBefore = device->Stats().submissionsSucceeded;
+            auto run = [&](size_t count) {
+                for (CommandEncoder& encoder : encoders) {
+                    NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), {}).IsOk());
+                }
+                ctx.plannedUploads = Span<const PlannedBufferUpload>(ups, count);
+                return pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(segs, 2u), nullptr, nullptr, result);
+            };
+            NOVA_CHECK(context, run(1u).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, run(2u).Code() == ErrorCode::InvalidArgument);
+            ups[0].segmentIndex = 2u;
+            NOVA_CHECK(context, run(1u).Code() == ErrorCode::InvalidArgument);
+            ups[0].segmentIndex = 0u;
+            ups[0].exclusiveToPass = true;
+            ups[0].beforePassIndex = 2u;
+            NOVA_CHECK(context, run(1u).Code() == ErrorCode::InvalidArgument);
+            ups[0].exclusiveToPass = false;
+            ups[0].beforePassIndex = 0u;
+            rhi::BufferDesc readOnlyDesc = buf4kDesc;
+            readOnlyDesc.usage = rhi::BufferUsage::Uniform;
+            readOnlyDesc.memory = rhi::MemoryType::GPUOnly;
+            ups[1].buffer = device->CreateBuffer(readOnlyDesc).Value();
+            ups[1].segmentIndex = 1u;
+            NOVA_CHECK(context, run(2u).Code() == ErrorCode::InvalidArgument);
+            ups[1] = ups[0];
+            ctx.autoFlushPlannedUploads = false;
+            NOVA_CHECK(context, run(1u).Code() == ErrorCode::InvalidArgument);
+            NOVA_CHECK(context, reader.executeCount == 0u && device->Stats().uploadBytes == bytesBefore &&
+                                device->Stats().submissionsSucceeded == submitsBefore &&
+                                pipe.ContentVersion(rhi::ResourceKind::Buffer, seg1Buf.value) == 0u);
+            ctx.autoFlushPlannedUploads = true;
+            NOVA_CHECK(context, run(1u).IsOk());
+            NOVA_CHECK(context, reader.executeCount == 1u && result.succeededSegments == 2u &&
+                                result.succeededPlannedUploads == 1u && device->Stats().uploadBytes == bytesBefore + 48u &&
+                                pipe.ContentVersion(rhi::ResourceKind::Buffer, seg1Buf.value) == 1u);
+
+            // Segment 0 reads the buffer. Segment 1 overwrites it successfully, then
+            // fails before Submit. The last committed access must remain a write.
+            ups[1].segmentIndex = 1u;
+            ctx.plannedUploads = Span<const PlannedBufferUpload>(ups, 2u);
+            for (CommandEncoder& encoder : encoders) {
+                NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), {}).IsOk());
+            }
+            auto failSecond = [](u32 segment, void*) noexcept -> Result<void> {
+                if (segment == 1u) {
+                    return Result<void>::Failure(Error{ErrorCode::InternalError, StringView("G08"),
+                                                       StringView("injected failure after upload"), 1u});
+                }
+                return Result<void>::Success();
+            };
+            NOVA_CHECK(context, pipe.ExecuteSegmentedFrame(ctx, Span<const FrameSegmentSpec>(segs, 2u), failSecond,
+                                                           nullptr, result).Code() == ErrorCode::InternalError);
+            const Result<rhi::ResourceSnapshot> snapshot =
+                    pipe.StateTracker().Query(rhi::ResourceKind::Buffer, seg1Buf.value);
+            NOVA_CHECK(context, result.succeededSegments == 1u && result.succeededPlannedUploads == 2u &&
+                                pipe.ContentVersion(rhi::ResourceKind::Buffer, seg1Buf.value) == 3u);
+            NOVA_CHECK(context, snapshot.IsOk() && snapshot.Value().lastWasWrite &&
+                                snapshot.Value().frontierAccess == rhi::AccessFlags::TransferWrite);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void G0803PassMergingCutsAndDrawOnlyContract(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        Unique<rhi::NullDevice> device = std::move(created.Value());
+
+        rhi::TextureHandle rtA{};
+        rhi::TextureViewHandle rtAView{};
+        rhi::TextureHandle rtB{};
+        rhi::TextureViewHandle rtBView{};
+        rhi::TextureHandle texA{};
+        rhi::TextureViewHandle texAView{};
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, rtA, rtAView));
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, rtB, rtBView));
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 32, 32, texA, texAView));
+
+        // Pipeline + BindGroup referencing texA for per-logical-pass reverse-check test.
+        const rhi::SamplerHandle samp = device->CreateSampler(rhi::SamplerDesc{}).Value();
+        const rhi::ShaderModuleHandle vs =
+                device->CreateShaderModule({StringView("vs"), rhi::ShaderStage::Vertex, StringView("main"),
+                                            StringView("src")})
+                        .Value();
+        const rhi::ShaderModuleHandle fs =
+                device->CreateShaderModule({StringView("fs"), rhi::ShaderStage::Fragment, StringView("main"),
+                                            StringView("src")})
+                        .Value();
+        const rhi::BindingLayoutEntry bglEntries[2] = {
+                {0, rhi::BindingType::SampledTexture, rhi::ShaderStage::Fragment, 1},
+                {1, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment, 1},
+        };
+        const rhi::BindGroupLayoutHandle bgl =
+                device->CreateBindGroupLayout({StringView("bgl"), 0,
+                                               Span<const rhi::BindingLayoutEntry>(bglEntries, 2)})
+                        .Value();
+        const rhi::PipelineLayoutHandle pl =
+                device->CreatePipelineLayout({StringView("pl"), Span<const rhi::BindGroupLayoutHandle>(&bgl, 1)})
+                        .Value();
+        rhi::ColorTargetState cts{};
+        cts.format = rhi::Format::RGBA8Unorm;
+        rhi::RenderPipelineDesc rpd{};
+        rpd.layout = pl;
+        rpd.vertexShader = vs;
+        rpd.fragmentShader = fs;
+        rpd.colorTargets = Span<const rhi::ColorTargetState>(&cts, 1);
+        const rhi::RenderPipelineHandle rpo = device->CreateRenderPipeline(rpd).Value();
+        const rhi::BindGroupEntry bgEntries[2] = {
+                {0, rhi::BindGroupResource::FromTextureView(texAView)},
+                {1, rhi::BindGroupResource::FromSampler(samp)},
+        };
+        const rhi::BindGroupHandle bgTexA =
+                device->CreateBindGroup({StringView("bgTexA"), bgl, Span<const rhi::BindGroupEntry>(bgEntries, 2)})
+                        .Value();
+
+        auto makeColorRpDesc = [](rhi::TextureViewHandle view, rhi::LoadOp loadOp, rhi::StoreOp storeOp,
+                                  rhi::Extent2D ext = {64, 64}) noexcept -> RenderPassAttachmentDesc {
+            RenderPassAttachmentDesc d{};
+            d.colorAttachmentCount = 1u;
+            d.colorAttachments[0].view = view;
+            d.colorAttachments[0].loadOp = loadOp;
+            d.colorAttachments[0].storeOp = storeOp;
+            d.colorAttachments[0].clearValue = ColorF{0.1f, 0.2f, 0.3f, 1.0f};
+            d.surfaceExtent = ext;
+            d.renderArea = rhi::Rect2D{0, 0, ext.width, ext.height};
+            return d;
+        };
+
+        auto countBeginRenderPasses = [](const rhi::CommandBuffer& cb) noexcept -> u32 {
+            u32 count = 0u;
+            rhi::CommandStreamReader reader = cb.Reader();
+            rhi::CommandRecordView rec{};
+            while (reader.Next(rec)) {
+                if (rec.op == rhi::CommandOp::BeginRenderPass) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        // 1. ClearTargetPass + Batch2DPass merged vs merge-disabled control vs empty-frame clear!
+        {
+            struct DrawOnlyArgs {
+                rhi::RenderPipelineHandle pipe{};
+                rhi::BindGroupHandle bg{};
+            };
+            DrawOnlyArgs drawArgs{rpo, bgTexA};
+
+            FlexibleG08Pass clearTexA("SeedTexA", PassSlot::PreWorld2D);
+            clearTexA.AddUsage(PassUsage::ColorAttachmentClear(texA.value));
+
+            FlexibleG08Pass clearTarget("ClearTargetPass", PassSlot::PreWorld2D, PassFlags::AllowPassMerge);
+            clearTarget.provideRenderPassDesc = true;
+            clearTarget.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+            clearTarget.rpDesc.isEmptyClearOnly = true;
+            clearTarget.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+
+            FlexibleG08Pass batch2d("Batch2DPass", PassSlot::World2DTransparent, PassFlags::AllowPassMerge);
+            batch2d.provideRenderPassDesc = true;
+            batch2d.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Load, rhi::StoreOp::Store);
+            batch2d.AddUsage(PassUsage::ColorAttachmentLoad(rtA.value));
+            batch2d.AddUsage(PassUsage::SampledTextureRead(texA.value));
+            batch2d.userData = &drawArgs;
+            batch2d.execFn = [](RenderContext& c, void* ud) noexcept -> Result<void> {
+                const auto* a = static_cast<const DrawOnlyArgs*>(ud);
+                if (!c.encoder->InRenderPass()) {
+                    return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("Test"),
+                                                       StringView("expected graph-owned render pass"), 0});
+                }
+                Result<void> s = c.encoder->SetPipeline(a->pipe);
+                if (s.IsOk()) s = c.encoder->SetBindGroup(0u, a->bg, {});
+                if (s.IsOk()) s = c.encoder->Draw(3u, 1u, 0u, 0u);
+                return s;
+            };
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&clearTexA).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&clearTarget).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&batch2d).IsOk());
+
+            // A) Merge enabled -> ClearTargetPass + Batch2DPass collapse into 1 physical pass!
+            CommandEncoder encMerged = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &encMerged;
+            ctx.enablePassMerging = true;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, pipe.LastPlanStats().mergedPassCount == 1u &&
+                                       pipe.LastPlanStats().physicalPassCount == 2u);
+            NOVA_CHECK(context, pipe.CompiledPhysicalPasses().Size() == 2u &&
+                                       pipe.CompiledPhysicalPasses()[1].logicalPassCount == 2u &&
+                                       pipe.CompiledPhysicalPasses()[1].graphOwnedRenderPass &&
+                                       pipe.CompiledPhysicalPasses()[1].colorAttachments[0].loadOp == rhi::LoadOp::Clear);
+            Result<rhi::CommandBuffer> mergedCb = encMerged.Finish();
+            NOVA_CHECK(context, mergedCb.IsOk() && countBeginRenderPasses(mergedCb.Value()) == 1u);
+            NOVA_CHECK(context, device->Submit(mergedCb.Value()).IsOk());
+
+            // B) Merge-disabled control -> 2 separate physical render passes for ClearTargetPass & Batch2DPass!
+            CommandEncoder encUnmerged = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            ctx.encoder = &encUnmerged;
+            ctx.enablePassMerging = false;
+            ctx.frameIndex = 1u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, pipe.LastPlanStats().mergedPassCount == 0u &&
+                                       pipe.LastPlanStats().physicalPassCount == 3u &&
+                                       pipe.CompiledPasses()[2].cutReasonFromPrevious ==
+                                               PassMergeCutReason::MergingDisabled);
+            Result<rhi::CommandBuffer> unmergedCb = encUnmerged.Finish();
+            NOVA_CHECK(context, unmergedCb.IsOk() && countBeginRenderPasses(unmergedCb.Value()) == 2u);
+            NOVA_CHECK(context, device->Submit(unmergedCb.Value()).IsOk());
+
+            // C) Empty frame (Batch2DPass disabled, only ClearTargetPass active) -> Clear STILL preserved!
+            batch2d.enabled = false;
+            CommandEncoder encEmpty = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            ctx.encoder = &encEmpty;
+            ctx.enablePassMerging = true;
+            ctx.frameIndex = 2u;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            Result<rhi::CommandBuffer> emptyCb = encEmpty.Finish();
+            NOVA_CHECK(context, emptyCb.IsOk() && countBeginRenderPasses(emptyCb.Value()) == 1u);
+            NOVA_CHECK(context, pipe.CompiledPhysicalPasses().Size() == 2u &&
+                                       pipe.CompiledPhysicalPasses()[1].colorAttachments[0].loadOp == rhi::LoadOp::Clear);
+            batch2d.enabled = true;
+        }
+
+        // 2. Exact PassMergeCutReason checks: SampledDependency, ReadbackBoundary, StencilBoundary,
+        //    SubsequentClear, AttachmentDiscarded, TargetMismatch, ForceSegmentBreak, PartialViewportClear.
+        {
+            auto checkCut = [&](PassFlags f0, const RenderPassAttachmentDesc& d0, const PassUsage& u0,
+                                PassFlags f1, const RenderPassAttachmentDesc& d1, Span<const PassUsage> u1,
+                                PassMergeCutReason expectedReason) {
+                FlexibleG08Pass p0("P0", PassSlot::PreWorld2D, f0);
+                p0.provideRenderPassDesc = true;
+                p0.rpDesc = d0;
+                p0.AddUsage(u0);
+
+                FlexibleG08Pass p1("P1", PassSlot::World2DOpaque, f1);
+                p1.provideRenderPassDesc = true;
+                p1.rpDesc = d1;
+                for (size_t i = 0; i < u1.Size(); ++i) p1.AddUsage(u1[i]);
+
+                RenderPipeline pipe;
+                NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+                NOVA_CHECK(context, pipe.RegisterPass(&p0).IsOk());
+                NOVA_CHECK(context, pipe.RegisterPass(&p1).IsOk());
+
+                CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+                RenderContext ctx{};
+                ctx.device = device.Get();
+                ctx.encoder = &enc;
+                ctx.enablePassMerging = true;
+                NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+                NOVA_CHECK(context, pipe.LastPlanStats().mergedPassCount == 0u &&
+                                           pipe.CompiledPasses().Size() == 2u &&
+                                           pipe.CompiledPasses()[1].cutReasonFromPrevious == expectedReason);
+            };
+
+            const RenderPassAttachmentDesc clearA = makeColorRpDesc(rtAView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+            const RenderPassAttachmentDesc loadA = makeColorRpDesc(rtAView, rhi::LoadOp::Load, rhi::StoreOp::Store);
+            const RenderPassAttachmentDesc clearB = makeColorRpDesc(rtBView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+
+            // SampledDependency: P1 samples rtA written by P0 (while rendering to rtB -> cut is SampledDependency!).
+            // Note: SampledDependency check runs before TargetMismatch in CheckPassMergeCut.
+            {
+                const PassUsage u1[2] = {PassUsage::SampledTextureRead(rtA.value),
+                                         PassUsage::ColorAttachmentClear(rtB.value)};
+                checkCut(PassFlags::AllowPassMerge, clearA, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge, clearB, Span<const PassUsage>(u1, 2u),
+                         PassMergeCutReason::SampledDependency);
+            }
+            // ReadbackBoundary
+            {
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentLoad(rtA.value)};
+                checkCut(PassFlags::AllowPassMerge, clearA, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge | PassFlags::Readback, loadA, Span<const PassUsage>(u1, 1u),
+                         PassMergeCutReason::ReadbackBoundary);
+            }
+            // StencilBoundary
+            {
+                RenderPassAttachmentDesc loadAStencil = loadA;
+                loadAStencil.usesStencil = true;
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentLoad(rtA.value)};
+                checkCut(PassFlags::AllowPassMerge, clearA, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge, loadAStencil, Span<const PassUsage>(u1, 1u),
+                         PassMergeCutReason::StencilBoundary);
+            }
+            // SubsequentClear
+            {
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentClear(rtA.value)};
+                checkCut(PassFlags::AllowPassMerge, clearA, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge, clearA, Span<const PassUsage>(u1, 1u),
+                         PassMergeCutReason::SubsequentClear);
+            }
+            // AttachmentDiscarded
+            {
+                RenderPassAttachmentDesc discardA = makeColorRpDesc(rtAView, rhi::LoadOp::Clear, rhi::StoreOp::Discard);
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentClear(rtA.value)};
+                checkCut(PassFlags::AllowPassMerge, discardA,
+                         PassUsage::ColorAttachmentClear(rtA.value, rhi::StoreOp::Discard), PassFlags::AllowPassMerge,
+                         clearA, Span<const PassUsage>(u1, 1u), PassMergeCutReason::AttachmentDiscarded);
+            }
+            // TargetMismatch
+            {
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentClear(rtB.value)};
+                checkCut(PassFlags::AllowPassMerge, clearA, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge, clearB, Span<const PassUsage>(u1, 1u),
+                         PassMergeCutReason::TargetMismatch);
+            }
+            // ForceSegmentBreak
+            {
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentLoad(rtA.value)};
+                checkCut(PassFlags::AllowPassMerge, clearA, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge | PassFlags::ForceSegmentBreak, loadA,
+                         Span<const PassUsage>(u1, 1u), PassMergeCutReason::ForceSegmentBreak);
+            }
+            // PartialViewportClear
+            {
+                RenderPassAttachmentDesc partialClear = clearA;
+                partialClear.renderArea = rhi::Rect2D{0, 0, 32, 32};
+                const PassUsage u1[1] = {PassUsage::ColorAttachmentLoad(rtA.value)};
+                checkCut(PassFlags::AllowPassMerge, partialClear, PassUsage::ColorAttachmentClear(rtA.value),
+                         PassFlags::AllowPassMerge, loadA, Span<const PassUsage>(u1, 1u),
+                         PassMergeCutReason::PartialViewportClear);
+            }
+        }
+
+        // 3. Draw-only callback violation (premature EndRenderPass or nested BeginRenderPass) -> REJECTED!
+        {
+            FlexibleG08Pass badDrawOnly("BadDrawOnly", PassSlot::PreWorld2D, PassFlags::AllowPassMerge);
+            badDrawOnly.provideRenderPassDesc = true;
+            badDrawOnly.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+            badDrawOnly.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+            badDrawOnly.execFn = [](RenderContext& c, void*) noexcept -> Result<void> {
+                return c.encoder->EndRenderPass(); // Illegal inside graph-owned AllowPassMerge!
+            };
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&badDrawOnly).IsOk());
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            NOVA_CHECK(context, pipe.Render(ctx).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, pipe.LastFailedPassName() == StringView("BadDrawOnly") && enc.CommandCount() == 0u);
+        }
+
+        // 4. Per-logical-pass reverse-check inside a merged physical pass:
+        //    Pass 0 declares & samples texA; Pass 1 (merged into same physical pass!) binds texA WITHOUT declaring it
+        //    -> MUST be rejected identifying Pass 1 (never leaks Pass 0's declaration)!
+        {
+            struct BindArgs {
+                rhi::RenderPipelineHandle pipe{};
+                rhi::BindGroupHandle bg{};
+            };
+            BindArgs ba{rpo, bgTexA};
+
+            FlexibleG08Pass seed("SeedTexA", PassSlot::PreWorld2D);
+            seed.AddUsage(PassUsage::ColorAttachmentClear(texA.value));
+
+            FlexibleG08Pass p0("MergedP0", PassSlot::PreWorld2D, PassFlags::AllowPassMerge);
+            p0.provideRenderPassDesc = true;
+            p0.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+            p0.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+            p0.AddUsage(PassUsage::SampledTextureRead(texA.value));
+            p0.userData = &ba;
+            p0.execFn = [](RenderContext& c, void* ud) noexcept -> Result<void> {
+                const auto* a = static_cast<const BindArgs*>(ud);
+                Result<void> s = c.encoder->SetPipeline(a->pipe);
+                if (s.IsOk()) s = c.encoder->SetBindGroup(0u, a->bg, {});
+                if (s.IsOk()) s = c.encoder->Draw(3u, 1u, 0u, 0u);
+                return s;
+            };
+
+            FlexibleG08Pass p1("MergedP1Sneaky", PassSlot::World2DOpaque, PassFlags::AllowPassMerge);
+            p1.provideRenderPassDesc = true;
+            p1.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Load, rhi::StoreOp::Store);
+            p1.AddUsage(PassUsage::ColorAttachmentLoad(rtA.value)); // Intentionally omits texA!
+            p1.userData = &ba;
+            p1.execFn = p0.execFn;
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&seed).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p0).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p1).IsOk());
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            ctx.enablePassMerging = true;
+            NOVA_CHECK(context, pipe.Render(ctx).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, pipe.LastFailedPassName() == StringView("MergedP1Sneaky") &&
+                                       pipe.LastFailure().resourceHandle == texA.value && enc.CommandCount() == 0u);
+
+            // 4b. Inherited BindGroup bleed: MergedP1 draws WITHOUT calling SetBindGroup (inherits P0's bgTexA)
+            //     while omitting texA from DescribeUses -> MUST still be rejected identifying MergedP1!
+            p1.execFn = [](RenderContext& c, void*) noexcept -> Result<void> {
+                return c.encoder->Draw(3u, 1u, 0u, 0u);
+            };
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            NOVA_CHECK(context, pipe.Render(ctx).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, pipe.LastFailedPassName() == StringView("MergedP1Sneaky") &&
+                                       pipe.LastFailure().resourceHandle == texA.value && enc.CommandCount() == 0u);
+        }
+
+        // 5. DescribeRenderPass attachment vs DescribeUses cross-check + D32Float depth-only merge + WAR cut (#397).
+        {
+            // A) DescribeRenderPass binds rtBView while DescribeUses only declares rtA -> rejected before Execute!
+            FlexibleG08Pass badAtt("BadRpDesc", PassSlot::PreWorld2D, PassFlags::AllowPassMerge);
+            badAtt.provideRenderPassDesc = true;
+            badAtt.rpDesc = makeColorRpDesc(rtBView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+            badAtt.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+            RenderPipeline badPipe;
+            NOVA_CHECK(context, badPipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, badPipe.RegisterPass(&badAtt).IsOk());
+            CommandEncoder badEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext badCtx{};
+            badCtx.device = device.Get();
+            badCtx.encoder = &badEnc;
+            NOVA_CHECK(context, badPipe.Render(badCtx).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, badAtt.executeCount == 0u && badPipe.LastFailedPassName() == StringView("BadRpDesc"));
+
+            // B) Depth-only (D32Float) pass merge MUST succeed despite default stencilLoadOp == LoadOp::Clear!
+            RenderTarget depthTarget;
+            RenderTargetDesc dtDesc{};
+            dtDesc.extent = rhi::Extent2D{64u, 64u};
+            dtDesc.colorFormat = rhi::Format::RGBA8Unorm;
+            dtDesc.hasDepth = true;
+            dtDesc.depthFormat = rhi::Format::D32Float;
+            NOVA_CHECK(context, depthTarget.Create(*device, dtDesc).IsOk());
+
+            auto makeDepthRp = [&](rhi::LoadOp loadOp) noexcept -> RenderPassAttachmentDesc {
+                RenderPassAttachmentDesc d = makeColorRpDesc(depthTarget.ColorView(), loadOp, rhi::StoreOp::Store);
+                d.hasDepthStencil = true;
+                d.depthStencil.view = depthTarget.DepthView();
+                d.depthStencil.depthLoadOp = loadOp;
+                d.depthStencil.depthStoreOp = rhi::StoreOp::Store;
+                // Intentionally leave stencilLoadOp at default LoadOp::Clear!
+                return d;
+            };
+            FlexibleG08Pass d0("DepthClear", PassSlot::PreWorld2D, PassFlags::AllowPassMerge);
+            d0.provideRenderPassDesc = true;
+            d0.rpDesc = makeDepthRp(rhi::LoadOp::Clear);
+            d0.AddUsage(PassUsage::ColorAttachmentClear(depthTarget.ColorTexture().value));
+            d0.AddUsage(PassUsage::DepthAttachmentClear(depthTarget.DepthTexture().value));
+
+            FlexibleG08Pass d1("DepthLoad", PassSlot::World2DOpaque, PassFlags::AllowPassMerge);
+            d1.provideRenderPassDesc = true;
+            d1.rpDesc = makeDepthRp(rhi::LoadOp::Load);
+            d1.AddUsage(PassUsage::ColorAttachmentLoad(depthTarget.ColorTexture().value));
+            d1.AddUsage(PassUsage::DepthAttachmentLoad(depthTarget.DepthTexture().value));
+
+            RenderPipeline depthPipe;
+            NOVA_CHECK(context, depthPipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, depthPipe.RegisterPass(&d0).IsOk());
+            NOVA_CHECK(context, depthPipe.RegisterPass(&d1).IsOk());
+            CommandEncoder depthEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext depthCtx{};
+            depthCtx.device = device.Get();
+            depthCtx.encoder = &depthEnc;
+            depthCtx.enablePassMerging = true;
+            NOVA_CHECK(context, depthPipe.Render(depthCtx).IsOk());
+            NOVA_CHECK(context, depthPipe.LastPlanStats().mergedPassCount == 1u &&
+                                       depthPipe.LastPlanStats().physicalPassCount == 1u);
+            NOVA_CHECK(context, depthTarget.Destroy(*device).IsOk());
+
+            // C) WAR hazard across merged physical pass: P0 reads bufW, P1 writes bufW -> MUST cut merge!
+            rhi::BufferDesc wbd{};
+            wbd.size = 256u;
+            wbd.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
+            wbd.memory = rhi::MemoryType::CPUToGPU;
+            const rhi::BufferHandle warBuf = device->CreateBuffer(wbd).Value();
+
+            FlexibleG08Pass initBuf("InitWarBuf", PassSlot::PreWorld2D);
+            initBuf.AddUsage(PassUsage::BufferWrite(warBuf.value, rhi::PipelineStage::Transfer,
+                                                    rhi::AccessFlags::TransferWrite, 0u, 256u));
+
+            FlexibleG08Pass war0("WarRead", PassSlot::World2DOpaque, PassFlags::AllowPassMerge);
+            war0.provideRenderPassDesc = true;
+            war0.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Clear, rhi::StoreOp::Store);
+            war0.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+            war0.AddUsage(PassUsage::BufferRead(warBuf.value, rhi::PipelineStage::FragmentShader,
+                                                rhi::AccessFlags::UniformRead, 0u, 256u));
+
+            FlexibleG08Pass war1("WarWrite", PassSlot::World2DTransparent, PassFlags::AllowPassMerge);
+            war1.provideRenderPassDesc = true;
+            war1.rpDesc = makeColorRpDesc(rtAView, rhi::LoadOp::Load, rhi::StoreOp::Store);
+            war1.AddUsage(PassUsage::ColorAttachmentLoad(rtA.value));
+            war1.AddUsage(PassUsage::BufferWrite(warBuf.value, rhi::PipelineStage::Transfer,
+                                                 rhi::AccessFlags::TransferWrite, 0u, 256u));
+
+            RenderPipeline warPipe;
+            NOVA_CHECK(context, warPipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, warPipe.RegisterPass(&initBuf).IsOk());
+            NOVA_CHECK(context, warPipe.RegisterPass(&war0).IsOk());
+            NOVA_CHECK(context, warPipe.RegisterPass(&war1).IsOk());
+            CommandEncoder warEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext warCtx{};
+            warCtx.device = device.Get();
+            warCtx.encoder = &warEnc;
+            warCtx.enablePassMerging = true;
+            NOVA_CHECK(context, warPipe.Render(warCtx).IsOk());
+            NOVA_CHECK(context, warPipe.LastPlanStats().mergedPassCount == 0u &&
+                                       warPipe.CompiledPasses()[2].cutReasonFromPrevious ==
+                                               PassMergeCutReason::IncompatibleBarrier);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
+void G0804DiagnosticEdgesCacheHitDirectFbo0AndPool(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) return;
+        Unique<rhi::NullDevice> device = std::move(created.Value());
+
+        rhi::TextureHandle rtA{};
+        rhi::TextureViewHandle rtAView{};
+        NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, rtA, rtAView));
+
+        // 1. On-demand diagnostic edges: generateDiagnosticEdges=false produces 0 edges during Render(),
+        //    identical first-error on invalid graph, and BuildDiagnosticEdges() materializes exact edges on demand!
+        {
+            ClearColorPass p0("Clear", PassSlot::PreWorld2D, rtA.value, rtAView);
+            LoadColorPass p1("Load", PassSlot::World2DOpaque, rtA.value, rtAView);
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p0).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&p1).IsOk());
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            ctx.generateDiagnosticEdges = false;
+
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk());
+            NOVA_CHECK(context, pipe.CompiledEdges().IsEmpty() && pipe.LastPlanStats().edgeCount == 0u);
+
+            NOVA_CHECK(context, pipe.BuildDiagnosticEdges().IsOk());
+            NOVA_CHECK(context, !pipe.CompiledEdges().IsEmpty() &&
+                                       pipe.LastPlanStats().edgeCount == static_cast<u32>(pipe.CompiledEdges().Size()));
+
+            // Negative parity: feedback loop rejected identically with generateDiagnosticEdges=false vs true.
+            FeedbackPass fb("FbParity", PassSlot::PostProcess, rtA.value, rtAView);
+            NOVA_CHECK(context, pipe.RegisterPass(&fb).IsOk());
+
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.generateDiagnosticEdges = false;
+            const Result<void> rOff = pipe.Render(ctx);
+            const StringView passOff = pipe.LastFailedPassName();
+
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.generateDiagnosticEdges = true;
+            const Result<void> rOn = pipe.Render(ctx);
+            const StringView passOn = pipe.LastFailedPassName();
+            NOVA_CHECK(context, rOff.IsErr() && rOn.IsErr() && rOff.Code() == rOn.Code() && passOff == passOn &&
+                                       passOff == StringView("FbParity"));
+        }
+
+        // 2. Plan cache hit re-verifies actual bindings (undeclared binding inside Execute MUST fail on cache hit!).
+        {
+            struct SneakyData {
+                rhi::TextureViewHandle validView{};
+                rhi::TextureViewHandle undeclaredView{};
+                bool sneaky = false;
+            };
+            rhi::TextureHandle rtExtra{};
+            rhi::TextureViewHandle rtExtraView{};
+            NOVA_CHECK(context, MakeSimpleTarget(*device, 64, 64, rtExtra, rtExtraView));
+            SneakyData sd{rtAView, rtExtraView, false};
+
+            FlexibleG08Pass pass("CacheHitCheck", PassSlot::PreWorld2D);
+            pass.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+            pass.userData = &sd;
+            pass.execFn = [](RenderContext& c, void* ud) noexcept -> Result<void> {
+                const auto* d = static_cast<const SneakyData*>(ud);
+                RenderPassColorAttachment att{};
+                att.view = d->sneaky ? d->undeclaredView : d->validView;
+                att.loadOp = rhi::LoadOp::Clear;
+                att.storeOp = rhi::StoreOp::Store;
+                RenderPassDesc rpd{};
+                rpd.colorAttachments = Span<const RenderPassColorAttachment>(&att, 1u);
+                const Result<void> b = c.encoder->BeginRenderPass(rpd);
+                return b.IsErr() ? b : c.encoder->EndRenderPass();
+            };
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&pass).IsOk());
+
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && !pipe.LastPlanStats().cacheHit);
+
+            // Warm cache hit succeeds with 0 heap allocations.
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 1u;
+            const uint64_t allocsBefore = allocator.TotalAllocations();
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() && pipe.LastPlanStats().cacheHit);
+            NOVA_CHECK(context, allocator.TotalAllocations() == allocsBefore);
+
+            // Next warm cache hit swaps to undeclared target inside Execute -> STILL caught!
+            sd.sneaky = true;
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            ctx.frameIndex = 2u;
+            NOVA_CHECK(context, pipe.Render(ctx).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(context, pipe.LastFailedPassName() == StringView("CacheHitCheck") &&
+                                       pipe.LastFailure().resourceHandle == rtExtra.value);
+        }
+
+        // 3. Safe Direct FBO 0 output route selection & enforcement in RenderPipeline.
+        {
+            OutputTargetRequest req{};
+            req.surfaceExtent = rhi::Extent2D{0u, 0u};
+            OutputTargetDecision dec = SelectOutputTargetRoute(req);
+            NOVA_CHECK(context, dec.route == OutputTargetRoute::SuspendedZeroArea &&
+                                       HasDirectOutputBlocker(dec.blockers, DirectOutputBlocker::ZeroExtent));
+
+            req.surfaceExtent = rhi::Extent2D{800u, 600u};
+            req.renderExtent = rhi::Extent2D{800u, 600u};
+            req.allowDirectDefaultFramebuffer = true;
+            req.surfaceAvailable = true;
+            dec = SelectOutputTargetRoute(req);
+            NOVA_CHECK(context, dec.route == OutputTargetRoute::DirectDefaultFramebuffer &&
+                                       dec.blockers == DirectOutputBlocker::None && dec.singlePresenterConfirmed);
+
+            // Half-zero renderExtent must flag RequiresResolutionScaling (rev-spec-5 #223).
+            OutputTargetRequest halfZero = req;
+            halfZero.renderExtent = rhi::Extent2D{800u, 0u};
+            dec = SelectOutputTargetRoute(halfZero);
+            NOVA_CHECK(context, dec.route == OutputTargetRoute::ManagedOffscreenTarget &&
+                                       HasDirectOutputBlocker(dec.blockers,
+                                                              DirectOutputBlocker::RequiresResolutionScaling));
+
+            // Blockers: HostBlitActive, Readback, PostProcess, RollbackIsolation, SampleCountMismatch.
+            OutputTargetRequest blocked = req;
+            blocked.hostBlitActive = true;
+            blocked.hasReadback = true;
+            blocked.hasPostProcess = true;
+            blocked.requiresRollbackIsolation = true;
+            blocked.targetSampleCount = 4u;
+            blocked.surfaceSampleCount = 1u;
+            dec = SelectOutputTargetRoute(blocked);
+            NOVA_CHECK(context, dec.route == OutputTargetRoute::ManagedOffscreenTarget &&
+                                       HasDirectOutputBlocker(dec.blockers, DirectOutputBlocker::HostBlitActive) &&
+                                       HasDirectOutputBlocker(dec.blockers, DirectOutputBlocker::RequiresReadback) &&
+                                       HasDirectOutputBlocker(dec.blockers, DirectOutputBlocker::RequiresPostProcess) &&
+                                       HasDirectOutputBlocker(dec.blockers,
+                                                              DirectOutputBlocker::RequiresRollbackIsolation) &&
+                                       HasDirectOutputBlocker(dec.blockers, DirectOutputBlocker::SampleCountMismatch));
+
+            // RenderPipeline rejects a pass claiming targetsDefaultFramebuffer=true when blocked by readback!
+            FlexibleG08Pass fbo0Pass("DirectFbo0", PassSlot::PresentBlit, PassFlags::AllowPassMerge);
+            fbo0Pass.provideRenderPassDesc = true;
+            fbo0Pass.rpDesc.colorAttachmentCount = 1u;
+            fbo0Pass.rpDesc.colorAttachments[0].view = rtAView;
+            fbo0Pass.rpDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            fbo0Pass.rpDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            fbo0Pass.rpDesc.targetsDefaultFramebuffer = true;
+            fbo0Pass.rpDesc.surfaceExtent = rhi::Extent2D{64u, 64u};
+            fbo0Pass.AddUsage(PassUsage::ColorAttachmentClear(rtA.value));
+
+            RenderPipeline pipe;
+            NOVA_CHECK(context, pipe.Initialize(allocator.Context()).IsOk());
+            NOVA_CHECK(context, pipe.RegisterPass(&fbo0Pass).IsOk());
+            CommandEncoder enc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            RenderContext ctx{};
+            ctx.device = device.Get();
+            ctx.encoder = &enc;
+            ctx.allowDirectDefaultFramebuffer = true;
+            ctx.hasReadback = true;
+            ctx.defaultFramebufferExtent = rhi::Extent2D{64u, 64u};
+            NOVA_CHECK(context, pipe.Render(ctx).Code() == ErrorCode::InvalidState);
+
+            ctx.hasReadback = false;
+            NOVA_CHECK(context, enc.Initialize(*device, allocator.Context(), {}).IsOk());
+            NOVA_CHECK(context, pipe.Render(ctx).IsOk() &&
+                                       pipe.LastOutputDecision().route == OutputTargetRoute::DirectDefaultFramebuffer);
+        }
+
+        // 4. Fence-gated TransientRenderTargetPool (reuse only after fence completion, cap reclaim, lost device).
+        {
+            TransientRenderTargetPool pool;
+            NOVA_CHECK(context, pool.Initialize(allocator.Context(), 2u, 1024u * 1024u).IsOk());
+
+            RenderTargetDesc d64{};
+            d64.extent = rhi::Extent2D{64u, 64u};
+            d64.colorFormat = rhi::Format::RGBA8Unorm;
+            RenderTargetDesc d32{};
+            d32.extent = rhi::Extent2D{32u, 32u};
+            d32.colorFormat = rhi::Format::RGBA8Unorm;
+            RenderTargetDesc d16{};
+            d16.extent = rhi::Extent2D{16u, 16u};
+            d16.colorFormat = rhi::Format::RGBA8Unorm;
+
+            const Result<rhi::u32> idx0 = pool.Acquire(*device, d64);
+            NOVA_CHECK(context, idx0.IsOk() && pool.AcquireMisses() == 1u && pool.ActiveCount() == 1u);
+
+            // Submit a dummy empty command buffer to obtain a real in-flight SubmissionToken.
+            CommandEncoder dummyEnc = std::move(MakeEncoder(*device, allocator.Context()).Value());
+            const Result<rhi::CommandBuffer> dummyCb = dummyEnc.Finish();
+            NOVA_CHECK(context, dummyCb.IsOk());
+            const Result<rhi::SubmissionToken> tok = device->Submit(dummyCb.Value());
+            NOVA_CHECK(context, tok.IsOk());
+
+            // Cross-epoch retire token MUST be rejected.
+            rhi::SubmissionToken badEpochTok = tok.Value();
+            badEpochTok.epoch += 1u;
+            NOVA_CHECK(context, pool.Release(idx0.Value(), badEpochTok).Code() == ErrorCode::InvalidArgument);
+
+            // Valid release with in-flight token: Acquire(d64) MUST NOT reuse while token is incomplete!
+            NOVA_CHECK(context, pool.Release(idx0.Value(), tok.Value()).IsOk());
+            const Result<rhi::u32> idx1 = pool.Acquire(*device, d64);
+            NOVA_CHECK(context, idx1.IsOk() && idx1.Value() != idx0.Value() && pool.AcquireMisses() == 2u &&
+                                       pool.AcquireHits() == 0u);
+
+            // Complete GPU submission -> Acquire(d64) after releasing idx1 MUST hit!
+            device->CompleteSubmissionsUpTo(tok.Value().value);
+            NOVA_CHECK(context, pool.Release(idx1.Value(), tok.Value()).IsOk());
+            const Result<rhi::u32> hitIdx = pool.Acquire(*device, d64);
+            NOVA_CHECK(context, hitIdx.IsOk() && pool.AcquireHits() == 1u);
+
+            // Entry cap (maxEntries=2) reclaim must free ONLY 1 idle slot (not wipe all idle slots!).
+            NOVA_CHECK(context, pool.Release(hitIdx.Value(), tok.Value()).IsOk());
+            const Result<rhi::u32> idx32 = pool.Acquire(*device, d32);
+            NOVA_CHECK(context, idx32.IsOk());
+            NOVA_CHECK(context, pool.Release(idx32.Value(), tok.Value()).IsOk());
+            // Both d64 (one surviving idle slot) and d32 should be resident; acquiring d64 should HIT!
+            const Result<rhi::u32> hitSurviving = pool.Acquire(*device, d64);
+            NOVA_CHECK(context, hitSurviving.IsOk() && pool.AcquireHits() == 2u);
+            NOVA_CHECK(context, pool.Release(hitSurviving.Value(), tok.Value()).IsOk());
+            // Acquiring d16 when 2 valid idle entries exist reclaims 1 slot cleanly and succeeds.
+            const Result<rhi::u32> idx16 = pool.Acquire(*device, d16);
+            NOVA_CHECK(context, idx16.IsOk());
+            NOVA_CHECK(context, pool.Release(idx16.Value(), tok.Value()).IsOk());
+            NOVA_CHECK(context, pool.PeakConcurrentBytes() > 0u && pool.ResidentBytes() > 0u);
+
+            // Lost device Reset must succeed cleanly without failing on Destroy calls!
+            device->SimulateDeviceLost(ErrorCode::DeviceLost);
+            NOVA_CHECK(context, pool.Reset(*device).IsOk() && pool.ResidentBytes() == 0u && pool.ActiveCount() == 0u);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 } // namespace nova::render::test
@@ -2005,6 +3199,14 @@ int main() {
             C0903PlanCacheAndInvalidationBoundaries);
     RunCase(context, "C09-04 deferred submit and segmented second-segment partial failure recovery",
             C0904DeferredAndSegmentedPartialSubmitFailure);
+    RunCase(context, "G08-01 dead-branch culling, popup blur, exclusive upload skip and side effects",
+            G0801DeadBranchCullingAndSideEffects);
+    RunCase(context, "G08-02 planned write-range 48B/96B preflight, DevicePreflightHandle and version prefix",
+            G0802PlannedUploadsPreflightAndVersions);
+    RunCase(context, "G08-03 physical pass merging, empty clear, merge-disabled control, cuts and draw-only",
+            G0803PassMergingCutsAndDrawOnlyContract);
+    RunCase(context, "G08-04 on-demand diagnostic edges, cache-hit recheck, direct FBO 0 and transient pool",
+            G0804DiagnosticEdgesCacheHitDirectFbo0AndPool);
     printf("NOVA_RENDER_CORE_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases),
            static_cast<unsigned long long>(context.checks),

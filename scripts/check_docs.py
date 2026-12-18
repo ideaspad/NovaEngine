@@ -97,8 +97,10 @@ def check_scopes(scopes, errors):
     for task, state, paths, loc in scopes:
         for raw in paths.split(","):
             path = PurePosixPath(raw.casefold())
-            if (not path.parts or path.is_absolute() or ".." in path.parts or raw == "-"
-                    or re.search(r'[\\:*?"<>|\s]', raw)
+            # Match the reservation rules even on hosts that preserve trailing dots.
+            if (not path.parts or path.is_absolute() or raw == "-"
+                    or any(part == ".git" or part.endswith(".") for part in path.parts)
+                    or re.search(r'[\\:*?"<>|\s\x00-\x1f]', raw)
                     or raw.removesuffix("/") != PurePosixPath(raw).as_posix()):
                 errors.append(f"{loc}: invalid scope {raw}")
                 continue

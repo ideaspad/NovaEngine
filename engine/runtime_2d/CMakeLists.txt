@@ -92,19 +92,21 @@ if(NOVA_RUNTIME_2D_ENABLE_UI)
     endif()
 endif()
 
-# Embed default generic HUD RML/RCSS cleanly (zero cwd dependency; overridable via ProjectConfig).
-set(_nova_r2d_ui_inc "")
-foreach(_pair "default_hud.rml:defaultHudRmlBytes" "default_hud.rcss:defaultHudRcssBytes")
-    string(REPLACE ":" ";" _parts "${_pair}")
-    list(GET _parts 0 _fname)
-    list(GET _parts 1 _sym)
-    set(_path "${CMAKE_CURRENT_LIST_DIR}/ui/${_fname}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_path}")
-    file(READ "${_path}" _hex HEX)
-    string(REGEX REPLACE "(..)" "0x\\1," _hex "${_hex}")
-    string(APPEND _nova_r2d_ui_inc "constexpr uint8_t ${_sym}[] = {${_hex}};\n")
-endforeach()
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime2d_ui_assets.inc" CONTENT "${_nova_r2d_ui_inc}")
+# Only tests own the bundled HUD. Runtime projects supply their own markup and style.
+if(NOVA_BUILD_RUNTIME_2D_TESTS OR NOVA_BUILD_RUNTIME_2D_GPU_VERIFY)
+    set(_nova_r2d_ui_inc "")
+    foreach(_pair "default_hud.rml:defaultHudRmlBytes" "default_hud.rcss:defaultHudRcssBytes")
+        string(REPLACE ":" ";" _parts "${_pair}")
+        list(GET _parts 0 _fname)
+        list(GET _parts 1 _sym)
+        set(_path "${CMAKE_CURRENT_LIST_DIR}/ui/${_fname}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_path}")
+        file(READ "${_path}" _hex HEX)
+        string(REGEX REPLACE "(..)" "0x\\1," _hex "${_hex}")
+        string(APPEND _nova_r2d_ui_inc "constexpr uint8_t ${_sym}[] = {${_hex}};\n")
+    endforeach()
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime2d_ui_assets.inc" CONTENT "${_nova_r2d_ui_inc}")
+endif()
 
 if(EMSCRIPTEN)
     set(_nova_r2d_shader_backend webgl2)
@@ -112,13 +114,17 @@ else()
     set(_nova_r2d_shader_backend vulkan)
 endif()
 
-# Core zero-STL, zero-examples 2D runtime static library.
+# Core zero-STL, zero-examples 2D runtime static library (5 internal TUs per RFC-0012 WP-11).
 add_library(nova_runtime_2d STATIC
     "${CMAKE_CURRENT_LIST_DIR}/vfx_canvas_output.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/input_system_2d.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/png_decoder_2d.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/renderer_2d.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_app_sim.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_app_render.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_app_input.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/runtime_app_ui_assets.cpp"
 )
 target_include_directories(nova_runtime_2d
     PUBLIC
@@ -135,6 +141,7 @@ target_link_libraries(nova_runtime_2d
         nova_input
         nova_camera_2d
         nova_diagnostics
+        nova_vfx
     PRIVATE
         nova_platform_core
         nova_kernel
@@ -144,7 +151,6 @@ target_link_libraries(nova_runtime_2d
         nova_shader_runtime
         nova_asset
         nova_cook_reader
-        nova_vfx
 )
 if(NOVA_RUNTIME_2D_ENABLE_UI)
     target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
@@ -163,6 +169,21 @@ endif()
 nova_apply_own_target_options(nova_runtime_2d)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(nova_runtime_2d PRIVATE -ffp-contract=off)
+endif()
+
+# CPU package and device-epoch tests consume an explicit external pair of files.
+# Usage: <runner> target backend buildId pso_prewarm.json bundle.nvsh accept|reject
+add_executable(nova_runtime_2d_shader_package_tests EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_LIST_DIR}/tests/test_native_shader_package.cpp"
+)
+target_link_libraries(nova_runtime_2d_shader_package_tests PRIVATE nova_runtime_2d)
+nova_apply_own_target_options(nova_runtime_2d_shader_package_tests)
+if(EMSCRIPTEN)
+    set_target_properties(nova_runtime_2d_shader_package_tests PROPERTIES SUFFIX ".js")
+    target_link_options(nova_runtime_2d_shader_package_tests PRIVATE
+        -sENVIRONMENT=node -sNODERAWFS=1 -sWASM_ASYNC_COMPILATION=0
+        -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=1048576 -sEXIT_RUNTIME=1
+    )
 endif()
 
 # Optional isolated private daScript 0.6.6 script bridge (ADR-0012 compliant).
@@ -280,12 +301,14 @@ if(NOVA_BUILD_RUNTIME_2D_TESTS)
         "${CMAKE_CURRENT_LIST_DIR}/tests/test_runtime_2d.cpp"
     )
     target_link_libraries(nova_runtime_2d_tests PRIVATE nova_runtime_2d nova_extension nova_shader_runtime nova_cook_reader)
+    target_include_directories(nova_runtime_2d_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     if(NOVA_RUNTIME_2D_ENABLE_DASCRIPT)
         target_compile_definitions(nova_runtime_2d_tests PRIVATE NOVA_RUNTIME2D_HAS_DASCRIPT=1)
         target_link_libraries(nova_runtime_2d_tests PRIVATE nova_runtime_2d_script_das)
     endif()
     if(NOVA_RUNTIME_2D_ENABLE_UI)
         target_compile_definitions(nova_runtime_2d_tests PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+        target_link_libraries(nova_runtime_2d_tests PRIVATE nova_ui nova_localization)
     endif()
     if(NOVA_RUNTIME_2D_ENABLE_AI_PROBE AND NOT NOVA_SHIPPING)
         target_compile_definitions(nova_runtime_2d_tests PRIVATE NOVA_RUNTIME2D_HAS_AI_PROBE=1)
@@ -305,6 +328,22 @@ if(NOVA_BUILD_RUNTIME_2D_TESTS)
             -sSTACK_SIZE=2097152
         )
         set_target_properties(nova_runtime_2d_tests PROPERTIES SUFFIX ".js")
+
+        # Keep the synthetic web-font event in an isolated Node process.
+        if(NOVA_RUNTIME_2D_ENABLE_UI AND NOT NOVA_SHIPPING)
+            add_executable(nova_runtime_2d_view_lifetime tests/test_external_view_lifetime.cpp)
+            target_link_libraries(nova_runtime_2d_view_lifetime PRIVATE nova_runtime_2d nova_ui nova_localization)
+            target_include_directories(nova_runtime_2d_view_lifetime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+            target_compile_definitions(nova_runtime_2d_view_lifetime PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+            nova_apply_own_target_options(nova_runtime_2d_view_lifetime)
+            target_compile_options(nova_runtime_2d_view_lifetime PRIVATE -ffp-contract=off)
+            target_link_options(nova_runtime_2d_view_lifetime PRIVATE
+                -O2 "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_runtime_2d_view_lifetime.map"
+                -sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1
+                -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152)
+            set_target_properties(nova_runtime_2d_view_lifetime PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin" SUFFIX ".js")
+        endif()
     endif()
 endif()
 
@@ -350,8 +389,10 @@ if(NOVA_BUILD_RUNTIME_2D_GPU_VERIFY)
             "${CMAKE_CURRENT_LIST_DIR}/tests/test_runtime_2d_webgl2.cpp"
         )
         target_link_libraries(nova_runtime_2d_webgl2_verify PRIVATE nova_runtime_2d nova_rhi_webgl2)
+        target_include_directories(nova_runtime_2d_webgl2_verify PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
         if(NOVA_RUNTIME_2D_ENABLE_UI)
             target_compile_definitions(nova_runtime_2d_webgl2_verify PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
+            target_link_libraries(nova_runtime_2d_webgl2_verify PRIVATE nova_ui nova_localization)
         endif()
         nova_apply_own_target_options(nova_runtime_2d_webgl2_verify)
         target_compile_options(nova_runtime_2d_webgl2_verify PRIVATE -ffp-contract=off)

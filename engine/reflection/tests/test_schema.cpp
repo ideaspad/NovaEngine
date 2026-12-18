@@ -262,22 +262,29 @@ void Gen01SchemaExportDeterminism(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
-void Gen02CrossVersionAbiAndCompatibilityGuards(TestContext& context) {
-    TestAllocator allocator;
-    {
-        // 1. Reflection ABI version gate.
-        NOVA_CHECK(context, ValidateReflectionAbi(kApiSchemaVersion, kReflectionAbiMajor, kReflectionAbiMinor).IsOk());
-        const Result<void> badSchemaVer = ValidateReflectionAbi(kApiSchemaVersion + 1, kReflectionAbiMajor, 0);
-        NOVA_CHECK(context, badSchemaVer.IsErr() && badSchemaVer.Code() == ErrorCode::VersionMismatch);
-        const Result<void> zeroSchemaVer = ValidateReflectionAbi(0, kReflectionAbiMajor, 0);
-        NOVA_CHECK(context, zeroSchemaVer.IsErr() && zeroSchemaVer.Code() == ErrorCode::VersionMismatch);
-        const Result<void> badMajor = ValidateReflectionAbi(kApiSchemaVersion, kReflectionAbiMajor + 1, 0);
-        NOVA_CHECK(context, badMajor.IsErr() && badMajor.Code() == ErrorCode::VersionMismatch);
-        const Result<void> newerMinor =
-                ValidateReflectionAbi(kApiSchemaVersion, kReflectionAbiMajor, kReflectionAbiMinor + 1);
-        NOVA_CHECK(context, newerMinor.IsErr() && newerMinor.Code() == ErrorCode::VersionMismatch);
+#if defined(__clang__) || defined(__GNUC__)
+#define NOVA_TEST_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_TEST_NOINLINE __declspec(noinline)
+#else
+#define NOVA_TEST_NOINLINE
+#endif
 
-        // 2. Deterministic schema signature hash parity across registration order + negative-zero normalization.
+NOVA_TEST_NOINLINE void Gen02Part1AbiAndDeterminism(TestContext& context, TestAllocator& allocator) {
+    // 1. Reflection ABI version gate.
+    NOVA_CHECK(context, ValidateReflectionAbi(kApiSchemaVersion, kReflectionAbiMajor, kReflectionAbiMinor).IsOk());
+    const Result<void> badSchemaVer = ValidateReflectionAbi(kApiSchemaVersion + 1, kReflectionAbiMajor, 0);
+    NOVA_CHECK(context, badSchemaVer.IsErr() && badSchemaVer.Code() == ErrorCode::VersionMismatch);
+    const Result<void> zeroSchemaVer = ValidateReflectionAbi(0, kReflectionAbiMajor, 0);
+    NOVA_CHECK(context, zeroSchemaVer.IsErr() && zeroSchemaVer.Code() == ErrorCode::VersionMismatch);
+    const Result<void> badMajor = ValidateReflectionAbi(kApiSchemaVersion, kReflectionAbiMajor + 1, 0);
+    NOVA_CHECK(context, badMajor.IsErr() && badMajor.Code() == ErrorCode::VersionMismatch);
+    const Result<void> newerMinor =
+            ValidateReflectionAbi(kApiSchemaVersion, kReflectionAbiMajor, kReflectionAbiMinor + 1);
+    NOVA_CHECK(context, newerMinor.IsErr() && newerMinor.Code() == ErrorCode::VersionMismatch);
+
+    // 2. Deterministic schema signature hash parity across registration order + negative-zero normalization.
+    {
         ClassDB baseDb(allocator.Context());
         NOVA_CHECK(context, BuildSampleSchemaDB(baseDb, false));
         ClassDB reverseDb(allocator.Context());
@@ -286,7 +293,8 @@ void Gen02CrossVersionAbiAndCompatibilityGuards(TestContext& context) {
         const Result<uint64_t> reverseHash = reverseDb.ComputeSchemaHash();
         NOVA_CHECK(context, baseHash.IsOk() && reverseHash.IsOk() && baseHash.Value() == reverseHash.Value());
         NOVA_CHECK(context, reverseDb.CheckCompatibilityWith(baseDb).IsOk());
-
+    }
+    {
         ClassDB negZeroDb(allocator.Context());
         TypeInfo nz;
         nz.typeGuid = 9001;
@@ -301,336 +309,354 @@ void Gen02CrossVersionAbiAndCompatibilityGuards(TestContext& context) {
         const Result<String> nzJson = negZeroDb.ExportApiSchemaJson();
         NOVA_CHECK(context, nzJson.IsOk() && !Contains(nzJson.Value().View(), "-0") &&
                                     Contains(nzJson.Value().View(), "\"value\": 0"));
-
-        // 3. Compatible additive evolution (v1 -> v2): rename preserving stableFieldId, add field, add trailing
-        //    default parameter, add enum value, add new type -> MUST PASS.
-        auto makeBaseline = [](ClassDB& db) {
-            EnumInfo e;
-            e.enumGuid = 301;
-            e.name = Name(db, "Mode");
-            e.values = Array<EnumValueInfo>(db.Allocator());
-            (void)e.values.Reserve(2);
-            (void)e.values.TryPushBack(EnumValueInfo{Name(db, "Idle"), 0});
-            (void)e.values.TryPushBack(EnumValueInfo{Name(db, "Run"), 1});
-            if (db.RegisterEnum(e).IsErr()) {
-                return false;
-            }
-            TypeInfo t;
-            t.typeGuid = 3001;
-            t.name = Name(db, "Unit");
-            t.schemaVersion = 2;
-            t.size = 32;
-            t.alignment = 8;
-            t.properties = Array<PropertyInfo>(db.Allocator());
-            t.methods = Array<MethodInfo>(db.Allocator());
-            t.signals = Array<SignalInfo>(db.Allocator());
-            (void)AddSchemaProperty(t, SchemaProperty(db, 10, "hp", VariantType::Int64, PropertyFlags::Save,
-                                                      Variant::FromInt64(100)));
-            MethodInfo step = SchemaMethod(db, "step", VariantType::Int64);
-            (void)AddSchemaParameter(step, SchemaParameter(db, "dt", VariantType::Int64));
-            (void)AddSchemaMethod(t, std::move(step));
-            SignalInfo sig;
-            sig.name = Name(db, "died");
-            sig.payloadFields = Array<ParameterInfo>(db.Allocator());
-            (void)sig.payloadFields.Reserve(1);
-            (void)sig.payloadFields.TryPushBack(SchemaParameter(db, "reason", VariantType::Int64));
-            (void)t.signals.Reserve(1);
-            (void)t.signals.TryPushBack(std::move(sig));
-            return db.RegisterType(t).IsOk();
-        };
-
-        ClassDB v1(allocator.Context());
-        NOVA_CHECK(context, makeBaseline(v1));
-
-        {
-            ClassDB v2(allocator.Context());
-            EnumInfo e;
-            e.enumGuid = 301;
-            e.name = Name(v2, "Mode");
-            e.values = Array<EnumValueInfo>(v2.Allocator());
-            (void)e.values.Reserve(3);
-            (void)e.values.TryPushBack(EnumValueInfo{Name(v2, "Idle"), 0});
-            (void)e.values.TryPushBack(EnumValueInfo{Name(v2, "Run"), 1});
-            (void)e.values.TryPushBack(EnumValueInfo{Name(v2, "Dash"), 2}); // additive enum value
-            NOVA_CHECK(context, v2.RegisterEnum(e).IsOk());
-
-            TypeInfo t;
-            t.typeGuid = 3001;
-            t.name = Name(v2, "Unit");
-            t.schemaVersion = 3; // forward version bump
-            t.size = 48;
-            t.alignment = 8;
-            t.properties = Array<PropertyInfo>(v2.Allocator());
-            t.methods = Array<MethodInfo>(v2.Allocator());
-            t.signals = Array<SignalInfo>(v2.Allocator());
-            // Renamed field preserving stableFieldId=10 + new field stableFieldId=11
-            (void)AddSchemaProperty(t, SchemaProperty(v2, 10, "health_points", VariantType::Int64,
-                                                      PropertyFlags::Save | PropertyFlags::Observe,
-                                                      Variant::FromInt64(100)));
-            (void)AddSchemaProperty(t, SchemaProperty(v2, 11, "armor", VariantType::Int64, PropertyFlags::Save,
-                                                      Variant::FromInt64(0)));
-            MethodInfo step = SchemaMethod(v2, "step", VariantType::Int64);
-            (void)AddSchemaParameter(step, SchemaParameter(v2, "dt", VariantType::Int64));
-            ParameterInfo scale = SchemaParameter(v2, "scale", VariantType::Float64);
-            scale.hasDefaultValue = true;
-            scale.defaultValue = Variant::FromFloat64(1.0);
-            (void)AddSchemaParameter(step, scale); // additive trailing default param
-            (void)AddSchemaMethod(t, std::move(step));
-            SignalInfo sig;
-            sig.name = Name(v2, "died");
-            sig.payloadFields = Array<ParameterInfo>(v2.Allocator());
-            (void)sig.payloadFields.Reserve(2);
-            (void)sig.payloadFields.TryPushBack(SchemaParameter(v2, "reason", VariantType::Int64));
-            (void)sig.payloadFields.TryPushBack(SchemaParameter(v2, "killer", VariantType::Int64));
-            (void)t.signals.Reserve(1);
-            (void)t.signals.TryPushBack(std::move(sig));
-            NOVA_CHECK(context, v2.RegisterType(t).IsOk());
-
-            NOVA_CHECK(context, v2.CheckCompatibilityWith(v1).IsOk());
-            const Result<uint64_t> h1 = v1.ComputeSchemaHash();
-            const Result<uint64_t> h2 = v2.ComputeSchemaHash();
-            NOVA_CHECK(context, h1.IsOk() && h2.IsOk() && h1.Value() != h2.Value());
-        }
-
-        // 4. Breaking cross-version regressions MUST be rejected.
-        // 4a. schemaVersion downgrade (2 -> 1).
-        {
-            ClassDB downgraded(allocator.Context());
-            EnumInfo e;
-            e.enumGuid = 301;
-            e.name = Name(downgraded, "Mode");
-            e.values = Array<EnumValueInfo>(downgraded.Allocator());
-            (void)e.values.Reserve(2);
-            (void)e.values.TryPushBack(EnumValueInfo{Name(downgraded, "Idle"), 0});
-            (void)e.values.TryPushBack(EnumValueInfo{Name(downgraded, "Run"), 1});
-            NOVA_CHECK(context, downgraded.RegisterEnum(e).IsOk());
-            TypeInfo t;
-            t.typeGuid = 3001;
-            t.name = Name(downgraded, "Unit");
-            t.schemaVersion = 1; // downgrade from 2 -> 1
-            t.properties = Array<PropertyInfo>(downgraded.Allocator());
-            t.methods = Array<MethodInfo>(downgraded.Allocator());
-            t.signals = Array<SignalInfo>(downgraded.Allocator());
-            (void)AddSchemaProperty(t, SchemaProperty(downgraded, 10, "hp", VariantType::Int64, PropertyFlags::Save,
-                                                      Variant::FromInt64(100)));
-            MethodInfo step = SchemaMethod(downgraded, "step", VariantType::Int64);
-            (void)AddSchemaParameter(step, SchemaParameter(downgraded, "dt", VariantType::Int64));
-            (void)AddSchemaMethod(t, std::move(step));
-            SignalInfo sig;
-            sig.name = Name(downgraded, "died");
-            sig.payloadFields = Array<ParameterInfo>(downgraded.Allocator());
-            (void)sig.payloadFields.Reserve(1);
-            (void)sig.payloadFields.TryPushBack(SchemaParameter(downgraded, "reason", VariantType::Int64));
-            (void)t.signals.Reserve(1);
-            (void)t.signals.TryPushBack(std::move(sig));
-            NOVA_CHECK(context, downgraded.RegisterType(t).IsOk());
-            const Result<void> compat = downgraded.CheckCompatibilityWith(v1);
-            NOVA_CHECK(context, compat.IsErr() && compat.Code() == ErrorCode::VersionMismatch);
-        }
-        // 4b. Property type change for existing stableFieldId=10 (Int64 -> Float64).
-        {
-            ClassDB brokenType(allocator.Context());
-            EnumInfo e;
-            e.enumGuid = 301;
-            e.name = Name(brokenType, "Mode");
-            e.values = Array<EnumValueInfo>(brokenType.Allocator());
-            (void)e.values.Reserve(2);
-            (void)e.values.TryPushBack(EnumValueInfo{Name(brokenType, "Idle"), 0});
-            (void)e.values.TryPushBack(EnumValueInfo{Name(brokenType, "Run"), 1});
-            NOVA_CHECK(context, brokenType.RegisterEnum(e).IsOk());
-            TypeInfo t;
-            t.typeGuid = 3001;
-            t.name = Name(brokenType, "Unit");
-            t.schemaVersion = 2;
-            t.properties = Array<PropertyInfo>(brokenType.Allocator());
-            t.methods = Array<MethodInfo>(brokenType.Allocator());
-            t.signals = Array<SignalInfo>(brokenType.Allocator());
-            (void)AddSchemaProperty(t, SchemaProperty(brokenType, 10, "hp", VariantType::Float64, PropertyFlags::Save,
-                                                      Variant::FromFloat64(100.0)));
-            MethodInfo step = SchemaMethod(brokenType, "step", VariantType::Int64);
-            (void)AddSchemaParameter(step, SchemaParameter(brokenType, "dt", VariantType::Int64));
-            (void)AddSchemaMethod(t, std::move(step));
-            SignalInfo sig;
-            sig.name = Name(brokenType, "died");
-            sig.payloadFields = Array<ParameterInfo>(brokenType.Allocator());
-            (void)sig.payloadFields.Reserve(1);
-            (void)sig.payloadFields.TryPushBack(SchemaParameter(brokenType, "reason", VariantType::Int64));
-            (void)t.signals.Reserve(1);
-            (void)t.signals.TryPushBack(std::move(sig));
-            NOVA_CHECK(context, brokenType.RegisterType(t).IsOk());
-            const Result<void> compat = brokenType.CheckCompatibilityWith(v1);
-            NOVA_CHECK(context, compat.IsErr() && compat.Code() == ErrorCode::IncompatibleContent);
-        }
-        // 4c. Persisted property lost Save flag & enum numeric value changed & removed type/method/signal.
-        {
-            ClassDB emptyDb(allocator.Context());
-            const Result<void> removedEnum = emptyDb.CheckCompatibilityWith(v1);
-            NOVA_CHECK(context, removedEnum.IsErr() && removedEnum.Code() == ErrorCode::IncompatibleContent);
-
-            ClassDB badEnumNum(allocator.Context());
-            EnumInfo e;
-            e.enumGuid = 301;
-            e.name = Name(badEnumNum, "Mode");
-            e.values = Array<EnumValueInfo>(badEnumNum.Allocator());
-            (void)e.values.Reserve(2);
-            (void)e.values.TryPushBack(EnumValueInfo{Name(badEnumNum, "Idle"), 0});
-            (void)e.values.TryPushBack(EnumValueInfo{Name(badEnumNum, "Run"), 99}); // renumbered
-            NOVA_CHECK(context, badEnumNum.RegisterEnum(e).IsOk());
-            const Result<void> enumCompat = badEnumNum.CheckCompatibilityWith(v1);
-            NOVA_CHECK(context, enumCompat.IsErr() && enumCompat.Code() == ErrorCode::IncompatibleContent);
-
-            ClassDB lostSave(allocator.Context());
-            EnumInfo e2;
-            e2.enumGuid = 301;
-            e2.name = Name(lostSave, "Mode");
-            e2.values = Array<EnumValueInfo>(lostSave.Allocator());
-            (void)e2.values.Reserve(2);
-            (void)e2.values.TryPushBack(EnumValueInfo{Name(lostSave, "Idle"), 0});
-            (void)e2.values.TryPushBack(EnumValueInfo{Name(lostSave, "Run"), 1});
-            NOVA_CHECK(context, lostSave.RegisterEnum(e2).IsOk());
-            TypeInfo t;
-            t.typeGuid = 3001;
-            t.name = Name(lostSave, "Unit");
-            t.schemaVersion = 2;
-            t.properties = Array<PropertyInfo>(lostSave.Allocator());
-            t.methods = Array<MethodInfo>(lostSave.Allocator());
-            t.signals = Array<SignalInfo>(lostSave.Allocator());
-            (void)AddSchemaProperty(t, SchemaProperty(lostSave, 10, "hp", VariantType::Int64, PropertyFlags::Transient,
-                                                      Variant::FromInt64(100)));
-            MethodInfo step = SchemaMethod(lostSave, "step", VariantType::Int64);
-            (void)AddSchemaParameter(step, SchemaParameter(lostSave, "dt", VariantType::Int64));
-            (void)AddSchemaMethod(t, std::move(step));
-            SignalInfo sig;
-            sig.name = Name(lostSave, "died");
-            sig.payloadFields = Array<ParameterInfo>(lostSave.Allocator());
-            (void)sig.payloadFields.Reserve(1);
-            (void)sig.payloadFields.TryPushBack(SchemaParameter(lostSave, "reason", VariantType::Int64));
-            (void)t.signals.Reserve(1);
-            (void)t.signals.TryPushBack(std::move(sig));
-            NOVA_CHECK(context, lostSave.RegisterType(t).IsOk());
-            const Result<void> saveCompat = lostSave.CheckCompatibilityWith(v1);
-            NOVA_CHECK(context, saveCompat.IsErr() && saveCompat.Code() == ErrorCode::IncompatibleContent);
-        }
-
-        // 5. Same-width exactTypeGuid retype (i32 -> u32), tombstone reuse/drop, contract flag loss,
-        //    and registration-order-independent first-issue diagnostics (C19-01).
-        {
-            constexpr TypeGUID kExactI32 = UINT64_C(0xE1000001);
-            constexpr TypeGUID kExactU32 = UINT64_C(0xE1000002);
-
-            auto buildC19 = [&](ClassDB& db, bool reverseOrder, TypeGUID scoreExactGuid, bool keepTombstone,
-                                bool reuseTombstone, bool dropObserve, bool dropWritable) {
-                TypeInfo t;
-                t.typeGuid = 5001;
-                t.name = Name(db, "HudState");
-                t.schemaVersion = 1;
-                t.size = 32;
-                t.alignment = 8;
-                t.properties = Array<PropertyInfo>(db.Allocator());
-                t.methods = Array<MethodInfo>(db.Allocator());
-                t.signals = Array<SignalInfo>(db.Allocator());
-                t.tombstoneFieldIds = Array<uint64_t>(db.Allocator());
-
-                PropertyFlags flags = PropertyFlags::Readable | PropertyFlags::Save | PropertyFlags::Export;
-                if (!dropObserve) flags = flags | PropertyFlags::Observe;
-                if (!dropWritable) flags = flags | PropertyFlags::Writable;
-
-                PropertyInfo pScore = SchemaProperty(db, 7, "score", VariantType::Int64, flags, Variant::FromInt64(0));
-                pScore.exactTypeGuid = scoreExactGuid;
-                PropertyInfo pLives = SchemaProperty(db, 12, "lives", VariantType::Int64,
-                                                     PropertyFlags::Readable | PropertyFlags::Writable |
-                                                         PropertyFlags::Observe | PropertyFlags::Save,
-                                                     Variant::FromInt64(3));
-                pLives.exactTypeGuid = kExactI32;
-
-                if (reverseOrder) {
-                    (void)AddSchemaProperty(t, pLives);
-                    (void)AddSchemaProperty(t, pScore);
-                    if (keepTombstone) {
-                        (void)t.tombstoneFieldIds.Reserve(2);
-                        (void)t.tombstoneFieldIds.TryPushBack(900);
-                        (void)t.tombstoneFieldIds.TryPushBack(100);
-                    }
-                } else {
-                    (void)AddSchemaProperty(t, pScore);
-                    (void)AddSchemaProperty(t, pLives);
-                    if (keepTombstone) {
-                        (void)t.tombstoneFieldIds.Reserve(2);
-                        (void)t.tombstoneFieldIds.TryPushBack(100);
-                        (void)t.tombstoneFieldIds.TryPushBack(900);
-                    }
-                }
-                if (reuseTombstone) {
-                    (void)AddSchemaProperty(t, SchemaProperty(db, 100, "resurrected", VariantType::Int64,
-                                                              PropertyFlags::Save, Variant::FromInt64(0)));
-                }
-                return db.RegisterType(t).IsOk() && db.Freeze().IsOk();
-            };
-
-            ClassDB baseA(allocator.Context());
-            ClassDB baseB(allocator.Context());
-            NOVA_CHECK(context, buildC19(baseA, false, kExactI32, true, false, false, false));
-            NOVA_CHECK(context, buildC19(baseB, true, kExactI32, true, false, false, false));
-            const Result<String> jsonA = baseA.ExportApiSchemaJson();
-            const Result<String> jsonB = baseB.ExportApiSchemaJson();
-            NOVA_CHECK(context, jsonA.IsOk() && jsonB.IsOk() && jsonA.Value().View() == jsonB.Value().View());
-            NOVA_CHECK(context, Contains(jsonA.Value().View(), "\"tombstoneFieldIds\": [\"100\", \"900\"]"));
-
-            // 5a. Same VariantType (Int64) & byte width, different exactTypeGuid (i32 -> u32) MUST be rejected.
-            ClassDB retypeU32(allocator.Context());
-            NOVA_CHECK(context, buildC19(retypeU32, false, kExactU32, true, false, false, false));
-            CompatibilityIssue issueA{};
-            CompatibilityIssue issueB{};
-            const Result<void> rA = retypeU32.CheckCompatibilityDetailed(baseA, issueA);
-            const Result<void> rB = retypeU32.CheckCompatibilityDetailed(baseB, issueB);
-            NOVA_CHECK(context, rA.IsErr() && rA.Code() == ErrorCode::IncompatibleContent);
-            NOVA_CHECK(context, issueA.kind == CompatibilityIssue::Kind::PropertyTypeChanged &&
-                                    issueA.ownerGuid == 5001 && issueA.stableFieldId == 7 &&
-                                    issueA.memberName == StringView("score"));
-            // Registration-order invariant first incompatible item.
-            NOVA_CHECK(context, rB.IsErr() && issueB.kind == issueA.kind && issueB.stableFieldId == issueA.stableFieldId);
-
-            // 5b. Baseline tombstoned ID (100) reused by active property MUST be rejected.
-            ClassDB tombReuse(allocator.Context());
-            NOVA_CHECK(context, buildC19(tombReuse, false, kExactI32, false, true, false, false));
-            CompatibilityIssue issueReuse{};
-            const Result<void> rReuse = tombReuse.CheckCompatibilityDetailed(baseA, issueReuse);
-            NOVA_CHECK(context, rReuse.IsErr() && rReuse.Code() == ErrorCode::IncompatibleContent &&
-                                    issueReuse.kind == CompatibilityIssue::Kind::TombstoneReused &&
-                                    issueReuse.stableFieldId == 100);
-
-            // 5c. Baseline tombstoned ID dropped MUST be rejected.
-            ClassDB tombDrop(allocator.Context());
-            NOVA_CHECK(context, buildC19(tombDrop, false, kExactI32, false, false, false, false));
-            CompatibilityIssue issueDrop{};
-            const Result<void> rDrop = tombDrop.CheckCompatibilityDetailed(baseA, issueDrop);
-            NOVA_CHECK(context, rDrop.IsErr() && rDrop.Code() == ErrorCode::IncompatibleContent &&
-                                    issueDrop.kind == CompatibilityIssue::Kind::TombstoneDropped &&
-                                    issueDrop.stableFieldId == 100);
-
-            // 5d. Lost Observe / Writable flags MUST be rejected.
-            ClassDB lostObs(allocator.Context());
-            NOVA_CHECK(context, buildC19(lostObs, false, kExactI32, true, false, true, false));
-            CompatibilityIssue issueObs{};
-            NOVA_CHECK(context, lostObs.CheckCompatibilityDetailed(baseA, issueObs).IsErr() &&
-                                    issueObs.kind == CompatibilityIssue::Kind::PropertyObserveFlagLost &&
-                                    issueObs.stableFieldId == 7);
-
-            ClassDB lostWrt(allocator.Context());
-            NOVA_CHECK(context, buildC19(lostWrt, false, kExactI32, true, false, false, true));
-            CompatibilityIssue issueWrt{};
-            NOVA_CHECK(context, lostWrt.CheckCompatibilityDetailed(baseA, issueWrt).IsErr() &&
-                                    issueWrt.kind == CompatibilityIssue::Kind::PropertyWritableFlagLost &&
-                                    issueWrt.stableFieldId == 7);
-
-            // 5e. Baseline frozen table remains readable and valid after all rejections.
-            const TypeInfo* stillValid = baseA.FindByGuid(5001);
-            NOVA_CHECK(context, stillValid != nullptr && baseA.IsFrozen());
-            const PropertyInfo* scoreStill = baseA.FindProperty(stillValid->typeId, 7);
-            NOVA_CHECK(context, scoreStill != nullptr && scoreStill->exactTypeGuid == kExactI32);
-            NOVA_CHECK(context, baseA.IsTombstoneFieldId(stillValid->typeId, 100));
-        }
     }
+}
+
+bool BuildUnitBaseline(ClassDB& db) {
+    EnumInfo e;
+    e.enumGuid = 301;
+    e.name = Name(db, "Mode");
+    e.values = Array<EnumValueInfo>(db.Allocator());
+    (void)e.values.Reserve(2);
+    (void)e.values.TryPushBack(EnumValueInfo{Name(db, "Idle"), 0});
+    (void)e.values.TryPushBack(EnumValueInfo{Name(db, "Run"), 1});
+    if (db.RegisterEnum(e).IsErr()) {
+        return false;
+    }
+    TypeInfo t;
+    t.typeGuid = 3001;
+    t.name = Name(db, "Unit");
+    t.schemaVersion = 2;
+    t.size = 32;
+    t.alignment = 8;
+    t.properties = Array<PropertyInfo>(db.Allocator());
+    t.methods = Array<MethodInfo>(db.Allocator());
+    t.signals = Array<SignalInfo>(db.Allocator());
+    (void)AddSchemaProperty(t, SchemaProperty(db, 10, "hp", VariantType::Int64, PropertyFlags::Save,
+                                              Variant::FromInt64(100)));
+    MethodInfo step = SchemaMethod(db, "step", VariantType::Int64);
+    (void)AddSchemaParameter(step, SchemaParameter(db, "dt", VariantType::Int64));
+    (void)AddSchemaMethod(t, std::move(step));
+    SignalInfo sig;
+    sig.name = Name(db, "died");
+    sig.payloadFields = Array<ParameterInfo>(db.Allocator());
+    (void)sig.payloadFields.Reserve(1);
+    (void)sig.payloadFields.TryPushBack(SchemaParameter(db, "reason", VariantType::Int64));
+    (void)t.signals.Reserve(1);
+    (void)t.signals.TryPushBack(std::move(sig));
+    return db.RegisterType(t).IsOk();
+}
+
+NOVA_TEST_NOINLINE void Gen02Part2AdditiveEvolution(TestContext& context, TestAllocator& allocator, const ClassDB& v1) {
+    ClassDB v2(allocator.Context());
+    EnumInfo e;
+    e.enumGuid = 301;
+    e.name = Name(v2, "Mode");
+    e.values = Array<EnumValueInfo>(v2.Allocator());
+    (void)e.values.Reserve(3);
+    (void)e.values.TryPushBack(EnumValueInfo{Name(v2, "Idle"), 0});
+    (void)e.values.TryPushBack(EnumValueInfo{Name(v2, "Run"), 1});
+    (void)e.values.TryPushBack(EnumValueInfo{Name(v2, "Dash"), 2}); // additive enum value
+    NOVA_CHECK(context, v2.RegisterEnum(e).IsOk());
+
+    TypeInfo t;
+    t.typeGuid = 3001;
+    t.name = Name(v2, "Unit");
+    t.schemaVersion = 3; // forward version bump
+    t.size = 48;
+    t.alignment = 8;
+    t.properties = Array<PropertyInfo>(v2.Allocator());
+    t.methods = Array<MethodInfo>(v2.Allocator());
+    t.signals = Array<SignalInfo>(v2.Allocator());
+    (void)AddSchemaProperty(t, SchemaProperty(v2, 10, "health_points", VariantType::Int64,
+                                              PropertyFlags::Save | PropertyFlags::Observe,
+                                              Variant::FromInt64(100)));
+    (void)AddSchemaProperty(t, SchemaProperty(v2, 11, "armor", VariantType::Int64, PropertyFlags::Save,
+                                              Variant::FromInt64(0)));
+    MethodInfo step = SchemaMethod(v2, "step", VariantType::Int64);
+    (void)AddSchemaParameter(step, SchemaParameter(v2, "dt", VariantType::Int64));
+    ParameterInfo scale = SchemaParameter(v2, "scale", VariantType::Float64);
+    scale.hasDefaultValue = true;
+    scale.defaultValue = Variant::FromFloat64(1.0);
+    (void)AddSchemaParameter(step, scale); // additive trailing default param
+    (void)AddSchemaMethod(t, std::move(step));
+    SignalInfo sig;
+    sig.name = Name(v2, "died");
+    sig.payloadFields = Array<ParameterInfo>(v2.Allocator());
+    (void)sig.payloadFields.Reserve(2);
+    (void)sig.payloadFields.TryPushBack(SchemaParameter(v2, "reason", VariantType::Int64));
+    (void)sig.payloadFields.TryPushBack(SchemaParameter(v2, "killer", VariantType::Int64));
+    (void)t.signals.Reserve(1);
+    (void)t.signals.TryPushBack(std::move(sig));
+    NOVA_CHECK(context, v2.RegisterType(t).IsOk());
+
+    NOVA_CHECK(context, v2.CheckCompatibilityWith(v1).IsOk());
+    const Result<uint64_t> h1 = v1.ComputeSchemaHash();
+    const Result<uint64_t> h2 = v2.ComputeSchemaHash();
+    NOVA_CHECK(context, h1.IsOk() && h2.IsOk() && h1.Value() != h2.Value());
+}
+
+NOVA_TEST_NOINLINE void Gen02Part3BreakingRegressions(TestContext& context, TestAllocator& allocator,
+                                                      const ClassDB& v1) {
+    // 4a. schemaVersion downgrade (2 -> 1).
+    {
+        ClassDB downgraded(allocator.Context());
+        EnumInfo e;
+        e.enumGuid = 301;
+        e.name = Name(downgraded, "Mode");
+        e.values = Array<EnumValueInfo>(downgraded.Allocator());
+        (void)e.values.Reserve(2);
+        (void)e.values.TryPushBack(EnumValueInfo{Name(downgraded, "Idle"), 0});
+        (void)e.values.TryPushBack(EnumValueInfo{Name(downgraded, "Run"), 1});
+        NOVA_CHECK(context, downgraded.RegisterEnum(e).IsOk());
+        TypeInfo t;
+        t.typeGuid = 3001;
+        t.name = Name(downgraded, "Unit");
+        t.schemaVersion = 1; // downgrade from 2 -> 1
+        t.properties = Array<PropertyInfo>(downgraded.Allocator());
+        t.methods = Array<MethodInfo>(downgraded.Allocator());
+        t.signals = Array<SignalInfo>(downgraded.Allocator());
+        (void)AddSchemaProperty(t, SchemaProperty(downgraded, 10, "hp", VariantType::Int64, PropertyFlags::Save,
+                                                  Variant::FromInt64(100)));
+        MethodInfo step = SchemaMethod(downgraded, "step", VariantType::Int64);
+        (void)AddSchemaParameter(step, SchemaParameter(downgraded, "dt", VariantType::Int64));
+        (void)AddSchemaMethod(t, std::move(step));
+        SignalInfo sig;
+        sig.name = Name(downgraded, "died");
+        sig.payloadFields = Array<ParameterInfo>(downgraded.Allocator());
+        (void)sig.payloadFields.Reserve(1);
+        (void)sig.payloadFields.TryPushBack(SchemaParameter(downgraded, "reason", VariantType::Int64));
+        (void)t.signals.Reserve(1);
+        (void)t.signals.TryPushBack(std::move(sig));
+        NOVA_CHECK(context, downgraded.RegisterType(t).IsOk());
+        const Result<void> compat = downgraded.CheckCompatibilityWith(v1);
+        NOVA_CHECK(context, compat.IsErr() && compat.Code() == ErrorCode::VersionMismatch);
+    }
+    // 4b. Property type change for existing stableFieldId=10 (Int64 -> Float64).
+    {
+        ClassDB brokenType(allocator.Context());
+        EnumInfo e;
+        e.enumGuid = 301;
+        e.name = Name(brokenType, "Mode");
+        e.values = Array<EnumValueInfo>(brokenType.Allocator());
+        (void)e.values.Reserve(2);
+        (void)e.values.TryPushBack(EnumValueInfo{Name(brokenType, "Idle"), 0});
+        (void)e.values.TryPushBack(EnumValueInfo{Name(brokenType, "Run"), 1});
+        NOVA_CHECK(context, brokenType.RegisterEnum(e).IsOk());
+        TypeInfo t;
+        t.typeGuid = 3001;
+        t.name = Name(brokenType, "Unit");
+        t.schemaVersion = 2;
+        t.properties = Array<PropertyInfo>(brokenType.Allocator());
+        t.methods = Array<MethodInfo>(brokenType.Allocator());
+        t.signals = Array<SignalInfo>(brokenType.Allocator());
+        (void)AddSchemaProperty(t, SchemaProperty(brokenType, 10, "hp", VariantType::Float64, PropertyFlags::Save,
+                                                  Variant::FromFloat64(100.0)));
+        MethodInfo step = SchemaMethod(brokenType, "step", VariantType::Int64);
+        (void)AddSchemaParameter(step, SchemaParameter(brokenType, "dt", VariantType::Int64));
+        (void)AddSchemaMethod(t, std::move(step));
+        SignalInfo sig;
+        sig.name = Name(brokenType, "died");
+        sig.payloadFields = Array<ParameterInfo>(brokenType.Allocator());
+        (void)sig.payloadFields.Reserve(1);
+        (void)sig.payloadFields.TryPushBack(SchemaParameter(brokenType, "reason", VariantType::Int64));
+        (void)t.signals.Reserve(1);
+        (void)t.signals.TryPushBack(std::move(sig));
+        NOVA_CHECK(context, brokenType.RegisterType(t).IsOk());
+        const Result<void> compat = brokenType.CheckCompatibilityWith(v1);
+        NOVA_CHECK(context, compat.IsErr() && compat.Code() == ErrorCode::IncompatibleContent);
+    }
+    // 4c. Persisted property lost Save flag & enum numeric value changed & removed type/method/signal.
+    {
+        ClassDB emptyDb(allocator.Context());
+        const Result<void> removedEnum = emptyDb.CheckCompatibilityWith(v1);
+        NOVA_CHECK(context, removedEnum.IsErr() && removedEnum.Code() == ErrorCode::IncompatibleContent);
+    }
+    {
+        ClassDB badEnumNum(allocator.Context());
+        EnumInfo e;
+        e.enumGuid = 301;
+        e.name = Name(badEnumNum, "Mode");
+        e.values = Array<EnumValueInfo>(badEnumNum.Allocator());
+        (void)e.values.Reserve(2);
+        (void)e.values.TryPushBack(EnumValueInfo{Name(badEnumNum, "Idle"), 0});
+        (void)e.values.TryPushBack(EnumValueInfo{Name(badEnumNum, "Run"), 99}); // renumbered
+        NOVA_CHECK(context, badEnumNum.RegisterEnum(e).IsOk());
+        const Result<void> enumCompat = badEnumNum.CheckCompatibilityWith(v1);
+        NOVA_CHECK(context, enumCompat.IsErr() && enumCompat.Code() == ErrorCode::IncompatibleContent);
+    }
+    {
+        ClassDB lostSave(allocator.Context());
+        EnumInfo e2;
+        e2.enumGuid = 301;
+        e2.name = Name(lostSave, "Mode");
+        e2.values = Array<EnumValueInfo>(lostSave.Allocator());
+        (void)e2.values.Reserve(2);
+        (void)e2.values.TryPushBack(EnumValueInfo{Name(lostSave, "Idle"), 0});
+        (void)e2.values.TryPushBack(EnumValueInfo{Name(lostSave, "Run"), 1});
+        NOVA_CHECK(context, lostSave.RegisterEnum(e2).IsOk());
+        TypeInfo t;
+        t.typeGuid = 3001;
+        t.name = Name(lostSave, "Unit");
+        t.schemaVersion = 2;
+        t.properties = Array<PropertyInfo>(lostSave.Allocator());
+        t.methods = Array<MethodInfo>(lostSave.Allocator());
+        t.signals = Array<SignalInfo>(lostSave.Allocator());
+        (void)AddSchemaProperty(t, SchemaProperty(lostSave, 10, "hp", VariantType::Int64, PropertyFlags::Transient,
+                                                  Variant::FromInt64(100)));
+        MethodInfo step = SchemaMethod(lostSave, "step", VariantType::Int64);
+        (void)AddSchemaParameter(step, SchemaParameter(lostSave, "dt", VariantType::Int64));
+        (void)AddSchemaMethod(t, std::move(step));
+        SignalInfo sig;
+        sig.name = Name(lostSave, "died");
+        sig.payloadFields = Array<ParameterInfo>(lostSave.Allocator());
+        (void)sig.payloadFields.Reserve(1);
+        (void)sig.payloadFields.TryPushBack(SchemaParameter(lostSave, "reason", VariantType::Int64));
+        (void)t.signals.Reserve(1);
+        (void)t.signals.TryPushBack(std::move(sig));
+        NOVA_CHECK(context, lostSave.RegisterType(t).IsOk());
+        const Result<void> saveCompat = lostSave.CheckCompatibilityWith(v1);
+        NOVA_CHECK(context, saveCompat.IsErr() && saveCompat.Code() == ErrorCode::IncompatibleContent);
+    }
+}
+
+NOVA_TEST_NOINLINE void Gen02Part4C19Guards(TestContext& context, TestAllocator& allocator) {
+    // 5. Same-width exactTypeGuid retype (i32 -> u32), tombstone reuse/drop, contract flag loss,
+    //    and registration-order-independent first-issue diagnostics (C19-01).
+    constexpr TypeGUID kExactI32 = UINT64_C(0xE1000001);
+    constexpr TypeGUID kExactU32 = UINT64_C(0xE1000002);
+
+    auto buildC19 = [](ClassDB& db, bool reverseOrder, TypeGUID scoreExactGuid, bool keepTombstone,
+                       bool reuseTombstone, bool dropObserve, bool dropWritable) {
+        TypeInfo t;
+        t.typeGuid = 5001;
+        t.name = Name(db, "HudState");
+        t.schemaVersion = 1;
+        t.size = 32;
+        t.alignment = 8;
+        t.properties = Array<PropertyInfo>(db.Allocator());
+        t.methods = Array<MethodInfo>(db.Allocator());
+        t.signals = Array<SignalInfo>(db.Allocator());
+        t.tombstoneFieldIds = Array<uint64_t>(db.Allocator());
+
+        PropertyFlags flags = PropertyFlags::Readable | PropertyFlags::Save | PropertyFlags::Export;
+        if (!dropObserve) flags = flags | PropertyFlags::Observe;
+        if (!dropWritable) flags = flags | PropertyFlags::Writable;
+
+        PropertyInfo pScore = SchemaProperty(db, 7, "score", VariantType::Int64, flags, Variant::FromInt64(0));
+        pScore.exactTypeGuid = scoreExactGuid;
+        PropertyInfo pLives = SchemaProperty(db, 12, "lives", VariantType::Int64,
+                                             PropertyFlags::Readable | PropertyFlags::Writable |
+                                                 PropertyFlags::Observe | PropertyFlags::Save,
+                                             Variant::FromInt64(3));
+        pLives.exactTypeGuid = kExactI32;
+
+        if (reverseOrder) {
+            (void)AddSchemaProperty(t, pLives);
+            (void)AddSchemaProperty(t, pScore);
+            if (keepTombstone) {
+                (void)t.tombstoneFieldIds.Reserve(2);
+                (void)t.tombstoneFieldIds.TryPushBack(900);
+                (void)t.tombstoneFieldIds.TryPushBack(100);
+            }
+        } else {
+            (void)AddSchemaProperty(t, pScore);
+            (void)AddSchemaProperty(t, pLives);
+            if (keepTombstone) {
+                (void)t.tombstoneFieldIds.Reserve(2);
+                (void)t.tombstoneFieldIds.TryPushBack(100);
+                (void)t.tombstoneFieldIds.TryPushBack(900);
+            }
+        }
+        if (reuseTombstone) {
+            (void)AddSchemaProperty(t, SchemaProperty(db, 100, "resurrected", VariantType::Int64,
+                                                      PropertyFlags::Save, Variant::FromInt64(0)));
+        }
+        return db.RegisterType(t).IsOk() && db.Freeze().IsOk();
+    };
+
+    ClassDB baseA(allocator.Context());
+    ClassDB baseB(allocator.Context());
+    NOVA_CHECK(context, buildC19(baseA, false, kExactI32, true, false, false, false));
+    NOVA_CHECK(context, buildC19(baseB, true, kExactI32, true, false, false, false));
+    const Result<String> jsonA = baseA.ExportApiSchemaJson();
+    const Result<String> jsonB = baseB.ExportApiSchemaJson();
+    NOVA_CHECK(context, jsonA.IsOk() && jsonB.IsOk() && jsonA.Value().View() == jsonB.Value().View());
+    NOVA_CHECK(context, Contains(jsonA.Value().View(), "\"tombstoneFieldIds\": [\"100\", \"900\"]"));
+
+    // 5a. Same VariantType (Int64) & byte width, different exactTypeGuid (i32 -> u32) MUST be rejected.
+    {
+        ClassDB retypeU32(allocator.Context());
+        NOVA_CHECK(context, buildC19(retypeU32, false, kExactU32, true, false, false, false));
+        CompatibilityIssue issueA{};
+        CompatibilityIssue issueB{};
+        const Result<void> rA = retypeU32.CheckCompatibilityDetailed(baseA, issueA);
+        const Result<void> rB = retypeU32.CheckCompatibilityDetailed(baseB, issueB);
+        NOVA_CHECK(context, rA.IsErr() && rA.Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(context, issueA.kind == CompatibilityIssue::Kind::PropertyTypeChanged &&
+                                issueA.ownerGuid == 5001 && issueA.stableFieldId == 7 &&
+                                issueA.memberName == StringView("score"));
+        NOVA_CHECK(context, rB.IsErr() && issueB.kind == issueA.kind && issueB.stableFieldId == issueA.stableFieldId);
+    }
+
+    // 5b. Baseline tombstoned ID (100) reused by active property MUST be rejected.
+    {
+        ClassDB tombReuse(allocator.Context());
+        NOVA_CHECK(context, buildC19(tombReuse, false, kExactI32, false, true, false, false));
+        CompatibilityIssue issueReuse{};
+        const Result<void> rReuse = tombReuse.CheckCompatibilityDetailed(baseA, issueReuse);
+        NOVA_CHECK(context, rReuse.IsErr() && rReuse.Code() == ErrorCode::IncompatibleContent &&
+                                issueReuse.kind == CompatibilityIssue::Kind::TombstoneReused &&
+                                issueReuse.stableFieldId == 100);
+    }
+
+    // 5c. Baseline tombstoned ID dropped MUST be rejected.
+    {
+        ClassDB tombDrop(allocator.Context());
+        NOVA_CHECK(context, buildC19(tombDrop, false, kExactI32, false, false, false, false));
+        CompatibilityIssue issueDrop{};
+        const Result<void> rDrop = tombDrop.CheckCompatibilityDetailed(baseA, issueDrop);
+        NOVA_CHECK(context, rDrop.IsErr() && rDrop.Code() == ErrorCode::IncompatibleContent &&
+                                issueDrop.kind == CompatibilityIssue::Kind::TombstoneDropped &&
+                                issueDrop.stableFieldId == 100);
+    }
+
+    // 5d. Lost Observe / Writable flags MUST be rejected.
+    {
+        ClassDB lostObs(allocator.Context());
+        NOVA_CHECK(context, buildC19(lostObs, false, kExactI32, true, false, true, false));
+        CompatibilityIssue issueObs{};
+        NOVA_CHECK(context, lostObs.CheckCompatibilityDetailed(baseA, issueObs).IsErr() &&
+                                issueObs.kind == CompatibilityIssue::Kind::PropertyObserveFlagLost &&
+                                issueObs.stableFieldId == 7);
+    }
+    {
+        ClassDB lostWrt(allocator.Context());
+        NOVA_CHECK(context, buildC19(lostWrt, false, kExactI32, true, false, false, true));
+        CompatibilityIssue issueWrt{};
+        NOVA_CHECK(context, lostWrt.CheckCompatibilityDetailed(baseA, issueWrt).IsErr() &&
+                                issueWrt.kind == CompatibilityIssue::Kind::PropertyWritableFlagLost &&
+                                issueWrt.stableFieldId == 7);
+    }
+
+    // 5e. Baseline frozen table remains readable and valid after all rejections.
+    const TypeInfo* stillValid = baseA.FindByGuid(5001);
+    NOVA_CHECK(context, stillValid != nullptr && baseA.IsFrozen());
+    const PropertyInfo* scoreStill = baseA.FindProperty(stillValid->typeId, 7);
+    NOVA_CHECK(context, scoreStill != nullptr && scoreStill->exactTypeGuid == kExactI32);
+    NOVA_CHECK(context, baseA.IsTombstoneFieldId(stillValid->typeId, 100));
+}
+
+NOVA_TEST_NOINLINE void Gen02CrossVersionAbiAndCompatibilityGuards(TestContext& context) {
+    TestAllocator allocator;
+    Gen02Part1AbiAndDeterminism(context, allocator);
+    {
+        ClassDB v1(allocator.Context());
+        NOVA_CHECK(context, BuildUnitBaseline(v1));
+        Gen02Part2AdditiveEvolution(context, allocator, v1);
+        Gen02Part3BreakingRegressions(context, allocator, v1);
+    }
+    Gen02Part4C19Guards(context, allocator);
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 

@@ -316,6 +316,41 @@ void TestLang02(AllocatorContext allocator) {
     NOVA_CHECK(SelectPluralCategory("ar", 11, false) == PluralCategory::Many);
     NOVA_CHECK(SelectPluralCategory("ar", 99, false) == PluralCategory::Many);
     NOVA_CHECK(SelectPluralCategory("ar", 100, false) == PluralCategory::Other);
+    // de / fr / es / ja / ko / pt CLDR plural rules (cardinal, ordinal & decimals).
+    NOVA_CHECK(SelectPluralCategory("de", 0, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("de", 1, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("de", 2, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("de", 1, true) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategoryDecimal("de", 1.0, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategoryDecimal("de", 1.5, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("fr", 0, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("fr", 1, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("fr", 2, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("fr", 1000000, false) == PluralCategory::Many);
+    NOVA_CHECK(SelectPluralCategory("fr", 1, true) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("fr", 2, true) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategoryDecimal("fr", 0.5, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategoryDecimal("fr", 1.5, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategoryDecimal("fr", 2.5, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("es", 0, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("es", 1, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("es", 2, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("es", 1000000, false) == PluralCategory::Many);
+    NOVA_CHECK(SelectPluralCategoryDecimal("es", 1.5, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("pt", 0, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("pt", 1, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategory("pt", 2, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("pt", 1000000, false) == PluralCategory::Many);
+    NOVA_CHECK(SelectPluralCategoryDecimal("pt", 0.5, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategoryDecimal("pt", 1.5, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategoryDecimal("pt", 2.5, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("ja", 0, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("ja", 1, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategory("ko", 1, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategoryDecimal("en", 1.0, false) == PluralCategory::One);
+    NOVA_CHECK(SelectPluralCategoryDecimal("en", 1.5, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategoryDecimal("ru", 1.5, false) == PluralCategory::Other);
+    NOVA_CHECK(SelectPluralCategoryDecimal("ar", 1.5, false) == PluralCategory::Other);
 
     // en plural / ordinal.
     const char* enCoins = "{count, plural, one {# coin} other {# coins}}";
@@ -364,6 +399,52 @@ void TestLang02(AllocatorContext allocator) {
                   arExpected[i]);
     }
     NOVA_CHECK(SelectPluralCategory("ar", 0, false) == PluralCategory::Zero);
+
+    // =N exact match rules & decimal plural selection.
+    const char* exactPattern = "{count, plural, =0 {none} =1 {single} =1.5 {one and a half} one {# one} other {# many}}";
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", exactPattern, Span<const LocArg>(&zero, 1))).View(), "none");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", exactPattern, Span<const LocArg>(&one, 1))).View(), "single");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "fr-FR", exactPattern, Span<const LocArg>(&zero, 1))).View(), "none");
+    const LocArg half = LocArg::FromFloat("count", 0.5);
+    const LocArg onePointFive = LocArg::FromFloat("count", 1.5);
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "fr-FR", exactPattern, Span<const LocArg>(&half, 1))).View(), "0.5 one");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", exactPattern, Span<const LocArg>(&half, 1))).View(), "0.5 many");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", exactPattern, Span<const LocArg>(&onePointFive, 1))).View(),
+              "one and a half");
+    // Nearby selectors remain distinct. The order of branches must not
+    // change the result for numbers within the old epsilon of each other.
+    const char* closePattern =
+        "{count, plural, =0.3 {a} =0.30000000000000004 {b} =1 {c} =1.0000000001 {d} other {miss}}";
+    const double closeValues[] = {0.3, 0.30000000000000004, 1.0, 1.0000000001, 1.0000000002};
+    const char* closeExpected[] = {"a", "b", "c", "d", "miss"};
+    for (size_t i = 0; i < 5; ++i) {
+        const LocArg arg = LocArg::FromFloat("count", closeValues[i]);
+        NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", closePattern, Span<const LocArg>(&arg, 1))).View(),
+                  closeExpected[i]);
+    }
+    const char* bigPattern = "{count, plural, =9007199254740993 {odd} other {miss}}";
+    const LocArg bigInt = LocArg::FromInt("count", 9007199254740993ll);
+    const LocArg bigFloat = LocArg::FromFloat("count", 9007199254740992.0);
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", bigPattern, Span<const LocArg>(&bigInt, 1))).View(), "odd");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", bigPattern, Span<const LocArg>(&bigFloat, 1))).View(), "miss");
+    NOVA_CHECK(!CompiledMessage::Compile(allocator, "{count, plural, =1.01 {a} =1.010 {b} other {miss}}"));
+    NOVA_CHECK(!CompiledMessage::Compile(allocator, "{count, plural, =1.00000000000000001 {a} other {miss}}"));
+    const char* enDecimal = "{count, plural, one {# unit} other {# units}}";
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "en-US", enDecimal, Span<const LocArg>(&onePointFive, 1))).View(),
+              "1.5 units");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "de-DE", enDecimal, Span<const LocArg>(&onePointFive, 1))).View(),
+              "1.5 units");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "fr-FR", enDecimal, Span<const LocArg>(&onePointFive, 1))).View(),
+              "1.5 unit");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "pt-BR", enDecimal, Span<const LocArg>(&onePointFive, 1))).View(),
+              "1.5 unit");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "es-ES", enDecimal, Span<const LocArg>(&onePointFive, 1))).View(),
+              "1.5 units");
+    const char* frOrdinal = "{n, selectordinal, one {#er} other {#e}}";
+    const LocArg nOne = LocArg::FromInt("n", 1);
+    const LocArg nTwo = LocArg::FromInt("n", 2);
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "fr-FR", frOrdinal, Span<const LocArg>(&nOne, 1))).View(), "1er");
+    NOVA_TEXT(NOVA_GET(FormatWith(allocator, "fr-FR", frOrdinal, Span<const LocArg>(&nTwo, 1))).View(), "2e");
 
     // select + nested plural + # propagation.
     const char* selectPattern = "{gender, select, male {He} female {She} other {They}}";
@@ -445,6 +526,9 @@ void TestLang02PatternErrors(AllocatorContext allocator) {
         {"bad {a, plural, one {x}}", ErrorCode::InvalidArgument, "missing other branch", 4},
         {"bad {a, plural, other {x}, other {y}}", ErrorCode::InvalidArgument, "duplicate branch key", 4},
         {"bad {a, plural, weird {x}, other {y}}", ErrorCode::InvalidArgument, "unknown plural category", 4},
+        {"bad {a, plural, =0 {x}, =0.0 {y}, other {z}}", ErrorCode::InvalidArgument, "duplicate branch key", 4},
+        {"bad {a, plural, =abc {x}, other {y}}", ErrorCode::InvalidEncoding, "malformed placeholder", 4},
+        {"bad {a, plural, =0 {x}}", ErrorCode::InvalidArgument, "missing other branch", 4},
         {"bad }", ErrorCode::InvalidEncoding, "malformed placeholder", 4},
     };
     for (const BadCase& item : bad) {
@@ -892,8 +976,33 @@ void TestLoc03(AllocatorContext allocator) {
     PseudoLocaleConfig badConfig{};
     badConfig.expansionPercent = 101;
     NOVA_CHECK(PseudoLocalize(allocator, "Hello", badConfig).IsErr());
+    String hugePseudo(allocator);
+    NOVA_CHECK(hugePseudo.Reserve(65537u));
+    for (size_t i = 0; i < 65537u; ++i) {
+        NOVA_CHECK(hugePseudo.TryAppend(StringView("a", 1)));
+    }
+    auto hugePseudoRes = PseudoLocalize(allocator, hugePseudo.View(), config);
+    NOVA_CHECK(hugePseudoRes.IsErr() && hugePseudoRes.Code() == ErrorCode::SizeOverflow);
 
-    // Overflow/clipping detection flags overflowing bounds.
+    // JSON/CSV security bounds: embedded NUL, \u0000 escape, duplicate entry fields.
+    {
+        const char rawNulCsv[] = "k.a,hello\0world\n";
+        auto rawNulRes = StringTable::ParseCsv(allocator, StringView(rawNulCsv, sizeof(rawNulCsv) - 1));
+        NOVA_CHECK(rawNulRes.IsErr() && rawNulRes.Code() == ErrorCode::InvalidEncoding);
+        auto escNulRes = StringTable::ParseJson(allocator, "{\"k.a\":\"hello\\u0000world\"}");
+        NOVA_CHECK(escNulRes.IsErr() && escNulRes.Code() == ErrorCode::InvalidEncoding);
+        auto dupTextRes = StringTable::ParseJson(
+            allocator, "{\"entries\":[{\"key\":\"k.a\",\"text\":\"one\",\"text\":\"two\"}]}");
+        NOVA_CHECK(dupTextRes.IsErr() && dupTextRes.Code() == ErrorCode::DuplicateKey);
+        auto dupNoteRes = StringTable::ParseJson(
+            allocator, "{\"entries\":[{\"key\":\"k.a\",\"text\":\"one\",\"note\":\"n1\",\"note\":\"n2\"}]}");
+        NOVA_CHECK(dupNoteRes.IsErr() && dupNoteRes.Code() == ErrorCode::DuplicateKey);
+        auto dupArgsRes = StringTable::ParseJson(
+            allocator, "{\"entries\":[{\"key\":\"k.a\",\"text\":\"one\",\"args\":{},\"args\":{}}]}");
+        NOVA_CHECK(dupArgsRes.IsErr() && dupArgsRes.Code() == ErrorCode::DuplicateKey);
+    }
+
+    // Overflow/clipping detection flags overflowing bounds (and never bypasses NaN).
     const LayoutBound bounds[] = {{0.0f, 0.0f, 100.0f, 30.0f}, {0.0f, 40.0f, 200.0f, 40.0f}, {0.0f, 90.0f, 50.0f, 20.0f}};
     const TextMeasurement measured[] = {{80.0f, 20.0f}, {260.0f, 45.0f}, {50.0f, 20.0f}};
     OverflowReport overflow = DetectTextOverflow(Span<const LayoutBound>(bounds, 3), Span<const TextMeasurement>(measured, 3));
@@ -901,6 +1010,14 @@ void TestLoc03(AllocatorContext allocator) {
     NOVA_CHECK(overflow.issues[0].index == 1);
     NOVA_CHECK(overflow.issues[0].overflowX == 60.0f && overflow.issues[0].overflowY == 5.0f);
     NOVA_CHECK(overflow.maxOverflowX == 60.0f && overflow.maxOverflowY == 5.0f);
+    const uint32_t nanBits = 0x7FC00000u;
+    float nanVal = 0.0f;
+    memcpy(&nanVal, &nanBits, sizeof(nanVal));
+    const LayoutBound nanBound{0.0f, 0.0f, 100.0f, 30.0f};
+    const TextMeasurement nanMeasured{nanVal, 10.0f};
+    OverflowReport nanOverflow =
+        DetectTextOverflow(Span<const LayoutBound>(&nanBound, 1), Span<const TextMeasurement>(&nanMeasured, 1));
+    NOVA_CHECK(nanOverflow.checked == 1 && nanOverflow.overflowCount == 1);
 
     // Pseudo-localized text expands past a fixed button bound while source fits.
     const char* buttonText = "abcdefghijklmnopqrst";

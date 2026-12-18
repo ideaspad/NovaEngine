@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "backends/null/null_device.hpp"
+#include "core/pipeline_cache.hpp"
 #include "foundation.hpp"
 #include "memory/allocator.hpp"
 #include "sequence/array.hpp"
@@ -49,6 +50,7 @@ struct FixtureFiles {
     Array<uint8_t> multiBundle;
     Array<uint8_t> vulkanManifest;
     Array<uint8_t> webgl2Manifest;
+    const char* g06SamplesDir = nullptr;
 };
 
 [[nodiscard]] bool ReadFileBytes(const char* path, AllocatorContext allocator, Array<uint8_t>& out) noexcept {
@@ -129,6 +131,8 @@ void RecomputeBundleHeaderChecksum(Array<uint8_t>& bytes) noexcept {
 [[nodiscard]] Span<const uint8_t> AsSpan(const Array<uint8_t>& buf) noexcept {
     return Span<const uint8_t>(buf.Data(), buf.Size());
 }
+
+#include "native_nvsh.hpp"
 
 // ---------------------------------------------------------------------------
 // S1: Real Offline Vulkan SPIR-V 1.3 Artifact & Warmup Consumption
@@ -291,9 +295,11 @@ void RunS2WebGL2AndMultiBackendFilter(const FixtureFiles& fx) noexcept {
         CHECK(devRes.IsOk());
         rhi::NullDevice& device = *devRes.Value();
 
-        // First inspect multi-backend bundle directly for deterministic filtering.
+        // First inspect legacy multi-backend bundle directly for deterministic filtering.
+        BundleLoadOptions legacyAutoOpts{};
+        legacyAutoOpts.allowLegacyAutoBackend = true;
         ShaderArtifactBundle multiBundle;
-        CHECK(multiBundle.LoadFromBytes(alloc.Context(), AsSpan(fx.multiBundle)).IsOk());
+        CHECK(multiBundle.LoadFromBytes(alloc.Context(), AsSpan(fx.multiBundle), legacyAutoOpts).IsOk());
         CHECK(multiBundle.BundleBackend() == rhi::BackendType::Auto);
         multiTotal = multiBundle.VariantCount();
 
@@ -369,7 +375,7 @@ void RunS2WebGL2AndMultiBackendFilter(const FixtureFiles& fx) noexcept {
         CHECK(!noProject.diskCacheCompatible && noProject.diskCacheResetRequired && glLib.CachedModuleCount() == 0);
         CHECK(!kRuntime2DBuiltins[0].premultiplied && kRuntime2DBuiltins[1].premultiplied);
         CHECK(kRuntime2DBuiltins[2].stride == 20 && kRuntime2DBuiltins[0].stride == 48);
-        const Result<MountReport> glMount = glLib.MountBundle(AsSpan(fx.multiBundle));
+        const Result<MountReport> glMount = glLib.MountBundle(AsSpan(fx.multiBundle), legacyAutoOpts);
         CHECK(glMount.IsOk());
         webglAccepted = glMount.Value().acceptedForTarget;
         webglFiltered = glMount.Value().filteredOutOtherBackends;
@@ -465,7 +471,7 @@ void RunS2WebGL2AndMultiBackendFilter(const FixtureFiles& fx) noexcept {
         vkCfg.targetBackend = rhi::BackendType::Vulkan;
         ShaderLibrary vkLib;
         CHECK(vkLib.Initialize(alloc.Context(), device, vkCfg).IsOk());
-        const Result<MountReport> vkMount = vkLib.MountBundle(AsSpan(fx.multiBundle));
+        const Result<MountReport> vkMount = vkLib.MountBundle(AsSpan(fx.multiBundle), legacyAutoOpts);
         CHECK(vkMount.IsOk());
         vulkanAccepted = vkMount.Value().acceptedForTarget;
         vulkanFiltered = vkMount.Value().filteredOutOtherBackends;
@@ -571,6 +577,29 @@ void RunS3CorruptionAndUncompiledNegatives(const FixtureFiles& fx) noexcept {
                     vkLib.MountBundle(Span<const uint8_t>(fx.vulkanBundle.Data(), fx.vulkanBundle.Size() - 7u));
             CHECK(r2.IsErr() && r2.Code() == ErrorCode::IncompatibleContent);
             rejectedCases += 2u;
+        }
+
+        // ADR-0028: the Spirv13 header must be readable on baseline Vulkan 1.1.
+        {
+            uint8_t header[20] = {0x03u, 0x02u, 0x23u, 0x07u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 1u};
+            const auto validate = [&]() {
+                return ValidatePayloadForTarget(rhi::BackendType::Vulkan, ShaderPayloadFormat::Spirv13,
+                                                rhi::ShaderStage::Vertex, Span<const uint8_t>(header, sizeof(header)),
+                                                StringView("main"));
+            };
+            for (uint8_t minor = 0u; minor <= 6u; ++minor) {
+                header[5] = minor;
+                const Result<void> result = validate();
+                if (minor <= 3u) {
+                    CHECK(result.IsOk());
+                } else {
+                    CHECK(result.IsErr() && result.Code() == ErrorCode::VersionMismatch);
+                }
+            }
+            header[5] = 2u;
+            header[4] = 1u;  // Reserved byte in the version word.
+            const Result<void> malformed = validate();
+            CHECK(malformed.IsErr() && malformed.Code() == ErrorCode::VersionMismatch);
         }
 
         // 7. Truncated SPIR-V payload (18 bytes, non-4-byte-aligned) packed via SerializeShaderBundle
@@ -691,6 +720,225 @@ void RunS3CorruptionAndUncompiledNegatives(const FixtureFiles& fx) noexcept {
             vkLib.Shutdown();
             device.CollectGarbage();
             CHECK(device.Stats().liveResources == 0u);
+        }
+
+        // 11. Fail-closed NVSH v1 rejection of BackendType::Auto, BackendType::Metal, and version != 1
+        {
+            ShaderArtifactBundle strictBundle;
+            CHECK(strictBundle.LoadFromBytes(alloc.Context(), AsSpan(fx.multiBundle)).IsErr());
+            ++rejectedCases;
+
+            Array<uint8_t> metalHeader;
+            CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), metalHeader));
+            metalHeader.Data()[12u] = static_cast<uint8_t>(rhi::BackendType::Metal);
+            RecomputeBundleHeaderChecksum(metalHeader);
+            CHECK(strictBundle.LoadFromBytes(alloc.Context(), AsSpan(metalHeader)).Code() ==
+                  ErrorCode::UnsupportedPlatform);
+            ++rejectedCases;
+
+            Array<uint8_t> v2Header;
+            CHECK(CopyBytes(alloc.Context(), AsSpan(fx.vulkanBundle), v2Header));
+            WriteLe16(v2Header.Data() + 4u, 2u);
+            RecomputeBundleHeaderChecksum(v2Header);
+            CHECK(strictBundle.LoadFromBytes(alloc.Context(), AsSpan(v2Header)).Code() == ErrorCode::VersionMismatch);
+            ++rejectedCases;
+        }
+
+        // 12. Windows DX12 / DXIL NVSH v1 positive + negative validation (DXBC header, odd byte length, 0 ESSL remaps)
+        {
+            // Structural sample, not a signed program. DXBC parts may start at odd offsets.
+            constexpr uint8_t goodDxil[] = {
+                'D','X','B','C', 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
+                1,0,0,0, 85,0,0,0, 2,0,0,0, 40,0,0,0, 49,0,0,0,
+                'P','R','I','V', 1,0,0,0, 'x',
+                'D','X','I','L', 28,0,0,0, 0x60,0,1,0, 7,0,0,0,
+                'D','X','I','L', 0,1,0,0, 16,0,0,0, 4,0,0,0, 0x42,0x43,0xc0,0xde,
+            };
+            ShaderVariantInput dxIn{};
+            dxIn.shaderId = StringView("dx12_quad");
+            dxIn.variantKey = StringView("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            dxIn.entryPoint = StringView("vertexMain");
+            dxIn.stage = rhi::ShaderStage::Vertex;
+            dxIn.targetBackend = rhi::BackendType::D3D12;
+            dxIn.payloadFormat = ShaderPayloadFormat::Dxil;
+            dxIn.compiled = true;
+            dxIn.payload = Span<const uint8_t>(goodDxil, sizeof(goodDxil));
+            Array<uint8_t> dxWire(alloc.Context());
+            CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::D3D12,
+                                        Span<const ShaderVariantInput>(&dxIn, 1u), dxWire)
+                          .IsOk());
+            ShaderArtifactBundle dxBundle;
+            CHECK(dxBundle.LoadFromBytes(alloc.Context(), AsSpan(dxWire)).IsOk());
+            CHECK(dxBundle.BundleBackend() == rhi::BackendType::D3D12);
+            CheckNativeDigest(AsSpan(dxWire), "fd1391b6dfb6f350472ec852e3924396bcdc9029a351607de5264fc1dba5cd51");
+            CHECK(dxBundle.Version() == 1u && dxBundle.MetalLibraryCount() == 0u);
+            CHECK(dxBundle.Entry(0) && reinterpret_cast<uintptr_t>(dxBundle.Entry(0)->payload.Data()) % 4u == 0u);
+            CheckDxilModule(alloc.Context(), AsSpan(dxWire), dxIn);
+
+            // Preserve the old header-only fixture as a negative. It has no DXIL part.
+            uint8_t hollow[37]{};
+            memcpy(hollow, "DXBC", 4u);
+            hollow[20] = 1u;
+            hollow[24] = 37u;
+            hollow[28] = 1u;
+            dxIn.payload = Span<const uint8_t>(hollow, sizeof(hollow));
+            Array<uint8_t> invalid(alloc.Context());
+            const auto rejectDx = [&]() noexcept {
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::D3D12,
+                                            Span<const ShaderVariantInput>(&dxIn, 1u), invalid).IsOk());
+                CHECK(dxBundle.LoadFromBytes(alloc.Context(), AsSpan(invalid)).IsErr());
+                CHECK(dxBundle.VariantCount() == 1u && dxBundle.Entry(0)->payload.Size() == sizeof(goodDxil));
+                ++rejectedCases;
+            };
+            rejectDx();
+            // Part overlap, size, tag, SM version, shader kind, bitcode offset/size and magic.
+            constexpr uint8_t offsets[] = {36, 44, 49, 53, 57, 59, 61, 65, 70, 73, 77, 81};
+            for (uint8_t offset : offsets) {
+                uint8_t damaged[sizeof(goodDxil)];
+                memcpy(damaged, goodDxil, sizeof(damaged));
+                damaged[offset] ^= 0x80u;
+                dxIn.payload = Span<const uint8_t>(damaged, sizeof(damaged));
+                rejectDx();
+            }
+
+            // Bad DXBC magic rejected
+            uint8_t badMagicDxil[37]{};
+            badMagicDxil[0] = 'N';
+            badMagicDxil[1] = 'O';
+            badMagicDxil[2] = 'P';
+            badMagicDxil[3] = 'E';
+            badMagicDxil[20] = 1u;
+            badMagicDxil[24] = 37u;
+            badMagicDxil[28] = 1u;
+            dxIn.payload = Span<const uint8_t>(badMagicDxil, sizeof(badMagicDxil));
+            Array<uint8_t> badDxWire(alloc.Context());
+            CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::D3D12,
+                                        Span<const ShaderVariantInput>(&dxIn, 1u), badDxWire)
+                          .IsOk());
+            CHECK(dxBundle.LoadFromBytes(alloc.Context(), AsSpan(badDxWire)).Code() == ErrorCode::IncompatibleContent);
+            ++rejectedCases;
+
+            // Malformed DXBC header (declaredSize mismatch / partCount=0) rejected
+            uint8_t badHdrDxil[36]{};
+            badHdrDxil[0] = 'D';
+            badHdrDxil[1] = 'X';
+            badHdrDxil[2] = 'B';
+            badHdrDxil[3] = 'C';
+            badHdrDxil[20] = 1u;
+            badHdrDxil[24] = 99u;
+            badHdrDxil[28] = 0u;
+            dxIn.payload = Span<const uint8_t>(badHdrDxil, sizeof(badHdrDxil));
+            Array<uint8_t> badHdrWire(alloc.Context());
+            CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::D3D12,
+                                        Span<const ShaderVariantInput>(&dxIn, 1u), badHdrWire)
+                          .IsOk());
+            CHECK(dxBundle.LoadFromBytes(alloc.Context(), AsSpan(badHdrWire)).Code() == ErrorCode::IncompatibleContent);
+            ++rejectedCases;
+
+            // D3D12 with non-empty ESSL remap table rejected
+            dxIn.payload = Span<const uint8_t>(goodDxil, sizeof(goodDxil));
+            const UniformBlockRemap badRemap{0u, 0u, 0u, StringView("Frame")};
+            dxIn.uniformBlocks = Span<const UniformBlockRemap>(&badRemap, 1u);
+            Array<uint8_t> remapDxWire(alloc.Context());
+            CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::D3D12,
+                                        Span<const ShaderVariantInput>(&dxIn, 1u), remapDxWire)
+                          .IsOk());
+            CHECK(dxBundle.LoadFromBytes(alloc.Context(), AsSpan(remapDxWire)).Code() == ErrorCode::IncompatibleContent);
+            ++rejectedCases;
+        }
+
+        rejectedCases += CheckMetalWire(alloc.Context());
+
+        // 13. NV-9 (S1): NVSH v1 strict remap validation (Vulkan non-empty remap, WebGL2 dup unit/name/cross-kind/range/len)
+        {
+            ShaderArtifactBundle realVk;
+            CHECK(realVk.LoadFromBytes(alloc.Context(), AsSpan(fx.vulkanBundle)).IsOk());
+            const ShaderVariantArtifact* vkSrc = realVk.Entry(0);
+            CHECK(vkSrc != nullptr);
+
+            // Vulkan non-empty remap rejected
+            ShaderVariantInput vkBad{};
+            vkBad.shaderId = vkSrc->shaderId;
+            vkBad.variantKey = vkSrc->variantKey;
+            vkBad.entryPoint = vkSrc->entryPoint;
+            vkBad.stage = vkSrc->stage;
+            vkBad.targetBackend = rhi::BackendType::Vulkan;
+            vkBad.payloadFormat = ShaderPayloadFormat::Spirv13;
+            vkBad.compiled = true;
+            vkBad.payload = vkSrc->payload;
+            const UniformBlockRemap vkRemap{0u, 0u, 0u, StringView("uFrame")};
+            vkBad.uniformBlocks = Span<const UniformBlockRemap>(&vkRemap, 1u);
+            Array<uint8_t> wire(alloc.Context());
+            CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::Vulkan,
+                                        Span<const ShaderVariantInput>(&vkBad, 1u), wire).IsOk());
+            ShaderArtifactBundle probe;
+            CHECK(probe.LoadFromBytes(alloc.Context(), AsSpan(wire)).Code() == ErrorCode::IncompatibleContent);
+            ++rejectedCases;
+
+            const char* esSrc = "#version 300 es\nprecision mediump float;\nout vec4 o; void main(){ o = vec4(1.0); }\n";
+            ShaderVariantInput glBase{};
+            glBase.shaderId = StringView("nv9_gl");
+            glBase.variantKey = StringView("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+            glBase.entryPoint = StringView("main");
+            glBase.stage = rhi::ShaderStage::Fragment;
+            glBase.targetBackend = rhi::BackendType::WebGL2;
+            glBase.payloadFormat = ShaderPayloadFormat::GlslEs300;
+            glBase.compiled = true;
+            glBase.payload = Span<const uint8_t>(reinterpret_cast<const uint8_t*>(esSrc), strlen(esSrc));
+
+            // Duplicate textureUnit rejected
+            {
+                ShaderVariantInput in = glBase;
+                const CombinedSamplerRemap dupUnit[2] = {
+                        {2u, 0u, 2u, 1u, 0u, StringView("uTex0")},
+                        {2u, 2u, 2u, 3u, 0u, StringView("uTex1")},
+                };
+                in.samplerSlotCount = 2u;
+                in.combinedSamplers = Span<const CombinedSamplerRemap>(dupUnit, 2u);
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::WebGL2,
+                                            Span<const ShaderVariantInput>(&in, 1u), wire).IsOk());
+                CHECK(probe.LoadFromBytes(alloc.Context(), AsSpan(wire)).Code() == ErrorCode::IncompatibleContent);
+                ++rejectedCases;
+            }
+            // Duplicate uniformName rejected
+            {
+                ShaderVariantInput in = glBase;
+                const CombinedSamplerRemap dupName[2] = {
+                        {2u, 0u, 2u, 1u, 0u, StringView("uSame")},
+                        {2u, 2u, 2u, 3u, 1u, StringView("uSame")},
+                };
+                in.samplerSlotCount = 2u;
+                in.combinedSamplers = Span<const CombinedSamplerRemap>(dupName, 2u);
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::WebGL2,
+                                            Span<const ShaderVariantInput>(&in, 1u), wire).IsOk());
+                CHECK(probe.LoadFromBytes(alloc.Context(), AsSpan(wire)).Code() == ErrorCode::IncompatibleContent);
+                ++rejectedCases;
+            }
+            // Cross-kind UBO + sampler name collision rejected
+            {
+                ShaderVariantInput in = glBase;
+                const UniformBlockRemap ubo{0u, 0u, 0u, StringView("uCollide")};
+                const CombinedSamplerRemap smp{2u, 0u, 2u, 1u, 0u, StringView("uCollide")};
+                in.uniformBlockCount = 1u;
+                in.samplerSlotCount = 1u;
+                in.uniformBlocks = Span<const UniformBlockRemap>(&ubo, 1u);
+                in.combinedSamplers = Span<const CombinedSamplerRemap>(&smp, 1u);
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::WebGL2,
+                                            Span<const ShaderVariantInput>(&in, 1u), wire).IsOk());
+                CHECK(probe.LoadFromBytes(alloc.Context(), AsSpan(wire)).Code() == ErrorCode::IncompatibleContent);
+                ++rejectedCases;
+            }
+            // Out-of-range group rejected
+            {
+                ShaderVariantInput in = glBase;
+                const UniformBlockRemap badGrp{4u, 0u, 0u, StringView("uBadGrp")};
+                in.uniformBlockCount = 1u;
+                in.uniformBlocks = Span<const UniformBlockRemap>(&badGrp, 1u);
+                CHECK(SerializeShaderBundle(alloc.Context(), rhi::BackendType::WebGL2,
+                                            Span<const ShaderVariantInput>(&in, 1u), wire).IsOk());
+                CHECK(probe.LoadFromBytes(alloc.Context(), AsSpan(wire)).Code() == ErrorCode::IncompatibleContent);
+                ++rejectedCases;
+            }
         }
     }
 
@@ -1032,6 +1280,1017 @@ void RunS5DuplicatesDeviceLostAndStress(const FixtureFiles& fx) noexcept {
            dupBundleRejected, dupAcquireHits, stressCycles, totalCreated, totalDestroyed, alloc.ActiveCount());
 }
 
+// ---------------------------------------------------------------------------
+// S6: v2 Canonical Manifest, Cross-Impl SHA-256 Vectors, DX12 Profile & G06 Samples
+// ---------------------------------------------------------------------------
+[[nodiscard]] bool ReadRelativeFile(const char* rootDir, const char* relPath, AllocatorContext alloc,
+                                    Array<uint8_t>& out) noexcept {
+    if (rootDir == nullptr || relPath == nullptr) {
+        return false;
+    }
+    String full(alloc);
+    if (!full.TryAssign(StringView(rootDir)) || !full.TryAppend(StringView("/")) ||
+        !full.TryAppend(StringView(relPath))) {
+        return false;
+    }
+    return ReadFileBytes(full.Data(), alloc, out);
+}
+
+void RunS6V2ManifestAndCrossImplVectors(const FixtureFiles& fx) noexcept {
+    HeapAllocator alloc;
+    uint64_t vectorsPassed = 0;
+    uint64_t g06PosTargets = 0;
+    uint64_t g06NegRejected = 0;
+    uint64_t schemaNegRejected = 0;
+
+    {
+        // 1. Exact SHADER_PACKAGE.md §6 single-image dual-sampler SHA-256 vector
+        //    zNearest -> unit 0, aLinear -> unit 1 (lexicographic name order opposite to logical pair order!)
+        {
+            StageReflection vs{};
+            StageReflection fs{};
+            fs.resources = Array<StageReflectionResource>(alloc.Context());
+            fs.pairs = Array<StageReflectionPair>(alloc.Context());
+
+            StageReflectionResource rTex{};
+            rTex.group = 2u; rTex.binding = 0u; rTex.kind = ReflectionResourceKind::Texture;
+            StageReflectionResource rSmp0{};
+            rSmp0.group = 2u; rSmp0.binding = 1u; rSmp0.kind = ReflectionResourceKind::Sampler;
+            StageReflectionResource rSmp1{};
+            rSmp1.group = 2u; rSmp1.binding = 2u; rSmp1.kind = ReflectionResourceKind::Sampler;
+            CHECK(fs.resources.Reserve(3u));
+            CHECK(fs.resources.TryPushBack(std::move(rTex)));
+            CHECK(fs.resources.TryPushBack(std::move(rSmp0)));
+            CHECK(fs.resources.TryPushBack(std::move(rSmp1)));
+
+            StageReflectionPair p0{};
+            p0.imageGroup = 2u; p0.imageBinding = 0u; p0.samplerGroup = 2u; p0.samplerBinding = 1u;
+            p0.name = String(alloc.Context());
+            CHECK(p0.name.TryAssign(StringView("zNearest")));
+            p0.mayOptimize = false;
+            StageReflectionPair p1{};
+            p1.imageGroup = 2u; p1.imageBinding = 0u; p1.samplerGroup = 2u; p1.samplerBinding = 2u;
+            p1.name = String(alloc.Context());
+            CHECK(p1.name.TryAssign(StringView("aLinear")));
+            p1.mayOptimize = false;
+            CHECK(fs.pairs.Reserve(2u));
+            CHECK(fs.pairs.TryPushBack(std::move(p0)));
+            CHECK(fs.pairs.TryPushBack(std::move(p1)));
+
+            Array<ProgramResourceEntry> mergedLayout(alloc.Context());
+            ProgramMapping mergedMapping{};
+            Digest32 mergedSha{};
+            ShaderPackageDiagnostic diag{};
+            CHECK(MergeStageReflections(alloc.Context(), vs, fs, true, false,
+                                        mergedLayout, mergedMapping, mergedSha, &diag).IsOk());
+            String canonical(alloc.Context());
+            Digest32 serSha{};
+            CHECK(SerializeProgramMappingCanonical(alloc.Context(), mergedMapping, canonical, serSha).IsOk());
+            CHECK(canonical.View() ==
+                  StringView("{\"blocks\":[],\"metalBindings\":[],\"pairs\":[[2,0,2,1,0,[[2,\"zNearest\",false]]],[2,0,2,2,1,[[2,\"aLinear\",false]]]]}"));
+            char hex[65]{};
+            FormatDigestHex(mergedSha, hex);
+            CHECK(StringView(hex, 64u) ==
+                  StringView("3ffc3487868a0d16ce8ac70637982751aa7af263aebdef2dbfbe5dccae409fc5"));
+            CHECK(serSha == mergedSha);
+            ++vectorsPassed;
+        }
+
+        // 2. Exact SHADER_PACKAGE.md §6 empty mapping SHA-256 vector
+        {
+            StageReflection vs{};
+            StageReflection fs{};
+            Array<ProgramResourceEntry> mergedLayout(alloc.Context());
+            ProgramMapping mergedMapping{};
+            Digest32 mergedSha{};
+            CHECK(MergeStageReflections(alloc.Context(), vs, fs, true, false,
+                                        mergedLayout, mergedMapping, mergedSha, nullptr).IsOk());
+            char hex[65]{};
+            FormatDigestHex(mergedSha, hex);
+            CHECK(StringView(hex, 64u) ==
+                  StringView("a16b51a2a4563ccc94897ae8fbd38dc1be4175aecbf75746b0335bcee8771132"));
+            ++vectorsPassed;
+        }
+
+        // 2b. NV-9 (S2): ESSL cross-kind UBO + combined sampler name collision MUST fail DuplicateKey / Program
+        {
+            StageReflection vs{};
+            StageReflection fs{};
+            vs.blocks = Array<StageReflectionBlock>(alloc.Context());
+            fs.pairs = Array<StageReflectionPair>(alloc.Context());
+            StageReflectionBlock blk{};
+            blk.group = 0u; blk.binding = 0u;
+            blk.name = String(alloc.Context());
+            CHECK(blk.name.TryAssign(StringView("uSharedAlias")));
+            CHECK(vs.blocks.Reserve(1u) && vs.blocks.TryPushBack(std::move(blk)));
+            StageReflectionPair pr{};
+            pr.imageGroup = 2u; pr.imageBinding = 0u; pr.samplerGroup = 2u; pr.samplerBinding = 1u;
+            pr.name = String(alloc.Context());
+            CHECK(pr.name.TryAssign(StringView("uSharedAlias")));
+            CHECK(fs.pairs.Reserve(1u) && fs.pairs.TryPushBack(std::move(pr)));
+
+            Array<ProgramResourceEntry> ml(alloc.Context());
+            ProgramMapping mm{};
+            Digest32 sha{};
+            ShaderPackageDiagnostic diag{};
+            const Result<void> res = MergeStageReflections(alloc.Context(), vs, fs, true, false, ml, mm, sha, &diag);
+            CHECK(res.IsErr() && res.Code() == ErrorCode::DuplicateKey);
+            CHECK(diag.code == ShaderPackageErrorCode::Program);
+            ++schemaNegRejected;
+        }
+
+        // 3. RFC-0014 §6 Metal VS buffer slot >= 2 check
+        {
+            StageReflection vs{};
+            StageReflection fs{};
+            vs.metalBindings = Array<StageMetalBinding>(alloc.Context());
+            CHECK(vs.metalBindings.Reserve(1u));
+            CHECK(vs.metalBindings.TryPushBack(StageMetalBinding{0u, 0u, 0u, ReflectionResourceKind::Buffer, 1u}));
+            Array<ProgramResourceEntry> ml(alloc.Context());
+            ProgramMapping mm{};
+            Digest32 sha{};
+            ShaderPackageDiagnostic diag{};
+            CHECK(MergeStageReflections(alloc.Context(), vs, fs, false, true, ml, mm, sha, &diag).IsErr());
+            CHECK(diag.code == ShaderPackageErrorCode::Program);
+
+            vs.metalBindings.Data()[0].index = 2u;
+            CHECK(MergeStageReflections(alloc.Context(), vs, fs, false, true, ml, mm, sha, &diag).IsOk());
+            ++vectorsPassed;
+        }
+
+        // 4. Frozen target/backend profiles (windows/D3D12 accepted, windows/Vulkan rejected!)
+        {
+            TargetBackendProfile prof{};
+            CHECK(ResolveTargetBackendProfile(StringView("web"), StringView("WebGL2"), prof) && prof.nvshVersion == 1u && prof.isEssl);
+            CHECK(ResolveTargetBackendProfile(StringView("android"), StringView("GLES3"), prof) && prof.nvshVersion == 1u && prof.isEssl);
+            CHECK(ResolveTargetBackendProfile(StringView("android"), StringView("Vulkan"), prof) && prof.nvshVersion == 1u && !prof.isEssl);
+            CHECK(ResolveTargetBackendProfile(StringView("windows"), StringView("D3D12"), prof) &&
+                  prof.nvshVersion == 1u && prof.nvshBackend == rhi::BackendType::D3D12 &&
+                  prof.payloadFormat == ShaderPayloadFormat::Dxil);
+            CHECK(ResolveTargetBackendProfile(StringView("ios"), StringView("Metal"), prof) && prof.nvshVersion == 2u && prof.isMetal);
+            CHECK(!ResolveTargetBackendProfile(StringView("windows"), StringView("Vulkan"), prof));
+            CHECK(!ResolveTargetBackendProfile(StringView("web"), StringView("Auto"), prof));
+            ++vectorsPassed;
+        }
+
+        // 5. Empty, corrupt, BOM, whitespace, and v1-on-v2 manifest rejections
+        {
+            ShaderPackageManifest m;
+            ShaderPackageDiagnostic diag{};
+            CHECK(m.LoadFromCanonicalJson(alloc.Context(), StringView(""), &diag).IsErr());
+            CHECK(diag.code == ShaderPackageErrorCode::Artifact);
+            ++schemaNegRejected;
+
+            CHECK(m.LoadFromCanonicalJson(alloc.Context(), StringView("{corrupt"), &diag).IsErr());
+            CHECK(diag.code == ShaderPackageErrorCode::Schema);
+            ++schemaNegRejected;
+
+            const char bomJson[] = "\xEF\xBB\xBF{}";
+            CHECK(m.LoadFromCanonicalJson(alloc.Context(), StringView(bomJson, sizeof(bomJson) - 1u), &diag).IsErr());
+            CHECK(diag.code == ShaderPackageErrorCode::Schema);
+            ++schemaNegRejected;
+
+            CHECK(m.LoadFromCanonicalJson(alloc.Context(), StringView("{ \"schemaVersion\": 2 }"), &diag).IsErr());
+            CHECK(diag.code == ShaderPackageErrorCode::Schema);
+            ++schemaNegRejected;
+
+            CHECK(m.LoadFromCanonicalJson(alloc.Context(), AsText(fx.webgl2Manifest), &diag).IsErr());
+            CHECK(diag.code == ShaderPackageErrorCode::Schema);
+            CHECK(!m.IsLoaded());
+            ++schemaNegRejected;
+        }
+
+        // 6. Real G06 positive & negative v2 samples cross-check (if --g06-samples-dir provided)
+        if (fx.g06SamplesDir != nullptr) {
+            const char* targets[3] = {"web/WebGL2", "android/GLES3", "android/Vulkan"};
+            String webFirstVar(alloc.Context());
+            String glesFirstVar(alloc.Context());
+
+            for (size_t ti = 0; ti < 3u; ++ti) {
+                String relMan(alloc.Context());
+                String relBun(alloc.Context());
+                CHECK(relMan.TryAssign(StringView("positive/shaders/")) && relMan.TryAppend(StringView(targets[ti])) &&
+                      relMan.TryAppend(StringView("/pso_prewarm.json")));
+                CHECK(relBun.TryAssign(StringView("positive/shaders/")) && relBun.TryAppend(StringView(targets[ti])) &&
+                      relBun.TryAppend(StringView("/shaders.nvsh")));
+
+                Array<uint8_t> manBytes(alloc.Context());
+                Array<uint8_t> bunBytes(alloc.Context());
+                CHECK(ReadRelativeFile(fx.g06SamplesDir, relMan.Data(), alloc.Context(), manBytes));
+                CHECK(ReadRelativeFile(fx.g06SamplesDir, relBun.Data(), alloc.Context(), bunBytes));
+
+                ShaderPackageManifest manifest;
+                ShaderPackageDiagnostic diag{};
+                const Result<void> loadRes = manifest.LoadFromCanonicalJson(alloc.Context(), AsText(manBytes), &diag);
+                if (loadRes.IsErr()) {
+                    fprintf(stderr, "G06 pos %s failed: code=%s msg=%s field=%s\n", targets[ti],
+                            ShaderPackageErrorCodeName(diag.code), diag.message.Data(), diag.fieldPath.Data());
+                }
+                CHECK(loadRes.IsOk());
+                CHECK(manifest.IsLoaded());
+                CHECK(manifest.StageCount() >= 10u);
+                CHECK(manifest.ProgramCount() >= 4u);
+                CHECK(manifest.PipelineCount() >= 4u);
+                CHECK(manifest.UseCount() >= 4u);
+
+                if (ti == 0u && manifest.StageCount() > 0u) {
+                    CHECK(webFirstVar.TryAssign(manifest.Stage(0)->variantKey.View()));
+                } else if (ti == 1u && manifest.StageCount() > 0u) {
+                    CHECK(glesFirstVar.TryAssign(manifest.Stage(0)->variantKey.View()));
+                }
+
+                ShaderArtifactBundle bundle;
+                CHECK(bundle.LoadFromBytes(alloc.Context(), AsSpan(bunBytes)).IsOk());
+                String pkgBundlePath(alloc.Context());
+                CHECK(pkgBundlePath.TryAssign(StringView("shaders/")) &&
+                      pkgBundlePath.TryAppend(StringView(targets[ti])) &&
+                      pkgBundlePath.TryAppend(StringView("/shaders.nvsh")));
+                const Result<size_t> valRes = manifest.ValidateBundleForPath(bundle, pkgBundlePath.View(), &diag);
+                if (valRes.IsErr()) {
+                    fprintf(stderr, "G06 validate %s failed: code=%s msg=%s\n", targets[ti],
+                            ShaderPackageErrorCodeName(diag.code), diag.message.Data());
+                }
+                CHECK(valRes.IsOk() && valRes.Value() == manifest.StageCount());
+                if (ti < 2u) {
+                    // Both ESSL profiles share NVSH backend 2. Profile identity must still agree.
+                    auto dev = MakeNullDevice(alloc.Context());
+                    CHECK(dev.IsOk());
+                    if (dev.IsErr()) return;
+                    ShaderLibrary lib;
+                    ShaderLibraryConfig cfg{};
+                    cfg.targetBackend = rhi::BackendType::WebGL2;
+                    cfg.graphicsProfile = ti == 0u ? rhi::GraphicsProfile::AndroidGLES3 : rhi::GraphicsProfile::WebWebGL2;
+                    CHECK(lib.Initialize(alloc.Context(), *dev.Value(), cfg).IsOk());
+                    const NamedBundleBytes input{pkgBundlePath.View(), AsSpan(bunBytes)};
+                    CHECK(lib.MountPackageV2(manifest, {&input, 1u}, nullptr, &diag).IsErr());
+                    CHECK(diag.code == ShaderPackageErrorCode::Target && lib.MountedBundleCount() == 0u);
+                    cfg.graphicsProfile = manifest.Profile().graphicsProfile;
+                    CHECK(lib.Initialize(alloc.Context(), *dev.Value(), cfg).IsOk());
+                    PackageLeaseToken lease{};
+                    CHECK(lib.MountPackageV2(manifest, {&input, 1u}, &lease, &diag).IsOk());
+                    CHECK(lib.ReleasePackageLease(lease).IsOk());
+                }
+
+                // Build RHI PipelineProgramDesc for every pipeline and verify Unorm8x4/Uint32 present.
+                bool sawUnorm8x4 = false;
+                bool sawUint32 = false;
+                for (size_t pi = 0; pi < manifest.PipelineCount(); ++pi) {
+                    PreparedPipelineProgramDesc prep{};
+                    CHECK(manifest.BuildRhiPipelineProgramDesc(alloc.Context(), pi, prep, &diag).IsOk());
+                    CHECK(prep.programDesc.version == rhi::kPipelineProgramDescVersion1);
+                    for (size_t ai = 0; ai < prep.vertexAttributes.Size(); ++ai) {
+                        if (prep.vertexAttributes[ai].format == rhi::VertexFormat::Unorm8x4) sawUnorm8x4 = true;
+                        if (prep.vertexAttributes[ai].format == rhi::VertexFormat::Uint32) sawUint32 = true;
+                    }
+                }
+                CHECK(sawUnorm8x4 && sawUint32);
+                ++g06PosTargets;
+
+                // Failed load MUST NOT clobber previously loaded valid manifest!
+                if (ti == 0u) {
+                    const Digest32 prevSha = manifest.ManifestSha256();
+                    CHECK(manifest.LoadFromCanonicalJson(alloc.Context(), StringView("{broken"), &diag).IsErr());
+                    CHECK(manifest.IsLoaded() && manifest.ManifestSha256() == prevSha);
+                }
+            }
+            CHECK(webFirstVar.View() != glesFirstVar.View());
+
+            // G06 negative manifest samples -> verify ordered §5 diagnostic codes
+            struct NegSpec {
+                const char* relPath;
+                ShaderPackageErrorCode expectedCode;
+            };
+            const NegSpec negManifests[] = {
+                {"negative/neg_shader_schema_duplicate_key/pso_prewarm.json", ShaderPackageErrorCode::Schema},
+                {"negative/neg_shader_schema_non_canonical/pso_prewarm.json", ShaderPackageErrorCode::Schema},
+                {"negative/neg_shader_schema_v1_manifest/pso_prewarm.json", ShaderPackageErrorCode::Schema},
+                {"negative/neg_shader_target_windows_vulkan_rejected/pso_prewarm.json", ShaderPackageErrorCode::Target},
+                {"negative/neg_shader_target_metal_in_v1/pso_prewarm.json", ShaderPackageErrorCode::Target},
+                {"negative/neg_shader_stage_fs_offscreen/pso_prewarm.json", ShaderPackageErrorCode::Stage},
+                {"negative/neg_shader_program_swapped_dual_sampler_units/pso_prewarm.json", ShaderPackageErrorCode::Program},
+                {"negative/neg_shader_program_cross_stage_conflict/pso_prewarm.json", ShaderPackageErrorCode::Program},
+                {"negative/neg_shader_pipeline_flags_float_mismatch/pso_prewarm.json", ShaderPackageErrorCode::Pipeline},
+                {"negative/neg_shader_pipeline_disabled_blend_non_identity/pso_prewarm.json", ShaderPackageErrorCode::Pipeline},
+                {"negative/neg_shader_coverage_missing_required_variant/pso_prewarm.json", ShaderPackageErrorCode::Coverage},
+                {"negative/neg_shader_coverage_slot_count/pso_prewarm.json", ShaderPackageErrorCode::Coverage},
+                {"negative/neg_shader_coverage_unreachable_pipeline/pso_prewarm.json", ShaderPackageErrorCode::Coverage},
+            };
+            for (size_t ni = 0; ni < sizeof(negManifests) / sizeof(negManifests[0]); ++ni) {
+                Array<uint8_t> negBytes(alloc.Context());
+                CHECK(ReadRelativeFile(fx.g06SamplesDir, negManifests[ni].relPath, alloc.Context(), negBytes));
+                if (!negBytes.IsEmpty()) {
+                    ShaderPackageManifest badMan;
+                    ShaderPackageDiagnostic diag{};
+                    const Result<void> r = badMan.LoadFromCanonicalJson(alloc.Context(), AsText(negBytes), &diag);
+                    if (diag.code != negManifests[ni].expectedCode) {
+                        fprintf(stderr, "%s: unexpected %s (%s)\n", negManifests[ni].relPath,
+                                ShaderPackageErrorCodeName(diag.code), diag.message.Data());
+                    }
+                    CHECK(r.IsErr());
+                    CHECK(diag.code == negManifests[ni].expectedCode);
+                    CHECK(!badMan.IsLoaded());
+                    ++g06NegRejected;
+                }
+            }
+            // G06 negative NVSH bundles (Auto backend, NVSH version 2)
+            const char* negBundles[] = {
+                "negative/neg_nvsh_auto_backend/bad.nvsh",
+                "negative/neg_nvsh_version_2_rejected_by_v1/bad.nvsh",
+            };
+            for (size_t ni = 0; ni < 2u; ++ni) {
+                Array<uint8_t> negBytes(alloc.Context());
+                CHECK(ReadRelativeFile(fx.g06SamplesDir, negBundles[ni], alloc.Context(), negBytes));
+                if (!negBytes.IsEmpty()) {
+                    ShaderArtifactBundle badBun;
+                    CHECK(badBun.LoadFromBytes(alloc.Context(), AsSpan(negBytes)).IsErr());
+                    ++g06NegRejected;
+                }
+            }
+        }
+    }
+
+    CHECK(alloc.ActiveCount() == 0u);
+    CHECK(alloc.ActiveBytes() == 0u);
+    MixU64(vectorsPassed);
+    MixU64(g06PosTargets);
+    MixU64(g06NegRejected);
+    MixU64(schemaNegRejected);
+    printf("SHADER-S6 PASS vectors=%" PRIu64 " g06_pos=%" PRIu64 " g06_neg=%" PRIu64
+           " schema_neg=%" PRIu64 " leaks=%" PRIu64 "\n",
+           vectorsPassed, g06PosTargets, g06NegRejected, schemaNegRejected, alloc.ActiveCount());
+}
+
+// ---------------------------------------------------------------------------
+// S7: Single-Entry RenderCore PipelineCache & MaterialBindingCache
+// ---------------------------------------------------------------------------
+double g_syntheticClockUs = 0.0;
+double SyntheticNowUs() noexcept {
+    g_syntheticClockUs += 10.0;
+    return g_syntheticClockUs;
+}
+
+bool LeaseCheckAdapter(void* ctx, render::PipelineLeaseTag tag, rhi::u32 epoch) noexcept {
+    const auto* reg = static_cast<const LeaseRegistry*>(ctx);
+    return reg != nullptr && reg->IsLive(PackageLeaseToken{tag.id, tag.generation}, epoch);
+}
+
+void RunS7PipelineCacheAndMaterialBindings(const FixtureFiles& fx) noexcept {
+    HeapAllocator alloc;
+    uint64_t blendPsos = 0;
+    uint64_t collisionPsos = 0;
+    uint64_t leaseRejects = 0;
+    uint64_t bindingDedupHits = 0;
+
+    {
+        auto devRes = MakeNullDevice(alloc.Context());
+        CHECK(devRes.IsOk());
+        rhi::NullDevice& device = *devRes.Value();
+
+        // 1. Verify all 5 unified BlendPresets produce distinct valid states.
+        const BlendPreset presets[5] = {
+            BlendPreset::Opaque, BlendPreset::Alpha, BlendPreset::Premul,
+            BlendPreset::Additive, BlendPreset::Multiply,
+        };
+        for (size_t i = 0; i < 5u; ++i) {
+            const BlendPresetSpec& sp = GetBlendPresetSpec(presets[i]);
+            CHECK(sp.preset == presets[i]);
+            CHECK(BlendPresetName(presets[i])[0] != '\0');
+            if (presets[i] == BlendPreset::Opaque) {
+                CHECK(!sp.blend.enabled);
+            } else {
+                CHECK(sp.blend.enabled);
+            }
+        }
+
+        // Create VS + FS + PipelineLayout on NullDevice using real Vulkan bundle variants.
+        ShaderLibraryConfig vkCfg{};
+        vkCfg.targetBackend = rhi::BackendType::Vulkan;
+        ShaderLibrary lib;
+        CHECK(lib.Initialize(alloc.Context(), device, vkCfg).IsOk());
+        CHECK(lib.MountBundle(AsSpan(fx.vulkanBundle)).IsOk());
+
+        ShaderArtifactBundle parsed;
+        CHECK(parsed.LoadFromBytes(alloc.Context(), AsSpan(fx.vulkanBundle)).IsOk());
+        rhi::ShaderModuleHandle vsHandle{};
+        rhi::ShaderModuleHandle fsHandle{};
+        for (size_t i = 0; i < parsed.VariantCount(); ++i) {
+            const ShaderVariantArtifact* a = parsed.Entry(i);
+            if (!vsHandle && a->stage == rhi::ShaderStage::Vertex) {
+                auto r = lib.AcquireVariant(a->variantKey, rhi::ShaderStage::Vertex);
+                CHECK(r.IsOk());
+                if (r.IsOk()) vsHandle = r.Value().handle;
+            }
+            if (!fsHandle && a->stage == rhi::ShaderStage::Fragment) {
+                auto r = lib.AcquireVariant(a->variantKey, rhi::ShaderStage::Fragment);
+                CHECK(r.IsOk());
+                if (r.IsOk()) fsHandle = r.Value().handle;
+            }
+        }
+        CHECK(vsHandle.IsValid() && fsHandle.IsValid());
+
+        auto bglRes = device.CreateBindGroupLayout({StringView("S7.BGL"), 0u, {}});
+        CHECK(bglRes.IsOk());
+        const rhi::BindGroupLayoutHandle bgls[1] = {bglRes.Value()};
+        auto plRes = device.CreatePipelineLayout({StringView("S7.PL"), Span<const rhi::BindGroupLayoutHandle>(bgls, 1u)});
+        CHECK(plRes.IsOk());
+        const rhi::PipelineLayoutHandle plHandle = plRes.Value();
+
+        LeaseRegistry leases;
+        CHECK(leases.Initialize(alloc.Context()).IsOk());
+        Digest32 pkgDigestA{}; pkgDigestA.bytes[0] = 0xAAu;
+        Digest32 pkgDigestB{}; pkgDigestB.bytes[0] = 0xBBu;
+        auto leaseARes = leases.AcquireLease(device.GetEpoch(), pkgDigestA);
+        auto leaseBRes = leases.AcquireLease(device.GetEpoch(), pkgDigestB);
+        CHECK(leaseARes.IsOk() && leaseBRes.IsOk());
+        const PackageLeaseToken leaseA = leaseARes.Value();
+        const PackageLeaseToken leaseB = leaseBRes.Value();
+        CHECK(leases.IsLiveForPackage(leaseA, device.GetEpoch(), pkgDigestA));
+        CHECK(!leases.IsLiveForPackage(leaseA, device.GetEpoch(), pkgDigestB));
+        {
+            LeaseRegistry reusable;
+            CHECK(reusable.Initialize(alloc.Context()).IsOk());
+            const auto oldLease = reusable.AcquireLease(device.GetEpoch(), pkgDigestA);
+            CHECK(oldLease.IsOk());
+            reusable.Reset();
+            CHECK(reusable.Initialize(alloc.Context()).IsOk());
+            const auto newLease = reusable.AcquireLease(device.GetEpoch(), pkgDigestA);
+            CHECK(newLease.IsOk() && !reusable.IsLive(oldLease.Value(), device.GetEpoch()));
+            CHECK(reusable.IsLive(newLease.Value(), device.GetEpoch()));
+        }
+
+        render::PipelineCache cache;
+        CHECK(cache.Initialize(alloc.Context(), device).IsOk());
+        cache.SetLeaseValidator(render::PipelineLeaseValidator{&leases, LeaseCheckAdapter});
+
+        const rhi::VertexBufferLayout vbQuad[1] = {{0u, 48u, true}};
+        const rhi::VertexAttribute attrsQuad[2] = {
+            {0u, 0u, rhi::VertexFormat::Float32x4, 0u},
+            {1u, 0u, rhi::VertexFormat::Unorm8x4, 16u},
+        };
+        const rhi::VertexBufferLayout vbMesh[1] = {{0u, 20u, false}};
+        const rhi::VertexAttribute attrsMesh[2] = {
+            {0u, 0u, rhi::VertexFormat::Float32x2, 0u},
+            {1u, 0u, rhi::VertexFormat::Uint32, 16u},
+        };
+
+        auto makeDesc = [&](BlendPreset preset, bool useMesh, rhi::ColorTargetState& ctStorage) noexcept {
+            ctStorage = MakeColorTargetState(rhi::Format::RGBA8Unorm, preset, 0x0Fu);
+            rhi::RenderPipelineDesc d{};
+            d.label = StringView(BlendPresetName(preset));
+            d.layout = plHandle;
+            d.vertexShader = vsHandle;
+            d.fragmentShader = fsHandle;
+            d.vertexLayout.buffers = useMesh ? Span<const rhi::VertexBufferLayout>(vbMesh, 1u)
+                                             : Span<const rhi::VertexBufferLayout>(vbQuad, 1u);
+            d.vertexLayout.attributes = useMesh ? Span<const rhi::VertexAttribute>(attrsMesh, 2u)
+                                                : Span<const rhi::VertexAttribute>(attrsQuad, 2u);
+            d.colorTargets = Span<const rhi::ColorTargetState>(&ctStorage, 1u);
+            d.sampleCount = 1u;
+            return d;
+        };
+
+        g_syntheticClockUs = 0.0;
+        const render::PipelineLeaseTag tagA{leaseA.id, leaseA.generation};
+        const render::PipelineLeaseTag tagB{leaseB.id, leaseB.generation};
+
+        // 2. Same program (vsHandle, fsHandle) with 4 different blends -> 4 distinct PSOs, 1 distinct program!
+        rhi::RenderPipelineHandle blendHandles[4]{};
+        for (size_t i = 0; i < 4u; ++i) {
+            rhi::ColorTargetState ct{};
+            const rhi::RenderPipelineDesc d = makeDesc(presets[i], false, ct);
+            auto r = cache.GetOrCreateEx(render::ShaderDomain::Canvas2D, d, tagA, SyntheticNowUs);
+            CHECK(r.IsOk() && !r.Value().fromCache);
+            blendHandles[i] = r.Value().handle;
+            for (size_t prev = 0; prev < i; ++prev) {
+                CHECK(blendHandles[i] != blendHandles[prev]);
+            }
+            // Immediate re-acquire MUST hit cache with identical handle!
+            auto rHit = cache.GetOrCreateEx(render::ShaderDomain::Canvas2D, d, tagA, SyntheticNowUs);
+            CHECK(rHit.IsOk() && rHit.Value().fromCache && rHit.Value().handle == blendHandles[i]);
+            ++blendPsos;
+        }
+        CHECK(cache.Stats().distinctPrograms == 1u);
+        CHECK(cache.Misses() == 4u && cache.Hits() == 4u);
+
+        // Record first bind + first draw on 2 of 4 PSOs -> prewarmedUnusedCount == 2!
+        cache.RecordPipelineBound(blendHandles[0], 1u);
+        cache.RecordPipelineFirstDraw(blendHandles[0], 1u, 15.0);
+        cache.RecordPipelineBound(blendHandles[1], 1u);
+        cache.RecordPipelineFirstDraw(blendHandles[1], 1u, 25.0);
+        const render::PipelineCacheStats stMid = cache.Stats();
+        CHECK(stMid.firstBoundCount == 2u && stMid.firstDrawnCount == 2u && stMid.prewarmedUnusedCount == 2u);
+        CHECK(stMid.totalCreateUs > 0.0 && stMid.totalFirstDrawUs == 40.0);
+
+        // 3. Forced identical 128-bit hash: DIFFERENT layout & DIFFERENT blend -> collision bucket keeps ALL live!
+        {
+            const rhi::PipelineKey128 forced{0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL};
+            rhi::ColorTargetState ct1{}, ct2{}, ct3{};
+            const rhi::RenderPipelineDesc dQuad = makeDesc(BlendPreset::Multiply, false, ct1);
+            const rhi::RenderPipelineDesc dMesh = makeDesc(BlendPreset::Multiply, true, ct2);
+            const rhi::RenderPipelineDesc dMeshAlpha = makeDesc(BlendPreset::Alpha, true, ct3);
+
+            auto c1 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dQuad, forced, tagB, SyntheticNowUs);
+            auto c2 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dMesh, forced, tagB, SyntheticNowUs);
+            auto c3 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dMeshAlpha, forced, tagB, SyntheticNowUs);
+            CHECK(c1.IsOk() && c2.IsOk() && c3.IsOk());
+            CHECK(!c1.Value().fromCache && !c2.Value().fromCache && !c3.Value().fromCache);
+            CHECK(c1.Value().handle != c2.Value().handle && c2.Value().handle != c3.Value().handle &&
+                  c1.Value().handle != c3.Value().handle);
+            CHECK(cache.Stats().hashCollisions >= 2u);
+
+            // Re-lookup all 3 colliding entries -> each hits its own exact handle!
+            auto h1 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dQuad, forced, tagB, SyntheticNowUs);
+            auto h2 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dMesh, forced, tagB, SyntheticNowUs);
+            auto h3 = cache.GetOrCreateWithForcedKeyForTest(render::ShaderDomain::Canvas2D, dMeshAlpha, forced, tagB, SyntheticNowUs);
+            CHECK(h1.IsOk() && h1.Value().fromCache && h1.Value().handle == c1.Value().handle);
+            CHECK(h2.IsOk() && h2.Value().fromCache && h2.Value().handle == c2.Value().handle);
+            CHECK(h3.IsOk() && h3.Value().fromCache && h3.Value().handle == c3.Value().handle);
+            collisionPsos = 3u;
+        }
+
+        // 4. Expired lease rejection & selective InvalidateLease
+        {
+            CHECK(leases.ReleaseLease(leaseA).IsOk());
+            rhi::ColorTargetState ct{};
+            const rhi::RenderPipelineDesc d = makeDesc(BlendPreset::Opaque, false, ct);
+            auto rej = cache.GetOrCreateEx(render::ShaderDomain::Canvas2D, d, tagA, SyntheticNowUs);
+            CHECK(rej.IsErr() && rej.Code() == ErrorCode::InvalidState);
+            CHECK(cache.Stats().leaseRejections >= 1u);
+            ++leaseRejects;
+
+            // InvalidateLease(tagA, true) destroys the 4 leaseA pipelines while preserving the 3 leaseB pipelines!
+            const size_t evicted = cache.InvalidateLease(tagA, true);
+            CHECK(evicted == 4u && cache.Size() == 3u);
+        }
+
+        // 5. MaterialBindingCache: dedup, forced digest collision, expired lease & stale epoch rejection
+        {
+            MaterialBindingCache mbc;
+            CHECK(mbc.Initialize(alloc.Context()).IsOk());
+            const uint8_t uboA[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            const uint8_t uboB[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99};
+
+            MaterialBindingSnapshotDesc dA{};
+            dA.deviceEpoch = device.GetEpoch();
+            dA.lease = leaseB;
+            dA.materialId = StringView("fx.tint");
+            dA.passId = StringView("alpha");
+            dA.pipelineLayout = plHandle;
+            dA.constantBytes = Span<const uint8_t>(uboA, sizeof(uboA));
+
+            auto id1 = mbc.AcquireSnapshot(dA, device.GetEpoch(), &leases);
+            auto id2 = mbc.AcquireSnapshot(dA, device.GetEpoch(), &leases);
+            CHECK(id1.IsOk() && id2.IsOk() && id1.Value() == id2.Value());
+            CHECK(mbc.Stats().dedupHits == 1u);
+            bindingDedupHits = mbc.Stats().dedupHits;
+
+            // Forced identical digest with different UBO bytes -> MUST NOT dedup!
+            Digest32 forcedDig{}; forcedDig.bytes[0] = 0x42u;
+            MaterialBindingSnapshotDesc dB = dA;
+            dB.constantBytes = Span<const uint8_t>(uboB, sizeof(uboB));
+            auto col1 = mbc.AcquireSnapshotWithDigestForTest(dA, device.GetEpoch(), forcedDig, &leases);
+            auto col2 = mbc.AcquireSnapshotWithDigestForTest(dB, device.GetEpoch(), forcedDig, &leases);
+            CHECK(col1.IsOk() && col2.IsOk() && col1.Value() != col2.Value());
+            CHECK(mbc.Stats().digestCollisions >= 1u);
+
+            // Expired leaseA rejected!
+            MaterialBindingSnapshotDesc dExpired = dA;
+            dExpired.lease = leaseA;
+            CHECK(mbc.AcquireSnapshot(dExpired, device.GetEpoch(), &leases).Code() == ErrorCode::InvalidState);
+            CHECK(mbc.AcquireSnapshot(dExpired, device.GetEpoch(), nullptr).Code() == ErrorCode::InvalidState);
+            CHECK(mbc.ResolveSnapshot(id1.Value(), device.GetEpoch(), nullptr).Code() == ErrorCode::InvalidState);
+            ++leaseRejects;
+
+            // Stale device epoch rejected!
+            CHECK(mbc.AcquireSnapshot(dA, device.GetEpoch() + 1u, &leases).Code() == ErrorCode::CrossContext);
+            CHECK(mbc.Stats().epochRejections >= 1u);
+
+            mbc.Reset();
+        }
+
+        cache.DestroyAllPipelines();
+        (void)device.DestroyPipelineLayout(plHandle);
+        (void)device.DestroyBindGroupLayout(bglRes.Value());
+        lib.Shutdown();
+        device.CollectGarbage();
+        CHECK(device.Stats().liveResources == 0u);
+    }
+
+    CHECK(alloc.ActiveCount() == 0u);
+    CHECK(alloc.ActiveBytes() == 0u);
+    MixU64(blendPsos);
+    MixU64(collisionPsos);
+    MixU64(leaseRejects);
+    MixU64(bindingDedupHits);
+    printf("SHADER-S7 PASS blend_psos=%" PRIu64 " collision_psos=%" PRIu64 " lease_rejects=%" PRIu64
+           " binding_dedup=%" PRIu64 " leaks=%" PRIu64 "\n",
+           blendPsos, collisionPsos, leaseRejects, bindingDedupHits, alloc.ActiveCount());
+}
+
+// ---------------------------------------------------------------------------
+// S8: Tiered Prewarm (Bootstrap/Scene/Optional), Descending k vs Driver Failure, & Separated Timings
+// ---------------------------------------------------------------------------
+struct S8SinkContext {
+    rhi::IDevice* device = nullptr;
+    render::PipelineCache* cache = nullptr;
+    struct Layout {
+        rhi::PipelineLayoutHandle handle{};
+        rhi::BindGroupLayoutHandle groups[kMaxDescriptorGroups]{};
+        uint32_t count = 0;
+    };
+    Layout layouts[32]{};
+    bool failOnSlotCount8 = false;
+    uint32_t k8Attempted = 0;
+    uint32_t k4Attempted = 0;
+
+    void DestroyLayouts() noexcept {
+        for (const Layout& layout : layouts) {
+            if (layout.handle.IsValid()) {
+                CHECK(device->DestroyPipelineLayout(layout.handle).IsOk());
+            }
+            for (uint32_t group = 0; group < layout.count; ++group) {
+                CHECK(device->DestroyBindGroupLayout(layout.groups[group]).IsOk());
+            }
+        }
+    }
+};
+
+Result<rhi::PipelineLayoutHandle> S8ResolveLayout(void* ctx, const ShaderPackageManifest& manifest,
+                                                  size_t pipelineIndex) noexcept {
+    auto* s = static_cast<S8SinkContext*>(ctx);
+    const uint32_t programIndex = manifest.Pipeline(pipelineIndex)->programIndex;
+    if (programIndex >= 32u) {
+        return Error{ErrorCode::OutOfCapacity, StringView("S8"), StringView("too many fixture programs"), 0};
+    }
+    S8SinkContext::Layout& layout = s->layouts[programIndex];
+    if (layout.handle.IsValid()) {
+        return layout.handle;
+    }
+    const Array<ProgramResourceEntry>& resources = manifest.Program(programIndex)->materialLayout;
+    size_t i = 0;
+    while (i < resources.Size()) {
+        rhi::BindingLayoutEntry entries[kMaxDescriptorBindings]{};
+        size_t count = 0;
+        while (i < resources.Size() && resources[i].group == layout.count) {
+            const ProgramResourceEntry& res = resources[i++];
+            const rhi::BindingType type = res.kind == ReflectionResourceKind::Buffer ? rhi::BindingType::UniformBuffer
+                    : res.kind == ReflectionResourceKind::Texture ? rhi::BindingType::SampledTexture
+                                                                  : rhi::BindingType::Sampler;
+            entries[count++] = {res.binding, type, static_cast<rhi::ShaderStage>(res.stageVisibility), 1u};
+        }
+        const auto group = s->device->CreateBindGroupLayout(
+                {StringView("S8.BGL"), layout.count, Span<const rhi::BindingLayoutEntry>(entries, count)});
+        if (group.IsErr()) {
+            fprintf(stderr, "S8 group %u rejected at entry %u: %s\n", layout.count,
+                    group.GetError().position, group.GetError().message.Data());
+            return group.GetError();
+        }
+        layout.groups[layout.count++] = group.Value();
+    }
+    const auto result = s->device->CreatePipelineLayout(
+            {StringView("S8.PL"), Span<const rhi::BindGroupLayoutHandle>(layout.groups, layout.count)});
+    if (result.IsOk()) {
+        layout.handle = result.Value();
+    }
+    return result;
+}
+
+Result<PipelineSinkResult> S8GetOrCreatePipeline(void* ctx,
+                                                 const ShaderPackageManifest& manifest,
+                                                 size_t pipelineIndex,
+                                                 const rhi::RenderPipelineDesc& desc,
+                                                 PackageLeaseToken lease) noexcept {
+    auto* s = static_cast<S8SinkContext*>(ctx);
+    const PipelineRecordV2* pipe = manifest.Pipeline(pipelineIndex);
+    if (pipe != nullptr) {
+        const ProgramRecordV2* prog = manifest.Program(pipe->programIndex);
+        if (prog != nullptr && manifest.Stage(prog->fsIndex)->request.shaderId.View() == StringView("multi_slot.f")) {
+            if (prog->mapping.pairs.Size() == 8u) {
+                ++s->k8Attempted;
+                if (s->failOnSlotCount8) {
+                    return Result<PipelineSinkResult>::Failure(
+                            Error{ErrorCode::CompileFailed, StringView("S8.Driver"), StringView("injected GPU driver PSO failure on legal k=8"), 8u});
+                }
+            } else if (prog->mapping.pairs.Size() == 4u) {
+                ++s->k4Attempted;
+            }
+        }
+    }
+    // Keep the cross-backend refusal test separate from Null's PSO validation.
+    // Retain the original reflected mapping, layouts and all shader inputs.
+    CHECK(desc.programDesc != nullptr && desc.programDesc->targetBackend == manifest.Profile().nvshBackend);
+    CHECK(s->device->CreateRenderPipeline(desc).Code() == ErrorCode::UnsupportedPlatform);
+    rhi::PipelineProgramDesc nullProgram = *desc.programDesc;
+    nullProgram.targetBackend = rhi::BackendType::Null;
+    rhi::RenderPipelineDesc nullDesc = desc;
+    nullDesc.programDesc = &nullProgram;
+    auto res = s->cache->GetOrCreateEx(render::ShaderDomain::Canvas2D, nullDesc,
+                                       render::PipelineLeaseTag{lease.id, lease.generation}, SyntheticNowUs);
+    if (res.IsErr()) {
+        fprintf(stderr, "S8 pipeline %zu rejected: %s at %u\n", pipelineIndex,
+                res.GetError().message.Data(), res.GetError().position);
+        return res.GetError();
+    }
+    return Result<PipelineSinkResult>::Success(
+            PipelineSinkResult{res.Value().handle, res.Value().fromCache, res.Value().createUs});
+}
+
+void RunS8LoadTiersKSelectionAndTimings(const FixtureFiles& fx) noexcept {
+    HeapAllocator alloc;
+    uint64_t bootReady = 0;
+    uint64_t sceneReady = 0;
+    uint64_t kDowngraded = 0;
+    uint64_t driverFailNotMasked = 0;
+    uint64_t timingsSeparated = 0;
+
+    if (fx.g06SamplesDir != nullptr) {
+        auto devRes = MakeNullDevice(alloc.Context());
+        CHECK(devRes.IsOk());
+        rhi::NullDevice& device = *devRes.Value();
+
+        Array<uint8_t> manBytes(alloc.Context());
+        Array<uint8_t> bunBytes(alloc.Context());
+        CHECK(ReadRelativeFile(fx.g06SamplesDir, "positive/shaders/web/WebGL2/pso_prewarm.json", alloc.Context(), manBytes));
+        CHECK(ReadRelativeFile(fx.g06SamplesDir, "positive/shaders/web/WebGL2/shaders.nvsh", alloc.Context(), bunBytes));
+
+        ShaderPackageManifest manifest;
+        ShaderPackageDiagnostic diag{};
+        CHECK(manifest.LoadFromCanonicalJson(alloc.Context(), AsText(manBytes), &diag).IsOk());
+
+        ShaderLibraryConfig glCfg{};
+        glCfg.targetBackend = rhi::BackendType::WebGL2;
+        ShaderLibrary lib;
+        CHECK(lib.Initialize(alloc.Context(), device, glCfg).IsOk());
+
+        const NamedBundleBytes bundles[1] = {{StringView("shaders/web/WebGL2/shaders.nvsh"), AsSpan(bunBytes)}};
+        PackageLeaseToken lease{};
+        auto mountRes = lib.MountPackageV2(manifest, Span<const NamedBundleBytes>(bundles, 1u), &lease, &diag);
+        CHECK(mountRes.IsOk());
+        CHECK(lease.IsValid() && lib.IsLeaseLive(lease));
+
+        render::PipelineCache cache;
+        CHECK(cache.Initialize(alloc.Context(), device).IsOk());
+        cache.SetLeaseValidator(render::PipelineLeaseValidator{const_cast<LeaseRegistry*>(&lib.Leases()), LeaseCheckAdapter});
+
+        S8SinkContext sinkCtx{};
+        sinkCtx.device = &device;
+        sinkCtx.cache = &cache;
+        PipelinePrewarmSink sink{&sinkCtx, S8ResolveLayout, S8GetOrCreatePipeline};
+
+        // 1. Constrained device (maxSampledTexturesPerShaderStage = 6): k=8 skipped -> selects k=4 cleanly!
+        rhi::Limits lim6 = device.GetLimits();
+        lim6.maxSampledTexturesPerShaderStage = 6u;
+        g_syntheticClockUs = 0.0;
+
+        PackageWarmupReport bootRep{};
+        CHECK(lib.WarmupPackageTier(manifest, lease, WarmupTier::Bootstrap, StringView(""), lim6, sink, &bootRep, &diag, SyntheticNowUs, 42.0).IsOk());
+        CHECK(bootRep.builtinPipelinesRequired > 0u && bootRep.builtinPipelinesReady == bootRep.builtinPipelinesRequired);
+        CHECK(bootRep.timings.manifestParseUs == 42.0);
+        CHECK(bootRep.timings.moduleCreateUs > 0.0 && bootRep.timings.programLinkUs > 0.0 &&
+              bootRep.timings.fullPsoReadyUs >= bootRep.timings.moduleCreateUs + bootRep.timings.programLinkUs);
+        bootReady = bootRep.builtinPipelinesReady;
+        timingsSeparated = 1u;
+
+        PackageWarmupReport sceneRep{};
+        CHECK(lib.WarmupPackageTier(manifest, lease, WarmupTier::Scene, StringView("battle"), lim6, sink, &sceneRep, &diag, SyntheticNowUs, 42.0).IsOk());
+        CHECK(sceneRep.projectPipelinesReady > 0u);
+        sceneReady = sceneRep.projectPipelinesReady;
+        // The multi-slot family is required only by arena. Built-in Quad's four
+        // samplers do not count as a successful fallback for a project use.
+        CHECK(sinkCtx.k8Attempted == 0u && sinkCtx.k4Attempted == 0u);
+        CHECK(lib.WarmupPackageTier(manifest, lease, WarmupTier::Scene, StringView("arena"),
+                                    lim6, sink, &sceneRep, &diag, SyntheticNowUs, 42.0).IsOk());
+        CHECK(sinkCtx.k8Attempted == 0u && sinkCtx.k4Attempted == 1u);
+        kDowngraded = 1u;
+
+        // Optional tier
+        PackageWarmupReport optRep{};
+        CHECK(lib.WarmupPackageTier(manifest, lease, WarmupTier::Optional, StringView("battle"), lim6, sink, &optRep, &diag, SyntheticNowUs, 42.0).IsOk());
+
+        // 2. Full device (maxSampledTexturesPerShaderStage = 8) with injected driver failure on legal k=8:
+        //    MUST fail closed with shader_device and NOT silently fall back to k=4!
+        cache.DestroyAllPipelines();
+        sinkCtx.k8Attempted = 0u;
+        sinkCtx.k4Attempted = 0u;
+        sinkCtx.failOnSlotCount8 = true;
+        rhi::Limits lim8 = device.GetLimits();
+        lim8.maxSampledTexturesPerShaderStage = 8u;
+        PackageWarmupReport failRep{};
+        const Result<PackageWarmupReport> failRes =
+                lib.WarmupPackageTier(manifest, lease, WarmupTier::Scene, StringView("arena"), lim8, sink, &failRep, &diag, SyntheticNowUs, 10.0);
+        CHECK(failRes.Code() == ErrorCode::CompileFailed);
+        CHECK(diag.code == ShaderPackageErrorCode::Device && diag.errorCode == ErrorCode::CompileFailed);
+        CHECK(sinkCtx.k8Attempted == 1u && sinkCtx.k4Attempted == 0u);
+        driverFailNotMasked = sinkCtx.k8Attempted == 1u && sinkCtx.k4Attempted == 0u ? 1u : 0u;
+        sinkCtx.failOnSlotCount8 = false;
+        CHECK(lib.WarmupPackageTier(manifest, lease, WarmupTier::Scene, StringView("arena"),
+                                    lim8, sink, &sceneRep, &diag, SyntheticNowUs, 10.0).IsOk());
+        CHECK(sinkCtx.k8Attempted == 2u && sinkCtx.k4Attempted == 0u);
+
+        // 3. Release package lease -> WarmupPackageTier rejects expired lease!
+        CHECK(lib.ReleasePackageLease(lease).IsOk());
+        CHECK(!lib.IsLeaseLive(lease));
+        CHECK(lib.WarmupPackageTier(manifest, lease, WarmupTier::Bootstrap, StringView(""), lim8, sink, nullptr, &diag).IsErr());
+
+        cache.DestroyAllPipelines();
+        sinkCtx.DestroyLayouts();
+        lib.Shutdown();
+        device.CollectGarbage();
+        CHECK(device.Stats().liveResources == 0u);
+    }
+
+    CHECK(alloc.ActiveCount() == 0u);
+    CHECK(alloc.ActiveBytes() == 0u);
+    MixU64(bootReady);
+    MixU64(sceneReady);
+    MixU64(kDowngraded);
+    MixU64(driverFailNotMasked);
+    MixU64(timingsSeparated);
+    printf("SHADER-S8 PASS boot=%" PRIu64 " scene=%" PRIu64 " k_downgraded=%" PRIu64
+           " driver_fail_closed=%" PRIu64 " timings=%" PRIu64 " leaks=%" PRIu64 "\n",
+           bootReady, sceneReady, kDowngraded, driverFailNotMasked, timingsSeparated, alloc.ActiveCount());
+}
+
+// S9: G12's actual Web builtin package. Inspect the descriptor handed to the
+// device, since a self-consistent manifest can still describe the wrong GLSL inputs.
+Result<PipelineSinkResult> CheckBuiltinPipeline(void* ctx, const ShaderPackageManifest& manifest,
+                                               size_t index, const rhi::RenderPipelineDesc& desc,
+                                               PackageLeaseToken lease) noexcept {
+    const auto* program = desc.programDesc;
+    if (program == nullptr) {
+        return Error{ErrorCode::InvalidArgument, StringView("S9"), StringView("missing program"), 0};
+    }
+    const bool quad = desc.label.StartsWith(StringView("Runtime2D.Quad"));
+    CHECK(quad || desc.label.StartsWith(StringView("Runtime2D.Mesh")));
+    CHECK(program->uniformBlocks.Size() == 1u && program->uniformBlocks[0].byteSize == 32u);
+    CHECK(program->combinedSamplers.Size() == (quad ? 4u : 1u));
+    CHECK(desc.vertexLayout.attributes.Size() == (quad ? 5u : 3u));
+    const uint32_t colorLocation = quad ? 2u : 1u;
+    uint32_t integers = 0;
+    for (const auto& attr : desc.vertexLayout.attributes) {
+        if (attr.location == colorLocation || (quad && attr.location == 3u)) {
+            const auto expected = attr.location == colorLocation ? rhi::VertexFormat::Uint8x4 : rhi::VertexFormat::Uint32;
+            CHECK(attr.format == expected);
+            ++integers;
+        }
+    }
+    CHECK(integers == (quad ? 2u : 1u));
+    return S8GetOrCreatePipeline(ctx, manifest, index, desc, lease);
+}
+
+// G06 companion files are optional on hosts without DXC or the Metal toolchain.
+// Supplying a directory requires a complete matching package, including all stages.
+void CheckNativePackage(const char* directory, rhi::BackendType backend) noexcept {
+    HeapAllocator heap;
+    {
+        const auto alloc = heap.Context();
+        const bool metal = backend == rhi::BackendType::Metal;
+        Array<uint8_t> json(alloc);
+        Array<uint8_t> bytes(alloc);
+        if (!ReadRelativeFile(directory, "pso_prewarm.json", alloc, json) ||
+            !ReadRelativeFile(directory, "shaders.nvsh", alloc, bytes) || bytes.Size() == 0u) {
+            CHECK(false);
+            return;
+        }
+        ShaderPackageManifest manifest;
+        CHECK(manifest.LoadFromCanonicalJson(alloc, AsText(json)).IsOk());
+        CHECK(manifest.Profile().nvshBackend == backend && manifest.StageCount() > 0u);
+        if (!manifest.IsLoaded() || !manifest.StageCount()) return;
+        BundleLoadOptions opts{};
+        opts.expectedBackend = backend;
+        opts.metalMinIosVersion = 0x000f0000u;
+        opts.metalMslVersion = 0x00020400u;
+        ShaderArtifactBundle bundle;
+        CHECK(bundle.LoadFromBytes(alloc, AsSpan(bytes), opts).IsOk());
+        CHECK(bundle.VariantCount() == manifest.StageCount());
+        const StringView path = manifest.Stage(0)->bundlePath.View();
+        const NamedBundleBytes input{path, AsSpan(bytes)};
+        auto device = MakeUnique<ModuleRecorder>(alloc, alloc, backend);
+        CHECK(device && device->IsInitialized());
+        if (!device || !device->IsInitialized()) return;
+        device->bundle = &bundle;
+        ShaderLibrary lib;
+        ShaderLibraryConfig config{};
+        config.targetBackend = backend;
+        config.graphicsProfile = manifest.Profile().graphicsProfile;
+        if (metal) {
+            config.metalMinIosVersion = opts.metalMinIosVersion;
+            config.metalMslVersion = opts.metalMslVersion;
+        }
+        CHECK(lib.Initialize(alloc, *device, config).IsOk());
+        if (metal) CHECK(lib.MountBundle(input.bytes, opts).IsErr());
+        PackageLeaseToken lease{};
+        ShaderPackageDiagnostic diag{};
+        if (lib.MountPackageV2(manifest, {&input, 1u}, &lease, &diag).IsErr()) {
+            fprintf(stderr, "Native package mount failed: %s\n", ShaderPackageErrorCodeName(diag.code));
+            CHECK(false);
+            return;
+        }
+        CHECK(lib.IsLeaseLive(lease) && device->calls == 0u);
+        bytes[bytes.Size() - 1u] ^= 1u;
+        CHECK(lib.MountPackageV2(manifest, {&input, 1u}).IsErr());
+        CHECK(lib.IsLeaseLive(lease) && lib.MountedBundleCount() == 1u && device->calls == 0u);
+        for (size_t i = 0; i < bundle.VariantCount(); ++i) {
+            const auto& stage = *bundle.Entry(i);
+            CHECK(lib.AcquireVariant(stage.variantKey, stage.stage).IsOk());
+            CHECK(lib.AcquireVariant(stage.variantKey, stage.stage).IsOk());
+        }
+        CHECK(device->calls == manifest.StageCount() && lib.CachedModuleCount() == manifest.StageCount());
+        CHECK(lib.ReleasePackageLease(lease).IsOk());
+        lib.Shutdown();
+        device->CollectGarbage();
+        CHECK(device->LiveShaderCount() == 0u);
+    }
+    CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u);
+}
+
+void RunS9WebBuiltins(const char* directory) noexcept {
+    HeapAllocator alloc;
+    const uint64_t failuresBefore = g_state.failures;
+    PackageWarmupReport first{};
+    PackageWarmupReport retry{};
+    {
+        Array<uint8_t> json(alloc.Context());
+        Array<uint8_t> bytes(alloc.Context());
+        if (!ReadRelativeFile(directory, "pso_prewarm.json", alloc.Context(), json) ||
+            !ReadRelativeFile(directory, "builtin_runtime2d.nvsh", alloc.Context(), bytes) || bytes.Size() == 0u) {
+            CHECK(false);
+            return;
+        }
+        ShaderPackageManifest manifest;
+        CHECK(manifest.LoadFromCanonicalJson(alloc.Context(), AsText(json)).IsOk());
+        CHECK(manifest.BuildId() == StringView("shader-runtime-web"));
+        CHECK(manifest.StageCount() == 4u && manifest.ProgramCount() == 2u);
+        CHECK(manifest.PipelineCount() == 10u && manifest.BuiltinPipelines().Size() == 10u);
+
+        auto devRes = MakeNullDevice(alloc.Context());
+        CHECK(devRes.IsOk());
+        if (devRes.IsErr()) return;
+        rhi::NullDevice& device = *devRes.Value();
+        ShaderLibraryConfig config{};
+        config.targetBackend = rhi::BackendType::WebGL2;
+        ShaderLibrary lib;
+        CHECK(lib.Initialize(alloc.Context(), device, config).IsOk());
+        const NamedBundleBytes bundle{StringView("shaders/web/WebGL2/builtin_runtime2d.nvsh"), AsSpan(bytes)};
+        const Span<const NamedBundleBytes> bundles(&bundle, 1u);
+        PackageLeaseToken lease{};
+        CHECK(lib.MountPackageV2(manifest, bundles, &lease).IsOk());
+        CHECK(lib.IsLeaseLive(lease));
+
+        render::PipelineCache cache;
+        CHECK(cache.Initialize(alloc.Context(), device).IsOk());
+        cache.SetLeaseValidator(render::PipelineLeaseValidator{const_cast<LeaseRegistry*>(&lib.Leases()), LeaseCheckAdapter});
+        S8SinkContext ctx{};
+        ctx.device = &device;
+        ctx.cache = &cache;
+        PipelinePrewarmSink sink{&ctx, S8ResolveLayout, CheckBuiltinPipeline};
+        auto warmup = [&](PackageWarmupReport& report) noexcept {
+            return lib.WarmupPackageTier(manifest, lease, WarmupTier::Bootstrap, StringView(""),
+                                         device.GetLimits(), sink, &report);
+        };
+        CHECK(warmup(first).IsOk());
+        CHECK(first.builtinPipelinesReady == 10u && first.pipelinesCreated == 10u);
+        CHECK(first.distinctPrograms == 2u && first.modulesCreated == 4u);
+
+        PackageLeaseToken second{};
+        CHECK(lib.MountPackageV2(manifest, bundles, &second).IsOk());
+        CHECK(lib.IsLeaseLive(lease) && lib.IsLeaseLive(second));
+        CHECK(lib.MountedBundleCount() == 1u && lib.CachedModuleCount() == 4u);
+        CHECK(lib.ReleasePackageLease(second).IsOk());
+        CHECK(!lib.IsLeaseLive(second) && lib.IsLeaseLive(lease));
+        ShaderLibrary android;
+        config.graphicsProfile = rhi::GraphicsProfile::AndroidGLES3;
+        CHECK(android.Initialize(alloc.Context(), device, config).IsOk());
+        CHECK(android.MountPackageV2(manifest, bundles).IsErr());
+        CHECK(android.MountedBundleCount() == 0u && android.CachedModuleCount() == 0u);
+        android.Shutdown();
+
+        // A corrupted replacement must not invalidate the published package.
+        bytes[bytes.Size() - 1u] ^= 1u;
+        PackageLeaseToken rejected{};
+        ShaderPackageDiagnostic diag{};
+        CHECK(lib.MountPackageV2(manifest, bundles, &rejected, &diag).IsErr());
+        CHECK(diag.code == ShaderPackageErrorCode::Stage);
+        CHECK(!rejected.IsValid() && lib.IsLeaseLive(lease));
+        CHECK(warmup(retry).IsOk());
+        CHECK(retry.builtinPipelinesReady == 10u && retry.pipelinesCached == 10u);
+        CHECK(retry.modulesCreated == 0u && retry.pipelinesCreated == 0u);
+        cache.DestroyAllPipelines();
+        ctx.DestroyLayouts();
+        CHECK(lib.ReleasePackageLease(lease).IsOk());
+        CHECK(!lib.IsLeaseLive(lease));
+        lib.Shutdown();
+        device.CollectGarbage();
+        CHECK(device.Stats().liveResources == 0u);
+    }
+    CHECK(alloc.ActiveCount() == 0u && alloc.ActiveBytes() == 0u);
+    MixU64(first.builtinPipelinesReady);
+    MixU64(retry.pipelinesCached);
+    printf("SHADER-S9 %s builtins=%u retry_cached=%u leaks=%" PRIu64 "\n",
+           g_state.failures == failuresBefore ? "PASS" : "FAIL",
+           first.builtinPipelinesReady, retry.pipelinesCached, alloc.ActiveCount());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1040,6 +2299,10 @@ int main(int argc, char** argv) {
     const char* multiBundlePath = nullptr;
     const char* vulkanManifestPath = nullptr;
     const char* webgl2ManifestPath = nullptr;
+    const char* g06SamplesDir = nullptr;
+    const char* webBuiltinDir = nullptr;
+    const char* dxilDir = nullptr;
+    const char* metalDir = nullptr;
 
     for (int i = 1; i + 1 < argc; i += 2) {
         if (strcmp(argv[i], "--vulkan-bundle") == 0) {
@@ -1052,6 +2315,14 @@ int main(int argc, char** argv) {
             vulkanManifestPath = argv[i + 1];
         } else if (strcmp(argv[i], "--webgl2-manifest") == 0) {
             webgl2ManifestPath = argv[i + 1];
+        } else if (strcmp(argv[i], "--g06-samples-dir") == 0) {
+            g06SamplesDir = argv[i + 1];
+        } else if (strcmp(argv[i], "--web-builtin-dir") == 0) {
+            webBuiltinDir = argv[i + 1];
+        } else if (strcmp(argv[i], "--dxil-dir") == 0) {
+            dxilDir = argv[i + 1];
+        } else if (strcmp(argv[i], "--metal-dir") == 0) {
+            metalDir = argv[i + 1];
         } else {
             fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return 2;
@@ -1059,10 +2330,10 @@ int main(int argc, char** argv) {
     }
 
     if (vulkanBundlePath == nullptr || webgl2BundlePath == nullptr || multiBundlePath == nullptr ||
-        vulkanManifestPath == nullptr || webgl2ManifestPath == nullptr) {
+        vulkanManifestPath == nullptr || webgl2ManifestPath == nullptr || webBuiltinDir == nullptr) {
         fprintf(stderr,
                 "Usage: %s --vulkan-bundle <p> --webgl2-bundle <p> --multi-bundle <p> "
-                "--vulkan-manifest <p> --webgl2-manifest <p>\n",
+                "--vulkan-manifest <p> --webgl2-manifest <p> --web-builtin-dir <dir>\n",
                 argv[0]);
         return 2;
     }
@@ -1071,6 +2342,7 @@ int main(int argc, char** argv) {
     HeapAllocator fixtureAlloc;
     {
         FixtureFiles fx;
+        fx.g06SamplesDir = g06SamplesDir;
         if (!ReadFileBytes(vulkanBundlePath, fixtureAlloc.Context(), fx.vulkanBundle) ||
             !ReadFileBytes(webgl2BundlePath, fixtureAlloc.Context(), fx.webgl2Bundle) ||
             !ReadFileBytes(multiBundlePath, fixtureAlloc.Context(), fx.multiBundle) ||
@@ -1084,6 +2356,12 @@ int main(int argc, char** argv) {
         RunS3CorruptionAndUncompiledNegatives(fx);
         RunS4CrossBackendAndFallback(fx);
         RunS5DuplicatesDeviceLostAndStress(fx);
+        RunS6V2ManifestAndCrossImplVectors(fx);
+        RunS7PipelineCacheAndMaterialBindings(fx);
+        RunS8LoadTiersKSelectionAndTimings(fx);
+        RunS9WebBuiltins(webBuiltinDir);
+        if (dxilDir) CheckNativePackage(dxilDir, rhi::BackendType::D3D12);
+        if (metalDir) CheckNativePackage(metalDir, rhi::BackendType::Metal);
     }
 
     const uint64_t finalLeaks = fixtureAlloc.ActiveCount();

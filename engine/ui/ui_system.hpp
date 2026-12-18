@@ -174,6 +174,14 @@ public:
     void SetFileLoadFailure(StringView path, bool shouldFail) noexcept;
     [[nodiscard]] Result<void> RegisterTextureAsset(StringView path, uint32_t width, uint32_t height,
                                                     Span<const uint8_t> rgbaPixels) noexcept;
+    [[nodiscard]] Result<void> RegisterExternalTextureAsset(StringView path, uint32_t width, uint32_t height,
+                                                            rhi::TextureHandle texture,
+                                                            uint64_t assetVersion = 1u) noexcept;
+    void UnregisterTextureAsset(StringView path) noexcept;
+    void SetTextureAssetProvider(UiTextureAssetResolveFn fn, void* userData) noexcept;
+    void SetTextureInvalidationCallback(UiTextureInvalidatedFn fn, void* userData) noexcept;
+    void NotifyExternalTextureInvalidation(rhi::TextureHandle texture,
+                                           UiBridgeTextureInvalidationReason reason) noexcept;
 
     // Per-viewport UI context lifecycle (UI-01).
     [[nodiscard]] Result<UiContextHandle> CreateContext(StringView name, int32_t width, int32_t height,
@@ -210,10 +218,16 @@ public:
     [[nodiscard]] size_t CollectDeferredDeletions(rhi::SubmissionToken completedToken) noexcept;
     [[nodiscard]] Result<void> RebindDevice(rhi::IDevice* newDevice) noexcept;
     [[nodiscard]] Result<uint32_t> FlushAtlasUploads(rhi::SubmissionToken* outToken = nullptr) noexcept;
+    [[nodiscard]] Result<uint32_t> FlushGlyphPageDirtyRects() noexcept;
 
     // Font & rasterizer controls (FONT-01..05).
     void SetRasterizer(IGlyphRasterizer* rasterizer) noexcept;
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
     [[nodiscard]] DesktopGlyphRasterizer* GetDesktopRasterizer() noexcept;
+#endif
+    [[nodiscard]] Result<void> LoadFontFaceFromMemory(StringView family, Span<const uint8_t> fontBytes,
+                                                      uint16_t weight = 400u, bool italic = false,
+                                                      bool fallback = false) noexcept;
     [[nodiscard]] DynamicGlyphAtlas* GetAtlas() noexcept;
     [[nodiscard]] const DynamicGlyphAtlas* GetAtlas() const noexcept;
     [[nodiscard]] Result<UiTextMetrics> MeasureText(StringView utf8, int32_t pixelSize, float scale = 1.0f) noexcept;
@@ -278,15 +292,28 @@ public:
     // Input routing, hit-testing, modal backdrop, key capture & IME (UI-02, UI-03, FONT-06, MODEL-04, HUD-01..02).
     [[nodiscard]] Result<bool> ProcessPointerMove(UiContextHandle context, int32_t x, int32_t y,
                                                   uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<bool> ProcessPointerMoveWithModifiers(UiContextHandle context, int32_t x, int32_t y,
+                                                               uint32_t modifiers, uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<bool> ProcessPointerButton(UiContextHandle context, int32_t buttonIndex, bool pressed,
+                                                    int32_t x, int32_t y, uint32_t modifiers = 0u,
+                                                    uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<bool> ProcessPointerWheel(UiContextHandle context, float deltaX, float deltaY,
+                                                   uint32_t modifiers = 0u, uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<void> ProcessMouseLeave(UiContextHandle context) noexcept;
     [[nodiscard]] Result<bool> ProcessPointerClick(UiContextHandle context, int32_t x, int32_t y,
                                                    uint64_t sequence = 0u) noexcept;
     [[nodiscard]] Result<void> SetModalActive(UiContextHandle context, bool modalActive,
                                               StringView backdropElementId = StringView()) noexcept;
     [[nodiscard]] Result<bool> ProcessKeyEvent(UiContextHandle context, uint32_t keyCode, bool pressed,
                                                uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<bool> ProcessKeyEventWithModifiers(UiContextHandle context, uint32_t keyCode, bool pressed,
+                                                            uint32_t modifiers, uint64_t sequence = 0u) noexcept;
+    [[nodiscard]] Result<bool> ProcessTextInput(UiContextHandle context, StringView utf8Text,
+                                                uint64_t sequence = 0u) noexcept;
     [[nodiscard]] bool ConsumeGameplayKeyEdge(UiContextHandle context, uint32_t keyCode) noexcept;
 
     [[nodiscard]] Result<void> FocusElement(UiElementHandle element) noexcept;
+    [[nodiscard]] bool WantsTextInput(UiContextHandle context) const noexcept;
     [[nodiscard]] Result<void> ImeSetComposition(UiContextHandle context, StringView preeditUtf8) noexcept;
     [[nodiscard]] Result<void> ImeCommitComposition(UiContextHandle context, StringView commitUtf8) noexcept;
     [[nodiscard]] Result<void> ImeCancelComposition(UiContextHandle context) noexcept;
@@ -296,8 +323,10 @@ public:
     [[nodiscard]] UiRenderStats GetRenderStats() const noexcept;
     [[nodiscard]] Span<const UiDrawRecord> LastFrameDraws() const noexcept;
     [[nodiscard]] UiContextStats GetContextStats(UiContextHandle context) const noexcept;
+#if !defined(NOVA_SHIPPING) || (NOVA_SHIPPING == 0)
     [[nodiscard]] Result<bool> TestInvalidIndexRejection() noexcept;
     [[nodiscard]] Result<UiStaleTextureTestResult> TestStaleTextureRejection() noexcept;
+#endif
 
 private:
     friend struct UiWindowStackBridge;
@@ -401,7 +430,9 @@ public:
     [[nodiscard]] bool ReleaseView(UiDocumentHandle doc, rhi::SubmissionToken last = {}) noexcept {
         Layout& layout = doc == m_live.view.document ? m_live : m_retired;
         if (doc != layout.view.document || layout.readers == 0u) return false;
-        if (last.IsValid() && (last.epoch != layout.lastDraw.epoch || last.value > layout.lastDraw.value)) {
+        if (last.IsValid() &&
+            (!layout.lastDraw.IsValid() || last.epoch > layout.lastDraw.epoch ||
+             (last.epoch == layout.lastDraw.epoch && last.value > layout.lastDraw.value))) {
             layout.lastDraw = last;
         }
         --layout.readers;
@@ -436,6 +467,9 @@ protected:
             return Failure(ErrorCode::IncompatibleContent, "required glyph unavailable");
         }
         auto* atlas = m_ui.GetAtlas();
+        if (atlas == nullptr) {
+            return Failure(ErrorCode::InvalidState, "glyph atlas unavailable");
+        }
         for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
             if ((measured.Value().pageMask & (1u << p)) == 0u || m_pending.pages[p]) continue;
             const uint32_t generation = atlas->PageGeneration(p);
@@ -464,8 +498,9 @@ private:
             view.anchor.documentGeneration != view.document.documentGeneration ||
             m_ui.GetContextStats(view.context).layoutVersion != layout.layout) return false;
         if (!m_ui.IsHitTarget(view.anchor)) return false;
+        const auto* atlas = m_ui.GetAtlas();
         for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
-            if (layout.pages[p] && layout.pages[p] != m_ui.GetAtlas()->PageGeneration(p)) return false;
+            if (layout.pages[p] && (atlas == nullptr || layout.pages[p] != atlas->PageGeneration(p))) return false;
         }
         return true;
     }

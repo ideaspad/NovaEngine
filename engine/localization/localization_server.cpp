@@ -44,14 +44,14 @@ Error Describe(LocaleState& state, Error error, StringView key, StringView local
     return error;
 }
 
-void AppendHex64(String& out, uint64_t value) noexcept {
+bool AppendHex64(String& out, uint64_t value) noexcept {
     static const char* digits = "0123456789abcdef";
     char buffer[17]{};
     for (int i = 15; i >= 0; --i) {
         buffer[i] = digits[value & 0xFu];
         value >>= 4;
     }
-    (void)out.TryAppend(StringView(buffer, 16));
+    return out.TryAppend(StringView(buffer, 16));
 }
 
 bool ParseHex64(StringView text, uint64_t& out) noexcept {
@@ -101,7 +101,7 @@ bool DecodeUtf8(StringView text, size_t& pos, uint32_t& outCodePoint, size_t& ou
     } else {
         return false;
     }
-    if (pos + length > text.Size()) {
+    if (length > text.Size() - pos) {
         return false;
     }
     for (size_t i = 1; i < length; ++i) {
@@ -375,6 +375,10 @@ Result<String> PseudoLocalize(AllocatorContext allocator, StringView source, con
     if (config.expansionPercent > 100) {
         return ServerError(ErrorCode::InvalidArgument, "pseudo expansion percent out of range");
     }
+    constexpr size_t kMaxPseudoSourceBytes = 65536u;
+    if (source.Size() > kMaxPseudoSourceBytes) {
+        return ServerError(ErrorCode::SizeOverflow, "pseudo source too large");
+    }
     if (!ValidateUtf8(source.Data(), source.Size()).IsValid()) {
         return ServerError(ErrorCode::InvalidEncoding, "invalid UTF-8 in pseudo source");
     }
@@ -486,7 +490,7 @@ OverflowReport DetectTextOverflow(Span<const LayoutBound> bounds, Span<const Tex
     for (size_t i = 0; i < count; ++i) {
         const float overflowX = measured[i].width - bounds[i].width;
         const float overflowY = measured[i].height - bounds[i].height;
-        if (overflowX > epsilon || overflowY > epsilon) {
+        if (!(overflowX <= epsilon) || !(overflowY <= epsilon)) {
             if (report.overflowCount < report.issues.Size()) {
                 report.issues[report.overflowCount] =
                     OverflowIssue{static_cast<uint32_t>(i), overflowX > 0.0f ? overflowX : 0.0f,
@@ -571,8 +575,7 @@ Result<String> SerializeLocalePreferenceTags(AllocatorContext allocator, StringV
         !output.TryAppend(StringView("checksum="))) {
         return ServerError(ErrorCode::OutOfMemory, "preference output storage");
     }
-    AppendHex64(output, checksum);
-    if (!output.TryAppend(StringView("\n"))) {
+    if (!AppendHex64(output, checksum) || !output.TryAppend(StringView("\n"))) {
         return ServerError(ErrorCode::OutOfMemory, "preference output storage");
     }
     return Result<String>::Success(std::move(output));

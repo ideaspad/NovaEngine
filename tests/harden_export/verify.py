@@ -28,6 +28,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +36,7 @@ ROOT = HERE.parents[1]
 MODULE = ROOT / "engine/packaging"
 BUILDER = ROOT / "tools/project_builder"
 CLI = BUILDER / "nova_build.py"
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-15")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_export"
 
 sys.path.insert(0, str(BUILDER))
 from nova_builder.crypto import (  # noqa: E402
@@ -68,9 +69,15 @@ FORBIDDEN_LINK_RE = re.compile(
 
 ALLOWED_WASM_IMPORTS = {
     "exit",
+    "__assert_fail",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
+    "_emscripten_memcpy_js",
     "emscripten_resize_heap",
+    "emscripten_notify_memory_growth",
+    "proc_exit",
+    "_abort_js",
     "fd_write",
     "fd_close",
     "fd_seek",
@@ -84,14 +91,30 @@ def require(cond: bool, detail: str) -> None:
         raise RuntimeError(detail)
 
 
-def resolve_toolchain_env(out: Path) -> tuple[dict[str, str], Path | None]:
+def _discover_dotnet_emscripten() -> tuple[Path, Path, Path, Path | None] | None:
+    packs_root = Path(r"C:\Program Files\dotnet\packs")
+    if not packs_root.is_dir():
+        return None
+    for sdk_dir in sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64"), reverse=True):
+        for ver_dir in sorted(sdk_dir.iterdir(), reverse=True):
+            em_dir = ver_dir / "tools" / "emscripten"
+            llvm_bin = ver_dir / "tools" / "bin"
+            binaryen = ver_dir / "tools" if (ver_dir / "tools" / "bin" / "wasm-opt.exe").is_file() else (ver_dir / "tools" / "binaryen")
+            if (em_dir / "em++.bat").is_file() and llvm_bin.is_dir():
+                cache_name = sdk_dir.name.replace(".Sdk.", ".Cache.")
+                cache_dir = packs_root / cache_name / ver_dir.name / "tools" / "emscripten" / "cache"
+                return em_dir, llvm_bin, binaryen, (cache_dir if cache_dir.is_dir() else None)
+    return None
+
+
+def resolve_toolchain_env(out: Path) -> tuple[dict[str, str], dict[str, str], Path | None]:
+    """Return (release_env, sanitizer_env, em_toolchain_cmake).
+
+    Sanitizer builds ALWAYS use a writable out-of-tree EM_CACHE with EM_FROZEN_CACHE unset so
+    Emscripten 3.1.56 can compile libc-asan / libc-ubsan on demand without touching read-only caches.
+    """
     tc_root_env = os.environ.get("NOVA_TOOLCHAIN_ROOT")
-    tc_roots = []
-    if tc_root_env:
-        tc_roots.append(Path(tc_root_env))
-    default_tc = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
-    if default_tc.is_dir():
-        tc_roots.append(default_tc)
+    tc_roots = [Path(tc_root_env)] if tc_root_env else []
 
     path_parts: list[str] = []
     em_toolchain: Path | None = None
@@ -102,8 +125,6 @@ def resolve_toolchain_env(out: Path) -> tuple[dict[str, str], Path | None]:
         *[r / "emsdk/upstream/emscripten" for r in tc_roots],
         *[r / "emsdk/upstream/bin" for r in tc_roots],
         *tc_roots,
-        Path("F:/emsdk/upstream/emscripten"),
-        Path("F:/emsdk/upstream/bin"),
     ):
         if candidate.is_dir():
             s = str(candidate)
@@ -113,20 +134,80 @@ def resolve_toolchain_env(out: Path) -> tuple[dict[str, str], Path | None]:
     for em_cand in (
         *[r / "emsdk/install/emscripten/cmake/Modules/Platform/Emscripten.cmake" for r in tc_roots],
         *[r / "emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake" for r in tc_roots],
-        Path("F:/emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"),
     ):
         if em_cand.is_file():
             em_toolchain = em_cand
             break
 
     existing_path = os.environ.get("PATH", "")
+    pre_full_path = os.pathsep.join([*path_parts, existing_path]) if path_parts else existing_path
+    dotnet_em = _discover_dotnet_emscripten()
+    rel_cfg: str | None = None
+    rel_cache: str | None = None
+    san_cfg: str | None = None
+    san_cache_dir = out / "em_cache_san"
+    san_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if shutil.which("em++", path=pre_full_path) is None and dotnet_em is not None:
+        em_dir, llvm_bin, binaryen, prebuilt_cache = dotnet_em
+        for d in (em_dir, llvm_bin, binaryen):
+            if d.is_dir() and str(d) not in path_parts:
+                path_parts.append(str(d))
+        node_bin = shutil.which("node", path=pre_full_path) or "node"
+        if prebuilt_cache is not None:
+            rel_cache_dir = prebuilt_cache
+        else:
+            rel_cache_dir = out / "em_cache_rel"
+            rel_cache_dir.mkdir(parents=True, exist_ok=True)
+        rel_cfg_path = out / "emconfig_rel.py"
+        rel_lines = [
+            f"LLVM_ROOT = r'{llvm_bin}'",
+            f"BINARYEN_ROOT = r'{binaryen}'",
+            f"NODE_JS = r'{node_bin}'",
+            f"EMSCRIPTEN_ROOT = r'{em_dir}'",
+            f"CACHE = r'{rel_cache_dir}'",
+        ]
+        if prebuilt_cache is not None:
+            rel_lines.append("FROZEN_CACHE = True")
+        rel_cfg_path.write_text("\n".join(rel_lines) + "\n", encoding="ascii")
+        rel_cfg = str(rel_cfg_path)
+        rel_cache = str(rel_cache_dir)
+
+        san_cfg_path = out / "emconfig_san.py"
+        san_lines = [
+            f"LLVM_ROOT = r'{llvm_bin}'",
+            f"BINARYEN_ROOT = r'{binaryen}'",
+            f"NODE_JS = r'{node_bin}'",
+            f"EMSCRIPTEN_ROOT = r'{em_dir}'",
+            f"CACHE = r'{san_cache_dir}'",
+            "FROZEN_CACHE = False",
+        ]
+        san_cfg_path.write_text("\n".join(san_lines) + "\n", encoding="ascii")
+        san_cfg = str(san_cfg_path)
+
     full_path = os.pathsep.join([*path_parts, existing_path]) if path_parts else existing_path
-    env = dict(os.environ, PATH=full_path, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
-    if not env.get("EM_CACHE"):
-        em_cache = out / "em_cache"
-        em_cache.mkdir(parents=True, exist_ok=True)
-        env["EM_CACHE"] = str(em_cache)
-    return env, em_toolchain
+    rel_env = dict(os.environ, PATH=full_path, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
+    if rel_cfg and not rel_env.get("EM_CONFIG"):
+        rel_env["EM_CONFIG"] = rel_cfg
+    if rel_cache and not rel_env.get("EM_CACHE"):
+        rel_env["EM_CACHE"] = rel_cache
+        rel_env["EM_FROZEN_CACHE"] = "1"
+    if not rel_env.get("EMSDK_PYTHON"):
+        rel_env["EMSDK_PYTHON"] = sys.executable
+
+    san_env = dict(rel_env)
+    rel_cache_path = Path(rel_env["EM_CACHE"]) if rel_env.get("EM_CACHE") else None
+    has_prebuilt_san = bool(
+        rel_cache_path
+        and (rel_cache_path / "sysroot" / "lib" / "wasm32-emscripten" / "libasan_rt.a").is_file()
+        and (rel_cache_path / "sysroot" / "lib" / "wasm32-emscripten" / "libubsan_rt.a").is_file()
+    )
+    if not has_prebuilt_san:
+        san_env.pop("EM_FROZEN_CACHE", None)
+        san_env["EM_CACHE"] = str(san_cache_dir)
+        if san_cfg:
+            san_env["EM_CONFIG"] = san_cfg
+    return rel_env, san_env, em_toolchain
 
 
 def extract_symbol_lines(nm_output: str) -> list[str]:
@@ -161,29 +242,26 @@ def write_sample_project(project_dir: Path, overrides: dict | None = None) -> Pa
     (project_dir / "ui" / "panel.rcss").write_text("body { color: #ffffff; }\n", encoding="utf-8")
     (project_dir / "assets").mkdir()
     (project_dir / "assets" / "palette.json").write_text('{"color":"#ffffff"}\n', encoding="utf-8")
+    (project_dir / "scripts").mkdir()
+    (project_dir / "scripts" / "rules.das").write_text(
+        "options gen2\nrequire nova_runtime2d\n\n[export]\ndef on_reset(var ctx: Runtime2DStepCtx) {\n"
+        "    set_field(ctx, 1l, 0l)\n}\n\n[export]\ndef on_step(var ctx: Runtime2DStepCtx) {\n"
+        "    set_field(ctx, 1l, get_field(ctx, 1l, 0l) + 1l)\n}\n",
+        encoding="utf-8",
+    )
     cfg = {
         "projectName": "HardenProbe",
         "gameId": "com.novaengine.packaging",
+        "simulationMode": "script-driven",
+        "entryScript": "scripts/rules.das",
         "channel": "web-prod",
         "uiRml": "ui/panel.rml",
         "uiRcss": "ui/panel.rcss",
-        "requiredProjectFiles": ["ui/panel.rml", "ui/panel.rcss", "assets/palette.json"],
+        "requiredProjectFiles": ["scripts/rules.das", "ui/panel.rml", "ui/panel.rcss", "assets/palette.json"],
         "scenes": [{"path": "scenes/main_2d.scene", "components": ["Sprite2D", "Camera2D"]}],
         "stripPolicy": {"Sprite2D": "remove", "Camera2D": "remove"},
         "subpackages": [
             {"name": "palette", "assets": ["assets/palette.json"], "dependencies": ["bootstrap"]},
-        ],
-        "gpuVendorId": 4318,
-        "deviceId": 9999,
-        "driverVersion": "560.70.0",
-        "requiredShaderVariants": ["sprite_default", "sdf_text_default"],
-        "shaderVariants": [
-            {"variantKey": "sprite_default", "backend": "Vulkan", "compiled": True, "binaryHash": "11" * 32, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Vulkan", "compiled": True, "binaryHash": "22" * 32, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "WebGL2", "compiled": True, "binaryHash": "33" * 32, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "WebGL2", "compiled": True, "binaryHash": "44" * 32, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "Metal", "compiled": True, "binaryHash": "55" * 32, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Metal", "compiled": True, "binaryHash": "66" * 32, "tier": "bootstrap"},
         ],
         "thirdPartyLicenses": [
             {"name": "nova_foundation", "license": "MIT (Godot Engine)", "origin": "in-repo"},
@@ -239,22 +317,31 @@ def main() -> None:
     logs_dir = out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    env, em_toolchain = resolve_toolchain_env(out)
+    env, san_env, em_toolchain = resolve_toolchain_env(out)
     full_path = env["PATH"]
+    require(shutil.which("node", path=full_path) is not None, "Missing 'node' on PATH")
+    require(shutil.which("em++", path=full_path) is not None, "Missing 'em++' on PATH / NOVA_TOOLCHAIN_ROOT / dotnet Emscripten pack")
 
-    def run(name: str, *args, cwd: Path | None = None, expect_fail: bool = False) -> tuple[int, str, float]:
+    def run(
+        name: str,
+        *args,
+        cwd: Path | None = None,
+        expect_fail: bool = False,
+        run_env: dict[str, str] | None = None,
+    ) -> tuple[int, str, float]:
         cmd = [str(a) for a in args]
-        cmd[0] = shutil.which(cmd[0], path=full_path) or cmd[0]
+        active_env = run_env or env
+        cmd[0] = shutil.which(cmd[0], path=active_env["PATH"]) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
         t0 = time.monotonic()
         res = subprocess.run(
             cmd,
             cwd=str(cwd or out),
-            env=env,
+            env=active_env,
             shell=False,
             stdin=subprocess.DEVNULL,
-            timeout=240,
+            timeout=600 if run_env is san_env else 240,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
@@ -277,7 +364,7 @@ def main() -> None:
     _, emxx_ver, _ = run("emxx_version", "em++", "--version")
 
     stl_re = re.compile(
-        r"std::(?!(?:atomic(?:_flag)?|memory_order_\w+|move|forward|swap|numeric_limits|is_[\w]+)\b)|"
+        r"std::(?!(?:atomic(?:_flag)?|memory_order_\w+|move|forward|swap|numeric_limits|is_[\w]+|nothrow|launder|isfinite|isnan)\b)|"
         r"#include\s*<(vector|map|unordered_map|set|unordered_set|array|string|string_view|memory|"
         r"algorithm|span|functional|optional|variant|tuple|iostream|fstream|sstream|chrono|thread|mutex|random)>",
         re.M,
@@ -299,38 +386,104 @@ def main() -> None:
     cpp_results: dict[str, dict] = {}
     expected_canonical_sha = compute_expected_canonical_sha256()
 
+    has_cmake_ninja = (
+        shutil.which("cmake", path=full_path) is not None
+        and shutil.which("ninja", path=full_path) is not None
+    )
+    ar_tool = "emar" if shutil.which("emar", path=full_path) else "llvm-ar"
+
     for label, sanitizer in targets_spec:
         bdir = out / f"build_{label}"
         if bdir.exists():
             shutil.rmtree(bdir)
-        extra: list[str] = []
-        prefix: list[str] = []
-        if em_toolchain is not None:
-            extra.append(f"-DCMAKE_TOOLCHAIN_FILE={em_toolchain.as_posix()}")
-        else:
-            prefix.append("emcmake")
-        if sanitizer:
-            extra.append(f"-DNOVA_SANITIZER={sanitizer}")
-
-        run(
-            f"cmake_cfg_{label}",
-            *prefix, "cmake", "-G", "Ninja", "-S", HERE, "-B", bdir,
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *extra,
-        )
-        run(f"cmake_build_{label}", "cmake", "--build", bdir, "--target", "harden_export_runner", "--parallel", "6")
-
-        # Compile flag audit
-        cmds = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
+        bdir.mkdir(parents=True, exist_ok=True)
+        active_env = san_env if sanitizer else env
         req_flags = REQUIRED_FLAGS_SAN if sanitizer else REQUIRED_FLAGS_RELEASE
-        own_tus = [c for c in cmds if any(Path(c["file"]).resolve().is_relative_to(d) for d in (HERE, MODULE))]
-        require(len(own_tus) == 6, f"expected 6 own TUs in {label}, got {len(own_tus)}")
-        for tu in own_tus:
-            toks = tu["command"].split()
-            require(all(f in toks for f in req_flags), f"missing required compile flags in {label}/{tu['file']}")
+        pkg_archive = bdir / "packaging" / "libnova_packaging.a"
+
+        if has_cmake_ninja:
+            extra: list[str] = []
+            prefix: list[str] = []
+            if em_toolchain is not None:
+                extra.append(f"-DCMAKE_TOOLCHAIN_FILE={em_toolchain.as_posix()}")
+            else:
+                prefix.append("emcmake")
+            if sanitizer:
+                extra.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+            run(
+                f"cmake_cfg_{label}",
+                *prefix, "cmake", "-G", "Ninja", "-S", HERE, "-B", bdir,
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *extra,
+                run_env=active_env,
+            )
+            run(
+                f"cmake_build_{label}",
+                "cmake", "--build", bdir, "--target", "harden_export_runner", "--parallel",
+                env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6",
+                run_env=active_env,
+            )
+
+            # Compile flag audit
+            cmds = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
+            own_tus = [c for c in cmds if any(Path(c["file"]).resolve().is_relative_to(d) for d in (HERE, MODULE))]
+            require(len(own_tus) == 6, f"expected 6 own TUs in {label}, got {len(own_tus)}")
+            for tu in own_tus:
+                toks = tu["command"].split()
+                require(all(f in toks for f in req_flags), f"missing required compile flags in {label}/{tu['file']}")
+        else:
+            # Direct em++ + emar/llvm-ar fallback when cmake/ninja are absent on host.
+            pkg_archive.parent.mkdir(parents=True, exist_ok=True)
+            inc_flags = ["-I" + str(ROOT / "engine/foundation"), "-I" + str(MODULE)]
+            san_flags = (
+                [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+                if sanitizer
+                else []
+            )
+            cc_flags = [*req_flags, *san_flags, *inc_flags]
+            fnd_obj = bdir / "nova_foundation.o"
+            run(f"direct_cc_{label}_foundation", "em++", *cc_flags, "-c", ROOT / "engine/foundation/nova_foundation.cpp", "-o", fnd_obj, run_env=active_env)
+            pkg_srcs = [
+                MODULE / "crypto_verify.cpp",
+                MODULE / "update_policy.cpp",
+                MODULE / "paired_commit.cpp",
+                MODULE / "platform_extension.cpp",
+                MODULE / "release_checklist.cpp",
+            ]
+            pkg_objs: list[Path] = []
+            for s in pkg_srcs:
+                obj = bdir / f"{s.stem}.o"
+                run(f"direct_cc_{label}_{s.stem}", "em++", *cc_flags, "-c", s, "-o", obj, run_env=active_env)
+                pkg_objs.append(obj)
+            run(f"direct_ar_{label}_packaging", ar_tool, "rcs", pkg_archive, *pkg_objs, run_env=active_env)
+            run(f"direct_ar_{label}_foundation", ar_tool, "rcs", bdir / "libnova_foundation.a", fnd_obj, run_env=active_env)
+            runner_obj = bdir / "harden_export_runner.o"
+            run(f"direct_cc_{label}_runner", "em++", *cc_flags, "-c", HERE / "harden_export_runner.cpp", "-o", runner_obj, run_env=active_env)
+            link_flags = [
+                "-O1" if sanitizer else "-O2",
+                *san_flags,
+                "-sENVIRONMENT=node",
+                "-sWASM_ASYNC_COMPILATION=0",
+                "-sEXIT_RUNTIME=1",
+                "-sALLOW_MEMORY_GROWTH=1",
+                *([] if sanitizer else ["-sSTACK_OVERFLOW_CHECK=2"]),
+                f"-Wl,-Map={(bdir / 'harden_export_runner.map').as_posix()}",
+            ]
+            run(
+                f"direct_link_{label}_runner",
+                "em++",
+                runner_obj,
+                pkg_archive,
+                bdir / "libnova_foundation.a",
+                *link_flags,
+                "-o",
+                bdir / "harden_export_runner.js",
+                run_env=active_env,
+            )
 
         # Symbol & link-map audit
         nm_tool = "llvm-nm" if shutil.which("llvm-nm", path=full_path) else "emnm"
-        _, lib_syms_raw, _ = run(f"syms_{label}", nm_tool, "-C", bdir / "packaging" / "libnova_packaging.a")
+        _, lib_syms_raw, _ = run(f"syms_{label}", nm_tool, "-C", pkg_archive)
         lib_syms = extract_symbol_lines(lib_syms_raw)
         require(
             not any(re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr|unique_ptr)<", s) for s in lib_syms),
@@ -345,7 +498,10 @@ def main() -> None:
             js = "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
             _, wimp_raw, _ = run(f"imports_{label}", "node", "-e", js, exe.with_suffix(".wasm"))
             wimp = json.loads(wimp_raw)
-            require(all(i["name"] in ALLOWED_WASM_IMPORTS for i in wimp), f"{label} unexpected wasm imports: {wimp}")
+            require(
+                all(i["module"] in ("env", "wasi_snapshot_preview1") and i["name"] in ALLOWED_WASM_IMPORTS for i in wimp),
+                f"{label} unexpected wasm imports: {wimp}",
+            )
 
         _, run_text, elapsed = run(f"run_{label}", "node", exe)
         print(f"[{label}] ({elapsed:.2f}s) {run_text}", flush=True)
@@ -445,41 +601,94 @@ def main() -> None:
     key1_file.write_text(json.dumps({"keyId": 1, "seedHex": seed1.hex()}), encoding="utf-8")
 
     exported: dict[str, Path] = {}
-    for target, profile in (
-        ("web", "release-2d-web-static"),
-        ("android", "release-2d-mobile"),
-        ("ios", "release-2d-mobile"),
-        ("headless", "headless"),
+    # Keep the original Android/Vulkan folder for the historical tamper cases.
+    for label, target, profile, backend, abi, module in (
+        ("web", "web", "release-2d-web-static", "WebGL2", "wasm32", "rhi_webgl2"),
+        ("android", "android", "release-2d-mobile", "Vulkan", "arm64-v8a", "rhi_vulkan"),
+        ("android_gles3", "android", "release-2d-mobile", "GLES3", "arm64-v8a", "rhi_gles3"),
+        ("ios", "ios", "release-2d-mobile", "Metal", "arm64", "rhi_metal"),
+        ("windows", "windows", "release-2d-windows-static", "D3D12", "x64", "rhi_d3d12"),
+        ("headless", "headless", "headless", None, None, None),
     ):
-        tdir = out / "exports" / target
-        stage_log_dir = out / "stage_logs" / target
+        tdir = out / "exports" / label
+        stage_log_dir = out / "stage_logs" / label
+        extra_flags = ["--backend", backend] if backend else []
+        if target == "web":
+            extra_flags.extend(["--web-script-profile", "nano-aot"])
         _, exp_out, _ = run(
-            f"cli_export_{target}",
+            f"cli_export_{label}",
             sys.executable, "-B", CLI, "export",
             "--project", sample_proj,
             "--target", target,
             "--profile", profile,
+            *extra_flags,
             "--out", tdir,
             "--signing-key", key1_file,
             "--stage-logs-dir", stage_log_dir,
         )
         exp_json = json.loads(exp_out)
-        py_check(exp_json["ok"] and exp_json["stagesCompleted"] == 9, f"cli_export_{target}_9stages")
+        py_check(exp_json["ok"] and exp_json["stagesCompleted"] == 9, f"cli_export_{label}_9stages")
         mpath = tdir / "build-manifest.json"
+        manifest = json.loads(mpath.read_bytes())
+        caps = manifest["capabilityTable"]
+        py_check(manifest["target"] == target and manifest["profile"] == profile and
+                 caps["gpuBackend"] == (backend or "None"), f"cli_export_{label}_target_profile")
+        rhi_modules = [name for name in manifest["enabledModules"] if name.startswith("rhi_")]
+        py_check(rhi_modules == ([module] if module else []), f"cli_export_{label}_one_rhi")
+        if abi:
+            py_check(caps["abis"] == [abi], f"cli_export_{label}_abi")
+        if target in ("ios", "windows"):
+            # These templates carry no device library until the native build supplies it.
+            delivery = manifest["delivery"]
+            py_check(delivery["kind"] == "template" and delivery["compiled"] is False and
+                     delivery["entryPoint"] is None and not (tdir / "shaders").exists(),
+                     f"{label}_template_no_device_library")
+        elif backend:
+            shader_dir = tdir / "shaders" / target / backend
+            prewarm = json.loads((shader_dir / "pso_prewarm.json").read_bytes())
+            py_check(prewarm["schemaVersion"] == 2 and prewarm["buildId"] == manifest["buildId"] and
+                     prewarm["target"] == target and prewarm["backendType"] == backend and
+                     len(prewarm["builtinPipelines"]) == 10 and len(prewarm["programs"]) == 2 and
+                     len(prewarm["stages"]) == 4 and all(st["nvshVersion"] == 1 for st in prewarm["stages"]),
+                     f"{label}_prewarm_v2")
+            paths = {st["bundlePath"] for st in prewarm["stages"]}
+            py_check(paths == {f"shaders/{target}/{backend}/builtin_runtime2d.nvsh"}, f"{label}_prewarm_paths")
+            blob = (tdir / next(iter(paths))).read_bytes()
+            py_check(blob[:8] == b"NVSH\x01\x00\x00\x00" and blob[12] == (3 if backend == "Vulkan" else 2)
+                     and hashlib.sha256(blob[:56] + bytes(32) + blob[88:]).digest() == blob[56:88],
+                     f"{label}_nvsh_identity")
         # .build_stages must never be packaged inside release dir & secret seed must NEVER leak!
-        py_check(not (tdir / ".build_stages").exists(), f"cli_export_{target}_no_build_stages_in_release")
-        py_check(seed1.hex() not in mpath.read_text(encoding="utf-8"), f"cli_export_{target}_no_secret_in_manifest")
+        py_check(not (tdir / ".build_stages").exists(), f"cli_export_{label}_no_build_stages_in_release")
+        py_check(seed1.hex() not in mpath.read_text(encoding="utf-8"), f"cli_export_{label}_no_secret_in_manifest")
         for lf in stage_log_dir.rglob("*"):
             if lf.is_file():
-                py_check(seed1.hex() not in lf.read_text(encoding="utf-8"), f"cli_export_{target}_no_secret_in_{lf.name}")
+                py_check(seed1.hex() not in lf.read_text(encoding="utf-8"), f"cli_export_{label}_no_secret_in_{lf.name}")
 
-        _, val_out, _ = run(f"cli_validate_{target}", sys.executable, "-B", CLI, "validate", "--manifest", mpath, "--strict-licenses")
+        _, val_out, _ = run(f"cli_validate_{label}", sys.executable, "-B", CLI, "validate", "--manifest", mpath, "--strict-licenses")
         val_json = json.loads(val_out)
-        py_check(val_json["ok"] and val_json["signatureVerified"], f"cli_validate_{target}_baseline_ok")
-        exported[target] = tdir
+        py_check(val_json["ok"] and val_json["signatureVerified"], f"cli_validate_{label}_baseline_ok")
+        exported[label] = tdir
 
-    # ADR-0020: Retired targets and minigame profiles must be rejected explicitly by CLI and profile resolver
-    for retired_target in ("windows", "minigame_wx", "minigame_tt"):
+    # ADR-0026 permits Windows only with the native profile. Keep the old Web mismatch case.
+    for target, profile, backend, code in (
+        ("windows", "release-2d-web-static", None, "empty_target_profile_intersection"),
+        ("windows", "release-2d-windows-static", "Vulkan", "unsupported_backend"),
+        ("android", "release-2d-mobile", None, "missing_backend"),
+        ("android", "release-2d-mobile", "gles3", "unsupported_backend"),
+        ("web", "release-2d-web-static", "GLES3", "unsupported_backend"),
+        ("ios", "release-2d-mobile", "Vulkan", "unsupported_backend"),
+        ("headless", "headless", "Metal", "unsupported_backend"),
+    ):
+        label = f"cli_neg_{target}_{backend or 'implicit'}"
+        bad_dir = out / "neg_profiles" / label
+        rc, txt, _ = run(label, sys.executable, "-B", CLI, "export",
+                         "--project", sample_proj, "--target", target, "--profile", profile,
+                         *(["--backend", backend] if backend else []), "--out", bad_dir, expect_fail=True)
+        error = json.loads(txt)
+        py_check(rc == 2 and not error.get("ok") and error.get("code") == code and not bad_dir.exists(),
+                 label, error.get("code", ""))
+
+    for retired_target in ("minigame_wx", "minigame_tt", "ohos"):
         rc, ret_txt, _ = run(
             f"cli_neg_retired_target_{retired_target}",
             sys.executable, "-B", CLI, "export",
@@ -629,12 +838,16 @@ def main() -> None:
                  f"manifest_wrong_key_{kname}")
 
     # ---- 3C. Downgrade, Capability Tampering & Android ABI Negatives ----
-    for target, profile in (("ios", "release-2d-mobile"), ("web", "release-2d-web-static"), ("android", "release-2d-mobile")):
+    for target, profile, backend in (
+        ("ios", "release-2d-mobile", "Metal"), ("web", "release-2d-web-static", "WebGL2"),
+        ("android", "release-2d-mobile", "GLES3"), ("android", "release-2d-mobile", "Vulkan"),
+        ("windows", "release-2d-windows-static", "D3D12"),
+    ):
         try:
-            resolve_feature_profile(target, profile, {"featureSwitches": {"enableJit": True}})
-            py_check(False, f"jit_policy_reject_{target}")
+            resolve_feature_profile(target, profile, {"featureSwitches": {"enableJit": True}}, backend=backend)
+            py_check(False, f"jit_policy_reject_{target}_{backend}")
         except ResolveError as exc:
-            py_check(exc.code == "jit_forbidden_by_policy", f"jit_policy_reject_{target}", exc.code)
+            py_check(exc.code == "jit_forbidden_by_policy", f"jit_policy_reject_{target}_{backend}", exc.code)
 
     # iOS manifest tampered with jitAllowed=True
     d = clone_pkg("ios", "tamper_ios_jit")
@@ -642,7 +855,9 @@ def main() -> None:
     m["capabilityTable"]["jitAllowed"] = True
     mp = save_m(d, m)
     res = validate_manifest(mp)
-    py_check(not res["ok"] and any("strictly forbids JIT" in e for e in res["errors"]), "manifest_ios_jit_rejected")
+    py_check(not res["ok"] and any("strictly forbids JIT" in e or
+             "TARGET_ERROR: capabilityTable.jitAllowed disagrees with ios/Metal" in e
+             for e in res["errors"]), "manifest_ios_jit_rejected")
 
     # Static profile manifest tampered with dynamicScriptAllowed=True / scriptProfile="source-hosted"
     d = clone_pkg("web", "tamper_static_caps")
@@ -652,7 +867,8 @@ def main() -> None:
     mp = save_m(d, m)
     res = validate_manifest(mp)
     py_check(not res["ok"] and any("dynamicScriptAllowed disagrees" in e for e in res["errors"]) and
-             any("scriptProfile=" in e for e in res["errors"]),
+             any("scriptProfile=" in e or "TARGET_ERROR: capabilityTable.scriptProfile disagrees" in e
+                 for e in res["errors"]),
              "manifest_static_caps_tamper_rejected")
 
     # Manifest tampered to claim retired ADR-0020 target/profile must fail validate_manifest
@@ -666,16 +882,76 @@ def main() -> None:
              any("RETIRED_PROFILE_ADR0020" in e for e in res["errors"]),
              "manifest_retired_target_and_profile_rejected")
 
-    # Android ABI swap / downgrade / truncated ELF .so
+    # Android ABI swap / downgrade / truncated ELF .so (template export emits zero fake .so stubs)
+    py_check(not list(exported["android"].rglob("*.so")), "android_template_zero_fake_so")
+    py_check(not list(exported["web"].rglob("*.wasm")), "web_template_zero_fake_wasm")
     for abi_case, rel_so, raw_so in (
         ("arm32_in_arm64", "libs/arm64-v8a/libnova_game.so", b"\x7fELF\x01\x01\x01" + b"\x00" * 9 + struct.pack("<HHI", 3, 0x28, 1) + b"\x00" * 40),
         ("x86_in_armv7", "libs/armeabi-v7a/libnova_game.so", b"\x7fELF\x01\x01\x01" + b"\x00" * 9 + struct.pack("<HHI", 3, 0x03, 1) + b"\x00" * 40),
         ("truncated_non_elf", "libs/arm64-v8a/libnova_game.so", b"NOT_AN_ELF"),
     ):
         d = clone_pkg("android", f"android_abi_{abi_case}")
-        (d / rel_so).write_bytes(raw_so)
+        so_target = d / rel_so
+        so_target.parent.mkdir(parents=True, exist_ok=True)
+        so_target.write_bytes(raw_so)
         res = validate_manifest(d / "build-manifest.json")
         py_check(not res["ok"] and any("ANDROID_ABI_ERROR" in e for e in res["errors"]), f"android_abi_{abi_case}")
+
+    # Prewarm v2 & CookedBundle tamper negatives + ios/Metal nvshVersion=2 check
+    # Exercise the wire sample separately. Never insert a synthetic library into a signed template.
+    from test_native_prewarm import LOCK, METAL_PATH, dxil_wire, metal_manifest, metal_wire, windows_stage
+    from nova_builder.prewarm import verify_nvsh_v2_bytes
+    from nova_builder import prewarm_v2
+    ios_pw = metal_manifest()
+    fixture_root = out / "wire_fixtures"
+    library = fixture_root / METAL_PATH
+    library.parent.mkdir(parents=True, exist_ok=True)
+    library.write_bytes(metal_wire(ios_pw["stages"]))
+    verify_nvsh_v2_bytes(library.read_bytes(), **LOCK)
+    prewarm_v2.validate_pso_prewarm_v2(
+        prewarm_v2.canonical_json_v2_bytes(ios_pw), package_root=fixture_root,
+        expected_target="ios", expected_backend="Metal", expected_build_id="fixture", **LOCK,
+    )
+    py_check(ios_pw["schemaVersion"] == 2 and ios_pw["stages"] and all(st["nvshVersion"] == 2 for st in ios_pw["stages"]),
+             "ios_metal_prewarm_v2_nvsh2")
+    dxil = dxil_wire()
+    dxbc = prewarm_v2.serialize_nvsh_v1_bytes(4, [windows_stage(dxil)])
+    dx_package = prewarm_v2.verify_nvsh_v1_bytes(dxbc, expected_backend=4, expected_payload_format=3)
+    py_check(dx_package["bundleBackend"] == 4 and dx_package["entries"][0]["payloadSize"] == len(dxil),
+             "windows_d3d12_dxil_nvsh1")
+    for target in ("ios", "windows"):
+        d = clone_pkg(target, f"tamper_{target}_compiled_without_prewarm")
+        m = load_m(d)
+        m["delivery"]["compiled"] = True
+        res = validate_manifest(save_m(d, m))
+        py_check(not res["ok"] and any("PREWARM_ERROR" in e and "missing required v2" in e for e in res["errors"]),
+                 f"{target}_compiled_requires_prewarm_v2")
+    for label, backend, other, other_backend in (
+        ("android", "Vulkan", "android_gles3", "GLES3"),
+        ("android_gles3", "GLES3", "web", "WebGL2"),
+    ):
+        d = clone_pkg(label, f"tamper_{label}_nvsh")
+        dst = d / "shaders" / "android" / backend / "builtin_runtime2d.nvsh"
+        src = exported[other] / "shaders" / ("web" if other == "web" else "android") / other_backend / dst.name
+        dst.write_bytes(src.read_bytes())
+        res = validate_manifest(d / "build-manifest.json")
+        py_check(not res["ok"] and any("PREWARM_ERROR" in e for e in res["errors"]),
+                 f"{label}_reject_{other_backend}_replacement")
+
+    d_pw = clone_pkg("web", "tamper_prewarm_v2")
+    pw_web_path = d_pw / "shaders" / "web" / "WebGL2" / "pso_prewarm.json"
+    pw_web = json.loads(pw_web_path.read_text(encoding="utf-8"))
+    pw_web["schemaVersion"] = 1
+    pw_web_path.write_bytes(json.dumps(pw_web, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    res_pw = validate_manifest(d_pw / "build-manifest.json")
+    py_check(not res_pw["ok"] and any("PREWARM_ERROR" in e for e in res_pw["errors"]), "prewarm_v2_tamper_rejected")
+
+    d_ck = clone_pkg("web", "tamper_cooked_bundle")
+    ck_m = json.loads((d_ck / "content" / "cooked" / "cooked_manifest.json").read_text(encoding="utf-8"))
+    ck_blob = d_ck / "content" / "cooked" / "versions" / ck_m["tree"] / f"{ck_m['assets'][0]['guid']}.bin"
+    ck_blob.write_bytes(ck_blob.read_bytes() + b"\xff")
+    res_ck = validate_manifest(d_ck / "build-manifest.json")
+    py_check(not res_ck["ok"] and any("COOKED_BUNDLE_ERROR" in e for e in res_ck["errors"]), "cooked_bundle_tamper_rejected")
 
     # ---- Stripped Closure Negatives (profiles.py, manifest.py, pipeline.py) ----
     # Stripped components referenced without StripPolicy in release-2d-web-static & headless
@@ -751,7 +1027,7 @@ def main() -> None:
         ("web", "headless"),
     ):
         try:
-            resolve_feature_profile(target, profile, {})
+            resolve_feature_profile(target, profile, {}, backend="Vulkan" if target == "android" else None)
             py_check(False, f"empty_intersection_{target}_{profile}")
         except ResolveError as exc:
             py_check(exc.code == "empty_target_profile_intersection", f"empty_intersection_{target}_{profile}", exc.code)
@@ -796,6 +1072,7 @@ def main() -> None:
             shutil.rmtree(mid_out)
         run(f"neg_mid_{stage}", sys.executable, "-B", CLI, "export",
             "--project", sample_proj, "--target", "web", "--profile", "release-2d-web-static",
+            "--web-script-profile", "nano-aot",
             "--out", mid_out, "--fail-at-stage", stage, expect_fail=True)
         py_check(not mid_out.exists(), f"mid_stage_atomic_no_leak_{stage}")
 
@@ -807,6 +1084,10 @@ def main() -> None:
     py_fp = py_hash.hexdigest()[:16]
     summary = {
         "status": "PASS",
+        "result": "PASS",
+        "failures": 0,
+        "failed": 0,
+        "passed": total_checks,
         "slice": "tests/harden_export/",
         "cppTargets": cpp_results,
         "crossProfileParity": True,

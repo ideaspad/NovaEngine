@@ -36,6 +36,18 @@ struct TextureVariantSelection {
                                                     Span<const uint32_t> publishedVariants,
                                                     TextureVariantSelection& out) noexcept;
 
+// Device-aware wrapper querying device.GetLimits().maxSampledTexturesPerShaderStage.
+[[nodiscard]] Result<void> SelectTextureSlotVariantForDevice(const rhi::IDevice& device,
+                                                             uint32_t reservedMaterialTextures,
+                                                             Span<const uint32_t> publishedVariants,
+                                                             TextureVariantSelection& out) noexcept;
+
+struct BatcherConfig;
+
+// Applies a validated TextureVariantSelection to BatcherConfig::maxTextureSlots.
+[[nodiscard]] Result<void> ApplyTextureVariantSelection(BatcherConfig& config,
+                                                        const TextureVariantSelection& selection) noexcept;
+
 struct BatcherConfig {
     uint32_t maxTextureSlots = kMaxTextureSlotsPerBatch; // Effective K (1..8)
     uint32_t maxMeshVerticesPerBatch = kDefaultMaxMeshVerticesPerBatch;
@@ -112,6 +124,10 @@ struct BatchSubmitConfig {
     uint64_t meshIndex32Offset = 0;
     // Optional immutable per-slot constants. Bytes borrowed until the graph consumes Uploads().
     BatchUpload2D constants{};
+    // Per-logical-pass underlying texture cap (Test 21: max 64 unique underlying textures; 65th rejected).
+    uint32_t maxSampledTexturesPerPass = kMaxSampledTexturesPerPass;
+    // Optional white fallback texture counted once on instanced passes (never double-counted).
+    rhi::TextureHandle reservedWhiteTexture{};
 };
 
 struct BatchSubmitResult {
@@ -147,14 +163,28 @@ public:
                                        ClockSource clock = ClockSource{}) noexcept;
 
     // One batcher per outstanding graph pass. Prepare freezes groups, scissors and ranges.
-    // Prepare/Record never write or submit. Discard the encoder on error. Uploads and batches
-    // expire on next Prepare, Compile or Reset. Record includes Begin/End (also for empty clears).
+    // Prepare/Record/RecordDraws never write or submit. Discard the encoder on error. Uploads and batches
+    // expire on next Prepare, Compile or Reset.
+    // - RecordDraws: formal G08 RenderGraph entry -- requires encoder.InRenderPass(), NEVER opens/closes
+    //   physical render passes, and explicitly sets all required state on first draw.
+    // - Record: compatibility wrapper issuing BeginRenderPass -> RecordDraws -> EndRenderPass.
     [[nodiscard]] Result<void> Prepare(const Graphics2D& graphics, const BatchSubmitConfig& config) noexcept;
     [[nodiscard]] Span<const BatchUpload2D> Uploads() const noexcept {
         return m_prepared ? m_uploads.AsSpan() : Span<const BatchUpload2D>{};
     }
     [[nodiscard]] Result<BatchBindings2D> PreparedBindings(size_t batchIndex) const noexcept;
+    [[nodiscard]] Result<BatchSubmitResult> RecordDraws(rhi::CommandEncoder& encoder) const noexcept;
     [[nodiscard]] Result<BatchSubmitResult> Record(rhi::CommandEncoder& encoder) const noexcept;
+    // Dynamic command region sizing proportional to compiled batch count and bind groups.
+    [[nodiscard]] Result<rhi::CommandEncoderDescriptor> ComputeCommandRegionSize(
+        size_t extraCommands = 16u, size_t minArenaBytes = 0u,
+        StringView label = StringView("Renderer2D.Pass")) const noexcept;
+    // Deduplicates underlying TextureHandles across all batches, bind groups, and reserved white texture.
+    // Fails with OutOfCapacity if unique count exceeds outTextures.Size().
+    [[nodiscard]] Result<uint32_t> CollectUniqueSampledTextures(
+        const rhi::IDevice& device, Span<const BatchBindings2D> bindings, rhi::TextureHandle reservedWhiteTexture,
+        Span<rhi::TextureHandle> outTextures) const noexcept;
+    [[nodiscard]] uint32_t UniqueSampledTextureCount() const noexcept { return m_uniqueSampledTextureCount; }
     // Successful prefix even if a later chunk failed. Never present a failed frame.
     [[nodiscard]] const BatchSubmitResult& SubmittedPrefix() const noexcept { return m_prefix; }
 
@@ -190,7 +220,11 @@ private:
         rhi::SubmissionToken token{};
     };
     [[nodiscard]] Result<void> Plan(const Graphics2D&, const BatchSubmitConfig&, bool streaming) noexcept;
+    [[nodiscard]] Result<BatchSubmitResult> RecordDrawsRange(rhi::CommandEncoder&, size_t begin,
+                                                             size_t end) const noexcept;
     [[nodiscard]] Result<BatchSubmitResult> RecordRange(rhi::CommandEncoder&, size_t begin, size_t end) const noexcept;
+    [[nodiscard]] Result<rhi::CommandEncoderDescriptor> ComputeRangeCommandRegionSize(
+        size_t begin, size_t end, size_t extraCommands, size_t minArenaBytes, StringView label) const noexcept;
 
     [[nodiscard]] Result<void> EnsureSortedCapacity(size_t count) noexcept;
     [[nodiscard]] Result<void> EnsureUploadInstanceCapacity(size_t count) noexcept;
@@ -224,6 +258,7 @@ private:
 
     BatchStats m_stats{};
     uint64_t m_lastOrderHash = 0;
+    uint32_t m_uniqueSampledTextureCount = 0;
 };
 
 } // namespace nova::render

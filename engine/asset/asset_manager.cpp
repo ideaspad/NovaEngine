@@ -1,137 +1,549 @@
 #include "asset_manager.hpp"
 
+#include <string.h>
+#if !defined(__EMSCRIPTEN__)
+#include <thread>
+#endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#endif
+
 namespace nova::asset {
 namespace {
+void CpuRelax() noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield");
+#endif
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#endif
+}
+
 struct Guard {
-    explicit Guard(std::atomic_flag& lock) : flag(lock) {
-        while (flag.test_and_set(std::memory_order_acquire)) {
+    explicit Guard(std::atomic<bool>& lock) noexcept : m_lock(lock) {
+        uint32_t spins = 0;
+        for (;;) {
+            if (!m_lock.exchange(true, std::memory_order_acquire)) {
+                return;
+            }
+            while (m_lock.load(std::memory_order_relaxed)) {
+                if (spins < 64u) {
+                    ++spins;
+                    CpuRelax();
+                } else {
+#if !defined(__EMSCRIPTEN__)
+                    std::this_thread::yield();
+#else
+                    CpuRelax();
+#endif
+                }
+            }
         }
     }
     ~Guard() {
-        flag.clear(std::memory_order_release);
+        m_lock.store(false, std::memory_order_release);
     }
-    std::atomic_flag& flag;
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+    std::atomic<bool>& m_lock;
 };
+
 // Generations never alias between managers. Retire the namespace on exhaustion.
 uint32_t Generation() {
     static std::atomic<uint32_t> next{1};
-    uint32_t n = next.load();
-    while (n && !next.compare_exchange_weak(n, n + 1)) {
+    uint32_t n = next.load(std::memory_order_relaxed);
+    while (n && !next.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
     }
     return n;
 }
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
 Error Bad(ErrorCode code, const char* reason) {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    (void)reason;
+    return {code, "", ""};
+#else
     return {code, "Asset", reason};
+#endif
 }
-bool Valid(AssetType type, Span<const uint8_t> data, uint32_t limit) {
-    if (type != AssetType::Texture) {
-        constexpr const char* headers[] = {"NBL1", nullptr, "NSC1", "NSR1", "NUI1", "NUS1"};
-        return data.Size() > 4 && !memcmp(data.Data(), headers[uint32_t(type)], 4);
-    }
-    if (data.Size() < 8 || memcmp(data.Data(), "NRG1", 4)) {
+
+uint16_t ReadU16Le(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(uint32_t(p[0]) | (uint32_t(p[1]) << 8u));
+}
+
+uint32_t ReadU32Le(const uint8_t* p) noexcept {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+
+bool HasMagic4(Span<const uint8_t> data, const char magic[4]) noexcept {
+    return data.Size() >= 4u && memcmp(data.Data(), magic, 4u) == 0;
+}
+
+bool IsValidNrg1(Span<const uint8_t> data, uint32_t limit) noexcept {
+    if (data.Size() < 8u || memcmp(data.Data(), "NRG1", 4u) != 0) {
         return false;
     }
-    const uint32_t w = data[4] + 256u * data[5];
-    const uint32_t h = data[6] + 256u * data[7];
-    return w && h && w <= limit && h <= limit && uint64_t(w) * h * 4 + 8 == data.Size();
+    const uint32_t w = ReadU16Le(data.Data() + 4u);
+    const uint32_t h = ReadU16Le(data.Data() + 6u);
+    return w > 0u && h > 0u && w <= limit && h <= limit &&
+           uint64_t(w) * uint64_t(h) * 4u + 8u == uint64_t(data.Size());
+}
+
+bool IsValidFontMagic(Span<const uint8_t> data) noexcept {
+    if (!data.Data() || data.Size() < 12u) {
+        return false;
+    }
+    const uint8_t* p = data.Data();
+    const bool ttf = (p[0] == 0x00u && p[1] == 0x01u && p[2] == 0x00u && p[3] == 0x00u);
+    return ttf || HasMagic4(data, "OTTO") || HasMagic4(data, "true") || HasMagic4(data, "ttcf") ||
+           HasMagic4(data, "wOFF") || HasMagic4(data, "wOF2");
+}
+
+uint64_t ReadU64Le(const uint8_t* p) noexcept {
+    return uint64_t(ReadU32Le(p)) | (uint64_t(ReadU32Le(p + 4u)) << 32u);
+}
+
+bool IsValidNat1(Span<const uint8_t> data, uint32_t limit) noexcept {
+    if (data.Size() < 16u || memcmp(data.Data(), "NAT1", 4u) != 0) {
+        return false;
+    }
+    const uint32_t w = ReadU16Le(data.Data() + 4u);
+    const uint32_t h = ReadU16Le(data.Data() + 6u);
+    const uint32_t premul = ReadU32Le(data.Data() + 8u);
+    const uint32_t count = ReadU32Le(data.Data() + 12u);
+    if (count == 0u || count > 4096u || premul > 1u || w < 3u || h < 3u || w > limit || h > limit) {
+        return false;
+    }
+    const uint64_t expected = 16ull + uint64_t(count) * 16ull + uint64_t(w) * uint64_t(h) * 4ull;
+    if (expected != uint64_t(data.Size())) {
+        return false;
+    }
+    uint64_t prevGuid = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t* t = data.Data() + 16u + size_t(i) * 16u;
+        const uint64_t guid = ReadU64Le(t);
+        const uint32_t tx = ReadU16Le(t + 8u);
+        const uint32_t ty = ReadU16Le(t + 10u);
+        const uint32_t tw = ReadU16Le(t + 12u);
+        const uint32_t th = ReadU16Le(t + 14u);
+        if (guid <= prevGuid || tw == 0u || th == 0u || tx == 0u || ty == 0u || tx + tw >= w || ty + th >= h) {
+            return false;
+        }
+        prevGuid = guid;
+    }
+    return true;
+}
+
+bool IsValidNat2(Span<const uint8_t> data, uint32_t limit) noexcept {
+    if (data.Size() < 20u || memcmp(data.Data(), "NAT2", 4u) != 0) {
+        return false;
+    }
+    const uint32_t flags = ReadU32Le(data.Data() + 4u);
+    const uint32_t pageCount = ReadU32Le(data.Data() + 8u);
+    const uint32_t tileCount = ReadU32Le(data.Data() + 12u);
+    const uint32_t reserved = ReadU32Le(data.Data() + 16u);
+    if ((flags & ~3u) != 0u || reserved != 0u || pageCount == 0u || pageCount > 64u || tileCount == 0u ||
+        tileCount > 4096u) {
+        return false;
+    }
+    const uint64_t pageTableOff = 20ull;
+    const uint64_t tileTableOff = pageTableOff + uint64_t(pageCount) * 16ull;
+    const uint64_t pixelStart = tileTableOff + uint64_t(tileCount) * 20ull;
+    if (pixelStart > uint64_t(data.Size())) {
+        return false;
+    }
+    uint64_t cursor = pixelStart;
+    for (uint32_t p = 0u; p < pageCount; ++p) {
+        const uint8_t* desc = data.Data() + pageTableOff + size_t(p) * 16u;
+        const uint32_t pw = ReadU16Le(desc + 0u);
+        const uint32_t ph = ReadU16Le(desc + 2u);
+        const uint32_t pOff = ReadU32Le(desc + 4u);
+        const uint32_t pBytes = ReadU32Le(desc + 8u);
+        const uint32_t pRes = ReadU32Le(desc + 12u);
+        if (pRes != 0u || pw < 3u || ph < 3u || pw > limit || ph > limit) {
+            return false;
+        }
+        const uint64_t expectedBytes = uint64_t(pw) * uint64_t(ph) * 4ull;
+        if (uint64_t(pOff) != cursor || uint64_t(pBytes) != expectedBytes ||
+            expectedBytes > uint64_t(data.Size()) - cursor) {
+            return false;
+        }
+        cursor += expectedBytes;
+    }
+    if (cursor != uint64_t(data.Size())) {
+        return false;
+    }
+    uint64_t prevGuid = 0u;
+    for (uint32_t i = 0u; i < tileCount; ++i) {
+        const uint8_t* t = data.Data() + size_t(tileTableOff) + size_t(i) * 20u;
+        const uint64_t guid = ReadU64Le(t);
+        const uint32_t tx = ReadU16Le(t + 8u);
+        const uint32_t ty = ReadU16Le(t + 10u);
+        const uint32_t tw = ReadU16Le(t + 12u);
+        const uint32_t th = ReadU16Le(t + 14u);
+        const uint32_t pageIdx = ReadU16Le(t + 16u);
+        const uint32_t tileRes = ReadU16Le(t + 18u);
+        if (guid <= prevGuid || tileRes != 0u || pageIdx >= pageCount || tw == 0u || th == 0u || tx == 0u || ty == 0u) {
+            return false;
+        }
+        const uint8_t* pdesc = data.Data() + pageTableOff + size_t(pageIdx) * 16u;
+        const uint32_t pw = ReadU16Le(pdesc + 0u);
+        const uint32_t ph = ReadU16Le(pdesc + 2u);
+        if (tx + tw >= pw || ty + th >= ph) {
+            return false;
+        }
+        prevGuid = guid;
+    }
+    return true;
+}
+
+bool IsValidNpf1(Span<const uint8_t> data) noexcept {
+    if (data.Size() < 20u || memcmp(data.Data(), "NPF1", 4u) != 0) {
+        return false;
+    }
+    const uint64_t base = ReadU64Le(data.Data() + 4u);
+    const uint32_t version = ReadU32Le(data.Data() + 12u);
+    const uint32_t count = ReadU32Le(data.Data() + 16u);
+    if (version == 0u || count > 4096u) {
+        return false;
+    }
+    size_t offset = 20u;
+    uint64_t prevFieldId = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (data.Size() - offset < 14u) {
+            return false;
+        }
+        const uint8_t* p = data.Data() + offset;
+        const uint64_t fieldId = ReadU64Le(p);
+        const uint8_t tag = p[8];
+        const uint8_t overridden = p[9];
+        const uint32_t len = ReadU32Le(p + 10u);
+        if (fieldId <= prevFieldId || overridden > 1u || (base == 0u && overridden != 0u) ||
+            len > data.Size() - offset - 14u) {
+            return false;
+        }
+        const uint8_t* val = p + 14u;
+        switch (tag) {
+            case 1u: // Boolean
+                if (len != 1u || val[0] > 1u) {
+                    return false;
+                }
+                break;
+            case 2u: // Integer
+                if (len != 8u) {
+                    return false;
+                }
+                break;
+            case 3u: // Number (IEEE-754 finite double)
+                if (len != 8u || (((ReadU64Le(val) >> 52u) & 0x7FFu) == 0x7FFu)) {
+                    return false;
+                }
+                break;
+            case 4u: // Text (UTF-8)
+                if (len > 0u && !ValidateUtf8(reinterpret_cast<const char*>(val), len).IsValid()) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+        }
+        prevFieldId = fieldId;
+        offset += 14u + size_t(len);
+    }
+    return offset == data.Size();
+}
+
+bool IsAsciiSpace(uint8_t c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+Span<const uint8_t> TrimUtf8Text(Span<const uint8_t> data) noexcept {
+    size_t begin = 0u;
+    size_t end = data.Size();
+    if (end >= 3u && data[0] == 0xEFu && data[1] == 0xBBu && data[2] == 0xBFu) {
+        begin = 3u;
+    }
+    while (begin < end && IsAsciiSpace(data[begin])) {
+        ++begin;
+    }
+    while (end > begin && IsAsciiSpace(data[end - 1u])) {
+        --end;
+    }
+    return {data.Data() + begin, end - begin};
+}
+
+bool IsValidUtf8Text(Span<const uint8_t> data) noexcept {
+    if (!data.Data() || data.Size() == 0u) {
+        return false;
+    }
+    if (!ValidateUtf8(reinterpret_cast<const char*>(data.Data()), data.Size()).IsValid()) {
+        return false;
+    }
+    for (size_t i = 0u; i < data.Size(); ++i) {
+        const uint8_t b = data[i];
+        if (b < 0x20u && b != '\t' && b != '\n' && b != '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsValidJsonText(Span<const uint8_t> data) noexcept {
+    if (!IsValidUtf8Text(data)) {
+        return false;
+    }
+    const auto trimmed = TrimUtf8Text(data);
+    if (trimmed.Size() < 2u) {
+        return false;
+    }
+    return (trimmed[0] == '{' && trimmed[trimmed.Size() - 1u] == '}') ||
+           (trimmed[0] == '[' && trimmed[trimmed.Size() - 1u] == ']');
+}
+
+bool IsValidRmlText(Span<const uint8_t> data) noexcept {
+    if (!IsValidUtf8Text(data)) {
+        return false;
+    }
+    const auto trimmed = TrimUtf8Text(data);
+    return trimmed.Size() >= 3u && trimmed[0] == '<' && trimmed[trimmed.Size() - 1u] == '>';
+}
+
+bool IsValidRcssText(Span<const uint8_t> data) noexcept {
+    if (!IsValidUtf8Text(data)) {
+        return false;
+    }
+    const auto trimmed = TrimUtf8Text(data);
+    if (trimmed.Size() == 0u) {
+        return false;
+    }
+    if (trimmed.Size() >= 4u && memcmp(trimmed.Data(), "NUS", 3u) == 0 && trimmed[3] != '1') {
+        return false;
+    }
+    bool hasOpenBrace = false;
+    bool hasCloseBrace = false;
+    bool hasDirectiveOrComment = false;
+    for (size_t i = 0u; i < trimmed.Size(); ++i) {
+        if (trimmed[i] == '{') {
+            hasOpenBrace = true;
+        } else if (trimmed[i] == '}') {
+            hasCloseBrace = true;
+        } else if (trimmed[i] == '@' || (trimmed[i] == '/' && i + 1u < trimmed.Size() && trimmed[i + 1u] == '*')) {
+            hasDirectiveOrComment = true;
+        }
+    }
+    return (hasOpenBrace && hasCloseBrace) || hasDirectiveOrComment;
+}
+
+bool IsValidDasText(Span<const uint8_t> data) noexcept {
+    if (!IsValidUtf8Text(data)) {
+        return false;
+    }
+    const auto trimmed = TrimUtf8Text(data);
+    if (trimmed.Size() == 0u) {
+        return false;
+    }
+    if (trimmed.Size() >= 4u && memcmp(trimmed.Data(), "NSR", 3u) == 0 && trimmed[3] != '1') {
+        return false;
+    }
+    return true;
 }
 } // namespace
-Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content content) {
-    Guard guard(m_lock);
-    if (!m_storage) {
-        return Bad(ErrorCode::OutOfMemory, "asset table");
+
+bool DefaultValidateContent(AssetType type, Span<const uint8_t> data, uint32_t limit) noexcept {
+    if (!data.Data() || data.Size() == 0u) {
+        return false;
     }
-    if (!key.guid || key.type > AssetType::UIStyle || !content.version || !content.size || !m_domain.session ||
-        !m_domain.mountEpoch || !m_domain.world) {
-        return Bad(ErrorCode::InvalidArgument, "asset identity");
+    switch (type) {
+        case AssetType::Texture:
+            return IsValidNrg1(data, limit) || IsValidNat1(data, limit) || IsValidNat2(data, limit);
+        case AssetType::Blob:
+            if (HasMagic4(data, "NBL1")) {
+                return data.Size() > 4u;
+            }
+            return IsValidNat1(data, limit) || IsValidNat2(data, limit) || IsValidNpf1(data) ||
+                   IsValidJsonText(data) || IsValidFontMagic(data);
+        case AssetType::Scene:
+            if (HasMagic4(data, "NSC1")) {
+                return data.Size() > 4u;
+            }
+            return IsValidJsonText(data);
+        case AssetType::Script:
+            if (HasMagic4(data, "NSR1")) {
+                return data.Size() > 4u;
+            }
+            return IsValidDasText(data);
+        case AssetType::UIDocument:
+            if (HasMagic4(data, "NUI1")) {
+                return data.Size() > 4u;
+            }
+            return IsValidRmlText(data);
+        case AssetType::UIStyle:
+            if (HasMagic4(data, "NUS1")) {
+                return data.Size() > 4u;
+            }
+            return IsValidRcssText(data);
     }
-    if (content.size > m_limits.maxBytes || m_sequence == UINT64_MAX || m_reader == UINT64_MAX) {
-        return Bad(ErrorCode::OutOfCapacity, "asset limits");
+    return false;
+}
+
+Result<uint32_t> AssetManager::AcquireReaderSet() {
+    Table& table = *m_storage;
+    if (table.firstFreeReaderSet != kInvalidReaderSet) {
+        const uint32_t idx = table.firstFreeReaderSet;
+        ReaderSet& set = table.readerPool.Data()[idx];
+        table.firstFreeReaderSet = set.nextFree;
+        set = ReaderSet{};
+        return idx;
+    }
+    const size_t size = table.readerPool.Size();
+    if (size == table.readerPool.Capacity()) {
+        const size_t nextCap = size ? size * 2u : 8u;
+        if (!table.readerPool.Reserve(nextCap)) {
+            return Bad(ErrorCode::OutOfMemory, "reader pool");
+        }
+    }
+    if (!table.readerPool.TryEmplaceBack()) {
+        return Bad(ErrorCode::OutOfMemory, "reader pool");
+    }
+    return uint32_t(size);
+}
+
+void AssetManager::ReleaseReaderSet(uint32_t& readerSetIndex) {
+    if (!m_storage || readerSetIndex == kInvalidReaderSet) {
+        return;
     }
     Table& table = *m_storage;
-    const IdentityKey identity{key.guid, key.variant};
-    const auto* existing = table.lookup.Find(identity);
-    const bool reuse = table.firstFree != kCapacity;
-    const uint32_t index = existing ? *existing : (reuse ? table.firstFree : table.count);
-    if (index == kCapacity) {
-        return Bad(ErrorCode::OutOfCapacity, "asset table");
-    }
-    auto& page = table.pages[index / kPageSize];
-    if (!page) {
-        page = MakeUnique<Page>(m_allocator);
-        if (!page) {
-            return Bad(ErrorCode::OutOfMemory, "asset page");
-        }
-    }
-    Slot& slot = table.At(index);
-    if (existing && slot.request.key.type != key.type) {
-        return Bad(ErrorCode::IncompatibleContent, "asset type");
-    }
-    if (content.version < slot.expected.version) {
-        return Bad(ErrorCode::StaleLease, "superseded version");
-    }
-    if (content.version == slot.expected.version && content != slot.expected) {
-        return Bad(ErrorCode::IncompatibleContent, "version metadata changed");
-    }
-    if (slot.live && slot.published == content) {
-        Touch(table, index);
-        return Start{{slot.live->ticket, 0}, false};
-    }
-    bool start = !slot.loading || slot.expected != content;
-    if (start) {
-        uint32_t generation = slot.request.generation ? slot.request.generation : Generation();
-        if (!generation) {
-            return Bad(ErrorCode::OutOfCapacity, "generation exhausted");
-        }
-        if (!slot.pin) {
-            slot.pin = MakeShared<uint8_t>(m_allocator, 0);
-        }
-        if (!slot.pin) {
-            return Bad(ErrorCode::OutOfMemory, "asset pin");
-        }
-        if (!existing) {
-            // Publish the new identity only after all per-slot allocations succeeded.
-            if (table.lookup.TryInsert(identity, index) != decltype(table.lookup)::MapStatus::Ok) {
-                slot.pin = {};
-                return Bad(ErrorCode::OutOfMemory, "asset index");
-            }
-            if (reuse) {
-                table.firstFree = slot.nextFree;
-            } else {
-                ++table.count;
-            }
-        }
-        Stop(slot, ErrorCode::Ok);
-        slot.request = {m_domain, key, content.version, ++m_sequence, index, generation};
-        slot.expected = content;
-        slot.loading = true;
-    }
-    uint64_t* freeReader = nullptr;
-    for (auto& reader : slot.readers) {
-        if (!reader) {
-            freeReader = &reader;
-            break;
-        }
-    }
-    if (!freeReader) {
-        return Bad(ErrorCode::OutOfCapacity, "reader count");
-    }
-    Touch(table, index);
-    *freeReader = ++m_reader;
-    return Start{{slot.request, *freeReader}, start};
+    ReaderSet& set = table.readerPool.Data()[readerSetIndex];
+    set = ReaderSet{};
+    set.nextFree = table.firstFreeReaderSet;
+    table.firstFreeReaderSet = readerSetIndex;
+    readerSetIndex = kInvalidReaderSet;
 }
-void AssetManager::Stop(Slot& s, ErrorCode error) {
+
+Result<AssetManager::Start> AssetManager::Subscribe(AssetKey key, Content content) {
+    Shared<ReadLease::Payload> retiredCandidate;
+    Result<Start> out = Bad(ErrorCode::InternalError, "uninitialized");
+    {
+        Guard guard(m_lock);
+        if (!m_storage) {
+            return Bad(ErrorCode::OutOfMemory, "asset table");
+        }
+        if (!key.guid || key.type > AssetType::UIStyle || !content.version || !content.size || !m_domain.session ||
+            !m_domain.mountEpoch || !m_domain.world) {
+            return Bad(ErrorCode::InvalidArgument, "asset identity");
+        }
+        if (content.size > m_limits.maxBytes || m_sequence == UINT64_MAX || m_reader == UINT64_MAX) {
+            return Bad(ErrorCode::OutOfCapacity, "asset limits");
+        }
+        Table& table = *m_storage;
+        const IdentityKey identity{key.guid, key.variant};
+        const auto* existing = table.lookup.Find(identity);
+        const bool reuse = table.firstFree != kCapacity;
+        const uint32_t index = existing ? *existing : (reuse ? table.firstFree : table.count);
+        if (index == kCapacity) {
+            return Bad(ErrorCode::OutOfCapacity, "asset table");
+        }
+        auto& page = table.pages[index / kPageSize];
+        if (!page) {
+            page = MakeUnique<Page>(m_allocator);
+            if (!page) {
+                return Bad(ErrorCode::OutOfMemory, "asset page");
+            }
+        }
+        Slot& slot = table.At(index);
+        if (existing && slot.request.key.type != key.type) {
+            return Bad(ErrorCode::IncompatibleContent, "asset type");
+        }
+        // Preserve high-water mark: never allow an older version to supersede expected.
+        if (content.version < slot.expected.version) {
+            return Bad(ErrorCode::StaleLease, "superseded version");
+        }
+        if (content.version == slot.expected.version && content != slot.expected) {
+            return Bad(ErrorCode::IncompatibleContent, "version metadata changed");
+        }
+        if (slot.live && slot.published == content) {
+            Touch(table, index);
+            return Start{{slot.live->ticket, 0}, false};
+        }
+        const bool start = !slot.loading || slot.expected != content;
+        if (start) {
+            const uint32_t generation = slot.request.generation ? slot.request.generation : Generation();
+            if (!generation) {
+                return Bad(ErrorCode::OutOfCapacity, "generation exhausted");
+            }
+            uint32_t newReaderSet = kInvalidReaderSet;
+            if (slot.readerSet == kInvalidReaderSet) {
+                auto rs = AcquireReaderSet();
+                if (!rs) {
+                    return rs.GetError();
+                }
+                newReaderSet = rs.Value();
+            }
+            if (!existing) {
+                // Publish the new identity only after all per-slot allocations succeeded.
+                if (table.lookup.TryInsert(identity, index) != decltype(table.lookup)::MapStatus::Ok) {
+                    ReleaseReaderSet(newReaderSet);
+                    return Bad(ErrorCode::OutOfMemory, "asset index");
+                }
+                if (reuse) {
+                    table.firstFree = slot.nextFree;
+                } else {
+                    ++table.count;
+                }
+            }
+            if (slot.readerSet != kInvalidReaderSet) {
+                // Reuse existing readerSet slot cleanly after stopping prior load.
+                const uint32_t keepSet = slot.readerSet;
+                slot.readerSet = kInvalidReaderSet;
+                Stop(slot, ErrorCode::Ok, retiredCandidate);
+                table.readerPool.Data()[keepSet] = ReaderSet{};
+                slot.readerSet = keepSet;
+            } else {
+                Stop(slot, ErrorCode::Ok, retiredCandidate);
+                slot.readerSet = newReaderSet;
+            }
+            slot.request = {m_domain, key, content.version, ++m_sequence, index, generation};
+            slot.expected = content;
+            slot.loading = true;
+        }
+        ReaderSet& readers = table.readerPool.Data()[slot.readerSet];
+        uint64_t* freeReader = nullptr;
+        for (auto& reader : readers.ids) {
+            if (!reader) {
+                freeReader = &reader;
+                break;
+            }
+        }
+        if (!freeReader) {
+            return Bad(ErrorCode::OutOfCapacity, "reader count");
+        }
+        Touch(table, index);
+        *freeReader = ++m_reader;
+        out = Start{{slot.request, *freeReader}, start};
+    }
+    // Destroy any superseded staged candidate strictly outside m_lock.
+    retiredCandidate = {};
+    return out;
+}
+
+void AssetManager::Stop(Slot& s, ErrorCode error, Shared<ReadLease::Payload>& retiredCandidate) {
     if (s.candidate) {
-        s.candidate = {};
+        retiredCandidate = std::move(s.candidate);
         m_pending -= s.expected.size;
     }
-    for (auto& id : s.readers) {
-        id = 0;
-    }
+    ReleaseReaderSet(s.readerSet);
     s.loading = false;
     s.completing = false;
     s.error = error;
 }
+
 AssetManager::Slot* AssetManager::Pending(LoadTicket t) {
     if (!m_storage || t.index >= m_storage->count) {
         return nullptr;
@@ -139,44 +551,58 @@ AssetManager::Slot* AssetManager::Pending(LoadTicket t) {
     Slot& s = m_storage->At(t.index);
     return s.loading && s.request == t ? &s : nullptr;
 }
+
 Result<void> AssetManager::Cancel(Subscription sub) {
-    Guard guard(m_lock);
-    Slot* s = Pending(sub.ticket);
-    if (!s || !sub.reader) {
-        return Bad(ErrorCode::StaleLease, "read ended");
-    }
-    bool found = false;
-    bool others = false;
-    for (auto& id : s->readers) {
-        if (id == sub.reader) {
-            found = true;
-            id = 0;
-        } else if (id) {
-            others = true;
+    Shared<ReadLease::Payload> retiredCandidate;
+    Result<void> res{};
+    {
+        Guard guard(m_lock);
+        Slot* s = Pending(sub.ticket);
+        if (!s || !sub.reader || s->readerSet == kInvalidReaderSet) {
+            return Bad(ErrorCode::StaleLease, "read ended");
+        }
+        ReaderSet& readers = m_storage->readerPool.Data()[s->readerSet];
+        bool found = false;
+        bool others = false;
+        for (auto& id : readers.ids) {
+            if (id == sub.reader) {
+                found = true;
+                id = 0;
+            } else if (id) {
+                others = true;
+            }
+        }
+        if (!found) {
+            return Bad(ErrorCode::StaleLease, "reader canceled");
+        }
+        if (!others) {
+            Stop(*s, ErrorCode::Canceled, retiredCandidate);
         }
     }
-    if (!found) {
-        return Bad(ErrorCode::StaleLease, "reader canceled");
-    }
-    if (!others) {
-        Stop(*s, ErrorCode::Canceled);
-    }
-    return {};
+    retiredCandidate = {};
+    return res;
 }
+
 Result<void> AssetManager::Fail(LoadTicket t, ErrorCode error) {
-    Guard guard(m_lock);
-    Slot* s = Pending(t);
-    if (!s || s->candidate || s->completing) {
-        return Bad(ErrorCode::StaleLease, "late failure");
+    Shared<ReadLease::Payload> retiredCandidate;
+    {
+        Guard guard(m_lock);
+        Slot* s = Pending(t);
+        if (!s || s->candidate || s->completing) {
+            return Bad(ErrorCode::StaleLease, "late failure");
+        }
+        if (error == ErrorCode::Ok) {
+            return Bad(ErrorCode::InvalidArgument, "missing failure");
+        }
+        Stop(*s, error, retiredCandidate);
     }
-    if (error == ErrorCode::Ok) {
-        return Bad(ErrorCode::InvalidArgument, "missing failure");
-    }
-    Stop(*s, error);
+    retiredCandidate = {};
     return {};
 }
+
 Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
     Content expected{};
+    Shared<ReadLease::Payload> retiredCandidate;
     {
         Guard guard(m_lock);
         Slot* s = Pending(t);
@@ -185,11 +611,11 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
         }
         expected = s->expected;
         if (!bytes.Data() || bytes.Size() != expected.size) {
-            Stop(*s, ErrorCode::IncompatibleContent);
+            Stop(*s, ErrorCode::IncompatibleContent, retiredCandidate);
             return Bad(ErrorCode::IncompatibleContent, "candidate rejected");
         }
         if (expected.size > m_limits.pendingBytes - m_pending) {
-            Stop(*s, ErrorCode::OutOfCapacity);
+            Stop(*s, ErrorCode::OutOfCapacity, retiredCandidate);
             return Bad(ErrorCode::OutOfCapacity, "candidate rejected");
         }
         m_pending += expected.size;
@@ -198,7 +624,10 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
     // No IO, decoding, hashing or allocation while holding the registry lock.
     ErrorCode code = ErrorCode::Ok;
     Shared<ReadLease::Payload> candidate;
-    if (!Valid(t.key.type, bytes, m_limits.maxDimension) || Fnv1a64(bytes.Data(), bytes.Size()) != expected.digest) {
+    const bool contentValid = m_validator.validate
+                                  ? m_validator.validate(m_validator.context, t.key.type, bytes, m_limits.maxDimension)
+                                  : DefaultValidateContent(t.key.type, bytes, m_limits.maxDimension);
+    if (!contentValid || Fnv1a64(bytes.Data(), bytes.Size()) != expected.digest) {
         code = ErrorCode::IncompatibleContent;
     } else {
         candidate = MakeShared<ReadLease::Payload>(m_allocator, m_allocator, t);
@@ -218,7 +647,7 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
         } else if (code != ErrorCode::Ok) {
             m_pending -= expected.size;
             s->completing = false;
-            Stop(*s, code);
+            Stop(*s, code, retiredCandidate);
             return Bad(code, "candidate rejected");
         } else {
             s->completing = false;
@@ -235,19 +664,29 @@ Result<void> AssetManager::Complete(LoadTicket t, Span<const uint8_t> bytes) {
     }
     return Bad(ErrorCode::StaleLease, "completion superseded");
 }
+
 Result<void> AssetManager::Publish(LoadTicket t) {
-    Guard guard(m_lock);
-    Slot* s = Pending(t);
-    if (!s || !s->candidate) {
-        return Bad(ErrorCode::StaleLease, "no matching candidate");
+    Shared<ReadLease::Payload> retiredLive;
+    Shared<ReadLease::Payload> retiredCandidate;
+    {
+        Guard guard(m_lock);
+        Slot* s = Pending(t);
+        if (!s || !s->candidate) {
+            return Bad(ErrorCode::StaleLease, "no matching candidate");
+        }
+        retiredLive = std::move(s->live);
+        s->live = std::move(s->candidate);
+        m_pending -= s->expected.size;
+        s->published = s->expected;
+        Touch(*m_storage, t.index);
+        Stop(*s, ErrorCode::Ok, retiredCandidate);
     }
-    s->live = std::move(s->candidate);
-    m_pending -= s->expected.size;
-    s->published = s->expected;
-    Touch(*m_storage, t.index);
-    Stop(*s, ErrorCode::Ok);
+    // Destroy replaced live payload strictly outside m_lock.
+    retiredLive = {};
+    retiredCandidate = {};
     return {};
 }
+
 Error AssetManager::Check(uint32_t index, uint32_t generation, AssetType type) const {
     if (!m_storage || index >= m_storage->count || !generation || m_storage->At(index).request.generation != generation) {
         return Bad(ErrorCode::InvalidHandle, "stale asset handle");
@@ -257,14 +696,23 @@ Error AssetManager::Check(uint32_t index, uint32_t generation, AssetType type) c
     }
     return {};
 }
-Result<Shared<uint8_t>> AssetManager::Pin(AssetHandle<Texture> h) {
+
+Result<Shared<uint8_t>> AssetManager::PinTextureSlot(AssetHandle<Texture> h) {
     Guard guard(m_lock);
     auto check = Check(h.index, h.generation, AssetType::Texture);
     if (!check.IsOk()) {
         return check;
     }
-    return m_storage->At(h.index).pin;
+    Slot& s = m_storage->At(h.index);
+    if (!s.pin) {
+        s.pin = MakeShared<uint8_t>(m_allocator, uint8_t{0});
+        if (!s.pin) {
+            return Bad(ErrorCode::OutOfMemory, "asset pin");
+        }
+    }
+    return s.pin;
 }
+
 Result<ReadLease> AssetManager::Read(uint32_t index, uint32_t generation, AssetType type) {
     Guard guard(m_lock);
     auto check = Check(index, generation, type);
@@ -278,9 +726,9 @@ Result<ReadLease> AssetManager::Read(uint32_t index, uint32_t generation, AssetT
     Touch(*m_storage, index);
     ReadLease lease;
     lease.m_payload = s.live;
-    lease.m_pin = s.pin;
     return lease;
 }
+
 Result<Status> AssetManager::InspectSlot(uint32_t index, uint32_t generation, AssetType type) {
     Guard guard(m_lock);
     auto check = Check(index, generation, type);
@@ -291,6 +739,7 @@ Result<Status> AssetManager::InspectSlot(uint32_t index, uint32_t generation, As
     return Status{s.live ? State::Loaded : (s.loading ? State::Loading : State::Failed), s.published.version, s.error,
                   bool(s.candidate)};
 }
+
 bool AssetManager::IsCurrent(LoadTicket t) {
     Guard guard(m_lock);
     if (!m_storage || t.index >= m_storage->count) {
@@ -299,6 +748,7 @@ bool AssetManager::IsCurrent(LoadTicket t) {
     const Slot& s = m_storage->At(t.index);
     return s.live && s.live->ticket == t && !s.loading && s.published == s.expected;
 }
+
 bool AssetManager::IsPublishedLive(LoadTicket t) {
     Guard guard(m_lock);
     if (!m_storage || t.index >= m_storage->count) {
@@ -307,6 +757,7 @@ bool AssetManager::IsPublishedLive(LoadTicket t) {
     const Slot& s = m_storage->At(t.index);
     return s.live && s.live->ticket == t && !s.loading;
 }
+
 void AssetManager::LruUnlink(Table& table, uint32_t index) {
     Slot& slot = table.At(index);
     if (!slot.inLru) {
@@ -326,9 +777,9 @@ void AssetManager::LruUnlink(Table& table, uint32_t index) {
     slot.lruNext = kCapacity;
     slot.inLru = false;
 }
+
 void AssetManager::Touch(Table& table, uint32_t index) {
     Slot& slot = table.At(index);
-    slot.touched = ++m_clock;
     if (slot.inLru) {
         if (table.lruTail == index) {
             return;
@@ -345,14 +796,17 @@ void AssetManager::Touch(Table& table, uint32_t index) {
     table.lruTail = index;
     slot.inLru = true;
 }
+
 uint32_t AssetManager::PendingBytes() {
     Guard guard(m_lock);
     return m_pending;
 }
+
 AssetManager::ReclaimStats AssetManager::LastReclaimStats() {
     Guard guard(m_lock);
     return m_lastReclaim;
 }
+
 AssetManager::MemoryBreakdown AssetManager::InspectMemory() {
     Guard guard(m_lock);
     MemoryBreakdown report{};
@@ -361,7 +815,7 @@ AssetManager::MemoryBreakdown AssetManager::InspectMemory() {
     }
     Table& table = *m_storage;
     report.pendingStagingBytes = m_pending;
-    report.pageTableBytes = sizeof(Table);
+    report.pageTableBytes = sizeof(Table) + table.readerPool.Capacity() * sizeof(ReaderSet);
     constexpr uint32_t kPageCount = kCapacity / kPageSize;
     for (uint32_t p = 0; p < kPageCount; ++p) {
         if (table.pages[p]) {
@@ -377,7 +831,7 @@ AssetManager::MemoryBreakdown AssetManager::InspectMemory() {
         if (slot.loading) {
             ++report.loadingSlots;
             report.loadingLiveBytes += liveBytes;
-        } else if (slot.pin.UseCount() > 1) {
+        } else if (IsSlotPinned(slot)) {
             ++report.pinnedSlots;
             report.leasedPinnedBytes += liveBytes;
         } else {
@@ -388,53 +842,78 @@ AssetManager::MemoryBreakdown AssetManager::InspectMemory() {
     }
     return report;
 }
+
 uint64_t AssetManager::Reclaim(uint64_t target) {
-    Guard guard(m_lock);
-    if (!m_storage) {
-        m_lastReclaim = {};
-        return 0;
-    }
-    Table& table = *m_storage;
+    Shared<ReadLease::Payload> retiredHead;
+    constexpr uint32_t kPinBatchCap = 16u;
+    Shared<uint8_t> retiredPins[kPinBatchCap];
+    uint32_t retiredPinCount = 0u;
     uint64_t freed = 0;
-    uint64_t visited = 0;
-    uint64_t evicted = 0;
-    uint64_t skippedLoading = 0;
-    uint64_t skippedPinned = 0;
-    const uint64_t passes = (target > 0 && table.lruHead != kCapacity) ? 1u : 0u;
-    uint32_t cursor = table.lruHead;
-    while (freed < target && cursor != kCapacity) {
-        ++visited;
-        Slot& slot = table.At(cursor);
-        const uint32_t next = slot.lruNext;
-        if (!slot.request.generation) {
+    {
+        Guard guard(m_lock);
+        if (!m_storage) {
+            m_lastReclaim = {};
+            return 0;
+        }
+        Table& table = *m_storage;
+        uint64_t visited = 0;
+        uint64_t evicted = 0;
+        uint64_t skippedLoading = 0;
+        uint64_t skippedPinned = 0;
+        const uint64_t passes = (target > 0 && table.lruHead != kCapacity) ? 1u : 0u;
+        uint32_t cursor = table.lruHead;
+        while (freed < target && cursor != kCapacity) {
+            ++visited;
+            Slot& slot = table.At(cursor);
+            const uint32_t next = slot.lruNext;
+            if (!slot.request.generation) {
+                cursor = next;
+                continue;
+            }
+            if (slot.loading) {
+                ++skippedLoading;
+                cursor = next;
+                continue;
+            }
+            if (IsSlotPinned(slot)) {
+                ++skippedPinned;
+                cursor = next;
+                continue;
+            }
+            const auto key = slot.request.key;
+            const uint32_t index = slot.request.index;
+            if (!table.lookup.TryRemove({key.guid, key.variant})) {
+                break;
+            }
+            LruUnlink(table, index);
+            ReleaseReaderSet(slot.readerSet);
+            freed += slot.published.size;
+            ++evicted;
+            // Defer payload destruction outside m_lock via intrusive list (zero heap alloc, O(1) stack).
+            if (slot.live) {
+                Shared<ReadLease::Payload> livePayload = std::move(slot.live);
+                livePayload->nextRetired = std::move(retiredHead);
+                retiredHead = std::move(livePayload);
+            }
+            if (slot.pin && retiredPinCount < kPinBatchCap) {
+                retiredPins[retiredPinCount++] = std::move(slot.pin);
+            }
+            slot = Slot{};
+            slot.nextFree = table.firstFree;
+            table.firstFree = index;
             cursor = next;
-            continue;
         }
-        if (slot.loading) {
-            ++skippedLoading;
-            cursor = next;
-            continue;
-        }
-        if (slot.pin.UseCount() > 1) {
-            ++skippedPinned;
-            cursor = next;
-            continue;
-        }
-        const auto key = slot.request.key;
-        const uint32_t index = slot.request.index;
-        if (!table.lookup.TryRemove({key.guid, key.variant})) {
-            break;
-        }
-        LruUnlink(table, index);
-        freed += slot.published.size;
-        ++evicted;
-        slot = Slot{};
-        slot.nextFree = table.firstFree;
-        table.firstFree = index;
-        cursor = next;
+        const uint64_t shortfall = (target == UINT64_MAX || freed >= target) ? 0u : (target - freed);
+        m_lastReclaim = {passes, visited, evicted, freed, target, shortfall, skippedLoading, skippedPinned};
     }
-    const uint64_t shortfall = (target == UINT64_MAX || freed >= target) ? 0u : (target - freed);
-    m_lastReclaim = {passes, visited, evicted, freed, target, shortfall, skippedLoading, skippedPinned};
+    // Iteratively destroy evicted payloads strictly outside m_lock (non-recursive).
+    while (retiredHead) {
+        Shared<ReadLease::Payload> next = std::move(retiredHead->nextRetired);
+        retiredHead = std::move(next);
+    }
+    for (uint32_t i = 0u; i < retiredPinCount; ++i) {
+        retiredPins[i] = {};
+    }
     return freed;
 }
 } // namespace nova::asset

@@ -44,6 +44,9 @@ public:
     [[nodiscard]] Result<void> EndFrame(rhi::SubmissionToken lastToken) noexcept;
 
     [[nodiscard]] Result<void> InvalidateView(rhi::TextureViewHandle view) noexcept;
+    // Safe mid-frame eviction path for unpinned views (used by TextureViewCache2D LRU eviction).
+    // Rejects with InvalidState if the view is registered in the active frame or pinned in any live bind group.
+    [[nodiscard]] Result<void> EvictUnpinnedView(rhi::TextureViewHandle view) noexcept;
     [[nodiscard]] Result<void> InvalidateAll() noexcept;
     [[nodiscard]] BatchFrameStats2D Stats() const noexcept;
 
@@ -65,6 +68,7 @@ private:
         FixedArray<rhi::BindGroupEntry, rhi::kDefaultMaxBindingsPerBindGroup> entries{};
         FixedArray<uint64_t, rhi::kDefaultMaxBindingsPerBindGroup> generations{};
         size_t count = 0;
+        uint64_t lastUsedTick = 0;
         bool pinned = false;
 
         [[nodiscard]] bool Matches(const CachedGroup& other) const noexcept;
@@ -78,11 +82,19 @@ private:
     rhi::IDevice* m_device = nullptr;
     uint32_t m_epoch = 0;
     uint64_t m_lastRetirement = 0;
+    uint64_t m_lruTick = 0;
     FixedArray<Slot, rhi::kMaxFramesInFlight> m_slots{};
     uint32_t m_cursor = 0;
     Slot* m_current = nullptr;
     Array<CachedGroup> m_cache;
     BatchFrameStats2D m_stats{};
 };
+
+// Creates all 5 canonical BlendMode2D pipelines (Opaque/Alpha/Premul/Additive/Multiply)
+// from a base RenderPipelineDesc (overriding color target blend state per mode).
+// Cleans up partially created pipelines on failure so zero GPU leaks occur.
+[[nodiscard]] Result<void> CreateBlendPipelines2D(rhi::IDevice& device, const rhi::RenderPipelineDesc& baseDesc,
+                                                  rhi::Format colorFormat, BlendPipelineSet2D& out) noexcept;
+[[nodiscard]] Result<void> DestroyBlendPipelines2D(rhi::IDevice& device, BlendPipelineSet2D& set) noexcept;
 
 } // namespace nova::render

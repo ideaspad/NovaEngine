@@ -3,9 +3,12 @@
 // pending-callback unload guard, OOM fault injection, and exact zero-leak accounting.
 // Strict ADR-0012 no-STL compliance.
 
+#include <input.hpp>
 #include <runner.hpp>
+#include <tick/timeline.hpp>
 #include <world/world.hpp>
 
+#include <math.h>
 #include <new>
 #include <stdint.h>
 #include <stdio.h>
@@ -143,6 +146,9 @@ struct StressStats {
     uint64_t graphFaultsRejected = 0;
     uint64_t oomFaultsRecovered = 0;
     uint64_t refcountSnapshotsVerified = 0;
+    uint64_t failStopRecovered = 0;
+    uint64_t clockChecksVerified = 0;
+    uint64_t inputChecksVerified = 0;
 };
 
 // ============================================================================
@@ -283,32 +289,71 @@ bool RunQueueSaturationStress(TrackedAllocator& worldAlloc, StressStats& stats) 
         ++stats.eventCycles;
     }
 
-    // 1C. Timeline Emit saturation stops step cleanly without publishing overflow.
+    // 1C. Decoupled Timeline Emit saturation stops step cleanly without publishing overflow.
     {
         Result<WorldKey> created = manager.Create();
         CHECK_TRUE(created.IsOk(), "Create world for Timeline EventQueue overflow");
         SceneWorld* world = manager.Find(created.Value());
+        Timeline timeline(world->Allocator());
         struct EmitCtx {
-            SceneWorld* world = nullptr;
+            Timeline* timeline = nullptr;
             bool overflowRejected = false;
-        } emitCtx{world, false};
-        world->time.onStage = Callback<void(Stage)>{
-            [](void* ctx, Stage stage) {
-                if (stage != Stage::FixedUpdate) {
+        } emitCtx{&timeline, false};
+        timeline.onStage = Callback<void(SceneStage)>{
+            [](void* ctx, SceneStage stage) {
+                if (stage != SceneStage::FixedUpdate) {
                     return;
                 }
                 EmitCtx* c = static_cast<EmitCtx*>(ctx);
                 for (unsigned i = 0; i < kEventCap; ++i) {
-                    (void)c->world->time.Emit({{1, 2, 0, i + 1u, 0}, static_cast<int32_t>(i)});
+                    (void)c->timeline->Emit({{1, 2, 0, i + 1u, 0}, static_cast<int32_t>(i)});
                 }
-                Result<void> overflow = c->world->time.Emit({{1, 2, 0, 999, 0}, 1});
+                Result<void> overflow = c->timeline->Emit({{1, 2, 0, 999, 0}, 1});
                 c->overflowRejected = (!overflow && overflow.Code() == ErrorCode::OutOfCapacity);
             },
             &emitCtx};
-        Result<void> stepRes = world->time.StepFixedTicks(*world, 1);
-        CHECK_TRUE(!stepRes && emitCtx.overflowRejected && world->time.FailedTick() == 1,
+        Result<void> stepRes = timeline.StepFixedTicks(*world, 1);
+        CHECK_TRUE(!stepRes && emitCtx.overflowRejected && timeline.FailedTick() == 1,
                    "Timeline must halt tick on EventQueue OutOfCapacity");
         ++stats.eventOverflowsRejected;
+
+        // 1D. WP-04 WorldManager multi-ticket concurrency (16 independent slots) + 2D component pool lifecycle.
+        FixedArray<WorldTicket, WorldManager::kMaxWorldTicketsPerSlot> tickets{};
+        for (uint32_t i = 0; i < WorldManager::kMaxWorldTicketsPerSlot; ++i) {
+            Result<WorldTicket> t = manager.BeginWorldRequest(created.Value(), i + 1u);
+            CHECK_TRUE(t.IsOk(), "BeginWorldRequest under 16-slot capacity");
+            tickets[i] = t.Value();
+        }
+        CHECK_TRUE(manager.ActiveWorldTicketCount(created.Value()) == WorldManager::kMaxWorldTicketsPerSlot,
+                   "ActiveWorldTicketCount must reach 16");
+        CHECK_TRUE(manager.BeginWorldRequest(created.Value(), 99u).Code() == ErrorCode::OutOfCapacity,
+                   "17th concurrent WorldTicket must fail OutOfCapacity");
+        for (uint32_t i = 0; i < WorldManager::kMaxWorldTicketsPerSlot; ++i) {
+            CHECK_TRUE(manager.ValidateWorldTicket(tickets[i]).IsOk(), "Concurrent WorldTicket remained valid");
+        }
+        CHECK_TRUE(manager.CancelWorldTicket(tickets[3]).IsOk() && !manager.ValidateWorldTicket(tickets[3]).IsOk(),
+                   "CancelWorldTicket invalidates only canceled ticket");
+        CHECK_TRUE(manager.ConsumeWorldTicket(tickets[0]).IsOk() &&
+                       manager.ActiveWorldTicketCount(created.Value()) == WorldManager::kMaxWorldTicketsPerSlot - 2u,
+                   "ConsumeWorldTicket decrements active ticket count");
+
+        CHECK_TRUE(world->Reserve2DComponents(8).IsOk(), "Reserve2DComponents");
+        Result<EntityHandle> eh = world->Spawn({900, 1}, {5, {}}, Transform2D::Translation({1.0f, 2.0f}));
+        CHECK_TRUE(eh.IsOk(), "Spawn 2D test entity");
+        MetaComponent meta{};
+        meta.kind = 3u;
+        Sprite2DComponent spr{};
+        spr.textureAssetId = 123u;
+        EntityPropsComponent props{};
+        props.hp = 50;
+        CHECK_TRUE(world->SetMeta(eh.Value(), meta).IsOk() && world->SetSprite2D(eh.Value(), spr).IsOk() &&
+                       world->SetEntityProps(eh.Value(), props).IsOk() && world->CapturePrevTransforms().IsOk(),
+                   "Populate 2D component pools");
+        CHECK_TRUE(world->Destroy({created.Value(), eh.Value()}).IsOk() && world->Commit().IsOk(),
+                   "Destroy & Commit 2D entity");
+        CHECK_TRUE(world->MetaPool().Size() == 0 && world->Sprite2DPool().Size() == 0 &&
+                       world->EntityPropsPool().Size() == 0 && world->PrevTransform2DPool().Size() == 0,
+                   "2D component pools auto-retired on entity destroy");
         CHECK_TRUE(manager.Stop(created.Value()).IsOk(), "Stop timeline test world");
     }
 
@@ -755,6 +800,252 @@ bool RunPluginLifecycleStress(TrackedAllocator& pluginAlloc, TrackedAllocator& w
     return true;
 }
 
+// ============================================================================
+// Suite 3: WP-02 Four Clock Domains + Fixed-Step Fail-Stop + WP-05 Input
+// ============================================================================
+static_assert(sizeof(input::ActionFrame) < 8192, "ActionFrame must stay WASM 64 KiB stack safe");
+
+class FixedStepInputPlugin final : public IPlugin {
+public:
+    FixedStepInputPlugin(EngineApp* app, input::InputRouter* router, uint64_t* failAttempt, Stage* failStage)
+        : m_app(app), m_router(router), m_failAttempt(failAttempt), m_failStage(failStage) {}
+
+    StringView Name() const override {
+        return "FixedStepInput";
+    }
+
+    Result<void> Build(PluginContext& ctx) override {
+        Result<void> r = ctx.RegisterStageSystem(Stage::First, "in_first", {OnFirst, this});
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::FixedUpdate, "in_fixed", {OnFixed, this});
+        }
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::PostUpdate, "in_post", {OnPost, this});
+        }
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::Update, "in_update", {OnUpdate, this});
+        }
+        if (r) {
+            r = ctx.RegisterFixedStepCommit({OnCommit, this}, {OnRollback, this});
+        }
+        return r;
+    }
+
+    uint64_t committedHash = UINT64_C(14695981039346656037);
+    uint64_t candidateHash = UINT64_C(14695981039346656037);
+    unsigned committedSteps = 0;
+    unsigned rollbacks = 0;
+    FrameTimeView lastFrameTime{};
+
+private:
+    static uint64_t Mix(uint64_t h, uint64_t v) noexcept {
+        h ^= v;
+        return h * UINT64_C(1099511628211);
+    }
+    static void OnFirst(void* p, float) {
+        FixedStepInputPlugin& self = *static_cast<FixedStepInputPlugin*>(p);
+        Result<const input::ActionFrame*> began = self.m_router->BeginStep(self.m_app->CurrentTick());
+        if (!began) {
+            self.m_app->AbortFrame(began.GetError());
+            return;
+        }
+        self.candidateHash = Mix(self.committedHash, self.m_app->CurrentTick());
+    }
+    static void OnFixed(void* p, float) {
+        FixedStepInputPlugin& self = *static_cast<FixedStepInputPlugin*>(p);
+        const input::ActionFrame* frame = self.m_router->CandidateFrame();
+        if (!frame) {
+            self.m_app->AbortFrame(Error{ErrorCode::InvalidState, "Stress", "missing candidate frame"});
+            return;
+        }
+        const input::ActionSnapshot* jump = frame->Find(1u);
+        const input::ActionSnapshot* move = frame->Find(2u);
+        uint64_t bits = static_cast<uint64_t>(frame->Modifiers());
+        if (jump && jump->held) {
+            bits |= 0x100u;
+        }
+        if (jump && jump->justPressed) {
+            bits |= 0x200u;
+        }
+        if (move && move->held) {
+            bits |= 0x400u;
+        }
+        self.candidateHash = Mix(self.candidateHash, bits);
+        self.candidateHash = Mix(self.candidateHash, static_cast<uint32_t>(frame->WheelYQuantized()));
+        if (self.m_failAttempt && *self.m_failAttempt == self.m_app->CurrentTick() &&
+            self.m_failStage && *self.m_failStage == Stage::FixedUpdate) {
+            self.m_app->AbortFrame(Error{ErrorCode::IOError, "Stress", "fixed fail"});
+        }
+    }
+    static void OnPost(void* p, float) {
+        FixedStepInputPlugin& self = *static_cast<FixedStepInputPlugin*>(p);
+        if (self.m_failAttempt && *self.m_failAttempt == self.m_app->CurrentTick() &&
+            self.m_failStage && *self.m_failStage == Stage::PostUpdate) {
+            self.m_app->AbortFrame(Error{ErrorCode::IOError, "Stress", "post fail"});
+        }
+    }
+    static void OnCommit(void* p, uint64_t tick) {
+        FixedStepInputPlugin& self = *static_cast<FixedStepInputPlugin*>(p);
+        (void)self.m_router->CommitStep(tick);
+        self.committedHash = self.candidateHash;
+        ++self.committedSteps;
+    }
+    static void OnRollback(void* p, uint64_t committedTick, Stage, Error) {
+        FixedStepInputPlugin& self = *static_cast<FixedStepInputPlugin*>(p);
+        (void)self.m_router->RollbackStep(committedTick + 1u);
+        self.candidateHash = self.committedHash;
+        ++self.rollbacks;
+    }
+    static void OnUpdate(void* p, float) {
+        FixedStepInputPlugin& self = *static_cast<FixedStepInputPlugin*>(p);
+        self.lastFrameTime = self.m_app->CurrentFrameTime();
+    }
+
+    EngineApp* m_app = nullptr;
+    input::InputRouter* m_router = nullptr;
+    uint64_t* m_failAttempt = nullptr;
+    Stage* m_failStage = nullptr;
+};
+
+bool RunFixedStepFailStopAndInputStress(TrackedAllocator& pluginAlloc, TrackedAllocator& inputAlloc,
+                                        StressStats& stats) {
+    // Prepare reusable ActionMap using WP-05 W3C PhysicalKey codes.
+    input::ActionMap actionMap;
+    const input::ActionDef defs[2] = {
+        {1u, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 2u, input::kGlobalContextGroup},
+        {2u, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 0u, input::kGlobalContextGroup},
+    };
+    const input::InputBinding binds[2] = {
+        {101u, 1u, input::DeviceKind::Keyboard, input::ControlCode(input::PhysicalKey::Space)},
+        {102u, 2u, input::DeviceKind::Keyboard, input::ControlCode(input::PhysicalKey::KeyW)},
+    };
+    CHECK_TRUE(actionMap.Load(inputAlloc.Context(), {defs, 2}, {binds, 2}).IsOk(), "ActionMap::Load");
+
+    auto runScenario = [&](uint64_t failAt, Stage failStage, uint64_t& outHash) -> bool {
+        pal::HeadlessHost host;
+        pal::PlatformHostServices services = host.Services();
+        services.memory = &pluginAlloc;
+
+        input::InputRouter router;
+        const input::InputScope scope{kSessionId, UINT64_C(0x100000001), 0u};
+        CHECK_TRUE(router.Initialize(inputAlloc.Context(), scope, actionMap).IsOk(), "InputRouter::Initialize");
+        Result<input::DeviceId> kb = router.Connect(input::DeviceKind::Keyboard, 1000u);
+        Result<input::DeviceId> mouse = router.Connect(input::DeviceKind::Mouse, 1000u);
+        CHECK_TRUE(kb.IsOk() && mouse.IsOk(), "Connect keyboard & mouse");
+
+        // Stage deterministic W3C key + wheel events before stepping.
+        CHECK_TRUE(router.CollectForTick({kb.Value(), input::EventKind::Down,
+                                          input::ControlCode(input::PhysicalKey::Space), {1.0f, 0.0f}, 0u, false,
+                                          input::kModShift},
+                                         2000u, 1u)
+                       .IsOk(),
+                   "Collect Space down tick 1");
+        CHECK_TRUE(router.CollectForTick({mouse.Value(), input::EventKind::Wheel,
+                                          input::ControlCode(input::PhysicalKey::MouseWheel), {0.0f, 1.5f}, 0u, false,
+                                          input::kModNone},
+                                         3000u, 2u)
+                       .IsOk(),
+                   "Collect Wheel tick 2");
+        CHECK_TRUE(router.CollectForTick({kb.Value(), input::EventKind::Down,
+                                          input::ControlCode(input::PhysicalKey::KeyW), {1.0f, 0.0f}, 0u, false,
+                                          input::kModNone},
+                                         4000u, 3u)
+                       .IsOk(),
+                   "Collect KeyW down tick 3");
+
+        EngineConfig cfg{};
+        cfg.fixedDeltaSeconds = 0.01;
+        cfg.maxFrameDelta = 0.25;
+        cfg.maxSubSteps = 4;
+        cfg.headless = true;
+        Unique<EngineApp> app = MakeUnique<EngineApp>(pluginAlloc.Context(), cfg);
+        CHECK_TRUE(static_cast<bool>(app) && app->Inject(services).IsOk(), "Create & Inject EngineApp");
+
+        uint64_t activeFail = failAt;
+        Stage activeStage = failStage;
+        Unique<IPlugin> plugOwn =
+            OwnTracked<FixedStepInputPlugin>(pluginAlloc, app.Get(), &router, &activeFail, &activeStage);
+        auto* plug = static_cast<FixedStepInputPlugin*>(plugOwn.Get());
+        CHECK_TRUE(static_cast<bool>(plugOwn) && app->AddPlugin(std::move(plugOwn)).IsOk() && app->Initialize().IsOk(),
+                   "Initialize FixedStepInputPlugin");
+
+        if (failAt == 0u) {
+            CHECK_TRUE(app->Tick(0.03).IsOk(), "Fault-free Tick(0.03)");
+            CHECK_TRUE(app->CurrentTick() == 3u && app->CommittedTick() == 3u && router.Tick() == 3u,
+                       "Fault-free tick & router synced to 3");
+        } else {
+            Result<void> failed = app->Tick(0.03);
+            CHECK_TRUE(!failed && failed.Code() == ErrorCode::IOError, "Expected injected IOError fail-stop");
+            CHECK_TRUE(app->CurrentTick() == failAt - 1u && app->CommittedTick() == failAt - 1u &&
+                           router.Tick() == failAt - 1u,
+                       "Kernel & InputRouter rolled back to exact committed prefix");
+            CHECK_TRUE(plug->rollbacks == 1u && app->LastFrameReport().hasError &&
+                           app->LastFrameReport().failedStage == failStage &&
+                           app->LastFrameReport().failedAttemptTick == failAt &&
+                           app->LastFrameReport().substepDroppedTicks == 0u,
+                       "FrameReport fail-stop invariants");
+
+            activeFail = 0u;
+            CHECK_TRUE(app->Tick(0.0).IsOk(), "Tick(0.0) backlog recovery after fail-stop");
+            CHECK_TRUE(app->CurrentTick() == 3u && app->CommittedTick() == 3u && router.Tick() == 3u &&
+                           app->PendingBacklogTicks() == 0u,
+                       "Recovered exact 3 ticks & zero backlog");
+            ++stats.failStopRecovered;
+        }
+        outHash = plug->committedHash;
+
+        // Verify four clock domains + pause uiUnscaledDt > 0 + OnHostSuspend Alt-Tab recovery on fault-free run.
+        if (failAt == 0u) {
+            CHECK_TRUE(app->Tick(0.005).IsOk(), "Half-step Tick(0.005)");
+            CHECK_TRUE(fabsf(app->InterpolationAlpha() - 0.5f) <= 1e-4f &&
+                           fabsf(plug->lastFrameTime.visualDt - 0.005f) <= 1e-5f &&
+                           fabsf(plug->lastFrameTime.uiUnscaledDt - 0.005f) <= 1e-5f,
+                       "Four clock domains half-step alpha");
+            host.NotifyPause(true);
+            CHECK_TRUE(app->Tick(0.02).IsOk(), "Paused Tick(0.02)");
+            CHECK_TRUE(app->CurrentTick() == 3u && fabsf(app->InterpolationAlpha()) <= 1e-5f &&
+                           fabsf(plug->lastFrameTime.visualDt) <= 1e-5f &&
+                           fabsf(plug->lastFrameTime.uiUnscaledDt - 0.02f) <= 1e-5f,
+                       "Paused clock keeps uiUnscaledDt > 0 while freezing visualDt");
+            ++stats.clockChecksVerified;
+
+            // Alt-Tab / Host suspend releases physical bits so next key press after resume is never swallowed.
+            CHECK_TRUE(router.OnHostSuspend(5000u, false).IsOk(), "OnHostSuspend");
+            host.NotifyPause(false);
+            CHECK_TRUE(app->Tick(0.01).IsOk(), "First realtime frame after resume suppressed");
+            CHECK_TRUE(router.CollectForTick({kb.Value(), input::EventKind::Down,
+                                              input::ControlCode(input::PhysicalKey::Space), {1.0f, 0.0f}, 0u, false,
+                                              input::kModNone},
+                                             6000u, 4u)
+                           .IsOk(),
+                       "Collect fresh Space down after suspend");
+            CHECK_TRUE(app->Tick(0.01).IsOk() && app->CurrentTick() == 4u && router.Tick() == 4u,
+                       "Step tick 4 after suspend");
+            const input::ActionFrame* pub = router.PublishedFrame();
+            CHECK_TRUE(pub != nullptr && pub->Find(1u) != nullptr && pub->Find(1u)->justPressed,
+                       "First key press after OnHostSuspend must produce justPressed");
+            ++stats.inputChecksVerified;
+        }
+
+        app->Shutdown();
+        router.Shutdown();
+        return true;
+    };
+
+    uint64_t refHash = 0;
+    CHECK_TRUE(runScenario(0u, Stage::FixedUpdate, refHash), "Fault-free reference scenario");
+    const Stage stages[2] = {Stage::FixedUpdate, Stage::PostUpdate};
+    for (Stage st : stages) {
+        for (uint64_t failAt = 1u; failAt <= 3u; ++failAt) {
+            uint64_t recHash = 0;
+            CHECK_TRUE(runScenario(failAt, st, recHash), "Fail-stop recovery scenario");
+            CHECK_TRUE(recHash == refHash, "Recovered fixed-step + input hash must match fault-free reference");
+        }
+    }
+    actionMap.Clear();
+    return true;
+}
+
 } // namespace
 } // namespace nova::runtime_stress
 
@@ -766,14 +1057,16 @@ int main() {
     const MemoryDomainId rootDomain = accounting.CreateDomain("RuntimeStressRoot");
     const MemoryDomainId worldDomain = accounting.CreateDomain("SceneWorlds", rootDomain);
     const MemoryDomainId pluginDomain = accounting.CreateDomain("KernelPlugins", rootDomain);
+    const MemoryDomainId inputDomain = accounting.CreateDomain("InputRouters", rootDomain);
     if (rootDomain == kInvalidMemoryDomain || worldDomain == kInvalidMemoryDomain ||
-        pluginDomain == kInvalidMemoryDomain) {
+        pluginDomain == kInvalidMemoryDomain || inputDomain == kInvalidMemoryDomain) {
         fprintf(stderr, "FAIL: CreateDomain failed\n");
         return 1;
     }
 
     TrackedAllocator worldAlloc(accounting, worldDomain);
     TrackedAllocator pluginAlloc(accounting, pluginDomain);
+    TrackedAllocator inputAlloc(accounting, inputDomain);
     StressStats stats;
 
     if (!RunQueueSaturationStress(worldAlloc, stats)) {
@@ -782,10 +1075,14 @@ int main() {
     if (!RunPluginLifecycleStress(pluginAlloc, worldAlloc, accounting, stats)) {
         return 1;
     }
+    if (!RunFixedStepFailStopAndInputStress(pluginAlloc, inputAlloc, stats)) {
+        return 1;
+    }
 
     const MemoryGlobalStats global = accounting.Global();
     const MemoryDomainStats worldStats = accounting.Stats(worldDomain);
     const MemoryDomainStats pluginStats = accounting.Stats(pluginDomain);
+    const MemoryDomainStats inputStats = accounting.Stats(inputDomain);
 
     const bool zeroLeaks =
         (worldAlloc.ActiveCount() == 0) && (worldAlloc.ActiveBytes() == 0) &&
@@ -794,20 +1091,28 @@ int main() {
         (pluginAlloc.ActiveCount() == 0) && (pluginAlloc.ActiveBytes() == 0) &&
         (pluginAlloc.TotalAllocs() == pluginAlloc.TotalFrees()) && (pluginAlloc.TotalAllocs() > 0) &&
         (pluginAlloc.InvalidDeallocs() == 0) && (pluginAlloc.CrossContextDeallocs() == 0) &&
+        (inputAlloc.ActiveCount() == 0) && (inputAlloc.ActiveBytes() == 0) &&
+        (inputAlloc.TotalAllocs() == inputAlloc.TotalFrees()) && (inputAlloc.TotalAllocs() > 0) &&
+        (inputAlloc.InvalidDeallocs() == 0) && (inputAlloc.CrossContextDeallocs() == 0) &&
         (global.activeBytes == 0) && (global.reservedBytes == 0) && (global.pendingFreeBytes == 0) &&
         (worldStats.allocationCount == worldStats.releaseCount) &&
-        (pluginStats.allocationCount == pluginStats.releaseCount);
+        (pluginStats.allocationCount == pluginStats.releaseCount) &&
+        (inputStats.allocationCount == inputStats.releaseCount);
 
     if (!zeroLeaks) {
         fprintf(stderr,
                 "FAIL: leak or accounting mismatch! world(active=%llu, alloc=%llu, free=%llu) "
-                "plugin(active=%llu, alloc=%llu, free=%llu) global(active=%llu, reserved=%llu, pending=%llu)\n",
+                "plugin(active=%llu, alloc=%llu, free=%llu) input(active=%llu, alloc=%llu, free=%llu) "
+                "global(active=%llu, reserved=%llu, pending=%llu)\n",
                 static_cast<unsigned long long>(worldAlloc.ActiveCount()),
                 static_cast<unsigned long long>(worldAlloc.TotalAllocs()),
                 static_cast<unsigned long long>(worldAlloc.TotalFrees()),
                 static_cast<unsigned long long>(pluginAlloc.ActiveCount()),
                 static_cast<unsigned long long>(pluginAlloc.TotalAllocs()),
                 static_cast<unsigned long long>(pluginAlloc.TotalFrees()),
+                static_cast<unsigned long long>(inputAlloc.ActiveCount()),
+                static_cast<unsigned long long>(inputAlloc.TotalAllocs()),
+                static_cast<unsigned long long>(inputAlloc.TotalFrees()),
                 static_cast<unsigned long long>(global.activeBytes),
                 static_cast<unsigned long long>(global.reservedBytes),
                 static_cast<unsigned long long>(global.pendingFreeBytes));
@@ -817,7 +1122,9 @@ int main() {
     printf("FUZZ03_PASS deferred_cycles=%llu deferred_committed=%llu deferred_overflows=%llu "
            "event_cycles=%llu event_overflows=%llu lifecycle_cycles=%llu mid_build_recovered=%llu "
            "cancel_recovered=%llu unload_guards=%llu graph_faults=%llu oom_recovered=%llu "
-           "refcount_snaps=%llu world_allocs=%llu world_frees=%llu plugin_allocs=%llu plugin_frees=%llu "
+           "refcount_snaps=%llu failstop_recovered=%llu clock_checks=%llu input_checks=%llu "
+           "world_allocs=%llu world_frees=%llu plugin_allocs=%llu plugin_frees=%llu "
+           "input_allocs=%llu input_frees=%llu "
            "peak_active_bytes=%llu active_bytes=%llu reserved_bytes=%llu failures_recorded=%llu\n",
            static_cast<unsigned long long>(stats.deferredCycles),
            static_cast<unsigned long long>(stats.deferredCommandsCommitted),
@@ -831,10 +1138,15 @@ int main() {
            static_cast<unsigned long long>(stats.graphFaultsRejected),
            static_cast<unsigned long long>(stats.oomFaultsRecovered),
            static_cast<unsigned long long>(stats.refcountSnapshotsVerified),
+           static_cast<unsigned long long>(stats.failStopRecovered),
+           static_cast<unsigned long long>(stats.clockChecksVerified),
+           static_cast<unsigned long long>(stats.inputChecksVerified),
            static_cast<unsigned long long>(worldAlloc.TotalAllocs()),
            static_cast<unsigned long long>(worldAlloc.TotalFrees()),
            static_cast<unsigned long long>(pluginAlloc.TotalAllocs()),
            static_cast<unsigned long long>(pluginAlloc.TotalFrees()),
+           static_cast<unsigned long long>(inputAlloc.TotalAllocs()),
+           static_cast<unsigned long long>(inputAlloc.TotalFrees()),
            static_cast<unsigned long long>(global.peakActiveBytes),
            static_cast<unsigned long long>(global.activeBytes),
            static_cast<unsigned long long>(global.reservedBytes),

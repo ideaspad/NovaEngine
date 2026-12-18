@@ -6,6 +6,7 @@
 
 #include <asset.hpp>
 #include <backends/null/null_device.hpp>
+#include <hydration.hpp>
 #include <snapshot/snapshot.hpp>
 #include <vfx.hpp>
 #include <world/world.hpp>
@@ -79,6 +80,20 @@ constexpr const char* kManifestB = R"json({
 {"guid":"0x05","type":"Blob","path":"res://preload","preload":true}
 ]})json";
 
+// WP-06 leaves assembly to the consumer. A discarded candidate releases leases
+// before its visual, asset manager and world. The live bundle is never mutated.
+struct BundleCandidate {
+    asset::Manifest manifest;
+    SceneWorld world;
+    asset::AssetManager assets;
+    asset::Hydration visual;
+    Array<asset::ReadLease> leases;
+
+    BundleCandidate(AllocatorContext allocator, asset::Domain domain, asset::Manifest&& parsed) noexcept
+        : manifest(std::move(parsed)), world(domain.world, allocator), assets(allocator, domain),
+          visual(allocator, assets), leases(allocator) {}
+};
+
 struct BundleBindCtx {
     rhi::NullDevice* device = nullptr;
     Span<const uint8_t> texBytes{};
@@ -86,71 +101,99 @@ struct BundleBindCtx {
     bool failOnFinalize = false;
 
     template <class T>
-    static Result<asset::ReadLease> LoadAndPublish(asset::Mount& mount, const asset::BundleEntry& entry,
+    static Result<asset::ReadLease> LoadAndPublish(BundleCandidate& mount, const asset::BundleEntry& entry,
                                                    Span<const uint8_t> data) noexcept {
-        auto req = mount.Assets().Load<T>(entry.key, MakeContent(1u, data));
+        auto req = mount.assets.Load<T>(entry.key, MakeContent(1u, data));
         if (!req) {
             return req.GetError();
         }
-        auto comp = mount.Assets().Complete(req.Value().subscription.ticket, data);
+        auto comp = mount.assets.Complete(req.Value().subscription.ticket, data);
         if (!comp) {
             return comp.GetError();
         }
-        auto pub = mount.Assets().Publish(req.Value().subscription.ticket);
+        auto pub = mount.assets.Publish(req.Value().subscription.ticket);
         if (!pub) {
             return pub.GetError();
         }
-        return mount.Assets().Acquire(req.Value().handle);
+        return mount.assets.Acquire(req.Value().handle);
     }
 
-    static Result<asset::ReadLease> Bind(void* rawCtx, asset::Mount& mount, const asset::BundleEntry& entry) noexcept {
-        auto& self = *static_cast<BundleBindCtx*>(rawCtx);
+    Result<asset::ReadLease> Bind(BundleCandidate& mount, const asset::BundleEntry& entry) noexcept {
         const uint8_t scriptBytes[] = {'N', 'S', 'R', '1', 0x11, 0x22};
         const uint8_t sceneBytes[] = {'N', 'S', 'C', '1', 0x33, 0x44};
         if (entry.key.type == asset::AssetType::Script) {
             return LoadAndPublish<asset::Script>(mount, entry, {scriptBytes, sizeof(scriptBytes)});
         }
         if (entry.key.type == asset::AssetType::Scene) {
-            const int32_t score = mount.Registry().GameId() == "oom.game.a" ? 101 : 202;
-            auto spawned = mount.World().Spawn(EntityUUID{1u, 10u}, Attributes{score, {}}, Transform2D{});
+            const int32_t score = mount.manifest.GameId() == "oom.game.a" ? 101 : 202;
+            auto spawned = mount.world.Spawn(EntityUUID{1u, 10u}, Attributes{score, {}}, Transform2D{});
             if (!spawned) {
                 return spawned.GetError();
             }
             return LoadAndPublish<asset::Scene>(mount, entry, {sceneBytes, sizeof(sceneBytes)});
         }
         if (entry.key.type == asset::AssetType::Texture) {
-            auto reb = mount.Visual().Rebuild(*self.device);
+            auto reb = mount.visual.Rebuild(*device);
             if (!reb) {
                 return reb.GetError();
             }
-            auto req = mount.Visual().RequestTexture(entry.key, MakeContent(1u, self.texBytes));
+            auto req = mount.visual.RequestTexture(entry.key, MakeContent(1u, texBytes));
             if (!req) {
                 return req.GetError();
             }
-            auto comp = mount.Assets().Complete(req.Value().request.subscription.ticket, self.texBytes);
+            auto comp = mount.assets.Complete(req.Value().request.subscription.ticket, texBytes);
             if (!comp) {
                 return comp.GetError();
             }
-            auto pub = mount.Assets().Publish(req.Value().request.subscription.ticket);
+            auto pub = mount.assets.Publish(req.Value().request.subscription.ticket);
             if (!pub) {
                 return pub.GetError();
             }
-            return mount.Assets().Acquire(req.Value().request.handle);
+            return mount.assets.Acquire(req.Value().request.handle);
         }
-        return LoadAndPublish<asset::Blob>(mount, entry, self.blobBytes);
+        return LoadAndPublish<asset::Blob>(mount, entry, blobBytes);
     }
 
-    static Result<void> Finalize(void* rawCtx, asset::Mount& mount) noexcept {
-        auto& self = *static_cast<BundleBindCtx*>(rawCtx);
-        if (self.failOnFinalize) {
-            self.device->SimulateNextSubmitFailure(ErrorCode::InternalError);
+    Result<Unique<BundleCandidate>> Prepare(AllocatorContext allocator, StringView json, uint32_t epoch) noexcept {
+        auto parsed = asset::Manifest::Parse(allocator, json);
+        if (!parsed) {
+            return parsed.GetError();
         }
-        auto up = mount.Visual().Upload();
+        const asset::Domain domain{42u, epoch, PackWorld(epoch, 1u)};
+        auto candidate = MakeUnique<BundleCandidate>(allocator, allocator, domain, std::move(parsed.Value()));
+        if (!candidate || !candidate->assets.IsValid()) {
+            return Error{ErrorCode::OutOfMemory, "OOM", "candidate"};
+        }
+        auto init = candidate->world.Initialize();
+        if (!init) {
+            return init.GetError();
+        }
+        auto closure = candidate->manifest.Closure();
+        if (!candidate->leases.Reserve(closure.Size())) {
+            return Error{ErrorCode::OutOfMemory, "OOM", "leases"};
+        }
+        for (size_t i = 0; i < closure.Size(); ++i) {
+            auto lease = Bind(*candidate, candidate->manifest.Entries()[closure[i]]);
+            if (!lease) {
+                return lease.GetError();
+            }
+            if (!candidate->leases.TryPushBack(std::move(lease.Value()))) {
+                return Error{ErrorCode::OutOfMemory, "OOM", "binding"};
+            }
+        }
+        if (failOnFinalize) {
+            device->SimulateNextSubmitFailure(ErrorCode::InternalError);
+        }
+        auto up = candidate->visual.Upload();
         if (!up) {
             return up.GetError();
         }
-        self.device->CompleteAllSubmissions();
-        return mount.Visual().Finish(up.Value());
+        device->CompleteAllSubmissions();
+        auto finish = candidate->visual.Finish(up.Value());
+        if (!finish) {
+            return finish.GetError();
+        }
+        return candidate;
     }
 };
 
@@ -185,7 +228,7 @@ vfx::EmitterDesc MakeStressEmitterDesc(uint64_t id, uint32_t maxParticles, uint6
 } // namespace
 
 // ============================================================================
-// S1: Asset + Hydration + BundleRuntime OOM & Fault Recovery
+// S1: Asset + Hydration + bundle swap OOM & Fault Recovery
 // ============================================================================
 ScenarioReport RunS1AssetOomHydration() noexcept {
     CheckContext ctx("S1_ASSET");
@@ -310,53 +353,56 @@ ScenarioReport RunS1AssetOomHydration() noexcept {
             OOM_CHECK(ctx, leaseV2.Value().Bytes()[8] == texV2.Data()[8]);
             hasher.MixBytes(leaseV2.Value().Bytes().Data(), leaseV2.Value().Bytes().Size());
 
-            // 1B: Exhaustive N-th allocation OOM sweep on BundleRuntime Prepare/Bind/Rollback/Commit.
-            asset::BundleRuntime runtime(alloc.Context(), 42u);
+            // 1B: Exercise candidate assembly, rollback and publication under allocation faults.
             BundleBindCtx bindCtx{&device, texV1.AsSpan(), blobSmall.AsSpan(), false};
-            asset::Binder binder{&bindCtx, &BundleBindCtx::Bind, &BundleBindCtx::Finalize};
-
-            OOM_CHECK(ctx, static_cast<bool>(runtime.Prepare(kManifestA)));
-            OOM_CHECK(ctx, static_cast<bool>(runtime.Bind(binder)));
-            OOM_CHECK(ctx, static_cast<bool>(runtime.AtomicCommit()));
-            OOM_CHECK(ctx, runtime.Active() != nullptr && runtime.Active()->Registry().GameId() == "oom.game.a");
+            uint32_t epoch = 0;
+            auto first = bindCtx.Prepare(alloc.Context(), kManifestA, ++epoch);
+            OOM_CHECK(ctx, first);
+            Unique<BundleCandidate> active;
+            if (first) {
+                active = std::move(first.Value());
+            }
+            OOM_CHECK(ctx, active && active->manifest.GameId() == "oom.game.a");
+            OOM_CHECK(ctx, active && active->leases.Size() == active->manifest.Closure().Size());
+            OOM_CHECK(ctx, active && active->visual.Visual().IsValid());
 
             uint32_t bundleOomObserved = 0u;
             for (uint64_t nth = 1u; nth <= 12u; ++nth) {
                 alloc.ArmFailOnNth(nth);
-                auto prep = runtime.Prepare(kManifestB);
-                bool failed = !prep;
-                if (prep) {
-                    auto bnd = runtime.Bind(binder);
-                    if (!bnd) {
-                        failed = true;
+                {
+                    auto trial = bindCtx.Prepare(alloc.Context(), kManifestB, ++epoch);
+                    alloc.DisarmFailOnNth();
+                    if (!trial) {
+                        ++bundleOomObserved;
                     }
                 }
-                alloc.DisarmFailOnNth();
-                runtime.Rollback();
-                if (failed) {
-                    ++bundleOomObserved;
-                }
                 // Mount A MUST remain completely unaffected after every failed candidate swap!
-                OOM_CHECK(ctx, runtime.Active() != nullptr && runtime.Active()->Registry().GameId() == "oom.game.a");
-                OOM_CHECK(ctx, runtime.Active()->World().Entities().AliveCount() == 1u);
+                OOM_CHECK(ctx, active && active->manifest.GameId() == "oom.game.a");
+                OOM_CHECK(ctx, active && active->world.Entities().AliveCount() == 1u);
             }
             OOM_CHECK(ctx, bundleOomObserved >= 4u);
             hasher.MixU32(bundleOomObserved);
 
             // Finalize failure rollback followed by clean recovery commit to bundle B.
             bindCtx.failOnFinalize = true;
-            OOM_CHECK(ctx, static_cast<bool>(runtime.Prepare(kManifestB)));
-            OOM_CHECK(ctx, !runtime.Bind(binder));
-            runtime.Rollback();
-            OOM_CHECK(ctx, runtime.Active()->Registry().GameId() == "oom.game.a");
+            auto failed = bindCtx.Prepare(alloc.Context(), kManifestB, ++epoch);
+            OOM_CHECK(ctx, !failed);
+            OOM_CHECK(ctx, !failed && failed.GetError().code == ErrorCode::InternalError);
+            OOM_CHECK(ctx, active && active->manifest.GameId() == "oom.game.a");
 
             bindCtx.failOnFinalize = false;
-            OOM_CHECK(ctx, static_cast<bool>(runtime.Prepare(kManifestB)));
-            OOM_CHECK(ctx, static_cast<bool>(runtime.Bind(binder)));
-            OOM_CHECK(ctx, static_cast<bool>(runtime.AtomicCommit()));
-            OOM_CHECK(ctx, runtime.Active()->Registry().GameId() == "oom.game.b");
-            ++recoveries;
-            hasher.MixU64(runtime.Active()->World().Entities().AliveCount());
+            auto retry = bindCtx.Prepare(alloc.Context(), kManifestB, ++epoch);
+            OOM_CHECK(ctx, retry);
+            if (retry) {
+                active = std::move(retry.Value());
+                ++recoveries;
+            }
+            OOM_CHECK(ctx, active && active->manifest.GameId() == "oom.game.b");
+            OOM_CHECK(ctx, active && active->leases.Size() == active->manifest.Closure().Size());
+            OOM_CHECK(ctx, active && active->visual.Visual().IsValid());
+            if (active) {
+                hasher.MixU64(active->world.Entities().AliveCount());
+            }
 
             device.CompleteAllSubmissions();
         }

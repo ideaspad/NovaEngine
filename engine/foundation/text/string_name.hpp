@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <atomic>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -13,6 +14,10 @@
 #include "string_view.hpp"
 
 namespace nova {
+
+namespace detail {
+class LiveInternTableRegistry;
+} // namespace detail
 
 class StringInternTable;
 
@@ -66,8 +71,13 @@ public:
     explicit StringInternTable(AllocatorContext allocator, HashFn hashFn = nullptr, void* hashContext = nullptr,
                                uint64_t seed = kDefaultSeed) noexcept
         : m_allocator(allocator), m_hashFn(hashFn), m_hashContext(hashContext), m_seed(seed),
-          m_instanceId(NextAllocatorInstanceId()), m_generation(1) {}
-    ~StringInternTable() { Release(); }
+          m_instanceId(NextAllocatorInstanceId()), m_generation(1) {
+        RegisterLiveTable();
+    }
+    ~StringInternTable() {
+        UnregisterLiveTable();
+        Release();
+    }
 
     StringInternTable(const StringInternTable&) = delete;
     StringInternTable& operator=(const StringInternTable&) = delete;
@@ -136,14 +146,20 @@ public:
         bytes[text.Size()] = '\0';
         const size_t entryIndex = m_entryCount;
         const size_t bucketIndex = static_cast<size_t>(hash) & (m_bucketCount - 1);
-        Entry& entry = m_entries[entryIndex];
-        entry.bytes = bytes;
-        entry.length = text.Size();
-        entry.hash = hash;
-        entry.nextPlusOne = m_buckets[bucketIndex];
+        uint64_t publishedInstanceId = 0;
+        uint32_t publishedGeneration = 0;
+        LockLiveRegistry();
+        Entry* entryPtr = ::new (static_cast<void*>(m_entries + entryIndex)) Entry{};
+        entryPtr->bytes = bytes;
+        entryPtr->length = text.Size();
+        entryPtr->hash = hash;
+        entryPtr->nextPlusOne = m_buckets[bucketIndex];
         m_buckets[bucketIndex] = static_cast<uint32_t>(entryIndex + 1);
         ++m_entryCount;
-        outName = StringName(this, static_cast<uint32_t>(entryIndex + 1), m_instanceId, m_generation);
+        publishedInstanceId = m_instanceId;
+        publishedGeneration = m_generation;
+        UnlockLiveRegistry();
+        outName = StringName(this, static_cast<uint32_t>(entryIndex + 1), publishedInstanceId, publishedGeneration);
         return true;
     }
 
@@ -187,8 +203,23 @@ public:
     [[nodiscard]] AllocatorContext GetAllocator() const noexcept { return m_allocator; }
 
     void Clear() noexcept {
+        LockLiveRegistry();
+        const size_t oldCount = m_entryCount;
+        m_entryCount = 0;
+        if (m_buckets != nullptr) {
+            memset(m_buckets, 0, m_bucketCount * sizeof(uint32_t));
+        }
+        if (m_instanceId != 0) {
+            if (m_generation == UINT32_MAX) {
+                m_instanceId = NextAllocatorInstanceId();
+                m_generation = 1;
+            } else {
+                ++m_generation;
+            }
+        }
+        UnlockLiveRegistry();
         if (m_entries != nullptr) {
-            for (size_t i = 0; i < m_entryCount; ++i) {
+            for (size_t i = 0; i < oldCount; ++i) {
                 Entry& entry = m_entries[i];
                 if (entry.bytes != nullptr) {
                     if (m_allocator.IsValid()) {
@@ -201,46 +232,43 @@ public:
                 }
             }
         }
-        if (m_buckets != nullptr) {
-            memset(m_buckets, 0, m_bucketCount * sizeof(uint32_t));
-        }
-        m_entryCount = 0;
-        if (m_instanceId != 0) {
-            if (m_generation == UINT32_MAX) {
-                m_instanceId = NextAllocatorInstanceId();
-                m_generation = 1;
-            } else {
-                ++m_generation;
-            }
-        }
     }
 
     void Release() noexcept {
         Clear();
-        if (m_entries != nullptr) {
-            if (m_allocator.IsValid()) {
-                size_t bytes = 0;
-                if (CheckByteSize(m_entryCapacity, sizeof(Entry), bytes)) {
-                    m_allocator.DeallocateRaw(m_entries, bytes, alignof(Entry));
-                }
-            }
-            m_entries = nullptr;
-        }
-        if (m_buckets != nullptr) {
-            if (m_allocator.IsValid()) {
-                size_t bytes = 0;
-                if (CheckByteSize(m_bucketCount, sizeof(uint32_t), bytes)) {
-                    m_allocator.DeallocateRaw(m_buckets, bytes, alignof(uint32_t));
-                }
-            }
-            m_buckets = nullptr;
-        }
+        LockLiveRegistry();
+        Entry* const oldEntries = m_entries;
+        const size_t oldEntryCapacity = m_entryCapacity;
+        uint32_t* const oldBuckets = m_buckets;
+        const size_t oldBucketCount = m_bucketCount;
+        m_entries = nullptr;
         m_entryCapacity = 0;
         m_entryCount = 0;
+        m_buckets = nullptr;
         m_bucketCount = 0;
+        UnlockLiveRegistry();
+        if (oldEntries != nullptr && m_allocator.IsValid()) {
+            size_t bytes = 0;
+            if (CheckByteSize(oldEntryCapacity, sizeof(Entry), bytes)) {
+                m_allocator.DeallocateRaw(oldEntries, bytes, alignof(Entry));
+            }
+        }
+        if (oldBuckets != nullptr && m_allocator.IsValid()) {
+            size_t bytes = 0;
+            if (CheckByteSize(oldBucketCount, sizeof(uint32_t), bytes)) {
+                m_allocator.DeallocateRaw(oldBuckets, bytes, alignof(uint32_t));
+            }
+        }
     }
 
 private:
+    friend class detail::LiveInternTableRegistry;
+
+    void RegisterLiveTable() noexcept;
+    void UnregisterLiveTable() noexcept;
+    static void LockLiveRegistry() noexcept;
+    static void UnlockLiveRegistry() noexcept;
+
     struct Entry {
         char* bytes = nullptr;
         size_t length = 0;
@@ -294,16 +322,20 @@ private:
         }
         Entry* newEntries = static_cast<Entry*>(storage);
         for (size_t i = 0; i < m_entryCount; ++i) {
-            newEntries[i] = m_entries[i];
+            ::new (static_cast<void*>(newEntries + i)) Entry(m_entries[i]);
         }
-        if (m_entries != nullptr) {
-            size_t oldBytes = 0;
-            if (CheckByteSize(m_entryCapacity, sizeof(Entry), oldBytes)) {
-                m_allocator.DeallocateRaw(m_entries, oldBytes, alignof(Entry));
-            }
-        }
+        LockLiveRegistry();
+        Entry* const oldEntries = m_entries;
+        const size_t oldCapacity = m_entryCapacity;
         m_entries = newEntries;
         m_entryCapacity = newCapacity;
+        UnlockLiveRegistry();
+        if (oldEntries != nullptr) {
+            size_t oldBytes = 0;
+            if (CheckByteSize(oldCapacity, sizeof(Entry), oldBytes)) {
+                m_allocator.DeallocateRaw(oldEntries, oldBytes, alignof(Entry));
+            }
+        }
         return true;
     }
 
@@ -318,22 +350,168 @@ private:
     size_t m_entryCount = 0;
     uint32_t* m_buckets = nullptr;
     size_t m_bucketCount = 0;
+    StringInternTable* m_registryPrev = nullptr;
+    StringInternTable* m_registryNext = nullptr;
+    bool m_registered = false;
 };
 
-inline StringView StringName::View() const noexcept {
-    if (m_table == nullptr || m_indexPlusOne == 0 || m_tableInstanceId != m_table->InstanceId() ||
-        m_tableGeneration != m_table->Generation()) {
-        return StringView();
+namespace detail {
+
+// Zero-allocation intrusive registry of live StringInternTable instances so
+// StringName::View() and StringName::Hash() never dereference a destroyed table.
+class LiveInternTableRegistry {
+public:
+    constexpr LiveInternTableRegistry() noexcept = default;
+
+    [[nodiscard]] static LiveInternTableRegistry& Instance() noexcept {
+        static LiveInternTableRegistry registry;
+        return registry;
     }
-    return m_table->EntryView(m_indexPlusOne);
+
+    void Register(StringInternTable* table) noexcept {
+        if (table == nullptr || table->m_instanceId == 0) {
+            return;
+        }
+        Lock();
+        table->m_registryPrev = nullptr;
+        table->m_registryNext = m_head;
+        if (m_head != nullptr) {
+            m_head->m_registryPrev = table;
+        }
+        m_head = table;
+        table->m_registered = true;
+        Unlock();
+    }
+
+    void Unregister(StringInternTable* table) noexcept {
+        if (table == nullptr) {
+            return;
+        }
+        Lock();
+        if (table->m_registered) {
+            if (table->m_registryPrev != nullptr) {
+                table->m_registryPrev->m_registryNext = table->m_registryNext;
+            } else {
+                m_head = table->m_registryNext;
+            }
+            if (table->m_registryNext != nullptr) {
+                table->m_registryNext->m_registryPrev = table->m_registryPrev;
+            }
+            table->m_registryPrev = nullptr;
+            table->m_registryNext = nullptr;
+            table->m_registered = false;
+        }
+        Unlock();
+    }
+
+    [[nodiscard]] StringView LookupEntryView(const StringInternTable* table, uint64_t instanceId,
+                                             uint32_t generation, uint32_t indexPlusOne) noexcept {
+        if (table == nullptr || instanceId == 0 || indexPlusOne == 0) {
+            return StringView();
+        }
+        const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(table);
+        StringView result;
+        Lock();
+        for (const StringInternTable* cur = m_head; cur != nullptr; cur = cur->m_registryNext) {
+            if (reinterpret_cast<uintptr_t>(cur) == targetAddr) {
+                if (cur->m_instanceId == instanceId && cur->m_generation == generation) {
+                    result = cur->EntryView(indexPlusOne);
+                }
+                break;
+            }
+        }
+        Unlock();
+        return result;
+    }
+
+    [[nodiscard]] uint64_t LookupEntryHash(const StringInternTable* table, uint64_t instanceId,
+                                           uint32_t generation, uint32_t indexPlusOne) noexcept {
+        if (table == nullptr || instanceId == 0 || indexPlusOne == 0) {
+            return 0;
+        }
+        const uintptr_t targetAddr = reinterpret_cast<uintptr_t>(table);
+        uint64_t result = 0;
+        Lock();
+        for (const StringInternTable* cur = m_head; cur != nullptr; cur = cur->m_registryNext) {
+            if (reinterpret_cast<uintptr_t>(cur) == targetAddr) {
+                if (cur->m_instanceId == instanceId && cur->m_generation == generation) {
+                    result = cur->EntryHash(indexPlusOne);
+                }
+                break;
+            }
+        }
+        Unlock();
+        return result;
+    }
+
+    void Lock() noexcept {
+        uint32_t spins = 1u;
+        while (m_locked.exchange(true, std::memory_order_acquire)) {
+            do {
+                for (uint32_t i = 0; i < spins; ++i) {
+                    CpuPause();
+                }
+                if (spins < 64u) {
+                    spins <<= 1u;
+                }
+            } while (m_locked.load(std::memory_order_relaxed));
+        }
+    }
+
+    void Unlock() noexcept { m_locked.store(false, std::memory_order_release); }
+
+private:
+    static void CpuPause() noexcept {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+        __builtin_ia32_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__aarch64__) || defined(__arm__))
+        __asm__ __volatile__("yield" ::: "memory");
+#else
+        volatile uint32_t sink = 0u;
+        (void)sink;
+#endif
+    }
+
+    std::atomic<bool> m_locked{false};
+    StringInternTable* m_head = nullptr;
+};
+
+} // namespace detail
+
+inline void StringInternTable::RegisterLiveTable() noexcept {
+    detail::LiveInternTableRegistry::Instance().Register(this);
+}
+
+inline void StringInternTable::UnregisterLiveTable() noexcept {
+    detail::LiveInternTableRegistry::Instance().Unregister(this);
+}
+
+inline void StringInternTable::LockLiveRegistry() noexcept {
+    detail::LiveInternTableRegistry::Instance().Lock();
+}
+
+inline void StringInternTable::UnlockLiveRegistry() noexcept {
+    detail::LiveInternTableRegistry::Instance().Unlock();
+}
+
+inline StringView StringName::View() const noexcept {
+    return detail::LiveInternTableRegistry::Instance().LookupEntryView(m_table, m_tableInstanceId,
+                                                                       m_tableGeneration, m_indexPlusOne);
 }
 
 inline uint64_t StringName::Hash() const noexcept {
-    if (m_table == nullptr || m_indexPlusOne == 0 || m_tableInstanceId != m_table->InstanceId() ||
-        m_tableGeneration != m_table->Generation()) {
-        return 0;
-    }
-    return m_table->EntryHash(m_indexPlusOne);
+    return detail::LiveInternTableRegistry::Instance().LookupEntryHash(m_table, m_tableInstanceId,
+                                                                       m_tableGeneration, m_indexPlusOne);
+}
+
+// HashKey support for StringName. Template form avoids redefinition with the
+// legacy non-template overload in reflection/registry/type_info.hpp while still
+// being found by ADL for FlatHashMap<StringName, V>. Keys stored in a
+// FlatHashMap<StringName, V> must outlive map lookup/removal (their owning
+// StringInternTable must remain alive and not be cleared while queried).
+template <typename T, std::enable_if_t<std::is_same_v<T, StringName>, int> = 0>
+[[nodiscard]] inline uint64_t HashKey(const T& name) noexcept {
+    return name.IsValid() ? name.Hash() : 0;
 }
 
 } // namespace nova

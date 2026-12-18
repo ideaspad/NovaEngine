@@ -13,7 +13,7 @@ void PokeTag(Variant& variant, uint8_t tag) noexcept {
     reinterpret_cast<unsigned char*>(&variant)[0] = tag;
 }
 
-std::uint8_t ReadTag(const Variant& variant) noexcept {
+uint8_t ReadTag(const Variant& variant) noexcept {
     return reinterpret_cast<const unsigned char*>(&variant)[0];
 }
 
@@ -181,6 +181,14 @@ void Val01FixedLayoutAndTagValidation(TestContext& context) {
     Variant invalidStringName;
     invalidStringName.SetStringName(StringName());
     NOVA_CHECK(context, invalidStringName.Validate().IsErr());
+    // Copying an invalid StringName must preserve its invalid StringName state rather than silently degrading to Nil.
+    Variant copiedInvalidStringName(invalidStringName);
+    NOVA_CHECK(context, copiedInvalidStringName.Type() == VariantType::StringName &&
+                            copiedInvalidStringName.Validate().IsErr());
+    Variant assignedInvalidStringName = Variant::FromInt64(1);
+    assignedInvalidStringName = invalidStringName;
+    NOVA_CHECK(context, assignedInvalidStringName.Type() == VariantType::StringName &&
+                            assignedInvalidStringName.Validate().IsErr());
     invalidStringName.SetNil();
     CallableRef badCallable{};
     NOVA_CHECK(context, Variant::FromCallable(badCallable).Validate().IsErr());
@@ -266,161 +274,203 @@ void Val02NonTrivialOwnershipAndFailurePreservation(TestContext& context) {
         NOVA_CHECK(context, allocator.ActiveBlocks() == 2);
         NOVA_CHECK(context, value.TrySetString(allocator.Context(), StringView("replaced")));
         NOVA_CHECK(context, value.AsStringView() == StringView("replaced") && allocator.ActiveBlocks() == 2);
+        // Self-aliasing TrySetString must read old view before releasing old payload.
+        NOVA_CHECK(context, value.TrySetString(allocator.Context(), value.AsStringView()));
+        NOVA_CHECK(context, value.AsStringView() == StringView("replaced") && value.StringUseCount() == 1 &&
+                               allocator.ActiveBlocks() == 2);
+        // TEXT-02 normalizes null data to an empty view. An allocation failure must
+        // preserve the previous payload, and a retry must yield a valid empty string.
+        allocator.FailNext();
+        NOVA_CHECK(context, !value.TrySetString(allocator.Context(), StringView(nullptr, 4)));
+        NOVA_CHECK(context, value.AsStringView() == StringView("replaced") && allocator.ActiveBlocks() == 2);
+        allocator.AllowAll();
+        NOVA_CHECK(context, value.TrySetString(allocator.Context(), StringView(nullptr, 4)));
+        NOVA_CHECK(context, value.Type() == VariantType::String && value.AsStringView().IsEmpty() &&
+                               value.Validate().IsOk() && value.StringUseCount() == 1);
     }
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
 }
 
-void Val03ConversionMatrix(TestContext& context) {
+#if defined(__clang__) || defined(__GNUC__)
+#define NOVA_TEST_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_TEST_NOINLINE __declspec(noinline)
+#else
+#define NOVA_TEST_NOINLINE
+#endif
+
+NOVA_TEST_NOINLINE void Val03Part1IdentityAndNumeric(TestContext& context, TestAllocator& stringAllocator,
+                                                     StringName interned) {
+    const ReflectionEntityRef reference{0x0000000000010001ULL, ReflectionEntityHandle{7, 3}};
+    const CallableRef callable{reference, 42, 9};
+    Variant stringValue;
+    NOVA_CHECK(context, stringValue.TrySetString(stringAllocator.Context(), StringView("hello")));
+    Variant sources[15];
+    sources[0] = Variant();
+    sources[1] = Variant::FromBool(true);
+    sources[2] = Variant::FromInt64(-42);
+    sources[3] = Variant::FromFloat64(3.5);
+    sources[4] = Variant::FromVec2(Vec2(1.5f, -2.5f));
+    sources[5] = Variant::FromVec3(Vec3{1.0f, 2.0f, 3.0f});
+    sources[6] = Variant::FromVec4(Vec4{1.0f, 2.0f, 3.0f, 4.0f});
+    sources[7] = Variant::FromQuat(Quat{0.0f, 0.0f, 0.0f, 1.0f});
+    sources[8] = Variant::FromColor(Color{0.25f, 0.5f, 0.75f, 1.0f});
+    sources[9] = Variant::FromRect2(Rect2(Vec2(1.0f, 2.0f), Vec2(3.0f, 4.0f)));
+    sources[10] = Variant::FromEntityHandle(ReflectionEntityHandle{7, 3});
+    sources[11] = Variant::FromAssetHandle(AssetHandle{99});
+    sources[12] = Variant::FromStringName(interned);
+    sources[13] = stringValue;
+    sources[14] = Variant::FromCallable(callable);
+    for (size_t i = 0; i < 15; ++i) {
+        NOVA_CHECK(context, sources[i].Validate().IsOk());
+        Variant converted;
+        const Result<void> result =
+                sources[i].TryConvertTo(sources[i].Type(), stringAllocator.Context(), converted);
+        NOVA_CHECK(context, result.IsOk() && converted.Validate().IsOk());
+        NOVA_CHECK(context, SameValue(converted, sources[i]));
+    }
+    NOVA_CHECK(context, sources[13].StringUseCount() == 2);
+    NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 2);
+    sources[13].SetNil();
+    NOVA_CHECK(context, stringValue.StringUseCount() == 1 && stringAllocator.ActiveBlocks() == 2);
+    stringValue.SetNil();
+    NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
+}
+
+NOVA_TEST_NOINLINE void Val03Part2CrossConversions(TestContext& context, TestAllocator& stringAllocator,
+                                                   StringName interned) {
+    const Variant yes = Variant::FromBool(true);
+    const Variant no = Variant::FromBool(false);
+    Variant out;
+    NOVA_CHECK(context, yes.TryConvertTo(VariantType::Int64, stringAllocator.Context(), out).IsOk());
+    int64_t integer = 0;
+    NOVA_CHECK(context, out.TryGetInt64(integer) && integer == 1);
+    NOVA_CHECK(context, no.TryConvertTo(VariantType::Int64, stringAllocator.Context(), out).IsOk());
+    NOVA_CHECK(context, out.TryGetInt64(integer) && integer == 0);
+    NOVA_CHECK(context, yes.TryConvertTo(VariantType::Float64, stringAllocator.Context(), out).IsOk());
+    double floating = 0.0;
+    NOVA_CHECK(context, out.TryGetFloat64(floating) && floating == 1.0);
+    NOVA_CHECK(context, no.TryConvertTo(VariantType::Float64, stringAllocator.Context(), out).IsOk());
+    NOVA_CHECK(context, out.TryGetFloat64(floating) && floating == 0.0);
+
+    NOVA_CHECK(context, Variant::FromInt64(0).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
+    bool boolean = true;
+    NOVA_CHECK(context, out.TryGetBool(boolean) && !boolean);
+    NOVA_CHECK(context, Variant::FromInt64(1).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
+    NOVA_CHECK(context, out.TryGetBool(boolean) && boolean);
+    ExpectRejected(context, Variant::FromInt64(2), VariantType::Bool, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromInt64(-1), VariantType::Bool, stringAllocator.Context());
+
+    const int64_t exactInts[] = {0, 1, -1, 9007199254740992LL, 9007199254740994LL,
+                                 std::numeric_limits<int64_t>::min()};
+    for (size_t i = 0; i < sizeof(exactInts) / sizeof(exactInts[0]); ++i) {
+        const Result<void> result =
+                Variant::FromInt64(exactInts[i]).TryConvertTo(VariantType::Float64, stringAllocator.Context(), out);
+        NOVA_CHECK(context, result.IsOk() && out.Type() == VariantType::Float64 && out.TryGetFloat64(floating) &&
+                               floating == static_cast<double>(exactInts[i]));
+    }
+    ExpectRejected(context, Variant::FromInt64(9007199254740993LL), VariantType::Float64,
+                   stringAllocator.Context());
+    ExpectRejected(context, Variant::FromInt64(std::numeric_limits<int64_t>::max()), VariantType::Float64,
+                   stringAllocator.Context());
+
+    const double exactDoubles[] = {0.0, -0.0, 42.0, -42.0, 9007199254740992.0};
+    for (size_t i = 0; i < sizeof(exactDoubles) / sizeof(exactDoubles[0]); ++i) {
+        const Result<void> result =
+                Variant::FromFloat64(exactDoubles[i]).TryConvertTo(VariantType::Int64, stringAllocator.Context(), out);
+        NOVA_CHECK(context, result.IsOk() && out.Type() == VariantType::Int64 && out.TryGetInt64(integer) &&
+                               static_cast<double>(integer) == exactDoubles[i]);
+    }
+    ExpectRejected(context, Variant::FromFloat64(1.5), VariantType::Int64, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(-0.25), VariantType::Int64, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(1e20), VariantType::Int64, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(-1e20), VariantType::Int64, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(std::numeric_limits<double>::quiet_NaN()), VariantType::Int64,
+                   stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(std::numeric_limits<double>::infinity()), VariantType::Int64,
+                   stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(-std::numeric_limits<double>::infinity()), VariantType::Int64,
+                   stringAllocator.Context());
+
+    NOVA_CHECK(context, Variant::FromFloat64(0.0).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
+    NOVA_CHECK(context, out.TryGetBool(boolean) && !boolean);
+    NOVA_CHECK(context, Variant::FromFloat64(1.0).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
+    NOVA_CHECK(context, out.TryGetBool(boolean) && boolean);
+    ExpectRejected(context, Variant::FromFloat64(0.5), VariantType::Bool, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(2.0), VariantType::Bool, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromFloat64(-1.0), VariantType::Bool, stringAllocator.Context());
+
+    const Result<void> nameToString =
+            Variant::FromStringName(interned).TryConvertTo(VariantType::String, stringAllocator.Context(), out);
+    NOVA_CHECK(context, nameToString.IsOk() && out.Type() == VariantType::String &&
+                           out.AsStringView() == StringView("Player") && out.StringUseCount() == 1 &&
+                           stringAllocator.ActiveBlocks() == 2);
+    // In-place self-conversion (this == &out) must not alias/UAF.
+    Variant selfName = Variant::FromStringName(interned);
+    NOVA_CHECK(context, selfName.TryConvertTo(VariantType::String, stringAllocator.Context(), selfName).IsOk());
+    NOVA_CHECK(context, selfName.Type() == VariantType::String && selfName.AsStringView() == StringView("Player"));
+    NOVA_CHECK(context, selfName.TryConvertTo(VariantType::String, stringAllocator.Context(), selfName).IsOk());
+    NOVA_CHECK(context, selfName.Type() == VariantType::String && selfName.AsStringView() == StringView("Player") &&
+                           selfName.StringUseCount() == 1);
+    selfName.SetNil();
+    out.SetNil();
+    NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
+    Variant beforeName = Variant::FromInt64(555);
+    stringAllocator.FailNext();
+    const Result<void> failedName =
+            Variant::FromStringName(interned).TryConvertTo(VariantType::String, stringAllocator.Context(), beforeName);
+    NOVA_CHECK(context, failedName.IsErr() && failedName.Code() == ErrorCode::OutOfMemory);
+    NOVA_CHECK(context, beforeName.Type() == VariantType::Int64 && beforeName.TryGetInt64(integer) && integer == 555);
+    NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
+    stringAllocator.AllowAll();
+}
+
+NOVA_TEST_NOINLINE void Val03Part3RejectionsAndFactories(TestContext& context, TestAllocator& stringAllocator) {
+    double floating = 0.0;
+    Variant text;
+    NOVA_CHECK(context, text.TrySetString(stringAllocator.Context(), StringView("text")));
+    ExpectRejected(context, text, VariantType::StringName, stringAllocator.Context());
+    ExpectRejected(context, text, VariantType::Int64, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromInt64(3), VariantType::Vec2, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromVec2(Vec2(1.0f, 2.0f)), VariantType::Float64, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromEntityHandle(ReflectionEntityHandle{7, 3}), VariantType::AssetHandle,
+                   stringAllocator.Context());
+    ExpectRejected(context, Variant::FromInt64(1), VariantType::Array, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromInt64(1), VariantType::Dictionary, stringAllocator.Context());
+    ExpectRejected(context, Variant::FromInt64(1), static_cast<VariantType>(250), stringAllocator.Context());
+    Variant invalidSource = Variant::FromInt64(1);
+    PokeTag(invalidSource, 250);
+    ExpectRejected(context, invalidSource, VariantType::Int64, stringAllocator.Context());
+    text.SetNil();
+    NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
+
+    const Result<Variant> converted =
+            Variant::Convert(Variant::FromInt64(5), VariantType::Float64, stringAllocator.Context());
+    NOVA_CHECK(context, converted.IsOk() && converted.Value().Type() == VariantType::Float64);
+    NOVA_CHECK(context, converted.IsOk() && converted.Value().TryGetFloat64(floating) && floating == 5.0);
+    const Result<Variant> rejected =
+            Variant::Convert(Variant::FromInt64(2), VariantType::Bool, stringAllocator.Context());
+    NOVA_CHECK(context, rejected.IsErr());
+    const Result<Variant> made =
+            Variant::TryFromString(stringAllocator.Context(), StringView("beta"));
+    NOVA_CHECK(context, made.IsOk() && made.Value().AsStringView() == StringView("beta"));
+    stringAllocator.FailNext();
+    const Result<Variant> failedString =
+            Variant::TryFromString(stringAllocator.Context(), StringView("won't fit"));
+    NOVA_CHECK(context, failedString.IsErr() && failedString.Code() == ErrorCode::OutOfMemory);
+    NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 2);
+}
+
+NOVA_TEST_NOINLINE void Val03ConversionMatrix(TestContext& context) {
     TestAllocator stringAllocator;
     {
         TestAllocator internAllocator;
         StringInternTable internTable(internAllocator.Context());
         StringName interned;
         NOVA_CHECK(context, internTable.TryIntern(StringView("Player"), interned));
-        const ReflectionEntityRef reference{0x0000000000010001ULL, ReflectionEntityHandle{7, 3}};
-        const CallableRef callable{reference, 42, 9};
-        Variant stringValue;
-        NOVA_CHECK(context, stringValue.TrySetString(stringAllocator.Context(), StringView("hello")));
-        Variant sources[15];
-        sources[0] = Variant();
-        sources[1] = Variant::FromBool(true);
-        sources[2] = Variant::FromInt64(-42);
-        sources[3] = Variant::FromFloat64(3.5);
-        sources[4] = Variant::FromVec2(Vec2(1.5f, -2.5f));
-        sources[5] = Variant::FromVec3(Vec3{1.0f, 2.0f, 3.0f});
-        sources[6] = Variant::FromVec4(Vec4{1.0f, 2.0f, 3.0f, 4.0f});
-        sources[7] = Variant::FromQuat(Quat{0.0f, 0.0f, 0.0f, 1.0f});
-        sources[8] = Variant::FromColor(Color{0.25f, 0.5f, 0.75f, 1.0f});
-        sources[9] = Variant::FromRect2(Rect2(Vec2(1.0f, 2.0f), Vec2(3.0f, 4.0f)));
-        sources[10] = Variant::FromEntityHandle(ReflectionEntityHandle{7, 3});
-        sources[11] = Variant::FromAssetHandle(AssetHandle{99});
-        sources[12] = Variant::FromStringName(interned);
-        sources[13] = stringValue;
-        sources[14] = Variant::FromCallable(callable);
-        for (size_t i = 0; i < 15; ++i) {
-            NOVA_CHECK(context, sources[i].Validate().IsOk());
-            Variant converted;
-            const Result<void> result =
-                    sources[i].TryConvertTo(sources[i].Type(), stringAllocator.Context(), converted);
-            NOVA_CHECK(context, result.IsOk() && converted.Validate().IsOk());
-            NOVA_CHECK(context, SameValue(converted, sources[i]));
-        }
-        NOVA_CHECK(context, sources[13].StringUseCount() == 2);
-        NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 2);
-        sources[13].SetNil();
-        NOVA_CHECK(context, stringValue.StringUseCount() == 1 && stringAllocator.ActiveBlocks() == 2);
-        stringValue.SetNil();
-        NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
-
-        const Variant yes = Variant::FromBool(true);
-        const Variant no = Variant::FromBool(false);
-        Variant out;
-        NOVA_CHECK(context, yes.TryConvertTo(VariantType::Int64, stringAllocator.Context(), out).IsOk());
-        int64_t integer = 0;
-        NOVA_CHECK(context, out.TryGetInt64(integer) && integer == 1);
-        NOVA_CHECK(context, no.TryConvertTo(VariantType::Int64, stringAllocator.Context(), out).IsOk());
-        NOVA_CHECK(context, out.TryGetInt64(integer) && integer == 0);
-        NOVA_CHECK(context, yes.TryConvertTo(VariantType::Float64, stringAllocator.Context(), out).IsOk());
-        double floating = 0.0;
-        NOVA_CHECK(context, out.TryGetFloat64(floating) && floating == 1.0);
-        NOVA_CHECK(context, no.TryConvertTo(VariantType::Float64, stringAllocator.Context(), out).IsOk());
-        NOVA_CHECK(context, out.TryGetFloat64(floating) && floating == 0.0);
-
-        NOVA_CHECK(context, Variant::FromInt64(0).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
-        bool boolean = true;
-        NOVA_CHECK(context, out.TryGetBool(boolean) && !boolean);
-        NOVA_CHECK(context, Variant::FromInt64(1).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
-        NOVA_CHECK(context, out.TryGetBool(boolean) && boolean);
-        ExpectRejected(context, Variant::FromInt64(2), VariantType::Bool, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromInt64(-1), VariantType::Bool, stringAllocator.Context());
-
-        const int64_t exactInts[] = {0, 1, -1, 9007199254740992LL, 9007199254740994LL,
-                                     std::numeric_limits<int64_t>::min()};
-        for (size_t i = 0; i < sizeof(exactInts) / sizeof(exactInts[0]); ++i) {
-            const Result<void> result =
-                    Variant::FromInt64(exactInts[i]).TryConvertTo(VariantType::Float64, stringAllocator.Context(), out);
-            NOVA_CHECK(context, result.IsOk() && out.Type() == VariantType::Float64 && out.TryGetFloat64(floating) &&
-                                   floating == static_cast<double>(exactInts[i]));
-        }
-        ExpectRejected(context, Variant::FromInt64(9007199254740993LL), VariantType::Float64,
-                       stringAllocator.Context());
-        ExpectRejected(context, Variant::FromInt64(std::numeric_limits<int64_t>::max()), VariantType::Float64,
-                       stringAllocator.Context());
-
-        const double exactDoubles[] = {0.0, -0.0, 42.0, -42.0, 9007199254740992.0};
-        for (size_t i = 0; i < sizeof(exactDoubles) / sizeof(exactDoubles[0]); ++i) {
-            const Result<void> result =
-                    Variant::FromFloat64(exactDoubles[i]).TryConvertTo(VariantType::Int64, stringAllocator.Context(), out);
-            NOVA_CHECK(context, result.IsOk() && out.Type() == VariantType::Int64 && out.TryGetInt64(integer) &&
-                                   static_cast<double>(integer) == exactDoubles[i]);
-        }
-        ExpectRejected(context, Variant::FromFloat64(1.5), VariantType::Int64, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(-0.25), VariantType::Int64, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(1e20), VariantType::Int64, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(-1e20), VariantType::Int64, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(std::numeric_limits<double>::quiet_NaN()), VariantType::Int64,
-                       stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(std::numeric_limits<double>::infinity()), VariantType::Int64,
-                       stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(-std::numeric_limits<double>::infinity()), VariantType::Int64,
-                       stringAllocator.Context());
-
-        NOVA_CHECK(context, Variant::FromFloat64(0.0).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
-        NOVA_CHECK(context, out.TryGetBool(boolean) && !boolean);
-        NOVA_CHECK(context, Variant::FromFloat64(1.0).TryConvertTo(VariantType::Bool, stringAllocator.Context(), out).IsOk());
-        NOVA_CHECK(context, out.TryGetBool(boolean) && boolean);
-        ExpectRejected(context, Variant::FromFloat64(0.5), VariantType::Bool, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(2.0), VariantType::Bool, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromFloat64(-1.0), VariantType::Bool, stringAllocator.Context());
-
-        const Result<void> nameToString =
-                Variant::FromStringName(interned).TryConvertTo(VariantType::String, stringAllocator.Context(), out);
-        NOVA_CHECK(context, nameToString.IsOk() && out.Type() == VariantType::String &&
-                               out.AsStringView() == StringView("Player") && out.StringUseCount() == 1 &&
-                               stringAllocator.ActiveBlocks() == 2);
-        out.SetNil();
-        NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
-        Variant beforeName = Variant::FromInt64(555);
-        stringAllocator.FailNext();
-        const Result<void> failedName =
-                Variant::FromStringName(interned).TryConvertTo(VariantType::String, stringAllocator.Context(), beforeName);
-        NOVA_CHECK(context, failedName.IsErr() && failedName.Code() == ErrorCode::OutOfMemory);
-        NOVA_CHECK(context, beforeName.Type() == VariantType::Int64 && beforeName.TryGetInt64(integer) && integer == 555);
-        NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
-        stringAllocator.AllowAll();
-
-        Variant text;
-        NOVA_CHECK(context, text.TrySetString(stringAllocator.Context(), StringView("text")));
-        ExpectRejected(context, text, VariantType::StringName, stringAllocator.Context());
-        ExpectRejected(context, text, VariantType::Int64, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromInt64(3), VariantType::Vec2, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromVec2(Vec2(1.0f, 2.0f)), VariantType::Float64, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromEntityHandle(ReflectionEntityHandle{7, 3}), VariantType::AssetHandle,
-                       stringAllocator.Context());
-        ExpectRejected(context, Variant::FromInt64(1), VariantType::Array, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromInt64(1), VariantType::Dictionary, stringAllocator.Context());
-        ExpectRejected(context, Variant::FromInt64(1), static_cast<VariantType>(250), stringAllocator.Context());
-        Variant invalidSource = Variant::FromInt64(1);
-        PokeTag(invalidSource, 250);
-        ExpectRejected(context, invalidSource, VariantType::Int64, stringAllocator.Context());
-        text.SetNil();
-        NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0);
-
-        const Result<Variant> converted =
-                Variant::Convert(Variant::FromInt64(5), VariantType::Float64, stringAllocator.Context());
-        NOVA_CHECK(context, converted.IsOk() && converted.Value().Type() == VariantType::Float64);
-        NOVA_CHECK(context, converted.IsOk() && converted.Value().TryGetFloat64(floating) && floating == 5.0);
-        const Result<Variant> rejected =
-                Variant::Convert(Variant::FromInt64(2), VariantType::Bool, stringAllocator.Context());
-        NOVA_CHECK(context, rejected.IsErr());
-        const Result<Variant> made =
-                Variant::TryFromString(stringAllocator.Context(), StringView("beta"));
-        NOVA_CHECK(context, made.IsOk() && made.Value().AsStringView() == StringView("beta"));
-        stringAllocator.FailNext();
-        const Result<Variant> failedString =
-                Variant::TryFromString(stringAllocator.Context(), StringView("won't fit"));
-        NOVA_CHECK(context, failedString.IsErr() && failedString.Code() == ErrorCode::OutOfMemory);
-        NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 2);
+        Val03Part1IdentityAndNumeric(context, stringAllocator, interned);
+        Val03Part2CrossConversions(context, stringAllocator, interned);
+        Val03Part3RejectionsAndFactories(context, stringAllocator);
     }
     NOVA_CHECK(context, stringAllocator.ActiveBlocks() == 0 && stringAllocator.ActiveBytes() == 0);
 }

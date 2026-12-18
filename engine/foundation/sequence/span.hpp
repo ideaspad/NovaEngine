@@ -1,5 +1,6 @@
 #pragma once
 
+#include <assert.h>
 #include <stddef.h>
 #include <type_traits>
 
@@ -24,9 +25,14 @@ public:
     [[nodiscard]] constexpr size_t Size() const noexcept { return m_size; }
     [[nodiscard]] constexpr size_t SizeBytes() const noexcept { return m_size * sizeof(T); }
     [[nodiscard]] constexpr bool IsEmpty() const noexcept { return m_size == 0; }
+    [[nodiscard]] constexpr T* begin() const noexcept { return m_data; }
+    [[nodiscard]] constexpr T* end() const noexcept { return m_data != nullptr ? m_data + m_size : nullptr; }
 
-    // Unchecked indexing. Callers must ensure index < Size().
-    [[nodiscard]] constexpr T& operator[](size_t index) const noexcept { return m_data[index]; }
+    // Checked in Debug builds. Callers must ensure index < Size().
+    [[nodiscard]] constexpr T& operator[](size_t index) const noexcept {
+        assert(index < m_size && "Span index out of bounds");
+        return m_data[index];
+    }
 
     [[nodiscard]] constexpr T* TryAccess(size_t index) const noexcept {
         if (index >= m_size) {

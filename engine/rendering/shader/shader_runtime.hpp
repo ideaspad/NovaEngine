@@ -10,7 +10,9 @@
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
 #include "sequence/span.hpp"
+#include "shader/material_binding.hpp"
 #include "shader/shader_artifact.hpp"
+#include "shader/shader_package.hpp"
 #include "shader/warmup_manifest.hpp"
 #include "text/string.hpp"
 #include "text/string_view.hpp"
@@ -30,6 +32,12 @@ struct ShaderLibraryConfig {
     MissingVariantPolicy missingPolicy = MissingVariantPolicy::StrictFail;
     StringView fallbackVariantKey{};
     bool verifyPayloadDigestOnLoad = true;
+    // Legacy WebGL2 callers default to Web. Android GLES3 must select its profile
+    // explicitly because NVSH uses the same ESSL family code for both targets.
+    rhi::GraphicsProfile graphicsProfile = rhi::GraphicsProfile::Invalid;
+    // Required for Metal mounts. Encoded major:minor:patch (16:8:8) from the target lock.
+    uint32_t metalMinIosVersion = 0;
+    uint32_t metalMslVersion = 0;
 };
 
 struct MountReport {
@@ -46,6 +54,64 @@ struct AcquiredShader {
     rhi::BackendType backend = rhi::BackendType::Null;
     bool fromCache = false;
     bool usedFallback = false;
+};
+
+using ShaderNowUsFn = double (*)() noexcept;
+
+struct NamedBundleBytes {
+    StringView bundlePath{};
+    Span<const uint8_t> bytes{};
+};
+
+// Separated timing breakdown per RFC-0013 §06 & RENDERING_ACCEPTANCE.md §2.4.
+struct PackageWarmupTimings {
+    double manifestParseUs = 0.0;
+    double moduleCreateUs = 0.0;
+    double programLinkUs = 0.0;
+    double fullPsoReadyUs = 0.0;
+    double firstDrawUs = 0.0;
+};
+
+struct PackageWarmupReport {
+    bool diskCacheCompatible = false;
+    bool diskCacheResetRequired = false;
+    uint32_t builtinPipelinesRequired = 0;
+    uint32_t builtinPipelinesReady = 0;
+    uint32_t projectPipelinesRequired = 0;
+    uint32_t projectPipelinesReady = 0;
+    uint32_t optionalPipelinesReady = 0;
+    uint32_t optionalPipelinesSkipped = 0;
+    uint32_t distinctPrograms = 0;
+    uint32_t modulesCreated = 0;
+    uint32_t modulesCached = 0;
+    uint32_t pipelinesCreated = 0;
+    uint32_t pipelinesCached = 0;
+    uint32_t failed = 0;
+    ErrorCode firstError = ErrorCode::Ok;
+    ShaderPackageErrorCode firstPackageError = ShaderPackageErrorCode::None;
+    PackageWarmupTimings timings{};
+};
+
+struct PipelineSinkResult {
+    rhi::RenderPipelineHandle handle{};
+    bool fromCache = false;
+    double createUs = 0.0;
+};
+
+// Non-owning sink connecting ShaderLibrary::WarmupPackageTier to the consolidated
+// RenderCore PipelineCache without adding an upward link dependency from nova_shader_runtime.
+struct PipelinePrewarmSink {
+    void* context = nullptr;
+    Result<rhi::PipelineLayoutHandle> (*resolveLayout)(
+            void* context,
+            const ShaderPackageManifest& manifest,
+            size_t pipelineIndex) noexcept = nullptr;
+    Result<PipelineSinkResult> (*getOrCreatePipeline)(
+            void* context,
+            const ShaderPackageManifest& manifest,
+            size_t pipelineIndex,
+            const rhi::RenderPipelineDesc& desc,
+            PackageLeaseToken lease) noexcept = nullptr;
 };
 
 struct WarmupReport {
@@ -108,6 +174,34 @@ public:
     [[nodiscard]] Result<MountReport> MountProjectBundle(
             Span<const uint8_t> bundleBytes, const WarmupManifest& expected) noexcept;
 
+    // Formal v2 atomic package mount: validates all NVSH bundles against the v2 manifest
+    // (rejecting BackendType::Auto, unknown versions, mismatched hashes/remaps), stages all
+    // bundles atomically (preserving live library & leases on error), and returns a live lease.
+    [[nodiscard]] Result<MountReport> MountPackageV2(
+            const ShaderPackageManifest& manifest,
+            Span<const NamedBundleBytes> bundles,
+            PackageLeaseToken* outLease = nullptr,
+            ShaderPackageDiagnostic* outDiag = nullptr) noexcept;
+
+    [[nodiscard]] Result<void> ReleasePackageLease(PackageLeaseToken lease) noexcept;
+    [[nodiscard]] bool IsLeaseLive(PackageLeaseToken lease) const noexcept;
+    [[nodiscard]] const LeaseRegistry& Leases() const noexcept { return m_leases; }
+
+    // Tiered v2 prewarm separating module creation, program link/PSO creation, and full PSO readiness.
+    // Selects highest declared slot count k fitting deviceLimits; legal-candidate driver failure
+    // fails closed with shader_device (never silently masked by lower k).
+    [[nodiscard]] Result<PackageWarmupReport> WarmupPackageTier(
+            const ShaderPackageManifest& manifest,
+            PackageLeaseToken lease,
+            WarmupTier maxTier,
+            StringView activeSceneId,
+            const rhi::Limits& deviceLimits,
+            const PipelinePrewarmSink& sink,
+            PackageWarmupReport* outReport = nullptr,
+            ShaderPackageDiagnostic* outDiag = nullptr,
+            ShaderNowUsFn nowUs = nullptr,
+            double manifestParseUs = 0.0) noexcept;
+
     [[nodiscard]] Result<AcquiredShader> AcquireVariant(
             StringView variantKey,
             rhi::ShaderStage expectedStage = rhi::ShaderStage::None) noexcept;
@@ -154,6 +248,9 @@ private:
     rhi::IDevice* m_device = nullptr;
     uint32_t m_deviceEpoch = 0;
     rhi::BackendType m_targetBackend = rhi::BackendType::Vulkan;
+    rhi::GraphicsProfile m_graphicsProfile = rhi::GraphicsProfile::Invalid;
+    uint32_t m_metalMinIosVersion = 0;
+    uint32_t m_metalMslVersion = 0;
     MissingVariantPolicy m_missingPolicy = MissingVariantPolicy::StrictFail;
     bool m_verifyPayloadDigestOnLoad = true;
     uint32_t m_gpuVendorId = 0;
@@ -164,6 +261,7 @@ private:
     String m_fallbackVariantKey;
     Array<ShaderArtifactBundle> m_bundles;
     Array<ModuleSlot> m_slots;
+    LeaseRegistry m_leases;
     ShaderRuntimeStats m_stats{};
     bool m_initialized = false;
 };

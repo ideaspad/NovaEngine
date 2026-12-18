@@ -900,7 +900,12 @@ uint64_t RunSuite04() noexcept {
         const UiContextHandle ctx = ui.CreateContext(StringView("ws04_ctx"), 1280, 720, 1.0f).Value();
         RegisterGameDataModel(kSuite, ui, ctx);
 
-        LocalizationServer locServer(alloc);
+        auto owner = MakeUnique<LocalizationServer>(alloc, alloc);
+        CHECK(kSuite, owner);
+        if (!owner) {
+            return 0u;
+        }
+        LocalizationServer& locServer = *owner;
         CHECK(kSuite, locServer.AddLocaleNode(StringView("en-US")).IsOk());
         CHECK(kSuite, locServer.AddLocaleNode(StringView("zh-CN")).IsOk());
         CHECK(kSuite, locServer.AddLocaleNode(StringView("ja-JP")).IsOk());
@@ -1359,7 +1364,7 @@ uint64_t RunSuite07() noexcept {
     return fp;
 }
 
-// ---- WSTACK-08: Same-frame multi-document new-glyph ReleaseTexture defers in-use texture safely ----
+// ---- WSTACK-08: Multi-document glyph uploads retain the in-flight texture and retire old buffers ----
 uint64_t RunSuite08() noexcept {
     const char* kSuite = "WSTACK-08";
     const uint64_t failBefore = g_failures;
@@ -1426,9 +1431,10 @@ uint64_t RunSuite08() noexcept {
         fx.device->CompleteSubmissionsUpTo(tok1.value);
         CHECK(kSuite, fx.device->IsComplete(tok1));
 
+        const UiRenderStats beforeModal = ui.GetRenderStats();
         // Frame 2: Push a modal popup introducing brand-new uncached glyphs into the same atlas page.
         // During RenderContext, HUD renders FIRST (referencing hudTex1 -> drawnInCurrentFrame=true),
-        // then the modal renders SECOND, triggering EnsurePageTexture -> ReleaseTexture(hudTex1).
+        // then the modal renders SECOND, triggering local uploads to the shared callback texture.
         const char* modalNewGlyphsRml =
             "<rml><head><link type=\"text/rcss\" href=\"theme_en.rcss\"/></head>"
             "<body><div id=\"modal_backdrop\" class=\"modal-backdrop\">"
@@ -1467,12 +1473,15 @@ uint64_t RunSuite08() noexcept {
             }
         }
         CHECK(kSuite, sawHudTex1InFrame2);
-        CHECK(kSuite, modalTex2.IsValid() && modalTex2 != hudTex1);
+        CHECK(kSuite, !modalTex2.IsValid());
+        CHECK(kSuite, ui.GetRenderStats().glyphPageDirtyUploadBytes > beforeModal.glyphPageDirtyUploadBytes);
+        CHECK(kSuite, ui.GetRenderStats().glyphPageFullRebuilds == beforeModal.glyphPageFullRebuilds);
         CHECK(kSuite, fx.device->GetTextureDesc(hudTex1).IsOk());
         CHECK(kSuite, ui.GetRenderStats().deferredPendingGeometries >= 1u);
 
         // Collecting with completed old token tok1 BEFORE Frame 2 submits MUST NOT destroy hudTex1!
-        CHECK(kSuite, ui.CollectDeferredDeletions(tok1) == 0u);
+        // Completed geometry buffers may retire independently of the still-live glyph texture.
+        reclaimedOnFrame2 = static_cast<uint32_t>(ui.CollectDeferredDeletions(tok1));
         CHECK(kSuite, fx.device->GetTextureDesc(hudTex1).IsOk());
 
         // Submit Frame 2 -> tok2; while tok2 is still in-flight, hudTex1 MUST remain alive!
@@ -1486,13 +1495,12 @@ uint64_t RunSuite08() noexcept {
         CHECK(kSuite, ui.CollectDeferredDeletions(tok1) == 0u);
         CHECK(kSuite, fx.device->GetTextureDesc(hudTex1).IsOk());
 
-        // Complete Frame 2 on GPU -> hudTex1 is now safely reclaimed with zero leaks!
+        // Complete Frame 2 on GPU. The shared glyph page remains alive through Frame 3.
         fx.device->CompleteSubmissionsUpTo(tok2.value);
         CHECK(kSuite, fx.device->IsComplete(tok2));
-        reclaimedOnFrame2 = static_cast<uint32_t>(ui.CollectDeferredDeletions(tok2));
+        reclaimedOnFrame2 += static_cast<uint32_t>(ui.CollectDeferredDeletions(tok2));
         CHECK(kSuite, reclaimedOnFrame2 >= 1u);
-        CHECK(kSuite, fx.device->GetTextureDesc(hudTex1).IsErr());
-        CHECK(kSuite, fx.device->GetTextureDesc(modalTex2).IsOk());
+        CHECK(kSuite, fx.device->GetTextureDesc(hudTex1).IsOk());
         CHECK(kSuite, ui.GetRenderStats().deferredPendingGeometries == 0u);
 
         // Frame 3: Render again after reclamation -> zero stale texture rejections, all draw textures live!
@@ -1530,7 +1538,7 @@ uint64_t RunSuite08() noexcept {
 
     if (g_failures == failBefore) {
         ++g_passedSuites;
-        printf("PASS %s same_frame_tex_deferred=1 reclaimed=%u live_tex_shutdown=%zu live_buf_shutdown=%zu fp=%016" PRIx64
+        printf("PASS %s stable_glyph_texture=1 reclaimed=%u live_tex_shutdown=%zu live_buf_shutdown=%zu fp=%016" PRIx64
                "\n",
                kSuite, reclaimedOnFrame2, liveTexturesAfterShutdown, liveBuffersAfterShutdown, fp);
     }
@@ -1697,27 +1705,25 @@ uint64_t RunSuite09() noexcept {
 }
 
 #include "c16_suites.hpp"
+#include "wp09_suites.hpp"
 
 } // namespace
 
 int main() {
     uint64_t overallFp = kFnvOffset;
-    overallFp = FoldU64(overallFp, RunSuite01());
-    overallFp = FoldU64(overallFp, RunSuite02());
-    overallFp = FoldU64(overallFp, RunSuite03());
-    overallFp = FoldU64(overallFp, RunSuite04());
-    overallFp = FoldU64(overallFp, RunSuite05());
-    overallFp = FoldU64(overallFp, RunSuite06());
-    overallFp = FoldU64(overallFp, RunSuite07());
-    overallFp = FoldU64(overallFp, RunSuite08());
-    overallFp = FoldU64(overallFp, RunSuite09());
-    overallFp = FoldU64(overallFp, nova_c16_tests::RunSuite10());
-    overallFp = FoldU64(overallFp, nova_c16_tests::RunSuite11());
-    overallFp = FoldU64(overallFp, nova_c16_tests::RunSuite12());
-    overallFp = FoldU64(overallFp, nova_c16_tests::RunSuite13());
+    // Isolate suite frames on the default WASM stack. Inlining all fixtures into main
+    // otherwise leaves insufficient space for RmlUi's nested stylesheet number parsing.
+    constexpr uint64_t (*suites[])() noexcept = {
+        RunSuite01, RunSuite02, RunSuite03, RunSuite04, RunSuite05, RunSuite06, RunSuite07, RunSuite08, RunSuite09,
+        nova_c16_tests::RunSuite10, nova_c16_tests::RunSuite11, nova_c16_tests::RunSuite12, nova_c16_tests::RunSuite13,
+        nova_wp09_tests::RunSuite14, nova_wp09_tests::RunSuite15, nova_wp09_tests::RunSuite16, nova_wp09_tests::RunSuite17
+    };
+    for (auto runSuite : suites) {
+        overallFp = FoldU64(overallFp, runSuite());
+    }
 
-    printf("UI_WINDOW_STACK_TESTS suites=%d/13 checks=%" PRIu64 " failures=%" PRIu64
+    printf("UI_WINDOW_STACK_TESTS suites=%d/17 checks=%" PRIu64 " failures=%" PRIu64
            " allocs=%" PRIu64 "/%" PRIu64 " leaks=%" PRIu64 " overall_fp=%016" PRIx64 "\n",
            g_passedSuites, g_checks, g_failures, g_totalAllocs, g_totalDeallocs, g_totalLeaks, overallFp);
-    return (g_failures == 0u && g_passedSuites == 13 && g_totalLeaks == 0u) ? 0 : 1;
+    return (g_failures == 0u && g_passedSuites == 17 && g_totalLeaks == 0u) ? 0 : 1;
 }

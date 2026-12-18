@@ -1,0 +1,127 @@
+#include "native_package.hpp"
+#include "png_decoder_2d.hpp"
+#include "runtime_app.hpp"
+#include "runtime2d_nano_aot_host.hpp"
+
+namespace nova::native {
+namespace {
+using namespace nova::runtime2d;
+web_r2d::NanoAotScriptHost2D host;
+AllocatorContext memory{};
+enum class Phase { Empty, Prepared, Loading, Ready };
+Phase phase = Phase::Empty;
+Error lastError{};
+
+template <size_t N> StringView Text(const uint8_t (&data)[N]) noexcept {
+    return {reinterpret_cast<const char*>(data), N};
+}
+
+{{STATIC_CONTENT}}
+
+bool Check(Result<void> result) noexcept {
+    if (!result) {
+        lastError = result.GetError();
+        return false;
+    }
+    return true;
+}
+
+[[maybe_unused]] Result<void> RegisterImage(Runtime2DApp& app, uint64_t id, uint32_t width, uint32_t height,
+                                    bool premultiplied, Span<const uint8_t> bytes) noexcept {
+    auto decoded = runtime2d::detail::DecodePngRGBA8(memory, bytes);
+    if (!decoded) {
+        return decoded.GetError();
+    }
+    if (decoded.Value().width != width || decoded.Value().height != height) {
+        return Error{ErrorCode::InvalidArgument, "NativePackage", "decoded atlas dimensions differ"};
+    }
+    return app.RegisterProjectTextureRGBA8(id, width, height, decoded.Value().rgba.AsSpan(), premultiplied);
+}
+
+bool BindSchema() noexcept {
+    if (!{{FROZEN_FIELD_SCHEMA_HAS}}) {
+        return true;
+    }
+    constexpr ScriptFieldDesc fields[] = { {{FROZEN_FIELD_SCHEMA_FIELDS_INIT}} };
+    constexpr uint64_t tombstones[] = { {{FROZEN_FIELD_SCHEMA_TOMBSTONES_INIT}} };
+    static_assert({{FROZEN_FIELD_SCHEMA_FIELD_COUNT}} <= kMaxScriptFields);
+    static_assert({{FROZEN_FIELD_SCHEMA_TOMBSTONE_COUNT}} <= kMaxScriptTombstones);
+    ScriptFieldSchemaDesc schema{};
+    schema.typeGuid = {{FROZEN_FIELD_SCHEMA_TYPE_GUID}};
+    schema.fieldCount = {{FROZEN_FIELD_SCHEMA_FIELD_COUNT}};
+    schema.tombstoneCount = {{FROZEN_FIELD_SCHEMA_TOMBSTONE_COUNT}};
+    for (uint32_t i = 0; i < schema.fieldCount; ++i) {
+        schema.fields[i] = fields[i];
+    }
+    for (uint32_t i = 0; i < schema.tombstoneCount; ++i) {
+        schema.tombstoneFieldIds[i] = tombstones[i];
+    }
+    return Check(host.BindFieldSchema(schema, StringView("{{API_SCHEMA_SHA256}}")));
+}
+} // namespace
+
+StringView Target() noexcept {
+    return "{{TARGET}}";
+}
+
+StringView Backend() noexcept {
+    return "{{GPU_BACKEND}}";
+}
+
+StringView BuildId() noexcept {
+    return "{{BUILD_ID}}";
+}
+
+Error PackageError() noexcept {
+    return lastError;
+}
+
+bool Prepare(runtime2d::ProjectConfig& config) noexcept {
+    lastError = {};
+    if (phase != Phase::Empty || !config.sessionId || !config.device ||
+        config.device->GetBackendType() != rhi::BackendType::{{DEVICE_BACKEND}} ||
+        config.scriptHost || config.simulation) {
+        lastError = Error{ErrorCode::InvalidArgument, "NativePackage", "invalid session, device or script host"};
+        return false;
+    }
+    if (!Check(host.Initialize(config.allocator)) ||
+        !Check(host.VerifyStaticProgramIdentity("{{AOT_PROGRAM_ID}}", "{{API_SCHEMA_SHA256}}", "{{AOT_PROGRAM_HASH}}")) ||
+        !host.CurrentVersion() || !BindSchema()) {
+        if (lastError.IsOk()) {
+            lastError = Error{ErrorCode::InvalidState, "NativePackage", "missing AOT program version"};
+        }
+        host.Shutdown();
+        return false;
+    }
+    memory = config.allocator;
+    config.runtimeMode = runtime2d::RuntimeMode::Runtime2D;
+    config.driverPolicy = runtime2d::DriverSelectionPolicy::ExplicitRequired;
+    config.simulationMode = runtime2d::SimulationMode::ScriptDriven;
+    config.simulationModeExplicit = true;
+    config.scriptHost = &host;
+    config.gameId = "{{GAME_ID}}";
+    config.buildId = "{{BUILD_ID}}";
+    config.requireExplicitSessionIdentity = true;
+    {{PREPARE_CONTENT}}
+    phase = Phase::Prepared;
+    return true;
+}
+
+bool Ready(runtime2d::Runtime2DApp& app) noexcept {
+    (void)app;
+    if (phase != Phase::Prepared) {
+        lastError = Error{ErrorCode::InvalidState, "NativePackage", "Ready requires a prepared session"};
+        return false;
+    }
+    phase = Phase::Loading;
+    {{REGISTER_CONTENT}}
+    phase = Phase::Ready;
+    return true;
+}
+
+void Shutdown() noexcept {
+    host.Shutdown();
+    memory = {};
+    phase = Phase::Empty;
+}
+} // namespace nova::native

@@ -26,8 +26,6 @@ add_library(nova_foundation STATIC "${NOVA_ROOT}/engine/foundation/nova_foundati
 target_include_directories(nova_foundation PUBLIC "${NOVA_ROOT}/engine/foundation")
 nova_apply_own_target_options(nova_foundation)
 
-add_subdirectory("${NOVA_ROOT}/engine/platform/core" platform_core)
-add_subdirectory("${NOVA_ROOT}/engine/kernel" kernel)
 add_subdirectory("${NOVA_ROOT}/engine/scene" scene)
 
 if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))

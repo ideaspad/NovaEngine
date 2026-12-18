@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "backends/null/null_device.hpp"
+#include "batch_frames2d.hpp"
 #include "batcher2d.hpp"
 #include "draw_types.hpp"
 #include "graphics2d.hpp"
@@ -576,6 +577,134 @@ inline bool ExecuteBreakAttributionMatrix(AllocatorContext alloc, BatchCaseRepor
     return exact;
 }
 
+inline bool ExecuteG09ContractAudit(AllocatorContext alloc) noexcept {
+    NullBatchFixture fx;
+    if (!fx.Create(alloc, 64u * 1024u, 64u * 1024u)) {
+        return false;
+    }
+    rhi::IDevice& dev = *fx.device.Get();
+    bool ok = true;
+
+    // 1. Device-aware SelectTextureSlotVariantForDevice (8 - 2 = 6 -> K=4; {8}-only -> UnsupportedPlatform).
+    const uint32_t pub48[2] = {4u, 8u};
+    render::TextureVariantSelection sel{};
+    ok = ok && render::SelectTextureSlotVariantForDevice(dev, 2u, Span<const uint32_t>(pub48, 2u), sel).IsOk() &&
+         sel.selectedK == 4u && sel.availableSlots == 6u;
+    const uint32_t pub8[1] = {8u};
+    render::TextureVariantSelection selFail{};
+    ok = ok && render::SelectTextureSlotVariantForDevice(dev, 2u, Span<const uint32_t>(pub8, 1u), selFail).Code() ==
+                   ErrorCode::UnsupportedPlatform;
+
+    // 2. Five real blend pipelines via CreateBlendPipelines2D.
+    const render::Instance2DVertexLayoutSpec instSpec = render::MakeInstance2DVertexLayout(0u);
+    rhi::RenderPipelineDesc baseDesc{};
+    baseDesc.label = StringView("Audit5Blend");
+    baseDesc.layout = fx.pipeLayout;
+    baseDesc.vertexShader = fx.vs;
+    baseDesc.fragmentShader = fx.fs;
+    baseDesc.vertexLayout = instSpec.Desc();
+    baseDesc.primitive.cullMode = rhi::CullMode::None;
+    render::BlendPipelineSet2D blends{};
+    ok = ok && render::CreateBlendPipelines2D(dev, baseDesc, rhi::Format::RGBA8Unorm, blends).IsOk() &&
+         blends.HasAll();
+
+    // 3. High-bit SDF rounded-rect packedFlags fidelity (16,777,232 vs 16,777,233) + A/B/A order.
+    render::Graphics2D g;
+    render::Batcher2D b;
+    ok = ok && g.Initialize(alloc, 128u, 32u, 32u).IsOk() && b.Initialize(alloc, 128u, 32u, 32u).IsOk();
+    g.SetDefaultPipelines(fx.instPipelineA, fx.meshPipeline);
+    g.SetDefaultSampler(fx.samplerA);
+
+    render::Instance2D sdf0{};
+    sdf0.x = 16.0f;
+    sdf0.y = 16.0f;
+    sdf0.sx = 20.0f;
+    sdf0.sy = 20.0f;
+    sdf0.packedFlags = render::PackInstanceFlags(0u, render::ShapeType2D::SDFRect, 0u,
+                                                 render::EncodeCornerRadius8_8(1.0f));
+    render::DrawSubmitOptions opt{};
+    opt.blendMode = 0u;
+    ok = ok && g.DrawInstances(fx.atlases[0], Span<const render::Instance2D>(&sdf0, 1u), opt).IsOk() &&
+         g.DrawInstances(fx.atlases[1], Span<const render::Instance2D>(&sdf0, 1u), opt).IsOk() &&
+         g.DrawInstances(fx.atlases[0], Span<const render::Instance2D>(&sdf0, 1u), opt).IsOk();
+
+    render::BatcherConfig bcfg{};
+    ok = ok && render::ApplyTextureVariantSelection(bcfg, sel).IsOk() && b.Compile(g, bcfg).IsOk();
+    ok = ok && b.Batches().Size() == 1u && b.UploadInstances().Size() == 3u &&
+         b.UploadInstances()[0].packedFlags == 16777232u && b.UploadInstances()[1].packedFlags == 16777233u &&
+         b.UploadInstances()[2].packedFlags == 16777232u;
+
+    // 4. Draw-only RecordDraws inside caller-owned render pass + dynamic command region sizing.
+    render::BatchSubmitConfig scfg{};
+    scfg.device = &dev;
+    scfg.colorTarget = fx.colorView;
+    scfg.targetExtent = fx.extent;
+    scfg.instanceGpuBuffer = fx.instanceBuf;
+    scfg.meshVertexGpuBuffer = fx.meshVertBuf;
+    scfg.meshIndex16GpuBuffer = fx.meshIdx16Buf;
+    scfg.meshIndex32GpuBuffer = fx.meshIdx32Buf;
+    scfg.uploadChunkBytes = 64u * 1024u;
+    ok = ok && b.Prepare(g, scfg).IsOk();
+
+    const auto cmdDesc = b.ComputeCommandRegionSize(16u, 0u, StringView("AuditG09"));
+    rhi::CommandEncoder enc;
+    ok = ok && cmdDesc.IsOk() && enc.Initialize(dev, alloc, cmdDesc.Value()).IsOk();
+    ok = ok && b.RecordDraws(enc).Code() == ErrorCode::InvalidState; // Must reject outside pass.
+    rhi::RenderPassColorAttachment att{};
+    att.view = fx.colorView;
+    att.loadOp = rhi::LoadOp::Clear;
+    att.storeOp = rhi::StoreOp::Store;
+    rhi::RenderPassDesc pdesc{};
+    pdesc.label = StringView("AuditG09Pass");
+    pdesc.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&att, 1u);
+    ok = ok && enc.BeginRenderPass(pdesc).IsOk();
+    const auto rec = b.RecordDraws(enc);
+    ok = ok && rec.IsOk() && rec.Value().drawCallsEncoded == 1u && enc.InRenderPass() && enc.PassCount() == 1u;
+    ok = ok && enc.EndRenderPass().IsOk();
+    enc.Abort();
+
+    // 5. Test 21 64-underlying-texture-per-pass cap (64 pass, 65th rejected with zero submit).
+    rhi::TextureHandle extraTex[65]{};
+    for (uint32_t i = 0u; i < 65u && ok; ++i) {
+        rhi::TextureDesc td{};
+        td.label = StringView("CapTex");
+        td.dimension = rhi::TextureDimension::Dim2D;
+        td.format = rhi::Format::RGBA8Unorm;
+        td.extent = rhi::Extent3D{4u, 4u, 1u};
+        td.mipLevels = 1u;
+        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+        const auto tr = dev.CreateTexture(td);
+        if (tr.IsErr()) {
+            ok = false;
+        } else {
+            extraTex[i] = tr.Value();
+        }
+    }
+    if (ok) {
+        g.BeginFrame();
+        const Rect2 rect(Vec2(0.0f, 0.0f), Vec2(8.0f, 8.0f));
+        for (uint32_t i = 0u; i < 64u && ok; ++i) {
+            ok = g.DrawImage(extraTex[i], rect, rect, 0.0f, 0.0f, 0xFFFFFFFFu).IsOk();
+        }
+        ok = ok && b.Compile(g, bcfg).IsOk() && b.Prepare(g, scfg).IsOk() && b.UniqueSampledTextureCount() == 64u;
+
+        // 65th distinct underlying texture MUST fail with OutOfCapacity and zero submit.
+        ok = ok && g.DrawImage(extraTex[64], rect, rect, 0.0f, 0.0f, 0xFFFFFFFFu).IsOk() && b.Compile(g, bcfg).IsOk();
+        const uint64_t drawsBefore = fx.device->Stats().drawCalls;
+        ok = ok && b.Prepare(g, scfg).Code() == ErrorCode::OutOfCapacity && b.Uploads().IsEmpty() &&
+             b.SubmitToDevice(g, scfg).Code() == ErrorCode::OutOfCapacity &&
+             fx.device->Stats().drawCalls == drawsBefore;
+    }
+    for (uint32_t i = 0u; i < 65u; ++i) {
+        if (extraTex[i].IsValid()) {
+            (void)dev.DestroyTexture(extraTex[i]);
+        }
+    }
+    (void)render::DestroyBlendPipelines2D(dev, blends);
+    fx.Destroy();
+    return ok;
+}
+
 inline bool RunSpecialABatchAudit(HeapAllocator& heap) noexcept {
     // Verify SelectTextureSlotVariant for K=4 on Tier 0 / Vulkan limits first.
     const uint32_t published[4] = {1u, 2u, 4u, 8u};
@@ -591,7 +720,7 @@ inline bool RunSpecialABatchAudit(HeapAllocator& heap) noexcept {
     constexpr uint32_t k2MiB = 2u * 1024u * 1024u;
 
     BatchCaseReport r{};
-    bool ok = true;
+    bool ok = ExecuteG09ContractAudit(alloc);
 
     // 1. Same-texture batching tiers: MUST all be <= 5 draw calls (1 draw @ 4MiB ring, 2 draws @ 2MiB for 50K)
     ok = ok && ExecuteSpriteBatchCase(alloc, "same_tex_1k_4m", 1000u, 1u, 4u, k4MiB, false, r) && r.draws == 1u &&

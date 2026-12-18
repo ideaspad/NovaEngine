@@ -1580,6 +1580,74 @@ bool RunNegativeBoundaryChecks() {
             return false;
         }
     }
+    // 4. WP-04 2D component pools: set/get/capturePrev/auto-retire on entity destroy.
+    {
+        WorldManager mgr(alloc.Context(), kSessionId, kHighWorldGenStart);
+        WorldKey wk = mgr.Create().Value();
+        SceneWorld* w = mgr.Find(wk);
+        if (!w || !w->Reserve2DComponents(8)) {
+            fprintf(stderr, "FAIL boundary: Reserve2DComponents\n");
+            return false;
+        }
+        EntityHandle e = w->Spawn({2, 1}, {10, {}}, Transform2D::Translation({4.0f, 8.0f})).Value();
+        MetaComponent meta{};
+        meta.kind = 7u;
+        meta.flags = 3u;
+        Sprite2DComponent sprite{};
+        sprite.textureAssetId = 99u;
+        sprite.blend = SpriteBlendMode2D::Additive;
+        EntityPropsComponent props{};
+        props.hp = 85;
+        props.rotation = 0.5f;
+        if (!w->SetMeta(e, meta) || !w->SetSprite2D(e, sprite) || !w->SetEntityProps(e, props) ||
+            !w->CapturePrevTransforms()) {
+            fprintf(stderr, "FAIL boundary: 2D component pool setup\n");
+            return false;
+        }
+        if (!w->GetMeta(e) || w->GetMeta(e)->kind != 7u || !w->GetSprite2D(e) ||
+            w->GetSprite2D(e)->textureAssetId != 99u || !w->GetEntityProps(e) || w->GetEntityProps(e)->hp != 85 ||
+            !w->GetPrevTransform2D(e) || !w->GetPrevTransform2D(e)->valid) {
+            fprintf(stderr, "FAIL boundary: 2D component readback mismatch\n");
+            return false;
+        }
+        if (!w->Destroy({wk, e}) || !w->Commit()) {
+            fprintf(stderr, "FAIL boundary: 2D entity destroy commit\n");
+            return false;
+        }
+        if (w->MetaPool().Size() != 0 || w->Sprite2DPool().Size() != 0 || w->EntityPropsPool().Size() != 0 ||
+            w->PrevTransform2DPool().Size() != 0) {
+            fprintf(stderr, "FAIL boundary: 2D components not retired on entity destroy\n");
+            return false;
+        }
+        // 5. WP-04 WorldManager concurrent WorldTicket slots (no overwrite).
+        WorldTicket t[4]{};
+        for (unsigned i = 0; i < 4; ++i) {
+            Result<WorldTicket> r = mgr.BeginWorldRequest(wk, i + 1u);
+            if (!r) {
+                fprintf(stderr, "FAIL boundary: BeginWorldRequest %u\n", i);
+                return false;
+            }
+            t[i] = r.Value();
+        }
+        if (mgr.ActiveWorldTicketCount(wk) != 4u) {
+            fprintf(stderr, "FAIL boundary: ActiveWorldTicketCount mismatch\n");
+            return false;
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!mgr.ValidateWorldTicket(t[i])) {
+                fprintf(stderr, "FAIL boundary: earlier WorldTicket overwritten\n");
+                return false;
+            }
+        }
+        if (!mgr.CancelWorldTicket(t[1]) || mgr.ValidateWorldTicket(t[1]) || !mgr.ConsumeWorldTicket(t[0]) ||
+            mgr.ActiveWorldTicketCount(wk) != 2u) {
+            fprintf(stderr, "FAIL boundary: WorldTicket cancel/consume mismatch\n");
+            return false;
+        }
+        if (!mgr.Stop(wk)) {
+            return false;
+        }
+    }
     if (alloc.ActiveCount() != 0 || alloc.ActiveBytes() != 0) {
         fprintf(stderr, "FAIL boundary: allocator leak\n");
         return false;

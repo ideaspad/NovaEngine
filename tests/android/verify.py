@@ -17,6 +17,8 @@ from build_apk import (AAPT, ABIS, ASSET_TAG, Build, D8, HOST, JAVA, JDK, LIB, L
                        ROOT, SDK, SIGNER, SOURCE, TOOLS, digest)
 
 EM = HOST / "emsdk/install/emscripten"
+if not (EM / "em++.py").is_file():
+    EM = HOST / "emsdk/upstream/emscripten"
 EMXX = [sys.executable, "-B", EM / "em++.py"]
 FORBIDDEN = (r"(?:vector|array|deque|(?:forward_)?list|(?:unordered_)?(?:multi)?(?:map|set)|"
              r"(?:priority_)?queue|stack|span|basic_string(?:_view)?|string(?:_view)?|tuple|pair|"
@@ -57,7 +59,8 @@ def audit_code(b, folder):
     archive_names = {p.name for p in archives}
     check(archive_names == required_archives and len(archives) == len(required_archives),
           f"unexpected archive set for {name}: {sorted(archive_names ^ required_archives)}")
-    symbols = b.run(name + "-archives", LLVM / "llvm-nm.exe", "-C", *archives)
+    nm = EM.parent / "bin/llvm-nm.exe" if name == "host" else LLVM / "llvm-nm.exe"
+    symbols = b.run(name + "-archives", nm, "-C", *archives)
     for marker in (
         "AndroidShell::Frame",
         "nova::render::Graphics2D::DrawRect",
@@ -106,9 +109,10 @@ def replay(log, late=False):
 
 def host(b):
     cache = b.out / "em-cache"
-    if (EM / "cache/sysroot/lib").is_dir():
-        shutil.copytree(EM / "cache/sysroot/lib", cache / "sysroot/lib")
-    b.env.update(EM_CONFIG=str(HOST / "emsdk/.emscripten"), EM_CACHE=str(cache), EMCC_CORES="2",
+    seed = Path(b.env.get("NOVA_EM_CACHE_SEED") or EM / "cache")
+    if seed.is_dir():
+        shutil.copytree(seed, cache, ignore=shutil.ignore_patterns("build", "*.lock"))
+    b.env.update(EM_CONFIG=b.env.get("EM_CONFIG") or str(HOST / "emsdk/.emscripten"), EM_CACHE=str(cache), EMCC_CORES="2",
                  PATH=os.pathsep.join([str(EM), str(EM.parent / "bin"), b.env["PATH"]]))
     cmake_file = EM / "cmake/Modules/Platform/Emscripten.cmake"
     folder = b.compile("host", HERE, [f"-DCMAKE_TOOLCHAIN_FILE={cmake_file.as_posix()}"],
@@ -728,8 +732,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--host-only", action="store_true", help="Run host replay and cold restart without APK/ADB")
-    parser.add_argument("--no-device", action="store_true", help="Audit packaged APK without ADB or device changes")
+    parser.add_argument("--no-device", action="store_true",
+                        help="Audit packaged APK without ADB or device changes (also NOVA_ANDROID_NO_DEVICE=1)")
     args = parser.parse_args()
+    no_device = os.environ.get("NOVA_ANDROID_NO_DEVICE", "").strip()
+    if no_device not in ("", "0", "1"):
+        parser.error("NOVA_ANDROID_NO_DEVICE must be 0 or 1")
     b = Build(args.output)
     result = {"platform": platform.platform(), "python": platform.python_version(), "cpp_sources": sources()}
     report = b.out / "verification.json"
@@ -742,7 +750,11 @@ def main():
             return
         b.build()
         result["apk"] = audit_apk(b)
-        result["devices"] = {"status": "not_run"} if args.no_device else deploy(b)
+        if args.no_device or no_device == "1":
+            result["devices"] = {"status": "not_run", "runtime": "unverified",
+                                 "reason": "--no-device" if args.no_device else "NOVA_ANDROID_NO_DEVICE=1"}
+        else:
+            result["devices"] = deploy(b)
         result["versions"] = {}
         for key, args in {
             "cmake": [b.cmake, "--version"], "ninja": [HOST / "ninja.exe", "--version"],

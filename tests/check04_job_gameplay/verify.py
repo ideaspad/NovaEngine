@@ -29,6 +29,7 @@ ALLOWED_ANGLE_HEADERS = {
     "jobs.hpp",
     "graph.hpp",
     "world/world.hpp",
+    "tick/timeline.hpp",
     "snapshot/snapshot.hpp",
     "atomic",
     "thread",

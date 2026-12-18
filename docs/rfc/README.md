@@ -1,5 +1,7 @@
 # 方案提议与评审
 
+[RFC-0015 Android Vulkan 1.1 兼容与验证](0015-android-vulkan11.md) 已采纳，关联 [ADR-0028](../adr/0028-android-vulkan11.md)。
+
 [RFC-0014 原生图形后端与工具链](0014-native-graphics.md) · 文档定稿 · Windows、Android、iOS 图形适配、制品和验收，关联 [ADR-0026](../adr/0026-native-graphics.md)。
 
 [RFC-0013 二维渲染架构整改与兼容迁移](0013-rendering-architecture.md) · 文档定稿 · [实施分包](../../specs/rendering-plan.md)和[验收矩阵](../engineering/RENDERING_ACCEPTANCE.md)已同步。G01 六项契约与技术规格同时交付。定稿表示设计完整，正式架构决定以 [ADR 登记册](../adr/README.md) 为准。

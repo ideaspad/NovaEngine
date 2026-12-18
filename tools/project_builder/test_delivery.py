@@ -15,7 +15,7 @@ if str(HERE) not in sys.path:
 import nova_build
 from nova_builder import pipeline
 from nova_builder.manifest import generate_release_checklist, validate_manifest
-from nova_builder.profiles import PLATFORM_POLICIES
+from nova_builder.profiles import PLATFORM_POLICIES, FEATURE_PROFILES
 
 
 class DeliveryTests(unittest.TestCase):
@@ -60,10 +60,11 @@ class DeliveryTests(unittest.TestCase):
         self.assertIsNone(delivery["templatePayload"])
 
     def test_unsupported_compile_requests_leave_staging_untouched(self):
-        requests = [(target, "release-2d-web-static", "unsupported_compile_target")
+        requests = [(target, next(name for name, spec in FEATURE_PROFILES.items() if target in spec["supportedTargets"]),
+                     "unsupported_compile_target")
                     for target in PLATFORM_POLICIES if target != "web"]
         requests.extend([
-            ("windows", "release-2d-web-static", "retired_target_adr0020"),
+            ("windows", "release-2d-web-static", "empty_target_profile_intersection"),
             ("minigame_wx", "release-2d-web-static", "retired_target_adr0020"),
             ("minigame_tt", "release-2d-web-static", "retired_target_adr0020"),
             ("web", "release-2d-minigame-static", "retired_profile_adr0020"),
@@ -77,6 +78,7 @@ class DeliveryTests(unittest.TestCase):
                         pipeline.run_export_pipeline(
                             project_dir=root / "missing", templates_root=root / "templates",
                             signing_key_path=root / "missing-key", target=target, profile=profile,
+                            backend="GLES3" if target == "android" else None,
                             out_dir=root / "new-directory" / "dist", compile_native=True,
                         )
                     self.assertEqual((caught.exception.stage, caught.exception.code), ("01_validate_config", reason))
@@ -123,8 +125,11 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(manifest["linkMapSymbols"], [])
             self.assertEqual(manifest["linkMapEvidence"], "not_collected")
             self.assertEqual(manifest["smokeResult"]["status"], "not_run")
-            self.assertEqual(manifest["delivery"]["templatePayload"], "wasm_metadata")
+            self.assertIsNone(manifest["delivery"]["templatePayload"])
             self.assertFalse(manifest["delivery"]["compiled"])
+            self.assertFalse((root / "web" / "demo.wasm").exists())
+            self.assertTrue((root / "web" / "shaders" / "web" / "WebGL2" / "pso_prewarm.json").is_file())
+            self.assertTrue((root / "web" / "content" / "cooked" / "cooked_manifest.json").is_file())
             self.assertIsNone(manifest["delivery"]["renderBackend"])
             self.assertFalse(manifest["delivery"]["dynamicScriptSupported"])
             readiness = generate_release_checklist([path])["targets"][0]

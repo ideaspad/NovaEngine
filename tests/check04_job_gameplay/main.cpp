@@ -105,12 +105,14 @@ using namespace nova::check04;
         Result<InputLog> logRes = BuildDeterministicTrajectory();
         CHECK04_ASSERT(logRes.IsOk());
         const InputLog inputLog = logRes.Value();
-        Result<void> cfgRes = world->time.Configure(MakeReplayHeader(), inputLog, false);
+        Timeline timeline(alloc);
+        Result<void> cfgRes = timeline.Configure(MakeReplayHeader(), inputLog, false);
         CHECK04_ASSERT(cfgRes.IsOk());
 
         // Per-tick state shared between FixedUpdate stage hook and outer frame loop (owner thread only).
         struct SimDriver {
             SceneWorld* world = nullptr;
+            Timeline* timeline = nullptr;
             WorldKey worldKey = 0;
             jobs::JobSystem* jobs = nullptr;
             const jobs::Plan* dagPlan = nullptr;
@@ -134,6 +136,7 @@ using namespace nova::check04;
 
         SimDriver driver{};
         driver.world = world;
+        driver.timeline = &timeline;
         driver.worldKey = worldKey;
         driver.jobs = &jobs;
         driver.dagPlan = &dagPlan;
@@ -153,14 +156,14 @@ using namespace nova::check04;
             SimDriver& d = *static_cast<SimDriver*>(raw);
             ++d.report->totalControlPumps;
         };
-        world->time.control = Callback<void()>(onControlPump, &driver);
+        timeline.control = Callback<void()>(onControlPump, &driver);
 
-        auto onStageHook = [](void* raw, Stage stage) {
+        auto onStageHook = [](void* raw, SceneStage stage) {
             SimDriver& driver = *static_cast<SimDriver*>(raw);
-            if (stage != Stage::FixedUpdate || driver.stageFailed) {
+            if (stage != SceneStage::FixedUpdate || driver.stageFailed) {
                 return;
             }
-            const TickState& ts = driver.world->time.State();
+            const TickState& ts = driver.timeline->State();
             const uint64_t tick = ts.tick;
 
             // Freeze immutable actor snapshot before dispatch.
@@ -296,7 +299,7 @@ using namespace nova::check04;
                 const int32_t amt = static_cast<int32_t>(driver.values->Data()[sampleIdx] & 0xFFu) +
                                     static_cast<int32_t>(dagCtx.quadrantCounts[bucket & 3u]);
                 const SceneEvent ev{{tick, 2u, 10u + bucket, sampleFact.sourceKey, bucket}, amt};
-                if (!driver.world->time.Emit(ev)) {
+                if (!driver.timeline->Emit(ev)) {
                     driver.stageFailed = true;
                     return;
                 }
@@ -330,14 +333,13 @@ using namespace nova::check04;
             driver.lastThreatDigest = dagCtx.threatDigest;
             driver.runningHeroScore += dagCtx.finalTickScoreDelta;
         };
-        world->time.onStage = Callback<void(Stage)>(onStageHook, &driver);
+        timeline.onStage = Callback<void(SceneStage)>(onStageHook, &driver);
 
-        EngineConfig cfg{};
+        TimelineConfig cfg{};
         cfg.fixedDeltaSeconds = 0.01; // 100 Hz
         cfg.maxFrameDelta = 0.25;
         cfg.maxSubSteps = 4u;
         cfg.headless = true;
-        cfg.workers = report.actualWorkers;
 
         FixedArray<uint64_t, kTotalTicks> activeFrameUs;
         uint32_t activeFrameCount = 0u;
@@ -351,11 +353,11 @@ using namespace nova::check04;
             const double dt = isPausedFrame ? 0.016 : 0.01;
 
             const uint64_t t0 = NowMicros();
-            Result<void> frameRes = world->time.Frame(*world, dt, isPausedFrame, cfg);
+            Result<void> frameRes = timeline.Frame(*world, dt, isPausedFrame, cfg);
             CHECK04_ASSERT(frameRes.IsOk());
             CHECK04_ASSERT(!driver.stageFailed);
 
-            const uint64_t curTick = world->time.State().tick;
+            const uint64_t curTick = timeline.State().tick;
             if (isPausedFrame || isResumeGuardFrame) {
                 // Paused frames and the first unpaused resume guard frame must not advance authoritative tick.
                 CHECK04_ASSERT(curTick == kPauseStartAfterTick);
@@ -429,11 +431,11 @@ using namespace nova::check04;
         CHECK04_ASSERT(lastCommittedTick == kTotalTicks);
         CHECK04_ASSERT(activeFrameCount == kTotalTicks);
         CHECK04_ASSERT(report.totalControlPumps == kTotalFrames);
-        CHECK04_ASSERT(world->time.Confirmations() == 48u);
+        CHECK04_ASSERT(timeline.Confirmations() == 48u);
         CHECK04_ASSERT(report.structuralDestroys == 2u);
         CHECK04_ASSERT(report.structuralReparents == 4u);
 
-        report.totalConfirmedInputs = world->time.Confirmations();
+        report.totalConfirmedInputs = timeline.Confirmations();
         report.finalHeroScore = world->Data(handles.Data()[0])->score;
         report.finalAliveCount = world->Entities().AliveCount();
         report.trajectoryHash = trajectoryHash;

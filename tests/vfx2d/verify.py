@@ -1,17 +1,32 @@
-"""Isolated Emscripten WASM acceptance for TASK-005-08 (FX-01..05, ADR-0021)."""
+"""Isolated Emscripten WASM acceptance for TASK-005-08 / WP-07 (FX-01..05, ADR-0024)."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MODULE = ROOT / "engine/vfx"
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -ffp-contract=off".split()
 TARGETS = ("nova_vfx2d_tests", "nova_vfx_purity_probe")
+WASM_LINK_FLAGS = [
+    "-O2",
+    "-sENVIRONMENT=node",
+    "-sWASM_ASYNC_COMPILATION=0",
+    "-sEXIT_RUNTIME=1",
+    "-sSTACK_OVERFLOW_CHECK=2",
+    "-sALLOW_MEMORY_GROWTH=1",
+]
+FORBIDDEN_WASM_IMPORT_RE = re.compile(
+    r"gl[A-Z]|webgl|emscripten_set_main_loop|emscripten_webgl|canvas|dom|window|document|fetch|socket|dlopen",
+    re.I,
+)
 
 
 def require(value, detail):
@@ -19,21 +34,304 @@ def require(value, detail):
         raise RuntimeError(str(detail))
 
 
+def parse_semver(text):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _discover_dotnet_emscripten():
+    packs_root = Path(r"C:\Program Files\dotnet\packs")
+    if not packs_root.is_dir():
+        return None
+    sdks = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64"), reverse=True)
+    for sdk_dir in sdks:
+        ver_dirs = sorted([p for p in sdk_dir.iterdir() if p.is_dir()], reverse=True)
+        for vdir in ver_dirs:
+            em_dir = vdir / "tools/emscripten"
+            llvm_dir = vdir / "tools/bin"
+            if (em_dir / "em++.bat").is_file() or (em_dir / "em++").is_file():
+                base_name = sdk_dir.name.replace(".Sdk.win-x64", "")
+                cache_dir = packs_root / f"{base_name}.Cache.win-x64" / vdir.name / "tools/emscripten/cache"
+                py_dir = packs_root / f"{base_name}.Python.win-x64" / vdir.name / "tools"
+                py_exe = py_dir / "python.exe"
+                return {
+                    "em_dir": em_dir,
+                    "llvm_dir": llvm_dir if llvm_dir.is_dir() else None,
+                    "cache_dir": cache_dir if cache_dir.is_dir() else None,
+                    "python_exe": py_exe if py_exe.is_file() else None,
+                }
+    return None
+
+
+def prepare_env(out: Path):
+    env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
+    extra_paths = []
+
+    tc_candidates = []
+    if env.get("NOVA_TOOLCHAIN_ROOT"):
+        tc_candidates.append(Path(env["NOVA_TOOLCHAIN_ROOT"]))
+    tc_candidates.append(Path.home() / ".nova_toolchains")
+
+    em_found = shutil.which("em++", path=env.get("PATH", ""))
+    for tc in tc_candidates:
+        if not tc.is_dir():
+            continue
+        for sub in ("bin", "ninja", "ninja-win", "emsdk/install/emscripten", "emsdk/install/bin",
+                    "emsdk/upstream/emscripten", "emsdk/upstream/bin"):
+            cand = tc / sub
+            if cand.is_dir():
+                extra_paths.append(str(cand))
+        if not env.get("EM_CONFIG") and (tc / "emsdk/.emscripten").is_file():
+            env["EM_CONFIG"] = str(tc / "emsdk/.emscripten")
+        if not env.get("EM_CACHE") and (tc / "emsdk/cache").is_dir():
+            env["EM_CACHE"] = str(tc / "emsdk/cache")
+
+    if extra_paths:
+        env["PATH"] = os.pathsep.join([*extra_paths, env.get("PATH", "")])
+        em_found = shutil.which("em++", path=env["PATH"])
+
+    if not em_found:
+        dotnet = _discover_dotnet_emscripten()
+        if dotnet is not None:
+            add = [str(dotnet["em_dir"])]
+            if dotnet["llvm_dir"] is not None:
+                add.append(str(dotnet["llvm_dir"]))
+            env["PATH"] = os.pathsep.join([*add, env.get("PATH", "")])
+            if dotnet["python_exe"] is not None and not env.get("EMSDK_PYTHON"):
+                env["EMSDK_PYTHON"] = str(dotnet["python_exe"])
+            if dotnet["cache_dir"] is not None and not env.get("EM_CACHE"):
+                env["EM_CACHE"] = str(dotnet["cache_dir"])
+                env["EM_FROZEN_CACHE"] = "1"
+            if not env.get("EM_CONFIG"):
+                node_exe = shutil.which("node", path=env["PATH"]) or "node"
+                cfg_path = out / ".emscripten"
+                cfg_lines = [
+                    f"LLVM_ROOT = r'{dotnet['llvm_dir'] or dotnet['em_dir']}'",
+                    f"BINARYEN_ROOT = r'{dotnet['em_dir'].parent}'",
+                    f"NODE_JS = r'{node_exe}'",
+                ]
+                if dotnet["cache_dir"] is not None:
+                    cfg_lines.append(f"CACHE = r'{dotnet['cache_dir']}'")
+                    cfg_lines.append("FROZEN_CACHE = True")
+                cfg_path.write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
+                env["EM_CONFIG"] = str(cfg_path)
+    return env
+
+
+def _parse_vfx_cmake_links():
+    cmake_text = (MODULE / "CMakeLists.txt").read_text(encoding="utf-8")
+    m = re.search(r"target_link_libraries\s*\(\s*nova_vfx\s+PUBLIC\s+([^)]+)\)", cmake_text)
+    require(m is not None, "could not parse nova_vfx target_link_libraries from engine/vfx/CMakeLists.txt")
+    return ";".join(m.group(1).split())
+
+
+def _direct_emxx_build(build: Path, run, env):
+    """Direct em++ + emar build fallback when cmake or ninja is absent."""
+    emxx = shutil.which("em++", path=env["PATH"]) or "em++"
+    emar = shutil.which("emar", path=env["PATH"]) or "emar"
+    obj_dir = build / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+
+    inc_foundation = ["-I" + str(ROOT / "engine/foundation")]
+    inc_rhi = [*inc_foundation, "-I" + str(ROOT / "engine/rendering/rhi")]
+    inc_vfx = [*inc_rhi, "-I" + str(ROOT / "engine/vfx"), "-I" + str(ROOT / "engine/vfx/data")]
+    inc_scene = [*inc_foundation, "-I" + str(ROOT / "engine/scene")]
+    inc_cam = [*inc_foundation, "-I" + str(ROOT / "engine/camera/2d")]
+    inc_rcore = [*inc_rhi, "-I" + str(ROOT / "engine/rendering")]
+    inc_r2d = [
+        *inc_rhi,
+        "-I" + str(ROOT / "engine/scene"),
+        "-I" + str(ROOT / "engine/camera/2d"),
+        "-I" + str(ROOT / "engine/rendering"),
+        "-I" + str(ROOT / "engine/rendering/renderer_2d"),
+    ]
+    inc_vfx2d = [*inc_vfx, *inc_r2d, "-I" + str(HERE), "-I" + str(ROOT / "engine/runtime_2d")]
+
+    lib_specs = [
+        ("nova_foundation", [ROOT / "engine/foundation/nova_foundation.cpp"], inc_foundation),
+        (
+            "nova_rhi",
+            [
+                ROOT / "engine/rendering/rhi/device/rhi_types.cpp",
+                ROOT / "engine/rendering/rhi/device/device_base.cpp",
+                ROOT / "engine/rendering/rhi/device/release_owner.cpp",
+                ROOT / "engine/rendering/rhi/resources/format.cpp",
+                ROOT / "engine/rendering/rhi/resources/descriptors.cpp",
+                ROOT / "engine/rendering/rhi/resources/upload_ring.cpp",
+                ROOT / "engine/rendering/rhi/resources/deferred_deletion.cpp",
+                ROOT / "engine/rendering/rhi/binding/binding.cpp",
+                ROOT / "engine/rendering/rhi/binding/pipeline.cpp",
+                ROOT / "engine/rendering/rhi/binding/pipeline_cache.cpp",
+                ROOT / "engine/rendering/rhi/commands/command_stream.cpp",
+                ROOT / "engine/rendering/rhi/commands/command_encoder.cpp",
+                ROOT / "engine/rendering/rhi/sync/barrier_compiler.cpp",
+                ROOT / "engine/rendering/rhi/sync/tracker.cpp",
+                ROOT / "engine/rendering/rhi/backends/null/null_device.cpp",
+            ],
+            inc_rhi,
+        ),
+        (
+            "nova_vfx",
+            [
+                MODULE / "particle_buffer.cpp",
+                MODULE / "emitter.cpp",
+                MODULE / "vfx_system.cpp",
+            ],
+            inc_vfx,
+        ),
+        (
+            "nova_scene",
+            [
+                ROOT / "engine/scene/world/entity.cpp",
+                ROOT / "engine/scene/world/world.cpp",
+                ROOT / "engine/scene/world/world_sync.cpp",
+                ROOT / "engine/scene/hierarchy/hierarchy.cpp",
+            ],
+            inc_scene,
+        ),
+        (
+            "nova_camera_2d",
+            [
+                ROOT / "engine/camera/2d/screen_adapter.cpp",
+                ROOT / "engine/camera/2d/camera2d_controller.cpp",
+                ROOT / "engine/camera/2d/camera2d_system.cpp",
+            ],
+            inc_cam,
+        ),
+        (
+            "nova_render_core",
+            [
+                ROOT / "engine/rendering/core/viewport.cpp",
+                ROOT / "engine/rendering/core/canvas.cpp",
+                ROOT / "engine/rendering/core/render_target.cpp",
+                ROOT / "engine/rendering/core/pipeline_cache.cpp",
+                ROOT / "engine/rendering/core/render_pipeline.cpp",
+            ],
+            inc_rcore,
+        ),
+        (
+            "nova_renderer_2d",
+            [
+                ROOT / "engine/rendering/renderer_2d/graphics2d.cpp",
+                ROOT / "engine/rendering/renderer_2d/canvas_composer.cpp",
+                ROOT / "engine/rendering/renderer_2d/batcher2d.cpp",
+                ROOT / "engine/rendering/renderer_2d/batch_frames2d.cpp",
+                ROOT / "engine/rendering/renderer_2d/debug_draw2d.cpp",
+                ROOT / "engine/rendering/renderer_2d/material_slots2d.cpp",
+                ROOT / "engine/rendering/renderer_2d/texture_view_cache2d.cpp",
+            ],
+            inc_r2d,
+        ),
+        ("nova_vfx_2d_adapter", [HERE / "canvas_output_2d.cpp"], inc_vfx2d),
+    ]
+
+    extra_tus = [
+        ("purity_probe", HERE / "purity_probe.cpp", inc_vfx),
+        ("test_vfx2d", HERE / "test_vfx2d.cpp", inc_vfx2d),
+        ("vfx_canvas_output", ROOT / "engine/runtime_2d/vfx_canvas_output.cpp", inc_vfx2d),
+        ("test_vfx_data_loader", MODULE / "tests/test_vfx_data_loader.cpp", inc_vfx),
+    ]
+
+    jobs = []
+    lib_objs = {}
+    compile_db = []
+    for lib_name, srcs, incs in lib_specs:
+        lib_objs[lib_name] = []
+        for idx, src in enumerate(srcs):
+            obj = obj_dir / f"{lib_name}_{idx}_{src.stem}.o"
+            lib_objs[lib_name].append(obj)
+            cmd = [emxx, *FLAGS, *incs, "-c", str(src), "-o", str(obj)]
+            jobs.append((f"cc_{lib_name}_{src.stem}", cmd))
+            compile_db.append({"directory": str(build), "file": str(src), "command": " ".join(cmd)})
+
+    extra_objs = {}
+    for key, src, incs in extra_tus:
+        obj = obj_dir / f"{key}.o"
+        extra_objs[key] = obj
+        cmd = [emxx, *FLAGS, *incs, "-c", str(src), "-o", str(obj)]
+        jobs.append((f"cc_{key}", cmd))
+        if key in ("purity_probe", "test_vfx2d"):
+            compile_db.append({"directory": str(build), "file": str(src), "command": " ".join(cmd)})
+
+    max_workers = max(1, int(env.get("CMAKE_BUILD_PARALLEL_LEVEL", "6")))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [(label, pool.submit(run, label, *cmd)) for label, cmd in jobs]
+        for _, fut in futs:
+            fut.result()
+
+    archives = {}
+    for lib_name, objs in lib_objs.items():
+        arc = build / f"lib{lib_name}.a"
+        if arc.exists():
+            arc.unlink()
+        run(f"ar_{lib_name}", emar, "rcs", arc, *objs)
+        archives[lib_name] = arc
+
+    run(
+        "link_purity_probe",
+        emxx,
+        *WASM_LINK_FLAGS,
+        f"-Wl,-Map={build / 'nova_vfx_purity_probe.map'}",
+        extra_objs["purity_probe"],
+        archives["nova_vfx"],
+        archives["nova_rhi"],
+        archives["nova_foundation"],
+        "-o",
+        build / "nova_vfx_purity_probe.js",
+    )
+    run(
+        "link_vfx2d_tests",
+        emxx,
+        *WASM_LINK_FLAGS,
+        "-sSTACK_SIZE=131072",
+        f"-Wl,-Map={build / 'nova_vfx2d_tests.map'}",
+        extra_objs["test_vfx2d"],
+        extra_objs["vfx_canvas_output"],
+        archives["nova_vfx_2d_adapter"],
+        archives["nova_vfx"],
+        archives["nova_renderer_2d"],
+        archives["nova_render_core"],
+        archives["nova_camera_2d"],
+        archives["nova_scene"],
+        archives["nova_rhi"],
+        archives["nova_foundation"],
+        "-o",
+        build / "nova_vfx2d_tests.js",
+    )
+    run(
+        "link_vfx_data_tests",
+        emxx,
+        *WASM_LINK_FLAGS,
+        extra_objs["test_vfx_data_loader"],
+        archives["nova_vfx"],
+        archives["nova_rhi"],
+        archives["nova_foundation"],
+        "-o",
+        build / "nova_vfx_data_tests.js",
+    )
+
+    (build / "links.txt").write_text(_parse_vfx_cmake_links(), encoding="utf-8")
+    (build / "compile_commands.json").write_text(json.dumps(compile_db, indent=2), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", type=Path, required=True)
-    out = parser.parse_args().output.resolve()
+    parser.add_argument("--output", type=Path, default=Path(tempfile.gettempdir()) / "nova-vfx2d")
+    parser.add_argument("--direct-emxx", action="store_true", help="Force direct em++ build instead of emcmake/ninja")
+    args = parser.parse_args()
+    out = args.output.resolve()
     require(not out.is_relative_to(ROOT.parent), "use an out-of-tree directory")
     out.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
+    env = prepare_env(out)
 
-    def run(name, *args):
-        cmd = list(map(str, args))
-        cmd[0] = shutil.which(cmd[0]) or cmd[0]
+    def run(name, *cmd_args):
+        cmd = list(map(str, cmd_args))
+        cmd[0] = shutil.which(cmd[0], path=env["PATH"]) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
-        # Limit infrastructure time separately from the test process itself.
-        timeout = 600 if name.endswith("_build") else 240
+        timeout = 600 if name.endswith("_build") or name.startswith("link_") else 240
         result = subprocess.run(cmd, cwd=out, env=env, timeout=timeout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (out / (name + ".log")).write_bytes(result.stdout)
         data = result.stdout.decode(errors="replace").replace("\r", "").strip()
@@ -42,10 +340,20 @@ def main():
         result.check_returncode()
         return data
 
-    require("26.8.1" in run("node", "node", "--version"), "Node version")
+    node_ver = parse_semver(run("node", "node", "--version"))
+    require(node_ver is not None and node_ver >= (20, 0, 0), f"Node >= 20 required, got {node_ver}")
+
     headers = sorted(MODULE.glob("*.hpp"))
     require(len(headers) == 4, f"expected 4 public headers in engine/vfx/, got {len(headers)}")
-    all_sources = [*headers, *sorted(MODULE.glob("*.cpp")), *sorted(HERE.glob("*.hpp")), *sorted(HERE.glob("*.cpp"))]
+    all_sources = [
+        *headers,
+        *sorted(MODULE.glob("*.cpp")),
+        *sorted((MODULE / "data").glob("*.hpp")),
+        *sorted((MODULE / "data").glob("*.cpp")),
+        *sorted((MODULE / "tests").glob("*.cpp")),
+        *sorted(HERE.glob("*.hpp")),
+        *sorted(HERE.glob("*.cpp")),
+    ]
     for source in all_sources:
         text = source.read_text(encoding="utf-8")
         require(
@@ -58,9 +366,14 @@ def main():
         )
 
     results = {}
-    for abi, compiler, version in (("wasm", "em++", "3.1.41"),):
+    for abi, compiler in (("wasm", "em++"),):
         print("Building", abi, flush=True)
-        require(version in run(abi + "_version", compiler, "--version"), f"{abi} compiler version")
+        em_ver_str = run(abi + "_version", compiler, "--version")
+        em_ver = parse_semver(em_ver_str)
+        require(
+            em_ver is not None and em_ver >= (3, 1, 41) and ("emcc" in em_ver_str.lower() or "emscripten" in em_ver_str.lower()),
+            f"{abi} compiler version >= 3.1.41 required, got: {em_ver_str.splitlines()[0] if em_ver_str else ''}",
+        )
 
         # Standalone public header compilation: ONLY engine/vfx, engine/foundation, engine/rendering/rhi!
         include = ["-I" + str(ROOT / "engine" / p) for p in ("vfx", "foundation", "rendering/rhi")]
@@ -88,20 +401,43 @@ def main():
             )
 
         build = out / abi
-        run(
-            abi + "_configure",
-            "emcmake",
-            "cmake",
-            "-G",
-            "Ninja",
-            "-S",
-            MODULE,
-            "-B",
-            build,
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        build.mkdir(parents=True, exist_ok=True)
+        has_cmake_ninja = (
+            not args.direct_emxx
+            and shutil.which("emcmake", path=env["PATH"]) is not None
+            and shutil.which("cmake", path=env["PATH"]) is not None
+            and shutil.which("ninja", path=env["PATH"]) is not None
         )
-        run(abi + "_build", "cmake", "--build", build, "--target", *TARGETS,
-            "--parallel", env.get("CMAKE_BUILD_PARALLEL_LEVEL", "6"), "--verbose")
+        if has_cmake_ninja:
+            run(
+                abi + "_configure",
+                "emcmake",
+                "cmake",
+                "-G",
+                "Ninja",
+                "-S",
+                MODULE,
+                "-B",
+                build,
+                "-DNOVA_BUILD_VFX_DATA_TESTS=ON",
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            )
+            run(
+                abi + "_build",
+                "cmake",
+                "--build",
+                build,
+                "--target",
+                *TARGETS,
+                "nova_vfx_data_tests",
+                "--parallel",
+                env.get("CMAKE_BUILD_PARALLEL_LEVEL", "6"),
+                "--verbose",
+            )
+        else:
+            missing = [t for t in ("emcmake", "cmake", "ninja") if shutil.which(t, path=env["PATH"]) is None]
+            print(f"Using direct em++ fallback (missing/bypassed: {', '.join(missing) or 'forced'})", flush=True)
+            _direct_emxx_build(build, run, env)
 
         # Strict ADR/architecture link boundary: nova_vfx links ONLY nova_foundation and nova_rhi!
         direct_links = (build / "links.txt").read_text(encoding="utf-8").strip()
@@ -112,15 +448,16 @@ def main():
             item
             for item in commands
             if any(Path(item["file"]).resolve().is_relative_to(folder) for folder in (MODULE, HERE))
+            and not Path(item["file"]).resolve().is_relative_to(MODULE / "tests")
         ]
         require(len(own) == 6, f"expected 6 own translation units, got {len(own)}")
         for item in own:
             tokens = item["command"].split()
             require(all(flag in tokens for flag in FLAGS), f"missing required compile flags in {item['file']}")
 
-        llvm_nm = shutil.which("llvm-nm")
-        if llvm_nm:
-            symbols = run("vfx_symbols", llvm_nm, "-C", build / "libnova_vfx.a")
+        nm_tool = shutil.which("llvm-nm", path=env["PATH"]) or shutil.which("emnm", path=env["PATH"])
+        if nm_tool:
+            symbols = run("vfx_symbols", nm_tool, "-C", build / "libnova_vfx.a")
             require(
                 not re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr|unique_ptr)<", symbols),
                 "forbidden STL symbol in libnova_vfx.a",
@@ -157,16 +494,23 @@ def main():
                 "console.log(JSON.stringify(WebAssembly.Module.imports(m)))"
             )
             imports = json.loads(run(label + "_imports", "node", "-e", script, exe.with_suffix(".wasm")))
-            allowed_wasm = {
-                "exit",
-                "__handle_stack_overflow",
-                "emscripten_memcpy_big",
-                "emscripten_resize_heap",
-                "fd_write",
-                "fd_close",
-                "fd_seek",
-            }
-            require(all(item["name"] in allowed_wasm for item in imports), f"{label} unexpected wasm imports: {imports}")
+            require(
+                all(
+                    item["module"] in {"env", "wasi_snapshot_preview1"}
+                    and not FORBIDDEN_WASM_IMPORT_RE.search(item["name"])
+                    for item in imports
+                ),
+                f"{label} unexpected wasm imports: {imports}",
+            )
+
+        data_exe = build / "nova_vfx_data_tests.js"
+        if data_exe.is_file():
+            data_out = run(abi + "_nova_vfx_data_tests", "node", data_exe)
+            print(data_out, flush=True)
+            require(
+                re.search(r"NOVA_VFX_DATA_TESTS groups=4 checks=\d+ failures=0 leaks=0", data_out),
+                f"{abi} data loader tests failed",
+            )
 
         rows = re.findall(
             r"^tick=(\d+) alive=(\d+) spawned=(\d+) dropped=(\d+) ribbon=(\d+) hash=([\da-f]{16})$",

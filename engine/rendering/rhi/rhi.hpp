@@ -1,17 +1,22 @@
 #pragma once
 
+#include "device/rhi_types.hpp"
+#if NOVA_RHI_ENABLE_TEST_HOOKS
 #include "backends/null/null_device.hpp"
+#endif
 #include "binding/binding.hpp"
 #include "binding/pipeline.hpp"
 #include "binding/pipeline_cache.hpp"
 #include "commands/command_encoder.hpp"
 #include "commands/command_stream.hpp"
+#include "device/backend_index.hpp"
 #include "device/device.hpp"
 #include "device/device_base.hpp"
+#include "device/device_factory.hpp"
+#include "device/frame_preflight.hpp"
 #include "device/handles.hpp"
 #include "device/release_owner.hpp"
 #include "device/resource_table.hpp"
-#include "device/rhi_types.hpp"
 #include "device/surface.hpp"
 #include "resources/deferred_deletion.hpp"
 #include "resources/descriptors.hpp"

@@ -187,8 +187,8 @@ struct Image {
         Add(id.high, 8);
         Add(id.low, 8);
     }
-    bool Core(const SceneWorld& world, AllocatorContext allocator) {
-        auto state = scene::Canonical(world, allocator);
+    bool Core(const SceneWorld& world, const Timeline& timeline, AllocatorContext allocator) {
+        auto state = scene::Canonical(world, timeline, allocator);
         CHECK(state);
         const auto slice = state.Value().AsSpan();
         Add(slice.Size());
@@ -237,6 +237,8 @@ struct Replay {
     AllocatorContext allocator;
     SceneWorld& scene;
     SceneWorld& mirror;
+    Timeline sceneTime;
+    Timeline mirrorTime;
     ScriptGroup das;
     ScriptGroup mock;
     ComponentPool<Row> pool;
@@ -251,8 +253,8 @@ struct Replay {
     ScriptDiagnostic diagnostic{};
 
     Replay(AllocatorContext alloc, WorldManager& worlds, ScriptServer& server, SceneWorld& a, SceneWorld& b)
-        : allocator(alloc), scene(a), mirror(b), das(server, worlds, a.Key()), mock(server, worlds, b.Key()),
-          pool(a.Entities(), alloc) {}
+        : allocator(alloc), scene(a), mirror(b), sceneTime(alloc), mirrorTime(alloc), das(server, worlds, a.Key()),
+          mock(server, worlds, b.Key()), pool(a.Entities(), alloc) {}
 
     bool Start() {
         ReplayHeader header{};
@@ -264,8 +266,8 @@ struct Replay {
         auto wire = scene::RecordReplay(log, allocator);
         CHECK(wire);
         auto input = scene::LoadReplay(wire.Value().AsSpan(), header);
-        CHECK(input && scene.time.Configure(header, input.Value(), true));
-        CHECK(mirror.time.Configure(header, input.Value(), true));
+        CHECK(input && sceneTime.Configure(header, input.Value(), true));
+        CHECK(mirrorTime.Configure(header, input.Value(), true));
         auto a = scene.Spawn({81, 1}, {2});
         auto p = scene.Spawn({81, 2}, {5, {81, 1}});
         auto b = mirror.Spawn({82, 1}, {9});
@@ -291,7 +293,7 @@ struct Replay {
 
     bool Snapshot(Image& image) {
         image.Add(4);
-        CHECK(image.Core(scene, allocator) && image.Core(mirror, allocator));
+        CHECK(image.Core(scene, sceneTime, allocator) && image.Core(mirror, mirrorTime, allocator));
         CHECK(das.Resolve(left) && das.Resolve(right) && mock.Resolve(other));
         CHECK(image.Script(*das.Resolve(left), scene.Id(actor.local)));
         CHECK(image.Script(*das.Resolve(right), scene.Id(peer.local)));
@@ -352,7 +354,7 @@ bool Step(WorldManager& worlds, unsigned tick, bool recovery) {
         if (recovery && (tick == 4 || tick == 9)) {
             CHECK(Inject(tick));
         }
-        const auto inputs = scene.time.Log().Commands();
+        const auto inputs = sceneTime.Log().Commands();
         CHECK(inputs.Size() == kTicks && inputs[tick - 1].targetTick == tick);
         const int32_t delta = inputs[tick - 1].amount;
         auto* a = pool.Get(actor.local);
@@ -400,11 +402,11 @@ bool Step(WorldManager& worlds, unsigned tick, bool recovery) {
         } else {
             CHECK(scene.DeferParent({scene.Key(), temporary}, tick % 2 ? peer : actor));
         }
-        CHECK(scene.time.StepFixedTicks(scene, 1) && mirror.time.StepFixedTicks(mirror, 1));
-        CHECK(scene.time.State().tick == tick && scene.time.State().consumed == tick &&
-              scene.time.State().delivered == tick - 1 && scene.time.Facts().Size() == 1 &&
-              scene.time.Facts()[0].amount == delta && !scene.time.FailedTick());
-        CHECK(mirror.time.State().tick == tick && mirror.time.State().total == scene.time.State().total);
+        CHECK(sceneTime.StepFixedTicks(scene, 1) && mirrorTime.StepFixedTicks(mirror, 1));
+        CHECK(sceneTime.State().tick == tick && sceneTime.State().consumed == tick &&
+              sceneTime.State().delivered == tick - 1 && sceneTime.Facts().Size() == 1 &&
+              sceneTime.Facts()[0].amount == delta && !sceneTime.FailedTick());
+        CHECK(mirrorTime.State().tick == tick && mirrorTime.State().total == sceneTime.State().total);
         if (tick % 4 == 0) {
             CHECK(!scene.Entities().IsAlive(temporary) && !pool.Get(temporary));
         } else {

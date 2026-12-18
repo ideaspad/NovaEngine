@@ -140,23 +140,145 @@ Result<void> CanvasComposer::BindCameraSnapshot(uint16_t canvasId, const camera:
     CanvasEntry2D& entry = slot->entry;
     entry.screenLogicalSize = surfSize;
     entry.effectiveDpr = snapshot.layout.effectiveDpr;
+    entry.safeArea = snapshot.layout.effectiveRect;
 
     if (entry.kind == CanvasKind::World) {
-        const camera::ViewProj2D& vp =
-            sample == camera::CameraSample::FixedTick ? snapshot.fixedViewProj : snapshot.visualViewProj;
+        const bool isFixed = (sample == camera::CameraSample::FixedTick);
+        const camera::ViewProj2D& vp = isFixed ? snapshot.fixedViewProj : snapshot.visualViewProj;
+        const camera::Camera2DState& camState = isFixed ? snapshot.fixedState : snapshot.visualState;
         if (!vp.valid) {
             return Result<void>::Failure(
                 MakeCanvasError(ErrorCode::SingularMatrix, "camera ViewProj2D is invalid", 3));
         }
         entry.projectionToScreen = vp.worldToScreen;
         entry.screenToNdc = vp.worldToNdc;
+        entry.cameraPosition = camState.position;
+        entry.cameraZoom = camState.zoom;
+        entry.cameraRotation = camState.rotation;
+        entry.interpolationAlpha = isFixed ? 1.0f : snapshot.interpolationAlpha;
+        entry.nearZ = camState.nearZ;
+        entry.farZ = camState.farZ;
         entry.cameraBound = true;
     } else {
         // ScreenCanvas / Offscreen uses screen ortho ONLY; independent of Camera2D position/rotation/zoom.
         entry.projectionToScreen = Mat3::Identity();
         entry.screenToNdc = BuildScreenToNdc(surfSize.x, surfSize.y);
+        entry.cameraPosition = Vec2(surfSize.x * 0.5f, surfSize.y * 0.5f);
+        entry.cameraZoom = 1.0f;
+        entry.cameraRotation = 0.0f;
+        entry.interpolationAlpha = 1.0f;
+        entry.nearZ = -1000.0f;
+        entry.farZ = 1000.0f;
         entry.cameraBound = true;
     }
+    return Result<void>::Success();
+}
+
+Result<void> CanvasComposer::BindInterpolatedCamera(uint16_t canvasId, const camera::Camera2DState& prevFixed,
+                                                    const camera::Camera2DState& currFixed,
+                                                    const camera::ScreenLayout& layout,
+                                                    float interpolationAlpha) noexcept {
+    CanvasSlot* slot = FindCanvasSlot(canvasId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeCanvasError(ErrorCode::NotFound, "canvas not registered", canvasId));
+    }
+    if (!layout.active || layout.minimized || !(layout.surfaceLogicalSize.x > 0.0f) ||
+        !(layout.surfaceLogicalSize.y > 0.0f)) {
+        return Result<void>::Failure(
+            MakeCanvasError(ErrorCode::InvalidState, "screen layout is inactive, minimized, or empty", 1));
+    }
+
+    CanvasEntry2D& entry = slot->entry;
+    entry.screenLogicalSize = layout.surfaceLogicalSize;
+    entry.effectiveDpr = layout.effectiveDpr;
+    entry.safeArea = layout.effectiveRect;
+
+    if (entry.kind == CanvasKind::World) {
+        Vec2 interpPos{};
+        float interpRot = 0.0f;
+        float interpZoom = 1.0f;
+        const Result<void> interpRes =
+            InterpolateCamera2DParams(prevFixed.position, prevFixed.rotation, prevFixed.zoom, currFixed.position,
+                                      currFixed.rotation, currFixed.zoom, interpolationAlpha, interpPos, interpRot,
+                                      interpZoom);
+        if (interpRes.IsErr()) {
+            return interpRes;
+        }
+        camera::Camera2DState interpState = currFixed;
+        interpState.position = interpPos;
+        interpState.rotation = interpRot;
+        interpState.zoom = interpZoom;
+        const Result<camera::ViewProj2D> vp = camera::BuildViewProj2D(layout, interpState, currFixed.pixelSnap);
+        if (vp.IsErr()) {
+            return Result<void>::Failure(vp.GetError());
+        }
+        entry.projectionToScreen = vp.Value().worldToScreen;
+        entry.screenToNdc = vp.Value().worldToNdc;
+        entry.cameraPosition = interpPos;
+        entry.cameraZoom = interpZoom;
+        entry.cameraRotation = interpRot;
+        entry.interpolationAlpha = interpolationAlpha;
+        entry.nearZ = currFixed.nearZ;
+        entry.farZ = currFixed.farZ;
+        entry.cameraBound = true;
+    } else {
+        entry.projectionToScreen = Mat3::Identity();
+        entry.screenToNdc = BuildScreenToNdc(layout.surfaceLogicalSize.x, layout.surfaceLogicalSize.y);
+        entry.cameraPosition = Vec2(layout.surfaceLogicalSize.x * 0.5f, layout.surfaceLogicalSize.y * 0.5f);
+        entry.cameraZoom = 1.0f;
+        entry.cameraRotation = 0.0f;
+        entry.interpolationAlpha = 1.0f;
+        entry.nearZ = -1000.0f;
+        entry.farZ = 1000.0f;
+        entry.cameraBound = true;
+    }
+    return Result<void>::Success();
+}
+
+Result<void> CanvasComposer::BuildCanvasCameraUbo(uint16_t canvasId, bool flipV,
+                                                  Camera2DUboData& out) const noexcept {
+    const CanvasSlot* slot = FindCanvasSlot(canvasId);
+    if (slot == nullptr) {
+        return Result<void>::Failure(MakeCanvasError(ErrorCode::NotFound, "canvas not registered", canvasId));
+    }
+    const CanvasEntry2D& e = slot->entry;
+    if (!(e.screenLogicalSize.x > 0.0f) || !(e.screenLogicalSize.y > 0.0f)) {
+        return Result<void>::Failure(MakeCanvasError(ErrorCode::InvalidState, "canvas logical size is empty", 1));
+    }
+    out = BuildCamera2DUboFromMat3(e.screenToNdc, e.screenLogicalSize, e.cameraPosition, e.cameraZoom, e.cameraRotation,
+                                   e.interpolationAlpha, flipV, e.nearZ, e.farZ, e.safeArea);
+    return Result<void>::Success();
+}
+
+Result<void> CanvasComposer::BuildInterpolatedCameraUbo(const camera::Camera2DState& prevFixed,
+                                                        const camera::Camera2DState& currFixed,
+                                                        const camera::ScreenLayout& layout, float interpolationAlpha,
+                                                        bool flipV, Camera2DUboData& out) noexcept {
+    if (!layout.active || layout.minimized || !(layout.surfaceLogicalSize.x > 0.0f) ||
+        !(layout.surfaceLogicalSize.y > 0.0f)) {
+        return Result<void>::Failure(
+            MakeCanvasError(ErrorCode::InvalidState, "screen layout is inactive, minimized, or empty", 1));
+    }
+    Vec2 interpPos{};
+    float interpRot = 0.0f;
+    float interpZoom = 1.0f;
+    const Result<void> interpRes =
+        InterpolateCamera2DParams(prevFixed.position, prevFixed.rotation, prevFixed.zoom, currFixed.position,
+                                  currFixed.rotation, currFixed.zoom, interpolationAlpha, interpPos, interpRot,
+                                  interpZoom);
+    if (interpRes.IsErr()) {
+        return interpRes;
+    }
+    camera::Camera2DState interpState = currFixed;
+    interpState.position = interpPos;
+    interpState.rotation = interpRot;
+    interpState.zoom = interpZoom;
+    const Result<camera::ViewProj2D> vp = camera::BuildViewProj2D(layout, interpState, currFixed.pixelSnap);
+    if (vp.IsErr()) {
+        return Result<void>::Failure(vp.GetError());
+    }
+    out = BuildCamera2DUboFromMat3(vp.Value().worldToNdc, layout.surfaceLogicalSize, interpPos, interpZoom, interpRot,
+                                   interpolationAlpha, flipV, currFixed.nearZ, currFixed.farZ, layout.effectiveRect);
     return Result<void>::Success();
 }
 
@@ -215,13 +337,13 @@ Result<uint32_t> CanvasComposer::CollectOrderedCanvasIds(Span<uint16_t> outIds) 
     return Result<uint32_t>::Success(n);
 }
 
-Result<void> CanvasComposer::ProjectEntityHealthBar(const SceneWorld& world, EntityHandle target, Vec2 worldOffset,
-                                                    bool entityVisible, const camera::Camera2DSystem& cameraSystem,
-                                                    const camera::SnapshotToken& token, camera::CameraSample sample,
-                                                    HealthBarProjection& out) noexcept {
-    out = HealthBarProjection{};
+Result<void> CanvasComposer::ProjectEntityAnchor(const SceneWorld& world, EntityHandle target, Vec2 worldOffset,
+                                                 bool entityVisible, const camera::Camera2DSystem& cameraSystem,
+                                                 const camera::SnapshotToken& token, camera::CameraSample sample,
+                                                 WorldAnchorProjection2D& out) noexcept {
+    out = WorldAnchorProjection2D{};
     if (!IsFiniteFloat2D(worldOffset.x) || !IsFiniteFloat2D(worldOffset.y)) {
-        return Result<void>::Failure(MakeCanvasError(ErrorCode::InvalidArgument, "healthbar offset is non-finite", 1));
+        return Result<void>::Failure(MakeCanvasError(ErrorCode::InvalidArgument, "anchor offset is non-finite", 1));
     }
     if (!entityVisible || !target.IsValid() || !world.Entities().IsAlive(target) || world.Entities().Pending(target)) {
         out.visible = false;
@@ -246,42 +368,6 @@ Result<void> CanvasComposer::ProjectEntityHealthBar(const SceneWorld& world, Ent
     out.insideViewport = projected.Value().insideViewport;
     out.visible = projected.Value().insideViewport;
     return Result<void>::Success();
-}
-
-Result<bool> CanvasComposer::EmitHealthBarIfVisible(Graphics2D& graphics, uint16_t screenCanvasId,
-                                                    const HealthBarProjection& projection, Vec2 barSize,
-                                                    float fillRatio, uint32_t bgRGBA, uint32_t fgRGBA,
-                                                    const DrawSubmitOptions& options) const noexcept {
-    if (!projection.visible) {
-        return Result<bool>::Success(false);
-    }
-    if (!IsFiniteFloat2D(barSize.x) || !IsFiniteFloat2D(barSize.y) || !(barSize.x > 0.0f) || !(barSize.y > 0.0f)) {
-        return Result<bool>::Failure(MakeCanvasError(ErrorCode::InvalidArgument, "healthbar size must be positive", 1));
-    }
-    const Result<void> act = ActivateCanvas(graphics, screenCanvasId);
-    if (act.IsErr()) {
-        return Result<bool>::Failure(act.GetError());
-    }
-    float clampedFill = fillRatio;
-    if (!(clampedFill > 0.0f)) {
-        clampedFill = 0.0f;
-    } else if (clampedFill > 1.0f) {
-        clampedFill = 1.0f;
-    }
-    const Vec2 topLeft(projection.screenAnchor.x - barSize.x * 0.5f, projection.screenAnchor.y - barSize.y);
-    const Rect2 bgRect(topLeft, barSize);
-    const Result<void> bgRes = graphics.DrawRect(bgRect, bgRGBA, 0.0f, 0.0f, options);
-    if (bgRes.IsErr()) {
-        return Result<bool>::Failure(bgRes.GetError());
-    }
-    if (clampedFill > 0.0f) {
-        const Rect2 fgRect(topLeft, Vec2(barSize.x * clampedFill, barSize.y));
-        const Result<void> fgRes = graphics.DrawRect(fgRect, fgRGBA, 0.0f, 0.0f, options);
-        if (fgRes.IsErr()) {
-            return Result<bool>::Failure(fgRes.GetError());
-        }
-    }
-    return Result<bool>::Success(true);
 }
 
 Result<uint64_t> CanvasComposer::CreateOffscreenTarget(rhi::IDevice& device, uint16_t slotId, rhi::Extent2D extent,

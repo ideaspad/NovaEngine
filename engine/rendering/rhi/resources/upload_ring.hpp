@@ -41,6 +41,10 @@ public:
     [[nodiscard]] size_t UsedBytes() const noexcept { return m_usedBytes; }
     [[nodiscard]] size_t FreeBytes() const noexcept { return m_capacity - m_usedBytes; }
     [[nodiscard]] size_t InFlightCount() const noexcept { return m_segments.Size(); }
+    [[nodiscard]] size_t MaxSegments() const noexcept { return m_segments.Capacity(); }
+    [[nodiscard]] size_t RemainingSegments() const noexcept {
+        return m_segments.Capacity() >= m_segments.Size() ? m_segments.Capacity() - m_segments.Size() : 0u;
+    }
     [[nodiscard]] size_t Cursor() const noexcept { return m_cursor; }
     [[nodiscard]] u64 WrapCount() const noexcept { return m_wrapCount; }
     [[nodiscard]] u64 FailureCount() const noexcept { return m_failureCount; }
@@ -49,6 +53,45 @@ public:
     [[nodiscard]] Span<u8> MutableBytes() noexcept { return Span<u8>(m_buffer, m_capacity); }
 
 private:
+    friend class DeviceBase;
+    // Run the real placement algorithm on the preallocated segment tail.
+    // DeviceBase holds exclusive access and does not write staging bytes or
+    // invoke any backend while the trial is active.
+    class Trial {
+    public:
+        explicit Trial(UploadRing& ring) noexcept
+            : m_ring(ring), m_count(ring.m_segments.Size()), m_cursor(ring.m_cursor),
+              m_used(ring.m_usedBytes), m_wraps(ring.m_wrapCount), m_failures(ring.m_failureCount) {}
+        Trial(const Trial&) = delete;
+        Trial& operator=(const Trial&) = delete;
+        ~Trial() {
+            while (m_ring.m_segments.Size() > m_count) {
+                m_ring.m_segments.PopBack();
+            }
+            m_ring.m_cursor = m_cursor;
+            m_ring.m_usedBytes = m_used;
+            m_ring.m_wrapCount = m_wraps;
+            m_ring.m_failureCount = m_failures;
+        }
+
+    private:
+        UploadRing& m_ring;
+        const size_t m_count;
+        const size_t m_cursor;
+        const size_t m_used;
+        const u64 m_wraps;
+        const u64 m_failures;
+    };
+
+    // Device loss invalidates all outstanding segments. Reuse the allocated
+    // staging storage only after the old device has stopped accessing it.
+    void ResetForNewEpoch(u32 epoch) noexcept {
+        m_segments.Clear();
+        m_cursor = 0;
+        m_usedBytes = 0;
+        m_epoch = epoch;
+    }
+
     struct Segment {
         u64 offset = 0;
         u64 sizeBytes = 0;

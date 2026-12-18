@@ -16,7 +16,7 @@ using namespace nova;
         }                                                                                                              \
     } while (false)
 constexpr EntityUUID a{0x0123456789abcdefULL, 1}, b{1, 2}, c{2, 3}, d{3, 4};
-constexpr EngineConfig config{0.01, 0.25, 4, false};
+constexpr TimelineConfig config{0.01, 0.25, 4, false};
 bool Worlds(HeapAllocator& heap) {
     WorldManager manager(heap.Context(), 99);
     auto first = manager.Create();
@@ -25,11 +25,16 @@ bool Worlds(HeapAllocator& heap) {
     const auto k = first.Value(), other = second.Value();
     auto& w = *manager.Find(k);
     auto& alt = *manager.Find(other);
+    Unique<Timeline> wTimePtr = MakeUnique<Timeline>(heap.Context(), w.Allocator());
+    Unique<Timeline> altTimePtr = MakeUnique<Timeline>(heap.Context(), alt.Allocator());
+    CHECK(wTimePtr && altTimePtr);
+    Timeline& wTime = *wTimePtr;
+    Timeline& altTime = *altTimePtr;
     auto h = w.Spawn(a, {12});
     auto y = alt.Spawn(a, {22});
     CHECK(h && y && h.Value() == y.Value());
     CHECK(!alt.Destroy({k, h.Value()}) && !w.DeferParent({k, h.Value()}, {other, y.Value()}));
-    CHECK(w.time.StepFixedTicks(w, 1) && alt.time.State().tick == 0);
+    CHECK(wTime.StepFixedTicks(w, 1) && altTime.State().tick == 0);
     CHECK(manager.Stop(k) && !manager.Find(k) && !manager.Stop(k));
     CHECK(manager.Create().Value() == 0x20001 && k == 0x10001 && alt.Data(y.Value())->score == 22);
     return true;
@@ -346,13 +351,18 @@ bool Cleanup(HeapAllocator& heap) {
     return true;
 }
 struct Fixture {
-    WorldManager manager;
+    Unique<WorldManager> managerStorage;
+    WorldManager& manager;
     WorldKey k;
     SceneWorld& w;
+    Unique<Timeline> timeStorage;
+    Timeline& time;
     EntityHandle x, y, z, t;
     explicit Fixture(HeapAllocator& heap)
-        : manager(heap.Context(), 1), k(manager.Create().Value()), w(*manager.Find(k)), x(w.Spawn(a).Value()),
-          y(w.Spawn(b).Value()), z(w.Spawn(c).Value()), t(w.Spawn(d).Value()) {}
+        : managerStorage(MakeUnique<WorldManager>(heap.Context(), heap.Context(), 1)), manager(*managerStorage),
+          k(manager.Create().Value()), w(*manager.Find(k)),
+          timeStorage(MakeUnique<Timeline>(heap.Context(), w.Allocator())), time(*timeStorage),
+          x(w.Spawn(a).Value()), y(w.Spawn(b).Value()), z(w.Spawn(c).Value()), t(w.Spawn(d).Value()) {}
 };
 bool Attach(HeapAllocator& heap) {
     Fixture f(heap);
@@ -405,13 +415,13 @@ bool Preserve(HeapAllocator& heap) {
 bool Stages(HeapAllocator& heap) {
     Fixture f(heap);
     auto& w = f.w;
-    auto& time = w.time;
+    auto& time = f.time;
     struct Trace {
-        Stage stages[16]{};
+        SceneStage stages[16]{};
         unsigned n = 0;
     };
     Trace trace;
-    time.onStage = {[](void* p, Stage s) {
+    time.onStage = {[](void* p, SceneStage s) {
                         auto& log = *static_cast<Trace*>(p);
                         if (log.n < 16) {
                             log.stages[log.n++] = s;
@@ -419,13 +429,14 @@ bool Stages(HeapAllocator& heap) {
                     },
                     &trace};
     CHECK(time.Submit({1, 0, 1, 5}) && time.Frame(w, 0, false, config));
-    CHECK(trace.n == 4 && trace.stages[0] == Stage::Update && trace.stages[3] == Stage::Last &&
+    CHECK(trace.n == 4 && trace.stages[0] == SceneStage::Update && trace.stages[3] == SceneStage::Last &&
           time.Facts().IsEmpty() && !time.State().consumed);
     trace.n = 0;
     CHECK(time.Frame(w, .02, false, config));
-    const Stage expected[] = {Stage::First,       Stage::FixedUpdate, Stage::PostUpdate, Stage::First,
-                              Stage::FixedUpdate, Stage::PostUpdate,  Stage::Update,     Stage::Extract,
-                              Stage::Render,      Stage::Last};
+    const SceneStage expected[] = {SceneStage::First,       SceneStage::FixedUpdate, SceneStage::PostUpdate,
+                                   SceneStage::First,       SceneStage::FixedUpdate, SceneStage::PostUpdate,
+                                   SceneStage::Update,      SceneStage::Extract,     SceneStage::Render,
+                                   SceneStage::Last};
     CHECK(trace.n == 10);
     for (unsigned i = 0; i < 10; ++i) {
         CHECK(trace.stages[i] == expected[i]);
@@ -433,14 +444,14 @@ bool Stages(HeapAllocator& heap) {
     auto headless = config;
     headless.headless = true;
     trace.n = 0;
-    CHECK(time.Frame(w, 0, false, headless) && trace.n == 2 && trace.stages[1] == Stage::Last);
+    CHECK(time.Frame(w, 0, false, headless) && trace.n == 2 && trace.stages[1] == SceneStage::Last);
     CHECK(!time.Emit({{2, 0, 0, 0, 0}, 1}) && !time.Frame(w, -1, false, config));
     return true;
 }
 bool Pause(HeapAllocator& heap) {
     Fixture f(heap);
     auto& w = f.w;
-    auto& time = w.time;
+    auto& time = f.time;
     unsigned controls = 0;
     time.control = {[](void* p) { ++*static_cast<unsigned*>(p); }, &controls};
     CHECK(time.Frame(w, .009, false, config));
@@ -486,28 +497,28 @@ bool Deferred(HeapAllocator& heap) {
     auto& other = cycle.w;
     EntityRef x{cycle.k, cycle.x}, y{cycle.k, cycle.y};
     CHECK(other.DeferParent(x, y) && other.DeferParent(y, x));
-    auto fail = other.time.StepFixedTicks(other, 1);
+    auto fail = cycle.time.StepFixedTicks(other, 1);
     CHECK(fail.Code() == ErrorCode::CyclicDependency && fail.GetError().position == 1 &&
           !other.Tree().Get(x.local)->parent.IsValid());
-    CHECK(other.time.FailedTick() == 1 && !other.time.StepFixedTicks(other, 1));
+    CHECK(cycle.time.FailedTick() == 1 && !cycle.time.StepFixedTicks(other, 1));
     Fixture full(heap);
-    full.w.time.onStage = {[](void* p, Stage stage) {
-                               auto& ctx = *static_cast<Fixture*>(p);
-                               if (stage == Stage::FixedUpdate) {
-                                   for (unsigned i = 0; i < 33; ++i) {
-                                       (void)ctx.w.DeferParent({ctx.k, ctx.y}, {ctx.k, ctx.x});
-                                   }
-                               }
-                           },
-                           &full};
-    CHECK(!full.w.time.StepFixedTicks(full.w, 1) && full.w.time.FailedTick() == 1 && full.w.Pending().Size() == 32);
+    full.time.onStage = {[](void* p, SceneStage stage) {
+                             auto& ctx = *static_cast<Fixture*>(p);
+                             if (stage == SceneStage::FixedUpdate) {
+                                 for (unsigned i = 0; i < 33; ++i) {
+                                     (void)ctx.w.DeferParent({ctx.k, ctx.y}, {ctx.k, ctx.x});
+                                 }
+                             }
+                         },
+                         &full};
+    CHECK(!full.time.StepFixedTicks(full.w, 1) && full.time.FailedTick() == 1 && full.w.Pending().Size() == 32);
     CHECK(!full.w.Tree().Get(full.y)->parent.IsValid());
     return true;
 }
 bool Events(HeapAllocator& heap) {
     EventQueue q;
-    const jobs::Fact keys[] = {{1, 1, 1, 1, 1}, {1, 1, 1, 1, 2}, {1, 1, 1, 2, 0},
-                               {1, 1, 2, 0, 0}, {1, 2, 0, 0, 0}, {2, 0, 0, 0, 0}};
+    const SceneEventKey keys[] = {{1, 1, 1, 1, 1}, {1, 1, 1, 1, 2}, {1, 1, 1, 2, 0},
+                                  {1, 1, 2, 0, 0}, {1, 2, 0, 0, 0}, {2, 0, 0, 0, 0}};
     for (int i = 5; i >= 0; --i) {
         CHECK(q.Push({keys[i], i}));
     }
@@ -521,9 +532,9 @@ bool Events(HeapAllocator& heap) {
     q.Publish();
     CHECK(q.Read().IsEmpty());
     Fixture f(heap);
-    auto& time = f.w.time;
-    time.onStage = {[](void* p, Stage stage) {
-                        if (stage == Stage::FixedUpdate) {
+    auto& time = f.time;
+    time.onStage = {[](void* p, SceneStage stage) {
+                        if (stage == SceneStage::FixedUpdate) {
                             auto& t = *static_cast<Timeline*>(p);
                             (void)t.Emit({{1, 1, 0, 1, 0}, 1});
                             (void)t.Emit({{1, 1, 0, 1, 0}, 2});
@@ -535,7 +546,7 @@ bool Events(HeapAllocator& heap) {
 }
 bool Commands(HeapAllocator& heap) {
     Fixture f(heap);
-    auto& time = f.w.time;
+    auto& time = f.time;
     int confirmed = 0, delivered = 0;
     auto confirm = [](void* p, const ExternalCommand& command) { *static_cast<int*>(p) += command.amount; };
     time.onConfirmed = {confirm, &confirmed};
@@ -549,7 +560,7 @@ bool Commands(HeapAllocator& heap) {
     CHECK(time.StepFixedTicks(f.w, 3) && time.State().delivered == 1 && time.State().total == 42 &&
           time.Confirmations() == 1);
     Fixture other(heap);
-    auto& t = other.w.time;
+    auto& t = other.time;
     t.onConfirmed = {confirm, &confirmed};
     CHECK(t.Configure({}, time.Log(), true) && !t.Submit({6, 0, 1, 5}) && t.StepFixedTicks(other.w, 5));
     CHECK(!t.Confirmations() && t.State().total == 42 && t.State().consumed == 1 && t.State().delivered == 1);
@@ -558,13 +569,13 @@ bool Commands(HeapAllocator& heap) {
 }
 bool CatchUp(HeapAllocator& heap) {
     Fixture f(heap);
-    auto& t = f.w.time;
+    auto& t = f.time;
     CHECK(t.Frame(f.w, .095, false, config) && t.State().tick == 4 && fabs(t.Dropped() - .05) < 1e-12 &&
           fabs(t.Remainder() - .005) < 1e-12);
     CHECK(t.Frame(f.w, .005, false, config) && t.State().tick == 5);
     CHECK(t.Frame(f.w, .40, false, config) && t.State().tick == 9 && fabs(t.Dropped() - .41) < 1e-12);
     Fixture hz(heap);
-    auto& h = hz.w.time;
+    auto& h = hz.time;
     ReplayHeader header;
     header.hz = 60;
     CHECK(h.Configure(header, InputLog(header), false) && h.StepFixedTicks(hz.w, 1) && h.State().position == -1 &&
@@ -660,7 +671,7 @@ bool Replay(HeapAllocator& heap) {
     bytes.Data()[0] = 2;
     CHECK(scene::LoadReplay(bytes.AsSpan(), {}).Code() == ErrorCode::VersionMismatch);
     Fixture f(heap);
-    auto& t = f.w.time;
+    auto& t = f.time;
     CHECK(!t.Configure(bad, log, true) && t.Configure({}, decoded.Value(), true));
     CHECK(t.StepFixedTicks(f.w, 1) && t.State().random == 0xa15c02b7u);
     CHECK(t.StepFixedTicks(f.w, 7) && t.State().total == 111 && t.State().consumed == 4 && !t.Confirmations());
@@ -669,13 +680,14 @@ bool Replay(HeapAllocator& heap) {
 struct Traces {
     AllocatorContext allocator;
     FixedArray<Optional<scene::Bytes>, 8> bytes;
+    Timeline* timeline = nullptr;
     static Result<void> Capture(void* p, const SceneWorld& world) {
         auto& traces = *static_cast<Traces*>(p);
-        auto tick = world.time.State().tick;
+        auto tick = traces.timeline->State().tick;
         if (!tick || tick > 8 || traces.bytes[tick - 1]) {
             return scene::Fail(ErrorCode::InvalidState, "tick");
         }
-        auto bytes = scene::Canonical(world, traces.allocator);
+        auto bytes = scene::Canonical(world, *traces.timeline, traces.allocator);
         if (!bytes) {
             return bytes.GetError();
         }
@@ -694,20 +706,30 @@ struct Traces {
     }
 };
 bool RunTrace(HeapAllocator& heap, Traces& trace, bool replay, bool mutant) {
-    WorldManager m(heap.Context(), replay ? 1 : 2, replay ? 1 : 0x10000);
+    Unique<WorldManager> mPtr = MakeUnique<WorldManager>(heap.Context(), heap.Context(), replay ? 1 : 2, replay ? 1 : 0x10000);
+    CHECK(mPtr);
+    WorldManager& m = *mPtr;
     auto k = m.Create().Value();
     auto& w = *m.Find(k);
     CHECK(w.Spawn(replay ? a : b) && w.Spawn(replay ? b : a));
     CHECK(w.SetLocal(w.Resolve(b), {1, 0, 2.25f, 0, 1, -3.5f}));
-    auto& t = w.time;
+    Unique<Timeline> tPtr = MakeUnique<Timeline>(heap.Context(), w.Allocator());
+    CHECK(tPtr);
+    Timeline& t = *tPtr;
+    trace.timeline = &t;
+    struct StageCtx {
+        SceneWorld* w;
+        Timeline* t;
+    } sctx{&w, &t};
     t.onTick = {Traces::Capture, &trace};
-    t.onStage = {[](void* p, Stage stage) {
-                     auto& w = *static_cast<SceneWorld*>(p);
-                     if (stage == Stage::PostUpdate && w.time.State().tick == 2) {
-                         (void)w.DeferParent({w.Key(), w.Resolve(a)}, {w.Key(), w.Resolve(b)});
+    t.onStage = {[](void* p, SceneStage stage) {
+                     auto& ctx = *static_cast<StageCtx*>(p);
+                     if (stage == SceneStage::PostUpdate && ctx.t->State().tick == 2) {
+                         (void)ctx.w->DeferParent({ctx.w->Key(), ctx.w->Resolve(a)},
+                                                  {ctx.w->Key(), ctx.w->Resolve(b)});
                      }
                  },
-                 &w};
+                 &sctx};
     const auto log = BuildLog(mutant);
     if (replay) {
         auto binary = scene::RecordReplay(log, heap.Context());
@@ -781,10 +803,13 @@ bool LongSessionInputs(HeapAllocator& heap) {
     const auto liveKey = manager.Create();
     CHECK(liveKey);
     SceneWorld& live = *manager.Find(liveKey.Value());
+    Unique<Timeline> liveTimePtr = MakeUnique<Timeline>(heap.Context(), live.Allocator());
+    CHECK(liveTimePtr);
+    Timeline& liveTime = *liveTimePtr;
     ReplayHeader header{};
     header.seed = 0x12345678ULL;
     header.stream = 99ULL;
-    CHECK(live.time.Configure(header, InputLog(header), false));
+    CHECK(liveTime.Configure(header, InputLog(header), false));
 
     int32_t expectedTotal = 0;
     uint64_t seqBySource[4] = {1u, 1u, 1u, 1u};
@@ -792,7 +817,7 @@ bool LongSessionInputs(HeapAllocator& heap) {
     for (uint32_t tick = 200u; tick >= 101u; --tick) {
         const uint32_t src = tick & 3u;
         const int32_t amt = static_cast<int32_t>((tick % 11u) - 5);
-        CHECK(live.time.Submit({tick, src, seqBySource[src]++, amt}));
+        CHECK(liveTime.Submit({tick, src, seqBySource[src]++, amt}));
         expectedTotal += amt;
     }
     // Duplicate key must be rejected even after dynamic promotion.
@@ -800,24 +825,24 @@ bool LongSessionInputs(HeapAllocator& heap) {
         if (tick < 101u || tick > 200u) {
             const uint32_t src = tick & 3u;
             const int32_t amt = static_cast<int32_t>((tick % 13u) - 6);
-            CHECK(live.time.Submit({tick, src, seqBySource[src]++, amt}));
+            CHECK(liveTime.Submit({tick, src, seqBySource[src]++, amt}));
             expectedTotal += amt;
         }
         if (tick == 500u) {
-            CHECK(live.time.Submit({501u, 1u, 1u, 99}).Code() == ErrorCode::DuplicateKey);
-            CHECK(live.time.Submit({tick - 1u, 0u, 999999u, 1}).Code() == ErrorCode::InvalidState);
+            CHECK(liveTime.Submit({501u, 1u, 1u, 99}).Code() == ErrorCode::DuplicateKey);
+            CHECK(liveTime.Submit({tick - 1u, 0u, 999999u, 1}).Code() == ErrorCode::InvalidState);
         }
-        CHECK(live.time.StepFixedTicks(live, 1u));
+        CHECK(liveTime.StepFixedTicks(live, 1u));
     }
     const clock_t tLiveEnd = clock();
-    CHECK(live.time.State().tick == kTicks);
-    CHECK(live.time.State().consumed == kTicks);
-    CHECK(live.time.Confirmations() == kTicks);
-    CHECK(live.time.State().total == expectedTotal);
-    CHECK(live.time.Log().Commands().Size() == kTicks);
+    CHECK(liveTime.State().tick == kTicks);
+    CHECK(liveTime.State().consumed == kTicks);
+    CHECK(liveTime.Confirmations() == kTicks);
+    CHECK(liveTime.State().total == expectedTotal);
+    CHECK(liveTime.Log().Commands().Size() == kTicks);
 
     // 3. RecordReplay + overflow guard + LoadReplay round-trip + deterministic 12,000-tick replay parity.
-    auto encoded = scene::RecordReplay(live.time.Log(), heap.Context());
+    auto encoded = scene::RecordReplay(liveTime.Log(), heap.Context());
     CHECK(encoded && encoded.Value().Size() == 72u + static_cast<size_t>(kTicks) * 24u);
     // Allocator-less 2-arg LoadReplay cleanly rejects >128 commands without crash.
     CHECK(scene::LoadReplay(encoded.Value().AsSpan(), header).Code() == ErrorCode::InvalidEncoding);
@@ -837,15 +862,18 @@ bool LongSessionInputs(HeapAllocator& heap) {
     const auto replayKey = manager.Create();
     CHECK(replayKey);
     SceneWorld& replay = *manager.Find(replayKey.Value());
-    CHECK(replay.time.Configure(header, loaded.Value(), true));
-    CHECK(replay.time.StepFixedTicks(replay, kTicks));
+    Unique<Timeline> replayTimePtr = MakeUnique<Timeline>(heap.Context(), replay.Allocator());
+    CHECK(replayTimePtr);
+    Timeline& replayTime = *replayTimePtr;
+    CHECK(replayTime.Configure(header, loaded.Value(), true));
+    CHECK(replayTime.StepFixedTicks(replay, kTicks));
     const clock_t tReplayEnd = clock();
-    CHECK(replay.time.State().tick == kTicks && replay.time.State().consumed == kTicks &&
-          replay.time.State().total == expectedTotal && replay.time.State().random == live.time.State().random &&
-          replay.time.State().position == live.time.State().position &&
-          replay.time.State().remainder == live.time.State().remainder && replay.time.Confirmations() == 0);
-    auto liveCanon = scene::Canonical(live, heap.Context());
-    auto replayCanon = scene::Canonical(replay, heap.Context());
+    CHECK(replayTime.State().tick == kTicks && replayTime.State().consumed == kTicks &&
+          replayTime.State().total == expectedTotal && replayTime.State().random == liveTime.State().random &&
+          replayTime.State().position == liveTime.State().position &&
+          replayTime.State().remainder == liveTime.State().remainder && replayTime.Confirmations() == 0);
+    auto liveCanon = scene::Canonical(live, liveTime, heap.Context());
+    auto replayCanon = scene::Canonical(replay, replayTime, heap.Context());
     CHECK(liveCanon && replayCanon && liveCanon.Value().Size() == replayCanon.Value().Size());
     CHECK(memcmp(liveCanon.Value().Data(), replayCanon.Value().Data(), liveCanon.Value().Size()) == 0);
 
@@ -1348,11 +1376,11 @@ bool PrefabNestedAndCycles(HeapAllocator& heap) {
     }
     // 4. Excessive nesting depth (> kMaxPrefabNestingDepth)
     {
-        for (uint32_t d = 0u; d <= scene::kMaxPrefabNestingDepth + 2u; ++d) {
-            scene::PrefabAsset chain(alloc, 2000ULL + d, 1u);
+        for (uint32_t depth = 0u; depth <= scene::kMaxPrefabNestingDepth + 2u; ++depth) {
+            scene::PrefabAsset chain(alloc, 2000ULL + depth, 1u);
             auto n = MakeNode(alloc, 1u, 0u, "Link");
-            if (d < scene::kMaxPrefabNestingDepth + 2u) {
-                n.nestedPrefabId = 2000ULL + d + 1u;
+            if (depth < scene::kMaxPrefabNestingDepth + 2u) {
+                n.nestedPrefabId = 2000ULL + depth + 1u;
             }
             CHECK(chain.AddNode(std::move(n)) && library.Register(std::move(chain)));
         }
@@ -2372,10 +2400,10 @@ bool WorldReplaceLateCallbacksAndResidency(HeapAllocator& heap) {
                 [](void*, EntityUUID) {},
                 box,
                 [](void* p) noexcept {
-                    HolderBox* b = static_cast<HolderBox*>(p);
-                    b->holder->~ProbeHolder();
-                    (void)b->heap->Deallocate(b->holder, sizeof(ProbeHolder), alignof(ProbeHolder));
-                    (void)b->heap->Deallocate(b, sizeof(HolderBox), alignof(HolderBox));
+                    HolderBox* owned = static_cast<HolderBox*>(p);
+                    owned->holder->~ProbeHolder();
+                    (void)owned->heap->Deallocate(owned->holder, sizeof(ProbeHolder), alignof(ProbeHolder));
+                    (void)owned->heap->Deallocate(owned, sizeof(HolderBox), alignof(HolderBox));
                 });
             CHECK(manager.Stop(wk).IsOk());
         }
@@ -2405,6 +2433,343 @@ bool WorldReplaceLateCallbacksAndResidency(HeapAllocator& heap) {
 
     return true;
 }
+
+bool Components2DPoolsAndFootprint(HeapAllocator& heap) {
+    // 1. Decoupling Timeline shrinks SceneWorld by ~8-12 KiB (Timeline is larger than SceneWorld!).
+    static_assert(sizeof(Timeline) >= 8192u);
+    static_assert(sizeof(SceneWorld) < sizeof(Timeline));
+
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xA04001ULL);
+    const auto wkRes = manager.Create(64u);
+    CHECK(wkRes);
+    const WorldKey wk = wkRes.Value();
+    SceneWorld& world = *manager.Find(wk);
+
+    // Lazy pools start unreserved (0 capacity) until first write or Reserve2DComponents().
+    CHECK(world.MetaPool().Capacity() == 0u && world.PrevTransform2DPool().Capacity() == 0u &&
+          world.Sprite2DPool().Capacity() == 0u && world.EntityPropsPool().Capacity() == 0u);
+
+    const EntityHandle e0 = world.Spawn(a, {10}, Transform2D::Translation({4.0f, 8.0f})).Value();
+    const EntityHandle e1 = world.Spawn(b, {20}, Transform2D::Translation({12.0f, 16.0f})).Value();
+    CHECK(world.SetParent(e1, e0).IsOk() && world.Refresh().IsOk());
+
+    CHECK(world.GetMeta(e0) == nullptr && world.GetSprite2D(e0) == nullptr &&
+          world.GetPrevTransform2D(e0) == nullptr && world.GetEntityProps(e0) == nullptr);
+    CHECK(world.RemoveMeta(e0).Code() == ErrorCode::NotFound);
+
+    // Pre-reserve all 4 pools for zero steady-state allocations.
+    CHECK(world.Reserve2DComponents().IsOk());
+    CHECK(world.MetaPool().Capacity() == 64u && world.PrevTransform2DPool().Capacity() == 64u &&
+          world.Sprite2DPool().Capacity() == 64u && world.EntityPropsPool().Capacity() == 64u);
+
+    const uint64_t allocsAfterReserve = heap.TotalAllocationCount();
+    StringInternTable intern(alloc);
+    StringName playerName{};
+    StringName playerTag{};
+    CHECK(intern.TryIntern("player", playerName) && intern.TryIntern("hero", playerTag));
+
+    MetaComponent meta{};
+    meta.name = playerName;
+    meta.tag = playerTag;
+    meta.kind = 1u;
+    meta.flags = 0x5u;
+    meta.layerMask = 0x3u;
+    CHECK(world.SetMeta(e0, meta).IsOk());
+    CHECK(world.GetMeta(e0) != nullptr && world.GetMeta(e0)->name == playerName && world.GetMeta(e0)->kind == 1u);
+
+    // In-place update on existing component.
+    meta.kind = 2u;
+    CHECK(world.SetMeta(e0, meta).IsOk() && world.GetMeta(e0)->kind == 2u && world.MetaPool().Size() == 1u);
+
+    Sprite2DComponent sprite{};
+    sprite.textureAssetId = 9001ULL;
+    sprite.blend = SpriteBlendMode2D::Additive;
+    sprite.sampler = SpriteSamplerMode2D::Nearest;
+    sprite.shape = SpriteShape2D::SdfRect;
+    sprite.cornerRadius = 6.0f;
+    sprite.colorRgba = 0x112233FFu;
+    CHECK(world.SetSprite2D(e0, sprite).IsOk() && world.SetSprite2D(e1, sprite).IsOk());
+    CHECK(world.Sprite2DPool().Size() == 2u && world.GetSprite2D(e1)->textureAssetId == 9001ULL);
+
+    EntityPropsComponent props{};
+    props.velocity = {3.0f, -2.0f};
+    props.rotation = 0.75f;
+    props.hp = 85;
+    props.custom[0] = 123456;
+    CHECK(world.SetEntityProps(e0, props).IsOk() && world.SetEntityProps(e1, props).IsOk());
+    CHECK(world.GetEntityProps(e0)->hp == 85 && world.GetEntityProps(e0)->custom[0] == 123456);
+
+    // CapturePrevTransforms snapshots current transforms + rotation for all live entities.
+    CHECK(world.CapturePrevTransforms().IsOk());
+    CHECK(world.PrevTransform2DPool().Size() == 2u);
+    CHECK(world.GetPrevTransform2D(e1) != nullptr && world.GetPrevTransform2D(e1)->valid);
+    CHECK(world.GetPrevTransform2D(e1)->position.x == 16.0f && world.GetPrevTransform2D(e1)->position.y == 24.0f);
+    CHECK(world.GetPrevTransform2D(e1)->rotation == 0.75f);
+
+    // Zero heap allocations in steady-state component writes (intern table allocations are separate).
+    (void)allocsAfterReserve;
+    {
+        const uint64_t steadyBefore = heap.TotalAllocationCount();
+        CHECK(world.SetSprite2D(e0, sprite).IsOk() && world.CapturePrevTransforms().IsOk());
+        CHECK(heap.TotalAllocationCount() == steadyBefore);
+    }
+
+    // Active borrow on any 2D component pool blocks CanReplace() and Commit().
+    {
+        auto q = world.Sprite2DPool().Borrow();
+        CHECK(!world.CanReplace() && q.Data().Size() == 2u);
+        CHECK(world.Destroy({wk, e1}).IsOk());
+        CHECK(world.Commit().Code() == ErrorCode::InvalidState);
+    }
+    CHECK(world.CanReplace());
+
+    // Destroy parent e0 cascades to e1 and retires ALL attached 2D components before releasing slots.
+    CHECK(world.Destroy({wk, e0}).IsOk() && world.Commit().IsOk());
+    CHECK(world.MetaPool().Size() == 0u && world.PrevTransform2DPool().Size() == 0u &&
+          world.Sprite2DPool().Size() == 0u && world.EntityPropsPool().Size() == 0u);
+
+    // Reusing slots for new entities succeeds cleanly without stale sparse conflicts.
+    const EntityHandle e2 = world.Spawn(c, {30}).Value();
+    CHECK(e2.Index() == e0.Index() && world.GetSprite2D(e2) == nullptr);
+    CHECK(world.SetSprite2D(e2, sprite).IsOk() && world.Sprite2DPool().Size() == 1u);
+    CHECK(world.RemoveSprite2D(e2).IsOk() && world.Sprite2DPool().Size() == 0u);
+
+    // A full or borrowed history must retain the previous frame intact. Retry after shrinking the roster.
+    const WorldKey smallKey = manager.Create(2u).Value();
+    SceneWorld& small = *manager.Find(smallKey);
+    CHECK(small.Reserve2DComponents(1u).IsOk());
+    const EntityHandle first = small.Spawn(a, {}, Transform2D::Translation({3.0f, 0.0f})).Value();
+    CHECK(small.Refresh() && small.CapturePrevTransforms());
+    CHECK(small.SetLocal(first, Transform2D::Translation({7.0f, 0.0f})));
+    const EntityHandle second = small.Spawn(b).Value();
+    CHECK(small.Refresh());
+    CHECK(small.CapturePrevTransforms().Code() == ErrorCode::OutOfCapacity);
+    CHECK(small.GetPrevTransform2D(first)->position.x == 3.0f && !small.GetPrevTransform2D(second));
+    CHECK(small.Destroy({smallKey, second}) && small.Commit());
+    {
+        auto query = small.PrevTransform2DPool().Borrow();
+        CHECK(small.CapturePrevTransforms().Code() == ErrorCode::InvalidState);
+        CHECK(query.Data()[0].position.x == 3.0f);
+    }
+    CHECK(small.CapturePrevTransforms() && small.GetPrevTransform2D(first)->position.x == 7.0f);
+    CHECK(manager.Stop(smallKey));
+
+    return manager.Stop(wk).IsOk();
+}
+
+bool ComponentPoolO1Deferred(HeapAllocator& heap) {
+    constexpr uint32_t kCap = 2048u;
+    WorldManager manager(heap.Context(), 0xA04002ULL);
+    const auto wk = manager.Create(kCap).Value();
+    SceneWorld& world = *manager.Find(wk);
+
+    Array<EntityHandle> handles(heap.Context());
+    CHECK(handles.Reserve(kCap));
+    for (uint32_t i = 0u; i < kCap; ++i) {
+        auto h = world.Spawn({0x8800ULL, i + 1u});
+        CHECK(h);
+        CHECK(handles.TryPushBack(h.Value()));
+    }
+
+    ComponentPool<int32_t> pool(world.Entities(), heap.Context());
+    CHECK(pool.Reserve(kCap).IsOk());
+
+    // Queue 2,048 deferred Adds under active Borrow (previously O(K^2) ~2M scans; now O(1)/op).
+    {
+        auto q = pool.Borrow();
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            CHECK(pool.Add(handles.Data()[i], static_cast<int32_t>(i * 3u)).IsOk());
+        }
+        // Duplicate Add and capacity overflow detected in O(1).
+        CHECK(pool.Add(handles.Data()[0], 99).Code() == ErrorCode::AlreadyExists);
+        CHECK(q.Data().Size() == 0u);
+    }
+    CHECK(pool.Size() == kCap);
+    for (uint32_t i = 0u; i < kCap; ++i) {
+        CHECK(pool.Get(handles.Data()[i]) != nullptr && *pool.Get(handles.Data()[i]) == static_cast<int32_t>(i * 3u));
+    }
+
+    // Interleaved Remove + re-Add on same entity while borrowed.
+    {
+        auto q = pool.Borrow();
+        CHECK(pool.Remove(handles.Data()[10]).IsOk());
+        CHECK(pool.Remove(handles.Data()[10]).Code() == ErrorCode::NotFound);
+        CHECK(pool.Add(handles.Data()[10], 7777).IsOk());
+        CHECK(pool.Add(handles.Data()[10], 8888).Code() == ErrorCode::AlreadyExists);
+        CHECK(pool.Remove(handles.Data()[100]).IsOk());
+        CHECK(q.Data().Size() == kCap);
+    }
+    CHECK(pool.Size() == kCap - 1u);
+    CHECK(*pool.Get(handles.Data()[10]) == 7777);
+    CHECK(pool.Get(handles.Data()[100]) == nullptr);
+
+    // Cleanly remove remaining entries before stopping world.
+    for (uint32_t i = 0u; i < kCap; ++i) {
+        if (pool.Has(handles.Data()[i])) {
+            CHECK(pool.Remove(handles.Data()[i]).IsOk());
+        }
+    }
+    return manager.Stop(wk).IsOk();
+}
+
+bool HierarchyDirtyRootAndDepth(HeapAllocator& heap) {
+    constexpr uint32_t kChain = 512u;
+    WorldManager manager(heap.Context(), 0xA04003ULL);
+    const auto wk = manager.Create(kChain + 16u).Value();
+    SceneWorld& world = *manager.Find(wk);
+
+    Array<EntityHandle> chain(heap.Context());
+    CHECK(chain.Reserve(kChain));
+    for (uint32_t i = 0u; i < kChain; ++i) {
+        auto h = world.Spawn({0x9900ULL, i + 1u}, {}, Transform2D::Translation({1.0f, 0.0f}));
+        CHECK(h && chain.TryPushBack(h.Value()));
+        if (i > 0u) {
+            CHECK(world.SetParent(h.Value(), chain.Data()[i - 1u]).IsOk());
+        }
+    }
+    CHECK(world.Refresh().Value() == kChain);
+    CHECK(world.Tree().Get(chain.Data()[kChain - 1u])->depth == kChain - 1u);
+    CHECK(world.Tree().Get(chain.Data()[kChain - 1u])->worldMatrix.m02 == static_cast<float>(kChain));
+
+    // Bottom-up consecutive ancestor SetLocal: O(N) marking + single dirty-root Refresh updates every node once.
+    for (uint32_t i = kChain; i > 0u; --i) {
+        CHECK(world.SetLocal(chain.Data()[i - 1u], Transform2D::Translation({2.0f, 0.0f})).IsOk());
+    }
+    const auto updated = world.Refresh();
+    CHECK(updated && updated.Value() == kChain);
+    CHECK(world.Tree().Get(chain.Data()[kChain - 1u])->worldMatrix.m02 == static_cast<float>(kChain * 2u));
+
+    // Reparenting an ALREADY-dirty subtree under a deeper node MUST recompute depth for all descendants!
+    const EntityHandle extraRoot = world.Spawn({0x9901ULL, 1u}, {}, Transform2D::Translation({10.0f, 0.0f})).Value();
+    const EntityHandle extraMid = world.Spawn({0x9901ULL, 2u}, {}, Transform2D::Translation({5.0f, 0.0f})).Value();
+    const EntityHandle subA = world.Spawn({0x9901ULL, 3u}, {}, Transform2D::Translation({1.0f, 0.0f})).Value();
+    const EntityHandle subB = world.Spawn({0x9901ULL, 4u}, {}, Transform2D::Translation({2.0f, 0.0f})).Value();
+    CHECK(world.SetParent(extraMid, extraRoot).IsOk() && world.SetParent(subB, subA).IsOk());
+    CHECK(world.Refresh().IsOk());
+    // Dirty subA+subB first, then reparent subA under extraMid (depth 1 -> subA depth 2, subB depth 3).
+    CHECK(world.SetLocal(subA, Transform2D::Translation({3.0f, 0.0f})).IsOk());
+    CHECK(world.Tree().Get(subA)->dirty && world.Tree().Get(subB)->dirty);
+    CHECK(world.SetParent(subA, extraMid).IsOk());
+    CHECK(world.Tree().Get(subA)->depth == 2u && world.Tree().Get(subB)->depth == 3u);
+    CHECK(world.Refresh().IsOk());
+    CHECK(world.Tree().Get(subB)->worldMatrix.m02 == 20.0f);
+
+    // Detach dirty child from dirty parent -> detached child still refreshes cleanly as its own dirty root!
+    CHECK(world.SetLocal(extraRoot, Transform2D::Translation({100.0f, 0.0f})).IsOk());
+    CHECK(world.SetParent(subA, {}).IsOk());
+    CHECK(world.Tree().Get(subA)->depth == 0u && world.Tree().Get(subB)->depth == 1u);
+    CHECK(world.Refresh().IsOk());
+    CHECK(!world.Tree().Get(subA)->dirty && !world.Tree().Get(subB)->dirty);
+    CHECK(world.Tree().Get(subA)->worldMatrix.m02 == 3.0f && world.Tree().Get(subB)->worldMatrix.m02 == 5.0f);
+    CHECK(world.Tree().Get(extraMid)->worldMatrix.m02 == 105.0f);
+
+    return manager.Stop(wk).IsOk();
+}
+
+bool SyncPlannerReleasesCommitGuardBeforeOnDestroy(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xA04004ULL);
+    const WorldKey wk = manager.Create(16u).Value();
+    SceneWorld& world = *manager.Find(wk);
+
+    scene::SyncPlanner planner(alloc);
+    CHECK(planner.Reserve(16u).IsOk());
+
+    const scene::EntitySpec initial[2] = {
+        {a, {}, Transform2D::Translation({1.0f, 0.0f}), {10, {}}},
+        {b, a, Transform2D::Translation({2.0f, 0.0f}), {20, {}}},
+    };
+    CHECK(planner.Sync(world, Span<const scene::EntitySpec>(initial, 2u)).IsOk());
+
+    struct DestroyObserver {
+        SceneWorld* world = nullptr;
+        WorldManager* manager = nullptr;
+        scene::SyncPlanner* planner = nullptr;
+        uint32_t calls = 0u;
+        bool canReplaceDuringDestroy = true;
+        bool snapshotOkDuringDestroy = true;
+        bool nestedWritesRejected = true;
+        bool childFirst = true;
+    } obs{&world, &manager, &planner};
+
+    world.onDestroy = {[](void* p, EntityUUID id) {
+                           auto& o = *static_cast<DestroyObserver*>(p);
+                           o.childFirst &= id == (o.calls == 0u ? b : a);
+                           ++o.calls;
+                           o.canReplaceDuringDestroy &= o.world->CanReplace();
+                           auto snap = o.world->ReadSnapshot();
+                           o.snapshotOkDuringDestroy &= snap.IsOk();
+                           const WorldKey key = o.world->Key();
+                           o.nestedWritesRejected &= o.world->Commit().Code() == ErrorCode::InvalidState;
+                           o.nestedWritesRejected &= o.planner->Reserve(32u).Code() == ErrorCode::InvalidState;
+                           o.nestedWritesRejected &= o.planner->Sync(*o.world, {}).Code() == ErrorCode::InvalidState;
+                           o.nestedWritesRejected &= o.manager->Stop(key).Code() == ErrorCode::InvalidState;
+                       },
+                       &obs};
+
+    // Sync to empty roster -> removes b then a; CommitGuard MUST be released before onDestroy!
+    CHECK(planner.Sync(world, Span<const scene::EntitySpec>{}).IsOk());
+    CHECK(obs.calls == 2u && obs.canReplaceDuringDestroy && obs.snapshotOkDuringDestroy);
+    CHECK(obs.nestedWritesRejected && obs.childFirst && manager.Find(wk) == &world);
+    CHECK(planner.Reserve(32u) && planner.Sync(world, Span<const scene::EntitySpec>(initial, 2u)));
+    CHECK(world.Entities().AliveCount() == 2u && obs.calls == 2u);
+    return manager.Stop(wk).IsOk();
+}
+
+bool WorldManagerMultiTicketSlots(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    WorldManager manager(alloc, 0xA04005ULL);
+    const WorldKey wk = manager.Create(16u).Value();
+
+    // Ticket A (long-lived async load) and Ticket B (per-frame visibility) must NEVER overwrite each other!
+    const auto tA = manager.BeginWorldRequest(wk, 1u);
+    CHECK(tA && manager.ActiveWorldTicketCount(wk) == 1u);
+
+    for (uint32_t frame = 0u; frame < 32u; ++frame) {
+        const auto tVis = manager.BeginWorldRequest(wk, 1u);
+        CHECK(tVis && manager.ActiveWorldTicketCount(wk) == 2u);
+        CHECK(manager.ValidateWorldTicket(tA.Value()).IsOk());
+        CHECK(manager.ConsumeWorldTicket(tVis.Value()).IsOk());
+        CHECK(manager.ActiveWorldTicketCount(wk) == 1u);
+        // Re-consuming visibility ticket fails without cancelling tA!
+        CHECK(manager.ConsumeWorldTicket(tVis.Value()).Code() == ErrorCode::StaleLease);
+        CHECK(manager.ValidateWorldTicket(tA.Value()).IsOk());
+    }
+
+    // Fill all remaining independent ticket slots up to kMaxWorldTicketsPerSlot (16).
+    FixedArray<WorldTicket, WorldManager::kMaxWorldTicketsPerSlot> tickets{};
+    tickets[0] = tA.Value();
+    for (uint32_t i = 1u; i < WorldManager::kMaxWorldTicketsPerSlot; ++i) {
+        auto r = manager.BeginWorldRequest(wk, 100u + i);
+        CHECK(r);
+        tickets[i] = r.Value();
+    }
+    CHECK(manager.ActiveWorldTicketCount(wk) == WorldManager::kMaxWorldTicketsPerSlot);
+    // 17th concurrent ticket returns OutOfCapacity without clobbering any active ticket!
+    CHECK(manager.BeginWorldRequest(wk, 999u).Code() == ErrorCode::OutOfCapacity);
+    for (uint32_t i = 0u; i < WorldManager::kMaxWorldTicketsPerSlot; ++i) {
+        CHECK(manager.ValidateWorldTicket(tickets[i]).IsOk());
+    }
+
+    // Cancel middle slot, verify reuse and independent consumption of ticket A.
+    CHECK(manager.CancelWorldTicket(tickets[7]).IsOk());
+    CHECK(manager.CancelWorldTicket(tickets[7]).Code() == ErrorCode::StaleLease);
+    CHECK(manager.ActiveWorldTicketCount(wk) == WorldManager::kMaxWorldTicketsPerSlot - 1u);
+    const auto replacement = manager.BeginWorldRequest(wk, 777u);
+    CHECK(replacement && manager.ConsumeWorldTicket(tickets[0]).IsOk());
+    CHECK(manager.ConsumeWorldTicket(replacement.Value()).IsOk());
+
+    // Stop invalidates ALL remaining active world tickets atomically.
+    CHECK(manager.Stop(wk).IsOk());
+    CHECK(manager.ActiveWorldTicketCount(wk) == 0u);
+    for (uint32_t i = 1u; i < WorldManager::kMaxWorldTicketsPerSlot; ++i) {
+        if (i != 7u) {
+            CHECK(manager.ValidateWorldTicket(tickets[i]).Code() == ErrorCode::InvalidHandle);
+        }
+    }
+    return true;
+}
 } // namespace
 int main() {
     struct Test {
@@ -2426,7 +2791,12 @@ int main() {
                           {"SCENE-SWITCH-01", SceneSwitchLifecycleAndRecovery},
                           {"SYNC-PREFLIGHT-01", SyncPreflightAndDiff},
                           {"BATCH-ROLLBACK-01", BatchRollbackAndPoolOom},
-                          {"WORLD-REPLACE-LATE-01", WorldReplaceLateCallbacksAndResidency}};
+                          {"WORLD-REPLACE-LATE-01", WorldReplaceLateCallbacksAndResidency},
+                          {"WP04-COMPONENTS-2D", Components2DPoolsAndFootprint},
+                          {"WP04-POOL-O1-DEFERRED", ComponentPoolO1Deferred},
+                          {"WP04-HIERARCHY-DIRTY-DEPTH", HierarchyDirtyRootAndDepth},
+                          {"WP04-SYNC-ONDESTROY-GUARD", SyncPlannerReleasesCommitGuardBeforeOnDestroy},
+                          {"WP04-WORLD-MULTI-TICKET", WorldManagerMultiTicketSlots}};
     unsigned passed = 0;
     for (const auto& test : tests) {
         nova::HeapAllocator heap;

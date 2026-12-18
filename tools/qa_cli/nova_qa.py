@@ -57,10 +57,11 @@ def main(argv: list[str] | None = None) -> int:
     p_build = sub.add_parser("build", help="Local QA-01 build (baker + project_builder + headless runner)")
     p_build.add_argument("--project", type=Path, required=True)
     p_build.add_argument("--out", type=Path, required=True)
-    p_build.add_argument("--targets", default="wasm", help="Comma-separated runner targets: wasm (native Windows runner retired under ADR-0021)")
-    p_build.add_argument("--export-target", default="web", help="Export target (default: web; windows/minigame targets retired under ADR-0020)")
+    p_build.add_argument("--targets", default="wasm", help="Headless QA runner (wasm), independent of the package target")
+    p_build.add_argument("--export-target", default="web", help="Game package target: web (default), android, windows or ios")
+    p_build.add_argument("--backend", help="Graphics backend: WebGL2, D3D12, Metal or (required for Android) GLES3 or Vulkan")
     p_build.add_argument("--export-profile", default="release-2d-web-static", help="Export FeatureProfile (default: release-2d-web-static)")
-    p_build.add_argument("--cook-profile", default="web_webgl2", help="Asset baker cook profile (web_webgl2; windows_vulkan retired under ADR-0021)")
+    p_build.add_argument("--cook-profile", help="Optional check against the cook profile inferred from target and backend")
     p_build.add_argument("--fail-cook", action="store_true", help="Negative test: inject asset cook pre-commit failure")
     p_build.add_argument("--fail-export-stage", default=None, help="Negative test: inject project_builder stage failure")
 
@@ -127,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
                         "ok": False,
                         "step": "00_preflight",
                         "code": "retired_target_adr0021",
-                        "message": "Runner target 'native' (Native Windows) retired under ADR-0021; use --targets wasm",
+                        "message": "Legacy 'native' runner retired under ADR-0021; use --targets wasm. Windows packages use --export-target windows",
                         "details": {"targets": list(targets), "adr": "ADR-0021", "recommendedTarget": "wasm"},
                     },
                     err=True,
@@ -139,8 +140,8 @@ def main(argv: list[str] | None = None) -> int:
                         "ok": False,
                         "step": "00_preflight",
                         "code": "retired_cook_profile_adr0021",
-                        "message": "Cook profile 'windows_vulkan' retired under ADR-0021; use --cook-profile web_webgl2",
-                        "details": {"cookProfile": args.cook_profile, "adr": "ADR-0021", "recommendedProfile": "web_webgl2"},
+                        "message": "Cook profile 'windows_vulkan' retired under ADR-0021; Windows requires windows_d3d12",
+                        "details": {"cookProfile": args.cook_profile, "adr": "ADR-0021", "recommendedProfile": "windows_d3d12"},
                     },
                     err=True,
                 )
@@ -151,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
                 targets=targets,
                 export_target=args.export_target,
                 export_profile=args.export_profile,
+                backend=args.backend,
                 cook_profile=args.cook_profile,
                 fail_cook=args.fail_cook,
                 fail_export_stage=args.fail_export_stage,

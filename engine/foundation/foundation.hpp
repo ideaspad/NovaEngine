@@ -11,7 +11,10 @@
 #include "memory/ownership.hpp"
 #include "memory/lease.hpp"
 #include "accounting/memory_accounting.hpp"
+#include "accounting/tracked_memory_session.hpp"
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 #include "accounting/domain_bound_allocator.hpp"
+#endif
 #include "sequence/error.hpp"
 #include "sequence/optional.hpp"
 #include "sequence/callback.hpp"
@@ -30,6 +33,8 @@
 #include "math/vec2.hpp"
 #include "math/rect2.hpp"
 #include "math/transform2d.hpp"
+#include "math/color.hpp"
+#include "math/mat4.hpp"
 #include "math/integer_math.hpp"
 #include "math/pcg32.hpp"
 

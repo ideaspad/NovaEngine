@@ -1435,7 +1435,10 @@ void TestHardening_ViewportCullingTiersAndCost(TestState& t, AllocatorContext al
 
     // 1. Dual-viewport culling via C11-01 CameraViewCache2D + partial trail retention + conservative fallback.
     {
-        camera::Camera2DSystem camSys;
+        Unique<camera::Camera2DSystem> camSysPtr = MakeUnique<camera::Camera2DSystem>(alloc);
+        VFX_CHECK(t, camSysPtr.Get() != nullptr);
+        if (!camSysPtr) return;
+        camera::Camera2DSystem& camSys = *camSysPtr;
         camera::ScreenAdapterConfig screenCfg{};
         screenCfg.designWidth = 640.0f;
         screenCfg.designHeight = 360.0f;
@@ -1884,6 +1887,803 @@ void TestHardening_DeviceLostAndOutputRebuild(TestState& t, AllocatorContext all
     VFX_CHECK(t, vfx.StepFixed(1u, kDt).IsOk());
     VFX_CHECK(t, pb->totalSpawned == spawnedBeforeLoss + 1u);
     VFX_CHECK(t, rt->points.Size() == 7u);
+
+    // A later child from the same CPU template has no binding in the original
+    // rebuild. Its old device handles must never re-enter the command stream.
+    const auto child = vfx.SpawnEmitter(compiled.Value(), 1u);
+    VFX_CHECK(t, child.IsOk());
+    VFX_CHECK(t, vfx.StepFixed(1u, kDt).IsOk());
+    gfx.BeginFrame();
+    dctx.ResetStats();
+    VFX_CHECK(t, vfx.Extract(rex).IsOk());
+    VFX_CHECK(t, dctx.quadBatchesSubmitted == 2u);
+    bool usedFallback = false;
+    for (size_t i = 0u; i < gfx.Items().Size(); ++i) {
+        const auto& item = gfx.Items()[i];
+        VFX_CHECK(t, (item.sourceTexture.value >> 48u) == 2u);
+        VFX_CHECK(t, (item.batchKey.pipeline.value >> 48u) == 2u);
+        if (item.sourceTexture == resSet.FallbackTexture()) {
+            usedFallback = true;
+            VFX_CHECK(t, item.batchKey.pipeline == resSet.FallbackInstancedPipeline());
+        }
+    }
+    VFX_CHECK(t, usedFallback);
+}
+
+// ============================================================================
+// G10 / WP-07 A: Blend modes (all 5 BlendMode2D), blend curves (Linear/Step/SmoothStep,
+//                AlphaOverLife, NaN clamping), premultiplied/opaque color encoding
+// ============================================================================
+template <typename QuadOutput, typename TrailOutput, typename ExtractionContext>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void TestHardening_BlendModesAndBlendCurves(TestState& t, AllocatorContext alloc) noexcept {
+    const rhi::DeviceCaps caps = rhi::NullDevice::NullCaps();
+    constexpr float kDt = 1.0f / 60.0f;
+
+    // 1. BlendMode validation & deterministic color encoding across all 5 canonical modes.
+    for (uint8_t m = 0u; m < static_cast<uint8_t>(BlendMode::Count); ++m) {
+        VFX_CHECK(t, IsValidBlendMode(m));
+    }
+    VFX_CHECK(t, !IsValidBlendMode(static_cast<uint8_t>(BlendMode::Count)));
+    VFX_CHECK(t, !IsValidBlendMode(255u));
+    VFX_CHECK(t, IsOpaqueBlendMode(static_cast<uint8_t>(BlendMode::Opaque)));
+    VFX_CHECK(t, !IsOpaqueBlendMode(static_cast<uint8_t>(BlendMode::Alpha)));
+    VFX_CHECK(t, !IsOpaqueBlendMode(static_cast<uint8_t>(BlendMode::Additive)));
+    VFX_CHECK(t, !IsOpaqueBlendMode(static_cast<uint8_t>(BlendMode::PremultipliedAlpha)));
+    VFX_CHECK(t, !IsOpaqueBlendMode(static_cast<uint8_t>(BlendMode::Multiply)));
+
+    const uint32_t semiGray = PackRGBA8(200u, 100u, 50u, 128u);
+    const uint32_t fadeZero = PackRGBA8(128u, 128u, 128u, 0u);
+    VFX_CHECK(t, EncodeColorForBlendMode(semiGray, static_cast<uint8_t>(BlendMode::Alpha)) == semiGray);
+    VFX_CHECK(t, EncodeColorForBlendMode(semiGray, static_cast<uint8_t>(BlendMode::Additive)) == semiGray);
+    VFX_CHECK(t, EncodeColorForBlendMode(semiGray, static_cast<uint8_t>(BlendMode::Opaque)) ==
+                     PackRGBA8(200u, 100u, 50u, 255u));
+    VFX_CHECK(t, EncodeColorForBlendMode(fadeZero, static_cast<uint8_t>(BlendMode::PremultipliedAlpha)) == 0u);
+    VFX_CHECK(t, EncodeColorForBlendMode(fadeZero, static_cast<uint8_t>(BlendMode::Multiply)) == 0u);
+    const uint32_t premul = EncodeColorForBlendMode(semiGray, static_cast<uint8_t>(BlendMode::PremultipliedAlpha));
+    VFX_CHECK(t, (premul & 0xFFu) == 100u && ((premul >> 8u) & 0xFFu) == 50u &&
+                     ((premul >> 16u) & 0xFFu) == 25u && ((premul >> 24u) & 0xFFu) == 128u);
+    VFX_CHECK(t, EncodeColorForBlendMode(semiGray, static_cast<uint8_t>(BlendMode::Multiply)) == premul);
+
+    // 2. Curve interpolation modes (Linear, Step, SmoothStep) + NaN clamping to keys[0].
+    {
+        AlphaOverLifeConfig ac{};
+        ac.keyCount = 2u;
+        ac.keys[0] = AlphaKey{0.0f, 1.0f};
+        ac.keys[1] = AlphaKey{1.0f, 0.0f};
+
+        ac.interpMode = CurveInterpMode::Linear;
+        VFX_CHECK(t, fabsf(EvaluateAlphaOverLife(ac, 0.25f, 0.5f) - 0.75f) < 1e-5f);
+        VFX_CHECK(t, fabsf(EvaluateAlphaOverLife(ac, nanf(""), 0.5f) - 1.0f) < 1e-5f);
+
+        ac.interpMode = CurveInterpMode::Step;
+        VFX_CHECK(t, fabsf(EvaluateAlphaOverLife(ac, 0.75f, 0.5f) - 1.0f) < 1e-5f);
+        VFX_CHECK(t, fabsf(EvaluateAlphaOverLife(ac, 1.0f, 0.5f) - 0.0f) < 1e-5f);
+
+        ac.interpMode = CurveInterpMode::SmoothStep;
+        const float ss = EvaluateAlphaOverLife(ac, 0.25f, 0.5f); // smoothstep(0.25)=0.15625 -> 1 - 0.15625 = 0.84375
+        VFX_CHECK(t, fabsf(ss - 0.84375f) < 1e-5f);
+
+        SizeOverLifeConfig sc{};
+        sc.keyCount = 2u;
+        sc.keys[0] = SizeKey{0.0f, Vec2(2.0f, 4.0f)};
+        sc.keys[1] = SizeKey{1.0f, Vec2(10.0f, 12.0f)};
+        sc.interpMode = CurveInterpMode::Step;
+        const Vec2 sNan = EvaluateSizeOverLife(sc, nanf(""), Vec2(1.0f, 1.0f));
+        VFX_CHECK(t, fabsf(sNan.x - 2.0f) < 1e-5f && fabsf(sNan.y - 4.0f) < 1e-5f);
+        const Vec2 sMid = EvaluateSizeOverLife(sc, 0.5f, Vec2(1.0f, 1.0f));
+        VFX_CHECK(t, fabsf(sMid.x - 2.0f) < 1e-5f);
+
+        ColorOverLifeConfig cc{};
+        cc.keyCount = 2u;
+        cc.keys[0] = ColorKey{0.0f, PackRGBA8(10u, 20u, 30u, 255u)};
+        cc.keys[1] = ColorKey{1.0f, PackRGBA8(210u, 220u, 230u, 0u)};
+        cc.interpMode = CurveInterpMode::SmoothStep;
+        VFX_CHECK(t, EvaluateColorOverLife(cc, nanf(""), 0u) == cc.keys[0].colorRGBA);
+        const uint32_t cQuarter = EvaluateColorOverLife(cc, 0.25f, 0u);
+        VFX_CHECK(t, (cQuarter & 0xFFu) >= 40u && (cQuarter & 0xFFu) <= 43u); // 10 + 200*0.15625 = 41.25
+    }
+
+    // 3. CompileEmitter rejects invalid blendMode, mismatched isOpaque, out-of-range zDepth, and bad alpha curves.
+    {
+        EmitterDesc badBlend = MakeBaseEmitter(7001u);
+        badBlend.outputs[0].blendMode = 5u;
+        VFX_CHECK(t, CompileEmitter(badBlend).IsErr());
+
+        EmitterDesc badOpaque = MakeBaseEmitter(7002u);
+        badOpaque.outputs[0].blendMode = static_cast<uint8_t>(BlendMode::Alpha);
+        badOpaque.outputs[0].isOpaque = true;
+        VFX_CHECK(t, CompileEmitter(badOpaque).IsErr());
+
+        EmitterDesc badExplicitDepth = MakeBaseEmitter(7003u);
+        badExplicitDepth.outputs[0].blendMode = static_cast<uint8_t>(BlendMode::Opaque);
+        badExplicitDepth.outputs[0].isOpaque = true;
+        badExplicitDepth.outputs[0].drawOrderMode = DrawOrderMode::ExplicitDepthOpaqueFrontToBack;
+        badExplicitDepth.outputs[0].zDepth = 1.5f;
+        VFX_CHECK(t, CompileEmitter(badExplicitDepth).IsErr());
+
+        EmitterDesc badTransDepth = MakeBaseEmitter(7004u);
+        badTransDepth.outputs[0].drawOrderMode = DrawOrderMode::TransparentDepthBackToFront;
+        badTransDepth.outputs[0].zDepth = -0.05f;
+        VFX_CHECK(t, CompileEmitter(badTransDepth).IsErr());
+
+        EmitterDesc badAlphaKey = MakeBaseEmitter(7005u);
+        badAlphaKey.alphaOverLife.keyCount = 2u;
+        badAlphaKey.alphaOverLife.keys[0] = AlphaKey{0.0f, 1.0f};
+        badAlphaKey.alphaOverLife.keys[1] = AlphaKey{1.0f, 1.2f};
+        VFX_CHECK(t, CompileEmitter(badAlphaKey).IsErr());
+
+        EmitterDesc badAlphaOrder = MakeBaseEmitter(7006u);
+        badAlphaOrder.alphaOverLife.keyCount = 2u;
+        badAlphaOrder.alphaOverLife.keys[0] = AlphaKey{0.7f, 1.0f};
+        badAlphaOrder.alphaOverLife.keys[1] = AlphaKey{0.2f, 0.0f};
+        VFX_CHECK(t, CompileEmitter(badAlphaOrder).IsErr());
+
+        EmitterDesc badCurveMode = MakeBaseEmitter(7007u);
+        badCurveMode.alphaOverLife.interpMode = static_cast<CurveInterpMode>(3u);
+        VFX_CHECK(t, CompileEmitter(badCurveMode).IsErr());
+    }
+
+    // 4. All 5 BlendModes + AlphaOverLife (without ColorOverLife, verifying no exponential decay) through
+    //    CanvasQuadOutput2D + CanvasTrailOutput2D + Graphics2D + Batcher2D!
+    {
+        VfxSystem vfx;
+        QuadOutput quadOut;
+        TrailOutput trailOut;
+        render::Graphics2D gfx;
+        render::Batcher2D batcher;
+        VFX_CHECK(t, vfx.Initialize(alloc, caps, 8u).IsOk());
+        VFX_CHECK(t, quadOut.Initialize(alloc, 64u).IsOk());
+        VFX_CHECK(t, trailOut.Initialize(alloc, 64u).IsOk());
+        VFX_CHECK(t, gfx.Initialize(alloc, 128u, 256u, 512u).IsOk());
+        VFX_CHECK(t, batcher.Initialize(alloc, 128u, 64u).IsOk());
+        VFX_CHECK(t, vfx.RegisterOutput(&quadOut).IsOk() && vfx.RegisterOutput(&trailOut).IsOk());
+        vfx.SetActiveWorld(1u);
+
+        EffectInstanceHandle handles[5]{};
+        for (uint8_t m = 0u; m < 5u; ++m) {
+            EmitterDesc d = MakeBaseEmitter(7100u + m);
+            d.simulation.maxParticles = 4u;
+            d.spawnRate = 0.0f;
+            d.burstCount = 1u;
+            d.bursts[0] = BurstEntry{0.0f, 1u, 1u, 0.0f};
+            d.lifetimeMin = 1.0f;
+            d.lifetimeMax = 1.0f;
+            d.velocityMin = Vec3(0.0f, 0.0f, 0.0f);
+            d.velocityMax = Vec3(0.0f, 0.0f, 0.0f);
+            d.radialSpeedMin = 0.0f;
+            d.radialSpeedMax = 0.0f;
+            d.gravity = Vec3(0.0f, 0.0f, 0.0f);
+            d.initialColorRGBA = PackRGBA8(200u, 100u, 50u, 255u);
+            d.colorOverLife.keyCount = 0u; // Test AlphaOverLife standalone (must not decay exponentially!)
+            d.alphaOverLife.keyCount = 2u;
+            d.alphaOverLife.interpMode = CurveInterpMode::Linear;
+            d.alphaOverLife.keys[0] = AlphaKey{0.0f, 1.0f};
+            d.alphaOverLife.keys[1] = AlphaKey{1.0f, 0.0f};
+            d.ribbon.enabled = true;
+            d.ribbon.pointLifetime = 1.0f;
+            d.ribbon.colorStartRGBA = PackRGBA8(200u, 100u, 50u, 255u);
+            d.ribbon.colorEndRGBA = PackRGBA8(200u, 100u, 50u, 255u);
+            d.ribbon.alphaOverLife.keyCount = 2u;
+            d.ribbon.alphaOverLife.keys[0] = AlphaKey{0.0f, 1.0f};
+            d.ribbon.alphaOverLife.keys[1] = AlphaKey{1.0f, 0.0f};
+
+            for (uint32_t oi = 0u; oi < 2u; ++oi) {
+                d.outputs[oi].blendMode = m;
+                d.outputs[oi].isOpaque = IsOpaqueBlendMode(m);
+                d.outputs[oi].sortBackToFront = !d.outputs[oi].isOpaque;
+                // One sort mode per group. Depth-ordered opaque draws precede painter-order draws.
+                d.outputs[oi].groupOrder = d.outputs[oi].isOpaque ? 0u : 1u;
+                d.outputs[oi].drawOrderMode =
+                    d.outputs[oi].isOpaque ? DrawOrderMode::ExplicitDepthOpaqueFrontToBack
+                                           : DrawOrderMode::NormalPainterOrder;
+                d.outputs[oi].zDepth = 0.5f;
+                d.outputs[oi].pipeline = rhi::RenderPipelineHandle{}; // Resolve via fallbackInstancedPipelines[m]
+            }
+            const Result<CompiledEmitter> compiled = CompileEmitter(d);
+            VFX_CHECK(t, compiled.IsOk());
+            const Result<EffectInstanceHandle> h =
+                vfx.SpawnEmitter(compiled.Value(), 1u, Vec3(20.0f + static_cast<float>(m) * 40.0f, 30.0f, 0.0f));
+            VFX_CHECK(t, h.IsOk());
+            handles[m] = h.Value();
+        }
+
+        // Advance 30 ticks = 0.5s (age/lifetime = 0.5 -> alphaOverLife = 0.5 -> alpha ~= 128).
+        for (uint32_t s = 0u; s < 30u; ++s) {
+            for (uint8_t m = 0u; m < 5u; ++m) {
+                VFX_CHECK(t, vfx.SetEffectTransform(handles[m],
+                                                    Vec3(20.0f + static_cast<float>(m) * 40.0f + static_cast<float>(s) * 2.0f,
+                                                         30.0f, 0.0f))
+                                 .IsOk());
+            }
+            VFX_CHECK(t, vfx.StepFixed(1u, kDt).IsOk());
+        }
+
+        // Verify particle alpha stayed near 128 (0.5 * 255) after 30 ticks (NOT 0 from exponential decay!).
+        const ParticleBufferSoA* pAlpha = vfx.TryGetParticleBuffer(handles[0], 0u);
+        VFX_CHECK(t, pAlpha != nullptr && pAlpha->aliveCount == 1u);
+        const uint32_t rawAlpha = (pAlpha->colorsRGBA.Data()[0] >> 24u) & 0xFFu;
+        VFX_CHECK(t, rawAlpha >= 120u && rawAlpha <= 140u);
+
+        gfx.BeginFrame();
+        ExtractionContext dctx{};
+        dctx.graphics = &gfx;
+        dctx.fallbackTexture = rhi::TextureHandle{UINT64_C(0x10)};
+        dctx.fallbackSampler = rhi::SamplerHandle{UINT64_C(0x20)};
+        for (uint8_t m = 0u; m < 5u; ++m) {
+            dctx.fallbackInstancedPipelines[m] = rhi::RenderPipelineHandle{UINT64_C(0x100) + m};
+            dctx.fallbackMeshPipelines[m] = rhi::RenderPipelineHandle{UINT64_C(0x200) + m};
+        }
+        RenderExtractionContext rex{1u, 1u, 1u, &dctx};
+        VFX_CHECK(t, vfx.Extract(rex).IsOk());
+        VFX_CHECK(t, dctx.quadInstancesSubmitted == 5u && dctx.trailMeshesSubmitted == 5u);
+
+        // Verify per-blend-mode pipeline selection & encoded colors in Graphics2D items.
+        bool seenInstPipe[5]{};
+        bool seenMeshPipe[5]{};
+        for (size_t i = 0u; i < gfx.Items().Size(); ++i) {
+            const render::DrawItem2D& item = gfx.Items()[i];
+            if (item.batchKey.vertexLayout == render::Draw2DKind::InstancedQuad48B) {
+                const uint64_t idx = item.batchKey.pipeline.value - UINT64_C(0x100);
+                VFX_CHECK(t, idx < 5u);
+                if (idx < 5u) {
+                    seenInstPipe[idx] = true;
+                    const uint32_t col = gfx.Instances()[item.payloadIndex].colorRGBA;
+                    const uint32_t r = col & 0xFFu;
+                    const uint32_t a = (col >> 24u) & 0xFFu;
+                    if (idx == static_cast<uint64_t>(BlendMode::Opaque)) {
+                        VFX_CHECK(t, a == 255u && r == 200u);
+                    } else if (idx == static_cast<uint64_t>(BlendMode::PremultipliedAlpha) ||
+                               idx == static_cast<uint64_t>(BlendMode::Multiply)) {
+                        // Premultiplied RGB is ~half of straight RGB (200 * ~0.5 ~= 100).
+                        VFX_CHECK(t, r >= 90u && r <= 115u && a >= 120u && a <= 140u);
+                    } else {
+                        // Straight Alpha & Additive preserve un-premultiplied RGB=200.
+                        VFX_CHECK(t, r == 200u && a >= 120u && a <= 140u);
+                    }
+                }
+            } else {
+                const uint64_t idx = item.batchKey.pipeline.value - UINT64_C(0x200);
+                VFX_CHECK(t, idx < 5u);
+                if (idx < 5u) {
+                    seenMeshPipe[idx] = true;
+                }
+            }
+        }
+        for (uint8_t m = 0u; m < 5u; ++m) {
+            VFX_CHECK(t, seenInstPipe[m] && seenMeshPipe[m]);
+        }
+
+        render::BatcherConfig bcfg{};
+        VFX_CHECK(t, batcher.Compile(gfx, bcfg).Code() == ErrorCode::InvalidArgument);
+        bcfg.hasDepthAttachment = true;
+        VFX_CHECK(t, batcher.Compile(gfx, bcfg).IsOk());
+        VFX_CHECK(t, batcher.Batches().Size() == 10u); // 5 distinct quad blend batches + 5 distinct trail blend batches
+    }
+}
+
+// ============================================================================
+// G10 / WP-07 B: Unified draw-order interleaving (A/B/A painter order & LocalYSort)
+//                and WorldCamera + Graphics2D PushClipRect culling
+// ============================================================================
+template <typename QuadOutput, typename TrailOutput, typename ExtractionContext>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void TestHardening_UnifiedDrawOrderAndCameraClip(TestState& t, AllocatorContext alloc) noexcept {
+    const rhi::DeviceCaps caps = rhi::NullDevice::NullCaps();
+    constexpr float kDt = 1.0f / 60.0f;
+
+    // 1. A/B/A interleaving (Sprite A -> VFX B -> Sprite C) via NormalPainterOrder + SetInstanceStableOrder,
+    //    plus LocalYSort interleaving (Sprite Top y=10 -> VFX Mid y=50 -> Sprite Bot y=90).
+    {
+        VfxSystem vfx;
+        QuadOutput quadOut;
+        render::Graphics2D gfx;
+        render::Batcher2D batcher;
+        VFX_CHECK(t, vfx.Initialize(alloc, caps, 8u).IsOk());
+        VFX_CHECK(t, quadOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, gfx.Initialize(alloc, 64u, 64u, 64u).IsOk());
+        VFX_CHECK(t, batcher.Initialize(alloc, 64u, 32u).IsOk());
+        VFX_CHECK(t, vfx.RegisterOutput(&quadOut).IsOk());
+        vfx.SetActiveWorld(1u);
+
+        auto makeSingleParticleEmitter = [](uint64_t seed, DrawOrderMode orderMode, int16_t layer) noexcept {
+            EmitterDesc d = MakeBaseEmitter(seed);
+            d.simulation.maxParticles = 2u;
+            d.spawnRate = 0.0f;
+            d.burstCount = 1u;
+            d.bursts[0] = BurstEntry{0.0f, 1u, 1u, 0.0f};
+            d.initShape.kind = InitShapeKind::Point;
+            d.velocityMin = Vec3(0.0f, 0.0f, 0.0f);
+            d.velocityMax = Vec3(0.0f, 0.0f, 0.0f);
+            d.radialSpeedMin = 0.0f;
+            d.radialSpeedMax = 0.0f;
+            d.gravity = Vec3(0.0f, 0.0f, 0.0f);
+            d.ribbon.enabled = false;
+            d.outputCount = 1u;
+            d.outputs[0].type = OutputType::CanvasQuad;
+            d.outputs[0].drawOrderMode = orderMode;
+            d.outputs[0].sortingLayer = layer;
+            d.outputs[0].zIndex = 0;
+            d.outputs[0].groupOrder = 0;
+            d.outputs[0].texture = rhi::TextureHandle{UINT64_C(0x501)};
+            d.outputs[0].sampler = rhi::SamplerHandle{UINT64_C(0x502)};
+            d.outputs[0].pipeline = rhi::RenderPipelineHandle{UINT64_C(0x503)};
+            return CompileEmitter(d);
+        };
+
+        const Result<CompiledEmitter> cPainter = makeSingleParticleEmitter(8001u, DrawOrderMode::NormalPainterOrder, 1);
+        const Result<CompiledEmitter> cYSort = makeSingleParticleEmitter(8002u, DrawOrderMode::LocalYSort, 2);
+        VFX_CHECK(t, cPainter.IsOk() && cYSort.IsOk());
+
+        const Result<EffectInstanceHandle> hPainter = vfx.SpawnEmitter(cPainter.Value(), 1u, Vec3(100.0f, 50.0f, 0.0f));
+        const Result<EffectInstanceHandle> hYSort = vfx.SpawnEmitter(cYSort.Value(), 1u, Vec3(100.0f, 50.0f, 0.0f));
+        VFX_CHECK(t, hPainter.IsOk() && hYSort.IsOk());
+        VFX_CHECK(t, vfx.SetInstanceStableOrder(hPainter.Value(), 20u).IsOk());
+        const uint64_t lowOrderHash = vfx.ComputeStateFingerprint();
+        VFX_CHECK(t, vfx.SetInstanceStableOrder(hPainter.Value(), UINT64_C(0x100000014)).IsOk());
+        VFX_CHECK(t, vfx.ComputeStateFingerprint() != lowOrderHash);
+        VFX_CHECK(t, vfx.SetInstanceStableOrder(hPainter.Value(), 20u).IsOk());
+        VFX_CHECK(t, vfx.ComputeStateFingerprint() == lowOrderHash);
+        VFX_CHECK(t, vfx.StepFixed(1u, kDt).IsOk());
+
+        gfx.BeginFrame();
+        // Submit Sprite A (stableOrder=10) and Sprite C (stableOrder=30) BEFORE extracting VFX B (stableOrder=20)!
+        render::Instance2D sprA{};
+        sprA.x = 10.0f;
+        sprA.y = 50.0f;
+        sprA.colorRGBA = PackRGBA8(11u, 0u, 0u, 255u);
+        render::Instance2D sprC{};
+        sprC.x = 200.0f;
+        sprC.y = 50.0f;
+        sprC.colorRGBA = PackRGBA8(33u, 0u, 0u, 255u);
+
+        const rhi::TextureHandle kSharedTex{UINT64_C(0x501)};
+        render::DrawSubmitOptions optPainter{};
+        optPainter.sortingLayer = 1;
+        optPainter.groupMode = render::DrawGroupMode::NormalPainterOrder;
+        optPainter.pipeline = rhi::RenderPipelineHandle{UINT64_C(0x503)};
+        optPainter.sampler = rhi::SamplerHandle{UINT64_C(0x502)};
+        optPainter.explicitStableOrder = 10u;
+        VFX_CHECK(t, gfx.DrawInstances(kSharedTex, Span<const render::Instance2D>(&sprA, 1u), optPainter).IsOk());
+        optPainter.explicitStableOrder = 30u;
+        VFX_CHECK(t, gfx.DrawInstances(kSharedTex, Span<const render::Instance2D>(&sprC, 1u), optPainter).IsOk());
+
+        // Submit Y-sorted sprites at y=90 and y=10 on layer 2 (VFX is at y=50).
+        render::Instance2D sprBot{};
+        sprBot.x = 100.0f;
+        sprBot.y = 90.0f;
+        sprBot.colorRGBA = PackRGBA8(90u, 0u, 0u, 255u);
+        render::Instance2D sprTop{};
+        sprTop.x = 100.0f;
+        sprTop.y = 10.0f;
+        sprTop.colorRGBA = PackRGBA8(10u, 0u, 0u, 255u);
+
+        render::DrawSubmitOptions optYSort = optPainter;
+        optYSort.sortingLayer = 2;
+        optYSort.groupMode = render::DrawGroupMode::LocalYSort;
+        optYSort.explicitStableOrder = 0u;
+        VFX_CHECK(t, gfx.DrawInstances(kSharedTex, Span<const render::Instance2D>(&sprBot, 1u), optYSort).IsOk());
+        VFX_CHECK(t, gfx.DrawInstances(kSharedTex, Span<const render::Instance2D>(&sprTop, 1u), optYSort).IsOk());
+
+        ExtractionContext dctx{};
+        dctx.graphics = &gfx;
+        dctx.enableViewportCulling = false;
+        RenderExtractionContext rex{1u, 1u, 1u, &dctx};
+        VFX_CHECK(t, vfx.Extract(rex).IsOk());
+
+        render::BatcherConfig bcfg{};
+        VFX_CHECK(t, batcher.Compile(gfx, bcfg).IsOk());
+        const Span<const uint32_t> sorted = batcher.SortedIndices();
+        VFX_CHECK(t, sorted.Size() == 6u);
+
+        // Layer 1 (indices 0..2): Sprite A (stableOrder=10, r=11) -> VFX B (stableOrder=20) -> Sprite C (stableOrder=30, r=33).
+        VFX_CHECK(t, gfx.Items()[sorted[0]].stableOrder == 10u);
+        VFX_CHECK(t, gfx.Items()[sorted[1]].stableOrder == 20u);
+        VFX_CHECK(t, gfx.Items()[sorted[2]].stableOrder == 30u);
+        VFX_CHECK(t, (gfx.Instances()[gfx.Items()[sorted[0]].payloadIndex].colorRGBA & 0xFFu) == 11u);
+        VFX_CHECK(t, (gfx.Instances()[gfx.Items()[sorted[2]].payloadIndex].colorRGBA & 0xFFu) == 33u);
+
+        // Layer 2 (indices 3..5): Sprite Top (y=10) -> VFX Mid (y=50) -> Sprite Bot (y=90).
+        // LocalYSort uses the foot of each item. Check both its original center and the derived sort key.
+        constexpr float centers[] = {10.0f, 50.0f, 90.0f};
+        for (size_t i = 0u; i < 3u; ++i) {
+            const auto& item = gfx.Items()[sorted[i + 3u]];
+            const auto& instance = gfx.Instances()[item.payloadIndex];
+            VFX_CHECK(t, fabsf(instance.y - centers[i]) < 1e-4f);
+            VFX_CHECK(t, fabsf(item.sortY - (centers[i] + 0.5f * fabsf(instance.sy))) < 1e-4f);
+        }
+    }
+
+    // 2. WorldCameraView + active Graphics2D PushClipRect culling (including DPR=2.0 physical clip & empty clip).
+    {
+        Unique<camera::Camera2DSystem> camSysPtr = MakeUnique<camera::Camera2DSystem>(alloc);
+        VFX_CHECK(t, camSysPtr.Get() != nullptr);
+        if (!camSysPtr) return;
+        camera::Camera2DSystem& camSys = *camSysPtr;
+        camera::ScreenAdapterConfig screenCfg{};
+        screenCfg.designWidth = 640.0f;
+        screenCfg.designHeight = 360.0f;
+        camera::SurfaceMetrics metrics{};
+        metrics.logicalWidth = 640u;
+        metrics.logicalHeight = 360u;
+        metrics.rawDpr = 2.0f;
+
+        VFX_CHECK(t, camSys.RegisterViewport(1u, screenCfg).IsOk());
+        VFX_CHECK(t, camSys.CommitSurfaceMetrics(1u, metrics).IsOk());
+        camera::Camera2DState cam{};
+        cam.position = Vec2(320.0f, 180.0f);
+        VFX_CHECK(t, camSys.SetCameraState(1u, cam).IsOk());
+        const Result<camera::Camera2DSnapshot> snap = camSys.GetSnapshot(1u);
+        VFX_CHECK(t, snap.IsOk());
+        camera::CameraViewCache2D viewCache(camSys);
+        const Result<camera::CameraView2D> view =
+            viewCache.Resolve(snap.Value().Token(), camera::CameraSample::InterpolatedVisual);
+        VFX_CHECK(t, view.IsOk());
+
+        VfxSystem vfx;
+        QuadOutput quadOut;
+        TrailOutput trailOut;
+        render::Graphics2D gfx;
+        VFX_CHECK(t, vfx.Initialize(alloc, caps, 8u).IsOk());
+        VFX_CHECK(t, quadOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, trailOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, gfx.Initialize(alloc, 64u, 64u, 128u).IsOk());
+        VFX_CHECK(t, vfx.RegisterOutput(&quadOut).IsOk() && vfx.RegisterOutput(&trailOut).IsOk());
+        vfx.SetActiveWorld(1u);
+
+        EmitterDesc em = MakeBaseEmitter(8100u);
+        em.spawnRate = 0.0f;
+        em.burstCount = 1u;
+        em.bursts[0] = BurstEntry{0.0f, 2u, 1u, 0.0f};
+        em.initShape.kind = InitShapeKind::Point;
+        em.velocityMin = Vec3(0.0f, 0.0f, 0.0f);
+        em.velocityMax = Vec3(0.0f, 0.0f, 0.0f);
+        em.radialSpeedMin = 0.0f;
+        em.radialSpeedMax = 0.0f;
+        em.gravity = Vec3(0.0f, 0.0f, 0.0f);
+        em.lifetimeMin = 1.0f;
+        em.lifetimeMax = 1.0f;
+        em.ribbon.enabled = false;
+        em.outputCount = 1u;
+        em.outputs[0].texture = rhi::TextureHandle{UINT64_C(0x11)};
+        em.outputs[0].sampler = rhi::SamplerHandle{UINT64_C(0x22)};
+        em.outputs[0].pipeline = rhi::RenderPipelineHandle{UINT64_C(0x33)};
+
+        const Result<CompiledEmitter> compiled = CompileEmitter(em);
+        VFX_CHECK(t, compiled.IsOk());
+
+        // Both emitters are inside the 640x360 world camera:
+        // hInClip at world (40, 40) -> physical screen (80, 80) at DPR=2.0.
+        // hOutClip at world (300, 200) -> physical screen (600, 400) at DPR=2.0.
+        const Result<EffectInstanceHandle> hInClip = vfx.SpawnEmitter(compiled.Value(), 1u, Vec3(40.0f, 40.0f, 0.0f));
+        const Result<EffectInstanceHandle> hOutClip = vfx.SpawnEmitter(compiled.Value(), 1u, Vec3(300.0f, 200.0f, 0.0f));
+        VFX_CHECK(t, hInClip.IsOk() && hOutClip.IsOk());
+        VFX_CHECK(t, vfx.StepFixed(1u, kDt).IsOk());
+
+        // Clip physical rect (0, 0, 200, 200) includes hInClip (80, 80) and excludes hOutClip (600, 400)!
+        gfx.BeginFrame();
+        VFX_CHECK(t, gfx.PushClipRect(rhi::Rect2D{0, 0, 200u, 200u}).IsOk());
+        ExtractionContext dctx{};
+        dctx.graphics = &gfx;
+        dctx.enableViewportCulling = true;
+        dctx.worldCameraView = &view.Value();
+        RenderExtractionContext rex{1u, 1u, 1u, &dctx};
+        VFX_CHECK(t, vfx.Extract(rex).IsOk());
+        VFX_CHECK(t, dctx.quadInstancesSubmitted == 2u);
+        VFX_CHECK(t, dctx.outputsCulled == 1u); // hOutClip culled by worldCameraView + PushClipRect intersection!
+
+        // Push a disjoint child clip rect -> empty intersection culls even hInClip!
+        dctx.ResetStats();
+        VFX_CHECK(t, gfx.PushClipRect(rhi::Rect2D{400, 400, 50u, 50u}).IsOk());
+        VFX_CHECK(t, vfx.Extract(rex).IsOk());
+        VFX_CHECK(t, dctx.quadInstancesSubmitted == 0u && dctx.outputsCulled == 2u);
+        VFX_CHECK(t, gfx.PopClipRect().IsOk() && gfx.PopClipRect().IsOk());
+    }
+}
+
+// ============================================================================
+// G10 / WP-07 C: Two-phase ADR-0018 commit (PrepareFixedStep / CommitPreparedStep /
+//                DiscardPreparedStep), single-publish per tick, zero-alloc onCommit,
+//                OOM failure non-corruption, and device-recovery idempotence
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void TestHardening_TwoPhaseCommitSinglePublishAndRecovery(TestState& t, AllocatorContext alloc) noexcept {
+    const rhi::DeviceCaps caps = rhi::NullDevice::NullCaps();
+    constexpr float kDt = 1.0f / 60.0f;
+
+    struct LimitedAllocState {
+        HeapAllocator backing;
+        size_t maxAllocs = 0u;
+        size_t allocCount = 0u;
+    };
+    auto limAllocFn = [](void* ud, size_t size, size_t align) noexcept -> void* {
+        LimitedAllocState* st = static_cast<LimitedAllocState*>(ud);
+        if (st->allocCount >= st->maxAllocs) {
+            return nullptr;
+        }
+        ++st->allocCount;
+        return st->backing.Context().AllocateRaw(size, align);
+    };
+    auto limDeallocFn = [](void* ud, void* ptr, size_t size, size_t align) noexcept -> bool {
+        LimitedAllocState* st = static_cast<LimitedAllocState*>(ud);
+        return st->backing.Context().DeallocateRaw(ptr, size, align);
+    };
+
+    // 1. Parity vs direct StepFixed + snapshot isolation before commit + zero-alloc CommitPreparedStep & steady Prepare!
+    {
+        HeapAllocator trackedHeap;
+        const AllocatorContext trackedAlloc = trackedHeap.Context();
+
+        EmitterDesc d = MakeBaseEmitter(9001u);
+        d.simulation.maxParticles = 32u;
+        d.ribbon.enabled = true;
+        const Result<CompiledEmitter> compiled = CompileEmitter(d);
+        VFX_CHECK(t, compiled.IsOk());
+
+        VfxSystem sysRef;
+        VfxSystem sysTwoPhase;
+        VFX_CHECK(t, sysRef.Initialize(alloc, caps, 8u).IsOk());
+        VFX_CHECK(t, sysTwoPhase.Initialize(trackedAlloc, caps, 8u).IsOk());
+        sysRef.SetActiveWorld(1u);
+        sysTwoPhase.SetActiveWorld(1u);
+
+        const Result<EffectInstanceHandle> hRef = sysRef.SpawnEmitter(compiled.Value(), 1u, Vec3(10.0f, 10.0f, 0.0f));
+        const Result<EffectInstanceHandle> hTwo = sysTwoPhase.SpawnEmitter(compiled.Value(), 1u, Vec3(10.0f, 10.0f, 0.0f));
+        VFX_CHECK(t, hRef.IsOk() && hTwo.IsOk());
+
+        // Invalid targetTick == 0 rejected.
+        VFX_CHECK(t, sysTwoPhase.PrepareFixedStep(0u, kDt).Code() == ErrorCode::InvalidArgument);
+        VFX_CHECK(t, !sysTwoPhase.HasPreparedStep() && !sysTwoPhase.HasPublishedStepTick());
+
+        // Run 20 ticks comparing two-phase vs direct StepFixed.
+        for (uint64_t tick = 1u; tick <= 20u; ++tick) {
+            const Vec3 pos(10.0f + static_cast<float>(tick) * 4.0f, 10.0f + static_cast<float>(tick), 0.0f);
+            VFX_CHECK(t, sysRef.SetEffectTransform(hRef.Value(), pos).IsOk());
+            VFX_CHECK(t, sysRef.StepFixed(1u, kDt).IsOk());
+
+            const uint64_t liveFpBefore = sysTwoPhase.ComputeStateFingerprint();
+            const uint64_t liveTickBefore = sysTwoPhase.SimulationTickCount();
+            const uint64_t allocsBeforePrepare = trackedHeap.TotalAllocationCount();
+
+            VFX_CHECK(t, sysTwoPhase.StageEffectTransform(hTwo.Value(), pos).IsOk());
+            VFX_CHECK(t, sysTwoPhase.PrepareFixedStep(tick, kDt).IsOk());
+            VFX_CHECK(t, sysTwoPhase.HasPreparedStep() && sysTwoPhase.PreparedTargetTick() == tick);
+
+            // Live snapshot MUST be 100% untouched before CommitPreparedStep()!
+            VFX_CHECK(t, sysTwoPhase.ComputeStateFingerprint() == liveFpBefore);
+            VFX_CHECK(t, sysTwoPhase.SimulationTickCount() == liveTickBefore);
+
+            // External mutations & StepFixed rejected while prepared step is pending.
+            VFX_CHECK(t, sysTwoPhase.StepFixed(1u, kDt).Code() == ErrorCode::InvalidState);
+            VFX_CHECK(t, sysTwoPhase.SpawnEmitter(compiled.Value(), 1u).Code() == ErrorCode::InvalidState);
+            if (tick == 2u) {
+                const EffectInstanceHandle h = hTwo.Value();
+                const uint32_t next = sysTwoPhase.NextGeneration();
+                VFX_CHECK(t, sysTwoPhase.AdvanceGenerationFloor(next + 1u).Code() == ErrorCode::InvalidState);
+                VFX_CHECK(t, sysTwoPhase.SetEffectTransform(h, Vec3{}).Code() == ErrorCode::InvalidState);
+                VFX_CHECK(t, sysTwoPhase.SetEffectEmitting(h, false).Code() == ErrorCode::InvalidState);
+                VFX_CHECK(t, sysTwoPhase.SetInstanceStableOrder(h, 13u).Code() == ErrorCode::InvalidState);
+                VFX_CHECK(t, sysTwoPhase.SetInstanceLogicalKey(h, 9u).Code() == ErrorCode::InvalidState);
+                VFX_CHECK(t, sysTwoPhase.StopEffect(h).Code() == ErrorCode::InvalidState);
+                VFX_CHECK(t, sysTwoPhase.FlushPendingDeathEvents().Code() == ErrorCode::InvalidState);
+                sysTwoPhase.ClearAllTrails(1u);
+                sysTwoPhase.ShiftOrigin(1u, Vec3(2.0f, 5.0f, 0.0f));
+                VFX_CHECK(t, sysTwoPhase.NextGeneration() == next);
+                VFX_CHECK(t, !sysTwoPhase.FindInstanceByLogicalKey(1u, 9u).IsValid());
+                VFX_CHECK(t, sysTwoPhase.ComputeStateFingerprint() == liveFpBefore);
+            }
+
+            // CommitPreparedStep() MUST perform ZERO heap allocations!
+            const uint64_t allocsBeforeCommit = trackedHeap.TotalAllocationCount();
+            VFX_CHECK(t, sysTwoPhase.CommitPreparedStep());
+            VFX_CHECK(t, trackedHeap.TotalAllocationCount() == allocsBeforeCommit);
+            VFX_CHECK(t, !sysTwoPhase.HasPreparedStep() && sysTwoPhase.HasPublishedStepTick() &&
+                             sysTwoPhase.LastPublishedStepTick() == tick);
+
+            // Duplicate CommitPreparedStep() returns false (single-publish!).
+            VFX_CHECK(t, !sysTwoPhase.CommitPreparedStep());
+
+            // Steady-state PrepareFixedStep + CommitPreparedStep (after staging pool warms up on tick 1) = 0 allocs!
+            if (tick >= 3u) {
+                VFX_CHECK(t, trackedHeap.TotalAllocationCount() == allocsBeforePrepare);
+            }
+
+            // Bit-for-bit parity with direct StepFixed!
+            VFX_CHECK(t, sysTwoPhase.ComputeStateFingerprint() == sysRef.ComputeStateFingerprint());
+        }
+
+        // Duplicate / replayed targetTick rejected with AlreadyExists without corrupting snapshot!
+        const uint64_t fpAfter20 = sysTwoPhase.ComputeStateFingerprint();
+        VFX_CHECK(t, sysTwoPhase.StageEffectTransform(hTwo.Value(), Vec3{}).IsOk());
+        VFX_CHECK(t, sysTwoPhase.StageEffectEmitting(hTwo.Value(), false).IsOk());
+        VFX_CHECK(t, sysTwoPhase.PrepareFixedStep(20u, kDt).Code() == ErrorCode::AlreadyExists);
+        VFX_CHECK(t, sysTwoPhase.PrepareFixedStep(15u, kDt).Code() == ErrorCode::AlreadyExists);
+        VFX_CHECK(t, !sysTwoPhase.HasPreparedStep() && sysTwoPhase.ComputeStateFingerprint() == fpAfter20);
+        VFX_CHECK(t, sysRef.StepFixed(1u, kDt).IsOk());
+        VFX_CHECK(t, sysTwoPhase.PrepareFixedStep(21u, kDt).IsOk() && sysTwoPhase.CommitPreparedStep());
+        VFX_CHECK(t, sysTwoPhase.ComputeStateFingerprint() == sysRef.ComputeStateFingerprint());
+
+        // World switch resets published tick guard cleanly so World 2 can start at tick 1.
+        sysTwoPhase.SetActiveWorld(2u, true);
+        VFX_CHECK(t, !sysTwoPhase.HasPublishedStepTick() && sysTwoPhase.LastPublishedStepTick() == 0u);
+        VFX_CHECK(t, sysTwoPhase.PrepareFixedStep(1u, kDt).IsOk());
+        VFX_CHECK(t, sysTwoPhase.CommitPreparedStep());
+        VFX_CHECK(t, sysTwoPhase.LastPublishedStepTick() == 1u);
+
+        sysTwoPhase.Shutdown();
+        VFX_CHECK(t, trackedHeap.ActiveCount() == 0u && trackedHeap.ActiveBytes() == 0u);
+    }
+
+    // 2. DiscardPreparedStep() rollback with cascading sub-emitter child + retry + mid-prepare OOM non-corruption.
+    {
+        EmitterDesc childDesc = MakeBaseEmitter(9102u);
+        childDesc.emitterId = 9102u;
+        childDesc.simulation.maxParticles = 4u;
+        childDesc.spawnRate = 0.0f;
+        childDesc.burstCount = 1u;
+        childDesc.bursts[0] = BurstEntry{0.0f, 2u, 1u, 0.0f};
+        childDesc.lifetimeMin = 0.5f;
+        childDesc.lifetimeMax = 0.5f;
+        childDesc.ribbon.enabled = false;
+
+        EmitterDesc parentDesc = MakeBaseEmitter(9101u);
+        parentDesc.emitterId = 9101u;
+        parentDesc.simulation.maxParticles = 4u;
+        parentDesc.spawnRate = 0.0f;
+        parentDesc.burstCount = 1u;
+        parentDesc.bursts[0] = BurstEntry{0.0f, 1u, 1u, 0.0f};
+        parentDesc.lifetimeMin = kDt * 0.5f; // Dies on tick 2 -> spawns cascade child!
+        parentDesc.lifetimeMax = kDt * 0.5f;
+        parentDesc.ribbon.enabled = false;
+        parentDesc.deathSubEmitterKey = 9102u;
+
+        const Result<CompiledEmitter> cChild = CompileEmitter(childDesc);
+        const Result<CompiledEmitter> cParent = CompileEmitter(parentDesc);
+        VFX_CHECK(t, cChild.IsOk() && cParent.IsOk());
+
+        VfxSystem sys;
+        VFX_CHECK(t, sys.Initialize(alloc, caps, 8u).IsOk());
+        VFX_CHECK(t, sys.RegisterDeathSubEmitter(9102u, cChild.Value()).IsOk());
+        sys.SetActiveWorld(1u);
+        const Result<EffectInstanceHandle> hP = sys.SpawnEmitter(cParent.Value(), 1u, Vec3(5.0f, 5.0f, 0.0f));
+        VFX_CHECK(t, hP.IsOk());
+
+        // Tick 1 spawns parent particle.
+        VFX_CHECK(t, sys.PrepareFixedStep(1u, kDt).IsOk() && sys.CommitPreparedStep());
+        const uint64_t fpBeforeDeathTick = sys.ComputeStateFingerprint();
+        const uint32_t activeBeforeDeathTick = sys.ActiveInstanceCount();
+        VFX_CHECK(t, activeBeforeDeathTick == 1u);
+
+        // Tick 2 kills parent particle and spawns cascade child in staging, then we DISCARD!
+        VFX_CHECK(t, sys.PrepareFixedStep(2u, kDt).IsOk());
+        VFX_CHECK(t, sys.ActiveInstanceCount() == activeBeforeDeathTick); // Live untouched!
+        sys.DiscardPreparedStep();
+        VFX_CHECK(t, !sys.HasPreparedStep());
+        VFX_CHECK(t, sys.ComputeStateFingerprint() == fpBeforeDeathTick);
+        VFX_CHECK(t, sys.ActiveInstanceCount() == activeBeforeDeathTick);
+
+        // Retry tick 2 and commit -> cascade child is now cleanly live!
+        VFX_CHECK(t, sys.PrepareFixedStep(2u, kDt).IsOk() && sys.CommitPreparedStep());
+        VFX_CHECK(t, sys.ActiveInstanceCount() == 2u);
+    }
+
+    // 3. OOM during PrepareFixedStep() staging clone leaves live snapshot 100% untouched & leaks 0 bytes.
+    {
+        LimitedAllocState lim{};
+        lim.maxAllocs = 1000u;
+        AllocatorContext limCtx{};
+        limCtx.state = &lim;
+        limCtx.allocate = limAllocFn;
+        limCtx.deallocate = limDeallocFn;
+        limCtx.instanceId = NextAllocatorInstanceId();
+
+        EmitterDesc d = MakeBaseEmitter(9201u);
+        const Result<CompiledEmitter> compiled = CompileEmitter(d);
+        VFX_CHECK(t, compiled.IsOk());
+
+        {
+            VfxSystem sys;
+            VFX_CHECK(t, sys.Initialize(limCtx, caps, 4u).IsOk());
+            sys.SetActiveWorld(1u);
+            const Result<EffectInstanceHandle> h = sys.SpawnEmitter(compiled.Value(), 1u);
+            VFX_CHECK(t, h.IsOk());
+            VFX_CHECK(t, sys.StepFixed(2u, kDt).IsOk());
+            const uint64_t fpBeforeOom = sys.ComputeStateFingerprint();
+
+            // Clamp allocator so staging clone fails with OutOfMemory partway through!
+            lim.maxAllocs = lim.allocCount + 1u;
+            const Result<void> oomPrep = sys.PrepareFixedStep(3u, kDt);
+            VFX_CHECK(t, oomPrep.Code() == ErrorCode::OutOfMemory);
+            VFX_CHECK(t, !sys.HasPreparedStep());
+            VFX_CHECK(t, sys.ComputeStateFingerprint() == fpBeforeOom);
+
+            // Lift limit -> recovery PrepareFixedStep(3u, kDt) + CommitPreparedStep() succeeds!
+            lim.maxAllocs = lim.allocCount + 1000u;
+            VFX_CHECK(t, sys.PrepareFixedStep(3u, kDt).IsOk() && sys.CommitPreparedStep());
+        }
+        VFX_CHECK(t, lim.backing.ActiveCount() == 0u && lim.backing.ActiveBytes() == 0u);
+    }
+
+    // 4. Device recovery combined with two-phase single-publish:
+    //    neither drops active particles nor duplicates emissions on tick replay!
+    {
+        VfxSystem vfx;
+        runtime2d::CanvasQuadOutput2D quadOut;
+        runtime2d::CanvasTrailOutput2D trailOut;
+        runtime2d::VfxOutputResourceSet resSet;
+        render::Graphics2D gfx;
+        VFX_CHECK(t, vfx.Initialize(alloc, caps, 8u).IsOk());
+        VFX_CHECK(t, quadOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, trailOut.Initialize(alloc, 32u).IsOk());
+        VFX_CHECK(t, resSet.Initialize(alloc, 1u).IsOk());
+        VFX_CHECK(t, gfx.Initialize(alloc, 64u, 64u, 128u).IsOk());
+        VFX_CHECK(t, vfx.RegisterOutput(&quadOut).IsOk() && vfx.RegisterOutput(&trailOut).IsOk());
+        vfx.SetActiveWorld(1u);
+
+        EmitterDesc em = MakeBaseEmitter(9301u);
+        em.lifetimeMin = 1.0f;
+        em.lifetimeMax = 1.0f;
+        em.spawnRate = 60.0f;
+        em.burstCount = 1u;
+        em.bursts[0] = BurstEntry{0.0f, 4u, 1u, 0.0f};
+        em.ribbon.enabled = true;
+        em.ribbon.pointLifetime = 1.0f;
+        const Result<CompiledEmitter> compiled = CompileEmitter(em);
+        VFX_CHECK(t, compiled.IsOk());
+        const Result<EffectInstanceHandle> h = vfx.SpawnEmitter(compiled.Value(), 1u, Vec3(20.0f, 20.0f, 0.0f));
+        VFX_CHECK(t, h.IsOk());
+
+        for (uint64_t tick = 1u; tick <= 6u; ++tick) {
+            VFX_CHECK(t, vfx.StageEffectTransform(h.Value(), Vec3(20.0f + static_cast<float>(tick) * 4.0f, 20.0f, 0.0f))
+                             .IsOk());
+            VFX_CHECK(t, vfx.PrepareFixedStep(tick, kDt).IsOk() && vfx.CommitPreparedStep());
+        }
+        const ParticleBufferSoA* pb = vfx.TryGetParticleBuffer(h.Value(), 0u);
+        VFX_CHECK(t, pb != nullptr && pb->aliveCount == 10u);
+        const uint64_t spawnedBeforeLoss = pb->totalSpawned;
+
+        // Device lost: emission suspended, active particles kept, replaying committed tick 6 rejected!
+        resSet.MarkDeviceLost(&vfx);
+        VFX_CHECK(t, vfx.PrepareFixedStep(6u, kDt).Code() == ErrorCode::AlreadyExists);
+        VFX_CHECK(t, vfx.PrepareFixedStep(7u, kDt).IsOk() && vfx.CommitPreparedStep());
+        pb = vfx.TryGetParticleBuffer(h.Value(), 0u);
+        VFX_CHECK(t, pb != nullptr && pb->totalSpawned == spawnedBeforeLoss && pb->aliveCount == 10u);
+
+        // Rebuild & restore at frame boundary -> active particles survive and tick 8 emits exactly 1 new particle!
+        auto okTex = [](void*, StringView, OutputType) noexcept { return Result<rhi::TextureHandle>::Success(rhi::TextureHandle{UINT64_C(0x0002000000000001)}); };
+        auto okSamp = [](void*, StringView, OutputType) noexcept { return Result<rhi::SamplerHandle>::Success(rhi::SamplerHandle{UINT64_C(0x0002000000000002)}); };
+        auto okPipe = [](void*, StringView, OutputType) noexcept { return Result<rhi::RenderPipelineHandle>::Success(rhi::RenderPipelineHandle{UINT64_C(0x0002000000000003)}); };
+        runtime2d::VfxOutputFallbackKeys fb{};
+        (void)fb.textureKey.TrySet(StringView("t"));
+        (void)fb.samplerKey.TrySet(StringView("s"));
+        (void)fb.instancedPipelineKey.TrySet(StringView("p1"));
+        (void)fb.meshPipelineKey.TrySet(StringView("p2"));
+        runtime2d::VfxOutputDeviceResolver resolver{nullptr, okTex, okSamp, okPipe};
+
+        VFX_CHECK(t, resSet.StageRebuild(2u, fb, Span<const runtime2d::VfxOutputBindingSpec>(), resolver).IsOk());
+        VFX_CHECK(t, resSet.CommitRebuildAtFrameBoundary(&vfx).IsOk());
+
+        gfx.BeginFrame();
+        runtime2d::VfxCanvasExtractionContext dctx{};
+        dctx.graphics = &gfx;
+        dctx.outputSet = &resSet;
+        dctx.enableViewportCulling = false;
+        RenderExtractionContext rex{1u, 1u, 2u, &dctx};
+        VFX_CHECK(t, vfx.Extract(rex).IsOk());
+        VFX_CHECK(t, dctx.quadInstancesSubmitted == 10u);
+
+        // Replaying tick 7 still rejected; tick 8 emits cleanly without duplication.
+        VFX_CHECK(t, vfx.PrepareFixedStep(7u, kDt).Code() == ErrorCode::AlreadyExists);
+        VFX_CHECK(t, vfx.PrepareFixedStep(8u, kDt).IsOk() && vfx.CommitPreparedStep());
+        pb = vfx.TryGetParticleBuffer(h.Value(), 0u);
+        VFX_CHECK(t, pb != nullptr && pb->totalSpawned == spawnedBeforeLoss + 1u && pb->aliveCount == 11u);
+    }
 }
 
 } // namespace
@@ -1902,6 +2702,15 @@ int main() {
         TestHardening_MultiEmitterCascadeAndDedup(state, alloc);
         TestHardening_ViewportCullingTiersAndCost(state, alloc);
         TestHardening_DeviceLostAndOutputRebuild(state, alloc);
+        TestHardening_BlendModesAndBlendCurves<CanvasQuadOutput2D, CanvasTrailOutput2D,
+                                                  Canvas2DExtractionContext>(state, alloc);
+        TestHardening_BlendModesAndBlendCurves<runtime2d::CanvasQuadOutput2D, runtime2d::CanvasTrailOutput2D,
+                                                  runtime2d::VfxCanvasExtractionContext>(state, alloc);
+        TestHardening_UnifiedDrawOrderAndCameraClip<CanvasQuadOutput2D, CanvasTrailOutput2D,
+                                                  Canvas2DExtractionContext>(state, alloc);
+        TestHardening_UnifiedDrawOrderAndCameraClip<runtime2d::CanvasQuadOutput2D, runtime2d::CanvasTrailOutput2D,
+                                                  runtime2d::VfxCanvasExtractionContext>(state, alloc);
+        TestHardening_TwoPhaseCommitSinglePublishAndRecovery(state, alloc);
     }
 
     const uint64_t leaks = static_cast<uint64_t>(heap.ActiveCount()) + static_cast<uint64_t>(heap.ActiveBytes()) +

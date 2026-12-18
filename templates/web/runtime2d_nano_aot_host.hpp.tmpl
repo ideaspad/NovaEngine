@@ -35,7 +35,7 @@ public:
     [[nodiscard]] nova::Result<void> ValidateSchemaCompatibility(
         const nova::runtime2d::ScriptFieldSchemaDesc& candidateSchema) const noexcept;
     [[nodiscard]] bool HasBoundFieldSchema() const noexcept;
-    [[nodiscard]] uint64_t BoundTypeGuid() const noexcept;
+    [[nodiscard]] uint64_t BoundTypeGuid() const noexcept override;
 
     [[nodiscard]] nova::Result<void> LoadSource(nova::StringView moduleName, nova::StringView dasSource) noexcept override;
     [[nodiscard]] nova::Result<void> TryReload(nova::StringView moduleName, nova::StringView dasSource) noexcept override;
@@ -48,6 +48,11 @@ public:
     [[nodiscard]] uint32_t CurrentVersion() const noexcept override;
     [[nodiscard]] uint32_t BindingFailureCount() const noexcept override;
     [[nodiscard]] nova::StringView LastDiagnostic() const noexcept override;
+
+    // Unified G13/G14 IScriptWorldContext bridge (RFC-0012 Pillar 6 / WP-12).
+    [[nodiscard]] bool SupportsWorldContext() const noexcept override;
+    [[nodiscard]] nova::Result<void> ResetWorld(nova::runtime2d::IScriptWorldContext& world) noexcept override;
+    [[nodiscard]] nova::Result<void> StepWorld(nova::runtime2d::IScriptWorldContext& world) noexcept override;
 
 private:
     nova::AllocatorContext m_allocator{};

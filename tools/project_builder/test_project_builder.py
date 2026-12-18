@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -58,15 +59,6 @@ def _make_sample_project(root: Path, overrides: dict | None = None) -> Path:
         "subpackages": [
             {"name": "level_01", "assets": ["assets/level1.json"], "dependencies": ["bootstrap"]},
         ],
-        "requiredShaderVariants": ["sprite_default", "sdf_text_default"],
-        "shaderVariants": [
-            {"variantKey": "sprite_default", "backend": "Vulkan", "compiled": True, "binaryHash": "a" * 64, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Vulkan", "compiled": True, "binaryHash": "b" * 64, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "WebGL2", "compiled": True, "binaryHash": "c" * 64, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "WebGL2", "compiled": True, "binaryHash": "d" * 64, "tier": "bootstrap"},
-            {"variantKey": "sprite_default", "backend": "Metal", "compiled": True, "binaryHash": "e" * 64, "tier": "bootstrap"},
-            {"variantKey": "sdf_text_default", "backend": "Metal", "compiled": True, "binaryHash": "f" * 64, "tier": "bootstrap"},
-        ],
         "thirdPartyLicenses": [
             {"name": "nova_foundation", "license": "MIT (Godot Engine)"},
         ],
@@ -97,17 +89,18 @@ class ProjectBuilderTests(unittest.TestCase):
         bad[0] ^= 0x01
         self.assertFalse(ed25519_verify(expected_pub, b"", bytes(bad)))
 
-    def test_pkg01_all_six_profiles_and_conflicts(self):
+    def test_pkg01_all_seven_profiles_and_conflicts(self):
         sample_pairs = [
             ("web", "dev-desktop"),
             ("web", "release-2d-web-static"),
             ("web", "release-2d-web-source"),
             ("web", "experiment-2d-serialized"),
             ("ios", "release-2d-mobile"),
+            ("windows", "release-2d-windows-static"),
             ("headless", "headless"),
         ]
-        self.assertEqual(len(FEATURE_PROFILES), 6)
-        self.assertNotIn("windows", PLATFORM_POLICIES)
+        self.assertEqual(len(FEATURE_PROFILES), 7)
+        self.assertIn("windows", PLATFORM_POLICIES)
         self.assertNotIn("minigame_wx", PLATFORM_POLICIES)
         self.assertNotIn("minigame_tt", PLATFORM_POLICIES)
         self.assertNotIn("ohos", PLATFORM_POLICIES)
@@ -119,7 +112,7 @@ class ProjectBuilderTests(unittest.TestCase):
             self.assertNotIn("animationBindings", res["allowlist"])
 
         # Retired targets (ADR-0020 / ADR-0024/0027) and legacy minigame profiles must fail explicitly
-        for bad_target in ("windows", "minigame_wx", "minigame_tt", "wechat", "douyin", "ohos", "harmonyos"):
+        for bad_target in ("minigame_wx", "minigame_tt", "wechat", "douyin", "ohos", "harmonyos"):
             self.assertIn(bad_target, RETIRED_TARGETS)
             with self.assertRaises(ResolveError) as ctx_ret:
                 resolve_feature_profile(bad_target, "release-2d-web-static", {})
@@ -298,14 +291,16 @@ class ProjectBuilderTests(unittest.TestCase):
             out = t / "dist_android"
             run_export_pipeline(
                 project_dir=proj,
-                target="android",
+                target="android", backend="Vulkan",
                 profile="release-2d-mobile",
                 out_dir=out,
                 templates_root=REPO_ROOT / "templates",
             )
             self.assertTrue(validate_manifest(out / "build-manifest.json")["ok"])
-            # Corrupt arm64-v8a with an x86_64 ELF header (e_machine=0x3E instead of 0xB7)
+            self.assertFalse(list(out.rglob("*.so")), "Template-only Android export must not emit fake ELF .so stubs")
+            # Drop a wrong-ABI x86_64 ELF (e_machine=0x3E instead of 0xB7) into libs/arm64-v8a/ -> ANDROID_ABI_ERROR
             so_path = out / "libs" / "arm64-v8a" / "libnova_game.so"
+            so_path.parent.mkdir(parents=True, exist_ok=True)
             bad_elf = bytearray(64)
             bad_elf[0:4] = b"\x7fELF"
             bad_elf[4] = 2
@@ -506,7 +501,7 @@ class ProjectBuilderTests(unittest.TestCase):
             (tpl_root / "web").mkdir(parents=True)
             (tpl_root / "web" / "ok.tmpl").write_text("hi\n", encoding="utf-8")
             (tpl_root / "web" / "template.json").write_text(
-                json.dumps({"templateVersion": "1.0.0", "files": [{"src": "ok.tmpl", "dst": "../../pwned.txt"}]}),
+                json.dumps({"target": "web", "templateVersion": "1.0.0", "files": [{"src": "ok.tmpl", "dst": "../../pwned.txt"}]}),
                 encoding="utf-8",
             )
             with self.assertRaises(ResolveError) as ctx4:
@@ -636,7 +631,7 @@ class ProjectBuilderTests(unittest.TestCase):
             self.assertTrue(any("Mislabeled license for 'nova_foundation'" in e for e in val_bad["errors"]))
 
     def test_adr0020_cli_rejects_retired_targets_and_profiles_preserving_existing_output(self):
-        self.assertFalse((REPO_ROOT / "templates/windows").exists(), "templates/windows/ must be deleted under ADR-0020")
+        self.assertNotIn("windows", RETIRED_TARGETS)
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             proj = _make_sample_project(t / "proj")
@@ -653,7 +648,7 @@ class ProjectBuilderTests(unittest.TestCase):
                 for p in sorted(out_web.rglob("*")) if p.is_file()
             }
 
-            for bad_target in ("windows", "minigame_wx", "minigame_tt", "wechat", "douyin", "ohos", "harmonyos"):
+            for bad_target in ("minigame_wx", "minigame_tt", "wechat", "douyin", "ohos", "harmonyos"):
                 with self.subTest(retired_target=bad_target):
                     err_buf = io.StringIO()
                     with patch("sys.stderr", err_buf):
@@ -694,7 +689,7 @@ class ProjectBuilderTests(unittest.TestCase):
             # validate_manifest also rejects manifests tampered with retired targets or profiles
             mpath = out_web / "build-manifest.json"
             mraw = json.loads(mpath.read_text(encoding="utf-8"))
-            mraw["target"] = "windows"
+            mraw["target"] = "ohos"
             mraw["profile"] = "release-2d-minigame-static"
             tampered = t / "tampered_manifest.json"
             tampered.write_text(json.dumps(mraw, indent=2), encoding="utf-8")
@@ -703,14 +698,14 @@ class ProjectBuilderTests(unittest.TestCase):
             self.assertTrue(any("RETIRED_TARGET_ADR0020" in e for e in val["errors"]))
             self.assertTrue(any("RETIRED_PROFILE_ADR0020" in e for e in val["errors"]))
 
-    def test_m5_default_web_template_pins_project_assets_and_rejects_windows(self):
+    def test_m5_default_web_template_pins_project_assets_and_rejects_windows_with_web_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             proj = _make_sample_project(t / "project")
             key = t / "sign.json"
             key.write_text(json.dumps({"keyId": 1, "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"}), encoding="utf-8")
 
-            # Retired platforms are rejected before selecting a runtime.
+            # Reject Windows with a Web-only profile before selecting a runtime.
             with self.assertRaises(PipelineError) as ctx_win:
                 run_export_pipeline(
                     project_dir=proj,
@@ -719,7 +714,7 @@ class ProjectBuilderTests(unittest.TestCase):
                     out_dir=t / "bad_win",
                     templates_root=REPO_ROOT / "templates",
                 )
-            self.assertEqual(ctx_win.exception.code, "retired_target_adr0020")
+            self.assertEqual(ctx_win.exception.code, "empty_target_profile_intersection")
 
             # Neither CLI flags nor the project select a runtime. The Web default must use project assets.
             out_web = t / "dist_web"
@@ -806,7 +801,7 @@ class ProjectBuilderTests(unittest.TestCase):
                     )
                 self.assertEqual(ctx.exception.code, "invalid_shader_variant")
 
-        # Tampering pso_prewarm.json by deleting last sorted variant AND decrementing totalVariants MUST fail validate_manifest!
+        # Tampering v2 shaders/web/WebGL2/pso_prewarm.json MUST fail validate_manifest with PREWARM_ERROR!
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             proj = _make_sample_project(t / "proj")
@@ -819,14 +814,15 @@ class ProjectBuilderTests(unittest.TestCase):
                 out_dir=out,
                 templates_root=REPO_ROOT / "templates",
             )
-            pw_path = out / "pso_prewarm.json"
+            pw_path = out / "shaders" / "web" / "WebGL2" / "pso_prewarm.json"
+            self.assertTrue(pw_path.is_file())
             pw = json.loads(pw_path.read_text(encoding="utf-8"))
+            self.assertEqual(pw["schemaVersion"], 2)
             pw["tiers"]["bootstrap"].pop()
-            pw["totalVariants"] -= 1
-            pw_path.write_text(json.dumps(pw, indent=2, sort_keys=True), encoding="utf-8")
+            pw_path.write_bytes(json.dumps(pw, sort_keys=True, separators=(",", ":")).encode("utf-8"))
             val = validate_manifest(out / "build-manifest.json")
             self.assertFalse(val["ok"])
-            self.assertTrue(any("PREWARM_ERROR" in e and "required variant" in e for e in val["errors"]), val["errors"])
+            self.assertTrue(any("PREWARM_ERROR" in e for e in val["errors"]), val["errors"])
 
     def test_c19_api_schema_sha256_separate_and_baseline_compat_gate(self):
         base_schema = {
@@ -1055,6 +1051,437 @@ class ProjectBuilderTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_cyc.exception.code, "subpackage_dependency_cycle")
             self.assertEqual({p.relative_to(out).as_posix(): sha256_hex(p.read_bytes()) for p in sorted(out.rglob("*")) if p.is_file()}, baseline)
+
+    def test_g16_builtin_camera_layout_and_previous_package_rejection(self):
+        from nova_builder.prewarm_v2 import (
+            ShaderPackageError, build_default_builtin_prewarm_v2,
+            canonical_json_v2_bytes, validate_pso_prewarm_v2,
+        )
+
+        first = ["viewport", "f32", 4, 1, 0, 16, 1, 0, 0, False]
+        second = ["viewportY", "f32", 4, 1, 16, 16, 1, 0, 0, False]
+        for target, backend in (("web", "WebGL2"), ("android", "GLES3"), ("android", "Vulkan")):
+            with self.subTest(target=target, backend=backend):
+                package, _ = build_default_builtin_prewarm_v2(target=target, backend_type=backend, build_id="camera")
+                stages = [s for s in package["stages"] if s["stage"] == "vertex"]
+                self.assertEqual({s["request"]["shaderId"] for s in stages},
+                                 {"Runtime2D.quad.vertex", "Runtime2D.mesh.vertex"})
+                for stage in stages:
+                    self.assertEqual(stage["reflection"]["layout"]["resources"],
+                                     [[1, 0, "buffer", 32, [first, second]]])
+                validate_pso_prewarm_v2(canonical_json_v2_bytes(package))
+
+        # Generate the old, internally consistent hashes and NVSH, then use the current reader.
+        with patch("nova_builder.prewarm_v2._runtime2d_viewport_resource", return_value=[1, 0, "buffer", 16, [first]]):
+            old, _ = build_default_builtin_prewarm_v2(target="web", backend_type="WebGL2", build_id="prior")
+        with self.assertRaisesRegex(ShaderPackageError, "viewport layout changed") as error:
+            validate_pso_prewarm_v2(canonical_json_v2_bytes(old))
+        self.assertEqual(error.exception.code, "shader_stage")
+
+    def test_g12_prewarm_v2_vectors_and_negative_matrix(self):
+        from nova_builder.prewarm_v2 import (
+            PAYLOAD_FMT_DXIL,
+            RHI_BACKEND_D3D12,
+            ShaderPackageError,
+            build_default_builtin_prewarm_v2,
+            canonical_json_v2_bytes,
+            canonical_sha256_v2,
+            merge_program_reflection,
+            serialize_nvsh_v1_bytes,
+            validate_pso_prewarm_v2,
+            validate_stage_reflection,
+            verify_nvsh_v1_bytes,
+        )
+
+        # 1. Exact SHADER_PACKAGE.md §6 SHA-256 cross-impl vectors
+        vs_dual = {
+            "layout": {"inputs": [], "resources": []},
+            "blocks": [],
+            "pairs": [],
+            "metalBindings": [],
+        }
+        fs_dual = {
+            "layout": {
+                "inputs": [],
+                "resources": [
+                    [1, 0, "texture", 0, []],
+                    [1, 1, "sampler", 0, []],
+                    [1, 2, "sampler", 0, []],
+                ],
+            },
+            "blocks": [],
+            "pairs": [
+                [1, 0, 1, 1, "zNearest", False],
+                [1, 0, 1, 2, "aLinear", False],
+            ],
+            "metalBindings": [],
+        }
+        _, _, _, sha_group1 = merge_program_reflection(vs_dual, fs_dual, is_essl=True)
+        self.assertEqual(sha_group1, "43d33974631de999e5c0e98d1c0cb64641e33d8520ab382fef83a2e96440139c")
+        # The published vector uses group 2 for both image and samplers.
+        for resource in fs_dual["layout"]["resources"]:
+            resource[0] = 2
+        for pair in fs_dual["pairs"]:
+            pair[0] = pair[2] = 2
+        _, _, mapping, sha_dual = merge_program_reflection(vs_dual, fs_dual, is_essl=True)
+        self.assertEqual(mapping["pairs"], [[2, 0, 2, 1, 0, [[2, "zNearest", False]]],
+                                            [2, 0, 2, 2, 1, [[2, "aLinear", False]]]])
+        self.assertEqual(sha_dual, "3ffc3487868a0d16ce8ac70637982751aa7af263aebdef2dbfbe5dccae409fc5")
+
+        _, _, _, sha_empty = merge_program_reflection(vs_dual, vs_dual, is_essl=True)
+        self.assertEqual(sha_empty, "a16b51a2a4563ccc94897ae8fbd38dc1be4175aecbf75746b0335bcee8771132")
+
+        # 2. U+007F escaping in C(x)
+        self.assertEqual(canonical_json_v2_bytes({"k": "\x7f"}), b'{"k":"\\u007f"}')
+        self.assertEqual(len(canonical_sha256_v2({"k": 1})), 64)
+
+        # 3. Round-trip + negative matrix on real compiled Runtime2D builtins
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            obj, nvsh = build_default_builtin_prewarm_v2(target="web", backend_type="WebGL2", build_id="bid-01")
+            for rel, data in nvsh.items():
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            raw = canonical_json_v2_bytes(obj)
+            validate_pso_prewarm_v2(raw, expected_target="web", expected_backend="WebGL2", expected_build_id="bid-01", package_root=root)
+            blends = ("Alpha", "Premul", "Opaque", "Additive", "Multiply")
+            expected_uses = {
+                ("builtin", f"Runtime2D.{geometry}{blend}", "main", "", "bootstrap", slots)
+                for geometry, slots in (("Quad", 4), ("Mesh", 1))
+                for blend in blends
+            }
+            self.assertCountEqual([tuple(use[:6]) for use in obj["uses"]], expected_uses)
+            self.assertEqual(len(obj["builtinPipelines"]), 10)
+            self.assertEqual(len(obj["programs"]), 2)
+            self.assertEqual(len(obj["stages"]), 4)
+            wrong_slots = json.loads(raw)
+            wrong_slots["uses"][0][5] = 8
+            with self.assertRaises(ShaderPackageError) as c_slots:
+                validate_pso_prewarm_v2(canonical_json_v2_bytes(wrong_slots), package_root=root)
+            self.assertEqual(c_slots.exception.code, "shader_coverage")
+
+            # Non-canonical JSON (pretty-printed) -> shader_schema
+            with self.assertRaises(ShaderPackageError) as c_nc:
+                validate_pso_prewarm_v2(json.dumps(obj, indent=2).encode("utf-8"), expected_target="web", expected_backend="WebGL2")
+            self.assertEqual(c_nc.exception.code, "shader_schema")
+
+            # SHADER_PACKAGE §5 classifies both target and build mismatches as shader_target.
+            with self.assertRaises(ShaderPackageError) as c_tgt:
+                validate_pso_prewarm_v2(raw, expected_target="android", expected_backend="GLES3", expected_build_id="bid-01")
+            self.assertEqual(c_tgt.exception.code, "shader_target")
+            with self.assertRaises(ShaderPackageError) as c_bid:
+                validate_pso_prewarm_v2(raw, expected_target="web", expected_backend="WebGL2", expected_build_id="other-bid")
+            self.assertEqual(c_bid.exception.code, "shader_target")
+            with self.assertRaises(ShaderPackageError) as c_bad_bid:
+                validate_pso_prewarm_v2(canonical_json_v2_bytes(dict(obj, buildId="")))
+            self.assertEqual(c_bad_bid.exception.code, "shader_schema")
+
+            # Wrong schemaVersion (v1) -> shader_schema
+            v1_bad = dict(obj, schemaVersion=1)
+            with self.assertRaises(ShaderPackageError) as c_v1:
+                validate_pso_prewarm_v2(canonical_json_v2_bytes(v1_bad))
+            self.assertEqual(c_v1.exception.code, "shader_schema")
+
+            # Ambiguous uses (same attachment formats, different blend mode on same passId) -> shader_coverage
+            bad_ambig = json.loads(raw)
+            # Opaque is now a real pipeline. Reuse its key to keep the pipeline table valid.
+            by_material = {use[1]: use for use in bad_ambig["uses"]}
+            dup_use = list(by_material["Runtime2D.QuadAlpha"])
+            dup_use[6] = by_material["Runtime2D.QuadOpaque"][6]
+            bad_ambig["uses"] = sorted(
+                bad_ambig["uses"] + [dup_use],
+                key=lambda u: (u[0].encode(), u[1].encode(), u[2].encode(), u[3].encode(), u[4].encode(), u[5], u[6].encode()),
+            )
+            with self.assertRaises(ShaderPackageError) as c_amb:
+                validate_pso_prewarm_v2(canonical_json_v2_bytes(bad_ambig))
+            self.assertEqual(c_amb.exception.code, "shader_coverage")
+            self.assertIn("Ambiguous use", c_amb.exception.message)
+
+            # Corrupt NVSH bundle checksum -> shader_stage
+            nvsh_rel = next(iter(nvsh))
+            corrupt = bytearray(nvsh[nvsh_rel])
+            corrupt[-1] ^= 0xFF
+            (root / nvsh_rel).write_bytes(bytes(corrupt))
+            with self.assertRaises(ShaderPackageError) as c_chk:
+                validate_pso_prewarm_v2(raw, expected_target="web", expected_backend="WebGL2", expected_build_id="bid-01", package_root=root)
+            self.assertEqual(c_chk.exception.code, "shader_stage")
+
+            # NVSH overlapping section offsets -> shader_stage
+            bad_off = bytearray(nvsh[nvsh_rel])
+            struct.pack_into("<I", bad_off, 28, 8)  # uniform_off=8 overlaps header
+            with self.assertRaises(ShaderPackageError) as c_ov:
+                verify_nvsh_v1_bytes(bytes(bad_off))
+            self.assertEqual(c_ov.exception.code, "shader_stage")
+
+        # 4. Metal VS reserved buffer slot 0/1 rejected
+        bad_metal_vs = {
+            "layout": {"inputs": [], "resources": [[0, 0, "buffer", 16, [["v", "f32", 4, 1, 0, 16, 1, 0, 0, False]]]]},
+            "blocks": [[0, 0, "U", False]],
+            "pairs": [],
+            "metalBindings": [[0, 0, 0, "buffer", 1]],
+        }
+        with self.assertRaises(ShaderPackageError) as c_mtl:
+            validate_stage_reflection(bad_metal_vs, stage="vertex", is_essl=False, is_metal=True)
+        self.assertEqual(c_mtl.exception.code, "shader_target")
+
+        # 5. Windows D3D12 DXIL wire serialization & validation (SHADER_PACKAGE.md §1)
+        # Structural unit fixture only. Device validation requires real signed DXC output.
+        dxil_payload = struct.pack(
+            "<4s16sIIII4sIII4sIII4s", b"DXBC", b"\x11" * 16, 1, 72, 1, 36,
+            b"DXIL", 28, 0x10060, 7, b"DXIL", 0x100, 16, 4, b"BC\xc0\xde",
+        )
+        dxil_nvsh = serialize_nvsh_v1_bytes(
+            RHI_BACKEND_D3D12,
+            [{
+                "shaderId": "test.dxil.vs",
+                "variantKey": "1" * 64,
+                "entryPoint": "vertexMain",
+                "stageBit": 1,
+                "targetBackend": RHI_BACKEND_D3D12,
+                "payloadFormat": PAYLOAD_FMT_DXIL,
+                "surfaceKind": 0,
+                "payload": dxil_payload,
+                "reflectionSha256": "2" * 64,
+                "layoutSha256": "3" * 64,
+            }],
+        )
+        parsed_dxil = verify_nvsh_v1_bytes(
+            dxil_nvsh, expected_backend=RHI_BACKEND_D3D12, expected_payload_format=PAYLOAD_FMT_DXIL
+        )
+        self.assertEqual(parsed_dxil["bundleBackend"], RHI_BACKEND_D3D12)
+        with self.assertRaises(ShaderPackageError) as c_dxil_none:
+            build_default_builtin_prewarm_v2(target="windows", backend_type="D3D12", build_id="bid-win")
+        self.assertEqual(c_dxil_none.exception.code, "shader_artifact")
+
+    def test_g12_formal_export_rejects_legacy_shader_variants_and_uncompiled_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            out = t / "dist_web"
+            # Establish valid baseline first
+            good_proj = _make_sample_project(t / "good")
+            run_export_pipeline(
+                project_dir=good_proj, target="web", profile="release-2d-web-static",
+                web_script_profile="nano-aot", out_dir=out, templates_root=REPO_ROOT / "templates",
+            )
+            baseline = {p.relative_to(out).as_posix(): sha256_hex(p.read_bytes()) for p in sorted(out.rglob("*")) if p.is_file()}
+
+            # Legacy shaderVariants -> rejected with shader_schema, old out_dir preserved
+            legacy_proj = _make_sample_project(t / "legacy", overrides={
+                "shaderVariants": [{"variantKey": "sprite_default", "backend": "WebGL2", "compiled": True, "binaryHash": "a" * 64}],
+            })
+            with self.assertRaises(PipelineError) as ctx_leg:
+                run_export_pipeline(
+                    project_dir=legacy_proj, target="web", profile="release-2d-web-static",
+                    web_script_profile="nano-aot", out_dir=out, templates_root=REPO_ROOT / "templates",
+                )
+            self.assertEqual(ctx_leg.exception.code, "shader_schema")
+            self.assertEqual(
+                {p.relative_to(out).as_posix(): sha256_hex(p.read_bytes()) for p in sorted(out.rglob("*")) if p.is_file()},
+                baseline,
+            )
+
+            # Custom shaderPasses without stage sources -> fail closed (shader_artifact).
+            pass_proj = _make_sample_project(t / "custom_pass", overrides={
+                "shaderPasses": [{
+                    "materialId": "fx.tint",
+                    "passId": "alpha",
+                    "vertex": ["tint.v", "shaders/tint.slang", "vertexMain"],
+                    "fragment": ["tint.f", "shaders/tint.slang", "fragmentMain"],
+                    "defines": [],
+                    "slotCounts": [0],
+                    "orientations": ["Direct"],
+                    "usage": [["scene", "battle"]],
+                    "state": {
+                        "vertexLayout": {"buffers": [[0, 16, False]], "attributes": [[0, 0, "Float32x4", 0]]},
+                        "primitive": ["TriangleList", "None", "CounterClockwise"],
+                        "depthStencil": ["Undefined", False, "Always", False],
+                        "colorTargets": [["RGBA8Unorm", 15, True, ["SrcAlpha", "OneMinusSrcAlpha", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+                        "sampleCount": 1,
+                    },
+                }],
+            })
+            with self.assertRaises(PipelineError) as ctx_pass:
+                run_export_pipeline(
+                    project_dir=pass_proj, target="web", profile="release-2d-web-static",
+                    web_script_profile="nano-aot", out_dir=out, templates_root=REPO_ROOT / "templates",
+                )
+            self.assertEqual(ctx_pass.exception.code, "shader_artifact")
+            (pass_proj / "shaders").mkdir(exist_ok=True)
+            (pass_proj / "shaders/tint.slang").write_text("// missing entry points", encoding="utf-8")
+            with patch("nova_builder.pipeline._run_tool_argv", return_value=(1, "compiler unavailable")) as run:
+                with self.assertRaises(PipelineError) as ctx_no_tool:
+                    run_export_pipeline(
+                        project_dir=pass_proj, target="web", profile="release-2d-web-static",
+                        web_script_profile="nano-aot", out_dir=out, templates_root=REPO_ROOT / "templates",
+                    )
+                self.assertEqual(ctx_no_tool.exception.code, "shader_artifact")
+                self.assertIn("build-v2", run.call_args.args[0])
+            self.assertEqual({p.relative_to(out).as_posix(): sha256_hex(p.read_bytes())
+                              for p in sorted(out.rglob("*")) if p.is_file()}, baseline)
+
+    def test_g12_nova_baker_cooked_bundle_integration_and_tamper_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            out = t / "dist_web"
+            res = run_export_pipeline(
+                project_dir=proj, target="web", profile="release-2d-web-source",
+                out_dir=out, templates_root=REPO_ROOT / "templates",
+            )
+            self.assertTrue(res["ok"])
+            mpath = out / "build-manifest.json"
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertIn("cookedBundle", manifest)
+            cm_rel = manifest["cookedBundle"]["manifestPath"]
+            self.assertEqual(cm_rel, "content/cooked/cooked_manifest.json")
+            self.assertGreaterEqual(manifest["cookedBundle"]["assetCount"], 3)
+            self.assertTrue(validate_manifest(mpath)["ok"])
+            original = mpath.read_bytes()
+            manifest["prewarmManifest"]["pipelineCount"] += 1
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            stale = validate_manifest(mpath)
+            self.assertFalse(stale["ok"])
+            self.assertTrue(any("PREWARM_ERROR" in e for e in stale["errors"]), stale["errors"])
+            mpath.write_bytes(original)
+
+            # Tamper a cooked blob -> COOKED_BUNDLE_ERROR
+            cm = json.loads((out / cm_rel).read_text(encoding="utf-8"))
+            first_row = cm["assets"][0]
+            blob = out / "content" / "cooked" / "versions" / cm["tree"] / f"{first_row['guid']}.bin"
+            blob.write_bytes(blob.read_bytes() + b"\x00")
+            bad = validate_manifest(mpath)
+            self.assertFalse(bad["ok"])
+            self.assertTrue(any("COOKED_BUNDLE_ERROR" in e for e in bad["errors"]), bad["errors"])
+
+    def test_g12_rejects_duplicate_sources_and_inconsistent_baker_ids_before_staging(self):
+        from nova_builder import baker_bridge as bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {rel: root / rel for rel in ("a.bin", "b.bin")}
+            for rel, path in files.items():
+                path.write_bytes(rel.encode())
+            options = dict(validated_dep_paths=files, staging_parent=root / "stage", package_stage=root / "package",
+                           source_fingerprints={rel: sha256_hex(p.read_bytes()) for rel, p in files.items()})
+            entry = {"path": "a.bin", "kind": "Blob"}
+            with self.assertRaises(bridge.BakerBridgeError) as duplicate:
+                bridge.cook_project_bundle_with_nova_baker(
+                    project_cfg={"cookedAssets": [entry, dict(entry, kind="Font")]}, **options)
+            self.assertEqual(duplicate.exception.code, "invalid_cooked_assets")
+            original = bridge._run_baker_cli
+
+            def tampered(argv, **kwargs):
+                rc, text, err = original(argv, **kwargs)
+                self.assertEqual(rc, 0, err)
+                if argv[0] == "register-batch":
+                    reply = json.loads(text)
+                    ids = reply["guids"]
+                    ids["a.bin"], ids["b.bin"] = ids["b.bin"], ids["a.bin"]
+                    text = json.dumps(reply)
+                elif argv[0] == "cook":
+                    manifest = Path(argv[argv.index("--output") + 1]) / "cooked_manifest.json"
+                    doc = json.loads(manifest.read_bytes())
+                    doc["assets"][0]["type"] = "Font"
+                    manifest.write_text(json.dumps(doc), encoding="utf-8")
+                return rc, text, err
+
+            for mode, expected in (("register-batch", "asset_bake_failed"), ("cook", "invalid_cooked_manifest")):
+                with patch.object(bridge, "_run_baker_cli", lambda argv, **kw:
+                                  (tampered if argv[0] == mode else original)(argv, **kw)):
+                    with self.assertRaises(bridge.BakerBridgeError) as mismatch:
+                        bridge.cook_project_bundle_with_nova_baker(project_cfg={}, **options)
+                    self.assertEqual(mismatch.exception.code, expected)
+                    self.assertFalse(options["package_stage"].exists())
+            retry = bridge.cook_project_bundle_with_nova_baker(
+                project_cfg={"cookedAssets": [dict(entry, guid="0xAB")]}, **options)
+            self.assertEqual({row["sourcePath"] for row in retry["assets"]}, set(files))
+            self.assertEqual(next(row["guid"] for row in retry["assets"] if row["sourcePath"] == "a.bin"),
+                             "00000000000000ab")
+
+    def test_g12_web_runtime_abi_smoke_and_shipping_map_audit(self):
+        from nova_builder.web_runtime import audit_web_runtime2d_linker_map, smoke_runtime2d_game
+
+        # Linker map audit: DesktopGlyphRasterizer & *ForTest always forbidden in release; NullDevice/probe gated by forbid_legacy_probe
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            map_path = t / "game.map"
+            map_path.write_text("00001000 00000020 4 DesktopGlyphRasterizer::Rasterize\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                audit_web_runtime2d_linker_map(map_path, is_release=True)
+
+            map_path.write_text("00001000 00000020 4 CommandBuffer::CreateSyntheticForTest\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                audit_web_runtime2d_linker_map(map_path, is_release=True)
+
+            libs = ("libnova_runtime_2d.a", "libnova_rhi_webgl2.a", "libnova_ui.a", "libnova_kernel.a",
+                    "libnova_input.a", "libnova_localization.a", "libnova_runtime_2d_script_das.a")
+            for symbol in ("nova_r2d_probe_wasm_ready", "NullDevice"):
+                map_path.write_text("\n".join(libs) + "\n00001000 00000020 4 " + symbol + "\n", encoding="utf-8")
+                audit_web_runtime2d_linker_map(map_path, is_release=True, forbid_legacy_probe=False)
+                with self.assertRaisesRegex(RuntimeError, symbol):
+                    audit_web_runtime2d_linker_map(map_path, is_release=True)
+
+        # The Node check must require the shipping ABI, even with a successful legacy probe.
+        captured_cmd: list[str] = []
+        def fake_runner(argv, *, env, cwd, timeout):
+            captured_cmd[:] = list(argv)
+            return 0, "NOVA_WEB_RUNTIME2D_OK abi=1 game_id=com.test\n"
+
+        with tempfile.TemporaryDirectory() as tmp, patch("nova_builder.web_runtime.shutil.which", return_value="node"):
+            detail = smoke_runtime2d_game(Path(tmp), "game.wasm", {}, fake_runner)
+            self.assertEqual(detail, "NOVA_WEB_RUNTIME2D_OK abi=1 game_id=com.test")
+            self.assertIn("_nova_r2d_verify_runtime_abi(...pointers)", captured_cmd[2])
+            self.assertNotIn("_nova_r2d_probe_wasm_ready(", captured_cmd[2])
+            self.assertIn("bootstrap_identity_mismatch", captured_cmd[2])
+            with self.assertRaises(RuntimeError):
+                smoke_runtime2d_game(Path(tmp), "game.wasm", {},
+                                     lambda *a, **kw: (0, "NOVA_WEB_RUNTIME2D_OK ticks=1 game_id=com.test"))
+
+    def test_g12_security_hardening_overlap_reserved_names_and_trusted_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            proj = _make_sample_project(t / "proj")
+            # --out pointing at project_dir must fail BEFORE wiping project!
+            with self.assertRaises(PipelineError) as ctx_ov:
+                run_export_pipeline(
+                    project_dir=proj, target="web", profile="release-2d-web-source",
+                    out_dir=proj, templates_root=REPO_ROOT / "templates",
+                )
+            self.assertEqual(ctx_ov.exception.stage, "01_validate_config")
+            self.assertTrue((proj / "nova.project.json").is_file())
+
+            # Regular file at out_dir must fail closed
+            reg_file = t / "not_a_dir"
+            reg_file.write_text("keep", encoding="utf-8")
+            with self.assertRaises(PipelineError) as ctx_nf:
+                run_export_pipeline(
+                    project_dir=proj, target="web", profile="release-2d-web-source",
+                    out_dir=reg_file, templates_root=REPO_ROOT / "templates",
+                )
+            self.assertEqual(ctx_nf.exception.code, "output_not_directory")
+            self.assertEqual(reg_file.read_text(encoding="utf-8"), "keep")
+
+            # safe_join rejects Windows reserved device names and control characters
+            for bad_rel in ("CON", "sub/NUL.txt", "COM1/file", "a\x07b.txt"):
+                with self.assertRaises(PathTraversalError):
+                    safe_join(t, bad_rel)
+
+            # validate_manifest trusted_public_keys_hex rejects untrusted self-signed key
+            out = t / "dist_signed"
+            key = t / "sign.json"
+            seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+            key.write_text(json.dumps({"keyId": 1, "seedHex": seed_hex}), encoding="utf-8")
+            run_export_pipeline(
+                project_dir=proj, target="web", profile="release-2d-web-source",
+                out_dir=out, templates_root=REPO_ROOT / "templates", signing_key_path=key,
+            )
+            good_pub = ed25519_public_key(bytes.fromhex(seed_hex)).hex()
+            ok_trusted = validate_manifest(out / "build-manifest.json", trusted_public_keys_hex=[good_pub])
+            self.assertTrue(ok_trusted["ok"] and ok_trusted["signingKeyTrusted"], ok_trusted)
+            bad_trusted = validate_manifest(out / "build-manifest.json", trusted_public_keys_hex=["ff" * 32])
+            self.assertFalse(bad_trusted["ok"])
+            self.assertTrue(any("UNTRUSTED_SIGNING_KEY" in e for e in bad_trusted["errors"]))
 
 
 if __name__ == "__main__":

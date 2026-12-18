@@ -221,6 +221,26 @@ Result<void> SelectTextureSlotVariant(uint32_t maxSampledTexturesPerShaderStage,
     return Result<void>::Success();
 }
 
+Result<void> SelectTextureSlotVariantForDevice(const rhi::IDevice& device, uint32_t reservedMaterialTextures,
+                                               Span<const uint32_t> publishedVariants,
+                                               TextureVariantSelection& out) noexcept {
+    if (device.IsLost()) {
+        return Result<void>::Failure(MakeBatchError(ErrorCode::DeviceLost, "device lost during variant selection", 1));
+    }
+    const rhi::Limits& limits = device.GetLimits();
+    return SelectTextureSlotVariant(limits.maxSampledTexturesPerShaderStage, reservedMaterialTextures,
+                                    publishedVariants, out);
+}
+
+Result<void> ApplyTextureVariantSelection(BatcherConfig& config, const TextureVariantSelection& selection) noexcept {
+    if (selection.selectedK == 0u || selection.selectedK > kMaxTextureSlotsPerBatch) {
+        return Result<void>::Failure(
+            MakeBatchError(ErrorCode::InvalidArgument, "invalid TextureVariantSelection selectedK", 1));
+    }
+    config.maxTextureSlots = selection.selectedK;
+    return Result<void>::Success();
+}
+
 Result<void> Batcher2D::Initialize(AllocatorContext allocator, size_t initialItemCapacity, size_t initialVertexCapacity,
                                    size_t initialIndexCapacity) noexcept {
     if (!allocator.IsValid()) {
@@ -269,6 +289,7 @@ void Batcher2D::Reset() noexcept {
     m_breakRecords.Clear();
     m_stats = BatchStats{};
     m_lastOrderHash = 0u;
+    m_uniqueSampledTextureCount = 0u;
 }
 
 Result<void> Batcher2D::EnsureSortedCapacity(size_t count) noexcept {
@@ -803,8 +824,82 @@ Result<void> Batcher2D::Prepare(const Graphics2D& graphics, const BatchSubmitCon
     return planned;
 }
 
+Result<uint32_t> Batcher2D::CollectUniqueSampledTextures(const rhi::IDevice& device,
+                                                         Span<const BatchBindings2D> bindings,
+                                                         rhi::TextureHandle reservedWhiteTexture,
+                                                         Span<rhi::TextureHandle> outTextures) const noexcept {
+    if (!m_compiled) {
+        return MakeBatchError(ErrorCode::InvalidState, "successful Compile required");
+    }
+    if (!bindings.IsEmpty() && bindings.Size() != m_batches.Size()) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "batch binding count mismatch");
+    }
+    uint32_t uniqueCount = 0u;
+    auto recordUnique = [&](rhi::TextureHandle tex) -> Result<void> {
+        if (!tex.IsValid()) {
+            return Result<void>::Success();
+        }
+        for (uint32_t i = 0u; i < uniqueCount; ++i) {
+            if (outTextures[i] == tex) {
+                return Result<void>::Success();
+            }
+        }
+        if (uniqueCount >= outTextures.Size()) {
+            return MakeBatchError(ErrorCode::OutOfCapacity, "exceeds max unique sampled textures per pass",
+                                  uniqueCount + 1u);
+        }
+        outTextures[uniqueCount++] = tex;
+        return Result<void>::Success();
+    };
+
+    bool hasInstancedBatch = false;
+    for (size_t i = 0u; i < m_batches.Size(); ++i) {
+        const DrawBatch2D& b = *m_batches.TryGet(i);
+        if (b.kind == Draw2DKind::InstancedQuad48B) {
+            hasInstancedBatch = true;
+        }
+        if (!bindings.IsEmpty()) {
+            const BatchBindings2D& binding = bindings[i];
+            for (size_t g = 0u; g < binding.groups.Size(); ++g) {
+                const auto entries = device.GetBindGroupEntries(binding.groups[g]);
+                if (!entries) {
+                    return entries.GetError();
+                }
+                for (size_t e = 0u; e < entries.Value()->Size(); ++e) {
+                    const auto& resource = entries.Value()->TryGet(e)->resource;
+                    if (resource.kind == rhi::BindGroupResource::Kind::TextureView) {
+                        const auto tex = device.GetTextureViewTexture(rhi::TextureViewHandle(resource.handle));
+                        if (!tex) {
+                            return tex.GetError();
+                        }
+                        const auto added = recordUnique(tex.Value());
+                        if (!added) {
+                            return added.GetError();
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint32_t s = 0u; s < b.textureSlotCount && s < kMaxTextureSlotsPerBatch; ++s) {
+                const auto added = recordUnique(b.textureSlots[s]);
+                if (!added) {
+                    return added.GetError();
+                }
+            }
+        }
+    }
+    if (hasInstancedBatch && reservedWhiteTexture.IsValid()) {
+        const auto added = recordUnique(reservedWhiteTexture);
+        if (!added) {
+            return added.GetError();
+        }
+    }
+    return uniqueCount;
+}
+
 Result<void> Batcher2D::Plan(const Graphics2D& graphics, const BatchSubmitConfig& config, bool streaming) noexcept {
     m_prepared = false;
+    m_uniqueSampledTextureCount = 0u;
     m_groups.Clear();
     m_chunkOffsets.Clear();
     m_uploads.Clear();
@@ -814,6 +909,9 @@ Result<void> Batcher2D::Plan(const Graphics2D& graphics, const BatchSubmitConfig
     if (!config.device || !config.colorTarget.IsValid() || !config.targetExtent.width || !config.targetExtent.height ||
         (!config.bindings.IsEmpty() && config.bindings.Size() != m_batches.Size())) {
         return MakeBatchError(ErrorCode::InvalidArgument, "invalid pass target or batch binding count");
+    }
+    if (config.maxSampledTexturesPerPass == 0u || config.maxSampledTexturesPerPass > kMaxSampledTexturesPerPass) {
+        return MakeBatchError(ErrorCode::InvalidArgument, "maxSampledTexturesPerPass must be in 1..64");
     }
     auto& device = *config.device;
     device.Poll();
@@ -839,9 +937,14 @@ Result<void> Batcher2D::Plan(const Graphics2D& graphics, const BatchSubmitConfig
     }
     while (m_inFlight.Size() > kept) m_inFlight.PopBack();
 
+    const uint32_t stageTextureLimit = device.GetLimits().maxSampledTexturesPerShaderStage;
     size_t groups = 0;
     for (size_t i = 0; i < m_batches.Size(); ++i) {
         const auto& b = *m_batches.TryGet(i);
+        if (b.kind == Draw2DKind::InstancedQuad48B && b.textureSlotCount > stageTextureLimit) {
+            return MakeBatchError(ErrorCode::UnsupportedPlatform,
+                                  "batch texture slot count exceeds device stage limit", static_cast<uint32_t>(i + 1u));
+        }
         const auto binding = config.bindings.IsEmpty() ? BatchBindings2D{} : config.bindings[i];
         const auto valid = ValidateBatchBindings(device, b, binding, static_cast<uint32_t>(i + 1));
         if (!valid) return valid.GetError();
@@ -864,6 +967,16 @@ Result<void> Batcher2D::Plan(const Graphics2D& graphics, const BatchSubmitConfig
             }
         }
     }
+    // Enforce Test 21 64-underlying-texture-per-pass cap BEFORE planning any device uploads.
+    FixedArray<rhi::TextureHandle, kMaxSampledTexturesPerPass> uniqueTextures{};
+    const Result<uint32_t> uniqueRes = CollectUniqueSampledTextures(
+        device, config.bindings, config.reservedWhiteTexture,
+        Span<rhi::TextureHandle>(uniqueTextures.Data(), config.maxSampledTexturesPerPass));
+    if (uniqueRes.IsErr()) {
+        return uniqueRes.GetError();
+    }
+    m_uniqueSampledTextureCount = uniqueRes.Value();
+
     if (!m_groups.Reserve(groups) || !m_chunkOffsets.Reserve(m_batches.Size())) {
         return MakeBatchError(ErrorCode::OutOfMemory, "batch plan reserve failed");
     }
@@ -893,9 +1006,12 @@ Result<void> Batcher2D::Plan(const Graphics2D& graphics, const BatchSubmitConfig
             const uint64_t aligned = (cursor + 3u) & ~uint64_t{3};
             const size_t tail = aligned < ring.CapacityBytes() ? ring.CapacityBytes() - aligned : 0u;
             size_t n = size;
-            if (size > tail && tail >= unit) n = (tail / unit) * unit;
-            const uint64_t start = n <= tail ? aligned : 0u;
-            const uint64_t padding = start ? start - cursor : 0u;
+            if (size > tail && unit > 0u && tail >= unit) n = (tail / unit) * unit;
+            const bool wrapped = (n > tail);
+            if (n > ring.CapacityBytes()) return capacityError;
+            const uint64_t start = wrapped ? 0u : aligned;
+            const uint64_t padding =
+                wrapped ? (ring.CapacityBytes() > cursor ? ring.CapacityBytes() - cursor : 0u) : (aligned - cursor);
             if (n + padding > budget) return capacityError;
             cursor = start + n;
             budget -= n + padding;
@@ -1027,37 +1143,67 @@ Result<BatchBindings2D> Batcher2D::PreparedBindings(size_t batchIndex) const noe
     return BatchBindings2D{m_groups.AsSpan().Subspan(off->groupStart, off->groupCount), off->textureGroup};
 }
 
+Result<rhi::CommandEncoderDescriptor> Batcher2D::ComputeRangeCommandRegionSize(
+    size_t begin, size_t end, size_t extraCommands, size_t minArenaBytes, StringView label) const noexcept {
+    if (!m_compiled || begin > end || end > m_batches.Size()) {
+        return MakeBatchError(ErrorCode::InvalidState, "valid compiled batch range required");
+    }
+    if (extraCommands >= UINT32_MAX) {
+        return MakeBatchError(ErrorCode::OutOfCapacity, "encoder command capacity exceeded");
+    }
+    uint64_t commands = 1u + static_cast<uint64_t>(extraCommands); // SetViewport + caller overhead
+    for (size_t i = begin; i < end; ++i) {
+        const DrawBatch2D& b = *m_batches.TryGet(i);
+        const uint64_t perBatchBase = (b.kind == Draw2DKind::IndexedMesh20B) ? 5u : 4u;
+        const uint64_t groups =
+            (m_prepared && i < m_chunkOffsets.Size()) ? m_chunkOffsets.TryGet(i)->groupCount : rhi::kDefaultMaxBindGroups;
+        const uint64_t add = perBatchBase + groups;
+        if (commands > UINT32_MAX - add) {
+            return MakeBatchError(ErrorCode::OutOfCapacity, "encoder command capacity exceeded");
+        }
+        commands += add;
+    }
+    if (commands > SIZE_MAX / rhi::kCommandRecordAlignment || commands > UINT32_MAX) {
+        return MakeBatchError(ErrorCode::OutOfCapacity, "encoder command arena size overflow");
+    }
+    rhi::CommandEncoderDescriptor desc{};
+    desc.label = label;
+    desc.commandLimit = static_cast<uint32_t>(commands);
+    const size_t computedBytes = static_cast<size_t>(commands) * rhi::kCommandRecordAlignment;
+    desc.arenaCapacityBytes = computedBytes > minArenaBytes ? computedBytes : minArenaBytes;
+    return desc;
+}
+
+Result<rhi::CommandEncoderDescriptor> Batcher2D::ComputeCommandRegionSize(size_t extraCommands, size_t minArenaBytes,
+                                                                          StringView label) const noexcept {
+    return ComputeRangeCommandRegionSize(0u, m_batches.Size(), extraCommands, minArenaBytes, label);
+}
+
+Result<BatchSubmitResult> Batcher2D::RecordDraws(rhi::CommandEncoder& encoder) const noexcept {
+    if (!m_prepared) {
+        return MakeBatchError(ErrorCode::InvalidState, "Prepare required before RecordDraws");
+    }
+    if (!encoder.InRenderPass()) {
+        return MakeBatchError(ErrorCode::InvalidState, "RecordDraws requires an open render pass owned by caller");
+    }
+    return RecordDrawsRange(encoder, 0u, m_batches.Size());
+}
+
 Result<BatchSubmitResult> Batcher2D::Record(rhi::CommandEncoder& encoder) const noexcept {
     if (!m_prepared) return MakeBatchError(ErrorCode::InvalidState, "Prepare required before Record");
     return RecordRange(encoder, 0, m_batches.Size());
 }
 
-Result<BatchSubmitResult> Batcher2D::RecordRange(rhi::CommandEncoder& encoder, size_t batchCursor,
-                                                 size_t chunkEnd) const noexcept {
+Result<BatchSubmitResult> Batcher2D::RecordDrawsRange(rhi::CommandEncoder& encoder, size_t batchCursor,
+                                                      size_t chunkEnd) const noexcept {
     const auto& config = m_pass;
     BatchSubmitResult result{};
-    rhi::RenderPassColorAttachment colorAtt;
-    colorAtt.view = config.colorTarget;
-    colorAtt.loadOp = (batchCursor == 0u) ? config.initialColorLoadOp : rhi::LoadOp::Load;
-    colorAtt.storeOp = rhi::StoreOp::Store;
-    colorAtt.clearValue = config.clearColor;
-
-    rhi::RenderPassDepthStencilAttachment depthAtt;
-    rhi::RenderPassDesc passDesc;
-    passDesc.label = StringView("Renderer2D.Pass");
-    passDesc.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&colorAtt, 1u);
-    if (config.depthTarget.IsValid()) {
-        depthAtt.view = config.depthTarget;
-        depthAtt.depthLoadOp = (batchCursor == 0u) ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
-        depthAtt.depthStoreOp = rhi::StoreOp::Store;
-        passDesc.depthStencil = &depthAtt;
+    if (batchCursor == chunkEnd) {
+        return result;
     }
 
-    const Result<void> passBegin = encoder.BeginRenderPass(passDesc);
-    if (passBegin.IsErr()) {
-        return Result<BatchSubmitResult>::Failure(passBegin.GetError());
-    }
-
+    // Always set viewport and reset local state tracking so a merged physical pass never
+    // relies on residual pipeline/scissor/bind-group state from a previous logical pass.
     rhi::ViewportRect vp;
     vp.x = 0.0f;
     vp.y = 0.0f;
@@ -1134,12 +1280,44 @@ Result<BatchSubmitResult> Batcher2D::RecordRange(rhi::CommandEncoder& encoder, s
             result.indexedDrawsEncoded += 1u;
         }
     }
+    return Result<BatchSubmitResult>::Success(result);
+}
+
+Result<BatchSubmitResult> Batcher2D::RecordRange(rhi::CommandEncoder& encoder, size_t batchCursor,
+                                                 size_t chunkEnd) const noexcept {
+    const auto& config = m_pass;
+    rhi::RenderPassColorAttachment colorAtt;
+    colorAtt.view = config.colorTarget;
+    colorAtt.loadOp = (batchCursor == 0u) ? config.initialColorLoadOp : rhi::LoadOp::Load;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+    colorAtt.clearValue = config.clearColor;
+
+    rhi::RenderPassDepthStencilAttachment depthAtt;
+    rhi::RenderPassDesc passDesc;
+    passDesc.label = StringView("Renderer2D.Pass");
+    passDesc.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&colorAtt, 1u);
+    if (config.depthTarget.IsValid()) {
+        depthAtt.view = config.depthTarget;
+        depthAtt.depthLoadOp = (batchCursor == 0u) ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+        depthAtt.depthStoreOp = rhi::StoreOp::Store;
+        passDesc.depthStencil = &depthAtt;
+    }
+
+    const Result<void> passBegin = encoder.BeginRenderPass(passDesc);
+    if (passBegin.IsErr()) {
+        return Result<BatchSubmitResult>::Failure(passBegin.GetError());
+    }
+
+    const Result<BatchSubmitResult> draws = RecordDrawsRange(encoder, batchCursor, chunkEnd);
+    if (draws.IsErr()) {
+        return draws;
+    }
 
     const Result<void> passEnd = encoder.EndRenderPass();
     if (passEnd.IsErr()) {
         return Result<BatchSubmitResult>::Failure(passEnd.GetError());
     }
-    return Result<BatchSubmitResult>::Success(result);
+    return draws;
 }
 
 Result<BatchSubmitResult> Batcher2D::SubmitToDevice(const Graphics2D& graphics, const BatchSubmitConfig& config,
@@ -1156,24 +1334,18 @@ Result<BatchSubmitResult> Batcher2D::SubmitToDevice(const Graphics2D& graphics, 
         return MakeBatchError(ErrorCode::OutOfMemory, "submission range reserve failed");
     }
     size_t upload = 0;
-    for (size_t begin = 0; begin < m_batches.Size();) {
-        const auto chunk = m_batches.TryGet(begin)->chunkIndex;
+    // The stand-alone path owns the attachment operations even on a clear-only frame.
+    size_t begin = 0;
+    do {
+        const auto chunk = m_batches.IsEmpty() ? 0u : m_batches.TryGet(begin)->chunkIndex;
         size_t end = begin;
-        size_t groups = 0;
         while (end < m_batches.Size() && m_batches.TryGet(end)->chunkIndex == chunk) {
-            groups += m_chunkOffsets.TryGet(end)->groupCount;
             ++end;
         }
-        rhi::CommandEncoderDescriptor desc;
-        desc.label = StringView("Renderer2D.ChunkPass");
-        const uint64_t commands = static_cast<uint64_t>(end - begin) * 5u + groups + 16u;
-        if (commands > SIZE_MAX / rhi::kCommandRecordAlignment || commands > UINT32_MAX) {
-            return MakeBatchError(ErrorCode::OutOfCapacity, "encoder command capacity exceeded");
-        }
-        desc.commandLimit = static_cast<uint32_t>(commands);
-        const auto bytes = static_cast<size_t>(commands) * rhi::kCommandRecordAlignment;
-        desc.arenaCapacityBytes = bytes > config.commandArenaBytes ? bytes : config.commandArenaBytes;
-        const auto initialized = m_encoder.Initialize(device, m_allocator, desc);
+        const auto descRes = ComputeRangeCommandRegionSize(begin, end, 16u, config.commandArenaBytes,
+                                                           StringView("Renderer2D.ChunkPass"));
+        if (!descRes) return descRes.GetError();
+        const auto initialized = m_encoder.Initialize(device, m_allocator, descRes.Value());
         if (!initialized) return initialized.GetError();
         const auto recorded = RecordRange(m_encoder, begin, end);
         if (!recorded) {
@@ -1208,7 +1380,7 @@ Result<BatchSubmitResult> Batcher2D::SubmitToDevice(const Graphics2D& graphics, 
         m_prefix.uploadBytes += written;
         m_prefix.cpuCopyBytes += written;
         begin = end;
-    }
+    } while (begin < m_batches.Size());
     if (config.completeFinalSubmission && m_prefix.lastSubmissionToken.IsValid()) {
         const auto waited = device.WaitIdle();
         if (!waited) return waited.GetError();

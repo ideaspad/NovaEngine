@@ -17,17 +17,34 @@
 
 namespace nova::ui {
 
+namespace detail {
+class NovaRmlFontEngine;
+}
+
 inline constexpr uint32_t kGlyphAtlasPaddingPx = 1u;
 inline constexpr uint32_t kDefaultAtlasPageWidth = 1024u;
 inline constexpr uint32_t kDefaultAtlasPageHeight = 1024u;
 inline constexpr uint32_t kDefaultAtlasMaxPages = 2u;
 inline constexpr uint32_t kMaxAtlasPagesHardLimit = 4u;
+inline constexpr uint16_t kMaxGlyphPixelSize = 256u;
+
+// Guard synthetic DesktopGlyphRasterizer test fixture out of Shipping builds (RFC-0012 §5.1 #10).
+#if !defined(NOVA_UI_ENABLE_DESKTOP_RASTERIZER)
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING != 0)
+#define NOVA_UI_ENABLE_DESKTOP_RASTERIZER 0
+#else
+#define NOVA_UI_ENABLE_DESKTOP_RASTERIZER 1
+#endif
+#endif
 
 enum class GlyphRasterizerBackend : uint8_t {
     DesktopDeterministic = 0,
     WebCanvasAdapter = 1,
     // Value 2 reserved (retired MiniGameCanvasAdapter under ADR-0020).
     // Value 3 reserved (retired under ADR-0021).
+    WindowsDirectWrite = 4,
+    IosCoreText = 5,
+    AndroidNative = 6,
 };
 
 struct GlyphKey {
@@ -109,9 +126,12 @@ public:
 
 [[nodiscard]] bool IsCjkCodepoint(uint32_t cp) noexcept;
 [[nodiscard]] bool IsAsciiPrintable(uint32_t cp) noexcept;
+[[nodiscard]] bool IsZeroWidthWhitespace(uint32_t cp) noexcept;
 [[nodiscard]] bool IsLineBreakableAfter(uint32_t cp) noexcept;
 
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
 // Synthetic test fixture. The generated patterns have no relationship to real glyph outlines.
+// Excluded from Shipping builds (zero symbols when NOVA_SHIPPING=1).
 class DesktopGlyphRasterizer final : public IGlyphRasterizer {
 public:
     static constexpr size_t kMaxBlockedCodepoints = 128;
@@ -138,6 +158,7 @@ private:
     size_t m_blockedCount = 0;
     bool m_fontMissing = false;
 };
+#endif // NOVA_UI_ENABLE_DESKTOP_RASTERIZER
 
 using CanvasHostRasterizeFn = bool (*)(void* userData, const GlyphRasterizeRequest& request,
                                        Span<uint8_t> outR8Pixels, RasterizedGlyphInfo& outInfo) noexcept;
@@ -160,7 +181,9 @@ public:
     [[nodiscard]] bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
                                       RasterizedGlyphInfo& outInfo) noexcept override;
 
-    void SetCanvasScale(float scale) noexcept { m_canvasScale = scale > 0.25f ? scale : 1.0f; }
+    void SetCanvasScale(float scale) noexcept {
+        m_canvasScale = (scale >= 0.25f && scale <= 4.0f) ? scale : 1.0f;
+    }
     [[nodiscard]] float CanvasScale() const noexcept { return m_canvasScale; }
     void SetHostCallback(CanvasHostRasterizeFn fn, void* userData) noexcept {
         m_hostFn = fn;
@@ -195,11 +218,21 @@ private:
 // Returns true when the browser Canvas 2D host is available and attached.
 [[nodiscard]] bool AttachWebCanvasGlyphCallback(CanvasGlyphRasterizer& rasterizer) noexcept;
 
+// Registers a font binary or URL via browser FontFace API on Emscripten Web.
+// Returns false cleanly on non-Web or headless JS hosts without FontFace support.
+[[nodiscard]] bool RegisterWebFontFace(StringView family, Span<const uint8_t> fontBytes, uint16_t weight = 400u,
+                                       uint8_t style = 0u) noexcept;
+[[nodiscard]] bool RegisterWebFontFaceFromUrl(StringView family, StringView url, uint16_t weight = 400u,
+                                              uint8_t style = 0u) noexcept;
+[[nodiscard]] uint32_t GetWebFontLoadGeneration() noexcept;
+
 // Browser Canvas 2D glyph rasterizer (OffscreenCanvas / HTMLCanvasElement) backed by
-// CanvasGlyphRasterizer + WebCanvasHostRasterizeCallback.
+// CanvasGlyphRasterizer + WebCanvasHostRasterizeCallback, with cached FaceMetrics.
 // Supply via UiSystemConfig::rasterizer before initialization. The owner must outlive UiSystem.
 class WebCanvasGlyphRasterizer final : public IGlyphRasterizer {
 public:
+    static constexpr size_t kFaceMetricsCacheCapacity = 32u;
+
     explicit WebCanvasGlyphRasterizer(float canvasScale = 1.0f) noexcept;
     ~WebCanvasGlyphRasterizer() override = default;
     WebCanvasGlyphRasterizer(const WebCanvasGlyphRasterizer&) = delete;
@@ -215,10 +248,26 @@ public:
     [[nodiscard]] float CanvasScale() const noexcept;
     [[nodiscard]] bool IsHostAvailable() const noexcept;
     [[nodiscard]] uint64_t HostCallCount() const noexcept;
+    void ClearMetricsCache() noexcept;
+    void SyncAsyncWebFontGeneration() noexcept;
+    [[nodiscard]] uint64_t MetricsJsCallCount() const noexcept;
 
 private:
+    struct CachedMetricsEntry {
+        bool valid = false;
+        uint32_t familyHash = 0u;
+        uint16_t pixelSize = 0u;
+        uint16_t weight = 0u;
+        uint16_t scaleMilli = 0u;
+        FontFaceMetrics metrics{};
+    };
+
     CanvasGlyphRasterizer m_inner;
     bool m_hostAttached = false;
+    mutable FixedArray<CachedMetricsEntry, kFaceMetricsCacheCapacity> m_metricsCache{};
+    mutable uint32_t m_metricsCacheCursor = 0u;
+    mutable uint32_t m_cachedFontGeneration = 0u;
+    mutable uint64_t m_metricsJsCalls = 0u;
 };
 
 struct AtlasDirtyRect {
@@ -302,6 +351,7 @@ struct AtlasPageInfo {
 class DynamicGlyphAtlas {
 public:
     static constexpr size_t kMaxShelvesPerPage = 256;
+    static constexpr size_t kMaxRgbaDirtyRectsPerPage = 64u;
 
     DynamicGlyphAtlas() noexcept = default;
     ~DynamicGlyphAtlas();
@@ -347,6 +397,13 @@ public:
     [[nodiscard]] Span<const AtlasDirtyRect> LastFlushedDirtyRects() const noexcept {
         return m_lastFlushedRects.AsSpan();
     }
+    // Independent dirty-rect tracking for premultiplied RGBA8 UI page consumers (G11 / WP-08).
+    // Decoupled from R8 FlushDirtyUploads() so callers can flush in either order without losing dirty rects.
+    [[nodiscard]] bool HasRgbaDirtyRects(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] bool IsRgbaFullPageDirty(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] Span<const AtlasDirtyRect> RgbaDirtyRects(uint32_t pageIndex) const noexcept;
+    void ClearRgbaDirtyRects(uint32_t pageIndex) noexcept;
+    void MarkRgbaFullPageDirty(uint32_t pageIndex) noexcept;
     [[nodiscard]] uint32_t PageGeneration(uint32_t pageIndex) const noexcept;
     [[nodiscard]] bool IsPageInFlight(uint32_t pageIndex) const noexcept;
     [[nodiscard]] uint32_t InFlightPageCount() const noexcept;
@@ -356,6 +413,9 @@ public:
                                                        float scale) const noexcept;
 
 private:
+    friend class detail::NovaRmlFontEngine;
+    void ForgetKeysOnFontVersionWrap() noexcept;
+
     struct Shelf {
         uint32_t y = 0;
         uint32_t height = 0;
@@ -379,9 +439,19 @@ private:
         uint32_t dirtyMaxY = 0;
         uint32_t nextShelfY = 0;
         uint32_t glyphCount = 0;
+        bool rgbaFullPageDirty = false;
+        Array<AtlasDirtyRect> rgbaDirtyRects;
         Array<Shelf> shelves;
         Array<uint8_t> pixelsR8;
     };
+
+    struct RetiredStagingBuffer {
+        rhi::BufferHandle buffer{};
+        rhi::SubmissionToken retireAfter{};
+    };
+
+    void RecordRgbaDirtyRect(Page& page, uint32_t minX, uint32_t minY, uint32_t maxX, uint32_t maxY) noexcept;
+    void ReclaimRetiredStagingBuffers() noexcept;
 
     [[nodiscard]] bool IsUploadComplete(const Page& page) const noexcept;
     [[nodiscard]] Result<rhi::TextureHandle> AllocatePageTexture(rhi::IDevice& device) const noexcept;
@@ -410,6 +480,8 @@ private:
     Array<AtlasDirtyRect> m_lastFlushedRects;
     rhi::BufferHandle m_stagingBuffer{};
     uint64_t m_stagingCapacity = 0;
+    rhi::SubmissionToken m_stagingLastUploadToken{};
+    Array<RetiredStagingBuffer> m_retiredStaging;
 
     // Reserved placeholder slot in page 0 (never overwritten by shelf packing).
     uint32_t m_placeholderX = 1;

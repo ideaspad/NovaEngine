@@ -96,6 +96,10 @@ if(NOVA_BUILD_VFX_TESTS)
     )
     target_include_directories(nova_vfx2d_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runtime_2d")
     target_link_libraries(nova_vfx2d_tests PRIVATE nova_vfx nova_vfx_2d_adapter nova_renderer_2d)
+    if(EMSCRIPTEN)
+        # The tier tests keep multiple emitter assets live while parsing JSON.
+        target_link_options(nova_vfx2d_tests PRIVATE -sSTACK_SIZE=131072)
+    endif()
 
     foreach(target nova_vfx2d_tests nova_vfx_purity_probe)
         nova_apply_own_target_options(${target})

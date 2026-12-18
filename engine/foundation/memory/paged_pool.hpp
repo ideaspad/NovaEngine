@@ -86,12 +86,12 @@ public:
     PagedPool& operator=(PagedPool&&) = delete;
 
     [[nodiscard]] T* Acquire(Ticket& outTicket) noexcept {
-        return AcquireImpl(outTicket, [](T* destination) { ::new (static_cast<void*>(destination)) T(); });
+        return AcquireImpl(outTicket, [](void* destination) { ::new (destination) T(); });
     }
 
     template <typename... Args>
     [[nodiscard]] T* AcquireWith(Ticket& outTicket, Args&&... args) noexcept {
-        return AcquireImpl(outTicket, [&](T* destination) { ::new (static_cast<void*>(destination)) T(std::forward<Args>(args)...); });
+        return AcquireImpl(outTicket, [&](void* destination) { ::new (destination) T(std::forward<Args>(args)...); });
     }
 
     [[nodiscard]] T* Resolve(const Ticket& ticket) noexcept;
@@ -326,7 +326,7 @@ inline T* PagedPool<T, MaxGeneration>::AcquireImpl(Ticket& outTicket, ConstructF
         m_firstAvailablePage = page->availableMask != 0 ? pageIndex : (pageIndex + 1);
         Slot& slot = page->slots[slotIndex];
         const uint32_t nextGeneration = slot.generation + 1;
-        construct(reinterpret_cast<T*>(slot.storage));
+        construct(static_cast<void*>(slot.storage));
         slot.generation = nextGeneration;
         slot.occupied = true;
         ++m_liveCount;
@@ -343,7 +343,7 @@ inline T* PagedPool<T, MaxGeneration>::AcquireImpl(Ticket& outTicket, ConstructF
     page->availableMask &= ~UINT64_C(1);
     m_firstAvailablePage = oldPageCount;
     Slot& slot = page->slots[0];
-    construct(reinterpret_cast<T*>(slot.storage));
+    construct(static_cast<void*>(slot.storage));
     slot.generation = 1;
     slot.occupied = true;
     ++m_liveCount;

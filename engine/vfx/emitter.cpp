@@ -95,10 +95,24 @@ void MixFloat(uint64_t& hash, float value) noexcept { MixU32(hash, CanonicalFloa
         MixFloat(h, d.sizeOverLife.keys[i].size.x);
         MixFloat(h, d.sizeOverLife.keys[i].size.y);
     }
+    if (d.sizeOverLife.interpMode != CurveInterpMode::Linear) {
+        MixU32(h, static_cast<uint32_t>(d.sizeOverLife.interpMode));
+    }
     MixU32(h, d.colorOverLife.keyCount);
     for (uint32_t i = 0u; i < d.colorOverLife.keyCount; ++i) {
         MixFloat(h, d.colorOverLife.keys[i].t);
         MixU32(h, d.colorOverLife.keys[i].colorRGBA);
+    }
+    if (d.colorOverLife.interpMode != CurveInterpMode::Linear) {
+        MixU32(h, static_cast<uint32_t>(d.colorOverLife.interpMode));
+    }
+    if (d.alphaOverLife.keyCount > 0u || d.alphaOverLife.interpMode != CurveInterpMode::Linear) {
+        MixU32(h, d.alphaOverLife.keyCount);
+        MixU32(h, static_cast<uint32_t>(d.alphaOverLife.interpMode));
+        for (uint32_t i = 0u; i < d.alphaOverLife.keyCount; ++i) {
+            MixFloat(h, d.alphaOverLife.keys[i].t);
+            MixFloat(h, d.alphaOverLife.keys[i].alpha);
+        }
     }
 
     MixU32(h, d.subUv.columns);
@@ -116,6 +130,14 @@ void MixFloat(uint64_t& hash, float value) noexcept { MixU32(hash, CanonicalFloa
     MixU32(h, d.ribbon.colorStartRGBA);
     MixU32(h, d.ribbon.colorEndRGBA);
     MixFloat(h, d.ribbon.zDepth);
+    if (d.ribbon.alphaOverLife.keyCount > 0u || d.ribbon.alphaOverLife.interpMode != CurveInterpMode::Linear) {
+        MixU32(h, d.ribbon.alphaOverLife.keyCount);
+        MixU32(h, static_cast<uint32_t>(d.ribbon.alphaOverLife.interpMode));
+        for (uint32_t i = 0u; i < d.ribbon.alphaOverLife.keyCount; ++i) {
+            MixFloat(h, d.ribbon.alphaOverLife.keys[i].t);
+            MixFloat(h, d.ribbon.alphaOverLife.keys[i].alpha);
+        }
+    }
 
     MixU32(h, d.outputCount);
     for (uint32_t i = 0u; i < d.outputCount; ++i) {
@@ -133,6 +155,9 @@ void MixFloat(uint64_t& hash, float value) noexcept { MixU32(hash, CanonicalFloa
         MixFloat(h, o.zDepth);
         MixU32(h, o.sortBackToFront ? 1u : 0u);
         MixU32(h, o.isOpaque ? 1u : 0u);
+        if (o.drawOrderMode != DrawOrderMode::Auto) {
+            MixU32(h, static_cast<uint32_t>(o.drawOrderMode));
+        }
     }
     if (d.deathSubEmitterKey != 0u) {
         MixU64(h, d.deathSubEmitterKey);
@@ -268,6 +293,10 @@ Result<CompiledEmitter> CompileEmitter(const EmitterDesc& desc) noexcept {
     }
 
     // SizeOverLife curve validation.
+    if (static_cast<uint8_t>(desc.sizeOverLife.interpMode) > static_cast<uint8_t>(CurveInterpMode::SmoothStep)) {
+        return Result<CompiledEmitter>::Failure(
+            MakeCompileError("invalid sizeOverLife interpMode", 30u));
+    }
     if (desc.sizeOverLife.keyCount > kMaxCurveKeys) {
         return Result<CompiledEmitter>::Failure(
             MakeCompileError("sizeOverLife keyCount exceeds kMaxCurveKeys", 30u));
@@ -286,6 +315,10 @@ Result<CompiledEmitter> CompileEmitter(const EmitterDesc& desc) noexcept {
     }
 
     // ColorOverLife gradient validation.
+    if (static_cast<uint8_t>(desc.colorOverLife.interpMode) > static_cast<uint8_t>(CurveInterpMode::SmoothStep)) {
+        return Result<CompiledEmitter>::Failure(
+            MakeCompileError("invalid colorOverLife interpMode", 40u));
+    }
     if (desc.colorOverLife.keyCount > kMaxCurveKeys) {
         return Result<CompiledEmitter>::Failure(
             MakeCompileError("colorOverLife keyCount exceeds kMaxCurveKeys", 40u));
@@ -302,6 +335,28 @@ Result<CompiledEmitter> CompileEmitter(const EmitterDesc& desc) noexcept {
         }
     }
 
+    // AlphaOverLife blend curve validation.
+    if (static_cast<uint8_t>(desc.alphaOverLife.interpMode) > static_cast<uint8_t>(CurveInterpMode::SmoothStep)) {
+        return Result<CompiledEmitter>::Failure(
+            MakeCompileError("invalid alphaOverLife interpMode", 45u));
+    }
+    if (desc.alphaOverLife.keyCount > kMaxCurveKeys) {
+        return Result<CompiledEmitter>::Failure(
+            MakeCompileError("alphaOverLife keyCount exceeds kMaxCurveKeys", 45u));
+    }
+    for (uint32_t i = 0u; i < desc.alphaOverLife.keyCount; ++i) {
+        const AlphaKey& k = desc.alphaOverLife.keys[i];
+        if (!IsFiniteFloat(k.t) || k.t < 0.0f || k.t > 1.0f ||
+            !IsFiniteFloat(k.alpha) || k.alpha < 0.0f || k.alpha > 1.0f) {
+            return Result<CompiledEmitter>::Failure(
+                MakeCompileError("invalid alphaOverLife key", 46u + i));
+        }
+        if (i > 0u && k.t < desc.alphaOverLife.keys[i - 1u].t) {
+            return Result<CompiledEmitter>::Failure(
+                MakeCompileError("alphaOverLife keys must have non-decreasing t", 46u + i));
+        }
+    }
+
     // SubUV validation (wide multiply avoids uint32_t overflow).
     const uint64_t subUvGrid = static_cast<uint64_t>(desc.subUv.columns) * static_cast<uint64_t>(desc.subUv.rows);
     if (desc.subUv.columns == 0u || desc.subUv.rows == 0u || desc.subUv.frameCount == 0u ||
@@ -311,15 +366,33 @@ Result<CompiledEmitter> CompileEmitter(const EmitterDesc& desc) noexcept {
             MakeCompileError("invalid SubUV grid or frameCount", 50u));
     }
 
-    // RibbonTrail validation.
+    // RibbonTrail validation (cap maxPoints <= 32767 so 2*maxPoints fits uint16 trail vertex index range).
     if (desc.ribbon.enabled) {
-        if (desc.ribbon.maxPoints < 2u || !IsFiniteFloat(desc.ribbon.pointLifetime) ||
+        if (desc.ribbon.maxPoints < 2u || desc.ribbon.maxPoints > 32767u || !IsFiniteFloat(desc.ribbon.pointLifetime) ||
             !(desc.ribbon.pointLifetime > 0.0f) || !IsFiniteFloat(desc.ribbon.minVertexDistance) ||
             desc.ribbon.minVertexDistance < 0.0f || !IsFiniteFloat(desc.ribbon.widthStart) ||
             desc.ribbon.widthStart < 0.0f || !IsFiniteFloat(desc.ribbon.widthEnd) ||
             desc.ribbon.widthEnd < 0.0f || !IsFiniteFloat(desc.ribbon.zDepth)) {
             return Result<CompiledEmitter>::Failure(
                 MakeCompileError("invalid RibbonTrail configuration", 60u));
+        }
+        if (static_cast<uint8_t>(desc.ribbon.alphaOverLife.interpMode) >
+                static_cast<uint8_t>(CurveInterpMode::SmoothStep) ||
+            desc.ribbon.alphaOverLife.keyCount > kMaxCurveKeys) {
+            return Result<CompiledEmitter>::Failure(
+                MakeCompileError("invalid RibbonTrail alphaOverLife configuration", 61u));
+        }
+        for (uint32_t i = 0u; i < desc.ribbon.alphaOverLife.keyCount; ++i) {
+            const AlphaKey& k = desc.ribbon.alphaOverLife.keys[i];
+            if (!IsFiniteFloat(k.t) || k.t < 0.0f || k.t > 1.0f ||
+                !IsFiniteFloat(k.alpha) || k.alpha < 0.0f || k.alpha > 1.0f) {
+                return Result<CompiledEmitter>::Failure(
+                    MakeCompileError("invalid RibbonTrail alphaOverLife key", 62u + i));
+            }
+            if (i > 0u && k.t < desc.ribbon.alphaOverLife.keys[i - 1u].t) {
+                return Result<CompiledEmitter>::Failure(
+                    MakeCompileError("RibbonTrail alphaOverLife keys must have non-decreasing t", 62u + i));
+            }
         }
     }
 
@@ -331,9 +404,29 @@ Result<CompiledEmitter> CompileEmitter(const EmitterDesc& desc) noexcept {
     for (uint32_t i = 0u; i < desc.outputCount; ++i) {
         const OutputConfig& o = desc.outputs[i];
         if (static_cast<uint8_t>(o.type) >= static_cast<uint8_t>(OutputType::Count) ||
+            static_cast<uint8_t>(o.canvasTarget) > static_cast<uint8_t>(CanvasTarget::ScreenCanvas) ||
+            !IsValidBlendMode(o.blendMode) ||
+            static_cast<uint8_t>(o.drawOrderMode) > static_cast<uint8_t>(DrawOrderMode::LocalYSort) ||
             !IsFiniteFloat(o.zDepth)) {
             return Result<CompiledEmitter>::Failure(
                 MakeCompileError("invalid OutputConfig", 71u + i));
+        }
+        if (o.isOpaque && !IsOpaqueBlendMode(o.blendMode)) {
+            return Result<CompiledEmitter>::Failure(
+                MakeCompileError("isOpaque output requires Opaque blendMode", 71u + i));
+        }
+        if (o.drawOrderMode == DrawOrderMode::ExplicitDepthOpaqueFrontToBack &&
+            (!IsOpaqueBlendMode(o.blendMode) || !o.isOpaque || o.zDepth < 0.0f || o.zDepth > 1.0f)) {
+            return Result<CompiledEmitter>::Failure(
+                MakeCompileError("ExplicitDepthOpaqueFrontToBack output requires Opaque blendMode and zDepth in [0,1]",
+                                 71u + i));
+        }
+        const bool usesTransparentDepth =
+            (o.drawOrderMode == DrawOrderMode::TransparentDepthBackToFront) ||
+            (o.drawOrderMode == DrawOrderMode::Auto && o.sortBackToFront && !o.isOpaque);
+        if (usesTransparentDepth && (o.zDepth < 0.0f || o.zDepth > 1.0f)) {
+            return Result<CompiledEmitter>::Failure(
+                MakeCompileError("TransparentDepthBackToFront output requires zDepth in [0,1]", 71u + i));
         }
     }
 
@@ -380,10 +473,26 @@ Result<CompiledEffectAsset> CompileEffectAsset(const EffectAssetDesc& asset, All
 }
 
 void DeterministicSinCos(float radians, float& outSin, float& outCos) noexcept {
-    // Range reduction to [-pi, pi] using pure float32 operations (no libm sinf/cosf drift).
-    const float turns = static_cast<float>(static_cast<int32_t>(radians >= 0.0f ? (radians / kTwoPi + 0.5f)
-                                                                                 : (radians / kTwoPi - 0.5f)));
-    float x = radians - turns * kTwoPi;
+    if (!IsFiniteFloat(radians)) {
+        outSin = 0.0f;
+        outCos = 1.0f;
+        return;
+    }
+    // Range reduction to [-pi, pi] using pure float32 operations (no libm sinf/cosf drift),
+    // with safe range guard before int32 conversion to prevent UBSan float-to-int overflow.
+    const float scaled = radians / kTwoPi;
+    float x = 0.0f;
+    if (scaled > -1.0e7f && scaled < 1.0e7f) {
+        const float turns = static_cast<float>(static_cast<int32_t>(radians >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f)));
+        x = radians - turns * kTwoPi;
+    } else {
+        x = fmodf(radians, kTwoPi);
+        if (x > kPi) {
+            x -= kTwoPi;
+        } else if (x < -kPi) {
+            x += kTwoPi;
+        }
+    }
     float cosSign = 1.0f;
     if (x > kHalfPi) {
         x = kPi - x;
@@ -405,11 +514,33 @@ void DeterministicSinCos(float radians, float& outSin, float& outCos) noexcept {
     outCos = cosSign * (1.0f - x2 * 0.5f + x4 * (1.0f / 24.0f) - x6 * (1.0f / 720.0f) + x8 * (1.0f / 40320.0f));
 }
 
+namespace {
+
+[[nodiscard]] float ApplyCurveInterp(float alpha, CurveInterpMode mode) noexcept {
+    if (!(alpha > 0.0f)) {
+        return 0.0f;
+    }
+    if (alpha >= 1.0f) {
+        return mode == CurveInterpMode::Step ? 0.0f : 1.0f;
+    }
+    switch (mode) {
+        case CurveInterpMode::Step:
+            return 0.0f;
+        case CurveInterpMode::SmoothStep:
+            return alpha * alpha * (3.0f - 2.0f * alpha);
+        case CurveInterpMode::Linear:
+        default:
+            return alpha;
+    }
+}
+
+} // namespace
+
 Vec2 EvaluateSizeOverLife(const SizeOverLifeConfig& curve, float normalizedAge, Vec2 fallbackSize) noexcept {
     if (curve.keyCount == 0u) {
         return fallbackSize;
     }
-    if (curve.keyCount == 1u || normalizedAge <= curve.keys[0u].t) {
+    if (curve.keyCount == 1u || !(normalizedAge > curve.keys[0u].t)) {
         return curve.keys[0u].size;
     }
     const uint32_t last = curve.keyCount - 1u;
@@ -420,8 +551,12 @@ Vec2 EvaluateSizeOverLife(const SizeOverLifeConfig& curve, float normalizedAge, 
         const SizeKey& a = curve.keys[i];
         const SizeKey& b = curve.keys[i + 1u];
         if (normalizedAge <= b.t) {
+            if (curve.interpMode == CurveInterpMode::Step) {
+                return (normalizedAge >= b.t) ? b.size : a.size;
+            }
             const float span = b.t - a.t;
-            const float alpha = span > 1e-7f ? (normalizedAge - a.t) / span : 0.0f;
+            const float rawAlpha = span > 1e-7f ? (normalizedAge - a.t) / span : 0.0f;
+            const float alpha = ApplyCurveInterp(rawAlpha, curve.interpMode);
             return Vec2(a.size.x + (b.size.x - a.size.x) * alpha, a.size.y + (b.size.y - a.size.y) * alpha);
         }
     }
@@ -433,7 +568,7 @@ uint32_t EvaluateColorOverLife(const ColorOverLifeConfig& curve, float normalize
     if (curve.keyCount == 0u) {
         return fallbackRGBA;
     }
-    if (curve.keyCount == 1u || normalizedAge <= curve.keys[0u].t) {
+    if (curve.keyCount == 1u || !(normalizedAge > curve.keys[0u].t)) {
         return curve.keys[0u].colorRGBA;
     }
     const uint32_t last = curve.keyCount - 1u;
@@ -444,12 +579,50 @@ uint32_t EvaluateColorOverLife(const ColorOverLifeConfig& curve, float normalize
         const ColorKey& a = curve.keys[i];
         const ColorKey& b = curve.keys[i + 1u];
         if (normalizedAge <= b.t) {
+            if (curve.interpMode == CurveInterpMode::Step) {
+                return (normalizedAge >= b.t) ? b.colorRGBA : a.colorRGBA;
+            }
             const float span = b.t - a.t;
-            const float alpha = span > 1e-7f ? (normalizedAge - a.t) / span : 0.0f;
+            const float rawAlpha = span > 1e-7f ? (normalizedAge - a.t) / span : 0.0f;
+            const float alpha = ApplyCurveInterp(rawAlpha, curve.interpMode);
             return LerpRGBA8(a.colorRGBA, b.colorRGBA, alpha);
         }
     }
     return curve.keys[last].colorRGBA;
+}
+
+float EvaluateAlphaOverLife(const AlphaOverLifeConfig& curve, float normalizedAge, float fallbackAlpha) noexcept {
+    if (curve.keyCount == 0u) {
+        if (!(fallbackAlpha > 0.0f)) {
+            return 0.0f;
+        }
+        return fallbackAlpha > 1.0f ? 1.0f : fallbackAlpha;
+    }
+    if (curve.keyCount == 1u || !(normalizedAge > curve.keys[0u].t)) {
+        return curve.keys[0u].alpha;
+    }
+    const uint32_t last = curve.keyCount - 1u;
+    if (normalizedAge >= curve.keys[last].t) {
+        return curve.keys[last].alpha;
+    }
+    for (uint32_t i = 0u; i < last; ++i) {
+        const AlphaKey& a = curve.keys[i];
+        const AlphaKey& b = curve.keys[i + 1u];
+        if (normalizedAge <= b.t) {
+            if (curve.interpMode == CurveInterpMode::Step) {
+                return (normalizedAge >= b.t) ? b.alpha : a.alpha;
+            }
+            const float span = b.t - a.t;
+            const float rawAlpha = span > 1e-7f ? (normalizedAge - a.t) / span : 0.0f;
+            const float alpha = ApplyCurveInterp(rawAlpha, curve.interpMode);
+            const float val = a.alpha + (b.alpha - a.alpha) * alpha;
+            if (!(val > 0.0f)) {
+                return 0.0f;
+            }
+            return val > 1.0f ? 1.0f : val;
+        }
+    }
+    return curve.keys[last].alpha;
 }
 
 } // namespace nova::vfx

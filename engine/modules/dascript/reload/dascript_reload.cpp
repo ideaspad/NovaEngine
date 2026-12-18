@@ -1,4 +1,5 @@
 #include "dascript_reload.hpp"
+#include "../dascript_runtime_lease.hpp"
 
 #include <daScript/ast/ast_handle.h>
 #include <daScript/daScript.h>
@@ -127,32 +128,38 @@ REGISTER_MODULE(Module_NovaReload);
 
 namespace nova::reload {
 namespace {
-// One reference per program, including unpublished candidates. Constructed
+void InitDasReloadCore() {
+    das::setDasRoot(".");
+    NEED_MODULE(Module_BuiltIn);
+    NEED_FUSION;
+}
+void RegisterNovaReloadModule() {
+    if (das::Module::require("nova_reload") == nullptr) {
+        NEED_MODULE(Module_NovaReload);
+    }
+}
+void FinalizeDasReloadInit() {
+    das::Module::Initialize();
+}
+void ShutdownDasReload() {
+    try {
+        das::Module::Shutdown();
+    } catch (...) {
+        // No interpreter exception may escape a Nova destructor.
+    }
+}
+
+// One managed reference per program, including unpublished candidates. Constructed
 // before the module group and consequently released after its destruction.
-thread_local uint32_t g_users = 0;
 class RuntimeLease {
 public:
-    RuntimeLease() {
-        if (!g_users) {
-            das::setDasRoot(".");
-            NEED_MODULE(Module_BuiltIn);
-            NEED_FUSION;
-            NEED_MODULE(Module_NovaReload);
-            das::Module::Initialize();
-        }
-        ++g_users;
-    }
-    ~RuntimeLease() {
-        if (!--g_users) {
-            try {
-                das::Module::Shutdown();
-            } catch (...) {
-                // No interpreter exception may escape a Nova destructor.
-            }
-        }
-    }
+    RuntimeLease() : m_lease(&InitDasReloadCore, &RegisterNovaReloadModule, &FinalizeDasReloadInit, &ShutdownDasReload) {}
+    ~RuntimeLease() = default;
     RuntimeLease(const RuntimeLease&) = delete;
     RuntimeLease& operator=(const RuntimeLease&) = delete;
+
+private:
+    nova::dascript::DasRuntimeLease m_lease;
 };
 
 das::CodeOfPolicies Policies() {
@@ -359,7 +366,7 @@ Result<Unique<IReloadProgram>> DaScriptReloadFactory::Prepare(void* context, Pro
         return reject(ErrorCode::InvalidArgument, "invalid script asset");
     }
     try {
-        if (!g_users && das::daScriptEnvironment::getBound()) {
+        if (!nova::dascript::DasRuntimeLease::IsManagedActive() && das::daScriptEnvironment::getBound()) {
             return reject(ErrorCode::InvalidState, "interpreter already owned by another host");
         }
         auto* candidate = new DaScriptReloadProgram(factory.m_allocator, factory.m_session, *source, version);

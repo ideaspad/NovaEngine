@@ -8,6 +8,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -15,12 +16,15 @@ MODULE = ROOT / "engine/modules/dascript/reload"
 RELOAD = ROOT / "engine/scripting/reload"
 RUNTIME2D = ROOT / "engine/runtime_2d"
 TEMPLATES = ROOT / "templates/web"
+WORLD_FIXTURE = ROOT / "tests/fixtures/p0_hud/p0_hud_world_rules.das"
 BASE = Path("C:/AA/.temp/NovaEngine")
-OUT = BASE / "RELOAD-DASCRIPT/reload-das-20261215"
+NOVA_TOOLCHAINS = Path.home() / ".nova_toolchains"
+OUT = Path(tempfile.gettempdir()) / "nova-reload-dascript"
 LOCK = runpy.run_path(str(MODULE.parent / "verify.py"))
-TC = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or BASE / "TASK-008-03/toolchain")
+DEFAULT_TC = NOVA_TOOLCHAINS if (NOVA_TOOLCHAINS / "emsdk").is_dir() else (BASE / "TASK-008-03/toolchain")
+TC = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)
 EM = TC / "emsdk/install/emscripten"
-DEP = LOCK["DAS"]
+DEP = Path(os.environ.get("DASCRIPT_DIR") or LOCK["DAS"])
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -ffp-contract=off".split()
 INCLUDES = ["-I" + str(p) for p in (MODULE, RELOAD, ROOT / "engine/foundation", ROOT / "engine/reflection")]
 R2D_INCLUDES = [
@@ -49,13 +53,38 @@ def check(condition, message):
         raise RuntimeError(str(message))
 
 
-def setup(out_dir: Path):
-    check(TC.drive.upper() == "C:" and TC.is_dir(), TC)
-    paths = [str(EM), str(TC / "emsdk/install/bin"), str(TC)]
+def resolve_em_tools(tc_root: Path):
+    candidates = [
+        tc_root / "emsdk/install/emscripten",
+        tc_root / "emsdk/install/bin",
+        tc_root / "tools/emscripten",
+        tc_root / "tools/bin",
+        tc_root / "bin",
+        tc_root,
+    ]
+    search_path = os.pathsep.join([str(p) for p in candidates if p.is_dir()] + [os.environ.get("PATH", "")])
+    em_dir = tc_root / "emsdk/install/emscripten"
+    if not (em_dir / "em++.bat").is_file() and (tc_root / "tools/emscripten/em++.bat").is_file():
+        em_dir = tc_root / "tools/emscripten"
+    cxx = (em_dir / "em++.bat") if (em_dir / "em++.bat").is_file() else Path(shutil.which("em++", path=search_path) or str(em_dir / "em++.bat"))
+    emcmake = (em_dir / "emcmake.bat") if (em_dir / "emcmake.bat").is_file() else Path(shutil.which("emcmake", path=search_path) or str(em_dir / "emcmake.bat"))
+    nm_candidates = [em_dir.parent / "bin/llvm-nm.exe", tc_root / "emsdk/install/bin/llvm-nm.exe", tc_root / "tools/bin/llvm-nm.exe"]
+    nm = next((p for p in nm_candidates if p.is_file()), None) or Path(shutil.which("llvm-nm", path=search_path) or str(em_dir.parent / "bin/llvm-nm.exe"))
+    em_config = tc_root / "emsdk/.emscripten"
+    if not em_config.is_file():
+        env_cfg = os.environ.get("EM_CONFIG", "").strip()
+        em_config = Path(env_cfg) if env_cfg and Path(env_cfg).is_file() else None
+    return cxx, emcmake, nm, em_config
+
+
+def setup(out_dir: Path, tc_root: Path):
+    cxx, _emcmake, _nm, em_config = resolve_em_tools(tc_root)
+    em_dir = cxx.parent
+    paths = [str(p) for p in (em_dir, tc_root / "emsdk/install/bin", tc_root / "tools/bin", tc_root / "bin", tc_root) if p.is_dir()]
     paths += [
         p
-        for p in os.environ["PATH"].split(";")
-        if p and not p.upper().startswith("F:") and "w64devkit" not in p.lower()
+        for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p and "w64devkit" not in p.lower()
     ]
     out_dir.mkdir(parents=True, exist_ok=True)
     em_cache_env = os.environ.get("EM_CACHE", "").strip()
@@ -64,25 +93,32 @@ def setup(out_dir: Path):
     else:
         cache = out_dir / "em-cache"
         cache.mkdir(exist_ok=True)
-        # Keep compiler cache writes in the run directory, including native Wasm EH libraries.
-        if not (cache / "sysroot_install.stamp").exists() and (EM / "cache/sysroot_install.stamp").exists():
-            shutil.copytree(EM / "cache/sysroot", cache / "sysroot", dirs_exist_ok=True)
-            shutil.copyfile(EM / "cache/sysroot_install.stamp", cache / "sysroot_install.stamp")
-    os.environ.update(PATH=";".join(paths), TMP=str(out_dir), TEMP=str(out_dir), TMPDIR=str(out_dir),
-                      EM_CACHE=str(cache), EM_CONFIG=str(TC / "emsdk/.emscripten"),
-                      PYTHONDONTWRITEBYTECODE="1", BINARYEN_CORES="4")
+        for seed in (tc_root / "emsdk/cache", em_dir / "cache"):
+            if not (cache / "sysroot_install.stamp").exists() and (seed / "sysroot_install.stamp").exists():
+                shutil.copytree(seed / "sysroot", cache / "sysroot", dirs_exist_ok=True)
+                shutil.copyfile(seed / "sysroot_install.stamp", cache / "sysroot_install.stamp")
+                break
+    os.environ.update(PATH=os.pathsep.join(paths), TMP=str(out_dir), TEMP=str(out_dir), TMPDIR=str(out_dir),
+                      EM_CACHE=str(cache), PYTHONDONTWRITEBYTECODE="1", BINARYEN_CORES="4")
+    if em_config is not None:
+        os.environ["EM_CONFIG"] = str(em_config)
 
 
 class Build:
-    def __init__(self, out_dir: Path):
+    def __init__(self, out_dir: Path, das_dir: Path = DEP, das_cache: Path = LOCK["CACHE"],
+                 tc_root: Path = TC, allow_custom_archives: bool = False):
         self.target = "wasm"
         self.out = out_dir / "verified" / self.target
         self.out.mkdir(parents=True, exist_ok=True)
-        self.cxx = EM / "em++.bat"
+        self.das_dir = das_dir
+        self.das_cache = das_cache
+        self.tc_root = tc_root
+        self.allow_custom_archives = allow_custom_archives
+        self.cxx, self.emcmake, self.nm, _ = resolve_em_tools(tc_root)
         self.commands = []
-        self.archives = [LOCK["CACHE"] / self.target / f"libnova_das_{name}.a" for name in ("full", "uriparser")]
-        self.nano_archive = LOCK["CACHE"] / self.target / "libnova_das_nano.a"
-        self.host_exe = LOCK["CACHE"] / "native/nova_daslang_host.exe"
+        self.archives = [das_cache / self.target / f"libnova_das_{name}.a" for name in ("full", "uriparser")]
+        self.nano_archive = das_cache / self.target / "libnova_das_nano.a"
+        self.host_exe = das_cache / "native/nova_daslang_host.exe"
         self.vendor_flags = []
 
     def run(self, name, *args, cwd=None):
@@ -101,19 +137,20 @@ class Build:
         return text
 
     def core(self):
-        check(self.run("revision", "git", "rev-parse", "HEAD", cwd=DEP) == LOCK["REV"], "daScript revision")
-        check(not self.run("status", "git", "status", "--porcelain", cwd=DEP), "modified vendor tree")
-        check(tuple(map(LOCK["digest"], self.archives)) == LOCK["HASHES"][self.target], "vendor SHA-256")
+        check(self.run("revision", "git", "rev-parse", "HEAD", cwd=self.das_dir) == LOCK["REV"], "daScript revision")
+        check(not self.run("status", "git", "status", "--porcelain", cwd=self.das_dir), "modified vendor tree")
+        LOCK["check_archives"](self.das_cache / self.target, self.target, allow_custom=self.allow_custom_archives)
         check(self.nano_archive.is_file(), f"missing {self.nano_archive}")
         check(self.host_exe.is_file(), f"missing {self.host_exe}")
-        check("3.1.41" in self.run("compiler", self.cxx, "--version"), "compiler")
-        prefix = [EM / "emcmake.bat", "cmake"]
+        LOCK["require_min_emcc"](self.run("compiler", self.cxx, "--version"), (3, 1, 41))
+        prefix = [self.emcmake, "cmake"]
         for label, source, options in [
                 ("core", RELOAD, ["-DNOVA_BUILD_REFLECTION_TESTS=OFF"]),
-                ("vendor", ROOT / "probes/script", ["-DDASCRIPT_DIR=" + DEP.as_posix()])]:
+                ("vendor", ROOT / "probes/script", ["-DDASCRIPT_DIR=" + self.das_dir.as_posix()])]:
             self.run(label, *prefix, "-G", "Ninja", "-S", source, "-B", label,
                      "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *options)
-        self.run("build", "cmake", "--build", "core", "--parallel", "4", "--target", "nova_script_reload")
+        self.run("build", "cmake", "--build", "core", "--parallel", os.getenv("CMAKE_BUILD_PARALLEL_LEVEL", "4"),
+                 "--target", "nova_script_reload")
 
     def bridge(self):
         db = json.loads((self.out / "vendor/compile_commands.json").read_text())
@@ -157,13 +194,13 @@ class Build:
     def exercise_r2d_script_host(self):
         consumer = [self.cxx, *FLAGS, *R2D_INCLUDES, "-fno-exceptions"]
         header = self.out / "r2d_header.cpp"
-        header.write_text('#include "script_host_2d.hpp"\n')
+        header.write_text('#include "script_host_2d.hpp"\n#include "script_world_api.hpp"\n')
         trace = self.run("r2d_header", *consumer, "-H", "-fsyntax-only", header)
         lower_trace = trace.lower().replace("\\", "/")
         check("dascript-886801f9" not in lower_trace and "/dascript/" not in lower_trace,
-              "script_host_2d.hpp leaked daScript header")
+              "script_host_2d.hpp / script_world_api.hpp leaked daScript header")
         check(not re.search(r"/c\+\+/v1/(?:vector|string|map|unordered_map|set|list|deque|iostream)\b|bits/stl_", lower_trace),
-              "script_host_2d.hpp leaked STL header")
+              "script_host_2d.hpp / script_world_api.hpp leaked STL header")
 
         # Build isolated script_bridge_das.cpp + pure Foundation consumer test_script_host_2d.cpp.
         bridge_flags = [f for f in FLAGS if f != "-Werror"] + ["-Wno-unused-parameter"]
@@ -187,8 +224,7 @@ class Build:
             "active=0 bytes=0 clean=1",
         ]
         check(all(v in output for v in required) and "FAIL" not in output, "missing r2d_script_host checks")
-        nm = EM.parent / "bin/llvm-nm.exe"
-        syms = self.run("r2d_consumer_symbols", nm, "-C", "r2d_consumer.o")
+        syms = self.run("r2d_consumer_symbols", self.nm, "-C", "r2d_consumer.o")
         check(not re.search(r"\bdas::|std::(?:vector|basic_string|map|set|function|shared_ptr)<", syms),
               "vendor or STL symbols in r2d_consumer.o")
         return output.splitlines()
@@ -208,7 +244,7 @@ class Build:
         shutil.copyfile(HERE / "scripts/nano_contract.das", contract_das)
 
         self.run("nano_codegen", self.host_exe, "utils/aot/main.das", "--",
-                 "-cross_platform", "-ctx", contract_das.as_posix(), f"{gen_dir.as_posix()}/", cwd=DEP)
+                 "-cross_platform", "-ctx", contract_das.as_posix(), f"{gen_dir.as_posix()}/", cwd=self.das_dir)
         check((gen_dir / "nano_contract.das.h").is_file() and (gen_dir / "nano_contract.das.cpp").is_file(),
               "Nano AOT codegen did not emit nano_contract.das.{h,cpp}")
 
@@ -225,8 +261,8 @@ class Build:
             "-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-fwrapv",
             "-ffunction-sections", "-fdata-sections", "-msimd128", "-mnontrapping-fptoint",
             "-DDAS_NO_ASSERTIONS=1", "-DSIZE_OF_VOID_P=4", "-D_EMSCRIPTEN_VER=1",
-            "-isystem", str(DEP / "nano/include"),
-            "-isystem", str(DEP / "include"),
+            "-isystem", str(self.das_dir / "nano/include"),
+            "-isystem", str(self.das_dir / "include"),
             "-I" + str(gen_dir),
             *R2D_INCLUDES,
         ]
@@ -253,11 +289,72 @@ class Build:
         map_bytes = (self.out / "nano_contract.map").read_bytes()
         forbidden = [s.decode() for s in FORBIDDEN_NANO_SYMBOLS if s in map_bytes]
         check(not forbidden and b"libnova_das_nano.a" in map_bytes, f"nano_contract.map audit failed: {forbidden}")
-        nm = EM.parent / "bin/llvm-nm.exe"
-        syms = self.run("nano_consumer_symbols", nm, "-C", "nano_consumer.o")
+        syms = self.run("nano_consumer_symbols", self.nm, "-C", "nano_consumer.o")
         check(not re.search(r"\bdas::|std::(?:vector|basic_string|map|set|function|shared_ptr)<", syms),
               "vendor or STL symbols in nano_consumer.o")
         return output.splitlines()
+
+    def exercise_world_modes(self):
+        """Use one project script in two independently linked executables."""
+        stage = self.out / "world_stage"
+        gen = self.out / "world_gen"
+        for directory in (stage, gen):
+            directory.mkdir(exist_ok=True)
+        source = WORLD_FIXTURE.read_bytes()
+        script = stage / "nova_project_rules.das"
+        script.write_bytes(source)
+        module = TEMPLATES / "runtime2d_nano_aot_module.das"
+        shutil.copyfile(module, stage / "nova_runtime2d.das")
+        (gen / "world_fixture.hpp").write_bytes(
+            b'static constexpr char kWorldFixture[] = R"nova(' + source + b')nova";\n')
+        substitutions = {"{{AOT_PROGRAM_ID}}": "world_fixture_v1",
+                         "{{AOT_PROGRAM_HASH}}": hashlib.sha256(source).hexdigest(),
+                         "{{FROZEN_LOCALE_KEYS_INIT}}": "",
+                         "{{FROZEN_LOCALE_BUFFER_BYTES}}": "1",
+                         "{{API_SCHEMA_SHA256}}": LOCK["digest"](module)}
+        for suffix in ("hpp", "cpp"):
+            name = "runtime2d_nano_aot_host." + suffix
+            text = (TEMPLATES / (name + ".tmpl")).read_text(encoding="utf-8")
+            for key, value in substitutions.items():
+                text = text.replace(key, value)
+            (gen / name).write_text(text, encoding="utf-8")
+        traces = {mode: self.run_world_profile(mode, script, gen) for mode in ("interp", "nano")}
+        check(traces["interp"] == traces["nano"], f"world mismatch {traces}")
+        return traces
+
+    def run_world_profile(self, mode, script, gen):
+        nano = int(mode == "nano")
+        common = [*R2D_INCLUDES, "-I" + str(gen), "-fno-exceptions"]
+        link = ["core/lib/libnova_foundation.a", "-sENVIRONMENT=node", "-sWASM_ASYNC_COMPILATION=0",
+                "-sEXIT_RUNTIME=1", "-sALLOW_MEMORY_GROWTH=1", "-sSTACK_SIZE=2097152"]
+        label = "world_" + mode
+        exe = self.out / (label + ".js")
+        self.run(label + "_consumer", self.cxx, *FLAGS, *common, f"-DNOVA_TEST_NANO={nano}",
+                 "-c", HERE / "test_world_modes.cpp", "-o", label + ".o")
+        if nano:
+            self.run("world_codegen", self.host_exe, "utils/aot/main.das", "--", "-cross_platform", "-ctx",
+                     script.as_posix(), gen.as_posix() + "/", cwd=self.das_dir)
+            select_cpp = runpy.run_path(str(MODULE.parent / "standalone_cpp.py"))["select_cpp_api"]
+            select_cpp(gen / "nova_project_rules.das.h", gen / "nova_project_rules.das.cpp", self.das_dir)
+            flags = ["-std=c++20", "-O2", "-fno-rtti", "-fno-strict-aliasing", "-fwrapv",
+                     "-msimd128", "-mnontrapping-fptoint", "-DDAS_NO_ASSERTIONS=1", "-DSIZE_OF_VOID_P=4",
+                     "-D_EMSCRIPTEN_VER=1", "-isystem", self.das_dir / "nano/include",
+                     "-isystem", self.das_dir / "include", *common]
+            self.run("world_nano_link", self.cxx, *flags, label + ".o", gen / "nova_project_rules.das.cpp",
+                     gen / "runtime2d_nano_aot_host.cpp", *link, self.nano_archive,
+                     "-Wl,-Map=world_nano.map", "-o", exe)
+            symbols = (self.out / "world_nano.map").read_bytes()
+            check(b"libnova_das_nano.a" in symbols and not any(s in symbols for s in FORBIDDEN_NANO_SYMBOLS),
+                  "world nano contains compiler frontend or lacks the Nano runtime")
+        else:
+            self.run("world_interp_link", self.cxx, "-O1", "-fwasm-exceptions", label + ".o",
+                     "r2d_bridge.o", *link, *self.archives, "-sINITIAL_MEMORY=33554432", "-o", exe)
+        trace = self.run(label + "_run", "node", exe)
+        check(trace == self.run(label + "_repeat", "node", exe), f"{mode} world replay diverged")
+        check("PASS WORLD reload_rejected_continue=1 active=0 bytes=0" in trace, f"{mode} replay incomplete")
+        ticks = [line for line in trace.splitlines() if line.startswith("WORLD tick=")]
+        check(len(ticks) == 2, f"{mode} missing tick trace")
+        return ticks
 
     def audit(self, output, r2d_results, nano_results):
         required = ["PASS RELOAD-01 closure=11,22 last_bind_rollback=1 cancel=1 old_score=10",
@@ -270,8 +367,7 @@ class Build:
                     "PASS C20-SCHEMA exact_i32_to_u32_rejected=1 tombstone_reuse_drop_rejected=1 v2_score=53",
                     "active=0 bytes=0 clean=1"]
         check(all(value in output for value in required) and "FAIL" not in output, "missing runtime checks")
-        nm = EM.parent / "bin/llvm-nm.exe"
-        symbols = self.run("consumer-symbols", nm, "-C", "consumer.o", "core/libnova_script_reload.a")
+        symbols = self.run("consumer-symbols", self.nm, "-C", "consumer.o", "core/libnova_script_reload.a")
         check(not re.search(r"\bdas::|std::(?:vector|basic_string|map|set|function|shared_ptr)<", symbols),
               "vendor or STL symbols in consumer or session")
         markers = {b"libnova_das_full.a", b"compileDaScript", b"libnova_script_reload.a", b"bridge.o"}
@@ -287,7 +383,7 @@ class Build:
                            "console.log(JSON.stringify(WebAssembly.Module.imports(m)))")
         check(json.loads(imports), "wasm imports")
         return dict(compiler=(self.out / "compiler.log").read_text().splitlines()[0], node=node,
-                    libraries=dict(zip([p.name for p in self.archives], LOCK["HASHES"][self.target])),
+                    libraries={p.name: LOCK["digest"](p) for p in self.archives},
                     nanoArchive=LOCK["digest"](self.nano_archive),
                     hostExeSha256=LOCK["digest"](self.host_exe),
                     binary=LOCK["digest"](self.out / "reload.wasm"),
@@ -301,18 +397,35 @@ class Build:
 def fingerprint():
     files = [file for directory in (RELOAD, MODULE, HERE) for file in directory.rglob("*")
              if file.suffix in {".cpp", ".h", ".hpp", ".das", ".py", ".txt"}]
+    files.extend([WORLD_FIXTURE, MODULE.parent / "standalone_cpp.py", *TEMPLATES.glob("runtime2d_nano_aot_*")])
     return {file.relative_to(ROOT).as_posix(): LOCK["digest"](file) for file in sorted(files)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    LOCK["add_dependency_args"](parser)
     parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("--toolchain-root", type=Path, default=os.environ.get("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)
+    parser.add_argument("--allow-custom-archives", action="store_true",
+                        help="Accept daScript archives built with a newer Emscripten version (>= 3.1.41)")
     args = parser.parse_args()
     out_dir = args.output.resolve()
-    check(not out_dir.is_relative_to(ROOT.parent), f"use an out-of-tree directory: {out_dir}")
-    setup(out_dir)
+    das_dir = args.dascript_dir.resolve()
+    das_cache = args.das_cache.resolve()
+    tc_root = args.toolchain_root.resolve()
+    check(not out_dir.is_relative_to(ROOT), f"use an out-of-tree directory: {out_dir}")
+    if args.preflight_only:
+        LOCK["check_dascript"](das_dir)
+        LOCK["check_archives"](das_cache / "wasm", "wasm", allow_custom=args.allow_custom_archives)
+        cxx, emcmake, nm, _ = resolve_em_tools(tc_root)
+        check(cxx.is_file(), f"missing em++: {cxx}")
+        check(emcmake.is_file(), f"missing emcmake: {emcmake}")
+        check(nm.is_file(), f"missing llvm-nm: {nm}")
+        print(f"PASS preflight reload_dascript daScript={das_dir} cache={das_cache} toolchain={tc_root}")
+        return
+    setup(out_dir, tc_root)
     sources = fingerprint()
-    project = (DEP / "CMakeLists.txt").read_text(encoding="utf-8")
+    project = (das_dir / "CMakeLists.txt").read_text(encoding="utf-8")
     version = re.search(r"project\s*\(DAS VERSION ([0-9.]+)\)", project)
     check(version and version[1] == "0.6.6", "unexpected locked interpreter version")
     print("daScript", version[1], LOCK["REV"], flush=True)
@@ -326,13 +439,15 @@ def main():
             check(not issues and not re.search(r"\bstd\s*::", text), issues or name)
             if path.name not in private_bridges:
                 check(not re.search(r"#\s*include\s*[<\"]daScript/|\bdas::", text), name)
-    build = Build(out_dir)
+    build = Build(out_dir, das_dir=das_dir, das_cache=das_cache, tc_root=tc_root,
+                  allow_custom_archives=args.allow_custom_archives)
     build.core()
     build.bridge()
     reload_output = build.exercise()
     r2d_results = build.exercise_r2d_script_host()
     nano_results = build.exercise_nano_contract()
     targets = {"wasm": build.audit(reload_output, r2d_results, nano_results)}
+    targets["wasm"]["worldModes"] = build.exercise_world_modes()
     check(sources == fingerprint(), "source tree changed during verification")
     report = dict(revision=LOCK["REV"], version=version[1], sources=sources, targets=targets, deterministic=True)
     (out_dir / "summary.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

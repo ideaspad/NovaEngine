@@ -65,6 +65,7 @@ Result<void> BatchFrames2D::Initialize(AllocatorContext allocator, rhi::IDevice&
     m_device = &device;
     m_epoch = device.GetEpoch();
     m_lastRetirement = 0;
+    m_lruTick = 0;
     m_cursor = 0;
     m_stats = {};
     m_stats.cacheLimit = cacheLimit;
@@ -189,6 +190,7 @@ Result<rhi::BindGroupHandle> BatchFrames2D::ResolveGroup(const rhi::BindGroupDes
         }
     }
     size_t victim = m_cache.Size();
+    uint64_t oldestTick = UINT64_MAX;
     for (size_t i = 0; i < m_cache.Size(); ++i) {
         CachedGroup& cached = *m_cache.TryGet(i);
         if (cached.Matches(key)) {
@@ -198,10 +200,12 @@ Result<rhi::BindGroupHandle> BatchFrames2D::ResolveGroup(const rhi::BindGroupDes
                 return layout.GetError();
             }
             cached.pinned = true;
+            cached.lastUsedTick = ++m_lruTick;
             ++m_stats.hits;
             return cached.group;
         }
-        if (!cached.pinned && victim == m_cache.Size()) {
+        if (!cached.pinned && cached.lastUsedTick < oldestTick) {
+            oldestTick = cached.lastUsedTick;
             victim = i;
         }
     }
@@ -219,6 +223,7 @@ Result<rhi::BindGroupHandle> BatchFrames2D::ResolveGroup(const rhi::BindGroupDes
         return created.GetError();
     }
     key.group = created.Value();
+    key.lastUsedTick = ++m_lruTick;
     key.pinned = true;
     (void)m_cache.TryPushBack(key);
     ++m_stats.creates;
@@ -321,6 +326,20 @@ Result<void> BatchFrames2D::InvalidateView(rhi::TextureViewHandle view) noexcept
     return RemoveView(view, nullptr);
 }
 
+Result<void> BatchFrames2D::EvictUnpinnedView(rhi::TextureViewHandle view) noexcept {
+    if (!Live() || view.DeviceEpoch() != m_epoch) {
+        return FrameError(ErrorCode::InvalidState, "evict view requires live matching epoch");
+    }
+    if (m_current != nullptr) {
+        for (size_t i = 0; i < m_current->views.Size(); ++i) {
+            if (m_current->views.TryGet(i)->handle == view) {
+                return FrameError(ErrorCode::InvalidState, "view registered in active frame");
+            }
+        }
+    }
+    return RemoveView(view, nullptr);
+}
+
 Result<void> BatchFrames2D::InvalidateAll() noexcept {
     if (m_current || !Live()) {
         return FrameError(ErrorCode::InvalidState, "invalidate live groups between frames");
@@ -345,6 +364,43 @@ BatchFrameStats2D BatchFrames2D::Stats() const noexcept {
                                slot.views.Capacity() * sizeof(View);
     }
     return stats;
+}
+
+Result<void> CreateBlendPipelines2D(rhi::IDevice& device, const rhi::RenderPipelineDesc& baseDesc,
+                                    rhi::Format colorFormat, BlendPipelineSet2D& out) noexcept {
+    out = BlendPipelineSet2D{};
+    if (colorFormat == rhi::Format::Undefined) {
+        return FrameError(ErrorCode::InvalidArgument, "valid colorFormat required for 5-blend pipeline set");
+    }
+    for (uint32_t i = 0u; i < kBlendMode2DCount; ++i) {
+        const BlendMode2D mode = static_cast<BlendMode2D>(i);
+        const rhi::ColorTargetState target = MakeColorTargetState2D(mode, colorFormat);
+        rhi::RenderPipelineDesc desc = baseDesc;
+        desc.colorTargets = Span<const rhi::ColorTargetState>(&target, 1u);
+        const Result<rhi::RenderPipelineHandle> created = device.CreateRenderPipeline(desc);
+        if (created.IsErr()) {
+            (void)DestroyBlendPipelines2D(device, out);
+            return created.GetError();
+        }
+        out.Set(mode, created.Value());
+    }
+    return Result<void>::Success();
+}
+
+Result<void> DestroyBlendPipelines2D(rhi::IDevice& device, BlendPipelineSet2D& set) noexcept {
+    Result<void> firstErr = Result<void>::Success();
+    for (uint32_t i = 0u; i < kBlendMode2DCount; ++i) {
+        const BlendMode2D mode = static_cast<BlendMode2D>(i);
+        const rhi::RenderPipelineHandle handle = set.Get(mode);
+        if (handle.IsValid()) {
+            const Result<void> destroyed = device.DestroyRenderPipeline(handle);
+            if (destroyed.IsErr() && firstErr.IsOk()) {
+                firstErr = destroyed;
+            }
+            set.Set(mode, rhi::RenderPipelineHandle{});
+        }
+    }
+    return firstErr;
 }
 
 } // namespace nova::render

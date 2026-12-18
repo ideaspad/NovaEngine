@@ -9,6 +9,7 @@
 #include "memory/allocator.hpp"
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
 #include "sequence/span.hpp"
 #include "vfx.hpp"
 
@@ -167,6 +168,10 @@ struct VfxCanvasExtractionContext {
     uint64_t trailIndexUploadBytes = 0u;
     double estimatedQuadCoveragePx2 = 0.0;
     double estimatedTrailCoveragePx2 = 0.0;
+
+    // Built-in pipelines by blend mode. Explicit per-output material bindings take precedence.
+    FixedArray<rhi::RenderPipelineHandle, static_cast<size_t>(vfx::BlendMode::Count)> fallbackInstancedPipelines{};
+    FixedArray<rhi::RenderPipelineHandle, static_cast<size_t>(vfx::BlendMode::Count)> fallbackMeshPipelines{};
 
     [[nodiscard]] uint64_t TotalUploadBytes() const noexcept {
         return quadUploadBytes + trailVertexUploadBytes + trailIndexUploadBytes;

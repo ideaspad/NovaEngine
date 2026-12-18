@@ -1506,8 +1506,9 @@ uint64_t TestMalformedCapacitiesAndOom(HeapAllocator& heap) {
             NOVA_CHECK(q.Capacity() == 0);
         }
 
-        // Fail allocations #0..#4 on InputRouter::Initialize -> OutOfMemory, clean rollback, zero leaks!
-        for (uint64_t failAt = 0; failAt < 5; ++failAt) {
+        // Fail allocations #0..#7 on InputRouter::Initialize (state, owner, actions, bindings, ring, 3x edge buffers)
+        // -> OutOfMemory, clean rollback, zero leaks!
+        for (uint64_t failAt = 0; failAt < 8; ++failAt) {
             const uint64_t activeBefore = heap.ActiveCount();
             {
                 FailingAllocator failAlloc(heap, failAt);
@@ -2152,16 +2153,30 @@ uint64_t TestC14_CE3_Rec05PauseRollbackRetry(AllocatorContext alloc) {
         NOVA_CHECK(FindAction(f4, kMove).x == 32767 && FindAction(f4, kMove).justPressed && f4->Edges().Size() == 1u);
         hash = HashFrame(hash, *f4);
 
-        // OnHostSuspend with release latch also keeps axis at 0 until release + re-press.
+        // OnHostSuspend (blur / Alt-Tab) clears digital physical key bits so returning without a keyup
+        // never swallows the first fresh keypress, while still ignoring OS key-repeat and keeping
+        // analogLatch active for polled gamepad sticks until centered.
+        const DeviceId pad = NOVA_GET(router.Connect(DeviceKind::Gamepad, us++));
+        NOVA_CHECK(router.Collect({pad, EventKind::Axis, 9u, {0.8f, 0.0f}}, us++));
         NOVA_CHECK(router.OnHostSuspend(us++, true));
         const ActionFrame* f5 = NOVA_GET(router.Step(5));
         NOVA_CHECK(!FindAction(f5, kMove).held && FindAction(f5, kMove).x == 0);
-        NOVA_CHECK(router.Collect({kb, EventKind::Down, 'D'}, us++)); // Still latched!
-        NOVA_CHECK(!FindAction(NOVA_GET(router.Step(6)), kMove).held);
-        NOVA_CHECK(router.Collect({kb, EventKind::Up, 'D'}, us++));
+        NOVA_CHECK(!FindAction(f5, kThrottle).held && FindAction(f5, kThrottle).x == 0);
+        // OS repeat is still ignored; polled gamepad stick outside deadzone remains analog-latched.
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, 'D', {}, 0, true}, us++));
+        NOVA_CHECK(router.Collect({pad, EventKind::Axis, 9u, {0.75f, 0.0f}}, us++));
+        const ActionFrame* f6 = NOVA_GET(router.Step(6));
+        NOVA_CHECK(!FindAction(f6, kMove).held && !FindAction(f6, kThrottle).held);
+        // Fresh non-repeat Down('D') fires immediately on first press (NO Alt-Tab swallow!);
+        // gamepad releases analogLatch once centered inside inner deadzone (<= 0.1).
         NOVA_CHECK(router.Collect({kb, EventKind::Down, 'D'}, us++));
-        NOVA_CHECK(FindAction(NOVA_GET(router.Step(7)), kMove).justPressed);
+        NOVA_CHECK(router.Collect({pad, EventKind::Axis, 9u, {0.05f, 0.0f}}, us++));
+        NOVA_CHECK(router.Collect({pad, EventKind::Axis, 9u, {0.75f, 0.0f}}, us++));
+        const ActionFrame* f7 = NOVA_GET(router.Step(7));
+        NOVA_CHECK(FindAction(f7, kMove).justPressed && FindAction(f7, kMove).x == 32767);
+        NOVA_CHECK(FindAction(f7, kThrottle).justPressed && FindAction(f7, kThrottle).held);
         NOVA_CHECK(router.Collect({kb, EventKind::Up, 'D'}, us++));
+        NOVA_CHECK(router.Collect({pad, EventKind::Axis, 9u, {0.0f, 0.0f}}, us++));
         NOVA_CHECK(router.Step(8));
 
         // Same-tick Down -> Up -> Down keeps BOTH Press edges and final held == true.
@@ -2632,6 +2647,241 @@ uint64_t TestC14IndustrialContract(HeapAllocator& heap) {
     return hash;
 }
 
+// ============================================================================
+// Group 8: HARDEN-WP05-08
+// Full W3C keycodes & modifier bits, EventKind::Wheel, hover pointer,
+// concurrent mouse buttons, real multi-touch snapshot & pointercancel recovery,
+// allocator-managed ActionFrame::m_edges (<4 KiB), cross-context binding reuse,
+// declarative JSON ActionMap loader (with OOM & malformed rejection), SetActionMap.
+// ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+uint64_t TestWp05FullKeyboardMouseMultitouch(HeapAllocator& heap) {
+    const AllocatorContext alloc = heap.Context();
+    uint64_t hash = UINT64_C(0x8080808080808008);
+
+    // 8A. Stack safety: ActionFrame::m_edges is allocator-managed (~2.4 KiB instead of ~100 KiB).
+    static_assert(sizeof(ActionFrame) < 4096u, "ActionFrame exceeds 4 KiB stack budget");
+
+    // 8B. Declarative JSON ActionMap with cross-context keybinding reuse, W3C codes, modifiers, and OOM/malformed checks.
+    const char* kFullProjectJson = R"json({
+        "version": 1,
+        "actions": [
+            {"id": 10, "type": "Axis2D", "aggregate": "SumClamp", "contextGroup": 1},
+            {"id": 11, "type": "Button", "bufferTicks": 3, "contextGroup": 1},
+            {"id": 12, "type": "Button", "contextGroup": 1},
+            {"id": 13, "type": "Button", "contextGroup": 1},
+            {"id": 14, "type": "Pointer", "contextGroup": 1},
+            {"id": 20, "type": "Button", "contextGroup": 2},
+            {"id": 21, "type": "Pointer", "contextGroup": 2}
+        ],
+        "bindings": [
+            {"id": 1, "actionId": 10, "device": "Keyboard", "primary": "KeyD", "negative": "KeyA", "up": "KeyW", "down": "KeyS"},
+            {"id": 2, "actionId": 11, "device": "Keyboard", "primary": "Space"},
+            {"id": 3, "actionId": 12, "device": "Keyboard", "primary": "KeyP"},
+            {"id": 4, "actionId": 13, "device": "Mouse", "primary": "MouseRight"},
+            {"id": 5, "actionId": 14, "device": "Mouse", "primary": "MouseLeft"},
+            {"id": 6, "actionId": 14, "device": "Touch", "primary": "TouchPrimary"},
+            {"id": 7, "actionId": 20, "device": "Keyboard", "primary": "Space"},
+            {"id": 8, "actionId": 21, "device": "Mouse", "primary": "MouseLeft"},
+            {"id": 9, "actionId": 12, "device": "Keyboard", "primary": "KeyS", "modifiers": ["Ctrl", "Shift"]}
+        ]
+    })json";
+
+    ActionMap projectMap;
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, kFullProjectJson));
+    NOVA_CHECK(projectMap.Actions().Size() == 7u && projectMap.Bindings().Size() == 9u);
+
+    // Malformed & OOM JSON loads must fail cleanly and leave projectMap untouched.
+    const uint64_t savedRev = projectMap.Revision();
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, "").Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, "{").Code() == ErrorCode::InvalidArgument);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"({"version":9,"actions":[],"bindings":[]})").Code() ==
+               ErrorCode::VersionMismatch);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"({"actions":[],"bindings":[]})").Code() ==
+               ErrorCode::InvalidArgument);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"({"version":1,"actions":[{"id":1,"id":2}],"bindings":[]})").Code() ==
+               ErrorCode::DuplicateKey);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"({"version":1,"actions":[{"id":1}],"bindings":[{"id":1,"actionId":1,"device":"Keyboard","primary":"BadKey"}]})").Code() ==
+               ErrorCode::InvalidArgument);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"({"version":1,"actions":[{"id":1}],"bindings":[]})").Code() ==
+               ErrorCode::InvalidArgument);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"json({"version":1,"actions":[],"bindings":[]} trailing)json").Code() ==
+               ErrorCode::InvalidArgument);
+    NOVA_CHECK(projectMap.LoadFromJson(alloc, R"({"version":1,"actions":[{"id":1}],"bindings":[{"id":1,"actionId":1,"device":"Keyboard","primary":"KeyA","modifiers":["Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift","Shift"]}]})").Code() ==
+               ErrorCode::InvalidArgument);
+    for (uint64_t failAt = 0; failAt < 4; ++failAt) {
+        const uint64_t activeBefore = heap.ActiveCount();
+        {
+            FailingAllocator failAlloc(heap, failAt);
+            ActionMap tmp;
+            NOVA_CHECK(tmp.LoadFromJson(failAlloc.Context(), kFullProjectJson).Code() == ErrorCode::OutOfMemory);
+        }
+        NOVA_CHECK(heap.ActiveCount() == activeBefore);
+    }
+    NOVA_CHECK(projectMap.Revision() == savedRev && projectMap.Bindings().Size() == 9u);
+
+    // 8C. Wheel (UI + Game + replay parity), hover pointer, concurrent mouse buttons, real multi-touch + pointercancel,
+    // cross-context group blocking, modifiers, and strict zero hot-path allocations.
+    struct WheelTrace {
+        C14UiHarness ui{};
+        uint32_t wheelEvents = 0u;
+        uint32_t uiWheelEvents = 0u;
+        Vec2 lastWheelDelta{};
+        uint8_t lastWheelMods = 0u;
+        Array<RawEvent>* rawLog = nullptr;
+        static void OnPtr(void* ctx, const PointerEvent& ev) {
+            auto& w = *static_cast<WheelTrace*>(ctx);
+            C14UiHarness::OnPointer(&w.ui, ev);
+            if (ev.kind == EventKind::Wheel) {
+                ++w.wheelEvents;
+                if (ev.target != 0u) {
+                    ++w.uiWheelEvents;
+                }
+                w.lastWheelDelta = ev.wheelDelta;
+                w.lastWheelMods = ev.modifiers;
+            }
+        }
+        static void OnRec(void* ctx, const RawEvent& raw) {
+            auto& w = *static_cast<WheelTrace*>(ctx);
+            if (w.rawLog != nullptr) {
+                NOVA_CHECK(w.rawLog->TryPushBack(raw));
+            }
+        }
+        RouteHooks Hooks(bool rec) {
+            return {this, C14UiHarness::Hit, OnPtr, rec ? OnRec : nullptr, C14UiHarness::EmitUi};
+        }
+    };
+
+    Array<RawEvent> rawLog(alloc);
+    NOVA_CHECK(rawLog.Reserve(128));
+    WheelTrace liveTrace{};
+    liveTrace.rawLog = &rawLog;
+
+    InputRouter live;
+    InputRouter rawReplay;
+    InputRouter logicalReplay;
+    NOVA_CHECK(live.Initialize(alloc, kScope, projectMap, InputSource::Live, 128, liveTrace.Hooks(true)));
+    NOVA_CHECK(rawReplay.Initialize(alloc, kScope, projectMap, InputSource::RawReplay, 128, liveTrace.Hooks(false)));
+    NOVA_CHECK(logicalReplay.Initialize(alloc, kScope, projectMap, InputSource::LogicalReplay, 128));
+    auto screen = MakeScreen(1);
+    NOVA_CHECK(live.SetSurface(screen) && rawReplay.SetSurface(screen));
+
+    const DeviceId kb = NOVA_GET(live.Connect(DeviceKind::Keyboard, 1));
+    const DeviceId mouse = NOVA_GET(live.Connect(DeviceKind::Mouse, 2));
+    const DeviceId touch = NOVA_GET(live.Connect(DeviceKind::Touch, 3));
+
+    const uint64_t allocsBefore = heap.TotalAllocationCount();
+    const uint64_t deallocsBefore = heap.TotalDeallocationCount();
+
+    uint64_t us = 10u;
+    size_t rawCursor = 0u;
+    auto syncAndCompare = [&](uint64_t tick) {
+        const ActionFrame* lf = NOVA_GET(live.Step(tick));
+        while (rawCursor < rawLog.Size()) {
+            NOVA_CHECK(rawReplay.ReplayRaw(rawLog.Data()[rawCursor++]));
+        }
+        const ActionFrame* rf = NOVA_GET(rawReplay.Step(tick));
+        NOVA_CHECK(logicalReplay.ReplayLogical(*lf));
+        const ActionFrame* jf = NOVA_GET(logicalReplay.Step(tick));
+        AssertFramesEqual(*lf, *rf);
+        AssertFramesEqual(*lf, *jf);
+        NOVA_CHECK(lf->Modifiers() == rf->Modifiers() && lf->Modifiers() == jf->Modifiers());
+        NOVA_CHECK(lf->WheelXQuantized() == rf->WheelXQuantized() && lf->WheelYQuantized() == rf->WheelYQuantized());
+        NOVA_CHECK(lf->WheelXQuantized() == jf->WheelXQuantized() && lf->WheelYQuantized() == jf->WheelYQuantized());
+        NOVA_CHECK(lf->HasHover() == rf->HasHover() && lf->HoverXQuantized() == rf->HoverXQuantized() &&
+                   lf->HoverYQuantized() == rf->HoverYQuantized() && lf->HoverTarget() == rf->HoverTarget());
+        NOVA_CHECK(lf->HasHover() == jf->HasHover() && lf->HoverXQuantized() == jf->HoverXQuantized() &&
+                   lf->HoverYQuantized() == jf->HoverYQuantized() && lf->HoverTarget() == jf->HoverTarget());
+        NOVA_CHECK(lf->Touches().Size() == rf->Touches().Size() && lf->Touches().Size() == jf->Touches().Size());
+        for (size_t i = 0; i < lf->Touches().Size(); ++i) {
+            NOVA_CHECK(lf->Touches()[i] == rf->Touches()[i] && lf->Touches()[i] == jf->Touches()[i]);
+        }
+        hash = HashFrame(hash, *lf);
+        hash = HashWord(hash, static_cast<uint64_t>(lf->Modifiers()));
+        hash = HashWord(hash, static_cast<uint64_t>(static_cast<uint32_t>(lf->WheelYQuantized())));
+        hash = HashWord(hash, static_cast<uint64_t>(lf->Touches().Size()));
+        return lf;
+    };
+
+    // Tick 1: Hover over UI button -> Wheel routes to UI (NOT accumulated in game wheel delta).
+    NOVA_CHECK(live.Collect({mouse, EventKind::MouseMove, 0u, {160.0f, 60.0f}}, us += 5));
+    NOVA_CHECK(live.Collect({mouse, EventKind::Wheel, ControlCode(PhysicalKey::MouseWheel), {0.0f, 120.0f}, 0u, false,
+                             kModShift},
+                            us += 5));
+    const ActionFrame* t1 = syncAndCompare(1u);
+    NOVA_CHECK(t1->HasHover() && t1->HoverTarget() == liveTrace.ui.primaryButtonId);
+    NOVA_CHECK(t1->WheelDelta().ApproxEquals({0.0f, 0.0f}));
+    NOVA_CHECK(liveTrace.uiWheelEvents >= 1u && liveTrace.lastWheelMods == kModShift);
+
+    // Tick 2: Hover over game surface + Wheel + Concurrent MouseLeft & MouseRight + Ctrl+Shift+S!
+    NOVA_CHECK(live.Collect({mouse, EventKind::MouseMove, 0u, {500.0f, 300.0f}}, us += 5));
+    NOVA_CHECK(live.Collect({mouse, EventKind::Wheel, ControlCode(PhysicalKey::MouseWheel), {2.5f, -240.0f}}, us += 5));
+    NOVA_CHECK(live.Collect({mouse, EventKind::Down, ControlCode(PhysicalKey::MouseLeft), {500.0f, 300.0f}, 1u}, us += 5));
+    NOVA_CHECK(live.Collect({mouse, EventKind::Down, ControlCode(PhysicalKey::MouseRight), {500.0f, 300.0f}, 1u}, us += 5));
+    NOVA_CHECK(live.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ControlLeft)}, us += 5));
+    NOVA_CHECK(live.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ShiftRight)}, us += 5));
+    NOVA_CHECK(live.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyS)}, us += 5));
+    const ActionFrame* t2 = syncAndCompare(2u);
+    NOVA_CHECK(t2->HasHover() && t2->HoverTarget() == 0u && t2->WheelDelta().ApproxEquals({2.5f, -240.0f}));
+    NOVA_CHECK(FindAction(t2, 14).held && FindAction(t2, 13).held && FindAction(t2, 12).held);
+    NOVA_CHECK((t2->Modifiers() & (kModCtrl | kModShift)) == (kModCtrl | kModShift));
+
+    // Tick 3: Drag while both mouse buttons held, release MouseLeft ONLY -> MouseRight stays held!
+    // Also wheel impulse resets to {0, 0}; release Ctrl+Shift before S, then release S -> no stuck state!
+    NOVA_CHECK(live.Collect({mouse, EventKind::MouseMove, 0u, {540.0f, 320.0f}, 1u}, us += 5));
+    NOVA_CHECK(live.Collect({mouse, EventKind::Up, ControlCode(PhysicalKey::MouseLeft), {540.0f, 320.0f}, 1u}, us += 5));
+    NOVA_CHECK(live.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ControlLeft)}, us += 5));
+    NOVA_CHECK(live.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ShiftRight)}, us += 5));
+    NOVA_CHECK(live.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyS)}, us += 5));
+    const ActionFrame* t3 = syncAndCompare(3u);
+    NOVA_CHECK(t3->WheelDelta().ApproxEquals({0.0f, 0.0f}));
+    NOVA_CHECK(!FindAction(t3, 14).held && FindAction(t3, 13).held && !FindAction(t3, 12).held &&
+               t3->Modifiers() == kModNone);
+
+    // Tick 4: Release MouseRight + press 3 simultaneous touch fingers -> sorted TouchPoint snapshot!
+    NOVA_CHECK(live.Collect({mouse, EventKind::Up, ControlCode(PhysicalKey::MouseRight), {540.0f, 320.0f}, 1u}, us += 5));
+    NOVA_CHECK(live.Collect({touch, EventKind::Down, ControlCode(PhysicalKey::TouchPrimary), {400.0f, 200.0f}, 30u}, us += 5));
+    NOVA_CHECK(live.Collect({touch, EventKind::Down, ControlCode(PhysicalKey::TouchPrimary), {160.0f, 60.0f}, 10u}, us += 5));
+    NOVA_CHECK(live.Collect({touch, EventKind::Down, ControlCode(PhysicalKey::TouchPrimary), {600.0f, 300.0f}, 20u}, us += 5));
+    const ActionFrame* t4 = syncAndCompare(4u);
+    NOVA_CHECK(!FindAction(t4, 13).held && FindAction(t4, 14).held);
+    NOVA_CHECK(t4->Touches().Size() == 3u && t4->Touches()[0].pointer == 10u && t4->Touches()[1].pointer == 20u &&
+               t4->Touches()[2].pointer == 30u);
+    NOVA_CHECK(t4->Touches()[0].target == liveTrace.ui.primaryButtonId && t4->Touches()[1].target == 0u &&
+               t4->Touches()[2].target == 0u);
+
+    // Tick 5: pointercancel (code=0 and mismatched code) cancels all 3 touch fingers cleanly -> 0 stuck captures!
+    NOVA_CHECK(live.Collect({touch, EventKind::Cancel, 0u, {0.0f, 0.0f}, 10u}, us += 5));
+    NOVA_CHECK(live.Collect({touch, EventKind::Cancel, 999u, {0.0f, 0.0f}, 20u}, us += 5));
+    NOVA_CHECK(live.Collect({touch, EventKind::Cancel, 0u, {0.0f, 0.0f}, 30u}, us += 5));
+    const ActionFrame* t5 = syncAndCompare(5u);
+    NOVA_CHECK(t5->Touches().IsEmpty() && live.ActiveTouchCount() == 0u && live.CaptureCount() == 0u &&
+               !FindAction(t5, 14).held);
+
+    // Verify ZERO heap allocations occurred across the entire hot path!
+    NOVA_CHECK(heap.TotalAllocationCount() == allocsBefore);
+    NOVA_CHECK(heap.TotalDeallocationCount() == deallocsBefore);
+
+    // ActionFrame::CopyFrom OOM safety test.
+    {
+        const uint64_t activeBefore = heap.ActiveCount();
+        {
+            FailingAllocator failAlloc(heap, 0);
+            ActionFrame copy;
+            if (!t2->Edges().IsEmpty()) {
+                NOVA_CHECK(copy.CopyFrom(failAlloc.Context(), *t2).Code() == ErrorCode::OutOfMemory);
+            }
+        }
+        NOVA_CHECK(heap.ActiveCount() == activeBefore);
+    }
+
+    ++g_groups;
+    printf("HARDEN-WP05-08 ok hash=%016llx\n", static_cast<unsigned long long>(hash));
+    return hash;
+}
+
 } // namespace
 
 int main() {
@@ -2647,6 +2897,7 @@ int main() {
         const uint64_t h5 = TestMalformedCapacitiesAndOom(heap);
         const uint64_t h6 = TestPropertyChaosAndTripleReplay(alloc);
         const uint64_t h7 = TestC14IndustrialContract(heap);
+        const uint64_t h8 = TestWp05FullKeyboardMouseMultitouch(heap);
         overall = HashWord(overall, h1);
         overall = HashWord(overall, h2);
         overall = HashWord(overall, h3);
@@ -2654,6 +2905,7 @@ int main() {
         overall = HashWord(overall, h5);
         overall = HashWord(overall, h6);
         overall = HashWord(overall, h7);
+        overall = HashWord(overall, h8);
     }
 
     NOVA_CHECK(heap.ActiveBytes() == 0);
@@ -2666,5 +2918,5 @@ int main() {
            static_cast<unsigned long long>(heap.ActiveBytes()),
            static_cast<unsigned long long>(heap.ActiveCount()),
            static_cast<unsigned long long>(overall));
-    return g_groups == 7 ? 0 : 1;
+    return g_groups == 8 ? 0 : 1;
 }

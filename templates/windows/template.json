@@ -1,0 +1,13 @@
+{
+  "templateVersion": "1.0.0",
+  "target": "windows",
+  "displayName": "Win32 x64 Direct3D 12",
+  "requiredToolchain": ["msvc", "windows-sdk", "cmake", "dxc"],
+  "overlaySlots": [],
+  "requiredFiles": ["CMakeLists.txt"],
+  "supportedAbis": ["x64"],
+  "lifecycleEvents": ["boot", "background", "foreground", "resize", "device_lost", "terminate"],
+  "files": [
+    {"src": "CMakeLists.txt.tmpl", "dst": "CMakeLists.txt"}
+  ]
+}

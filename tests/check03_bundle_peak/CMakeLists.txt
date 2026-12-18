@@ -35,8 +35,6 @@ target_include_directories(nova_foundation PUBLIC "${root}/engine/foundation")
 nova_apply_own_target_options(nova_foundation)
 
 add_subdirectory("${root}/engine/rendering/rhi" rhi EXCLUDE_FROM_ALL)
-add_subdirectory("${root}/engine/platform/core" platform EXCLUDE_FROM_ALL)
-add_subdirectory("${root}/engine/kernel" kernel EXCLUDE_FROM_ALL)
 add_subdirectory("${root}/engine/scene" scene EXCLUDE_FROM_ALL)
 add_subdirectory("${root}/engine/asset" asset EXCLUDE_FROM_ALL)
 
@@ -45,7 +43,7 @@ if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))
 endif()
 
 add_executable(check03_bundle_peak test_check03_bundle_peak.cpp)
-target_link_libraries(check03_bundle_peak PRIVATE nova_asset nova_foundation nova_scene)
+target_link_libraries(check03_bundle_peak PRIVATE nova_asset_hydration nova_asset nova_rhi nova_scene nova_foundation)
 nova_apply_own_target_options(check03_bundle_peak)
 
 if(NOVA_SANITIZER)

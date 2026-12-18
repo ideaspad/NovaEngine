@@ -36,7 +36,7 @@ add_subdirectory("${NOVA_REPO_ROOT}/engine/packaging" "${CMAKE_BINARY_DIR}/packa
 add_subdirectory("${NOVA_REPO_ROOT}/engine/asset/cook" "${CMAKE_BINARY_DIR}/cook_reader" EXCLUDE_FROM_ALL)
 
 if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))
-    message(FATAL_ERROR "ADR-0021: Use emcmake with Emscripten wasm32")
+    message(FATAL_ERROR "ADR-0024 (WASM leg): Use emcmake with Emscripten wasm32")
 endif()
 
 function(nova_sust03_configure_c99 target_name)

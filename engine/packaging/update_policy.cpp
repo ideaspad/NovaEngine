@@ -8,64 +8,206 @@ namespace {
 
 inline constexpr size_t kCanonicalScratchCapacity = 4096;
 
-class ByteWriter {
+class StreamWriter {
 public:
-    ByteWriter(uint8_t* buffer, size_t capacity) noexcept : m_buffer(buffer), m_capacity(capacity) {}
+    StreamWriter(ByteSinkFn sink, void* sinkCtx, size_t maxBytes) noexcept
+        : m_sink(sink), m_sinkCtx(sinkCtx), m_maxBytes(maxBytes) {}
 
     [[nodiscard]] bool WriteU8(uint8_t value) noexcept {
-        if (m_offset >= m_capacity) {
-            return false;
-        }
-        m_buffer[m_offset++] = value;
-        return true;
+        return WriteBytes(&value, 1u);
     }
 
     [[nodiscard]] bool WriteU32(uint32_t value) noexcept {
-        if (m_capacity - m_offset < 4u) {
-            return false;
-        }
-        m_buffer[m_offset++] = static_cast<uint8_t>(value & 0xffu);
-        m_buffer[m_offset++] = static_cast<uint8_t>((value >> 8u) & 0xffu);
-        m_buffer[m_offset++] = static_cast<uint8_t>((value >> 16u) & 0xffu);
-        m_buffer[m_offset++] = static_cast<uint8_t>((value >> 24u) & 0xffu);
-        return true;
+        const uint8_t buf[4] = {
+            static_cast<uint8_t>(value & 0xffu),
+            static_cast<uint8_t>((value >> 8u) & 0xffu),
+            static_cast<uint8_t>((value >> 16u) & 0xffu),
+            static_cast<uint8_t>((value >> 24u) & 0xffu),
+        };
+        return WriteBytes(buf, sizeof(buf));
     }
 
     [[nodiscard]] bool WriteU64(uint64_t value) noexcept {
-        if (m_capacity - m_offset < 8u) {
-            return false;
-        }
+        uint8_t buf[8]{};
         for (uint32_t i = 0; i < 8; ++i) {
-            m_buffer[m_offset++] = static_cast<uint8_t>((value >> (i * 8u)) & 0xffu);
+            buf[i] = static_cast<uint8_t>((value >> (i * 8u)) & 0xffu);
         }
-        return true;
+        return WriteBytes(buf, sizeof(buf));
     }
 
     [[nodiscard]] bool WriteBytes(const uint8_t* data, size_t size) noexcept {
-        if (size > m_capacity - m_offset) {
+        if (size > m_maxBytes - m_written) {
+            m_overflowed = true;
             return false;
         }
         if (size > 0) {
-            memcpy(m_buffer + m_offset, data, size);
-            m_offset += size;
+            if (data == nullptr || !m_sink(m_sinkCtx, data, size)) {
+                return false;
+            }
+            m_written += size;
         }
         return true;
     }
 
     [[nodiscard]] bool WriteString(StringView text) noexcept {
+        if (text.Size() > UINT32_MAX) {
+            m_overflowed = true;
+            return false;
+        }
         if (!WriteU32(static_cast<uint32_t>(text.Size()))) {
             return false;
         }
         return WriteBytes(reinterpret_cast<const uint8_t*>(text.Data()), text.Size());
     }
 
-    [[nodiscard]] size_t Written() const noexcept { return m_offset; }
+    [[nodiscard]] size_t Written() const noexcept { return m_written; }
+    [[nodiscard]] bool Overflowed() const noexcept { return m_overflowed; }
 
 private:
-    uint8_t* m_buffer = nullptr;
-    size_t m_capacity = 0;
-    size_t m_offset = 0;
+    ByteSinkFn m_sink = nullptr;
+    void* m_sinkCtx = nullptr;
+    size_t m_maxBytes = 0;
+    size_t m_written = 0;
+    bool m_overflowed = false;
 };
+
+struct BufferSinkCtx {
+    uint8_t* buffer = nullptr;
+    size_t capacity = 0;
+    size_t offset = 0;
+};
+
+bool BufferSinkAdapter(void* ctx, const uint8_t* data, size_t size) noexcept {
+    auto* state = static_cast<BufferSinkCtx*>(ctx);
+    if (size > state->capacity - state->offset) {
+        return false;
+    }
+    if (size > 0) {
+        memcpy(state->buffer + state->offset, data, size);
+        state->offset += size;
+    }
+    return true;
+}
+
+bool StreamCanonicalManifest(const UpdateManifest& manifest,
+                             ByteSinkFn sink,
+                             void* sinkCtx,
+                             size_t maxBytes,
+                             size_t& outWritten,
+                             bool& outOverflowed) noexcept {
+    outWritten = 0;
+    outOverflowed = false;
+    if (sink == nullptr || manifest.itemCount > kMaxManifestItems) {
+        return false;
+    }
+    StreamWriter writer(sink, sinkCtx, maxBytes);
+    static constexpr uint8_t kDomain[8] = {'N', 'O', 'V', 'A', 'U', 'P', 'D', '1'};
+    const bool headerOk =
+        writer.WriteBytes(kDomain, sizeof(kDomain)) &&
+        writer.WriteString(manifest.gameId) &&
+        writer.WriteString(manifest.channel) &&
+        writer.WriteU8(static_cast<uint8_t>(manifest.platform)) &&
+        writer.WriteString(manifest.abi) &&
+        writer.WriteU32(manifest.engineAbiVersion) &&
+        writer.WriteU32(manifest.minRuntimeVersion) &&
+        writer.WriteU64(manifest.schemaHash) &&
+        writer.WriteU64(manifest.featureHash) &&
+        writer.WriteU32(manifest.contentVersion) &&
+        writer.WriteU32(manifest.securityVersion) &&
+        writer.WriteU32(manifest.minSecurityVersionFloor) &&
+        writer.WriteU8(static_cast<uint8_t>(manifest.updateKind)) &&
+        writer.WriteU32(manifest.requiredRepresentationBit) &&
+        writer.WriteBytes(manifest.shellDigest.bytes, kSha256Size) &&
+        writer.WriteBytes(manifest.logicContentDigest.bytes, kSha256Size) &&
+        writer.WriteBytes(manifest.derivedDigest.bytes, kSha256Size) &&
+        writer.WriteU32(static_cast<uint32_t>(manifest.itemCount));
+    if (!headerOk) {
+        outOverflowed = writer.Overflowed();
+        return false;
+    }
+    for (size_t i = 0; i < manifest.itemCount; ++i) {
+        const UpdatePayloadItem& item = manifest.items[i];
+        if (!writer.WriteString(item.path) ||
+            !writer.WriteU8(static_cast<uint8_t>(item.declaredKind)) ||
+            !writer.WriteU32(item.representationBit) ||
+            !writer.WriteU64(item.sizeBytes) ||
+            !writer.WriteBytes(item.sha256.bytes, kSha256Size)) {
+            outOverflowed = writer.Overflowed();
+            return false;
+        }
+    }
+    outWritten = writer.Written();
+    return true;
+}
+
+struct ManifestFeedCtx {
+    const UpdateManifest* manifest = nullptr;
+    bool overflowed = false;
+};
+
+bool FeedCanonicalManifest(void* userCtx, ByteSinkFn sink, void* sinkCtx) noexcept {
+    auto* ctx = static_cast<ManifestFeedCtx*>(userCtx);
+    size_t written = 0;
+    return StreamCanonicalManifest(*ctx->manifest, sink, sinkCtx, kCanonicalScratchCapacity, written, ctx->overflowed);
+}
+
+[[nodiscard]] bool IsSingleBit(uint32_t value) noexcept {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+[[nodiscard]] bool IsValidUpdateKind(UpdateKind kind) noexcept {
+    return kind == UpdateKind::DataContent || kind == UpdateKind::ExecutableLogic;
+}
+
+[[nodiscard]] char AsciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+[[nodiscard]] bool EndsWithAsciiIgnoreCase(StringView text, const char* suffix) noexcept {
+    const size_t suffixLen = strlen(suffix);
+    if (text.Size() < suffixLen || text.Data() == nullptr) {
+        return false;
+    }
+    const size_t start = text.Size() - suffixLen;
+    for (size_t i = 0; i < suffixLen; ++i) {
+        if (AsciiLower(text[start + i]) != AsciiLower(suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsSafePackageItemPath(StringView path) noexcept {
+    if (path.IsEmpty() || path.Data() == nullptr) {
+        return false;
+    }
+    if (path[0] == '/' || path[path.Size() - 1u] == '/') {
+        return false;
+    }
+    size_t segStart = 0;
+    for (size_t i = 0; i <= path.Size(); ++i) {
+        const bool atEnd = (i == path.Size());
+        const char ch = atEnd ? '/' : path[i];
+        if (!atEnd) {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (uch < 0x20u || uch == 0x7fu || ch == '\\' || ch == ':') {
+                return false;
+            }
+        }
+        if (ch == '/') {
+            const size_t segLen = i - segStart;
+            if (segLen == 0u) {
+                return false;
+            }
+            if ((segLen == 1u && path[segStart] == '.') ||
+                (segLen == 2u && path[segStart] == '.' && path[segStart + 1u] == '.')) {
+                return false;
+            }
+            segStart = i + 1u;
+        }
+    }
+    return true;
+}
 
 [[nodiscard]] bool HasPrefix(Span<const uint8_t> data, const uint8_t* prefix, size_t len) noexcept {
     if (data.Size() < len) {
@@ -89,8 +231,10 @@ private:
 }
 
 [[nodiscard]] bool IsExecutableExtension(StringView path) noexcept {
-    return path.EndsWith(".das") || path.EndsWith(".wasm") || path.EndsWith(".so") || path.EndsWith(".dll") ||
-           path.EndsWith(".dylib") || path.EndsWith(".exe") || path.EndsWith(".js") || path.EndsWith(".nvbc");
+    return EndsWithAsciiIgnoreCase(path, ".das") || EndsWithAsciiIgnoreCase(path, ".wasm") ||
+           EndsWithAsciiIgnoreCase(path, ".so") || EndsWithAsciiIgnoreCase(path, ".dll") ||
+           EndsWithAsciiIgnoreCase(path, ".dylib") || EndsWithAsciiIgnoreCase(path, ".exe") ||
+           EndsWithAsciiIgnoreCase(path, ".js") || EndsWithAsciiIgnoreCase(path, ".nvbc");
 }
 
 } // namespace
@@ -176,40 +320,9 @@ bool CanonicalizeManifestForSigning(const UpdateManifest& manifest,
     if (outBuffer == nullptr || manifest.itemCount > kMaxManifestItems) {
         return false;
     }
-    ByteWriter writer(outBuffer, outCapacity);
-    static constexpr uint8_t kDomain[8] = {'N', 'O', 'V', 'A', 'U', 'P', 'D', '1'};
-    if (!writer.WriteBytes(kDomain, sizeof(kDomain)) ||
-        !writer.WriteString(manifest.gameId) ||
-        !writer.WriteString(manifest.channel) ||
-        !writer.WriteU8(static_cast<uint8_t>(manifest.platform)) ||
-        !writer.WriteString(manifest.abi) ||
-        !writer.WriteU32(manifest.engineAbiVersion) ||
-        !writer.WriteU32(manifest.minRuntimeVersion) ||
-        !writer.WriteU64(manifest.schemaHash) ||
-        !writer.WriteU64(manifest.featureHash) ||
-        !writer.WriteU32(manifest.contentVersion) ||
-        !writer.WriteU32(manifest.securityVersion) ||
-        !writer.WriteU32(manifest.minSecurityVersionFloor) ||
-        !writer.WriteU8(static_cast<uint8_t>(manifest.updateKind)) ||
-        !writer.WriteU32(manifest.requiredRepresentationBit) ||
-        !writer.WriteBytes(manifest.shellDigest.bytes, kSha256Size) ||
-        !writer.WriteBytes(manifest.logicContentDigest.bytes, kSha256Size) ||
-        !writer.WriteBytes(manifest.derivedDigest.bytes, kSha256Size) ||
-        !writer.WriteU32(static_cast<uint32_t>(manifest.itemCount))) {
-        return false;
-    }
-    for (size_t i = 0; i < manifest.itemCount; ++i) {
-        const UpdatePayloadItem& item = manifest.items[i];
-        if (!writer.WriteString(item.path) ||
-            !writer.WriteU8(static_cast<uint8_t>(item.declaredKind)) ||
-            !writer.WriteU32(item.representationBit) ||
-            !writer.WriteU64(item.sizeBytes) ||
-            !writer.WriteBytes(item.sha256.bytes, kSha256Size)) {
-            return false;
-        }
-    }
-    outWritten = writer.Written();
-    return true;
+    BufferSinkCtx sinkCtx{outBuffer, outCapacity, 0u};
+    bool overflowed = false;
+    return StreamCanonicalManifest(manifest, &BufferSinkAdapter, &sinkCtx, outCapacity, outWritten, overflowed);
 }
 
 UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabilities,
@@ -235,15 +348,15 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
         return report;
     }
 
-    // 1. Verify asymmetric Ed25519 signature over canonical manifest payload.
-    uint8_t canonical[kCanonicalScratchCapacity]{};
-    size_t canonicalLen = 0;
-    if (!CanonicalizeManifestForSigning(manifest, canonical, sizeof(canonical), canonicalLen)) {
+    // 1. Verify asymmetric Ed25519 signature over canonical manifest payload (streaming, zero large stack buffer).
+    ManifestFeedCtx feedCtx{&manifest, false};
+    uint32_t keyMinSecurityVersion = 0u;
+    const KeyVerifyStatus sigStatus = keyRing.VerifyDetachedFed(
+        manifest.keyId, manifest.signature, &FeedCanonicalManifest, &feedCtx, &keyMinSecurityVersion);
+    if (feedCtx.overflowed) {
         report.reason = VerifyRejectionReason::InvalidArgument;
         return report;
     }
-    const KeyVerifyStatus sigStatus =
-        keyRing.VerifyDetached(manifest.keyId, Span<const uint8_t>(canonical, canonicalLen), manifest.signature);
     if (sigStatus == KeyVerifyStatus::UnknownKey) {
         report.reason = VerifyRejectionReason::UnknownKey;
         return report;
@@ -297,16 +410,22 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
         return report;
     }
 
-    // 4. Anti-downgrade: candidate cannot be below active MinSecurityVersion, nor lower the floor.
-    if (manifest.securityVersion < capabilities.minSecurityVersion) {
+    // 4. Anti-downgrade: candidate cannot be below active MinSecurityVersion or signing key's floor.
+    const uint32_t requiredFloor = keyMinSecurityVersion > capabilities.minSecurityVersion
+                                       ? keyMinSecurityVersion
+                                       : capabilities.minSecurityVersion;
+    if (manifest.securityVersion < requiredFloor) {
         report.reason = VerifyRejectionReason::SecurityVersionDowngrade;
         return report;
     }
-    report.effectiveMinSecurityVersion = manifest.minSecurityVersionFloor > capabilities.minSecurityVersion
-                                             ? manifest.minSecurityVersionFloor
-                                             : capabilities.minSecurityVersion;
+    report.effectiveMinSecurityVersion =
+        manifest.minSecurityVersionFloor > requiredFloor ? manifest.minSecurityVersionFloor : requiredFloor;
 
     // 5. Enforce separation of DataContent vs ExecutableLogic and FeatureProfile x PlatformPolicy intersection.
+    if (!IsValidUpdateKind(manifest.updateKind)) {
+        report.reason = VerifyRejectionReason::InvalidArgument;
+        return report;
+    }
     const uint32_t policyMask =
         capabilities.allowedRepresentationsMask & DefaultAllowedRepresentations(capabilities.featureProfile, capabilities.platform);
 
@@ -315,8 +434,9 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
             report.reason = VerifyRejectionReason::RemoteLogicDisallowed;
             return report;
         }
-        if ((manifest.requiredRepresentationBit & policyMask) == 0 ||
-            manifest.requiredRepresentationBit == kRepDataOnly) {
+        if (!IsSingleBit(manifest.requiredRepresentationBit) ||
+            manifest.requiredRepresentationBit == kRepDataOnly ||
+            (manifest.requiredRepresentationBit & ~policyMask) != 0u) {
             report.reason = VerifyRejectionReason::UnsupportedRepresentation;
             return report;
         }
@@ -327,10 +447,23 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
         }
     }
 
-    // 6. Verify each payload item: representation, spoofed extension/magic, byte length, and SHA-256 checksum.
+    // 6. Verify each payload item: safe unique path, representation, spoofed extension/magic, byte length, and SHA-256.
     for (size_t i = 0; i < manifest.itemCount; ++i) {
         const UpdatePayloadItem& item = manifest.items[i];
         const Span<const uint8_t> data = payloads[i].bytes;
+
+        if (!IsValidUpdateKind(item.declaredKind) || !IsSafePackageItemPath(item.path)) {
+            report.reason = VerifyRejectionReason::InvalidArgument;
+            report.failingItemIndex = i;
+            return report;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (item.path.Equals(manifest.items[j].path)) {
+                report.reason = VerifyRejectionReason::InvalidArgument;
+                report.failingItemIndex = i;
+                return report;
+            }
+        }
 
         if (item.declaredKind == UpdateKind::ExecutableLogic) {
             if (manifest.updateKind != UpdateKind::ExecutableLogic || !capabilities.allowRemoteLogicUpdate) {
@@ -338,12 +471,19 @@ UpdateVerificationReport VerifyContentUpdate(const ShellCapabilities& capabiliti
                 report.failingItemIndex = i;
                 return report;
             }
-            if ((item.representationBit & policyMask) == 0 || item.representationBit == kRepDataOnly) {
+            if (!IsSingleBit(item.representationBit) ||
+                item.representationBit == kRepDataOnly ||
+                (item.representationBit & ~policyMask) != 0u) {
                 report.reason = VerifyRejectionReason::UnsupportedRepresentation;
                 report.failingItemIndex = i;
                 return report;
             }
         } else {
+            if (item.representationBit != kRepDataOnly) {
+                report.reason = VerifyRejectionReason::UnsupportedRepresentation;
+                report.failingItemIndex = i;
+                return report;
+            }
             // Data item must NEVER carry executable extensions or executable magic bytes.
             if (IsExecutableExtension(item.path)) {
                 report.reason = VerifyRejectionReason::SpoofedExecutableExtension;

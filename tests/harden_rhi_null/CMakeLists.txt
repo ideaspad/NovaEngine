@@ -33,7 +33,7 @@ set(NOVA_BUILD_RHI_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${root}/engine/rendering/rhi" rhi EXCLUDE_FROM_ALL)
 
 if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))
-    message(FATAL_ERROR "ADR-0021: NovaHardenRhiNull requires Emscripten wasm32")
+    message(FATAL_ERROR "ADR-0024: NovaHardenRhiNull requires Emscripten wasm32")
 endif()
 add_link_options(-sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1)
 if(NOT NOVA_SANITIZER)

@@ -43,8 +43,6 @@ add_library(nova_foundation STATIC "${NOVA_ROOT}/engine/foundation/nova_foundati
 target_include_directories(nova_foundation PUBLIC "${NOVA_ROOT}/engine/foundation")
 nova_apply_own_target_options(nova_foundation)
 
-add_subdirectory("${NOVA_ROOT}/engine/platform/core" platform_core EXCLUDE_FROM_ALL)
-add_subdirectory("${NOVA_ROOT}/engine/kernel" kernel EXCLUDE_FROM_ALL)
 add_subdirectory("${NOVA_ROOT}/engine/scene" scene EXCLUDE_FROM_ALL)
 add_subdirectory("${NOVA_ROOT}/engine/rendering/rhi" rhi EXCLUDE_FROM_ALL)
 add_subdirectory("${NOVA_ROOT}/engine/vfx" vfx EXCLUDE_FROM_ALL)

@@ -20,6 +20,21 @@ template <typename T>
 }
 
 template <typename T>
+[[nodiscard]] bool CopyColumnData(Array<T>& dst, const Array<T>& src, bool enabled) noexcept {
+    dst.Clear();
+    if (!enabled || src.IsEmpty()) {
+        return true;
+    }
+    if (dst.Capacity() < src.Size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < src.Size(); ++i) {
+        (void)dst.TryPushBack(src.Data()[i]);
+    }
+    return true;
+}
+
+template <typename T>
 void SwapRemoveColumn(Array<T>& column, uint32_t index, bool enabled) noexcept {
     if (!enabled) {
         return;
@@ -131,6 +146,37 @@ void ParticleBufferSoA::ResetCounters() noexcept {
     totalSpawned = 0u;
     totalKilled = 0u;
     droppedSpawns = 0u;
+}
+
+Result<void> ParticleBufferSoA::CopyFrom(const ParticleBufferSoA& src, AllocatorContext allocator) noexcept {
+    if (!src.IsAllocated()) {
+        Reset();
+        return Result<void>::Success();
+    }
+    if (capacity != src.capacity || attrMask != src.attrMask) {
+        const Result<void> allocRes = Allocate(allocator, src.capacity, src.attrMask);
+        if (allocRes.IsErr()) {
+            return allocRes;
+        }
+    }
+    const bool ok = CopyColumnData(positions, src.positions, HasAttr(Attr_Position)) &&
+                    CopyColumnData(velocities, src.velocities, HasAttr(Attr_Velocity)) &&
+                    CopyColumnData(colorsRGBA, src.colorsRGBA, HasAttr(Attr_Color)) &&
+                    CopyColumnData(ages, src.ages, HasAttr(Attr_Age)) &&
+                    CopyColumnData(lifetimes, src.lifetimes, HasAttr(Attr_Lifetime)) &&
+                    CopyColumnData(sizes, src.sizes, HasAttr(Attr_Size)) &&
+                    CopyColumnData(rotations, src.rotations, HasAttr(Attr_Rotation)) &&
+                    CopyColumnData(subUvFrames, src.subUvFrames, HasAttr(Attr_SubUV)) &&
+                    CopyColumnData(custom0, src.custom0, HasAttr(Attr_Custom0));
+    if (!ok) {
+        Reset();
+        return Result<void>::Failure(MakeBufferError(ErrorCode::InvalidState, "SoA column copy mismatch", 5u));
+    }
+    aliveCount = src.aliveCount;
+    totalSpawned = src.totalSpawned;
+    totalKilled = src.totalKilled;
+    droppedSpawns = src.droppedSpawns;
+    return Result<void>::Success();
 }
 
 size_t ParticleBufferSoA::AllocatedColumnBytes() const noexcept {

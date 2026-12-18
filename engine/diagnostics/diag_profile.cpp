@@ -1,6 +1,9 @@
 #include "diag_profile.hpp"
 
 #include <atomic>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "foundation.hpp"
 
@@ -16,8 +19,37 @@ std::atomic<uint64_t> g_verifyFailures{0};
 std::atomic<uint64_t> g_breakRequests{0};
 std::atomic<uint64_t> g_degradeEvents{0};
 
+inline void CpuSpinRelax() noexcept {
+#if defined(_MSC_VER)
+#if defined(_M_X64) || defined(_M_IX86)
+    _mm_pause();
+#elif defined(_M_ARM64) || defined(_M_ARM)
+    __yield();
+#else
+    _ReadWriteBarrier();
+#endif
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__GNUC__) || defined(__clang__)
+    asm volatile("" ::: "memory");
+#endif
+}
+
 void AcquireHandlerLock() noexcept {
-    while (g_assertHandlerLock.exchange(1u, std::memory_order_acquire) != 0u) {
+    uint32_t backoff = 1u;
+    for (;;) {
+        if (g_assertHandlerLock.load(std::memory_order_relaxed) == 0u &&
+            g_assertHandlerLock.exchange(1u, std::memory_order_acquire) == 0u) {
+            return;
+        }
+        for (uint32_t i = 0u; i < backoff; ++i) {
+            CpuSpinRelax();
+        }
+        if (backoff < 64u) {
+            backoff <<= 1u;
+        }
     }
 }
 

@@ -14,11 +14,18 @@ add_library(nova_rhi STATIC
     ${CMAKE_CURRENT_LIST_DIR}/commands/command_encoder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sync/barrier_compiler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sync/tracker.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/backends/null/null_device.cpp
 )
+if(NOT NOVA_SHIPPING)
+    target_sources(nova_rhi PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/backends/null/null_device.cpp
+    )
+endif()
 target_include_directories(nova_rhi PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(nova_rhi PUBLIC nova_foundation)
 nova_apply_own_target_options(nova_rhi)
+if(NOVA_SHIPPING)
+    target_compile_definitions(nova_rhi PUBLIC NOVA_SHIPPING=1)
+endif()
 
 option(NOVA_BUILD_RHI_TESTS "Build standalone nova_rhi_tests" ON)
 if(NOVA_BUILD_RHI_TESTS)
@@ -62,7 +69,7 @@ if(NOVA_BUILD_RHI_TESTS)
             )
             set_target_properties(${test_target} PROPERTIES SUFFIX ".js")
         endforeach()
-    else()
+    elseif(NOT MSVC)
         foreach(test_target nova_rhi_tests nova_rhi_purity_probe)
             target_link_options(${test_target} PRIVATE
                 -O2

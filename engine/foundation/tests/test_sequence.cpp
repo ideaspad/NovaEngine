@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "test_harness.hpp"
+#include "../memory/ownership.hpp"
 #include "../sequence/array.hpp"
 #include "../sequence/callback.hpp"
 #include "../sequence/error.hpp"
@@ -63,6 +64,28 @@ static_assert(!detail::CanRepresentQueueCapacity(UINT32_C(0x80000001), sizeof(ui
 static_assert(!detail::CanRepresentQueueCapacity(UINT32_MAX, sizeof(uint8_t)));
 static_assert(sizeof(size_t) == 4 ? !detail::CanRepresentQueueCapacity(UINT32_C(0x80000000), sizeof(uint32_t))
                                   : detail::CanRepresentQueueCapacity(UINT32_C(0x80000000), sizeof(uint32_t)));
+
+// Verify constexpr indexing with Debug runtime asserts still works in constant expressions.
+constexpr int ConstexprSpanAndFixedCheck() noexcept {
+    FixedArray<int, 3> fixed = {10, 20, 30};
+    Span<const int> view = fixed.AsSpan();
+    int sum = 0;
+    for (int v : view) {
+        sum += v;
+    }
+    return sum + fixed[1] + view[2];
+}
+static_assert(ConstexprSpanAndFixedCheck() == 110);
+
+// Verify Result<T> uses a union (no side-by-side Error + T bloat) and Array<T> stays compact.
+struct BigResultPayload {
+    uint64_t words[8];
+};
+static_assert(sizeof(Result<BigResultPayload>) < sizeof(Error) + sizeof(BigResultPayload),
+              "Result<T> must store Error and T in a union");
+static_assert(sizeof(Array<int>) <= sizeof(AllocatorContext) + sizeof(void*) + 3 * sizeof(uint32_t) +
+                                        alignof(AllocatorContext),
+              "Array<T> header must remain compact");
 
 } // namespace nova::test
 
@@ -628,6 +651,21 @@ void QueueLogical5Physical8WrapAndBatch(TestContext& context) {
 void SnapshotWriterReaderSeparation(TestContext& context) {
     TestAllocator allocator;
     {
+        Array<Counted> writer(allocator.Context());
+        SnapshotPublisher<Counted> publisher(allocator.Context());
+        NOVA_CHECK(context, publisher.TryPublish(writer));
+        Snapshot<Counted> empty = publisher.Current();
+        NOVA_CHECK(context, empty.IsValid() && empty.Size() == 0 && empty.begin() == empty.end());
+        NOVA_CHECK(context, writer.Reserve(1) && writer.TryEmplaceBack(7));
+        NOVA_CHECK(context, publisher.TryPublish(writer));
+        Snapshot<Counted> full = publisher.Current();
+        writer.Clear();
+        NOVA_CHECK(context, publisher.TryPublish(writer));
+        NOVA_CHECK(context, full.Size() == 1 && full.Data()[0].value == 7 && Counted::live == 1);
+        NOVA_CHECK(context, publisher.Current().Size() == 0 && empty.ReaderCount() == 1);
+    }
+    NOVA_CHECK(context, Counted::live == 0 && allocator.ActiveBlocks() == 0);
+    {
         Array<int> writer(allocator.Context());
         NOVA_CHECK(context, writer.Reserve(8));
         NOVA_CHECK(context, writer.TryPushBack(1) && writer.TryPushBack(2) && writer.TryPushBack(3));
@@ -701,6 +739,435 @@ void SnapshotWriterReaderSeparation(TestContext& context) {
     NOVA_CHECK(context, FragileElement::live == 0);
 }
 
+void SelfNestedAssignmentAndRangeIterators(TestContext& context) {
+    // Emplace must evaluate the incoming value before destroying the old one,
+    // even when an explicitly deleted move constructor forces copying.
+    struct CopyOnly {
+        int value;
+        int* onDestroy;
+
+        explicit CopyOnly(int input, int* marker = nullptr) noexcept : value(input), onDestroy(marker) {}
+        CopyOnly(const CopyOnly& other) noexcept : value(other.value), onDestroy(nullptr) {}
+        CopyOnly(CopyOnly&&) = delete;
+        ~CopyOnly() {
+            if (onDestroy != nullptr) {
+                *onDestroy = -1;
+            }
+        }
+    };
+    {
+        int source = 17;
+        Optional<CopyOnly> optional;
+        optional.Emplace(1, &source);
+        optional.Emplace(source);
+        NOVA_CHECK(context, optional.Value().value == 17 && source == -1);
+        source = 29;
+        Choice<int, CopyOnly> choice;
+        choice.Emplace<1>(2, &source);
+        choice.Emplace<1>(source);
+        NOVA_CHECK(context, choice.TryGet<1>()->value == 29 && source == -1);
+
+        Optional<CopyOnly> created(CopyOnly(37));
+        Optional<CopyOnly> transferred(std::move(created));
+        NOVA_CHECK(context, !created && transferred && transferred.Value().value == 37);
+        optional = std::move(transferred);
+        NOVA_CHECK(context, !transferred && optional && optional.Value().value == 37);
+        optional.Emplace(optional.Value().value);
+        NOVA_CHECK(context, optional.Value().value == 37);
+
+        auto made = Choice<int, CopyOnly>::Make<1>(41);
+        Choice<int, CopyOnly> moved(std::move(made));
+        NOVA_CHECK(context, !made.HasValue() && moved.Index() == 1u && moved.TryGet<1>()->value == 41);
+        choice = std::move(moved);
+        NOVA_CHECK(context, !moved.HasValue() && choice.Index() == 1u && choice.TryGet<1>()->value == 41);
+        choice.Emplace<0>(choice.TryGet<1>()->value);
+        NOVA_CHECK(context, choice.Index() == 0u && *choice.TryGet<0>() == 41);
+        moved = choice;
+        NOVA_CHECK(context, moved.Index() == 0u && *moved.TryGet<0>() == 41);
+
+        // Result<CopyOnly> copy/move construction & assignment with deleted move constructor.
+        Result<CopyOnly> resCreated = Result<CopyOnly>::Success(CopyOnly(59));
+        Result<CopyOnly> resTransferred(std::move(resCreated));
+        NOVA_CHECK(context, resCreated.IsErr() && resTransferred.IsOk() && resTransferred.Value().value == 59);
+        Result<CopyOnly> resTarget = Result<CopyOnly>::Failure(Error{ErrorCode::NotFound, "T", "m", 0});
+        resTarget = std::move(resTransferred);
+        NOVA_CHECK(context, resTransferred.IsErr() && resTarget.IsOk() && resTarget.Value().value == 59);
+        Result<CopyOnly> resCopied = resTarget;
+        NOVA_CHECK(context, resCopied.IsOk() && resCopied.Value().value == 59);
+    }
+    {
+        struct Pinned {
+            explicit Pinned(int input) noexcept : value(input) {}
+            Pinned(const Pinned&) = delete;
+            Pinned(Pinned&&) = delete;
+            int value;
+        };
+        auto pinned = Choice<int, Pinned>::Make<1>(47);
+        NOVA_CHECK(context, pinned.Index() == 1u && pinned.TryGet<1>()->value == 47);
+        pinned.Emplace<1>(53);
+        NOVA_CHECK(context, pinned.TryGet<1>()->value == 53);
+    }
+    // 1) Optional<T> self-nested move & copy assignment + Emplace from nested child (no UAF).
+    struct NestedOptMove {
+        int id = 0;
+        Unique<Optional<NestedOptMove>> child;
+    };
+    struct NestedOptCopy {
+        AllocatorContext allocator{};
+        int id = 0;
+        Optional<NestedOptCopy>* child = nullptr;
+
+        NestedOptCopy() noexcept = default;
+        NestedOptCopy(AllocatorContext alloc, int value, Optional<NestedOptCopy>* next = nullptr) noexcept
+            : allocator(alloc), id(value), child(next) {}
+        NestedOptCopy(const NestedOptCopy& other) noexcept : allocator(other.allocator), id(other.id) {
+            if (other.child != nullptr && allocator.IsValid()) {
+                void* mem = allocator.AllocateRaw(sizeof(Optional<NestedOptCopy>), alignof(Optional<NestedOptCopy>));
+                if (mem != nullptr) {
+                    child = ::new (mem) Optional<NestedOptCopy>(*other.child);
+                }
+            }
+        }
+        NestedOptCopy(NestedOptCopy&& other) noexcept
+            : allocator(other.allocator), id(other.id), child(other.child) {
+            other.child = nullptr;
+        }
+        NestedOptCopy& operator=(const NestedOptCopy&) = delete;
+        NestedOptCopy& operator=(NestedOptCopy&&) = delete;
+        ~NestedOptCopy() noexcept {
+            if (child != nullptr && allocator.IsValid()) {
+                child->~Optional<NestedOptCopy>();
+                (void)allocator.DeallocateRaw(child, sizeof(Optional<NestedOptCopy>), alignof(Optional<NestedOptCopy>));
+                child = nullptr;
+            }
+        }
+    };
+
+    TestAllocator alloc;
+    {
+        Optional<NestedOptMove> root;
+        auto leaf = MakeUnique<Optional<NestedOptMove>>(alloc.Context());
+        leaf->Emplace(NestedOptMove{30, {}});
+        auto mid = MakeUnique<Optional<NestedOptMove>>(alloc.Context());
+        mid->Emplace(NestedOptMove{20, std::move(leaf)});
+        root.Emplace(NestedOptMove{10, std::move(mid)});
+
+        // Self-nested move assignment: root owns *root.Value().child!
+        root = std::move(*root.Value().child);
+        NOVA_CHECK(context, root.HasValue() && root.Value().id == 20);
+        NOVA_CHECK(context, root.Value().child && root.Value().child->HasValue() &&
+                                root.Value().child->Value().id == 30);
+
+        // Self-nested Emplace from child value.
+        root.Emplace(std::move(root.Value().child->Value()));
+        NOVA_CHECK(context, root.HasValue() && root.Value().id == 30 && !root.Value().child);
+
+        // Self-nested copy assignment.
+        void* leafMem = alloc.Context().AllocateRaw(sizeof(Optional<NestedOptCopy>), alignof(Optional<NestedOptCopy>));
+        auto* leafCopy = ::new (leafMem) Optional<NestedOptCopy>(NestedOptCopy(alloc.Context(), 200, nullptr));
+        Optional<NestedOptCopy> copyRoot(NestedOptCopy(alloc.Context(), 100, leafCopy));
+        copyRoot = *copyRoot.Value().child;
+        NOVA_CHECK(context, copyRoot.HasValue() && copyRoot.Value().id == 200 && copyRoot.Value().child == nullptr);
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+
+    // 2) Result<T> self-nested move & copy assignment (both Ok <- nested Ok and Ok <- nested Err).
+    struct NestedResMove {
+        int id = 0;
+        Unique<Result<NestedResMove>> child;
+    };
+    {
+        auto errLeaf = MakeUnique<Result<NestedResMove>>(
+            alloc.Context(), Error{ErrorCode::NotFound, "Nested.Result", "leaf_err", 7});
+        auto midNode = MakeUnique<Result<NestedResMove>>(
+            alloc.Context(), NestedResMove{22, std::move(errLeaf)});
+        Result<NestedResMove> root = Result<NestedResMove>::Success(NestedResMove{11, std::move(midNode)});
+
+        root = std::move(*root.Value().child);
+        NOVA_CHECK(context, root.IsOk() && root.Value().id == 22 && root.Value().child);
+
+        // Self-nested assignment to an Err child inside root!
+        root = std::move(*root.Value().child);
+        NOVA_CHECK(context, root.IsErr() && root.Code() == ErrorCode::NotFound &&
+                                root.GetError().position == 7 &&
+                                root.GetError().message == StringView("leaf_err"));
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+
+    // 3) Choice self-nested move assignment.
+    struct NestedChoiceNode {
+        int id = 0;
+        Unique<Choice<int, NestedChoiceNode>> child;
+    };
+    {
+        auto leaf = MakeUnique<Choice<int, NestedChoiceNode>>(alloc.Context());
+        leaf->Emplace<0>(777);
+        Choice<int, NestedChoiceNode> root =
+            Choice<int, NestedChoiceNode>::Make<1>(NestedChoiceNode{5, std::move(leaf)});
+        root = std::move(*root.TryGet<1>()->child);
+        NOVA_CHECK(context, root.HasValue() && root.Index() == 0 && *root.TryGet<0>() == 777);
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+
+    // 4) Range-based begin()/end(), operator[], and trivial memcpy fast path.
+    {
+        Array<uint32_t> arr(alloc.Context());
+        NOVA_CHECK(context, arr.begin() == nullptr && arr.end() == nullptr);
+        NOVA_CHECK(context, arr.Reserve(4));
+        for (uint32_t i = 1; i <= 4; ++i) {
+            NOVA_CHECK(context, arr.TryPushBack(i * 10u));
+        }
+        NOVA_CHECK(context, arr.Reserve(16)); // Trivial-type memcpy fast path
+        uint32_t arrSum = 0;
+        for (uint32_t v : arr) {
+            arrSum += v;
+        }
+        NOVA_CHECK(context, arrSum == 100u && arr[0] == 10u && arr[3] == 40u);
+
+        SmallVector<uint32_t, 3> sv(alloc.Context());
+        NOVA_CHECK(context, sv.TryPushBack(1u) && sv.TryPushBack(2u) && sv.TryPushBack(3u));
+        NOVA_CHECK(context, sv.Reserve(8)); // Trivial-type inline->heap memcpy fast path
+        uint32_t svSum = 0;
+        for (uint32_t v : sv) {
+            svSum += v;
+        }
+        NOVA_CHECK(context, svSum == 6u && sv[0] == 1u && sv[2] == 3u);
+
+        FixedArray<int, 3> fa = {4, 5, 6};
+        int faSum = 0;
+        for (int v : fa) {
+            faSum += v;
+        }
+        NOVA_CHECK(context, faSum == 15);
+        FixedArray<int, 0> faEmpty;
+        NOVA_CHECK(context, faEmpty.begin() == nullptr && faEmpty.end() == nullptr);
+
+        SnapshotPublisher<uint32_t> pub(alloc.Context());
+        NOVA_CHECK(context, pub.TryPublish(arr));
+        Snapshot<uint32_t> snap = pub.Current();
+        uint32_t snapSum = 0;
+        for (uint32_t v : snap) {
+            snapSum += v;
+        }
+        NOVA_CHECK(context, snapSum == 100u);
+    }
+    NOVA_CHECK(context, alloc.ActiveBlocks() == 0);
+}
+
+struct ConstraintPinnedItem {
+    int value = 0;
+    inline static int live = 0;
+    explicit ConstraintPinnedItem(int v) noexcept : value(v) { ++live; }
+    ConstraintPinnedItem(const ConstraintPinnedItem&) = delete;
+    ConstraintPinnedItem& operator=(const ConstraintPinnedItem&) = delete;
+    ConstraintPinnedItem(ConstraintPinnedItem&&) = delete;
+    ConstraintPinnedItem& operator=(ConstraintPinnedItem&&) = delete;
+    ~ConstraintPinnedItem() noexcept { --live; }
+};
+
+void ValueSemanticsConstraintsAndSpecialTypes(TestContext& context) {
+    using PinnedItem = ConstraintPinnedItem;
+
+    struct MoveOnlyItem {
+        int value = 0;
+        explicit MoveOnlyItem(int v = 0) noexcept : value(v) {}
+        MoveOnlyItem(const MoveOnlyItem&) = delete;
+        MoveOnlyItem& operator=(const MoveOnlyItem&) = delete;
+        MoveOnlyItem(MoveOnlyItem&& other) noexcept : value(other.value) { other.value = -1; }
+        MoveOnlyItem& operator=(MoveOnlyItem&& other) noexcept {
+            if (this != &other) {
+                value = other.value;
+                other.value = -1;
+            }
+            return *this;
+        }
+    };
+
+    struct CopyOnlyItem {
+        int value = 0;
+        CopyOnlyItem() noexcept = default;
+        explicit CopyOnlyItem(int v) noexcept : value(v) {}
+        CopyOnlyItem(const CopyOnlyItem& other) noexcept : value(other.value) {}
+        CopyOnlyItem& operator=(const CopyOnlyItem& other) noexcept {
+            value = other.value;
+            return *this;
+        }
+        CopyOnlyItem(CopyOnlyItem&&) = delete;
+        CopyOnlyItem& operator=(CopyOnlyItem&&) = delete;
+    };
+
+    struct MoveConstructOnlyItem {
+        int value = 0;
+        MoveConstructOnlyItem() noexcept = default;
+        explicit MoveConstructOnlyItem(int v) noexcept : value(v) {}
+        MoveConstructOnlyItem(const MoveConstructOnlyItem&) = delete;
+        MoveConstructOnlyItem& operator=(const MoveConstructOnlyItem&) = delete;
+        MoveConstructOnlyItem(MoveConstructOnlyItem&& other) noexcept : value(other.value) { other.value = -1; }
+        MoveConstructOnlyItem& operator=(MoveConstructOnlyItem&&) = delete;
+    };
+
+    // Group 1: exact constrained special-member type traits for Optional / Choice / Result / SmallVector.
+    static_assert(!std::is_copy_constructible_v<Optional<PinnedItem>>);
+    static_assert(!std::is_copy_assignable_v<Optional<PinnedItem>>);
+    static_assert(!std::is_move_constructible_v<Optional<PinnedItem>>);
+    static_assert(!std::is_move_assignable_v<Optional<PinnedItem>>);
+    static_assert(!std::is_copy_constructible_v<Optional<MoveOnlyItem>>);
+    static_assert(!std::is_copy_assignable_v<Optional<MoveOnlyItem>>);
+    static_assert(std::is_move_constructible_v<Optional<MoveOnlyItem>>);
+    static_assert(std::is_move_assignable_v<Optional<MoveOnlyItem>>);
+    static_assert(std::is_copy_constructible_v<Optional<CopyOnlyItem>>);
+    static_assert(std::is_copy_assignable_v<Optional<CopyOnlyItem>>);
+    static_assert(std::is_move_constructible_v<Optional<MoveConstructOnlyItem>>);
+    static_assert(std::is_move_assignable_v<Optional<MoveConstructOnlyItem>>);
+
+    static_assert(!std::is_copy_constructible_v<Result<PinnedItem>>);
+    static_assert(!std::is_copy_assignable_v<Result<PinnedItem>>);
+    static_assert(!std::is_move_constructible_v<Result<PinnedItem>>);
+    static_assert(!std::is_move_assignable_v<Result<PinnedItem>>);
+    static_assert(!std::is_copy_constructible_v<Result<MoveOnlyItem>>);
+    static_assert(!std::is_copy_assignable_v<Result<MoveOnlyItem>>);
+    static_assert(std::is_move_constructible_v<Result<MoveOnlyItem>>);
+    static_assert(std::is_move_assignable_v<Result<MoveOnlyItem>>);
+    static_assert(std::is_copy_constructible_v<Result<CopyOnlyItem>>);
+    static_assert(std::is_copy_assignable_v<Result<CopyOnlyItem>>);
+    static_assert(std::is_move_constructible_v<Result<MoveConstructOnlyItem>>);
+    static_assert(std::is_move_assignable_v<Result<MoveConstructOnlyItem>>);
+
+    static_assert(!std::is_copy_constructible_v<Choice<int, PinnedItem>>);
+    static_assert(!std::is_copy_assignable_v<Choice<int, PinnedItem>>);
+    static_assert(!std::is_move_constructible_v<Choice<int, PinnedItem>>);
+    static_assert(!std::is_move_assignable_v<Choice<int, PinnedItem>>);
+    static_assert(!std::is_copy_constructible_v<Choice<int, MoveOnlyItem>>);
+    static_assert(!std::is_copy_assignable_v<Choice<int, MoveOnlyItem>>);
+    static_assert(std::is_move_constructible_v<Choice<int, MoveOnlyItem>>);
+    static_assert(std::is_move_assignable_v<Choice<int, MoveOnlyItem>>);
+    static_assert(std::is_copy_constructible_v<Choice<int, CopyOnlyItem>>);
+    static_assert(std::is_copy_assignable_v<Choice<int, CopyOnlyItem>>);
+
+    static_assert(!std::is_move_constructible_v<SmallVector<PinnedItem, 2>>);
+    static_assert(!std::is_move_assignable_v<SmallVector<PinnedItem, 2>>);
+    static_assert(std::is_move_constructible_v<SmallVector<PinnedItem, 0>>);
+    static_assert(std::is_move_assignable_v<SmallVector<PinnedItem, 0>>);
+    static_assert(std::is_move_constructible_v<SmallVector<CopyOnlyItem, 2>>);
+    static_assert(std::is_move_assignable_v<SmallVector<CopyOnlyItem, 2>>);
+
+    // Group 2: Optional::Make, nested Optional<Optional<Pinned>>, Choice<int, Optional<Pinned>>.
+    PinnedItem::live = 0;
+    {
+        Optional<PinnedItem> opt = Optional<PinnedItem>::Make(47);
+        NOVA_CHECK(context, opt.HasValue() && opt.Value().value == 47 && PinnedItem::live == 1);
+        opt.Emplace(53);
+        NOVA_CHECK(context, opt.HasValue() && opt.Value().value == 53 && PinnedItem::live == 1);
+        opt.Reset();
+        NOVA_CHECK(context, !opt.HasValue() && PinnedItem::live == 0);
+
+        Optional<Optional<PinnedItem>> nestedOpt;
+        nestedOpt.Emplace();
+        nestedOpt.Value().Emplace(91);
+        NOVA_CHECK(context, nestedOpt.HasValue() && nestedOpt.Value().HasValue() &&
+                                nestedOpt.Value().Value().value == 91 && PinnedItem::live == 1);
+        nestedOpt.Emplace();
+        NOVA_CHECK(context, nestedOpt.HasValue() && !nestedOpt.Value().HasValue() && PinnedItem::live == 0);
+
+        Choice<int, Optional<PinnedItem>> choice;
+        choice.Emplace<1>();
+        choice.TryGet<1>()->Emplace(92);
+        NOVA_CHECK(context, choice.Index() == 1 && choice.TryGet<1>()->Value().value == 92 && PinnedItem::live == 1);
+        choice.Emplace<1>();
+        NOVA_CHECK(context, choice.Index() == 1 && !choice.TryGet<1>()->HasValue() && PinnedItem::live == 0);
+    }
+    NOVA_CHECK(context, PinnedItem::live == 0);
+
+    // Result<CopyOnly> and Result<MoveConstructOnly>.
+    {
+        CopyOnlyItem c1(10);
+        Result<CopyOnlyItem> r1 = Result<CopyOnlyItem>::Success(c1);
+        Result<CopyOnlyItem> r2(r1);
+        NOVA_CHECK(context, r1.IsOk() && r2.IsOk() && r2.Value().value == 10);
+        CopyOnlyItem c2(20);
+        Result<CopyOnlyItem> r3 = Result<CopyOnlyItem>::Success(c2);
+        r2 = r3;
+        NOVA_CHECK(context, r2.IsOk() && r2.Value().value == 20);
+        r2 = Result<CopyOnlyItem>::Failure(Error{ErrorCode::NotFound, "Test", "err", 0});
+        NOVA_CHECK(context, r2.IsErr() && r2.Code() == ErrorCode::NotFound);
+
+        Result<MoveConstructOnlyItem> rm1 = Result<MoveConstructOnlyItem>::Success(MoveConstructOnlyItem(33));
+        Result<MoveConstructOnlyItem> rm2(std::move(rm1));
+        NOVA_CHECK(context, rm2.IsOk() && rm2.Value().value == 33);
+        rm2 = Result<MoveConstructOnlyItem>::Success(MoveConstructOnlyItem(44));
+        NOVA_CHECK(context, rm2.IsOk() && rm2.Value().value == 44);
+    }
+
+    // Group 3: Array, SmallVector, Queue with Pinned / CopyOnly / MoveConstructOnly.
+    TestAllocator alloc;
+    {
+        // Pinned: empty Reserve succeeds; populated Reserve fails cleanly without corruption.
+        Array<PinnedItem> pinnedArr(alloc.Context());
+        NOVA_CHECK(context, pinnedArr.Reserve(2));
+        NOVA_CHECK(context, pinnedArr.TryEmplaceBack(11));
+        NOVA_CHECK(context, pinnedArr.TryEmplaceBack(22));
+        NOVA_CHECK(context, !pinnedArr.Reserve(4));
+        NOVA_CHECK(context, pinnedArr.Size() == 2 && pinnedArr[0].value == 11 && pinnedArr[1].value == 22);
+        pinnedArr.PopBack();
+        NOVA_CHECK(context, pinnedArr.Size() == 1 && PinnedItem::live == 1);
+        pinnedArr.Clear();
+        NOVA_CHECK(context, pinnedArr.Reserve(4));
+
+        SmallVector<PinnedItem, 2> pinnedSv(alloc.Context());
+        NOVA_CHECK(context, pinnedSv.Reserve(4));
+        NOVA_CHECK(context, !pinnedSv.IsInline() && pinnedSv.Capacity() == 4);
+        NOVA_CHECK(context, pinnedSv.TryEmplaceBack(101) && pinnedSv.TryEmplaceBack(102));
+        NOVA_CHECK(context, !pinnedSv.Reserve(8));
+        NOVA_CHECK(context, pinnedSv.Size() == 2 && pinnedSv[0].value == 101 && pinnedSv[1].value == 102);
+
+        SmallVector<PinnedItem, 0> pinnedZeroSv(alloc.Context());
+        NOVA_CHECK(context, pinnedZeroSv.Reserve(2));
+        NOVA_CHECK(context, pinnedZeroSv.TryEmplaceBack(201));
+        SmallVector<PinnedItem, 0> pinnedZeroMoved(std::move(pinnedZeroSv));
+        NOVA_CHECK(context, pinnedZeroSv.IsEmpty() && pinnedZeroMoved.Size() == 1 && pinnedZeroMoved[0].value == 201);
+
+        // CopyOnly in Array, SmallVector, Queue.
+        Array<CopyOnlyItem> copyArr(alloc.Context());
+        NOVA_CHECK(context, copyArr.Reserve(2));
+        CopyOnlyItem ca(1), cb(2), cc(3);
+        NOVA_CHECK(context, copyArr.TryPushBack(ca) && copyArr.TryPushBack(cb));
+        NOVA_CHECK(context, copyArr.Reserve(4) && copyArr.TryPushBack(cc));
+        SwapRemoveResult sr{};
+        NOVA_CHECK(context, copyArr.TrySwapRemove(0, sr) && sr.moved && copyArr.Size() == 2 && copyArr[0].value == 3);
+
+        SmallVector<CopyOnlyItem, 2> copySv(alloc.Context());
+        NOVA_CHECK(context, copySv.TryPushBack(ca) && copySv.TryPushBack(cb));
+        SmallVector<CopyOnlyItem, 2> copySvMoved(std::move(copySv));
+        NOVA_CHECK(context, copySv.IsEmpty() && copySvMoved.Size() == 2 && copySvMoved[0].value == 1 &&
+                                copySvMoved[1].value == 2);
+        NOVA_CHECK(context, copySvMoved.TrySwapRemove(0, sr) && sr.moved && copySvMoved[0].value == 2);
+
+        Queue<CopyOnlyItem, 4> copyQ;
+        NOVA_CHECK(context, copyQ.TryWrite(CopyOnlyItem(77)));
+        CopyOnlyItem copyOut(0);
+        NOVA_CHECK(context, copyQ.TryRead(copyOut) && copyOut.value == 77);
+
+        // MoveConstructOnly in Array, SmallVector, Queue.
+        Array<MoveConstructOnlyItem> mcoArr(alloc.Context());
+        NOVA_CHECK(context, mcoArr.Reserve(4));
+        NOVA_CHECK(context, mcoArr.TryPushBack(MoveConstructOnlyItem(5)));
+        NOVA_CHECK(context, mcoArr.TryPushBack(MoveConstructOnlyItem(6)));
+        NOVA_CHECK(context, mcoArr.TryPushBack(MoveConstructOnlyItem(7)));
+        NOVA_CHECK(context, mcoArr.TrySwapRemove(0, sr) && sr.moved && mcoArr.Size() == 2 && mcoArr[0].value == 7);
+
+        SmallVector<MoveConstructOnlyItem, 2> mcoSv(alloc.Context());
+        NOVA_CHECK(context, mcoSv.TryPushBack(MoveConstructOnlyItem(8)));
+        NOVA_CHECK(context, mcoSv.TryPushBack(MoveConstructOnlyItem(9)));
+        NOVA_CHECK(context, mcoSv.TrySwapRemove(0, sr) && sr.moved && mcoSv.Size() == 1 && mcoSv[0].value == 9);
+
+        Queue<MoveConstructOnlyItem, 4> mcoQ;
+        NOVA_CHECK(context, mcoQ.TryWrite(MoveConstructOnlyItem(88)));
+        MoveConstructOnlyItem mcoOut(0);
+        NOVA_CHECK(context, mcoQ.TryRead(mcoOut) && mcoOut.value == 88);
+    }
+    NOVA_CHECK(context, PinnedItem::live == 0 && alloc.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunSequenceTests(TestContext& context) {
@@ -715,6 +1182,10 @@ void RunSequenceTests(TestContext& context) {
     RunCase(context, "ARR-04 SmallVector inline/heap transition and rollback", SmallVectorInlineHeapTransitionAndRollback);
     RunCase(context, "ARR-07 Queue logical 5 / physical 8 wrap and batch", QueueLogical5Physical8WrapAndBatch);
     RunCase(context, "ARR-06 Snapshot writer/reader separation", SnapshotWriterReaderSeparation);
+    RunCase(context, "SEQ/ARR self-nested UAF protection, union Result, memcpy and range-for",
+            SelfNestedAssignmentAndRangeIterators);
+    RunCase(context, "SEQ/ARR constrained traits, Optional::Make, Pinned/CopyOnly/MoveConstructOnly",
+            ValueSemanticsConstraintsAndSpecialTypes);
 }
 
 } // namespace nova::test

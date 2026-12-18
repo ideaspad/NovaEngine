@@ -4,8 +4,8 @@ Run from GameEngine root with Python 3.11+:
     python -B tests/check02_asset_evict/verify.py
 
 Defaults:
-    --output         C:/AA/.temp/NovaEngine/m5_check02
-    --toolchain-root $NOVA_TOOLCHAIN_ROOT or C:/AA/.temp/NovaEngine/TASK-008-03/toolchain
+    --output         $TEMP/nova-check02-asset-evict
+    --toolchain-root $NOVA_TOOLCHAIN_ROOT (or PATH / host dotnet Emscripten)
 """
 
 from __future__ import annotations
@@ -18,14 +18,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/m5_check02")
-DEFAULT_TOOLCHAIN = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-check02-asset-evict"
+DEFAULT_TOOLCHAIN = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
 
 OWN_FLAGS_RELEASE = ("-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions")
 OWN_FLAGS_SAN = ("-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions")
@@ -70,7 +71,10 @@ def parse_kv(line: str) -> dict[str, str]:
 def resolve_toolchain(tc_arg: Path | None) -> dict[str, Path | str | None]:
     raw = tc_arg or Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", str(DEFAULT_TOOLCHAIN)))
     tc = raw.resolve() if raw.exists() else None
-    tools: dict[str, Path | str | None] = {"root": tc}
+    tools: dict[str, Path | str | None] = {"root": tc, "using_dotnet": None, "dotnet_sdk": None, "dotnet_py": None}
+    dotnet_sdk = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+    dotnet_cache = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+    dotnet_py = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
     if tc is not None:
         ninja = tc / "ninja.exe"
         em_dir = tc / "emsdk/install/emscripten"
@@ -89,14 +93,40 @@ def resolve_toolchain(tc_arg: Path | None) -> dict[str, Path | str | None]:
             em_cache_seed=em_cache_seed if em_cache_seed.is_dir() else None,
         )
     else:
-        tools.update(
-            llvm_nm=Path(shutil.which("llvm-nm") or "llvm-nm"),
-            ninja=Path(shutil.which("ninja") or "ninja"),
-            emxx=Path(shutil.which("em++") or "em++"),
-            emcmake=Path(shutil.which("emcmake") or "emcmake"),
-            em_config=None,
-            em_cache_seed=None,
-        )
+        emxx_path = shutil.which("em++")
+        if emxx_path:
+            tools.update(
+                llvm_nm=Path(shutil.which("llvm-nm") or "llvm-nm"),
+                ninja=Path(shutil.which("ninja") or "ninja"),
+                emxx=Path(emxx_path),
+                emcmake=Path(shutil.which("emcmake") or "emcmake"),
+                em_config=None,
+                em_cache_seed=None,
+            )
+        elif (dotnet_sdk / "emscripten" / "em++.bat").is_file():
+            tools.update(
+                llvm_nm=dotnet_sdk / "bin" / "llvm-nm.exe",
+                ninja=Path(shutil.which("ninja") or "ninja"),
+                emxx=dotnet_sdk / "emscripten" / "em++.bat",
+                emcmake=dotnet_sdk / "emscripten" / "emcmake.bat",
+                em_config=None,
+                em_cache_seed=dotnet_cache if dotnet_cache.is_dir() else None,
+                using_dotnet="1",
+                dotnet_sdk=dotnet_sdk,
+                dotnet_py=dotnet_py if dotnet_py.is_file() else None,
+            )
+        else:
+            tools.update(
+                llvm_nm=Path(shutil.which("llvm-nm") or "llvm-nm"),
+                ninja=Path(shutil.which("ninja") or "ninja"),
+                emxx=Path(shutil.which("em++") or "em++"),
+                emcmake=Path(shutil.which("emcmake") or "emcmake"),
+                em_config=None,
+                em_cache_seed=None,
+            )
+    nova_tc_bin = Path.home() / ".nova_toolchains" / "bin"
+    if not Path(str(tools["ninja"])).is_file() and (nova_tc_bin / "ninja.exe").is_file():
+        tools["ninja"] = nova_tc_bin / "ninja.exe"
     tools["cmake"] = Path(shutil.which("cmake") or "cmake")
     tools["node"] = Path(shutil.which("node") or "node")
     return tools
@@ -105,33 +135,51 @@ def resolve_toolchain(tc_arg: Path | None) -> dict[str, Path | str | None]:
 def prepare_env(out: Path, tools: dict) -> dict[str, str]:
     tmp_dir = out / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    env_em_cache = os.environ.get("EM_CACHE", "").strip()
-    if env_em_cache:
+    env = dict(os.environ)
+    env_em_cache = env.get("EM_CACHE", "").strip()
+    em_cache_prebuilt_san = bool(
+        env_em_cache
+        and all(
+            (Path(env_em_cache) / "sysroot" / "lib" / "wasm32-emscripten" / lib).is_file()
+            for lib in ("libasan_rt.a", "libubsan_rt.a", "libc-asan.a")
+        )
+    )
+    seed = tools.get("em_cache_seed")
+    readonly_hint = False
+    if em_cache_prebuilt_san:
         em_cache = Path(env_em_cache).resolve()
         require(not em_cache.is_relative_to(ROOT), f"EM_CACHE must be outside repository: {em_cache}")
     else:
-        em_cache = out / "em_cache"
-    seed = tools.get("em_cache_seed")
-    if not (em_cache / "sysroot_install.stamp").is_file():
-        if seed is not None and Path(seed).is_dir():
-            em_cache.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(
-                seed,
-                em_cache,
-                dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("*.lock", "cache.lock"),
-            )
+        frozen = env.pop("EM_FROZEN_CACHE", None)
+        readonly_hint = bool(
+            env_em_cache
+            and (frozen == "1" or "program files" in env_em_cache.lower() or not os.access(env_em_cache, os.W_OK))
+        )
+        if env_em_cache and not readonly_hint:
+            em_cache = Path(env_em_cache).resolve()
+            require(not em_cache.is_relative_to(ROOT), f"EM_CACHE must be outside repository: {em_cache}")
         else:
+            if env_em_cache and Path(env_em_cache).is_dir() and seed is None:
+                seed = Path(env_em_cache)
+            em_cache = out / "em_cache"
+        if not (em_cache / "sysroot_install.stamp").is_file():
             em_cache.mkdir(parents=True, exist_ok=True)
+            if seed is not None and Path(seed).is_dir():
+                for item_name in ("sysroot", "symbol_lists", "sanity.txt", "sysroot_install.stamp"):
+                    src_item = Path(seed) / item_name
+                    dst_item = em_cache / item_name
+                    if src_item.is_dir():
+                        shutil.copytree(src_item, dst_item, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock", "cache.lock"))
+                    elif src_item.is_file():
+                        shutil.copy2(src_item, dst_item)
 
-    env = dict(os.environ)
     env["TEMP"] = str(tmp_dir)
     env["TMP"] = str(tmp_dir)
     env["TMPDIR"] = str(tmp_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["EM_CACHE"] = str(em_cache)
-    if tools.get("em_config") is not None:
-        env["EM_CONFIG"] = str(tools["em_config"])
+    if tools.get("dotnet_py") is not None:
+        env["EMSDK_PYTHON"] = str(tools["dotnet_py"])
 
     # Prepend toolchain bin directories so CMake/Ninja/emcmake find exact binaries.
     extra_paths = []
@@ -143,6 +191,34 @@ def prepare_env(out: Path, tools: dict) -> dict[str, str]:
                 extra_paths.append(d)
     if extra_paths:
         env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+
+    if tools.get("using_dotnet") and tools.get("dotnet_sdk") is not None:
+        dotnet_sdk = Path(tools["dotnet_sdk"])
+        node_js = shutil.which("node", path=env.get("PATH")) or "node"
+        cfg_path = out / "emconfig_writable.py"
+        cfg_path.write_text(
+            f"LLVM_ROOT = r'{dotnet_sdk / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dotnet_sdk}'\n"
+            f"NODE_JS = r'{node_js}'\n"
+            f"CACHE = r'{em_cache}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(cfg_path)
+    else:
+        em_cfg_src = Path(tools["em_config"]) if tools.get("em_config") is not None else (
+            Path(env["EM_CONFIG"]) if env.get("EM_CONFIG", "").strip() else None
+        )
+        if em_cfg_src is not None and em_cfg_src.is_file():
+            cfg_text = em_cfg_src.read_text(encoding="utf-8", errors="replace")
+            if "FROZEN_CACHE" in cfg_text or readonly_hint:
+                lines = [ln for ln in cfg_text.splitlines() if "FROZEN_CACHE" not in ln and not ln.strip().startswith("CACHE")]
+                lines.append(f"CACHE = r'{em_cache}'")
+                cfg_path = out / "emconfig_writable.py"
+                cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                env["EM_CONFIG"] = str(cfg_path)
+            else:
+                env["EM_CONFIG"] = str(em_cfg_src)
+
     return env
 
 
@@ -281,7 +357,7 @@ def build_config(out: Path, name: str, sanitizer: str, tools: dict, env: dict) -
         cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
     if not (bdir / "build.ninja").is_file():
         invoke(log_dir, "configure", *cmake_cmd, cwd=bdir, env=env)
-    invoke(log_dir, "build", tools["cmake"], "--build", bdir, "--parallel", "6", cwd=bdir, env=env)
+    invoke(log_dir, "build", tools["cmake"], "--build", bdir, "--parallel", env.get("CMAKE_BUILD_PARALLEL_LEVEL", "6"), cwd=bdir, env=env)
 
     # Verify compile_commands.json flags on our own TU.
     db = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
@@ -299,11 +375,16 @@ def build_config(out: Path, name: str, sanitizer: str, tools: dict, env: dict) -
     require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
 
     imports = []
+    asset_links = (bdir / "asset" / "asset_links.txt").read_text(encoding="utf-8").strip()
+    require(
+        asset_links == "nova_foundation",
+        f"{name}: nova_asset core dependency inversion regression (expected 'nova_foundation', got {asset_links!r})",
+    )
     if not sanitizer:
         for lib_rel in ("asset/libnova_asset.a", "libnova_foundation.a"):
             syms, _ = invoke(log_dir, Path(lib_rel).stem + "_nm", tools["llvm_nm"], "-C", bdir / lib_rel, env=env)
             require(
-                not re.search(r"std::(vector|basic_string|map|unordered_map|set|function|shared_ptr)<", syms.stdout),
+                not re.search(r"std::(?:__\w+::)?(vector|basic_string|map|unordered_map|set|function|shared_ptr|unique_ptr)<", syms.stdout),
                 f"{name}: STL symbol leaked into {lib_rel}",
             )
 
@@ -380,11 +461,21 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), f"Output must be out-of-tree: {out}")
+    require(not out.is_relative_to(ROOT), f"Output must be out-of-tree: {out}")
     out.mkdir(parents=True, exist_ok=True)
 
     tools = resolve_toolchain(args.toolchain_root)
     env = prepare_env(out, tools)
+
+    missing_tools = [
+        k for k in ("emxx", "emcmake", "llvm_nm", "cmake", "ninja", "node")
+        if not (isinstance(tools.get(k), Path) and tools[k].is_file())
+        and shutil.which(str(tools.get(k) or k), path=env.get("PATH")) is None
+    ]
+    require(
+        not missing_tools,
+        f"Missing required host tools: {', '.join(missing_tools)} (set NOVA_TOOLCHAIN_ROOT or install tools)",
+    )
 
     # Record tool versions.
     log_meta = out / "logs" / "meta"

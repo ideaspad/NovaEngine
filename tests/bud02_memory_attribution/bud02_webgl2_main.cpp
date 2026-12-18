@@ -157,7 +157,6 @@ extern "C" int bud02_run() {
                                                strlen(nova::runtime2d::shaders::kMeshFsGlsl));
     hooks.shaders.entryVs = "main";
     hooks.shaders.entryFs = "main";
-    hooks.shaders.flipV = true;
     hooks.nowUs = &GlNowUs;
     hooks.openDevice = &GlOpenDevice;
     hooks.closeDevice = &GlCloseDevice;

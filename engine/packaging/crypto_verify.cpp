@@ -127,7 +127,7 @@ public:
                 m_bufLen = 0;
             }
         }
-        while (offset + 128u <= size) {
+        while (size - offset >= 128u) {
             TransformBlock(data + offset);
             offset += 128u;
         }
@@ -447,7 +447,23 @@ void PointScalarBase(Gf p[4], const uint8_t s[32]) noexcept {
     PointScalarMult(p, q, s);
 }
 
+[[nodiscard]] bool IsCanonicalY(const uint8_t p[32]) noexcept {
+    // Field prime p = 2^255 - 19 -> little-endian [0xed, 0xff, ..., 0xff, 0x7f].
+    if ((p[31] & 0x7fu) != 0x7fu) {
+        return true;
+    }
+    for (size_t i = 1; i < 31; ++i) {
+        if (p[i] != 0xffu) {
+            return true;
+        }
+    }
+    return p[0] < 0xedu;
+}
+
 bool PointUnpackNeg(Gf r[4], const uint8_t p[32]) noexcept {
+    if (!IsCanonicalY(p)) {
+        return false;
+    }
     Gf t{};
     Gf chk{};
     Gf num{};
@@ -485,8 +501,12 @@ bool PointUnpackNeg(Gf r[4], const uint8_t p[32]) noexcept {
     if (GfNotEqual(chk, num) != 0) {
         return false;
     }
+    const uint8_t signBit = static_cast<uint8_t>((p[31] >> 7u) & 1u);
+    if (GfNotEqual(r[0], kGf0) == 0 && signBit == 1u) {
+        return false;
+    }
 
-    if (GfParity(r[0]) == ((p[31] >> 7u) & 1u)) {
+    if (GfParity(r[0]) == signBit) {
         GfSub(r[0], kGf0, r[0]);
     }
     GfMul(r[3], r[0], r[1]);
@@ -650,7 +670,7 @@ void Sha256Hasher::Update(const void* data, size_t size) noexcept {
             m_bufferLen = 0;
         }
     }
-    while (offset + 64u <= size) {
+    while (size - offset >= 64u) {
         TransformBlock(bytes + offset);
         offset += 64u;
     }
@@ -701,7 +721,10 @@ void FormatDigestHex(const Digest32& digest, char outHex[65]) noexcept {
 }
 
 bool ParseHexBytes(StringView hex, uint8_t* outBytes, size_t expectedByteCount) noexcept {
-    if (outBytes == nullptr || hex.Size() != expectedByteCount * 2u) {
+    if (outBytes == nullptr || expectedByteCount > (SIZE_MAX / 2u) || hex.Size() != expectedByteCount * 2u) {
+        return false;
+    }
+    if (expectedByteCount > 0 && hex.Data() == nullptr) {
         return false;
     }
     for (size_t i = 0; i < expectedByteCount; ++i) {
@@ -729,6 +752,34 @@ bool ConstantTimeEquals(const uint8_t* lhs, const uint8_t* rhs, size_t length) n
     return diff == 0;
 }
 
+namespace {
+
+bool Sha512SinkAdapter(void* sinkCtx, const uint8_t* data, size_t size) noexcept {
+    auto* hasher = static_cast<Sha512Hasher*>(sinkCtx);
+    if (size > 0 && data == nullptr) {
+        return false;
+    }
+    hasher->Update(data, size);
+    return true;
+}
+
+bool Ed25519FinishVerify(const Gf negA[4], const Signature64& signature, const Digest64& hFull) noexcept {
+    uint8_t hReduced[32]{};
+    ReduceModL(hReduced, hFull.bytes);
+
+    Gf p[4]{};
+    Gf sb[4]{};
+    PointScalarMult(p, negA, hReduced);
+    PointScalarBase(sb, signature.bytes + 32);
+    PointAdd(p, sb);
+
+    uint8_t checkR[32]{};
+    PointPack(checkR, p);
+    return ConstantTimeEquals(checkR, signature.bytes, 32);
+}
+
+} // namespace
+
 bool Ed25519Verify(const PublicKey32& publicKey,
                    Span<const uint8_t> message,
                    const Signature64& signature) noexcept {
@@ -743,21 +794,32 @@ bool Ed25519Verify(const PublicKey32& publicKey,
     hasher.Update(signature.bytes, 32);
     hasher.Update(publicKey.bytes, 32);
     if (!message.IsEmpty()) {
+        if (message.Data() == nullptr) {
+            return false;
+        }
         hasher.Update(message.Data(), message.Size());
     }
-    const Digest64 hFull = hasher.Finalize();
-    uint8_t hReduced[32]{};
-    ReduceModL(hReduced, hFull.bytes);
+    return Ed25519FinishVerify(negA, signature, hasher.Finalize());
+}
 
-    Gf p[4]{};
-    Gf sb[4]{};
-    PointScalarMult(p, negA, hReduced);
-    PointScalarBase(sb, signature.bytes + 32);
-    PointAdd(p, sb);
-
-    uint8_t checkR[32]{};
-    PointPack(checkR, p);
-    return ConstantTimeEquals(checkR, signature.bytes, 32);
+bool Ed25519VerifyFed(const PublicKey32& publicKey,
+                      const Signature64& signature,
+                      ByteFeedFn feedFn,
+                      void* userCtx) noexcept {
+    if (feedFn == nullptr || !IsScalarCanonical(signature.bytes + 32)) {
+        return false;
+    }
+    Gf negA[4]{};
+    if (!PointUnpackNeg(negA, publicKey.bytes)) {
+        return false;
+    }
+    Sha512Hasher hasher;
+    hasher.Update(signature.bytes, 32);
+    hasher.Update(publicKey.bytes, 32);
+    if (!feedFn(userCtx, &Sha512SinkAdapter, &hasher)) {
+        return false;
+    }
+    return Ed25519FinishVerify(negA, signature, hasher.Finalize());
 }
 
 void ReleaseKeyRing::Reset() noexcept {
@@ -838,19 +900,48 @@ bool ReleaseKeyRing::IsContentRevoked(const Digest32& contentDigest) const noexc
     return false;
 }
 
+const KeyRingEntry* ReleaseKeyRing::FindKey(uint32_t keyId) const noexcept {
+    for (size_t i = 0; i < m_keyCount; ++i) {
+        if (m_keys[i].keyId == keyId && m_keys[i].active) {
+            return &m_keys[i];
+        }
+    }
+    return nullptr;
+}
+
 KeyVerifyStatus ReleaseKeyRing::VerifyDetached(uint32_t keyId,
                                                Span<const uint8_t> message,
                                                const Signature64& signature) const noexcept {
-    for (size_t i = 0; i < m_keyCount; ++i) {
-        if (m_keys[i].keyId == keyId && m_keys[i].active) {
-            if (m_keys[i].revoked) {
-                return KeyVerifyStatus::KeyRevoked;
-            }
-            return Ed25519Verify(m_keys[i].publicKey, message, signature) ? KeyVerifyStatus::Ok
-                                                                          : KeyVerifyStatus::InvalidSignature;
-        }
+    const KeyRingEntry* entry = FindKey(keyId);
+    if (entry == nullptr) {
+        return KeyVerifyStatus::UnknownKey;
     }
-    return KeyVerifyStatus::UnknownKey;
+    if (entry->revoked) {
+        return KeyVerifyStatus::KeyRevoked;
+    }
+    return Ed25519Verify(entry->publicKey, message, signature) ? KeyVerifyStatus::Ok
+                                                               : KeyVerifyStatus::InvalidSignature;
+}
+
+KeyVerifyStatus ReleaseKeyRing::VerifyDetachedFed(uint32_t keyId,
+                                                  const Signature64& signature,
+                                                  ByteFeedFn feedFn,
+                                                  void* userCtx,
+                                                  uint32_t* outMinSecurityVersion) const noexcept {
+    const KeyRingEntry* entry = FindKey(keyId);
+    if (entry == nullptr) {
+        return KeyVerifyStatus::UnknownKey;
+    }
+    if (entry->revoked) {
+        return KeyVerifyStatus::KeyRevoked;
+    }
+    if (!Ed25519VerifyFed(entry->publicKey, signature, feedFn, userCtx)) {
+        return KeyVerifyStatus::InvalidSignature;
+    }
+    if (outMinSecurityVersion != nullptr) {
+        *outMinSecurityVersion = entry->minSecurityVersion;
+    }
+    return KeyVerifyStatus::Ok;
 }
 
 } // namespace nova::pkg

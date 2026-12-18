@@ -82,13 +82,29 @@ class IndustrialTests(unittest.TestCase):
 
     def test_soak_profiles(self):
         signature = dict(checks="2", overall_sha256="abc")
+        s2 = dict(rounds="100", delta_steady_bytes="0", delta_steady_blocks="0",
+                  monotonic_growth_rounds="0", max_post_teardown_bytes="0", tracker_leaks="0", exit_live_bytes="0")
+        s4 = dict(frames="70000", steady_rebuilds="0", max_gen="65535", rollover_cycle="65536",
+                  first_slot="0", post_rollover_slot="1", stale_checked="30", stale_rejected="30",
+                  stale_false_hits="0", cross_epoch_rejected="1", tracker_leaks="0",
+                  tracker_delta_bytes="0", tracker_delta_blocks="0", exit_live_bytes="0")
         data = dict(status="PASS", cross_target_parity=True, parity_signature=signature,
                     sanitizer_selfcheck=sanitizers(),
-                    profiles={p: dict(suites=dict(NOVA_SOAK_2D_LIFECYCLE_PASS=dict(failures="0", leaks="0",
-                                                                                  **signature))) for p in WASM32})
+                    profiles={p: dict(suites=dict(
+                        SUITE_S2_ZERO_GROWTH=dict(s2),
+                        SUITE_S4_EXT_VIEW_GEN_TRACKER=dict(s4),
+                        NOVA_SOAK_2D_LIFECYCLE_PASS=dict(failures="0", leaks="0", **signature),
+                    )) for p in WASM32})
         self.check("soak_2d_lifecycle", data, "PASS soak_2d_lifecycle",
                    lambda d: d["profiles"].pop("wasm32_ubsan"),
-                   lambda d: d["profiles"]["wasm32_asan"]["suites"]["NOVA_SOAK_2D_LIFECYCLE_PASS"].update(leaks="1"))
+                   lambda d: d["profiles"]["wasm32_asan"]["suites"]["NOVA_SOAK_2D_LIFECYCLE_PASS"].update(leaks="1"),
+                   lambda d: d["profiles"]["wasm32_asan"]["suites"].pop("SUITE_S2_ZERO_GROWTH"),
+                   lambda d: d["profiles"]["wasm32_ubsan"]["suites"].pop("SUITE_S4_EXT_VIEW_GEN_TRACKER"),
+                   lambda d: d["profiles"]["wasm32_release"]["suites"]["SUITE_S2_ZERO_GROWTH"].pop("tracker_leaks"),
+                   lambda d: d["profiles"]["wasm32_release"]["suites"]["SUITE_S2_ZERO_GROWTH"].update(monotonic_growth_rounds="1"),
+                   lambda d: d["profiles"]["wasm32_release"]["suites"]["SUITE_S4_EXT_VIEW_GEN_TRACKER"].update(frames="69999"),
+                   lambda d: d["profiles"]["wasm32_release"]["suites"]["SUITE_S4_EXT_VIEW_GEN_TRACKER"].update(stale_false_hits="1"),
+                   lambda d: d["profiles"]["wasm32_release"]["suites"]["SUITE_S4_EXT_VIEW_GEN_TRACKER"].update(tracker_leaks="1"))
 
     def test_container_profiles_and_all_seven_live_controls(self):
         run = dict(checks=788, overall_hash="abc",

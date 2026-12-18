@@ -2152,6 +2152,57 @@ PAL_NOINLINE ReasonMergeSuiteResult RunReasonMergeSuite(TrackedAllocator& alloc)
         PAL_CHECK(s, rotGen == 2 && host.releases == 5 && !host.Paused() && host.Lifecycle().SurfaceAvailable(),
                   "OnSurfaceChanged bumps surfaceGeneration and cancels active capture without pausing");
 
+        // First-frame redraw gate before releasing input (RUNTIME_INTEGRATION.md):
+        // - BeginAwaitingFirstFrame blocks both gameplay and UI input until exact (frameId, devGen, surfGen) matches.
+        // - Wrong frameId, stale gen, surface change, or active suspend reason MUST keep input blocked.
+        host.Lifecycle().BeginAwaitingFirstFrame(101u);
+        PAL_CHECK(s, host.Lifecycle().IsAwaitingFirstFrame() && host.Lifecycle().PendingFirstFrameId() == 101u &&
+                         !host.Lifecycle().CanAcceptGameplayInput() && !host.Lifecycle().CanAcceptUiInput(),
+                  "Awaiting first frame blocks both gameplay and UI input");
+        const uint64_t revBeforeConfirm = host.Revision();
+        const uint64_t devGenNow = host.Lifecycle().DeviceGeneration();
+        const uint64_t surfGenNow = host.Lifecycle().SurfaceGeneration();
+        // Wrong frameId / deviceGen / surfaceGen rejected.
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(100u, devGenNow, surfGenNow).becameRunning &&
+                         host.Lifecycle().IsAwaitingFirstFrame(),
+                  "Wrong frameId cannot unlock first-frame gate");
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(101u, devGenNow + 1u, surfGenNow).becameRunning &&
+                         host.Lifecycle().IsAwaitingFirstFrame(),
+                  "Wrong deviceGeneration cannot unlock first-frame gate");
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(101u, devGenNow, surfGenNow + 1u).becameRunning &&
+                         host.Lifecycle().IsAwaitingFirstFrame(),
+                  "Wrong surfaceGeneration cannot unlock first-frame gate");
+        // Surface resize during redraw invalidates pending attempt 101!
+        const uint64_t rotGen2 = host.Lifecycle().OnSurfaceChanged(&host);
+        PAL_CHECK(s, rotGen2 == surfGenNow + 1u && host.Lifecycle().PendingFirstFrameId() == 0u &&
+                         host.Lifecycle().IsAwaitingFirstFrame(),
+                  "OnSurfaceChanged invalidates in-flight first-frame attempt");
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(101u, devGenNow, rotGen2).becameRunning &&
+                         host.Lifecycle().IsAwaitingFirstFrame(),
+                  "Stale pre-resize frameId cannot unlock first-frame gate");
+        // Register new attempt 102 while Blur is active -> blocked until Blur clears!
+        host.Lifecycle().BeginAwaitingFirstFrame(102u);
+        (void)host.SetSuspendReason(pal::SuspendReason::Blur, true);
+        PAL_CHECK(s, !host.Lifecycle().ConfirmFirstFrame(102u, devGenNow, rotGen2).becameRunning &&
+                         host.Lifecycle().IsAwaitingFirstFrame(),
+                  "HostBlocked prevents confirming first frame");
+        (void)host.SetSuspendReason(pal::SuspendReason::Blur, false);
+        const pal::LifecycleTransition firstDone = host.Lifecycle().ConfirmFirstFrame(102u, devGenNow, rotGen2);
+        PAL_CHECK(s, firstDone.becameRunning && firstDone.effectivePauseChanged &&
+                         !host.Lifecycle().IsAwaitingFirstFrame() &&
+                         host.Lifecycle().CanAcceptGameplayInput() && host.Lifecycle().CanAcceptUiInput() &&
+                         host.Revision() > revBeforeConfirm,
+                  "Matching first-frame confirmation unlocks input and bumps clock revision");
+        // ConfirmFirstFrame under manual pause unlocks UI input without claiming effectivePauseChanged/becameRunning.
+        (void)host.Lifecycle().SetManualPaused(true);
+        host.Lifecycle().BeginAwaitingFirstFrame(103u);
+        const pal::LifecycleTransition manualFirstDone = host.Lifecycle().ConfirmFirstFrame(103u, devGenNow, rotGen2);
+        PAL_CHECK(s, !manualFirstDone.effectivePauseChanged && !manualFirstDone.becameRunning &&
+                         !host.Lifecycle().IsAwaitingFirstFrame() && host.Lifecycle().CanAcceptUiInput() &&
+                         !host.Lifecycle().CanAcceptGameplayInput() && host.Paused(),
+                  "ConfirmFirstFrame while manually paused keeps effectivePauseChanged=false and unlocks UI");
+        (void)host.Lifecycle().SetManualPaused(false);
+
         s.hash.MixU64(host.Revision());
         s.hash.MixU64(host.releases);
         s.hash.MixU64(host.Lifecycle().DeviceGeneration());
@@ -2578,12 +2629,50 @@ PAL_NOINLINE void RunAsyncSlots8E(TrackedAllocator& alloc, SuiteCounters& s, Asy
         PAL_CHECK(s, afterRestart.IsOk() && afterRestart.Value().session == 2 &&
                          afterRestart.Value().request > seqBeforeRestart,
                   "8E post-restart read on same path accepted with new session & higher request ID");
+        PAL_CHECK(s, queue.IsInFlight(afterRestart.Value()) &&
+                         queue.ValidateProducerTicket(afterRestart.Value(), 3).IsOk() &&
+                         queue.ValidateProducerTicket(afterRestart.Value(), 4).Code() == ErrorCode::OutOfCapacity,
+                  "8E ValidateProducerTicket checks InFlight state and declaredBytes cap");
         PAL_CHECK(s, queue.CompleteFromProducer(afterRestart.Value(), MakeBytesResult(alloc.Context(), {preBytes, 3})),
                   "8E post-restart producer complete");
+        PAL_CHECK(s, !queue.IsInFlight(afterRestart.Value()) &&
+                         queue.ValidateProducerTicket(afterRestart.Value(), 3).Code() == ErrorCode::NotFound,
+                  "8E completed ticket no longer passes ValidateProducerTicket");
         queue.Pump();
         PAL_CHECK(s, s2Ledger.invoked == 1 && s2Ledger.lastCode == ErrorCode::Ok && s2Ledger.lastBytesSize == 3 &&
                          s2Ledger.lastTicket == afterRestart.Value() && s1Ledger.invoked == 0 && queue.IsDrained(),
                   "8E post-restart read on same path delivers exact bytes once");
+
+        // Verify declaredBytes == 0 still enforces maxInFlightBytes budget (PAL §4.1.1).
+        {
+            pal::AsyncReadConfig budgetCfg{};
+            budgetCfg.maxInFlightBytes = 16;
+            Unique<pal::AsyncReadQueue> bqPtr =
+                MakeUnique<pal::AsyncReadQueue>(alloc.Context(), alloc.Context(), budgetCfg);
+            PAL_CHECK(s, static_cast<bool>(bqPtr), "8E allocate budgeted AsyncReadQueue");
+            if (bqPtr) {
+                pal::AsyncReadQueue& bq = *bqPtr;
+                CallbackLedger bLedger;
+                Result<pal::Ticket> zt = bq.ReadFileAsync("res://fixture", bLedger.MakeCallback());
+                PAL_CHECK(s, zt.IsOk(), "8E declaredBytes=0 submit accepted");
+                PAL_CHECK(s, bq.ValidateProducerTicket(zt.Value(), 16).IsOk() &&
+                                 bq.ValidateProducerTicket(zt.Value(), 17).Code() == ErrorCode::OutOfCapacity,
+                          "8E declaredBytes=0 ValidateProducerTicket enforces maxInFlightBytes");
+                // SetOwner(..., retireExisting=false) makes IsInFlight match ValidateProducerTicket (both reject stale owner).
+                bq.SetOwner(99, 99, 1, false);
+                PAL_CHECK(s, !bq.IsInFlight(zt.Value()) &&
+                                 bq.ValidateProducerTicket(zt.Value(), 8).Code() == ErrorCode::InvalidState,
+                          "8E IsInFlight and ValidateProducerTicket both reject stale owner");
+                bq.SetOwner(1, 1, 1, false);
+                PAL_CHECK(s, bq.IsInFlight(zt.Value()), "8E restoring owner restores IsInFlight");
+                uint8_t tooBig[20]{};
+                PAL_CHECK(s, bq.CompleteFromProducer(zt.Value(), MakeBytesResult(alloc.Context(), {tooBig, 20})),
+                          "8E declaredBytes=0 oversized payload moves to Ready with OutOfCapacity");
+                bq.Pump();
+                PAL_CHECK(s, bLedger.invoked == 1 && bLedger.lastCode == ErrorCode::OutOfCapacity && bq.IsDrained(),
+                          "8E declaredBytes=0 oversized payload delivered OutOfCapacity and drained");
+            }
+        }
 
         // Also test HeadlessHost BeginShutdown -> Restart -> same path readable!
         pal::HeadlessHost host;

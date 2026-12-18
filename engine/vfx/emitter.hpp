@@ -81,6 +81,23 @@ enum class CanvasTarget : uint8_t {
     ScreenCanvas = 1,
 };
 
+// Unified 2D draw-order mode matching Renderer2D DrawGroupMode without Renderer2D header dependency.
+// Auto preserves legacy `sortBackToFront ? TransparentDepthBackToFront : NormalPainterOrder`.
+enum class DrawOrderMode : uint8_t {
+    Auto = 0,
+    NormalPainterOrder = 1,
+    TransparentDepthBackToFront = 2,
+    ExplicitDepthOpaqueFrontToBack = 3,
+    LocalYSort = 4,
+};
+
+// Deterministic curve interpolation modes for Size/Color/Alpha blend curves.
+enum class CurveInterpMode : uint8_t {
+    Linear = 0,
+    Step = 1,
+    SmoothStep = 2,
+};
+
 // Pure data descriptor for one output attached to an emitter (zero Renderer2D dependency).
 struct OutputConfig {
     OutputType type = OutputType::CanvasQuad;
@@ -89,13 +106,14 @@ struct OutputConfig {
     rhi::SamplerHandle sampler{};
     rhi::RenderPipelineHandle pipeline{};
     uint32_t materialBindingId = 0u;
-    uint8_t blendMode = 0u; // Matches Renderer2D BlendMode2D (0=Alpha, 1=Opaque, 2=Additive, ...)
+    uint8_t blendMode = 0u; // Matches BlendMode & Renderer2D BlendMode2D (0=Alpha..4=Multiply)
     int16_t sortingLayer = 0;
     int16_t zIndex = 0;
     uint32_t groupOrder = 0u;
     float zDepth = 0.0f;
     bool sortBackToFront = true;
     bool isOpaque = false;
+    DrawOrderMode drawOrderMode = DrawOrderMode::Auto;
 };
 
 struct BurstEntry {
@@ -127,6 +145,7 @@ struct SizeKey {
 struct SizeOverLifeConfig {
     FixedArray<SizeKey, kMaxCurveKeys> keys{};
     uint32_t keyCount = 0u;
+    CurveInterpMode interpMode = CurveInterpMode::Linear;
 };
 
 struct ColorKey {
@@ -137,6 +156,18 @@ struct ColorKey {
 struct ColorOverLifeConfig {
     FixedArray<ColorKey, kMaxCurveKeys> keys{};
     uint32_t keyCount = 0u;
+    CurveInterpMode interpMode = CurveInterpMode::Linear;
+};
+
+struct AlphaKey {
+    float t = 0.0f;     // Normalized age in [0, 1]
+    float alpha = 1.0f; // Scalar opacity multiplier in [0, 1]
+};
+
+struct AlphaOverLifeConfig {
+    FixedArray<AlphaKey, kMaxCurveKeys> keys{};
+    uint32_t keyCount = 0u;
+    CurveInterpMode interpMode = CurveInterpMode::Linear;
 };
 
 struct SubUvConfig {
@@ -157,6 +188,7 @@ struct RibbonTrailConfig {
     uint32_t colorStartRGBA = 0xFFFFFFFFu;
     uint32_t colorEndRGBA = 0x00FFFFFFu;
     float zDepth = 0.0f;
+    AlphaOverLifeConfig alphaOverLife{};
 };
 
 struct SimulationConfig {
@@ -201,6 +233,7 @@ struct EmitterDesc {
     float drag = 0.0f;              // Semi-implicit drag coefficient (>= 0)
     SizeOverLifeConfig sizeOverLife{};
     ColorOverLifeConfig colorOverLife{};
+    AlphaOverLifeConfig alphaOverLife{};
     SubUvConfig subUv{};
     RibbonTrailConfig ribbon{};
 
@@ -261,10 +294,12 @@ private:
 // Pure IEEE-754 float32 sin/cos approximation bit-identical across x64 & wasm32 (-ffp-contract=off).
 void DeterministicSinCos(float radians, float& outSin, float& outCos) noexcept;
 
-// Deterministic curve evaluators for SizeOverLife and ColorOverLife.
+// Deterministic curve evaluators for SizeOverLife, ColorOverLife, and AlphaOverLife (blend curves).
 [[nodiscard]] Vec2 EvaluateSizeOverLife(const SizeOverLifeConfig& curve, float normalizedAge,
                                         Vec2 fallbackSize) noexcept;
 [[nodiscard]] uint32_t EvaluateColorOverLife(const ColorOverLifeConfig& curve, float normalizedAge,
                                              uint32_t fallbackRGBA) noexcept;
+[[nodiscard]] float EvaluateAlphaOverLife(const AlphaOverLifeConfig& curve, float normalizedAge,
+                                          float fallbackAlpha = 1.0f) noexcept;
 
 } // namespace nova::vfx

@@ -10,7 +10,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRS = ("engine/scene",)
-INCLUDES = ("engine/foundation", "engine/platform/core", "engine/kernel/jobs", "engine/kernel/core", *DIRS)
+INCLUDES = ("engine/foundation", *DIRS)
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions"
 WRAPPER = """
 cmake_minimum_required(VERSION 3.22)
@@ -23,14 +23,12 @@ endfunction()
 add_library(nova_foundation STATIC "@ROOT@/engine/foundation/nova_foundation.cpp")
 target_include_directories(nova_foundation PUBLIC "@ROOT@/engine/foundation")
 nova_apply_own_target_options(nova_foundation)
-add_subdirectory("@ROOT@/engine/platform/core" platform)
-add_subdirectory("@ROOT@/engine/kernel" kernel)
 add_subdirectory("@ROOT@/engine/scene" scene)
 """
 FORBIDDEN = re.compile(r"user32|gdi32|vulkan|opengl|webgl|rmlui|d3d(?:9|11|12)|dxgi|"
                        r"winmm|xaudio|dsound|wasapi|webaudio|openal|miniaudio|mmdevapi|glfw|sdl2|"
                        r"dascript|luajit|quickjs|box2d|jolt|bulletphysics|physx|rapier|liblua|libv8|"
-                       r"libgl\b|nova_(?:physics|render|script|ui)|godot|webgpu|metal\.framework", re.I)
+                       r"libgl\b|nova_(?:kernel|jobs|physics|render|script|ui)|godot|webgpu|metal\.framework", re.I)
 IMPORTS = """const fs=require('fs');
 const mod=new WebAssembly.Module(fs.readFileSync(process.argv[1]));
 console.log(JSON.stringify(WebAssembly.Module.imports(mod)))"""
@@ -93,7 +91,7 @@ def build(out, wasm):
     stdout, stderr = run(out, *cmd, timeout=45)
     base.with_suffix(".trace").write_bytes(stdout.encode())
     print(target, name, imports, stderr.strip(), hashlib.sha256(stdout.encode()).hexdigest(), flush=True)
-    if not stdout or "35/35 passed" not in stderr:
+    if not stdout or "40/40 passed" not in stderr:
         raise RuntimeError("incomplete test suite")
     for label in ("trace", "mutant"):
         ticks = [line.split() for line in stdout.splitlines() if line.startswith(label+" ")]
@@ -129,7 +127,6 @@ def first_difference(a, b):
 def snapshot():
     files = [path for d in INCLUDES for path in (ROOT/d).rglob("*")
              if path.suffix in {".cpp", ".hpp", ".py"} or path.name == "CMakeLists.txt"]
-    files.append(ROOT/"engine/kernel/CMakeLists.txt")
     return {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files
             if "foundation" not in path.parts or "tests" not in path.parts}
 
@@ -138,7 +135,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     out = parser.parse_args().output.resolve()
-    if out.is_relative_to(ROOT.parent) or (out.exists() and any(out.iterdir())):
+    if out.is_relative_to(ROOT) or (out.exists() and any(out.iterdir())):
         parser.error("provide a fresh directory outside the repository")
     out.mkdir(parents=True, exist_ok=True)
     os.environ["TEMP"] = os.environ["TMP"] = str(out)

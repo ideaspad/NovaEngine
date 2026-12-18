@@ -6,6 +6,7 @@
 
 #include <asset.hpp>
 #include <backends/null/null_device.hpp>
+#include <hydration.hpp>
 #include <snapshot/snapshot.hpp>
 #include <vfx.hpp>
 #include <world/world.hpp>

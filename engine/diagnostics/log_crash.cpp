@@ -1,6 +1,12 @@
 #include "log_crash.hpp"
 
 #include <string.h>
+#if defined(_MSC_VER)
+#    include <intrin.h>
+#endif
+#if !NOVA_DIAG_IS_SHIPPING
+#    include <stdio.h>
+#endif
 
 #include "hash/hash.hpp"
 
@@ -184,8 +190,8 @@ enum class SecretCategory : uint8_t {
 };
 
 struct KeyPattern {
-    const char* key;
-    SecretCategory category;
+    const char* key = nullptr;
+    SecretCategory category = SecretCategory::None;
     bool supportsAuthSchemes = false;
     bool isCookieHeader = false;
 };
@@ -686,10 +692,39 @@ void CopyCStringBounded(char* dst, size_t dstCap, StringView src) noexcept {
     dst[n] = '\0';
 }
 
+inline void CpuSpinRelax() noexcept {
+#if defined(_MSC_VER)
+#if defined(_M_X64) || defined(_M_IX86)
+    _mm_pause();
+#elif defined(_M_ARM64) || defined(_M_ARM)
+    __yield();
+#else
+    _ReadWriteBarrier();
+#endif
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__GNUC__) || defined(__clang__)
+    asm volatile("" ::: "memory");
+#endif
+}
+
 struct SpinGuard {
     std::atomic<uint32_t>& lock;
     explicit SpinGuard(std::atomic<uint32_t>& target) noexcept : lock(target) {
-        while (lock.exchange(1u, std::memory_order_acquire) != 0u) {
+        uint32_t backoff = 1u;
+        for (;;) {
+            if (lock.load(std::memory_order_relaxed) == 0u &&
+                lock.exchange(1u, std::memory_order_acquire) == 0u) {
+                return;
+            }
+            for (uint32_t i = 0u; i < backoff; ++i) {
+                CpuSpinRelax();
+            }
+            if (backoff < 64u) {
+                backoff <<= 1u;
+            }
         }
     }
     ~SpinGuard() noexcept { lock.store(0u, std::memory_order_release); }
@@ -883,6 +918,22 @@ size_t RedactText(StringView input, char* outBuf, size_t outCapacity, RedactionS
     return w.pos;
 }
 
+#if !NOVA_DIAG_IS_SHIPPING
+void WebDevConsoleLogSink(void* userData, const LogRecord& record) noexcept {
+    (void)userData;
+#    if defined(__EMSCRIPTEN__)
+    const char* line = record.serializedLine;
+    const size_t len = strlen(line);
+    if (len > 0u) {
+        (void)fwrite(line, 1u, len, stderr);
+        (void)fputc('\n', stderr);
+    }
+#    else
+    (void)record;
+#    endif
+}
+#endif
+
 void StructuredLogger::Reset() noexcept {
     SpinGuard guard(m_lock);
     for (size_t i = 0; i < kRateLimitSlots; ++i) {
@@ -917,133 +968,180 @@ RateLimitConfig StructuredLogger::GetRateLimitConfig() const noexcept {
     return m_rateLimit;
 }
 
+void StructuredLogger::SetSink(LogSinkFn sink, void* userData) noexcept {
+    SpinGuard guard(m_lock);
+    m_sink = sink;
+    m_sinkUserData = userData;
+}
+
+void StructuredLogger::SetWebConsoleSinkEnabled(bool enabled) noexcept {
+#if !NOVA_DIAG_IS_SHIPPING
+    SpinGuard guard(m_lock);
+    m_webConsoleSinkEnabled = enabled;
+#else
+    (void)enabled;
+#endif
+}
+
+bool StructuredLogger::IsWebConsoleSinkEnabled() const noexcept {
+#if !NOVA_DIAG_IS_SHIPPING
+    SpinGuard guard(m_lock);
+    return m_webConsoleSinkEnabled;
+#else
+    return false;
+#endif
+}
+
 bool StructuredLogger::Log(LogLevel level, StringView category, ErrorCode errorCode, StringView localizationKey,
                            StringView msgTemplate, Span<const LogField> fields, uint64_t timestampMs, uint64_t frameId,
                            uint64_t simTick, uint64_t worldKey) noexcept {
-    SpinGuard guard(m_lock);
-    // A warning must never consume the quota for an error of higher severity.
-    uint64_t keyHash = Fnv1a64(category.Data(), category.Size());
-    const uint32_t rawCode = (static_cast<uint32_t>(level) << 16u) | static_cast<uint16_t>(errorCode);
-    keyHash ^= Fnv1a64(&rawCode, sizeof(rawCode)) + UINT64_C(0x9E3779B97F4A7C15) + (keyHash << 6u) + (keyHash >> 2u);
-    keyHash ^= Fnv1a64(msgTemplate.Data(), msgTemplate.Size()) + UINT64_C(0xBF58476D1CE4E5B9) + (keyHash << 6u) +
-               (keyHash >> 2u);
+    LogRecord rec{};
+    LogSinkFn sink = nullptr;
+    void* sinkUserData = nullptr;
+#if !NOVA_DIAG_IS_SHIPPING
+    bool emitWebConsole = false;
+#endif
+    {
+        SpinGuard guard(m_lock);
+        // A warning must never consume the quota for an error of higher severity.
+        uint64_t keyHash = Fnv1a64(category.Data(), category.Size());
+        const uint32_t rawCode = (static_cast<uint32_t>(level) << 16u) | static_cast<uint16_t>(errorCode);
+        keyHash ^=
+                Fnv1a64(&rawCode, sizeof(rawCode)) + UINT64_C(0x9E3779B97F4A7C15) + (keyHash << 6u) + (keyHash >> 2u);
+        keyHash ^= Fnv1a64(msgTemplate.Data(), msgTemplate.Size()) + UINT64_C(0xBF58476D1CE4E5B9) + (keyHash << 6u) +
+                   (keyHash >> 2u);
 
-    uint32_t suppressedSinceLastEmit = 0;
-    const bool limitEnabled = m_rateLimit.windowMs > 0 && m_rateLimit.maxDuplicatesPerWindow > 0;
-    RateLimitEntry* slot = nullptr;
-    if (limitEnabled || m_totalSuppressedDuplicates > 0) {
-        for (size_t i = 0; i < kRateLimitSlots; ++i) {
-            if (m_rateSlots[i].used && m_rateSlots[i].keyHash == keyHash) {
-                slot = &m_rateSlots[i];
-                break;
-            }
-        }
-    }
-    if (limitEnabled) {
-        if (slot == nullptr) {
+        uint32_t suppressedSinceLastEmit = 0;
+        const bool limitEnabled = m_rateLimit.windowMs > 0 && m_rateLimit.maxDuplicatesPerWindow > 0;
+        RateLimitEntry* slot = nullptr;
+        if (limitEnabled || m_totalSuppressedDuplicates > 0) {
             for (size_t i = 0; i < kRateLimitSlots; ++i) {
-                if (!m_rateSlots[i].used) {
+                if (m_rateSlots[i].used && m_rateSlots[i].keyHash == keyHash) {
                     slot = &m_rateSlots[i];
                     break;
                 }
             }
         }
-        if (slot == nullptr) {
-            slot = &m_rateSlots[m_rateNextEvict];
-            m_rateNextEvict = (m_rateNextEvict + 1) % kRateLimitSlots;
+        if (limitEnabled) {
+            if (slot == nullptr) {
+                for (size_t i = 0; i < kRateLimitSlots; ++i) {
+                    if (!m_rateSlots[i].used) {
+                        slot = &m_rateSlots[i];
+                        break;
+                    }
+                }
+            }
+            if (slot == nullptr) {
+                slot = &m_rateSlots[m_rateNextEvict];
+                m_rateNextEvict = (m_rateNextEvict + 1) % kRateLimitSlots;
+            }
+            if (!slot->used || slot->keyHash != keyHash) {
+                slot->used = true;
+                slot->keyHash = keyHash;
+                slot->windowStartMs = timestampMs;
+                slot->emittedInWindow = 0;
+                slot->suppressedSinceEmit = 0;
+            } else if (timestampMs >= slot->windowStartMs &&
+                       (timestampMs - slot->windowStartMs) >= m_rateLimit.windowMs) {
+                slot->windowStartMs = timestampMs;
+                slot->emittedInWindow = 0;
+            }
+            if (slot->emittedInWindow >= m_rateLimit.maxDuplicatesPerWindow) {
+                if (slot->suppressedSinceEmit < UINT32_MAX) {
+                    ++slot->suppressedSinceEmit;
+                }
+                ++m_totalSuppressedDuplicates;
+                return false;
+            }
+            ++slot->emittedInWindow;
         }
-        if (!slot->used || slot->keyHash != keyHash) {
-            slot->used = true;
-            slot->keyHash = keyHash;
-            slot->windowStartMs = timestampMs;
-            slot->emittedInWindow = 0;
+        // A quota increase or disabling the limiter can also resume emission within a window.
+        if (slot != nullptr) {
+            suppressedSinceLastEmit = slot->suppressedSinceEmit;
             slot->suppressedSinceEmit = 0;
-        } else if (timestampMs >= slot->windowStartMs && (timestampMs - slot->windowStartMs) >= m_rateLimit.windowMs) {
-            slot->windowStartMs = timestampMs;
-            slot->emittedInWindow = 0;
-        }
-        if (slot->emittedInWindow >= m_rateLimit.maxDuplicatesPerWindow) {
-            if (slot->suppressedSinceEmit < UINT32_MAX) {
-                ++slot->suppressedSinceEmit;
-            }
-            ++m_totalSuppressedDuplicates;
-            return false;
-        }
-        ++slot->emittedInWindow;
-    }
-    // A quota increase or disabling the limiter can also resume emission within a window.
-    if (slot != nullptr) {
-        suppressedSinceLastEmit = slot->suppressedSinceEmit;
-        slot->suppressedSinceEmit = 0;
-        if (!limitEnabled) {
-            slot->used = false;
-        }
-    }
-
-    LogRecord rec{};
-    rec.level = level;
-    rec.errorCode = errorCode;
-    rec.timestampMs = timestampMs;
-    rec.frameId = frameId;
-    rec.simTick = simTick;
-    rec.worldKey = worldKey;
-    rec.suppressedSinceLastEmit = suppressedSinceLastEmit;
-    CopyCStringBounded(rec.category, sizeof(rec.category), category);
-    CopyCStringBounded(rec.localizationKey, sizeof(rec.localizationKey), localizationKey);
-    (void)RedactText(msgTemplate, rec.redactedMessage, sizeof(rec.redactedMessage), &m_redactions);
-
-    Writer line{rec.serializedLine, sizeof(rec.serializedLine), 0};
-    line.PutCStr("level=");
-    line.PutCStr(LogLevelName(level));
-    line.PutCStr(" cat=");
-    line.PutCStr(rec.category);
-    line.PutCStr(" err=");
-    line.PutU64(static_cast<uint64_t>(errorCode));
-    if (rec.localizationKey[0] != '\0') {
-        line.PutCStr(" loc=");
-        line.PutCStr(rec.localizationKey);
-    }
-    line.PutCStr(" frame=");
-    line.PutU64(frameId);
-    line.PutCStr(" tick=");
-    line.PutU64(simTick);
-    line.PutCStr(" world=");
-    line.PutU64(worldKey);
-    if (suppressedSinceLastEmit > 0) {
-        line.PutCStr(" suppressed=");
-        line.PutU64(suppressedSinceLastEmit);
-    }
-    line.PutCStr(" msg=\"");
-    line.PutCStr(rec.redactedMessage);
-    line.PutChar('"');
-
-    char fieldScratch[192];
-    if (fields.Data() != nullptr) {
-        for (size_t i = 0; i < fields.Size(); ++i) {
-            const LogField& f = fields[i];
-            line.PutChar(' ');
-            line.PutSanitizedView(f.key);
-            line.PutChar('=');
-            if (f.sensitive || IsSensitiveFieldKey(f.key)) {
-                line.PutCStr("[REDACTED]");
-                ++m_redactions.sensitiveFieldsRedacted;
-            } else {
-                const size_t n = RedactText(f.value, fieldScratch, sizeof(fieldScratch), &m_redactions);
-                line.PutBytes(fieldScratch, n);
+            if (!limitEnabled) {
+                slot->used = false;
             }
         }
-    }
-    line.Finish();
 
-    const size_t writeIdx = (m_recordHead + m_recordCount) % kMaxRecords;
-    m_records[writeIdx] = rec;
-    if (m_recordCount < kMaxRecords) {
-        ++m_recordCount;
-    } else {
-        m_recordHead = (m_recordHead + 1) % kMaxRecords;
-        ++m_overwrittenRecords;
+        rec.level = level;
+        rec.errorCode = errorCode;
+        rec.timestampMs = timestampMs;
+        rec.frameId = frameId;
+        rec.simTick = simTick;
+        rec.worldKey = worldKey;
+        rec.suppressedSinceLastEmit = suppressedSinceLastEmit;
+        CopyCStringBounded(rec.category, sizeof(rec.category), category);
+        CopyCStringBounded(rec.localizationKey, sizeof(rec.localizationKey), localizationKey);
+        (void)RedactText(msgTemplate, rec.redactedMessage, sizeof(rec.redactedMessage), &m_redactions);
+
+        Writer line{rec.serializedLine, sizeof(rec.serializedLine), 0};
+        line.PutCStr("level=");
+        line.PutCStr(LogLevelName(level));
+        line.PutCStr(" cat=");
+        line.PutCStr(rec.category);
+        line.PutCStr(" err=");
+        line.PutU64(static_cast<uint64_t>(errorCode));
+        if (rec.localizationKey[0] != '\0') {
+            line.PutCStr(" loc=");
+            line.PutCStr(rec.localizationKey);
+        }
+        line.PutCStr(" frame=");
+        line.PutU64(frameId);
+        line.PutCStr(" tick=");
+        line.PutU64(simTick);
+        line.PutCStr(" world=");
+        line.PutU64(worldKey);
+        if (suppressedSinceLastEmit > 0) {
+            line.PutCStr(" suppressed=");
+            line.PutU64(suppressedSinceLastEmit);
+        }
+        line.PutCStr(" msg=\"");
+        line.PutCStr(rec.redactedMessage);
+        line.PutChar('"');
+
+        char fieldScratch[192];
+        if (fields.Data() != nullptr) {
+            for (size_t i = 0; i < fields.Size(); ++i) {
+                const LogField& f = fields[i];
+                line.PutChar(' ');
+                line.PutSanitizedView(f.key);
+                line.PutChar('=');
+                if (f.sensitive || IsSensitiveFieldKey(f.key)) {
+                    line.PutCStr("[REDACTED]");
+                    ++m_redactions.sensitiveFieldsRedacted;
+                } else {
+                    const size_t n = RedactText(f.value, fieldScratch, sizeof(fieldScratch), &m_redactions);
+                    line.PutBytes(fieldScratch, n);
+                }
+            }
+        }
+        line.Finish();
+
+        const size_t writeIdx = (m_recordHead + m_recordCount) % kMaxRecords;
+        m_records[writeIdx] = rec;
+        if (m_recordCount < kMaxRecords) {
+            ++m_recordCount;
+        } else {
+            m_recordHead = (m_recordHead + 1) % kMaxRecords;
+            ++m_overwrittenRecords;
+        }
+        ++m_totalEmitted;
+        sink = m_sink;
+        sinkUserData = m_sinkUserData;
+#if !NOVA_DIAG_IS_SHIPPING
+        emitWebConsole = m_webConsoleSinkEnabled;
+#endif
     }
-    ++m_totalEmitted;
+
+    if (sink != nullptr) {
+        sink(sinkUserData, rec);
+    }
+#if !NOVA_DIAG_IS_SHIPPING
+    if (emitWebConsole) {
+        WebDevConsoleLogSink(nullptr, rec);
+    }
+#endif
     return true;
 }
 
@@ -1052,12 +1150,12 @@ size_t StructuredLogger::RecordCount() const noexcept {
     return m_recordCount;
 }
 
-const LogRecord* StructuredLogger::RecordAt(size_t index) const noexcept {
-    SpinGuard guard(m_lock);
-    if (index >= m_recordCount) {
-        return nullptr;
+Optional<LogRecord> StructuredLogger::RecordAt(size_t index) const noexcept {
+    LogRecord copy{};
+    if (!CopyRecordAt(index, copy)) {
+        return Optional<LogRecord>{};
     }
-    return &m_records[(m_recordHead + index) % kMaxRecords];
+    return Optional<LogRecord>(copy);
 }
 
 bool StructuredLogger::CopyRecordAt(size_t index, LogRecord& outRecord) const noexcept {
@@ -1093,12 +1191,14 @@ void FailureCaptureBuffer::Reset() noexcept {
     uint32_t state = m_state.load(std::memory_order_acquire);
     for (;;) {
         if (state == 1u) {
+            CpuSpinRelax();
             state = m_state.load(std::memory_order_acquire);
             continue;
         }
         if (m_state.compare_exchange_weak(state, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
             break;
         }
+        CpuSpinRelax();
     }
     m_subsequentAttempts.store(0u, std::memory_order_relaxed);
     m_firstErrorCode = ErrorCode::Ok;

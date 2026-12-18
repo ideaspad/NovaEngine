@@ -8,6 +8,8 @@ struct QuadOutput
     float4 clip : SV_Position;
     float4 color : TEXCOORD0;
     float4 uvSlotShape : TEXCOORD1;
+    float4 sdfLocalHalf : TEXCOORD2;
+    float sdfRadius : TEXCOORD3;
 };
 
 // Canonical 48-byte Instance2D layout (MakeInstance2DVertexLayout, slot 0, per-instance):
@@ -45,11 +47,14 @@ QuadOutput vertexMain(
 
     uint texSlot = packedFlags & 0x0Fu;
     uint shapeType = (packedFlags >> 4u) & 0x0Fu;
+    float cornerRadius = float((packedFlags >> 16u) & 0xFFFFu) * (1.0 / 256.0);
 
     QuadOutput o;
     o.clip = float4(ndcX, ndcY, 0.5, 1.0);
     o.color = float4(colorU8) * (1.0 / 255.0);
     o.uvSlotShape = float4(u, v, float(texSlot), float(shapeType));
+    o.sdfLocalHalf = float4(lx, ly, abs(posSize.z) * 0.5, abs(posSize.w) * 0.5);
+    o.sdfRadius = cornerRadius;
     return o;
 }
 
@@ -62,6 +67,15 @@ float4 fragmentMain(QuadOutput q) : SV_Target
         : tex1.SampleLevel(samp1, q.uvSlotShape.xy, 0.0);
     if (shape == 1)
     {
+        if (q.sdfRadius > 0.0)
+        {
+            float2 halfSize = q.sdfLocalHalf.zw;
+            float r = min(q.sdfRadius, min(halfSize.x, halfSize.y));
+            float2 d = abs(q.sdfLocalHalf.xy) - (halfSize - float2(r, r));
+            float dist = length(max(d, float2(0.0, 0.0))) + min(max(d.x, d.y), 0.0) - r;
+            float cov = clamp(0.5 - dist, 0.0, 1.0);
+            return float4(q.color.rgb, q.color.a * cov);
+        }
         return q.color;
     }
     return q.color * texel;

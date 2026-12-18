@@ -9,7 +9,11 @@ function(nova_apply_c99_target_options target_name)
         C_STANDARD_REQUIRED ON
         C_EXTENSIONS OFF
     )
-    target_compile_options(${target_name} PRIVATE -O2 -Wall -Wextra -Werror -pedantic)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /O2 /W4 /WX /utf-8)
+    else()
+        target_compile_options(${target_name} PRIVATE -O2 -Wall -Wextra -Werror -pedantic)
+    endif()
 endfunction()
 
 add_library(nova_extension STATIC

@@ -1,9 +1,12 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <new>
 #include <utility>
 
 #include "test_harness.hpp"
+#include "../hash/flat_hash_map.hpp"
 #include "../text/string.hpp"
 #include "../text/string_name.hpp"
 #include "../text/string_view.hpp"
@@ -67,6 +70,7 @@ void Utf8ValidationRoundTrip(TestContext& context) {
     NOVA_CHECK(context, EncodeUtf8(0xD800u, temporary) == 0);
     NOVA_CHECK(context, EncodeUtf8(0xDFFFu, temporary) == 0);
     NOVA_CHECK(context, EncodeUtf8(0x110000u, temporary) == 0);
+    NOVA_CHECK(context, EncodeUtf8(0x41u, nullptr) == 0);
 
     const char withNul[] = {'a', '\0', 'b'};
     const Utf8Validation nulValidation = ValidateUtf8(withNul, 3);
@@ -153,7 +157,7 @@ void StringViewAndStringOwning(TestContext& context) {
     NOVA_CHECK(context, !hello.ContainsEmbeddedNul());
     NOVA_CHECK(context, nulView.CheckUtf8().IsValid() && nulView.CheckUtf8().codePointCount == 3);
     NOVA_CHECK(context, nulView.Substr(1, 1).Size() == 1 && nulView.Substr(1, 1)[0] == '\0');
-    const StringView chinese("中文");
+    const StringView chinese("\xE4\xB8\xAD\xE6\x96\x87");
     NOVA_CHECK(context, chinese.Size() == 6 && chinese.CheckUtf8().IsValid() &&
                            chinese.CheckUtf8().codePointCount == 2);
 
@@ -172,11 +176,11 @@ void StringViewAndStringOwning(TestContext& context) {
         NOVA_CHECK(context, text.StorageGeneration() >= generationAfterFirst);
 
         String source(allocator.Context());
-        NOVA_CHECK(context, source.TryAssign(StringView("中文")));
+        NOVA_CHECK(context, source.TryAssign(StringView("\xE4\xB8\xAD\xE6\x96\x87")));
         String copy(allocator.Context());
         NOVA_CHECK(context, copy.TryCopyFrom(source));
         source.Release();
-        NOVA_CHECK(context, copy.View() == StringView("中文") && copy.Size() == 6);
+        NOVA_CHECK(context, copy.View() == StringView("\xE4\xB8\xAD\xE6\x96\x87") && copy.Size() == 6);
         NOVA_CHECK(context, copy.CheckUtf8().IsValid() && copy.CheckUtf8().codePointCount == 2);
         copy.Release();
 
@@ -402,6 +406,178 @@ void StringInternInstanceScoped(TestContext& context) {
     NOVA_CHECK(context, growOomAlloc.ActiveBlocks() == 0 && growOomAlloc.ActiveBytes() == 0);
 }
 
+void StringReserveAndHashKeys(TestContext& context) {
+    // 1. String::Reserve() exact sizing, no-op shrink/equal, OOM rollback, overflow, zero-alloc append.
+    TestAllocator allocator;
+    {
+        String invalid;
+        NOVA_CHECK(context, invalid.Reserve(0));
+        NOVA_CHECK(context, !invalid.Reserve(16) && invalid.Capacity() == 0);
+
+        String s(allocator.Context());
+        NOVA_CHECK(context, s.Reserve(0) && s.Capacity() == 0);
+        NOVA_CHECK(context, s.Reserve(64));
+        NOVA_CHECK(context, s.Capacity() == 64 && s.IsEmpty() && s.StorageGeneration() == 1);
+        NOVA_CHECK(context, s.TryCStr() != nullptr && strcmp(s.TryCStr(), "") == 0);
+
+        // Smaller/equal Reserve is a zero-alloc no-op.
+        const uint64_t attemptsBefore = allocator.Attempts();
+        const char* dataBefore = s.Data();
+        NOVA_CHECK(context, s.Reserve(32) && s.Reserve(64));
+        NOVA_CHECK(context, allocator.Attempts() == attemptsBefore && s.Data() == dataBefore &&
+                                s.Capacity() == 64 && s.StorageGeneration() == 1);
+
+        // Appends within reserved capacity require zero allocations.
+        NOVA_CHECK(context, s.TryAssign(StringView("hello")));
+        NOVA_CHECK(context, s.TryAppend(StringView(" world")));
+        NOVA_CHECK(context, allocator.Attempts() == attemptsBefore && s.View() == StringView("hello world"));
+
+        // Overflow (SIZE_MAX) rejected with 0 alloc attempts and state preserved.
+        NOVA_CHECK(context, !s.Reserve(static_cast<size_t>(-1)));
+        NOVA_CHECK(context, allocator.Attempts() == attemptsBefore && s.View() == StringView("hello world") &&
+                                s.Capacity() == 64);
+
+        // OOM during Reserve preserves content, pointer, capacity, and generation.
+        allocator.FailNext();
+        NOVA_CHECK(context, !s.Reserve(256));
+        allocator.AllowAll();
+        NOVA_CHECK(context, s.View() == StringView("hello world") && s.Data() == dataBefore &&
+                                s.Capacity() == 64 && s.StorageGeneration() == 1);
+
+        // Growth Reserve preserves existing content + NUL terminator.
+        NOVA_CHECK(context, s.Reserve(128));
+        NOVA_CHECK(context, s.Capacity() == 128 && s.StorageGeneration() == 2 &&
+                                s.View() == StringView("hello world") && strcmp(s.TryCStr(), "hello world") == 0);
+
+        // Equality operators on String.
+        String same(allocator.Context());
+        String diff(allocator.Context());
+        NOVA_CHECK(context, same.TryAssign(StringView("hello world")));
+        NOVA_CHECK(context, diff.TryAssign(StringView("hello other")));
+        NOVA_CHECK(context, s == same && !(s != same));
+        NOVA_CHECK(context, s != diff && !(s == diff));
+        NOVA_CHECK(context, s == StringView("hello world") && s != StringView("hello"));
+        NOVA_CHECK(context, HashKey(s) == HashKey(StringView("hello world")));
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+
+    // 2. FlatHashMap<String, int> (move-only String keys, rehash, embedded NUL, UTF-8).
+    {
+        using StrIntMap = FlatHashMap<String, int>;
+        StrIntMap map(allocator.Context());
+        const char* keys[] = {"alpha", "beta", "gamma", "delta", "\xE4\xB8\xAD\xE6\x96\x87", "k0", "k1", "k2", "k3", "k4"};
+        for (int i = 0; i < 10; ++i) {
+            String key(allocator.Context());
+            NOVA_CHECK(context, key.TryAssign(StringView(keys[i])));
+            NOVA_CHECK(context, map.TryInsert(std::move(key), i * 10 + 1) == StrIntMap::MapStatus::Ok);
+        }
+        String nulKey(allocator.Context());
+        NOVA_CHECK(context, nulKey.TryAssign(StringView("a\0b", 3)));
+        NOVA_CHECK(context, map.TryInsert(std::move(nulKey), 999) == StrIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.Size() == 11);
+
+        for (int i = 0; i < 10; ++i) {
+            String lookup(allocator.Context());
+            NOVA_CHECK(context, lookup.TryAssign(StringView(keys[i])));
+            const int* found = map.Find(lookup);
+            NOVA_CHECK(context, found != nullptr && *found == i * 10 + 1);
+        }
+        String nulLookup(allocator.Context());
+        NOVA_CHECK(context, nulLookup.TryAssign(StringView("a\0b", 3)));
+        const int* nulVal = map.Find(nulLookup);
+        NOVA_CHECK(context, nulVal != nullptr && *nulVal == 999);
+        int removed = 0;
+        NOVA_CHECK(context, map.TryRemove(nulLookup, &removed) && removed == 999);
+        NOVA_CHECK(context, map.Find(nulLookup) == nullptr && map.Size() == 10);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+
+    // 3. FlatHashMap<StringName, int> including cross-table isolation and hash collisions.
+    {
+        StringInternTable tableA(allocator.Context());
+        StringInternTable tableB(allocator.Context());
+        StringInternTable collidingTable(allocator.Context(), &ConstantCollisionHash, nullptr, 77);
+        using NameIntMap = FlatHashMap<StringName, int>;
+        NameIntMap map(allocator.Context());
+
+        StringName aHello;
+        StringName bHello;
+        StringName aWorld;
+        StringName cOne;
+        StringName cTwo;
+        NOVA_CHECK(context, tableA.TryIntern(StringView("hello"), aHello));
+        NOVA_CHECK(context, tableB.TryIntern(StringView("hello"), bHello));
+        NOVA_CHECK(context, tableA.TryIntern(StringView("world"), aWorld));
+        NOVA_CHECK(context, collidingTable.TryIntern(StringView("one"), cOne));
+        NOVA_CHECK(context, collidingTable.TryIntern(StringView("two"), cTwo));
+
+        NOVA_CHECK(context, map.TryInsert(aHello, 10) == NameIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.TryInsert(bHello, 20) == NameIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.TryInsert(aWorld, 30) == NameIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.TryInsert(cOne, 40) == NameIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.TryInsert(cTwo, 50) == NameIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.TryInsert(StringName(), 60) == NameIntMap::MapStatus::Ok);
+        NOVA_CHECK(context, map.Size() == 6);
+
+        NOVA_CHECK(context, map.Find(aHello) != nullptr && *map.Find(aHello) == 10);
+        NOVA_CHECK(context, map.Find(bHello) != nullptr && *map.Find(bHello) == 20);
+        NOVA_CHECK(context, map.Find(aWorld) != nullptr && *map.Find(aWorld) == 30);
+        NOVA_CHECK(context, map.Find(cOne) != nullptr && *map.Find(cOne) == 40);
+        NOVA_CHECK(context, map.Find(cTwo) != nullptr && *map.Find(cTwo) == 50);
+        NOVA_CHECK(context, map.Find(StringName()) != nullptr && *map.Find(StringName()) == 60);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+}
+
+void StringNameDanglingTableSafety(TestContext& context) {
+    // Explicit negative UAF regression: StringName outlives a heap-allocated,
+    // destroyed & freed StringInternTable. View() and Hash() MUST NOT dereference
+    // the freed table and must safely return empty / 0 under ASan.
+    TestAllocator allocator;
+    StringName danglingHeapName;
+    {
+        void* raw = malloc(sizeof(StringInternTable));
+        NOVA_CHECK(context, raw != nullptr);
+        if (raw != nullptr) {
+            StringInternTable* heapTable = ::new (raw) StringInternTable(allocator.Context());
+            NOVA_CHECK(context, heapTable->TryIntern(StringView("dangling_heap_key"), danglingHeapName));
+            NOVA_CHECK(context, danglingHeapName.IsValid());
+            NOVA_CHECK(context, danglingHeapName.View() == StringView("dangling_heap_key"));
+            NOVA_CHECK(context, danglingHeapName.Hash() != 0);
+            heapTable->~StringInternTable();
+            free(raw);
+        }
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+    // Table is destroyed and freed -- View() and Hash() must be safe and return empty / 0.
+    NOVA_CHECK(context, danglingHeapName.View().IsEmpty());
+    NOVA_CHECK(context, danglingHeapName.Hash() == 0);
+    NOVA_CHECK(context, HashKey(danglingHeapName) == 0);
+
+    // Same-address placement-new ABA reuse: stale name must return empty / 0 both
+    // while storage is dead and after a new table is constructed at the exact same address.
+    alignas(StringInternTable) unsigned char storage[sizeof(StringInternTable)];
+    StringName firstName;
+    {
+        StringInternTable* first = ::new (static_cast<void*>(storage)) StringInternTable(allocator.Context());
+        NOVA_CHECK(context, first->TryIntern(StringView("aba_first"), firstName));
+        NOVA_CHECK(context, firstName.View() == StringView("aba_first"));
+        first->~StringInternTable();
+    }
+    NOVA_CHECK(context, firstName.View().IsEmpty() && firstName.Hash() == 0);
+    {
+        StringInternTable* second = ::new (static_cast<void*>(storage)) StringInternTable(allocator.Context());
+        StringName secondName;
+        NOVA_CHECK(context, second->TryIntern(StringView("aba_second"), secondName));
+        NOVA_CHECK(context, firstName.View().IsEmpty() && firstName.Hash() == 0);
+        NOVA_CHECK(context, secondName.View() == StringView("aba_second"));
+        NOVA_CHECK(context, secondName != firstName);
+        second->~StringInternTable();
+    }
+    NOVA_CHECK(context, firstName.View().IsEmpty() && firstName.Hash() == 0);
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0 && allocator.ActiveBytes() == 0);
+}
+
 } // namespace
 
 void RunTextTests(TestContext& context) {
@@ -409,6 +585,8 @@ void RunTextTests(TestContext& context) {
     RunCase(context, "TEXT-01 truncated and invalid UTF-8 offsets", Utf8RejectionsReportOffsets);
     RunCase(context, "TEXT-02 StringView and owning String/embedded NUL", StringViewAndStringOwning);
     RunCase(context, "TEXT-03/04 intern table collisions, instance scope and teardown", StringInternInstanceScoped);
+    RunCase(context, "TEXT-05 String::Reserve and String/StringName FlatHashMap keys", StringReserveAndHashKeys);
+    RunCase(context, "TEXT-06 StringName::View/Hash dangling table safety", StringNameDanglingTableSafety);
 }
 
 } // namespace nova::test

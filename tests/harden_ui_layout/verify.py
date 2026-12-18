@@ -12,11 +12,17 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-DEFAULT_OUT_DIR = Path("C:/AA/.temp/NovaEngine/unit-harden-13/verify")
-DEFAULT_RMLUI_DIR = Path("C:/AA/.temp/NovaEngine/deps/rmlui-58c75153")
+DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "nova_harden_ui_layout"
+DEFAULT_RMLUI_DIR = Path(
+    os.environ.get("RMLUI_SOURCE_DIR")
+    or str(Path.home() / ".nova_toolchains/deps/rmlui-58c75153")
+)
 
 OWN_FLAGS = [
     "-std=c++20",

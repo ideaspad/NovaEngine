@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""M2 TASK-003-02 RHI conformance & golden image verifier (ADR-0021: Null + WebGL2).
+"""M2 TASK-003-02 / G03 RHI conformance & golden image verifier (ADR-0024: Null + WebGL2).
 
 Builds and runs:
   * Emscripten wasm32 runner in Headless Chrome: Null + WebGL2 (real context loss)
 
 Enforces the pre-registered golden manifest with a pinned-batch tamper/widening
-guard, verifies CONF-01..CONF-05 positive and negative checks, writes actual
-RGBA/PPM images and PPM diff images + JSON diff report.
+guard, verifies CONF-01..CONF-05 positive/negative checks and G03 in-stream
+barrier order / zero-write preflight / segmented-submit prefix checks, writes
+actual RGBA/PPM images and PPM diff images + JSON diff report.
 """
 
 from __future__ import annotations
@@ -22,12 +23,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-003-02/conformance-20261215")
+DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "nova-rhi-conformance"
 MANIFEST_PATH = HERE / "golden_manifest.json"
 
 WIDTH = 64
@@ -113,7 +115,7 @@ add_subdirectory("${{NOVA_REPO_ROOT}}/tests/rhi" "${{CMAKE_BINARY_DIR}}/conforma
 """
 
 HARNESS_HTML = """<!doctype html>
-<html><head><meta charset="utf-8"><title>Nova RHI Three-Backend Conformance</title></head>
+<html><head><meta charset="utf-8"><title>Nova RHI Null + WebGL2 Conformance</title></head>
 <body>
 <canvas id="nova-webgl2-fixture" width="65" height="37"></canvas>
 <script>
@@ -754,33 +756,46 @@ def main(argv=None) -> int:
                f"CONF-01 unregistered new batchId rejected exit={code_u}: {first_line(combined_u)}")
 
     # ---- Environment / tool checks ----------------------------------------
-    tc_root = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain"))
+    tc_env = os.environ.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    tc_candidates = [Path(tc_env)] if tc_env else [Path.home() / ".nova_toolchains"]
+    tc_root = next((p for p in tc_candidates if p.is_dir()), tc_candidates[0])
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TEMP"] = str(output)
     env["TMP"] = str(output)
-    env_em_cache = env.get("EM_CACHE", "").strip()
-    em_cache = Path(env_em_cache).resolve() if env_em_cache else (output / "em_cache")
-    em_cache.mkdir(parents=True, exist_ok=True)
-    env["EM_CACHE"] = str(em_cache)
     em_dir = tc_root / "emsdk" / "install" / "emscripten"
     em_cfg = tc_root / "emsdk" / ".emscripten"
-    if em_cfg.is_file():
+    if not env.get("EM_CONFIG", "").strip() and em_cfg.is_file():
         env["EM_CONFIG"] = str(em_cfg)
     if em_dir.is_dir():
-        env["PATH"] = os.pathsep.join([str(em_dir), str(tc_root / "emsdk/install/bin"), str(tc_root), env.get("PATH", "")])
+        env["PATH"] = os.pathsep.join([str(em_dir), str(tc_root / "emsdk" / "install" / "bin"), str(tc_root), env.get("PATH", "")])
+    env_em_cache = env.get("EM_CACHE", "").strip()
+    if env_em_cache:
+        em_cache = Path(env_em_cache).resolve()
+    elif (tc_root / "emsdk" / "cache").is_dir():
+        em_cache = (tc_root / "emsdk" / "cache").resolve()
+    else:
+        em_cache = (output / "em_cache").resolve()
+    if env.get("EM_FROZEN_CACHE", "").strip() != "1":
+        em_cache.mkdir(parents=True, exist_ok=True)
+    env["EM_CACHE"] = str(em_cache)
 
     cmake = shutil.which("cmake", path=env.get("PATH"))
+    ninja = shutil.which("ninja", path=env.get("PATH"))
     emcmake = shutil.which("emcmake", path=env.get("PATH"))
     emxx = shutil.which("em++", path=env.get("PATH"))
     python = sys.executable
     chrome = find_chrome()
     tools_ok = True
-    for label, value in (
-        ("cmake", cmake), ("emcmake", emcmake), ("em++", emxx), ("chrome", chrome),
+    for label, value, hint in (
+        ("cmake", cmake, "install cmake on PATH or set NOVA_TOOLCHAIN_ROOT"),
+        ("ninja", ninja, "install ninja on PATH or set NOVA_TOOLCHAIN_ROOT"),
+        ("emcmake", emcmake, "add Emscripten to PATH or set NOVA_TOOLCHAIN_ROOT/EM_CONFIG"),
+        ("em++", emxx, "add Emscripten to PATH or set NOVA_TOOLCHAIN_ROOT/EM_CONFIG"),
+        ("chrome", chrome, "set NOVA_CHROME to Chrome/Edge executable"),
     ):
         if not value or (isinstance(value, Path) and not value.is_file()):
-            fail(f"required tool/file missing: {label}={value}")
+            fail(f"required tool/file missing: {label}={value} ({hint})")
             tools_ok = False
     if not tools_ok:
         return 1
@@ -909,32 +924,40 @@ def main(argv=None) -> int:
     # ---- CONF-02 trace parity & invalid command parity --------------------
     valid_entries = parse_kv_lines(all_text, "CONF02_VALID")
     invalid_entries = parse_kv_lines(all_text, "CONF02_INVALID")
+    zero_write_entries = parse_kv_lines(all_text, "CONF02_ZERO_WRITE")
     trace_fields = ["beginPass", "endPass", "setPipeline", "setBindGroup", "setVertexBuffer", "setIndexBuffer",
                     "setViewport", "setScissor", "draw", "drawIndexed", "copyBufferToBuffer",
-                    "copyBufferToTexture", "barriers", "commands"]
+                    "copyBufferToTexture", "barriers", "barrierOps", "commands"]
     trace_table = {}
+    barrier_orders = {}
     for backend in ("null", "webgl2"):
         entries = [e for e in valid_entries if e.get("backend") == backend]
         record(bool(entries), f"CONF-02 valid trace present for backend={backend}")
         if entries:
             trace_table[backend] = {field: int(entries[0].get(field, "0")) for field in trace_fields}
+            barrier_orders[backend] = entries[0].get("barrierOrder", "")
             if len(entries) > 1:
-                record(all({f: int(e.get(f, "0")) for f in trace_fields} == trace_table[backend] for e in entries),
+                record(all({f: int(e.get(f, "0")) for f in trace_fields} == trace_table[backend] and
+                           e.get("barrierOrder", "") == barrier_orders[backend] for e in entries),
                        f"CONF-02 duplicate {backend} valid traces identical")
-    traces_equal = len(trace_table) == 2 and trace_table["webgl2"] == trace_table["null"]
-    record(traces_equal, f"CONF-02 identical semantic command/pass trace counts across Null/WebGL2: {trace_table}")
+    traces_equal = len(trace_table) == 2 and trace_table["webgl2"] == trace_table["null"] and \
+                   barrier_orders.get("null") == barrier_orders.get("webgl2") == "0:2,2:1"
+    record(traces_equal,
+           f"CONF-02 identical semantic command/pass trace & in-stream barrier order across Null/WebGL2: "
+           f"{trace_table} barrierOrders={barrier_orders}")
     if trace_table:
         null_trace = trace_table.get("null", {})
         record(null_trace.get("beginPass", 0) >= 2 and null_trace.get("draw", 0) >= 2 and
-               null_trace.get("copyBufferToBuffer", 0) >= 1 and null_trace.get("commands", 0) > 0,
-               f"CONF-02 trace counts non-trivial: {null_trace}")
+               null_trace.get("copyBufferToBuffer", 0) >= 1 and null_trace.get("barriers", 0) == 3 and
+               null_trace.get("barrierOps", 0) == 2 and null_trace.get("commands", 0) > 0,
+               f"CONF-02 trace counts & in-stream barrier ops non-trivial: {null_trace}")
 
     invalid_table = {}
-    for case_name in ("draw_without_pipeline", "unfinished_pass"):
+    for case_name in ("draw_without_pipeline", "unfinished_pass", "barrier_inside_pass"):
         case_values = {}
         for backend in ("null", "webgl2"):
             entries = [e for e in invalid_entries if e.get("backend") == backend and e.get("case") == case_name]
-            record(bool(entries), f"CONF-02 invalid'{case_name}' reported for backend={backend}")
+            record(bool(entries), f"CONF-02 invalid '{case_name}' reported for backend={backend}")
             if entries:
                 case_values[backend] = (int(entries[0].get("code", "-1")), int(entries[0].get("position", "-1")))
                 record(entries[0].get("status") == "REJECTED", f"CONF-02 invalid {case_name} {backend} status REJECTED")
@@ -946,6 +969,35 @@ def main(argv=None) -> int:
     if len(draw_invalid) == 2:
         record(all(value == [8, 2] for value in draw_invalid.values()),
                f"CONF-02 draw_without_pipeline InvalidState(8) at command position 2: {draw_invalid}")
+
+    zero_write_cases = (
+        "unknown_op_zero_write",
+        "bad_barrier_overlap_1_1",
+        "bad_barrier_oob_3_1",
+        "bad_barrier_zero_2_0",
+        "bad_barrier_tail_missing",
+        "bad_tail_command_zero_write",
+        "segmented_bad_second_zero_write",
+        "segmented_stale_second_zero_write",
+        "segmented_runtime_second_prefix",
+    )
+    zero_write_table = {}
+    for case_name in zero_write_cases:
+        per_backend = {}
+        for backend in ("null", "webgl2"):
+            entry = find_kv(zero_write_entries, backend=backend, case=case_name)
+            record(entry is not None and entry.get("status") == "PASS" and entry.get("unchanged") == "1",
+                   f"CONF-02 G03 zero-write/prefix '{case_name}' backend={backend}: {entry}")
+            if entry is not None:
+                per_backend[backend] = {
+                    "code": int(entry.get("code", "-1")),
+                    "byteOffset": int(entry.get("byteOffset", "-1")),
+                    "published": int(entry.get("published", "-1")),
+                }
+        zero_write_table[case_name] = per_backend
+        if len(per_backend) == 2:
+            record(per_backend["null"] == per_backend["webgl2"],
+                   f"CONF-02 G03 '{case_name}' identical code/byteOffset/published across Null/WebGL2: {per_backend}")
 
     # ---- CONF-03 golden + comparisons & diff images ---------
     diff_dir = artifacts / "diff"
@@ -1193,6 +1245,8 @@ def main(argv=None) -> int:
     )
     record(code_tests == 0, f"python -B -m unittest discover -s scripts exit={code_tests}")
     unittest_text = (out_tests + "\n" + err_tests).strip()
+    if code_tests != 0 and "No module named 'brotli'" in unittest_text:
+        notes.append("scripts unittest requires Python package 'brotli' (pip install brotli)")
     unittest_tail = "\n".join(unittest_text.splitlines()[-3:]) if unittest_text else ""
 
     # ---- Version / environment summary -----------------------------------
@@ -1202,7 +1256,7 @@ def main(argv=None) -> int:
 
     summary_payload = {
         "output_root": str(output),
-        "adr": "ADR-0021",
+        "adr": "ADR-0024",
         "manifest": {"path": MANIFEST_PATH.as_posix(), "batchId": manifest["batchId"] if manifest else None,
                      "tamperGuard": tamper_guard_ok, "tamperGuardReason": tampered_reason},
         "environment": {
@@ -1211,7 +1265,8 @@ def main(argv=None) -> int:
             "cmake": first_line(cmake_version),
             "python": sys.version.split()[0],
         },
-        "conf02": {"validTrace": trace_table, "invalid": invalid_table},
+        "conf02": {"validTrace": trace_table, "barrierOrders": barrier_orders,
+                   "invalid": invalid_table, "zeroWriteAndSegmented": zero_write_table},
         "conf04": {"stress": {k: {kk: vv for kk, vv in v.items() if kk != "_line"}
                                for k, v in stress_table.items()},
                    "allocator": [{k: v for k, v in e.items() if k != "_line"} for e in alloc_entries],

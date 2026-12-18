@@ -11,6 +11,10 @@
 
 namespace nova {
 
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+
+// Test-only / non-shipping per-domain wrapper allocator (RFC-0012 / memory.md §4).
+// Production code uses TrackedMemorySession directly without per-block headers.
 // The ledger lock serializes accounting, block transitions and counters.
 // Owners must serialize access to the same block and never reuse freed pointers.
 // The ledger outlives the allocator, which outlives its contexts and all blocks.
@@ -103,7 +107,9 @@ public:
 
 private:
     [[nodiscard]] bool DeallocateLocked(void* ptr, size_t sizeBytes, size_t alignment, void*& raw) noexcept {
-        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (ptr == nullptr || !IsValidAlignment(alignment) ||
+            addr < sizeof(BlockHeader) || (addr & (alignment - 1u)) != 0u) {
             ++m_invalidFreeCount;
             return false;
         }
@@ -131,9 +137,8 @@ private:
             ++m_invalidFreeCount;
             return false;
         }
-        header.magic = 0;
-        memcpy(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)), &header,
-               sizeof(BlockHeader));
+        void* headerPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader));
+        ZeroHeaderMagic(headerPtr);
         --m_activeBlocks;
         m_activeRequestedBytes -= static_cast<uint64_t>(header.requestedSize);
         m_activeReservedBytes -= static_cast<uint64_t>(header.reservedSize);
@@ -147,7 +152,9 @@ public:
     // Backing memory remains valid until CompleteDeferredFree is called.
     [[nodiscard]] bool MarkDeferredFree(void* ptr, size_t sizeBytes, size_t alignment) noexcept {
         MemoryAccounting::Guard guard(m_accounting);
-        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (ptr == nullptr || !IsValidAlignment(alignment) ||
+            addr < sizeof(BlockHeader) || (addr & (alignment - 1u)) != 0u) {
             ++m_invalidFreeCount;
             return false;
         }
@@ -190,7 +197,9 @@ public:
 
 private:
     [[nodiscard]] bool CompleteDeferredFreeLocked(void* ptr, size_t sizeBytes, size_t alignment, void*& raw) noexcept {
-        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (ptr == nullptr || !IsValidAlignment(alignment) ||
+            addr < sizeof(BlockHeader) || (addr & (alignment - 1u)) != 0u) {
             ++m_invalidFreeCount;
             return false;
         }
@@ -205,10 +214,10 @@ private:
         if (!m_accounting.CompleteLocked(m_domain, static_cast<uint64_t>(header.reservedSize))) {
             return false;
         }
-        header.magic = 0;
+        void* headerPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader));
         header.deferred = 0;
-        memcpy(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(BlockHeader)), &header,
-               sizeof(BlockHeader));
+        memcpy(headerPtr, &header, sizeof(BlockHeader));
+        ZeroHeaderMagic(headerPtr);
         --m_pendingFreeBlocks;
         m_pendingFreeBytes -= static_cast<uint64_t>(header.reservedSize);
         ++m_totalDeallocations;
@@ -258,7 +267,15 @@ private:
         void* rawBase;
     };
     static_assert(sizeof(BlockHeader) % alignof(BlockHeader) == 0);
+    static_assert(offsetof(BlockHeader, magic) == 0);
     static constexpr uint64_t kMagic = UINT64_C(0x4E4F5641444F4D31);
+
+    static void ZeroHeaderMagic(void* headerPtr) noexcept {
+        volatile unsigned char* magicBytes = static_cast<volatile unsigned char*>(headerPtr);
+        for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+            magicBytes[i] = 0;
+        }
+    }
 
 protected:
     void RecordFailure(size_t sizeBytes, size_t alignment, ErrorCode code) noexcept {
@@ -293,5 +310,7 @@ private:
     uint64_t m_totalAllocations = 0;
     uint64_t m_totalDeallocations = 0;
 };
+
+#endif // !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 
 } // namespace nova

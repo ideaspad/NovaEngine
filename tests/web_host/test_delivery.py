@@ -23,7 +23,7 @@ def sample(compiled, profile=STATIC):
             "kind": "web_wasm" if compiled else "template",
             "compiled": compiled,
             "entryPoint": "webhostprobe.wasm" if compiled else None,
-            "templatePayload": None if compiled else "wasm_metadata",
+            "templatePayload": None,
             "gameplay": "runtime_2d_generic" if compiled else None,
             "runtimeMode": "runtime-2d", "simulationMode": "script-driven",
             "webScriptProfile": "nano-aot" if profile == STATIC else "interpreter",
@@ -35,7 +35,7 @@ def sample(compiled, profile=STATIC):
         "smokeResult": {
             "status": "passed_node_wasm" if compiled else "not_run",
             "physicalDeviceExecuted": False,
-            "detail": "NOVA_WEB_RUNTIME2D_OK ticks=4 game_id=web_host_probe" if compiled else "not run",
+            "detail": "NOVA_WEB_RUNTIME2D_OK abi=1 game_id=web_host_probe" if compiled else "not run",
         },
     }
     return manifest, dict(copy.deepcopy(manifest), ok=True, stagesCompleted=9)
@@ -88,16 +88,24 @@ class WebDelivery(unittest.TestCase):
             root = Path(tmp)
             manifest = sample(False)[0]
             manifest["artifacts"] = []
-            section = b"\x09nova_metaWebHostProbe:" + STATIC.encode()
-            wasm = b"\0asm\x01\0\0\0\0" + bytes([len(section)]) + section
-            for name, raw in [("webhostprobe.wasm", wasm), ("index.html", b"test"),
-                              ("nova_web_host.js", b"test"), ("nova_web_runtime2d.js", b"test")]:
+            for name, raw in [("index.html", b"test"), ("nova_web_host.js", b"test")]:
                 (root / name).write_bytes(raw)
                 manifest["artifacts"].append({
                     "path": name, "sizeBytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
                 })
-                if name == "nova_web_host.js":
-                    payload(root, manifest, False)
+            payload(root, manifest, False)
+            section = b"\x09nova_metaWebHostProbe:" + STATIC.encode()
+            wasm = b"\0asm\x01\0\0\0\0" + bytes([len(section)]) + section
+            (root / "webhostprobe.wasm").write_bytes(wasm)
+            manifest["artifacts"].append({
+                "path": "webhostprobe.wasm", "sizeBytes": len(wasm), "sha256": hashlib.sha256(wasm).hexdigest(),
+            })
+            with self.assertRaisesRegex(RuntimeError, "unexpectedly ships stub wasm"):
+                payload(root, manifest, False)
+            (root / "nova_web_runtime2d.js").write_bytes(b"test")
+            manifest["artifacts"].append({
+                "path": "nova_web_runtime2d.js", "sizeBytes": 4, "sha256": hashlib.sha256(b"test").hexdigest(),
+            })
             with self.assertRaisesRegex(RuntimeError, "missing gameplay exports"):
                 payload(root, manifest, True)
             with self.assertRaisesRegex(RuntimeError, "unexpectedly ships executable glue"):
@@ -107,21 +115,23 @@ class WebDelivery(unittest.TestCase):
                 payload(root, manifest, True)
 
     def test_retired_click_button_and_host_helpers_are_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            manifest = sample(False)[0]
-            manifest["artifacts"] = []
-            section = b"\x09nova_metaWebHostProbe:" + STATIC.encode()
-            wasm = b"\0asm\x01\0\0\0\0" + bytes([len(section)]) + section
-            bad_host = b"function clickButton() {}\nfunction hudTarget() {}\n"
-            for name, raw in [("webhostprobe.wasm", wasm), ("index.html", b"test"),
-                              ("nova_web_host.js", bad_host)]:
-                (root / name).write_bytes(raw)
-                manifest["artifacts"].append({
-                    "path": name, "sizeBytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
-                })
-            with self.assertRaisesRegex(RuntimeError, "retired button helpers"):
-                payload(root, manifest, False)
+        for bad_host in (
+            b"function clickButton() {}\nfunction hudTarget() {}\n",
+            b"function attachFboTracker(gl) { gl.__novaFboTracker = {}; }\n",
+            b"function blitToCanvasGpuOnly() {}\n",
+            b"mod._nova_r2d_probe_wasm_ready();\n",
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest = sample(False)[0]
+                manifest["artifacts"] = []
+                for name, raw in [("index.html", b"test"), ("nova_web_host.js", bad_host)]:
+                    (root / name).write_bytes(raw)
+                    manifest["artifacts"].append({
+                        "path": name, "sizeBytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+                    })
+                with self.assertRaisesRegex(RuntimeError, "retired button helpers"):
+                    payload(root, manifest, False)
 
 
 if __name__ == "__main__":

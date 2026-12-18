@@ -1,5 +1,7 @@
 #include "backends/null/null_device.hpp"
 
+#if NOVA_RHI_ENABLE_TEST_HOOKS
+
 #include <new>
 #include <utility>
 
@@ -190,6 +192,7 @@ void NullDevice::OnBackendDestroy(ResourceKind kind, u64 handleRaw, u64 backendI
 void NullDevice::OnSubmissionPublished(SubmissionToken token, const CommandBuffer& commandBuffer) noexcept {
     ++m_stats.submissionsSucceeded;
     RecordAudit(NullAuditOp::SubmissionSucceeded, ResourceKind::Buffer, 0, token.value);
+    const Span<const Barrier> barriers = commandBuffer.Barriers();
     CommandStreamReader reader(commandBuffer.Bytes());
     CommandRecordView view;
     while (reader.Next(view)) {
@@ -205,14 +208,19 @@ void NullDevice::OnSubmissionPublished(SubmissionToken token, const CommandBuffe
             default: break;
         }
         RecordAudit(NullAuditOp::Command, ResourceKind::Buffer, 0, static_cast<u64>(view.op), view.commandIndex);
-    }
-    const Span<const Barrier> barriers = commandBuffer.Barriers();
-    for (size_t i = 0; i < barriers.Size(); ++i) {
-        const Barrier& barrier = barriers[i];
-        ++m_stats.barriersRecorded;
-        RecordAudit(NullAuditOp::BarrierRecorded, barrier.kind, barrier.handle,
-                    static_cast<u64>(barrier.oldLayout), static_cast<u64>(barrier.newLayout),
-                    static_cast<u64>(barrier.dstStageMask) | static_cast<u64>(barrier.dstAccessMask));
+        if (view.op == CommandOp::Barriers) {
+            CommandBarriersPayload payload{};
+            if (view.ReadPayload(payload) && static_cast<size_t>(payload.first) <= barriers.Size() &&
+                static_cast<size_t>(payload.count) <= barriers.Size() - static_cast<size_t>(payload.first)) {
+                for (u32 i = 0; i < payload.count; ++i) {
+                    const Barrier& barrier = barriers[payload.first + i];
+                    ++m_stats.barriersRecorded;
+                    RecordAudit(NullAuditOp::BarrierRecorded, barrier.kind, barrier.handle,
+                                static_cast<u64>(barrier.oldLayout), static_cast<u64>(barrier.newLayout),
+                                static_cast<u64>(barrier.dstStageMask) | static_cast<u64>(barrier.dstAccessMask));
+                }
+            }
+        }
     }
 }
 
@@ -256,6 +264,39 @@ Result<SubmissionToken> NullDevice::Submit(const CommandBuffer& commandBuffer) {
         RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, 0, static_cast<u64>(m_injectedCode));
         return Result<SubmissionToken>::Failure(
                 Error{m_injectedCode, StringView("RHI.NullDevice"), StringView("injected submit failure"), 0});
+    }
+    if (!commandBuffer.IsSealed()) {
+        ++m_stats.submissionsFailed;
+        RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, 0, static_cast<u64>(ErrorCode::InvalidState));
+        return Result<SubmissionToken>::Failure(
+                Error{ErrorCode::InvalidState, StringView("RHI.NullDevice"),
+                      StringView("command buffer is not sealed"), 0});
+    }
+    if (commandBuffer.FormatVersion() != kCommandStreamFormatVersion) {
+        ++m_stats.submissionsFailed;
+        RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, 0,
+                    static_cast<u64>(ErrorCode::UnsupportedPlatform));
+        return Result<SubmissionToken>::Failure(
+                Error{ErrorCode::UnsupportedPlatform, StringView("RHI.NullDevice"),
+                      StringView("command stream format version mismatch"), 0});
+    }
+    if (commandBuffer.DeviceEpoch() != GetEpoch()) {
+        ++m_stats.submissionsFailed;
+        RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, 0,
+                    static_cast<u64>(ErrorCode::CrossContext));
+        return Result<SubmissionToken>::Failure(
+                Error{ErrorCode::CrossContext, StringView("RHI.NullDevice"),
+                      StringView("command buffer belongs to a different device epoch"), 0});
+    }
+    const CommandStreamValidationResult streamCheck = ValidateCommandStream(
+            commandBuffer.Bytes(), commandBuffer.CommandCount(), commandBuffer.Barriers().Size());
+    if (!streamCheck.ok) {
+        ++m_stats.submissionsFailed;
+        RecordAudit(NullAuditOp::SubmissionFailed, ResourceKind::Buffer, commandBuffer.Id(),
+                    static_cast<u64>(streamCheck.code), static_cast<u64>(streamCheck.byteOffset));
+        return Result<SubmissionToken>::Failure(
+                Error{streamCheck.code, StringView("RHI.NullDevice"), streamCheck.messageView,
+                      static_cast<u32>(streamCheck.byteOffset)});
     }
     SubmissionToken candidate{};
     const Result<void> prepared = PrepareSubmission(commandBuffer, candidate);
@@ -380,3 +421,5 @@ Result<void> NullDevice::FormatTrace(AllocatorContext allocator, String& outTrac
 }
 
 } // namespace nova::rhi
+
+#endif // NOVA_RHI_ENABLE_TEST_HOOKS

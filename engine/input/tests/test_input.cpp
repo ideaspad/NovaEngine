@@ -126,6 +126,16 @@ void Ring(AllocatorContext a, const ActionMap& map) {
     NOVA_CHECK(q.Pop(r) && r.event.value.x == 3);
     NOVA_CHECK(q.Pop(r) && r.event.value.x == 5);
     NOVA_CHECK(q.Pop(r) && r.event.value.x == 6);
+    // A per-button cancel must not allow motion coalescing during another button's drag.
+    NOVA_CHECK(q.Push({mouse, EventKind::Down, 1}, 7, stamp));
+    NOVA_CHECK(q.Push({mouse, EventKind::Down, 2}, 7, stamp));
+    NOVA_CHECK(q.Push({mouse, EventKind::Cancel, 2}, 8, stamp));
+    NOVA_CHECK(q.Push({mouse, EventKind::MouseMove, 1, {2, 3}}, 8, stamp));
+    NOVA_CHECK(q.Push({mouse, EventKind::MouseMove, 1, {3, 4}}, 9, stamp));
+    NOVA_CHECK(q.Push({mouse, EventKind::Cancel}, 9, stamp));
+    NOVA_CHECK(q.Count() == 6 && q.Stats().coalesced == 2);
+    while (q.Pop(r)) {
+    }
     const EventKind kinds[] = {EventKind::Down,   EventKind::Down,   EventKind::Up,        EventKind::Up,
                                EventKind::Cancel, EventKind::Cancel, EventKind::Disconnect};
     for (auto kind : kinds) {
@@ -324,8 +334,15 @@ struct Trace {
         return {this, Hit, Pointer, Record};
     }
 };
-void Capture(AllocatorContext a, const ActionMap& map) {
-    Trace trace;
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_TEST_NOINLINE __attribute__((noinline))
+#else
+#define NOVA_TEST_NOINLINE
+#endif
+NOVA_TEST_NOINLINE void Capture(AllocatorContext a, const ActionMap& map) {
+    auto tracePtr = MakeUnique<Trace>(a);
+    NOVA_CHECK(tracePtr);
+    auto& trace = *tracePtr;
     InputRouter router;
     NOVA_CHECK(router.Initialize(a, kScope, map, InputSource::Live, 32, trace.Hooks()));
     NOVA_CHECK(router.SetSurface(Screen()));
@@ -380,8 +397,10 @@ void Capture(AllocatorContext a, const ActionMap& map) {
     NOVA_CHECK(secondary.Collect({key2, EventKind::Up, 32}, 5) && Get(NOVA_GET(secondary.Step(4)), kJump).justReleased);
     Pass("ROUTE-01");
 }
-void Steps(AllocatorContext a, const ActionMap& map) {
-    Trace trace;
+NOVA_TEST_NOINLINE void Steps(AllocatorContext a, const ActionMap& map) {
+    auto tracePtr = MakeUnique<Trace>(a);
+    NOVA_CHECK(tracePtr);
+    auto& trace = *tracePtr;
     InputRouter router;
     NOVA_CHECK(router.Initialize(a, kScope, map, InputSource::Live, 32, trace.Hooks()));
     auto key = NOVA_GET(router.Connect(DeviceKind::Keyboard, 1));
@@ -451,9 +470,12 @@ uint64_t Digest(uint64_t hash, const ActionFrame& frame) {
     }
     return hash;
 }
-void Replay(AllocatorContext a, const ActionMap& map) {
-    Trace liveTrace;
-    Trace replayTrace;
+NOVA_TEST_NOINLINE void Replay(AllocatorContext a, const ActionMap& map) {
+    auto liveTracePtr = MakeUnique<Trace>(a);
+    auto replayTracePtr = MakeUnique<Trace>(a);
+    NOVA_CHECK(liveTracePtr && replayTracePtr);
+    auto& liveTrace = *liveTracePtr;
+    auto& replayTrace = *replayTracePtr;
     InputRouter live;
     InputRouter replay;
     InputRouter logical;
@@ -524,9 +546,11 @@ void Replay(AllocatorContext a, const ActionMap& map) {
     printf("trajectory x=%d fingerprint=%016llx\n", x, static_cast<unsigned long long>(hash));
     Pass("ROUTE-03");
 }
-void Pads(AllocatorContext a, const ActionMap& map) {
+NOVA_TEST_NOINLINE void Pads(AllocatorContext a, const ActionMap& map) {
     InputRouter router;
-    Trace trace;
+    auto tracePtr = MakeUnique<Trace>(a);
+    NOVA_CHECK(tracePtr);
+    auto& trace = *tracePtr;
     NOVA_CHECK(router.Initialize(a, kScope, map, InputSource::Live, 64, trace.Hooks()));
     NOVA_CHECK(router.SetSurface(Screen()));
     auto touch = NOVA_GET(router.Connect(DeviceKind::Touch, 1));
@@ -734,6 +758,229 @@ void C14Contract(AllocatorContext a, const ActionMap& map) {
     }
     Pass("C14-01");
 }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void Wp05FullInput(AllocatorContext a) {
+    // 1. ActionFrame stack footprint must stay tiny (m_edges is allocator-managed, not ~100 KiB inline).
+    static_assert(sizeof(ActionFrame) < 4096u, "ActionFrame::m_edges must be allocator-managed");
+
+    // 2. Complete W3C physical keycode round-trip + modifier helpers + KeyP behaves as an ordinary key.
+    {
+        const PhysicalKey sampleKeys[] = {
+            PhysicalKey::Backspace,   PhysicalKey::Tab,          PhysicalKey::Enter,        PhysicalKey::Escape,
+            PhysicalKey::Space,       PhysicalKey::ArrowLeft,    PhysicalKey::ArrowUp,      PhysicalKey::ArrowRight,
+            PhysicalKey::ArrowDown,   PhysicalKey::Digit0,       PhysicalKey::Digit9,       PhysicalKey::KeyA,
+            PhysicalKey::KeyP,        PhysicalKey::KeyZ,         PhysicalKey::F1,           PhysicalKey::F12,
+            PhysicalKey::F24,         PhysicalKey::Numpad0,      PhysicalKey::NumpadEnter,  PhysicalKey::ShiftLeft,
+            PhysicalKey::ShiftRight,  PhysicalKey::ControlLeft,  PhysicalKey::ControlRight, PhysicalKey::AltLeft,
+            PhysicalKey::AltRight,    PhysicalKey::MetaLeft,     PhysicalKey::MetaRight,    PhysicalKey::BracketLeft,
+            PhysicalKey::Backslash,   PhysicalKey::Quote,        PhysicalKey::Backquote,    PhysicalKey::IntlBackslash,
+            PhysicalKey::MouseLeft,   PhysicalKey::MouseRight,   PhysicalKey::MouseMiddle,  PhysicalKey::MouseWheel,
+            PhysicalKey::TouchPrimary,
+        };
+        for (const PhysicalKey k : sampleKeys) {
+            const StringView name = W3cCodeFromPhysicalKey(k);
+            NOVA_CHECK(!name.IsEmpty());
+            NOVA_CHECK(PhysicalKeyFromW3cCode(name) == k);
+            NOVA_CHECK(ControlCodeFromW3cCode(name) == ControlCode(k));
+        }
+        NOVA_CHECK(PhysicalKeyFromW3cCode("UnknownKeyName") == PhysicalKey::None);
+        NOVA_CHECK(W3cCodeFromPhysicalKey(PhysicalKey::None).IsEmpty());
+        NOVA_CHECK(ModifierBitForCode(ControlCode(PhysicalKey::ShiftLeft)) == kModShift);
+        NOVA_CHECK(ModifierBitForCode(ControlCode(PhysicalKey::ShiftRight)) == kModShift);
+        NOVA_CHECK(ModifierBitForCode(ControlCode(PhysicalKey::ControlLeft)) == kModCtrl);
+        NOVA_CHECK(ModifierBitForCode(ControlCode(PhysicalKey::AltRight)) == kModAlt);
+        NOVA_CHECK(ModifierBitForCode(ControlCode(PhysicalKey::MetaLeft)) == kModMeta);
+        NOVA_CHECK(!IsModifierCode(ControlCode(PhysicalKey::KeyP)));
+    }
+
+    // 3. Cross-context keybinding reuse + declarative project JSON ActionMap + modifiers + KeyP unhijacked.
+    {
+        const char* kProjectJson = R"json({
+            "version": 1,
+            "actions": [
+                {"id": 1, "type": "Axis2D", "aggregate": "SumClamp", "contextGroup": 1},
+                {"id": 2, "type": "Button", "bufferSeconds": 0.05, "fixedHz": 60, "contextGroup": 1},
+                {"id": 3, "type": "Button", "contextGroup": 1},
+                {"id": 4, "type": "Button", "contextGroup": 1},
+                {"id": 5, "type": "Button", "contextGroup": 2},
+                {"id": 6, "type": "Button", "contextGroup": 1},
+                {"id": 7, "type": "Pointer", "contextGroup": 1}
+            ],
+            "bindings": [
+                {"id": 101, "actionId": 1, "device": "Keyboard", "primary": "KeyD", "negative": "KeyA", "up": "KeyW", "down": "KeyS"},
+                {"id": 102, "actionId": 2, "device": "Keyboard", "primary": "Space"},
+                {"id": 103, "actionId": 3, "device": "Keyboard", "primary": "KeyP"},
+                {"id": 104, "actionId": 4, "device": "Keyboard", "primary": "KeyS", "modifiers": ["Ctrl"]},
+                {"id": 105, "actionId": 5, "device": "Keyboard", "primary": "Space"},
+                {"id": 106, "actionId": 6, "device": "Mouse", "primary": "MouseRight"},
+                {"id": 107, "actionId": 7, "device": "Mouse", "primary": "MouseLeft"},
+                {"id": 108, "actionId": 7, "device": "Touch", "primary": "TouchPrimary"}
+            ]
+        })json";
+
+        ActionMap map;
+        NOVA_CHECK(map.LoadFromJson(a, kProjectJson));
+        NOVA_CHECK(map.Actions().Size() == 7u && map.Bindings().Size() == 8u);
+        NOVA_CHECK(map.Actions()[1].bufferTicks == 3u);
+        // Same-context collision still rejected; existing map preserved.
+        const uint64_t rev = map.Revision();
+        const char* kBadConflictJson = R"json({
+            "version": 1,
+            "actions": [
+                {"id": 1, "contextGroup": 1},
+                {"id": 2, "contextGroup": 1}
+            ],
+            "bindings": [
+                {"id": 10, "actionId": 1, "device": "Keyboard", "primary": "Space"},
+                {"id": 11, "actionId": 2, "device": "Keyboard", "primary": "Space"}
+            ]
+        })json";
+        NOVA_CHECK(map.LoadFromJson(a, kBadConflictJson).Code() == ErrorCode::AlreadyExists);
+        NOVA_CHECK(map.LoadFromJson(a, R"({"version":2,"actions":[],"bindings":[]})").Code() ==
+                   ErrorCode::VersionMismatch);
+        NOVA_CHECK(map.Revision() == rev && map.Actions().Size() == 7u);
+
+        // Explicit empty JSON map succeeds.
+        ActionMap emptyJsonMap;
+        NOVA_CHECK(emptyJsonMap.LoadFromJson(a, R"({"version":1,"actions":[],"bindings":[]})"));
+        NOVA_CHECK(emptyJsonMap.IsExplicitEmpty());
+
+        auto tracePtr = MakeUnique<Trace>(a);
+        NOVA_CHECK(tracePtr);
+        auto& trace = *tracePtr;
+        InputRouter router;
+        NOVA_CHECK(router.Initialize(a, kScope, map, InputSource::Live, 64, trace.Hooks()));
+        NOVA_CHECK(router.SetSurface(Screen()));
+        const DeviceId kb = NOVA_GET(router.Connect(DeviceKind::Keyboard, 1));
+        const DeviceId mouse = NOVA_GET(router.Connect(DeviceKind::Mouse, 2));
+        const DeviceId touch = NOVA_GET(router.Connect(DeviceKind::Touch, 3));
+
+        // Block Menu context (group 2) during Gameplay -> Space fires Gameplay action 2 only, KeyP fires action 3!
+        auto blockMenu = NOVA_GET(router.PushContext({10, ContextBlockMode::BlockLower, {}, 2u}));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::Space)}, 10));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyP)}, 11));
+        const ActionFrame* f1 = NOVA_GET(router.Step(1));
+        NOVA_CHECK(Get(f1, 2).held && !Get(f1, 5).held && Get(f1, 3).held);
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::Space)}, 12));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyP)}, 13));
+        NOVA_CHECK(router.Step(2));
+        router.PopContext(blockMenu);
+
+        // Switch to Menu: block Gameplay (group 1) -> Space fires Menu action 5 only!
+        auto blockGameplay = NOVA_GET(router.PushContext({10, ContextBlockMode::BlockLower, {}, 1u}));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::Space)}, 14));
+        const ActionFrame* f3 = NOVA_GET(router.Step(3));
+        NOVA_CHECK(!Get(f3, 2).held && Get(f3, 5).held);
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::Space)}, 15));
+        NOVA_CHECK(router.Step(4));
+        router.PopContext(blockGameplay);
+
+        // Modifier bits (ShiftL + ShiftR partial release stays shifted) + Ctrl+S binding.
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ShiftLeft)}, 20));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ShiftRight)}, 21));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ShiftLeft)}, 22));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::ControlLeft)}, 23));
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyS)}, 24));
+        const ActionFrame* f5 = NOVA_GET(router.Step(5));
+        NOVA_CHECK((f5->Modifiers() & (kModShift | kModCtrl)) == (kModShift | kModCtrl));
+        NOVA_CHECK(Get(f5, 4).held);
+        // Releasing Ctrl BEFORE S, then releasing S still releases Ctrl+S cleanly (no stuck state!).
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ControlLeft)}, 25));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyS)}, 26));
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::ShiftRight)}, 27));
+        const ActionFrame* f6 = NOVA_GET(router.Step(6));
+        NOVA_CHECK(f6->Modifiers() == kModNone && !Get(f6, 4).held);
+
+        // OnHostSuspend clears digital physical key bits (Alt-Tab without keyup -> first keypress responds!).
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyD)}, 30));
+        NOVA_CHECK(Get(NOVA_GET(router.Step(7)), 1).x == 32767);
+        NOVA_CHECK(router.OnHostSuspend(31, true));
+        NOVA_CHECK(!Get(NOVA_GET(router.Step(8)), 1).held);
+        // OS repeat is still ignored; fresh non-repeat Down('D') responds immediately!
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyD), {}, 0, true}, 32));
+        NOVA_CHECK(!Get(NOVA_GET(router.Step(9)), 1).held);
+        NOVA_CHECK(router.Collect({kb, EventKind::Down, ControlCode(PhysicalKey::KeyD)}, 33));
+        NOVA_CHECK(Get(NOVA_GET(router.Step(10)), 1).justPressed && Get(router.PublishedFrame(), 1).x == 32767);
+        NOVA_CHECK(router.Collect({kb, EventKind::Up, ControlCode(PhysicalKey::KeyD)}, 34));
+        NOVA_CHECK(router.Step(11));
+
+        // Hover pointer + EventKind::Wheel (game surface accumulation & per-step reset, plus UI wheel routing).
+        NOVA_CHECK(router.Collect({mouse, EventKind::MouseMove, 0, {500.0f, 300.0f}}, 40));
+        NOVA_CHECK(router.Collect({mouse, EventKind::Wheel, ControlCode(PhysicalKey::MouseWheel), {0.0f, -120.0f}}, 41));
+        NOVA_CHECK(router.Collect({mouse, EventKind::Wheel, ControlCode(PhysicalKey::MouseWheel), {10.0f, -60.0f}}, 42));
+        NOVA_CHECK(router.Collect({kb, EventKind::Wheel, 1, {0.0f, 1.0f}}, 43).Code() == ErrorCode::InvalidArgument);
+        const ActionFrame* f12 = NOVA_GET(router.Step(12));
+        NOVA_CHECK(f12->HasHover() && f12->HoverTarget() == 0u && f12->HoverPosition().ApproxEquals({200.0f, 150.0f}));
+        NOVA_CHECK(f12->WheelDelta().ApproxEquals({10.0f, -180.0f}));
+        // Next step resets wheel impulse to zero while preserving hover!
+        const ActionFrame* f13 = NOVA_GET(router.Step(13));
+        NOVA_CHECK(f13->WheelDelta().ApproxEquals({0.0f, 0.0f}) && f13->HasHover());
+
+        // Concurrent mouse buttons on game surface: MouseLeft + MouseRight simultaneously held, release Left first!
+        NOVA_CHECK(router.Collect({mouse, EventKind::Down, ControlCode(PhysicalKey::MouseLeft), {500.0f, 300.0f}, 1u}, 50));
+        NOVA_CHECK(router.Collect({mouse, EventKind::Down, ControlCode(PhysicalKey::MouseRight), {500.0f, 300.0f}, 1u}, 51));
+        const ActionFrame* f14 = NOVA_GET(router.Step(14));
+        NOVA_CHECK(Get(f14, 7).held && Get(f14, 6).held && router.CaptureCount() == 2u);
+        NOVA_CHECK(router.Collect({mouse, EventKind::Up, ControlCode(PhysicalKey::MouseLeft), {520.0f, 300.0f}, 1u}, 52));
+        const ActionFrame* f15 = NOVA_GET(router.Step(15));
+        NOVA_CHECK(!Get(f15, 7).held && Get(f15, 6).held && router.CaptureCount() == 1u);
+        NOVA_CHECK(f15->Edges().Size() == 1u && f15->Edges()[0].kind == EdgeKind::Release);
+        NOVA_CHECK(router.Collect({mouse, EventKind::Up, ControlCode(PhysicalKey::MouseRight), {520.0f, 300.0f}, 1u}, 53));
+        const ActionFrame* f16 = NOVA_GET(router.Step(16));
+        NOVA_CHECK(!Get(f16, 7).held && !Get(f16, 6).held && router.CaptureCount() == 0u);
+        NOVA_CHECK(f16->Edges().Size() == 1u && f16->Edges()[0].kind == EdgeKind::Release);
+
+        // Multi-touch snapshot + pointercancel with code=0 and CancelPointerById never stuck!
+        NOVA_CHECK(router.Collect({touch, EventKind::Down, ControlCode(PhysicalKey::TouchPrimary), {400.0f, 200.0f}, 20u}, 60));
+        NOVA_CHECK(router.Collect({touch, EventKind::Down, ControlCode(PhysicalKey::TouchPrimary), {600.0f, 260.0f}, 10u}, 61));
+        const ActionFrame* f17 = NOVA_GET(router.Step(17));
+        NOVA_CHECK(router.ActiveTouchCount() == 2u && f17->Touches().Size() == 2u);
+        NOVA_CHECK(f17->Touches()[0].pointer == 10u && f17->Touches()[1].pointer == 20u);
+        // Cancel finger 10 with code=0, cancel finger 20 via CancelPointerById -> 0 stuck captures!
+        NOVA_CHECK(router.Collect({touch, EventKind::Cancel, 0u, {0.0f, 0.0f}, 10u}, 62));
+        NOVA_CHECK(router.CancelPointerById(20u));
+        const ActionFrame* f18 = NOVA_GET(router.Step(18));
+        NOVA_CHECK(router.ActiveTouchCount() == 0u && router.CaptureCount() == 0u && f18->Touches().IsEmpty() &&
+                   !Get(f18, 7).held);
+        NOVA_CHECK(f18->Edges().Size() == 1u && f18->Edges()[0].kind == EdgeKind::Cancel);
+
+        // Security & numeric bounds hardening regressions (LimitMagnitude/Process finite guards,
+        // JSON duplicate-key/missing-version rejection, InjectBatch intra-batch Disconnect preflight).
+        const Vec2 hugeLimited = LimitMagnitude({1e30f, 1e30f});
+        NOVA_CHECK(isfinite(hugeLimited.x) && isfinite(hugeLimited.y) && AbsFloat(hugeLimited.Length() - 1.0f) < 1e-4f);
+        const Vec2 nanLimited = LimitMagnitude({NAN, 0.0f});
+        NOVA_CHECK(nanLimited.x == 0.0f && nanLimited.y == 0.0f);
+        InputBinding tmpBind{1, 1, DeviceKind::Gamepad, 1};
+        const Sample nanSample = Process(tmpBind, ActionValueType::Axis2D, {NAN, INFINITY}, false, 1);
+        NOVA_CHECK(!nanSample.held && nanSample.value.x == 0.0f && nanSample.value.y == 0.0f);
+        NOVA_CHECK(map.LoadFromJson(a, R"({"actions":[],"bindings":[]})").Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(map.LoadFromJson(a, R"({"version":1,"actions":[{"id":1,"id":2}],"bindings":[]})").Code() ==
+                   ErrorCode::DuplicateKey);
+        {
+            InputRouter injRouter;
+            NOVA_CHECK(injRouter.Initialize(a, kScope, map, InputSource::Live, 16));
+            const DeviceId dev0 = NOVA_GET(injRouter.Connect(DeviceKind::Keyboard, 1));
+            const HostEvent badBatch[2] = {{dev0, EventKind::Disconnect}, {dev0, EventKind::Down, 'A'}};
+            const uint64_t badTs[2] = {2u, 3u};
+            NOVA_CHECK(injRouter.InjectBatch(kScope, 1u, {badBatch, 2}, {badTs, 2}).Code() == ErrorCode::InvalidHandle);
+            // Must remain connected (zero partial enqueue) and still accept a valid batch on tick 1!
+            const HostEvent goodBatch[1] = {{dev0, EventKind::Down, ControlCode(PhysicalKey::Space)}};
+            const uint64_t goodTs[1] = {4u};
+            NOVA_CHECK(injRouter.InjectBatch(kScope, 1u, {goodBatch, 1}, {goodTs, 1}));
+        }
+
+        // ActionFrame::CopyFrom into allocator-managed local frame + SetActionMap hot-swap.
+        ActionFrame copied;
+        NOVA_CHECK(copied.CopyFrom(a, *f18));
+        Compare(copied, *f18);
+        NOVA_CHECK(router.SetActionMap(emptyJsonMap));
+        const ActionFrame* f19 = NOVA_GET(router.Step(19));
+        NOVA_CHECK(f19->Actions().IsEmpty());
+    }
+    Pass("WP05-01");
+}
 } // namespace
 int main() {
     HeapAllocator heap;
@@ -750,9 +997,10 @@ int main() {
         Replay(a, map);
         Pads(a, map);
         C14Contract(a, map);
+        Wp05FullInput(a);
     }
     NOVA_CHECK(!heap.ActiveBytes() && !heap.ActiveCount() && !heap.InvalidDeallocationCount() &&
                !heap.CrossContextDeallocationCount());
     printf("NOVA_INPUT_TESTS groups=%u checks=%u leaks=0\n", groups, checks);
-    return groups == 10 ? 0 : 1;
+    return groups == 11 ? 0 : 1;
 }

@@ -298,6 +298,13 @@ EMSCRIPTEN_KEEPALIVE const uint8_t* nova_b2d_readback_rgba() {
     if (!gInitialized || !gDevice) return nullptr;
     const size_t expected = static_cast<size_t>(gWidth) * static_cast<size_t>(gHeight) * 4u;
     if (gReadbackRgba.Size() != expected) return nullptr;
+    // Explicit on-demand GPU sync ONLY for requested offscreen readback
+    // (matches Renderer2D::ReadbackRGBA8(); normal Render() path has zero WaitIdle).
+    Result<void> idle = gDevice->WaitIdle();
+    if (idle.IsErr()) {
+        SetErrView(idle.GetError().message);
+        return nullptr;
+    }
     Result<void> r = gDevice->ReadTextureRGBA8TopLeft(
         gApp.ColorTexture(), 0u, Span<uint8_t>(gReadbackRgba.Data(), expected));
     if (r.IsErr()) {

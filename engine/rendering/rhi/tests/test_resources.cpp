@@ -501,8 +501,16 @@ void Gpu05SamplerCache(TestContext& context) {
         const Result<SamplerHandle> comparisonSampler = device->CreateSampler(invalid);
         NOVA_CHECK(context, comparisonSampler.IsOk());
         NOVA_CHECK(context, device->Stats().samplerBackendCreates == 3);
+        // Shared deduplicated samplers are reference-counted (RFC-0013 §07 / RHI §7.1):
+        // releasing one of the two shared references keeps the underlying sampler alive.
         NOVA_CHECK(context, device->DestroySampler(samplerA.Value()).IsOk());
         NOVA_CHECK(context, device->GetTextureDesc(TextureHandle()).IsErr());
+        const Result<SamplerHandle> sharedAgain = device->CreateSampler(desc);
+        NOVA_CHECK(context, sharedAgain.IsOk() && sharedAgain.Value() == samplerA.Value());
+        NOVA_CHECK(context, device->Stats().samplerBackendCreates == 3);
+        // Releasing both remaining references destroys the backend sampler once.
+        NOVA_CHECK(context, device->DestroySampler(samplerB.Value()).IsOk());
+        NOVA_CHECK(context, device->DestroySampler(sharedAgain.Value()).IsOk());
         const Result<SamplerHandle> recreated = device->CreateSampler(desc);
         NOVA_CHECK(context, recreated.IsOk() && recreated.Value() != samplerA.Value());
         NOVA_CHECK(context, device->Stats().samplerBackendCreates == 4);

@@ -1,6 +1,7 @@
 #include "vulkan_device.hpp"
 
 #include "resources/format.hpp"
+#include "sequence/array.hpp"
 #include "sync/barrier_compiler.hpp"
 
 #if defined(__ANDROID__)
@@ -47,12 +48,27 @@ VKAPI_ATTR VkBool32 VKAPI_CALL Debug(VkDebugUtilsMessageSeverityFlagBitsEXT seve
     fprintf(stderr, "%s %s\n", id, data->pMessage);
     return VK_FALSE;
 }
-template <class T> T Proc(VkInstance instance, const char* name) {
-    PFN_vkVoidFunction p = vkGetInstanceProcAddr(instance, name);
+template <class T> T ConvertProc(PFN_vkVoidFunction p) {
     T result{};
     static_assert(sizeof(result) == sizeof(p));
     memcpy(&result, &p, sizeof(p));
     return result;
+}
+template <class T> T Proc(VkInstance instance, const char* name) {
+    return ConvertProc<T>(vkGetInstanceProcAddr(instance, name));
+}
+template <class T> bool PrepareList(Array<T>& list, u32 count) {
+    list.Clear();
+    // A non-null data pointer keeps a zero-size second query in fill mode.
+    if (!list.Reserve(count ? count : 1u)) {
+        return false;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        if (!list.TryEmplaceBack()) {
+            return false;
+        }
+    }
+    return true;
 }
 bool Supports(const VkExtensionProperties* properties, u32 count, const char* name) {
     for (u32 i = 0; i < count; ++i) {
@@ -82,11 +98,30 @@ VkFormat Native(Format format) {
                                     VK_FORMAT_D32_SFLOAT};
     return u32(format) < sizeof(formats) / sizeof(*formats) ? formats[u32(format)] : VK_FORMAT_UNDEFINED;
 }
+// One acquired image can span several submissions, including uploads
+// before the first draw. The presentation semaphore has a single producer.
+struct FrameSubmit {
+    bool waitAcquire;
+    bool signalReady;
+};
+constexpr FrameSubmit FrameSync(bool acquired, u64 previous, bool finishing) {
+    return {acquired && previous == 0, acquired && finishing};
+}
+constexpr bool RestoreAcquired(ResourceLayout native, ResourceLayout previous) {
+    return native == ResourceLayout::Present && previous != ResourceLayout::Undefined &&
+           previous != ResourceLayout::Present;
+}
+#include "test_vulkan_frame.inc"
+
+struct LegacyPass;
 struct Frame {
+    LegacyPass* passes{};
+    VkFence fence{};
     VkSemaphore acquired{};
     VkCommandBuffer cmd{};
     u64 submitted = 0;
 };
+void ReleaseLegacyPasses(VkDevice device, AllocatorContext allocator, Frame& frame);
 struct Chain {
     VkSwapchainKHR handle{};
     VkImage images[kImages]{};
@@ -121,12 +156,39 @@ struct Object {
     bool external = false;
     bool valid = false;
     bool nextValid = false;
+    bool stencilValid = false;
+    bool nextStencilValid = false;
+    bool sampledUpload = false;
+    bool nextSampledUpload = false;
     u32 uploadedRows = 0;
     u32 nextUploadedRows = 0;
     ResourceState state{};
+    ResourceState beforePresent{};
     ResourceState next{};
     char entry[128]{};
 };
+// NVSH Spirv13 also applies to direct RHI modules, which can bypass
+// the offline package reader. SPIR-V reserves the top and bottom bytes.
+constexpr bool PortableSpirv(u32 version) noexcept {
+    return (version & 0xffff00ffu) == 0x00010000u && version <= 0x00010300u;
+}
+static_assert(PortableSpirv(0x00010000u) && PortableSpirv(0x00010300u));
+static_assert(!PortableSpirv(0x00010400u) && !PortableSpirv(0x00010301u) && !PortableSpirv(0x01010300u));
+
+VkFormat NativeVertexFormat(VertexFormat format) noexcept {
+    switch (format) {
+        case VertexFormat::Float32: return VK_FORMAT_R32_SFLOAT;
+        case VertexFormat::Float32x2: return VK_FORMAT_R32G32_SFLOAT;
+        case VertexFormat::Float32x3: return VK_FORMAT_R32G32B32_SFLOAT;
+        case VertexFormat::Float32x4: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case VertexFormat::Uint8x4: return VK_FORMAT_R8G8B8A8_UINT;
+        case VertexFormat::Uint16x2: return VK_FORMAT_R16G16_UINT;
+        case VertexFormat::Uint16x4: return VK_FORMAT_R16G16B16A16_UINT;
+        case VertexFormat::Uint32: return VK_FORMAT_R32_UINT;
+        case VertexFormat::Unorm8x4: return VK_FORMAT_R8G8B8A8_UNORM;
+    }
+    return VK_FORMAT_UNDEFINED;
+}
 VkImageAspectFlags Aspect(Format f) {
     if (IsStencilFormat(f)) {
         return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -144,6 +206,12 @@ struct VulkanDevice::Impl {
     VkSurfaceKHR nativeSurface{};
     VkPhysicalDevice gpu{};
     VkDevice device{};
+    PFN_vkCmdBeginRendering beginRendering{};
+    PFN_vkCmdEndRendering endRendering{};
+    PFN_vkCmdPipelineBarrier2 pipelineBarrier2{};
+    PFN_vkQueueSubmit2 queueSubmit2{};
+    PFN_vkWaitSemaphores waitSemaphores{};
+    PFN_vkGetSemaphoreCounterValue semaphoreValue{};
     VkQueue queue{};
     u32 family = UINT32_MAX;
     VmaAllocator allocator{};
@@ -151,10 +219,14 @@ struct VulkanDevice::Impl {
     u32 capacity = 0;
     u32 sets = 0;
     VkCommandPool commandPool{};
+    bool enhanced = false;
     VkSemaphore timeline{};
     Frame frames[kFrames]{};
     u32 slot = 0;
     Chain chain{};
+    Chain retiredChains[kImages]{};
+    u32 retiredCount = 0;
+    u64 retireAfter = 0;
     Chain* importing = nullptr;
     SwapchainHandle swapchain{};
     SwapchainImage current{};
@@ -266,21 +338,20 @@ struct VulkanDevice::Impl {
         vkDestroySwapchainKHR(device, c.handle, nullptr);
         c = Chain{};
     }
-    Result<void> WaitPresents() {
-        for (u32 i = 0; i < chain.count; ++i) {
-            if (chain.pending[i]) {
-                auto r = Status(vkWaitForFences(device, 1, &chain.presented[i], VK_TRUE, kTimeout), "present fence");
-                if (r.IsErr()) {
-                    return r;
-                }
-                r = Status(vkResetFences(device, 1, &chain.presented[i]), "reset completed present fence");
-                if (r.IsErr()) {
-                    return r;
-                }
-                chain.pending[i] = false;
+    void DropRetired();
+    void ReplaceChain(const Chain& replacement);
+    Result<void> WaitPresents();
+
+    void CompleteLegacy(u64 value) {
+        // All commands use one queue. A later submit fence covers prior work
+        // on that queue, but does not establish presentation completion.
+        for (auto& frame : frames) {
+            if (frame.submitted && frame.submitted <= value) {
+                ReleaseLegacyPasses(device, owner.m_allocator, frame);
+                frame.submitted = 0;
             }
         }
-        return Ok();
+        owner.SetCompletedSubmissionValue(value);
     }
     Result<void> Wait(u64 value) {
         if (owner.IsLost()) {
@@ -290,14 +361,26 @@ struct VulkanDevice::Impl {
             return Ok();
         }
         if (value > owner.m_lastSubmittedValue) {
-            return Fail("unsubmitted timeline value");
+            return Fail("unsubmitted value");
+        }
+        if (!enhanced) {
+            for (auto& frame : frames) {
+                if (frame.submitted == value) {
+                    auto result = Status(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, kTimeout), "submit fence");
+                    if (result.IsOk()) {
+                        CompleteLegacy(value);
+                    }
+                    return result;
+                }
+            }
+            return Fail("missing submit fence");
         }
         auto wait = Info<VkSemaphoreWaitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
         wait.semaphoreCount = 1;
         wait.pSemaphores = &timeline;
         wait.pValues = &value;
         ++log.timelineWaits;
-        auto r = Status(vkWaitSemaphores(device, &wait, kTimeout), "timeline wait");
+        auto r = Status(waitSemaphores(device, &wait, kTimeout), "timeline wait");
         if (r.IsOk()) {
             owner.SetCompletedSubmissionValue(value);
         }
@@ -311,7 +394,7 @@ struct VulkanDevice::Impl {
     Result<void> Record(VkCommandBuffer cmd, const CommandBuffer& commands);
     Result<void> EncodePass(VkCommandBuffer cmd, const CommandBeginRenderPassPayload& pass, CommandStreamReader reader);
     Result<void> Begin(VkCommandBuffer& cmd);
-    Result<void> Send(VkCommandBuffer cmd, u64 value, bool present);
+    Result<void> Send(VkCommandBuffer cmd, u64 value, bool finishing);
 };
 
 VulkanDevice::VulkanDevice(AllocatorContext a) noexcept : DeviceBase(a, {BackendType::Vulkan, DeviceTier::Tier0}, {}) {
@@ -328,6 +411,9 @@ VulkanDevice::~VulkanDevice() {
             (void)p.WaitPresents();
             (void)vkDeviceWaitIdle(p.device);
         }
+        for (auto& frame : p.frames) {
+            ReleaseLegacyPasses(p.device, m_allocator, frame);
+        }
         EnqueueAllDeferredForTeardown();
         vkDestroyCommandPool(p.device, p.commandPool, nullptr);
         for (u32 kind = u32(ResourceKind::RenderPipeline) + 1; kind > 0; --kind) {
@@ -338,7 +424,9 @@ VulkanDevice::~VulkanDevice() {
             }
         }
         p.Drop(p.chain);
+        p.DropRetired();
         for (auto& frame : p.frames) {
+            vkDestroyFence(p.device, frame.fence, nullptr);
             vkDestroySemaphore(p.device, frame.acquired, nullptr);
         }
         vkDestroySemaphore(p.device, p.timeline, nullptr);
@@ -350,7 +438,9 @@ VulkanDevice::~VulkanDevice() {
         vkDestroyDevice(p.device, nullptr);
     }
     if (p.instance) {
-        vkDestroySurfaceKHR(p.instance, p.nativeSurface, nullptr);
+        if (p.nativeSurface) {
+            vkDestroySurfaceKHR(p.instance, p.nativeSurface, nullptr);
+        }
         if (p.debug) {
             Proc<PFN_vkDestroyDebugUtilsMessengerEXT>(p.instance, "vkDestroyDebugUtilsMessengerEXT")(p.instance,
                                                                                                      p.debug, nullptr);
@@ -377,212 +467,7 @@ Result<void> VulkanDevice::Open(void* window, ISurface& surface, VulkanDiagnosti
     return result;
 }
 
-Result<void> VulkanDevice::Impl::Init(void* window, bool validation) {
-#if !defined(__ANDROID__)
-    (void)window;
-    (void)validation;
-    return Fail("Vulkan surface requires Android ANativeWindow (ADR-0021)", ErrorCode::UnsupportedPlatform);
-#else
-    const char* layer = "VK_LAYER_KHRONOS_validation";
-    const char* extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
-                                VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
-                                VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
-    VkExtensionProperties props[512]{};
-    u32 n = 512;
-    if (vkEnumerateInstanceExtensionProperties(nullptr, &n, props) != VK_SUCCESS) {
-        return Fail("instance extension list");
-    }
-    for (u32 i = 0; i < (validation ? 5u : 4u); ++i) {
-        if (!Supports(props, n, extensions[i])) {
-            return Fail(extensions[i], ErrorCode::UnsupportedPlatform);
-        }
-    }
-    if (validation) {
-        VkLayerProperties layers[128]{};
-        n = 128;
-        if (vkEnumerateInstanceLayerProperties(&n, layers) != VK_SUCCESS) {
-            return Fail("instance layer list");
-        }
-        bool found = false;
-        for (u32 i = 0; i < n; ++i) {
-            if (!strcmp(layers[i].layerName, layer)) {
-                found = true;
-            }
-        }
-        if (!found) {
-            return Fail(layer, ErrorCode::MissingDependency);
-        }
-    }
-    auto app = Info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
-    app.apiVersion = VK_API_VERSION_1_3;
-    app.pApplicationName = "NovaEngine";
-    auto debugInfo = Info<VkDebugUtilsMessengerCreateInfoEXT>(VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT);
-    debugInfo.messageSeverity =
-        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-    debugInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
-                            VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
-                            VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
-    debugInfo.pfnUserCallback = Debug;
-    debugInfo.pUserData = &log;
-    auto checks = Info<VkValidationFeaturesEXT>(VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT);
-    VkValidationFeatureEnableEXT sync = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
-    checks.enabledValidationFeatureCount = 1;
-    checks.pEnabledValidationFeatures = &sync;
-    checks.pNext = &debugInfo;
-    auto ci = Info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
-    ci.pApplicationInfo = &app;
-    ci.enabledExtensionCount = validation ? 5 : 4;
-    ci.ppEnabledExtensionNames = extensions;
-    if (validation) {
-        ci.enabledLayerCount = 1;
-        ci.ppEnabledLayerNames = &layer;
-        ci.pNext = &checks;
-    }
-    auto r = Status(vkCreateInstance(&ci, nullptr, &instance), "create instance");
-    if (r.IsErr()) {
-        return r;
-    }
-    if (validation) {
-        auto create = Proc<PFN_vkCreateDebugUtilsMessengerEXT>(instance, "vkCreateDebugUtilsMessengerEXT");
-        if (!create || create(instance, &debugInfo, nullptr, &debug) != VK_SUCCESS) {
-            return Fail("debug messenger");
-        }
-    }
-    auto ai = Info<VkAndroidSurfaceCreateInfoKHR>(VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR);
-    ai.window = static_cast<ANativeWindow*>(window);
-    r = Status(vkCreateAndroidSurfaceKHR(instance, &ai, nullptr, &nativeSurface), "Android surface");
-    if (r.IsErr()) {
-        return r;
-    }
-    VkPhysicalDevice devices[16]{};
-    u32 count = 16;
-    if (vkEnumeratePhysicalDevices(instance, &count, devices) != VK_SUCCESS) {
-        return Fail("physical devices");
-    }
-    const char* required[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME};
-    auto maintenance = Info<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT>(
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT);
-    auto f13 = Info<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
-    auto f12 = Info<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-    f13.pNext = &f12;
-    f12.pNext = &maintenance;
-    for (u32 i = 0; i < count && !gpu; ++i) {
-        VkPhysicalDeviceProperties info{};
-        vkGetPhysicalDeviceProperties(devices[i], &info);
-        n = 512;
-        if (info.apiVersion < VK_API_VERSION_1_3 ||
-            vkEnumerateDeviceExtensionProperties(devices[i], nullptr, &n, props) != VK_SUCCESS ||
-            !Supports(props, n, required[0]) || !Supports(props, n, required[1])) {
-            continue;
-        }
-        auto features = Info<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
-        features.pNext = &f13;
-        vkGetPhysicalDeviceFeatures2(devices[i], &features);
-        if (!f13.dynamicRendering || !f13.synchronization2 || !f12.timelineSemaphore ||
-            !maintenance.swapchainMaintenance1) {
-            continue;
-        }
-        VkFormatProperties depth{};
-        vkGetPhysicalDeviceFormatProperties(devices[i], VK_FORMAT_D32_SFLOAT, &depth);
-        if (!(depth.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-            continue;
-        }
-        VkQueueFamilyProperties families[32]{};
-        n = 32;
-        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, families);
-        for (u32 j = 0; j < n; ++j) {
-            VkBool32 canPresent = VK_FALSE;
-            if (vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], j, nativeSurface, &canPresent) != VK_SUCCESS) {
-                continue;
-            }
-            if (!canPresent) {
-                ++log.rejectedFamilies;
-                continue;
-            }
-            if (!gpu && (families[j].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
-                gpu = devices[i];
-                family = j;
-                log.atom = info.limits.nonCoherentAtomSize;
-                memcpy(log.adapter, info.deviceName, sizeof(log.adapter));
-                printf("VK-01 %s driver=%u graphics+present=%u dynamicRendering=1 synchronization2=1 "
-                       "timelineSemaphore=1 validation=%d\n",
-                       log.adapter, info.driverVersion, family, validation);
-            }
-        }
-    }
-    if (!gpu) {
-        return Fail("no Vulkan 1.3 graphics+present family with present fences", ErrorCode::UnsupportedPlatform);
-    }
-    f12 = Info<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
-    f13 = Info<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
-    f13.dynamicRendering = f13.synchronization2 = f12.timelineSemaphore = VK_TRUE;
-    f13.pNext = &f12;
-    f12.pNext = &maintenance;
-    float priority = 1;
-    auto qc = Info<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
-    qc.queueFamilyIndex = family;
-    qc.queueCount = 1;
-    qc.pQueuePriorities = &priority;
-    auto dc = Info<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
-    dc.pNext = &f13;
-    dc.pQueueCreateInfos = &qc;
-    dc.queueCreateInfoCount = 1;
-    dc.enabledExtensionCount = 2;
-    dc.ppEnabledExtensionNames = required;
-    r = Status(vkCreateDevice(gpu, &dc, nullptr, &device), "create logical device");
-    if (r.IsErr()) {
-        return r;
-    }
-    vkGetDeviceQueue(device, family, 0, &queue);
-    VmaAllocatorCreateInfo ac{};
-    ac.instance = instance;
-    ac.device = device;
-    ac.physicalDevice = gpu;
-    ac.vulkanApiVersion = VK_API_VERSION_1_3;
-    r = Status(vmaCreateAllocator(&ac, &allocator), "VMA allocator");
-    if (r.IsErr()) {
-        return r;
-    }
-    auto cp = Info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
-    cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cp.queueFamilyIndex = family;
-    r = Status(vkCreateCommandPool(device, &cp, nullptr, &commandPool), "command pool");
-    if (r.IsErr()) {
-        return r;
-    }
-    auto ca = Info<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
-    ca.commandPool = commandPool;
-    ca.commandBufferCount = 1;
-    ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    auto sem = Info<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-    for (auto& frame : frames) {
-        r = Status(vkAllocateCommandBuffers(device, &ca, &frame.cmd), "frame command buffer");
-        if (r.IsErr()) {
-            return r;
-        }
-        r = Status(vkCreateSemaphore(device, &sem, nullptr, &frame.acquired), "acquire semaphore");
-        if (r.IsErr()) {
-            return r;
-        }
-    }
-    auto type = Info<VkSemaphoreTypeCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
-    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    sem.pNext = &type;
-    r = Status(vkCreateSemaphore(device, &sem, nullptr, &timeline), "timeline");
-    if (r.IsErr()) {
-        return r;
-    }
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacity * kBindings},
-                                    {VK_DESCRIPTOR_TYPE_SAMPLER, capacity * kBindings},
-                                    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, capacity * kBindings}};
-    auto dp = Info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp.maxSets = capacity;
-    dp.poolSizeCount = 3;
-    dp.pPoolSizes = sizes;
-    return Status(vkCreateDescriptorPool(device, &dp, nullptr, &pool), "descriptor pool");
-#endif
-}
+#include "vulkan_init.inc"
 
 // DeviceBase owns generation validation. Native objects retain the full old
 // handle until the deferred callback, even after a slot has been reused.
@@ -798,24 +683,36 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
     if (r.IsErr()) {
         return r;
     }
+    if (bytes.Size() != 0 && bytes.Data() == nullptr) {
+        return Fail("null write buffer bytes", ErrorCode::InvalidArgument);
+    }
     Object* o = p.Find(ResourceKind::Buffer, buffer.value);
+    if (!o) {
+        return Fail("buffer missing in backend", ErrorCode::InvalidHandle);
+    }
     VmaAllocationInfo a{};
     vmaGetAllocationInfo(p.allocator, o->allocation, &a);
     if (!a.pMappedData) {
         return Fail("not host visible");
     }
-    memcpy(static_cast<u8*>(a.pMappedData) + offset, bytes.Data(), bytes.Size());
+    if (offset > a.size || bytes.Size() > a.size - offset) {
+        return Fail("write range exceeds allocation", ErrorCode::InvalidArgument);
+    }
+    if (bytes.Size() != 0) {
+        memcpy(static_cast<u8*>(a.pMappedData) + offset, bytes.Data(), bytes.Size());
+    }
     VkMemoryPropertyFlags flags{};
     vmaGetAllocationMemoryProperties(p.allocator, o->allocation, &flags);
     p.log.coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     // Dedicated, persistently mapped allocation. The last atom may end at
     // allocationSize. Exercise the same path on coherent-only adapters.
-    const u64 atom = p.log.atom;
-    const u64 end = (offset + bytes.Size() + atom - 1) & ~(atom - 1);
+    const u64 atom = p.log.atom > 0u ? p.log.atom : 1u;
+    const u64 writeEnd = offset + bytes.Size();
+    const u64 alignedEnd = writeEnd > UINT64_MAX - (atom - 1u) ? a.size : ((writeEnd + (atom - 1u)) & ~(atom - 1u));
     auto range = Info<VkMappedMemoryRange>(VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
     range.memory = a.deviceMemory;
-    range.offset = offset & ~(atom - 1);
-    range.size = (end > a.size ? a.size : end) - range.offset;
+    range.offset = offset & ~(atom - 1u);
+    range.size = (alignedEnd > a.size ? a.size : alignedEnd) - range.offset;
     p.log.flushOffset = range.offset;
     p.log.flushBytes = range.size;
     r = p.Status(vkFlushMappedMemoryRanges(p.device, 1, &range), "flush mapped range");
@@ -846,9 +743,20 @@ Result<SamplerHandle> VulkanDevice::CreateSampler(const SamplerDesc& d) {
     });
 }
 Result<ShaderModuleHandle> VulkanDevice::CreateShaderModule(const ShaderModuleDesc& d) {
-    if (d.source.Size() < 20 || d.source.Size() % 4 || uintptr_t(d.source.Data()) % 4 ||
-        memcmp(d.source.Data(), "\x03\x02\x23\x07", 4) || d.entryPoint.Size() >= 128) {
+    if (d.source.Data() == nullptr || d.source.Size() < 20 || d.source.Size() % 4 || uintptr_t(d.source.Data()) % 4 ||
+        memcmp(d.source.Data(), "\x03\x02\x23\x07", 4) || d.entryPoint.Data() == nullptr || d.entryPoint.Size() == 0 ||
+        d.entryPoint.Size() >= 128) {
         return Fail<ShaderModuleHandle>("aligned SPIR-V and short entry required", ErrorCode::InvalidArgument);
+    }
+    u32 version = 0;
+    memcpy(&version, d.source.Data() + 4, sizeof(version));
+    if (!PortableSpirv(version)) {
+        return Fail<ShaderModuleHandle>("expected SPIR-V 1.0 through 1.3", ErrorCode::InvalidArgument);
+    }
+    for (size_t i = 0; i < d.entryPoint.Size(); ++i) {
+        if (d.entryPoint.Data()[i] == '\0') {
+            return Fail<ShaderModuleHandle>("shader entry point contains embedded NUL", ErrorCode::InvalidArgument);
+        }
     }
     return Materialize(ResourceKind::ShaderModule, DeviceBase::CreateShaderModule(d), [this, &d](Object& o) {
         memcpy(o.entry, d.entryPoint.Data(), d.entryPoint.Size());
@@ -961,687 +869,18 @@ Result<RenderPipelineHandle> VulkanDevice::CreateRenderPipeline(const RenderPipe
         return m_impl->BuildPipeline(o, d, *GetRenderPipelineInfo(RenderPipelineHandle(o.raw)).Value());
     });
 }
-Result<void> VulkanDevice::Impl::BuildPipeline(Object& o, const RenderPipelineDesc& d, const RenderPipelineInfo& info) {
-    if (d.sampleCount != 1 || d.depthStencil.stencilEnabled || d.colorTargets.Size() > 4) {
-        return Fail("unsupported raster state", ErrorCode::UnsupportedPlatform);
-    }
-    o.key = info.key;
-    o.count = info.colorTargetCount;
-    o.depth = Native(info.depthFormat);
-    for (u32 i = 0; i < o.count; ++i) {
-        o.colors[i] = Native(d.colorTargets[i].format);
-        if (!o.colors[i]) {
-            return Fail("unsupported color format");
-        }
-    }
-    for (const auto& other : objects) {
-        if (&other != &o && other.kind == ResourceKind::RenderPipeline && other.raw != 0 && other.pipeline &&
-            other.key == o.key && other.depth == o.depth && other.count == o.count &&
-            !memcmp(o.colors, other.colors, sizeof(o.colors))) {
-            const auto otherInfo = owner.GetRenderPipelineInfo(RenderPipelineHandle(other.raw));
-            if (otherInfo.IsOk() && otherInfo.Value()->layout == d.layout &&
-                otherInfo.Value()->vertexShader == d.vertexShader &&
-                otherInfo.Value()->fragmentShader == d.fragmentShader) {
-                o.pipeline = other.pipeline;
-                return Ok();
-            }
-        }
-    }
-    auto rendering = Info<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
-    rendering.colorAttachmentCount = o.count;
-    rendering.pColorAttachmentFormats = o.colors;
-    rendering.depthAttachmentFormat = o.depth;
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    for (u32 i = 0; i < 2; ++i) {
-        auto* shader = Find(ResourceKind::ShaderModule, i ? d.fragmentShader.value : d.vertexShader.value);
-        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[i].module = shader->shader;
-        stages[i].pName = shader->entry;
-        stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-    }
-    VkVertexInputBindingDescription buffers[kDefaultMaxVertexBuffers]{};
-    VkVertexInputAttributeDescription attributes[kDefaultMaxVertexAttributes]{};
-    constexpr VkFormat vertexTypes[] = {
-        VK_FORMAT_R32_SFLOAT,    VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT,  VK_FORMAT_R32G32B32A32_SFLOAT,
-        VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R16G16_UINT,   VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R32_UINT};
-    auto vi = Info<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-    vi.pVertexBindingDescriptions = buffers;
-    vi.pVertexAttributeDescriptions = attributes;
-    for (size_t i = 0; i < info.vertexBuffers.Size(); ++i) {
-        auto& b = info.vertexBuffers.Data()[i];
-        if (b.stride > 2048) {
-            return Fail("vertex stride");
-        }
-        buffers[vi.vertexBindingDescriptionCount++] = {
-            b.slot, u32(b.stride), b.perInstance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-    }
-    for (size_t i = 0; i < info.vertexAttributes.Size(); ++i) {
-        auto& a = info.vertexAttributes.Data()[i];
-        if (a.offset > 2047) {
-            return Fail("vertex offset");
-        }
-        attributes[vi.vertexAttributeDescriptionCount++] = {a.location, a.bufferSlot, vertexTypes[u32(a.format)],
-                                                            u32(a.offset)};
-    }
-    constexpr VkPrimitiveTopology topology[] = {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-                                                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-                                                VK_PRIMITIVE_TOPOLOGY_POINT_LIST};
-    auto ia = Info<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
-    ia.topology = topology[u32(d.primitive.topology)];
-    auto vp = Info<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
-    vp.viewportCount = vp.scissorCount = 1;
-    auto rs = Info<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
-    rs.lineWidth = 1;
-    rs.cullMode = VkCullModeFlags(d.primitive.cullMode);
-    rs.frontFace = VkFrontFace(d.primitive.frontFace);
-    auto ms = Info<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    auto ds = Info<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-    ds.depthTestEnable = o.depth != VK_FORMAT_UNDEFINED;
-    ds.depthWriteEnable = d.depthStencil.depthWriteEnabled;
-    ds.depthCompareOp = VkCompareOp(d.depthStencil.depthCompare);
-    constexpr VkBlendFactor factors[] = {VK_BLEND_FACTOR_ZERO,      VK_BLEND_FACTOR_ONE,
-                                         VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
-                                         VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-                                         VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
-                                         VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA};
-    VkPipelineColorBlendAttachmentState targets[4]{};
-    for (u32 i = 0; i < o.count; ++i) {
-        auto& b = d.colorTargets[i].blend;
-        targets[i] = {b.enabled,
-                      factors[u32(b.color.srcFactor)],
-                      factors[u32(b.color.dstFactor)],
-                      VkBlendOp(b.color.operation),
-                      factors[u32(b.alpha.srcFactor)],
-                      factors[u32(b.alpha.dstFactor)],
-                      VkBlendOp(b.alpha.operation),
-                      d.colorTargets[i].writeMask};
-        if (i && memcmp(&targets[0], &targets[i], sizeof(targets[0]))) {
-            return Fail("independent blend not enabled", ErrorCode::UnsupportedPlatform);
-        }
-    }
-    auto cb = Info<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
-    cb.attachmentCount = o.count;
-    cb.pAttachments = targets;
-    VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    auto dy = Info<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-    dy.dynamicStateCount = 2;
-    dy.pDynamicStates = dynamic;
-    auto ci = Info<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
-    ci.pNext = &rendering;
-    ci.stageCount = 2;
-    ci.pStages = stages;
-    ci.pVertexInputState = &vi;
-    ci.pInputAssemblyState = &ia;
-    ci.pViewportState = &vp;
-    ci.pRasterizationState = &rs;
-    ci.pMultisampleState = &ms;
-    ci.pDepthStencilState = &ds;
-    ci.pColorBlendState = &cb;
-    ci.pDynamicState = &dy;
-    ci.layout = Find(ResourceKind::PipelineLayout, d.layout.value)->pipelineLayout;
-    auto r = Status(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &o.pipeline),
-                    "dynamic rendering pipeline");
-    if (r.IsOk()) {
-        ++log.pipelines;
-    }
-    return r;
-}
 
-Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired, Extent2D size, bool vsync) {
-    if (surfaceLost || surface.State() == SurfaceState::Lost) {
-        return Fail("lost surface", ErrorCode::SurfaceLost);
-    }
-    VkSurfaceCapabilitiesKHR caps{};
-    auto r = Status(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, nativeSurface, &caps), "surface capabilities");
-    if (r.IsErr()) {
-        return r;
-    }
-    VkSurfaceFormatKHR formats[128]{};
-    VkPresentModeKHR modes[64]{};
-    u32 nf = 128;
-    u32 nm = 64;
-    r = Status(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, nativeSurface, &nf, formats), "surface formats");
-    if (r.IsErr()) {
-        return r;
-    }
-    r = Status(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu, nativeSurface, &nm, modes), "present modes");
-    if (r.IsErr()) {
-        return r;
-    }
-    auto ci = Info<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
-    for (u32 i = 0; i < nf; ++i) {
-        if (formats[i].format == Native(format) && formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            ci.imageFormat = formats[i].format;
-            ci.imageColorSpace = formats[i].colorSpace;
-        }
-    }
-    if (!ci.imageFormat || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-        return Fail("surface format", ErrorCode::UnsupportedPlatform);
-    }
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    if (!vsync) {
-        for (u32 i = 0; i < nm; ++i) {
-            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
-                ci.presentMode = modes[i];
-            }
-        }
-    }
-    c.extent = caps.currentExtent.width == UINT32_MAX ? VkExtent2D{size.width, size.height} : caps.currentExtent;
-    if (!size.width || !size.height || c.extent.width != size.width || c.extent.height != size.height ||
-        size.width < caps.minImageExtent.width || size.height < caps.minImageExtent.height ||
-        size.width > caps.maxImageExtent.width || size.height > caps.maxImageExtent.height) {
-        return Fail("surface extent changed");
-    }
-    ci.surface = nativeSurface;
-    ci.minImageCount = desired < caps.minImageCount ? caps.minImageCount : desired;
-    if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) {
-        ci.minImageCount = caps.maxImageCount;
-    }
-    ci.imageExtent = c.extent;
-    ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    ci.preTransform = caps.currentTransform;
-    ci.clipped = VK_TRUE;
-    ci.compositeAlpha =
-        VkCompositeAlphaFlagBitsKHR(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1u));
-    // A replacement attempt retires oldSwapchain even when creation fails.
-    // A retry must not supply that retired handle a second time.
-    ci.oldSwapchain = chain.retired ? VK_NULL_HANDLE : chain.handle;
-    chain.retired = chain.handle != VK_NULL_HANDLE;
-    if (chain.handle) {
-        obsolete = true;
-    }
-    r = Status(vkCreateSwapchainKHR(device, &ci, nullptr, &c.handle), "swapchain");
-    if (r.IsErr()) {
-        return r;
-    }
-    c.format = format;
-    c.count = kImages;
-    r = Status(vkGetSwapchainImagesKHR(device, c.handle, &c.count, c.images), "swapchain images");
-    if (r.IsErr()) {
-        return r;
-    }
-    auto sem = Info<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-    auto fence = Info<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
-    for (u32 i = 0; i < c.count; ++i) {
-        r = Status(vkCreateSemaphore(device, &sem, nullptr, &c.ready[i]), "present wait semaphore");
-        if (r.IsErr()) {
-            return r;
-        }
-        r = Status(vkCreateFence(device, &fence, nullptr, &c.presented[i]), "present fence");
-        if (r.IsErr()) {
-            return r;
-        }
-    }
-    printf("VK-02 formats=%u modes=%u rejected=%u VK-03 %ux%u images=%u format=%u\n", nf, nm, log.rejectedFamilies,
-           size.width, size.height, c.count, u32(ci.imageFormat));
-    return Ok();
-}
-Result<SwapchainHandle> VulkanDevice::CreateSwapchain(const SwapchainDesc& d) {
-    auto r = EnsureOperational();
-    if (r.IsErr()) {
-        return Result<SwapchainHandle>::Failure(r.GetError());
-    }
-    Impl& p = *m_impl;
-    if (d.surface != &p.surface || p.swapchain || !d.imageCount || d.imageCount > kImages ||
-        p.surface.State() != SurfaceState::Active) {
-        return Fail<SwapchainHandle>("invalid surface or chain");
-    }
-    Chain c{};
-    auto size = d.width && d.height ? Extent2D{d.width, d.height} : p.surface.Extent();
-    r = p.Wait(m_lastSubmittedValue);
-    if (r.IsErr()) {
-        return Result<SwapchainHandle>::Failure(r.GetError());
-    }
-    r = p.MakeChain(c, d.format, d.imageCount, size, d.vsync);
-    if (r.IsErr()) {
-        p.Drop(c);
-        return Result<SwapchainHandle>::Failure(r.GetError());
-    }
-    SwapchainDesc actual = d;
-    actual.imageCount = c.count;
-    p.importing = &c;
-    auto result = DeviceBase::CreateSwapchain(actual);
-    p.importing = nullptr;
-    if (result.IsErr()) {
-        p.Drop(c);
-        return result;
-    }
-    p.chain = c;
-    p.vsync = d.vsync;
-    p.swapchain = result.Value();
-    p.obsolete = p.paused = false;
-    p.log.imageCount = c.count;
-    p.log.views = c.importing;
-    return result;
-}
-Result<void> VulkanDevice::DestroySwapchain(SwapchainHandle h) {
-    auto r = WaitIdle();
-    if (r.IsErr()) {
-        return r;
-    }
-    m_impl->releasingChain = true;
-    r = DeviceBase::DestroySwapchain(h);
-    m_impl->releasingChain = false;
-    if (r.IsOk()) {
-        m_impl->Drop(m_impl->chain);
-        m_impl->swapchain = {};
-    }
-    return r;
-}
-Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle h, u32 width, u32 height) {
-    auto r = EnsureOperational();
-    if (r.IsErr()) {
-        return r;
-    }
-    Impl& p = *m_impl;
-    ErrorCode code{};
-    auto* s = m_swapchains.Find(h, code);
-    if (!s) {
-        return Fail("stale swapchain", code);
-    }
-    if (s->acquired) {
-        return Fail("present image before resize");
-    }
-    if (!width || !height) {
-        p.paused = true;
-        return Ok();
-    }
-    r = WaitIdle();
-    if (r.IsErr()) {
-        return r;
-    }
-    Chain next{};
-    r = p.MakeChain(next, s->format, p.chain.count, {width, height}, p.vsync);
-    if (r.IsErr()) {
-        p.Drop(next);
-        return r;
-    }
-    Array<TextureHandle> textures;
-    Array<TextureViewHandle> views;
-    p.importing = &next;
-    r = CreateSwapchainImages({width, height}, s->format, next.count, textures, views);
-    p.importing = nullptr;
-    if (r.IsErr()) {
-        p.Drop(next);
-        return r;
-    }
-    for (size_t i = 0; i < s->views.Size(); ++i) {
-        (void)DeviceBase::DestroyTextureView(s->views.Data()[i]);
-    }
-    for (size_t i = 0; i < s->textures.Size(); ++i) {
-        (void)DestroyTexture(s->textures.Data()[i]);
-    }
-    s->textures = std::move(textures);
-    s->views = std::move(views);
-    s->extent = {width, height};
-    s->nextImage = 0;
-    p.Drop(p.chain);
-    p.chain = next;
-    p.obsolete = p.paused = false;
-    p.log.imageCount = next.count;
-    p.log.views = u32(s->views.Size());
-    return Ok();
-}
-Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
-    auto r = EnsureOperational();
-    if (r.IsErr()) {
-        return Result<SwapchainImage>::Failure(r.GetError());
-    }
-    Impl& p = *m_impl;
-    ErrorCode code{};
-    auto* s = m_swapchains.Find(h, code);
-    if (!s) {
-        return Fail<SwapchainImage>("stale swapchain", code);
-    }
-    if (p.surfaceLost || p.surface.State() == SurfaceState::Lost) {
-        return Fail<SwapchainImage>("surface lost", ErrorCode::SurfaceLost);
-    }
-    auto size = p.surface.Extent();
-    if (p.paused || p.obsolete || s->acquired || p.surface.State() != SurfaceState::Active ||
-        size.width != s->extent.width || size.height != s->extent.height) {
-        return Fail<SwapchainImage>("acquire paused or obsolete");
-    }
-    Frame& f = p.frames[p.slot];
-    r = p.Wait(f.submitted);
-    if (r.IsErr()) {
-        return Result<SwapchainImage>::Failure(r.GetError());
-    }
-    u32 i = 0;
-    VkResult acquired = p.failAcquire
-                            ? VK_ERROR_OUT_OF_DATE_KHR
-                            : vkAcquireNextImageKHR(p.device, p.chain.handle, kTimeout, f.acquired, VK_NULL_HANDLE, &i);
-    p.failAcquire = false;
-    if (acquired == VK_SUBOPTIMAL_KHR) {
-        p.obsolete = true;
-    }
-    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
-        return Result<SwapchainImage>::Failure(p.Status(acquired, "acquire").GetError());
-    }
-    if (p.chain.pending[i]) {
-        r = p.Status(vkWaitForFences(p.device, 1, &p.chain.presented[i], VK_TRUE, kTimeout), "previous present");
-        if (r.IsOk()) {
-            r = p.Status(vkResetFences(p.device, 1, &p.chain.presented[i]), "reset present fence");
-        }
-        if (r.IsErr()) {
-            p.obsolete = true;
-            return Result<SwapchainImage>::Failure(r.GetError());
-        }
-        p.chain.pending[i] = false;
-    }
-    s->acquired = true;
-    s->acquiredIndex = i;
-    p.current = {s->textures.Data()[i], s->views.Data()[i], i, m_epoch, true};
-    return Result<SwapchainImage>::Success(p.current);
-}
-Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& image, SubmissionToken token) {
-    if (IsLost()) {
-        return Fail("device lost", ErrorCode::DeviceLost);
-    }
-    if (!m_impl || !m_impl->presentValue || m_impl->presentValue != token.value) {
-        return Fail("present needs current submit");
-    }
-    auto r = DeviceBase::Present(h, image, token);
-    if (r.IsErr()) {
-        return r;
-    }
-    Impl& p = *m_impl;
-    u32 i = image.imageIndex;
-    auto fence = Info<VkSwapchainPresentFenceInfoEXT>(VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
-    fence.swapchainCount = 1;
-    fence.pFences = &p.chain.presented[i];
-    auto pi = Info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-    pi.pNext = &fence;
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &p.chain.ready[i];
-    pi.swapchainCount = 1;
-    pi.pSwapchains = &p.chain.handle;
-    pi.pImageIndices = &i;
-    VkResult result = vkQueuePresentKHR(p.queue, &pi);
-    p.current = {};
-    p.presentValue = 0;
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-        p.chain.pending[i] = true;
-        ++p.log.presents;
-        if (result == VK_SUBOPTIMAL_KHR) {
-            p.obsolete = true;
-        }
-        return Ok();
-    }
-    p.obsolete = true;
-    return p.Status(result, "present");
-}
+#include "vulkan_swapchain.inc"
 
-namespace {
-VkPipelineStageFlags2 Stages(PipelineStage s) {
-    if (s == PipelineStage::AllCommands) {
-        return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    }
-    constexpr VkPipelineStageFlags2 map[] = {VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                                             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
-                                             VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-                                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                             VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                                                 VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                                             VK_PIPELINE_STAGE_2_HOST_BIT};
-    VkPipelineStageFlags2 flags = 0;
-    for (u32 i = 0; i < 9; ++i) {
-        if (u64(s) & (1ull << i)) {
-            flags |= map[i];
-        }
-    }
-    return flags;
-}
-VkAccessFlags2 Access(AccessFlags a) {
-    constexpr VkAccessFlags2 map[] = {VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
-                                      VK_ACCESS_2_INDEX_READ_BIT,
-                                      VK_ACCESS_2_UNIFORM_READ_BIT,
-                                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
-                                      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                                      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
-                                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
-                                      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                                      VK_ACCESS_2_TRANSFER_READ_BIT,
-                                      VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-                                      VK_ACCESS_2_MEMORY_READ_BIT,
-                                      VK_ACCESS_2_MEMORY_WRITE_BIT};
-    VkAccessFlags2 flags = 0;
-    for (u32 i = 0; i < 15; ++i) {
-        if (u64(a) & (1ull << i)) {
-            flags |= map[i];
-        }
-    }
-    return flags;
-}
-VkImageLayout Layout(ResourceLayout l) {
-    constexpr VkImageLayout map[] = {VK_IMAGE_LAYOUT_UNDEFINED,
-                                     VK_IMAGE_LAYOUT_GENERAL,
-                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
-    return map[u32(l)];
-}
-constexpr ResourceState kTransferWrite{PipelineStage::Transfer, AccessFlags::TransferWrite, ResourceLayout::CopyDst};
-constexpr ResourceState kTransferRead{PipelineStage::Transfer, AccessFlags::TransferRead, ResourceLayout::CopySrc};
-constexpr ResourceState kSample{PipelineStage::VertexShader | PipelineStage::FragmentShader,
-                                AccessFlags::SampledTextureRead, ResourceLayout::ShaderReadOnly};
-constexpr ResourceState kColor{PipelineStage::ColorAttachmentOutput,
-                               AccessFlags::ColorAttachmentRead | AccessFlags::ColorAttachmentWrite,
-                               ResourceLayout::ColorAttachment};
-constexpr ResourceState kDepth{PipelineStage::DepthStencilAttachment,
-                               AccessFlags::DepthStencilRead | AccessFlags::DepthStencilWrite,
-                               ResourceLayout::DepthStencilAttachment};
-} // namespace
-Result<void> VulkanDevice::Impl::Barrier2(VkCommandBuffer cmd, const Barrier& b) {
-    Object* o = Find(b.kind, b.handle);
-    if (!o || u32(b.newLayout) > u32(ResourceLayout::Present)) {
-        return Fail("invalid barrier resource");
-    }
-    auto dep = Info<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-    auto image = Info<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-    auto buffer = Info<VkBufferMemoryBarrier2>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2);
-    image.srcStageMask = buffer.srcStageMask = Stages(b.srcStageMask);
-    image.dstStageMask = buffer.dstStageMask = Stages(b.dstStageMask);
-    image.srcAccessMask = buffer.srcAccessMask = Access(b.srcAccessMask);
-    image.dstAccessMask = buffer.dstAccessMask = Access(b.dstAccessMask);
-    image.srcQueueFamilyIndex = image.dstQueueFamilyIndex = buffer.srcQueueFamilyIndex = buffer.dstQueueFamilyIndex =
-        VK_QUEUE_FAMILY_IGNORED;
-    if (o->image) {
-        if (b.oldLayout != o->next.layout || b.newLayout == ResourceLayout::Undefined || b.baseMipLevel ||
-            b.baseArrayLayer || b.mipLevelCount != 1 || b.layerCount != 1 ||
-            (o->external && current.texture.value != o->raw) ||
-            (!o->external && b.newLayout == ResourceLayout::Present)) {
-            return Fail("invalid image transition");
-        }
-        image.image = o->image;
-        image.subresourceRange = {Aspect(o->desc.format), 0, 1, 0, 1};
-        image.oldLayout = Layout(b.oldLayout);
-        image.newLayout = Layout(b.newLayout);
-        dep.imageMemoryBarrierCount = 1;
-        dep.pImageMemoryBarriers = &image;
-        ++log.imageBarriers;
-    } else {
-        auto size = owner.GetBufferDesc(BufferHandle(o->raw)).Value().size;
-        if (b.bufferOffset >= size || b.bufferSize > size - b.bufferOffset) {
-            return Fail("buffer barrier bounds");
-        }
-        buffer.buffer = o->buffer;
-        buffer.offset = b.bufferOffset;
-        buffer.size = b.bufferSize ? b.bufferSize : VK_WHOLE_SIZE;
-        dep.bufferMemoryBarrierCount = 1;
-        dep.pBufferMemoryBarriers = &buffer;
-        ++log.bufferBarriers;
-    }
-    vkCmdPipelineBarrier2(cmd, &dep);
-    o->next = {b.dstStageMask, b.dstAccessMask, b.newLayout};
-    return Ok();
-}
-Result<void> VulkanDevice::Impl::Use(VkCommandBuffer cmd, Object& o, ResourceState next) {
-    if (omitDependency && o.buffer && o.next.access == AccessFlags::TransferWrite &&
-        next.access == AccessFlags::TransferWrite) {
-        omitDependency = false;
-        return Ok();
-    }
-    Barrier b{};
-    b.kind = o.kind;
-    b.handle = o.raw;
-    b.srcStageMask = o.next.stages;
-    b.srcAccessMask = o.next.access;
-    b.oldLayout = o.next.layout;
-    b.dstStageMask = next.stages;
-    b.dstAccessMask = next.access;
-    b.newLayout = next.layout;
-    return Barrier2(cmd, b);
-}
+#include "vulkan_barriers.inc"
 
-// Pre-scan sampled views and vertex/index inputs. All transitions must be
-// outside dynamic rendering, including bindings first encountered mid-pass.
-Result<void> VulkanDevice::Impl::EncodePass(VkCommandBuffer cmd, const CommandBeginRenderPassPayload& pass,
-                                            CommandStreamReader reader) {
-    auto rendering = Info<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-    VkRenderingAttachmentInfo targets[5]{};
-    Object* attachments[5]{};
-    rendering.layerCount = 1;
-    rendering.colorAttachmentCount = pass.colorCount;
-    rendering.pColorAttachments = targets;
-    if (pass.hasDepth) {
-        rendering.pDepthAttachment = targets + pass.colorCount;
-    }
-    const u32 count = pass.colorCount + pass.hasDepth;
-    if (!count || pass.colorCount > 4 || pass.hasDepth > 1) {
-        return Fail("invalid attachment count");
-    }
-    for (u32 i = 0; i < count; ++i) {
-        bool depth = i == pass.colorCount;
-        const auto& d = pass.depthAttachment;
-        const auto& c = pass.colorAttachments[depth ? 0 : i];
-        auto* view = Find(ResourceKind::TextureView, depth ? d.view.value : c.view.value);
-        if (!view || (!depth && c.resolveTarget) || (depth && d.depthReadOnly)) {
-            return Fail("unsupported attachment");
-        }
-        Object& t = *view->texture;
-        for (u32 j = 0; j < i; ++j) {
-            if (attachments[j] == &t) {
-                return Fail("aliased attachment");
-            }
-        }
-        attachments[i] = &t;
-        if (t.external && current.texture.value != t.raw) {
-            return Fail("unacquired swapchain image");
-        }
-        if (IsDepthFormat(t.desc.format) != depth) {
-            return Fail("attachment format");
-        }
-        auto& a = targets[i];
-        a.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        a.imageView = view->view;
-        a.imageLayout = Layout(depth ? kDepth.layout : kColor.layout);
-        a.loadOp = VkAttachmentLoadOp(depth ? d.depthLoadOp : c.loadOp);
-        a.storeOp = VkAttachmentStoreOp(depth ? d.depthStoreOp : c.storeOp);
-        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && !t.nextValid) {
-            return Fail("load before initialization");
-        }
-        if (depth) {
-            a.clearValue.depthStencil = {d.depthClearValue, d.stencilClearValue};
-        } else {
-            a.clearValue.color = {{c.clearValue.r, c.clearValue.g, c.clearValue.b, c.clearValue.a}};
-        }
-        rendering.renderArea.extent = {t.desc.extent.width, t.desc.extent.height};
-        auto r = Use(cmd, t, depth ? kDepth : kColor);
-        if (r.IsErr()) {
-            return r;
-        }
-        t.nextValid = a.storeOp == VK_ATTACHMENT_STORE_OP_STORE && a.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        t.nextUploadedRows = t.nextValid ? t.desc.extent.height : 0;
-    }
-    CommandRecordView record{};
-    while (reader.Next(record) && record.op != CommandOp::EndRenderPass) {
-        if (record.op == CommandOp::SetBindGroup) {
-            const auto* bind = record.TryAs<CommandSetBindGroupPayload>();
-            if (!bind || bind->dynamicOffsetCount) {
-                return Fail("dynamic offsets unsupported", ErrorCode::UnsupportedPlatform, reader.Index());
-            }
-            auto list = owner.GetBindGroupEntries(bind->bindGroup);
-            if (list.IsErr()) {
-                return Result<void>::Failure(list.GetError());
-            }
-            for (size_t i = 0; i < list.Value()->Size(); ++i) {
-                const auto& res = list.Value()->Data()[i].resource;
-                if (res.kind == BindGroupResource::Kind::Sampler) {
-                    continue;
-                }
-                if (res.kind == BindGroupResource::Kind::TextureView) {
-                    auto* viewObj = Find(ResourceKind::TextureView, res.handle);
-                    if (!viewObj || !viewObj->texture) {
-                        return Fail("stale texture view", ErrorCode::InvalidHandle, reader.Index());
-                    }
-                    auto* t = viewObj->texture;
-                    for (u32 j = 0; j < count; ++j) {
-                        if (t == attachments[j]) {
-                            return Fail("attachment feedback", ErrorCode::InvalidState, reader.Index());
-                        }
-                    }
-                    if (!t->nextValid) {
-                        return Fail("uninitialized sample", ErrorCode::InvalidState, reader.Index());
-                    }
-                    auto r = Use(cmd, *t, kSample);
-                    if (r.IsErr()) {
-                        return r;
-                    }
-                } else {
-                    auto* bufObj = Find(ResourceKind::Buffer, res.handle);
-                    if (!bufObj) {
-                        return Fail("stale uniform buffer", ErrorCode::InvalidHandle, reader.Index());
-                    }
-                    auto r = Use(cmd, *bufObj, {kSample.stages, AccessFlags::UniformRead, ResourceLayout::General});
-                    if (r.IsErr()) {
-                        return r;
-                    }
-                }
-            }
-        } else if (record.op == CommandOp::SetVertexBuffer || record.op == CommandOp::SetIndexBuffer) {
-            bool vertex = record.op == CommandOp::SetVertexBuffer;
-            auto handle = vertex ? record.TryAs<CommandSetVertexBufferPayload>()->buffer
-                                 : record.TryAs<CommandSetIndexBufferPayload>()->buffer;
-            auto* bufObj = Find(ResourceKind::Buffer, handle.value);
-            if (!bufObj) {
-                return Fail("stale vertex or index buffer", ErrorCode::InvalidHandle, reader.Index());
-            }
-            auto r = Use(cmd, *bufObj,
-                         {PipelineStage::VertexInput, AccessFlags::IndexBufferRead | AccessFlags::VertexBufferRead,
-                          ResourceLayout::General});
-            if (r.IsErr()) {
-                return r;
-            }
-        }
-    }
-    vkCmdBeginRendering(cmd, &rendering);
-    float height = float(rendering.renderArea.extent.height);
-    VkViewport vp{0, height, float(rendering.renderArea.extent.width), -height, 0, 1};
-    vkCmdSetViewport(cmd, 0, 1, &vp);
-    vkCmdSetScissor(cmd, 0, 1, &rendering.renderArea);
-    return Ok();
-}
+#include "vulkan_render_pass.inc"
+
 Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer& commands) {
-    // The RHI carries a separate, unpositioned compiled barrier list. Treat
-    // explicit entries as a preamble, then derive per-use transitions.
-    for (size_t i = 0; i < commands.Barriers().Size(); ++i) {
-        auto r = Barrier2(cmd, commands.Barriers()[i]);
-        if (r.IsErr()) {
-            return r;
-        }
-    }
+    // In-stream barriers (CommandOp::Barriers) execute at their exact stream
+    // position outside dynamic rendering; never replay the whole table up front.
+    const Span<const Barrier> barriers = commands.Barriers();
+    u32 barrierCursor = 0;
     auto reader = commands.Reader();
     CommandRecordView rec{};
     VkPipelineLayout layout{};
@@ -1650,7 +889,7 @@ Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer
         const u32 index = reader.Index();
         auto bad = [index]() { return Fail("invalid command state", ErrorCode::InvalidState, index); };
         if (!inPass && rec.op != CommandOp::BeginRenderPass && rec.op != CommandOp::CopyBufferToTexture &&
-            rec.op != CommandOp::CopyBufferToBuffer) {
+            rec.op != CommandOp::CopyBufferToBuffer && rec.op != CommandOp::Barriers) {
             return bad();
         }
         switch (rec.op) {
@@ -1672,74 +911,114 @@ Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer
                 break;
             }
             case CommandOp::EndRenderPass:
-                vkCmdEndRendering(cmd);
+                if (enhanced) {
+                    endRendering(cmd);
+                } else {
+                    vkCmdEndRenderPass(cmd);
+                }
                 inPass = false;
                 break;
             case CommandOp::SetPipeline: {
-                auto h = rec.TryAs<CommandSetPipelinePayload>()->pipeline;
+                CommandSetPipelinePayload payload{};
+                if (!rec.ReadPayload(payload)) {
+                    return bad();
+                }
+                auto h = payload.pipeline;
                 auto* pipeline = Find(ResourceKind::RenderPipeline, h.value);
                 auto info = owner.GetRenderPipelineInfo(h);
                 if (!pipeline || info.IsErr()) {
                     return bad();
                 }
-                layout = Find(ResourceKind::PipelineLayout, info.Value()->layout.value)->pipelineLayout;
+                auto* pl = Find(ResourceKind::PipelineLayout, info.Value()->layout.value);
+                if (!pl) {
+                    return bad();
+                }
+                layout = pl->pipelineLayout;
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
                 break;
             }
             case CommandOp::SetBindGroup: {
-                auto& b = *rec.TryAs<CommandSetBindGroupPayload>();
-                if (!layout) {
+                CommandSetBindGroupPayload b{};
+                if (!layout || !rec.ReadPayload(b)) {
                     return bad();
                 }
                 auto* group = Find(ResourceKind::BindGroup, b.bindGroup.value);
+                if (!group) {
+                    return bad();
+                }
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, b.group, 1, &group->set, 0,
                                         nullptr);
                 break;
             }
             case CommandOp::SetVertexBuffer: {
-                auto& v = *rec.TryAs<CommandSetVertexBufferPayload>();
-                vkCmdBindVertexBuffers(cmd, v.slot, 1, &Find(ResourceKind::Buffer, v.buffer.value)->buffer, &v.offset);
+                CommandSetVertexBufferPayload v{};
+                if (!rec.ReadPayload(v)) {
+                    return bad();
+                }
+                auto* vb = Find(ResourceKind::Buffer, v.buffer.value);
+                if (!vb) {
+                    return bad();
+                }
+                vkCmdBindVertexBuffers(cmd, v.slot, 1, &vb->buffer, &v.offset);
                 break;
             }
             case CommandOp::SetIndexBuffer: {
-                auto& v = *rec.TryAs<CommandSetIndexBufferPayload>();
-                vkCmdBindIndexBuffer(cmd, Find(ResourceKind::Buffer, v.buffer.value)->buffer, v.offset,
+                CommandSetIndexBufferPayload v{};
+                if (!rec.ReadPayload(v)) {
+                    return bad();
+                }
+                auto* ib = Find(ResourceKind::Buffer, v.buffer.value);
+                if (!ib) {
+                    return bad();
+                }
+                vkCmdBindIndexBuffer(cmd, ib->buffer, v.offset,
                                      v.format == IndexFormat::Uint16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
                 break;
             }
             case CommandOp::SetViewport: {
-                auto& v = rec.TryAs<CommandSetViewportPayload>()->viewport;
+                CommandSetViewportPayload vpPayload{};
+                if (!rec.ReadPayload(vpPayload)) {
+                    return bad();
+                }
+                auto& v = vpPayload.viewport;
                 VkViewport vp{v.x, v.y + v.height, v.width, -v.height, v.minDepth, v.maxDepth};
                 vkCmdSetViewport(cmd, 0, 1, &vp);
                 break;
             }
             case CommandOp::SetScissor: {
-                auto& s = rec.TryAs<CommandSetScissorPayload>()->scissor;
+                CommandSetScissorPayload scPayload{};
+                if (!rec.ReadPayload(scPayload)) {
+                    return bad();
+                }
+                auto& s = scPayload.scissor;
                 VkRect2D rect{{s.x, s.y}, {s.width, s.height}};
                 vkCmdSetScissor(cmd, 0, 1, &rect);
                 break;
             }
             case CommandOp::Draw: {
-                if (!layout) {
+                CommandDrawPayload d{};
+                if (!layout || !rec.ReadPayload(d)) {
                     return bad();
                 }
-                auto& d = *rec.TryAs<CommandDrawPayload>();
                 vkCmdDraw(cmd, d.vertexCount, d.instanceCount, d.firstVertex, d.firstInstance);
                 break;
             }
             case CommandOp::DrawIndexed: {
-                if (!layout) {
+                CommandDrawIndexedPayload d{};
+                if (!layout || !rec.ReadPayload(d)) {
                     return bad();
                 }
-                auto& d = *rec.TryAs<CommandDrawIndexedPayload>();
                 vkCmdDrawIndexed(cmd, d.indexCount, d.instanceCount, d.firstIndex, d.baseVertex, d.firstInstance);
                 break;
             }
             case CommandOp::CopyBufferToBuffer: {
-                auto& c = *rec.TryAs<CommandCopyBufferToBufferPayload>();
+                CommandCopyBufferToBufferPayload c{};
+                if (!rec.ReadPayload(c)) {
+                    return bad();
+                }
                 auto* src = Find(ResourceKind::Buffer, c.source.value);
                 auto* dst = Find(ResourceKind::Buffer, c.destination.value);
-                if (inPass || src == dst) {
+                if (inPass || !src || !dst || src == dst) {
                     return bad();
                 }
                 auto r = Use(cmd, *src, kTransferRead);
@@ -1755,12 +1034,22 @@ Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer
                 break;
             }
             case CommandOp::CopyBufferToTexture: {
-                auto& c = *rec.TryAs<CommandCopyBufferToTexturePayload>();
+                CommandCopyBufferToTexturePayload c{};
+                if (!rec.ReadPayload(c)) {
+                    return bad();
+                }
                 auto* src = Find(ResourceKind::Buffer, c.buffer.value);
                 auto* dst = Find(ResourceKind::Texture, c.texture.value);
+                if (inPass || !src || !dst || dst->external || IsDepthFormat(dst->desc.format)) {
+                    return bad();
+                }
                 u32 bytes = GetFormatInfo(dst->desc.format).bytesPerBlock;
-                if (inPass || dst->external || IsDepthFormat(dst->desc.format) || !bytes || c.bytesPerRow % bytes ||
-                    c.bufferOffset % bytes) {
+                if (!bytes || c.bytesPerRow % bytes || c.bufferOffset % bytes ||
+                    c.origin.x > static_cast<u32>(INT32_MAX) || c.origin.y > static_cast<u32>(INT32_MAX) ||
+                    c.origin.z > static_cast<u32>(INT32_MAX) || c.origin.x > dst->desc.extent.width ||
+                    c.extent.width > dst->desc.extent.width - c.origin.x || c.origin.y > dst->desc.extent.height ||
+                    c.extent.height > dst->desc.extent.height - c.origin.y || c.origin.z > dst->desc.extent.depth ||
+                    c.extent.depth > dst->desc.extent.depth - c.origin.z) {
                     return bad();
                 }
                 auto r = Use(cmd, *src, kTransferRead);
@@ -1791,16 +1080,35 @@ Result<void> VulkanDevice::Impl::Record(VkCommandBuffer cmd, const CommandBuffer
                 }
                 break;
             }
+            case CommandOp::Barriers: {
+                CommandBarriersPayload bPayload{};
+                if (inPass || !rec.ReadPayload(bPayload) || bPayload.count == 0u ||
+                    static_cast<size_t>(bPayload.first) > barriers.Size() ||
+                    static_cast<size_t>(bPayload.count) > barriers.Size() - static_cast<size_t>(bPayload.first) ||
+                    bPayload.first != barrierCursor) {
+                    return Fail("invalid in-stream barrier range", ErrorCode::InvalidArgument,
+                                static_cast<u32>(rec.byteOffset));
+                }
+                for (u32 i = 0; i < bPayload.count; ++i) {
+                    auto r = Barrier2(cmd, barriers[bPayload.first + i]);
+                    if (r.IsErr()) {
+                        auto error = r.GetError();
+                        if (!error.position) {
+                            error.position = static_cast<u32>(rec.byteOffset);
+                        }
+                        return Result<void>::Failure(error);
+                    }
+                }
+                barrierCursor += bPayload.count;
+                break;
+            }
             default:
                 return bad();
         }
     }
-    if (inPass || reader.Index() != commands.CommandCount()) {
-        return Fail("unclosed or truncated stream", ErrorCode::InvalidState, reader.Index() + 1);
-    }
-    if (current.valid) {
-        return Use(cmd, *Find(ResourceKind::Texture, current.texture.value),
-                   {PipelineStage::None, AccessFlags::None, ResourceLayout::Present});
+    if (inPass || reader.Index() != commands.CommandCount() || static_cast<size_t>(barrierCursor) != barriers.Size()) {
+        return Fail("unclosed, truncated, or unconsumed-barrier stream", ErrorCode::InvalidState,
+                    static_cast<u32>(commands.Bytes().Size()));
     }
     return Ok();
 }
@@ -1816,45 +1124,89 @@ Result<void> VulkanDevice::Impl::Begin(VkCommandBuffer& cmd) {
     if (r.IsErr()) {
         return r;
     }
+    // Also discard unsubmitted passes from a previous failed recording.
+    ReleaseLegacyPasses(device, owner.m_allocator, frame);
     for (auto& o : objects) {
         if (o.raw) {
             o.next = o.state;
             o.nextValid = o.valid;
+            o.nextSampledUpload = o.sampledUpload;
+            o.nextStencilValid = o.stencilValid;
             o.nextUploadedRows = o.uploadedRows;
         }
     }
     auto begin = Info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    return Status(vkBeginCommandBuffer(cmd, &begin), "begin commands");
+    r = Status(vkBeginCommandBuffer(cmd, &begin), "begin commands");
+    if (r.IsErr() || !current.valid || presentValue) {
+        return r;
+    }
+    // The graph tracks the logical last use, while WSI privately transitioned
+    // this image to PRESENT_SRC. Restore that image's logical state once, on
+    // the submission waiting for acquire, before validating graph barriers.
+    Object* image = Find(ResourceKind::Texture, current.texture.value);
+    if (!image || !image->external) {
+        return Fail("acquired texture missing", ErrorCode::InvalidState);
+    }
+    if (RestoreAcquired(image->next.layout, image->beforePresent.layout)) {
+        return Use(cmd, *image, image->beforePresent);
+    }
+    return Ok();
 }
-Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool present) {
+Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool finishing) {
     auto r = Status(vkEndCommandBuffer(cmd), "end commands");
     if (r.IsErr()) {
         return r;
     }
-    auto submit = Info<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
-    auto command = Info<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
-    command.commandBuffer = cmd;
-    submit.commandBufferInfoCount = 1;
-    submit.pCommandBufferInfos = &command;
-    auto wait = Info<VkSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    VkSemaphoreSubmitInfo signals[] = {wait, wait};
-    signals[0].semaphore = timeline;
-    signals[0].value = value;
-    if (present) {
-        wait.semaphore = frames[slot].acquired;
-        submit.waitSemaphoreInfoCount = 1;
-        submit.pWaitSemaphoreInfos = &wait;
-        signals[1].semaphore = chain.ready[current.imageIndex];
+    const FrameSubmit sync = FrameSync(current.valid, presentValue, finishing);
+    if (!enhanced) {
+        Frame& frame = frames[slot];
+        auto submit = Info<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        if (sync.waitAcquire) {
+            submit.waitSemaphoreCount = 1;
+            submit.pWaitSemaphores = &frame.acquired;
+            submit.pWaitDstStageMask = &stages;
+        }
+        if (sync.signalReady) {
+            submit.signalSemaphoreCount = 1;
+            submit.pSignalSemaphores = &chain.ready[current.imageIndex];
+        }
+        // Begin waited for this slot. Do not associate the reset fence with
+        // a token until queue submission succeeds.
+        r = Status(vkResetFences(device, 1, &frame.fence), "reset submit fence");
+        if (r.IsOk()) {
+            r = Status(vkQueueSubmit(queue, 1, &submit, frame.fence), "queue submit");
+        }
+    } else {
+        auto submit = Info<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+        auto command = Info<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+        command.commandBuffer = cmd;
+        submit.commandBufferInfoCount = 1;
+        submit.pCommandBufferInfos = &command;
+        auto wait = Info<VkSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
+        wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSemaphoreSubmitInfo signals[] = {wait, wait};
+        signals[0].semaphore = timeline;
+        signals[0].value = value;
+        if (sync.waitAcquire) {
+            wait.semaphore = frames[slot].acquired;
+            submit.waitSemaphoreInfoCount = 1;
+            submit.pWaitSemaphoreInfos = &wait;
+        }
+        if (sync.signalReady) {
+            signals[1].semaphore = chain.ready[current.imageIndex];
+        }
+        submit.signalSemaphoreInfoCount = sync.signalReady ? 2 : 1;
+        submit.pSignalSemaphoreInfos = signals;
+        r = Status(queueSubmit2(queue, 1, &submit, VK_NULL_HANDLE), "queue submit");
     }
-    submit.signalSemaphoreInfoCount = present ? 2 : 1;
-    submit.pSignalSemaphoreInfos = signals;
-    r = Status(vkQueueSubmit2(queue, 1, &submit, VK_NULL_HANDLE), "queue submit");
     if (r.IsErr()) {
         return r;
     }
-    if (present) {
+    if (current.valid) {
         presentValue = value;
     }
     frames[slot].submitted = value;
@@ -1863,17 +1215,32 @@ Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool prese
         if (o.raw) {
             o.state = o.next;
             o.valid = o.nextValid;
+            o.sampledUpload = o.nextSampledUpload;
+            o.stencilValid = o.nextStencilValid;
             o.uploadedRows = o.nextUploadedRows;
         }
     }
     return Ok();
 }
 Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
-    if (m_impl && m_impl->presentValue) {
-        return Fail<SubmissionToken>("present previous frame");
+    if (!commands.IsSealed()) {
+        return Fail<SubmissionToken>("command buffer is not sealed", ErrorCode::InvalidState);
+    }
+    if (commands.FormatVersion() != kCommandStreamFormatVersion) {
+        return Fail<SubmissionToken>("command stream format version mismatch", ErrorCode::UnsupportedPlatform);
+    }
+    if (commands.DeviceEpoch() != GetEpoch()) {
+        return Fail<SubmissionToken>("command buffer belongs to a different device epoch", ErrorCode::CrossContext);
+    }
+    const CommandStreamValidationResult streamCheck =
+            ValidateCommandStream(commands.Bytes(), commands.CommandCount(), commands.Barriers().Size());
+    if (!streamCheck.ok) {
+        return Result<SubmissionToken>::Failure(Error{streamCheck.code, StringView("RHI.Vulkan"),
+                                                      streamCheck.messageView,
+                                                      static_cast<u32>(streamCheck.byteOffset)});
     }
     // Validate the entire stream, transitive dependencies and token capacity
-    // before touching any VkCommandBuffer; publish only after vkQueueSubmit2.
+    // before touching any VkCommandBuffer; publish only after a successful queue submission.
     SubmissionToken candidate{};
     const Result<void> prepared = PrepareSubmission(commands, candidate);
     if (prepared.IsErr()) {
@@ -1882,17 +1249,26 @@ Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
     auto& p = *m_impl;
     VkCommandBuffer cmd{};
     auto r = p.Begin(cmd);
-    const bool negative = p.omitDependency;
-    if (r.IsOk()) {
-        r = p.Record(cmd, commands);
-    }
-    if (negative) {
-        return Fail<SubmissionToken>("negative recording discarded");
-    }
-    if (r.IsOk()) {
-        r = p.Send(cmd, candidate.value, p.current.valid);
-    }
     if (r.IsErr()) {
+        return Result<SubmissionToken>::Failure(r.GetError());
+    }
+    const bool negative = p.omitDependency;
+    r = p.Record(cmd, commands);
+    if (r.IsOk() && !negative) {
+        r = p.Send(cmd, candidate.value, false);
+    }
+    if (negative || r.IsErr()) {
+        // No submission owns this command buffer. Drop recorded references
+        // before the caller can release attachments on an error path.
+        if (!p.enhanced && !IsLost()) {
+            auto reset = p.Status(vkResetCommandBuffer(cmd, 0), "discard unsent commands");
+            if (reset.IsOk()) {
+                ReleaseLegacyPasses(p.device, m_allocator, p.frames[p.slot]);
+            }
+        }
+        if (negative) {
+            return Fail<SubmissionToken>("negative recording discarded");
+        }
         return Result<SubmissionToken>::Failure(r.GetError());
     }
     return Result<SubmissionToken>::Success(PublishSubmission(commands, candidate));
@@ -1901,8 +1277,27 @@ void VulkanDevice::Poll() noexcept {
     if (!m_initialized || IsLost()) {
         return;
     }
+    if (!m_impl->enhanced) {
+        u64 completed = m_completedValue;
+        for (const auto& frame : m_impl->frames) {
+            if (frame.submitted > completed) {
+                const VkResult status = vkGetFenceStatus(m_impl->device, frame.fence);
+                if (status == VK_SUCCESS) {
+                    completed = frame.submitted;
+                } else if (status != VK_NOT_READY) {
+                    (void)m_impl->Status(status, "poll submit fence");
+                    return;
+                }
+            }
+        }
+        if (completed > m_completedValue) {
+            m_impl->CompleteLegacy(completed);
+        }
+        CollectGarbage();
+        return;
+    }
     u64 value = 0;
-    if (m_impl->Status(vkGetSemaphoreCounterValue(m_impl->device, m_impl->timeline, &value), "poll timeline").IsOk()) {
+    if (m_impl->Status(m_impl->semaphoreValue(m_impl->device, m_impl->timeline, &value), "poll timeline").IsOk()) {
         SetCompletedSubmissionValue(value);
         CollectGarbage();
     }
@@ -1935,8 +1330,12 @@ Result<void> VulkanDevice::Readback(TextureHandle source, Span<u8> bytes) {
         return Fail("invalid readback source");
     }
     auto extent = src->desc.extent;
-    u64 size = u64(extent.width) * extent.height * 4;
-    if (bytes.Size() != size) {
+    if (extent.width == 0u || extent.height == 0u ||
+        static_cast<u64>(extent.width) > (UINT64_MAX / 4u) / static_cast<u64>(extent.height)) {
+        return Fail("readback extent size overflow", ErrorCode::SizeOverflow);
+    }
+    const u64 size = static_cast<u64>(extent.width) * static_cast<u64>(extent.height) * 4u;
+    if (size > static_cast<u64>(SIZE_MAX) || bytes.Size() != static_cast<size_t>(size)) {
         return Fail("invalid readback size");
     }
     BufferDesc d{};
@@ -1974,7 +1373,7 @@ Result<void> VulkanDevice::Readback(TextureHandle source, Span<u8> bytes) {
     if (r.IsOk()) {
         VmaAllocationInfo a{};
         vmaGetAllocationInfo(p.allocator, dst->allocation, &a);
-        memcpy(bytes.Data(), a.pMappedData, size);
+        memcpy(bytes.Data(), a.pMappedData, static_cast<size_t>(size));
     }
     auto released = DestroyBuffer(buffer.Value());
     return r.IsErr() ? r : released;

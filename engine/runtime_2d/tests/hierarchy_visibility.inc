@@ -46,26 +46,35 @@ ProjectConfig HierarchyVisibilityConfig(AllocatorContext alloc, IDevice& device,
 }
 
 #if defined(R2D_HIERARCHY_WEBGL)
-bool CheckHierarchyPixels(AllocatorContext alloc, IDevice& device, IReadbackProvider& reader, Span<uint8_t> pixels) {
+Result<void> CheckHierarchyPixels(AllocatorContext alloc, IDevice& device, IReadbackProvider& reader,
+                                  Span<uint8_t> pixels) {
     HierarchyVisibilitySim sim;
     ProjectConfig cfg = HierarchyVisibilityConfig(alloc, device, sim);
     cfg.readbackProvider = &reader;
     Runtime2DApp app;
     constexpr uint8_t magenta[] = {255u, 0u, 255u, 255u, 255u, 0u, 255u, 255u,
                                   255u, 0u, 255u, 255u, 255u, 0u, 255u, 255u};
-    if (app.Initialize(cfg).IsErr() ||
-        app.LoadExternalSpriteTextureRGBA8(2u, 2u, Span<const uint8_t>(magenta, sizeof(magenta))).IsErr() ||
-        app.StepFixedTicks(1u).IsErr() || app.ReadbackRGBA8(pixels).IsErr()) {
-        return false;
+    auto step = app.Initialize(cfg);
+    if (step.IsOk()) {
+        step = app.LoadExternalSpriteTextureRGBA8(2u, 2u, Span<const uint8_t>(magenta, sizeof(magenta)));
+    }
+    if (step.IsOk()) {
+        step = app.StepFixedTicks(1u);
+    }
+    if (step.IsOk()) {
+        step = app.ReadbackRGBA8(pixels);
+    }
+    if (step.IsErr()) {
+        return step;
     }
     // A 24px sprite centered at x=300 covers exactly [288, 312) on the center scanline.
     for (uint32_t x = 0u; x < cfg.width; ++x) {
         const uint8_t* p = pixels.Data() + (192u * cfg.width + x) * 4u;
         if ((memcmp(p, magenta, 4u) == 0) != (x >= 288u && x < 312u)) {
-            return false;
+            return Error{ErrorCode::InvalidState, "hierarchy_pixels", "scanline mismatch", x};
         }
     }
-    return true;
+    return Result<void>::Success();
 }
 #else
 void TestHierarchyWorldVisibility() {

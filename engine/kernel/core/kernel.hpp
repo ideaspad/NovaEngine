@@ -9,6 +9,7 @@ namespace nova {
 class ServiceRegistry;
 class EffectScope {
 public:
+    static constexpr size_t kDefaultCapacity = 64;
     using CleanupFn = Callback<void()>;
     EffectScope() = default;
     explicit EffectScope(size_t limit) : m_limit(limit) {}
@@ -21,6 +22,9 @@ public:
     void DisposeAll();
     size_t TrackedCount() const {
         return m_count;
+    }
+    [[nodiscard]] size_t Capacity() const noexcept {
+        return m_limit < m_entries.Size() ? m_limit : m_entries.Size();
     }
 
 private:
@@ -35,17 +39,26 @@ private:
     bool HasSpace() const {
         return !m_disposing && m_count < m_limit && m_count < m_entries.Size();
     }
-    FixedArray<Entry, 16> m_entries;
-    size_t m_limit = 16;
+    FixedArray<Entry, kDefaultCapacity> m_entries;
+    size_t m_limit = kDefaultCapacity;
     size_t m_count = 0;
     bool m_disposing = false;
 };
 
 // Assembly thread only. Type addresses are private process-local keys, never persistent IDs.
 // A registry must outlive each owning scope. Erase returns the previous generation's effects to its scope.
+// Uses host-injected AllocatorContext (EngineApp injects m_host.memory); default-constructed standalone
+// instances fall back to bounded inline storage with zero private HeapAllocator.
 class ServiceRegistry {
 public:
-    ServiceRegistry() : m_services(m_heap.Context()) {}
+    static constexpr size_t kInlineFallbackCapacity = 8;
+    ServiceRegistry() noexcept = default;
+    explicit ServiceRegistry(AllocatorContext allocator) noexcept : m_services(allocator) {}
+    [[nodiscard]] bool SetAllocator(AllocatorContext allocator) noexcept;
+    void Release() noexcept;
+    [[nodiscard]] bool HasInjectedAllocator() const noexcept {
+        return m_services.GetAllocator().IsValid();
+    }
     template <class T> [[nodiscard]] Result<void> Register(T* service, EffectScope& scope) {
         return RegisterRaw(Key<T>(), service, scope);
     }
@@ -53,11 +66,10 @@ public:
         if (m_locked) {
             return nullptr;
         }
-        const Binding* entry = m_services.Find(Key<T>());
-        return entry ? static_cast<T*>(entry->service) : nullptr;
+        return static_cast<T*>(FindRaw(Key<T>()));
     }
     template <class T> bool Erase() {
-        return !m_locked && m_services.TryRemove(Key<T>());
+        return !m_locked && EraseRaw(Key<T>());
     }
     void LockForRuntime() {
         m_locked = true;
@@ -66,7 +78,7 @@ public:
         m_locked = false;
     }
     size_t Count() const {
-        return m_services.Size();
+        return HasInjectedAllocator() ? m_services.Size() : m_inlineCount;
     }
 
 private:
@@ -75,14 +87,22 @@ private:
         void* service = nullptr;
         uint64_t generation = 0;
     };
+    struct InlineEntry {
+        uint64_t key = 0;
+        Binding binding{};
+        bool occupied = false;
+    };
     template <class T> static uint64_t Key() {
         static const unsigned char type = 0;
         return reinterpret_cast<uintptr_t>(&type);
     }
     Result<void> RegisterRaw(uint64_t key, void* service, EffectScope& owner);
+    void* FindRaw(uint64_t key) const noexcept;
+    bool EraseRaw(uint64_t key) noexcept;
     void Remove(uint64_t key, uint64_t generation);
-    HeapAllocator m_heap;
     FlatHashMap<uint64_t, Binding> m_services;
+    FixedArray<InlineEntry, kInlineFallbackCapacity> m_inlineEntries{};
+    size_t m_inlineCount = 0;
     bool m_locked = false;
     uint64_t m_next = 0;
 };
@@ -180,6 +200,18 @@ struct ControlEntry {
 
 inline constexpr uint64_t kTicksPerSecond = UINT64_C(144000000000000);
 
+// Four clock domains (RFC-0012 Pillar 1 & docs/kernel.md §3.3):
+// - fixedDt: authoritative fixed simulation step in seconds.
+// - visualDt: clamped display frame delta for gameplay visuals (0 when paused/suppressed or StepFixedTicks).
+// - uiUnscaledDt: clamped real frame delta that remains > 0 while paused so UI animations never freeze.
+// - interpolationAlpha: normalized [0, 1] remainder ratio within the current fixed step for subframe rendering.
+struct FrameTimeView {
+    double fixedDt = 0.0;
+    float visualDt = 0.0f;
+    float uiUnscaledDt = 0.0f;
+    float interpolationAlpha = 0.0f;
+};
+
 struct FrameReport {
     uint64_t startTick = 0;
     uint64_t endTick = 0;
@@ -203,6 +235,9 @@ struct FrameReport {
 // Stop producers, retry Shutdown after the last Leave, then destroy the app and host in that order.
 class EngineApp {
 public:
+    static constexpr size_t kMaxStageSystems = 256;
+    static constexpr size_t kMaxControlEvents = 256;
+
     explicit EngineApp(const EngineConfig& config = {}) : m_config(config) {}
     ~EngineApp();
     [[nodiscard]] Result<void> Inject(pal::PlatformHostServices host);
@@ -213,22 +248,37 @@ public:
     void AbortFrame(Error error);
     void Shutdown();
     [[nodiscard]] bool Stopped() const {
-        return m_state == State::Idle;
+        return m_state.load(std::memory_order_acquire) == State::Idle;
     }
     [[nodiscard]] bool Published() const {
-        return m_state == State::Live;
+        return m_state.load(std::memory_order_acquire) == State::Live;
     }
     uint64_t CurrentTick() const {
         return m_tick;
     }
+    [[nodiscard]] uint64_t CommittedTick() const noexcept {
+        return m_committedTick;
+    }
+    [[nodiscard]] bool InCommitBoundary() const noexcept {
+        return m_inCommitBoundary;
+    }
     uint64_t FixedStepTicks() const {
         return m_stepTicks;
+    }
+    [[nodiscard]] uint64_t MaxFrameTicks() const noexcept {
+        return m_maxFrameTicks;
     }
     uint64_t PendingBacklogTicks() const {
         return m_accumulatorTicks;
     }
     double PendingBacklogSeconds() const;
     double DroppedBacklogSeconds() const;
+    [[nodiscard]] float InterpolationAlpha() const noexcept {
+        return m_frameTime.interpolationAlpha;
+    }
+    [[nodiscard]] FrameTimeView CurrentFrameTime() const noexcept {
+        return m_frameTime;
+    }
     const FrameReport& LastFrameReport() const {
         return m_lastFrame;
     }
@@ -258,11 +308,20 @@ private:
         Callback<void(uint64_t)> onCommit;
         Callback<void(uint64_t, Stage, Error)> onRollback;
     };
-    enum class State { Idle, Building, Live, Draining, Disposing };
+    // Heap-allocated via host-injected m_host.memory during Initialize() and freed in Unwind()
+    // so sizeof(EngineApp) stays compact (< 4 KiB) and safe on 64 KiB WASM stacks.
+    struct RuntimeTables {
+        FixedArray<EffectScope, jobs::kMaxNodes> scopes;
+        FixedArray<StageSystemEntry, kMaxStageSystems> stages;
+        FixedArray<ControlEntry, kMaxControlEvents> events;
+        FixedArray<StageSystemEntry*, kMaxStageSystems> schedule;
+    };
+    enum class State : uint8_t { Idle, Building, Live, Draining, Disposing };
     static constexpr uint32_t kClosed = uint32_t{1} << 31;
     void Unwind();
     void Invoke(Stage stage, float dt);
     void AddDroppedTicks(uint64_t ticks);
+    [[nodiscard]] float ComputeInterpolationAlpha() const noexcept;
     Result<void> Frame(uint32_t count, double dt);
     EngineConfig m_config;
     pal::PlatformHostServices m_host;
@@ -271,16 +330,14 @@ private:
     jobs::Plan m_plan;
     ServiceRegistry m_services;
     FixedArray<Unique<IPlugin>, jobs::kMaxNodes> m_plugins;
-    FixedArray<EffectScope, jobs::kMaxNodes> m_scopes;
-    FixedArray<StageSystemEntry, 64> m_stages;
-    FixedArray<ControlEntry, 64> m_events;
-    FixedArray<StageSystemEntry*, 64> m_schedule;
+    Unique<RuntimeTables> m_runtime;
     FixedArray<Span<StageSystemEntry*>, 7> m_stageRanges;
     FixedStepCommitEntry m_stepCommit{};
     unsigned m_registered = 0;
     unsigned m_subscribed = 0;
     unsigned m_built = 0;
     uint64_t m_tick = 0;
+    uint64_t m_committedTick = 0;
     uint64_t m_accumulatorTicks = 0;
     uint64_t m_stepTicks = 0;
     uint64_t m_maxFrameTicks = 0;
@@ -288,13 +345,15 @@ private:
     uint64_t m_droppedWholeSeconds = 0;
     uint64_t m_droppedSubSecondTicks = 0;
     double m_droppedOverflowSeconds = 0.0;
+    FrameTimeView m_frameTime{};
     FrameReport m_lastFrame{};
-    State m_state = State::Idle;
+    std::atomic<State> m_state{State::Idle};
     Stage m_currentStage = Stage::First;
     Stage m_failedStage = Stage::First;
     bool m_cancel = false;
     bool m_frame = false;
     bool m_inCommitBoundary = false;
+    bool m_deferredShutdown = false;
     bool m_wasPaused = false;
     Error m_frameError{};
     std::atomic<uint64_t> m_epoch{0};

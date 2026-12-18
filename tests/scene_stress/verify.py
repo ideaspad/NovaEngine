@@ -66,7 +66,7 @@ FORBIDDEN_IMPORTS = re.compile(
     r"user32|gdi32|vulkan|opengl|webgl|rmlui|d3d(?:9|11|12)|dxgi|"
     r"winmm|xaudio|dsound|wasapi|webaudio|openal|miniaudio|mmdevapi|glfw|sdl2|"
     r"dascript|luajit|quickjs|box2d|jolt|bulletphysics|physx|rapier|liblua|libv8|"
-    r"libgl\b|nova_(?:physics|render|script|ui)|godot|webgpu|metal\.framework",
+    r"libgl\b|nova_(?:kernel|jobs|physics|render|script|ui)|godot|webgpu|metal\.framework",
     re.I,
 )
 
@@ -79,8 +79,6 @@ WASM_IMPORTS_JS = (
 ENGINE_READONLY_DIRS = (
     "engine/scene",
     "engine/foundation",
-    "engine/platform/core",
-    "engine/kernel",
 )
 
 
@@ -233,9 +231,6 @@ def inspect_no_forbidden_imports(text: str, label: str) -> None:
 def run_standalone_header_checks(out: Path) -> dict:
     includes = [
         REPO_ROOT / "engine/foundation",
-        REPO_ROOT / "engine/platform/core",
-        REPO_ROOT / "engine/kernel/jobs",
-        REPO_ROOT / "engine/kernel/core",
         REPO_ROOT / "engine/scene",
         HERE,
     ]
@@ -470,7 +465,8 @@ def build_and_run_target(out: Path, name: str, *, sanitizer: str = "") -> dict:
         cfg.append(f"-DNOVA_SANITIZER={sanitizer}")
 
     run_cmd(out, cfg)
-    run_cmd(out, ["cmake", "--build", str(build_dir), "--target", "nova_scene_stress", "-j", "4"])
+    jobs = os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or "4"
+    run_cmd(out, ["cmake", "--build", str(build_dir), "--target", "nova_scene_stress", "-j", jobs])
 
     base = build_dir / "nova_scene_stress"
     linkmap = base.with_suffix(".map")

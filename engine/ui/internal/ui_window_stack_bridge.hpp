@@ -17,7 +17,7 @@ struct UiWindowStackBridge {
     [[nodiscard]] static const String* ReadVirtualFile(UiSystem& ui, UiContextHandle context, StringView path,
                                                        bool* outFailed = nullptr) noexcept;
     [[nodiscard]] static Result<void> ValidateRmlStylesheets(UiSystem& ui, UiContextHandle context,
-                                                             StringView rmlUtf8) noexcept;
+                                                             StringView rmlUtf8, StringView sourceName) noexcept;
     [[nodiscard]] static bool ValidateRcssSyntax(StringView rcss) noexcept;
     [[nodiscard]] static uint64_t GetSystemErrorCount(const UiSystem& ui) noexcept;
     static void RecordMalformedStyleRejection(UiSystem& ui, UiContextHandle context) noexcept;

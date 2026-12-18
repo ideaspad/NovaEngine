@@ -51,7 +51,7 @@ if(NOVA_BUILD_RENDER_CORE_TESTS)
             )
             set_target_properties(${test_target} PROPERTIES SUFFIX ".js")
         endforeach()
-    else()
+    elseif(NOT MSVC)
         foreach(test_target nova_render_core_tests nova_render_core_purity_probe)
             target_link_options(${test_target} PRIVATE
                 -O2

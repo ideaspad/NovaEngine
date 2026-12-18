@@ -62,9 +62,22 @@ public:
     }
 
     [[nodiscard]] Pcg32State Snapshot() const noexcept { return Pcg32State{m_state, m_inc}; }
-    void Restore(const Pcg32State& state) noexcept {
+
+    // Rejects corrupt states with even increment (which violate PCG's odd-inc
+    // full-period invariant and could cause NextBound rejection loops to stall).
+    [[nodiscard]] bool TryRestore(const Pcg32State& state) noexcept {
+        if ((state.inc & 1u) == 0u) {
+            return false;
+        }
         m_state = state.state;
         m_inc = state.inc;
+        return true;
+    }
+
+    // Restores state while enforcing PCG's odd-increment invariant.
+    void Restore(const Pcg32State& state) noexcept {
+        m_state = state.state;
+        m_inc = state.inc | 1u;
     }
 
     [[nodiscard]] uint64_t State() const noexcept { return m_state; }

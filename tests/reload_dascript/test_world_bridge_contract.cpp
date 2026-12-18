@@ -1,0 +1,369 @@
+// Pure Foundation C++20 G14 / WP-12 contract test:
+// 1. Unified process-wide DasRuntimeLease / DasRuntimeLifecycle refcounting (0->1->N->0 + re-init).
+// 2. Rendered NanoAotScriptHost2D IScriptWorldContext 5-group unified world bridge contract:
+//    - All 5 core primitive groups (actions, W3C keys, pointers, UI events, PCG32 RNG lockstep,
+//      256 entities breaking 64-actor / Web actorCount=0 limits, radians transforms, parent-child,
+//      sprite/SDF/blend/sampler/material, camera, VFX, typed i64/f64/bool fields across ticks,
+//      UI DataModel binds, WindowStack push/pop/close/pop_to, locale switch, lifecycle requests).
+//    - Transactional panic rollback after field write + spawn + level switch.
+//    - Dual-mode read/query fault latching parity (NotFound/OutOfRange/InvalidArgument/IncompatibleContent/InvalidState).
+//    - NanoAOT hot-reload rejection (UnsupportedPlatform) + old-logic continuity + full-bundle replacement gate.
+// Zero STL, zero daScript headers, zero exceptions (ADR-0012).
+
+#include "foundation.hpp"
+#include "script_host_2d.hpp"
+#include "script_world_api.hpp"
+#include "dascript_runtime_lease.hpp"
+#include "mock_script_world.hpp"
+#include "runtime2d_nano_aot_host.hpp"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace {
+
+using namespace nova;
+using namespace nova::runtime2d;
+using namespace nova::web_r2d;
+
+uint32_t g_checks = 0u;
+
+#define CHECK(expr)                                                               \
+    do {                                                                          \
+        ++g_checks;                                                               \
+        if (!(expr)) {                                                            \
+            printf("FAIL line=%d expr=%s\n", __LINE__, #expr);                    \
+            return false;                                                         \
+        }                                                                         \
+    } while (0)
+
+// ----------------------------------------------------------------------------
+// Suite 1: Unified DasRuntimeLease / DasRuntimeLifecycle Refcounting
+// ----------------------------------------------------------------------------
+
+uint32_t g_initCoreCalls = 0u;
+uint32_t g_modACalls = 0u;
+uint32_t g_modBCalls = 0u;
+uint32_t g_finalizeCalls = 0u;
+uint32_t g_shutdownCalls = 0u;
+uint32_t g_orderLog[16]{};
+uint32_t g_orderCount = 0u;
+
+void RecordEvent(uint32_t ev) noexcept {
+    if (g_orderCount < 16u) {
+        g_orderLog[g_orderCount++] = ev;
+    }
+}
+
+void MockInitCore() {
+    ++g_initCoreCalls;
+    RecordEvent(1u);
+}
+void MockRegModA() {
+    ++g_modACalls;
+    RecordEvent(2u);
+}
+void MockRegModB() {
+    ++g_modBCalls;
+    RecordEvent(3u);
+}
+void MockFinalize() {
+    ++g_finalizeCalls;
+    RecordEvent(4u);
+}
+void MockShutdown() {
+    ++g_shutdownCalls;
+    RecordEvent(5u);
+}
+
+bool TestDasRuntimeLeaseRefcounting() {
+    using nova::dascript::DasRuntimeLease;
+    g_initCoreCalls = 0u;
+    g_modACalls = 0u;
+    g_modBCalls = 0u;
+    g_finalizeCalls = 0u;
+    g_shutdownCalls = 0u;
+    g_orderCount = 0u;
+
+    CHECK(!DasRuntimeLease::IsManagedActive());
+    CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u);
+
+    {
+        // 0 -> 1: initCore -> registerModA -> finalizeInit.
+        DasRuntimeLease lease1(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        CHECK(lease1.IsActive());
+        CHECK(DasRuntimeLease::IsManagedActive());
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u);
+        CHECK(g_initCoreCalls == 1u && g_modACalls == 1u && g_finalizeCalls == 1u && g_shutdownCalls == 0u);
+        CHECK(g_orderCount == 3u && g_orderLog[0] == 1u && g_orderLog[1] == 2u && g_orderLog[2] == 4u);
+
+        // Idempotent Acquire on already-active lease does not bump refCount.
+        lease1.Acquire(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u);
+
+        {
+            // 1 -> 2 with same module: deduplicated, no re-init or duplicate module registration.
+            DasRuntimeLease lease2(&MockInitCore, &MockRegModA, &MockFinalize, &MockShutdown);
+            CHECK(DasRuntimeLease::ActiveLeaseCount() == 2u);
+            CHECK(g_initCoreCalls == 1u && g_modACalls == 1u && g_modBCalls == 0u && g_finalizeCalls == 1u);
+
+            {
+                // 2 -> 3 with distinct bridge module (e.g. Runtime2D + Reload coexisting): registers ModB once.
+                DasRuntimeLease lease3(&MockInitCore, &MockRegModB, &MockFinalize, &MockShutdown);
+                CHECK(DasRuntimeLease::ActiveLeaseCount() == 3u);
+                CHECK(g_initCoreCalls == 1u && g_modACalls == 1u && g_modBCalls == 1u && g_finalizeCalls == 1u);
+                CHECK(g_shutdownCalls == 0u);
+            }
+            CHECK(DasRuntimeLease::ActiveLeaseCount() == 2u);
+            CHECK(g_shutdownCalls == 0u);
+        }
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u);
+        CHECK(g_shutdownCalls == 0u);
+    }
+
+    // 1 -> 0: shutdown runs exactly once.
+    CHECK(!DasRuntimeLease::IsManagedActive());
+    CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u);
+    CHECK(g_shutdownCalls == 1u);
+
+    // Second lifecycle epoch cleanly re-initializes core + modules.
+    {
+        DasRuntimeLease leaseEpoch2(&MockInitCore, &MockRegModB, &MockFinalize, &MockShutdown);
+        CHECK(DasRuntimeLease::IsManagedActive());
+        CHECK(DasRuntimeLease::ActiveLeaseCount() == 1u);
+        CHECK(g_initCoreCalls == 2u && g_modBCalls == 2u && g_finalizeCalls == 2u && g_shutdownCalls == 1u);
+    }
+    CHECK(!DasRuntimeLease::IsManagedActive());
+    CHECK(DasRuntimeLease::ActiveLeaseCount() == 0u);
+    CHECK(g_shutdownCalls == 2u);
+
+    printf("PASS DAS-LEASE refcount_0_1_3_0=1 mod_dedup=1 reinit_epoch=1\n");
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Suite 2: Unified IScriptWorldContext Mock & NanoAotScriptHost2D Contract
+// ----------------------------------------------------------------------------
+
+using nova::runtime2d::test::MockScriptWorldContext;
+
+bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
+    NanoAotScriptHost2D host;
+    CHECK(host.Initialize(allocator).IsOk());
+    CHECK(host.IsInitialized());
+    CHECK(host.SupportsWorldContext());
+
+    // 1. Full-bundle replacement static identity gate (VerifyStaticProgramIdentity).
+    CHECK(host.VerifyStaticProgramIdentity(StringView("world_bridge_test_v1"),
+                                           StringView("1111111111111111111111111111111111111111111111111111111111111111"),
+                                           StringView("2222222222222222222222222222222222222222222222222222222222222222")).IsOk());
+    CHECK(host.VerifyStaticProgramIdentity(StringView("world_bridge_test_v2"),
+                                           StringView("1111111111111111111111111111111111111111111111111111111111111111"),
+                                           StringView("2222222222222222222222222222222222222222222222222222222222222222")).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(host.VerifyStaticProgramIdentity(StringView("world_bridge_test_v1"),
+                                           StringView("1111111111111111111111111111111111111111111111111111111111111111"),
+                                           StringView("3333333333333333333333333333333333333333333333333333333333333333")).Code() ==
+          ErrorCode::IncompatibleContent);
+
+    // 2. NanoAOT source hot-reload rejection + old-logic continuity.
+    CHECK(host.LoadSource(StringView("rules.das"), StringView("")).IsOk());
+    const uint32_t failsBefore = host.BindingFailureCount();
+    CHECK(host.TryReload(StringView("v2.das"), StringView("options gen2\n")).Code() == ErrorCode::UnsupportedPlatform);
+    CHECK(host.LoadSource(StringView("v2.das"), StringView("options gen2\n")).Code() == ErrorCode::UnsupportedPlatform);
+    CHECK(host.BindingFailureCount() == failsBefore + 2u);
+
+    // 3. Populate MockScriptWorldContext with 256 entities (lifting 64-actor / Web actorCount=0 limits!),
+    //    declared actions, W3C keys (KeyP=80, ShiftLeft=160, MouseLeft=256, TouchPrimary=272), pointers, UI events.
+    MockScriptWorldContext world{};
+    world.stepInfo.worldKey = 0xAA55ULL;
+    world.stepInfo.simTick = 1u;
+    world.stepInfo.fixedDt = 1.0 / 60.0;
+    world.stepInfo.levelId = 1u;
+    world.stepInfo.scriptVersion = 1u;
+    world.stepInfo.phase = ScriptCallPhase::ResetCandidate;
+    world.stepInfo.viewportWidth = 1280u;
+    world.stepInfo.viewportHeight = 720u;
+    world.stepInfo.dpr = 2.0f;
+
+    world.actionCount = 2u;
+    world.actions[0] = ScriptActionState{1u, 0.75f, -0.5f, true, true, false, false};
+    world.actions[1] = ScriptActionState{2u, 0.0f, 0.0f, false, false, false, true};
+    world.keyHeld[80u] = true;  // KeyP (unhijacked!)
+    world.keyHeld[160u] = true; // ShiftLeft
+    world.keyHeld[256u] = true; // MouseLeft
+    world.keyHeld[272u] = true; // TouchPrimary
+    world.pointerCount = 1u;
+    world.pointers[0] = ScriptPointerState{101u, 320.0f, 180.0f, 64.0f, -32.0f, 0.0f, 1.0f, true, true, false, false, false, true, true, true};
+    world.uiEventCount = 1u;
+    world.uiEvents[0].sequence = 7u;
+    world.uiEvents[0].actionId = 42u;
+    memcpy(world.uiEvents[0].windowId, "hud_base", 9u);
+    memcpy(world.uiEvents[0].actionName, "ui_action", 10u);
+    memcpy(world.uiEvents[0].sourceId, "btn_fire", 9u);
+    memcpy(world.uiEvents[0].argUtf8, "burst", 6u);
+
+    world.entityCount = 256u;
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        world.entities[i].uuid = ScriptEntityUuid{1u, static_cast<uint64_t>(i + 1u)};
+        world.entities[i].kind = (i == 0u) ? 1u : 2u;
+        world.entities[i].local = ScriptTransform2D{static_cast<float>(i) * 2.0f, -1.0f, 0.5f, 1.0f, 1.0f};
+        world.entities[i].world = world.entities[i].local;
+        world.entities[i].hp = 100;
+        world.entities[i].alive = true;
+    }
+
+    // 4. ResetWorld executes on_reset, writes initial i64/f64/bool fields cleanly.
+    CHECK(host.ResetWorld(world).IsOk());
+    CHECK(!world.ErrorLatch().hasError);
+    CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 100);
+    CHECK(fabs(world.ReadFieldF64(world.typeGuid, 11u, 0.0).Value() - 1.5) < 1e-9);
+    CHECK(world.ReadFieldBool(world.typeGuid, 12u, false).Value() == true);
+
+    // 5. StepWorld (mode=1: full 5-group execution with 256 entities + PCG32 RNG lockstep).
+    world.ResetStepTelemetry();
+    world.stepInfo.phase = ScriptCallPhase::FixedStep;
+    world.stepInfo.simTick = 1u; // mode 1 = normal full 5-group tick
+    Pcg32 expectedRng = world.rng;
+    const uint32_t expectedR0 = expectedRng.NextU32();
+    const uint32_t expectedR1 = expectedRng.NextU32();
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(!world.ErrorLatch().hasError);
+    CHECK(world.rngSteps == 2u);
+    CHECK(world.rng.State() == expectedRng.State());
+    // Script wrote (expectedR0 ^ expectedR1) into field 13 to prove bit-exact PCG32 parity!
+    CHECK(world.ReadFieldI64(world.typeGuid, 13u, 0).Value() == static_cast<int64_t>(expectedR0 ^ expectedR1));
+    // Verify cross-tick persistence of i64/f64/bool fields!
+    CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 100 + 256); // added entityCount=256!
+    CHECK(fabs(world.ReadFieldF64(world.typeGuid, 11u, 0.0).Value() - 2.25) < 1e-9);
+    CHECK(world.ReadFieldBool(world.typeGuid, 12u, true).Value() == false);
+    // Verify all 5 primitive groups replayed into IScriptWorldContext:
+    CHECK(world.spawnCount == 1u && world.lastSpawn.uuid.low == 9001u);
+    CHECK(world.destroyCount == 1u && world.lastDestroy.low == 256u);
+    CHECK(world.parentCount == 1u);
+    CHECK(world.transformCount == 1u && fabs(world.lastTransform.rotation - 1.5707963f) < 1e-5f);
+    CHECK(world.propsCount == 1u);
+    CHECK(world.spriteCount == 1u && world.lastSprite.shape == ScriptShapeKind::SdfRect &&
+          world.lastSprite.blend == ScriptBlendMode::Additive &&
+          world.lastSprite.sampler == ScriptSamplerMode::Nearest &&
+          fabs(world.lastSprite.cornerRadius - 6.0f) < 1e-5f);
+    CHECK(world.cameraCount == 1u && fabs(world.lastCamera.zoom - 1.25f) < 1e-5f);
+    CHECK(world.vfxCount == 1u && world.lastVfx.burstCount == 12u);
+    CHECK(world.uiBindI32Count == 1u && world.lastUiBindI32 == 356);
+    CHECK(world.uiBindF32Count == 1u && fabs(world.lastUiBindF32 - 2.25f) < 1e-5f);
+    CHECK(world.uiBindBoolCount == 1u && world.lastUiBindBool == false);
+    CHECK(world.uiBindTextCount == 1u && strcmp(world.lastUiBindText, "hud_base:ui_action:burst") == 0);
+    CHECK(world.uiWindowCount == 1u && world.lastWindowKind == ScriptUiWindowCommandKind::Push);
+    CHECK(world.localeSwitchCount == 1u && strcmp(world.lastLocaleSwitch, "zh-Hans") == 0);
+    CHECK(world.levelSwitchCount == 1u && world.lastLevelId == 2u && world.HasPendingLifecycleRequest());
+
+    // 6. StepWorld (mode=2: mutate field + spawn + request_level_switch + PANIC -> full rollback!).
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 2u; // mode 2 = mutate + level_switch + panic
+    const uint64_t rngBeforePanic = world.rng.State();
+    const Result<void> panicRes = host.StepWorld(world);
+    CHECK(panicRes.IsErr() && panicRes.Code() == ErrorCode::InvalidState);
+    CHECK(world.ErrorLatch().hasError);
+    CHECK(world.spawnCount == 0u && world.levelSwitchCount == 0u && world.uiBindI32Count == 0u);
+    CHECK(world.rngSteps == 0u && world.rng.State() == rngBeforePanic);
+    CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 356); // unchanged!
+
+    // 7. StepWorld (mode=3: NanoAOT read/query fault latch parity -> undeclared actionId -> NotFound, 0 ops replayed!).
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 3u; // mode 3 = undeclared actionId fault
+    const Result<void> faultRes = host.StepWorld(world);
+    CHECK(faultRes.IsErr() && faultRes.Code() == ErrorCode::NotFound);
+    CHECK(world.ErrorLatch().hasError && world.ErrorLatch().firstError.code == ErrorCode::NotFound);
+    CHECK(world.spawnCount == 0u && world.levelSwitchCount == 0u);
+
+    // 8. StepWorld (mode=4: op-replay rejection on IScriptWorldContext aborts before committing fields!).
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 1u;
+    world.rejectNextSpawn = true;
+    const Result<void> rejectRes = host.StepWorld(world);
+    CHECK(rejectRes.IsErr() && rejectRes.Code() == ErrorCode::AlreadyExists);
+    CHECK(world.ErrorLatch().hasError);
+    CHECK(world.levelSwitchCount == 0u); // later op never ran!
+
+    // 9. Recovery: after panic + fault + rejection + rejected TryReload, normal tick still succeeds cleanly!
+    world.ResetStepTelemetry();
+    world.stepInfo.simTick = 4u; // mode 4 = clean recovery check reading persisted f64/bool/i64
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(!world.ErrorLatch().hasError);
+    CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 357);
+
+    // No silent truncation or partial command replay when the static snapshot is full.
+    for (uint32_t i = 0; i < 3u; ++i) {
+        world.ResetStepTelemetry();
+        world.actionCount = i == 0u ? 33u : 2u;
+        world.pointerCount = i == 1u ? 17u : 1u;
+        world.uiEventCount = i == 2u ? 17u : 1u;
+        CHECK(host.StepWorld(world).Code() == ErrorCode::OutOfCapacity);
+        CHECK(world.ErrorLatch().hasError && world.rngSteps == 0u && world.spawnCount == 0u);
+        CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 357);
+    }
+    world.uiEventCount = 1u;
+    world.ResetStepTelemetry();
+    ScriptFieldKV snapshot[kMaxScriptFields]{};
+    uint32_t snapshotCount = 0u;
+    CHECK(host.ExportState(Span<ScriptFieldKV>(snapshot, kMaxScriptFields), snapshotCount).IsOk());
+    CHECK(snapshotCount == 4u && snapshot[1].fieldId == 11u);
+    double restored = 0.0;
+    memcpy(&restored, &snapshot[1].value, sizeof(restored));
+    CHECK(restored == 2.25);
+    CHECK(host.ImportState(Span<const ScriptFieldKV>(snapshot, snapshotCount)).IsOk());
+    world.fieldCount = 0u;
+    world.stepInfo.simTick = 5u;
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(world.ReadFieldF64(world.typeGuid, 11u, 0.0).Value() == 3.0);
+    CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 358);
+
+    // Locale changes and same-locale reloads both use the current world, even after a failed snapshot.
+    world.stepInfo.simTick = 6u;
+    memcpy(world.localeTag, "zh-Hans", sizeof("zh-Hans"));
+    world.ResetStepTelemetry();
+    world.localizedTitle = StringView("发射!", 6u);
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(world.uiBindTextCount == 1u && strcmp(world.lastUiBindText, "发射") == 0);
+    world.ResetStepTelemetry();
+    world.localizedTitle = StringView("1234567");
+    CHECK(host.StepWorld(world).Code() == ErrorCode::OutOfCapacity);
+    CHECK(world.ErrorLatch().hasError && world.uiBindTextCount == 0u);
+    world.ResetStepTelemetry();
+    world.localizedTitle = StringView("a\0b", 3u);
+    CHECK(host.StepWorld(world).Code() == ErrorCode::IncompatibleContent);
+    CHECK(world.ErrorLatch().hasError && world.uiBindTextCount == 0u);
+    world.ResetStepTelemetry();
+    world.localizedTitle = StringView("\xc0\x80", 2u);
+    CHECK(host.StepWorld(world).Code() == ErrorCode::IncompatibleContent);
+    CHECK(world.ErrorLatch().hasError && world.uiBindTextCount == 0u);
+    world.ResetStepTelemetry();
+    world.localizedTitle = StringView("启航");
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(world.uiBindTextCount == 1u && strcmp(world.lastUiBindText, "启航") == 0);
+    world.localizedTitle = StringView("Launch");
+    memcpy(world.localeTag, "en-US", sizeof("en-US"));
+    world.stepInfo.phase = ScriptCallPhase::ResetCandidate;
+    CHECK(host.ResetWorld(world).IsOk());
+    CHECK(host.ExportState(Span<ScriptFieldKV>(snapshot, kMaxScriptFields), snapshotCount).IsOk());
+    CHECK(snapshotCount == 3u);
+    host.Shutdown();
+    printf("PASS WORLD-BRIDGE-NANO entities=256 groups=5 pcg32_lockstep=1 panic_rollback=1 fault_parity=1 reload_rejected_continue=1 identity_gate=1\n");
+    return true;
+}
+
+} // namespace
+
+int main() {
+    HeapAllocator heap;
+    const bool ok = TestDasRuntimeLeaseRefcounting() &&
+                    TestNanoAotWorldBridgeContract(heap.Context());
+    const bool clean = heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u &&
+                       heap.InvalidDeallocationCount() == 0u && heap.CrossContextDeallocationCount() == 0u;
+    printf("g14_world_bridge_checks=%u active=%llu bytes=%llu clean=%d\n", g_checks,
+           static_cast<unsigned long long>(heap.ActiveCount()),
+           static_cast<unsigned long long>(heap.ActiveBytes()), clean ? 1 : 0);
+    return (ok && clean) ? 0 : 1;
+}

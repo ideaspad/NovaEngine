@@ -2,6 +2,9 @@
 
 #include <limits>
 
+#include <math/color.hpp>
+#include <math/mat4.hpp>
+
 namespace nova::harden_math {
 
 namespace {
@@ -51,19 +54,35 @@ void Vec2NaNInfAndAlgebraicHardening(TestContext& ctx) {
         ctx.bitwiseDigest.MixVec2Bits(out);
     }
 
-    // Documented regression observation for Vec2::TryNormalize on +Inf / square-overflow:
-    // Vec2::TryNormalize checks lengthSquared > 0 without IsFinite(), so Inf/Inf produces NaN
-    // and 1e20f^2 overflows lengthSquared to +Inf yielding (0,0). Record deterministic cross-target behavior.
+    // Negative regressions for Vec2::TryNormalize on +/-Inf inputs and invalid epsilons,
+    // plus square-overflow rescaling on large finite vectors (e.g. 1e20f, 1e20f).
     {
-        Vec2 infOut = sentinel;
-        const bool infOk = Vec2(pinf, 0.0f).TryNormalize(infOut);
-        NOVA_CHECK(ctx, infOk && IsNaNFloat(infOut.x) && infOut.y == 0.0f);
-        ctx.bitwiseDigest.MixBool(infOk);
-        ctx.bitwiseDigest.MixBool(IsNaNFloat(infOut.x));
+        const Vec2 infInputs[] = {
+            Vec2(pinf, 0.0f),
+            Vec2(ninf, 0.0f),
+            Vec2(0.0f, pinf),
+            Vec2(0.0f, ninf),
+            Vec2(pinf, pinf),
+            Vec2(pinf, ninf),
+        };
+        for (size_t i = 0; i < sizeof(infInputs) / sizeof(infInputs[0]); ++i) {
+            Vec2 infOut = sentinel;
+            const bool infOk = infInputs[i].TryNormalize(infOut);
+            NOVA_CHECK(ctx, !infOk && BitwiseEqual(infOut, sentinel));
+            ctx.bitwiseDigest.MixBool(infOk);
+            ctx.bitwiseDigest.MixVec2Bits(infOut);
+        }
+
+        Vec2 badEpsOut = sentinel;
+        NOVA_CHECK(ctx, !Vec2(3.0f, 4.0f).TryNormalize(badEpsOut, qnan) && BitwiseEqual(badEpsOut, sentinel));
+        NOVA_CHECK(ctx, !Vec2(3.0f, 4.0f).TryNormalize(badEpsOut, pinf) && BitwiseEqual(badEpsOut, sentinel));
+        NOVA_CHECK(ctx, !Vec2(3.0f, 4.0f).TryNormalize(badEpsOut, -1e-6f) && BitwiseEqual(badEpsOut, sentinel));
 
         Vec2 ovfOut = sentinel;
         const bool ovfOk = Vec2(1e20f, 1e20f).TryNormalize(ovfOut);
-        NOVA_CHECK(ctx, ovfOk && ovfOut.x == 0.0f && ovfOut.y == 0.0f);
+        NOVA_CHECK(ctx, ovfOk && IsFiniteFloat(ovfOut.x) && IsFiniteFloat(ovfOut.y));
+        NOVA_CHECK(ctx, AbsFloat(ovfOut.Length() - 1.0f) <= 1e-5f);
+        NOVA_CHECK(ctx, ovfOut.ApproxEquals(Vec2(0.70710678f, 0.70710678f), 1e-5f));
         ctx.bitwiseDigest.MixBool(ovfOk);
         ctx.bitwiseDigest.MixVec2Bits(ovfOut);
     }
@@ -190,17 +209,41 @@ void Rect2BoundaryAndDegeneracyHardening(TestContext& ctx) {
     ctx.bitwiseDigest.MixRect2Bits(ab);
     ctx.bitwiseDigest.MixRect2Bits(mab);
 
-    // Documented regression observation for Rect2::Intersects with NaN position:
-    // HasPoint and Contains safely return false on NaN position, whereas Intersects uses
-    // ternary `position.x > other.position.x ? position.x : other.position.x`, which drops NaN
-    // when this->position is NaN. Record both behaviors deterministically across Native + WASM.
-    const Rect2 nanPos(Vec2(qnan, 0.0f), Vec2(10.0f, 10.0f));
-    NOVA_CHECK(ctx, !nanPos.HasPoint(Vec2(5.0f, 5.0f)));
-    NOVA_CHECK(ctx, !nanPos.Contains(Rect2(Vec2(2.0f, 2.0f), Vec2(1.0f, 1.0f))));
-    NOVA_CHECK(ctx, !box.Contains(nanPos));
-    const bool nanPosIntersects = nanPos.Intersects(box);
-    NOVA_CHECK(ctx, nanPosIntersects); // Known engine ternary NaN-drop defect; documented in evidence.md
-    ctx.bitwiseDigest.MixBool(nanPosIntersects);
+    // Negative regressions for Rect2::Intersects / TryIntersect / HasPoint / Contains on NaN/Inf.
+    const Rect2 nonFiniteRects[] = {
+        Rect2(Vec2(qnan, 0.0f), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(0.0f, qnan), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(pinf, 0.0f), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(ninf, 0.0f), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(0.0f, 0.0f), Vec2(pinf, 10.0f)),
+        Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, pinf)),
+        Rect2(Vec2(3e38f, 0.0f), Vec2(3e38f, 10.0f)),
+    };
+    for (size_t i = 0; i < sizeof(nonFiniteRects) / sizeof(nonFiniteRects[0]); ++i) {
+        NOVA_CHECK(ctx, !nonFiniteRects[i].HasPoint(Vec2(5.0f, 5.0f)));
+        NOVA_CHECK(ctx, !nonFiniteRects[i].Contains(Rect2(Vec2(2.0f, 2.0f), Vec2(1.0f, 1.0f))));
+        NOVA_CHECK(ctx, !box.Contains(nonFiniteRects[i]));
+        const bool lhsIntersects = nonFiniteRects[i].Intersects(box);
+        const bool rhsIntersects = box.Intersects(nonFiniteRects[i]);
+        NOVA_CHECK(ctx, !lhsIntersects && !rhsIntersects);
+        Rect2 out = sentinel;
+        NOVA_CHECK(ctx, !nonFiniteRects[i].TryIntersect(box, out) && BitwiseEqual(out, sentinel));
+        NOVA_CHECK(ctx, !box.TryIntersect(nonFiniteRects[i], out) && BitwiseEqual(out, sentinel));
+        NOVA_CHECK(ctx, BitwiseEqual(nonFiniteRects[i].Merge(box), box));
+        NOVA_CHECK(ctx, BitwiseEqual(box.Merge(nonFiniteRects[i]), box));
+        ctx.bitwiseDigest.MixBool(lhsIntersects);
+        ctx.bitwiseDigest.MixBool(rhsIntersects);
+    }
+
+    // ColorRGBA8 bitwise pack/unpack, premultiply, and float-clamp hardening.
+    const ColorRGBA8 cSample(0x12u, 0x34u, 0x56u, 0x80u);
+    NOVA_CHECK(ctx, cSample.PackRGBA() == 0x80563412u);
+    NOVA_CHECK(ctx, ColorRGBA8::UnpackRGBA(0x80563412u) == cSample);
+    const ColorRGBA8 cClamp = ColorRGBA8::FromFloats(qnan, ninf, pinf, 0.5f);
+    NOVA_CHECK(ctx, cClamp == ColorRGBA8(0u, 0u, 255u, 128u));
+    ctx.bitwiseDigest.MixU32(cSample.PackRGBA());
+    ctx.bitwiseDigest.MixU32(cSample.Premultiplied().PackRGBA());
+    ctx.bitwiseDigest.MixU32(cClamp.PackRGBA());
 }
 
 void Transform2DAndMat3Hardening(TestContext& ctx) {
@@ -293,6 +336,34 @@ void Transform2DAndMat3Hardening(TestContext& ctx) {
     const Transform2D rotQuarter = Transform2D::Rotation(1.5707963267948966f);
     NOVA_CHECK(ctx, rotQuarter.Apply(Vec2(1.0f, 0.0f)).ApproxEquals(Vec2(0.0f, 1.0f), 1e-5f));
     ctx.transcendentalDigest.MixTransform2DBits(rotQuarter);
+
+    // Mat4::Ortho2D / TryOrtho2D projection & degenerate/NaN/Inf rejection hardening.
+    const Mat4 ortho = Mat4::Ortho2D(0.0f, 1280.0f, 720.0f, 0.0f);
+    NOVA_CHECK(ctx, ortho.IsFinite());
+    NOVA_CHECK(ctx, ortho.ApplyPoint2D(Vec2(0.0f, 0.0f)).ApproxEquals(Vec2(-1.0f, 1.0f), 1e-5f));
+    NOVA_CHECK(ctx, ortho.ApplyPoint2D(Vec2(1280.0f, 720.0f)).ApproxEquals(Vec2(1.0f, -1.0f), 1e-5f));
+    float colMajor[16] = {};
+    ortho.ToColumnMajor(colMajor);
+    for (int i = 0; i < 16; ++i) {
+        ctx.bitwiseDigest.MixFloatBits(colMajor[i]);
+    }
+    Mat4 badOrtho = ortho;
+    NOVA_CHECK(ctx, !Mat4::TryOrtho2D(5.0f, 5.0f, 720.0f, 0.0f, badOrtho) && BitwiseEqual(badOrtho, ortho));
+    NOVA_CHECK(ctx, !Mat4::TryOrtho2D(qnan, 1280.0f, 720.0f, 0.0f, badOrtho) && BitwiseEqual(badOrtho, ortho));
+    NOVA_CHECK(ctx, !Mat4::TryOrtho2D(0.0f, pinf, 720.0f, 0.0f, badOrtho) && BitwiseEqual(badOrtho, ortho));
+    NOVA_CHECK(ctx, !Mat4::TryOrtho2D(0.0f, 1280.0f, 720.0f, 0.0f, badOrtho, 1.0f, 1.0f) && BitwiseEqual(badOrtho, ortho));
+    NOVA_CHECK(ctx, Mat4::Ortho2D(qnan, 1280.0f, 720.0f, 0.0f).ApproxEquals(Mat4::Identity(), 0.0f));
+    Mat4 largeOrtho;
+    NOVA_CHECK(ctx, Mat4::TryOrtho2D(2e38f, 3e38f, 3e38f, 2e38f, largeOrtho) && largeOrtho.IsFinite());
+
+    // Transform2D/Mat3 non-finite / overflow TryInverse and NaN Mat3::ApproxEquals regressions.
+    Transform2D infTOut = sentinelT;
+    NOVA_CHECK(ctx, !Transform2D(pinf, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f).TryInverse(infTOut) && BitwiseEqual(infTOut, sentinelT));
+    NOVA_CHECK(ctx, !Transform2D(1e20f, 0.0f, 0.0f, 0.0f, 1e20f, 0.0f).TryInverse(infTOut) && BitwiseEqual(infTOut, sentinelT));
+    NOVA_CHECK(ctx, !Transform2D(1.0f, 0.0f, qnan, 0.0f, 1.0f, 0.0f).TryInverse(infTOut) && BitwiseEqual(infTOut, sentinelT));
+    Mat3 nanMat = Mat3::Identity();
+    nanMat.m[0][0] = qnan;
+    NOVA_CHECK(ctx, !nanMat.ApproxEquals(Mat3::Identity()) && !Mat3::Identity().ApproxEquals(Mat3::Identity(), qnan));
 }
 
 void IntegerMathAndPcg32Hardening(TestContext& ctx) {

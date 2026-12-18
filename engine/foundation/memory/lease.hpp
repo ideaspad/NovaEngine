@@ -70,7 +70,8 @@ private:
         uint64_t epoch;
         size_t payloadBytes;
         uint8_t kind;
-        uint8_t reserved[7];
+        // Serialize the entire 64-byte header without implicit tail padding.
+        uint8_t reserved[kMaxLeaseAlignment - 3 * sizeof(uint64_t) - sizeof(size_t) - sizeof(uint8_t)];
     };
     static_assert(sizeof(LeaseHeader) == kMaxLeaseAlignment);
 

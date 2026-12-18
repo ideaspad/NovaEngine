@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 from typing import Any
 
@@ -23,6 +24,13 @@ RELEASE_FORBIDDEN_MAP_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bDebugDraw\b", "dev-only DebugDraw symbol"),
     (r"\bScopedCpuZone\b", "dev-only ScopedCpuZone symbol"),
     (r"(?i)\bmock_platform_sdk\b", "dev-only mock_platform_sdk"),
+    (r"\bDesktopGlyphRasterizer\b", "test-only DesktopGlyphRasterizer symbol"),
+    (r"\b\w+ForTest\b", "test-only *ForTest symbol"),
+)
+
+SHIPPING_POST_CUTOVER_FORBIDDEN_MAP_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\bNullDevice\b|libnova_rhi_null", "test-only NullDevice"),
+    (r"\bnova_r2d_probe_wasm_ready\b", "retired nova_r2d_probe_wasm_ready symbol"),
 )
 
 FORBIDDEN_NANO_AOT_COMPILER_SYMBOLS: tuple[str, ...] = (
@@ -46,6 +54,7 @@ def audit_web_runtime2d_linker_map(
     is_release: bool = True,
     enable_dascript: bool = True,
     web_script_profile: str = "interpreter",
+    forbid_legacy_probe: bool = True,
 ) -> dict[str, Any]:
     """Audit Web runtime-2d linker map for forbidden dependencies and zero compiler frontend in nano-aot."""
     if not map_path.is_file():
@@ -61,6 +70,10 @@ def audit_web_runtime2d_linker_map(
         for pat, desc in RELEASE_FORBIDDEN_MAP_PATTERNS:
             if re.search(pat, map_text):
                 raise RuntimeError(f"Web runtime-2d release linker map contains {desc}")
+        if forbid_legacy_probe:
+            for pat, desc in SHIPPING_POST_CUTOVER_FORBIDDEN_MAP_PATTERNS:
+                if re.search(pat, map_text):
+                    raise RuntimeError(f"Web runtime-2d Shipping linker map contains {desc}")
     req_libs = [
         "libnova_runtime_2d.a", "libnova_rhi_webgl2.a", "libnova_ui.a",
         "libnova_kernel.a", "libnova_input.a", "libnova_localization.a",
@@ -140,6 +153,10 @@ def generate_runtime2d_nano_aot_cpp(
     gen_cpp = aot_gen / "nova_project_rules.das.cpp"
     if not gen_h.is_file() or not gen_cpp.is_file():
         raise RuntimeError(f"daScript Nano AOT compiler did not emit nova_project_rules.das.{{h,cpp}}: {text[-2000:]}")
+    # The pinned host generator also emits an unused, host-width C facade.
+    # Share G14's locked selection of the portable Standalone C++ interface.
+    selector = Path(__file__).resolve().parents[3] / "engine/modules/dascript/standalone_cpp.py"
+    runpy.run_path(str(selector))["select_cpp_api"](gen_h, gen_cpp, dascript_dir)
     h_text = gen_h.read_text(encoding="utf-8", errors="replace")
     if "on_step" not in h_text:
         raise RuntimeError("daScript Nano AOT script must export def on_step(var ctx: Runtime2DStepCtx)")
@@ -274,11 +291,16 @@ def compile_runtime2d_game(
         if dep_paths.get("das_wasm_archive"):
             cfg_argv.append(f"-DNOVA_DAS_ARCHIVE_DIR={dep_paths['das_wasm_archive'].as_posix()}")
 
+    raw_timeout = build_env.get("NOVA_WEB_COMPILE_TIMEOUT") or os.environ.get("NOVA_WEB_COMPILE_TIMEOUT") or "1800"
+    try:
+        compile_timeout = max(60, int(raw_timeout))
+    except ValueError:
+        compile_timeout = 1800
     for argv in (
         cfg_argv,
         [cmake, "--build", str(build), "--target", "nova_web_runtime2d", "--parallel", build_env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6"],
     ):
-        rc, text = run(argv, cwd=stage, env=build_env, timeout=900)
+        rc, text = run(argv, cwd=stage, env=build_env, timeout=compile_timeout)
         logs.append(text)
         if rc:
             raise RuntimeError(text[-4000:])
@@ -331,38 +353,94 @@ def compile_runtime2d_game(
     return meta
 
 
-def smoke_runtime2d_game(stage: Path, module: str, env: dict, run) -> str:
-    node = shutil.which("node", path=env["PATH"])
+def smoke_runtime2d_game(
+    stage: Path,
+    module: str,
+    env: dict,
+    run,
+) -> str:
+    """Require the same identity in the packaged host, bootstrap, manifest and WASM."""
+    node = shutil.which("node", path=env.get("PATH"))
     if not node:
         raise RuntimeError("Web runtime-2d smoke needs Node.js")
     script = r"""
 const fs = require('node:fs');
 const boot = JSON.parse(fs.readFileSync('content/bootstrap.pak', 'utf8'));
-const scriptAsset = boot.deliveryAssets && boot.deliveryAssets.script;
-const dasText = scriptAsset ? fs.readFileSync(scriptAsset.path, 'utf8') : '';
-const gameId = String(boot.gameId || 'nova_game');
-require('./nova_web_runtime2d.js')({ wasmBinary: fs.readFileSync(process.argv[1]) }).then(m => {
-  const gLen = m.lengthBytesUTF8(gameId);
-  const gPtr = m._malloc(gLen + 1);
-  const dLen = dasText ? m.lengthBytesUTF8(dasText) : 0;
-  const dPtr = dasText ? m._malloc(dLen + 1) : 0;
-  if (!gPtr || (dasText && !dPtr)) throw Error('oom');
-  try {
-    m.stringToUTF8(gameId, gPtr, gLen + 1);
-    if (dasText) m.stringToUTF8(dasText, dPtr, dLen + 1);
-    const ticks = m._nova_r2d_probe_wasm_ready(gPtr, dPtr, dLen);
-    if (ticks <= 0) {
-      const err = m.UTF8ToString(m._nova_r2d_last_error());
-      throw Error('probe_failed:' + ticks + ':' + err);
+const manifest = JSON.parse(fs.readFileSync('build-manifest.json', 'utf8'));
+for (const field of ['gameId', 'buildId', 'apiSchemaSha256']) {
+  if (typeof manifest[field] !== 'string' || !manifest[field] || manifest[field] !== boot[field]) {
+    throw Error('bootstrap_identity_mismatch:' + field);
+  }
+}
+const { gameId, buildId, apiSchemaSha256 } = manifest;
+const host = require('./nova_web_host.js');
+const agreement = host.verifyCapabilityAgreement(manifest);
+if (!agreement || !agreement.ok) throw Error('host_capability_mismatch:' + JSON.stringify(agreement));
+
+const wasmBytes = fs.readFileSync(process.argv[1]);
+if (wasmBytes.length <= 64 || wasmBytes[0] !== 0x00 || wasmBytes[1] !== 0x61 ||
+    wasmBytes[2] !== 0x73 || wasmBytes[3] !== 0x6d) {
+  throw Error('invalid_wasm_binary:' + wasmBytes.length);
+}
+new WebAssembly.Module(wasmBytes);
+
+require('./nova_web_runtime2d.js')({ wasmBinary: wasmBytes }).then(m => {
+  const requiredExports = [
+    '_nova_r2d_verify_runtime_abi',
+    '_nova_r2d_init',
+    '_nova_r2d_advance_frame',
+    '_nova_r2d_render',
+    '_nova_r2d_shutdown',
+    '_nova_r2d_last_error',
+    '_nova_r2d_register_project_png',
+    '_nova_r2d_submit_level_read',
+  ];
+  for (const sym of requiredExports) {
+    if (typeof m[sym] !== 'function') {
+      throw Error('missing_runtime_export:' + sym);
     }
-    console.log('NOVA_WEB_RUNTIME2D_OK ticks=' + ticks + ' game_id=' + gameId);
+  }
+
+  if (typeof m._nova_r2d_probe_wasm_ready === 'function') {
+    throw Error('retired_probe_still_exported:_nova_r2d_probe_wasm_ready');
+  }
+  const pointers = [];
+  try {
+    for (const str of [gameId, buildId, apiSchemaSha256]) {
+      const size = m.lengthBytesUTF8(str) + 1;
+      const ptr = m._malloc(size);
+      if (!ptr) throw Error('oom');
+      pointers.push(ptr);
+      m.stringToUTF8(str, ptr, size);
+    }
+    const ok = m._nova_r2d_verify_runtime_abi(...pointers);
+    if (ok !== 1) {
+      const err = m.UTF8ToString(m._nova_r2d_last_error());
+      throw Error('abi_verify_failed:' + ok + ':' + err);
+    }
+    // Old 23-argument init exports silently discard extra JS arguments. Exercise
+    // the new range checks without creating a canvas or submitting a GPU frame.
+    const empty = new Array(23).fill(0);
+    const ptr = pointers[0];
+    function checkInitRange(args, expected) {
+      const result = m._nova_r2d_init(...empty, ...args);
+      const error = m.UTF8ToString(m._nova_r2d_last_error());
+      if (result !== 0 || error !== expected) {
+        throw Error('shader_init_abi_mismatch:' + result + ':' + error);
+      }
+    }
+    const invalid = 'missing or invalid shader package range';
+    checkInitRange([], invalid);
+    checkInitRange([ptr, 1, 0, 0], invalid);
+    checkInitRange([0, 0, ptr, 1], invalid);
+    checkInitRange([ptr, 1, ptr, 1], 'invalid init arguments');
+    console.log('NOVA_WEB_RUNTIME2D_OK abi=1 game_id=' + gameId);
   } finally {
-    if (dPtr) m._free(dPtr);
-    m._free(gPtr);
+    for (const ptr of pointers) m._free(ptr);
   }
 }).catch(e => { console.error(e); process.exitCode = 1; });
 """
     rc, text = run([node, "-e", script, module], cwd=stage, env=env, timeout=60)
-    if rc or "NOVA_WEB_RUNTIME2D_OK" not in text:
+    if rc or not re.search(r"^NOVA_WEB_RUNTIME2D_OK abi=1 game_id=\S+$", text, re.MULTILINE):
         raise RuntimeError(text[-2000:])
     return text.strip()

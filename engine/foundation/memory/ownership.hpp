@@ -28,7 +28,10 @@ public:
     Unique(Unique&& other) noexcept { MoveFrom(other); }
     Unique& operator=(Unique&& other) noexcept {
         if (this != &other) {
-            Reset();
+            // Move out of `other` before destroying our previous payload so
+            // self-nested assignment (e.g. `root = std::move(root->child)`)
+            // never reads or clears already-freed storage.
+            Unique old(std::move(*this));
             MoveFrom(other);
         }
         return *this;
@@ -44,47 +47,46 @@ public:
         T* result = m_ptr;
         m_ptr = nullptr;
         m_deleter = nullptr;
+        m_deallocate = nullptr;
         m_context = nullptr;
-        m_allocator = AllocatorContext{};
-        m_hasAllocator = false;
         return result;
     }
 
     void Reset() noexcept {
-        if (m_ptr != nullptr) {
-            if (m_deleter != nullptr) {
-                m_deleter(m_ptr, m_context);
-            } else if (m_hasAllocator && m_allocator.IsValid()) {
-                m_ptr->~T();
-                m_allocator.DeallocateRaw(m_ptr, sizeof(T), alignof(T));
-            }
-        }
+        T* ptr = m_ptr;
+        Deleter deleter = m_deleter;
+        DeallocateFn deallocate = m_deallocate;
+        void* context = m_context;
         m_ptr = nullptr;
         m_deleter = nullptr;
+        m_deallocate = nullptr;
         m_context = nullptr;
-        m_allocator = AllocatorContext{};
-        m_hasAllocator = false;
+        if (ptr != nullptr) {
+            if (deleter != nullptr) {
+                deleter(ptr, context);
+            } else if (deallocate != nullptr) {
+                ptr->~T();
+                (void)deallocate(context, ptr, sizeof(T), alignof(T));
+            }
+        }
     }
 
 private:
     void MoveFrom(Unique& other) noexcept {
         m_ptr = other.m_ptr;
         m_deleter = other.m_deleter;
+        m_deallocate = other.m_deallocate;
         m_context = other.m_context;
-        m_allocator = other.m_allocator;
-        m_hasAllocator = other.m_hasAllocator;
         other.m_ptr = nullptr;
         other.m_deleter = nullptr;
+        other.m_deallocate = nullptr;
         other.m_context = nullptr;
-        other.m_allocator = AllocatorContext{};
-        other.m_hasAllocator = false;
     }
 
     T* m_ptr = nullptr;
     Deleter m_deleter = nullptr;
+    DeallocateFn m_deallocate = nullptr;
     void* m_context = nullptr;
-    AllocatorContext m_allocator{};
-    bool m_hasAllocator = false;
 
     template <typename U, typename... Args>
     friend Unique<U> MakeUnique(AllocatorContext allocator, Args&&... args) noexcept;
@@ -102,13 +104,13 @@ template <typename T, typename... Args>
     T* object = ::new (memory) T(std::forward<Args>(args)...);
     Unique<T> result;
     result.m_ptr = object;
-    result.m_allocator = allocator;
-    result.m_hasAllocator = true;
+    result.m_deallocate = allocator.deallocate;
+    result.m_context = allocator.state;
     return result;
 }
 
-// Atomic reference count primitive with no resurrection from zero and explicit
-// double-release / double-retain detection (MEM-06 negative cases).
+// Atomic reference count primitive with no resurrection from zero, UINT32_MAX
+// overflow protection, and single-instruction fetch_sub release on live counts.
 enum class RefReleaseResult : uint8_t {
     NotLast = 0,
     DroppedToZero,
@@ -122,44 +124,35 @@ public:
     SharedCount& operator=(const SharedCount&) = delete;
 
     [[nodiscard]] uint32_t Count() const noexcept { return m_count.load(std::memory_order_acquire); }
-    [[nodiscard]] uint64_t DoubleReleaseCount() const noexcept {
-        return m_doubleReleaseCount.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] uint64_t DoubleRetainCount() const noexcept {
-        return m_doubleRetainCount.load(std::memory_order_relaxed);
-    }
 
     [[nodiscard]] bool TryRetain() noexcept {
         uint32_t current = m_count.load(std::memory_order_relaxed);
-        while (current != 0) {
-            if (m_count.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel,
+        while (current != 0u && current != UINT32_MAX) {
+            if (m_count.compare_exchange_weak(current, current + 1u, std::memory_order_acq_rel,
                                               std::memory_order_relaxed)) {
                 return true;
             }
         }
-        m_doubleRetainCount.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
     [[nodiscard]] RefReleaseResult TryRelease() noexcept {
         uint32_t current = m_count.load(std::memory_order_acquire);
         for (;;) {
-            if (current == 0) {
-                m_doubleReleaseCount.fetch_add(1, std::memory_order_relaxed);
+            if (current == 0u) {
                 return RefReleaseResult::DoubleRelease;
             }
-            if (m_count.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel,
+            if (m_count.compare_exchange_weak(current, current - 1u, std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
-                return current == 1 ? RefReleaseResult::DroppedToZero : RefReleaseResult::NotLast;
+                return current == 1u ? RefReleaseResult::DroppedToZero : RefReleaseResult::NotLast;
             }
         }
     }
 
 private:
     std::atomic<uint32_t> m_count{0};
-    std::atomic<uint64_t> m_doubleReleaseCount{0};
-    std::atomic<uint64_t> m_doubleRetainCount{0};
 };
+static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>));
 
 namespace detail {
 
@@ -193,19 +186,28 @@ public:
     }
     Shared(Shared&& other) noexcept : m_control(other.m_control) { other.m_control = nullptr; }
     Shared& operator=(const Shared& other) noexcept {
-        if (this != &other) {
-            Reset();
-            if (other.m_control != nullptr && other.m_control->count.TryRetain()) {
-                m_control = other.m_control;
+        if (this != &other && m_control != other.m_control) {
+            // Retain the source before releasing our previous control block so
+            // self-nested assignment (e.g. `root = root->child`) never UAFs.
+            detail::SharedControl<T>* nextControl = other.m_control;
+            if (nextControl != nullptr && !nextControl->count.TryRetain()) {
+                nextControl = nullptr;
             }
+            detail::SharedControl<T>* oldControl = m_control;
+            m_control = nextControl;
+            ReleaseControl(oldControl);
         }
         return *this;
     }
     Shared& operator=(Shared&& other) noexcept {
         if (this != &other) {
-            Reset();
-            m_control = other.m_control;
+            // Take and clear `other` before releasing our previous control block
+            // so self-nested assignment (`root = std::move(root->child)`) never UAFs.
+            detail::SharedControl<T>* nextControl = other.m_control;
             other.m_control = nullptr;
+            detail::SharedControl<T>* oldControl = m_control;
+            m_control = nextControl;
+            ReleaseControl(oldControl);
         }
         return *this;
     }
@@ -222,17 +224,12 @@ public:
     [[nodiscard]] uint32_t UseCount() const noexcept {
         return m_control != nullptr ? m_control->count.Count() : 0;
     }
-    [[nodiscard]] uint64_t DoubleReleaseCount() const noexcept {
-        return m_control != nullptr ? m_control->count.DoubleReleaseCount() : 0;
-    }
 
 private:
-    void Reset() noexcept {
-        if (m_control == nullptr) {
+    static void ReleaseControl(detail::SharedControl<T>* control) noexcept {
+        if (control == nullptr) {
             return;
         }
-        detail::SharedControl<T>* control = m_control;
-        m_control = nullptr;
         const RefReleaseResult result = control->count.TryRelease();
         if (result == RefReleaseResult::DroppedToZero) {
             control->Object()->~T();
@@ -240,6 +237,12 @@ private:
             control->~SharedControl<T>();
             allocator.DeallocateRaw(control, sizeof(detail::SharedControl<T>), alignof(detail::SharedControl<T>));
         }
+    }
+
+    void Reset() noexcept {
+        detail::SharedControl<T>* control = m_control;
+        m_control = nullptr;
+        ReleaseControl(control);
     }
 
     detail::SharedControl<T>* m_control = nullptr;

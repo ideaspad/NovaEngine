@@ -1321,7 +1321,8 @@ template <class Device>
 inline Result<void> RenderCheck01Session(Device& device, AllocatorContext alloc, uint32_t slotIndex, bool recovery,
                                          OldEpochSnapshot& oldSnap,
                                          Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>)) noexcept {
-    const bool bottomLeft = (device.GetCaps().backend == rhi::BackendType::WebGL2);
+    // WebGL2Device CopyBufferToTexture uploads top-row-first (storedTopRowFirst=true, row 0 = v=0.0).
+    const bool bottomLeft = false;
     SceneResources res;
     Result<void> step = res.Create(device, alloc);
 

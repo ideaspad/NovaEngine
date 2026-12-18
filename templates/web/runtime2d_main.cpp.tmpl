@@ -2,15 +2,17 @@
 // BuildId: {{BUILD_ID}} | GameId: {{GAME_ID}} | Profile: {{PROFILE}} | Mode: runtime-2d
 // Links engine/runtime_2d (nova_runtime_2d + optional nova_runtime_2d_script_das) + WebGL2 + RmlUi Canvas2D.
 #include <emscripten/emscripten.h>
+#include <emscripten/heap.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "backends/null/null_device.hpp"
 #include "diag_profile.hpp"
 #include "memory/allocator.hpp"
 #include "memory/ownership.hpp"
+#include "png_decoder_2d.hpp"
 #include "runtime_app.hpp"
 #include "script_host_2d.hpp"
 #if defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
@@ -19,6 +21,55 @@
 #include "sequence/array.hpp"
 #include "text/string.hpp"
 #include "webgl2_device.hpp"
+
+// The host owns these temporary UTF-8 buffers only for the duration of nova_r2d_init.
+EM_JS(uint32_t, NovaJsProjectUiFile, (uint32_t index, uint32_t field), {
+    const files = Module.novaProjectUiFiles;
+    if (!files) return 0;
+    return field === 4 ? files.length : files[index][field];
+});
+
+// PAL §4.1.1 / G15 Web AsyncVFS producer dispatch bridges into JS Module hooks (lossless 32-bit hi/lo words).
+EM_JS(int, NovaJsNotifyAsyncReadSubmit,
+      (uint32_t sessionHi, uint32_t sessionLo, uint32_t worldHi, uint32_t worldLo,
+       uint32_t requestHi, uint32_t requestLo, uint32_t versionHi, uint32_t versionLo,
+       const char* pathPtr, uint32_t pathLen, uint32_t declaredHi, uint32_t declaredLo), {
+    if (typeof Module !== 'undefined' && typeof Module.novaOnAsyncReadSubmit === 'function') {
+        const path = UTF8ToString(pathPtr, pathLen);
+        return Module.novaOnAsyncReadSubmit(
+            sessionHi >>> 0, sessionLo >>> 0,
+            worldHi >>> 0, worldLo >>> 0,
+            requestHi >>> 0, requestLo >>> 0,
+            versionHi >>> 0, versionLo >>> 0,
+            path, declaredHi >>> 0, declaredLo >>> 0) ? 1 : 0;
+    }
+    return 0;
+});
+
+EM_JS(void, NovaJsNotifyAsyncReadCancel,
+      (uint32_t sessionHi, uint32_t sessionLo, uint32_t worldHi, uint32_t worldLo,
+       uint32_t requestHi, uint32_t requestLo, uint32_t versionHi, uint32_t versionLo), {
+    if (typeof Module !== 'undefined' && typeof Module.novaOnAsyncReadCancel === 'function') {
+        Module.novaOnAsyncReadCancel(
+            sessionHi >>> 0, sessionLo >>> 0,
+            worldHi >>> 0, worldLo >>> 0,
+            requestHi >>> 0, requestLo >>> 0,
+            versionHi >>> 0, versionLo >>> 0);
+    }
+});
+
+// The PAL callback lends bytes only during owner-thread dispatch. Copy them
+// into JS before resolving the promise. World replacement runs after Pump.
+EM_JS(void, NovaJsNotifyLevelRead,
+      (uint32_t sessionHi, uint32_t sessionLo, uint32_t worldHi, uint32_t worldLo,
+       uint32_t requestHi, uint32_t requestLo, uint32_t versionHi, uint32_t versionLo,
+       uint32_t error, const uint8_t* data, uint32_t size), {
+    if (typeof Module.novaOnLevelRead === 'function') {
+        Module.novaOnLevelRead(sessionHi, sessionLo, worldHi, worldLo,
+                               requestHi, requestLo, versionHi, versionLo,
+                               error, HEAPU8.subarray(data >>> 0, (data >>> 0) + size));
+    }
+});
 
 namespace nova::web_r2d {
 namespace {
@@ -138,14 +189,190 @@ const char* SimulationModeJsonLiteral(SimulationMode mode) noexcept {
 
 Array<uint8_t> gReadbackRgba;
 Array<char> gActiveVfxJson;
+WebGL2DefaultFramebuffer gDefaultFb{};
+bool gHasDefaultFb = false;
+bool gReadbackRequested = false;
 char gLastError[512]{};
 char gJsonBuf[32768]{};
+
+// PAL §4.1.1 AsyncVFS staging write table: JS requests allocation first (may grow WASM memory),
+// then re-reads HEAPU8 and synchronously copies into the staging buffer, then commits/aborts once.
+constexpr size_t kAsyncStagingSlots = 8u;
+constexpr size_t kMaxActiveAsyncTickets = 64u;
+constexpr uint32_t kMaxAsyncStagingBytes = 64u * 1024u * 1024u;
+constexpr uint64_t kMaxTotalAsyncStagingBytes = 64u * 1024u * 1024u;
+constexpr int kMaxSurfaceDim = 8192;
+
+[[nodiscard]] bool IsFiniteF32(float v) noexcept {
+    return isfinite(v) != 0;
+}
+
+[[nodiscard]] bool IsFiniteF64(double v) noexcept {
+    return isfinite(v) != 0;
+}
+
+[[nodiscard]] double SanitizeJsonDouble(double v) noexcept {
+    return isfinite(v) != 0 ? v : 0.0;
+}
+
+[[nodiscard]] bool SameAsyncTicket(const RuntimeAsyncReadTicket& a, const RuntimeAsyncReadTicket& b) noexcept {
+    return a.session == b.session && a.world == b.world && a.request == b.request && a.version == b.version;
+}
+
+struct ActiveAsyncTicketSlot {
+    bool active = false;
+    RuntimeAsyncReadTicket ticket{};
+    uint64_t declaredBytes = 0u;
+};
+
+struct AsyncStagingSlot {
+    bool active = false;
+    uint32_t token = 0u;
+    RuntimeAsyncReadTicket ticket{};
+    Array<uint8_t> buffer;
+};
+
+ActiveAsyncTicketSlot gActiveAsyncTickets[kMaxActiveAsyncTickets]{};
+AsyncStagingSlot gAsyncStaging[kAsyncStagingSlots]{};
+uint32_t gNextStagingToken = 1u;
+
+uint32_t NextStagingToken() noexcept {
+    uint32_t tok = gNextStagingToken++;
+    if (gNextStagingToken == 0u) {
+        gNextStagingToken = 1u;
+    }
+    return tok == 0u ? 1u : tok;
+}
+
+[[nodiscard]] bool RecordActiveAsyncTicket(RuntimeAsyncReadTicket ticket, uint64_t declaredBytes) noexcept {
+    size_t freeSlot = kMaxActiveAsyncTickets;
+    for (size_t i = 0u; i < kMaxActiveAsyncTickets; ++i) {
+        if (gActiveAsyncTickets[i].active) {
+            if (SameAsyncTicket(gActiveAsyncTickets[i].ticket, ticket)) return false;
+        } else if (freeSlot == kMaxActiveAsyncTickets) {
+            freeSlot = i;
+        }
+    }
+    if (freeSlot == kMaxActiveAsyncTickets) return false;
+    gActiveAsyncTickets[freeSlot] = ActiveAsyncTicketSlot{true, ticket, declaredBytes};
+    return true;
+}
+
+void RemoveActiveAsyncTicket(RuntimeAsyncReadTicket ticket) noexcept {
+    for (size_t i = 0u; i < kMaxActiveAsyncTickets; ++i) {
+        if (gActiveAsyncTickets[i].active && SameAsyncTicket(gActiveAsyncTickets[i].ticket, ticket)) {
+            gActiveAsyncTickets[i].active = false;
+            gActiveAsyncTickets[i].ticket = RuntimeAsyncReadTicket{};
+            gActiveAsyncTickets[i].declaredBytes = 0u;
+            return;
+        }
+    }
+}
+
+bool FindActiveAsyncTicket(RuntimeAsyncReadTicket ticket, uint64_t& outDeclaredBytes) noexcept {
+    for (size_t i = 0u; i < kMaxActiveAsyncTickets; ++i) {
+        if (gActiveAsyncTickets[i].active && SameAsyncTicket(gActiveAsyncTickets[i].ticket, ticket)) {
+            outDeclaredBytes = gActiveAsyncTickets[i].declaredBytes;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClearAllAsyncStaging() noexcept {
+    for (size_t i = 0u; i < kMaxActiveAsyncTickets; ++i) {
+        gActiveAsyncTickets[i].active = false;
+        gActiveAsyncTickets[i].ticket = RuntimeAsyncReadTicket{};
+        gActiveAsyncTickets[i].declaredBytes = 0u;
+    }
+    for (size_t i = 0u; i < kAsyncStagingSlots; ++i) {
+        gAsyncStaging[i].active = false;
+        gAsyncStaging[i].token = 0u;
+        gAsyncStaging[i].ticket = RuntimeAsyncReadTicket{};
+        gAsyncStaging[i].buffer.Reset();
+    }
+}
+
+uint64_t CombineU64HiLo(uint32_t hi, uint32_t lo) noexcept {
+    return (static_cast<uint64_t>(hi) << 32u) | static_cast<uint64_t>(lo);
+}
+
+ErrorCode MapJsAsyncErrorCode(int32_t jsCode) noexcept {
+    switch (jsCode) {
+        case 0:
+            return ErrorCode::Ok;
+        case 1:
+            return ErrorCode::IOError;
+        case 2:
+            return ErrorCode::IncompatibleContent;
+        case 3:
+            return ErrorCode::Canceled;
+        case 4:
+            return ErrorCode::OutOfCapacity;
+        case 5:
+            return ErrorCode::OutOfMemory;
+        case 6:
+            return ErrorCode::NotFound;
+        case 7:
+            return ErrorCode::InvalidArgument;
+        default:
+            return ErrorCode::IOError;
+    }
+}
+
+bool CompleteAppAsyncRead(RuntimeAsyncReadTicket ticket, ErrorCode err, Span<const uint8_t> payload) noexcept {
+    uint64_t declaredBytes = 0u;
+    if (!gInitialized || !FindActiveAsyncTicket(ticket, declaredBytes)) return false;
+    RemoveActiveAsyncTicket(ticket);
+    return gApp.CompleteAsyncRead(ticket, err, payload);
+}
+
+void WireAsyncReadProducerHooks() noexcept {
+    RuntimeAsyncReadProducerHooks hooks{};
+    hooks.context = nullptr;
+    hooks.onSubmit = [](void*, RuntimeAsyncReadTicket ticket, StringView path,
+                        uint64_t declaredBytes) noexcept -> Result<void> {
+        if (!RecordActiveAsyncTicket(ticket, declaredBytes)) {
+            return Result<void>::Failure(
+                Error{ErrorCode::OutOfCapacity, StringView("WebHost.AsyncVFS"),
+                      StringView("duplicate ticket or active read table full")});
+        }
+        const int dispatched = NovaJsNotifyAsyncReadSubmit(
+            static_cast<uint32_t>(ticket.session >> 32u), static_cast<uint32_t>(ticket.session & UINT64_C(0xFFFFFFFF)),
+            static_cast<uint32_t>(ticket.world >> 32u), static_cast<uint32_t>(ticket.world & UINT64_C(0xFFFFFFFF)),
+            static_cast<uint32_t>(ticket.request >> 32u), static_cast<uint32_t>(ticket.request & UINT64_C(0xFFFFFFFF)),
+            static_cast<uint32_t>(ticket.version >> 32u), static_cast<uint32_t>(ticket.version & UINT64_C(0xFFFFFFFF)),
+            path.Data() ? path.Data() : "", static_cast<uint32_t>(path.Size()),
+            static_cast<uint32_t>(declaredBytes >> 32u),
+            static_cast<uint32_t>(declaredBytes & UINT64_C(0xFFFFFFFF)));
+        if (dispatched == 0) {
+            RemoveActiveAsyncTicket(ticket);
+            return Result<void>::Failure(
+                Error{ErrorCode::UnsupportedPlatform, StringView("WebHost.AsyncVFS"),
+                      StringView("JS async VFS producer unavailable")});
+        }
+        return Result<void>::Success();
+    };
+    hooks.onCancel = [](void*, RuntimeAsyncReadTicket ticket) noexcept {
+        RemoveActiveAsyncTicket(ticket);
+        NovaJsNotifyAsyncReadCancel(
+            static_cast<uint32_t>(ticket.session >> 32u), static_cast<uint32_t>(ticket.session & UINT64_C(0xFFFFFFFF)),
+            static_cast<uint32_t>(ticket.world >> 32u), static_cast<uint32_t>(ticket.world & UINT64_C(0xFFFFFFFF)),
+            static_cast<uint32_t>(ticket.request >> 32u), static_cast<uint32_t>(ticket.request & UINT64_C(0xFFFFFFFF)),
+            static_cast<uint32_t>(ticket.version >> 32u), static_cast<uint32_t>(ticket.version & UINT64_C(0xFFFFFFFF)));
+    };
+    gApp.SetAsyncReadProducerHooks(hooks);
+}
+
+void ClearAsyncReadProducerHooks() noexcept {
+    gApp.SetAsyncReadProducerHooks(RuntimeAsyncReadProducerHooks{});
+}
 
 bool ContainsSubstrBytes(const Array<char>& buf, const char* needle) noexcept {
     if (buf.IsEmpty() || !needle || !*needle) return false;
     const size_t nlen = strlen(needle);
     if (buf.Size() < nlen) return false;
-    for (size_t i = 0u; i + nlen <= buf.Size(); ++i) {
+    for (size_t i = 0u; i <= buf.Size() - nlen; ++i) {
         if (memcmp(buf.Data() + i, needle, nlen) == 0) {
             return true;
         }
@@ -186,14 +413,21 @@ void SetLastErrorView(StringView sv) noexcept {
     gLastError[m] = '\0';
 }
 
-bool ResizeReadbackBuffer(uint32_t w, uint32_t h) noexcept {
+bool EnsureReadbackBufferOnDemand(uint32_t w, uint32_t h) noexcept {
+    if (w == 0u || h == 0u || static_cast<size_t>(w) > (SIZE_MAX / 4u) / static_cast<size_t>(h)) {
+        return false;
+    }
     const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    if (gReadbackRgba.Size() == bytes) {
+        return true;
+    }
     gReadbackRgba = Array<uint8_t>(gScratchHeap.Context());
     if (!gReadbackRgba.Reserve(bytes)) {
         return false;
     }
     for (size_t i = 0u; i < bytes; ++i) {
         if (!gReadbackRgba.TryPushBack(0u)) {
+            gReadbackRgba.Reset();
             return false;
         }
     }
@@ -261,10 +495,35 @@ public:
     size_t m_pos = 0u;
 };
 
+[[nodiscard]] bool SyncDefaultFramebuffer() noexcept {
+    if (!gDevice || gContextLost || gDevice->IsLost()) {
+        gHasDefaultFb = false;
+        gDefaultFb = WebGL2DefaultFramebuffer{};
+        gApp.SetOverrideColorView(rhi::TextureViewHandle{});
+        return false;
+    }
+    Result<WebGL2DefaultFramebuffer> fbRes = gDevice->AcquireDefaultFramebuffer();
+    if (fbRes.IsErr()) {
+        SetLastErrorView(fbRes.GetError().message);
+        return false;
+    }
+    gDefaultFb = fbRes.Value();
+    gHasDefaultFb = gDefaultFb.colorView.IsValid();
+    if (!gHasDefaultFb) {
+        SetLastError("default framebuffer color view unavailable");
+        return false;
+    }
+    gApp.SetOverrideColorView(gDefaultFb.colorView);
+    return true;
+}
+
 void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) noexcept {
     outLive = 0u;
     outPending = 0u;
     outClean = true;
+    ClearAsyncReadProducerHooks();
+    ClearAllAsyncStaging();
+    gApp.SetOverrideColorView(rhi::TextureViewHandle{});
     gApp.Shutdown();
 #if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
     if (gScriptInited) {
@@ -279,6 +538,16 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
 #endif
     gReadbackProvider.Reset();
     if (gDevice) {
+        if (!gDevice->IsLost()) {
+            (void)gDevice->WaitIdle();
+            (void)gDevice->ReleaseDefaultFramebuffer();
+            (void)gDevice->Poll();
+        } else {
+            (void)gDevice->ReleaseDefaultFramebuffer();
+        }
+        gHasDefaultFb = false;
+        gDefaultFb = WebGL2DefaultFramebuffer{};
+        gReadbackRequested = false;
         outLive = static_cast<uint64_t>(
             gDevice->LiveBufferCount() + gDevice->LiveTextureCount() + gDevice->LiveTextureViewCount() +
             gDevice->LiveSamplerCount() + gDevice->LiveShaderCount() + gDevice->LiveBindGroupCount() +
@@ -288,6 +557,9 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
         outClean = (outLive == 0u && outPending == 0u);
         gDevice.Reset();
     }
+    gHasDefaultFb = false;
+    gDefaultFb = WebGL2DefaultFramebuffer{};
+    gReadbackRequested = false;
     gReadbackRgba.Reset();
     gActiveVfxJson.Reset();
     gCanvasSelector[0] = '\0';
@@ -303,218 +575,76 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
 
 extern "C" {
 
-// Node.js / offline WASM smoke probe: exercises real Runtime2DApp (Kernel fixed-step, InputSystem,
-// optional daScript 0.6.6 or Nano AOT, world snapshot parity, 0 normal WaitIdle, 0 leaks).
-// C23-01: Build probe MUST NOT write any formal persistent crash/session diagnostic records.
-EMSCRIPTEN_KEEPALIVE int nova_r2d_probe_wasm_ready(const char* gameId, const char* dasSource, int dasLen) {
+// Shipping-safe Node.js / offline WASM ABI & static identity smoke check (ZERO NullDevice, ZERO GPU init).
+// Returns 1 on success or <= 0 with nova_r2d_last_error() populated on mismatch/leak.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_verify_runtime_abi(const char* gameId, const char* buildId,
+                                                     const char* apiSchemaSha256) {
     SetLastError("");
-    HeapAllocator probeHeap;
-    AllocatorContext alloc = probeHeap.Context();
-    int resultTick = -1;
+    const StringView gameView = (gameId != nullptr) ? StringView(gameId) : StringView();
+    const StringView buildView = (buildId != nullptr) ? StringView(buildId) : StringView();
+    const StringView schemaView = (apiSchemaSha256 != nullptr) ? StringView(apiSchemaSha256) : StringView();
+
+    const ErrorCode idErr = nova::diag::ValidateSessionIdentity(
+        nova::diag::SessionIdentity{gameView, buildView, UINT64_C(1)});
+    if (idErr != ErrorCode::Ok) {
+        SetLastError("abi: invalid session identity (gameId/buildId)");
+        return -1;
+    }
+    if (gameView != StringView("{{GAME_ID}}")) {
+        SetLastError("abi: gameId mismatch");
+        return -2;
+    }
+    if (buildView != StringView("{{BUILD_ID}}")) {
+        SetLastError("abi: buildId mismatch");
+        return -3;
+    }
+    if (StringView(kFrozenApiSchemaSha256).Size() > 0u &&
+        schemaView != StringView(kFrozenApiSchemaSha256)) {
+        SetLastError("abi: apiSchemaSha256 mismatch");
+        return -4;
+    }
+    if (kCompiledSimulationMode != SimulationMode::ScriptDriven) {
+        SetLastError("abi: SimulationMode::ScriptDriven required");
+        return -5;
+    }
+
+#if defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
+    HeapAllocator abiHeap;
     {
-        DeviceDesc ddesc{};
-        ddesc.backend = BackendType::Null;
-        ddesc.uploadRingBytes = 4u * 1024u * 1024u;
-        Result<Unique<NullDevice>> devRes = NullDevice::Create(alloc, ddesc);
-        if (devRes.IsErr()) {
-            SetLastErrorView(devRes.GetError().message);
-            return -1;
+        NanoAotScriptHost2D host;
+        Result<void> si = host.Initialize(abiHeap.Context());
+        if (si.IsErr()) {
+            SetLastErrorView(si.GetError().message);
+            return -6;
         }
-        NullDevice& dev = *devRes.Value();
-
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
-        DasScriptHost2D hostA;
-        bool useScript = (dasSource != nullptr && dasLen > 0);
-        if (useScript) {
-            Result<void> si = hostA.Initialize(alloc);
-            if (si.IsErr()) {
-                SetLastErrorView(si.GetError().message);
-                return -2;
-            }
-            Result<void> bs = BindFrozenFieldSchemaToHost(hostA);
-            if (bs.IsErr()) {
-                SetLastErrorView(!hostA.LastDiagnostic().IsEmpty() ? hostA.LastDiagnostic() : bs.GetError().message);
-                hostA.Shutdown();
-                return -2;
-            }
+        if (host.CurrentVersion() == 0u) {
+            SetLastError("abi: nano-aot host version is zero");
+            host.Shutdown();
+            return -7;
         }
-#elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
-        (void)dasSource;
-        (void)dasLen;
-        NanoAotScriptHost2D hostA;
-        {
-            Result<void> si = hostA.Initialize(alloc);
-            if (si.IsErr()) {
-                SetLastErrorView(si.GetError().message);
-                return -2;
-            }
-            if (hostA.CurrentVersion() == 0u) {
-                SetLastError("probe: nano-aot host version must be > 0");
-                hostA.Shutdown();
-                return -2;
-            }
-            Result<void> idCheck = hostA.VerifyStaticProgramIdentity(
-                StringView("{{AOT_PROGRAM_ID}}"),
-                StringView("{{API_SCHEMA_SHA256}}"),
-                StringView("{{AOT_PROGRAM_HASH}}"));
-            if (idCheck.IsErr()) {
-                SetLastErrorView(idCheck.GetError().message);
-                hostA.Shutdown();
-                return -2;
-            }
-            Result<void> bs = BindFrozenFieldSchemaToHost(hostA);
-            if (bs.IsErr()) {
-                SetLastErrorView(!hostA.LastDiagnostic().IsEmpty() ? hostA.LastDiagnostic() : bs.GetError().message);
-                hostA.Shutdown();
-                return -2;
-            }
+        Result<void> idCheck = host.VerifyStaticProgramIdentity(
+            StringView("{{AOT_PROGRAM_ID}}"),
+            StringView("{{API_SCHEMA_SHA256}}"),
+            StringView("{{AOT_PROGRAM_HASH}}"));
+        if (idCheck.IsErr()) {
+            SetLastErrorView(idCheck.GetError().message);
+            host.Shutdown();
+            return -8;
         }
-#else
-        (void)dasSource;
-        (void)dasLen;
-#endif
-        WorldSnapshotData captured{};
-        uint64_t savedHash = 0u;
-        {
-            Runtime2DApp app;
-            ProjectConfig cfg{};
-            cfg.allocator = alloc;
-            cfg.device = &dev;
-            cfg.gameId = (gameId && *gameId) ? StringView(gameId) : StringView("{{GAME_ID}}");
-            cfg.initialSceneName = StringView("probe_stage");
-            cfg.initialLocale = StringView("zh-Hans");
-            cfg.enableUi = false;
-            cfg.headless = true;
-            cfg.runtimeMode = RuntimeMode::Runtime2D;
-            cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
-            cfg.simulationMode = SimulationMode::ScriptDriven;
-            cfg.simulationModeExplicit = true;
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
-            if (useScript) {
-                cfg.scriptHost = &hostA;
-                cfg.dasScriptName = StringView("main.das");
-                cfg.dasScriptSource = StringView(dasSource, static_cast<size_t>(dasLen));
-            }
-#elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
-            cfg.scriptHost = &hostA;
-#endif
-            Result<void> ir = app.Initialize(cfg);
-            if (ir.IsErr()) {
-                SetLastErrorView(ir.GetError().message);
-                return -3;
-            }
-            if (app.FeedKey(KeyD, true, false, 1000u).IsErr() ||
-                app.FeedKey(KeyJ, true, false, 1100u).IsErr()) {
-                SetLastError("probe: FeedKey failed");
-                return -4;
-            }
-            for (uint32_t f = 0u; f < 4u; ++f) {
-                Result<void> ar = app.AdvanceFrame(kDefaultFixedDt);
-                if (ar.IsErr()) {
-                    SetLastErrorView(ar.GetError().message);
-                    return -5;
-                }
-                dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
-            }
-            const RuntimeSnapshot snap = app.Snapshot();
-            if (snap.simTick != 4u || snap.lastRenderStats.waitIdleCalls != 0u ||
-                snap.lastRenderStats.readbackCount != 0u) {
-                SetLastError("probe: invalid tick or WaitIdle/readback count");
-                return -6;
-            }
-            savedHash = snap.worldStateHash;
-            resultTick = static_cast<int>(snap.simTick);
-            captured = app.ExportWorldSnapshot();
-            app.Shutdown();
+        Result<void> bs = BindFrozenFieldSchemaToHost(host);
+        if (bs.IsErr()) {
+            SetLastErrorView(!host.LastDiagnostic().IsEmpty() ? host.LastDiagnostic() : bs.GetError().message);
+            host.Shutdown();
+            return -9;
         }
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
-        if (useScript) {
-            hostA.Shutdown();
-        }
-#elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
-        hostA.Shutdown();
-#endif
-
-        // Verify deterministic snapshot application on a fresh Runtime2DApp instance.
-        {
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
-            DasScriptHost2D hostB;
-            if (useScript) {
-                Result<void> si = hostB.Initialize(alloc);
-                if (si.IsErr()) {
-                    SetLastErrorView(si.GetError().message);
-                    return -9;
-                }
-                Result<void> bs = BindFrozenFieldSchemaToHost(hostB);
-                if (bs.IsErr()) {
-                    SetLastErrorView(!hostB.LastDiagnostic().IsEmpty() ? hostB.LastDiagnostic() : bs.GetError().message);
-                    hostB.Shutdown();
-                    return -9;
-                }
-            }
-#elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
-            NanoAotScriptHost2D hostB;
-            {
-                Result<void> si = hostB.Initialize(alloc);
-                if (si.IsErr()) {
-                    SetLastErrorView(si.GetError().message);
-                    return -9;
-                }
-                Result<void> bs = BindFrozenFieldSchemaToHost(hostB);
-                if (bs.IsErr()) {
-                    SetLastErrorView(!hostB.LastDiagnostic().IsEmpty() ? hostB.LastDiagnostic() : bs.GetError().message);
-                    hostB.Shutdown();
-                    return -9;
-                }
-            }
-#endif
-            Runtime2DApp fresh;
-            ProjectConfig cfg{};
-            cfg.allocator = alloc;
-            cfg.device = &dev;
-            cfg.gameId = (gameId && *gameId) ? StringView(gameId) : StringView("{{GAME_ID}}");
-            cfg.initialSceneName = StringView("fresh_stage");
-            cfg.initialLocale = StringView("en-US");
-            cfg.enableUi = false;
-            cfg.headless = true;
-            cfg.runtimeMode = RuntimeMode::Runtime2D;
-            cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
-            cfg.simulationMode = SimulationMode::ScriptDriven;
-            cfg.simulationModeExplicit = true;
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
-            if (useScript) {
-                cfg.scriptHost = &hostB;
-                cfg.dasScriptName = StringView("main.das");
-                cfg.dasScriptSource = StringView(dasSource, static_cast<size_t>(dasLen));
-            }
-#elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
-            cfg.scriptHost = &hostB;
-#endif
-            Result<void> ir = fresh.Initialize(cfg);
-            if (ir.IsErr()) {
-                SetLastErrorView(ir.GetError().message);
-                return -10;
-            }
-            if (fresh.ApplyWorldSnapshot(captured).IsErr() || fresh.Snapshot().worldStateHash != savedHash) {
-                SetLastError("probe: world snapshot parity mismatch");
-                return -11;
-            }
-            fresh.Shutdown();
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
-            if (useScript) {
-                hostB.Shutdown();
-            }
-#elif defined(NOVA_RUNTIME2D_HAS_NANO_AOT) && (NOVA_RUNTIME2D_HAS_NANO_AOT == 1)
-            hostB.Shutdown();
-#endif
-        }
+        host.Shutdown();
     }
-    if (probeHeap.ActiveCount() != 0u || probeHeap.ActiveBytes() != 0u ||
-        probeHeap.InvalidDeallocationCount() != 0u) {
-        SetLastError("probe: heap leak detected");
-        return -12;
+    if (abiHeap.ActiveCount() != 0u || abiHeap.ActiveBytes() != 0u || abiHeap.InvalidDeallocationCount() != 0u) {
+        SetLastError("abi: nano-aot verification heap leak");
+        return -10;
     }
-    return resultTick;
+#endif
+    return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
@@ -526,14 +656,29 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     const char* zhHansSrc, int zhHansLen,
     const char* enUsSrc, int enUsLen,
     const char* zhHantSrc, int zhHantLen,
-    const char* buildId, uint32_t sessionIdLo, uint32_t sessionIdHi) {
+    const char* buildId, uint32_t sessionIdLo, uint32_t sessionIdHi,
+    const uint8_t* shaderManifest, uint32_t shaderManifestLen,
+    const uint8_t* builtinNvsh, uint32_t builtinNvshLen) {
     SetLastError("");
+    // The shipping host must provide both verified artifacts on every initialization.
+    // Check the WASM memory intervals before taking a span or disturbing an active session.
+    const size_t heapSize = emscripten_get_heap_size();
+    const auto validBytes = [heapSize](const uint8_t* ptr, uint32_t len, uint32_t limit) noexcept {
+        const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+        return start != 0u && len != 0u && len <= limit && start < heapSize && len <= heapSize - start;
+    };
+    if (!validBytes(shaderManifest, shaderManifestLen, 4u * 1024u * 1024u) ||
+        !validBytes(builtinNvsh, builtinNvshLen, 64u * 1024u * 1024u)) {
+        SetLastError("missing or invalid shader package range");
+        return 0;
+    }
     if (gInitialized) {
         uint64_t l = 0u, p = 0u;
         bool c = false;
         ShutdownInternal(l, p, c);
     }
-    if (!canvasSelector || width < 64 || height < 64) {
+    if (!canvasSelector || width < 64 || width > kMaxSurfaceDim || height < 64 || height > kMaxSurfaceDim ||
+        !IsFiniteF32(dpr) || dpr <= 0.0f || dpr > 8.0f) {
         SetLastError("invalid init arguments");
         return 0;
     }
@@ -580,7 +725,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     devDesc.alpha = false;
     devDesc.depth = false;
     devDesc.stencil = false;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    devDesc.preserveDrawingBuffer = false;
+#else
     devDesc.preserveDrawingBuffer = true;
+#endif
     devDesc.uploadRingBytes = 4u * 1024u * 1024u;
 
     String diag(gScratchHeap.Context());
@@ -603,6 +752,8 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
 
     ProjectConfig cfg{};
     cfg.allocator = gEngineHeap.Context();
+    cfg.shaderManifestV2 = Span<const uint8_t>(shaderManifest, shaderManifestLen);
+    cfg.builtinNvsh = Span<const uint8_t>(builtinNvsh, builtinNvshLen);
     cfg.device = gDevice.Get();
     cfg.readbackProvider = gReadbackProvider.Get();
     cfg.gameId = effectiveGameId;
@@ -612,7 +763,8 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     cfg.width = gWidth;
     cfg.height = gHeight;
     cfg.dpr = dpr > 0.0f ? dpr : 1.0f;
-    cfg.createOffscreenTarget = true;
+    // G15 direct WebGL2 Default FBO 0 presentation (zero offscreen FBO allocation, zero JS blit).
+    cfg.createOffscreenTarget = false;
     cfg.enableUi = true;
     cfg.headless = false;
     // C22-01 / C22-03 explicit driver convergence inputs (no legacy sandbox fallback).
@@ -704,6 +856,13 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
 #endif
 
     Result<void> initRes = gApp.Initialize(cfg);
+    const uint32_t uiFileCount = NovaJsProjectUiFile(0u, 4u);
+    for (uint32_t i = 0u; initRes.IsOk() && i < uiFileCount; ++i) {
+        const auto* path = reinterpret_cast<const char*>(static_cast<uintptr_t>(NovaJsProjectUiFile(i, 0u)));
+        const auto* text = reinterpret_cast<const char*>(static_cast<uintptr_t>(NovaJsProjectUiFile(i, 2u)));
+        initRes = gApp.RegisterProjectUiFile(StringView(path, NovaJsProjectUiFile(i, 1u)),
+                                           StringView(text, NovaJsProjectUiFile(i, 3u)));
+    }
     if (initRes.IsErr()) {
         SetLastErrorView(initRes.GetError().message);
         uint64_t l = 0u, p = 0u;
@@ -711,16 +870,18 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
         ShutdownInternal(l, p, c);
         return 0;
     }
-
-    if (!ResizeReadbackBuffer(gWidth, gHeight)) {
-        SetLastError("readback buffer alloc failed");
+    if (!SyncDefaultFramebuffer()) {
         uint64_t l = 0u, p = 0u;
         bool c = false;
         ShutdownInternal(l, p, c);
         return 0;
     }
 
+    // gReadbackRgba is allocated lazily on-demand only when nova_r2d_consume_readback() is called.
+    gReadbackRequested = false;
+    gReadbackRgba.Reset();
     gInitialized = true;
+    WireAsyncReadProducerHooks();
     return 1;
 }
 
@@ -740,33 +901,69 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_shutdown() {
     return gJsonBuf;
 }
 
-// Normal frame advance via unified EngineApp Kernel fixed-step accumulator (0 WaitIdle, 0 readback!).
-// Host frame protocol: 0 = error, 1 = rendered, 2 = presentation deferred.
-// A deferred frame has already committed its simulation steps.
+// G13 -> G15 Frame Result Protocol (docs/architecture/RUNTIME_INTEGRATION.md):
+//   0 = Failed (error in simulation/record/validate/submit/present/device; priority over all)
+//   1 = Complete output accepted (unique final output accepted for current surface; confirms first frame)
+//   2 = Frame slot busy (backpressure; yield without replaying dt or inputs)
+//   3 = No valid output (host blocked, zero-size, unavailable surface, or stale frozen version)
 static int FrameResult(const Result<void>& result) noexcept {
     if (result.IsOk()) {
         return 1;
     }
     const Error& error = result.GetError();
     if (nova::runtime2d::detail::IsFrameSlotBackpressure(error)) {
-        if (gDevice->GetSyncStats().syncFaulted) {
+        if (!gDevice || gDevice->GetSyncStats().syncFaulted) {
             SetLastError("WebGL2 fence synchronization failed");
             return 0;
         }
         return 2;
     }
-    SetLastErrorView(error.message);
+    if (error.code == ErrorCode::SurfaceLost) {
+        return 3;
+    }
+    if (!error.message.IsEmpty()) {
+        SetLastErrorView(error.message);
+    } else {
+        // Some Shipping targets omit diagnostic strings. Keep the error identity.
+        const StringView tag = error.sourceTag.IsEmpty() ? StringView("frame") : error.sourceTag;
+        const int length = static_cast<int>(tag.Size() < 128u ? tag.Size() : 128u);
+        snprintf(gLastError, sizeof(gLastError), "%.*s (code=%u, position=%u)", length, tag.Data(),
+                 static_cast<unsigned>(error.code), static_cast<unsigned>(error.position));
+    }
     return 0;
+}
+
+static bool FrameSyncFailed(RuntimeFrameResultCode code) noexcept {
+    if (code != RuntimeFrameResultCode::FrameSlotBusy || !gDevice->GetSyncStats().syncFaulted) {
+        return false;
+    }
+    SetLastError("WebGL2 fence synchronization failed");
+    return true;
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_r2d_advance_frame(double realDeltaSeconds) {
     if (!gInitialized) return 0;
+    if (!IsFiniteF64(realDeltaSeconds) || realDeltaSeconds < 0.0) {
+        SetLastError("invalid delta time");
+        return 0;
+    }
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
         ++gRejectedLostSubmits;
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
     }
-    return FrameResult(gApp.AdvanceFrame(realDeltaSeconds));
+    if (gWidth < 64u || gHeight < 64u) {
+        return 3;
+    }
+    if (!SyncDefaultFramebuffer()) {
+        return 0;
+    }
+    const RuntimeFrameResultCode code = gApp.AdvanceFrameWithResult(realDeltaSeconds);
+    if (FrameSyncFailed(code)) return 0;
+    if (code == RuntimeFrameResultCode::Failed) {
+        SetLastErrorView(gApp.LastError());
+    }
+    return static_cast<int>(code);
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_r2d_step_fixed(int count) {
@@ -779,7 +976,7 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_step_fixed(int count) {
     return FrameResult(gApp.StepFixedTicks(static_cast<uint32_t>(count)));
 }
 
-// Normal GPU render only (0 WaitIdle, 0 readback).
+// Normal GPU render only (0 WaitIdle, 0 readback, 0 glGetError, 0 JSON).
 EMSCRIPTEN_KEEPALIVE int nova_r2d_render() {
     if (!gInitialized) return 0;
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
@@ -787,29 +984,104 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_render() {
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
     }
-    return FrameResult(gApp.RenderFrame());
+    if (gWidth < 64u || gHeight < 64u) {
+        return 3;
+    }
+    if (!SyncDefaultFramebuffer()) {
+        return 0;
+    }
+    // Only a new submission of this committed step may acknowledge a redraw.
+    // Keep the complete ticket here so no 64-bit value crosses JS as a Number.
+    const uint64_t expectedFrame = gApp.PresentFrameId() + 1u;
+    const uint64_t session = gApp.ActiveSessionId();
+    const uint64_t world = gApp.ActiveWorldKey();
+    const uint64_t surface = gApp.SurfaceVersion();
+    const uint32_t device = gApp.ActiveDeviceGeneration();
+    const uint64_t simTick = gApp.Snapshot().simTick;
+    const RuntimeFrameResultCode code = gApp.RenderFrameWithResult(gDefaultFb.colorView);
+    if (FrameSyncFailed(code)) return 0;
+    if (code == RuntimeFrameResultCode::Failed) {
+        SetLastErrorView(gApp.LastError());
+    } else if (code == RuntimeFrameResultCode::Presented) {
+        const RuntimeFrameResult result = gApp.LastFrameResult();
+        if (result.frameId != expectedFrame || result.frameId != gApp.PresentFrameId() ||
+            result.sessionId != session || session != gApp.ActiveSessionId() ||
+            result.worldKey != world || world != gApp.ActiveWorldKey() ||
+            result.simTick != simTick || result.surfaceVersion != surface || surface != gApp.SurfaceVersion() ||
+            result.deviceGeneration != device || device != gApp.ActiveDeviceGeneration()) {
+            return static_cast<int>(RuntimeFrameResultCode::NoOutput);
+        }
+    }
+    return static_cast<int>(code);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_last_frame_id_hi() {
+    if (!gInitialized) return 0u;
+    return static_cast<uint32_t>(gApp.PresentFrameId() >> 32u);
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_last_frame_id_lo() {
+    if (!gInitialized) return 0u;
+    return static_cast<uint32_t>(gApp.PresentFrameId() & UINT64_C(0xFFFFFFFF));
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_device_generation() {
+    return gInitialized ? gDeviceGeneration : 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_surface_version() {
+    return gInitialized ? static_cast<uint32_t>(gApp.SurfaceVersion() & UINT64_C(0xFFFFFFFF)) : 0u;
 }
 
 // Explicit opt-in on-demand readback trigger.
 EMSCRIPTEN_KEEPALIVE void nova_r2d_request_readback() {
     if (gInitialized && !gContextLost) {
+        gReadbackRequested = true;
         gApp.RequestReadback();
     }
 }
 
-// Consumes pending readback into tightly-packed top-left RGBA8 buffer; returns null if not requested.
+// Consumes pending readback into lazily allocated tightly-packed top-left RGBA8 buffer; returns null if not requested.
 EMSCRIPTEN_KEEPALIVE const uint8_t* nova_r2d_consume_readback() {
-    if (!gInitialized || gReadbackRgba.IsEmpty()) return nullptr;
+    if (!gInitialized) return nullptr;
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("DeviceLost: WebGL2 context lost");
         return nullptr;
     }
+    if (!gReadbackRequested) {
+        return nullptr;
+    }
+    if (!EnsureReadbackBufferOnDemand(gWidth, gHeight)) {
+        SetLastError("readback buffer alloc failed");
+        gReadbackRequested = false;
+        return nullptr;
+    }
+    if (gHasDefaultFb) {
+        Result<void> waited = gDevice->WaitIdle();
+        if (waited.IsErr()) {
+            SetLastErrorView(waited.GetError().message);
+            gReadbackRequested = false;
+            gReadbackRgba.Reset();
+            return nullptr;
+        }
+        Result<void> rb = gDevice->ReadDefaultFramebufferRGBA8TopLeft(gReadbackRgba.AsSpan());
+        gReadbackRequested = false;
+        if (rb.IsErr()) {
+            SetLastErrorView(rb.GetError().message);
+            gReadbackRgba.Reset();
+            return nullptr;
+        }
+        return gReadbackRgba.Data();
+    }
     Result<bool> r = gApp.ConsumePendingReadback(gReadbackRgba.AsSpan());
+    gReadbackRequested = false;
     if (r.IsErr()) {
         SetLastErrorView(r.GetError().message);
+        gReadbackRgba.Reset();
         return nullptr;
     }
     if (!r.Value()) {
+        gReadbackRgba.Reset();
         return nullptr;
     }
     return gReadbackRgba.Data();
@@ -834,9 +1106,89 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_key(uint32_t code, int down, int repeat,
     return 1;
 }
 
+EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_key_mod(uint32_t code, int down, int repeat, uint32_t modifiers,
+                                               uint32_t hostUsHi, uint32_t hostUsLo) {
+    if (!gInitialized) return 0;
+    if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
+        SetLastError("DeviceLost: WebGL2 context lost");
+        return 0;
+    }
+    Result<void> r = gApp.FeedKeyWithModifiersHiLo(code, down != 0, repeat != 0, modifiers, hostUsHi, hostUsLo);
+    if (r.IsErr()) {
+        SetLastErrorView(r.GetError().message);
+        return 0;
+    }
+    gLastInputHostUs = InputSystem2D::CombineHostUs(hostUsHi, hostUsLo);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_touch(int eventKind, float x, float y, uint32_t pointerId,
+                                             uint32_t hostUsHi, uint32_t hostUsLo, uint32_t code) {
+    if (!gInitialized) return 0;
+    if (!IsFiniteF32(x) || !IsFiniteF32(y)) {
+        SetLastError("invalid touch coordinates");
+        return 0;
+    }
+    if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
+        SetLastError("DeviceLost: WebGL2 context lost");
+        return 0;
+    }
+    input::EventKind kind = input::EventKind::Down;
+    switch (eventKind) {
+        case 0:
+            kind = input::EventKind::Down;
+            break;
+        case 1:
+            kind = input::EventKind::TouchMove;
+            break;
+        case 2:
+            kind = input::EventKind::Up;
+            break;
+        case 3:
+            kind = input::EventKind::Cancel;
+            break;
+        default:
+            SetLastError("invalid touch eventKind");
+            return 0;
+    }
+    const uint32_t effectiveCode = code == 0u ? static_cast<uint32_t>(input::PhysicalKey::TouchPrimary) : code;
+    Result<void> r = gApp.FeedTouchHiLo(kind, x, y, static_cast<uint64_t>(pointerId == 0u ? 1u : pointerId),
+                                        hostUsHi, hostUsLo, effectiveCode);
+    if (r.IsErr()) {
+        SetLastErrorView(r.GetError().message);
+        return 0;
+    }
+    gLastInputHostUs = InputSystem2D::CombineHostUs(hostUsHi, hostUsLo);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_wheel(float deltaX, float deltaY, float x, float y,
+                                             uint32_t hostUsHi, uint32_t hostUsLo) {
+    if (!gInitialized) return 0;
+    if (!IsFiniteF32(deltaX) || !IsFiniteF32(deltaY) || !IsFiniteF32(x) || !IsFiniteF32(y)) {
+        SetLastError("invalid wheel coordinates");
+        return 0;
+    }
+    if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
+        SetLastError("DeviceLost: WebGL2 context lost");
+        return 0;
+    }
+    Result<void> r = gApp.FeedWheelHiLo(deltaX, deltaY, x, y, hostUsHi, hostUsLo);
+    if (r.IsErr()) {
+        SetLastErrorView(r.GetError().message);
+        return 0;
+    }
+    gLastInputHostUs = InputSystem2D::CombineHostUs(hostUsHi, hostUsLo);
+    return 1;
+}
+
 EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_pointer_move(float x, float y, uint32_t pointerId,
                                                     uint32_t hostUsHi, uint32_t hostUsLo) {
     if (!gInitialized) return 0;
+    if (!IsFiniteF32(x) || !IsFiniteF32(y)) {
+        SetLastError("invalid pointer coordinates");
+        return 0;
+    }
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
@@ -853,6 +1205,10 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_pointer_move(float x, float y, uint32_t p
 EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_pointer_button(uint32_t buttonCode, int down, float x, float y,
                                                       uint32_t pointerId, uint32_t hostUsHi, uint32_t hostUsLo) {
     if (!gInitialized) return 0;
+    if (!IsFiniteF32(x) || !IsFiniteF32(y)) {
+        SetLastError("invalid pointer coordinates");
+        return 0;
+    }
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
@@ -870,6 +1226,10 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_pointer_button(uint32_t buttonCode, int d
 EMSCRIPTEN_KEEPALIVE int nova_r2d_feed_pointer_cancel(uint32_t pointerId, float x, float y,
                                                       uint32_t hostUsHi, uint32_t hostUsLo, int isTouch) {
     if (!gInitialized) return 0;
+    if (!IsFiniteF32(x) || !IsFiniteF32(y)) {
+        SetLastError("invalid pointer coordinates");
+        return 0;
+    }
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
@@ -955,6 +1315,25 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_set_locale(const char* localeTag) {
     return 1;
 }
 
+EMSCRIPTEN_KEEPALIVE int nova_r2d_submit_level_read(const char* path, uint32_t declaredBytes) {
+    if (!gInitialized || !path || !*path || !declaredBytes || declaredBytes > 4u * 1024u * 1024u) return 0;
+    const auto submitted = gApp.SubmitAsyncRead(
+        StringView(path), declaredBytes, nullptr,
+        [](void*, RuntimeAsyncReadTicket t, ErrorCode err, Span<const uint8_t> data) noexcept {
+            NovaJsNotifyLevelRead(
+                static_cast<uint32_t>(t.session >> 32u), static_cast<uint32_t>(t.session),
+                static_cast<uint32_t>(t.world >> 32u), static_cast<uint32_t>(t.world),
+                static_cast<uint32_t>(t.request >> 32u), static_cast<uint32_t>(t.request),
+                static_cast<uint32_t>(t.version >> 32u), static_cast<uint32_t>(t.version),
+                static_cast<uint32_t>(err), data.Data(), static_cast<uint32_t>(data.Size()));
+        });
+    if (submitted.IsErr()) {
+        SetLastErrorView(submitted.GetError().message);
+        return 0;
+    }
+    return 1;
+}
+
 EMSCRIPTEN_KEEPALIVE int nova_r2d_load_level(uint32_t levelId, const char* sceneName) {
     if (!gInitialized || levelId == 0u) return 0;
     Result<void> r = gApp.LoadLevel(levelId, (sceneName && *sceneName) ? StringView(sceneName) : StringView("stage_01"));
@@ -976,7 +1355,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_restart() {
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_r2d_resize(int width, int height, float dpr) {
-    if (!gInitialized || width < 64 || height < 64) return 0;
+    if (!gInitialized || width < 64 || width > kMaxSurfaceDim || height < 64 || height > kMaxSurfaceDim ||
+        !IsFiniteF32(dpr) || dpr <= 0.0f || dpr > 8.0f) {
+        SetLastError("invalid resize arguments");
+        return 0;
+    }
     if (gContextLost || gApp.IsDeviceLost() || !gDevice) {
         SetLastError("DeviceLost: WebGL2 context lost");
         return 0;
@@ -988,13 +1371,19 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_resize(int width, int height, float dpr) {
     }
     gWidth = static_cast<uint32_t>(width);
     gHeight = static_cast<uint32_t>(height);
-    return ResizeReadbackBuffer(gWidth, gHeight) ? 1 : 0;
+    gReadbackRequested = false;
+    gReadbackRgba.Reset();
+    if (!SyncDefaultFramebuffer()) {
+        return 0;
+    }
+    return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE int nova_r2d_update_surface(int width, int height, float dpr,
                                                  float safeTop, float safeBottom,
                                                  float safeLeft, float safeRight) {
-    if (!gInitialized || width < 64 || height < 64) {
+    if (!gInitialized || width < 64 || width > kMaxSurfaceDim || height < 64 || height > kMaxSurfaceDim ||
+        !IsFiniteF32(dpr) || dpr <= 0.0f || dpr > 8.0f) {
         SetLastError("invalid update_surface arguments");
         return 0;
     }
@@ -1003,10 +1392,10 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_update_surface(int width, int height, float dp
         return 0;
     }
     const bool safeValid =
-        (safeTop >= 0.0f && safeTop < 1e6f) &&
-        (safeBottom >= 0.0f && safeBottom < 1e6f) &&
-        (safeLeft >= 0.0f && safeLeft < 1e6f) &&
-        (safeRight >= 0.0f && safeRight < 1e6f);
+        (IsFiniteF32(safeTop) && safeTop >= 0.0f && safeTop < 1e6f) &&
+        (IsFiniteF32(safeBottom) && safeBottom >= 0.0f && safeBottom < 1e6f) &&
+        (IsFiniteF32(safeLeft) && safeLeft >= 0.0f && safeLeft < 1e6f) &&
+        (IsFiniteF32(safeRight) && safeRight >= 0.0f && safeRight < 1e6f);
     if (!safeValid) {
         SetLastError("invalid safe area insets");
         return 0;
@@ -1024,8 +1413,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_update_surface(int width, int height, float dp
     const bool dimsChanged = (gWidth != static_cast<uint32_t>(width) || gHeight != static_cast<uint32_t>(height));
     gWidth = static_cast<uint32_t>(width);
     gHeight = static_cast<uint32_t>(height);
-    if (dimsChanged && !ResizeReadbackBuffer(gWidth, gHeight)) {
-        SetLastError("readback buffer alloc failed");
+    if (dimsChanged) {
+        gReadbackRequested = false;
+        gReadbackRgba.Reset();
+    }
+    if (!SyncDefaultFramebuffer()) {
         return 0;
     }
     return 1;
@@ -1070,6 +1462,39 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_try_reload(const char* name, const char* dasSr
 #endif
 }
 
+// Independent project textures are registered before the first frame. The renderer
+// owns the decoded copy for device recovery, never retaining borrowed WASM bytes.
+EMSCRIPTEN_KEEPALIVE int nova_r2d_register_project_png(uint32_t idHi, uint32_t idLo, const uint8_t* pngData,
+                                                       int pngLen, uint32_t width, uint32_t height, int premultiplied) {
+    if (!gInitialized || gContextLost || gApp.IsDeviceLost() || !gDevice) {
+        SetLastError("project texture device unavailable");
+        return 0;
+    }
+    const uint64_t assetId = CombineU64HiLo(idHi, idLo);
+    if (assetId == 0u || !pngData || pngLen <= 0 || (premultiplied != 0 && premultiplied != 1)) {
+        SetLastError("invalid project texture");
+        return 0;
+    }
+    auto image = nova::runtime2d::detail::DecodePngRGBA8(
+        gEngineHeap.Context(), Span<const uint8_t>(pngData, static_cast<size_t>(pngLen)));
+    if (image.IsErr()) {
+        SetLastErrorView(image.GetError().message);
+        return 0;
+    }
+    if (image.Value().width != width || image.Value().height != height) {
+        SetLastError("project texture dimension mismatch");
+        return 0;
+    }
+    Result<void> result = gApp.RegisterProjectTextureRGBA8(assetId, width, height, image.Value().rgba.AsSpan(),
+                                                          premultiplied != 0);
+    if (result.IsErr()) {
+        SetLastErrorView(result.GetError().message);
+        return 0;
+    }
+    SetLastError("");
+    return 1;
+}
+
 EMSCRIPTEN_KEEPALIVE int nova_r2d_load_sprite_png(const uint8_t* pngData, int pngLen) {
     if (!gInitialized) {
         SetLastError("not initialized");
@@ -1109,6 +1534,10 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_context_lost() {
     }
     gContextLost = true;
     ++gContextLostCount;
+    gApp.SetOverrideColorView(rhi::TextureViewHandle{});
+    gHasDefaultFb = false;
+    gDefaultFb = WebGL2DefaultFramebuffer{};
+    gReadbackRequested = false;
     gApp.OnDeviceLost();
     gReadbackProvider.Reset();
     gDevice.Reset();
@@ -1129,7 +1558,11 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_context_restored() {
     devDesc.alpha = false;
     devDesc.depth = false;
     devDesc.stencil = false;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    devDesc.preserveDrawingBuffer = false;
+#else
     devDesc.preserveDrawingBuffer = true;
+#endif
     devDesc.uploadRingBytes = 4u * 1024u * 1024u;
 
     String diag(gScratchHeap.Context());
@@ -1151,9 +1584,18 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_context_restored() {
         SetLastErrorView(rebindRes.GetError().message);
         return 0;
     }
+    Result<WebGL2DefaultFramebuffer> fbRes = nextDevice->AcquireDefaultFramebuffer();
+    if (fbRes.IsErr() || !fbRes.Value().colorView.IsValid()) {
+        SetLastErrorView(fbRes.IsErr() ? fbRes.GetError().message : StringView("default framebuffer unavailable after restore"));
+        return 0;
+    }
 
     gReadbackProvider = static_cast<Unique<WebGL2ReadbackProvider>&&>(nextReadback);
     gDevice = static_cast<Unique<WebGL2Device>&&>(nextDevice);
+    gDefaultFb = fbRes.Value();
+    gHasDefaultFb = true;
+    gReadbackRequested = false;
+    gApp.SetOverrideColorView(gDefaultFb.colorView);
     gContextLost = false;
     ++gContextRestoredCount;
     ++gDeviceGeneration;
@@ -1166,13 +1608,17 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_load_vfx_json(const char* jsonSrc, int jsonLen
         SetLastError("not initialized");
         return 0;
     }
+    if (jsonLen < 0 || (jsonLen > 0 && jsonSrc == nullptr)) {
+        SetLastError("invalid vfx json length");
+        return 0;
+    }
     const StringView view = (jsonSrc != nullptr && jsonLen > 0) ? StringView(jsonSrc, static_cast<size_t>(jsonLen)) : StringView();
     Result<void> r = gApp.LoadVfxEmitterJson(view);
     if (r.IsErr()) {
         SetLastErrorView(r.GetError().message);
         return 0;
     }
-    (void)StoreActiveVfxJson(jsonSrc, static_cast<size_t>(jsonLen));
+    (void)StoreActiveVfxJson(view.Data(), view.Size());
     SetLastError("");
     return 1;
 }
@@ -1233,6 +1679,170 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_close_ui_window(const char* windowId) {
     return 1;
 }
 
+// PAL §4.1.1 AsyncVFS JS -> WASM staging write protocol (safe across WASM linear memory growth).
+// Step 1: validate active ticket, session/world owner, duplicate slot, declaredBytes & cross-slot byte cap BEFORE allocating.
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_async_vfs_begin_write(
+    uint32_t sessionHi, uint32_t sessionLo, uint32_t worldHi, uint32_t worldLo,
+    uint32_t requestHi, uint32_t requestLo, uint32_t versionHi, uint32_t versionLo,
+    uint32_t byteLength) {
+    if (!gInitialized || !gApp.IsInitialized()) {
+        SetLastError("async_vfs: not initialized");
+        return 0u;
+    }
+    if (byteLength > kMaxAsyncStagingBytes) {
+        SetLastError("async_vfs: payload exceeds staging cap");
+        return 0u;
+    }
+    const RuntimeAsyncReadTicket ticket{
+        CombineU64HiLo(sessionHi, sessionLo),
+        CombineU64HiLo(worldHi, worldLo),
+        CombineU64HiLo(requestHi, requestLo),
+        CombineU64HiLo(versionHi, versionLo),
+    };
+    if (!ticket.IsValid() || ticket.session != gApp.ActiveSessionId() || ticket.world != gApp.ActiveWorldKey()) {
+        SetLastError("async_vfs: stale session or world owner");
+        return 0u;
+    }
+    uint64_t declaredBytes = 0u;
+    if (!FindActiveAsyncTicket(ticket, declaredBytes)) {
+        SetLastError("async_vfs: ticket not in flight");
+        return 0u;
+    }
+    if (declaredBytes > 0u && static_cast<uint64_t>(byteLength) > declaredBytes) {
+        SetLastError("async_vfs: payload exceeds declared bytes");
+        return 0u;
+    }
+    size_t freeIdx = kAsyncStagingSlots;
+    uint64_t totalStagedBytes = 0u;
+    for (size_t i = 0u; i < kAsyncStagingSlots; ++i) {
+        if (gAsyncStaging[i].active) {
+            if (SameAsyncTicket(gAsyncStaging[i].ticket, ticket)) {
+                SetLastError("async_vfs: duplicate staging slot for ticket");
+                return 0u;
+            }
+            totalStagedBytes += static_cast<uint64_t>(gAsyncStaging[i].buffer.Size());
+        } else if (freeIdx == kAsyncStagingSlots) {
+            freeIdx = i;
+        }
+    }
+    if (freeIdx == kAsyncStagingSlots) {
+        SetLastError("async_vfs: staging slots exhausted");
+        return 0u;
+    }
+    if (static_cast<uint64_t>(byteLength) > kMaxTotalAsyncStagingBytes ||
+        totalStagedBytes > kMaxTotalAsyncStagingBytes - static_cast<uint64_t>(byteLength)) {
+        SetLastError("async_vfs: cross-slot staging budget exceeded");
+        return 0u;
+    }
+    Array<uint8_t> buf(gScratchHeap.Context());
+    if (byteLength > 0u) {
+        if (!buf.Reserve(byteLength)) {
+            SetLastError("async_vfs: staging alloc failed");
+            return 0u;
+        }
+        for (uint32_t i = 0u; i < byteLength; ++i) {
+            if (!buf.TryPushBack(0u)) {
+                SetLastError("async_vfs: staging fill failed");
+                return 0u;
+            }
+        }
+    }
+    const uint32_t tok = NextStagingToken();
+    gAsyncStaging[freeIdx].active = true;
+    gAsyncStaging[freeIdx].token = tok;
+    gAsyncStaging[freeIdx].ticket = ticket;
+    gAsyncStaging[freeIdx].buffer = static_cast<Array<uint8_t>&&>(buf);
+    return tok;
+}
+
+EMSCRIPTEN_KEEPALIVE uintptr_t nova_r2d_async_vfs_staging_ptr(uint32_t token) {
+    if (token == 0u) return 0u;
+    for (size_t i = 0u; i < kAsyncStagingSlots; ++i) {
+        if (gAsyncStaging[i].active && gAsyncStaging[i].token == token) {
+            return gAsyncStaging[i].buffer.IsEmpty()
+                       ? 0u
+                       : reinterpret_cast<uintptr_t>(gAsyncStaging[i].buffer.Data());
+        }
+    }
+    return 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t nova_r2d_async_vfs_staging_cap(uint32_t token) {
+    if (token == 0u) return 0u;
+    for (size_t i = 0u; i < kAsyncStagingSlots; ++i) {
+        if (gAsyncStaging[i].active && gAsyncStaging[i].token == token) {
+            return static_cast<uint32_t>(gAsyncStaging[i].buffer.Size());
+        }
+    }
+    return 0u;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_async_vfs_commit_write(uint32_t token, uint32_t actualBytes) {
+    if (token == 0u) return 0;
+    for (size_t i = 0u; i < kAsyncStagingSlots; ++i) {
+        if (gAsyncStaging[i].active && gAsyncStaging[i].token == token) {
+            const RuntimeAsyncReadTicket ticket = gAsyncStaging[i].ticket;
+            Array<uint8_t> buf = static_cast<Array<uint8_t>&&>(gAsyncStaging[i].buffer);
+            gAsyncStaging[i].active = false;
+            gAsyncStaging[i].token = 0u;
+            gAsyncStaging[i].ticket = RuntimeAsyncReadTicket{};
+            gAsyncStaging[i].buffer.Reset();
+
+            if (actualBytes > buf.Size()) {
+                (void)CompleteAppAsyncRead(ticket, ErrorCode::OutOfCapacity, Span<const uint8_t>{});
+                SetLastError("async_vfs: commit actualBytes exceeds capacity");
+                return 0;
+            }
+            const Span<const uint8_t> view =
+                actualBytes > 0u ? Span<const uint8_t>(buf.Data(), actualBytes) : Span<const uint8_t>{};
+            const bool accepted = CompleteAppAsyncRead(ticket, ErrorCode::Ok, view);
+            if (accepted && gInitialized) {
+                gApp.PumpAsyncReads();
+            }
+            return accepted ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_async_vfs_abort_write(uint32_t token, int32_t jsErrorCode) {
+    if (token == 0u) return 0;
+    for (size_t i = 0u; i < kAsyncStagingSlots; ++i) {
+        if (gAsyncStaging[i].active && gAsyncStaging[i].token == token) {
+            const RuntimeAsyncReadTicket ticket = gAsyncStaging[i].ticket;
+            gAsyncStaging[i].active = false;
+            gAsyncStaging[i].token = 0u;
+            gAsyncStaging[i].ticket = RuntimeAsyncReadTicket{};
+            gAsyncStaging[i].buffer.Reset();
+            const bool accepted = CompleteAppAsyncRead(ticket, MapJsAsyncErrorCode(jsErrorCode), Span<const uint8_t>{});
+            if (accepted && gInitialized) {
+                gApp.PumpAsyncReads();
+            }
+            return accepted ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int nova_r2d_async_vfs_fail(
+    uint32_t sessionHi, uint32_t sessionLo, uint32_t worldHi, uint32_t worldLo,
+    uint32_t requestHi, uint32_t requestLo, uint32_t versionHi, uint32_t versionLo,
+    int32_t jsErrorCode) {
+    if (!gInitialized) return 0;
+    const RuntimeAsyncReadTicket ticket{
+        CombineU64HiLo(sessionHi, sessionLo),
+        CombineU64HiLo(worldHi, worldLo),
+        CombineU64HiLo(requestHi, requestLo),
+        CombineU64HiLo(versionHi, versionLo),
+    };
+    const ErrorCode err = MapJsAsyncErrorCode(jsErrorCode == 0 ? 1 : jsErrorCode);
+    const bool accepted = CompleteAppAsyncRead(ticket, err, Span<const uint8_t>{});
+    if (accepted) {
+        gApp.PumpAsyncReads();
+    }
+    return accepted ? 1 : 0;
+}
+
 EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     if (!gInitialized) {
         snprintf(gJsonBuf, sizeof(gJsonBuf), "{\"initialized\":false}");
@@ -1243,7 +1853,11 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     const bool devLost = gContextLost || s.deviceLost || !gDevice || gDevice->IsContextLost();
     WebGL2ContextInfo emptyGl{};
     const WebGL2ContextInfo& gl = gDevice ? gDevice->GetContextInfo() : emptyGl;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    const uint32_t glErr = 0u;
+#else
     const uint32_t glErr = (gDevice && !devLost) ? gDevice->PollGlError() : 0u;
+#endif
 
     JsonWriter w(gJsonBuf, sizeof(gJsonBuf));
     char tmp[1024]{};
@@ -1251,7 +1865,7 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
              "{\"initialized\":true,\"deviceLost\":%s,\"width\":%u,\"height\":%u,\"simTick\":%llu,\"kernelTick\":%llu,"
              "\"droppedBacklogSeconds\":%.6f,\"paused\":%s,\"focused\":%s,\"gameId\":",
              devLost ? "true" : "false", gWidth, gHeight, static_cast<unsigned long long>(s.simTick),
-             static_cast<unsigned long long>(s.kernelTick), s.droppedBacklogSeconds,
+             static_cast<unsigned long long>(s.kernelTick), SanitizeJsonDouble(s.droppedBacklogSeconds),
              s.paused ? "true" : "false", s.focused ? "true" : "false");
     w.Raw(tmp);
     w.Str(s.gameId);
@@ -1276,8 +1890,8 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
              gApp.IsHostBlocked() ? "true" : "false",
              gApp.IsManualPaused() ? "true" : "false",
              gApp.SurfaceVersion(),
-             static_cast<double>(layout.rawDpr),
-             static_cast<double>(layout.effectiveDpr),
+             SanitizeJsonDouble(static_cast<double>(layout.rawDpr)),
+             SanitizeJsonDouble(static_cast<double>(layout.effectiveDpr)),
              gApp.LifecycleRevision(),
              gApp.HostSuspendTransitionCount(),
              gApp.HostResumeTransitionCount(),
@@ -1300,8 +1914,11 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
              "\"externalSpriteLoaded\":%s,\"spriteTextureWidth\":%u,\"spriteTextureHeight\":%u,"
              "\"hasFatalError\":%s,\"fatalError\":",
              s.score, s.levelProgress, s.activeActorCount,
-             static_cast<double>(s.primaryActorX), static_cast<double>(s.primaryActorY),
-             static_cast<double>(s.cameraX), static_cast<double>(s.cameraY), static_cast<double>(s.cameraZoom),
+             SanitizeJsonDouble(static_cast<double>(s.primaryActorX)),
+             SanitizeJsonDouble(static_cast<double>(s.primaryActorY)),
+             SanitizeJsonDouble(static_cast<double>(s.cameraX)),
+             SanitizeJsonDouble(static_cast<double>(s.cameraY)),
+             SanitizeJsonDouble(static_cast<double>(s.cameraZoom)),
              s.vfxAliveParticles, s.vfxTrailPoints, static_cast<unsigned long long>(s.vfxStepCount),
              s.uiDrawCommands, static_cast<unsigned long long>(s.uiGlyphsRasterized), s.uiRasterizerBackend,
              s.scriptVersion,
@@ -1319,6 +1936,14 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     w.Str(s.hudStatusUtf8);
     w.Raw(",\"hudLevelUtf8\":");
     w.Str(s.hudLevelUtf8);
+    Runtime2DApp::UiGlyphStats glyphs{};
+    if (gApp.QueryUiGlyphStats(glyphs)) {
+        snprintf(tmp, sizeof(tmp),
+                 ",\"ui\":{\"fullPageRebuilds\":%" PRIu64 ",\"regularWaitIdleCount\":%" PRIu64
+                 ",\"dirtyUploads\":%" PRIu64 "}",
+                 glyphs.fullPageRebuilds, glyphs.regularWaitIdleCount, glyphs.dirtyUploads);
+        w.Raw(tmp);
+    }
     w.Raw(",\"hudLayout\":{\"bar\":");
     w.Box(hud.bar);
     w.Raw(",\"title\":");

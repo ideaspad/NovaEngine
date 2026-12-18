@@ -84,7 +84,7 @@ public:
         }
         const uintptr_t start = reinterpret_cast<uintptr_t>(base) + sizeof(Header);
         const uintptr_t aligned = (start + (effective - 1)) & ~(static_cast<uintptr_t>(effective) - 1);
-        Header header;
+        Header header{};
         header.magic = kMagic;
         header.owner = m_instanceId;
         header.size = sizeBytes;
@@ -100,7 +100,7 @@ public:
         if (ptr == nullptr || !IsValidAlignment(alignment)) {
             return false;
         }
-        Header header;
+        Header header{};
         memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(Header)),
                sizeof(Header));
         if (header.magic != kMagic || header.owner != m_instanceId || header.size != sizeBytes ||

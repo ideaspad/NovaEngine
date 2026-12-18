@@ -3,11 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -30,16 +27,44 @@ STL_FORBIDDEN_RE = re.compile(
 )
 
 
+def prepare_output(path: Path) -> Path:
+    out = path.resolve()
+    repo = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    if out.is_relative_to(repo) or repo.is_relative_to(out):
+        raise ValueError("--output must be outside the repository root")
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError("--output must be empty to preserve earlier runs")
+    return out
+
+
+def injected_failure(rc: int, stderr: str, output: Path, *, step: str, code: str,
+                     cause: str, stage: str | None = None) -> bool:
+    """An earlier preflight error must not count as exercising the injected failure."""
+    if rc != 2 or output.exists():
+        return False
+    try:
+        error = json.loads(stderr)
+        details = error["details"]
+        inner = json.loads(details["stderr"])
+    except (ValueError, TypeError, KeyError):
+        return False
+    return (
+        error.get("ok") is False and error.get("step") == step and error.get("code") == code
+        and details.get("exitCode") == 2
+        and isinstance(inner, dict) and inner.get("code") == cause
+        and (stage is None or inner.get("stage") == stage)
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
-    out = args.output.resolve()
-    if out.is_relative_to(ROOT.parent):
-        parser.error("--output must be outside the repository root")
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out = prepare_output(args.output)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     logs_dir = out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     env = build_toolchain_env(out / "tmp")
@@ -91,16 +116,15 @@ def main() -> int:
     record(rc == 0 and "OK" in (ut_out + ut_err), f"tools/qa_cli/test_qa_cli.py exit={rc}")
 
     # ---- 4. QA-01: Clean local build (baker + project_builder + WASM headless runner) ----
+    # The authoring fixture uses interpreted daScript for live rule changes.
+    build_cmd = [
+        sys.executable, "-B", str(QA_CLI), "build", "--project", str(FIXTURE_DIR),
+        "--targets", "wasm", "--cook-profile", "web_webgl2", "--export-profile", "release-2d-web-source",
+    ]
     build_pub = out / "qa01_build"
     rc, b_out, b_err = logged(
         "qa01_build",
-        [
-            sys.executable, "-B", str(QA_CLI), "build",
-            "--project", str(FIXTURE_DIR),
-            "--out", str(build_pub),
-            "--targets", "wasm",
-            "--cook-profile", "web_webgl2",
-        ],
+        [*build_cmd, "--out", str(build_pub)],
         timeout=720,
     )
     build_json = json.loads(b_out) if rc == 0 and b_out.strip() else {}
@@ -194,20 +218,26 @@ def main() -> int:
 
     # QA-01 negative build tests: failing cook / export step MUST exit non-zero and NOT publish.
     neg_cook_out = out / "qa01_neg_cook"
-    rc_nc, _, _ = logged(
+    rc_nc, _, cook_err = logged(
         "qa01_neg_cook",
-        [sys.executable, "-B", str(QA_CLI), "build", "--project", str(FIXTURE_DIR),
-         "--out", str(neg_cook_out), "--targets", "wasm", "--cook-profile", "web_webgl2", "--fail-cook"],
+        [*build_cmd, "--out", str(neg_cook_out), "--fail-cook"],
     )
-    record(rc_nc != 0 and not neg_cook_out.exists(), "QA-01 negative failing asset cook exits non-zero & stops publication")
+    record(
+        injected_failure(rc_nc, cook_err, neg_cook_out, step="01_asset_cook", code="asset_cook_failed",
+                         cause="interrupted_before_commit"),
+        "QA-01 interrupted asset cook stops publication before commit",
+    )
 
     neg_exp_out = out / "qa01_neg_export"
-    rc_ne, _, _ = logged(
+    rc_ne, _, export_err = logged(
         "qa01_neg_export",
-        [sys.executable, "-B", str(QA_CLI), "build", "--project", str(FIXTURE_DIR),
-         "--out", str(neg_exp_out), "--targets", "wasm", "--cook-profile", "web_webgl2", "--fail-export-stage", "05_plan_generate"],
+        [*build_cmd, "--out", str(neg_exp_out), "--fail-export-stage", "05_plan_generate"],
     )
-    record(rc_ne != 0 and not neg_exp_out.exists(), "QA-01 negative failing project export exits non-zero & stops publication")
+    record(
+        injected_failure(rc_ne, export_err, neg_exp_out, step="02_project_export", code="project_export_failed",
+                         cause="injected_mid_stage_failure", stage="05_plan_generate"),
+        "QA-01 interrupted 05_plan_generate stops publication",
+    )
 
     # ---- 5. QA-02: Locale switch, hot-reload, restart, software PNGs and GPU capability rejection ----
     qa02_results: dict[str, dict] = {}
@@ -317,7 +347,6 @@ def main() -> int:
         ("replay_divergence", "replay.determinism", "inputs/replay.json", 1, "ReplayDivergence"),
         ("headless_capture", "ai_probe.capture", "runtime://headless_probe", 1, "UnsupportedPlatform"),
     )
-    exported_reports: dict[str, dict] = {}
     for scenario, exp_mod, exp_res, exp_line, exp_code in scenarios:
         rep_file = qa03_dir / f"failure-report-{scenario}.json"
         rc_ex, ex_out, _ = logged(
@@ -327,22 +356,40 @@ def main() -> int:
              "--scenario", scenario, "--out", str(rep_file)],
         )
         rep = json.loads(rep_file.read_text(encoding="utf-8")) if rc_ex == 0 and rep_file.is_file() else {}
-        exported_reports[scenario] = rep
         record(
             rc_ex == 0
+            and rep.get("scenario") == scenario
             and rep.get("module") == exp_mod
             and rep.get("resourcePath") == exp_res
             and rep.get("line") == exp_line
             and rep.get("errorCode") == exp_code
             and rep.get("buildIdentity") == "nova-m4-authoring-fixture-v1"
             and rep.get("seed") == 42
-            and Path(rep.get("inputLogPath", "")).is_file()
+            and rep.get("inputLogPath") == str((FIXTURE_DIR / "inputs" / "replay.json").resolve())
+            and Path(rep["inputLogPath"]).is_file()
+            and rep.get("ticks") == 24
+            and type(rep.get("tick")) is int and 0 <= rep["tick"] <= rep["ticks"]
             and rep.get("captureStatus") == "unsupported_headless"
-            and rep.get("pixels") is None
+            and "pixels" in rep and rep["pixels"] is None
             and rep.get("fabricatedPixels") is False
             and rep.get("leaks") == 0,
             f"QA-03 export {scenario}: module={rep.get('module')} res={rep.get('resourcePath')}:{rep.get('line')} tick={rep.get('tick')} pixels=null",
         )
+        if scenario == "replay_divergence" and type(rep.get("tick")) is int:
+            mismatched = qa03_dir / "wrong-tick.json"
+            mismatched.write_text(json.dumps({**rep, "tick": rep["tick"] - 1}), encoding="utf-8")
+            rc_bad, _, bad_err = logged(
+                "qa03_replay_wrong_tick",
+                [sys.executable, "-B", str(QA_CLI), "replay",
+                 "--report", str(mismatched), "--runner", str(wasm_runner),
+                 "--out", str(qa03_dir / "wrong_tick"), "--verify-reproduction"],
+            )
+            bad = json.loads(bad_err) if bad_err.strip() else {}
+            record(
+                rc_bad == 2 and bad.get("ok") is False
+                and bad.get("reproducedIdentically") is False and bad.get("tick") == rep["tick"],
+                "QA-03 replay rejects a mismatched failure tick and reports the actual tick",
+            )
         if scenario == "broken_script":
             record(rep.get("oldSessionPlayable") is True, "QA-03 broken_script confirms live session stays playable")
         if scenario == "broken_locale":

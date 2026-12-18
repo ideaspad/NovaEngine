@@ -54,7 +54,7 @@ if(NOVA_BUILD_CAMERA_2D_TESTS)
             )
             set_target_properties(${test_target} PROPERTIES SUFFIX ".js")
         endforeach()
-    else()
+    elseif(NOT MSVC)
         foreach(test_target nova_camera_2d_tests nova_camera_2d_purity_probe)
             target_link_options(${test_target} PRIVATE
                 -O2

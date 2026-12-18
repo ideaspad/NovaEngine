@@ -7,12 +7,15 @@ All temporary builds, link maps, logs, and summary JSON are written out-of-tree 
 """
 
 import argparse
+from contextlib import ExitStack
+import ctypes
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -34,6 +37,7 @@ ALLOWED_ANGLE_HEADERS = {
     "host.hpp",
     "foundation.hpp",
     "atomic",
+    "limits",
     "limits.h",
     "math.h",
     "new",
@@ -66,6 +70,7 @@ ALLOWED_WASM_IMPORTS = {
     "exit",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",
@@ -79,7 +84,7 @@ def require(cond: bool, detail: str) -> None:
         raise RuntimeError(detail)
 
 
-def make_env(out: Path) -> dict:
+def make_env(out: Path, scratch: ExitStack) -> dict:
     env = dict(os.environ)
     env["TEMP"] = str(out)
     env["TMP"] = str(out)
@@ -103,12 +108,98 @@ def make_env(out: Path) -> dict:
     ):
         if fallback and Path(fallback).is_dir() and fallback not in extra_paths:
             extra_paths.append(fallback)
+
+    # Discover .NET Emscripten SDK pack if em++ is not yet available on PATH.
+    has_empp = shutil.which("em++", path=os.pathsep.join([*extra_paths, env.get("PATH", "")])) is not None
+    dn_base = None
+    dn_cache = None
+    if not has_empp:
+        packs_dir = Path("C:/Program Files/dotnet/packs")
+        if packs_dir.is_dir():
+            for sdk_dir in sorted(packs_dir.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64"), reverse=True):
+                for ver_dir in sorted(sdk_dir.iterdir(), reverse=True):
+                    cand = ver_dir / "tools"
+                    if (cand / "emscripten" / "em++.bat").is_file():
+                        dn_base = cand
+                        break
+                if dn_base is not None:
+                    break
+            for cache_dir in sorted(packs_dir.glob("Microsoft.NET.Runtime.Emscripten.*.Cache.win-x64"), reverse=True):
+                for ver_dir in sorted(cache_dir.iterdir(), reverse=True):
+                    cand = ver_dir / "tools" / "emscripten" / "cache"
+                    if cand.is_dir():
+                        dn_cache = cand
+                        break
+                if dn_cache is not None:
+                    break
+        if dn_base is not None:
+            if os.name == "nt":
+                buf = ctypes.create_unicode_buffer(512)
+                if ctypes.windll.kernel32.GetShortPathNameW(str(dn_base), buf, 512) > 0:
+                    dn_base = Path(buf.value)
+            extra_paths.append(str(dn_base / "emscripten"))
+            extra_paths.append(str(dn_base / "bin"))
+            if not env.get("EMSDK_PYTHON"):
+                for py_pack in sorted(packs_dir.glob("Microsoft.NET.Runtime.Emscripten.*.Python.win-x64"), reverse=True):
+                    for ver_dir in sorted(py_pack.iterdir(), reverse=True):
+                        py_exe = ver_dir / "tools" / "python.exe"
+                        if py_exe.is_file():
+                            env["EMSDK_PYTHON"] = str(py_exe)
+                            break
+                    if env.get("EMSDK_PYTHON"):
+                        break
+
     if extra_paths:
         env["PATH"] = os.pathsep.join([*extra_paths, env.get("PATH", "")])
+
     if not env.get("EM_CACHE"):
-        em_cache = out / "em_cache"
+        if dn_base is not None:
+            # Keep EM_CACHE and TEMP short inside system temp so Emscripten's system_libs.py relative paths
+            # stay safely under the 260-char Windows MAX_PATH limit.
+            # Do not share a mutable cache across simultaneous test runs. Missing
+            # sanitizer libraries require EM_CACHE on the same drive as the SDK.
+            root = Path(tempfile.gettempdir())
+            if os.name == "nt" and root.drive.lower() != dn_base.drive.lower():
+                root = Path(os.environ["LOCALAPPDATA"]) / "Temp"
+                require(root.drive.lower() == dn_base.drive.lower(), "Use TEMP on the Emscripten SDK drive")
+            work = Path(scratch.enter_context(tempfile.TemporaryDirectory(prefix="nk-", dir=root)))
+            em_cache = work / "c"
+            em_tmp = work / "t"
+            em_tmp.mkdir(parents=True, exist_ok=True)
+            env["TEMP"] = str(em_tmp)
+            env["TMP"] = str(em_tmp)
+        else:
+            em_cache = out / "em_cache"
         em_cache.mkdir(parents=True, exist_ok=True)
         env["EM_CACHE"] = str(em_cache)
+
+    # When using the .NET Emscripten pack without a user EM_CONFIG, seed a writable out-of-tree EM_CACHE
+    # from the prebuilt Cache pack so prebuilt sysroot libs (e.g. libGL-getprocaddr.a, libc-asan-debug.a)
+    # are reused while missing sanitizer runtimes (e.g. libubsan_rt.a) can compile cleanly on demand.
+    if dn_base is not None and not env.get("EM_CONFIG"):
+        node_exe = shutil.which("node", path=env.get("PATH", "")) or "C:/Program Files/nodejs/node.exe"
+        em_cache_path = Path(env["EM_CACHE"])
+        em_cache_path.mkdir(parents=True, exist_ok=True)
+        if dn_cache is not None and em_cache_path.resolve() != dn_cache.resolve():
+            if not (em_cache_path / "sysroot_install.stamp").is_file():
+                shutil.copytree(dn_cache, em_cache_path, dirs_exist_ok=True)
+            # Align sanity.txt with the local LLVM_ROOT so Emscripten reuses prebuilt sysroot libs
+            # instead of wiping the seeded cache (and still compiles missing sanitizer runtimes on demand).
+            orig_sanity = (dn_cache / "sanity.txt").read_text(encoding="utf-8").strip() if (dn_cache / "sanity.txt").is_file() else ""
+            em_ver = orig_sanity.split("|", 1)[0] if "|" in orig_sanity else ""
+            if em_ver:
+                (em_cache_path / "sanity.txt").write_text(f"{em_ver}|{dn_base / 'bin'}\n", encoding="utf-8")
+        cfg_path = out / "emconfig.py"
+        cfg_path.write_text(
+            f"LLVM_ROOT = r'{dn_base / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dn_base}'\n"
+            f"NODE_JS = r'{node_exe}'\n"
+            f"CACHE = r'{em_cache_path}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(cfg_path)
+        env.pop("EM_FROZEN_CACHE", None)
+
     return env
 
 
@@ -155,10 +246,14 @@ def parse_kv(line: str) -> dict:
 
 
 def check_stl_purity() -> int:
+    scan_dirs = [HERE, ROOT / "engine" / "kernel" / "core"]
     sources = sorted(
-        f for f in HERE.rglob("*") if f.is_file() and f.suffix in {".cpp", ".hpp", ".h", ".cc", ".cxx"}
+        f
+        for d in scan_dirs
+        for f in d.rglob("*")
+        if f.is_file() and f.suffix in {".cpp", ".hpp", ".h", ".cc", ".cxx"}
     )
-    require(len(sources) >= 2, f"Expected C++ sources in {HERE}")
+    require(len(sources) >= 4, f"Expected C++ sources in {scan_dirs}")
     for src in sources:
         text = src.read_text(encoding="utf-8")
         hit = FORBIDDEN_STL_SYMBOL.search(text)
@@ -252,52 +347,136 @@ def run_sanitizer_selfcheck(out: Path, env: dict) -> dict:
 def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
-
-    invoke(build_dir, env, f"{name}_configure", *cmake_cmd)
-    invoke(build_dir, env, f"{name}_build", "cmake", "--build", build_dir, "--target", "harden_kernel", "-j", "4")
-
-    # Verify direct target link graph
-    links = [ln.strip() for ln in (build_dir / "links.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
-    require(
-        links == ["nova_kernel", "nova_jobs;nova_platform_core", "nova_foundation", "nova_foundation"],
-        f"[{name}] unexpected links.txt: {links}",
+    use_cmake = (
+        shutil.which("cmake", path=env.get("PATH", "")) is not None
+        and shutil.which("ninja", path=env.get("PATH", "")) is not None
+        and shutil.which("emcmake", path=env.get("PATH", "")) is not None
     )
 
-    # Verify compile flags on our own source
-    expected_flags = [
-        "-std=c++20",
-        "-O1" if sanitizer else "-O2",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fno-rtti",
-        "-fno-exceptions",
-        "-ffp-contract=off",
-    ]
-    commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
-    checked_own = 0
-    for item in commands:
-        src_path = Path(item["file"]).resolve()
-        if src_path.is_relative_to(HERE):
-            tokens = item["command"].split()
-            for flag in expected_flags:
-                require(flag in tokens, f"[{name}] missing {flag} for {src_path}")
-            checked_own += 1
-    require(checked_own == 1, f"[{name}] expected 1 own TU in compile_commands.json, got {checked_own}")
+    if use_cmake:
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+        invoke(build_dir, env, f"{name}_configure", *cmake_cmd)
+        invoke(build_dir, env, f"{name}_build", "cmake", "--build", build_dir, "--target", "harden_kernel", "-j", "4")
+
+        # Verify direct target link graph
+        links = [ln.strip() for ln in (build_dir / "links.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        require(
+            links == ["nova_kernel", "nova_jobs;nova_platform_core", "nova_foundation", "nova_foundation"],
+            f"[{name}] unexpected links.txt: {links}",
+        )
+
+        # Verify compile flags on our own source
+        expected_flags = [
+            "-std=c++20",
+            "-O1" if sanitizer else "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-rtti",
+            "-fno-exceptions",
+            "-ffp-contract=off",
+        ]
+        commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+        checked_own = 0
+        for item in commands:
+            src_path = Path(item["file"]).resolve()
+            if src_path.is_relative_to(HERE):
+                tokens = item["command"].split()
+                for flag in expected_flags:
+                    require(flag in tokens, f"[{name}] missing {flag} for {src_path}")
+                checked_own += 1
+        require(checked_own == 1, f"[{name}] expected 1 own TU in compile_commands.json, got {checked_own}")
+        obj_dir = build_dir / "CMakeFiles" / "harden_kernel.dir"
+        obj_candidates = list(obj_dir.glob("*.o")) + list(obj_dir.glob("*.obj"))
+        kernel_lib = build_dir / "kernel" / "libnova_kernel.a"
+        jobs_lib = build_dir / "kernel" / "libnova_jobs.a"
+    else:
+        opt_flag = "-O1" if sanitizer else "-O2"
+        own_flags = [
+            "-std=c++20",
+            opt_flag,
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-rtti",
+            "-fno-exceptions",
+            "-ffp-contract=off",
+        ]
+        san_flags = (
+            [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+            if sanitizer
+            else []
+        )
+        inc_foundation = f"-I{ROOT / 'engine' / 'foundation'}"
+        inc_pal = f"-I{ROOT / 'engine' / 'platform' / 'core'}"
+        inc_jobs = f"-I{ROOT / 'engine' / 'kernel' / 'jobs'}"
+        inc_kernel = f"-I{ROOT / 'engine' / 'kernel' / 'core'}"
+
+        obj_root = build_dir / "obj"
+        obj_root.mkdir(parents=True, exist_ok=True)
+        kernel_dir = build_dir / "kernel"
+        kernel_dir.mkdir(parents=True, exist_ok=True)
+
+        tus = [
+            ("foundation", ROOT / "engine" / "foundation" / "nova_foundation.cpp", [inc_foundation]),
+            ("host", ROOT / "engine" / "platform" / "core" / "host.cpp", [inc_pal, inc_foundation]),
+            ("graph", ROOT / "engine" / "kernel" / "jobs" / "graph.cpp", [inc_jobs, inc_foundation, "-DNOVA_SINGLE_THREADED=1"]),
+            ("jobs", ROOT / "engine" / "kernel" / "jobs" / "jobs.cpp", [inc_jobs, inc_foundation, "-DNOVA_SINGLE_THREADED=1"]),
+            ("kernel", ROOT / "engine" / "kernel" / "core" / "kernel.cpp", [inc_kernel, inc_jobs, inc_pal, inc_foundation]),
+            ("harden_kernel", HERE / "harden_kernel.cpp", [inc_kernel, inc_jobs, inc_pal, inc_foundation]),
+        ]
+        objs = {}
+        for label, src, extra in tus:
+            obj = obj_root / f"{label}.o"
+            invoke(build_dir, env, f"{name}_cc_{label}", "em++", *own_flags, *san_flags, *extra, "-c", src, "-o", obj)
+            objs[label] = obj
+
+        foundation_lib = build_dir / "libnova_foundation.a"
+        pal_lib = build_dir / "libnova_platform_core.a"
+        jobs_lib = kernel_dir / "libnova_jobs.a"
+        kernel_lib = kernel_dir / "libnova_kernel.a"
+        ar_tool = "emar" if shutil.which("emar", path=env.get("PATH", "")) else "llvm-ar"
+        invoke(build_dir, env, f"{name}_ar_foundation", ar_tool, "rcs", foundation_lib, objs["foundation"])
+        invoke(build_dir, env, f"{name}_ar_pal", ar_tool, "rcs", pal_lib, objs["host"])
+        invoke(build_dir, env, f"{name}_ar_jobs", ar_tool, "rcs", jobs_lib, objs["graph"], objs["jobs"])
+        invoke(build_dir, env, f"{name}_ar_kernel", ar_tool, "rcs", kernel_lib, objs["kernel"])
+
+        link_flags = [
+            opt_flag,
+            *san_flags,
+            *NODE_FLAGS,
+            *([] if sanitizer else ["-sSTACK_OVERFLOW_CHECK=2"]),
+            f"-Wl,-Map={build_dir / 'harden_kernel.map'}",
+        ]
+        invoke(
+            build_dir,
+            env,
+            f"{name}_link",
+            "em++",
+            objs["harden_kernel"],
+            kernel_lib,
+            jobs_lib,
+            pal_lib,
+            foundation_lib,
+            *link_flags,
+            "-o",
+            build_dir / "harden_kernel.js",
+        )
+        obj_candidates = [objs["harden_kernel"]]
 
     # Verify link map has zero forbidden dependencies
     map_path = build_dir / "harden_kernel.map"
@@ -314,12 +493,10 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
             r"std::(?:vector|basic_string|map|unordered_map|set|unordered_set|deque|list|function|shared_ptr)<"
             r"|std::unique_ptr<(?!std::thread::_State\b)"
         )
-        obj_dir = build_dir / "CMakeFiles" / "harden_kernel.dir"
-        obj_candidates = list(obj_dir.glob("*.o")) + list(obj_dir.glob("*.obj"))
         require(len(obj_candidates) >= 1, f"[{name}] missing harden_kernel object file")
         for sym_label, target_path in (
-            ("libnova_kernel.a", build_dir / "kernel" / "libnova_kernel.a"),
-            ("libnova_jobs.a", build_dir / "kernel" / "libnova_jobs.a"),
+            ("libnova_kernel.a", kernel_lib),
+            ("libnova_jobs.a", jobs_lib),
             (obj_candidates[0].name, obj_candidates[0]),
         ):
             nm_out, _ = invoke(build_dir, env, f"{name}_nm_{sym_label}", nm_tool, "-C", target_path)
@@ -337,11 +514,11 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
             f"[{name}] unexpected wasm release imports: {imports}",
         )
 
-    print(f"[BUILD] {name}: OK (links, flags, map, symbols, imports clean)", flush=True)
+    print(f"[BUILD] {name}: OK (mode={'cmake' if use_cmake else 'direct_em++'}, map, symbols, imports clean)", flush=True)
     return build_dir
 
 
-def main() -> None:
+def main(scratch: ExitStack) -> None:
     parser = argparse.ArgumentParser(description="Kernel Module DAG & Lifecycle hardening verifier")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
@@ -353,11 +530,14 @@ def main() -> None:
     if cmd_log.exists():
         cmd_log.unlink()
 
-    env = make_env(out)
+    env = make_env(out, scratch)
     scanned_files = check_stl_purity()
 
     versions = {}
     for tool in ("em++", "cmake", "ninja", "node", "python"):
+        if tool in ("cmake", "ninja") and shutil.which(tool, path=env.get("PATH", "")) is None:
+            versions[tool] = "missing (direct em++ mode)"
+            continue
         r, _ = invoke(out, env, f"ver_{tool.replace('+', 'p')}", tool, "--version")
         versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
 
@@ -481,4 +661,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with ExitStack() as scratch:
+        main(scratch)

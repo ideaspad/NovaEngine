@@ -28,6 +28,7 @@ public:
     nova::rhi::SurfaceState State() const noexcept override { return m_state; }
     nova::rhi::Format PreferredFormat() const noexcept override { return nova::rhi::Format::RGBA8Unorm; }
     void Recover() noexcept override { m_state = nova::rhi::SurfaceState::Active; }
+    void Resize(nova::rhi::u32 w, nova::rhi::u32 h) noexcept { m_extent = {w, h}; }
 private:
     nova::rhi::Extent2D m_extent{};
     nova::rhi::SurfaceState m_state = nova::rhi::SurfaceState::Active;
@@ -126,6 +127,12 @@ int main() {
         r8Up.width = 65;
         r8Up.height = 37;
         Check(dev.WriteTexturePixels(r8Up, r8Pixels.AsSpan()).IsOk(), "upload_r8_odd");
+        auto invalidUpload = r8Up;
+        invalidUpload.originX = UINT32_MAX;
+        Check(!dev.WriteTexturePixels(invalidUpload, r8Pixels.AsSpan()), "reject_wraparound_texture_write");
+        invalidUpload = r8Up;
+        invalidUpload.mipLevel = 32;
+        Check(!dev.WriteTexturePixels(invalidUpload, r8Pixels.AsSpan()), "reject_invalid_upload_level");
         Check(dev.LastUnpackAlignment() == 1u, "r8_odd_unpack_alignment_1");
 
         TextureDesc colorDesc{};
@@ -333,8 +340,41 @@ int main() {
 
         auto imgRes = dev.AcquireNextImage(swRes.Value());
         Check(imgRes.IsOk(), "acquire_swapchain");
-        Check(dev.Present(swRes.Value(), imgRes.Value(), tokRes.Value()).IsOk(), "present_ok");
+        auto clearImage = [&](const SwapchainImage& image) {
+            CommandEncoder frame;
+            Check(frame.Initialize(dev, alloc).IsOk(), "image_encoder_init");
+            RenderPassColorAttachment target{};
+            target.view = image.view;
+            target.loadOp = LoadOp::Clear;
+            target.storeOp = StoreOp::Store;
+            target.clearValue = {0.2f, 0.4f, 0.6f, 1.0f};
+            RenderPassDesc pass{};
+            pass.colorAttachments = Span<const RenderPassColorAttachment>(&target, 1);
+            Check(frame.BeginRenderPass(pass).IsOk() && frame.EndRenderPass().IsOk(), "encode_image_clear");
+            auto cb = frame.Finish();
+            Check(cb.IsOk(), "finish_image_clear");
+            auto rendered = dev.Submit(cb.Value());
+            Check(rendered.IsOk(), "submit_image_clear");
+            return rendered.Value();
+        };
+        Check(!dev.Present(swRes.Value(), imgRes.Value(), tokRes.Value()), "reject_unrelated_token");
+        const SubmissionToken frameToken = clearImage(imgRes.Value());
+        Check(!dev.IsComplete(frameToken), "not_complete_before_poll");
+        SubmissionToken badToken = frameToken;
+        ++badToken.epoch;
+        Check(!dev.Present(swRes.Value(), imgRes.Value(), badToken), "reject_stale_epoch");
+        badToken = frameToken;
+        ++badToken.value;
+        Check(!dev.Present(swRes.Value(), imgRes.Value(), badToken), "reject_future_token");
+        auto badImage = imgRes.Value();
+        badImage.view = colorViewRes.Value();
+        Check(!dev.Present(swRes.Value(), badImage, frameToken), "reject_other_view");
+        Check(dev.GetStateCacheStats().swapBuffersCalls == 0, "bad_present_no_swap");
+        Check(dev.Present(swRes.Value(), imgRes.Value(), frameToken).IsOk(), "present_ok");
+        Check(!dev.Present(swRes.Value(), imgRes.Value(), frameToken), "reject_double_present");
         Check(dev.GetStateCacheStats().swapBuffersCalls == 1, "swap_buffers_called");
+        dev.Poll();
+        Check(dev.IsComplete(frameToken), "poll_retires_submission");
 
         Check(dev.ResizeSurface(0, 0).IsOk(), "resize_0x0_pause");
         Check(dev.GetContextInfo().surfaceSuspended, "suspended_on_0x0");
@@ -342,13 +382,26 @@ int main() {
         auto img2 = dev.AcquireNextImage(swRes.Value());
         Check(img2.IsOk(), "acquire_2");
         Check(!dev.Present(swRes.Value(), img2.Value(), tokRes.Value()).IsOk(), "present_rejected_while_suspended");
+        Check(!dev.Submit(cbRes.Value()), "submit_rejected_while_suspended");
 
         int fakeWindowSentinel = 42;
         Check(dev.ResumeSurface(&fakeWindowSentinel, 2400, 1080).IsOk(), "resume_surface_landscape");
         Check(!dev.GetContextInfo().surfaceSuspended && dev.GetContextInfo().surfaceWidth == 2400 &&
                       dev.GetContextInfo().surfaceHeight == 1080,
               "resumed_landscape_dims");
-        Check(dev.Present(swRes.Value(), img2.Value(), tokRes.Value()).IsOk(), "present_after_resume_ok");
+        Check(!dev.Present(swRes.Value(), img2.Value(), tokRes.Value()), "reject_pre_rotation_image");
+        surf.Resize(2400, 1080);
+        Check(!dev.ReconfigureSwapchain(swRes.Value(), 2400, 1080), "acquired_image_blocks_reconfigure");
+        const SubmissionToken beforeResize = clearImage(img2.Value());
+        const auto stale = dev.Present(swRes.Value(), img2.Value(), beforeResize);
+        Check(!stale && stale.GetError().code == ErrorCode::SurfaceLost, "release_mismatched_extent");
+        Check(dev.GetStateCacheStats().swapBuffersCalls == 1, "rotation_no_stale_swap");
+        Check(dev.ReconfigureSwapchain(swRes.Value(), 2400, 1080).IsOk(), "reconfigure_after_rotation");
+        auto img3 = dev.AcquireNextImage(swRes.Value());
+        Check(img3.IsOk(), "acquire_landscape");
+        const SubmissionToken resumed = clearImage(img3.Value());
+        Check(dev.Present(swRes.Value(), img3.Value(), resumed).IsOk(), "present_after_resume_ok");
+        Check(dev.GetStateCacheStats().swapBuffersCalls == 2, "resume_one_swap");
 
         Check(dev.WaitIdle().IsOk(), "wait_idle_ok");
 

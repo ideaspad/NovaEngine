@@ -3,7 +3,10 @@
   "gameId": "com.novaengine.authoringfixture2d",
   "channel": "local-qa",
   "buildIdentity": "nova-m4-authoring-fixture-v1",
+  "simulationMode": "script-driven",
+  "entryScript": "scripts/runtime.das",
   "requiredProjectFiles": [
+    "scripts/runtime.das",
     "scripts/game.das",
     "assets/level1.json",
     "ui/hud.rml",
@@ -39,40 +42,6 @@
   "gpuVendorId": 4318,
   "deviceId": 9999,
   "driverVersion": "560.70.0",
-  "requiredShaderVariants": [
-    "sprite_default",
-    "sdf_text_default"
-  ],
-  "shaderVariants": [
-    {
-      "variantKey": "sprite_default",
-      "backend": "Vulkan",
-      "compiled": true,
-      "binaryHash": "1111111111111111111111111111111111111111111111111111111111111111",
-      "tier": "bootstrap"
-    },
-    {
-      "variantKey": "sdf_text_default",
-      "backend": "Vulkan",
-      "compiled": true,
-      "binaryHash": "2222222222222222222222222222222222222222222222222222222222222222",
-      "tier": "bootstrap"
-    },
-    {
-      "variantKey": "sprite_default",
-      "backend": "WebGL2",
-      "compiled": true,
-      "binaryHash": "3333333333333333333333333333333333333333333333333333333333333333",
-      "tier": "bootstrap"
-    },
-    {
-      "variantKey": "sdf_text_default",
-      "backend": "WebGL2",
-      "compiled": true,
-      "binaryHash": "4444444444444444444444444444444444444444444444444444444444444444",
-      "tier": "bootstrap"
-    }
-  ],
   "thirdPartyLicenses": [
     {
       "name": "nova_foundation",

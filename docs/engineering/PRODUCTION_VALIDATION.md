@@ -21,7 +21,7 @@
 | --- | --- |
 | 桌面浏览器（Web） | 从实际发布目录加载 Web 包，校验内容摘要。记录浏览器、GPU 和 WebGL2 能力，验证真实呈现、中文首击、资源替换、丢失上下文后的首帧与下次操作。无头浏览器回读不能证明实际呈现。 |
 | 移动浏览器（Web） | 在预登记的真机浏览器（Android/iOS）运行同一 Web 包，逐机记录系统、浏览器、GPU、DPR 和安全区。检查触屏命中、中文输入、旋转、前后台恢复、内存压力与重开。桌面仿真不能替代。 |
-| Windows Native | 正式游戏交付与开发验证目标（待按 [ADR-0024](../adr/0024-four-platform-delivery.md) 重建运行壳、Win32 Vulkan Surface、字形与导出）。验证正式可执行包、窗口/DPI 缩放、键鼠手柄、中文命中、设备丢失恢复与 30 分钟长稳。 |
+| Windows Native | 正式游戏交付与开发验证目标（待按 [ADR-0024](../adr/0024-four-platform-delivery.md) 与 [ADR-0026](../adr/0026-native-graphics.md) 落地 Direct3D 12 后端、`shells/windows_dx12/`、DXGI Flip Model 表面、字形与导出）。验证正式可执行包、窗口/DPI 缩放、键鼠手柄、中文命中、设备丢失恢复与 30 分钟长稳。 |
 | Android Native | 正式游戏交付与开发验证目标。补齐正式 APK/AAB 编译签名导出后，在物理真机分别验证 GLES3 与 Android Vulkan、中文触控、安全区、旋转、前后台与 30 分钟长稳；按[同机对照方法](../platform.md)与移动浏览器分列留证，互不替代。 |
 | iOS Native | 正式游戏交付与开发验证目标（待按 [ADR-0024](../adr/0024-four-platform-delivery.md) 落地运行壳、图形后端、CoreText 字体桥与正式 IPA 导出）。在物理 iOS 真机验证触控、中文输入、安全区、旋转、前后台与 30 分钟长稳。 |
 | 本地工程对照 | Node/WASM 与无头执行仅对照实际启用的状态和逻辑，不替代四平台真实图形与真机验收。 |

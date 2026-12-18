@@ -28,6 +28,12 @@ struct Metrics {
     uint64_t emptyWakes = 0;
     unsigned completion[kMaxNodes]{};
 };
+struct Chunk {
+    unsigned start = 0;
+    unsigned count = 0;
+};
+using RangeWork = Result<void> (*)(void*, Chunk);
+
 // The owner submits and drains one graph at a time. Workers borrow context until Wait.
 // Work writes isolated candidates. Release runs once per claim, including failed claims.
 class JobSystem {
@@ -60,6 +66,8 @@ public:
 
 private:
     friend class Batch;
+    friend Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, RangeWork work,
+                                         void* context, unsigned grain);
     struct Pool;
     Unique<Pool> m_pool;
     Plan m_plan;
@@ -70,11 +78,12 @@ private:
     Release m_release = nullptr;
     void* m_context = nullptr;
     FixedArray<Error, kMaxNodes> m_errors;
-    std::atomic<unsigned> m_remaining{0};
-    std::atomic<unsigned> m_dependencies[kMaxNodes]{};
+    unsigned m_dependencies[kMaxNodes]{};
+    unsigned m_remaining = 0;
     unsigned m_workers = 0;
     unsigned m_ready = 0;
     unsigned m_running = 0;
+    std::atomic<bool> m_abortRequested{true};
     bool m_active = false;
     bool m_started = false;
     bool m_closed = false;
@@ -87,10 +96,14 @@ private:
     void Worker(unsigned index);
 };
 
-struct Chunk {
-    unsigned start = 0;
-    unsigned count = 0;
-};
+// Zero-allocation, zero-Fact-sort synchronous parallel range execution.
+// Empty ranges (count == 0) return Ok after state/argument validation.
+// Inline mode (jobs.Workers() == 0) executes chunks directly without Fact staging/sorting or queue overhead.
+// Multi-worker mode (jobs.Workers() > 0) dispatches waves of up to kMaxNodes chunks via Submit + Wait.
+// Non-zero error.position returned by work is preserved; zero position defaults to global chunk index.
+[[nodiscard]] Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, RangeWork work,
+                                            void* context, unsigned grain = 256);
+
 struct Fact {
     uint64_t tick = 0;
     uint32_t phase = 0;
@@ -98,7 +111,7 @@ struct Fact {
     uint64_t sourceKey = 0;
     uint32_t ordinal = 0;
     bool operator==(const Fact&) const = default;
-    bool Before(const Fact& other) const;
+    [[nodiscard]] bool Before(const Fact& other) const;
 };
 struct Output {
     uint32_t value = 0;

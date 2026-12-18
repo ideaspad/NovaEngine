@@ -30,8 +30,11 @@ struct AllocationGate {
     AllocatorContext Context() noexcept {
         return {this, [](void* state, size_t bytes, size_t alignment) noexcept -> void* {
                     auto& gate = *static_cast<AllocationGate*>(state);
-                    if (gate.failAt && --gate.failAt == 0) {
-                        return nullptr;
+                    if (gate.failAt != 0u) {
+                        --gate.failAt;
+                        if (gate.failAt == 0u) {
+                            return nullptr;
+                        }
                     }
                     return gate.backing.AllocateRaw(bytes, alignment);
                 },

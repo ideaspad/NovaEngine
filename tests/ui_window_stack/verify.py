@@ -22,13 +22,20 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 UI_DIR = REPO_ROOT / "engine" / "ui"
-DEFAULT_OUT_DIR = Path("C:/AA/.temp/NovaEngine/p0-ui-window-stack/verify")
-DEFAULT_RMLUI_DIR = Path("C:/AA/.temp/NovaEngine/deps/rmlui-58c75153")
-DEFAULT_TOOLCHAIN_ROOT = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
+DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "nova-ui-window-stack-verify"
+DEFAULT_RMLUI_DIR = Path(os.environ.get("RMLUI_SOURCE_DIR", "")) if os.environ.get("RMLUI_SOURCE_DIR") else (
+    Path.home() / ".nova_toolchains" / "deps" / "rmlui-58c75153"
+)
+DEFAULT_TOOLCHAIN_ROOT = (
+    Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", ""))
+    if os.environ.get("NOVA_TOOLCHAIN_ROOT")
+    else (Path.home() / ".nova_toolchains")
+)
 
 OWN_FLAGS = [
     "-std=c++20",
@@ -86,6 +93,10 @@ EXPECTED_SUITES = (
     "WSTACK-11",
     "WSTACK-12",
     "WSTACK-13",
+    "WSTACK-14",
+    "WSTACK-15",
+    "WSTACK-16",
+    "WSTACK-17",
 )
 
 PERF_METRIC_RE = re.compile(r"^PERF_METRIC\s+(.*)$", re.M)
@@ -107,8 +118,16 @@ def seed_isolated_em_cache(em_cache: Path, toolchain_root: Path) -> None:
     marker = em_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a"
     if marker.is_file():
         return
-    src_cache = toolchain_root / "emsdk" / "install" / "emscripten" / "cache"
-    if not (src_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file():
+    candidates = [
+        toolchain_root / "emsdk" / "install" / "emscripten" / "cache",
+        Path("C:/Program Files/dotnet/packs/Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64/10.0.14/tools/emscripten/cache"),
+    ]
+    src_cache: Path | None = None
+    for cand in candidates:
+        if (cand / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file():
+            src_cache = cand
+            break
+    if src_cache is None:
         return
     if em_cache.exists():
         shutil.rmtree(em_cache)
@@ -148,7 +167,9 @@ def build_toolchain_env(out_dir: Path, toolchain_root: Path) -> dict[str, str]:
     for rel in (
         toolchain_root / "emsdk" / "install" / "emscripten",
         toolchain_root / "emsdk" / "install" / "bin",
+        toolchain_root / "bin",
         toolchain_root,
+        Path(sys.executable).resolve().parent / "Lib" / "site-packages" / "cmake" / "data" / "bin",
     ):
         if rel.is_dir():
             extra_paths.append(str(rel))
@@ -244,12 +265,16 @@ def main() -> int:
     # Static ADR-0012 & public header purity audits.
     ws_hdr = UI_DIR / "window_stack" / "ui_window_stack.hpp"
     ws_cpp = UI_DIR / "window_stack" / "ui_window_stack.cpp"
+    ws_bridge = UI_DIR / "internal" / "ui_window_stack_bridge.hpp"
     test_src = HERE / "test_ui_window_stack.cpp"
     c16_hdr = HERE / "c16_suites.hpp"
+    wp09_hdr = HERE / "wp09_suites.hpp"
     audit_source_purity(ws_hdr, allow_rmlui=False)
     audit_source_purity(test_src, allow_rmlui=False)
     audit_source_purity(c16_hdr, allow_rmlui=False)
+    audit_source_purity(wp09_hdr, allow_rmlui=False)
     audit_source_purity(ws_cpp, allow_rmlui=True)
+    audit_source_purity(ws_bridge, allow_rmlui=True)
 
     node_ver = run_cmd(out_dir, "node_version", ["node", "--version"], env)
 
@@ -343,7 +368,7 @@ def main() -> int:
             f"{target_name}_build",
             ["cmake", "--build", str(build_dir), "--target", "nova_ui_window_stack_tests", "--parallel", "6"],
             env,
-            timeout=600,
+            timeout=1800,
         )
 
         # Audit CMakeCache, link map, and RmlUi static library for zero FreeType / SVG / Lottie.

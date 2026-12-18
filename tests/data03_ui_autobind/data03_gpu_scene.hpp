@@ -503,7 +503,6 @@ public:
             return step;
         }
 
-        const bool bottomLeft = (m_device->GetBackendType() == rhi::BackendType::WebGL2);
         const float invHalfW = 2.0f / static_cast<float>(kWidth);
         const float invHalfH = 2.0f / static_cast<float>(kHeight);
 
@@ -538,7 +537,7 @@ public:
                     g.x = v.x * invHalfW - 1.0f;
                     g.y = 1.0f - v.y * invHalfH;
                     g.u = v.u;
-                    g.v = bottomLeft ? (1.0f - v.v) : v.v;
+                    g.v = v.v;
                     g.r = static_cast<float>(render::UnpackColorR(v.colorRGBA)) / 255.0f;
                     g.g = static_cast<float>(render::UnpackColorG(v.colorRGBA)) / 255.0f;
                     g.b = static_cast<float>(render::UnpackColorB(v.colorRGBA)) / 255.0f;

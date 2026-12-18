@@ -59,7 +59,28 @@ void AllocatorInjectionAndCrossContext(TestContext& context) {
     NOVA_CHECK(context, customBlock != nullptr);
     NOVA_CHECK(context, custom.ActiveBlocks() == 1 && custom.ActiveBytes() == 48);
     NOVA_CHECK(context, ctxC.DeallocateRaw(customBlock, 48, 8));
-    NOVA_CHECK(context, custom.ActiveBlocks() == 0 && custom.ActiveBytes() == 0);
+    {
+        // Verify HeapAllocator rejects forged/zeroed magic headers without touching live count,
+        // and wrong size/alignment rejection leaves header intact for subsequent valid deallocation.
+        HeapAllocator magicAlloc;
+        AllocatorContext magicCtx = magicAlloc.Context();
+        void* liveBlock = magicCtx.AllocateRaw(64, 16);
+        NOVA_CHECK(context, liveBlock != nullptr && magicAlloc.ActiveCount() == 1);
+        NOVA_CHECK(context, !magicCtx.DeallocateRaw(liveBlock, 32, 16));
+        NOVA_CHECK(context, !magicCtx.DeallocateRaw(liveBlock, 64, 32));
+        NOVA_CHECK(context, magicAlloc.InvalidDeallocationCount() == 2 && magicAlloc.ActiveCount() == 1);
+        NOVA_CHECK(context, magicCtx.DeallocateRaw(liveBlock, 64, 16));
+        NOVA_CHECK(context, magicAlloc.ActiveCount() == 0 && magicAlloc.TotalDeallocationCount() == 1);
+
+        alignas(64) unsigned char zeroedBuffer[128]{};
+        void* forgedPtr = static_cast<void*>(zeroedBuffer + 64);
+        const uint64_t invalidBefore = magicAlloc.InvalidDeallocationCount();
+        NOVA_CHECK(context, !magicCtx.DeallocateRaw(forgedPtr, 16, 16));
+        NOVA_CHECK(context, !magicCtx.DeallocateRaw(reinterpret_cast<void*>(static_cast<uintptr_t>(1)), 16, 16));
+        NOVA_CHECK(context, !magicCtx.DeallocateRaw(static_cast<void*>(zeroedBuffer + 65), 16, 16));
+        NOVA_CHECK(context, magicAlloc.InvalidDeallocationCount() == invalidBefore + 3);
+        NOVA_CHECK(context, magicAlloc.ActiveCount() == 0);
+    }
 }
 
 void CapacityAndAlignmentChecks(TestContext& context) {
@@ -87,12 +108,12 @@ void CapacityAndAlignmentChecks(TestContext& context) {
     bytes = 999;
     NOVA_CHECK(context, !CheckByteSize(SIZE_MAX, 2, bytes) && bytes == 999);
     size_t overflowOut = 999;
-    if (sizeof(size_t) == 4) {
+    if constexpr (sizeof(size_t) == 4) {
         NOVA_CHECK(context, !CheckByteSize(static_cast<size_t>(1) << 31, 4, overflowOut));
         NOVA_CHECK(context, overflowOut == 999);
     } else {
         NOVA_CHECK(context, CheckByteSize(static_cast<size_t>(1) << 31, 4, overflowOut));
-        NOVA_CHECK(context, overflowOut == (static_cast<size_t>(1) << 33));
+        NOVA_CHECK(context, overflowOut == (UINT64_C(1) << 33));
     }
     size_t aligned = 0;
     NOVA_CHECK(context, AlignUpChecked(193, 64, aligned) && aligned == 256);
@@ -178,6 +199,10 @@ void LinearArena193ByteExample(TestContext& context) {
 }
 
 void PagedPoolGenerationalTickets(TestContext& context) {
+    // Footprint checks (RFC-0012 WP-01): Unique<T> = 4 pointers, SharedCount = 4 bytes.
+    static_assert(sizeof(Unique<Counted>) == 4 * sizeof(void*), "Unique<T> must stay compact (4 pointers)");
+    static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>), "SharedCount must be a single 32-bit atomic");
+
     Counted::ResetLive();
     TestAllocator allocator;
     {
@@ -247,6 +272,10 @@ void PagedPoolCrossPoolIsolation(TestContext& context) {
     static_assert(sizeof(DefaultTicket) == 8, "Default PagedPool::Ticket must remain 8 bytes");
     static_assert(alignof(DefaultTicket) == 4, "Default PagedPool::Ticket alignment must remain 4");
     static_assert(std::is_trivially_copyable_v<DefaultTicket>, "PagedPool::Ticket must be trivially copyable");
+
+    // Footprint checks (RFC-0012 WP-01): Unique<T> = 4 pointers, SharedCount = 4 bytes.
+    static_assert(sizeof(Unique<Counted>) == 4 * sizeof(void*), "Unique<T> must stay compact (4 pointers)");
+    static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>), "SharedCount must be a single 32-bit atomic");
 
     Counted::ResetLive();
     TestAllocator allocator;
@@ -443,6 +472,10 @@ void SlabSizeClassesAndWrongFree(TestContext& context) {
 }
 
 void UniqueOwnership(TestContext& context) {
+    // Footprint checks (RFC-0012 WP-01): Unique<T> = 4 pointers, SharedCount = 4 bytes.
+    static_assert(sizeof(Unique<Counted>) == 4 * sizeof(void*), "Unique<T> must stay compact (4 pointers)");
+    static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>), "SharedCount must be a single 32-bit atomic");
+
     Counted::ResetLive();
     TestAllocator allocator;
     {
@@ -486,6 +519,10 @@ void UniqueOwnership(TestContext& context) {
 }
 
 void SharedFinalReaderAndDoubleRelease(TestContext& context) {
+    // Footprint checks (RFC-0012 WP-01): Unique<T> = 4 pointers, SharedCount = 4 bytes.
+    static_assert(sizeof(Unique<Counted>) == 4 * sizeof(void*), "Unique<T> must stay compact (4 pointers)");
+    static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>), "SharedCount must be a single 32-bit atomic");
+
     Counted::ResetLive();
     TestAllocator allocator;
     {
@@ -501,7 +538,6 @@ void SharedFinalReaderAndDoubleRelease(TestContext& context) {
         NOVA_CHECK(context, Counted::live == 1 && second.UseCount() == 1);
         Shared<Counted> third = std::move(second);
         NOVA_CHECK(context, !second.IsValid() && third.UseCount() == 1 && Counted::live == 1);
-        NOVA_CHECK(context, third.DoubleReleaseCount() == 0);
         third = Shared<Counted>();
         NOVA_CHECK(context, Counted::live == 0 && allocator.ActiveBlocks() == 0);
 
@@ -528,10 +564,16 @@ void SharedFinalReaderAndDoubleRelease(TestContext& context) {
         NOVA_CHECK(context, count.TryRelease() == RefReleaseResult::DroppedToZero);
         NOVA_CHECK(context, count.Count() == 0);
         NOVA_CHECK(context, count.TryRelease() == RefReleaseResult::DoubleRelease);
-        NOVA_CHECK(context, count.DoubleReleaseCount() == 1);
         NOVA_CHECK(context, !count.TryRetain());
-        NOVA_CHECK(context, count.DoubleRetainCount() == 1);
         NOVA_CHECK(context, count.Count() == 0);
+    }
+    {
+        SharedCount maxCount(UINT32_MAX);
+        NOVA_CHECK(context, maxCount.Count() == UINT32_MAX);
+        NOVA_CHECK(context, !maxCount.TryRetain());
+        NOVA_CHECK(context, maxCount.Count() == UINT32_MAX);
+        NOVA_CHECK(context, maxCount.TryRelease() == RefReleaseResult::NotLast);
+        NOVA_CHECK(context, maxCount.Count() == UINT32_MAX - 1u);
     }
     {
         SharedCount count(2);
@@ -651,6 +693,135 @@ void LeaseFrameAndCrossFrame(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+struct UniqueChainNode {
+    inline static int live = 0;
+    inline static int destroyOrder[8]{};
+    inline static int destroyCount = 0;
+
+    int id = 0;
+    Unique<UniqueChainNode> child;
+
+    explicit UniqueChainNode(int value) noexcept : id(value) { ++live; }
+    ~UniqueChainNode() {
+        if (destroyCount < 8) {
+            destroyOrder[destroyCount++] = id;
+        }
+        --live;
+    }
+};
+
+struct SharedChainNode {
+    inline static int live = 0;
+    inline static int destroyOrder[8]{};
+    inline static int destroyCount = 0;
+
+    int id = 0;
+    Shared<SharedChainNode> child;
+
+    explicit SharedChainNode(int value) noexcept : id(value) { ++live; }
+    ~SharedChainNode() {
+        if (destroyCount < 8) {
+            destroyOrder[destroyCount++] = id;
+        }
+        --live;
+    }
+};
+
+struct ConstPayload {
+    const int id;
+    int mutableTag;
+    ConstPayload(int inId, int inTag) noexcept : id(inId), mutableTag(inTag) {}
+};
+
+void OwnershipSelfNestedAssignmentAndLaunder(TestContext& context) {
+    TestAllocator allocator;
+    // 1. Unique<T> self-nested move assignment: root = std::move(root->child)
+    UniqueChainNode::live = 0;
+    UniqueChainNode::destroyCount = 0;
+    {
+        Unique<UniqueChainNode> root = MakeUnique<UniqueChainNode>(allocator.Context(), 1);
+        NOVA_CHECK(context, static_cast<bool>(root));
+        root->child = MakeUnique<UniqueChainNode>(allocator.Context(), 2);
+        root->child->child = MakeUnique<UniqueChainNode>(allocator.Context(), 3);
+        NOVA_CHECK(context, UniqueChainNode::live == 3);
+
+        // Assign direct child into root; old root(1) must be destroyed AFTER moving child(2) out.
+        root = std::move(root->child);
+        NOVA_CHECK(context, static_cast<bool>(root) && root->id == 2);
+        NOVA_CHECK(context, UniqueChainNode::live == 2);
+        NOVA_CHECK(context, UniqueChainNode::destroyCount == 1 && UniqueChainNode::destroyOrder[0] == 1);
+
+        // Assign nested grandchild into root.
+        root = std::move(root->child);
+        NOVA_CHECK(context, static_cast<bool>(root) && root->id == 3 && !root->child);
+        NOVA_CHECK(context, UniqueChainNode::live == 1);
+        NOVA_CHECK(context, UniqueChainNode::destroyCount == 2 && UniqueChainNode::destroyOrder[1] == 2);
+
+        // Direct self-move must remain a safe no-op.
+        Unique<UniqueChainNode>& alias = root;
+        root = std::move(alias);
+        NOVA_CHECK(context, static_cast<bool>(root) && root->id == 3 && UniqueChainNode::live == 1);
+    }
+    NOVA_CHECK(context, UniqueChainNode::live == 0 && UniqueChainNode::destroyCount == 3 &&
+                            UniqueChainNode::destroyOrder[2] == 3);
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+
+    // 2. Shared<T> self-nested copy assignment: root = root->child
+    SharedChainNode::live = 0;
+    SharedChainNode::destroyCount = 0;
+    {
+        Shared<SharedChainNode> root = MakeShared<SharedChainNode>(allocator.Context(), 10);
+        NOVA_CHECK(context, root.IsValid());
+        root->child = MakeShared<SharedChainNode>(allocator.Context(), 20);
+        root->child->child = MakeShared<SharedChainNode>(allocator.Context(), 30);
+        NOVA_CHECK(context, SharedChainNode::live == 3 && root.UseCount() == 1);
+
+        root = root->child;
+        NOVA_CHECK(context, root.IsValid() && root->id == 20 && root.UseCount() == 1);
+        NOVA_CHECK(context, SharedChainNode::live == 2);
+        NOVA_CHECK(context, SharedChainNode::destroyCount == 1 && SharedChainNode::destroyOrder[0] == 10);
+
+        // 3. Shared<T> self-nested move assignment: root = std::move(root->child)
+        root = std::move(root->child);
+        NOVA_CHECK(context, root.IsValid() && root->id == 30 && root.UseCount() == 1 && !root->child.IsValid());
+        NOVA_CHECK(context, SharedChainNode::live == 1);
+        NOVA_CHECK(context, SharedChainNode::destroyCount == 2 && SharedChainNode::destroyOrder[1] == 20);
+
+        // Self copy/move assignments must be safe no-ops.
+        Shared<SharedChainNode>& alias = root;
+        root = alias;
+        NOVA_CHECK(context, root.IsValid() && root->id == 30 && root.UseCount() == 1);
+        root = std::move(alias);
+        NOVA_CHECK(context, root.IsValid() && root->id == 30 && root.UseCount() == 1);
+    }
+    NOVA_CHECK(context, SharedChainNode::live == 0 && SharedChainNode::destroyCount == 3 &&
+                            SharedChainNode::destroyOrder[2] == 30);
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+
+    // 4. std::launder storage reuse with const members in PagedPool and Shared<T>
+    {
+        PagedPool<ConstPayload> pool(allocator.Context());
+        PagedPool<ConstPayload>::Ticket t1{};
+        ConstPayload* p1 = pool.AcquireWith(t1, 101, 1);
+        NOVA_CHECK(context, p1 != nullptr && p1->id == 101 && p1->mutableTag == 1);
+        NOVA_CHECK(context, pool.Resolve(t1) == p1 && pool.Resolve(t1)->id == 101);
+        NOVA_CHECK(context, pool.Release(t1));
+
+        PagedPool<ConstPayload>::Ticket t2{};
+        ConstPayload* p2 = pool.AcquireWith(t2, 202, 2);
+        NOVA_CHECK(context, p2 != nullptr && t2.index == t1.index && t2.generation == 2);
+        NOVA_CHECK(context, p2->id == 202 && p2->mutableTag == 2);
+        const PagedPool<ConstPayload>& constPool = pool;
+        const ConstPayload* resolved = constPool.Resolve(t2);
+        NOVA_CHECK(context, resolved != nullptr && resolved->id == 202 && resolved->mutableTag == 2);
+        NOVA_CHECK(context, pool.Release(t2));
+
+        Shared<ConstPayload> sharedConst = MakeShared<ConstPayload>(allocator.Context(), 303, 3);
+        NOVA_CHECK(context, sharedConst.IsValid() && sharedConst->id == 303 && sharedConst->mutableTag == 3);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunMemoryTests(TestContext& context) {
@@ -662,6 +833,7 @@ void RunMemoryTests(TestContext& context) {
     RunCase(context, "MEM-05 slab classes and wrong-size free rejection", SlabSizeClassesAndWrongFree);
     RunCase(context, "MEM-06 unique/shared release and double-release detection", SharedFinalReaderAndDoubleRelease);
     RunCase(context, "MEM-06 unique move-only ownership", UniqueOwnership);
+    RunCase(context, "MEM-06b self-nested assignment UAF and launder reuse", OwnershipSelfNestedAssignmentAndLaunder);
     RunCase(context, "MEM-07 frame and cross-frame lease tokens", LeaseFrameAndCrossFrame);
 }
 

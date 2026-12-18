@@ -414,6 +414,96 @@
         ' capture_cleared_delta=' + (captureAfterCancel - captureBeforeCancel) +
         ' up_after_cancel=' + upAfterCancel + ' clicks_after_cancel=' + clicksAfterCancel);
 
+    // ------------------------------------------------------------------
+    // WP-05 / G04 / G15 hardening: W3C keys, wheel, multitouch, blur & lifecycle
+    // ------------------------------------------------------------------
+    const SUSPEND = bridge.SUSPEND_REASON;
+    const MOD = bridge.MODIFIER_BITS;
+    const curRev = module._nova_web_shell_surface_revision();
+
+    // W3C keys + modifiers (KeyP must NOT hijack pause!)
+    const keyW = bridge.resolveW3cKeyCode('KeyW');
+    const keyP = bridge.resolveW3cKeyCode('KeyP');
+    const shiftL = bridge.resolveW3cKeyCode('ShiftLeft');
+    const keyDownW = module._nova_web_key_down(keyW, 0, MOD.SHIFT);
+    const keyDownP = module._nova_web_key_down(keyP, 0, MOD.NONE);
+    const keyDownShift = module._nova_web_key_down(shiftL, 0, MOD.SHIFT);
+    const heldBeforeBlur = module._nova_web_key_held_count();
+    const keyPNoPause = module._nova_web_shell_is_manual_paused() === 0 && module._nova_web_key_is_held(keyP) === 1;
+
+    // Blur releases all held keys & modifiers; overlapping Hidden keeps host blocked until both clear.
+    module._nova_web_shell_set_suspend_reason(SUSPEND.BLUR, 1);
+    const heldAfterBlur = module._nova_web_key_held_count();
+    const modsAfterBlur = module._nova_web_active_modifiers();
+    const blockedOnBlur = module._nova_web_shell_is_host_blocked() === 1 && module._nova_web_shell_can_accept_input() === 0;
+    module._nova_web_shell_set_suspend_reason(SUSPEND.HIDDEN, 1);
+    module._nova_web_shell_set_suspend_reason(SUSPEND.BLUR, 0);
+    const stillBlockedWithHidden = module._nova_web_shell_is_host_blocked() === 1;
+    module._nova_web_shell_set_suspend_reason(SUSPEND.HIDDEN, 0);
+    const resumedCleanly = module._nova_web_shell_is_host_blocked() === 0 && module._nova_web_shell_can_accept_input() === 1;
+    // First key press after blur/focus must succeed immediately (no Alt-Tab swallow).
+    const firstKeyAfterFocus = module._nova_web_key_down(keyW, 0, MOD.NONE);
+    module._nova_web_key_up(keyW, MOD.NONE);
+
+    // Wheel with valid and stale surface revision.
+    const wheelOk = module._nova_web_wheel(0.0, -120.0, 200.0, 300.0, MOD.CTRL, curRev);
+    const wheelStale = module._nova_web_wheel(0.0, 60.0, 200.0, 300.0, MOD.NONE, curRev - 1);
+    const wheelDeltaY = module._nova_web_wheel_last_y();
+
+    // 2-finger multitouch + pointercancel non-sticking.
+    const t1Down = module._nova_web_touch_down(101, 150.0, 200.0, curRev);
+    const t2Down = module._nova_web_touch_down(102, 400.0, 350.0, curRev);
+    const activeTwoFingers = module._nova_web_touch_active_count();
+    const t1Move = module._nova_web_touch_move(101, 180.0, 220.0, curRev);
+    const t2Cancel = module._nova_web_touch_cancel(102, curRev);
+    const activeAfterT2Cancel = module._nova_web_touch_active_count();
+    const t1Up = module._nova_web_touch_up(101, 180.0, 220.0, curRev);
+    const activeAfterT1Up = module._nova_web_touch_active_count();
+
+    // Context lost -> restored gates input until first complete Default FBO 0 redraw.
+    module._nova_web_shell_set_manual_paused(1);
+    module._nova_web_shell_on_context_lost();
+    const blockedOnCtxLost = module._nova_web_shell_is_host_blocked() === 1 && module._nova_web_shell_can_accept_input() === 0;
+    const restoredOk = module._nova_web_shell_on_context_restored() === 1;
+    const inputClosedBeforeRedraw = module._nova_web_shell_is_awaiting_first_frame() === 1 &&
+                                    module._nova_web_shell_can_accept_input() === 0;
+    const firstFrameRedrawn = module._nova_web_shell_redraw_first_frame() === 1;
+    const inputOpenAfterRedraw = module._nova_web_shell_is_awaiting_first_frame() === 0 &&
+                                 module._nova_web_shell_can_accept_input() === 1;
+    const manualPausePreserved = module._nova_web_shell_is_manual_paused() === 1;
+    module._nova_web_shell_set_manual_paused(0);
+
+    result.hardening = {
+      keyDownW: keyDownW, keyDownP: keyDownP, keyDownShift: keyDownShift,
+      heldBeforeBlur: heldBeforeBlur, heldAfterBlur: heldAfterBlur, modsAfterBlur: modsAfterBlur,
+      keyPNoPause: keyPNoPause, blockedOnBlur: blockedOnBlur,
+      stillBlockedWithHidden: stillBlockedWithHidden, resumedCleanly: resumedCleanly,
+      firstKeyAfterFocus: firstKeyAfterFocus,
+      wheelOk: wheelOk, wheelStale: wheelStale, wheelDeltaY: wheelDeltaY,
+      t1Down: t1Down, t2Down: t2Down, activeTwoFingers: activeTwoFingers,
+      t1Move: t1Move, t2Cancel: t2Cancel, activeAfterT2Cancel: activeAfterT2Cancel,
+      t1Up: t1Up, activeAfterT1Up: activeAfterT1Up,
+      blockedOnCtxLost: blockedOnCtxLost, restoredOk: restoredOk,
+      inputClosedBeforeRedraw: inputClosedBeforeRedraw,
+      firstFrameRedrawn: firstFrameRedrawn,
+      inputOpenAfterRedraw: inputOpenAfterRedraw,
+      manualPausePreserved: manualPausePreserved
+    };
+    const hardeningPass =
+      heldBeforeBlur === 3 && heldAfterBlur === 0 && modsAfterBlur === 0 &&
+      keyPNoPause && blockedOnBlur && stillBlockedWithHidden && resumedCleanly &&
+      firstKeyAfterFocus === 1 && wheelOk === 1 && wheelStale < 0 && wheelDeltaY === -120.0 &&
+      t1Down === 1 && t2Down === 1 && activeTwoFingers === 2 && t1Move === 1 &&
+      t2Cancel === 1 && activeAfterT2Cancel === 1 && t1Up === 1 && activeAfterT1Up === 0 &&
+      blockedOnCtxLost && restoredOk && inputClosedBeforeRedraw &&
+      firstFrameRedrawn && inputOpenAfterRedraw && manualPausePreserved;
+    result.hardening.pass = hardeningPass;
+    log('WEB_HARDEN pass=' + (hardeningPass ? 1 : 0) +
+        ' blur_clear=' + (heldBeforeBlur === 3 && heldAfterBlur === 0 ? 1 : 0) +
+        ' wheel_ok=' + (wheelOk === 1 && wheelStale < 0 ? 1 : 0) +
+        ' multitouch_ok=' + (activeTwoFingers === 2 && activeAfterT1Up === 0 ? 1 : 0) +
+        ' ctx_first_frame_gate=' + (inputClosedBeforeRedraw && firstFrameRedrawn && inputOpenAfterRedraw ? 1 : 0));
+
     // Shutdown device cleanly.
     module._nova_web_shell_shutdown();
   } catch (e) {

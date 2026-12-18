@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "commands/command_encoder.hpp"
+#include "core/pipeline_cache.hpp"
 #include "device/device_base.hpp"
 #include "memory/allocator.hpp"
 #include "packed_assets.hpp"
@@ -464,6 +465,7 @@ struct SharedGpuState {
 };
 
 struct PipelineCache {
+    mutable render::PipelineCache coreCache;
     rhi::RenderPipelineHandle handles[kPipelineCount]{};
     uint32_t creations = 0;
     char descriptions[kPipelineCount][384]{};
@@ -493,11 +495,11 @@ struct PipelineCache {
     void DestroyAll(rhi::IDevice& dev) noexcept {
         ready = false;
         lookup.Reset();
+        if (coreCache.IsInitialized()) {
+            coreCache.DestroyAllPipelines();
+        }
         for (uint32_t i = 0u; i < kPipelineCount; ++i) {
-            if (handles[i]) {
-                (void)dev.DestroyRenderPipeline(handles[i]);
-                handles[i] = {};
-            }
+            handles[i] = {};
         }
         (void)dev.WaitIdle();
         dev.CollectGarbage();
@@ -506,6 +508,12 @@ struct PipelineCache {
     Result<void> CreatePipelineForSpec(rhi::IDevice& dev, rhi::PipelineLayoutHandle layout,
                                        rhi::ShaderModuleHandle vs, rhi::ShaderModuleHandle fs,
                                        const PipelineSpec& spec, uint32_t index) noexcept {
+        if (!coreCache.IsInitialized()) {
+            Result<void> initRes = coreCache.Initialize(gHeap.Context(), dev);
+            if (initRes.IsErr()) {
+                return initRes;
+            }
+        }
         const rhi::VertexBufferLayout vbLayout[1] = {
             {0u, sizeof(SceneVertex), false},
         };
@@ -536,11 +544,14 @@ struct PipelineCache {
         desc.depthStencil.depthWriteEnabled = false;
         desc.sampleCount = 1u;
 
-        Result<void> created = TakeHandle(dev.CreateRenderPipeline(desc), handles[index]);
-        if (created.IsErr()) {
-            return created;
+        Result<render::PipelineAcquireResult> acquired = coreCache.GetOrCreateEx(render::ShaderDomain::Canvas2D, desc);
+        if (acquired.IsErr()) {
+            return acquired.GetError();
         }
-        ++creations;
+        handles[index] = acquired.Value().handle;
+        if (!acquired.Value().fromCache) {
+            ++creations;
+        }
         rows[index] = Describe(spec, descriptions[index]);
         if (index + 1u == kPipelineCount) {
             Result<void> built = lookup.Build(gHeap.Context(), {rows, kPipelineCount}, dev.GetEpoch());
@@ -607,8 +618,10 @@ inline Result<void> DrawAllPipelines(rhi::IDevice& dev, AllocatorContext alloc, 
         return Error{ErrorCode::InvalidState, StringView("Wire05"), StringView("unpublished pipeline batch"), 0};
     }
     for (uint32_t i = 0u; i < kPipelineCount && step.IsOk(); ++i) {
-        step = enc.SetPipeline(cache.handles[cache.resolved[i]]);
+        const rhi::RenderPipelineHandle pipeHandle = cache.handles[cache.resolved[i]];
+        step = enc.SetPipeline(pipeHandle);
         if (step.IsOk()) {
+            cache.coreCache.RecordPipelineBound(pipeHandle, 1u);
             step = enc.SetBindGroup(0u, gpu.bg0);
         }
         if (step.IsOk()) {
@@ -619,6 +632,9 @@ inline Result<void> DrawAllPipelines(rhi::IDevice& dev, AllocatorContext alloc, 
         }
         if (step.IsOk()) {
             step = enc.Draw(specs[i].vertexCount, 1u, specs[i].firstVertex, 0u);
+            if (step.IsOk()) {
+                cache.coreCache.RecordPipelineFirstDraw(pipeHandle, 1u, 0.0);
+            }
         }
     }
     if (step.IsOk()) {

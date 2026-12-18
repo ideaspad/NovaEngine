@@ -55,5 +55,13 @@ int main() {
     if (batcher.Batches().Size() != 1u || batcher.Stats().instanceCount != 1u) {
         return 10;
     }
+    nova::render::MaterialSlotTable2D materials;
+    if (materials.Initialize(ctx, 8u).IsErr()) {
+        return 11;
+    }
+    const nova::render::Camera2DUboData ortho = nova::render::BuildScreenOrthoCameraUbo2D(1280.0f, 720.0f, true);
+    if (ortho.flipV != 1.0f || nova::render::MakeBlendState2D(nova::render::BlendMode2D::Multiply).enabled != true) {
+        return 12;
+    }
     return 0;
 }

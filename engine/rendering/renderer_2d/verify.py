@@ -23,7 +23,7 @@ DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/TASK-009-08/renderer2d")
 
 REQUIRED_CASES = {
     f"{prefix}-{i:02d}"
-    for prefix, count in (("DRAW", 6), ("CAN", 4), ("BATCH", 9))
+    for prefix, count in (("DRAW", 6), ("CAN", 4), ("BATCH", 9), ("G09", 6))
     for i in range(1, count + 1)
 } | {"C10-01 frames", "C10-01 graph"}
 
@@ -141,18 +141,48 @@ def configure_tools(output: Path):
     cache = Path(os.environ.get("EM_CACHE") or output / "em_cache").resolve()
     if cache.is_relative_to(REPO_ROOT):
         raise ValueError("EM_CACHE must be outside the repository")
-    cache.mkdir(parents=True, exist_ok=True)
-    os.environ["EM_CACHE"] = str(cache)
     if root := os.environ.get("NOVA_TOOLCHAIN_ROOT"):
         tc = Path(root).resolve()
         em = tc / "emsdk/install/emscripten"
         config = tc / "emsdk/.emscripten"
         if not config.is_file() or not em.is_dir():
             raise ValueError(f"invalid NOVA_TOOLCHAIN_ROOT: {tc}")
+        cache.mkdir(parents=True, exist_ok=True)
+        os.environ["EM_CACHE"] = str(cache)
         os.environ["EM_CONFIG"] = str(config)
         os.environ["PATH"] = os.pathsep.join(
             [str(em), str(tc / "emsdk/install/bin"), str(tc), os.environ.get("PATH", "")]
         )
+        return
+    if shutil.which("em++") is None:
+        dotnet_root = Path("C:/Program Files/dotnet/packs")
+        sdk_candidates = sorted(dotnet_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64/*/tools"))
+        cache_candidates = sorted(dotnet_root.glob("Microsoft.NET.Runtime.Emscripten.*.Cache.win-x64/*/tools/emscripten/cache"))
+        py_candidates = sorted(dotnet_root.glob("Microsoft.NET.Runtime.Emscripten.*.Python.win-x64/*/tools/python.exe"))
+        if sdk_candidates and cache_candidates:
+            dn_base = sdk_candidates[-1]
+            dn_cache = cache_candidates[-1]
+            em_cfg = output / "emconfig.py"
+            em_cfg.write_text(
+                f"LLVM_ROOT = r'{dn_base / 'bin'}'\n"
+                f"BINARYEN_ROOT = r'{dn_base}'\n"
+                f"NODE_JS = r'{shutil.which('node') or 'node'}'\n"
+                f"CACHE = r'{dn_cache}'\n"
+                "FROZEN_CACHE = True\n",
+                encoding="ascii",
+                newline="\n",
+            )
+            os.environ["EM_CONFIG"] = str(em_cfg)
+            os.environ["EM_CACHE"] = str(dn_cache)
+            os.environ["EM_FROZEN_CACHE"] = "1"
+            if py_candidates:
+                os.environ["EMSDK_PYTHON"] = str(py_candidates[-1])
+            os.environ["PATH"] = os.pathsep.join(
+                [str(dn_base / "emscripten"), str(dn_base / "bin"), os.environ.get("PATH", "")]
+            )
+            return
+    cache.mkdir(parents=True, exist_ok=True)
+    os.environ["EM_CACHE"] = str(cache)
 
 
 def source_include_scan() -> list[str]:
@@ -180,14 +210,14 @@ def main(argv=None) -> int:
 
     python = sys.executable
     cmake = shutil.which("cmake")
+    ninja = shutil.which("ninja")
     emcmake = shutil.which("emcmake")
     emxx = shutil.which("em++")
+    emar = shutil.which("emar") or shutil.which("llvm-ar")
     nm = shutil.which("llvm-nm") or shutil.which("emnm")
     node = shutil.which("node")
+    use_cmake = bool(cmake and ninja and emcmake)
     for label, value in (
-        ("cmake", cmake),
-        ("ninja", shutil.which("ninja")),
-        ("emcmake", emcmake),
         ("em++", emxx),
         ("llvm-nm or emnm", nm),
         ("node", node),
@@ -200,13 +230,112 @@ def main(argv=None) -> int:
     wasm_dir = output / "build"
     targets = ["nova_renderer_2d_tests", "nova_renderer_2d_purity_probe"]
 
-    # ---- Emscripten wasm32 + Ninja + Node ---------------------------------
-    runner.run(
-        "wasm_configure",
-        [emcmake, "cmake", "-S", REPO_ROOT, "-B", wasm_dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"],
-    )
-    if not runner.failures:
-        runner.run("wasm_build", [cmake, "--build", wasm_dir, "-j", "6", "--target", *targets])
+    # ---- Emscripten wasm32 + Node -----------------------------------------
+    if use_cmake:
+        runner.run(
+            "wasm_configure",
+            [emcmake, "cmake", "-S", REPO_ROOT, "-B", wasm_dir, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"],
+        )
+        if not runner.failures:
+            runner.run("wasm_build", [cmake, "--build", wasm_dir, "-j", "6", "--target", *targets], timeout=600)
+    else:
+        runner.notes.append("cmake/ninja absent; built wasm targets via direct em++")
+        obj_dir = wasm_dir / "obj"
+        bin_dir = wasm_dir / "bin"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        inc_flags_build = [
+            f"-I{REPO_ROOT / d}"
+            for d in (
+                "engine/foundation",
+                "engine/platform/core",
+                "engine/kernel/core",
+                "engine/kernel/jobs",
+                "engine/scene",
+                "engine/camera/2d",
+                "engine/rendering/rhi",
+                "engine/rendering",
+                "engine/rendering/renderer_2d",
+            )
+        ]
+        compile_flags = [
+            "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti", "-ffp-contract=off",
+        ]
+        dep_sources = [
+            "engine/foundation/nova_foundation.cpp",
+            "engine/scene/world/entity.cpp",
+            "engine/scene/world/world.cpp",
+            "engine/scene/world/world_sync.cpp",
+            "engine/scene/hierarchy/hierarchy.cpp",
+            "engine/camera/2d/screen_adapter.cpp",
+            "engine/camera/2d/camera2d_controller.cpp",
+            "engine/camera/2d/camera2d_system.cpp",
+            "engine/rendering/rhi/device/rhi_types.cpp",
+            "engine/rendering/rhi/device/device_base.cpp",
+            "engine/rendering/rhi/device/release_owner.cpp",
+            "engine/rendering/rhi/resources/format.cpp",
+            "engine/rendering/rhi/resources/descriptors.cpp",
+            "engine/rendering/rhi/resources/upload_ring.cpp",
+            "engine/rendering/rhi/resources/deferred_deletion.cpp",
+            "engine/rendering/rhi/binding/binding.cpp",
+            "engine/rendering/rhi/binding/pipeline.cpp",
+            "engine/rendering/rhi/binding/pipeline_cache.cpp",
+            "engine/rendering/rhi/commands/command_stream.cpp",
+            "engine/rendering/rhi/commands/command_encoder.cpp",
+            "engine/rendering/rhi/sync/barrier_compiler.cpp",
+            "engine/rendering/rhi/sync/tracker.cpp",
+            "engine/rendering/rhi/backends/null/null_device.cpp",
+            "engine/rendering/core/viewport.cpp",
+            "engine/rendering/core/canvas.cpp",
+            "engine/rendering/core/render_target.cpp",
+            "engine/rendering/core/pipeline_cache.cpp",
+            "engine/rendering/core/render_pipeline.cpp",
+        ]
+        r2d_sources = [
+            "engine/rendering/renderer_2d/graphics2d.cpp",
+            "engine/rendering/renderer_2d/canvas_composer.cpp",
+            "engine/rendering/renderer_2d/batcher2d.cpp",
+            "engine/rendering/renderer_2d/batch_frames2d.cpp",
+            "engine/rendering/renderer_2d/debug_draw2d.cpp",
+            "engine/rendering/renderer_2d/material_slots2d.cpp",
+            "engine/rendering/renderer_2d/texture_view_cache2d.cpp",
+        ]
+        all_objs = []
+        r2d_objs = []
+        for idx, rel in enumerate(dep_sources + r2d_sources):
+            obj = obj_dir / f"{idx:02d}_{Path(rel).stem}.cpp.o"
+            res = runner.run(f"compile_{idx:02d}_{Path(rel).stem}",
+                             [emxx, *compile_flags, *inc_flags_build, "-c", REPO_ROOT / rel, "-o", obj])
+            if res is None or res.returncode != 0:
+                break
+            all_objs.append(obj)
+            if rel in r2d_sources:
+                r2d_objs.append(obj)
+        own = wasm_dir / RENDERER2D_ROOT.relative_to(REPO_ROOT)
+        own.mkdir(parents=True, exist_ok=True)
+        if not runner.failures and emar:
+            runner.run("archive_renderer2d", [emar, "rcs", own / "libnova_renderer_2d.a", *r2d_objs])
+        for target_name, test_rel in (
+            ("nova_renderer_2d_tests", "engine/rendering/renderer_2d/tests/test_renderer2d.cpp"),
+            ("nova_renderer_2d_purity_probe", "engine/rendering/renderer_2d/tests/purity_probe.cpp"),
+        ):
+            if runner.failures:
+                break
+            t_dir = own / "CMakeFiles" / f"{target_name}.dir" / "tests"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            t_obj = t_dir / f"{Path(test_rel).name}.o"
+            res = runner.run(f"compile_{target_name}",
+                             [emxx, *compile_flags, *inc_flags_build, "-c", REPO_ROOT / test_rel, "-o", t_obj])
+            if res is None or res.returncode != 0:
+                break
+            runner.run(
+                f"link_{target_name}",
+                [emxx, "-O2", "-sENVIRONMENT=node", "-sWASM_ASYNC_COMPILATION=0", "-sEXIT_RUNTIME=1",
+                 "-sSTACK_OVERFLOW_CHECK=2", "-sALLOW_MEMORY_GROWTH=1",
+                 *(["-sSTACK_SIZE=131072"] if target_name == "nova_renderer_2d_tests" else []),
+                 f"-Wl,-Map={wasm_dir / (target_name + '.map')}", *all_objs, t_obj,
+                 "-o", bin_dir / f"{target_name}.js"],
+            )
     wasm_text = ""
     if not runner.failures:
         tests = runner.run("wasm_renderer_2d_tests", [node, wasm_dir / "bin" / "nova_renderer_2d_tests.js"],
@@ -299,6 +428,7 @@ def main(argv=None) -> int:
         "scripts_unittest",
         [python, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"],
         cwd=REPO_ROOT,
+        timeout=600,
     )
     runner.require(scripts_tests is not None and scripts_tests.returncode == 0,
                    "scripts unit tests pass")

@@ -15,12 +15,25 @@ public:
     WebShell& operator=(const WebShell&) = delete;
 
     [[nodiscard]] Result<void> Initialize(StringView canvasSelector, uint32_t logicalWidth, uint32_t logicalHeight,
-                                          float dpr) noexcept;
+                                          float dpr, bool preserveDrawingBuffer = false) noexcept;
     void Shutdown() noexcept;
     [[nodiscard]] bool Ready() const noexcept;
 
     // ---- WEB-01: browser animation frames + fixed-step Timeline ----
     void SetVisible(bool visible) noexcept;
+    void SetSuspendReason(uint32_t reasonBit, bool active) noexcept;
+    void SetManualPaused(bool paused) noexcept;
+    [[nodiscard]] uint32_t ActiveSuspendReasons() const noexcept;
+    [[nodiscard]] bool IsHostBlocked() const noexcept;
+    [[nodiscard]] bool IsManualPaused() const noexcept;
+    [[nodiscard]] bool IsPaused() const noexcept;
+    [[nodiscard]] bool IsAwaitingFirstFrame() const noexcept;
+    [[nodiscard]] bool CanAcceptInput() const noexcept;
+    [[nodiscard]] uint64_t DeviceGeneration() const noexcept;
+    void OnContextLost() noexcept;
+    [[nodiscard]] bool OnContextRestored() noexcept;
+    [[nodiscard]] bool RedrawAndConfirmFirstFrame() noexcept;
+
     void Tick(double nowMs, bool visible) noexcept;
     void ConfigureSimulation(uint32_t hz, uint64_t seed) noexcept;
     [[nodiscard]] bool ScheduleInput(uint64_t targetTick, int32_t amount) noexcept;
@@ -52,12 +65,43 @@ public:
     [[nodiscard]] uint64_t BridgeSafeReleases() const noexcept;
     void BridgeReleaseRetained() noexcept;
 
-    // ---- WEB-03: dynamic canvas DPR/resize + pointer mapping ----
+    // ---- WEB-03: dynamic canvas DPR/resize + SafeArea + pointer/input mapping ----
     [[nodiscard]] uint64_t CommitSurface(uint32_t logicalWidth, uint32_t logicalHeight, float dpr) noexcept;
+    [[nodiscard]] uint64_t CommitSurfaceWithSafeArea(uint32_t logicalWidth, uint32_t logicalHeight, float dpr,
+                                                     float safeTop, float safeBottom, float safeLeft,
+                                                     float safeRight) noexcept;
     [[nodiscard]] int32_t PointerDown(double cssX, double cssY, int32_t pointerId, uint64_t revision) noexcept;
     [[nodiscard]] int32_t PointerMove(double cssX, double cssY, int32_t pointerId, uint64_t revision) noexcept;
     [[nodiscard]] int32_t PointerUp(double cssX, double cssY, int32_t pointerId, uint64_t revision) noexcept;
+    [[nodiscard]] int32_t PointerCancel(int32_t pointerId, uint64_t revision) noexcept;
     void CancelCapture() noexcept;
+
+    // ---- WP-05 aligned input: W3C physical keys, modifiers, wheel, multitouch & blur release ----
+    [[nodiscard]] static uint32_t KeyCodeFromW3c(StringView w3cCode) noexcept;
+    [[nodiscard]] int32_t KeyDown(uint32_t keyCode, bool repeat, uint8_t modifiers) noexcept;
+    [[nodiscard]] int32_t KeyUp(uint32_t keyCode, uint8_t modifiers) noexcept;
+    [[nodiscard]] int32_t Wheel(double deltaX, double deltaY, double cssX, double cssY, uint8_t modifiers,
+                                uint64_t revision) noexcept;
+    [[nodiscard]] int32_t TouchDown(int32_t touchId, double cssX, double cssY, uint64_t revision) noexcept;
+    [[nodiscard]] int32_t TouchMove(int32_t touchId, double cssX, double cssY, uint64_t revision) noexcept;
+    [[nodiscard]] int32_t TouchUp(int32_t touchId, double cssX, double cssY, uint64_t revision) noexcept;
+    [[nodiscard]] int32_t TouchCancel(int32_t touchId, uint64_t revision) noexcept;
+    void ReleaseAllInputs() noexcept;
+
+    [[nodiscard]] bool IsKeyHeld(uint32_t keyCode) const noexcept;
+    [[nodiscard]] uint32_t HeldKeyCount() const noexcept;
+    [[nodiscard]] uint8_t ActiveModifiers() const noexcept;
+    [[nodiscard]] uint64_t KeyEvents() const noexcept;
+    [[nodiscard]] uint64_t KeyReleasesOnSuspend() const noexcept;
+    [[nodiscard]] uint64_t WheelEvents() const noexcept;
+    [[nodiscard]] double LastWheelDeltaX() const noexcept;
+    [[nodiscard]] double LastWheelDeltaY() const noexcept;
+    [[nodiscard]] uint32_t ActiveTouchCount() const noexcept;
+    [[nodiscard]] bool IsTouchActive(int32_t touchId) const noexcept;
+    [[nodiscard]] double TouchDesignX(int32_t touchId) const noexcept;
+    [[nodiscard]] double TouchDesignY(int32_t touchId) const noexcept;
+    [[nodiscard]] uint64_t TouchEvents() const noexcept;
+
     [[nodiscard]] uint64_t SurfaceRevision() const noexcept;
     [[nodiscard]] double LastDesignX() const noexcept;
     [[nodiscard]] double LastDesignY() const noexcept;

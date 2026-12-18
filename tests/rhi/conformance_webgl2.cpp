@@ -811,7 +811,7 @@ int nova_conformance_phase1() {
         }
         // C07 negative checks on live WebGL2 BEFORE context loss:
         // (1) Post-seal same-slot generation bump -> zero native draws/clears.
-        // (2) Head-of-queue fenceSync timeout -> stays in flight, deferred & upload ring protected.
+        // (2) Head-of-queue fenceSync timeout protects deferred objects. WebGL2 uses direct uploads.
         // (3) Fence wait failure -> reports & isolates in-flight region without advancing completion.
         {
             const BufferHandle slotBuf1 =
@@ -856,12 +856,21 @@ int nova_conformance_phase1() {
                 Check(sealed.IsOk(), "C07 genbump finish");
                 Check(device->WaitIdle().IsOk(), "C07 wait idle before destroy");
                 Check(device->DestroyBuffer(slotBuf1).IsOk(), "C07 destroy slotBuf1");
+                const size_t beforeWrite = device->GetUploadRing().UsedBytes();
                 Result<BufferHandle> slotBuf2 = CreateAndWriteBuffer(
                         *device, kSolidQuad, sizeof(kSolidQuad),
                         BufferUsage::Vertex | BufferUsage::CopySrc | BufferUsage::CopyDst);
                 Check(slotBuf2.IsOk() && slotBuf2.Value().Index() == slotBuf1.Index() &&
                               slotBuf2.Value().Generation() == slotBuf1.Generation() + 1u,
                       "C07 webgl2 same-slot generation bumped");
+                // RFC-0012 WP-03 replaces the WebGL2 staging copy with glBufferSubData.
+                // Inspect the result only in this test, outside the upload path.
+                u8 uploaded[sizeof(kSolidQuad)]{};
+                Check(slotBuf2.IsOk() && beforeWrite == 0u && device->GetUploadRing().UsedBytes() == beforeWrite &&
+                              device->ReadBufferRange(slotBuf2.Value(), 0, sizeof(uploaded),
+                                                      Span<u8>(uploaded, sizeof(uploaded))).IsOk() &&
+                              memcmp(uploaded, kSolidQuad, sizeof(uploaded)) == 0,
+                      "C07 webgl2 direct upload preserves vertex bytes without CPU ring staging");
                 const WebGL2SyncStats beforeStats = device->GetSyncStats();
                 const u64 beforeToken = device->LastSubmittedToken().value;
                 const Result<SubmissionToken> staleSub = device->Submit(sealed.Value());
@@ -874,7 +883,7 @@ int nova_conformance_phase1() {
                               device->LastSubmittedToken().value == beforeToken,
                       "C07 webgl2 post-seal gen-bump issued ZERO native GL commands");
 
-                // (2) Head-of-queue fenceSync timeout: submit batch -> Poll timeout keeps deferred & upload protected.
+                // (2) Head-of-queue fenceSync timeout keeps deferred objects protected.
                 CommandEncoder fEnc;
                 Check(fEnc.Initialize(*device, allocator, CommandEncoderDescriptor{}).IsOk(), "C07 fence init");
                 Check(fEnc.BeginRenderPass(pass).IsOk(), "C07 fence begin");
@@ -886,7 +895,7 @@ int nova_conformance_phase1() {
                 Check(fTok.IsOk() && !device->IsComplete(fTok.Value()),
                       "C07 webgl2 submission starts in-flight (not immediately completed)");
                 const size_t uploadUsedInFlight = device->GetUploadRing().UsedBytes();
-                Check(uploadUsedInFlight > 0u, "C07 webgl2 upload ring bytes stay in-flight");
+                Check(uploadUsedInFlight == 0u, "C07 webgl2 in-flight batch needs no CPU upload ring");
                 Check(device->DestroyBuffer(slotBuf2.Value()).IsOk(), "C07 destroy in-flight buffer");
                 Check(device->PendingDeferredCount() >= 1u, "C07 webgl2 deferred deletion queued while in-flight");
                 const WebGL2SyncStats preTimeout = device->GetSyncStats();
@@ -899,12 +908,12 @@ int nova_conformance_phase1() {
                               device->CompletedSubmissionValue() == completedBefore &&
                               !device->IsComplete(fTok.Value()) && device->PendingDeferredCount() >= 1u &&
                               device->GetUploadRing().UsedBytes() == uploadUsedInFlight,
-                      "C07 webgl2 head-of-queue fence timeout retains in-flight sync/deferred/upload");
+                      "C07 webgl2 fence timeout retains in-flight sync/deferred and leaves the CPU ring empty");
                 Check(device->WaitIdle().IsOk(), "C07 webgl2 WaitIdle retires timed-out fence");
                 Check(device->IsComplete(fTok.Value()) && device->PendingDeferredCount() == 0u &&
                               device->GetUploadRing().UsedBytes() == 0u &&
                               device->GetSyncStats().inFlightBatches == 0u,
-                      "C07 webgl2 completion advances and reclaims deferred + upload ring");
+                      "C07 webgl2 completion reclaims deferred objects and leaves the CPU ring empty");
 
                 // (3) Fence wait failure reports & isolates in-flight region (verified right before context loss).
                 const Result<SubmissionToken> fTok2 = device->Submit(fCmd.Value());

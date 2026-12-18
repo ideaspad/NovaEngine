@@ -681,7 +681,12 @@ Result<Array<uint8_t>> ReadBinaryFile(AllocatorContext alloc, const char* path) 
     if (!alloc.IsValid() || path == nullptr || path[0] == '\0') {
         return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::InvalidArgument, "invalid file path or allocator", 1u));
     }
+#if defined(_MSC_VER)
+    FILE* f = nullptr;
+    (void)fopen_s(&f, path, "rb");
+#else
     FILE* f = fopen(path, "rb");
+#endif
     if (f == nullptr) {
         return Result<Array<uint8_t>>::Failure(MakePngError(ErrorCode::NotFound, "failed to open PNG file", 2u));
     }

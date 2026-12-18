@@ -1,4 +1,5 @@
 // Test-only VM with a single typed host operation. Isolated from gameplay modules.
+#include "../dascript_runtime_lease.hpp"
 #include <daScript/daScript.h>
 #include <nova_embedded_builtin_das.h>
 #include <stdint.h>
@@ -50,20 +51,36 @@ def step(first : int; count : int) : int {
 } // namespace
 REGISTER_MODULE(Module_E02);
 
+namespace {
+void InitE02Core() {
+    das::setDasRoot(".");
+    NEED_MODULE(Module_BuiltIn);
+    NEED_FUSION;
+}
+void RegisterE02Module() {
+    if (das::Module::require("nova_e02") == nullptr) {
+        NEED_MODULE(Module_E02);
+    }
+}
+void FinalizeE02Init() {
+    das::Module::Initialize();
+}
+void ShutdownE02Modules() {
+    try {
+        das::Module::Shutdown();
+    } catch (...) {
+    }
+}
+} // namespace
+
 // Both consumers supply a pre-reserved, dense pool in stable order. Setup and row validation
 // are outside timed regions. Each step crosses script -> host N times, even for a batch.
 bool MeasureE02(int32_t n, const char* channel, Update update, bool (*verify)(int32_t) noexcept) noexcept {
     constexpr int kSamples = 9;
     constexpr int kSteps = 8;
-    bool active = false;
     bool success = false;
     try {
-        das::setDasRoot(".");
-        NEED_MODULE(Module_BuiltIn);
-        NEED_FUSION;
-        NEED_MODULE(Module_E02);
-        das::Module::Initialize();
-        active = true;
+        nova::dascript::DasRuntimeLease lease(&InitE02Core, &RegisterE02Module, &FinalizeE02Init, &ShutdownE02Modules);
         das::ModuleGroup group;
         auto access = das::make_smart<das::FileAccess>();
         char path[512]{};
@@ -139,13 +156,6 @@ bool MeasureE02(int32_t n, const char* channel, Update update, bool (*verify)(in
         }
     } catch (...) {
         success = false;
-    }
-    if (active) {
-        try {
-            das::Module::Shutdown();
-        } catch (...) {
-            return false;
-        }
     }
     return success;
 }

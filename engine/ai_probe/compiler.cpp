@@ -1,4 +1,5 @@
 #include "detail.hpp"
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 #include <stdio.h>
 
 namespace nova::probe::detail {
@@ -238,3 +239,4 @@ CompileCheckReport Validate(Span<const FileUpdate> files, Patch& patch, IScriptL
     return report;
 }
 } // namespace nova::probe::detail
+#endif // !NOVA_SHIPPING

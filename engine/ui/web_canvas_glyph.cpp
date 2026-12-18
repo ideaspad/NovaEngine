@@ -17,14 +17,14 @@ namespace {
     if (sizePx < 8u) {
         return 8u;
     }
-    if (sizePx > 96u) {
-        return 96u;
+    if (sizePx > kMaxGlyphPixelSize) {
+        return kMaxGlyphPixelSize;
     }
     return sizePx;
 }
 
 [[nodiscard]] float ClampWebScale(float scale) noexcept {
-    if (!(scale > 0.25f)) {
+    if (!isfinite(scale) || !(scale >= 0.25f)) {
         return 1.0f;
     }
     if (scale > 4.0f) {
@@ -34,8 +34,78 @@ namespace {
 }
 
 [[nodiscard]] int32_t RoundToInt32Web(float v) noexcept {
+    if (!isfinite(v)) {
+        return 0;
+    }
+    if (v >= 2147483520.0f) {
+        return 2147483520;
+    }
+    if (v <= -2147483520.0f) {
+        return -2147483520;
+    }
     return static_cast<int32_t>(floorf(v + 0.5f));
 }
+
+[[nodiscard]] bool HasControlChars(StringView s) noexcept {
+    for (size_t i = 0u; i < s.Size(); ++i) {
+        const uint8_t c = static_cast<uint8_t>(s.Data()[i]);
+        if (c < 0x20u || c == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool StartsWithAsciiInsensitive(StringView s, StringView prefix) noexcept {
+    if (s.Size() < prefix.Size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < prefix.Size(); ++i) {
+        char a = s.Data()[i];
+        char b = prefix.Data()[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsSafeWebFontUrl(StringView url) noexcept {
+    if (url.IsEmpty() || url.Size() > 2048u || HasControlChars(url)) {
+        return false;
+    }
+    // Check whether a URI scheme precedes any '/' or '?' or '#'.
+    size_t colonPos = url.Size();
+    for (size_t i = 0u; i < url.Size(); ++i) {
+        const char c = url.Data()[i];
+        if (c == '/' || c == '?' || c == '#') {
+            break;
+        }
+        if (c == ':') {
+            colonPos = i;
+            break;
+        }
+    }
+    if (colonPos == url.Size()) {
+        // Relative URL path (no scheme): reject protocol-relative "//..." and path traversal "..".
+        if (url.Size() >= 2u && url.Data()[0] == '/' && url.Data()[1] == '/') {
+            return false;
+        }
+        return true;
+    }
+    return StartsWithAsciiInsensitive(url, StringView("https://")) ||
+           StartsWithAsciiInsensitive(url, StringView("http://")) ||
+           StartsWithAsciiInsensitive(url, StringView("blob:")) ||
+           StartsWithAsciiInsensitive(url, StringView("data:font/"));
+}
+
+uint32_t g_syncWebFontGen = 0u;
 
 [[nodiscard]] uint32_t ComputeWebFontId(StringView family, uint16_t weight) noexcept {
     const uint32_t familyHash =
@@ -46,273 +116,90 @@ namespace {
 #if defined(__EMSCRIPTEN__)
 
 EM_JS(int, NovaWebCanvasIsAvailableJs, (), {
-    try {
-        var g = (typeof globalThis !== "undefined") ? globalThis : self;
-        var st = g.__novaWebCanvasGlyphState;
-        if (st && st.ctx) {
-            return 1;
-        }
-        var canvas = null;
-        if (typeof OffscreenCanvas !== "undefined") {
-            canvas = new OffscreenCanvas(64, 64);
-        } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
-            canvas = document.createElement("canvas");
-            canvas.width = 64;
-            canvas.height = 64;
-        }
-        if (!canvas || typeof canvas.getContext !== "function") {
-            return 0;
-        }
-        var ctx = canvas.getContext("2d", { willReadFrequently: true });
-        if (!ctx || typeof ctx.measureText !== "function" || typeof ctx.fillText !== "function" ||
-            typeof ctx.getImageData !== "function") {
-            return 0;
-        }
-        g.__novaWebCanvasGlyphState = { canvas: canvas, ctx: ctx };
-        return 1;
-    } catch (e) {
-        return 0;
-    }
+try{var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;
+if(!st){var D="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Hiragino Sans GB','Heiti SC',sans-serif";
+st={canvas:null,ctx:null,decoder:typeof TextDecoder!=="undefined"?new TextDecoder("utf-8"):null,
+familyCssCache:Object.create(null),fontLoadGen:0,registeredFonts:Object.create(null),
+dec:function(p,n){if(!p||n<=0)return "";var s=typeof SharedArrayBuffer!=="undefined"&&HEAPU8.buffer instanceof SharedArrayBuffer;
+var v=s?new Uint8Array(HEAPU8.buffer,p,n).slice():HEAPU8.subarray(p,p+n);if(st.decoder)return st.decoder.decode(v);
+for(var o="",i=0;i<v.length;++i)o+=String.fromCharCode(v[i]);return o;},
+cln:function(s,u){for(var o="",i=0;i<s.length;++i){var c=s.charCodeAt(i);if(c>=32&&c!==34&&c!==39&&c!==92&&(u?(c!==40&&c!==41):c!==59))o+=s.charAt(i);}return o.trim();},
+css:function(p,n){var f=st.dec(p,n),c=st.familyCssCache[f];if(!c){c=D;if(f&&(st.registeredFonts[f]||(f!=="NovaCJK"&&f!=="NovaSans"))){var k=st.cln(f,0);if(k)c="'"+k+"',"+D;}st.familyCssCache[f]=c;}return c;},
+fnt:function(p,n,px,w,sy){return(sy?"italic ":"")+(w>0?Math.max(100,Math.min(900,w)):400)+" "+px+"px "+st.css(p,n);},
+reg:function(fp,fl,src,w,sy){if(typeof FontFace==="undefined")return 0;var fs=typeof document!=="undefined"&&document.fonts?document.fonts:(typeof self!=="undefined"&&self.fonts?self.fonts:null);
+if(!fs||typeof fs.add!=="function")return 0;var f=st.cln(st.dec(fp,fl),0);if(!f)return 0;
+var fa=new FontFace(f,src,{weight:String(w>0?Math.max(100,Math.min(900,w)):400),style:sy?"italic":"normal"});
+fs.add(fa);st.registeredFonts[f]=true;st.familyCssCache=Object.create(null);st.fontLoadGen=((st.fontLoadGen||0)+1)|0;
+var pr=fa.load();if(pr&&typeof pr.then==="function")pr.then(function(){st.familyCssCache=Object.create(null);st.fontLoadGen=((st.fontLoadGen||0)+1)|0;},function(){});return 1;}};
+g.__novaWebCanvasGlyphState=st;}
+if(st.ctx)return 1;
+var cv=typeof OffscreenCanvas!=="undefined"?new OffscreenCanvas(64,64):(typeof document!=="undefined"&&typeof document.createElement==="function"?document.createElement("canvas"):null);
+if(!cv||typeof cv.getContext!=="function")return 0;if(cv.width!==64)cv.width=64;if(cv.height!==64)cv.height=64;
+var cx=cv.getContext("2d",{willReadFrequently:true});
+if(!cx||typeof cx.measureText!=="function"||typeof cx.fillText!=="function"||typeof cx.getImageData!=="function")return 0;
+st.canvas=cv;st.ctx=cx;return 1;}catch(e){return 0;}
+});
+
+EM_JS(int, NovaWebCanvasGetFontLoadGenJs, (), {
+var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;
+return st&&st.fontLoadGen?st.fontLoadGen|0:0;
+});
+
+EM_JS(int, NovaWebCanvasRegisterFontFaceJs,
+      (const char* familyPtr, int familyLen, const uint8_t* dataPtr, int dataLen, int weight, int style), {
+try{if(!familyPtr||familyLen<=0||!dataPtr||dataLen<=0)return 0;
+var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st)return 0;
+var cp=new Uint8Array(dataLen);cp.set(HEAPU8.subarray(dataPtr,dataPtr+dataLen));
+return st.reg(familyPtr,familyLen,cp.buffer,weight,style);}catch(e){return 0;}
+});
+
+EM_JS(int, NovaWebCanvasRegisterFontFaceUrlJs,
+      (const char* familyPtr, int familyLen, const char* urlPtr, int urlLen, int weight, int style), {
+try{if(!familyPtr||familyLen<=0||!urlPtr||urlLen<=0)return 0;
+var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st)return 0;
+var u=st.cln(st.dec(urlPtr,urlLen),1);if(!u)return 0;
+return st.reg(familyPtr,familyLen,"url('"+u+"')",weight,style);}catch(e){return 0;}
 });
 
 EM_JS(int, NovaWebCanvasMeasureFaceMetricsJs,
       (const char* familyPtr, int familyLen, int scaledPx, int weight, int style, float* outMetrics), {
-    try {
-        var g = (typeof globalThis !== "undefined") ? globalThis : self;
-        var st = g.__novaWebCanvasGlyphState;
-        if (!st || !st.ctx) {
-            var canvas = null;
-            if (typeof OffscreenCanvas !== "undefined") {
-                canvas = new OffscreenCanvas(64, 64);
-            } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
-                canvas = document.createElement("canvas");
-                canvas.width = 64;
-                canvas.height = 64;
-            }
-            if (!canvas || typeof canvas.getContext !== "function") {
-                return 0;
-            }
-            var initCtx = canvas.getContext("2d", { willReadFrequently: true });
-            if (!initCtx) {
-                return 0;
-            }
-            st = { canvas: canvas, ctx: initCtx };
-            g.__novaWebCanvasGlyphState = st;
-        }
-        var ctx = st.ctx;
-        var family = "";
-        if (familyPtr && familyLen > 0) {
-            var bytes = new Uint8Array(HEAPU8.buffer, familyPtr, familyLen).slice();
-            if (typeof TextDecoder !== "undefined") {
-                family = new TextDecoder("utf-8").decode(bytes);
-            } else {
-                for (var i = 0; i < bytes.length; ++i) {
-                    family += String.fromCharCode(bytes[i]);
-                }
-            }
-        }
-        var defaultStack =
-            "'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif";
-        var familyCss = defaultStack;
-        if (family && family !== "NovaCJK" && family !== "NovaSans") {
-            var clean = "";
-            for (var ci = 0; ci < family.length; ++ci) {
-                var cc = family.charCodeAt(ci);
-                if (cc >= 32 && cc !== 34 && cc !== 39 && cc !== 92 && cc !== 59) {
-                    clean += family.charAt(ci);
-                }
-            }
-            clean = clean.trim();
-            if (clean.length > 0) {
-                familyCss = "'" + clean + "', " + defaultStack;
-            }
-        }
-        var w = weight > 0 ? Math.max(100, Math.min(900, weight)) : 400;
-        var stylePrefix = style !== 0 ? "italic " : "";
-        ctx.font = stylePrefix + w + " " + scaledPx + "px " + familyCss;
-        ctx.textBaseline = "alphabetic";
-        ctx.textAlign = "left";
-
-        var sample = ctx.measureText("\u4e2dHg");
-        var ascent = (sample.fontBoundingBoxAscent > 0)
-                         ? sample.fontBoundingBoxAscent
-                         : ((sample.actualBoundingBoxAscent > 0) ? sample.actualBoundingBoxAscent : scaledPx * 0.8);
-        var descent = (sample.fontBoundingBoxDescent > 0)
-                          ? sample.fontBoundingBoxDescent
-                          : ((sample.actualBoundingBoxDescent > 0) ? sample.actualBoundingBoxDescent : scaledPx * 0.2);
-        var xSample = ctx.measureText("x");
-        var xHeight = (xSample.actualBoundingBoxAscent > 0) ? xSample.actualBoundingBoxAscent : scaledPx * 0.55;
-        if (!(ascent >= 1.0)) {
-            ascent = scaledPx * 0.8;
-        }
-        if (!(descent >= 1.0)) {
-            descent = Math.max(1.0, scaledPx * 0.2);
-        }
-        var lineSpacing = Math.max(ascent + descent, scaledPx * 1.2);
-        var base = outMetrics >> 2;
-        HEAPF32[base + 0] = ascent;
-        HEAPF32[base + 1] = descent;
-        HEAPF32[base + 2] = lineSpacing;
-        HEAPF32[base + 3] = xHeight;
-        return 1;
-    } catch (e) {
-        return 0;
-    }
+try{var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st||!st.ctx)return 0;
+var cx=st.ctx;cx.font=st.fnt(familyPtr,familyLen,scaledPx,weight,style);cx.textBaseline="alphabetic";cx.textAlign="left";
+var s=cx.measureText("\u4e2dHg"),a=s.fontBoundingBoxAscent>0?s.fontBoundingBoxAscent:(s.actualBoundingBoxAscent>0?s.actualBoundingBoxAscent:scaledPx*0.8);
+var d=s.fontBoundingBoxDescent>0?s.fontBoundingBoxDescent:(s.actualBoundingBoxDescent>0?s.actualBoundingBoxDescent:scaledPx*0.2);
+var xs=cx.measureText("x"),xh=xs.actualBoundingBoxAscent>0?xs.actualBoundingBoxAscent:scaledPx*0.55;
+if(!(a>=1))a=scaledPx*0.8;if(!(d>=1))d=Math.max(1,scaledPx*0.2);
+var b=outMetrics>>2;HEAPF32[b]=a;HEAPF32[b+1]=d;HEAPF32[b+2]=Math.max(a+d,scaledPx*1.2);HEAPF32[b+3]=xh;return 1;}catch(e){return 0;}
 });
 
-// Returns:
-//   1: rasterized bitmap written to outPixels and metrics written to outMetrics[0..4]
-//   2: whitespace glyph (advance written to outMetrics[0], bitmapWidth/Height = 0)
-//   0: glyph not found or empty ink
-//  -1: Canvas 2D host unavailable or runtime error
-//  -2: outCapacity too small for tight glyph bitmap
 EM_JS(int, NovaWebCanvasRasterizeGlyphJs,
       (const char* familyPtr, int familyLen, uint32_t codepoint, int scaledPx, int weight, int style,
        uint8_t* outPixels, int outCapacity, int32_t* outMetrics), {
-    try {
-        if (codepoint === 0 || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
-            return 0;
-        }
-        var g = (typeof globalThis !== "undefined") ? globalThis : self;
-        var st = g.__novaWebCanvasGlyphState;
-        if (!st || !st.ctx) {
-            var canvas = null;
-            if (typeof OffscreenCanvas !== "undefined") {
-                canvas = new OffscreenCanvas(64, 64);
-            } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
-                canvas = document.createElement("canvas");
-                canvas.width = 64;
-                canvas.height = 64;
-            }
-            if (!canvas || typeof canvas.getContext !== "function") {
-                return -1;
-            }
-            var initCtx = canvas.getContext("2d", { willReadFrequently: true });
-            if (!initCtx) {
-                return -1;
-            }
-            st = { canvas: canvas, ctx: initCtx };
-            g.__novaWebCanvasGlyphState = st;
-        }
-
-        var family = "";
-        if (familyPtr && familyLen > 0) {
-            var bytes = new Uint8Array(HEAPU8.buffer, familyPtr, familyLen).slice();
-            if (typeof TextDecoder !== "undefined") {
-                family = new TextDecoder("utf-8").decode(bytes);
-            } else {
-                for (var i = 0; i < bytes.length; ++i) {
-                    family += String.fromCharCode(bytes[i]);
-                }
-            }
-        }
-        var defaultStack =
-            "'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif";
-        var familyCss = defaultStack;
-        if (family && family !== "NovaCJK" && family !== "NovaSans") {
-            var clean = "";
-            for (var ci = 0; ci < family.length; ++ci) {
-                var cc = family.charCodeAt(ci);
-                if (cc >= 32 && cc !== 34 && cc !== 39 && cc !== 92 && cc !== 59) {
-                    clean += family.charAt(ci);
-                }
-            }
-            clean = clean.trim();
-            if (clean.length > 0) {
-                familyCss = "'" + clean + "', " + defaultStack;
-            }
-        }
-        var w = weight > 0 ? Math.max(100, Math.min(900, weight)) : 400;
-        var stylePrefix = style !== 0 ? "italic " : "";
-        var fontStr = stylePrefix + w + " " + scaledPx + "px " + familyCss;
-
-        var ctx = st.ctx;
-        ctx.font = fontStr;
-        ctx.textBaseline = "alphabetic";
-        ctx.textAlign = "left";
-        ctx.fillStyle = "#ffffff";
-
-        var ch = String.fromCodePoint(codepoint);
-        var m = ctx.measureText(ch);
-        var advance = Math.max(1, Math.round(m.width || 0));
-        var mBase = outMetrics >> 2;
-
-        if (codepoint === 0x20 || codepoint === 0x3000 || codepoint === 0x00A0 || codepoint === 0x09) {
-            HEAP32[mBase + 0] = advance;
-            HEAP32[mBase + 1] = 0;
-            HEAP32[mBase + 2] = 0;
-            HEAP32[mBase + 3] = 0;
-            HEAP32[mBase + 4] = 0;
-            return 2;
-        }
-
-        var pad = Math.max(6, Math.ceil(scaledPx * 0.35));
-        var leftEst = Math.ceil(Math.max(m.actualBoundingBoxLeft || 0, 0));
-        var rightEst = Math.ceil(Math.max(m.actualBoundingBoxRight || 0, m.width || 0, scaledPx));
-        var ascEst = Math.ceil(Math.max(m.actualBoundingBoxAscent || 0, m.fontBoundingBoxAscent || 0, scaledPx));
-        var descEst = Math.ceil(Math.max(m.actualBoundingBoxDescent || 0, m.fontBoundingBoxDescent || 0,
-                                         Math.ceil(scaledPx * 0.4)));
-        var drawX = leftEst + pad;
-        var drawY = ascEst + pad;
-        var reqW = Math.min(512, Math.max(8, drawX + rightEst + pad));
-        var reqH = Math.min(512, Math.max(8, drawY + descEst + pad));
-
-        if (st.canvas.width < reqW || st.canvas.height < reqH) {
-            st.canvas.width = Math.max(st.canvas.width, reqW);
-            st.canvas.height = Math.max(st.canvas.height, reqH);
-            ctx.font = fontStr;
-            ctx.textBaseline = "alphabetic";
-            ctx.textAlign = "left";
-            ctx.fillStyle = "#ffffff";
-        }
-
-        ctx.clearRect(0, 0, reqW, reqH);
-        ctx.fillText(ch, drawX, drawY);
-        var img = ctx.getImageData(0, 0, reqW, reqH).data;
-
-        var minX = reqW;
-        var minY = reqH;
-        var maxX = -1;
-        var maxY = -1;
-        for (var py = 0; py < reqH; ++py) {
-            var rowOff = py * reqW * 4;
-            for (var px = 0; px < reqW; ++px) {
-                if (img[rowOff + px * 4 + 3] !== 0) {
-                    if (px < minX) minX = px;
-                    if (px > maxX) maxX = px;
-                    if (py < minY) minY = py;
-                    if (py > maxY) maxY = py;
-                }
-            }
-        }
-
-        if (maxX < minX || maxY < minY) {
-            return 0;
-        }
-
-        var bw = maxX - minX + 1;
-        var bh = maxY - minY + 1;
-        if (bw * bh > outCapacity) {
-            return -2;
-        }
-
-        for (var row = 0; row < bh; ++row) {
-            var srcRow = (minY + row) * reqW;
-            var dstRow = outPixels + row * bw;
-            for (var col = 0; col < bw; ++col) {
-                HEAPU8[dstRow + col] = img[(srcRow + minX + col) * 4 + 3];
-            }
-        }
-
-        HEAP32[mBase + 0] = advance;
-        HEAP32[mBase + 1] = bw;
-        HEAP32[mBase + 2] = bh;
-        HEAP32[mBase + 3] = minX - drawX;
-        HEAP32[mBase + 4] = drawY - minY;
-        return 1;
-    } catch (e) {
-        return -1;
-    }
+try{if(codepoint===0||codepoint>0x10FFFF||(codepoint>=0xD800&&codepoint<=0xDFFF))return 0;
+var mb=outMetrics>>2;
+if(codepoint===10||codepoint===13||codepoint===0x200B||codepoint===0x200C||codepoint===0x200D||codepoint===0xFEFF){
+HEAP32[mb]=0;HEAP32[mb+1]=0;HEAP32[mb+2]=0;HEAP32[mb+3]=0;HEAP32[mb+4]=0;return 2;}
+var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st||!st.ctx)return -1;
+var cx=st.ctx,fs=st.fnt(familyPtr,familyLen,scaledPx,weight,style);
+cx.font=fs;cx.textBaseline="alphabetic";cx.textAlign="left";cx.fillStyle="#ffffff";
+var ch=String.fromCodePoint(codepoint),m=cx.measureText(ch),adv=Math.max(1,Math.round(m.width||0));
+if(codepoint===32||codepoint===0x3000||codepoint===160||codepoint===9){
+HEAP32[mb]=adv;HEAP32[mb+1]=0;HEAP32[mb+2]=0;HEAP32[mb+3]=0;HEAP32[mb+4]=0;return 2;}
+var pad=Math.max(6,Math.ceil(scaledPx*0.35)),dx=Math.ceil(Math.max(m.actualBoundingBoxLeft||0,0))+pad;
+var dy=Math.ceil(Math.max(m.actualBoundingBoxAscent||0,m.fontBoundingBoxAscent||0,scaledPx))+pad;
+var rw=Math.min(1024,Math.max(8,dx+Math.ceil(Math.max(m.actualBoundingBoxRight||0,m.width||0,scaledPx))+pad));
+var rh=Math.min(1024,Math.max(8,dy+Math.ceil(Math.max(m.actualBoundingBoxDescent||0,m.fontBoundingBoxDescent||0,Math.ceil(scaledPx*0.4)))+pad));
+if(st.canvas.width<rw||st.canvas.height<rh){st.canvas.width=Math.max(st.canvas.width,rw);st.canvas.height=Math.max(st.canvas.height,rh);
+cx.font=fs;cx.textBaseline="alphabetic";cx.textAlign="left";cx.fillStyle="#ffffff";}
+cx.clearRect(0,0,rw,rh);cx.fillText(ch,dx,dy);var im=cx.getImageData(0,0,rw,rh).data;
+var x0=rw,y0=rh,x1=-1,y1=-1;
+for(var py=0;py<rh;++py){var ro=py*rw*4;for(var px=0;px<rw;++px){if(im[ro+px*4+3]!==0){if(px<x0)x0=px;if(px>x1)x1=px;if(py<y0)y0=py;if(py>y1)y1=py;}}}
+if(x1<x0||y1<y0)return 0;
+var bw=x1-x0+1,bh=y1-y0+1;
+HEAP32[mb]=adv;HEAP32[mb+1]=bw;HEAP32[mb+2]=bh;HEAP32[mb+3]=x0-dx;HEAP32[mb+4]=dy-y0;
+if(bw*bh>outCapacity)return -2;
+for(var r=0;r<bh;++r){var sr=(y0+r)*rw+x0,dr=outPixels+r*bw;for(var c=0;c<bw;++c)HEAPU8[dr+c]=im[(sr+c)*4+3];}
+return 1;}catch(e){return -1;}
 });
 
 #endif // defined(__EMSCRIPTEN__)
@@ -324,6 +211,59 @@ bool IsWebCanvasGlyphAvailable() noexcept {
     return NovaWebCanvasIsAvailableJs() != 0;
 #else
     return false;
+#endif
+}
+
+bool RegisterWebFontFace(StringView family, Span<const uint8_t> fontBytes, uint16_t weight, uint8_t style) noexcept {
+    if (family.IsEmpty() || family.Size() > 256u || HasControlChars(family) || fontBytes.IsEmpty() ||
+        fontBytes.Size() > static_cast<size_t>(INT32_MAX)) {
+        return false;
+    }
+#if defined(__EMSCRIPTEN__)
+    (void)NovaWebCanvasIsAvailableJs();
+    const bool ok = NovaWebCanvasRegisterFontFaceJs(family.Data(), static_cast<int>(family.Size()), fontBytes.Data(),
+                                                    static_cast<int>(fontBytes.Size()), static_cast<int>(weight),
+                                                    static_cast<int>(style)) != 0;
+    if (ok) {
+        ++g_syncWebFontGen;
+    }
+    return ok;
+#else
+    (void)weight;
+    (void)style;
+    return false;
+#endif
+}
+
+bool RegisterWebFontFaceFromUrl(StringView family, StringView url, uint16_t weight, uint8_t style) noexcept {
+    if (family.IsEmpty() || family.Size() > 256u || HasControlChars(family) || !IsSafeWebFontUrl(url)) {
+        return false;
+    }
+#if defined(__EMSCRIPTEN__)
+    (void)NovaWebCanvasIsAvailableJs();
+    const bool ok = NovaWebCanvasRegisterFontFaceUrlJs(family.Data(), static_cast<int>(family.Size()), url.Data(),
+                                                       static_cast<int>(url.Size()), static_cast<int>(weight),
+                                                       static_cast<int>(style)) != 0;
+    if (ok) {
+        ++g_syncWebFontGen;
+    }
+    return ok;
+#else
+    (void)weight;
+    (void)style;
+    return false;
+#endif
+}
+
+uint32_t GetWebFontLoadGeneration() noexcept {
+#if defined(__EMSCRIPTEN__)
+    const uint32_t jsGen = static_cast<uint32_t>(NovaWebCanvasGetFontLoadGenJs());
+    if (jsGen != g_syncWebFontGen) {
+        g_syncWebFontGen = jsGen;
+    }
+    return jsGen;
+#else
+    return g_syncWebFontGen;
 #endif
 }
 
@@ -344,8 +284,21 @@ bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest&
         return false;
     }
 
+    // Handle zero-width control/whitespace codepoints directly without any EM_JS call.
+    if (IsZeroWidthWhitespace(request.codepoint)) {
+        outInfo.advancePx = 0;
+        outInfo.bitmapWidth = 0;
+        outInfo.bitmapHeight = 0;
+        outInfo.bearingX = 0;
+        outInfo.bearingY = 0;
+        outInfo.isWhitespace = true;
+        outInfo.found = true;
+        outInfo.hostFailed = false;
+        return true;
+    }
+
 #if defined(__EMSCRIPTEN__)
-    if (scaledPx < 1 || scaledPx > 256) {
+    if (scaledPx < 1 || scaledPx > 512 || request.family.Size() > static_cast<size_t>(INT32_MAX)) {
         outInfo.found = false;
         outInfo.hostFailed = true;
         return false;
@@ -358,7 +311,7 @@ bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest&
         request.family.Data(), static_cast<int>(request.family.Size()), request.codepoint, scaledPx,
         static_cast<int>(request.weight), static_cast<int>(request.style), outR8Pixels.Data(), cap, metrics);
     if (status == 2) {
-        outInfo.advancePx = metrics[0] > 0 ? metrics[0] : 1;
+        outInfo.advancePx = metrics[0] >= 0 ? metrics[0] : 0;
         outInfo.bitmapWidth = 0;
         outInfo.bitmapHeight = 0;
         outInfo.bearingX = 0;
@@ -378,6 +331,11 @@ bool WebCanvasHostRasterizeCallback(void* userData, const GlyphRasterizeRequest&
         outInfo.found = true;
         outInfo.hostFailed = false;
         return true;
+    }
+    if (status == -2) {
+        // Report required tight bitmap dimensions so DynamicGlyphAtlas can grow m_scratchPixels and retry.
+        outInfo.bitmapWidth = metrics[1];
+        outInfo.bitmapHeight = metrics[2];
     }
     outInfo.found = false;
     outInfo.hostFailed = (status < 0);
@@ -409,25 +367,67 @@ GlyphRasterizerBackend WebCanvasGlyphRasterizer::BackendKind() const noexcept { 
 
 FontFaceMetrics WebCanvasGlyphRasterizer::QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
                                                            float scale) const noexcept {
+    // Pure-C++ generation check on synchronous font registrations (zero EM_JS on cache hits).
+    // Async FontFace.load() completion is polled once per frame via SyncAsyncWebFontGeneration().
+    if (g_syncWebFontGen != m_cachedFontGeneration) {
+        for (size_t i = 0u; i < kFaceMetricsCacheCapacity; ++i) {
+            m_metricsCache[i].valid = false;
+        }
+        m_metricsCacheCursor = 0u;
+        m_cachedFontGeneration = g_syncWebFontGen;
+    }
+
+    const uint16_t clampedPx = ClampWebPixelSize(pixelSize);
+    const float effectiveScale = ClampWebScale(scale > 0.0f ? (scale * m_inner.CanvasScale()) : m_inner.CanvasScale());
+    const uint16_t scaleMilli = static_cast<uint16_t>(RoundToInt32Web(effectiveScale * 1000.0f));
+    const uint32_t familyHash = ComputeWebFontId(family, weight);
+
+    for (size_t i = 0u; i < kFaceMetricsCacheCapacity; ++i) {
+        const CachedMetricsEntry& e = m_metricsCache[i];
+        if (e.valid && e.familyHash == familyHash && e.pixelSize == clampedPx && e.weight == weight &&
+            e.scaleMilli == scaleMilli) {
+            return e.metrics;
+        }
+    }
+
     FontFaceMetrics metrics = m_inner.QueryFaceMetrics(family, pixelSize, weight, scale);
-    metrics.actualFontId = ComputeWebFontId(family, weight);
+    metrics.actualFontId = familyHash;
 #if defined(__EMSCRIPTEN__)
     if (m_hostAttached) {
         const int32_t scaledPx = RoundToInt32Web(static_cast<float>(metrics.pixelSize) * metrics.scale);
         float measured[4]{};
-        if (scaledPx >= 1 && scaledPx <= 256 &&
-            NovaWebCanvasMeasureFaceMetricsJs(family.Data(), static_cast<int>(family.Size()), scaledPx,
-                                              static_cast<int>(weight), 0, measured) != 0) {
-            metrics.ascent = measured[0];
-            metrics.descent = measured[1];
-            metrics.lineSpacing = measured[2];
-            metrics.xHeight = measured[3];
-            metrics.underlinePosition = metrics.descent * 0.5f;
-            metrics.underlineThickness = metrics.scale;
+        if (scaledPx >= 1 && scaledPx <= 512 && family.Size() <= static_cast<size_t>(INT32_MAX)) {
+            ++m_metricsJsCalls;
+            if (NovaWebCanvasMeasureFaceMetricsJs(family.Data(), static_cast<int>(family.Size()), scaledPx,
+                                                  static_cast<int>(weight), 0, measured) != 0) {
+                metrics.ascent = measured[0];
+                metrics.descent = measured[1];
+                metrics.lineSpacing = measured[2];
+                metrics.xHeight = measured[3];
+                metrics.underlinePosition = metrics.descent * 0.5f;
+                metrics.underlineThickness = metrics.scale;
+            }
         }
     }
 #endif
+    CachedMetricsEntry& slot = m_metricsCache[m_metricsCacheCursor];
+    m_metricsCacheCursor = (m_metricsCacheCursor + 1u) % static_cast<uint32_t>(kFaceMetricsCacheCapacity);
+    slot.valid = true;
+    slot.familyHash = familyHash;
+    slot.pixelSize = clampedPx;
+    slot.weight = weight;
+    slot.scaleMilli = scaleMilli;
+    slot.metrics = metrics;
     return metrics;
+}
+
+void WebCanvasGlyphRasterizer::SyncAsyncWebFontGeneration() noexcept {
+    const uint32_t jsGen = GetWebFontLoadGeneration();
+    if (jsGen != g_syncWebFontGen) {
+        g_syncWebFontGen = jsGen;
+        ClearMetricsCache();
+        m_cachedFontGeneration = jsGen;
+    }
 }
 
 bool WebCanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
@@ -435,12 +435,27 @@ bool WebCanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& reque
     return m_inner.RasterizeGlyph(request, outR8Pixels, outInfo);
 }
 
-void WebCanvasGlyphRasterizer::SetCanvasScale(float scale) noexcept { m_inner.SetCanvasScale(scale); }
+void WebCanvasGlyphRasterizer::SetCanvasScale(float scale) noexcept {
+    const float prev = m_inner.CanvasScale();
+    m_inner.SetCanvasScale(scale);
+    if (fabsf(m_inner.CanvasScale() - prev) > 1e-4f) {
+        ClearMetricsCache();
+    }
+}
 
 float WebCanvasGlyphRasterizer::CanvasScale() const noexcept { return m_inner.CanvasScale(); }
 
 bool WebCanvasGlyphRasterizer::IsHostAvailable() const noexcept { return m_hostAttached; }
 
 uint64_t WebCanvasGlyphRasterizer::HostCallCount() const noexcept { return m_inner.HostCallCount(); }
+
+void WebCanvasGlyphRasterizer::ClearMetricsCache() noexcept {
+    for (size_t i = 0u; i < kFaceMetricsCacheCapacity; ++i) {
+        m_metricsCache[i].valid = false;
+    }
+    m_metricsCacheCursor = 0u;
+}
+
+uint64_t WebCanvasGlyphRasterizer::MetricsJsCallCount() const noexcept { return m_metricsJsCalls; }
 
 } // namespace nova::ui

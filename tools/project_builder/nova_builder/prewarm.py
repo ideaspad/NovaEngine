@@ -1,9 +1,35 @@
-"""EXPORT-08 / C08-01: Shader prewarm table (pso_prewarm.json) generator and missing-variant gate."""
+"""EXPORT-08 / C08-01 / G12: Shader prewarm table v2 (formal) & v1 (legacy regression only)."""
 from __future__ import annotations
 
 import re
 from typing import Any
 
+from .prewarm_v2 import (
+    MAX_PREWARM_V2_BYTES,
+    MAX_PREWARM_V2_TABLE_ENTRIES,
+    NVSH_MAGIC,
+    NVSH_V1_VERSION,
+    PREWARM_V2_ENGINE_CACHE_VERSION,
+    PREWARM_V2_SCHEMA_VERSION,
+    SHADER_ERROR_CODES,
+    SHADER_PACKAGE_TARGETS,
+    ShaderPackageError,
+    build_default_builtin_prewarm_v2,
+    build_pso_prewarm_v2,
+    canonical_json_v2_bytes,
+    canonical_sha256_v2,
+    compute_pipeline_key,
+    compute_program_key,
+    compute_stage_variant_key,
+    merge_program_reflection,
+    serialize_nvsh_v1_bytes,
+    validate_package_rel_path,
+    validate_pso_prewarm_v2,
+    validate_shader_passes_config,
+    validate_stage_reflection,
+    verify_nvsh_v1_bytes,
+)
+from .prewarm_metal import verify_nvsh_v2_bytes
 from .profiles import ResolveError
 
 SUPPORTED_BACKENDS = ("Vulkan", "WebGL2", "Metal")

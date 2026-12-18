@@ -58,6 +58,13 @@ if(NOVA_SANITIZER STREQUAL "undefined")
         TARGET_DIRECTORY nova_ui
         PROPERTIES COMPILE_OPTIONS "-fno-sanitize=alignment"
     )
+    if(EXISTS "${NOVA_REPO_ROOT}/engine/ui/rmlui_data_model.cpp")
+        set_source_files_properties(
+            "${NOVA_REPO_ROOT}/engine/ui/rmlui_data_model.cpp"
+            TARGET_DIRECTORY nova_ui
+            PROPERTIES COMPILE_OPTIONS "-fno-sanitize=alignment"
+        )
+    endif()
 endif()
 
 add_executable(nova_ui_window_stack_tests

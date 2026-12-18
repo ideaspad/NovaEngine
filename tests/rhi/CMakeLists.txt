@@ -1,8 +1,8 @@
-# M2 TASK-003-02 RHI conformance + golden image runner (ADR-0021: Emscripten WASM + WebGL2).
+# M2 TASK-003-02 RHI conformance + golden image runner (ADR-0024: Emscripten WASM + WebGL2 + Null).
 cmake_minimum_required(VERSION 3.22)
 
 if(NOT EMSCRIPTEN)
-    message(FATAL_ERROR "ADR-0021: tests/rhi conformance runner requires Emscripten wasm32 (WebGL2 + Null); Native Windows Vulkan runner is retired.")
+    message(FATAL_ERROR "ADR-0024: tests/rhi conformance runner requires Emscripten wasm32 (WebGL2 + Null).")
 endif()
 
 add_executable(rhi_conformance_webgl2

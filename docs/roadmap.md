@@ -43,7 +43,7 @@
 | **P0-1：`daScript` 双端编译与两档 WASM 包体** | ① 本机 `g++ 15.1 (MinGW)` 编译锁定 Commit 的 `daScript` 并跑通 `options gen2` + `addExtern` + `CodeOfPolicies`；② 用 `emcc 3.1.41` 分别编译 **完整 `libDaScript` 解释器 WASM** 与 **`Standalone Context AOT + libDaScriptNano` WASM**；③ 验证 x64 主机生成的代码在 wasm32 目标的大小、对齐与字段偏移符合目标 ABI，指针宽度允许不同 | MinGW 与 Emscripten 编译日志；两档 WASM **未压缩字节数、Brotli 字节数与初始化耗时** | 两档都要运行有宿主绑定的同一玩法并对齐输出。区分编译、生成、链接、上下文初始化与绑定错误。换编译器可定位工具链差异，原工具链的失败单独保留 |
 | **P0-2：`RmlUi` 去 FreeType 双端编译与包体** | 以 `RMLUI_FONT_ENGINE=none` 为候选并关闭 SVG/Lottie，核对锁定版本的构建选项与链接图，同时编通 Windows Native 与 Emscripten WASM，挂载桩 `RenderInterface` 与 `FontEngineInterface` | Native / WASM 编译结果；`RmlUi` 单模块 WASM 未压缩与 Brotli 增量体积 | 在无 FreeType 的产物中测中文排版、命中与数据更新。逐项核对链接符号、缺字、度量和生成几何 |
 | **P0-3：移动浏览器 WebGL2 最小探测** | 用 Emscripten WASM + WebGL2 + Canvas 2D 中文字形上传包在移动浏览器真机实测 | WASM 加载方式、WebGL2 实际能力、字形上传耗时、首帧与内存基线 | 记录浏览器加载、上下文创建、首个中文可交互画面与恢复后的首次输入。桌面结果仅作对照 |
-| **P0-4：Vulkan 1.3 + 两段式离线 Shader** | 在完整工具链上实测 `Slang -> SPIR-V -> SPIRV-Cross (--es --version 300)` 生成 Sprite / SDF / RmlUi 三套最小 Shader，在真实 Vulkan 1.3（开验证层）与 WebGL2 上下文编译通过 | 双目标编译日志、反射布局与 `BackendBindingRemap` 一致性报告 | 三类 Shader 全部在两个真实后端完成绘制与回读。GLSL 450 同题对照可定位 Slang 前端、转译或驱动差异，不能替代 Slang 通过 |
+| **P0-4：原生图形后端 + 离线 Shader** | 在完整工具链上实测统一 Slang 前端输出目标载荷（Windows D3D12 走离线 DXIL + Debug Layer/GBV；Android Vulkan 1.1 及以上走 SPIR-V + 验证层；WebGL2 走 `SPIRV-Cross --es --version 300`），生成 Sprite / SDF / RmlUi 三套最小 Shader 并在真实后端上下文编译通过（按 [ADR-0026](adr/0026-native-graphics.md) 保留 P0-4 原实验编号） | 双目标/各目标编译日志、反射布局与 `BackendBindingRemap` / 根签名一致性报告 | 三类 Shader 全部在真实后端完成绘制与回读。GLSL 450 同题对照可定位 Slang 前端、转译或驱动差异，不能替代 Slang 通过 |
 
 ### 2.1 同壳组合的输入与通过条件
 
@@ -141,7 +141,7 @@
 | :--- | :--- | :--- |
 | **E01** | Native / WASM 核心复用 | 同一 C++ Core + `daScript` + `RmlUi` 双编译；同一玩法数据与输入在 Windows 开发壳 / WebGL2 / Headless 跑通，分别记录脚本档与平台派生产物 |
 | **E02** | 多语言脚本层与 `daScript` 吞吐 | ① 1K/10K/20K/50K 实测 `daScript` 静态直调 vs `PtrCall` vs `VariantCall` 及单体脚本 vs 批量遍历；② 经纯 C ABI 挂 1 个极简 Mock `ScriptLanguage` 验证多语言解耦 |
-| **E03** | 异构 RHI、Pass 与 Shader | `Null + WebGL2 + Vulkan 1.3` 跑同一 `RenderPipeline`（槽位 Pass）；通过 **Backend Conformance** 与 **Golden Image 容差比对**；动态销毁资源零 Vulkan 验证层报错 |
+| **E03** | 异构 RHI、Pass 与 Shader | `Null + WebGL2 + D3D12（Windows）+ Vulkan 1.1 及以上（Android）` 跑同一 `RenderPipeline`（槽位 Pass）；通过 **Backend Conformance** 与 **Golden Image 容差比对**；动态销毁资源零 D3D12 Debug Layer/GBV 与 Vulkan 验证层报错 |
 | **E04** | 统一 `Graphics2D` + `RmlUi` 同源 | ① **双 Canvas**（相机移动时 `WorldCanvas` 动、`ScreenCanvas` 静止）；② **角色头顶血条**；③ 透明排序 + 多纹理 + Scissor 裁剪不破坏顺序；④ 中文动态字形图集与淘汰；⑤ 1K/10K/20K/50K 吞吐与 `BatchBreaks` 基线 |
 | **E05** | 双平面微内核与插件隔离 | `ModuleGraph` 缺失/循环依赖报错；`EffectScope` 卸载自动清理回调；`ServiceRegistry` 运行期锁死热路径查找；Headless 不加载渲染；挂载独立测试插件验证注册、失败回滚与卸载 |
 | **E07** | Web 完整游戏成本 | 桌面浏览器与移动浏览器运行同一 PoC Bundle，按脚本档分别记录 Core、脚本、RmlUi 的未压缩和 Brotli 字节、首屏总量、首次有效交互、内存高水位、帧时间与温升长稳 |
@@ -231,6 +231,6 @@ E07 和 E09 的组合结果附浏览器与系统版本、设备、加载方式�
 - 分开记录线性内存容量、实际分配高水位、宿主进程占用与显存估计。不能把 WASM 初始容量 48–64 MiB 与“空场景 < 40 MB”直接比较。采用 §4.1.1 的驻留增量指标，保留同源绝对值。
 
 ### 4.4 内存安全与随机 Fuzz 红线
-- Native 验收必须覆盖 **ASan 与 UBSan**（可分开运行）。先用小型自检确认对应检测器实际生效。若本机 MinGW 缺运行库，可用受支持的 Clang 构建补测，保留 MinGW 目标自身的编译及回归结果；
+- Native 验收必须覆盖 **ASan 与 UBSan**（可分开运行；Windows 原生 MSVC x64 采用 `/fsanitize=address` 隔离运行并辅以静态/UBSan 复核）。先用小型自检确认对应检测器实际生效；
 - 编写 **核心运行时随机操作 Fuzz Test**（持续数万次随机 Spawn / Destroy / AddComponent / RemoveComponent / SetParent 造环 / `DeferredQueue` 满载 / L1-L2 热更回滚），拷打 64-bit 代际句柄、`ComponentPool` 与 `ScriptStateBlock`；
 - 验证 **`daScript` Interpreter 与 AOT 行为一致**，同构建的 **Headless 与 GPU 可见运行态权威指纹一致**，跨构建按 [回放判据](./scene.md) 比较。

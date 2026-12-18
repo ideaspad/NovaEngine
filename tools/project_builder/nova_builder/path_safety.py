@@ -38,7 +38,7 @@ def safe_join(root: Path, rel: str, *, label: str = "path") -> Path:
     """Join a relative path under root and verify the normalized/resolved path stays strictly inside root."""
     if not isinstance(rel, str) or not rel.strip():
         raise PathTraversalError(f"Empty or invalid {label}")
-    if "\x00" in rel or "\r" in rel or "\n" in rel:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel):
         raise PathTraversalError(f"Control character rejected in {label}: {rel!r}")
     if rel.startswith(("/", "\\")) or rel.startswith(("//", "\\\\")):
         raise PathTraversalError(f"Absolute or UNC path rejected in {label}: {rel!r}")
@@ -52,6 +52,9 @@ def safe_join(root: Path, rel: str, *, label: str = "path") -> Path:
             continue
         if part == ".." or ":" in part:
             raise PathTraversalError(f"Path traversal rejected in {label}: {rel!r}")
+        stem = part.split(".", 1)[0].lower()
+        if stem in _WIN_RESERVED_NAMES:
+            raise PathTraversalError(f"Reserved device name rejected in {label}: {rel!r}")
         cleaned_parts.append(part)
 
     if not cleaned_parts:

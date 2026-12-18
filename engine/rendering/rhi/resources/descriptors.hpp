@@ -106,6 +106,10 @@ struct ShaderModuleDesc {
     ShaderStage stage = ShaderStage::None;
     StringView entryPoint;
     StringView source;
+    // Metal only. Bindings and 32-byte SHA-256 of the offline library are borrowed
+    // until CreateShaderModule returns. Other backends leave both spans empty.
+    Span<const MetalBindingRemap> metalBindings{};
+    Span<const u8> payloadDigest{};
 };
 
 struct NormalizedShaderModuleDesc {

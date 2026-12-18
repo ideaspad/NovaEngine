@@ -5,13 +5,17 @@ Run from GameEngine root with Python 3.11+:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
+
+LOG_LOCK = threading.Lock()
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -28,8 +32,10 @@ FORBIDDEN_LINK = re.compile(
 
 ALLOWED_WASM_IMPORTS = {
     "exit",
+    "__assert_fail",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",
@@ -88,14 +94,15 @@ def invoke(log_dir: Path, env: dict, *args, timeout: int = 600):
         timeout=timeout,
     )
     elapsed = time.monotonic() - t0
-    with (log_dir / "commands.log").open("a", encoding="utf-8") as log:
-        print(f"> [{elapsed:.2f}s] {subprocess.list2cmdline(cmd)}", file=log)
-        print(f"exit={run.returncode}", file=log)
-        if run.stdout:
-            print("STDOUT:\n" + run.stdout.rstrip(), file=log)
-        if run.stderr:
-            print("STDERR:\n" + run.stderr.rstrip(), file=log)
-        print("", file=log)
+    with LOG_LOCK:
+        with (log_dir / "commands.log").open("a", encoding="utf-8") as log:
+            print(f"> [{elapsed:.2f}s] {subprocess.list2cmdline(cmd)}", file=log)
+            print(f"exit={run.returncode}", file=log)
+            if run.stdout:
+                print("STDOUT:\n" + run.stdout.rstrip(), file=log)
+            if run.stderr:
+                print("STDERR:\n" + run.stderr.rstrip(), file=log)
+            print("", file=log)
     if run.returncode != 0:
         raise RuntimeError(
             f"Command failed (exit {run.returncode}): {subprocess.list2cmdline(cmd)}\n"
@@ -147,38 +154,15 @@ def parse_summary(stdout: str) -> dict:
     return {"lines": lines, "summary": kv, "group_hashes": group_hashes}
 
 
+INPUT_SOURCES = ("key_codes.cpp", "raw_events.cpp", "action_map.cpp", "input_router.cpp")
+CAMERA_SOURCES = ("screen_adapter.cpp", "camera2d_controller.cpp", "camera2d_system.cpp")
+EXPECTED_GROUPS = 8
+
+
 def build_and_run(out: Path, env: dict, name: str, sanitizer: str = "") -> dict:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
-
-    print(f"[{name}] configuring & building...", flush=True)
-    invoke(build_dir, env, *cmake_cmd)
-    invoke(
-        build_dir,
-        env,
-        "cmake",
-        "--build",
-        build_dir,
-        "--target",
-        "harden_input_tests",
-        "harden_input_adapter_tests",
-        "--parallel",
-        "6",
-    )
+    has_cmake = bool(shutil.which("cmake", path=env.get("PATH")) and shutil.which("ninja", path=env.get("PATH")))
 
     expected_flags = [
         "-std=c++20",
@@ -190,16 +174,114 @@ def build_and_run(out: Path, env: dict, name: str, sanitizer: str = "") -> dict:
         "-fno-exceptions",
         "-ffp-contract=off",
     ]
-    commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
-    checked_own = 0
-    for item in commands:
-        src_path = Path(item["file"]).resolve()
-        if src_path.is_relative_to(HERE):
-            tokens = item["command"].split()
-            for flag in expected_flags:
-                require(flag in tokens, f"Missing {flag} for {src_path} in {name}")
-            checked_own += 1
-    require(checked_own >= 1, f"No own source entries in compile_commands.json for {name}")
+
+    if has_cmake:
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+        print(f"[{name}] configuring & building (cmake+ninja)...", flush=True)
+        invoke(build_dir, env, *cmake_cmd)
+        invoke(
+            build_dir,
+            env,
+            "cmake",
+            "--build",
+            build_dir,
+            "--target",
+            "harden_input_tests",
+            "harden_input_adapter_tests",
+            "--parallel",
+            "6",
+        )
+
+        commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+        checked_own = 0
+        for item in commands:
+            src_path = Path(item["file"]).resolve()
+            if src_path.is_relative_to(HERE):
+                tokens = item["command"].split()
+                for flag in expected_flags:
+                    require(flag in tokens, f"Missing {flag} for {src_path} in {name}")
+                checked_own += 1
+        require(checked_own >= 1, f"No own source entries in compile_commands.json for {name}")
+        lib_input = build_dir / "input" / "libnova_input.a"
+        obj_dir = build_dir / "CMakeFiles" / "harden_input_tests.dir"
+    else:
+        print(f"[{name}] building (direct em++)...", flush=True)
+        obj_dir = build_dir / "obj"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        san_flags = (
+            [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+            if sanitizer
+            else []
+        )
+        cc_flags = [*expected_flags, *san_flags]
+        base_inc = [
+            "-I" + str(ROOT / "engine" / "foundation"),
+            "-I" + str(ROOT / "engine" / "camera" / "2d"),
+            "-I" + str(ROOT / "engine" / "input"),
+        ]
+        adapter_inc = [
+            *base_inc,
+            "-I" + str(ROOT / "engine" / "runtime_2d"),
+            "-I" + str(ROOT / "engine" / "rendering" / "rhi"),
+        ]
+        link_flags = [
+            "-O1" if sanitizer else "-O2",
+            *san_flags,
+            "-sENVIRONMENT=node",
+            "-sWASM_ASYNC_COMPILATION=0",
+            "-sEXIT_RUNTIME=1",
+            "-sALLOW_MEMORY_GROWTH=1",
+        ]
+        if not sanitizer:
+            link_flags.append("-sSTACK_OVERFLOW_CHECK=2")
+
+        input_objs = [obj_dir / (Path(src).stem + ".o") for src in INPUT_SOURCES]
+        fnd_obj = obj_dir / "nova_foundation.o"
+        cam_objs = [obj_dir / (Path(src).stem + ".o") for src in CAMERA_SOURCES]
+        test_obj = obj_dir / "test_harden_input.o"
+        adapter_test_obj = obj_dir / "test_harden_input_adapter.o"
+        adapter_sys_obj = obj_dir / "input_system_2d.o"
+
+        compile_jobs = [
+            *((base_inc, ROOT / "engine" / "input" / src, obj) for src, obj in zip(INPUT_SOURCES, input_objs)),
+            (base_inc, ROOT / "engine" / "foundation" / "nova_foundation.cpp", fnd_obj),
+            *((base_inc, ROOT / "engine" / "camera" / "2d" / src, obj) for src, obj in zip(CAMERA_SOURCES, cam_objs)),
+            (base_inc, HERE / "test_harden_input.cpp", test_obj),
+            (adapter_inc, HERE / "test_harden_input_adapter.cpp", adapter_test_obj),
+            (adapter_inc, ROOT / "engine" / "runtime_2d" / "input_system_2d.cpp", adapter_sys_obj),
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(invoke, build_dir, env, "em++", *cc_flags, *inc, "-c", src, "-o", obj)
+                    for inc, src, obj in compile_jobs]
+            for fut in futs:
+                fut.result()
+
+        lib_input = build_dir / "libnova_input.a"
+        if lib_input.exists():
+            lib_input.unlink()
+        ar_tool = "emar" if shutil.which("emar", path=env.get("PATH")) else "llvm-ar"
+        invoke(build_dir, env, ar_tool, "rcs", lib_input, *input_objs)
+
+        support_objs = [fnd_obj, *cam_objs]
+        invoke(build_dir, env, "em++", *link_flags, f"-Wl,-Map={build_dir / 'harden_input_tests.map'}",
+               test_obj, lib_input, *support_objs, "-o", build_dir / "harden_input_tests.js")
+        invoke(build_dir, env, "em++", *link_flags, f"-Wl,-Map={build_dir / 'harden_input_adapter_tests.map'}",
+               adapter_test_obj, adapter_sys_obj, lib_input, *support_objs, "-o",
+               build_dir / "harden_input_adapter_tests.js")
 
     map_path = build_dir / "harden_input_tests.map"
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
@@ -211,13 +293,14 @@ def build_and_run(out: Path, env: dict, name: str, sanitizer: str = "") -> dict:
     imports_info = {}
     if not sanitizer:
         nm_tool = "llvm-nm" if shutil.which("llvm-nm", path=env.get("PATH")) else "emnm"
-        nm_lib, _ = invoke(build_dir, env, nm_tool, "-C", build_dir / "input" / "libnova_input.a")
+        nm_lib, _ = invoke(build_dir, env, nm_tool, "-C", lib_input)
         require(
             not re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr)<", nm_lib.stdout),
             "STL symbol detected in libnova_input.a",
         )
-        obj_dir = build_dir / "CMakeFiles" / "harden_input_tests.dir"
-        objs = list(obj_dir.glob("*.o")) + list(obj_dir.glob("*.obj"))
+        objs = [obj_dir / "test_harden_input.o"] if (obj_dir / "test_harden_input.o").exists() else (
+            list(obj_dir.glob("*.o")) + list(obj_dir.glob("*.obj"))
+        )
         require(len(objs) >= 1, "Missing harden_input_tests object file")
         nm_obj, _ = invoke(build_dir, env, nm_tool, "-C", objs[0])
         require(
@@ -242,12 +325,13 @@ def build_and_run(out: Path, env: dict, name: str, sanitizer: str = "") -> dict:
     (out / f"{name}_output.log").write_text(run_res.stdout, encoding="utf-8")
 
     s = parsed["summary"]
-    require(s.get("groups") == "7", f"{name}: expected groups=7, got {s}")
+    require(s.get("groups") == str(EXPECTED_GROUPS), f"{name}: expected groups={EXPECTED_GROUPS}, got {s}")
     require(s.get("leaks") == "0", f"{name}: expected leaks=0, got {s}")
     require(s.get("active_bytes") == "0" and s.get("active_count") == "0", f"{name}: active memory not 0: {s}")
     require("hot_allocs=0" in run_res.stdout, f"{name}: missing hot_allocs=0")
     require("steady_allocs=0" in run_res.stdout, f"{name}: missing steady_allocs=0")
-    require(len(parsed["group_hashes"]) == 7, f"{name}: expected 7 group hashes, got {parsed['group_hashes']}")
+    require(len(parsed["group_hashes"]) == EXPECTED_GROUPS,
+            f"{name}: expected {EXPECTED_GROUPS} group hashes, got {parsed['group_hashes']}")
 
     adapter_exe = build_dir / "harden_input_adapter_tests.js"
     adapter_run, adapter_elapsed = invoke(build_dir, env, "node", adapter_exe)

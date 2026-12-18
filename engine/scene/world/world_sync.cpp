@@ -17,11 +17,11 @@ bool TransformBitDifferent(const Transform2D& a, const Transform2D& b) noexcept 
     return memcmp(&a, &b, sizeof(Transform2D)) != 0;
 }
 
-struct CommitGuard {
-    explicit CommitGuard(bool& flag) noexcept : active(flag) {
+struct FlagGuard {
+    explicit FlagGuard(bool& flag) noexcept : active(flag) {
         active = true;
     }
-    ~CommitGuard() noexcept {
+    ~FlagGuard() noexcept {
         active = false;
     }
     bool& active;
@@ -54,6 +54,9 @@ void SyncPlanner::ResetBuffers() noexcept {
 }
 
 Result<void> SyncPlanner::Reserve(uint32_t maxCapacity) {
+    if (m_dispatchingDestroy) {
+        return Fail(ErrorCode::InvalidState, "destroy notifications");
+    }
     if (!maxCapacity || maxCapacity > kWorldEntityCapacityLimit || !m_alloc.IsValid()) {
         return Fail(ErrorCode::InvalidArgument, "sync planner capacity");
     }
@@ -356,6 +359,9 @@ Result<SyncStats> SyncPlanner::Prepare(const SceneWorld& world, Span<const Entit
 }
 
 Result<SyncStats> SyncPlanner::Sync(SceneWorld& world, Span<const EntitySpec> desired, SyncOptions options) {
+    if (m_dispatchingDestroy || world.m_dispatchingDestroy) {
+        return Fail(ErrorCode::InvalidState, "destroy notifications");
+    }
     Result<SyncStats> planned = PlanAgainstWorld(world, desired, options);
     if (!planned) {
         return planned;
@@ -363,92 +369,97 @@ Result<SyncStats> SyncPlanner::Sync(SceneWorld& world, Span<const EntitySpec> de
     SyncStats stats = planned.Value();
     const uint32_t count = static_cast<uint32_t>(desired.Size());
 
-    // Preflight passed completely; from this point every operation is guaranteed non-failing.
-    CommitGuard guard(world.m_committing);
+    {
+        // Preflight passed completely; from this point every operation is guaranteed non-failing.
+        FlagGuard guard(world.m_committing);
 
-    // Phase A: Detach any retained entity whose current parent is removed or changing.
-    // This protects surviving children when their old parent is destroyed AND breaks any
-    // parent-child inversion (e.g., A->B becoming B->A) before reparenting.
-    for (uint32_t i = 0; i < count; ++i) {
-        const EntityHandle h = m_existingHandles.Data()[i];
-        if (!h.IsValid()) {
-            continue;
-        }
-        const HierarchyComponent* node = world.m_tree.Get(h);
-        if (!node || !node->parent.IsValid()) {
-            continue;
-        }
-        const EntityUUID curParentUuid = world.Id(node->parent);
-        const bool parentRemoved = (m_retainedSlots.Data()[node->parent.Index()] == 0u);
-        if (parentRemoved || !(curParentUuid == desired[i].parent)) {
-            (void)world.m_tree.SetParent(h, {});
-            if (parentRemoved) {
-                ++stats.detachedBeforeRemoveCount;
+        // Phase A: Detach any retained entity whose current parent is removed or changing.
+        // This protects surviving children when their old parent is destroyed AND breaks any
+        // parent-child inversion (e.g., A->B becoming B->A) before reparenting.
+        for (uint32_t i = 0; i < count; ++i) {
+            const EntityHandle h = m_existingHandles.Data()[i];
+            if (!h.IsValid()) {
+                continue;
             }
-            if (!desired[i].parent.Valid()) {
+            const HierarchyComponent* node = world.m_tree.Get(h);
+            if (!node || !node->parent.IsValid()) {
+                continue;
+            }
+            const EntityUUID curParentUuid = world.Id(node->parent);
+            const bool parentRemoved = (m_retainedSlots.Data()[node->parent.Index()] == 0u);
+            if (parentRemoved || !(curParentUuid == desired[i].parent)) {
+                (void)world.m_tree.SetParent(h, {});
+                if (parentRemoved) {
+                    ++stats.detachedBeforeRemoveCount;
+                }
+                if (!desired[i].parent.Valid()) {
+                    ++stats.reparentedCount;
+                }
+            }
+        }
+
+        // Phase B: Destroy all removed entities atomically (child-before-parent, no intermediate publish).
+        m_destroyedUuids.Clear();
+        for (size_t r = 0; r < m_removedHandles.Size(); ++r) {
+            const EntityHandle victim = m_removedHandles.Data()[r];
+            if (world.m_tree.Get(victim)) {
+                world.DestroySubtreeInSync(victim, m_destroyedUuids);
+            }
+        }
+
+        // Phase C: Spawn new entities in topological order (slots & uniqueness already proven).
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t idx = m_topoOrder.Data()[k];
+            if (m_existingHandles.Data()[idx].IsValid()) {
+                continue;
+            }
+            const EntitySpec& spec = desired[idx];
+            m_existingHandles.Data()[idx] = world.SpawnEntityInSync(spec.id, spec.data, spec.local);
+        }
+
+        // Phase D: Link hierarchy parent-before-child in topological order.
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t idx = m_topoOrder.Data()[k];
+            const EntityHandle h = m_existingHandles.Data()[idx];
+            const uint32_t pIdx = m_parentSpecIdx.Data()[idx];
+            const EntityHandle desiredParent =
+                (pIdx == kInvalidIndex) ? EntityHandle{} : m_existingHandles.Data()[pIdx];
+            const HierarchyComponent* node = world.m_tree.Get(h);
+            if (node && node->parent != desiredParent) {
+                (void)world.m_tree.SetParent(h, desiredParent);
                 ++stats.reparentedCount;
             }
         }
-    }
 
-    // Phase B: Destroy all removed entities atomically (child-before-parent, no intermediate publish).
-    m_destroyedUuids.Clear();
-    for (size_t r = 0; r < m_removedHandles.Size(); ++r) {
-        const EntityHandle victim = m_removedHandles.Data()[r];
-        if (world.m_tree.Get(victim)) {
-            world.DestroySubtreeInSync(victim, m_destroyedUuids);
+        // Phase E: Update local transforms and attributes ONLY for retained entities whose values changed.
+        for (uint32_t i = 0; i < count; ++i) {
+            const EntityHandle h = m_existingHandles.Data()[i];
+            const EntitySpec& spec = desired[i];
+            const HierarchyComponent* node = world.m_tree.Get(h);
+            if (node && TransformBitDifferent(node->local, spec.local)) {
+                (void)world.m_tree.SetLocal(h, spec.local);
+                ++stats.localUpdatedCount;
+            }
+            const Attributes* curData = world.m_attributes.Get(h);
+            if (curData && (curData->score != spec.data.score || !(curData->target == spec.data.target))) {
+                world.UpdateAttributesInSync(h, spec.data);
+                ++stats.dataUpdatedCount;
+            }
         }
-    }
 
-    // Phase C: Spawn new entities in topological order (slots & uniqueness already proven).
-    for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t idx = m_topoOrder.Data()[k];
-        if (m_existingHandles.Data()[idx].IsValid()) {
-            continue;
+        // Phase F: Refresh hierarchy (guaranteed finite by preflight).
+        Result<unsigned> refreshed = world.Refresh();
+        if (!refreshed) {
+            return refreshed.GetError();
         }
-        const EntitySpec& spec = desired[idx];
-        m_existingHandles.Data()[idx] = world.SpawnEntityInSync(spec.id, spec.data, spec.local);
+        stats.refreshedCount = refreshed.Value();
     }
 
-    // Phase D: Link hierarchy parent-before-child in topological order.
-    for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t idx = m_topoOrder.Data()[k];
-        const EntityHandle h = m_existingHandles.Data()[idx];
-        const uint32_t pIdx = m_parentSpecIdx.Data()[idx];
-        const EntityHandle desiredParent = (pIdx == kInvalidIndex) ? EntityHandle{} : m_existingHandles.Data()[pIdx];
-        const HierarchyComponent* node = world.m_tree.Get(h);
-        if (node && node->parent != desiredParent) {
-            (void)world.m_tree.SetParent(h, desiredParent);
-            ++stats.reparentedCount;
-        }
-    }
-
-    // Phase E: Update local transforms and attributes ONLY for retained entities whose values changed.
-    for (uint32_t i = 0; i < count; ++i) {
-        const EntityHandle h = m_existingHandles.Data()[i];
-        const EntitySpec& spec = desired[i];
-        const HierarchyComponent* node = world.m_tree.Get(h);
-        if (node && TransformBitDifferent(node->local, spec.local)) {
-            (void)world.m_tree.SetLocal(h, spec.local);
-            ++stats.localUpdatedCount;
-        }
-        const Attributes* curData = world.m_attributes.Get(h);
-        if (curData && (curData->score != spec.data.score || !(curData->target == spec.data.target))) {
-            world.UpdateAttributesInSync(h, spec.data);
-            ++stats.dataUpdatedCount;
-        }
-    }
-
-    // Phase F: Refresh hierarchy (guaranteed finite by preflight).
-    Result<unsigned> refreshed = world.Refresh();
-    if (!refreshed) {
-        return refreshed.GetError();
-    }
-    stats.refreshedCount = refreshed.Value();
-
-    // Phase G: Deliver onDestroy callbacks after world state is completely consistent.
-    if (world.onDestroy) {
-        for (size_t d = 0; d < m_destroyedUuids.Size(); ++d) {
+    // Phase G: the commit is visible. Pin the world and the UUID queue until delivery finishes.
+    if (world.onDestroy && !m_destroyedUuids.IsEmpty()) {
+        FlagGuard pinQueue(m_dispatchingDestroy);
+        FlagGuard pinWorld(world.m_dispatchingDestroy);
+        for (size_t d = 0; d < m_destroyedUuids.Size() && world.onDestroy; ++d) {
             world.onDestroy.Invoke(m_destroyedUuids.Data()[d]);
         }
     }

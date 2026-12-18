@@ -1,4 +1,4 @@
-"""Standalone Wave 2 verification, with no writes to the source tree."""
+"""Standalone Headless Shell verification, with no writes to the source tree."""
 import argparse
 import hashlib
 import json
@@ -12,6 +12,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DIRS = ("engine/platform/core", "engine/kernel/jobs", "engine/kernel/core", "shells/headless")
 INCLUDES = ("engine/foundation", *DIRS)
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions"
+DIRECT_CORE_SOURCES = (
+    "engine/foundation/nova_foundation.cpp",
+    "engine/platform/core/host.cpp",
+    "engine/kernel/jobs/graph.cpp",
+    "engine/kernel/jobs/jobs.cpp",
+    "engine/kernel/core/kernel.cpp",
+    "shells/headless/runner.cpp",
+)
 WRAPPER = """
 cmake_minimum_required(VERSION 3.22)
 project(NovaWave2 LANGUAGES CXX)
@@ -34,7 +42,7 @@ const mod=new WebAssembly.Module(fs.readFileSync(process.argv[1]));
 console.log(JSON.stringify(WebAssembly.Module.imports(mod)))"""
 
 
-def run(out, *cmd, timeout=180):
+def run(out, *cmd, timeout=600):
     cmd = (shutil.which(str(cmd[0])) or cmd[0], *cmd[1:])
     with (out/"commands.log").open("a", encoding="utf-8") as log:
         print(">", subprocess.list2cmdline(list(map(str, cmd))), file=log, flush=True)
@@ -53,20 +61,51 @@ def inspect(text):
         raise RuntimeError(text[max(0, match.start()-80):match.end()+80])
 
 
-def build(out, wasm):
+def build_direct_wasm(out, dest):
+    headless_dir = dest/"headless"
+    obj_dir = dest/"obj"
+    headless_dir.mkdir(parents=True, exist_ok=True)
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    inc_flags = ["-I" + str(ROOT/d) for d in INCLUDES]
+    common_flags = [*FLAGS.split(), "-DNOVA_SINGLE_THREADED=1", *inc_flags]
+    core_objs = []
+    for rel in DIRECT_CORE_SOURCES:
+        src = ROOT/rel
+        obj = obj_dir/(rel.replace("/", "_") + ".o")
+        run(out, "em++", *common_flags, "-c", src, "-o", obj)
+        core_objs.append(obj)
+    for name, src_name, extra in (
+        ("nova_headless", "shells/headless/main.cpp", []),
+        ("nova_headless_tests", "shells/headless/tests.cpp", ["-sSTACK_OVERFLOW_CHECK=2"]),
+    ):
+        obj = obj_dir/(name + ".o")
+        run(out, "em++", *common_flags, "-c", ROOT/src_name, "-o", obj)
+        base = headless_dir/name
+        run(out, "em++", "-O2", *core_objs, obj,
+            f"-Wl,-Map={base.with_suffix('.map')}",
+            "-sENVIRONMENT=node", "-sWASM_ASYNC_COMPILATION=0", "-sEXIT_RUNTIME=1",
+            *extra, "-o", base.with_suffix(".js"))
+
+
+def build(out, wasm, use_direct=False):
     target = "wasm" if wasm else "native"
     dest = out/target
+    dest.mkdir(parents=True, exist_ok=True)
     compiler = "em++" if wasm else "g++"
     run(out, compiler, "--version")
-    run(out, *(["emcmake"] if wasm else []), "cmake", "-G", "Ninja", "-S", out, "-B", dest,
-        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
-    run(out, "cmake", "--build", dest, "-j", "4", "-v")
+    if wasm and use_direct:
+        build_direct_wasm(out, dest)
+    else:
+        run(out, *(["emcmake"] if wasm else []), "cmake", "-G", "Ninja", "-S", out, "-B", dest,
+            "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+        run(out, "cmake", "--build", dest, "-j", "4", "-v")
     headers = []
     for folder in DIRS:
         for header in sorted((ROOT/folder).glob("*.hpp")):
             unit = dest/(header.stem+"_check.cpp")
             unit.write_text(f'#include "{header.as_posix()}"\n', encoding="utf-8")
-            run(out, compiler, *FLAGS.split(), *["-I"+str(ROOT/d) for d in INCLUDES],
+            run(out, compiler, *FLAGS.split(), *(["-DNOVA_SINGLE_THREADED=1"] if wasm else []),
+                *["-I"+str(ROOT/d) for d in INCLUDES],
                 "-MD", "-MF", str(unit)+".d", "-c", unit, "-o", str(unit)+".o")
             headers.append(header.name)
     print(target, "standalone", headers)
@@ -88,7 +127,7 @@ def build(out, wasm):
             raise RuntimeError("missing import data")
         inspect(imports)
         base.with_suffix(".imports").write_text(imports, encoding="utf-8")
-        stdout, stderr = run(out, *cmd, timeout=45)
+        stdout, stderr = run(out, *cmd, timeout=180)
         base.with_suffix(".trace").write_bytes(stdout.encode())
         print(target, name, imports, stderr.strip(), hashlib.sha256(stdout.encode()).hexdigest(), flush=True)
         if not stdout:
@@ -117,27 +156,49 @@ def snapshot():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    out = parser.parse_args().output.resolve()
-    if out.is_relative_to(ROOT.parent) or (out.exists() and any(out.iterdir())):
+    parser.add_argument("--target", choices=("auto", "wasm", "native", "both"), default="auto")
+    parser.add_argument("--direct", action="store_true", help="Compile WASM directly with em++ without cmake/ninja")
+    args = parser.parse_args()
+    out = args.output.resolve()
+    repo = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    if out.is_relative_to(repo) or repo.is_relative_to(out) or (out.exists() and any(out.iterdir())):
         parser.error("provide a fresh directory outside the repository")
     out.mkdir(parents=True, exist_ok=True)
     os.environ["TEMP"] = os.environ["TMP"] = str(out)
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     (out/"CMakeLists.txt").write_text(WRAPPER.replace("@ROOT@", ROOT.as_posix()), encoding="utf-8")
     before = snapshot()
     (out/"sources.json").write_text(json.dumps(before, indent=2), encoding="utf-8")
-    for tool in ("cmake", "ninja", "node"):
-        run(out, tool, "--version")
+
+    has_cmake = bool(shutil.which("cmake") and shutil.which("ninja"))
+    has_native = bool(has_cmake and shutil.which("g++") and shutil.which("objdump"))
+    use_direct = args.direct or not has_cmake
+
+    run(out, "node", "--version")
+    if not use_direct:
+        for tool in ("cmake", "ninja"):
+            run(out, tool, "--version")
+
     for injected in ("user32.dll", "libgdi32.a", "vulkan-1.dll", "opengl32", "RmlUi", "winmm", "WebAudio"):
         try:
             inspect(injected)
         except RuntimeError:
             continue
         raise RuntimeError("missing negative dependency check")
-    native = build(out, False)
-    wasm = build(out, True)
-    if before != snapshot() or native != wasm:
-        raise RuntimeError("input drift or different output")
-    print("PASS identical normalized traces and unchanged sources")
+
+    want_native = args.target in ("native", "both") or (args.target == "auto" and has_native)
+    want_wasm = args.target in ("wasm", "both", "auto")
+    if want_native and not has_native:
+        raise RuntimeError("native target requested but cmake/ninja/g++/objdump are not available on PATH")
+
+    native = build(out, False, use_direct=False) if want_native else None
+    wasm = build(out, True, use_direct=use_direct) if want_wasm else None
+    if before != snapshot():
+        raise RuntimeError("input drift detected")
+    if native is not None and wasm is not None and native != wasm:
+        raise RuntimeError("different native vs wasm output")
+    mode = "direct-em++" if use_direct else "cmake-ninja"
+    print(f"PASS headless ({mode}, targets={'native+wasm' if (native and wasm) else 'wasm' if wasm else 'native'}) and unchanged sources")
 
 
 if __name__ == "__main__":

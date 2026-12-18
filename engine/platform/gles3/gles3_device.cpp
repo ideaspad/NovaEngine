@@ -248,6 +248,133 @@ struct GlFormatSpec {
     return GL_COPY_WRITE_BUFFER;
 }
 
+struct GlVertexFormatSpec {
+    GLenum type = GL_FLOAT;
+    bool integer = false;
+    GLboolean normalized = GL_FALSE;
+    bool valid = false;
+};
+
+// Validate the linked ES interface while the copied stage aliases still have
+// their exact names. Names and binding points come exclusively from the package.
+[[nodiscard]] bool BindProgramInterface(GLuint program, const OwnedPipelineProgramDesc& desc,
+                                        const Gles3ContextInfo& caps) noexcept {
+    for (size_t i = 0; i < desc.uniformBlocks.Size(); ++i) {
+        const auto& block = desc.uniformBlocks.Data()[i];
+        if (block.bindingPoint >= static_cast<u32>(caps.maxUniformBufferBindings)) {
+            return false;
+        }
+        for (u32 a = 0; a < block.aliasCount; ++a) {
+            const auto& alias = block.aliases[a];
+            const char* name = alias.name.TryCStr();
+            if (name == nullptr) {
+                return false;
+            }
+            const GLuint index = glGetUniformBlockIndex(program, name);
+            if (index == GL_INVALID_INDEX && alias.mayOptimize) {
+                continue;
+            }
+            if (index == GL_INVALID_INDEX) {
+                return false;
+            }
+            GLint bytes = 0;
+            glGetActiveUniformBlockiv(program, index, GL_UNIFORM_BLOCK_DATA_SIZE, &bytes);
+            if (bytes <= 0 || static_cast<u32>(bytes) != block.byteSize) {
+                return false;
+            }
+            glUniformBlockBinding(program, index, block.bindingPoint);
+        }
+    }
+    GLint blockCount = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCKS, &blockCount);
+    for (GLint index = 0; index < blockCount; ++index) {
+        bool found = false;
+        for (size_t i = 0; i < desc.uniformBlocks.Size(); ++i) {
+            const auto& block = desc.uniformBlocks.Data()[i];
+            for (u32 a = 0; a < block.aliasCount; ++a) {
+                if (glGetUniformBlockIndex(program, block.aliases[a].name.Data()) == static_cast<GLuint>(index)) {
+                    found = true;
+                }
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < desc.combinedSamplers.Size(); ++i) {
+        const auto& pair = desc.combinedSamplers.Data()[i];
+        if (pair.textureUnit >= static_cast<u32>(caps.maxCombinedTextureImageUnits)) {
+            return false;
+        }
+        for (u32 a = 0; a < pair.aliasCount; ++a) {
+            const auto& alias = pair.aliases[a];
+            const char* name = alias.name.TryCStr();
+            if (name == nullptr) {
+                return false;
+            }
+            const GLint location = glGetUniformLocation(program, name);
+            if (location == -1 && alias.mayOptimize) {
+                continue;
+            }
+            if (location == -1) {
+                return false;
+            }
+            glUniform1i(location, static_cast<GLint>(pair.textureUnit));
+        }
+    }
+    GLint count = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+    for (GLint i = 0; i < count; ++i) {
+        const GLuint index = static_cast<GLuint>(i);
+        GLint block = -1;
+        glGetActiveUniformsiv(program, 1, &index, GL_UNIFORM_BLOCK_INDEX, &block);
+        if (block >= 0) {
+            continue;
+        }
+        char name[512]{};
+        GLint size = 0;
+        GLenum type = 0;
+        GLsizei n = 0;
+        glGetActiveUniform(program, index, sizeof(name), &n, &size, &type, name);
+        if (type != GL_SAMPLER_2D || size != 1 || n <= 0 || n >= static_cast<GLsizei>(sizeof(name) - 1u)) {
+            return false;
+        }
+        bool found = false;
+        for (size_t j = 0; j < desc.combinedSamplers.Size(); ++j) {
+            const auto& pair = desc.combinedSamplers.Data()[j];
+            for (u32 a = 0; a < pair.aliasCount; ++a) {
+                if (pair.aliases[a].name.View() == StringView(name)) {
+                    found = true;
+                }
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] GlVertexFormatSpec TranslateVertexFormat(VertexFormat format) noexcept {
+    switch (format) {
+        case VertexFormat::Float32:
+        case VertexFormat::Float32x2:
+        case VertexFormat::Float32x3:
+        case VertexFormat::Float32x4:
+            return {GL_FLOAT, false, GL_FALSE, true};
+        case VertexFormat::Uint8x4:
+            return {GL_UNSIGNED_BYTE, true, GL_FALSE, true};
+        case VertexFormat::Uint16x2:
+        case VertexFormat::Uint16x4:
+            return {GL_UNSIGNED_SHORT, true, GL_FALSE, true};
+        case VertexFormat::Uint32:
+            return {GL_UNSIGNED_INT, true, GL_FALSE, true};
+        case VertexFormat::Unorm8x4:
+            return {GL_UNSIGNED_BYTE, false, GL_TRUE, true};
+    }
+    return {};
+}
+
 #endif
 
 } // namespace
@@ -267,6 +394,11 @@ struct TextureEntry {
     u32 glId = 0;
     NormalizedTextureDesc desc{};
     Array<u8> mockPixels;
+    // Direct draws store the logical top in the last GL row. Uploads and
+    // OffscreenFbo draws store it in row zero.
+    bool directRows = false;
+    u64 presentWrite = 0;
+    u64 acquiredAfter = 0;
 };
 
 struct SamplerEntry {
@@ -291,6 +423,7 @@ struct PipelineEntry {
     u8 colorWriteMask = 0x0F;
     Array<NormalizedVertexBuffer> vertexBuffers;
     Array<NormalizedVertexAttribute> vertexAttributes;
+    bool offscreen = false;
 };
 
 struct FboCacheEntry {
@@ -331,6 +464,23 @@ struct Impl {
     u32 swapInterval = 1;
     u32 nextMockId = 100;
     u32 sharedVao = 0;
+#if defined(__ANDROID__)
+    static constexpr u32 kFenceCount = 64;
+    struct Pending {
+        GLsync fence = nullptr;
+        u64 value = 0;
+    };
+    Pending pending[kFenceCount]{};
+    u32 head = 0;
+    u32 count = 0;
+    GLuint presentFbo = 0;
+    void DropHead() noexcept {
+        glDeleteSync(pending[head].fence);
+        head = (head + 1u) % kFenceCount;
+        --count;
+    }
+    u32 enabledAttribMask = 0;
+#endif
     u32 lastUnpackAlignment = 4;
     i32 lastViewportGlY = 0;
     i32 lastScissorGlY = 0;
@@ -429,6 +579,12 @@ struct Impl {
         ClearFboCache();
 #if defined(__ANDROID__)
         if (!mockMode && eglDisplay != EGL_NO_DISPLAY && eglContext != EGL_NO_CONTEXT) {
+            while (count != 0u) {
+                DropHead();
+            }
+            if (presentFbo != 0u) {
+                glDeleteFramebuffers(1, &presentFbo);
+            }
             for (size_t i = 0; i < pipelines.Size(); ++i) {
                 if (pipelines.Data()[i].glProgram != 0) {
                     glDeleteProgram(pipelines.Data()[i].glProgram);
@@ -955,7 +1111,12 @@ Result<BufferHandle> Gles3Device::CreateBuffer(const BufferDesc& desc) {
 }
 
 Result<void> Gles3Device::WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> data) {
-    auto baseRes = DeviceBase::WriteBuffer(buffer, offset, data);
+    if (!data.IsEmpty() && data.Data() == nullptr) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "null GLES3 upload"));
+    }
+    // glBufferSubData consumes its source synchronously. A second staging
+    // allocation in the CPU ring would impose a second, smaller frame budget.
+    auto baseRes = ValidateAndTrackDirectBufferWrite(buffer, offset, data.Size());
     if (!baseRes) {
         return baseRes;
     }
@@ -972,6 +1133,10 @@ Result<void> Gles3Device::WriteBuffer(BufferHandle buffer, u64 offset, Span<cons
         glBindBuffer(target, entry->glId);
         glBufferSubData(target, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(data.Size()), data.Data());
         glBindBuffer(target, 0);
+        if (glGetError() != GL_NO_ERROR) {
+            NotifyExternalContextLost();
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "GLES3 buffer write failed"));
+        }
     } else
 #endif
     {
@@ -1053,15 +1218,26 @@ Result<void> Gles3Device::WriteTexturePixels(const Gles3TextureUpload& upload, S
     if (entry == nullptr) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidHandle, "invalid texture handle"));
     }
-    const u32 w = upload.width > 0 ? upload.width : entry->desc.extent.width;
-    const u32 h = upload.height > 0 ? upload.height : entry->desc.extent.height;
-    if (upload.originX + w > entry->desc.extent.width || upload.originY + h > entry->desc.extent.height) {
+    if (upload.mipLevel >= entry->desc.mipLevels || upload.mipLevel >= 32u || upload.arrayLayer != 0u) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "invalid texture upload level"));
+    }
+    const u32 mipW = entry->desc.extent.width >> upload.mipLevel;
+    const u32 mipH = entry->desc.extent.height >> upload.mipLevel;
+    const u32 extentW = mipW != 0 ? mipW : 1;
+    const u32 extentH = mipH != 0 ? mipH : 1;
+    const u32 w = upload.width > 0 ? upload.width : extentW;
+    const u32 h = upload.height > 0 ? upload.height : extentH;
+    if (upload.originX >= extentW || upload.originY >= extentH ||
+        w > extentW - upload.originX || h > extentH - upload.originY) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "texture upload exceeds bounds"));
     }
     const FormatInfo fi = GetFormatInfo(entry->desc.format);
     const u32 bpp = fi.bytesPerBlock > 0 ? static_cast<u32>(fi.bytesPerBlock) : 4u;
     const u32 rowBytes = upload.bytesPerRow > 0 ? upload.bytesPerRow : (w * bpp);
-    const u64 needed = static_cast<u64>(rowBytes) * static_cast<u64>(h);
+    const u64 needed = static_cast<u64>(rowBytes) * (h - 1u) + static_cast<u64>(w) * bpp;
+    if (rowBytes % bpp != 0u || rowBytes / bpp > INT32_MAX || data.Data() == nullptr) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "invalid texture row layout"));
+    }
     if (rowBytes < w * bpp || data.Size() < needed) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::BufferTooSmall, "texture upload data too small"));
     }
@@ -1080,6 +1256,10 @@ Result<void> Gles3Device::WriteTexturePixels(const Gles3TextureUpload& upload, S
         glBindTexture(GL_TEXTURE_2D, 0);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (glGetError() != GL_NO_ERROR) {
+            NotifyExternalContextLost();
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "GLES3 texture write failed"));
+        }
     } else
 #endif
     {
@@ -1094,6 +1274,8 @@ Result<void> Gles3Device::WriteTexturePixels(const Gles3TextureUpload& upload, S
             }
         }
     }
+    entry->directRows = false;
+    entry->presentWrite = 0;
     m_impl->stats.textureUploads += 1u;
     return Result<void>::Success();
 }
@@ -1135,6 +1317,12 @@ Result<void> Gles3Device::ReadTextureRGBA8TopLeft(TextureHandle texture, u32 mip
                      outRGBA8.Data());
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDeleteFramebuffers(1, &tmpFbo);
+        if (glGetError() != GL_NO_ERROR) {
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::InternalError, "GLES3 readback failed"));
+        }
+        if (!entry->directRows) {
+            return Result<void>::Success();
+        }
         const size_t rowBytes = static_cast<size_t>(w) * 4u;
         Array<u8> tmpRow(m_impl->allocator);
         if (!ResizeZeroBytes(tmpRow, rowBytes)) {
@@ -1161,6 +1349,9 @@ Result<void> Gles3Device::ReadTextureRGBA8TopLeft(TextureHandle texture, u32 mip
 Result<SamplerHandle> Gles3Device::CreateSampler(const SamplerDesc& desc) {
     auto baseRes = DeviceBase::CreateSampler(desc);
     if (!baseRes) {
+        return baseRes;
+    }
+    if (m_impl->FindSampler(baseRes.Value().value) != nullptr) {
         return baseRes;
     }
     NormalizedSamplerDesc norm{};
@@ -1316,12 +1507,17 @@ Result<RenderPipelineHandle> Gles3Device::CreateRenderPipeline(const RenderPipel
         desc.colorTargets.Size() > 0 ? desc.colorTargets[0].writeMask : static_cast<u8>(0x0F),
         Array<NormalizedVertexBuffer>(m_impl->allocator),
         Array<NormalizedVertexAttribute>(m_impl->allocator),
+        desc.programDesc != nullptr && desc.programDesc->outputOrientation == PipelineOutputOrientation::OffscreenFbo,
     };
     for (size_t i = 0; i < infoRes.Value()->vertexBuffers.Size(); ++i) {
         if (!AppendCopyTo(entry.vertexBuffers, infoRes.Value()->vertexBuffers.Data()[i])) {
             (void)DestroyRenderPipeline(handle);
             return Result<RenderPipelineHandle>::Failure(MakeGles3Error(ErrorCode::OutOfMemory, "vb copy failed"));
         }
+    }
+    if (entry.offscreen) {
+        entry.primitive.frontFace = entry.primitive.frontFace == FrontFace::Clockwise ?
+                FrontFace::CounterClockwise : FrontFace::Clockwise;
     }
     for (size_t i = 0; i < infoRes.Value()->vertexAttributes.Size(); ++i) {
         if (!AppendCopyTo(entry.vertexAttributes, infoRes.Value()->vertexAttributes.Data()[i])) {
@@ -1353,6 +1549,19 @@ Result<RenderPipelineHandle> Gles3Device::CreateRenderPipeline(const RenderPipel
             return Result<RenderPipelineHandle>::Failure(
                     MakeGles3Error(ErrorCode::CompileFailed, "GLES3 program link failed"));
         }
+        if (infoRes.Value()->hasProgramDesc) {
+            glUseProgram(prog);
+            const bool mapped = BindProgramInterface(prog, infoRes.Value()->programDesc, m_contextInfo);
+            glUseProgram(0);
+            m_impl->cache.valid = false;
+            if (glGetError() != GL_NO_ERROR || !mapped) {
+                glDeleteProgram(prog);
+                (void)DestroyRenderPipeline(handle);
+                m_impl->SetDiagnostic("GLES3 linked uniforms do not match package");
+                return Result<RenderPipelineHandle>::Failure(
+                        MakeGles3Error(ErrorCode::CompileFailed, "GLES3 program mapping failed"));
+            }
+        }
         entry.glProgram = prog;
     } else
 #endif
@@ -1377,10 +1586,108 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
     if (auto op = EnsureOperational(); !op) {
         return Result<SubmissionToken>::Failure(op.GetError());
     }
+    if (!commandBuffer.IsSealed()) {
+        return Result<SubmissionToken>::Failure(
+                MakeGles3Error(ErrorCode::InvalidState, "command buffer is not sealed"));
+    }
+    if (commandBuffer.FormatVersion() != kCommandStreamFormatVersion) {
+        return Result<SubmissionToken>::Failure(
+                MakeGles3Error(ErrorCode::UnsupportedPlatform, "command stream format version mismatch"));
+    }
+    if (commandBuffer.DeviceEpoch() != GetEpoch()) {
+        return Result<SubmissionToken>::Failure(
+                MakeGles3Error(ErrorCode::CrossContext, "command buffer device epoch mismatch"));
+    }
+    if (m_contextInfo.surfaceSuspended) {
+        return Result<SubmissionToken>::Failure(MakeGles3Error(ErrorCode::SurfaceLost, "surface is suspended"));
+    }
+#if defined(__ANDROID__)
+    if (!m_impl->mockMode && m_impl->count == detail::Impl::kFenceCount) {
+        Poll();
+        if (IsLost() || m_impl->count == detail::Impl::kFenceCount) {
+            return Result<SubmissionToken>::Failure(
+                    MakeGles3Error(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "GLES3 queue full"));
+        }
+    }
+#endif
 
+    // Full-stream structural, barrier-cursor, and backend-handle pre-validation
+    // before issuing any GLES3 or mock state writes.
+    struct PreflightContext {
+        detail::Impl* impl = nullptr;
+        const detail::PipelineEntry* first = nullptr;
+    };
+    PreflightContext preflightCtx{m_impl};
+    auto preflightRecord = [](void* user, const CommandRecordView& rec, const CommandOpSpec&) noexcept -> Result<void> {
+        auto* ctx = static_cast<PreflightContext*>(user);
+        auto& first = ctx->first;
+        if (rec.op == CommandOp::BeginRenderPass) {
+            first = nullptr;
+        }
+        if (rec.op == CommandOp::SetBindGroup) {
+            CommandSetBindGroupPayload p{};
+            if (!rec.ReadPayload(p) || p.dynamicOffsetCount != 0u || first == nullptr) {
+                return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument,
+                        "GLES3 requires a pipeline and static binding offsets"));
+            }
+        }
+        if (rec.op == CommandOp::SetPipeline) {
+            CommandSetPipelinePayload p{};
+            if (!rec.ReadPayload(p) || ctx->impl->FindPipeline(p.pipeline.value) == nullptr) {
+                return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidHandle, "pipeline missing in backend"));
+            }
+            const auto* pipeline = ctx->impl->FindPipeline(p.pipeline.value);
+            if (first != nullptr && first->offscreen != pipeline->offscreen) {
+                return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "mixed GLES3 orientations"));
+            }
+            first = pipeline;
+        }
+        return Result<void>::Success();
+    };
+    const CommandStreamValidationResult streamCheck =
+            ValidateCommandStream(commandBuffer.Bytes(), commandBuffer.CommandCount(), commandBuffer.Barriers().Size(),
+                                  preflightRecord, &preflightCtx);
+    if (!streamCheck.ok) {
+        return Result<SubmissionToken>::Failure(Error{streamCheck.code, StringView("RHI.GLES3"),
+                                                      streamCheck.messageView,
+                                                      static_cast<u32>(streamCheck.byteOffset)});
+    }
+    SubmissionToken candidate{};
+    const Result<void> prepared = PrepareSubmission(commandBuffer, candidate);
+    if (prepared.IsErr()) {
+        return Result<SubmissionToken>::Failure(prepared.GetError());
+    }
+
+    const Span<const Barrier> barriers = commandBuffer.Barriers();
+    // A failed replay does not publish its candidate. That value can be reused
+    // by the next Submit, so no texture may retain it after a failed prefix.
+    struct ReplayGuard {
+        Gles3Device& device;
+        const CommandBuffer& stream;
+        u64 candidate;
+        u32 executed = 0;
+        bool success = false;
+        ~ReplayGuard() noexcept {
+            if (!success && !device.IsLost()) {
+                auto& textures = device.m_impl->textures;
+                for (size_t i = 0; i < textures.Size(); ++i) {
+                    if (textures.Data()[i].presentWrite == candidate) {
+                        textures.Data()[i].presentWrite = 0;
+                    }
+                }
+                device.MarkPartialExecutionFailure(stream, executed);
+                device.InvalidateStateCache();
+            }
+        }
+    } guard{*this, commandBuffer, candidate.value};
+    u32 barrierCursor = 0;
     CommandStreamReader reader = commandBuffer.Reader();
     CommandRecordView rec{};
     detail::PipelineEntry* activePipeline = nullptr;
+    bool offscreen = false;
+#if defined(__ANDROID__)
+    const OwnedPipelineProgramDesc* mapping = nullptr;
+#endif
     BufferHandle vertexBuffers[kDefaultMaxVertexBuffers]{};
     u64 vertexOffsets[kDefaultMaxVertexBuffers]{};
     BufferHandle indexBuffer{};
@@ -1388,7 +1695,62 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
     IndexFormat indexFormat = IndexFormat::Uint16;
     u32 activePassHeight = m_contextInfo.surfaceHeight > 0 ? m_contextInfo.surfaceHeight : 1u;
 
+#if defined(__ANDROID__)
+    auto bindVertexAttributes = [&]() {
+        glBindVertexArray(m_impl->sharedVao);
+        u32 nextEnabledMask = 0u;
+        for (size_t i = 0; i < activePipeline->vertexAttributes.Size(); ++i) {
+            const auto& attr = activePipeline->vertexAttributes.Data()[i];
+            if (attr.bufferSlot >= kDefaultMaxVertexBuffers) {
+                continue;
+            }
+            detail::BufferEntry* vb = m_impl->FindBuffer(vertexBuffers[attr.bufferSlot].value);
+            if (vb == nullptr) {
+                continue;
+            }
+            const GlVertexFormatSpec fmt = TranslateVertexFormat(attr.format);
+            if (!fmt.valid) {
+                continue;
+            }
+            u64 stride = 0;
+            bool perInst = false;
+            for (size_t b = 0; b < activePipeline->vertexBuffers.Size(); ++b) {
+                if (activePipeline->vertexBuffers.Data()[b].slot == attr.bufferSlot) {
+                    stride = activePipeline->vertexBuffers.Data()[b].stride;
+                    perInst = activePipeline->vertexBuffers.Data()[b].perInstance;
+                    break;
+                }
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, vb->glId);
+            glEnableVertexAttribArray(attr.location);
+            if (attr.location < 32u) {
+                nextEnabledMask |= (1u << attr.location);
+            }
+            const uintptr_t ptrOff = static_cast<uintptr_t>(vertexOffsets[attr.bufferSlot] + attr.offset);
+            if (fmt.integer) {
+                glVertexAttribIPointer(attr.location, static_cast<GLint>(attr.componentCount), fmt.type,
+                                       static_cast<GLsizei>(stride), reinterpret_cast<const void*>(ptrOff));
+            } else {
+                glVertexAttribPointer(attr.location, static_cast<GLint>(attr.componentCount), fmt.type,
+                                      fmt.normalized, static_cast<GLsizei>(stride),
+                                      reinterpret_cast<const void*>(ptrOff));
+            }
+            glVertexAttribDivisor(attr.location, perInst ? 1u : 0u);
+        }
+        u32 staleMask = m_impl->enabledAttribMask & ~nextEnabledMask;
+        for (u32 loc = 0; staleMask != 0u && loc < 32u; ++loc) {
+            if ((staleMask & (1u << loc)) != 0u) {
+                glVertexAttribDivisor(loc, 0u);
+                glDisableVertexAttribArray(loc);
+                staleMask &= ~(1u << loc);
+            }
+        }
+        m_impl->enabledAttribMask = nextEnabledMask;
+    };
+#endif
+
     while (reader.Next(rec)) {
+        ++guard.executed;
         switch (rec.op) {
             case CommandOp::BeginRenderPass: {
                 const auto* p = rec.TryAs<CommandBeginRenderPassPayload>();
@@ -1409,6 +1771,31 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                     }
                 }
                 activePassHeight = passH;
+                activePipeline = nullptr;
+                // The viewport/scissor may precede SetPipeline. Preflight has
+                // already established a single orientation for the whole pass.
+                offscreen = false;
+                CommandStreamReader scan = reader;
+                CommandRecordView next{};
+                while (scan.Next(next) && next.op != CommandOp::EndRenderPass) {
+                    if (const auto* set = next.op == CommandOp::SetPipeline ?
+                                next.TryAs<CommandSetPipelinePayload>() : nullptr) {
+                        offscreen = m_impl->FindPipeline(set->pipeline.value)->offscreen;
+                        break;
+                    }
+                }
+                for (u32 c = 0; c < p->colorCount; ++c) {
+                    const auto& color = p->colorAttachments[c];
+                    const auto tex = GetTextureViewTexture(color.view);
+                    auto* target = tex ? m_impl->FindTexture(tex.Value().value) : nullptr;
+                    if (target == nullptr) {
+                        return Result<SubmissionToken>::Failure(
+                                MakeGles3Error(ErrorCode::InvalidHandle, "missing GLES3 color target"));
+                    }
+                    target->directRows = !offscreen;
+                    target->presentWrite = color.storeOp == StoreOp::Store ? candidate.value : 0u;
+                }
+                m_impl->cache.scissorEnabled = false;
 
                 detail::FboCacheEntry* cached = nullptr;
                 for (size_t i = 0; i < m_impl->fbos.Size(); ++i) {
@@ -1483,6 +1870,11 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                         nf.glFbo = m_impl->nextMockId++;
                     }
                     if (!AppendCopyTo(m_impl->fbos, nf)) {
+#if defined(__ANDROID__)
+                        if (!m_impl->mockMode) {
+                            glDeleteFramebuffers(1, &nf.glFbo);
+                        }
+#endif
                         return Result<SubmissionToken>::Failure(
                                 MakeGles3Error(ErrorCode::OutOfMemory, "FBO cache growth failed"));
                     }
@@ -1492,6 +1884,9 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
 #if defined(__ANDROID__)
                 if (!m_impl->mockMode) {
                     glBindFramebuffer(GL_FRAMEBUFFER, cached->glFbo);
+                    glDisable(GL_SCISSOR_TEST);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glDepthMask(GL_TRUE);
                     for (u32 c = 0; c < p->colorCount && c < kMaxRenderPassColorAttachments; ++c) {
                         if (p->colorAttachments[c].loadOp == LoadOp::Clear) {
                             const float col[4] = {p->colorAttachments[c].clearValue.r,
@@ -1504,6 +1899,11 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                     if (p->hasDepth && p->depthAttachment.depthLoadOp == LoadOp::Clear) {
                         const float d = p->depthAttachment.depthClearValue;
                         glClearBufferfv(GL_DEPTH, 0, &d);
+                    }
+                    if (m_impl->cache.valid) {
+                        const u8 mask = m_impl->cache.colorWriteMask;
+                        glColorMask(mask & 1u, (mask >> 1) & 1u, (mask >> 2) & 1u, (mask >> 3) & 1u);
+                        glDepthMask(m_impl->cache.depth.depthWriteEnabled ? GL_TRUE : GL_FALSE);
                     }
                 }
 #endif
@@ -1525,6 +1925,10 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                             MakeGles3Error(ErrorCode::InvalidArgument, "malformed SetPipeline"));
                 }
                 activePipeline = m_impl->FindPipeline(p->pipeline.value);
+#if defined(__ANDROID__)
+                const auto info = GetRenderPipelineInfo(p->pipeline);
+                mapping = info && info.Value()->hasProgramDesc ? &info.Value()->programDesc : nullptr;
+#endif
                 if (activePipeline == nullptr) {
                     return Result<SubmissionToken>::Failure(
                             MakeGles3Error(ErrorCode::InvalidHandle, "pipeline missing in backend"));
@@ -1621,6 +2025,50 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                         const auto& entries = *entriesRes.Value();
                         for (size_t i = 0; i < entries.Size(); ++i) {
                             const auto& r = entries.Data()[i].resource;
+                            if (mapping != nullptr) {
+                                const u32 binding = entries.Data()[i].binding;
+                                if (r.kind == BindGroupResource::Kind::Buffer) {
+                                    for (size_t u = 0; u < mapping->uniformBlocks.Size(); ++u) {
+                                        const auto& block = mapping->uniformBlocks.Data()[u];
+                                        if (block.group != p->group || block.binding != binding) {
+                                            continue;
+                                        }
+                                        const auto* buffer = m_impl->FindBuffer(r.handle);
+                                        if (buffer == nullptr || r.offset > buffer->size ||
+                                            buffer->size - r.offset < block.byteSize ||
+                                            (r.size != 0u && r.size < block.byteSize)) {
+                                            return Result<SubmissionToken>::Failure(MakeGles3Error(
+                                                    ErrorCode::InvalidArgument, "GLES3 short uniform block"));
+                                        }
+                                        glBindBufferRange(GL_UNIFORM_BUFFER, block.bindingPoint, buffer->glId,
+                                                          static_cast<GLintptr>(r.offset), block.byteSize);
+                                    }
+                                } else {
+                                    for (size_t j = 0; j < mapping->combinedSamplers.Size(); ++j) {
+                                        const auto& pair = mapping->combinedSamplers.Data()[j];
+                                        if (r.kind == BindGroupResource::Kind::TextureView &&
+                                            pair.imageGroup == p->group && pair.imageBinding == binding) {
+                                            const auto tex = GetTextureViewTexture(TextureViewHandle(r.handle));
+                                            const auto* image = tex ? m_impl->FindTexture(tex.Value().value) : nullptr;
+                                            if (image == nullptr) {
+                                                return Result<SubmissionToken>::Failure(MakeGles3Error(
+                                                        ErrorCode::InvalidHandle, "missing GLES3 image"));
+                                            }
+                                            glActiveTexture(GL_TEXTURE0 + pair.textureUnit);
+                                            glBindTexture(GL_TEXTURE_2D, image->glId);
+                                        } else if (r.kind == BindGroupResource::Kind::Sampler &&
+                                                   pair.samplerGroup == p->group && pair.samplerBinding == binding) {
+                                            const auto* sampler = m_impl->FindSampler(r.handle);
+                                            if (sampler == nullptr) {
+                                                return Result<SubmissionToken>::Failure(MakeGles3Error(
+                                                        ErrorCode::InvalidHandle, "missing GLES3 sampler"));
+                                            }
+                                            glBindSampler(pair.textureUnit, sampler->glId);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             if (r.kind == BindGroupResource::Kind::Buffer) {
                                 detail::BufferEntry* be = m_impl->FindBuffer(r.handle);
                                 if (be != nullptr) {
@@ -1673,7 +2121,8 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                     const i32 vx = static_cast<i32>(p->viewport.x);
                     const i32 vw = static_cast<i32>(p->viewport.width);
                     const i32 vh = static_cast<i32>(p->viewport.height);
-                    const i32 vy = static_cast<i32>(activePassHeight) - static_cast<i32>(p->viewport.y) - vh;
+                    const i32 vy = offscreen ? static_cast<i32>(p->viewport.y) :
+                            static_cast<i32>(activePassHeight) - static_cast<i32>(p->viewport.y) - vh;
                     m_impl->lastViewportGlY = vy;
                     if (!m_impl->cache.viewportSet || m_impl->cache.vpX != vx || m_impl->cache.vpY != vy ||
                         m_impl->cache.vpW != vw || m_impl->cache.vpH != vh ||
@@ -1704,7 +2153,7 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                     const i32 sx = p->scissor.x;
                     const i32 sw = static_cast<i32>(p->scissor.width);
                     const i32 sh = static_cast<i32>(p->scissor.height);
-                    const i32 sy = static_cast<i32>(activePassHeight) - p->scissor.y - sh;
+                    const i32 sy = offscreen ? p->scissor.y : static_cast<i32>(activePassHeight) - p->scissor.y - sh;
                     m_impl->lastScissorGlY = sy;
                     if (!m_impl->cache.scissorEnabled || m_impl->cache.scX != sx || m_impl->cache.scY != sy ||
                         m_impl->cache.scW != sw || m_impl->cache.scH != sh) {
@@ -1731,33 +2180,7 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                 if (p != nullptr && activePipeline != nullptr) {
 #if defined(__ANDROID__)
                     if (!m_impl->mockMode) {
-                        glBindVertexArray(m_impl->sharedVao);
-                        for (size_t i = 0; i < activePipeline->vertexAttributes.Size(); ++i) {
-                            const auto& attr = activePipeline->vertexAttributes.Data()[i];
-                            if (attr.bufferSlot >= kDefaultMaxVertexBuffers) {
-                                continue;
-                            }
-                            detail::BufferEntry* vb = m_impl->FindBuffer(vertexBuffers[attr.bufferSlot].value);
-                            if (vb == nullptr) {
-                                continue;
-                            }
-                            u64 stride = 0;
-                            bool perInst = false;
-                            for (size_t b = 0; b < activePipeline->vertexBuffers.Size(); ++b) {
-                                if (activePipeline->vertexBuffers.Data()[b].slot == attr.bufferSlot) {
-                                    stride = activePipeline->vertexBuffers.Data()[b].stride;
-                                    perInst = activePipeline->vertexBuffers.Data()[b].perInstance;
-                                    break;
-                                }
-                            }
-                            glBindBuffer(GL_ARRAY_BUFFER, vb->glId);
-                            glEnableVertexAttribArray(attr.location);
-                            const uintptr_t ptrOff = static_cast<uintptr_t>(vertexOffsets[attr.bufferSlot] + attr.offset);
-                            glVertexAttribPointer(attr.location, static_cast<GLint>(attr.componentCount), GL_FLOAT,
-                                                  GL_FALSE, static_cast<GLsizei>(stride),
-                                                  reinterpret_cast<const void*>(ptrOff));
-                            glVertexAttribDivisor(attr.location, perInst ? 1u : 0u);
-                        }
+                        bindVertexAttributes();
                         const GLenum mode = TranslateTopology(activePipeline->primitive.topology);
                         if (p->instanceCount > 1u) {
                             glDrawArraysInstanced(mode, static_cast<GLint>(p->firstVertex),
@@ -1782,7 +2205,7 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                     if (!m_impl->mockMode) {
                         detail::BufferEntry* ib = m_impl->FindBuffer(indexBuffer.value);
                         if (ib != nullptr) {
-                            glBindVertexArray(m_impl->sharedVao);
+                            bindVertexAttributes();
                             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->glId);
                             const GLenum idxType = (indexFormat == IndexFormat::Uint32) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
                             const u64 elemSize = (indexFormat == IndexFormat::Uint32) ? 4u : 2u;
@@ -1846,12 +2269,19 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                         const FormatInfo fi = GetFormatInfo(dst->desc.format);
                         const u32 bpp = fi.bytesPerBlock > 0 ? static_cast<u32>(fi.bytesPerBlock) : 4u;
                         const u32 rowBytes = p->bytesPerRow > 0 ? p->bytesPerRow : (p->extent.width * bpp);
+                        if (rowBytes % bpp != 0u) {
+                            return Result<SubmissionToken>::Failure(
+                                    MakeGles3Error(ErrorCode::InvalidArgument, "invalid GLES3 copy row pitch"));
+                        }
+                        dst->directRows = false;
+                        dst->presentWrite = 0;
                         m_impl->lastUnpackAlignment = ComputeUnpackAlignment(rowBytes);
 #if defined(__ANDROID__)
                         if (!m_impl->mockMode) {
                             const GlFormatSpec fmt = TranslateFormat(dst->desc.format);
                             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, src->glId);
                             glPixelStorei(GL_UNPACK_ALIGNMENT, static_cast<GLint>(m_impl->lastUnpackAlignment));
+                            glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(rowBytes / bpp));
                             glBindTexture(GL_TEXTURE_2D, dst->glId);
                             glTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(p->mipLevel),
                                             static_cast<GLint>(p->origin.x), static_cast<GLint>(p->origin.y),
@@ -1860,11 +2290,13 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                                             reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bufferOffset)));
                             glBindTexture(GL_TEXTURE_2D, 0);
                             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                         } else
 #endif
                         {
-                            const u64 copyBytes = static_cast<u64>(rowBytes) * static_cast<u64>(p->extent.height);
+                            const u64 copyBytes = static_cast<u64>(rowBytes) * (p->extent.height - 1u) +
+                                    static_cast<u64>(p->extent.width) * bpp;
                             if (p->bufferOffset + copyBytes <= src->mockBytes.Size()) {
                                 Gles3TextureUpload up{};
                                 up.texture = p->texture;
@@ -1874,9 +2306,12 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                                 up.width = p->extent.width;
                                 up.height = p->extent.height;
                                 up.bytesPerRow = rowBytes;
-                                (void)WriteTexturePixels(
+                                const auto written = WriteTexturePixels(
                                         up, Span<const u8>(src->mockBytes.Data() + p->bufferOffset,
                                                            static_cast<size_t>(copyBytes)));
+                                if (!written) {
+                                    return Result<SubmissionToken>::Failure(written.GetError());
+                                }
                             }
                         }
                         m_impl->stats.copyTextureCalls += 1u;
@@ -1884,10 +2319,82 @@ Result<SubmissionToken> Gles3Device::Submit(const CommandBuffer& commandBuffer) 
                 }
                 break;
             }
+            case CommandOp::Barriers: {
+                const auto* p = rec.TryAs<CommandBarriersPayload>();
+                if (p == nullptr || p->count == 0u || static_cast<size_t>(p->first) > barriers.Size() ||
+                    static_cast<size_t>(p->count) > barriers.Size() - static_cast<size_t>(p->first) ||
+                    p->first != barrierCursor) {
+                    return Result<SubmissionToken>::Failure(MakeGles3Error(
+                            ErrorCode::InvalidArgument, "invalid in-stream barrier range",
+                            static_cast<u32>(rec.byteOffset)));
+                }
+                barrierCursor += p->count;
+                break;
+            }
+            default:
+                return Result<SubmissionToken>::Failure(MakeGles3Error(
+                        ErrorCode::InvalidArgument, "unknown command opcode", static_cast<u32>(rec.byteOffset)));
         }
     }
 
-    return DeviceBase::Submit(commandBuffer);
+#if defined(__ANDROID__)
+    if (!m_impl->mockMode) {
+        GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        glFlush();
+        if (glGetError() != GL_NO_ERROR || fence == nullptr) {
+            if (fence != nullptr) {
+                glDeleteSync(fence);
+            }
+            MarkPartialExecutionFailure(commandBuffer, commandBuffer.CommandCount());
+            NotifyExternalContextLost();
+            m_impl->SetDiagnostic("GLES3 command execution or fence creation failed");
+            return Result<SubmissionToken>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "GLES3 submit failed"));
+        }
+        const u32 tail = (m_impl->head + m_impl->count) % detail::Impl::kFenceCount;
+        m_impl->pending[tail] = {fence, candidate.value};
+        ++m_impl->count;
+    }
+#endif
+    guard.success = true;
+    return Result<SubmissionToken>::Success(PublishSubmission(commandBuffer, candidate));
+}
+
+void Gles3Device::Poll() noexcept {
+    if (IsLost() || m_contextInfo.surfaceSuspended) {
+        return;
+    }
+#if defined(__ANDROID__)
+    if (!m_impl->mockMode) {
+        while (m_impl->count != 0u) {
+            const auto& next = m_impl->pending[m_impl->head];
+            const GLenum status = glClientWaitSync(next.fence, 0, 0);
+            if (status == GL_TIMEOUT_EXPIRED) {
+                break;
+            }
+            if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) {
+                NotifyExternalContextLost();
+                return;
+            }
+            SetCompletedSubmissionValue(next.value);
+            m_impl->DropHead();
+        }
+    } else
+#endif
+    {
+        SetCompletedSubmissionValue(LastSubmittedToken().value);
+    }
+    DeviceBase::Poll();
+}
+
+Result<SwapchainImage> Gles3Device::AcquireNextImage(SwapchainHandle swapchain) {
+    auto image = DeviceBase::AcquireNextImage(swapchain);
+    if (image) {
+        auto* texture = m_impl->FindTexture(image.Value().texture.value);
+        if (texture != nullptr) {
+            texture->acquiredAfter = LastSubmittedToken().value;
+        }
+    }
+    return image;
 }
 
 Result<void> Gles3Device::WaitIdle() {
@@ -1896,7 +2403,17 @@ Result<void> Gles3Device::WaitIdle() {
     }
 #if defined(__ANDROID__)
     if (!m_impl->mockMode) {
+        if (eglGetCurrentContext() != m_impl->eglContext) {
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::SurfaceLost, "EGL context is not current"));
+        }
         glFinish();
+        if (glGetError() != GL_NO_ERROR) {
+            NotifyExternalContextLost();
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "GLES3 finish failed"));
+        }
+        while (m_impl->count != 0u) {
+            m_impl->DropHead();
+        }
     }
 #endif
     return DeviceBase::WaitIdle();
@@ -1909,21 +2426,69 @@ Result<void> Gles3Device::Present(SwapchainHandle swapchain, const SwapchainImag
     if (m_contextInfo.surfaceSuspended) {
         return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidState, "surface is suspended"));
     }
+    auto* texture = m_impl->FindTexture(image.texture.value);
+    if (!texture || texture->desc.format != Format::RGBA8Unorm ||
+        !HasUsage(texture->desc.usage, TextureUsage::Present)) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidHandle, "invalid GLES3 swapchain texture"));
+    }
+    if (token.value <= texture->acquiredAfter || texture->presentWrite != token.value ||
+        IsResourceContentsInvalidated(ResourceKind::Texture, image.texture.value)) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::InvalidArgument, "token did not render this image"));
+    }
+    // Validate the epoch, image, acquisition and submission before touching GL.
+    // The image is consumed here. Driver failures below require surface recovery.
+    if (const auto result = DeviceBase::Present(swapchain, image, token); !result) {
+        return result;
+    }
+    if (texture->desc.extent.width != m_contextInfo.surfaceWidth ||
+        texture->desc.extent.height != m_contextInfo.surfaceHeight) {
+        return Result<void>::Failure(MakeGles3Error(ErrorCode::SurfaceLost, "swapchain extent changed"));
+    }
 #if defined(__ANDROID__)
-    if (!m_impl->mockMode && !m_contextInfo.isPbuffer && m_impl->eglDisplay != EGL_NO_DISPLAY &&
-        m_impl->eglSurface != EGL_NO_SURFACE) {
-        if (eglSwapBuffers(m_impl->eglDisplay, m_impl->eglSurface) != EGL_TRUE) {
+    if (!m_impl->mockMode) {
+        const EGLDisplay display = m_impl->eglDisplay;
+        const EGLSurface surface = m_impl->eglSurface;
+        if (display == EGL_NO_DISPLAY || surface == EGL_NO_SURFACE ||
+            eglGetCurrentContext() != m_impl->eglContext || eglGetCurrentSurface(EGL_DRAW) != surface) {
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::SurfaceLost, "EGL window not current"));
+        }
+        const GLint w = static_cast<GLint>(texture->desc.extent.width);
+        const GLint h = static_cast<GLint>(texture->desc.extent.height);
+        if (m_impl->presentFbo == 0u) {
+            glGenFramebuffers(1, &m_impl->presentFbo);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_impl->presentFbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture->glId, 0);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        const bool ready = m_impl->presentFbo != 0u &&
+                glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+                glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (ready) {
+            glDisable(GL_SCISSOR_TEST);
+            m_impl->cache.scissorEnabled = false;
+            // Direct already has window orientation. Only row-zero-at-top
+            // offscreen variants need a mirrored destination rectangle.
+            glBlitFramebuffer(0, 0, w, h, 0, texture->directRows ? 0 : h,
+                              w, texture->directRows ? h : 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        if (glGetError() != GL_NO_ERROR || !ready) {
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::SurfaceLost, "GLES3 window blit failed"));
+        }
+        if (!m_contextInfo.isPbuffer && eglSwapBuffers(display, surface) != EGL_TRUE) {
             const EGLint err = eglGetError();
-            if (err == EGL_CONTEXT_LOST) {
+            if (err == EGL_CONTEXT_LOST || err == EGL_BAD_CONTEXT) {
                 NotifyExternalContextLost();
                 return Result<void>::Failure(MakeGles3Error(ErrorCode::DeviceLost, "EGL_CONTEXT_LOST on present"));
             }
-            return Result<void>::Failure(MakeGles3Error(ErrorCode::InternalError, "eglSwapBuffers failed"));
+            return Result<void>::Failure(MakeGles3Error(ErrorCode::SurfaceLost, "eglSwapBuffers failed"));
         }
     }
 #endif
     m_impl->stats.swapBuffersCalls += 1u;
-    return DeviceBase::Present(swapchain, image, token);
+    return Result<void>::Success();
 }
 
 void Gles3Device::OnBackendDestroy(ResourceKind kind, u64 handleRaw, u64 backendId) noexcept {

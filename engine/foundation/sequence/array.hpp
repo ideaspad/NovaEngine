@@ -1,7 +1,9 @@
 #pragma once
 
+#include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -70,6 +72,43 @@ struct HasPrimaryRelocator : std::false_type {};
 template <typename T>
 struct HasPrimaryRelocator<T, std::void_t<decltype(ArrayRelocator<T>::kPrimaryRelocator)>>
     : std::bool_constant<static_cast<bool>(ArrayRelocator<T>::kPrimaryRelocator)> {};
+
+template <typename T>
+inline constexpr bool kCanTriviallyRelocate =
+    HasPrimaryRelocator<T>::value && !HasPreferCopyOnRelocate<T>::value && !HasRollbackMove<T>::value &&
+    std::is_trivially_copyable_v<T>;
+
+template <typename T>
+inline constexpr bool kCanSkipDestroy =
+    HasPrimaryRelocator<T>::value && !HasPreferCopyOnRelocate<T>::value && !HasRollbackMove<T>::value &&
+    std::is_trivially_destructible_v<T>;
+
+template <typename T>
+inline void TransferConstructElement(T* destination, T& source) noexcept {
+    if constexpr (std::is_move_constructible_v<T>) {
+        ::new (static_cast<void*>(destination)) T(std::move(source));
+    } else {
+        ::new (static_cast<void*>(destination)) T(static_cast<const T&>(source));
+    }
+}
+
+template <typename T>
+inline void TransferAssignElement(T* destination, T& source) noexcept {
+    if (destination == &source) {
+        return;
+    }
+    if constexpr (std::is_move_assignable_v<T>) {
+        *destination = std::move(source);
+    } else if constexpr (std::is_move_constructible_v<T>) {
+        ArrayRelocator<T>::Destroy(destination);
+        ::new (static_cast<void*>(destination)) T(std::move(source));
+    } else if constexpr (std::is_copy_assignable_v<T>) {
+        *destination = static_cast<const T&>(source);
+    } else {
+        ArrayRelocator<T>::Destroy(destination);
+        ::new (static_cast<void*>(destination)) T(static_cast<const T&>(source));
+    }
+}
 
 template <typename T>
 [[nodiscard]] inline bool RelocateConstructElement(T* destination, T& source) noexcept {
@@ -141,16 +180,21 @@ public:
     }
     Array& operator=(Array&& other) noexcept {
         if (this != &other) {
-            Reset();
-            m_allocator = other.m_allocator;
-            m_data = other.m_data;
-            m_size = other.m_size;
-            m_capacity = other.m_capacity;
-            m_generation = other.m_generation;
+            const AllocatorContext nextAllocator = other.m_allocator;
+            T* nextData = other.m_data;
+            const uint32_t nextSize = other.m_size;
+            const uint32_t nextCapacity = other.m_capacity;
+            const uint32_t nextGeneration = other.m_generation;
             other.m_data = nullptr;
             other.m_size = 0;
             other.m_capacity = 0;
             other.m_generation = 0;
+            Reset();
+            m_allocator = nextAllocator;
+            m_data = nextData;
+            m_size = nextSize;
+            m_capacity = nextCapacity;
+            m_generation = nextGeneration;
         }
         return *this;
     }
@@ -159,7 +203,7 @@ public:
         if (newCapacity <= m_capacity) {
             return true;
         }
-        if (!m_allocator.IsValid()) {
+        if (newCapacity > UINT32_MAX || !m_allocator.IsValid()) {
             return false;
         }
         size_t candidateBytes = 0;
@@ -171,21 +215,36 @@ public:
             return false;
         }
         T* candidate = static_cast<T*>(candidateStorage);
-        size_t constructed = 0;
-        for (; constructed < m_size; ++constructed) {
-            if (!detail::RelocateConstructElement(candidate + constructed, m_data[constructed])) {
-                break;
+        if constexpr (detail::kCanTriviallyRelocate<T>) {
+            if (m_size != 0) {
+                memcpy(candidateStorage, m_data, static_cast<size_t>(m_size) * sizeof(T));
             }
-        }
-        if (constructed != m_size) {
-            for (size_t i = constructed; i > 0; --i) {
-                detail::RollbackRelocatedElement(m_data + (i - 1), candidate + (i - 1));
+        } else if constexpr (std::is_move_constructible_v<T> || std::is_copy_constructible_v<T> ||
+                             !detail::HasPrimaryRelocator<T>::value) {
+            size_t constructed = 0;
+            for (; constructed < m_size; ++constructed) {
+                if (!detail::RelocateConstructElement(candidate + constructed, m_data[constructed])) {
+                    break;
+                }
             }
-            m_allocator.DeallocateRaw(candidateStorage, candidateBytes, alignof(T));
-            return false;
-        }
-        for (size_t i = m_size; i > 0; --i) {
-            ArrayRelocator<T>::Destroy(m_data + (i - 1));
+            if (constructed != m_size) {
+                for (size_t i = constructed; i > 0; --i) {
+                    detail::RollbackRelocatedElement(m_data + (i - 1), candidate + (i - 1));
+                }
+                m_allocator.DeallocateRaw(candidateStorage, candidateBytes, alignof(T));
+                return false;
+            }
+            if constexpr (!detail::kCanSkipDestroy<T>) {
+                for (size_t i = m_size; i > 0; --i) {
+                    ArrayRelocator<T>::Destroy(m_data + (i - 1));
+                }
+            }
+        } else {
+            // Immovable types can reserve initial capacity while empty, but cannot be relocated once populated.
+            if (m_size != 0) {
+                m_allocator.DeallocateRaw(candidateStorage, candidateBytes, alignof(T));
+                return false;
+            }
         }
         if (m_data != nullptr) {
             size_t oldBytes = 0;
@@ -195,12 +254,14 @@ public:
             }
         }
         m_data = candidate;
-        m_capacity = newCapacity;
+        m_capacity = static_cast<uint32_t>(newCapacity);
         ++m_generation;
         return true;
     }
 
-    [[nodiscard]] bool TryPushBack(const T& value) noexcept {
+    [[nodiscard]] bool TryPushBack(const T& value) noexcept
+        requires std::is_copy_constructible_v<T>
+    {
         if (m_size >= m_capacity) {
             return false;
         }
@@ -209,7 +270,9 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool TryPushBack(T&& value) noexcept {
+    [[nodiscard]] bool TryPushBack(T&& value) noexcept
+        requires std::is_move_constructible_v<T>
+    {
         if (m_size >= m_capacity) {
             return false;
         }
@@ -231,13 +294,17 @@ public:
     void PopBack() noexcept {
         if (m_size != 0) {
             --m_size;
-            ArrayRelocator<T>::Destroy(m_data + m_size);
+            if constexpr (!detail::kCanSkipDestroy<T>) {
+                ArrayRelocator<T>::Destroy(m_data + m_size);
+            }
         }
     }
 
     void Clear() noexcept {
-        for (size_t i = m_size; i > 0; --i) {
-            ArrayRelocator<T>::Destroy(m_data + (i - 1));
+        if constexpr (!detail::kCanSkipDestroy<T>) {
+            for (size_t i = m_size; i > 0; --i) {
+                ArrayRelocator<T>::Destroy(m_data + (i - 1));
+            }
         }
         m_size = 0;
     }
@@ -248,14 +315,18 @@ public:
         }
         outResult = SwapRemoveResult{};
         outResult.removedIndex = index;
-        if (index == m_size - 1) {
+        if (index == static_cast<size_t>(m_size) - 1) {
             --m_size;
-            ArrayRelocator<T>::Destroy(m_data + m_size);
+            if constexpr (!detail::kCanSkipDestroy<T>) {
+                ArrayRelocator<T>::Destroy(m_data + m_size);
+            }
             return true;
         }
-        const size_t last = m_size - 1;
-        m_data[index] = std::move(m_data[last]);
-        ArrayRelocator<T>::Destroy(m_data + last);
+        const size_t last = static_cast<size_t>(m_size) - 1;
+        detail::TransferAssignElement(m_data + index, m_data[last]);
+        if constexpr (!detail::kCanSkipDestroy<T>) {
+            ArrayRelocator<T>::Destroy(m_data + last);
+        }
         --m_size;
         outResult.movedFrom = last;
         outResult.movedTo = index;
@@ -281,6 +352,18 @@ public:
     [[nodiscard]] bool IsEmpty() const noexcept { return m_size == 0; }
     [[nodiscard]] T* Data() noexcept { return m_data; }
     [[nodiscard]] const T* Data() const noexcept { return m_data; }
+    [[nodiscard]] T* begin() noexcept { return m_data; }
+    [[nodiscard]] T* end() noexcept { return m_data != nullptr ? m_data + m_size : nullptr; }
+    [[nodiscard]] const T* begin() const noexcept { return m_data; }
+    [[nodiscard]] const T* end() const noexcept { return m_data != nullptr ? m_data + m_size : nullptr; }
+    [[nodiscard]] T& operator[](size_t index) noexcept {
+        assert(index < m_size && "Array index out of bounds");
+        return m_data[index];
+    }
+    [[nodiscard]] const T& operator[](size_t index) const noexcept {
+        assert(index < m_size && "Array index out of bounds");
+        return m_data[index];
+    }
     [[nodiscard]] Span<T> AsSpan() noexcept { return Span<T>(m_data, m_size); }
     [[nodiscard]] Span<const T> AsSpan() const noexcept { return Span<const T>(m_data, m_size); }
     [[nodiscard]] T* TryGet(size_t index) noexcept { return index < m_size ? m_data + index : nullptr; }
@@ -291,9 +374,9 @@ public:
 private:
     AllocatorContext m_allocator{};
     T* m_data = nullptr;
-    size_t m_size = 0;
-    size_t m_capacity = 0;
-    uint64_t m_generation = 0;
+    uint32_t m_size = 0;
+    uint32_t m_capacity = 0;
+    uint32_t m_generation = 0;
 };
 
 } // namespace nova

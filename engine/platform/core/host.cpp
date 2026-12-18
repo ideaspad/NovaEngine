@@ -156,6 +156,7 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
         if (hadReason) {
             if (m_deviceRecoveryInProgress) {
                 m_deviceRecoveryInProgress = false;
+                m_pendingFirstFrameId = 0;
                 ++m_deviceGeneration;
                 tr.deviceRecoveryAborted = true;
                 tr.deviceGeneration = m_deviceGeneration;
@@ -164,6 +165,7 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
         }
         m_reasons |= bit;
         m_deviceRecoveryInProgress = false;
+        m_pendingFirstFrameId = 0;
         ++m_deviceGeneration;
         tr.reasonChanged = true;
     } else if (hadReason == active) {
@@ -172,6 +174,7 @@ LifecycleTransition LifecycleCoordinator::SetReason(SuspendReason reason, bool a
         if (active) {
             m_reasons |= bit;
             if (reason == SuspendReason::SurfaceLost) {
+                m_pendingFirstFrameId = 0;
                 ++m_surfaceGeneration;
             }
         } else {
@@ -263,8 +266,37 @@ LifecycleTransition LifecycleCoordinator::CompleteDeviceRecovery(uint64_t candid
     return SetReason(SuspendReason::DeviceLost, false, nullptr);
 }
 
+void LifecycleCoordinator::BeginAwaitingFirstFrame(uint64_t attemptFrameId) noexcept {
+    m_awaitingFirstFrame = true;
+    m_pendingFirstFrameId = attemptFrameId;
+}
+
+void LifecycleCoordinator::InvalidateFirstFrameAttempt() noexcept {
+    m_pendingFirstFrameId = 0;
+}
+
+LifecycleTransition LifecycleCoordinator::ConfirmFirstFrame(uint64_t attemptFrameId, uint64_t deviceGeneration,
+                                                            uint64_t surfaceGeneration) noexcept {
+    LifecycleTransition tr{};
+    tr.revision = m_revision;
+    tr.deviceGeneration = m_deviceGeneration;
+    tr.surfaceGeneration = m_surfaceGeneration;
+    if (!m_awaitingFirstFrame || attemptFrameId == 0 || attemptFrameId != m_pendingFirstFrameId ||
+        deviceGeneration != m_deviceGeneration || surfaceGeneration != m_surfaceGeneration || HostBlocked()) {
+        return tr;
+    }
+    m_awaitingFirstFrame = false;
+    m_pendingFirstFrameId = 0;
+    ++m_revision;
+    tr.effectivePauseChanged = !m_manualPaused;
+    tr.becameRunning = !Paused();
+    tr.revision = m_revision;
+    return tr;
+}
+
 uint64_t LifecycleCoordinator::OnSurfaceChanged(IInputBridge* input) {
     ++m_surfaceGeneration;
+    m_pendingFirstFrameId = 0;
     if (input != nullptr) {
         input->ReleaseKeys();
         ++m_inputReleaseTransitions;
@@ -476,10 +508,25 @@ bool AsyncReadQueue::CompleteFromProducer(Ticket ticket, Result<Array<uint8_t>>&
                 slot.resultOk = false;
                 slot.resultError = Fail(ErrorCode::OutOfCapacity, "payload exceeds declared bytes");
                 slot.resultBytes.Reset();
+            } else if (slot.declaredBytes == 0 && actualBytes > UINT64_MAX - m_metrics.reservedBytes) {
+                slot.resultOk = false;
+                slot.resultError = Fail(ErrorCode::OutOfCapacity, "payload exceeds byte budget");
+                slot.resultBytes.Reset();
+            } else if (m_config.maxInFlightBytes > 0 && slot.declaredBytes == 0 &&
+                       (actualBytes > m_config.maxInFlightBytes ||
+                        m_metrics.reservedBytes > m_config.maxInFlightBytes - actualBytes)) {
+                slot.resultOk = false;
+                slot.resultError = Fail(ErrorCode::OutOfCapacity, "payload exceeds byte budget");
+                slot.resultBytes.Reset();
             } else {
                 slot.resultOk = true;
                 slot.resultError = {};
                 slot.resultBytes = std::move(owned.Value());
+                if (slot.declaredBytes == 0 && actualBytes > 0) {
+                    slot.reservedBytes = actualBytes;
+                    m_metrics.reservedBytes += actualBytes;
+                    UpdatePeaks();
+                }
                 m_metrics.copiedBytes += actualBytes;
             }
         } else {
@@ -607,6 +654,45 @@ bool AsyncReadQueue::TryGetInFlightPath(Ticket ticket, StringView& outPath) cons
         }
     }
     return false;
+}
+
+bool AsyncReadQueue::IsInFlight(Ticket ticket) const noexcept {
+    if (m_closed || !MatchesOwner(ticket)) {
+        return false;
+    }
+    for (size_t i = 0; i < m_slots.Size(); ++i) {
+        if (m_slots[i].state == AsyncSlotState::InFlight && m_slots[i].ticket == ticket) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Result<void> AsyncReadQueue::ValidateProducerTicket(Ticket ticket, uint64_t payloadBytes) const noexcept {
+    if (m_closed) {
+        return Fail(ErrorCode::InvalidState, "async vfs closed");
+    }
+    if (!MatchesOwner(ticket)) {
+        return Fail(ErrorCode::InvalidState, "stale async vfs owner");
+    }
+    for (size_t i = 0; i < m_slots.Size(); ++i) {
+        const Slot& slot = m_slots[i];
+        if (slot.state == AsyncSlotState::InFlight && slot.ticket == ticket) {
+            if (slot.declaredBytes > 0 && payloadBytes > slot.declaredBytes) {
+                return Fail(ErrorCode::OutOfCapacity, "payload exceeds declared bytes");
+            }
+            if (slot.declaredBytes == 0 && payloadBytes > UINT64_MAX - m_metrics.reservedBytes) {
+                return Fail(ErrorCode::OutOfCapacity, "payload exceeds byte budget");
+            }
+            if (m_config.maxInFlightBytes > 0 && slot.declaredBytes == 0 &&
+                (payloadBytes > m_config.maxInFlightBytes ||
+                 m_metrics.reservedBytes > m_config.maxInFlightBytes - payloadBytes)) {
+                return Fail(ErrorCode::OutOfCapacity, "payload exceeds byte budget");
+            }
+            return {};
+        }
+    }
+    return Fail(ErrorCode::NotFound, "ticket not in flight");
 }
 
 double FrameClock::Sample(const PlatformHostServices& host) {

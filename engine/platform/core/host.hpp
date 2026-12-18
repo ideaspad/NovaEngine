@@ -40,8 +40,8 @@ struct Path {
 [[nodiscard]] Result<Path> Normalize(StringView path, AllocatorContext allocator);
 struct IVfs {
     virtual ~IVfs() = default;
-    virtual Result<Array<uint8_t>> ReadFileSync(StringView path) = 0;
-    virtual Result<void> WriteUser(StringView path, Span<const uint8_t> bytes) = 0;
+    [[nodiscard]] virtual Result<Array<uint8_t>> ReadFileSync(StringView path) = 0;
+    [[nodiscard]] virtual Result<void> WriteUser(StringView path, Span<const uint8_t> bytes) = 0;
 };
 
 struct Ticket {
@@ -56,8 +56,8 @@ using ReadCallback = Callback<void(Ticket, Result<Array<uint8_t>>&&)>;
 // and never reenter the caller from ReadFileAsync. The host owns the allocator until drain.
 struct IAsyncVFS {
     virtual ~IAsyncVFS() = default;
-    virtual Result<Ticket> ReadFileAsync(StringView path, ReadCallback callback) = 0;
-    virtual bool Cancel(Ticket ticket) = 0;
+    [[nodiscard]] virtual Result<Ticket> ReadFileAsync(StringView path, ReadCallback callback) = 0;
+    [[nodiscard]] virtual bool Cancel(Ticket ticket) = 0;
     virtual void Pump() = 0;
 };
 struct PlatformHostServices {
@@ -104,12 +104,16 @@ struct LifecycleTransition {
 
 class LifecycleCoordinator {
 public:
-    LifecycleTransition SetReason(SuspendReason reason, bool active, IInputBridge* input = nullptr);
-    LifecycleTransition SetManualPaused(bool paused);
+    [[nodiscard]] LifecycleTransition SetReason(SuspendReason reason, bool active, IInputBridge* input = nullptr);
+    [[nodiscard]] LifecycleTransition SetManualPaused(bool paused);
     [[nodiscard]] uint64_t BeginDeviceRecovery() noexcept;
-    bool FailDeviceRecovery(uint64_t candidateGeneration) noexcept;
-    LifecycleTransition CompleteDeviceRecovery(uint64_t candidateGeneration, bool redrawVerified = true);
-    uint64_t OnSurfaceChanged(IInputBridge* input = nullptr);
+    [[nodiscard]] bool FailDeviceRecovery(uint64_t candidateGeneration) noexcept;
+    [[nodiscard]] LifecycleTransition CompleteDeviceRecovery(uint64_t candidateGeneration, bool redrawVerified = true);
+    void BeginAwaitingFirstFrame(uint64_t attemptFrameId = 0) noexcept;
+    void InvalidateFirstFrameAttempt() noexcept;
+    [[nodiscard]] LifecycleTransition ConfirmFirstFrame(uint64_t attemptFrameId, uint64_t deviceGeneration,
+                                                        uint64_t surfaceGeneration) noexcept;
+    [[nodiscard]] uint64_t OnSurfaceChanged(IInputBridge* input = nullptr);
     void BumpClockEpoch() noexcept {
         ++m_revision;
     }
@@ -137,10 +141,16 @@ public:
         return SurfaceAvailable();
     }
     [[nodiscard]] bool CanAcceptGameplayInput() const noexcept {
-        return !Paused() && SurfaceAvailable();
+        return !Paused() && SurfaceAvailable() && !m_awaitingFirstFrame;
     }
     [[nodiscard]] bool CanAcceptUiInput() const noexcept {
-        return !HostBlocked();
+        return !HostBlocked() && !m_awaitingFirstFrame;
+    }
+    [[nodiscard]] bool IsAwaitingFirstFrame() const noexcept {
+        return m_awaitingFirstFrame;
+    }
+    [[nodiscard]] uint64_t PendingFirstFrameId() const noexcept {
+        return m_pendingFirstFrameId;
     }
     [[nodiscard]] bool CanStepSimulation() const noexcept {
         return !Paused();
@@ -171,6 +181,8 @@ private:
     uint32_t m_reasons = 0u;
     bool m_manualPaused = false;
     bool m_deviceRecoveryInProgress = false;
+    bool m_awaitingFirstFrame = false;
+    uint64_t m_pendingFirstFrameId = 0;
     uint64_t m_revision = 0;
     uint64_t m_deviceGeneration = 0;
     uint64_t m_surfaceGeneration = 0;
@@ -225,11 +237,11 @@ public:
     AsyncReadQueue& operator=(const AsyncReadQueue&) = delete;
 
     [[nodiscard]] Result<Ticket> Submit(StringView path, uint64_t declaredBytes, ReadCallback callback);
-    Result<Ticket> ReadFileAsync(StringView path, ReadCallback callback) override;
-    bool CancelRequest(Ticket ticket, bool producerAborted = false);
-    bool Cancel(Ticket ticket) override;
-    bool CompleteFromProducer(Ticket ticket, Result<Array<uint8_t>>&& payload);
-    bool ReleaseRetiredProducer(Ticket ticket);
+    [[nodiscard]] Result<Ticket> ReadFileAsync(StringView path, ReadCallback callback) override;
+    [[nodiscard]] bool CancelRequest(Ticket ticket, bool producerAborted = false);
+    [[nodiscard]] bool Cancel(Ticket ticket) override;
+    [[nodiscard]] bool CompleteFromProducer(Ticket ticket, Result<Array<uint8_t>>&& payload);
+    [[nodiscard]] bool ReleaseRetiredProducer(Ticket ticket);
     void Pump() override;
 
     void SetOwner(uint64_t session, uint64_t world, uint64_t version, bool retireExisting = true);
@@ -253,6 +265,8 @@ public:
     [[nodiscard]] Ticket SlotTicket(size_t index) const noexcept;
     [[nodiscard]] StringView SlotPath(size_t index) const noexcept;
     [[nodiscard]] bool TryGetInFlightPath(Ticket ticket, StringView& outPath) const noexcept;
+    [[nodiscard]] bool IsInFlight(Ticket ticket) const noexcept;
+    [[nodiscard]] Result<void> ValidateProducerTicket(Ticket ticket, uint64_t payloadBytes) const noexcept;
     [[nodiscard]] const AsyncReadMetrics& Metrics() const noexcept {
         return m_metrics;
     }

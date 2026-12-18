@@ -40,8 +40,10 @@ FORBIDDEN_LINK = re.compile(
 
 ALLOWED_WASM_IMPORTS = {
     "exit",
+    "proc_exit",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",

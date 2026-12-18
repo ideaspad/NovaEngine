@@ -87,6 +87,7 @@ enum class CallbackDispatchStatus : uint8_t {
     RejectedCanceled,
     RejectedTimedOut,
     UnknownRequest,
+    RejectedLedgerFull,
 };
 
 struct ExtensionHostReport {

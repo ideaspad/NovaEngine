@@ -28,6 +28,7 @@ set(CMAKE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 # Measure the Shipping dependency graph. Runtime2D selects Shipping diagnostics
 # and excludes the development-only AI Probe before creating its targets.
 set(NOVA_SHIPPING ON CACHE BOOL "Build the release budget in Shipping mode" FORCE)
+set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
 set(NOVA_RUNTIME_2D_ENABLE_UI ON)
 set(NOVA_RUNTIME_2D_ENABLE_DASCRIPT OFF)
 add_subdirectory("${NOVA_ROOT}/engine/runtime_2d" runtime_2d EXCLUDE_FROM_ALL)
@@ -57,14 +58,19 @@ set(_nova_engine_targets
     nova_render_core
     nova_renderer_2d
     nova_asset
+    nova_asset_hydration
     nova_cook_reader
+    nova_scene_timeline
     nova_vfx
     nova_ui
     rmlui_core
 )
 foreach(_t ${_nova_engine_targets})
     if(TARGET ${_t})
-        target_compile_options(${_t} PRIVATE ${_nova_size_flags})
+        get_target_property(_t_type ${_t} TYPE)
+        if(NOT _t_type STREQUAL "INTERFACE_LIBRARY")
+            target_compile_options(${_t} PRIVATE ${_nova_size_flags})
+        endif()
     endif()
 endforeach()
 if(TARGET rmlui_core)
@@ -104,10 +110,18 @@ nova_apply_own_target_options(nova_budget_core_obj)
 target_compile_options(nova_budget_core_obj PRIVATE -ffp-contract=off ${_nova_size_flags})
 
 # wasm-ld accepts bitcode alongside the locked daScript and system archives.
-# Keep whole-program vtable analysis inside the closed engine + HUD graph.
+# Keep whole-program vtable analysis inside the closed engine + HUD graph,
+# and propagate NOVA_SHIPPING=1 to every Nova target so Shipping trims fire
+# consistently across RHI, WebGL2, RenderCore, Renderer2D, Asset, UI, and Runtime2D.
 foreach(_t IN LISTS _nova_engine_targets ITEMS nova_budget_core_obj)
     if(TARGET ${_t})
-        target_compile_options(${_t} PRIVATE -flto -fvisibility=hidden -fwhole-program-vtables -mbulk-memory)
+        get_target_property(_t_type ${_t} TYPE)
+        if(NOT _t_type STREQUAL "INTERFACE_LIBRARY")
+            target_compile_options(${_t} PRIVATE -flto -fvisibility=hidden -fwhole-program-vtables -mbulk-memory -mnontrapping-fptoint -msign-ext)
+            if(NOT _t STREQUAL "rmlui_core")
+                target_compile_definitions(${_t} PRIVATE NOVA_SHIPPING=1)
+            endif()
+        endif()
     endif()
 endforeach()
 
@@ -157,11 +171,14 @@ target_compile_definitions(nova_budget_bridge_aot PRIVATE
 )
 target_compile_options(nova_budget_bridge_aot PRIVATE
     ${_nova_size_flags}
+    -flto -fvisibility=hidden -mbulk-memory
     -fno-exceptions -fno-rtti -fno-strict-aliasing -fwrapv
     -msimd128 -mnontrapping-fptoint
     -Wno-unused-parameter -Wno-unused-variable -Wno-missing-field-initializers
 )
-set_source_files_properties("${NOVA_AOT_GEN_DIR}/rules_a.das.cpp" PROPERTIES COMPILE_OPTIONS "-w")
+# Keep the generated source name in diagnostics without embedding the staging directory.
+set_source_files_properties("${NOVA_AOT_GEN_DIR}/rules_a.das.cpp" PROPERTIES
+    COMPILE_OPTIONS "-w;-ffile-prefix-map=${NOVA_AOT_GEN_DIR}=aot_gen")
 
 # ---- Tier B: C40-NoFusion-Oz .nvprog dynamic restore bridge (ZERO compiler frontend) ----
 add_library(nova_budget_bridge_nvprog STATIC
@@ -198,6 +215,8 @@ set(_nova_common_link_flags
     -Wl,--gc-sections
     -Wl,--lto-O2
     -mbulk-memory
+    -mnontrapping-fptoint
+    -msign-ext
     -sMALLOC=emmalloc
     -sMODULARIZE=1
     -sINVOKE_RUN=0
@@ -209,6 +228,7 @@ set(_nova_common_link_flags
     -sSTACK_SIZE=2097152
     -sEXIT_RUNTIME=0
     -sASSERTIONS=0
+    -sFILESYSTEM=0
     -sEXPORTED_FUNCTIONS=${_nova_common_exports}
     -sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8
 )
@@ -230,6 +250,13 @@ target_link_libraries(nova_budget_2d_aot PRIVATE
 )
 target_link_options(nova_budget_2d_aot PRIVATE
     ${_nova_common_link_flags}
+    # Nano AOT is size-optimized. Merge equivalent functions at LTO and
+    # keep inline hints from expanding cold code. Always-inline still applies.
+    -Wl,-mllvm,-enable-merge-functions
+    -Wl,-mllvm,-enable-newgvn
+    -Wl,-mllvm,-inline-threshold=0
+    -Wl,-mllvm,-inlinehint-threshold=0
+    -sBINARYEN_EXTRA_PASSES=--gufa,--low-memory-unused,-Oz
     -sEXPORT_NAME=createNovaBudget2DAot
     "-Wl,-Map=${CMAKE_BINARY_DIR}/nova_budget_2d_aot.map"
 )
@@ -237,6 +264,38 @@ set_target_properties(nova_budget_2d_aot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     SUFFIX ".js"
 )
+get_filename_component(_nova_em_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+find_program(_nova_wasm_opt
+    NAMES wasm-opt wasm-opt.exe
+    HINTS
+        "${_nova_em_dir}/../bin"
+        "${_nova_em_dir}/../../bin"
+        "$ENV{EMSDK}/upstream/bin"
+    NO_CMAKE_FIND_ROOT_PATH
+)
+function(nova_budget_optimize_wasm target)
+    if(NOT _nova_wasm_opt)
+        return()
+    endif()
+    set(module "$<TARGET_FILE_DIR:${target}>/${target}.wasm")
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND "${_nova_wasm_opt}"
+            --gufa-optimizing
+            --low-memory-unused
+            --zero-filled-memory
+            -Oz
+            --enable-bulk-memory
+            --enable-simd
+            --enable-nontrapping-float-to-int
+            --enable-sign-ext
+            --enable-mutable-globals
+            ${ARGN}
+            "${module}" -o "${module}"
+        COMMENT "Running post-link wasm-opt -Oz cleanup pass on ${target}.wasm"
+        VERBATIM
+    )
+endfunction()
+nova_budget_optimize_wasm(nova_budget_2d_aot)
 
 # ---- Tier B Executable: C40-NoFusion-Oz .nvprog Dynamic Restore Release WASM ----
 add_executable(nova_budget_2d_nvprog $<TARGET_OBJECTS:nova_budget_core_obj>)
@@ -260,3 +319,4 @@ set_target_properties(nova_budget_2d_nvprog PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     SUFFIX ".js"
 )
+nova_budget_optimize_wasm(nova_budget_2d_nvprog --enable-exception-handling)

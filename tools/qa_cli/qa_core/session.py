@@ -310,6 +310,7 @@ def validate_gpu_capture_record(
         or snap.get("simTick", snap.get("tick")) != sim_tick
         or snap.get("inputSeq") != input_seq
         or snap.get("domVersion") != dom_version
+        or ("stateHash" in record and "stateHash" in snap and snap.get("stateHash") != record.get("stateHash"))
     ):
         return False, {
             "ok": False,

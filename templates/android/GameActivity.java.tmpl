@@ -1,0 +1,292 @@
+package com.novaengine.game;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.text.InputType;
+import android.view.Choreographer;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.WindowInsets;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+
+// Surface, input, JNI font requests and Choreographer run on the Activity Looper.
+public final class GameActivity extends Activity implements SurfaceHolder.Callback, Choreographer.FrameCallback {
+    static { System.loadLibrary("nova_android_shell"); }
+    private static native boolean boot(long id, String backend, String build);
+    private static native boolean attach(long id, Surface surface, int width, int height, float density,
+                                         int top, int bottom, int left, int right);
+    private static native void detach(long id);
+    private static native void shutdown(long id);
+    private static native boolean lifecycle(long id, boolean paused, boolean focused);
+    private static native int frame(long id, long nanos);
+    private static native boolean touch(long id, int kind, int pointer, float x, float y, long micros);
+    private static native boolean key(long id, int code, boolean down, boolean repeat, int modifiers, long micros);
+    private static native boolean back(long id);
+    private static native boolean editing(long id);
+    private static native boolean text(long id, int operation, byte[] utf8);
+
+    private long session;
+    private GameView view;
+    private boolean attached, resumed, focused, keyboard, failed;
+    private int retries, recoveryFrames;
+    private InputConnection currentConnection;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        try {
+            Bundle meta = getPackageManager().getApplicationInfo(getPackageName(), PackageManager.GET_META_DATA).metaData;
+            long id = Math.max(1L, SystemClock.elapsedRealtimeNanos());
+            if (!boot(id, meta.getString("nova.backend"), meta.getString("nova.build"))) {
+                fail();
+                return;
+            }
+            session = id;
+        } catch (PackageManager.NameNotFoundException e) {
+            fail();
+            return;
+        }
+        view = new GameView();
+        view.getHolder().addCallback(this);
+        setContentView(view);
+        view.requestFocus();
+    }
+
+    private void fail() {
+        if (failed) return;
+        failed = true;
+        stop();
+        new AlertDialog.Builder(this).setTitle("NovaEngine")
+            .setMessage("{{GPU_BACKEND}} startup or rendering failed. See NovaGame in logcat.")
+            .setCancelable(false).setPositiveButton(android.R.string.ok, (dialog, which) -> finish()).show();
+    }
+    private void stop() {
+        Choreographer.getInstance().removeFrameCallback(this);
+        keyboard(false);
+        if (session != 0) shutdown(session);
+        session = 0;
+        attached = false;
+    }
+    @Override protected void onDestroy() { stop(); super.onDestroy(); }
+    @Override protected void onResume() { super.onResume(); resumed = true; sync(); }
+    @Override protected void onPause() { resumed = false; sync(); super.onPause(); }
+    @Override public void onWindowFocusChanged(boolean value) {
+        super.onWindowFocusChanged(value);
+        focused = value;
+        sync();
+    }
+    @Override public void onBackPressed() {
+        if (!attached || !back(session)) super.onBackPressed();
+    }
+    @Override public void surfaceCreated(SurfaceHolder holder) {}
+    @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+        if (session == 0) return;
+        if (w < 1 || h < 1) { surfaceDestroyed(holder); return; }
+        WindowInsets insets = view.getRootWindowInsets();
+        // Only the overlap with this view is unsafe. The system may already have inset the content.
+        int[] origin = new int[2];
+        view.getLocationInWindow(origin);
+        int top = 0, bottom = 0, left = 0, right = 0;
+        if (insets != null && insets.getDisplayCutout() != null) {
+            android.view.DisplayCutout cutout = insets.getDisplayCutout();
+            top = Math.max(0, cutout.getSafeInsetTop() - origin[1]);
+            left = Math.max(0, cutout.getSafeInsetLeft() - origin[0]);
+            bottom = Math.max(0, cutout.getSafeInsetBottom() - view.getRootView().getHeight() + origin[1] + h);
+            right = Math.max(0, cutout.getSafeInsetRight() - view.getRootView().getWidth() + origin[0] + w);
+        }
+        attached = attach(session, holder.getSurface(), w, h, getResources().getDisplayMetrics().density,
+                          top, bottom, left, right);
+        if (!attached) { fail(); return; }
+        sync();
+    }
+    @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        if (attached) detach(session);
+        attached = false;
+        sync();
+    }
+    private void sync() {
+        Choreographer clock = Choreographer.getInstance();
+        clock.removeFrameCallback(this);
+        if (!attached) { keyboard(false); return; }
+        if (!lifecycle(session, !resumed, focused)) { fail(); return; }
+        if (resumed && focused) clock.postFrameCallback(this);
+        else keyboard(false);
+    }
+    @Override public void doFrame(long time) {
+        if (!attached || !resumed || !focused) return;
+        int code = frame(session, time);
+        if (code == 0) {
+            recoveryFrames = 0;
+            if (++retries > 2) { fail(); return; }
+            SurfaceHolder holder = view.getHolder();
+            surfaceDestroyed(holder);
+            Rect bounds = holder.getSurfaceFrame();
+            if (holder.getSurface().isValid()) surfaceChanged(holder, 0, bounds.width(), bounds.height());
+            return;
+        }
+        // A first present can be followed by the same failure on the next
+        // image. Restore retries only after sustained successful rendering.
+        if (code == 1 && retries != 0 && ++recoveryFrames >= 60) {
+            retries = 0;
+            recoveryFrames = 0;
+        }
+        keyboard(editing(session));
+        Choreographer.getInstance().postFrameCallback(this);
+    }
+    private void keyboard(boolean show) {
+        if (show == keyboard) return;
+        keyboard = show;
+        if (!show) currentConnection = null;
+        InputMethodManager manager = getSystemService(InputMethodManager.class);
+        if (show) {
+            manager.restartInput(view);
+            manager.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
+        } else {
+            text(session, 0, new byte[0]);
+            manager.hideSoftInputFromWindow(view.getWindowToken(), 0);
+        }
+    }
+    private final class GameView extends SurfaceView {
+        GameView() { super(GameActivity.this); setFocusableInTouchMode(true); }
+        @Override public boolean onCheckIsTextEditor() { return keyboard; }
+        @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+            if (!keyboard) return null;
+            info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_DONE;
+            // A restarted editor can receive callbacks from the previous connection.
+            if (currentConnection != null) currentConnection.closeConnection();
+            return currentConnection = new BaseInputConnection(this, false) {
+                private boolean active = true;
+                private String composing = "";
+                private boolean current() {
+                    return active && keyboard && currentConnection == this;
+                }
+                private boolean send(int operation, String value) {
+                    return current() && text(session, operation, value.getBytes(StandardCharsets.UTF_8));
+                }
+                @Override public boolean setComposingText(CharSequence value, int cursor) {
+                    String next = value.toString();
+                    if (!send(next.isEmpty() ? 0 : 1, next)) return false;
+                    composing = next;
+                    return true;
+                }
+                @Override public boolean commitText(CharSequence value, int cursor) {
+                    boolean pending = !composing.isEmpty();
+                    if (!send(value.length() == 0 ? 0 : pending ? 2 : 3, value.toString())) return false;
+                    composing = "";
+                    return true;
+                }
+                @Override public boolean finishComposingText() {
+                    return current() && (composing.isEmpty() || commitText(composing, 1));
+                }
+                @Override public boolean deleteSurroundingText(int before, int after) {
+                    if (!current() || before < 0 || after < 0 || before > 256 || after > 256) return false;
+                    for (int i = 0; i < before + after; ++i) if (!press(i < before ? 8 : 46)) return false;
+                    return true;
+                }
+                @Override public boolean performEditorAction(int action) {
+                    return finishComposingText() && press(13);
+                }
+                @Override public void closeConnection() {
+                    if (!active) return;
+                    if (!composing.isEmpty()) send(0, "");
+                    if (currentConnection == this) currentConnection = null;
+                    active = false;
+                    composing = "";
+                    super.closeConnection();
+                }
+            };
+        }
+        private boolean press(int code) {
+            long now = SystemClock.uptimeMillis() * 1000L;
+            return key(session, code, true, false, 0, now) && key(session, code, false, false, 0, now);
+        }
+        @Override public boolean dispatchKeyEvent(KeyEvent event) {
+            int k = event.getKeyCode();
+            int code;
+            if (k >= KeyEvent.KEYCODE_A && k <= KeyEvent.KEYCODE_Z) code = k - KeyEvent.KEYCODE_A + 65;
+            else if (k >= KeyEvent.KEYCODE_0 && k <= KeyEvent.KEYCODE_9) code = k - KeyEvent.KEYCODE_0 + 48;
+            else switch (k) {
+                case KeyEvent.KEYCODE_DEL: code = 8; break;
+                case KeyEvent.KEYCODE_ENTER: code = 13; break;
+                case KeyEvent.KEYCODE_ESCAPE: code = 27; break;
+                case KeyEvent.KEYCODE_SPACE: code = 32; break;
+                case KeyEvent.KEYCODE_DPAD_LEFT: code = 37; break;
+                case KeyEvent.KEYCODE_DPAD_UP: code = 38; break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT: code = 39; break;
+                case KeyEvent.KEYCODE_DPAD_DOWN: code = 40; break;
+                case KeyEvent.KEYCODE_FORWARD_DEL: code = 46; break;
+                default: return super.dispatchKeyEvent(event);
+            }
+            int mods = (event.isShiftPressed() ? 1 : 0) | (event.isCtrlPressed() ? 2 : 0)
+                | (event.isAltPressed() ? 4 : 0) | (event.isMetaPressed() ? 8 : 0);
+            return key(session, code, event.getAction() == KeyEvent.ACTION_DOWN, event.getRepeatCount() != 0,
+                       mods, event.getEventTime() * 1000L);
+        }
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            int kind = event.getActionMasked();
+            boolean all = kind == MotionEvent.ACTION_MOVE || kind == MotionEvent.ACTION_CANCEL;
+            boolean handled = false;
+            for (int i = 0; i < event.getPointerCount(); ++i) {
+                if (all || i == event.getActionIndex())
+                    handled |= touch(session, kind, event.getPointerId(i) + 1, event.getX(i), event.getY(i),
+                                     event.getEventTime() * 1000L);
+            }
+            return handled;
+        }
+    }
+
+    private static int glyph(byte[] name, int cp, float size, int weight, int style,
+                             ByteBuffer pixels, float[] out) {
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        Typeface face = Typeface.create(new String(name, StandardCharsets.UTF_8), Typeface.NORMAL);
+        paint.setTypeface(Typeface.create(face, Math.min(1000, Math.max(1, weight)), style != 0));
+        paint.setTextSize(size);
+        Rect bounds = new Rect();
+        if (cp < 0) {
+            Paint.FontMetrics fm = paint.getFontMetrics();
+            paint.getTextBounds("x", 0, 1, bounds);
+            out[0] = -fm.ascent;
+            out[1] = fm.descent;
+            out[2] = paint.getFontSpacing();
+            out[3] = bounds.height();
+            out[4] = paint.getUnderlinePosition();
+            out[5] = paint.getUnderlineThickness();
+            return 1;
+        }
+        String s = new String(Character.toChars(cp));
+        if (!paint.hasGlyph(s) && !Character.isWhitespace(cp)) return 0;
+        out[0] = Math.round(paint.measureText(s));
+        paint.getTextBounds(s, 0, s.length(), bounds);
+        if (bounds.isEmpty()) return 2;
+        int width = (bounds.width() + 3) & ~3;
+        int height = bounds.height();
+        out[1] = width;
+        out[2] = height;
+        out[3] = bounds.left;
+        out[4] = -bounds.top;
+        if (pixels == null || (long)width * height > pixels.capacity()) return -2;
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ALPHA_8);
+        try {
+            if (bitmap.getRowBytes() != width) return -1;
+            new Canvas(bitmap).drawText(s, -bounds.left, -bounds.top, paint);
+            bitmap.copyPixelsToBuffer(pixels);
+        } finally { bitmap.recycle(); }
+        return 1;
+    }
+}

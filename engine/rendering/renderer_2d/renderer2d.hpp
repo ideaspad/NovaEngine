@@ -6,6 +6,10 @@
 #include "batcher2d.hpp"
 #include "batch_frames2d.hpp"
 #include "canvas_composer.hpp"
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 #include "debug_draw2d.hpp"
+#endif
 #include "draw_types.hpp"
 #include "graphics2d.hpp"
+#include "material_slots2d.hpp"
+#include "texture_view_cache2d.hpp"

@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "backends/null/null_device.hpp"
+#include "device/device_base.hpp"
 #include "memory/allocator.hpp"
 #include "runtime_app.hpp"
 
@@ -18,6 +18,46 @@ namespace {
 using namespace nova;
 using namespace nova::rhi;
 using namespace nova::runtime2d;
+
+class ShippingProbeDevice final : public DeviceBase {
+public:
+    ShippingProbeDevice(AllocatorContext alloc, const DeviceDesc& desc) noexcept
+        : DeviceBase(alloc, MakeCaps(), desc) {}
+
+    [[nodiscard]] Result<SubmissionToken> Submit(const CommandBuffer& commandBuffer) override {
+        Result<SubmissionToken> res = DeviceBase::Submit(commandBuffer);
+        if (res.IsOk()) {
+            SetCompletedSubmissionValue(res.Value().value);
+            CollectGarbage();
+        }
+        return res;
+    }
+
+    [[nodiscard]] uint64_t TotalLiveResources() const noexcept {
+        return static_cast<uint64_t>(LiveBufferCount() + LiveTextureCount() + LiveTextureViewCount() +
+                                     LiveSamplerCount() + LiveShaderCount() + LiveBindGroupLayoutCount() +
+                                     LiveBindGroupCount() + LivePipelineLayoutCount() +
+                                     LiveRenderPipelineCount() + LiveFenceCount() + LiveSwapchainCount());
+    }
+
+private:
+    static DeviceCaps MakeCaps() noexcept {
+        DeviceCaps c{};
+        c.backend = BackendType::Null;
+        c.tier = DeviceTier::Tier0;
+        c.limits.maxTextureDimension2D = 4096u;
+        c.limits.maxBindGroups = 4u;
+        c.limits.maxBindingsPerBindGroup = 16u;
+        c.limits.maxSampledTexturesPerShaderStage = 16u;
+        c.limits.maxColorAttachments = 4u;
+        c.limits.maxVertexAttributes = 16u;
+        c.limits.maxVertexBuffers = 8u;
+        c.limits.maxBufferSize = 64u * 1024u * 1024u;
+        c.limits.maxUniformBufferBindingSize = 65536u;
+        c.limits.minUniformBufferOffsetAlignment = 256u;
+        return c;
+    }
+};
 
 class ShippingProbeSim final : public IGameSimulation {
 public:
@@ -62,8 +102,7 @@ int main() {
 
     {
         DeviceDesc ddesc{};
-        Result<Unique<NullDevice>> devRes = NullDevice::Create(alloc, ddesc);
-        Unique<NullDevice> dev = devRes.IsOk() ? std::move(devRes.Value()) : Unique<NullDevice>{};
+        Unique<ShippingProbeDevice> dev = MakeUnique<ShippingProbeDevice>(alloc, alloc, ddesc);
         ShippingProbeSim sim;
         Runtime2DApp app;
 
@@ -81,7 +120,10 @@ int main() {
         cfg.enableUi = true;
         cfg.headless = false;
 
-        Result<void> initRes = dev ? app.Initialize(cfg) : devRes.GetError();
+        Result<void> initRes = (dev && dev->IsInitialized())
+                                   ? app.Initialize(cfg)
+                                   : Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("ShippingProbe"),
+                                                                 StringView("probe device init failed")});
         Result<void> stepRes = initRes.IsOk() ? app.StepFixedTicks(2u) : initRes;
         Result<void> renRes = stepRes.IsOk() ? app.RenderFrame() : stepRes;
 
@@ -95,7 +137,7 @@ int main() {
         app.Shutdown(); // Idempotent repeated shutdown.
 
         if (dev) {
-            liveResources = dev->Stats().liveResources;
+            liveResources = dev->TotalLiveResources();
             pendingDeferred = dev->PendingDeferredCount();
             dev.Reset();
         }

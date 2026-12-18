@@ -77,7 +77,7 @@ public:
     //   4. Links parents in topological order (parent before child).
     //   5. Updates local transforms ONLY for retained entities whose matrix changed, and Attributes
     //      ONLY when score/target changed.
-    //   6. Refreshes hierarchy and invokes onDestroy (child-before-parent) under m_committing guard.
+    //   6. Refreshes hierarchy, releases m_committing guard, and invokes onDestroy (child-before-parent).
     [[nodiscard]] Result<SyncStats> Sync(SceneWorld& world, Span<const EntitySpec> desired,
                                          SyncOptions options = {});
 
@@ -99,6 +99,7 @@ private:
     AllocatorContext m_alloc;
     uint32_t m_capacity = 0;
     uint32_t m_bucketCount = 0;
+    bool m_dispatchingDestroy = false;
     Array<uint32_t> m_uuidBuckets;
     Array<uint32_t> m_parentSpecIdx;
     Array<uint8_t> m_hasChild;

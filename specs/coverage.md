@@ -2,7 +2,7 @@
 
 当前范围按 [ADR-0020](../docs/adr/0020-core-scope.md)、[ADR-0022](../docs/adr/0022-showcase-regression.md)、[ADR-0023](../docs/adr/0023-drop-remote-ci-repro.md) 与 [ADR-0024](../docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../docs/adr/0021-drop-native-windows.md)）执行。C01–C26 是[当前核心实施包](009-industrial/tasks.md)的实际分工，17 保留空位。只在对应行列出的范围内写入。原有路径若已退役仅供追溯。C26 具体判据见 [Testing 与 CI](../docs/engineering/TESTING.md)。
 
-**领域 07–10、22 的图形写集**　见[二维渲染分包 §2–4](rendering-plan.md)。实际领用与互斥登记见[派工台账](rendering-work.md)。G01 已明确跨包接口、举证责任、内置 Shader 额外写集和唯一写者。原生适配见 [RFC-0014](../docs/rfc/0014-native-graphics.md)。已完成的 C 组只作基线。
+**领域 07–10、22 的图形写集**　见[二维渲染分包 §2–4](rendering-plan.md)。实际领用与互斥登记见[派工台账](rendering-work.md)。G01 已明确跨包接口、举证责任、内置 Shader 额外写集和唯一写者。原生适配见 [RFC-0014](../docs/rfc/0014-native-graphics.md) 与 [ADR-0026](../docs/adr/0026-native-graphics.md)（Windows Native 正式后端为 Direct3D 12 / DX12，N02 写集为 `engine/rendering/rhi/backends/d3d12/` 与 `shells/windows_dx12/`；下方 M2 `VK` 与 M3 `WIN` 历史行仅作追溯，不改动既有 45/461 分母）。已完成的 C 组只作基线。
 
 **P0 精简加固与端到端闭环分包（[RFC-0012](../docs/rfc/0012-p0-lean-playable-web-core.md)）**：`WP-00` 至 `WP-14`（15 个严格互斥写集工作包，含 `engine/rendering/core/**` 归属 `WP-07` 与 `WP-06 -> WP-11` 依赖）按两阶段五波次推进，不改动下方历史 M0–M5 与 SPEC-009 的 45 包 / 461 子项分母。
 

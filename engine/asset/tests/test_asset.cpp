@@ -1,8 +1,10 @@
 #include "asset.hpp"
 #include "backends/null/null_device.hpp"
+#include "hydration.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #if !defined(__EMSCRIPTEN__)
 #include <thread>
 #endif
@@ -45,6 +47,9 @@ constexpr uint8_t kPixels[] = {'N', 'R', 'G', '1', 2, 0, 2, 0, 1, 2, 3, 4, 5, 6,
 template <size_t N> Span<const uint8_t> Bytes(const uint8_t (&data)[N]) {
     return {data, N};
 }
+Span<const uint8_t> TextBytes(const char* s) {
+    return {reinterpret_cast<const uint8_t*>(s), strlen(s)};
+}
 Content Spec(AssetVersion v, Span<const uint8_t> bytes) {
     return {v, uint32_t(bytes.Size()), Fnv1a64(bytes.Data(), bytes.Size())};
 }
@@ -60,6 +65,112 @@ AssetHandle<Blob> Loaded(AssetManager& manager, AssetGUID guid) {
     Publish(manager, request.subscription.ticket, Bytes(kA));
     return request.handle;
 }
+
+void WriteU16Le(Array<uint8_t>& out, uint16_t v) {
+    NOVA_CHECK(out.TryPushBack(uint8_t(v & 0xFFu)) && out.TryPushBack(uint8_t((v >> 8u) & 0xFFu)));
+}
+void WriteU32Le(Array<uint8_t>& out, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) {
+        NOVA_CHECK(out.TryPushBack(uint8_t((v >> (8u * i)) & 0xFFu)));
+    }
+}
+void WriteU64Le(Array<uint8_t>& out, uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) {
+        NOVA_CHECK(out.TryPushBack(uint8_t((v >> (8u * i)) & 0xFFu)));
+    }
+}
+Array<uint8_t> MakeNat1Sample(AllocatorContext a, uint64_t tileGuid, uint8_t seed) {
+    // 4x4 NAT1 atlas with 1 tile (2x2 at 1,1).
+    Array<uint8_t> buf(a);
+    NOVA_CHECK(buf.Reserve(16 + 16 + 4 * 4 * 4));
+    const char magic[4] = {'N', 'A', 'T', '1'};
+    for (char c : magic) {
+        NOVA_CHECK(buf.TryPushBack(uint8_t(c)));
+    }
+    WriteU16Le(buf, 4);
+    WriteU16Le(buf, 4);
+    WriteU32Le(buf, 1); // premultiplied
+    WriteU32Le(buf, 1); // 1 tile
+    WriteU64Le(buf, tileGuid);
+    WriteU16Le(buf, 1);
+    WriteU16Le(buf, 1);
+    WriteU16Le(buf, 2);
+    WriteU16Le(buf, 2);
+    for (uint32_t i = 0; i < 4u * 4u * 4u; ++i) {
+        NOVA_CHECK(buf.TryPushBack(uint8_t((seed + i) & 0xFFu)));
+    }
+    return buf;
+}
+Array<uint8_t> MakeNat2Sample(AllocatorContext a, uint8_t seed0, uint8_t seed1) {
+    // 2-page NAT2 atlas: page 0 = 4x4 (64 B), page 1 = 4x3 (48 B), 2 tiles.
+    Array<uint8_t> buf(a);
+    const uint32_t page0Off = 20u + 2u * 16u + 2u * 20u; // 92
+    const uint32_t page0Bytes = 4u * 4u * 4u;            // 64
+    const uint32_t page1Off = page0Off + page0Bytes;     // 156
+    const uint32_t page1Bytes = 4u * 3u * 4u;            // 48
+    NOVA_CHECK(buf.Reserve(page1Off + page1Bytes));
+    const char magic[4] = {'N', 'A', 'T', '2'};
+    for (char c : magic) {
+        NOVA_CHECK(buf.TryPushBack(uint8_t(c)));
+    }
+    WriteU32Le(buf, 3u); // premultiplied | extruded
+    WriteU32Le(buf, 2u); // pageCount
+    WriteU32Le(buf, 2u); // tileCount
+    WriteU32Le(buf, 0u); // reserved
+    // Page 0 desc
+    WriteU16Le(buf, 4u);
+    WriteU16Le(buf, 4u);
+    WriteU32Le(buf, page0Off);
+    WriteU32Le(buf, page0Bytes);
+    WriteU32Le(buf, 0u);
+    // Page 1 desc
+    WriteU16Le(buf, 4u);
+    WriteU16Le(buf, 3u);
+    WriteU32Le(buf, page1Off);
+    WriteU32Le(buf, page1Bytes);
+    WriteU32Le(buf, 0u);
+    // Tile 0 (guid 1, page 0)
+    WriteU64Le(buf, 1u);
+    WriteU16Le(buf, 1u);
+    WriteU16Le(buf, 1u);
+    WriteU16Le(buf, 2u);
+    WriteU16Le(buf, 2u);
+    WriteU16Le(buf, 0u);
+    WriteU16Le(buf, 0u);
+    // Tile 1 (guid 2, page 1)
+    WriteU64Le(buf, 2u);
+    WriteU16Le(buf, 1u);
+    WriteU16Le(buf, 1u);
+    WriteU16Le(buf, 2u);
+    WriteU16Le(buf, 1u);
+    WriteU16Le(buf, 1u);
+    WriteU16Le(buf, 0u);
+    for (uint32_t i = 0; i < page0Bytes; ++i) {
+        NOVA_CHECK(buf.TryPushBack(uint8_t((seed0 + i) & 0xFFu)));
+    }
+    for (uint32_t i = 0; i < page1Bytes; ++i) {
+        NOVA_CHECK(buf.TryPushBack(uint8_t((seed1 + i) & 0xFFu)));
+    }
+    return buf;
+}
+Array<uint8_t> MakeNpf1Sample(AllocatorContext a) {
+    Array<uint8_t> buf(a);
+    NOVA_CHECK(buf.Reserve(20u + 14u + 1u));
+    const char magic[4] = {'N', 'P', 'F', '1'};
+    for (char c : magic) {
+        NOVA_CHECK(buf.TryPushBack(uint8_t(c)));
+    }
+    WriteU64Le(buf, 0u); // base
+    WriteU32Le(buf, 1u); // version
+    WriteU32Le(buf, 1u); // count
+    WriteU64Le(buf, 101u);
+    NOVA_CHECK(buf.TryPushBack(1u)); // Boolean
+    NOVA_CHECK(buf.TryPushBack(0u)); // not overridden
+    WriteU32Le(buf, 1u);             // length
+    NOVA_CHECK(buf.TryPushBack(1u)); // true
+    return buf;
+}
+
 void Typed(AllocatorContext allocator) {
     AssetManager manager(allocator, kDomain);
     auto h = Loaded(manager, 42);
@@ -178,10 +289,68 @@ void Validation(AllocatorContext allocator) {
     NOVA_CHECK(!manager.Publish(tex.subscription.ticket) && !manager.PendingBytes());
     AssetManager noAllocator({}, kDomain);
     NOVA_CHECK(noAllocator.Load<Blob>(kBlob, Data()).Code() == ErrorCode::OutOfMemory);
+
+    // Default pluggable validator accepts real .das / .rml / .rcss / JSON / NAT1 / NAT2 / NPF1 payloads.
+    {
+        const auto dasBytes = TextBytes("options gen2\n[export]\ndef on_step() { return; }\n");
+        auto reqDas = NOVA_GET(manager.Load<Script>({501, AssetType::Script}, Spec(1, dasBytes)));
+        Publish(manager, reqDas.subscription.ticket, dasBytes);
+        NOVA_CHECK(NOVA_GET(manager.Acquire(reqDas.handle)).Bytes().Size() == dasBytes.Size());
+
+        const auto rmlBytes = TextBytes("<rml><head></head><body><p>HUD</p></body></rml>");
+        auto reqRml = NOVA_GET(manager.Load<UIDocument>({502, AssetType::UIDocument}, Spec(1, rmlBytes)));
+        Publish(manager, reqRml.subscription.ticket, rmlBytes);
+        NOVA_CHECK(NOVA_GET(manager.Acquire(reqRml.handle)).Bytes().Size() == rmlBytes.Size());
+
+        const auto rcssBytes = TextBytes("body { width: 100%; height: 100%; }");
+        auto reqRcss = NOVA_GET(manager.Load<UIStyle>({503, AssetType::UIStyle}, Spec(1, rcssBytes)));
+        Publish(manager, reqRcss.subscription.ticket, rcssBytes);
+        NOVA_CHECK(NOVA_GET(manager.Acquire(reqRcss.handle)).Bytes().Size() == rcssBytes.Size());
+
+        const auto jsonScene = TextBytes("{\"name\":\"level_01\",\"actors\":4}");
+        auto reqScene = NOVA_GET(manager.Load<Scene>({504, AssetType::Scene}, Spec(1, jsonScene)));
+        Publish(manager, reqScene.subscription.ticket, jsonScene);
+        NOVA_CHECK(NOVA_GET(manager.Acquire(reqScene.handle)).Bytes().Size() == jsonScene.Size());
+
+        auto nat1 = MakeNat1Sample(allocator, 77, 0x10);
+        auto reqNat1 = NOVA_GET(manager.Load<Texture>({505, AssetType::Texture}, Spec(1, nat1.AsSpan())));
+        Publish(manager, reqNat1.subscription.ticket, nat1.AsSpan());
+        auto reqNat1Blob = NOVA_GET(manager.Load<Blob>({506, AssetType::Blob}, Spec(1, nat1.AsSpan())));
+        Publish(manager, reqNat1Blob.subscription.ticket, nat1.AsSpan());
+
+        auto nat2 = MakeNat2Sample(allocator, 0x20, 0x40);
+        auto reqNat2 = NOVA_GET(manager.Load<Texture>({507, AssetType::Texture}, Spec(1, nat2.AsSpan())));
+        Publish(manager, reqNat2.subscription.ticket, nat2.AsSpan());
+
+        auto npf1 = MakeNpf1Sample(allocator);
+        auto reqNpf1 = NOVA_GET(manager.Load<Blob>({508, AssetType::Blob}, Spec(1, npf1.AsSpan())));
+        Publish(manager, reqNpf1.subscription.ticket, npf1.AsSpan());
+    }
+
+    // Custom pluggable validator overrides default validation cleanly.
+    {
+        struct CustomCtx {
+            uint32_t calls = 0;
+            static bool Validate(void* ctx, AssetType type, Span<const uint8_t> data, uint32_t) {
+                auto& self = *static_cast<CustomCtx*>(ctx);
+                ++self.calls;
+                return type == AssetType::Blob && data.Size() >= 4 && memcmp(data.Data(), "CUST", 4) == 0;
+            }
+        } customCtx;
+        AssetManager customMgr(allocator, {9, 10, 99}, {}, {}, ContentValidator{&customCtx, CustomCtx::Validate});
+        constexpr uint8_t kCustomOk[] = {'C', 'U', 'S', 'T', 9};
+        auto okReq = NOVA_GET(customMgr.Load<Blob>({600, AssetType::Blob}, Spec(1, Bytes(kCustomOk))));
+        Publish(customMgr, okReq.subscription.ticket, Bytes(kCustomOk));
+        auto rejReq = NOVA_GET(customMgr.Load<Blob>({601, AssetType::Blob}, Data(1)));
+        NOVA_CHECK(customMgr.Complete(rejReq.subscription.ticket, Bytes(kA)).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(customCtx.calls == 2);
+    }
     Pass("ASSET-03");
 }
 void Leases(HeapAllocator& heap) {
+    static_assert(sizeof(ReadLease) <= 16);
     ReadLease survivor;
+    ReadLease oldReaderSurvivesEvict;
     {
         AssetManager manager(heap.Context(), kDomain);
         auto h = Loaded(manager, 42);
@@ -193,16 +362,32 @@ void Leases(HeapAllocator& heap) {
         NOVA_CHECK(manager.Complete(t, Bytes(kB)));
         NOVA_CHECK(NOVA_GET(manager.Acquire(h)).Bytes()[4] == 17);
         NOVA_CHECK(manager.Publish(t));
-        NOVA_CHECK(manager.Reclaim(UINT64_MAX) == 0);
+
+        // Decoupled ReadLease payload refcount:
+        // Active v2 ReadLease pins v2 against eviction, while old v1 ReadLease does NOT pin v2!
         survivor = NOVA_GET(manager.Acquire(h));
+        NOVA_CHECK(manager.Reclaim(UINT64_MAX) == 0);
         NOVA_CHECK(survivor.Ticket().version == 2 && survivor.Bytes()[4] == 18 && first.Bytes()[4] == 17);
         auto before = heap.ActiveBytes();
         first = {};
         NOVA_CHECK(before == heap.ActiveBytes() && second.Bytes()[4] == 17);
         second = {};
         NOVA_CHECK(heap.ActiveBytes() < before);
+
+        // Verify old v1 lease NEVER pins a newly published v2 slot when v2 itself has zero readers!
+        const AssetKey decKey{44, AssetType::Blob};
+        auto r1 = NOVA_GET(manager.Load<Blob>(decKey, Spec(1, Bytes(kA))));
+        Publish(manager, r1.subscription.ticket, Bytes(kA));
+        oldReaderSurvivesEvict = NOVA_GET(manager.Acquire(r1.handle));
+        auto r2 = NOVA_GET(manager.Load<Blob>(decKey, Spec(2, Bytes(kB))));
+        Publish(manager, r2.subscription.ticket, Bytes(kB));
+        // Only old v1 lease is held -> v2 MUST be evictable without invalidating old v1 bytes!
+        NOVA_CHECK(manager.Reclaim(UINT64_MAX) == sizeof(kB));
+        NOVA_CHECK(!manager.Acquire(r1.handle));
+        NOVA_CHECK(oldReaderSurvivesEvict.Ticket().version == 1 && oldReaderSurvivesEvict.Bytes()[4] == 17);
     }
     NOVA_CHECK(survivor.Bytes()[4] == 18);
+    NOVA_CHECK(oldReaderSurvivesEvict.Bytes()[4] == 17);
     Pass("ASSET-04");
 }
 void Reclaim(AllocatorContext allocator) {
@@ -315,14 +500,8 @@ VisualRequest LoadTexture(Hydration& bridge, AssetVersion version) {
 }
 void Textures(AllocatorContext a) {
     AssetManager assets(a, kDomain);
-    auto worldStorage = MakeUnique<SceneWorld>(a, kDomain.world, a);
-    NOVA_CHECK(worldStorage);
-    auto& world = *worldStorage;
-    NOVA_CHECK(world.Initialize());
-    auto h = NOVA_GET(world.Spawn({1, 42}, {37, {}}, Transform2D::Translation({10, 20})));
-    NOVA_CHECK(world.Refresh());
-    const EntityRef entity{world.Key(), h};
-    auto collision = [&world, h]() { return Rect2{world.Tree().Get(h)->worldMatrix.Apply({0, 0}), {12, 18}}; };
+    const Transform2D entityTransform = Transform2D::Translation({10, 20});
+    auto collision = [&]() { return Rect2{{entityTransform.m02, entityTransform.m12}, {12, 18}}; };
     const auto bounds = collision();
     const Rect2 obstacle{{19, 19}, {5, 4}};
     rhi::DeviceDesc d{};
@@ -336,9 +515,10 @@ void Textures(AllocatorContext a) {
         NOVA_CHECK(bridge.Rebuild(device));
         auto original = LoadTexture(bridge, 1);
         auto placeholder = original.visual;
-        NOVA_CHECK(placeholder && device.Stats().copyCalls == 1);
+        NOVA_CHECK(placeholder && original.visualView && bridge.VisualView() == original.visualView);
+        NOVA_CHECK(device.Stats().copyCalls == 1);
         NOVA_CHECK(NOVA_GET(device.GetTextureDesc(placeholder)).extent.width == 1);
-        NOVA_CHECK(world.Entities().IsAlive(entity.local) && bounds.Intersects(obstacle));
+        NOVA_CHECK(bounds.Intersects(obstacle));
         NOVA_CHECK(assets.Fail(original.request.subscription.ticket, ErrorCode::IOError));
         NOVA_CHECK(bridge.Visual() == placeholder &&
                    NOVA_GET(assets.Inspect(original.request.handle)).state == State::Failed);
@@ -359,11 +539,10 @@ void Textures(AllocatorContext a) {
         device.CompleteAllSubmissions();
         NOVA_CHECK(bridge.Finish(first));
         const auto real = bridge.Visual();
-        NOVA_CHECK(real != placeholder && !bridge.Finish(first) && !bridge.NeedsUpload());
+        NOVA_CHECK(real != placeholder && bridge.VisualView() && !bridge.Finish(first) && !bridge.NeedsUpload());
         NOVA_CHECK(NOVA_GET(device.GetTextureDesc(real)).extent.width == 2);
-        NOVA_CHECK(world.Key() == entity.world && world.Resolve({1, 42}) == entity.local &&
-                   world.Data(h)->score == 37 && collision().Intersects(obstacle) &&
-                   collision().position.x == bounds.position.x && collision().position.y == bounds.position.y);
+        NOVA_CHECK(collision().Intersects(obstacle) && collision().position.x == bounds.position.x &&
+                   collision().position.y == bounds.position.y);
         NOVA_CHECK(device.Stats().copyCalls == 2 && device.LiveBufferCount() == 0);
         Pass("HYD-02");
         auto a2 = LoadTexture(bridge, 2);
@@ -505,6 +684,123 @@ void Textures(AllocatorContext a) {
     replacement.CompleteAllSubmissions();
     NOVA_CHECK(!replacement.LiveTextureCount() && !replacement.LiveBufferCount() &&
                !replacement.PendingDeferredCount());
+
+    // Multi-texture TextureHydrator: global upload/VRAM budgets, single-owner Texture+TextureView,
+    // direct zero-copy NAT1/NAT2 upload, and non-swallowed destroy-error retirement draining.
+    {
+        AssetManager multiAssets(a, {9, 16, 17});
+        rhi::DeviceDesc md{};
+        md.uploadRingBytes = 1024;
+        auto mdev1 = NOVA_GET(rhi::NullDevice::Create(a, md));
+        auto mdev2 = NOVA_GET(rhi::NullDevice::Create(a, md));
+        {
+            TextureHydrator hyd(a, multiAssets);
+            NOVA_CHECK(hyd.Rebuild(*mdev1));
+            // Global budget: 80 B/frame, 180 B total VRAM (4 B shared placeholder + multiple textures).
+            hyd.SetBudget({80u, 180u});
+            hyd.BeginFrame();
+
+            const AssetKey kTexA{701, AssetType::Texture};
+            const AssetKey kAtlasNat1{702, AssetType::Texture};
+            const AssetKey kAtlasNat2{703, AssetType::Texture};
+            auto nat1 = MakeNat1Sample(a, 10, 0x30); // 4x4 = 64 B pixels
+            auto nat2 = MakeNat2Sample(a, 0x50, 0x90); // page0: 64 B, page1: 48 B
+
+            auto reqA = NOVA_GET(hyd.RequestTexture(kTexA, Spec(1, Bytes(kPixels))));
+            auto reqN1 = NOVA_GET(hyd.RequestTexture(kAtlasNat1, Spec(1, nat1.AsSpan())));
+            auto reqN2P0 = NOVA_GET(hyd.RequestTexture(kAtlasNat2, Spec(1, nat2.AsSpan()), 0u));
+            auto reqN2P1 = NOVA_GET(hyd.RequestTexture(kAtlasNat2, Spec(1, nat2.AsSpan()), 1u));
+            NOVA_CHECK(reqA.visual == reqN1.visual && reqA.visualView == reqN1.visualView &&
+                       reqN2P1.visual == reqA.visual && reqN2P1.visualView == reqA.visualView); // 1 shared placeholder!
+
+            Publish(multiAssets, reqA.request.subscription.ticket, Bytes(kPixels));
+            Publish(multiAssets, reqN1.request.subscription.ticket, nat1.AsSpan());
+            Publish(multiAssets, reqN2P0.request.subscription.ticket, nat2.AsSpan());
+            mdev1->CompleteAllSubmissions();
+
+            // Upload TexA (16 B) + NAT1 (64 B) = 80 B exact frame budget!
+            auto upA = NOVA_GET(hyd.Upload(kTexA));
+            auto upN1 = NOVA_GET(hyd.Upload(kAtlasNat1));
+            NOVA_CHECK(hyd.Stats().frameUploadedBytes == 80u);
+            // 3rd texture in same frame hits global frame upload budget -> deferred!
+            NOVA_CHECK(hyd.Upload(kAtlasNat2, 0u).Code() == ErrorCode::OutOfCapacity);
+            mdev1->CompleteAllSubmissions();
+            NOVA_CHECK(hyd.Finish(upA) && hyd.Finish(upN1));
+            NOVA_CHECK(!hyd.Visual(kTexA).isPlaceholder && hyd.Visual(kTexA).width == 2 && hyd.Visual(kTexA).view);
+            NOVA_CHECK(!hyd.Visual(kAtlasNat1).isPlaceholder && hyd.Visual(kAtlasNat1).width == 4 &&
+                       hyd.Visual(kAtlasNat1).height == 4 && hyd.Visual(kAtlasNat1).view);
+
+            // Next frame: upload NAT2 page 0 (64 B) succeeds (4 + 16 + 64 + 64 = 148 B <= 180 B),
+            // then page 1 (48 B) exceeds global VRAM cap (148 + 48 = 196 > 180)!
+            hyd.BeginFrame();
+            auto upN2P0 = NOVA_GET(hyd.Upload(kAtlasNat2, 0u));
+            NOVA_CHECK(hyd.Upload(kAtlasNat2, 1u).Code() == ErrorCode::OutOfCapacity);
+            mdev1->CompleteAllSubmissions();
+            NOVA_CHECK(hyd.Finish(upN2P0));
+            hyd.SetBudget({256u, 256u});
+            auto upN2P1 = NOVA_GET(hyd.Upload(kAtlasNat2, 1u));
+            mdev1->CompleteAllSubmissions();
+            NOVA_CHECK(hyd.Finish(upN2P1));
+            NOVA_CHECK(hyd.Visual(kAtlasNat2, 1u).width == 4 && hyd.Visual(kAtlasNat2, 1u).height == 3);
+            NOVA_CHECK(hyd.DestroyErrorCount() == 0 && hyd.PendingRetiredCount() == 0);
+
+            // Negative test for Hydration::Drop() swallowed-error fix:
+            // Attach a rogue external TextureView to kTexA, replace kTexA -> TextureHydrator MUST NOT
+            // swallow the error or drop/leak the handle; DrainRetired() finishes cleanup once view is gone.
+            rhi::TextureViewDesc rogueDesc{};
+            auto rogueView = NOVA_GET(mdev1->CreateTextureView(hyd.Visual(kTexA).texture, rogueDesc));
+            auto reqAv2 = NOVA_GET(hyd.RequestTexture(kTexA, Spec(2, Bytes(kPixels))));
+            Publish(multiAssets, reqAv2.request.subscription.ticket, Bytes(kPixels));
+            auto upAv2 = NOVA_GET(hyd.Upload(kTexA));
+            mdev1->CompleteAllSubmissions();
+            NOVA_CHECK(hyd.Finish(upAv2));
+            NOVA_CHECK(hyd.PendingRetiredCount() == 1u && hyd.DestroyErrorCount() >= 1u &&
+                       hyd.LastDestroyError() == ErrorCode::InvalidState);
+            NOVA_CHECK(hyd.DrainRetired().Code() == ErrorCode::InvalidState);
+            // A live view still owns 16 B even though A v2 has become visible.
+            NOVA_CHECK(hyd.Stats().currentGpuBytes == 212u);
+            NOVA_CHECK(hyd.Rebuild(*mdev2).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(hyd.Visual(kTexA).version == 2u);
+            auto reqAv3 = NOVA_GET(hyd.RequestTexture(kTexA, Spec(3, Bytes(kPixels))));
+            Publish(multiAssets, reqAv3.request.subscription.ticket, Bytes(kPixels));
+            hyd.SetBudget({256u, 212u});
+            NOVA_CHECK(hyd.Upload(kTexA).Code() == ErrorCode::OutOfCapacity &&
+                       hyd.Stats().budgetShortfallBytes == 16u);
+            NOVA_CHECK(mdev1->DestroyTextureView(rogueView));
+            NOVA_CHECK(hyd.DrainRetired().IsOk() && hyd.PendingRetiredCount() == 0u);
+            NOVA_CHECK(hyd.Stats().currentGpuBytes == 196u);
+            auto upAv3 = NOVA_GET(hyd.Upload(kTexA));
+            // Superseding an in-flight copy does not return its budget before its fence.
+            auto reqAv4 = NOVA_GET(hyd.RequestTexture(kTexA, Spec(4, Bytes(kPixels))));
+            Publish(multiAssets, reqAv4.request.subscription.ticket, Bytes(kPixels));
+            hyd.BeginFrame();
+            NOVA_CHECK(hyd.Finish(upAv3).Code() == ErrorCode::StaleLease);
+            NOVA_CHECK(hyd.Stats().currentGpuBytes == 212u && hyd.Stats().pendingGpuBytes == 0u);
+            NOVA_CHECK(hyd.Upload(kTexA).Code() == ErrorCode::OutOfCapacity);
+            mdev1->CompleteAllSubmissions();
+            auto upAv4 = NOVA_GET(hyd.Upload(kTexA));
+            mdev1->CompleteAllSubmissions();
+            NOVA_CHECK(hyd.Finish(upAv4) && hyd.Visual(kTexA).version == 4u);
+            NOVA_CHECK(hyd.Stats().currentGpuBytes == 196u);
+
+            // Multi-texture device loss Rebuild(*mdev2) restores all slots cleanly.
+            NOVA_CHECK(hyd.Rebuild(*mdev2));
+            mdev1->CompleteAllSubmissions();
+            NOVA_CHECK(!mdev1->LiveTextureCount() && !mdev1->PendingDeferredCount());
+            mdev2->CompleteAllSubmissions();
+            hyd.BeginFrame();
+            auto rA = NOVA_GET(hyd.Upload(kTexA));
+            auto rN1 = NOVA_GET(hyd.Upload(kAtlasNat1));
+            mdev2->CompleteAllSubmissions();
+            NOVA_CHECK(hyd.Finish(rA) && hyd.Finish(rN1));
+            NOVA_CHECK(hyd.Visual(kTexA).deviceEpoch == mdev2->GetEpoch());
+            NOVA_CHECK(hyd.Visual(kAtlasNat1).deviceEpoch == mdev2->GetEpoch());
+        }
+        mdev1->CompleteAllSubmissions();
+        mdev2->CompleteAllSubmissions();
+        NOVA_CHECK(!mdev1->LiveTextureCount() && !mdev1->LiveBufferCount() && !mdev1->PendingDeferredCount());
+        NOVA_CHECK(!mdev2->LiveTextureCount() && !mdev2->LiveBufferCount() && !mdev2->PendingDeferredCount());
+    }
     Pass("HYD-04");
 }
 
@@ -535,6 +831,8 @@ void Parse(AllocatorContext a) {
     for (size_t i = 0; i < 5; ++i) {
         NOVA_CHECK(manifest.Entries()[closure[i]].key.guid == order[i]);
     }
+    auto savedKey = NOVA_GET(manifest.SaveKey(a, "progress"));
+    NOVA_CHECK(savedKey.View() == "game.a/progress" && !manifest.SaveKey(a, "../progress"));
     // Reversed / permuted JSON asset ordering MUST produce identical deterministic closure GUID order.
     constexpr const char* kPermutedJson = R"json({
 "bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
@@ -592,17 +890,139 @@ void Parse(AllocatorContext a) {
     NOVA_CHECK(!Manifest::Parse(a, StringView(kJson, strlen(kJson) - 1)));
     Pass("BUNDLE-01");
 }
+
+// Test-local transactional mount coordinator built strictly on Manifest + AssetManager + TextureHydrator
+// (zero dependency on nova_scene; BundleRuntime/Mount were stripped from nova_asset core).
+struct TestMount {
+    TestMount(AllocatorContext allocator, Domain domain, Manifest&& m)
+        : manifest(std::move(m)), assets(allocator, domain), visual(allocator, assets), bindings(allocator) {}
+    const ReadLease* Binding(AssetGUID guid) const {
+        const auto* entry = manifest.Find(guid);
+        if (!entry) {
+            return nullptr;
+        }
+        const auto* lease = bindings.TryGet(size_t(entry - manifest.Entries().Data()));
+        return lease && *lease ? lease : nullptr;
+    }
+    Manifest manifest;
+    AssetManager assets;
+    TextureHydrator visual;
+    Array<ReadLease> bindings;
+};
+
+struct TestBundleCoordinator {
+    struct Binder {
+        void* context = nullptr;
+        Result<ReadLease> (*bind)(void*, TestMount&, const BundleEntry&) = nullptr;
+        Result<void> (*finalize)(void*, TestMount&) = nullptr;
+    };
+    TestBundleCoordinator(AllocatorContext a, uint64_t s) : allocator(a), session(s) {}
+    TestMount* Active() const {
+        return active.Get();
+    }
+    Result<void> Prepare(StringView json, bool layoutAvailable = false) {
+        if (!session || candidate) {
+            return Error{ErrorCode::InvalidState, "TestBundle", "prepare state"};
+        }
+        auto parsed = Manifest::Parse(allocator, json, layoutAvailable);
+        if (!parsed) {
+            return parsed.GetError();
+        }
+        static std::atomic<uint64_t> epoch{0};
+        const uint64_t next = epoch.fetch_add(1) + 1;
+        Domain domain{session, next, next};
+        auto m = MakeUnique<TestMount>(allocator, allocator, domain, std::move(parsed.Value()));
+        if (!m || !m->assets.IsValid()) {
+            return Error{ErrorCode::OutOfMemory, "TestBundle", "mount"};
+        }
+        const size_t count = m->manifest.Entries().Size();
+        if (!m->bindings.Reserve(count)) {
+            return Error{ErrorCode::OutOfMemory, "TestBundle", "bindings"};
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!m->bindings.TryEmplaceBack()) {
+                return Error{ErrorCode::OutOfCapacity, "TestBundle", "bindings"};
+            }
+        }
+        candidate = std::move(m);
+        return {};
+    }
+    Result<void> Bind(Binder binder) {
+        if (!candidate || bound || !binder.bind) {
+            return Error{ErrorCode::InvalidState, "TestBundle", "bind state"};
+        }
+        auto& m = *candidate;
+        const auto order = m.manifest.Closure();
+        for (size_t n = 0; n < order.Size(); ++n) {
+            const uint32_t idx = order[n];
+            const auto& entry = m.manifest.Entries()[idx];
+            auto lease = binder.bind(binder.context, m, entry);
+            if (!lease || lease.Value().Ticket().key != entry.key || !m.assets.IsCurrent(lease.Value().Ticket())) {
+                Rollback();
+                return lease ? Error{ErrorCode::IncompatibleContent, "TestBundle", "unbound", uint32_t(n)}
+                             : lease.GetError();
+            }
+            if (entry.width) {
+                const auto b = lease.Value().Bytes();
+                if (b.Size() < 8 || b[4] + 256u * b[5] != entry.width || b[6] + 256u * b[7] != entry.height) {
+                    Rollback();
+                    return Error{ErrorCode::IncompatibleContent, "TestBundle", "dimensions", uint32_t(n)};
+                }
+            }
+            m.bindings.Data()[idx] = std::move(lease.Value());
+        }
+        auto fin = binder.finalize ? binder.finalize(binder.context, m) : Result<void>{};
+        if (!fin) {
+            Rollback();
+            return fin;
+        }
+        bound = true;
+        return {};
+    }
+    Result<void> AtomicCommit() {
+        if (!bound || !candidate) {
+            return Error{ErrorCode::InvalidState, "TestBundle", "commit"};
+        }
+        auto order = candidate->manifest.Closure();
+        for (size_t i = 0; i < order.Size(); ++i) {
+            if (!candidate->assets.IsCurrent(candidate->bindings.Data()[order[i]].Ticket())) {
+                Rollback();
+                return Error{ErrorCode::StaleLease, "TestBundle", "changed"};
+            }
+        }
+        auto retired = std::move(active);
+        active = std::move(candidate);
+        bound = false;
+        return {};
+    }
+    void Rollback() {
+        candidate.Reset();
+        bound = false;
+    }
+    Result<void> Complete(LoadTicket t, Span<const uint8_t> bytes) {
+        if (!active || active->assets.Identity() != t.domain) {
+            return Error{ErrorCode::StaleLease, "TestBundle", "retired"};
+        }
+        return active->assets.Complete(t, bytes);
+    }
+    AllocatorContext allocator;
+    uint64_t session = 0;
+    Unique<TestMount> active;
+    Unique<TestMount> candidate;
+    bool bound = false;
+};
+
 struct Fixture {
     rhi::NullDevice& device;
     unsigned count = 0;
     bool failFinal = false;
     bool wrongLease = false;
-    template <class T> static Result<ReadLease> Load(Mount& m, const BundleEntry& entry, Span<const uint8_t> bytes) {
-        auto req = NOVA_GET(m.Assets().Load<T>(entry.key, Spec(1, bytes)));
-        Publish(m.Assets(), req.subscription.ticket, bytes);
-        return m.Assets().Acquire(req.handle);
+    template <class T> static Result<ReadLease> Load(TestMount& m, const BundleEntry& entry, Span<const uint8_t> bytes) {
+        auto req = NOVA_GET(m.assets.Load<T>(entry.key, Spec(1, bytes)));
+        Publish(m.assets, req.subscription.ticket, bytes);
+        return m.assets.Acquire(req.handle);
     }
-    static Result<ReadLease> Bind(void* ctx, Mount& m, const BundleEntry& entry) {
+    static Result<ReadLease> Bind(void* ctx, TestMount& m, const BundleEntry& entry) {
         auto& f = *static_cast<Fixture*>(ctx);
         ++f.count;
         if (f.wrongLease && entry.key.guid == 5) {
@@ -615,30 +1035,29 @@ struct Fixture {
         }
         if (entry.key.type == AssetType::Scene) {
             NOVA_CHECK(m.Binding(1) && m.Binding(3));
-            NOVA_CHECK(m.World().Spawn({1, 1}, {m.Registry().GameId() == "game.a" ? 11 : 22, {}}));
             return Load<Scene>(m, entry, Bytes(scene));
         }
         if (entry.key.type == AssetType::Texture) {
-            NOVA_CHECK(m.Visual().Rebuild(f.device));
-            auto pending = NOVA_GET(m.Visual().RequestTexture(entry.key, Spec(1, Bytes(kPixels))));
-            Publish(m.Assets(), pending.request.subscription.ticket, Bytes(kPixels));
-            return m.Assets().Acquire(pending.request.handle);
+            NOVA_CHECK(m.visual.Rebuild(f.device));
+            auto pending = NOVA_GET(m.visual.RequestTexture(entry.key, Spec(1, Bytes(kPixels))));
+            Publish(m.assets, pending.request.subscription.ticket, Bytes(kPixels));
+            return m.assets.Acquire(pending.request.handle);
         }
-        return Load<Blob>(m, entry, m.Registry().GameId() == "game.a" ? Bytes(kA) : Bytes(kB));
+        return Load<Blob>(m, entry, m.manifest.GameId() == "game.a" ? Bytes(kA) : Bytes(kB));
     }
-    static Result<void> Finalize(void* ctx, Mount& m) {
+    static Result<void> Finalize(void* ctx, TestMount& m) {
         auto& f = *static_cast<Fixture*>(ctx);
         if (f.failFinal) {
             f.device.SimulateNextSubmitFailure();
         }
-        auto t = m.Visual().Upload();
+        auto t = m.visual.Upload({3, AssetType::Texture});
         if (!t) {
             return t.GetError();
         }
         f.device.CompleteAllSubmissions();
-        return m.Visual().Finish(t.Value());
+        return m.visual.Finish(t.Value());
     }
-    Binder Hooks() {
+    TestBundleCoordinator::Binder Hooks() {
         return {this, Bind, Finalize};
     }
 };
@@ -649,36 +1068,30 @@ void Bundles(AllocatorContext a) {
     auto& device = *deviceStorage;
     Fixture f{device};
     {
-        BundleRuntime runtime(a, 123);
+        TestBundleCoordinator runtime(a, 123);
         auto b = Substitute(a, "game.a", "game.b");
         NOVA_CHECK(!runtime.AtomicCommit() && !runtime.Active());
         NOVA_CHECK(runtime.Prepare(kJson) && runtime.Bind(f.Hooks()) && !runtime.Active());
         NOVA_CHECK(runtime.AtomicCommit() && f.count == 5);
         auto* old = runtime.Active();
-        auto savedA = NOVA_GET(old->SaveKey(a, "progress"));
-        NOVA_CHECK(savedA.View() == "game.a/progress" && !old->SaveKey(a, "../progress"));
-        auto late = NOVA_GET(old->Assets().Load<Blob>({6, AssetType::Blob}, Data()));
+        auto savedA = NOVA_GET(old->manifest.SaveKey(a, "progress"));
+        NOVA_CHECK(savedA.View() == "game.a/progress" && !old->manifest.SaveKey(a, "../progress"));
+        auto late = NOVA_GET(old->assets.Load<Blob>({6, AssetType::Blob}, Data()));
         auto samePath = old->Binding(4)->Ticket();
-        auto oldWorld = old->World().Key();
-        NOVA_CHECK(old->World().Spawn({2, 2}));
         NOVA_CHECK(runtime.Prepare(b.View()) && runtime.Bind(f.Hooks()) && runtime.Active() == old);
         NOVA_CHECK(runtime.AtomicCommit());
         auto* current = runtime.Active();
-        auto savedB = NOVA_GET(current->SaveKey(a, "progress"));
+        auto savedB = NOVA_GET(current->manifest.SaveKey(a, "progress"));
         NOVA_CHECK(savedA.View() != savedB.View() && savedB.View() == "game.b/progress");
-        NOVA_CHECK(!runtime.Complete(late.subscription.ticket, Bytes(kA)) && !current->Assets().Acquire(late.handle));
-        NOVA_CHECK(current->World().Key() != oldWorld && !current->World().Resolve({2, 2}).IsValid());
+        NOVA_CHECK(!runtime.Complete(late.subscription.ticket, Bytes(kA)) && !current->assets.Acquire(late.handle));
         NOVA_CHECK(current->Binding(4)->Ticket().domain != samePath.domain && current->Binding(4)->Bytes()[4] == 18);
-        auto same = current->World().Resolve({1, 1});
-        NOVA_CHECK(current->World().Data(same)->score == 22);
         NOVA_CHECK(runtime.Prepare(kJson) && runtime.Bind(f.Hooks()) && runtime.AtomicCommit());
         current = runtime.Active();
-        NOVA_CHECK(current->World().Key() != oldWorld && current->Binding(4)->Bytes()[4] == 17);
-        NOVA_CHECK(NOVA_GET(current->SaveKey(a, "progress")).View() == savedA.View());
+        NOVA_CHECK(current->Binding(4)->Bytes()[4] == 17);
+        NOVA_CHECK(NOVA_GET(current->manifest.SaveKey(a, "progress")).View() == savedA.View());
         NOVA_CHECK(!runtime.Complete(late.subscription.ticket, Bytes(kA)));
         Pass("BUNDLE-02");
-        const auto world = current->World().Key();
-        const auto visual = current->Visual().Visual();
+        const auto visual = current->visual.Visual({3, AssetType::Texture}).texture;
         const auto texture = current->Binding(3)->Ticket();
         const auto live = device.LiveTextureCount();
         auto mismatch = Substitute(a, "\"width\":2", "\"width\":3");
@@ -695,24 +1108,20 @@ void Bundles(AllocatorContext a) {
                    f.count == 5);
         device.CompleteAllSubmissions();
         NOVA_CHECK(!runtime.AtomicCommit() && runtime.Active() == current && device.LiveTextureCount() == live);
-        NOVA_CHECK(current->World().Key() == world && current->Binding(3)->Ticket() == texture &&
-                   current->Visual().Visual() == visual);
-        auto h = NOVA_GET(current->World().Spawn({7, 8}, {98, {}}));
-        NOVA_CHECK(current->World().SetLocal(h, {}) && current->World().Refresh() &&
-                   current->World().Data(h)->score == 98);
+        NOVA_CHECK(current->Binding(3)->Ticket() == texture &&
+                   current->visual.Visual({3, AssetType::Texture}).texture == visual);
         f.failFinal = false;
         NOVA_CHECK(runtime.Prepare(b.View()) && runtime.Bind(f.Hooks()) && runtime.AtomicCommit());
-        NOVA_CHECK(runtime.Active()->Registry().GameId() == "game.b" && runtime.Active()->Binding(4)->Bytes()[4] == 18);
+        NOVA_CHECK(runtime.Active()->manifest.GameId() == "game.b" && runtime.Active()->Binding(4)->Bytes()[4] == 18);
         // Complete round-trip B -> A after retry recovery.
         NOVA_CHECK(runtime.Prepare(kJson) && runtime.Bind(f.Hooks()) && runtime.AtomicCommit());
-        NOVA_CHECK(runtime.Active()->Registry().GameId() == "game.a" && runtime.Active()->Binding(4)->Bytes()[4] == 17);
+        NOVA_CHECK(runtime.Active()->manifest.GameId() == "game.a" && runtime.Active()->Binding(4)->Bytes()[4] == 17);
     }
     device.CompleteAllSubmissions();
     NOVA_CHECK(!device.LiveTextureCount() && !device.LiveBufferCount() && !device.PendingDeferredCount());
     Pass("BUNDLE-03");
 }
-// A source manifest, not an offline index. Script and scene are the only roots;
-// every blob is required via a chain crossing multiple slot pages.
+
 String LargeManifest(AllocatorContext a, uint32_t count, bool cycle = false) {
     String text(a);
     NOVA_CHECK(text.TryAssign(R"json({"bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
@@ -736,7 +1145,7 @@ String LargeManifest(AllocatorContext a, uint32_t count, bool cycle = false) {
 struct Chain {
     uint32_t visited = 0;
     bool failScene = false;
-    static Result<ReadLease> Bind(void* context, Mount& mount, const BundleEntry& entry) {
+    static Result<ReadLease> Bind(void* context, TestMount& mount, const BundleEntry& entry) {
         auto& state = *static_cast<Chain*>(context);
         ++state.visited;
         for (uint32_t i = 0; i < entry.dependencyCount; ++i) {
@@ -782,24 +1191,56 @@ void PageRecovery(AllocatorContext a) {
     for (uint32_t i = 2; i <= 64; ++i) {
         NOVA_CHECK(Loaded(assets, i).index == i - 1);
     }
-    // No allocation for an existing slot. Roll back page and pin failures
+    // No allocation for an existing slot. Roll back page allocation failure
     // without publishing slot 64, then retry the very same key.
     fault.failAfter = 0;
     NOVA_CHECK(assets.Load<Blob>({65, AssetType::Blob}, Data()).Code() == ErrorCode::OutOfMemory);
     NOVA_CHECK(!assets.Acquire(AssetHandle<Blob>{64, first.generation}));
     NOVA_CHECK(NOVA_GET(assets.Load<Blob>({1, AssetType::Blob}, Data())).handle == first);
-    fault.failAfter = 1;
-    NOVA_CHECK(assets.Load<Blob>({65, AssetType::Blob}, Data()).Code() == ErrorCode::OutOfMemory);
-    NOVA_CHECK(assets.Acquire(first));
+    // Also test OOM during PinTextureSlot without corrupting slot state.
     fault.failAfter = UINT32_MAX;
-    auto last = Loaded(assets, 65);
-    NOVA_CHECK(last.index == 64 && assets.Reclaim(UINT64_MAX) == 65 * sizeof(kA));
-    NOVA_CHECK(!assets.Acquire(first) && !assets.Acquire(last));
+    auto texReq = NOVA_GET(assets.Load<Texture>({65, AssetType::Texture}, Spec(1, Bytes(kPixels))));
+    fault.failAfter = 0;
+    NOVA_CHECK(assets.PinTextureSlot(texReq.handle).Code() == ErrorCode::OutOfMemory);
+    fault.failAfter = UINT32_MAX;
+    NOVA_CHECK(assets.PinTextureSlot(texReq.handle).IsOk());
+    Publish(assets, texReq.subscription.ticket, Bytes(kPixels));
+    {
+        auto dev = NOVA_GET(rhi::NullDevice::Create(a, {}));
+        TextureHydrator hyd(MakeAllocatorContext(fault), assets);
+        hyd.SetBudget({16u, 3u});
+        NOVA_CHECK(hyd.Rebuild(*dev).Code() == ErrorCode::OutOfCapacity && !dev->LiveTextureCount());
+        hyd.SetBudget({16u, 20u});
+        NOVA_CHECK(hyd.Rebuild(*dev));
+        dev->CompleteAllSubmissions();
+        const AssetKey key{65, AssetType::Texture};
+        const AssetKey wrongType{65, AssetType::Blob};
+        NOVA_CHECK(hyd.RequestTexture(key, Spec(1, Bytes(kPixels))));
+        NOVA_CHECK(!hyd.NeedsUpload(wrongType) && !hyd.Visual(wrongType).IsValid());
+        NOVA_CHECK(hyd.Cancel(wrongType).Code() == ErrorCode::IncompatibleContent);
+        NOVA_CHECK(hyd.Upload(wrongType).Code() == ErrorCode::IncompatibleContent);
+        fault.failAfter = 0;
+        NOVA_CHECK(hyd.Upload(key).Code() == ErrorCode::OutOfMemory && hyd.NeedsUpload(key));
+        NOVA_CHECK(hyd.Visual(key).isPlaceholder && dev->LiveTextureCount() == 1u &&
+                   hyd.Stats().frameUploadedBytes == 0u && hyd.Stats().currentGpuBytes == 4u);
+        fault.failAfter = UINT32_MAX;
+        auto upload = NOVA_GET(hyd.Upload(key));
+        dev->CompleteAllSubmissions();
+        NOVA_CHECK(hyd.Finish(upload));
+        auto extra = NOVA_GET(dev->CreateTextureView(hyd.Visual(key).texture, {}));
+        fault.failAfter = 0;
+        NOVA_CHECK(hyd.Cancel(key) && hyd.PendingRetiredCount() == 1u && hyd.Stats().currentGpuBytes == 20u);
+        NOVA_CHECK(dev->DestroyTextureView(extra) && hyd.DrainRetired());
+        NOVA_CHECK(!hyd.PendingRetiredCount() && hyd.Stats().currentGpuBytes == 4u);
+        fault.failAfter = UINT32_MAX;
+    }
+    NOVA_CHECK(texReq.handle.index == 64 && assets.Reclaim(UINT64_MAX) == 64 * sizeof(kA) + sizeof(kPixels));
+    NOVA_CHECK(!assets.Acquire(first) && !assets.Acquire(texReq.handle));
     for (uint32_t i = 1; i <= 65; ++i) {
         auto handle = Loaded(assets, i);
-        NOVA_CHECK(handle.index < 65 && handle.generation != last.generation);
+        NOVA_CHECK(handle.index < 65 && handle.generation != texReq.handle.generation);
     }
-    NOVA_CHECK(!assets.Acquire(first) && !assets.Acquire(last));
+    NOVA_CHECK(!assets.Acquire(first) && !assets.Acquire(texReq.handle));
     printf("ASSET_PAGES failed_page=1 failed_pin=1 retried=65 stale_rejected=1\n");
 }
 struct BudgetAllocator final : IAllocator {
@@ -941,12 +1382,9 @@ void BudgetReservation(AllocatorContext a) {
         NOVA_CHECK(mgr.PendingBytes() == sizeof(kA));
         NOVA_CHECK(mgr.Publish(single.subscription.ticket) && mgr.PendingBytes() == 0);
 
-        // Native mid-Complete interleaving: Fail, Cancel, Supersede, and Cancel+Reclaim+Reuse
-        // while a worker holds a reserved budget in Phase 2 (outside m_lock).
         bool interleaveOk = true;
 #if !defined(__EMSCRIPTEN__)
         {
-            // (a) Fail rejected with StaleLease, Cancel succeeds, worker drops payload & returns budget.
             auto rCancel = mgr.Load<Blob>({300, AssetType::Blob}, Data());
             interleaveOk = interleaveOk && bool(rCancel);
             if (rCancel) {
@@ -973,9 +1411,7 @@ void BudgetReservation(AllocatorContext a) {
             }
         }
         {
-            // (b) Version supersede mid-Complete: old reservation protects physical pendingBytes
-            // until the superseded worker drops its allocation, then exact old size is returned.
-            constexpr uint8_t kEight[] = {'N', 'B', 'L', '1', 1, 2, 3, 4}; // 8 bytes; 5 + 8 = 13 > 10
+            constexpr uint8_t kEight[] = {'N', 'B', 'L', '1', 1, 2, 3, 4};
             const AssetKey kSup{301, AssetType::Blob};
             auto v1 = mgr.Load<Blob>(kSup, Data(1));
             interleaveOk = interleaveOk && bool(v1);
@@ -990,7 +1426,6 @@ void BudgetReservation(AllocatorContext a) {
                 auto v2 = mgr.Load<Blob>(kSup, Spec(2, Bytes(kEight)));
                 interleaveOk = interleaveOk && bool(v2) && v2.Value().started;
                 const uint64_t callsBeforeOoc = alloc.allocCalls.load(std::memory_order_acquire);
-                // 8 > 10 - 5 -> rejected before allocation!
                 interleaveOk = interleaveOk &&
                                (mgr.Complete(v2.Value().subscription.ticket, Bytes(kEight)).Code() ==
                                 ErrorCode::OutOfCapacity);
@@ -999,7 +1434,6 @@ void BudgetReservation(AllocatorContext a) {
                 worker.join();
                 interleaveOk = interleaveOk && (workerRes.Code() == ErrorCode::StaleLease);
                 interleaveOk = interleaveOk && (mgr.PendingBytes() == 0);
-                // Retry v2 now succeeds.
                 auto v2Retry = mgr.Load<Blob>(kSup, Spec(2, Bytes(kEight)));
                 interleaveOk = interleaveOk && bool(v2Retry) &&
                                bool(mgr.Complete(v2Retry.Value().subscription.ticket, Bytes(kEight))) &&
@@ -1008,7 +1442,6 @@ void BudgetReservation(AllocatorContext a) {
             }
         }
         {
-            // (c) Cancel + Reclaim + Slot reuse mid-Complete leaves reused slot intact & PendingBytes == 0.
             (void)mgr.Reclaim(UINT64_MAX);
             auto rReclaim = mgr.Load<Blob>({302, AssetType::Blob}, Data());
             interleaveOk = interleaveOk && bool(rReclaim);
@@ -1038,7 +1471,6 @@ void BudgetReservation(AllocatorContext a) {
         }
 #endif
         NOVA_CHECK(interleaveOk);
-        // Leave one staged candidate alive across AssetManager destruction to verify leak-free teardown.
         auto staged = NOVA_GET(mgr.Load<Blob>({399, AssetType::Blob}, Data()));
         NOVA_CHECK(mgr.Complete(staged.subscription.ticket, Bytes(kA)) && mgr.PendingBytes() == sizeof(kA));
     }
@@ -1047,7 +1479,7 @@ void BudgetReservation(AllocatorContext a) {
 void Capacity(AllocatorContext a) {
     static_assert(sizeof(Manifest) < 2048);
     static_assert(sizeof(AssetManager) < 2048);
-    BundleRuntime runtime(a, 777);
+    TestBundleCoordinator runtime(a, 777);
     LoadTicket previous{};
     for (uint32_t count : {64u, 65u, 1108u, AssetManager::kCapacity}) {
         auto json = LargeManifest(a, count);
@@ -1055,15 +1487,15 @@ void Capacity(AllocatorContext a) {
         NOVA_CHECK(runtime.Prepare(json.View()));
         NOVA_CHECK(runtime.Bind({&state, Chain::Bind}) && state.visited == count && runtime.AtomicCommit());
         auto& mount = *runtime.Active();
-        NOVA_CHECK(mount.Registry().Entries().Size() == count && mount.Registry().Closure().Size() == count);
+        NOVA_CHECK(mount.manifest.Entries().Size() == count && mount.manifest.Closure().Size() == count);
         NOVA_CHECK(mount.Binding(2)->Ticket().index == count - 1 && mount.Binding(count));
         if (count > 64) {
             NOVA_CHECK(runtime.Complete(previous, Bytes(kA)).Code() == ErrorCode::StaleLease);
         }
         previous = mount.Binding(3)->Ticket();
-        NOVA_CHECK(mount.Assets().IsCurrent(previous) && mount.Assets().Reclaim(UINT64_MAX) == 0);
+        NOVA_CHECK(mount.assets.IsCurrent(previous) && mount.assets.Reclaim(UINT64_MAX) == 0);
         if (count == AssetManager::kCapacity) {
-            NOVA_CHECK(mount.Assets().Load<Blob>({count + 1, AssetType::Blob}, Data()).Code() ==
+            NOVA_CHECK(mount.assets.Load<Blob>({count + 1, AssetType::Blob}, Data()).Code() ==
                        ErrorCode::OutOfCapacity);
         }
         printf("MOUNT count=%u bound=%u last_slot=%u\n", count, state.visited, mount.Binding(2)->Ticket().index);
@@ -1074,7 +1506,7 @@ void Capacity(AllocatorContext a) {
     Chain failed{0, true};
     NOVA_CHECK(runtime.Prepare(LargeManifest(a, 1108).View()));
     NOVA_CHECK(runtime.Bind({&failed, Chain::Bind}).Code() == ErrorCode::IncompatibleContent && failed.visited == 1108);
-    NOVA_CHECK(!runtime.AtomicCommit() && active == runtime.Active() && active->Assets().IsCurrent(previous));
+    NOVA_CHECK(!runtime.AtomicCommit() && active == runtime.Active() && active->assets.IsCurrent(previous));
     NOVA_CHECK(active->Binding(3)->Bytes()[4] == 17);
     Chain retry;
     NOVA_CHECK(runtime.Prepare(LargeManifest(a, 65).View()) && runtime.Bind({&retry, Chain::Bind}) &&

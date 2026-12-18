@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 CI_DIR = Path(__file__).resolve().parent
 if str(CI_DIR) not in sys.path:
@@ -210,6 +211,78 @@ class VerifyCleanBuildTests(unittest.TestCase):
         )
         self.assertTrue(ok_skip, errs_skip)
 
+    def test_validate_runtime2d_report_rfc0012_shipping_and_suite_growth(self) -> None:
+        log_ok = "ALL CHECKS PASSED. Report written\n"
+        expanded = _valid_runtime2d_report()
+        expanded["wasmTests"]["suites"] = 32
+        expanded["shippingIsolation"]["scannedArchives"] = [
+            "libnova_runtime_2d.a",
+            "libnova_diagnostics.a",
+            "libnova_ui.a",
+            "libnova_rhi.a",
+        ]
+        expanded["shippingIsolation"]["desktopGlyphRasterizerSymbols"] = 0
+        expanded["shippingIsolation"]["nullDeviceSymbols"] = 0
+        expanded["shippingIsolation"]["forTestSymbols"] = 0
+        ok, errs = vcb.validate_runtime2d_report(expanded, log_ok)
+        self.assertTrue(ok, errs)
+
+        bad_mutations = [
+            ("suites_below_floor_27", lambda d: d["wasmTests"].update(suites=27)),
+            ("suites_bool", lambda d: d["wasmTests"].update(suites=True)),
+            ("desktop_glyph_leak", lambda d: d["shippingIsolation"].update(desktopGlyphRasterizerSymbols=1)),
+            ("desktop_glyph_bool", lambda d: d["shippingIsolation"].update(desktopGlyphRasterizerSymbols=False)),
+            ("null_device_leak", lambda d: d["shippingIsolation"].update(nullDeviceSymbols=2)),
+            ("for_test_leak", lambda d: d["shippingIsolation"].update(forTestSymbols=1)),
+            ("unknown_shipping_key", lambda d: d["shippingIsolation"].update(unexpectedField=0)),
+            ("duplicate_archive", lambda d: d["shippingIsolation"].update(
+                scannedArchives=["libnova_runtime_2d.a", "libnova_diagnostics.a", "libnova_ui.a", "libnova_ui.a"]
+            )),
+            ("non_archive_entry", lambda d: d["shippingIsolation"].update(
+                scannedArchives=["libnova_runtime_2d.a", "libnova_diagnostics.a", "not_an_archive.txt"]
+            )),
+        ]
+        for label, mutate in bad_mutations:
+            with self.subTest(mutation=label):
+                bad = copy.deepcopy(expanded)
+                mutate(bad)
+                ok_bad, _ = vcb.validate_runtime2d_report(bad, log_ok)
+                self.assertFalse(ok_bad)
+
+    def test_explicit_seed_overrides_installed_cache_and_is_not_mutated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundled = root / "sdk/cache"
+            pinned = root / "pinned"
+            for directory in (bundled, pinned):
+                directory.mkdir(parents=True)
+                (directory / "version").write_text(directory.name, encoding="utf-8")
+            for name in ("python-em-cache", "em-cache"):
+                dest = root / name
+                vcb.seed_isolated_em_cache(bundled.parent, dest, explicit_seed=str(pinned))
+                self.assertEqual((dest / "version").read_text(encoding="utf-8"), "pinned")
+                (dest / "version").write_text("modified", encoding="utf-8")
+            self.assertEqual((pinned / "version").read_text(encoding="utf-8"), "pinned")
+            self.assertEqual((bundled / "version").read_text(encoding="utf-8"), "cache")
+            with self.assertRaisesRegex(RuntimeError, "NOVA_EM_CACHE_SEED"):
+                vcb.seed_isolated_em_cache(bundled.parent, root / "bad", explicit_seed=str(root / "missing"))
+
+    def test_seed_isolated_em_cache_fallback_preserves_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            em_dir = root / "dotnet_em"
+            em_dir.mkdir()
+            fallback_seed = root / "dotnet_cache"
+            fallback_seed.mkdir()
+            (fallback_seed / "sysroot_install.stamp").write_text("ok\n", encoding="utf-8")
+            (fallback_seed / "cache.lock").write_text("lock\n", encoding="utf-8")
+
+            isolated = root / "isolated_cache"
+            used = vcb.seed_isolated_em_cache(em_dir, isolated, fallback_seed=fallback_seed)
+            self.assertEqual(used, fallback_seed)
+            self.assertTrue((isolated / "sysroot_install.stamp").is_file())
+            self.assertFalse((isolated / "cache.lock").exists())
+
     def test_run_runtime2d_integration_seeds_em_cache_and_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -234,11 +307,14 @@ class VerifyCleanBuildTests(unittest.TestCase):
                 encoding="utf-8",
             )
             rt2d_out = root / "rt2d_ok"
+            # This fixture exercises the bundled SDK cache regardless of the
+            # machine's explicitly selected archive for real WASM builds.
+            test_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", NOVA_EM_CACHE_SEED="")
             step, summary = vcb.run_runtime2d_integration(
                 clean_src=clean_src,
                 rt2d_out=rt2d_out,
                 log_dir=root / "logs",
-                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                env=test_env,
                 em_dir=em_dir,
             )
             self.assertEqual(step["status"], "pass")
@@ -264,7 +340,7 @@ class VerifyCleanBuildTests(unittest.TestCase):
                 clean_src=clean_src,
                 rt2d_out=root / "rt2d_bad",
                 log_dir=root / "logs_bad",
-                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                env=test_env,
                 em_dir=em_dir,
             )
             self.assertEqual(step_bad["status"], "fail")
@@ -315,6 +391,95 @@ class VerifyCleanBuildTests(unittest.TestCase):
             self.assertEqual(resolved, tc.resolve())
             with self.assertRaises(RuntimeError):
                 vcb.resolve_android_ndk_toolchain(Path(tmp) / "missing", {})
+            broken = Path(tmp) / "absent"
+            with self.assertRaisesRegex(RuntimeError, "--android-ndk.*absent"):
+                vcb.resolve_android_ndk_toolchain(broken, {"ANDROID_NDK_HOME": str(ndk)})
+            with self.assertRaisesRegex(RuntimeError, "ANDROID_NDK_HOME.*absent"):
+                vcb.resolve_android_ndk_toolchain(None, {"ANDROID_NDK_HOME": str(broken),
+                                                         "ANDROID_NDK_ROOT": str(ndk)})
+            self.assertEqual(vcb.resolve_android_ndk_toolchain(ndk, {"ANDROID_NDK_HOME": str(broken)}), tc)
+
+    def test_explicit_web_sdk_cannot_fall_back_to_a_foreign_path(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "no Emscripten installation"):
+                vcb.resolve_toolchain(root, root)
+            (root / "emsdk/install/emscripten").mkdir(parents=True)
+            with mock.patch.object(vcb.shutil, "which", side_effect=lambda name, path: str(root / name)):
+                with self.assertRaisesRegex(RuntimeError, "requires em"):
+                    vcb.resolve_toolchain(root, root)
+            os.environ["NOVA_EM_CACHE_SEED"] = str(root / "absent")
+            with self.assertRaisesRegex(RuntimeError, "NOVA_EM_CACHE_SEED"):
+                vcb.resolve_toolchain(root, root)
+
+    def test_explicit_backend_cli_does_not_run_an_unrelated_profile(self):
+        for flags, diagnostic in [
+            (["--target", "windows", "--backend", "Vulkan"], "D3D12"),
+            (["--target", "android"], "GLES3"),
+            (["--backend", "WebGL2"], "--target"),
+            (["--target", "android", "--backend", "GLES3", "--vma-include", "unused"], "Vulkan"),
+            (["--target", "web", "--with-android-ndk"], "standalone"),
+            (["--target", "ios", "--toolchain-root", "unused"], "Web"),
+        ]:
+            with self.subTest(flags=flags):
+                proc = subprocess.run([sys.executable, "-B", str(CI_DIR / "verify_clean_build.py"), *flags],
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(diagnostic, proc.stderr)
+
+    def test_backend_build_requires_requested_archive_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "CMakeCache.txt"
+            artifact = root / "libnova_rhi_gles3.a"
+            cache.write_text("NOVA_TARGET:STRING=android\nNOVA_BACKEND:STRING=Vulkan\n")
+            def verify():
+                return vcb.check_backend_archive(root, "android", "GLES3", "nova_rhi_gles3")
+
+            with self.assertRaisesRegex(RuntimeError, "Vulkan"):
+                verify()
+            cache.write_text("NOVA_TARGET:STRING=android\nNOVA_BACKEND:STRING=GLES3\n")
+            with self.assertRaisesRegex(RuntimeError, "expected one"):
+                verify()
+            artifact.write_bytes(b"!<arch>\n")
+            with self.assertRaisesRegex(RuntimeError, "invalid or empty"):
+                verify()
+            artifact.write_bytes(b"!<arch>\n" + b"x" * 60)
+            with self.assertRaisesRegex(RuntimeError, "invalid or empty"):
+                verify()
+            header = b"!<arch>\n" + b"lib.o/".ljust(48) + b"4".ljust(10) + b"`\n"
+            artifact.write_bytes(header + b"ab")
+            with self.assertRaisesRegex(RuntimeError, "invalid or empty"):
+                verify()
+            artifact.write_bytes(header + b"abcd")
+            self.assertEqual(verify()["sha256"], vcb.sha256_file(artifact))
+            (root / "duplicate").mkdir()
+            (root / "duplicate" / artifact.name).write_bytes(artifact.read_bytes())
+            with self.assertRaisesRegex(RuntimeError, "expected one"):
+                verify()
+
+    def test_android_backend_probe_isolated_from_web_and_fails_before_cmake_on_missing_vma(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "src"
+            src.mkdir()
+            (src / "CMakeLists.txt").write_text("project(test)\n")
+            tc = root / "ndk/build/cmake/android.toolchain.cmake"
+            tc.parent.mkdir(parents=True)
+            tc.write_text("# test\n")
+            out = root / "out"
+            with mock.patch.object(vcb, "resolve_toolchain", side_effect=AssertionError("Web probe")), \
+                    mock.patch.object(vcb, "run_command", side_effect=AssertionError("CMake started")):
+                rc = vcb.main(["--source", str(src), "--output", str(out), "--target", "android",
+                               "--backend", "Vulkan", "--android-ndk", str(root / "ndk"),
+                               "--vma-include", str(root / "bad")])
+            self.assertEqual(rc, 1)
+            record = json.loads((out / "clean_build_report.json").read_text(encoding="utf-8"))
+            self.assertFalse(record["ok"])
+            self.assertFalse(record["device_tested"])
+            self.assertTrue(record["source_tree"]["post_run_clean"])
+            self.assertIn("vk_mem_alloc.h", record["graphics"]["error"])
+            self.assertEqual(record["graphics"]["commands"], [])
 
     def test_local_runtime2d_integration_and_release_gate_modes(self) -> None:
         help_text = subprocess.check_output(

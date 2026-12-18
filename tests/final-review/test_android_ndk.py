@@ -9,6 +9,16 @@ import android_ndk
 
 
 class AndroidEvidenceTests(unittest.TestCase):
+    def test_vulkan_has_one_instance_and_resolves_new_symbols(self):
+        pal = "nova::rhi::VulkanDevice::Open("
+        linked = android_ndk.SUITES["vulkan_android"][-1] + " vkGetDeviceProcAddr"
+        self.assertTrue(android_ndk.vulkan_link_ok(pal, linked))
+        for bad in ("", pal + " vkCreateInstance"):
+            self.assertFalse(android_ndk.vulkan_link_ok(bad, linked))
+        for bad in (linked + " vkWaitSemaphores", linked.replace("vkQueuePresentKHR", ""),
+                    linked.replace("vkGetDeviceProcAddr", "")):
+            self.assertFalse(android_ndk.vulkan_link_ok(pal, bad))
+
     def test_two_abis_and_no_windows_checks(self):
         for name in ("rhi_gles3", "vulkan_android"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:

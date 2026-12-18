@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import re
 
@@ -19,6 +20,143 @@ def digest(data):
 def canonical(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
             + "\n").encode("utf-8")
+
+
+def canonical_v2(value):
+    """Canonical JSON bytes C(x) per docs/architecture/SHADER_PACKAGE.md §1 (no BOM, no trailing LF)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def hash_v2(value):
+    """SHA-256 hex digest H(x) = sha256(C(x)) per docs/architecture/SHADER_PACKAGE.md §1."""
+    return sha256(canonical_v2(value)).hexdigest()
+
+
+HEX64_LOWER = re.compile(r"^[0-9a-f]{64}$")
+ZERO_HEX64 = "0" * 64
+
+
+def validate_utf8_name(value, field, *, allow_empty=False, error_code="shader_schema"):
+    """Validate UTF-8 string with no control chars or lone surrogates (SHADER_PACKAGE.md §1)."""
+    if not isinstance(value, str):
+        raise ShaderError(error_code, f"{field} must be a string")
+    if not allow_empty and not value:
+        raise ShaderError(error_code, f"{field} must be non-empty")
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or 0xD800 <= code <= 0xDFFF:
+            raise ShaderError(error_code, f"{field} contains forbidden control or surrogate character")
+    return value
+
+
+def validate_rel_path(value, field, *, error_code="shader_artifact"):
+    """Validate package/project relative path per SHADER_PACKAGE.md §1."""
+    validate_utf8_name(value, field, allow_empty=False, error_code=error_code)
+    if value.startswith("/") or value.endswith("/") or "\\" in value or ":" in value or "%" in value:
+        raise ShaderError(error_code, f"invalid relative path {value!r} in {field}")
+    segments = value.split("/")
+    for seg in segments:
+        if not seg or seg in (".", ".."):
+            raise ShaderError(error_code, f"invalid path segment in {field}: {value!r}")
+    return value
+
+
+def validate_hex64(value, field, *, error_code="shader_schema"):
+    """Validate non-zero 64-character lowercase hex SHA-256 string (SHADER_PACKAGE.md §1)."""
+    if not isinstance(value, str) or not HEX64_LOWER.fullmatch(value) or value == ZERO_HEX64:
+        raise ShaderError(error_code, f"{field} must be a non-zero 64-char lowercase hex SHA-256 string")
+    return value
+
+
+def validate_u32(value, field, *, error_code="shader_schema"):
+    """Validate unsigned 32-bit integer (rejecting booleans and floats)."""
+    if type(value) is not int or value < 0 or value > 0xFFFFFFFF:
+        raise ShaderError(error_code, f"{field} must be an unsigned 32-bit integer")
+    return value
+
+
+MAX_JSON_DEPTH = 64
+
+
+def _check_json_depth(value, depth, error_code):
+    stack = [(value, depth)]
+    while stack:
+        cur, d = stack.pop()
+        if d > MAX_JSON_DEPTH:
+            raise ShaderError(error_code, f"JSON nesting depth exceeds limit {MAX_JSON_DEPTH}")
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, d + 1))
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, d + 1))
+
+
+def parse_strict_json(raw_bytes, *, require_canonical=False, error_code="shader_schema"):
+    """Parse UTF-8 JSON rejecting BOM, duplicate keys, NaN/Inf, excessive nesting, and optionally non-canonical bytes."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ShaderError(error_code, "expected raw JSON bytes")
+    data = bytes(raw_bytes)
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise ShaderError(error_code, "UTF-8 BOM is forbidden")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ShaderError(error_code, f"invalid UTF-8 JSON: {exc}") from exc
+
+    # Fast pre-scan for excessive bracket nesting to avoid Python C-stack RecursionError.
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+                if depth > MAX_JSON_DEPTH:
+                    raise ShaderError(error_code, f"JSON nesting depth exceeds limit {MAX_JSON_DEPTH}")
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+
+    def _no_duplicate_keys(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ShaderError(error_code, f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(token):
+        raise ShaderError(error_code, f"forbidden JSON constant {token!r}")
+
+    def _parse_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            _reject_constant(token)
+        return value
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=_no_duplicate_keys, parse_constant=_reject_constant,
+                            parse_float=_parse_float)
+    except ShaderError:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ShaderError(error_code, f"malformed JSON: {exc}") from exc
+
+    _check_json_depth(parsed, 0, error_code)
+    if require_canonical and canonical_v2(parsed) != data:
+        raise ShaderError(error_code, "JSON bytes are not in canonical C(x) form")
+    return parsed
 
 
 class ShaderError(ValueError):
@@ -67,7 +205,8 @@ def closure(root, main):
             if directive:
                 include = re.fullmatch(r'"([^"]+)"\s*', directive[1])
                 start = directive.start(1) + 1
-                if not include or Path(include[1]).is_absolute() or ":" in include[1]:
+                if (not include or include[1].startswith(("/", "\\")) or "\\" in include[1]
+                        or Path(include[1]).is_absolute() or ":" in include[1]):
                     raise ShaderError("include", "expected a quoted relative include", name, number, start)
                 child = relative(root, Path(name).parent / include[1])
                 visit(child, name, number, start)
@@ -141,7 +280,7 @@ def normalize(request, root=ROOT):
         value = value if sep else "1"
         if VOLATILE.search(define):
             raise ShaderError("volatile", "non-deterministic definition", source)
-        if not re.fullmatch(NAME, key) or not re.fullmatch(r"[A-Za-z0-9_.+-]+", value) or key in macros:
+        if not re.fullmatch(NAME, key) or not re.fullmatch(r"[A-Za-z0-9_.+-]*", value) or key in macros:
             raise ShaderError("define", f"invalid or duplicate definition {define!r}", source)
         macros[key] = value
     profiles = set(request.profiles)

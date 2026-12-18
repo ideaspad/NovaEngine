@@ -42,7 +42,7 @@ if(EMSCRIPTEN)
         -sMODULARIZE=1
         -sEXPORT_NAME=createNovaWebGL2Tests
         -sINVOKE_RUN=0
-        -sEXPORTED_FUNCTIONS=_nova_webgl2_phase1,_nova_webgl2_phase2
+        -sEXPORTED_FUNCTIONS=_nova_webgl2_phase1,_nova_webgl2_poll_fence,_nova_webgl2_begin_loss,_nova_webgl2_phase2
         -sEXPORTED_RUNTIME_METHODS=ccall
         -sMIN_WEBGL_VERSION=2
         -sMAX_WEBGL_VERSION=2
@@ -69,11 +69,13 @@ else()
         nova_foundation
     )
     nova_apply_own_target_options(nova_rhi_webgl2_header_probe)
-    target_link_options(nova_rhi_webgl2_header_probe PRIVATE
-        -O2
-        -static-libgcc
-        -Wl,--no-insert-timestamp
-    )
+    if(MINGW)
+        target_link_options(nova_rhi_webgl2_header_probe PRIVATE
+            -O2
+            -static-libgcc
+            -Wl,--no-insert-timestamp
+        )
+    endif()
     set_target_properties(nova_rhi_webgl2_header_probe PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )

@@ -435,11 +435,13 @@ void TestGEOM03() noexcept {
     const uint32_t epoch2 = device2->GetEpoch();
     CHECK("GEOM-03", epoch2 != epoch1);
 
+    const uint64_t dirtyBytesBeforeRebind = ui.GetRenderStats().glyphPageDirtyUploadBytes;
     CHECK("GEOM-03", ui.RebindDevice(device2.Get()).IsOk());
     fx.g2d.BeginFrame();
     CHECK("GEOM-03", ui.RenderContext(ctx, &fx.g2d).IsOk());
 
     const UiRenderStats rsRebuilt = ui.GetRenderStats();
+    CHECK("GEOM-03", rsRebuilt.glyphPageDirtyUploadBytes == dirtyBytesBeforeRebind);
     CHECK("GEOM-03", rsRebuilt.epochRebuiltGeometries > 0u);
     const Span<const UiDrawRecord> draws2 = ui.LastFrameDraws();
     CHECK("GEOM-03", !draws2.IsEmpty());
@@ -810,6 +812,7 @@ void TestFONT06() noexcept {
 
     const UiElementHandle field = ui.FindElementById(ctx, doc, StringView("name_field")).Value();
     CHECK("FONT-06", ui.FocusElement(field).IsOk());
+    CHECK("FONT-06", !ui.WantsTextInput(ctx)); // A focused div is not a native text field.
 
     // Begin IME composition: preedit MUST stay strictly separate from committed value!
     CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("wanjia")).IsOk());
@@ -839,7 +842,32 @@ void TestFONT06() noexcept {
     CHECK("FONT-06", afterDarkTheme.committedValue.Equals(StringView("\xE7\x8E\xA9\xE5\xAE\xB6\xE4\xB8\x80")));
     CHECK("FONT-06", afterDarkTheme.focusedElementId.Equals(StringView("name_field")));
 
+    const auto editDoc = ui.LoadDocumentFromMemory(ctx, StringView(
+        "<rml><body><input type=\"text\" id=\"editable\"/>"
+        "<input type=\"text\" readonly=\"readonly\" id=\"locked\"/>"
+        "<input type=\"checkbox\" id=\"toggle\"/></body></rml>"), StringView("edit.rml"));
+    CHECK("FONT-06", editDoc.IsOk());
+    CHECK("FONT-06", ui.UpdateContext(ctx).IsOk());
+    for (const char* id : {"locked", "toggle", "editable"}) {
+        const auto elem = ui.FindElementById(ctx, editDoc.Value(), StringView(id));
+        CHECK("FONT-06", elem.IsOk() && ui.FocusElement(elem.Value()).IsOk());
+        CHECK("FONT-06", ui.WantsTextInput(ctx) == (StringView(id) == StringView("editable")));
+    }
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("ni")).IsOk());
+    char tooLong[256];
+    memset(tooLong, 'a', sizeof(tooLong));
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView(tooLong, 128u)).Code() == ErrorCode::OutOfCapacity);
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView(tooLong, sizeof(tooLong))).Code() == ErrorCode::OutOfCapacity);
+    CHECK("FONT-06", ui.GetImeState(ctx).preeditText.Equals(StringView("ni")));
+    CHECK("FONT-06", ui.ImeCancelComposition(ctx).IsOk());
+    CHECK("FONT-06", !ui.GetImeState(ctx).composing);
+    CHECK("FONT-06", ui.ProcessTextInput(ctx, StringView("A")).IsOk());
+    CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("ni")).IsOk());
+    CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("\xE4\xBD\xA0")).IsOk());
+    CHECK("FONT-06", ui.GetImeState(ctx).committedValue.Equals(StringView("A\xE4\xBD\xA0")));
+
     ui.Shutdown();
+    CHECK("FONT-06", !ui.WantsTextInput(ctx));
     if (g_failures == failBefore) {
         ++g_passedUnits;
         printf("PASS FONT-06 ime_separated=1 failed_theme_preserved=1\n");
@@ -890,11 +918,11 @@ void TestMODEL01() noexcept {
     ui.DiscardPendingFields(ctx);
     CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView("\xE5\xBE", 2)).IsErr());
     CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView("x\0y", 3)).IsErr());
-    char full[128];
+    char full[16385];
     memset(full, 'x', sizeof(full));
-    CHECK("MODEL-01", ui.RegisterFieldText(ctx, "player", "oversize", StringView(full, 128)).IsErr());
-    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView(full, 128)).IsErr());
-    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView(full, 127)).IsOk());
+    CHECK("MODEL-01", ui.RegisterFieldText(ctx, "player", "oversize", StringView(full, 16385)).IsErr());
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView(full, 16385)).IsErr());
+    CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", StringView(full, 256)).IsOk());
     CHECK("MODEL-01", ui.SetFieldText(ctx, "player", "score_label", "\xE5\xBE\x97\xE5\x88\x86").IsOk());
     CHECK("MODEL-01", ui.UpdateContext(ctx).IsOk());
     CHECK("MODEL-01", ui.GetContextStats(ctx).dirtyNotifications == stable.dirtyNotifications);
@@ -1311,7 +1339,229 @@ void TestHUD01_And_HUD02() noexcept {
 
 } // namespace
 
+// ---- G11-CORE: Dirty-rect RGBA8 glyphs, zero WaitIdle, zero-width chars, safe SetElementText, >256 DOM, flex, input ----
+void TestG11Core() noexcept {
+    const int failBefore = g_failures;
+    TestRhiFixture fx;
+    CHECK("G11-CORE", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    cfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+    cfg.atlasConfig = GlyphAtlasConfig{512u, 512u, 2u, 1u};
+    CHECK("G11-CORE", ui.Initialize(cfg).IsOk());
+
+    struct InvCounter {
+        uint32_t count = 0u;
+        UiBridgeTextureInvalidationReason lastReason = UiBridgeTextureInvalidationReason::TextureReleased;
+    } invCounter{};
+    ui.SetTextureInvalidationCallback(
+        [](void* ud, rhi::TextureHandle /*tex*/, UiBridgeTextureInvalidationReason reason) noexcept {
+            auto* c = static_cast<InvCounter*>(ud);
+            ++c->count;
+            c->lastReason = reason;
+        },
+        &invCounter);
+
+    const char* rcss =
+        "body { font-family: NovaCJK; font-size: 20px; width: 100%; height: 100%; }\n"
+        "#flex_row { display: flex; flex-direction: row; width: 300px; height: 40px; }\n"
+        ".cell { display: block; width: 80px; height: 30px; }\n"
+        "#scroll_box { display: block; width: 200px; height: 60px; overflow: auto; }\n";
+    CHECK("G11-CORE", ui.SetMemoryFile(StringView("g11.rcss"), StringView(rcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("g11_ctx"), 800, 600, 1.0f).Value();
+    CHECK("G11-CORE", ui.CreateDataModel(ctx, StringView("g11")).IsOk());
+    CHECK("G11-CORE", ui.RegisterFieldText(ctx, StringView("g11"), StringView("cjk"), StringView("Init")).IsOk());
+
+    // 1. Build DOM with > 256 nodes (300 items) to verify CaptureDomSnapshot never exhausts element handle slots!
+    String rml(fx.allocator);
+    CHECK("G11-CORE",
+          rml.TryAppend(StringView("<rml><head><link type=\"text/rcss\" href=\"g11.rcss\"/></head>"
+                                   "<body data-model=\"g11\"><div id=\"dyn\">{{ cjk }}</div>"
+                                   "<div id=\"flex_row\"><div id=\"fa\" class=\"cell\">A</div>"
+                                   "<div id=\"fb\" class=\"cell\">B</div></div>"
+                                   "<div id=\"inj\">safe</div><div id=\"scroll_box\">")));
+    for (int i = 0; i < 300; ++i) {
+        char buf[64]{};
+        const int n = snprintf(buf, sizeof(buf), "<div id=\"n%d\">%d</div>", i, i);
+        CHECK("G11-CORE", n > 0 && rml.TryAppend(StringView(buf, static_cast<size_t>(n))));
+    }
+    CHECK("G11-CORE", rml.TryAppend(StringView("</div></body></rml>")));
+
+    const UiDocumentHandle doc = ui.LoadDocumentFromMemory(ctx, rml.View(), StringView("g11.rml")).Value();
+    CHECK("G11-CORE", ui.UpdateContext(ctx).IsOk());
+
+    // Initial render creates the stable RGBA8 page 0 texture ONCE.
+    fx.g2d.BeginFrame();
+    CHECK("G11-CORE", ui.RenderContext(ctx, &fx.g2d).IsOk());
+    const UiRenderStats rs0 = ui.GetRenderStats();
+    CHECK("G11-CORE", rs0.glyphPageFullRebuilds == 1u);
+    CHECK("G11-CORE", rs0.regularWaitIdleCount == 0u);
+    rhi::TextureHandle stablePageTex{};
+    for (size_t i = 0u; i < ui.LastFrameDraws().Size(); ++i) {
+        if (ui.LastFrameDraws()[i].rhiTexture.IsValid()) {
+            stablePageTex = ui.LastFrameDraws()[i].rhiTexture;
+            break;
+        }
+    }
+    CHECK("G11-CORE", stablePageTex.IsValid());
+    ui.NotifyFrameSubmitted({});
+
+    // 2. Stream 54 brand-new CJK glyphs across 3 batches on the SAME page:
+    //    MUST do ZERO full-page rebuilds, ZERO regular WaitIdle(), and upload strictly < 1 MiB (dirty rects only)!
+    for (int batch = 0; batch < 3; ++batch) {
+        char cjkBuf[128]{};
+        size_t pos = 0u;
+        for (int j = 0; j < 18; ++j) {
+            uint8_t enc[4]{};
+            const uint32_t bytes = EncodeUtf8(0x4E00u + static_cast<uint32_t>(batch * 18 + j), enc);
+            memcpy(cjkBuf + pos, enc, bytes);
+            pos += bytes;
+        }
+        CHECK("G11-CORE", ui.SetFieldText(ctx, StringView("g11"), StringView("cjk"), StringView(cjkBuf, pos)).IsOk());
+        CHECK("G11-CORE", ui.UpdateContext(ctx).IsOk());
+        fx.g2d.BeginFrame();
+        CHECK("G11-CORE", ui.RenderContext(ctx, &fx.g2d).IsOk());
+        ui.NotifyFrameSubmitted({});
+    }
+    const UiRenderStats rsAfterCjk = ui.GetRenderStats();
+    CHECK("G11-CORE", rsAfterCjk.glyphPageFullRebuilds == 1u);
+    CHECK("G11-CORE", rsAfterCjk.glyphPageDirtyUploads >= 3u);
+    CHECK("G11-CORE", rsAfterCjk.glyphPageDirtyUploadBytes > 0u &&
+                          rsAfterCjk.glyphPageDirtyUploadBytes < 512u * 512u * 4u);
+    CHECK("G11-CORE", rsAfterCjk.regularWaitIdleCount == 0u);
+    bool keptStableTex = false;
+    for (size_t i = 0u; i < ui.LastFrameDraws().Size(); ++i) {
+        if (ui.LastFrameDraws()[i].rhiTexture == stablePageTex) {
+            keptStableTex = true;
+            break;
+        }
+    }
+    CHECK("G11-CORE", keptStableTex);
+
+    // 3. Zero-width whitespace (\n, \r, U+200B) & 64px @ dpr=2.0 (128px) dynamic m_scratchPixels.
+    const UiTextMetrics zw = ui.MeasureText(StringView("A\nB\r\nC\xE2\x80\x8B" "D"), 20, 1.0f).Value();
+    const UiTextMetrics plain = ui.MeasureText(StringView("ABCD"), 20, 1.0f).Value();
+    CHECK("G11-CORE", zw.missingCount == 0u && zw.widthPx == plain.widthPx);
+    const UiTextMetrics hidpiTitle = ui.MeasureText(StringView("\xE6\xA0\x87\xE9\xA2\x98"), 64, 2.0f).Value();
+    CHECK("G11-CORE", hidpiTitle.missingCount == 0u && hidpiTitle.widthPx >= 240);
+
+    // 4. SetElementText RML injection prevention + conditional dirty marking.
+    const UiElementHandle injEl = ui.FindElementById(ctx, doc, StringView("inj")).Value();
+    const StringView payload("<button id=\"evil_btn\">A & B</button>");
+    CHECK("G11-CORE", ui.SetElementText(injEl, payload).IsOk());
+    CHECK("G11-CORE", ui.UpdateContext(ctx).IsOk());
+    UiFixedText<256> readInj{};
+    CHECK("G11-CORE", ui.GetElementText(injEl, readInj).IsOk() && readInj.Equals(payload));
+    CHECK("G11-CORE", ui.FindElementById(ctx, doc, StringView("evil_btn")).Code() == ErrorCode::NotFound);
+    // Identical SetElementText & empty-space pointer move MUST NOT mark dirty!
+    // First enter the document so the transition from no hover to body:hover
+    // is distinct from moving within an unchanged empty target.
+    CHECK("G11-CORE", ui.ProcessPointerMove(ctx, 789, 590).IsOk());
+    CHECK("G11-CORE", ui.UpdateContext(ctx).IsOk());
+    const uint64_t updBeforeNoop = ui.GetContextStats(ctx).updatePassCount;
+    CHECK("G11-CORE", ui.SetElementText(injEl, payload).IsOk());
+    CHECK("G11-CORE", ui.ProcessPointerMove(ctx, 790, 590).IsOk());
+    CHECK("G11-CORE", ui.UpdateContext(ctx).IsOk());
+    CHECK("G11-CORE", ui.GetContextStats(ctx).updatePassCount == updBeforeNoop);
+
+    // 5. SetElementVisible preserves display:flex!
+    const UiElementHandle flexRow = ui.FindElementById(ctx, doc, StringView("flex_row")).Value();
+    const UiElementHandle fa = ui.FindElementById(ctx, doc, StringView("fa")).Value();
+    const UiElementHandle fb = ui.FindElementById(ctx, doc, StringView("fb")).Value();
+    CHECK("G11-CORE", ui.SetElementVisible(flexRow, false).IsOk() && ui.UpdateContext(ctx).IsOk());
+    CHECK("G11-CORE", ui.SetElementVisible(flexRow, true).IsOk() && ui.UpdateContext(ctx).IsOk());
+    const UiRectI rA = ui.GetElementRect(fa).Value();
+    const UiRectI rB = ui.GetElementRect(fb).Value();
+    CHECK("G11-CORE", rB.x >= rA.x + rA.width && rA.y == rB.y);
+
+    // 6. CaptureDomSnapshot > 256 nodes + subsequent FindElementById still succeeds!
+    UiDomSnapshot bigSnap{};
+    CHECK("G11-CORE", ui.CaptureDomSnapshot(ctx, doc, fx.allocator, bigSnap).IsOk());
+    CHECK("G11-CORE", bigSnap.nodes.Size() >= 300u);
+    CHECK("G11-CORE", ui.FindElementById(ctx, doc, StringView("n299")).IsOk());
+
+    // 7. Full mouse/wheel/keyboard/text input forwarding into RmlUi.
+    CHECK("G11-CORE", ui.ProcessPointerWheel(ctx, 0.0f, -1.0f).IsOk());
+    CHECK("G11-CORE", ui.ProcessPointerButton(ctx, 0, true, 10, 10).IsOk());
+    CHECK("G11-CORE", ui.ProcessPointerButton(ctx, 0, false, 10, 10).IsOk());
+    CHECK("G11-CORE", ui.ProcessKeyEventWithModifiers(ctx, 13u, true, static_cast<uint32_t>(UiKeyModifier::Shift)).IsOk());
+    CHECK("G11-CORE", ui.ProcessTextInput(ctx, StringView("hi")).IsOk());
+    CHECK("G11-CORE", ui.ProcessMouseLeave(ctx).IsOk());
+
+    // 8. Close document fires external texture invalidation callback.
+    CHECK("G11-CORE", ui.CloseDocument(ctx, doc).IsOk());
+    CHECK("G11-CORE", invCounter.count >= 1u);
+
+    ui.Shutdown();
+    if (g_failures == failBefore) {
+        printf("PASS G11-CORE full_rebuilds=%llu dirty_uploads=%llu dirty_bytes=%llu wait_idle=%llu nodes=%u\n",
+               static_cast<unsigned long long>(rsAfterCjk.glyphPageFullRebuilds),
+               static_cast<unsigned long long>(rsAfterCjk.glyphPageDirtyUploads),
+               static_cast<unsigned long long>(rsAfterCjk.glyphPageDirtyUploadBytes),
+               static_cast<unsigned long long>(rsAfterCjk.regularWaitIdleCount),
+               static_cast<unsigned>(bigSnap.nodes.Size()));
+    }
+}
+
+void TestG11HudReuse() noexcept {
+    TestRhiFixture fx;
+    CHECK("G11-HUD", fx.Init());
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = fx.allocator;
+    cfg.device = fx.device.Get();
+    cfg.graphics2D = &fx.g2d;
+    cfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+    cfg.atlasConfig = GlyphAtlasConfig{512u, 512u, 2u, 1u};
+    CHECK("G11-HUD", ui.Initialize(cfg).IsOk());
+
+    const char* rcss =
+        "body { font-family: NovaCJK; font-size: 20px; width: 100%; height: 100%; }\n";
+    CHECK("G11-HUD", ui.SetMemoryFile(StringView("g11.rcss"), StringView(rcss)).IsOk());
+
+    const UiContextHandle ctx = ui.CreateContext(StringView("g11_ctx"), 800, 600, 1.0f).Value();
+    CHECK("G11-HUD", ui.CreateDataModel(ctx, StringView("g11")).IsOk());
+    CHECK("G11-HUD", ui.RegisterFieldText(ctx, StringView("g11"), StringView("cjk"), StringView("Init")).IsOk());
+
+    const auto doc = ui.LoadDocumentFromMemory(
+        ctx, StringView("<rml><head><link type=\"text/rcss\" href=\"g11.rcss\"/></head>"
+                        "<body data-model=\"g11\"><div>{{ cjk }}</div></body></rml>"), StringView("hud.rml"));
+    CHECK("G11-HUD", doc.IsOk());
+    // A changing HUD counter should reuse released CPU meshes after warm-up.
+    // Keep text width constant and exercise all digits before sampling live bytes.
+    size_t warmBytes = 0;
+    const auto beforeCounter = ui.GetRenderStats();
+    for (unsigned i = 0; i < 512u; ++i) {
+        char label[24]{};
+        snprintf(label, sizeof(label), "Score %06u", i);
+        CHECK("G11-HUD", ui.SetFieldText(ctx, StringView("g11"), StringView("cjk"), StringView(label)).IsOk());
+        CHECK("G11-HUD", ui.UpdateContext(ctx).IsOk());
+        fx.g2d.BeginFrame();
+        CHECK("G11-HUD", ui.RenderContext(ctx, &fx.g2d).IsOk());
+        ui.NotifyFrameSubmitted({});
+        if (i == 255u) {
+            warmBytes = fx.heap.ActiveBytes();
+        }
+    }
+    const auto afterCounter = ui.GetRenderStats();
+    printf("G11_COUNTER warm=%zu final=%zu compiled=%u\n", warmBytes, size_t(fx.heap.ActiveBytes()),
+           afterCounter.compiledGeometries - beforeCounter.compiledGeometries);
+    CHECK("G11-HUD", afterCounter.compiledGeometries >= beforeCounter.compiledGeometries + 512u);
+    CHECK("G11-HUD", afterCounter.submissionRejections == beforeCounter.submissionRejections);
+    CHECK("G11-HUD", fx.heap.ActiveBytes() <= warmBytes);
+
+    ui.Shutdown();
+}
+
 int main() {
+    TestG11Core();
+    TestG11HudReuse();
     TestC15Atlas();
     TestC15Locale();
 #if defined(NOVA_UI_VERIFY_LOCALE)

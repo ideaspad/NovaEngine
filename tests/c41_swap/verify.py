@@ -1,9 +1,11 @@
 """End-to-end verifier for sealed 800 KB C41.wasm dynamic A -> B -> A hot-swap (Path A).
 
-Reads sealed C41.wasm / C41.js / A.nvprog strictly read-only from
-C:/AA/.temp/NovaEngine/M0-WEBGL-COMBINED/active/shell/ and proves:
+Reads sealed C41.wasm / C41.js / A.nvprog strictly read-only from active/shell/.
+Set NOVA_C41_ROOT to the parent of active/ and restore/ (the default is
+C:/AA/.temp/NovaEngine/M0-WEBGL-COMBINED). DASCRIPT_DIR selects the source
+headers. NOVA_NODE overrides Node discovery on PATH. The verifier proves:
   1. Pre- and post-test SHA-256 of every sealed shell file matches active/seal.json,
-     and C41.wasm Brotli (q11, lgwin 22) is exactly 800,885 B (< 1.2 MB).
+     and C41.wasm Brotli (q11, lgwin 22) is exactly 803,454 B (< 1.2 MB).
   2. Offline wasm32 serializer (ADR-0012 compliant) compiles independent Game B (.das)
      into B.nvprog plus corrupted-envelope & wrong-binding negative .nvprog fixtures.
   3. Real Headless Chrome WebGL2 single page (page_load_count == 1) executes:
@@ -27,29 +29,32 @@ import sys
 import time
 
 import brotli
-import psutil
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TEMP_BASE = Path("C:/AA/.temp/NovaEngine")
-SEALED_ROOT = TEMP_BASE / "M0-WEBGL-COMBINED/active"
+# Child commands run from their own build directories.
+C41_ROOT = Path(os.environ.get("NOVA_C41_ROOT") or TEMP_BASE / "M0-WEBGL-COMBINED").absolute()
+SEALED_ROOT = C41_ROOT / "active"
 SEALED_SHELL = SEALED_ROOT / "shell"
-RESTORE_BUILD = TEMP_BASE / "M0-WEBGL-COMBINED/restore"
-DAS_DIR = TEMP_BASE / "deps/dascript-886801f9"
+RESTORE_BUILD = C41_ROOT / "restore"
+DAS_DIR = Path(os.environ.get("DASCRIPT_DIR") or TEMP_BASE / "deps/dascript-886801f9").absolute()
 TC = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", TEMP_BASE / "TASK-008-03/toolchain"))
 EM = TC / "emsdk/install/emscripten"
-NODE = Path("C:/nvm4w/nodejs/node.exe")
+NODE = Path(os.environ.get("NOVA_NODE") or shutil.which("node") or "C:/nvm4w/nodejs/node.exe").absolute()
 CHROME = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
 
-# Rebuilt 2026-12-17 via probes/combined from locked dascript-886801f9 + rmlui-58c75153 + TASK-008-03/toolchain:
-# C41.wasm (5,497,916 B / 800,885 B Brotli), C41.js, and A.nvprog are 100% bit-identical to the 2026-12-15 seal;
-# only seal.json metadata (sealed_ns & foundation input digest) changed.
-EXPECTED_SEAL_SHA256 = "2163233110ba73e1da70dfd204e987674d82f6197306e3ddda930490dddfb175"
-EXPECTED_C41_WASM_SHA256 = "229736154b253b8de5434aa5cd0d439a3246a6b2fca8580db41be823b0db27fa"
+# WP-14, 2026-12-17. Independently reviewed probes/combined rebuild using
+# daScript 886801f9, RmlUi 58c75153 and Emscripten 3.1.41. JS and A retained
+# their hashes. The new Wasm passed the complete single-page swap trace.
+# Prior Wasm 229736154b253b8de5434aa5cd0d439a3246a6b2fca8580db41be823b0db27fa
+# remains historical only (5,497,916 bytes raw, 800,885 bytes Brotli).
+EXPECTED_SEAL_SHA256 = "c059816273673753214ffb74db7b8a51825b39c7bed68456a8ed71305f6943fa"
+EXPECTED_C41_WASM_SHA256 = "d96b8a049a35cfeba4c3e0cd1f26140a92a2f20fdda34599bd3e7b355b80cbe3"
 EXPECTED_C41_JS_SHA256 = "f6f141d621261d6f8e2ef09abcd304e7102ba91679058d2accde0b0a2349a4b6"
 EXPECTED_A_NVPROG_SHA256 = "b74baa5889e04d5508ddb0cdf6af33a203ac469acb6fb6f531f49a07422041a1"
-EXPECTED_C41_RAW_BYTES = 5497916
-EXPECTED_C41_BROTLI_BYTES = 800885
+EXPECTED_C41_RAW_BYTES = 5497958
+EXPECTED_C41_BROTLI_BYTES = 803454
 BROTLI_BUDGET_BYTES = 1200000
 
 
@@ -81,6 +86,7 @@ def write_json(path: Path, value: object) -> None:
 
 def prepare_environment(out_root: Path) -> dict[str, str]:
     check(TC.drive.lower() == "c:", f"Toolchain must reside on C:, got {TC}")
+    check(NODE.is_file(), f"Missing Node executable (set NOVA_NODE or add node to PATH): {NODE}")
     env = os.environ.copy()
     paths = [p for p in env.get("PATH", "").split(os.pathsep) if p and not p.strip(' "').lower().startswith("f:")]
     env["PATH"] = os.pathsep.join(map(str, [EM, TC / "emsdk/install/bin", TC, *paths]))
@@ -98,7 +104,7 @@ def prepare_environment(out_root: Path) -> dict[str, str]:
     if not env.get("EM_CACHE"):
         cache_dir = out_root / "em_cache"
         if not cache_dir.exists():
-            src_cache = TEMP_BASE / "M0-WEBGL-COMBINED/cache"
+            src_cache = C41_ROOT / "cache"
             if not src_cache.exists():
                 src_cache = EM / "cache"
             shutil.copytree(src_cache, cache_dir)
@@ -131,6 +137,7 @@ def verify_sealed_shell(tag: str) -> dict[str, object]:
     check(len(br_bytes) < BROTLI_BUDGET_BYTES, f"{tag}: C41.wasm Brotli exceeds 1.2 MB budget")
 
     for lib_name in ("libnova_das_full.a", "libnova_das_uriparser.a"):
+        check((RESTORE_BUILD / lib_name).is_file(), f"{tag}: missing library: {RESTORE_BUILD / lib_name}")
         lib_sha = sha256_file(RESTORE_BUILD / lib_name)
         expected_lib_sha = seal["inventory"]["objects"][lib_name]
         check(lib_sha == expected_lib_sha, f"{tag}: {lib_name} SHA-256 mismatch: {lib_sha}")
@@ -197,6 +204,8 @@ def build_offline_writer(out_root: Path, env: dict[str, str], force_rebuild: boo
         "host_state.hpp": sha256_file(ROOT / "probes/script/host_state.hpp"),
         "libnova_das_full.a": sha256_file(RESTORE_BUILD / "libnova_das_full.a"),
         "libnova_das_uriparser.a": sha256_file(RESTORE_BUILD / "libnova_das_uriparser.a"),
+        "dascriptDir": DAS_DIR.resolve().as_posix(),
+        "restoreDir": RESTORE_BUILD.resolve().as_posix(),
         "opt": "-O1",
     }
     if (
@@ -295,6 +304,8 @@ def build_game_b_bundles(out_root: Path, writer_js: Path, writer_wasm: Path, env
 
 
 def run_chrome_swap(out_root: Path, profile_dir: Path, env: dict[str, str]) -> dict[str, object]:
+    import psutil
+
     run_dir = out_root / "chrome_run"
     if run_dir.exists():
         shutil.rmtree(run_dir)
@@ -383,11 +394,43 @@ def validate_chrome_trace(out_root: Path, raw: dict[str, object]) -> dict[str, o
     ]
     check([(item["label"], item["rc"]) for item in loads] == expected_loads, f"Unexpected load sequence: {loads}")
 
-    for prov in trace["provenance"]:
-        check(prov["compilerEntryCount"] == 0, f"compilerEntryCount != 0 at {prov}")
-        check(prov["sourceReadCount"] == 0, f"sourceReadCount != 0 at {prov}")
+    # restoreLoad records both successful swaps and rejected loads before shutdown.
+    stages = [label for label, _ in expected_loads] + ["pre_shutdown"]
+    provenance = trace.get("provenance")
+    check(isinstance(provenance, list) and [p.get("stage") for p in provenance] == stages,
+          f"Unexpected provenance sequence: {provenance}")
+    for prov in provenance:
+        for field in ("compilerEntryCount", "sourceReadCount"):
+            value = prov.get(field)
+            check(type(value) is int and value == 0, f"Expected {field} == 0 at {prov}")
 
-    check(len(trace["touches"]) == 3, f"Expected 3 real CDP touches, got {len(trace['touches'])}")
+    # Match the ordered state checkpoints emitted by swap_driver.js, including the
+    # first idle tick after restoring A, when the queued B click must be gone.
+    expected_frames = [
+        ("A_initial", "A", 1, 0, 0),
+        ("A_tick1_touch", "A", 1, 1, 10),
+        ("A_tick2_after_bad_envelope", "A", 1, 2, 20),
+        ("A_tick3_after_bad_binding", "A", 1, 3, 30),
+        ("B_initial", "B", 2, 0, 0),
+        ("B_tick1_base", "B", 2, 1, 25),
+        ("B_tick2_combo", "B", 2, 2, 75),
+        ("B_tick3_burst", "B", 2, 3, 140),
+        ("B_tick6_expiry_recover", "B", 2, 6, 140),
+        ("B_tick7_post_expiry", "B", 2, 7, 165),
+        ("A_restored_initial", "A", 3, 0, 0),
+        ("A_restored_tick1_idle", "A", 3, 1, 0),
+        ("A_restored_tick2_touch", "A", 3, 2, 10),
+    ]
+    frames = trace.get("frames")
+    check(isinstance(frames, list) and len(frames) == len(expected_frames),
+          f"Expected {len(expected_frames)} swap frames")
+    for frame, expected in zip(frames, expected_frames):
+        actual = tuple(frame.get(key) for key in ("label", "program", "generation", "tick", "score"))
+        check(actual == expected and all(type(v) is int for v in actual[2:]),
+              f"Expected frame {expected}, got {actual}")
+
+    check([t.get("label") for t in trace["touches"]] == ["A_touch_1", "B_touch_1", "A_restored_touch"],
+          f"Unexpected touch sequence: {trace['touches']}")
     for touch in trace["touches"]:
         check(touch["trusted"] is True and touch["kind"] == "touch" and touch["hit"] == 1 and touch["duplicate"] == 0,
               f"Invalid touch record: {touch}")
@@ -421,10 +464,14 @@ def main() -> None:
 
     out_root = args.output.resolve()
     profile_dir = args.profile.resolve() if args.profile else (out_root / "chrome-profile")
-    out_root.mkdir(parents=True, exist_ok=True)
-    env = prepare_environment(out_root)
+    cache_dir = Path(os.environ["EM_CACHE"]).resolve() if os.environ.get("EM_CACHE") else out_root / "em_cache"
+    for target in (out_root, profile_dir, cache_dir):
+        for source in (SEALED_ROOT.resolve(), RESTORE_BUILD.resolve()):
+            check(not target.is_relative_to(source) and not source.is_relative_to(target),
+                  f"Output overlaps read-only C41 input: {target} and {source}")
 
     pre_seal = verify_sealed_shell("pre-test")
+    env = prepare_environment(out_root)
     adr_audit = audit_adr0012()
     writer_js, writer_wasm = build_offline_writer(out_root, env, force_rebuild=args.rebuild_writer)
     bundle_meta = build_game_b_bundles(out_root, writer_js, writer_wasm, env)

@@ -29,6 +29,18 @@ using nova::test::RunCase;
 using nova::test::TestAllocator;
 using nova::test::TestContext;
 
+#if defined(_MSC_VER)
+#define NOVA_R2D_TEST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define NOVA_R2D_TEST_NOINLINE __attribute__((noinline))
+#else
+#define NOVA_R2D_TEST_NOINLINE
+#endif
+
+NOVA_R2D_TEST_NOINLINE void RunCaseIsolated(TestContext& ctx, const char* name, void (*fn)(TestContext&)) {
+    RunCase(ctx, name, fn);
+}
+
 [[nodiscard]] uint64_t HostClockNowNs(void*) noexcept {
 #if defined(_WIN32)
     static long long freq = 0;
@@ -767,8 +779,8 @@ void TestCan01DualCanvasAndDuplicateRejection(TestContext& ctx) {
     NOVA_CHECK(ctx, alloc.ActiveBlocks() == 0u);
 }
 
-// ---- CAN-02: Projecting entity healthbar onto ScreenCanvas -----------------
-void TestCan02HealthBarProjectionAndDisappear(TestContext& ctx) {
+// ---- CAN-02: Generic world-to-screen anchor projection and disappear hide --
+void TestCan02AnchorProjectionAndDisappear(TestContext& ctx) {
     TestAllocator alloc;
     {
         camera::Camera2DSystem camSys;
@@ -788,49 +800,52 @@ void TestCan02HealthBarProjectionAndDisappear(TestContext& ctx) {
         NOVA_CHECK(ctx, g.Initialize(alloc.Context(), 16u, 32u, 48u).IsOk());
 
         const camera::SnapshotToken tok1 = camSys.GetSnapshotToken(1u).Value();
-        HealthBarProjection proj1;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityHealthBar(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
-                                                               camera::CameraSample::FixedTick, proj1)
+        WorldAnchorProjection2D proj1;
+        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
+                                                            camera::CameraSample::FixedTick, proj1)
                             .IsOk());
         // World anchor = (100, -80); screen center = (640, 360) -> screen anchor = (740, 280).
         NOVA_CHECK(ctx, proj1.visible && proj1.insideViewport);
         NOVA_CHECK(ctx, proj1.screenAnchor.ApproxEquals(Vec2(740.0f, 280.0f), 1e-3f));
 
-        auto emitted1 =
-            composer.EmitHealthBarIfVisible(g, 2u, proj1, Vec2(60.0f, 8.0f), 0.75f, 0xFF000000u, 0xFF00FF00u);
-        NOVA_CHECK(ctx, emitted1.IsOk() && emitted1.Value() == true && g.Items().Size() == 2u);
+        // Caller draws its own overlay marker on ScreenCanvas using the projected screenAnchor.
+        NOVA_CHECK(ctx, composer.ActivateCanvas(g, 2u).IsOk());
+        if (proj1.visible) {
+            NOVA_CHECK(ctx, g.DrawRect(Rect2(proj1.screenAnchor - Vec2(30.0f, 8.0f), Vec2(60.0f, 8.0f)), 0xFF00FF00u)
+                                .IsOk());
+        }
+        NOVA_CHECK(ctx, g.Items().Size() == 1u);
 
-        // Move hero to (200, 10) -> healthbar anchor updates accordingly.
+        // Move hero to (200, 10) -> projected anchor updates accordingly.
         NOVA_CHECK(ctx, world->SetLocal(hero, Transform2D::Translation(Vec2(200.0f, 10.0f))).IsOk());
         NOVA_CHECK(ctx, world->Refresh().IsOk());
-        HealthBarProjection proj2;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityHealthBar(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
-                                                               camera::CameraSample::FixedTick, proj2)
+        WorldAnchorProjection2D proj2;
+        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
+                                                            camera::CameraSample::FixedTick, proj2)
                             .IsOk());
         NOVA_CHECK(ctx, proj2.visible && proj2.screenAnchor.ApproxEquals(Vec2(840.0f, 340.0f), 1e-3f));
 
         // Hidden entity -> marked hidden and omitted (0 items emitted).
-        HealthBarProjection projHidden;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityHealthBar(*world, hero, Vec2(0.0f, -30.0f), false, camSys, tok1,
-                                                               camera::CameraSample::FixedTick, projHidden)
+        WorldAnchorProjection2D projHidden;
+        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), false, camSys, tok1,
+                                                            camera::CameraSample::FixedTick, projHidden)
                             .IsOk());
         NOVA_CHECK(ctx, !projHidden.visible);
         g.BeginFrame();
-        auto emittedHidden =
-            composer.EmitHealthBarIfVisible(g, 2u, projHidden, Vec2(60.0f, 8.0f), 0.75f, 0xFF000000u, 0xFF00FF00u);
-        NOVA_CHECK(ctx, emittedHidden.IsOk() && emittedHidden.Value() == false && g.Items().Size() == 0u);
+        if (projHidden.visible) {
+            NOVA_CHECK(ctx, g.DrawRect(Rect2(projHidden.screenAnchor, Vec2(60.0f, 8.0f)), 0xFF00FF00u).IsOk());
+        }
+        NOVA_CHECK(ctx, g.Items().Size() == 0u);
 
         // Destroyed entity -> marked hidden and omitted.
         NOVA_CHECK(ctx, world->Destroy(EntityRef{wk, hero}).IsOk());
         NOVA_CHECK(ctx, world->Commit().IsOk());
-        HealthBarProjection projDead;
-        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityHealthBar(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
-                                                               camera::CameraSample::FixedTick, projDead)
+        WorldAnchorProjection2D projDead;
+        NOVA_CHECK(ctx, CanvasComposer::ProjectEntityAnchor(*world, hero, Vec2(0.0f, -30.0f), true, camSys, tok1,
+                                                            camera::CameraSample::FixedTick, projDead)
                             .IsOk());
         NOVA_CHECK(ctx, !projDead.visible);
-        auto emittedDead =
-            composer.EmitHealthBarIfVisible(g, 2u, projDead, Vec2(60.0f, 8.0f), 0.75f, 0xFF000000u, 0xFF00FF00u);
-        NOVA_CHECK(ctx, emittedDead.IsOk() && emittedDead.Value() == false && g.Items().Size() == 0u);
+        NOVA_CHECK(ctx, g.Items().Size() == 0u);
 
         NOVA_CHECK(ctx, mgr.Stop(wk).IsOk());
     }
@@ -1736,6 +1751,7 @@ void TestBatch09FourTierBenchmarkAndTailSample(TestContext& ctx) {
 }
 
 #include "frame_cases.inl"
+#include "g09_cases.inl"
 #include "graph_cases.inl"
 
 } // namespace
@@ -1746,47 +1762,59 @@ int main() {
     using namespace nova::render::test;
     nova::test::TestContext context;
 
-    RunCase(context, "DRAW-01 frozen scene extract and post-extract destroy safety",
-            TestDraw01FrozenExtractAndDestroySafety);
-    RunCase(context, "DRAW-02 48B Instance2D layout validation and shear fallback",
-            TestDraw02InstanceLayoutAndShearFallback);
-    RunCase(context, "DRAW-03 20B Vertex2D indexed mesh and out-of-range index rejection",
-            TestDraw03IndexedMeshAndBoundsRejection);
-    RunCase(context, "DRAW-04 atlas UV trim/offset 90-deg rotation and empty tile skip",
-            TestDraw04AtlasUvRotationAndEmptySkip);
-    RunCase(context, "DRAW-05 unified state stack composition and underflow guard",
-            TestDraw05StateStackAndUnderflow);
-    RunCase(context, "DRAW-06 Camera2D visibility culling edge retain and outside zero",
-            TestDraw06VisibilityCulling);
-    RunCase(context, "CAN-01 WorldCanvas and ScreenCanvas isolation and duplicate reject",
-            TestCan01DualCanvasAndDuplicateRejection);
-    RunCase(context, "CAN-02 entity healthbar projection and disappear hide",
-            TestCan02HealthBarProjectionAndDisappear);
-    RunCase(context, "CAN-03 offscreen RenderTarget compositing and rebuild safety",
-            TestCan03OffscreenCompositeAndRebuildSafety);
-    RunCase(context, "CAN-04 nested PushClipRect intersection restore and >65536 states",
-            TestCan04NestedClipRectIntersection);
-    RunCase(context, "BATCH-01 stable sort key 6-perm invariance and no transparent interleave",
-            TestBatch01StableSortAndNoTransparentInterleave);
-    RunCase(context, "BATCH-02 adjacent instanced sprite batching and state break rules",
-            TestBatch02AdjacentInstanceBatching);
-    RunCase(context, "BATCH-03 mesh batching base-vertex relocation and capacity split",
-            TestBatch03MeshRelocationAndCapacitySplit);
-    RunCase(context, "BATCH-04 multi-texture slot variant selection and K=2 A/B/A/C",
-            TestBatch04MultiTextureSlotsAndVariantSelection);
-    RunCase(context, "BATCH-05 interleaved mesh and instance order and clip boundary",
-            TestBatch05InterleavedMeshInstanceAndClipBoundary);
-    RunCase(context, "BATCH-06 bounded UploadRing chunking and in-flight protection",
-            TestBatch06UploadChunkingAndInFlightProtection);
-    RunCase(context, "BATCH-07 break diagnostics histogram and Unavailable metrics",
-            TestBatch07DiagnosticsAndUnavailableMetrics);
-    RunCase(context, "BATCH-08 DebugDraw2D wireframe overlay and disable purge",
-            TestBatch08DebugDrawOverlayAndDisable);
-    RunCase(context, "BATCH-09 four-tier 1K/10K/20K/50K benchmark and tail-frame sample",
-            TestBatch09FourTierBenchmarkAndTailSample);
+    RunCaseIsolated(context, "DRAW-01 frozen scene extract and post-extract destroy safety",
+                    TestDraw01FrozenExtractAndDestroySafety);
+    RunCaseIsolated(context, "DRAW-02 48B Instance2D layout validation and shear fallback",
+                    TestDraw02InstanceLayoutAndShearFallback);
+    RunCaseIsolated(context, "DRAW-03 20B Vertex2D indexed mesh and out-of-range index rejection",
+                    TestDraw03IndexedMeshAndBoundsRejection);
+    RunCaseIsolated(context, "DRAW-04 atlas UV trim/offset 90-deg rotation and empty tile skip",
+                    TestDraw04AtlasUvRotationAndEmptySkip);
+    RunCaseIsolated(context, "DRAW-05 unified state stack composition and underflow guard",
+                    TestDraw05StateStackAndUnderflow);
+    RunCaseIsolated(context, "DRAW-06 Camera2D visibility culling edge retain and outside zero",
+                    TestDraw06VisibilityCulling);
+    RunCaseIsolated(context, "CAN-01 WorldCanvas and ScreenCanvas isolation and duplicate reject",
+                    TestCan01DualCanvasAndDuplicateRejection);
+    RunCaseIsolated(context, "CAN-02 entity anchor projection and disappear hide",
+                    TestCan02AnchorProjectionAndDisappear);
+    RunCaseIsolated(context, "CAN-03 offscreen RenderTarget compositing and rebuild safety",
+                    TestCan03OffscreenCompositeAndRebuildSafety);
+    RunCaseIsolated(context, "CAN-04 nested PushClipRect intersection restore and >65536 states",
+                    TestCan04NestedClipRectIntersection);
+    RunCaseIsolated(context, "BATCH-01 stable sort key 6-perm invariance and no transparent interleave",
+                    TestBatch01StableSortAndNoTransparentInterleave);
+    RunCaseIsolated(context, "BATCH-02 adjacent instanced sprite batching and state break rules",
+                    TestBatch02AdjacentInstanceBatching);
+    RunCaseIsolated(context, "BATCH-03 mesh batching base-vertex relocation and capacity split",
+                    TestBatch03MeshRelocationAndCapacitySplit);
+    RunCaseIsolated(context, "BATCH-04 multi-texture slot variant selection and K=2 A/B/A/C",
+                    TestBatch04MultiTextureSlotsAndVariantSelection);
+    RunCaseIsolated(context, "BATCH-05 interleaved mesh and instance order and clip boundary",
+                    TestBatch05InterleavedMeshInstanceAndClipBoundary);
+    RunCaseIsolated(context, "BATCH-06 bounded UploadRing chunking and in-flight protection",
+                    TestBatch06UploadChunkingAndInFlightProtection);
+    RunCaseIsolated(context, "BATCH-07 break diagnostics histogram and Unavailable metrics",
+                    TestBatch07DiagnosticsAndUnavailableMetrics);
+    RunCaseIsolated(context, "BATCH-08 DebugDraw2D wireframe overlay and disable purge",
+                    TestBatch08DebugDrawOverlayAndDisable);
+    RunCaseIsolated(context, "BATCH-09 four-tier 1K/10K/20K/50K benchmark and tail-frame sample",
+                    TestBatch09FourTierBenchmarkAndTailSample);
 
-    RunCase(context, "C10-01 frames cache, fences and rebind", TestBatchFrames);
-    RunCase(context, "C10-01 graph recording and tail split", TestBatchGraph);
+    RunCaseIsolated(context, "C10-01 frames cache, fences and rebind", TestBatchFrames);
+    RunCaseIsolated(context, "C10-01 graph recording and tail split", TestBatchGraph);
+    RunCaseIsolated(context, "G09-01 GPU camera UBO and subframe interpolation",
+                    TestG0901CameraUboAndSubframeInterpolation);
+    RunCaseIsolated(context, "G09-02 five real blend pipelines and nearest/linear sampling",
+                    TestG0902FiveBlendPipelinesAndSampling);
+    RunCaseIsolated(context, "G09-03 SDF rounded rect and high-bit flags slot fidelity",
+                    TestG0903SdfRoundedRectAndHighBitFlagsFidelity);
+    RunCaseIsolated(context, "G09-04 custom 2D fragment material slots and variant selection",
+                    TestG0904CustomMaterialSlotsAndVariantSelection);
+    RunCaseIsolated(context, "G09-05 multi-texture LRU view cache and cross-epoch safety",
+                    TestG0905MultiTextureLruViewCache);
+    RunCaseIsolated(context, "G09-06 draw-only RecordDraws, dynamic sizing, and 64-tex pass cap",
+                    TestG0906DrawOnlyRecordingDynamicSizingAnd64TexCap);
     printf("NOVA_RENDERER_2D_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases), static_cast<unsigned long long>(context.checks),
            static_cast<unsigned long long>(context.failures), static_cast<unsigned long long>(context.failedCases));

@@ -11,6 +11,9 @@ include("${nova_root}/cmake/NovaFoundation.cmake")
 set(CMAKE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_subdirectory("${nova_root}/engine/rendering/rhi" "${CMAKE_CURRENT_BINARY_DIR}/rhi" EXCLUDE_FROM_ALL)
+if(ANDROID)
+    add_subdirectory("${nova_root}/engine/rendering/rhi/backends/vulkan" "${CMAKE_CURRENT_BINARY_DIR}/rhi_vulkan")
+endif()
 add_subdirectory("${nova_root}/engine/platform/vulkan_android" "${CMAKE_CURRENT_BINARY_DIR}/vulkan_android")
 
 if(ANDROID)
@@ -26,7 +29,9 @@ else()
     )
     target_link_libraries(nova_vulkan_android_tests PRIVATE nova_vulkan_android nova_rhi nova_foundation)
     nova_apply_own_target_options(nova_vulkan_android_tests)
-    target_compile_options(nova_vulkan_android_tests PRIVATE -ffp-contract=off)
+    if(NOT MSVC)
+        target_compile_options(nova_vulkan_android_tests PRIVATE -ffp-contract=off)
+    endif()
     if(MINGW)
         target_link_options(nova_vulkan_android_tests PRIVATE
             -O2

@@ -119,9 +119,25 @@ def validate(name, data, log):
                 and signature["overall_sha256"] and int(signature["checks"]) > 0
                 and "PASS soak_2d_lifecycle" in log, "missing soak parity")
         for cfg, run in data["profiles"].items():
-            ps = run["suites"]["NOVA_SOAK_2D_LIFECYCLE_PASS"]
+            suites = run["suites"]
+            ps = suites["NOVA_SOAK_2D_LIFECYCLE_PASS"]
             require(ps["checks"] == signature["checks"] and ps["overall_sha256"] == signature["overall_sha256"]
                     and ps["failures"] == ps["leaks"] == "0", f"{cfg} soak parity failed")
+            s2 = suites.get("SUITE_S2_ZERO_GROWTH")
+            require(isinstance(s2, dict) and int(s2["rounds"]) >= 100 and s2["delta_steady_bytes"] == "0"
+                    and s2["delta_steady_blocks"] == "0" and s2.get("monotonic_growth_rounds") == "0"
+                    and s2.get("max_post_teardown_bytes") == "0"
+                    and s2.get("tracker_leaks") == "0" and s2["exit_live_bytes"] == "0",
+                    f"{cfg} S2 100-round monotonic zero-growth check failed")
+            s4 = suites.get("SUITE_S4_EXT_VIEW_GEN_TRACKER")
+            require(isinstance(s4, dict) and int(s4["frames"]) >= 70000 and s4["steady_rebuilds"] == "0"
+                    and s4["max_gen"] == "65535" and s4["rollover_cycle"] == "65536"
+                    and s4["post_rollover_slot"] != s4["first_slot"]
+                    and s4["stale_false_hits"] == "0" and s4["stale_rejected"] == s4["stale_checked"]
+                    and int(s4["stale_checked"]) >= 30 and s4["cross_epoch_rejected"] == "1"
+                    and s4["tracker_leaks"] == "0" and s4["tracker_delta_bytes"] == "0"
+                    and s4["tracker_delta_blocks"] == "0" and s4["exit_live_bytes"] == "0",
+                    f"{cfg} S4 >=70k view gen / ResourceStateTracker check failed")
     elif name == "sust01_container_san":
         check_containers(data, log)
     elif name == "sust04_crash_diag":

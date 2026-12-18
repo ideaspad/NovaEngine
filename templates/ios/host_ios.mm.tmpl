@@ -1,22 +1,8 @@
 // NovaEngine iOS Metal + daScript Standalone AOT Host Template (Zero STL, Strictly No JIT)
 // BuildId: {{BUILD_ID}} | Profile: {{PROFILE}}
-#include <stdint.h>
+#include "ios_host.hpp"
 
 namespace nova::ios_host {
-
-struct IosHostCaps {
-    const char* gpuBackend;
-    const char* scriptMode;
-    int jitAllowed;
-    int dynamicCodeDownloadAllowed;
-};
-
-static constexpr IosHostCaps kCaps = {
-    "Metal",
-    "standalone_aot_static",
-    0,
-    0,
-};
 
 // NOVA_OVERLAY_BEGIN:ios_lifecycle
 static void OnIosLifecycle(uint32_t eventCode) noexcept {
@@ -25,3 +11,7 @@ static void OnIosLifecycle(uint32_t eventCode) noexcept {
 // NOVA_OVERLAY_END:ios_lifecycle
 
 } // namespace nova::ios_host
+
+int main(int argc, char** argv) {
+    return nova::ios_host::Run(argc, argv, nova::ios_host::OnIosLifecycle);
+}

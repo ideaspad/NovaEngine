@@ -31,7 +31,7 @@ from nova_shader.compiler import (  # noqa: E402
     pipeline_layout,
     pipeline_remap,
 )
-from nova_shader.reflection import TYPES as REFLECT_TYPES, VISIBILITY  # noqa: E402
+from nova_shader.reflection import TYPES as REFLECT_TYPES, VISIBILITY, validate_stage_varying_interface  # noqa: E402
 from nova_shader.request import Request, ShaderError, STAGES, canonical, digest, normalize  # noqa: E402
 from nova_shader.toolchain import Toolchain  # noqa: E402
 
@@ -168,6 +168,27 @@ def build_stress_requests():
     return requests
 
 
+def check_stage_interface(refl, raw):
+    """Check published locations against SPIR-V, independently of the ES linker."""
+    label = f"{refl['request']['shaderId']} {refl['stage']}"
+    interface = refl.get("stageInterface")
+    check(isinstance(interface, dict), f"{label}: missing stageInterface")
+    for direction in ("inputs", "outputs"):
+        slots = {}
+        for item in raw.get(direction, []):
+            if "location" not in item:
+                continue  # Built-ins have no user location.
+            location = item["location"]
+            check(location not in slots, f"{label}: duplicate SPIR-V {direction} location={location}")
+            slots[location] = item["type"]
+        expected = [{"location": loc, "type": slots[loc]} for loc in sorted(slots)]
+        actual = interface.get(direction)
+        check(
+            canonical(actual) == canonical(expected),
+            f"{label}: stageInterface.{direction} differs from SPIR-V: {actual} != {expected}",
+        )
+
+
 def verify_cross_target_reflection(tools, products, scratch_dir):
     """Independently cross-check Slang/GLSL -> SPIR-V -> Nova reflection -> GLSL ES 300 & linker."""
     pairs = {}
@@ -200,6 +221,8 @@ def verify_cross_target_reflection(tools, products, scratch_dir):
                 refl["workgroupSize"] == raw["entryPoints"][0].get("workgroup_size"),
                 f"{req['shaderId']}: compute workgroupSize mismatch",
             )
+        else:
+            check_stage_interface(refl, raw)
 
         raw_slots = {}
         for category, nova_type in REFLECT_TYPES.items():
@@ -301,6 +324,7 @@ def verify_cross_target_reflection(tools, products, scratch_dir):
         vert = stages.get("vertex")
         frag = stages.get("fragment")
         check(vert is not None and frag is not None, "unpaired vertex/fragment in stress catalog")
+        validate_stage_varying_interface(vert.reflection, frag.reflection)
         merged_layout = pipeline_layout(vert, frag)
         merged_remap = pipeline_remap(vert, frag)
 

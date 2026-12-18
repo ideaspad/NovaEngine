@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | 为什么做、给谁用、需要哪些能力 | [PRD](product/PRD.md) · [项目原则](CONSTITUTION.md) | 产品负责人确认目标，集成负责人同步范围变化 |
 | 怎样判定、分母是什么 | [实验矩阵与预算](roadmap.md) §2–4 · [非功能需求](architecture/NFR.md) | 验证负责人在实验前登记条件，改口径另开基线 |
-| 哪些技术仍有争议 | [选型评审 D1、D2、D5](design-review.md) · [RFC](rfc/README.md) · [ADR](adr/README.md)（现行平台范围：[ADR-0024](adr/0024-four-platform-delivery.md)） | 提案人记录备选，决策负责人记录结论与替代关系 |
+| 哪些技术仍有争议 | [选型评审 D1、D2、D5](design-review.md) · [RFC](rfc/README.md) · [ADR](adr/README.md)（现行平台与原生图形：[ADR-0024](adr/0024-four-platform-delivery.md)、[ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal） | 提案人记录备选，决策负责人记录结论与替代关系 |
 | 系统依赖和职责 | [总纲及运行图](architecture.md) · [25 保留领域 / 10 排除系统与四方边界](architecture/EXTENSIONS.md) · [边界图](architecture/diagrams/boundaries.md) · [领域](architecture/DOMAIN.md) · [术语](GLOSSARY.md) | 架构负责人维护跨模块边界，模块负责人维护各自规格 |
 | 基础库迁什么、第三方如何接入 | [Godot Core 迁移](foundation.md) · [内存](memory.md) · [任务调度](job-system.md) · [第三方边界](third-party.md) | 自有基础类型和依赖桥分开核对，实验范围见[迁移记录](../probes/foundation/evidence.md) |
 | 数据、兼容与调用 | [数据模型](architecture/DATA_MODEL.md) · [API](architecture/API.md) | 接口提供方和消费者共同审查，具体字段以链接的模块章节为准 |

@@ -256,8 +256,9 @@ private:
         return -1;
     }
     bool Guid(AssetGUID& id) {
+        id = 0;
         StringView s;
-        if (!StringToken(s) || !s.StartsWith("0x") || s.Size() > 18) {
+        if (!StringToken(s) || !s.StartsWith("0x") || s.Size() < 3u || s.Size() > 18u) {
             return false;
         }
         for (size_t i = 2; i < s.Size(); ++i) {
@@ -367,6 +368,9 @@ Result<Manifest> Manifest::Parse(AllocatorContext allocator, StringView json, bo
                                  DependencyDiagnostic* diagnostic) {
     if (diagnostic) {
         *diagnostic = {};
+    }
+    if (!allocator.IsValid()) {
+        return Bad(ErrorCode::InvalidArgument, "manifest allocator");
     }
     if (!json.Data() || json.Size() > 4u * 1024 * 1024 || !ValidateUtf8(json.Data(), json.Size()).IsValid()) {
         return Bad(ErrorCode::InvalidEncoding, "manifest input");
@@ -580,123 +584,17 @@ Result<void> Manifest::Resolve(DependencyDiagnostic* diagnostic) {
     }
     return {};
 }
-Result<String> Mount::SaveKey(AllocatorContext allocator, StringView key) const {
-    if (!Identifier(key)) {
+Result<String> Manifest::SaveKey(AllocatorContext allocator, StringView key) const {
+    if (!allocator.IsValid() || !Identifier(key)) {
         return Bad(ErrorCode::InvalidArgument, "save key");
     }
+    if (m_gameId.IsEmpty()) {
+        return Bad(ErrorCode::InvalidState, "manifest gameId");
+    }
     String result(allocator);
-    if (!result.TryAssign(m_manifest.GameId()) || !result.TryAppend("/") || !result.TryAppend(key)) {
+    if (!result.TryAssign(m_gameId) || !result.TryAppend("/") || !result.TryAppend(key)) {
         return Bad(ErrorCode::OutOfMemory, "save key");
     }
     return result;
-}
-const ReadLease* Mount::Binding(AssetGUID guid) const {
-    const auto* entry = m_manifest.Find(guid);
-    if (!entry) {
-        return nullptr;
-    }
-    const auto* lease = m_bindings.TryGet(size_t(entry - m_manifest.Entries().Data()));
-    return lease && *lease ? lease : nullptr;
-}
-Result<void> BundleRuntime::Prepare(StringView json, bool layoutAvailable) {
-    if (!m_session || m_candidate) {
-        return Bad(ErrorCode::InvalidState, "bundle already prepared or invalid session");
-    }
-    auto manifest = Manifest::Parse(m_allocator, json, layoutAvailable);
-    if (!manifest) {
-        return manifest.GetError();
-    }
-    static std::atomic<uint64_t> epoch{0};
-    const uint64_t next = epoch.fetch_add(1) + 1;
-    if (!next || next > kMaxWorldGeneration) {
-        return Bad(ErrorCode::OutOfCapacity, "world generation");
-    }
-    Domain domain{m_session, next, PackWorld(1, next)};
-    auto mount = MakeUnique<Mount>(m_allocator, m_allocator, domain, std::move(manifest.Value()));
-    if (!mount || !mount->Assets().IsValid()) {
-        return Bad(ErrorCode::OutOfMemory, "candidate");
-    }
-    const auto count = mount->Registry().Entries().Size();
-    if (!mount->m_bindings.Reserve(count)) {
-        return Bad(ErrorCode::OutOfMemory, "binding table");
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!mount->m_bindings.TryEmplaceBack()) {
-            return Bad(ErrorCode::OutOfCapacity, "binding table");
-        }
-    }
-    auto init = mount->World().Initialize();
-    if (!init) {
-        return init;
-    }
-    m_candidate = std::move(mount);
-    return {};
-}
-Result<void> BundleRuntime::Bind(Binder binder) {
-    if (!m_candidate || m_bound || m_binding || !binder.bind) {
-        return Bad(ErrorCode::InvalidState, "bind phase");
-    }
-    m_binding = true;
-    auto& mount = *m_candidate;
-    const auto& manifest = mount.Registry();
-    const auto order = manifest.Closure();
-    for (size_t n = 0; n < order.Size(); ++n) {
-        const auto index = order[n];
-        const auto& entry = manifest.Entries()[index];
-        auto lease = binder.bind(binder.context, mount, entry);
-        if (!lease || lease.Value().Ticket().key != entry.key || !mount.Assets().IsCurrent(lease.Value().Ticket())) {
-            m_binding = false;
-            Rollback();
-            return lease ? Bad(ErrorCode::IncompatibleContent, "unbound dependency", uint32_t(n)) : lease.GetError();
-        }
-        if (entry.width) {
-            const auto bytes = lease.Value().Bytes();
-            if (bytes.Size() < 8 || bytes[4] + 256u * bytes[5] != entry.width ||
-                bytes[6] + 256u * bytes[7] != entry.height) {
-                m_binding = false;
-                Rollback();
-                return Bad(ErrorCode::IncompatibleContent, "texture dimensions", uint32_t(n));
-            }
-        }
-        mount.m_bindings.Data()[index] = std::move(lease.Value());
-    }
-    auto result = binder.finalize ? binder.finalize(binder.context, mount) : Result<void>{};
-    m_binding = false;
-    if (!result) {
-        Rollback();
-        return result;
-    }
-    m_bound = true;
-    return {};
-}
-Result<void> BundleRuntime::AtomicCommit() {
-    if (!m_bound || !m_candidate || m_binding || !m_candidate->World().CanReplace() ||
-        (m_active && !m_active->World().CanReplace())) {
-        return Bad(ErrorCode::InvalidState, "unsafe switch");
-    }
-    auto order = m_candidate->Registry().Closure();
-    for (size_t i = 0; i < order.Size(); ++i) {
-        if (!m_candidate->Assets().IsCurrent(m_candidate->m_bindings.Data()[order[i]].Ticket())) {
-            Rollback();
-            return Bad(ErrorCode::StaleLease, "candidate changed");
-        }
-    }
-    // One publication point, no fallible work after the pointer exchange.
-    auto retired = std::move(m_active);
-    m_active = std::move(m_candidate);
-    m_bound = false;
-    return {};
-}
-void BundleRuntime::Rollback() {
-    if (!m_binding) {
-        m_candidate.Reset();
-        m_bound = false;
-    }
-}
-Result<void> BundleRuntime::Complete(LoadTicket t, Span<const uint8_t> bytes) {
-    if (!m_active || m_active->Assets().Identity() != t.domain) {
-        return Bad(ErrorCode::StaleLease, "retired mount");
-    }
-    return m_active->Assets().Complete(t, bytes);
 }
 } // namespace nova::asset

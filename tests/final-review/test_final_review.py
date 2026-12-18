@@ -39,16 +39,16 @@ class AuditTests(unittest.TestCase):
 
 
     def test_window_stack_exact_three_profiles(self):
-        summary = "suites=13/13 checks=2987 failures=0 allocs=7166/7166 leaks=0 overall_fp=4e8ea2bea6afb5f2"
+        summary = "suites=17/17 checks=2987 failures=0 allocs=7166/7166 leaks=0 overall_fp=4e8ea2bea6afb5f2"
         log = f"ALL CHECKS PASSED: targets=3(wasm,wasm_asan,wasm_ubsan) {summary} parity=100%"
-        base_lines = [f"PASS WSTACK-{i:02} ok" for i in range(1, 14)] + ["UI_WINDOW_STACK_TESTS " + summary]
+        base_lines = [f"PASS WSTACK-{i:02} ok" for i in range(1, 18)] + ["UI_WINDOW_STACK_TESTS " + summary]
         perf_by_target = {
             "wasm": "PERF_METRIC shallow_route_us=23.78 stack_bytes=65536",
             "wasm_asan": "PERF_METRIC shallow_route_us=5256.81 stack_bytes=65536",
             "wasm_ubsan": "PERF_METRIC shallow_route_us=63.34 stack_bytes=65536",
         }
         data = dict(crossTargetParity=True, targets={
-            name: dict(sanitizer=mode, suites="13/13", checks=2987, failures=0, leaks=0, allocs=7166,
+            name: dict(sanitizer=mode, suites="17/17", checks=2987, failures=0, leaks=0, allocs=7166,
                        deallocs=7166, mapBytes=1, binaryBytes=1, rmluiSymbolLines=1,
                        stackBytes=65536, perfMetrics=dict(stack_bytes=65536),
                        overallFingerprint="4e8ea2bea6afb5f2",
@@ -56,6 +56,23 @@ class AuditTests(unittest.TestCase):
             for name, mode in (("wasm", "none"), ("wasm_asan", "address"), ("wasm_ubsan", "undefined"))
         })
         self.assertEqual(verify.window_metrics(data, log), data)
+        # Cross-profile agreement cannot rescue an incomplete or duplicated sequence.
+        for mistake in ("legacy", "duplicate", "reordered", "missing"):
+            bad = copy.deepcopy(data)
+            for row in bad["targets"].values():
+                lines = row["outputLines"]
+                if mistake == "legacy":
+                    row["suites"] = "13/13"
+                    del lines[-5:-1]
+                    lines[-1] = lines[-1].replace("17/17", "13/13")
+                elif mistake == "duplicate":
+                    lines[-2] = lines[-3]
+                elif mistake == "reordered":
+                    lines[-3], lines[-2] = lines[-2], lines[-3]
+                else:
+                    del lines[-2]
+            with self.subTest(mistake=mistake), self.assertRaises(ValueError):
+                verify.window_metrics(bad, log.replace("17/17", "13/13") if mistake == "legacy" else log)
         for name in data["targets"]:
             for change in [None, dict(outputLines=[]), dict(outputLines=base_lines.copy()),
                            dict(outputLines=[*base_lines[:12], "PERF_METRIC stack_bytes=131072", *base_lines[12:]]),
@@ -130,7 +147,11 @@ class AuditTests(unittest.TestCase):
             audit["suite_inventory"] = verify.suite_inventory(frozen, active, [], tier)
             self.assertEqual(audit["suite_inventory"]["missing_required"], ["web_host"])
             self.assertFalse(verify.inventory_complete(audit))
-        for path in ("tests/animation/verify.py", "tests/asan_native/verify.py", "examples/demo/verify.py",
+        for native in ("tests/asan_native/verify.py", "shells/windows_dx12/tests/verify_windows.py"):
+            self.assertTrue((verify.ROOT / native).is_file())
+            self.assertEqual(verify.classify_outside_batch(native)[0], "device_or_external_blocked")
+            self.assertNotIn(native, verify.SUITES.values())
+        for path in ("tests/animation/verify.py", "tests/asan_native/verify_unknown.py", "examples/demo/verify.py",
                      "tests/save/verify.py", "tests/minigame_wx/verify.py"):
             inv = verify.suite_inventory({**frozen, path: "c" * 64}, verify.SUITES, [])
             self.assertEqual(inv["uncategorized_scripts"], [path])
@@ -217,8 +238,11 @@ class AuditTests(unittest.TestCase):
                                     lambda d: d["targets"].update(native={})),
                 "e2e_script_ui": (dict(deterministic=True, targets={"wasm": wasm}, **wasm),
                                   lambda d: d["targets"].update(native={})),
-                "export": (dict(status="PASS", exportedTargets=["web", "macos", "ios", "android", "headless"],
-                                releaseChecklistSummary=dict(approvedCount=0, targetCount=6)),
+                "export": (dict(status="PASS", exportedTargets=["web", "macos", "ios", "windows", "android", "headless"],
+                                signedTemplates=["web/WebGL2", "macos/Metal", "ios/Metal", "windows/D3D12",
+                                                 "android/Vulkan", "android/GLES3", "headless/None"],
+                                releaseChecklistSummary=dict(approvedCount=0, blockedCount=1, targetCount=8,
+                                                             uncertifiedCount=7)),
                            lambda d: d["exportedTargets"].__setitem__(0, "windows")),
             }
             for name, (data, mutate) in samples.items():
@@ -345,10 +369,21 @@ class AuditTests(unittest.TestCase):
                  compilerEntryCount=0, sourceReadCount=0, glErrors=0, uiLiveGeometries=0, foundationLeaks=0,
                  loadResults=[dict(rc=i) for i in [0, -66, -60, -65, -67]] +
                              [dict(rc=0, label="swap_to_B"), dict(rc=0, label="swap_back_to_A")])
-        data = dict(validation=v, status="PASS", sealSha256=verify.COMBINED_ACTIVE_SEAL,
-                    sealedByteIdenticalPrePost=True, c41BrotliBytes=800885, c41RawBytes=5497916,
+        data = dict(validation=v, status="PASS", sealSha256=verify.C41_SWAP_SEAL,
+                    sealedByteIdenticalPrePost=True, c41BrotliBytes=803454, c41RawBytes=5497958,
                     frames=[{}] * 13, touches=[{}] * 3)
         verify.validate_c41(data)
+        for old_seal in verify.C41_HISTORICAL_SEALS:
+            previous = dict(data, sealSha256=old_seal, c41BrotliBytes=800885, c41RawBytes=5497916)
+            verify.validate_c41(previous, historical=True)
+            with self.assertRaises(ValueError):
+                verify.validate_c41(previous)
+            with self.assertRaises(ValueError):
+                verify.validate_c41(dict(data, sealSha256=old_seal), historical=True)
+            with self.assertRaises(ValueError):
+                verify.validate_c41(dict(previous, sealSha256=verify.C41_SWAP_SEAL))
+        with self.assertRaises(ValueError):
+            verify.validate_c41(data, historical=True)
         with self.assertRaises(ValueError):
             verify.validate_c41(dict(data, c41BrotliBytes=1812756))
         v["loadResults"].pop(3)
@@ -829,7 +864,7 @@ class AuditTests(unittest.TestCase):
 class ArchiveTests(unittest.TestCase):
     """Synthetic PR batch exercising the production readers, including all 30 JUnit entries."""
 
-    def make_archive(self, out):
+    def make_archive(self, out, vendor=None):
         out.mkdir()
         active = verify.resolve_active_suites(verify.ROOT, tier="pr")
         plan = verify.tier_plan("pr", active)
@@ -841,11 +876,21 @@ class ArchiveTests(unittest.TestCase):
         revision = verify.sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
         identity = dict(revision=revision, batch_id="test")
         verify.save(out / "inputs.json", dict(revision=revision, relocated=frozen))
-        verify.save(out / "plan.json", dict(**identity, tier="pr", tier_plan=plan, expected=names, extra=[]))
+        batch = dict(**identity, tier="pr", tier_plan=plan, expected=names, extra=[])
+        if vendor:
+            env = dict(NOVA_DAS_CACHE_DIR=str(vendor))
+            batch["vendor_lock"] = verify.freeze_vendor_lock(out, vendor / "artifacts.json", env)
+        verify.save(out / "plan.json", batch)
         logs = dict(docs="OK 1 documents", shader_runtime="ALL PASS:", entity_handle_compat="RESULT: PASS",
                     web_host="PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok")
         rows = []
         for name in names:
+            if name == "wasm_budget_2d":
+                with mock.patch.object(verify, "command", self.budget_command):
+                    row = verify.execute(name, verify.ROOT, out, revision, "test", env, out / "em")
+                self.assertEqual(row["status"], "pass", row)
+                rows.append(row)
+                continue
             folder = out / name
             folder.mkdir()
             commands = []
@@ -881,6 +926,84 @@ class ArchiveTests(unittest.TestCase):
                       frozen_changes=[], engineering_regression_gate="pass", evidence_files=files)
         verify.save(out / "budget_audit.json", report)
         return report
+
+    def budget_command(self, folder, step, argv, cwd, env):
+        self.assertEqual(argv[-2:], ["--vendor-lock", env["NOVA_VENDOR_LOCK"]])
+        self.assertEqual(env["NOVA_DAS_CACHE"], env["NOVA_DAS_CACHE_DIR"])
+        path = Path(argv[-1])
+        self.assertEqual(path, folder.parent / verify.VENDOR_LOCK)
+        deps = dict(verify.read(path), archivePinMode=f"vendor-lock:{path.name}")
+        tiers = ("tier_a", "tier_b")
+        data = dict(ok=True, dependencies=deps,
+                    scopeHonesty=dict(desktopChromeWebGL2Verified=True, mobileBrowserWebGL2Verified=False),
+                    chrome={t: dict(ok=True) for t in tiers}, linkerMaps={t: dict(totalHits=0) for t in tiers},
+                    sizes={t: dict(withinBudget=True, wasm=dict(brotliBytes=100), firstLoadBrotliBytes=200)
+                           for t in tiers})
+        (folder / "run").mkdir()
+        verify.save(folder / "run/summary.json", data)
+        log = folder / "run.log"
+        log.write_text("PASS P0_5_WASM_BUDGET_2D\n")
+        return dict(step=step, argv=list(map(str, argv)), log=log.relative_to(folder.parent).as_posix(),
+                    exit_code=0, sha256=verify.digest(log))
+
+    def make_vendor(self, vendor):
+        reader = runpy.run_path(str(verify.ROOT / "scripts/nova_vendor_lock.py"))
+        artifacts = {reader["HOST_KEY"]: vendor / "native/nova_daslang_host.exe"}
+        for name, key in reader["WASM_KEYS"].items():
+            artifacts[key] = vendor / ("wasm" if "nano" in name else "restore") / name
+        for key, path in artifacts.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(key.encode())
+        verify.save(vendor / "artifacts.json", {k: verify.digest(p) for k, p in artifacts.items()})
+
+    def test_vendor_lock_freeze_rejects_partial_and_wrong_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            vendor = root / "vendor"
+            self.make_vendor(vendor)
+            path = vendor / "artifacts.json"
+            pins = verify.read(path)
+            for record in ({}, dict(pins, libNanoWasmSha256="0" * 64)):
+                verify.save(path, record)
+                with self.assertRaises(ValueError):
+                    verify.freeze_vendor_lock(root, path, dict(NOVA_DAS_CACHE=str(vendor)))
+
+    @mock.patch.dict(verify.SUITE_TIERS, shader_runtime="nightly", wasm_budget_2d="pr")
+    def test_locked_batch_is_portable_and_checks_all_five_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            vendor = root / "vendor"
+            self.make_vendor(vendor)
+            report = self.make_archive(root / "batch", vendor)
+            out = (root / "batch").rename(root / "moved")
+            vendor.rename(root / "offline")
+            self.assertEqual(verify.verify_archive_readback(out)["verified"], 9)
+            lock = out / verify.VENDOR_LOCK
+            self.assertEqual(report["evidence_files"][lock.name], verify.digest(lock))
+            row = next(r for r in report["results"] if r["name"] == "wasm_budget_2d")
+            command = row["commands"][0]
+            for key in verify.read(lock):
+                metrics = copy.deepcopy(row["metrics"])
+                metrics["dependencies"][key] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "measured dependencies"):
+                    verify.check_budget_lock(out, command, metrics)
+            with self.assertRaisesRegex(ValueError, "vendor lock command"):
+                verify.check_budget_lock(out, dict(argv=command["argv"][:-2]), row["metrics"])
+            for rel in (lock.name, "inputs.json", "plan.json"):
+                path = out / rel
+                raw = path.read_bytes()
+                if path == lock:
+                    path.write_bytes(raw + b" ")
+                else:
+                    data = verify.read(path)
+                    del data["vendor_lock"]
+                    verify.save(path, data)
+                with self.assertRaisesRegex(ValueError, "vendor lock mismatch"):
+                    verify.verify_archive_readback(out)
+                path.write_bytes(raw)
+            lock.unlink()
+            with self.assertRaises(OSError):
+                verify.verify_archive_readback(out)
 
     def suite_data(self, run, name):
         run.mkdir()
@@ -935,12 +1058,333 @@ class ArchiveTests(unittest.TestCase):
             for mutate in (lambda r: r["results"].pop(), lambda r: r["results"][0].update(batch_id="other"),
                            lambda r: r["evidence_files"].pop("wasm-2d/ctest.xml"),
                            lambda r: r["ledger"].update(evidence={}),
-                           lambda r: r.update(frozen_changes=["source"]), lambda r: r.update(tier="release")):
+                           lambda r: r.update(frozen_changes=["source"]), lambda r: r.update(tier="release"),
+                           lambda r: r.update(product_release_gate="approved")):
                 invalid = copy.deepcopy(report)
                 mutate(invalid)
                 verify.save(out / "budget_audit.json", invalid)
                 with self.assertRaises(ValueError):
                     verify.verify_archive_readback(out)
+
+    def test_prune_unreferenced_preserves_checked_artifacts_and_passes_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / "batch"
+            report = self.make_archive(original)
+            (original / "budget_audit.md").write_text("# audit\n", encoding="utf-8")
+            # Populate typical temporary scratch outputs that post-run cleanup may prune.
+            scratch = [
+                original / "cache/wasm-2d/sysroot.a",
+                original / "s/ge/README.md",
+                original / "wasm-2d/CMakeFiles/nova_rhi.dir/device.cpp.o",
+                original / "shader_runtime/run/build/temp.obj",
+                original / "stray_temp.log",
+            ]
+            for path in scratch:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"scratch")
+
+            stats = verify.prune_unreferenced_artifacts(original, report)
+            self.assertEqual(stats["removed_files"], len(scratch))
+            self.assertGreater(stats["removed_dirs"], 0)
+            self.assertEqual(stats["kept_files"], len(report["evidence_files"]) + 2)
+            for path in scratch:
+                self.assertFalse(path.exists(), f"scratch file was not pruned: {path}")
+            for rel in report["evidence_files"]:
+                self.assertTrue((original / rel).is_file(), f"protected artifact deleted: {rel}")
+            self.assertTrue((original / "budget_audit.json").is_file())
+            self.assertTrue((original / "budget_audit.md").is_file())
+
+            moved = original.rename(Path(tmp) / "moved_pruned")
+            summary = verify.verify_archive_readback(moved)
+            self.assertEqual(summary["verified"], 9)
+            self.assertEqual(summary["files"], len(report["evidence_files"]))
+
+    def test_p1_02_five_artifact_classes_tracked_and_protected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "p102"
+            out.mkdir()
+            verify.save(out / "inputs.json", {"revision": "r", "relocated": {}})
+            verify.save(out / "plan.json", {"revision": "r", "batch_id": "b1", "expected": []})
+            evidence_files = verify.archive_inputs(out)
+
+            # 1. rhi/artifacts/diff_report.json
+            rhi = out / "rhi"
+            (rhi / "artifacts").mkdir(parents=True)
+            (rhi / "run.log").write_text("ok\n", encoding="utf-8")
+            verify.save(rhi / "artifacts/diff_report.json", {"comparisons": [{"passed": True}]})
+            verify.save(rhi / "verification_summary.json",
+                        dict(result="PASS", failures=[], check_docs_exit=0, scripts_unittest_exit=0,
+                             conf04=dict(stress=dict(null={}, webgl2={}))))
+            rhi_row = dict(name="rhi", revision="r", batch_id="b1", status="pass",
+                           commands=[dict(step="run", log="rhi/run.log", exit_code=0, sha256=verify.digest(rhi / "run.log"))],
+                           metrics=verify.suite_metrics("rhi", rhi))
+            verify.save(rhi / "audit.json", rhi_row)
+
+            # 2. fuzz04/wasm/recovery.log
+            fuzz = out / "fuzz04"
+            (fuzz / "wasm").mkdir(parents=True)
+            (fuzz / "run.log").write_text("ok\n", encoding="utf-8")
+            (fuzz / "wasm/recovery.log").write_text("RECOVER reload tick=9 bindings=2 signals=1 unchanged=1\n", encoding="utf-8")
+            verify.save(fuzz / "summary.json", dict(archives={"wasm": "a"}, median_us={"wasm": [1]}))
+            fuzz_row = dict(name="fuzz04", revision="r", batch_id="b1", status="pass",
+                            commands=[dict(step="run", log="fuzz04/run.log", exit_code=0, sha256=verify.digest(fuzz / "run.log"))],
+                            metrics=verify.suite_metrics("fuzz04", fuzz))
+            verify.save(fuzz / "audit.json", fuzz_row)
+
+            # 3 & 4. rhi_gles3 and vulkan_android dual-ABI probes
+            ndk_rows = []
+            import android_ndk
+            for name in ("rhi_gles3", "vulkan_android"):
+                folder = out / name
+                run_dir = folder / "run"
+                run_dir.mkdir(parents=True)
+                log_text = f"RESULT PASS {name} {len(android_ndk.EXPECTED)}/{len(android_ndk.EXPECTED)}\n"
+                (folder / "run.log").write_text(log_text, encoding="utf-8")
+                probe = android_ndk.SUITES[name][3]
+                artifacts = {}
+                for abi in android_ndk.ABIS:
+                    so = run_dir / f"android-{abi}/lib{probe}.so"
+                    so.parent.mkdir(parents=True)
+                    so.write_bytes(f"{name}-{abi}".encode())
+                    artifacts[abi] = verify.digest(so)
+                    # Add unreferenced object file in same build dir to ensure cleanup keeps .so
+                    (so.parent / "temp.o").write_bytes(b"obj")
+                verify.save(run_dir / "summary.json",
+                            dict(suite=name, target="android-29", checks=len(android_ndk.EXPECTED),
+                                 passed=len(android_ndk.EXPECTED), failed=0,
+                                 details=android_ndk.EXPECTED, artifacts=artifacts))
+                row = dict(name=name, revision="r", batch_id="b1", status="pass",
+                           commands=[dict(step="run", log=f"{name}/run.log", exit_code=0,
+                                          sha256=verify.digest(folder / "run.log"))],
+                           metrics=verify.suite_metrics(name, folder))
+                verify.save(folder / "audit.json", row)
+                ndk_rows.append(row)
+
+            # 5. wasm-2d 4 required static libraries + CMakeCache.txt + ctest.xml
+            w2d = out / "wasm-2d"
+            w2d.mkdir()
+            cmds = []
+            for step in verify.ROOT_STEPS:
+                p = w2d / f"{step}.log"
+                p.write_text("ok\n", encoding="utf-8")
+                cmds.append(dict(step=step, log=f"wasm-2d/{step}.log", exit_code=0, sha256=verify.digest(p)))
+            keys = ["HEADLESS", "RENDERING", *(o + "_TESTS" for o in verify.TEST_OPTIONS)]
+            (w2d / "CMakeCache.txt").write_text("BUILD_TESTING:BOOL=ON\n" + "".join(
+                f"NOVA_BUILD_{k}:BOOL=ON\n" for k in keys), encoding="utf-8")
+            for lib in (*verify.REQUIRED_LIBS, "linked.wasm"):
+                (w2d / lib).write_bytes(b"archive")
+            (w2d / "CMakeFiles").mkdir()
+            (w2d / "CMakeFiles/scratch.o").write_bytes(b"obj")
+            xml = ET.Element("testsuite")
+            for case in runpy.run_path(str(verify.ROOT / "ci/check_ctest.py"))["expected_tests"]():
+                ET.SubElement(xml, "testcase", name=case, status="run")
+            ET.ElementTree(xml).write(w2d / "ctest.xml")
+            w2d_metrics = verify.build_inventory(w2d, "wasm-2d")
+            w2d_metrics["ctest"] = verify.ctest_metrics(verify.ROOT, w2d, "wasm-2d")
+            w2d_row = dict(name="wasm-2d", revision="r", batch_id="b1", status="pass",
+                           commands=cmds, metrics=w2d_metrics)
+            verify.save(w2d / "audit.json", w2d_row)
+
+            for row in (rhi_row, fuzz_row, *ndk_rows, w2d_row):
+                self.assertTrue(verify.verify_evidence(out / row["name"], row, evidence_files), row["name"])
+
+            expected_protected = [
+                "rhi/artifacts/diff_report.json",
+                "fuzz04/wasm/recovery.log",
+                "rhi_gles3/run/android-arm64-v8a/libnova_rhi_gles3_android_probe.so",
+                "rhi_gles3/run/android-armeabi-v7a/libnova_rhi_gles3_android_probe.so",
+                "vulkan_android/run/android-arm64-v8a/libnova_vulkan_android_probe.so",
+                "vulkan_android/run/android-armeabi-v7a/libnova_vulkan_android_probe.so",
+                *(f"wasm-2d/{lib}" for lib in verify.REQUIRED_LIBS),
+            ]
+            protected = verify.protected_archive_paths(out, {"evidence_files": evidence_files})
+            for rel in expected_protected:
+                self.assertIn(rel, evidence_files)
+                self.assertIn(rel, protected)
+
+            # Deleting any one of the 5 P1-02 artifact classes must immediately fail verify_evidence.
+            for rel in expected_protected:
+                with self.subTest(deleted=rel):
+                    path = out / rel
+                    raw = path.read_bytes()
+                    path.unlink()
+                    owner = rel.split("/", 1)[0]
+                    owner_row = next(r for r in (rhi_row, fuzz_row, *ndk_rows, w2d_row) if r["name"] == owner)
+                    self.assertFalse(verify.verify_evidence(out / owner, owner_row))
+                    path.write_bytes(raw)
+
+    def test_prune_refuses_missing_mutated_or_escaped_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "batch"
+            report = self.make_archive(out)
+            scratch = out / "cache/keep_if_aborted.tmp"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_bytes(b"scratch")
+
+            # Missing referenced file -> refuse cleanup and leave scratch untouched.
+            target = out / "wasm-2d/libnova_rhi.a"
+            raw = target.read_bytes()
+            target.unlink()
+            with self.assertRaisesRegex(ValueError, "missing or redirected protected artifact"):
+                verify.prune_unreferenced_artifacts(out, report)
+            self.assertTrue(scratch.is_file())
+            target.write_bytes(raw)
+
+            # Mutated referenced file -> refuse cleanup.
+            target.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "digest mismatch before cleanup"):
+                verify.prune_unreferenced_artifacts(out, report)
+            self.assertTrue(scratch.is_file())
+            target.write_bytes(raw)
+
+            # Path traversal in evidence_files -> rejected.
+            bad_report = copy.deepcopy(report)
+            bad_report["evidence_files"]["../outside.txt"] = "a" * 64
+            with self.assertRaisesRegex(ValueError, "invalid evidence path"):
+                verify.protected_archive_paths(out, bad_report)
+
+    def test_prune_revalidates_the_complete_manifest_before_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "batch"
+            report = self.make_archive(out)
+            scratch = out / "scratch.tmp"
+            scratch.write_bytes(b"scratch")
+            omitted = "wasm-2d/libnova_rhi.a"
+            del report["evidence_files"][omitted]
+            for rewrite_archive in (False, True):
+                with self.subTest(rewrite_archive=rewrite_archive):
+                    if rewrite_archive:
+                        verify.save(out / "budget_audit.json", report)
+                    with self.assertRaisesRegex(ValueError, "manifest differs|unlisted"):
+                        verify.prune_unreferenced_artifacts(out, report)
+                    self.assertTrue((out / omitted).is_file())
+                    self.assertTrue(scratch.is_file())
+
+    def test_prune_refuses_redirected_directory_before_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            out = base / "batch"
+            report = self.make_archive(out)
+            cache = out / "scratch"
+            cache.mkdir()
+            inside = cache / "temp.log"
+            inside.write_bytes(b"scratch")
+            resolve = Path.resolve
+
+            # Model a Windows junction without requiring link creation privileges.
+            def redirected(path, *args, **kwargs):
+                return base if path == cache else resolve(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "resolve", redirected):
+                with self.assertRaisesRegex(ValueError, "redirected scratch directory"):
+                    verify.prune_unreferenced_artifacts(out, report)
+            self.assertTrue(inside.is_file())
+
+    def test_main_self_contained_prune_and_release_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            active = verify.resolve_active_suites(verify.ROOT, tier="pr")
+            frozen = {p: "a" * 64 for p in verify.SUITES.values()}
+            frozen["docs/roadmap.md"] = "b" * 64
+            for folders in verify.EVIDENCE.values():
+                frozen.update({f"{p}/evidence.md": "c" * 64 for p in folders.split()})
+            revision = verify.sha256(json.dumps(frozen, sort_keys=True).encode()).hexdigest()
+
+            def fake_freeze(out, em, ninja):
+                src = out / "s/ge"
+                src.mkdir(parents=True, exist_ok=True)
+                (src / "README.md").write_text("frozen scratch\n", encoding="utf-8")
+                verify.save(out / "inputs.json", dict(source=frozen, relocated=frozen, paths={}, revision=revision))
+                return src, frozen, revision
+
+            logs = dict(docs="OK 1 documents", shader_runtime="ALL PASS:", entity_handle_compat="RESULT: PASS",
+                        web_host="PASS WEB_HOST runtime-2d backend=WebGL2 lifecycle=ok input=ok shutdown=ok")
+
+            def fake_execute(name, src, out, rev, batch_id, env, em, suites=None):
+                folder = out / name
+                folder.mkdir(parents=True, exist_ok=True)
+                (out / "cache" / name).mkdir(parents=True, exist_ok=True)
+                (out / "cache" / name / "scratch.tmp").write_bytes(b"cache")
+                commands = []
+                for step in verify.ROOT_STEPS if name in verify.PROFILES else ("run",):
+                    path = folder / (step + ".log")
+                    path.write_text(logs.get(name, "Ran 1 test in 0.1s\n\nOK\n"), encoding="utf-8")
+                    commands.append(dict(step=step, log=path.relative_to(out).as_posix(),
+                                         exit_code=0, sha256=verify.digest(path)))
+                if name in verify.PROFILES:
+                    keys = ["HEADLESS", "RENDERING", *(o + "_TESTS" for o in verify.TEST_OPTIONS)]
+                    (folder / "CMakeCache.txt").write_text("BUILD_TESTING:BOOL=ON\n" + "".join(
+                        f"NOVA_BUILD_{k}:BOOL=ON\n" for k in keys), encoding="utf-8")
+                    for file in (*verify.REQUIRED_LIBS, "linked.wasm"):
+                        (folder / file).write_bytes(b"fixture")
+                    (folder / "CMakeFiles").mkdir()
+                    (folder / "CMakeFiles/tmp.o").write_bytes(b"obj")
+                    xml = ET.Element("testsuite")
+                    for case in runpy.run_path(str(verify.ROOT / "ci/check_ctest.py"))["expected_tests"]():
+                        ET.SubElement(xml, "testcase", name=case, status="run")
+                    ET.ElementTree(xml).write(folder / "ctest.xml")
+                    metrics = verify.build_inventory(folder, name)
+                    metrics["ctest"] = verify.ctest_metrics(verify.ROOT, folder, name)
+                else:
+                    if name in active:
+                        self.suite_data(folder / "run", name)
+                    metrics = verify.suite_metrics(name, folder)
+                row = dict(name=name, revision=rev, batch_id=batch_id, status="pass",
+                           metrics=metrics, commands=commands)
+                verify.save(folder / "audit.json", row)
+                return row
+
+            orig_ledger = verify.ledger
+            for gate_mode, expected_rc in (("engineering", 0), ("release", 2)):
+                out = base / f"run_{gate_mode}"
+                buf = io.StringIO()
+                with mock.patch.object(verify, "environment", return_value=(dict(EM_CONFIG="cfg"), base / "em", base / "ninja")), \
+                     mock.patch.object(verify, "freeze", side_effect=fake_freeze), \
+                     mock.patch.object(verify, "inventory", return_value=frozen), \
+                     mock.patch.object(verify, "resolve_active_suites", return_value=dict(active)), \
+                     mock.patch.object(verify, "execute", side_effect=fake_execute), \
+                     mock.patch.object(verify, "ledger", side_effect=lambda s, r, f, a, tier="all": orig_ledger(verify.ROOT, r, f, a, tier=tier, inventory_only=True)), \
+                     contextlib.redirect_stdout(buf), \
+                     mock.patch.object(sys, "argv", ["verify.py", "--output", str(out), "--tier", "pr",
+                                                     "--gate-mode", gate_mode, "--prune-unreferenced"]):
+                    rc = verify.main()
+                self.assertEqual(rc, expected_rc, buf.getvalue())
+                report = verify.read(out / "budget_audit.json")
+                self.assertEqual(report["engineering_regression_gate"], "pass")
+                self.assertEqual(report["product_release_gate"], "blocked")
+                self.assertTrue(report["archive_readback"]["ok"])
+                self.assertGreater(report["archive_pruned"]["removed_files"], 0)
+                self.assertFalse((out / "cache").exists())
+                self.assertFalse((out / "s").exists())
+                self.assertIn("Post-run archive readback: `PASS`", (out / "budget_audit.md").read_text(encoding="utf-8"))
+                # Standalone CLI --verify-archive must also exit 0 on the self-contained pruned archive.
+                verify_buf = io.StringIO()
+                with contextlib.redirect_stdout(verify_buf), \
+                     mock.patch.object(sys, "argv", ["verify.py", "--verify-archive", str(out)]):
+                    self.assertEqual(verify.main(), 0, verify_buf.getvalue())
+                self.assertIn("Archive readback PASS", verify_buf.getvalue())
+
+            # --verify-archive cannot be combined with --prune-unreferenced.
+            with contextlib.redirect_stderr(io.StringIO()), \
+                 mock.patch.object(sys, "argv", ["verify.py", "--verify-archive", str(base / "run_engineering"), "--prune-unreferenced"]):
+                with self.assertRaises(SystemExit):
+                    verify.main()
+
+            # If self-readback fails after write, main() must fail closed (exit 1).
+            out_fail = base / "run_readback_fail"
+            with mock.patch.object(verify, "environment", return_value=(dict(EM_CONFIG="cfg"), base / "em", base / "ninja")), \
+                 mock.patch.object(verify, "freeze", side_effect=fake_freeze), \
+                 mock.patch.object(verify, "inventory", return_value=frozen), \
+                 mock.patch.object(verify, "resolve_active_suites", return_value=dict(active)), \
+                 mock.patch.object(verify, "execute", side_effect=fake_execute), \
+                 mock.patch.object(verify, "ledger", side_effect=lambda s, r, f, a, tier="all": orig_ledger(verify.ROOT, r, f, a, tier=tier, inventory_only=True)), \
+                 mock.patch.object(verify, "verify_archive_readback", side_effect=ValueError("simulated missing artifact")), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 mock.patch.object(sys, "argv", ["verify.py", "--output", str(out_fail), "--tier", "pr", "--gate-mode", "engineering"]):
+                self.assertEqual(verify.main(), 1)
+            failed_report = verify.read(out_fail / "budget_audit.json")
+            self.assertEqual(failed_report["engineering_regression_gate"], "fail")
+            self.assertFalse(failed_report["archive_readback"]["ok"])
 
 
 if __name__ == "__main__":

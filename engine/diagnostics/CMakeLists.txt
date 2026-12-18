@@ -34,7 +34,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(nova_diagnostics PRIVATE -ffp-contract=off)
 endif()
 
-if(NOVA_DIAG_PROFILE_MODE STREQUAL "SHIPPING")
+if(NOVA_DIAG_PROFILE_MODE STREQUAL "SHIPPING" OR NOVA_SHIPPING)
     target_compile_definitions(nova_diagnostics PUBLIC NOVA_DIAG_SHIPPING=1)
 elseif(NOVA_DIAG_PROFILE_MODE STREQUAL "DEBUG")
     target_compile_definitions(nova_diagnostics PUBLIC NOVA_DIAG_DEBUG=1)

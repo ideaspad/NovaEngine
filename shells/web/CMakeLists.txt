@@ -11,8 +11,8 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     add_subdirectory("${root}/engine/rendering/rhi" rhi)
     add_subdirectory("${root}/engine/rendering/rhi/backends/webgl2" webgl2)
     add_subdirectory("${root}/engine/camera/2d" camera2d)
+    add_subdirectory("${root}/engine/input" input)
     add_subdirectory("${root}/engine/platform/core" platform)
-    add_subdirectory("${root}/engine/kernel" kernel)
     add_subdirectory("${root}/engine/scene" scene)
     set(NOVA_WEB_STANDALONE ON)
 endif()
@@ -23,8 +23,9 @@ if(EMSCRIPTEN)
     target_link_libraries(nova_web_shell PRIVATE
         nova_rhi_webgl2
         nova_camera_2d
+        nova_input
+        nova_platform_core
         nova_scene
-        nova_kernel
         nova_foundation
     )
     nova_apply_own_target_options(nova_web_shell)
@@ -42,6 +43,7 @@ if(EMSCRIPTEN)
         -sABORTING_MALLOC=0
         -sEXIT_RUNTIME=0
         -sASSERTIONS=1
+        -sSTACK_OVERFLOW_CHECK=2
         -sFORCE_FILESYSTEM=0
         -sEXPORTED_RUNTIME_METHODS=ccall,cwrap
         -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/nova_web_shell.map
@@ -54,5 +56,6 @@ elseif(NOVA_WEB_STANDALONE)
     # Native standalone configure performs header/purity checks only.
     add_library(nova_web_shell_header_probe STATIC ${CMAKE_CURRENT_SOURCE_DIR}/web_shell.cpp)
     target_include_directories(nova_web_shell_header_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(nova_web_shell_header_probe PRIVATE nova_foundation)
     nova_apply_own_target_options(nova_web_shell_header_probe)
 endif()

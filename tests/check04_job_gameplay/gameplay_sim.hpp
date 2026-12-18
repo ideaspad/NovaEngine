@@ -4,6 +4,7 @@
 #include <graph.hpp>
 #include <jobs.hpp>
 #include <snapshot/snapshot.hpp>
+#include <tick/timeline.hpp>
 #include <world/world.hpp>
 
 #include <atomic>

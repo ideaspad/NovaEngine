@@ -214,15 +214,17 @@ void SnapshotReaderDeferredReleaseTiming(TestContext& context) noexcept {
         NOVA_MCHECK(context, snapAlloc.ActiveBlocks() == blocksWithV1);
         NOVA_MCHECK(context, TrackedElement::live == 4 + 4); // writer(4) + v2(4)
 
-        // Verify SharedCount refuses resurrection from zero and flags double release
+        // Verify SharedCount refuses resurrection from zero, prevents UINT32_MAX overflow, and flags double release
+        static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>));
         SharedCount refCount(2);
         NOVA_MCHECK(context, refCount.TryRelease() == RefReleaseResult::NotLast);
         NOVA_MCHECK(context, refCount.TryRelease() == RefReleaseResult::DroppedToZero);
         NOVA_MCHECK(context, refCount.TryRelease() == RefReleaseResult::DoubleRelease);
-        NOVA_MCHECK(context, refCount.DoubleReleaseCount() == 1);
         NOVA_MCHECK(context, !refCount.TryRetain());
-        NOVA_MCHECK(context, refCount.DoubleRetainCount() == 1);
         NOVA_MCHECK(context, refCount.Count() == 0);
+        SharedCount saturated(UINT32_MAX);
+        NOVA_MCHECK(context, !saturated.TryRetain() && saturated.Count() == UINT32_MAX);
+        NOVA_MCHECK(context, saturated.TryRelease() == RefReleaseResult::NotLast && saturated.Count() == UINT32_MAX - 1u);
     }
 
     NOVA_MCHECK(context, TrackedElement::live == 0);

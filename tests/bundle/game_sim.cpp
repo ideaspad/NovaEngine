@@ -299,15 +299,19 @@ Result<void> GameSession::Initialize() noexcept {
         return connected.GetError();
     }
     m_keys = connected.Value();
+    m_timeline = MakeUnique<Timeline>(m_allocator, m_allocator);
+    if (!m_timeline) {
+        return GameError(ErrorCode::OutOfMemory, "timeline allocation");
+    }
     ReplayHeader header{};
     header.hz = 60;
     header.seed = m_rules.seed;
     header.stream = m_rules.stream;
-    auto configured = m_world->time.Configure(header, InputLog(header), false);
+    auto configured = m_timeline->Configure(header, InputLog(header), false);
     if (!configured) {
         return configured;
     }
-    m_world->time.SetVelocity(0);
+    m_timeline->SetVelocity(0);
     auto spawned = m_world->Spawn(EntityUUID{1, 1}, {},
                                   Transform2D::Translation({float(m_rules.player.x), float(m_rules.player.y)}));
     if (!spawned) {
@@ -318,7 +322,7 @@ Result<void> GameSession::Initialize() noexcept {
     if (!refreshed) {
         return refreshed.GetError();
     }
-    m_world->time.onStage = {&GameSession::OnStage, this};
+    m_timeline->onStage = {&GameSession::OnStage, this};
     m_state = GameState{};
     m_state.x = m_rules.player.x;
     m_state.y = m_rules.player.y;
@@ -326,9 +330,9 @@ Result<void> GameSession::Initialize() noexcept {
     return Result<void>::Success();
 }
 
-void GameSession::OnStage(void* context, Stage stage) noexcept {
+void GameSession::OnStage(void* context, SceneStage stage) noexcept {
     auto& self = *static_cast<GameSession*>(context);
-    if (stage == Stage::FixedUpdate && self.m_failure.IsOk()) {
+    if (stage == SceneStage::FixedUpdate && self.m_failure.IsOk()) {
         self.FixedUpdate();
     }
 }
@@ -403,7 +407,7 @@ Result<void> GameSession::Key(uint32_t code, bool down) noexcept {
 }
 
 Result<void> GameSession::Step(uint32_t ticks) noexcept {
-    if (!m_world || m_running) {
+    if (!m_world || !m_timeline || m_running) {
         return GameError(ErrorCode::InvalidState, "session step state");
     }
     if (!m_failure.IsOk()) {
@@ -411,7 +415,7 @@ Result<void> GameSession::Step(uint32_t ticks) noexcept {
     }
     m_running = true;
     for (uint32_t i = 0; i < ticks; ++i) {
-        auto stepped = m_world->time.StepFixedTicks(*m_world, 1);
+        auto stepped = m_timeline->StepFixedTicks(*m_world, 1);
         if (!stepped) {
             m_failure = stepped.GetError();
             break;

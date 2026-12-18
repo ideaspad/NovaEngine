@@ -1,5 +1,7 @@
 #pragma once
 
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+
 #include <cstddef>
 #include <cstdint>
 
@@ -65,3 +67,5 @@ private:
 };
 
 } // namespace nova::render
+
+#endif // !defined(NOVA_SHIPPING) || !NOVA_SHIPPING

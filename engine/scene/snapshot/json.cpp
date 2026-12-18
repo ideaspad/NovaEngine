@@ -283,7 +283,7 @@ Result<WorldKey> WorldManager::Restore(WorldKey current, StringView json) {
     if (!slot) {
         return scene::Fail(ErrorCode::InvalidHandle, "world");
     }
-    if (!slot->instance->CanReplace()) {
+    if (!slot->instance->CanRetire()) {
         return scene::Fail(ErrorCode::InvalidState, "restore barrier");
     }
     const uint32_t capacity = slot->instance->Entities().Capacity();
@@ -341,7 +341,7 @@ Result<WorldKey> WorldManager::Restore(WorldKey current, StringView json) {
     Unique<SceneWorld> old = std::move(slot->instance);
     ++slot->generation;
     slot->pending = {};
-    slot->pendingWorld = {};
+    slot->ClearWorldTickets();
     slot->instance = std::move(candidate);
     return next;
 }

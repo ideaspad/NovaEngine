@@ -2,7 +2,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <new>
 #include <utility>
 
 namespace nova {
@@ -108,23 +107,20 @@ constexpr RawLayoutEntry kVariantRawLayouts[kVariantTypeCount] = {
 }
 
 struct ScopedVariantBuffer {
-    alignas(Variant) unsigned char storage[sizeof(Variant) * kMaxMethodParameters];
+    Variant items[kMaxMethodParameters];
     size_t count = 0;
 
-    [[nodiscard]] Variant* Data() noexcept { return std::launder(reinterpret_cast<Variant*>(storage)); }
+    [[nodiscard]] Variant* Data() noexcept { return items; }
 
     [[nodiscard]] Result<void> EmplaceCopy(const Variant& value) noexcept {
-        Variant* slot = ::new (static_cast<void*>(storage + count * sizeof(Variant))) Variant();
-        ++count;
-        return slot->TryCopyFrom(value);
-    }
-
-    ~ScopedVariantBuffer() {
-        Variant* items = Data();
-        while (count > 0) {
-            --count;
-            items[count].~Variant();
+        if (count >= kMaxMethodParameters) {
+            return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "argument buffer overflow"));
         }
+        Result<void> copied = items[count].TryCopyFrom(value);
+        if (copied.IsOk()) {
+            ++count;
+        }
+        return copied;
     }
 };
 

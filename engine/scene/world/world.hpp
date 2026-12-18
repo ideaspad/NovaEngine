@@ -1,13 +1,58 @@
 #pragma once
 #include "../components/component_pool.hpp"
+#include "../components/components_2d.hpp"
 #include "../hierarchy/hierarchy.hpp"
-#include "../tick/timeline.hpp"
 #include "entity.hpp"
 
 namespace nova {
+class Timeline;
 namespace scene {
 class SyncPlanner;
 } // namespace scene
+
+enum class EditKind : uint8_t { Destroy, Reparent };
+struct StructuralCommand {
+    EditKind kind = EditKind::Destroy;
+    EntityHandle subject{};
+    EntityHandle parent{};
+    uint64_t sequence = 0;
+};
+class DeferredQueue {
+public:
+    static constexpr uint32_t kInlineCapacity = 32;
+    Span<const StructuralCommand> Pending() const {
+        return Span<const StructuralCommand>(PageData(m_write), m_size[m_write]);
+    }
+    [[nodiscard]] uint32_t Capacity() const noexcept {
+        return m_limit;
+    }
+
+private:
+    friend class SceneWorld;
+    [[nodiscard]] Result<void> Reserve(AllocatorContext allocator, uint32_t pageCapacity);
+    [[nodiscard]] Result<void> Push(StructuralCommand command);
+    Span<const StructuralCommand> Freeze();
+    void ClearPending() noexcept {
+        m_size[m_write] = 0;
+    }
+    void ResetDynamic() noexcept {
+        m_dynamic.Reset();
+        m_limit = kInlineCapacity;
+    }
+    StructuralCommand* PageData(unsigned page) noexcept {
+        return m_dynamic.Size() ? (m_dynamic.Data() + static_cast<size_t>(page) * m_limit) : m_inline[page].Data();
+    }
+    const StructuralCommand* PageData(unsigned page) const noexcept {
+        return m_dynamic.Size() ? (m_dynamic.Data() + static_cast<size_t>(page) * m_limit) : m_inline[page].Data();
+    }
+    FixedArray<StructuralCommand, kInlineCapacity> m_inline[2];
+    Array<StructuralCommand> m_dynamic;
+    uint32_t m_limit = kInlineCapacity;
+    unsigned m_size[2]{};
+    unsigned m_write = 0;
+    uint64_t m_next = 0;
+};
+
 struct Attributes {
     int32_t score = 0;
     EntityUUID target{};
@@ -48,12 +93,15 @@ private:
 };
 // The manager owns the world. References into mutable columns expire at the next commit.
 // Only an immutable SnapshotReader may outlive Stop. The allocator outlives all readers.
+// Timeline is decoupled from SceneWorld (opt-in via tick/timeline.hpp) so each world avoids ~12 KiB of dead storage.
 class SceneWorld {
 public:
     SceneWorld(WorldKey key, AllocatorContext alloc, uint32_t capacity = kMaxEntities)
         : m_alloc(alloc), m_capacity(capacity), m_entities(0, key), m_ids(alloc), m_uuidBuckets(alloc),
-          m_targetLinks(alloc), m_targetBuckets(alloc), m_attributes(m_entities, alloc) {}
+          m_targetLinks(alloc), m_targetBuckets(alloc), m_attributes(m_entities, alloc), m_meta(m_entities, alloc),
+          m_prevTransforms(m_entities, alloc), m_sprites(m_entities, alloc), m_props(m_entities, alloc) {}
     [[nodiscard]] Result<void> Initialize();
+    [[nodiscard]] Result<void> Reserve2DComponents(uint32_t capacity = 0);
     AllocatorContext Allocator() const noexcept {
         return m_alloc;
     }
@@ -69,6 +117,64 @@ public:
     const Attributes* Data(EntityHandle h) const {
         return m_attributes.Get(h);
     }
+    const ComponentPool<MetaComponent>& MetaPool() const noexcept {
+        return m_meta;
+    }
+    ComponentPool<MetaComponent>& MetaPool() noexcept {
+        return m_meta;
+    }
+    const ComponentPool<PrevTransform2DComponent>& PrevTransform2DPool() const noexcept {
+        return m_prevTransforms;
+    }
+    ComponentPool<PrevTransform2DComponent>& PrevTransform2DPool() noexcept {
+        return m_prevTransforms;
+    }
+    const ComponentPool<Sprite2DComponent>& Sprite2DPool() const noexcept {
+        return m_sprites;
+    }
+    ComponentPool<Sprite2DComponent>& Sprite2DPool() noexcept {
+        return m_sprites;
+    }
+    const ComponentPool<EntityPropsComponent>& EntityPropsPool() const noexcept {
+        return m_props;
+    }
+    ComponentPool<EntityPropsComponent>& EntityPropsPool() noexcept {
+        return m_props;
+    }
+    const MetaComponent* GetMeta(EntityHandle h) const noexcept {
+        return m_meta.Get(h);
+    }
+    MetaComponent* GetMeta(EntityHandle h) noexcept {
+        return m_meta.Get(h);
+    }
+    [[nodiscard]] Result<void> SetMeta(EntityHandle h, const MetaComponent& value);
+    [[nodiscard]] Result<void> RemoveMeta(EntityHandle h);
+    const PrevTransform2DComponent* GetPrevTransform2D(EntityHandle h) const noexcept {
+        return m_prevTransforms.Get(h);
+    }
+    PrevTransform2DComponent* GetPrevTransform2D(EntityHandle h) noexcept {
+        return m_prevTransforms.Get(h);
+    }
+    [[nodiscard]] Result<void> SetPrevTransform2D(EntityHandle h, const PrevTransform2DComponent& value);
+    [[nodiscard]] Result<void> RemovePrevTransform2D(EntityHandle h);
+    const Sprite2DComponent* GetSprite2D(EntityHandle h) const noexcept {
+        return m_sprites.Get(h);
+    }
+    Sprite2DComponent* GetSprite2D(EntityHandle h) noexcept {
+        return m_sprites.Get(h);
+    }
+    [[nodiscard]] Result<void> SetSprite2D(EntityHandle h, const Sprite2DComponent& value);
+    [[nodiscard]] Result<void> RemoveSprite2D(EntityHandle h);
+    const EntityPropsComponent* GetEntityProps(EntityHandle h) const noexcept {
+        return m_props.Get(h);
+    }
+    EntityPropsComponent* GetEntityProps(EntityHandle h) noexcept {
+        return m_props.Get(h);
+    }
+    [[nodiscard]] Result<void> SetEntityProps(EntityHandle h, const EntityPropsComponent& value);
+    [[nodiscard]] Result<void> RemoveEntityProps(EntityHandle h);
+    [[nodiscard]] Result<void> CapturePrevTransforms();
+
     EntityUUID Id(EntityHandle h) const {
         return m_entities.IsAlive(h) ? m_ids.Data()[h.Index()] : EntityUUID{};
     }
@@ -87,7 +193,6 @@ public:
         return m_queue.Pending();
     }
     bool CanReplace() const;
-    Timeline time;
     Callback<void(EntityUUID)> onDestroy;
 
 private:
@@ -99,6 +204,12 @@ private:
     friend class WorldManager;
     friend class Timeline;
     friend class scene::SyncPlanner;
+    bool AnyPoolBorrowed() const noexcept;
+    // A post-commit observer may inspect a stable world, but cannot retire its own callback storage.
+    bool CanRetire() const noexcept {
+        return !m_dispatchingDestroy && CanReplace();
+    }
+    void RetireEntityComponents(EntityHandle h) noexcept;
     void InsertUuid(EntityUUID id, uint32_t slot) noexcept;
     void EraseUuid(EntityUUID id) noexcept;
     [[nodiscard]] EntityUUID TargetOfSlot(uint32_t slot) const noexcept;
@@ -120,11 +231,18 @@ private:
     Array<TargetLink> m_targetLinks;
     Array<uint32_t> m_targetBuckets;
     ComponentPool<Attributes> m_attributes;
+    ComponentPool<MetaComponent> m_meta;
+    ComponentPool<PrevTransform2DComponent> m_prevTransforms;
+    ComponentPool<Sprite2DComponent> m_sprites;
+    ComponentPool<EntityPropsComponent> m_props;
     Hierarchy m_tree;
     Hierarchy m_candidate;
     DeferredQueue m_queue;
     bool m_committing = false;
+    bool m_dispatchingDestroy = false;
     bool m_stepping = false;
+    bool m_inStep = false;
+    bool m_stepQueueFailed = false;
 };
 struct Completion {
     uint64_t session = 0;
@@ -142,6 +260,8 @@ struct WorldTicket {
 };
 class WorldManager {
 public:
+    static constexpr uint32_t kMaxWorldTicketsPerSlot = 16u;
+
     explicit WorldManager(AllocatorContext allocator, uint64_t session, uint64_t generation = 1);
     ~WorldManager();
     WorldManager(const WorldManager&) = delete;
@@ -159,14 +279,26 @@ public:
     [[nodiscard]] Result<WorldTicket> BeginWorldRequest(WorldKey world, uint64_t version);
     [[nodiscard]] Result<void> ValidateWorldTicket(const WorldTicket& ticket) const;
     [[nodiscard]] Result<void> ConsumeWorldTicket(const WorldTicket& ticket);
+    [[nodiscard]] Result<void> CancelWorldTicket(const WorldTicket& ticket);
+    [[nodiscard]] uint32_t ActiveWorldTicketCount(WorldKey world) const noexcept;
     [[nodiscard]] Result<WorldKey> Restore(WorldKey current, StringView json);
 
 private:
+    struct PendingWorldTicket {
+        uint64_t request = 0;
+        uint64_t version = 0;
+    };
     struct Slot {
         uint64_t generation = 0;
         Unique<SceneWorld> instance;
         Completion pending{};
-        WorldTicket pendingWorld{};
+        FixedArray<PendingWorldTicket, kMaxWorldTicketsPerSlot> pendingWorlds{};
+
+        void ClearWorldTickets() noexcept {
+            for (uint32_t i = 0; i < kMaxWorldTicketsPerSlot; ++i) {
+                pendingWorlds[i] = {};
+            }
+        }
     };
     static constexpr unsigned kSlots = 8;
     const Slot* MatchConst(WorldKey key) const;

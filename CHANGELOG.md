@@ -1,5 +1,21 @@
 # NovaEngine 变更记录
 
+## 2026-12-17 · RFC-0012 / RFC-0013 接力批次 B-1217-R2：Gate A 14/14 与 Wave 1–3 / G15 全量通过，G16 暂停待续
+
+- **官方单快照 Gate A 100% PASS（`#712`，`ci/perf_baseline.json` 0 改动）**：修复 Chrome WebGL2 连续第 4 帧 3-slot 阻塞、关停 `1 live resource` 泄漏与跨模块 Tier A Shipping 减重（`-105.5 KB` raw / `-32.0 KB` br）；同快照 `0903bd85...`（`1,432` 文件，跑后零漂移）通过 `CTest 30/30`、Python 单测 `222/222`、Chrome `wasm_budget_2d`（Tier A `wasm_br=357,284 B <= 357,852 B` / 首包 `372,710 B <= 385,869 B`、Tier B `874,322 B` / `934,882 B`）、`check02_asset_evict`（`679,495` 项 0 超调/0 泄漏）与 `perf_regression_gate 14/14 PASS`。
+- **Wave 1–3 + G15 与合规审计全绿**：`WP-01..WP-13`、`G02..G15`、`E01..E08` 及全 8/8 套件分片（55 套件）均获独立 `VERIFIED PASS`，含 G15 Web 宿主直出默认 WebGL2 FBO 0、去 JS FBO 补丁、Blink `webglcontextlost` 宏任务恢复与零翻转 PBO 纹理方向统一；Pass-4 合规通过 `612` 文件 `0` STL 违规、Gate A 双档 `.map`/24 制品 `0` Shipping 泄漏、28/28 模块 `168/168` 公共头 `-Werror`、`0` 个 `>4,096 B` 生产栈帧及 MSVC 19.44 `/W4 /WX` 零告警。
+- **G16 暂停交接与诚实边界**：仓外 `%TEMP%\nova-g16-acceptance-game`（守 ADR-0022，仓内 0 游戏文件）完成 3/3 签名导出（`#726`）并修复 `gameId` 点号校验（`#729`–`#731`），按用户 Option A 暂停于重导出 + C01–C11 Chrome E2E + `final-review` 之前，全部 `B-1217-R2` 写锁已在[派工台账](specs/rendering-work.md)释放，续跑命令与工具链限制（诊断 SJLJ 缓存、Web 移动真机及 N00–N04 缺口）见[当前交接](docs/HANDOFF.md)。历史 45/461 分母、`evidence.md` 与 `product_release_gate = BLOCKED` 保持不变。
+
+## 2026-12-17 · RFC-0012 接续开发 B-1217-R
+
+- 继续修复 Foundation、内核、场景、输入、资产及二维渲染跨模块问题。覆盖失败重试、分段预检、压缩包读取、设备恢复、绑定计数和画序。详情见[接续交接](docs/HANDOFF.md)。
+- 修复 Web 复绘放行、语言候选和脚本桥。资产批量注册先检查依赖及路径，失败时撤回本批创建且未被改写的侧车。Baker 缓存版本升为 `nova-baker-2`，已有缓存需重新烘焙。
+- Windows 无符号链接创建权限时，发布恢复测试使用真实目录联接检查同一路径别名。隔离构建为构建器单测与目标构建分配独立缓存。产品发布仍为 `BLOCKED`。
+
+## 2026-12-17 确立 Windows Native 采用 Direct3D 12（DX12 / DXIL）图形后端（ADR-0026 Accepted，仅文档）
+
+依据项目负责人决定，正式采纳 [ADR-0026](docs/adr/0026-native-graphics.md)（`Accepted`），将 Windows Native x64 正式图形后端由 Vulkan 切换为 **Direct3D 12（DX12 / DXIL）**：冻结 `windows/D3D12`、`release-2d-windows-static`、`BackendType::D3D12 = 4`、`ShaderPayloadFormat::Dxil = 3`（NVSH v1）、DXGI Flip Model 与 D3D12 Debug Layer/GBV/DRED 校验边界；规划 N02 独占 `engine/rendering/rhi/backends/d3d12/`、`shells/windows_dx12/`、`templates/windows/`、`engine/ui/win32_glyph.cpp`、`tests/rhi_d3d12/` 与 `tests/asan_native/`（Windows 构建不依赖 Vulkan SDK/VMA，`engine/rendering/rhi/backends/vulkan/` 专供 Android Vulkan；Android 保留 GLES3 + Vulkan，iOS 保留 Metal / NVSH v2，Web 保留 WebGL2）。同步完成全仓 ADR、RFC-0014、子系统规格、验收/兼容/就绪表、分包台账与索引文档落地；保留历史 `evidence.md`、45/461 分母与 `product_release_gate = BLOCKED`。
+
 ## 2026-12-17 撤销鸿蒙支持（ADR-0027 Superseded）并删除 `ohos` 模板与代码，回归四平台正式交付目标（ADR-0024）
 
 依据项目负责人决定，撤销 [ADR-0027](docs/adr/0027-five-platform-delivery.md)（标记 `Superseded` 并永久保留编号），恢复 [ADR-0024](docs/adr/0024-four-platform-delivery.md) 为现行 `Accepted` 基线：**Windows、Android、iOS、Web（WASM + WebGL2）**四平台为正式游戏交付与开发验证目标，当前不纳入鸿蒙（HarmonyOS NEXT / `ohos`）支持。同步更新全仓 63 份活跃文档，并彻底删除 `templates/ohos/` 及 `tools/project_builder/`、`engine/packaging/`、`tests/export/`、`tests/harden_export/`、`tests/final-review/` 中的 `ohos` 活跃路径（保留枚举值与位掩码占位防 ABI 冲突并显式拒载）；保留并发渲染架构方案与历史 `evidence.md`，`product_release_gate` 维持 `BLOCKED`。

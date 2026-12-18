@@ -39,8 +39,8 @@ REPO_ROOT = HERE.parents[1]
 BASE_TEMP = Path("C:/AA/.temp/NovaEngine")
 DEFAULT_OUT = BASE_TEMP / "engine_runtime_2d"
 TOOLCHAIN_ROOT = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", str(BASE_TEMP / "TASK-008-03/toolchain")))
-RMLUI_DIR = BASE_TEMP / "deps/rmlui-58c75153"
-DASCRIPT_DIR = BASE_TEMP / "deps/dascript-886801f9"
+RMLUI_DIR = Path(os.environ.get("RMLUI_SOURCE_DIR") or str(BASE_TEMP / "deps/rmlui-58c75153"))
+DASCRIPT_DIR = Path(os.environ.get("DASCRIPT_DIR") or str(BASE_TEMP / "deps/dascript-886801f9"))
 
 STL_FORBIDDEN_RE = re.compile(
     r"(?:#\s*include\s*<\s*(?:vector|string|string_view|map|unordered_map|set|unordered_set|"
@@ -83,7 +83,8 @@ MAP_ANIM_REF_RE = re.compile(
     re.I,
 )
 SHIPPING_FORBIDDEN_SYM_RE = re.compile(
-    r"(?:nova::probe::|LocalProbe|libnova_ai_probe|\bai_probe\b|nova::diag::DebugDraw|\bDebugDraw\b|\bScopedCpuZone\b)",
+    r"(?:nova::probe::|LocalProbe|libnova_ai_probe|\bai_probe\b|nova::diag::DebugDraw|\bDebugDraw\b|"
+    r"\bScopedCpuZone\b|NullDevice|DesktopGlyphRasterizer|ForTest\b)",
     re.I,
 )
 
@@ -99,7 +100,9 @@ def resolve_tool(exe: str) -> list[str]:
     return [exe]
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, label: str = "") -> str:
+def run_checked_cmd(
+    cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, label: str = ""
+) -> subprocess.CompletedProcess[str]:
     full_cmd = [*resolve_tool(str(cmd[0])), *[str(c) for c in cmd[1:]]]
     res = subprocess.run(full_cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True)
     if res.returncode != 0:
@@ -107,7 +110,41 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None 
             f"[{label or 'cmd'}] failed ({res.returncode}): {' '.join(full_cmd)}\n"
             f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
         )
+    return res
+
+
+def run_cmd(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, label: str = "") -> str:
+    res = run_checked_cmd(cmd, cwd, env, label)
     return res.stdout + ("\n" + res.stderr if res.stderr else "")
+
+
+def run_wasm_suite(node_bin: str, script: Path, wasm_env: dict[str, str]) -> str:
+    res = run_checked_cmd([node_bin, str(script)], env=wasm_env, label="wasm_tests")
+    # Node emits suite evidence on stdout and runtime diagnostics on stderr.
+    # Concatenating the two streams before taking the tail hides the final result.
+    expected = "PASS: engine/runtime_2d test suite (0 failures)"
+    lines = res.stdout.rstrip("\r\n").splitlines()
+    summaries = [line for line in lines if line.startswith(("PASS:", "FAIL:"))]
+    require(
+        summaries == [expected] and lines[-1] == expected
+        and not any(line.startswith(("PASS:", "FAIL:")) for line in res.stderr.splitlines()),
+        f"WASM tests failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+    )
+    return res.stdout
+
+
+def run_view_lifetime(node_bin: str, build: Path, wasm_env: dict[str, str]) -> str:
+    name = "nova_runtime_2d_view_lifetime"
+    audit_link_map(build / f"{name}.map")
+    res = run_checked_cmd([node_bin, str(build / "bin" / f"{name}.js")], env=wasm_env, label=name)
+    expected = "PASS external_view_lifetime"
+    lines = res.stdout.splitlines()
+    require(
+        [line for line in lines if line.startswith(("PASS", "FAIL"))] == [expected]
+        and lines[-1] == expected and not any(line.startswith(("PASS", "FAIL")) for line in res.stderr.splitlines()),
+        f"External view lifetime checks failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
+    )
+    return expected
 
 
 def build_wasm_env(em_cache: Path) -> dict[str, str]:
@@ -123,11 +160,11 @@ def build_wasm_env(em_cache: Path) -> dict[str, str]:
     paths = [str(TOOLCHAIN_ROOT), str(em_dir), str(em_bin)]
     paths.extend(str(d) for d in node_dirs)
     paths.extend(str(d) for d in py_dirs if d.is_dir())
-    env["EMSDK"] = str(emsdk)
-    env["EM_CONFIG"] = str(emsdk / ".emscripten")
+    env["EMSDK"] = env.get("EMSDK") or str(emsdk)
+    env["EM_CONFIG"] = env.get("EM_CONFIG") or str(emsdk / ".emscripten")
     env["EM_CACHE"] = str(em_cache)
-    env["RMLUI_SOURCE_DIR"] = str(RMLUI_DIR)
-    env["DASCRIPT_DIR"] = str(DASCRIPT_DIR)
+    env["RMLUI_SOURCE_DIR"] = env.get("RMLUI_SOURCE_DIR") or str(RMLUI_DIR)
+    env["DASCRIPT_DIR"] = env.get("DASCRIPT_DIR") or str(DASCRIPT_DIR)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PATH"] = os.pathsep.join(paths) + os.pathsep + env.get("PATH", "")
     return env
@@ -161,6 +198,9 @@ def find_em_tool(name: str, wasm_env: dict[str, str]) -> str:
 
 
 def find_chrome() -> str | None:
+    env_chrome = os.environ.get("NOVA_CHROME", "").strip()
+    if env_chrome and Path(env_chrome).exists():
+        return env_chrome
     candidates = [
         Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
         Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
@@ -309,6 +349,7 @@ def run_shipping_isolation_check(wasm_env: dict[str, str], out_dir: Path, emcmak
     archives_to_scan = [
         ship_build / "libnova_runtime_2d.a",
         ship_build / "engine/diagnostics/libnova_diagnostics.a",
+        ship_build / "engine/rendering/rhi/libnova_rhi.a",
     ]
     scanned: list[str] = []
     for arc in archives_to_scan:
@@ -558,6 +599,7 @@ def main() -> int:
             "--target",
             "nova_runtime_2d_purity_probe",
             "nova_runtime_2d_tests",
+            "nova_runtime_2d_view_lifetime",
             "nova_runtime_2d_webgl2_verify",
         ],
         env=wasm_env,
@@ -566,17 +608,14 @@ def main() -> int:
 
     node_bin = find_node(wasm_env)
     run_cmd([node_bin, str(wasm_build / "nova_runtime_2d_purity_probe.js")], env=wasm_env, label="wasm_purity")
-    wasm_tests_out = run_cmd(
-        [node_bin, str(wasm_build / "bin/nova_runtime_2d_tests.js")],
-        env=wasm_env,
-        label="wasm_tests",
-    )
-    require("PASS: engine/runtime_2d test suite (0 failures)" in wasm_tests_out, f"WASM tests failed:\n{wasm_tests_out}")
+    wasm_tests_out = run_wasm_suite(node_bin, wasm_build / "bin/nova_runtime_2d_tests.js", wasm_env)
     subtests = (
         "touch_pointercancel_hud", "web_pointer_button_touch_cancel", "HudMissingRequiredLocaleKey",
         "hierarchy_world_visibility", "sprite_submit_retry", "snapshot_visibility_rollback", "window_restart", "hud_retry_before_restart",
+        "external_view_lifetime",
     )
     evidence = [line.strip() for line in wasm_tests_out.splitlines() if line.strip().startswith("PASS ")]
+    evidence.append(run_view_lifetime(node_bin, wasm_build, wasm_env))
     for name in subtests:
         matches = [line for line in evidence if line.startswith(f"PASS {name}")]
         require(len(matches) == 1, f"missing or duplicate WASM subtest: {name}")
@@ -598,7 +637,7 @@ def main() -> int:
         "suites": 28,
         "subtestEvidence": evidence,
         "mapAudit": audit_link_map(wasm_build / "nova_runtime_2d_tests.map"),
-        "outputTail": wasm_tests_out.strip().splitlines()[-4:],
+        "outputTail": wasm_tests_out.rstrip("\r\n").splitlines()[-4:],
     }
     report["shippingIsolation"] = shipping_isolation
     report["activeModules"] = {

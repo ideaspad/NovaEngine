@@ -1,7 +1,11 @@
 // Isolated private daScript 0.6.6 bridge TU per ADR-0012.
 // No daScript or STL type escapes this translation unit; public interface is pure Foundation.
+// Implements both the unified G13/G14 IScriptWorldContext bridge (5 core primitive groups)
+// and legacy Runtime2DStepCtx compatibility during transition.
 
 #include "script_host_2d.hpp"
+#include "script_world_api.hpp"
+#include "../modules/dascript/dascript_runtime_lease.hpp"
 
 #include <new>
 #include <stdint.h>
@@ -38,9 +42,35 @@ struct ScriptStepCtx {
     ScriptTickOutput* out = nullptr;
 };
 
+// Borrowed per-call bridge adapter over IScriptWorldContext.
+// Never exposes render-graph handles, RHI device queues, or raw engine pointers to scripts.
+// Kept compact (< 512 B) so WASM 64 KiB stack budget is never threatened; string returns
+// allocate directly into daScript's per-call stringHeap (reclaimed by InvocationCleanup).
+struct ScriptWorldBridgeCtx {
+    IScriptWorldContext* world = nullptr;
+    ScriptStepInfo stepInfo{};
+
+    bool hasCachedAction = false;
+    uint64_t cachedActionId = 0u;
+    ScriptActionState cachedAction{};
+
+    bool hasCachedPointer = false;
+    uint32_t cachedPointerIndex = 0u;
+    ScriptPointerState cachedPointer{};
+
+    bool hasCachedUiEvent = false;
+    uint32_t cachedUiEventIndex = 0u;
+    ScriptUiActionEvent cachedUiEvent{};
+
+    bool hasCachedEntity = false;
+    uint32_t cachedEntityIndex = 0u;
+    ScriptEntitySnapshot cachedEntity{};
+};
+
 } // namespace nova::runtime2d::detail
 
 MAKE_TYPE_FACTORY(Runtime2DStepCtx, nova::runtime2d::detail::ScriptStepCtx);
+MAKE_TYPE_FACTORY(Runtime2DWorldCtx, nova::runtime2d::detail::ScriptWorldBridgeCtx);
 
 namespace {
 
@@ -68,6 +98,44 @@ void CopyBoundedUtf8(char* dst, size_t cap, const char* src) noexcept {
         memcpy(dst, src, n);
     }
     dst[n] = '\0';
+}
+
+void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
+    if (dst == nullptr || cap == 0u) {
+        return;
+    }
+    if (src.Data() == nullptr || src.Size() == 0u) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = src.Size() < (cap - 1u) ? src.Size() : (cap - 1u);
+    while (n > 0u && n < src.Size() && (static_cast<unsigned char>(src.Data()[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    if (n > 0u) {
+        memcpy(dst, src.Data(), n);
+    }
+    dst[n] = '\0';
+}
+
+[[nodiscard]] StringView SafeView(const char* text) noexcept {
+    return text != nullptr ? StringView(text, strlen(text)) : StringView();
+}
+
+[[nodiscard]] char* AllocDasString(das::Context* dasCtx, das::LineInfoArg* at, StringView view) {
+    if (dasCtx == nullptr || view.Data() == nullptr || view.Size() == 0u) {
+        return nullptr;
+    }
+    constexpr size_t kMaxReturnedStringBytes = 64u * 1024u;
+    size_t n = view.Size() <= kMaxReturnedStringBytes ? view.Size() : kMaxReturnedStringBytes;
+    while (n > 0u && n < view.Size() && (static_cast<unsigned char>(view.Data()[n]) & 0xC0u) == 0x80u) {
+        --n;
+    }
+    return dasCtx->allocateString(view.Data(), static_cast<uint32_t>(n), at);
+}
+
+[[nodiscard]] char* AllocDasCStr(das::Context* dasCtx, das::LineInfoArg* at, const char* text) {
+    return text != nullptr ? AllocDasString(dasCtx, at, StringView(text, strlen(text))) : nullptr;
 }
 
 [[nodiscard]] const ScriptFieldDesc* FindSchemaField(const ScriptFieldSchemaDesc& schema, uint64_t id) noexcept {
@@ -190,6 +258,10 @@ void CopyBoundedUtf8(char* dst, size_t cap, const char* src) noexcept {
     return Result<void>::Success();
 }
 
+// ============================================================================
+// Legacy Runtime2DStepCtx bindings (retained during G13 -> G14 transition)
+// ============================================================================
+
 int64_t GetField(ScriptStepCtx& ctx, int64_t fieldId, int64_t defaultValue) {
     if (ctx.fields == nullptr) {
         return defaultValue;
@@ -285,14 +357,694 @@ bool IsPrimaryPressed(const ScriptStepCtx& ctx) { return ctx.primaryPressed; }
 bool IsSecondaryPressed(const ScriptStepCtx& ctx) { return ctx.secondaryPressed; }
 bool IsUiActionClicked(const ScriptStepCtx& ctx) { return ctx.uiActionClicked; }
 
+// ============================================================================
+// Unified G13/G14 IScriptWorldContext bindings (5 core primitive groups)
+// ============================================================================
+
+const ScriptActionState* ResolveCachedAction(ScriptWorldBridgeCtx& ctx, uint64_t actionId) noexcept {
+    if (ctx.world == nullptr) {
+        return nullptr;
+    }
+    if (ctx.hasCachedAction && ctx.cachedActionId == actionId) {
+        return &ctx.cachedAction;
+    }
+    Result<ScriptActionState> res = ctx.world->ReadAction(actionId);
+    if (res.IsErr()) {
+        return nullptr;
+    }
+    ctx.cachedActionId = actionId;
+    ctx.cachedAction = res.Value();
+    ctx.hasCachedAction = true;
+    return &ctx.cachedAction;
+}
+
+const ScriptPointerState* ResolveCachedPointer(ScriptWorldBridgeCtx& ctx, uint32_t index) noexcept {
+    if (ctx.world == nullptr) {
+        return nullptr;
+    }
+    if (ctx.hasCachedPointer && ctx.cachedPointerIndex == index) {
+        return &ctx.cachedPointer;
+    }
+    Result<ScriptPointerState> res = ctx.world->ReadPointer(index);
+    if (res.IsErr()) {
+        return nullptr;
+    }
+    ctx.cachedPointerIndex = index;
+    ctx.cachedPointer = res.Value();
+    ctx.hasCachedPointer = true;
+    return &ctx.cachedPointer;
+}
+
+const ScriptUiActionEvent* ResolveCachedUiEvent(ScriptWorldBridgeCtx& ctx, uint32_t index) noexcept {
+    if (ctx.world == nullptr) {
+        return nullptr;
+    }
+    if (ctx.hasCachedUiEvent && ctx.cachedUiEventIndex == index) {
+        return &ctx.cachedUiEvent;
+    }
+    Result<ScriptUiActionEvent> res = ctx.world->ReadUiActionEvent(index);
+    if (res.IsErr()) {
+        return nullptr;
+    }
+    ctx.cachedUiEventIndex = index;
+    ctx.cachedUiEvent = res.Value();
+    ctx.hasCachedUiEvent = true;
+    return &ctx.cachedUiEvent;
+}
+
+const ScriptEntitySnapshot* ResolveCachedEntity(ScriptWorldBridgeCtx& ctx, uint32_t index) noexcept {
+    if (ctx.world == nullptr) {
+        return nullptr;
+    }
+    if (ctx.hasCachedEntity && ctx.cachedEntityIndex == index) {
+        return &ctx.cachedEntity;
+    }
+    Result<ScriptEntitySnapshot> res = ctx.world->ReadEntityAt(index);
+    if (res.IsErr()) {
+        return nullptr;
+    }
+    ctx.cachedEntityIndex = index;
+    ctx.cachedEntity = res.Value();
+    ctx.hasCachedEntity = true;
+    return &ctx.cachedEntity;
+}
+
+// --- Group 1: Step, Input Actions, Pointers, UI Action Events & Candidate RNG ---
+uint64_t WorldKeyFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.worldKey; }
+uint64_t WorldSimTickFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.simTick; }
+float WorldFixedDtFn(const ScriptWorldBridgeCtx& ctx) { return static_cast<float>(ctx.stepInfo.fixedDt); }
+uint32_t WorldLevelIdFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.levelId; }
+uint32_t WorldScriptVersionFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.scriptVersion; }
+bool WorldIsResetPhaseFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.phase == ScriptCallPhase::ResetCandidate; }
+bool WorldIsPausedFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.paused; }
+uint32_t WorldViewportWidthFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.viewportWidth; }
+uint32_t WorldViewportHeightFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.viewportHeight; }
+float WorldDprFn(const ScriptWorldBridgeCtx& ctx) { return ctx.stepInfo.dpr; }
+
+float ReadActionXFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
+    const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
+    return st != nullptr ? st->x : 0.0f;
+}
+float ReadActionYFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
+    const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
+    return st != nullptr ? st->y : 0.0f;
+}
+bool ReadActionHeldFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
+    const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
+    return st != nullptr && st->held;
+}
+bool ReadActionJustPressedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
+    const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
+    return st != nullptr && st->justPressed;
+}
+bool ReadActionJustReleasedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
+    const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
+    return st != nullptr && st->justReleased;
+}
+bool ReadActionBufferedFn(ScriptWorldBridgeCtx& ctx, uint64_t actionId) {
+    const ScriptActionState* st = ResolveCachedAction(ctx, actionId);
+    return st != nullptr && st->buffered;
+}
+bool IsKeyHeldFn(ScriptWorldBridgeCtx& ctx, uint32_t keyCode) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    Result<bool> res = ctx.world->IsKeyHeld(keyCode);
+    return res.IsOk() && res.Value();
+}
+
+uint32_t ActivePointerCountFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->ActivePointerCount() : 0u;
+}
+uint64_t PointerIdFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->pointerId : 0u;
+}
+float PointerLogicalXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->logicalX : 0.0f;
+}
+float PointerLogicalYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->logicalY : 0.0f;
+}
+float PointerWorldXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->worldX : 0.0f;
+}
+float PointerWorldYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->worldY : 0.0f;
+}
+float PointerWheelXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->wheelDeltaX : 0.0f;
+}
+float PointerWheelYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr ? p->wheelDeltaY : 0.0f;
+}
+bool PointerPrimaryDownFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->primaryDown;
+}
+bool PointerPrimaryJustPressedFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->primaryJustPressed;
+}
+bool PointerSecondaryDownFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->secondaryDown;
+}
+bool PointerSecondaryJustPressedFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->secondaryJustPressed;
+}
+bool PointerMiddleDownFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->middleDown;
+}
+bool PointerHoveredFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->hovered;
+}
+bool PointerIsTouchFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->isTouch;
+}
+bool PointerActiveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptPointerState* p = ResolveCachedPointer(ctx, index);
+    return p != nullptr && p->active;
+}
+
+uint32_t UiActionEventCountFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->UiActionEventCount() : 0u;
+}
+uint32_t UiActionEventIdFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
+    return ev != nullptr ? ev->actionId : 0u;
+}
+char* UiActionEventWindowFn(ScriptWorldBridgeCtx& ctx, uint32_t index, das::Context* dasCtx, das::LineInfoArg* at) {
+    const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
+    return ev != nullptr ? AllocDasCStr(dasCtx, at, ev->windowId) : nullptr;
+}
+char* UiActionEventNameFn(ScriptWorldBridgeCtx& ctx, uint32_t index, das::Context* dasCtx, das::LineInfoArg* at) {
+    const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
+    return ev != nullptr ? AllocDasCStr(dasCtx, at, ev->actionName) : nullptr;
+}
+char* UiActionEventSourceFn(ScriptWorldBridgeCtx& ctx, uint32_t index, das::Context* dasCtx, das::LineInfoArg* at) {
+    const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
+    return ev != nullptr ? AllocDasCStr(dasCtx, at, ev->sourceId) : nullptr;
+}
+char* UiActionEventArgFn(ScriptWorldBridgeCtx& ctx, uint32_t index, das::Context* dasCtx, das::LineInfoArg* at) {
+    const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
+    return ev != nullptr ? AllocDasCStr(dasCtx, at, ev->argUtf8) : nullptr;
+}
+
+uint32_t NextRandomU32Fn(ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr) {
+        return 0u;
+    }
+    Result<uint32_t> res = ctx.world->NextRandomU32();
+    return res.IsOk() ? res.Value() : 0u;
+}
+float NextRandomFloat01Fn(ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr) {
+        return 0.0f;
+    }
+    Result<float> res = ctx.world->NextRandomFloat01();
+    return res.IsOk() ? res.Value() : 0.0f;
+}
+uint64_t CurrentRngStateFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->CurrentRngState() : 0u;
+}
+
+// --- Group 2: Scene & Entities ---
+uint32_t EntityCountFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->EntityCount() : 0u;
+}
+uint32_t EntityCapacityFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->EntityCapacity() : 0u;
+}
+int32_t FindEntityIndexByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo) {
+    if (ctx.world == nullptr) {
+        return -1;
+    }
+    const ScriptEntityUuid target{uuidHi, uuidLo};
+    if (!target.IsValid()) {
+        // Zero UUID is an invalid query and latches ErrorLatch() via IScriptWorldContext.
+        (void)ctx.world->FindEntityByUuid(target);
+        return -1;
+    }
+    if (ctx.hasCachedEntity && ctx.cachedEntity.uuid == target) {
+        return static_cast<int32_t>(ctx.cachedEntityIndex);
+    }
+    const uint32_t count = ctx.world->EntityCount();
+    for (uint32_t i = 0u; i < count; ++i) {
+        Result<ScriptEntitySnapshot> snap = ctx.world->ReadEntityAt(i);
+        if (snap.IsOk() && snap.Value().uuid == target) {
+            ctx.cachedEntityIndex = i;
+            ctx.cachedEntity = snap.Value();
+            ctx.hasCachedEntity = true;
+            return static_cast<int32_t>(i);
+        }
+    }
+    // Valid non-zero UUID miss returns -1 without latching ErrorLatch().
+    return -1;
+}
+
+uint64_t EntityUuidHiFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->uuid.high : 0u;
+}
+uint64_t EntityUuidLoFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->uuid.low : 0u;
+}
+uint64_t EntityParentUuidHiFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->parentUuid.high : 0u;
+}
+uint64_t EntityParentUuidLoFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->parentUuid.low : 0u;
+}
+uint32_t EntityKindFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->kind : 0u;
+}
+uint32_t EntityFlagsFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->flags : 0u;
+}
+float EntityLocalXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->local.x : 0.0f;
+}
+float EntityLocalYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->local.y : 0.0f;
+}
+float EntityLocalRotationFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->local.rotation : 0.0f;
+}
+float EntityLocalScaleXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->local.scaleX : 1.0f;
+}
+float EntityLocalScaleYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->local.scaleY : 1.0f;
+}
+float EntityWorldXFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->world.x : 0.0f;
+}
+float EntityWorldYFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->world.y : 0.0f;
+}
+float EntityWorldRotationFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->world.rotation : 0.0f;
+}
+float EntityVxFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->vx : 0.0f;
+}
+float EntityVyFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->vy : 0.0f;
+}
+float EntityWidthFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->width : 0.0f;
+}
+float EntityHeightFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->height : 0.0f;
+}
+int32_t EntityHpFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr ? e->hp : 0;
+}
+int64_t EntityCustomFn(ScriptWorldBridgeCtx& ctx, uint32_t index, uint32_t slot) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return (e != nullptr && slot < 4u) ? e->custom[slot] : 0;
+}
+bool EntityAliveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptEntitySnapshot* e = ResolveCachedEntity(ctx, index);
+    return e != nullptr && e->alive;
+}
+
+bool QueueSpawnEntityFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t parentHi,
+                        uint64_t parentLo, uint32_t kind, uint32_t flags, float x, float y, float rotRad,
+                        float scaleX, float scaleY, float width, float height, int32_t hp) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptSpawnEntityDesc desc{};
+    desc.uuid = ScriptEntityUuid{uuidHi, uuidLo};
+    desc.parentUuid = ScriptEntityUuid{parentHi, parentLo};
+    desc.kind = kind;
+    desc.flags = flags;
+    desc.local = ScriptTransform2D{x, y, rotRad, scaleX, scaleY};
+    desc.width = width;
+    desc.height = height;
+    desc.hp = hp;
+    return ctx.world->QueueSpawnEntity(desc).IsOk();
+}
+bool QueueDestroyEntityByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo) {
+    return ctx.world != nullptr && ctx.world->QueueDestroyEntityByUuid(ScriptEntityUuid{uuidHi, uuidLo}).IsOk();
+}
+bool QueueSetParentByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t childHi, uint64_t childLo,
+                            uint64_t parentHi, uint64_t parentLo) {
+    return ctx.world != nullptr &&
+           ctx.world->QueueSetParentByUuid(ScriptEntityUuid{childHi, childLo},
+                                           ScriptEntityUuid{parentHi, parentLo}).IsOk();
+}
+bool QueueSetLocalTransformByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
+                                    float x, float y, float rotRad, float scaleX, float scaleY) {
+    return ctx.world != nullptr &&
+           ctx.world->QueueSetLocalTransformByUuid(ScriptEntityUuid{uuidHi, uuidLo},
+                                                   ScriptTransform2D{x, y, rotRad, scaleX, scaleY}).IsOk();
+}
+bool QueueSetEntityPropsByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
+                                 uint32_t kind, uint32_t flags, float vx, float vy, float width, float height,
+                                 int32_t hp, int64_t c0, int64_t c1, int64_t c2, int64_t c3) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptEntityPropsPatch patch{};
+    patch.kind = kind;
+    patch.flags = flags;
+    patch.vx = vx;
+    patch.vy = vy;
+    patch.width = width;
+    patch.height = height;
+    patch.hp = hp;
+    patch.custom[0] = c0;
+    patch.custom[1] = c1;
+    patch.custom[2] = c2;
+    patch.custom[3] = c3;
+    return ctx.world->QueueSetEntityPropsByUuid(ScriptEntityUuid{uuidHi, uuidLo}, patch).IsOk();
+}
+
+// --- Group 3: Presentation & Feedback ---
+[[nodiscard]] bool DecodeShapeKind(int32_t raw, ScriptShapeKind& out) noexcept {
+    if (raw == 0) {
+        out = ScriptShapeKind::Sprite;
+        return true;
+    }
+    if (raw == 1) {
+        out = ScriptShapeKind::SdfRect;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool DecodeBlendMode(int32_t raw, ScriptBlendMode& out) noexcept {
+    switch (raw) {
+        case 0: out = ScriptBlendMode::Alpha; return true;
+        case 1: out = ScriptBlendMode::Opaque; return true;
+        case 2: out = ScriptBlendMode::Additive; return true;
+        case 3: out = ScriptBlendMode::PremultipliedAlpha; return true;
+        case 4: out = ScriptBlendMode::Multiply; return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool DecodeSamplerMode(int32_t raw, ScriptSamplerMode& out) noexcept {
+    if (raw == 0) {
+        out = ScriptSamplerMode::Linear;
+        return true;
+    }
+    if (raw == 1) {
+        out = ScriptSamplerMode::Nearest;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool DecodeUiLayerMode(int32_t raw, UiLayerMode& out) noexcept {
+    switch (raw) {
+        case 0: out = UiLayerMode::Overlay; return true;
+        case 1: out = UiLayerMode::Modal; return true;
+        case 2: out = UiLayerMode::Exclusive; return true;
+        default: return false;
+    }
+}
+
+bool StageSpriteVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
+                               uint64_t textureAssetId, uint32_t atlasTileIndex, uint32_t colorRgba,
+                               int32_t shapeRaw, int32_t blendRaw, int32_t samplerRaw,
+                               float cornerRadius, uint32_t materialSlotId, float zOrder,
+                               int32_t sortLayer, bool visible) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptSpriteVisualDesc desc{};
+    if (!DecodeShapeKind(shapeRaw, desc.shape) || !DecodeBlendMode(blendRaw, desc.blend) ||
+        !DecodeSamplerMode(samplerRaw, desc.sampler)) {
+        ctx.world->LatchScriptFault(MakeScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum"));
+        return false;
+    }
+    desc.textureAssetId = textureAssetId;
+    desc.atlasTileIndex = atlasTileIndex;
+    desc.useExplicitUv = false;
+    desc.colorRgba = colorRgba;
+    desc.cornerRadius = cornerRadius;
+    desc.materialSlotId = materialSlotId;
+    desc.zOrder = zOrder;
+    desc.sortLayer = sortLayer;
+    desc.visible = visible;
+    return ctx.world->StageSpriteVisualByUuid(ScriptEntityUuid{uuidHi, uuidLo}, desc).IsOk();
+}
+
+bool StageSpriteUvVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
+                                 uint64_t textureAssetId, float u0, float v0, float u1, float v1,
+                                 uint32_t colorRgba, int32_t shapeRaw, int32_t blendRaw, int32_t samplerRaw,
+                                 float cornerRadius, uint32_t materialSlotId, float zOrder,
+                                 int32_t sortLayer, bool visible) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptSpriteVisualDesc desc{};
+    if (!DecodeShapeKind(shapeRaw, desc.shape) || !DecodeBlendMode(blendRaw, desc.blend) ||
+        !DecodeSamplerMode(samplerRaw, desc.sampler)) {
+        ctx.world->LatchScriptFault(MakeScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum"));
+        return false;
+    }
+    desc.textureAssetId = textureAssetId;
+    desc.u0 = u0;
+    desc.v0 = v0;
+    desc.u1 = u1;
+    desc.v1 = v1;
+    desc.useExplicitUv = true;
+    desc.colorRgba = colorRgba;
+    desc.cornerRadius = cornerRadius;
+    desc.materialSlotId = materialSlotId;
+    desc.zOrder = zOrder;
+    desc.sortLayer = sortLayer;
+    desc.visible = visible;
+    return ctx.world->StageSpriteVisualByUuid(ScriptEntityUuid{uuidHi, uuidLo}, desc).IsOk();
+}
+
+bool StageCameraRequestFn(ScriptWorldBridgeCtx& ctx, float x, float y, float zoom, float rotRad,
+                          bool setPos, bool setZoom, bool setRot, bool snapImmediate) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptCameraRequest req{};
+    req.x = x;
+    req.y = y;
+    req.zoom = zoom;
+    req.rotation = rotRad;
+    req.setPosition = setPos;
+    req.setZoom = setZoom;
+    req.setRotation = setRot;
+    req.snapImmediate = snapImmediate;
+    return ctx.world->StageCameraRequest(req).IsOk();
+}
+
+bool StageVfxEventFn(ScriptWorldBridgeCtx& ctx, uint64_t effectAssetId, uint64_t attachHi, uint64_t attachLo,
+                     float x, float y, float dirX, float dirY, uint32_t burstCount,
+                     uint32_t tintRgba, float scale) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptVfxEventRequest ev{};
+    ev.effectAssetId = effectAssetId;
+    ev.attachEntityUuid = ScriptEntityUuid{attachHi, attachLo};
+    ev.x = x;
+    ev.y = y;
+    ev.dirX = dirX;
+    ev.dirY = dirY;
+    ev.burstCount = burstCount;
+    ev.tintRgba = tintRgba;
+    ev.scale = scale;
+    return ctx.world->StageVfxEvent(ev).IsOk();
+}
+
+// --- Group 4: Persistent Instance Fields & UI / Locale ---
+uint64_t ScriptTypeGuidFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr ? ctx.world->ScriptTypeGuid() : 0u;
+}
+int64_t ReadFieldI64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, int64_t fallbackValue) {
+    if (ctx.world == nullptr) {
+        return fallbackValue;
+    }
+    Result<int64_t> res = ctx.world->ReadFieldI64(typeGuid, stableFieldId, fallbackValue);
+    return res.IsOk() ? res.Value() : fallbackValue;
+}
+bool WriteFieldI64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, int64_t value) {
+    return ctx.world != nullptr && ctx.world->WriteFieldI64(typeGuid, stableFieldId, value).IsOk();
+}
+double ReadFieldF64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, double fallbackValue) {
+    if (ctx.world == nullptr) {
+        return fallbackValue;
+    }
+    Result<double> res = ctx.world->ReadFieldF64(typeGuid, stableFieldId, fallbackValue);
+    return res.IsOk() ? res.Value() : fallbackValue;
+}
+bool WriteFieldF64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, double value) {
+    return ctx.world != nullptr && ctx.world->WriteFieldF64(typeGuid, stableFieldId, value).IsOk();
+}
+bool ReadFieldBoolFn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, bool fallbackValue) {
+    if (ctx.world == nullptr) {
+        return fallbackValue;
+    }
+    Result<bool> res = ctx.world->ReadFieldBool(typeGuid, stableFieldId, fallbackValue);
+    return res.IsOk() ? res.Value() : fallbackValue;
+}
+bool WriteFieldBoolFn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, bool value) {
+    return ctx.world != nullptr && ctx.world->WriteFieldBool(typeGuid, stableFieldId, value).IsOk();
+}
+
+bool StageUiBindI32Fn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, int32_t value) {
+    return ctx.world != nullptr && ctx.world->StageUiBindInt32(SafeView(modelName), SafeView(fieldName), value).IsOk();
+}
+bool StageUiBindF32Fn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, float value) {
+    return ctx.world != nullptr && ctx.world->StageUiBindFloat32(SafeView(modelName), SafeView(fieldName), value).IsOk();
+}
+bool StageUiBindBoolFn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, bool value) {
+    return ctx.world != nullptr && ctx.world->StageUiBindBool(SafeView(modelName), SafeView(fieldName), value).IsOk();
+}
+bool StageUiBindTextFn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, const char* utf8Text) {
+    return ctx.world != nullptr &&
+           ctx.world->StageUiBindText(SafeView(modelName), SafeView(fieldName), SafeView(utf8Text)).IsOk();
+}
+
+bool StageUiPushWindowFn(ScriptWorldBridgeCtx& ctx, int32_t layerModeRaw, const char* windowId,
+                         const char* rmlAsset, const char* styleAsset, const char* defaultFocusId,
+                         const char* backdropId, bool handleBack, bool closeOnBackdrop) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptUiWindowCommand cmd{};
+    if (!DecodeUiLayerMode(layerModeRaw, cmd.layerMode)) {
+        ctx.world->LatchScriptFault(MakeScriptError(ErrorCode::InvalidArgument, "invalid UI layer mode"));
+        return false;
+    }
+    cmd.kind = ScriptUiWindowCommandKind::Push;
+    cmd.windowId = SafeView(windowId);
+    cmd.rmlAssetOrContent = SafeView(rmlAsset);
+    cmd.styleAssetOrContent = SafeView(styleAsset);
+    cmd.defaultFocusElementId = SafeView(defaultFocusId);
+    cmd.backdropElementId = SafeView(backdropId);
+    cmd.isInlineRml = false;
+    cmd.isInlineStyle = false;
+    cmd.handleBackAction = handleBack;
+    cmd.closeOnBackdropClick = closeOnBackdrop;
+    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+}
+bool StageUiPopWindowFn(ScriptWorldBridgeCtx& ctx) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptUiWindowCommand cmd{};
+    cmd.kind = ScriptUiWindowCommandKind::Pop;
+    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+}
+bool StageUiCloseWindowFn(ScriptWorldBridgeCtx& ctx, const char* windowId) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptUiWindowCommand cmd{};
+    cmd.kind = ScriptUiWindowCommandKind::Close;
+    cmd.windowId = SafeView(windowId);
+    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+}
+bool StageUiPopToWindowFn(ScriptWorldBridgeCtx& ctx, const char* windowId) {
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    ScriptUiWindowCommand cmd{};
+    cmd.kind = ScriptUiWindowCommandKind::PopTo;
+    cmd.windowId = SafeView(windowId);
+    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+}
+
+bool StageLocaleSwitchFn(ScriptWorldBridgeCtx& ctx, const char* localeTag) {
+    return ctx.world != nullptr && ctx.world->StageLocaleSwitch(SafeView(localeTag)).IsOk();
+}
+char* ActiveLocaleTagFn(const ScriptWorldBridgeCtx& ctx, das::Context* dasCtx, das::LineInfoArg* at) {
+    return ctx.world != nullptr ? AllocDasString(dasCtx, at, ctx.world->ActiveLocaleTag()) : nullptr;
+}
+char* ResolveLocalizedTextFn(const ScriptWorldBridgeCtx& ctx, const char* locKey,
+                             das::Context* dasCtx, das::LineInfoArg* at) {
+    return ctx.world != nullptr ? AllocDasString(dasCtx, at, ctx.world->ResolveLocalizedText(SafeView(locKey))) : nullptr;
+}
+
+// --- Group 5: Level & Lifecycle + Error Latch ---
+bool RequestLevelSwitchFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLevelId, const char* targetSceneName) {
+    return ctx.world != nullptr &&
+           ctx.world->RequestLevelSwitch(targetLevelId, SafeView(targetSceneName)).IsOk();
+}
+bool RequestRestartFn(ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->RequestRestart().IsOk();
+}
+bool RequestSetPausedFn(ScriptWorldBridgeCtx& ctx, bool paused) {
+    return ctx.world != nullptr && ctx.world->RequestSetPaused(paused).IsOk();
+}
+bool HasPendingLifecycleRequestFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->HasPendingLifecycleRequest();
+}
+bool HasErrorLatchFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.world != nullptr && ctx.world->ErrorLatch().hasError;
+}
+
 class Module_NovaRuntime2D final : public das::Module {
 public:
     Module_NovaRuntime2D() : das::Module("nova_runtime2d") {
         das::ModuleLibrary lib(this);
         lib.addBuiltInModule();
         addAnnotation(new das::ManagedStructureAnnotation<ScriptStepCtx, false>("Runtime2DStepCtx", lib));
+        addAnnotation(new das::ManagedStructureAnnotation<ScriptWorldBridgeCtx, false>("Runtime2DWorldCtx", lib));
+
+        // Enum constants (1:1 with script_world_api.hpp).
+        das::addConstant<int32_t>(*this, "SCRIPT_SHAPE_SPRITE", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_SHAPE_SDF_RECT", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_BLEND_ALPHA", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_BLEND_OPAQUE", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_BLEND_ADDITIVE", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_BLEND_PREMUL", 3);
+        das::addConstant<int32_t>(*this, "SCRIPT_BLEND_MULTIPLY", 4);
+        das::addConstant<int32_t>(*this, "SCRIPT_SAMPLER_LINEAR", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_SAMPLER_NEAREST", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_LAYER_OVERLAY", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_LAYER_MODAL", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_LAYER_EXCLUSIVE", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_PUSH", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_POP", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_CLOSE", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_POP_TO", 3);
+
         const auto mod = das::SideEffects::modifyExternal;
         const auto rd = das::SideEffects::accessExternal;
+
+        // Legacy Runtime2DStepCtx API.
         das::addExtern<DAS_BIND_FUN(GetField)>(*this, lib, "get_field", rd, "GetField");
         das::addExtern<DAS_BIND_FUN(SetField)>(*this, lib, "set_field", mod, "SetField");
         das::addExtern<DAS_BIND_FUN(AddScore)>(*this, lib, "add_score", mod, "AddScore");
@@ -308,6 +1060,119 @@ public:
         das::addExtern<DAS_BIND_FUN(IsPrimaryPressed)>(*this, lib, "primary_pressed", rd, "IsPrimaryPressed");
         das::addExtern<DAS_BIND_FUN(IsSecondaryPressed)>(*this, lib, "secondary_pressed", rd, "IsSecondaryPressed");
         das::addExtern<DAS_BIND_FUN(IsUiActionClicked)>(*this, lib, "ui_action_clicked", rd, "IsUiActionClicked");
+
+        // Group 1: Step, Input Actions, Pointers, UI Action Events & Candidate RNG.
+        das::addExtern<DAS_BIND_FUN(WorldKeyFn)>(*this, lib, "world_key", rd, "WorldKeyFn");
+        das::addExtern<DAS_BIND_FUN(WorldSimTickFn)>(*this, lib, "world_sim_tick", rd, "WorldSimTickFn");
+        das::addExtern<DAS_BIND_FUN(WorldFixedDtFn)>(*this, lib, "world_fixed_dt", rd, "WorldFixedDtFn");
+        das::addExtern<DAS_BIND_FUN(WorldLevelIdFn)>(*this, lib, "world_level_id", rd, "WorldLevelIdFn");
+        das::addExtern<DAS_BIND_FUN(WorldScriptVersionFn)>(*this, lib, "world_script_version", rd, "WorldScriptVersionFn");
+        das::addExtern<DAS_BIND_FUN(WorldIsResetPhaseFn)>(*this, lib, "world_is_reset_phase", rd, "WorldIsResetPhaseFn");
+        das::addExtern<DAS_BIND_FUN(WorldIsPausedFn)>(*this, lib, "world_is_paused", rd, "WorldIsPausedFn");
+        das::addExtern<DAS_BIND_FUN(WorldViewportWidthFn)>(*this, lib, "world_viewport_width", rd, "WorldViewportWidthFn");
+        das::addExtern<DAS_BIND_FUN(WorldViewportHeightFn)>(*this, lib, "world_viewport_height", rd, "WorldViewportHeightFn");
+        das::addExtern<DAS_BIND_FUN(WorldDprFn)>(*this, lib, "world_dpr", rd, "WorldDprFn");
+
+        das::addExtern<DAS_BIND_FUN(ReadActionXFn)>(*this, lib, "read_action_x", rd, "ReadActionXFn");
+        das::addExtern<DAS_BIND_FUN(ReadActionYFn)>(*this, lib, "read_action_y", rd, "ReadActionYFn");
+        das::addExtern<DAS_BIND_FUN(ReadActionHeldFn)>(*this, lib, "read_action_held", rd, "ReadActionHeldFn");
+        das::addExtern<DAS_BIND_FUN(ReadActionJustPressedFn)>(*this, lib, "read_action_just_pressed", rd, "ReadActionJustPressedFn");
+        das::addExtern<DAS_BIND_FUN(ReadActionJustReleasedFn)>(*this, lib, "read_action_just_released", rd, "ReadActionJustReleasedFn");
+        das::addExtern<DAS_BIND_FUN(ReadActionBufferedFn)>(*this, lib, "read_action_buffered", rd, "ReadActionBufferedFn");
+        das::addExtern<DAS_BIND_FUN(IsKeyHeldFn)>(*this, lib, "is_key_held", rd, "IsKeyHeldFn");
+
+        das::addExtern<DAS_BIND_FUN(ActivePointerCountFn)>(*this, lib, "active_pointer_count", rd, "ActivePointerCountFn");
+        das::addExtern<DAS_BIND_FUN(PointerIdFn)>(*this, lib, "pointer_id", rd, "PointerIdFn");
+        das::addExtern<DAS_BIND_FUN(PointerLogicalXFn)>(*this, lib, "pointer_logical_x", rd, "PointerLogicalXFn");
+        das::addExtern<DAS_BIND_FUN(PointerLogicalYFn)>(*this, lib, "pointer_logical_y", rd, "PointerLogicalYFn");
+        das::addExtern<DAS_BIND_FUN(PointerWorldXFn)>(*this, lib, "pointer_world_x", rd, "PointerWorldXFn");
+        das::addExtern<DAS_BIND_FUN(PointerWorldYFn)>(*this, lib, "pointer_world_y", rd, "PointerWorldYFn");
+        das::addExtern<DAS_BIND_FUN(PointerWheelXFn)>(*this, lib, "pointer_wheel_x", rd, "PointerWheelXFn");
+        das::addExtern<DAS_BIND_FUN(PointerWheelYFn)>(*this, lib, "pointer_wheel_y", rd, "PointerWheelYFn");
+        das::addExtern<DAS_BIND_FUN(PointerPrimaryDownFn)>(*this, lib, "pointer_primary_down", rd, "PointerPrimaryDownFn");
+        das::addExtern<DAS_BIND_FUN(PointerPrimaryJustPressedFn)>(*this, lib, "pointer_primary_just_pressed", rd, "PointerPrimaryJustPressedFn");
+        das::addExtern<DAS_BIND_FUN(PointerSecondaryDownFn)>(*this, lib, "pointer_secondary_down", rd, "PointerSecondaryDownFn");
+        das::addExtern<DAS_BIND_FUN(PointerSecondaryJustPressedFn)>(*this, lib, "pointer_secondary_just_pressed", rd, "PointerSecondaryJustPressedFn");
+        das::addExtern<DAS_BIND_FUN(PointerMiddleDownFn)>(*this, lib, "pointer_middle_down", rd, "PointerMiddleDownFn");
+        das::addExtern<DAS_BIND_FUN(PointerHoveredFn)>(*this, lib, "pointer_hovered", rd, "PointerHoveredFn");
+        das::addExtern<DAS_BIND_FUN(PointerIsTouchFn)>(*this, lib, "pointer_is_touch", rd, "PointerIsTouchFn");
+        das::addExtern<DAS_BIND_FUN(PointerActiveFn)>(*this, lib, "pointer_active", rd, "PointerActiveFn");
+
+        das::addExtern<DAS_BIND_FUN(UiActionEventCountFn)>(*this, lib, "ui_action_event_count", rd, "UiActionEventCountFn");
+        das::addExtern<DAS_BIND_FUN(UiActionEventIdFn)>(*this, lib, "ui_action_event_id", rd, "UiActionEventIdFn");
+        das::addExtern<DAS_BIND_FUN(UiActionEventWindowFn)>(*this, lib, "ui_action_event_window", rd, "UiActionEventWindowFn");
+        das::addExtern<DAS_BIND_FUN(UiActionEventNameFn)>(*this, lib, "ui_action_event_name", rd, "UiActionEventNameFn");
+        das::addExtern<DAS_BIND_FUN(UiActionEventSourceFn)>(*this, lib, "ui_action_event_source", rd, "UiActionEventSourceFn");
+        das::addExtern<DAS_BIND_FUN(UiActionEventArgFn)>(*this, lib, "ui_action_event_arg", rd, "UiActionEventArgFn");
+
+        das::addExtern<DAS_BIND_FUN(NextRandomU32Fn)>(*this, lib, "next_random_u32", mod, "NextRandomU32Fn");
+        das::addExtern<DAS_BIND_FUN(NextRandomFloat01Fn)>(*this, lib, "next_random_float01", mod, "NextRandomFloat01Fn");
+        das::addExtern<DAS_BIND_FUN(CurrentRngStateFn)>(*this, lib, "current_rng_state", rd, "CurrentRngStateFn");
+
+        // Group 2: Scene & Entities.
+        das::addExtern<DAS_BIND_FUN(EntityCountFn)>(*this, lib, "entity_count", rd, "EntityCountFn");
+        das::addExtern<DAS_BIND_FUN(EntityCapacityFn)>(*this, lib, "entity_capacity", rd, "EntityCapacityFn");
+        das::addExtern<DAS_BIND_FUN(FindEntityIndexByUuidFn)>(*this, lib, "find_entity_index_by_uuid", rd, "FindEntityIndexByUuidFn");
+        das::addExtern<DAS_BIND_FUN(EntityUuidHiFn)>(*this, lib, "entity_uuid_hi", rd, "EntityUuidHiFn");
+        das::addExtern<DAS_BIND_FUN(EntityUuidLoFn)>(*this, lib, "entity_uuid_lo", rd, "EntityUuidLoFn");
+        das::addExtern<DAS_BIND_FUN(EntityParentUuidHiFn)>(*this, lib, "entity_parent_uuid_hi", rd, "EntityParentUuidHiFn");
+        das::addExtern<DAS_BIND_FUN(EntityParentUuidLoFn)>(*this, lib, "entity_parent_uuid_lo", rd, "EntityParentUuidLoFn");
+        das::addExtern<DAS_BIND_FUN(EntityKindFn)>(*this, lib, "entity_kind", rd, "EntityKindFn");
+        das::addExtern<DAS_BIND_FUN(EntityFlagsFn)>(*this, lib, "entity_flags", rd, "EntityFlagsFn");
+        das::addExtern<DAS_BIND_FUN(EntityLocalXFn)>(*this, lib, "entity_local_x", rd, "EntityLocalXFn");
+        das::addExtern<DAS_BIND_FUN(EntityLocalYFn)>(*this, lib, "entity_local_y", rd, "EntityLocalYFn");
+        das::addExtern<DAS_BIND_FUN(EntityLocalRotationFn)>(*this, lib, "entity_local_rotation", rd, "EntityLocalRotationFn");
+        das::addExtern<DAS_BIND_FUN(EntityLocalScaleXFn)>(*this, lib, "entity_local_scale_x", rd, "EntityLocalScaleXFn");
+        das::addExtern<DAS_BIND_FUN(EntityLocalScaleYFn)>(*this, lib, "entity_local_scale_y", rd, "EntityLocalScaleYFn");
+        das::addExtern<DAS_BIND_FUN(EntityWorldXFn)>(*this, lib, "entity_world_x", rd, "EntityWorldXFn");
+        das::addExtern<DAS_BIND_FUN(EntityWorldYFn)>(*this, lib, "entity_world_y", rd, "EntityWorldYFn");
+        das::addExtern<DAS_BIND_FUN(EntityWorldRotationFn)>(*this, lib, "entity_world_rotation", rd, "EntityWorldRotationFn");
+        das::addExtern<DAS_BIND_FUN(EntityVxFn)>(*this, lib, "entity_vx", rd, "EntityVxFn");
+        das::addExtern<DAS_BIND_FUN(EntityVyFn)>(*this, lib, "entity_vy", rd, "EntityVyFn");
+        das::addExtern<DAS_BIND_FUN(EntityWidthFn)>(*this, lib, "entity_width", rd, "EntityWidthFn");
+        das::addExtern<DAS_BIND_FUN(EntityHeightFn)>(*this, lib, "entity_height", rd, "EntityHeightFn");
+        das::addExtern<DAS_BIND_FUN(EntityHpFn)>(*this, lib, "entity_hp", rd, "EntityHpFn");
+        das::addExtern<DAS_BIND_FUN(EntityCustomFn)>(*this, lib, "entity_custom", rd, "EntityCustomFn");
+        das::addExtern<DAS_BIND_FUN(EntityAliveFn)>(*this, lib, "entity_alive", rd, "EntityAliveFn");
+
+        das::addExtern<DAS_BIND_FUN(QueueSpawnEntityFn)>(*this, lib, "queue_spawn_entity", mod, "QueueSpawnEntityFn");
+        das::addExtern<DAS_BIND_FUN(QueueDestroyEntityByUuidFn)>(*this, lib, "queue_destroy_entity_by_uuid", mod, "QueueDestroyEntityByUuidFn");
+        das::addExtern<DAS_BIND_FUN(QueueSetParentByUuidFn)>(*this, lib, "queue_set_parent_by_uuid", mod, "QueueSetParentByUuidFn");
+        das::addExtern<DAS_BIND_FUN(QueueSetLocalTransformByUuidFn)>(*this, lib, "queue_set_local_transform_by_uuid", mod, "QueueSetLocalTransformByUuidFn");
+        das::addExtern<DAS_BIND_FUN(QueueSetEntityPropsByUuidFn)>(*this, lib, "queue_set_entity_props_by_uuid", mod, "QueueSetEntityPropsByUuidFn");
+
+        // Group 3: Presentation & Feedback.
+        das::addExtern<DAS_BIND_FUN(StageSpriteVisualByUuidFn)>(*this, lib, "stage_sprite_visual_by_uuid", mod, "StageSpriteVisualByUuidFn");
+        das::addExtern<DAS_BIND_FUN(StageSpriteUvVisualByUuidFn)>(*this, lib, "stage_sprite_uv_visual_by_uuid", mod, "StageSpriteUvVisualByUuidFn");
+        das::addExtern<DAS_BIND_FUN(StageCameraRequestFn)>(*this, lib, "stage_camera_request", mod, "StageCameraRequestFn");
+        das::addExtern<DAS_BIND_FUN(StageVfxEventFn)>(*this, lib, "stage_vfx_event", mod, "StageVfxEventFn");
+
+        // Group 4: Persistent Instance Fields & UI / Locale.
+        das::addExtern<DAS_BIND_FUN(ScriptTypeGuidFn)>(*this, lib, "script_type_guid", rd, "ScriptTypeGuidFn");
+        das::addExtern<DAS_BIND_FUN(ReadFieldI64Fn)>(*this, lib, "read_field_i64", rd, "ReadFieldI64Fn");
+        das::addExtern<DAS_BIND_FUN(WriteFieldI64Fn)>(*this, lib, "write_field_i64", mod, "WriteFieldI64Fn");
+        das::addExtern<DAS_BIND_FUN(ReadFieldF64Fn)>(*this, lib, "read_field_f64", rd, "ReadFieldF64Fn");
+        das::addExtern<DAS_BIND_FUN(WriteFieldF64Fn)>(*this, lib, "write_field_f64", mod, "WriteFieldF64Fn");
+        das::addExtern<DAS_BIND_FUN(ReadFieldBoolFn)>(*this, lib, "read_field_bool", rd, "ReadFieldBoolFn");
+        das::addExtern<DAS_BIND_FUN(WriteFieldBoolFn)>(*this, lib, "write_field_bool", mod, "WriteFieldBoolFn");
+        das::addExtern<DAS_BIND_FUN(StageUiBindI32Fn)>(*this, lib, "stage_ui_bind_i32", mod, "StageUiBindI32Fn");
+        das::addExtern<DAS_BIND_FUN(StageUiBindF32Fn)>(*this, lib, "stage_ui_bind_f32", mod, "StageUiBindF32Fn");
+        das::addExtern<DAS_BIND_FUN(StageUiBindBoolFn)>(*this, lib, "stage_ui_bind_bool", mod, "StageUiBindBoolFn");
+        das::addExtern<DAS_BIND_FUN(StageUiBindTextFn)>(*this, lib, "stage_ui_bind_text", mod, "StageUiBindTextFn");
+        das::addExtern<DAS_BIND_FUN(StageUiPushWindowFn)>(*this, lib, "stage_ui_push_window", mod, "StageUiPushWindowFn");
+        das::addExtern<DAS_BIND_FUN(StageUiPopWindowFn)>(*this, lib, "stage_ui_pop_window", mod, "StageUiPopWindowFn");
+        das::addExtern<DAS_BIND_FUN(StageUiCloseWindowFn)>(*this, lib, "stage_ui_close_window", mod, "StageUiCloseWindowFn");
+        das::addExtern<DAS_BIND_FUN(StageUiPopToWindowFn)>(*this, lib, "stage_ui_pop_to_window", mod, "StageUiPopToWindowFn");
+        das::addExtern<DAS_BIND_FUN(StageLocaleSwitchFn)>(*this, lib, "stage_locale_switch", mod, "StageLocaleSwitchFn");
+        das::addExtern<DAS_BIND_FUN(ActiveLocaleTagFn)>(*this, lib, "active_locale_tag", rd, "ActiveLocaleTagFn");
+        das::addExtern<DAS_BIND_FUN(ResolveLocalizedTextFn)>(*this, lib, "resolve_localized_text", rd, "ResolveLocalizedTextFn");
+
+        // Group 5: Level & Lifecycle + Error Latch.
+        das::addExtern<DAS_BIND_FUN(RequestLevelSwitchFn)>(*this, lib, "request_level_switch", mod, "RequestLevelSwitchFn");
+        das::addExtern<DAS_BIND_FUN(RequestRestartFn)>(*this, lib, "request_restart", mod, "RequestRestartFn");
+        das::addExtern<DAS_BIND_FUN(RequestSetPausedFn)>(*this, lib, "request_set_paused", mod, "RequestSetPausedFn");
+        das::addExtern<DAS_BIND_FUN(HasPendingLifecycleRequestFn)>(*this, lib, "has_pending_lifecycle_request", rd, "HasPendingLifecycleRequestFn");
+        das::addExtern<DAS_BIND_FUN(HasErrorLatchFn)>(*this, lib, "has_error_latch", rd, "HasErrorLatchFn");
     }
 };
 
@@ -318,33 +1183,28 @@ REGISTER_MODULE(Module_NovaRuntime2D);
 namespace nova::runtime2d {
 namespace {
 
-thread_local uint32_t g_dasUsers = 0u;
+void InitRuntime2DDasCore() {
+    das::setDasRoot(".");
+    NEED_MODULE(Module_BuiltIn);
+    NEED_FUSION;
+}
 
-class DasRuntimeLease {
-public:
-    DasRuntimeLease() {
-        if (g_dasUsers == 0u) {
-            das::setDasRoot(".");
-            NEED_MODULE(Module_BuiltIn);
-            NEED_FUSION;
-            NEED_MODULE(Module_NovaRuntime2D);
-            das::Module::Initialize();
-        }
-        ++g_dasUsers;
+void RegisterRuntime2DModule() {
+    if (das::Module::require("nova_runtime2d") == nullptr) {
+        NEED_MODULE(Module_NovaRuntime2D);
     }
+}
 
-    ~DasRuntimeLease() {
-        if (--g_dasUsers == 0u) {
-            try {
-                das::Module::Shutdown();
-            } catch (...) {
-            }
-        }
+void FinalizeRuntime2DInit() {
+    das::Module::Initialize();
+}
+
+void ShutdownRuntime2DDas() {
+    try {
+        das::Module::Shutdown();
+    } catch (...) {
     }
-
-    DasRuntimeLease(const DasRuntimeLease&) = delete;
-    DasRuntimeLease& operator=(const DasRuntimeLease&) = delete;
-};
+}
 
 das::CodeOfPolicies MakeRuntimePolicies() {
     das::CodeOfPolicies policy;
@@ -369,6 +1229,7 @@ struct DasProgramCandidate {
     das::Context* context = nullptr;
     das::SimFunction* fnStep = nullptr;
     das::SimFunction* fnReset = nullptr;
+    bool isWorldContext = false;
     String sourceCopy;
     uint32_t version = 0u;
     bool hasSchema = false;
@@ -386,16 +1247,29 @@ struct DasProgramCandidate {
     DasProgramCandidate& operator=(const DasProgramCandidate&) = delete;
 };
 
-void ResetContextAfterFault(das::Context* ctx) noexcept {
-    if (ctx == nullptr) {
-        return;
+// The three void entry points copy outputs, staged commands and diagnostics into
+// host storage. Once the invocation unwinds, no script value is borrowed.
+struct InvocationCleanup {
+    DasProgramCandidate& candidate;
+
+    ~InvocationCleanup() noexcept {
+        das::Context* ctx = candidate.context;
+        if (ctx == nullptr || ctx->insideContext != 0u) {
+            return;
+        }
+        try {
+            ctx->clearException();
+            ctx->restart();
+            // In daScript 0.6.6 restart() only resets execution state. A program
+            // with persistent globals or initializers may still own heap values.
+            if (candidate.program && candidate.program->policies.no_global_variables &&
+                candidate.program->policies.no_init) {
+                ctx->restartHeaps();
+            }
+        } catch (...) {
+        }
     }
-    try {
-        ctx->clearException();
-        ctx->restart();
-    } catch (...) {
-    }
-}
+};
 
 [[nodiscard]] Result<void> StageFieldsForSchema(const ScriptFields& currentFields,
                                                 const ScriptFieldSchemaDesc& targetSchema,
@@ -445,7 +1319,8 @@ void ResetContextAfterFault(das::Context* ctx) noexcept {
 
 struct DasScriptHostImpl {
     AllocatorContext allocator{};
-    DasRuntimeLease lease;
+    // Constructed before active/prepared candidates so shutdown always runs after candidate destruction.
+    nova::dascript::DasRuntimeLease lease;
     DasProgramCandidate* active = nullptr;
     DasProgramCandidate* prepared = nullptr;
     uint32_t bindingFailures = 0u;
@@ -460,6 +1335,17 @@ struct DasScriptHostImpl {
         prepared = nullptr;
         delete active;
         active = nullptr;
+    }
+
+    Result<void> AcquireLease() noexcept {
+        try {
+            lease.Acquire(&InitRuntime2DDasCore, &RegisterRuntime2DModule, &FinalizeRuntime2DInit, &ShutdownRuntime2DDas);
+            return Result<void>::Success();
+        } catch (...) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "daScript runtime lease initialization failed");
+            return Result<void>::Failure(
+                MakeScriptError(ErrorCode::InternalError, "daScript runtime lease init failed", 1u));
+        }
     }
 
     Result<void> FieldCapacityFailure() noexcept {
@@ -584,26 +1470,48 @@ struct DasScriptHostImpl {
 
             bool stepUnique = false;
             das::SimFunction* stepFn = candidate->context->findFunction("on_step", stepUnique);
-            if (stepFn == nullptr || !stepUnique || stepFn->debugInfo == nullptr ||
-                !das::verifyCall<void, ScriptStepCtx&>(stepFn->debugInfo, candidate->group)) {
+            bool isWorldMode = false;
+            bool stepValid = false;
+            if (stepFn != nullptr && stepUnique && stepFn->debugInfo != nullptr) {
+                if (das::verifyCall<void, ScriptWorldBridgeCtx&>(stepFn->debugInfo, candidate->group)) {
+                    isWorldMode = true;
+                    stepValid = true;
+                } else if (das::verifyCall<void, ScriptStepCtx&>(stepFn->debugInfo, candidate->group)) {
+                    isWorldMode = false;
+                    stepValid = true;
+                }
+            }
+            if (!stepValid) {
                 delete candidate;
                 ++bindingFailures;
                 CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
-                                "missing or incompatible export on_step(var ctx: Runtime2DStepCtx)");
+                                "missing or incompatible export on_step(var world: Runtime2DWorldCtx | Runtime2DStepCtx)");
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::IncompatibleContent, "invalid on_step signature", 6u));
+            }
+            if (isReload && active != nullptr && isWorldMode != active->isWorldContext) {
+                delete candidate;
+                ++bindingFailures;
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
+                                "hot-reload cannot switch between Runtime2DStepCtx and Runtime2DWorldCtx");
+                return Result<DasProgramCandidate*>::Failure(
+                    MakeScriptError(ErrorCode::IncompatibleContent, "hot-reload script mode mismatch", 6u));
             }
 
             bool resetUnique = false;
             das::SimFunction* resetFn = candidate->context->findFunction("on_reset", resetUnique);
             das::SimFunction* resetAny = candidate->context->findFunction("on_reset");
             if (resetAny != nullptr) {
-                if (resetFn == nullptr || !resetUnique || resetFn->debugInfo == nullptr ||
-                    !das::verifyCall<void, ScriptStepCtx&>(resetFn->debugInfo, candidate->group)) {
+                const bool resetValid =
+                    resetFn != nullptr && resetUnique && resetFn->debugInfo != nullptr &&
+                    (isWorldMode ? das::verifyCall<void, ScriptWorldBridgeCtx&>(resetFn->debugInfo, candidate->group)
+                                 : das::verifyCall<void, ScriptStepCtx&>(resetFn->debugInfo, candidate->group));
+                if (!resetValid) {
                     delete candidate;
                     ++bindingFailures;
                     CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
-                                    "incompatible export on_reset(var ctx: Runtime2DStepCtx)");
+                                    isWorldMode ? "incompatible export on_reset(var world: Runtime2DWorldCtx)"
+                                                : "incompatible export on_reset(var ctx: Runtime2DStepCtx)");
                     return Result<DasProgramCandidate*>::Failure(
                         MakeScriptError(ErrorCode::IncompatibleContent, "invalid on_reset signature", 9u));
                 }
@@ -611,6 +1519,7 @@ struct DasScriptHostImpl {
 
             candidate->fnStep = stepFn;
             candidate->fnReset = resetFn;
+            candidate->isWorldContext = isWorldMode;
             candidate->version = isReload ? (activeVersion + 1u) : 1u;
             if (candidateSchema != nullptr) {
                 candidate->hasSchema = true;
@@ -648,6 +1557,47 @@ struct DasScriptHostImpl {
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
         return Result<void>::Success();
     }
+
+    Result<void> InvokeWorldEntry(das::SimFunction* fn, IScriptWorldContext& world, const char* opLabel) noexcept {
+        if (active == nullptr || active->context == nullptr || !active->isWorldContext) {
+            return Result<void>::Failure(
+                MakeScriptError(ErrorCode::InvalidState, "no active Runtime2DWorldCtx program", 40u));
+        }
+        if (fn == nullptr) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+            return Result<void>::Success();
+        }
+        ScriptWorldBridgeCtx bridgeCtx{};
+        bridgeCtx.world = &world;
+        bridgeCtx.stepInfo = world.StepInfo();
+        InvocationCleanup cleanup{*active};
+
+        try {
+            active->context->clearException();
+            vec4f arg = das::cast<ScriptWorldBridgeCtx*>::from(&bridgeCtx);
+            active->context->evalWithCatch(fn, &arg);
+            if (const char* exc = active->context->getException()) {
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
+                                exc[0] != '\0' ? exc : opLabel);
+                const Error err = MakeScriptError(ErrorCode::InvalidState, opLabel, 41u);
+                world.LatchScriptFault(err);
+                return Result<void>::Failure(err);
+            }
+        } catch (...) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "C++ exception during daScript world invocation");
+            const Error err = MakeScriptError(ErrorCode::InternalError, "daScript world exception", 42u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
+
+        const ScriptErrorLatch latch = world.ErrorLatch();
+        if (latch.hasError) {
+            CopyBoundedView(lastDiag, sizeof(lastDiag), latch.firstError.message);
+            return Result<void>::Failure(latch.firstError);
+        }
+        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+        return Result<void>::Success();
+    }
 };
 
 DasScriptHost2D::~DasScriptHost2D() {
@@ -665,6 +1615,11 @@ Result<void> DasScriptHost2D::Initialize(AllocatorContext allocator) noexcept {
     }
     m_allocator = allocator;
     m_impl = new (mem) DasScriptHostImpl(allocator);
+    Result<void> leaseRes = m_impl->AcquireLease();
+    if (leaseRes.IsErr()) {
+        Shutdown();
+        return leaseRes;
+    }
     return Result<void>::Success();
 }
 
@@ -679,6 +1634,36 @@ void DasScriptHost2D::Shutdown() noexcept {
 
 bool DasScriptHost2D::IsInitialized() const noexcept {
     return m_impl != nullptr;
+}
+
+bool DasScriptHost2D::SupportsWorldContext() const noexcept {
+    return IsWorldContextProgram();
+}
+
+bool DasScriptHost2D::IsWorldContextProgram() const noexcept {
+    return m_impl != nullptr && m_impl->active != nullptr && m_impl->active->isWorldContext;
+}
+
+Result<void> DasScriptHost2D::ResetWorld(IScriptWorldContext& world) noexcept {
+    if (m_impl == nullptr) {
+        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "DasScriptHost2D not initialized", 40u));
+    }
+    if (m_impl->active == nullptr || !m_impl->active->isWorldContext) {
+        return Result<void>::Failure(
+            MakeScriptError(ErrorCode::UnsupportedPlatform, "active script does not implement Runtime2DWorldCtx", 40u));
+    }
+    return m_impl->InvokeWorldEntry(m_impl->active->fnReset, world, "daScript world reset exception");
+}
+
+Result<void> DasScriptHost2D::StepWorld(IScriptWorldContext& world) noexcept {
+    if (m_impl == nullptr) {
+        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "DasScriptHost2D not initialized", 40u));
+    }
+    if (m_impl->active == nullptr || !m_impl->active->isWorldContext) {
+        return Result<void>::Failure(
+            MakeScriptError(ErrorCode::UnsupportedPlatform, "active script does not implement Runtime2DWorldCtx", 40u));
+    }
+    return m_impl->InvokeWorldEntry(m_impl->active->fnStep, world, "daScript world step exception");
 }
 
 Result<void> DasScriptHost2D::BindFieldSchema(const ScriptFieldSchemaDesc& candidateSchema) noexcept {
@@ -822,8 +1807,8 @@ Result<void> DasScriptHost2D::TryReload(StringView moduleName, StringView dasSou
 Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutput& out) noexcept {
     out = ScriptTickOutput{};
     if (m_impl == nullptr || m_impl->active == nullptr || m_impl->active->context == nullptr ||
-        m_impl->active->fnStep == nullptr) {
-        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "no active daScript program", 10u));
+        m_impl->active->fnStep == nullptr || m_impl->active->isWorldContext) {
+        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "no active legacy daScript program", 10u));
     }
 
     // Commit fields and output together only after script execution, schema, and capacity checks pass.
@@ -846,6 +1831,7 @@ Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutpu
     ctx.fields = &candidateFields;
     ctx.schema = m_impl->hasSchema ? &m_impl->schema : nullptr;
     ctx.out = &candidateOut;
+    InvocationCleanup cleanup{*m_impl->active};
 
     try {
         m_impl->active->context->clearException();
@@ -854,7 +1840,6 @@ Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutpu
         if (const char* exc = m_impl->active->context->getException()) {
             CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
                             exc[0] != '\0' ? exc : "daScript runtime exception");
-            ResetContextAfterFault(m_impl->active->context);
             out = ScriptTickOutput{};
             return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "daScript runtime exception", 11u));
         }
@@ -872,7 +1857,6 @@ Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutpu
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
         return Result<void>::Success();
     } catch (...) {
-        ResetContextAfterFault(m_impl->active->context);
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "C++ exception during daScript Step");
         out = ScriptTickOutput{};
         return Result<void>::Failure(MakeScriptError(ErrorCode::InternalError, "daScript step exception", 12u));
@@ -940,6 +1924,11 @@ Result<void> DasScriptHost2D::Reset() noexcept {
     if (m_impl == nullptr) {
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "DasScriptHost2D not initialized", 15u));
     }
+    if (m_impl->active != nullptr && m_impl->active->isWorldContext) {
+        m_impl->fields = ScriptFields{};
+        CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+        return Result<void>::Success();
+    }
     ScriptFields candidateFields{};
     if (m_impl->active != nullptr && m_impl->active->context != nullptr && m_impl->active->fnReset != nullptr) {
         ScriptTickOutput dummyOut{};
@@ -947,6 +1936,7 @@ Result<void> DasScriptHost2D::Reset() noexcept {
         ctx.fields = &candidateFields;
         ctx.schema = m_impl->hasSchema ? &m_impl->schema : nullptr;
         ctx.out = &dummyOut;
+        InvocationCleanup cleanup{*m_impl->active};
         try {
             m_impl->active->context->clearException();
             vec4f arg = das::cast<ScriptStepCtx*>::from(&ctx);
@@ -954,11 +1944,9 @@ Result<void> DasScriptHost2D::Reset() noexcept {
             if (const char* exc = m_impl->active->context->getException()) {
                 CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
                                 exc[0] != '\0' ? exc : "daScript reset exception");
-                ResetContextAfterFault(m_impl->active->context);
                 return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "daScript reset exception", 15u));
             }
         } catch (...) {
-            ResetContextAfterFault(m_impl->active->context);
             CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "C++ exception during daScript Reset");
             return Result<void>::Failure(MakeScriptError(ErrorCode::InternalError, "daScript reset C++ exception", 16u));
         }

@@ -212,8 +212,39 @@ void Case01PluralsInterpolationMalformed(AllocatorContext allocator, DigestRecor
         {"zh", 1, false, PluralCategory::Other},
         {"zh", 2, false, PluralCategory::Other},
         {"zh", 1, true, PluralCategory::Other},
+        {"ja", 0, false, PluralCategory::Other},
         {"ja", 1, false, PluralCategory::Other},
+        {"ja", 2, false, PluralCategory::Other},
+        {"ja", 1, true, PluralCategory::Other},
+        {"ko", 0, false, PluralCategory::Other},
         {"ko", 1, false, PluralCategory::Other},
+        {"ko", 2, false, PluralCategory::Other},
+        {"ko", 1, true, PluralCategory::Other},
+        // German cardinal & ordinal
+        {"de", 0, false, PluralCategory::Other},
+        {"de", 1, false, PluralCategory::One},
+        {"de", 2, false, PluralCategory::Other},
+        {"de", -1, false, PluralCategory::One},
+        {"de", 1, true, PluralCategory::Other},
+        // French cardinal (0..1 -> One, 1M -> Many) & ordinal (1 -> One)
+        {"fr", 0, false, PluralCategory::One},
+        {"fr", 1, false, PluralCategory::One},
+        {"fr", 2, false, PluralCategory::Other},
+        {"fr", 1000000, false, PluralCategory::Many},
+        {"fr", 1, true, PluralCategory::One},
+        {"fr", 2, true, PluralCategory::Other},
+        // Spanish cardinal (1 -> One, 1M -> Many) & ordinal
+        {"es", 0, false, PluralCategory::Other},
+        {"es", 1, false, PluralCategory::One},
+        {"es", 2, false, PluralCategory::Other},
+        {"es", 1000000, false, PluralCategory::Many},
+        {"es", 1, true, PluralCategory::Other},
+        // Portuguese cardinal (0..1 -> One, 1M -> Many) & ordinal
+        {"pt", 0, false, PluralCategory::One},
+        {"pt", 1, false, PluralCategory::One},
+        {"pt", 2, false, PluralCategory::Other},
+        {"pt", 1000000, false, PluralCategory::Many},
+        {"pt", 1, true, PluralCategory::Other},
         // Russian cardinal (4-class: one / few / many / other)
         {"ru", 0, false, PluralCategory::Many},
         {"ru", 1, false, PluralCategory::One},
@@ -375,16 +406,48 @@ void Case01PluralsInterpolationMalformed(AllocatorContext allocator, DigestRecor
         LOC_ERR(resHuge, ErrorCode::OutOfMemory);
     }
 
-    // Float passed to plural selector: 1.0 -> one, 2.5 -> other, NaN -> safely handled as 0 (other in en).
+    // Float passed to plural selector: decimal CLDR rules (1.0 -> one, 1.5 -> other in en/de/es/ru/ar, one in fr/pt).
     auto floatPlural = LOC_GET(CompiledMessage::Compile(
         allocator, StringView("{x, plural, one {single=#} other {multi=#}}")));
     {
         const LocArg f1[1] = {LocArg::FromFloat("x", 1.0)};
         LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("en", Span<const LocArg>(f1, 1), allocator)).View(), "single=1");
+        const LocArg f15[1] = {LocArg::FromFloat("x", 1.5)};
+        LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("en", Span<const LocArg>(f15, 1), allocator)).View(), "multi=1.5");
+        LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("de", Span<const LocArg>(f15, 1), allocator)).View(), "multi=1.5");
+        LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("es", Span<const LocArg>(f15, 1), allocator)).View(), "multi=1.5");
+        LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("fr", Span<const LocArg>(f15, 1), allocator)).View(), "single=1.5");
+        LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("pt", Span<const LocArg>(f15, 1), allocator)).View(), "single=1.5");
         const LocArg f2[1] = {LocArg::FromFloat("x", 2.5)};
         LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("en", Span<const LocArg>(f2, 1), allocator)).View(), "multi=2.5");
+        LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("fr", Span<const LocArg>(f2, 1), allocator)).View(), "multi=2.5");
         const LocArg fNan[1] = {LocArg::FromFloat("x", static_cast<double>(NAN))};
         LOC_TEXT(LOC_GET(floatPlural.FormatLanguage("en", Span<const LocArg>(fNan, 1), allocator)).View(), "multi=NaN");
+    }
+
+    // Exact match =N rules (integer, negative, decimal) take precedence over CLDR categories.
+    auto exactMsg = LOC_GET(CompiledMessage::Compile(
+        allocator,
+        StringView("{n, plural, =0 {zero-exact} =1 {one-exact} =-1 {neg-exact} =1.5 {half-exact} one {cat-one:#} other {cat-other:#}}")));
+    {
+        const LocArg a0[1] = {LocArg::FromInt("n", 0)};
+        const LocArg a1[1] = {LocArg::FromInt("n", 1)};
+        const LocArg a1f[1] = {LocArg::FromFloat("n", 1.0)};
+        const LocArg an1[1] = {LocArg::FromInt("n", -1)};
+        const LocArg a15[1] = {LocArg::FromFloat("n", 1.5)};
+        const LocArg a05[1] = {LocArg::FromFloat("n", 0.5)};
+        const LocArg a3[1] = {LocArg::FromInt("n", 3)};
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("en", Span<const LocArg>(a0, 1), allocator)).View(), "zero-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("fr", Span<const LocArg>(a0, 1), allocator)).View(), "zero-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("ar", Span<const LocArg>(a0, 1), allocator)).View(), "zero-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("en", Span<const LocArg>(a1, 1), allocator)).View(), "one-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("en", Span<const LocArg>(a1f, 1), allocator)).View(), "one-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("en", Span<const LocArg>(an1, 1), allocator)).View(), "neg-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("en", Span<const LocArg>(a15, 1), allocator)).View(), "half-exact");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("fr", Span<const LocArg>(a05, 1), allocator)).View(), "cat-one:0.5");
+        LOC_TEXT(LOC_GET(exactMsg.FormatLanguage("en", Span<const LocArg>(a3, 1), allocator)).View(), "cat-other:3");
+        digest.RecordText(StringView("exact_0"), "zero-exact");
+        digest.RecordText(StringView("exact_15"), "half-exact");
     }
 
     // 5. RML/HTML markup injection defense inside direct args, select, and plural branches.
@@ -485,7 +548,10 @@ void Case01PluralsInterpolationMalformed(AllocatorContext allocator, DigestRecor
         {"{n, selectordinal, one {#st}}", ErrorCode::InvalidArgument, 0},
         {"{g, select, m {he} f {she}}", ErrorCode::InvalidArgument, 0},
         {"{n, plural, single {#} other {#}}", ErrorCode::InvalidArgument, 0},
-        {"{n, plural, =0 {none} other {#}}", ErrorCode::InvalidEncoding, 0},
+        {"{n, plural, =abc {none} other {#}}", ErrorCode::InvalidEncoding, 0},
+        {"{n, plural, = {none} other {#}}", ErrorCode::InvalidEncoding, 0},
+        {"{n, plural, =1. {none} other {#}}", ErrorCode::InvalidEncoding, 0},
+        {"{n, plural, =0 {a} =0.0 {b} other {c}}", ErrorCode::InvalidArgument, 0},
         {"{n, plural, one {a} one {b} other {c}}", ErrorCode::InvalidArgument, 0},
         {"{g, select, m {a} m {b} other {c}}", ErrorCode::InvalidArgument, 0},
         {"{n, plural, other }", ErrorCode::InvalidEncoding, 0},
@@ -1703,6 +1769,24 @@ void Case04HotSwitch100RoundsStress(AllocatorContext allocator, DigestRecorder& 
     }
     LOC_CHECK(hotTable.Generation() == 91u); // 1 initial + 90 successful reloads
     digest.RecordU64(StringView("table_gen"), hotTable.Generation());
+
+    // Verify lifted StringTable capacity (> 128 entries: 200 entries loaded, queried, and formatted with 0 leaks).
+    {
+        String largeCsv(allocator);
+        LOC_CHECK(largeCsv.TryAppend("key,text,args,note\n"));
+        for (uint32_t i = 0; i < 200u; ++i) {
+            char row[64]{};
+            const int n = snprintf(row, sizeof(row), "item.%u,Entry #%u,,\n", i, i);
+            LOC_CHECK(n > 0 && static_cast<size_t>(n) < sizeof(row));
+            LOC_CHECK(largeCsv.TryAppend(StringView(row, static_cast<size_t>(n))));
+        }
+        auto largeTable = LOC_GET(StringTable::ParseCsv(allocator, largeCsv.View()));
+        LOC_CHECK(largeTable.Size() == 200u);
+        LOC_TEXT(largeTable.Find("item.0")->text.View(), "Entry #0");
+        LOC_TEXT(largeTable.Find("item.128")->text.View(), "Entry #128");
+        LOC_TEXT(largeTable.Find("item.199")->text.View(), "Entry #199");
+        digest.RecordU64(StringView("large_table_size"), largeTable.Size());
+    }
 }
 
 } // namespace

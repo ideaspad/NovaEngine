@@ -52,6 +52,7 @@ enum class PluralCategory : uint8_t { Zero = 0, One, Two, Few, Many, Other };
 [[nodiscard]] const char* PluralCategoryName(PluralCategory category) noexcept;
 [[nodiscard]] bool ParsePluralCategory(StringView name, PluralCategory& outCategory) noexcept;
 [[nodiscard]] PluralCategory SelectPluralCategory(StringView language, int64_t count, bool ordinal) noexcept;
+[[nodiscard]] PluralCategory SelectPluralCategoryDecimal(StringView language, double value, bool ordinal) noexcept;
 
 class CompiledMessage {
 public:
@@ -92,10 +93,14 @@ private:
         uint32_t branchCount = 0;
         ArgumentType argType = ArgumentType::Any;
     };
+    enum class BranchMatchKind : uint8_t { Key = 0, ExactInt, ExactDecimal };
     struct Branch {
         uint32_t keyStart = 0;
         uint32_t keyLength = 0;
         uint32_t firstNode = UINT32_MAX;
+        BranchMatchKind matchKind = BranchMatchKind::Key;
+        int64_t exactInt = 0;
+        double exactDouble = 0.0;
     };
     friend class MessageCompiler;
 

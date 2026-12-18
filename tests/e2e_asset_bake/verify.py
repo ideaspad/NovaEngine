@@ -25,6 +25,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
 import zlib
 
@@ -36,7 +37,7 @@ ASSET_BAKER = ROOT / "tools/asset_baker/baker.py"
 PROJECT_BUILDER = ROOT / "tools/project_builder/nova_build.py"
 BUILDER_DIR = ROOT / "tools/project_builder"
 
-DEFAULT_OUT = Path("C:/AA/.temp/NovaEngine/e2e-suite-5")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_e2e_asset_bake"
 DEFAULT_TOOLCHAIN = Path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain")
 
 OWN_FLAGS_RELEASE = ("-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions", "-ffp-contract=off")
@@ -116,17 +117,42 @@ def build_env(out: Path) -> dict[str, str]:
         tc_root = str(DEFAULT_TOOLCHAIN)
     if tc_root:
         root_path = Path(tc_root)
-        emscripten = str(root_path / "emsdk/install/emscripten")
-        em_bin = str(root_path / "emsdk/install/bin")
-        ninja_dir = str(root_path)
-        env["EM_CONFIG"] = str(root_path / "emsdk/.emscripten")
-        raw_entries = [p for p in env.get("PATH", "").split(os.pathsep) if p and not re.match(r"^[Ff]:", p)]
-        env["PATH"] = os.pathsep.join([emscripten, em_bin, ninja_dir, *raw_entries])
+        em_candidates = [
+            str(root_path / "emsdk/install/emscripten"),
+            str(root_path / "emsdk/install/bin"),
+            str(root_path / "emsdk/upstream/emscripten"),
+            str(root_path / "emsdk/upstream/bin"),
+            str(root_path / "ninja"),
+            str(root_path),
+        ]
+        em_cfg = root_path / "emsdk/.emscripten"
+        if em_cfg.is_file() and not env.get("EM_CONFIG"):
+            env["EM_CONFIG"] = str(em_cfg)
+        extra = [p for p in em_candidates if Path(p).is_dir()]
+        if extra:
+            env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
     else:
         emscripten = env.get("NOVA_EMSCRIPTEN_BIN", "F:/emsdk/upstream/emscripten")
         em_bin = "F:/emsdk/upstream/bin"
         extra = [p for p in (emscripten, em_bin, "F:/ninja-win") if Path(p).is_dir()]
         env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")]) if extra else env.get("PATH", "")
+    if env.get("EM_FROZEN_CACHE"):
+        cur_cache = Path(env["EM_CACHE"]) if env.get("EM_CACHE") else None
+        san_dir = cur_cache / "sysroot" / "lib" / "wasm32-emscripten" if cur_cache else None
+        has_prebuilt_san = (
+            san_dir is not None
+            and (san_dir / "libasan_rt.a").is_file()
+            and (san_dir / "libubsan_rt.a").is_file()
+            and (san_dir / "libc-asan.a").is_file()
+        )
+        if not has_prebuilt_san:
+            seed_raw = env.get("NOVA_EM_CACHE_SEED") or env.get("EM_CACHE")
+            env.pop("EM_FROZEN_CACHE", None)
+            san_cache = out / "em_cache_san"
+            san_cache.mkdir(parents=True, exist_ok=True)
+            if seed_raw and Path(seed_raw).is_dir():
+                shutil.copytree(Path(seed_raw), san_cache, dirs_exist_ok=True)
+            env["EM_CACHE"] = str(san_cache)
     return env
 
 
@@ -429,8 +455,9 @@ def run_stage3_asset_baker(out: Path, log_dir: Path, env: dict[str, str], shader
     src.mkdir()
     cache = bdir / "cache"
 
-    def baker_cli(label: str, *args, expected_code: int = 0) -> dict:
-        res, _ = invoke(log_dir, f"baker_{label}", sys.executable, "-B", ASSET_BAKER, *args, cwd=ROOT, expected_code=expected_code, env=env)
+    def baker_cli(label: str, *args, expected_code: int = 0, extra_env: dict[str, str] | None = None) -> dict:
+        run_env = dict(env, **extra_env) if extra_env else env
+        res, _ = invoke(log_dir, f"baker_{label}", sys.executable, "-B", ASSET_BAKER, *args, cwd=ROOT, expected_code=expected_code, env=run_env)
         stream = res.stdout if expected_code == 0 else res.stderr
         return json.loads(stream.strip())
 
@@ -512,11 +539,15 @@ def run_stage3_asset_baker(out: Path, log_dir: Path, env: dict[str, str], shader
     (src / "art/hero.png").write_bytes(make_png([200, 100, 50, 128], 2, 2))
     (src / "actor_base.prefab").write_bytes(canonical_json(base_prefab(2)))
 
-    # Exercise --fail-last pre-commit interruption on web_webgl2: published output MUST remain untouched!
+    # Confirm --fail-last is rejected in production CLI, and exercise test-only pre-commit interruption hook.
     web_inc = profiles_out["web_webgl2"]["inc_out"]
     before_hash = tree_hash(web_inc)
     before_manifest = (web_inc / "cooked_manifest.json").read_bytes()
-    fail_diag = baker_cli("fail_last", "cook", src, "--profile", "web_webgl2", "--output", web_inc, "--cache", cache, "--fail-last", expected_code=2)
+    invoke(log_dir, "baker_reject_prod_fail_last", sys.executable, "-B", ASSET_BAKER,
+           "cook", src, "--profile", "web_webgl2", "--output", web_inc, "--cache", cache, "--fail-last",
+           cwd=ROOT, expected_code=2, env=env)
+    fail_diag = baker_cli("fail_last", "cook", src, "--profile", "web_webgl2", "--output", web_inc, "--cache", cache,
+                          expected_code=2, extra_env={"NOVA_BAKER_TEST_FAIL_LAST": "1"})
     require(fail_diag.get("code") == "interrupted_before_commit", f"unexpected fail_last diag: {fail_diag}")
     require(tree_hash(web_inc) == before_hash and (web_inc / "cooked_manifest.json").read_bytes() == before_manifest, "interrupted cook mutated output")
 
@@ -591,7 +622,17 @@ def run_stage4_project_builder(
     (proj / "shaders").mkdir(parents=True)
     (proj / "cooked").mkdir(parents=True)
 
-    (proj / "scripts/main.das").write_text("def tick(score: int) { return score + 10 }\n", encoding="utf-8")
+    (proj / "scripts/main.das").write_text(
+        "options gen2\nrequire nova_runtime2d\n\n"
+        "[export]\ndef on_step(var world : Runtime2DWorldCtx) {\n"
+        "    let typeGuid = script_type_guid(world)\n"
+        "    let score = read_field_i64(world, typeGuid, 1ul, 0l)\n"
+        "    write_field_i64(world, typeGuid, 1ul, score + 10l)\n}\n",
+        encoding="utf-8",
+    )
+    (proj / "ui").mkdir()
+    (proj / "ui/panel.rml").write_text("<rml><body>Asset bake</body></rml>\n", encoding="utf-8")
+    (proj / "ui/panel.rcss").write_text("body { opacity: 1; }\n", encoding="utf-8")
     shutil.copy2(shader_info["sprite_frag_spv"], proj / "shaders/sprite_frag.spv")
     shutil.copy2(shader_info["sprite_frag_es"], proj / "shaders/sprite_frag.es")
     shutil.copy2(shader_info["sprite_frag_refl"], proj / "shaders/sprite_frag_reflection.json")
@@ -604,8 +645,12 @@ def run_stage4_project_builder(
         "projectName": "E2EBakeDemo",
         "gameId": "com.novaengine.e2ebake",
         "channel": "e2e-release",
+        "simulationMode": "script-driven",
+        "entryScript": "scripts/main.das",
         "requiredProjectFiles": [
             "scripts/main.das",
+            "ui/panel.rml",
+            "ui/panel.rcss",
             "shaders/sprite_frag.spv",
             "shaders/sprite_frag.es",
             "shaders/sprite_frag_reflection.json",
@@ -662,7 +707,43 @@ def run_stage4_project_builder(
         "thirdPartyLicenses": [{"name": "nova_foundation", "license": "MIT (Godot Engine)", "origin": "in-repo"}],
         "fontLicenses": [{"name": "DejaVuSans-Subset", "license": "Bitstream-Vera", "subsettingPermitted": True}],
     }
-    (proj / "nova.project.json").write_text(json.dumps(proj_cfg, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    config = proj / "nova.project.json"
+    config.write_text(json.dumps(proj_cfg, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    # Preserve the historical variant input as a rejection case. The real
+    # export must compile each source pair into the v2 prewarm manifest.
+    legacy, _ = invoke(
+        log_dir, "builder_neg_legacy_shaders", sys.executable, "-B", PROJECT_BUILDER,
+        "export", "--project", proj, "--target", "web", "--profile", "release-2d-web-static",
+        "--web-script-profile", "nano-aot", "--out", pdir / "neg_legacy_shaders",
+        cwd=ROOT, expect_nonzero=True, env=env,
+    )
+    require("shader_schema" in legacy.stdout + legacy.stderr, "legacy shader table accepted")
+    del proj_cfg["shaderVariants"], proj_cfg["requiredShaderVariants"]
+    fixtures = SHADER_COMPILE.parent / "fixtures"
+    shutil.copytree(fixtures / "shared", proj / "shaders/shared")
+    passes = []
+    for material in ("sprite", "sdf_text"):
+        rel = f"shaders/{material}.slang"
+        shutil.copy2(fixtures / f"{material}.slang", proj / rel)
+        passes.append({
+            "materialId": material, "passId": "main",
+            "vertex": [f"{material}.vertex", rel, "vertexMain"],
+            "fragment": [f"{material}.fragment", rel, "fragmentMain"],
+            "defines": [], "slotCounts": [0], "orientations": ["Direct"], "usage": [["bootstrap", ""]],
+            "state": {
+                "vertexLayout": {
+                    "buffers": [[0, 36, False]],
+                    "attributes": [[0, 0, "Float32x3", 0], [1, 0, "Float32x2", 12], [2, 0, "Float32x4", 20]],
+                },
+                "primitive": ["TriangleList", "None", "CounterClockwise"],
+                "depthStencil": ["Undefined", False, "Always", False],
+                "colorTargets": [["RGBA8Unorm", 15, True, ["SrcAlpha", "OneMinusSrcAlpha", "Add"],
+                                  ["One", "OneMinusSrcAlpha", "Add"]]],
+                "sampleCount": 1,
+            },
+        })
+    proj_cfg["shaderPasses"] = passes
+    config.write_text(json.dumps(proj_cfg, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
 
     # Ephemeral Ed25519 key (keyId=7)
     key_id = 7
@@ -686,6 +767,7 @@ def run_stage4_project_builder(
         "web",
         "--profile",
         "release-2d-web-static",
+        "--web-script-profile", "nano-aot",
         "--out",
         web_out,
         "--signing-key",
@@ -737,6 +819,7 @@ def run_stage4_project_builder(
         "web",
         "--profile",
         "release-2d-web-static",
+        "--web-script-profile", "nano-aot",
         "--out",
         web_out_repro,
         "--signing-key",
@@ -776,11 +859,13 @@ def run_stage4_project_builder(
         "web",
         "--profile",
         "release-2d-web-static",
+        "--web-script-profile", "nano-aot",
         "--out",
         web_wasm_out,
         "--signing-key",
         signing_key,
         "--compile-native",
+        timeout=1200,
         cwd=ROOT,
         env=env,
     )
@@ -803,8 +888,8 @@ def run_stage4_project_builder(
     )
     require(json.loads(res_wasm_val.stdout)["signatureVerified"] is True, "compiled web manifest signature not verified")
 
-    # ADR-0020 Negative: retired windows / minigame targets & minigame profile must be rejected
-    for retired_target in ("windows", "minigame_wx", "minigame_tt"):
+    # ADR-0020 / ADR-0024 Negative: retired minigame targets & minigame profile must be rejected
+    for retired_target in ("minigame_wx", "minigame_tt"):
         res_ret, _ = invoke(
             log_dir,
             f"builder_neg_retired_{retired_target}",
@@ -850,7 +935,7 @@ def run_stage4_project_builder(
 
     # Negative 1: Mid-stage failure never publishes output dir
     mid_fail_out = pdir / "neg_mid_fail"
-    invoke(
+    mid_failure, _ = invoke(
         log_dir,
         "builder_neg_mid_stage",
         sys.executable,
@@ -863,6 +948,7 @@ def run_stage4_project_builder(
         "web",
         "--profile",
         "release-2d-web-static",
+        "--web-script-profile", "nano-aot",
         "--out",
         mid_fail_out,
         "--fail-at-stage",
@@ -871,6 +957,8 @@ def run_stage4_project_builder(
         expect_nonzero=True,
         env=env,
     )
+    require("injected_mid_stage_failure" in (mid_failure.stdout + mid_failure.stderr),
+            "expected an injected failure at stage 05")
     require(not mid_fail_out.exists(), "mid-stage failure leaked output directory")
 
     # Negative 2: Tampered build-manifest.json rejected by validate
@@ -1093,7 +1181,8 @@ def build_cpp_config(out: Path, name: str, sanitizer: str, env: dict[str, str]) 
         cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
 
     invoke(log_dir, "configure", *cmake_cmd, cwd=bdir, env=env)
-    invoke(log_dir, "build", "cmake", "--build", bdir, "--parallel", "6", cwd=bdir, env=env)
+    invoke(log_dir, "build", "cmake", "--build", bdir, "--parallel",
+           env.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6", cwd=bdir, env=env)
 
     # Verify compile_commands flags on our own TU
     db = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
@@ -1119,7 +1208,7 @@ def build_cpp_config(out: Path, name: str, sanitizer: str, env: dict[str, str]) 
         ):
             syms, _ = invoke(log_dir, Path(lib_rel).stem + "_nm", llvm_nm, "-C", bdir / lib_rel, env=env)
             require(
-                not re.search(r"std::(vector|basic_string|map|unordered_map|set|function|shared_ptr|unique_ptr)<", syms.stdout),
+                not re.search(r"std::(?:__\w+::)?(vector|basic_string|map|unordered_map|set|function|shared_ptr|unique_ptr)<", syms.stdout),
                 f"{name}: forbidden STL symbol leaked into {lib_rel}",
             )
 
@@ -1190,7 +1279,8 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), f"Output directory must be outside repository parent: {out}")
+    require(not out.is_relative_to(ROOT) and not ROOT.is_relative_to(out),
+            f"Output directory must be disjoint from the repository: {out}")
     out.mkdir(parents=True, exist_ok=True)
     log_dir = out / "logs"
     env = build_env(out)

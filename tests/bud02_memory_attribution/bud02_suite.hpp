@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <utility>
 
 #include "asset.hpp"
 #include "batcher2d.hpp"
@@ -15,8 +16,10 @@
 #include "device/device_base.hpp"
 #include "draw_types.hpp"
 #include "graphics2d.hpp"
+#include "hydration.hpp"
 #include "memory_pressure.hpp"
 #include "ui.hpp"
+#include "world/world.hpp"
 
 namespace nova::bud02 {
 
@@ -156,7 +159,6 @@ struct ShaderPack {
     Span<const uint8_t> meshFs{};
     const char* entryVs = "main";
     const char* entryFs = "main";
-    bool flipV = false;
 };
 
 struct BackendHostHooks {
@@ -460,12 +462,10 @@ template <class T>
 }
 
 struct ViewportUboData {
-    float invHalfW = 0.0f;
-    float invHalfH = 0.0f;
-    float flipV = 0.0f;
-    float pad = 0.0f;
+    float x[4]{};
+    float y[4]{};
 };
-static_assert(sizeof(ViewportUboData) == 16u);
+static_assert(sizeof(ViewportUboData) == 32u);
 
 // Minimal real GPU 2D renderer consuming engine/rendering/renderer_2d (Graphics2D + Batcher2D)
 // and engine/ui (UiSystem / RmlUi) on WebGL2.
@@ -475,7 +475,6 @@ public:
                                           const ShaderPack& shaders) noexcept {
         m_alloc = renderAlloc;
         m_device = &device;
-        m_flipV = shaders.flipV;
 
         Result<void> step = m_graphics.Initialize(renderAlloc, 64u, 2048u, 4096u);
         if (step.IsOk()) {
@@ -649,10 +648,10 @@ public:
             step = TakeHandle(device.CreateBuffer(bd), m_viewportUbo);
         }
         if (step.IsOk()) {
-            ViewportUboData vp{};
-            vp.invHalfW = 2.0f / static_cast<float>(kTargetWidth);
-            vp.invHalfH = 2.0f / static_cast<float>(kTargetHeight);
-            vp.flipV = m_flipV ? 1.0f : 0.0f;
+            // Match Runtime2D's two std140 screen projection rows. Uploaded textures
+            // already use the engine's UV orientation, so the flip flag stays zero.
+            const ViewportUboData vp{{2.0f / static_cast<float>(kTargetWidth), 0.0f, -1.0f, 0.0f},
+                                     {0.0f, -2.0f / static_cast<float>(kTargetHeight), 1.0f, 0.0f}};
             step = device.WriteBuffer(m_viewportUbo, 0u,
                                       Span<const uint8_t>(reinterpret_cast<const uint8_t*>(&vp), sizeof(vp)));
         }
@@ -1030,7 +1029,6 @@ public:
 private:
     AllocatorContext m_alloc{};
     rhi::IDevice* m_device = nullptr;
-    bool m_flipV = false;
     bool m_initialized = false;
 
     render::Graphics2D m_graphics;
@@ -1222,6 +1220,36 @@ struct BundleGpuExtra {
     }
 };
 
+// WP-06 keeps the scene and GPU bridge outside nova_asset. Own them in the
+// measured bundle domain, with leases released before the manager is retired.
+class BundleMount {
+public:
+    BundleMount(AllocatorContext allocator, asset::Domain domain, asset::Manifest&& manifest) noexcept
+        : registry(std::move(manifest)), world(domain.world, allocator), assets(allocator, domain),
+          visual(allocator, assets), bindings(allocator) {}
+
+    const asset::Manifest& Registry() const noexcept { return registry; }
+    SceneWorld& World() noexcept { return world; }
+    asset::AssetManager& Assets() noexcept { return assets; }
+    asset::Hydration& Visual() noexcept { return visual; }
+    const asset::ReadLease* Binding(asset::AssetGUID guid) const noexcept {
+        for (const auto& lease : bindings) {
+            if (lease && lease.Ticket().key.guid == guid) {
+                return &lease;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    friend class BundleSwitch;
+    asset::Manifest registry;
+    SceneWorld world;
+    asset::AssetManager assets;
+    asset::Hydration visual;
+    Array<asset::ReadLease> bindings;
+};
+
 struct Bud02BinderContext {
     rhi::IDevice* device = nullptr;
     const BundlePayloads* payloads = nullptr;
@@ -1231,7 +1259,7 @@ struct Bud02BinderContext {
     uint32_t visited = 0;
 
     template <class T>
-    static Result<asset::ReadLease> LoadPublishAcquire(asset::Mount& mount, const asset::BundleEntry& entry,
+    static Result<asset::ReadLease> LoadPublishAcquire(BundleMount& mount, const asset::BundleEntry& entry,
                                                        Span<const uint8_t> bytes) noexcept {
         auto req = mount.Assets().Load<T>(entry.key, MakeContent(1u, bytes));
         if (!req) {
@@ -1249,37 +1277,35 @@ struct Bud02BinderContext {
         return mount.Assets().Acquire(req.Value().handle);
     }
 
-    static Result<asset::ReadLease> Bind(void* rawCtx, asset::Mount& mount,
-                                         const asset::BundleEntry& entry) noexcept {
-        auto& ctx = *static_cast<Bud02BinderContext*>(rawCtx);
-        ++ctx.visited;
+    Result<asset::ReadLease> Bind(BundleMount& mount, const asset::BundleEntry& entry) noexcept {
+        ++visited;
 
-        if (ctx.stagingScratchBytes > 0u && ctx.activeStaging != nullptr && ctx.activeStaging->IsEmpty()) {
-            if (!ctx.activeStaging->Reserve(ctx.stagingScratchBytes)) {
+        if (stagingScratchBytes > 0u && activeStaging != nullptr && activeStaging->IsEmpty()) {
+            if (!activeStaging->Reserve(stagingScratchBytes)) {
                 return Error{ErrorCode::OutOfMemory, "Bud02", "staging scratch oom"};
             }
-            for (size_t i = 0; i < ctx.stagingScratchBytes; ++i) {
-                if (!ctx.activeStaging->TryPushBack(static_cast<uint8_t>((i * 19u + ctx.visited) & 0xffu))) {
+            for (size_t i = 0; i < stagingScratchBytes; ++i) {
+                if (!activeStaging->TryPushBack(static_cast<uint8_t>((i * 19u + visited) & 0xffu))) {
                     return Error{ErrorCode::OutOfMemory, "Bud02", "staging fill oom"};
                 }
             }
         }
 
         if (entry.key.guid == kGuidCfg) {
-            return LoadPublishAcquire<asset::Blob>(mount, entry, ctx.payloads->cfg.AsSpan());
+            return LoadPublishAcquire<asset::Blob>(mount, entry, payloads->cfg.AsSpan());
         }
         if (entry.key.guid == kGuidLargeBlob) {
-            return LoadPublishAcquire<asset::Blob>(mount, entry, ctx.payloads->largeBlob.AsSpan());
+            return LoadPublishAcquire<asset::Blob>(mount, entry, payloads->largeBlob.AsSpan());
         }
         if (entry.key.guid == kGuidScript) {
-            return LoadPublishAcquire<asset::Script>(mount, entry, ctx.payloads->script.AsSpan());
+            return LoadPublishAcquire<asset::Script>(mount, entry, payloads->script.AsSpan());
         }
         if (entry.key.guid == kGuidTexture) {
-            auto rebuilt = mount.Visual().Rebuild(*ctx.device);
+            auto rebuilt = mount.Visual().Rebuild(*device);
             if (!rebuilt) {
                 return rebuilt.GetError();
             }
-            const Span<const uint8_t> texBytes = ctx.payloads->texture.AsSpan();
+            const Span<const uint8_t> texBytes = payloads->texture.AsSpan();
             auto pending = mount.Visual().RequestTexture(entry.key, MakeContent(1u, texBytes));
             if (!pending) {
                 return pending.GetError();
@@ -1296,7 +1322,7 @@ struct Bud02BinderContext {
             return mount.Assets().Acquire(pending.Value().request.handle);
         }
         if (entry.key.guid == kGuidPreload) {
-            return LoadPublishAcquire<asset::Blob>(mount, entry, ctx.payloads->preload.AsSpan());
+            return LoadPublishAcquire<asset::Blob>(mount, entry, payloads->preload.AsSpan());
         }
         if (entry.key.guid == kGuidScene) {
             const bool isAlpha = (mount.Registry().GameId() == StringView("game.alpha"));
@@ -1319,34 +1345,104 @@ struct Bud02BinderContext {
             if (!refreshed) {
                 return refreshed.GetError();
             }
-            return LoadPublishAcquire<asset::Scene>(mount, entry, ctx.payloads->scene.AsSpan());
+            return LoadPublishAcquire<asset::Scene>(mount, entry, payloads->scene.AsSpan());
         }
         return Error{ErrorCode::IncompatibleContent, "Bud02", "unknown guid"};
     }
 
-    static Result<void> Finalize(void* rawCtx, asset::Mount& mount) noexcept {
-        auto& ctx = *static_cast<Bud02BinderContext*>(rawCtx);
+    Result<void> Finalize(BundleMount& mount) noexcept {
         auto ticket = mount.Visual().Upload();
         if (!ticket) {
             return ticket.GetError();
         }
-        auto waited = ctx.device->WaitIdle();
+        auto waited = device->WaitIdle();
         if (!waited) {
             return waited.GetError();
         }
-        ctx.device->Poll();
-        ctx.device->CollectGarbage();
+        device->Poll();
+        device->CollectGarbage();
         auto finished = mount.Visual().Finish(ticket.Value());
         if (!finished) {
             return finished.GetError();
         }
-        if (!ctx.holdScratchThroughFinalize && ctx.activeStaging != nullptr) {
-            ctx.activeStaging->Reset();
+        if (!holdScratchThroughFinalize && activeStaging != nullptr) {
+            activeStaging->Reset();
         }
         return Result<void>::Success();
     }
+};
 
-    asset::Binder Hooks() noexcept { return asset::Binder{this, &Bind, &Finalize}; }
+// Keep a bound candidate separate until the T3 sample. Only AtomicCommit
+// retires the active mount, after which retained ReadLeases still own their data.
+class BundleSwitch {
+public:
+    BundleSwitch(AllocatorContext allocator, uint64_t session) noexcept : m_allocator(allocator), m_session(session) {}
+
+    BundleMount* Active() const noexcept { return m_active.Get(); }
+    void Rollback() noexcept {
+        m_candidate.Reset();
+        m_bound = false;
+    }
+
+    [[nodiscard]] Result<void> Prepare(StringView json) noexcept {
+        Rollback();
+        auto manifest = asset::Manifest::Parse(m_allocator, json, false);
+        if (!manifest) {
+            return manifest.GetError();
+        }
+        const uint16_t slot = ++m_epoch;
+        const asset::Domain domain{m_session, slot, PackWorld(slot, 1u)};
+        auto candidate = MakeUnique<BundleMount>(m_allocator, m_allocator, domain, std::move(manifest.Value()));
+        if (!candidate || !candidate->Assets().IsValid()) {
+            return Error{ErrorCode::OutOfMemory, "Bud02", "mount allocation"};
+        }
+        auto initialized = candidate->World().Initialize();
+        if (!initialized) {
+            return initialized.GetError();
+        }
+        m_candidate = std::move(candidate);
+        return {};
+    }
+
+    [[nodiscard]] Result<void> Bind(Bud02BinderContext& ctx) noexcept {
+        if (!m_candidate || m_bound) {
+            return Error{ErrorCode::InvalidState, "Bud02", "no prepared candidate"};
+        }
+        const auto& registry = m_candidate->Registry();
+        auto& bindings = m_candidate->bindings;
+        if (!bindings.Reserve(registry.Closure().Size())) {
+            return Error{ErrorCode::OutOfMemory, "Bud02", "lease table"};
+        }
+        for (const uint32_t index : registry.Closure()) {
+            auto bound = ctx.Bind(*m_candidate, registry.Entries()[index]);
+            if (!bound) {
+                return bound.GetError();
+            }
+            if (!bindings.TryPushBack(std::move(bound.Value()))) {
+                return Error{ErrorCode::OutOfMemory, "Bud02", "lease append"};
+            }
+        }
+        auto result = ctx.Finalize(*m_candidate);
+        m_bound = result.IsOk();
+        return result;
+    }
+
+    [[nodiscard]] Result<void> AtomicCommit() noexcept {
+        if (!m_bound) {
+            return Error{ErrorCode::InvalidState, "Bud02", "no bound candidate"};
+        }
+        m_active = std::move(m_candidate);
+        m_bound = false;
+        return {};
+    }
+
+private:
+    AllocatorContext m_allocator;
+    uint64_t m_session;
+    uint16_t m_epoch = 0;
+    bool m_bound = false;
+    Unique<BundleMount> m_active;
+    Unique<BundleMount> m_candidate;
 };
 
 inline void CaptureTimelineSample(SuiteState& st, SuiteReport& report, const BackendHostHooks& hooks,
@@ -1635,7 +1731,7 @@ inline bool CheckPixelAt(uint32_t captureIndex, uint32_t x, uint32_t y, uint8_t 
 
 // Reclaim callback wired into engine/diagnostics MemoryPressureController for negative test.
 struct OptionalCacheReclaimCtx {
-    asset::Mount* mountA = nullptr;
+    BundleMount* mountA = nullptr;
     asset::AssetHandle<asset::Blob> optionalHandle{};
     uint64_t expectedReclaimBytes = 0;
     bool evicted = false;
@@ -1936,7 +2032,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                 BUD02_CHECK(st, proxy.Snapshot().totalLiveBytes > 0u);
 
                 {
-                    asset::BundleRuntime runtime(rig.bundleAlloc.Context(), 0xB02A0001ull);
+                    BundleSwitch runtime(rig.bundleAlloc.Context(), 0xB02A0001ull);
                     BundleGpuExtra extraA{};
                     BundleGpuExtra extraB{};
 
@@ -1952,7 +2048,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         ctxA.activeStaging = &earlyStaging;
 
                         BUD02_CHECK(st, runtime.Prepare(kManifestA).IsOk());
-                        BUD02_CHECK(st, runtime.Bind(ctxA.Hooks()).IsOk());
+                        BUD02_CHECK(st, runtime.Bind(ctxA).IsOk());
                         BUD02_CHECK(st, earlyStaging.IsEmpty());
                         BUD02_CHECK(st, rig.accounting.Stats(rig.staging).activeBytes == 0u);
                         BUD02_CHECK(st, rig.accounting.Stats(rig.staging).peakActiveBytes >= kEarlyStagingBurstBytes);
@@ -1962,7 +2058,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                                             .IsOk());
                     }
 
-                    asset::Mount* mountA = runtime.Active();
+                    BundleMount* mountA = runtime.Active();
                     BUD02_CHECK(st, mountA != nullptr && mountA->Registry().GameId() == StringView("game.alpha"));
                     BUD02_CHECK(st, hud.UpdateHud(StringView("game.alpha"), 42).IsOk());
                     Result<bool> clickA = hud.ClickStepButton();
@@ -2007,7 +2103,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         ctxB.activeStaging = &switchStaging;
 
                         BUD02_CHECK(st, runtime.Prepare(kManifestB).IsOk());
-                        BUD02_CHECK(st, runtime.Bind(ctxB.Hooks()).IsOk());
+                        BUD02_CHECK(st, runtime.Bind(ctxB).IsOk());
                         BUD02_CHECK(st, extraB.Allocate(proxy, renderer, kExtraTexCountB, 60u, 130u, 240u,
                                                         rig.stagingAlloc.Context())
                                             .IsOk());
@@ -2042,7 +2138,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                     extraA.Release(proxy);
                     BUD02_CHECK(st, rig.accounting.Stats(rig.bundleA).activeBytes == 0u);
 
-                    asset::Mount* mountB = runtime.Active();
+                    BundleMount* mountB = runtime.Active();
                     BUD02_CHECK(st, mountB != nullptr && mountB->Registry().GameId() == StringView("game.beta"));
                     BUD02_CHECK(st, hud.UpdateHud(StringView("game.beta"), 77).IsOk());
                     BUD02_CHECK(st, RenderBundleFrame(renderer, hud, mountB->Visual().Visual(), true, hooks, 1u, true)
@@ -2111,7 +2207,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                 BUD02_CHECK(st, hud.Initialize(rig.uiAlloc.Context(), proxy, renderer.Graphics()).IsOk());
 
                 {
-                    asset::BundleRuntime runtime(rig.bundleAlloc.Context(), 0xB02B0001ull);
+                    BundleSwitch runtime(rig.bundleAlloc.Context(), 0xB02B0001ull);
                     BundleGpuExtra extraA{};
                     BundleGpuExtra extraB{};
 
@@ -2128,14 +2224,14 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         ctxA.activeStaging = &initStaging;
 
                         BUD02_CHECK(st, runtime.Prepare(kManifestA).IsOk());
-                        BUD02_CHECK(st, runtime.Bind(ctxA.Hooks()).IsOk());
+                        BUD02_CHECK(st, runtime.Bind(ctxA).IsOk());
                         BUD02_CHECK(st, runtime.AtomicCommit().IsOk());
                         BUD02_CHECK(st, extraA.Allocate(proxy, renderer, kExtraTexCountA, 40u, 210u, 120u,
                                                         rig.stagingAlloc.Context())
                                             .IsOk());
 
                         // Load unpinned 512 KiB optional cache asset into Bundle A
-                        asset::Mount* mountA = runtime.Active();
+                        BundleMount* mountA = runtime.Active();
                         auto reqOpt = mountA->Assets().Load<asset::Blob>(
                             {kGuidOptionalCache, asset::AssetType::Blob},
                             MakeContent(1u, payloadsA.optionalCache.AsSpan()));
@@ -2148,7 +2244,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         }
                     }
 
-                    asset::Mount* mountA = runtime.Active();
+                    BundleMount* mountA = runtime.Active();
                     BUD02_CHECK(st, mountA != nullptr);
                     BUD02_CHECK(st, hud.UpdateHud(StringView("game.alpha"), 42).IsOk());
 
@@ -2182,7 +2278,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         ctxB.activeStaging = &failStaging;
 
                         Result<void> prep = runtime.Prepare(kManifestB);
-                        Result<void> bindRes = prep.IsOk() ? runtime.Bind(ctxB.Hooks()) : prep;
+                        Result<void> bindRes = prep.IsOk() ? runtime.Bind(ctxB) : prep;
                         failCode = bindRes.IsErr() ? bindRes.Code() : ErrorCode::Ok;
                         BUD02_CHECK(st, bindRes.IsErr());
                         runtime.Rollback();
@@ -2275,7 +2371,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                         ctxB.holdScratchThroughFinalize = false;
                         ctxB.activeStaging = &retryStaging;
 
-                        const bool okB = runtime.Prepare(kManifestB).IsOk() && runtime.Bind(ctxB.Hooks()).IsOk() &&
+                        const bool okB = runtime.Prepare(kManifestB).IsOk() && runtime.Bind(ctxB).IsOk() &&
                                          runtime.AtomicCommit().IsOk();
                         neg.retryBundleBSucceeded = okB;
                         neg.retryPeakAssetBytes = rig.accounting.Stats(rig.asset).peakActiveBytes;
@@ -2285,7 +2381,7 @@ inline bool RunBud02Suite(const BackendHostHooks& hooks) noexcept {
                     rig.bundleAlloc.ClearBudget();
                     extraA.Release(proxy);
 
-                    asset::Mount* mountB = runtime.Active();
+                    BundleMount* mountB = runtime.Active();
                     BUD02_CHECK(st, mountB != nullptr && mountB->Registry().GameId() == StringView("game.beta"));
                     BUD02_CHECK(st, hud.UpdateHud(StringView("game.beta"), 77).IsOk());
                     BUD02_CHECK(st, RenderBundleFrame(renderer, hud, mountB->Visual().Visual(), true, hooks, 3u, true)

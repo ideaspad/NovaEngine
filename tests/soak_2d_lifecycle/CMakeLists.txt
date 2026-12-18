@@ -61,7 +61,7 @@ foreach(subdir
 endforeach()
 
 if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))
-    message(FATAL_ERROR "ADR-0021: nova_soak_2d_lifecycle requires Emscripten wasm32")
+    message(FATAL_ERROR "ADR-0024: nova_soak_2d_lifecycle requires Emscripten wasm32")
 endif()
 
 add_executable(nova_soak_2d_lifecycle

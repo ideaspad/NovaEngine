@@ -28,7 +28,7 @@ namespace {
 } // namespace
 
 void Variant::CopyConstructNonTrivial(const Variant& other) noexcept {
-    if (other.Validate().IsOk()) {
+    if (other.m_type == VariantType::StringName || other.m_type == VariantType::Callable || other.Validate().IsOk()) {
         (void)CopyPayloadFrom(other);
     }
 }
@@ -41,7 +41,8 @@ Variant& Variant::operator=(const Variant& other) noexcept {
             }
             m_type = other.m_type;
             m_data = other.m_data;
-        } else if (other.Validate().IsOk()) {
+        } else if (other.m_type == VariantType::StringName || other.m_type == VariantType::Callable ||
+                   other.Validate().IsOk()) {
             Variant temporary;
             if (temporary.CopyPayloadFrom(other)) {
                 Reset();
@@ -273,7 +274,7 @@ void Variant::SetCallable(const CallableRef& value) noexcept {
 }
 
 bool Variant::TrySetString(AllocatorContext allocator, StringView value) noexcept {
-    if (!allocator.IsValid()) {
+    if (!allocator.IsValid() || (value.Size() > 0 && value.Data() == nullptr)) {
         return false;
     }
     void* memory = allocator.AllocateRaw(sizeof(VariantStringPayload), alignof(VariantStringPayload));

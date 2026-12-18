@@ -106,6 +106,32 @@ class WorkTests(unittest.TestCase):
         self.docs[self.work] = self.docs[self.work].replace("2 | - |", "2 | GPU |")
         self.assertEqual(self.plan()[0][0]["gate"], "待核环境")
 
+    def test_sibling_reservation_blocks_dispatch_until_release(self):
+        original = self.docs[self.work].replace("next | ONE-01", "next | -")
+        for state in ("Active", "Review", "Blocked", "Done"):
+            for pending in ("Planned", "Ready"):
+                with self.subTest(state=state, pending=pending):
+                    self.docs[self.work] = original.replace(
+                        "Planned | - | -", f"{state} | Alice | [proof](p)", 1
+                    ).replace("GPU | Planned", f"- | {pending}")
+                    gate = self.plan()[0][1]["gate"]
+                    if state == "Done":
+                        self.assertEqual(gate, "Ready" if pending == "Ready" else "可准备")
+                    else:
+                        self.assertEqual(gate, "范围占用")
+
+    def test_sibling_scope_uses_group_paths_not_entire_parent(self):
+        self.docs["specs/coverage.md"] = self.docs["specs/coverage.md"].replace(
+            "engine/a/ | 2", "engine/a/lib/ | 1"
+        ) + "\n| ALT | M0 | TASK-001-01 | C | [mod](../docs/mod.md) §1 | engine/a/lib2/ | 1 |"
+        self.docs[self.work] = self.docs[self.work].replace(
+            "Planned | - | -", "Active | Alice | -", 1
+        ).replace("ONE-02 | next | ONE-01", "ALT-01 | next | -")
+        self.assertEqual(self.plan()[0][1]["gate"], "待核环境")
+        self.docs["specs/coverage.md"] = self.docs["specs/coverage.md"].replace(
+            "engine/a/lib2/", "engine/a/LIB/file.cpp")
+        self.assertEqual(self.plan()[0][1]["gate"], "范围占用")
+
     def test_snapshot_contains_no_injected_script(self):
         units, packages = self.plan()
         units[0]["title"] = "</script><script>alert(1)</script>"

@@ -5,10 +5,13 @@
 #include <camera2d.hpp>
 #include <diagnostics.hpp>
 #include <foundation.hpp>
+#include <hydration.hpp>
 #include <input.hpp>
 #include <kernel.hpp>
 #include <localization.hpp>
 #include <snapshot/snapshot.hpp>
+#include <sync/tracker.hpp>
+#include <tick/timeline.hpp>
 #include <vfx.hpp>
 #include <world/world.hpp>
 

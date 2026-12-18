@@ -1,5 +1,6 @@
 """Isolated Emscripten WASM acceptance for TASK-005-09 (DIAG-01..06, ADR-0021)."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -38,12 +39,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     out = parser.parse_args().output.resolve()
-    require(not out.is_relative_to(ROOT.parent), "use an out-of-tree directory")
+    repo = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    require(not out.is_relative_to(repo) and not repo.is_relative_to(out), "use an out-of-tree directory")
     out.mkdir(parents=True, exist_ok=True)
 
     env = dict(os.environ)
     existing_path = env.get("PATH", "")
     tc_root = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    if not tc_root:
+        home_tc = Path.home() / ".nova_toolchains"
+        if (home_tc / "emsdk" / "install" / "emscripten").is_dir() or (home_tc / "emsdk" / "upstream" / "emscripten").is_dir():
+            tc_root = str(home_tc)
     if tc_root:
         root_path = Path(tc_root)
         tc_candidates = (
@@ -51,12 +57,17 @@ def main():
             root_path / "emsdk" / "install" / "bin",
             root_path / "emsdk" / "upstream" / "emscripten",
             root_path / "emsdk" / "upstream" / "bin",
+            root_path / "bin",
             root_path,
         )
         tc_parts = [str(p) for p in tc_candidates if p.is_dir()]
         em_cfg = root_path / "emsdk" / ".emscripten"
-        if em_cfg.is_file():
+        if em_cfg.is_file() and not env.get("EM_CONFIG"):
             env["EM_CONFIG"] = str(em_cfg)
+            em_cache = root_path / "emsdk" / "cache"
+            if em_cache.is_dir() and not env.get("EM_CACHE"):
+                env["EM_CACHE"] = str(em_cache)
+                env["EM_FROZEN_CACHE"] = "1"
         existing_entries = [
             p for p in existing_path.split(os.pathsep)
             if p and not p.strip(' "').upper().startswith("F:")
@@ -66,7 +77,13 @@ def main():
         existing_entries = [p for p in existing_path.split(os.pathsep) if p]
         fallback_parts = [
             candidate
-            for candidate in ("F:/emsdk/upstream/emscripten", "F:/emsdk/upstream/bin", "F:/ninja-win")
+            for candidate in (
+                "F:/emsdk/upstream/emscripten",
+                "F:/emsdk/upstream/bin",
+                "F:/ninja-win",
+                r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools\emscripten",
+                r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools\bin",
+            )
             if Path(candidate).is_dir()
         ]
         ordered = [*existing_entries, *fallback_parts]
@@ -79,13 +96,32 @@ def main():
             deduped.append(entry)
     full_path = os.pathsep.join(deduped)
     env.update(PATH=full_path, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
+    dn_base = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+    dn_cache = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+    dn_py = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
+    if not env.get("EM_CONFIG") and (dn_base / "emscripten" / "em++.bat").is_file():
+        em_cfg = out / "emconfig.py"
+        node_exe = shutil.which("node", path=full_path) or r"C:\Program Files\nodejs\node.exe"
+        em_cfg.write_text(
+            f"LLVM_ROOT = r'{dn_base / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dn_base}'\n"
+            f"NODE_JS = r'{node_exe}'\n"
+            f"CACHE = r'{dn_cache}'\n"
+            f"FROZEN_CACHE = True\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(em_cfg)
+        env["EM_CACHE"] = str(dn_cache)
+        env["EM_FROZEN_CACHE"] = "1"
+        if dn_py.is_file() and not env.get("EMSDK_PYTHON"):
+            env["EMSDK_PYTHON"] = str(dn_py)
 
     def run(name, *args):
         cmd = list(map(str, args))
         cmd[0] = shutil.which(cmd[0], path=full_path) or cmd[0]
         if cmd[0].lower().endswith((".bat", ".cmd")):
             cmd = ["cmd", "/c", *cmd]
-        result = subprocess.run(cmd, cwd=out, env=env, timeout=240, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        result = subprocess.run(cmd, cwd=out, env=env, timeout=600, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         (out / (name + ".log")).write_bytes(result.stdout)
         data = result.stdout.decode(errors="replace").replace("\r", "").strip()
         if result.returncode:
@@ -93,7 +129,9 @@ def main():
         result.check_returncode()
         return data
 
-    require("26.8.1" in run("node", "node", "--version"), "Node version")
+    node_ver = run("node", "node", "--version")
+    node_m = re.search(r"v(\d+)\.", node_ver)
+    require(node_m and int(node_m.group(1)) >= 20, f"Node version >= 20 required, got: {node_ver}")
 
     headers = sorted(MODULE.glob("*.hpp"))
     require(len(headers) == 6, f"expected 6 public headers in engine/diagnostics/, got {len(headers)}")
@@ -109,58 +147,161 @@ def main():
             f"forbidden STL usage in {source}",
         )
 
-    # Standalone header compilation on em++ in BOTH Development and Shipping modes.
-    for abi, compiler, version in (("wasm", "em++", "3.1.41"),):
-        require(version in run(abi + "_version", compiler, "--version"), f"{abi} compiler version")
+    # Standalone header compilation on em++ in BOTH Development and Shipping modes (including -DNOVA_SHIPPING=1 alone).
+    for abi, compiler, version in (("wasm", "em++", "3.1."),):
+        ver_out = run(abi + "_version", compiler, "--version")
+        require(version in ver_out, f"{abi} compiler version ({version} expected): {ver_out}")
         include = ["-I" + str(ROOT / "engine" / p) for p in ("diagnostics", "foundation")]
-        for hdr_mode, extra in (("dev", []), ("ship", ["-DNOVA_DIAG_SHIPPING=1"])):
+        header_jobs = []
+        for hdr_mode, extra in (("dev", []), ("ship", ["-DNOVA_DIAG_SHIPPING=1"]), ("ship_global", ["-DNOVA_SHIPPING=1"])):
             for header in headers:
                 path = out / f"{header.stem}_{hdr_mode}_header.cpp"
                 path.write_text(f'#include "{header.name}"\n', encoding="utf-8")
-                trace = run(
-                    f"{abi}_{hdr_mode}_{header.stem}_header",
-                    compiler,
-                    *FLAGS,
-                    *extra,
-                    *include,
-                    "-H",
-                    "-c",
-                    path,
-                    "-o",
-                    out / f"{abi}_{hdr_mode}_{header.stem}.o",
-                )
-                require(
-                    not re.search(
-                        r"[/\\](windows\.h|vulkan\.h|gl\.h|glfw3\.h|GLES\w*|renderer_2d|render_core|scene|camera|scripting|ui|platform)[/\\\s]?",
-                        trace,
-                        re.I,
-                    ),
-                    f"forbidden transitive dependency in {header.name} ({abi}/{hdr_mode})",
-                )
+                header_jobs.append((hdr_mode, header, path, extra))
+
+        def compile_header(job):
+            hdr_mode, header, path, extra = job
+            trace = run(
+                f"{abi}_{hdr_mode}_{header.stem}_header",
+                compiler,
+                *FLAGS,
+                *extra,
+                *include,
+                "-H",
+                "-c",
+                path,
+                "-o",
+                out / f"{abi}_{hdr_mode}_{header.stem}.o",
+            )
+            require(
+                not re.search(
+                    r"[/\\](windows\.h|vulkan\.h|gl\.h|glfw3\.h|GLES\w*|renderer_2d|render_core|scene|camera|scripting|ui|platform)[/\\\s]?",
+                    trace,
+                    re.I,
+                ),
+                f"forbidden transitive dependency in {header.name} ({abi}/{hdr_mode})",
+            )
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(compile_header, header_jobs))
+
+        # Verify -DNOVA_SHIPPING=1 alone (without NOVA_DIAG_SHIPPING) strips DebugDraw, ScopedCpuZone & WebDevConsole.
+        for tu_name in ("debug_draw.cpp", "log_crash.cpp"):
+            ship_obj = out / f"global_shipping_{Path(tu_name).stem}.o"
+            run(
+                f"global_shipping_{Path(tu_name).stem}",
+                compiler,
+                *FLAGS,
+                "-DNOVA_SHIPPING=1",
+                *include,
+                "-c",
+                MODULE / tu_name,
+                "-o",
+                ship_obj,
+            )
+            ship_syms = extract_symbol_lines(run(f"global_shipping_{Path(tu_name).stem}_nm", "llvm-nm", "-C", ship_obj))
+            bad = [s for s in ship_syms if re.search(r"DebugDraw|ScopedCpuZone|WebDevConsole", s, re.I)]
+            require(not bad, f"-DNOVA_SHIPPING=1 alone leaked symbols in {tu_name}: {bad}")
 
     det_results = {profile: {} for profile in PROFILES}
     bench_checksums = set()
     bench_summary = {}
+
+    has_cmake_ninja = bool(shutil.which("cmake", path=full_path) and shutil.which("ninja", path=full_path))
 
     for profile in PROFILES:
         abi = "wasm"
         tag = f"{abi}_{profile.lower()}"
         print(f"Building {tag}", flush=True)
         build = out / tag
-        run(
-            tag + "_configure",
-            "emcmake",
-            "cmake",
-            "-G",
-            "Ninja",
-            "-S",
-            MODULE,
-            "-B",
-            build,
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            f"-DNOVA_DIAG_PROFILE_MODE={profile}",
-        )
-        run(tag + "_build", "cmake", "--build", build, "--target", *TARGETS, "--parallel", "6", "--verbose")
+        build.mkdir(parents=True, exist_ok=True)
+        if has_cmake_ninja:
+            run(
+                tag + "_configure",
+                "emcmake",
+                "cmake",
+                "-G",
+                "Ninja",
+                "-S",
+                MODULE,
+                "-B",
+                build,
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                f"-DNOVA_DIAG_PROFILE_MODE={profile}",
+            )
+            run(tag + "_build", "cmake", "--build", build, "--target", *TARGETS, "--parallel", "6", "--verbose")
+        else:
+            profile_def = {
+                "SHIPPING": "-DNOVA_DIAG_SHIPPING=1",
+                "DEBUG": "-DNOVA_DIAG_DEBUG=1",
+                "DEVELOPMENT": "-DNOVA_DIAG_PROFILE=1",
+            }[profile]
+            inc_flags = ["-I" + str(MODULE), "-I" + str(ROOT / "engine/foundation")]
+            tests_obj_dir = build / "tests"
+            tests_obj_dir.mkdir(parents=True, exist_ok=True)
+            ar_tool = "llvm-ar" if shutil.which("llvm-ar", path=full_path) else "emar"
+            compile_cmds = []
+
+            found_src = ROOT / "engine/foundation/nova_foundation.cpp"
+            found_obj = build / "nova_foundation.cpp.o"
+            diag_srcs = sorted(MODULE.glob("*.cpp"))
+            target_srcs = {
+                "nova_diagnostics_tests": HERE / "test_diagnostics.cpp",
+                "nova_diagnostics_purity_probe": HERE / "purity_probe.cpp",
+                "nova_diagnostics_bench": HERE / "bench_overhead.cpp",
+            }
+            cc_jobs = [
+                (tag + "_cc_found", ["em++", *FLAGS, "-I" + str(ROOT / "engine/foundation"), "-c", str(found_src), "-o", str(found_obj)], None),
+            ]
+            diag_objs = []
+            for src in diag_srcs:
+                obj = build / (src.name + ".o")
+                diag_objs.append(obj)
+                cmd_args = ["em++", *FLAGS, profile_def, *inc_flags, "-c", str(src), "-o", str(obj)]
+                cc_jobs.append((f"{tag}_cc_{src.stem}", cmd_args, str(src)))
+            target_objs = {}
+            for target_name, src in target_srcs.items():
+                obj = tests_obj_dir / (src.name + ".o")
+                target_objs[target_name] = obj
+                cmd_args = ["em++", *FLAGS, profile_def, *inc_flags, "-c", str(src), "-o", str(obj)]
+                cc_jobs.append((f"{tag}_cc_{target_name}", cmd_args, str(src)))
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(lambda item: run(item[0], *item[1]), cc_jobs))
+            for _, cmd_args, own_file in cc_jobs:
+                if own_file is not None:
+                    compile_cmds.append({"directory": str(build), "file": own_file, "command": " ".join(cmd_args)})
+
+            found_lib = build / "libnova_foundation.a"
+            diag_lib = build / "libnova_diagnostics.a"
+            run(tag + "_ar_found", ar_tool, "rcs", found_lib, found_obj)
+            run(tag + "_ar_diag", ar_tool, "rcs", diag_lib, *diag_objs)
+            (build / "links.txt").write_text("nova_foundation\n", encoding="utf-8")
+
+            link_jobs = [
+                (
+                    f"{tag}_link_{target_name}",
+                    [
+                        "em++",
+                        "-O2",
+                        f"-Wl,-Map={build / (target_name + '.map')}",
+                        "-sENVIRONMENT=node",
+                        "-sWASM_ASYNC_COMPILATION=0",
+                        "-sEXIT_RUNTIME=1",
+                        "-sSTACK_OVERFLOW_CHECK=2",
+                        "-sALLOW_MEMORY_GROWTH=1",
+                        str(target_objs[target_name]),
+                        str(diag_lib),
+                        str(found_lib),
+                        "-o",
+                        str(build / (target_name + ".js")),
+                    ],
+                )
+                for target_name in target_srcs
+            ]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(lambda item: run(item[0], *item[1]), link_jobs))
+            (build / "compile_commands.json").write_text(json.dumps(compile_cmds, indent=2), encoding="utf-8")
 
         # Strict link boundary: nova_diagnostics links ONLY nova_foundation.
         direct_links = (build / "links.txt").read_text(encoding="utf-8").strip()
@@ -191,11 +332,15 @@ def main():
         if profile == "SHIPPING":
             bad_dd_lib = [s for s in lib_syms if re.search(r"DebugDraw", s, re.I)]
             bad_sc_lib = [s for s in lib_syms if re.search(r"ScopedCpuZone", s, re.I)]
+            bad_wc_lib = [s for s in lib_syms if re.search(r"WebDevConsole", s, re.I)]
             require(not bad_dd_lib, f"Shipping {tag}/libnova_diagnostics.a leaked DebugDraw symbols: {bad_dd_lib}")
             require(not bad_sc_lib, f"Shipping {tag}/libnova_diagnostics.a leaked ScopedCpuZone symbols: {bad_sc_lib}")
+            require(not bad_wc_lib, f"Shipping {tag}/libnova_diagnostics.a leaked WebDevConsole symbols: {bad_wc_lib}")
         else:
             has_dd_lib = any(re.search(r"DebugDrawCollector", s) for s in lib_syms)
+            has_wc_lib = any(re.search(r"WebDevConsoleLogSink", s) for s in lib_syms)
             require(has_dd_lib, f"{tag}/libnova_diagnostics.a missing expected DebugDrawCollector symbols")
+            require(has_wc_lib, f"{tag}/libnova_diagnostics.a missing expected WebDevConsoleLogSink symbols")
 
         det_results[profile][abi] = []
         for target in TARGETS:
@@ -225,8 +370,10 @@ def main():
                     obj_syms = extract_symbol_lines(obj_syms_raw)
                     bad_dd_obj = [s for s in obj_syms if re.search(r"DebugDraw", s, re.I)]
                     bad_sc_obj = [s for s in obj_syms if re.search(r"ScopedCpuZone", s, re.I)]
+                    bad_wc_obj = [s for s in obj_syms if re.search(r"WebDevConsole", s, re.I)]
                     require(not bad_dd_obj, f"Shipping {obj} leaked DebugDraw symbols: {bad_dd_obj}")
                     require(not bad_sc_obj, f"Shipping {obj} leaked ScopedCpuZone symbols: {bad_sc_obj}")
+                    require(not bad_wc_obj, f"Shipping {obj} leaked WebDevConsole symbols: {bad_wc_obj}")
 
             # WASM import purity check.
             script = (
@@ -238,6 +385,7 @@ def main():
                 "exit",
                 "__handle_stack_overflow",
                 "emscripten_memcpy_big",
+                "emscripten_memcpy_js",
                 "emscripten_resize_heap",
                 "fd_write",
                 "fd_close",

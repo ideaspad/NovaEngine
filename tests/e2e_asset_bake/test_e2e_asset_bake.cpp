@@ -9,6 +9,7 @@
 #include "backends/null/null_device.hpp"
 #include "cooked_bundle.hpp"
 #include "packaging.hpp"
+#include "texture_hydrator.hpp"
 
 #include <limits.h>
 #include <stddef.h>
@@ -573,36 +574,68 @@ void VerifyGroup3CookedAssets(AllocatorContext allocator,
 }
 
 // ---------------------------------------------------------------------------
-// Group 5: AssetManager + BundleRuntime + Hydration GPU Lifecycle (0 Leaks)
+// Group 5: AssetManager + Manifest + TextureHydrator GPU Lifecycle (0 Leaks)
 // ---------------------------------------------------------------------------
 asset::Content MakeContentSpec(asset::AssetVersion ver, Span<const uint8_t> bytes) noexcept {
     return {ver, uint32_t(bytes.Size()), Fnv1a64(bytes.Data(), bytes.Size())};
 }
 
-Array<uint8_t> PrefixMagic(AllocatorContext allocator, const char magic4[4], Span<const uint8_t> body) noexcept {
-    Array<uint8_t> out(allocator);
-    E2E_CHECK(out.Reserve(4 + body.Size()));
-    for (size_t i = 0; i < 4; ++i) {
-        E2E_CHECK(out.TryPushBack(uint8_t(magic4[i])));
+struct TestBundleMount {
+    // Group 2 authenticates the GLSL payloads. The generic blob validator
+    // deliberately knows nothing about the caller's shader format.
+    static bool Validate(void* context, asset::AssetType type, Span<const uint8_t> bytes, uint32_t limit) noexcept {
+        if (type != asset::AssetType::Blob) {
+            return asset::DefaultValidateContent(type, bytes, limit);
+        }
+        return ContainsText(bytes, "#version 300 es") &&
+               pkg::ComputeSha256(bytes).Equals(*static_cast<const pkg::Digest32*>(context));
     }
-    for (size_t i = 0; i < body.Size(); ++i) {
-        E2E_CHECK(out.TryPushBack(body[i]));
+
+    TestBundleMount(AllocatorContext allocator, asset::Domain domain, asset::Manifest&& manifest,
+                    const pkg::Digest32& shaderDigest)
+        : m_manifest(std::move(manifest)), m_shaderDigest(shaderDigest),
+          m_assets(allocator, domain, {}, {}, asset::ContentValidator{&m_shaderDigest, Validate}),
+          m_hydrator(allocator, m_assets),
+          m_bindings(allocator) {}
+
+    const asset::Manifest& Registry() const noexcept {
+        return m_manifest;
     }
-    return out;
-}
+    asset::AssetManager& Assets() noexcept {
+        return m_assets;
+    }
+    asset::TextureHydrator& Hydrator() noexcept {
+        return m_hydrator;
+    }
+    const asset::ReadLease* Binding(asset::AssetGUID guid) const noexcept {
+        for (size_t i = 0; i < m_bindings.Size(); ++i) {
+            if (m_bindings.Data()[i].Ticket().key.guid == guid) {
+                return &m_bindings.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+
+    asset::Manifest m_manifest;
+    pkg::Digest32 m_shaderDigest;
+    asset::AssetManager m_assets;
+    asset::TextureHydrator m_hydrator;
+    Array<asset::ReadLease> m_bindings;
+};
 
 struct RuntimeBinderCtx {
     rhi::NullDevice* device = nullptr;
     Span<const uint8_t> heroNrg1{};
-    Span<const uint8_t> sceneNsc1{};
-    Span<const uint8_t> scriptNsr1{};
-    Span<const uint8_t> shaderNbl1{};
+    Span<const uint8_t> sceneJson{};
+    Span<const uint8_t> scriptDas{};
+    Span<const uint8_t> shaderBlob{};
     bool failOnFinalize = false;
+    asset::AssetKey textureKey{};
     asset::LoadTicket capturedShaderTicket{};
     asset::ReadLease capturedTextureLease{};
 
     template <class T>
-    static Result<asset::ReadLease> LoadAndPublish(asset::Mount& m,
+    static Result<asset::ReadLease> LoadAndPublish(TestBundleMount& m,
                                                    const asset::BundleEntry& entry,
                                                    Span<const uint8_t> bytes,
                                                    asset::LoadTicket* outTicket = nullptr) noexcept {
@@ -615,55 +648,57 @@ struct RuntimeBinderCtx {
         return m.Assets().Acquire(req.handle);
     }
 
-    static Result<asset::ReadLease> Bind(void* rawCtx, asset::Mount& m, const asset::BundleEntry& entry) noexcept {
-        auto& ctx = *static_cast<RuntimeBinderCtx*>(rawCtx);
-        if (entry.key.type == asset::AssetType::Texture) {
-            E2E_CHECK(m.Visual().Rebuild(*ctx.device));
-            auto pending = E2E_GET(m.Visual().RequestTexture(entry.key, MakeContentSpec(1, ctx.heroNrg1)));
-            E2E_CHECK(m.Assets().Complete(pending.request.subscription.ticket, ctx.heroNrg1));
-            E2E_CHECK(m.Assets().Publish(pending.request.subscription.ticket));
-            auto lease = E2E_GET(m.Assets().Acquire(pending.request.handle));
-            ctx.capturedTextureLease = lease;
-            return lease;
+    Result<void> BindAndFinalize(TestBundleMount& m) noexcept {
+        const Span<const uint32_t> closure = m.Registry().Closure();
+        E2E_CHECK(m.m_bindings.Reserve(closure.Size()));
+        for (size_t i = 0; i < closure.Size(); ++i) {
+            const asset::BundleEntry& entry = m.Registry().Entries()[closure[i]];
+            Result<asset::ReadLease> lease =
+                Result<asset::ReadLease>::Failure(Error{ErrorCode::InvalidState, "E2E", "unbound"});
+            if (entry.key.type == asset::AssetType::Texture) {
+                E2E_CHECK(m.Hydrator().Rebuild(*device));
+                auto pending = E2E_GET(m.Hydrator().RequestTexture(entry.key, MakeContentSpec(1, heroNrg1)));
+                E2E_CHECK(m.Assets().Complete(pending.request.subscription.ticket, heroNrg1));
+                E2E_CHECK(m.Assets().Publish(pending.request.subscription.ticket));
+                auto acquired = E2E_GET(m.Assets().Acquire(pending.request.handle));
+                textureKey = entry.key;
+                capturedTextureLease = acquired;
+                lease = Result<asset::ReadLease>::Success(std::move(acquired));
+            } else if (entry.key.type == asset::AssetType::Scene) {
+                E2E_CHECK(m.Binding(1) && m.Binding(3) && m.Binding(4));
+                lease = LoadAndPublish<asset::Scene>(m, entry, sceneJson);
+            } else if (entry.key.type == asset::AssetType::Script) {
+                lease = LoadAndPublish<asset::Script>(m, entry, scriptDas);
+            } else {
+                lease = LoadAndPublish<asset::Blob>(m, entry, shaderBlob, &capturedShaderTicket);
+            }
+            if (!lease) {
+                return lease.GetError();
+            }
+            E2E_CHECK(m.m_bindings.TryPushBack(std::move(lease.Value())));
         }
-        if (entry.key.type == asset::AssetType::Scene) {
-            E2E_CHECK(m.Binding(1) && m.Binding(3) && m.Binding(4));
-            E2E_CHECK(m.World().Spawn({1u, 2u}, {m.Registry().GameId() == "e2e.bake.v1" ? 100 : 200, {}}));
-            return LoadAndPublish<asset::Scene>(m, entry, ctx.sceneNsc1);
+        if (failOnFinalize) {
+            device->SimulateNextSubmitFailure();
         }
-        if (entry.key.type == asset::AssetType::Script) {
-            return LoadAndPublish<asset::Script>(m, entry, ctx.scriptNsr1);
-        }
-        return LoadAndPublish<asset::Blob>(m, entry, ctx.shaderNbl1, &ctx.capturedShaderTicket);
-    }
-
-    static Result<void> Finalize(void* rawCtx, asset::Mount& m) noexcept {
-        auto& ctx = *static_cast<RuntimeBinderCtx*>(rawCtx);
-        if (ctx.failOnFinalize) {
-            ctx.device->SimulateNextSubmitFailure();
-        }
-        auto ticket = m.Visual().Upload();
+        auto ticket = m.Hydrator().Upload(textureKey);
         if (!ticket) {
             return ticket.GetError();
         }
-        ctx.device->CompleteAllSubmissions();
-        return m.Visual().Finish(ticket.Value());
+        device->CompleteAllSubmissions();
+        return m.Hydrator().Finish(ticket.Value());
     }
 };
 
 void VerifyGroup5RuntimeMount(AllocatorContext allocator,
+                              const PipelineDescriptor& pipeline,
                               Span<const uint8_t> heroNrg1,
                               Span<const uint8_t> sceneJson,
                               Span<const uint8_t> spriteShader,
                               Span<const uint8_t> sdfShader) noexcept {
     using namespace nova::asset;
 
-    Array<uint8_t> sceneNsc1 = PrefixMagic(allocator, "NSC1", sceneJson);
     const char kScriptBody[] = "def main() { return 42 }\n";
-    Array<uint8_t> scriptNsr1 = PrefixMagic(
-        allocator, "NSR1", {reinterpret_cast<const uint8_t*>(kScriptBody), sizeof(kScriptBody) - 1});
-    Array<uint8_t> shaderNbl1V1 = PrefixMagic(allocator, "NBL1", spriteShader);
-    Array<uint8_t> shaderNbl1V2 = PrefixMagic(allocator, "NBL1", sdfShader);
+    const Span<const uint8_t> scriptDas{reinterpret_cast<const uint8_t*>(kScriptBody), sizeof(kScriptBody) - 1};
 
     static constexpr const char* kManifestV1 = R"json({
 "bundleFormatVersion":1,"engineAbiMajor":1,"engineAbiMinorMin":0,
@@ -692,21 +727,29 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
     Unique<rhi::NullDevice> device = E2E_GET(rhi::NullDevice::Create(allocator, desc));
 
     {
-        BundleRuntime runtime(allocator, 1001u);
+        Unique<TestBundleMount> active;
+        uint64_t nextEpoch = 1u;
         RuntimeBinderCtx ctx{};
         ctx.device = device.Get();
         ctx.heroNrg1 = heroNrg1;
-        ctx.sceneNsc1 = sceneNsc1.AsSpan();
-        ctx.scriptNsr1 = scriptNsr1.AsSpan();
-        ctx.shaderNbl1 = shaderNbl1V1.AsSpan();
+        ctx.sceneJson = sceneJson;
+        ctx.scriptDas = scriptDas;
+        ctx.shaderBlob = spriteShader;
 
         // Mount v1 atomically
-        E2E_CHECK(runtime.Prepare(kManifestV1));
-        E2E_CHECK(runtime.Bind({&ctx, RuntimeBinderCtx::Bind, RuntimeBinderCtx::Finalize}));
-        E2E_CHECK(runtime.AtomicCommit());
-        E2E_CHECK(runtime.Active() != nullptr && runtime.Active()->Registry().GameId() == "e2e.bake.v1");
-        const rhi::TextureHandle v1Tex = runtime.Active()->Visual().Visual();
-        E2E_CHECK(v1Tex.IsValid());
+        {
+            Manifest m1 = E2E_GET(Manifest::Parse(allocator, kManifestV1));
+            Unique<TestBundleMount> cand =
+                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 1u}, std::move(m1),
+                                            pipeline.spriteFragEsSha);
+            E2E_CHECK(bool(cand));
+            E2E_CHECK(!TestBundleMount::Validate(&cand->m_shaderDigest, AssetType::Blob, sdfShader, 0u));
+            E2E_CHECK(ctx.BindAndFinalize(*cand));
+            active = std::move(cand);
+        }
+        E2E_CHECK(bool(active) && active->Registry().GameId() == "e2e.bake.v1");
+        const TextureVisual v1Vis = active->Hydrator().Visual(ctx.textureKey);
+        E2E_CHECK(v1Vis.IsValid() && !v1Vis.isPlaceholder && v1Vis.width == 2u && v1Vis.height == 2u);
         const LoadTicket v1ShaderTicket = ctx.capturedShaderTicket;
         const ReadLease v1PinnedLease = ctx.capturedTextureLease;
         E2E_CHECK(bool(v1PinnedLease) && v1PinnedLease.Bytes().Size() == heroNrg1.Size() &&
@@ -715,26 +758,40 @@ void VerifyGroup5RuntimeMount(AllocatorContext allocator,
         E2E_CHECK(liveTexAfterV1 >= 1u);
 
         // Failed candidate mount (GPU submit error) -> Rollback keeps v1 completely untouched!
-        ctx.shaderNbl1 = shaderNbl1V2.AsSpan();
+        ctx.shaderBlob = sdfShader;
         ctx.failOnFinalize = true;
-        E2E_CHECK(runtime.Prepare(kManifestV2));
-        E2E_CHECK(!runtime.Bind({&ctx, RuntimeBinderCtx::Bind, RuntimeBinderCtx::Finalize}));
-        runtime.Rollback();
-        E2E_CHECK(runtime.Active()->Registry().GameId() == "e2e.bake.v1");
-        E2E_CHECK(runtime.Active()->Visual().Visual() == v1Tex);
+        {
+            Manifest m2Fail = E2E_GET(Manifest::Parse(allocator, kManifestV2));
+            Unique<TestBundleMount> candFail =
+                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 2u}, std::move(m2Fail),
+                                            pipeline.sdfFragEsSha);
+            E2E_CHECK(bool(candFail));
+            E2E_CHECK(!ctx.BindAndFinalize(*candFail));
+            // Rollback by discarding candidate before commit
+        }
+        E2E_CHECK(active->Registry().GameId() == "e2e.bake.v1");
+        E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).texture == v1Vis.texture);
+        E2E_CHECK(active->Hydrator().Visual(ctx.textureKey).view == v1Vis.view);
 
         // Successful v1 -> v2 atomic swap
         ctx.failOnFinalize = false;
-        E2E_CHECK(runtime.Prepare(kManifestV2));
-        E2E_CHECK(runtime.Bind({&ctx, RuntimeBinderCtx::Bind, RuntimeBinderCtx::Finalize}));
-        E2E_CHECK(runtime.AtomicCommit());
-        E2E_CHECK(runtime.Active()->Registry().GameId() == "e2e.bake.v2");
+        {
+            Manifest m2Ok = E2E_GET(Manifest::Parse(allocator, kManifestV2));
+            Unique<TestBundleMount> candOk =
+                MakeUnique<TestBundleMount>(allocator, allocator, Domain{1001u, nextEpoch++, 3u}, std::move(m2Ok),
+                                            pipeline.sdfFragEsSha);
+            E2E_CHECK(bool(candOk));
+            E2E_CHECK(ctx.BindAndFinalize(*candOk));
+            active = std::move(candOk);
+        }
+        E2E_CHECK(active->Registry().GameId() == "e2e.bake.v2");
+        E2E_CHECK(active->Hydrator().DestroyErrorCount() == 0u);
 
-        // Stale v1 ticket delivered to runtime after v2 swap MUST be rejected (StaleLease)
-        E2E_CHECK(runtime.Complete(v1ShaderTicket, shaderNbl1V1.AsSpan()).Code() == ErrorCode::StaleLease);
+        // Stale v1 ticket delivered after v2 swap MUST be rejected (StaleLease)
+        E2E_CHECK(active->Assets().Complete(v1ShaderTicket, spriteShader).Code() == ErrorCode::StaleLease);
 
         // Reclaim unused memory while v1PinnedLease still survives unmount!
-        (void)runtime.Active()->Assets().Reclaim(UINT64_MAX);
+        (void)active->Assets().Reclaim(UINT64_MAX);
         E2E_CHECK(v1PinnedLease.Bytes().Size() == heroNrg1.Size() &&
                   memcmp(v1PinnedLease.Bytes().Data(), heroNrg1.Data(), heroNrg1.Size()) == 0);
         FoldFp(Fnv1a64(v1PinnedLease.Bytes().Data(), v1PinnedLease.Bytes().Size()) ^ uint64_t(liveTexAfterV1));
@@ -759,7 +816,7 @@ void RunAll(AllocatorContext allocator, const char* payloadDir) noexcept {
     auto sprite = ReadFileBytes(allocator, payloadDir, "shaders/sprite_frag.es");
     auto sdf = ReadFileBytes(allocator, payloadDir, "shaders/sdf_frag.es");
     E2E_CHECK(sprite.Size() != sdf.Size() || memcmp(sprite.Data(), sdf.Data(), sprite.Size()) != 0);
-    VerifyGroup5RuntimeMount(allocator, heroNrg1.AsSpan(), sceneJson.AsSpan(), sprite.AsSpan(), sdf.AsSpan());
+    VerifyGroup5RuntimeMount(allocator, desc, heroNrg1.AsSpan(), sceneJson.AsSpan(), sprite.AsSpan(), sdf.AsSpan());
 }
 } // namespace
 

@@ -17,6 +17,8 @@
 namespace nova::render {
 
 inline constexpr uint32_t kMaxTextureSlotsPerBatch = 8u;
+inline constexpr uint32_t kMaxSampledTexturesPerPass = 64u;
+inline constexpr uint32_t kBlendMode2DCount = 5u;
 inline constexpr uint32_t kDefaultMaxMeshVerticesPerBatch = 65535u;
 inline constexpr uint32_t kDefaultMaxMeshIndicesPerBatch = 65535u * 3u;
 inline constexpr uint32_t kDefaultUploadChunkBytes = 2u * 1024u * 1024u;
@@ -37,6 +39,121 @@ enum class BlendMode2D : uint8_t {
     PremultipliedAlpha = 3,
     Multiply = 4,
 };
+
+[[nodiscard]] constexpr bool IsValidBlendMode2D(uint8_t mode) noexcept { return mode < kBlendMode2DCount; }
+
+[[nodiscard]] inline const char* BlendMode2DName(BlendMode2D mode) noexcept {
+    switch (mode) {
+        case BlendMode2D::Alpha: return "Alpha";
+        case BlendMode2D::Opaque: return "Opaque";
+        case BlendMode2D::Additive: return "Additive";
+        case BlendMode2D::PremultipliedAlpha: return "PremultipliedAlpha";
+        case BlendMode2D::Multiply: return "Multiply";
+    }
+    return "Unknown";
+}
+
+// Canonical 2D blend states for all 5 BlendMode2D modes (RFC-0012 Pillar 3, RFC-0013 §06).
+// Preserves premultiplied RGBA8 path (RmlUi glyphs/UI) alongside straight Alpha, Opaque, Additive, Multiply.
+[[nodiscard]] constexpr rhi::BlendState MakeBlendState2D(BlendMode2D mode) noexcept {
+    rhi::BlendState state{};
+    switch (mode) {
+        case BlendMode2D::Opaque:
+            state.enabled = false;
+            state.color = {rhi::BlendFactor::One, rhi::BlendFactor::Zero, rhi::BlendOp::Add};
+            state.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::Zero, rhi::BlendOp::Add};
+            break;
+        case BlendMode2D::Alpha:
+            state.enabled = true;
+            state.color = {rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
+            state.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
+            break;
+        case BlendMode2D::PremultipliedAlpha:
+            state.enabled = true;
+            state.color = {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
+            state.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
+            break;
+        case BlendMode2D::Additive:
+            state.enabled = true;
+            state.color = {rhi::BlendFactor::SrcAlpha, rhi::BlendFactor::One, rhi::BlendOp::Add};
+            state.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::One, rhi::BlendOp::Add};
+            break;
+        case BlendMode2D::Multiply:
+            state.enabled = true;
+            state.color = {rhi::BlendFactor::DstColor, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
+            state.alpha = {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add};
+            break;
+    }
+    return state;
+}
+
+[[nodiscard]] constexpr rhi::ColorTargetState MakeColorTargetState2D(BlendMode2D mode,
+                                                                     rhi::Format format = rhi::Format::RGBA8Unorm,
+                                                                     uint8_t writeMask = 0x0Fu) noexcept {
+    rhi::ColorTargetState target{};
+    target.format = format;
+    target.blend = MakeBlendState2D(mode);
+    target.writeMask = writeMask;
+    return target;
+}
+
+// Holds all 5 canonical blend pipelines (Opaque/Alpha/PremultipliedAlpha/Additive/Multiply)
+// for a single 2D geometry channel (InstancedQuad48B or IndexedMesh20B).
+struct BlendPipelineSet2D {
+    FixedArray<rhi::RenderPipelineHandle, kBlendMode2DCount> pipelines{};
+
+    void Set(BlendMode2D mode, rhi::RenderPipelineHandle pipeline) noexcept {
+        const size_t idx = static_cast<size_t>(mode);
+        if (idx < kBlendMode2DCount) {
+            pipelines[idx] = pipeline;
+        }
+    }
+
+    [[nodiscard]] rhi::RenderPipelineHandle Get(BlendMode2D mode) const noexcept {
+        const size_t idx = static_cast<size_t>(mode);
+        return idx < kBlendMode2DCount ? pipelines[idx] : rhi::RenderPipelineHandle{};
+    }
+
+    [[nodiscard]] rhi::RenderPipelineHandle ResolveOrDefault(uint8_t blendMode,
+                                                             rhi::RenderPipelineHandle fallback) const noexcept {
+        if (blendMode < kBlendMode2DCount && pipelines[blendMode].IsValid()) {
+            return pipelines[blendMode];
+        }
+        return fallback;
+    }
+
+    [[nodiscard]] bool HasAll() const noexcept {
+        for (size_t i = 0; i < kBlendMode2DCount; ++i) {
+            if (!pipelines[i].IsValid()) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+enum class FilterMode2D : uint8_t {
+    Nearest = 0,
+    Linear = 1,
+};
+
+[[nodiscard]] inline rhi::SamplerDesc MakeSamplerDesc2D(FilterMode2D filter,
+                                                        rhi::AddressMode address = rhi::AddressMode::ClampToEdge,
+                                                        bool enableMipmaps = false,
+                                                        StringView label = StringView()) noexcept {
+    rhi::SamplerDesc desc{};
+    desc.label = label;
+    const rhi::FilterMode rhiFilter =
+        (filter == FilterMode2D::Linear) ? rhi::FilterMode::Linear : rhi::FilterMode::Nearest;
+    desc.minFilter = rhiFilter;
+    desc.magFilter = rhiFilter;
+    desc.mipmapFilter = enableMipmaps ? rhiFilter : rhi::FilterMode::Nearest;
+    desc.addressU = address;
+    desc.addressV = address;
+    desc.addressW = address;
+    desc.maxAnisotropy = 1.0f;
+    return desc;
+}
 
 enum class Draw2DKind : uint8_t {
     InstancedQuad48B = 0,
@@ -390,6 +507,174 @@ struct NinePatchData {
         }
     }
     return true;
+}
+
+// GPU frame-level camera UBO (std140-compatible 128B layout, 16B aligned).
+// Isolates per-frame-slot / per-viewport view-projection and subframe interpolation state.
+struct alignas(16) Camera2DUboData {
+    // Column-major 4x4 matrix (columns 0..3 packed consecutively for GLSL/Slang std140 mat4).
+    float viewProj[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    float invHalfViewportX = 0.0f;
+    float invHalfViewportY = 0.0f;
+    float viewportWidth = 0.0f;
+    float viewportHeight = 0.0f;
+    float cameraPosX = 0.0f;
+    float cameraPosY = 0.0f;
+    float cameraZoom = 1.0f;
+    float cameraRotation = 0.0f;
+    float interpolationAlpha = 1.0f;
+    float flipV = 0.0f; // 1.0f for WebGL2/bottom-left convention, 0.0f for top-left
+    float nearZ = -1000.0f;
+    float farZ = 1000.0f;
+    float safeAreaMinX = 0.0f;
+    float safeAreaMinY = 0.0f;
+    float safeAreaMaxX = 0.0f;
+    float safeAreaMaxY = 0.0f;
+};
+static_assert(sizeof(Camera2DUboData) == 128);
+static_assert(alignof(Camera2DUboData) == 16);
+
+// Converts a row-major 2D affine Mat3 (x' = m[0][0]*x + m[0][1]*y + m[0][2]) into a
+// std140 column-major 4x4 matrix with depth mapping [nearZ, farZ] -> [0, 1].
+inline void Mat3ToColumnMajorMat4(const Mat3& m, float nearZ, float farZ, bool flipV, float out[16]) noexcept {
+    const float ySign = flipV ? -1.0f : 1.0f;
+    const float zSpan = (farZ != nearZ) ? (farZ - nearZ) : 1.0f;
+    const float zScale = 1.0f / zSpan;
+    const float zBias = -nearZ * zScale;
+
+    // Column 0
+    out[0] = m.m[0][0];
+    out[1] = m.m[1][0] * ySign;
+    out[2] = 0.0f;
+    out[3] = 0.0f;
+    // Column 1
+    out[4] = m.m[0][1];
+    out[5] = m.m[1][1] * ySign;
+    out[6] = 0.0f;
+    out[7] = 0.0f;
+    // Column 2 (Z depth)
+    out[8] = 0.0f;
+    out[9] = 0.0f;
+    out[10] = zScale;
+    out[11] = 0.0f;
+    // Column 3 (translation)
+    out[12] = m.m[0][2];
+    out[13] = m.m[1][2] * ySign;
+    out[14] = zBias;
+    out[15] = 1.0f;
+}
+
+[[nodiscard]] inline float InterpolateAngleShortest2D(float prevRad, float currRad, float alpha) noexcept {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    float delta = currRad - prevRad;
+    while (delta > kPi) {
+        delta -= kTwoPi;
+    }
+    while (delta < -kPi) {
+        delta += kTwoPi;
+    }
+    return prevRad + delta * alpha;
+}
+
+[[nodiscard]] inline Result<void> InterpolateCamera2DParams(Vec2 prevPos, float prevRot, float prevZoom,
+                                                            Vec2 currPos, float currRot, float currZoom,
+                                                            float alpha, Vec2& outPos, float& outRot,
+                                                            float& outZoom) noexcept {
+    if (!IsFiniteFloat2D(prevPos.x) || !IsFiniteFloat2D(prevPos.y) || !IsFiniteFloat2D(prevRot) ||
+        !IsFiniteFloat2D(prevZoom) || !(prevZoom > 0.0f) || !IsFiniteFloat2D(currPos.x) ||
+        !IsFiniteFloat2D(currPos.y) || !IsFiniteFloat2D(currRot) || !IsFiniteFloat2D(currZoom) ||
+        !(currZoom > 0.0f) || !IsFiniteFloat2D(alpha) || alpha < 0.0f || alpha > 1.0f) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Renderer2D.CameraUbo"),
+                                           StringView("invalid camera interpolation parameters"), 1u});
+    }
+    outPos = Vec2(prevPos.x + (currPos.x - prevPos.x) * alpha, prevPos.y + (currPos.y - prevPos.y) * alpha);
+    outRot = InterpolateAngleShortest2D(prevRot, currRot, alpha);
+    outZoom = prevZoom + (currZoom - prevZoom) * alpha;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] inline Camera2DUboData BuildCamera2DUboFromMat3(const Mat3& worldToNdc, Vec2 viewportLogicalSize,
+                                                              Vec2 cameraPos, float zoom, float rotation, float alpha,
+                                                              bool flipV, float nearZ = -1000.0f, float farZ = 1000.0f,
+                                                              Rect2 safeArea = Rect2{}) noexcept {
+    Camera2DUboData ubo{};
+    Mat3ToColumnMajorMat4(worldToNdc, nearZ, farZ, flipV, ubo.viewProj);
+    ubo.viewportWidth = viewportLogicalSize.x;
+    ubo.viewportHeight = viewportLogicalSize.y;
+    ubo.invHalfViewportX = (viewportLogicalSize.x > 0.0f) ? (2.0f / viewportLogicalSize.x) : 0.0f;
+    ubo.invHalfViewportY = (viewportLogicalSize.y > 0.0f) ? (2.0f / viewportLogicalSize.y) : 0.0f;
+    ubo.cameraPosX = cameraPos.x;
+    ubo.cameraPosY = cameraPos.y;
+    ubo.cameraZoom = zoom;
+    ubo.cameraRotation = rotation;
+    ubo.interpolationAlpha = alpha;
+    ubo.flipV = flipV ? 1.0f : 0.0f;
+    ubo.nearZ = nearZ;
+    ubo.farZ = farZ;
+    ubo.safeAreaMinX = safeArea.position.x;
+    ubo.safeAreaMinY = safeArea.position.y;
+    ubo.safeAreaMaxX = safeArea.position.x + safeArea.size.x;
+    ubo.safeAreaMaxY = safeArea.position.y + safeArea.size.y;
+    return ubo;
+}
+
+[[nodiscard]] inline Camera2DUboData BuildScreenOrthoCameraUbo2D(float width, float height,
+                                                                 bool flipV = false) noexcept {
+    Mat3 screenToNdc = Mat3::Identity();
+    if (width > 0.0f && height > 0.0f) {
+        screenToNdc.m[0][0] = 2.0f / width;
+        screenToNdc.m[0][2] = -1.0f;
+        screenToNdc.m[1][1] = -2.0f / height;
+        screenToNdc.m[1][2] = 1.0f;
+    }
+    return BuildCamera2DUboFromMat3(screenToNdc, Vec2(width, height), Vec2(width * 0.5f, height * 0.5f), 1.0f, 0.0f,
+                                    1.0f, flipV, -1000.0f, 1000.0f, Rect2(Vec2(0.0f, 0.0f), Vec2(width, height)));
+}
+
+// SDF rounded rectangle helpers (CPU reference matching GPU fragment SDF formula).
+[[nodiscard]] inline float ClampCornerRadius2D(float cornerRadius, float width, float height) noexcept {
+    if (!(cornerRadius > 0.0f)) {
+        return 0.0f;
+    }
+    const float halfW = AbsFloat(width) * 0.5f;
+    const float halfH = AbsFloat(height) * 0.5f;
+    const float maxR = halfW < halfH ? halfW : halfH;
+    return cornerRadius < maxR ? cornerRadius : maxR;
+}
+
+[[nodiscard]] inline float EvaluateRoundedRectSdf2D(Vec2 localPos, Vec2 halfSize, float cornerRadius) noexcept {
+    const float r = ClampCornerRadius2D(cornerRadius, halfSize.x * 2.0f, halfSize.y * 2.0f);
+    const float qx = AbsFloat(localPos.x) - (halfSize.x - r);
+    const float qy = AbsFloat(localPos.y) - (halfSize.y - r);
+    const float ox = qx > 0.0f ? qx : 0.0f;
+    const float oy = qy > 0.0f ? qy : 0.0f;
+    const float outsideDist = std::sqrt(ox * ox + oy * oy);
+    const float maxQ = qx > qy ? qx : qy;
+    const float insideDist = maxQ < 0.0f ? maxQ : 0.0f;
+    return outsideDist + insideDist - r;
+}
+
+[[nodiscard]] inline float EvaluateRoundedRectCoverage2D(Vec2 localPos, Vec2 halfSize, float cornerRadius,
+                                                         float aaWidth = 1.0f) noexcept {
+    const float dist = EvaluateRoundedRectSdf2D(localPos, halfSize, cornerRadius);
+    if (!(aaWidth > 0.0f)) {
+        return dist <= 0.0f ? 1.0f : 0.0f;
+    }
+    const float halfAa = aaWidth * 0.5f;
+    float t = (halfAa - dist) / aaWidth;
+    if (t <= 0.0f) {
+        return 0.0f;
+    }
+    if (t >= 1.0f) {
+        return 1.0f;
+    }
+    return t * t * (3.0f - 2.0f * t);
 }
 
 [[nodiscard]] inline Result<void> ValidateMesh2DData(const Mesh2DData& mesh) noexcept {

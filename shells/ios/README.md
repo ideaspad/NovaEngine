@@ -1,0 +1,54 @@
+# N03 · iPhoneOS / Metal
+
+此目录提供主线程 UIKit 运行壳、CoreText 字形桥和离线归档入口。正式目标是 arm64 iPhoneOS，使用静态 Nano AOT、内嵌内容和 NVSH v2。引擎以 RGBA8 表示颜色，Metal 后端负责与 BGRA8 drawable 之间的附件映射。Runtime2D 当前的视口与输入共用坐标单位，壳把 UIKit 点、触摸位置和安全区统一换算为 drawable 像素，并以 DPR 1 交给 Runtime2D。
+
+宿主在设备完成初始化后按 CADisplayLink 帧驱动。拿不到 drawable 时跳过这次显示回调。帧槽忙时保留图像，下一次仅重绘。退到后台、布局变化或设备丢失后，首次成功呈现前关闭输入，并取消旧触控。恢复时重挂静态资源并核对首绘 tick。设备重建连续失败三次后停止，不会自动切到其他图形后端。
+
+## 可在 Windows 执行的检查
+
+从项目根运行以下命令。
+
+~~~powershell
+python -B shells/ios/test_export_ios.py -v
+python -B shells/ios/export_ios.py --help
+~~~
+
+测试覆盖模板叠加槽、版本编码、归档参数、签发配置、描述文件、签名缺失、文件摘要和 IPA 路径。它们不能代替 Apple SDK 编译、签发和真机验收。
+
+## 在受控 Mac 生成候选
+
+1. 在同一份源码快照准备 [RFC-0014 §2](../../docs/rfc/0014-native-graphics.md) 的受控实装清单与经独立核对的工具链锁。目标为 ios / Metal / release-2d-mobile / arm64 / Release。锁内 minimumOS 使用数字版本，宿主使用 iOS 13 及以上的窗口和字体接口。platform.msl 为 Metal 语言版本。platform.xcodeBuild、sdk.build 分别取 Xcode 和 iPhoneOS SDK 的实际构建号。使用同一份锁定的 RmlUi 和 daScript 源树。实际选中的 Xcode 工具必须与清单一致。
+2. 在实装清单的 dependencies 中以 dascript 和 rmlui 索引两份源码根目录，在 tools 中登记系统 xcrun、codesign、security 和构建所用的 cmake、xcodebuild、apple-clang、ld、metal、metallib 及离线 Shader 工具。归档前后均会复查受控输入。源码树摘要使用 [CI 快照](../../ci/verify_clean_build.py) 的口径。
+3. 在本机钥匙串预置签名身份，并安装与 Bundle ID 精确匹配的签发描述文件。签发 JSON 仅含下表七个字符串字段。私钥、密码、签名种子均留在受控环境中。引擎清单 Ed25519 签名与 Apple 代码签名分开验证。
+
+| 字段 | 取值来源 |
+| --- | --- |
+| bundleId | 已注册 App ID 的 Bundle ID |
+| teamId | 开发团队的 10 位标识 |
+| profileUUID | 已安装描述文件 UUID |
+| certificateSHA1 | 描述文件允许的签名证书指纹，40 位大写十六进制 |
+| method | 真机包用 release-testing。另支持 enterprise 和 app-store-connect，均只导出至本机 |
+| version | 三段数字的用户版本 |
+| buildNumber | CFBundleVersion 数字构建号，独立于 NovaBuildId |
+
+4. 在仓外指定互不覆盖的全新输出目录。以下 shell 变量由构建机提供。第一步编译 Metal 库并生成签名内容与静态 C++ 输入，第二步按相同锁、外部信任公钥及独立签发配置生成 Xcode 工程、Archive、dSYM 和 IPA。
+
+~~~sh
+python3 -B tools/project_builder/nova_build.py export \
+  --project "$PROJECT" --target ios --backend Metal --profile release-2d-mobile \
+  --runtime-mode runtime-2d --native-package-dir "$NATIVE" --out "$PACKAGE" \
+  --signing-key "$MANIFEST_SIGNING_FILE" --toolchain-inventory "$INVENTORY" \
+  --toolchain-lock "$LOCK" --toolchain-sha256 "$APPROVED_SHA256"
+
+python3 -B shells/ios/export_ios.py \
+  --package "$PACKAGE" --native "$NATIVE" --inventory "$INVENTORY" --lock "$LOCK" \
+  --sha256 "$APPROVED_SHA256" --trusted-key "$PUBLIC_KEY_HEX" \
+  --signing "$SIGNING_JSON" --profile "$MOBILEPROVISION" \
+  --dascript "$DASCRIPT_DIR" --rmlui "$RMLUI_SOURCE_DIR" --out "$ARCHIVE_ROOT"
+~~~
+
+目录内保留 configure.log、archive.log、export.log、NovaGame.xcarchive 与 candidate 子目录。只有在归档应用和导出的安装包均完成核验后才会写入 verified.json。检查日志和摘要，失败目录保留给诊断，重试使用新目录。签发材料和描述文件可能包含设备标识，归档应保存在受控位置。脚本不上传、不安装、不接受许可。
+
+## 真机验收交接
+
+使用与登记设备匹配的可安装包，保留设备型号、系统、构建号、包与工具锁摘要和 dSYM。按 [验收矩阵](../../docs/engineering/RENDERING_ACCEPTANCE.md) 逐项核对四角异色、裁剪、旋转与安全区、CJK 字形与输入法、双指取消、切后台和恢复首触、低内存、空 drawable、命令错误与恢复首绘、冷启及长稳。Metal 验证和内存诊断使用单独的开发配置。导出报告固定记录 physicalDeviceExecuted=false，真机记录独立保存。

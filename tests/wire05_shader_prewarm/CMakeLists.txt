@@ -20,8 +20,14 @@ endif()
 set(backend webgl2)
 add_subdirectory("${root}/engine/rendering/rhi/backends/${backend}" backend EXCLUDE_FROM_ALL)
 
-add_executable(wire05_shader_prewarm wire05_${backend}_main.cpp)
-target_include_directories(wire05_shader_prewarm PRIVATE "${PACKED_DIR}/${backend}")
+add_executable(wire05_shader_prewarm
+    wire05_${backend}_main.cpp
+    "${root}/engine/rendering/core/pipeline_cache.cpp"
+)
+target_include_directories(wire05_shader_prewarm PRIVATE
+    "${PACKED_DIR}/${backend}"
+    "${root}/engine/rendering"
+)
 target_link_libraries(wire05_shader_prewarm PRIVATE
     nova_shader_runtime
     nova_rhi_${backend}

@@ -4,6 +4,8 @@
 namespace nova::input {
 using ActionId = uint64_t;
 using BindingId = uint64_t;
+using ContextGroupId = uint32_t;
+inline constexpr ContextGroupId kGlobalContextGroup = 0u;
 inline constexpr uint32_t kMaxActions = 64;
 inline constexpr uint32_t kMaxBindings = 256;
 enum class ActionValueType : uint8_t { Button, Axis1D, Axis2D, Pointer };
@@ -14,6 +16,9 @@ struct ActionDef {
     ActionValueType type = ActionValueType::Button;
     AggregateMode aggregate = AggregateMode::MaxMagnitude;
     uint32_t bufferTicks = 0;
+    // Non-zero contextGroup scopes keybinding conflict checks so distinct contexts
+    // (e.g. Gameplay=1 vs Menu=2) can reuse the same physical keys cleanly.
+    ContextGroupId contextGroup = kGlobalContextGroup;
 };
 struct Calibration {
     float inner = 0;
@@ -33,6 +38,7 @@ struct InputBinding {
     uint32_t downCode = 0;
     uint32_t padSlot = kNoSlot;
     Calibration calibration{};
+    uint8_t requiredModifiers = kModNone;
 };
 struct BindingOverride {
     BindingId stableBindingId = 0;
@@ -52,6 +58,9 @@ public:
                                     Span<const InputBinding> bindings);
     // Explicitly declares an empty gameplay action map so generic pointer/UI routing works without auto-filled bindings.
     [[nodiscard]] Result<void> LoadEmpty(AllocatorContext allocator);
+    // Loads a declarative project ActionMap JSON document (version 1, actions + bindings, W3C code names or numeric).
+    // Preserves the existing map and revision on any parse or validation failure.
+    [[nodiscard]] Result<void> LoadFromJson(AllocatorContext allocator, StringView jsonText);
     void Clear() noexcept;
     [[nodiscard]] Result<void> Override(BindingOverride change);
     Span<const ActionDef> Actions() const {

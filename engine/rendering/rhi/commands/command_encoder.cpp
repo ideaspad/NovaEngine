@@ -3,6 +3,7 @@
 #include <atomic>
 #include <utility>
 
+#include "device/device_base.hpp"
 #include "hash/hash.hpp"
 #include "resources/format.hpp"
 #include "resources/descriptors.hpp"
@@ -10,6 +11,37 @@
 namespace nova::rhi {
 
 namespace {
+
+#if defined(__clang__) || defined(__GNUC__)
+#define NOVA_RHI_NOINLINE [[gnu::noinline]]
+#elif defined(_MSC_VER)
+#define NOVA_RHI_NOINLINE [[msvc::noinline]]
+#else
+#define NOVA_RHI_NOINLINE
+#endif
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_RHI_ENC_MSG(lit) ""
+#else
+#define NOVA_RHI_ENC_MSG(lit) lit
+#endif
+
+[[nodiscard]] NOVA_RHI_NOINLINE Error MakeEncoderError(ErrorCode code, const char* domain, const char* message,
+                                                       u32 position) noexcept {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    (void)domain;
+    (void)message;
+    return Error{code, StringView(), StringView(), position};
+#else
+    return Error{code, StringView(domain), StringView(message), position};
+#endif
+}
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] NOVA_RHI_NOINLINE Result<void> FailEncoderShipping(ErrorCode code, u32 position) noexcept {
+    return Result<void>::Failure(Error{code, StringView(), StringView(), position});
+}
+#endif
 
 std::atomic<u64> g_commandBufferIdCounter{0};
 
@@ -121,8 +153,8 @@ template <typename T>
         }
     }
     if (count > SIZE_MAX || !ReserveRecords(usages, static_cast<size_t>(count))) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.CommandEncoder"),
-                                           StringView("draw usage allocation failed"), position});
+        return Result<void>::Failure(MakeEncoderError(ErrorCode::OutOfMemory, NOVA_RHI_ENC_MSG("RHI.CommandEncoder"),
+                                                      NOVA_RHI_ENC_MSG("draw usage allocation failed"), position));
     }
     return Result<void>::Success();
 }
@@ -137,6 +169,19 @@ template <typename T>
 }
 
 } // namespace
+
+NOVA_RHI_NOINLINE Result<void> CommandEncoder::Fail(ErrorCode code, const char* message, u32 position) noexcept {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    (void)message;
+    return Result<void>::Failure(Error{code, StringView(), StringView(), position});
+#else
+    return Result<void>::Failure(Error{code, StringView("RHI.CommandEncoder"), StringView(message), position});
+#endif
+}
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define Fail(code, message, position) FailEncoderShipping((code), (position))
+#endif
 
 Result<void> CommandEncoder::Initialize(IDevice& device, AllocatorContext allocator,
                                         const CommandEncoderDescriptor& desc) noexcept {
@@ -158,8 +203,9 @@ Result<void> CommandEncoder::Initialize(IDevice& device, AllocatorContext alloca
         }
         if (m_stream.IsValid() && m_stream.CapacityBytes() >= desc.arenaCapacityBytes) {
             m_stream.Reset();
+            m_stream.SetCommandLimit(desc.commandLimit);
         } else {
-            const Result<void> streamResult = m_stream.Initialize(allocator, desc.arenaCapacityBytes);
+            const Result<void> streamResult = m_stream.Initialize(allocator, desc.arenaCapacityBytes, desc.commandLimit);
             if (streamResult.IsErr()) {
                 m_initialized = false;
                 return streamResult;
@@ -173,7 +219,7 @@ Result<void> CommandEncoder::Initialize(IDevice& device, AllocatorContext alloca
             m_initialized = false;
             return Fail(ErrorCode::OutOfMemory, "command encoder metadata allocation failed", 0);
         }
-        const Result<void> streamResult = m_stream.Initialize(allocator, desc.arenaCapacityBytes);
+        const Result<void> streamResult = m_stream.Initialize(allocator, desc.arenaCapacityBytes, desc.commandLimit);
         if (streamResult.IsErr()) {
             m_initialized = false;
             return streamResult;
@@ -289,6 +335,9 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
         desc.colorAttachments.Size() > kMaxRenderPassColorAttachments) {
         return Fail(ErrorCode::OutOfCapacity, "render pass color attachment count exceeds limit", position);
     }
+    if (!desc.colorAttachments.IsEmpty() && desc.colorAttachments.Data() == nullptr) {
+        return Fail(ErrorCode::InvalidArgument, "color attachment span has null data", position);
+    }
     if (desc.colorAttachments.IsEmpty() && desc.depthStencil == nullptr) {
         return Fail(ErrorCode::InvalidArgument, "render pass requires at least one attachment", position);
     }
@@ -308,11 +357,16 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
     u32 attachmentLayerCounts[kMaxRenderPassColorAttachments + 1] = {};
     u32 attachmentCount = 0;
     auto overlapsAttachment = [&](u64 texture, u32 baseMip, u32 mipCount, u32 baseLayer, u32 layerCount) {
+        const u64 mipEnd = static_cast<u64>(baseMip) + static_cast<u64>(mipCount);
+        const u64 layerEnd = static_cast<u64>(baseLayer) + static_cast<u64>(layerCount);
         for (u32 a = 0; a < attachmentCount; ++a) {
-            const bool mipOverlap = baseMip < attachmentBaseMips[a] + attachmentMipCounts[a] &&
-                                    attachmentBaseMips[a] < baseMip + mipCount;
-            const bool layerOverlap = baseLayer < attachmentBaseLayers[a] + attachmentLayerCounts[a] &&
-                                      attachmentBaseLayers[a] < baseLayer + layerCount;
+            const u64 existingMipEnd = static_cast<u64>(attachmentBaseMips[a]) + static_cast<u64>(attachmentMipCounts[a]);
+            const u64 existingLayerEnd =
+                    static_cast<u64>(attachmentBaseLayers[a]) + static_cast<u64>(attachmentLayerCounts[a]);
+            const bool mipOverlap = static_cast<u64>(baseMip) < existingMipEnd &&
+                                    static_cast<u64>(attachmentBaseMips[a]) < mipEnd;
+            const bool layerOverlap = static_cast<u64>(baseLayer) < existingLayerEnd &&
+                                      static_cast<u64>(attachmentBaseLayers[a]) < layerEnd;
             if (attachmentTextures[a] == texture && mipOverlap && layerOverlap) {
                 return true;
             }
@@ -343,6 +397,10 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
         }
         if (!IsLoadOpValid(attachment.loadOp) || !IsStoreOpValid(attachment.storeOp)) {
             return Fail(ErrorCode::UnsupportedPlatform, "unsupported attachment load/store operation", position);
+        }
+        if (!IsFinite(attachment.clearValue.r) || !IsFinite(attachment.clearValue.g) ||
+            !IsFinite(attachment.clearValue.b) || !IsFinite(attachment.clearValue.a)) {
+            return Fail(ErrorCode::InvalidArgument, "color attachment clear value must be finite", position);
         }
         Extent3D mipExtent{};
         const Result<void> extentResult = ComputeMipExtent(textureDesc.Value(), viewDesc.Value().range.baseMipLevel,
@@ -412,6 +470,9 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
             !IsLoadOpValid(depth.stencilLoadOp) || !IsStoreOpValid(depth.stencilStoreOp)) {
             return Fail(ErrorCode::UnsupportedPlatform, "unsupported depth/stencil load/store operation", position);
         }
+        if (!IsFinite(depth.depthClearValue) || depth.depthClearValue < 0.0f || depth.depthClearValue > 1.0f) {
+            return Fail(ErrorCode::InvalidArgument, "depth clear value must be finite and in [0, 1]", position);
+        }
         Extent3D mipExtent{};
         const Result<void> extentResult = ComputeMipExtent(textureDesc.Value(), viewDesc.Value().range.baseMipLevel,
                                                            mipExtent);
@@ -428,7 +489,6 @@ Result<void> CommandEncoder::BeginRenderPass(const RenderPassDesc& desc) noexcep
         if (!haveExtent) {
             targetExtent = extent;
             sampleCount = textureDesc.Value().sampleCount;
-            haveExtent = true;
         } else if (extent.width != targetExtent.width || extent.height != targetExtent.height ||
                    textureDesc.Value().sampleCount != sampleCount) {
             return Fail(ErrorCode::InvalidArgument, "render pass attachments have mismatched extent or sample count",
@@ -1047,6 +1107,9 @@ Result<void> CommandEncoder::CopyBufferToTexture(const BufferTextureCopy& copy) 
         return Fail(ErrorCode::InvalidArgument, "copy region exceeds texture mip extent", position);
     }
     const FormatInfo info = GetFormatInfo(textureDesc.Value().format);
+    if (!info.known || info.blockWidth == 0u || info.blockHeight == 0u || info.bytesPerBlock == 0u) {
+        return Fail(ErrorCode::InvalidArgument, "unsupported or unknown texture format for copy", position);
+    }
     if (info.compressed) {
         if ((copy.origin.x % info.blockWidth) != 0 || (copy.origin.y % info.blockHeight) != 0 ||
             (copy.extent.width % info.blockWidth) != 0 || (copy.extent.height % info.blockHeight) != 0) {
@@ -1128,7 +1191,14 @@ Result<void> CommandEncoder::RecordBarriers(Span<const Barrier> barriers) noexce
     if (m_inPass) {
         return Fail(ErrorCode::InvalidState, "barriers cannot be recorded inside render pass", position);
     }
-    if (barriers.Size() > SIZE_MAX - m_barriers.Size()) {
+    // RFC-0013 搂07 / RHI 搂6.1: zero-length barrier records are forbidden; empty input emits no command.
+    if (barriers.IsEmpty()) {
+        return Result<void>::Success();
+    }
+    if (barriers.Data() == nullptr) {
+        return Fail(ErrorCode::InvalidArgument, "barrier span has null data pointer", position);
+    }
+    if (barriers.Size() > UINT32_MAX || m_barriers.Size() > static_cast<size_t>(UINT32_MAX) - barriers.Size()) {
         return Fail(ErrorCode::SizeOverflow, "barrier count overflow", position);
     }
     const size_t neededBarriers = m_barriers.Size() + barriers.Size();
@@ -1137,10 +1207,17 @@ Result<void> CommandEncoder::RecordBarriers(Span<const Barrier> barriers) noexce
             return Fail(ErrorCode::OutOfMemory, "barrier table allocation failed", position);
         }
     }
+    CommandBarriersPayload payload{};
+    payload.first = static_cast<u32>(m_barriers.Size());
+    payload.count = static_cast<u32>(barriers.Size());
+    // Reserve barrier table first, then append stream command so stream failure rolls back
+    // cleanly without leaving orphaned barrier entries.
+    const Result<size_t> appendResult = m_stream.Append(CommandOp::Barriers, &payload, sizeof(payload));
+    if (appendResult.IsErr()) {
+        return Fail(appendResult.Code(), "command arena full for RecordBarriers", position);
+    }
     for (size_t i = 0; i < barriers.Size(); ++i) {
-        if (!m_barriers.TryPushBack(barriers[i])) {
-            return Fail(ErrorCode::OutOfMemory, "barrier table push failed", position);
-        }
+        (void)m_barriers.TryPushBack(barriers[i]);
     }
     return Result<void>::Success();
 }
@@ -1161,6 +1238,8 @@ Result<void> CommandEncoder::FinishInto(CommandBuffer& out) noexcept {
     }
     out.m_sealed = false;
     out.m_commandCount = 0;
+    out.m_formatVersion = kCommandStreamFormatVersion;
+    out.m_deviceEpoch = 0;
     out.m_id = 0;
     out.m_hash = 0;
     const bool reuse = SameAllocator(out.m_allocator, m_allocator);
@@ -1171,41 +1250,23 @@ Result<void> CommandEncoder::FinishInto(CommandBuffer& out) noexcept {
         out.m_references.Clear();
     } else {
         out.m_allocator = m_allocator;
-        out.m_bytes = Array<u8>(m_allocator);
-        out.m_barriers = Array<Barrier>(m_allocator);
-        out.m_usage = Array<CommandUsageRecord>(m_allocator);
-        out.m_references = Array<CommandReference>(m_allocator);
+        out.m_bytes = detail::TrivialSlab<u8, kCommandRecordAlignment>(m_allocator);
+        out.m_barriers = detail::TrivialSlab<Barrier>(m_allocator);
+        out.m_usage = detail::TrivialSlab<CommandUsageRecord>(m_allocator);
+        out.m_references = detail::TrivialSlab<CommandReference>(m_allocator);
     }
-    auto reserveTarget = [&](auto& arr, size_t needed) noexcept -> bool {
-        if (needed <= arr.Capacity()) {
-            return true;
-        }
-        const size_t cap = arr.Capacity() > 0u ? NextGrowthCapacity(arr.Capacity(), needed, needed) : needed;
-        return arr.Reserve(cap);
-    };
     const Span<const u8> bytes = m_stream.Bytes();
-    if (!reserveTarget(out.m_bytes, bytes.Size())) {
+    if (!out.m_bytes.AssignCopy(bytes.Data(), bytes.Size())) {
         return Fail(ErrorCode::OutOfMemory, "command buffer byte allocation failed", position);
     }
-    for (size_t i = 0; i < bytes.Size(); ++i) {
-        if (!out.m_bytes.TryPushBack(bytes[i])) {
-            return Fail(ErrorCode::OutOfMemory, "command buffer byte push failed", position);
-        }
-    }
-    if (!reserveTarget(out.m_barriers, m_barriers.Size()) || !reserveTarget(out.m_usage, m_usage.Size()) ||
-        !reserveTarget(out.m_references, m_references.Size())) {
+    if (!out.m_barriers.AssignCopy(m_barriers.Data(), m_barriers.Size()) ||
+        !out.m_usage.AssignCopy(m_usage.Data(), m_usage.Size()) ||
+        !out.m_references.AssignCopy(m_references.Data(), m_references.Size())) {
         return Fail(ErrorCode::OutOfMemory, "command buffer metadata allocation failed", position);
     }
-    for (size_t i = 0; i < m_barriers.Size(); ++i) {
-        (void)out.m_barriers.TryPushBack(*m_barriers.TryGet(i));
-    }
-    for (size_t i = 0; i < m_usage.Size(); ++i) {
-        (void)out.m_usage.TryPushBack(*m_usage.TryGet(i));
-    }
-    for (size_t i = 0; i < m_references.Size(); ++i) {
-        (void)out.m_references.TryPushBack(*m_references.TryGet(i));
-    }
     out.m_commandCount = m_stream.CommandCount();
+    out.m_formatVersion = kCommandStreamFormatVersion;
+    out.m_deviceEpoch = m_device->GetEpoch();
     out.m_id = g_commandBufferIdCounter.fetch_add(1, std::memory_order_relaxed) + 1;
     out.m_hash = Hash64(out.m_bytes.Data(), out.m_bytes.Size(), 0x434D4442u);
     out.m_sealed = true;
@@ -1236,5 +1297,118 @@ void CommandEncoder::Abort() noexcept {
     m_passIndex = 0;
     m_activePassIndex = 0;
 }
+
+#if NOVA_RHI_ENABLE_TEST_HOOKS
+Result<CommandBuffer> CommandBuffer::CreateSyntheticForTest(
+        AllocatorContext allocator, Span<const u8> rawBytes, Span<const Barrier> barriers,
+        Span<const CommandUsageRecord> usage, Span<const CommandReference> references, u32 commandCount,
+        u32 deviceEpoch, u32 formatVersion, bool sealed) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<CommandBuffer>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.CommandBuffer"),
+                                                    StringView("invalid allocator for synthetic command buffer"), 0});
+    }
+    CommandBuffer out;
+    out.m_allocator = allocator;
+    out.m_bytes = detail::TrivialSlab<u8, kCommandRecordAlignment>(allocator);
+    out.m_barriers = detail::TrivialSlab<Barrier>(allocator);
+    out.m_usage = detail::TrivialSlab<CommandUsageRecord>(allocator);
+    out.m_references = detail::TrivialSlab<CommandReference>(allocator);
+    if (!out.m_bytes.AssignCopy(rawBytes.Data(), rawBytes.Size()) ||
+        !out.m_barriers.AssignCopy(barriers.Data(), barriers.Size()) ||
+        !out.m_usage.AssignCopy(usage.Data(), usage.Size()) ||
+        !out.m_references.AssignCopy(references.Data(), references.Size())) {
+        return Result<CommandBuffer>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.CommandBuffer"),
+                                                    StringView("synthetic command buffer allocation failed"), 0});
+    }
+    out.m_commandCount = commandCount;
+    out.m_formatVersion = formatVersion;
+    out.m_deviceEpoch = deviceEpoch;
+    out.m_id = g_commandBufferIdCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    out.m_hash = Hash64(out.m_bytes.Data(), out.m_bytes.Size(), 0x434D4442u);
+    out.m_sealed = sealed;
+    return Result<CommandBuffer>::Success(std::move(out));
+}
+#endif
+
+SegmentedSubmitResult SubmitCommandSegments(
+        DeviceBase& device, Span<const PlannedSegmentDesc> segments, Span<SubmissionToken> outPublishedTokens
+#if NOVA_RHI_ENABLE_TEST_HOOKS
+        , SegmentFaultInjection injection
+#endif
+        ) noexcept {
+    SegmentedSubmitResult result{};
+    if (outPublishedTokens.Size() < segments.Size()) {
+        result.error = MakeEncoderError(ErrorCode::BufferTooSmall, NOVA_RHI_ENC_MSG("RHI.SubmitSegments"),
+                                        NOVA_RHI_ENC_MSG("output token buffer smaller than segment count"), 0);
+        return result;
+    }
+    if (!segments.IsEmpty() && outPublishedTokens.Data() == nullptr) {
+        result.error = MakeEncoderError(ErrorCode::InvalidArgument, NOVA_RHI_ENC_MSG("RHI.SubmitSegments"),
+                                        NOVA_RHI_ENC_MSG("output token buffer has null data"), 0);
+        return result;
+    }
+
+    // Validate resource liveness and backend constraints before publishing any token.
+    FramePreflightRequest request{};
+    request.expectedEpoch = device.GetEpoch();
+    request.segments = segments;
+    const Result<FramePreflightResult> checked = device.PreflightFrame(request);
+    if (checked.IsErr()) {
+        result.error = checked.GetError();
+        return result;
+    }
+    if (!checked.Value().ok) {
+        const FramePreflightError& failure = checked.Value().firstError;
+        result.failedSegmentIndex = failure.segmentIndex;
+        result.errorByteOffset = failure.commandByteOffset;
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+        result.error = Error{failure.code, StringView(), StringView(), failure.commandByteOffset};
+#else
+        result.error = Error{failure.code, StringView("RHI.SubmitSegments"), failure.message,
+                             failure.commandByteOffset};
+#endif
+        if (failure.segmentIndex < segments.Size() && failure.commandByteOffset != kInvalidIndex32) {
+            const CommandBuffer* buffer = segments[failure.segmentIndex].commandBuffer;
+            if (buffer != nullptr) {
+                CommandStreamReader reader(buffer->Bytes());
+                CommandRecordView record;
+                while (reader.Offset() < failure.commandByteOffset && reader.Next(record)) {
+                    ++result.errorCommandPosition;
+                }
+                if (reader.Offset() < buffer->Bytes().Size()) {
+                    ++result.errorCommandPosition;
+                }
+            }
+        }
+        return result;
+    }
+
+    for (u32 s = 0; s < segments.Size(); ++s) {
+#if NOVA_RHI_ENABLE_TEST_HOOKS
+        if (injection.beforeSubmit != nullptr) {
+            injection.beforeSubmit(device, s, injection.context);
+        }
+#endif
+        const Result<SubmissionToken> submitted = device.Submit(*segments[s].commandBuffer);
+        if (submitted.IsErr()) {
+            result.failedSegmentIndex = s;
+            result.error = submitted.GetError();
+            result.errorCommandPosition = result.error.position;
+            result.errorByteOffset = kInvalidIndex32;
+            break;
+        }
+        outPublishedTokens[s] = submitted.Value();
+        result.publishedSegmentCount = s + 1u;
+    }
+    device.ReleasePreflightReservation(checked.Value().reservationId);
+    result.ok = result.publishedSegmentCount == segments.Size();
+    return result;
+}
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#undef Fail
+#endif
+#undef NOVA_RHI_ENC_MSG
+#undef NOVA_RHI_NOINLINE
 
 } // namespace nova::rhi

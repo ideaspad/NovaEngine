@@ -9,6 +9,8 @@ using namespace nova;
 using namespace nova::asset::cook;
 unsigned checks = 0;
 
+static_assert(sizeof(Entry) <= 96, "CookedBundle::Entry must use CSR edge table without inline dependencies[64]");
+
 void Check(bool ok, const char* text, int line) {
     ++checks;
     if (!ok) {
@@ -28,6 +30,146 @@ template <class T> T Must(Result<T> result, int line) {
     return std::move(result.Value());
 }
 #define NOVA_GET(x) Must((x), __LINE__)
+
+void PushU16(Array<uint8_t>& out, uint16_t v) {
+    NOVA_CHECK(out.TryPushBack(uint8_t(v & 0xFFu)) && out.TryPushBack(uint8_t((v >> 8u) & 0xFFu)));
+}
+void PushU32(Array<uint8_t>& out, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) {
+        NOVA_CHECK(out.TryPushBack(uint8_t((v >> (8u * i)) & 0xFFu)));
+    }
+}
+void PushU64(Array<uint8_t>& out, uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) {
+        NOVA_CHECK(out.TryPushBack(uint8_t((v >> (8u * i)) & 0xFFu)));
+    }
+}
+
+void CheckLargeNat1AndMultiPageNat2(AllocatorContext allocator) {
+    // 1) Lift 64-tile hard limit: build a valid 128-tile NAT1 atlas (16x8 grid of 2x2 tiles with 2px pitch=4 -> 64x32).
+    {
+        constexpr uint16_t kGridCols = 16;
+        constexpr uint16_t kGridRows = 8;
+        constexpr uint32_t kTiles = kGridCols * kGridRows; // 128 > 64!
+        constexpr uint16_t kW = kGridCols * 4;             // 64
+        constexpr uint16_t kH = kGridRows * 4;             // 32
+        Array<uint8_t> nat1(allocator);
+        NOVA_CHECK(nat1.Reserve(16u + kTiles * 16u + uint32_t(kW) * kH * 4u));
+        const char magic[4] = {'N', 'A', 'T', '1'};
+        for (char c : magic) {
+            NOVA_CHECK(nat1.TryPushBack(uint8_t(c)));
+        }
+        PushU16(nat1, kW);
+        PushU16(nat1, kH);
+        PushU32(nat1, 1u); // premultiplied = true
+        PushU32(nat1, kTiles);
+        for (uint32_t i = 0; i < kTiles; ++i) {
+            const uint16_t col = uint16_t(i % kGridCols);
+            const uint16_t row = uint16_t(i / kGridCols);
+            PushU64(nat1, 1000u + uint64_t(i) * 3u);
+            PushU16(nat1, uint16_t(1u + col * 4u));
+            PushU16(nat1, uint16_t(1u + row * 4u));
+            PushU16(nat1, 2u);
+            PushU16(nat1, 2u);
+        }
+        for (uint32_t i = 0; i < uint32_t(kW) * kH * 4u; ++i) {
+            NOVA_CHECK(nat1.TryPushBack(uint8_t(i & 0xFFu)));
+        }
+        const auto atlas = NOVA_GET(AtlasView::Parse(nat1.AsSpan()));
+        NOVA_CHECK(atlas.Count() == kTiles && atlas.PageCount() == 1u && atlas.Premultiplied() && !atlas.Extruded());
+        for (uint32_t i = 0; i < kTiles; ++i) {
+            const uint64_t g = 1000u + uint64_t(i) * 3u;
+            const auto tile = NOVA_GET(atlas.Find(g));
+            const uint16_t col = uint16_t(i % kGridCols);
+            const uint16_t row = uint16_t(i / kGridCols);
+            NOVA_CHECK(tile.guid == g && tile.page == 0u && tile.x == 1u + col * 4u && tile.y == 1u + row * 4u &&
+                       tile.width == 2u && tile.height == 2u);
+            NOVA_CHECK(tile.uv.position.ApproxEquals({float(tile.x) / kW, float(tile.y) / kH}) &&
+                       tile.uv.size.ApproxEquals({2.0f / kW, 2.0f / kH}));
+            NOVA_CHECK(!atlas.Find(g + 1u));
+        }
+        NOVA_CHECK(!atlas.Find(0u) && !atlas.Find(999u) && !atlas.Find(999999u));
+    }
+
+    // 2) Multi-page NAT2 atlas with premultiplied + extruded flags and O(log N) lookup across pages.
+    {
+        const uint32_t page0Off = 20u + 2u * 16u + 3u * 20u; // 112
+        const uint32_t page0Bytes = 8u * 4u * 4u;            // 128
+        const uint32_t page1Off = page0Off + page0Bytes;     // 240
+        const uint32_t page1Bytes = 6u * 6u * 4u;            // 144
+        Array<uint8_t> nat2(allocator);
+        NOVA_CHECK(nat2.Reserve(page1Off + page1Bytes));
+        const char magic[4] = {'N', 'A', 'T', '2'};
+        for (char c : magic) {
+            NOVA_CHECK(nat2.TryPushBack(uint8_t(c)));
+        }
+        PushU32(nat2, 3u); // premultiplied | extruded
+        PushU32(nat2, 2u); // pageCount
+        PushU32(nat2, 3u); // tileCount
+        PushU32(nat2, 0u); // reserved
+        // Page 0: 8x4
+        PushU16(nat2, 8u);
+        PushU16(nat2, 4u);
+        PushU32(nat2, page0Off);
+        PushU32(nat2, page0Bytes);
+        PushU32(nat2, 0u);
+        // Page 1: 6x6
+        PushU16(nat2, 6u);
+        PushU16(nat2, 6u);
+        PushU32(nat2, page1Off);
+        PushU32(nat2, page1Bytes);
+        PushU32(nat2, 0u);
+        // Tile 0 (guid 10, page 0, at 1,1 size 2x2)
+        PushU64(nat2, 10u);
+        PushU16(nat2, 1u);
+        PushU16(nat2, 1u);
+        PushU16(nat2, 2u);
+        PushU16(nat2, 2u);
+        PushU16(nat2, 0u);
+        PushU16(nat2, 0u);
+        // Tile 1 (guid 20, page 1, at 1,1 size 4x4)
+        PushU64(nat2, 20u);
+        PushU16(nat2, 1u);
+        PushU16(nat2, 1u);
+        PushU16(nat2, 4u);
+        PushU16(nat2, 4u);
+        PushU16(nat2, 1u);
+        PushU16(nat2, 0u);
+        // Tile 2 (guid 30, page 0, at 5,1 size 2x2)
+        PushU64(nat2, 30u);
+        PushU16(nat2, 5u);
+        PushU16(nat2, 1u);
+        PushU16(nat2, 2u);
+        PushU16(nat2, 2u);
+        PushU16(nat2, 0u);
+        PushU16(nat2, 0u);
+        for (uint32_t i = 0; i < page0Bytes; ++i) {
+            NOVA_CHECK(nat2.TryPushBack(uint8_t(0xA0u)));
+        }
+        for (uint32_t i = 0; i < page1Bytes; ++i) {
+            NOVA_CHECK(nat2.TryPushBack(uint8_t(0xB0u)));
+        }
+
+        const auto atlas = NOVA_GET(AtlasView::Parse(nat2.AsSpan()));
+        NOVA_CHECK(atlas.PageCount() == 2u && atlas.Count() == 3u && atlas.Premultiplied() && atlas.Extruded());
+        NOVA_CHECK(atlas.Width() == 8u && atlas.Height() == 4u && atlas.Pixels().Size() == page0Bytes);
+        const auto p0 = NOVA_GET(atlas.Page(0u));
+        const auto p1 = NOVA_GET(atlas.Page(1u));
+        NOVA_CHECK(p0.width == 8u && p0.height == 4u && p0.pixels[0] == 0xA0u);
+        NOVA_CHECK(p1.width == 6u && p1.height == 6u && p1.pixels[0] == 0xB0u);
+        NOVA_CHECK(!atlas.Page(2u));
+        const auto t1 = NOVA_GET(atlas.Find(20u));
+        NOVA_CHECK(t1.page == 1u && t1.uv.position.ApproxEquals({1.0f / 6.0f, 1.0f / 6.0f}) &&
+                   t1.uv.size.ApproxEquals({4.0f / 6.0f, 4.0f / 6.0f}));
+        const auto t2 = NOVA_GET(atlas.Find(30u));
+        NOVA_CHECK(t2.page == 0u && t2.uv.position.ApproxEquals({5.0f / 8.0f, 1.0f / 4.0f}));
+        NOVA_CHECK(!atlas.Find(25u));
+        // Negative: truncated NAT2 and out-of-range pageIndex rejected.
+        NOVA_CHECK(!AtlasView::Parse({nat2.Data(), nat2.Size() - 1u}));
+        nat2.Data()[20u + 32u + 16u] = 2u; // bad pageIndex=2 on tile 0
+        NOVA_CHECK(!AtlasView::Parse(nat2.AsSpan()));
+    }
+}
 
 Array<uint8_t> Read(AllocatorContext allocator, const char* name) {
     FILE* file = fopen(name, "rb");
@@ -82,11 +224,17 @@ void CheckPrefab(Array<uint8_t>& data) {
     NOVA_CHECK(!PrefabView::Parse(data.AsSpan()));
 }
 void Run(AllocatorContext allocator, StringView profile, unsigned expected) {
-    const auto index = Read(allocator, "cooked_manifest.json");
+    CheckLargeNat1AndMultiPageNat2(allocator);
+    auto index = Read(allocator, "cooked_manifest.json");
     const StringView json{reinterpret_cast<const char*>(index.Data()), index.Size()};
     NOVA_CHECK(!CookedBundle::Parse(allocator, {json.Data(), json.Size() - 2}));
     auto bundle = NOVA_GET(CookedBundle::Parse(allocator, json));
     NOVA_CHECK(bundle.Profile() == profile && bundle.Entries().Size() == expected && !bundle.Find(100));
+    // Keep lengths and all asset rows intact. A family or substring match must not accept an unknown target.
+    const size_t profileStart = size_t(bundle.Profile().Data() - json.Data());
+    index.Data()[profileStart] ^= 0x20u;
+    NOVA_CHECK(!CookedBundle::Parse(allocator, json));
+    index.Data()[profileStart] ^= 0x20u;
     if (expected > 256) {
         NOVA_CHECK(index.Size() > 1024 * 1024);
         for (const char* file : {"duplicate.json", "oversize.json", "overcount.json", "forward.json"}) {
@@ -95,7 +243,8 @@ void Run(AllocatorContext allocator, StringView profile, unsigned expected) {
             NOVA_CHECK(!CookedBundle::Parse(allocator, bad));
         }
     }
-    NOVA_CHECK(bundle.Find(8) && bundle.Find(8)->count == 2 && bundle.Find(8)->dependencies[1] == 6);
+    const Entry* e8 = bundle.Find(8);
+    NOVA_CHECK(e8 && e8->count == 2 && bundle.Dependencies(*e8).Size() == 2 && bundle.Dependencies(*e8)[1] == 6);
     {
         const uint64_t root8[] = {8};
         auto closure = NOVA_GET(bundle.CollectClosure(allocator, {root8, 1}, 64));
@@ -103,10 +252,11 @@ void Run(AllocatorContext allocator, StringView profile, unsigned expected) {
         // Every dependency must precede its dependent in the returned closure.
         for (size_t i = 0; i < closure.Size(); ++i) {
             const auto& e = bundle.Entries()[closure.Data()[i]];
-            for (uint32_t d = 0; d < e.count; ++d) {
+            const auto deps = bundle.Dependencies(e);
+            for (size_t d = 0; d < deps.Size(); ++d) {
                 bool foundBefore = false;
                 for (size_t j = 0; j < i; ++j) {
-                    if (bundle.Entries()[closure.Data()[j]].guid == e.dependencies[d]) {
+                    if (bundle.Entries()[closure.Data()[j]].guid == deps[d]) {
                         foundBefore = true;
                         break;
                     }
@@ -145,6 +295,14 @@ void Run(AllocatorContext allocator, StringView profile, unsigned expected) {
 }
 } // namespace
 int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
+        HeapAllocator heap;
+        CheckLargeNat1AndMultiPageNat2(heap.Context());
+        NOVA_CHECK(!heap.ActiveCount() && !heap.ActiveBytes() && !heap.InvalidDeallocationCount() &&
+                   !heap.CrossContextDeallocationCount());
+        printf("NOVA_COOK_READER_SELF_TEST checks=%u leaks=0\n", checks);
+        return 0;
+    }
     if (argc != 2 && argc != 3) {
         return 2;
     }

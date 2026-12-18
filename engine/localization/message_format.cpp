@@ -60,6 +60,56 @@ bool FiniteDouble(double value) noexcept {
     return value == value && value <= 1.7976931348623157e308 && value >= -1.7976931348623157e308;
 }
 
+bool MatchesInteger(double value, int64_t expected) noexcept {
+    // Converting the selector to double first aliases distinct integers above 2^53.
+    if (!(value >= -0x1p63 && value < 0x1p63)) {
+        return false;
+    }
+    return static_cast<int64_t>(value) == expected && value == static_cast<double>(expected);
+}
+
+// Decimal digits have already been validated. Keep conversion independent of
+// the process locale, rounding once to binary64 rather than comparing epsilons.
+double SelectorMagnitude(uint64_t whole, char* fraction, size_t length) noexcept {
+    while (length && fraction[length - 1] == '0') {
+        --length;
+    }
+    if (length <= 15) {
+        uint64_t scaled = whole;
+        uint64_t divisor = 1;
+        for (size_t i = 0; i < length && scaled < (1ull << 53); ++i) {
+            scaled = scaled * 10 + static_cast<uint64_t>(fraction[i] - '0');
+            divisor *= 10;
+        }
+        if (scaled < (1ull << 53)) {
+            return static_cast<double>(scaled) / static_cast<double>(divisor);
+        }
+    }
+    // Bounded by the 64-byte selector token. Extract significand bits by
+    // doubling the remaining decimal fraction, then round ties to even.
+    double unit = 1.0;
+    while (length) {
+        unsigned carry = 0;
+        for (size_t i = length; i > 0; --i) {
+            const unsigned digit = 2u * static_cast<unsigned>(fraction[i - 1] - '0') + carry;
+            fraction[i - 1] = static_cast<char>('0' + digit % 10u);
+            carry = digit / 10u;
+        }
+        while (length && fraction[length - 1] == '0') {
+            --length;
+        }
+        if (whole >= (1ull << 52)) {
+            if (carry && (length || (whole & 1u))) {
+                ++whole;
+            }
+            break;
+        }
+        whole = whole * 2 + carry;
+        unit *= 0.5;
+    }
+    return static_cast<double>(whole) * unit;
+}
+
 bool AppendFloat(String& out, double value) noexcept {
     if (!FiniteDouble(value)) {
         return AppendText(out, StringView("NaN"));
@@ -141,21 +191,132 @@ bool AppendNumeric(String& out, const NumericValue& value) noexcept {
     return AppendFloat(out, value.doubleValue);
 }
 
-int64_t PluralInteger(const NumericValue& value) noexcept {
-    if (value.kind == LocArgKind::Int64) {
-        return value.intValue;
+struct PluralOperands {
+    uint64_t integer = 0;
+    uint32_t fracDigits = 0;
+    uint32_t fracValue = 0;
+    bool valid = true;
+};
+
+PluralOperands ExtractDecimalOperands(double value) noexcept {
+    PluralOperands ops{};
+    if (!FiniteDouble(value)) {
+        ops.valid = false;
+        return ops;
     }
-    if (!FiniteDouble(value.doubleValue) || value.doubleValue > 9.0e15 || value.doubleValue < -9.0e15) {
-        return 0;
+    const double magnitude = value < 0.0 ? -value : value;
+    if (magnitude > 9.0e15) {
+        ops.valid = false;
+        return ops;
     }
-    return static_cast<int64_t>(value.doubleValue);
+    const uint64_t scaled = static_cast<uint64_t>(magnitude * 100.0 + 0.5);
+    ops.integer = scaled / 100u;
+    const uint64_t frac2 = scaled % 100u;
+    if (frac2 == 0) {
+        ops.fracDigits = 0;
+        ops.fracValue = 0;
+    } else if (frac2 % 10u == 0) {
+        ops.fracDigits = 1;
+        ops.fracValue = static_cast<uint32_t>(frac2 / 10u);
+    } else {
+        ops.fracDigits = 2;
+        ops.fracValue = static_cast<uint32_t>(frac2);
+    }
+    return ops;
+}
+
+PluralCategory SelectPluralOperands(StringView language, const PluralOperands& ops, bool ordinal) noexcept {
+    if (!ops.valid) {
+        return PluralCategory::Other;
+    }
+    const uint64_t i = ops.integer;
+    const uint32_t v = ops.fracDigits;
+    const uint64_t mod10 = i % 10u;
+    const uint64_t mod100 = i % 100u;
+
+    if (language == StringView("en")) {
+        if (ordinal) {
+            if (v != 0) return PluralCategory::Other;
+            if (mod10 == 1 && mod100 != 11) return PluralCategory::One;
+            if (mod10 == 2 && mod100 != 12) return PluralCategory::Two;
+            if (mod10 == 3 && mod100 != 13) return PluralCategory::Few;
+            return PluralCategory::Other;
+        }
+        return (i == 1 && v == 0) ? PluralCategory::One : PluralCategory::Other;
+    }
+    if (language == StringView("de")) {
+        if (ordinal) {
+            return PluralCategory::Other;
+        }
+        return (i == 1 && v == 0) ? PluralCategory::One : PluralCategory::Other;
+    }
+    if (language == StringView("fr")) {
+        if (ordinal) {
+            return (i == 1 && v == 0) ? PluralCategory::One : PluralCategory::Other;
+        }
+        if (i == 0 || i == 1) {
+            return PluralCategory::One;
+        }
+        if (v == 0 && (i % 1000000u) == 0) {
+            return PluralCategory::Many;
+        }
+        return PluralCategory::Other;
+    }
+    if (language == StringView("es")) {
+        if (ordinal) {
+            return PluralCategory::Other;
+        }
+        if (i == 1 && v == 0) {
+            return PluralCategory::One;
+        }
+        if (i != 0 && v == 0 && (i % 1000000u) == 0) {
+            return PluralCategory::Many;
+        }
+        return PluralCategory::Other;
+    }
+    if (language == StringView("pt")) {
+        if (ordinal) {
+            return PluralCategory::Other;
+        }
+        if (i == 0 || i == 1) {
+            return PluralCategory::One;
+        }
+        if (v == 0 && (i % 1000000u) == 0) {
+            return PluralCategory::Many;
+        }
+        return PluralCategory::Other;
+    }
+    if (language == StringView("zh") || language == StringView("ja") || language == StringView("ko")) {
+        return PluralCategory::Other;
+    }
+    if (language == StringView("ru")) {
+        if (ordinal || v != 0) {
+            return PluralCategory::Other;
+        }
+        if (mod10 == 1 && mod100 != 11) return PluralCategory::One;
+        if (mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)) return PluralCategory::Few;
+        if (mod10 == 0 || (mod10 >= 5 && mod10 <= 9) || (mod100 >= 11 && mod100 <= 14)) return PluralCategory::Many;
+        return PluralCategory::Other;
+    }
+    if (language == StringView("ar")) {
+        if (ordinal || v != 0) {
+            return PluralCategory::Other;
+        }
+        if (i == 0) return PluralCategory::Zero;
+        if (i == 1) return PluralCategory::One;
+        if (i == 2) return PluralCategory::Two;
+        if (mod100 >= 3 && mod100 <= 10) return PluralCategory::Few;
+        if (mod100 >= 11 && mod100 <= 99) return PluralCategory::Many;
+        return PluralCategory::Other;
+    }
+    return PluralCategory::Other;
 }
 
 bool AppendOwnedSlice(String& out, const String& owned, uint32_t start, uint32_t length) noexcept {
     if (length == 0) {
         return true;
     }
-    if (owned.Data() == nullptr || static_cast<size_t>(start) + length > owned.Size()) {
+    if (owned.Data() == nullptr || start > owned.Size() || length > owned.Size() - start) {
         return false;
     }
     return out.TryAppend(StringView(owned.Data() + start, length));
@@ -168,7 +329,7 @@ bool SliceEquals(const String& owned, uint32_t start, uint32_t length, StringVie
     if (length == 0) {
         return true;
     }
-    if (owned.Data() == nullptr || static_cast<size_t>(start) + length > owned.Size()) {
+    if (owned.Data() == nullptr || start > owned.Size() || length > owned.Size() - start) {
         return false;
     }
     return memcmp(owned.Data() + start, other.Data(), length) == 0;
@@ -366,6 +527,84 @@ private:
         return true;
     }
 
+    bool ReadExactSelector(char* out, size_t capacity, size_t& length,
+                           CompiledMessage::BranchMatchKind& outKind, int64_t& outInt,
+                           double& outDouble) noexcept {
+        length = 0;
+        outKind = CompiledMessage::BranchMatchKind::Key;
+        outInt = 0;
+        outDouble = 0.0;
+        if (m_pos >= m_pattern.Size() || m_pattern[m_pos] != '=') {
+            return false;
+        }
+        const size_t tokenStart = m_pos++;
+        bool negative = false;
+        if (m_pos < m_pattern.Size() && m_pattern[m_pos] == '-') {
+            negative = true;
+            ++m_pos;
+        }
+        if (m_pos >= m_pattern.Size() || m_pattern[m_pos] < '0' || m_pattern[m_pos] > '9') {
+            return false;
+        }
+        const uint64_t limit = negative ? (static_cast<uint64_t>(INT64_MAX) + 1u) : static_cast<uint64_t>(INT64_MAX);
+        uint64_t intPart = 0;
+        while (m_pos < m_pattern.Size() && m_pattern[m_pos] >= '0' && m_pattern[m_pos] <= '9') {
+            const uint64_t digit = static_cast<uint64_t>(m_pattern[m_pos++] - '0');
+            if (intPart > (limit - digit) / 10u) {
+                return false;
+            }
+            intPart = intPart * 10u + digit;
+        }
+        bool hasNonZeroFrac = false;
+        size_t fractionStart = m_pos;
+        if (m_pos < m_pattern.Size() && m_pattern[m_pos] == '.') {
+            ++m_pos;
+            if (m_pos >= m_pattern.Size() || m_pattern[m_pos] < '0' || m_pattern[m_pos] > '9') {
+                return false;
+            }
+            fractionStart = m_pos;
+            while (m_pos < m_pattern.Size() && m_pattern[m_pos] >= '0' && m_pattern[m_pos] <= '9') {
+                hasNonZeroFrac |= m_pattern[m_pos++] != '0';
+            }
+        }
+        const size_t tokenLen = m_pos - tokenStart;
+        if (tokenLen + 1 >= capacity) {
+            return false;
+        }
+        memcpy(out, m_pattern.Data() + tokenStart, tokenLen);
+        out[tokenLen] = '\0';
+        length = tokenLen;
+        if (hasNonZeroFrac) {
+            if (static_cast<double>(intPart) > 9.0e15) {
+                return false;
+            }
+            char digits[64]{};
+            const size_t count = m_pos - fractionStart;
+            memcpy(digits, m_pattern.Data() + fractionStart, count);
+            const double combined = SelectorMagnitude(intPart, digits, count);
+            if (combined == static_cast<double>(static_cast<uint64_t>(combined))) {
+                // A fractional selector rounded to an integer cannot be
+                // distinguished from that integer by a Float64 argument.
+                return false;
+            }
+            outKind = CompiledMessage::BranchMatchKind::ExactDecimal;
+            outDouble = negative ? -combined : combined;
+        } else {
+            outKind = CompiledMessage::BranchMatchKind::ExactInt;
+            if (intPart == 0) {
+                outInt = 0;
+            } else if (negative) {
+                outInt = (intPart == static_cast<uint64_t>(INT64_MAX) + 1u)
+                             ? INT64_MIN
+                             : -static_cast<int64_t>(intPart);
+            } else {
+                outInt = static_cast<int64_t>(intPart);
+            }
+            outDouble = static_cast<double>(outInt);
+        }
+        return true;
+    }
+
     Result<void> ParsePlaceholder(uint32_t depth, bool outerHasPlural, uint32_t outerPluralStart,
                                   uint32_t outerPluralLength, uint32_t& outIndex) noexcept {
         const uint32_t start = static_cast<uint32_t>(m_pos);
@@ -480,16 +719,25 @@ private:
             }
             char key[64]{};
             size_t keyLength = 0;
-            if (!ReadIdentifier(key, sizeof(key), keyLength, false)) {
-                return Fail(ErrorCode::InvalidEncoding, "malformed placeholder", start);
-            }
-            const StringView keyView(key, keyLength);
-            if (branchPlural) {
-                PluralCategory category = PluralCategory::Other;
-                if (!ParsePluralCategory(keyView, category)) {
-                    return Fail(ErrorCode::InvalidArgument, "unknown plural category", start);
+            CompiledMessage::BranchMatchKind matchKind = CompiledMessage::BranchMatchKind::Key;
+            int64_t exactInt = 0;
+            double exactDouble = 0.0;
+            if (branchPlural && m_pattern[m_pos] == '=') {
+                if (!ReadExactSelector(key, sizeof(key), keyLength, matchKind, exactInt, exactDouble)) {
+                    return Fail(ErrorCode::InvalidEncoding, "malformed placeholder", start);
+                }
+            } else {
+                if (!ReadIdentifier(key, sizeof(key), keyLength, false)) {
+                    return Fail(ErrorCode::InvalidEncoding, "malformed placeholder", start);
+                }
+                if (branchPlural) {
+                    PluralCategory category = PluralCategory::Other;
+                    if (!ParsePluralCategory(StringView(key, keyLength), category)) {
+                        return Fail(ErrorCode::InvalidArgument, "unknown plural category", start);
+                    }
                 }
             }
+            const StringView keyView(key, keyLength);
             SkipSpaces();
             if (m_pos >= m_pattern.Size() || m_pattern[m_pos] != '{') {
                 return Fail(ErrorCode::InvalidEncoding, "malformed placeholder", start);
@@ -502,7 +750,18 @@ private:
             }
             for (uint32_t i = 0; i < branchCount; ++i) {
                 const CompiledMessage::Branch& existing = m.m_branches[node.branchIndices[i]];
-                if (SliceEquals(m.m_ownedText, existing.keyStart, existing.keyLength, keyView)) {
+                bool duplicate = false;
+                if (matchKind == CompiledMessage::BranchMatchKind::Key &&
+                    existing.matchKind == CompiledMessage::BranchMatchKind::Key) {
+                    duplicate = SliceEquals(m.m_ownedText, existing.keyStart, existing.keyLength, keyView);
+                } else if (matchKind == CompiledMessage::BranchMatchKind::ExactInt &&
+                           existing.matchKind == CompiledMessage::BranchMatchKind::ExactInt) {
+                    duplicate = (existing.exactInt == exactInt);
+                } else if (matchKind == CompiledMessage::BranchMatchKind::ExactDecimal &&
+                           existing.matchKind == CompiledMessage::BranchMatchKind::ExactDecimal) {
+                    duplicate = existing.exactDouble == exactDouble;
+                }
+                if (duplicate) {
                     return Fail(ErrorCode::InvalidArgument, "duplicate branch key", start);
                 }
             }
@@ -525,8 +784,11 @@ private:
             branch.keyStart = keyOwnedStart;
             branch.keyLength = keyOwnedLength;
             branch.firstNode = firstNode;
+            branch.matchKind = matchKind;
+            branch.exactInt = exactInt;
+            branch.exactDouble = exactDouble;
             ++branchCount;
-            if (keyView == StringView("other")) {
+            if (matchKind == CompiledMessage::BranchMatchKind::Key && keyView == StringView("other")) {
                 hasOther = true;
             }
             SkipSpaces();
@@ -653,42 +915,16 @@ bool ParsePluralCategory(StringView name, PluralCategory& outCategory) noexcept 
 }
 
 PluralCategory SelectPluralCategory(StringView language, int64_t count, bool ordinal) noexcept {
-    const uint64_t n = count < 0 ? (static_cast<uint64_t>(-(count + 1)) + 1u) : static_cast<uint64_t>(count);
-    const uint64_t mod10 = n % 10u;
-    const uint64_t mod100 = n % 100u;
-    if (language == StringView("en")) {
-        if (ordinal) {
-            if (mod10 == 1 && mod100 != 11) return PluralCategory::One;
-            if (mod10 == 2 && mod100 != 12) return PluralCategory::Two;
-            if (mod10 == 3 && mod100 != 13) return PluralCategory::Few;
-            return PluralCategory::Other;
-        }
-        return n == 1 ? PluralCategory::One : PluralCategory::Other;
-    }
-    if (language == StringView("zh")) {
-        return PluralCategory::Other;
-    }
-    if (language == StringView("ru")) {
-        if (ordinal) {
-            return PluralCategory::Other;
-        }
-        if (mod10 == 1 && mod100 != 11) return PluralCategory::One;
-        if (mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)) return PluralCategory::Few;
-        if (mod10 == 0 || (mod10 >= 5 && mod10 <= 9) || (mod100 >= 11 && mod100 <= 14)) return PluralCategory::Many;
-        return PluralCategory::Other;
-    }
-    if (language == StringView("ar")) {
-        if (ordinal) {
-            return PluralCategory::Other;
-        }
-        if (n == 0) return PluralCategory::Zero;
-        if (n == 1) return PluralCategory::One;
-        if (n == 2) return PluralCategory::Two;
-        if (mod100 >= 3 && mod100 <= 10) return PluralCategory::Few;
-        if (mod100 >= 11 && mod100 <= 99) return PluralCategory::Many;
-        return PluralCategory::Other;
-    }
-    return PluralCategory::Other;
+    PluralOperands ops{};
+    ops.integer = count < 0 ? (static_cast<uint64_t>(-(count + 1)) + 1u) : static_cast<uint64_t>(count);
+    ops.fracDigits = 0;
+    ops.fracValue = 0;
+    ops.valid = true;
+    return SelectPluralOperands(language, ops, ordinal);
+}
+
+PluralCategory SelectPluralCategoryDecimal(StringView language, double value, bool ordinal) noexcept {
+    return SelectPluralOperands(language, ExtractDecimalOperands(value), ordinal);
 }
 
 Result<CompiledMessage> CompiledMessage::Compile(AllocatorContext allocator, StringView pattern,
@@ -740,6 +976,11 @@ Result<String> CompiledMessage::FormatLanguage(StringView language, Span<const L
                     return MsgError(ErrorCode::InvalidState, "corrupt compiled message", 0);
                 }
                 const Node& node = message.m_nodes[nodeIndex];
+                if (node.textLength != 0 &&
+                    (message.m_ownedText.Data() == nullptr || node.textStart > message.m_ownedText.Size() ||
+                     node.textLength > message.m_ownedText.Size() - node.textStart)) {
+                    return MsgError(ErrorCode::InvalidState, "corrupt compiled message", node.sourcePos);
+                }
                 const StringView nameView(node.textLength != 0
                                               ? StringView(message.m_ownedText.Data() + node.textStart, node.textLength)
                                               : StringView());
@@ -809,23 +1050,50 @@ Result<String> CompiledMessage::FormatLanguage(StringView language, Span<const L
                         value.kind = arg->kind;
                         value.intValue = arg->intValue;
                         value.doubleValue = arg->doubleValue;
-                        const PluralCategory category = SelectPluralCategory(
-                            language, PluralInteger(value), node.kind == NodeKind::SelectOrdinal);
+                        const bool isOrdinal = node.kind == NodeKind::SelectOrdinal;
+                        const PluralCategory category =
+                            value.kind == LocArgKind::Int64
+                                ? SelectPluralCategory(language, value.intValue, isOrdinal)
+                                : SelectPluralCategoryDecimal(language, value.doubleValue, isOrdinal);
                         const StringView categoryName(PluralCategoryName(category));
+                        const Branch* exactMatch = nullptr;
                         const Branch* selected = nullptr;
                         const Branch* other = nullptr;
+                        if (node.branchCount > node.branchIndices.Size()) {
+                            return MsgError(ErrorCode::InvalidState, "corrupt compiled message", node.sourcePos);
+                        }
                         for (uint32_t i = 0; i < node.branchCount; ++i) {
-                            const Branch& branch = message.m_branches[node.branchIndices[i]];
-                            if (SliceEquals(message.m_ownedText, branch.keyStart, branch.keyLength,
-                                            StringView("other"))) {
-                                other = &branch;
+                            const uint32_t branchIndex = node.branchIndices[i];
+                            if (branchIndex >= message.m_branchCount) {
+                                return MsgError(ErrorCode::InvalidState, "corrupt compiled message", node.sourcePos);
                             }
-                            if (SliceEquals(message.m_ownedText, branch.keyStart, branch.keyLength,
-                                            categoryName)) {
-                                selected = &branch;
+                            const Branch& branch = message.m_branches[branchIndex];
+                            if (branch.matchKind == BranchMatchKind::ExactInt) {
+                                if (value.kind == LocArgKind::Int64) {
+                                    if (value.intValue == branch.exactInt) {
+                                        exactMatch = &branch;
+                                    }
+                                } else if (MatchesInteger(value.doubleValue, branch.exactInt)) {
+                                    exactMatch = &branch;
+                                }
+                            } else if (branch.matchKind == BranchMatchKind::ExactDecimal) {
+                                if (value.kind == LocArgKind::Float64 && value.doubleValue == branch.exactDouble) {
+                                    exactMatch = &branch;
+                                }
+                            } else {
+                                if (SliceEquals(message.m_ownedText, branch.keyStart, branch.keyLength,
+                                                StringView("other"))) {
+                                    other = &branch;
+                                }
+                                if (SliceEquals(message.m_ownedText, branch.keyStart, branch.keyLength,
+                                                categoryName)) {
+                                    selected = &branch;
+                                }
                             }
                         }
-                        if (selected == nullptr) {
+                        if (exactMatch != nullptr) {
+                            selected = exactMatch;
+                        } else if (selected == nullptr) {
                             selected = other;
                         }
                         if (selected == nullptr) {
@@ -848,8 +1116,15 @@ Result<String> CompiledMessage::FormatLanguage(StringView language, Span<const L
                         }
                         const Branch* selected = nullptr;
                         const Branch* other = nullptr;
+                        if (node.branchCount > node.branchIndices.Size()) {
+                            return MsgError(ErrorCode::InvalidState, "corrupt compiled message", node.sourcePos);
+                        }
                         for (uint32_t i = 0; i < node.branchCount; ++i) {
-                            const Branch& branch = message.m_branches[node.branchIndices[i]];
+                            const uint32_t branchIndex = node.branchIndices[i];
+                            if (branchIndex >= message.m_branchCount) {
+                                return MsgError(ErrorCode::InvalidState, "corrupt compiled message", node.sourcePos);
+                            }
+                            const Branch& branch = message.m_branches[branchIndex];
                             if (SliceEquals(message.m_ownedText, branch.keyStart, branch.keyLength,
                                             StringView("other"))) {
                                 other = &branch;

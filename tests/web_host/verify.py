@@ -18,31 +18,139 @@ ROOT = HERE.parents[1]
 STATIC = "release-2d-web-static"
 SOURCE = "release-2d-web-source"
 RUNTIME_EXPORTS = {
+    "nova_r2d_verify_runtime_abi",
     "nova_r2d_init",
+    "nova_r2d_advance_frame",
     "nova_r2d_step_fixed",
+    "nova_r2d_render",
     "nova_r2d_snapshot_json",
     "nova_r2d_shutdown",
     "nova_r2d_feed_key",
+    "nova_r2d_feed_key_mod",
     "nova_r2d_feed_pointer_move",
     "nova_r2d_feed_pointer_button",
+    "nova_r2d_feed_touch",
+    "nova_r2d_feed_wheel",
     "nova_r2d_feed_pointer_cancel",
     "nova_r2d_set_suspend_reason",
     "nova_r2d_update_surface",
+    "nova_r2d_async_vfs_begin_write",
+    "nova_r2d_async_vfs_staging_ptr",
+    "nova_r2d_async_vfs_staging_cap",
+    "nova_r2d_async_vfs_commit_write",
+    "nova_r2d_async_vfs_abort_write",
+    "nova_r2d_async_vfs_fail",
 }
-RETIRED_EXPORTS = {"nova_r2d_click_button"}
-RETIRED_HOST_TOKENS = ("clickButton", "nova_r2d_click_button", "hudTarget", "stillTap")
+RETIRED_EXPORTS = {"nova_r2d_click_button", "nova_r2d_probe_wasm_ready"}
+RETIRED_HOST_TOKENS = (
+    "clickButton",
+    "nova_r2d_click_button",
+    "hudTarget",
+    "stillTap",
+    "attachFboTracker",
+    "__novaFboTracker",
+    "blitToCanvasGpuOnly",
+    "nova_r2d_probe_wasm_ready",
+)
+
+
+WEB_HOST_PROBE_DAS = """options gen2
+require nova_runtime2d
+
+[export]
+def on_reset(var world : Runtime2DWorldCtx) {
+    let tg = script_type_guid(world)
+    write_field_i64(world, tg, 1ul, 0l)
+    queue_spawn_entity(world, 1ul, 1ul, 0ul, 0ul, 1u, 0u, 100.0f, 220.0f, 0.0f, 1.0f, 1.0f, 48.0f, 48.0f, 100)
+    stage_sprite_visual_by_uuid(world, 1ul, 1ul, 0ul, 0u, 0xFF00CCFFu, SCRIPT_SHAPE_SDF_RECT, SCRIPT_BLEND_ALPHA, SCRIPT_SAMPLER_LINEAR, 8.0f, 0u, 0.0f, 0, true)
+    stage_ui_bind_text(world, "hud", "title_text", "WebHostProbe")
+    stage_ui_bind_text(world, "hud", "level_text", "L1")
+    stage_ui_bind_text(world, "hud", "score_text", "ACT:0")
+    stage_ui_bind_text(world, "hud", "status_text", "READY")
+    stage_ui_bind_text(world, "hud", "action_label", "ACT")
+    stage_ui_bind_text(world, "hud", "locale_label", "LOC")
+    stage_ui_bind_text(world, "hud", "restart_label", "RST")
+}
+
+[export]
+def on_step(var world : Runtime2DWorldCtx) {
+    let tg = script_type_guid(world)
+    var actions = read_field_i64(world, tg, 1ul, 0l)
+    var triggered = read_action_just_pressed(world, 3ul)
+    var doRestart = false
+    let uiN = ui_action_event_count(world)
+    for (i in range(int(uiN))) {
+        let evId = ui_action_event_id(world, uint(i))
+        let evName = ui_action_event_name(world, uint(i))
+        if (evId == 1001u || evName == "ui_action") {
+            triggered = true
+        } elif (evId == 1003u || evName == "ui_restart") {
+            doRestart = true
+        }
+    }
+    if (doRestart) {
+        request_restart(world)
+        return
+    }
+    if (triggered) {
+        actions += 1l
+        write_field_i64(world, tg, 1ul, actions)
+        let x = 100.0f + float(actions) * 40.0f
+        queue_set_local_transform_by_uuid(world, 1ul, 1ul, x, 220.0f, 0.0f, 1.0f, 1.0f)
+        let col = (actions % 2l) == 1l ? 0xFFFF6622u : 0xFF22FF88u
+        stage_sprite_visual_by_uuid(world, 1ul, 1ul, 0ul, 0u, col, SCRIPT_SHAPE_SDF_RECT, SCRIPT_BLEND_ALPHA, SCRIPT_SAMPLER_LINEAR, 8.0f, 0u, 0.0f, 0, true)
+        if (actions == 1l) {
+            stage_ui_bind_text(world, "hud", "score_text", "ACT:1")
+        } elif (actions == 2l) {
+            stage_ui_bind_text(world, "hud", "score_text", "ACT:2")
+        } elif (actions == 3l) {
+            stage_ui_bind_text(world, "hud", "score_text", "ACT:3")
+        } elif (actions == 4l) {
+            stage_ui_bind_text(world, "hud", "score_text", "ACT:4")
+        } else {
+            stage_ui_bind_text(world, "hud", "score_text", "ACT:N")
+        }
+    }
+}
+"""
 
 
 def host_inputs(folder):
-    # Reuse the builder's synthetic script, HUD and locales in the temporary export tree.
+    # Reuse the builder's synthetic HUD and locales, with a pure RFC-0012 Runtime2DWorldCtx probe script.
     sys.path.insert(0, str(ROOT / "tools/project_builder"))
     try:
         from test_runtime2d_builder import _make_runtime2d_project
     finally:
         sys.path.pop(0)
-    return _make_runtime2d_project(folder, overrides={
+    proj = _make_runtime2d_project(folder, overrides={
         "projectName": "WebHostProbe", "gameId": "web_host_probe", "simulationMode": "script-driven",
+        "apiSchema": {
+            "schemaVersion": 1,
+            "abi": {"major": 1, "minor": 0},
+            "enums": [],
+            "types": [{
+                "guid": "9001001001099",
+                "name": "WebHostProbeState",
+                "schemaVersion": 1,
+                "size": 8,
+                "alignment": 8,
+                "triviallyRelocatable": True,
+                "properties": [{
+                    "name": "action_count",
+                    "stableFieldId": "1",
+                    "type": "Int64",
+                    "exactTypeGuid": "101",
+                    "defaultValue": {"type": "Int64", "value": "0"},
+                    "flags": ["Readable", "Writable", "Observe", "Save"],
+                }],
+                "methods": [],
+                "signals": [],
+                "tombstoneFieldIds": [],
+            }],
+        },
     })
+    (Path(proj) / "scripts/rules.das").write_text(WEB_HOST_PROBE_DAS, encoding="utf-8")
+    return proj
 
 
 def require_delivery_fields(manifest, profile, compiled, result=None):
@@ -61,7 +169,7 @@ def require_delivery_fields(manifest, profile, compiled, result=None):
         "kind": "web_wasm" if compiled else "template",
         "compiled": compiled,
         "entryPoint": entry if compiled else None,
-        "templatePayload": None if compiled else "wasm_metadata",
+        "templatePayload": None,
         "gameplay": "runtime_2d_generic" if compiled else None,
         "runtimeMode": "runtime-2d",
         "simulationMode": "script-driven",
@@ -80,7 +188,7 @@ def require_delivery_fields(manifest, profile, compiled, result=None):
             raise RuntimeError(f"Unexpected Web delivery.{key}: {delivery.get(key)!r}")
     if (not isinstance(smoke, dict) or smoke.get("physicalDeviceExecuted") is not False
             or smoke.get("status") != ("passed_node_wasm" if compiled else "not_run")
-            or (compiled and smoke.get("detail") != "NOVA_WEB_RUNTIME2D_OK ticks=4 game_id=web_host_probe")):
+            or (compiled and smoke.get("detail") != "NOVA_WEB_RUNTIME2D_OK abi=1 game_id=web_host_probe")):
         raise RuntimeError(f"Unexpected Web smoke result: {smoke}")
     if result is not None:
         # JSON comparison also distinguishes false from 0.
@@ -96,9 +204,13 @@ def require_payload(folder, manifest, compiled):
     name = "webhostprobe.wasm"
     glue = "nova_web_runtime2d.js"
     records = manifest["artifacts"]
-    if not compiled and ((folder / glue).exists() or any(a["path"] == glue for a in records)):
-        raise RuntimeError("Template unexpectedly ships executable glue")
-    for path in [name, "index.html", "nova_web_host.js"] + ([glue] if compiled else []):
+    if not compiled:
+        if (folder / glue).exists() or any(a["path"] == glue for a in records):
+            raise RuntimeError("Template unexpectedly ships executable glue")
+        if (folder / name).exists() or any(a["path"] == name for a in records):
+            raise RuntimeError("Template unexpectedly ships stub wasm")
+    required_paths = ["index.html", "nova_web_host.js"] + ([name, glue] if compiled else [])
+    for path in required_paths:
         matches = [a for a in records if a["path"] == path]
         raw = (folder / path).read_bytes()
         if (len(matches) != 1 or not raw or matches[0]["sizeBytes"] != len(raw)
@@ -108,6 +220,8 @@ def require_payload(folder, manifest, compiled):
     leaked_host = [tok for tok in RETIRED_HOST_TOKENS if tok in host_text]
     if leaked_host:
         raise RuntimeError(f"Web host leaked retired button helpers: {leaked_host}")
+    if not compiled:
+        return
     inspect = """
 const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
 const functions = WebAssembly.Module.exports(m).filter(e => e.kind === 'function').map(e => e.name);
@@ -116,18 +230,15 @@ console.log(JSON.stringify({functions,metadata}));
 """
     probe = subprocess.run(["node", "-e", inspect, folder / name], check=True, capture_output=True, timeout=30)
     payload = json.loads(probe.stdout)
-    if compiled:
-        # Emscripten shortens the WASM exports in MinSizeRel, leaving their public names in glue.
-        bindings = dict(re.findall(r'Module\["_(nova_r2d_\w+)"\]=Module\["asm"\]\["([^"]+)"\]',
-                                   (folder / glue).read_text(encoding="utf-8")))
-        missing = {fn for fn in RUNTIME_EXPORTS if bindings.get(fn, fn) not in payload["functions"]}
-        if missing:
-            raise RuntimeError(f"WASM missing gameplay exports: {sorted(missing)}")
-        leaked = {fn for fn in RETIRED_EXPORTS if fn in bindings or fn in payload["functions"]}
-        if leaked:
-            raise RuntimeError(f"WASM leaked retired exports: {sorted(leaked)}")
-    elif payload["functions"] or payload["metadata"] != ["WebHostProbe:" + manifest["profile"]]:
-        raise RuntimeError("Expected metadata-only WASM")
+    # Emscripten shortens the WASM exports in MinSizeRel/-Oz, leaving their public names in glue.
+    bindings = dict(re.findall(r'Module\["_(nova_r2d_\w+)"\]=(?:Module\["asm"\]|wasmExports)\["([^"]+)"\]',
+                               (folder / glue).read_text(encoding="utf-8")))
+    missing = {fn for fn in RUNTIME_EXPORTS if bindings.get(fn, fn) not in payload["functions"]}
+    if missing:
+        raise RuntimeError(f"WASM missing gameplay exports: {sorted(missing)}")
+    leaked = {fn for fn in RETIRED_EXPORTS if fn in bindings or fn in payload["functions"]}
+    if leaked:
+        raise RuntimeError(f"WASM leaked retired exports: {sorted(leaked)}")
 
 
 class ResultsHandler(SimpleHTTPRequestHandler):
@@ -200,7 +311,7 @@ def main():
                         shutil.copyfile(HERE / "probe.html", out / "probe.html")
                         base += "probe.html" if args.compiled else "probe.html?metadata"
                         browser = [
-                            args.chrome, "--headless", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
+                            args.chrome, "--headless=new", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
                             "--no-first-run",
                             "--disable-background-networking", "--disable-extensions",
                             f"--user-data-dir={root / ('chrome-' + profile)}",

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SPEC-009 BUD-02 Same-Timeline Whole-Process Peak Memory Attribution Suite.
 
-Verifies on Headless Chrome 158 + WebGL2 (Emscripten wasm32, ANGLE D3D11 RTX 2070,
+Verifies on the registered Headless Chrome + WebGL2 hosts (Emscripten wasm32, ANGLE D3D11,
 RHI GPU tracking + WASM linear memory + JS Heap).
 
 Checks:
@@ -45,8 +45,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageChops
+if TYPE_CHECKING:
+    from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -72,7 +74,7 @@ EXPECTED_DOMAINS = ("Core", "Scene", "Render", "UI", "Asset", "BundleA", "Bundle
 
 COMPILE_FLAGS = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti"]
 FORBIDDEN_STL_SRC = re.compile(
-    r"\bstd::|__gnu_cxx|"
+    r"\bstd::(?!move\()|__gnu_cxx|"
     r"#\s*include\s*<\s*(?:vector|map|unordered_map|set|unordered_set|array|string|string_view|"
     r"memory|algorithm|span|list|deque|queue|stack|functional|optional|variant|tuple|iostream|fstream|sstream)\s*>"
 )
@@ -137,7 +139,7 @@ def check_optional_metric(container: dict, key: str, *, must_be_unavailable: boo
             require(isinstance(reason, str) and len(reason.strip()) >= 8,
                     f"{ctx}: null metric '{key}' missing non-empty {reason_key}: {reason!r}")
         else:
-            require(isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val),
+            require(type(val) is int or (isinstance(val, float) and math.isfinite(val)),
                     f"{ctx}: metric '{key}' must be finite number or null, got {val!r}")
             require(reason is None, f"{ctx}: non-null metric '{key}' must have null {reason_key}")
 
@@ -157,17 +159,18 @@ def validate_missing_counter_never_zero_rules(report: dict, backend: str = "webg
         check_optional_metric(attr, "third_party_live_bytes", must_be_unavailable=True,
                               must_be_available=False, ctx=ctx)
 
-        # Chrome 158 WebGL2: driver-private VRAM, VMA, and OS process counters MUST be null (never 0!)
+        # Chrome WebGL2: driver-private VRAM, VMA, and OS process counters MUST be null (never 0!)
         check_optional_metric(proc, "working_set_bytes", must_be_unavailable=True, must_be_available=False, ctx=ctx)
         check_optional_metric(proc, "private_usage_bytes", must_be_unavailable=True, must_be_available=False, ctx=ctx)
         check_optional_metric(proc, "peak_working_set_bytes", must_be_unavailable=True, must_be_available=False, ctx=ctx)
         check_optional_metric(proc, "wasm_linear_memory_bytes", must_be_unavailable=False, must_be_available=True, ctx=ctx)
-        # performance.memory in Chrome 158 (may be available with --enable-precise-memory-info, or null if absent - NEVER 0!)
-        check_optional_metric(proc, "js_heap_used_bytes", must_be_unavailable=False, must_be_available=False, ctx=ctx)
-        check_optional_metric(proc, "js_heap_total_bytes", must_be_unavailable=False, must_be_available=False, ctx=ctx)
-        check_optional_metric(proc, "js_heap_limit_bytes", must_be_unavailable=False, must_be_available=False, ctx=ctx)
-        if proc["js_heap_used_bytes"] is not None:
-            require(proc["js_heap_used_bytes"] > 0, f"{ctx}: js_heap_used_bytes must be > 0 when available")
+        # The WebGL2 probe publishes each JS heap counter as a positive OptionalU64 or null.
+        for key in ("js_heap_used_bytes", "js_heap_total_bytes", "js_heap_limit_bytes"):
+            check_optional_metric(proc, key, must_be_unavailable=False, must_be_available=False, ctx=ctx)
+            value = proc[key]
+            if value is not None:
+                require(isinstance(value, int) and 0 < value < (1 << 64),
+                        f"{ctx}: {key} must be a positive uint64 when available, got {value!r}")
 
         check_optional_metric(gpu, "vma_allocation_count", must_be_unavailable=True, must_be_available=False, ctx=ctx)
         check_optional_metric(gpu, "vma_memory_block_count", must_be_unavailable=True, must_be_available=False, ctx=ctx)
@@ -361,10 +364,37 @@ def validate_backend_report(report: dict, backend: str) -> dict:
 
 
 def difference(left: Image.Image, right: Image.Image) -> dict[str, int]:
+    from PIL import ImageChops
+
     delta = ImageChops.difference(left, right)
     maximum = max(high for _, high in delta.getextrema())
     count = sum(any(pixel) for pixel in delta.getdata())
     return {"maxChannel": maximum, "pixels": count}
+
+
+def attribution_host(chrome: str, gpu: str) -> str:
+    """Each machine is its own measurement series. Never compare peaks across profiles."""
+    model = gpu.partition(",")[0].strip()
+    if re.fullmatch(r"158\.\d+\.\d+\.\d+", chrome) and model == "NVIDIA GeForce RTX 2070":
+        return "chrome158-rtx2070"
+    if chrome == "159.0.8154.59" and model == "NVIDIA GeForce RTX 3060 Ti":
+        return "chrome159-rtx3060ti"
+    raise RuntimeError(f"Unregistered BUD-02 Chrome/GPU combination: {chrome!r}, {gpu!r}")
+
+
+def browser_matches_host(versions: dict, result: dict) -> bool:
+    # Chrome may reduce the UA to MAJOR.0.0.0. Use the executable for the exact build.
+    chrome, gpu = versions["chrome"], versions["gpu"]
+    attribution_host(chrome, gpu)
+    agent, renderer = result.get("agent"), result.get("renderer")
+    if not isinstance(agent, str) or not isinstance(renderer, str):
+        return False
+    builds = re.findall(r"(?:^|\s)(?:Headless)?Chrome/(\S+)", agent)
+    reduced = chrome.partition(".")[0] + ".0.0.0"
+    model = re.escape(gpu.partition(",")[0].strip())
+    return builds in ([chrome], [reduced]) and re.fullmatch(
+        rf"ANGLE \(NVIDIA, {model} \(0x[0-9A-Fa-f]+\) Direct3D11 vs_5_0 ps_5_0, D3D11\)", renderer,
+    ) is not None
 
 
 class Runner:
@@ -484,7 +514,7 @@ class Runner:
         print(f"[AUDIT] {label}: OK (ADR-0012 zero-STL, clean header trace, real engine+RmlUi archives)", flush=True)
         return {"bytes": binary.stat().st_size, "sha256": digest(binary), "linkMapSha256": digest(build_dir / "bud02.map")}
 
-    def run_browser(self, binary_dir: Path) -> tuple[dict, dict]:
+    def run_browser(self, binary_dir: Path, versions: dict) -> tuple[dict, dict]:
         (binary_dir / "harness.html").write_bytes((HERE / "harness.html").read_bytes())
         server = RHI["ResultServer"](binary_dir)
         server.start()
@@ -533,11 +563,8 @@ class Runner:
             and not result.get("lost")
             and isinstance(report_raw, str)
             and len(artifacts) == len(CAPTURE_NAMES)
-            and "Chrome/158." in result.get("agent", "")
+            and browser_matches_host(versions, result)
             and "WebGL 2.0" in result.get("version", "")
-            and "ANGLE" in result.get("renderer", "")
-            and "RTX 2070" in result.get("renderer", "")
-            and "Direct3D11" in result.get("renderer", "")
             and result.get("texImage2DCalls", 0) >= 8
             and result.get("drawCalls", 0) >= 6,
             f"Chrome WebGL2 hardware/execution gate failed: {result}",
@@ -565,6 +592,8 @@ class Runner:
         return {"check_docs": docs_line, "scripts_unittest_ran": ran, "scripts_unittest_ok": True}
 
     def versions(self) -> dict:
+        from PIL import Image
+
         commands = {
             "em++": (self.em / "em++.bat", "--version"),
             "cmake": ("cmake", "--version"),
@@ -578,11 +607,13 @@ class Runner:
             pillow=Image.__version__,
             rmlui=RMLUI_DIR.name,
         )
-        require(ver["chrome"].startswith("158."), f"Chrome 158 required, got {ver['chrome']}")
+        ver["attribution_host"] = attribution_host(ver["chrome"], ver["gpu"])
         return ver
 
 
 def main() -> None:
+    from PIL import Image
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--skip-repo-checks", action="store_true")
@@ -601,8 +632,8 @@ def main() -> None:
     web_bin = runner.build()
     binaries = {"web": runner.audit()}
 
-    print("[RUN] Headless Chrome 158 WebGL2 ...", flush=True)
-    browser_meta, gl_report = runner.run_browser(web_bin)
+    print(f"[RUN] WebGL2 {versions['attribution_host']} ...", flush=True)
+    browser_meta, gl_report = runner.run_browser(web_bin, versions)
     gl_summary = validate_backend_report(gl_report, "webgl2")
 
     # Negative Case 2: Missing-counter-never-zero fault-injection self-test

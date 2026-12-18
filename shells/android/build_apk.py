@@ -9,18 +9,26 @@ import shutil
 import subprocess
 import zipfile
 
+
+def configured_path(default, *keys):
+    for key in keys:
+        value = os.environ.get(key, "").strip()
+        if value:
+            return Path(value).resolve()
+    return Path(default)
+
+
 SOURCE = Path(__file__).resolve().parent
 ROOT = SOURCE.parents[1]
 ASSET_TAG = b"NOVA-ANDROID-PROBE/1"
 JAVA = SOURCE / "java/com/novaengine/android/NovaActivity.java"
-OUTPUT_ROOT = Path("C:/AA/.temp/NovaEngine")
-HOST = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", "C:/AA/.temp/NovaEngine/TASK-008-03/toolchain"))
-SDK = Path("D:/Android/Sdk")
-NDK = SDK / "ndk/28.2.13676358"
+HOST = configured_path("C:/AA/.temp/NovaEngine/TASK-008-03/toolchain", "NOVA_TOOLCHAIN_ROOT")
+SDK = configured_path("D:/Android/Sdk", "ANDROID_HOME", "ANDROID_SDK_ROOT")
+NDK = configured_path(SDK / "ndk/28.2.13676358", "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK")
 LLVM = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin"
 TOOLS = SDK / "build-tools/35.0.0"
 JAR = SDK / "platforms/android-35/android.jar"
-JDK = Path("C:/Program Files/Java/jdk-17")
+JDK = configured_path("C:/Program Files/Java/jdk-17", "JAVA_HOME")
 ABIS = {"arm64-v8a": ("ELF64", "AArch64"), "armeabi-v7a": ("ELF32", "ARM")}
 LIB = "libnova_android_shell.so"
 D8 = [JDK / "bin/java.exe", "-cp", TOOLS / "lib/d8.jar", "com.android.tools.r8.D8"]
@@ -35,11 +43,9 @@ def digest(file):
 
 class Build:
     def __init__(self, output):
-        if output.drive.lower() != "c:":
-            raise ValueError(f"Select a fresh directory within {OUTPUT_ROOT}")
         self.out = output.resolve()
-        if OUTPUT_ROOT.resolve() not in self.out.parents:
-            raise ValueError(f"Select a fresh directory within {OUTPUT_ROOT}")
+        if self.out.is_relative_to(ROOT) or ROOT.is_relative_to(self.out):
+            raise ValueError("Select a fresh directory outside the source tree")
         self.out.mkdir(parents=True, exist_ok=True)
         if any(self.out.iterdir()):
             raise FileExistsError(f"Refusing to mix results in {self.out}. Select a fresh --output.")
@@ -47,7 +53,7 @@ class Build:
         (self.out / "logs").mkdir()
         temp = self.out / "temp"
         temp.mkdir()
-        paths = [p for p in os.get_exec_path() if p and not p.strip(' "').lower().startswith("f:")]
+        paths = [p for p in os.get_exec_path() if p]
         self.env = dict(os.environ, PATH=os.pathsep.join(map(str, [HOST / "w64devkit/bin", HOST,
                                                                   JDK / "bin", *paths])),
                         TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp), JAVA_HOME=str(JDK),
@@ -124,7 +130,7 @@ class Build:
 
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help=f"Fresh directory under {OUTPUT_ROOT}")
+    parser.add_argument("--output", type=Path, required=True, help="Fresh directory outside the source tree")
     return Build(parser.parse_args().output)
 
 

@@ -1,5 +1,6 @@
 #include "runner.hpp"
 #include <atomic>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -344,7 +345,11 @@ struct Gate {
 };
 uint64_t Now() {
     timespec time{};
+#if defined(_MSC_VER)
+    (void)timespec_get(&time, TIME_UTC);
+#else
     clock_gettime(CLOCK_MONOTONIC, &time);
+#endif
     return static_cast<uint64_t>(time.tv_sec) * 1000000 + static_cast<uint64_t>(time.tv_nsec) / 1000;
 }
 bool OutOfOrder() {
@@ -676,6 +681,578 @@ bool Shell() {
     }
     return true;
 }
+
+bool ApproxF(float a, float b, float eps = 1e-5f) {
+    return fabsf(a - b) <= eps;
+}
+bool ApproxD(double a, double b, double eps = 1e-9) {
+    return fabs(a - b) <= eps;
+}
+
+struct ClockObserverPlugin final : IPlugin {
+    EngineApp* app = nullptr;
+    FrameTimeView lastUpdateTime{};
+    unsigned updateCalls = 0;
+    unsigned fixedCalls = 0;
+    StringView Name() const override {
+        return "ClockObserver";
+    }
+    Result<void> Build(PluginContext& ctx) override {
+        Result<void> r = ctx.RegisterStageSystem(
+            Stage::FixedUpdate, "clock_fixed",
+            {[](void* p, float) { ++static_cast<ClockObserverPlugin*>(p)->fixedCalls; }, this});
+        if (!r) {
+            return r;
+        }
+        return ctx.RegisterStageSystem(
+            Stage::Update, "clock_update",
+            {[](void* p, float) {
+                 ClockObserverPlugin& self = *static_cast<ClockObserverPlugin*>(p);
+                 ++self.updateCalls;
+                 self.lastUpdateTime = self.app->CurrentFrameTime();
+             },
+             this});
+    }
+};
+
+bool FourClockDomains() {
+    pal::HeadlessHost host;
+    EngineConfig cfg{};
+    cfg.fixedDeltaSeconds = 0.125;
+    cfg.maxFrameDelta = 0.25;
+    cfg.maxSubSteps = 4;
+    cfg.headless = true;
+
+    Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+    Unique<IPlugin> plugin = Own<ClockObserverPlugin>();
+    NOVA_CHECK(app && plugin);
+    ClockObserverPlugin* obs = static_cast<ClockObserverPlugin*>(plugin.Get());
+    obs->app = app.Get();
+    NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(plugin)) && app->Initialize());
+
+    // Substep remainder: 0.0625 / 0.125 => alpha 0.5, 0 fixed steps.
+    NOVA_CHECK(app->Tick(0.0625));
+    NOVA_CHECK(app->CurrentTick() == 0 && obs->fixedCalls == 0 && obs->updateCalls == 1);
+    NOVA_CHECK(ApproxF(app->InterpolationAlpha(), 0.5f));
+    NOVA_CHECK(ApproxD(obs->lastUpdateTime.fixedDt, 0.125) && ApproxF(obs->lastUpdateTime.visualDt, 0.0625f) &&
+               ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.0625f) &&
+               ApproxF(obs->lastUpdateTime.interpolationAlpha, 0.5f));
+
+    // Advance across boundary: 0.0625 + 0.09375 = 0.15625 => 1 step, remainder 0.03125 => alpha 0.25.
+    NOVA_CHECK(app->Tick(0.09375));
+    NOVA_CHECK(app->CurrentTick() == 1 && obs->fixedCalls == 1 && ApproxF(app->InterpolationAlpha(), 0.25f));
+    NOVA_CHECK(ApproxF(obs->lastUpdateTime.visualDt, 0.09375f) &&
+               ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.09375f) &&
+               ApproxF(obs->lastUpdateTime.interpolationAlpha, 0.25f));
+
+    // Clamped long frame: 1.0s clamped to 0.25s => +2 steps, alpha stays 0.25.
+    NOVA_CHECK(app->Tick(1.0));
+    NOVA_CHECK(app->CurrentTick() == 3 && ApproxF(app->InterpolationAlpha(), 0.25f));
+    NOVA_CHECK(ApproxF(obs->lastUpdateTime.visualDt, 0.25f) && ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.25f));
+
+    // Paused: simulation frozen (visualDt == 0, alpha == 0), uiUnscaledDt stays > 0 (clamped to maxFrameDelta).
+    host.NotifyPause(true);
+    NOVA_CHECK(app->Tick(0.05));
+    NOVA_CHECK(app->CurrentTick() == 3 && app->PendingBacklogTicks() == 0);
+    NOVA_CHECK(ApproxF(app->InterpolationAlpha(), 0.0f));
+    NOVA_CHECK(ApproxF(obs->lastUpdateTime.visualDt, 0.0f) && ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.05f) &&
+               ApproxF(obs->lastUpdateTime.interpolationAlpha, 0.0f));
+
+    NOVA_CHECK(app->Tick(1.0));
+    NOVA_CHECK(app->CurrentTick() == 3 && ApproxF(obs->lastUpdateTime.visualDt, 0.0f) &&
+               ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.25f));
+
+    // First realtime frame after resume: suppressed simulation, uiUnscaledDt still > 0.
+    host.NotifyPause(false);
+    NOVA_CHECK(app->Tick(0.05));
+    NOVA_CHECK(app->CurrentTick() == 3 && app->LastFrameReport().suppressed);
+    NOVA_CHECK(ApproxF(obs->lastUpdateTime.visualDt, 0.0f) && ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.05f));
+
+    // Next realtime frame resumes normal simulation.
+    NOVA_CHECK(app->Tick(0.125));
+    NOVA_CHECK(app->CurrentTick() == 4 && !app->LastFrameReport().suppressed &&
+               ApproxF(obs->lastUpdateTime.visualDt, 0.125f) && ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.125f) &&
+               ApproxF(app->InterpolationAlpha(), 0.0f));
+
+    // Exact StepFixedTicks: visualDt == 0, uiUnscaledDt == 0, fixedDt == 0.125.
+    NOVA_CHECK(app->StepFixedTicks(1));
+    NOVA_CHECK(app->CurrentTick() == 5 && ApproxD(obs->lastUpdateTime.fixedDt, 0.125) &&
+               ApproxF(obs->lastUpdateTime.visualDt, 0.0f) && ApproxF(obs->lastUpdateTime.uiUnscaledDt, 0.0f));
+
+    app->Shutdown();
+    app.Reset();
+    NOVA_CHECK(host.heap.ActiveCount() == 0);
+    return true;
+}
+
+struct FailStopPlugin final : IPlugin {
+    EngineApp* app = nullptr;
+    uint64_t failOnAttempt = 0;
+    Stage failStage = Stage::FixedUpdate;
+    bool shutdownOnFail = false;
+    bool shutdownInCommit = false;
+    bool abortInCommitObserved = false;
+    uint32_t committedState = 0;
+    uint32_t candidateState = 0;
+    uint32_t trace[16]{};
+    unsigned traceCount = 0;
+    unsigned commitCalls = 0;
+    unsigned rollbackCalls = 0;
+    unsigned updateCalls = 0;
+    unsigned lastCalls = 0;
+    uint64_t lastRollbackTick = 0;
+    Stage lastRollbackStage = Stage::First;
+    Error lastRollbackError{};
+
+    StringView Name() const override {
+        return "FailStop";
+    }
+    Result<void> Build(PluginContext& ctx) override {
+        Result<void> r = ctx.RegisterStageSystem(Stage::First, "fs_first", {OnFirst, this});
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::FixedUpdate, "fs_fixed", {OnFixed, this});
+        }
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::PostUpdate, "fs_post", {OnPost, this});
+        }
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::Update, "fs_update", {OnUpdate, this});
+        }
+        if (r) {
+            r = ctx.RegisterStageSystem(Stage::Last, "fs_last", {OnLast, this});
+        }
+        if (r) {
+            r = ctx.RegisterFixedStepCommit({OnCommit, this}, {OnRollback, this});
+        }
+        return r;
+    }
+    static void MaybeFail(FailStopPlugin& self, Stage stage) {
+        if (!self.shutdownInCommit && self.failOnAttempt != 0 && self.app->CurrentTick() == self.failOnAttempt &&
+            self.failStage == stage) {
+            if (self.shutdownOnFail) {
+                self.app->Shutdown();
+            } else {
+                self.app->AbortFrame(Error{ErrorCode::IOError, "FailStop", "injected"});
+                // Second AbortFrame must NOT overwrite first error.
+                self.app->AbortFrame(Error{ErrorCode::InternalError, "FailStop", "second"});
+            }
+        }
+    }
+    static void OnFirst(void* p, float) {
+        FailStopPlugin& self = *static_cast<FailStopPlugin*>(p);
+        self.candidateState = self.committedState * 31u + static_cast<uint32_t>(self.app->CurrentTick()) * 7u + 3u;
+        MaybeFail(self, Stage::First);
+    }
+    static void OnFixed(void* p, float) {
+        FailStopPlugin& self = *static_cast<FailStopPlugin*>(p);
+        self.candidateState ^= (static_cast<uint32_t>(self.app->CurrentTick()) * 131u);
+        MaybeFail(self, Stage::FixedUpdate);
+    }
+    static void OnPost(void* p, float) {
+        FailStopPlugin& self = *static_cast<FailStopPlugin*>(p);
+        self.candidateState += 19u;
+        MaybeFail(self, Stage::PostUpdate);
+    }
+    static void OnCommit(void* p, uint64_t tick) {
+        FailStopPlugin& self = *static_cast<FailStopPlugin*>(p);
+        if (!self.app->InCommitBoundary()) {
+            self.abortInCommitObserved = true;
+        }
+        // AbortFrame inside commit boundary must be ignored.
+        self.app->AbortFrame(Error{ErrorCode::InternalError, "FailStop", "ignored"});
+        self.committedState = self.candidateState;
+        if (self.traceCount < 16) {
+            self.trace[self.traceCount++] = self.committedState;
+        }
+        ++self.commitCalls;
+        if (self.shutdownInCommit && tick == self.failOnAttempt) {
+            self.app->Shutdown();
+        }
+    }
+    static void OnRollback(void* p, uint64_t committedTick, Stage stage, Error err) {
+        FailStopPlugin& self = *static_cast<FailStopPlugin*>(p);
+        self.candidateState = self.committedState;
+        self.lastRollbackTick = committedTick;
+        self.lastRollbackStage = stage;
+        self.lastRollbackError = err;
+        ++self.rollbackCalls;
+    }
+    static void OnUpdate(void* p, float) {
+        ++static_cast<FailStopPlugin*>(p)->updateCalls;
+    }
+    static void OnLast(void* p, float) {
+        ++static_cast<FailStopPlugin*>(p)->lastCalls;
+    }
+};
+
+uint64_t RunRateDeterminism(double displayDt, unsigned frames, uint32_t* outTrace, unsigned& outCount) {
+    pal::HeadlessHost host;
+    EngineConfig cfg{};
+    cfg.fixedDeltaSeconds = 1.0 / 60.0;
+    cfg.maxFrameDelta = 0.25;
+    cfg.maxSubSteps = 4;
+    cfg.headless = true;
+
+    Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+    Unique<IPlugin> plugin = Own<FailStopPlugin>();
+    if (!app || !plugin) {
+        return 0;
+    }
+    FailStopPlugin* sim = static_cast<FailStopPlugin*>(plugin.Get());
+    sim->app = app.Get();
+    if (!app->Inject(host.Services()) || !app->AddPlugin(std::move(plugin)) || !app->Initialize()) {
+        return 0;
+    }
+    for (unsigned f = 0; f < frames; ++f) {
+        if (!app->Tick(displayDt)) {
+            return 0;
+        }
+    }
+    outCount = sim->traceCount;
+    for (unsigned i = 0; i < sim->traceCount; ++i) {
+        outTrace[i] = sim->trace[i];
+    }
+    const uint64_t hash = Fnv1a64(sim->trace, sim->traceCount * sizeof(uint32_t));
+    app->Shutdown();
+    return hash;
+}
+
+bool FixedStepFailStopAndDeterminism() {
+    // 1) Reference fault-free 3-step trajectory.
+    uint32_t refTrace[16]{};
+    uint64_t refHash = 0;
+    {
+        pal::HeadlessHost host;
+        EngineConfig cfg{.fixedDeltaSeconds = 0.01, .maxFrameDelta = 0.25, .maxSubSteps = 4, .headless = true};
+        Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+        Unique<IPlugin> owned = Own<FailStopPlugin>();
+        NOVA_CHECK(app && owned);
+        FailStopPlugin* sim = static_cast<FailStopPlugin*>(owned.Get());
+        sim->app = app.Get();
+        NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(owned)) && app->Initialize());
+        NOVA_CHECK(app->Tick(0.03));
+        NOVA_CHECK(app->CurrentTick() == 3 && app->CommittedTick() == 3 && sim->commitCalls == 3 &&
+                   sim->rollbackCalls == 0 && !sim->abortInCommitObserved && sim->updateCalls == 1 &&
+                   sim->lastCalls == 1);
+        memcpy(refTrace, sim->trace, sizeof(refTrace));
+        refHash = Fnv1a64(refTrace, 3 * sizeof(uint32_t));
+        app->Shutdown();
+    }
+
+    // 2) Inject failure at step 1, 2, 3 across First, FixedUpdate, PostUpdate -> verify fail-stop + Tick(0) recovery.
+    const Stage stages[] = {Stage::First, Stage::FixedUpdate, Stage::PostUpdate};
+    for (Stage failStage : stages) {
+        for (uint64_t failAt = 1; failAt <= 3; ++failAt) {
+            pal::HeadlessHost host;
+            EngineConfig cfg{.fixedDeltaSeconds = 0.01, .maxFrameDelta = 0.25, .maxSubSteps = 4, .headless = true};
+            Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+            Unique<IPlugin> owned = Own<FailStopPlugin>();
+            NOVA_CHECK(app && owned);
+            FailStopPlugin* sim = static_cast<FailStopPlugin*>(owned.Get());
+            sim->app = app.Get();
+            sim->failOnAttempt = failAt;
+            sim->failStage = failStage;
+            NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(owned)) && app->Initialize());
+
+            const Result<void> failed = app->Tick(0.03);
+            NOVA_CHECK(!failed && failed.Code() == ErrorCode::IOError);
+            NOVA_CHECK(app->CurrentTick() == failAt - 1 && app->CommittedTick() == failAt - 1);
+            NOVA_CHECK(sim->commitCalls == failAt - 1 && sim->rollbackCalls == 1);
+            NOVA_CHECK(sim->lastRollbackTick == failAt - 1 && sim->lastRollbackStage == failStage &&
+                       sim->lastRollbackError.code == ErrorCode::IOError);
+            NOVA_CHECK(sim->updateCalls == 0 && sim->lastCalls == 0);
+            const FrameReport& rep = app->LastFrameReport();
+            NOVA_CHECK(rep.hasError && rep.committedSteps == failAt - 1 && rep.failedStage == failStage &&
+                       rep.failedAttemptTick == failAt && rep.endTick == failAt - 1 && rep.substepDroppedTicks == 0 &&
+                       rep.endAccumulatorTicks == (3 - (failAt - 1)) * app->FixedStepTicks());
+
+            // Clear fault and drain preserved backlog with Tick(0.0).
+            sim->failOnAttempt = 0;
+            NOVA_CHECK(app->Tick(0.0));
+            NOVA_CHECK(app->CurrentTick() == 3 && app->CommittedTick() == 3 && app->PendingBacklogTicks() == 0);
+            NOVA_CHECK(sim->traceCount == 3 && Fnv1a64(sim->trace, 3 * sizeof(uint32_t)) == refHash);
+            app->Shutdown();
+            app.Reset();
+            NOVA_CHECK(host.heap.ActiveCount() == 0);
+        }
+    }
+
+    // 3) StepFixedTicks(3) fail-stop at step 2 + exact retry StepFixedTicks(2).
+    {
+        pal::HeadlessHost host;
+        EngineConfig cfg{.fixedDeltaSeconds = 0.01, .maxFrameDelta = 0.25, .maxSubSteps = 4, .headless = true};
+        Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+        Unique<IPlugin> owned = Own<FailStopPlugin>();
+        NOVA_CHECK(app && owned);
+        FailStopPlugin* sim = static_cast<FailStopPlugin*>(owned.Get());
+        sim->app = app.Get();
+        sim->failOnAttempt = 2;
+        sim->failStage = Stage::FixedUpdate;
+        NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(owned)) && app->Initialize());
+        const Result<void> failed = app->StepFixedTicks(3);
+        NOVA_CHECK(!failed && failed.Code() == ErrorCode::IOError && app->CurrentTick() == 1 &&
+                   app->LastFrameReport().committedSteps == 1 && app->LastFrameReport().failedAttemptTick == 2);
+        sim->failOnAttempt = 0;
+        NOVA_CHECK(app->StepFixedTicks(2) && app->CurrentTick() == 3 &&
+                   Fnv1a64(sim->trace, 3 * sizeof(uint32_t)) == refHash);
+        app->Shutdown();
+    }
+
+    // 4) Shutdown mid-step rolls back incomplete step; Shutdown inside onCommit defers until commit completes.
+    {
+        pal::HeadlessHost host;
+        EngineConfig cfg{.fixedDeltaSeconds = 0.01, .maxFrameDelta = 0.25, .maxSubSteps = 4, .headless = true};
+        Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+        Unique<IPlugin> owned = Own<FailStopPlugin>();
+        NOVA_CHECK(app && owned);
+        FailStopPlugin* sim = static_cast<FailStopPlugin*>(owned.Get());
+        sim->app = app.Get();
+        sim->failOnAttempt = 2;
+        sim->failStage = Stage::FixedUpdate;
+        sim->shutdownOnFail = true;
+        NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(owned)) && app->Initialize());
+        const Result<void> res = app->StepFixedTicks(3);
+        NOVA_CHECK(!res && res.Code() == ErrorCode::Canceled && app->CurrentTick() == 1 && sim->commitCalls == 1 &&
+                   sim->rollbackCalls == 1 && sim->lastRollbackError.code == ErrorCode::Canceled && !app->Published());
+        app->Shutdown();
+        NOVA_CHECK(app->Stopped());
+    }
+    {
+        pal::HeadlessHost host;
+        EngineConfig cfg{.fixedDeltaSeconds = 0.01, .maxFrameDelta = 0.25, .maxSubSteps = 4, .headless = true};
+        Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+        Unique<IPlugin> owned = Own<FailStopPlugin>();
+        NOVA_CHECK(app && owned);
+        FailStopPlugin* sim = static_cast<FailStopPlugin*>(owned.Get());
+        sim->app = app.Get();
+        sim->failOnAttempt = 2;
+        sim->shutdownInCommit = true;
+        NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(owned)) && app->Initialize());
+        const Result<void> res = app->StepFixedTicks(3);
+        NOVA_CHECK(!res && res.Code() == ErrorCode::Canceled && app->CurrentTick() == 2 && app->CommittedTick() == 2 &&
+                   sim->commitCalls == 2 && sim->rollbackCalls == 0 && !app->Published());
+        app->Shutdown();
+        NOVA_CHECK(app->Stopped());
+    }
+
+    // 5) Substep clamp & drop accounting (docs/kernel.md §3.4: h=10ms, L=95ms, maxSubSteps=4, d=120ms).
+    {
+        pal::HeadlessHost host;
+        EngineConfig cfg{.fixedDeltaSeconds = 0.01, .maxFrameDelta = 0.095, .maxSubSteps = 4, .headless = true};
+        Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), cfg);
+        NOVA_CHECK(app && app->Inject(host.Services()) && app->Initialize());
+        NOVA_CHECK(app->Tick(0.12));
+        NOVA_CHECK(app->CurrentTick() == 4 && ApproxD(app->DroppedBacklogSeconds(), 0.075) &&
+                   ApproxD(app->PendingBacklogSeconds(), 0.005) && ApproxF(app->InterpolationAlpha(), 0.5f));
+        NOVA_CHECK(app->Tick(0.005));
+        NOVA_CHECK(app->CurrentTick() == 5 && app->PendingBacklogTicks() == 0 &&
+                   ApproxF(app->InterpolationAlpha(), 0.0f));
+        app->Shutdown();
+    }
+
+    // 6) Multi-rate determinism: 30 Hz, 60 Hz, 120 Hz over 0.2s must produce identical 12-tick traces.
+    uint32_t trace30[16]{};
+    uint32_t trace60[16]{};
+    uint32_t trace120[16]{};
+    unsigned count30 = 0;
+    unsigned count60 = 0;
+    unsigned count120 = 0;
+    const uint64_t h30 = RunRateDeterminism(1.0 / 30.0, 6, trace30, count30);
+    const uint64_t h60 = RunRateDeterminism(1.0 / 60.0, 12, trace60, count60);
+    const uint64_t h120 = RunRateDeterminism(1.0 / 120.0, 24, trace120, count120);
+    NOVA_CHECK(count30 == 12 && count60 == 12 && count120 == 12);
+    NOVA_CHECK(h30 != 0 && h30 == h60 && h60 == h120);
+    NOVA_CHECK(memcmp(trace30, trace60, 12 * sizeof(uint32_t)) == 0 &&
+               memcmp(trace60, trace120, 12 * sizeof(uint32_t)) == 0);
+    return true;
+}
+
+struct HighCapPlugin final : IPlugin {
+    StringName eventId;
+    unsigned stageCalls = 0;
+    unsigned eventCalls = 0;
+    explicit HighCapPlugin(StringName id) : eventId(id) {}
+    StringView Name() const override {
+        return "HighCap";
+    }
+    Result<void> Build(PluginContext& ctx) override {
+        for (unsigned i = 0; i < 32; ++i) {
+            Result<void> r = ctx.RegisterStageSystem(
+                Stage::FixedUpdate, "hc_stage",
+                {[](void* p, float) { ++static_cast<HighCapPlugin*>(p)->stageCalls; }, this},
+                static_cast<int32_t>(i));
+            if (!r) {
+                return r;
+            }
+        }
+        for (unsigned i = 0; i < 32; ++i) {
+            Result<void> r = ctx.SubscribeControlEvent(
+                eventId, {[](void* p, Span<const uint8_t>) { ++static_cast<HighCapPlugin*>(p)->eventCalls; }, this});
+            if (!r) {
+                return r;
+            }
+        }
+        return {};
+    }
+};
+
+struct HighCapExtraPlugin final : IPlugin {
+    StringView label;
+    StringName eventId;
+    unsigned stageCalls = 0;
+    unsigned eventCalls = 0;
+    HighCapExtraPlugin(StringView name, StringName id) : label(name), eventId(id) {}
+    StringView Name() const override {
+        return label;
+    }
+    Result<void> Build(PluginContext& ctx) override {
+        for (unsigned i = 0; i < 40; ++i) {
+            Result<void> r = ctx.RegisterStageSystem(
+                Stage::FixedUpdate, "hc_extra",
+                {[](void* p, float) { ++static_cast<HighCapExtraPlugin*>(p)->stageCalls; }, this});
+            if (!r) {
+                return r;
+            }
+        }
+        for (unsigned i = 0; i < 24; ++i) {
+            Result<void> r = ctx.SubscribeControlEvent(
+                eventId,
+                {[](void* p, Span<const uint8_t>) { ++static_cast<HighCapExtraPlugin*>(p)->eventCalls; }, this});
+            if (!r) {
+                return r;
+            }
+        }
+        return {};
+    }
+};
+
+struct RangeCtx {
+    uint32_t* out = nullptr;
+    unsigned failAtChunk = UINT32_MAX;
+    uint32_t customPos = 0;
+    static Result<void> Run(void* ptr, Chunk c) {
+        RangeCtx& ctx = *static_cast<RangeCtx*>(ptr);
+        const unsigned chunkIdx = c.start / (c.count ? c.count : 1u);
+        if (ctx.failAtChunk != UINT32_MAX && chunkIdx == ctx.failAtChunk) {
+            Error err{ErrorCode::IOError, "Range", "fail"};
+            err.position = ctx.customPos;
+            return err;
+        }
+        for (unsigned i = 0; i < c.count; ++i) {
+            const unsigned idx = c.start + i;
+            ctx.out[idx] = idx * 29u + 7u;
+        }
+        return {};
+    }
+};
+
+bool KernelCapacityAndParallelForRange() {
+    // 1) EffectScope 64-slot default capacity + LIFO verification.
+    {
+        EffectScope scope;
+        NOVA_CHECK(EffectScope::kDefaultCapacity == 64 && scope.Capacity() == 64);
+        unsigned order[64]{};
+        unsigned pos = 0;
+        struct Item {
+            unsigned* order;
+            unsigned* pos;
+            unsigned id;
+        };
+        Item items[65]{};
+        for (unsigned i = 0; i < 64; ++i) {
+            items[i] = {order, &pos, i + 1u};
+            NOVA_CHECK(scope.Track({[](void* p) {
+                                        Item& it = *static_cast<Item*>(p);
+                                        it.order[(*it.pos)++] = it.id;
+                                    },
+                                    &items[i]}));
+        }
+        // Callback validity depends on the function. A stateless cleanup needs no context.
+        NOVA_CHECK(scope.Track({}).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(scope.Track({[](void*) {}, nullptr}).Code() == ErrorCode::OutOfCapacity);
+        NOVA_CHECK(scope.Track({[](void*) {}, &items[64]}).Code() == ErrorCode::OutOfCapacity);
+        scope.DisposeAll();
+        NOVA_CHECK(pos == 64 && order[0] == 64 && order[63] == 1);
+        NOVA_CHECK(scope.Track({[](void*) {}, nullptr}).IsOk());
+        NOVA_CHECK(scope.TrackedCount() == 1);
+        scope.DisposeAll();
+        NOVA_CHECK(scope.TrackedCount() == 0);
+    }
+
+    // 2) ServiceRegistry host-injected allocator vs inline fallback.
+    {
+        HeapAllocator heap;
+        ServiceRegistry injected(heap.Context());
+        NOVA_CHECK(injected.HasInjectedAllocator());
+        EffectScope scope;
+        int svc = 42;
+        NOVA_CHECK(injected.Register(&svc, scope) && injected.Find<int>() == &svc && injected.Count() == 1);
+        scope.DisposeAll();
+        NOVA_CHECK(injected.Count() == 0);
+        injected.Release();
+        NOVA_CHECK(heap.ActiveCount() == 0);
+    }
+
+    // 3) EngineApp 256-slot stage & event tables (> 64 registrations across plugins) + zero leaks.
+    {
+        pal::HeadlessHost host;
+        {
+            StringInternTable names(host.heap.Context());
+            StringName ev;
+            NOVA_CHECK(names.TryIntern("HighCapEv", ev));
+            Unique<EngineApp> app = MakeUnique<EngineApp>(host.heap.Context(), EngineConfig{.headless = true});
+            Unique<IPlugin> p1 = Own<HighCapPlugin>(ev);
+            Unique<IPlugin> p2 = Own<HighCapExtraPlugin>("HighCap2", ev);
+            Unique<IPlugin> p3 = Own<HighCapExtraPlugin>("HighCap3", ev);
+            NOVA_CHECK(app && p1 && p2 && p3);
+            HighCapPlugin* s1 = static_cast<HighCapPlugin*>(p1.Get());
+            HighCapExtraPlugin* s2 = static_cast<HighCapExtraPlugin*>(p2.Get());
+            HighCapExtraPlugin* s3 = static_cast<HighCapExtraPlugin*>(p3.Get());
+            NOVA_CHECK(app->Inject(host.Services()) && app->AddPlugin(std::move(p1)) && app->AddPlugin(std::move(p2)) &&
+                       app->AddPlugin(std::move(p3)) && app->Initialize());
+            app->Emit(ev);
+            NOVA_CHECK(app->StepFixedTicks(1));
+            NOVA_CHECK(s1->stageCalls == 32 && s2->stageCalls == 40 && s3->stageCalls == 40);
+            NOVA_CHECK(s1->eventCalls == 32 && s2->eventCalls == 24 && s3->eventCalls == 24);
+            app->Shutdown();
+            app.Reset();
+        }
+        NOVA_CHECK(host.heap.ActiveCount() == 0 && host.heap.ActiveBytes() == 0);
+    }
+
+    // 4) jobs::ParallelForRange: empty, deterministic across grains, 0 inline heap allocs, error.position preserved.
+    {
+        HeapAllocator heap;
+        JobSystem jobs;
+        NOVA_CHECK(jobs.Start(heap.Context(), 0));
+        FixedArray<uint32_t, 513> refOut;
+        FixedArray<uint32_t, 513> curOut;
+        RangeCtx ctx{refOut.Data()};
+        NOVA_CHECK(ParallelForRange(jobs, kTicket, 0, RangeCtx::Run, &ctx, 64));
+
+        const uint64_t allocsBefore = heap.TotalAllocationCount();
+        NOVA_CHECK(ParallelForRange(jobs, kTicket, 513, RangeCtx::Run, &ctx, 256));
+        NOVA_CHECK(heap.TotalAllocationCount() == allocsBefore);
+        for (unsigned i = 0; i < 513; ++i) {
+            NOVA_CHECK(refOut[i] == i * 29u + 7u);
+        }
+        for (unsigned grain : {16u, 64u, 128u}) {
+            curOut.Fill(0);
+            RangeCtx gctx{curOut.Data()};
+            NOVA_CHECK(ParallelForRange(jobs, kTicket, 513, RangeCtx::Run, &gctx, grain));
+            NOVA_CHECK(memcmp(refOut.Data(), curOut.Data(), sizeof(refOut)) == 0);
+        }
+        // Preserve non-zero error.position.
+        RangeCtx failCtx{curOut.Data(), 2, 777};
+        Result<void> failRes = ParallelForRange(jobs, kTicket, 513, RangeCtx::Run, &failCtx, 64);
+        NOVA_CHECK(!failRes && failRes.Code() == ErrorCode::IOError && failRes.GetError().position == 777);
+        // Zero error.position defaults to failing global chunk index.
+        RangeCtx defPosCtx{curOut.Data(), 3, 0};
+        Result<void> defRes = ParallelForRange(jobs, kTicket, 513, RangeCtx::Run, &defPosCtx, 64);
+        NOVA_CHECK(!defRes && defRes.Code() == ErrorCode::IOError && defRes.GetError().position == 3);
+    }
+    return true;
+}
 } // namespace
 int main() {
     unsigned passed = 0;
@@ -691,7 +1268,10 @@ int main() {
         !run("JOB-05/06 inline", Dependencies(0)) || !run("JOB-03/07/08/09 inline", Chunks(0)) ||
         !run("JOB-04/05/06 host", Dependencies(3)) || !run("JOB-03/07/08/09 host", Chunks(3)) ||
         !run("KERN-01/02", Modules()) || !run("KERN-03/04", Registry()) || !run("KERN-05/06", Rollback()) ||
-        !run("KERN-07", EventCounterLifecycle()) || !run("HEAD-01/02", Shell()) || !run("stage order", StageOrder())) {
+        !run("KERN-07", EventCounterLifecycle()) || !run("HEAD-01/02", Shell()) || !run("stage order", StageOrder()) ||
+        !run("WP02 four clock domains", FourClockDomains()) ||
+        !run("WP02 fixed-step fail-stop & determinism", FixedStepFailStopAndDeterminism()) ||
+        !run("WP02 capacity & ParallelForRange", KernelCapacityAndParallelForRange())) {
         return 1;
     }
 #if NOVA_POOL_TEST

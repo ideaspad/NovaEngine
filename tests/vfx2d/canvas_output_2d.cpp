@@ -12,6 +12,49 @@ namespace {
 
 [[nodiscard]] bool IsFiniteF32(float v) noexcept { return isfinite(v) != 0; }
 
+[[nodiscard]] float ClampUnitDepth(float z) noexcept {
+    if (!(z > 0.0f)) {
+        return 0.0f;
+    }
+    if (z > 1.0f) {
+        return 1.0f;
+    }
+    return z;
+}
+
+[[nodiscard]] render::DrawGroupMode ResolveDrawGroupMode(const OutputConfig& cfg) noexcept {
+    switch (cfg.drawOrderMode) {
+        case DrawOrderMode::NormalPainterOrder:
+            return render::DrawGroupMode::NormalPainterOrder;
+        case DrawOrderMode::TransparentDepthBackToFront:
+            return render::DrawGroupMode::TransparentDepthBackToFront;
+        case DrawOrderMode::ExplicitDepthOpaqueFrontToBack:
+            return render::DrawGroupMode::ExplicitDepthOpaqueFrontToBack;
+        case DrawOrderMode::LocalYSort:
+            return render::DrawGroupMode::LocalYSort;
+        case DrawOrderMode::Auto:
+        default:
+            return cfg.sortBackToFront ? render::DrawGroupMode::TransparentDepthBackToFront
+                                       : render::DrawGroupMode::NormalPainterOrder;
+    }
+}
+
+[[nodiscard]] rhi::RenderPipelineHandle ResolveFallbackInstancedPipeline(const Canvas2DExtractionContext& domainCtx,
+                                                                         uint8_t blendMode) noexcept {
+    if (IsValidBlendMode(blendMode) && domainCtx.fallbackInstancedPipelines[blendMode].IsValid()) {
+        return domainCtx.fallbackInstancedPipelines[blendMode];
+    }
+    return domainCtx.fallbackInstancedPipeline;
+}
+
+[[nodiscard]] rhi::RenderPipelineHandle ResolveFallbackMeshPipeline(const Canvas2DExtractionContext& domainCtx,
+                                                                    uint8_t blendMode) noexcept {
+    if (IsValidBlendMode(blendMode) && domainCtx.fallbackMeshPipelines[blendMode].IsValid()) {
+        return domainCtx.fallbackMeshPipelines[blendMode];
+    }
+    return domainCtx.fallbackMeshPipeline;
+}
+
 [[nodiscard]] Result<void> ActivateTargetCanvas(Canvas2DExtractionContext& domainCtx,
                                                 CanvasTarget target) noexcept {
     if (domainCtx.composer == nullptr) {
@@ -155,6 +198,48 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
         if (bMaxX < wb.position.x || bMinX > wMaxX || bMaxY < wb.position.y || bMinY > wMaxY) {
             info.completelyCulled = true;
             ++domainCtx.outputsCulled;
+            return info;
+        }
+        // Also intersect against active Graphics2D clip rect (previously skipped on worldCameraView path!).
+        if (domainCtx.graphics->HasActiveClip()) {
+            const render::ClipState2D clip = domainCtx.graphics->CurrentClipState();
+            if (clip.empty || clip.rect.width == 0u || clip.rect.height == 0u) {
+                info.completelyCulled = true;
+                ++domainCtx.outputsCulled;
+                return info;
+            }
+            const float invDpr = domainCtx.clipRectInPhysicalPixels ? (1.0f / effectiveDpr) : 1.0f;
+            const float cMinX = static_cast<float>(clip.rect.x) * invDpr;
+            const float cMinY = static_cast<float>(clip.rect.y) * invDpr;
+            const float cMaxX =
+                static_cast<float>(static_cast<int64_t>(clip.rect.x) + static_cast<int64_t>(clip.rect.width)) * invDpr;
+            const float cMaxY =
+                static_cast<float>(static_cast<int64_t>(clip.rect.y) + static_cast<int64_t>(clip.rect.height)) * invDpr;
+            float sMinX = 0.0f;
+            float sMaxX = 0.0f;
+            float sMinY = 0.0f;
+            float sMaxY = 0.0f;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                const Vec2 sp = info.canvasToScreen.ApplyPoint(corners[i]);
+                if (!IsFiniteF32(sp.x) || !IsFiniteF32(sp.y)) {
+                    info.conservative = true;
+                    ++domainCtx.outputsConservativeDrawn;
+                    return info;
+                }
+                if (i == 0u) {
+                    sMinX = sMaxX = sp.x;
+                    sMinY = sMaxY = sp.y;
+                } else {
+                    if (sp.x < sMinX) sMinX = sp.x;
+                    if (sp.x > sMaxX) sMaxX = sp.x;
+                    if (sp.y < sMinY) sMinY = sp.y;
+                    if (sp.y > sMaxY) sMaxY = sp.y;
+                }
+            }
+            if (sMaxX < cMinX || sMinX > cMaxX || sMaxY < cMinY || sMinY > cMaxY) {
+                info.completelyCulled = true;
+                ++domainCtx.outputsCulled;
+            }
         }
         return info;
     } else {
@@ -173,13 +258,15 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
         const float invDpr = domainCtx.clipRectInPhysicalPixels ? (1.0f / effectiveDpr) : 1.0f;
         const float cMinX = static_cast<float>(clip.rect.x) * invDpr;
         const float cMinY = static_cast<float>(clip.rect.y) * invDpr;
-        const float cMaxX = static_cast<float>(clip.rect.x + static_cast<int32_t>(clip.rect.width)) * invDpr;
-        const float cMaxY = static_cast<float>(clip.rect.y + static_cast<int32_t>(clip.rect.height)) * invDpr;
+        const float cMaxX =
+            static_cast<float>(static_cast<int64_t>(clip.rect.x) + static_cast<int64_t>(clip.rect.width)) * invDpr;
+        const float cMaxY =
+            static_cast<float>(static_cast<int64_t>(clip.rect.y) + static_cast<int64_t>(clip.rect.height)) * invDpr;
         if (cMinX > info.minX) info.minX = cMinX;
         if (cMinY > info.minY) info.minY = cMinY;
         if (cMaxX < info.maxX) info.maxX = cMaxX;
         if (cMaxY < info.maxY) info.maxY = cMaxY;
-        if (info.minX > info.maxX || info.minY > info.maxY) {
+        if (info.minX >= info.maxX || info.minY >= info.maxY) {
             info.completelyCulled = true;
             ++domainCtx.outputsCulled;
             return info;
@@ -268,14 +355,17 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
     }
 
     const OutputConfig& outCfg = *inst.outputConfig;
+    const OutputConfig& liveCfg = *ResolveLiveOutput(domainCtx, inst, outCfg);
+    if (!IsValidBlendMode(liveCfg.blendMode)) {
+        return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "invalid blendMode in OutputConfig", 7u));
+    }
     ++domainCtx.outputsEvaluated;
-    const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, inst, outCfg.canvasTarget);
+    const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, inst, liveCfg.canvasTarget);
     if (vpInfo.completelyCulled) {
         return Result<void>::Success();
     }
 
-    const OutputConfig& liveCfg = *ResolveLiveOutput(domainCtx, inst, outCfg);
-    const Result<void> act = ActivateTargetCanvas(domainCtx, outCfg.canvasTarget);
+    const Result<void> act = ActivateTargetCanvas(domainCtx, liveCfg.canvasTarget);
     if (act.IsErr()) {
         return act;
     }
@@ -302,7 +392,10 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
     const float* rotations = hasRot ? particles.rotations.Data() : nullptr;
     const uint16_t* frames = hasSubUv ? particles.subUvFrames.Data() : nullptr;
     const uint32_t packedFlags =
-        render::PackInstanceFlags(0u, render::ShapeType2D::Sprite, outCfg.blendMode, 0u);
+        render::PackInstanceFlags(0u, render::ShapeType2D::Sprite, liveCfg.blendMode, 0u);
+    const render::DrawGroupMode groupMode = ResolveDrawGroupMode(liveCfg);
+    const bool clampDepth = (groupMode == render::DrawGroupMode::TransparentDepthBackToFront ||
+                             groupMode == render::DrawGroupMode::ExplicitDepthOpaqueFrontToBack);
 
     double batchCoveragePx2 = 0.0;
     const double areaScale =
@@ -320,8 +413,9 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
         quad.sx = inst.localSpace ? (sz.x * inst.worldScale.x) : sz.x;
         quad.sy = inst.localSpace ? (sz.y * inst.worldScale.y) : sz.y;
         quad.rotation = (hasRot ? rotations[i] : 0.0f) + (inst.localSpace ? inst.worldRotation : 0.0f);
-        quad.zDepth = outCfg.zDepth + positions[i].z;
-        quad.colorRGBA = hasColor ? colors[i] : 0xFFFFFFFFu;
+        const float rawZ = liveCfg.zDepth + positions[i].z;
+        quad.zDepth = clampDepth ? ClampUnitDepth(rawZ) : rawZ;
+        quad.colorRGBA = EncodeColorForBlendMode(hasColor ? colors[i] : 0xFFFFFFFFu, liveCfg.blendMode);
         quad.packedFlags = packedFlags;
 
         if (hasSubUv) {
@@ -344,18 +438,18 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const ParticleBufferSoA& particles, 
     domainCtx.particlesTraversed += static_cast<uint64_t>(count);
 
     render::DrawSubmitOptions opts{};
-    opts.pipeline = liveCfg.pipeline.IsValid() ? liveCfg.pipeline : domainCtx.fallbackInstancedPipeline;
+    opts.pipeline = liveCfg.pipeline.IsValid() ? liveCfg.pipeline
+                                               : ResolveFallbackInstancedPipeline(domainCtx, liveCfg.blendMode);
     opts.sampler = liveCfg.sampler.IsValid() ? liveCfg.sampler : domainCtx.fallbackSampler;
-    opts.materialBindingId = outCfg.materialBindingId;
-    opts.blendMode = outCfg.blendMode;
-    opts.sortingLayer = outCfg.sortingLayer;
-    opts.zIndex = outCfg.zIndex;
-    opts.groupOrder = outCfg.groupOrder;
-    opts.groupMode =
-        outCfg.sortBackToFront ? render::DrawGroupMode::TransparentDepthBackToFront
-                               : render::DrawGroupMode::NormalPainterOrder;
+    opts.materialBindingId = liveCfg.materialBindingId;
+    opts.blendMode = liveCfg.blendMode;
+    opts.sortingLayer = liveCfg.sortingLayer;
+    opts.zIndex = liveCfg.zIndex;
+    opts.groupOrder = liveCfg.groupOrder;
+    opts.groupMode = groupMode;
+    opts.explicitStableOrder = inst.stableOrder;
     opts.entityStableId = inst.instanceId;
-    opts.isOpaque = outCfg.isOpaque;
+    opts.isOpaque = liveCfg.isOpaque && IsOpaqueBlendMode(liveCfg.blendMode);
 
     const rhi::TextureHandle tex = liveCfg.texture.IsValid() ? liveCfg.texture : domainCtx.fallbackTexture;
     const Result<void> drawRes = domainCtx.graphics->DrawInstances(tex, m_scratchInstances.AsSpan(), opts);
@@ -425,14 +519,17 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
     }
 
     const OutputConfig& outCfg = *inst.outputConfig;
+    const OutputConfig& liveCfg = *ResolveLiveOutput(domainCtx, inst, outCfg);
+    if (!IsValidBlendMode(liveCfg.blendMode)) {
+        return Result<void>::Failure(MakeAdapterError(ErrorCode::InvalidArgument, "invalid blendMode in OutputConfig", 8u));
+    }
     ++domainCtx.outputsEvaluated;
-    const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, inst, outCfg.canvasTarget);
+    const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, inst, liveCfg.canvasTarget);
     if (vpInfo.completelyCulled) {
         return Result<void>::Success();
     }
 
-    const OutputConfig& liveCfg = *ResolveLiveOutput(domainCtx, inst, outCfg);
-    const Result<void> act = ActivateTargetCanvas(domainCtx, outCfg.canvasTarget);
+    const Result<void> act = ActivateTargetCanvas(domainCtx, liveCfg.canvasTarget);
     if (act.IsErr()) {
         return act;
     }
@@ -490,17 +587,19 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
         const float halfW = pts[i].width * 0.5f;
         const float u = static_cast<float>(i) * invSegs;
 
+        const uint32_t encodedColor = EncodeColorForBlendMode(pts[i].colorRGBA, liveCfg.blendMode);
+
         render::Vertex2D left{};
         left.x = pCurr.x + normal.x * halfW;
         left.y = pCurr.y + normal.y * halfW;
-        left.colorRGBA = pts[i].colorRGBA;
+        left.colorRGBA = encodedColor;
         left.u = u;
         left.v = 0.0f;
 
         render::Vertex2D right{};
         right.x = pCurr.x - normal.x * halfW;
         right.y = pCurr.y - normal.y * halfW;
-        right.colorRGBA = pts[i].colorRGBA;
+        right.colorRGBA = encodedColor;
         right.u = u;
         right.v = 1.0f;
 
@@ -522,6 +621,10 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
         (void)m_scratchIndices.TryPushBack(v3);
     }
 
+    const render::DrawGroupMode groupMode = ResolveDrawGroupMode(liveCfg);
+    const bool clampDepth = (groupMode == render::DrawGroupMode::TransparentDepthBackToFront ||
+                             groupMode == render::DrawGroupMode::ExplicitDepthOpaqueFrontToBack);
+
     render::Mesh2DData mesh{};
     mesh.vertices = m_scratchVertices.AsSpan();
     mesh.indices16 = m_scratchIndices.AsSpan();
@@ -530,18 +633,17 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const ParticleBufferSoA& particles,
     mesh.indexCount = static_cast<uint32_t>(idxCount);
     mesh.texture = liveCfg.texture.IsValid() ? liveCfg.texture : domainCtx.fallbackTexture;
     mesh.sampler = liveCfg.sampler.IsValid() ? liveCfg.sampler : domainCtx.fallbackSampler;
-    mesh.pipeline = liveCfg.pipeline.IsValid() ? liveCfg.pipeline : domainCtx.fallbackMeshPipeline;
-    mesh.materialBindingId = outCfg.materialBindingId;
-    mesh.blendMode = outCfg.blendMode;
+    mesh.pipeline =
+        liveCfg.pipeline.IsValid() ? liveCfg.pipeline : ResolveFallbackMeshPipeline(domainCtx, liveCfg.blendMode);
+    mesh.materialBindingId = liveCfg.materialBindingId;
+    mesh.blendMode = liveCfg.blendMode;
     mesh.transform = Mat3::Identity();
-    mesh.zDepth = outCfg.zDepth;
-    mesh.isOpaque = outCfg.isOpaque;
+    mesh.zDepth = clampDepth ? ClampUnitDepth(liveCfg.zDepth) : liveCfg.zDepth;
+    mesh.isOpaque = liveCfg.isOpaque && IsOpaqueBlendMode(liveCfg.blendMode);
 
-    const render::DrawGroupMode groupMode =
-        outCfg.sortBackToFront ? render::DrawGroupMode::TransparentDepthBackToFront
-                               : render::DrawGroupMode::NormalPainterOrder;
-    const Result<void> drawRes = domainCtx.graphics->DrawMesh(mesh, outCfg.sortingLayer, outCfg.zIndex,
-                                                              outCfg.groupOrder, groupMode, 0u, inst.instanceId);
+    const Result<void> drawRes = domainCtx.graphics->DrawMesh(mesh, liveCfg.sortingLayer, liveCfg.zIndex,
+                                                              liveCfg.groupOrder, groupMode, inst.stableOrder,
+                                                              inst.instanceId);
     if (drawRes.IsErr()) {
         return drawRes;
     }

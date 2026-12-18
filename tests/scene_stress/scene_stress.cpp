@@ -126,6 +126,7 @@ bool TestMultiWorld8xIsolation(HeapAllocator& heap) {
     {
         WorldManager manager(heap.Context(), 0x51A001ULL);
         WorldKey keys[kWorldCount]{};
+        Unique<Timeline> timelines[kWorldCount]{};
         EntityHandle firstHandles[kWorldCount]{};
         EntityHandle childHandles[kWorldCount]{};
         uint32_t expectedTicks[kWorldCount]{};
@@ -136,6 +137,8 @@ bool TestMultiWorld8xIsolation(HeapAllocator& heap) {
             auto created = manager.Create();
             CHECK(created);
             keys[w] = created.Value();
+            timelines[w] = MakeUnique<Timeline>(heap.Context(), heap.Context());
+            CHECK(static_cast<bool>(timelines[w]));
             ++worldsCreated;
             CHECK((keys[w] & 0xFFFFu) == w + 1u);
             CHECK((keys[w] >> 16) == 1u);
@@ -173,10 +176,10 @@ bool TestMultiWorld8xIsolation(HeapAllocator& heap) {
             hdr.stream = 11ULL + w * 2ULL;
             InputLog log(hdr);
             CHECK(log.Record({1, w + 1u, 1, static_cast<int32_t>(w + 10)}));
-            CHECK(world->time.Configure(hdr, log, false));
-            world->time.SetVelocity(static_cast<int32_t>(w) - 3);
+            CHECK(timelines[w]->Configure(hdr, log, false));
+            timelines[w]->SetVelocity(static_cast<int32_t>(w) - 3);
             const uint32_t steps = w + 1u;
-            CHECK(world->time.StepFixedTicks(*world, steps));
+            CHECK(timelines[w]->StepFixedTicks(*world, steps));
             expectedTicks[w] = steps;
         }
 
@@ -243,7 +246,7 @@ bool TestMultiWorld8xIsolation(HeapAllocator& heap) {
             // Step sibling BEFORE stopping victim.
             SceneWorld* sibling = manager.Find(keys[siblingSlot]);
             CHECK(sibling != nullptr);
-            CHECK(sibling->time.StepFixedTicks(*sibling, 1));
+            CHECK(timelines[siblingSlot]->StepFixedTicks(*sibling, 1));
             ++expectedTicks[siblingSlot];
 
             // Hold reader alive across Stop() and immediate slot recreation.
@@ -279,6 +282,8 @@ bool TestMultiWorld8xIsolation(HeapAllocator& heap) {
                 }
                 CHECK(fresh->SetParent(childHandles[victimSlot], firstHandles[victimSlot]));
                 CHECK(fresh->Refresh());
+                timelines[victimSlot] = MakeUnique<Timeline>(heap.Context(), heap.Context());
+                CHECK(static_cast<bool>(timelines[victimSlot]));
                 expectedTicks[victimSlot] = 0;
 
                 // Old completion & old WorldKey Destroy must be rejected on reused slot!
@@ -301,7 +306,7 @@ bool TestMultiWorld8xIsolation(HeapAllocator& heap) {
                 SceneWorld* ptr = manager.Find(keys[w]);
                 CHECK(ptr != nullptr);
                 CHECK(ptr->Key() == keys[w]);
-                CHECK(ptr->time.State().tick == expectedTicks[w]);
+                CHECK(timelines[w]->State().tick == expectedTicks[w]);
                 CHECK(ptr->Data(firstHandles[w]) != nullptr);
                 CHECK(ptr->Data(firstHandles[w])->score == baseScores[w]);
             }
@@ -1052,11 +1057,13 @@ bool TestComplexForestAndJsonCycles(HeapAllocator& heap) {
 
         // StepFixedTicks(1) with that queued indirect cycle MUST fail at tick 1, set FailedTick()==1,
         // stop subsequent ticks, and preserve zero tree damage!
-        const Result<void> stepRes = world.time.StepFixedTicks(world, 1);
+        Unique<Timeline> cycleTimeline = MakeUnique<Timeline>(heap.Context(), heap.Context());
+        CHECK(static_cast<bool>(cycleTimeline));
+        const Result<void> stepRes = cycleTimeline->StepFixedTicks(world, 1);
         CHECK(stepRes.Code() == ErrorCode::CyclicDependency);
         CHECK(stepRes.GetError().position == 12u);
-        CHECK(world.time.FailedTick() == 1u);
-        CHECK(world.time.StepFixedTicks(world, 1).Code() == ErrorCode::InvalidState);
+        CHECK(cycleTimeline->FailedTick() == 1u);
+        CHECK(cycleTimeline->StepFixedTicks(world, 1).Code() == ErrorCode::InvalidState);
         ++deferredCycleRejects;
 
         for (unsigned i = 0; i < kMaxEntities; ++i) {
@@ -1213,6 +1220,7 @@ Result<InputLog> BuildDetInputLog(bool mutantAt500) {
 
 struct DetSimContext {
     SceneWorld* world = nullptr;
+    Timeline* timeline = nullptr;
     AllocatorContext alloc{};
     DetRunResult* result = nullptr;
     Pcg32 simRng{0x123456789ABCDEF0ULL, 99};
@@ -1230,19 +1238,20 @@ struct DetSimContext {
     uint32_t respawnSlotB = 0;
 };
 
-void DetStageCallback(void* state, Stage stage) {
+void DetStageCallback(void* state, SceneStage stage) {
     auto& ctx = *static_cast<DetSimContext*>(state);
     SceneWorld& world = *ctx.world;
-    const uint64_t tick = world.time.State().tick;
-    if (stage != Stage::FixedUpdate) {
+    Timeline& timeline = *ctx.timeline;
+    const uint64_t tick = timeline.State().tick;
+    if (stage != SceneStage::FixedUpdate) {
         return;
     }
 
     // 1. Emit 2 deterministic SceneEvents per tick (phases 1 and 2).
     const uint32_t r0 = ctx.simRng.NextU32();
     const uint32_t r1 = ctx.simRng.NextU32();
-    (void)world.time.Emit({{tick, 1, 10, static_cast<uint64_t>(r0 & 0xFFu), 0}, static_cast<int32_t>(r0 % 23u) - 11});
-    (void)world.time.Emit({{tick, 2, 20, static_cast<uint64_t>(r1 & 0xFFu), 1}, static_cast<int32_t>(r1 % 17u) - 8});
+    (void)timeline.Emit({{tick, 1, 10, static_cast<uint64_t>(r0 & 0xFFu), 0}, static_cast<int32_t>(r0 % 23u) - 11});
+    (void)timeline.Emit({{tick, 2, 20, static_cast<uint64_t>(r1 & 0xFFu), 1}, static_cast<int32_t>(r1 % 17u) - 8});
     ctx.result->totalEventsEmitted += 2;
 
     // 2. Mutate 8 entities' local transforms with exact dyadic affine values.
@@ -1299,12 +1308,12 @@ Result<void> DetTickObserver(void* state, const SceneWorld& world) {
     const uint64_t pureEndNs = NowNanoseconds();
     const uint64_t pureNs = pureEndNs >= ctx.tickStartNs ? (pureEndNs - ctx.tickStartNs) : 0ULL;
 
-    const uint64_t tick = world.time.State().tick;
+    const uint64_t tick = ctx.timeline->State().tick;
     if (tick == 0 || tick > kDetTicks) {
         return scene::Fail(ErrorCode::InvalidState, "det tick range");
     }
 
-    auto canonical = scene::Canonical(world, ctx.alloc);
+    auto canonical = scene::Canonical(world, *ctx.timeline, ctx.alloc);
     if (!canonical) {
         return canonical.GetError();
     }
@@ -1354,8 +1363,13 @@ bool ExecuteDet1000Run(HeapAllocator& heap, bool replayMode, bool mutantAt500, D
     const WorldKey wk = keyRes.Value();
     SceneWorld& world = *mgr.Find(wk);
 
+    Unique<Timeline> timelinePtr = MakeUnique<Timeline>(heap.Context(), heap.Context());
+    CHECK(static_cast<bool>(timelinePtr));
+    Timeline& timeline = *timelinePtr;
+
     DetSimContext ctx;
     ctx.world = &world;
+    ctx.timeline = &timeline;
     ctx.alloc = heap.Context();
     ctx.result = &out;
 
@@ -1385,21 +1399,21 @@ bool ExecuteDet1000Run(HeapAllocator& heap, bool replayMode, bool mutantAt500, D
     }
     CHECK(world.Refresh());
 
-    world.time.onStage = {DetStageCallback, &ctx};
-    world.time.onTick = {DetTickObserver, &ctx};
+    timeline.onStage = {DetStageCallback, &ctx};
+    timeline.onTick = {DetTickObserver, &ctx};
 
     if (replayMode) {
         auto wire = scene::RecordReplay(fullLog, heap.Context());
         CHECK(wire);
         auto loaded = scene::LoadReplay(wire.Value().AsSpan(), header);
         CHECK(loaded);
-        CHECK(world.time.Configure(header, loaded.Value(), true));
+        CHECK(timeline.Configure(header, loaded.Value(), true));
     } else {
         InputLog emptyLog(header);
-        CHECK(world.time.Configure(header, emptyLog, false));
+        CHECK(timeline.Configure(header, emptyLog, false));
     }
 
-    const EngineConfig frameCfg{0.01, 0.25, 4, true};
+    const TimelineConfig frameCfg{0.01, 0.25, 4, true};
     size_t nextCmd = 0;
     const Span<const ExternalCommand> allCmds = fullLog.Commands();
 
@@ -1423,23 +1437,23 @@ bool ExecuteDet1000Run(HeapAllocator& heap, bool replayMode, bool mutantAt500, D
 
         if (!replayMode) {
             while (nextCmd < allCmds.Size() && allCmds[nextCmd].targetTick == tick) {
-                CHECK(world.time.Submit(allCmds[nextCmd]));
+                CHECK(timeline.Submit(allCmds[nextCmd]));
                 ++nextCmd;
             }
             ctx.tickStartNs = NowNanoseconds();
-            CHECK(world.time.StepFixedTicks(world, 1));
+            CHECK(timeline.StepFixedTicks(world, 1));
         } else {
             // Exercise Frame() with split sub-frame delta (0.004 + 0.006 = 0.01s -> 1 tick)
             // to prove Frame() and StepFixedTicks() produce identical canonical states.
-            CHECK(world.time.Frame(world, 0.004, false, frameCfg));
+            CHECK(timeline.Frame(world, 0.004, false, frameCfg));
             ctx.tickStartNs = NowNanoseconds();
-            CHECK(world.time.Frame(world, 0.006, false, frameCfg));
+            CHECK(timeline.Frame(world, 0.006, false, frameCfg));
         }
-        CHECK(world.time.State().tick == tick);
+        CHECK(timeline.State().tick == tick);
     }
 
-    CHECK(world.time.State().tick == kDetTicks);
-    CHECK(world.time.Confirmations() == (replayMode ? 0ULL : static_cast<uint64_t>(allCmds.Size())));
+    CHECK(timeline.State().tick == kDetTicks);
+    CHECK(timeline.Confirmations() == (replayMode ? 0ULL : static_cast<uint64_t>(allCmds.Size())));
     CHECK(out.perTickDigests.Size() == kDetTicks);
     out.streamDigest = ctx.streamHasher.Finalize();
 

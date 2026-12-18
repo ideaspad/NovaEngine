@@ -1,5 +1,7 @@
 #include "debug_draw2d.hpp"
 
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+
 #include <cmath>
 
 namespace nova::render {
@@ -207,3 +209,5 @@ Result<uint32_t> DebugDraw2D::FlushToGraphics(Graphics2D& graphics, uint16_t deb
 }
 
 } // namespace nova::render
+
+#endif // !defined(NOVA_SHIPPING) || !NOVA_SHIPPING

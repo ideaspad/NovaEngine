@@ -120,13 +120,40 @@ struct UiWindowPreparedPayload {
     Span<const StringView> requiredHitElementIds{};
 };
 
-// Optional non-owning host callbacks to bridge C14 InputRouter and C22-03 Runtime2D without
-// introducing a link dependency from nova_ui onto engine/input.
+// Optional non-owning host callbacks to bridge C14 InputRouter, G13 Runtime2D external texture
+// view retirement, and C22-03 without introducing a link dependency from nova_ui onto engine/input.
+enum class UiTextureInvalidationReason : uint8_t {
+    WindowClosed = 0,
+    LocaleChanged = 1,
+    FontChanged = 2,
+    StackCleared = 3,
+    StackShutdown = 4,
+};
+
+struct UiTextureInvalidationEvent {
+    UiTextureInvalidationReason reason = UiTextureInvalidationReason::WindowClosed;
+    uint64_t invalidationEpoch = 0u;
+    uint64_t localeGeneration = 0u;
+    uint64_t surfaceVersion = 0u;
+    uint64_t worldKey = 0u;
+    UiWindowHandle windowHandle{};
+    UiFixedText<64> windowId{};
+    UiContextHandle context{};
+};
+
+// Optional non-owning localization text resolver for SetLocale() auto-relocalization
+// (zero link dependency on nova_localization).
+struct UiLocaleResolver {
+    void* userData = nullptr;
+    bool (*resolveText)(void* userData, StringView localeTag, StringView key, StringView& outText) noexcept = nullptr;
+};
+
 struct UiWindowStackCallbacks {
     void* userData = nullptr;
     void (*onCancelTarget)(void* userData, uint64_t targetId) noexcept = nullptr;
     void (*onCancelAllCaptures)(void* userData, bool uiOnly) noexcept = nullptr;
     void (*onModalBarrierChanged)(void* userData, bool modalActive, int32_t barrierIndex) noexcept = nullptr;
+    void (*onExternalTextureInvalidated)(void* userData, const UiTextureInvalidationEvent& event) noexcept = nullptr;
 };
 
 struct UiWindowDesc {
@@ -143,6 +170,9 @@ struct UiWindowDesc {
     bool handleBackAction = true;
     bool closeOnBackdropClick = false;
     Span<const StringView> requiredHitElementIds{};
+    // Layer 0 optional base HUD: pinned at index 0 beneath normal windows, automatically hidden by
+    // Exclusive layers, receives Overlay fall-through clicks, and blocked by Modal/Exclusive barriers.
+    bool isHudLayer = false;
 };
 
 struct UiWindowInfo {
@@ -167,6 +197,7 @@ struct UiWindowInfo {
     bool subscriptionsActive = false;
     float savedScrollLeft = 0.0f;
     float savedScrollTop = 0.0f;
+    bool isHudLayer = false;
 };
 
 struct UiInputRouteResult {
@@ -272,6 +303,15 @@ struct UiWindowStackStats {
     uint32_t peakPendingRequests = 0u;
     uint32_t inFlightCandidateDocs = 0u;
     uint32_t peakInFlightCandidateDocs = 0u;
+
+    // WP-09 unified DataModel, auto-relocalization, and external-texture invalidation telemetry.
+    uint64_t textureInvalidationCount = 0u;
+    uint64_t dynamicModelDirtyNotifications = 0u;
+    uint64_t actionEventsDispatched = 0u;
+    uint64_t actionEventsDropped = 0u;
+    uint64_t autoRelocalizeCount = 0u;
+    uint32_t dynamicModelCount = 0u;
+    uint32_t dynamicModelFieldCount = 0u;
 };
 
 struct UiWindowStackConfig {
@@ -283,6 +323,7 @@ struct UiWindowStackConfig {
     uint64_t initialSurfaceVersion = 1u;
     uint64_t initialWorldKey = 1u;
     UiWindowStackCallbacks callbacks{};
+    UiLocaleResolver localeResolver{};
 };
 
 struct UiWindowStackImpl;
@@ -301,6 +342,43 @@ public:
     void Shutdown() noexcept;
     [[nodiscard]] bool IsInitialized() const noexcept;
     void SetCallbacks(UiWindowStackCallbacks callbacks) noexcept;
+    void SetLocaleResolver(UiLocaleResolver resolver) noexcept;
+
+    // Unified single-context & Layer 0 optional HUD controls (RFC-0012 Pillar 5 / WP-09).
+    [[nodiscard]] UiContextHandle GetContext() const noexcept;
+    [[nodiscard]] bool HasHudWindow() const noexcept;
+    [[nodiscard]] StringView GetHudWindowId() const noexcept;
+    [[nodiscard]] Result<void> Update(double advanceSeconds = 0.0) noexcept;
+    [[nodiscard]] Result<void> Render(render::Graphics2D* overrideGraphics2D = nullptr) noexcept;
+
+    // Generic dynamic UiDataModel & UiActionEvent(windowId, actionName, sourceElementId, arg) bridge.
+    // Models and fields are dynamically heap-backed (zero hardcoded HUD fields, diff-suppressed dirty).
+    [[nodiscard]] Result<void> EnsureDataModel(StringView modelName) noexcept;
+    [[nodiscard]] Result<void> SetModelInt32(StringView modelName, StringView fieldName, int32_t value) noexcept;
+    [[nodiscard]] Result<void> SetModelFloat32(StringView modelName, StringView fieldName, float value) noexcept;
+    [[nodiscard]] Result<void> SetModelBool(StringView modelName, StringView fieldName, bool value) noexcept;
+    [[nodiscard]] Result<void> SetModelText(StringView modelName, StringView fieldName, StringView utf8Text) noexcept;
+    [[nodiscard]] Result<void> GetModelInt32(StringView modelName, StringView fieldName,
+                                             int32_t& outValue) const noexcept;
+    [[nodiscard]] Result<void> GetModelFloat32(StringView modelName, StringView fieldName,
+                                               float& outValue) const noexcept;
+    [[nodiscard]] Result<void> GetModelBool(StringView modelName, StringView fieldName, bool& outValue) const noexcept;
+    [[nodiscard]] Result<void> GetModelText(StringView modelName, StringView fieldName,
+                                            UiFixedText<256>& outText) const noexcept;
+    [[nodiscard]] Result<void> BindModelLocalizedText(StringView modelName, StringView fieldName,
+                                                      StringView localeKey) noexcept;
+    [[nodiscard]] Result<void> BindModelAction(StringView modelName, StringView actionName,
+                                               uint32_t actionId = 0u) noexcept;
+    void SetDispatchContext(uint64_t worldKey, uint64_t targetTick, uint64_t entityRef) noexcept;
+    void BeginStep(uint64_t targetTick) noexcept;
+    [[nodiscard]] Span<const UiActionEvent> PendingActionEvents() const noexcept;
+    [[nodiscard]] size_t DrainActionEvents(Span<UiActionEvent> outEvents) noexcept;
+
+    // Explicit external-texture view invalidation hooks for Runtime2D / GPU fence retirement.
+    void NotifyFontChanged() noexcept;
+    [[nodiscard]] uint64_t GetTextureInvalidationEpoch() const noexcept;
+    [[nodiscard]] Span<const UiTextureInvalidationEvent> PendingTextureInvalidations() const noexcept;
+    [[nodiscard]] size_t DrainTextureInvalidations(Span<UiTextureInvalidationEvent> outEvents) noexcept;
 
     // Synchronous window stack lifecycle operations (routed through the same formal state machine).
     [[nodiscard]] Result<UiWindowHandle> PushWindow(const UiWindowDesc& desc) noexcept;
@@ -371,6 +449,12 @@ public:
     [[nodiscard]] Result<void> CommitLocaleRefresh() noexcept;
     void RollbackLocaleRefresh() noexcept;
     [[nodiscard]] Result<void> RefreshLocaleAndStyles(const UiLocaleRefreshRequest& request) noexcept;
+    // High-level atomic SetLocale() auto-relocalization of the active window stack:
+    // relocalizes data-l10n / data-loc-key / data-i18n elements and localized DataModel fields via
+    // UiLocaleResolver (plus optional document/style refresh), cancels active capture, preserves
+    // focus/scroll, and emits LocaleChanged external-texture invalidation.
+    [[nodiscard]] Result<void> SetLocale(StringView localeTag, uint64_t localeGeneration = 0u,
+                                         const UiLocaleRefreshRequest* optionalRefresh = nullptr) noexcept;
     [[nodiscard]] bool HasPendingLocaleRefresh() const noexcept;
     [[nodiscard]] bool IsPendingLocaleRefreshInvalidated() const noexcept;
     [[nodiscard]] StringView GetActiveLocaleTag() const noexcept;

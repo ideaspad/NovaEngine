@@ -16,6 +16,7 @@
 
 #include <kernel.hpp>
 
+#include <limits>
 #include <math.h>
 #include <new>
 #include <stddef.h>
@@ -488,9 +489,11 @@ public:
         }
 
         if (mode == FaultMode::ExhaustScope) {
-            // Fill remaining EffectScope slots up to 16, then expect 17th to fail OutOfCapacity.
+            // Fill remaining EffectScope slots up to EffectScope::kDefaultCapacity (64),
+            // then expect the 65th to fail OutOfCapacity.
             unsigned extraIdx = 0;
-            while (ctx.Scope().TrackedCount() < 16 && extraIdx < 16) {
+            while (ctx.Scope().TrackedCount() < EffectScope::kDefaultCapacity &&
+                   extraIdx < EffectScope::kDefaultCapacity) {
                 m_extraCtx[extraIdx] = {&m_trace, m_spec.id, 100u + extraIdx};
                 Result<void> tr = ctx.Scope().Track({&RecordExtraCleanup, &m_extraCtx[extraIdx]});
                 if (!tr) {
@@ -559,7 +562,7 @@ private:
     PayloadSlot m_payload2{};
     CallbackCtx m_stageCtx{};
     CallbackCtx m_eventCtx{};
-    ExtraCtx m_extraCtx[16]{};
+    ExtraCtx m_extraCtx[EffectScope::kDefaultCapacity]{};
     ExtraCtx m_overflowCtx{};
 };
 
@@ -1045,10 +1048,9 @@ bool RunSuiteDagMalformed(TrackedAllocator& alloc, uint64_t& outHash, uint32_t& 
         CHECK(!liveInit && liveInit.Code() == ErrorCode::InvalidState, "double Initialize while Live rejected");
 
         // Non-finite Tick rejected; negative Tick clamped to 0
-        const double zero = 0.0;
-        const double nanVal = zero / zero;
-        const double posInf = 1.0 / zero;
-        const double negInf = -1.0 / zero;
+        const double nanVal = std::numeric_limits<double>::quiet_NaN();
+        const double posInf = std::numeric_limits<double>::infinity();
+        const double negInf = -posInf;
         CHECK(!app->Tick(nanVal) && app->Tick(nanVal).Code() == ErrorCode::InvalidArgument, "Tick(NaN) rejected");
         CHECK(!app->Tick(posInf) && app->Tick(posInf).Code() == ErrorCode::InvalidArgument, "Tick(+Inf) rejected");
         CHECK(!app->Tick(negInf) && app->Tick(negInf).Code() == ErrorCode::InvalidArgument, "Tick(-Inf) rejected");
@@ -1092,9 +1094,8 @@ bool RunSuiteDagMalformed(TrackedAllocator& alloc, uint64_t& outHash, uint32_t& 
             h.MixU64(field + 1u);
         }
 
-        const double zero = 0.0;
-        const double nanVal = zero / zero;
-        const double infVal = 1.0 / zero;
+        const double nanVal = std::numeric_limits<double>::quiet_NaN();
+        const double infVal = std::numeric_limits<double>::infinity();
         const EngineConfig badConfigs[] = {
             {.fixedDeltaSeconds = 0.0},
             {.fixedDeltaSeconds = -0.01},
@@ -1258,11 +1259,12 @@ bool RunSuiteMidInitRollback(TrackedAllocator& alloc, StringName pulseEvent, uin
 
     // 3B. Deterministic OOM sweep across EVERY single allocation during Initialize()!
     // Each of the 8 plugins does 3 tracked allocations (payload1, stage String name, payload2) = 24 allocs,
-    // PLUS 1 allocation in m_jobs.Start() for JobSystem::Pool = 25th allocation (index 24)!
-    // Sweeping failAfter = 0..24 hits EVERY plugin allocation AND post-all-built JobSystem::Start failure!
+    // PLUS host-injected ServiceRegistry map allocations (initial + rehash),
+    // PLUS 1 allocation in m_jobs.Start() for JobSystem::Pool!
+    // Sweeping failAfter = 0..31 hits EVERY plugin, ServiceRegistry, AND post-all-built JobSystem::Start failure!
     {
         bool hitPostBuildPoolOom = false;
-        for (uint32_t failAfter = 0; failAfter < 28; ++failAfter) {
+        for (uint32_t failAfter = 0; failAfter < 32; ++failAfter) {
             const uint64_t baseAllocs = alloc.ActiveCount();
             {
                 pal::HeadlessHost host;
@@ -1293,7 +1295,10 @@ bool RunSuiteMidInitRollback(TrackedAllocator& alloc, StringName pulseEvent, uin
                           "OOM rolled back all services/effects/payloads");
                     CHECK(alloc.ActiveCount() == appBaseAllocs && alloc.ActiveBytes() == appBaseBytes,
                           "OOM left 0 leaked allocations");
-                    if (trace.buildOrderLen == 8 && trace.shutdownOrderLen == 8) {
+                    if (trace.buildOrderLen == 0) {
+                        // Pre-build RuntimeTables OOM before plugin 0 Build() ran
+                        CHECK(trace.shutdownOrderLen == 0, "pre-build OOM ran 0 shutdowns");
+                    } else if (trace.buildOrderLen == 8 && trace.shutdownOrderLen == 8) {
                         // This was the m_jobs.Start() Pool OOM after all 8 plugins built!
                         hitPostBuildPoolOom = true;
                         for (unsigned k = 0; k < 8; ++k) {
@@ -1338,61 +1343,105 @@ bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint
     Hasher h;
     outCases = 0;
 
-    // 4A. ServiceRegistry generation guard, transactional full-scope reject, Lock/Unlock
+    // 4A. ServiceRegistry generation guard, host-injected allocator + OOM safety, standalone fallback, Lock/Unlock
     {
-        ServiceRegistry reg;
-        struct SvcOne {
-            int v = 1;
-        };
-        struct SvcTwo {
-            int v = 2;
-        };
-        SvcOne s1a{11}, s1b{22};
-        SvcTwo s2{33};
+        // 4A.1 Host-injected allocator path (zero private HeapAllocator; tracked & OOM-safe)
+        {
+            const uint64_t baseAllocs = alloc.ActiveCount();
+            const uint64_t totalBefore = alloc.TotalAllocs();
+            {
+                ServiceRegistry reg(alloc.Context());
+                CHECK(reg.HasInjectedAllocator(), "injected ServiceRegistry reports HasInjectedAllocator");
+                struct SvcOne {
+                    int v = 1;
+                };
+                struct SvcTwo {
+                    int v = 2;
+                };
+                SvcOne s1a{11}, s1b{22};
+                SvcTwo s2{33};
 
-        EffectScope scopeA(4);
-        EffectScope scopeB(4);
-        EffectScope fullScope(1);
+                EffectScope scopeA(4);
+                EffectScope scopeB(4);
+                EffectScope fullScope(1);
 
-        // Null pointer rejected
-        Result<void> nullReg = reg.Register<SvcOne>(nullptr, scopeA);
-        CHECK(!nullReg && nullReg.Code() == ErrorCode::InvalidArgument && reg.Count() == 0, "null service rejected");
+                // Injected OOM on initial ServiceRegistry allocation returns OutOfMemory cleanly
+                alloc.ResetArmTrigger();
+                alloc.ArmFailAfter(0);
+                Result<void> oomReg = reg.Register(&s1a, scopeA);
+                alloc.DisarmFail();
+                CHECK(!oomReg && oomReg.Code() == ErrorCode::OutOfMemory && alloc.FailWasTriggered() &&
+                          reg.Count() == 0 && scopeA.TrackedCount() == 0,
+                      "ServiceRegistry uses injected allocator and handles OOM cleanly");
 
-        // Register s1a into scopeA
-        CHECK(reg.Register(&s1a, scopeA).IsOk() && reg.Find<SvcOne>() == &s1a && reg.Count() == 1, "register s1a");
+                // Null pointer rejected
+                Result<void> nullReg = reg.Register<SvcOne>(nullptr, scopeA);
+                CHECK(!nullReg && nullReg.Code() == ErrorCode::InvalidArgument && reg.Count() == 0,
+                      "null service rejected");
 
-        // Duplicate rejected without touching scopeB or existing binding
-        Result<void> dupReg = reg.Register(&s1b, scopeB);
-        CHECK(!dupReg && dupReg.Code() == ErrorCode::AlreadyExists && reg.Find<SvcOne>() == &s1a &&
-                  scopeB.TrackedCount() == 0,
-              "duplicate service rejected cleanly");
+                // Register s1a into scopeA (allocates via injected alloc)
+                CHECK(reg.Register(&s1a, scopeA).IsOk() && reg.Find<SvcOne>() == &s1a && reg.Count() == 1,
+                      "register s1a");
+                CHECK(alloc.TotalAllocs() > totalBefore, "ServiceRegistry allocated from injected host allocator");
 
-        // Erase s1a, re-register s1b in scopeB (new generation!), then dispose scopeA -> s1b MUST survive!
-        CHECK(reg.Erase<SvcOne>() && reg.Count() == 0, "erase s1a");
-        CHECK(reg.Register(&s1b, scopeB).IsOk() && reg.Find<SvcOne>() == &s1b, "re-register s1b new gen");
-        scopeA.DisposeAll();
-        CHECK(reg.Find<SvcOne>() == &s1b && reg.Count() == 1, "stale generation scopeA must NOT remove s1b");
+                // SetAllocator rejected while services are bound
+                CHECK(!reg.SetAllocator(alloc.Context()), "SetAllocator rejected while non-empty");
 
-        // Full EffectScope rejects registration transactionally (service NOT inserted!)
-        uint32_t dummyCalled = 0;
-        CHECK(fullScope.Track({[](void* c) { ++(*static_cast<uint32_t*>(c)); }, &dummyCalled}).IsOk(), "fill fullScope");
-        Result<void> fullReg = reg.Register(&s2, fullScope);
-        CHECK(!fullReg && fullReg.Code() == ErrorCode::OutOfCapacity, "full scope rejects Register");
-        CHECK(reg.Find<SvcTwo>() == nullptr && reg.Count() == 1, "failed Register leaves ServiceRegistry untouched");
-        fullScope.DisposeAll();
-        CHECK(dummyCalled == 1, "fullScope cleanup still ran");
+                // Duplicate rejected without touching scopeB or existing binding
+                Result<void> dupReg = reg.Register(&s1b, scopeB);
+                CHECK(!dupReg && dupReg.Code() == ErrorCode::AlreadyExists && reg.Find<SvcOne>() == &s1a &&
+                          scopeB.TrackedCount() == 0,
+                      "duplicate service rejected cleanly");
 
-        // LockForRuntime blocks Find, Register, Erase
-        reg.LockForRuntime();
-        CHECK(reg.Find<SvcOne>() == nullptr, "locked Find returns nullptr");
-        CHECK(!reg.Erase<SvcOne>(), "locked Erase returns false");
-        Result<void> lockedReg = reg.Register(&s2, scopeB);
-        CHECK(!lockedReg && lockedReg.Code() == ErrorCode::InvalidState, "locked Register rejected");
-        reg.UnlockForShutdown();
-        CHECK(reg.Find<SvcOne>() == &s1b, "unlocked Find restored");
+                // Erase s1a, re-register s1b in scopeB (new generation!), then dispose scopeA -> s1b MUST survive!
+                CHECK(reg.Erase<SvcOne>() && reg.Count() == 0, "erase s1a");
+                CHECK(reg.Register(&s1b, scopeB).IsOk() && reg.Find<SvcOne>() == &s1b, "re-register s1b new gen");
+                scopeA.DisposeAll();
+                CHECK(reg.Find<SvcOne>() == &s1b && reg.Count() == 1, "stale generation scopeA must NOT remove s1b");
 
-        scopeB.DisposeAll();
-        CHECK(reg.Count() == 0 && reg.Find<SvcOne>() == nullptr, "scopeB removed s1b");
+                // Full EffectScope rejects registration transactionally (service NOT inserted!)
+                uint32_t dummyCalled = 0;
+                CHECK(fullScope.Track({[](void* c) { ++(*static_cast<uint32_t*>(c)); }, &dummyCalled}).IsOk(),
+                      "fill fullScope");
+                Result<void> fullReg = reg.Register(&s2, fullScope);
+                CHECK(!fullReg && fullReg.Code() == ErrorCode::OutOfCapacity, "full scope rejects Register");
+                CHECK(reg.Find<SvcTwo>() == nullptr && reg.Count() == 1,
+                      "failed Register leaves ServiceRegistry untouched");
+                fullScope.DisposeAll();
+                CHECK(dummyCalled == 1, "fullScope cleanup still ran");
+
+                // LockForRuntime blocks Find, Register, Erase
+                reg.LockForRuntime();
+                CHECK(reg.Find<SvcOne>() == nullptr, "locked Find returns nullptr");
+                CHECK(!reg.Erase<SvcOne>(), "locked Erase returns false");
+                Result<void> lockedReg = reg.Register(&s2, scopeB);
+                CHECK(!lockedReg && lockedReg.Code() == ErrorCode::InvalidState, "locked Register rejected");
+                reg.UnlockForShutdown();
+                CHECK(reg.Find<SvcOne>() == &s1b, "unlocked Find restored");
+
+                scopeB.DisposeAll();
+                CHECK(reg.Count() == 0 && reg.Find<SvcOne>() == nullptr, "scopeB removed s1b");
+                reg.Release();
+                CHECK(alloc.ActiveCount() == baseAllocs, "ServiceRegistry::Release frees table back to host allocator");
+            }
+            CHECK(alloc.ActiveCount() == baseAllocs, "injected ServiceRegistry 0 leaks");
+        }
+        // 4A.2 Default-constructed standalone ServiceRegistry (bounded inline fallback, zero heap allocs)
+        {
+            const uint64_t totalBefore = alloc.TotalAllocs();
+            ServiceRegistry standalone;
+            CHECK(!standalone.HasInjectedAllocator(), "default ServiceRegistry uses inline fallback");
+            EffectScope sA(4);
+            EffectScope sB(4);
+            int v1 = 10, v2 = 20;
+            CHECK(standalone.Register(&v1, sA).IsOk() && standalone.Find<int>() == &v1 && standalone.Count() == 1,
+                  "standalone register v1");
+            CHECK(standalone.Erase<int>() && standalone.Register(&v2, sB).IsOk(), "standalone re-register v2");
+            sA.DisposeAll();
+            CHECK(standalone.Find<int>() == &v2 && standalone.Count() == 1, "standalone stale gen guard");
+            sB.DisposeAll();
+            CHECK(standalone.Count() == 0 && alloc.TotalAllocs() == totalBefore, "standalone zero heap allocs");
+        }
         h.MixU64(0x4A01u);
         ++outCases;
     }
@@ -1658,7 +1707,7 @@ bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint
         ++outCases;
     }
 
-    // 4D. Stage (64) & ControlEvent (64) global capacity exhaustion (via 5 plugins x 13 registrations = 65th fails)
+    // 4D. Stage (256) & ControlEvent (256) global capacity exhaustion (via 4 plugins x 64 = 256, 5th fails on #257)
     {
         class CapFillerPlugin final : public IPlugin {
         public:
@@ -1708,7 +1757,7 @@ bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint
             bool* m_observedOk = nullptr;
         };
 
-        // 5 plugins: 4 x 16 = 64 stages, 5th tries 1 stage -> OutOfCapacity, full unwind, 0 leaks!
+        // 5 plugins: 4 x 64 = 256 stages, 5th tries 1 stage -> OutOfCapacity, full unwind, 0 leaks!
         {
             const uint64_t baseAllocs = alloc.ActiveCount();
             {
@@ -1720,25 +1769,25 @@ bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint
                 bool observed = false;
                 const char* names[5] = {"SF0", "SF1", "SF2", "SF3", "SF4"};
                 for (unsigned i = 0; i < 4; ++i) {
-                    CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[i], 16, 0, pulseEvent, false, false,
+                    CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[i], 64, 0, pulseEvent, false, false,
                                                                     &observed))
                               .IsOk(),
-                          "stage-cap add 16");
+                          "stage-cap add 64");
                 }
                 CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[4], 1, 0, pulseEvent, true, false,
                                                                 &observed))
                           .IsOk(),
-                      "stage-cap add 65th");
+                      "stage-cap add 257th");
                 Result<void> r = app->Initialize();
-                CHECK(!r && r.Code() == ErrorCode::OutOfCapacity && observed, "65th stage rejected OutOfCapacity");
+                CHECK(!r && r.Code() == ErrorCode::OutOfCapacity && observed, "257th stage rejected OutOfCapacity");
                 CHECK(app->Stopped() && app->Effects() == 0, "stage-cap unwound cleanly");
-                h.MixU64(0x6457u);
+                h.MixU64(0x2567u);
                 CHECK(alloc.ActiveCount() == baseAllocs + 6u,
                       "stage-cap only app + 5 plugin objects remain before app dtor");
             }
             CHECK(alloc.ActiveCount() == baseAllocs, "stage-cap 0 leaks after app dtor");
         }
-        // 5 plugins: 4 x 16 = 64 events, 5th tries 1 event -> OutOfCapacity, full unwind, 0 leaks!
+        // 5 plugins: 4 x 64 = 256 events, 5th tries 1 event -> OutOfCapacity, full unwind, 0 leaks!
         {
             const uint64_t baseAllocs = alloc.ActiveCount();
             {
@@ -1750,19 +1799,19 @@ bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint
                 bool observed = false;
                 const char* names[5] = {"EF0", "EF1", "EF2", "EF3", "EF4"};
                 for (unsigned i = 0; i < 4; ++i) {
-                    CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[i], 0, 16, pulseEvent, false, false,
+                    CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[i], 0, 64, pulseEvent, false, false,
                                                                     &observed))
                               .IsOk(),
-                          "event-cap add 16");
+                          "event-cap add 64");
                 }
                 CHECK(app->AddPlugin(OwnPlugin<CapFillerPlugin>(alloc, names[4], 0, 1, pulseEvent, false, true,
                                                                 &observed))
                           .IsOk(),
-                      "event-cap add 65th");
+                      "event-cap add 257th");
                 Result<void> r = app->Initialize();
-                CHECK(!r && r.Code() == ErrorCode::OutOfCapacity && observed, "65th event rejected OutOfCapacity");
+                CHECK(!r && r.Code() == ErrorCode::OutOfCapacity && observed, "257th event rejected OutOfCapacity");
                 CHECK(app->Stopped() && app->Effects() == 0, "event-cap unwound cleanly");
-                h.MixU64(0x64E7u);
+                h.MixU64(0x256Eu);
                 CHECK(alloc.ActiveCount() == baseAllocs + 6u,
                       "event-cap only app + 5 plugin objects remain before app dtor");
             }
@@ -1908,6 +1957,188 @@ bool RunSuiteContractGuards(TrackedAllocator& alloc, StringName pulseEvent, uint
         h.MixU64(tok1);
         h.MixU64(tok2);
         h.MixU64(gs.shutdownHits);
+        ++outCases;
+    }
+
+    // 4F. Four Clock Domains (FrameTimeView, InterpolationAlpha, paused uiUnscaledDt > 0, legacy float stage compat)
+    {
+        struct ClockCapture {
+            EngineApp* app = nullptr;
+            FrameTimeView inUpdate{};
+            FrameTimeView inRender{};
+            float legacyFixedDt = -1.0f;
+            float legacyUpdateDt = -1.0f;
+            float alphaInUpdate = -1.0f;
+            uint32_t fixedCalls = 0;
+            uint32_t updateCalls = 0;
+        };
+        class FourClockPlugin final : public IPlugin {
+        public:
+            explicit FourClockPlugin(ClockCapture& cap) noexcept : m_cap(cap) {}
+            StringView Name() const override { return "FourClock"; }
+            Result<void> Build(PluginContext& ctx) override {
+                Result<void> r = ctx.RegisterStageSystem(
+                    Stage::FixedUpdate, "FC_Fixed",
+                    {[](void* p, float dt) {
+                         auto* c = static_cast<ClockCapture*>(p);
+                         c->legacyFixedDt = dt;
+                         ++c->fixedCalls;
+                     },
+                     &m_cap});
+                if (!r) {
+                    return r;
+                }
+                r = ctx.RegisterStageSystem(
+                    Stage::Update, "FC_Update",
+                    {[](void* p, float dt) {
+                         auto* c = static_cast<ClockCapture*>(p);
+                         c->legacyUpdateDt = dt;
+                         c->inUpdate = c->app->CurrentFrameTime();
+                         c->alphaInUpdate = c->app->InterpolationAlpha();
+                         ++c->updateCalls;
+                     },
+                     &m_cap});
+                if (!r) {
+                    return r;
+                }
+                return ctx.RegisterStageSystem(
+                    Stage::Render, "FC_Render",
+                    {[](void* p, float) {
+                         auto* c = static_cast<ClockCapture*>(p);
+                         c->inRender = c->app->CurrentFrameTime();
+                     },
+                     &m_cap});
+            }
+
+        private:
+            ClockCapture& m_cap;
+        };
+
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{};
+            cfg.fixedDeltaSeconds = 0.010; // 10ms
+            cfg.maxFrameDelta = 0.095;     // 95ms
+            cfg.maxSubSteps = 4;
+            cfg.headless = false;
+
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            ClockCapture cap{app.Get()};
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk(), "4F setup");
+            CHECK(app->AddPlugin(OwnPlugin<FourClockPlugin>(alloc, cap)).IsOk(), "4F plugin");
+            CHECK(app->Initialize().IsOk(), "4F init");
+            CHECK(app->Registry().HasInjectedAllocator(), "4F EngineApp injects host allocator into ServiceRegistry");
+
+            // Initial FrameTimeView after Initialize() before first frame
+            const FrameTimeView ftInit = app->CurrentFrameTime();
+            CHECK(ftInit.fixedDt == 0.010 && ftInit.visualDt == 0.0f && ftInit.uiUnscaledDt == 0.0f &&
+                      ftInit.interpolationAlpha == 0.0f && app->InterpolationAlpha() == 0.0f,
+                  "4F initial FrameTimeView clean");
+
+            // Frame 1: 15ms -> 1 fixed step (10ms) + 5ms remainder -> alpha == 0.5f
+            CHECK(app->Tick(0.015).IsOk() && app->CurrentTick() == 1 && cap.fixedCalls == 1 && cap.updateCalls == 1,
+                  "4F Tick(15ms)");
+            CHECK(fabs(cap.legacyFixedDt - 0.010f) < 1e-6f && fabs(cap.legacyUpdateDt - 0.015f) < 1e-6f,
+                  "4F legacy float stage signature preserved");
+            CHECK(cap.inUpdate.fixedDt == 0.010 && fabs(cap.inUpdate.visualDt - 0.015f) < 1e-6f &&
+                      fabs(cap.inUpdate.uiUnscaledDt - 0.015f) < 1e-6f &&
+                      fabs(cap.inUpdate.interpolationAlpha - 0.5f) < 1e-6f &&
+                      fabs(cap.alphaInUpdate - 0.5f) < 1e-6f,
+                  "4F Update observes exact FrameTimeView & 0.5 alpha");
+            CHECK(fabs(cap.inRender.interpolationAlpha - 0.5f) < 1e-6f &&
+                      fabs(app->InterpolationAlpha() - 0.5f) < 1e-6f &&
+                      fabs(app->CurrentFrameTime().interpolationAlpha - 0.5f) < 1e-6f,
+                  "4F Render and post-Tick observe 0.5 alpha");
+
+            // Frame 2: +5ms -> completes tick 2, 0 remainder -> alpha == 0.0f
+            CHECK(app->Tick(0.005).IsOk() && app->CurrentTick() == 2, "4F Tick(5ms)");
+            CHECK(app->InterpolationAlpha() == 0.0f && app->CurrentFrameTime().interpolationAlpha == 0.0f &&
+                      fabs(app->CurrentFrameTime().visualDt - 0.005f) < 1e-6f &&
+                      fabs(app->CurrentFrameTime().uiUnscaledDt - 0.005f) < 1e-6f,
+                  "4F alpha returns to 0.0f on exact step boundary");
+
+            // Frame 3: Clamped + substep capped (120ms -> clamped 95ms, 4 steps, 50ms dropped, 5ms remainder -> alpha 0.5)
+            CHECK(app->Tick(0.120).IsOk() && app->CurrentTick() == 6, "4F Tick(120ms) clamp+substep");
+            CHECK(fabs(app->CurrentFrameTime().visualDt - 0.095f) < 1e-6f &&
+                      fabs(app->CurrentFrameTime().uiUnscaledDt - 0.095f) < 1e-6f &&
+                      fabs(app->InterpolationAlpha() - 0.5f) < 1e-6f,
+                  "4F clamped visualDt/uiUnscaledDt=0.095 and post-drop alpha=0.5");
+
+            // Paused frame: simulation frozen (0 fixed ticks, visualDt=0, alpha=0), uiUnscaledDt stays > 0!
+            host.NotifyPause(true);
+            CHECK(app->Tick(0.016).IsOk() && app->CurrentTick() == 6, "4F paused Tick(16ms) freezes sim");
+            CHECK(cap.legacyUpdateDt == 0.0f && cap.inUpdate.visualDt == 0.0f &&
+                      cap.inUpdate.interpolationAlpha == 0.0f && app->InterpolationAlpha() == 0.0f &&
+                      fabs(cap.inUpdate.uiUnscaledDt - 0.016f) < 1e-6f &&
+                      cap.inUpdate.uiUnscaledDt > 0.0f &&
+                      fabs(app->CurrentFrameTime().uiUnscaledDt - 0.016f) < 1e-6f,
+                  "4F paused keeps uiUnscaledDt > 0 while visualDt == 0 and alpha == 0");
+
+            // Paused long frame: uiUnscaledDt is clamped to maxFrameDelta (0.095s)
+            CHECK(app->Tick(5.0).IsOk() && app->CurrentTick() == 6, "4F paused Tick(5s)");
+            CHECK(cap.inUpdate.visualDt == 0.0f && fabs(cap.inUpdate.uiUnscaledDt - 0.095f) < 1e-6f &&
+                      app->InterpolationAlpha() == 0.0f,
+                  "4F paused long frame clamps uiUnscaledDt to maxFrameDelta");
+
+            // Unpause first realtime frame: suppressed simulation baseline reset, uiUnscaledDt clamped, visualDt == 0
+            host.NotifyPause(false);
+            CHECK(app->Tick(3600.0).IsOk() && app->CurrentTick() == 6 && app->LastFrameReport().suppressed,
+                  "4F resume first frame suppressed");
+            CHECK(app->CurrentFrameTime().visualDt == 0.0f &&
+                      fabs(app->CurrentFrameTime().uiUnscaledDt - 0.095f) < 1e-6f &&
+                      app->InterpolationAlpha() == 0.0f,
+                  "4F resume first frame clamps uiUnscaledDt and keeps visualDt == 0");
+
+            // StepFixedTicks: visualDt == 0, uiUnscaledDt == 0, fixedDt == 0.010
+            CHECK(app->StepFixedTicks(2).IsOk() && app->CurrentTick() == 8, "4F StepFixedTicks(2)");
+            CHECK(app->CurrentFrameTime().fixedDt == 0.010 && app->CurrentFrameTime().visualDt == 0.0f &&
+                      app->CurrentFrameTime().uiUnscaledDt == 0.0f && app->InterpolationAlpha() == 0.0f,
+                  "4F StepFixedTicks sets visualDt/uiUnscaledDt=0");
+
+            app->Shutdown();
+            CHECK(app->Stopped() && app->CurrentFrameTime().fixedDt == 0.0 && app->InterpolationAlpha() == 0.0f,
+                  "4F Shutdown resets FrameTimeView");
+            h.MixU64(0x4F04u);
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs, "4F 0 leaks");
+        ++outCases;
+    }
+
+    // 4G. Tiny maxFrameDelta / fixedDeltaSeconds edge case (m_maxFrameTicks == 0 must clamp to >= 1)
+    {
+        const uint64_t baseAllocs = alloc.ActiveCount();
+        {
+            pal::HeadlessHost host;
+            pal::PlatformHostServices hs = host.Services();
+            hs.memory = &alloc;
+            EngineConfig cfg{};
+            cfg.fixedDeltaSeconds = 1e-16; // SecondsToTicks(1e-16) == 0 -> clamps to 1 tick
+            cfg.maxFrameDelta = 1e-16;     // SecondsToTicks(1e-16) == 0 -> must clamp to 1 tick (not 0!)
+            cfg.maxSubSteps = 4;
+            cfg.headless = true;
+
+            Unique<EngineApp> app = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            CHECK(static_cast<bool>(app) && app->Inject(hs).IsOk() && app->Initialize().IsOk(), "4G tiny config init");
+            CHECK(app->FixedStepTicks() == 1 && app->MaxFrameTicks() == 1,
+                  "4G m_stepTicks and m_maxFrameTicks both clamped to >= 1");
+
+            // Must advance 1 tick instead of dropping 100% forever when m_maxFrameTicks was 0!
+            CHECK(app->Tick(0.001).IsOk(), "4G Tick(1ms) succeeds");
+            const FrameReport rep = app->LastFrameReport();
+            CHECK(app->CurrentTick() == 1 && rep.committedSteps == 1 && app->PendingBacklogTicks() == 0,
+                  "4G advances 1 tick with non-zero m_maxFrameTicks");
+            CHECK(rep.beginAccumulatorTicks + rep.inputTicks ==
+                      static_cast<uint64_t>(rep.committedSteps) * app->FixedStepTicks() + rep.endAccumulatorTicks +
+                          rep.clampDroppedTicks + rep.substepDroppedTicks,
+                  "4G exact integer conservation holds on m_maxFrameTicks == 1");
+            app->Shutdown();
+            CHECK(app->Stopped(), "4G Shutdown clean");
+            h.MixU64(0x4601u);
+        }
+        CHECK(alloc.ActiveCount() == baseAllocs, "4G 0 leaks");
         ++outCases;
     }
 
@@ -2785,6 +3016,8 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
                 uint64_t failTick = 2;
                 uint32_t commits = 0;
                 uint32_t rollbacks = 0;
+                bool shutdownOnRollback = false;
+                bool shutdownDeferred = false;
             };
             class ExactFailPlugin final : public IPlugin {
             public:
@@ -2805,7 +3038,18 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
                     }
                     return ctx.RegisterFixedStepCommit(
                         {[](void* p, uint64_t) { ++static_cast<ExactFailState*>(p)->commits; }, &m_s},
-                        {[](void* p, uint64_t, Stage, Error) { ++static_cast<ExactFailState*>(p)->rollbacks; }, &m_s});
+                        {[](void* p, uint64_t committed, Stage, Error) {
+                             auto* s = static_cast<ExactFailState*>(p);
+                             ++s->rollbacks;
+                             if (s->shutdownOnRollback) {
+                                 s->app->Shutdown();
+                                 s->app->AbortFrame(Error{ErrorCode::InternalError, "Test", "rollback-ignored"});
+                                 s->shutdownDeferred = s->app->Published() && s->app->InCommitBoundary() &&
+                                                       s->app->CurrentTick() == committed &&
+                                                       s->app->CommittedTick() == committed;
+                             }
+                         },
+                         &m_s});
                 }
 
             private:
@@ -2826,10 +3070,29 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
             es.failTick = 0;
             CHECK(eapp->StepFixedTicks(2).IsOk() && eapp->CurrentTick() == 3 && es.commits == 3,
                   "6D retry remaining StepFixedTicks(2) reaches exact 3 ticks");
+            es.failTick = 5;
+            es.shutdownOnRollback = true;
+            const uint64_t beforeRollback = alloc.TotalAllocs();
+            const Result<void> interrupted = eapp->Tick(0.030);
+            CHECK(interrupted.Code() == ErrorCode::IOError && interrupted.GetError().position == 2 &&
+                      es.shutdownDeferred && !eapp->Published() && !eapp->InCommitBoundary() &&
+                      es.commits == 4 && es.rollbacks == 2 && alloc.TotalAllocs() == beforeRollback,
+                  "6D shutdown on rollback preserves original error and committed prefix without allocating");
+            CHECK(eapp->LastFrameReport().failedAttemptTick == 5 && eapp->LastFrameReport().committedSteps == 1 &&
+                      eapp->PendingBacklogTicks() == 2 * eapp->FixedStepTicks(),
+                  "6D interrupted step retains unconsumed time");
+            eapp->Shutdown();
+            CHECK(eapp->Stopped() && eapp->CurrentTick() == 4 && eapp->CommittedTick() == 4 &&
+                      eapp->LastFrameReport().endTick == 4,
+                  "6D post-shutdown diagnostics keep committed tick in sync with frame report");
+            CHECK(eapp->Initialize().IsOk() && eapp->CommittedTick() == 0 && eapp->CurrentTick() == 0 &&
+                      eapp->PendingBacklogTicks() == 0 && eapp->StepFixedTicks(1).IsOk() &&
+                      eapp->CommittedTick() == 1 && es.commits == 5 && es.rollbacks == 2,
+                  "6D restart clears previous prefix and executes a fresh step");
             eapp->Shutdown();
         }
 
-        // RegisterFixedStepCommit & RegisterStageSystem capacity guard when EffectScope is full (16/16):
+        // RegisterFixedStepCommit & RegisterStageSystem capacity guard when EffectScope is full (64/64):
         // returns OutOfCapacity with ZERO heap allocation and preserves existing bindings!
         {
             class FullScopeCommitPlugin final : public IPlugin {
@@ -2838,7 +3101,7 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
                     : m_alloc(a), m_verified(verified) {}
                 StringView Name() const override { return "FullScopeCommit"; }
                 Result<void> Build(PluginContext& ctx) override {
-                    for (unsigned i = 0; i < 16; ++i) {
+                    for (unsigned i = 0; i < EffectScope::kDefaultCapacity; ++i) {
                         Result<void> t = ctx.Scope().Track({[](void*) {}, nullptr});
                         if (!t) {
                             return t;
@@ -2869,10 +3132,118 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
             CHECK(static_cast<bool>(fapp) && fapp->Inject(fhs).IsOk(), "6D full-scope setup");
             CHECK(fapp->AddPlugin(OwnPlugin<FullScopeCommitPlugin>(alloc, alloc, &verified)).IsOk(),
                   "6D full-scope plugin");
-            CHECK(fapp->Initialize().IsOk() && verified && fapp->Effects() == 16,
+            CHECK(fapp->Initialize().IsOk() && verified && fapp->Effects() == EffectScope::kDefaultCapacity,
                   "6D full-scope RegisterStageSystem & RegisterFixedStepCommit reject with OutOfCapacity and 0 allocs");
             fapp->Shutdown();
             CHECK(fapp->Stopped() && fapp->Effects() == 0, "6D full-scope Shutdown clean");
+        }
+
+        // 6E. onCommit tick-number, zero-alloc, and deferred-Shutdown boundary verification
+        {
+            struct CommitBoundaryState {
+                EngineApp* app = nullptr;
+                TrackedAllocator* alloc = nullptr;
+                uint64_t firstAttemptTick = 0;
+                uint64_t firstCommittedTick = 999;
+                uint64_t commitArgTick = 0;
+                uint64_t commitCurrentTick = 0;
+                uint64_t commitCommittedTick = 0;
+                bool commitInBoundary = false;
+                bool publishedDuringCommit = false;
+                bool publishedAfterShutdownInCommit = false;
+                uint64_t allocsInCommit = 0;
+                uint32_t commitCalls = 0;
+                uint32_t rollbackCalls = 0;
+                uint32_t updateCalls = 0;
+                bool triggerShutdownInCommit = false;
+            };
+            class CommitBoundaryPlugin final : public IPlugin {
+            public:
+                explicit CommitBoundaryPlugin(CommitBoundaryState& s) noexcept : m_s(s) {}
+                StringView Name() const override { return "CommitBoundary"; }
+                Result<void> Build(PluginContext& ctx) override {
+                    Result<void> r = ctx.RegisterStageSystem(
+                        Stage::First, "CB_First",
+                        {[](void* p, float) {
+                             auto* s = static_cast<CommitBoundaryState*>(p);
+                             s->firstAttemptTick = s->app->CurrentTick();
+                             s->firstCommittedTick = s->app->CommittedTick();
+                         },
+                         &m_s});
+                    if (!r) {
+                        return r;
+                    }
+                    r = ctx.RegisterStageSystem(
+                        Stage::Update, "CB_Update",
+                        {[](void* p, float) { ++static_cast<CommitBoundaryState*>(p)->updateCalls; }, &m_s});
+                    if (!r) {
+                        return r;
+                    }
+                    return ctx.RegisterFixedStepCommit(
+                        {[](void* p, uint64_t committedTick) {
+                             auto* s = static_cast<CommitBoundaryState*>(p);
+                             const uint64_t a0 = s->alloc->TotalAllocs();
+                             ++s->commitCalls;
+                             s->commitArgTick = committedTick;
+                             s->commitCurrentTick = s->app->CurrentTick();
+                             s->commitCommittedTick = s->app->CommittedTick();
+                             s->commitInBoundary = s->app->InCommitBoundary();
+                             s->publishedDuringCommit = s->app->Published();
+                             // AbortFrame inside onCommit is strictly ignored (infallible boundary)
+                             s->app->AbortFrame(Error{ErrorCode::InternalError, "Test", "commit-ignored"});
+                             if (s->triggerShutdownInCommit) {
+                                 // Shutdown inside onCommit is deferred until onCommit returns atomically
+                                 s->app->Shutdown();
+                                 s->publishedAfterShutdownInCommit = s->app->Published();
+                             }
+                             s->allocsInCommit += (s->alloc->TotalAllocs() - a0);
+                         },
+                         &m_s},
+                        {[](void* p, uint64_t, Stage, Error) { ++static_cast<CommitBoundaryState*>(p)->rollbackCalls; },
+                         &m_s});
+                }
+
+            private:
+                CommitBoundaryState& m_s;
+            };
+
+            pal::HeadlessHost cbHost;
+            pal::PlatformHostServices cbHs = cbHost.Services();
+            cbHs.memory = &alloc;
+            Unique<EngineApp> cbApp = MakeUnique<EngineApp>(alloc.Context(), cfg);
+            CommitBoundaryState cs{cbApp.Get(), &alloc};
+            CHECK(static_cast<bool>(cbApp) && cbApp->Inject(cbHs).IsOk(), "6E setup");
+            CHECK(cbApp->AddPlugin(OwnPlugin<CommitBoundaryPlugin>(alloc, cs)).IsOk(), "6E plugin");
+            CHECK(cbApp->Initialize().IsOk(), "6E init");
+
+            // Step 1 succeeds normally: First sees attempt=1 & committed=0; onCommit sees committed=1, 0 allocs
+            const uint64_t allocsBeforeTick = alloc.TotalAllocs();
+            CHECK(cbApp->Tick(0.010).IsOk(), "6E normal Tick(10ms)");
+            CHECK(alloc.TotalAllocs() == allocsBeforeTick && cs.allocsInCommit == 0,
+                  "6E fixed step & onCommit perform 0 heap allocations");
+            CHECK(cs.firstAttemptTick == 1 && cs.firstCommittedTick == 0,
+                  "6E First sees attemptTick=1 while CommittedTick=0");
+            CHECK(cs.commitCalls == 1 && cs.rollbackCalls == 0 && cs.commitArgTick == 1 &&
+                      cs.commitCurrentTick == 1 && cs.commitCommittedTick == 1 && cs.commitInBoundary &&
+                      cs.publishedDuringCommit && !cbApp->InCommitBoundary() && cbApp->CommittedTick() == 1 &&
+                      cs.updateCalls == 1,
+                  "6E onCommit finalized committedTick=1 cleanly");
+
+            // Step 2 of 2 requests Shutdown inside onCommit: tick 2 finishes atomically, step 3 & Update skipped!
+            cs.triggerShutdownInCommit = true;
+            Result<void> shutRes = cbApp->Tick(0.020);
+            CHECK(!shutRes && shutRes.Code() == ErrorCode::Canceled, "6E deferred Shutdown in onCommit returns Canceled");
+            CHECK(cs.publishedAfterShutdownInCommit,
+                  "6E Published() stays true inside onCommit until commit boundary completes");
+            CHECK(!cbApp->Published() && !cbApp->InCommitBoundary(), "6E Shutdown applied right after onCommit");
+            CHECK(cbApp->CurrentTick() == 2 && cbApp->CommittedTick() == 2 && cs.commitCalls == 2 &&
+                      cs.rollbackCalls == 0 && cs.updateCalls == 1 &&
+                      cbApp->LastFrameReport().committedSteps == 1 &&
+                      cbApp->PendingBacklogTicks() == cbApp->FixedStepTicks(),
+                  "6E tick 2 remains committed with 0 rollback and remaining 10ms untouched");
+            cbApp->Shutdown();
+            CHECK(cbApp->Stopped(), "6E post-frame Shutdown completes cleanly");
+            h.MixU64(0x6E01u);
         }
 
         app->Shutdown();
@@ -2887,6 +3258,9 @@ bool RunSuiteFixedStepAccounting(TrackedAllocator& alloc, uint64_t& outHash, uin
 
 } // namespace
 } // namespace nova::harden_kernel
+
+// Guard against EngineApp bloating onto 64 KiB WASM stacks (RuntimeTables lives on host heap; ~5.4 KiB vs ~140 KiB).
+static_assert(sizeof(nova::EngineApp) <= 8192, "EngineApp must stay compact (<= 8 KiB) for 64 KiB WASM stack safety");
 
 int main() {
     using namespace nova;

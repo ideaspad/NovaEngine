@@ -1,7 +1,7 @@
 # 多平台游戏导出、裁剪配置、Shader 变体治理与扩展边界（Packaging & Export）
 
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md) · **全平台 PAL**：[platform.md](./platform.md) · **资产与 Bundle**：[asset.md](./asset.md) · **RHI & Shader**：[rhi.md](./rhi.md)<br>
-> 领域 25 的现行范围见 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)）。现行正式游戏交付与开发验证目标为 **Windows、Android、iOS、Web（WASM + WebGL2，覆盖桌面与移动浏览器）四平台**；小游戏平台（微信、抖音）、鸿蒙（HarmonyOS NEXT / `ohos`）与领域 17 自研动画不纳入当前支持范围。当前代码侧仅 `web` 目标已接通 `nova_build.py --compile-native` 编译导出，`windows`（历史退场后待重建）、`android`、`ios` 的正式编译导出与签名打包流水线仍待按 ADR-0024 实施补齐，旧模板与 ELF 样本不构成已可交付证明。
+> 领域 25 的现行范围见 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)）。现行正式游戏交付与开发验证目标为 **Windows、Android、iOS、Web（WASM + WebGL2，覆盖桌面与移动浏览器）四平台**；小游戏平台（微信、抖音）、鸿蒙（HarmonyOS NEXT / `ohos`）与领域 17 自研动画不纳入当前支持范围。Web 使用 `--compile-native`。原生平台分两步生成静态输入并调用对应工具链。签名清单、可执行文件、系统签发和真机验收分别核对。
 >
 > 构建应能离线完成。运行时仅链接必要的加载与桥接模块，导出器保留在工具侧。商业能力通过独立的版本化扩展提供。各渠道须按目标 SDK 和地区分别核验发行许可。
 
@@ -14,16 +14,24 @@
 | 目标 | 定位（ADR-0024） | 当前代码模板内容 | 当前 `--compile-native` 实际行为与待办 |
 | --- | --- | --- | --- |
 | `web` | 正式交付与开发验证 | HTML、JS、响应头配置与 WASM 元数据 | 已接通：编译 WebGL2 WASM 与胶水，先在 Node 冒烟 |
-| `windows` | 正式交付与开发验证 | 历史按 ADR-0020/0021 退场拒载 | **待重建**：需恢复 `templates/windows/` 与 Windows 原生编译/签名导出 |
-| `android` | 正式交付与开发验证 | 平台配置、宿主源码与 ELF 头样本 | **待打通**：当前代码仍拒载编译，需接入 NDK/Gradle 正式 APK/AAB 编译导出 |
-| `ios` | 正式交付与开发验证 | 宿主源码、属性和权限清单 | **待打通**：当前代码仍拒载编译，需接入 macOS/Xcode 正式 IPA 编译与签名导出 |
+| `windows` | 正式交付与开发验证 | Win32、DXGI 和 D3D12，x64 | 用独立构建入口链接 EXE，系统签发及设备诊断单列 |
+| `android` | 正式交付与开发验证 | GLES3 或 Vulkan，arm64-v8a | 独立构建 JNI 库，再用 Gradle 生成 APK 和 AAB，分别核对签名与安装 |
+| `ios` | 正式交付与开发验证 | UIKit、CoreText 与 Metal | 需要 macOS、Xcode 和 iPhoneOS SDK 完成 Metal 库、Archive、签发与真机安装 |
 | `macos` | 扩展候选（非现行四目标） | 候选模板骨架 | 拒绝编译 |
 | `ohos` | **已删支持（ADR-0024/0027 Superseded）** | `templates/ohos/` 已删除 | 显式拒载（`retired_target_adr0020`），保留旧目录不变 |
 | `headless` | 辅助无头验证 | 本地清单读取检查的 CMake 与 C++ 源码 | 拒绝编译 |
 
-[构建流程](../tools/project_builder/nova_builder/pipeline.py) 对 Web 默认采用 `runtime-2d`。命令行 `--runtime-mode` 和项目 `runtimeMode` 分别校验，任一处声明 `static` 或 `full-2d` 都会以 `retired_runtime_mode` 拒载。迁移时改用 `runtime-2d`，由工程提供布局、样式与玩法资源。`release-2d-web-static` 和 `release-2d-web-source` 仍是可选的构建 Profile。历史参数 `release-2d-minigame-static`、`release-2d-minigame-source` 及 `minigame_wx`、`minigame_tt` 继续按 [ADR-0020](adr/0020-core-scope.md) 拒载。现有工具及[导出模式测试](../tests/export/test_delivery_modes.py)对 `windows` 的拒绝属于旧版实现，按 ADR-0024 重建时同步迁移。
+[构建流程](../tools/project_builder/nova_builder/pipeline.py) 对 Web 默认采用 `runtime-2d`。命令行 `--runtime-mode` 和项目 `runtimeMode` 分别校验，任一处声明 `static` 或 `full-2d` 都会以 `retired_runtime_mode` 拒载。迁移时改用 `runtime-2d`，由工程提供布局、样式与玩法资源。`release-2d-web-static` 和 `release-2d-web-source` 仍是可选的构建 Profile。历史参数 `release-2d-minigame-static`、`release-2d-minigame-source` 及 `minigame_wx`、`minigame_tt` 继续按 [ADR-0020](adr/0020-core-scope.md) 拒载。[导出模式测试](../tests/export/test_delivery_modes.py)保留退役组合的拒载检查。
 
-**目标接口，尚未实施。** 按 [RFC-0014 §2.1](rfc/0014-native-graphics.md) 沿用 `--target`、`--profile`，新增 `--backend`。Android 必须显式指定 `GLES3` 或 `Vulkan`，两档各自构建和签发。Web、Windows、iOS 省略时分别使用唯一后端 WebGL2、Vulkan、Metal。目标、Profile、工程声明与后端不一致就拒绝。五档文件定位见 [Shader 制品 §1](architecture/SHADER_PACKAGE.md)。
+**图形档。** 按 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §2.1](rfc/0014-native-graphics.md) 沿用 `--target`、`--profile`，新增 `--backend`。Android 必须显式指定 `GLES3` 或 `Vulkan`，两档各自构建和签发。Web、Windows、iOS 省略时分别使用唯一后端 `WebGL2`、`D3D12`、`Metal`（Windows 传入 `Vulkan` 等非表列值必须拒绝）。目标、Profile、工程声明与后端不一致就拒绝。五档文件定位见 [Shader 制品 §1](architecture/SHADER_PACKAGE.md)。
+
+### 1.1 原生静态候选
+
+用 `nova_build.py export` 指定 `--project`、`--out`、`--target`、`--backend`、`--profile`、`--runtime-mode runtime-2d` 和独立的新目录 `--native-package-dir`。Windows 选 `release-2d-windows-static`，Android 与 iOS 选 `release-2d-mobile`。以 `--signing-key` 引用受控签名文件。清单中的 `nativePackageSha256` 绑定生成件索引。编译器、生成源码、原始备份和私钥均不得随游戏分发。
+
+- [原生候选构建器](../tools/project_builder/build_native.py) 支持 Windows 和 Android。传入 `--package` 指向导出目录，复用 `--native-package-dir`，以 `--trusted-public-key` 指定独立信任的 Ed25519 公钥十六进制，指定 `--dascript`、`--rmlui` 和全新仓外 `--output`。Windows 在 MSVC x64 开发环境中运行。Android 还需 `--ndk`，Vulkan 另需 `--vma` 指向头文件目录。`--check-only` 只校验输入。构建成功的 `native_build.json` 记录架构核验后的二进制摘要。
+- iOS 的预热清单与 NVSH v2 使用同一最低系统版本和 MSL 版本。缺 iPhoneOS 工具链或版本不符时拒绝设备库。按 [RFC-0014](rfc/0014-native-graphics.md) 在 Mac 上继续签发与验证。
+- 受控导出另以 `--toolchain-lock`、`--toolchain-sha256`、`--toolchain-inventory` 传入已复核的工具链锁、批准摘要和实装清单。缺锁的开发候选保留 `unlocked_candidate` 标记。即使内容验签通过，仍需独立核验编译环境、平台签发、真机运行及发布条件。
 
 生成目录与项目源码分开维护。模板定制通过 `--overlay` 指向允许覆盖的文件，手工修改应保留在源工程中，成功发布时交付目录会被替换。
 
@@ -36,11 +44,11 @@
 | `FeatureProfile` 预设 | 计划启用 | 计划裁除 |
 | :--- | :--- | :--- |
 | **`dev-desktop`** | 全部核心 + `daScript` 解释器 + `RmlUi` + 对应目标后端 + DebugDraw + `AI Probe` + Validation（现行 `supportedTargets`: `macos`, `web`） | — |
-| **`release-2d-web-static`** | Kernel + Scene + `daScript` (`Standalone AOT` + Nano) + `Graphics2D` + `VFX` + `RmlUi`(无FreeType) + WebGL2 | Vulkan/Metal、DebugDraw、Validation、AI Probe、编译器前端、解释器、JIT |
-| **`release-2d-web-source`** | 与静态档共用 2D 功能，保留前端/解释器与允许的宿主绑定，仅限 `target=web` | Vulkan/Metal、DebugDraw、Validation、AI Probe、JIT |
-| **`release-2d-windows-static`**（新增设计） | Windows x64、静态 AOT、二维核心、Vulkan | 沿用移动发布档裁剪项，裁除其余后端 |
+| **`release-2d-web-static`** | Kernel + Scene + `daScript` (`Standalone AOT` + Nano) + `Graphics2D` + `VFX` + `RmlUi`(无FreeType) + WebGL2 | D3D12/Vulkan/Metal、DebugDraw、Validation、AI Probe、编译器前端、解释器、JIT |
+| **`release-2d-web-source`** | 与静态档共用 2D 功能，保留前端/解释器与允许的宿主绑定，仅限 `target=web` | D3D12/Vulkan/Metal、DebugDraw、Validation、AI Probe、JIT |
+| **`release-2d-windows-static`** | Windows x64、静态 AOT、二维核心、Direct3D 12（`rhi_d3d12`） | 沿用移动发布档裁剪项，裁除 Vulkan/Metal/WebGL2 等其余后端及 D3D12 Debug Layer/PIX/DRED |
 | **`experiment-2d-serialized`** | 共用源码档宿主绑定，由目标匹配的 Program 恢复并 simulate（仅限 `target=web`） | 排除 Probe、DebugDraw、Validation、JIT；能否裁除前端以依赖分析和链接图实测 |
-| **`release-2d-mobile`** | 核心、二维渲染、CPU 特效、固定步时钟、RmlUi、daScript AOT、目标原生后端（`android` / `ios` / `macos`） | DebugDraw、Probe、Validation、JIT、前端、WebGL2、模拟 SDK |
+| **`release-2d-mobile`** | 核心、二维渲染、CPU 特效、固定步时钟、RmlUi、daScript AOT、目标原生后端（`android` / `ios` / `macos`） | DebugDraw、Probe、Validation、JIT、前端、WebGL2、D3D12、模拟 SDK |
 | **`headless`** | 本地离线，保留 Kernel、Scene、资产、打包运行库、固定步时钟与静态脚本档 | RHI、Renderer、UI、视觉特效、窗口壳与开发工具 |
 
 **从清单核对本次交付**
@@ -142,7 +150,7 @@ python -B tools/project_builder/nova_build.py validate --manifest ./dist/web-pla
 
 | 目标 | 工程与发行产物 | 必做门禁（由版本化 `PlatformPolicy` 驱动，不写死易变商店数字） |
 | :--- | :--- | :--- |
-| **Windows（正式交付）** | 原生 x64 可执行程序、运行库、静态脚本、SPIR-V、内容包与签名清单 | 工具链锁、导入表与无 SDK 环境启动、签名与调试符号分离、Vulkan 校验与实机实测（待按 ADR-0024 / RFC-0014 重建） |
+| **Windows（正式交付）** | 原生 x64 可执行程序、运行库、静态脚本、NVSH v1 DXIL 包、内容包与签名清单 | 工具链锁（MSVC/WinSDK/DXC/`dxil.dll`）、PE 导入表与无 SDK 环境启动、签名与 PDB 调试符号分离、D3D12 Debug Layer/GBV 校验与实机实测（待按 ADR-0024 / ADR-0026 / RFC-0014 重建） |
 | **Android（正式交付）** | Gradle Wrapper、JNI ABI、签名 AAB/APK 及由 AAB 生成的安装包 | `min/target SDK`、ABI、权限声明、签名、GLES3/Vulkan 分档、前后台生命周期、真机实测 |
 | **iOS（正式交付）** | Xcode 工程 / Archive / 已签名 IPA | Provisioning、Entitlements、隐私声明、代码签名、严格禁 JIT、NVSH v2 Metal 库、真机实测 |
 | **Web（正式交付）** | HTML / JS / WASM / 压缩资产 Manifest | HTTPS、Cache/CORS/MIME、多线程时的 COOP/COEP、桌面与移动浏览器同包分测 |
@@ -187,7 +195,7 @@ python -B tools/project_builder/nova_build.py validate --manifest ./dist/web-pla
 
 同一管线出现在多个层级时取最早层级，保留所有使用场景。按完整规范描述去重并稳定排序，先校验整个引用关系再发布。每份预热清单最多 4 MiB，阶段和管线分别最多 4096 条，引用计数与区间须检查溢出。开发跟踪数据只校正优先级，不能删去未在样本中命中的必需组合。
 
-Web 与 Android GLES3 分别选择各自的 ESSL 档，Windows 与 Android Vulkan 选择 SPIR-V，均保留 NVSH v1。iOS Metal 采用 [RFC-0014](rfc/0014-native-graphics.md) 规定的 NVSH v2 目标库。预热清单、阶段载荷和外层 `build-manifest.json` 分开判版。项目从源重导，清单 v1 仅做旧版回归。回退见[兼容矩阵](engineering/COMPATIBILITY.md)。
+Web 与 Android GLES3 分别选择各自的 ESSL 档，Android Vulkan 选择 SPIR-V，Windows D3D12 选择离线已签校验 DXIL（SM 6.0+，`BackendType::D3D12 = 4`、`ShaderPayloadFormat::Dxil = 3`，不写 ESSL 映射表），均保留 NVSH v1。iOS Metal 采用 [RFC-0014](rfc/0014-native-graphics.md) 规定的 NVSH v2 目标库。预热清单、阶段载荷和外层 `build-manifest.json` 分开判版。项目从源重导，清单 v1 仅做旧版回归。回退见[兼容矩阵](engineering/COMPATIBILITY.md)。
 
 ### 5.2 变体裁剪、预热与派生缓存
 
@@ -198,7 +206,7 @@ Web 与 Android GLES3 分别选择各自的 ESSL 档，Windows 与 Android Vulka
    - 必需变体缺失时所有档位拒载该候选并定位缺项。可选内容仅能使用工程事先声明且同包通过验证的备用材质，记录替代次数。不得现场补编缺失变体。
 2. **分层 PSO 预热清单（`PSOWarmupList`）**：
    - 构建器以可达变体及程序配对为准，结合开发跑测记录的首用优先级，输出按 `bootstrap / scene / optional` 分级的 `pso_prewarm.json`；
-   - Vulkan/Metal 在 Loading 界面通过 `PipelineCache` 结合允许的异步分帧编译提前预热高频 PSO（避免无限预热无限推迟首屏）；WebGL2/GL 等无显式 PSO 后端采用 Program 编译/链接预热与受支持的并行编译扩展；
+   - D3D12 / Vulkan / Metal 在 Loading 界面通过 `PipelineCache` 结合允许的异步分帧编译提前预热高频 PSO（避免无限预热无限推迟首屏）；WebGL2/GL 等无显式 PSO 后端采用 Program 编译/链接预热与受支持的并行编译扩展；
    - **磁盘缓存安全头**：强绑定 `{ gpuVendorId, deviceId, driverVersion, backendType, engineCacheVersion, buildId }`，硬件或驱动变更自动安全丢弃重建，加载失败无缝退回常规路径；运行时持续观测 `variant_miss / warmup_ms / cache_hit / first_use_hitch`。
 
 ---

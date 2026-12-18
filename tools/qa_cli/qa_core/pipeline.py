@@ -22,6 +22,12 @@ BUILDER_CLI = REPO_ROOT / "tools" / "project_builder" / "nova_build.py"
 AUTHORING_CMAKE_DIR = REPO_ROOT / "tests" / "authoring"
 EM_TOOLCHAIN = Path("F:/emsdk/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake")
 
+# Reuse the exporter's policy and cooked bundle reader, including its migration errors.
+if str(BUILDER_CLI.parent) not in sys.path:
+    sys.path.insert(0, str(BUILDER_CLI.parent))
+from nova_builder.baker_bridge import BakerBridgeError, verify_cooked_bundle_dir
+from nova_builder.profiles import ResolveError, resolve_feature_profile
+
 
 class QaBuildError(RuntimeError):
     def __init__(self, step: str, code: str, message: str, details: dict[str, Any] | None = None):
@@ -32,7 +38,43 @@ class QaBuildError(RuntimeError):
         self.details = details or {}
 
 
-RETIRED_EXPORT_TARGETS = frozenset({"windows", "minigame_wx", "minigame_tt", "wechat", "douyin"})
+def _resolve_export(
+    project: Path, target: str, profile: str, backend: str | None, cook_profile: str | None,
+) -> tuple[dict[str, Any], str]:
+    try:
+        config = json.loads((project / "nova.project.json").read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("nova.project.json root must be an object")
+        caps = resolve_feature_profile(target, profile, config, backend=backend)["capabilityTable"]
+    except ResolveError as exc:
+        raise QaBuildError("00_preflight", exc.code, exc.message, exc.details) from exc
+    except (OSError, ValueError, TypeError) as exc:
+        raise QaBuildError("00_preflight", "invalid_project_config", str(exc)) from exc
+    if target not in ("web", "android", "windows", "ios"):
+        raise QaBuildError("00_preflight", "unsupported_cook_target", f"No QA asset profile for {target}")
+    expected = f"{target}_{caps['gpuBackend'].lower()}"
+    if cook_profile is not None and cook_profile != expected:
+        raise QaBuildError(
+            "00_preflight", "cook_profile_mismatch",
+            f"{target}/{caps['gpuBackend']} requires cook profile '{expected}', got '{cook_profile}'",
+            {"expected": expected, "actual": cook_profile},
+        )
+    return caps, expected
+
+
+def _check_export_identity(manifest: dict[str, Any], report: dict[str, Any], caps: dict[str, Any]) -> None:
+    expected = {"target": caps["target"], "profile": caps["profile"]}
+    build_id = manifest.get("buildId")
+    if (not build_id or report.get("buildId") != build_id or report.get("ok") is not True
+            or report.get("backend") != caps["gpuBackend"]
+            or any(obj.get(key) != value for obj in (manifest, report) for key, value in expected.items())
+            or manifest.get("capabilityTable") != caps):
+        raise QaBuildError(
+            "03_project_validate", "export_identity_mismatch",
+            "Exported package, build report and requested target policy disagree",
+            {"expected": caps, "actual": manifest.get("capabilityTable"), "buildId": build_id,
+             "reportedBuildId": report.get("buildId"), "reportedBackend": report.get("backend")},
+        )
 
 
 def run_headless_build(
@@ -42,7 +84,8 @@ def run_headless_build(
     targets: tuple[str, ...] = ("native", "wasm"),
     export_target: str = "web",
     export_profile: str = "release-2d-web-static",
-    cook_profile: str = "web_webgl2",
+    backend: str | None = None,
+    cook_profile: str | None = None,
     fail_cook: bool = False,
     fail_export_stage: str | None = None,
 ) -> dict[str, Any]:
@@ -51,24 +94,11 @@ def run_headless_build(
     If ANY step (asset cook, project export/validate, headless runner build, or link/import audit)
     fails, QaBuildError is raised and out_dir is NOT published.
     """
-    if export_target in RETIRED_EXPORT_TARGETS:
-        raise QaBuildError(
-            "00_preflight",
-            "retired_target_adr0020",
-            f"Export target '{export_target}' retired under ADR-0020; use --export-target web",
-            {"exportTarget": export_target, "adr": "ADR-0020", "recommendedTarget": "web"},
-        )
-    if export_profile.startswith("release-2d-minigame-"):
-        raise QaBuildError(
-            "00_preflight",
-            "retired_profile_adr0020",
-            f"Export profile '{export_profile}' retired under ADR-0020; migrate to 'release-2d-web-static' or 'release-2d-web-source'",
-            {"exportProfile": export_profile, "adr": "ADR-0020"},
-        )
     project = project_dir.resolve()
     out = out_dir.resolve()
     if out.is_relative_to(REPO_ROOT):
         raise QaBuildError("00_preflight", "in_repo_output", "output directory must be outside repository")
+    caps, cook_profile = _resolve_export(project, export_target, export_profile, backend, cook_profile)
 
     staging = out.parent / f".{out.name}.staging"
     if staging.exists():
@@ -79,8 +109,22 @@ def run_headless_build(
     env = build_toolchain_env(staging / "tmp")
     (staging / "tmp").mkdir(parents=True, exist_ok=True)
 
-    def logged(step: str, argv: list[str], cwd: Path) -> tuple[int, str, str]:
-        rc, stdout, stderr = run_argv(argv, cwd=cwd, env=env, timeout=360)
+    def logged(
+        step: str,
+        argv: list[str],
+        cwd: Path,
+        *,
+        extra_env: dict[str, str | None] | None = None,
+    ) -> tuple[int, str, str]:
+        step_env = env
+        if extra_env:
+            step_env = dict(env)
+            for key, value in extra_env.items():
+                if value is None:
+                    step_env.pop(key, None)
+                else:
+                    step_env[key] = value
+        rc, stdout, stderr = run_argv(argv, cwd=cwd, env=step_env, timeout=360)
         (logs_dir / f"{step}.log").write_text(
             f"argv: {json.dumps(argv)}\nexit: {rc}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n",
             encoding="utf-8",
@@ -101,9 +145,8 @@ def run_headless_build(
             "--cache", str(cache_dir),
             "--profile", cook_profile,
         ]
-        if fail_cook:
-            cook_argv.append("--fail-last")
-        rc, out_txt, err_txt = logged("01_asset_cook", cook_argv, REPO_ROOT)
+        cook_env = {"NOVA_BAKER_TEST_FAIL_LAST": "1" if fail_cook else None}
+        rc, out_txt, err_txt = logged("01_asset_cook", cook_argv, REPO_ROOT, extra_env=cook_env)
         if rc != 0:
             raise QaBuildError(
                 "01_asset_cook",
@@ -112,6 +155,10 @@ def run_headless_build(
                 {"exitCode": rc, "stderr": err_txt.strip()[-1000:], "stdout": out_txt.strip()[-1000:]},
             )
         cook_report = json.loads(out_txt.strip().splitlines()[-1])
+        try:
+            verify_cooked_bundle_dir(cooked_dir, expected_profile=cook_profile, expected_tree=cook_report["tree"])
+        except BakerBridgeError as exc:
+            raise QaBuildError("01_asset_cook", exc.code, exc.message, exc.details) from exc
 
         # Step 2: Export & validate package via tools/project_builder/nova_build.py.
         export_dir = staging / "exported_package"
@@ -119,9 +166,12 @@ def run_headless_build(
             sys.executable, "-B", str(BUILDER_CLI), "export",
             "--project", str(project),
             "--target", export_target,
+            "--backend", caps["gpuBackend"],
             "--profile", export_profile,
             "--out", str(export_dir),
         ]
+        if export_target == "web" and export_profile == "release-2d-web-static":
+            exp_argv.extend(["--web-script-profile", "nano-aot"])
         if fail_export_stage:
             exp_argv.extend(["--fail-at-stage", fail_export_stage])
         rc, out_txt, err_txt = logged("02_project_export", exp_argv, REPO_ROOT)
@@ -149,6 +199,9 @@ def run_headless_build(
                 {"exitCode": rc, "stderr": err_txt.strip()[-1000:], "stdout": out_txt.strip()[-1000:]},
             )
         validate_report = json.loads(out_txt)
+        if validate_report.get("ok") is not True:
+            raise QaBuildError("03_project_validate", "manifest_validate_failed", "Missing validation success")
+        _check_export_identity(json.loads(manifest_path.read_text(encoding="utf-8")), export_report, caps)
 
         # Step 3: Build headless nova_qa_runner & nova_qa_purity_probe for requested targets + link/import audit.
         runner_results: dict[str, Any] = {}
@@ -257,6 +310,9 @@ def run_headless_build(
             "exportReport": {
                 "target": export_target,
                 "profile": export_profile,
+                "backend": caps["gpuBackend"],
+                "abis": caps["abis"],
+                "cookProfile": cook_profile,
                 "stagesCompleted": export_report.get("stagesCompleted"),
                 "buildId": export_report.get("buildId"),
             },

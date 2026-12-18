@@ -60,6 +60,7 @@ REQUIRED_CACHE_ENTRIES = {
 
 EXPECTED_SUITES = (
     "PIPELINE_END_TO_END_MULTISCRIPT",
+    "UNICODE_TABLE_RELOAD",
     "REFLECTION_VARIANT_COW_UNICODE_STRESS",
     "GLYPH_ATLAS_MULTISCRIPT_EVICTION_STRESS",
     "UI_RMLUI_LOCALE_SWITCH_IME_STRESS",
@@ -314,8 +315,9 @@ def main() -> int:
     require(test_out == test_out_repeat, "Emscripten wasm32 repeated run output/fingerprint mismatch!")
     print(f"--- [{abi}] output ---\n{test_out}", flush=True)
 
-    for suite in EXPECTED_SUITES:
-        require(f"PASS {suite} " in test_out, f"{abi}: missing PASS line for {suite}")
+    results = re.findall(r"^PASS (\w+) checks=([1-9]\d*) leaks=0 fp=[0-9a-f]{16}$", test_out, re.M)
+    names = tuple(name for name, _ in results)
+    require(names == EXPECTED_SUITES, f"{abi}: unexpected suite results: {names}")
 
     m = SUMMARY_RE.search(test_out)
     require(m is not None, f"{abi}: missing STRESS_UNICODE_I18N summary line")
@@ -324,7 +326,8 @@ def main() -> int:
     allocs, deallocs, leaks = int(m.group(5)), int(m.group(6)), int(m.group(7))
     overall_fp = m.group(8)
 
-    require(passed_suites == 7 and total_suites == 7, f"{abi}: suites {passed_suites}/{total_suites}")
+    require(passed_suites == total_suites == len(EXPECTED_SUITES), f"{abi}: suites {passed_suites}/{total_suites}")
+    require(checks == sum(int(count) for _, count in results), f"{abi}: inconsistent check total: {checks}")
     require(failures == 0, f"{abi}: failures={failures}")
     require(leaks == 0 and allocs == deallocs and allocs > 0, f"{abi}: allocs={allocs}/{deallocs} leaks={leaks}")
 

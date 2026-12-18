@@ -1,4 +1,6 @@
 #include "accounting/tracked_memory_session.hpp"
+#include "memory/ownership.hpp"
+#include "memory/paged_pool.hpp"
 #include "test_harness.hpp"
 
 namespace nova::memtest {
@@ -167,12 +169,94 @@ void ReleasedUnaccounted(TestContext& context) noexcept {
                          f.parent.heap.TotalDeallocationCount() == 3);
 }
 
+struct SanUniqueNode {
+    inline static int live = 0;
+    int id = 0;
+    Unique<SanUniqueNode> child;
+    explicit SanUniqueNode(int v) noexcept : id(v) { ++live; }
+    ~SanUniqueNode() { --live; }
+};
+
+struct SanSharedNode {
+    inline static int live = 0;
+    int id = 0;
+    Shared<SanSharedNode> child;
+    explicit SanSharedNode(int v) noexcept : id(v) { ++live; }
+    ~SanSharedNode() { --live; }
+};
+
+struct SanConstSlot {
+    const int id;
+    int payload;
+    SanConstSlot(int inId, int inPayload) noexcept : id(inId), payload(inPayload) {}
+};
+
+void OwnershipSelfNestedAndLaunderSan(TestContext& context) noexcept {
+    static_assert(sizeof(Unique<SanUniqueNode>) == 4 * sizeof(void*));
+    static_assert(sizeof(SharedCount) == sizeof(std::atomic<uint32_t>));
+
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+
+    // Unique<T> self-nested move assignment under ASan+UBSan+LSan
+    SanUniqueNode::live = 0;
+    {
+        Unique<SanUniqueNode> root = MakeUnique<SanUniqueNode>(alloc, 10);
+        NOVA_MCHECK(context, static_cast<bool>(root));
+        root->child = MakeUnique<SanUniqueNode>(alloc, 20);
+        root->child->child = MakeUnique<SanUniqueNode>(alloc, 30);
+        root = std::move(root->child);
+        NOVA_MCHECK(context, static_cast<bool>(root) && root->id == 20 && SanUniqueNode::live == 2);
+        root = std::move(root->child);
+        NOVA_MCHECK(context, static_cast<bool>(root) && root->id == 30 && !root->child && SanUniqueNode::live == 1);
+    }
+    NOVA_MCHECK(context, SanUniqueNode::live == 0 && heap.ActiveCount() == 0);
+
+    // Shared<T> self-nested copy and move assignment under ASan+UBSan+LSan
+    SanSharedNode::live = 0;
+    {
+        Shared<SanSharedNode> root = MakeShared<SanSharedNode>(alloc, 100);
+        NOVA_MCHECK(context, root.IsValid());
+        root->child = MakeShared<SanSharedNode>(alloc, 200);
+        root->child->child = MakeShared<SanSharedNode>(alloc, 300);
+        root = root->child;
+        NOVA_MCHECK(context, root.IsValid() && root->id == 200 && root.UseCount() == 1 && SanSharedNode::live == 2);
+        root = std::move(root->child);
+        NOVA_MCHECK(context, root.IsValid() && root->id == 300 && root.UseCount() == 1 && !root->child.IsValid() &&
+                             SanSharedNode::live == 1);
+    }
+    NOVA_MCHECK(context, SanSharedNode::live == 0 && heap.ActiveCount() == 0);
+
+    // PagedPool slot reuse with const member (std::launder) under ASan+UBSan+LSan
+    {
+        PagedPool<SanConstSlot> pool(alloc);
+        PagedPool<SanConstSlot>::Ticket t1{};
+        SanConstSlot* s1 = pool.AcquireWith(t1, 7, 11);
+        NOVA_MCHECK(context, s1 != nullptr && s1->id == 7 && s1->payload == 11);
+        NOVA_MCHECK(context, pool.Release(t1));
+        PagedPool<SanConstSlot>::Ticket t2{};
+        SanConstSlot* s2 = pool.AcquireWith(t2, 9, 22);
+        NOVA_MCHECK(context, s2 != nullptr && t2.index == t1.index && s2->id == 9 && s2->payload == 22);
+        NOVA_MCHECK(context, pool.Resolve(t2) == s2 && pool.Resolve(t2)->id == 9);
+        NOVA_MCHECK(context, pool.Release(t2));
+    }
+    NOVA_MCHECK(context, heap.ActiveCount() == 0);
+
+    // HeapAllocator rejects forged zeroed-magic block cleanly under ASan
+    alignas(64) unsigned char zeroed[128]{};
+    const uint64_t invalidBefore = heap.InvalidDeallocationCount();
+    NOVA_MCHECK(context, !alloc.DeallocateRaw(static_cast<void*>(zeroed + 64), 16, 16));
+    NOVA_MCHECK(context, heap.InvalidDeallocationCount() == invalidBefore + 1 && heap.ActiveCount() == 0);
+}
+
 } // namespace
 
 void RunTrackedSessionSuite(TestContext& context) noexcept {
     RunCase(context, "C02-FWD-01 registration rejection, exact retry and parent refusal", ForwardAndUndo);
     RunCase(context, "C02-FWD-02 failed reentrant undo, stop and drain", FailedUndo);
     RunCase(context, "C02-FWD-03 irreversible release and sticky trust loss", ReleasedUnaccounted);
+    RunCase(context, "C02-OWN-04 self-nested assignment UAF, launder reuse and compact ownership",
+            OwnershipSelfNestedAndLaunderSan);
 }
 
 } // namespace nova::memtest

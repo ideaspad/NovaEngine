@@ -38,7 +38,7 @@ struct UiFixedText {
     }
 
     void Append(StringView view) noexcept {
-        if (view.Data() == nullptr || view.Size() == 0u) {
+        if (view.Data() == nullptr || view.Size() == 0u || static_cast<size_t>(length) >= (Capacity - 1u)) {
             return;
         }
         const size_t avail = (Capacity - 1u) - static_cast<size_t>(length);
@@ -142,10 +142,36 @@ struct UiRectI {
 
     [[nodiscard]] constexpr bool IsEmpty() const noexcept { return width <= 0 || height <= 0; }
     [[nodiscard]] constexpr bool Contains(int32_t px, int32_t py) const noexcept {
-        return !IsEmpty() && px >= x && py >= y && px < (x + width) && py < (y + height);
+        if (IsEmpty()) {
+            return false;
+        }
+        const int64_t x0 = static_cast<int64_t>(x);
+        const int64_t y0 = static_cast<int64_t>(y);
+        const int64_t x1 = x0 + static_cast<int64_t>(width);
+        const int64_t y1 = y0 + static_cast<int64_t>(height);
+        return static_cast<int64_t>(px) >= x0 && static_cast<int64_t>(py) >= y0 &&
+               static_cast<int64_t>(px) < x1 && static_cast<int64_t>(py) < y1;
     }
-    [[nodiscard]] constexpr int32_t CenterX() const noexcept { return x + width / 2; }
-    [[nodiscard]] constexpr int32_t CenterY() const noexcept { return y + height / 2; }
+    [[nodiscard]] constexpr int32_t CenterX() const noexcept {
+        const int64_t v = static_cast<int64_t>(x) + static_cast<int64_t>(width) / 2;
+        if (v < INT32_MIN) {
+            return INT32_MIN;
+        }
+        if (v > INT32_MAX) {
+            return INT32_MAX;
+        }
+        return static_cast<int32_t>(v);
+    }
+    [[nodiscard]] constexpr int32_t CenterY() const noexcept {
+        const int64_t v = static_cast<int64_t>(y) + static_cast<int64_t>(height) / 2;
+        if (v < INT32_MIN) {
+            return INT32_MIN;
+        }
+        if (v > INT32_MAX) {
+            return INT32_MAX;
+        }
+        return static_cast<int32_t>(v);
+    }
 };
 
 // Observable DOM node entry (MODEL-04, AI Probe introspection).
@@ -210,10 +236,48 @@ struct UiActionEvent {
     uint32_t actionId = 0u;
     uint64_t entityRef = 0u;
     UiDispatchStage targetStage = UiDispatchStage::First;
+    UiFixedText<64> windowId{};
     UiFixedText<64> actionName{};
     UiFixedText<64> sourceElementId{};
     UiActionArg arg{};
 };
+
+// Modifier bitmask for keyboard/mouse/wheel input forwarding into RmlUi.
+// Aligned 1:1 with nova::input::kMod* (engine/input/key_codes.hpp).
+enum class UiKeyModifier : uint32_t {
+    None = 0u,
+    Shift = 1u << 0u,
+    Ctrl = 1u << 1u,
+    Alt = 1u << 2u,
+    Meta = 1u << 3u,
+};
+
+// Explicit bridge-level external texture invalidation reasons (G11 / RFC-0012 Pillar 5-6).
+// Distinct from UiWindowStack's UiTextureInvalidationReason to avoid namespace collision.
+enum class UiBridgeTextureInvalidationReason : uint8_t {
+    TextureReleased = 0u,
+    GlyphPageEvicted = 1u,
+    FontChanged = 2u,
+    LocaleChanged = 3u,
+    DocumentClosed = 4u,
+    DeviceRebound = 5u,
+};
+
+using UiTextureInvalidatedFn = void (*)(void* userData, rhi::TextureHandle texture,
+                                        UiBridgeTextureInvalidationReason reason) noexcept;
+
+// Pluggable texture asset resolution descriptor for RmlUi LoadTexture -> asset registry / TextureHydrator.
+// Keeps nova_ui decoupled from nova_asset per Architecture §5.
+struct UiResolvedTextureAsset {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    Span<const uint8_t> rgbaPixels{};
+    bool isPremultiplied = true;
+    rhi::TextureHandle externalTexture{};
+    uint64_t assetVersion = 0u;
+};
+
+using UiTextureAssetResolveFn = bool (*)(void* userData, StringView path, UiResolvedTextureAsset& outAsset) noexcept;
 
 // IME composition state separating preedit candidates from committed input value (FONT-06).
 struct UiImeState {
@@ -264,6 +328,10 @@ struct UiRenderStats {
     uint64_t clipRejections = 0u;
     uint64_t submissionRejections = 0u;
     uint64_t pageSamples = 0u;
+    uint64_t glyphPageFullRebuilds = 0u;
+    uint64_t glyphPageDirtyUploads = 0u;
+    uint64_t glyphPageDirtyUploadBytes = 0u;
+    uint64_t regularWaitIdleCount = 0u;
 
     uint32_t compiledGeometries = 0u;
     uint32_t activeGeometries = 0u;

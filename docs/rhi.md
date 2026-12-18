@@ -22,8 +22,8 @@
 | 目标 | 运行与图形路径 | 当前边界 |
 | --- | --- | --- |
 | Web | WASM + WebGL2，ESSL 300，Canvas 或受管 FBO | 已有浏览器运行路径。桌面和移动端使用同一包，分别核对首次绘制、恢复与长稳 |
-| Windows | Win32 表面 + Vulkan 1.3，SPIR-V | 共享 Vulkan 核心。Win32 表面、原生运行壳、正式导出及实机验证待重建 |
-| Android | GLES3 + EGL 使用对应 ESSL，Android Vulkan 使用 SPIR-V | 两条基础路径分别核验表面重挂、前后台和设备重建，正式包及完整游戏仍待验收 |
+| Windows | Win32 表面 + Direct3D 12（DX12，Feature Level 12_0+），离线 DXIL（SM 6.0+） | 依 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014](rfc/0014-native-graphics.md) 独立实现 `d3d12` 后端、DXGI Flip Model、`shells/windows_dx12/` 与正式导出（待实施） |
+| Android | GLES3 + EGL 使用对应 ESSL，Android Vulkan 1.1 及以上使用 SPIR-V | 既有 `vulkan` 后端专职服务 Android Vulkan；两条路径分别核验表面重挂、前后台和设备重建，正式包及完整游戏仍待验收 |
 | iOS | [原生设计](rfc/0014-native-graphics.md)采用 Metal 离线库与 NVSH v2，MoltenVK 为备选 | 后端、原生壳、导出和真机验证待实施。Safari 属于 Web 路径 |
 
 Null 只提供命令、状态与寿命对照。WebGPU 风格描述显式资源与命令模型。高级特性和其他后端的枚举只作预留。
@@ -80,22 +80,22 @@ Null 只提供命令、状态与寿命对照。WebGPU 风格描述显式资源�
 
 ### 4.2 逻辑资源与后端映射
 
-WebGL2 与 Vulkan 列表示目标语义。D3D12 和 Metal 列供选型比较，未承诺实现。
+下表列出四平台目标后端的语义映射；Windows D3D12 与 iOS Metal 后端待按 [ADR-0026](adr/0026-native-graphics.md) 实施。
 
-| RHI 概念 | **WebGL2 (Tier 0)** | **Vulkan 1.3 (Tier 0)** | **D3D12 (Tier 1)** | **Metal (Tier 1)** |
+| RHI 概念 | **WebGL2 (Tier 0)** | **Vulkan 1.1 及以上 (Android, Tier 0)** | **D3D12 (Windows, Tier 0/1)** | **Metal (iOS, Tier 0/1)** |
 | :--- | :--- | :--- | :--- | :--- |
-| `BindGroupLayout` | 扁平逻辑映射（经 `Remap`） | `VkDescriptorSetLayout` | Root Signature 布局 | Argument / Binding 布局 |
-| `BindGroup` | 轻量句柄包 | `VkDescriptorSet` | Descriptor Table（Sampler 独立堆） | Argument Buffer / Bindings |
-| `UniformBuffer` | `glBindBufferRange` | `UNIFORM_BUFFER[_DYNAMIC]` | CBV / Root CBV | `MTLBuffer` + offset |
-| `SampledTexture` | `glActiveTexture + glBindTexture` | `SAMPLED_IMAGE` | SRV | `MTLTexture` |
-| `StorageBuffer/Tex` | 不支持（Tier 1 拦截） | `STORAGE_BUFFER / IMAGE` | UAV | Writable `MTLBuffer/Texture` |
-| `Sampler` | `glBindSampler` | `VkSampler` | Sampler Descriptor | `MTLSamplerState` |
+| `BindGroupLayout` | 扁平逻辑映射（经 `Remap`） | `VkDescriptorSetLayout` | Canonical `ID3D12RootSignature`（`b/t/s, space<group>`） | Argument / Binding 布局 |
+| `BindGroup` | 轻量句柄包 | `VkDescriptorSet` | Descriptor Table（`CBV_SRV_UAV` 与 `SAMPLER` 独立堆） | Argument Buffer / Bindings |
+| `UniformBuffer` | `glBindBufferRange` | `UNIFORM_BUFFER[_DYNAMIC]` | CBV（`b<binding>, space<group>`） | `MTLBuffer` + offset |
+| `SampledTexture` | `glActiveTexture + glBindTexture` | `SAMPLED_IMAGE` | SRV（`t<binding>, space<group>`） | `MTLTexture` |
+| `StorageBuffer/Tex` | 不支持（Tier 1 拦截） | `STORAGE_BUFFER / IMAGE` | UAV（Tier 1） | Writable `MTLBuffer/Texture` |
+| `Sampler` | `glBindSampler` | `VkSampler` | Sampler Descriptor（`s<binding>, space<group>`，2048 堆上限） | `MTLSamplerState` |
 
 ### 4.3 `WebGL2` 五大 Tier 0 兼容红线
 1. **无 Compute / SSBO**：Tier 0 严禁使用 `StorageBuffer / StorageTexture / ComputePass`；
 2. **`BackendBindingRemap` 扁平化**：GLSL ES 300 无 `set` 语法，离线编译产物附带 `RemapTable`，把 UBO 的 `(group, binding)` 映射为连续绑定点，并将实际使用的 `(texture, sampler, arrayElement)` 组合映射到纹理单元。同一纹理配两种采样器可能占两个单元，须分别检查各阶段和合计上限，Shader 链接时一次性 `glUniformBlockBinding` + `glUniform1i` 绑定；
 3. **无原生 `PushConstants`**：按 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md) 收口为 Tier 0 按帧槽独立 UBO/BindGroup 驱动，`UniformBuffer + DynamicOffset` 延后至 Tier 1（待 `BindingLayoutEntry::hasDynamicOffset` 与双后端齐备后再启用）；
-4. **统一数学与深度约定**：统一 **NDC Depth `[0, 1]`、屏幕与 UV 原点左上角、显式 `FrontFace`**；WebGL2 离线转译阶段处理 `z -> 2z - w` 重映射，Vulkan 同步配平 Viewport Y 翻转与 `FrontFace`；
+4. **统一数学与深度约定**：统一 **NDC Depth `[0, 1]`、屏幕与 UV 原点左上角、显式 `FrontFace`**；WebGL2 离线转译阶段处理 `z -> 2z - w` 重映射，Vulkan 同步配平负高 Viewport 与 `FrontFace`，D3D12 / Metal 采用正高视口与 `[0, 1]` 深度且无需翻转修正；
 5. **实例化基址归零**：Tier 0 要求 `baseVertex == 0`、`firstInstance == 0`（支持 `Feature::BaseVertexFirstInst` 时解锁）。
 
 ---
@@ -106,11 +106,12 @@ WebGL2 与 Vulkan 列表示目标语义。D3D12 和 Metal 列供选型比较，�
 
 | 目标 | 最终顶点处理、视口和裁剪 | 逻辑正面、回读与再次采样 |
 | --- | --- | --- |
-| Vulkan 1.3 | 保留裁剪空间。负高视口 (x, y+h, w, −h)，裁剪直接用逻辑矩形 | `VK_FRONT_FACE_COUNTER_CLOCKWISE`。第 0 行对应逻辑顶部，采样不翻 V |
+| Direct3D 12 (DX12) | 保留裁剪空间。正高视口 (x, y, w, h)，裁剪直接用逻辑矩形，`Direct` 与 `OffscreenFbo` 均不翻转 | `FrontCounterClockwise = TRUE`。第 0 行对应逻辑顶部，采样不翻 V |
+| Vulkan 1.1 及以上 (Android) | 保留裁剪空间。负高视口 (x, y+h, w, −h)，裁剪直接用逻辑矩形 | `VK_FRONT_FACE_COUNTER_CLOCKWISE`。第 0 行对应逻辑顶部，采样不翻 V |
 | WebGL2 默认帧缓冲 | z′ = 2z − w（此处 w 为齐次分量），顶点 Y 不翻。视口和裁剪分别换为 (x, H−y−h, w, h) | `GL_CCW`。从底行读起，回读后反转行序。采集在呈现前完成 |
 | WebGL2 纹理 FBO | 同样修正 Z，另将最终裁剪 Y 取负一次。视口和裁剪直接用逻辑矩形 | `GL_CW`。原生底行存放逻辑顶行，首行回读直接使用。作为下一 Pass 输入时不再翻 V |
 
-转换依据见 Vulkan 的[视口变换](https://docs.vulkan.org/spec/latest/chapters/vertexpostproc.html)与[正面判定](https://docs.vulkan.org/spec/latest/chapters/primsrast.html)，以及 [WebGL2 规范](https://registry.khronos.org/webgl/specs/latest/2.0/)、[ES 绕序](https://docs.gl/es3/glFrontFace)与[回读行序](https://docs.gl/es3/glReadPixels)。WebGL2 离屏与默认目标采用不同顶点变体和正面状态，输出目标类别纳入后端 PipelineKey。通用 Shader 不自行翻转。用窗口坐标的片元代码走统一函数，默认目标按 H−片元中心 Y 转为逻辑坐标，离屏和 Vulkan 直接取 Y。使用屏幕导数的效果另查 Y 方向。
+转换依据见 Direct3D 12 与 Vulkan 的[视口变换](https://docs.vulkan.org/spec/latest/chapters/vertexpostproc.html)及[正面判定](https://docs.vulkan.org/spec/latest/chapters/primsrast.html)，以及 [WebGL2 规范](https://registry.khronos.org/webgl/specs/latest/2.0/)、[ES 绕序](https://docs.gl/es3/glFrontFace)与[回读行序](https://docs.gl/es3/glReadPixels)。WebGL2 离屏与默认目标采用不同顶点变体和正面状态，输出目标类别纳入后端 PipelineKey。通用 Shader 不自行翻转。用窗口坐标的片元代码走统一函数，默认目标按 H−片元中心 Y 转为逻辑坐标，离屏、D3D12 与 Vulkan 直接取 Y。使用屏幕导数的效果另查 Y 方向。
 
 **上传与合成。** CPU 图像统一为顶行在前。外部图源由导入桥一次归一化，记录行距、Alpha 与编码。普通字节上传不再翻转，离屏预览复用相同 UV。FBO 到默认目标用采样绘制合成，若换成原生 Blit，必须另验源和目的矩形方向。逻辑裁剪先与视口求交，空交集不绘制。重新绑定附件或调整尺寸后用新 H 计算。
 
@@ -121,7 +122,7 @@ WebGL2 与 Vulkan 列表示目标语义。D3D12 和 Metal 列供选型比较，�
 按[第三方边界](third-party.md)隔离 Slang、SPIRV-Tools 与 SPIRV-Cross。工具内部可使用 STL，运行时读取版本化反射和目标代码，禁止通过公共头或静态构造把编译器带入游戏壳。缓存键包含输入、编译选项、工具版本、目标档和绑定布局摘要。任一变化导致不匹配时拒绝混用旧产物。
 
 - **着色器域。** [ShaderDomain](../engine/rendering/core/pipeline_cache.hpp) 包含 `Canvas2D`、`PostProcess` 和 `ParticleSimulation`。域参与管线缓存键计算。
-- **两段离线编译。** Slang 生成 SPIR-V 并校验、反射。Vulkan 消费 SPIR-V，WebGL2 由 SPIRV-Cross 生成 ESSL 300 与组合绑定映射。GLSL 450 保留为同输入对照。其他目标按 §1.1 各自选取载荷。
+- **统一离线编译。** Slang 作为共用前端生成统一反射与布局摘要。Android Vulkan 消费 SPIR-V 1.3，WebGL2 与 Android GLES3 由 SPIRV-Cross 生成 ESSL 300 与组合绑定映射，Windows D3D12 由 Slang/DXC 生成并经 `dxil.dll` 校验离线 DXIL（SM 6.0+），iOS Metal 由 SPIRV-Cross 转 MSL 后预编译离线 Metal 库。GLSL 450 保留为同输入对照。各目标载荷见 §1.1 与 [RFC-0014 §6](rfc/0014-native-graphics.md)。
 - **不可变 PSO。** Shader、管线布局、顶点布局、拓扑、剔除与正面、混合、深度模板、附件格式及采样数进入规范描述。视口、裁剪、缓冲区范围和绑定组由命令动态设置。新增动态状态先协商能力。
 
 ---
@@ -135,7 +136,7 @@ WebGL2 与 Vulkan 列表示目标语义。D3D12 和 Metal 列供选型比较，�
 | 检查点 | 固定输入与预期 | 发生差异时先查 |
 | --- | --- | --- |
 | SPIR-V 与反射 | 验证模块合法性。用非对称矩阵、非零数组索引和有填充的 UBO，对照反射偏移、步长、主序和实际上传字节 | 主机结构布局、Shader 参数布局、绑定冲突和优化掉的成员 |
-| Vulkan 1.3 | 直接加载同一 SPIR-V，四角异色、单面三角形、近远两层、半透明边缘分别读回 | 顶点格式、管线布局、视口、绕序、混合和同步 |
+| Vulkan 1.1 及以上 | 直接加载同一 SPIR-V，四角异色、单面三角形、近远两层、半透明边缘分别读回 | 顶点格式、管线布局、视口、绕序、混合和同步 |
 | ESSL 300 | 检查输出的阶段接口名、UBO 绑定点、组合采样器表与链接后活跃变量。用同一张纹理绑定最近点和线性两个采样器 | 转译丢失的名称、数组元素、采样器配对、纹理单元超限 |
 | WebGL2 实机 | 与 Vulkan 使用相同顶点、统一的逻辑资源与像素断言，离屏目标再采样一次后回读 | 深度重映射或 Y 翻转是否执行两次、采样导数、预乘和读回行序 |
 
@@ -161,7 +162,7 @@ WebGL2 与 Vulkan 列表示目标语义。D3D12 和 Metal 列供选型比较，�
 | --- | --- |
 | 阶段模块 | [ShaderLibrary](../engine/rendering/shader/shader_runtime.hpp) 按 §10 的变体键取得阶段代码，与预热清单 v2 的反射交叉核验，按设备代次创建模块。源、宏、布局、方向、工具选项变化时重新求键 |
 | Program | 后端按设备代次、VS/FS 产物、实际输入位置、链接选项、资源映射和目标变体解析。同一 GL 程序可供多条仅固定状态不同的 PSO 引用 |
-| 完整图形管线 | 域、Program 身份与 §5 固定状态共同区分。Vulkan 按完整管线创建，GL 的程序复用不得合并两种混合状态 |
+| 完整图形管线 | 域、Program 身份与 §5 固定状态共同区分。D3D12、Vulkan、Metal 按完整管线创建，GL 的程序复用不得合并两种混合状态 |
 | 材质模板与实例 | RenderCore 侧模板声明适用 Pass、参数布局、默认状态和变体。实例提供实际参数与资源。热更时先准备全部必需组合，成功后一次切换 |
 | 绑定快照 | 上传前冻结固定材质通道的常量字节、视图、采样器和代际身份。同值快照共享 [materialBindingId](../engine/rendering/renderer_2d/draw_types.hpp)。位置、颜色和普通实例源图由逐对象数据与批次槽表表达，动态分配的槽号和槽表不进入材质身份。同材质 A/B/A 两图在 K=2 时可保序合成一批。快照活跃期间禁止复用其标识 |
 
@@ -173,10 +174,10 @@ WebGL2 与 Vulkan 列表示目标语义。D3D12 和 Metal 列供选型比较，�
 
 **现状与反例。** [离线映射](../tools/shader_compiler/nova_shader/compiler.py) 以图像与采样器的组合分配单元。[现有离线用例](../tools/shader_compiler/verify.py) 对同一图像要求两个单元。[WebGL2 预检和执行](../engine/rendering/rhi/backends/webgl2/webgl2_commands.cpp) 均按两个列表的数量和位置配对，会拒绝此输入。删除数量检查仍可能错绑。
 
-| 逻辑组合 | Vulkan 独立描述符 | WebGL2 链接后映射 |
+| 逻辑组合 | Vulkan / D3D12 独立描述符 | WebGL2 链接后映射 |
 | --- | --- | --- |
-| 图像 (2,0) + Nearest (2,1) | 图像 (2,0) 和采样器 (2,1) | 单元 0 绑定图像和 Nearest |
-| 图像 (2,0) + Linear (2,2) | 同图像和采样器 (2,2) | 单元 1 绑定同图像和 Linear |
+| 图像 (2,0) + Nearest (2,1) | Vulkan 图像 (2,0)+采样器 (2,1)；D3D12 `t0, space2` + `s1, space2` | 单元 0 绑定图像和 Nearest |
+| 图像 (2,0) + Linear (2,2) | Vulkan 同图像+采样器 (2,2)；D3D12 同 `t0, space2` + `s2, space2` | 单元 1 绑定同图像和 Linear |
 
 1. 按[着色器包规格 §3–4](architecture/SHADER_PACKAGE.md)合并 VS/FS。UBO 按组号、绑定号升序，组合按图像组号、图像绑定号、采样器组号、采样器绑定号升序，各自去重后从零编号。阶段局部编号不能直接充当程序级编号。共享块逐项核对类型、大小、偏移和步长。资源数组只接收已展开的独立槽，保留阶段可见性和每阶段名称。
 2. 以 [SPIRV-Cross 组合映射](https://github.com/KhronosGroup/SPIRV-Cross#separate-image-samplers-hlslvulkan-for-backends-which-do-not-support-it) 的名称查找链接后的活动项。禁止按字典序猜测。允许有记录的未使用项被优化，缺必需项或反射冲突时拒载。按阶段与合计上限先筛掉能力不足的候选。已经选中的合法档如果链接、创建或实绑验证失败，必须报告失败，不能冒充容量不足。预检与执行读取同一张解析表。程序就绪时一次设置 `glUniformBlockBinding` 与 `glUniform1i`，重新链接必须重建表。
@@ -264,7 +265,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 按 [WebGL 恢复语义](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/webglcontextrestored_event)，上下文丢失后旧纹理和缓冲均失效。恢复从当前 CPU 内容重建有效设备对象。缓存命中仍须核对设备代次与资源身份，不能沿用旧绑定。普通资源更新保留旧版本的回退规则不能用于已丢失的设备。
 
 ### 7.1 GPU 内存管理与三态延迟销毁
-- **底层分配。** Vulkan 由 VMA 管理显存。其余目标按实际后端记录 CPU 暂存与设备分配，不给未定后端预设分配器。
+- **底层分配。** Android Vulkan 由 VMA 管理显存；Windows D3D12 在私有后端采用 D3D12MA（MIT）或自有 `ID3D12Heap` 放置式分配器；其余目标按实际后端记录 CPU 暂存与设备分配。
 - **上传预算。** [公共默认值](../engine/rendering/rhi/device/rhi_types.hpp) 为 4 MiB 全环、最多 3 个在途帧。以设备创建参数和后端实际使用量为准。下文容量推导只说明核算方法，不修改预算。
 - **三态延迟销毁（`Alive -> Retired -> Destroyed`）**。调用方先解除依赖，再请求销毁。设备立即停止解析已退休句柄，原生对象和描述符槽等待 §10 的完成条件。录制引用表只记录身份，封口后销毁的资源在提交前拒绝。
 
@@ -276,12 +277,14 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 2. 物理尾部不足而总空闲足够时，在实例边界分成两段，重绑顶点偏移，保持顺序并统计新增 Draw。**分段不能解决总容量不足**。总量不足时按预算申请独立溢出页，随提交退休。记录新增内存和次数。溢出页也是实际预算的一部分。
 3. 多帧持续写满时分别测等待、峰值与提交率。必要资源仍无法取得时报告失败，保留诊断。压力样本出现少画、漏画或未提交帧，不能据此申报满载吞吐。
 
-### 7.2 Vulkan 1.3 基线与 WSI 坑点隔离
-- 使用 Vulkan 1.3 **`Dynamic Rendering`**（免 `VkRenderPass / VkFramebuffer` 组合缓存）+ **`Synchronization2`**（`vkCmdPipelineBarrier2 / vkQueueSubmit2`）+ **`Timeline Semaphore`** + **VMA**；
+### 7.2 原生后端基线：Windows Direct3D 12 与 Android Vulkan 1.1 及以上
+- **Windows Direct3D 12（DX12，已确立）**：最低 `D3D_FEATURE_LEVEL_12_0` 与 Resource Binding Tier 2+；单 `DIRECT` 队列、每在途帧槽独立 `ID3D12CommandAllocator`、流内屏障在渲染通道外翻译为 D3D12 资源屏障；以 64 位单调 `ID3D12Fence` 追踪提交完成与延迟退役（禁止正常帧逐帧等待空闲）；交换链采用 `IDXGISwapChain4` **DXGI Flip Model**（`DXGI_SWAP_EFFECT_FLIP_DISCARD`，可选 `ALLOW_TEARING`），缩放须先等待引用旧缓冲的围栏完成后释放 RTV 再 `ResizeBuffers`；开发验证档强开 `ID3D12Debug` + GPU-Based Validation（GBV）+ `ID3D12InfoQueue` + DRED（缺 `d3d12sdklayers.dll` 必须初始化失败，且禁止静默回退 WARP 或 Vulkan）。详见 [RFC-0014 §4.1](rfc/0014-native-graphics.md)。
+- **Android Vulkan 1.1 基础路径**按 [RFC-0015](rfc/0015-android-vulkan11.md) 使用传统渲染通道、屏障、提交围栏和 VMA。
+- **Android Vulkan 1.3 增强路径**：使用 **`Dynamic Rendering`**（免 `VkRenderPass / VkFramebuffer` 组合缓存）+ **`Synchronization2`**（`vkCmdPipelineBarrier2 / vkQueueSubmit2`）+ **`Timeline Semaphore`** + **VMA**；
 - **`Swapchain ImageCount` 与 `MaxFramesInFlight`（2~3）独立管理**；
 - **Vulkan WSI Binary Semaphore 隔离**：Swapchain Acquire / Present 使用的 Binary Semaphore 不能与普通每帧 Fence/Timeline 混用，Present Wait Semaphore 必须按 Swapchain Image 索引独立管理；窗口最小化/Resize/`OutOfDate`/`SurfaceLost`/`DeviceLost` 均有独立受控恢复流程。
 
-**Vulkan 协商与回收。** 分别查询并启用 dynamicRendering、synchronization2、timelineSemaphore，检查格式、深度模板和呈现队列，基线要求一个图形队列同时支持呈现。Acquire 信号量随帧槽，在该次等待完成后再用。Present 等待信号量按图像独立分配，重新获得同一图像并等待对应 acquire 后才复用。提交完成不能单独证明呈现已完成。重建时用可用的 present fence 或延后回收旧链，见 [Khronos WSI 指南](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)。
+**Vulkan 协商与回收。** 仅在增强路径分别查询并启用 dynamicRendering、synchronization2、timelineSemaphore，检查格式、深度模板和呈现队列，基线要求一个图形队列同时支持呈现。Acquire 信号量随帧槽，在该次等待完成后再用。Present 等待信号量按图像独立分配，重新获得同一图像并等待对应 acquire 后才复用。提交完成不能单独证明呈现已完成。重建时用可用的 present fence 或延后回收旧链，见 [Khronos WSI 指南](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)。
 
 **故障恢复与内存。**
 
@@ -289,7 +292,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 | --- | --- | --- |
 | 零尺寸、最小化、帧槽未完成 | 不 Acquire。浏览器只轮询完成状态并让出本次渲染，原生可做有界等待 | 不自旋，不覆写在途 Ring，模拟可独立推进 |
 | OutOfDate / Suboptimal / SurfaceLost | 暂停获取，处理已取得图像及信号量，按需重建 surface、swapchain 与尺寸相关 RT | 连续缩放、最小化再恢复，旧视图不再解析 |
-| WebGL 上下文丢失 / Vulkan DeviceLost | 停止录制，取消未完成截帧/上传，作废设备代次。恢复可用后重建管线、占位、常驻资源、图集与几何，再恢复提交。重建失败报告可诊断错误 | 丢失前后玩法指纹不因 GPU 改变，旧设备回调无法覆盖新资源 |
+| WebGL 上下文丢失 / D3D12 `DEVICE_REMOVED` / Vulkan `DeviceLost` | 停止录制，取消未完成截帧/上传，作废设备代次（D3D12 记录 `GetDeviceRemovedReason()` 及开发档 DRED）。恢复可用后重建管线、占位、常驻资源、图集与几何，再恢复提交。重建失败报告可诊断错误 | 丢失前后玩法指纹不因 GPU 改变，旧设备回调无法覆盖新资源 |
 | 上传环、命令区耗尽 | 纹理上传延至下一帧，必要 Draw 数据不足则明确取消本帧并计数。所有分段按完成令牌回收 | 50K × 48 B 仅实例就占 2,400,000 B，2 MiB 单段不足。测满载、回绕和多帧在途 |
 
 ### 7.3 分段帧与提交协议（RFC-0013）
@@ -330,7 +333,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 
 - **三档模式**：`Debug`（完整 RHI Validation + Native Validation Layer + Debug Markers）、`Development`（关键校验 + Markers）、`Shipping`（最低必要校验 + DeviceLost 恢复）。
 - **`RHIStatistics` & `RHIDebugOptions`**：每帧采集 `drawCalls / dispatchCalls / pipelineSwitches / bindGroupSwitches / barrierCount / uploadBytes / pipelineCacheHits`；提供 `forceFullBarrier`、`dumpPassPlan`、`validateResourceAccess` 一键二分排错。
-- **跨后端 Conformance + Golden Image 测试**：Null 验证命令、依赖和生存期，像素与真实 WSI 项记 N/A。WebGL2 与 Vulkan 运行共享用例及各自的原生验证，覆盖 **Resource / Buffer / Texture / Render / Compute(Tier1) / Sync(RAW·WAR·WAW) / Subresource / Queue / Lifetime(提交后立即释放) / Swapchain(Resize·最小化) / Stress**，离屏 Readback 图像做精确/容差比对。
+- **跨后端 Conformance + Golden Image 测试**：Null 验证命令、依赖和生存期，像素与真实 WSI 项记 N/A。WebGL2、Windows D3D12（开 Debug Layer / GBV / DRED）与 Android Vulkan / GLES3 运行共享用例及各自的原生验证，覆盖 **Resource / Buffer / Texture / Render / Compute(Tier1) / Sync(RAW·WAR·WAW) / Subresource / Queue / Lifetime(提交后立即释放) / Swapchain(Resize·最小化) / Stress**，离屏 Readback 图像做精确/容差比对。
 
 **Readback 验收。** 从固定尺寸、非 MSAA 的离屏颜色目标申请异步复制，回调带 frameId、tick、deviceEpoch、尺寸、行距与格式。去除行填充、转 RGBA、统一左上角与颜色编码后比较。先测四角异色、非对称文字、深度遮挡、透明边界、奇数行宽与嵌套裁剪。用例的掩码、逐通道误差和允许超差像素数在运行前登记，留存基准图、实际图与差异图。宿主系统字体另做真机检查，不混入跨后端精确像素基准。
 
@@ -344,7 +347,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 
 **目标。** 在导出游戏中连续缩放、最小化并注入交换链失效。零面积暂停取图，恢复后仅重建失效链及尺寸相关资源。另在上传和截帧在途时触发设备或上下文丢失，按 §7.2 作废旧代并重建。验证旧回调无效、下一次输入可见、同 tick 玩法指纹与对照一致。重试耗尽须返回诊断并释放资源。
 
-在 Vulkan 与 WebGL2 上按 §9 比对同一输入、同一帧的画面，覆盖离屏与最终呈现。保留基准、实际、差异图与验证日志。超出容差、验证层报错或未预期的 GL 错误均判失败。故障注入与真实驱动重置分列。
+在 D3D12、Vulkan 与 WebGL2 上按 §9 比对同一输入、同一帧的画面，覆盖离屏与最终呈现。保留基准、实际、差异图与验证日志。超出容差、D3D12 Debug Layer/GBV 报错、Vulkan 验证层报错或未预期的 GL 错误均判失败。故障注入与真实驱动重置分列。
 
 按[预算与采样](roadmap.md)预登记各档 GPU 帧时和显存上限，分列稳态与重建期的帧时分位数、上传量、溢出页及延迟释放峰值。超限判失败，估算与实测分列，缺测保留未验。
 
@@ -357,7 +360,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 | 1 · [命令流](../engine/rendering/rhi/commands/command_stream.cpp)与[编码器](../engine/rendering/rhi/commands/command_encoder.cpp) | 固定 8 B 头（16 位操作码、16 位标志、32 位负载长度），负载至多 4096 B，记录占用为 8 加负载后向上对齐 64 B，尾部补零。命令字节、用途、引用、屏障分别连续存储。保留已落地的写前预留与容量复用。先验状态、句柄和范围，算齐本条所需的表容量，再追加整条并更新状态。容量不足时允许容量增长，禁止改变已录内容、有效计数或绑定。 |
 | 2 · [状态跟踪](../engine/rendering/rhi/sync/tracker.cpp)与[设备表](../engine/rendering/rhi/device/resource_table.hpp) | 编码器在通道外允许拷贝或开始通道，通道内仅允许绑定、绘制和结束。结束清除局部绑定，仅通道外可封口，封口后只读。按 §6.2 合并用途。缓存以资源种类和完整句柄查表，低 24 位索引、中 16 位槽代次、高 24 位设备代次。先验设备，再验槽位存活与代次，耗尽时停用该身份，禁止绕回命中旧代。视图依赖纹理，绑定组依赖布局及所绑定资源，管线依赖布局和模块。缓存命中也逐项校验。 |
 | 3 · [公共提交](../engine/rendering/rhi/device/device_base.cpp)与后端 | 将共同检查与令牌发布分开。执行首条原生命令前，校验整条流、所有依赖、初态与令牌容量，预留在途记录。提交成功才发布末态和同代单调令牌。失败不得复用已被驱动写过的目标内容，若已部分执行则将受影响内容标为无效，重新上传或完整清屏后再读。调用方逆依赖序销毁，设备以销毁时最近提交值保守延迟回收，队列按提交顺序释放已完成前缀。 |
-| 4 · [WebGL2](../engine/rendering/rhi/backends/webgl2/webgl2_commands.cpp) 与 [Vulkan](../engine/rendering/rhi/backends/vulkan/vulkan_device.cpp) | WebGL2 已先执行公共预检、预留围栏记录并做后端无写入校验，发出原生命令后调用 `glFenceSync` 和 `glFlush`。后续 `Poll` 从队首以零超时 `glClientWaitSync` 查询。超时保留，失败隔离，同代已完成前缀才可回收。浏览器同一任务内禁止忙等。Vulkan 用 `vkQueueSubmit2` 提交，轮询时间线，呈现另守 §7.2。两端禁止逐帧等待空闲。 |
+| 4 · [WebGL2](../engine/rendering/rhi/backends/webgl2/webgl2_commands.cpp)、[Vulkan](../engine/rendering/rhi/backends/vulkan/vulkan_device.cpp) 与待建 D3D12 | WebGL2 已先执行公共预检、预留围栏记录并做后端无写入校验，发出原生命令后调用 `glFenceSync` 和 `glFlush`，后续 `Poll` 以零超时 `glClientWaitSync` 查询（浏览器同一任务内禁止忙等）。Android Vulkan 用 `vkQueueSubmit2` 提交并轮询时间线。Windows D3D12 用单 `DIRECT` 队列提交并轮询 64 位 `ID3D12Fence::GetCompletedValue()`。各端禁止逐帧等待空闲。 |
 | 5 · [Web 宿主](../templates/web/runtime2d_host.js.tmpl)、[设备桥](../templates/web/runtime2d_main.cpp.tmpl)和 [Runtime2D](../engine/runtime_2d/runtime_app.cpp) | 收到丢失事件即停输入、绘制及旧代回调，作废旧围栏并清掉 CPU 侧登记，不在新上下文删除旧对象。保留已完成模拟步、CPU 资源和粒子。按设备、模块与管线、纹理与绑定、UI 与 VFX 的依赖顺序重建，全部成功再发布新代并原步首绘。保留已有 `deviceRebuildPending` 分支，浏览器已恢复而设备创建失败时，每次显式请求只重试一次引擎重建。再次丢失须等待新事件，关停后不重试。仅表面变化时按 §7.2 处理。 |
 
 **成本与验收。** 设 B 为含填充的命令字节，R 为附表总字节。容量内每条写入成本随本条数据量线性增加，`FinishInto` 冻结复制 O(B + R)，峰值同时计录制区与冻结副本。单槽查验 O(1)，提交另计展开后的依赖访问次数。每批一个完成记录，释放 k 批为 O(k)，不得用未完成帧槽缓解满环。分别注入末项引用分配失败、封口后同槽换代、队首围栏超时和恢复时首次创建失败。依次验证原编码器可重试、零原生绘制、在途内容不被覆盖、无需刷新恢复且首击仅结算一次。Android GLES3 单测表面销毁和重挂，Android Vulkan 另测设备重建与整宽分块图集上传，保留已有连续行覆盖检查，缺一行仍拒绝采样。
@@ -366,7 +369,7 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 
 **现状。** [离线变体测试](../tests/shader_stress/evidence.md)验证依赖失效，[运行时专项](../tests/shader_runtime/evidence.md)验证模块预热。[内置生成器](../engine/runtime_2d/shaders/compile_shaders.py) 单独将 [Quad](../engine/runtime_2d/shaders/quad2d_inst.slang)、[Mesh](../engine/runtime_2d/shaders/mesh2d_vert.slang) 两份 Slang 源的 VS、FS 编译成静态头。[Runtime2D](../engine/runtime_2d/renderer_2d.cpp) 直接创建四条内置管线，再按内置名称统计命中。[项目构建器](../tools/project_builder/nova_builder/pipeline.py) 生成 v1 模块清单。[WarmupFromManifest](../engine/rendering/shader/shader_runtime.cpp) 取得模块，尚缺从正式导出包经宿主挂载、程序链接到项目 PSO 首次实际绘制的证据。
 
-**目标。** 按[打包 §5](packaging.md)离线编译可达变体，分层限时预热 Vulkan PSO 和 WebGL2 Program。冷、热缓存均回放全部场景，首用前必需管线就绪，记录预热耗时、命中率和首用长帧。正常路径要求零缺失、零替代。
+**目标。** 按[打包 §5](packaging.md)离线编译可达变体，分层限时预热 D3D12 / Vulkan / Metal PSO 和 WebGL2 Program。冷、热缓存均回放全部场景，首用前必需管线就绪，记录预热耗时、命中率和首用长帧。正常路径要求零缺失、零替代。
 
 装包前删去必需变体应阻止导出并定位缺失键。运行时注入残缺包须拒载或按审核策略回退，恢复完整包后再次绘制成功。改动源依赖或布局须拒用旧反射并仅重编受影响项。更换驱动或构建身份须丢弃不匹配的管线缓存，验证重建、再次命中及画面一致。
 
@@ -392,8 +395,8 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 ### 08 程序描述与预热清单 v2 迁移（RFC-0013）
 
 1. **统一构建。** 内置与项目共用编译请求、反射和摘要规范。允许最小启动集合继续嵌入，其余从包加载。先保持 48 B 实例、20 B 网格、组号、入口和目标宏。现有 WebGL2 路径以浮点接收部分整数属性。保持字节布局，按反射对 flags 使用整数输入，禁止归一化，验证含高位标记的组合。颜色按约定单独归一化一次。顶点格式、Shader 输入和解释版本同步升级。
-2. **按目标选载荷。** 现有 [构建分支](../engine/runtime_2d/CMakeLists.txt) 依 Emscripten 条件选择内置头，而 [GLES3 设备](../engine/platform/gles3/gles3_device.cpp) 归入 WebGL2 能力族。按设备所需语言与表面目标区分浏览器 ESSL、原生 GLES 与 Vulkan。禁止把全部原生构建导向 SPIR-V。内置视口 `flipV` 和[项目转译](../tools/shader_compiler/nova_shader/cross.py) 的方向转换逐入口核对，先通过 §5.2 的直接、离屏和再采样对照，再移除重复修正。
-3. **分开文件版本。** [NVSH v1](../engine/rendering/shader/shader_artifact.hpp) 保留现有阶段载荷、方向、UBO、组合采样器和布局摘要。对照 [WIRE-05 打包样本](../tests/wire05_shader_prewarm/verify.py) 和 C++ 序列化结果核验正式导出字节。正式导出统一生成 `pso_prewarm.json` v2，显式保存 VS/FS 键对、材质与参数布局、程序级映射及摘要、顶点输入、目标方向、固定状态引用、附件、采样数和加载层级。引用项必须可解析。Web、Android、Windows 继续使用 NVSH v1。iOS Metal 的目标库、入口索引和分阶段绑定按 [RFC-0014](rfc/0014-native-graphics.md) 使用 NVSH v2，不套用 SPIR-V 或 ESSL 枚举。
+2. **按目标选载荷。** 现有 [构建分支](../engine/runtime_2d/CMakeLists.txt) 依 Emscripten 条件选择内置头，而 [GLES3 设备](../engine/platform/gles3/gles3_device.cpp) 归入 WebGL2 能力族。按设备所需语言与表面目标区分浏览器 ESSL、原生 GLES、Android Vulkan SPIR-V、Windows D3D12 DXIL 与 iOS Metal 离线库。禁止把全部原生构建导向 SPIR-V。内置视口 `flipV` 和[项目转译](../tools/shader_compiler/nova_shader/cross.py) 的方向转换逐入口核对，先通过 §5.2 的直接、离屏和再采样对照，再移除重复修正。
+3. **分开文件版本。** [NVSH v1](../engine/rendering/shader/shader_artifact.hpp) 保留现有阶段载荷、方向、UBO、组合采样器和布局摘要，并在 N00 为 Windows D3D12 增补 `BackendType::D3D12 = 4` 与 `ShaderPayloadFormat::Dxil = 3`（不含 ESSL 映射表，核对 `DXBC` 头与 4 字节对齐）。对照 [WIRE-05 打包样本](../tests/wire05_shader_prewarm/verify.py) 和 C++ 序列化结果核验正式导出字节。正式导出统一生成 `pso_prewarm.json` v2，显式保存 VS/FS 键对、材质与参数布局、程序级映射及摘要、顶点输入、目标方向、固定状态引用、附件、采样数和加载层级。引用项必须可解析。Web（`web/WebGL2`）、Android（`android/GLES3`、`android/Vulkan`）与 Windows（`windows/D3D12`）继续使用 NVSH v1。iOS Metal 的目标库、入口索引和分阶段绑定按 [RFC-0014](rfc/0014-native-graphics.md) 使用 NVSH v2，不套用 SPIR-V、DXIL 或 ESSL 枚举。
 4. **同批迁移。** [生成器](../tools/project_builder/nova_builder/prewarm.py)、[包校验器](../tools/project_builder/nova_builder/manifest.py)、[C++ 解析器](../engine/rendering/shader/warmup_manifest.cpp)、[Web 宿主](../templates/web/runtime2d_host.js.tmpl)、[设备桥](../templates/web/runtime2d_main.cpp.tmpl) 和目标壳同步更新。清单 v1 仅供旧版模块回归，正式工程一律从源重导为 v2。正式装载发现 v1、未知版本或缺必需内容时拒载。回退时整批恢复匹配的生成器、读取端与制品。GPU、驱动、后端、引擎缓存版或构建身份变化时，只对仍兼容的制品重建派生缓存。真实身份不可得时禁用跨会话复用。
 5. **反射与描述符 ABI。** [FindMountedVariant](../engine/rendering/shader/shader_runtime.hpp) 返回借用的阶段记录。[NVSH v1 的 ShaderVariantArtifact](../engine/rendering/shader/shader_artifact.hpp) 中的顶点属性数量、阶段映射及相关摘要无法独立还原顶点输入或常量块成员布局。按[着色器包规格 §3–4](architecture/SHADER_PACKAGE.md)，G06 产出反射，G12 将输入位置与类型、参数成员偏移、大小、步长、主序及所需名称等写入预热清单 v2。G07 持包租约按显式 VS/FS 键对关联两侧记录，重算并核对反射、布局及映射，缺字段或不一致时拒载。由 G07 按 §5.4–5.5 交中立描述，借用到创建返回。RHI 不解析 NVSH、JSON 或材质实例。所有直接与间接消费者、后端及测试代理同版重编，保留原 `IDevice` 虚表、64 位句柄和提交令牌契约。
 6. **预热与恢复。** 分列模块创建、程序链接或原生管线创建、完整 PSO 就绪、首次成功绘制。支持 [KHR_parallel_shader_compile](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile) 时跨帧查询完成，之后仍须检查链接结果。缺扩展时在加载阶段分批执行。项目清单、包、管线和索引全部就绪后才发布必需集合。重建时须传播挂载及预热失败，保留同会话重试。用非空项目材质验证末项缺失、映射篡改、首次创建失败和换代后第一次绘制，禁止用内置命中数代替项目首绘。

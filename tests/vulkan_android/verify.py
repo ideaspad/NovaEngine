@@ -26,7 +26,7 @@ BANNED_STL = re.compile(
     r"memory|algorithm|functional|iostream|sstream|fstream|deque|list|queue|stack|optional|variant|any|regex)>",
     re.I,
 )
-STL_SYMBOL = re.compile(r"std::(?:vector|basic_string|map|unordered_map|function|shared_ptr|unique_ptr)<")
+STL_SYMBOL = re.compile(r"std::(?:__\w+::)?(?:vector|basic_string|map|unordered_map|function|shared_ptr|unique_ptr)<")
 FORBIDDEN_LEAK = re.compile(r"[/\\](vulkan[/\\]vulkan.*\.h|android[/\\]native_window\.h|windows\.h)", re.I)
 
 
@@ -44,8 +44,8 @@ def main() -> int:
     out = args.output.resolve()
     if out.is_relative_to(ROOT):
         parser.error("--output must be outside the repository")
-    if out.exists():
-        shutil.rmtree(out)
+    if out.exists() and any(out.iterdir()):
+        parser.error("--output must be a new or empty directory")
     logs = out / "logs"
     logs.mkdir(parents=True, exist_ok=True)
 
@@ -53,8 +53,10 @@ def main() -> int:
     ndk = Path(os.environ.get("ANDROID_NDK_ROOT", str(DEFAULT_NDK)))
     ndk_bin = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin"
     env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
-    clean_path = [p for p in env.get("PATH", "").split(";") if p and not p.upper().startswith("F:")]
-    env["PATH"] = ";".join([str(tc / "w64devkit/bin"), str(tc), str(ndk_bin)] + clean_path)
+    env["PATH"] = os.pathsep.join([str(tc / "w64devkit/bin"), str(tc), str(ndk_bin), env["PATH"]])
+    vma = env.get("NOVA_VMA_INCLUDE", "")
+    if not vma or not (Path(vma) / "vk_mem_alloc.h").is_file():
+        parser.error("NOVA_VMA_INCLUDE must contain vk_mem_alloc.h")
 
     checks: list[dict] = []
 
@@ -76,17 +78,27 @@ def main() -> int:
     probe_dir.mkdir(parents=True, exist_ok=True)
     src = probe_dir / "hdr_vk_android.cpp"
     src.write_text('#include "android_vulkan_surface.hpp"\nint main() { return 0; }\n', encoding="utf-8")
-    rc, txt = run([gpp, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions",
-                   "-fno-rtti", "-H", "-fsyntax-only", *includes, str(src)], env, logs / "hdr_gpp.log")
-    rec(rc == 0 and not FORBIDDEN_LEAK.search(txt), "standalone header android_vulkan_surface.hpp on g++ (zero Vulkan/OS leak)")
+    msvc = not Path(gpp).is_file()
+    if msvc:
+        if not shutil.which("cl"):
+            parser.error("run in an x64 Native Tools command prompt or set NOVA_TOOLCHAIN_ROOT to w64devkit parent")
+        hdr = ["cl", "/nologo", "/std:c++20", "/W4", "/WX", "/utf-8", "/GR-", "/EHs-c-",
+               "/showIncludes", "/Zs"]
+    else:
+        hdr = [gpp, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions",
+               "-fno-rtti", "-H", "-fsyntax-only"]
+    rc, txt = run([*hdr, *includes, str(src)], env, logs / "hdr_win.log")
+    rec(rc == 0 and not FORBIDDEN_LEAK.search(txt), "standalone Windows header (zero Vulkan/OS leak)")
     rc2, txt2 = run([ndk_clang, "--target=aarch64-linux-android29", "-std=c++20", "-O2",
                      "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti", "-H",
-                     "-fsyntax-only", *includes, str(src)], env, logs / "hdr_ndk.log")
+                     "-DNOVA_ANDROID_VULKAN_DRIVER=1", "-fsyntax-only", *includes, str(src)], env, logs / "hdr_ndk.log")
     rec(rc2 == 0 and not FORBIDDEN_LEAK.search(txt2), "standalone header android_vulkan_surface.hpp on NDK clang++ aarch64 (zero Vulkan/OS leak)")
 
     win_build = out / "win64"
+    compiler = (["-DCMAKE_C_COMPILER=cl", "-DCMAKE_CXX_COMPILER=cl", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
+                if msvc else [f"-DCMAKE_CXX_COMPILER={Path(gpp).as_posix()}"])
     rc, _ = run(["cmake", "-G", "Ninja", "-S", HERE.as_posix(), "-B", win_build.as_posix(),
-                 "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CXX_COMPILER={Path(gpp).as_posix()}"],
+                 "-DCMAKE_BUILD_TYPE=Release", *compiler],
                 env, logs / "win_cfg.log")
     rec(rc == 0, "Windows native configure exit=0")
     rc, _ = run(["cmake", "--build", win_build.as_posix()], env, logs / "win_build.log")
@@ -99,10 +111,10 @@ def main() -> int:
         for line in run_out.splitlines():
             if line.startswith("NOVA_VULKAN_ANDROID_TESTS"):
                 print("  " + line, flush=True)
-        objdump = str(tc / "w64devkit/bin/objdump.exe")
+        objdump = str(ndk_bin / "llvm-objdump.exe" if msvc else tc / "w64devkit/bin/objdump.exe")
         rc_imp, imp_txt = run([objdump, "-p", str(win_exe)], env, logs / "win_imports.log")
         dlls = sorted({m.group(1).lower() for m in re.finditer(r"DLL Name:\s*(\S+)", imp_txt)})
-        rec(rc_imp == 0 and set(dlls) <= {"kernel32.dll", "msvcrt.dll"}, f"Windows PE imports clean: {dlls}")
+        rec(rc_imp == 0 and bool(dlls) and set(dlls) <= {"kernel32.dll", "msvcrt.dll"}, f"Windows PE imports clean: {dlls}")
     else:
         rec(False, "Windows native executable missing")
 
@@ -121,6 +133,7 @@ def main() -> int:
             f"-DCMAKE_TOOLCHAIN_FILE={toolchain_cmake}",
             f"-DANDROID_ABI={abi}",
             "-DANDROID_PLATFORM=android-29",
+            f"-DNOVA_VMA_INCLUDE={Path(vma).as_posix()}",
             "-DCMAKE_BUILD_TYPE=Release",
         ], env, logs / f"android_{abi}_cfg.log")
         rec(rc == 0, f"Android {abi} configure exit=0")
@@ -137,10 +150,14 @@ def main() -> int:
         rec(rc_dyn == 0 and has_vk and no_cpp_rt, f"Android {abi} ELF NEEDED clean: {needed}")
         archive = abuild / "vulkan_android/libnova_vulkan_android.a"
         rc_nm, nm_txt = run([llvm_nm, "-C", str(archive)], env, logs / f"android_{abi}_nm.log")
-        missing = [s for s in req_syms if s not in nm_txt]
-        has_stl = bool(STL_SYMBOL.search(nm_txt))
-        rec(rc_nm == 0 and not missing and not has_stl,
-            f"Android {abi} libnova_vulkan_android.a binds all {len(req_syms)} Vulkan Android APIs & zero STL (missing={missing})")
+        rec(rc_nm == 0 and "VulkanDevice::Open(" in nm_txt and "vkCreateInstance" not in nm_txt
+            and not STL_SYMBOL.search(nm_txt), f"Android {abi} PAL delegates to VulkanDevice and has zero STL")
+        rc_nm, symbols = run([llvm_nm, "-D", "-C", str(so_path)], env, logs / f"android_{abi}_linked.log")
+        missing = [s for s in req_syms if s not in symbols]
+        direct = [s for s in ("vkGetSemaphoreCounterValue", "vkWaitSemaphores", "vkCmdBeginRendering",
+                              "vkCmdEndRendering", "vkCmdPipelineBarrier2", "vkQueueSubmit2") if s in symbols]
+        rec(rc_nm == 0 and not missing and not direct and "vkGetDeviceProcAddr" in symbols,
+            f"Android {abi} final Vulkan Android imports missing={missing} post-minSdk direct={direct}")
 
     summary = {"checks": len(checks), "passed": sum(1 for c in checks if c["ok"]),
                "failed": sum(1 for c in checks if not c["ok"]), "details": checks}

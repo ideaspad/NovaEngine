@@ -46,7 +46,8 @@ struct TrackedMemorySnapshot {
     bool stopped = false;
 
     [[nodiscard]] bool DomainTrusted(MemoryDomainId id) const noexcept {
-        return id < domainCount && (trust.invalidDomains & (UINT32_C(1) << id)) == 0;
+        return id < domainCount && id < MemoryAccounting::kMaxDomains &&
+               (trust.invalidDomains & (UINT32_C(1) << id)) == 0;
     }
 };
 

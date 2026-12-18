@@ -1,6 +1,7 @@
 """PKG-01: FeatureProfile & PlatformPolicy explicit dependency DAG and conflict resolver."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,8 @@ MODULE_DAG: dict[str, ModuleSpec] = {
     "scene": ModuleSpec("scene", required=("kernel",)),
     "asset_runtime": ModuleSpec("asset_runtime", required=("kernel",)),
     "packaging_runtime": ModuleSpec("packaging_runtime", required=("foundation",)),
+    "rhi_gles3": ModuleSpec("rhi_gles3", required=("kernel",), is_graphics=True),
+    "rhi_d3d12": ModuleSpec("rhi_d3d12", required=("kernel",), is_graphics=True),
     "rhi_vulkan": ModuleSpec("rhi_vulkan", required=("kernel",), is_graphics=True),
     "rhi_metal": ModuleSpec("rhi_metal", required=("kernel",), is_graphics=True),
     "rhi_webgl2": ModuleSpec("rhi_webgl2", required=("kernel",), is_graphics=True),
@@ -65,11 +68,6 @@ COMPONENT_MODULE_MAP: dict[str, str] = {
 
 # ADR-0020 retired export targets and legacy profile names (explicit non-zero migration errors).
 RETIRED_TARGETS: dict[str, dict[str, str]] = {
-    "windows": {
-        "reason": "ADR-0020 retired player-facing Windows distribution packages (templates/windows/ removed); "
-                  "Windows remains supported for local development, Native x64 core, Vulkan reference shell, and headless tests.",
-        "migration": "Use --target web with --profile release-2d-web-static or release-2d-web-source for formal game delivery.",
-    },
     "minigame_wx": {
         "reason": "ADR-0020 retired WeChat MiniGame export target and templates.",
         "migration": "Use --target web with --profile release-2d-web-static or release-2d-web-source.",
@@ -88,11 +86,11 @@ RETIRED_TARGETS: dict[str, dict[str, str]] = {
     },
     "ohos": {
         "reason": "HarmonyOS NEXT (ohos) export target and templates/ohos/ removed (ADR-0024/ADR-0027 Superseded).",
-        "migration": "Use supported targets (web, android, ios; windows native export pending ADR-0024 rebuild).",
+        "migration": "Use supported targets (web, android, ios, windows).",
     },
     "harmonyos": {
         "reason": "HarmonyOS NEXT (ohos) export target removed (ADR-0024/ADR-0027 Superseded).",
-        "migration": "Use supported targets (web, android, ios; windows native export pending ADR-0024 rebuild).",
+        "migration": "Use supported targets (web, android, ios, windows).",
     },
 }
 
@@ -137,7 +135,7 @@ def check_retired_profile(profile_name: str) -> None:
         )
 
 
-# 6 authoritative FeatureProfile presets (docs/packaging.md §2, ADR-0020 Web-First)
+# FeatureProfile presets (docs/packaging.md §2, ADR-0026)
 FEATURE_PROFILES: dict[str, dict[str, Any]] = {
     "dev-desktop": {
         "isRelease": False,
@@ -175,7 +173,7 @@ FEATURE_PROFILES: dict[str, dict[str, Any]] = {
             "debug_draw", "validation_layer", "ai_probe", "dascript_frontend",
             "dascript_interpreter", "dascript_jit", "mock_platform_sdk",
         ],
-        "supportedTargets": ["web", "macos", "ios", "android"],
+        "supportedTargets": ["web"],
     },
     "release-2d-web-source": {
         "isRelease": True,
@@ -233,6 +231,7 @@ FEATURE_PROFILES: dict[str, dict[str, Any]] = {
         ],
         "forbiddenModules": [
             "debug_draw", "ai_probe", "validation_layer", "dascript_jit", "mock_platform_sdk",
+            "dascript_frontend", "dascript_interpreter", "dascript_serialized_reader",
         ],
         "supportedTargets": ["android", "ios", "macos"],
     },
@@ -262,7 +261,28 @@ FEATURE_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
-# Versioned PlatformPolicy table (docs/packaging.md §3.2, ADR-0020 Web-First)
+# Same static core as mobile; no mutable policy lists shared across presets.
+FEATURE_PROFILES["release-2d-windows-static"] = {
+    **deepcopy(FEATURE_PROFILES["release-2d-mobile"]),
+    "supportedTargets": ["windows"],
+    "scriptProfile": "standalone-aot-static",
+    "forbiddenModules": [
+        *FEATURE_PROFILES["release-2d-mobile"]["forbiddenModules"],
+        "rhi_metal", "rhi_webgl2", "rhi_gles3", "rhi_vulkan",
+    ],
+}
+
+# RFC-0014 §2.1. A numeric NVSH family is insufficient to distinguish native EGL and WebGL.
+BACKEND_MODULES = {
+    "WebGL2": "rhi_webgl2",
+    "GLES3": "rhi_gles3",
+    "Vulkan": "rhi_vulkan",
+    "D3D12": "rhi_d3d12",
+    "Metal": "rhi_metal",
+}
+
+# Versioned PlatformPolicy table (docs/packaging.md §3.2)
+
 PLATFORM_POLICIES: dict[str, dict[str, Any]] = {
     "web": {
         "policyVersion": "2026.12.2",
@@ -298,17 +318,27 @@ PLATFORM_POLICIES: dict[str, dict[str, Any]] = {
         "missingEnvRecovery": "Build Xcode Archive/IPA on macOS with Apple Provisioning Profile, codesign, and test on physical iOS device (Apple Review 2.5.2)",
         "allowedRepresentations": ["DataOnly", "StaticAotOnly"],
     },
+    "windows": {
+        "policyVersion": "2026.12.3",
+        "gpuBackend": "D3D12",
+        "rhiModule": "rhi_d3d12",
+        "abis": ["x64"],
+        "jitAllowed": False,
+        "remoteLogicAllowed": False,
+        "requiresPhysicalDeviceOutsideHost": False,
+        "missingEnvRecovery": "Build with the approved MSVC x64, Windows SDK and DXC toolchain",
+        "allowedRepresentations": ["DataOnly", "StaticAotOnly"],
+    },
     "android": {
-        "policyVersion": "2026.12.2",
-        "gpuBackend": "Vulkan",
-        "rhiModule": "rhi_vulkan",
-        "abis": ["arm64-v8a", "armeabi-v7a"],
-        "minSdk": 26,
+        "policyVersion": "2026.12.3",
+        "backends": ("GLES3", "Vulkan"),
+        "abis": ["arm64-v8a"],
+        "minSdk": 29,
         "targetSdk": 34,
         "jitAllowed": False,
         "remoteLogicAllowed": False,
         "requiresPhysicalDeviceOutsideHost": True,
-        "missingEnvRecovery": "Install Android NDK r26+, Gradle 8+, apksigner, and verify on physical arm64-v8a/armeabi-v7a Android device",
+        "missingEnvRecovery": "Install Android NDK r26+, Gradle 8+, apksigner, and verify on physical arm64-v8a Android device",
         "allowedRepresentations": ["DataOnly", "StaticAotOnly"],
     },
     "headless": {
@@ -325,16 +355,55 @@ PLATFORM_POLICIES: dict[str, dict[str, Any]] = {
 }
 
 
-def resolve_feature_profile(target: str, profile_name: str, project_config: dict[str, Any]) -> dict[str, Any]:
+def resolve_target_policy(target: str, backend: str | None = None) -> dict[str, Any]:
+    """Resolve the case-sensitive graphics identity without mutating shared presets."""
+    check_retired_target(target)
+    if target not in PLATFORM_POLICIES:
+        raise ResolveError("unknown_target", f"Unknown export target: {target}", {"target": target})
+    policy = deepcopy(PLATFORM_POLICIES[target])
+    if target == "headless":
+        allowed = ()
+    elif "backends" in policy:
+        allowed = policy["backends"]
+    else:
+        allowed = (policy["gpuBackend"],)
+    details = {"target": target, "backend": backend, "supportedBackends": list(allowed)}
+    if backend is None:
+        if len(allowed) > 1:
+            raise ResolveError("missing_backend", f"Specify --backend for {target}: {', '.join(allowed)}", details)
+    elif backend not in allowed:
+        raise ResolveError("unsupported_backend", f"Unsupported graphics target {target}/{backend}", details)
+    else:
+        policy.update(gpuBackend=backend, rhiModule=BACKEND_MODULES[backend])
+    return policy
+
+
+def check_project_target(
+    project: dict[str, Any], target: str, profile: str, policy: dict[str, Any],
+) -> None:
+    """An explicit project declaration is a constraint, never a replacement for --backend."""
+    expected = {
+        "target": target, "profile": profile, "backend": policy["gpuBackend"],
+        "backendType": policy["gpuBackend"], "gpuBackend": policy["gpuBackend"],
+    }
+    for name, value in expected.items():
+        if name in project and project[name] != value:
+            raise ResolveError(
+                "project_target_conflict", f"Project {name} conflicts with {target}/{policy['gpuBackend']}",
+                {"target": target, "field": name, "expected": value, "actual": project[name]},
+            )
+
+
+def resolve_feature_profile(
+    target: str, profile_name: str, project_config: dict[str, Any], *, backend: str | None = None,
+) -> dict[str, Any]:
     """Resolve explicit module DAG closure, stripped modules, allowlist, and conflicts (PKG-01)."""
     check_retired_target(target)
     check_retired_profile(profile_name)
-    if target not in PLATFORM_POLICIES:
-        raise ResolveError("unknown_target", f"Unknown export target: {target}", {"target": target})
+    policy = resolve_target_policy(target, backend)
     if profile_name not in FEATURE_PROFILES:
         raise ResolveError("unknown_profile", f"Unknown FeatureProfile: {profile_name}", {"profile": profile_name})
-
-    policy = PLATFORM_POLICIES[target]
+    check_project_target(project_config, target, profile_name, policy)
     profile = FEATURE_PROFILES[profile_name]
 
     if target not in profile["supportedTargets"]:
@@ -448,6 +517,15 @@ def resolve_feature_profile(target: str, profile_name: str, project_config: dict
 
     for mod in seed_modules:
         _visit(mod)
+
+    # Check the transitive closure as well as direct feature switches.
+    actual_rhi = enabled_set.intersection(BACKEND_MODULES.values())
+    expected_rhi = {policy["rhiModule"]} if policy["rhiModule"] else set()
+    if actual_rhi != expected_rhi:
+        raise ResolveError(
+            "rhi_module_conflict", f"Invalid RHI selection for {target}/{policy['gpuBackend']}",
+            {"target": target, "expected": sorted(expected_rhi), "actual": sorted(actual_rhi)},
+        )
 
     # Check pairwise conflicts inside enabled closure.
     for mod in ordered:

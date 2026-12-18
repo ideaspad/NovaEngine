@@ -6,24 +6,28 @@
 namespace nova::i18n {
 
 struct StringTable::Storage {
-    // No deletions. Even a full table leaves half the buckets empty. Zero
-    // terminates a probe and all other values are entry indices plus one.
-    static constexpr uint32_t kBuckets = 2 * kMaxEntries;
-    static_assert(kMaxEntries <= UINT8_MAX);
-    FixedArray<uint8_t, kBuckets> buckets{};
-    FixedArray<uint32_t, kMaxEntries> hashes{};
-    FixedArray<StringTableEntry, StringTable::kMaxEntries> entries{};
-    uint32_t count = 0;
+    // Dynamic power-of-two open-addressing table with load factor <= 0.5.
+    // No deletions; zero terminates a probe and non-zero values store entry index + 1.
+    Array<uint32_t> buckets;
+    Array<uint32_t> hashes;
+    Array<StringTableEntry> entries;
     Unique<LocaleState> state;
 
+    explicit Storage(AllocatorContext allocator) noexcept
+        : buckets(allocator), hashes(allocator), entries(allocator) {}
+
     [[nodiscard]] uint32_t Probe(LocKey key, uint32_t hash) const noexcept {
-        uint32_t slot = hash % kBuckets;
-        while (buckets[slot] != 0) {
-            const uint32_t index = buckets[slot] - 1u;
-            if (hashes[index] == hash && entries[index].key.View() == key) {
+        const uint32_t mask = static_cast<uint32_t>(buckets.Size() - 1u);
+        uint32_t slot = hash & mask;
+        const uint32_t* bucketData = buckets.Data();
+        const uint32_t* hashData = hashes.Data();
+        const StringTableEntry* entryData = entries.Data();
+        while (bucketData[slot] != 0) {
+            const uint32_t index = bucketData[slot] - 1u;
+            if (hashData[index] == hash && entryData[index].key.View() == key) {
                 break;
             }
-            slot = (slot + 1) % kBuckets;
+            slot = (slot + 1u) & mask;
         }
         return slot;
     }
@@ -111,6 +115,14 @@ StringView Trim(StringView text) noexcept {
 
 } // namespace
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_LOC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_LOC_NOINLINE __declspec(noinline)
+#else
+#define NOVA_LOC_NOINLINE
+#endif
+
 class StringTableParser {
 public:
     static Result<void> AppendEntry(StringTable& table, StringTableEntry&& entry, uint32_t line,
@@ -126,17 +138,64 @@ public:
         }
         auto& storage = *table.m_storage;
         const uint32_t hash = static_cast<uint32_t>(Fnv1a64(entry.key.View()));
-        const uint32_t slot = storage.Probe(entry.key.View(), hash);
-        if (storage.buckets[slot] != 0) {
-            return TableError(ErrorCode::DuplicateKey, tag, "duplicate key", line);
+        if (!storage.buckets.IsEmpty()) {
+            const uint32_t existingSlot = storage.Probe(entry.key.View(), hash);
+            if (storage.buckets.Data()[existingSlot] != 0) {
+                return TableError(ErrorCode::DuplicateKey, tag, "duplicate key", line);
+            }
         }
-        if (storage.count >= StringTable::kMaxEntries) {
+        if (storage.entries.Size() >= StringTable::kMaxEntries) {
             return TableError(ErrorCode::OutOfCapacity, tag, "string table entry capacity", line);
         }
+        const size_t nextCount = storage.entries.Size() + 1u;
+        if (storage.buckets.IsEmpty() || nextCount * 2u > storage.buckets.Size()) {
+            size_t newBucketCount = storage.buckets.IsEmpty() ? 16u : storage.buckets.Size() * 2u;
+            while (nextCount * 2u > newBucketCount) {
+                newBucketCount *= 2u;
+            }
+            Array<uint32_t> newBuckets(table.m_allocator);
+            if (!newBuckets.Reserve(newBucketCount)) {
+                return TableError(ErrorCode::OutOfMemory, tag, "string table bucket storage", line);
+            }
+            for (size_t i = 0; i < newBucketCount; ++i) {
+                if (!newBuckets.TryPushBack(0u)) {
+                    return TableError(ErrorCode::OutOfMemory, tag, "string table bucket storage", line);
+                }
+            }
+            const uint32_t mask = static_cast<uint32_t>(newBucketCount - 1u);
+            uint32_t* newBucketData = newBuckets.Data();
+            const uint32_t* hashData = storage.hashes.Data();
+            for (size_t i = 0; i < storage.entries.Size(); ++i) {
+                uint32_t slot = hashData[i] & mask;
+                while (newBucketData[slot] != 0) {
+                    slot = (slot + 1u) & mask;
+                }
+                newBucketData[slot] = static_cast<uint32_t>(i + 1u);
+            }
+            storage.buckets = std::move(newBuckets);
+        }
+        if (nextCount > storage.entries.Capacity() || nextCount > storage.hashes.Capacity()) {
+            size_t newCap = storage.entries.Capacity() == 0 ? 16u : storage.entries.Capacity() * 2u;
+            if (newCap < nextCount) {
+                newCap = nextCount;
+            }
+            if (newCap > StringTable::kMaxEntries) {
+                newCap = StringTable::kMaxEntries;
+            }
+            if (!storage.entries.Reserve(newCap) || !storage.hashes.Reserve(newCap)) {
+                return TableError(ErrorCode::OutOfMemory, tag, "string table entry storage", line);
+            }
+        }
         entry.sourceLine = line;
-        storage.entries[storage.count] = std::move(entry);
-        storage.hashes[storage.count] = hash;
-        storage.buckets[slot] = static_cast<uint8_t>(++storage.count);
+        if (!storage.entries.TryPushBack(std::move(entry))) {
+            return TableError(ErrorCode::OutOfMemory, tag, "string table entry storage", line);
+        }
+        if (!storage.hashes.TryPushBack(hash)) {
+            storage.entries.PopBack();
+            return TableError(ErrorCode::OutOfMemory, tag, "string table hash storage", line);
+        }
+        const uint32_t slot = storage.Probe(storage.entries.Data()[storage.entries.Size() - 1u].key.View(), hash);
+        storage.buckets.Data()[slot] = static_cast<uint32_t>(storage.entries.Size());
         return Result<void>::Success();
     }
 
@@ -148,6 +207,13 @@ public:
         const char* tag = format == StringTableFormat::Csv ? "StringTable.CSV" : "StringTable.Json";
         if (!allocator.IsValid()) {
             return TableError(ErrorCode::InvalidState, tag, "allocator unavailable", 0);
+        }
+        constexpr size_t kMaxTableInputBytes = 16u * 1024u * 1024u;
+        if (utf8.Size() > kMaxTableInputBytes) {
+            return TableError(ErrorCode::SizeOverflow, tag, "string table input too large", 1);
+        }
+        if (utf8.Data() != nullptr && utf8.Size() != 0 && memchr(utf8.Data(), '\0', utf8.Size()) != nullptr) {
+            return TableError(ErrorCode::InvalidEncoding, tag, "embedded NUL in string table", 1);
         }
         if (!ValidateUtf8(utf8.Data(), utf8.Size()).IsValid()) {
             return TableError(ErrorCode::InvalidEncoding, tag, "invalid UTF-8", 1);
@@ -171,10 +237,18 @@ public:
 private:
     class CsvParser {
     public:
+        struct FieldBuffers {
+            char data[4][StringTable::kMaxTextBytes + 16]{};
+        };
+
         CsvParser(StringTable& table, StringView input, TableDiagnostic* diagnostic) noexcept
             : m_table(table), m_input(input), m_diagnostic(diagnostic) {}
 
-        Result<void> Run() noexcept {
+        NOVA_LOC_NOINLINE Result<void> Run() noexcept {
+            m_fields = MakeUnique<FieldBuffers>(m_table.Allocator());
+            if (!m_fields) {
+                return TableError(ErrorCode::OutOfMemory, "StringTable.CSV", "CSV field scratch storage", 1);
+            }
             while (m_pos < m_input.Size()) {
                 // Skip physical blank lines between records.
                 if (m_input[m_pos] == '\r' || m_input[m_pos] == '\n') {
@@ -226,7 +300,7 @@ private:
 
     private:
         StringView Field(uint32_t index) const noexcept {
-            return StringView(m_fields[index], m_fieldLengths[index]);
+            return StringView(m_fields->data[index], m_fieldLengths[index]);
         }
         void ConsumeLineEnding() noexcept {
             if (m_pos < m_input.Size() && m_input[m_pos] == '\r') {
@@ -240,17 +314,17 @@ private:
             ++m_line;
         }
         bool AppendFieldByte(uint32_t field, char c, uint32_t recordLine) noexcept {
-            if (m_fieldLengths[field] + 1 >= sizeof(m_fields[field])) {
+            if (m_fieldLengths[field] + 1 >= sizeof(m_fields->data[field])) {
                 (void)recordLine;
                 return false;
             }
-            m_fields[field][m_fieldLengths[field]++] = c;
-            m_fields[field][m_fieldLengths[field]] = '\0';
+            m_fields->data[field][m_fieldLengths[field]++] = c;
+            m_fields->data[field][m_fieldLengths[field]] = '\0';
             return true;
         }
         Result<void> ParseField(uint32_t field, uint32_t recordLine) noexcept {
             m_fieldLengths[field] = 0;
-            m_fields[field][0] = '\0';
+            m_fields->data[field][0] = '\0';
             if (m_pos < m_input.Size() && m_input[m_pos] == '"') {
                 ++m_pos;
                 bool closed = false;
@@ -382,7 +456,7 @@ private:
         size_t m_pos = 0;
         uint32_t m_line = 1;
         bool m_firstRecord = true;
-        char m_fields[4][StringTable::kMaxTextBytes + 16]{};
+        Unique<FieldBuffers> m_fields;
         uint32_t m_fieldLengths[4]{};
     };
 
@@ -391,7 +465,7 @@ private:
         JsonParser(StringTable& table, StringView input, TableDiagnostic* diagnostic) noexcept
             : m_table(table), m_input(input), m_allocator(table.Allocator()), m_diagnostic(diagnostic) {}
 
-        Result<void> Run() noexcept {
+        NOVA_LOC_NOINLINE Result<void> Run() noexcept {
             SkipWhitespace();
             if (!Expect('{')) {
                 return ErrorAt(ErrorCode::InvalidEncoding, "expected JSON object");
@@ -410,7 +484,7 @@ private:
                 const uint32_t propertyLine = m_line;
                 CaptureKey(m_diagnostic, {});
                 String propertyName(m_allocator);
-                if (!ParseString(propertyName)) {
+                if (!ParseString(propertyName, StringTable::kMaxKeyBytes, ErrorCode::InvalidArgument)) {
                     return Failure();
                 }
                 CaptureKey(m_diagnostic, propertyName.View());
@@ -428,7 +502,7 @@ private:
                     return ErrorAt(ErrorCode::InvalidEncoding, "entries must be an array");
                 } else if (propertyName.View() == StringView("table") || propertyName.View() == StringView("namespace")) {
                     String ignored(m_allocator);
-                    if (!ParseString(ignored)) {
+                    if (!ParseString(ignored, StringTable::kMaxKeyBytes, ErrorCode::SizeOverflow)) {
                         return Failure();
                     }
                 } else if (Peek() == '{') {
@@ -446,7 +520,7 @@ private:
                 } else if (Peek() == '"') {
                     StringTableEntry entry(m_allocator);
                     entry.key = std::move(propertyName);
-                    if (!ParseString(entry.text)) {
+                    if (!ParseString(entry.text, StringTable::kMaxTextBytes, ErrorCode::SizeOverflow)) {
                         return Failure();
                     }
                     auto appended = AppendEntry(m_table, std::move(entry), propertyLine, "StringTable.Json");
@@ -547,9 +621,12 @@ private:
             }
             return true;
         }
-        bool AppendUtf8(String& out, uint32_t code) noexcept {
+        bool AppendUtf8(String& out, uint32_t code, size_t maxBytes, ErrorCode overflowCode) noexcept {
             char buffer[4]{};
             size_t length = 0;
+            if (code == 0u) {
+                return Fail(ErrorCode::InvalidEncoding, "NUL escape in JSON string");
+            }
             if (code <= 0x7Fu) {
                 buffer[0] = static_cast<char>(code);
                 length = 1;
@@ -571,12 +648,25 @@ private:
             } else {
                 return Fail(ErrorCode::InvalidEncoding, "invalid unicode code point");
             }
+            if (length > maxBytes || out.Size() > maxBytes - length) {
+                return Fail(overflowCode, "JSON string exceeds limit");
+            }
             if (!out.TryAppend(StringView(buffer, length))) {
                 return Fail(ErrorCode::OutOfMemory, "string table storage");
             }
             return true;
         }
-        bool ParseString(String& out) noexcept {
+        bool AppendCheckedByte(String& out, char ch, size_t maxBytes, ErrorCode overflowCode) noexcept {
+            if (out.Size() >= maxBytes) {
+                return Fail(overflowCode, "JSON string exceeds limit");
+            }
+            if (!out.TryAppend(StringView(&ch, 1))) {
+                return Fail(ErrorCode::OutOfMemory, "string table storage");
+            }
+            return true;
+        }
+        bool ParseString(String& out, size_t maxBytes = StringTable::kMaxTextBytes,
+                         ErrorCode overflowCode = ErrorCode::SizeOverflow) noexcept {
             SkipWhitespace();
             if (Peek() != '"') {
                 return Fail(ErrorCode::InvalidEncoding, "expected JSON string");
@@ -594,14 +684,14 @@ private:
                     }
                     const char escape = Take();
                     switch (escape) {
-                        case '"': if (!out.TryAppend(StringView("\"", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case '\\': if (!out.TryAppend(StringView("\\", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case '/': if (!out.TryAppend(StringView("/", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case 'b': if (!out.TryAppend(StringView("\b", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case 'f': if (!out.TryAppend(StringView("\f", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case 'n': if (!out.TryAppend(StringView("\n", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case 'r': if (!out.TryAppend(StringView("\r", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
-                        case 't': if (!out.TryAppend(StringView("\t", 1))) return Fail(ErrorCode::OutOfMemory, "storage"); break;
+                        case '"': if (!AppendCheckedByte(out, '"', maxBytes, overflowCode)) return false; break;
+                        case '\\': if (!AppendCheckedByte(out, '\\', maxBytes, overflowCode)) return false; break;
+                        case '/': if (!AppendCheckedByte(out, '/', maxBytes, overflowCode)) return false; break;
+                        case 'b': if (!AppendCheckedByte(out, '\b', maxBytes, overflowCode)) return false; break;
+                        case 'f': if (!AppendCheckedByte(out, '\f', maxBytes, overflowCode)) return false; break;
+                        case 'n': if (!AppendCheckedByte(out, '\n', maxBytes, overflowCode)) return false; break;
+                        case 'r': if (!AppendCheckedByte(out, '\r', maxBytes, overflowCode)) return false; break;
+                        case 't': if (!AppendCheckedByte(out, '\t', maxBytes, overflowCode)) return false; break;
                         case 'u': {
                             uint32_t code = 0;
                             if (!ReadHex4(code)) {
@@ -619,7 +709,7 @@ private:
                             } else if (code >= 0xDC00u && code <= 0xDFFFu) {
                                 return Fail(ErrorCode::InvalidEncoding, "lone low surrogate");
                             }
-                            if (!AppendUtf8(out, code)) {
+                            if (!AppendUtf8(out, code, maxBytes, overflowCode)) {
                                 return false;
                             }
                             break;
@@ -632,14 +722,14 @@ private:
                 if (static_cast<unsigned char>(c) < 0x20) {
                     return Fail(ErrorCode::InvalidEncoding, "control character in JSON string");
                 }
-                if (!out.TryAppend(StringView(&c, 1))) {
-                    return Fail(ErrorCode::OutOfMemory, "string table storage");
+                if (!AppendCheckedByte(out, c, maxBytes, overflowCode)) {
+                    return false;
                 }
             }
             return Fail(ErrorCode::InvalidEncoding, "unterminated JSON string");
         }
         bool ParseType(String& typeName) noexcept {
-            return ParseString(typeName);
+            return ParseString(typeName, 32u, ErrorCode::InvalidArgument);
         }
         bool AddArg(ArgSchema& schema, const String& name, const String& typeName, uint32_t line) noexcept {
             ArgumentType type = ArgumentType::Any;
@@ -669,7 +759,7 @@ private:
                     SkipWhitespace();
                     const uint32_t line = m_line;
                     String name(m_allocator);
-                    if (!ParseString(name)) {
+                    if (!ParseString(name, StringTable::kMaxKeyBytes, ErrorCode::InvalidArgument)) {
                         return Failure();
                     }
                     SkipWhitespace();
@@ -722,7 +812,7 @@ private:
                             SkipWhitespace();
                             const uint32_t fieldLine = m_line;
                             String fieldName(m_allocator);
-                            if (!ParseString(fieldName)) {
+                            if (!ParseString(fieldName, 32u, ErrorCode::InvalidEncoding)) {
                                 return Failure();
                             }
                             SkipWhitespace();
@@ -730,14 +820,22 @@ private:
                                 return Failure();
                             }
                             String value(m_allocator);
-                            if (!ParseString(value)) {
+                            if (!ParseString(value, StringTable::kMaxKeyBytes, ErrorCode::InvalidArgument)) {
                                 return Failure();
                             }
                             if (fieldName.View() == StringView("name")) {
+                                if (hasName) {
+                                    return TableError(ErrorCode::DuplicateKey, "StringTable.Json",
+                                                      "duplicate arg name field", fieldLine);
+                                }
                                 name = std::move(value);
                                 hasName = true;
                                 line = fieldLine;
                             } else if (fieldName.View() == StringView("type")) {
+                                if (hasType) {
+                                    return TableError(ErrorCode::DuplicateKey, "StringTable.Json",
+                                                      "duplicate arg type field", fieldLine);
+                                }
                                 typeName = std::move(value);
                                 hasType = true;
                             } else {
@@ -793,6 +891,8 @@ private:
             }
             bool hasKey = keyProvided;
             bool hasText = false;
+            bool hasNote = false;
+            bool hasArgs = false;
             uint32_t keyLine = propertyLine;
             SkipWhitespace();
             if (Peek() == '}') {
@@ -802,7 +902,7 @@ private:
                 SkipWhitespace();
                 const uint32_t fieldLine = m_line;
                 String fieldName(m_allocator);
-                if (!ParseString(fieldName)) {
+                if (!ParseString(fieldName, 32u, ErrorCode::InvalidEncoding)) {
                     return Failure();
                 }
                 SkipWhitespace();
@@ -815,26 +915,37 @@ private:
                         return TableError(ErrorCode::DuplicateKey, "StringTable.Json", "duplicate key field", fieldLine);
                     }
                     const uint32_t valueLine = m_line;
-                    if (!ParseString(entry.key)) {
+                    if (!ParseString(entry.key, StringTable::kMaxKeyBytes, ErrorCode::InvalidArgument)) {
                         return Failure();
                     }
                     hasKey = true;
                     CaptureKey(m_diagnostic, entry.key.View());
                     keyLine = valueLine;
                 } else if (fieldName.View() == StringView("text")) {
-                    if (!ParseString(entry.text)) {
+                    if (hasText) {
+                        return TableError(ErrorCode::DuplicateKey, "StringTable.Json", "duplicate text field", fieldLine);
+                    }
+                    if (!ParseString(entry.text, StringTable::kMaxTextBytes, ErrorCode::SizeOverflow)) {
                         return Failure();
                     }
                     hasText = true;
                 } else if (fieldName.View() == StringView("note")) {
-                    if (!ParseString(entry.note)) {
+                    if (hasNote) {
+                        return TableError(ErrorCode::DuplicateKey, "StringTable.Json", "duplicate note field", fieldLine);
+                    }
+                    if (!ParseString(entry.note, StringTable::kMaxNoteBytes, ErrorCode::SizeOverflow)) {
                         return Failure();
                     }
+                    hasNote = true;
                 } else if (fieldName.View() == StringView("args")) {
+                    if (hasArgs) {
+                        return TableError(ErrorCode::DuplicateKey, "StringTable.Json", "duplicate args field", fieldLine);
+                    }
                     auto status = ParseArgs(entry.schema);
                     if (!status) {
                         return status;
                     }
+                    hasArgs = true;
                 } else {
                     return TableError(ErrorCode::InvalidEncoding, "StringTable.Json", "unknown entry field", fieldLine);
                 }
@@ -935,7 +1046,7 @@ LocaleState* StringTable::State() const noexcept {
 
 bool StringTable::EnsureState() noexcept {
     if (!m_storage && m_allocator.IsValid()) {
-        m_storage = MakeUnique<Storage>(m_allocator);
+        m_storage = MakeUnique<Storage>(m_allocator, m_allocator);
     }
     if (m_storage && !m_storage->state) {
         m_storage->state = MakeUnique<LocaleState>(m_allocator);
@@ -952,7 +1063,7 @@ void StringTable::TransferStateTo(StringTable& target) noexcept {
 StringTable::StringTable() noexcept = default;
 StringTable::StringTable(AllocatorContext allocator) noexcept : m_allocator(allocator) {
     if (allocator.IsValid()) {
-        m_storage = MakeUnique<Storage>(allocator);
+        m_storage = MakeUnique<Storage>(allocator, allocator);
     }
 }
 StringTable::~StringTable() = default;
@@ -971,7 +1082,7 @@ StringTable& StringTable::operator=(StringTable&& other) noexcept {
 }
 
 size_t StringTable::Size() const noexcept {
-    return m_storage ? m_storage->count : 0;
+    return m_storage ? m_storage->entries.Size() : 0;
 }
 Result<StringTable> StringTable::ParseCsv(AllocatorContext allocator, StringView utf8) noexcept {
     return Parse(allocator, utf8, StringTableFormat::Csv);
@@ -1000,16 +1111,16 @@ Result<void> StringTable::LoadJson(StringView utf8) noexcept {
 }
 
 const StringTableEntry* StringTable::Find(LocKey key) const noexcept {
-    if (!m_storage || key.IsEmpty() || key.Size() > kMaxKeyBytes || !key.Data()) {
+    if (!m_storage || m_storage->buckets.IsEmpty() || key.IsEmpty() || key.Size() > kMaxKeyBytes || !key.Data()) {
         return nullptr;
     }
     const uint32_t hash = static_cast<uint32_t>(Fnv1a64(key));
-    const uint32_t encoded = m_storage->buckets[m_storage->Probe(key, hash)];
-    return encoded ? &m_storage->entries[encoded - 1] : nullptr;
+    const uint32_t encoded = m_storage->buckets.Data()[m_storage->Probe(key, hash)];
+    return encoded ? &m_storage->entries.Data()[encoded - 1u] : nullptr;
 }
 
 const StringTableEntry* StringTable::EntryAt(size_t index) const noexcept {
-    return m_storage && index < m_storage->count ? &m_storage->entries[index] : nullptr;
+    return m_storage && index < m_storage->entries.Size() ? &m_storage->entries.Data()[index] : nullptr;
 }
 
 } // namespace nova::i18n

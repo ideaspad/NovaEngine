@@ -21,7 +21,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from nova_builder.manifest import diff_builds, generate_release_checklist, validate_manifest
-from nova_builder.pipeline import PipelineError, run_export_pipeline
+from nova_builder.pipeline import PipelineError, resolve_release_lock, run_export_pipeline
 from nova_builder.profiles import FEATURE_PROFILES, PLATFORM_POLICIES
 
 
@@ -39,6 +39,12 @@ def main(argv: list[str] | None = None) -> int:
         "--profile", required=True,
         help=f"FeatureProfile ({', '.join(sorted(FEATURE_PROFILES))}). Retired release-2d-minigame-* profiles emit rc=2 migration errors.",
     )
+    p_exp.add_argument(
+        "--backend", help="Graphics backend (case sensitive). Android requires GLES3 or Vulkan. "
+                          "Web, Windows and iOS default to WebGL2, D3D12 and Metal respectively.",
+    )
+    p_exp.add_argument("--native-package-dir", type=Path,
+                       help="New external directory for generated native Runtime2D candidate build inputs.")
     p_exp.add_argument("--out", type=Path, required=True)
     p_exp.add_argument("--templates", type=Path, default=REPO_ROOT / "templates")
     p_exp.add_argument("--overlay", type=Path, default=None)
@@ -49,10 +55,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_exp.add_argument(
         "--runtime-mode", metavar="runtime-2d",
-        help="Web runtime mode (default: runtime-2d). Other platforms support template export only.",
+        help="Web defaults to runtime-2d. Native targets support static Runtime2D template preparation.",
     )
     p_exp.add_argument(
-        "--web-script-profile", choices=("interpreter", "nano-aot"), default="interpreter",
+        "--web-script-profile", choices=("interpreter", "nano-aot"),
         help="Web runtime-2d script delivery profile: 'interpreter' (default full daScript interpreter) "
              "or 'nano-aot' (offline daScript AOT -> .das.cpp + libnova_das_nano.a, zero compiler frontend).",
     )
@@ -66,6 +72,10 @@ def main(argv: list[str] | None = None) -> int:
     p_val = sub.add_parser("validate", help="Validate build-manifest.json integrity & compliance gates")
     p_val.add_argument("--manifest", type=Path, required=True)
     p_val.add_argument("--strict-licenses", action="store_true")
+    for command in (p_exp, p_val):
+        command.add_argument("--toolchain-lock", type=Path, help="Canonical release toolchain lock")
+        command.add_argument("--toolchain-sha256", help="Independently approved SHA-256 of the lock")
+        command.add_argument("--toolchain-inventory", type=Path, help="Installed host inventory for toolchain verification")
 
     p_diff = sub.add_parser("diff-build", help="Compare two build manifests for reproducibility")
     p_diff.add_argument("--base", type=Path, required=True)
@@ -83,6 +93,11 @@ def main(argv: list[str] | None = None) -> int:
                 project_dir=args.project,
                 target=args.target,
                 profile=args.profile,
+                backend=args.backend,
+                native_package_dir=args.native_package_dir,
+                toolchain_lock=args.toolchain_lock,
+                toolchain_sha256=args.toolchain_sha256,
+                toolchain_inventory=args.toolchain_inventory,
                 out_dir=args.out,
                 templates_root=args.templates,
                 overlay_dir=args.overlay,
@@ -98,7 +113,23 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0
         if args.command == "validate":
-            res = validate_manifest(args.manifest, strict_licenses=args.strict_licenses)
+            versions = {}
+            inputs = (args.toolchain_lock, args.toolchain_sha256, args.toolchain_inventory)
+            if any(item is not None for item in inputs):
+                if not all(inputs):
+                    raise PipelineError("validate", "invalid_toolchain_lock", "All three toolchain arguments are required")
+                raw = args.manifest.read_bytes()
+                manifest = json.loads(raw)
+                key = manifest.get("toolchainTarget") if isinstance(manifest, dict) else None
+                if not isinstance(key, dict) or manifest.get("toolchainLockSha256") != args.toolchain_sha256:
+                    raise PipelineError("validate", "invalid_toolchain_lock", "Missing or mismatched manifest toolchain")
+                _, versions, _ = resolve_release_lock(
+                    *inputs, target=key.get("target"), backend=key.get("backendType"),
+                    profile=key.get("profile"), abi=key.get("abi"),
+                )
+            res = validate_manifest(args.manifest, strict_licenses=args.strict_licenses, **versions)
+            if any(item is not None for item in inputs) and raw != args.manifest.read_bytes():
+                raise PipelineError("validate", "manifest_changed", "Manifest changed during toolchain validation")
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0 if res["ok"] else 2
         if args.command == "diff-build":

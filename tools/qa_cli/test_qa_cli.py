@@ -19,9 +19,9 @@ FIXTURE_DIR = REPO_ROOT / "tests" / "authoring" / "fixture_project"
 if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
-from qa_core.pipeline import QaBuildError, run_headless_build
+from qa_core.pipeline import QaBuildError, _check_export_identity, _resolve_export, run_headless_build
 from nova_qa import main as qa_main
-from qa_core.runner import audit_link_map, audit_native_pe_imports, validate_png_bytes
+from qa_core.runner import audit_link_map, audit_native_pe_imports, audit_wasm_imports, validate_png_bytes
 from qa_core.session import (
     export_failure_report,
     load_project_inputs,
@@ -199,6 +199,7 @@ class TestQaCli(unittest.TestCase):
                 fail_cook=True,
             )
         self.assertEqual(ctx.exception.code, "asset_cook_failed")
+        self.assertNotIn("unrecognized arguments", ctx.exception.details.get("stderr", ""))
         self.assertFalse(out_dir.exists(), "failed asset cook must never publish out_dir")
 
     def test_negative_export_failure_blocks_publication(self) -> None:
@@ -211,6 +212,9 @@ class TestQaCli(unittest.TestCase):
                 fail_export_stage="05_plan_generate",
             )
         self.assertEqual(ctx.exception.code, "project_export_failed")
+        diagnostic = json.loads(ctx.exception.details["stderr"])
+        self.assertEqual(diagnostic["code"], "injected_mid_stage_failure")
+        self.assertEqual(diagnostic["stage"], "05_plan_generate")
         self.assertFalse(out_dir.exists(), "failed project export must never publish out_dir")
 
     def test_adr0021_retired_native_runner_and_windows_vulkan_rejected_cleanly(self) -> None:
@@ -254,7 +258,7 @@ class TestQaCli(unittest.TestCase):
         sentinel = out_dir / "keep.txt"
         sentinel.write_text("intact", encoding="utf-8")
 
-        for retired_target in ("windows", "minigame_wx", "minigame_tt", "wechat", "douyin"):
+        for retired_target in ("minigame_wx", "minigame_tt", "wechat", "douyin", "ohos", "harmonyos"):
             with self.subTest(export_target=retired_target), mock.patch("nova_qa._emit") as emit:
                 rc = qa_main([
                     "build",
@@ -284,6 +288,80 @@ class TestQaCli(unittest.TestCase):
                 self.assertEqual(payload["code"], "retired_profile_adr0020")
                 self.assertIn("ADR-0020", payload["message"])
                 self.assertEqual(sentinel.read_text(encoding="utf-8"), "intact")
+
+    def test_qa_export_forwards_concrete_backend_and_cook_profile(self) -> None:
+        for target, profile, request, backend, cook in (
+            ("web", "web-static", None, "WebGL2", "web_webgl2"),
+            ("web", "web-source", "WebGL2", "WebGL2", "web_webgl2"),
+            ("windows", "windows-static", None, "D3D12", "windows_d3d12"),
+            ("ios", "mobile", None, "Metal", "ios_metal"),
+            ("android", "mobile", "GLES3", "GLES3", "android_gles3"),
+            ("android", "mobile", "Vulkan", "Vulkan", "android_vulkan"),
+        ):
+            with self.subTest(target=target, backend=backend), mock.patch("nova_qa._emit") as emit, \
+                    mock.patch("qa_core.pipeline.verify_cooked_bundle_dir") as readback, \
+                    mock.patch("qa_core.pipeline.run_argv") as runner:
+                # Exercise orchestration only. Stop before creating any package or QA runner.
+                runner.side_effect = [(0, json.dumps({"tree": "a" * 64}), ""), (2, "", "stop at export")]
+                args = ["build", "--project", str(FIXTURE_DIR), "--out", str(self.tmp / "pub"),
+                        "--export-target", target, "--export-profile", "release-2d-" + profile]
+                if request is not None:
+                    args += ["--backend", request]
+                self.assertEqual(qa_main(args), 2)
+                self.assertEqual(emit.call_args.args[0]["code"], "project_export_failed")
+                cook_cmd, export_cmd = [call.args[0] for call in runner.call_args_list]
+                self.assertEqual(cook_cmd[cook_cmd.index("--profile") + 1], cook)
+                self.assertEqual(readback.call_args.kwargs, {"expected_profile": cook, "expected_tree": "a" * 64})
+                self.assertEqual(export_cmd[export_cmd.index("--target") + 1], target)
+                self.assertEqual(export_cmd[export_cmd.index("--backend") + 1], backend)
+                self.assertEqual(export_cmd[export_cmd.index("--profile") + 1], "release-2d-" + profile)
+                if profile == "web-static":
+                    self.assertEqual(export_cmd[export_cmd.index("--web-script-profile") + 1], "nano-aot")
+                else:
+                    self.assertNotIn("--web-script-profile", export_cmd)
+                self.assertFalse((self.tmp / "pub").exists())
+
+    def test_qa_export_mismatches_fail_before_cooking(self) -> None:
+        out = self.tmp / "pub"
+        out.mkdir()
+        sentinel = out / "existing"
+        sentinel.write_text("keep", encoding="utf-8")
+        for target, profile, options, code in (
+            ("windows", "web-static", [], "empty_target_profile_intersection"),
+            ("windows", "windows-static", ["--backend", "Vulkan"], "unsupported_backend"),
+            ("android", "mobile", [], "missing_backend"),
+            ("android", "mobile", ["--backend", "WebGL2"], "unsupported_backend"),
+            ("android", "mobile", ["--backend", "GLES3", "--cook-profile", "web_webgl2"], "cook_profile_mismatch"),
+            ("android", "mobile", ["--backend", "Vulkan", "--cook-profile", "android_gles3"], "cook_profile_mismatch"),
+            ("ios", "mobile", ["--backend", "metal"], "unsupported_backend"),
+            ("web", "web-source", ["--backend", "Auto"], "unsupported_backend"),
+        ):
+            with self.subTest(target=target, options=options), mock.patch("nova_qa._emit") as emit, \
+                    mock.patch("qa_core.pipeline.run_argv") as runner:
+                self.assertEqual(qa_main(["build", "--project", str(FIXTURE_DIR), "--out", str(out),
+                                          "--export-target", target, "--export-profile", "release-2d-" + profile,
+                                          *options]), 2)
+                self.assertEqual(emit.call_args.args[0]["code"], code)
+                runner.assert_not_called()
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    def test_project_and_actual_manifest_must_match_request(self) -> None:
+        (self.tmp / "nova.project.json").write_text('{"backend":"Vulkan"}', encoding="utf-8")
+        with self.assertRaises(QaBuildError) as conflict:
+            _resolve_export(self.tmp, "android", "release-2d-mobile", "GLES3", None)
+        self.assertEqual(conflict.exception.code, "project_target_conflict")
+        caps, _ = _resolve_export(self.tmp, "android", "release-2d-mobile", "Vulkan", "android_vulkan")
+        identity = {"target": "android", "profile": "release-2d-mobile", "buildId": "a" * 64}
+        report = {**identity, "ok": True, "backend": "Vulkan"}
+        manifest = {**identity, "capabilityTable": caps}
+        _check_export_identity(manifest, report, caps)
+        for wrong in ({"gpuBackend": "GLES3"}, {"abis": ["x64"]}, {"profile": "release-2d-web-static"}):
+            with self.subTest(wrong=wrong), self.assertRaises(QaBuildError) as mismatch:
+                _check_export_identity({**manifest, "capabilityTable": {**caps, **wrong}}, report, caps)
+            self.assertEqual(mismatch.exception.code, "export_identity_mismatch")
+        for wrong in ({"buildId": "b" * 64}, {"backend": "GLES3"}):
+            with self.subTest(wrong=wrong), self.assertRaises(QaBuildError):
+                _check_export_identity(manifest, {**report, **wrong}, caps)
 
     def test_headless_refuses_fabricated_pixels_in_qa02_and_qa03(self) -> None:
         fake_payload_qa02 = {
@@ -587,6 +665,79 @@ class TestQaCli(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(res["code"], "VersionMismatch")
         self.assertEqual(res["error"], "scene_snapshot_correlation_mismatch")
+
+    def test_audit_wasm_imports_accepts_emscripten_3156_and_rejects_graphics(self) -> None:
+        clean_imports = json.dumps([
+            {"module": "env", "name": "emscripten_memcpy_js", "kind": "function"},
+            {"module": "env", "name": "emscripten_memcpy_big", "kind": "function"},
+            {"module": "env", "name": "__handle_stack_overflow", "kind": "function"},
+            {"module": "wasi_snapshot_preview1", "name": "fd_write", "kind": "function"},
+        ])
+        with mock.patch("qa_core.runner.run_argv", return_value=(0, clean_imports, "")):
+            res = audit_wasm_imports(self.tmp / "clean.wasm", cwd=self.tmp, env={})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["unexpectedNames"], [])
+            self.assertEqual(res["unexpectedModules"], [])
+
+        bad_imports = json.dumps([
+            {"module": "env", "name": "emscripten_webgl_create_context", "kind": "function"},
+            {"module": "wasi_snapshot_preview1", "name": "fd_write", "kind": "function"},
+        ])
+        with mock.patch("qa_core.runner.run_argv", return_value=(0, bad_imports, "")):
+            res = audit_wasm_imports(self.tmp / "bad.wasm", cwd=self.tmp, env={})
+            self.assertFalse(res["ok"])
+            self.assertIn("emscripten_webgl_create_context", res["unexpectedNames"])
+
+    def test_probe08_gpu_capture_accepts_generic_non_demo_world_payload(self) -> None:
+        png = _make_valid_rgba8_png(16, 16)
+        sha = validate_png_bytes(png)["sha256"]
+        payload = {
+            "ok": True,
+            "leaks": 0,
+            "sessionId": 4201,
+            "worldEpoch": 2,
+            "deviceEpoch": 3,
+            "captureSource": "gpu_webgl2",
+            "captures": [
+                {
+                    "captureSource": "gpu_webgl2",
+                    "gpuReadback": True,
+                    "fabricatedPixels": False,
+                    "captureStatus": "captured_gpu",
+                    "adapter": "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti Direct3D11 vs_5_0 ps_5_0)",
+                    "sessionId": 4201,
+                    "worldEpoch": 2,
+                    "deviceEpoch": 3,
+                    "gpuFrameId": 1,
+                    "submittedFrameId": 1,
+                    "simTick": 12,
+                    "inputSeq": 5,
+                    "domVersion": 4,
+                    "stateHash": "0x1122334455667788",
+                    "domHitBox": {"id": "btn_attack", "rect": [2, 2, 10, 6], "visible": True, "clickable": True},
+                    "sceneSnapshot": {
+                        "sessionId": 4201,
+                        "worldEpoch": 2,
+                        "simTick": 12,
+                        "inputSeq": 5,
+                        "domVersion": 4,
+                        "stateHash": "0x1122334455667788",
+                        "entities": [{"name": "Hero", "observed": {"hp": 100, "wave": 3}}],
+                    },
+                    "pixels": {"pngHex": png.hex(), "sha256": sha},
+                },
+            ],
+        }
+        rc, summary = verify_gpu_capture_session(payload, expected_source="gpu_webgl2")
+        self.assertEqual(rc, 0, summary)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["captures"][0]["domHitBox"]["id"], "btn_attack")
+
+        payload["captures"][0]["sceneSnapshot"]["stateHash"] = "0xdeadbeefcafebabe"
+        rc_bad, bad = verify_gpu_capture_session(payload, expected_source="gpu_webgl2")
+        self.assertEqual(rc_bad, 2)
+        self.assertEqual(bad["code"], "VersionMismatch")
+        self.assertEqual(bad["error"], "scene_snapshot_correlation_mismatch")
 
 
 if __name__ == "__main__":

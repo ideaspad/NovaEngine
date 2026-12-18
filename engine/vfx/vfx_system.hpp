@@ -55,6 +55,7 @@ struct RibbonTrailBuffer {
     RibbonTrailBuffer& operator=(RibbonTrailBuffer&&) noexcept = default;
 
     [[nodiscard]] Result<void> Allocate(AllocatorContext allocator, uint32_t capacity) noexcept;
+    [[nodiscard]] Result<void> CopyFrom(const RibbonTrailBuffer& src, AllocatorContext allocator) noexcept;
     void Clear() noexcept;
     void Reset() noexcept;
     [[nodiscard]] uint64_t ComputeFingerprint(uint64_t seed = 0u) const noexcept;
@@ -137,6 +138,7 @@ struct EffectInstanceState {
     EffectInstanceHandle instanceHandle{};
     uint32_t outputIndex = 0u;
     EmitterBounds2D worldBounds{};
+    uint64_t stableOrder = 0u;
 };
 
 // Per-viewport extraction context (opaque userData decouples VFX Core from Renderer2D).
@@ -244,6 +246,7 @@ public:
 
     // Logical fact-key tracking & replay reconciliation (docs/vfx.md §4).
     [[nodiscard]] Result<void> SetInstanceLogicalKey(EffectInstanceHandle handle, uint64_t logicalKey) noexcept;
+    [[nodiscard]] Result<void> SetInstanceStableOrder(EffectInstanceHandle handle, uint64_t stableOrder) noexcept;
     [[nodiscard]] EffectInstanceHandle FindInstanceByLogicalKey(uint64_t worldKey, uint64_t logicalKey) const noexcept;
     [[nodiscard]] uint32_t ReconcileReplayInstances(uint64_t worldKey, Span<const uint64_t> activeLogicalKeys,
                                                     bool clearDisappearedParticlesAndTrails = true) noexcept;
@@ -275,6 +278,27 @@ public:
     // Pre-validates time, handles, spawn conversions, and counter overflows before mutating state.
     // Driven per simulation tick (NEVER per viewport). simSteps == 0 is a strict no-op.
     [[nodiscard]] Result<void> StepFixed(uint32_t simSteps, float fixedDt) noexcept;
+
+    // Two-phase atomic fixed-step protocol (ADR-0018 / G10):
+    // Separates fallible stepping/emission preparation from non-failing zero-alloc onCommit,
+    // guarantees active snapshot is never corrupted on failure/rollback, and enforces single publish
+    // per (worldKey, targetTick).
+    // Between prepare and commit/discard, direct instance writes fail with InvalidState.
+    // Bulk origin/trail/replay edits leave the snapshot unchanged; apply them outside this window.
+    [[nodiscard]] Result<void> StageEffectTransform(EffectInstanceHandle handle, Vec3 worldPosition,
+                                                    float worldRotation = 0.0f,
+                                                    Vec2 worldScale = Vec2(1.0f, 1.0f)) noexcept;
+    [[nodiscard]] Result<void> StageEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept;
+    [[nodiscard]] Result<void> PrepareFixedStep(uint64_t targetTick, float fixedDt) noexcept;
+    // Infallible, zero-allocation O(1) publish for non-failing onCommit. Returns false if no step is prepared.
+    bool CommitPreparedStep() noexcept;
+    // Discards staged step & transforms cleanly on rollback without mutating active snapshot.
+    void DiscardPreparedStep() noexcept;
+
+    [[nodiscard]] bool HasPreparedStep() const noexcept { return m_hasPreparedStep; }
+    [[nodiscard]] uint64_t PreparedTargetTick() const noexcept { return m_preparedTargetTick; }
+    [[nodiscard]] bool HasPublishedStepTick() const noexcept { return m_hasPublishedStepTick; }
+    [[nodiscard]] uint64_t LastPublishedStepTick() const noexcept { return m_lastPublishedStepTick; }
 
     // Pure read-only per-viewport extraction (FX-03, FX-04).
     // Never mutates simulation state, particle counts, or RNG streams.
@@ -347,6 +371,7 @@ private:
         uint64_t instanceId = 0u;
         uint64_t worldKey = 0u;
         uint64_t logicalKey = 0u;
+        uint64_t stableOrder = 0u;
         Vec3 worldPosition{};
         float worldRotation = 0.0f;
         Vec2 worldScale{1.0f, 1.0f};
@@ -363,8 +388,23 @@ private:
         EffectInstanceSlot& operator=(EffectInstanceSlot&&) noexcept = default;
     };
 
+    struct StagedTransformCmd {
+        EffectInstanceHandle handle{};
+        Vec3 worldPosition{};
+        float worldRotation = 0.0f;
+        Vec2 worldScale{1.0f, 1.0f};
+    };
+
+    struct StagedEmittingCmd {
+        EffectInstanceHandle handle{};
+        bool emitting = true;
+    };
+
     [[nodiscard]] EffectInstanceSlot* ResolveSlot(EffectInstanceHandle handle) noexcept;
     [[nodiscard]] const EffectInstanceSlot* ResolveSlot(EffectInstanceHandle handle) const noexcept;
+    [[nodiscard]] Result<void> CloneLiveToStaged() noexcept;
+    void SwapLiveAndStaged() noexcept;
+    void ReleaseStagedSlots() noexcept;
     [[nodiscard]] Result<EffectInstanceHandle> SpawnCompiledSpan(Span<const CompiledEmitter> emitters,
                                                                  uint64_t worldKey, Vec3 worldPosition,
                                                                  float worldRotation, Vec2 worldScale,
@@ -414,6 +454,25 @@ private:
     Array<DeathSubTemplate> m_deathTemplates;
     Array<FixedStepEventKey> m_seenStepEvents;
     uint32_t m_seenStepEventCursor = 0u;
+
+    // Two-phase atomic fixed-step staging state (lazily allocated on PrepareFixedStep).
+    bool m_hasPreparedStep = false;
+    uint64_t m_preparedTargetTick = 0u;
+    bool m_hasPublishedStepTick = false;
+    uint64_t m_lastPublishedStepTick = 0u;
+    uint64_t m_lastPublishedWorldKey = 0u;
+    Array<StagedTransformCmd> m_stagedTransforms;
+    Array<StagedEmittingCmd> m_stagedEmitting;
+    Array<EffectInstanceSlot> m_stagedSlots;
+    Array<DeathEventRecord> m_stagedPendingDeathEvents;
+    uint32_t m_stagedNextGeneration = 1u;
+    bool m_stagedGenerationExhausted = false;
+    uint64_t m_stagedNextInstanceId = 1u;
+    uint32_t m_stagedActiveInstanceCount = 0u;
+    uint64_t m_stagedSimulationTick = 0u;
+    CascadeCounters m_stagedCascadeCounters{};
+    SimCapabilityReport m_stagedCapabilityReport{};
+    VfxStepCostStats m_stagedStepCost{};
 };
 
 } // namespace nova::vfx

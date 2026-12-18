@@ -61,7 +61,7 @@ struct AllocatorContext {
 class IAllocator {
 public:
     virtual ~IAllocator() = default;
-    virtual void* Allocate(size_t sizeBytes, size_t alignment) noexcept = 0;
+    [[nodiscard]] virtual void* Allocate(size_t sizeBytes, size_t alignment) noexcept = 0;
     virtual bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept = 0;
     [[nodiscard]] virtual uint64_t InstanceId() const noexcept = 0;
 };
@@ -136,13 +136,15 @@ public:
     }
 
     [[nodiscard]] bool Deallocate(void* ptr, size_t sizeBytes, size_t alignment) noexcept override {
-        if (ptr == nullptr || !IsValidAlignment(alignment)) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        if (ptr == nullptr || !IsValidAlignment(alignment) ||
+            addr < sizeof(AllocationHeader) || (addr & (alignment - 1u)) != 0u) {
             m_invalidDeallocationCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        void* headerPtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(AllocationHeader));
         AllocationHeader header;
-        memcpy(&header, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ptr) - sizeof(AllocationHeader)),
-               sizeof(AllocationHeader));
+        memcpy(&header, headerPtr, sizeof(AllocationHeader));
         if (header.magic != kMagic) {
             m_invalidDeallocationCount.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -154,6 +156,13 @@ public:
         if (header.requestedSize != sizeBytes || header.requestedAlignment != alignment) {
             m_invalidDeallocationCount.fetch_add(1, std::memory_order_relaxed);
             return false;
+        }
+        // Zero header magic before freeing so stale/reused blocks cannot match
+        // kMagic. Volatile byte writes avoid aliasing UB and prevent DSE.
+        static_assert(offsetof(AllocationHeader, magic) == 0);
+        volatile unsigned char* magicBytes = static_cast<volatile unsigned char*>(headerPtr);
+        for (size_t i = 0; i < sizeof(header.magic); ++i) {
+            magicBytes[i] = 0;
         }
         free(header.baseAllocation);
         m_activeCount.fetch_sub(1, std::memory_order_relaxed);

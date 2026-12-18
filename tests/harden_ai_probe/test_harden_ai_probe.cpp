@@ -2221,6 +2221,238 @@ uint64_t TestSingleSlotFrozenDomAndCost(AllocatorContext alloc) {
     return d.value;
 }
 
+// ============================================================================
+// Group 13: Generic Runtime/World State Inspection (Zero Hardcoded Demo Fields)
+// ============================================================================
+struct GenericRuntimeWorldSource final : WorldStateSource {
+    uint64_t tick = 240u;
+    uint64_t worldKey = UINT64_C(0x0000000000040007);
+    uint64_t stateHash = UINT64_C(0x9F4A21C8B703D102);
+    uint64_t revision = 9u;
+    uint64_t inputAccepted = 18u;
+    uint64_t inputConsumed = 17u;
+    uint64_t inputLastSequence = 55u;
+    const char* lastHitId = "btn_start";
+    bool includeOptionalStats = true;
+    LocalProbe* reenterProbe = nullptr;
+    unsigned reenterAttempts = 0u;
+    unsigned reenterRejections = 0u;
+
+    ObservedField heroFields[6]{};
+    ObservedField bossFields[2]{};
+    ObservedEntity entities[3]{};
+
+    WorldSnapshotView QueryWorld() override {
+        if (reenterProbe != nullptr) {
+            const uint64_t ep = reenterProbe->Info().worldEpoch;
+            ++reenterAttempts;
+            if (!reenterProbe->InspectSceneJson({95, ep, 91001})) {
+                ++reenterRejections;
+            }
+            ++reenterAttempts;
+            if (!reenterProbe->CaptureFrameGpu({95, ep, 91002}, 64)) {
+                ++reenterRejections;
+            }
+        }
+
+        heroFields[0] = ObservedField::Int("hp", 85);
+        heroFields[1] = ObservedField::Int("big_id", INT64_C(5000000000));
+        heroFields[2] = ObservedField::Number("speed", 4.25);
+        heroFields[3] = ObservedField::Bool("alive", true);
+        heroFields[4] = ObservedField::Text("weapon", "laser\"v2");
+        heroFields[5] = ObservedField::Number("nan_metric", static_cast<double>(NAN));
+
+        bossFields[0] = ObservedField::Int("phase", 2);
+        bossFields[1] = ObservedField::Null("target");
+
+        entities[0] = {UINT64_C(0x0100000100000011), "Hero", "ally", 360.5, 1100.25, true,
+                       344.0, 1084.0, 376.0, 1116.0, {heroFields, 6u}};
+        entities[1] = {UINT64_C(0x0100000100000022), "Boss_Alpha", "enemy", 120.0, 48.0, false,
+                       0.0, 0.0, 0.0, 0.0, {bossFields, 2u}};
+        entities[2] = {UINT64_C(0x0100000100000033), {}, {}, -12.5, 0.0, false,
+                       0.0, 0.0, 0.0, 0.0, {}};
+
+        WorldSnapshotView view{};
+        view.tick = tick;
+        view.worldKey = worldKey;
+        view.stateHash = stateHash;
+        view.revision = revision;
+        view.inputAccepted = inputAccepted;
+        view.inputConsumed = inputConsumed;
+        view.inputLastSequence = inputLastSequence;
+        view.lastHitElementId = lastHitId ? StringView(lastHitId) : StringView{};
+        view.stats.aliveEntities = 3u;
+        if (includeOptionalStats) {
+            view.stats.drawCalls = Optional<uint32_t>(7u);
+            view.stats.batchBreaks = Optional<uint32_t>(2u);
+            view.stats.cpuFrameMs = Optional<double>(1.84);
+            view.stats.scriptHeapBytes = Optional<uint64_t>(65536u);
+            view.stats.deferredOverflowCount = Optional<uint32_t>(0u);
+            view.stats.droppedBacklogSeconds = Optional<double>(0.0);
+        }
+        view.entities = {entities, 3u};
+        return view;
+    }
+};
+
+struct CustomButtonSurface final : Presentation {
+    Element elements[2]{};
+    Layout Query(ViewState state) override {
+        elements[0] = {"title", "span", "Arena", 0, 0, 32, 6, true, false};
+        elements[1] = {"btn_fire", "button", "Fire", 4, 8, 12, 6, true, true};
+        return {32, 16, 1, state.revision, {elements, 2u}};
+    }
+};
+
+uint64_t TestGenericWorldInspection(AllocatorContext alloc) {
+    Digest64 d;
+
+    // 1. Generic external WorldStateSource inspection: multiple entities, typed observed fields,
+    //    real stats vs honest nulls, dynamic lastHit, zero hardcoded demo "Player"/"score"/"hit".
+    {
+        GenericRuntimeWorldSource worldSrc;
+        CustomButtonSurface domSurf;
+        MockGpuSource gpuSrc;
+        DeterministicClock clk{};
+
+        LocalProbe probe;
+        Config cfg{95, 88, BuildProfile::Development, 1, kAll, true, &domSurf, nullptr, nullptr, &gpuSrc,
+                   "build-generic-v1", {}, &DeterministicClock::Read, &clk, &worldSrc};
+        auto opened = probe.Open(alloc, cfg, 777);
+        CHECK(opened.IsOk());
+        CHECK(opened.Value().worldKey == worldSrc.worldKey);
+        CHECK(opened.Value().currentTick == 240u);
+        CHECK(probe.Player().world == 0 && probe.Player().local.raw == 0);
+
+        auto snap = probe.InspectSceneJson({95, 1, 1});
+        CHECK(snap.IsOk());
+        const char* js = snap.Value().TryCStr();
+        // Zero hardcoded demo fields!
+        CHECK(strstr(js, "\"Player\"") == nullptr);
+        CHECK(strstr(js, "\"score\"") == nullptr);
+        CHECK(strstr(js, "\"lastHit\":\"hit\"") == nullptr);
+        // Generic runtime state fields present & exact!
+        CHECK(strstr(js, "\"worldKey\":\"0x0000000000040007\"") != nullptr);
+        CHECK(strstr(js, "\"tick\":\"240\"") != nullptr);
+        CHECK(strstr(js, "\"stateHash\":\"0x9f4a21c8b703d102\"") != nullptr);
+        CHECK(strstr(js, "\"lastHit\":\"btn_start\"") != nullptr);
+        CHECK(strstr(js, "\"aliveEntities\":3") != nullptr);
+        CHECK(strstr(js, "\"drawCalls\":7") != nullptr);
+        CHECK(strstr(js, "\"batchBreaks\":2") != nullptr);
+        CHECK(strstr(js, "\"cpuFrameMs\":1.84") != nullptr);
+        CHECK(strstr(js, "\"scriptHeapBytes\":\"65536\"") != nullptr);
+        CHECK(strstr(js, "\"deferredOverflowCount\":0") != nullptr);
+        CHECK(strstr(js, "\"droppedBacklogSeconds\":0") != nullptr);
+        CHECK(strstr(js, "\"name\":\"Hero\",\"tag\":\"ally\",\"position2d\":[360.5,1100.25]") != nullptr);
+        CHECK(strstr(js, "\"aabb2d\":[344,1084,376,1116]") != nullptr);
+        CHECK(strstr(js, "\"hp\":85,\"big_id\":5000000000,\"speed\":4.25,\"alive\":true,"
+                         "\"weapon\":\"laser\\u0022v2\",\"nan_metric\":null") != nullptr);
+        CHECK(strstr(js, "\"name\":\"Boss_Alpha\",\"tag\":\"enemy\",\"position2d\":[120,48],\"aabb2d\":null,"
+                         "\"observed\":{\"phase\":2,\"target\":null}") != nullptr);
+        CHECK(strstr(js, "\"name\":null,\"tag\":null,\"position2d\":[-12.5,0],\"aabb2d\":null,\"observed\":{}") !=
+              nullptr);
+        d.Str(snap.Value().View());
+
+        // Partial stats honesty: unset Optional stats emit null.
+        worldSrc.includeOptionalStats = false;
+        worldSrc.lastHitId = nullptr;
+        auto snapNull = probe.InspectSceneJson({95, 1, 2});
+        CHECK(snapNull.IsOk());
+        const char* jsNull = snapNull.Value().TryCStr();
+        CHECK(strstr(jsNull, "\"lastHit\":null") != nullptr);
+        CHECK(strstr(jsNull, "\"drawCalls\":null,\"batchBreaks\":null,\"cpuFrameMs\":null,"
+                             "\"scriptHeapBytes\":null,\"deferredOverflowCount\":null,"
+                             "\"droppedBacklogSeconds\":null") != nullptr);
+        d.Str(snapNull.Value().View());
+
+        // External world source is read-only for mutation primitives.
+        CHECK(probe.StepHeadless({95, 1, 3}, 1).error.code == ErrorCode::UnsupportedPlatform);
+        Injection inj{241, Action::Hit};
+        CHECK(probe.InjectInput({95, 1, 4}, {&inj, 1}).Code() == ErrorCode::UnsupportedPlatform);
+        FileUpdate upd{kGameDas, kScriptFactor4};
+        CHECK(probe.HotReload({95, 1, 5}, 88, {&upd, 1}).Code() == ErrorCode::UnsupportedPlatform);
+        CHECK(probe.Destroy({95, 1, 6}, {}).Code() == ErrorCode::UnsupportedPlatform);
+
+        // GPU capture freezes submit-time external world state across in-flight mutation!
+        worldSrc.includeOptionalStats = true;
+        gpuSrc.pendingPollsBeforeReady = 1u;
+        const Request capReq{95, 1, 7};
+        CHECK(probe.CaptureFrameGpu(capReq, 720).IsOk());
+        CHECK(probe.CompleteGpuFrame(capReq).Code() == ErrorCode::InvalidState);
+
+        // Mutate external world while readback is pending.
+        worldSrc.tick = 245u;
+        worldSrc.stateHash = UINT64_C(0x1111222233334444);
+        worldSrc.inputLastSequence = 99u;
+        worldSrc.revision = 15u;
+
+        auto fr = probe.CompleteGpuFrame(capReq);
+        CHECK(fr.IsOk());
+        CHECK(fr.Value().tick == 240u && fr.Value().worldKey == worldSrc.worldKey &&
+              fr.Value().stateHash == UINT64_C(0x9F4A21C8B703D102) && fr.Value().inputSeq == 55u &&
+              fr.Value().frozenDom.valid && fr.Value().frozenDom.elements.Size() == 2u &&
+              StringView(fr.Value().frozenDom.elements.Data()[1].id) == "btn_fire");
+        d.U64(fr.Value().stateHash);
+
+        // Reentrancy guard during WorldStateSource::QueryWorld().
+        worldSrc.reenterProbe = &probe;
+        auto snapRe = probe.InspectSceneJson({95, 1, 8});
+        worldSrc.reenterProbe = nullptr;
+        CHECK(snapRe.IsOk() && worldSrc.reenterAttempts == 2u && worldSrc.reenterRejections == 2u);
+
+        // ResetWithSeed cancels in-flight capture and bumps worldEpoch cleanly.
+        gpuSrc.pendingPollsBeforeReady = 5u;
+        const unsigned cancelsBefore = gpuSrc.cancelCalls;
+        CHECK(probe.CaptureFrameGpu({95, 1, 9}, 720).IsOk());
+        CHECK(probe.ResetWithSeed({95, 1, 10}, 999).IsOk());
+        CHECK(probe.Info().worldEpoch == 2u && gpuSrc.cancelCalls == cancelsBefore + 1u);
+        CHECK(probe.Close().IsOk());
+    }
+
+    // 2. Standalone DOM hit-testing dynamically records ANY clickable element's id (no hardcoded "hit").
+    {
+        CustomButtonSurface btnSurf;
+        Harness h;
+        Config cfg{91, 77, BuildProfile::Development, 1, kAll, true, &btnSurf, nullptr, nullptr};
+        CHECK(h.probe.Open(alloc, cfg, 19).IsOk());
+        Injection clickFire{1, Action::Click, 8, 10};
+        CHECK(h.probe.InjectInput(h.Next(), {&clickFire, 1}).IsOk());
+        CHECK(h.probe.StepHeadless(h.Next(), 1).ok);
+        auto snap = h.probe.InspectSceneJson(h.Next());
+        CHECK(snap.IsOk() && strstr(snap.Value().TryCStr(), "\"lastHit\":\"btn_fire\"") != nullptr);
+        d.Str(snap.Value().View());
+    }
+
+    // 3. OOM during InspectSceneJson with external WorldStateSource leaves 0 leaks.
+    {
+        FaultInjectingAllocator faultAlloc;
+        GenericRuntimeWorldSource worldSrc;
+        LocalProbe probe;
+        Config cfg{96, 88, BuildProfile::Development, 1, kAll, true, nullptr, nullptr, nullptr, nullptr,
+                   "build-oom-gen", {}, nullptr, nullptr, &worldSrc};
+        CHECK(probe.Open(faultAlloc.Context(), cfg, 1).IsOk());
+        uint64_t reqSeq = 1;
+        unsigned ooms = 0;
+        for (uint64_t failAt = 1; failAt <= 8; ++failAt) {
+            faultAlloc.ArmFailAt(failAt);
+            auto r = probe.InspectSceneJson({96, 1, reqSeq++});
+            faultAlloc.Disarm();
+            if (r.IsOk()) {
+                break;
+            }
+            ++ooms;
+            CHECK(r.Code() == ErrorCode::OutOfMemory);
+        }
+        CHECK(ooms >= 1u);
+        CHECK(probe.InspectSceneJson({96, 1, reqSeq++}).IsOk());
+        CHECK(probe.Close().IsOk());
+        CHECK(faultAlloc.ActiveCount() == 0 && faultAlloc.ActiveBytes() == 0);
+        d.U64(ooms);
+    }
+
+    return d.value;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2236,7 +2468,7 @@ int main(int argc, char** argv) {
         const char* name;
         uint64_t hash;
     };
-    GroupEntry groups[12]{};
+    GroupEntry groups[13]{};
     unsigned count = 0;
 
     auto runGroup = [&](const char* name, uint64_t hash) {
@@ -2267,6 +2499,7 @@ int main(int argc, char** argv) {
     runGroup("oom_fault_injection", TestOomFaultInjection());
     runGroup("c23_diagnostics_readonly", TestC23DiagnosticsReadOnly(heap.Context(), emitSamples));
     runGroup("single_slot_frozen_dom_and_cost", TestSingleSlotFrozenDomAndCost(heap.Context()));
+    runGroup("generic_world_inspection", TestGenericWorldInspection(heap.Context()));
 
     const uint64_t leaks = heap.ActiveCount() + heap.ActiveBytes() +
                            heap.CrossContextDeallocationCount() + heap.InvalidDeallocationCount();

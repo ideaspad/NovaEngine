@@ -59,7 +59,7 @@ WorldManager::~WorldManager() {
         if (m_slots[i].instance) {
             ++m_slots[i].generation;
             m_slots[i].pending = {};
-            m_slots[i].pendingWorld = {};
+            m_slots[i].ClearWorldTickets();
             retired[i] = std::move(m_slots[i].instance);
         }
     }
@@ -109,13 +109,13 @@ Result<void> WorldManager::Stop(WorldKey key) {
     if (!slot) {
         return scene::Fail(ErrorCode::InvalidHandle, "old world");
     }
-    if (!slot->instance->CanReplace()) {
+    if (!slot->instance->CanRetire()) {
         return scene::Fail(ErrorCode::InvalidState, "world in use");
     }
     // Invalidate before releasing any callbacks. Generation 2^48 is a permanently retired slot.
     ++slot->generation;
     slot->pending = {};
-    slot->pendingWorld = {};
+    slot->ClearWorldTickets();
     Unique<SceneWorld> retired = std::move(slot->instance);
     return {};
 }
@@ -124,7 +124,7 @@ Result<WorldKey> WorldManager::NextReplacementKey(WorldKey current) const {
     if (!slot) {
         return scene::Fail(ErrorCode::InvalidHandle, "world");
     }
-    if (!slot->instance->CanReplace()) {
+    if (!slot->instance->CanRetire()) {
         return scene::Fail(ErrorCode::InvalidState, "replace barrier");
     }
     const WorldKey next = PackWorld(static_cast<uint16_t>(current & 0xffff), slot->generation + 1);
@@ -138,10 +138,10 @@ Result<WorldKey> WorldManager::Replace(WorldKey current, Unique<SceneWorld>& can
     if (!slot) {
         return scene::Fail(ErrorCode::InvalidHandle, "world");
     }
-    if (!slot->instance->CanReplace()) {
+    if (!slot->instance->CanRetire()) {
         return scene::Fail(ErrorCode::InvalidState, "replace barrier");
     }
-    if (!candidate || !candidate->CanReplace() || !candidate->Entities().Capacity()) {
+    if (!candidate || !candidate->CanRetire() || !candidate->Entities().Capacity()) {
         return scene::Fail(ErrorCode::InvalidArgument, "candidate");
     }
     const WorldKey next = PackWorld(static_cast<uint16_t>(current & 0xffff), slot->generation + 1);
@@ -155,7 +155,7 @@ Result<WorldKey> WorldManager::Replace(WorldKey current, Unique<SceneWorld>& can
     Unique<SceneWorld> old = std::move(slot->instance);
     ++slot->generation;
     slot->pending = {};
-    slot->pendingWorld = {};
+    slot->ClearWorldTickets();
     slot->instance = std::move(candidate);
     return next;
 }
@@ -167,8 +167,14 @@ Result<WorldTicket> WorldManager::BeginWorldRequest(WorldKey world, uint64_t ver
     if (m_request == UINT64_MAX) {
         return scene::Fail(ErrorCode::Overflow, "request");
     }
-    slot->pendingWorld = {m_session, world, ++m_request, version};
-    return slot->pendingWorld;
+    for (uint32_t i = 0; i < kMaxWorldTicketsPerSlot; ++i) {
+        if (slot->pendingWorlds[i].request == 0u) {
+            const uint64_t req = ++m_request;
+            slot->pendingWorlds[i] = {req, version};
+            return WorldTicket{m_session, world, req, version};
+        }
+    }
+    return scene::Fail(ErrorCode::OutOfCapacity, "world tickets");
 }
 Result<void> WorldManager::ValidateWorldTicket(const WorldTicket& ticket) const {
     if (ticket.session != m_session) {
@@ -178,9 +184,20 @@ Result<void> WorldManager::ValidateWorldTicket(const WorldTicket& ticket) const 
     if (!slot) {
         return scene::Fail(ErrorCode::InvalidHandle, "old world");
     }
-    const WorldTicket& expected = slot->pendingWorld;
-    if (!ticket.request || ticket.request != expected.request || ticket.world != expected.world ||
-        ticket.version != expected.version) {
+    if (!ticket.request) {
+        return scene::Fail(ErrorCode::StaleLease, "request or version");
+    }
+    bool found = false;
+    for (uint32_t i = 0; i < kMaxWorldTicketsPerSlot; ++i) {
+        const PendingWorldTicket& expected = slot->pendingWorlds[i];
+        if (expected.request == ticket.request) {
+            if (expected.version == ticket.version) {
+                found = true;
+            }
+            break;
+        }
+    }
+    if (!found) {
         return scene::Fail(ErrorCode::StaleLease, "request or version");
     }
     if (!slot->instance->CanReplace()) {
@@ -194,8 +211,45 @@ Result<void> WorldManager::ConsumeWorldTicket(const WorldTicket& ticket) {
         return valid;
     }
     Slot* slot = Match(ticket.world);
-    slot->pendingWorld = {};
+    for (uint32_t i = 0; i < kMaxWorldTicketsPerSlot; ++i) {
+        if (slot->pendingWorlds[i].request == ticket.request) {
+            slot->pendingWorlds[i] = {};
+            break;
+        }
+    }
     return {};
+}
+Result<void> WorldManager::CancelWorldTicket(const WorldTicket& ticket) {
+    if (ticket.session != m_session) {
+        return scene::Fail(ErrorCode::CrossContext, "session");
+    }
+    Slot* slot = Match(ticket.world);
+    if (!slot) {
+        return scene::Fail(ErrorCode::InvalidHandle, "old world");
+    }
+    if (!ticket.request) {
+        return scene::Fail(ErrorCode::StaleLease, "request or version");
+    }
+    for (uint32_t i = 0; i < kMaxWorldTicketsPerSlot; ++i) {
+        if (slot->pendingWorlds[i].request == ticket.request && slot->pendingWorlds[i].version == ticket.version) {
+            slot->pendingWorlds[i] = {};
+            return {};
+        }
+    }
+    return scene::Fail(ErrorCode::StaleLease, "request or version");
+}
+uint32_t WorldManager::ActiveWorldTicketCount(WorldKey world) const noexcept {
+    const Slot* slot = MatchConst(world);
+    if (!slot) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (uint32_t i = 0; i < kMaxWorldTicketsPerSlot; ++i) {
+        if (slot->pendingWorlds[i].request != 0u) {
+            ++count;
+        }
+    }
+    return count;
 }
 Result<Completion> WorldManager::Request(EntityRef ref, uint64_t version) {
     Slot* slot = Match(ref.world);
@@ -233,6 +287,38 @@ Result<void> WorldManager::Complete(Completion result) {
     slot->pending = {};
     return {};
 }
+Result<void> DeferredQueue::Reserve(AllocatorContext allocator, uint32_t pageCapacity) {
+    if (pageCapacity <= kInlineCapacity) {
+        return {};
+    }
+    if (m_size[0] || m_size[1] || !allocator.IsValid() || pageCapacity > kWorldEntityCapacityLimit) {
+        return scene::Fail(ErrorCode::InvalidArgument, "deferred capacity");
+    }
+    Array<StructuralCommand> storage(allocator);
+    if (!scene::PrepareColumn(storage, pageCapacity * 2u)) {
+        return scene::Fail(ErrorCode::OutOfMemory, "commands");
+    }
+    m_dynamic = std::move(storage);
+    m_limit = pageCapacity;
+    return {};
+}
+Result<void> DeferredQueue::Push(StructuralCommand command) {
+    if (m_size[m_write] == m_limit) {
+        return scene::Fail(ErrorCode::OutOfCapacity, "commands");
+    }
+    if (m_next == UINT64_MAX) {
+        return scene::Fail(ErrorCode::Overflow, "sequence");
+    }
+    command.sequence = ++m_next;
+    PageData(m_write)[m_size[m_write]++] = command;
+    return {};
+}
+Span<const StructuralCommand> DeferredQueue::Freeze() {
+    const Span<const StructuralCommand> batch = Pending();
+    m_write = 1 - m_write;
+    m_size[m_write] = 0;
+    return batch;
+}
 Result<void> SceneWorld::Initialize() {
     if (m_entities.Capacity()) {
         // Retry an interrupted component allocation without resetting a live tree.
@@ -244,6 +330,7 @@ Result<void> SceneWorld::Initialize() {
     auto resetPartial = [this]() noexcept {
         m_ids.Reset();
         m_tree.m_nodes.Reset();
+        m_tree.m_dirtyRoots.Reset();
         m_candidate.m_nodes.Reset();
         m_uuidBuckets.Reset();
         m_targetLinks.Reset();
@@ -252,9 +339,10 @@ Result<void> SceneWorld::Initialize() {
     };
     const uint32_t buckets = ComputeBucketCount(m_capacity);
     m_tree.m_nodes = Array<HierarchyComponent>(m_alloc);
+    m_tree.m_dirtyRoots = Array<uint32_t>(m_alloc);
     m_candidate.m_nodes = Array<HierarchyComponent>(m_alloc);
     if (!scene::PrepareColumn(m_ids, m_capacity) || !scene::PrepareColumn(m_tree.m_nodes, m_capacity) ||
-        !scene::PrepareColumn(m_candidate.m_nodes, m_capacity) ||
+        !m_tree.m_dirtyRoots.Reserve(m_capacity) || !scene::PrepareColumn(m_candidate.m_nodes, m_capacity) ||
         !scene::PrepareColumn(m_uuidBuckets, buckets, kInvalidSlot) ||
         !scene::PrepareColumn(m_targetLinks, m_capacity) ||
         !scene::PrepareColumn(m_targetBuckets, buckets, kInvalidSlot)) {
@@ -274,11 +362,158 @@ Result<void> SceneWorld::Initialize() {
         resetPartial();
         return prepared.GetError();
     }
-    time.BindAllocator(m_alloc);
     return m_attributes.Reserve(m_capacity);
 }
+Result<void> SceneWorld::Reserve2DComponents(uint32_t capacity) {
+    if (!m_entities.Capacity()) {
+        return scene::Fail(ErrorCode::InvalidState, "uninitialized world");
+    }
+    const uint32_t targetCap = capacity ? capacity : m_capacity;
+    if (targetCap > kWorldEntityCapacityLimit) {
+        return scene::Fail(ErrorCode::InvalidArgument, "component pool capacity");
+    }
+    if (!m_meta.Capacity()) {
+        Result<void> r = m_meta.Reserve(targetCap);
+        if (!r) {
+            return r;
+        }
+    }
+    if (!m_prevTransforms.Capacity()) {
+        Result<void> r = m_prevTransforms.Reserve(targetCap);
+        if (!r) {
+            return r;
+        }
+    }
+    if (!m_sprites.Capacity()) {
+        Result<void> r = m_sprites.Reserve(targetCap);
+        if (!r) {
+            return r;
+        }
+    }
+    if (!m_props.Capacity()) {
+        Result<void> r = m_props.Reserve(targetCap);
+        if (!r) {
+            return r;
+        }
+    }
+    return {};
+}
+bool SceneWorld::AnyPoolBorrowed() const noexcept {
+    return m_attributes.Borrowed() || m_meta.Borrowed() || m_prevTransforms.Borrowed() || m_sprites.Borrowed() ||
+           m_props.Borrowed();
+}
 bool SceneWorld::CanReplace() const {
-    return !m_committing && !m_stepping && !m_attributes.Borrowed();
+    return !m_committing && !m_stepping && !AnyPoolBorrowed();
+}
+void SceneWorld::RetireEntityComponents(EntityHandle h) noexcept {
+    if (m_meta.Has(h)) {
+        (void)m_meta.Remove(h);
+    }
+    if (m_prevTransforms.Has(h)) {
+        (void)m_prevTransforms.Remove(h);
+    }
+    if (m_sprites.Has(h)) {
+        (void)m_sprites.Remove(h);
+    }
+    if (m_props.Has(h)) {
+        (void)m_props.Remove(h);
+    }
+}
+namespace {
+template <class T>
+Result<void> SetOptionalComponent(ComponentPool<T>& pool, const EntityRegistry& entities, uint32_t worldCapacity,
+                                  EntityHandle h, const T& value) {
+    if (!entities.IsAlive(h)) {
+        return scene::Fail(ErrorCode::InvalidHandle, "component");
+    }
+    if (T* existing = pool.Get(h)) {
+        *existing = value;
+        return {};
+    }
+    if (!pool.Capacity()) {
+        Result<void> res = pool.Reserve(worldCapacity);
+        if (!res) {
+            return res;
+        }
+    }
+    return pool.Add(h, value);
+}
+template <class T>
+Result<void> RemoveOptionalComponent(ComponentPool<T>& pool, const EntityRegistry& entities, EntityHandle h) {
+    if (!entities.IsAlive(h)) {
+        return scene::Fail(ErrorCode::InvalidHandle, "component");
+    }
+    if (!pool.Capacity()) {
+        return scene::Fail(ErrorCode::NotFound, "component");
+    }
+    return pool.Remove(h);
+}
+} // namespace
+Result<void> SceneWorld::SetMeta(EntityHandle h, const MetaComponent& value) {
+    return SetOptionalComponent(m_meta, m_entities, m_capacity, h, value);
+}
+Result<void> SceneWorld::RemoveMeta(EntityHandle h) {
+    return RemoveOptionalComponent(m_meta, m_entities, h);
+}
+Result<void> SceneWorld::SetPrevTransform2D(EntityHandle h, const PrevTransform2DComponent& value) {
+    return SetOptionalComponent(m_prevTransforms, m_entities, m_capacity, h, value);
+}
+Result<void> SceneWorld::RemovePrevTransform2D(EntityHandle h) {
+    return RemoveOptionalComponent(m_prevTransforms, m_entities, h);
+}
+Result<void> SceneWorld::SetSprite2D(EntityHandle h, const Sprite2DComponent& value) {
+    return SetOptionalComponent(m_sprites, m_entities, m_capacity, h, value);
+}
+Result<void> SceneWorld::RemoveSprite2D(EntityHandle h) {
+    return RemoveOptionalComponent(m_sprites, m_entities, h);
+}
+Result<void> SceneWorld::SetEntityProps(EntityHandle h, const EntityPropsComponent& value) {
+    return SetOptionalComponent(m_props, m_entities, m_capacity, h, value);
+}
+Result<void> SceneWorld::RemoveEntityProps(EntityHandle h) {
+    return RemoveOptionalComponent(m_props, m_entities, h);
+}
+Result<void> SceneWorld::CapturePrevTransforms() {
+    if (!m_entities.Capacity()) {
+        return scene::Fail(ErrorCode::InvalidState, "uninitialized world");
+    }
+    // Do not publish a partial previous frame on a full pool or deferred edit.
+    if (m_prevTransforms.Borrowed()) {
+        return scene::Fail(ErrorCode::InvalidState, "previous transform borrow");
+    }
+    if (m_prevTransforms.Capacity() && m_entities.AliveCount() > m_prevTransforms.Capacity()) {
+        return scene::Fail(ErrorCode::OutOfCapacity, "previous transforms");
+    }
+    if (!m_prevTransforms.Capacity() && m_entities.AliveCount() > 0u) {
+        Result<void> res = m_prevTransforms.Reserve(m_capacity);
+        if (!res) {
+            return res;
+        }
+    }
+    const uint32_t high = m_entities.HighWaterMark();
+    for (uint32_t i = 0u; i < high; ++i) {
+        const EntityHandle h = m_entities.At(i);
+        if (!h.IsValid()) {
+            continue;
+        }
+        const HierarchyComponent* node = m_tree.Get(h);
+        if (!node) {
+            continue;
+        }
+        PrevTransform2DComponent prev{};
+        prev.local = node->local;
+        prev.worldMatrix = node->worldMatrix;
+        prev.position = {node->worldMatrix.m02, node->worldMatrix.m12};
+        if (const EntityPropsComponent* props = m_props.Get(h)) {
+            prev.rotation = props->rotation;
+        }
+        prev.valid = true;
+        Result<void> st = SetPrevTransform2D(h, prev);
+        if (!st) {
+            return st;
+        }
+    }
+    return {};
 }
 void SceneWorld::InsertUuid(EntityUUID id, uint32_t slot) noexcept {
     const uint32_t mask = static_cast<uint32_t>(m_uuidBuckets.Size() - 1u);
@@ -455,7 +690,7 @@ Result<EntityHandle> SceneWorld::Spawn(EntityUUID id, Attributes data, Transform
     return h;
 }
 Result<void> SceneWorld::SetLocal(EntityHandle h, Transform2D local) {
-    if (m_committing || (m_stepping && !time.m_inStep)) {
+    if (m_committing || (m_stepping && !m_inStep)) {
         return scene::Fail(ErrorCode::InvalidState, "transform");
     }
     return m_tree.SetLocal(h, local);
@@ -509,6 +744,7 @@ void SceneWorld::DestroySubtreeInSync(EntityHandle root, Array<EntityUUID>& outD
         }
         EraseUuid(id);
         ClearIncomingTargets(id);
+        RetireEntityComponents(current);
         (void)m_attributes.Remove(current);
         (void)m_entities.MarkPendingDestroy(current);
         (void)m_entities.CommitDestroyImmediate(current);
@@ -550,12 +786,12 @@ void SceneWorld::UpdateAttributesInSync(EntityHandle h, const Attributes& desire
     }
 }
 Result<void> SceneWorld::Enqueue(StructuralCommand command) {
-    if (m_stepping && !time.m_inStep) {
+    if (m_stepping && !m_inStep) {
         return scene::Fail(ErrorCode::InvalidState, "outside simulation");
     }
     auto queued = m_queue.Push(command);
-    if (!queued && time.m_inStep) {
-        time.m_failed = time.State().tick;
+    if (!queued && m_inStep) {
+        m_stepQueueFailed = true;
     }
     return queued;
 }
@@ -601,6 +837,7 @@ Result<void> SceneWorld::Apply(const StructuralCommand& command, Hierarchy& tree
             }
             EraseUuid(id);
             ClearIncomingTargets(id);
+            RetireEntityComponents(current);
             (void)m_attributes.Remove(current);
             (void)m_entities.MarkPendingDestroy(current);
             (void)m_entities.CommitDestroyImmediate(current);
@@ -636,7 +873,7 @@ Result<void> SceneWorld::DiscardPending() {
     return {};
 }
 Result<void> SceneWorld::CommitInternal() {
-    if (m_committing || m_attributes.Borrowed()) {
+    if (m_committing || m_dispatchingDestroy || AnyPoolBorrowed()) {
         return scene::Fail(ErrorCode::InvalidState, "recursive commit");
     }
     if (m_queue.Pending().IsEmpty()) {
@@ -657,6 +894,7 @@ Result<void> SceneWorld::CommitInternal() {
                    static_cast<size_t>(high) * sizeof(HierarchyComponent));
         }
         m_candidate.m_anyDirty = m_tree.m_anyDirty;
+        m_candidate.m_dirtyRootsFull = true;
         for (size_t i = 0; i < pending.Size(); ++i) {
             Result<void> checked = Apply(pending[i], m_candidate, true);
             if (!checked) {

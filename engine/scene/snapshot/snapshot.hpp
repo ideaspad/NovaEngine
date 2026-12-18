@@ -1,4 +1,5 @@
 #pragma once
+#include "../tick/timeline.hpp"
 #include "../world/world.hpp"
 namespace nova::scene {
 // Schema 1 uses an ordered JSON subset. Error.position is a zero-based byte offset.
@@ -47,6 +48,7 @@ struct Difference {
     uint64_t actual = 0;
 };
 using Bytes = Array<uint8_t>;
+[[nodiscard]] Result<Bytes> Canonical(const SceneWorld& world, const Timeline& timeline, AllocatorContext allocator);
 [[nodiscard]] Result<Bytes> Canonical(const SceneWorld& world, AllocatorContext allocator);
 [[nodiscard]] Result<Optional<Difference>> Compare(Span<const uint8_t> expected, Span<const uint8_t> actual);
 [[nodiscard]] Result<Bytes> RecordReplay(const InputLog& log, AllocatorContext allocator);

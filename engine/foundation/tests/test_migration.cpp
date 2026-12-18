@@ -137,19 +137,19 @@ void MigrationCapacityRoundingDifferential(TestContext& context) {
     NOVA_CHECK(context, rounded == UINT32_C(0x80000000));
     size_t bytes = 1234;
     const bool bytesOk = CheckByteSize(static_cast<size_t>(1) << 31, 4, bytes);
-    if (sizeof(size_t) == 4) {
+    if constexpr (sizeof(size_t) == 4) {
         NOVA_CHECK(context, !bytesOk);
         NOVA_CHECK(context, bytes == 1234);
     } else {
         NOVA_CHECK(context, bytesOk);
-        NOVA_CHECK(context, bytes == (static_cast<size_t>(1) << 33));
+        NOVA_CHECK(context, bytes == (UINT64_C(1) << 33));
     }
     size_t alignedBytes = 1234;
     const bool alignedOk = CheckAlignedByteSize(static_cast<size_t>(1) << 31, 4, 16, alignedBytes);
-    if (sizeof(size_t) == 4) {
+    if constexpr (sizeof(size_t) == 4) {
         NOVA_CHECK(context, !alignedOk && alignedBytes == 1234);
     } else {
-        NOVA_CHECK(context, alignedOk && alignedBytes == (static_cast<size_t>(1) << 33));
+        NOVA_CHECK(context, alignedOk && alignedBytes == (UINT64_C(1) << 33));
     }
     TestAllocator allocator;
     allocator.FailAll();

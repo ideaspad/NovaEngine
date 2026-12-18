@@ -105,8 +105,8 @@ struct JsonWriter {
             return;
         }
         const double normalized = (value == 0.0) ? 0.0 : value;
-        char buffer[48];
-        const int written = snprintf(buffer, sizeof(buffer), "%.9g", normalized);
+        char buffer[64];
+        const int written = snprintf(buffer, sizeof(buffer), "%.17g", normalized);
         if (written > 0 && static_cast<size_t>(written) < sizeof(buffer)) {
             Raw(buffer);
         } else {

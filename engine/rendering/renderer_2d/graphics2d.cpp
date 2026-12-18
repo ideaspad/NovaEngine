@@ -312,6 +312,39 @@ void Graphics2D::SetDefaultPipelines(rhi::RenderPipelineHandle instancedPipeline
     m_defaultMeshPipeline = meshPipeline;
 }
 
+void Graphics2D::SetBlendPipelines(const BlendPipelineSet2D& instancedPipelines,
+                                   const BlendPipelineSet2D& meshPipelines) noexcept {
+    m_instancedBlendPipelines = instancedPipelines;
+    m_meshBlendPipelines = meshPipelines;
+}
+
+rhi::RenderPipelineHandle Graphics2D::ResolveInstancedPipeline(rhi::RenderPipelineHandle explicitPipeline,
+                                                               uint8_t blendMode) const noexcept {
+    if (explicitPipeline.IsValid()) {
+        return explicitPipeline;
+    }
+    return m_instancedBlendPipelines.ResolveOrDefault(blendMode, m_defaultInstancedPipeline);
+}
+
+rhi::RenderPipelineHandle Graphics2D::ResolveMeshPipeline(rhi::RenderPipelineHandle explicitPipeline,
+                                                          uint8_t blendMode) const noexcept {
+    if (explicitPipeline.IsValid()) {
+        return explicitPipeline;
+    }
+    return m_meshBlendPipelines.ResolveOrDefault(blendMode, m_defaultMeshPipeline);
+}
+
+rhi::SamplerHandle Graphics2D::ResolveSampler(rhi::SamplerHandle explicitSampler,
+                                              FilterMode2D filterMode) const noexcept {
+    if (explicitSampler.IsValid()) {
+        return explicitSampler;
+    }
+    if (filterMode == FilterMode2D::Linear && m_linearSampler.IsValid()) {
+        return m_linearSampler;
+    }
+    return m_defaultSampler;
+}
+
 Result<void> Graphics2D::EnsureInitialized() const noexcept {
     if (!m_initialized) {
         return Result<void>::Failure(MakeGraphicsError(ErrorCode::InvalidState, "Graphics2D not initialized", 1));
@@ -551,10 +584,10 @@ Result<void> Graphics2D::EmitTransformedQuadAsMesh(rhi::TextureHandle texture, c
     (void)m_meshes.TryPushBack(payload);
 
     DrawItem2D item;
-    item.batchKey.pipeline = options.pipeline.IsValid() ? options.pipeline : m_defaultMeshPipeline;
+    item.batchKey.pipeline = ResolveMeshPipeline(options.pipeline, options.blendMode);
     item.batchKey.materialBindingId = options.materialBindingId;
     item.batchKey.textureBindingId = static_cast<uint32_t>(texture.value & 0xFFFFFFFFu);
-    item.batchKey.sampler = options.sampler.IsValid() ? options.sampler : m_defaultSampler;
+    item.batchKey.sampler = ResolveSampler(options.sampler, options.filterMode);
     item.batchKey.blendMode = options.blendMode;
     item.batchKey.clipStateId = CurrentClipStateId();
     item.batchKey.vertexLayout = Draw2DKind::IndexedMesh20B;
@@ -637,10 +670,10 @@ Result<void> Graphics2D::DrawImage(rhi::TextureHandle texture, Rect2 uv, Rect2 d
     (void)m_instances.TryPushBack(inst);
 
     DrawItem2D item;
-    item.batchKey.pipeline = options.pipeline.IsValid() ? options.pipeline : m_defaultInstancedPipeline;
+    item.batchKey.pipeline = ResolveInstancedPipeline(options.pipeline, options.blendMode);
     item.batchKey.materialBindingId = options.materialBindingId;
     item.batchKey.textureBindingId = 0u;
-    item.batchKey.sampler = options.sampler.IsValid() ? options.sampler : m_defaultSampler;
+    item.batchKey.sampler = ResolveSampler(options.sampler, options.filterMode);
     item.batchKey.blendMode = options.blendMode;
     item.batchKey.clipStateId = CurrentClipStateId();
     item.batchKey.vertexLayout = Draw2DKind::InstancedQuad48B;
@@ -707,12 +740,19 @@ Result<void> Graphics2D::DrawAtlasSprite(rhi::TextureHandle texture, const Atlas
 
 Result<void> Graphics2D::DrawRect(Rect2 dst, uint32_t rgba, float cornerRadius, float zDepth,
                                   const DrawSubmitOptions& options) noexcept {
+    return DrawRoundedRect(dst, rgba, cornerRadius, 0.0f, zDepth, options);
+}
+
+Result<void> Graphics2D::DrawRoundedRect(Rect2 dst, uint32_t rgba, float cornerRadius, float rotation, float zDepth,
+                                         const DrawSubmitOptions& options) noexcept {
     const Result<void> init = EnsureInitialized();
     if (init.IsErr()) {
         return init;
     }
-    if (!IsFiniteFloat2D(cornerRadius) || cornerRadius < 0.0f) {
-        return Result<void>::Failure(MakeGraphicsError(ErrorCode::InvalidArgument, "invalid cornerRadius", 1));
+    if (!IsFiniteFloat2D(dst.position.x) || !IsFiniteFloat2D(dst.position.y) || !IsFiniteFloat2D(dst.size.x) ||
+        !IsFiniteFloat2D(dst.size.y) || !IsFiniteFloat2D(cornerRadius) || cornerRadius < 0.0f ||
+        !IsFiniteFloat2D(rotation) || !IsFiniteFloat2D(zDepth)) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::InvalidArgument, "invalid DrawRoundedRect arguments", 1));
     }
     if (m_clipDepth > 0u && m_clipRectStack[m_clipDepth - 1u].empty) {
         ++m_culledCount;
@@ -720,7 +760,8 @@ Result<void> Graphics2D::DrawRect(Rect2 dst, uint32_t rgba, float cornerRadius, 
     }
 
     const Vec2 center = dst.Center();
-    const Mat3 composed = CurrentTransform().Multiply(Mat3::FromTransform2D(Transform2D::Translation(center)));
+    const Transform2D localXform = Transform2D::Translation(center).Compose(Transform2D::Rotation(rotation));
+    const Mat3 composed = CurrentTransform().Multiply(Mat3::FromTransform2D(localXform));
     const DecomposedAffine2D decomp = DecomposeAffine2D(composed);
     if (decomp.sheared) {
         ++m_shearFallbackCount;
@@ -746,8 +787,9 @@ Result<void> Graphics2D::DrawRect(Rect2 dst, uint32_t rgba, float cornerRadius, 
     inst.rotation = decomp.rotation;
     inst.zDepth = zDepth;
     inst.colorRGBA = ApplyOpacityToRGBA8(rgba, CurrentOpacity());
+    const float clampedRadius = ClampCornerRadius2D(cornerRadius, inst.sx, inst.sy);
     inst.packedFlags =
-        PackInstanceFlags(0u, ShapeType2D::SDFRect, options.blendMode, EncodeCornerRadius8_8(cornerRadius));
+        PackInstanceFlags(0u, ShapeType2D::SDFRect, options.blendMode, EncodeCornerRadius8_8(clampedRadius));
     inst.u0 = 0.0f;
     inst.v0 = 0.0f;
     inst.u1 = 1.0f;
@@ -757,10 +799,10 @@ Result<void> Graphics2D::DrawRect(Rect2 dst, uint32_t rgba, float cornerRadius, 
     (void)m_instances.TryPushBack(inst);
 
     DrawItem2D item;
-    item.batchKey.pipeline = options.pipeline.IsValid() ? options.pipeline : m_defaultInstancedPipeline;
+    item.batchKey.pipeline = ResolveInstancedPipeline(options.pipeline, options.blendMode);
     item.batchKey.materialBindingId = options.materialBindingId;
     item.batchKey.textureBindingId = 0u;
-    item.batchKey.sampler = options.sampler.IsValid() ? options.sampler : m_defaultSampler;
+    item.batchKey.sampler = ResolveSampler(options.sampler, options.filterMode);
     item.batchKey.blendMode = options.blendMode;
     item.batchKey.clipStateId = CurrentClipStateId();
     item.batchKey.vertexLayout = Draw2DKind::InstancedQuad48B;
@@ -809,8 +851,8 @@ Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const In
     const float opacity = CurrentOpacity();
     const bool applyOpacity = opacity < 1.0f;
     const uint32_t clipId = CurrentClipStateId();
-    const rhi::RenderPipelineHandle pipe = options.pipeline.IsValid() ? options.pipeline : m_defaultInstancedPipeline;
-    const rhi::SamplerHandle sampler = options.sampler.IsValid() ? options.sampler : m_defaultSampler;
+    const rhi::RenderPipelineHandle pipe = ResolveInstancedPipeline(options.pipeline, options.blendMode);
+    const rhi::SamplerHandle sampler = ResolveSampler(options.sampler, options.filterMode);
 
     for (size_t i = 0; i < instances.Size(); ++i) {
         Instance2D copy = instances[i];
@@ -940,10 +982,10 @@ Result<void> Graphics2D::DrawMesh(const Mesh2DData& mesh, int16_t sortingLayer, 
 
     const rhi::TextureHandle resolvedTexture = mesh.texture.IsValid() ? mesh.texture : m_whiteTexture;
     DrawItem2D item;
-    item.batchKey.pipeline = mesh.pipeline.IsValid() ? mesh.pipeline : m_defaultMeshPipeline;
+    item.batchKey.pipeline = ResolveMeshPipeline(mesh.pipeline, mesh.blendMode);
     item.batchKey.materialBindingId = mesh.materialBindingId;
     item.batchKey.textureBindingId = static_cast<uint32_t>(resolvedTexture.value & 0xFFFFFFFFu);
-    item.batchKey.sampler = mesh.sampler.IsValid() ? mesh.sampler : m_defaultSampler;
+    item.batchKey.sampler = ResolveSampler(mesh.sampler, FilterMode2D::Nearest);
     item.batchKey.blendMode = mesh.blendMode;
     item.batchKey.clipStateId = CurrentClipStateId();
     item.batchKey.vertexLayout = Draw2DKind::IndexedMesh20B;

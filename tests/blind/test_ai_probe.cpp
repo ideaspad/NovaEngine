@@ -220,6 +220,71 @@ bool Suite(AllocatorContext allocator, script::IScriptLanguage* language) {
     u.surface.destroyed = true;
     CHECK(u.Snapshot("\"elements\":[]"));
     u.surface.destroyed = false;
+    {
+        struct GenericWorld final : WorldStateSource {
+            ObservedField fields[3] = {
+                ObservedField::Int("hp", 75),
+                ObservedField::Bool("active", true),
+                ObservedField::Text("mode", "guard"),
+            };
+            ObservedEntity entity{};
+            uint64_t tick = 12;
+            uint64_t hash = 0x123456789abcdef0ull;
+            uint64_t seqNum = 9;
+            GenericWorld() {
+                entity.handle = 0x000000010000002aull;
+                entity.name = "Tower";
+                entity.tag = "structure";
+                entity.posX = 40.0;
+                entity.posY = 24.0;
+                entity.hasAabb = true;
+                entity.aabbMinX = 32.0;
+                entity.aabbMinY = 16.0;
+                entity.aabbMaxX = 48.0;
+                entity.aabbMaxY = 32.0;
+                entity.observed = {fields, 3};
+            }
+            WorldSnapshotView QueryWorld() override {
+                WorldSnapshotView view{};
+                view.tick = tick;
+                view.worldKey = 0x0000000000020005ull;
+                view.stateHash = hash;
+                view.revision = 4;
+                view.inputAccepted = 3;
+                view.inputConsumed = 3;
+                view.inputLastSequence = seqNum;
+                view.lastHitElementId = "btn_upgrade";
+                view.stats.aliveEntities = 1;
+                view.stats.drawCalls = Optional<uint32_t>{4u};
+                view.stats.cpuFrameMs = Optional<double>{1.25};
+                view.entities = {&entity, 1};
+                return view;
+            }
+        };
+        GenericWorld customWorld;
+        MockGpu gpu;
+        LocalProbe genericProbe;
+        Config gcfg{95, 88};
+        gcfg.gpuCapture = &gpu;
+        gcfg.worldSource = &customWorld;
+        CHECK(genericProbe.Open(allocator, gcfg, 7));
+        auto snap = genericProbe.InspectSceneJson({95, 1, 1});
+        CHECK(snap && strstr(snap.Value().TryCStr(), "\"name\":\"Tower\"") &&
+              strstr(snap.Value().TryCStr(), "\"tag\":\"structure\"") &&
+              strstr(snap.Value().TryCStr(), "\"hp\":75") &&
+              strstr(snap.Value().TryCStr(), "\"active\":true") &&
+              strstr(snap.Value().TryCStr(), "\"mode\":\"guard\"") &&
+              strstr(snap.Value().TryCStr(), "\"drawCalls\":4") &&
+              strstr(snap.Value().TryCStr(), "\"lastHit\":\"btn_upgrade\"") &&
+              !strstr(snap.Value().TryCStr(), "\"Player\"") &&
+              !strstr(snap.Value().TryCStr(), "\"score\""));
+        Request capReq{95, 1, 2};
+        CHECK(genericProbe.CaptureFrameGpu(capReq));
+        auto capFrame = genericProbe.CompleteGpuFrame(capReq);
+        CHECK(capFrame && capFrame.Value().tick == customWorld.tick &&
+              capFrame.Value().inputSeq == customWorld.seqNum &&
+              capFrame.Value().stateHash == customWorld.hash);
+    }
     puts("PASS PROBE-04");
     CHECK(p.ResetWithSeed(h.Next(), 100));
     Injection pair[] = {{1, Action::Hit}, {0, Action::Hit}};

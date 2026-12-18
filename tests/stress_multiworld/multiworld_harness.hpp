@@ -281,6 +281,7 @@ struct FullWorld {
     uint64_t sessionGen = 0u;
     uint64_t ticksAdvanced = 0u;
     uint64_t seed = 0u;
+    Unique<Timeline> timeline;
 
     // Scene entities (owned by SceneWorld inside shared WorldManager).
     EntityHandle rootEntity{};

@@ -41,6 +41,7 @@ target_include_directories(bud02_memory_attribution PRIVATE
 target_link_libraries(bud02_memory_attribution PRIVATE
     nova_foundation
     nova_scene
+    nova_asset_hydration
     nova_asset
     nova_diagnostics
     nova_renderer_2d

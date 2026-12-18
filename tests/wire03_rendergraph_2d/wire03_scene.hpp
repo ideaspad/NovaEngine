@@ -432,6 +432,19 @@ public:
                     step = m_encoder.Draw(p->vertexCount, p->instanceCount, p->firstVertex, p->firstInstance);
                     break;
                 }
+                case rhi::CommandOp::Barriers: {
+                    const auto* p = rec.TryAs<rhi::CommandBarriersPayload>();
+                    const Span<const rhi::Barrier> allBarriers = commandBuffer.Barriers();
+                    if (p == nullptr || static_cast<size_t>(p->first) > allBarriers.Size() ||
+                        static_cast<size_t>(p->count) > allBarriers.Size() - static_cast<size_t>(p->first)) {
+                        step = Result<void>::Failure(
+                            Error{ErrorCode::InternalError, StringView("Wire03.GraphEncoder"),
+                                  StringView("bad Barriers payload"), 0});
+                    } else if (p->count > 0u) {
+                        step = m_encoder.RecordBarriers(allBarriers.Subspan(p->first, p->count));
+                    }
+                    break;
+                }
                 case rhi::CommandOp::DrawIndexed: {
                     const auto* p = rec.TryAs<rhi::CommandDrawIndexedPayload>();
                     step = m_encoder.DrawIndexed(p->indexCount, p->instanceCount, p->firstIndex, p->baseVertex,
@@ -1764,11 +1777,13 @@ inline Result<void> BuildPass2CompositeFrame(const SceneResources& res, bool use
     const uint32_t kWhite = render::PackRGBA8(255u, 255u, 255u, 255u);
 
     // 1. Sample full offscreen scene_rt onto final_rt (1:1 texel aligned).
-    step = EmitTexturedQuadMesh16(graphics, res, srcTex, 0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 0.0f, 1.0f, 1.0f, kWhite);
+    // WebGL2 FBO color targets store ndcY=+1 (top) at GL v=1.0 while uploaded textures use top-row-first v=0.0,
+    // so flip V explicitly when sampling the offscreen FBO scene_rt.
+    step = EmitTexturedQuadMesh16(graphics, res, srcTex, 0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f, 1.0f, 0.0f, kWhite);
     // 2. Picture-in-Picture 1:1 cropped sample of scene_rt [16..112)x[16..112) in bottom-right [152..248) x [144..240).
     if (step.IsOk()) {
         step = EmitTexturedQuadMesh16(graphics, res, srcTex, 152.0f, 144.0f, 96.0f, 96.0f, 16.0f / 256.0f,
-                                      16.0f / 256.0f, 112.0f / 256.0f, 112.0f / 256.0f, kWhite);
+                                      1.0f - (16.0f / 256.0f), 112.0f / 256.0f, 1.0f - (112.0f / 256.0f), kWhite);
     }
 
     // 3. Hardware Scissor transparent overlay region: [28..108) x [144..224) (80x80).
@@ -1786,9 +1801,10 @@ inline Result<void> BuildPass2CompositeFrame(const SceneResources& res, bool use
     scOpts.sampler = res.nearestSampler;
     scOpts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
     if (step.IsOk()) {
-        step = graphics.DrawImage(srcTex, Rect2{Vec2(16.0f / 256.0f, 16.0f / 256.0f), Vec2(96.0f / 256.0f, 96.0f / 256.0f)},
-                                  Rect2{Vec2(20.0f, 136.0f), Vec2(96.0f, 96.0f)}, 0.0f, 0.5f,
-                                  render::PackRGBA8(255u, 112u, 224u, 128u), scOpts);
+        step = graphics.DrawImage(
+            srcTex, Rect2{Vec2(16.0f / 256.0f, 1.0f - (16.0f / 256.0f)), Vec2(96.0f / 256.0f, -(96.0f / 256.0f))},
+            Rect2{Vec2(20.0f, 136.0f), Vec2(96.0f, 96.0f)}, 0.0f, 0.5f,
+            render::PackRGBA8(255u, 112u, 224u, 128u), scOpts);
     }
     if (step.IsOk()) {
         step = graphics.DrawImage(res.atlasBTex, Rect2{Vec2(0.5f, 0.0f), Vec2(0.5f, 1.0f)},
@@ -2148,6 +2164,449 @@ inline bool RunSegmentedSecondSubmitFailureCheck(rhi::IDevice& realDev, SceneRes
 }
 
 template <class Device>
+inline bool RunG08HardwareChecks(Device& realDev, const SceneResources& res, AllocatorContext alloc,
+                                 Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>)) noexcept {
+    constexpr uint32_t kG08Size = 32u;
+    constexpr uint32_t kG08Bytes = kG08Size * kG08Size * 4u;
+
+    rhi::TextureHandle g08Rt{};
+    rhi::TextureViewHandle g08RtView{};
+    rhi::TextureHandle g08Transient{};
+    rhi::TextureViewHandle g08TransientView{};
+    rhi::BufferHandle g08Buf4k{};
+
+    rhi::TextureDesc td{};
+    td.label = StringView("Wire03.G08.RT");
+    td.dimension = rhi::TextureDimension::Dim2D;
+    td.format = rhi::Format::RGBA8Unorm;
+    td.extent = rhi::Extent3D{kG08Size, kG08Size, 1u};
+    td.mipLevels = 1u;
+    td.arrayLayers = 1u;
+    td.sampleCount = 1u;
+    td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
+
+    rhi::BufferDesc bd{};
+    bd.label = StringView("Wire03.G08.Buf4K");
+    bd.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+    bd.memory = rhi::MemoryType::CPUToGPU;
+    bd.size = 4096u;
+
+    Result<void> setup = TakeHandle(realDev.CreateTexture(td), g08Rt);
+    if (setup.IsOk()) {
+        setup = TakeHandle(realDev.CreateTextureView(g08Rt, rhi::TextureViewDesc{}), g08RtView);
+    }
+    if (setup.IsOk()) {
+        td.label = StringView("Wire03.G08.Transient");
+        setup = TakeHandle(realDev.CreateTexture(td), g08Transient);
+    }
+    if (setup.IsOk()) {
+        setup = TakeHandle(realDev.CreateTextureView(g08Transient, rhi::TextureViewDesc{}), g08TransientView);
+    }
+    if (setup.IsOk()) {
+        setup = TakeHandle(realDev.CreateBuffer(bd), g08Buf4k);
+    }
+
+    auto cleanup = [&]() noexcept {
+        (void)realDev.WaitIdle();
+        const rhi::SubmissionToken tok = realDev.LastSubmittedToken();
+        if (tok.IsValid()) {
+            (void)realDev.GetUploadRing().CollectCompleted(tok);
+        }
+        if (g08RtView.IsValid()) (void)realDev.DestroyTextureView(g08RtView);
+        if (g08Rt.IsValid()) (void)realDev.DestroyTexture(g08Rt);
+        if (g08TransientView.IsValid()) (void)realDev.DestroyTextureView(g08TransientView);
+        if (g08Transient.IsValid()) (void)realDev.DestroyTexture(g08Transient);
+        if (g08Buf4k.IsValid()) (void)realDev.DestroyBuffer(g08Buf4k);
+        realDev.CollectGarbage();
+    };
+
+    if (setup.IsErr()) {
+        cleanup();
+        return false;
+    }
+
+    struct G08FlexPass final : render::IRenderPass {
+        const char* name = "G08Pass";
+        render::PassSlot slot = render::PassSlot::PreWorld2D;
+        bool enabled = true;
+        render::PassFlags flags = render::PassFlags::None;
+        bool hasRpDesc = false;
+        render::RenderPassAttachmentDesc rpDesc{};
+        render::PassUsage uses[6]{};
+        uint32_t useCount = 0u;
+        Result<void> (*execFn)(render::RenderContext&, void*) noexcept = nullptr;
+        void* ud = nullptr;
+        mutable uint32_t execCount = 0u;
+
+        void ClearUses() noexcept { useCount = 0u; }
+        void AddUse(const render::PassUsage& u) noexcept {
+            if (useCount < 6u) uses[useCount++] = u;
+        }
+        [[nodiscard]] StringView Name() const override { return StringView(name); }
+        [[nodiscard]] render::PassSlot Slot() const override { return slot; }
+        [[nodiscard]] bool IsEnabled(const render::RenderContext&) const override { return enabled; }
+        [[nodiscard]] render::PassFlags Flags(const render::RenderContext&) const override { return flags; }
+        [[nodiscard]] bool DescribeRenderPass(const render::RenderContext&,
+                                              render::RenderPassAttachmentDesc& out) const override {
+            if (!hasRpDesc) return false;
+            out = rpDesc;
+            return true;
+        }
+        [[nodiscard]] Result<void> DescribeUses(const render::RenderContext&,
+                                                render::PassUsageList& out) const override {
+            for (uint32_t i = 0; i < useCount; ++i) {
+                const Result<void> s = out.Add(uses[i]);
+                if (s.IsErr()) return s;
+            }
+            return Result<void>::Success();
+        }
+        [[nodiscard]] Result<void> Execute(render::RenderContext& ctx) override {
+            ++execCount;
+            return execFn != nullptr ? execFn(ctx, ud) : Result<void>::Success();
+        }
+    };
+
+    uint32_t mergePhysical = 0u;
+    uint32_t unmergePhysical = 0u;
+    uint32_t mergeDiffBytes = kG08Bytes;
+    bool emptyClearOk = false;
+    bool deadCulledOk = false;
+    bool planned96Rejected = false;
+    uint32_t planned96Writes = 999u;
+    uint32_t planned96Submits = 999u;
+    bool planned48Ok = false;
+    uint32_t diagOffEdges = 999u;
+    uint32_t diagOnDemandEdges = 0u;
+    bool diagParityOk = false;
+    bool cacheHitRecheckOk = false;
+
+    // 1. Physical pass merging (ClearTargetPass + Batch2DPass) vs merge-disabled control (0-byte GPU readback diff)
+    //    + empty clear-only frame on real WebGL2 hardware.
+    {
+        Array<uint8_t> mergedPx(alloc);
+        Array<uint8_t> unmergedPx(alloc);
+        Array<uint8_t> emptyPx(alloc);
+        auto initBuf = [&](Array<uint8_t>& buf) noexcept -> bool {
+            if (!buf.Reserve(kG08Bytes)) return false;
+            for (uint32_t i = 0; i < kG08Bytes; ++i) {
+                if (!buf.TryPushBack(0u)) return false;
+            }
+            return true;
+        };
+        if (!initBuf(mergedPx) || !initBuf(unmergedPx) || !initBuf(emptyPx)) {
+            cleanup();
+            return false;
+        }
+
+        G08FlexPass clearPass;
+        clearPass.name = "G08ClearTarget";
+        clearPass.slot = render::PassSlot::PreWorld2D;
+        clearPass.flags = render::PassFlags::AllowPassMerge;
+        clearPass.hasRpDesc = true;
+        clearPass.rpDesc.colorAttachmentCount = 1u;
+        clearPass.rpDesc.colorAttachments[0].view = g08RtView;
+        clearPass.rpDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+        clearPass.rpDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+        clearPass.rpDesc.colorAttachments[0].clearValue = rhi::ColorF{0.1f, 0.2f, 0.3f, 1.0f};
+        clearPass.rpDesc.surfaceExtent = rhi::Extent2D{kG08Size, kG08Size};
+        clearPass.rpDesc.renderArea = rhi::Rect2D{0, 0, kG08Size, kG08Size};
+        clearPass.rpDesc.isEmptyClearOnly = true;
+        clearPass.AddUse(render::PassUsage::ColorAttachmentClear(g08Rt.value));
+
+        struct DrawOnlyCtx {
+            const SceneResources* res;
+        };
+        DrawOnlyCtx drawCtx{&res};
+        G08FlexPass batchPass;
+        batchPass.name = "G08Batch2D";
+        batchPass.slot = render::PassSlot::World2DTransparent;
+        batchPass.flags = render::PassFlags::AllowPassMerge;
+        batchPass.hasRpDesc = true;
+        batchPass.rpDesc = clearPass.rpDesc;
+        batchPass.rpDesc.colorAttachments[0].loadOp = rhi::LoadOp::Load;
+        batchPass.rpDesc.isEmptyClearOnly = false;
+        batchPass.AddUse(render::PassUsage::ColorAttachmentLoad(g08Rt.value));
+        batchPass.AddUse(render::PassUsage::SampledTextureRead(res.atlasATex.value));
+        batchPass.AddUse(render::PassUsage::BufferRead(res.pass1Bufs.meshVertBuf.value,
+                                                       rhi::PipelineStage::VertexInput,
+                                                       rhi::AccessFlags::VertexBufferRead));
+        batchPass.AddUse(render::PassUsage::BufferRead(res.pass1Bufs.meshIdx16Buf.value,
+                                                       rhi::PipelineStage::VertexInput,
+                                                       rhi::AccessFlags::IndexBufferRead));
+        batchPass.ud = &drawCtx;
+        batchPass.execFn = [](render::RenderContext& c, void* ud) noexcept -> Result<void> {
+            const DrawOnlyCtx* d = static_cast<const DrawOnlyCtx*>(ud);
+            rhi::ViewportRect vp{};
+            vp.x = 0.0f;
+            vp.y = 0.0f;
+            vp.width = static_cast<float>(kG08Size);
+            vp.height = static_cast<float>(kG08Size);
+            vp.minDepth = 0.0f;
+            vp.maxDepth = 1.0f;
+            Result<void> s = c.encoder->SetViewport(vp);
+            if (s.IsOk()) s = c.encoder->SetScissor(rhi::Rect2D{0, 0, kG08Size, kG08Size});
+            if (s.IsOk()) s = c.encoder->SetPipeline(d->res->meshAlphaPipeline);
+            if (s.IsOk()) s = c.encoder->SetBindGroup(0u, d->res->bgMeshA, {});
+            if (s.IsOk()) s = c.encoder->SetVertexBuffer(0u, d->res->pass1Bufs.meshVertBuf, 0u);
+            if (s.IsOk()) s = c.encoder->SetIndexBuffer(d->res->pass1Bufs.meshIdx16Buf, rhi::IndexFormat::Uint16, 0u);
+            if (s.IsOk()) s = c.encoder->DrawIndexed(6u, 1u, 0u, 0, 0u);
+            return s;
+        };
+
+        render::RenderPipeline pipe;
+        uint64_t g08Scope = 80000u;
+        bool initOk = pipe.Initialize(alloc, 8u, 64u).IsOk() && pipe.RegisterPass(&clearPass).IsOk() &&
+                      pipe.RegisterPass(&batchPass).IsOk() &&
+                      MarkTextureCopyDstInTracker(realDev, pipe.StateTracker(), res.atlasATex, g08Scope).IsOk() &&
+                      MarkBufferValidInTracker(realDev, pipe.StateTracker(), res.pass1Bufs.meshVertBuf, g08Scope).IsOk() &&
+                      MarkBufferValidInTracker(realDev, pipe.StateTracker(), res.pass1Bufs.meshIdx16Buf, g08Scope).IsOk();
+
+        auto runMergeFrame = [&](bool enableMerge, bool enableBatch, uint32_t frameIdx,
+                                 Span<uint8_t> outPixels, uint32_t& outPhys, uint32_t& outBeginRp) noexcept -> bool {
+            batchPass.enabled = enableBatch;
+            SubmitAuditDevice audit(realDev);
+            rhi::CommandEncoder enc;
+            rhi::CommandEncoderDescriptor ed{};
+            ed.arenaCapacityBytes = 64u * 1024u;
+            ed.commandLimit = 128u;
+            if (enc.Initialize(audit, alloc, ed).IsErr()) return false;
+            render::RenderContext ctx{};
+            ctx.device = &audit;
+            ctx.encoder = &enc;
+            ctx.frameIndex = frameIdx;
+            ctx.enablePassMerging = enableMerge;
+            ctx.deferStateCommit = true;
+            if (pipe.Render(ctx).IsErr()) return false;
+            rhi::CommandBuffer cb;
+            if (enc.FinishInto(cb).IsErr()) {
+                pipe.AbortFrameSubmission();
+                return false;
+            }
+            const Result<rhi::SubmissionToken> tok = audit.Submit(cb);
+            if (tok.IsErr()) {
+                pipe.AbortFrameSubmission();
+                return false;
+            }
+            if (pipe.CommitFrameSubmission(tok.Value()).IsErr()) return false;
+            if (audit.WaitIdle().IsErr()) return false;
+            (void)realDev.GetUploadRing().CollectCompleted(tok.Value());
+            outPhys = pipe.LastPlanStats().physicalPassCount;
+            outBeginRp = audit.Stats().renderPasses;
+            if (readback(realDev, g08Rt, outPixels).IsErr()) return false;
+            return MarkTextureCopySrcInTracker(pipe.StateTracker(), g08Rt, g08Scope).IsOk();
+        };
+
+        uint32_t mergedBeginRp = 0u;
+        uint32_t unmergedBeginRp = 0u;
+        uint32_t emptyPhys = 0u;
+        uint32_t emptyBeginRp = 0u;
+        if (initOk && runMergeFrame(true, true, 1u, mergedPx.AsSpan(), mergePhysical, mergedBeginRp) &&
+            runMergeFrame(false, true, 2u, unmergedPx.AsSpan(), unmergePhysical, unmergedBeginRp) &&
+            runMergeFrame(true, false, 3u, emptyPx.AsSpan(), emptyPhys, emptyBeginRp)) {
+            uint32_t diffs = 0u;
+            for (size_t i = 0; i < kG08Bytes; ++i) {
+                if (mergedPx[i] != unmergedPx[i]) ++diffs;
+            }
+            mergeDiffBytes = diffs;
+            // Clear color {0.1, 0.2, 0.3, 1.0} -> approx (26, 51, 77, 255).
+            const uint8_t r0 = emptyPx[0];
+            const uint8_t g0 = emptyPx[1];
+            const uint8_t b0 = emptyPx[2];
+            const uint8_t a0 = emptyPx[3];
+            emptyClearOk = (emptyPhys == 1u && emptyBeginRp == 1u && mergedBeginRp == 1u && unmergedBeginRp == 2u &&
+                            r0 >= 24u && r0 <= 27u && g0 >= 50u && g0 <= 52u && b0 >= 75u && b0 <= 78u && a0 == 255u);
+        }
+    }
+
+    // 2. Dead-pass culling + side-effect root preservation.
+    {
+        G08FlexPass deadPass;
+        deadPass.name = "G08DeadTransient";
+        deadPass.slot = render::PassSlot::PreWorld2D;
+        deadPass.flags = render::PassFlags::AllowCulling;
+        deadPass.AddUse(render::PassUsage::TransientColorAttachmentClear(g08Transient.value));
+
+        G08FlexPass rootPass;
+        rootPass.name = "G08RootSideEffect";
+        rootPass.slot = render::PassSlot::PresentBlit;
+        rootPass.flags = render::PassFlags::HasSideEffect;
+        rootPass.AddUse(render::PassUsage::ColorAttachmentClear(g08Rt.value));
+
+        render::RenderPipeline pipe;
+        rhi::CommandEncoder enc;
+        rhi::CommandEncoderDescriptor ed{};
+        ed.arenaCapacityBytes = 32u * 1024u;
+        if (pipe.Initialize(alloc, 8u, 32u).IsOk() && pipe.RegisterPass(&deadPass).IsOk() &&
+            pipe.RegisterPass(&rootPass).IsOk() && enc.Initialize(realDev, alloc, ed).IsOk()) {
+            render::RenderContext ctx{};
+            ctx.device = &realDev;
+            ctx.encoder = &enc;
+            ctx.enableDeadPassCulling = true;
+            if (pipe.Render(ctx).IsOk()) {
+                deadCulledOk = (deadPass.execCount == 0u && rootPass.execCount == 1u &&
+                                pipe.LastPlanStats().culledPassCount == 1u &&
+                                pipe.LastPlanStats().livePassCount == 1u);
+            }
+        }
+    }
+
+    // 3. Planned buffer upload byte-range preflight (4 KiB buffer, [0, 48) write -> [0, 96) read rejected with 0 writes/submits;
+    //    [0, 48) read succeeds and advances ContentVersion).
+    {
+        uint8_t bytes48[48]{};
+        for (size_t i = 0; i < 48u; ++i) bytes48[i] = static_cast<uint8_t>(i + 7u);
+        render::PlannedBufferUpload up48{};
+        up48.buffer = g08Buf4k;
+        up48.offset = 0u;
+        up48.bytes = Span<const rhi::u8>(bytes48, 48u);
+
+        G08FlexPass readPass;
+        readPass.name = "G08Buf4kReader";
+        readPass.slot = render::PassSlot::World2DOpaque;
+        readPass.AddUse(render::PassUsage::BufferRead(g08Buf4k.value, rhi::PipelineStage::VertexShader,
+                                                      rhi::AccessFlags::UniformRead, 0u, 96u));
+        readPass.AddUse(render::PassUsage::ColorAttachmentClear(g08Rt.value));
+
+        render::RenderPipeline pipe;
+        if (pipe.Initialize(alloc, 8u, 32u).IsOk() && pipe.RegisterPass(&readPass).IsOk()) {
+            SubmitAuditDevice audit(realDev);
+            rhi::CommandEncoder enc;
+            rhi::CommandEncoderDescriptor ed{};
+            ed.arenaCapacityBytes = 32u * 1024u;
+            rhi::CommandBuffer cb;
+            render::FrameSegmentSpec seg{0u, 1u, &enc, &cb};
+            render::RenderContext ctx{};
+            ctx.device = &audit;
+            ctx.plannedUploads = Span<const render::PlannedBufferUpload>(&up48, 1u);
+            if (enc.Initialize(audit, alloc, ed).IsOk()) {
+                render::SegmentedSubmitResult segRes{};
+                const Result<void> bad96 = pipe.ExecuteSegmentedFrame(
+                    ctx, Span<const render::FrameSegmentSpec>(&seg, 1u), nullptr, nullptr, segRes);
+                planned96Writes = audit.Stats().writeBufferCalls;
+                planned96Submits = audit.Stats().submitCalls;
+                planned96Rejected = (bad96.Code() == ErrorCode::InvalidState && planned96Writes == 0u &&
+                                     planned96Submits == 0u && readPass.execCount == 0u &&
+                                     pipe.ContentVersion(rhi::ResourceKind::Buffer, g08Buf4k.value) == 0u);
+            }
+            // Fix read range to [0, 48) -> succeeds and updates ContentVersion to 1!
+            readPass.ClearUses();
+            readPass.AddUse(render::PassUsage::BufferRead(g08Buf4k.value, rhi::PipelineStage::VertexShader,
+                                                          rhi::AccessFlags::UniformRead, 0u, 48u));
+            readPass.AddUse(render::PassUsage::ColorAttachmentClear(g08Rt.value));
+            audit.ResetStats();
+            if (enc.Initialize(audit, alloc, ed).IsOk()) {
+                render::SegmentedSubmitResult goodRes{};
+                const Result<void> ok48 = pipe.ExecuteSegmentedFrame(
+                    ctx, Span<const render::FrameSegmentSpec>(&seg, 1u), nullptr, nullptr, goodRes);
+                (void)realDev.WaitIdle();
+                if (goodRes.lastValidPrefixToken.IsValid()) {
+                    (void)realDev.GetUploadRing().CollectCompleted(goodRes.lastValidPrefixToken);
+                }
+                planned48Ok = (ok48.IsOk() && goodRes.allSucceeded && audit.Stats().writeBufferCalls == 1u &&
+                               audit.Stats().submitCalls == 1u &&
+                               pipe.ContentVersion(rhi::ResourceKind::Buffer, g08Buf4k.value) == 1u);
+            }
+        }
+    }
+
+    // 4. On-demand diagnostic edges parity + cache-hit re-verification of actual bindings.
+    {
+        struct SwapData {
+            rhi::TextureViewHandle expectedView;
+            rhi::TextureViewHandle swappedView;
+            bool swapNow;
+        };
+        SwapData sw{g08RtView, g08TransientView, false};
+
+        G08FlexPass p0;
+        p0.name = "G08DiagP0";
+        p0.slot = render::PassSlot::PreWorld2D;
+        p0.AddUse(render::PassUsage::ColorAttachmentClear(g08Rt.value));
+        p0.ud = &sw;
+        p0.execFn = [](render::RenderContext& c, void* ud) noexcept -> Result<void> {
+            const SwapData* d = static_cast<const SwapData*>(ud);
+            rhi::RenderPassColorAttachment att{};
+            att.view = d->swapNow ? d->swappedView : d->expectedView;
+            att.loadOp = rhi::LoadOp::Clear;
+            att.storeOp = rhi::StoreOp::Store;
+            rhi::RenderPassDesc rpd{};
+            rpd.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&att, 1u);
+            const Result<void> b = c.encoder->BeginRenderPass(rpd);
+            return b.IsErr() ? b : c.encoder->EndRenderPass();
+        };
+
+        G08FlexPass p1;
+        p1.name = "G08DiagP1";
+        p1.slot = render::PassSlot::World2DOpaque;
+        p1.AddUse(render::PassUsage::ColorAttachmentLoad(g08Rt.value));
+
+        render::RenderPipeline pipe;
+        rhi::CommandEncoder enc;
+        rhi::CommandEncoderDescriptor ed{};
+        ed.arenaCapacityBytes = 32u * 1024u;
+        if (pipe.Initialize(alloc, 8u, 32u).IsOk() && pipe.RegisterPass(&p0).IsOk() && pipe.RegisterPass(&p1).IsOk() &&
+            enc.Initialize(realDev, alloc, ed).IsOk()) {
+            render::RenderContext ctx{};
+            ctx.device = &realDev;
+            ctx.encoder = &enc;
+            ctx.generateDiagnosticEdges = false;
+            if (pipe.Render(ctx).IsOk()) {
+                diagOffEdges = pipe.LastPlanStats().edgeCount;
+                if (pipe.BuildDiagnosticEdges().IsOk()) {
+                    diagOnDemandEdges = pipe.LastPlanStats().edgeCount;
+                }
+            }
+            // Warm cache hit succeeds, then swapping actual binding inside Execute MUST be caught on cache hit!
+            if (enc.Initialize(realDev, alloc, ed).IsOk()) {
+                ctx.frameIndex = 1u;
+                const bool warmHit = pipe.Render(ctx).IsOk() && pipe.LastPlanStats().cacheHit;
+                sw.swapNow = true;
+                bool caughtSwap = false;
+                if (enc.Initialize(realDev, alloc, ed).IsOk()) {
+                    ctx.frameIndex = 2u;
+                    caughtSwap = (pipe.Render(ctx).Code() == ErrorCode::InvalidState &&
+                                  pipe.LastFailedPassName() == StringView("G08DiagP0"));
+                }
+                cacheHitRecheckOk = warmHit && caughtSwap;
+            }
+            // Diagnostic-edge toggle parity on intra-pass feedback loop!
+            sw.swapNow = false;
+            p1.AddUse(render::PassUsage::SampledTextureRead(g08Rt.value));
+            Result<void> rOff = Result<void>::Success();
+            Result<void> rOn = Result<void>::Success();
+            StringView pOff{};
+            StringView pOn{};
+            if (enc.Initialize(realDev, alloc, ed).IsOk()) {
+                ctx.generateDiagnosticEdges = false;
+                rOff = pipe.Render(ctx);
+                pOff = pipe.LastFailedPassName();
+            }
+            if (enc.Initialize(realDev, alloc, ed).IsOk()) {
+                ctx.generateDiagnosticEdges = true;
+                rOn = pipe.Render(ctx);
+                pOn = pipe.LastFailedPassName();
+            }
+            diagParityOk = (rOff.IsErr() && rOn.IsErr() && rOff.Code() == rOn.Code() && pOff == pOn &&
+                            pOff == StringView("G08DiagP1"));
+        }
+    }
+
+    cleanup();
+    const bool allOk = (mergePhysical == 1u && unmergePhysical == 2u && mergeDiffBytes == 0u && emptyClearOk &&
+                        deadCulledOk && planned96Rejected && planned96Writes == 0u && planned96Submits == 0u &&
+                        planned48Ok && diagOffEdges == 0u && diagOnDemandEdges >= 1u && diagParityOk &&
+                        cacheHitRecheckOk);
+    printf("wire03_g08 ok=%u mergePhysical=%u unmergePhysical=%u mergeDiffBytes=%u emptyClearOk=%u "
+           "deadCulled=%u planned96Rejected=%u planned96Writes=%u planned96Submits=%u planned48Ok=%u "
+           "diagOffEdges=%u diagOnDemandEdges=%u diagParityOk=%u cacheHitRecheckOk=%u\n",
+           allOk ? 1u : 0u, mergePhysical, unmergePhysical, mergeDiffBytes, emptyClearOk ? 1u : 0u,
+           deadCulledOk ? 1u : 0u, planned96Rejected ? 1u : 0u, planned96Writes, planned96Submits,
+           planned48Ok ? 1u : 0u, diagOffEdges, diagOnDemandEdges, diagParityOk ? 1u : 0u,
+           cacheHitRecheckOk ? 1u : 0u);
+    return allOk;
+}
+
+template <class Device>
 inline Result<void> RenderWire03Session(Device& device, AllocatorContext alloc,
                                         Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>),
                                         render::RenderClockNowNsFn clockNowNs = nullptr) noexcept {
@@ -2451,6 +2910,10 @@ inline Result<void> RenderWire03Session(Device& device, AllocatorContext alloc,
         //    invalidated final_rt rejects Load until re-cleared!
         negOk = RunSegmentedSecondSubmitFailureCheck(device, res, pipeline, pass1, pass2, pass3, alloc, clockNowNs) &&
                 negOk;
+
+        // 4b. G08 RenderCore checks: pass merge vs unmerged 0-diff + empty clear, dead-pass culling,
+        //     4 KiB / 48B planned write + 96B read preflight, diagnostic-edge toggle parity, cache-hit recheck.
+        negOk = RunG08HardwareChecks(device, res, alloc, readback) && negOk;
 
         if (!negOk) {
             step = Result<void>::Failure(

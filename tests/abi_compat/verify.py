@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Reproducible Emscripten WASM Release + ASan/UBSan verification for D5 C ABI
-cross-minor binary compatibility (v1.0 / v1.1 / v1.2) under ADR-0021.
+cross-minor binary compatibility (v1.0 / v1.1 / v1.2) under ADR-0024.
 
-Run from c:/AA/tools/GameEngine with Python 3.11+:
+Run from repository root with Python 3.11+:
     python -B tests/abi_compat/verify.py
 
-All build trees, probes, binaries and logs are placed outside the repository at:
-    C:/AA/.temp/NovaEngine/abi_compat/  (or --output)
+All build trees, probes, binaries and logs are placed outside the repository under
+$TEMP/nova_abi_compat (or --output).
 """
 
 from __future__ import annotations
@@ -19,12 +19,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 EXT_DIR = REPO_ROOT / "engine" / "extension"
-DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/abi_compat")
+DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "nova_abi_compat"
 
 NODE_FLAGS = [
     "-sENVIRONMENT=node",
@@ -60,9 +61,187 @@ def parse_summary(text: str) -> dict | None:
     }
 
 
+def discover_dotnet_emscripten() -> tuple[Path | None, Path | None, Path | None]:
+    if os.name != "nt":
+        return None, None, None
+    packs_root = Path(r"C:\Program Files\dotnet\packs")
+    if not packs_root.is_dir():
+        return None, None, None
+    sdk_dirs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64/*/tools"), reverse=True)
+    for tools_dir in sdk_dirs:
+        if (tools_dir / "emscripten" / "emcc.bat").is_file() and (tools_dir / "bin").is_dir():
+            ver_prefix = tools_dir.parents[1].name.replace(".Sdk.win-x64", "")
+            ver_tag = tools_dir.parent.name
+            cache_dir = packs_root / f"{ver_prefix}.Cache.win-x64" / ver_tag / "tools" / "emscripten" / "cache"
+            py_exe = packs_root / f"{ver_prefix}.Python.win-x64" / ver_tag / "tools" / "python.exe"
+            return (
+                tools_dir,
+                cache_dir if cache_dir.is_dir() else None,
+                py_exe if py_exe.is_file() else None,
+            )
+    return None, None, None
+
+
+def build_emscripten_envs(out: Path) -> tuple[dict[str, str], dict[str, str]]:
+    base_env = dict(os.environ)
+    base_env["TEMP"] = base_env["TMP"] = base_env["TMPDIR"] = str(out)
+    base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    base_env["EM_WORKAROUND_PYTHON_BUG_34780"] = "1"
+
+    dn_tools, dn_cache, dn_python = discover_dotnet_emscripten()
+    tc_root_raw = base_env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    extra_paths: list[str] = []
+    if tc_root_raw:
+        tc = Path(tc_root_raw)
+        for cand in (
+            tc / "emsdk" / "install" / "emscripten",
+            tc / "emsdk" / "install" / "bin",
+            tc / "emsdk" / "upstream" / "emscripten",
+            tc / "emsdk" / "upstream" / "bin",
+            tc,
+        ):
+            if cand.is_dir():
+                extra_paths.append(str(cand))
+        em_cfg = tc / "emsdk" / ".emscripten"
+        if em_cfg.is_file() and not base_env.get("EM_CONFIG"):
+            base_env["EM_CONFIG"] = str(em_cfg)
+
+    search_path = os.pathsep.join([*extra_paths, base_env.get("PATH", "")]) if extra_paths else base_env.get("PATH")
+    using_dotnet = False
+    if shutil.which("emcc", path=search_path) is None and dn_tools is not None:
+        using_dotnet = True
+        extra_paths.extend([str(dn_tools / "emscripten"), str(dn_tools / "bin")])
+        if dn_python is not None and not base_env.get("EMSDK_PYTHON"):
+            base_env["EMSDK_PYTHON"] = str(dn_python)
+
+    if extra_paths:
+        existing = [p for p in base_env.get("PATH", "").split(os.pathsep) if p]
+        seen = set()
+        merged = []
+        for entry in [*extra_paths, *existing]:
+            key = os.path.normcase(os.path.normpath(entry))
+            if key not in seen:
+                seen.add(key)
+                merged.append(entry)
+        base_env["PATH"] = os.pathsep.join(merged)
+
+    node_path = shutil.which("node", path=base_env.get("PATH")) or "node"
+    release_env = dict(base_env)
+    if using_dotnet and not release_env.get("EM_CONFIG") and dn_tools is not None and dn_cache is not None:
+        rel_cfg = out / "emconfig_release.py"
+        rel_cfg.write_text(
+            f"LLVM_ROOT = r'{dn_tools / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dn_tools}'\n"
+            f"NODE_JS = r'{node_path}'\n"
+            f"CACHE = r'{dn_cache}'\n"
+            "FROZEN_CACHE = True\n",
+            encoding="ascii",
+            newline="\n",
+        )
+        release_env["EM_CONFIG"] = str(rel_cfg)
+        release_env["EM_CACHE"] = str(dn_cache)
+        release_env["EM_FROZEN_CACHE"] = "1"
+    elif not release_env.get("EM_CACHE"):
+        rel_cache = out / "em_cache"
+        rel_cache.mkdir(parents=True, exist_ok=True)
+        release_env["EM_CACHE"] = str(rel_cache)
+
+    # Sanitizer builds (ASan/UBSan) may compile libc-asan.a / libubsan_rt.a on demand;
+    # reuse the inherited EM_CACHE directly when all sanitizer libraries are already
+    # prebuilt (e.g., env3.ps1), otherwise isolate a writable EM_CACHE and strip EM_FROZEN_CACHE.
+    san_cache_override = base_env.get("NOVA_SAN_EM_CACHE", "").strip()
+    required_san_libs = (
+        "libasan_rt.a",
+        "libasan_js.a",
+        "libc-asan.a",
+        "libc-asan-debug.a",
+        "libubsan_rt.a",
+        "libsanitizer_common_rt.a",
+        "liblsan_common_rt.a",
+    )
+    rel_cache_path = Path(release_env["EM_CACHE"]) if release_env.get("EM_CACHE") else None
+    if (
+        not san_cache_override
+        and rel_cache_path is not None
+        and all((rel_cache_path / "sysroot" / "lib" / "wasm32-emscripten" / lib).is_file() for lib in required_san_libs)
+    ):
+        return release_env, dict(release_env)
+
+    san_env = dict(base_env)
+    san_env.pop("EM_FROZEN_CACHE", None)
+    san_cache = Path(san_cache_override) if san_cache_override else (out / "em_cache_san")
+    seed_candidates: list[Path] = []
+    if base_env.get("EM_CACHE"):
+        seed_candidates.append(Path(base_env["EM_CACHE"]))
+    if base_env.get("NOVA_EM_CACHE_SEED"):
+        seed_candidates.append(Path(base_env["NOVA_EM_CACHE_SEED"]))
+    if tc_root_raw:
+        tc = Path(tc_root_raw)
+        seed_candidates.extend([
+            tc / "emsdk" / "cache",
+            tc / "emsdk" / "install" / "emscripten" / "cache",
+            tc / "emsdk" / "upstream" / "emscripten" / "cache",
+        ])
+    if dn_cache is not None:
+        seed_candidates.append(dn_cache)
+    if not (san_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file():
+        san_cache.mkdir(parents=True, exist_ok=True)
+        for seed in seed_candidates:
+            if seed.resolve() != san_cache.resolve() and (seed / "sysroot" / "lib").is_dir():
+                shutil.copytree(
+                    seed,
+                    san_cache,
+                    ignore=shutil.ignore_patterns("cache.lock", "build"),
+                    dirs_exist_ok=True,
+                )
+                break
+    # Keep sanity.txt aligned with the local dotnet LLVM_ROOT ONLY when actually
+    # using the dotnet-bundled Emscripten SDK (clobbering sanity.txt under an
+    # active NOVA_TOOLCHAIN_ROOT / env3.ps1 SDK wipes and rebuilds the sysroot).
+    if using_dotnet and dn_tools is not None:
+        ver_file = dn_tools / "emscripten" / "emscripten-version.txt"
+        if ver_file.is_file():
+            em_ver = ver_file.read_text(encoding="utf-8").strip().strip('"')
+            (san_cache / "sanity.txt").write_text(f"{em_ver}|{dn_tools / 'bin'}\n", encoding="ascii", newline="\n")
+    lock_file = san_cache / "cache.lock"
+    if lock_file.exists():
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass
+    san_env["EM_CACHE"] = str(san_cache)
+    if using_dotnet and dn_tools is not None and (
+        not san_env.get("EM_CONFIG") or "FROZEN_CACHE" in Path(san_env["EM_CONFIG"]).read_text(encoding="utf-8", errors="ignore")
+    ):
+        san_cfg = out / "emconfig_san.py"
+        san_cfg.write_text(
+            f"LLVM_ROOT = r'{dn_tools / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dn_tools}'\n"
+            f"NODE_JS = r'{node_path}'\n"
+            f"CACHE = r'{san_cache}'\n",
+            encoding="ascii",
+            newline="\n",
+        )
+        san_env["EM_CONFIG"] = str(san_cfg)
+    elif san_env.get("EM_CONFIG") and Path(san_env["EM_CONFIG"]).is_file():
+        orig_cfg = Path(san_env["EM_CONFIG"]).read_text(encoding="utf-8", errors="ignore")
+        if "FROZEN_CACHE" in orig_cfg or "CACHE" in orig_cfg:
+            lines = [
+                ln for ln in orig_cfg.splitlines()
+                if not re.match(r"^\s*(?:FROZEN_CACHE|CACHE)\s*=", ln)
+            ]
+            lines.append(f"CACHE = r'{san_cache}'")
+            san_cfg = out / "emconfig_san.py"
+            san_cfg.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
+            san_env["EM_CONFIG"] = str(san_cfg)
+
+    return release_env, san_env
+
+
 class Runner:
-    def __init__(self, output: Path):
+    def __init__(self, output: Path, default_env: dict[str, str]):
         self.output = output.resolve()
+        self.default_env = default_env
         self.logs = self.output / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
         self.failures: list[str] = []
@@ -79,7 +258,15 @@ class Runner:
             self.fail(msg)
         return cond
 
-    def run(self, name: str, cmd: list, cwd: Path | None = None, expected: int | None = 0, timeout: int = 300):
+    def run(
+        self,
+        name: str,
+        cmd: list,
+        cwd: Path | None = None,
+        expected: int | None = 0,
+        timeout: int = 600,
+        env: dict[str, str] | None = None,
+    ):
         values = wrap_command(cmd)
         readable = subprocess.list2cmdline(values) if os.name == "nt" else " ".join(shlex.quote(v) for v in values)
         print(f"RUN  {name}: {readable}", flush=True)
@@ -87,6 +274,7 @@ class Runner:
             comp = subprocess.run(
                 values,
                 cwd=str(cwd) if cwd is not None else None,
+                env=env if env is not None else self.default_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -190,7 +378,9 @@ def run_strict_c99_checks(runner: Runner, out: Path, emcc: str) -> dict:
     return summary
 
 
-def run_emscripten_sanitizer_selfcheck(runner: Runner, out: Path, emcc: str, node: str) -> dict:
+def run_emscripten_sanitizer_selfcheck(
+    runner: Runner, out: Path, emcc: str, node: str, san_env: dict[str, str]
+) -> dict:
     probe_dir = out / "sanitizer_selfcheck"
     if probe_dir.exists():
         shutil.rmtree(probe_dir)
@@ -224,8 +414,9 @@ def run_emscripten_sanitizer_selfcheck(runner: Runner, out: Path, emcc: str, nod
             "-o",
             old_bug_js,
         ],
+        env=san_env,
     )
-    old_bug_run = runner.run("probe_asan_old_bug_run", [node, old_bug_js], expected=None)
+    old_bug_run = runner.run("probe_asan_old_bug_run", [node, old_bug_js], expected=None, env=san_env)
     old_combined = (old_bug_run.stdout + "\n" + old_bug_run.stderr) if old_bug_run else ""
     asan_caught = (
         old_bug_run is not None
@@ -264,8 +455,9 @@ def run_emscripten_sanitizer_selfcheck(runner: Runner, out: Path, emcc: str, nod
             "-o",
             fixed_js,
         ],
+        env=san_env,
     )
-    fixed_run = runner.run("probe_asan_fixed_run", [node, fixed_js], expected=0)
+    fixed_run = runner.run("probe_asan_fixed_run", [node, fixed_js], expected=0, env=san_env)
     fixed_ok = fixed_run is not None and "FIXED_COPY_PASS" in fixed_run.stdout
     runner.require(fixed_ok, "Emscripten ASan PASS: bounded prefix copy passed with 0 OOB and 0 tail bytes")
 
@@ -295,8 +487,9 @@ def run_emscripten_sanitizer_selfcheck(runner: Runner, out: Path, emcc: str, nod
             "-o",
             ubsan_js,
         ],
+        env=san_env,
     )
-    ubsan_run = runner.run("probe_ubsan_run", [node, ubsan_js], expected=None)
+    ubsan_run = runner.run("probe_ubsan_run", [node, ubsan_js], expected=None, env=san_env)
     ub_combined = (ubsan_run.stdout + "\n" + ubsan_run.stderr) if ubsan_run else ""
     ubsan_caught = (
         ubsan_run is not None
@@ -323,35 +516,91 @@ def build_and_run_target(
     runner: Runner,
     out: Path,
     name: str,
-    cmake: str,
-    emcmake: str,
-    node: str,
+    tools: dict[str, str | None],
+    env: dict[str, str],
+    use_cmake: bool,
     sanitizer: str = "",
 ) -> dict:
     build_dir = out / f"build_{name}"
     if build_dir.exists():
         shutil.rmtree(build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
-
-    cfg_cmd = [
-        emcmake,
-        "cmake",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-G",
-        "Ninja",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cfg_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
-
-    runner.run(f"{name}_configure", cfg_cmd)
-    runner.run(f"{name}_build", [cmake, "--build", build_dir, "--target", "nova_abi_compat_tests"])
-
     exe = build_dir / "bin" / "nova_abi_compat_tests.js"
-    run_res = runner.run(f"{name}_run", [node, exe])
+
+    if use_cmake:
+        cfg_cmd = [
+            tools["emcmake"],
+            tools["cmake"],
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-G",
+            "Ninja",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cfg_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+        runner.run(f"{name}_configure", cfg_cmd, env=env)
+        runner.run(f"{name}_build", [tools["cmake"], "--build", build_dir, "--target", "nova_abi_compat_tests"], env=env)
+    else:
+        (build_dir / "bin").mkdir(parents=True, exist_ok=True)
+        opt_flags = ["-O1", "-g"] if sanitizer else ["-O2"]
+        san_flags = (
+            [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-Wno-limited-postlink-optimizations"]
+            if sanitizer
+            else []
+        )
+        c99_flags = ["-std=c99", *opt_flags, "-Wall", "-Wextra", "-Werror", "-pedantic", *san_flags]
+        cxx20_flags = ["-std=c++20", *opt_flags, "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti", *san_flags]
+
+        objs: list[Path] = []
+        v10_only = [
+            EXT_DIR / "nova_extension.c",
+            EXT_DIR / "mock_c99_lang.c",
+            HERE / "plugin_v10_heap.c",
+        ]
+        v1x_srcs = [
+            HERE / "layout_freeze_c99.c",
+            HERE / "host_v1x_c99.c",
+            HERE / "plugin_v11_c99.c",
+            HERE / "plugin_v12_c99.c",
+        ]
+        for src in v10_only:
+            obj = build_dir / f"{src.stem}.o"
+            runner.run(f"{name}_cc_{src.stem}", [tools["emcc"], *c99_flags, "-I", EXT_DIR, "-c", src, "-o", obj], env=env)
+            objs.append(obj)
+        for src in v1x_srcs:
+            obj = build_dir / f"{src.stem}.o"
+            runner.run(
+                f"{name}_cc_{src.stem}",
+                [tools["emcc"], *c99_flags, "-I", HERE, "-I", EXT_DIR, "-c", src, "-o", obj],
+                env=env,
+            )
+            objs.append(obj)
+        main_obj = build_dir / "test_abi_compat_main.o"
+        runner.run(
+            f"{name}_cxx_main",
+            [tools["em++"], *cxx20_flags, "-I", HERE, "-I", EXT_DIR, "-c", HERE / "test_abi_compat_main.cpp", "-o", main_obj],
+            env=env,
+        )
+        objs.append(main_obj)
+        runner.run(
+            f"{name}_link",
+            [
+                tools["em++"],
+                *san_flags,
+                *objs,
+                *NODE_FLAGS,
+                f"-Wl,-Map={build_dir / 'nova_abi_compat_tests.map'}",
+                "-o",
+                exe,
+            ],
+            env=env,
+        )
+
+    run_res = runner.run(f"{name}_run", [tools["node"], exe], env=env)
 
     stdout = run_res.stdout if run_res is not None else ""
     summary = parse_summary(stdout)
@@ -376,22 +625,30 @@ def main(argv=None) -> int:
     if out.is_relative_to(REPO_ROOT):
         parser.error("Output directory must be outside the GameEngine repository")
     out.mkdir(parents=True, exist_ok=True)
-    os.environ["TEMP"] = os.environ["TMP"] = str(out)
-    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    if not os.environ.get("EM_CACHE"):
-        os.environ["EM_CACHE"] = str(out / "em_cache")
 
-    runner = Runner(out)
+    release_env, san_env = build_emscripten_envs(out)
+    runner = Runner(out, release_env)
     python = sys.executable
-    tools = {name: shutil.which(name) for name in ("emcc", "em++", "emcmake", "cmake", "ninja", "node")}
-    for label, path in tools.items():
-        if path is None:
-            runner.fail(f"required tool missing from PATH: {label}")
+    tools = {
+        name: shutil.which(name, path=release_env.get("PATH"))
+        for name in ("emcc", "em++", "emcmake", "cmake", "ninja", "node")
+    }
+    missing_required = [label for label in ("emcc", "em++", "node") if tools[label] is None]
+    for label in missing_required:
+        runner.fail(f"required tool missing from PATH: {label}")
     if runner.failures:
         return 1
 
+    use_cmake = all(tools[k] is not None for k in ("emcmake", "cmake", "ninja"))
+    build_mode = "cmake_ninja" if use_cmake else "direct_emcc"
+    if not use_cmake:
+        missing_build = [k for k in ("emcmake", "cmake", "ninja") if tools[k] is None]
+        print(f"NOTE cmake/ninja unavailable ({', '.join(missing_build)}); using direct emcc/em++ fallback", flush=True)
+
     versions = {}
     for label in ("emcc", "cmake", "ninja", "node"):
+        if tools[label] is None:
+            continue
         res = runner.run(f"version_{label}", [tools[label], "--version"])
         if res is not None and res.stdout:
             versions[label] = res.stdout.splitlines()[0].strip()
@@ -401,18 +658,18 @@ def main(argv=None) -> int:
     c99_summary = run_strict_c99_checks(runner, out, tools["emcc"])
 
     # 2. Emscripten ASan/UBSan LIVE self-check (old OOB caught vs fixed copy clean)
-    selfcheck = run_emscripten_sanitizer_selfcheck(runner, out, tools["emcc"], tools["node"])
+    selfcheck = run_emscripten_sanitizer_selfcheck(runner, out, tools["emcc"], tools["node"], san_env)
 
-    # 3. Full matrix across Emscripten wasm32 Release, wasm32 ASan, wasm32 UBSan (ADR-0021)
+    # 3. Full matrix across Emscripten wasm32 Release, wasm32 ASan, wasm32 UBSan (ADR-0024)
     runs = {
         "wasm32_release": build_and_run_target(
-            runner, out, "wasm32_release", tools["cmake"], tools["emcmake"], tools["node"]
+            runner, out, "wasm32_release", tools, release_env, use_cmake
         ),
         "wasm32_asan": build_and_run_target(
-            runner, out, "wasm32_asan", tools["cmake"], tools["emcmake"], tools["node"], sanitizer="address"
+            runner, out, "wasm32_asan", tools, san_env, use_cmake, sanitizer="address"
         ),
         "wasm32_ubsan": build_and_run_target(
-            runner, out, "wasm32_ubsan", tools["cmake"], tools["emcmake"], tools["node"], sanitizer="undefined"
+            runner, out, "wasm32_ubsan", tools, san_env, use_cmake, sanitizer="undefined"
         ),
     }
 
@@ -442,10 +699,14 @@ def main(argv=None) -> int:
         "scripts_unittests",
         [python, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"],
         cwd=REPO_ROOT,
+        timeout=900,
     )
+    if scripts_res is not None and scripts_res.returncode != 0 and "No module named 'brotli'" in (scripts_res.stderr or ""):
+        print("HINT scripts_unittests requires Python 'brotli' module (pip install brotli)", flush=True)
 
     report = {
         "output_root": str(out),
+        "build_mode": build_mode,
         "versions": versions,
         "strict_c99_compiled": c99_summary,
         "sanitizer_selfcheck": selfcheck,

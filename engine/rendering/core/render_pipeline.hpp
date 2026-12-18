@@ -3,8 +3,10 @@
 #include "binding/binding.hpp"
 #include "commands/command_encoder.hpp"
 #include "core/pipeline_cache.hpp"
+#include "core/render_target.hpp"
 #include "core/viewport.hpp"
 #include "device/device.hpp"
+#include "device/frame_preflight.hpp"
 #include "memory/allocator.hpp"
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
@@ -110,6 +112,12 @@ enum class PlanInvalidationReason : rhi::u32 {
     AccessRangeChanged = 1u << 10,
     UsageFlagsChanged = 1u << 11,
     PreviousCompileFailed = 1u << 12,
+    MergePolicyChanged = 1u << 13,
+    CullingPolicyChanged = 1u << 14,
+    PlannedUploadsChanged = 1u << 15,
+    DirectOutputPolicyChanged = 1u << 16,
+    DiagnosticPolicyChanged = 1u << 17,
+    AttachmentTargetDescChanged = 1u << 18,
 };
 
 [[nodiscard]] constexpr PlanInvalidationReason operator|(PlanInvalidationReason a,
@@ -125,15 +133,59 @@ enum class PlanInvalidationReason : rhi::u32 {
 }
 [[nodiscard]] const char* PrimaryInvalidationReasonName(PlanInvalidationReason reasons) noexcept;
 
+enum class PassFlags : rhi::u32 {
+    None = 0u,
+    AllowCulling = 1u << 0,       // Pass has no hidden external side effects; eligible for dead-branch culling.
+    HasSideEffect = 1u << 1,      // Explicitly pinned as a graph root (never culled).
+    AllowPassMerge = 1u << 2,     // Draw-only pass: RenderPipeline owns physical BeginRenderPass/EndRenderPass.
+    Readback = 1u << 3,           // Readback/screenshot consumer (side-effect root AND cuts physical pass merge).
+    UsesStencil = 1u << 4,        // Pass reads/writes/clears stencil state (cuts merge across stencil boundaries).
+    ForceSegmentBreak = 1u << 5,  // Explicit physical render pass boundary (cuts merge).
+};
+
+[[nodiscard]] constexpr PassFlags operator|(PassFlags a, PassFlags b) noexcept {
+    return static_cast<PassFlags>(static_cast<rhi::u32>(a) | static_cast<rhi::u32>(b));
+}
+[[nodiscard]] constexpr PassFlags operator&(PassFlags a, PassFlags b) noexcept {
+    return static_cast<PassFlags>(static_cast<rhi::u32>(a) & static_cast<rhi::u32>(b));
+}
+[[nodiscard]] constexpr bool HasPassFlag(PassFlags set, PassFlags flag) noexcept {
+    return (static_cast<rhi::u32>(set) & static_cast<rhi::u32>(flag)) != 0u;
+}
+
+enum class PassMergeCutReason : rhi::u8 {
+    None = 0,               // Merged into previous physical pass
+    FirstPass,              // First live pass in graph
+    MergingDisabled,        // RenderContext::enablePassMerging == false
+    NotMergeablePass,       // Pass lacks PassFlags::AllowPassMerge or DescribeRenderPass
+    SegmentBoundary,        // Passes belong to different FrameSegmentSpec segments
+    ForceSegmentBreak,      // Pass sets PassFlags::ForceSegmentBreak
+    TargetMismatch,         // Different color/depth attachment views, counts, subresources, extents, formats or sample counts
+    SurfaceChanged,         // Direct FBO 0 vs offscreen switch or surface extent/generation change
+    SubsequentClear,        // Following pass clears attachment (cannot fold second Clear into open pass)
+    AttachmentDiscarded,    // Previous pass discarded attachment (StoreOp::Discard)
+    SampledDependency,      // Following pass samples or non-attachment-reads an attachment written by current physical pass
+    ReadbackBoundary,       // Pass has PassFlags::Readback or CopySrc/readback usage
+    StencilBoundary,        // Stencil usage/attachment state mismatch or transition boundary
+    IncompatibleBarrier,    // Required barrier cannot live inside a single physical pass
+    ResolveTargetMismatch,  // MSAA resolve target differs
+    PartialViewportClear,   // Different partial render area where clear could affect another viewport
+};
+
+[[nodiscard]] const char* PassMergeCutReasonName(PassMergeCutReason reason) noexcept;
+
 struct PassUsage {
     rhi::ResourceUse use{};
     bool isAttachment = false;
     rhi::LoadOp loadOp = rhi::LoadOp::Load;
     rhi::StoreOp storeOp = rhi::StoreOp::Store;
+    bool isTransient = false;
+    bool isReadback = false;
 
     [[nodiscard]] static PassUsage FromUse(const rhi::ResourceUse& use, bool isAttachment = false,
                                            rhi::LoadOp loadOp = rhi::LoadOp::Load,
-                                           rhi::StoreOp storeOp = rhi::StoreOp::Store) noexcept;
+                                           rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                           bool isTransient = false, bool isReadback = false) noexcept;
     [[nodiscard]] static PassUsage BufferRead(u64 handle, rhi::PipelineStage stage, rhi::AccessFlags access,
                                               u64 offset = 0, u64 sizeBytes = 0) noexcept;
     [[nodiscard]] static PassUsage BufferWrite(u64 handle, rhi::PipelineStage stage, rhi::AccessFlags access,
@@ -143,12 +195,21 @@ struct PassUsage {
                                                       u32 baseMip = 0, u32 mipCount = 1, u32 baseLayer = 0,
                                                       u32 layerCount = 1,
                                                       rhi::TextureAspect aspect = rhi::TextureAspect::Color) noexcept;
+    [[nodiscard]] static PassUsage ReadbackTextureRead(u64 textureHandle, u32 baseMip = 0, u32 mipCount = 1,
+                                                       u32 baseLayer = 0, u32 layerCount = 1,
+                                                       rhi::TextureAspect aspect = rhi::TextureAspect::Color) noexcept;
     [[nodiscard]] static PassUsage ColorAttachmentClear(u64 textureHandle,
                                                         rhi::StoreOp storeOp = rhi::StoreOp::Store,
                                                         u32 baseMip = 0, u32 baseLayer = 0) noexcept;
     [[nodiscard]] static PassUsage ColorAttachmentLoad(u64 textureHandle,
                                                        rhi::StoreOp storeOp = rhi::StoreOp::Store,
                                                        u32 baseMip = 0, u32 baseLayer = 0) noexcept;
+    [[nodiscard]] static PassUsage TransientColorAttachmentClear(u64 textureHandle,
+                                                                 rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                                                 u32 baseMip = 0, u32 baseLayer = 0) noexcept;
+    [[nodiscard]] static PassUsage TransientColorAttachmentLoad(u64 textureHandle,
+                                                                rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                                                u32 baseMip = 0, u32 baseLayer = 0) noexcept;
     [[nodiscard]] static PassUsage DepthAttachmentClear(u64 textureHandle,
                                                         rhi::StoreOp storeOp = rhi::StoreOp::Store,
                                                         u32 baseMip = 0, u32 baseLayer = 0) noexcept;
@@ -175,6 +236,29 @@ private:
     Array<PassUsage> m_entries;
 };
 
+struct PlannedBufferUpload {
+    rhi::BufferHandle buffer{};
+    rhi::u64 offset = 0;
+    Span<const rhi::u8> bytes{};
+    // Writes execute at segment entry, in nondecreasing segment order.
+    u32 segmentIndex = 0;
+    // Identifies the consumer for exclusive-upload culling, not a mid-segment write.
+    u32 beforePassIndex = 0;
+    bool exclusiveToPass = false;
+};
+
+struct RenderPassAttachmentDesc {
+    rhi::RenderPassColorAttachment colorAttachments[rhi::kMaxRenderPassColorAttachments]{};
+    u32 colorAttachmentCount = 0;
+    bool hasDepthStencil = false;
+    rhi::RenderPassDepthStencilAttachment depthStencil{};
+    bool targetsDefaultFramebuffer = false;
+    rhi::Extent2D surfaceExtent{0, 0};
+    rhi::Rect2D renderArea{0, 0, 0, 0};
+    bool usesStencil = false;
+    bool isEmptyClearOnly = false;
+};
+
 using RenderClockNowNsFn = rhi::u64 (*)(void* userData) noexcept;
 
 struct RenderContext {
@@ -196,6 +280,30 @@ struct RenderContext {
     bool deferStateCommit = false;
     // Optional caller-managed resource version stamp; changes trigger plan recompilation.
     rhi::u32 resourceVersionHint = 0;
+    // Ordered candidate buffer uploads pre-validated before any device write (RFC-0013 §07).
+    // Only ExecuteSegmentedFrame can flush uploads. Render requires deferred submission
+    // and caller-confirmed writes. External completed writes belong in the initial tracker.
+    Span<const PlannedBufferUpload> plannedUploads{};
+    bool autoFlushPlannedUploads = true;
+    // Graph compilation toggles (preserving merge-disabled and diagnostic-disabled controls).
+    bool enableDeadPassCulling = true;
+    bool enablePassMerging = true;
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    bool generateDiagnosticEdges = false;
+#else
+    bool generateDiagnosticEdges = true;
+#endif
+    // Optional non-virtual whole-frame preflight handle (DeviceBase::GetPreflightHandle()).
+    // When valid, ExecuteSegmentedFrame validates all segments & planned uploads before any WriteBuffer/Submit.
+    rhi::DevicePreflightHandle preflightHandle{};
+    // Safe direct FBO 0 output route inputs (RFC-0013 sec.04 / sec.07).
+    bool allowDirectDefaultFramebuffer = false;
+    bool hasReadback = false;
+    bool hasPostProcess = false;
+    bool requiresRollbackIsolation = false;
+    bool hostBlitActive = false;
+    rhi::Extent2D defaultFramebufferExtent{0, 0};
+    rhi::u32 surfaceGeneration = 0;
 };
 
 class IRenderPass {
@@ -206,6 +314,16 @@ public:
     [[nodiscard]] virtual bool IsEnabled(const RenderContext& context) const {
         (void)context;
         return true;
+    }
+    [[nodiscard]] virtual PassFlags Flags(const RenderContext& context) const {
+        (void)context;
+        return PassFlags::None;
+    }
+    [[nodiscard]] virtual bool DescribeRenderPass(const RenderContext& context,
+                                                  RenderPassAttachmentDesc& outDesc) const {
+        (void)context;
+        (void)outDesc;
+        return false;
     }
     [[nodiscard]] virtual Result<void> DescribeUses(const RenderContext& context, PassUsageList& out) const = 0;
     [[nodiscard]] virtual Result<void> Execute(RenderContext& context) = 0;
@@ -234,7 +352,9 @@ struct ResourceLifetimeEntry {
     bool written = false;
     bool read = false;
     bool isOffscreenAttachment = false;
+    bool isTransient = false;
     rhi::u64 estimatedBytes = 0;
+    rhi::u64 contentVersion = 0;
 };
 
 struct CompiledPassInfo {
@@ -245,22 +365,52 @@ struct CompiledPassInfo {
     u32 usageCount = 0;
     u32 barrierStart = 0;
     u32 barrierCount = 0;
+    PassFlags flags = PassFlags::None;
+    u32 physicalPassIndex = 0;
+    u32 segmentIndex = 0;
+    bool culled = false;
+    bool graphOwnedRenderPass = false;
+    PassMergeCutReason cutReasonFromPrevious = PassMergeCutReason::FirstPass;
+};
+
+struct PhysicalPassInfo {
+    u32 firstLogicalPass = 0;
+    u32 logicalPassCount = 0;
+    u32 segmentIndex = 0;
+    bool graphOwnedRenderPass = false;
+    bool targetsDefaultFramebuffer = false;
+    rhi::RenderPassColorAttachment colorAttachments[rhi::kMaxRenderPassColorAttachments]{};
+    u32 colorAttachmentCount = 0;
+    bool hasDepthStencil = false;
+    rhi::RenderPassDepthStencilAttachment depthStencil{};
+    u32 barrierStart = 0;
+    u32 barrierCount = 0;
+    PassMergeCutReason cutReasonFromPrevious = PassMergeCutReason::FirstPass;
 };
 
 struct FramePlanStats {
     rhi::u32 frameIndex = 0;
     rhi::u32 deviceEpoch = 0;
     u32 enabledPassCount = 0;
+    u32 livePassCount = 0;
+    u32 culledPassCount = 0;
+    u32 physicalPassCount = 0;
+    u32 mergedPassCount = 0;
     u32 declaredUseCount = 0;
     u32 edgeCount = 0;
     u32 rawBarrierCount = 0;
     u32 barrierCount = 0;
     u32 resourceCount = 0;
+    u32 plannedUploadCount = 0;
+    u32 skippedPlannedUploadCount = 0;
     rhi::u64 offscreenTexturePeakBytes = 0;
     rhi::u64 compileDurationNs = 0;
     bool compileDurationAvailable = false;
+    bool diagnosticEdgesGenerated = false;
     bool cacheHit = false;
     PlanInvalidationReason invalidationReasons = PlanInvalidationReason::None;
+    OutputTargetRoute outputRoute = OutputTargetRoute::ManagedOffscreenTarget;
+    DirectOutputBlocker directOutputBlockers = DirectOutputBlocker::None;
     rhi::u64 cacheHitCount = 0;
     rhi::u64 cacheMissCount = 0;
     rhi::u64 recompileCount = 0;
@@ -289,6 +439,8 @@ struct SegmentedSubmitResult {
     u32 totalSegments = 0;
     u32 succeededSegments = 0;
     u32 failedSegmentIndex = UINT32_MAX;
+    u32 succeededPlannedUploads = 0;
+    u32 failedPlannedUploadIndex = UINT32_MAX;
     rhi::SubmissionToken lastValidPrefixToken{};
     bool allSucceeded = false;
     bool presented = false;
@@ -296,18 +448,19 @@ struct SegmentedSubmitResult {
 };
 
 // Ordered PassSlot RenderGraph scheduler.
-// 1. Freezes enabled passes in (PassSlot, registrationSequence) order and collects
-//    DescribeUses exactly once per enabled pass.
-// 2. Compiles intersecting subresource/byte-range dependency edges (RAW/WAR/WAW),
-//    first/last resource lifetimes, content validity, and merged barriers for ALL
-//    passes before any pass executes or writes to the device.
-// 3. Reuses pass order, dependency graph, and pre-reserved scratch arrays when
-//    structural inputs match, while always re-verifying live handle generations/epochs
-//    and recomputing barriers from the tracker's actual committed state.
-// 4. Reverse-checks actual encoded views, subresources, buffer ranges, dynamic
-//    offsets, and attachment Load/Store ops against declarations.
-// 5. Supports separated compile/record/submit and segmented submission with
-//    prefix-token retention and C07-01 partial-execution target invalidation.
+// 1. Freezes enabled passes in (PassSlot, registrationSequence) order, validates planned
+//    write ranges (rejecting empty/OOB/overflow writes before any device write), and
+//    collects DescribeUses exactly once per enabled pass.
+// 2. Validates mandatory intra-pass conflicts/aliases on ALL enabled passes, then culls
+//    provably dead transient-only branches (never culling side-effect outputs), tracks
+//    first/last lifetimes, conditionally merges compatible AllowPassMerge raster passes
+//    (preserving empty-frame clear and merge-disabled control), and compiles barriers.
+// 3. Generates full RAW/WAR/WAW diagnostic edges on demand via generateDiagnosticEdges
+//    or BuildDiagnosticEdges(), guaranteeing identical rejection when disabled.
+// 4. Reuses structural plan on cache hit with zero steady-state allocations while ALWAYS
+//    re-verifying live handle epochs/generations, actual bindings, and initial tracker state.
+// 5. Updates committed content versions ONLY on successful submit prefix and invalidates
+//    partially executed targets on segmented failure.
 class RenderPipeline {
 public:
     RenderPipeline() noexcept = default;
@@ -330,6 +483,8 @@ public:
                                                      SegmentPreSubmitFn preSubmit, void* preSubmitUserData,
                                                      SegmentedSubmitResult& outResult) noexcept;
 
+    // Generates full RAW/WAR/WAW diagnostic edges on demand for the last compiled frame plan.
+    [[nodiscard]] Result<void> BuildDiagnosticEdges() noexcept;
     void InvalidatePlanCache() noexcept;
 
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
@@ -341,12 +496,17 @@ public:
     [[nodiscard]] StringView LastFailedPassName() const noexcept { return m_lastFailedPassName; }
     [[nodiscard]] const RenderFailureInfo& LastFailure() const noexcept { return m_lastFailure; }
     [[nodiscard]] const FramePlanStats& LastPlanStats() const noexcept { return m_lastPlanStats; }
+    [[nodiscard]] const OutputTargetDecision& LastOutputDecision() const noexcept { return m_lastOutputDecision; }
     [[nodiscard]] Span<const CompiledPassInfo> CompiledPasses() const noexcept { return m_cachedPasses.AsSpan(); }
+    [[nodiscard]] Span<const PhysicalPassInfo> CompiledPhysicalPasses() const noexcept {
+        return m_compiledPhysicalPasses.AsSpan();
+    }
     [[nodiscard]] Span<const PassDependencyEdge> CompiledEdges() const noexcept { return m_cachedEdges.AsSpan(); }
     [[nodiscard]] Span<const ResourceLifetimeEntry> CompiledLifetimes() const noexcept {
         return m_cachedLifetimes.AsSpan();
     }
     [[nodiscard]] Span<const rhi::Barrier> CompiledBarriers() const noexcept { return m_compiledBarriers.AsSpan(); }
+    [[nodiscard]] rhi::u64 ContentVersion(rhi::ResourceKind kind, rhi::u64 handle) const noexcept;
     [[nodiscard]] rhi::u32 RenderCount() const noexcept { return m_renderCount; }
     [[nodiscard]] rhi::u32 AbortedCount() const noexcept { return m_abortedCount; }
     [[nodiscard]] rhi::ResourceStateTracker& StateTracker() noexcept { return m_tracker; }
@@ -367,6 +527,36 @@ private:
         rhi::u32 textureMipLevels = 1;
         rhi::u32 textureArrayLayers = 1;
         rhi::u32 sampleCount = 1;
+    };
+
+    struct FrozenUploadEntry {
+        rhi::BufferHandle buffer{};
+        rhi::u64 offset = 0;
+        rhi::u64 sizeBytes = 0;
+        u32 segmentIndex = 0;
+        u32 beforePassIndex = 0;
+        bool exclusiveToPass = false;
+        bool live = true;
+    };
+
+    struct FrozenPassAttachEntry {
+        bool hasDesc = false;
+        RenderPassAttachmentDesc desc{};
+        rhi::u64 colorTextures[rhi::kMaxRenderPassColorAttachments]{};
+        rhi::SubresourceRange colorRanges[rhi::kMaxRenderPassColorAttachments]{};
+        rhi::Extent3D colorExtents[rhi::kMaxRenderPassColorAttachments]{};
+        rhi::Format colorFormats[rhi::kMaxRenderPassColorAttachments]{};
+        rhi::u32 colorSamples[rhi::kMaxRenderPassColorAttachments]{};
+        rhi::u64 depthTexture = 0;
+        rhi::SubresourceRange depthRange{};
+        rhi::Format depthFormat = rhi::Format::Undefined;
+        rhi::u32 depthSamples = 1;
+    };
+
+    struct ResourceVersionEntry {
+        rhi::ResourceKind kind = rhi::ResourceKind::Texture;
+        rhi::u64 handle = 0;
+        rhi::u64 committedVersion = 0;
     };
 
     struct ViewportSnapshot {
@@ -397,34 +587,56 @@ private:
                                         rhi::u64 resourceHandle) noexcept;
     [[nodiscard]] Result<void> FreezeAndValidateInputs(const RenderContext& context,
                                                        rhi::ResourceStateTracker& tracker,
+                                                       Span<const FrameSegmentSpec> segments,
                                                        ViewportSnapshot& outViewport,
+                                                       OutputTargetDecision& outOutputDecision,
                                                        u32& outFailedPassOrdinal, IRenderPass*& outFailedPass,
                                                        rhi::ResourceKind& outFailedKind,
                                                        rhi::u64& outFailedHandle) noexcept;
+    [[nodiscard]] Result<void> ValidateIntraPassConflicts(u32& outFailedPassOrdinal, IRenderPass*& outFailedPass,
+                                                          rhi::ResourceKind& outFailedKind,
+                                                          rhi::u64& outFailedHandle) const noexcept;
     [[nodiscard]] PlanInvalidationReason ClassifyCacheInvalidation(const RenderContext& context,
                                                                    const ViewportSnapshot& viewport) const noexcept;
-    [[nodiscard]] Result<void> BuildDependencyGraph(u32& outFailedPassOrdinal, IRenderPass*& outFailedPass,
-                                                    rhi::ResourceKind& outFailedKind,
-                                                    rhi::u64& outFailedHandle,
-                                                    rhi::u64& outOffscreenPeakBytes) noexcept;
+    [[nodiscard]] Result<void> CompileCullingAndLifetimes(const RenderContext& context,
+                                                          u32& outLivePassCount, u32& outCulledPassCount,
+                                                          u32& outSkippedUploadCount,
+                                                          rhi::u64& outOffscreenPeakBytes) noexcept;
+    [[nodiscard]] Result<void> MaterializeDiagnosticEdges(const Array<CompiledPassInfo>& passes,
+                                                          const Array<FrozenUseEntry>& uses,
+                                                          Array<PassDependencyEdge>& outEdges) noexcept;
     [[nodiscard]] Result<void> CompileTrackersAndBarriers(const RenderContext& context,
                                                           rhi::ResourceStateTracker& tracker,
                                                           u32& outRawBarrierCount,
                                                           u32& outFailedPassOrdinal, IRenderPass*& outFailedPass,
                                                           rhi::ResourceKind& outFailedKind,
                                                           rhi::u64& outFailedHandle) noexcept;
-    [[nodiscard]] Result<void> CompileFrame(const RenderContext& context,
-                                            rhi::ResourceStateTracker& tracker) noexcept;
+    [[nodiscard]] Result<void> BuildPhysicalPasses(const RenderContext& context,
+                                                   u32& outMergedPassCount) noexcept;
+    [[nodiscard]] Result<void> CompileFrame(const RenderContext& context, rhi::ResourceStateTracker& tracker,
+                                            Span<const FrameSegmentSpec> segments) noexcept;
     [[nodiscard]] Result<void> RecordPassRange(RenderContext& context, rhi::ResourceStateTracker& tracker,
                                                u32 firstPassIndex, u32 passCount) noexcept;
+    struct ActiveBindGroupState {
+        rhi::BindGroupHandle groups[rhi::kEncoderMaxBindGroups]{};
+        bool valid[rhi::kEncoderMaxBindGroups]{};
+        rhi::u64 dynamicOffsets[rhi::kEncoderMaxBindGroups][rhi::kMaxDynamicOffsets]{};
+        rhi::u32 dynamicOffsetCount[rhi::kEncoderMaxBindGroups]{};
+    };
+
     [[nodiscard]] Result<void> VerifyPassEncodedAccesses(const RenderContext& context, u32 passIndex,
                                                          size_t usageStart, size_t streamByteStart,
+                                                         bool graphOwnedRenderPass,
+                                                         ActiveBindGroupState& activeBindGroups,
                                                          rhi::ResourceKind& outFailedKind,
                                                          rhi::u64& outFailedHandle) const noexcept;
     [[nodiscard]] bool EnsureResourceRegistered(const RenderContext& context, rhi::ResourceStateTracker& tracker,
                                                 const FrozenUseEntry& entry) noexcept;
     void InvalidateTargetsInTracker(rhi::ResourceStateTracker& tracker,
                                     const rhi::CommandBuffer& failedCommandBuffer) noexcept;
+    void AdvanceCommittedContentVersion(rhi::ResourceKind kind, rhi::u64 handle) noexcept;
+    void CommitContentVersionsForPassRange(u32 firstPassIndex, u32 passCount) noexcept;
+    void CommitContentVersionsForUploads(u32 uploadCount) noexcept;
 
     AllocatorContext m_allocator{};
     Array<PassEntry> m_passes;
@@ -435,14 +647,24 @@ private:
     Array<CompiledPassInfo> m_scratchPasses;
     PassUsageList m_scratchPassUses;
     Array<FrozenUseEntry> m_scratchUses;
+    Array<FrozenUploadEntry> m_scratchUploads;
+    Array<FrozenPassAttachEntry> m_scratchAttachments;
     Array<PassDependencyEdge> m_scratchEdges;
     Array<ResourceLifetimeEntry> m_scratchLifetimes;
     Array<rhi::Barrier> m_scratchMergedBarriers;
     Array<rhi::Barrier> m_compiledBarriers;
+    Array<rhi::Barrier> m_physicalBarriers;
+    Array<PhysicalPassInfo> m_compiledPhysicalPasses;
+    Array<uint8_t> m_scratchLiveMask;
+    Array<rhi::PlannedSegmentDesc> m_scratchPreflightSegments;
+    Array<rhi::PlannedUploadDesc> m_scratchPreflightUploads;
+    Array<ResourceVersionEntry> m_committedVersions;
 
-    // Cached structural plan (pass order, frozen declarations, dependency graph, lifetimes).
+    // Cached structural plan (pass order, frozen declarations, culling, lifetimes, optional edges).
     Array<CompiledPassInfo> m_cachedPasses;
     Array<FrozenUseEntry> m_cachedUses;
+    Array<FrozenUploadEntry> m_cachedUploads;
+    Array<FrozenPassAttachEntry> m_cachedAttachments;
     Array<PassDependencyEdge> m_cachedEdges;
     Array<ResourceLifetimeEntry> m_cachedLifetimes;
     ViewportSnapshot m_cachedViewport{};
@@ -453,7 +675,21 @@ private:
     rhi::u32 m_cachedResourceVersionHint = 0;
     rhi::u64 m_cachedRegistrationRevision = 0;
     rhi::u64 m_cachedOffscreenPeakBytes = 0;
+    u32 m_cachedLivePassCount = 0;
+    u32 m_cachedCulledPassCount = 0;
+    u32 m_cachedSkippedUploadCount = 0;
+    bool m_cachedEnableDeadPassCulling = true;
+    bool m_cachedEnablePassMerging = true;
+    bool m_cachedGenerateDiagnosticEdges = false;
+    bool m_cachedAllowDirectDefaultFramebuffer = false;
+    bool m_cachedHasReadback = false;
+    bool m_cachedHasPostProcess = false;
+    bool m_cachedRequiresRollbackIsolation = false;
+    bool m_cachedHostBlitActive = false;
+    rhi::Extent2D m_cachedDefaultFramebufferExtent{0, 0};
+    rhi::u32 m_cachedSurfaceGeneration = 0;
     bool m_hasValidCachedPlan = false;
+    bool m_diagnosticEdgesValid = false;
     bool m_lastCompileFailed = false;
 
     rhi::u64 m_registrationRevision = 0;
@@ -471,6 +707,7 @@ private:
     StringView m_lastFailedPassName{};
     RenderFailureInfo m_lastFailure{};
     FramePlanStats m_lastPlanStats{};
+    OutputTargetDecision m_lastOutputDecision{};
     bool m_initialized = false;
 };
 

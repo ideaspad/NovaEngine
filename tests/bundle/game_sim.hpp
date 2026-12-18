@@ -8,6 +8,7 @@
 #include <foundation.hpp>
 
 #include "input.hpp"
+#include "tick/timeline.hpp"
 #include "world/world.hpp"
 
 namespace nova::bundle_test {
@@ -77,7 +78,7 @@ public:
     [[nodiscard]] bool HasPlayer() const noexcept { return m_player.raw != 0; }
 
 private:
-    static void OnStage(void* context, Stage stage) noexcept;
+    static void OnStage(void* context, SceneStage stage) noexcept;
     void FixedUpdate() noexcept;
     void UpdatePlayerTransform() noexcept;
 
@@ -86,6 +87,7 @@ private:
     GameState m_state{};
     WorldKey m_worldKey = 0;
     Unique<SceneWorld> m_world;
+    Unique<Timeline> m_timeline;
     EntityHandle m_player{};
     input::InputRouter m_router;
     input::DeviceId m_keys{};

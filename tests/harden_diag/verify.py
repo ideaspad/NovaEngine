@@ -5,6 +5,7 @@ Run from GameEngine root with Python 3.11+:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ ALLOWED_WASM_IMPORTS = {
     "exit",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",
@@ -47,17 +49,24 @@ def require(cond: bool, detail: str) -> None:
 
 def build_env(out: Path) -> tuple[dict, str]:
     path_parts = []
-    tc_root = os.environ.get("NOVA_TOOLCHAIN_ROOT", "")
+    tc_root = os.environ.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    if not tc_root:
+        home_tc = Path.home() / ".nova_toolchains"
+        if (home_tc / "emsdk" / "install" / "emscripten").is_dir() or (home_tc / "emsdk" / "upstream" / "emscripten").is_dir():
+            tc_root = str(home_tc)
     candidates = [
         "F:/emsdk/upstream/emscripten",
         "F:/emsdk/upstream/bin",
+        r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools\emscripten",
+        r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools\bin",
     ]
     if tc_root:
         candidates = [
-            str(Path(tc_root) / "emsdk/upstream/emscripten"),
-            str(Path(tc_root) / "emsdk/upstream/bin"),
             str(Path(tc_root) / "emsdk/install/emscripten"),
             str(Path(tc_root) / "emsdk/install/bin"),
+            str(Path(tc_root) / "emsdk/upstream/emscripten"),
+            str(Path(tc_root) / "emsdk/upstream/bin"),
+            str(Path(tc_root) / "bin"),
             *candidates,
         ]
     for candidate in candidates:
@@ -66,14 +75,70 @@ def build_env(out: Path) -> tuple[dict, str]:
     existing_path = os.environ.get("PATH", "")
     full_path = os.pathsep.join([*path_parts, existing_path]) if path_parts else existing_path
     env = dict(os.environ, PATH=full_path, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
-    if not env.get("EM_CACHE"):
+    tc_emsdk = Path(tc_root) / "emsdk" if tc_root else None
+    tc_install = tc_emsdk / "install" if tc_emsdk else None
+    tc_cache = tc_emsdk / "cache" if tc_emsdk else None
+    dn_base = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+    dn_cache = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+    dn_py = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
+    if not env.get("EM_CONFIG") and tc_install and (tc_install / "emscripten" / "em++.bat").is_file():
+        em_cache = out / "em_cache"
+        em_cache.mkdir(parents=True, exist_ok=True)
+        if tc_cache and tc_cache.is_dir() and not (em_cache / "sysroot_install.stamp").exists():
+            shutil.copytree(
+                tc_cache,
+                em_cache,
+                ignore=shutil.ignore_patterns("build", "*.lock"),
+                dirs_exist_ok=True,
+            )
+            sanity_file = em_cache / "sanity.txt"
+            if sanity_file.is_file():
+                sanity_file.write_text(f"3.1.56|{tc_install / 'bin'}\n", encoding="ascii")
+        node_exe = shutil.which("node", path=full_path) or r"C:\Program Files\nodejs\node.exe"
+        em_cfg = out / "emconfig.py"
+        em_cfg.write_text(
+            f"LLVM_ROOT = r'{tc_install / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{tc_install}'\n"
+            f"NODE_JS = r'{node_exe}'\n"
+            f"CACHE = r'{em_cache}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(em_cfg)
+        env["EM_CACHE"] = str(em_cache)
+    elif not env.get("EM_CONFIG") and (dn_base / "emscripten" / "em++.bat").is_file():
+        em_cache = out / "em_cache"
+        em_cache.mkdir(parents=True, exist_ok=True)
+        if dn_cache.is_dir() and not (em_cache / "sysroot_install.stamp").exists():
+            shutil.copytree(
+                dn_cache,
+                em_cache,
+                ignore=shutil.ignore_patterns("build", "*.lock"),
+                dirs_exist_ok=True,
+            )
+            sanity_file = em_cache / "sanity.txt"
+            if sanity_file.is_file():
+                sanity_file.write_text(f"3.1.56|{dn_base / 'bin'}\n", encoding="ascii")
+        node_exe = shutil.which("node", path=full_path) or r"C:\Program Files\nodejs\node.exe"
+        em_cfg = out / "emconfig.py"
+        em_cfg.write_text(
+            f"LLVM_ROOT = r'{dn_base / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dn_base}'\n"
+            f"NODE_JS = r'{node_exe}'\n"
+            f"CACHE = r'{em_cache}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(em_cfg)
+        env["EM_CACHE"] = str(em_cache)
+        if dn_py.is_file() and not env.get("EMSDK_PYTHON"):
+            env["EMSDK_PYTHON"] = str(dn_py)
+    elif not env.get("EM_CACHE"):
         em_cache = out / "em_cache"
         em_cache.mkdir(parents=True, exist_ok=True)
         env["EM_CACHE"] = str(em_cache)
     return env, full_path
 
 
-def invoke(log_dir: Path, env: dict, full_path: str, *args, check: bool = True, timeout: int = 300):
+def invoke(log_dir: Path, env: dict, full_path: str, *args, check: bool = True, timeout: int = 600):
     exe = shutil.which(str(args[0]), path=full_path) or str(args[0])
     cmd = [exe, *[str(a) for a in args[1:]]]
     if cmd[0].lower().endswith((".bat", ".cmd")):
@@ -146,24 +211,85 @@ def build_and_run_config(
 ) -> dict:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-        f"-DNOVA_DIAG_PROFILE_MODE={profile}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+    has_cmake_ninja = bool(shutil.which("cmake", path=full_path) and shutil.which("ninja", path=full_path))
+    if has_cmake_ninja:
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+            f"-DNOVA_DIAG_PROFILE_MODE={profile}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
 
-    invoke(build_dir, env, full_path, *cmake_cmd)
-    invoke(build_dir, env, full_path, "cmake", "--build", build_dir, "--target", "harden_diag_runner", "--parallel", "6")
+        invoke(build_dir, env, full_path, *cmake_cmd)
+        invoke(build_dir, env, full_path, "cmake", "--build", build_dir, "--target", "harden_diag_runner", "--parallel", "6")
+    else:
+        opt_flag = "-O1" if sanitizer else "-O2"
+        profile_def = {
+            "SHIPPING": "-DNOVA_DIAG_SHIPPING=1",
+            "DEBUG": "-DNOVA_DIAG_DEBUG=1",
+            "DEVELOPMENT": "-DNOVA_DIAG_PROFILE=1",
+        }[profile]
+        san_flags = [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"] if sanitizer else []
+        cc_flags = ["-std=c++20", opt_flag, "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions", "-ffp-contract=off", *san_flags]
+        diag_dir = ROOT / "engine" / "diagnostics"
+        found_dir = ROOT / "engine" / "foundation"
+        inc_flags = [f"-I{diag_dir}", f"-I{found_dir}"]
+
+        diag_out = build_dir / "diagnostics"
+        obj_dir = build_dir / "CMakeFiles" / "harden_diag_runner.dir"
+        diag_out.mkdir(parents=True, exist_ok=True)
+        obj_dir.mkdir(parents=True, exist_ok=True)
+
+        ar_tool = "llvm-ar" if shutil.which("llvm-ar", path=full_path) else "emar"
+        found_obj = build_dir / "nova_foundation.cpp.o"
+        diag_srcs = sorted(diag_dir.glob("*.cpp"))
+        diag_objs = [diag_out / (src.name + ".o") for src in diag_srcs]
+        runner_src = HERE / "harden_diag_runner.cpp"
+        runner_obj = obj_dir / "harden_diag_runner.cpp.o"
+        runner_cmd = ["em++", *cc_flags, profile_def, *inc_flags, "-c", str(runner_src), "-o", str(runner_obj)]
+
+        cc_jobs = [
+            ["em++", *cc_flags, f"-I{found_dir}", "-c", str(found_dir / "nova_foundation.cpp"), "-o", str(found_obj)],
+            *[
+                ["em++", *cc_flags, profile_def, *inc_flags, "-c", str(src), "-o", str(obj)]
+                for src, obj in zip(diag_srcs, diag_objs)
+            ],
+            runner_cmd,
+        ]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda cmd: invoke(build_dir, env, full_path, *cmd), cc_jobs))
+
+        found_lib = build_dir / "libnova_foundation.a"
+        diag_lib = diag_out / "libnova_diagnostics.a"
+        invoke(build_dir, env, full_path, ar_tool, "rcs", found_lib, found_obj)
+        invoke(build_dir, env, full_path, ar_tool, "rcs", diag_lib, *diag_objs)
+        (build_dir / "compile_commands.json").write_text(
+            json.dumps([{"directory": str(build_dir), "file": str(runner_src), "command": " ".join(runner_cmd)}], indent=2),
+            encoding="utf-8",
+        )
+        link_cmd = [
+            "em++",
+            opt_flag,
+            *san_flags,
+            f"-Wl,-Map={build_dir / 'harden_diag_runner.map'}",
+            "-sENVIRONMENT=node",
+            "-sWASM_ASYNC_COMPILATION=0",
+            "-sEXIT_RUNTIME=1",
+            "-sALLOW_MEMORY_GROWTH=1",
+        ]
+        if not sanitizer:
+            link_cmd.append("-sSTACK_OVERFLOW_CHECK=2")
+        link_cmd.extend([str(runner_obj), str(diag_lib), str(found_lib), "-o", str(build_dir / "harden_diag_runner.js")])
+        invoke(build_dir, env, full_path, *link_cmd)
 
     # Verify compile flags on our own runner source.
     expected_flags = [
@@ -236,9 +362,12 @@ def build_and_run_config(
         )
 
         if profile == "SHIPPING":
-            bad_dd_lib = [sym for _, sym in lib_syms if re.search(r"DebugDraw", sym, re.I)]
-            bad_dd_obj = [sym for sym in obj_syms if re.search(r"DebugDraw", sym, re.I)]
-            require(not bad_dd_lib and not bad_dd_obj, f"Shipping leaked DebugDraw symbols: {bad_dd_lib + bad_dd_obj}")
+            bad_dd_lib = [sym for _, sym in lib_syms if re.search(r"DebugDraw|ScopedCpuZone|WebDevConsole", sym, re.I)]
+            bad_dd_obj = [sym for sym in obj_syms if re.search(r"DebugDraw|ScopedCpuZone|WebDevConsole", sym, re.I)]
+            require(
+                not bad_dd_lib and not bad_dd_obj,
+                f"Shipping leaked DebugDraw/ScopedCpuZone/WebDevConsole symbols: {bad_dd_lib + bad_dd_obj}",
+            )
             shipping_dd_syms = 0
 
         wasm_file = build_dir / "harden_diag_runner.wasm"

@@ -64,6 +64,9 @@ struct Rebind {
 int32_t Quantize(float x, bool pointer) {
     // Keep pointer coordinates in signed Q24.8. Limit oversized host
     // coordinates before conversion. Ordinary actions are signed Q15.
+    if (!isfinite(x)) {
+        return 0;
+    }
     const float limit = pointer ? 8000000.0f : 1.0f;
     x = x > limit ? limit : (x < -limit ? -limit : x);
     const float scaled = x * (pointer ? 256.0f : 32767.0f);
@@ -90,7 +93,114 @@ uint8_t ControlBit(const InputBinding& b, uint32_t code) {
 Vec2 Composite(uint8_t mask) {
     return {float(bool(mask & 1)) - float(bool(mask & 2)), float(bool(mask & 8)) - float(bool(mask & 4))};
 }
+uint8_t PhysicalModKeyBit(uint32_t code) noexcept {
+    switch (static_cast<PhysicalKey>(code)) {
+        case PhysicalKey::ShiftLeft:
+            return 1u << 0u;
+        case PhysicalKey::ShiftRight:
+            return 1u << 1u;
+        case PhysicalKey::ControlLeft:
+            return 1u << 2u;
+        case PhysicalKey::ControlRight:
+            return 1u << 3u;
+        case PhysicalKey::AltLeft:
+            return 1u << 4u;
+        case PhysicalKey::AltRight:
+            return 1u << 5u;
+        case PhysicalKey::MetaLeft:
+            return 1u << 6u;
+        case PhysicalKey::MetaRight:
+            return 1u << 7u;
+        default:
+            return 0u;
+    }
+}
+uint8_t FoldPhysicalModKeys(uint8_t keyBits) noexcept {
+    uint8_t mods = kModNone;
+    if (keyBits & ((1u << 0u) | (1u << 1u))) {
+        mods |= kModShift;
+    }
+    if (keyBits & ((1u << 2u) | (1u << 3u))) {
+        mods |= kModCtrl;
+    }
+    if (keyBits & ((1u << 4u) | (1u << 5u))) {
+        mods |= kModAlt;
+    }
+    if (keyBits & ((1u << 6u) | (1u << 7u))) {
+        mods |= kModMeta;
+    }
+    return mods;
+}
+float ClampWheel(float x) noexcept {
+    constexpr float kLimit = 8000000.0f;
+    if (!isfinite(x)) {
+        return 0.0f;
+    }
+    return x > kLimit ? kLimit : (x < -kLimit ? -kLimit : x);
+}
 } // namespace
+Result<void> ActionFrame::ReserveEdges(AllocatorContext allocator, uint32_t capacity) {
+    if (!allocator.IsValid() || capacity > kEdgeCapacity) {
+        return Bad(ErrorCode::InvalidArgument, "edge buffer capacity");
+    }
+    Array<Edge> edges(allocator);
+    if (capacity > 0u && !edges.Reserve(capacity)) {
+        return Bad(ErrorCode::OutOfMemory, "edge buffer");
+    }
+    m_edges = std::move(edges);
+    return {};
+}
+Result<void> ActionFrame::CopyFrom(AllocatorContext allocator, const ActionFrame& source) {
+    if (!allocator.IsValid() || source.m_count > kMaxActions || source.m_touchCount > kMaxTouchPoints ||
+        source.m_edges.Size() > kEdgeCapacity) {
+        return Bad(ErrorCode::InvalidArgument, "action frame copy");
+    }
+    Array<Edge> edges(allocator);
+    const size_t edgeCount = source.m_edges.Size();
+    if (edgeCount > 0u) {
+        if (!edges.Reserve(edgeCount)) {
+            return Bad(ErrorCode::OutOfMemory, "action frame edges copy");
+        }
+        for (size_t i = 0; i < edgeCount; ++i) {
+            if (!edges.TryPushBack(source.m_edges.Data()[i])) {
+                return Bad(ErrorCode::OutOfMemory, "action frame edge push");
+            }
+        }
+    }
+    m_scope = source.m_scope;
+    m_tick = source.m_tick;
+    m_count = source.m_count;
+    m_touchCount = source.m_touchCount;
+    m_wheelX = source.m_wheelX;
+    m_wheelY = source.m_wheelY;
+    m_hoverX = source.m_hoverX;
+    m_hoverY = source.m_hoverY;
+    m_hoverTarget = source.m_hoverTarget;
+    m_modifiers = source.m_modifiers;
+    m_hasHover = source.m_hasHover;
+    for (uint32_t i = 0; i < m_count; ++i) {
+        m_actions[i] = source.m_actions[i];
+    }
+    for (uint32_t i = 0; i < m_touchCount; ++i) {
+        m_touches[i] = source.m_touches[i];
+    }
+    m_edges = std::move(edges);
+    return {};
+}
+void ActionFrame::Reset() noexcept {
+    m_scope = {};
+    m_tick = 0;
+    m_count = 0;
+    m_touchCount = 0;
+    m_wheelX = 0;
+    m_wheelY = 0;
+    m_hoverX = 0;
+    m_hoverY = 0;
+    m_hoverTarget = 0;
+    m_modifiers = kModNone;
+    m_hasHover = false;
+    m_edges.Reset();
+}
 const ActionSnapshot* ActionFrame::Find(ActionId id) const {
     for (uint32_t i = 0; i < m_count; ++i) {
         if (m_actions[i].action == id) {
@@ -101,6 +211,7 @@ const ActionSnapshot* ActionFrame::Find(ActionId id) const {
 }
 
 struct RouterState {
+    AllocatorContext allocator{};
     InputSource mode{};
     InputScope scope{};
     RouteHooks hooks{};
@@ -116,6 +227,13 @@ struct RouterState {
     bool edgeOverflow = false;
     bool uiCommandOverflow = false;
     bool latchNextFocusReset = false;
+    uint8_t physicalModKeys[kDeviceLimit]{};
+    uint8_t hostLockModifiers = kModNone;
+    Vec2 hoverDesign{};
+    uint64_t hoverTarget = 0;
+    DeviceId hoverDevice{};
+    bool hasHover = false;
+    Vec2 pendingWheel{};
     uint64_t routerResyncs = 0;
     uint64_t routerDropped = 0;
     uint64_t contextRevision = 1;
@@ -147,13 +265,77 @@ struct RouterState {
     uint32_t peakUiCommandCount = 0;
 
     RouteStamp Stamp() const {
-        const uint64_t nextTick = (phase == StepPhase::Idle) ? (published.m_tick + 1) : (candidate.m_tick + 1);
+        const uint64_t baseTick = (phase == StepPhase::Idle) ? published.m_tick : candidate.m_tick;
+        const uint64_t nextTick = (baseTick == UINT64_MAX) ? UINT64_MAX : (baseTick + 1u);
         return {scope, nextTick, layout.metricsRevision, contextRevision, map.Revision()};
+    }
+    uint8_t ComputeModifiers() const noexcept {
+        uint8_t keyBits = 0u;
+        for (uint32_t i = 0; i < kDeviceLimit; ++i) {
+            keyBits |= physicalModKeys[i];
+        }
+        return static_cast<uint8_t>(FoldPhysicalModKeys(keyBits) | hostLockModifiers);
+    }
+    void ClearHoverState() noexcept {
+        hasHover = false;
+        hoverDesign = {};
+        hoverTarget = 0;
+        hoverDevice = {};
+    }
+    bool HasActiveCaptureOn(DeviceId device, uint64_t pointer) const noexcept {
+        for (const auto& p : captures) {
+            if (p.active && p.pointer.device == device && p.pointer.pointer == pointer) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void PopulateTouchSnapshot(ActionFrame& frame) const noexcept {
+        uint32_t count = 0;
+        for (const auto& c : captures) {
+            if (!c.active || c.kind != DeviceKind::Touch) {
+                continue;
+            }
+            if (count >= ActionFrame::kMaxTouchPoints) {
+                break;
+            }
+            TouchPoint tp{c.pointer.pointer, c.pointer.target, Quantize(c.pointer.logical.x, true),
+                          Quantize(c.pointer.logical.y, true)};
+            uint32_t pos = count;
+            while (pos > 0u && frame.m_touches[pos - 1u].pointer > tp.pointer) {
+                frame.m_touches[pos] = frame.m_touches[pos - 1u];
+                --pos;
+            }
+            frame.m_touches[pos] = tp;
+            ++count;
+        }
+        frame.m_touchCount = count;
+    }
+    void ApplyActionMap(ActionMap nextMap) {
+        for (uint32_t i = 0; i < kMaxBindings; ++i) {
+            actionIndex[i] = 0;
+            for (uint32_t d = 0; d < kDeviceLimit; ++d) {
+                controls[i][d] = {};
+            }
+        }
+        for (uint32_t i = 0; i < kMaxActions; ++i) {
+            buffers[i] = {};
+            candidateBuffersSnapshot[i] = {};
+            candidateConsumed[i] = false;
+            consumedPublished[i] = false;
+        }
+        rebind = {};
+        map = std::move(nextMap);
+        const uint64_t keepTick = published.m_tick;
+        Setup();
+        published.m_tick = keepTick;
+        next.m_edges.Clear();
     }
     void Setup() {
         next.m_scope = candidate.m_scope = published.m_scope = scope;
         next.m_count = candidate.m_count = published.m_count = uint32_t(map.Actions().Size());
         for (uint32_t i = 0; i < next.m_count; ++i) {
+            next.m_actions[i] = {};
             next.m_actions[i].action = map.Actions()[i].actionId;
             next.m_actions[i].pointer = map.Actions()[i].type == ActionValueType::Pointer;
             candidate.m_actions[i] = next.m_actions[i];
@@ -269,22 +451,24 @@ struct RouterState {
         if (a.held == result.held) {
             return;
         }
-        if (next.m_edgeCount == ActionFrame::kEdgeCapacity) {
+        if (next.m_edges.Size() >= ActionFrame::kEdgeCapacity || next.m_edges.Size() >= next.m_edges.Capacity()) {
             edgeOverflow = true;
             return;
         }
         a.held = result.held;
         const auto kind = a.held ? EdgeKind::Press : (cancel ? EdgeKind::Cancel : EdgeKind::Release);
-        next.m_edges[next.m_edgeCount++] = {def.actionId, sequence, kind};
-        if (next.m_edgeCount > peakEdgeCount) {
-            peakEdgeCount = next.m_edgeCount;
+        (void)next.m_edges.TryPushBack({def.actionId, sequence, kind});
+        const uint32_t edgeCount = static_cast<uint32_t>(next.m_edges.Size());
+        if (edgeCount > peakEdgeCount) {
+            peakEdgeCount = edgeCount;
         }
         if (a.held) {
             a.justPressed = true;
             if (def.bufferTicks) {
-                uint64_t last = published.m_tick;
+                const uint64_t last = published.m_tick;
+                const uint64_t pressTick = (last == UINT64_MAX) ? UINT64_MAX : (last + 1u);
                 buffers[index] = {last > UINT64_MAX - def.bufferTicks ? UINT64_MAX : last + def.bufferTicks, false,
-                                  last + 1};
+                                  pressTick};
             }
         } else {
             a.justReleased = true;
@@ -295,15 +479,20 @@ struct RouterState {
         }
     }
     bool PointerBlocked(DeviceKind kind, uint32_t code) const {
+        bool matchedAny = false;
         for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
             const auto& binding = map.Bindings()[i];
             if (binding.device == kind && ControlBit(binding, code)) {
-                return Blocked(actionIndex[i]);
+                matchedAny = true;
+                if (!Blocked(actionIndex[i])) {
+                    return false;
+                }
             }
         }
-        return false;
+        return matchedAny;
     }
-    void ReleaseGamePointerControl(DeviceId device, DeviceKind kind, uint32_t code, uint64_t seq) {
+    void ReleaseGamePointerControl(DeviceId device, DeviceKind kind, uint32_t code, uint64_t seq,
+                                   EventKind reason = EventKind::Cancel) {
         const Capture* remaining = nullptr;
         for (const auto& p : captures) {
             if (p.active && p.pointer.device == device && !p.pointer.target && p.code == code &&
@@ -321,7 +510,8 @@ struct RouterState {
             raw.event.kind = EventKind::TouchMove;
             ControlEvent(raw, true);
         } else {
-            raw.event.kind = EventKind::Cancel;
+            // A normal release keeps the press buffer alive until consumption or expiry.
+            raw.event.kind = reason;
             ControlEvent(raw, false);
         }
     }
@@ -343,22 +533,36 @@ struct RouterState {
             Notify(c.pointer);
         }
     }
-    void ClearAction(uint32_t index, uint64_t seq, bool latch) {
+    void ClearAction(uint32_t index, uint64_t seq, bool latch, bool clearPhysical = false) {
         // Discard edges that have not reached First. Only a previously
         // published hold has a corresponding consumer to cancel.
-        uint32_t keep = 0;
+        size_t keep = 0;
         auto& action = next.m_actions[index];
-        for (uint32_t i = 0; i < next.m_edgeCount; ++i) {
-            if (next.m_edges[i].action != action.action) {
-                next.m_edges[keep++] = next.m_edges[i];
+        auto* edgeData = next.m_edges.Data();
+        const size_t edgeCount = next.m_edges.Size();
+        for (size_t i = 0; i < edgeCount; ++i) {
+            if (edgeData[i].action != action.action) {
+                edgeData[keep++] = edgeData[i];
             }
         }
-        next.m_edgeCount = keep;
+        while (next.m_edges.Size() > keep) {
+            next.m_edges.PopBack();
+        }
         for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
             if (actionIndex[i] == index) {
                 for (auto& c : controls[i]) {
                     const auto kind = map.Bindings()[i].device;
-                    if (latch && kind != DeviceKind::Touch && kind != DeviceKind::Mouse) {
+                    if (clearPhysical) {
+                        // On blur / host suspend, OS keyup will not arrive if the user
+                        // releases keys while unfocused. Always clear digital physical/latch
+                        // bits so returning from Alt-Tab never swallows the first keypress;
+                        // preserve analogLatch only for polled analog axes when requested.
+                        const bool keepAnalogLatch =
+                            latch && kind != DeviceKind::Touch && kind != DeviceKind::Mouse &&
+                            (c.analogLatch || c.sample.value.LengthSquared() > 0);
+                        c = {};
+                        c.analogLatch = keepAnalogLatch;
+                    } else if (latch && kind != DeviceKind::Touch && kind != DeviceKind::Mouse) {
                         c.latch = c.physical;
                         c.analogLatch = c.analogLatch || c.sample.value.LengthSquared() > 0;
                         c.sample = {};
@@ -375,20 +579,33 @@ struct RouterState {
         action.buffered = false;
         Update(index, seq, true);
     }
-    void Reset(uint64_t seq, bool latch = false) {
+    void Reset(uint64_t seq, bool latch = false, bool clearPhysical = true) {
         CancelPointers(seq);
         queue.ClearAllPressedPointers();
-        next.m_edgeCount = 0;
+        ClearHoverState();
+        pendingWheel = {};
+        for (uint32_t i = 0; i < kDeviceLimit; ++i) {
+            physicalModKeys[i] = 0u;
+        }
+        hostLockModifiers = kModNone;
+        next.m_edges.Clear();
         nextUiCount = 0;
         for (uint32_t i = 0; i < next.m_count; ++i) {
-            ClearAction(i, seq, latch);
+            ClearAction(i, seq, latch, clearPhysical);
         }
         if (rebind.Active()) {
             rebind.state = RebindState::Canceled;
         }
     }
     void Disconnect(uint32_t device, uint64_t seq) {
+        if (device >= kDeviceLimit) {
+            return;
+        }
         CancelPointers(seq, device);
+        physicalModKeys[device] = 0u;
+        if (hasHover && hoverDevice.index == device) {
+            ClearHoverState();
+        }
         if (rebind.Active() && rebind.device.index == device) {
             rebind.state = RebindState::Canceled;
         }
@@ -435,6 +652,7 @@ struct RouterState {
     void SurfaceChanged() {
         const uint64_t seq = queue.Sequence();
         CancelPointers(seq);
+        ClearHoverState();
         ClearPointerControls(seq);
     }
     void ContextChanged(bool modal = false) {
@@ -442,11 +660,11 @@ struct RouterState {
         CancelPointers(queue.Sequence(), kNoSlot, true, modal);
         for (uint32_t i = 0; i < next.m_count; ++i) {
             if (Blocked(i)) {
-                ClearAction(i, queue.Sequence(), true);
+                ClearAction(i, queue.Sequence(), true, false);
             }
         }
     }
-    void ControlEvent(const RawEvent& raw, bool pointerHeld = false) {
+    void ControlEvent(const RawEvent& raw, bool pointerHeld = false, uint8_t effectiveMods = kModNone) {
         const auto& e = raw.event;
         for (uint32_t i = 0; i < map.Bindings().Size(); ++i) {
             ++metrics.bindingsVisited;
@@ -483,6 +701,10 @@ struct RouterState {
                     continue;
                 }
                 if (e.kind == EventKind::Down) {
+                    if (b.requiredModifiers != kModNone &&
+                        (effectiveMods & b.requiredModifiers) != b.requiredModifiers) {
+                        continue;
+                    }
                     if (c.physical & bit) {
                         continue;
                     }
@@ -506,9 +728,177 @@ struct RouterState {
             Update(index, raw.sequence, e.kind == EventKind::Cancel);
         }
     }
-    Result<void> Pointer(RawEvent raw) {
+    void Wheel(const RawEvent& raw, uint8_t effectiveMods) {
+        const auto& e = raw.event;
+        uint64_t target = 0;
+        for (const auto& p : captures) {
+            if (p.active && p.pointer.device == e.device && p.pointer.target != 0u) {
+                target = p.pointer.target;
+                break;
+            }
+        }
+        if (target == 0u && hasHover && layout.active && !layout.minimized && layout.scaleFactor > 0.0f) {
+            target = CallHitTest(hoverDesign);
+        }
+        PointerEvent pe{e.device,
+                        e.pointer,
+                        target,
+                        hasHover ? hoverDesign : Vec2{},
+                        EventKind::Wheel,
+                        raw.sequence,
+                        raw.stamp.targetTick,
+                        e.code,
+                        false,
+                        e.value,
+                        effectiveMods};
+        Notify(pe);
+        if (target == 0u) {
+            pendingWheel.x = ClampWheel(pendingWheel.x + e.value.x);
+            pendingWheel.y = ClampWheel(pendingWheel.y + e.value.y);
+        }
+    }
+    Result<void> Pointer(RawEvent raw, uint8_t effectiveMods) {
         auto& e = raw.event;
-        Capture* active = nullptr;
+        if (raw.source == DeviceKind::Touch) {
+            Capture* active = nullptr;
+            Capture* freeSlot = nullptr;
+            for (auto& p : captures) {
+                if (!p.active) {
+                    if (!freeSlot) {
+                        freeSlot = &p;
+                    }
+                    continue;
+                }
+                if (p.pointer.device == e.device && p.pointer.pointer == e.pointer) {
+                    active = &p;
+                }
+            }
+            if (e.kind == EventKind::Cancel) {
+                if (!active) {
+                    return {};
+                }
+                active->clickEligible = false;
+                auto& point = active->pointer;
+                if (layout.active && !layout.minimized && layout.scaleFactor > 0.0f) {
+                    auto pos = layout.HostToDesign(e.value);
+                    if (!pos.IsInside()) {
+                        pos.designPos = (e.value - layout.viewportOffset) / layout.scaleFactor;
+                    }
+                    if (isfinite(pos.designPos.x) && isfinite(pos.designPos.y)) {
+                        point.logical = pos.designPos;
+                    }
+                }
+                point.kind = EventKind::Cancel;
+                point.sequence = raw.sequence;
+                point.tick = raw.stamp.targetTick;
+                point.code = active->code;
+                point.clickEligible = false;
+                point.modifiers = effectiveMods;
+                Notify(point);
+                active->active = false;
+                queue.ClearPressedPointer(active->pointer.device, active->pointer.pointer);
+                if (!point.target) {
+                    ReleaseGamePointerControl(e.device, raw.source, active->code, raw.sequence);
+                }
+                return {};
+            }
+            auto pos = layout.HostToDesign(e.value);
+            if (!active && !pos.IsInside()) {
+                return {};
+            }
+            if (!layout.active || layout.minimized || layout.scaleFactor <= 0.0f) {
+                return {};
+            }
+            if (!pos.IsInside()) {
+                pos.designPos = (e.value - layout.viewportOffset) / layout.scaleFactor;
+            }
+            if (!isfinite(pos.designPos.x) || !isfinite(pos.designPos.y)) {
+                return Bad(ErrorCode::InvalidArgument, "pointer bounds");
+            }
+            if (e.kind == EventKind::Down) {
+                if (active) {
+                    return {};
+                }
+                if (!freeSlot) {
+                    return Bad(ErrorCode::OutOfCapacity, "pointer capacity");
+                }
+                uint64_t target = CallHitTest(pos.designPos);
+                if (!target && PointerBlocked(raw.source, e.code)) {
+                    return {};
+                }
+                bool clickEligible = target != 0;
+                if (target != 0) {
+                    for (auto& other : captures) {
+                        if (other.active && other.pointer.target == target) {
+                            other.clickEligible = false;
+                            other.pointer.clickEligible = false;
+                            clickEligible = false;
+                        }
+                    }
+                }
+                *freeSlot = {{e.device,
+                              e.pointer,
+                              target,
+                              pos.designPos,
+                              e.kind,
+                              raw.sequence,
+                              raw.stamp.targetTick,
+                              e.code,
+                              clickEligible,
+                              {},
+                              effectiveMods},
+                             e.code,
+                             raw.source,
+                             clickEligible,
+                             true};
+                active = freeSlot;
+                UpdateCapturePeak();
+            }
+            if (!active) {
+                return {};
+            }
+            if (active->pointer.target != 0 && active->clickEligible &&
+                (e.kind == EventKind::TouchMove || e.kind == EventKind::Up)) {
+                if (!pos.IsInside()) {
+                    active->clickEligible = false;
+                } else if (hooks.hitTest) {
+                    if (CallHitTest(pos.designPos) != active->pointer.target) {
+                        active->clickEligible = false;
+                    }
+                }
+            }
+            auto& point = active->pointer;
+            point.logical = pos.designPos;
+            point.kind = e.kind;
+            point.sequence = raw.sequence;
+            point.tick = raw.stamp.targetTick;
+            point.code = active->code;
+            point.clickEligible = active->clickEligible;
+            point.modifiers = effectiveMods;
+            Notify(point);
+            const bool release = (e.kind == EventKind::Up);
+            if (release) {
+                active->active = false;
+                queue.ClearPressedPointer(active->pointer.device, active->pointer.pointer);
+            }
+            if (point.target) {
+                return {};
+            }
+            e.code = active->code;
+            e.value = pos.designPos;
+            if (release) {
+                ReleaseGamePointerControl(e.device, raw.source, e.code, raw.sequence, e.kind);
+                return {};
+            }
+            ControlEvent(raw, true, effectiveMods);
+            return {};
+        }
+
+        // DeviceKind::Mouse: supports hover tracking, primary UI capture isolation, and
+        // concurrent mouse buttons (e.g. MouseLeft + MouseRight) on the game surface.
+        Capture* uiCapture = nullptr;
+        Capture* exactCapture = nullptr;
+        Capture* firstGameCapture = nullptr;
         Capture* freeSlot = nullptr;
         for (auto& p : captures) {
             if (!p.active) {
@@ -518,11 +908,72 @@ struct RouterState {
                 continue;
             }
             if (p.pointer.device == e.device && p.pointer.pointer == e.pointer) {
-                active = &p;
+                if (p.pointer.target != 0u) {
+                    uiCapture = &p;
+                } else if (!firstGameCapture) {
+                    firstGameCapture = &p;
+                }
+                if (p.code == e.code) {
+                    exactCapture = &p;
+                }
             }
         }
+        const bool hasAnyCapture = (uiCapture != nullptr || firstGameCapture != nullptr);
+
+        if (e.kind == EventKind::Cancel) {
+            if (!hasAnyCapture) {
+                return {};
+            }
+            if (e.code == 0u) {
+                for (auto& c : captures) {
+                    if (!c.active || c.pointer.device != e.device || c.pointer.pointer != e.pointer) {
+                        continue;
+                    }
+                    const uint64_t target = c.pointer.target;
+                    const uint32_t code = c.code;
+                    c.clickEligible = false;
+                    c.pointer.kind = EventKind::Cancel;
+                    c.pointer.sequence = raw.sequence;
+                    c.pointer.tick = raw.stamp.targetTick;
+                    c.pointer.clickEligible = false;
+                    c.pointer.modifiers = effectiveMods;
+                    c.active = false;
+                    Notify(c.pointer);
+                    if (target == 0u) {
+                        ReleaseGamePointerControl(e.device, raw.source, code, raw.sequence);
+                    }
+                }
+                queue.ClearPressedPointer(e.device, e.pointer);
+                return {};
+            }
+            Capture* targetCap = (uiCapture != nullptr) ? (uiCapture->code == e.code ? uiCapture : nullptr) : exactCapture;
+            if (!targetCap) {
+                return {};
+            }
+            const uint64_t target = targetCap->pointer.target;
+            const uint32_t code = targetCap->code;
+            targetCap->clickEligible = false;
+            targetCap->pointer.kind = EventKind::Cancel;
+            targetCap->pointer.sequence = raw.sequence;
+            targetCap->pointer.tick = raw.stamp.targetTick;
+            targetCap->pointer.clickEligible = false;
+            targetCap->pointer.modifiers = effectiveMods;
+            targetCap->active = false;
+            Notify(targetCap->pointer);
+            if (!HasActiveCaptureOn(e.device, e.pointer)) {
+                queue.ClearPressedPointer(e.device, e.pointer);
+            }
+            if (target == 0u) {
+                ReleaseGamePointerControl(e.device, raw.source, code, raw.sequence);
+            }
+            return {};
+        }
+
         auto pos = layout.HostToDesign(e.value);
-        if (!active && !pos.IsInside()) {
+        if (!hasAnyCapture && !pos.IsInside()) {
+            if (e.kind == EventKind::MouseMove) {
+                ClearHoverState();
+            }
             return {};
         }
         if (!layout.active || layout.minimized || layout.scaleFactor <= 0.0f) {
@@ -534,21 +985,21 @@ struct RouterState {
         if (!isfinite(pos.designPos.x) || !isfinite(pos.designPos.y)) {
             return Bad(ErrorCode::InvalidArgument, "pointer bounds");
         }
+
         if (e.kind == EventKind::Down) {
-            if (active) {
+            // Secondary button press while UI widget owns primary capture is ignored.
+            if (uiCapture != nullptr || exactCapture != nullptr) {
                 return {};
             }
             if (!freeSlot) {
                 return Bad(ErrorCode::OutOfCapacity, "pointer capacity");
             }
-            uint64_t target = CallHitTest(pos.designPos);
+            const uint64_t target = (firstGameCapture != nullptr) ? 0u : CallHitTest(pos.designPos);
             if (!target && PointerBlocked(raw.source, e.code)) {
                 return {};
             }
             bool clickEligible = target != 0;
             if (target != 0) {
-                // Second pointer entering the same UI target cancels tap/click eligibility
-                // for both captures on that target without affecting independent targets.
                 for (auto& other : captures) {
                     if (other.active && other.pointer.target == target) {
                         other.clickEligible = false;
@@ -557,76 +1008,165 @@ struct RouterState {
                     }
                 }
             }
-            *freeSlot = {{e.device, e.pointer, target, pos.designPos, e.kind, raw.sequence, raw.stamp.targetTick,
-                          e.code, clickEligible},
+            *freeSlot = {{e.device,
+                          e.pointer,
+                          target,
+                          pos.designPos,
+                          e.kind,
+                          raw.sequence,
+                          raw.stamp.targetTick,
+                          e.code,
+                          clickEligible,
+                          {},
+                          effectiveMods},
                          e.code,
                          raw.source,
                          clickEligible,
                          true};
-            active = freeSlot;
             UpdateCapturePeak();
-        }
-        if (!active) {
-            if (e.kind == EventKind::MouseMove) {
-                uint64_t target = CallHitTest(pos.designPos);
-                Notify({e.device, e.pointer, target, pos.designPos, e.kind, raw.sequence, raw.stamp.targetTick, e.code,
-                        false});
+            hasHover = true;
+            hoverDesign = pos.designPos;
+            hoverTarget = target;
+            hoverDevice = e.device;
+            Notify(freeSlot->pointer);
+            if (target == 0u) {
+                e.code = freeSlot->code;
+                e.value = pos.designPos;
+                ControlEvent(raw, true, effectiveMods);
             }
             return {};
         }
-        // Secondary button release or mismatched button cancel must never complete or hijack primary capture.
-        if (e.kind == EventKind::Up && e.code != active->code) {
-            return {};
-        }
-        if (e.kind == EventKind::Cancel && e.code != 0 && e.code != active->code) {
-            return {};
-        }
-        if (e.kind == EventKind::Cancel) {
-            active->clickEligible = false;
-        } else if (active->pointer.target != 0 && active->clickEligible &&
-                   (e.kind == EventKind::MouseMove || e.kind == EventKind::TouchMove || e.kind == EventKind::Up)) {
-            if (!pos.IsInside()) {
-                active->clickEligible = false;
-            } else if (hooks.hitTest) {
-                if (CallHitTest(pos.designPos) != active->pointer.target) {
-                    active->clickEligible = false;
-                }
-            }
-        }
-        auto& point = active->pointer;
-        point.logical = pos.designPos;
-        point.kind = e.kind;
-        point.sequence = raw.sequence;
-        point.tick = raw.stamp.targetTick;
-        point.code = active->code;
-        point.clickEligible = active->clickEligible;
-        Notify(point);
-        bool release = e.kind == EventKind::Up || e.kind == EventKind::Cancel;
-        if (release) {
-            active->active = false;
-            queue.ClearPressedPointer(active->pointer.device, active->pointer.pointer);
-        }
-        if (point.target) {
-            return {};
-        }
-        e.code = active->code;
-        e.value = pos.designPos;
-        if (release) {
-            const Capture* remaining = nullptr;
-            for (const auto& p : captures) {
-                if (p.active && p.pointer.device == e.device && !p.pointer.target && p.code == e.code &&
-                    (!remaining || p.pointer.sequence > remaining->pointer.sequence)) {
-                    remaining = &p;
-                }
-            }
-            if (remaining) {
-                e.value = remaining->pointer.logical;
-                e.kind = EventKind::TouchMove;
-                ControlEvent(raw, true);
+
+        if (e.kind == EventKind::MouseMove) {
+            if (!hasAnyCapture) {
+                const uint64_t target = CallHitTest(pos.designPos);
+                hasHover = true;
+                hoverDesign = pos.designPos;
+                hoverTarget = target;
+                hoverDevice = e.device;
+                Notify({e.device,
+                        e.pointer,
+                        target,
+                        pos.designPos,
+                        e.kind,
+                        raw.sequence,
+                        raw.stamp.targetTick,
+                        e.code,
+                        false,
+                        {},
+                        effectiveMods});
                 return {};
             }
+            if (uiCapture != nullptr) {
+                if (uiCapture->clickEligible) {
+                    if (!pos.IsInside()) {
+                        uiCapture->clickEligible = false;
+                    } else if (hooks.hitTest && CallHitTest(pos.designPos) != uiCapture->pointer.target) {
+                        uiCapture->clickEligible = false;
+                    }
+                }
+                auto& point = uiCapture->pointer;
+                point.logical = pos.designPos;
+                point.kind = e.kind;
+                point.sequence = raw.sequence;
+                point.tick = raw.stamp.targetTick;
+                point.code = uiCapture->code;
+                point.clickEligible = uiCapture->clickEligible;
+                point.modifiers = effectiveMods;
+                hasHover = true;
+                hoverDesign = pos.designPos;
+                hoverTarget = point.target;
+                hoverDevice = e.device;
+                Notify(point);
+                return {};
+            }
+            // One or more concurrent game-surface mouse button captures active.
+            hasHover = true;
+            hoverDesign = pos.designPos;
+            hoverTarget = 0u;
+            hoverDevice = e.device;
+            for (auto& c : captures) {
+                if (!c.active || c.pointer.device != e.device || c.pointer.pointer != e.pointer ||
+                    c.pointer.target != 0u) {
+                    continue;
+                }
+                c.pointer.logical = pos.designPos;
+                c.pointer.kind = e.kind;
+                c.pointer.sequence = raw.sequence;
+                c.pointer.tick = raw.stamp.targetTick;
+                c.pointer.code = c.code;
+                c.pointer.clickEligible = false;
+                c.pointer.modifiers = effectiveMods;
+            }
+            Notify(firstGameCapture->pointer);
+            for (auto& c : captures) {
+                if (!c.active || c.pointer.device != e.device || c.pointer.pointer != e.pointer ||
+                    c.pointer.target != 0u) {
+                    continue;
+                }
+                RawEvent moveRaw = raw;
+                moveRaw.event.code = c.code;
+                moveRaw.event.value = pos.designPos;
+                ControlEvent(moveRaw, true, effectiveMods);
+            }
+            return {};
         }
-        ControlEvent(raw, !release);
+
+        if (e.kind == EventKind::Up) {
+            if (uiCapture != nullptr) {
+                if (e.code != uiCapture->code) {
+                    return {};
+                }
+                if (uiCapture->clickEligible) {
+                    if (!pos.IsInside()) {
+                        uiCapture->clickEligible = false;
+                    } else if (hooks.hitTest && CallHitTest(pos.designPos) != uiCapture->pointer.target) {
+                        uiCapture->clickEligible = false;
+                    }
+                }
+                auto& point = uiCapture->pointer;
+                point.logical = pos.designPos;
+                point.kind = e.kind;
+                point.sequence = raw.sequence;
+                point.tick = raw.stamp.targetTick;
+                point.code = uiCapture->code;
+                point.clickEligible = uiCapture->clickEligible;
+                point.modifiers = effectiveMods;
+                hasHover = true;
+                hoverDesign = pos.designPos;
+                hoverTarget = point.target;
+                hoverDevice = e.device;
+                Notify(point);
+                uiCapture->active = false;
+                queue.ClearPressedPointer(e.device, e.pointer);
+                return {};
+            }
+            if (!exactCapture) {
+                return {};
+            }
+            auto& point = exactCapture->pointer;
+            point.logical = pos.designPos;
+            point.kind = e.kind;
+            point.sequence = raw.sequence;
+            point.tick = raw.stamp.targetTick;
+            point.code = exactCapture->code;
+            point.clickEligible = false;
+            point.modifiers = effectiveMods;
+            hasHover = true;
+            hoverDesign = pos.designPos;
+            hoverTarget = 0u;
+            hoverDevice = e.device;
+            Notify(point);
+            const uint32_t releasedCode = exactCapture->code;
+            exactCapture->active = false;
+            if (!HasActiveCaptureOn(e.device, e.pointer)) {
+                queue.ClearPressedPointer(e.device, e.pointer);
+            }
+            e.code = releasedCode;
+            e.value = pos.designPos;
+            ReleaseGamePointerControl(e.device, raw.source, releasedCode, raw.sequence, e.kind);
+            return {};
+        }
         return {};
     }
     Result<void> Route(const RawEvent& raw);
@@ -635,12 +1175,24 @@ struct RouterState {
         to.m_tick = from.m_tick;
         to.m_scope = from.m_scope;
         to.m_count = from.m_count;
-        to.m_edgeCount = from.m_edgeCount;
+        to.m_touchCount = from.m_touchCount;
+        to.m_wheelX = from.m_wheelX;
+        to.m_wheelY = from.m_wheelY;
+        to.m_hoverX = from.m_hoverX;
+        to.m_hoverY = from.m_hoverY;
+        to.m_hoverTarget = from.m_hoverTarget;
+        to.m_modifiers = from.m_modifiers;
+        to.m_hasHover = from.m_hasHover;
         for (uint32_t i = 0; i < from.m_count; ++i) {
             to.m_actions[i] = from.m_actions[i];
         }
-        for (uint32_t i = 0; i < from.m_edgeCount; ++i) {
-            to.m_edges[i] = from.m_edges[i];
+        for (uint32_t i = 0; i < from.m_touchCount; ++i) {
+            to.m_touches[i] = from.m_touches[i];
+        }
+        to.m_edges.Clear();
+        const auto edges = from.Edges();
+        for (size_t i = 0; i < edges.Size(); ++i) {
+            (void)to.m_edges.TryPushBack(edges[i]);
         }
     }
     Result<const ActionFrame*> BeginStep(uint64_t tick) {
@@ -690,6 +1242,14 @@ struct RouterState {
         }
         CopyFrame(candidate, next);
         candidate.m_tick = tick;
+        candidate.m_modifiers = ComputeModifiers();
+        candidate.m_wheelX = Quantize(pendingWheel.x, true);
+        candidate.m_wheelY = Quantize(pendingWheel.y, true);
+        candidate.m_hasHover = hasHover;
+        candidate.m_hoverX = hasHover ? Quantize(hoverDesign.x, true) : 0;
+        candidate.m_hoverY = hasHover ? Quantize(hoverDesign.y, true) : 0;
+        candidate.m_hoverTarget = hasHover ? hoverTarget : 0u;
+        PopulateTouchSnapshot(candidate);
         for (uint32_t i = 0; i < candidate.m_count; ++i) {
             auto& a = candidate.m_actions[i];
             if (a.held && a.heldTicks != UINT32_MAX) {
@@ -702,8 +1262,9 @@ struct RouterState {
             candidateUiCommands[i] = nextUiCommands[i];
         }
         candidateUiCursor = 0;
-        if (candidate.m_edgeCount > peakEdgeCount) {
-            peakEdgeCount = candidate.m_edgeCount;
+        const uint32_t candEdges = static_cast<uint32_t>(candidate.m_edges.Size());
+        if (candEdges > peakEdgeCount) {
+            peakEdgeCount = candEdges;
         }
         if (candidateUiCount > peakUiCommandCount) {
             peakUiCommandCount = candidateUiCount;
@@ -726,8 +1287,9 @@ struct RouterState {
         for (uint32_t i = 0; i < publishedUiCount; ++i) {
             publishedUiCommands[i] = candidateUiCommands[i];
         }
-        next.m_edgeCount = 0;
+        next.m_edges.Clear();
         nextUiCount = 0;
+        pendingWheel = {};
         for (uint32_t i = 0; i < next.m_count; ++i) {
             next.m_actions[i].justPressed = false;
             next.m_actions[i].justReleased = false;
@@ -768,7 +1330,8 @@ struct RouterState {
         candidateUiCount = 0;
         candidateUiCursor = 0;
         nextUiCount = 0;
-        next.m_edgeCount = 0;
+        pendingWheel = {};
+        next.m_edges.Clear();
         for (uint32_t i = 0; i < next.m_count; ++i) {
             next.m_actions[i] = published.m_actions[i];
             next.m_actions[i].justPressed = false;
@@ -787,7 +1350,9 @@ struct RouterState {
     }
     Result<void> Logical(const ActionFrame& frame, Span<const UiCommandRecord> uiCommands) {
         if (phase != StepPhase::Idle || mode != InputSource::LogicalReplay || logicalReady || frame.m_scope != scope ||
-            frame.m_tick != Stamp().targetTick || !frame.m_tick || frame.m_count != next.m_count) {
+            frame.m_tick != Stamp().targetTick || !frame.m_tick || frame.m_count != next.m_count ||
+            frame.m_touchCount > ActionFrame::kMaxTouchPoints ||
+            frame.m_edges.Size() > ActionFrame::kEdgeCapacity) {
             return WrongSource();
         }
         if (uiCommands.Size() > kMaxUiCommands || (uiCommands.Size() && !uiCommands.Data())) {
@@ -834,12 +1399,12 @@ Result<void> RouterState::Route(const RawEvent& raw) {
         case EventKind::FocusLost: {
             const bool latch = latchNextFocusReset;
             latchNextFocusReset = false;
-            Reset(raw.sequence, latch);
+            Reset(raw.sequence, latch, true);
             return {};
         }
         case EventKind::Resync:
             latchNextFocusReset = false;
-            Reset(raw.sequence, false);
+            Reset(raw.sequence, false, true);
             return {};
         default:
             break;
@@ -847,6 +1412,21 @@ Result<void> RouterState::Route(const RawEvent& raw) {
     if (e.repeat) {
         return {};
     }
+    if (raw.source == DeviceKind::Keyboard && e.device.index < kDeviceLimit) {
+        const uint8_t modBit = PhysicalModKeyBit(e.code);
+        if (modBit != 0u) {
+            if (e.kind == EventKind::Down) {
+                physicalModKeys[e.device.index] |= modBit;
+            } else if (e.kind == EventKind::Up || e.kind == EventKind::Cancel) {
+                physicalModKeys[e.device.index] &= static_cast<uint8_t>(~modBit);
+            }
+        }
+    }
+    if (raw.source == DeviceKind::Keyboard) {
+        // Zero is a valid keyboard snapshot after the final lock is switched off.
+        hostLockModifiers = static_cast<uint8_t>(e.modifiers & (kModCapsLock | kModNumLock));
+    }
+    const uint8_t effectiveMods = static_cast<uint8_t>(ComputeModifiers() | e.modifiers);
     if (rebind.Active()) {
         if (raw.source == DeviceKind::Keyboard && e.kind == EventKind::Down && e.code == rebind.escape) {
             rebind.state = RebindState::Canceled;
@@ -876,14 +1456,18 @@ Result<void> RouterState::Route(const RawEvent& raw) {
             return {};
         }
     }
+    if (e.kind == EventKind::Wheel) {
+        Wheel(raw, effectiveMods);
+        return {};
+    }
     if (raw.source == DeviceKind::Mouse || raw.source == DeviceKind::Touch) {
-        return Pointer(raw);
+        return Pointer(raw, effectiveMods);
     }
     if (e.kind == EventKind::Cancel && !e.code) {
         Disconnect(e.device.index, raw.sequence);
         return {};
     }
-    ControlEvent(raw);
+    ControlEvent(raw, false, effectiveMods);
     return {};
 }
 Result<void> RouterState::Pump() {
@@ -940,6 +1524,7 @@ Result<void> InputRouter::Initialize(AllocatorContext allocator, InputScope scop
     if (!state || !owner) {
         return Bad(ErrorCode::OutOfMemory, "router");
     }
+    state->allocator = allocator;
     Result<void> r{};
     if (mapping.IsExplicitEmpty()) {
         r = state->map.LoadEmpty(allocator);
@@ -951,6 +1536,18 @@ Result<void> InputRouter::Initialize(AllocatorContext allocator, InputScope scop
     }
     state->map.m_revision = mapping.Revision();
     r = state->queue.Initialize(allocator, capacity);
+    if (!r) {
+        return r;
+    }
+    r = state->next.ReserveEdges(allocator, ActionFrame::kEdgeCapacity);
+    if (!r) {
+        return r;
+    }
+    r = state->candidate.ReserveEdges(allocator, ActionFrame::kEdgeCapacity);
+    if (!r) {
+        return r;
+    }
+    r = state->published.ReserveEdges(allocator, ActionFrame::kEdgeCapacity);
     if (!r) {
         return r;
     }
@@ -974,6 +1571,45 @@ Result<void> InputRouter::SetRouteHooks(RouteHooks hooks) {
         return Bad(ErrorCode::InvalidState, "cannot change hooks during pending step");
     }
     m_state->hooks = hooks;
+    return {};
+}
+Result<void> InputRouter::SetActionMap(const ActionMap& mapping) {
+    if (!m_state || m_state->mode == InputSource::LogicalReplay) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase != StepPhase::Idle) {
+        return Bad(ErrorCode::InvalidState, "cannot replace action map during pending step");
+    }
+    for (const auto& c : s.contexts) {
+        if (c.id) {
+            return Bad(ErrorCode::InvalidState, "cannot replace action map while contexts are active");
+        }
+    }
+    ActionMap nextMap;
+    Result<void> r{};
+    if (mapping.IsExplicitEmpty()) {
+        r = nextMap.LoadEmpty(s.allocator);
+    } else {
+        r = nextMap.Load(s.allocator, mapping.Actions(), mapping.Bindings());
+    }
+    if (!r) {
+        return r;
+    }
+    if (mapping.Revision() <= s.map.Revision() && s.map.Revision() == UINT64_MAX) {
+        return Bad(ErrorCode::OutOfCapacity, "map revision");
+    }
+    const uint64_t nextRev = (mapping.Revision() > s.map.Revision()) ? mapping.Revision() : (s.map.Revision() + 1u);
+    nextMap.m_revision = nextRev;
+    r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    s.Reset(s.queue.Sequence(), false, true);
+    s.ApplyActionMap(std::move(nextMap));
     return {};
 }
 Result<void> InputRouter::SetSurface(const camera::ScreenAdapter& adapter) {
@@ -1094,11 +1730,25 @@ Result<void> InputRouter::InjectBatch(InputScope expectedScope, uint64_t expecte
     if (events.Size() > size_t(s.queue.Capacity() - s.queue.Count())) {
         return Bad(ErrorCode::OutOfCapacity, "injected batch exceeds queue capacity");
     }
-    // Preflight every event before touching the queue (all-or-nothing, zero partial enqueue).
+    if (events.Size() > UINT64_MAX - s.queue.Sequence()) {
+        return Bad(ErrorCode::OutOfCapacity, "injected batch exceeds sequence range");
+    }
+    // Preflight every event (including intra-batch Disconnect) before touching the queue (zero partial enqueue).
+    bool batchDisconnected[kDeviceLimit]{};
     for (size_t i = 0; i < events.Size(); ++i) {
-        auto valid = s.queue.ValidateHostEvent(events[i]);
+        const auto& ev = events[i];
+        auto valid = s.queue.ValidateHostEvent(ev);
         if (!valid) {
             return Error{valid.Code(), "InputRouter", valid.GetError().message, uint32_t(i + 1)};
+        }
+        if (ev.kind != EventKind::FocusLost && ev.device.index < kDeviceLimit) {
+            if (batchDisconnected[ev.device.index]) {
+                return Error{ErrorCode::InvalidHandle, "InputRouter", "device disconnected earlier in batch",
+                             uint32_t(i + 1)};
+            }
+            if (ev.kind == EventKind::Disconnect) {
+                batchDisconnected[ev.device.index] = true;
+            }
         }
     }
     s.lastInjectedTick = expectedTick;
@@ -1196,6 +1846,9 @@ Result<void> InputRouter::CancelCapture(DeviceId device, uint64_t pointer) {
     if (s.phase == StepPhase::CandidateOpen) {
         return Bad(ErrorCode::InvalidState, "cannot cancel capture during open candidate");
     }
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        s.DiscardCandidate();
+    }
     auto r = s.Pump();
     if (!r) {
         return r;
@@ -1214,12 +1867,54 @@ Result<void> InputRouter::CancelCapture(DeviceId device, uint64_t pointer) {
         c.pointer.clickEligible = false;
         c.clickEligible = false;
         c.active = false;
-        s.queue.ClearPressedPointer(device, pointer);
         s.Notify(c.pointer);
         if (target == 0) {
             s.ReleaseGamePointerControl(device, kind, code, seq);
         }
-        break;
+    }
+    s.queue.ClearPressedPointer(device, pointer);
+    return {};
+}
+Result<void> InputRouter::CancelPointerById(uint64_t pointer) {
+    if (!m_state) {
+        return WrongSource();
+    }
+    auto& s = *m_state;
+    if (s.inCallback) {
+        return ReentrantError();
+    }
+    if (s.phase == StepPhase::CandidateOpen) {
+        return Bad(ErrorCode::InvalidState, "cannot cancel capture during open candidate");
+    }
+    if (s.phase == StepPhase::RollbackPendingRetry) {
+        s.DiscardCandidate();
+    }
+    auto r = s.Pump();
+    if (!r) {
+        return r;
+    }
+    const uint64_t seq = s.queue.Sequence();
+    for (auto& c : s.captures) {
+        if (!c.active || c.pointer.pointer != pointer) {
+            continue;
+        }
+        const DeviceId device = c.pointer.device;
+        const uint64_t target = c.pointer.target;
+        const uint32_t code = c.code;
+        const DeviceKind kind = c.kind;
+        c.pointer.kind = EventKind::Cancel;
+        c.pointer.sequence = seq;
+        c.pointer.tick = s.Stamp().targetTick;
+        c.pointer.clickEligible = false;
+        c.clickEligible = false;
+        c.active = false;
+        s.Notify(c.pointer);
+        if (!s.HasActiveCaptureOn(device, pointer)) {
+            s.queue.ClearPressedPointer(device, pointer);
+        }
+        if (target == 0) {
+            s.ReleaseGamePointerControl(device, kind, code, seq);
+        }
     }
     return {};
 }
@@ -1395,16 +2090,29 @@ Result<ContextToken> InputRouter::PushContext(InputContext context) {
     }
     if ((context.actions.Size() && !context.actions.Data()) || context.mode > ContextBlockMode::BlockLower ||
         context.actions.Size() > kMaxActions ||
-        (!context.actions.Size() && context.mode == ContextBlockMode::ConsumeMatched)) {
+        (!context.actions.Size() && context.contextGroup == kGlobalContextGroup &&
+         context.mode == ContextBlockMode::ConsumeMatched)) {
         return Bad(ErrorCode::InvalidArgument, "context filter");
     }
     uint64_t mask = 0;
-    for (uint32_t i = 0; i < context.actions.Size(); ++i) {
-        uint32_t index = s.map.ActionIndex(context.actions[i]);
-        if (index == UINT32_MAX) {
-            return Bad(ErrorCode::NotFound, "context action", i + 1);
+    if (!context.actions.IsEmpty()) {
+        for (uint32_t i = 0; i < context.actions.Size(); ++i) {
+            uint32_t index = s.map.ActionIndex(context.actions[i]);
+            if (index == UINT32_MAX) {
+                return Bad(ErrorCode::NotFound, "context action", i + 1);
+            }
+            mask |= uint64_t(1) << index;
         }
-        mask |= uint64_t(1) << index;
+    } else if (context.contextGroup != kGlobalContextGroup) {
+        const auto actions = s.map.Actions();
+        for (uint32_t i = 0; i < actions.Size(); ++i) {
+            if (actions[i].contextGroup == context.contextGroup) {
+                mask |= uint64_t(1) << i;
+            }
+        }
+        if (!mask) {
+            return Bad(ErrorCode::NotFound, "context group");
+        }
     }
     if (!mask && context.mode == ContextBlockMode::BlockLower) {
         mask = UINT64_MAX;
@@ -1455,10 +2163,12 @@ ContextToken::ContextToken(ContextToken&& other) noexcept : m_owner(std::move(ot
 }
 ContextToken& ContextToken::operator=(ContextToken&& other) noexcept {
     if (this != &other) {
-        Reset();
-        m_owner = std::move(other.m_owner);
-        m_id = other.m_id;
+        auto nextOwner = std::move(other.m_owner);
+        const uint64_t nextId = other.m_id;
         other.m_id = 0;
+        Reset();
+        m_owner = std::move(nextOwner);
+        m_id = nextId;
     }
     return *this;
 }
@@ -1603,6 +2313,20 @@ uint32_t InputRouter::CaptureCount() const {
     }
     return count;
 }
+uint32_t InputRouter::ActiveTouchCount() const {
+    uint32_t count = 0;
+    if (m_state) {
+        for (const auto& c : m_state->captures) {
+            if (c.active && c.kind == DeviceKind::Touch) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+uint8_t InputRouter::Modifiers() const {
+    return m_state ? m_state->ComputeModifiers() : kModNone;
+}
 QueueStats InputRouter::Stats() const {
     if (!m_state) {
         return {};
@@ -1632,10 +2356,16 @@ RouterMemoryReport InputRouter::MemoryReport() const {
     out.rawEventBytes = sizeof(RawEvent);
     out.queueBufferBytes = static_cast<uint64_t>(out.queueCapacity) * sizeof(RawEvent);
     out.routerStateBytes = sizeof(RouterState);
-    out.actionFrameBytes = sizeof(ActionFrame);
+    const uint64_t publishedEdgeBytes = static_cast<uint64_t>(s.published.EdgeCapacity()) * sizeof(Edge);
+    const uint64_t totalEdgeBytes =
+        (static_cast<uint64_t>(s.next.EdgeCapacity()) + static_cast<uint64_t>(s.candidate.EdgeCapacity()) +
+         static_cast<uint64_t>(s.published.EdgeCapacity())) *
+        sizeof(Edge);
+    out.actionFrameBytes = sizeof(ActionFrame) + publishedEdgeBytes;
     out.actionMapBytes = static_cast<uint64_t>(s.map.Actions().Size()) * sizeof(ActionDef) +
                          static_cast<uint64_t>(s.map.Bindings().Size()) * sizeof(InputBinding);
-    out.totalRouterBytes = out.routerStateBytes + sizeof(TokenOwner) + out.queueBufferBytes + out.actionMapBytes;
+    out.totalRouterBytes =
+        out.routerStateBytes + sizeof(TokenOwner) + out.queueBufferBytes + out.actionMapBytes + totalEdgeBytes;
     out.peakDeviceCount = s.peakDeviceCount;
     out.peakCaptureCount = s.peakCaptureCount;
     out.peakContextCount = s.peakContextCount;

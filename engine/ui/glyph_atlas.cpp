@@ -9,22 +9,46 @@ namespace nova::ui {
 
 namespace {
 
-[[nodiscard]] Error MakeAtlasError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
+// Whitespace owns no pixels, so page eviction cannot bound its metadata.
+// Use at most the initially reserved number of reverse keys for those metrics.
+constexpr size_t kInitialGlyphKeys = 256u;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_ATLAS_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_ATLAS_NOINLINE __declspec(noinline)
+#else
+#define NOVA_ATLAS_NOINLINE
+#endif
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_ATLAS_LABEL(lit) StringView{}
+[[nodiscard]] NOVA_ATLAS_NOINLINE Error MakeAtlasErrorCode(ErrorCode code, uint32_t position = 0u) noexcept {
+    return Error{code, StringView{}, StringView{}, position};
+}
+[[nodiscard]] inline Error MakeAtlasError(ErrorCode code, const char*, uint32_t position = 0u) noexcept {
+    return MakeAtlasErrorCode(code, position);
+}
+#else
+#define NOVA_ATLAS_LABEL(lit) StringView(lit)
+[[nodiscard]] NOVA_ATLAS_NOINLINE Error MakeAtlasError(ErrorCode code, const char* message,
+                                                       uint32_t position = 0u) noexcept {
     return Error{code, StringView("UI.GlyphAtlas"), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] uint16_t ClampPixelSize(uint16_t sizePx) noexcept {
     if (sizePx < 8u) {
         return 8u;
     }
-    if (sizePx > 96u) {
-        return 96u;
+    if (sizePx > kMaxGlyphPixelSize) {
+        return kMaxGlyphPixelSize;
     }
     return sizePx;
 }
 
 [[nodiscard]] float ClampScale(float scale) noexcept {
-    if (!(scale > 0.25f)) {
+    if (!std::isfinite(scale) || !(scale >= 0.25f)) {
         return 1.0f;
     }
     if (scale > 4.0f) {
@@ -34,9 +58,19 @@ namespace {
 }
 
 [[nodiscard]] int32_t RoundToInt32(float v) noexcept {
+    if (!std::isfinite(v)) {
+        return 0;
+    }
+    if (v >= 2147483520.0f) {
+        return 2147483520;
+    }
+    if (v <= -2147483520.0f) {
+        return -2147483520;
+    }
     return static_cast<int32_t>(floorf(v + 0.5f));
 }
 
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
 [[nodiscard]] bool IsUpperAscii(uint32_t cp) noexcept { return cp >= 'A' && cp <= 'Z'; }
 
 [[nodiscard]] bool IsDigitAscii(uint32_t cp) noexcept { return cp >= '0' && cp <= '9'; }
@@ -49,6 +83,7 @@ namespace {
     return (cp >= 0x21u && cp <= 0x2Fu) || (cp >= 0x3Au && cp <= 0x40u) || (cp >= 0x5Bu && cp <= 0x60u) ||
            (cp >= 0x7Bu && cp <= 0x7Eu);
 }
+#endif
 
 void FillDeterministicGlyphR8(uint32_t codepoint, int32_t width, int32_t height, bool isFallback,
                               Span<uint8_t> outPixels) noexcept {
@@ -82,7 +117,13 @@ void FillDeterministicGlyphR8(uint32_t codepoint, int32_t width, int32_t height,
 }
 
 [[nodiscard]] uint64_t AlignUpU64(uint64_t value, uint64_t alignment) noexcept {
+    if (alignment <= 1u) {
+        return value;
+    }
     const uint64_t mask = alignment - 1u;
+    if (value > UINT64_MAX - mask) {
+        return UINT64_MAX & ~mask;
+    }
     return (value + mask) & ~mask;
 }
 
@@ -110,11 +151,16 @@ bool IsCjkCodepoint(uint32_t cp) noexcept {
 
 bool IsAsciiPrintable(uint32_t cp) noexcept { return cp >= 0x20u && cp <= 0x7Eu; }
 
-bool IsLineBreakableAfter(uint32_t cp) noexcept {
-    return IsCjkCodepoint(cp) || cp == ' ' || cp == '\t' || cp == '-' || cp == '/' || cp == ',' || cp == '.' ||
-           cp == 0x3001u || cp == 0x3002u || cp == 0xFF0Cu;
+bool IsZeroWidthWhitespace(uint32_t cp) noexcept {
+    return cp == '\n' || cp == '\r' || cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0xFEFFu;
 }
 
+bool IsLineBreakableAfter(uint32_t cp) noexcept {
+    return IsCjkCodepoint(cp) || cp == ' ' || cp == '\t' || cp == '\n' || cp == 0x200Bu || cp == '-' || cp == '/' ||
+           cp == ',' || cp == '.' || cp == 0x3001u || cp == 0x3002u || cp == 0xFF0Cu;
+}
+
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
 FontFaceMetrics DesktopGlyphRasterizer::QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t /*weight*/,
                                                          float scale) const noexcept {
     const int32_t clamped = static_cast<int32_t>(ClampPixelSize(pixelSize));
@@ -150,7 +196,37 @@ bool DesktopGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request
     outInfo.actualFontId = fm.actualFontId;
     outInfo.actualScale = fm.scale;
 
-    if (m_fontMissing || IsCodepointBlocked(cp) || cp == 0xFFFDu || (!IsCjkCodepoint(cp) && !IsAsciiPrintable(cp))) {
+    if (m_fontMissing || IsCodepointBlocked(cp) || cp == 0xFFFDu) {
+        outInfo.found = false;
+        outInfo.hostFailed = false;
+        return false;
+    }
+
+    if (IsZeroWidthWhitespace(cp)) {
+        outInfo.found = true;
+        outInfo.hostFailed = false;
+        outInfo.isWhitespace = true;
+        outInfo.advancePx = 0;
+        outInfo.bitmapWidth = 0;
+        outInfo.bitmapHeight = 0;
+        outInfo.bearingX = 0;
+        outInfo.bearingY = 0;
+        return true;
+    }
+
+    if (cp == '\t') {
+        outInfo.found = true;
+        outInfo.hostFailed = false;
+        outInfo.isWhitespace = true;
+        outInfo.advancePx = scaledSize * 2;
+        outInfo.bitmapWidth = 0;
+        outInfo.bitmapHeight = 0;
+        outInfo.bearingX = 0;
+        outInfo.bearingY = 0;
+        return true;
+    }
+
+    if (!IsCjkCodepoint(cp) && !IsAsciiPrintable(cp)) {
         outInfo.found = false;
         outInfo.hostFailed = false;
         return false;
@@ -248,6 +324,7 @@ bool DesktopGlyphRasterizer::IsCodepointBlocked(uint32_t codepoint) const noexce
     }
     return false;
 }
+#endif // NOVA_UI_ENABLE_DESKTOP_RASTERIZER
 
 FontFaceMetrics CanvasGlyphRasterizer::QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t /*weight*/,
                                                         float scale) const noexcept {
@@ -292,6 +369,19 @@ bool CanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request,
         }
     }
 
+    if (IsZeroWidthWhitespace(request.codepoint)) {
+        outInfo.found = true;
+        outInfo.hostFailed = false;
+        outInfo.isWhitespace = true;
+        outInfo.advancePx = 0;
+        outInfo.bitmapWidth = 0;
+        outInfo.bitmapHeight = 0;
+        outInfo.bearingX = 0;
+        outInfo.bearingY = 0;
+        outInfo.actualFontId = QueryFaceMetrics(request.family, request.pixelSize, request.weight, request.scale).actualFontId;
+        return true;
+    }
+
     if (m_hostFn != nullptr) {
         GlyphRasterizeRequest scaledReq = request;
         scaledReq.scale = effectiveScale;
@@ -310,6 +400,7 @@ bool CanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request,
         return true;
     }
 
+#if NOVA_UI_ENABLE_DESKTOP_RASTERIZER
     // Default deterministic Canvas 2D simulation sharing exact effectiveScale for pixels and metrics.
     DesktopGlyphRasterizer fallback;
     GlyphRasterizeRequest scaledReq = request;
@@ -322,6 +413,12 @@ bool CanvasGlyphRasterizer::RasterizeGlyph(const GlyphRasterizeRequest& request,
     const FontFaceMetrics fm = QueryFaceMetrics(request.family, request.pixelSize, request.weight, request.scale);
     outInfo.actualFontId = fm.actualFontId;
     return true;
+#else
+    (void)outR8Pixels;
+    outInfo.found = false;
+    outInfo.hostFailed = true;
+    return false;
+#endif
 }
 
 void CanvasGlyphRasterizer::SetCodepointHostFailure(uint32_t codepoint, bool fail) noexcept {
@@ -353,8 +450,9 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
     if (!allocator.IsValid()) {
         return Result<void>::Failure(MakeAtlasError(ErrorCode::InvalidArgument, "invalid allocator for glyph atlas", 1));
     }
-    if (config.pageWidth < 64u || config.pageHeight < 64u || config.maxPages == 0u ||
-        config.maxPages > kMaxAtlasPagesHardLimit || config.pageWidth > SIZE_MAX / config.pageHeight ||
+    if (config.pageWidth < 64u || config.pageHeight < 64u || config.pageWidth > 4096u || config.pageHeight > 4096u ||
+        config.maxPages == 0u || config.maxPages > kMaxAtlasPagesHardLimit ||
+        config.pageWidth > SIZE_MAX / config.pageHeight || config.paddingPx > 16u ||
         config.paddingPx > (config.pageWidth - 14u) / 2u || config.paddingPx > (config.pageHeight - 14u) / 2u) {
         return Result<void>::Failure(
             MakeAtlasError(ErrorCode::InvalidArgument, "atlas page dimensions or page count out of range", 2));
@@ -373,8 +471,10 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
     m_liveKeys = Array<GlyphKey>(allocator);
     m_scratchPixels = Array<uint8_t>(allocator);
     m_lastFlushedRects = Array<AtlasDirtyRect>(allocator);
+    m_retiredStaging = Array<RetiredStagingBuffer>(allocator);
 
-    if (!m_liveKeys.Reserve(256u) || !ResizeBytes(m_scratchPixels, 128u * 128u) || !m_lastFlushedRects.Reserve(config.maxPages)) {
+    if (!m_liveKeys.Reserve(kInitialGlyphKeys) || !ResizeBytes(m_scratchPixels, 128u * 128u) ||
+        !m_lastFlushedRects.Reserve(config.maxPages) || !m_retiredStaging.Reserve(8u)) {
         Shutdown();
         return Result<void>::Failure(MakeAtlasError(ErrorCode::OutOfMemory, "glyph atlas scratch allocation failed", 3));
     }
@@ -394,9 +494,12 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
         page.active = false;
         page.pinnedInFrame = false;
         page.dirty = false;
+        page.rgbaFullPageDirty = false;
+        page.rgbaDirtyRects = Array<AtlasDirtyRect>(allocator);
         page.shelves = Array<Shelf>(allocator);
         page.pixelsR8 = Array<uint8_t>(allocator);
-        if (!page.shelves.Reserve(kMaxShelvesPerPage) || !ResizeBytes(page.pixelsR8, pageBytes)) {
+        if (!page.rgbaDirtyRects.Reserve(kMaxRgbaDirtyRectsPerPage) || !page.shelves.Reserve(kMaxShelvesPerPage) ||
+            !ResizeBytes(page.pixelsR8, pageBytes)) {
             Shutdown();
             return Result<void>::Failure(MakeAtlasError(ErrorCode::OutOfMemory, "atlas page allocation failed", 4));
         }
@@ -430,10 +533,41 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
     return Result<void>::Success();
 }
 
+void DynamicGlyphAtlas::ReclaimRetiredStagingBuffers() noexcept {
+    if (m_device == nullptr || m_device->IsLost() || m_device->GetEpoch() != m_deviceEpoch) {
+        m_retiredStaging.Clear();
+        return;
+    }
+    size_t writeIdx = 0u;
+    for (size_t i = 0u; i < m_retiredStaging.Size(); ++i) {
+        const RetiredStagingBuffer& entry = m_retiredStaging.Data()[i];
+        const bool complete = !entry.retireAfter.IsValid() || entry.retireAfter.epoch != m_deviceEpoch ||
+                              m_device->IsComplete(entry.retireAfter);
+        if (complete) {
+            if (entry.buffer.IsValid()) {
+                (void)m_device->DestroyBuffer(entry.buffer);
+            }
+        } else {
+            m_retiredStaging.Data()[writeIdx++] = entry;
+        }
+    }
+    while (m_retiredStaging.Size() > writeIdx) {
+        m_retiredStaging.PopBack();
+    }
+}
+
 void DynamicGlyphAtlas::Shutdown() noexcept {
     if (m_device != nullptr && !m_device->IsLost()) {
-        if (InFlightPageCount() != 0u) {
+        const bool stagingInFlight = m_stagingBuffer.IsValid() && m_stagingLastUploadToken.IsValid() &&
+                                     m_stagingLastUploadToken.epoch == m_deviceEpoch &&
+                                     !m_device->IsComplete(m_stagingLastUploadToken);
+        if (InFlightPageCount() != 0u || stagingInFlight || !m_retiredStaging.IsEmpty()) {
             (void)m_device->WaitIdle();
+        }
+        for (size_t i = 0u; i < m_retiredStaging.Size(); ++i) {
+            if (m_retiredStaging.Data()[i].buffer.IsValid()) {
+                (void)m_device->DestroyBuffer(m_retiredStaging.Data()[i].buffer);
+            }
         }
         if (m_stagingBuffer.IsValid()) {
             (void)m_device->DestroyBuffer(m_stagingBuffer);
@@ -442,14 +576,18 @@ void DynamicGlyphAtlas::Shutdown() noexcept {
             DestroyPageTexture(m_pages[i]);
         }
     }
+    m_retiredStaging.Reset();
     m_stagingBuffer = rhi::BufferHandle{};
     m_stagingCapacity = 0u;
+    m_stagingLastUploadToken = rhi::SubmissionToken{};
     for (uint32_t i = 0; i < kMaxAtlasPagesHardLimit; ++i) {
         m_pages[i].rhiTexture = rhi::TextureHandle{};
         m_pages[i].lastSubmittedToken = rhi::SubmissionToken{};
         m_pages[i].active = false;
         m_pages[i].pinnedInFrame = false;
         m_pages[i].dirty = false;
+        m_pages[i].rgbaFullPageDirty = false;
+        m_pages[i].rgbaDirtyRects.Reset();
         m_pages[i].shelves.Reset();
         m_pages[i].pixelsR8.Reset();
     }
@@ -469,11 +607,19 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
     if (newDevice != nullptr && newDevice->IsLost()) {
         return Result<void>::Failure(MakeAtlasError(ErrorCode::InvalidState, "replacement device lost", 2));
     }
-    const bool releaseOld = m_device != nullptr && !m_device->IsLost() && m_deviceEpoch == m_device->GetEpoch();
-    if (releaseOld && InFlightPageCount() != 0u) {
+    bool releaseOld = m_device != nullptr && !m_device->IsLost() && m_deviceEpoch == m_device->GetEpoch();
+    const bool stagingInFlight = releaseOld && m_stagingBuffer.IsValid() && m_stagingLastUploadToken.IsValid() &&
+                                 m_stagingLastUploadToken.epoch == m_deviceEpoch &&
+                                 !m_device->IsComplete(m_stagingLastUploadToken);
+    if (releaseOld && (InFlightPageCount() != 0u || stagingInFlight || !m_retiredStaging.IsEmpty())) {
         const Result<void> waited = m_device->WaitIdle();
         if (waited.IsErr()) {
-            return waited;
+            if (newDevice != nullptr) {
+                return waited;
+            }
+            // A detach ends the device lease even if uploads are still in
+            // flight. Let device teardown reclaim them and keep the CPU pages.
+            releaseOld = false;
         }
     }
     // Allocate the complete replacement before dropping any usable handle.
@@ -496,6 +642,11 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
         }
     }
     if (releaseOld) {
+        for (size_t i = 0u; i < m_retiredStaging.Size(); ++i) {
+            if (m_retiredStaging.Data()[i].buffer.IsValid()) {
+                (void)m_device->DestroyBuffer(m_retiredStaging.Data()[i].buffer);
+            }
+        }
         if (m_stagingBuffer.IsValid()) {
             (void)m_device->DestroyBuffer(m_stagingBuffer);
         }
@@ -503,8 +654,10 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
             DestroyPageTexture(m_pages[i]);
         }
     }
+    m_retiredStaging.Clear();
     m_stagingBuffer = rhi::BufferHandle{};
     m_stagingCapacity = 0u;
+    m_stagingLastUploadToken = rhi::SubmissionToken{};
     m_device = newDevice;
     m_deviceEpoch = newDevice != nullptr ? newDevice->GetEpoch() : 0u;
 
@@ -521,6 +674,9 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
             page.dirtyMinY = 0u;
             page.dirtyMaxX = m_config.pageWidth;
             page.dirtyMaxY = m_config.pageHeight;
+            // The render bridge restores the RGBA callback texture from its CPU
+            // copy. Preserve any pending deltas, but do not enqueue the restored
+            // page a second time and consume the ring needed by mesh rebuilds.
         }
     }
     ++m_stats.atlasVersion;
@@ -529,6 +685,7 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
 
 void DynamicGlyphAtlas::BeginFrame(uint64_t frameIndex) noexcept {
     m_currentFrame = frameIndex > m_currentFrame ? frameIndex : (m_currentFrame + 1u);
+    ReclaimRetiredStagingBuffers();
     for (uint32_t i = 0; i < m_config.maxPages; ++i) {
         m_pages[i].pinnedInFrame = false;
     }
@@ -642,7 +799,10 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
     }
 
     if (AtlasGlyphEntry* existing = m_glyphMap.Find(key); existing != nullptr) {
-        if (!existing->isWhitespace && existing->pageIndex < m_config.maxPages) {
+        if (existing->isWhitespace) {
+            // Whitespace survives page reuse but never pins a texture.
+            existing->pageGeneration = m_pages[0].pageGeneration;
+        } else if (existing->pageIndex < m_config.maxPages) {
             Page& page = m_pages[existing->pageIndex];
             page.lastUsedFrame = m_currentFrame;
             page.pinnedInFrame = true;
@@ -664,8 +824,35 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
     req.scale = scale;
     req.style = key.style;
 
+    // Dynamically grow m_scratchPixels so large HiDPI glyphs (e.g. 64px @ dpr=2.0 -> 128px+) never fail.
+    const uint32_t usableWidth = m_config.pageWidth - m_config.paddingPx * 2u;
+    const uint32_t usableHeight = m_config.pageHeight - m_config.paddingPx * 2u;
+    const size_t maxUsableBytes = static_cast<size_t>(usableWidth) * static_cast<size_t>(usableHeight);
+    {
+        const int32_t estPx = RoundToInt32(static_cast<float>(ClampPixelSize(key.pixelSize)) * ClampScale(scale));
+        const uint32_t estSide = estPx > 0 ? static_cast<uint32_t>(estPx) + 16u : 128u;
+        size_t estBytes = static_cast<size_t>(estSide) * static_cast<size_t>(estSide);
+        if (estBytes > maxUsableBytes) {
+            estBytes = maxUsableBytes;
+        }
+        if (estBytes > m_scratchPixels.Size()) {
+            (void)ResizeBytes(m_scratchPixels, estBytes);
+        }
+    }
+
     RasterizedGlyphInfo info{};
-    const bool rasterOk = rasterizer.RasterizeGlyph(req, m_scratchPixels.AsSpan(), info);
+    bool rasterOk = rasterizer.RasterizeGlyph(req, m_scratchPixels.AsSpan(), info);
+    if (!rasterOk && info.hostFailed && info.bitmapWidth > 0 && info.bitmapHeight > 0 &&
+        static_cast<uint32_t>(info.bitmapWidth) <= usableWidth &&
+        static_cast<uint32_t>(info.bitmapHeight) <= usableHeight) {
+        const uint64_t requiredBytes64 =
+            static_cast<uint64_t>(info.bitmapWidth) * static_cast<uint64_t>(info.bitmapHeight);
+        if (requiredBytes64 > m_scratchPixels.Size() && requiredBytes64 <= maxUsableBytes &&
+            ResizeBytes(m_scratchPixels, static_cast<size_t>(requiredBytes64))) {
+            info = RasterizedGlyphInfo{};
+            rasterOk = rasterizer.RasterizeGlyph(req, m_scratchPixels.AsSpan(), info);
+        }
+    }
     const bool invalidBitmap = !info.isWhitespace &&
         (info.bitmapWidth <= 0 || info.bitmapHeight <= 0 ||
          static_cast<uint64_t>(info.bitmapWidth) * static_cast<uint64_t>(info.bitmapHeight) > m_scratchPixels.Size());
@@ -693,9 +880,25 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
     entry.isPlaceholder = false;
     entry.isWhitespace = info.isWhitespace;
 
-    // The reverse list drives eviction. Never publish a map entry that it
-    // cannot track (including at the initial 256-key boundary).
-    if ((m_liveKeys.Size() == m_liveKeys.Capacity() && !m_liveKeys.Reserve(m_liveKeys.Size() * 2u)) ||
+    // Keep whitespace in a bounded prefix. Both eviction and explicit
+    // invalidation compact the list in order. Only a whitespace miss needs
+    // this search, so normal glyphs and repeated measurements pay no scan.
+    size_t whitespaceCount = 0u;
+    if (info.isWhitespace) {
+        size_t end = m_liveKeys.Size() < kInitialGlyphKeys ? m_liveKeys.Size() : kInitialGlyphKeys;
+        while (whitespaceCount < end) {
+            const size_t mid = (whitespaceCount + end) / 2u;
+            const auto* candidate = m_glyphMap.Find(m_liveKeys.Data()[mid]);
+            if (candidate && candidate->isWhitespace) {
+                whitespaceCount = mid + 1u;
+            } else {
+                end = mid;
+            }
+        }
+    }
+    const bool replaceWhitespace = whitespaceCount == kInitialGlyphKeys;
+    if ((!replaceWhitespace && m_liveKeys.Size() == m_liveKeys.Capacity() &&
+         !m_liveKeys.Reserve(m_liveKeys.Size() * 2u)) ||
         !m_glyphMap.Reserve(m_liveKeys.Size() + 1u)) {
         ++m_stats.atlasFullCount;
         ++m_stats.placeholderFallbackCount;
@@ -708,7 +911,19 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
         entry.pageGeneration = m_pages[0].pageGeneration;
         entry.uploadComplete = true;
         if (m_glyphMap.TryInsert(key, entry) == FlatHashMap<GlyphKey, AtlasGlyphEntry>::MapStatus::Ok) {
-            (void)m_liveKeys.TryPushBack(key);
+            // Publish first so allocation failure never discards a cached
+            // advance. A full prefix replaces one slot without shifting keys.
+            if (replaceWhitespace) {
+                GlyphKey& victim = m_liveKeys.Data()[HashKey(key) % kInitialGlyphKeys];
+                (void)m_glyphMap.TryRemove(victim);
+                victim = key;
+            } else if (whitespaceCount < m_liveKeys.Size()) {
+                const GlyphKey displaced = m_liveKeys.Data()[whitespaceCount];
+                (void)m_liveKeys.TryPushBack(displaced);
+                m_liveKeys.Data()[whitespaceCount] = key;
+            } else {
+                (void)m_liveKeys.TryPushBack(key);
+            }
             ++m_stats.glyphsRasterized;
             m_stats.liveGlyphCount = static_cast<uint32_t>(m_liveKeys.Size());
             if (m_stats.liveGlyphCount > m_stats.peakGlyphCount) {
@@ -720,8 +935,6 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
 
     const uint32_t w = static_cast<uint32_t>(info.bitmapWidth);
     const uint32_t h = static_cast<uint32_t>(info.bitmapHeight);
-    const uint32_t usableWidth = m_config.pageWidth - m_config.paddingPx * 2u;
-    const uint32_t usableHeight = m_config.pageHeight - m_config.paddingPx * 2u;
     if (w > usableWidth || h > usableHeight) {
         // Even an empty page cannot hold this glyph. Do not evict a good page.
         ++m_stats.atlasFullCount;
@@ -827,6 +1040,15 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
     return entry;
 }
 
+void DynamicGlyphAtlas::ForgetKeysOnFontVersionWrap() noexcept {
+    // The next 8-bit version may already exist in the lookup. Forget only
+    // lookups. Recorded meshes still own their rectangles, pins and fences.
+    m_glyphMap.Clear();
+    m_liveKeys.Clear();
+    m_stats.liveGlyphCount = 0u;
+    ++m_stats.atlasVersion;
+}
+
 uint32_t DynamicGlyphAtlas::InvalidateCodepoint(uint32_t codepoint) noexcept {
     if (!m_initialized) {
         return 0u;
@@ -901,28 +1123,56 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         }
         requiredStaging = AlignUpU64(requiredStaging > 0u ? requiredStaging : 4u, 4u);
 
-        if (!m_stagingBuffer.IsValid() || m_stagingCapacity < requiredStaging) {
+        ReclaimRetiredStagingBuffers();
+
+        const bool stagingInFlight = m_stagingBuffer.IsValid() && m_stagingLastUploadToken.IsValid() &&
+                                     m_stagingLastUploadToken.epoch == m_deviceEpoch &&
+                                     !m_device->IsComplete(m_stagingLastUploadToken);
+        if (!m_stagingBuffer.IsValid() || m_stagingCapacity < requiredStaging || stagingInFlight) {
             if (m_stagingBuffer.IsValid()) {
-                (void)m_device->DestroyBuffer(m_stagingBuffer);
+                if (stagingInFlight) {
+                    if (!m_retiredStaging.TryPushBack(
+                            RetiredStagingBuffer{m_stagingBuffer, m_stagingLastUploadToken})) {
+                        return Result<uint32_t>::Failure(
+                            MakeAtlasError(ErrorCode::OutOfMemory, "retired staging queue exhausted", 5));
+                    }
+                } else {
+                    (void)m_device->DestroyBuffer(m_stagingBuffer);
+                }
                 m_stagingBuffer = rhi::BufferHandle{};
                 m_stagingCapacity = 0u;
+                m_stagingLastUploadToken = rhi::SubmissionToken{};
             }
             rhi::BufferDesc bdesc;
-            bdesc.label = StringView("UI.GlyphAtlasStaging");
+            bdesc.label = NOVA_ATLAS_LABEL("UI.GlyphAtlasStaging");
             bdesc.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
             bdesc.memory = rhi::MemoryType::CPUToGPU;
             bdesc.size = requiredStaging;
+#if defined(__EMSCRIPTEN__)
+            // A small first draw can be followed by a much wider dirty rect
+            // after layout. Avoid growing the WebGL buffer (and its synchronous
+            // allocation check) in rAF. Reserve at most one 512x512 R8 page
+            // ahead of demand. The copy below still uses only the dirty bytes.
+            if (m_device->GetBackendType() == rhi::BackendType::WebGL2) {
+                constexpr uint64_t kMaxReserve = 512u * 512u;
+                const uint64_t pageBytes = uint64_t(m_config.pageWidth) * m_config.pageHeight;
+                const uint64_t reserve = pageBytes < kMaxReserve ? AlignUpU64(pageBytes, 4u) : kMaxReserve;
+                if (bdesc.size < reserve) {
+                    bdesc.size = reserve;
+                }
+            }
+#endif
             const Result<rhi::BufferHandle> created = m_device->CreateBuffer(bdesc);
             if (created.IsErr()) {
                 return Result<uint32_t>::Failure(created.GetError());
             }
             m_stagingBuffer = created.Value();
-            m_stagingCapacity = requiredStaging;
+            m_stagingCapacity = bdesc.size;
         }
 
         rhi::CommandEncoder encoder;
         rhi::CommandEncoderDescriptor encDesc;
-        encDesc.label = StringView("UI.GlyphAtlasUpload");
+        encDesc.label = NOVA_ATLAS_LABEL("UI.GlyphAtlasUpload");
         const Result<void> encInit = encoder.Initialize(*m_device, m_allocator, encDesc);
         if (encInit.IsErr()) {
             return Result<uint32_t>::Failure(encInit.GetError());
@@ -993,6 +1243,7 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             return Result<uint32_t>::Failure(
                 MakeAtlasError(ErrorCode::InvalidState, "atlas upload returned invalid token", 4));
         }
+        m_stagingLastUploadToken = submittedToken;
     }
 
     for (size_t i = 0; i < m_lastFlushedRects.Size(); ++i) {
@@ -1052,6 +1303,43 @@ Span<const uint8_t> DynamicGlyphAtlas::PagePixelsR8(uint32_t pageIndex) const no
     return m_pages[pageIndex].pixelsR8.AsSpan();
 }
 
+bool DynamicGlyphAtlas::HasRgbaDirtyRects(uint32_t pageIndex) const noexcept {
+    if (!m_initialized || pageIndex >= m_config.maxPages || !m_pages[pageIndex].active) {
+        return false;
+    }
+    return m_pages[pageIndex].rgbaFullPageDirty || !m_pages[pageIndex].rgbaDirtyRects.IsEmpty();
+}
+
+bool DynamicGlyphAtlas::IsRgbaFullPageDirty(uint32_t pageIndex) const noexcept {
+    if (!m_initialized || pageIndex >= m_config.maxPages || !m_pages[pageIndex].active) {
+        return false;
+    }
+    return m_pages[pageIndex].rgbaFullPageDirty;
+}
+
+Span<const AtlasDirtyRect> DynamicGlyphAtlas::RgbaDirtyRects(uint32_t pageIndex) const noexcept {
+    if (!m_initialized || pageIndex >= m_config.maxPages || !m_pages[pageIndex].active) {
+        return Span<const AtlasDirtyRect>{};
+    }
+    return m_pages[pageIndex].rgbaDirtyRects.AsSpan();
+}
+
+void DynamicGlyphAtlas::ClearRgbaDirtyRects(uint32_t pageIndex) noexcept {
+    if (!m_initialized || pageIndex >= m_config.maxPages) {
+        return;
+    }
+    m_pages[pageIndex].rgbaFullPageDirty = false;
+    m_pages[pageIndex].rgbaDirtyRects.Clear();
+}
+
+void DynamicGlyphAtlas::MarkRgbaFullPageDirty(uint32_t pageIndex) noexcept {
+    if (!m_initialized || pageIndex >= m_config.maxPages || !m_pages[pageIndex].active) {
+        return;
+    }
+    m_pages[pageIndex].rgbaFullPageDirty = true;
+    m_pages[pageIndex].rgbaDirtyRects.Clear();
+}
+
 uint32_t DynamicGlyphAtlas::PageGeneration(uint32_t pageIndex) const noexcept {
     if (!m_initialized || pageIndex >= m_config.maxPages) {
         return 0u;
@@ -1061,7 +1349,7 @@ uint32_t DynamicGlyphAtlas::PageGeneration(uint32_t pageIndex) const noexcept {
 
 Result<rhi::TextureHandle> DynamicGlyphAtlas::AllocatePageTexture(rhi::IDevice& device) const noexcept {
     rhi::TextureDesc desc;
-    desc.label = StringView("UI.GlyphAtlasPage");
+    desc.label = NOVA_ATLAS_LABEL("UI.GlyphAtlasPage");
     desc.dimension = rhi::TextureDimension::Dim2D;
     desc.format = rhi::Format::R8Unorm;
     desc.extent = rhi::Extent3D{m_config.pageWidth, m_config.pageHeight, 1u};
@@ -1100,6 +1388,8 @@ void DynamicGlyphAtlas::ResetPageLayout(Page& page, bool reservePlaceholder) noe
     page.dirtyMinY = m_config.pageHeight;
     page.dirtyMaxX = 0u;
     page.dirtyMaxY = 0u;
+    page.rgbaFullPageDirty = false;
+    page.rgbaDirtyRects.Clear();
     if (!page.pixelsR8.IsEmpty()) {
         memset(page.pixelsR8.Data(), 0, page.pixelsR8.Size());
     }
@@ -1129,8 +1419,9 @@ void DynamicGlyphAtlas::WritePlaceholderIntoPage0() noexcept {
 bool DynamicGlyphAtlas::TryPackInPage(Page& page, uint32_t width, uint32_t height, uint32_t& outX,
                                       uint32_t& outY) noexcept {
     const uint32_t pad = m_config.paddingPx;
-    if (width == 0u || height == 0u || width + pad * 2u > m_config.pageWidth ||
-        height + pad * 2u > m_config.pageHeight) {
+    const uint32_t twoPad = pad * 2u;
+    if (width == 0u || height == 0u || twoPad >= m_config.pageWidth || twoPad >= m_config.pageHeight ||
+        width > m_config.pageWidth - twoPad || height > m_config.pageHeight - twoPad) {
         return false;
     }
 
@@ -1139,7 +1430,8 @@ bool DynamicGlyphAtlas::TryPackInPage(Page& page, uint32_t width, uint32_t heigh
     uint32_t bestWaste = UINT32_MAX;
     for (size_t i = 0; i < page.shelves.Size(); ++i) {
         const Shelf& s = page.shelves.Data()[i];
-        if (height <= s.height && s.cursorX + width + pad <= m_config.pageWidth) {
+        if (height <= s.height && s.cursorX <= m_config.pageWidth - pad &&
+            width <= m_config.pageWidth - pad - s.cursorX) {
             const uint32_t waste = s.height - height;
             if (waste < bestWaste) {
                 bestWaste = waste;
@@ -1163,7 +1455,7 @@ bool DynamicGlyphAtlas::TryPackInPage(Page& page, uint32_t width, uint32_t heigh
     if (page.shelves.Size() >= kMaxShelvesPerPage) {
         return false;
     }
-    if (page.nextShelfY + height + pad > m_config.pageHeight) {
+    if (page.nextShelfY > m_config.pageHeight - pad || height > m_config.pageHeight - pad - page.nextShelfY) {
         return false;
     }
     Shelf created;
@@ -1179,8 +1471,89 @@ bool DynamicGlyphAtlas::TryPackInPage(Page& page, uint32_t width, uint32_t heigh
     return true;
 }
 
+void DynamicGlyphAtlas::RecordRgbaDirtyRect(Page& page, uint32_t minX, uint32_t minY, uint32_t maxX,
+                                            uint32_t maxY) noexcept {
+    if (page.rgbaFullPageDirty || maxX <= minX || maxY <= minY) {
+        return;
+    }
+    const uint64_t pad = m_config.paddingPx;
+    const uint32_t newW = maxX - minX;
+    const uint32_t newH = maxY - minY;
+    const uint64_t newArea = static_cast<uint64_t>(newW) * static_cast<uint64_t>(newH);
+
+    // Coalesce glyphs packed on the same shelf / adjacent strip to keep upload count low without inflating area.
+    for (size_t i = 0u; i < page.rgbaDirtyRects.Size(); ++i) {
+        AtlasDirtyRect& r = page.rgbaDirtyRects.Data()[i];
+        const uint32_t rMaxX = r.x + r.width;
+        const uint32_t rMaxY = r.y + r.height;
+        const uint32_t uMinX = minX < r.x ? minX : r.x;
+        const uint32_t uMinY = minY < r.y ? minY : r.y;
+        const uint32_t uMaxX = maxX > rMaxX ? maxX : rMaxX;
+        const uint32_t uMaxY = maxY > rMaxY ? maxY : rMaxY;
+        const uint64_t unionArea = static_cast<uint64_t>(uMaxX - uMinX) * static_cast<uint64_t>(uMaxY - uMinY);
+        const uint64_t sumArea = static_cast<uint64_t>(r.width) * static_cast<uint64_t>(r.height) + newArea;
+        const bool sameBand = (static_cast<uint64_t>(minY) <= static_cast<uint64_t>(rMaxY) + pad &&
+                               static_cast<uint64_t>(maxY) + pad >= static_cast<uint64_t>(r.y));
+        const bool horizClose = (static_cast<uint64_t>(minX) <= static_cast<uint64_t>(rMaxX) + pad * 2u &&
+                                 static_cast<uint64_t>(maxX) + pad * 2u >= static_cast<uint64_t>(r.x));
+        if ((sameBand && horizClose) && unionArea <= sumArea + (sumArea >> 2u) + 64u) {
+            r.x = uMinX;
+            r.y = uMinY;
+            r.width = uMaxX - uMinX;
+            r.height = uMaxY - uMinY;
+            return;
+        }
+    }
+
+    if (page.rgbaDirtyRects.Size() < kMaxRgbaDirtyRectsPerPage) {
+        if (page.rgbaDirtyRects.TryPushBack(AtlasDirtyRect{page.pageIndex, minX, minY, newW, newH})) {
+            return;
+        }
+    }
+
+    if (page.rgbaDirtyRects.IsEmpty()) {
+        page.rgbaFullPageDirty = true;
+        return;
+    }
+
+    // Rect list full: merge into the existing rect that minimizes extra area growth.
+    size_t bestIdx = 0u;
+    uint64_t bestExtra = UINT64_MAX;
+    for (size_t i = 0u; i < page.rgbaDirtyRects.Size(); ++i) {
+        const AtlasDirtyRect& r = page.rgbaDirtyRects.Data()[i];
+        const uint32_t rMaxX = r.x + r.width;
+        const uint32_t rMaxY = r.y + r.height;
+        const uint32_t uMinX = minX < r.x ? minX : r.x;
+        const uint32_t uMinY = minY < r.y ? minY : r.y;
+        const uint32_t uMaxX = maxX > rMaxX ? maxX : rMaxX;
+        const uint32_t uMaxY = maxY > rMaxY ? maxY : rMaxY;
+        const uint64_t unionArea = static_cast<uint64_t>(uMaxX - uMinX) * static_cast<uint64_t>(uMaxY - uMinY);
+        const uint64_t oldArea = static_cast<uint64_t>(r.width) * static_cast<uint64_t>(r.height);
+        const uint64_t extra = unionArea > oldArea ? (unionArea - oldArea) : 0u;
+        if (extra < bestExtra) {
+            bestExtra = extra;
+            bestIdx = i;
+        }
+    }
+    AtlasDirtyRect& target = page.rgbaDirtyRects.Data()[bestIdx];
+    const uint32_t rMaxX = target.x + target.width;
+    const uint32_t rMaxY = target.y + target.height;
+    const uint32_t uMinX = minX < target.x ? minX : target.x;
+    const uint32_t uMinY = minY < target.y ? minY : target.y;
+    const uint32_t uMaxX = maxX > rMaxX ? maxX : rMaxX;
+    const uint32_t uMaxY = maxY > rMaxY ? maxY : rMaxY;
+    target.x = uMinX;
+    target.y = uMinY;
+    target.width = uMaxX - uMinX;
+    target.height = uMaxY - uMinY;
+}
+
 void DynamicGlyphAtlas::BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY, uint32_t width, uint32_t height,
                                         Span<const uint8_t> srcR8) noexcept {
+    if (dstX >= m_config.pageWidth || dstY >= m_config.pageHeight || width > m_config.pageWidth - dstX ||
+        height > m_config.pageHeight - dstY) {
+        return;
+    }
     for (uint32_t row = 0; row < height; ++row) {
         const size_t dstOff =
             static_cast<size_t>(dstY + row) * static_cast<size_t>(m_config.pageWidth) + static_cast<size_t>(dstX);
@@ -1191,8 +1564,12 @@ void DynamicGlyphAtlas::BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY
     const uint32_t pad = m_config.paddingPx;
     const uint32_t minX = dstX >= pad ? (dstX - pad) : 0u;
     const uint32_t minY = dstY >= pad ? (dstY - pad) : 0u;
-    const uint32_t maxX = (dstX + width + pad <= m_config.pageWidth) ? (dstX + width + pad) : m_config.pageWidth;
-    const uint32_t maxY = (dstY + height + pad <= m_config.pageHeight) ? (dstY + height + pad) : m_config.pageHeight;
+    const uint64_t endX64 = static_cast<uint64_t>(dstX) + static_cast<uint64_t>(width) + static_cast<uint64_t>(pad);
+    const uint64_t endY64 = static_cast<uint64_t>(dstY) + static_cast<uint64_t>(height) + static_cast<uint64_t>(pad);
+    const uint32_t maxX = endX64 <= m_config.pageWidth ? static_cast<uint32_t>(endX64) : m_config.pageWidth;
+    const uint32_t maxY = endY64 <= m_config.pageHeight ? static_cast<uint32_t>(endY64) : m_config.pageHeight;
+
+    RecordRgbaDirtyRect(page, minX, minY, maxX, maxY);
 
     if (!page.dirty) {
         page.dirty = true;
@@ -1224,8 +1601,13 @@ int32_t DynamicGlyphAtlas::FindEvictablePage(uint32_t width, uint32_t height) co
         if (!page.active || page.pinnedInFrame || page.pendingReaders != 0u || IsPageInFlight(p)) {
             continue;
         }
-        if (p == 0u && height + m_placeholderH + m_config.paddingPx * 3u > m_config.pageHeight &&
-            (height > m_placeholderH || width + m_placeholderW + m_config.paddingPx * 3u > m_config.pageWidth)) {
+        const uint64_t pad3 = static_cast<uint64_t>(m_config.paddingPx) * 3u;
+        const bool fitsBelowPlaceholder =
+            static_cast<uint64_t>(height) + static_cast<uint64_t>(m_placeholderH) + pad3 <= m_config.pageHeight;
+        const bool fitsBesidePlaceholder =
+            height <= m_placeholderH &&
+            static_cast<uint64_t>(width) + static_cast<uint64_t>(m_placeholderW) + pad3 <= m_config.pageWidth;
+        if (p == 0u && !fitsBelowPlaceholder && !fitsBesidePlaceholder) {
             continue;
         }
         if (bestIdx < 0 || page.lastUsedFrame < oldestFrame) {
@@ -1276,6 +1658,8 @@ void DynamicGlyphAtlas::EvictPage(uint32_t pageIndex) noexcept {
     page.dirtyMinY = 0u;
     page.dirtyMaxX = m_config.pageWidth;
     page.dirtyMaxY = m_config.pageHeight;
+    page.rgbaFullPageDirty = true;
+    page.rgbaDirtyRects.Clear();
 }
 
 } // namespace nova::ui

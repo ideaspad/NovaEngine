@@ -1,7 +1,9 @@
 #pragma once
 
 #include "commands/command_encoder.hpp"
+#include "device/backend_index.hpp"
 #include "device/device.hpp"
+#include "device/frame_preflight.hpp"
 #include "device/resource_table.hpp"
 #include "device/surface.hpp"
 #include "memory/allocator.hpp"
@@ -98,8 +100,18 @@ public:
     [[nodiscard]] size_t LiveBindGroupCount() const noexcept { return m_bindGroups.LiveCount(); }
     [[nodiscard]] size_t LivePipelineLayoutCount() const noexcept { return m_pipelineLayouts.LiveCount(); }
     [[nodiscard]] size_t LiveRenderPipelineCount() const noexcept { return m_pipelines.LiveCount(); }
+#if defined(__EMSCRIPTEN__) && defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_RHI_ENABLE_SWAPCHAIN 0
+#else
+#define NOVA_RHI_ENABLE_SWAPCHAIN 1
+#endif
+
     [[nodiscard]] size_t LiveFenceCount() const noexcept { return m_fences.LiveCount(); }
+#if NOVA_RHI_ENABLE_SWAPCHAIN
     [[nodiscard]] size_t LiveSwapchainCount() const noexcept { return m_swapchains.LiveCount(); }
+#else
+    [[nodiscard]] size_t LiveSwapchainCount() const noexcept { return 0u; }
+#endif
     [[nodiscard]] size_t PendingDeferredCount() const noexcept { return m_deferred.PendingCount(); }
     [[nodiscard]] size_t DeferredDestroyedCount() const noexcept { return m_deferred.DestroyedCount(); }
     [[nodiscard]] const DeferredDeletionQueue& GetDeferredDeletionQueue() const noexcept { return m_deferred; }
@@ -108,6 +120,25 @@ public:
     [[nodiscard]] u64 CompletedSubmissionValue() const noexcept { return m_completedValue; }
     [[nodiscard]] bool IsResourceContentsInvalidated(ResourceKind kind, u64 handleRaw) const noexcept;
     [[nodiscard]] bool IsCommandBufferPartiallyExecuted(u64 commandBufferId) const noexcept;
+    [[nodiscard]] Result<u32> GetSamplerRefCount(SamplerHandle handle) const noexcept;
+    [[nodiscard]] bool GetResourceBackendId(ResourceKind kind, u64 handleRaw, u64& outBackendId,
+                                            ErrorCode& outError) const noexcept;
+    [[nodiscard]] DevicePreflightHandle GetPreflightHandle() noexcept;
+    [[nodiscard]] Result<FramePreflightResult> PreflightFrame(const FramePreflightRequest& request) noexcept;
+    void ReleasePreflightReservation(u64 reservationId) noexcept;
+
+    static constexpr size_t kInitialBufferCapacity = 128u;
+    static constexpr size_t kInitialTextureCapacity = 128u;
+    static constexpr size_t kInitialTextureViewCapacity = 128u;
+    static constexpr size_t kInitialSamplerCapacity = 128u;
+    static constexpr size_t kInitialShaderCapacity = 64u;
+    static constexpr size_t kInitialBindGroupLayoutCapacity = 64u;
+    static constexpr size_t kInitialBindGroupCapacity = 128u;
+    static constexpr size_t kInitialPipelineLayoutCapacity = 32u;
+    static constexpr size_t kInitialPipelineCapacity = 64u;
+    static constexpr size_t kInitialFenceCapacity = 64u;
+    static constexpr size_t kInitialSwapchainCapacity = 16u;
+    static constexpr size_t kDefaultResourceTableBudget = 4096u;
 
 protected:
     DeviceBase(AllocatorContext allocator, const DeviceCaps& caps, const DeviceDesc& desc) noexcept;
@@ -122,19 +153,34 @@ protected:
     // native command is issued. PublishSubmission advances the monotonic token and
     // publishes final state only after native submission succeeds.
     [[nodiscard]] Result<void> PrepareSubmission(const CommandBuffer& commandBuffer,
-                                                 SubmissionToken& outCandidateToken) const noexcept;
+                                                 SubmissionToken& outCandidateToken,
+                                                 FramePreflightError* outError = nullptr) const noexcept;
     [[nodiscard]] SubmissionToken PublishSubmission(const CommandBuffer& commandBuffer,
                                                     SubmissionToken candidateToken) noexcept;
     void MarkPartialExecutionFailure(const CommandBuffer& commandBuffer, u32 executedCommandCount) noexcept;
     void ClearResourceContentsInvalidated(ResourceKind kind, u64 handleRaw) noexcept;
     void ResetPartialExecutionTracking() noexcept;
+    // Direct buffer write validation/tracking for backends (e.g. WebGL2) that
+    // upload directly via glBufferSubData without copying into CPU UploadRing.
+    [[nodiscard]] Result<void> ValidateAndTrackDirectBufferWrite(BufferHandle buffer, u64 offset,
+                                                                 u64 sizeBytes) noexcept;
+    [[nodiscard]] bool ResetResourceTablesForNewEpoch(u32 newEpoch) noexcept;
     [[nodiscard]] bool ValidateTextureViewLive(TextureViewHandle view, ErrorCode& outCode) const noexcept;
     [[nodiscard]] bool ValidateBindGroupLive(BindGroupHandle group, ErrorCode& outCode) const noexcept;
     [[nodiscard]] bool ValidatePipelineLayoutLive(PipelineLayoutHandle layout, ErrorCode& outCode) const noexcept;
     [[nodiscard]] bool ValidateRenderPipelineLive(RenderPipelineHandle pipeline, ErrorCode& outCode) const noexcept;
 
     virtual void OnBackendCreate(ResourceKind kind, u64 handleRaw, u64 backendId) noexcept;
+    // Invoked when BeginDestroy retires an in-flight resource and frees its
+    // logical slot before GPU fence completion. Backends using O(1) slot
+    // indices MUST detach the native object into retired storage keyed by
+    // backendId here so slot reuse cannot overwrite or UAF the in-flight object.
+    virtual void OnBackendRetire(ResourceKind kind, u64 handleRaw, u64 backendId,
+                                 SubmissionToken retireAfter) noexcept;
     virtual void OnBackendDestroy(ResourceKind kind, u64 handleRaw, u64 backendId) noexcept;
+    // Zero-write backend preflight hook invoked by PreflightFrame before any
+    // segment executes or writes (preserves IDevice vtable).
+    [[nodiscard]] virtual Result<void> OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept;
     virtual void OnSubmissionPublished(SubmissionToken token, const CommandBuffer& commandBuffer) noexcept;
     virtual void OnBufferWrite(u64 handleRaw, u64 offset, u64 sizeBytes) noexcept;
     virtual void OnSwapchainPresented(u64 swapchainHandleRaw, u32 imageIndex, SubmissionToken token) noexcept;
@@ -143,7 +189,14 @@ protected:
 
     [[nodiscard]] Result<void> EnsureOperational() const noexcept;
     [[nodiscard]] Result<void> EnsureInitialized() const noexcept;
+    [[nodiscard]] static Error MakeShippingError(ErrorCode code, u32 position = 0) noexcept;
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    [[nodiscard]] static inline Error MakeError(ErrorCode code, const char*, u32 position = 0) noexcept {
+        return MakeShippingError(code, position);
+    }
+#else
     [[nodiscard]] static Error MakeError(ErrorCode code, const char* message, u32 position = 0) noexcept;
+#endif
 
     struct BufferRecord {
         NormalizedBufferDesc desc{};
@@ -161,6 +214,7 @@ protected:
     struct SamplerRecord {
         NormalizedSamplerDesc desc{};
         u64 hash = 0;
+        u32 refCount = 1u;
     };
     struct ShaderRecord {
         NormalizedShaderModuleDesc desc;
@@ -184,6 +238,7 @@ protected:
     struct FenceRecord {
         u64 value = 0;
     };
+#if NOVA_RHI_ENABLE_SWAPCHAIN
     struct SwapchainRecord {
         ISurface* surface = nullptr;
         Extent2D extent{};
@@ -194,13 +249,19 @@ protected:
         bool acquired = false;
         u32 acquiredIndex = 0;
     };
+#endif
 
     template <typename Tag, typename Record>
     [[nodiscard]] Result<void> BeginDestroy(ResourceTable<Tag, Record>& table, Handle<Tag> handle,
                                             ResourceKind kind) noexcept;
+#if NOVA_RHI_ENABLE_SWAPCHAIN
     [[nodiscard]] Result<void> CreateSwapchainImages(Extent2D extent, Format format, u32 imageCount,
                                                      Array<TextureHandle>& outTextures,
                                                      Array<TextureViewHandle>& outViews) noexcept;
+#endif
+    [[nodiscard]] Result<void> ValidateAndCopyPipelineProgram(const RenderPipelineDesc& desc,
+                                                              const PipelineLayoutRecord& layoutRecord,
+                                                              OwnedPipelineProgramDesc& outOwned) const noexcept;
     [[nodiscard]] bool BufferReferencedByBindGroup(u64 handleRaw) const noexcept;
     [[nodiscard]] bool TextureViewReferencedByBindGroup(u64 handleRaw) const noexcept;
     [[nodiscard]] bool SamplerReferencedByBindGroup(u64 handleRaw) const noexcept;
@@ -209,6 +270,9 @@ protected:
     [[nodiscard]] bool ShaderReferencedByPipeline(ShaderModuleHandle shader) const noexcept;
     [[nodiscard]] bool PipelineLayoutReferencedByPipeline(PipelineLayoutHandle layout) const noexcept;
     static void DeferredDestroyThunk(void* context, const DeletionRecord& record) noexcept;
+    static Result<FramePreflightResult> PreflightFrameThunk(void* context,
+                                                            const FramePreflightRequest& request) noexcept;
+    static void ReleasePreflightThunk(void* context, u64 reservationId) noexcept;
 
     AllocatorContext m_allocator{};
     DeviceCaps m_caps{};
@@ -233,9 +297,13 @@ protected:
     ResourceTable<PipelineLayoutTag, PipelineLayoutRecord> m_pipelineLayouts;
     ResourceTable<RenderPipelineTag, RenderPipelineRecord> m_pipelines;
     ResourceTable<FenceTag, FenceRecord> m_fences;
+#if NOVA_RHI_ENABLE_SWAPCHAIN
     ResourceTable<SwapchainTag, SwapchainRecord> m_swapchains;
+#endif
     FixedArray<u64, 64> m_partiallyExecutedCommandIds{};
     u32 m_partiallyExecutedCursor = 0;
+    u64 m_nextPreflightReservationId = 0;
+    u64 m_activePreflightReservationId = 0;
 };
 
 } // namespace nova::rhi

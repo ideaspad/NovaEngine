@@ -2,6 +2,8 @@
 
 #include <foundation.hpp>
 
+#include <atomic>
+
 namespace nova::asset {
 using AssetGUID = uint64_t;
 using AssetVersion = uint64_t;
@@ -70,7 +72,8 @@ struct Status {
     bool queued = false;
 };
 
-// Immutable CPU snapshot. Copies hold a strong reference, even across unmount.
+// Immutable CPU snapshot. Copies hold a strong reference strictly to their own
+// published payload version, so old readers never pin a newly published version.
 // The injected allocator must outlive all outstanding leases.
 class ReadLease {
 public:
@@ -94,9 +97,9 @@ private:
         Payload(AllocatorContext allocator, LoadTicket t) : ticket(t), bytes(allocator) {}
         LoadTicket ticket;
         String bytes;
+        Shared<Payload> nextRetired;
     };
     Shared<Payload> m_payload;
-    Shared<uint8_t> m_pin;
 };
 
 struct Limits {
@@ -108,6 +111,14 @@ struct ReadSource {
     void* context = nullptr;
     void (*start)(void*, LoadTicket) = nullptr;
 };
+struct ContentValidator {
+    void* context = nullptr;
+    bool (*validate)(void* context, AssetType type, Span<const uint8_t> bytes, uint32_t maxDimension) = nullptr;
+};
+
+// Built-in default validator supporting cooked/text formats (.das, .rml, .rcss,
+// NAT1/NAT2, NPF1, NRG1, JSON) as well as legacy test-tagged payloads.
+[[nodiscard]] bool DefaultValidateContent(AssetType type, Span<const uint8_t> bytes, uint32_t maxDimension) noexcept;
 
 // Requests, completion and cancellation are serialized. The optional dispatch
 // callback runs outside the lock, once per load. Without it, the caller dispatches
@@ -115,8 +126,11 @@ struct ReadSource {
 class AssetManager {
 public:
     static constexpr uint32_t kCapacity = 4096;
-    AssetManager(AllocatorContext allocator, Domain domain, ReadSource source = {}, Limits limits = {})
-        : m_allocator(allocator), m_domain(domain), m_source(source), m_limits(limits),
+    static constexpr uint32_t kMaxReadersPerLoad = 16;
+
+    AssetManager(AllocatorContext allocator, Domain domain, ReadSource source = {}, Limits limits = {},
+                 ContentValidator validator = {})
+        : m_allocator(allocator), m_domain(domain), m_source(source), m_limits(limits), m_validator(validator),
           m_storage(MakeUnique<Table>(allocator, allocator)) {}
     bool IsValid() const {
         return bool(m_storage);
@@ -152,6 +166,11 @@ public:
     // through publication. Eviction is a separate explicit release point.
     [[nodiscard]] Result<void> Publish(LoadTicket ticket);
     [[nodiscard]] bool IsCurrent(LoadTicket ticket);
+    // True when `ticket` is the currently published live payload and no load is
+    // in flight (used for device-loss restoration of an already-committed visual).
+    [[nodiscard]] bool IsPublishedLive(LoadTicket ticket);
+    // Explicit RAII slot pin for decoupled GPU texture hydrators.
+    [[nodiscard]] Result<Shared<uint8_t>> PinTextureSlot(AssetHandle<Texture> handle);
     struct ReclaimStats {
         uint64_t passes = 0;
         uint64_t visited = 0;
@@ -181,8 +200,16 @@ public:
 
 private:
     friend class Hydration;
-    [[nodiscard]] Result<Shared<uint8_t>> Pin(AssetHandle<Texture> handle);
-    [[nodiscard]] bool IsPublishedLive(LoadTicket ticket);
+    friend class TextureHydrator;
+    [[nodiscard]] Result<Shared<uint8_t>> Pin(AssetHandle<Texture> handle) {
+        return PinTextureSlot(handle);
+    }
+
+    static constexpr uint32_t kInvalidReaderSet = UINT32_MAX;
+    struct ReaderSet {
+        uint64_t ids[kMaxReadersPerLoad]{};
+        uint32_t nextFree = kInvalidReaderSet;
+    };
     struct Slot {
         LoadTicket request{};
         Content expected{};
@@ -190,8 +217,7 @@ private:
         Shared<uint8_t> pin;
         Shared<ReadLease::Payload> live;
         Shared<ReadLease::Payload> candidate;
-        uint64_t readers[16]{};
-        uint64_t touched = 0;
+        uint32_t readerSet = kInvalidReaderSet;
         ErrorCode error = ErrorCode::Ok;
         bool loading = false;
         bool completing = false;
@@ -209,12 +235,19 @@ private:
     Result<Status> InspectSlot(uint32_t index, uint32_t generation, AssetType type);
     Error Check(uint32_t index, uint32_t generation, AssetType type) const;
     Slot* Pending(LoadTicket ticket);
-    void Stop(Slot& slot, ErrorCode error);
+    void Stop(Slot& slot, ErrorCode error, Shared<ReadLease::Payload>& retiredCandidate);
+    void ReleaseReaderSet(uint32_t& readerSetIndex);
+    Result<uint32_t> AcquireReaderSet();
+    static bool IsSlotPinned(const Slot& slot) noexcept {
+        return (slot.live && slot.live.UseCount() > 1) || (slot.pin && slot.pin.UseCount() > 1);
+    }
+
     AllocatorContext m_allocator;
     Domain m_domain;
     ReadSource m_source;
     Limits m_limits;
-    std::atomic_flag m_lock = ATOMIC_FLAG_INIT;
+    ContentValidator m_validator;
+    std::atomic<bool> m_lock{false};
     // Index by identity, then check the requested type against the existing
     // slot. A different type must not create a second slot for one identity.
     struct IdentityKey {
@@ -230,9 +263,11 @@ private:
         Slot slots[kPageSize]{};
     };
     struct Table {
-        explicit Table(AllocatorContext allocator) : lookup(allocator) {}
+        explicit Table(AllocatorContext allocator) : lookup(allocator), readerPool(allocator) {}
         Unique<Page> pages[kCapacity / kPageSize];
         FlatHashMap<IdentityKey, uint32_t> lookup;
+        Array<ReaderSet> readerPool;
+        uint32_t firstFreeReaderSet = kInvalidReaderSet;
         uint32_t count = 0;
         uint32_t firstFree = kCapacity;
         uint32_t lruHead = kCapacity;
@@ -246,7 +281,6 @@ private:
     Unique<Table> m_storage;
     uint64_t m_sequence = 0;
     uint64_t m_reader = 0;
-    uint64_t m_clock = 0;
     uint32_t m_pending = 0;
     ReclaimStats m_lastReclaim{};
 };

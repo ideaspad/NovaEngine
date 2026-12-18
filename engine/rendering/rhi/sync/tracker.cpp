@@ -174,6 +174,61 @@ Result<void> ResourceStateTracker::RegisterTexture(u64 handleRaw, const Normaliz
     return Result<void>::Success();
 }
 
+bool ResourceStateTracker::UnregisterBuffer(u64 handleRaw) noexcept {
+    if (handleRaw == 0 || m_scopeActive) {
+        return false;
+    }
+    for (size_t i = 0; i < m_buffers.Size(); ++i) {
+        if (m_buffers.TryGet(i)->handle == handleRaw) {
+            if (i + 1u < m_buffers.Size()) {
+                *m_buffers.TryGet(i) = std::move(*m_buffers.TryGet(m_buffers.Size() - 1u));
+            }
+            m_buffers.PopBack();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResourceStateTracker::UnregisterTexture(u64 handleRaw) noexcept {
+    if (handleRaw == 0 || m_scopeActive) {
+        return false;
+    }
+    for (size_t i = 0; i < m_textures.Size(); ++i) {
+        if (m_textures.TryGet(i)->handle == handleRaw) {
+            if (i + 1u < m_textures.Size()) {
+                *m_textures.TryGet(i) = std::move(*m_textures.TryGet(m_textures.Size() - 1u));
+            }
+            m_textures.PopBack();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResourceStateTracker::UnregisterResource(ResourceKind kind, u64 handleRaw) noexcept {
+    if (kind == ResourceKind::Buffer) {
+        return UnregisterBuffer(handleRaw);
+    }
+    if (kind == ResourceKind::Texture) {
+        return UnregisterTexture(handleRaw);
+    }
+    return false;
+}
+
+void ResourceStateTracker::Reset() noexcept {
+    m_buffers.Clear();
+    m_textures.Clear();
+    m_pendingUses.Clear();
+    m_barriers.Clear();
+    m_scopeActive = false;
+    m_currentScope = 0;
+    m_lastScopeBarrierStart = 0;
+    m_lastScopeBarrierCount = 0;
+    m_commitCount = 0;
+    m_abortCount = 0;
+}
+
 bool ResourceStateTracker::HasResource(ResourceKind kind, u64 handleRaw) const noexcept {
     if (kind == ResourceKind::Buffer) {
         return FindBuffer(handleRaw) != nullptr;
@@ -611,6 +666,10 @@ Result<void> ResourceStateTracker::EndScope() noexcept {
         const ResourceUse* use = m_pendingUses.TryGet(i);
         if (use->kind == ResourceKind::Buffer) {
             BufferRecord* buffer = FindBuffer(use->handle);
+            if (buffer == nullptr) {
+                return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.StateTracker"),
+                                                   StringView("buffer unregistered before EndScope"), 1});
+            }
             const u64 offset = use->offset;
             const u64 size = use->sizeBytes == 0 ? buffer->size : use->sizeBytes;
             if (!EmitBarrier(buffer->candidate, *use, ResourceKind::Buffer, use->handle, 0, 0, TextureAspect::Color,
@@ -633,6 +692,10 @@ Result<void> ResourceStateTracker::EndScope() noexcept {
             }
         } else if (use->kind == ResourceKind::Texture) {
             TextureRecord* texture = FindTexture(use->handle);
+            if (texture == nullptr) {
+                return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.StateTracker"),
+                                                   StringView("texture unregistered before EndScope"), 4});
+            }
             TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
             u32 aspectCount = 0;
             (void)ResolveAspects(texture->desc.format, use->aspect, aspects, aspectCount);

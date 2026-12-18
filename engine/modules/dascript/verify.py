@@ -5,15 +5,18 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 TEMP = Path("C:/AA/.temp/NovaEngine")
-OUT = TEMP / "TASK-002-03/scripting-20261215"
-DAS = TEMP / "deps/dascript-886801f9"
+NOVA_TOOLCHAINS = Path.home() / ".nova_toolchains"
+OUT = Path(tempfile.gettempdir()) / "nova-dascript-m1"
+DAS = (NOVA_TOOLCHAINS / "deps/dascript-886801f9") if (NOVA_TOOLCHAINS / "deps/dascript-886801f9").is_dir() else (TEMP / "deps/dascript-886801f9")
 REV = "886801f9d006a878deb83de86f73f02545459338"
-CACHE = TEMP / "TASK-001-01/run-20261215"
+CACHE = (NOVA_TOOLCHAINS / "das_cache") if (NOVA_TOOLCHAINS / "das_cache").is_dir() else (TEMP / "TASK-001-01/run-20261215")
 HASHES = {
     "native": ("9f58b0aa230544f76783d785028f517a81024e2f588b46e6fa1d947ad5f4532d",
                "09eb6bc590f647324045f80ea50fe87c9f6b91ef7514b9ed671a36cae1da32c5"),
@@ -77,14 +80,51 @@ def check_dascript(source):
                    ("daslib/builtin.das", "include/daScript/daScript.h", "3rdparty/fmt/include/fmt/format.h"))
 
 
-def check_archives(directory, target):
+def parse_emcc_version(text):
+    m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text or "")
+    if not m:
+        return None
+    return tuple(int(m.group(i)) for i in (1, 2, 3))
+
+
+def require_min_emcc(text, minimum=(3, 1, 41)):
+    ver = parse_emcc_version(text)
+    if ver is None or ver < minimum:
+        raise RuntimeError(f"expected Emscripten >= {'.'.join(map(str, minimum))}, got: {text!r}")
+    return ver
+
+
+def check_archives(directory, target, allow_custom=False, *, das_cache=None):
+    pins = None
+    if target == "wasm" and "NOVA_VENDOR_LOCK" in os.environ:
+        lock = runpy.run_path(str(ROOT / "scripts/nova_vendor_lock.py"))
+        pins = lock["configured_vendor_lock"](das_cache or directory.parent)
+    custom_allowed = allow_custom or (os.environ.get("NOVA_ALLOW_CUSTOM_DAS_ARCHIVES", "").strip() == "1")
+    manifest_hashes = None
+    manifest_path = directory / "checksums.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                manifest_hashes = data
+        except (OSError, ValueError):
+            manifest_hashes = None
     paths = []
     for library, expected in zip(("full", "uriparser"), HASHES[target], strict=True):
-        path = directory / f"libnova_das_{library}.a"
+        filename = f"libnova_das_{library}.a"
+        path = directory / filename
         if not path.is_file():
             raise RuntimeError(f"{target}: missing {path}; supply --das-cache with native/ and wasm/ archives")
         actual = digest(path)
-        if actual != expected:
+        manifest_expected = manifest_hashes.get(filename) if manifest_hashes else None
+        if pins is not None:
+            expected = pins[lock["WASM_KEYS"][filename]]
+            if actual != expected:
+                raise RuntimeError(f"{target}: {path}: SHA-256 mismatch vs NOVA_VENDOR_LOCK: expected {expected}, got {actual}")
+        elif manifest_expected:
+            if actual != manifest_expected:
+                raise RuntimeError(f"{target}: {path}: SHA-256 mismatch vs checksums.json: expected {manifest_expected}, got {actual}")
+        elif not custom_allowed and actual != expected:
             raise RuntimeError(f"{target}: {path}: SHA-256 mismatch: expected {expected}, got {actual}")
         paths.append(path)
     return paths
@@ -124,7 +164,7 @@ def verify(target, rebuild, out=OUT, das=DAS, cache=CACHE):
             dest = archives / source.name
             if not dest.is_file() or digest(dest) != digest(source):
                 shutil.copyfile(source, dest)
-        check_archives(archives, target)
+        check_archives(archives, target, das_cache=cache)
     hook = build / "driver/CMakeLists.txt"
     hook.parent.mkdir(exist_ok=True)
     hook.write_text(INCLUDE, encoding="utf-8")
@@ -188,6 +228,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     out, das, cache = args.output.resolve(), args.dascript_dir.resolve(), args.das_cache.resolve()
     targets = [args.target] if args.target else list(HASHES)
+    if args.rebuild_vendor and "wasm" in targets and "NOVA_VENDOR_LOCK" in os.environ:
+        parser.error("--rebuild-vendor cannot replace the prebuilt inputs pinned by NOVA_VENDOR_LOCK")
     try:
         if out.is_relative_to(ROOT) or out.is_relative_to(das):
             raise RuntimeError(f"--output must be outside the project and daScript checkout: {out}")

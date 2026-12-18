@@ -10,6 +10,11 @@ namespace nova::rhi {
 namespace {
 
 void SetDiagnostic(String* out, AllocatorContext allocator, const char* text) noexcept {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    (void)out;
+    (void)allocator;
+    (void)text;
+#else
     if (out == nullptr) {
         return;
     }
@@ -17,6 +22,7 @@ void SetDiagnostic(String* out, AllocatorContext allocator, const char* text) no
         *out = String(allocator);
     }
     (void)out->TryAssign(StringView(text));
+#endif
 }
 
 [[nodiscard]] bool IsValidBindingType(BindingType type) noexcept {
@@ -131,6 +137,7 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
     u32 uniformBlock = 0;
     u32 flattened = 0;
     u32 stageTextureUse[3] = {0, 0, 0};
+    u32 stageSamplerUse[3] = {0, 0, 0};
     for (size_t i = 0; i < layout.entries.Size(); ++i) {
         const BindingLayoutEntry& entry = *layout.entries.TryGet(i);
         RemapBinding remap;
@@ -149,7 +156,11 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
                    entry.type == BindingType::Sampler) {
             remap.usesTextureUnit = true;
             remap.textureUnit = textureUnit;
-            const u32 units = entry.type == BindingType::Sampler ? entry.count : entry.count;
+            // Remap slots identify logical resources. A sampled image and
+            // its sampler occupy distinct slots but share one physical unit.
+            // Validate actual combinations in ValidatePipelineProgramDesc.
+            const u32 units = entry.count;
+            u32* stageUse = entry.type == BindingType::Sampler ? stageSamplerUse : stageTextureUse;
             if (entry.count > 65535u || textureUnit > 65535u - units) {
                 SetDiagnostic(outDiagnostic, out.bindings.GetAllocator(), "texture unit overflow");
                 return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BindingRemap"),
@@ -158,14 +169,14 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
             for (u32 stage = 0; stage < 3; ++stage) {
                 const ShaderStage stageBit = static_cast<ShaderStage>(1u << stage);
                 if (HasStage(entry.visibility, stageBit)) {
-                    if (entry.count > limits.maxSampledTexturesPerShaderStage - stageTextureUse[stage]) {
+                    if (units > limits.maxSampledTexturesPerShaderStage - stageUse[stage]) {
                         SetDiagnostic(outDiagnostic, out.bindings.GetAllocator(),
                                       "sampled texture units exceed per-stage limit");
                         return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BindingRemap"),
                                                            StringView("per-stage texture unit limit exceeded"),
                                                            static_cast<u32>(i + 1)});
                     }
-                    stageTextureUse[stage] += entry.count;
+                    stageUse[stage] += units;
                 }
             }
             textureUnit += units;
@@ -233,20 +244,30 @@ Result<void> ValidateBackendBindingRemap(const BackendBindingRemap& remap,
                                                    StringView("flattened remap slot conflict"),
                                                    static_cast<u32>(i + 1)});
             }
-            if (binding->usesTextureUnit && previous->usesTextureUnit &&
-                binding->textureUnit == previous->textureUnit && binding->type == previous->type) {
-                SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "texture unit slot conflict");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
-                                                   StringView("texture unit slot conflict"),
-                                                   static_cast<u32>(i + 1)});
+            if (binding->usesTextureUnit && previous->usesTextureUnit && binding->type == previous->type) {
+                const u64 aStart = binding->textureUnit;
+                const u64 aEnd = aStart + (binding->count == 0 ? 1u : binding->count);
+                const u64 bStart = previous->textureUnit;
+                const u64 bEnd = bStart + (previous->count == 0 ? 1u : previous->count);
+                if (aStart < bEnd && bStart < aEnd) {
+                    SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "texture unit slot conflict");
+                    return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
+                                                       StringView("texture unit slot conflict"),
+                                                       static_cast<u32>(i + 1)});
+                }
             }
             if (!binding->usesTextureUnit && !previous->usesTextureUnit &&
-                binding->uniformBlock == previous->uniformBlock && binding->type == BindingType::UniformBuffer &&
-                previous->type == BindingType::UniformBuffer) {
-                SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "uniform block remap conflict");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
-                                                   StringView("uniform block remap conflict"),
-                                                   static_cast<u32>(i + 1)});
+                binding->type == BindingType::UniformBuffer && previous->type == BindingType::UniformBuffer) {
+                const u64 aStart = binding->uniformBlock;
+                const u64 aEnd = aStart + (binding->count == 0 ? 1u : binding->count);
+                const u64 bStart = previous->uniformBlock;
+                const u64 bEnd = bStart + (previous->count == 0 ? 1u : previous->count);
+                if (aStart < bEnd && bStart < aEnd) {
+                    SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "uniform block remap conflict");
+                    return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
+                                                       StringView("uniform block remap conflict"),
+                                                       static_cast<u32>(i + 1)});
+                }
             }
         }
     }
@@ -334,7 +355,8 @@ Result<void> NormalizeBindGroupDesc(const BindGroupDesc& desc, const NormalizedB
                                                    static_cast<u32>(i + 1)});
             }
             if (layoutEntry->type == BindingType::UniformBuffer &&
-                (entry.resource.offset % limits.minUniformBufferOffsetAlignment) != 0) {
+                (limits.minUniformBufferOffsetAlignment == 0 ||
+                 (entry.resource.offset % limits.minUniformBufferOffsetAlignment) != 0)) {
                 SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "uniform binding offset misaligned");
                 return Result<void>::Failure(Error{ErrorCode::InvalidAlignment, StringView("RHI.BindGroup"),
                                                    StringView("uniform buffer binding offset misaligned"),

@@ -47,6 +47,8 @@ void TestC13Index(AllocatorContext allocator) {
     NOVA_CHECK(table.LoadCsv(csv.View()).Code() == ErrorCode::OutOfCapacity);
     NOVA_CHECK(table.Generation() == 2 && table.Find("溢出") == nullptr);
     NOVA_TEXT(table.Find("k127")->text.View(), "value");
+    NOVA_TEXT(table.Find("k256")->text.View(), "value");
+    NOVA_TEXT(table.Find("k4095")->text.View(), "value");
 
     String key(allocator);
     for (unsigned i = 0; i < StringTable::kMaxKeyBytes / 3; ++i) {

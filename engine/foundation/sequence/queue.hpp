@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -75,22 +76,35 @@ public:
         if (values == nullptr || count > LogicalCapacity - m_count) {
             return false;
         }
-        uint32_t constructed = 0;
-        for (; constructed < count; ++constructed) {
-            const uint32_t slotIndex = (m_head + m_count + constructed) & kMask;
-            if (!ArrayRelocator<T>::CopyConstruct(Slot(slotIndex), values[constructed])) {
-                break;
+        if constexpr (detail::kCanTriviallyRelocate<T>) {
+            const uint32_t start = (m_head + m_count) & kMask;
+            const uint32_t firstChunk = kPhysicalCapacity - start;
+            const uint32_t firstCount = count < firstChunk ? count : firstChunk;
+            memcpy(m_storage + static_cast<size_t>(start) * sizeof(T), values,
+                   static_cast<size_t>(firstCount) * sizeof(T));
+            if (count > firstCount) {
+                memcpy(m_storage, values + firstCount, static_cast<size_t>(count - firstCount) * sizeof(T));
             }
-        }
-        if (constructed != count) {
-            for (uint32_t i = constructed; i > 0; --i) {
-                const uint32_t slotIndex = (m_head + m_count + (i - 1)) & kMask;
-                ArrayRelocator<T>::Destroy(Slot(slotIndex));
+            m_count += count;
+            return true;
+        } else {
+            uint32_t constructed = 0;
+            for (; constructed < count; ++constructed) {
+                const uint32_t slotIndex = (m_head + m_count + constructed) & kMask;
+                if (!ArrayRelocator<T>::CopyConstruct(SlotStorage(slotIndex), values[constructed])) {
+                    break;
+                }
             }
-            return false;
+            if (constructed != count) {
+                for (uint32_t i = constructed; i > 0; --i) {
+                    const uint32_t slotIndex = (m_head + m_count + (i - 1)) & kMask;
+                    ArrayRelocator<T>::Destroy(Slot(slotIndex));
+                }
+                return false;
+            }
+            m_count += count;
+            return true;
         }
-        m_count += count;
-        return true;
     }
 
     [[nodiscard]] bool TryWrite(Span<const T> values) noexcept {
@@ -102,21 +116,39 @@ public:
 
     [[nodiscard]] bool TryWrite(const T& value) noexcept { return TryWrite(&value, 1); }
 
+    [[nodiscard]] bool TryWrite(T&& value) noexcept
+        requires std::is_move_constructible_v<T>
+    {
+        if (m_count >= LogicalCapacity) {
+            return false;
+        }
+        const uint32_t slotIndex = (m_head + m_count) & kMask;
+        if (!detail::RelocateConstructElement(SlotStorage(slotIndex), value)) {
+            return false;
+        }
+        ++m_count;
+        return true;
+    }
+
     [[nodiscard]] bool TryRead(T& out) noexcept {
         if (m_count == 0) {
             return false;
         }
         T* slot = Slot(m_head);
-        out = std::move(*slot);
-        ArrayRelocator<T>::Destroy(slot);
+        detail::TransferAssignElement(&out, *slot);
+        if constexpr (!detail::kCanSkipDestroy<T>) {
+            ArrayRelocator<T>::Destroy(slot);
+        }
         m_head = (m_head + 1) & kMask;
         --m_count;
         return true;
     }
 
     void Clear() noexcept {
-        for (uint32_t i = 0; i < m_count; ++i) {
-            ArrayRelocator<T>::Destroy(Slot((m_head + i) & kMask));
+        if constexpr (!detail::kCanSkipDestroy<T>) {
+            for (uint32_t i = 0; i < m_count; ++i) {
+                ArrayRelocator<T>::Destroy(Slot((m_head + i) & kMask));
+            }
         }
         m_head = 0;
         m_count = 0;
@@ -129,11 +161,15 @@ public:
     [[nodiscard]] bool IsFull() const noexcept { return m_count == LogicalCapacity; }
 
 private:
-    T* Slot(uint32_t index) noexcept {
-        return std::launder(reinterpret_cast<T*>(m_storage + static_cast<size_t>(index) * sizeof(T)));
+    T* SlotStorage(uint32_t index) noexcept {
+        return reinterpret_cast<T*>(m_storage + static_cast<size_t>(index) * sizeof(T));
     }
 
-    alignas(T) unsigned char m_storage[kStorageBytes]{};
+    T* Slot(uint32_t index) noexcept {
+        return std::launder(SlotStorage(index));
+    }
+
+    alignas(T) unsigned char m_storage[kStorageBytes];
     uint32_t m_head = 0;
     uint32_t m_count = 0;
 };

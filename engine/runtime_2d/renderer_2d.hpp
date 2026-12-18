@@ -40,6 +40,9 @@ struct Renderer2DConfig {
     uint64_t sessionId = 1u;
     void* clockContext = nullptr;
     uint64_t (*clockNowNs)(void* ctx) noexcept = nullptr;
+    // Borrowed for Initialize only. Formal packages require both, rebuilt together on device recovery.
+    Span<const uint8_t> shaderManifestV2{};
+    Span<const uint8_t> builtinNvsh{};
 };
 
 struct Renderer2DImpl;
@@ -63,9 +66,17 @@ public:
 
     // GPU device loss / context recovery lifecycle (REC-13 / WIRE-04):
     // - OnDeviceLost() detaches from the lost device and rejects all subsequent GPU submissions.
-    // - RebindDevice() rebuilds GPU pipelines/buffers/textures (including cached external sprites) on the new device.
+    // - RebindDevice() rebuilds GPU pipelines/buffers/textures (including cached external sprites) on the new device
+    //   and resets ResourceStateTracker so zero stale handle entries cross device generations.
     void OnDeviceLost() noexcept;
+    // Cross-frame external texture view cache invalidation & GPU-fence-safe retirement (G13 / RFC-0012):
+    // - Regular frames keep external views cached across frames (0 per-frame destroy/recreate, 0 slot gen burn).
+    // - Call InvalidateExternalTextureView / InvalidateAllExternalTextureViews on UI close / font / locale change.
+    void InvalidateExternalTextureView(rhi::TextureHandle texture) noexcept;
+    void InvalidateAllExternalTextureViews() noexcept;
+    void ReclaimRetiredExternalViews() noexcept;
     void ReleaseExternalTextureViews() noexcept;
+    [[nodiscard]] ExternalViewCacheStats ExternalViewStats() const noexcept;
     [[nodiscard]] Result<void> RebindDevice(rhi::IDevice* newDevice,
                                             IReadbackProvider* readbackProvider = nullptr) noexcept;
     [[nodiscard]] bool IsDeviceLost() const noexcept { return m_deviceLost; }
@@ -109,6 +120,15 @@ public:
     [[nodiscard]] Result<void> LoadCookedSpriteBundle(StringView manifestJson, uint64_t rootGuid,
                                                       Span<const CookedArtifactBlob> blobs) noexcept;
 
+    // Multi-texture project asset registry (RFC-0012 §5.1: >= 4 independent textures/atlases with AtlasView UV).
+    [[nodiscard]] Result<void> RegisterProjectTextureRGBA8(uint64_t assetId, uint32_t width, uint32_t height,
+                                                           Span<const uint8_t> rgbaPixels,
+                                                           bool premultiplied = false) noexcept;
+    [[nodiscard]] Result<void> UnregisterProjectTexture(uint64_t assetId) noexcept;
+    [[nodiscard]] rhi::TextureHandle ResolveProjectTexture(uint64_t assetId) const noexcept;
+    [[nodiscard]] bool IsProjectTexturePremultiplied(uint64_t assetId) const noexcept;
+    [[nodiscard]] uint32_t ProjectTextureCount() const noexcept;
+
     // Explicit staged sprite upload & reader-lease controls (C12-01 stale upload & reader/fence retirement).
     [[nodiscard]] Result<StagedSpriteUploadTicket> StageExternalSpriteUploadRGBA8(
         uint32_t width, uint32_t height, Span<const uint8_t> rgbaPixels) noexcept;
@@ -147,12 +167,25 @@ public:
     [[nodiscard]] rhi::TextureHandle ParticleTexture() const noexcept { return m_particleTex; }
     [[nodiscard]] rhi::TextureHandle TrailTexture() const noexcept { return m_trailTex; }
     [[nodiscard]] rhi::SamplerHandle NearestSampler() const noexcept { return m_nearestSampler; }
+    [[nodiscard]] rhi::SamplerHandle LinearSampler() const noexcept { return m_linearSampler; }
     [[nodiscard]] rhi::RenderPipelineHandle QuadAlphaPipeline() const noexcept { return m_quadAlphaPipeline; }
     [[nodiscard]] rhi::RenderPipelineHandle QuadPremulPipeline() const noexcept { return m_quadPremulPipeline; }
+    [[nodiscard]] rhi::RenderPipelineHandle QuadOpaquePipeline() const noexcept { return m_quadOpaquePipeline; }
+    [[nodiscard]] rhi::RenderPipelineHandle QuadAdditivePipeline() const noexcept { return m_quadAdditivePipeline; }
+    [[nodiscard]] rhi::RenderPipelineHandle QuadMultiplyPipeline() const noexcept { return m_quadMultiplyPipeline; }
     [[nodiscard]] rhi::RenderPipelineHandle MeshAlphaPipeline() const noexcept { return m_meshAlphaPipeline; }
     [[nodiscard]] rhi::RenderPipelineHandle MeshPremulPipeline() const noexcept { return m_meshPremulPipeline; }
+    [[nodiscard]] rhi::RenderPipelineHandle MeshOpaquePipeline() const noexcept { return m_meshOpaquePipeline; }
+    [[nodiscard]] rhi::RenderPipelineHandle MeshAdditivePipeline() const noexcept { return m_meshAdditivePipeline; }
+    [[nodiscard]] rhi::RenderPipelineHandle MeshMultiplyPipeline() const noexcept { return m_meshMultiplyPipeline; }
+    [[nodiscard]] bool LastFrameUsedDirectTarget() const noexcept { return m_lastFrameDirectTarget; }
+    [[nodiscard]] size_t TrackedStateResourceCount() const noexcept;
 
 private:
+    friend struct Runtime2DAppImpl;
+    friend class Runtime2DApp;
+    [[nodiscard]] Result<void> ValidateReplacementDevice(const rhi::IDevice* newDevice) const noexcept;
+    void BindWorldProjection(uint16_t canvas, const Mat3& toScreen) noexcept;
     struct FrameBuffers {
         rhi::BufferHandle instanceBuf{};
         size_t instanceCapBytes = 0u;
@@ -173,11 +206,6 @@ private:
         rhi::SubmissionToken inFlightToken{};
     };
 
-    struct TransientViewEntry {
-        rhi::TextureHandle texture{};
-        rhi::TextureViewHandle view{};
-    };
-
     [[nodiscard]] Result<void> CreateDeviceResources() noexcept;
     void DestroyDeviceResources(bool issueDestroyCalls) noexcept;
     [[nodiscard]] Result<void> CreateOffscreenTargetHandles(uint32_t width, uint32_t height,
@@ -189,9 +217,8 @@ private:
                                                   Span<const uint8_t> pixels) noexcept;
     [[nodiscard]] Result<void> EnsureSlotBuffer(rhi::BufferHandle& buf, size_t& capBytes, size_t neededBytes,
                                                 rhi::BufferUsage usage, const char* label) noexcept;
-    [[nodiscard]] Result<void> UpdateViewportUbo(FrameBuffers& slot) noexcept;
-    [[nodiscard]] Result<rhi::TextureViewHandle> ResolveViewForFrame(
-        rhi::TextureHandle texture, Array<TransientViewEntry>& transientViews) noexcept;
+    [[nodiscard]] Result<rhi::TextureViewHandle> ResolveViewForFrame(rhi::TextureHandle texture,
+                                                                     bool* outNewlyCreated = nullptr) noexcept;
 
     AllocatorContext m_allocator{};
     rhi::IDevice* m_device = nullptr;
@@ -225,6 +252,7 @@ private:
     rhi::TextureViewHandle m_trailView{};
 
     rhi::SamplerHandle m_nearestSampler{};
+    rhi::SamplerHandle m_linearSampler{};
     rhi::BindGroupLayoutHandle m_quadTexBgl{};
     rhi::BindGroupLayoutHandle m_meshTexBgl{};
     rhi::BindGroupLayoutHandle m_viewportBgl{};
@@ -237,13 +265,20 @@ private:
 
     rhi::RenderPipelineHandle m_quadAlphaPipeline{};
     rhi::RenderPipelineHandle m_quadPremulPipeline{};
+    rhi::RenderPipelineHandle m_quadOpaquePipeline{};
+    rhi::RenderPipelineHandle m_quadAdditivePipeline{};
+    rhi::RenderPipelineHandle m_quadMultiplyPipeline{};
     rhi::RenderPipelineHandle m_meshAlphaPipeline{};
     rhi::RenderPipelineHandle m_meshPremulPipeline{};
+    rhi::RenderPipelineHandle m_meshOpaquePipeline{};
+    rhi::RenderPipelineHandle m_meshAdditivePipeline{};
+    rhi::RenderPipelineHandle m_meshMultiplyPipeline{};
+    bool m_lastFrameDirectTarget = false;
 
     FrameBuffers m_slots[kFrameSlots]{};
 
-    // Latest JobSystem visibility pass consumed by FilterVisibleBindings / RenderFrame.
-    ActorVisibilityResult m_visibilityResults[kMaxActors]{};
+    // Latest JobSystem visibility pass consumed by FilterVisibleBindings / RenderFrame (supports >= 200 actors).
+    Array<ActorVisibilityResult> m_visibilityResults;
     uint32_t m_visibilityCount = 0u;
     uint32_t m_jobVisibleSprites = 0u;
     uint32_t m_jobCulledSprites = 0u;

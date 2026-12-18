@@ -62,7 +62,16 @@ if(NOT TARGET rmlui_core)
         set(_nova_ui_prev_build_shared_libs "${BUILD_SHARED_LIBS}")
     endif()
     set(BUILD_SHARED_LIBS OFF)
+    # Restore the vendor's normal unwind semantics only in its own directory.
+    if(MSVC AND NOT CMAKE_CXX_FLAGS MATCHES "/EH")
+        set(_nova_ui_saved_flags "${CMAKE_CXX_FLAGS}")
+        string(APPEND CMAKE_CXX_FLAGS " /EHsc")
+    endif()
     add_subdirectory("${RMLUI_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/rmlui" EXCLUDE_FROM_ALL)
+    if(DEFINED _nova_ui_saved_flags)
+        set(CMAKE_CXX_FLAGS "${_nova_ui_saved_flags}")
+        unset(_nova_ui_saved_flags)
+    endif()
     if(_nova_ui_had_build_shared_libs)
         set(BUILD_SHARED_LIBS "${_nova_ui_prev_build_shared_libs}")
     else()
@@ -76,6 +85,9 @@ endif()
 add_library(nova_ui STATIC
     ${CMAKE_CURRENT_LIST_DIR}/glyph_atlas.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rmlui_bridge.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rmlui_data_model.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rmlui_font_bridge.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/rmlui_render_bridge.cpp
     ${CMAKE_CURRENT_LIST_DIR}/web_canvas_glyph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/window_stack/ui_window_stack.cpp
 )
@@ -95,8 +107,18 @@ target_link_libraries(nova_ui
         rmlui_core
 )
 nova_apply_own_target_options(nova_ui)
+if(NOVA_SHIPPING)
+    target_compile_definitions(nova_ui PUBLIC NOVA_SHIPPING=1 NOVA_UI_ENABLE_DESKTOP_RASTERIZER=0)
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(nova_ui PRIVATE -ffp-contract=off)
+    if(CMAKE_CXX_FLAGS MATCHES "fsanitize=.*undefined")
+        set_source_files_properties(
+            ${CMAKE_CURRENT_LIST_DIR}/rmlui_bridge.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/rmlui_data_model.cpp
+            PROPERTIES COMPILE_OPTIONS "-fno-sanitize=alignment"
+        )
+    endif()
 endif()
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ui_links.txt"
@@ -111,7 +133,9 @@ if(NOVA_BUILD_UI_TESTS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(nova_ui_tests PRIVATE -ffp-contract=off)
     endif()
-    target_link_options(nova_ui_tests PRIVATE -O2 "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/nova_ui_tests.map")
+    if(EMSCRIPTEN OR MINGW)
+        target_link_options(nova_ui_tests PRIVATE -O2 "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/nova_ui_tests.map")
+    endif()
     if(EMSCRIPTEN)
         target_link_options(nova_ui_tests PRIVATE
             -sENVIRONMENT=node
@@ -122,9 +146,11 @@ if(NOVA_BUILD_UI_TESTS)
             -sSTACK_OVERFLOW_CHECK=2
         )
         set_target_properties(nova_ui_tests PROPERTIES SUFFIX ".js")
-    elseif(ANDROID)
-        # Android NDK native verification target (ADR-0021).
+    elseif(MSVC)
+        target_link_options(nova_ui_tests PRIVATE "/MAP:${CMAKE_CURRENT_BINARY_DIR}/nova_ui_tests.map")
+    elseif(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        # Device executables require an external runner.
     else()
-        message(FATAL_ERROR "nova_ui_tests requires Emscripten wasm32 or Android NDK (ADR-0021)")
+        message(FATAL_ERROR "Unsupported nova_ui_tests toolchain: ${CMAKE_SYSTEM_NAME}")
     endif()
 endif()

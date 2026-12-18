@@ -19,13 +19,20 @@ set(NOVA_WEB_SCRIPT_PROFILE "interpreter" CACHE STRING "Web script profile: inte
 option(NOVA_WEB_USE_LTO "Enable -flto size optimization for nano-aot web builds" OFF)
 
 # C23-01: Map release Web profiles to SHIPPING diagnostics BEFORE add_subdirectory(engine/runtime_2d)
-# so DebugDraw / ScopedCpuZone symbols are completely stripped from Shipping WASM artifacts.
+# so DebugDraw / ScopedCpuZone / *ForTest / DesktopGlyphRasterizer / NullDevice symbols are stripped from Shipping WASM.
 if(NOVA_BUILD_PROFILE STREQUAL "release-2d-web-static" OR NOVA_BUILD_PROFILE STREQUAL "release-2d-web-source")
     set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
 elseif(NOVA_BUILD_PROFILE STREQUAL "dev-desktop")
     set(NOVA_DIAG_PROFILE_MODE "DEVELOPMENT" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
 elseif(NOT DEFINED NOVA_DIAG_PROFILE_MODE OR NOVA_DIAG_PROFILE_MODE STREQUAL "")
     set(NOVA_DIAG_PROFILE_MODE "SHIPPING" CACHE STRING "Diagnostics build profile: DEBUG, DEVELOPMENT, or SHIPPING" FORCE)
+endif()
+if(NOVA_DIAG_PROFILE_MODE STREQUAL "SHIPPING")
+    set(_nova_is_shipping 1)
+    set(NOVA_SHIPPING ON CACHE BOOL "Strip dev/test symbols across engine targets" FORCE)
+else()
+    set(_nova_is_shipping 0)
+    set(NOVA_SHIPPING OFF CACHE BOOL "Strip dev/test symbols across engine targets" FORCE)
 endif()
 
 if(NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
@@ -67,24 +74,47 @@ target_link_libraries(nova_web_runtime2d PRIVATE
     nova_rhi_webgl2
 )
 set(_nova_web_opt_flag -O2)
-if(NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
+if(_nova_is_shipping OR NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
     set(_nova_web_opt_flag -Oz)
     set(_nova_size_flags -Oz -ffunction-sections -fdata-sections)
-    if(NOVA_WEB_USE_LTO)
-        list(APPEND _nova_size_flags -flto)
-    endif()
-    foreach(_t
-        nova_foundation nova_platform_core nova_kernel nova_scene nova_camera_2d
-        nova_input nova_localization nova_diagnostics nova_asset
-        nova_rhi nova_rhi_webgl2 nova_render_core nova_renderer_2d nova_vfx
-        nova_ui nova_runtime_2d rmlui_core)
+    # Keep audited archives as object code: wasm-ld folds bitcode origins into
+    # lto.tmp, hiding their identities from audit_web_runtime2d_linker_map.
+    # WebGL2 implements DeviceBase, and Nova UI implements Rml::RenderInterface.
+    # Keep each base class and its overrides on the same side of the LTO boundary.
+    # With mixed inputs wasm-ld can emit a null entry for CreatePipelineLayout.
+    set(_nova_object_targets nova_runtime_2d nova_rhi_webgl2 nova_ui nova_kernel
+        nova_input nova_localization nova_runtime_2d_script_das nova_rhi rmlui_core)
+    set(_nova_lto_targets nova_foundation nova_platform_core nova_jobs nova_scene
+        nova_camera_2d nova_diagnostics nova_asset nova_asset_hydration nova_cook_reader
+        nova_scene_timeline nova_shader_runtime nova_render_core
+        nova_renderer_2d nova_vfx)
+    foreach(_t IN LISTS _nova_object_targets _nova_lto_targets)
         if(TARGET ${_t})
-            target_compile_options(${_t} PRIVATE ${_nova_size_flags})
+            get_target_property(_kind ${_t} TYPE)
+            if(NOT _kind STREQUAL "INTERFACE_LIBRARY")
+                target_compile_options(${_t} PRIVATE ${_nova_size_flags})
+                if(_nova_is_shipping)
+                    target_compile_options(${_t} PRIVATE -mbulk-memory -msign-ext -mnontrapping-fptoint)
+                endif()
+                if(_t IN_LIST _nova_lto_targets AND (_nova_is_shipping OR NOVA_WEB_USE_LTO))
+                    target_compile_options(${_t} PRIVATE -flto)
+                endif()
+            endif()
         endif()
     endforeach()
+    target_compile_options(nova_web_runtime2d PRIVATE ${_nova_size_flags})
     if(TARGET rmlui_core)
         target_compile_options(rmlui_core PRIVATE -fno-exceptions -fno-rtti)
     endif()
+    if(_nova_is_shipping)
+        target_link_options(nova_web_runtime2d PRIVATE -Wl,--fatal-warnings -Wl,--lto-O2
+            -mbulk-memory -msign-ext -mnontrapping-fptoint
+            -Wl,-mllvm,-enable-merge-functions
+            -Wl,-mllvm,-inline-threshold=0
+            -Wl,-mllvm,-inlinehint-threshold=0)
+    endif()
+endif()
+if(NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
 
     add_library(nova_das_nano_imp STATIC IMPORTED)
     set_target_properties(nova_das_nano_imp PROPERTIES IMPORTED_LOCATION "${NOVA_DAS_NANO_ARCHIVE}")
@@ -112,20 +142,27 @@ if(NOVA_WEB_SCRIPT_PROFILE STREQUAL "nano-aot")
         -msimd128 -mnontrapping-fptoint
         -Wno-unused-parameter -Wno-unused-variable -Wno-missing-field-initializers
     )
-    set_source_files_properties("${NOVA_AOT_GEN_DIR}/nova_project_rules.das.cpp" PROPERTIES COMPILE_OPTIONS "-w")
+    # Keep the generated source name in diagnostics without embedding the staging directory.
+    set_source_files_properties("${NOVA_AOT_GEN_DIR}/nova_project_rules.das.cpp" PROPERTIES
+        COMPILE_OPTIONS "-w;-ffile-prefix-map=${NOVA_AOT_GEN_DIR}=aot_gen")
 
     target_compile_definitions(nova_web_runtime2d PRIVATE
         NOVA_RUNTIME2D_HAS_DASCRIPT=0
         NOVA_RUNTIME2D_HAS_NANO_AOT=1
     )
-    target_compile_options(nova_web_runtime2d PRIVATE ${_nova_size_flags})
     target_link_libraries(nova_web_runtime2d PRIVATE
         nova_web_runtime2d_nano_aot
         nova_das_nano_imp
     )
     set(_nova_web_script_link_opts -sINITIAL_MEMORY=33554432 -sASSERTIONS=0)
     if(NOVA_WEB_USE_LTO)
-        list(APPEND _nova_web_script_link_opts -flto)
+        list(APPEND _nova_web_script_link_opts -flto
+            # Nano AOT is size-optimized. Merge equivalent functions at LTO and
+            # keep inline hints from expanding cold code. Always-inline still applies.
+            -Wl,-mllvm,-enable-merge-functions
+            -Wl,-mllvm,-inline-threshold=0
+            -Wl,-mllvm,-inlinehint-threshold=0
+        )
     endif()
 elseif(NOVA_RUNTIME_2D_ENABLE_DASCRIPT)
     target_compile_definitions(nova_web_runtime2d PRIVATE
@@ -146,6 +183,11 @@ if(NOVA_RUNTIME_2D_ENABLE_UI)
 else()
     target_compile_definitions(nova_web_runtime2d PRIVATE NOVA_RUNTIME2D_HAS_UI=0)
 endif()
+target_compile_definitions(nova_web_runtime2d PRIVATE
+    NOVA_SHIPPING=${_nova_is_shipping}
+)
+
+set(_nova_exported_fns "_malloc,_free,_nova_r2d_verify_runtime_abi,_nova_r2d_init,_nova_r2d_shutdown,_nova_r2d_advance_frame,_nova_r2d_step_fixed,_nova_r2d_render,_nova_r2d_last_frame_id_hi,_nova_r2d_last_frame_id_lo,_nova_r2d_device_generation,_nova_r2d_surface_version,_nova_r2d_request_readback,_nova_r2d_consume_readback,_nova_r2d_width,_nova_r2d_height,_nova_r2d_feed_key,_nova_r2d_feed_key_mod,_nova_r2d_feed_pointer_move,_nova_r2d_feed_pointer_button,_nova_r2d_feed_touch,_nova_r2d_feed_wheel,_nova_r2d_feed_pointer_cancel,_nova_r2d_click_pointer,_nova_r2d_set_suspend_reason,_nova_r2d_focus_lost,_nova_r2d_focus_gained,_nova_r2d_set_paused,_nova_r2d_set_locale,_nova_r2d_load_level,_nova_r2d_restart,_nova_r2d_resize,_nova_r2d_update_surface,_nova_r2d_try_reload,_nova_r2d_load_sprite_png,_nova_r2d_register_project_png,_nova_r2d_submit_level_read,_nova_r2d_load_vfx_json,_nova_r2d_push_ui_window,_nova_r2d_pop_ui_window,_nova_r2d_close_ui_window,_nova_r2d_context_lost,_nova_r2d_context_restored,_nova_r2d_async_vfs_begin_write,_nova_r2d_async_vfs_staging_ptr,_nova_r2d_async_vfs_staging_cap,_nova_r2d_async_vfs_commit_write,_nova_r2d_async_vfs_abort_write,_nova_r2d_async_vfs_fail,_nova_r2d_snapshot_json,_nova_r2d_last_error")
 
 nova_apply_own_target_options(nova_web_runtime2d)
 target_compile_options(nova_web_runtime2d PRIVATE -ffp-contract=off)
@@ -164,7 +206,7 @@ target_link_options(nova_web_runtime2d PRIVATE
     -sALLOW_MEMORY_GROWTH=1
     -sSTACK_SIZE=2097152
     -sEXIT_RUNTIME=0
-    "-sEXPORTED_FUNCTIONS=_malloc,_free,_nova_r2d_probe_wasm_ready,_nova_r2d_init,_nova_r2d_shutdown,_nova_r2d_advance_frame,_nova_r2d_step_fixed,_nova_r2d_render,_nova_r2d_request_readback,_nova_r2d_consume_readback,_nova_r2d_width,_nova_r2d_height,_nova_r2d_feed_key,_nova_r2d_feed_pointer_move,_nova_r2d_feed_pointer_button,_nova_r2d_feed_pointer_cancel,_nova_r2d_click_pointer,_nova_r2d_set_suspend_reason,_nova_r2d_focus_lost,_nova_r2d_focus_gained,_nova_r2d_set_paused,_nova_r2d_set_locale,_nova_r2d_load_level,_nova_r2d_restart,_nova_r2d_resize,_nova_r2d_update_surface,_nova_r2d_try_reload,_nova_r2d_load_sprite_png,_nova_r2d_load_vfx_json,_nova_r2d_push_ui_window,_nova_r2d_pop_ui_window,_nova_r2d_close_ui_window,_nova_r2d_context_lost,_nova_r2d_context_restored,_nova_r2d_snapshot_json,_nova_r2d_last_error"
+    "-sEXPORTED_FUNCTIONS=${_nova_exported_fns}"
     -sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToUTF8,lengthBytesUTF8
 )
 set_target_properties(nova_web_runtime2d PROPERTIES SUFFIX ".js")

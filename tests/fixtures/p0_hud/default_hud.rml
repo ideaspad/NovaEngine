@@ -1,0 +1,17 @@
+<rml>
+<head>
+    <title>Nova2D P0 HUD Fixture</title>
+    <link type="text/rcss" href="default_hud.rcss"/>
+</head>
+<body data-model="hud">
+    <div id="hud_bar">
+        <div id="hud_title">{{ title_text }}</div>
+        <div id="hud_level">{{ level_text }}</div>
+        <div id="hud_score">{{ score_text }}</div>
+        <div id="hud_status">{{ status_text }}</div>
+        <button id="action_btn" data-event-click="ui_action(1)">{{ action_label }}</button>
+        <button id="locale_btn" data-event-click="ui_locale(1)">{{ locale_label }}</button>
+        <button id="restart_btn" data-event-click="ui_restart(1)">{{ restart_label }}</button>
+    </div>
+</body>
+</rml>

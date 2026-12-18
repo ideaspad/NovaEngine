@@ -1,11 +1,13 @@
 """Nova asset baker. Run python -B baker.py --help for the source commands."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
 from nova_baker.cook import cook
-from nova_baker.registry import CookError, KINDS, TARGETS, move, register
+from nova_baker.registry import (MAX_METADATA_BYTES, CookError, KINDS, TARGETS, document, move,
+                                 register, register_batch)
 
 
 def main():
@@ -17,6 +19,10 @@ def main():
     add.add_argument("kind", choices=KINDS)
     add.add_argument("--guid")
     add.add_argument("--dep", action="append", default=[])
+    add.add_argument("--params-json", help="optional JSON object stored under import params")
+    batch = commands.add_parser("register-batch", help="register assets from a JSON array, resolving path or GUID dependencies")
+    batch.add_argument("source", type=Path)
+    batch.add_argument("specs", type=Path)
     rename = commands.add_parser("move", help="rename a source and its .meta together")
     rename.add_argument("source", type=Path)
     rename.add_argument("old")
@@ -27,15 +33,25 @@ def main():
     build.add_argument("--cache", type=Path, required=True)
     build.add_argument("--profile", choices=TARGETS, required=True)
     build.add_argument("--clean", action="store_true")
-    build.add_argument("--fail-last", action="store_true", help="exercise the pre-commit failure path")
     args = parser.parse_args()
     try:
         if args.action == "register":
-            reply = {"guid": register(args.source, args.path, args.kind, asset_id=args.guid, dependencies=args.dep)}
+            params = document(args.params_json.encode("utf-8"), "--params-json") if args.params_json else None
+            reply = {"guid": register(args.source, args.path, args.kind, asset_id=args.guid,
+                                      dependencies=args.dep, params=params)}
+        elif args.action == "register-batch":
+            with args.specs.open("rb") as stream:
+                raw = stream.read(MAX_METADATA_BYTES + 1)
+            if len(raw) > MAX_METADATA_BYTES:
+                raise CookError("metadata_budget", path=str(args.specs), limit=MAX_METADATA_BYTES)
+            specs = document(raw, str(args.specs), array=True)
+            reply = {"guids": register_batch(args.source, specs)}
         elif args.action == "move":
             reply = {"guid": move(args.source, args.old, args.new)}
         else:
-            report = cook(args.source, args.output, args.cache, args.profile, clean=args.clean, fail_last=args.fail_last)
+            test_fail_last = os.environ.get("NOVA_BAKER_TEST_FAIL_LAST") == "1"
+            report = cook(args.source, args.output, args.cache, args.profile,
+                          clean=args.clean, fail_last=test_fail_last)
             reply = {"tree": report.manifest["tree"], "rebuilt": report.rebuilt, "hits": report.hits}
         print(json.dumps(reply, sort_keys=True))
         return 0

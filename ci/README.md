@@ -29,6 +29,8 @@ python -B ci/verify_clean_build.py --with-runtime2d-integration --output "C:/AA/
 
 单测见 [test_verify_clean_build.py](test_verify_clean_build.py)。
 
+需要复用指定 Emscripten 缓存时，设置 `NOVA_EM_CACHE_SEED` 指向与编译器匹配的缓存根目录。显式目录优先于 SDK 内置缓存，不存在时停止并报告路径错误。构建器单测、核心构建和可选的 Runtime2D 集成在输出目录分别使用独立副本。不要把不同修订的编译器与系统库拼成正式验收工具链。
+
 ## 2. 自动化性能与包体回归门禁（[perf_regression_gate.py](perf_regression_gate.py)）
 
 基于实测独立复核基线 [perf_baseline.json](perf_baseline.json) 核对包体与资源驱逐两组共 14 项指标，任一预算超标、性能退化超容忍百分比、必需字段缺失、非有限值或 `overshoot > 0` 均返回非零退出码并输出结构化 Markdown / JSON 趋势报告：
@@ -74,7 +76,7 @@ python -B tests/final-review/verify.py --inventory-only --tier release --gate-mo
 
 ## 4. 根工程 30/30 WASM CTest 契约核对（[check_ctest.py](check_ctest.py)）
 
-根工程默认配置有 11 个单元测试和 5 个纯度探针（共 16 项，用 `--default` 核对）。完整构建档显式保留 `SCRIPT_CAPACITY` 并开启六组扩展（`ASSET`、`INPUT`、`AI_PROBE`、`DIAGNOSTICS`、`PACKAGING`、`VFX`；存档系统已按 ADR-0016 移出，自研动画已按 ADR-0020 移出；历史 ADR-0021 曾移出 Native Windows / MinGW 路径，现已由 [ADR-0024](../docs/adr/0024-four-platform-delivery.md) 取代，Windows/Android/iOS 原生 CTest 门禁待后续代码重建），当前代码侧已落地的 Emscripten wasm32 预期 **30 项**（19 单元测试 + 11 纯度探针）：
+根工程默认配置有 11 个单元测试和 5 个纯度探针（共 16 项，用 `--default` 核对）。完整构建档显式保留 `SCRIPT_CAPACITY` 并开启六组扩展（`ASSET`、`INPUT`、`AI_PROBE`、`DIAGNOSTICS`、`PACKAGING`、`VFX`；存档系统已按 ADR-0016 移出，自研动画已按 ADR-0020 移出）。Emscripten wasm32 完整档预期 **30 项**（19 单元测试 + 11 纯度探针）。
 
 ```powershell
 $buildDir = Join-Path $env:TEMP ("nova-wasm-" + [guid]::NewGuid())
@@ -92,4 +94,20 @@ ctest --test-dir "$buildDir" --output-on-failure --no-tests=error --output-junit
 python -B ci/check_ctest.py "$buildDir" --junit "$buildDir/nova-wasm.xml"
 ```
 
-当前代码版 `ci/check_ctest.py` 默认校验 `wasm32-emscripten`（继续兼容显式 `--wasm`），对旧 `--native` / `windows-x64-mingw` 参数仍保留历史 fail-closed 拒载，待按 [ADR-0024](../docs/adr/0024-four-platform-delivery.md) 重建 Windows 原生构建门禁时同步更新。修改固定构建档位时须同步复核 [check_ctest.py](check_ctest.py)、[NovaTests.cmake](../cmake/NovaTests.cmake) 与[反例测试](../scripts/test_ctest_discovery.py)。
+`ci/check_ctest.py` 默认校验 `wasm32-emscripten`，兼容显式 `--wasm`。按照 [ADR-0024](../docs/adr/0024-four-platform-delivery.md)，Windows 默认档用 `python -B ci/check_ctest.py "$buildDir" --target windows --backend D3D12 --default --junit "$buildDir/tests.xml"` 核对 16 项测试、`windows-x64-msvc` 标签和构建目录中的 x64 PE 程序。旧 `--native` 和 `windows-x64-mingw` 仍拒载。Android、iOS 需要设备执行器，主机 CTest 不接受移动端标签。修改固定构建档位时须同步复核 [check_ctest.py](check_ctest.py)、[NovaTests.cmake](../cmake/NovaTests.cmake) 与[反例测试](../scripts/test_ctest_discovery.py)。
+
+## 5. N00 后端静态库独立构建
+
+[verify_clean_build.py](verify_clean_build.py) 传入 `--target` 后只在干净副本中编译指定后端，记录 CMake 配置、构建命令、归档摘要和源码一致性。报告范围为 `backend-archive-only`，不计入完整 Web 工程门禁、图形运行、真机或产品放行。以下命令分别在对应工具链的环境中执行，每次使用新的仓外输出目录。
+
+```powershell
+python -B ci/verify_clean_build.py --target web --backend WebGL2
+# x64 MSVC 开发环境
+python -B ci/verify_clean_build.py --target windows --backend D3D12
+python -B ci/verify_clean_build.py --target android --backend GLES3 --android-ndk "$env:ANDROID_NDK_HOME"
+python -B ci/verify_clean_build.py --target android --backend Vulkan --android-ndk "$env:ANDROID_NDK_HOME" --vma-include "$env:NOVA_VMA_INCLUDE"
+# macOS、Xcode 和 iPhoneOS 真机 SDK
+python -B ci/verify_clean_build.py --target ios --backend Metal
+```
+
+目标和后端区分大小写。Android 必须指定后端，Vulkan 还需要包含 `vk_mem_alloc.h` 的目录。显式工具链、NDK 或缓存种子路径无效时直接报错。省略 `--target` 保留完整 Web 校验及可选 `--with-android-ndk`，该模式可单独用 `--android-ndk` 指定 NDK 路径。

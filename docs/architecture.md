@@ -188,7 +188,7 @@ flowchart TD
 | 共享值类型、Reflection | 句柄、数学值及稳定 ID 放共享头，Reflection 依赖这些值 | Scene 与反射分别使用共享头，注册胶水单独编译 |
 | Scene、Asset 核心 | 共享值类型，Asset 按需使用 Kernel 和 PAL 接口。按 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md) 解除 Scene 对 Kernel 的直接依赖 | Scene 不引入脚本、UI 或渲染实现。玩法组件的定义可随插件注册，资产管理不链接 GPU 后端 |
 | Scripting | Scene、所需的反射及资产接口 | 语言实现的第三方头只在各自适配层使用 |
-| RHI 接口及后端 | RHI 接口只需基础值和 PAL 表面类型，各后端私有依赖对应 SDK | Vulkan 等原生 API 不出后端。RHI 不认识 Scene、Material 或绘制顺序 |
+| RHI 接口及后端 | RHI 接口只需基础值和 PAL 表面类型，各后端私有依赖对应 SDK | D3D12、Vulkan、Metal 等原生 API 不出后端。RHI 不认识 Scene、Material 或绘制顺序 |
 | RenderCore、Renderer2D | RenderCore 用 RHI 接口和 Kernel，Renderer2D 使用 RenderCore | Scene 抽取、GPU 资产上传和 VFX 输出由桥接模块组合，Renderer2D 不反向依赖 UI |
 | 输入、相机、诊断 | 输入用 PAL 事件与共享值，相机用 Scene 和视口值，诊断基础接口仅依赖 Foundation | UI 命中由壳装配的路由调用，输入不反向依赖 RmlUi。DebugDraw 收集与绘制分离 |
 | 本地化 | 本地化依赖资产接口，按用途选取字段与不可变语言快照 | 业务绑定在 World 侧，纯模拟不引入表现库 |
@@ -208,7 +208,7 @@ GameEngine/
 ├── CMakeLists.txt
 ├── CMakePresets.json
 ├── cmake/
-├── third_party/                    # daScript, RmlUi(无FreeType), VMA, stb
+├── third_party/                    # daScript, RmlUi(无FreeType), D3D12MA(Windows), VMA(Android Vulkan), stb
 ├── engine/
 │   ├── foundation/                 # 见 foundation.md 和 memory.md
 │   ├── kernel/                     # 见 kernel.md 和 job-system.md
@@ -238,7 +238,7 @@ GameEngine/
 ├── ci/                             # 本地隔离构建、CTest 发现核验与性能回归门禁
 ├── scripts/                        # 文档/STL/看板与门禁自检脚本
 ├── templates/                      # 跨平台游戏导出模板（Web、Windows、Android、iOS）
-├── shells/                         # Windows、Android、iOS、Web 平台运行壳与无头壳（重建/新增进度见 ADR-0024）
+├── shells/                         # Windows(windows_dx12/)、Android、iOS、Web 平台运行壳与无头壳（重建/新增进度见 ADR-0024、ADR-0026）
 ├── tools/                          # 宿主机离线工具：shader_compiler/, binding_generator/, asset_baker/, project_builder/, qa_cli/
 ├── tests/                          # 引擎与工具测试、回归检查及其输入
 └── docs/                           # 架构、模块契约、ADR/RFC、测试与部署规范

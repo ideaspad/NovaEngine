@@ -79,7 +79,7 @@ Result<void> Replay(Span<const uint32_t> inputs, Span<Record> records, bool canc
         app.Emit(event);
         for (size_t i = 0; i < inputs.Size() && result; ++i) {
             result = app.StepFixedTicks(1);
-            if (app.CurrentTick() != records[i].tick) {
+            if (result && (app.CurrentTick() != records[i].tick || app.CommittedTick() != records[i].tick)) {
                 return Error{ErrorCode::InvalidState, "Shell", "tick"};
             }
         }

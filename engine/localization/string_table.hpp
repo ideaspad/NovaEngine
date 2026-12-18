@@ -39,7 +39,7 @@ struct StringTableEntry {
 
 class StringTable {
 public:
-    static constexpr uint32_t kMaxEntries = 128;
+    static constexpr uint32_t kMaxEntries = 4096;
     static constexpr uint32_t kMaxTextBytes = 1024;
     static constexpr uint32_t kMaxKeyBytes = 96;
     static constexpr uint32_t kMaxNoteBytes = 256;

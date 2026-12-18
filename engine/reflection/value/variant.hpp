@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <new>
+#include <type_traits>
 
 #include "value_types.hpp"
 #include "memory/allocator.hpp"
@@ -173,6 +174,8 @@ private:
     static_assert(alignof(Payload) <= 8);
     static_assert(sizeof(StringName) <= 24);
     static_assert(alignof(StringName) <= 8);
+    static_assert(std::is_trivially_copyable_v<StringName>);
+    static_assert(std::is_trivially_destructible_v<StringName>);
 
     void ReleaseStringPayload() noexcept;
     void CopyConstructNonTrivial(const Variant& other) noexcept;

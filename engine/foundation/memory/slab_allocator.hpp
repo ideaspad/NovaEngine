@@ -87,7 +87,11 @@ inline void SlabAllocator::DestroyAll() noexcept {
         while (page != nullptr) {
             Page* next = page->next;
             if (m_allocator.IsValid()) {
-                m_allocator.DeallocateRaw(page->block, page->blockBytes, ChunkSizeOf(page->classIndex));
+                void* block = page->block;
+                const size_t blockBytes = page->blockBytes;
+                const size_t chunkSize = ChunkSizeOf(page->classIndex);
+                page->~Page();
+                m_allocator.DeallocateRaw(block, blockBytes, chunkSize);
             }
             page = next;
         }

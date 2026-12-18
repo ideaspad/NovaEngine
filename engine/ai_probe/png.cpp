@@ -1,4 +1,5 @@
 #include "detail.hpp"
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 namespace nova::probe::detail {
 namespace {
 struct Encoder {
@@ -85,3 +86,4 @@ Result<Array<uint8_t>> Png(AllocatorContext alloc, const Pixels& src) {
     return std::move(e.out);
 }
 } // namespace nova::probe::detail
+#endif // !NOVA_SHIPPING

@@ -610,7 +610,81 @@ void TestGroup4_ValidationAndNonPollution(TestState& t, AllocatorContext alloc) 
         "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"blendMode\":\"alpha\",\"outputs\":[{\"type\":\"canvas_quad\"}]}",
         "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"unknownField\":123}",
         "{\"name\":\"e\",\"name\":\"e2\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0}",
+        // G10 blend curves, drawOrderMode & opaque/depth invariants
+        "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"alphaCurveMode\":\"cubic\"}",
+        "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"alphaOverLife\":[{\"t\":0.0,\"alpha\":1.5}]}",
+        "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"alphaOverLife\":[{\"t\":0.8,\"alpha\":1.0},{\"t\":0.2,\"alpha\":0.0}]}",
+        "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"outputs\":[{\"type\":\"canvas_quad\",\"drawOrderMode\":\"invalid_mode\"}]}",
+        "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"outputs\":[{\"type\":\"canvas_quad\",\"blendMode\":\"additive\",\"isOpaque\":true}]}",
+        "{\"name\":\"e\",\"maxParticles\":8,\"lifetimeMin\":0.5,\"lifetimeMax\":1.0,\"outputs\":[{\"type\":\"canvas_quad\",\"drawOrderMode\":\"transparent_depth_back_to_front\",\"zDepth\":2.0}]}",
     };
+
+    // A valid depth isolates the matching negative case above from unknown-mode rejection.
+    {
+        constexpr char kTransparent[] =
+            R"({"name":"e","maxParticles":8,"lifetimeMin":0.5,"lifetimeMax":1.0,)"
+            R"("outputs":[{"type":"canvas_quad","drawOrderMode":"transparent_depth_back_to_front","zDepth":1.0}]})";
+        const auto loaded = LoadEmitterFromJson(StringView(kTransparent));
+        VFX_DATA_CHECK(t, loaded.IsOk() && loaded.Value().compiled.desc.outputs[0].drawOrderMode ==
+                                              DrawOrderMode::TransparentDepthBackToFront);
+    }
+
+    // Positive JSON check for G10 blend curves (alphaOverLife, interpMode), drawOrderMode, and opaque defaults.
+    {
+        static const char* kCurvesAndOrderJson = R"JSON({
+          "schema": 1,
+          "name": "g10_curves_order",
+          "maxParticles": 16,
+          "lifetimeMin": 0.5,
+          "lifetimeMax": 0.5,
+          "sizeCurveMode": "smoothstep",
+          "colorCurveMode": "step",
+          "alphaCurveMode": "smoothstep",
+          "alphaOverLife": [
+            { "t": 0.0, "alpha": 1.0 },
+            { "t": 1.0, "alpha": 0.0 }
+          ],
+          "ribbon": {
+            "enabled": true,
+            "maxPoints": 8,
+            "pointLifetime": 0.5,
+            "alphaCurveMode": "step",
+            "alphaOverLife": [
+              { "t": 0.0, "alpha": 0.8 },
+              { "t": 1.0, "alpha": 0.0 }
+            ]
+          },
+          "outputs": [
+            {
+              "type": "canvas_quad",
+              "blendMode": "opaque",
+              "drawOrderMode": "explicit_depth_opaque_front_to_back",
+              "zDepth": 0.4
+            },
+            {
+              "type": "canvas_trail",
+              "blendMode": "premultiplied_alpha",
+              "drawOrderMode": "local_y_sort",
+              "zDepth": 0.3
+            }
+          ]
+        })JSON";
+        const Result<LoadedEmitterAsset> cRes = LoadEmitterFromJson(StringView(kCurvesAndOrderJson));
+        VFX_DATA_CHECK(t, cRes.IsOk());
+        if (cRes.IsOk()) {
+            const EmitterDesc& d = cRes.Value().compiled.desc;
+            VFX_DATA_CHECK(t, d.sizeOverLife.interpMode == CurveInterpMode::SmoothStep);
+            VFX_DATA_CHECK(t, d.colorOverLife.interpMode == CurveInterpMode::Step);
+            VFX_DATA_CHECK(t, d.alphaOverLife.interpMode == CurveInterpMode::SmoothStep);
+            VFX_DATA_CHECK(t, d.alphaOverLife.keyCount == 2u && fabsf(d.alphaOverLife.keys[0].alpha - 1.0f) < 1e-5f);
+            VFX_DATA_CHECK(t, d.ribbon.alphaOverLife.interpMode == CurveInterpMode::Step &&
+                                  d.ribbon.alphaOverLife.keyCount == 2u);
+            VFX_DATA_CHECK(t, d.outputs[0].isOpaque && !d.outputs[0].sortBackToFront &&
+                                  d.outputs[0].drawOrderMode == DrawOrderMode::ExplicitDepthOpaqueFrontToBack);
+            VFX_DATA_CHECK(t, d.outputs[1].blendMode == static_cast<uint8_t>(BlendMode::PremultipliedAlpha) &&
+                                  d.outputs[1].drawOrderMode == DrawOrderMode::LocalYSort);
+        }
+    }
 
     for (size_t i = 0u; i < sizeof(badEmitterCases) / sizeof(badEmitterCases[0]); ++i) {
         const Result<void> res = ReloadEmitterFromJson(emitter, StringView(badEmitterCases[i]));

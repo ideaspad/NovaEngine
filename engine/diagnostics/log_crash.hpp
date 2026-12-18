@@ -6,6 +6,7 @@
 
 #include "diag_profile.hpp"
 #include "sequence/error.hpp"
+#include "sequence/optional.hpp"
 #include "sequence/span.hpp"
 #include "text/string_view.hpp"
 
@@ -71,6 +72,15 @@ struct LogRecord {
     char serializedLine[512]{};
 };
 
+// Invoked after the logger lock is released with a value-copied, already-redacted LogRecord.
+using LogSinkFn = void (*)(void* userData, const LogRecord& record) noexcept;
+
+#if !NOVA_DIAG_IS_SHIPPING
+// Development/Debug Web dev-console sink (writes redacted records to stderr / console on Emscripten).
+// Completely compiled out in Shipping builds.
+void WebDevConsoleLogSink(void* userData, const LogRecord& record) noexcept;
+#endif
+
 // Fixed-storage structured logger with deterministic duplicate-message rate limiting
 // and mandatory privacy redaction (DIAG-05). Zero dynamic allocation during Log().
 class StructuredLogger {
@@ -88,6 +98,12 @@ public:
     void ConfigureRateLimit(const RateLimitConfig& config) noexcept;
     [[nodiscard]] RateLimitConfig GetRateLimitConfig() const noexcept;
 
+    // Optional observer sink invoked outside the internal lock for each emitted (non-suppressed) record.
+    void SetSink(LogSinkFn sink, void* userData) noexcept;
+    // Controls the built-in Web dev-console sink (Debug/Development only; always disabled/stripped in Shipping).
+    void SetWebConsoleSinkEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsWebConsoleSinkEnabled() const noexcept;
+
     // Returns true if emitted, false if rate-limited/suppressed.
     // timestampMs MUST be monotonic milliseconds (NOT derived from simTick * 16).
     bool Log(LogLevel level, StringView category, ErrorCode errorCode, StringView localizationKey,
@@ -95,7 +111,8 @@ public:
              uint64_t simTick = 0, uint64_t worldKey = 0) noexcept;
 
     [[nodiscard]] size_t RecordCount() const noexcept;
-    [[nodiscard]] const LogRecord* RecordAt(size_t index) const noexcept;
+    // Thread-safe snapshot copy by value (never returns an unlocked pointer into internal ring storage).
+    [[nodiscard]] Optional<LogRecord> RecordAt(size_t index) const noexcept;
     [[nodiscard]] bool CopyRecordAt(size_t index, LogRecord& outRecord) const noexcept;
     [[nodiscard]] uint64_t TotalEmitted() const noexcept;
     [[nodiscard]] uint64_t TotalSuppressedDuplicates() const noexcept;
@@ -122,6 +139,15 @@ private:
     uint64_t m_totalSuppressedDuplicates = 0;
     uint64_t m_overwrittenRecords = 0;
     RedactionStats m_redactions{};
+    LogSinkFn m_sink = nullptr;
+    void* m_sinkUserData = nullptr;
+#if !NOVA_DIAG_IS_SHIPPING
+#    if defined(__EMSCRIPTEN__)
+    bool m_webConsoleSinkEnabled = true;
+#    else
+    bool m_webConsoleSinkEnabled = false;
+#    endif
+#endif
 };
 
 struct FailureCaptureInput {

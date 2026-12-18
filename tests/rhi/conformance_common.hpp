@@ -257,13 +257,17 @@ struct CommandTraceCounts {
     u32 copyBufferToBuffer = 0;
     u32 copyBufferToTexture = 0;
     u32 barriers = 0;
+    u32 barrierOps = 0;
     u32 commands = 0;
+    char barrierOrder[64] = "";
 };
 
 inline CommandTraceCounts CountCommandTrace(const CommandBuffer& commandBuffer) noexcept {
     CommandTraceCounts counts;
     counts.commands = commandBuffer.CommandCount();
     counts.barriers = static_cast<u32>(commandBuffer.Barriers().Size());
+    size_t orderLen = 0;
+    counts.barrierOrder[0] = '\0';
     CommandStreamReader reader = commandBuffer.Reader();
     CommandRecordView record;
     while (reader.Next(record)) {
@@ -280,6 +284,19 @@ inline CommandTraceCounts CountCommandTrace(const CommandBuffer& commandBuffer) 
             case CommandOp::DrawIndexed: ++counts.drawIndexed; break;
             case CommandOp::CopyBufferToBuffer: ++counts.copyBufferToBuffer; break;
             case CommandOp::CopyBufferToTexture: ++counts.copyBufferToTexture; break;
+            case CommandOp::Barriers: {
+                ++counts.barrierOps;
+                CommandBarriersPayload bp{};
+                if (record.ReadPayload(bp) && orderLen + 12u < sizeof(counts.barrierOrder)) {
+                    const int wrote = snprintf(counts.barrierOrder + orderLen,
+                                               sizeof(counts.barrierOrder) - orderLen, "%s%u:%u",
+                                               orderLen > 0 ? "," : "", bp.first, bp.count);
+                    if (wrote > 0) {
+                        orderLen += static_cast<size_t>(wrote);
+                    }
+                }
+                break;
+            }
         }
     }
     return counts;
@@ -291,21 +308,31 @@ inline bool TraceCountsEqual(const CommandTraceCounts& a, const CommandTraceCoun
            a.setIndexBuffer == b.setIndexBuffer && a.setViewport == b.setViewport &&
            a.setScissor == b.setScissor && a.draw == b.draw && a.drawIndexed == b.drawIndexed &&
            a.copyBufferToBuffer == b.copyBufferToBuffer && a.copyBufferToTexture == b.copyBufferToTexture &&
-           a.barriers == b.barriers && a.commands == b.commands;
+           a.barriers == b.barriers && a.barrierOps == b.barrierOps && a.commands == b.commands &&
+           strcmp(a.barrierOrder, b.barrierOrder) == 0;
 }
 
 inline void PrintValidTrace(const char* backend, const CommandTraceCounts& counts) noexcept {
     printf("CONF02_VALID backend=%s beginPass=%u endPass=%u setPipeline=%u setBindGroup=%u "
            "setVertexBuffer=%u setIndexBuffer=%u setViewport=%u setScissor=%u draw=%u drawIndexed=%u "
-           "copyBufferToBuffer=%u copyBufferToTexture=%u barriers=%u commands=%u status=PASS\n",
+           "copyBufferToBuffer=%u copyBufferToTexture=%u barriers=%u barrierOps=%u barrierOrder=%s "
+           "commands=%u status=PASS\n",
            backend, counts.beginPass, counts.endPass, counts.setPipeline, counts.setBindGroup, counts.setVertexBuffer,
            counts.setIndexBuffer, counts.setViewport, counts.setScissor, counts.draw, counts.drawIndexed,
-           counts.copyBufferToBuffer, counts.copyBufferToTexture, counts.barriers, counts.commands);
+           counts.copyBufferToBuffer, counts.copyBufferToTexture, counts.barriers, counts.barrierOps,
+           counts.barrierOrder[0] != '\0' ? counts.barrierOrder : "none", counts.commands);
 }
 
 inline void PrintInvalidTrace(const char* backend, const char* caseName, const Error& error) noexcept {
     printf("CONF02_INVALID backend=%s case=%s code=%u position=%u status=REJECTED\n", backend, caseName,
            static_cast<unsigned>(error.code), static_cast<unsigned>(error.position));
+}
+
+inline void PrintZeroWriteCheck(const char* backend, const char* caseName, ErrorCode code, size_t byteOffset,
+                                u32 publishedSegments, bool unchanged, bool pass) noexcept {
+    printf("CONF02_ZERO_WRITE backend=%s case=%s code=%u byteOffset=%u published=%u unchanged=%u status=%s\n",
+           backend, caseName, static_cast<unsigned>(code), static_cast<unsigned>(byteOffset), publishedSegments,
+           unchanged ? 1u : 0u, pass ? "PASS" : "FAIL");
 }
 
 inline Result<TextureViewHandle> CreateView(IDevice& device, TextureHandle texture,
@@ -674,16 +701,32 @@ inline bool RunValidCommandTrace(IDevice& device, AllocatorContext allocator, Sh
             fail("encoder", step.GetError());
             ok = false;
         } else {
-            Barrier hostBarrier;
-            hostBarrier.kind = ResourceKind::Buffer;
-            hostBarrier.handle = res.copySource.value;
-            hostBarrier.bufferSize = sizeof(copyData);
-            hostBarrier.srcStageMask = PipelineStage::Host;
-            hostBarrier.srcAccessMask = AccessFlags::MemoryWrite;
-            hostBarrier.dstStageMask = PipelineStage::Transfer;
-            hostBarrier.dstAccessMask = AccessFlags::TransferRead;
+            Barrier preCopyBarriers[2]{};
+            preCopyBarriers[0].kind = ResourceKind::Buffer;
+            preCopyBarriers[0].handle = res.copySource.value;
+            preCopyBarriers[0].bufferSize = sizeof(copyData);
+            preCopyBarriers[0].srcStageMask = PipelineStage::Host;
+            preCopyBarriers[0].srcAccessMask = AccessFlags::MemoryWrite;
+            preCopyBarriers[0].dstStageMask = PipelineStage::Transfer;
+            preCopyBarriers[0].dstAccessMask = AccessFlags::TransferRead;
+            preCopyBarriers[1].kind = ResourceKind::Buffer;
+            preCopyBarriers[1].handle = res.copyDestination.value;
+            preCopyBarriers[1].bufferSize = sizeof(copyData);
+            preCopyBarriers[1].srcStageMask = PipelineStage::Host;
+            preCopyBarriers[1].srcAccessMask = AccessFlags::MemoryWrite;
+            preCopyBarriers[1].dstStageMask = PipelineStage::Transfer;
+            preCopyBarriers[1].dstAccessMask = AccessFlags::TransferWrite;
+            Barrier midPassBarrier{};
+            midPassBarrier.kind = ResourceKind::Texture;
+            midPassBarrier.handle = res.texture.value;
+            midPassBarrier.oldLayout = ResourceLayout::ColorAttachment;
+            midPassBarrier.newLayout = ResourceLayout::ColorAttachment;
+            midPassBarrier.srcStageMask = PipelineStage::ColorAttachmentOutput;
+            midPassBarrier.srcAccessMask = AccessFlags::ColorAttachmentWrite;
+            midPassBarrier.dstStageMask = PipelineStage::ColorAttachmentOutput;
+            midPassBarrier.dstAccessMask = AccessFlags::ColorAttachmentWrite;
             Array<Barrier> merged(allocator);
-            if (BarrierCompiler::Merge(Span<const Barrier>(&hostBarrier, 1), merged).IsErr()) {
+            if (BarrierCompiler::Merge(Span<const Barrier>(preCopyBarriers, 2), merged).IsErr()) {
                 fail("barrier_merge", Error{ErrorCode::InvalidState, StringView("CONF"), StringView("merge failed"), 0});
                 ok = false;
             } else {
@@ -700,7 +743,10 @@ inline bool RunValidCommandTrace(IDevice& device, AllocatorContext allocator, Sh
                 ViewportRect viewport{0.0f, 0.0f, static_cast<float>(kWidth), static_cast<float>(kHeight), 0.0f, 1.0f};
                 Rect2D scissor{0, 0, kWidth, kHeight};
                 for (u32 passIndex = 0; passIndex < 2u && step.IsOk(); ++passIndex) {
-                    step = encoder.BeginRenderPass(pass);
+                    if (passIndex == 1u) {
+                        step = encoder.RecordBarriers(Span<const Barrier>(&midPassBarrier, 1));
+                    }
+                    if (step.IsOk()) step = encoder.BeginRenderPass(pass);
                     if (step.IsOk()) step = encoder.SetPipeline(res.pipeline);
                     if (step.IsOk()) step = encoder.SetVertexBuffer(0, res.vertexBuffer, 0);
                     if (step.IsOk()) step = encoder.SetViewport(viewport);
@@ -739,7 +785,7 @@ inline bool RunValidCommandTrace(IDevice& device, AllocatorContext allocator, Sh
 }
 
 // Shared invalid command sequence used by CONF-02 across Null, Vulkan and WebGL2.
-inline bool RunInvalidCommandTrace(IDevice& device, AllocatorContext allocator, ShaderModuleHandle vertexShader,
+inline bool RunInvalidCommandTrace(DeviceBase& device, AllocatorContext allocator, ShaderModuleHandle vertexShader,
                                    ShaderModuleHandle fragmentShader, const char* backend) noexcept {
     TraceSupportResources res;
     bool ok = true;
@@ -823,6 +869,241 @@ inline bool RunInvalidCommandTrace(IDevice& device, AllocatorContext allocator, 
                 }
             }
         }
+        {
+            // Barrier inside render pass must be rejected at encode time identically across backends.
+            CommandEncoder encoder;
+            CommandEncoderDescriptor encDesc;
+            encDesc.label = StringView("conf02_invalid_barrier_in_pass");
+            if (encoder.Initialize(device, allocator, encDesc).IsErr()) {
+                ok = false;
+            } else {
+                Result<void> step = encoder.BeginRenderPass(pass);
+                if (step.IsErr()) {
+                    ok = false;
+                } else {
+                    Barrier insideBarrier{};
+                    insideBarrier.kind = ResourceKind::Texture;
+                    insideBarrier.handle = res.texture.value;
+                    Result<void> br = encoder.RecordBarriers(Span<const Barrier>(&insideBarrier, 1));
+                    if (br.IsErr()) {
+                        PrintInvalidTrace(backend, "barrier_inside_pass", br.GetError());
+                    } else {
+                        printf("FAIL CONF02_INVALID backend=%s barrier_inside_pass unexpectedly accepted\n", backend);
+                        ok = false;
+                    }
+                    encoder.Abort();
+                }
+            }
+        }
+#if NOVA_RHI_ENABLE_TEST_HOOKS
+        {
+            // G03 / RFC-0013 搂07 full-stream pre-validation & segmented-submit zero-write negatives.
+            const u8 dummyBytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            Result<BufferHandle> srcBuf = CreateAndWriteBuffer(device, dummyBytes, sizeof(dummyBytes),
+                                                               BufferUsage::CopySrc | BufferUsage::CopyDst);
+            Result<BufferHandle> dstBuf = CreateAndWriteBuffer(device, nullptr, sizeof(dummyBytes),
+                                                               BufferUsage::CopyDst | BufferUsage::CopySrc);
+            Result<BufferHandle> staleBuf = CreateAndWriteBuffer(device, dummyBytes, sizeof(dummyBytes),
+                                                                 BufferUsage::CopySrc | BufferUsage::CopyDst);
+            if (srcBuf.IsErr() || dstBuf.IsErr() || staleBuf.IsErr()) {
+                ok = false;
+            } else {
+                res.copySource = srcBuf.Value();
+                res.copyDestination = dstBuf.Value();
+                Barrier three[3]{};
+                three[0].kind = ResourceKind::Buffer;
+                three[0].handle = srcBuf.Value().value;
+                three[0].bufferSize = sizeof(dummyBytes);
+                three[1].kind = ResourceKind::Buffer;
+                three[1].handle = dstBuf.Value().value;
+                three[1].bufferSize = sizeof(dummyBytes);
+                three[2].kind = ResourceKind::Texture;
+                three[2].handle = res.texture.value;
+
+                CommandEncoder baseEnc;
+                CommandEncoderDescriptor encDesc;
+                encDesc.label = StringView("conf02_barriers_base");
+                CommandBuffer baseBuf;
+                bool baseOk = baseEnc.Initialize(device, allocator, encDesc).IsOk() &&
+                              baseEnc.RecordBarriers(Span<const Barrier>(three, 2)).IsOk() &&
+                              baseEnc.RecordBarriers(Span<const Barrier>(three + 2, 1)).IsOk() &&
+                              baseEnc.FinishInto(baseBuf).IsOk() && baseBuf.Bytes().Size() == 128u;
+                const u32 epoch = device.GetEpoch();
+                if (!baseOk) {
+                    ok = false;
+                } else {
+                    auto runSyntheticCase = [&](const char* caseName, Span<const u8> bytes, u32 cmdCount,
+                                                ErrorCode expectedCode, size_t expectedByteOffset) {
+                        const CommandStreamValidationResult pre =
+                                ValidateCommandStream(bytes, cmdCount, baseBuf.Barriers().Size());
+                        Result<CommandBuffer> syn = CommandBuffer::CreateSyntheticForTest(
+                                allocator, bytes, baseBuf.Barriers(), baseBuf.UsageSummary(),
+                                baseBuf.ReferencedHandles(), cmdCount, epoch);
+                        if (syn.IsErr()) {
+                            PrintZeroWriteCheck(backend, caseName, syn.Code(), 0u, 0u, false, false);
+                            ok = false;
+                            return;
+                        }
+                        const u64 tokBefore = device.LastSubmittedToken().value;
+                        const Result<SubmissionToken> sub = device.Submit(syn.Value());
+                        const bool unchanged = device.LastSubmittedToken().value == tokBefore;
+                        const bool pass = sub.IsErr() && sub.Code() == expectedCode && !pre.ok &&
+                                          pre.byteOffset == expectedByteOffset && unchanged;
+                        PrintZeroWriteCheck(backend, caseName, sub.IsErr() ? sub.Code() : ErrorCode::Ok,
+                                            pre.byteOffset, 0u, unchanged, pass);
+                        if (!pass) {
+                            ok = false;
+                        }
+                    };
+
+                    // Unknown opcode at offset 64.
+                    {
+                        u8 mutated[128]{};
+                        memcpy(mutated, baseBuf.Bytes().Data(), 128u);
+                        CommandRecordHeader hdr{};
+                        memcpy(&hdr, mutated + 64u, sizeof(hdr));
+                        hdr.op = 99u;
+                        memcpy(mutated + 64u, &hdr, sizeof(hdr));
+                        runSyntheticCase("unknown_op_zero_write", Span<const u8>(mutated, 128u), 2u,
+                                         ErrorCode::InvalidArgument, 64u);
+                    }
+                    // Bad barrier ranges (1,1), (3,1), (2,0) at offset 64.
+                    const char* rangeNames[3] = {"bad_barrier_overlap_1_1", "bad_barrier_oob_3_1",
+                                                 "bad_barrier_zero_2_0"};
+                    const CommandBarriersPayload badPayloads[3] = {{1u, 1u}, {3u, 1u}, {2u, 0u}};
+                    for (u32 ri = 0; ri < 3u; ++ri) {
+                        u8 mutated[128]{};
+                        memcpy(mutated, baseBuf.Bytes().Data(), 128u);
+                        memcpy(mutated + 64u + sizeof(CommandRecordHeader), &badPayloads[ri],
+                               sizeof(CommandBarriersPayload));
+                        runSyntheticCase(rangeNames[ri], Span<const u8>(mutated, 128u), 2u,
+                                         ErrorCode::InvalidArgument, 64u);
+                    }
+                    // Deleted 2nd barrier op -> unconsumed tail at bytes.Size() == 64.
+                    runSyntheticCase("bad_barrier_tail_missing", Span<const u8>(baseBuf.Bytes().Data(), 64u), 1u,
+                                     ErrorCode::InvalidState, 64u);
+
+                    // Valid prefix + bad tail command (stale buffer on 2nd copy) -> zero writes.
+                    CommandEncoder tailEnc;
+                    CommandBuffer tailBuf;
+                    bool tailOk = tailEnc.Initialize(device, allocator, encDesc).IsOk() &&
+                                  tailEnc.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 8).IsOk() &&
+                                  tailEnc.CopyBufferToBuffer(staleBuf.Value(), 0, dstBuf.Value(), 8, 8).IsOk() &&
+                                  tailEnc.FinishInto(tailBuf).IsOk();
+                    // Prepare 2-segment buffers before destroying staleBuf.
+                    CommandEncoder seg0Enc;
+                    CommandBuffer seg0Buf;
+                    CommandEncoder seg1StaleEnc;
+                    CommandBuffer seg1StaleBuf;
+                    bool segOk = seg0Enc.Initialize(device, allocator, encDesc).IsOk() &&
+                                 seg0Enc.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 8).IsOk() &&
+                                 seg0Enc.FinishInto(seg0Buf).IsOk() &&
+                                 seg1StaleEnc.Initialize(device, allocator, encDesc).IsOk() &&
+                                 seg1StaleEnc.CopyBufferToBuffer(staleBuf.Value(), 0, dstBuf.Value(), 8, 8).IsOk() &&
+                                 seg1StaleEnc.FinishInto(seg1StaleBuf).IsOk();
+                    (void)device.DestroyBuffer(staleBuf.Value());
+                    if (!tailOk || !segOk) {
+                        ok = false;
+                    } else {
+                        const u64 tokBeforeTail = device.LastSubmittedToken().value;
+                        const PlannedSegmentDesc tailSegment{&tailBuf, 0};
+                        SubmissionToken tailToken{};
+                        const SegmentedSubmitResult tailPreflight = SubmitCommandSegments(
+                                device, Span<const PlannedSegmentDesc>(&tailSegment, 1),
+                                Span<SubmissionToken>(&tailToken, 1));
+                        const Result<SubmissionToken> tailSub = device.Submit(tailBuf);
+                        const bool tailUnchanged = device.LastSubmittedToken().value == tokBeforeTail;
+                        const bool tailPass = tailSub.IsErr() && tailSub.Code() == ErrorCode::InvalidHandle &&
+                                              !tailPreflight.ok && tailPreflight.error.code == tailSub.Code() &&
+                                              tailPreflight.errorByteOffset == 64u &&
+                                              tailPreflight.errorCommandPosition == 2u && tailUnchanged;
+                        PrintZeroWriteCheck(backend, "bad_tail_command_zero_write",
+                                            tailPreflight.error.code, tailPreflight.errorByteOffset,
+                                            tailPreflight.publishedSegmentCount, tailUnchanged, tailPass);
+                        if (!tailPass) {
+                            ok = false;
+                        }
+
+                        // Segmented submit: corrupted 2nd segment -> 0 segments published, exact byteOffset 0.
+                        u8 badSegBytes[64]{};
+                        memcpy(badSegBytes, seg0Buf.Bytes().Data(), 64u);
+                        CommandRecordHeader badHdr{};
+                        memcpy(&badHdr, badSegBytes, sizeof(badHdr));
+                        badHdr.op = 77u;
+                        memcpy(badSegBytes, &badHdr, sizeof(badHdr));
+                        Result<CommandBuffer> seg1Bad = CommandBuffer::CreateSyntheticForTest(
+                                allocator, Span<const u8>(badSegBytes, 64u), Span<const Barrier>(),
+                                seg0Buf.UsageSummary(), seg0Buf.ReferencedHandles(), 1u, epoch);
+                        if (seg1Bad.IsErr()) {
+                            ok = false;
+                        } else {
+                            const PlannedSegmentDesc badPair[2] = {{&seg0Buf, 0}, {&seg1Bad.Value(), 1}};
+                            SubmissionToken outToks[2]{};
+                            const u64 tokBeforeSeg = device.LastSubmittedToken().value;
+                            const SegmentedSubmitResult sr = SubmitCommandSegments(
+                                    device, Span<const PlannedSegmentDesc>(badPair, 2),
+                                    Span<SubmissionToken>(outToks, 2));
+                            const bool segUnchanged = device.LastSubmittedToken().value == tokBeforeSeg;
+                            const bool segPass = !sr.ok && sr.publishedSegmentCount == 0u &&
+                                                 sr.failedSegmentIndex == 1u && sr.errorByteOffset == 0u &&
+                                                 sr.error.code == ErrorCode::InvalidArgument && segUnchanged;
+                            PrintZeroWriteCheck(backend, "segmented_bad_second_zero_write", sr.error.code,
+                                                sr.errorByteOffset, sr.publishedSegmentCount, segUnchanged, segPass);
+                            if (!segPass) {
+                                ok = false;
+                            }
+                        }
+
+                        // A resource already stale at preflight must prevent the entire frame.
+                        {
+                            const PlannedSegmentDesc stalePair[2] = {{&seg0Buf, 0}, {&seg1StaleBuf, 1}};
+                            SubmissionToken outToks[2]{};
+                            const u64 before = device.LastSubmittedToken().value;
+                            const SegmentedSubmitResult stale = SubmitCommandSegments(
+                                    device, Span<const PlannedSegmentDesc>(stalePair, 2),
+                                    Span<SubmissionToken>(outToks, 2));
+                            const bool unchanged = device.LastSubmittedToken().value == before;
+                            const bool pass = !stale.ok && stale.publishedSegmentCount == 0u &&
+                                              stale.failedSegmentIndex == 1u && stale.errorByteOffset == 0u &&
+                                              stale.error.code == ErrorCode::InvalidHandle && unchanged;
+                            PrintZeroWriteCheck(backend, "segmented_stale_second_zero_write", stale.error.code,
+                                                stale.errorByteOffset, stale.publishedSegmentCount, unchanged, pass);
+                            ok = ok && pass;
+                        }
+
+                        // Both segments are valid at preflight. Drop the source only after the first submission.
+                        {
+                            const PlannedSegmentDesc partPair[2] = {{&seg0Buf, 0}, {&seg0Buf, 1}};
+                            SegmentFaultInjection inject{};
+                            inject.context = &res.copySource;
+                            inject.beforeSubmit = [](IDevice& target, u32 index, void* data) {
+                                auto* source = static_cast<BufferHandle*>(data);
+                                if (index == 1u && target.DestroyBuffer(*source).IsOk()) {
+                                    *source = BufferHandle{};
+                                }
+                            };
+                            SubmissionToken outToks[2]{};
+                            const u64 tokBeforePart = device.LastSubmittedToken().value;
+                            const SegmentedSubmitResult pr = SubmitCommandSegments(
+                                    device, Span<const PlannedSegmentDesc>(partPair, 2),
+                                    Span<SubmissionToken>(outToks, 2), inject);
+                            const bool prefixOnly = device.LastSubmittedToken().value == tokBeforePart + 1u;
+                            const bool partPass = !pr.ok && pr.publishedSegmentCount == 1u &&
+                                                  pr.failedSegmentIndex == 1u &&
+                                                  pr.error.code == ErrorCode::InvalidHandle &&
+                                                  outToks[0].value == tokBeforePart + 1u && outToks[1].value == 0u &&
+                                                  prefixOnly;
+                            PrintZeroWriteCheck(backend, "segmented_runtime_second_prefix", pr.error.code,
+                                                pr.errorByteOffset, pr.publishedSegmentCount, prefixOnly, partPass);
+                            if (!partPass) {
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
     res.Destroy(device);
     (void)device.WaitIdle();

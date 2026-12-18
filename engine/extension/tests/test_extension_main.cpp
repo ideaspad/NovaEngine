@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(__EMSCRIPTEN__)
@@ -14,7 +15,29 @@
 #define NOVA_EXT_CHECK(context, ...) \
     (context).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_EXT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_EXT_NOINLINE __declspec(noinline)
+#else
+#define NOVA_EXT_NOINLINE
+#endif
+
 namespace {
+
+struct HostBox {
+    NovaExtensionHost* ptr = nullptr;
+    HostBox() noexcept {
+        ptr = static_cast<NovaExtensionHost*>(calloc(1u, sizeof(NovaExtensionHost)));
+        if (ptr != nullptr) {
+            NovaExtensionHost_Init(ptr);
+        }
+    }
+    ~HostBox() noexcept { free(ptr); }
+    HostBox(const HostBox&) = delete;
+    HostBox& operator=(const HostBox&) = delete;
+    NovaExtensionHost& Ref() noexcept { return *ptr; }
+};
 
 struct TestContext {
     uint64_t cases = 0;
@@ -141,9 +164,9 @@ int32_t LoadMock(NovaExtensionHost* host, NovaExtensionToken* token, NovaExtensi
     return NovaExtensionHost_InvokeEntry(host, info, &nova_mock_extension_entry);
 }
 
-void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaExtensionToken token;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&host, &token) == &token);
     NovaExtensionInitInfo info;
@@ -173,8 +196,8 @@ void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
     }
 
     {
-        NovaExtensionHost shortHost;
-        NovaExtensionHost_Init(&shortHost);
+        HostBox shortHostBox;
+        NovaExtensionHost& shortHost = shortHostBox.Ref();
         NovaExtensionToken shortToken;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&shortHost, &shortToken) == &shortToken);
         NovaExtensionInitInfo full;
@@ -190,8 +213,8 @@ void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
         NOVA_EXT_CHECK(context, NovaExtensionHost_FindLanguage(&shortHost, NOVA_MOCK_LANGUAGE_NAME, 8u) != nullptr);
     }
     {
-        NovaExtensionHost shortStructHost;
-        NovaExtensionHost_Init(&shortStructHost);
+        HostBox shortStructHostBox;
+        NovaExtensionHost& shortStructHost = shortStructHostBox.Ref();
         NovaExtensionToken shortStructToken;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&shortStructHost, &shortStructToken) == &shortStructToken);
         NovaExtensionInitInfo infoShort;
@@ -206,8 +229,8 @@ void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
                                        NovaExtensionHost_FindLanguage(&shortStructHost, "c99-mock", 8u) == nullptr);
     }
     {
-        NovaExtensionHost majorHost;
-        NovaExtensionHost_Init(&majorHost);
+        HostBox majorHostBox;
+        NovaExtensionHost& majorHost = majorHostBox.Ref();
         NovaExtensionToken majorToken;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&majorHost, &majorToken) == &majorToken);
         NovaExtensionInitInfo infoMajor;
@@ -220,8 +243,8 @@ void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
         NOVA_EXT_CHECK(context, NovaExtensionHost_Diagnostic(&majorHost)[0] != '\0');
     }
     {
-        NovaExtensionHost tableHost;
-        NovaExtensionHost_Init(&tableHost);
+        HostBox tableHostBox;
+        NovaExtensionHost& tableHost = tableHostBox.Ref();
         NovaExtensionToken tableToken;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&tableHost, &tableToken) == &tableToken);
         NovaExtensionInitInfo tableInfo;
@@ -259,9 +282,9 @@ void Abi01InitInfoNegotiationAndTokens(TestContext& context) {
     }
 }
 
-void Abi02ProcQueryAndMissingSymbolDiagnostics(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Abi02ProcQueryAndMissingSymbolDiagnostics(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaProcFn proc = nullptr;
     NOVA_EXT_CHECK(context, NovaExtensionHost_QueryProc(&host, "nova_language_register_v1", &proc) == NOVA_EXT_OK &&
                                    proc != nullptr);
@@ -285,8 +308,8 @@ void Abi02ProcQueryAndMissingSymbolDiagnostics(TestContext& context) {
     NOVA_EXT_CHECK(context, nova_extension_host_get_proc("nova_debug_trace_v1") != nullptr);
 
     {
-        NovaExtensionHost optionalHost;
-        NovaExtensionHost_Init(&optionalHost);
+        HostBox optionalHostBox;
+        NovaExtensionHost& optionalHost = optionalHostBox.Ref();
         NovaExtensionToken token;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&optionalHost, &token) == &token);
         NovaExtensionInitInfo info;
@@ -303,8 +326,8 @@ void Abi02ProcQueryAndMissingSymbolDiagnostics(TestContext& context) {
         NOVA_EXT_CHECK(context, NovaExtensionHost_TraceCount(&optionalHost) == 0u);
     }
     {
-        NovaExtensionHost missingHost;
-        NovaExtensionHost_Init(&missingHost);
+        HostBox missingHostBox;
+        NovaExtensionHost& missingHost = missingHostBox.Ref();
         NovaExtensionToken token;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&missingHost, &token) == &token);
         NovaExtensionInitInfo info;
@@ -318,8 +341,8 @@ void Abi02ProcQueryAndMissingSymbolDiagnostics(TestContext& context) {
         NOVA_EXT_CHECK(context, missingHost.last_status == NOVA_EXT_ERR_MISSING_SYMBOL);
     }
     {
-        NovaExtensionHost noReportHost;
-        NovaExtensionHost_Init(&noReportHost);
+        HostBox noReportHostBox;
+        NovaExtensionHost& noReportHost = noReportHostBox.Ref();
         NovaExtensionToken token;
         NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&noReportHost, &token) == &token);
         NovaExtensionInitInfo info;
@@ -330,9 +353,9 @@ void Abi02ProcQueryAndMissingSymbolDiagnostics(TestContext& context) {
     }
 }
 
-void Abi03AllocFreeDomainProtocol(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Abi03AllocFreeDomainProtocol(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaExtensionToken token;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&host, &token) == &token);
     NovaAllocFn allocFn = reinterpret_cast<NovaAllocFn>(nova_extension_host_get_proc("nova_alloc_v1"));
@@ -344,6 +367,10 @@ void Abi03AllocFreeDomainProtocol(TestContext& context) {
             reinterpret_cast<NovaReportErrorFn>(nova_extension_host_get_proc("nova_report_error_v1"));
     NOVA_EXT_CHECK(context, allocFn != nullptr && freeFn != nullptr && cloneFn != nullptr &&
                                    releaseFn != nullptr && reportFn != nullptr);
+    if (allocFn == nullptr || freeFn == nullptr || cloneFn == nullptr || releaseFn == nullptr ||
+        reportFn == nullptr) {
+        return;
+    }
     void* block = nullptr;
     NOVA_EXT_CHECK(context, allocFn(&token, 1u, 64u, 64u, &block) == NOVA_EXT_OK);
     NOVA_EXT_CHECK(context, block != nullptr && (reinterpret_cast<uintptr_t>(block) % 64u) == 0u);
@@ -375,6 +402,8 @@ void Abi03AllocFreeDomainProtocol(TestContext& context) {
     NOVA_EXT_CHECK(context, allocFn(&token, 1u, 16u, 3u, &ignored) == NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, allocFn(&token, 1u, 16u, 0u, &ignored) == NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, allocFn(&token, 1u, 16u, 8u, nullptr) == NOVA_EXT_ERR_INVALID_ARGUMENT);
+    NOVA_EXT_CHECK(context, allocFn(&token, 1u, (64u * 1024u * 1024u) + 1u, 8u, &ignored) ==
+                                   NOVA_EXT_ERR_OUT_OF_MEMORY && ignored == nullptr);
     NOVA_EXT_CHECK(context, freeFn(&token, 1u, nullptr) == NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, freeFn(&token, 0u, second) == NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, NovaExtensionHost_ActiveAllocCount(&host) == 0u);
@@ -419,9 +448,9 @@ void Abi03AllocFreeDomainProtocol(TestContext& context) {
     NOVA_EXT_CHECK(context, reportFn(&token, "x", 1u, NOVA_EXT_ERR_INVALID_STATE) == NOVA_EXT_ERR_INVALID_TOKEN);
 }
 
-void Abi04C99MockLanguageEndToEnd(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Abi04C99MockLanguageEndToEnd(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaExtensionToken token;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&host, &token) == &token);
     NovaExtensionInitInfo info;
@@ -461,6 +490,10 @@ void Abi04C99MockLanguageEndToEnd(TestContext& context) {
     NOVA_EXT_CHECK(context, GetProperty(table, instance, "name", &result) == NOVA_EXT_OK);
     NOVA_EXT_CHECK(context, result.kind == NOVA_VALUE_KIND_STRING && result.string_length == 4u &&
                                    memcmp(result.string_data, "hero", 4u) == 0);
+    /* Self-aliasing set("name", get("name")) must not trigger overlapping memcpy UB. */
+    NOVA_EXT_CHECK(context, SetProperty(table, instance, "name", &result) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, GetProperty(table, instance, "name", &result) == NOVA_EXT_OK &&
+                                   result.string_length == 4u && memcmp(result.string_data, "hero", 4u) == 0);
     NovaValue scoreProperty = IntValue(40);
     NOVA_EXT_CHECK(context, SetProperty(table, instance, "score", &scoreProperty) == NOVA_EXT_OK);
     NOVA_EXT_CHECK(context, GetProperty(table, instance, "score", &result) == NOVA_EXT_OK &&
@@ -545,6 +578,9 @@ void Abi04C99MockLanguageEndToEnd(TestContext& context) {
                                    NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, RestoreLanguage(table, instance, snapshot, requiredSize - 1u) ==
                                    NOVA_EXT_ERR_INVALID_ARGUMENT);
+    /* Trailing garbage bytes past exact snapshot size must be rejected. */
+    NOVA_EXT_CHECK(context, RestoreLanguage(table, instance, snapshot, requiredSize + 1u) ==
+                                   NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, RestoreLanguage(table, instance, nullptr, requiredSize) ==
                                    NOVA_EXT_ERR_INVALID_ARGUMENT);
     NOVA_EXT_CHECK(context, GetProperty(table, instance, "score", &result) == NOVA_EXT_OK &&
@@ -589,6 +625,13 @@ void Abi04C99MockLanguageEndToEnd(TestContext& context) {
     }
     NovaValue one = IntValue(1);
     NOVA_EXT_CHECK(context, CallLanguage(table, instance, "add_score", &one, 1u, &result) == NOVA_EXT_OK &&
+                                   result.int_value == 41);
+    /* Guard signed overflow on counter == INT64_MAX without mutating score. */
+    const NovaValue maxCounter = IntValue(INT64_MAX);
+    NOVA_EXT_CHECK(context, SetProperty(table, instance, "counter", &maxCounter) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, CallLanguage(table, instance, "add_score", &one, 1u, &result) ==
+                                   NOVA_EXT_ERR_OUT_OF_CAPACITY);
+    NOVA_EXT_CHECK(context, GetProperty(table, instance, "score", &result) == NOVA_EXT_OK &&
                                    result.int_value == 41);
 
     table->destroy(instance, table->user_data);
@@ -714,9 +757,9 @@ int32_t SentinelBoundaryEntry(const NovaExtensionInitInfo* info) {
     return NOVA_EXT_OK;
 }
 
-void Harden01MultiModuleRegistrationAndCapacity(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Harden01MultiModuleRegistrationAndCapacity(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaExtensionToken token;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&host, &token) == &token);
 
@@ -771,9 +814,9 @@ void Harden01MultiModuleRegistrationAndCapacity(TestContext& context) {
     NOVA_EXT_CHECK(context, NovaExtensionHost_UnregisterLanguage(&host, "x", 0u) == NOVA_EXT_ERR_INVALID_ARGUMENT);
 }
 
-void Harden02PartialFailureRollbackAndMockIsolation(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Harden02PartialFailureRollbackAndMockIsolation(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaExtensionToken token;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&host, &token) == &token);
     NovaExtensionInitInfo info;
@@ -812,8 +855,8 @@ void Harden02PartialFailureRollbackAndMockIsolation(TestContext& context) {
                                     NOVA_EXT_ERR_ALREADY_EXISTS);
     NOVA_EXT_CHECK(context, NovaExtensionHost_TraceCount(&host) == tracesBeforeDup);
 
-    NovaExtensionHost hostB;
-    NovaExtensionHost_Init(&hostB);
+    HostBox hostBBox;
+    NovaExtensionHost& hostB = hostBBox.Ref();
     NovaExtensionToken tokB;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&hostB, &tokB) == &tokB);
     NovaExtensionInitInfo infoB;
@@ -837,9 +880,9 @@ void Harden02PartialFailureRollbackAndMockIsolation(TestContext& context) {
                                     NovaExtensionHost_ActiveAllocBytes(&host) == 0u);
 }
 
-void Harden03CrossGenerationTokensDynamicUnloadAndAbiGuards(TestContext& context) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void Harden03CrossGenerationTokensDynamicUnloadAndAbiGuards(TestContext& context) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
 
     /* 1. Multi-generation token lifecycle: revoking stale/foreign/already-revoked token MUST NOT kill active token! */
     NovaExtensionToken tokGen1;
@@ -864,8 +907,8 @@ void Harden03CrossGenerationTokensDynamicUnloadAndAbiGuards(TestContext& context
     NovaExtensionHost_RevokeToken(&host, &tokGen1);
     NOVA_EXT_CHECK(context, tokGen1.magic == 0u && tokGen1.generation == 0u && tokGen1.host == nullptr);
 
-    NovaExtensionHost foreignHost;
-    NovaExtensionHost_Init(&foreignHost);
+    HostBox foreignHostBox;
+    NovaExtensionHost& foreignHost = foreignHostBox.Ref();
     NovaExtensionToken foreignTok;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&foreignHost, &foreignTok) == &foreignTok);
     NovaExtensionHost_RevokeToken(&host, &foreignTok);
@@ -1031,9 +1074,9 @@ int32_t ExhaustAllocations(const NovaExtensionInitInfo* info) {
     return status;
 }
 
-void CheckSameGenerationFailure(TestContext& context, NovaExtensionEntryFn entry, int32_t expected) {
-    NovaExtensionHost host;
-    NovaExtensionHost_Init(&host);
+NOVA_EXT_NOINLINE void CheckSameGenerationFailure(TestContext& context, NovaExtensionEntryFn entry, int32_t expected) {
+    HostBox hostBox;
+    NovaExtensionHost& host = hostBox.Ref();
     NovaExtensionToken token;
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&host, &token) == &token);
     NovaExtensionInitInfo info;
@@ -1080,7 +1123,7 @@ void CheckSameGenerationFailure(TestContext& context, NovaExtensionEntryFn entry
     NovaExtensionHost_RevokeToken(&host, &token);
 }
 
-void C21SameGenerationRollback(TestContext& context) {
+NOVA_EXT_NOINLINE void C21SameGenerationRollback(TestContext& context) {
     CheckSameGenerationFailure(context, &TryMutatingBaseline, NOVA_EXT_ERR_INVALID_STATE);
     CheckSameGenerationFailure(context, &RejectAfterRegistrationAndAllocation, NOVA_EXT_ERR_INVALID_ENCODING);
     CheckSameGenerationFailure(context, &ExhaustLanguages, NOVA_EXT_ERR_OUT_OF_CAPACITY);
@@ -1161,9 +1204,9 @@ int32_t CheckInitTail(const NovaExtensionInitInfo* info) {
     return info->struct_size == sizeof(*info) ? NOVA_EXT_OK : NOVA_EXT_ERR_INVALID_STATE;
 }
 
-void C21Replacement(TestContext& context) {
-    NovaExtensionHost raw;
-    NovaExtensionHost_Init(&raw);
+NOVA_EXT_NOINLINE void C21Replacement(TestContext& context) {
+    HostBox rawBox;
+    NovaExtensionHost& raw = rawBox.Ref();
     NovaExtensionToken storage{};
     NovaExtensionPin pin{};
     NOVA_EXT_CHECK(context, NovaExtensionHost_IssueToken(&raw, &storage) == &storage);
@@ -1258,10 +1301,41 @@ void C21Replacement(TestContext& context) {
     NOVA_EXT_CHECK(context, NovaExtension_Cleanup(&slot) == NOVA_EXT_OK && first.releases == 2u && slot.revision == 2u);
     NovaExtensionLease current{};
     NOVA_EXT_CHECK(context, NovaExtension_Acquire(&slot, 1u, &current) == NOVA_EXT_OK);
+    NovaExtensionLease staleLeaseCopy = current;
     NOVA_EXT_CHECK(context, NovaExtension_Unload(&slot) == NOVA_EXT_ERR_INVALID_STATE && slot.stopped);
     NOVA_EXT_CHECK(context, NovaExtension_Return(&current) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, NovaExtension_Return(&current) == NOVA_EXT_ERR_INVALID_STATE);
     NOVA_EXT_CHECK(context, NovaExtension_Unload(&slot) == NOVA_EXT_OK);
     NOVA_EXT_CHECK(context, second.clean && second.destroyed == 21u && second.releases == 1u);
+    /* Returning a lease pointing at an already-freed generation must fail closed without UAF. */
+    NOVA_EXT_CHECK(context, NovaExtension_Return(&staleLeaseCopy) == NOVA_EXT_ERR_INVALID_STATE);
+
+    /* Zero-instance generation (count == 0, states == nullptr) + clean unload. */
+    first = {};
+    NovaExtensionImage emptyImage{EnterFirst, identity, &first, ReleaseImage};
+    NOVA_EXT_CHECK(context, NovaExtension_Prepare(&slot, &identity, &emptyImage, nullptr, 0u, 5u) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, NovaExtension_Stop(&slot) == NOVA_EXT_OK && NovaExtension_Drain(&slot) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, NovaExtension_Publish(&slot, 5u) == NOVA_EXT_OK);
+    NovaExtensionLease missingLease{};
+    NOVA_EXT_CHECK(context, NovaExtension_Acquire(&slot, 0u, &missingLease) == NOVA_EXT_ERR_NOT_FOUND);
+    NOVA_EXT_CHECK(context, NovaExtension_Unload(&slot) == NOVA_EXT_OK && first.clean && first.releases == 1u);
+
+    /* Failure on the final (sole) instance's destroy must still complete cleanup cleanly on retry. */
+    first = {};
+    NovaExtensionImage singleImage{EnterFirst, identity, &first, ReleaseImage};
+    NovaExtensionState oneState = {"test", 4u, &good, 1u};
+    NOVA_EXT_CHECK(context, NovaExtension_Prepare(&slot, &identity, &singleImage, &oneState, 1u, 6u) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, NovaExtension_Stop(&slot) == NOVA_EXT_OK && NovaExtension_Drain(&slot) == NOVA_EXT_OK);
+    NOVA_EXT_CHECK(context, NovaExtension_Publish(&slot, 6u) == NOVA_EXT_OK);
+    first.failDestroy = true;
+    NOVA_EXT_CHECK(context, NovaExtension_Unload(&slot) == NOVA_EXT_ERR_INVALID_STATE && slot.retired != nullptr);
+    NOVA_EXT_CHECK(context, first.destroyed == 1u && first.releases == 0u);
+    NOVA_EXT_CHECK(context, NovaExtension_Cleanup(&slot) == NOVA_EXT_OK && slot.retired == nullptr);
+    /* Bounded instance count DoS guard in NovaExtension_Prepare. */
+    first = {};
+    NovaExtensionImage tooManyImage{EnterFirst, identity, &first, ReleaseImage};
+    NOVA_EXT_CHECK(context, NovaExtension_Prepare(&slot, &identity, &tooManyImage, &oneState, 1025u, 7u) ==
+                                    NOVA_EXT_ERR_OUT_OF_CAPACITY && tooManyImage.library == &first);
 }
 
 } // namespace

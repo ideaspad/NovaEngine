@@ -4,7 +4,9 @@
 #include <stdint.h>
 
 #include "test_harness.hpp"
+#include "../math/color.hpp"
 #include "../math/integer_math.hpp"
+#include "../math/mat4.hpp"
 #include "../math/pcg32.hpp"
 #include "../math/rect2.hpp"
 #include "../math/transform2d.hpp"
@@ -365,6 +367,227 @@ void Pcg32DeterministicStreamAndSnapshots(TestContext& context) {
     NOVA_CHECK(context, Pcg32().Version() == 1 && Pcg32::kAlgorithmVersion == 1);
 }
 
+void Vec2Rect2NanInfNegativeRegressions(TestContext& context) {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const Vec2 sentinel(42.5f, -19.25f);
+
+    // Vec2::TryNormalize MUST reject NaN/Inf inputs and invalid epsilons without mutating out.
+    const Vec2 nonFiniteVecs[] = {
+        Vec2(pinf, 0.0f),
+        Vec2(ninf, 0.0f),
+        Vec2(0.0f, pinf),
+        Vec2(0.0f, ninf),
+        Vec2(pinf, pinf),
+        Vec2(pinf, ninf),
+        Vec2(qnan, 0.0f),
+        Vec2(0.0f, qnan),
+        Vec2(qnan, pinf),
+        Vec2(ninf, qnan),
+    };
+    for (size_t i = 0; i < sizeof(nonFiniteVecs) / sizeof(nonFiniteVecs[0]); ++i) {
+        Vec2 out = sentinel;
+        NOVA_CHECK(context, !nonFiniteVecs[i].TryNormalize(out));
+        NOVA_CHECK(context, out.x == sentinel.x && out.y == sentinel.y);
+    }
+    // Invalid epsilons (NaN, Inf, negative) must fail without mutating out.
+    {
+        Vec2 out = sentinel;
+        NOVA_CHECK(context, !Vec2(3.0f, 4.0f).TryNormalize(out, qnan));
+        NOVA_CHECK(context, out.x == sentinel.x && out.y == sentinel.y);
+        NOVA_CHECK(context, !Vec2(3.0f, 4.0f).TryNormalize(out, pinf));
+        NOVA_CHECK(context, out.x == sentinel.x && out.y == sentinel.y);
+        NOVA_CHECK(context, !Vec2(3.0f, 4.0f).TryNormalize(out, -1.0f));
+        NOVA_CHECK(context, out.x == sentinel.x && out.y == sentinel.y);
+    }
+    // Large finite vectors whose squares overflow float must rescale to exact unit length.
+    {
+        Vec2 out;
+        NOVA_CHECK(context, Vec2(1e20f, 1e20f).TryNormalize(out));
+        NOVA_CHECK(context, out.IsFinite());
+        NOVA_CHECK(context, AbsFloat(out.Length() - 1.0f) <= 1e-5f);
+        NOVA_CHECK(context, out.ApproxEquals(Vec2(0.70710678f, 0.70710678f), 1e-5f));
+
+        NOVA_CHECK(context, Vec2(-3e38f, 0.0f).TryNormalize(out));
+        NOVA_CHECK(context, out.IsFinite() && out.ApproxEquals(Vec2(-1.0f, 0.0f), 1e-5f));
+
+        // Epsilon larger than rescaled large vector still rejects.
+        Vec2 rejected = sentinel;
+        NOVA_CHECK(context, !Vec2(1e20f, 1e20f).TryNormalize(rejected, 1e25f));
+        NOVA_CHECK(context, rejected.x == sentinel.x && rejected.y == sentinel.y);
+    }
+
+    // Rect2::Intersects / TryIntersect / HasPoint / Contains MUST reject NaN/Inf symmetrically.
+    const Rect2 box(Vec2(0.0f, 0.0f), Vec2(10.0f, 10.0f));
+    const Rect2 rectSentinel(Vec2(77.0f, 88.0f), Vec2(1.0f, 2.0f));
+    const Rect2 nonFiniteRects[] = {
+        Rect2(Vec2(qnan, 0.0f), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(0.0f, qnan), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(0.0f, 0.0f), Vec2(qnan, 10.0f)),
+        Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, qnan)),
+        Rect2(Vec2(pinf, 0.0f), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(ninf, 0.0f), Vec2(10.0f, 10.0f)),
+        Rect2(Vec2(0.0f, 0.0f), Vec2(pinf, 10.0f)),
+        Rect2(Vec2(0.0f, 0.0f), Vec2(10.0f, pinf)),
+        Rect2(Vec2(3e38f, 0.0f), Vec2(3e38f, 10.0f)), // End().x overflows to +Inf
+    };
+    for (size_t i = 0; i < sizeof(nonFiniteRects) / sizeof(nonFiniteRects[0]); ++i) {
+        NOVA_CHECK(context, !nonFiniteRects[i].IsFinite());
+        NOVA_CHECK(context, !nonFiniteRects[i].Intersects(box));
+        NOVA_CHECK(context, !box.Intersects(nonFiniteRects[i]));
+        NOVA_CHECK(context, !nonFiniteRects[i].Intersects(nonFiniteRects[i]));
+        NOVA_CHECK(context, !nonFiniteRects[i].HasPoint(Vec2(5.0f, 5.0f)));
+        NOVA_CHECK(context, !nonFiniteRects[i].Contains(Rect2(Vec2(1.0f, 1.0f), Vec2(2.0f, 2.0f))));
+        NOVA_CHECK(context, !box.Contains(nonFiniteRects[i]));
+        Rect2 out = rectSentinel;
+        NOVA_CHECK(context, !nonFiniteRects[i].TryIntersect(box, out));
+        NOVA_CHECK(context, out.position.x == rectSentinel.position.x && out.position.y == rectSentinel.position.y);
+        NOVA_CHECK(context, !box.TryIntersect(nonFiniteRects[i], out));
+        NOVA_CHECK(context, out.position.x == rectSentinel.position.x && out.position.y == rectSentinel.position.y);
+        // Merge must reject NaN/Inf symmetrically without leaking NaN.
+        NOVA_CHECK(context, nonFiniteRects[i].Merge(box).ApproxEquals(box, 0.0f));
+        NOVA_CHECK(context, box.Merge(nonFiniteRects[i]).ApproxEquals(box, 0.0f));
+        NOVA_CHECK(context, nonFiniteRects[i].Merge(nonFiniteRects[i]).IsEmpty());
+    }
+    // TryMerge rejects finite-to-Inf width overflow without mutating out.
+    {
+        const Rect2 farNeg(Vec2(-3e38f, 0.0f), Vec2(1e38f, 10.0f));
+        const Rect2 farPos(Vec2(2e38f, 0.0f), Vec2(1e38f, 10.0f));
+        Rect2 merged = rectSentinel;
+        NOVA_CHECK(context, !farNeg.TryMerge(farPos, merged));
+        NOVA_CHECK(context, merged.position.x == rectSentinel.position.x && merged.position.y == rectSentinel.position.y);
+    }
+
+    // Vec2::Length rescales large/tiny finite vectors without overflowing/underflowing.
+    NOVA_CHECK(context, IsFiniteFloat(Vec2(1e20f, 0.0f).Length()) &&
+                            AbsFloat(Vec2(1e20f, 0.0f).Length() - 1e20f) <= 1e14f);
+    NOVA_CHECK(context, IsFiniteFloat(Vec2(1e-25f, 0.0f).Length()) && Vec2(1e-25f, 0.0f).Length() > 0.0f);
+
+    // Transform2D/Mat3::TryInverse reject Inf/NaN/overflow and Mat3::ApproxEquals rejects NaN.
+    {
+        const Transform2D infT(pinf, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        const Transform2D ovfDetT(1e20f, 0.0f, 0.0f, 0.0f, 1e20f, 0.0f);
+        const Transform2D nanTransT(1.0f, 0.0f, qnan, 0.0f, 1.0f, 0.0f);
+        const Transform2D ovfOutT(1e-6f, 0.0f, 1e35f, 0.0f, 1e-5f, 0.0f);
+        const Transform2D tSentinel = Transform2D::Translation(Vec2(9.0f, 10.0f));
+        Transform2D tOut = tSentinel;
+        NOVA_CHECK(context, !infT.TryInverse(tOut) && tOut.ApproxEquals(tSentinel, 0.0f));
+        NOVA_CHECK(context, !ovfDetT.TryInverse(tOut) && tOut.ApproxEquals(tSentinel, 0.0f));
+        NOVA_CHECK(context, !nanTransT.TryInverse(tOut) && tOut.ApproxEquals(tSentinel, 0.0f));
+        NOVA_CHECK(context, !ovfOutT.TryInverse(tOut) && tOut.ApproxEquals(tSentinel, 0.0f));
+
+        Mat3 mOut = Mat3::FromTransform2D(tSentinel);
+        NOVA_CHECK(context, !Mat3::FromTransform2D(infT).TryInverse(mOut));
+        NOVA_CHECK(context, !Mat3::FromTransform2D(ovfDetT).TryInverse(mOut));
+        NOVA_CHECK(context, !Mat3::FromTransform2D(nanTransT).TryInverse(mOut));
+        NOVA_CHECK(context, !Mat3::FromTransform2D(ovfOutT).TryInverse(mOut));
+        NOVA_CHECK(context, mOut.ApproxEquals(Mat3::FromTransform2D(tSentinel), 0.0f));
+
+        Mat3 nanMat = Mat3::Identity();
+        nanMat.m[0][0] = qnan;
+        NOVA_CHECK(context, !nanMat.ApproxEquals(Mat3::Identity()));
+        NOVA_CHECK(context, !Mat3::Identity().ApproxEquals(nanMat));
+        NOVA_CHECK(context, !Mat3::Identity().ApproxEquals(Mat3::Identity(), qnan));
+        NOVA_CHECK(context, !Mat3::Identity().ApproxEquals(Mat3::Identity(), -1.0f));
+    }
+
+    // Pcg32::TryRestore rejects even increment; Restore forces odd increment so NextBound never loops.
+    {
+        Pcg32 rng(42, 7);
+        const Pcg32State before = rng.Snapshot();
+        NOVA_CHECK(context, !rng.TryRestore(Pcg32State{0u, 0u}));
+        NOVA_CHECK(context, !rng.TryRestore(Pcg32State{123u, 42u}));
+        NOVA_CHECK(context, rng.State() == before.state && rng.Increment() == before.inc);
+        NOVA_CHECK(context, rng.TryRestore(before));
+        rng.Restore(Pcg32State{0u, 0u});
+        NOVA_CHECK(context, (rng.Increment() & 1u) == 1u);
+        uint32_t sample = 99u;
+        NOVA_CHECK(context, rng.NextBound(3u, sample) && sample < 3u);
+    }
+}
+
+void ColorRgba8AndMat4Ortho2D(TestContext& context) {
+    // ColorRGBA8 layout, pack/unpack, premultiply, float clamping (incl. NaN/Inf).
+    const ColorRGBA8 def;
+    NOVA_CHECK(context, def == ColorRGBA8::White() && def.PackRGBA() == 0xFFFFFFFFu);
+    NOVA_CHECK(context, ColorRGBA8::Black() == ColorRGBA8(0, 0, 0, 255));
+    NOVA_CHECK(context, ColorRGBA8::Transparent() == ColorRGBA8(0, 0, 0, 0));
+    const ColorRGBA8 sample(0x12u, 0x34u, 0x56u, 0x78u);
+    NOVA_CHECK(context, sample.PackRGBA() == 0x78563412u);
+    NOVA_CHECK(context, ColorRGBA8::UnpackRGBA(0x78563412u) == sample);
+    const ColorRGBA8 halfAlpha(200u, 100u, 50u, 128u);
+    const ColorRGBA8 premul = halfAlpha.Premultiplied();
+    NOVA_CHECK(context, premul.r == 100u && premul.g == 50u && premul.b == 25u && premul.a == 128u);
+    NOVA_CHECK(context, ColorRGBA8(255u, 128u, 64u, 0u).Premultiplied() == ColorRGBA8(0u, 0u, 0u, 0u));
+    NOVA_CHECK(context, ColorRGBA8(255u, 128u, 64u, 255u).Premultiplied() == ColorRGBA8(255u, 128u, 64u, 255u));
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    NOVA_CHECK(context, ColorRGBA8::FromFloats(0.0f, 0.5f, 1.0f, 1.0f) == ColorRGBA8(0u, 128u, 255u, 255u));
+    NOVA_CHECK(context, ColorRGBA8::FromFloats(qnan, ninf, pinf, -0.5f) == ColorRGBA8(0u, 0u, 255u, 0u));
+    NOVA_CHECK(context, ColorRGBA8::FromFloats(2.5f, -1.0f, 1.0f, pinf) == ColorRGBA8(255u, 0u, 255u, 255u));
+
+    // Mat4::Ortho2D (+Y down 2D viewport [0, 1280] x [720, 0], NDC depth [0, 1]).
+    const Mat4 orthoYDown = Mat4::Ortho2D(0.0f, 1280.0f, 720.0f, 0.0f);
+    NOVA_CHECK(context, orthoYDown.IsFinite());
+    NOVA_CHECK(context, orthoYDown.ApplyPoint2D(Vec2(0.0f, 0.0f)).ApproxEquals(Vec2(-1.0f, 1.0f), 1e-5f));
+    NOVA_CHECK(context, orthoYDown.ApplyPoint2D(Vec2(1280.0f, 720.0f)).ApproxEquals(Vec2(1.0f, -1.0f), 1e-5f));
+    NOVA_CHECK(context, orthoYDown.ApplyPoint2D(Vec2(640.0f, 360.0f)).ApproxEquals(Vec2(0.0f, 0.0f), 1e-5f));
+
+    // Asymmetric bounds and custom near/far mapped to [0, 1].
+    Mat4 orthoCustom;
+    NOVA_CHECK(context, Mat4::TryOrtho2D(-100.0f, 300.0f, 400.0f, -200.0f, orthoCustom, -10.0f, 10.0f));
+    float ox = 0.0f;
+    float oy = 0.0f;
+    float oz = 0.0f;
+    orthoCustom.ApplyPoint3D(-100.0f, -200.0f, -10.0f, ox, oy, oz);
+    NOVA_CHECK(context, AbsFloat(ox - (-1.0f)) <= 1e-5f && AbsFloat(oy - 1.0f) <= 1e-5f && AbsFloat(oz - 0.0f) <= 1e-5f);
+    orthoCustom.ApplyPoint3D(300.0f, 400.0f, 10.0f, ox, oy, oz);
+    NOVA_CHECK(context, AbsFloat(ox - 1.0f) <= 1e-5f && AbsFloat(oy - (-1.0f)) <= 1e-5f && AbsFloat(oz - 1.0f) <= 1e-5f);
+    orthoCustom.ApplyPoint3D(100.0f, 100.0f, 0.0f, ox, oy, oz);
+    NOVA_CHECK(context, AbsFloat(ox) <= 1e-5f && AbsFloat(oy) <= 1e-5f && AbsFloat(oz - 0.5f) <= 1e-5f);
+
+    // Column-major std140 export matches transpose layout.
+    float colMajor[16] = {};
+    orthoYDown.ToColumnMajor(colMajor);
+    NOVA_CHECK(context, AbsFloat(colMajor[0] - orthoYDown.m[0][0]) <= 1e-6f);
+    NOVA_CHECK(context, AbsFloat(colMajor[5] - orthoYDown.m[1][1]) <= 1e-6f);
+    NOVA_CHECK(context, AbsFloat(colMajor[12] - orthoYDown.m[0][3]) <= 1e-6f);
+    NOVA_CHECK(context, AbsFloat(colMajor[13] - orthoYDown.m[1][3]) <= 1e-6f);
+    NOVA_CHECK(context, AbsFloat(colMajor[15] - 1.0f) <= 1e-6f);
+    NOVA_CHECK(context, orthoYDown.Transpose().Transpose().ApproxEquals(orthoYDown, 0.0f));
+
+    // FromTransform2D / FromMat3 / Multiply parity.
+    const Transform2D tr = Transform2D::Translation(Vec2(10.0f, 20.0f)).Compose(Transform2D::Scaling(Vec2(2.0f, 3.0f)));
+    const Mat4 m4Tr = Mat4::FromTransform2D(tr);
+    const Mat4 m4M3 = Mat4::FromMat3(Mat3::FromTransform2D(tr));
+    NOVA_CHECK(context, m4Tr.ApproxEquals(m4M3, 0.0f));
+    const Mat4 composed = orthoYDown.Multiply(m4Tr);
+    const Vec2 p(5.0f, 7.0f);
+    NOVA_CHECK(context, composed.ApplyPoint2D(p).ApproxEquals(orthoYDown.ApplyPoint2D(tr.Apply(p)), 1e-5f));
+
+    // Degenerate / NaN / Inf bounds rejected cleanly by TryOrtho2D; Ortho2D falls back to Identity.
+    Mat4 sentinelMat = orthoYDown;
+    NOVA_CHECK(context, !Mat4::TryOrtho2D(10.0f, 10.0f, 720.0f, 0.0f, sentinelMat));
+    NOVA_CHECK(context, !Mat4::TryOrtho2D(0.0f, 1280.0f, 5.0f, 5.0f, sentinelMat));
+    NOVA_CHECK(context, !Mat4::TryOrtho2D(0.0f, 1280.0f, 720.0f, 0.0f, sentinelMat, 1.0f, 1.0f));
+    NOVA_CHECK(context, !Mat4::TryOrtho2D(qnan, 1280.0f, 720.0f, 0.0f, sentinelMat));
+    NOVA_CHECK(context, !Mat4::TryOrtho2D(0.0f, pinf, 720.0f, 0.0f, sentinelMat));
+    NOVA_CHECK(context, !Mat4::TryOrtho2D(0.0f, 1280.0f, ninf, 0.0f, sentinelMat));
+    NOVA_CHECK(context, sentinelMat.ApproxEquals(orthoYDown, 0.0f));
+    NOVA_CHECK(context, Mat4::Ortho2D(10.0f, 10.0f, 720.0f, 0.0f).ApproxEquals(Mat4::Identity(), 0.0f));
+    NOVA_CHECK(context, Mat4::Ortho2D(qnan, 1280.0f, 720.0f, 0.0f).ApproxEquals(Mat4::Identity(), 0.0f));
+
+    // Large same-sign finite bounds avoid intermediate (right + left) sum overflow.
+    Mat4 largeOrtho;
+    NOVA_CHECK(context, Mat4::TryOrtho2D(2e38f, 3e38f, 3e38f, 2e38f, largeOrtho));
+    NOVA_CHECK(context, largeOrtho.IsFinite());
+    NOVA_CHECK(context, AbsFloat(largeOrtho.m[0][3] - (-5.0f)) <= 1e-4f);
+    NOVA_CHECK(context, AbsFloat(largeOrtho.m[1][3] - 5.0f) <= 1e-4f);
+}
+
 } // namespace
 
 void RunMathTests(TestContext& context) {
@@ -372,6 +595,8 @@ void RunMathTests(TestContext& context) {
     RunCase(context, "MATH-02 Transform2D/Mat3 compose and inverse", Transform2DAndMat3ComposeInverse);
     RunCase(context, "MATH-03 strict floor division and checked integer math", StrictIntegerMath);
     RunCase(context, "MATH-04 deterministic PCG32 stream and snapshots", Pcg32DeterministicStreamAndSnapshots);
+    RunCase(context, "MATH-05 Vec2/Rect2 NaN/Inf/overflow negative regressions", Vec2Rect2NanInfNegativeRegressions);
+    RunCase(context, "MATH-06 ColorRGBA8 and Mat4::Ortho2D", ColorRgba8AndMat4Ortho2D);
 }
 
 } // namespace nova::test

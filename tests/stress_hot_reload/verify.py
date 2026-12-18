@@ -22,7 +22,8 @@ DEFAULT_OUT = BASE / "e2e-suite-7"
 LOCK = runpy.run_path(str(MODULE.parent / "verify.py"))
 TC = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or BASE / "TASK-008-03/toolchain")
 EM = TC / "emsdk/install/emscripten"
-DEP = LOCK["DAS"]
+DEP = Path(os.environ.get("DASCRIPT_DIR") or LOCK["DAS"]).resolve()
+DAS_CACHE = Path(os.environ.get("NOVA_DAS_CACHE") or LOCK["CACHE"]).resolve()
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -ffp-contract=off".split()
 INCLUDES = ["-I" + str(p) for p in (MODULE, RELOAD, ROOT / "engine/foundation", ROOT / "engine/reflection")]
 
@@ -35,7 +36,7 @@ def check(condition, message):
 def ensure_outside_repo(out_dir: Path):
     resolved = out_dir.resolve()
     repo_root = ROOT.resolve()
-    git_root = repo_root.parent
+    git_root = next((p for p in (repo_root, *repo_root.parents) if (p / ".git").exists()), repo_root)
     check(not resolved.is_relative_to(repo_root), f"output directory must be outside GameEngine: {resolved}")
     check(not resolved.is_relative_to(git_root), f"output directory must be outside git root: {resolved}")
 
@@ -44,9 +45,10 @@ def setup(out_dir: Path):
     check(TC.is_dir(), f"toolchain root missing: {TC}")
     paths = [str(p) for p in (EM, EM.parent / "bin", TC) if p.is_dir()]
     paths += [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not p.upper().startswith("F:")]
-    out_dir.mkdir(parents=True, exist_ok=True)
     em_cache_raw = os.environ.get("EM_CACHE", "").strip()
-    cache = Path(em_cache_raw) if em_cache_raw else (out_dir / "em-cache")
+    cache = Path(em_cache_raw).resolve() if em_cache_raw else (out_dir / "em-cache")
+    ensure_outside_repo(cache)
+    out_dir.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     if not (cache / "sysroot_install.stamp").exists() and (EM / "cache/sysroot_install.stamp").exists():
         shutil.copytree(EM / "cache/sysroot", cache / "sysroot", dirs_exist_ok=True)
@@ -69,9 +71,32 @@ def parse_metric_line(line: str):
     result = {}
     for token in parts[1:]:
         key, sep, val = token.partition("=")
-        check(sep == "=", f"bad metric token: {token}")
+        check(sep == "=" and key and val and key not in result, f"bad or duplicate metric token: {token}")
         result[key] = val
+    check(result.get("target") == "wasm32", f"bad target: {line}")
+    for field in ("w1_bytes", "w50_bytes", "wmax_bytes", "steady_bytes", "global_peak_bytes",
+                  "wasm_linear_w1", "wasm_linear_w50", "wasm_linear_max"):
+        check(re.fullmatch(r"[0-9]+", result.get(field, "")), f"missing or invalid {field}: {line}")
+    check(re.fullmatch(r"[0-9]+\.[0-9]{3}", result.get("elapsed_ms", "")), f"invalid elapsed time: {line}")
+
+    w1 = int(result["w1_bytes"])
+    w50 = int(result["w50_bytes"])
+    wmax = int(result["wmax_bytes"])
+    steady = int(result["steady_bytes"])
+    check(0 < steady <= w50 <= w1, f"invalid steady or W50 > W1: {line}")
+    # The peak includes cycle 1 and may never exceed it.
+    check(wmax == w1 <= int(result["global_peak_bytes"]), f"invalid peak: {line}")
+    check(0 < int(result["wasm_linear_w1"]) <= int(result["wasm_linear_w50"]) == int(result["wasm_linear_max"]),
+          f"invalid wasm linear memory: {line}")
     return result
+
+
+def split_run(output: str):
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    check("FAIL" not in output, "runtime failure detected")
+    metric_lines = [line for line in lines if line.startswith("METRIC ")]
+    check(len(metric_lines) == 1, f"expected 1 METRIC line, got {len(metric_lines)}")
+    return [line for line in lines if not line.startswith("METRIC ")], parse_metric_line(metric_lines[0])
 
 
 class Build:
@@ -81,7 +106,7 @@ class Build:
         self.out.mkdir(parents=True, exist_ok=True)
         self.cxx = EM / "em++.bat" if (EM / "em++.bat").is_file() else "em++"
         self.commands = []
-        self.archives = [LOCK["CACHE"] / self.target / f"libnova_das_{name}.a" for name in ("full", "uriparser")]
+        self.archives = [DAS_CACHE / self.target / f"libnova_das_{name}.a" for name in ("full", "uriparser")]
 
     def run(self, name, *args, cwd=None):
         cmd = list(map(str, args))
@@ -181,21 +206,10 @@ class Build:
         output_repeat = self.run("results_repeat", "node", exe)
         return output, output_repeat
 
-    def audit(self, output: str):
-        lines = [line.strip() for line in output.splitlines() if line.strip()]
-        check("FAIL" not in output, "runtime failure detected")
-        det_lines = [line for line in lines if not line.startswith("METRIC ")]
-        metric_lines = [line for line in lines if line.startswith("METRIC ")]
-        check(len(metric_lines) == 1, f"expected 1 METRIC line, got {len(metric_lines)}")
-        metrics = parse_metric_line(metric_lines[0])
-
-        w1 = int(metrics["w1_bytes"])
-        w50 = int(metrics["w50_bytes"])
-        wmax = int(metrics["wmax_bytes"])
-        steady = int(metrics["steady_bytes"])
-        check(w1 > 0 and steady > 0, f"invalid watermarks: {metrics}")
-        check(w50 <= w1, f"unbounded W50 > W1: {w50} > {w1}")
-        check(wmax <= w1, f"unbounded Wmax > W1: {wmax} > {w1}")
+    def audit(self, output: str, output_repeat: str):
+        det_lines, metrics = split_run(output)
+        repeat_lines, repeat_metrics = split_run(output_repeat)
+        check(det_lines == repeat_lines, "runtime deterministic output diverged across repeated wasm32 runs")
 
         required = [
             "PASS PRECHECK classdb_parity=3 graph_negatives=2",
@@ -257,6 +271,7 @@ class Build:
             contexts_created=int(ctx_match[1]),
             contexts_destroyed=int(ctx_match[2]),
             metrics=metrics,
+            repeat_metrics=repeat_metrics,
             deterministic_lines=det_lines,
             deterministic_sha256=hashlib.sha256("\n".join(det_lines).encode("utf-8")).hexdigest(),
         )
@@ -305,12 +320,7 @@ def main():
     build.core()
     build.bridge()
     output, output_repeat = build.exercise()
-    wasm_report = build.audit(output)
-    repeat_lines = [line.strip() for line in output_repeat.splitlines() if line.strip() and not line.startswith("METRIC ")]
-    check(
-        wasm_report["deterministic_lines"] == repeat_lines,
-        "runtime deterministic output diverged across repeated wasm32 runs",
-    )
+    wasm_report = build.audit(output, output_repeat)
     check(sources == fingerprint(), "source tree changed during verification")
 
     report = dict(

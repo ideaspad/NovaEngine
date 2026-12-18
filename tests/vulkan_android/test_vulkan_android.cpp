@@ -57,7 +57,11 @@ int main() {
         for (u32 i = 0; i < 3u; ++i) {
             auto idx = surf.AcquireNextSwapchainImage();
             Check(idx.IsOk() && idx.Value() == i, "acquire_cycle");
+            Check(surf.AcquireNextSwapchainImage().IsErr(), "reject_duplicate_acquire");
+            Check(surf.Resize(800, 600).IsErr(), "reject_resize_with_pending_image");
+            Check(surf.PresentSwapchainImage(i + 1).IsErr(), "reject_wrong_image");
             Check(surf.PresentSwapchainImage(idx.Value()).IsOk(), "present_cycle");
+            Check(surf.PresentSwapchainImage(i).IsErr(), "reject_duplicate_present");
         }
         Check(surf.Stats().framesAcquired == 3 && surf.Stats().framesPresented == 3, "frame_counts_3");
 
@@ -80,9 +84,12 @@ int main() {
 
         Check(surf.SuspendSurface().IsOk(), "suspend_surface");
         Check(!surf.Info().surfaceCreated && surf.Stats().suspendCount == 1, "suspended_flags");
+        Check(surf.Resize(640, 480).IsErr(), "resize_does_not_reattach");
+        Check(surf.AcquireNextSwapchainImage().IsErr(), "no_acquire_while_suspended");
 
         int fakeWin = 7;
         Check(surf.ResumeSurface(&fakeWin, 1080, 2400).IsOk(), "resume_surface");
+        Check(surf.ResumeSurface(&fakeWin, 1, 1).IsErr(), "reject_duplicate_resume");
         Check(surf.Info().surfaceCreated && surf.State() == SurfaceState::Active && surf.Stats().resumeCount == 1,
               "resumed_active");
         auto idxAfter = surf.AcquireNextSwapchainImage();

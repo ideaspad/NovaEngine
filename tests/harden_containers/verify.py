@@ -13,11 +13,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-2")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-harden-containers"
+DOTNET_EMSDK_BASE = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+DOTNET_EMSDK_CACHE = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+DOTNET_EMSDK_PYTHON = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
 NODE_FLAGS = "-sENVIRONMENT=node -sWASM_ASYNC_COMPILATION=0 -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1".split()
@@ -45,8 +49,10 @@ FORBIDDEN_LINK_SPARSESET = re.compile(
 
 ALLOWED_WASM_IMPORTS = {
     "exit",
+    "_abort_js",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",
@@ -59,8 +65,41 @@ def require(cond: bool, detail: str):
         raise RuntimeError(detail)
 
 
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".nova_write_probe"
+        probe.write_text("ok", encoding="ascii")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _seed_em_cache(em_cache: Path, inherited_cache: str = "") -> None:
+    # Preserve the SDK fingerprint verbatim. Emscripten validates it and invalidates incompatible caches.
+    if not (em_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file():
+        candidates = [DOTNET_EMSDK_CACHE]
+        if inherited_cache:
+            candidates.insert(0, Path(inherited_cache))
+        src = next((c for c in candidates if (c / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file()), None)
+        if src is not None and src.resolve() != em_cache.resolve():
+            em_cache.mkdir(parents=True, exist_ok=True)
+            for name in ("sanity.txt", "sysroot_install.stamp"):
+                f = src / name
+                if f.is_file():
+                    shutil.copy2(f, em_cache / name)
+            for dirname in ("sysroot", "symbol_lists"):
+                d = src / dirname
+                if d.is_dir():
+                    shutil.copytree(d, em_cache / dirname, dirs_exist_ok=True)
+
+
 def build_env(out: Path) -> dict:
-    env = dict(os.environ, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
+    sys_temp = tempfile.gettempdir()
+    env = dict(os.environ, TEMP=sys_temp, TMP=sys_temp, TMPDIR=sys_temp, PYTHONDONTWRITEBYTECODE="1")
+    # ASan/UBSan builds compile sanitizer sysroot libs on demand and require a writable cache.
+    env.pop("EM_FROZEN_CACHE", None)
     tc_root = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
     if tc_root:
         tc = Path(tc_root)
@@ -78,10 +117,47 @@ def build_env(out: Path) -> dict:
         if extra:
             existing = env.get("PATH", "")
             env["PATH"] = existing + (os.pathsep if existing else "") + os.pathsep.join(extra)
-    if not env.get("EM_CACHE"):
+    if not (shutil.which("em++", path=env.get("PATH")) or shutil.which("em++.bat", path=env.get("PATH"))):
+        if (DOTNET_EMSDK_BASE / "emscripten" / "em++.bat").is_file():
+            extra = [str(DOTNET_EMSDK_BASE / "emscripten"), str(DOTNET_EMSDK_BASE / "bin")]
+            existing = env.get("PATH", "")
+            env["PATH"] = os.pathsep.join(extra) + (os.pathsep + existing if existing else "")
+            if not env.get("EMSDK_PYTHON") and DOTNET_EMSDK_PYTHON.is_file():
+                env["EMSDK_PYTHON"] = str(DOTNET_EMSDK_PYTHON)
+    inherited_cache = env.get("EM_CACHE", "").strip()
+    if inherited_cache and _is_writable_dir(Path(inherited_cache)):
+        em_cache = Path(inherited_cache).resolve()
+        require(not em_cache.is_relative_to(ROOT), "EM_CACHE must be outside GameEngine repository")
+    else:
         em_cache = out / "em_cache"
-        em_cache.mkdir(parents=True, exist_ok=True)
-        env["EM_CACHE"] = str(em_cache)
+    em_cache.mkdir(parents=True, exist_ok=True)
+    env["EM_CACHE"] = str(em_cache)
+
+    emxx = shutil.which("em++.bat", path=env.get("PATH")) or shutil.which("em++", path=env.get("PATH"))
+    emxx_dir = Path(emxx).resolve().parent if emxx else (DOTNET_EMSDK_BASE / "emscripten")
+    llvm_root = emxx_dir.parent / "bin"
+    if not llvm_root.is_dir():
+        llvm_root = DOTNET_EMSDK_BASE / "bin"
+    _seed_em_cache(em_cache, inherited_cache)
+
+    em_cfg = env.get("EM_CONFIG", "").strip()
+    need_unfrozen_cfg = False
+    if em_cfg and Path(em_cfg).is_file():
+        if "FROZEN_CACHE" in Path(em_cfg).read_text(encoding="utf-8", errors="replace"):
+            need_unfrozen_cfg = True
+    elif not em_cfg and (DOTNET_EMSDK_BASE / "bin").is_dir():
+        need_unfrozen_cfg = True
+    if need_unfrozen_cfg:
+        node = shutil.which("node", path=env.get("PATH")) or "node"
+        cfg_path = out / "emconfig_harden.py"
+        cfg_path.write_text(
+            f"LLVM_ROOT = r'{llvm_root}'\n"
+            f"BINARYEN_ROOT = r'{emxx_dir.parent}'\n"
+            f"NODE_JS = r'{Path(node).resolve() if Path(node).is_file() else node}'\n"
+            f"CACHE = r'{em_cache}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(cfg_path)
     return env
 
 
@@ -90,7 +166,7 @@ def invoke(log_dir: Path, base_env: dict, *args, check: bool = True, timeout: in
     cmd = [exe, *[str(a) for a in args[1:]]]
     if cmd[0].lower().endswith((".bat", ".cmd")):
         cmd = ["cmd", "/c", *cmd]
-    env = dict(base_env, TEMP=str(log_dir), TMP=str(log_dir), PYTHONDONTWRITEBYTECODE="1")
+    env = dict(base_env, PYTHONDONTWRITEBYTECODE="1")
     t0 = time.monotonic()
     run = subprocess.run(
         cmd,
@@ -250,26 +326,120 @@ def run_sanitizer_selfcheck(out: Path, env: dict) -> dict:
     return results
 
 
+def _has_cmake_ninja(env: dict) -> bool:
+    path = env.get("PATH")
+    return bool(
+        shutil.which("cmake", path=path)
+        and shutil.which("ninja", path=path)
+        and (shutil.which("emcmake", path=path) or shutil.which("emcmake.bat", path=path))
+    )
+
+
+def _build_config_direct_emxx(build_dir: Path, env: dict, sanitizer: str) -> None:
+    opt = "-O1" if sanitizer else "-O2"
+    san_flags = (
+        [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+        if sanitizer
+        else ["-DNDEBUG"]
+    )
+    own_flags = ["-std=c++20", opt, "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions", *san_flags]
+    link_common = [*NODE_FLAGS, opt]
+    if sanitizer:
+        link_common.extend(san_flags)
+    else:
+        link_common.append("-sSTACK_OVERFLOW_CHECK=2")
+
+    inc_foundation = f"-I{ROOT / 'engine/foundation'}"
+    inc_scene = f"-I{ROOT / 'engine/scene'}"
+    inc_here = f"-I{HERE}"
+
+    compile_db = []
+
+    def compile_obj(src: Path, obj: Path, extra_inc: list[str]) -> None:
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["em++", *own_flags, *extra_inc, "-c", str(src), "-o", str(obj)]
+        invoke(build_dir, env, *cmd)
+        compile_db.append(
+            {
+                "directory": str(build_dir),
+                "command": " ".join(cmd),
+                "file": str(src),
+            }
+        )
+
+    found_obj = build_dir / "CMakeFiles" / "nova_foundation.dir" / "nova_foundation.o"
+    compile_obj(ROOT / "engine/foundation/nova_foundation.cpp", found_obj, [inc_foundation])
+    lib_foundation = build_dir / "libnova_foundation.a"
+    invoke(build_dir, env, "emar", "rcs", lib_foundation, found_obj)
+
+    hc_obj = build_dir / "CMakeFiles" / "harden_containers.dir" / "test_harden_containers.o"
+    compile_obj(HERE / "test_harden_containers.cpp", hc_obj, [inc_foundation, inc_here])
+    invoke(
+        build_dir,
+        env,
+        "em++",
+        hc_obj,
+        lib_foundation,
+        *link_common,
+        f"-Wl,-Map={build_dir / 'harden_containers.map'}",
+        "-o",
+        build_dir / "harden_containers.js",
+    )
+
+    hs_obj = build_dir / "CMakeFiles" / "harden_sparseset.dir" / "test_harden_sparseset.o"
+    ent_obj = build_dir / "CMakeFiles" / "harden_sparseset.dir" / "entity.o"
+    compile_obj(HERE / "test_harden_sparseset.cpp", hs_obj, [inc_foundation, inc_scene, inc_here])
+    compile_obj(ROOT / "engine/scene/world/entity.cpp", ent_obj, [inc_foundation, inc_scene])
+    invoke(
+        build_dir,
+        env,
+        "em++",
+        hs_obj,
+        ent_obj,
+        lib_foundation,
+        *link_common,
+        f"-Wl,-Map={build_dir / 'harden_sparseset.map'}",
+        "-o",
+        build_dir / "harden_sparseset.js",
+    )
+
+    (build_dir / "compile_commands.json").write_text(json.dumps(compile_db, indent=2), encoding="utf-8")
+
+
 def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+    if _has_cmake_ninja(env):
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
 
-    invoke(build_dir, env, *cmake_cmd)
-    invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "harden_containers", "harden_sparseset", "--parallel", "6")
+        invoke(build_dir, env, *cmake_cmd)
+        invoke(
+            build_dir,
+            env,
+            "cmake",
+            "--build",
+            build_dir,
+            "--target",
+            "harden_containers",
+            "harden_sparseset",
+            "--parallel",
+            "6",
+        )
+    else:
+        _build_config_direct_emxx(build_dir, env, sanitizer)
 
     expected_flags = ["-std=c++20", "-O1" if sanitizer else "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions"]
     commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
@@ -377,9 +547,15 @@ def main():
     check_stl_purity()
 
     versions = {}
-    for tool in ("em++", "cmake", "ninja", "node", "python"):
+    for tool in ("em++", "node", "python"):
         r, _ = invoke(out, env, tool, "--version")
         versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
+    for opt_tool in ("cmake", "ninja"):
+        if shutil.which(opt_tool, path=env.get("PATH")):
+            r, _ = invoke(out, env, opt_tool, "--version")
+            versions[opt_tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
+        else:
+            versions[opt_tool] = "absent (direct-em++ fallback)"
 
     san_check = run_sanitizer_selfcheck(out, env)
     queue_static = run_queue_compile_rejection_check(out, env)

@@ -7,6 +7,7 @@
 #include "runtime2d_types.hpp"
 #include "runtime_app.hpp"
 #include "script_host_2d.hpp"
+#include "script_world_api.hpp"
 
 int main() {
     nova::runtime2d::Runtime2DConfig defaultCfg{};

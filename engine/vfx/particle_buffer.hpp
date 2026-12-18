@@ -68,6 +68,71 @@ struct Vec4 {
 [[nodiscard]] constexpr uint8_t UnpackB(uint32_t rgba) noexcept { return static_cast<uint8_t>((rgba >> 16u) & 0xFFu); }
 [[nodiscard]] constexpr uint8_t UnpackA(uint32_t rgba) noexcept { return static_cast<uint8_t>((rgba >> 24u) & 0xFFu); }
 
+// Canonical VFX blend modes matching Renderer2D BlendMode2D (0..4) without Renderer2D header dependency.
+enum class BlendMode : uint8_t {
+    Alpha = 0u,
+    Opaque = 1u,
+    Additive = 2u,
+    PremultipliedAlpha = 3u,
+    Multiply = 4u,
+    Count = 5u,
+};
+
+[[nodiscard]] constexpr bool IsValidBlendMode(uint8_t blendMode) noexcept {
+    return blendMode < static_cast<uint8_t>(BlendMode::Count);
+}
+
+[[nodiscard]] constexpr bool IsOpaqueBlendMode(uint8_t blendMode) noexcept {
+    return blendMode == static_cast<uint8_t>(BlendMode::Opaque);
+}
+
+// Deterministic rounded straight-to-premultiplied RGBA8 conversion (bit-identical across x64 & wasm32).
+[[nodiscard]] constexpr uint32_t PremultiplyRGBA8(uint32_t rgba) noexcept {
+    const uint32_t a = static_cast<uint32_t>(UnpackA(rgba));
+    const uint32_t r = (static_cast<uint32_t>(UnpackR(rgba)) * a + 127u) / 255u;
+    const uint32_t g = (static_cast<uint32_t>(UnpackG(rgba)) * a + 127u) / 255u;
+    const uint32_t b = (static_cast<uint32_t>(UnpackB(rgba)) * a + 127u) / 255u;
+    return PackRGBA8(static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b),
+                     static_cast<uint8_t>(a));
+}
+
+// Scales the alpha channel of a straight RGBA8 color by a factor clamped to [0, 1] (NaN -> 0).
+[[nodiscard]] inline uint32_t ScaleAlphaRGBA8(uint32_t rgba, float alphaScale) noexcept {
+    float clamped = alphaScale;
+    if (!(clamped > 0.0f)) {
+        clamped = 0.0f;
+    } else if (clamped > 1.0f) {
+        clamped = 1.0f;
+    }
+    const float scaled = static_cast<float>(UnpackA(rgba)) * clamped + 0.5f;
+    uint8_t outA = 0u;
+    if (scaled >= 255.0f) {
+        outA = 255u;
+    } else if (scaled > 0.0f) {
+        outA = static_cast<uint8_t>(scaled);
+    }
+    return PackRGBA8(UnpackR(rgba), UnpackG(rgba), UnpackB(rgba), outA);
+}
+
+// Encodes straight RGBA8 color for GPU submission under the target BlendMode:
+// - Alpha / Additive: straight RGBA (GPU srcFactor=SrcAlpha modulates RGB by alpha).
+// - Opaque: forces alpha=255 so opaque batches satisfy Renderer2D opaque invariants.
+// - PremultipliedAlpha / Multiply: premultiplies RGB by alpha so fade-out reaches neutral dst cleanly.
+[[nodiscard]] constexpr uint32_t EncodeColorForBlendMode(uint32_t straightRgba, uint8_t blendMode) noexcept {
+    switch (static_cast<BlendMode>(blendMode)) {
+        case BlendMode::Opaque:
+            return (straightRgba & 0x00FFFFFFu) | 0xFF000000u;
+        case BlendMode::PremultipliedAlpha:
+        case BlendMode::Multiply:
+            return PremultiplyRGBA8(straightRgba);
+        case BlendMode::Alpha:
+        case BlendMode::Additive:
+        case BlendMode::Count:
+        default:
+            return straightRgba;
+    }
+}
+
 [[nodiscard]] inline uint32_t LerpRGBA8(uint32_t a, uint32_t b, float t) noexcept {
     float clamped = t;
     if (!(clamped > 0.0f)) {
@@ -161,6 +226,10 @@ struct ParticleBufferSoA {
 
     // Resets lifetime counters without touching active particles or storage.
     void ResetCounters() noexcept;
+
+    // Copies all active particle columns & counters from `src`, reusing existing column buffers
+    // with zero heap allocations whenever capacity and attrMask already match.
+    [[nodiscard]] Result<void> CopyFrom(const ParticleBufferSoA& src, AllocatorContext allocator) noexcept;
 
     [[nodiscard]] bool HasAttr(uint32_t bit) const noexcept { return (attrMask & bit) == bit; }
     [[nodiscard]] bool IsAllocated() const noexcept { return capacity > 0u && attrMask != 0u; }

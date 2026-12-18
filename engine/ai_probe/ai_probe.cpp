@@ -1,6 +1,8 @@
 #include "detail.hpp"
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
 #include <diagnostics.hpp>
 #include <input_router.hpp>
+#include <tick/timeline.hpp>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -74,14 +76,129 @@ struct Json {
         snprintf(buf, sizeof buf, "%d", value);
         Add(buf);
     }
+    void UInt32(uint32_t value) {
+        char buf[24];
+        snprintf(buf, sizeof buf, "%u", static_cast<unsigned>(value));
+        Add(buf);
+    }
+    void Int64(int64_t value) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%lld", static_cast<long long>(value));
+        Add(buf);
+    }
     void Double(double value) {
         if (!isfinite(value)) {
             Add("null");
             return;
         }
+        if (value == 0.0) {
+            value = 0.0;
+        }
         char buf[48];
         snprintf(buf, sizeof buf, "%.6g", value);
         Add(buf);
+    }
+    void OptionalUInt32(const Optional<uint32_t>& value) {
+        if (const uint32_t* p = value.TryGet()) {
+            UInt32(*p);
+        } else {
+            Add("null");
+        }
+    }
+    void OptionalDouble(const Optional<double>& value) {
+        if (const double* p = value.TryGet()) {
+            Double(*p);
+        } else {
+            Add("null");
+        }
+    }
+    void OptionalId(const Optional<uint64_t>& value) {
+        if (const uint64_t* p = value.TryGet()) {
+            Id(*p);
+        } else {
+            Add("null");
+        }
+    }
+    void ObservedFieldJson(const ObservedField& field) {
+        Text(field.name);
+        Add(":");
+        switch (field.kind) {
+            case ObservedValueKind::Int64:
+                Int64(field.intValue);
+                break;
+            case ObservedValueKind::Double:
+                Double(field.doubleValue);
+                break;
+            case ObservedValueKind::Bool:
+                Add(field.boolValue ? "true" : "false");
+                break;
+            case ObservedValueKind::Text:
+                Text(field.textValue);
+                break;
+            case ObservedValueKind::Null:
+            default:
+                Add("null");
+                break;
+        }
+    }
+    void StatsJson(const RuntimeStatsSnapshot& st) {
+        Add("{\"aliveEntities\":");
+        UInt32(st.aliveEntities);
+        Add(",\"drawCalls\":");
+        OptionalUInt32(st.drawCalls);
+        Add(",\"batchBreaks\":");
+        OptionalUInt32(st.batchBreaks);
+        Add(",\"cpuFrameMs\":");
+        OptionalDouble(st.cpuFrameMs);
+        Add(",\"scriptHeapBytes\":");
+        OptionalId(st.scriptHeapBytes);
+        Add(",\"deferredOverflowCount\":");
+        OptionalUInt32(st.deferredOverflowCount);
+        Add(",\"droppedBacklogSeconds\":");
+        OptionalDouble(st.droppedBacklogSeconds);
+        Add("}");
+    }
+    void EntityJson(const ObservedEntity& e) {
+        Add("{\"handle\":");
+        Id(e.handle, true);
+        Add(",\"name\":");
+        OptionalText(e.name);
+        Add(",\"tag\":");
+        OptionalText(e.tag);
+        Add(",\"position2d\":[");
+        Double(e.posX);
+        Add(",");
+        Double(e.posY);
+        Add("],\"aabb2d\":");
+        if (e.hasAabb) {
+            Add("[");
+            Double(e.aabbMinX);
+            Add(",");
+            Double(e.aabbMinY);
+            Add(",");
+            Double(e.aabbMaxX);
+            Add(",");
+            Double(e.aabbMaxY);
+            Add("]");
+        } else {
+            Add("null");
+        }
+        Add(",\"observed\":{");
+        bool firstField = true;
+        if (e.observed.Data() != nullptr) {
+            for (size_t i = 0; i < e.observed.Size(); ++i) {
+                const ObservedField& field = e.observed[i];
+                if (field.name.Data() == nullptr || field.name.Size() == 0) {
+                    continue;
+                }
+                if (!firstField) {
+                    Add(",");
+                }
+                firstField = false;
+                ObservedFieldJson(field);
+            }
+        }
+        Add("}}");
     }
     void Id(uint64_t value, bool hex = false) {
         char buf[32];
@@ -115,9 +232,9 @@ struct Json {
     }
     void DomJson(Layout l) {
         Add("{\"viewport\":[");
-        Number(l.width);
+        UInt32(l.width);
         Add(",");
-        Number(l.height);
+        UInt32(l.height);
         Add("],\"metricsRevision\":");
         Id(l.metricsRevision);
         Add(",\"layoutRevision\":");
@@ -162,7 +279,8 @@ struct Json {
         Add("]}");
     }
     void DiagnosticsJson(uint64_t sessionId, StringView buildId, uint64_t worldKey, uint64_t frameId, uint64_t simTick,
-                         const DiagnosticsSources& ds) {
+                         const DiagnosticsSources& ds, diag::LogRecord& scratchRec,
+                         Span<diag::MetricSnapshotEntry> scratchMetrics) {
         Add("{\"sessionId\":");
         Id(sessionId);
         Add(",\"buildId\":");
@@ -191,10 +309,9 @@ struct Json {
             Add(",\"redactions\":");
             Number(static_cast<int>(ds.logger->CumulativeRedactions().Total()));
             Add(",\"records\":[");
-            diag::LogRecord rec{};
             bool firstRec = true;
             for (size_t i = 0; i < count; ++i) {
-                if (!ds.logger->CopyRecordAt(i, rec)) {
+                if (!ds.logger->CopyRecordAt(i, scratchRec)) {
                     continue;
                 }
                 if (!firstRec) {
@@ -202,23 +319,23 @@ struct Json {
                 }
                 firstRec = false;
                 Add("{\"level\":");
-                Text(diag::LogLevelName(rec.level));
+                Text(diag::LogLevelName(scratchRec.level));
                 Add(",\"errorCode\":");
-                Number(static_cast<int>(rec.errorCode));
+                Number(static_cast<int>(scratchRec.errorCode));
                 Add(",\"timestampMs\":");
-                Id(rec.timestampMs);
+                Id(scratchRec.timestampMs);
                 Add(",\"frameId\":");
-                Id(rec.frameId);
+                Id(scratchRec.frameId);
                 Add(",\"simTick\":");
-                Id(rec.simTick);
+                Id(scratchRec.simTick);
                 Add(",\"worldKey\":");
-                Id(rec.worldKey, true);
+                Id(scratchRec.worldKey, true);
                 Add(",\"suppressed\":");
-                Number(static_cast<int>(rec.suppressedSinceLastEmit));
+                Number(static_cast<int>(scratchRec.suppressedSinceLastEmit));
                 Add(",\"category\":");
-                Text(rec.category);
+                Text(scratchRec.category);
                 Add(",\"message\":");
-                Text(rec.redactedMessage);
+                Text(scratchRec.redactedMessage);
                 Add("}");
             }
             Add("]}");
@@ -294,10 +411,9 @@ struct Json {
         }
         Add(",\"metrics\":");
         if (ds.metricsServer != nullptr) {
-            diag::MetricSnapshotEntry entries[diag::DiagnosticsServer::kMaxMetrics]{};
             uint64_t dropped = 0;
             const size_t count =
-                ds.metricsServer->CaptureSnapshot(entries, diag::DiagnosticsServer::kMaxMetrics, &dropped);
+                ds.metricsServer->CaptureSnapshot(scratchMetrics.Data(), scratchMetrics.Size(), &dropped);
             Add("{\"dropped\":");
             Id(dropped);
             Add(",\"entries\":[");
@@ -305,7 +421,7 @@ struct Json {
                 if (i) {
                     Add(",");
                 }
-                const auto& e = entries[i];
+                const auto& e = scratchMetrics[i];
                 Add("{\"id\":");
                 Number(static_cast<int>(e.id));
                 Add(",\"name\":");
@@ -331,11 +447,21 @@ struct Json {
         Add("}");
     }
 };
+void ResetPatch(detail::Patch& p) noexcept {
+    p.id = 0;
+    p.digest = 0;
+    p.script = false;
+    p.delta = 1;
+    p.left = 2;
+    p.bindScore = true;
+    memset(p.source, 0, sizeof(p.source));
+}
 } // namespace
 struct LocalProbe::State {
     Session info;
     WorldManager worlds;
     SceneWorld* world = nullptr;
+    Timeline timeline;
     EntityRef player{};
     script::ScriptServer server;
     script::IScriptLanguage& language;
@@ -346,7 +472,11 @@ struct LocalProbe::State {
     Presentation* dom;
     Readback* pixels;
     GpuCaptureSource* gpuCapture;
+    WorldStateSource* worldSource;
     uint64_t seed, sequence = 0, consumed = 0, lastSequence = 0, accepted = 0, lastHit = 0;
+    uint64_t pendingHitTarget = 0;
+    char pendingHitId[64]{};
+    char lastHitId[64]{};
     uint64_t capture = 0, captureTick = 0, deviceEpoch = 0;
     uint64_t captureSessionId = 0, captureWorldEpoch = 0, captureWorldKey = 0, captureBundleDigest = 0;
     uint64_t captureInputSeq = 0, captureDomVersion = 0, captureMetricsRev = 0, captureStateHash = 0;
@@ -355,15 +485,20 @@ struct LocalProbe::State {
     bool captureIsGpu = false;
     FrozenLayout captureFrozenDom{};
     unsigned width = 0, polls = 0;
-    detail::Patch patch{}, active{};
+    detail::Patch patch{}, active{}, scratchPatch{};
+    CompileCheckReport scratchReport{};
+    diag::LogRecord scratchLogRecord{};
+    diag::MetricSnapshotEntry scratchMetrics[diag::DiagnosticsServer::kMaxMetrics]{};
+    ObservedField scratchStandaloneFields[script::kFields]{};
+    char scratchStandaloneFieldNames[script::kFields][24]{};
     Injection queue[64]{};
     unsigned queued = 0, clicks = 0;
     Error failure{};
     uint64_t revision = 1;
     State(AllocatorContext a, Config cfg, uint64_t epoch, uint64_t initial)
         : info{1, cfg.profile, cfg.permissions & kAll, cfg.sessionId, epoch, 0, cfg.bundleDigest, 0, {}},
-          worlds(a, cfg.sessionId, epoch), language(cfg.language ? *cfg.language : detail::Rules()), dom(cfg.dom),
-          pixels(cfg.pixels), gpuCapture(cfg.gpuCapture), seed(initial) {
+          worlds(a, cfg.sessionId, epoch), timeline(a), language(cfg.language ? *cfg.language : detail::Rules()),
+          dom(cfg.dom), pixels(cfg.pixels), gpuCapture(cfg.gpuCapture), worldSource(cfg.worldSource), seed(initial) {
         CopyBoundedText(info.buildId, sizeof(info.buildId), cfg.buildId);
         if (!dom) {
             info.capabilities &= ~Dom;
@@ -396,21 +531,28 @@ struct LocalProbe::State {
         }
     }
     bool Alive() const {
-        return world->Entities().IsAlive(player.local) && !world->Entities().Pending(player.local);
+        return world != nullptr && world->Entities().IsAlive(player.local) && !world->Entities().Pending(player.local);
     }
-    int Score() {
-        auto instance = Alive() ? group->Resolve(slot) : nullptr;
+    int ObservedPrimaryInt() {
+        auto instance = (Alive() && group) ? group->Resolve(slot) : nullptr;
         if (!instance) {
             return 0;
         }
         auto& state = instance->State();
-        int index = state.Index(7);
-        return index >= 0 && (state.fields[index].usage & script::Observe) ? state.fields[index].value : 0;
+        for (unsigned i = 0; i < state.count && i < script::kFields; ++i) {
+            if (state.fields[i].usage & script::Observe) {
+                return state.fields[i].value;
+            }
+        }
+        return 0;
     }
     ViewState View() {
-        return {info.currentTick, revision, Score(), active.left, active.bindScore};
+        return {info.currentTick, revision, ObservedPrimaryInt(), active.left, active.bindScore};
     }
     uint64_t Hash() {
+        if (worldSource != nullptr) {
+            return worldSource->QueryWorld().stateHash;
+        }
         uint64_t digest = 14695981039346656037ull;
         auto add = [&](uint64_t value) {
             for (unsigned i = 0; i < 8; ++i) {
@@ -420,10 +562,10 @@ struct LocalProbe::State {
         };
         add(seed);
         add(info.currentTick);
-        add(world->time.Random().state);
-        add(world->time.Random().inc);
+        add(timeline.Random().state);
+        add(timeline.Random().inc);
         add(Alive() ? player.local.raw : 0);
-        add(Score());
+        add(ObservedPrimaryInt());
         add(consumed);
         if (Alive()) {
             auto& m = world->Tree().Get(player.local)->worldMatrix;
@@ -444,9 +586,13 @@ struct LocalProbe::State {
         auto l = s.dom->Query(s.View());
         for (size_t i = l.elements.Size(); i > 0; --i) {
             auto& e = l.elements[i - 1];
-            if (e.visible && e.clickable && e.id == "hit" && pos.x >= e.x && pos.x < int64_t(e.x) + e.w &&
-                pos.y >= e.y && pos.y < int64_t(e.y) + e.h) {
-                return 1;
+            if (e.visible && e.clickable && static_cast<double>(pos.x) >= static_cast<double>(e.x) &&
+                static_cast<double>(pos.x) < static_cast<double>(e.x) + static_cast<double>(e.w) &&
+                static_cast<double>(pos.y) >= static_cast<double>(e.y) &&
+                static_cast<double>(pos.y) < static_cast<double>(e.y) + static_cast<double>(e.h)) {
+                s.pendingHitTarget = static_cast<uint64_t>(i);
+                CopyBoundedText(s.pendingHitId, sizeof(s.pendingHitId), e.id);
+                return s.pendingHitTarget;
             }
         }
         return 0;
@@ -456,10 +602,20 @@ struct LocalProbe::State {
         if (e.kind == input::EventKind::Up && e.target) {
             ++s.clicks;
             s.lastHit = e.target;
+            if (e.target == s.pendingHitTarget && s.pendingHitId[0] != '\0') {
+                CopyBoundedText(s.lastHitId, sizeof(s.lastHitId), StringView(s.pendingHitId));
+            }
             s.lastSequence = e.sequence;
         }
     }
     Result<void> Start(AllocatorContext a) {
+        if (worldSource != nullptr) {
+            const WorldSnapshotView wv = worldSource->QueryWorld();
+            info.worldKey = wv.worldKey ? wv.worldKey : UINT64_C(1);
+            info.currentTick = wv.tick;
+            revision = wv.revision ? wv.revision : 1u;
+            return {};
+        }
         auto key = worlds.Create();
         if (!key) {
             return key.GetError();
@@ -474,11 +630,15 @@ struct LocalProbe::State {
         ReplayHeader header{};
         header.hz = 60;
         header.seed = seed;
-        if (!world->Refresh() || !world->time.Configure(header, InputLog(header), false) ||
+        auto initialLog = MakeUnique<InputLog>(a, header);
+        if (!initialLog) {
+            return Fail(ErrorCode::OutOfMemory, "input log");
+        }
+        if (!world->Refresh() || !timeline.Configure(header, *initialLog, false) ||
             !server.Register(language)) {
             return Fail(ErrorCode::InvalidState, "world initialization");
         }
-        world->time.SetVelocity(0);
+        timeline.SetVelocity(0);
         group = MakeUnique<script::ScriptGroup>(a, server, worlds, world->Key());
         if (!group) {
             return Fail(ErrorCode::OutOfMemory, "script group");
@@ -511,8 +671,8 @@ struct LocalProbe::State {
             auto l = dom->Query(View());
             camera::ScreenAdapter adapter;
             camera::ScreenAdapterConfig cfg{};
-            cfg.designWidth = l.width;
-            cfg.designHeight = l.height;
+            cfg.designWidth = static_cast<float>(l.width);
+            cfg.designHeight = static_cast<float>(l.height);
             camera::SurfaceMetrics metrics{};
             metrics.logicalWidth = l.width;
             metrics.logicalHeight = l.height;
@@ -527,33 +687,33 @@ struct LocalProbe::State {
             }
             mouse = device.Value();
         }
-        world->time.onStage = {[](void* user, Stage stage) {
-                                   auto& s = *static_cast<State*>(user);
-                                   if (stage == Stage::FixedUpdate) {
-                                       s.failure = s.Apply();
+        timeline.onStage = {[](void* user, SceneStage stage) {
+                                auto& s = *static_cast<State*>(user);
+                                if (stage == SceneStage::FixedUpdate) {
+                                    s.failure = s.Apply();
+                                }
+                            },
+                            this};
+        timeline.onTick = {[](void* user, const SceneWorld&) -> Result<void> {
+                               auto& s = *static_cast<State*>(user);
+                               if (!s.failure.IsOk()) {
+                                   return s.failure;
+                               }
+                               if (s.Alive()) {
+                                   auto& m = s.world->Tree().Get(s.player.local)->worldMatrix;
+                                   if (!isfinite(m.m00) || !isfinite(m.m01) || !isfinite(m.m02) ||
+                                       !isfinite(m.m10) || !isfinite(m.m11) || !isfinite(m.m12)) {
+                                       return Fail(ErrorCode::InvalidEncoding, "nonfinite transform");
                                    }
-                               },
-                               this};
-        world->time.onTick = {[](void* user, const SceneWorld&) -> Result<void> {
-                                  auto& s = *static_cast<State*>(user);
-                                  if (!s.failure.IsOk()) {
-                                      return s.failure;
-                                  }
-                                  if (s.Alive()) {
-                                      auto& m = s.world->Tree().Get(s.player.local)->worldMatrix;
-                                      if (!isfinite(m.m00) || !isfinite(m.m01) || !isfinite(m.m02) ||
-                                          !isfinite(m.m10) || !isfinite(m.m11) || !isfinite(m.m12)) {
-                                          return Fail(ErrorCode::InvalidEncoding, "nonfinite transform");
-                                      }
-                                  }
-                                  return {};
-                              },
-                              this};
+                               }
+                               return {};
+                           },
+                           this};
         return {};
     }
     Error Apply() {
         using namespace input;
-        uint64_t tick = world->time.State().tick;
+        uint64_t tick = timeline.State().tick;
         unsigned keep = 0;
         clicks = 0;
         for (unsigned i = 0; i < queued; ++i) {
@@ -708,7 +868,7 @@ Error LocalProbe::Check(Request r, Capability cap) {
         return Fail(ErrorCode::DuplicateKey, "request sequence");
     }
     m_last = r.requestId;
-    if (m_state->world->time.FailedTick() && cap != Reset && cap != Compile) {
+    if (m_state->world != nullptr && m_state->timeline.FailedTick() && cap != Reset && cap != Compile) {
         return Fail(ErrorCode::InvalidState, "failed timeline requires reset");
     }
     if (!(session.capabilities & cap)) {
@@ -731,6 +891,9 @@ Result<void> LocalProbe::Destroy(Request r, EntityRef ref) {
     }
     Guard lock(m_busy);
     auto& s = *m_state;
+    if (s.worldSource != nullptr || s.world == nullptr) {
+        return Fail(ErrorCode::UnsupportedPlatform, "external world source is read-only");
+    }
     if (ref != s.player || !s.Alive()) {
         return Fail(ErrorCode::InvalidHandle, "entity");
     }
@@ -749,8 +912,8 @@ CompileCheckReport LocalProbe::CompileCheck(Request r, Span<const FileUpdate> fi
         return report;
     }
     Guard lock(m_busy);
-    detail::Patch candidate{};
-    return detail::Validate(files, candidate, m_state->language, Info().worldKey);
+    ResetPatch(m_state->scratchPatch);
+    return detail::Validate(files, m_state->scratchPatch, m_state->language, Info().worldKey);
 }
 Result<void> LocalProbe::InjectInput(Request r, Span<const Injection> batch) {
     auto err = Check(r, Inject);
@@ -759,6 +922,9 @@ Result<void> LocalProbe::InjectInput(Request r, Span<const Injection> batch) {
     }
     Guard lock(m_busy);
     auto& s = *m_state;
+    if (s.worldSource != nullptr || s.world == nullptr) {
+        return Fail(ErrorCode::UnsupportedPlatform, "external world source is read-only");
+    }
     if (batch.IsEmpty()) {
         return Fail(ErrorCode::InvalidArgument, "empty batch");
     }
@@ -789,6 +955,10 @@ StepReport LocalProbe::StepHeadless(Request r, unsigned ticks, Optional<double> 
     }
     Guard lock(m_busy);
     auto& s = *m_state;
+    if (s.worldSource != nullptr || s.world == nullptr) {
+        report.error = Fail(ErrorCode::UnsupportedPlatform, "external world source is read-only");
+        return report;
+    }
     // A failed timeline may have written partial state. Only publish hashes
     // from completed ticks, and require a reset before reading this world.
     report.stateHash = s.Hash();
@@ -798,7 +968,7 @@ StepReport LocalProbe::StepHeadless(Request r, unsigned ticks, Optional<double> 
         report.error = Fail(ErrorCode::VersionMismatch, "fixed dt");
     } else {
         for (unsigned i = 0; i < ticks; ++i) {
-            auto step = s.world->time.StepFixedTicks(*s.world, 1);
+            auto step = s.timeline.StepFixedTicks(*s.world, 1);
             if (!step) {
                 report.error = step.GetError();
                 auto code = report.error.code;
@@ -828,6 +998,67 @@ Result<String> LocalProbe::InspectSceneJson(Request r) {
     }
     Guard lock(m_busy);
     auto& s = *m_state;
+    ObservedEntity standaloneEntity{};
+    WorldSnapshotView snapshot{};
+    ViewState domView{};
+    if (s.worldSource != nullptr) {
+        snapshot = s.worldSource->QueryWorld();
+        if (snapshot.worldKey == 0) {
+            snapshot.worldKey = s.info.worldKey;
+        }
+        s.info.worldKey = snapshot.worldKey;
+        s.info.currentTick = snapshot.tick;
+        s.revision = snapshot.revision ? snapshot.revision : s.revision;
+        domView = ViewState{snapshot.tick, s.revision, 0, 0, true};
+    } else {
+        snapshot.tick = s.info.currentTick;
+        snapshot.worldKey = s.info.worldKey;
+        snapshot.stateHash = s.Hash();
+        snapshot.revision = s.revision;
+        snapshot.inputAccepted = s.accepted;
+        snapshot.inputConsumed = s.consumed;
+        snapshot.inputLastSequence = s.lastSequence;
+        snapshot.lastHitElementId = s.lastHitId[0] ? StringView(s.lastHitId) : StringView{};
+        snapshot.stats.aliveEntities = static_cast<uint32_t>(s.world->Entities().AliveCount());
+        if (s.Alive()) {
+            const auto& pose = s.world->Tree().Get(s.player.local)->worldMatrix;
+            const double x = static_cast<double>(static_cast<int>(pose.m02));
+            const double y = static_cast<double>(static_cast<int>(pose.m12));
+            size_t fieldCount = 0;
+            if (auto* instance = s.group ? s.group->Resolve(s.slot) : nullptr) {
+                const auto& st = instance->State();
+                for (unsigned i = 0; i < st.count && i < script::kFields; ++i) {
+                    if (!(st.fields[i].usage & script::Observe)) {
+                        continue;
+                    }
+                    const char* fname = nullptr;
+                    if (st.fields[i].id == 7u && st.typeGuid == 12u) {
+                        fname = "score";
+                    } else {
+                        snprintf(s.scratchStandaloneFieldNames[fieldCount],
+                                 sizeof(s.scratchStandaloneFieldNames[fieldCount]), "field_%u",
+                                 static_cast<unsigned>(st.fields[i].id));
+                        fname = s.scratchStandaloneFieldNames[fieldCount];
+                    }
+                    s.scratchStandaloneFields[fieldCount++] = ObservedField::Int(fname, st.fields[i].value);
+                }
+            }
+            standaloneEntity.handle = s.player.local.raw;
+            standaloneEntity.name = "Entity";
+            standaloneEntity.tag = "actor";
+            standaloneEntity.posX = x;
+            standaloneEntity.posY = y;
+            standaloneEntity.hasAabb = true;
+            standaloneEntity.aabbMinX = x - 2.0;
+            standaloneEntity.aabbMinY = y - 2.0;
+            standaloneEntity.aabbMaxX = x + 2.0;
+            standaloneEntity.aabbMaxY = y + 2.0;
+            standaloneEntity.observed = Span<const ObservedField>(s.scratchStandaloneFields, fieldCount);
+            snapshot.entities = Span<const ObservedEntity>(&standaloneEntity, 1u);
+        }
+        domView = s.View();
+    }
+
     Json j{String(m_alloc)};
     j.Add("{\"sessionId\":");
     j.Id(r.sessionId);
@@ -836,51 +1067,37 @@ Result<String> LocalProbe::InspectSceneJson(Request r) {
     j.Add(",\"worldEpoch\":");
     j.Id(r.worldEpoch);
     j.Add(",\"worldKey\":");
-    j.Id(s.info.worldKey, true);
+    j.Id(snapshot.worldKey, true);
     j.Add(",\"capabilities\":");
-    j.Number(s.info.capabilities);
+    j.UInt32(s.info.capabilities);
     j.Add(",\"tick\":");
-    j.Id(s.info.currentTick);
+    j.Id(snapshot.tick);
     j.Add(",\"seed\":");
     j.Id(s.seed);
     j.Add(",\"stateHash\":");
-    j.Id(s.Hash(), true);
+    j.Id(snapshot.stateHash, true);
     j.Add(",\"input\":{\"accepted\":");
-    j.Id(s.accepted);
+    j.Id(snapshot.inputAccepted);
     j.Add(",\"consumed\":");
-    j.Id(s.consumed);
+    j.Id(snapshot.inputConsumed);
     j.Add(",\"lastSequence\":");
-    j.Id(s.lastSequence);
+    j.Id(snapshot.inputLastSequence);
     j.Add(",\"lastHit\":");
-    j.Add(s.lastHit ? "\"hit\"" : "null");
-    j.Add("},\"stats\":{\"aliveEntities\":");
-    j.Number(s.world->Entities().AliveCount());
-    j.Add(",\"drawCalls\":null,\"batchBreaks\":null,\"cpuFrameMs\":null,\"scriptHeapBytes\":null,"
-          "\"deferredOverflowCount\":null,\"droppedBacklogSeconds\":null},\"entities\":[");
-    if (s.Alive()) {
-        auto& pose = s.world->Tree().Get(s.player.local)->worldMatrix;
-        int x = int(pose.m02), y = int(pose.m12);
-        j.Add("{\"handle\":");
-        j.Id(s.player.local.raw, true);
-        j.Add(",\"name\":\"Player\",\"tag\":\"player\",\"position2d\":[");
-        j.Number(x);
-        j.Add(",");
-        j.Number(y);
-        j.Add("],\"aabb2d\":[");
-        j.Number(x - 2);
-        j.Add(",");
-        j.Number(y - 2);
-        j.Add(",");
-        j.Number(x + 2);
-        j.Add(",");
-        j.Number(y + 2);
-        j.Add("],\"observed\":{\"score\":");
-        j.Number(s.Score());
-        j.Add("}}");
+    j.OptionalText(snapshot.lastHitElementId);
+    j.Add("},\"stats\":");
+    j.StatsJson(snapshot.stats);
+    j.Add(",\"entities\":[");
+    if (snapshot.entities.Data() != nullptr) {
+        for (size_t i = 0; i < snapshot.entities.Size(); ++i) {
+            if (i > 0u) {
+                j.Add(",");
+            }
+            j.EntityJson(snapshot.entities[i]);
+        }
     }
     j.Add("],\"uiDom\":");
     if (s.dom) {
-        j.DomJson(s.dom->Query(s.View()));
+        j.DomJson(s.dom->Query(domView));
     } else {
         j.Add("null");
     }
@@ -911,8 +1128,9 @@ Result<String> LocalProbe::InspectSceneJson(Request r) {
     if (ds.logger || ds.failureCapture || ds.crashMarker || ds.metricsServer) {
         const uint64_t diagFrameId = m_lastGpuFrameId ? m_lastGpuFrameId : m_lastSwFrameId;
         j.Add(",\"diagnostics\":");
-        j.DiagnosticsJson(s.info.sessionId, m_buildId[0] ? StringView(m_buildId) : StringView{}, s.info.worldKey,
-                          diagFrameId, s.info.currentTick, ds);
+        j.DiagnosticsJson(s.info.sessionId, m_buildId[0] ? StringView(m_buildId) : StringView{}, snapshot.worldKey,
+                          diagFrameId, snapshot.tick, ds, s.scratchLogRecord,
+                          Span<diag::MetricSnapshotEntry>(s.scratchMetrics, diag::DiagnosticsServer::kMaxMetrics));
     }
     j.Add("}");
     if (!j.ok) {
@@ -942,8 +1160,25 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
     if (!epoch) {
         return Fail(ErrorCode::DeviceLost, "invalid zero GPU device epoch");
     }
-    const ViewState view = s.View();
-    const uint64_t stateHash = s.Hash();
+    ViewState view{};
+    uint64_t stateHash = 0;
+    uint64_t worldKey = s.info.worldKey;
+    uint64_t currentTick = s.info.currentTick;
+    uint64_t inputSeq = s.lastSequence;
+    if (s.worldSource != nullptr) {
+        const WorldSnapshotView wv = s.worldSource->QueryWorld();
+        worldKey = wv.worldKey ? wv.worldKey : s.info.worldKey;
+        currentTick = wv.tick;
+        stateHash = wv.stateHash;
+        inputSeq = wv.inputLastSequence;
+        s.info.worldKey = worldKey;
+        s.info.currentTick = currentTick;
+        s.revision = wv.revision ? wv.revision : s.revision;
+        view = ViewState{currentTick, s.revision, 0, 0, true};
+    } else {
+        view = s.View();
+        stateHash = s.Hash();
+    }
     uint64_t domVersion = 0;
     uint64_t metricsRev = 0;
     FrozenLayout candidateDom{};
@@ -961,10 +1196,10 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
         r.requestId,
         s.info.sessionId,
         s.info.worldEpoch,
-        s.info.worldKey,
+        worldKey,
         s.info.bundleDigest,
-        s.lastSequence,
-        s.info.currentTick,
+        inputSeq,
+        currentTick,
         domVersion,
         metricsRev,
         epoch,
@@ -992,10 +1227,10 @@ Result<uint64_t> LocalProbe::SubmitGpuLocked(Request r, unsigned maxWidth) {
     s.deviceEpoch = epoch;
     s.captureSessionId = s.info.sessionId;
     s.captureWorldEpoch = s.info.worldEpoch;
-    s.captureWorldKey = s.info.worldKey;
+    s.captureWorldKey = worldKey;
     s.captureBundleDigest = s.info.bundleDigest;
-    s.captureTick = s.info.currentTick;
-    s.captureInputSeq = s.lastSequence;
+    s.captureTick = currentTick;
+    s.captureInputSeq = inputSeq;
     s.captureDomVersion = domVersion;
     s.captureMetricsRev = metricsRev;
     s.captureStateHash = stateHash;
@@ -1042,8 +1277,25 @@ Result<uint64_t> LocalProbe::CaptureFramePng(Request r, unsigned maxWidth) {
         ++m_failedCaptures;
         return Fail(ErrorCode::DeviceLost, "invalid zero device epoch");
     }
-    const ViewState view = s.View();
-    const uint64_t stateHash = s.Hash();
+    ViewState view{};
+    uint64_t stateHash = 0;
+    uint64_t worldKey = s.info.worldKey;
+    uint64_t currentTick = s.info.currentTick;
+    uint64_t inputSeq = s.lastSequence;
+    if (s.worldSource != nullptr) {
+        const WorldSnapshotView wv = s.worldSource->QueryWorld();
+        worldKey = wv.worldKey ? wv.worldKey : s.info.worldKey;
+        currentTick = wv.tick;
+        stateHash = wv.stateHash;
+        inputSeq = wv.inputLastSequence;
+        s.info.worldKey = worldKey;
+        s.info.currentTick = currentTick;
+        s.revision = wv.revision ? wv.revision : s.revision;
+        view = ViewState{currentTick, s.revision, 0, 0, true};
+    } else {
+        view = s.View();
+        stateHash = s.Hash();
+    }
     uint64_t domVersion = 0;
     uint64_t metricsRev = 0;
     FrozenLayout candidateDom{};
@@ -1066,10 +1318,10 @@ Result<uint64_t> LocalProbe::CaptureFramePng(Request r, unsigned maxWidth) {
     s.deviceEpoch = epoch;
     s.captureSessionId = s.info.sessionId;
     s.captureWorldEpoch = s.info.worldEpoch;
-    s.captureWorldKey = s.info.worldKey;
+    s.captureWorldKey = worldKey;
     s.captureBundleDigest = s.info.bundleDigest;
-    s.captureTick = s.info.currentTick;
-    s.captureInputSeq = s.lastSequence;
+    s.captureTick = currentTick;
+    s.captureInputSeq = inputSeq;
     s.captureDomVersion = domVersion;
     s.captureMetricsRev = metricsRev;
     s.captureStateHash = stateHash;
@@ -1317,22 +1569,25 @@ Result<ReloadReport> LocalProbe::HotReload(Request r, uint64_t baseline, Span<co
     }
     Guard lock(m_busy);
     auto& s = *m_state;
+    if (s.worldSource != nullptr || s.world == nullptr) {
+        return Fail(ErrorCode::UnsupportedPlatform, "external world source is read-only");
+    }
     if (s.patch.id) {
         return Fail(ErrorCode::InvalidState, "pending patch");
     }
     if (s.info.bundleDigest != baseline) {
         return Fail(ErrorCode::VersionMismatch, "baseline");
     }
-    auto candidate = s.active;
-    candidate.script = false;
-    candidate.digest = baseline;
-    auto report = detail::Validate(files, candidate, s.language, s.info.worldKey);
-    if (!report.ok) {
-        return Fail(report.diagnostics[0].code, "patch rejected");
+    s.scratchPatch = s.active;
+    s.scratchPatch.script = false;
+    s.scratchPatch.digest = baseline;
+    s.scratchReport = detail::Validate(files, s.scratchPatch, s.language, s.info.worldKey);
+    if (!s.scratchReport.ok) {
+        return Fail(s.scratchReport.diagnostics[0].code, "patch rejected");
     }
-    candidate.id = r.requestId;
-    s.patch = candidate;
-    return ReloadReport{candidate.id};
+    s.scratchPatch.id = r.requestId;
+    s.patch = s.scratchPatch;
+    return ReloadReport{s.patch.id};
 }
 Result<ReloadReport> LocalProbe::CommitBoundary(Request r) {
     auto info = Info();
@@ -1342,7 +1597,10 @@ Result<ReloadReport> LocalProbe::CommitBoundary(Request r) {
     }
     Guard lock(m_busy);
     auto& s = *m_state;
-    if (s.world->time.FailedTick() || !s.world->CanReplace()) {
+    if (s.worldSource != nullptr || s.world == nullptr) {
+        return Fail(ErrorCode::UnsupportedPlatform, "external world source is read-only");
+    }
+    if (s.timeline.FailedTick() || !s.world->CanReplace()) {
         return Fail(ErrorCode::InvalidState, "not a boundary");
     }
     auto& p = s.patch;
@@ -1363,3 +1621,4 @@ Result<ReloadReport> LocalProbe::CommitBoundary(Request r) {
     return ReloadReport{r.requestId, true, unsigned(p.script), unsigned(p.script)};
 }
 } // namespace nova::probe
+#endif // !NOVA_SHIPPING

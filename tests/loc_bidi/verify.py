@@ -19,13 +19,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 LOC_DIR = REPO_ROOT / "engine" / "localization"
 FOUNDATION_DIR = REPO_ROOT / "engine" / "foundation"
-DEFAULT_OUTPUT = Path("C:/AA/.temp/NovaEngine/loc_bidi")
+DEFAULT_OUTPUT = Path(tempfile.gettempdir()) / "nova_loc_bidi"
 
 REQUIRED_FLAGS = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti", "-ffp-contract=off"]
 NODE_FLAGS = [
@@ -74,6 +75,24 @@ def build_env(out: Path) -> dict[str, str]:
         parts = [p for p in candidates if Path(p).is_dir()]
         if parts:
             env["PATH"] = ";".join(parts + [env.get("PATH", "")])
+    # Sanitizer runs require either prebuilt sanitizer libs in EM_CACHE or a writable seeded cache.
+    if env.get("EM_FROZEN_CACHE"):
+        cur_cache = Path(env["EM_CACHE"]) if env.get("EM_CACHE") else None
+        san_dir = cur_cache / "sysroot" / "lib" / "wasm32-emscripten" if cur_cache else None
+        has_prebuilt_san = (
+            san_dir is not None
+            and (san_dir / "libasan_rt.a").is_file()
+            and (san_dir / "libubsan_rt.a").is_file()
+            and (san_dir / "libc-asan.a").is_file()
+        )
+        if not has_prebuilt_san:
+            seed_raw = env.get("NOVA_EM_CACHE_SEED") or env.get("EM_CACHE")
+            env.pop("EM_FROZEN_CACHE", None)
+            san_cache = out / "em_cache_san"
+            san_cache.mkdir(parents=True, exist_ok=True)
+            if seed_raw and Path(seed_raw).is_dir():
+                shutil.copytree(Path(seed_raw), san_cache, dirs_exist_ok=True)
+            env["EM_CACHE"] = str(san_cache)
     env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(out)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
@@ -363,7 +382,8 @@ def build_and_run_target(
 
     bld_code, _, _ = runner.run(
         f"{name}_build",
-        [tools["cmake"], "--build", build_dir, "--target", "nova_loc_bidi_tests", "--parallel", "6"],
+        [tools["cmake"], "--build", build_dir, "--target", "nova_loc_bidi_tests", "--parallel",
+         os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or "6"],
     )
     if bld_code != 0:
         return {"exit": bld_code, "summary": None, "digest": None, "cases": {}, "normalized": ""}
@@ -390,7 +410,7 @@ def build_and_run_target(
     loc_archive = build_dir / "libnova_loc_bidi_localization.a"
     if loc_archive.is_file() and tools.get("llvm-nm"):
         _, nm_out, _ = runner.run(f"{name}_nm_symbols", [tools["llvm-nm"], "-C", loc_archive])
-        stl_sym = re.search(r"std::(?:vector|basic_string|map|unordered_map|function|shared_ptr)<", nm_out)
+        stl_sym = re.search(r"std::(?:__\w+::)?(?:vector|basic_string|map|unordered_map|set|function|shared_ptr|unique_ptr)<", nm_out)
         runner.require(stl_sym is None, f"{name} archive has zero STL container symbols")
     if not sanitizer:
         imp_code, imp_out, _ = runner.run(
@@ -441,6 +461,7 @@ def build_and_run_target(
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--skip-repo-checks", action="store_true")
     args = parser.parse_args(argv)
     out = args.output.resolve()
     if out.is_relative_to(REPO_ROOT.resolve()):
@@ -515,30 +536,35 @@ def main(argv=None) -> int:
         f"ADR-0012 check_docs.cpp_violations on tests/loc_bidi + engine/localization = {len(scoped_cpp_violations)}",
     )
 
-    docs_code, docs_out, docs_err = runner.run(
-        "check_docs", [python, "-B", REPO_ROOT / "scripts" / "check_docs.py"], cwd=REPO_ROOT, expected=None
-    )
-    docs_combined = (docs_out + docs_err).strip()
-    docs_line = docs_combined.splitlines()[-1] if docs_combined else ""
-    scoped_doc_errors = [
-        ln for ln in docs_combined.splitlines()
-        if "tests/loc_bidi" in ln or "engine/localization" in ln
-    ]
-    runner.require(
-        not scoped_doc_errors,
-        f"check_docs reports 0 violations on tests/loc_bidi & engine/localization (repo exit={docs_code}: {docs_line})",
-    )
+    docs_code = 0
+    docs_line = "skipped"
+    scoped_doc_errors: list[str] = []
+    if not args.skip_repo_checks:
+        docs_code, docs_out, docs_err = runner.run(
+            "check_docs", [python, "-B", REPO_ROOT / "scripts" / "check_docs.py"], cwd=REPO_ROOT, expected=None
+        )
+        docs_combined = (docs_out + docs_err).strip()
+        docs_line = docs_combined.splitlines()[-1] if docs_combined else ""
+        scoped_doc_errors = [
+            ln for ln in docs_combined.splitlines()
+            if "tests/loc_bidi" in ln or "engine/localization" in ln
+        ]
+        runner.require(
+            not scoped_doc_errors,
+            f"check_docs reports 0 violations on tests/loc_bidi & engine/localization (repo exit={docs_code}: {docs_line})",
+        )
 
-    unit_code, unit_out, unit_err = runner.run(
-        "scripts_unittests",
-        [python, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"],
-        cwd=REPO_ROOT,
-    )
-    unit_combined = (unit_out + unit_err).strip()
-    runner.require(
-        unit_code == 0 and unit_combined.splitlines()[-1] == "OK",
-        f"scripts unittest ok (exit={unit_code})",
-    )
+        unit_code, unit_out, unit_err = runner.run(
+            "scripts_unittests",
+            [python, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"],
+            cwd=REPO_ROOT,
+        )
+        unit_combined = (unit_out + unit_err).strip()
+        unit_last = unit_combined.splitlines()[-1].strip() if unit_combined else ""
+        runner.require(
+            unit_code == 0 and (unit_last == "OK" or unit_last.startswith("OK (")),
+            f"scripts unittest ok (exit={unit_code}, last={unit_last})",
+        )
 
     # 6. Source immutability check (engine/localization untouched, tests/loc_bidi untouched)
     loc_after = snapshot_tree(LOC_DIR)

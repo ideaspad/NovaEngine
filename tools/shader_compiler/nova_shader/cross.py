@@ -20,12 +20,32 @@ class Resource(ct.Structure):
 
 class Cross:
     def __init__(self, dll, binary, request):
+        if not isinstance(binary, (bytes, bytearray)) or len(binary) < 20 or (len(binary) % 4) != 0:
+            raise ShaderError("cross", "invalid or unaligned SPIR-V binary", request.source)
         self.lib = ct.CDLL(str(dll))
-        self.lib.spvc_context_get_last_error_string.restype = ct.c_char_p
-        self.lib.spvc_compiler_get_type_handle.restype = ct.c_void_p
-        self.lib.spvc_compiler_get_decoration.restype = ct.c_uint32
-        self.lib.spvc_compiler_set_name.restype = None
+        self.lib.spvc_context_create.argtypes = [ct.POINTER(ct.c_void_p)]
+        self.lib.spvc_context_destroy.argtypes = [ct.c_void_p]
         self.lib.spvc_context_destroy.restype = None
+        self.lib.spvc_context_get_last_error_string.argtypes = [ct.c_void_p]
+        self.lib.spvc_context_get_last_error_string.restype = ct.c_char_p
+        self.lib.spvc_context_parse_spirv.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.POINTER(ct.c_void_p)]
+        self.lib.spvc_context_create_compiler.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int, ct.POINTER(ct.c_void_p)]
+        self.lib.spvc_compiler_create_compiler_options.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        self.lib.spvc_compiler_options_set_uint.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32]
+        self.lib.spvc_compiler_options_set_bool.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint8]
+        self.lib.spvc_compiler_install_compiler_options.argtypes = [ct.c_void_p, ct.c_void_p]
+        self.lib.spvc_compiler_get_type_handle.argtypes = [ct.c_void_p, ct.c_uint32]
+        self.lib.spvc_compiler_get_type_handle.restype = ct.c_void_p
+        self.lib.spvc_compiler_get_declared_struct_member_size.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.POINTER(ct.c_size_t)]
+        self.lib.spvc_compiler_create_shader_resources.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        self.lib.spvc_resources_get_resource_list_for_type.argtypes = [ct.c_void_p, ct.c_int, ct.POINTER(ct.POINTER(Resource)), ct.POINTER(ct.c_size_t)]
+        self.lib.spvc_compiler_build_combined_image_samplers.argtypes = [ct.c_void_p]
+        self.lib.spvc_compiler_get_combined_image_samplers.argtypes = [ct.c_void_p, ct.POINTER(ct.POINTER(Pair)), ct.POINTER(ct.c_size_t)]
+        self.lib.spvc_compiler_get_decoration.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32]
+        self.lib.spvc_compiler_get_decoration.restype = ct.c_uint32
+        self.lib.spvc_compiler_set_name.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_char_p]
+        self.lib.spvc_compiler_set_name.restype = None
+        self.lib.spvc_compiler_compile.argtypes = [ct.c_void_p, ct.POINTER(ct.c_char_p)]
         self.ctx = ct.c_void_p()
         self.request = request
         self.words = (ct.c_uint32 * (len(binary) // 4)).from_buffer_copy(binary)
@@ -70,6 +90,26 @@ class Cross:
         self.check(self.lib.spvc_resources_get_resource_list_for_type(resources, kind, ct.byref(values), ct.byref(count)))
         return values[:count.value]
 
+    def combined_pairs(self, compiler):
+        """Extract deterministic (image, sampler) logical slot pairs without requiring ESSL emission."""
+        lib = self.lib
+        self.check(lib.spvc_compiler_build_combined_image_samplers(compiler))
+        pairs, count = ct.POINTER(Pair)(), ct.c_size_t()
+        self.check(lib.spvc_compiler_get_combined_image_samplers(compiler, ct.byref(pairs), ct.byref(count)))
+
+        def slot(resource):
+            return tuple(lib.spvc_compiler_get_decoration(compiler, resource, key) for key in (SET, BINDING))
+
+        seen = set()
+        result = []
+        for image, sampler in sorted((slot(p.image), slot(p.sampler)) for p in pairs[:count.value]):
+            key = (image, sampler)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(dict(image=list(image), sampler=list(sampler)))
+        return result
+
     def emit(self, compiler, rename):
         lib = self.lib
         resources = ct.c_void_p()
@@ -105,6 +145,8 @@ class Cross:
                     lib.spvc_compiler_set_name(compiler, resource.id, f"{prefix}{loc}".encode())
         data = ct.c_char_p()
         self.check(lib.spvc_compiler_compile(compiler, ct.byref(data)))
+        if not data.value:
+            raise ShaderError("cross", "SPIRV-Cross returned empty GLSL output", self.request.source)
         return data.value.decode().replace("\r\n", "\n"), dict(uniformBlocks=blocks, combinedSamplers=combined)
 
 
@@ -140,7 +182,7 @@ def export_es(tools, cross, manifest, folder):
     if remap != original_map or not source.startswith("#version 300 es\n"):
         raise ShaderError("webgl2", "unstable remap or wrong GLSL profile", request.source)
     # ESSL 300 has no layout(binding=...). The link-time API consumes this explicit map.
-    if re.search(r"\blayout\s*\([^)]*\bbinding\s*=", source) or re.search(r"^#extension ", source, re.M):
+    if re.search(r"\blayout\s*\([^)]*\bbinding\b[^)]*\)", source, re.S) or re.search(r"^\s*#\s*extension\b", source, re.M):
         raise ShaderError("webgl2", "unapproved extension or binding qualifier", request.source)
     source = re.sub(r"^precision \w+ (?:float|int);\n", "", source, flags=re.M)
     source = source.replace("#version 300 es\n", "#version 300 es\nprecision highp float;\nprecision highp int;\n", 1)

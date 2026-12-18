@@ -1,7 +1,10 @@
 """PKG-02/04, EXPORT-01..08: 9-stage offline build pipeline with staging, atomic publish & redacted logs."""
 from __future__ import annotations
 
+import csv
 import datetime
+import io
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -10,21 +13,33 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 from typing import Any
 import zlib
 
-import brotli
+try:
+    import brotli as _brotli_mod  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    _brotli_mod = None
 
+from .baker_bridge import BakerBridgeError, cook_project_bundle_with_nova_baker
 from .crypto import ed25519_public_key, ed25519_sign, sha256_hex
 from .manifest import canonical_json_bytes, compute_separate_digests, validate_manifest
 from .path_safety import PathTraversalError, safe_join, validate_identifier
-from .prewarm import build_pso_prewarm_table
+from .prewarm import (
+    ShaderPackageError,
+    build_default_builtin_prewarm_v2,
+    canonical_json_v2_bytes,
+    validate_pso_prewarm_v2,
+    validate_shader_passes_config,
+)
+from .prewarm_v2 import read_builtin_passes
 from .profiles import (
     FEATURE_PROFILES,
-    PLATFORM_POLICIES,
+    check_project_target,
+    resolve_target_policy,
     ResolveError,
     check_retired_profile,
-    check_retired_target,
     resolve_feature_profile,
 )
 from .templates_engine import render_template_dir
@@ -116,12 +131,17 @@ SECRET_PATTERNS = (
     _KV_UNQUOTED_RE,
 )
 
+_GODOT_LICENSE_FILE = "engine/foundation/upstream/LICENSE-Godot.txt"
+_GODOT_LICENSE_BYTES = (Path(__file__).resolve().parents[3] / _GODOT_LICENSE_FILE).read_bytes()
+if sha256_hex(_GODOT_LICENSE_BYTES.replace(b"\r\n", b"\n")) != "b0435e3b3e4e55238f05f4b306f30524a1b2e20147810d436eaa554fa6855c80":
+    raise RuntimeError("Unexpected Godot Foundation license content")
+
 NOVA_FOUNDATION_LICENSE: dict[str, Any] = {
     "name": "nova_foundation",
     "license": "MIT (Godot Engine)",
     "origin": "in-repo",
-    "licenseFile": "engine/foundation/upstream/LICENSE-Godot.txt",
-    "licenseSha256": "b0435e3b3e4e55238f05f4b306f30524a1b2e20147810d436eaa554fa6855c80",
+    "licenseFile": _GODOT_LICENSE_FILE,
+    "licenseSha256": sha256_hex(_GODOT_LICENSE_BYTES),
     "upstream": "Godot Engine 4.5.1-stable (f62fdbde15035c5576dad93e586201f4d41ef0cb)",
 }
 
@@ -277,29 +297,6 @@ def _run_tool_argv(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: 
     return completed.returncode, completed.stdout.decode("utf-8", errors="replace")
 
 
-def _make_minimal_elf_so(abi: str, build_id: str) -> bytes:
-    """Create a deterministic minimal valid ELF shared object header tagged with the ABI's e_machine."""
-    machine_map = {"arm64-v8a": 0xB7, "armeabi-v7a": 0x28, "x86_64": 0x3E, "x86": 0x03}
-    ei_class = 2 if abi in ("arm64-v8a", "x86_64") else 1
-    e_machine = machine_map[abi]
-    header = bytearray(64)
-    header[0:4] = b"\x7fELF"
-    header[4] = ei_class
-    header[5] = 1  # little-endian
-    header[6] = 1  # EV_CURRENT
-    struct.pack_into("<HHI", header, 16, 3, e_machine, 1)  # ET_DYN, e_machine, EV_CURRENT
-    payload = f"NOVA_ABI={abi};BUILD={build_id}\n".encode("utf-8")
-    return bytes(header) + payload
-
-
-def _make_minimal_wasm(project_name: str, profile: str) -> bytes:
-    """Create a deterministic minimal valid WebAssembly binary module (magic + v1 + custom section)."""
-    name_bytes = b"nova_meta"
-    meta_body = f"{project_name}:{profile}".encode("utf-8")
-    sec_payload = bytes([len(name_bytes)]) + name_bytes + meta_body
-    return b"\x00asm\x01\x00\x00\x00" + bytes([0, len(sec_payload)]) + sec_payload
-
-
 def _default_toolchain_env(extra_paths: list[str] | None = None) -> dict[str, str]:
     mirror = os.environ.get("NOVA_TOOLCHAIN_ROOT")
     root = Path(mirror or "F:/")
@@ -315,6 +312,56 @@ def _default_toolchain_env(extra_paths: list[str] | None = None) -> dict[str, st
     existing = os.environ.get("PATH", "")
     full_path = os.pathsep.join([*path_parts, existing]) if path_parts else existing
     return dict(os.environ, PATH=full_path, PYTHONDONTWRITEBYTECODE="1")
+
+
+def _compile_shader_passes(
+    project_dir: Path, work: Path, target: str, backend: str, build_id: str,
+    passes: list[dict[str, Any]], env: dict[str, str], metal_versions: dict[str, int],
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Use the G06 compiler in isolation and independently validate its entire output before staging."""
+    engine = Path(__file__).resolve().parents[3]
+    builtin_root = engine / "engine/runtime_2d/shaders"
+    work.mkdir()
+    request = work / "project_passes.json"
+    request.write_bytes(canonical_json_v2_bytes({"shaderPasses": passes}))
+    command = [
+        sys.executable, "-B", str(engine / "tools/shader_compiler/compile.py"),
+        "--output", str(work), "build-v2", "--target", target, "--backend", backend,
+        "--build-id", build_id, "--builtin-root", str(builtin_root),
+        "--builtin-passes", str(builtin_root / "builtin_shader_passes.json"),
+        "--project-root", str(project_dir), "--project-passes", str(request),
+    ]
+    try:
+        rc, detail = _run_tool_argv(command, cwd=work, env=env, timeout=900)
+        if rc:
+            raise ShaderPackageError("shader_artifact", f"G06 shader compilation failed: {redact_secrets(detail[-2000:])}")
+        rel = f"shaders/{target}/{backend}/pso_prewarm.json"
+        package = validate_pso_prewarm_v2(
+            safe_join(work, rel).read_bytes(), package_root=work,
+            expected_target=target, expected_backend=backend, expected_build_id=build_id,
+            manifest_rel_path=rel, **metal_versions,
+        )
+        # Recompute the exact orientation/slot/tier expansion from the requested sources.
+        stages = {stage["variantKey"]: stage for stage in package["stages"]}
+        programs = {row["programKey"]: row for row in package["programs"]}
+        pipelines = {row["pipelineKey"]: row for row in package["pipelines"]}
+        expected = set()
+        for origin, rows in (("builtin", read_builtin_passes()), ("project", passes)):
+            for row in rows:
+                for direction in row["orientations"]:
+                    for slots in row["slotCounts"]:
+                        for tier, scene in row["usage"]:
+                            expected.add((origin, row["materialId"], row["passId"], scene, tier, slots, direction))
+        actual = set()
+        for use in package["uses"]:
+            program = programs[pipelines[use[-1]]["programKey"]]
+            actual.add((*use[:-1], stages[program["vs"]]["outputOrientation"]))
+        if actual != expected:
+            raise ShaderPackageError("shader_coverage", "Compiled shader uses differ from builtin or project declarations")
+        paths = {stage["bundlePath"] for stage in package["stages"]}
+        return package, {name: safe_join(work, name).read_bytes() for name in paths}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ShaderPackageError("shader_artifact", f"G06 shader package unavailable: {exc}") from exc
 
 
 def _probe_compiler_version(tool_name: str, env: dict[str, str], cwd: Path) -> str:
@@ -1115,9 +1162,13 @@ def _compute_template_fingerprint(templates_root: Path, target: str) -> str:
     if not tdir.is_dir():
         return ""
     h_items: list[dict[str, str]] = []
-    for fpath in sorted(p for p in tdir.rglob("*") if p.is_file()):
+    files = list(tdir.rglob("*"))
+    if target in NATIVE_TARGETS:
+        files.extend((templates_root / "native").rglob("*"))
+        files.extend((templates_root / "web").glob("runtime2d_nano_aot_*"))
+    for fpath in sorted(p for p in files if p.is_file()):
         h_items.append({
-            "path": fpath.relative_to(tdir).as_posix(),
+            "path": fpath.relative_to(templates_root).as_posix(),
             "sha256": sha256_hex(fpath.read_bytes()),
         })
     return sha256_hex(canonical_json_bytes(h_items))
@@ -1137,18 +1188,93 @@ def _check_publish_disk_space(parent_dir: Path, required_bytes: int) -> None:
         )
 
 
+_NODE_BROTLI_BATCH_JS = r"""
+const zlib = require('node:zlib');
+const fs = require('node:fs');
+const buf = fs.readFileSync(0);
+let off = 0;
+const count = buf.readUInt32LE(off); off += 4;
+const sizes = [];
+const opts = {
+  params: {
+    [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+    [zlib.constants.BROTLI_PARAM_LGWIN]: 22,
+  },
+};
+for (let i = 0; i < count; ++i) {
+  const len = buf.readUInt32LE(off); off += 4;
+  const slice = buf.subarray(off, off + len); off += len;
+  const compressed = zlib.brotliCompressSync(slice, opts);
+  const restored = zlib.brotliDecompressSync(compressed);
+  if (!restored.equals(slice)) {
+    process.stderr.write('brotli_roundtrip_failed\n');
+    process.exit(2);
+  }
+  sizes.push(compressed.length);
+}
+process.stdout.write(JSON.stringify({
+  sizes,
+  version: 'node-zlib-' + (process.versions.brotli || 'unknown'),
+}));
+"""
+
+
+def _brotli_q11_sizes_batch(
+    blobs: list[bytes], env: dict[str, str] | None = None,
+) -> tuple[list[int], str]:
+    """Measure deterministic Brotli (quality=11, lgwin=22) byte lengths with round-trip verification."""
+    if _brotli_mod is not None:
+        sizes: list[int] = []
+        for data in blobs:
+            compressed = _brotli_mod.compress(data, quality=11, lgwin=22)
+            if _brotli_mod.decompress(compressed) != data:
+                raise PipelineError("07_assemble_sign", "brotli_roundtrip_failed", "Brotli q=11 lgwin=22 round-trip mismatch")
+            sizes.append(len(compressed))
+        return sizes, str(getattr(_brotli_mod, "__version__", "unknown"))
+
+    node = shutil.which("node", path=env.get("PATH") if env is not None else None)
+    if not node:
+        raise PipelineError(
+            "07_assemble_sign",
+            "missing_brotli_compressor",
+            "Brotli measurement requires either the Python 'brotli' package or Node.js built-in node:zlib",
+        )
+    parts = [struct.pack("<I", len(blobs))]
+    for data in blobs:
+        parts.append(struct.pack("<I", len(data)))
+        parts.append(data)
+    proc = subprocess.run(
+        [node, "-e", _NODE_BROTLI_BATCH_JS],
+        env=env,
+        input=b"".join(parts),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_text = proc.stderr.decode("utf-8", errors="replace").strip()
+        code = "brotli_roundtrip_failed" if "brotli_roundtrip_failed" in err_text else "missing_brotli_compressor"
+        raise PipelineError("07_assemble_sign", code, f"Node Brotli q=11 lgwin=22 failed: {err_text}")
+    payload = json.loads(proc.stdout.decode("utf-8"))
+    sizes_out = payload.get("sizes")
+    if not isinstance(sizes_out, list) or len(sizes_out) != len(blobs):
+        raise PipelineError("07_assemble_sign", "brotli_roundtrip_failed", "Malformed Node Brotli batch reply")
+    return [int(s) for s in sizes_out], str(payload.get("version", "node-zlib-unknown"))
+
+
 def _brotli_q11_size(data: bytes) -> int:
     """Measure deterministic Brotli (quality=11, lgwin=22) compressed byte length with round-trip verification."""
-    compressed = brotli.compress(data, quality=11, lgwin=22)
-    if brotli.decompress(compressed) != data:
-        raise PipelineError("07_assemble_sign", "brotli_roundtrip_failed", "Brotli q=11 lgwin=22 round-trip mismatch")
-    return len(compressed)
+    sizes, _ = _brotli_q11_sizes_batch([data])
+    return sizes[0]
 
 
 def _compute_web_brotli_budget(
     package_stage: Path,
     artifact_list: list[dict[str, Any]],
     wasm_name: str,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compute honest Brotli (q=11, lgwin=22) sizes for WASM, JS glue/host, and all first-load assets."""
     wasm_raw = 0
@@ -1163,11 +1289,13 @@ def _compute_web_brotli_budget(
     subpkg_br = 0
     files: list[dict[str, Any]] = []
 
-    for art in sorted(artifact_list, key=lambda a: a["path"]):
+    ordered_arts = sorted(artifact_list, key=lambda a: a["path"])
+    raw_blobs = [(package_stage / str(art["path"])).read_bytes() for art in ordered_arts]
+    br_sizes, brotli_version = _brotli_q11_sizes_batch(raw_blobs, env)
+
+    for art, raw, br_len in zip(ordered_arts, raw_blobs, br_sizes):
         rel = str(art["path"])
-        raw = (package_stage / rel).read_bytes()
         raw_len = len(raw)
-        br_len = _brotli_q11_size(raw)
         low = rel.lower()
         if rel == wasm_name or low.endswith(".wasm"):
             cat = "wasm"
@@ -1200,7 +1328,7 @@ def _compute_web_brotli_budget(
         "brotliParams": {
             "quality": 11,
             "lgwin": 22,
-            "brotliVersion": str(getattr(brotli, "__version__", "unknown")),
+            "brotliVersion": brotli_version,
         },
         "wasmRawBytes": wasm_raw,
         "wasmBrotliBytes": wasm_br,
@@ -1217,6 +1345,96 @@ def _compute_web_brotli_budget(
         "excludesManifestSelf": True,
         "files": files,
     }
+
+
+def _frozen_locale_template_vars(package: Path, assets: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Generate the Nano AOT key union from the same cooked CSVs consumed by the Web host."""
+    text_sizes: dict[bytes, int] = {}
+    for asset_key in ("localeZhHans", "localeEnUs", "localeZhHant"):
+        entry = assets.get(asset_key)
+        if entry is None:
+            continue
+        path = entry["path"]
+        payload = safe_join(package, path, label="locale CSV").read_bytes()
+        if sha256_hex(payload) != entry["sha256"]:
+            raise PipelineError("04_cook_assets", "source_changed", f"Locale changed during export: {path}")
+        try:
+            # StringTable skips blank records and accepts both headerless files and key,text headers.
+            rows = csv.reader(io.StringIO(payload.decode("utf-8-sig"), newline=None), strict=True)
+            first = True
+            for row in rows:
+                if not row:
+                    continue
+                header = first and row[:2] == ["key", "text"]
+                first = False
+                if header:
+                    continue
+                key = row[0].encode("utf-8")
+                if not re.fullmatch(rb"[A-Za-z0-9._:\-\x80-\xff]{1,96}", key):
+                    raise ValueError(f"invalid key on line {rows.line_num}")
+                if not 2 <= len(row) <= 4 or "\x00" in row[1]:
+                    raise ValueError(f"invalid text record on line {rows.line_num}")
+                size = len(row[1].encode("utf-8"))
+                if size > 1024:
+                    raise ValueError(f"text exceeds 1024 bytes on line {rows.line_num}")
+                # Missing translations may fall back to the key itself.
+                text_sizes[key] = max(text_sizes.get(key, len(key)), size)
+                if len(text_sizes) > 256:
+                    raise ValueError("Nano AOT locale table exceeds 256 unique keys")
+        except (csv.Error, ValueError) as exc:
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Locale '{path}': {exc}") from exc
+    # Each key and its longest translation are separate NUL-terminated UTF-8 strings.
+    size_bytes = sum(len(key) + size + 2 for key, size in text_sizes.items())
+    return {
+        "FROZEN_LOCALE_KEYS_INIT": "".join(
+            '"' + "".join(f"\\x{b:02X}" for b in key) + '",' for key in sorted(text_sizes)
+        ),
+        "FROZEN_LOCALE_BUFFER_BYTES": str(max(1, size_bytes)),
+    }
+
+
+def _web_project_path(path: Any, suffix: str = "") -> bool:
+    """Only accept literal project paths whose URL and VFS identities agree."""
+    return (
+        isinstance(path, str) and path.lower().endswith(suffix)
+        and not re.search(r"[\\:%?#\x00-\x1f\x7f]", path)
+        and all(part not in ("", ".", "..") for part in path.split("/"))
+    )
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON constant {token}")
+
+
+def _validate_atlas_manifest(name: str, atlas: Any, png_sizes: dict[str, tuple[int, int]]) -> None:
+    """Check the same atlas references and integer bounds as the Web host before signing."""
+    def invalid(reason: str) -> PipelineError:
+        return PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Atlas '{name}': {reason}")
+
+    if not _web_project_path(name, ".json"):
+        raise invalid("invalid project path")
+    version = atlas.get("schemaVersion") if isinstance(atlas, dict) else None
+    if type(version) is not int or version != 1:
+        raise invalid("expected schemaVersion 1")
+    textures = atlas.get("textures")
+    if not isinstance(textures, list) or not 1 <= len(textures) <= 64:
+        raise invalid("textures must contain 1..64 entries")
+    seen_ids: set[int] = set()
+    for index, texture in enumerate(textures):
+        if not isinstance(texture, dict):
+            raise invalid(f"textures[{index}] must be an object")
+        asset_id = texture.get("textureAssetId")
+        if type(asset_id) is not int or not 1 <= asset_id <= (1 << 53) - 1 or asset_id in seen_ids:
+            raise invalid(f"textures[{index}].textureAssetId must be a unique positive safe integer")
+        seen_ids.add(asset_id)
+        path = texture.get("path")
+        if not _web_project_path(path, ".png") or path not in png_sizes:
+            raise invalid(f"textures[{index}].path must reference a PNG listed in requiredProjectFiles")
+        size = texture.get("width"), texture.get("height")
+        if any(type(n) is not int or not 1 <= n <= 4096 for n in size) or size != png_sizes[path]:
+            raise invalid(f"textures[{index}] expects dimensions in 1..4096 matching '{path}' {png_sizes[path]}")
+        if not isinstance(texture.get("premultiplied", False), bool):
+            raise invalid(f"textures[{index}].premultiplied must be boolean")
 
 
 def _cook_runtime2d_assets(
@@ -1252,6 +1470,19 @@ def _cook_runtime2d_assets(
             raise PipelineError("04_cook_assets", err_code, f"{label} '{name}' must not be empty")
         return text
 
+    r2d_raw = project_cfg.get("runtime2d", {})
+    if not isinstance(r2d_raw, dict):
+        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "'runtime2d' config must be a JSON object")
+    atlas_rel = r2d_raw.get("atlasManifestJson")
+    if "atlasManifestJson" in r2d_raw and (
+        not _web_project_path(atlas_rel, ".json") or atlas_rel not in deps
+    ):
+        raise PipelineError(
+            "04_cook_assets", "invalid_runtime2d_assets",
+            "runtime2d.atlasManifestJson must reference a JSON file listed in requiredProjectFiles",
+        )
+    atlas = None
+
     # Validate any declared JSON data/level files in requiredProjectFiles (reject empty/corrupt JSON).
     for dep_name in sorted(deps):
         if dep_name.lower().endswith(".json"):
@@ -1259,8 +1490,13 @@ def _cook_runtime2d_assets(
                 dep_name, read_dep_bytes(dep_name), err_code="invalid_runtime2d_assets", label="JSON asset"
             )
             try:
-                parsed = json.loads(raw_json)
-            except json.JSONDecodeError as exc:
+                parsed = json.loads(
+                    raw_json, parse_constant=_reject_json_constant,
+                    object_pairs_hook=_reject_duplicate_json_keys if dep_name == atlas_rel else None,
+                )
+                if dep_name == atlas_rel:
+                    atlas = parsed
+            except ValueError as exc:
                 raise PipelineError(
                     "04_cook_assets", "invalid_runtime2d_assets", f"Malformed JSON asset '{dep_name}': {exc}"
                 ) from exc
@@ -1300,9 +1536,6 @@ def _cook_runtime2d_assets(
     decode_non_empty_utf8(rcss_rel, rcss_bytes, err_code="missing_or_empty_layout", label="UI RCSS stylesheet")
 
     # Simulation mode & runtime2d viewport/scene metadata (C22-01: explicit script-driven only, zero default-sandbox fallback).
-    r2d_raw = project_cfg.get("runtime2d", {})
-    if not isinstance(r2d_raw, dict):
-        raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "'runtime2d' config must be a JSON object")
     sim_mode = _resolve_web_simulation_mode(project_cfg)
 
     # Validate explicit entryScript strictly (zero lexicographic .das fallback, must live in requiredProjectFiles & export on_step).
@@ -1359,7 +1592,7 @@ def _cook_runtime2d_assets(
             "refusing to fall back to default sandbox",
         )
 
-    # Optional localization CSV overrides (zh-Hans / en-US / zh-Hant).
+    # Optional localization CSV overrides (zh-Hans / en-US / zh-Hant + any additional BCP-47 locales).
     loc_cfg = project_cfg.get("locales", {})
     if not isinstance(loc_cfg, dict):
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "'locales' must be a JSON object")
@@ -1369,6 +1602,7 @@ def _cook_runtime2d_assets(
         ("localeZhHant", "zh-Hant", "content/locales/zh-Hant.csv", "zh-hant.csv"),
     )
     locale_payloads: list[tuple[str, str, bytes]] = []
+    handled_locale_tags: set[str] = set()
     for asset_key, tag, out_rel, suffix in locale_specs:
         loc_rel = loc_cfg.get(tag) or next((n for n in sorted(deps) if n.lower().endswith(suffix)), None)
         if loc_rel is not None:
@@ -1389,6 +1623,34 @@ def _cook_runtime2d_assets(
                     f"Locale CSV '{loc_rel}' must contain comma-separated header and entries",
                 )
             locale_payloads.append((asset_key, out_rel, loc_bytes))
+            handled_locale_tags.add(tag)
+
+    for tag in sorted(loc_cfg):
+        if tag in handled_locale_tags:
+            continue
+        try:
+            safe_tag = validate_identifier(str(tag), label="locale tag")
+        except PathTraversalError as exc:
+            raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", str(exc)) from exc
+        loc_rel = loc_cfg[tag]
+        if not isinstance(loc_rel, str) or loc_rel not in deps:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"Locale '{safe_tag}' file '{loc_rel}' must be listed in requiredProjectFiles",
+            )
+        loc_bytes = read_dep_bytes(loc_rel)
+        loc_text = decode_non_empty_utf8(
+            loc_rel, loc_bytes, err_code="invalid_runtime2d_assets", label=f"Locale CSV ({safe_tag})"
+        )
+        if "," not in loc_text:
+            raise PipelineError(
+                "04_cook_assets",
+                "invalid_runtime2d_assets",
+                f"Locale CSV '{loc_rel}' must contain comma-separated header and entries",
+            )
+        locale_payloads.append((f"locale:{safe_tag}", f"content/locales/{safe_tag}.csv", loc_bytes))
+        handled_locale_tags.add(safe_tag)
 
     # Optional external sprite PNG (primary sprite sheet + any extra .png assets in requiredProjectFiles).
     # C12-01: Full PNG chunk/CRC-32/IHDR/IEND/zlib/unfilter validation (rejects 24B truncated & missing-IEND PNGs).
@@ -1404,11 +1666,12 @@ def _cook_runtime2d_assets(
         sprite_bytes = read_dep_bytes(sprite_rel)
         _validate_png_bytes(sprite_bytes, sprite_rel)
 
+    png_sizes: dict[str, tuple[int, int]] = {}
     extra_png_payloads: list[tuple[str, str, bytes]] = []
     for dep_name in sorted(deps):
         if dep_name.lower().endswith(".png"):
             png_bytes = read_dep_bytes(dep_name)
-            _validate_png_bytes(png_bytes, dep_name)
+            png_sizes[dep_name] = _validate_png_bytes(png_bytes, dep_name)
             extra_png_payloads.append((f"png:{dep_name}", f"content/{dep_name}", png_bytes))
 
     # Optional data-driven VFX emitter JSON (animation clip JSON retired under ADR-0020).
@@ -1433,26 +1696,39 @@ def _cook_runtime2d_assets(
             raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"vfxJson '{vfx_rel}' must be a non-empty JSON object")
 
     extra_data_payloads: list[tuple[str, str, bytes]] = []
+    extra_ui_bytes = 0
     for dep_name in sorted(deps):
         low_dep = dep_name.lower()
         if low_dep.endswith(".json"):
             extra_data_payloads.append((f"json:{dep_name}", f"content/{dep_name}", read_dep_bytes(dep_name)))
-        elif low_dep.endswith(".rml") and dep_name != rml_rel:
-            rml_extra = read_dep_bytes(dep_name)
-            rml_extra_txt = decode_non_empty_utf8(
-                dep_name, rml_extra, err_code="missing_or_empty_layout", label="Extra UI RML"
+        elif low_dep.endswith((".rml", ".rcss")) and dep_name not in (rml_rel, rcss_rel):
+            # UI VFS keys are exact, case-sensitive paths, bounded by UiFixedText<128>.
+            if (not _web_project_path(dep_name) or not dep_name.endswith((".rml", ".rcss"))
+                    or len(dep_name.encode("utf-8")) >= 128):
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Invalid UI path: {dep_name!r}")
+            kind = dep_name.rsplit(".", 1)[1]
+            payload = read_dep_bytes(dep_name)
+            extra_ui_bytes += len(payload)
+            if extra_ui_bytes > 16 * 1024 * 1024 or b"\x00" in payload:
+                raise PipelineError(
+                    "04_cook_assets", "invalid_runtime2d_assets",
+                    f"Extra UI '{dep_name}' contains NUL or exceeds the cumulative 16 MiB limit",
+                )
+            text = decode_non_empty_utf8(
+                dep_name, payload, err_code="missing_or_empty_layout", label=f"Extra UI {kind.upper()}"
             )
-            if "<rml" not in rml_extra_txt.lower() or "<body" not in rml_extra_txt.lower():
+            if kind == "rml" and ("<rml" not in text.lower() or "<body" not in text.lower()):
                 raise PipelineError(
                     "04_cook_assets",
                     "missing_or_empty_layout",
                     f"Extra UI RML '{dep_name}' must contain valid <rml> and <body> elements",
                 )
-            extra_data_payloads.append((f"rml:{dep_name}", f"content/{dep_name}", rml_extra))
-        elif low_dep.endswith(".rcss") and dep_name != rcss_rel:
-            rcss_extra = read_dep_bytes(dep_name)
-            decode_non_empty_utf8(dep_name, rcss_extra, err_code="missing_or_empty_layout", label="Extra UI RCSS")
-            extra_data_payloads.append((f"rcss:{dep_name}", f"content/{dep_name}", rcss_extra))
+            extra_data_payloads.append((f"{kind}:{dep_name}", f"content/{dep_name}", payload))
+        elif low_dep.endswith((".ttf", ".otf", ".woff2", ".woff")):
+            font_bytes = read_dep_bytes(dep_name)
+            if not font_bytes:
+                raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", f"Font asset '{dep_name}' must not be empty")
+            extra_data_payloads.append((f"font:{dep_name}", f"content/{dep_name}", font_bytes))
 
     # Runtime2D viewport & initial scene metadata.
     initial_level = r2d_raw.get("initialLevelId", 1)
@@ -1468,7 +1744,8 @@ def _cook_runtime2d_assets(
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.height must be int in 64..4096")
     if not initial_scene.strip() or len(initial_scene) > 47:
         raise PipelineError("04_cook_assets", "invalid_runtime2d_assets", "runtime2d.initialSceneName must be 1..47 chars")
-    if initial_locale not in ("zh-Hans", "en-US", "zh-Hant"):
+    allowed_initial_locales = {"zh-Hans", "en-US", "zh-Hant", "en", "zh", "de", "fr", "es", "ja", "ko", "pt"} | handled_locale_tags
+    if initial_locale not in allowed_initial_locales:
         raise PipelineError(
             "04_cook_assets", "invalid_runtime2d_assets", f"Unsupported runtime2d.initialLocale '{initial_locale}'"
         )
@@ -1482,6 +1759,9 @@ def _cook_runtime2d_assets(
         "simulationMode": sim_mode,
         "entryScript": script_rel,
     }
+    if atlas_rel is not None:
+        _validate_atlas_manifest(atlas_rel, atlas, png_sizes)
+        r2d_meta["atlasManifestJson"] = atlas_rel
     if web_script_profile == "nano-aot" and script_bytes is not None and script_rel is not None:
         r2d_meta["webScriptProfile"] = "nano-aot"
         r2d_meta["aotScriptSource"] = {
@@ -1524,7 +1804,7 @@ def _resolve_runtime2d_deps(
     enable_dascript: bool = True,
     web_script_profile: str = "interpreter",
 ) -> dict[str, Path]:
-    """Resolve locked RmlUi and optional daScript (interpreter or Nano AOT) paths for Web runtime-2d builds."""
+    """Resolve runtime dependencies without using WASM archives for native builds."""
     base = Path("C:/AA/.temp/NovaEngine")
     rmlui = Path(env.get("RMLUI_SOURCE_DIR") or (base / "deps/rmlui-58c75153")).resolve()
     if not (rmlui / "CMakeLists.txt").is_file():
@@ -1537,6 +1817,11 @@ def _resolve_runtime2d_deps(
             raise PipelineError("06_compile_link", "missing_runtime2d_dependency", f"Missing DASCRIPT_DIR: {dascript}")
         deps["dascript"] = dascript
 
+    if target in NATIVE_TARGETS:
+        host_exe = Path(env.get("NOVA_DASLANG_HOST", "")).resolve()
+        if not host_exe.is_file():
+            raise PipelineError("06_compile_link", "missing_runtime2d_dependency", "Missing NOVA_DASLANG_HOST")
+        deps["das_host_exe"] = host_exe
     if target == "web":
         if web_script_profile == "nano-aot":
             host_exe = Path(
@@ -1573,10 +1858,6 @@ def _describe_delivery(
     payload = None
     if compiled_entry is not None:
         kind = "web_wasm"
-    elif target == "web":
-        payload = "wasm_metadata"
-    elif target == "android":
-        payload = "elf_header"
     if runtime_mode == "runtime-2d":
         desc: dict[str, Any] = {
             "kind": kind,
@@ -1614,9 +1895,55 @@ def _classify_artifact_role(rel_path: str) -> str:
     low = rel_path.lower()
     if low.startswith("content/") or low.startswith("subpackages/"):
         return "logic_content"
-    if low in ("pso_prewarm.json", "headers.json", "project.config.json", "module.json5"):
+    if low.startswith("shaders/") or low in ("pso_prewarm.json", "headers.json", "project.config.json", "module.json5"):
         return "derived"
     return "shell"
+
+
+NATIVE_TARGETS = ("android", "windows", "ios")
+
+
+def resolve_release_lock(
+    lock: Path, pin: str, inventory_path: Path, *,
+    target: str, profile: str, backend: str, abi: str,
+    execution_env: dict[str, str] | None = None, runtime: bool = False,
+    web_script_profile: str = "interpreter",
+) -> tuple[dict[str, Any], dict[str, int], dict[str, str]]:
+    """Re-measure the approved installation before export or independent package validation."""
+    from .toolchain_lock import (
+        ToolchainLockError, load_inventory, verified_build_environment, verify_toolchain_lock,
+    )
+    try:
+        inventory = load_inventory(inventory_path)
+        identity = verify_toolchain_lock(
+            lock, pin, inventory, target=target, backend_type=backend, profile=profile,
+            abi=abi, configuration="Release",
+        )
+        versions: dict[str, int] = {}
+        environment: dict[str, str] = {}
+        if execution_env is not None:
+            environment = verified_build_environment(
+                inventory, execution_env, runtime=runtime, web_script_profile=web_script_profile,
+            )
+        if target == "ios":
+            for arg, key, value in (
+                ("expected_min_ios", "NOVA_IOS_MIN_VERSION", inventory["minimumOS"]),
+                ("expected_msl", "NOVA_MSL_VERSION", inventory["platform"]["msl"]),
+            ):
+                if not re.fullmatch(r"[1-9][0-9]{0,4}\.(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2}))?", value):
+                    raise ToolchainLockError(f"Invalid packed version for {key}: {value}")
+                major, minor, patch = [int(x) for x in (value.split(".") + ["0"])[:3]]
+                if major > 65535 or minor > 255 or patch > 255:
+                    raise ToolchainLockError(f"Out of range version for {key}: {value}")
+                if arg == "expected_msl" and (minor > 99 or patch):
+                    raise ToolchainLockError("MSL requires major.minor with zero patch")
+                versions[arg] = major << 16 | minor << 8 | patch
+                if environment.get(key) and environment[key] != value:
+                    raise ToolchainLockError(f"{key}: expected {value}, got {environment[key]}")
+                environment[key] = value
+        return identity, versions, environment
+    except (OSError, ToolchainLockError) as exc:
+        raise PipelineError("01_validate_config", "invalid_toolchain_lock", str(exc)) from exc
 
 
 def _check_runtime_mode(requested: Any, target: str) -> None:
@@ -1633,11 +1960,11 @@ def _check_runtime_mode(requested: Any, target: str) -> None:
             f"Unknown runtime mode '{requested}' (expected 'runtime-2d')",
             {"runtimeMode": requested, "target": target},
         )
-    if requested == "runtime-2d" and target != "web":
+    if requested == "runtime-2d" and target not in ("web", *NATIVE_TARGETS):
         raise PipelineError(
             "01_validate_config", "unsupported_runtime2d_target",
-            f"Runtime-2D delivery mode supports only the 'web' target under ADR-0020 (got '{target}')",
-            {"target": target, "supportedTargets": ["web"]},
+            f"Runtime-2D delivery is not available for {target}",
+            {"target": target, "supportedTargets": ["web", *NATIVE_TARGETS]},
         )
 
 
@@ -1673,11 +2000,16 @@ def run_export_pipeline(
     profile: str,
     out_dir: Path,
     templates_root: Path,
+    backend: str | None = None,
+    native_package_dir: Path | None = None,
+    toolchain_lock: Path | None = None,
+    toolchain_sha256: str | None = None,
+    toolchain_inventory: Path | None = None,
     overlay_dir: Path | None = None,
     signing_key_path: Path | None = None,
     compile_native: bool = False,
     runtime_mode: str | None = None,
-    web_script_profile: str = "interpreter",
+    web_script_profile: str | None = None,
     fail_at_stage: str | None = None,
     injected_link_symbols: list[str] | None = None,
     stage_logs_dir: Path | None = None,
@@ -1688,52 +2020,146 @@ def run_export_pipeline(
     # Reject retired ADR-0020 targets/profiles and unsupported requests BEFORE creating staging,
     # touching previous outputs, or probing tools.
     try:
-        check_retired_target(target)
+        policy = resolve_target_policy(target, backend)
         check_retired_profile(profile)
     except ResolveError as exc:
         raise PipelineError("01_validate_config", exc.code, exc.message, exc.details) from exc
-    if target not in PLATFORM_POLICIES:
-        raise PipelineError("01_validate_config", "unknown_target", f"Unknown export target '{target}'", {"target": target})
     if profile not in FEATURE_PROFILES:
         raise PipelineError("01_validate_config", "unknown_profile", f"Unknown FeatureProfile '{profile}'", {"profile": profile})
+    if target not in FEATURE_PROFILES[profile]["supportedTargets"]:
+        raise PipelineError(
+            "01_validate_config", "empty_target_profile_intersection",
+            f"Profile {profile} is not valid for {target}", {"target": target, "profile": profile},
+        )
+    if native_package_dir is not None:
+        if target not in NATIVE_TARGETS or native_package_dir.exists() or native_package_dir.is_symlink():
+            raise PipelineError(
+                "01_validate_config", "invalid_native_package_dir",
+                "Native generation requires an unused directory and a native target", {"target": target},
+            )
+        native_package_dir = native_package_dir.resolve()
     _check_runtime_mode(runtime_mode, target)
-    if web_script_profile not in WEB_SCRIPT_PROFILES:
+    if web_script_profile is not None and web_script_profile not in WEB_SCRIPT_PROFILES:
         raise PipelineError(
             "01_validate_config", "unknown_web_script_profile",
             f"Unknown --web-script-profile '{web_script_profile}' (expected one of {', '.join(WEB_SCRIPT_PROFILES)})",
             {"webScriptProfile": web_script_profile, "target": target},
         )
-    if web_script_profile != "interpreter" and target != "web":
+    if web_script_profile is not None and target != "web":
         raise PipelineError(
             "01_validate_config", "unsupported_web_script_profile",
             f"--web-script-profile '{web_script_profile}' requires --target web and --runtime-mode runtime-2d "
             f"(got target='{target}', runtimeMode='{runtime_mode}')",
             {"webScriptProfile": web_script_profile, "target": target, "runtimeMode": runtime_mode},
         )
+    web_script_profile = web_script_profile or "interpreter"
     if compile_native and target != "web":
         raise PipelineError(
             "01_validate_config", "unsupported_compile_target",
             f"No --compile-native implementation for {target}. Omit this flag for a template-only export.",
             {"target": target, "supportedTargets": ["web"]},
         )
+    toolchain_identity: dict[str, Any] = {}
+    metal_versions: dict[str, int] = {}
+    env = _default_toolchain_env() if target == "web" else dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+    def check_execution_lock():
+        return resolve_release_lock(
+            toolchain_lock, toolchain_sha256, toolchain_inventory, target=target, profile=profile,
+            backend=policy["gpuBackend"], abi=policy["abis"][0], execution_env=env,
+            runtime=compile_native or native_package_dir is not None, web_script_profile=web_script_profile,
+        )
+    if any(value is not None for value in (toolchain_lock, toolchain_sha256, toolchain_inventory)):
+        if not (toolchain_lock and toolchain_sha256 and toolchain_inventory) or len(policy["abis"]) != 1:
+            raise PipelineError(
+                "01_validate_config", "invalid_toolchain_lock",
+                "Specify --toolchain-lock, --toolchain-sha256 and --toolchain-inventory for one ABI",
+            )
+        toolchain_identity, metal_versions, env = check_execution_lock()
+    # Reject symlinked or non-directory publish targets BEFORE resolving or touching disk.
+    raw_out_dir = Path(out_dir)
+    if raw_out_dir.is_symlink():
+        raise PipelineError(
+            "01_validate_config",
+            "output_symlink_rejected",
+            f"Output directory '{raw_out_dir}' must not be a symlink",
+        )
+    if raw_out_dir.exists() and not raw_out_dir.is_dir():
+        raise PipelineError(
+            "01_validate_config",
+            "output_not_directory",
+            f"Output path '{raw_out_dir}' exists and is not a directory",
+        )
     # Resolve optional destinations once, before recovery can change their targets.
-    out_dir = out_dir.resolve()
+    out_dir = raw_out_dir.resolve()
     backup_dir = out_dir.parent / f".nova_prev_{out_dir.name}"
     staging_parent = out_dir.parent / f".nova_staging_{out_dir.name}"
+    if backup_dir.is_symlink() or staging_parent.is_symlink():
+        raise PipelineError(
+            "01_validate_config",
+            "staging_symlink_rejected",
+            f"Staging/backup directory for '{out_dir}' must not be a symlink",
+        )
     resolved_stage_logs_dir = stage_logs_dir.resolve() if stage_logs_dir is not None else None
     resolved_cache_dir = Path(cache_dir).resolve() if cache_dir is not None else None
+    resolved_project_dir = Path(project_dir).resolve()
+    resolved_templates_root = Path(templates_root).resolve()
+    resolved_overlay_dir = Path(overlay_dir).resolve() if overlay_dir is not None else None
     _check_publish_directories(
         output=out_dir, staging=staging_parent, backup=backup_dir,
-        logs=resolved_stage_logs_dir, cache=resolved_cache_dir,
+        logs=resolved_stage_logs_dir, cache=resolved_cache_dir, native=native_package_dir,
     )
-    _restore_interrupted_publish(out_dir, backup_dir)
+    # Never allow output/staging/backup/logs/cache to equal or contain project_dir or templates_root
+    # (which would wipe source files during publish/cleanup), while allowing a strict subdirectory
+    # like --project proj --out proj/dist.
+    for dest_name, dest_path in (
+        ("output", out_dir),
+        ("staging", staging_parent),
+        ("backup", backup_dir),
+        ("logs", resolved_stage_logs_dir),
+        ("cache", resolved_cache_dir),
+    ):
+        if dest_path is None:
+            continue
+        norm_dest = Path(os.path.normcase(os.path.realpath(dest_path)))
+        for src_name, src_path in (("project", resolved_project_dir), ("templates", resolved_templates_root)):
+            norm_src = Path(os.path.normcase(os.path.realpath(src_path)))
+            if norm_src == norm_dest or norm_src.is_relative_to(norm_dest):
+                raise PipelineError(
+                    "01_validate_config",
+                    f"{dest_name}_dir_overlaps_{src_name}",
+                    f"{dest_name} directory '{dest_path}' must not equal or contain {src_name} directory '{src_path}'",
+                )
+    if resolved_overlay_dir is not None:
+        # overlay_dir may intentionally equal out_dir (re-export preserving overlays) or live under project_dir,
+        # but must never overlap staging/backup/logs/cache.
+        _check_publish_directories(
+            overlay=resolved_overlay_dir,
+            staging=staging_parent,
+            backup=backup_dir,
+            logs=resolved_stage_logs_dir,
+            cache=resolved_cache_dir,
+        )
+    if native_package_dir is not None:
+        for source in (resolved_templates_root, resolved_project_dir, resolved_overlay_dir):
+            if source is not None:
+                _check_publish_directories(source=source, native=native_package_dir)
 
     # An explicit CLI mode must not mask a retired mode in the project manifest.
-    project_dir = project_dir.resolve()
+    project_dir = resolved_project_dir
     project_cfg = _load_project_config(project_dir)
     _check_runtime_mode(project_cfg.get("runtimeMode"), target)
-    runtime_mode = "runtime-2d" if target == "web" else None
-    templates_root = templates_root.resolve()
+    try:
+        check_project_target(project_cfg, target, profile, policy)
+    except ResolveError as exc:
+        raise PipelineError("01_validate_config", exc.code, exc.message, exc.details) from exc
+    if target == "web" or native_package_dir is not None:
+        runtime_mode = "runtime-2d"
+    else:
+        runtime_mode = runtime_mode or project_cfg.get("runtimeMode")
+    script_mode = "nano-aot" if runtime_mode and target in NATIVE_TARGETS else web_script_profile
+    _restore_interrupted_publish(out_dir, backup_dir)
+    templates_root = resolved_templates_root
     out_dir.parent.mkdir(parents=True, exist_ok=True)
 
     # Isolated staging directory: NEVER writes half-built packages to out_dir!
@@ -1755,7 +2181,6 @@ def run_export_pipeline(
         signing_seed = bytes.fromhex(seed_hex)
         signing_key_id = int(key_data.get("keyId", 1))
 
-    env = _default_toolchain_env()
     stage_records: list[dict[str, Any]] = []
 
     def _record_stage(stage_name: str, inputs: dict[str, Any], log_lines: list[str]) -> None:
@@ -1790,6 +2215,17 @@ def run_export_pipeline(
                 raise PipelineError(
                     "01_validate_config", "invalid_project_config", f"Invalid gameId '{game_id}': trailing dot or >63B rejected"
                 )
+            # A path-safe identifier is not necessarily a valid Runtime2D identity.
+            # Keep the original identity intact. Substitution would change saves and diagnostics.
+            if (compile_native or native_package_dir is not None) and (
+                not isinstance(project_cfg.get("gameId"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,47}", game_id)
+            ):
+                raise PipelineError(
+                    "01_validate_config", "invalid_project_config",
+                    "Compiled Web Runtime2D requires gameId to match [A-Za-z0-9_-]{1,47}",
+                    {"field": "gameId", "target": target},
+                )
         raw_req_deps = project_cfg.get("requiredProjectFiles", [])
         if not isinstance(raw_req_deps, list):
             raise PipelineError("01_validate_config", "invalid_project_config", "'requiredProjectFiles' must be an array")
@@ -1819,9 +2255,6 @@ def run_export_pipeline(
                 f"Missing required project dependencies: {', '.join(missing_deps)}",
                 {"missingDependencies": missing_deps},
             )
-        policy = PLATFORM_POLICIES.get(target)
-        if policy is None:
-            raise PipelineError("01_validate_config", "unknown_target", f"Unknown target '{target}'")
         _record_stage(
             "01_validate_config",
             {"projectName": project_name, "target": target, "profile": profile, "policyVersion": policy["policyVersion"]},
@@ -1830,17 +2263,17 @@ def run_export_pipeline(
 
         # ---- Stage 2: Resolve FeatureProfile dependency DAG ----
         try:
-            resolved = resolve_feature_profile(target, profile, project_cfg)
+            resolved = resolve_feature_profile(target, profile, project_cfg, backend=backend)
         except ResolveError as exc:
             raise PipelineError("02_resolve_profile", exc.code, exc.message, exc.details) from exc
         if runtime_mode == "runtime-2d":
-            req_rhi = "rhi_webgl2"
+            req_rhi = policy["rhiModule"]
             if req_rhi not in resolved["enabledModules"]:
                 raise PipelineError(
                     "02_resolve_profile",
                     "runtime2d_missing_rhi",
                     f"{runtime_mode} delivery for '{target}' requires module '{req_rhi}' "
-                    f"(profile '{profile}' strips/forbids it; use e.g. 'release-2d-web-source', 'release-2d-web-static', or 'dev-desktop')",
+                    f"(profile '{profile}' strips/forbids it)",
                     {"target": target, "profile": profile, "requiredModule": req_rhi},
                 )
         _record_stage(
@@ -1888,8 +2321,13 @@ def run_export_pipeline(
             **({"gameId": game_id} if runtime_mode == "runtime-2d" else {}),
             "target": target,
             "profile": profile,
+            "backendType": policy["gpuBackend"],
+            "abis": policy["abis"],
+            **toolchain_identity,
             "compileNative": bool(compile_native),
+            **({"nativeBuildInputs": True} if native_package_dir is not None else {}),
             "templateDigest": template_digest,
+            **({"shaderPasses": project_cfg["shaderPasses"]} if project_cfg.get("shaderPasses") else {}),
             **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
             **({"webScriptProfile": web_script_profile} if web_script_profile != "interpreter" else {}),
             "schemaHash": schema_hash,
@@ -1924,21 +2362,92 @@ def run_export_pipeline(
         _validate_subpackage_closure(project_cfg)
 
         gpu_backend = resolved["capabilityTable"]["gpuBackend"]
-        try:
-            prewarm = build_pso_prewarm_table(
-                project_config=project_cfg,
-                target=target,
-                gpu_backend=gpu_backend,
-                build_id=build_id,
-            )
-        except ResolveError as exc:
-            raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
-
-        (package_stage / "pso_prewarm.json").write_text(
-            json.dumps(prewarm, indent=2, sort_keys=True), encoding="utf-8", newline="\n"
+        prewarm_v2_rel: str | None = None
+        prewarm_v2_sha = ""
+        prewarm_summary: dict[str, Any] | None = None
+        # A metadata-only template has no device library. Never fabricate an empty Metal/DXIL package.
+        defer_library = (
+            target in ("ios", "macos", "windows") and native_package_dir is None
+            and not any(key in project_cfg for key in (
+                "shaderPasses", "shaderPackageV2", "shaderVariants", "requiredShaderVariants",
+            ))
         )
+        if gpu_backend != "None" and not defer_library:
+            try:
+                validated_passes = validate_shader_passes_config(
+                    project_cfg,
+                    project_dir=project_dir,
+                    target=target,
+                    backend_type=gpu_backend,
+                    build_id=build_id,
+                )
+                if "shaderPackageV2" in project_cfg:
+                    raise ShaderPackageError(
+                        "shader_schema", "Precompiled project payloads cannot replace the engine shader package",
+                        target=target, backend_type=gpu_backend, build_id=build_id, field="shaderPackageV2",
+                    )
+                if gpu_backend == "Metal" and not metal_versions:
+                    raise ShaderPackageError(
+                        "shader_target", "A Metal library requires locked iOS and MSL versions",
+                        target=target, backend_type=gpu_backend, build_id=build_id,
+                    )
+                if validated_passes or gpu_backend in ("D3D12", "Metal"):
+                    # The executable consumes only the two built-in vertex layouts and
+                    # their ten PSOs. Do not sign a game the renderer cannot mount.
+                    if web_game:
+                        raise ShaderPackageError(
+                            "shader_coverage",
+                            "Compiled Web Runtime2D does not support project shaderPasses",
+                            target=target, backend_type=gpu_backend, build_id=build_id, field="shaderPasses",
+                        )
+                    prewarm_v2_obj, nvsh_files = _compile_shader_passes(
+                        project_dir, staging_parent / "shader_work", target, gpu_backend, build_id, validated_passes, env,
+                        metal_versions,
+                    )
+                else:
+                    prewarm_v2_obj, nvsh_files = build_default_builtin_prewarm_v2(
+                        target=target,
+                        backend_type=gpu_backend,
+                        build_id=build_id,
+                    )
+            except (ResolveError, PathTraversalError) as exc:
+                code = exc.code if isinstance(exc, ResolveError) else "shader_artifact"
+                details = exc.details if isinstance(exc, ResolveError) else {}
+                raise PipelineError("04_cook_assets", code, str(exc), details) from exc
 
-        # Cook deterministic content bundles (bootstrap + optional scene subpackages)
+            prewarm_v2_rel = f"shaders/{target}/{gpu_backend}/pso_prewarm.json"
+            for nvsh_rel, nvsh_bytes in sorted(nvsh_files.items()):
+                nvsh_dst = safe_join(package_stage, nvsh_rel, label="nvsh bundle")
+                nvsh_dst.parent.mkdir(parents=True, exist_ok=True)
+                nvsh_dst.write_bytes(nvsh_bytes)
+            prewarm_v2_bytes = canonical_json_v2_bytes(prewarm_v2_obj)
+            prewarm_v2_dst = safe_join(package_stage, prewarm_v2_rel, label="pso_prewarm.json v2")
+            prewarm_v2_dst.parent.mkdir(parents=True, exist_ok=True)
+            prewarm_v2_dst.write_bytes(prewarm_v2_bytes)
+            try:
+                validate_pso_prewarm_v2(
+                    prewarm_v2_bytes,
+                    package_root=package_stage,
+                    expected_target=target,
+                    expected_backend=gpu_backend,
+                    expected_build_id=build_id,
+                    manifest_rel_path=prewarm_v2_rel, **metal_versions,
+                )
+            except ShaderPackageError as exc:
+                raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
+            prewarm_v2_sha = sha256_hex(prewarm_v2_bytes)
+            prewarm_summary = {
+                "schemaVersion": 2,
+                "path": prewarm_v2_rel,
+                "sha256": prewarm_v2_sha,
+                "target": target,
+                "backendType": gpu_backend,
+                "totalVariants": prewarm_v2_obj["totalVariants"],
+                "programCount": len(prewarm_v2_obj["programs"]),
+                "pipelineCount": len(prewarm_v2_obj["pipelines"]),
+            }
+
+        # Cook deterministic content bundles (bootstrap + nova_baker CookedBundle + optional scene subpackages)
         content_dir = package_stage / "content"
         content_dir.mkdir(parents=True, exist_ok=True)
         bootstrap: dict[str, Any] = {
@@ -1961,7 +2470,7 @@ def run_export_pipeline(
                 source_fingerprints,
                 content_dir,
                 dynamic_script_allowed=bool(resolved["capabilityTable"]["dynamicScriptAllowed"]),
-                web_script_profile=web_script_profile,
+                web_script_profile=script_mode,
             )
             bootstrap["runtimeMode"] = "runtime-2d"
             bootstrap["gameId"] = game_id
@@ -1969,14 +2478,51 @@ def run_export_pipeline(
             bootstrap["deliveryAssets"] = runtime2d_assets
             if frozen_script_field_schema["hasSchema"]:
                 bootstrap["scriptFieldSchema"] = frozen_script_field_schema
-            if web_script_profile == "nano-aot" and runtime2d_aot_script_bytes is not None:
+            if script_mode == "nano-aot" and runtime2d_aot_script_bytes is not None:
                 entry_path = str(runtime2d_meta.get("entryScript", ""))
+                aot_program_id = f"{game_id}:{entry_path}"
+                if not re.fullmatch(r"[A-Za-z0-9._:/-]+", aot_program_id):
+                    raise PipelineError(
+                        "04_cook_assets",
+                        "invalid_aot_program_id",
+                        f"Unsafe characters in AOT programId '{aot_program_id}'",
+                        {"entryScript": entry_path, "gameId": game_id},
+                    )
                 static_program_manifest = {
-                    "programId": f"{game_id}:{entry_path}",
+                    "programId": aot_program_id,
                     "apiSchemaSha256": api_schema_sha256,
                     "programHash": sha256_hex(runtime2d_aot_script_bytes),
                 }
                 bootstrap["staticProgramManifest"] = static_program_manifest
+
+        # Invoke nova_baker to emit multi-asset CookedBundle under content/cooked/ (excluding raw .das in nano-aot).
+        baker_exclude: set[str] = set()
+        if script_mode == "nano-aot" and runtime2d_meta.get("entryScript"):
+            baker_exclude.add(str(runtime2d_meta["entryScript"]))
+        try:
+            cooked_bundle_meta = cook_project_bundle_with_nova_baker(
+                project_cfg=project_cfg,
+                validated_dep_paths=validated_dep_paths,
+                source_fingerprints=source_fingerprints,
+                staging_parent=staging_parent,
+                package_stage=package_stage,
+                baker_profile=(f"{target}_{gpu_backend.lower()}" if target in NATIVE_TARGETS else "web_webgl2"),
+                exclude_paths=baker_exclude,
+                cache_dir=resolved_cache_dir,
+            )
+        except BakerBridgeError as exc:
+            raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
+        if cooked_bundle_meta is not None:
+            bootstrap["cookedBundle"] = {
+                "schema": cooked_bundle_meta["schema"],
+                "profile": cooked_bundle_meta["profile"],
+                "manifestPath": cooked_bundle_meta["manifestPath"],
+                "manifestSha256": cooked_bundle_meta["manifestSha256"],
+                "tree": cooked_bundle_meta["tree"],
+                "assetCount": cooked_bundle_meta["assetCount"],
+            }
+        if prewarm_summary is not None:
+            bootstrap["prewarmManifest"] = prewarm_summary
         bootstrap_payload = canonical_json_bytes(bootstrap)
         (content_dir / "bootstrap.pak").write_bytes(bootstrap_payload)
         if resolved_cache_dir is not None and build_cache_data is not None:
@@ -2024,10 +2570,24 @@ def run_export_pipeline(
 
         _record_stage(
             "04_cook_assets",
-            {"gpuBackend": gpu_backend, "subpackageNames": sorted(subpackage_table)},
+            {
+                "gpuBackend": gpu_backend,
+                "subpackageNames": sorted(subpackage_table),
+                "cookedBundleTree": cooked_bundle_meta["tree"] if cooked_bundle_meta else None,
+                "prewarmPath": prewarm_v2_rel,
+            },
             [
                 f"Cooked bootstrap.pak ({len(bootstrap_payload)} bytes) and {len(game_json_subpackages)} subpackages",
-                f"Generated pso_prewarm.json for backend={gpu_backend} variants={prewarm['totalVariants']}",
+                (
+                    f"Invoked nova_baker -> CookedBundle tree={cooked_bundle_meta['tree'][:16]} assets={cooked_bundle_meta['assetCount']}"
+                    if cooked_bundle_meta is not None
+                    else "Skipped nova_baker (zero project assets declared)"
+                ),
+                (
+                    f"Generated v2 {prewarm_v2_rel} for backend={gpu_backend} stages={prewarm_summary['totalVariants']} pipelines={prewarm_summary['pipelineCount']}"
+                    if prewarm_summary is not None
+                    else "Skipped graphics prewarm manifest (headless backend=None)"
+                ),
             ],
         )
 
@@ -2050,7 +2610,11 @@ def run_export_pipeline(
             "WASM_MODULE": f"{project_name.lower()}.wasm",
             "SHELL_DIGEST": build_id,
             "LOGIC_CONTENT_DIGEST": subpackage_table["bootstrap"]["sha256"],
-            "PREWARM_DIGEST": sha256_hex((package_stage / "pso_prewarm.json").read_bytes()),
+            "PREWARM_DIGEST": prewarm_v2_sha,
+            "PREWARM_V2_PATH": prewarm_v2_rel or "",
+            "PREWARM_V2_SHA256": prewarm_v2_sha,
+            "COOKED_BUNDLE_MANIFEST_PATH": cooked_bundle_meta["manifestPath"] if cooked_bundle_meta else "",
+            "COOKED_BUNDLE_TREE_SHA256": cooked_bundle_meta["tree"] if cooked_bundle_meta else "",
             "API_SCHEMA_SHA256": api_schema_sha256,
             "AOT_PROGRAM_ID": static_program_manifest["programId"] if static_program_manifest else "",
             "AOT_PROGRAM_HASH": static_program_manifest["programHash"] if static_program_manifest else "",
@@ -2096,6 +2660,7 @@ def run_export_pipeline(
                 "SPRITE_PNG_SHA256": spr_h,
                 "VFX_JSON_PATH": vfx_p,
                 "VFX_JSON_SHA256": vfx_h,
+                **(_frozen_locale_template_vars(package_stage, runtime2d_assets) if script_mode == "nano-aot" else {}),
                 **build_frozen_field_schema_template_vars(frozen_script_field_schema),
             })
         try:
@@ -2111,21 +2676,14 @@ def run_export_pipeline(
             details = exc.details if isinstance(exc, ResolveError) else {}
             raise PipelineError("05_plan_generate", code, str(exc), details) from exc
 
-        # Target-specific generated binary/loader artifacts
+        # Validate target binary artifact name without EVER emitting fake ELF/.so or stub .wasm binaries.
+        wasm_name = f"{project_name.lower()}.wasm"
         try:
             if target == "web":
-                wasm_name = f"{project_name.lower()}.wasm"
-                wasm_path = safe_join(package_stage, wasm_name, label="wasm artifact")
-                if not web_game:
-                    wasm_path.write_bytes(_make_minimal_wasm(project_name, profile))
+                safe_join(package_stage, wasm_name, label="wasm artifact")
             elif target == "android":
                 for abi in policy["abis"]:
-                    safe_abi = validate_identifier(str(abi), label="android abi")
-                    abi_dir = safe_join(package_stage / "libs", safe_abi, label="android abi directory")
-                    abi_dir.mkdir(parents=True, exist_ok=True)
-                    safe_join(abi_dir, "libnova_game.so", label="android native lib").write_bytes(
-                        _make_minimal_elf_so(safe_abi, build_id)
-                    )
+                    validate_identifier(str(abi), label="android abi")
         except PathTraversalError as exc:
             raise PipelineError("05_plan_generate", "path_traversal_rejected", str(exc)) from exc
 
@@ -2139,12 +2697,12 @@ def run_export_pipeline(
         )
 
         # ---- Stage 6: Compile & Link (parameterized subprocess ONLY) + symbol audit ----
-        toolchain_versions = {
-            "g++": _probe_compiler_version("g++", env, staging_parent),
-            "em++": _probe_compiler_version("em++", env, staging_parent),
-            "cmake": _probe_compiler_version("cmake", env, staging_parent),
-            "node": _probe_compiler_version("node", env, staging_parent),
-        }
+        # Probe the actual executables for every build, independent of any prior export.
+        probe_tools = ("em++", "cmake", "node") if toolchain_identity else ("g++", "em++", "cmake", "node")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            probes = {tool: pool.submit(_probe_compiler_version, tool, env, staging_parent)
+                      for tool in (probe_tools if target == "web" else ())}
+            toolchain_versions = {tool: probe.result() for tool, probe in probes.items()}
         env_gaps: list[dict[str, str]] = []
         if policy.get("missingEnvRecovery"):
             env_gaps.append({
@@ -2161,7 +2719,27 @@ def run_export_pipeline(
         web_compile_meta: dict[str, Any] = {}
         compile_logs: list[str] = [f"Toolchain versions: {json.dumps(toolchain_versions, sort_keys=True)}"]
 
-        if web_game:
+        generated_dir: Path | None = None
+        if native_package_dir is not None:
+            from .native_runtime import generate_native_package
+            if not runtime2d_aot_script_bytes:
+                raise PipelineError("06_compile_link", "missing_native_script", "Native AOT requires an entry script")
+            try:
+                package_inputs = generate_native_package(
+                    staging_parent, package_stage, runtime2d_aot_script_bytes,
+                    _resolve_runtime2d_deps(target, env), templates_root,
+                    env, _run_tool_argv, compile_logs, template_vars, runtime2d_assets, runtime2d_meta,
+                    **metal_versions,
+                )
+                generated_dir = Path(package_inputs["genDir"]).resolve()
+                _check_publish_directories(candidate=generated_dir, package=package_stage)
+                if not generated_dir.is_relative_to(staging_parent) or not generated_dir.is_dir():
+                    raise RuntimeError("Native build inputs must be generated in isolated staging")
+                if any(entry.is_symlink() for entry in generated_dir.rglob("*")):
+                    raise RuntimeError("Native build inputs cannot contain symbolic links")
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                raise PipelineError("06_compile_link", "native_generation_failed", str(exc)) from exc
+        elif web_game:
             from .web_runtime import compile_runtime2d_game
             enable_das = runtime2d_script_backend == "dascript"
             r2d_deps = _resolve_runtime2d_deps(
@@ -2176,6 +2754,12 @@ def run_export_pipeline(
                     web_script_profile=web_script_profile,
                     aot_script_bytes=runtime2d_aot_script_bytes,
                 )
+                compiled_wasm_path = package_stage / wasm_name
+                if not compiled_wasm_path.is_file():
+                    raise RuntimeError(f"Real compiler did not emit expected WASM binary: {wasm_name}")
+                compiled_wasm_head = compiled_wasm_path.read_bytes()
+                if len(compiled_wasm_head) <= 64 or not compiled_wasm_head.startswith(b"\x00asm\x01\x00\x00\x00"):
+                    raise RuntimeError(f"Compiled WASM binary '{wasm_name}' failed magic/size integrity check ({len(compiled_wasm_head)} B)")
                 if not injected_link_symbols and web_compile_meta.get("linkMapEvidence"):
                     link_map_evidence = str(web_compile_meta["linkMapEvidence"])
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
@@ -2202,6 +2786,13 @@ def run_export_pipeline(
 
         # ---- Stage 7: Assemble & Sign ----
         artifact_list: list[dict[str, Any]] = []
+        for entry_path in sorted(package_stage.rglob("*")):
+            if entry_path.is_symlink():
+                raise PipelineError(
+                    "07_assemble_sign",
+                    "staging_symlink_rejected",
+                    f"Symlink found inside staged package: {entry_path.relative_to(package_stage).as_posix()}",
+                )
         for file_path in sorted(p for p in package_stage.rglob("*") if p.is_file()):
             rel = file_path.relative_to(package_stage).as_posix()
             if rel == "build-manifest.json" or rel == ".build_stages" or rel.startswith(".build_stages/"):
@@ -2230,6 +2821,8 @@ def run_export_pipeline(
             "sdkPrivacyManifests": [],
         }))
 
+        if generated_dir is not None:
+            delivery["nativeBuildInputs"] = "locked_candidate" if toolchain_identity else "unlocked_candidate"
         manifest: dict[str, Any] = {
             "schemaVersion": 1,
             "buildId": build_id,
@@ -2239,6 +2832,9 @@ def run_export_pipeline(
             "channel": str(project_cfg.get("channel", "local-dev")),
             "target": target,
             "profile": profile,
+            **toolchain_identity,
+            **({"nativePackageSha256": sha256_hex((generated_dir / "native_package.json").read_bytes())}
+               if generated_dir is not None else {}),
             "engineABI": 1,
             "schemaHash": schema_hash,
             "apiSchemaSha256": api_schema_sha256,
@@ -2259,6 +2855,8 @@ def run_export_pipeline(
             "capabilityTable": resolved["capabilityTable"],
             "linkMapSymbols": sorted(link_map_symbols),
             "subpackages": subpackage_table,
+            **({"cookedBundle": cooked_bundle_meta} if cooked_bundle_meta is not None else {}),
+            **({"prewarmManifest": prewarm_summary} if prewarm_summary is not None else {}),
             "artifacts": artifact_list,
             "thirdPartyLicenses": third_party_licenses,
             "fontLicenses": font_licenses,
@@ -2283,7 +2881,8 @@ def run_export_pipeline(
 
         web_budget: dict[str, Any] | None = None
         if target == "web":
-            web_budget = _compute_web_brotli_budget(package_stage, artifact_list, wasm_name)
+            web_budget = _compute_web_brotli_budget(package_stage, artifact_list, wasm_name,
+                                                    env if toolchain_identity else None)
             manifest["webBudget"] = web_budget
             manifest["wasmRawBytes"] = web_budget["wasmRawBytes"]
             manifest["wasmBrotliBytes"] = web_budget["wasmBrotliBytes"]
@@ -2341,7 +2940,7 @@ def run_export_pipeline(
         )
 
         # ---- Stage 8: Validate artifacts, dev-tool leakage, ABI & licenses ----
-        validation = validate_manifest(manifest_stage_path, strict_licenses=False)
+        validation = validate_manifest(manifest_stage_path, strict_licenses=False, **metal_versions)
         if not validation["ok"]:
             raise PipelineError(
                 "08_validate_artifacts",
@@ -2382,6 +2981,10 @@ def run_export_pipeline(
         write_manifest()
 
         _record_stage("09_smoke_report", {"smokeStatus": manifest["smokeResult"]["status"]}, smoke_logs)
+        # Fail before copying or publishing outputs if the source, installed
+        # bytes or the selected tool paths drifted while the build was running.
+        if toolchain_identity and check_execution_lock() != (toolchain_identity, metal_versions, env):
+            raise PipelineError("09_smoke_report", "invalid_toolchain_lock", "Execution inputs changed during export")
 
         # Keep .build_stages OUT of the distributable release package; export separately only if requested.
         if resolved_stage_logs_dir is not None:
@@ -2394,6 +2997,14 @@ def run_export_pipeline(
         # Verify disk space before swap; remove a stale backup only while the committed release is visible.
         staged_bytes = sum(p.stat().st_size for p in package_stage.rglob("*") if p.is_file())
         _check_publish_disk_space(out_dir.parent, staged_bytes)
+        # Copy into a fresh destination only. No candidate can be reused as an installed release.
+        if generated_dir is not None and native_package_dir is not None:
+            try:
+                shutil.copytree(generated_dir, native_package_dir)
+                if sha256_hex((native_package_dir / "native_package.json").read_bytes()) != manifest["nativePackageSha256"]:
+                    raise PipelineError("09_smoke_report", "native_package_changed", "Native input metadata changed during copy")
+            except OSError as exc:
+                raise PipelineError("09_smoke_report", "native_package_copy_failed", str(exc)) from exc
         try:
             if out_dir.is_dir():
                 if backup_dir.exists():
@@ -2412,7 +3023,9 @@ def run_export_pipeline(
             "buildId": build_id,
             "target": target,
             "profile": profile,
+            "backend": gpu_backend,
             "outDir": str(out_dir),
+            **({"nativeCandidateDir": str(native_package_dir)} if generated_dir is not None else {}),
             "manifestPath": str(out_dir / "build-manifest.json"),
             "apiSchemaSha256": api_schema_sha256,
             "shellDigest": digests["shellDigest"],

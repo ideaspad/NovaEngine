@@ -12,6 +12,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -19,8 +20,14 @@ DAS_MODULE_DIR = REPO_ROOT / "engine/modules/dascript"
 DAS_RELOAD_DIR = DAS_MODULE_DIR / "reload"
 RELOAD_DIR = REPO_ROOT / "engine/scripting/reload"
 BASE_TEMP = Path("C:/AA/.temp/NovaEngine")
-DEFAULT_OUT = BASE_TEMP / "e2e-suite-4"
-DEFAULT_RMLUI_DIR = BASE_TEMP / "deps/rmlui-58c75153"
+NOVA_TOOLCHAINS = Path.home() / ".nova_toolchains"
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-e2e-script-ui"
+DEFAULT_RMLUI_DIR = (
+    (NOVA_TOOLCHAINS / "deps/rmlui-58c75153")
+    if (NOVA_TOOLCHAINS / "deps/rmlui-58c75153").is_dir()
+    else (BASE_TEMP / "deps/rmlui-58c75153")
+)
+DEFAULT_TC = NOVA_TOOLCHAINS if (NOVA_TOOLCHAINS / "emsdk").is_dir() else (BASE_TEMP / "TASK-008-03/toolchain")
 RMLUI_COMMIT = "58c751531f4c1a1eb2dc56f409b8e8a323a0c9ad"
 
 LOCK = runpy.run_path(str(DAS_MODULE_DIR / "verify.py"))
@@ -75,9 +82,43 @@ def sha256_file(path: Path) -> str:
 
 
 def tool_path(tc_root: Path) -> str:
-    paths = [str(tc_root / "emsdk/install/emscripten"), str(tc_root / "emsdk/install/bin"), str(tc_root)]
-    paths += [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not p.upper().startswith("F:")]
+    candidates = [
+        tc_root / "emsdk/install/emscripten",
+        tc_root / "emsdk/install/bin",
+        tc_root / "tools/emscripten",
+        tc_root / "tools/bin",
+        tc_root / "bin",
+        tc_root,
+    ]
+    paths = [str(p) for p in candidates if p.is_dir()]
+    paths += [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     return os.pathsep.join(paths)
+
+
+def resolve_em_tools(tc_root: Path) -> tuple[Path, Path, Path, Path | None]:
+    search_path = tool_path(tc_root)
+    em_dir = tc_root / "emsdk/install/emscripten"
+    if not (em_dir / "em++.bat").is_file() and (tc_root / "tools/emscripten/em++.bat").is_file():
+        em_dir = tc_root / "tools/emscripten"
+    cxx_str = str(em_dir / "em++.bat") if (em_dir / "em++.bat").is_file() else (shutil.which("em++", path=search_path) or "")
+    emcmake_str = (
+        str(em_dir / "emcmake.bat")
+        if (em_dir / "emcmake.bat").is_file()
+        else (shutil.which("emcmake", path=search_path) or "")
+    )
+    nm_candidates = [
+        em_dir.parent / "bin/llvm-nm.exe",
+        tc_root / "emsdk/install/bin/llvm-nm.exe",
+        tc_root / "tools/bin/llvm-nm.exe",
+    ]
+    nm_str = next((str(p) for p in nm_candidates if p.is_file()), "") or (shutil.which("llvm-nm", path=search_path) or "")
+    em_config = tc_root / "emsdk/.emscripten"
+    if not em_config.is_file():
+        env_cfg = os.environ.get("EM_CONFIG", "").strip()
+        em_config = Path(env_cfg) if env_cfg and Path(env_cfg).is_file() else None
+    return Path(cxx_str) if cxx_str else (tc_root / "emsdk/install/emscripten/em++.bat"), (
+        Path(emcmake_str) if emcmake_str else (tc_root / "emsdk/install/emscripten/emcmake.bat")
+    ), (Path(nm_str) if nm_str else (tc_root / "emsdk/install/bin/llvm-nm.exe")), em_config
 
 
 def preflight(das_dir: Path, cache: Path, rmlui_dir: Path, tc_root: Path) -> None:
@@ -86,15 +127,18 @@ def preflight(das_dir: Path, cache: Path, rmlui_dir: Path, tc_root: Path) -> Non
     LOCK["check_checkout"](rmlui_dir, RMLUI_COMMIT, "RmlUi 6.1 (--rmlui-dir)",
                            r'project\s*\("RmlUi"\s+VERSION\s+"6\.1"', ("Include/RmlUi/Core.h",))
     LOCK["check_archives"](cache / "wasm", "wasm")
-    for relative in ("emsdk/.emscripten", "emsdk/install/emscripten/em++.bat",
-                     "emsdk/install/emscripten/emcmake.bat", "emsdk/install/bin/llvm-nm.exe"):
-        require((tc_root / relative).is_file(), f"--toolchain-root: missing {tc_root / relative}")
+    cxx, emcmake, nm, em_config = resolve_em_tools(tc_root)
+    require(cxx.is_file(), f"--toolchain-root: missing em++ ({cxx})")
+    require(emcmake.is_file(), f"--toolchain-root: missing emcmake ({emcmake})")
+    require(nm.is_file(), f"--toolchain-root: missing llvm-nm ({nm})")
+    if em_config is not None:
+        require(em_config.is_file(), f"--toolchain-root: missing EM_CONFIG ({em_config})")
     LOCK["check_tools"](["git", "cmake", "ninja", "node"], tool_path(tc_root))
 
 
 def build_env(out_dir: Path, tc_root: Path) -> dict[str, str]:
-    em_dir = tc_root / "emsdk/install/emscripten"
-    require(tc_root.is_dir(), f"missing toolchain root: {tc_root}")
+    cxx, _emcmake, _nm, em_config = resolve_em_tools(tc_root)
+    em_dir = cxx.parent
 
     em_cache_env = os.environ.get("EM_CACHE", "").strip()
     if em_cache_env:
@@ -102,9 +146,11 @@ def build_env(out_dir: Path, tc_root: Path) -> dict[str, str]:
     else:
         cache = out_dir / "em-cache"
         cache.mkdir(parents=True, exist_ok=True)
-        if not (cache / "sysroot_install.stamp").exists() and (em_dir / "cache/sysroot_install.stamp").exists():
-            shutil.copytree(em_dir / "cache/sysroot", cache / "sysroot", dirs_exist_ok=True)
-            shutil.copyfile(em_dir / "cache/sysroot_install.stamp", cache / "sysroot_install.stamp")
+        for seed in (tc_root / "emsdk/cache", em_dir / "cache"):
+            if not (cache / "sysroot_install.stamp").exists() and (seed / "sysroot_install.stamp").exists():
+                shutil.copytree(seed / "sysroot", cache / "sysroot", dirs_exist_ok=True)
+                shutil.copyfile(seed / "sysroot_install.stamp", cache / "sysroot_install.stamp")
+                break
 
     env = dict(os.environ)
     env.update(
@@ -113,10 +159,11 @@ def build_env(out_dir: Path, tc_root: Path) -> dict[str, str]:
         TEMP=str(out_dir),
         TMPDIR=str(out_dir),
         EM_CACHE=str(cache),
-        EM_CONFIG=str(tc_root / "emsdk/.emscripten"),
         PYTHONDONTWRITEBYTECODE="1",
         BINARYEN_CORES="4",
     )
+    if em_config is not None:
+        env["EM_CONFIG"] = str(em_config)
     return env
 
 
@@ -172,17 +219,16 @@ def audit_forbidden_symbols(text: str, label: str) -> None:
 def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, env: dict[str, str],
                   das_dir: Path = DAS_DIR, cache: Path = DAS_CACHE) -> dict:
     require(target == "wasm", f"only Emscripten wasm target is supported under ADR-0021, got {target!r}")
-    em_dir = tc_root / "emsdk/install/emscripten"
-    cxx = em_dir / "em++.bat"
+    cxx, emcmake, nm_path, _em_config = resolve_em_tools(tc_root)
     t_dir = out_dir / target
     t_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Verify locked prebuilt daScript archives.
     archives = LOCK["check_archives"](cache / target, target)
 
-    # 2. Check compiler version.
+    # 2. Check compiler version (>= 3.1.41, incl. host 3.1.56).
     comp_ver = run_cmd(t_dir, "compiler", [str(cxx), "--version"], env)
-    require("3.1.41" in comp_ver, f"{target}: unexpected compiler {comp_ver}")
+    LOCK["require_min_emcc"](comp_ver, (3, 1, 41))
 
     # 3. Standalone public header check on e2e_script_host.hpp (zero vendor/STL leakage).
     hdr_probe = t_dir / "header_probe.cpp"
@@ -206,7 +252,7 @@ def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, en
             f"{target}: header probe leaked vendor/STL:\n{hdr_trace}")
 
     # 4. Extract isolated daScript vendor flags via probes/script configure & compile bridge.o.
-    cmake_prefix = [str(em_dir / "emcmake.bat"), "cmake"]
+    cmake_prefix = [str(emcmake), "cmake"]
     vendor_dir = t_dir / "vendor_probe"
     run_cmd(
         t_dir,
@@ -280,7 +326,8 @@ def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, en
     run_cmd(
         t_dir,
         "cmake_build",
-        ["cmake", "--build", str(build_dir), "--target", "nova_e2e_script_ui", "--parallel", "6"],
+        ["cmake", "--build", str(build_dir), "--target", "nova_e2e_script_ui",
+         "--parallel", os.getenv("CMAKE_BUILD_PARALLEL_LEVEL", "6")],
         env,
         timeout=1200,
     )
@@ -314,7 +361,7 @@ def verify_target(target: str, out_dir: Path, tc_root: Path, rmlui_dir: Path, en
     require(not missing_markers, f"{target}: missing expected subsystem markers in link map: {missing_markers}")
     audit_forbidden_symbols(map_bytes.decode("utf-8", errors="replace"), f"{target}:nova_e2e_script_ui.map")
 
-    nm_tool = str(em_dir.parent / "bin/llvm-nm.exe")
+    nm_tool = str(nm_path)
     host_lib = build_dir / "libnova_e2e_script_host.a"
     main_objs = list(build_dir.rglob("test_e2e_script_ui.cpp.obj")) + list(build_dir.rglob("test_e2e_script_ui.cpp.o"))
     require(host_lib.is_file() and bool(main_objs), f"{target}: missing own compiled artifacts for nm audit")
@@ -385,7 +432,7 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--rmlui-dir", type=Path, default=os.getenv("RMLUI_SOURCE_DIR") or DEFAULT_RMLUI_DIR)
     parser.add_argument("--toolchain-root", type=Path,
-                        default=os.getenv("NOVA_TOOLCHAIN_ROOT") or BASE_TEMP / "TASK-008-03/toolchain")
+                        default=os.getenv("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)
     args = parser.parse_args(argv)
 
     out_dir = args.output.resolve()

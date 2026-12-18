@@ -85,6 +85,9 @@ Result<void> NormalizeBufferDesc(const BufferDesc& desc, const Limits& limits, N
             return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
                                                StringView("CPUToGPU requires MapWrite or CopyDst usage"), 5});
         }
+    } else if (memory != MemoryType::GPUOnly) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
+                                           StringView("unknown buffer memory type"), 5});
     }
     if (memory == MemoryType::GPUOnly &&
         (HasUsage(desc.usage, BufferUsage::MapRead) || HasUsage(desc.usage, BufferUsage::MapWrite))) {
@@ -252,7 +255,7 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
                                                StringView("multisampled texture cannot be sampled/storage/copy-dst"), 23});
         }
     }
-    if (desc.sampleCount > 1 && desc.mipLevels > 1) {
+    if (desc.sampleCount > 1 && mipLevels > 1) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
                                            StringView("multisampled texture must have one mip level"), 24});
     }
@@ -269,7 +272,7 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
 }
 
 Result<void> ComputeMipExtent(const NormalizedTextureDesc& desc, u32 mipLevel, Extent3D& out) noexcept {
-    if (mipLevel >= desc.mipLevels) {
+    if (mipLevel >= 32u || mipLevel >= desc.mipLevels) {
         return Result<void>::Failure(
                 Error{ErrorCode::InvalidArgument, StringView("RHI.Texture"), StringView("mip level out of range"), 1});
     }
@@ -386,6 +389,11 @@ Result<void> NormalizeTextureViewDesc(const NormalizedTextureDesc& texture, cons
             case TextureDimension::Dim3D: viewType = TextureViewType::D3; break;
         }
     }
+    if (viewType != TextureViewType::D1 && viewType != TextureViewType::D2 && viewType != TextureViewType::D2Array &&
+        viewType != TextureViewType::Cube && viewType != TextureViewType::CubeArray && viewType != TextureViewType::D3) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
+                                           StringView("unknown texture view type"), 3});
+    }
     if (viewType == TextureViewType::D1 && texture.dimension != TextureDimension::Dim1D) {
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
                                            StringView("D1 view requires 1D texture"), 3});
@@ -400,10 +408,16 @@ Result<void> NormalizeTextureViewDesc(const NormalizedTextureDesc& texture, cons
         return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
                                            StringView("2D view requires 2D texture"), 5});
     }
-    if (viewType == TextureViewType::Cube || viewType == TextureViewType::CubeArray) {
+    if (viewType == TextureViewType::Cube) {
+        if (range.layerCount != 6u || texture.sampleCount != 1u) {
+            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
+                                               StringView("cube view requires exactly 6 single-sampled layers"), 6});
+        }
+    }
+    if (viewType == TextureViewType::CubeArray) {
         if ((range.layerCount % 6u) != 0u || texture.sampleCount != 1u) {
             return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                               StringView("cube view requires 6-aligned layers"), 6});
+                                               StringView("cube array view requires 6-aligned single-sampled layers"), 6});
         }
     }
     if (viewType == TextureViewType::D2Array && range.layerCount <= 1u) {

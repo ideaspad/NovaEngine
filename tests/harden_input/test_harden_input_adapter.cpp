@@ -261,6 +261,56 @@ uint64_t TestHiLoRollbackErrorsAndDevices(HeapAllocator& heap) {
     return hash;
 }
 
+void TestScriptInputSnapshot(AllocatorContext alloc) {
+    AdapterUiSink ui{};
+    InputSystem2D sys;
+    InputSystemConfig config{};
+    config.allocator = alloc;
+    config.mappingPolicy = InputMappingPolicy::ExplicitNoBindings;
+    config.routeHooks = ui.Hooks();
+    R2D_IN_CHECK(sys.Initialize(config));
+    R2D_IN_CHECK(sys.SetSurface(MakeScreen()));
+    R2D_IN_CHECK(sys.FeedPointerButton(MouseLeft, true, 500, 300));
+    R2D_IN_CHECK(sys.FeedPointerButton(MouseRight, true, 500, 300));
+    R2D_IN_CHECK(sys.FeedTouch(EventKind::Down, 500, 350, 9));
+    R2D_IN_CHECK(sys.FeedTouch(EventKind::Down, 520, 370, 7));
+    R2D_IN_CHECK(sys.FeedWheel(10, -20, 600, 300));
+    R2D_IN_CHECK(sys.FeedKey(KeyD, true));
+    auto frame = sys.BeginStep(1);
+    R2D_IN_CHECK(frame && sys.CurrentFrame() == frame.Value());
+    R2D_IN_CHECK(sys.PrimaryMouseJustPressed() && sys.SecondaryMouseJustPressed());
+    R2D_IN_CHECK(sys.StepWheelDelta().ApproxEquals({10, -20}) && sys.IsKeyCurrentlyHeld(KeyD));
+    R2D_IN_CHECK(sys.ActiveTouchCount() == 2 && sys.GetActiveTouch(0).pointerId == 7);
+    R2D_IN_CHECK(sys.GetActiveTouch(1).justPressed && sys.GetActiveTouch(1).logicalPos.ApproxEquals({500, 350}));
+    R2D_IN_CHECK(sys.LastPointerLogical().ApproxEquals({600, 300}));
+    R2D_IN_CHECK(sys.RollbackStep(1));
+    R2D_IN_CHECK(sys.FeedKey(KeyD, false));
+    R2D_IN_CHECK(sys.FeedPointerCancel(1, 600, 300, 0, false, MouseRight));
+    R2D_IN_CHECK(sys.FeedPointerCancel(7, 520, 370, 0, true));
+    R2D_IN_CHECK(sys.FeedWheel(0, 30, 160, 60)); // UI consumes the wheel on the next tick.
+    R2D_IN_CHECK(sys.BeginStep(1));
+    R2D_IN_CHECK(sys.IsKeyCurrentlyHeld(KeyD) && sys.SecondaryMouseJustPressed());
+    R2D_IN_CHECK(sys.ActiveTouchCount() == 2 && sys.StepWheelDelta().ApproxEquals({10, -20}));
+    R2D_IN_CHECK(sys.CommitStep(1));
+    R2D_IN_CHECK(sys.BeginStep(2));
+    R2D_IN_CHECK(!sys.IsKeyCurrentlyHeld(KeyD) && !sys.SecondaryMouseDown() && sys.PrimaryMouseDown());
+    R2D_IN_CHECK(!sys.PrimaryMouseJustPressed() && !sys.SecondaryMouseJustPressed());
+    R2D_IN_CHECK(sys.ActiveTouchCount() == 1 && !sys.GetActiveTouch(0).justPressed);
+    R2D_IN_CHECK(sys.StepWheelDelta().ApproxEquals({0, 0}));
+    R2D_IN_CHECK(sys.CommitStep(2));
+    R2D_IN_CHECK(sys.OnHostSuspend());
+    R2D_IN_CHECK(!sys.ActiveTouchCount() && !sys.PrimaryMouseDown());
+    R2D_IN_CHECK(sys.FeedKeyWithModifiers(KeyD, true, false, 256).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.FeedKey(KeyD, true, true));
+    R2D_IN_CHECK(sys.FeedTouch(EventKind::TouchMove, 500, 350, 9));
+    R2D_IN_CHECK(sys.PumpAndStep(3));
+    R2D_IN_CHECK(!sys.IsKeyCurrentlyHeld(KeyD) && !sys.ActiveTouchCount());
+    R2D_IN_CHECK(sys.FeedKey(KeyD, true));
+    R2D_IN_CHECK(sys.PumpAndStep(5).Code() == ErrorCode::InvalidArgument);
+    R2D_IN_CHECK(sys.CurrentFrame()->Tick() == 3 && !sys.IsKeyCurrentlyHeld(KeyD));
+    R2D_IN_CHECK(sys.PumpAndStep(4) && sys.IsKeyCurrentlyHeld(KeyD));
+}
+
 } // namespace
 
 int main() {
@@ -269,6 +319,7 @@ int main() {
     {
         overall = Mix64(overall ^ TestMappingPolicies(heap.Context()));
         overall = Mix64(overall ^ TestHiLoRollbackErrorsAndDevices(heap));
+        TestScriptInputSnapshot(heap.Context());
     }
     R2D_IN_CHECK(heap.ActiveBytes() == 0u);
     R2D_IN_CHECK(heap.ActiveCount() == 0u);

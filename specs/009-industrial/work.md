@@ -6,6 +6,8 @@
 
 [规格](spec.md) · [分批计划](plan.md) · [恢复用例](../../docs/architecture/FAILURE_RECOVERY.md) · [证据字段](data-model.md) · [范围与依赖](tasks.md)
 
+**2026-12-17 · TASK-009-04 独立准备**　Codex 负责 [离线预算分析与反例](../../tests/industrial_budget/README.md)，仅占用 `tests/industrial_budget/`。基线 `18da8cf`，原目录不存在。BUD-01 至 04 保持 Planned，未接管上游、共享门禁或设备。正式重测依赖 TASK-009-02、03 的同版制品和目标设备。
+
 FIX-01 至 05 按原输入先复测。实现已变时从同条件重放和缺测检查开始。每个主项归属见[领域表](../../docs/engineering/PRODUCTION_READINESS.md)。按 [ADR-0019](../../docs/adr/0019-production-gates.md) 与 `scripts/work_plan.py` 依赖/父包保留不变量，仅将前置齐备且达标闭环的项标为 `Done`；实质阻塞或阶段性实测但前置/父包未结项的子项（如 `BUD-02`、`BUD-01`、`BUD-03`）保持 `Planned` 并在证据栏如实标注实测与缺口。量级 1 至 3 沿用既有调度尺度。
 
 > 前 31 行保留原始调度状态和产品证据。C 组 30 行独立记录本次实施，禁止继承历史 Done。量级沿用 1 至 3。子项使用前置列与父包登记决定是否可认领，同一子范围串行。

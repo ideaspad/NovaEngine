@@ -12,11 +12,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\unit-harden-3")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_harden_strings"
 
 PROBE_FLAGS = "-std=c++20 -O1 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
 STANDALONE_FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -fno-exceptions".split()
@@ -44,9 +45,13 @@ FORBIDDEN_LINK = re.compile(
 
 ALLOWED_WASM_IMPORTS = {
     "exit",
+    "proc_exit",
+    "_abort_js",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
+    "emscripten_notify_memory_growth",
     "fd_write",
     "fd_close",
     "fd_seek",
@@ -72,6 +77,8 @@ def build_env(out_dir: Path) -> dict:
             tc_root / "emsdk" / "upstream" / "bin",
             tc_root / "emsdk" / "install" / "emscripten",
             tc_root / "emsdk" / "install" / "bin",
+            tc_root / "tools" / "emscripten",
+            tc_root / "tools" / "bin",
             tc_root / "emsdk",
             tc_root,
         ]
@@ -82,6 +89,39 @@ def build_env(out_dir: Path) -> dict:
         em_cache = out_dir / "em_cache"
         em_cache.mkdir(parents=True, exist_ok=True)
         env["EM_CACHE"] = str(em_cache)
+    return env
+
+
+def build_sanitizer_env(base_env: dict, out_dir: Path) -> dict:
+    env = dict(base_env)
+    em_cache_str = env.get("EM_CACHE", "")
+    if em_cache_str:
+        lib_dir = Path(em_cache_str) / "sysroot" / "lib" / "wasm32-emscripten"
+        if all((lib_dir / lib).is_file() for lib in ("libasan_rt.a", "libubsan_rt.a", "liblsan_common_rt.a", "libc-asan.a")):
+            return env
+    frozen = env.pop("EM_FROZEN_CACHE", None)
+    em_cfg_path = env.get("EM_CONFIG", "")
+    needs_writable = bool(frozen)
+    if em_cfg_path and Path(em_cfg_path).is_file():
+        cfg_text = Path(em_cfg_path).read_text(encoding="utf-8", errors="replace")
+        if "FROZEN_CACHE" in cfg_text:
+            needs_writable = True
+    if not needs_writable:
+        return env
+    san_cache = out_dir / "em_cache_san"
+    san_cache.mkdir(parents=True, exist_ok=True)
+    env["EM_CACHE"] = str(san_cache)
+    if em_cfg_path and Path(em_cfg_path).is_file():
+        lines = []
+        for ln in Path(em_cfg_path).read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("FROZEN_CACHE") or stripped.startswith("CACHE"):
+                continue
+            lines.append(ln)
+        lines.append(f"CACHE = r'{san_cache}'")
+        san_cfg = out_dir / "emconfig_san.py"
+        san_cfg.write_text("\n".join(lines) + "\n", encoding="ascii")
+        env["EM_CONFIG"] = str(san_cfg)
     return env
 
 
@@ -226,38 +266,73 @@ def run_sanitizer_selfcheck(out: Path, env: dict) -> dict:
     return results
 
 
+def has_cmake_ninja(env: dict) -> bool:
+    return bool(shutil.which("cmake", path=env.get("PATH")) and shutil.which("ninja", path=env.get("PATH")))
+
+
 def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
-
-    invoke(build_dir, env, *cmake_cmd)
-    invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "harden_strings_runner", "--parallel", "6")
-
     expected_flags = ["-std=c++20", "-O1" if sanitizer else "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions"]
-    commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
-    checked_own = 0
-    for item in commands:
-        src_path = Path(item["file"]).resolve()
-        if src_path.is_relative_to(HERE):
-            tokens = item["command"].split()
-            for flag in expected_flags:
-                require(flag in tokens, f"Missing {flag} for {src_path} in {name}")
-            checked_own += 1
-    require(checked_own >= 1, f"No own source entries in compile_commands.json for {name}")
+
+    if has_cmake_ninja(env):
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+        invoke(build_dir, env, *cmake_cmd)
+        invoke(build_dir, env, "cmake", "--build", build_dir, "--target", "harden_strings_runner", "--parallel", "6")
+
+        commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+        checked_own = 0
+        for item in commands:
+            src_path = Path(item["file"]).resolve()
+            if src_path.is_relative_to(HERE):
+                tokens = item["command"].split()
+                for flag in expected_flags:
+                    require(flag in tokens, f"Missing {flag} for {src_path} in {name}")
+                checked_own += 1
+        require(checked_own >= 1, f"No own source entries in compile_commands.json for {name}")
+        runner_obj_candidates = list((build_dir / "CMakeFiles" / "harden_strings_runner.dir").glob("*.o")) + list(
+            (build_dir / "CMakeFiles" / "harden_strings_runner.dir").glob("*.obj")
+        )
+    else:
+        foundation_inc = ROOT / "engine" / "foundation"
+        foundation_cpp = foundation_inc / "nova_foundation.cpp"
+        runner_cpp = HERE / "harden_strings_runner.cpp"
+        san_flags = (
+            [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+            if sanitizer
+            else []
+        )
+        compile_flags = [*expected_flags, *san_flags, f"-I{foundation_inc}"]
+        foundation_obj = build_dir / "nova_foundation.o"
+        runner_obj = build_dir / "harden_strings_runner.o"
+        lib_path = build_dir / "libnova_foundation.a"
+        invoke(build_dir, env, "em++", *compile_flags, "-c", foundation_cpp, "-o", foundation_obj)
+        ar_tool = "emar" if shutil.which("emar", path=env.get("PATH")) else "llvm-ar"
+        invoke(build_dir, env, ar_tool, "rcs", lib_path, foundation_obj)
+        invoke(build_dir, env, "em++", *compile_flags, "-c", runner_cpp, "-o", runner_obj)
+        link_flags = [
+            "-O1" if sanitizer else "-O2",
+            *san_flags,
+            *NODE_FLAGS,
+            *([] if sanitizer else ["-sSTACK_OVERFLOW_CHECK=2"]),
+            f"-Wl,-Map={build_dir / 'harden_strings_runner.map'}",
+        ]
+        invoke(build_dir, env, "em++", runner_obj, lib_path, *link_flags, "-o", build_dir / "harden_strings_runner.js")
+        runner_obj_candidates = [runner_obj]
 
     map_path = build_dir / "harden_strings_runner.map"
     map_text = map_path.read_text(encoding="utf-8", errors="replace")
@@ -273,13 +348,11 @@ def build_config(out: Path, env: dict, name: str, sanitizer: str = "") -> Path:
             not re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr)<", nm_lib.stdout),
             "STL symbol detected in libnova_foundation.a",
         )
-        obj_dir = build_dir / "CMakeFiles" / "harden_strings_runner.dir"
-        obj_candidates = list(obj_dir.glob("*.o")) + list(obj_dir.glob("*.obj"))
-        require(len(obj_candidates) >= 1, "Missing harden_strings_runner object file")
-        nm_runner, _ = invoke(build_dir, env, nm_tool, "-C", obj_candidates[0])
+        require(len(runner_obj_candidates) >= 1, "Missing harden_strings_runner object file")
+        nm_runner, _ = invoke(build_dir, env, nm_tool, "-C", runner_obj_candidates[0])
         require(
             not re.search(r"std::(vector|basic_string|map|unordered_map|function|shared_ptr)<", nm_runner.stdout),
-            f"STL symbol detected in {obj_candidates[0].name}",
+            f"STL symbol detected in {runner_obj_candidates[0].name}",
         )
         wasm_file = build_dir / "harden_strings_runner.wasm"
         script = (
@@ -309,16 +382,21 @@ def main():
     require(args.steps >= 500, "--steps must be >= 500")
     out.mkdir(parents=True, exist_ok=True)
     env = build_env(out)
+    san_env = build_sanitizer_env(env, out)
+
+    require(shutil.which("em++", path=env.get("PATH")) is not None, "em++ not found on PATH")
+    require(shutil.which("node", path=env.get("PATH")) is not None, "node not found on PATH")
 
     check_stl_purity()
 
     versions = {}
-    for tool in ("em++", "cmake", "ninja", "node", "python"):
+    tools_to_check = ("em++", "cmake", "ninja", "node", "python") if has_cmake_ninja(env) else ("em++", "node", "python")
+    for tool in tools_to_check:
         r, _ = invoke(out, env, tool, "--version")
         versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
 
     checked_headers = run_standalone_header_checks(out, env)
-    san_check = run_sanitizer_selfcheck(out, env)
+    san_check = run_sanitizer_selfcheck(out, san_env)
 
     builds = {
         "wasm": {"dir": build_config(out, env, "wasm"), "sanitizer": ""},
@@ -326,7 +404,7 @@ def main():
     for mode in ("undefined", "address"):
         if san_check["emscripten_wasm32"][mode]["status"] == "LIVE":
             builds[f"wasm_{mode}"] = {
-                "dir": build_config(out, env, f"wasm_{mode}", sanitizer=mode),
+                "dir": build_config(out, san_env, f"wasm_{mode}", sanitizer=mode),
                 "sanitizer": mode,
             }
 
@@ -414,6 +492,11 @@ def main():
         )
 
     report = {
+        "result": "PASS",
+        "suite": "tests/harden_strings",
+        "passed": baseline_checks,
+        "failed": 0,
+        "failures": 0,
         "seed": args.seed,
         "steps": args.steps,
         "checked_headers": checked_headers,

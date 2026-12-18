@@ -17,6 +17,7 @@ void Hierarchy::Attach(EntityHandle h) {
     m_nodes.Data()[h.Index()] = {};
     m_nodes.Data()[h.Index()].self = h;
     m_anyDirty = true;
+    EnqueueDirtyRoot(h.Index());
 }
 void Hierarchy::Detach(EntityHandle h) {
     HierarchyComponent& node = m_nodes.Data()[h.Index()];
@@ -51,13 +52,56 @@ EntityHandle Hierarchy::Next(EntityHandle root, EntityHandle current) const {
     }
     return {};
 }
-void Hierarchy::Mark(EntityHandle root) {
+void Hierarchy::EnqueueDirtyRoot(uint32_t index) {
+    if (m_dirtyRootsFull) {
+        return;
+    }
+    if (m_dirtyRoots.Capacity() == 0u || !m_dirtyRoots.TryPushBack(index)) {
+        m_dirtyRootsFull = true;
+    }
+}
+void Hierarchy::MarkTransformDirty(EntityHandle root) {
     m_anyDirty = true;
+    HierarchyComponent& rootNode = m_nodes.Data()[root.Index()];
+    if (!rootNode.dirty) {
+        // Walk only clean subtrees: already-dirty children already have dirty descendants,
+        // keeping bottom-up ancestor edits O(N) instead of O(N^2).
+        EntityHandle h = root;
+        while (h.IsValid()) {
+            HierarchyComponent& node = m_nodes.Data()[h.Index()];
+            if (!node.dirty) {
+                node.dirty = true;
+                if (node.firstChild.IsValid()) {
+                    h = node.firstChild;
+                    continue;
+                }
+            }
+            bool advanced = false;
+            while (h != root) {
+                const HierarchyComponent& item = m_nodes.Data()[h.Index()];
+                if (item.nextSibling.IsValid()) {
+                    h = item.nextSibling;
+                    advanced = true;
+                    break;
+                }
+                h = item.parent;
+            }
+            if (!advanced) {
+                break;
+            }
+        }
+    }
+    EnqueueDirtyRoot(root.Index());
+}
+void Hierarchy::MarkTopologyDirty(EntityHandle root) {
+    m_anyDirty = true;
+    // Topology change requires full subtree depth recomputation even for already-dirty descendants.
     for (EntityHandle h = root; h.IsValid(); h = Next(root, h)) {
         HierarchyComponent& node = m_nodes.Data()[h.Index()];
         node.dirty = true;
-        node.depth = node.parent.IsValid() ? m_nodes.Data()[node.parent.Index()].depth + 1 : 0;
+        node.depth = node.parent.IsValid() ? static_cast<uint16_t>(m_nodes.Data()[node.parent.Index()].depth + 1u) : 0u;
     }
+    EnqueueDirtyRoot(root.Index());
 }
 Result<void> Hierarchy::SetLocal(EntityHandle h, const Transform2D& matrix) {
     if (!Get(h)) {
@@ -68,7 +112,7 @@ Result<void> Hierarchy::SetLocal(EntityHandle h, const Transform2D& matrix) {
     }
     m_nodes.Data()[h.Index()].local = matrix;
     if (!m_nodes.Data()[h.Index()].dirty) {
-        Mark(h);
+        MarkTransformDirty(h);
     }
     return {};
 }
@@ -111,7 +155,7 @@ Result<void> Hierarchy::SetParent(EntityHandle child, EntityHandle parent, bool 
         }
         target.firstChild = child;
     }
-    Mark(child);
+    MarkTopologyDirty(child);
     return {};
 }
 Result<unsigned> Hierarchy::Refresh() {
@@ -119,14 +163,17 @@ Result<unsigned> Hierarchy::Refresh() {
         return 0u;
     }
     unsigned updated = 0;
-    for (unsigned i = 0; i < m_nodes.Size(); ++i) {
-        HierarchyComponent& root = m_nodes.Data()[i];
+    auto refreshRoot = [&](uint32_t rootIdx) -> Result<void> {
+        if (rootIdx >= m_nodes.Size()) {
+            return {};
+        }
+        HierarchyComponent& root = m_nodes.Data()[rootIdx];
         if (!root.self.IsValid() || !root.dirty) {
-            continue;
+            return {};
         }
         const HierarchyComponent* parent = Get(root.parent);
         if (parent && parent->dirty) {
-            continue;
+            return {};
         }
         for (EntityHandle h = root.self; h.IsValid(); h = Next(root.self, h)) {
             HierarchyComponent& node = m_nodes.Data()[h.Index()];
@@ -136,13 +183,32 @@ Result<unsigned> Hierarchy::Refresh() {
             const HierarchyComponent* p = Get(node.parent);
             const Transform2D world = p ? p->worldMatrix.Compose(node.local) : node.local;
             if (!Finite(world)) {
+                m_dirtyRootsFull = true;
                 return scene::Fail(ErrorCode::Overflow, "world matrix", h.Index());
             }
             node.worldMatrix = world;
             node.dirty = false;
             ++updated;
         }
+        return {};
+    };
+    if (!m_dirtyRootsFull && !m_dirtyRoots.IsEmpty()) {
+        for (size_t k = 0; k < m_dirtyRoots.Size(); ++k) {
+            Result<void> res = refreshRoot(m_dirtyRoots.Data()[k]);
+            if (!res) {
+                return res.GetError();
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(m_nodes.Size()); ++i) {
+            Result<void> res = refreshRoot(i);
+            if (!res) {
+                return res.GetError();
+            }
+        }
     }
+    m_dirtyRoots.Clear();
+    m_dirtyRootsFull = false;
     m_anyDirty = false;
     return updated;
 }
@@ -157,14 +223,17 @@ Result<unsigned> Hierarchy::RefreshAtomic(Array<HierarchyComponent>& scratch, ui
     const uint32_t limit = highWater < m_nodes.Size() ? highWater : static_cast<uint32_t>(m_nodes.Size());
     uint32_t undoHead = kUndoEnd;
     unsigned updated = 0;
-    for (uint32_t i = 0; i < limit; ++i) {
-        HierarchyComponent& root = m_nodes.Data()[i];
+    auto refreshRoot = [&](uint32_t rootIdx) -> Result<void> {
+        if (rootIdx >= limit) {
+            return {};
+        }
+        HierarchyComponent& root = m_nodes.Data()[rootIdx];
         if (!root.self.IsValid() || !root.dirty) {
-            continue;
+            return {};
         }
         const HierarchyComponent* parent = Get(root.parent);
         if (parent && parent->dirty) {
-            continue;
+            return {};
         }
         for (EntityHandle h = root.self; h.IsValid(); h = Next(root.self, h)) {
             const uint32_t idx = h.Index();
@@ -191,7 +260,25 @@ Result<unsigned> Hierarchy::RefreshAtomic(Array<HierarchyComponent>& scratch, ui
             node.dirty = false;
             ++updated;
         }
+        return {};
+    };
+    if (!m_dirtyRootsFull && !m_dirtyRoots.IsEmpty()) {
+        for (size_t k = 0; k < m_dirtyRoots.Size(); ++k) {
+            Result<void> res = refreshRoot(m_dirtyRoots.Data()[k]);
+            if (!res) {
+                return res.GetError();
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < limit; ++i) {
+            Result<void> res = refreshRoot(i);
+            if (!res) {
+                return res.GetError();
+            }
+        }
     }
+    m_dirtyRoots.Clear();
+    m_dirtyRootsFull = false;
     m_anyDirty = false;
     return updated;
 }
@@ -201,14 +288,17 @@ Result<unsigned> Hierarchy::RefreshDry(uint32_t highWater) {
     }
     const uint32_t limit = highWater < m_nodes.Size() ? highWater : static_cast<uint32_t>(m_nodes.Size());
     unsigned updated = 0;
-    for (uint32_t i = 0; i < limit; ++i) {
-        HierarchyComponent& root = m_nodes.Data()[i];
+    auto refreshRoot = [&](uint32_t rootIdx) -> Result<void> {
+        if (rootIdx >= limit) {
+            return {};
+        }
+        HierarchyComponent& root = m_nodes.Data()[rootIdx];
         if (!root.self.IsValid() || !root.dirty) {
-            continue;
+            return {};
         }
         const HierarchyComponent* parent = Get(root.parent);
         if (parent && parent->dirty) {
-            continue;
+            return {};
         }
         for (EntityHandle h = root.self; h.IsValid(); h = Next(root.self, h)) {
             HierarchyComponent& node = m_nodes.Data()[h.Index()];
@@ -224,7 +314,25 @@ Result<unsigned> Hierarchy::RefreshDry(uint32_t highWater) {
             node.dirty = false;
             ++updated;
         }
+        return {};
+    };
+    if (!m_dirtyRootsFull && !m_dirtyRoots.IsEmpty()) {
+        for (size_t k = 0; k < m_dirtyRoots.Size(); ++k) {
+            Result<void> res = refreshRoot(m_dirtyRoots.Data()[k]);
+            if (!res) {
+                return res.GetError();
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < limit; ++i) {
+            Result<void> res = refreshRoot(i);
+            if (!res) {
+                return res.GetError();
+            }
+        }
     }
+    m_dirtyRoots.Clear();
+    m_dirtyRootsFull = false;
     m_anyDirty = false;
     return updated;
 }

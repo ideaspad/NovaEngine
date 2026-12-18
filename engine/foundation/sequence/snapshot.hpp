@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <atomic>
 #include <new>
 #include <type_traits>
@@ -19,6 +20,14 @@ template <typename T>
 class SnapshotPublisher;
 
 namespace detail {
+
+inline void SnapshotSpinPause() noexcept {
+#if (defined(__clang__) || defined(__GNUC__)) && (defined(__x86_64__) || defined(__i386__)) && !defined(__wasm__)
+    __builtin_ia32_pause();
+#elif (defined(__clang__) || defined(__GNUC__)) && defined(__aarch64__) && !defined(__wasm__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
 
 template <typename T>
 struct SnapshotControl {
@@ -38,11 +47,12 @@ struct SnapshotControl {
     SnapshotControl(const SnapshotControl&) = delete;
     SnapshotControl& operator=(const SnapshotControl&) = delete;
 
-    [[nodiscard]] T* Elements() noexcept {
-        return std::launder(reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(this) + HeaderBytes()));
+    // Publication starts element lifetimes after the header is initialized.
+    [[nodiscard]] T* ElementStorage() noexcept {
+        return reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(this) + HeaderBytes());
     }
-    [[nodiscard]] const T* Elements() const noexcept {
-        return std::launder(reinterpret_cast<const T*>(reinterpret_cast<const unsigned char*>(this) + HeaderBytes()));
+    [[nodiscard]] T* Elements() noexcept {
+        return size != 0 ? std::launder(ElementStorage()) : nullptr;
     }
 };
 
@@ -64,18 +74,23 @@ public:
     Snapshot(Snapshot&& other) noexcept : m_control(other.m_control) { other.m_control = nullptr; }
     Snapshot& operator=(const Snapshot& other) noexcept {
         if (this != &other) {
-            Reset();
+            // Retain source before Reset() to prevent self-nested assignment UAF.
+            detail::SnapshotControl<T>* nextControl = nullptr;
             if (other.m_control != nullptr && other.m_control->count.TryRetain()) {
-                m_control = other.m_control;
+                nextControl = other.m_control;
             }
+            Reset();
+            m_control = nextControl;
         }
         return *this;
     }
     Snapshot& operator=(Snapshot&& other) noexcept {
         if (this != &other) {
-            Reset();
-            m_control = other.m_control;
+            // Detach source before Reset() so a nested other is not freed while being read.
+            detail::SnapshotControl<T>* nextControl = other.m_control;
             other.m_control = nullptr;
+            Reset();
+            m_control = nextControl;
         }
         return *this;
     }
@@ -86,6 +101,11 @@ public:
     [[nodiscard]] size_t Size() const noexcept { return m_control != nullptr ? m_control->size : 0; }
     [[nodiscard]] const T* Data() const noexcept {
         return m_control != nullptr ? m_control->Elements() : nullptr;
+    }
+    [[nodiscard]] const T* begin() const noexcept { return Data(); }
+    [[nodiscard]] const T* end() const noexcept {
+        const T* data = Data();
+        return data != nullptr ? data + Size() : nullptr;
     }
     [[nodiscard]] Span<const T> View() const noexcept { return Span<const T>(Data(), Size()); }
     [[nodiscard]] uint32_t ReaderCount() const noexcept {
@@ -100,9 +120,11 @@ private:
         detail::SnapshotControl<T>* control = m_control;
         m_control = nullptr;
         if (control->count.TryRelease() == RefReleaseResult::DroppedToZero) {
-            T* elements = control->Elements();
-            for (size_t i = control->size; i > 0; --i) {
-                ArrayRelocator<T>::Destroy(elements + (i - 1));
+            if constexpr (!detail::kCanSkipDestroy<T>) {
+                T* elements = control->Elements();
+                for (size_t i = control->size; i > 0; --i) {
+                    ArrayRelocator<T>::Destroy(elements + (i - 1));
+                }
             }
             const AllocatorContext allocator = control->allocator;
             const size_t bytes = control->allocationBytes;
@@ -125,8 +147,11 @@ public:
     SnapshotPublisher() noexcept = default;
     explicit SnapshotPublisher(AllocatorContext allocator) noexcept : m_allocator(allocator) {}
     ~SnapshotPublisher() {
-        detail::SnapshotControl<T>* current = m_current.exchange(nullptr, std::memory_order_acq_rel);
+        detail::SnapshotControl<T>* current = m_current.exchange(nullptr, std::memory_order_seq_cst);
         if (current != nullptr) {
+            while (m_activeAcquires.load(std::memory_order_seq_cst) != 0) {
+                detail::SnapshotSpinPause();
+            }
             Snapshot<T> previous;
             previous.m_control = current;
         }
@@ -158,26 +183,35 @@ public:
         detail::SnapshotControl<T>* control = ::new (memory) detail::SnapshotControl<T>(m_allocator);
         control->size = count;
         control->allocationBytes = totalBytes;
-        T* elements = control->Elements();
-        size_t constructed = 0;
+        T* elements = control->ElementStorage();
         const T* source = writer.Data();
-        for (; constructed < count; ++constructed) {
-            if (!ArrayRelocator<T>::CopyConstruct(elements + constructed, source[constructed])) {
-                break;
+        if constexpr (detail::kCanTriviallyRelocate<T>) {
+            if (count != 0) {
+                memcpy(elements, source, elementBytes);
+            }
+        } else {
+            size_t constructed = 0;
+            for (; constructed < count; ++constructed) {
+                if (!ArrayRelocator<T>::CopyConstruct(elements + constructed, source[constructed])) {
+                    break;
+                }
+            }
+            if (constructed != count) {
+                for (size_t i = constructed; i > 0; --i) {
+                    ArrayRelocator<T>::Destroy(std::launder(elements + (i - 1)));
+                }
+                control->~SnapshotControl<T>();
+                m_allocator.DeallocateRaw(memory, totalBytes, alignment);
+                return false;
             }
         }
-        if (constructed != count) {
-            for (size_t i = constructed; i > 0; --i) {
-                ArrayRelocator<T>::Destroy(elements + (i - 1));
-            }
-            control->~SnapshotControl<T>();
-            m_allocator.DeallocateRaw(memory, totalBytes, alignment);
-            return false;
-        }
+        // Full seq_cst Dekker ordering across m_current and m_activeAcquires prevents
+        // ARM64 StoreLoad reordering between publisher retirement and reader acquire.
         detail::SnapshotControl<T>* previousControl = m_current.exchange(control, std::memory_order_seq_cst);
         m_generation.fetch_add(1, std::memory_order_release);
         if (previousControl != nullptr) {
-            while (m_activeAcquires.load(std::memory_order_acquire) != 0) {
+            while (m_activeAcquires.load(std::memory_order_seq_cst) != 0) {
+                detail::SnapshotSpinPause();
             }
             Snapshot<T> previous;
             previous.m_control = previousControl;
@@ -187,7 +221,7 @@ public:
 
     [[nodiscard]] Snapshot<T> Current() const noexcept {
         m_activeAcquires.fetch_add(1, std::memory_order_seq_cst);
-        detail::SnapshotControl<T>* control = m_current.load(std::memory_order_acquire);
+        detail::SnapshotControl<T>* control = m_current.load(std::memory_order_seq_cst);
         Snapshot<T> snapshot;
         if (control != nullptr && control->count.TryRetain()) {
             snapshot.m_control = control;

@@ -1456,7 +1456,8 @@ bool BuildRichSchemaDB(ClassDB& db, AllocatorContext scratchAlloc, Pcg32* shuffl
             p.name = InternOrEmpty(db, name);
             p.variantType = vt;
             p.flags = flags;
-            p.byteOffset = byteOffsetSalt + static_cast<uint32_t>(fieldId & 0xFFu); // non-persisted!
+            // Rotate the four 16-byte slots without falling outside the declared 64-byte type.
+            p.byteOffset = (byteOffsetSalt + 16u * static_cast<uint32_t>(t.properties.Size())) % t.size;
             p.defaultValue = defVal;
             (void)(t.properties.Reserve(t.properties.Size() + 1) && t.properties.TryPushBack(p));
         };
@@ -1639,6 +1640,32 @@ void RunShuffledSchemaSuite(SuiteReport& suite, HeapAllocator& heap, uint64_t se
                             uint64_t& outCanonicalSchemaHash) {
     const uint64_t activeBefore = heap.ActiveCount();
     const AllocatorContext alloc = heap.Context();
+
+    // Keep the out-of-range case separate from the valid offset permutations below.
+    {
+        ClassDB db(alloc);
+        TypeInfo type;
+        type.name = InternOrEmpty(db, "OffsetBoundary");
+        type.typeGuid = 1;
+        type.size = 64;
+        type.alignment = 8;
+        type.schemaVersion = 1;
+        type.properties = Array<PropertyInfo>(alloc);
+        PropertyInfo field;
+        field.name = InternOrEmpty(db, "value");
+        field.stableFieldId = 1;
+        field.variantType = VariantType::Int64;
+        field.defaultValue = Variant::FromInt64(0);
+        field.byteOffset = type.size;
+        CHECK(suite, type.properties.Reserve(1) && type.properties.TryPushBack(field));
+        const auto rejected = db.RegisterType(type);
+        CHECK(suite, rejected.IsErr() && rejected.Code() == ErrorCode::InvalidArgument);
+        CHECK(suite, db.FindByGuid(type.typeGuid) == nullptr);
+        if (PropertyInfo* stored = type.properties.TryGet(0)) {
+            stored->byteOffset = 56;
+            CHECK(suite, db.RegisterType(type).IsOk());
+        }
+    }
 
     // 4.1 Empty ClassDB and no-allocator ClassDB export guards.
     {

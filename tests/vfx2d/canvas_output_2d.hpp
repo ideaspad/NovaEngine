@@ -31,6 +31,9 @@ struct Canvas2DExtractionContext {
     rhi::SamplerHandle fallbackSampler{};
     rhi::RenderPipelineHandle fallbackInstancedPipeline{};
     rhi::RenderPipelineHandle fallbackMeshPipeline{};
+    // Optional per-BlendMode fallback pipelines (0=Alpha..4=Multiply); invalid entries fall back to generic default.
+    FixedArray<rhi::RenderPipelineHandle, static_cast<size_t>(BlendMode::Count)> fallbackInstancedPipelines{};
+    FixedArray<rhi::RenderPipelineHandle, static_cast<size_t>(BlendMode::Count)> fallbackMeshPipelines{};
 
     // Optional per-(instanceGeneration, emitterIndex, outputIndex) resource overrides & device-lost gate.
     const OutputBindingOverride2D* outputOverrides = nullptr;

@@ -57,6 +57,11 @@ def render_template_dir(
     if not meta_path.is_file():
         raise ResolveError("missing_template", f"Missing template metadata: {meta_path}", {"target": target})
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or meta.get("target") != target:
+        raise ResolveError(
+            "template_target_mismatch", f"Template metadata does not declare target {target}",
+            {"target": target, "actual": meta.get("target") if isinstance(meta, dict) else None},
+        )
     allowed_slots = set(meta.get("overlaySlots", []))
     rendered_files: list[str] = []
     preserved_slots: list[dict[str, str]] = []
@@ -76,8 +81,11 @@ def render_template_dir(
         if not src.is_file():
             raise ResolveError("missing_template_file", f"Missing template source: {src}", {"target": target})
         content = src.read_text(encoding="utf-8")
-        for key, value in variables.items():
-            content = content.replace("{{" + key + "}}", value)
+        content = re.sub(
+            r"\{\{([A-Za-z0-9_]+)\}\}",
+            lambda m: variables[m.group(1)] if m.group(1) in variables else m.group(0),
+            content,
+        )
         # Preserve whitelisted overlay blocks if overlay_dir already has customized files.
         if overlay_dir is not None:
             try:

@@ -1,7 +1,7 @@
 #include "jobs.hpp"
 #include <stdlib.h>
 
-#if !defined(__EMSCRIPTEN__) && !NOVA_SINGLE_THREADED
+#if !defined(__EMSCRIPTEN__) && (!defined(NOVA_SINGLE_THREADED) || !NOVA_SINGLE_THREADED)
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -74,13 +74,7 @@ Metrics JobSystem::Progress() const {
 #endif
 }
 bool JobSystem::CancellationRequested() const {
-    if (!m_started) {
-        return true;
-    }
-#if NOVA_NATIVE_WORKERS
-    std::lock_guard<std::mutex> guard(m_pool->lock);
-#endif
-    return m_cancel;
+    return m_abortRequested.load(std::memory_order_acquire);
 }
 Result<void> JobSystem::Start(AllocatorContext allocator, unsigned requested) {
     if (m_started) {
@@ -93,11 +87,12 @@ Result<void> JobSystem::Start(AllocatorContext allocator, unsigned requested) {
     m_current = {};
     m_ready = 0;
     m_running = 0;
+    m_remaining = 0;
     m_active = false;
     m_closed = false;
     m_cancel = false;
     m_failed = false;
-    m_remaining.store(0, std::memory_order_relaxed);
+    m_abortRequested.store(false, std::memory_order_release);
 #if NOVA_NATIVE_WORKERS
     const unsigned hardware = std::thread::hardware_concurrency();
     const unsigned available = hardware > 1 ? hardware - 1 : 0;
@@ -124,13 +119,28 @@ void JobSystem::Close() {
         return;
     }
 #if NOVA_NATIVE_WORKERS
-    std::lock_guard<std::mutex> guard(m_pool->lock);
-#endif
+    bool notifyDrained = false;
+    {
+        std::lock_guard<std::mutex> guard(m_pool->lock);
+        m_closed = true;
+        m_cancel = true;
+        m_abortRequested.store(true, std::memory_order_release);
+        if (!m_running) {
+            m_remaining = 0;
+            notifyDrained = true;
+        }
+    }
+    if (notifyDrained) {
+        m_pool->drained.notify_all();
+    }
+#else
     m_closed = true;
     m_cancel = true;
+    m_abortRequested.store(true, std::memory_order_release);
     if (!m_running) {
-        m_remaining.store(0, std::memory_order_release);
+        m_remaining = 0;
     }
+#endif
 }
 bool JobSystem::Stop() {
     if (!m_started) {
@@ -154,6 +164,7 @@ bool JobSystem::Stop() {
     m_pool.Reset();
     m_started = false;
     m_workers = 0;
+    m_abortRequested.store(true, std::memory_order_release);
     return true;
 }
 void JobSystem::Enqueue(unsigned node, unsigned owner) {
@@ -163,50 +174,61 @@ void JobSystem::Enqueue(unsigned node, unsigned owner) {
     }
 }
 Result<void> JobSystem::Submit(const Plan& plan, Identity ticket, Work work, void* context, Release release) {
-    if (runningPool || !m_started || m_active || m_closed) {
+    if (runningPool || !m_started || m_active) {
         return Fail(ErrorCode::InvalidState, "busy or not started");
     }
     if (!plan.Valid() || !work || !ticket.session || !ticket.world || !ticket.request) {
         return Fail(ErrorCode::InvalidArgument, "submission");
     }
+    unsigned toWake = 0;
+    {
 #if NOVA_NATIVE_WORKERS
-    std::lock_guard<std::mutex> guard(m_pool->lock);
+        std::lock_guard<std::mutex> guard(m_pool->lock);
 #endif
-    m_work = work;
-    m_context = context;
-    m_release = release;
-    m_plan = plan;
-    m_ticket = ticket;
-    m_cancel = false;
-    m_failed = false;
-    m_active = true;
-    m_current = {};
-    m_errors.Fill({});
-    m_remaining.store(plan.count, std::memory_order_relaxed);
-    for (unsigned i = 0; i < plan.count; ++i) {
-        unsigned count = 0;
-        for (uint32_t bits = plan.requiresMask[i]; bits; bits &= bits - 1) {
-            ++count;
+        if (m_closed) {
+            return Fail(ErrorCode::InvalidState, "busy or not started");
         }
-        m_dependencies[i].store(count, std::memory_order_relaxed);
-    }
-    // Initial work is placed on one deque. Peers steal from the opposite end.
-    unsigned newlyReady = 0;
-    for (unsigned i = 0; i < plan.count; ++i) {
-        const unsigned node = plan.order[i];
-        if (!plan.requiresMask[node]) {
-            Enqueue(node, 0);
-            ++newlyReady;
+        m_work = work;
+        m_context = context;
+        m_release = release;
+        m_plan = plan;
+        m_ticket = ticket;
+        m_cancel = false;
+        m_failed = false;
+        m_abortRequested.store(false, std::memory_order_release);
+        m_active = true;
+        m_current = {};
+        m_errors.Fill({});
+        m_remaining = plan.count;
+        for (unsigned i = 0; i < plan.count; ++i) {
+            unsigned count = 0;
+            for (uint32_t bits = plan.requiresMask[i]; bits; bits &= bits - 1) {
+                ++count;
+            }
+            m_dependencies[i] = count;
         }
+        // Initial work is placed on one deque. Peers steal from the opposite end.
+        unsigned newlyReady = 0;
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const unsigned node = plan.order[i];
+            if (!plan.requiresMask[node]) {
+                Enqueue(node, 0);
+                ++newlyReady;
+            }
+        }
+#if NOVA_NATIVE_WORKERS
+        toWake = newlyReady < m_pool->sleeping ? newlyReady : m_pool->sleeping;
+        m_pool->wakes += toWake;
+#else
+        (void)newlyReady;
+#endif
     }
 #if NOVA_NATIVE_WORKERS
-    const unsigned toWake = newlyReady < m_pool->sleeping ? newlyReady : m_pool->sleeping;
-    m_pool->wakes += toWake;
     for (unsigned i = 0; i < toWake; ++i) {
         m_pool->wake.notify_one();
     }
 #else
-    (void)newlyReady;
+    (void)toWake;
 #endif
     return {};
 }
@@ -230,6 +252,15 @@ void JobSystem::Execute(unsigned node) {
     runningPool = this;
     const Result<void> result = m_work(m_context, node);
     m_errors[node] = result.GetError();
+    if (!result.IsOk()) {
+        // Stop new claims before a potentially slow release callback. Complete
+        // still accounts for the failed claim only once its release has returned.
+#if NOVA_NATIVE_WORKERS
+        std::lock_guard<std::mutex> guard(m_pool->lock);
+#endif
+        m_failed = true;
+        m_abortRequested.store(true, std::memory_order_release);
+    }
     if (m_release) {
         m_release(m_context, node);
     }
@@ -238,25 +269,21 @@ void JobSystem::Execute(unsigned node) {
 unsigned JobSystem::Complete(unsigned node, unsigned worker) {
     --m_running;
     m_current.completion[m_current.returned++] = node;
-    if (!m_errors[node].IsOk()) {
-        m_failed = true;
-    }
     if (m_failed || m_cancel) {
         if (!m_running) {
-            m_remaining.store(0, std::memory_order_release);
+            m_remaining = 0;
         }
         return 0;
     }
     unsigned newlyReady = 0;
     for (unsigned i = 0; i < m_plan.count; ++i) {
         const unsigned next = m_plan.order[i];
-        if ((m_plan.requiresMask[next] & (uint32_t{1} << node)) &&
-            m_dependencies[next].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if ((m_plan.requiresMask[next] & (uint32_t{1} << node)) && --m_dependencies[next] == 0) {
             Enqueue(next, worker);
             ++newlyReady;
         }
     }
-    m_remaining.fetch_sub(1, std::memory_order_acq_rel);
+    --m_remaining;
     return newlyReady;
 }
 #if NOVA_NATIVE_WORKERS
@@ -276,23 +303,32 @@ void JobSystem::Worker(unsigned index) {
             return;
         }
         const unsigned node = Claim(index);
+        if (node >= kMaxNodes) {
+            continue;
+        }
         guard.unlock();
         Execute(node);
         guard.lock();
         const unsigned newlyReady = Complete(node, index);
+        unsigned toWake = 0;
         if (newlyReady && m_ready > 1 && !m_cancel && !m_failed && !m_pool->stop) {
             const unsigned othersNeeded = m_ready - 1;
-            unsigned toWake = newlyReady < othersNeeded ? newlyReady : othersNeeded;
+            toWake = newlyReady < othersNeeded ? newlyReady : othersNeeded;
             if (toWake > m_pool->sleeping) {
                 toWake = m_pool->sleeping;
             }
             m_pool->wakes += toWake;
+        }
+        const bool isDrained = (m_remaining == 0);
+        if (toWake || isDrained) {
+            guard.unlock();
             for (unsigned i = 0; i < toWake; ++i) {
                 m_pool->wake.notify_one();
             }
-        }
-        if (m_remaining.load(std::memory_order_relaxed) == 0) {
-            m_pool->drained.notify_all();
+            if (isDrained) {
+                m_pool->drained.notify_all();
+            }
+            guard.lock();
         }
     }
 }
@@ -301,13 +337,26 @@ Result<bool> JobSystem::Pump(unsigned budget) {
     if (runningPool || !m_active || m_workers) {
         return Fail(ErrorCode::InvalidState, "inline only");
     }
+#if NOVA_NATIVE_WORKERS
+    // A native owner may run inline while another thread closes the pool.
+    std::unique_lock<std::mutex> guard(m_pool->lock);
+#endif
     while (budget && m_ready && !m_failed && !m_cancel) {
         --budget;
         const unsigned node = Claim(0);
+        if (node >= kMaxNodes) {
+            break;
+        }
+#if NOVA_NATIVE_WORKERS
+        guard.unlock();
+#endif
         Execute(node);
+#if NOVA_NATIVE_WORKERS
+        guard.lock();
+#endif
         (void)Complete(node, 0);
     }
-    return m_remaining.load(std::memory_order_acquire) == 0;
+    return m_remaining == 0;
 }
 Result<void> JobSystem::Wait(Identity expected) {
     if (runningPool || noWaitDepth || !m_active) {
@@ -318,7 +367,7 @@ Result<void> JobSystem::Wait(Identity expected) {
     }
 #if NOVA_NATIVE_WORKERS
     std::unique_lock<std::mutex> guard(m_pool->lock);
-    while (m_remaining.load(std::memory_order_acquire)) {
+    while (m_remaining) {
         m_pool->drained.wait(guard);
     }
     m_current.sleeps = m_pool->sleeps;
@@ -340,7 +389,9 @@ Result<void> JobSystem::Wait(Identity expected) {
     for (unsigned i = 0; i < m_plan.count; ++i) {
         if (!m_errors[i].IsOk()) {
             Error error = m_errors[i];
-            error.position = i;
+            if (error.position == 0) {
+                error.position = i;
+            }
             return error;
         }
     }
@@ -358,11 +409,136 @@ Result<void> JobSystem::CancelAndDrain() {
         std::lock_guard<std::mutex> guard(m_pool->lock);
 #endif
         m_cancel = true;
+        m_abortRequested.store(true, std::memory_order_release);
         if (!m_running) {
-            m_remaining.store(0, std::memory_order_release);
+            m_remaining = 0;
         }
     }
     return Wait(m_ticket);
+}
+
+namespace {
+struct RangeWaveState {
+    RangeWork work = nullptr;
+    void* context = nullptr;
+    FixedArray<Chunk, kMaxNodes> chunks;
+    unsigned firstChunk = 0;
+
+    static Result<void> Run(void* state, unsigned node) {
+        RangeWaveState& wave = *static_cast<RangeWaveState*>(state);
+        Result<void> status = wave.work(wave.context, wave.chunks[node]);
+        if (!status) {
+            Error error = status.GetError();
+            if (error.position == 0) {
+                error.position = wave.firstChunk + node;
+            }
+            return error;
+        }
+        return status;
+    }
+};
+} // namespace
+
+Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, RangeWork work, void* context,
+                              unsigned grain) {
+    if (runningPool || noWaitDepth || !jobs.m_started || jobs.m_active) {
+        return Fail(ErrorCode::InvalidState, "busy or not started");
+    }
+#if NOVA_NATIVE_WORKERS
+    std::unique_lock<std::mutex> guard(jobs.m_pool->lock);
+#endif
+    if (jobs.m_closed) {
+        return Fail(ErrorCode::InvalidState, "busy or not started");
+    }
+    if (!grain || !work || !ticket.session || !ticket.world || !ticket.request) {
+        return Fail(ErrorCode::InvalidArgument, "range");
+    }
+    if (!jobs.m_workers || count == 0) {
+        jobs.m_cancel = false;
+        jobs.m_failed = false;
+        jobs.m_abortRequested.store(false, std::memory_order_release);
+        jobs.m_current = {};
+        if (count == 0) {
+            jobs.m_last = {};
+            return {};
+        }
+        // Single-threaded inline fast path: zero allocation, zero Fact sorting, zero deque overhead.
+        jobs.m_active = true;
+        jobs.m_ticket = ticket;
+        runningPool = &jobs;
+        Result<void> status{};
+        unsigned start = 0;
+        unsigned chunkIndex = 0;
+        while (start < count) {
+            const unsigned left = count - start;
+            const unsigned len = left < grain ? left : grain;
+            ++jobs.m_current.claimed;
+#if NOVA_NATIVE_WORKERS
+            guard.unlock();
+#endif
+            Result<void> chunkRes = work(context, Chunk{start, len});
+#if NOVA_NATIVE_WORKERS
+            guard.lock();
+#endif
+            if (jobs.m_current.returned < kMaxNodes) {
+                jobs.m_current.completion[jobs.m_current.returned] = chunkIndex;
+            }
+            ++jobs.m_current.returned;
+            if (!chunkRes) {
+                jobs.m_failed = true;
+                jobs.m_abortRequested.store(true, std::memory_order_release);
+                Error error = chunkRes.GetError();
+                if (error.position == 0) {
+                    error.position = chunkIndex;
+                }
+                status = error;
+                break;
+            }
+            if (jobs.m_cancel) {
+                status = Fail(ErrorCode::Canceled, "revoked ticket");
+                break;
+            }
+            start += len;
+            ++chunkIndex;
+        }
+        runningPool = nullptr;
+        jobs.m_last = jobs.m_current;
+        jobs.m_active = false;
+        return status;
+    }
+
+#if NOVA_NATIVE_WORKERS
+    guard.unlock();
+#endif
+    RangeWaveState wave{};
+    wave.work = work;
+    wave.context = context;
+    unsigned start = 0;
+    unsigned chunkBase = 0;
+    while (start < count) {
+        Plan plan;
+        unsigned waveNodes = 0;
+        while (start < count && waveNodes < kMaxNodes) {
+            const unsigned left = count - start;
+            const unsigned len = left < grain ? left : grain;
+            wave.chunks[waveNodes] = {start, len};
+            plan.order[waveNodes] = waveNodes;
+            start += len;
+            ++waveNodes;
+        }
+        plan.count = waveNodes;
+        wave.firstChunk = chunkBase;
+        Result<void> submitted = jobs.Submit(plan, ticket, RangeWaveState::Run, &wave);
+        if (!submitted) {
+            return submitted;
+        }
+        Result<void> waited = jobs.Wait(ticket);
+        if (!waited) {
+            return waited;
+        }
+        chunkBase += waveNodes;
+    }
+    return {};
 }
 
 bool Fact::Before(const Fact& other) const {
@@ -389,9 +565,17 @@ Batch::~Batch() {
 Result<void> Batch::Run(void* state, unsigned node) {
     Batch& batch = *static_cast<Batch*>(state);
     const Chunk range = batch.m_chunks[node];
-    return batch.m_transform(batch.m_context, batch.m_firstNode + node, range,
-                             batch.m_frozen.AsSpan().Subspan(range.start, range.count),
-                             batch.m_staged.AsSpan().Subspan(range.start, range.count));
+    Result<void> status = batch.m_transform(batch.m_context, batch.m_firstNode + node, range,
+                                            batch.m_frozen.AsSpan().Subspan(range.start, range.count),
+                                            batch.m_staged.AsSpan().Subspan(range.start, range.count));
+    if (!status) {
+        Error error = status.GetError();
+        if (error.position == 0) {
+            error.position = batch.m_firstNode + node;
+        }
+        return error;
+    }
+    return status;
 }
 Result<void> Batch::ParallelFor(JobSystem& jobs, Identity ticket, Span<const uint32_t> input, unsigned resultSlots,
                                 Transform transform, void* context, unsigned grain) {
@@ -503,11 +687,7 @@ Result<void> Batch::Finish(Identity current, Span<uint32_t> values, Span<Fact> s
         }
         m_jobs = nullptr;
         if (!status) {
-            Error error = status.GetError();
-            if (error.code != ErrorCode::Canceled) {
-                error.position += m_firstNode;
-            }
-            return error;
+            return status;
         }
         const Chunk last = m_chunks[m_count - 1];
         if (last.start + last.count == m_frozen.Size()) {

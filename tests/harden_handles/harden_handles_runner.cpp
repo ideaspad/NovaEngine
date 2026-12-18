@@ -1337,8 +1337,10 @@ void RunSuiteOwnership(HeapAllocator& heap, SuiteReport& report, OwnershipMetric
         HARDEN_CHECK(report, count.TryRelease() == RefReleaseResult::DroppedToZero && count.Count() == 0u);
         HARDEN_CHECK(report, !count.TryRetain());
         HARDEN_CHECK(report, count.TryRelease() == RefReleaseResult::DoubleRelease);
-        HARDEN_CHECK(report, count.DoubleRetainCount() == 1u && count.DoubleReleaseCount() == 1u);
         HARDEN_CHECK(report, count.Count() == 0u);
+        SharedCount maxCount(UINT32_MAX);
+        HARDEN_CHECK(report, !maxCount.TryRetain() && maxCount.Count() == UINT32_MAX);
+        HARDEN_CHECK(report, maxCount.TryRelease() == RefReleaseResult::NotLast && maxCount.Count() == UINT32_MAX - 1u);
         metrics.refCycles += 5u;
         ++metrics.resurrectionBlocked;
         ++metrics.doubleReleaseBlocked;

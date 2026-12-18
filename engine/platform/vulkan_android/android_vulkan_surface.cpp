@@ -5,14 +5,36 @@
 #include <string.h>
 #include <utility>
 
-#if defined(__ANDROID__)
-#define VK_USE_PLATFORM_ANDROID_KHR 1
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+#include "vulkan_device.hpp"
+#include "commands/command_encoder.hpp"
 #include <android/native_window.h>
-#include <vulkan/vulkan.h>
-#include <vulkan/vulkan_android.h>
+#include <vulkan/vulkan_core.h>
 #endif
 
 namespace nova::platform::vulkan_android {
+
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+Result<Unique<rhi::VulkanDevice>> OpenAndroidVulkanDevice(
+        AllocatorContext allocator, void* nativeWindow, rhi::ISurface& surface,
+        rhi::VulkanDiagnostics& diagnostics, bool validation) noexcept {
+    using OpenResult = Result<Unique<rhi::VulkanDevice>>;
+    if (!nativeWindow || !allocator.IsValid()) {
+        return OpenResult::Failure({ErrorCode::InvalidArgument, StringView("Platform.VulkanAndroid"),
+                                    StringView("invalid native window or allocator"), 0});
+    }
+    auto device = MakeUnique<rhi::VulkanDevice>(allocator, allocator);
+    if (!device) {
+        return OpenResult::Failure({ErrorCode::OutOfMemory, StringView("Platform.VulkanAndroid"),
+                                    StringView("VulkanDevice allocation"), 0});
+    }
+    auto opened = device->Open(nativeWindow, surface, diagnostics, validation);
+    if (opened.IsErr()) {
+        return OpenResult::Failure(opened.GetError());
+    }
+    return OpenResult::Success(std::move(device));
+}
+#endif
 
 namespace {
 
@@ -41,7 +63,7 @@ void CopyName(char* dst, size_t cap, const char* src) noexcept {
     dst[n] = '\0';
 }
 
-#if defined(__ANDROID__)
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
 [[nodiscard]] PreTransform FromVkTransform(VkSurfaceTransformFlagBitsKHR bit) noexcept {
     switch (bit) {
         case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: return PreTransform::Rotate90;
@@ -59,7 +81,7 @@ namespace detail {
 struct Impl {
     AllocatorContext allocator{};
     bool mockMode = false;
-    bool preferSrgb = true;
+    bool validation = false;
     bool mailboxPresent = false;
     u32 requestedMinImages = 3;
     SurfaceState state = SurfaceState::Active;
@@ -69,18 +91,12 @@ struct Impl {
     AndroidVulkanStats stats{};
     String lastDiagnostic;
 
-#if defined(__ANDROID__)
-    VkInstance instance = VK_NULL_HANDLE;
-    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
-    VkDevice device = VK_NULL_HANDLE;
-    VkQueue graphicsQueue = VK_NULL_HANDLE;
-    u32 graphicsQueueFamily = 0;
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    VkSemaphore imageAvailable = VK_NULL_HANDLE;
-    VkFormat vkFormat = VK_FORMAT_R8G8B8A8_UNORM;
-    VkColorSpaceKHR vkColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    VkSurfaceTransformFlagBitsKHR currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+    ANativeWindow* window = nullptr;
+    rhi::VulkanDiagnostics diagnostics{};
+    Unique<rhi::VulkanDevice> device;
+    rhi::SwapchainHandle chain{};
+    rhi::SwapchainImage image{};
 #endif
 
     explicit Impl(AllocatorContext alloc) noexcept : allocator(alloc), lastDiagnostic(alloc) {}
@@ -89,125 +105,99 @@ struct Impl {
         (void)lastDiagnostic.TryAssign(StringView(msg != nullptr ? msg : ""));
     }
 
-#if defined(__ANDROID__)
-    void DestroySwapchainAndSurface() noexcept {
-        if (device != VK_NULL_HANDLE) {
-            vkDeviceWaitIdle(device);
-            if (swapchain != VK_NULL_HANDLE) {
-                vkDestroySwapchainKHR(device, swapchain, nullptr);
-                swapchain = VK_NULL_HANDLE;
-            }
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+    Result<void> Attach(AndroidVulkanSurface& surface, void* nativeWindow, AndroidVulkanInfo& info) noexcept {
+        if (!nativeWindow) {
+            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "ANativeWindow is null"));
         }
-        if (surface != VK_NULL_HANDLE && instance != VK_NULL_HANDLE) {
-            vkDestroySurfaceKHR(instance, surface, nullptr);
-            surface = VK_NULL_HANDLE;
+        window = static_cast<ANativeWindow*>(nativeWindow);
+        ANativeWindow_acquire(window);
+        diagnostics = {};
+        auto opened = OpenAndroidVulkanDevice(allocator, window, surface, diagnostics, validation);
+        if (!opened) {
+            DestroyAll();
+            return Result<void>::Failure(opened.GetError());
         }
+        device = std::move(opened.Value());
+        info.apiVersion = diagnostics.startup.adapters[diagnostics.startup.selected].apiVersion;
+        CopyName(info.deviceName, sizeof(info.deviceName), diagnostics.adapter);
+        info.isRealAndroidVulkan = true;
+        info.surfaceCreated = true;
+        return Result<void>::Success();
     }
 
-    Result<void> BuildRealSwapchain(u32 reqW, u32 reqH, AndroidVulkanInfo& info) noexcept {
-        if (device == VK_NULL_HANDLE || surface == VK_NULL_HANDLE) {
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "Vulkan device/surface unavailable"));
-        }
-        VkSurfaceCapabilitiesKHR caps{};
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps) != VK_SUCCESS) {
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed"));
-        }
-        u32 width = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent.width : reqW;
-        u32 height = caps.currentExtent.height != 0xFFFFFFFFu ? caps.currentExtent.height : reqH;
-        if (width == 0 || height == 0) {
-            state = SurfaceState::Minimized;
-            info.swapchainActive = false;
-            info.extent = {0, 0};
-            return Result<void>::Success();
-        }
-        if (width < caps.minImageExtent.width) width = caps.minImageExtent.width;
-        if (width > caps.maxImageExtent.width) width = caps.maxImageExtent.width;
-        if (height < caps.minImageExtent.height) height = caps.minImageExtent.height;
-        if (height > caps.maxImageExtent.height) height = caps.maxImageExtent.height;
-
-        u32 imgCount = requestedMinImages > caps.minImageCount ? requestedMinImages : caps.minImageCount;
-        if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) {
-            imgCount = caps.maxImageCount;
-        }
-
-        u32 fmtCount = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &fmtCount, nullptr);
-        if (fmtCount > 0) {
-            VkSurfaceFormatKHR fmts[16]{};
-            u32 toQuery = fmtCount > 16u ? 16u : fmtCount;
-            vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &toQuery, fmts);
-            vkFormat = fmts[0].format;
-            vkColorSpace = fmts[0].colorSpace;
-            const VkFormat desired = preferSrgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-            for (u32 i = 0; i < toQuery; ++i) {
-                if (fmts[i].format == desired) {
-                    vkFormat = fmts[i].format;
-                    vkColorSpace = fmts[i].colorSpace;
-                    break;
-                }
+    Result<void> Configure(AndroidVulkanSurface& surface, AndroidVulkanInfo& info, u32 width, u32 height) noexcept {
+        if (chain) {
+            auto resized = device->ReconfigureSwapchain(chain, width, height);
+            if (!resized) {
+                return resized;
             }
+        } else if (width && height) {
+            rhi::SwapchainDesc desc{};
+            desc.surface = &surface;
+            desc.width = width;
+            desc.height = height;
+            desc.format = info.format;
+            desc.imageCount = requestedMinImages;
+            desc.vsync = !mailboxPresent;
+            auto created = device->CreateSwapchain(desc);
+            if (!created && desc.format == Format::RGBA8Srgb &&
+                created.GetError().code == ErrorCode::UnsupportedPlatform) {
+                desc.format = Format::RGBA8Unorm;
+                created = device->CreateSwapchain(desc);
+            }
+            if (!created) {
+                return Result<void>::Failure(created.GetError());
+            }
+            chain = created.Value();
+            info.format = desc.format;
         }
-
-        VkCompositeAlphaFlagBitsKHR composite = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-        if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0) {
-            composite = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
-        }
-        currentTransform = caps.currentTransform;
-
-        VkSwapchainKHR oldSwap = swapchain;
-        VkSwapchainCreateInfoKHR sci{};
-        sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-        sci.surface = surface;
-        sci.minImageCount = imgCount;
-        sci.imageFormat = vkFormat;
-        sci.imageColorSpace = vkColorSpace;
-        sci.imageExtent = {width, height};
-        sci.imageArrayLayers = 1;
-        sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        sci.preTransform = currentTransform;
-        sci.compositeAlpha = composite;
-        sci.presentMode = mailboxPresent ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
-        sci.clipped = VK_TRUE;
-        sci.oldSwapchain = oldSwap;
-
-        VkSwapchainKHR nextSwap = VK_NULL_HANDLE;
-        if (vkCreateSwapchainKHR(device, &sci, nullptr, &nextSwap) != VK_SUCCESS) {
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InternalError, "vkCreateSwapchainKHR failed"));
-        }
-        if (oldSwap != VK_NULL_HANDLE) {
-            vkDestroySwapchainKHR(device, oldSwap, nullptr);
-        }
-        swapchain = nextSwap;
-
-        u32 actualCount = 0;
-        vkGetSwapchainImagesKHR(device, swapchain, &actualCount, nullptr);
-        info.imageCount = actualCount > 0 ? actualCount : imgCount;
-        info.extent = {width, height};
-        info.format = (vkFormat == VK_FORMAT_R8G8B8A8_SRGB) ? Format::RGBA8Srgb : Format::RGBA8Unorm;
-        info.preTransform = FromVkTransform(currentTransform);
-        info.swapchainActive = true;
-        info.swapchainGeneration += 1u;
-        stats.swapchainRebuilds += 1u;
-        state = SurfaceState::Active;
+        info.imageCount = diagnostics.imageCount;
+        info.preTransform = FromVkTransform(static_cast<VkSurfaceTransformFlagBitsKHR>(diagnostics.surfaceTransform));
         return Result<void>::Success();
+    }
+
+    // The legacy index-only probe has no renderer. Submit a real clear pass
+    // so the image has defined contents and a valid layout before presentation.
+    // The application shell owns its own commands via OpenAndroidVulkanDevice.
+    Result<void> PresentProbeFrame() noexcept {
+        rhi::CommandEncoder encoder;
+        auto result = encoder.Initialize(*device, allocator);
+        rhi::RenderPassColorAttachment color{};
+        color.view = image.view;
+        color.clearValue = {0.05f, 0.10f, 0.16f, 1.0f};
+        rhi::RenderPassDesc pass{};
+        pass.colorAttachments = {&color, 1};
+        if (result) {
+            result = encoder.BeginRenderPass(pass);
+        }
+        if (result) {
+            result = encoder.EndRenderPass();
+        }
+        if (!result) {
+            return result;
+        }
+        auto commands = encoder.Finish();
+        if (!commands) {
+            return Result<void>::Failure(commands.GetError());
+        }
+        auto token = device->Submit(commands.Value());
+        if (!token) {
+            return Result<void>::Failure(token.GetError());
+        }
+        acquired = false;
+        return device->Present(chain, image, token.Value());
     }
 #endif
 
     void DestroyAll() noexcept {
-#if defined(__ANDROID__)
-        DestroySwapchainAndSurface();
-        if (device != VK_NULL_HANDLE) {
-            if (imageAvailable != VK_NULL_HANDLE) {
-                vkDestroySemaphore(device, imageAvailable, nullptr);
-                imageAvailable = VK_NULL_HANDLE;
-            }
-            vkDestroyDevice(device, nullptr);
-            device = VK_NULL_HANDLE;
-        }
-        if (instance != VK_NULL_HANDLE) {
-            vkDestroyInstance(instance, nullptr);
-            instance = VK_NULL_HANDLE;
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+        device.Reset();
+        chain = {};
+        image = {};
+        if (window) {
+            ANativeWindow_release(window);
+            window = nullptr;
         }
 #endif
     }
@@ -216,7 +206,7 @@ struct Impl {
 } // namespace detail
 
 bool AndroidVulkanSurface::IsAndroidVulkanAvailable() noexcept {
-#if defined(__ANDROID__)
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
     return true;
 #else
     return false;
@@ -243,23 +233,29 @@ Result<Unique<AndroidVulkanSurface>> AndroidVulkanSurface::Create(
                 MakeVkAndroidError(ErrorCode::InvalidArgument, "allocator context is invalid"));
     }
 
-#if !defined(__ANDROID__)
+#if !defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!config.enableMockDriverForTests) {
         if (outDiagnostic != nullptr) {
-            (void)outDiagnostic->TryAssign(StringView("Android Vulkan surface requires __ANDROID__ runtime"));
+            (void)outDiagnostic->TryAssign(StringView("Android Vulkan surface requires NOVA_ANDROID_VULKAN_DRIVER runtime"));
         }
         return Result<Unique<AndroidVulkanSurface>>::Failure(
                 MakeVkAndroidError(ErrorCode::UnsupportedPlatform, "Android Vulkan requires Android platform"));
     }
 #endif
 
+#if defined(NOVA_SHIPPING)
+    if (config.enableMockDriverForTests) {
+        return Result<Unique<AndroidVulkanSurface>>::Failure(
+                MakeVkAndroidError(ErrorCode::UnsupportedPlatform, "mock driver disabled in shipping"));
+    }
+#endif
     void* raw = allocator.AllocateRaw(sizeof(detail::Impl), alignof(detail::Impl));
     if (raw == nullptr) {
         return Result<Unique<AndroidVulkanSurface>>::Failure(
                 MakeVkAndroidError(ErrorCode::OutOfMemory, "failed to allocate AndroidVulkanSurface impl"));
     }
     detail::Impl* impl = new (raw) detail::Impl(allocator);
-    impl->preferSrgb = config.preferSrgb;
+    impl->validation = config.enableValidation;
     impl->mailboxPresent = config.mailboxPresent;
     impl->requestedMinImages = config.minImageCount > 0 ? config.minImageCount : 3u;
 
@@ -271,138 +267,14 @@ Result<Unique<AndroidVulkanSurface>> AndroidVulkanSurface::Create(
 
     AndroidVulkanInfo info{};
 
-#if defined(__ANDROID__)
-    if (!config.enableMockDriverForTests) {
-        if (config.nativeWindow == nullptr) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::InvalidArgument, "ANativeWindow* is required for Android Vulkan surface"));
-        }
-        impl->mockMode = false;
-        info.isRealAndroidVulkan = true;
-
-        VkApplicationInfo appInfo{};
-        appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-        appInfo.pApplicationName = "NovaEngine";
-        appInfo.apiVersion = VK_API_VERSION_1_1;
-
-        const char* exts[2] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
-        VkInstanceCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-        ici.pApplicationInfo = &appInfo;
-        ici.enabledExtensionCount = 2;
-        ici.ppEnabledExtensionNames = exts;
-        if (vkCreateInstance(&ici, nullptr, &impl->instance) != VK_SUCCESS) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::UnsupportedPlatform, "vkCreateInstance failed"));
-        }
-
-        VkAndroidSurfaceCreateInfoKHR asci{};
-        asci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-        asci.window = static_cast<ANativeWindow*>(config.nativeWindow);
-        if (vkCreateAndroidSurfaceKHR(impl->instance, &asci, nullptr, &impl->surface) != VK_SUCCESS) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::InternalError, "vkCreateAndroidSurfaceKHR failed"));
-        }
-        info.surfaceCreated = true;
-
-        u32 devCount = 0;
-        vkEnumeratePhysicalDevices(impl->instance, &devCount, nullptr);
-        if (devCount == 0) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::UnsupportedPlatform, "no Vulkan physical devices"));
-        }
-        VkPhysicalDevice devs[8]{};
-        u32 qCount = devCount > 8u ? 8u : devCount;
-        vkEnumeratePhysicalDevices(impl->instance, &qCount, devs);
-        bool found = false;
-        for (u32 d = 0; d < qCount && !found; ++d) {
-            u32 famCount = 0;
-            vkGetPhysicalDeviceQueueFamilyProperties(devs[d], &famCount, nullptr);
-            VkQueueFamilyProperties fams[16]{};
-            u32 fq = famCount > 16u ? 16u : famCount;
-            vkGetPhysicalDeviceQueueFamilyProperties(devs[d], &fq, fams);
-            for (u32 f = 0; f < fq; ++f) {
-                VkBool32 present = VK_FALSE;
-                vkGetPhysicalDeviceSurfaceSupportKHR(devs[d], f, impl->surface, &present);
-                if ((fams[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0 && present == VK_TRUE) {
-                    impl->physicalDevice = devs[d];
-                    impl->graphicsQueueFamily = f;
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if (!found) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::UnsupportedPlatform, "no graphics+present Vulkan queue"));
-        }
-
-        VkPhysicalDeviceProperties props{};
-        vkGetPhysicalDeviceProperties(impl->physicalDevice, &props);
-        info.apiVersion = props.apiVersion;
-        CopyName(info.deviceName, sizeof(info.deviceName), props.deviceName);
-
-        const float prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{};
-        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        qci.queueFamilyIndex = impl->graphicsQueueFamily;
-        qci.queueCount = 1;
-        qci.pQueuePriorities = &prio;
-
-        const char* devExts[1] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-        VkDeviceCreateInfo dci{};
-        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        dci.queueCreateInfoCount = 1;
-        dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = devExts;
-        if (vkCreateDevice(impl->physicalDevice, &dci, nullptr, &impl->device) != VK_SUCCESS) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::InternalError, "vkCreateDevice failed"));
-        }
-        vkGetDeviceQueue(impl->device, impl->graphicsQueueFamily, 0, &impl->graphicsQueue);
-
-        VkSemaphoreCreateInfo semInfo{};
-        semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        if (vkCreateSemaphore(impl->device, &semInfo, nullptr, &impl->imageAvailable) != VK_SUCCESS) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(
-                    MakeVkAndroidError(ErrorCode::InternalError, "vkCreateSemaphore failed"));
-        }
-
-        auto swRes = impl->BuildRealSwapchain(config.width, config.height, info);
-        if (!swRes) {
-            cleanup();
-            return Result<Unique<AndroidVulkanSurface>>::Failure(swRes.GetError());
-        }
-    } else
-#endif
-    {
+    info.format = config.preferSrgb ? Format::RGBA8Srgb : Format::RGBA8Unorm;
+    if (config.enableMockDriverForTests) {
         impl->mockMode = true;
         info.isRealAndroidVulkan = false;
         info.surfaceCreated = true;
         info.apiVersion = (1u << 22) | (3u << 12);
         info.imageCount = impl->requestedMinImages;
-        info.format = config.preferSrgb ? Format::RGBA8Srgb : Format::RGBA8Unorm;
-        info.preTransform = PreTransform::Identity;
         CopyName(info.deviceName, sizeof(info.deviceName), "AndroidVulkanContractMockGPU");
-        if (config.width == 0 || config.height == 0) {
-            info.extent = {0, 0};
-            info.swapchainActive = false;
-            impl->state = SurfaceState::Minimized;
-        } else {
-            info.extent = {config.width, config.height};
-            info.swapchainActive = true;
-            info.swapchainGeneration = 1;
-            impl->stats.swapchainRebuilds = 1;
-            impl->state = SurfaceState::Active;
-        }
     }
 
     Unique<AndroidVulkanSurface> surf = MakeUnique<AndroidVulkanSurface>(allocator, impl, info);
@@ -410,6 +282,24 @@ Result<Unique<AndroidVulkanSurface>> AndroidVulkanSurface::Create(
         cleanup();
         return Result<Unique<AndroidVulkanSurface>>::Failure(
                 MakeVkAndroidError(ErrorCode::OutOfMemory, "failed to allocate AndroidVulkanSurface"));
+    }
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+    if (!impl->mockMode) {
+        auto attached = impl->Attach(*surf, config.nativeWindow, surf->m_info);
+        if (!attached) {
+            if (outDiagnostic) {
+                (void)outDiagnostic->TryAssign(attached.GetError().message);
+            }
+            return Result<Unique<AndroidVulkanSurface>>::Failure(attached.GetError());
+        }
+    }
+#endif
+    auto resized = surf->Resize(config.width, config.height);
+    if (!resized) {
+        if (outDiagnostic) {
+            (void)outDiagnostic->TryAssign(resized.GetError().message);
+        }
+        return Result<Unique<AndroidVulkanSurface>>::Failure(resized.GetError());
     }
     if (outDiagnostic != nullptr) {
         (void)outDiagnostic->TryAssign(StringView("Android Vulkan surface created"));
@@ -449,6 +339,23 @@ Result<void> AndroidVulkanSurface::Resize(u32 width, u32 height, PreTransform tr
     if (m_impl->state == SurfaceState::Lost) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
+    if (!m_info.surfaceCreated || m_impl->acquired) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "surface detached or image pending"));
+    }
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+    if (!m_impl->mockMode) {
+        m_impl->state = SurfaceState::Active;
+        auto configured = m_impl->Configure(*this, m_info, width, height);
+        if (!configured) {
+            m_impl->state = configured.GetError().code == ErrorCode::DeviceLost ?
+                            SurfaceState::Lost : SurfaceState::OutOfDate;
+            m_info.swapchainActive = false;
+            (void)m_impl->lastDiagnostic.TryAssign(configured.GetError().message);
+            return configured;
+        }
+        transform = m_info.preTransform;
+    }
+#endif
     if (width == 0 || height == 0) {
         m_info.extent = {0, 0};
         m_info.swapchainActive = false;
@@ -456,11 +363,6 @@ Result<void> AndroidVulkanSurface::Resize(u32 width, u32 height, PreTransform tr
         m_impl->acquired = false;
         return Result<void>::Success();
     }
-#if defined(__ANDROID__)
-    if (!m_impl->mockMode) {
-        return m_impl->BuildRealSwapchain(width, height, m_info);
-    }
-#endif
     m_info.extent = {width, height};
     m_info.preTransform = transform;
     m_info.swapchainActive = true;
@@ -478,9 +380,9 @@ Result<void> AndroidVulkanSurface::SuspendSurface() noexcept {
     if (m_impl->state == SurfaceState::Lost) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
-#if defined(__ANDROID__)
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
-        m_impl->DestroySwapchainAndSurface();
+        m_impl->DestroyAll();
     }
 #endif
     m_info.surfaceCreated = false;
@@ -499,32 +401,28 @@ Result<void> AndroidVulkanSurface::ResumeSurface(void* nativeWindow, u32 width, 
     if (m_impl->state == SurfaceState::Lost) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "Vulkan device lost"));
     }
-#if defined(__ANDROID__)
+    if (m_info.surfaceCreated) {
+        return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "suspend before resume"));
+    }
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
-        if (nativeWindow == nullptr) {
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "ANativeWindow* null on resume"));
+        auto attached = m_impl->Attach(*this, nativeWindow, m_info);
+        if (!attached) {
+            return attached;
         }
-        m_impl->DestroySwapchainAndSurface();
-        VkAndroidSurfaceCreateInfoKHR asci{};
-        asci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
-        asci.window = static_cast<ANativeWindow*>(nativeWindow);
-        if (vkCreateAndroidSurfaceKHR(m_impl->instance, &asci, nullptr, &m_impl->surface) != VK_SUCCESS) {
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "vkCreateAndroidSurfaceKHR resume failed"));
-        }
-        m_info.surfaceCreated = true;
-        auto swRes = m_impl->BuildRealSwapchain(width, height, m_info);
-        if (!swRes) {
-            return swRes;
-        }
-        m_impl->stats.resumeCount += 1u;
-        return Result<void>::Success();
     }
 #else
     (void)nativeWindow;
 #endif
     m_info.surfaceCreated = true;
+    auto resized = Resize(width, height, m_info.preTransform);
+    if (!resized) {
+        m_impl->DestroyAll();
+        m_info.surfaceCreated = false;
+        return resized;
+    }
     m_impl->stats.resumeCount += 1u;
-    return Resize(width, height, m_info.preTransform);
+    return Result<void>::Success();
 }
 
 Result<u32> AndroidVulkanSurface::AcquireNextSwapchainImage() noexcept {
@@ -541,22 +439,24 @@ Result<u32> AndroidVulkanSurface::AcquireNextSwapchainImage() noexcept {
     if (m_impl->state == SurfaceState::OutOfDate) {
         return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "swapchain out of date"));
     }
+    if (m_impl->acquired) {
+        return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::InvalidState, "image pending presentation"));
+    }
     u32 idx = 0;
-#if defined(__ANDROID__)
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
-        const VkResult r = vkAcquireNextImageKHR(
-                m_impl->device, m_impl->swapchain, UINT64_MAX, m_impl->imageAvailable, VK_NULL_HANDLE, &idx);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-            m_impl->state = SurfaceState::OutOfDate;
-            return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "VK_ERROR_OUT_OF_DATE_KHR"));
+        auto next = m_impl->device->AcquireNextImage(m_impl->chain);
+        if (!next) {
+            if (next.GetError().code == ErrorCode::DeviceLost) {
+                NotifyDeviceLost();
+            } else if (next.GetError().position != VK_TIMEOUT) {
+                NotifyOutOfDate();
+            }
+            (void)m_impl->lastDiagnostic.TryAssign(next.GetError().message);
+            return Result<u32>::Failure(next.GetError());
         }
-        if (r == VK_ERROR_DEVICE_LOST) {
-            NotifyDeviceLost();
-            return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "VK_ERROR_DEVICE_LOST"));
-        }
-        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
-            return Result<u32>::Failure(MakeVkAndroidError(ErrorCode::InternalError, "vkAcquireNextImageKHR failed"));
-        }
+        m_impl->image = next.Value();
+        idx = m_impl->image.imageIndex;
     } else
 #endif
     {
@@ -579,30 +479,21 @@ Result<void> AndroidVulkanSurface::PresentSwapchainImage(u32 imageIndex) noexcep
     if (!m_impl->acquired || imageIndex != m_impl->acquiredIndex) {
         return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InvalidArgument, "image not acquired"));
     }
-    m_impl->acquired = false;
-#if defined(__ANDROID__)
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
     if (!m_impl->mockMode) {
-        VkPresentInfoKHR pi{};
-        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-        pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &m_impl->imageAvailable;
-        pi.swapchainCount = 1;
-        pi.pSwapchains = &m_impl->swapchain;
-        pi.pImageIndices = &imageIndex;
-        const VkResult r = vkQueuePresentKHR(m_impl->graphicsQueue, &pi);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
-            m_impl->state = SurfaceState::OutOfDate;
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::SurfaceLost, "swapchain out of date on present"));
-        }
-        if (r == VK_ERROR_DEVICE_LOST) {
-            NotifyDeviceLost();
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::DeviceLost, "VK_ERROR_DEVICE_LOST on present"));
-        }
-        if (r != VK_SUCCESS) {
-            return Result<void>::Failure(MakeVkAndroidError(ErrorCode::InternalError, "vkQueuePresentKHR failed"));
+        auto presented = m_impl->PresentProbeFrame();
+        if (!presented) {
+            if (presented.GetError().code == ErrorCode::DeviceLost) {
+                NotifyDeviceLost();
+            } else if (!m_impl->acquired) {
+                NotifyOutOfDate();
+            }
+            (void)m_impl->lastDiagnostic.TryAssign(presented.GetError().message);
+            return presented;
         }
     }
 #endif
+    m_impl->acquired = false;
     m_impl->stats.framesPresented += 1u;
     return Result<void>::Success();
 }

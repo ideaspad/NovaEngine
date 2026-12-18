@@ -8,7 +8,7 @@ namespace {
 }
 
 void BuildDefaultActionMap(FixedArray<input::ActionDef, 6>& actions,
-                           FixedArray<input::InputBinding, 11>& bindings) noexcept {
+                           FixedArray<input::InputBinding, 10>& bindings) noexcept {
     actions[0] = input::ActionDef{kActionMove, input::ActionValueType::Axis2D, input::AggregateMode::SumClamp, 0u};
     actions[1] = input::ActionDef{kActionJump, input::ActionValueType::Button, input::AggregateMode::MaxMagnitude, 4u};
     actions[2] =
@@ -36,12 +36,11 @@ void BuildDefaultActionMap(FixedArray<input::ActionDef, 6>& actions,
     bindings[6] = input::InputBinding{107u, kActionSecondary, input::DeviceKind::Keyboard, KeyK};
     bindings[7] = input::InputBinding{108u, kActionSecondary, input::DeviceKind::Keyboard, KeyX};
 
-    // Pause (Escape, P)
+    // Pause (Escape only; KeyP hijack removed per RFC-0012 Pillar 5/6)
     bindings[8] = input::InputBinding{109u, kActionPause, input::DeviceKind::Keyboard, KeyEscape};
-    bindings[9] = input::InputBinding{110u, kActionPause, input::DeviceKind::Keyboard, KeyP};
 
     // Pointer action (MouseLeft)
-    bindings[10] = input::InputBinding{111u, kActionPointer, input::DeviceKind::Mouse, MouseLeft};
+    bindings[9] = input::InputBinding{111u, kActionPointer, input::DeviceKind::Mouse, MouseLeft};
 }
 
 } // namespace
@@ -100,7 +99,7 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
                 mapRes = m_actionMap.Load(config.allocator, config.customActions, config.customBindings);
             } else {
                 FixedArray<input::ActionDef, 6> defaultActions{};
-                FixedArray<input::InputBinding, 11> defaultBindings{};
+                FixedArray<input::InputBinding, 10> defaultBindings{};
                 BuildDefaultActionMap(defaultActions, defaultBindings);
                 mapRes = m_actionMap.Load(config.allocator, defaultActions.AsSpan(), defaultBindings.AsSpan());
             }
@@ -137,7 +136,7 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     }
 
     Result<void> initRes = m_router.Initialize(config.allocator, config.scope, m_actionMap, input::InputSource::Live,
-                                               config.queueCapacity, config.routeHooks);
+                                               config.queueCapacity, TrackingHooks(config.routeHooks));
     if (initRes.IsErr()) {
         RecordError(initRes.GetError());
         m_actionMap.Clear();
@@ -145,7 +144,6 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
     }
 
     m_lastHostUs = 0u;
-    m_routerTick = 0u;
     Result<input::DeviceId> kb = m_router.Connect(input::DeviceKind::Keyboard, 0u);
     if (kb.IsErr()) {
         RecordError(kb.GetError());
@@ -165,30 +163,178 @@ Result<void> InputSystem2D::Initialize(const InputSystemConfig& config) noexcept
         return touch.GetError();
     }
 
+    m_consumer = config.routeHooks;
     m_mappingPolicy = config.mappingPolicy;
     m_keyboardDevice = kb.Value();
     m_mouseDevice = mouse.Value();
     m_touchDevice = touch.Value();
     m_lastFrame = nullptr;
     m_lastPointerLogical = Vec2{};
-    m_pointerDown = false;
+    ClearTrackedPhysicalState();
     m_focusLostCount = 0u;
     m_synthesizedCancelEdges = 0u;
     m_initialized = true;
     return Result<void>::Success();
 }
 
+// Only the router knows whether a sample was accepted, consumed by UI, or queued
+// for a later tick. Observe its callbacks so a retry sees exactly the same inputs.
+input::RouteHooks InputSystem2D::TrackingHooks(input::RouteHooks consumer) noexcept {
+    input::RouteHooks hooks{};
+    hooks.context = this;
+    if (consumer.hitTest) {
+        hooks.hitTest = [](void* ctx, Vec2 pos) {
+            auto& sink = static_cast<InputSystem2D*>(ctx)->m_consumer;
+            return sink.hitTest(sink.context, pos);
+        };
+    }
+    hooks.record = [](void* ctx, const input::RawEvent& raw) {
+        auto& self = *static_cast<InputSystem2D*>(ctx);
+        self.TrackRaw(raw);
+        if (self.m_consumer.record) {
+            self.m_consumer.record(self.m_consumer.context, raw);
+        }
+    };
+    hooks.pointer = [](void* ctx, const input::PointerEvent& event) {
+        auto& self = *static_cast<InputSystem2D*>(ctx);
+        self.TrackPointer(event);
+        if (self.m_consumer.pointer) {
+            self.m_consumer.pointer(self.m_consumer.context, event);
+        }
+    };
+    if (consumer.emitUiCommand) {
+        hooks.emitUiCommand = [](void* ctx, const input::PointerEvent& event, input::UiCommandRecord& command) {
+            auto& sink = static_cast<InputSystem2D*>(ctx)->m_consumer;
+            return sink.emitUiCommand(sink.context, event, command);
+        };
+    }
+    return hooks;
+}
+
+void InputSystem2D::TrackRaw(const input::RawEvent& raw) noexcept {
+    const auto& e = raw.event;
+    if (e.kind == input::EventKind::FocusLost || e.kind == input::EventKind::Resync) {
+        ClearTrackedPhysicalState();
+        if (e.kind == input::EventKind::FocusLost) {
+            ++m_focusLostCount;
+        }
+    } else if (e.device == m_keyboardDevice && !e.repeat && e.code < kMaxTrackedKeys) {
+        const uint64_t bit = UINT64_C(1) << (e.code & 63u);
+        if (e.kind == input::EventKind::Down) {
+            m_heldKeysBitmap[e.code >> 6u] |= bit;
+        } else if (e.kind == input::EventKind::Up || e.kind == input::EventKind::Cancel) {
+            m_heldKeysBitmap[e.code >> 6u] &= ~bit;
+        }
+    } else if (e.device == m_mouseDevice || e.device == m_touchDevice) {
+        m_rawPointerLogical = e.value;
+        if (e.kind == input::EventKind::MouseMove) {
+            m_mouseHovered = false;
+        }
+    }
+}
+
+void InputSystem2D::TrackPointer(const input::PointerEvent& event) noexcept {
+    if (event.target || event.kind == input::EventKind::Wheel) {
+        return;
+    }
+    const bool canceled = event.kind == input::EventKind::Cancel;
+    if (event.device == m_touchDevice) {
+        UpdateTrackedTouch(event.kind, event.pointer, m_rawPointerLogical);
+    } else if (event.device == m_mouseDevice) {
+        if (!canceled) {
+            m_lastPointerLogical = m_rawPointerLogical;
+            m_mouseHovered = true;
+        }
+        const bool down = event.kind == input::EventKind::Down;
+        if (down || canceled || event.kind == input::EventKind::Up) {
+            if (event.code == MouseLeft) {
+                m_primaryPressed = !canceled && (m_primaryPressed || (down && !m_primaryMouseDown));
+                m_primaryMouseDown = down;
+            } else if (event.code == MouseRight) {
+                m_secondaryPressed = !canceled && (m_secondaryPressed || (down && !m_secondaryMouseDown));
+                m_secondaryMouseDown = down;
+            } else if (event.code == input::ControlCode(input::PhysicalKey::MouseMiddle)) {
+                m_middleMouseDown = down;
+            }
+        }
+    }
+    m_pointerDown = m_activeTouchCount > 0u || m_primaryMouseDown || m_secondaryMouseDown || m_middleMouseDown;
+}
+
+void InputSystem2D::ClearStepEdges() noexcept {
+    m_primaryPressed = false;
+    m_secondaryPressed = false;
+    m_stepWheelDelta = {};
+    for (uint32_t i = 0u; i < m_activeTouchCount; ++i) {
+        m_activeTouches[i].justPressed = false;
+    }
+}
+
+void InputSystem2D::ClearPointerDown() noexcept {
+    ClearStepEdges();
+    m_pointerDown = false;
+    m_primaryMouseDown = false;
+    m_secondaryMouseDown = false;
+    m_middleMouseDown = false;
+    m_activeTouchCount = 0u;
+}
+
+void InputSystem2D::ClearTrackedPhysicalState() noexcept {
+    ClearPointerDown();
+    m_mouseHovered = false;
+    for (auto& bits : m_heldKeysBitmap) {
+        bits = 0u;
+    }
+}
+
+void InputSystem2D::UpdateTrackedTouch(input::EventKind kind, uint64_t pointerId, Vec2 pos) noexcept {
+    uint32_t idx = m_activeTouchCount;
+    for (uint32_t i = 0u; i < m_activeTouchCount; ++i) {
+        if (m_activeTouches[i].pointerId == pointerId) {
+            idx = i;
+            break;
+        }
+    }
+    if (kind == input::EventKind::Down || kind == input::EventKind::TouchMove) {
+        if (idx < m_activeTouchCount) {
+            m_activeTouches[idx].logicalPos = pos;
+            m_activeTouches[idx].active = true;
+        } else if (kind == input::EventKind::Down && m_activeTouchCount < kMaxTrackedTouches) {
+            while (idx && m_activeTouches[idx - 1u].pointerId > pointerId) {
+                m_activeTouches[idx] = m_activeTouches[idx - 1u];
+                --idx;
+            }
+            m_activeTouches[idx] = TrackedTouch{pointerId, pos, true, true};
+            ++m_activeTouchCount;
+        }
+    } else if (kind == input::EventKind::Up || kind == input::EventKind::Cancel) {
+        if (idx < m_activeTouchCount) {
+            for (uint32_t j = idx + 1u; j < m_activeTouchCount; ++j) {
+                m_activeTouches[j - 1u] = m_activeTouches[j];
+            }
+            m_activeTouches[--m_activeTouchCount] = TrackedTouch{};
+        }
+    }
+}
+
+bool InputSystem2D::IsKeyCurrentlyHeld(uint32_t keyCode) const noexcept {
+    if (keyCode >= kMaxTrackedKeys) {
+        return false;
+    }
+    return ((m_heldKeysBitmap[keyCode >> 6u] >> (keyCode & 63u)) & UINT64_C(1)) != 0u;
+}
+
 void InputSystem2D::Shutdown() noexcept {
     m_router.Shutdown();
+    m_consumer = {};
     m_actionMap.Clear();
     m_lastFrame = nullptr;
     m_keyboardDevice = input::DeviceId{};
     m_mouseDevice = input::DeviceId{};
     m_touchDevice = input::DeviceId{};
     m_lastPointerLogical = Vec2{};
-    m_pointerDown = false;
+    ClearTrackedPhysicalState();
     m_lastHostUs = 0u;
-    m_routerTick = 0u;
     m_initialized = false;
 }
 
@@ -198,7 +344,10 @@ Result<void> InputSystem2D::SetRouteHooks(input::RouteHooks hooks) noexcept {
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    Result<void> res = m_router.SetRouteHooks(hooks);
+    Result<void> res = m_router.SetRouteHooks(TrackingHooks(hooks));
+    if (res.IsOk()) {
+        m_consumer = hooks;
+    }
     if (res.IsErr()) {
         RecordError(res.GetError());
     }
@@ -219,8 +368,23 @@ Result<void> InputSystem2D::SetSurface(const camera::ScreenAdapter& adapter) noe
 }
 
 Result<void> InputSystem2D::FeedKey(uint32_t keyCode, bool down, bool repeat, uint64_t hostUs) noexcept {
+    return FeedKeyWithModifiers(keyCode, down, repeat, 0u, hostUs);
+}
+
+Result<void> InputSystem2D::FeedKeyHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t hostUsHi,
+                                        uint32_t hostUsLo) noexcept {
+    return FeedKeyWithModifiers(keyCode, down, repeat, 0u, CombineHostUs(hostUsHi, hostUsLo));
+}
+
+Result<void> InputSystem2D::FeedKeyWithModifiers(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
+                                                 uint64_t hostUs) noexcept {
     if (!m_initialized) {
         const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 3u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if ((modifiers & ~uint32_t(input::kModAll)) != 0u) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "unknown keyboard modifier", 3u);
         RecordError(err);
         return Result<void>::Failure(err);
     }
@@ -229,6 +393,7 @@ Result<void> InputSystem2D::FeedKey(uint32_t keyCode, bool down, bool repeat, ui
     ev.kind = down ? input::EventKind::Down : input::EventKind::Up;
     ev.code = keyCode;
     ev.repeat = repeat;
+    ev.modifiers = static_cast<uint8_t>(modifiers & 0xFFu);
     Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
     if (res.IsErr()) {
         RecordError(res.GetError());
@@ -236,9 +401,43 @@ Result<void> InputSystem2D::FeedKey(uint32_t keyCode, bool down, bool repeat, ui
     return res;
 }
 
-Result<void> InputSystem2D::FeedKeyHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t hostUsHi,
-                                        uint32_t hostUsLo) noexcept {
-    return FeedKey(keyCode, down, repeat, CombineHostUs(hostUsHi, hostUsLo));
+Result<void> InputSystem2D::FeedKeyWithModifiersHiLo(uint32_t keyCode, bool down, bool repeat, uint32_t modifiers,
+                                                     uint32_t hostUsHi, uint32_t hostUsLo) noexcept {
+    return FeedKeyWithModifiers(keyCode, down, repeat, modifiers, CombineHostUs(hostUsHi, hostUsLo));
+}
+
+Result<void> InputSystem2D::FeedWheel(float deltaX, float deltaY, float logicalX, float logicalY,
+                                      uint64_t hostUs) noexcept {
+    if (!m_initialized) {
+        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 27u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    if (!isfinite(deltaX) || !isfinite(deltaY)) {
+        const Error err = MakeInputError(ErrorCode::InvalidArgument, "invalid wheel delta", 27u);
+        RecordError(err);
+        return Result<void>::Failure(err);
+    }
+    // Wheel coordinates can differ from the previous hover, e.g. after a layout change.
+    auto move = FeedPointerMove(logicalX, logicalY, 1u, hostUs);
+    if (!move) {
+        return move;
+    }
+    input::HostEvent ev{};
+    ev.device = m_mouseDevice;
+    ev.kind = input::EventKind::Wheel;
+    ev.value = Vec2(deltaX, deltaY);
+    ev.pointer = 1u;
+    Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
+    if (res.IsErr()) {
+        RecordError(res.GetError());
+    }
+    return res;
+}
+
+Result<void> InputSystem2D::FeedWheelHiLo(float deltaX, float deltaY, float logicalX, float logicalY,
+                                          uint32_t hostUsHi, uint32_t hostUsLo) noexcept {
+    return FeedWheel(deltaX, deltaY, logicalX, logicalY, CombineHostUs(hostUsHi, hostUsLo));
 }
 
 Result<void> InputSystem2D::FeedPointerMove(float logicalX, float logicalY, uint64_t pointerId,
@@ -248,11 +447,10 @@ Result<void> InputSystem2D::FeedPointerMove(float logicalX, float logicalY, uint
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    m_lastPointerLogical = Vec2(logicalX, logicalY);
     input::HostEvent ev{};
     ev.device = m_mouseDevice;
     ev.kind = input::EventKind::MouseMove;
-    ev.value = m_lastPointerLogical;
+    ev.value = Vec2(logicalX, logicalY);
     ev.pointer = pointerId;
     Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
     if (res.IsErr()) {
@@ -273,13 +471,11 @@ Result<void> InputSystem2D::FeedPointerButton(uint32_t buttonCode, bool down, fl
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    m_lastPointerLogical = Vec2(logicalX, logicalY);
-    m_pointerDown = down;
     input::HostEvent ev{};
     ev.device = m_mouseDevice;
     ev.kind = down ? input::EventKind::Down : input::EventKind::Up;
     ev.code = buttonCode;
-    ev.value = m_lastPointerLogical;
+    ev.value = Vec2(logicalX, logicalY);
     ev.pointer = pointerId;
     Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
     if (res.IsErr()) {
@@ -307,17 +503,11 @@ Result<void> InputSystem2D::FeedTouch(input::EventKind kind, float logicalX, flo
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    m_lastPointerLogical = Vec2(logicalX, logicalY);
-    if (kind == input::EventKind::Down) {
-        m_pointerDown = true;
-    } else if (kind == input::EventKind::Up || kind == input::EventKind::Cancel) {
-        m_pointerDown = false;
-    }
     input::HostEvent ev{};
     ev.device = m_touchDevice;
     ev.kind = kind;
     ev.code = code;
-    ev.value = m_lastPointerLogical;
+    ev.value = Vec2(logicalX, logicalY);
     ev.pointer = pointerId;
     Result<void> res = m_router.Collect(ev, ResolveHostUs(hostUs));
     if (res.IsErr()) {
@@ -338,7 +528,6 @@ Result<void> InputSystem2D::FeedPointerCancel(uint64_t pointerId, float logicalX
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    m_pointerDown = false;
     input::HostEvent ev{};
     ev.device = isTouch ? m_touchDevice : m_mouseDevice;
     ev.kind = input::EventKind::Cancel;
@@ -430,8 +619,6 @@ Result<void> InputSystem2D::OnFocusLost(uint64_t hostUs) noexcept {
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    m_pointerDown = false;
-    ++m_focusLostCount;
     Result<void> res = m_router.OnFocusLost(ResolveHostUs(hostUs));
     if (res.IsErr()) {
         RecordError(res.GetError());
@@ -449,8 +636,6 @@ Result<void> InputSystem2D::OnHostSuspend(uint64_t hostUs, bool latchHeldControl
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    m_pointerDown = false;
-    ++m_focusLostCount;
     Result<void> res = m_router.OnHostSuspend(ResolveHostUs(hostUs), latchHeldControls);
     if (res.IsErr()) {
         RecordError(res.GetError());
@@ -494,9 +679,6 @@ Result<void> InputSystem2D::CancelAllCaptures(bool uiOnly) noexcept {
         RecordError(err);
         return Result<void>::Failure(err);
     }
-    if (!uiOnly) {
-        m_pointerDown = false;
-    }
     Result<void> res = m_router.CancelAllCaptures(uiOnly);
     if (res.IsErr()) {
         RecordError(res.GetError());
@@ -539,6 +721,11 @@ Result<const input::ActionFrame*> InputSystem2D::BeginStep(uint64_t simTick) noe
     Result<const input::ActionFrame*> begun = m_router.BeginStep(simTick);
     if (begun.IsErr()) {
         RecordError(begun.GetError());
+        if (begun.Code() == ErrorCode::OutOfCapacity) {
+            ClearTrackedPhysicalState();
+        }
+    } else {
+        m_stepWheelDelta = begun.Value()->WheelDelta();
     }
     return begun;
 }
@@ -554,7 +741,7 @@ Result<const input::ActionFrame*> InputSystem2D::CommitStep(uint64_t simTick) no
         RecordError(committed.GetError());
         return committed;
     }
-    m_routerTick = m_router.Tick();
+    ClearStepEdges();
     m_lastFrame = committed.Value();
     CountCancelEdges(m_lastFrame);
     return committed;
@@ -580,28 +767,21 @@ Result<void> InputSystem2D::DiscardCandidate() noexcept {
         return Result<void>::Failure(err);
     }
     Result<void> res = m_router.DiscardCandidate();
+    if (res) {
+        ClearStepEdges();
+    }
     if (res.IsErr()) {
         RecordError(res.GetError());
     }
     return res;
 }
 
-Result<const input::ActionFrame*> InputSystem2D::PumpAndStep(uint64_t /*simTick*/) noexcept {
-    if (!m_initialized) {
-        const Error err = MakeInputError(ErrorCode::InvalidState, "InputSystem2D not initialized", 7u);
-        RecordError(err);
-        return Result<const input::ActionFrame*>::Failure(err);
+Result<const input::ActionFrame*> InputSystem2D::PumpAndStep(uint64_t simTick) noexcept {
+    auto begun = BeginStep(simTick);
+    if (!begun) {
+        return begun.GetError();
     }
-    const uint64_t routerTick = m_router.Tick() + 1u;
-    Result<const input::ActionFrame*> stepped = m_router.Step(routerTick);
-    if (stepped.IsErr()) {
-        RecordError(stepped.GetError());
-        return stepped.GetError();
-    }
-    m_routerTick = m_router.Tick();
-    m_lastFrame = stepped.Value();
-    CountCancelEdges(m_lastFrame);
-    return stepped;
+    return CommitStep(simTick);
 }
 
 SimulationInput InputSystem2D::BuildSimulationInput(uint64_t simTick, float fixedDt,
@@ -610,10 +790,11 @@ SimulationInput InputSystem2D::BuildSimulationInput(uint64_t simTick, float fixe
     out.simTick = simTick;
     out.fixedDt = fixedDt;
     out.pointerLogical = m_lastPointerLogical;
-    out.pointerDown = m_pointerDown;
+    // Physical capture includes UI. Mapped actions and script mouse/touch
+    // edges are still fed only by unconsumed game-surface events.
+    out.pointerDown = m_pointerDown || m_router.CaptureCount() != 0u;
     out.uiActionTriggered = uiActionTriggered;
-    const input::ActionFrame* frame =
-        (m_router.Phase() == input::StepPhase::CandidateOpen) ? m_router.CandidateFrame() : m_lastFrame;
+    const input::ActionFrame* frame = CurrentFrame();
     if (frame == nullptr) {
         return out;
     }
@@ -671,8 +852,7 @@ void InputSystem2D::PopContext(input::ContextToken& token) noexcept {
 }
 
 bool InputSystem2D::AnyActionHeld() const noexcept {
-    const input::ActionFrame* frame =
-        (m_router.Phase() == input::StepPhase::CandidateOpen) ? m_router.CandidateFrame() : m_lastFrame;
+    const input::ActionFrame* frame = CurrentFrame();
     if (frame == nullptr) {
         return false;
     }

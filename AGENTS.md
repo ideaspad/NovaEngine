@@ -2,6 +2,12 @@
 
 适用范围为 GameEngine 子树。先读 [README](README.md) 和 [当前交接](docs/HANDOFF.md)。M0 已开始隔离实验，选型仍在评审。这里的多 Agent 指参与研发的协作者，区别于运行时的游戏 AI 和本地 Probe。
 
+## 共享工作区
+
+所有 Agent、开发者和自动化任务共用本指南，直接在项目主工作区开发。每个独立写入者使用唯一且稳定的负责人标识，格式自定，无需登记工具类型或团队。缺少现成标识时可运行 `python -B scripts/agent_claims.py new-id` 生成一次并在会话中复用。
+
+开始前运行 `python -B scripts/agent_claims.py list --legacy`，同时核对任务表和 Git 差异。按[多 Agent 协作规程](docs/engineering/COLLABORATION.md)登记任务、准确路径与独占资源，成功后再写入。已有登记、归属不明或并发变化的路径先保留，等待明确交接。构建、缓存和实测输出按任务在仓外隔离。将可复用的实现和测试整合回本工作区。
+
 ## 子代理调度
 
 GameEngine 每个会话最多并行运行 20 个子代理（subagent），主代理另计。主代理统一拆分和调度任务，独立任务充足时并行启动 20 个子代理。可独立执行的任务较少时按需启动，若会话并发上限较低则分批执行。子代理不重复扩派。共享文件写入和独占设备仍按协作流程串行交接。
@@ -11,7 +17,7 @@ GameEngine 每个会话最多并行运行 20 个子代理（subagent），主代
 1. 从 [总索引](docs/INDEX.md) 找到权威文档。读 [项目原则](docs/CONSTITUTION.md)、[需求](docs/product/PRD.md) 对应行和 [总纲](docs/architecture.md) §4.1、§5。按任务取相关模块、[决策](docs/adr/README.md)、阶段 spec 和验收用例，保留原始编号。
 2. 查看 `git rev-parse --show-toplevel`、`git status --short --untracked-files=all -- .` 和相关文件差异。Git 根可能位于上一级。记录实际基线，未跟踪的现有文件也属于他人工作。
 3. 走 [协作流程](docs/engineering/COLLABORATION.md)。从 [任务索引](docs/TASKS.md) 找工作包，由集成负责人统一登记负责人、写入范围、基线和依赖。先对齐契约，涉及同一文件或共享实验环境时安排串行交接。仅凭可见空闲状态不能覆盖别人的更改。
-4. 需求与实现有冲突时列出双方出处、最小反例和影响。保留冲突项，继续独立工作。重大变更按 [RFC](docs/rfc/README.md) 和 ADR 记录，已明确的授权沿用原范围。
+4. 需求与实现有冲突时列出各自出处、最小反例和影响。保留冲突项，继续独立工作。重大变更按 [RFC](docs/rfc/README.md) 和 ADR 记录，已明确的授权沿用原范围。
 
 ## 开发与交付
 

@@ -3,6 +3,8 @@ add_library(nova_shader_runtime STATIC
     ${CMAKE_CURRENT_LIST_DIR}/shader_digest.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shader_artifact.cpp
     ${CMAKE_CURRENT_LIST_DIR}/warmup_manifest.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shader_package.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/material_binding.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shader_runtime.cpp
 )
 target_include_directories(nova_shader_runtime PUBLIC

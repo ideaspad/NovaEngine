@@ -9,7 +9,13 @@
 #include "memory/allocator.hpp"
 #include "nova_extension_reload.h"
 #include "runtime_app.hpp"
+#include "script_world_api.hpp"
+#include "arena_simulation.hpp"
 #include "shader/shader_digest.hpp"
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+#include "glyph_atlas.hpp"
+#endif
 
 #if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
 #include "script_host_2d.hpp"
@@ -167,8 +173,7 @@ void TestKernelFixedStepDeterminism() noexcept {
             cfg.allocator = alloc;
             cfg.device = &dev;
             cfg.gameId = StringView("det_hz_test");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.initialSceneName = StringView("arena_hz");
             cfg.initialLevelId = 1u;
             cfg.initialLocale = StringView("zh-Hans");
@@ -284,6 +289,47 @@ void TestKernelFixedStepDeterminism() noexcept {
 }
 
 // ============================================================================
+// G13: packaged locales must be registered before the fallback graph is sealed.
+void TestInitialLocaleTables() noexcept {
+    HeapAllocator heap;
+    {
+        auto device = MakeNullDevice(heap.Context());
+        R2D_CHECK(device.IsOk());
+        if (device.IsErr()) {
+            return;
+        }
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = heap.Context();
+        cfg.device = device.Value().Get();
+        test::UseArena(cfg);
+        cfg.enableUi = false;
+        cfg.initialLocale = StringView("fr-FR");
+        const StringView csv("key,text,args,note\nfixture.name,Bonjour,,\n");
+        InitialLocaleCsv tables[14]{};
+        cfg.initialLocaleTables = Span<const InitialLocaleCsv>(tables, 1u);
+        R2D_CHECK(!app.WantsTextInput() && app.ImeSetComposition(StringView("ni")).IsErr());
+        R2D_CHECK(app.Initialize(cfg).IsErr() && !app.IsInitialized());
+        tables[0].tag = cfg.initialLocale;
+        R2D_CHECK(app.Initialize(cfg).IsErr() && !app.IsInitialized());
+        tables[0] = InitialLocaleCsv{StringView("en-US"), csv};
+        R2D_CHECK(app.Initialize(cfg).IsErr() && !app.IsInitialized());
+        tables[0] = InitialLocaleCsv{cfg.initialLocale, csv};
+        tables[1] = tables[0];
+        cfg.initialLocaleTables = Span<const InitialLocaleCsv>(tables, 2u);
+        R2D_CHECK(app.Initialize(cfg).IsErr() && !app.IsInitialized());
+        cfg.initialLocaleTables = Span<const InitialLocaleCsv>(tables, 14u);
+        R2D_CHECK(app.Initialize(cfg).Code() == ErrorCode::OutOfCapacity && !app.IsInitialized());
+        cfg.initialLocaleTables = Span<const InitialLocaleCsv>(tables, 1u);
+        R2D_CHECK(app.Initialize(cfg).IsOk());
+        R2D_CHECK(!app.WantsTextInput() && app.ImeCommitComposition(StringView("A")).IsErr());
+        R2D_CHECK(app.GetLocalizedText(StringView("fixture.name")) == StringView("Bonjour"));
+        R2D_CHECK(app.GetLocalizedText(StringView("hud.fallback_tag")) == StringView("EN_FALLBACK_OK"));
+        app.Shutdown();
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
 // Test 2: Unified Input ActionMap + Anti-Sticky-Key FocusLost Synthesis (P0-3)
 // ============================================================================
 void TestInputActionsAndAntiStickyFocusLost() noexcept {
@@ -300,8 +346,7 @@ void TestInputActionsAndAntiStickyFocusLost() noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("input_test_game");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
         const float startX = app.Snapshot().primaryActorX;
@@ -363,8 +408,7 @@ void TestLocalizationUiReadbackAndMemory() noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("loc_hud_game");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.initialLocale = StringView("zh-Hans");
         cfg.enableUi = true;
         R2D_CHECK(app.Initialize(cfg).IsOk());
@@ -528,8 +572,7 @@ void TestP002TransactionalScriptAndLevels() noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("p002_script_audit");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.initialLevelId = 1u;
         cfg.initialSceneName = StringView("stage_01");
         cfg.scriptHost = &scriptHost;
@@ -626,8 +669,7 @@ void TestP002TransactionalScriptAndLevels() noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("levels_no_script");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         R2D_CHECK(app.Initialize(cfg).IsOk());
         R2D_CHECK(app.LoadLevel(2u, StringView("stage_02")).IsOk());
         R2D_CHECK(app.Snapshot().levelId == 2u);
@@ -656,8 +698,7 @@ void TestExternalPngLoadingAndFallback(const char* tmpDir) noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("png_loader_test");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
         // Default procedural 96x96 atlas out of the box
@@ -771,8 +812,7 @@ void TestWorkerThreadConfigAndDrain() noexcept {
             cfg.allocator = alloc;
             cfg.device = &dev;
             cfg.gameId = StringView("worker_job_test");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.enableUi = false;
             cfg.workerThreadCount = requestedWorkers;
             R2D_CHECK(app.Initialize(cfg).IsOk());
@@ -783,6 +823,13 @@ void TestWorkerThreadConfigAndDrain() noexcept {
             R2D_CHECK(app.WorkerThreadCount() == requestedWorkers);
 #endif
             R2D_CHECK(app.FeedKey(KeyD, true, false, 10000u).IsOk());
+            // The fixed and visual paths can share visibility work. Exercise sixteen
+            // fixed ticks and check completion at the original eight-tick boundary too.
+            const uint64_t jobsAtStart = app.Snapshot().jobsDispatched;
+            R2D_CHECK(app.StepFixedTicks(8u).IsOk());
+            const RuntimeSnapshot midpoint = app.Snapshot();
+            R2D_CHECK(midpoint.simTick == 8u && midpoint.jobsDispatched >= jobsAtStart + 8u);
+            R2D_CHECK(midpoint.jobsCompleted == midpoint.jobsDispatched);
             R2D_CHECK(app.StepFixedTicks(8u).IsOk());
             R2D_CHECK(app.RenderFrame().IsOk());
             Result<uint64_t> jobRes = app.RunWorkerJobPass(64u);
@@ -796,7 +843,7 @@ void TestWorkerThreadConfigAndDrain() noexcept {
             }
 
             const RuntimeSnapshot snap = app.Snapshot();
-            R2D_CHECK(snap.jobsDispatched >= 16u);
+            R2D_CHECK(snap.simTick == 16u && snap.jobsDispatched >= jobsAtStart + 16u);
             R2D_CHECK(snap.jobsCompleted == snap.jobsDispatched);
             R2D_CHECK(snap.memory.jobsActiveBytes > 0u);
             R2D_CHECK(snap.lastRenderStats.jobVisibleSprites == 5u);
@@ -826,6 +873,8 @@ void TestWorkerThreadConfigAndDrain() noexcept {
         R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
     }
     R2D_CHECK(checksum0 != 0u && checksum0 == checksum2);
+    // Independent checksum of the 64 tick-16 records with zero reserved bytes.
+    R2D_CHECK(checksum0 == UINT64_C(0x986a1075698fbd2e));
     R2D_CHECK(worldHash0 != 0u && worldHash0 == worldHash2);
     R2D_CHECK(visHash0 != 0u && visHash0 == visHash2);
     R2D_CHECK(orderHash0 != 0u && orderHash0 == orderHash2);
@@ -860,8 +909,7 @@ void AuditRecovery() noexcept {
             Runtime2DApp app;
             ProjectConfig cfg{};
             cfg.gameId = StringView("audit");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.allocator = alloc;
             cfg.device = &*dev.Value();
             cfg.width = 640u;
@@ -1109,7 +1157,36 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
             cfg.enableUi = false;
             cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
             cfg.simulationMode = SimulationMode::ScriptDriven;
-            R2D_CHECK(app.Initialize(cfg).IsOk());
+            R2D_CHECK(app.Initialize(cfg).Code() == ErrorCode::MissingDependency);
+            R2D_CHECK(!app.IsInitialized());
+            struct EmptyHost : IScriptHost2D {
+                Result<void> LoadSource(StringView, StringView) noexcept override { return Result<void>::Success(); }
+                Result<void> TryReload(StringView, StringView) noexcept override { return Result<void>::Success(); }
+                Result<void> Step(const ScriptTickInput&, ScriptTickOutput& out) noexcept override {
+                    ++ticks;
+                    out = {};
+                    return Result<void>::Success();
+                }
+                Result<void> ExportState(Span<ScriptFieldKV>, uint32_t& count) const noexcept override {
+                    count = 0u;
+                    return Result<void>::Success();
+                }
+                Result<void> ImportState(Span<const ScriptFieldKV>) noexcept override { return Result<void>::Success(); }
+                Result<void> Reset() noexcept override { return Result<void>::Success(); }
+                uint32_t CurrentVersion() const noexcept override { return 1u; }
+                uint32_t BindingFailureCount() const noexcept override { return 0u; }
+                uint32_t ticks = 0u;
+            } host;
+            cfg.scriptHost = &host;
+            cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+            cfg.simulationModeExplicit = true;
+            const auto emptyHostInit = app.Initialize(cfg);
+            if (emptyHostInit.IsErr()) {
+                const auto& err = emptyHostInit.GetError();
+                printf("  EmptyHost init error code=%u pos=%u msg=%.*s\n", static_cast<unsigned>(err.code),
+                       err.position, static_cast<int>(err.message.Size()), err.message.Data());
+            }
+            R2D_CHECK(emptyHostInit.IsOk());
             R2D_CHECK(app.ActiveSimulationMode() == SimulationMode::ScriptDriven);
             R2D_CHECK(app.Snapshot().simulationMode == SimulationMode::ScriptDriven);
             R2D_CHECK(app.Snapshot().activeActorCount == 0u);
@@ -1119,8 +1196,68 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
             R2D_CHECK(app.FeedKey(KeySpace, true, false, 10200u).IsOk());
             R2D_CHECK(app.StepFixedTicks(5u).IsOk());
             const RuntimeSnapshot s0 = app.Snapshot();
+            R2D_CHECK(host.ticks == 5u);
             R2D_CHECK(s0.score == 0 && s0.levelProgress == 0 && s0.activeActorCount == 0u);
             R2D_CHECK(app.RenderFrame().IsOk());
+            app.Shutdown();
+
+            // Reproduce the interpreter transition from legacy to world ABI during LoadSource.
+            struct DelayedWorldHost final : EmptyHost {
+                bool loaded = false;
+                bool openWindow = false;
+                bool SupportsWorldContext() const noexcept override { return loaded; }
+                uint32_t CurrentVersion() const noexcept override { return loaded ? 1u : 0u; }
+                Result<void> LoadSource(StringView, StringView) noexcept override {
+                    loaded = true;
+                    return Result<void>::Success();
+                }
+                Result<void> ResetWorld(IScriptWorldContext& world) noexcept override {
+                    ScriptSpawnEntityDesc actor{};
+                    actor.uuid = {1u, 1u};
+                    return world.QueueSpawnEntity(actor);
+                }
+                Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+                    if (!openWindow) {
+                        return Result<void>::Success();
+                    }
+                    ScriptUiWindowCommand command{};
+                    command.windowId = "project_overlay";
+                    command.rmlAssetOrContent = "ui/extra.rml";
+                    command.styleAssetOrContent = "ui/extra.rcss";
+                    return world.StageUiWindowCommand(command);
+                }
+            } delayed;
+            cfg.scriptHost = &delayed;
+            cfg.dasScriptSource = "world";
+            cfg.enableUi = true;
+            R2D_CHECK(!delayed.SupportsWorldContext());
+            R2D_CHECK(app.Initialize(cfg).IsOk());
+            R2D_CHECK(delayed.SupportsWorldContext());
+            R2D_CHECK(app.Snapshot().activeActorCount == 1u);
+            R2D_CHECK(app.RegisterProjectUiFile("ui/extra.rcss", "#detail { width: 64px; }").IsOk());
+            char extraRml[] = "<rml><head><link type=\"text/rcss\" href=\"extra.rcss\"/></head>"
+                              "<body><div id=\"detail\">Extra</div></body></rml>";
+            R2D_CHECK(app.RegisterProjectUiFile("ui/extra.rml", extraRml).IsOk());
+            extraRml[0] = '\0';
+            delayed.openWindow = true;
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            R2D_CHECK(app.TopUiWindowId() == "project_overlay");
+            R2D_CHECK(app.CloseUiWindow("project_overlay").IsOk());
+            R2D_CHECK(app.Restart().IsOk());
+            R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+            R2D_CHECK(app.TopUiWindowId() == "project_overlay");
+            R2D_CHECK(app.CloseUiWindow("project_overlay").IsOk());
+            dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+            app.OnDeviceLost();
+            auto replacement = MakeNullDevice(alloc);
+            R2D_CHECK(replacement.IsOk());
+            if (replacement.IsOk()) {
+                R2D_CHECK(app.RebindDevice(replacement.Value().Get()).IsOk());
+                R2D_CHECK(app.RenderFrame().IsOk());
+                replacement.Value()->CompleteSubmissionsUpTo(replacement.Value()->LastSubmittedToken().value);
+                R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+                R2D_CHECK(app.TopUiWindowId() == "project_overlay");
+            }
             app.Shutdown();
         }
         R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
@@ -1177,8 +1314,7 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
             cfg.allocator = alloc;
             cfg.device = &dev;
             cfg.gameId = StringView("data_subsystems_test");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.enableUi = true;
             R2D_CHECK(app.Initialize(cfg).IsOk());
 
@@ -1209,21 +1345,23 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
                 "<body style=\"position:absolute;left:0px;top:0px;width:640px;height:384px;\">"
                 "<button id=\"ok_btn\">OK</button></body></rml>";
 
-            R2D_CHECK(app.UiWindowStackDepth() == 0u && !app.HasActiveModalUiWindow());
-            R2D_CHECK(app.PushUiWindow(StringView("hud_toast"), StringView(kOverlayRml), UiLayerMode::Overlay).IsOk());
+            // The persistent HUD now occupies the base slot in the single window stack.
             R2D_CHECK(app.UiWindowStackDepth() == 1u && !app.HasActiveModalUiWindow());
+            R2D_CHECK(app.TopUiWindowId() == StringView("hud"));
+            R2D_CHECK(app.PushUiWindow(StringView("hud_toast"), StringView(kOverlayRml), UiLayerMode::Overlay).IsOk());
+            R2D_CHECK(app.UiWindowStackDepth() == 2u && !app.HasActiveModalUiWindow());
             R2D_CHECK(app.TopUiWindowId() == StringView("hud_toast"));
 
             R2D_CHECK(app.PushUiWindow(StringView("pause_modal"), StringView(kModalRml), UiLayerMode::Modal).IsOk());
-            R2D_CHECK(app.UiWindowStackDepth() == 2u && app.HasActiveModalUiWindow());
+            R2D_CHECK(app.UiWindowStackDepth() == 3u && app.HasActiveModalUiWindow());
             R2D_CHECK(app.TopUiWindowId() == StringView("pause_modal"));
-            R2D_CHECK(app.Snapshot().uiWindowStackDepth == 2u && app.Snapshot().uiModalActive);
+            R2D_CHECK(app.Snapshot().uiWindowStackDepth == 3u && app.Snapshot().uiModalActive);
 
             // Neither a secondary press nor its cancellation release may
             // activate a modal control or close the backdrop.
             R2D_CHECK(app.FeedPointerButton(MouseRight, true, 600.0f, 350.0f, 8u, 99000u).IsOk());
             R2D_CHECK(app.FeedPointerButton(MouseRight, false, 600.0f, 350.0f, 8u, 99100u).IsOk());
-            R2D_CHECK(app.UiWindowStackDepth() == 2u && app.HasActiveModalUiWindow());
+            R2D_CHECK(app.UiWindowStackDepth() == 3u && app.HasActiveModalUiWindow());
 
             // While modal window is open, gameplay keys (KeyD / KeyJ) MUST NOT move actor or increment score!
             const float xBeforeModal = app.Snapshot().primaryActorX;
@@ -1237,7 +1375,7 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
 
             // Pop modal: still-held KeyD stays latched until released and pressed again!
             R2D_CHECK(app.PopUiWindow().IsOk());
-            R2D_CHECK(app.UiWindowStackDepth() == 1u && !app.HasActiveModalUiWindow());
+            R2D_CHECK(app.UiWindowStackDepth() == 2u && !app.HasActiveModalUiWindow());
             R2D_CHECK(app.StepFixedTicks(3u).IsOk());
             dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
             R2D_CHECK(app.Snapshot().primaryActorX == xBeforeModal);
@@ -1252,8 +1390,11 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
             R2D_CHECK(app.Snapshot().primaryActorX > xBeforeModal + 5.0f);
 
             R2D_CHECK(app.PopUiWindow().IsOk());
-            R2D_CHECK(app.UiWindowStackDepth() == 0u);
-            R2D_CHECK(app.PopUiWindow().IsErr());
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
+            R2D_CHECK(app.TopUiWindowId() == StringView("hud"));
+            R2D_CHECK(app.PopUiWindow().IsOk());
+            R2D_CHECK(app.UiWindowStackDepth() == 0u && app.TopUiWindowId().IsEmpty());
+            R2D_CHECK(app.PopUiWindow().Code() == ErrorCode::NotFound);
             R2D_CHECK(app.RenderFrame().IsOk());
             dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
 #endif
@@ -1264,6 +1405,105 @@ void TestScriptDrivenModeAndDataSubsystems() noexcept {
 }
 
 // ============================================================================
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+// Keep the old device alive as a sentinel after its lease ends, so a stale
+// access is a deterministic failure even without a memory sanitizer.
+class DetachDevice final : public DeviceBase {
+public:
+    explicit DetachDevice(AllocatorContext alloc) noexcept
+        : DeviceBase(alloc, DeviceCaps{BackendType::Null}, DeviceDesc{}) {}
+
+    bool expired = false;
+    bool failWait = false;
+    mutable uint32_t staleAccesses = 0u;
+    uint32_t rejectedWaits = 0u;
+
+    bool IsLost() const noexcept override {
+        if (expired) {
+            ++staleAccesses;
+        }
+        return DeviceBase::IsLost();
+    }
+    uint32_t GetEpoch() const noexcept override {
+        if (expired) {
+            ++staleAccesses;
+        }
+        return DeviceBase::GetEpoch();
+    }
+    Result<void> WaitIdle() override {
+        if (expired) {
+            ++staleAccesses;
+        }
+        if (failWait) {
+            ++rejectedWaits;
+            return Error{ErrorCode::DeviceLost, "REC-13", "injected wait failure"};
+        }
+        return DeviceBase::WaitIdle();
+    }
+};
+
+void TestUiDeviceDetach() noexcept {
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    for (bool failWait : {false, true}) {
+        for (bool recover : {false, true}) {
+            auto old = MakeUnique<DetachDevice>(alloc, alloc);
+            auto next = MakeUnique<DetachDevice>(alloc, alloc);
+            R2D_CHECK(old && next);
+            if (!old || !next) {
+                return;
+            }
+            Runtime2DApp app;
+            ProjectConfig cfg{};
+            cfg.allocator = alloc;
+            cfg.device = old.Get();
+            cfg.workerThreadCount = 0u;
+            test::UseArena(cfg);
+            R2D_CHECK(app.Initialize(cfg).IsOk());
+            R2D_CHECK(app.AdvanceFrameWithResult(1.0 / 60.0) == RuntimeFrameResultCode::Presented);
+            R2D_CHECK(old->WaitIdle().IsOk());
+            old->failWait = failWait;
+            const uint64_t before = heap.TotalAllocationCount();
+            app.OnDeviceLost();
+            R2D_CHECK(heap.TotalAllocationCount() == before);
+            R2D_CHECK(!failWait || old->rejectedWaits != 0u);
+            old->expired = true;
+            old->failWait = false;
+            if (recover) {
+                R2D_CHECK(app.RebindDevice(next.Get()).IsOk());
+                R2D_CHECK(app.AdvanceFrameWithResult(1.0 / 60.0) == RuntimeFrameResultCode::Presented);
+            }
+            app.Shutdown();
+            R2D_CHECK(old->staleAccesses == 0u);
+        }
+    }
+    // Exercise the separate atlas wait while a real page upload is in flight.
+    {
+        auto old = MakeUnique<DetachDevice>(alloc, alloc);
+        auto next = MakeUnique<DetachDevice>(alloc, alloc);
+        auto atlas = MakeUnique<ui::DynamicGlyphAtlas>(alloc);
+        R2D_CHECK(old && next && atlas);
+        if (!old || !next || !atlas) {
+            return;
+        }
+        R2D_CHECK(atlas->Initialize(alloc, ui::GlyphAtlasConfig{}, old.Get()).IsOk());
+        SubmissionToken token{};
+        R2D_CHECK(atlas->FlushDirtyUploads(&token).IsOk());
+        R2D_CHECK(token.IsValid() && atlas->InFlightPageCount() != 0u);
+        old->failWait = true;
+        R2D_CHECK(atlas->RebindDevice(next.Get()).Code() == ErrorCode::DeviceLost);
+        R2D_CHECK(atlas->RebindDevice(nullptr).IsOk());
+        R2D_CHECK(old->rejectedWaits == 2u);
+        old->expired = true;
+        old->failWait = false;
+        R2D_CHECK(atlas->RebindDevice(next.Get()).IsOk());
+        atlas->Shutdown();
+        R2D_CHECK(old->staleAccesses == 0u);
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+#endif
+
 // Test 9: GPU Device-Loss & RebindDevice Recovery (REC-13 / WIRE-04)
 // ============================================================================
 void TestDeviceLostAndRebindRecovery() noexcept {
@@ -1309,8 +1549,7 @@ void TestDeviceLostAndRebindRecovery() noexcept {
             cfg.allocator = alloc;
             cfg.device = dev1.Get();
             cfg.gameId = StringView("device_lost_recovery");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.initialLocale = StringView("zh-Hans");
             cfg.enableUi = true;
             R2D_CHECK(app.Initialize(cfg).IsOk());
@@ -1361,6 +1600,9 @@ void TestDeviceLostAndRebindRecovery() noexcept {
             R2D_CHECK(app.IsDeviceLost());
 
             // Old device must have 0 live handles and can be destroyed safely while app is still alive!
+            printf("  retired_device buffers=%u textures=%u pipelines=%u\n",
+                   static_cast<unsigned>(dev1->LiveBufferCount()), static_cast<unsigned>(dev1->LiveTextureCount()),
+                   static_cast<unsigned>(dev1->LiveRenderPipelineCount()));
             R2D_CHECK(dev1->LiveBufferCount() == 0u && dev1->LiveTextureCount() == 0u &&
                       dev1->LiveRenderPipelineCount() == 0u);
             dev1.Reset();
@@ -1426,8 +1668,7 @@ void TestDeviceLostAndRebindRecovery() noexcept {
             cfg.allocator = alloc;
             cfg.device = dev.Get();
             cfg.gameId = StringView("device_lost_shutdown");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.enableUi = true;
             R2D_CHECK(app.Initialize(cfg).IsOk());
             app.OnDeviceLost();
@@ -1761,18 +2002,19 @@ void TestDriverBoundaryAndLegacyIsolation() noexcept {
             R2D_CHECK(app.Initialize(forbiddenSandbox).Code() == ErrorCode::IncompatibleContent);
             R2D_CHECK(!app.IsInitialized());
 
-            // C2: Explicit DefaultSandbox under LegacyCompatible -> accepted and explicitly tagged!
+            // C2: The retired mode cannot be revived by opting into the old policy.
             ProjectConfig explicitLegacy = makeBaseCfg();
             explicitLegacy.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
             explicitLegacy.simulationMode = SimulationMode::DefaultSandbox;
             explicitLegacy.simulationModeExplicit = true;
-            R2D_CHECK(app.Initialize(explicitLegacy).IsOk());
-            const ResolvedDriverBinding b = app.ActiveDriverBinding();
-            R2D_CHECK(b.status == DriverSelectionStatus::Ok);
-            R2D_CHECK(b.driverKind == ResolvedDriverKind::LegacyDefaultSandbox);
-            R2D_CHECK(b.effectiveMode == SimulationMode::DefaultSandbox);
-            R2D_CHECK(b.simulationOwnership == SimulationOwnership::RuntimeInternalLegacySandbox);
-            R2D_CHECK(b.usesLegacySandboxPolicy);
+            R2D_CHECK(app.Initialize(explicitLegacy).Code() == ErrorCode::IncompatibleContent);
+            R2D_CHECK(!app.IsInitialized());
+            const ResolvedDriverBinding b = InspectDriverSelection(explicitLegacy);
+            R2D_CHECK(b.status == DriverSelectionStatus::LegacySandboxForbidden);
+            R2D_CHECK(b.driverKind == ResolvedDriverKind::None);
+            R2D_CHECK(b.declaredMode == SimulationMode::DefaultSandbox);
+            R2D_CHECK(b.simulationOwnership == SimulationOwnership::None);
+            R2D_CHECK(!b.usesLegacySandboxPolicy);
             R2D_CHECK(b.explicitModeDeclared);
             R2D_CHECK(!b.hasScriptHost && !b.hasCustomSimulation);
             app.Shutdown();
@@ -1788,8 +2030,8 @@ void TestDriverBoundaryAndLegacyIsolation() noexcept {
                 "  if (primary_pressed(ctx)) { add_score(ctx, 7); add_progress(ctx, 3); }\n"
                 "}\n";
 
-            // D1: scriptHost provided under LegacyCompatible WITHOUT selecting ScriptDriven ->
-            //     remains LegacyDefaultSandbox (NOT silently upgraded to ScriptDriven); click stacks +10 + 7 = 17!
+            // D1: a script host cannot revive the retired mode. An explicit caller simulation
+            // can combine the same input and script deltas (+10 + 7).
             DasScriptHost2D hostLegacy;
             R2D_CHECK(hostLegacy.Initialize(alloc).IsOk());
             Runtime2DApp appLegacy;
@@ -1799,15 +2041,17 @@ void TestDriverBoundaryAndLegacyIsolation() noexcept {
             cfgLegacy.scriptHost = &hostLegacy;
             cfgLegacy.dasScriptName = StringView("delta_only.das");
             cfgLegacy.dasScriptSource = StringView(kDeltaScript);
-            // simulationModeExplicit intentionally false (legacy comparison fixture only).
+            R2D_CHECK(appLegacy.Initialize(cfgLegacy).Code() == ErrorCode::IncompatibleContent);
+            R2D_CHECK(!appLegacy.IsInitialized());
+            test::UseArena(cfgLegacy);
             R2D_CHECK(appLegacy.Initialize(cfgLegacy).IsOk());
             const ResolvedDriverBinding bLegacy = appLegacy.ActiveDriverBinding();
-            R2D_CHECK(bLegacy.driverKind == ResolvedDriverKind::LegacyDefaultSandbox);
-            R2D_CHECK(bLegacy.effectiveMode == SimulationMode::DefaultSandbox);
+            R2D_CHECK(bLegacy.driverKind == ResolvedDriverKind::CustomSimulation);
+            R2D_CHECK(bLegacy.effectiveMode == SimulationMode::CustomSimulation);
             R2D_CHECK(bLegacy.hasScriptHost);
-            R2D_CHECK(bLegacy.usesLegacySandboxPolicy);
-            R2D_CHECK(!bLegacy.explicitModeDeclared);
-            R2D_CHECK(appLegacy.ActiveSimulationMode() == SimulationMode::DefaultSandbox);
+            R2D_CHECK(!bLegacy.usesLegacySandboxPolicy && bLegacy.hasCustomSimulation);
+            R2D_CHECK(bLegacy.explicitModeDeclared);
+            R2D_CHECK(appLegacy.ActiveSimulationMode() == SimulationMode::CustomSimulation);
             R2D_CHECK(appLegacy.FeedKey(KeyJ, true, false, 10000u).IsOk());
             R2D_CHECK(appLegacy.StepFixedTicks(1u).IsOk());
             const RuntimeSnapshot snapLegacy = appLegacy.Snapshot();
@@ -2156,8 +2400,7 @@ void TestC2202TrackedMemorySessionAndFaultInjection() noexcept {
         cfg.allocator = parentCtx;
         cfg.device = &dev;
         cfg.gameId = StringView("c22_02_mem_session");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.enableUi = false;
 
         // Parent OOM on first allocation -> Initialize fails cleanly, zero leaks.
@@ -2217,8 +2460,7 @@ void TestC2202TrackedMemorySessionAndFaultInjection() noexcept {
         cfg2.allocator = implParentCtx;
         cfg2.device = &dev2;
         cfg2.gameId = StringView("c22_02_impl_retain");
-        cfg2.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg2.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg2);
         cfg2.enableUi = false;
         implParent.captureNext = true;
         R2D_CHECK(app.Initialize(cfg2).IsOk());
@@ -2591,9 +2833,9 @@ void TestC2202TwoPhaseScriptAndExtensionReload() noexcept {
     {
         auto devRes = MakeNullDevice(alloc);
         R2D_CHECK(devRes.IsOk());
+#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
         NullDevice& dev = *devRes.Value();
 
-#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
         // Part A: C20-01 DasScriptHost2D PrepareReload / CommitPreparedReload / CancelPreparedReload via Runtime2DApp.
         static const char* kScriptV1 =
             "options gen2\nrequire nova_runtime2d\n[export]\ndef on_step(var ctx: Runtime2DStepCtx) {\n"
@@ -2690,6 +2932,18 @@ void TestC2202TwoPhaseScriptAndExtensionReload() noexcept {
         R2D_CHECK(app.Snapshot().score == 18); // 8 + 10 from V2
         const WorldSnapshotData postReload = app.ExportWorldSnapshot();
         R2D_CHECK(postReload.scriptFieldCount == 1u && postReload.scriptFields[0].value == 5);
+
+#else
+        // Exercise extension transactions even when the optional script bridge is absent.
+        Runtime2DApp app;
+        ProjectConfig cfg{};
+        cfg.allocator = alloc;
+        cfg.device = devRes.Value().Get();
+        cfg.gameId = StringView("c22_02_reload_ext");
+        cfg.enableUi = false;
+        test::UseArena(cfg);
+        R2D_CHECK(app.Initialize(cfg).IsOk());
+#endif
 
         // Part B: C21-01 NovaExtensionSlot cross-generation Stop -> Drain -> Abort -> Return -> Publish -> Cleanup.
         gMockExtV1 = MockExtLangState{1, 0};
@@ -2816,6 +3070,7 @@ void TestC2202TwoPhaseScriptAndExtensionReload() noexcept {
         R2D_CHECK(NovaExtension_Cleanup(&slot) == NOVA_EXT_OK);
 
         app.Shutdown();
+#if defined(NOVA_RUNTIME2D_HAS_DASCRIPT) && (NOVA_RUNTIME2D_HAS_DASCRIPT == 1)
         host.Shutdown();
 #endif
     }
@@ -3505,8 +3760,7 @@ void TestC2203PalLifecycleAndCameraSafeArea() noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("c22_03_pal_cam");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.initialLocale = StringView("zh-Hans");
         cfg.width = 640u;
         cfg.height = 384u;
@@ -3812,12 +4066,42 @@ void TestC2203ExplicitInputRoutingAndWindowStack() noexcept {
             ProjectConfig cfg{};
             cfg.allocator = alloc;
             cfg.device = &dev;
+            Runtime2DApp::UiGlyphStats unavailable{1u, 2u, 3u};
+            R2D_CHECK(!app.QueryUiGlyphStats(unavailable));
+            R2D_CHECK(unavailable.fullPageRebuilds == 0u && unavailable.regularWaitIdleCount == 0u &&
+                      unavailable.dirtyUploads == 0u);
+            R2D_CHECK(app.RegisterProjectUiFile("ui/boot.rcss", "body{}").Code() == ErrorCode::InvalidState);
             cfg.gameId = StringView("c22_03_ws_route");
-            cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-            cfg.simulationMode = SimulationMode::DefaultSandbox;
+            test::UseArena(cfg);
             cfg.enableUi = true;
             R2D_CHECK(app.Initialize(cfg).IsOk());
             R2D_CHECK(app.ModalBarrierChangeCount() == 0u);
+
+            // Project-relative UI files must be registered before the first simulation commit.
+            constexpr char kLinkedRml[] =
+                "<rml><head><link type=\"text/rcss\" href=\"ui/g16.rcss\"/></head>"
+                "<body data-model=\"extra\"><button id=\"confirm\" data-event-click=\"confirm_action(1)\">"
+                "{{ label }}</button></body></rml>";
+            constexpr char kStyle[] = "#confirm { display: block; width: 96px; height: 32px; }";
+            R2D_CHECK(app.RegisterProjectUiFile("ui/../escape.rml", kLinkedRml).Code() == ErrorCode::InvalidArgument);
+            R2D_CHECK(app.RegisterProjectUiFile("/absolute.rml", kLinkedRml).Code() == ErrorCode::InvalidArgument);
+            R2D_CHECK(app.RegisterProjectUiFile("ui/a.js", kStyle).Code() == ErrorCode::InvalidArgument);
+            R2D_CHECK(app.RegisterProjectUiFile("ui/a.rml", StringView("a\0b", 3u)).Code() == ErrorCode::InvalidArgument);
+            R2D_CHECK(app.RegisterProjectUiFile("ui/g16.rcss", kStyle).IsOk());
+            R2D_CHECK(app.RegisterProjectUiFile("ui/g16.rml", kLinkedRml).IsOk());
+            Runtime2DApp::UiGlyphStats glyphStats{};
+            R2D_CHECK(app.QueryUiGlyphStats(glyphStats));
+            R2D_CHECK(app.PushUiWindow("extra", kLinkedRml).IsOk());
+            R2D_CHECK(app.TopUiWindowId() == "extra");
+            R2D_CHECK(app.CloseUiWindow("extra").IsOk());
+            constexpr char kUnsafeLink[] =
+                "<rml><head><link type=\"text/rcss\" href=\"../ui/g16.rcss\"/></head><body></body></rml>";
+            R2D_CHECK(app.PushUiWindow("bad_path", kUnsafeLink).IsErr());
+            R2D_CHECK(app.TopUiWindowId() == "hud");
+            constexpr char kRootLink[] =
+                "<rml><head><link type=\"text/rcss\" href=\"/ui/g16.rcss\"/></head><body></body></rml>";
+            R2D_CHECK(app.PushUiWindow("root_path", kRootLink).IsOk());
+            R2D_CHECK(app.CloseUiWindow("root_path").IsOk());
 
             // Overlay window does NOT flip modal barrier!
             R2D_CHECK(app.PushUiWindow(StringView("ov_1"), StringView(kOverlayRml), UiLayerMode::Overlay).IsOk());
@@ -3838,26 +4122,26 @@ void TestC2203ExplicitInputRoutingAndWindowStack() noexcept {
             // Secondary button on modal backdrop MUST NOT close modal!
             R2D_CHECK(app.FeedPointerButtonHiLo(MouseRight, true, 10.0f, 10.0f, 1u, 1u, 100u).IsOk());
             R2D_CHECK(app.FeedPointerButtonHiLo(MouseRight, false, 10.0f, 10.0f, 1u, 1u, 200u).IsOk());
-            R2D_CHECK(app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u);
+            R2D_CHECK(app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 3u);
 
             // Push 2nd Modal on top -> barrier ALREADY active (remains 1 or updates index only when needed)
             UiWindowRequest m2 = m1;
             m2.windowId = StringView("modal_2");
             R2D_CHECK(app.PushUiWindow(m2).IsOk());
-            R2D_CHECK(app.UiWindowStackDepth() == 3u && app.HasActiveModalUiWindow());
+            R2D_CHECK(app.UiWindowStackDepth() == 4u && app.HasActiveModalUiWindow());
 
             // Back action closes modal_2 (modal_1 still active)
             const Result<bool> back1 = app.ProcessBackAction();
-            R2D_CHECK(back1.IsOk() && back1.Value() && app.UiWindowStackDepth() == 2u && app.HasActiveModalUiWindow());
+            R2D_CHECK(back1.IsOk() && back1.Value() && app.UiWindowStackDepth() == 3u && app.HasActiveModalUiWindow());
 
             // Primary click on backdrop closes modal_1 -> modal barrier drops cleanly!
             const uint64_t barrierBeforeClose = app.ModalBarrierChangeCount();
             R2D_CHECK(app.FeedPointerButtonHiLo(MouseLeft, true, 10.0f, 10.0f, 1u, 1u, 300u).IsOk());
             R2D_CHECK(app.FeedPointerButtonHiLo(MouseLeft, false, 10.0f, 10.0f, 1u, 1u, 400u).IsOk());
-            R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 1u);
+            R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u);
             R2D_CHECK(app.ModalBarrierChangeCount() == barrierBeforeClose + 1u);
             R2D_CHECK(app.PopUiWindow().IsOk());
-            R2D_CHECK(app.UiWindowStackDepth() == 0u);
+            R2D_CHECK(app.UiWindowStackDepth() == 1u);
 
             // Generic HUD drag-out permanent click revocation + post-recovery first click!
             const HudLayoutInfo hud = app.QueryHudLayout();
@@ -3899,6 +4183,7 @@ void TestC2203ExplicitInputRoutingAndWindowStack() noexcept {
 
             CheckTouchCancelAndNextHudTap(app, dev);
             CheckWebTouchCancelAfterPointerButton(app, dev);
+            R2D_CHECK(app.RegisterProjectUiFile("ui/late.rcss", kStyle).Code() == ErrorCode::InvalidState);
             app.Shutdown();
         }
     }
@@ -3919,8 +4204,7 @@ void TestHudMissingRequiredLocaleKey() noexcept {
         cfg.allocator = heap.Context();
         cfg.device = &dev;
         cfg.gameId = StringView("hud_missing_required");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.initialLocale = StringView("zh-Hans");
         cfg.enableUi = true;
         cfg.enUsCsvOverride = StringView(
@@ -4004,8 +4288,7 @@ void TestC2203JointLocalePublishAndZeroScratchUi() noexcept {
         cfg.allocator = alloc;
         cfg.device = &dev;
         cfg.gameId = StringView("c22_03_joint_loc");
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.initialLocale = StringView("zh-Hans");
         cfg.enableUi = true;
         R2D_CHECK(app.Initialize(cfg).IsOk());
@@ -4013,6 +4296,9 @@ void TestC2203JointLocalePublishAndZeroScratchUi() noexcept {
         // 0. Zero uiScratchGraphics copy + per-chunk NotifyBatchSubmitted verification!
         R2D_CHECK(app.RenderFrame().IsOk());
         dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
+        Runtime2DApp::UiGlyphStats glyphs{};
+        R2D_CHECK(app.QueryUiGlyphStats(glyphs));
+        R2D_CHECK(glyphs.regularWaitIdleCount == 0u);
         const UiRenderCostStats uiCost = app.LastUiRenderCostStats();
         printf("  ui_direct_stats directChunks=%u directCpuBytes=%llu scratchDraws=%llu scratchBytes=%llu batchNotifies=%llu pageSamples=%llu\n",
                uiCost.uiSubmittedChunksLastFrame,
@@ -4150,6 +4436,7 @@ void TestC2203JointLocalePublishAndZeroScratchUi() noexcept {
 }
 
 #include "hierarchy_visibility.inc"
+#include "camera_projection.inc"
 
 // ============================================================================
 // Test 20: C22-04 Read-only StageExtract vs StageRender, Separate Visibility Tags & Extract Fault
@@ -4157,6 +4444,11 @@ void TestC2203JointLocalePublishAndZeroScratchUi() noexcept {
 void TestC2204ReadOnlyStageExtractAndVisibilitySeparation() {
     printf("[Test 20] C22-04 StageExtract read-only snapshot, visibility tag separation & extract fault...\n");
     TestHierarchyWorldVisibility();
+    {
+        HeapAllocator projectionHeap;
+        auto dev = MakeNullDevice(projectionHeap.Context());
+        R2D_CHECK(dev.IsOk() && CheckCameraProjection(projectionHeap.Context(), *dev.Value(), nullptr, {}).IsOk());
+    }
     HeapAllocator heap;
     AllocatorContext alloc = heap.Context();
     {
@@ -4172,8 +4464,7 @@ void TestC2204ReadOnlyStageExtractAndVisibilitySeparation() {
         cfg.buildId = StringView("c22-04-build-01");
         cfg.sessionId = UINT64_C(0x2204000000000001);
         cfg.requireExplicitSessionIdentity = true;
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.enableUi = true;
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
@@ -4271,8 +4562,7 @@ void TestC2204RenderGraph7SlotAndBatchFramesCounterexamples() {
         cfg.buildId = StringView("c22-04-build-02");
         cfg.sessionId = UINT64_C(0x2204000000000002);
         cfg.requireExplicitSessionIdentity = true;
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.enableUi = true;
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
@@ -4282,6 +4572,9 @@ void TestC2204RenderGraph7SlotAndBatchFramesCounterexamples() {
             dev.CompleteSubmissionsUpTo(dev.LastSubmittedToken().value);
         }
         const RenderGraphTelemetry telSteady = app.LastRenderGraphTelemetry();
+        printf("  steady_plan hits=%llu misses=%llu invalidation=%u\n",
+               static_cast<unsigned long long>(telSteady.planCacheHits),
+               static_cast<unsigned long long>(telSteady.planCacheMisses), telSteady.lastInvalidationMask);
         R2D_CHECK(telSteady.enabledPassCount == 2u);
         R2D_CHECK(telSteady.dependencyEdgeCount >= 1u);
         R2D_CHECK(telSteady.planCacheHits >= 1u);
@@ -4469,10 +4762,47 @@ void TestC2204RenderGraph7SlotAndBatchFramesCounterexamples() {
                               .IsOk());
             }
             const uint64_t subsPre65 = devLim.Stats().submissionsSucceeded;
-            const Result<void> res65 = r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f});
+            const uint64_t uploadPre65 = devLim.Stats().uploadBytes;
+            RenderFrameStats stats65{};
+            const Result<void> res65 = r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}, &stats65);
             R2D_CHECK(res65.Code() == ErrorCode::OutOfCapacity);
             R2D_CHECK(devLim.Stats().submissionsSucceeded == subsPre65);
+            R2D_CHECK(devLim.Stats().uploadBytes == uploadPre65);
+            R2D_CHECK(stats65.uploadBytes == 0u);
             R2D_CHECK(!r2d.LastRenderGraphTelemetry().lastPresented);
+
+            // §2.3 Path C: Actual dimension resize invalidates any pending old-size readback request.
+            r2d.RequestReadback();
+            R2D_CHECK(r2d.HasPendingReadback());
+            R2D_CHECK(r2d.Resize(96u, 96u).IsOk());
+            R2D_CHECK(!r2d.HasPendingReadback());
+            R2D_CHECK(r2d.Resize(128u, 128u).IsOk());
+
+            // §2.3 Path A: Direct target overrideColorView renders without offscreen intermediate.
+            rhi::TextureDesc directTd{};
+            directTd.dimension = rhi::TextureDimension::Dim2D;
+            directTd.format = rhi::Format::RGBA8Unorm;
+            directTd.extent = rhi::Extent3D{128u, 128u, 1u};
+            directTd.mipLevels = 1u;
+            directTd.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc;
+            Result<rhi::TextureHandle> directTexRes = devLim.CreateTexture(directTd);
+            R2D_CHECK(directTexRes.IsOk());
+            rhi::TextureViewHandle directView{};
+            if (directTexRes.IsOk()) {
+                Result<rhi::TextureViewHandle> tvRes = devLim.CreateTextureView(directTexRes.Value(), {});
+                R2D_CHECK(tvRes.IsOk());
+                if (tvRes.IsOk()) {
+                    directView = tvRes.Value();
+                    gfx.BeginFrame();
+                    r2d.ConfigureGraphics(gfx);
+                    R2D_CHECK(gfx.DrawRect(Rect2(Vec2(4.0f, 4.0f), Vec2(16.0f, 16.0f)), 0xFF00FF00u).IsOk());
+                    R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}, nullptr, directView).IsOk());
+                    devLim.CompleteAllSubmissions();
+                    R2D_CHECK(r2d.LastFrameUsedDirectTarget());
+                    R2D_CHECK(devLim.DestroyTextureView(directView).IsOk());
+                }
+                R2D_CHECK(devLim.DestroyTexture(directTexRes.Value()).IsOk());
+            }
 
             r2d.ReleaseExternalTextureViews();
             for (uint32_t ti = 0u; ti < 64u; ++ti) {
@@ -4516,8 +4846,7 @@ void TestC2204AssetLeasesCookedBundleAndFenceRetirement() {
         cfg.buildId = StringView("c22-04-build-03");
         cfg.sessionId = UINT64_C(0x2204000000000003);
         cfg.requireExplicitSessionIdentity = true;
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.enableUi = false;
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
@@ -4728,8 +5057,7 @@ void TestC2204Builtin4PipelinesAndProjectWarmupManifest() {
         cfg.buildId = StringView("c22-04-build-shader");
         cfg.sessionId = UINT64_C(0x2204000000000004);
         cfg.requireExplicitSessionIdentity = true;
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.enableUi = true;
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
@@ -4915,8 +5243,7 @@ void TestC2204VfxEffectJsonViewportCullingAndDeviceRebuildFailure() {
         cfg.buildId = StringView("c22-04-build-vfx");
         cfg.sessionId = UINT64_C(0x2204000000000005);
         cfg.requireExplicitSessionIdentity = true;
-        cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        cfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(cfg);
         cfg.enableUi = true;
         R2D_CHECK(app.Initialize(cfg).IsOk());
 
@@ -4987,13 +5314,22 @@ void TestC2204VfxEffectJsonViewportCullingAndDeviceRebuildFailure() {
             ccfg.enableUi = false;
             R2D_CHECK(cullApp.Initialize(ccfg).IsOk());
             R2D_CHECK(cullApp.LoadVfxEffectJson(StringView(kMultiEmitterEffectJson), 0u).IsOk());
+            // A same-world replacement must retire both the startup emitter and its predecessor.
+            const uint64_t loaded = cullApp.ActiveVfxEmitterHash();
+            R2D_CHECK(loaded != 0u);
+            R2D_CHECK(cullApp.LoadVfxEffectJson(StringView(kMultiEmitterEffectJson), 0u).IsOk());
+            R2D_CHECK(cullApp.LoadVfxEffectJson(StringView("{broken"), 0u).IsErr());
+            R2D_CHECK(cullApp.ActiveVfxEmitterHash() == loaded);
             R2D_CHECK(cullApp.SetActiveVfxPositionForTest(50000.0f, 50000.0f).IsOk());
             R2D_CHECK(cullApp.StepFixedTicks(4u).IsOk());
             devCull.CompleteAllSubmissions();
             R2D_CHECK(cullApp.RenderFrame().IsOk());
             devCull.CompleteAllSubmissions();
             const VfxRenderStats culledStats = cullApp.LastVfxRenderStats();
-            R2D_CHECK(culledStats.outputsEvaluated >= 2u && culledStats.outputsCulled >= 2u &&
+            printf("  offscreen_vfx evaluated=%u culled=%u traversed=%llu\n",
+                   static_cast<unsigned>(culledStats.outputsEvaluated), static_cast<unsigned>(culledStats.outputsCulled),
+                   static_cast<unsigned long long>(culledStats.particlesTraversed));
+            R2D_CHECK(culledStats.outputsEvaluated == 2u && culledStats.outputsCulled == 2u &&
                       culledStats.particlesTraversed == 0u);
             cullApp.Shutdown();
         }
@@ -5073,14 +5409,14 @@ void TestWindowPreparingAcrossHudRestart(Runtime2DApp& app) {
     const StringView id("async_restart_modal");
     const StringView rml("<rml><head><title>Async</title></head>"
                          "<body><button id=\"confirm\">OK</button></body></rml>");
-    R2D_CHECK(app.UiWindowStackDepth() == 1u && app.TopUiWindowId() == overlay);
+    R2D_CHECK(app.UiWindowStackDepth() == 2u && app.TopUiWindowId() == overlay);
     const Result<uint64_t> old = BeginWindowForTest(app, id, rml);
     R2D_CHECK(old.IsOk());
     if (old.IsErr()) {
         return;
     }
     R2D_CHECK(WindowPreparingForTest(app, id));
-    R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 1u);
+    R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u);
     const uint64_t worldBefore = app.ActiveWorldKey();
     const HudBox restart = app.QueryHudLayout().restartBtn;
     R2D_CHECK(!restart.IsEmpty());
@@ -5091,7 +5427,7 @@ void TestWindowPreparingAcrossHudRestart(Runtime2DApp& app) {
     R2D_CHECK(!WindowPreparingForTest(app, id));
     const Result<void> late = CompleteWindowForTest(app, old.Value());
     R2D_CHECK(late.IsErr() && late.GetError().code == ErrorCode::StaleLease);
-    R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 1u);
+    R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u);
     R2D_CHECK(app.TopUiWindowId() == overlay);
 
     const Result<uint64_t> fresh = BeginWindowForTest(app, id, rml);
@@ -5104,9 +5440,9 @@ void TestWindowPreparingAcrossHudRestart(Runtime2DApp& app) {
     R2D_CHECK(duplicate.IsErr() && duplicate.GetError().code == ErrorCode::StaleLease);
     R2D_CHECK(WindowPreparingForTest(app, id));
     R2D_CHECK(CompleteWindowForTest(app, fresh.Value()).IsOk());
-    R2D_CHECK(app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u && app.TopUiWindowId() == id);
+    R2D_CHECK(app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 3u && app.TopUiWindowId() == id);
     R2D_CHECK(app.PopUiWindow().IsOk());
-    R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 1u && app.TopUiWindowId() == overlay);
+    R2D_CHECK(!app.HasActiveModalUiWindow() && app.UiWindowStackDepth() == 2u && app.TopUiWindowId() == overlay);
     if (gFailures == failuresBefore) {
         printf("  PASS window_restart: Preparing -> HUD restart -> stale completion rejected twice, same ID reopened\n");
     }
@@ -5317,6 +5653,7 @@ void TestAuditP002InStepRestartPostUpdateRollback() {
         cfg.scriptHost = &scriptHost;
         cfg.simulation = &sim;
         cfg.gameId = StringView("audit_p0_02");
+        test::UseArenaHud(cfg);
         cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
         cfg.simulationMode = SimulationMode::CustomSimulation;
         cfg.simulationModeExplicit = true;
@@ -5352,7 +5689,7 @@ void TestAuditP002InStepRestartPostUpdateRollback() {
         const StringView overlayRml(
             "<rml><head><title>Overlay</title></head><body><div id=\"ov_panel\">Status</div></body></rml>");
         R2D_CHECK(app.PushUiWindow(StringView("hud_overlay_p002"), overlayRml, UiLayerMode::Overlay).IsOk());
-        R2D_CHECK(app.UiWindowStackDepth() == 1u);
+        R2D_CHECK(app.UiWindowStackDepth() == 2u);
         R2D_CHECK(app.TopUiWindowId() == StringView("hud_overlay_p002"));
 
         // Capture full pre-fault snapshot across all 7 P0-02 invariants.
@@ -5409,7 +5746,7 @@ void TestAuditP002InStepRestartPostUpdateRollback() {
         R2D_CHECK(app.PendingUiActionCount() >= 1u);
         // (6) VFX & WindowStack remain consistent with original world
         R2D_CHECK(afterFailSnap.vfxStepCount == origSnap.vfxStepCount);
-        R2D_CHECK(app.UiWindowStackDepth() == 1u);
+        R2D_CHECK(app.UiWindowStackDepth() == 2u);
         R2D_CHECK(app.TopUiWindowId() == StringView("hud_overlay_p002"));
 
         // (7) Clear fault -> next step executes the restored restart cleanly ONCE, followed by normal action!
@@ -5562,6 +5899,7 @@ void TestAuditP102UiActionRollbackAndExactOnceDelivery() {
         cfg.scriptHost = &scriptHost;
         cfg.simulation = &sim;
         cfg.gameId = StringView("audit_p1_02");
+        test::UseArenaHud(cfg);
         cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
         cfg.simulationMode = SimulationMode::CustomSimulation;
         cfg.simulationModeExplicit = true;
@@ -5721,7 +6059,7 @@ void TestAuditP102UiActionRollbackAndExactOnceDelivery() {
 }
 
 // ============================================================================
-// Test 27 (C22-05): Same-build end-to-end chain:
+// Test 27 (C22-05): Same-build end-to-end chain across NullDevice and WebGL2:
 //   Launch -> Step -> Real C24-01 AI Probe GPU observation (FrozenLayout /
 //   stateHash / observation failure doesn't advance sim / stale frameId &
 //   cross-Reset rejection) -> Real device loss & rebuild -> In-flight GPU
@@ -5793,6 +6131,7 @@ void TestC2205EndToEndLifecycleProbeDeviceLossAndReentry() {
         cfg1.device = dev1.Get();
         cfg1.simulation = &sim;
         cfg1.gameId = StringView("c22_05_lifecycle");
+        test::UseArenaHud(cfg1);
         cfg1.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
         cfg1.simulationMode = SimulationMode::CustomSimulation;
         cfg1.simulationModeExplicit = true;
@@ -5828,84 +6167,31 @@ void TestC2205EndToEndLifecycleProbeDeviceLossAndReentry() {
         const uint64_t hashBeforeObs = app.ComputeWorldStateHash();
         const uint64_t session1WorldKey = app.ActiveWorldKey();
 
-        // 1) Valid GPU observation: FrozenLayout, stateHash, worldKey, deviceEpoch, sessionId, buildId all match!
-        Result<DevObservationTicket> t1 = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(t1.IsOk() && t1.Value().IsValid());
-        Result<DevObservationFrameSummary> f1 = app.CompleteDevGpuObservation(t1.Value());
-        R2D_CHECK(f1.IsOk() && f1.Value().valid);
-        R2D_CHECK(f1.Value().gpuReadback);
-        R2D_CHECK(f1.Value().pngBytes > 0u);
-        R2D_CHECK(f1.Value().frozenElementCount >= 2u);
-        R2D_CHECK(f1.Value().stateHash != 0u);
-        R2D_CHECK(f1.Value().runtimeWorldStateHash == hashBeforeObs);
-        R2D_CHECK(f1.Value().sessionId == cfg1.sessionId);
-        R2D_CHECK(f1.Value().worldKey == session1WorldKey);
-        R2D_CHECK(f1.Value().deviceEpoch == app.ActiveDeviceGeneration());
-        R2D_CHECK(StringView(f1.Value().buildId) == cfg1.buildId);
-        // Observation NEVER advances simulation!
+        // NullDevice has no hardware source. The WebGL2 companion exercises the full
+        // C22-05 GPU ticket lifecycle, including faults, reset, loss and shutdown.
+        R2D_CHECK(app.BeginDevGpuObservation(640u).Code() == ErrorCode::UnsupportedPlatform);
         R2D_CHECK(app.Snapshot().simTick == tickBeforeObs);
         R2D_CHECK(app.CommittedStepCount() == commitsBeforeObs);
         R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeObs);
-
-        // 2) Observation failures (submit & poll) NEVER advance simulation!
-        app.SetDevObservationFaultForTest(DevObservationFaultMode::FailSubmit);
-        R2D_CHECK(app.BeginDevGpuObservation(640u).IsErr());
-        R2D_CHECK(app.Snapshot().simTick == tickBeforeObs);
-        R2D_CHECK(app.CommittedStepCount() == commitsBeforeObs);
-        R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeObs);
-
-        Result<DevObservationTicket> tFailPoll = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tFailPoll.IsOk());
-        app.SetDevObservationFaultForTest(DevObservationFaultMode::FailReadbackOnPoll);
-        R2D_CHECK(app.CompleteDevGpuObservation(tFailPoll.Value()).IsErr());
-        R2D_CHECK(app.Snapshot().simTick == tickBeforeObs);
-        R2D_CHECK(app.CommittedStepCount() == commitsBeforeObs);
-        R2D_CHECK(app.ComputeWorldStateHash() == hashBeforeObs);
-
-        // 3) Stale frameId on poll rejected by C24-01 LocalProbe!
-        Result<DevObservationTicket> tStaleFrame = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tStaleFrame.IsOk());
-        app.SetDevObservationFaultForTest(DevObservationFaultMode::StaleFrameIdOnPoll);
-        Result<DevObservationFrameSummary> staleFrameRes = app.CompleteDevGpuObservation(tStaleFrame.Value());
-        R2D_CHECK(staleFrameRes.IsErr() && staleFrameRes.Code() == ErrorCode::VersionMismatch);
-
-        // 4) Cross-Reset stale observation ticket rejected, and post-Reset frameId strictly monotonic!
-        Result<DevObservationTicket> tPreReset = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tPreReset.IsOk());
+        R2D_CHECK(app.ActiveWorldKey() == session1WorldKey);
         R2D_CHECK(app.Restart().IsOk());
         R2D_CHECK(app.RenderFrame().IsOk());
         dev1->CompleteAllSubmissions();
-        Result<DevObservationFrameSummary> crossResetRes = app.CompleteDevGpuObservation(tPreReset.Value());
-        R2D_CHECK(crossResetRes.IsErr() && crossResetRes.Code() == ErrorCode::StaleLease);
+        R2D_CHECK(app.ActiveWorldKey() != session1WorldKey);
+        R2D_CHECK(app.BeginDevGpuObservation(640u).Code() == ErrorCode::UnsupportedPlatform);
 
-        Result<DevObservationTicket> tPostReset = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tPostReset.IsOk());
-        Result<DevObservationFrameSummary> fPostReset = app.CompleteDevGpuObservation(tPostReset.Value());
-        R2D_CHECK(fPostReset.IsOk() && fPostReset.Value().frameId > f1.Value().frameId);
-
-        // 5) Real device loss (SimulateDeviceLost) invalidates in-flight observation immediately (no dead wait)!
-        Result<DevObservationTicket> tBeforeLoss = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tBeforeLoss.IsOk());
         const uint32_t devGenBeforeLoss = app.ActiveDeviceGeneration();
         dev1->SimulateDeviceLost(ErrorCode::DeviceLost);
         app.OnDeviceLost();
-        Result<DevObservationFrameSummary> lostObsRes = app.CompleteDevGpuObservation(tBeforeLoss.Value());
-        R2D_CHECK(lostObsRes.IsErr() && lostObsRes.Code() == ErrorCode::DeviceLost);
+        R2D_CHECK(app.IsDeviceLost());
 
-        // Rebind to dev2 -> new deviceEpoch, renders cleanly, new observation succeeds!
         R2D_CHECK(app.RebindDevice(dev2.Get()).IsOk());
         R2D_CHECK(app.ActiveDeviceGeneration() > devGenBeforeLoss);
         R2D_CHECK(app.RenderFrame().IsOk());
         dev2->CompleteAllSubmissions();
-        Result<DevObservationTicket> tAfterRebind = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tAfterRebind.IsOk());
-        Result<DevObservationFrameSummary> fAfterRebind = app.CompleteDevGpuObservation(tAfterRebind.Value());
-        R2D_CHECK(fAfterRebind.IsOk() && fAfterRebind.Value().deviceEpoch == app.ActiveDeviceGeneration());
+        R2D_CHECK(app.BeginDevGpuObservation(640u).Code() == ErrorCode::UnsupportedPlatform);
 
-        // 6) Queue in-flight GPU observation + GPU readback + PAL AsyncReadQueue + JobSystem world ticket,
-        //    then call Shutdown() while ALL are in-flight, followed by idempotent repeated Shutdown()!
-        Result<DevObservationTicket> tInFlightAtShutdown = app.BeginDevGpuObservation(640u);
-        R2D_CHECK(tInFlightAtShutdown.IsOk());
+        // Readback, asynchronous reads and a world ticket remain pending at shutdown.
         app.RequestReadback();
 
         AsyncProbeCbState cb1{};
@@ -5963,7 +6249,7 @@ void TestC2205EndToEndLifecycleProbeDeviceLossAndReentry() {
         app.PumpAsyncReads();
         R2D_CHECK(cb1.invoked == 0u && cb1.bytesReceived == 0u);
         R2D_CHECK(app.CompleteWorldJobTicket(worldTicket1.Value()).IsErr());
-        R2D_CHECK(app.CompleteDevGpuObservation(tInFlightAtShutdown.Value()).IsErr());
+        R2D_CHECK(app.CompleteDevGpuObservation(DevObservationTicket{}).IsErr());
 
         // Fresh async read in Session 2 succeeds cleanly ONCE.
         AsyncProbeCbState cb2{};
@@ -5995,10 +6281,7 @@ void TestC2205EndToEndLifecycleProbeDeviceLossAndReentry() {
         app.Shutdown();
         R2D_CHECK(dev2->Stats().liveResources == 0u && dev2->PendingDeferredCount() == 0u);
 
-        printf("  c22_05_e2e f1=%llu fPostReset=%llu fAfterRebind=%llu lateDrops=%llu\n",
-               static_cast<unsigned long long>(f1.Value().frameId),
-               static_cast<unsigned long long>(fPostReset.Value().frameId),
-               static_cast<unsigned long long>(fAfterRebind.Value().frameId),
+        printf("  c22_05_e2e nullGpuRejected=1 lateDrops=%llu\n",
                static_cast<unsigned long long>(cb3.invoked == 0u ? 1u : 0u));
     }
     R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
@@ -6082,6 +6365,7 @@ void TestC2205PartialStartupFailureReverseUnwindAndZeroLeaks() {
             c.simulation = &sim;
             c.scriptHost = &scriptHost;
             c.gameId = StringView("c22_05_partial_init");
+            test::UseArenaHud(c);
             c.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
             c.simulationMode = SimulationMode::CustomSimulation;
             c.simulationModeExplicit = true;
@@ -6244,38 +6528,60 @@ void TestC2205PartialStartupFailureReverseUnwindAndZeroLeaks() {
     R2D_CHECK(appHeap.ActiveCount() == 0u && appHeap.ActiveBytes() == 0u && appHeap.InvalidDeallocationCount() == 0u);
     R2D_CHECK(devHeap.ActiveCount() == 0u && devHeap.ActiveBytes() == 0u && devHeap.InvalidDeallocationCount() == 0u);
 }
+#if defined(__GNUC__) || defined(__clang__)
+#define R2D_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define R2D_NOINLINE __declspec(noinline)
+#else
+#define R2D_NOINLINE
+#endif
+
+#include "paused_ui.inc"
+#include "restart_heaps.inc"
+
+R2D_NOINLINE void RunTestIsolated(void (*fn)()) { fn(); }
+R2D_NOINLINE void RunTestIsolatedArg(void (*fn)(const char*), const char* arg) { fn(arg); }
+
 } // namespace
 
 int main(int argc, char** argv) {
     const char* tmpDir = (argc > 1 && argv[1] != nullptr && argv[1][0] != '\0') ? argv[1] : nullptr;
-    TestKernelFixedStepDeterminism();
-    TestInputActionsAndAntiStickyFocusLost();
-    TestLocalizationUiReadbackAndMemory();
-    TestP002TransactionalScriptAndLevels();
-    TestExternalPngLoadingAndFallback(tmpDir);
-    TestWorkerThreadConfigAndDrain();
-    AuditRecovery();
-    TestScriptDrivenModeAndDataSubsystems();
-    TestDeviceLostAndRebindRecovery();
-    TestSceneActorTurnover();
-    TestDriverBoundaryAndLegacyIsolation();
-    TestC2202TrackedMemorySessionAndFaultInjection();
-    TestC2202SceneSyncJobsAndVfxIntegration();
-    TestC2202TwoPhaseScriptAndExtensionReload();
-    TestC2202MinimalRecoveryComparison();
-    TestC2203DiagnosticsIdentityAndExplicitEntry();
-    TestC2203PalLifecycleAndCameraSafeArea();
-    TestC2203ExplicitInputRoutingAndWindowStack();
-    TestC2203JointLocalePublishAndZeroScratchUi();
-    TestC2204ReadOnlyStageExtractAndVisibilitySeparation();
-    TestC2204RenderGraph7SlotAndBatchFramesCounterexamples();
-    TestC2204AssetLeasesCookedBundleAndFenceRetirement();
-    TestC2204Builtin4PipelinesAndProjectWarmupManifest();
-    TestC2204VfxEffectJsonViewportCullingAndDeviceRebuildFailure();
-    TestAuditP002InStepRestartPostUpdateRollback();
-    TestAuditP102UiActionRollbackAndExactOnceDelivery();
-    TestC2205EndToEndLifecycleProbeDeviceLossAndReentry();
-    TestC2205PartialStartupFailureReverseUnwindAndZeroLeaks();
+    void (*volatile run0)(void (*)()) = &RunTestIsolated;
+    void (*volatile run1)(void (*)(const char*), const char*) = &RunTestIsolatedArg;
+    run0(&TestKernelFixedStepDeterminism);
+    run0(&TestInitialLocaleTables);
+    run0(&TestInputActionsAndAntiStickyFocusLost);
+    run0(&TestLocalizationUiReadbackAndMemory);
+    run0(&TestP002TransactionalScriptAndLevels);
+    run1(&TestExternalPngLoadingAndFallback, tmpDir);
+    run0(&TestWorkerThreadConfigAndDrain);
+    run0(&AuditRecovery);
+    run0(&TestScriptDrivenModeAndDataSubsystems);
+    run0(&TestPausedScriptUi);
+    run0(&TestInterpreterTransientHeaps);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    run0(&TestUiDeviceDetach);
+#endif
+    run0(&TestDeviceLostAndRebindRecovery);
+    run0(&TestSceneActorTurnover);
+    run0(&TestDriverBoundaryAndLegacyIsolation);
+    run0(&TestC2202TrackedMemorySessionAndFaultInjection);
+    run0(&TestC2202SceneSyncJobsAndVfxIntegration);
+    run0(&TestC2202TwoPhaseScriptAndExtensionReload);
+    run0(&TestC2202MinimalRecoveryComparison);
+    run0(&TestC2203DiagnosticsIdentityAndExplicitEntry);
+    run0(&TestC2203PalLifecycleAndCameraSafeArea);
+    run0(&TestC2203ExplicitInputRoutingAndWindowStack);
+    run0(&TestC2203JointLocalePublishAndZeroScratchUi);
+    run0(&TestC2204ReadOnlyStageExtractAndVisibilitySeparation);
+    run0(&TestC2204RenderGraph7SlotAndBatchFramesCounterexamples);
+    run0(&TestC2204AssetLeasesCookedBundleAndFenceRetirement);
+    run0(&TestC2204Builtin4PipelinesAndProjectWarmupManifest);
+    run0(&TestC2204VfxEffectJsonViewportCullingAndDeviceRebuildFailure);
+    run0(&TestAuditP002InStepRestartPostUpdateRollback);
+    run0(&TestAuditP102UiActionRollbackAndExactOnceDelivery);
+    run0(&TestC2205EndToEndLifecycleProbeDeviceLossAndReentry);
+    run0(&TestC2205PartialStartupFailureReverseUnwindAndZeroLeaks);
 
     if (gFailures == 0) {
         printf("PASS: engine/runtime_2d test suite (0 failures)\n");

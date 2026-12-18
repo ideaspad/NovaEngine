@@ -60,9 +60,22 @@ void HashFloat(uint64_t& hash, float value) noexcept { HashU32(hash, CanonicalFl
     }
     uint32_t frame = 0u;
     if (cfg.fps > 0.0f) {
-        const float raw = age * cfg.fps;
-        const uint32_t index = raw > 0.0f ? static_cast<uint32_t>(raw) : 0u;
-        frame = cfg.loop ? (index % cfg.frameCount) : (index < cfg.frameCount ? index : cfg.frameCount - 1u);
+        const double rawD = static_cast<double>(age) * static_cast<double>(cfg.fps);
+        if (!IsFiniteDouble(rawD) || !(rawD > 0.0)) {
+            frame = 0u;
+        } else if (rawD >= 4294967295.0) {
+            if (cfg.loop) {
+                const double wrapped = fmod(rawD, static_cast<double>(cfg.frameCount));
+                frame = (IsFiniteDouble(wrapped) && wrapped >= 0.0)
+                            ? (static_cast<uint32_t>(wrapped) % cfg.frameCount)
+                            : 0u;
+            } else {
+                frame = cfg.frameCount - 1u;
+            }
+        } else {
+            const uint32_t index = static_cast<uint32_t>(rawD);
+            frame = cfg.loop ? (index % cfg.frameCount) : (index < cfg.frameCount ? index : cfg.frameCount - 1u);
+        }
     } else {
         const float norm = lifetime > 0.0f ? Clamp01(age / lifetime) : 0.0f;
         const float scaled = norm * static_cast<float>(cfg.frameCount);
@@ -231,6 +244,27 @@ Result<void> RibbonTrailBuffer::Allocate(AllocatorContext allocator, uint32_t ca
     return Result<void>::Success();
 }
 
+Result<void> RibbonTrailBuffer::CopyFrom(const RibbonTrailBuffer& src, AllocatorContext allocator) noexcept {
+    if (src.maxPoints == 0u) {
+        Reset();
+        return Result<void>::Success();
+    }
+    if (maxPoints != src.maxPoints) {
+        const Result<void> allocRes = Allocate(allocator, src.maxPoints);
+        if (allocRes.IsErr()) {
+            return allocRes;
+        }
+    }
+    points.Clear();
+    for (size_t i = 0u; i < src.points.Size(); ++i) {
+        (void)points.TryPushBack(src.points.Data()[i]);
+    }
+    evictedPoints = src.evictedPoints;
+    hasLastAnchor = src.hasLastAnchor;
+    lastAnchor = src.lastAnchor;
+    return Result<void>::Success();
+}
+
 void RibbonTrailBuffer::Clear() noexcept {
     points.Clear();
     evictedPoints = 0u;
@@ -334,6 +368,11 @@ void VfxSystem::Shutdown() noexcept {
         }
     }
     m_slots.Reset();
+    ReleaseStagedSlots();
+    m_stagedSlots.Reset();
+    m_stagedPendingDeathEvents.Reset();
+    m_stagedTransforms.Reset();
+    m_stagedEmitting.Reset();
     m_pendingDeathEvents.Reset();
     m_deathTemplates.Reset();
     m_seenStepEvents.Reset();
@@ -343,6 +382,11 @@ void VfxSystem::Shutdown() noexcept {
     }
     m_emissionSuspended = false;
     m_deferCascadeConsumption = false;
+    m_hasPreparedStep = false;
+    m_preparedTargetTick = 0u;
+    m_hasPublishedStepTick = false;
+    m_lastPublishedStepTick = 0u;
+    m_lastPublishedWorldKey = 0u;
     m_activeInstanceCount = 0u;
     m_simulationTick = 0u;
     m_nextInstanceId = 1u;
@@ -351,6 +395,10 @@ void VfxSystem::Shutdown() noexcept {
 }
 
 Result<void> VfxSystem::AdvanceGenerationFloor(uint32_t nextGeneration) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "generation reserved by prepared step", 2u));
+    }
     if (nextGeneration == 0u || m_generationExhausted || nextGeneration < m_nextGeneration) {
         return Result<void>::Failure(
             MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "invalid monotonic generation floor", 1u));
@@ -430,6 +478,13 @@ void VfxSystem::SetActiveWorld(uint64_t worldKey, bool destroyPreviousWorldEffec
         return;
     }
     if (worldKey != m_activeWorldKey) {
+        DiscardPreparedStep();
+        ReleaseStagedSlots();
+        m_stagedSlots.Reset();
+        m_stagedPendingDeathEvents.Reset();
+        m_hasPublishedStepTick = false;
+        m_lastPublishedStepTick = 0u;
+        m_lastPublishedWorldKey = worldKey;
         PurgePendingEventsForWorld(worldKey);
         ClearStepEventHistory(m_activeWorldKey);
         for (size_t i = 0u; i < m_slots.Size(); ++i) {
@@ -455,7 +510,7 @@ void VfxSystem::SetActiveWorld(uint64_t worldKey, bool destroyPreviousWorldEffec
 }
 
 void VfxSystem::ClearAllTrails(uint64_t worldKey) noexcept {
-    if (!m_initialized) {
+    if (!m_initialized || m_hasPreparedStep) {
         return;
     }
     for (size_t i = 0u; i < m_slots.Size(); ++i) {
@@ -475,7 +530,8 @@ void VfxSystem::ClearAllTrails(uint64_t worldKey) noexcept {
 }
 
 void VfxSystem::ShiftOrigin(uint64_t worldKey, Vec3 delta) noexcept {
-    if (!m_initialized || !IsFiniteFloat(delta.x) || !IsFiniteFloat(delta.y) || !IsFiniteFloat(delta.z)) {
+    if (!m_initialized || m_hasPreparedStep || !IsFiniteFloat(delta.x) || !IsFiniteFloat(delta.y) ||
+        !IsFiniteFloat(delta.z)) {
         return;
     }
     for (size_t i = 0u; i < m_slots.Size(); ++i) {
@@ -551,6 +607,7 @@ void VfxSystem::ReleaseSlot(EffectInstanceSlot& slot) noexcept {
     slot.instanceId = 0u;
     slot.worldKey = 0u;
     slot.logicalKey = 0u;
+    slot.stableOrder = 0u;
     slot.emitting = false;
     slot.cascadeDepth = 0u;
     slot.autoRetire = false;
@@ -566,6 +623,11 @@ Result<EffectInstanceHandle> VfxSystem::SpawnCompiledSpan(Span<const CompiledEmi
     if (!m_initialized) {
         return Result<EffectInstanceHandle>::Failure(
             MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep) {
+        return Result<EffectInstanceHandle>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot spawn effect while fixed step is prepared",
+                            8u));
     }
     if (emitters.IsEmpty() || worldKey == 0u) {
         return Result<EffectInstanceHandle>::Failure(
@@ -660,6 +722,7 @@ Result<EffectInstanceHandle> VfxSystem::SpawnCompiledSpan(Span<const CompiledEmi
     slot.instanceId = m_nextInstanceId++;
     slot.worldKey = worldKey;
     slot.logicalKey = logicalKey;
+    slot.stableOrder = 0u;
     slot.worldPosition = worldPosition;
     slot.worldRotation = worldRotation;
     slot.worldScale = worldScale;
@@ -677,6 +740,11 @@ Result<EffectInstanceHandle> VfxSystem::ReplaceCompiledSpan(EffectInstanceHandle
     if (!m_initialized) {
         return Result<EffectInstanceHandle>::Failure(
             MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep) {
+        return Result<EffectInstanceHandle>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot replace effect while fixed step is prepared",
+                            8u));
     }
     EffectInstanceSlot* slot = ResolveSlot(handle);
     if (slot == nullptr) {
@@ -835,6 +903,10 @@ Result<EffectInstanceHandle> VfxSystem::SpawnEffectOnceForStep(const CompiledEff
                                                                float worldRotation, Vec2 worldScale,
                                                                uint64_t logicalKey) noexcept {
     outWasDuplicate = false;
+    if (m_hasPreparedStep) {
+        return Result<EffectInstanceHandle>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "step events reserved by prepared step", 3u));
+    }
     if (!m_initialized) {
         return Result<EffectInstanceHandle>::Failure(
             MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
@@ -865,6 +937,10 @@ Result<EffectInstanceHandle> VfxSystem::SpawnEmitterOnceForStep(const CompiledEm
                                                                 float worldRotation, Vec2 worldScale,
                                                                 uint64_t logicalKey) noexcept {
     outWasDuplicate = false;
+    if (m_hasPreparedStep) {
+        return Result<EffectInstanceHandle>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "step events reserved by prepared step", 3u));
+    }
     if (!m_initialized) {
         return Result<EffectInstanceHandle>::Failure(
             MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
@@ -890,12 +966,30 @@ Result<EffectInstanceHandle> VfxSystem::SpawnEmitterOnceForStep(const CompiledEm
 }
 
 Result<void> VfxSystem::SetInstanceLogicalKey(EffectInstanceHandle handle, uint64_t logicalKey) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot change key during prepared step", 2u));
+    }
     EffectInstanceSlot* slot = ResolveSlot(handle);
     if (slot == nullptr) {
         return Result<void>::Failure(
             MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 1u));
     }
     slot->logicalKey = logicalKey;
+    return Result<void>::Success();
+}
+
+Result<void> VfxSystem::SetInstanceStableOrder(EffectInstanceHandle handle, uint64_t stableOrder) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot change order during prepared step", 2u));
+    }
+    EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 1u));
+    }
+    slot->stableOrder = stableOrder;
     return Result<void>::Success();
 }
 
@@ -914,7 +1008,7 @@ EffectInstanceHandle VfxSystem::FindInstanceByLogicalKey(uint64_t worldKey, uint
 
 uint32_t VfxSystem::ReconcileReplayInstances(uint64_t worldKey, Span<const uint64_t> activeLogicalKeys,
                                              bool clearDisappearedParticlesAndTrails) noexcept {
-    if (!m_initialized || worldKey == 0u) {
+    if (!m_initialized || m_hasPreparedStep || worldKey == 0u) {
         return 0u;
     }
     uint32_t stoppedCount = 0u;
@@ -1034,6 +1128,10 @@ void VfxSystem::UnregisterDeathSubEmitter(uint64_t key) noexcept {
 void VfxSystem::ClearDeathSubEmitters() noexcept { m_deathTemplates.Clear(); }
 
 Result<void> VfxSystem::FlushPendingDeathEvents() noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.Cascade", "death events reserved by prepared step", 2u));
+    }
     if (!m_initialized) {
         return Result<void>::Failure(
             MakeSystemError(ErrorCode::InvalidState, "VFX.Cascade", "VfxSystem not initialized", 1u));
@@ -1044,6 +1142,10 @@ Result<void> VfxSystem::FlushPendingDeathEvents() noexcept {
 
 Result<void> VfxSystem::SetEffectTransform(EffectInstanceHandle handle, Vec3 worldPosition, float worldRotation,
                                            Vec2 worldScale) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot move effect during prepared step", 3u));
+    }
     EffectInstanceSlot* slot = ResolveSlot(handle);
     if (slot == nullptr) {
         return Result<void>::Failure(
@@ -1061,6 +1163,10 @@ Result<void> VfxSystem::SetEffectTransform(EffectInstanceHandle handle, Vec3 wor
 }
 
 Result<void> VfxSystem::SetEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot change emission during prepared step", 2u));
+    }
     EffectInstanceSlot* slot = ResolveSlot(handle);
     if (slot == nullptr) {
         return Result<void>::Failure(
@@ -1071,6 +1177,10 @@ Result<void> VfxSystem::SetEffectEmitting(EffectInstanceHandle handle, bool emit
 }
 
 Result<void> VfxSystem::StopEffect(EffectInstanceHandle handle, bool clearParticlesAndTrails) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot stop effect during prepared step", 2u));
+    }
     EffectInstanceSlot* slot = ResolveSlot(handle);
     if (slot == nullptr) {
         return Result<void>::Failure(
@@ -1088,6 +1198,11 @@ Result<void> VfxSystem::StopEffect(EffectInstanceHandle handle, bool clearPartic
 }
 
 Result<void> VfxSystem::DestroyEffect(EffectInstanceHandle handle) noexcept {
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot destroy effect while fixed step is prepared",
+                            2u));
+    }
     EffectInstanceSlot* slot = ResolveSlot(handle);
     if (slot == nullptr) {
         return Result<void>::Failure(
@@ -1154,9 +1269,13 @@ void VfxSystem::SpawnAndInitParticle(const EffectInstanceSlot& slot, EmitterRunt
         buf.sizes.Data()[idx] = EvaluateSizeOverLife(d.sizeOverLife, 0.0f, baseSize);
     }
 
-    // 5. Color
+    // 5. Color & AlphaOverLife blend curve
     if (buf.HasAttr(Attr_Color)) {
-        buf.colorsRGBA.Data()[idx] = EvaluateColorOverLife(d.colorOverLife, 0.0f, d.initialColorRGBA);
+        uint32_t col = EvaluateColorOverLife(d.colorOverLife, 0.0f, d.initialColorRGBA);
+        if (d.alphaOverLife.keyCount > 0u) {
+            col = ScaleAlphaRGBA8(col, EvaluateAlphaOverLife(d.alphaOverLife, 0.0f, 1.0f));
+        }
+        buf.colorsRGBA.Data()[idx] = col;
     }
 
     // 6. Rotation
@@ -1192,7 +1311,11 @@ void VfxSystem::StepRibbonTrail(const EffectInstanceSlot& slot, EmitterRuntime& 
         if (pt.age < pt.lifetime) {
             const float normAge = Clamp01(pt.age / pt.lifetime);
             pt.width = LerpFloat(cfg.widthStart, cfg.widthEnd, normAge);
-            pt.colorRGBA = LerpRGBA8(cfg.colorStartRGBA, cfg.colorEndRGBA, normAge);
+            uint32_t col = LerpRGBA8(cfg.colorStartRGBA, cfg.colorEndRGBA, normAge);
+            if (cfg.alphaOverLife.keyCount > 0u) {
+                col = ScaleAlphaRGBA8(col, EvaluateAlphaOverLife(cfg.alphaOverLife, normAge, 1.0f));
+            }
+            pt.colorRGBA = col;
             trail.points.Data()[writeIdx++] = pt;
         }
     }
@@ -1229,7 +1352,11 @@ void VfxSystem::StepRibbonTrail(const EffectInstanceSlot& slot, EmitterRuntime& 
         RibbonTrailPoint fresh;
         fresh.position = anchor;
         fresh.width = cfg.widthStart;
-        fresh.colorRGBA = cfg.colorStartRGBA;
+        uint32_t freshCol = cfg.colorStartRGBA;
+        if (cfg.alphaOverLife.keyCount > 0u) {
+            freshCol = ScaleAlphaRGBA8(freshCol, EvaluateAlphaOverLife(cfg.alphaOverLife, 0.0f, 1.0f));
+        }
+        fresh.colorRGBA = freshCol;
         fresh.age = 0.0f;
         fresh.lifetime = cfg.pointLifetime;
         (void)trail.points.TryPushBack(fresh);
@@ -1711,14 +1838,21 @@ void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime
             }
         }
 
-        if (buf.HasAttr(Attr_Color) && d.colorOverLife.keyCount > 0u && buf.HasAttr(Attr_Age) &&
-            buf.HasAttr(Attr_Lifetime)) {
+        if (buf.HasAttr(Attr_Color) && (d.colorOverLife.keyCount > 0u || d.alphaOverLife.keyCount > 0u) &&
+            buf.HasAttr(Attr_Age) && buf.HasAttr(Attr_Lifetime)) {
             uint32_t* colors = buf.colorsRGBA.Data();
             const float* ages = buf.ages.Data();
             const float* lifes = buf.lifetimes.Data();
+            const bool hasColorCurve = d.colorOverLife.keyCount > 0u;
+            const bool hasAlphaCurve = d.alphaOverLife.keyCount > 0u;
             for (uint32_t i = 0u; i < count; ++i) {
                 const float norm = Clamp01(ages[i] / lifes[i]);
-                colors[i] = EvaluateColorOverLife(d.colorOverLife, norm, colors[i]);
+                uint32_t col = hasColorCurve ? EvaluateColorOverLife(d.colorOverLife, norm, d.initialColorRGBA)
+                                             : d.initialColorRGBA;
+                if (hasAlphaCurve) {
+                    col = ScaleAlphaRGBA8(col, EvaluateAlphaOverLife(d.alphaOverLife, norm, 1.0f));
+                }
+                colors[i] = col;
             }
         }
 
@@ -1818,6 +1952,11 @@ Result<void> VfxSystem::StepFixed(uint32_t simSteps, float fixedDt) noexcept {
         return Result<void>::Failure(
             MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
     }
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot call StepFixed while a prepared step is pending",
+                            4u));
+    }
     if (!IsFiniteFloat(fixedDt) || !(fixedDt > 0.0f)) {
         return Result<void>::Failure(
             MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "fixedDt must be finite and > 0", 2u));
@@ -1873,6 +2012,352 @@ Result<void> VfxSystem::StepFixed(uint32_t simSteps, float fixedDt) noexcept {
     return Result<void>::Success();
 }
 
+void VfxSystem::ReleaseStagedSlots() noexcept {
+    for (size_t i = 0u; i < m_stagedSlots.Size(); ++i) {
+        EffectInstanceSlot& slot = m_stagedSlots.Data()[i];
+        for (size_t e = 0u; e < slot.emitters.Size(); ++e) {
+            slot.emitters.Data()[e].ribbon.Reset();
+            slot.emitters.Data()[e].buffer.Reset();
+            slot.emitters.Data()[e].cachedBounds = EmitterBounds2D{};
+        }
+        slot.emitters.Reset();
+        slot.occupied = false;
+        slot.generation = 0u;
+        slot.instanceId = 0u;
+        slot.worldKey = 0u;
+        slot.logicalKey = 0u;
+        slot.stableOrder = 0u;
+        slot.emitting = false;
+        slot.cascadeDepth = 0u;
+        slot.autoRetire = false;
+    }
+}
+
+void VfxSystem::SwapLiveAndStaged() noexcept {
+    std::swap(m_slots, m_stagedSlots);
+    std::swap(m_pendingDeathEvents, m_stagedPendingDeathEvents);
+    std::swap(m_nextGeneration, m_stagedNextGeneration);
+    std::swap(m_generationExhausted, m_stagedGenerationExhausted);
+    std::swap(m_nextInstanceId, m_stagedNextInstanceId);
+    std::swap(m_activeInstanceCount, m_stagedActiveInstanceCount);
+    std::swap(m_simulationTick, m_stagedSimulationTick);
+    std::swap(m_cascadeCounters, m_stagedCascadeCounters);
+    std::swap(m_lastCapabilityReport, m_stagedCapabilityReport);
+    std::swap(m_lastStepCost, m_stagedStepCost);
+}
+
+Result<void> VfxSystem::CloneLiveToStaged() noexcept {
+    const size_t slotCount = m_slots.Size();
+    if (m_stagedSlots.Size() != slotCount) {
+        ReleaseStagedSlots();
+        m_stagedSlots = Array<EffectInstanceSlot>(m_allocator);
+        if (!m_stagedSlots.Reserve(slotCount)) {
+            return Result<void>::Failure(
+                MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged slots", 10u));
+        }
+        for (size_t i = 0u; i < slotCount; ++i) {
+            if (!m_stagedSlots.TryEmplaceBack()) {
+                ReleaseStagedSlots();
+                m_stagedSlots.Reset();
+                return Result<void>::Failure(
+                    MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to init staged slot", 11u));
+            }
+        }
+    }
+
+    if (m_stagedPendingDeathEvents.Capacity() < kMaxPendingDeathEvents) {
+        m_stagedPendingDeathEvents = Array<DeathEventRecord>(m_allocator);
+        if (!m_stagedPendingDeathEvents.Reserve(kMaxPendingDeathEvents)) {
+            return Result<void>::Failure(
+                MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged death events", 12u));
+        }
+    }
+    m_stagedPendingDeathEvents.Clear();
+    for (size_t i = 0u; i < m_pendingDeathEvents.Size(); ++i) {
+        (void)m_stagedPendingDeathEvents.TryPushBack(m_pendingDeathEvents.Data()[i]);
+    }
+
+    for (size_t i = 0u; i < slotCount; ++i) {
+        const EffectInstanceSlot& src = m_slots.Data()[i];
+        EffectInstanceSlot& dst = m_stagedSlots.Data()[i];
+        dst.occupied = src.occupied;
+        dst.generation = src.generation;
+        dst.instanceId = src.instanceId;
+        dst.worldKey = src.worldKey;
+        dst.logicalKey = src.logicalKey;
+        dst.stableOrder = src.stableOrder;
+        dst.worldPosition = src.worldPosition;
+        dst.worldRotation = src.worldRotation;
+        dst.worldScale = src.worldScale;
+        dst.emitting = src.emitting;
+        dst.cascadeDepth = src.cascadeDepth;
+        dst.autoRetire = src.autoRetire;
+
+        if (!src.occupied) {
+            if (!dst.emitters.IsEmpty()) {
+                for (size_t e = 0u; e < dst.emitters.Size(); ++e) {
+                    dst.emitters.Data()[e].ribbon.Reset();
+                    dst.emitters.Data()[e].buffer.Reset();
+                    dst.emitters.Data()[e].cachedBounds = EmitterBounds2D{};
+                }
+                dst.emitters.Reset();
+            }
+            continue;
+        }
+
+        const size_t emCount = src.emitters.Size();
+        if (dst.emitters.Size() != emCount) {
+            for (size_t e = 0u; e < dst.emitters.Size(); ++e) {
+                dst.emitters.Data()[e].ribbon.Reset();
+                dst.emitters.Data()[e].buffer.Reset();
+            }
+            dst.emitters = Array<EmitterRuntime>(m_allocator);
+            if (!dst.emitters.Reserve(emCount)) {
+                return Result<void>::Failure(
+                    MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged emitters", 13u));
+            }
+            for (size_t e = 0u; e < emCount; ++e) {
+                if (!dst.emitters.TryEmplaceBack()) {
+                    return Result<void>::Failure(
+                        MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to init staged emitter", 14u));
+                }
+            }
+        }
+
+        for (size_t e = 0u; e < emCount; ++e) {
+            const EmitterRuntime& srcRt = src.emitters.Data()[e];
+            EmitterRuntime& dstRt = dst.emitters.Data()[e];
+            dstRt.compiled = srcRt.compiled;
+            dstRt.backend = srcRt.backend;
+            dstRt.rng = srcRt.rng;
+            dstRt.spawnAccumulator = srcRt.spawnAccumulator;
+            dstRt.elapsedTime = srcRt.elapsedTime;
+            dstRt.burstCyclesFired = srcRt.burstCyclesFired;
+            dstRt.cachedBounds = srcRt.cachedBounds;
+
+            const Result<void> copyBuf = dstRt.buffer.CopyFrom(srcRt.buffer, m_allocator);
+            if (copyBuf.IsErr()) {
+                return copyBuf;
+            }
+            const Result<void> copyRib = dstRt.ribbon.CopyFrom(srcRt.ribbon, m_allocator);
+            if (copyRib.IsErr()) {
+                return copyRib;
+            }
+        }
+    }
+
+    m_stagedNextGeneration = m_nextGeneration;
+    m_stagedGenerationExhausted = m_generationExhausted;
+    m_stagedNextInstanceId = m_nextInstanceId;
+    m_stagedActiveInstanceCount = m_activeInstanceCount;
+    m_stagedSimulationTick = m_simulationTick;
+    m_stagedCascadeCounters = m_cascadeCounters;
+    m_stagedCapabilityReport = m_lastCapabilityReport;
+    m_stagedStepCost = m_lastStepCost;
+    return Result<void>::Success();
+}
+
+Result<void> VfxSystem::StageEffectTransform(EffectInstanceHandle handle, Vec3 worldPosition, float worldRotation,
+                                             Vec2 worldScale) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot stage transform after PrepareFixedStep", 2u));
+    }
+    if (ResolveSlot(handle) == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 3u));
+    }
+    if (!IsFiniteFloat(worldPosition.x) || !IsFiniteFloat(worldPosition.y) || !IsFiniteFloat(worldPosition.z) ||
+        !IsFiniteFloat(worldRotation) || !IsFiniteFloat(worldScale.x) || !IsFiniteFloat(worldScale.y)) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "non-finite staged transform", 4u));
+    }
+    for (size_t i = 0u; i < m_stagedTransforms.Size(); ++i) {
+        if (m_stagedTransforms.Data()[i].handle == handle) {
+            m_stagedTransforms.Data()[i] = StagedTransformCmd{handle, worldPosition, worldRotation, worldScale};
+            return Result<void>::Success();
+        }
+    }
+    if (m_stagedTransforms.Capacity() == 0u) {
+        m_stagedTransforms = Array<StagedTransformCmd>(m_allocator);
+        if (!m_stagedTransforms.Reserve(m_slots.Size())) {
+            return Result<void>::Failure(
+                MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged transforms", 5u));
+        }
+    }
+    if (m_stagedTransforms.Size() >= m_stagedTransforms.Capacity()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::OutOfCapacity, "VFX.System", "staged transform queue full", 6u));
+    }
+    (void)m_stagedTransforms.TryPushBack(StagedTransformCmd{handle, worldPosition, worldRotation, worldScale});
+    return Result<void>::Success();
+}
+
+Result<void> VfxSystem::StageEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot stage emitting after PrepareFixedStep", 2u));
+    }
+    if (ResolveSlot(handle) == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 3u));
+    }
+    for (size_t i = 0u; i < m_stagedEmitting.Size(); ++i) {
+        if (m_stagedEmitting.Data()[i].handle == handle) {
+            m_stagedEmitting.Data()[i].emitting = emitting;
+            return Result<void>::Success();
+        }
+    }
+    if (m_stagedEmitting.Capacity() == 0u) {
+        m_stagedEmitting = Array<StagedEmittingCmd>(m_allocator);
+        if (!m_stagedEmitting.Reserve(m_slots.Size())) {
+            return Result<void>::Failure(
+                MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged emitting flags", 5u));
+        }
+    }
+    if (m_stagedEmitting.Size() >= m_stagedEmitting.Capacity()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::OutOfCapacity, "VFX.System", "staged emitting queue full", 6u));
+    }
+    (void)m_stagedEmitting.TryPushBack(StagedEmittingCmd{handle, emitting});
+    return Result<void>::Success();
+}
+
+Result<void> VfxSystem::PrepareFixedStep(uint64_t targetTick, float fixedDt) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "fixed step already prepared; commit or discard first",
+                            2u));
+    }
+    // Each command belongs to one attempted tick. A rejected attempt must not
+    // move or mute an instance in a later, otherwise unrelated tick.
+    const auto reject = [this](Error error) noexcept {
+        m_stagedTransforms.Clear();
+        m_stagedEmitting.Clear();
+        return Result<void>::Failure(error);
+    };
+    if (!IsFiniteFloat(fixedDt) || !(fixedDt > 0.0f)) {
+        return reject(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "fixedDt must be finite and > 0", 3u));
+    }
+    if (targetTick == 0u) {
+        return reject(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "targetTick must be > 0", 4u));
+    }
+    if (m_hasPublishedStepTick && m_lastPublishedWorldKey == m_activeWorldKey &&
+        targetTick <= m_lastPublishedStepTick) {
+        return reject(
+            MakeSystemError(ErrorCode::AlreadyExists, "VFX.System",
+                            "single-publish violation: fixed step tick already published for active world", 5u));
+    }
+    if (m_simulationTick == UINT64_MAX) {
+        return reject(
+            MakeSystemError(ErrorCode::Overflow, "VFX.System", "simulationTick counter overflow", 6u));
+    }
+
+    // Validate all staged handle commands against live slots BEFORE touching staging.
+    for (size_t i = 0u; i < m_stagedTransforms.Size(); ++i) {
+        if (ResolveSlot(m_stagedTransforms.Data()[i].handle) == nullptr) {
+            return reject(
+                MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "staged transform handle no longer valid",
+                                static_cast<uint32_t>(i)));
+        }
+    }
+    for (size_t i = 0u; i < m_stagedEmitting.Size(); ++i) {
+        if (ResolveSlot(m_stagedEmitting.Data()[i].handle) == nullptr) {
+            return reject(
+                MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "staged emitting handle no longer valid",
+                                static_cast<uint32_t>(i)));
+        }
+    }
+
+    // Clone live state into reusable staging buffers (0 heap allocs in steady state).
+    const Result<void> cloneRes = CloneLiveToStaged();
+    if (cloneRes.IsErr()) {
+        ReleaseStagedSlots();
+        m_stagedSlots.Reset();
+        m_stagedPendingDeathEvents.Reset();
+        return reject(cloneRes.GetError());
+    }
+
+    // Apply staged transforms & emitting commands strictly to staged slots.
+    for (size_t i = 0u; i < m_stagedTransforms.Size(); ++i) {
+        const StagedTransformCmd& cmd = m_stagedTransforms.Data()[i];
+        EffectInstanceSlot& dst = m_stagedSlots.Data()[cmd.handle.index];
+        dst.worldPosition = cmd.worldPosition;
+        dst.worldRotation = cmd.worldRotation;
+        dst.worldScale = cmd.worldScale;
+    }
+    for (size_t i = 0u; i < m_stagedEmitting.Size(); ++i) {
+        const StagedEmittingCmd& cmd = m_stagedEmitting.Data()[i];
+        m_stagedSlots.Data()[cmd.handle.index].emitting = cmd.emitting;
+    }
+
+    // Use the same preflight and execution as the direct path. Restore the live
+    // snapshot before observing the result, including cascade diagnostics.
+    SwapLiveAndStaged();
+    const Result<void> step = StepFixed(1u, fixedDt);
+    SwapLiveAndStaged();
+    if (step.IsErr()) {
+        return reject(step.GetError());
+    }
+
+    m_hasPreparedStep = true;
+    m_preparedTargetTick = targetTick;
+    return Result<void>::Success();
+}
+
+bool VfxSystem::CommitPreparedStep() noexcept {
+    if (!m_initialized || !m_hasPreparedStep) {
+        return false;
+    }
+    // Strictly O(1) pointer/scalar swap: zero allocations, cannot fail!
+    SwapLiveAndStaged();
+    m_hasPublishedStepTick = true;
+    m_lastPublishedStepTick = m_preparedTargetTick;
+    m_lastPublishedWorldKey = m_activeWorldKey;
+    m_hasPreparedStep = false;
+    m_preparedTargetTick = 0u;
+    m_stagedTransforms.Clear();
+    m_stagedEmitting.Clear();
+    return true;
+}
+
+void VfxSystem::DiscardPreparedStep() noexcept {
+    m_hasPreparedStep = false;
+    m_preparedTargetTick = 0u;
+    m_stagedTransforms.Clear();
+    m_stagedEmitting.Clear();
+    m_stagedPendingDeathEvents.Clear();
+    // Free any newly allocated staged cascade children that do not correspond to live slots.
+    const size_t n = m_stagedSlots.Size();
+    for (size_t i = 0u; i < n; ++i) {
+        const bool liveOccupied = (i < m_slots.Size()) && m_slots.Data()[i].occupied;
+        EffectInstanceSlot& st = m_stagedSlots.Data()[i];
+        if (!liveOccupied && st.occupied) {
+            for (size_t e = 0u; e < st.emitters.Size(); ++e) {
+                st.emitters.Data()[e].ribbon.Reset();
+                st.emitters.Data()[e].buffer.Reset();
+                st.emitters.Data()[e].cachedBounds = EmitterBounds2D{};
+            }
+            st.emitters.Reset();
+            st.occupied = false;
+        }
+    }
+}
+
 Result<void> VfxSystem::Extract(RenderExtractionContext& ctx) const noexcept {
     if (!m_initialized) {
         return Result<void>::Failure(
@@ -1918,6 +2403,7 @@ Result<void> VfxSystem::Extract(RenderExtractionContext& ctx) const noexcept {
                 state.instanceHandle = instHandle;
                 state.outputIndex = o;
                 state.worldBounds = worldBounds;
+                state.stableOrder = slot.stableOrder;
 
                 const Result<void> res = handler->ExtractCPU(rt.buffer, state, ctx);
                 if (res.IsErr()) {
@@ -2030,6 +2516,9 @@ uint64_t VfxSystem::ComputeStateFingerprint(uint64_t seed) const noexcept {
         HashFloat(hash, slot.worldPosition.z);
         HashFloat(hash, slot.worldRotation);
         HashU32(hash, slot.emitting ? 1u : 0u);
+        if (slot.stableOrder != 0u) {
+            HashU64(hash, slot.stableOrder);
+        }
         HashU32(hash, static_cast<uint32_t>(slot.emitters.Size()));
         for (size_t e = 0u; e < slot.emitters.Size(); ++e) {
             const EmitterRuntime& rt = slot.emitters.Data()[e];

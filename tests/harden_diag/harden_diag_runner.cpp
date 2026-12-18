@@ -1381,6 +1381,7 @@ uint64_t TestG5RedactionAndCrashGuards() {
     // 5.2 StructuredLogger: >32 distinct keys evicting rate-limit table + >32 records ring wrap + backwards timestamp.
     static StructuredLogger logger;
     logger.Reset();
+    logger.SetWebConsoleSinkEnabled(false);
     logger.ConfigureRateLimit(RateLimitConfig{1000u, 2u});
     for (uint32_t i = 0; i < 40u; ++i) {
         char cat[24]{};
@@ -1391,10 +1392,12 @@ uint64_t TestG5RedactionAndCrashGuards() {
     }
     Check(logger.TotalEmitted() == 40u && logger.RecordCount() == StructuredLogger::kMaxRecords,
           "G5 StructuredLogger ring caps at 32 records with 40 total emitted");
-    Check(strcmp(logger.RecordAt(0)->category, "Cat_08") == 0 &&
-                  strcmp(logger.RecordAt(31)->category, "Cat_39") == 0,
+    const Optional<LogRecord> rec0 = logger.RecordAt(0u);
+    const Optional<LogRecord> rec31 = logger.RecordAt(31u);
+    Check(rec0.HasValue() && rec31.HasValue() && strcmp(rec0.Value().category, "Cat_08") == 0 &&
+                  strcmp(rec31.Value().category, "Cat_39") == 0,
           "G5 StructuredLogger ring preserves FIFO window Cat_08..Cat_39");
-    Check(logger.RecordAt(32) == nullptr, "G5 StructuredLogger RecordAt(32) == nullptr");
+    Check(!logger.RecordAt(32u).HasValue(), "G5 StructuredLogger RecordAt(32) is empty");
 
     // Backwards timestamp within same key MUST NOT unsigned-underflow into window rollover.
     Check(logger.Log(LogLevel::Warn, "Cat_39", ErrorCode::IOError, "loc.k", "event", Span<const LogField>(), 500u, 41u,
@@ -1403,6 +1406,46 @@ uint64_t TestG5RedactionAndCrashGuards() {
     Check(!logger.Log(LogLevel::Warn, "Cat_39", ErrorCode::IOError, "loc.k", "event", Span<const LogField>(), 400u, 42u,
                       42u),
           "G5 backwards timestamp does not falsely reset rate-limit window (3rd suppressed)");
+
+    // Sink delivery, suppression filtering, reentrant sink detach, and RecordAt value-copy isolation after overwrite.
+    {
+        struct HardenSinkState {
+            StructuredLogger* log = nullptr;
+            uint32_t count = 0u;
+            bool reenter = false;
+            bool reenteredClean = false;
+        };
+        const auto sinkFn = [](void* ud, const LogRecord& rec) noexcept {
+            auto* st = static_cast<HardenSinkState*>(ud);
+            ++st->count;
+            if (st->reenter && st->log != nullptr) {
+                st->reenter = false;
+                LogRecord copy{};
+                st->reenteredClean = st->log->CopyRecordAt(st->log->RecordCount() - 1u, copy) &&
+                                     strcmp(copy.category, rec.category) == 0;
+                st->log->SetSink(nullptr, nullptr);
+            }
+        };
+        HardenSinkState sinkSt{&logger, 0u, true, false};
+        logger.SetSink(sinkFn, &sinkSt);
+        Check(logger.Log(LogLevel::Error, "SinkHard", ErrorCode::InvalidState, "loc.sh", "token=SECRET_HARDEN", {},
+                         2500u, 43u, 43u),
+              "G5 StructuredLogger sink callback fires on emit");
+        Check(sinkSt.count == 1u && sinkSt.reenteredClean,
+              "G5 StructuredLogger reentrant CopyRecordAt/SetSink inside sink does not deadlock");
+        // rec0 snapshot remains Cat_08 even though ring advanced past it!
+        Check(rec0.HasValue() && strcmp(rec0.Value().category, "Cat_08") == 0,
+              "G5 RecordAt snapshot remains isolated after subsequent ring wrap");
+#if NOVA_DIAG_IS_SHIPPING
+        logger.SetWebConsoleSinkEnabled(true);
+        Check(!logger.IsWebConsoleSinkEnabled(), "G5 Shipping keeps Web dev-console sink permanently disabled");
+#else
+        logger.SetWebConsoleSinkEnabled(true);
+        Check(logger.IsWebConsoleSinkEnabled(), "G5 Dev Web dev-console sink toggles on");
+        logger.SetWebConsoleSinkEnabled(false);
+        Check(!logger.IsWebConsoleSinkEnabled(), "G5 Dev Web dev-console sink toggles off");
+#endif
+    }
     h.MixU64(logger.TotalEmitted());
     h.MixU64(logger.TotalSuppressedDuplicates());
 

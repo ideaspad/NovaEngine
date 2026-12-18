@@ -10,83 +10,173 @@ constexpr float kFixedDtF = 1.0f / 60.0f;
 constexpr asset::AssetKey kHeroTexKey{UINT64_C(0x5501), asset::AssetType::Texture, 0u};
 
 // ============================================================================
-// Helper: Bundle Binder for Real Multi-Scene BundleRuntime Switching
+// Helper: Test-Local Scene Mount (Manifest + AssetManager + Hydration + World)
+// Composes nova_asset, nova_scene, and nova_rhi without BundleRuntime/Mount.
 // ============================================================================
 
-struct SoakBundleBinder {
-    rhi::NullDevice* device = nullptr;
-    uint32_t bindCalls = 0;
+struct SoakSceneMount {
+    SoakSceneMount(AllocatorContext sceneAlloc, AllocatorContext assetAlloc, uint64_t session,
+                   rhi::NullDevice& dev) noexcept
+        : m_sceneAlloc(sceneAlloc),
+          m_assetAlloc(assetAlloc),
+          m_device(&dev),
+          m_worlds(sceneAlloc, session) {}
 
+    Result<void> SwitchTo(StringView manifestJson, uint64_t generation) noexcept {
+        auto parsed = asset::Manifest::Parse(m_assetAlloc, manifestJson);
+        if (!parsed) {
+            return parsed.GetError();
+        }
+        const WorldKey newWorldKey = SOAK_TAKE(m_worlds.Create(64u));
+        SceneWorld* newWorld = m_worlds.Find(newWorldKey);
+        if (newWorld == nullptr) {
+            return Error{ErrorCode::InvalidState, "SoakSceneMount", "world_missing"};
+        }
+
+        const bool isA = (parsed.Value().GameId() == "soak.scene_a");
+        auto sp = newWorld->Spawn(EntityUUID{10u, isA ? 1u : 2u}, Attributes{isA ? 100 : 200, {}},
+                                  Transform2D::Translation(Vec2{isA ? 12.0f : 24.0f, 8.0f}));
+        if (!sp) {
+            (void)m_worlds.Stop(newWorldKey);
+            return sp.GetError();
+        }
+        auto ref = newWorld->Refresh();
+        if (!ref) {
+            (void)m_worlds.Stop(newWorldKey);
+            return ref.GetError();
+        }
+
+        // Tear down prior mount cleanly before activating the new scene so RHI/Asset residency never grows.
+        Shutdown();
+
+        void* assetsMem = m_assetAlloc.AllocateRaw(sizeof(asset::AssetManager), alignof(asset::AssetManager));
+        if (assetsMem == nullptr) {
+            (void)m_worlds.Stop(newWorldKey);
+            return Error{ErrorCode::OutOfMemory, "SoakSceneMount", "assets_alloc"};
+        }
+        m_assets = ::new (assetsMem) asset::AssetManager(m_assetAlloc, asset::Domain{m_worlds.Session(), generation, newWorldKey});
+
+        void* hydMem = m_assetAlloc.AllocateRaw(sizeof(asset::Hydration), alignof(asset::Hydration));
+        if (hydMem == nullptr) {
+            Shutdown();
+            (void)m_worlds.Stop(newWorldKey);
+            return Error{ErrorCode::OutOfMemory, "SoakSceneMount", "hydration_alloc"};
+        }
+        m_hydration = ::new (hydMem) asset::Hydration(m_assetAlloc, *m_assets);
+        m_activeWorldKey = newWorldKey;
+
+        auto rb = m_hydration->Rebuild(*m_device);
+        if (!rb) {
+            Shutdown();
+            return rb.GetError();
+        }
+
+        const Span<const asset::BundleEntry> entries = parsed.Value().Entries();
+        const Span<const uint32_t> closure = parsed.Value().Closure();
+        for (size_t i = 0; i < closure.Size(); ++i) {
+            const asset::BundleEntry& entry = entries[closure[i]];
+            if (entry.key.type == asset::AssetType::Script) {
+                auto lr = LoadAndPublish<asset::Script>(entry.key, ByteSpan(kScriptBytes));
+                if (!lr) {
+                    Shutdown();
+                    return lr.GetError();
+                }
+            } else if (entry.key.type == asset::AssetType::Scene) {
+                auto lr = LoadAndPublish<asset::Scene>(entry.key, ByteSpan(kSceneBytes));
+                if (!lr) {
+                    Shutdown();
+                    return lr.GetError();
+                }
+            } else if (entry.key.type == asset::AssetType::Texture) {
+                const Span<const uint8_t> pix = isA ? ByteSpan(kTexturePixelsV1) : ByteSpan(kTexturePixelsV2);
+                auto vr = m_hydration->RequestTexture(entry.key, MakeAssetContent(1u, pix));
+                if (!vr) {
+                    Shutdown();
+                    return vr.GetError();
+                }
+                auto comp = m_assets->Complete(vr.Value().request.subscription.ticket, pix);
+                if (!comp) {
+                    Shutdown();
+                    return comp.GetError();
+                }
+                auto pub = m_assets->Publish(vr.Value().request.subscription.ticket);
+                if (!pub) {
+                    Shutdown();
+                    return pub.GetError();
+                }
+                auto up = m_hydration->Upload();
+                if (!up) {
+                    Shutdown();
+                    return up.GetError();
+                }
+                m_device->CompleteAllSubmissions();
+                auto fin = m_hydration->Finish(up.Value());
+                if (!fin) {
+                    Shutdown();
+                    return fin.GetError();
+                }
+                m_textureKey = entry.key;
+            } else {
+                const Span<const uint8_t> blob = isA ? ByteSpan(kBlobBytesA) : ByteSpan(kBlobBytesB);
+                auto lr = LoadAndPublish<asset::Blob>(entry.key, blob);
+                if (!lr) {
+                    Shutdown();
+                    return lr.GetError();
+                }
+            }
+        }
+        return Result<void>::Success();
+    }
+
+    void Shutdown() noexcept {
+        if (m_hydration != nullptr) {
+            (void)m_hydration->Cancel();
+            m_hydration->~Hydration();
+            (void)m_assetAlloc.DeallocateRaw(m_hydration, sizeof(asset::Hydration), alignof(asset::Hydration));
+            m_hydration = nullptr;
+            m_device->CompleteAllSubmissions();
+        }
+        if (m_assets != nullptr) {
+            m_assets->~AssetManager();
+            (void)m_assetAlloc.DeallocateRaw(m_assets, sizeof(asset::AssetManager), alignof(asset::AssetManager));
+            m_assets = nullptr;
+        }
+        if (m_activeWorldKey != 0u) {
+            (void)m_worlds.Stop(m_activeWorldKey);
+            m_activeWorldKey = 0u;
+        }
+        m_textureKey = {};
+    }
+
+    ~SoakSceneMount() noexcept { Shutdown(); }
+
+    [[nodiscard]] WorldKey ActiveWorldKey() const noexcept { return m_activeWorldKey; }
+    [[nodiscard]] asset::AssetManager& Assets() noexcept { return *m_assets; }
+    [[nodiscard]] asset::Hydration& Visual() noexcept { return *m_hydration; }
+    [[nodiscard]] asset::AssetKey TextureKey() const noexcept { return m_textureKey; }
+
+private:
     template <class T>
-    static Result<asset::ReadLease> LoadAndPublish(asset::Mount& m, const asset::BundleEntry& entry,
-                                                   Span<const uint8_t> bytes) noexcept {
-        auto req = m.Assets().Load<T>(entry.key, MakeAssetContent(1u, bytes));
+    Result<void> LoadAndPublish(asset::AssetKey key, Span<const uint8_t> bytes) noexcept {
+        auto req = m_assets->Load<T>(key, MakeAssetContent(1u, bytes));
         if (!req) {
             return req.GetError();
         }
-        auto comp = m.Assets().Complete(req.Value().subscription.ticket, bytes);
+        auto comp = m_assets->Complete(req.Value().subscription.ticket, bytes);
         if (!comp) {
             return comp.GetError();
         }
-        auto pub = m.Assets().Publish(req.Value().subscription.ticket);
-        if (!pub) {
-            return pub.GetError();
-        }
-        return m.Assets().Acquire(req.Value().handle);
+        return m_assets->Publish(req.Value().subscription.ticket);
     }
 
-    static Result<asset::ReadLease> Bind(void* ctx, asset::Mount& m, const asset::BundleEntry& entry) noexcept {
-        auto& self = *static_cast<SoakBundleBinder*>(ctx);
-        ++self.bindCalls;
-        if (entry.key.type == asset::AssetType::Script) {
-            return LoadAndPublish<asset::Script>(m, entry, ByteSpan(kScriptBytes));
-        }
-        if (entry.key.type == asset::AssetType::Scene) {
-            const bool isA = (m.Registry().GameId() == "soak.scene_a");
-            auto sp = m.World().Spawn(EntityUUID{10u, isA ? 1u : 2u}, Attributes{isA ? 100 : 200, {}},
-                                      Transform2D::Translation(Vec2{isA ? 12.0f : 24.0f, 8.0f}));
-            if (!sp) {
-                return sp.GetError();
-            }
-            return LoadAndPublish<asset::Scene>(m, entry, ByteSpan(kSceneBytes));
-        }
-        if (entry.key.type == asset::AssetType::Texture) {
-            auto rb = m.Visual().Rebuild(*self.device);
-            if (!rb) {
-                return rb.GetError();
-            }
-            const Span<const uint8_t> pix =
-                (m.Registry().GameId() == "soak.scene_a") ? ByteSpan(kTexturePixelsV1) : ByteSpan(kTexturePixelsV2);
-            auto vr = m.Visual().RequestTexture(entry.key, MakeAssetContent(1u, pix));
-            if (!vr) {
-                return vr.GetError();
-            }
-            auto comp = m.Assets().Complete(vr.Value().request.subscription.ticket, pix);
-            if (!comp) {
-                return comp.GetError();
-            }
-            auto pub = m.Assets().Publish(vr.Value().request.subscription.ticket);
-            if (!pub) {
-                return pub.GetError();
-            }
-            return m.Assets().Acquire(vr.Value().request.handle);
-        }
-        const Span<const uint8_t> blob =
-            (m.Registry().GameId() == "soak.scene_a") ? ByteSpan(kBlobBytesA) : ByteSpan(kBlobBytesB);
-        return LoadAndPublish<asset::Blob>(m, entry, blob);
-    }
-
-    static Result<void> Finalize(void* ctx, asset::Mount& m) noexcept {
-        auto& self = *static_cast<SoakBundleBinder*>(ctx);
-        auto up = m.Visual().Upload();
-        if (!up) {
-            return up.GetError();
-        }
-        self.device->CompleteAllSubmissions();
-        return m.Visual().Finish(up.Value());
-    }
-
-    asset::Binder Hooks() noexcept { return asset::Binder{this, &SoakBundleBinder::Bind, &SoakBundleBinder::Finalize}; }
+    AllocatorContext m_sceneAlloc{};
+    AllocatorContext m_assetAlloc{};
+    rhi::NullDevice* m_device = nullptr;
+    WorldManager m_worlds;
+    WorldKey m_activeWorldKey = 0u;
+    asset::AssetManager* m_assets = nullptr;
+    asset::Hydration* m_hydration = nullptr;
+    asset::AssetKey m_textureKey{};
 };
 
 // ============================================================================
@@ -96,6 +186,7 @@ struct SoakBundleBinder {
 struct S1State {
     SoakMemoryLedger* ledger = nullptr;
     SceneWorld* world = nullptr;
+    Timeline* timeline = nullptr;
     input::InputRouter* router = nullptr;
     input::DeviceId keyboard{};
     vfx::VfxSystem* vfx = nullptr;
@@ -136,16 +227,16 @@ struct S1State {
     uint64_t simStepCount = 0;
 };
 
-void S1OnStage(void* ctx, Stage stage) noexcept {
+void S1OnStage(void* ctx, SceneStage stage) noexcept {
     auto& s = *static_cast<S1State*>(ctx);
-    if (stage == Stage::FixedUpdate) {
+    if (stage == SceneStage::FixedUpdate) {
         const uint64_t phase = s.simStepCount % 60u;
         if (phase == 10u || phase == 30u) {
             ++s.totalStepEvents;
             s.scoreTotal += (phase == 10u) ? 10 : 20;
             s.simDigest = Mix64(s.simDigest ^ (s.simStepCount << 8u) ^ phase);
         }
-    } else if (stage == Stage::PostUpdate) {
+    } else if (stage == SceneStage::PostUpdate) {
         s.simDigest = Mix64(s.simDigest ^ static_cast<uint64_t>(s.world->Entities().AliveCount()));
     }
 }
@@ -189,7 +280,7 @@ void S1ExecuteTick(void* ctx, float /*dt*/) noexcept {
     if (tick % 125u == 1u && s.timelineCmdSeq < 80u) {
         ++s.timelineCmdSeq;
         const ExternalCommand cmd{tick + 1u, 1u, s.timelineCmdSeq, static_cast<int32_t>((s.timelineCmdSeq % 7u) + 1u)};
-        SOAK_OK(s.world->time.Submit(cmd));
+        SOAK_OK(s.timeline->Submit(cmd));
     }
 
     // 3. Entity lifecycle churn: deterministic spawns + deferred destroys
@@ -216,8 +307,8 @@ void S1ExecuteTick(void* ctx, float /*dt*/) noexcept {
         ++s.totalDestroys;
     }
 
-    // 4. Advance SceneWorld Timeline (runs Stage::First -> FixedUpdate -> Commit -> Refresh -> PostUpdate)
-    SOAK_OK(s.world->time.StepFixedTicks(*s.world, 1u));
+    // 4. Advance SceneWorld Timeline (runs SceneStage::First -> FixedUpdate -> Commit -> Refresh -> PostUpdate)
+    SOAK_OK(s.timeline->StepFixedTicks(*s.world, 1u));
 
     // 5. Fixed-step deterministic hero trajectory update (universal clock, zero custom animation)
     {
@@ -342,7 +433,8 @@ S1Summary RunS1LongSoak(uint64_t seed, uint32_t totalTicks) noexcept {
         header.seed = seed;
         header.stream = UINT64_C(0x51535452);
         InputLog replayLog(header);
-        SOAK_OK(world->time.Configure(header, replayLog, false));
+        Timeline timeline;
+        SOAK_OK(timeline.Configure(header, replayLog, false));
 
         const EntityHandle hero =
             SOAK_TAKE(world->Spawn(EntityUUID{1u, 1u}, Attributes{1000, {}}, Transform2D::Translation(Vec2{0.0f, 0.0f})));
@@ -411,6 +503,7 @@ S1Summary RunS1LongSoak(uint64_t seed, uint32_t totalTicks) noexcept {
         S1State state{};
         state.ledger = &ledger;
         state.world = world;
+        state.timeline = &timeline;
         state.router = &router;
         state.keyboard = kbd;
         state.vfx = &vfxSys;
@@ -430,7 +523,7 @@ S1Summary RunS1LongSoak(uint64_t seed, uint32_t totalTicks) noexcept {
         state.pet = pet;
         state.rng.Seed(seed, UINT64_C(0x51535452));
 
-        world->time.onStage = Callback<void(Stage)>(&S1OnStage, &state);
+        timeline.onStage = Callback<void(SceneStage)>(&S1OnStage, &state);
 
         EngineApp app(appCfg);
         SOAK_OK(app.Inject(host.Services()));
@@ -460,7 +553,7 @@ S1Summary RunS1LongSoak(uint64_t seed, uint32_t totalTicks) noexcept {
             done += step;
         }
         SOAK_CHECK(app.CurrentTick() == totalTicks);
-        SOAK_CHECK(world->time.State().tick == totalTicks);
+        SOAK_CHECK(timeline.State().tick == totalTicks);
 
         // Compute bit-exact SHA-256 final world state digest across ALL subsystems
         Sha256Stream sha;
@@ -544,8 +637,13 @@ struct S2Summary {
     uint64_t totalLocaleRollbacks = 0;
     uint64_t r20SteadyBytes = 0;
     uint64_t r100SteadyBytes = 0;
+    uint64_t minSteadyBytes = 0;
+    uint64_t maxSteadyBytes = 0;
     int64_t deltaSteadyBytes = 0;
     int64_t deltaSteadyBlocks = 0;
+    uint32_t monotonicGrowthRounds = 0;
+    uint64_t maxPostTeardownBytes = 0;
+    uint32_t trackerLeaks = 0;
     uint64_t peakBytes = 0;
     char digestHex[65]{};
 };
@@ -559,6 +657,9 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
 
     S2SampleRecord samples[16]{};
     uint32_t sampleCount = 0;
+    bool hasR20Baseline = false;
+    DomainSnapshot r20Baseline{};
+    uint64_t prevSteadyBytes = 0u;
 
     {
         for (uint32_t round = 1u; round <= totalRounds; ++round) {
@@ -578,15 +679,12 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 devDesc.uploadRingBytes = 4096u;
                 Unique<rhi::NullDevice> device = SOAK_TAKE(rhi::NullDevice::Create(ledger.Context(SoakDomain::Rhi), devDesc));
 
-                // 1. Mount scene A via BundleRuntime
-                asset::BundleRuntime bundleRt(ledger.Context(SoakDomain::Asset), round);
-                SoakBundleBinder binder{device.Get(), 0u};
-                SOAK_OK(bundleRt.Prepare(kManifestSceneA));
-                SOAK_OK(bundleRt.Bind(binder.Hooks()));
-                SOAK_OK(bundleRt.AtomicCommit());
-                SOAK_CHECK(bundleRt.Active() != nullptr);
+                // 1. Mount scene A via test-local Manifest + AssetManager + Hydration + WorldManager coordinator
+                SoakSceneMount sceneMount(ledger.Context(SoakDomain::Scene), ledger.Context(SoakDomain::Asset), round, *device);
+                SOAK_OK(sceneMount.SwitchTo(kManifestSceneA, 1u));
+                SOAK_CHECK(sceneMount.ActiveWorldKey() != 0u);
 
-                // 2. SceneWorld + Timeline + Input + VFX + Localization
+                // 2. SceneWorld + decoupled Timeline + Input + VFX + Localization
                 WorldManager worlds(ledger.Context(SoakDomain::Scene), round);
                 const WorldKey wk = SOAK_TAKE(worlds.Create(64u));
                 SceneWorld* world = worlds.Find(wk);
@@ -597,7 +695,8 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 rh.seed = seed ^ (static_cast<uint64_t>(round) * UINT64_C(0x9E3779B97F4A7C15));
                 rh.stream = UINT64_C(0x52524F55);
                 InputLog ilog(rh);
-                SOAK_OK(world->time.Configure(rh, ilog, false));
+                Timeline timeline;
+                SOAK_OK(timeline.Configure(rh, ilog, false));
 
                 const EntityHandle hero = SOAK_TAKE(
                     world->Spawn(EntityUUID{2u, 1u}, Attributes{static_cast<int32_t>(round * 10u), {}},
@@ -636,6 +735,35 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 SoakLocaleConsumer locConsumer;
                 SOAK_OK(loc.AttachConsumer(1u, &locConsumer));
 
+                // Per-round ResourceStateTracker + external TextureView lifecycle verification
+                rhi::ResourceStateTracker stateTracker;
+                SOAK_OK(stateTracker.Initialize(ledger.Context(SoakDomain::Rhi), 32u));
+                rhi::BufferDesc sbDesc{};
+                sbDesc.size = 256u;
+                sbDesc.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::Uniform;
+                const rhi::BufferHandle roundBuf = SOAK_TAKE(device->CreateBuffer(sbDesc));
+                rhi::TextureDesc extTexDesc{};
+                extTexDesc.extent = rhi::Extent3D{8u, 8u, 1u};
+                extTexDesc.mipLevels = 1u;
+                extTexDesc.format = rhi::Format::RGBA8Unorm;
+                extTexDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+                const rhi::TextureHandle extTex = SOAK_TAKE(device->CreateTexture(extTexDesc));
+                const rhi::NormalizedTextureDesc extNorm = SOAK_TAKE(device->GetTextureDesc(extTex));
+                const rhi::TextureViewHandle extView =
+                    SOAK_TAKE(device->CreateTextureView(extTex, rhi::TextureViewDesc{}));
+                SOAK_CHECK(SOAK_TAKE(device->GetTextureViewTexture(extView)) == extTex);
+                SOAK_OK(stateTracker.RegisterBuffer(roundBuf.value, sbDesc.size));
+                SOAK_OK(stateTracker.RegisterTexture(extTex.value, extNorm));
+                SOAK_OK(stateTracker.BeginScope(round));
+                SOAK_OK(stateTracker.RecordUse(rhi::MakeBufferUse(
+                    roundBuf.value, 0u, sbDesc.size, rhi::PipelineStage::Transfer,
+                    rhi::AccessFlags::TransferWrite, rhi::ResourceLayout::CopyDst, true, false, true, true)));
+                SOAK_OK(stateTracker.RecordUse(rhi::MakeTextureUse(
+                    extTex.value, 0u, 1u, 0u, 1u, rhi::TextureAspect::Color, rhi::PipelineStage::Transfer,
+                    rhi::AccessFlags::TransferWrite, rhi::ResourceLayout::CopyDst, true, false, true, true)));
+                SOAK_OK(stateTracker.EndScope());
+                stateTracker.CommitSubmission();
+
                 // 3. Run 100 fixed ticks with deterministic entity churn (fixed exact steady-state population = 9)
                 FixedArray<EntityHandle, 16> tempEnts{};
                 uint32_t tempCount = 0;
@@ -664,7 +792,7 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                         --tempCount;
                     }
 
-                    SOAK_OK(world->time.StepFixedTicks(*world, 1u));
+                    SOAK_OK(timeline.StepFixedTicks(*world, 1u));
                     const float phase = static_cast<float>(step % 30u) / 30.0f;
                     const Vec2 heroPos{20.0f * phase, 10.0f * phase};
                     SOAK_OK(world->SetLocal(hero, Transform2D::Translation(heroPos)));
@@ -684,25 +812,23 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
 
                 // 4. Pause -> verify frozen tick & input focus loss -> Resume transition (no catch-up) -> Active frame (+1 tick)
                 host.NotifyPause(true);
-                const uint64_t tickBeforePause = world->time.State().tick;
-                SOAK_OK(world->time.Frame(*world, 0.05, true, cfg));
-                SOAK_CHECK(world->time.State().tick == tickBeforePause);
+                const uint64_t tickBeforePause = timeline.State().tick;
+                SOAK_OK(timeline.Frame(*world, 0.05, true, cfg));
+                SOAK_CHECK(timeline.State().tick == tickBeforePause);
                 SOAK_OK(router.OnFocusLost(2000000u));
                 host.NotifyPause(false);
                 // First frame leaving pause discards pause-boundary dt (anti-catchup contract).
-                SOAK_OK(world->time.Frame(*world, kFixedDtSec, false, cfg));
-                SOAK_CHECK(world->time.State().tick == tickBeforePause);
+                SOAK_OK(timeline.Frame(*world, kFixedDtSec, false, cfg));
+                SOAK_CHECK(timeline.State().tick == tickBeforePause);
                 // Subsequent unpaused frame resumes fixed-step simulation (+1 tick).
-                SOAK_OK(world->time.Frame(*world, kFixedDtSec, false, cfg));
-                SOAK_CHECK(world->time.State().tick == tickBeforePause + 1u);
+                SOAK_OK(timeline.Frame(*world, kFixedDtSec, false, cfg));
+                SOAK_CHECK(timeline.State().tick == tickBeforePause + 1u);
                 ++summary.totalTicks;
 
-                // 5. Scene switch (BundleRuntime A -> B) + VFX world switch + Partial texture reload
-                SOAK_OK(bundleRt.Prepare(kManifestSceneB));
-                SOAK_OK(bundleRt.Bind(binder.Hooks()));
-                SOAK_OK(bundleRt.AtomicCommit());
+                // 5. Scene switch (SoakSceneMount A -> B) + VFX world switch + Partial texture reload
+                SOAK_OK(sceneMount.SwitchTo(kManifestSceneB, 2u));
                 ++summary.totalSceneSwitches;
-                const WorldKey sceneBWorld = bundleRt.Active()->World().Key();
+                const WorldKey sceneBWorld = sceneMount.ActiveWorldKey();
                 vfxSys.SetActiveWorld(sceneBWorld, true);
                 SOAK_CHECK(vfxSys.ActiveInstanceCount() == 0u);
                 const vfx::EffectInstanceHandle fxB = SOAK_TAKE(vfxSys.SpawnEmitter(em, sceneBWorld, vfx::Vec3{2.0f, 3.0f, 0.0f}));
@@ -710,14 +836,14 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 SOAK_CHECK(vfxSys.IsAlive(fxB));
 
                 // Partial reload on active mount's AssetManager + Hydration
-                auto reloadReq = SOAK_TAKE(bundleRt.Active()->Visual().RequestTexture(
-                    asset::AssetKey{3u, asset::AssetType::Texture, 0u}, MakeAssetContent(2u, ByteSpan(kTexturePixelsV1))));
-                SOAK_OK(bundleRt.Active()->Assets().Complete(reloadReq.request.subscription.ticket, ByteSpan(kTexturePixelsV1)));
-                SOAK_OK(bundleRt.Active()->Assets().Publish(reloadReq.request.subscription.ticket));
-                auto reloadUp = SOAK_TAKE(bundleRt.Active()->Visual().Upload());
+                auto reloadReq = SOAK_TAKE(sceneMount.Visual().RequestTexture(
+                    sceneMount.TextureKey(), MakeAssetContent(2u, ByteSpan(kTexturePixelsV1))));
+                SOAK_OK(sceneMount.Assets().Complete(reloadReq.request.subscription.ticket, ByteSpan(kTexturePixelsV1)));
+                SOAK_OK(sceneMount.Assets().Publish(reloadReq.request.subscription.ticket));
+                auto reloadUp = SOAK_TAKE(sceneMount.Visual().Upload());
                 device->CompleteAllSubmissions();
-                SOAK_OK(bundleRt.Active()->Visual().Finish(reloadUp));
-                (void)bundleRt.Active()->Assets().Reclaim(0u);
+                SOAK_OK(sceneMount.Visual().Finish(reloadUp));
+                (void)sceneMount.Assets().Reclaim(0u);
 
                 // 6. Locale switch (en-US -> zh-CN -> rejected rollback -> en-US) + invalid CSV reload rejection
                 SOAK_OK(loc.PointerGate().PointerDown(1u, loc.InteractionGeneration(), "btn.play"));
@@ -734,12 +860,23 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 SOAK_OK(loc.SetActiveLocale("en-US"));
                 ++summary.totalLocaleSwitches;
 
-                // Capture in-round steady-state MemoryAccounting sample BEFORE teardown
-                if (round % 10u == 0u) {
-                    liveSnap = ledger.Capture();
-                    liveEntitiesBeforeTeardown = world->Entities().AliveCount();
-                    liveVfxBeforeTeardown = vfxSys.ActiveInstanceCount();
+                // Explicit external texture view invalidation on locale switch + tracker unregister/reset
+                SOAK_OK(device->DestroyTextureView(extView));
+                SOAK_CHECK(device->GetTextureViewTexture(extView).IsErr());
+                SOAK_CHECK(stateTracker.UnregisterBuffer(roundBuf.value));
+                SOAK_CHECK(stateTracker.UnregisterTexture(extTex.value));
+                if (stateTracker.BufferCount() != 0u || stateTracker.TextureCount() != 0u) {
+                    ++summary.trackerLeaks;
                 }
+                SOAK_CHECK(stateTracker.BufferCount() == 0u && stateTracker.TextureCount() == 0u);
+                stateTracker.Reset();
+                SOAK_OK(device->DestroyTexture(extTex));
+                SOAK_OK(device->DestroyBuffer(roundBuf));
+
+                // Capture in-round steady-state MemoryAccounting sample EVERY round BEFORE teardown
+                liveSnap = ledger.Capture();
+                liveEntitiesBeforeTeardown = world->Entities().AliveCount();
+                liveVfxBeforeTeardown = vfxSys.ActiveInstanceCount();
 
                 overallSha.UpdateU32(round);
                 overallSha.UpdateU64(roundSimDigest);
@@ -750,19 +887,58 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
                 loc.DetachConsumer(1u);
                 SOAK_OK(worlds.Stop(wk));
                 vfxSys.Shutdown();
-                bundleRt.Rollback();
+                sceneMount.Shutdown();
                 device->CompleteAllSubmissions();
                 SOAK_CHECK(host.heap.ActiveCount() == 0 && host.heap.ActiveBytes() == 0);
             }
 
             // Immediately after round teardown: every per-round domain MUST be exactly 0 bytes & 0 active blocks!
             ledger.AssertPerRoundDomainsClean();
+            const DomainSnapshot postSnap = ledger.Capture();
+            if (postSnap.globalActiveBytes > summary.maxPostTeardownBytes) {
+                summary.maxPostTeardownBytes = postSnap.globalActiveBytes;
+            }
+            SOAK_CHECK(postSnap.globalActiveBytes == 0u && postSnap.totalActiveBlocks == 0u);
+
+            // Track strict monotonic memory non-growth across EVERY round >= 20 (all 6 domains + total)
+            if (round == 20u) {
+                hasR20Baseline = true;
+                r20Baseline = liveSnap;
+                summary.r20SteadyBytes = liveSnap.globalActiveBytes;
+                summary.minSteadyBytes = liveSnap.globalActiveBytes;
+                summary.maxSteadyBytes = liveSnap.globalActiveBytes;
+                prevSteadyBytes = liveSnap.globalActiveBytes;
+            } else if (hasR20Baseline && round > 20u) {
+                if (liveSnap.globalActiveBytes < summary.minSteadyBytes) {
+                    summary.minSteadyBytes = liveSnap.globalActiveBytes;
+                }
+                if (liveSnap.globalActiveBytes > summary.maxSteadyBytes) {
+                    summary.maxSteadyBytes = liveSnap.globalActiveBytes;
+                }
+                if (liveSnap.globalActiveBytes > prevSteadyBytes) {
+                    ++summary.monotonicGrowthRounds;
+                }
+                prevSteadyBytes = liveSnap.globalActiveBytes;
+                for (size_t d = 0; d < SoakMemoryLedger::kDomainCount; ++d) {
+                    SOAK_CHECK(liveSnap.activeBytes[d] == r20Baseline.activeBytes[d]);
+                    SOAK_CHECK(liveSnap.activeBlocks[d] == r20Baseline.activeBlocks[d]);
+                }
+                SOAK_CHECK(liveSnap.globalActiveBytes == r20Baseline.globalActiveBytes);
+                SOAK_CHECK(liveSnap.totalActiveBlocks == r20Baseline.totalActiveBlocks);
+            }
+            if (round == totalRounds && hasR20Baseline) {
+                summary.r100SteadyBytes = liveSnap.globalActiveBytes;
+                summary.deltaSteadyBytes =
+                    static_cast<int64_t>(liveSnap.globalActiveBytes) - static_cast<int64_t>(r20Baseline.globalActiveBytes);
+                summary.deltaSteadyBlocks =
+                    static_cast<int64_t>(liveSnap.totalActiveBlocks) - static_cast<int64_t>(r20Baseline.totalActiveBlocks);
+            }
 
             if (round % 10u == 0u && sampleCount < 16u) {
                 S2SampleRecord& rec = samples[sampleCount++];
                 rec.round = round;
                 rec.liveSnap = liveSnap;
-                rec.postTeardownSnap = ledger.Capture();
+                rec.postTeardownSnap = postSnap;
                 rec.liveEntities = liveEntitiesBeforeTeardown;
                 rec.liveVfx = liveVfxBeforeTeardown;
 
@@ -786,41 +962,14 @@ S2Summary RunS2LifecycleZeroGrowth(uint64_t seed, uint32_t totalRounds) noexcept
 
     // After all rounds are torn down, global live MUST be strictly 0!
     ledger.AssertAllClean();
+    SOAK_CHECK(summary.monotonicGrowthRounds == 0u);
+    SOAK_CHECK(summary.maxPostTeardownBytes == 0u);
+    SOAK_CHECK(summary.trackerLeaks == 0u);
+    if (hasR20Baseline) {
+        SOAK_CHECK(summary.minSteadyBytes == summary.maxSteadyBytes);
+        SOAK_CHECK(summary.deltaSteadyBytes == 0 && summary.deltaSteadyBlocks == 0);
+    }
     summary.peakBytes = ledger.Accounting().Global().peakActiveBytes;
-
-    // Assert zero monotonic growth from round 20 to round 100 across every single domain
-    const S2SampleRecord* r20 = nullptr;
-    const S2SampleRecord* r100 = nullptr;
-    for (uint32_t i = 0; i < sampleCount; ++i) {
-        if (samples[i].round == 20u) {
-            r20 = &samples[i];
-        }
-        if (samples[i].round == totalRounds) {
-            r100 = &samples[i];
-        }
-    }
-    if (r20 != nullptr && r100 != nullptr) {
-        for (uint32_t i = 0; i < sampleCount; ++i) {
-            if (samples[i].round < 20u) {
-                continue;
-            }
-            for (size_t d = 0; d < SoakMemoryLedger::kDomainCount; ++d) {
-                // Steady-state bytes & active blocks from round 20..100 must have zero growth (delta == 0)
-                SOAK_CHECK(samples[i].liveSnap.activeBytes[d] == r20->liveSnap.activeBytes[d]);
-                SOAK_CHECK(samples[i].liveSnap.activeBlocks[d] == r20->liveSnap.activeBlocks[d]);
-            }
-            SOAK_CHECK(samples[i].liveSnap.globalActiveBytes == r20->liveSnap.globalActiveBytes);
-            SOAK_CHECK(samples[i].liveSnap.totalActiveBlocks == r20->liveSnap.totalActiveBlocks);
-            SOAK_CHECK(samples[i].postTeardownSnap.globalActiveBytes == r20->postTeardownSnap.globalActiveBytes);
-            SOAK_CHECK(samples[i].postTeardownSnap.totalActiveBlocks == r20->postTeardownSnap.totalActiveBlocks);
-        }
-        summary.r20SteadyBytes = r20->liveSnap.globalActiveBytes;
-        summary.r100SteadyBytes = r100->liveSnap.globalActiveBytes;
-        summary.deltaSteadyBytes = static_cast<int64_t>(r100->liveSnap.globalActiveBytes) -
-                                   static_cast<int64_t>(r20->liveSnap.globalActiveBytes);
-        summary.deltaSteadyBlocks = static_cast<int64_t>(r100->liveSnap.totalActiveBlocks) -
-                                    static_cast<int64_t>(r20->liveSnap.totalActiveBlocks);
-    }
 
     overallSha.FinalHex(summary.digestHex);
     return summary;
@@ -843,7 +992,8 @@ uint64_t RunS3DeviceRebuildSim(SoakMemoryLedger& ledger, uint64_t seed, bool inj
     rh.seed = seed;
     rh.stream = UINT64_C(0x53334131);
     InputLog ilog(rh);
-    SOAK_OK(world->time.Configure(rh, ilog, false));
+    Timeline timeline;
+    SOAK_OK(timeline.Configure(rh, ilog, false));
 
     const EntityHandle hero =
         SOAK_TAKE(world->Spawn(EntityUUID{3u, 1u}, Attributes{77, {}}, Transform2D::Translation(Vec2{16.0f, 24.0f})));
@@ -875,7 +1025,7 @@ uint64_t RunS3DeviceRebuildSim(SoakMemoryLedger& ledger, uint64_t seed, bool inj
     diag::GpuTimestampCorrelator gpuCorr;
 
     for (uint32_t tick = 1u; tick <= 200u; ++tick) {
-        SOAK_OK(world->time.StepFixedTicks(*world, 1u));
+        SOAK_OK(timeline.StepFixedTicks(*world, 1u));
         SOAK_OK(world->SetLocal(hero, Transform2D::Translation(Vec2{16.0f + static_cast<float>(tick) * 0.5f, 24.0f})));
         SOAK_OK(world->Refresh());
         SOAK_OK(vfxSys.SetEffectTransform(fx, vfx::Vec3{16.0f + static_cast<float>(tick) * 0.5f, 24.0f, 0.0f}));
@@ -987,6 +1137,409 @@ S3Summary RunS3FaultRecovery(uint64_t seed) noexcept {
     return summary;
 }
 
+// ============================================================================
+// S4: >=70,000-Frame External Texture View Generation Cycling (Past 65,535)
+//     + Zero ResourceStateTracker Leak (RFC-0012 §5.1 #9)
+// ============================================================================
+
+struct S4Summary {
+    uint32_t frames = 0;
+    uint32_t steadyRebuilds = 0;
+    uint32_t explicitInvalidations = 0;
+    uint32_t maxGenSeen = 0;
+    uint32_t rolloverCycle = 0;
+    uint32_t firstSlot = 0;
+    uint32_t postRolloverSlot = 0;
+    uint32_t staleChecked = 0;
+    uint32_t staleRejected = 0;
+    uint32_t staleFalseHits = 0;
+    uint32_t crossEpochRejected = 0;
+    uint32_t trackerChurnIters = 0;
+    uint32_t trackerLeaks = 0;
+    int64_t trackerDeltaBytes = 0;
+    int64_t trackerDeltaBlocks = 0;
+    uint64_t peakBytes = 0;
+    char digestHex[65]{};
+};
+
+S4Summary RunS4ExternalViewGenAndTracker(uint64_t seed, uint32_t totalFrames) noexcept {
+    SOAK_CHECK(totalFrames >= 70000u);
+    S4Summary summary{};
+    summary.frames = totalFrames;
+
+    SoakMemoryLedger ledger;
+    Sha256Stream sha;
+    sha.UpdateU64(seed);
+    sha.UpdateU32(totalFrames);
+
+    // ---- Phase A: 70,000-frame cross-frame cached external texture views + explicit invalidations ----
+    {
+        rhi::DeviceDesc devDesc{};
+        devDesc.uploadRingBytes = 4096u;
+        Unique<rhi::NullDevice> device = SOAK_TAKE(rhi::NullDevice::Create(ledger.Context(SoakDomain::Rhi), devDesc));
+
+        rhi::TextureDesc extDesc{};
+        extDesc.extent = rhi::Extent3D{16u, 16u, 1u};
+        extDesc.mipLevels = 1u;
+        extDesc.format = rhi::Format::RGBA8Unorm;
+        extDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+        const rhi::TextureHandle uiFontTex = SOAK_TAKE(device->CreateTexture(extDesc));
+        const rhi::TextureHandle extCanvasTex = SOAK_TAKE(device->CreateTexture(extDesc));
+        const rhi::NormalizedTextureDesc uiNorm = SOAK_TAKE(device->GetTextureDesc(uiFontTex));
+        const rhi::NormalizedTextureDesc canvasNorm = SOAK_TAKE(device->GetTextureDesc(extCanvasTex));
+
+        rhi::BufferDesc stageDesc{};
+        stageDesc.size = 1024u;
+        stageDesc.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::Uniform;
+        const rhi::BufferHandle stageBuf = SOAK_TAKE(device->CreateBuffer(stageDesc));
+
+        rhi::ResourceStateTracker tracker;
+        SOAK_OK(tracker.Initialize(ledger.Context(SoakDomain::Rhi), 32u));
+        SOAK_OK(tracker.RegisterBuffer(stageBuf.value, stageDesc.size));
+        SOAK_OK(tracker.RegisterTexture(uiFontTex.value, uiNorm));
+        SOAK_OK(tracker.RegisterTexture(extCanvasTex.value, canvasNorm));
+
+        struct CachedExtView {
+            rhi::TextureHandle texture{};
+            rhi::TextureViewHandle view{};
+            uint32_t contentEpoch = 1u;
+        };
+        CachedExtView cache[2] = {
+            {uiFontTex, SOAK_TAKE(device->CreateTextureView(uiFontTex, rhi::TextureViewDesc{})), 1u},
+            {extCanvasTex, SOAK_TAKE(device->CreateTextureView(extCanvasTex, rhi::TextureViewDesc{})), 1u},
+        };
+        uint32_t expectedEpoch[2] = {1u, 1u};
+        SOAK_CHECK(device->LiveTextureViewCount() == 2u);
+
+        for (uint32_t frame = 1u; frame <= totalFrames; ++frame) {
+            // Explicit invalidation every 10,000 frames (window close / font change / locale switch)
+            if (frame % 10000u == 0u) {
+                const size_t slot = (frame / 10000u) % 2u;
+                ++expectedEpoch[slot];
+                const rhi::TextureViewHandle staleView = cache[slot].view;
+                SOAK_OK(device->DestroyTextureView(staleView));
+                device->CompleteAllSubmissions();
+                device->CollectGarbage();
+                SOAK_CHECK(device->GetTextureViewTexture(staleView).IsErr());
+                SOAK_CHECK(device->DestroyTextureView(staleView).IsErr());
+                cache[slot].view = SOAK_TAKE(device->CreateTextureView(cache[slot].texture, rhi::TextureViewDesc{}));
+                cache[slot].contentEpoch = expectedEpoch[slot];
+                SOAK_CHECK(cache[slot].view != staleView);
+                ++summary.explicitInvalidations;
+            } else {
+                // Steady-state frame: cross-frame cache hit must NOT rebuild views!
+                for (size_t slot = 0u; slot < 2u; ++slot) {
+                    if (cache[slot].contentEpoch != expectedEpoch[slot] || !cache[slot].view.IsValid()) {
+                        ++summary.steadyRebuilds;
+                    }
+                }
+            }
+
+            if (frame == 1u || frame == totalFrames || (frame % 1000u == 0u)) {
+                SOAK_CHECK(device->LiveTextureViewCount() == 2u);
+                SOAK_CHECK(SOAK_TAKE(device->GetTextureViewTexture(cache[0].view)) == uiFontTex);
+                SOAK_CHECK(SOAK_TAKE(device->GetTextureViewTexture(cache[1].view)) == extCanvasTex);
+            }
+
+            if (frame % 500u == 0u) {
+                SOAK_OK(tracker.BeginScope(frame));
+                SOAK_OK(tracker.RecordUse(rhi::MakeTextureUse(
+                    uiFontTex.value, 0u, 1u, 0u, 1u, rhi::TextureAspect::Color, rhi::PipelineStage::Transfer,
+                    rhi::AccessFlags::TransferWrite, rhi::ResourceLayout::CopyDst, true, false, true, true)));
+                SOAK_OK(tracker.EndScope());
+                tracker.CommitSubmission();
+
+                SOAK_OK(tracker.BeginScope(frame + 100000u));
+                SOAK_OK(tracker.RecordUse(rhi::MakeTextureUse(
+                    uiFontTex.value, 0u, 1u, 0u, 1u, rhi::TextureAspect::Color, rhi::PipelineStage::FragmentShader,
+                    rhi::AccessFlags::SampledTextureRead, rhi::ResourceLayout::ShaderReadOnly, false, true, false, false)));
+                SOAK_OK(tracker.EndScope());
+                tracker.CommitSubmission();
+
+                // Register & immediately unregister transient resources to verify zero leak inside steady loop
+                const uint64_t tmpBufRaw = (UINT64_C(0x7000) << 32u) | frame;
+                const uint64_t tmpTexRaw = (UINT64_C(0x8000) << 32u) | frame;
+                SOAK_OK(tracker.RegisterBuffer(tmpBufRaw, 128u));
+                SOAK_OK(tracker.RegisterTexture(tmpTexRaw, uiNorm));
+                SOAK_CHECK(tracker.HasResource(rhi::ResourceKind::Buffer, tmpBufRaw));
+                SOAK_CHECK(tracker.HasResource(rhi::ResourceKind::Texture, tmpTexRaw));
+                SOAK_CHECK(tracker.UnregisterBuffer(tmpBufRaw));
+                SOAK_CHECK(tracker.UnregisterTexture(tmpTexRaw));
+                SOAK_CHECK(!tracker.HasResource(rhi::ResourceKind::Buffer, tmpBufRaw));
+                SOAK_CHECK(!tracker.HasResource(rhi::ResourceKind::Texture, tmpTexRaw));
+                SOAK_CHECK(tracker.BufferCount() == 1u && tracker.TextureCount() == 2u);
+            }
+        }
+
+        SOAK_CHECK(summary.steadyRebuilds == 0u);
+        SOAK_CHECK(summary.explicitInvalidations == totalFrames / 10000u);
+
+        SOAK_CHECK(tracker.UnregisterBuffer(stageBuf.value));
+        SOAK_CHECK(tracker.UnregisterTexture(uiFontTex.value));
+        SOAK_CHECK(tracker.UnregisterTexture(extCanvasTex.value));
+        SOAK_CHECK(tracker.BufferCount() == 0u && tracker.TextureCount() == 0u);
+        tracker.Reset();
+
+        SOAK_OK(device->DestroyTextureView(cache[0].view));
+        SOAK_OK(device->DestroyTextureView(cache[1].view));
+        SOAK_OK(device->DestroyTexture(uiFontTex));
+        SOAK_OK(device->DestroyTexture(extCanvasTex));
+        SOAK_OK(device->DestroyBuffer(stageBuf));
+        device->CompleteAllSubmissions();
+        device->CollectGarbage();
+        SOAK_CHECK(device->LiveTextureViewCount() == 0u && device->LiveTextureCount() == 0u &&
+                   device->LiveBufferCount() == 0u && device->PendingDeferredCount() == 0u);
+    }
+
+    // ---- Phase B: Active >=70,000-cycle slot generation exhaustion past 65,535 (kHandleGenerationMask) ----
+    {
+        rhi::DeviceDesc devDesc{};
+        devDesc.uploadRingBytes = 4096u;
+        Unique<rhi::NullDevice> device = SOAK_TAKE(rhi::NullDevice::Create(ledger.Context(SoakDomain::Rhi), devDesc));
+
+        rhi::TextureDesc texDesc{};
+        texDesc.extent = rhi::Extent3D{8u, 8u, 1u};
+        texDesc.mipLevels = 1u;
+        texDesc.format = rhi::Format::RGBA8Unorm;
+        texDesc.usage = rhi::TextureUsage::Sampled;
+        const rhi::TextureHandle exhaustTex = SOAK_TAKE(device->CreateTexture(texDesc));
+
+        // Capture representative milestone stale handles before, at, and after the 65,535 slot-gen threshold
+        const uint32_t milestones[10] = {
+            1u,
+            2u,
+            1000u,
+            32768u,
+            rhi::kHandleGenerationMask - 1u,
+            rhi::kHandleGenerationMask,
+            rhi::kHandleGenerationMask + 1u,
+            rhi::kHandleGenerationMask + 2u,
+            68000u,
+            totalFrames - 1u,
+        };
+        rhi::TextureViewHandle recordedStale[10]{};
+        uint32_t recordedCount = 0u;
+        uint32_t nextMilestone = 0u;
+
+        bool hasFirstSlot = false;
+        bool hasRolledOver = false;
+        const rhi::TextureViewDesc viewDesc{};
+
+        for (uint32_t cycle = 1u; cycle <= totalFrames; ++cycle) {
+            const rhi::TextureViewHandle view = SOAK_TAKE(device->CreateTextureView(exhaustTex, viewDesc));
+            const uint32_t slotIdx = view.Index();
+            const uint32_t gen = view.Generation();
+            SOAK_CHECK(gen >= 1u && gen <= rhi::kHandleGenerationMask);
+
+            if (!hasFirstSlot) {
+                hasFirstSlot = true;
+                summary.firstSlot = slotIdx;
+            }
+            if (gen > summary.maxGenSeen) {
+                summary.maxGenSeen = gen;
+            }
+            if (!hasRolledOver && slotIdx != summary.firstSlot) {
+                hasRolledOver = true;
+                summary.rolloverCycle = cycle;
+                summary.postRolloverSlot = slotIdx;
+            }
+            if (hasRolledOver) {
+                // Permanently quarantined slot 0 must NEVER be reissued after hitting generation 65,535
+                SOAK_CHECK(slotIdx != summary.firstSlot);
+            }
+
+            if (cycle == 1u || cycle == rhi::kHandleGenerationMask || cycle == rhi::kHandleGenerationMask + 1u ||
+                cycle == totalFrames) {
+                SOAK_CHECK(SOAK_TAKE(device->GetTextureViewTexture(view)) == exhaustTex);
+            }
+
+            if (nextMilestone < 10u && cycle == milestones[nextMilestone]) {
+                recordedStale[recordedCount++] = view;
+                ++nextMilestone;
+            }
+
+            SOAK_OK(device->DestroyTextureView(view));
+        }
+
+        SOAK_CHECK(recordedCount == 10u);
+        SOAK_CHECK(summary.maxGenSeen == rhi::kHandleGenerationMask);
+        SOAK_CHECK(hasRolledOver && summary.rolloverCycle == rhi::kHandleGenerationMask + 1u);
+        SOAK_CHECK(summary.postRolloverSlot != summary.firstSlot);
+
+        // Create a live view after exhausting slot 0 past 65,535 and verify it resolves cleanly
+        const rhi::TextureViewHandle liveAfterExhaust = SOAK_TAKE(device->CreateTextureView(exhaustTex, viewDesc));
+        SOAK_CHECK(liveAfterExhaust.Index() == summary.postRolloverSlot);
+        SOAK_CHECK(SOAK_TAKE(device->GetTextureViewTexture(liveAfterExhaust)) == exhaustTex);
+
+        // Re-probe ALL 10 stale handles (gen 1..65535 on quarantined slot 0 + superseded handles on slot 1)
+        for (uint32_t i = 0u; i < recordedCount; ++i) {
+            const rhi::TextureViewHandle stale = recordedStale[i];
+            SOAK_CHECK(stale != liveAfterExhaust);
+
+            ++summary.staleChecked;
+            auto rTex = device->GetTextureViewTexture(stale);
+            if (rTex.IsOk()) {
+                ++summary.staleFalseHits;
+            } else {
+                SOAK_CHECK(rTex.Code() == ErrorCode::InvalidHandle);
+                ++summary.staleRejected;
+            }
+
+            ++summary.staleChecked;
+            auto rDesc = device->GetTextureViewDesc(stale);
+            if (rDesc.IsOk()) {
+                ++summary.staleFalseHits;
+            } else {
+                SOAK_CHECK(rDesc.Code() == ErrorCode::InvalidHandle);
+                ++summary.staleRejected;
+            }
+
+            ++summary.staleChecked;
+            auto rDestroy = device->DestroyTextureView(stale);
+            if (rDestroy.IsOk()) {
+                ++summary.staleFalseHits;
+            } else {
+                SOAK_CHECK(rDestroy.Code() == ErrorCode::InvalidHandle);
+                ++summary.staleRejected;
+            }
+        }
+        SOAK_CHECK(summary.staleFalseHits == 0u);
+        SOAK_CHECK(summary.staleRejected == summary.staleChecked && summary.staleChecked == 30u);
+
+        // Cross-device-epoch rejection on live handle
+        Unique<rhi::NullDevice> otherDev = SOAK_TAKE(rhi::NullDevice::Create(ledger.Context(SoakDomain::Rhi), devDesc));
+        auto crossRes = otherDev->GetTextureViewTexture(liveAfterExhaust);
+        SOAK_CHECK(crossRes.IsErr() && crossRes.Code() == ErrorCode::CrossContext);
+        ++summary.crossEpochRejected;
+        otherDev.Reset();
+
+        // Live view must still be valid and cleanly destroyable
+        SOAK_CHECK(SOAK_TAKE(device->GetTextureViewTexture(liveAfterExhaust)) == exhaustTex);
+        SOAK_OK(device->DestroyTextureView(liveAfterExhaust));
+        SOAK_OK(device->DestroyTexture(exhaustTex));
+        device->CompleteAllSubmissions();
+        device->CollectGarbage();
+        SOAK_CHECK(device->LiveTextureViewCount() == 0u && device->LiveTextureCount() == 0u &&
+                   device->PendingDeferredCount() == 0u);
+    }
+
+    // ---- Phase C: Zero ResourceStateTracker leak across 256 churn cycles + Reset() ----
+    {
+        rhi::ResourceStateTracker tracker;
+        SOAK_OK(tracker.Initialize(ledger.Context(SoakDomain::Rhi), 64u));
+
+        rhi::NormalizedTextureDesc sampleTex{};
+        sampleTex.extent = rhi::Extent3D{32u, 32u, 1u};
+        sampleTex.format = rhi::Format::RGBA8Unorm;
+        sampleTex.mipLevels = 1u;
+        sampleTex.arrayLayers = 1u;
+        sampleTex.sampleCount = 1u;
+        sampleTex.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+
+        uint64_t rhiBytesAt32 = 0u;
+        uint64_t rhiBlocksAt32 = 0u;
+        constexpr uint32_t kChurnIters = 256u;
+        summary.trackerChurnIters = kChurnIters;
+
+        for (uint32_t iter = 1u; iter <= kChurnIters; ++iter) {
+            uint64_t bufIds[4]{};
+            uint64_t texIds[4]{};
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                bufIds[k] = (static_cast<uint64_t>(iter) << 16u) | (k + 1u);
+                texIds[k] = (UINT64_C(1) << 40u) | (static_cast<uint64_t>(iter) << 16u) | (k + 1u);
+                SOAK_OK(tracker.RegisterBuffer(bufIds[k], 512u));
+                SOAK_OK(tracker.RegisterTexture(texIds[k], sampleTex));
+            }
+            SOAK_CHECK(tracker.BufferCount() == 4u && tracker.TextureCount() == 4u);
+
+            // Scope 1: write + commit
+            SOAK_OK(tracker.BeginScope(iter * 2u - 1u));
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                SOAK_OK(tracker.RecordUse(rhi::MakeBufferUse(
+                    bufIds[k], 0u, 512u, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+                    rhi::ResourceLayout::CopyDst, true, false, true, true)));
+                SOAK_OK(tracker.RecordUse(rhi::MakeTextureUse(
+                    texIds[k], 0u, 1u, 0u, 1u, rhi::TextureAspect::Color, rhi::PipelineStage::Transfer,
+                    rhi::AccessFlags::TransferWrite, rhi::ResourceLayout::CopyDst, true, false, true, true)));
+            }
+            SOAK_OK(tracker.EndScope());
+            tracker.CommitSubmission();
+
+            // Scope 2: read + abort (verify aborted submission does not leak candidate state)
+            SOAK_OK(tracker.BeginScope(iter * 2u));
+            SOAK_OK(tracker.RecordUse(rhi::MakeBufferUse(
+                bufIds[0], 0u, 512u, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead,
+                rhi::ResourceLayout::General, false, true, false, false)));
+            SOAK_OK(tracker.RecordUse(rhi::MakeTextureUse(
+                texIds[0], 0u, 1u, 0u, 1u, rhi::TextureAspect::Color, rhi::PipelineStage::FragmentShader,
+                rhi::AccessFlags::SampledTextureRead, rhi::ResourceLayout::ShaderReadOnly, false, true, false, false)));
+            SOAK_OK(tracker.EndScope());
+            tracker.AbortSubmission();
+
+            // Unregister via all 3 public unregister entry points and verify duplicate returns false
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (k == 3u) {
+                    SOAK_CHECK(tracker.UnregisterResource(rhi::ResourceKind::Buffer, bufIds[k]));
+                    SOAK_CHECK(tracker.UnregisterResource(rhi::ResourceKind::Texture, texIds[k]));
+                } else {
+                    SOAK_CHECK(tracker.UnregisterBuffer(bufIds[k]));
+                    SOAK_CHECK(tracker.UnregisterTexture(texIds[k]));
+                }
+                SOAK_CHECK(!tracker.UnregisterBuffer(bufIds[k]));
+                SOAK_CHECK(!tracker.UnregisterTexture(texIds[k]));
+            }
+            if (tracker.BufferCount() != 0u || tracker.TextureCount() != 0u) {
+                ++summary.trackerLeaks;
+            }
+            SOAK_CHECK(tracker.BufferCount() == 0u && tracker.TextureCount() == 0u);
+
+            if (iter % 32u == 0u) {
+                // Register one extra entry, then verify Reset() clears everything cleanly
+                const uint64_t resetProbe = (UINT64_C(0xBEEF) << 32u) | iter;
+                SOAK_OK(tracker.RegisterTexture(resetProbe, sampleTex));
+                SOAK_CHECK(tracker.TextureCount() == 1u);
+                tracker.Reset();
+                SOAK_CHECK(tracker.BufferCount() == 0u && tracker.TextureCount() == 0u &&
+                           tracker.PendingUseCount() == 0u && !tracker.IsScopeActive());
+            }
+
+            const DomainSnapshot snap = ledger.Capture();
+            const size_t rhiIdx = static_cast<size_t>(SoakDomain::Rhi);
+            if (iter == 32u) {
+                rhiBytesAt32 = snap.activeBytes[rhiIdx];
+                rhiBlocksAt32 = snap.activeBlocks[rhiIdx];
+            } else if (iter == kChurnIters) {
+                summary.trackerDeltaBytes =
+                    static_cast<int64_t>(snap.activeBytes[rhiIdx]) - static_cast<int64_t>(rhiBytesAt32);
+                summary.trackerDeltaBlocks =
+                    static_cast<int64_t>(snap.activeBlocks[rhiIdx]) - static_cast<int64_t>(rhiBlocksAt32);
+                SOAK_CHECK(summary.trackerDeltaBytes == 0 && summary.trackerDeltaBlocks == 0);
+            }
+        }
+        SOAK_CHECK(summary.trackerLeaks == 0u);
+    }
+
+    ledger.AssertAllClean();
+    summary.peakBytes = ledger.Accounting().Global().peakActiveBytes;
+
+    sha.UpdateU32(summary.steadyRebuilds);
+    sha.UpdateU32(summary.explicitInvalidations);
+    sha.UpdateU32(summary.maxGenSeen);
+    sha.UpdateU32(summary.rolloverCycle);
+    sha.UpdateU32(summary.firstSlot);
+    sha.UpdateU32(summary.postRolloverSlot);
+    sha.UpdateU32(summary.staleChecked);
+    sha.UpdateU32(summary.staleRejected);
+    sha.UpdateU32(summary.staleFalseHits);
+    sha.UpdateU32(summary.crossEpochRejected);
+    sha.UpdateU32(summary.trackerChurnIters);
+    sha.UpdateU32(summary.trackerLeaks);
+    sha.UpdateU64(static_cast<uint64_t>(summary.trackerDeltaBytes));
+    sha.UpdateU64(static_cast<uint64_t>(summary.trackerDeltaBlocks));
+    sha.FinalHex(summary.digestHex);
+    return summary;
+}
+
 uint64_t ParseHexU64(const char* s, uint64_t fallback) noexcept {
     if (s == nullptr || s[0] == '\0') {
         return fallback;
@@ -1017,6 +1570,7 @@ int main(int argc, char** argv) {
     uint64_t seed = UINT64_C(0x20261215534F414B);
     uint32_t s1Ticks = 10000u;
     uint32_t s2Rounds = 100u;
+    uint32_t s4Frames = 70000u;
 
     for (int i = 1; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "--seed") == 0) {
@@ -1025,6 +1579,8 @@ int main(int argc, char** argv) {
             s1Ticks = ParseU32(argv[++i], s1Ticks);
         } else if (strcmp(argv[i], "--s2-rounds") == 0) {
             s2Rounds = ParseU32(argv[++i], s2Rounds);
+        } else if (strcmp(argv[i], "--s4-frames") == 0) {
+            s4Frames = ParseU32(argv[++i], s4Frames);
         }
     }
 
@@ -1040,14 +1596,18 @@ int main(int argc, char** argv) {
 
     const S2Summary s2 = RunS2LifecycleZeroGrowth(seed ^ UINT64_C(0x52525252), s2Rounds);
     printf("SUITE_S2_ZERO_GROWTH rounds=%u total_ticks=%llu scene_switches=%llu locale_switches=%llu "
-           "locale_rollbacks=%llu r20_steady_bytes=%llu r100_steady_bytes=%llu delta_steady_bytes=%lld "
-           "delta_steady_blocks=%lld peak_bytes=%llu exit_live_bytes=0 sha256=%s\n",
+           "locale_rollbacks=%llu r20_steady_bytes=%llu r100_steady_bytes=%llu min_steady_bytes=%llu "
+           "max_steady_bytes=%llu delta_steady_bytes=%lld delta_steady_blocks=%lld "
+           "monotonic_growth_rounds=%u max_post_teardown_bytes=%llu tracker_leaks=%u "
+           "peak_bytes=%llu exit_live_bytes=0 sha256=%s\n",
            s2.rounds, static_cast<unsigned long long>(s2.totalTicks),
            static_cast<unsigned long long>(s2.totalSceneSwitches),
            static_cast<unsigned long long>(s2.totalLocaleSwitches),
            static_cast<unsigned long long>(s2.totalLocaleRollbacks),
            static_cast<unsigned long long>(s2.r20SteadyBytes), static_cast<unsigned long long>(s2.r100SteadyBytes),
+           static_cast<unsigned long long>(s2.minSteadyBytes), static_cast<unsigned long long>(s2.maxSteadyBytes),
            static_cast<long long>(s2.deltaSteadyBytes), static_cast<long long>(s2.deltaSteadyBlocks),
+           s2.monotonicGrowthRounds, static_cast<unsigned long long>(s2.maxPostTeardownBytes), s2.trackerLeaks,
            static_cast<unsigned long long>(s2.peakBytes), s2.digestHex);
 
     const S3Summary s3 = RunS3FaultRecovery(seed ^ UINT64_C(0x53535353));
@@ -1056,10 +1616,24 @@ int main(int argc, char** argv) {
            s3.deviceRebuilds, s3.staleGpuTicketsRejected, s3.rebuildGameplayParity ? 1u : 0u,
            static_cast<unsigned long long>(s3.peakBytes), s3.digestHex);
 
+    const S4Summary s4 = RunS4ExternalViewGenAndTracker(seed ^ UINT64_C(0x54545454), s4Frames);
+    printf("SUITE_S4_EXT_VIEW_GEN_TRACKER frames=%u steady_rebuilds=%u explicit_invalidations=%u "
+           "max_gen=%u rollover_cycle=%u first_slot=%u post_rollover_slot=%u "
+           "stale_checked=%u stale_rejected=%u stale_false_hits=%u cross_epoch_rejected=%u "
+           "tracker_churn_iters=%u tracker_leaks=%u tracker_delta_bytes=%lld tracker_delta_blocks=%lld "
+           "peak_bytes=%llu exit_live_bytes=0 sha256=%s\n",
+           s4.frames, s4.steadyRebuilds, s4.explicitInvalidations,
+           s4.maxGenSeen, s4.rolloverCycle, s4.firstSlot, s4.postRolloverSlot,
+           s4.staleChecked, s4.staleRejected, s4.staleFalseHits, s4.crossEpochRejected,
+           s4.trackerChurnIters, s4.trackerLeaks,
+           static_cast<long long>(s4.trackerDeltaBytes), static_cast<long long>(s4.trackerDeltaBlocks),
+           static_cast<unsigned long long>(s4.peakBytes), s4.digestHex);
+
     Sha256Stream overall;
     overall.UpdateString(s1.digestHex);
     overall.UpdateString(s2.digestHex);
     overall.UpdateString(s3.digestHex);
+    overall.UpdateString(s4.digestHex);
     char overallHex[65]{};
     overall.FinalHex(overallHex);
 

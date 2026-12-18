@@ -21,6 +21,10 @@ def contains(parent, path):
     return PurePosixPath(path.casefold()).is_relative_to(PurePosixPath(parent.casefold()))
 
 
+def overlaps(left, right):
+    return any(contains(a, b) or contains(b, a) for a in split(left) for b in split(right))
+
+
 def build(docs, rows, check_scopes, errors):
     packages, scenarios, units, groups = {}, {}, {}, {}
     children, deps = defaultdict(list), {}
@@ -179,10 +183,12 @@ def build(docs, rows, check_scopes, errors):
                 gate = "等前置"
             elif unit["phase"] in MILESTONES and unit["phase"] != current:
                 gate = "后续阶段"
-            elif any(other != unit["parent"] and p["status"] in RESERVED
-                     and any(contains(a, b) or contains(b, a)
-                             for a in split(p["scope"]) for b in split(parent["scope"]))
-                     for other, p in packages.items()):
+            # Other packages reserve their full scope. Siblings only reserve their group paths.
+            elif (any(other != unit["parent"] and p["status"] in RESERVED
+                      and overlaps(p["scope"], parent["scope"]) for other, p in packages.items())
+                  or any(units[sibling]["status"] in RESERVED
+                         and overlaps(units[sibling]["paths"], unit["paths"])
+                         for sibling in children[unit["parent"]])):
                 gate = "范围占用"
             elif unit["resource"] in devices and unit["resource"] != "-":
                 gate = "资源占用"

@@ -247,13 +247,13 @@ uint64_t RunSuiteModelBindingHarden() noexcept {
         CHECK(kSuite, ui.RegisterFieldInt32(ctx, StringView("primary"), StringView("t_val"), 1).Code() ==
                           ErrorCode::AlreadyExists);
 
-        // Fill remaining 28 fields up to 32, then assert 33rd returns OutOfCapacity.
-        for (int i = 4; i < 32; ++i) {
+        // The dynamic model accepts fields beyond the old 32-field limit.
+        for (int i = 4; i < 512; ++i) {
             char fname[32]{};
             snprintf(fname, sizeof(fname), "pad_%d", i);
             CHECK(kSuite, ui.RegisterFieldInt32(ctx, StringView("primary"), StringView(fname), i).IsOk());
         }
-        CHECK(kSuite, ui.RegisterFieldInt32(ctx, StringView("primary"), StringView("pad_32"), 32).Code() ==
+        CHECK(kSuite, ui.RegisterFieldInt32(ctx, StringView("primary"), StringView("pad_512"), 512).Code() ==
                           ErrorCode::OutOfCapacity);
 
         // Action callback capacity boundary: 16 max, 17th rejected.
@@ -307,7 +307,7 @@ uint64_t RunSuiteModelBindingHarden() noexcept {
         CHECK(kSuite, ui.SetFieldText(ctx, StringView("primary"), StringView("nonexistent"), StringView("x")).Code() ==
                           ErrorCode::NotFound);
 
-        // Overlong 220-byte text field -> deterministic truncation to 127 bytes (ModelFieldSlot::textValue is UiFixedText<128>).
+        // Heap-managed String model text (WP-08): 220-byte text is preserved completely without 127-byte truncation!
         char longBuf[221]{};
         for (int i = 0; i < 220; ++i) {
             longBuf[i] = static_cast<char>('A' + (i % 26));
@@ -338,8 +338,8 @@ uint64_t RunSuiteModelBindingHarden() noexcept {
         const UiDomNodeSnapshot* outT = snap.FindById(StringView("out_t"));
         const UiDomNodeSnapshot* outB = snap.FindById(StringView("out_b"));
         CHECK(kSuite, outI != nullptr && outI->text.Equals(StringView("2147483647")));
-        CHECK(kSuite, outT != nullptr && outT->text.length == 127u &&
-                          outT->text.Equals(StringView(longBuf, 127u)));
+        CHECK(kSuite, outT != nullptr && outT->text.length == 220u &&
+                          outT->text.Equals(StringView(longBuf, 220u)));
         CHECK(kSuite, outB == nullptr || !outB->visible);
         fp = FoldStr(fp, outI != nullptr ? outI->text.View() : StringView());
         fp = FoldStr(fp, outT != nullptr ? outT->text.View() : StringView());
@@ -933,6 +933,7 @@ bool FaultyCanvasHostCallback(void* userData, const GlyphRasterizeRequest& reque
     auto* st = static_cast<CustomHostState*>(userData);
     ++st->calls;
     if (st->mode == 0) {
+        outInfo.hostFailed = true;
         return false;
     }
     if (st->mode == 1) {
@@ -1042,10 +1043,12 @@ uint64_t RunSuiteTofuFallbackHarden() noexcept {
         fp = FoldU64(fp, mCorrupt.utf8Errors);
         fp = FoldI64(fp, mCorrupt.widthPx);
 
-        // Render live RML document containing missing Emoji + valid CJK + malformed UTF-8 bytes!
+        // Invalid UTF-8 must not enter the model or consume the field name. Retry with replacement text.
         const UiContextHandle ctx = ui.CreateContext(StringView("tofu_ctx"), 800, 600, 1.0f).Value();
         CHECK(kSuite, ui.CreateDataModel(ctx, StringView("tofu")).IsOk());
-        CHECK(kSuite, ui.RegisterFieldText(ctx, StringView("tofu"), StringView("msg"), corruptStr).IsOk());
+        CHECK(kSuite, ui.RegisterFieldText(ctx, StringView("tofu"), StringView("msg"), corruptStr).Code() ==
+                          ErrorCode::InvalidArgument);
+        CHECK(kSuite, ui.RegisterFieldText(ctx, StringView("tofu"), StringView("msg"), StringView("OK得�9")).IsOk());
         const char* tofuRml =
             "<rml><head><link type=\"text/rcss\" href=\"base.rcss\"/></head>"
             "<body data-model=\"tofu\"><div id=\"t\">{{ msg }}</div></body></rml>";

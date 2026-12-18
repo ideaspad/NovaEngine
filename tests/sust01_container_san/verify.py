@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -26,8 +27,11 @@ sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\spec009_sust01\verify")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-sust01-container-san"
 DEFAULT_TOOLCHAIN_ROOT = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
+DOTNET_EMSDK_BASE = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+DOTNET_EMSDK_CACHE = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+DOTNET_EMSDK_PYTHON = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
 
 OWN_SOURCES = [
     HERE / "sust01_support.hpp",
@@ -134,39 +138,61 @@ def run_cmd(
     return proc.returncode, text, elapsed
 
 
-def seed_em_cache(em_cache: Path, tc_root: Path) -> None:
+def seed_em_cache(em_cache: Path, tc_root: Path, inherited_cache: str = "") -> None:
+    # Preserve the SDK fingerprint verbatim. Emscripten validates it and invalidates incompatible caches.
     marker = em_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a"
-    if marker.is_file():
-        return
-    src_cache = tc_root / "emsdk" / "install" / "emscripten" / "cache"
-    if not (src_cache / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file():
-        return
-    em_cache.mkdir(parents=True, exist_ok=True)
-    for name in ("sanity.txt", "sysroot_install.stamp"):
-        src_file = src_cache / name
-        if src_file.is_file():
-            shutil.copy2(src_file, em_cache / name)
-    for dirname in ("sysroot", "symbol_lists"):
-        src_dir = src_cache / dirname
-        if src_dir.is_dir():
-            shutil.copytree(src_dir, em_cache / dirname, dirs_exist_ok=True)
+    if not marker.is_file():
+        candidates = [
+            tc_root / "emsdk" / "install" / "emscripten" / "cache",
+            DOTNET_EMSDK_CACHE,
+        ]
+        if inherited_cache:
+            candidates.insert(0, Path(inherited_cache))
+        src_cache = next(
+            (c for c in candidates if (c / "sysroot" / "lib" / "wasm32-emscripten" / "libc.a").is_file()),
+            None,
+        )
+        if src_cache is not None and src_cache.resolve() != em_cache.resolve():
+            em_cache.mkdir(parents=True, exist_ok=True)
+            for name in ("sanity.txt", "sysroot_install.stamp"):
+                src_file = src_cache / name
+                if src_file.is_file():
+                    shutil.copy2(src_file, em_cache / name)
+            for dirname in ("sysroot", "symbol_lists"):
+                src_dir = src_cache / dirname
+                if src_dir.is_dir():
+                    shutil.copytree(src_dir, em_cache / dirname, dirs_exist_ok=True)
+
+
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".nova_write_probe"
+        probe.write_text("ok", encoding="ascii")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def resolve_toolchain(out: Path) -> tuple[dict[str, str], dict[str, str]]:
     tc_root = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT", str(DEFAULT_TOOLCHAIN_ROOT)))
     env = dict(os.environ)
-    env["TEMP"] = str(out)
-    env["TMP"] = str(out)
-    env["TMPDIR"] = str(out)
+    # Keep TEMP short (system temp root) to avoid Windows MAX_PATH when Emscripten builds musl ASan libs.
+    sys_temp = tempfile.gettempdir()
+    env["TEMP"] = sys_temp
+    env["TMP"] = sys_temp
+    env["TMPDIR"] = sys_temp
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env_em_cache = os.environ.get("EM_CACHE", "").strip()
-    if env_em_cache:
-        em_cache = Path(env_em_cache).resolve()
+    # ASan/UBSan builds compile sanitizer sysroot archives on demand and require a writable cache.
+    env.pop("EM_FROZEN_CACHE", None)
+    inherited_cache = os.environ.get("EM_CACHE", "").strip()
+    if inherited_cache and _is_writable_dir(Path(inherited_cache)):
+        em_cache = Path(inherited_cache).resolve()
         require(not em_cache.is_relative_to(ROOT), "EM_CACHE must be outside the GameEngine repository")
     else:
         em_cache = out / "em_cache"
     em_cache.mkdir(parents=True, exist_ok=True)
-    seed_em_cache(em_cache, tc_root)
     env["EM_CACHE"] = str(em_cache)
 
     prepend_paths: list[str] = []
@@ -187,11 +213,43 @@ def resolve_toolchain(out: Path) -> tuple[dict[str, str], dict[str, str]]:
 
     if emxx_path is None:
         found = shutil.which("em++.bat", path=env.get("PATH")) or shutil.which("em++", path=env.get("PATH"))
+        if found is None and (DOTNET_EMSDK_BASE / "emscripten" / "em++.bat").is_file():
+            prepend_paths = [str(DOTNET_EMSDK_BASE / "emscripten"), str(DOTNET_EMSDK_BASE / "bin")]
+            env["PATH"] = os.pathsep.join(prepend_paths) + os.pathsep + env.get("PATH", "")
+            found = str(DOTNET_EMSDK_BASE / "emscripten" / "em++.bat")
+            if not env.get("EMSDK_PYTHON") and DOTNET_EMSDK_PYTHON.is_file():
+                env["EMSDK_PYTHON"] = str(DOTNET_EMSDK_PYTHON)
         require(found is not None, "Emscripten em++ not found")
         emxx_path = Path(found)
 
     node_found = shutil.which("node", path=env.get("PATH"))
     require(node_found is not None, "node not found")
+
+    llvm_root = emxx_path.resolve().parent.parent / "bin"
+    if not llvm_root.is_dir():
+        llvm_root = DOTNET_EMSDK_BASE / "bin"
+    seed_em_cache(em_cache, tc_root, inherited_cache)
+
+    # If EM_CONFIG points to a frozen config or is missing for dotnet Emscripten, write an unfrozen config.
+    em_cfg_val = env.get("EM_CONFIG", "").strip()
+    need_unfrozen_cfg = False
+    if em_cfg_val and Path(em_cfg_val).is_file():
+        cfg_text = Path(em_cfg_val).read_text(encoding="utf-8", errors="replace")
+        if "FROZEN_CACHE" in cfg_text:
+            need_unfrozen_cfg = True
+    elif not em_cfg_val and (DOTNET_EMSDK_BASE / "bin").is_dir():
+        need_unfrozen_cfg = True
+    if need_unfrozen_cfg:
+        em_cfg_path = out / "emconfig_san.py"
+        binaryen_root = emxx_path.resolve().parent.parent
+        em_cfg_path.write_text(
+            f"LLVM_ROOT = r'{llvm_root}'\n"
+            f"BINARYEN_ROOT = r'{binaryen_root}'\n"
+            f"NODE_JS = r'{Path(node_found)}'\n"
+            f"CACHE = r'{em_cache}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(em_cfg_path)
 
     tools = {
         "toolchain_root": str(tc_root),

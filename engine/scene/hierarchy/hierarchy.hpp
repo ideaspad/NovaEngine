@@ -29,11 +29,15 @@ private:
     void Attach(EntityHandle h);
     void Detach(EntityHandle h);
     void RemoveLeaf(EntityHandle h);
-    void Mark(EntityHandle root);
+    void MarkTransformDirty(EntityHandle root);
+    void MarkTopologyDirty(EntityHandle root);
+    void EnqueueDirtyRoot(uint32_t index);
     [[nodiscard]] Result<unsigned> RefreshAtomic(Array<HierarchyComponent>& scratch, uint32_t highWater);
     [[nodiscard]] Result<unsigned> RefreshDry(uint32_t highWater);
     EntityHandle Next(EntityHandle root, EntityHandle current) const;
     Array<HierarchyComponent> m_nodes;
+    Array<uint32_t> m_dirtyRoots;
     bool m_anyDirty = false;
+    bool m_dirtyRootsFull = false;
 };
 } // namespace nova

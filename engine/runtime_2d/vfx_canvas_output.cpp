@@ -6,11 +6,48 @@
 namespace nova::runtime2d {
 namespace {
 
-[[nodiscard]] Error MakeVfxOutputError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+#define R2D_VFX_NOINLINE __attribute__((noinline))
+#else
+#define R2D_VFX_NOINLINE
+#endif
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] R2D_VFX_NOINLINE Error MakeVfxOutputErrorCode(ErrorCode code, uint32_t position = 0u) noexcept {
+    return Error{code, StringView{}, StringView{}, position};
+}
+[[nodiscard]] inline Error MakeVfxOutputError(ErrorCode code, const char*, uint32_t position = 0u) noexcept {
+    return MakeVfxOutputErrorCode(code, position);
+}
+#else
+[[nodiscard]] R2D_VFX_NOINLINE Error MakeVfxOutputError(ErrorCode code, const char* message,
+                                                        uint32_t position = 0u) noexcept {
     return Error{code, StringView("Runtime2D.VfxOutput"), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] bool IsFiniteF32(float v) noexcept { return isfinite(v) != 0; }
+
+[[nodiscard]] render::DrawGroupMode ResolveDrawGroupMode(const vfx::OutputConfig& cfg) noexcept {
+    using Mode = render::DrawGroupMode;
+    switch (cfg.drawOrderMode) {
+        case vfx::DrawOrderMode::NormalPainterOrder: return Mode::NormalPainterOrder;
+        case vfx::DrawOrderMode::TransparentDepthBackToFront: return Mode::TransparentDepthBackToFront;
+        case vfx::DrawOrderMode::ExplicitDepthOpaqueFrontToBack: return Mode::ExplicitDepthOpaqueFrontToBack;
+        case vfx::DrawOrderMode::LocalYSort: return Mode::LocalYSort;
+        case vfx::DrawOrderMode::Auto:
+            return cfg.sortBackToFront ? Mode::TransparentDepthBackToFront : Mode::NormalPainterOrder;
+    }
+    return Mode::NormalPainterOrder;
+}
+
+[[nodiscard]] float ResolveDepth(float depth, render::DrawGroupMode mode) noexcept {
+    if (mode == render::DrawGroupMode::TransparentDepthBackToFront ||
+        mode == render::DrawGroupMode::ExplicitDepthOpaqueFrontToBack) {
+        return depth < 0.0f ? 0.0f : (depth > 1.0f ? 1.0f : depth);
+    }
+    return depth;
+}
 
 [[nodiscard]] Result<void> ActivateTargetCanvas(VfxCanvasExtractionContext& domainCtx,
                                                 vfx::CanvasTarget target) noexcept {
@@ -71,6 +108,10 @@ struct ResolvedOutputHandles {
         if (const vfx::OutputConfig* bound = domainCtx.outputSet->FindBinding(
                 inst.instanceHandle.generation, inst.emitterIndex, inst.outputIndex, outCfg.type)) {
             liveCfg = bound;
+        } else if (setPipe.IsValid()) {
+            // A committed rebuild owns the handles for this device. An unbound
+            // child can inherit a CPU template containing old-device handles.
+            liveCfg = nullptr;
         }
     } else if (domainCtx.outputOverrides != nullptr && domainCtx.outputOverrideCount > 0u) {
         for (uint32_t i = 0u; i < domainCtx.outputOverrideCount; ++i) {
@@ -87,9 +128,17 @@ struct ResolvedOutputHandles {
     }
 
     ResolvedOutputHandles handles{};
-    handles.texture = liveCfg->texture.IsValid() ? liveCfg->texture : fbTex;
-    handles.sampler = liveCfg->sampler.IsValid() ? liveCfg->sampler : fbSamp;
-    handles.pipeline = liveCfg->pipeline.IsValid() ? liveCfg->pipeline : fbPipe;
+    handles.texture = liveCfg != nullptr && liveCfg->texture.IsValid() ? liveCfg->texture : fbTex;
+    handles.sampler = liveCfg != nullptr && liveCfg->sampler.IsValid() ? liveCfg->sampler : fbSamp;
+    handles.pipeline = liveCfg != nullptr && liveCfg->pipeline.IsValid() ? liveCfg->pipeline : fbPipe;
+    if (vfx::IsValidBlendMode(outCfg.blendMode) &&
+        (handles.pipeline == fbPipe || handles.pipeline == fallbackPipe)) {
+        const auto& variants = outCfg.type == vfx::OutputType::CanvasTrail ? domainCtx.fallbackMeshPipelines
+                                                                          : domainCtx.fallbackInstancedPipelines;
+        if (variants[outCfg.blendMode].IsValid()) {
+            handles.pipeline = variants[outCfg.blendMode];
+        }
+    }
     return handles;
 }
 
@@ -208,7 +257,11 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
             info.completelyCulled = true;
             ++domainCtx.outputsCulled;
         }
-        return info;
+        // The camera bounds are world-space. A screen-space clip still has
+        // to be tested against the projected emitter below.
+        if (info.completelyCulled || !domainCtx.graphics->HasActiveClip()) {
+            return info;
+        }
     } else {
         // Viewport bounds unknown -> conservative draw (never drop potentially visible VFX).
         info.conservative = true;
@@ -227,13 +280,13 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
         const float invDpr = domainCtx.clipRectInPhysicalPixels ? (1.0f / effectiveDpr) : 1.0f;
         const float cMinX = static_cast<float>(clip.rect.x) * invDpr;
         const float cMinY = static_cast<float>(clip.rect.y) * invDpr;
-        const float cMaxX = static_cast<float>(clip.rect.x + static_cast<int32_t>(clip.rect.width)) * invDpr;
-        const float cMaxY = static_cast<float>(clip.rect.y + static_cast<int32_t>(clip.rect.height)) * invDpr;
-        if (cMinX > info.minX) info.minX = cMinX;
-        if (cMinY > info.minY) info.minY = cMinY;
-        if (cMaxX < info.maxX) info.maxX = cMaxX;
-        if (cMaxY < info.maxY) info.maxY = cMaxY;
-        if (info.minX > info.maxX || info.minY > info.maxY) {
+        const float cMaxX = static_cast<float>(static_cast<int64_t>(clip.rect.x) + clip.rect.width) * invDpr;
+        const float cMaxY = static_cast<float>(static_cast<int64_t>(clip.rect.y) + clip.rect.height) * invDpr;
+        if (!info.hasKnownViewport || cMinX > info.minX) info.minX = cMinX;
+        if (!info.hasKnownViewport || cMinY > info.minY) info.minY = cMinY;
+        if (!info.hasKnownViewport || cMaxX < info.maxX) info.maxX = cMaxX;
+        if (!info.hasKnownViewport || cMaxY < info.maxY) info.maxY = cMaxY;
+        if (info.minX >= info.maxX || info.minY >= info.maxY) {
             info.completelyCulled = true;
             ++domainCtx.outputsCulled;
             return info;
@@ -533,6 +586,10 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     }
 
     const vfx::OutputConfig& outCfg = *inst.outputConfig;
+    if (!vfx::IsValidBlendMode(outCfg.blendMode)) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid quad blend mode", 16u));
+    }
+    const render::DrawGroupMode groupMode = ResolveDrawGroupMode(outCfg);
     ++domainCtx.outputsEvaluated;
 
     // Coarse viewport + effective clip culling (skips traversal/upload completely when off-screen).
@@ -584,8 +641,8 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
         quad.sx = inst.localSpace ? (sz.x * inst.worldScale.x) : sz.x;
         quad.sy = inst.localSpace ? (sz.y * inst.worldScale.y) : sz.y;
         quad.rotation = (hasRot ? rotations[i] : 0.0f) + (inst.localSpace ? inst.worldRotation : 0.0f);
-        quad.zDepth = outCfg.zDepth + positions[i].z;
-        quad.colorRGBA = hasColor ? colors[i] : 0xFFFFFFFFu;
+        quad.zDepth = ResolveDepth(outCfg.zDepth + positions[i].z, groupMode);
+        quad.colorRGBA = vfx::EncodeColorForBlendMode(hasColor ? colors[i] : 0xFFFFFFFFu, outCfg.blendMode);
         quad.packedFlags = packedFlags;
         if (hasSubUv) {
             const uint32_t frame = static_cast<uint32_t>(frames[i]);
@@ -614,10 +671,10 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     opts.sortingLayer = outCfg.sortingLayer;
     opts.zIndex = outCfg.zIndex;
     opts.groupOrder = outCfg.groupOrder;
-    opts.groupMode = outCfg.sortBackToFront ? render::DrawGroupMode::TransparentDepthBackToFront
-                                            : render::DrawGroupMode::NormalPainterOrder;
+    opts.groupMode = groupMode;
+    opts.explicitStableOrder = inst.stableOrder;
     opts.entityStableId = inst.instanceId;
-    opts.isOpaque = outCfg.isOpaque;
+    opts.isOpaque = outCfg.isOpaque && vfx::IsOpaqueBlendMode(outCfg.blendMode);
 
     const Result<void> drawRes = domainCtx.graphics->DrawInstances(liveHandles.texture, m_scratchInstances.AsSpan(), opts);
     if (drawRes.IsErr()) {
@@ -687,6 +744,10 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
     }
 
     const vfx::OutputConfig& outCfg = *inst.outputConfig;
+    if (!vfx::IsValidBlendMode(outCfg.blendMode)) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid trail blend mode", 28u));
+    }
+    const render::DrawGroupMode groupMode = ResolveDrawGroupMode(outCfg);
     ++domainCtx.outputsEvaluated;
 
     // Coarse viewport + effective clip culling (partial visibility retains full cross-boundary segments).
@@ -762,14 +823,14 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
         render::Vertex2D v0{};
         v0.x = cur.x + n.x * halfW;
         v0.y = cur.y + n.y * halfW;
-        v0.colorRGBA = pt.colorRGBA;
+        v0.colorRGBA = vfx::EncodeColorForBlendMode(pt.colorRGBA, outCfg.blendMode);
         v0.u = u;
         v0.v = 0.0f;
 
         render::Vertex2D v1{};
         v1.x = cur.x - n.x * halfW;
         v1.y = cur.y - n.y * halfW;
-        v1.colorRGBA = pt.colorRGBA;
+        v1.colorRGBA = v0.colorRGBA;
         v1.u = u;
         v1.v = 1.0f;
 
@@ -797,14 +858,11 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
     mesh.pipeline = liveHandles.pipeline;
     mesh.materialBindingId = outCfg.materialBindingId;
     mesh.blendMode = outCfg.blendMode;
-    mesh.zDepth = outCfg.zDepth;
-    mesh.isOpaque = outCfg.isOpaque;
+    mesh.zDepth = ResolveDepth(outCfg.zDepth, groupMode);
+    mesh.isOpaque = outCfg.isOpaque && vfx::IsOpaqueBlendMode(outCfg.blendMode);
 
     const Result<void> drawRes = domainCtx.graphics->DrawMesh(
-        mesh, outCfg.sortingLayer, outCfg.zIndex, outCfg.groupOrder,
-        outCfg.sortBackToFront ? render::DrawGroupMode::TransparentDepthBackToFront
-                               : render::DrawGroupMode::NormalPainterOrder,
-        0u, inst.instanceId);
+        mesh, outCfg.sortingLayer, outCfg.zIndex, outCfg.groupOrder, groupMode, inst.stableOrder, inst.instanceId);
     if (drawRes.IsErr()) {
         return drawRes;
     }

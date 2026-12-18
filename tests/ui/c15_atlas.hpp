@@ -168,8 +168,104 @@ void CheckC15GlyphUvs(TestRhiFixture& fx, UiSystemConfig config) noexcept {
     fx.device->CompleteAllSubmissions();
 }
 
+void CheckC15WhitespaceCache() noexcept {
+    HeapAllocator heap;
+    DynamicGlyphAtlas atlas;
+    DesktopGlyphRasterizer raster;
+    CHECK("C15-SPACE", atlas.Initialize(heap.Context(), {64u, 64u, 1u, 1u}).IsOk());
+    const auto resolve = [&](GlyphKey key) { return atlas.ResolveGlyph(key, StringView("NovaCJK"), raster); };
+    const GlyphKey visible{1u, 'A', 20u, 400u, 1000u, 0u, 1u};
+    const auto warm = resolve(visible);
+    CHECK("C15-SPACE", !warm.isPlaceholder && !warm.isWhitespace);
+    GlyphKey space = visible;
+    space.codepoint = ' ';
+    uint64_t steadyBytes = 0u;
+    for (uint32_t i = 0u; i < 2048u; ++i) {
+        space.scaleMilli = static_cast<uint16_t>(1000u + i);
+        const auto glyph = resolve(space);
+        CHECK("C15-SPACE", glyph.isWhitespace && !glyph.isPlaceholder);
+        if (i == 256u) steadyBytes = heap.ActiveBytes();
+    }
+    CHECK("C15-SPACE", heap.ActiveBytes() == steadyBytes && atlas.Stats().liveGlyphCount == 257u);
+    CHECK("C15-SPACE", !atlas.Stats().pagesEvicted && !atlas.Stats().atlasFullCount);
+    CHECK("C15-SPACE", atlas.RebindDevice(nullptr).IsOk());
+    const uint64_t rasterized = atlas.Stats().glyphsRasterized;
+    CHECK("C15-SPACE", resolve(space).isWhitespace && resolve(visible).atlasX == warm.atlasX);
+    CHECK("C15-SPACE", atlas.Stats().glyphsRasterized == rasterized);
+    CHECK("C15-SPACE", atlas.InvalidateCodepoint(' ') == 256u && atlas.Stats().liveGlyphCount == 1u);
+    CHECK("C15-SPACE", resolve(space).isWhitespace);
+    for (uint32_t i = 0; i < 64u && !atlas.Stats().pagesEvicted; ++i) {
+        atlas.BeginFrame(i + 1u);
+        (void)resolve(GlyphKey{1u, 0x4e00u + i, 20u, 400u, 1000u, 0u, 1u});
+    }
+    const uint64_t afterEviction = atlas.Stats().glyphsRasterized;
+    CHECK("C15-SPACE", atlas.Stats().pagesEvicted && resolve(space).pageGeneration == atlas.PageGeneration(0u));
+    CHECK("C15-SPACE", atlas.Stats().glyphsRasterized == afterEviction);
+    atlas.Shutdown();
+    CHECK("C15-SPACE", heap.ActiveCount() == 0u);
+}
+
+void CheckC15FontWrap(UiSystem& ui) noexcept {
+    DynamicGlyphAtlas& atlas = *ui.GetAtlas();
+    CHECK("C15-WRAP", ui.MeasureText(StringView("A "), 20).IsOk());
+    const uint32_t generation = atlas.PageGeneration(0u);
+    CHECK("C15-WRAP", atlas.PinPage(0u, generation));
+    const uint64_t rasterized = atlas.Stats().glyphsRasterized;
+    const auto occupied = atlas.GetPageInfo(0u).glyphCount;
+    auto* raster = ui.GetDesktopRasterizer();
+    for (uint32_t i = 0u; i < 255u; ++i) {
+        ui.SetRasterizer(raster);
+    }
+    CHECK("C15-WRAP", atlas.Stats().liveGlyphCount == 0u && atlas.GetPageInfo(0u).glyphCount == occupied);
+    CHECK("C15-WRAP", atlas.PageGeneration(0u) == generation && atlas.GetPageInfo(0u).pendingReaders != 0u);
+    CHECK("C15-WRAP", ui.MeasureText(StringView("A "), 20).IsOk());
+    CHECK("C15-WRAP", atlas.Stats().glyphsRasterized == rasterized + 2u);
+    atlas.UnpinPage(0u, generation);
+}
+
+#if defined(__EMSCRIPTEN__)
+void CheckC15WebStagingReuse() noexcept {
+    struct UploadDevice final : rhi::DeviceBase {
+        explicit UploadDevice(AllocatorContext allocator) noexcept
+            : DeviceBase(allocator, rhi::DeviceCaps{rhi::BackendType::WebGL2}, rhi::DeviceDesc{}) {}
+        uint32_t creates = 0;
+        uint64_t bytes = 0;
+        Result<rhi::BufferHandle> CreateBuffer(const rhi::BufferDesc& desc) override {
+            ++creates;
+            bytes = desc.size;
+            return DeviceBase::CreateBuffer(desc);
+        }
+    };
+    HeapAllocator heap;
+    const auto alloc = heap.Context();
+    auto device = MakeUnique<UploadDevice>(alloc, alloc);
+    auto atlas = MakeUnique<DynamicGlyphAtlas>(alloc);
+    CHECK("C15-STAGING", device && atlas);
+    if (!device || !atlas) return;
+    CHECK("C15-STAGING", atlas->Initialize(alloc, {512u, 512u, 2u, 1u}, device.Get()).IsOk());
+    CHECK("C15-STAGING", atlas->FlushDirtyUploads().IsOk());
+    const uint64_t initial = atlas->Stats().lastDirtyUploadBytes;
+    CHECK("C15-STAGING", device->WaitIdle().IsOk());
+    atlas->BeginFrame(1u);
+    DesktopGlyphRasterizer raster;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        const GlyphKey key{1u, 0x4e00u + i, 32u, 400u, 1000u, 0u, 1u};
+        CHECK("C15-STAGING", !atlas->ResolveGlyph(key, StringView("NovaCJK"), raster).isPlaceholder);
+    }
+    CHECK("C15-STAGING", atlas->FlushDirtyUploads().IsOk());
+    const uint64_t dirty = atlas->Stats().lastDirtyUploadBytes;
+    CHECK("C15-STAGING", device->creates == 1u && device->bytes == 512u * 512u);
+    CHECK("C15-STAGING", dirty > initial && dirty < device->bytes);
+    atlas->Shutdown();
+}
+#endif
+
 void TestC15Atlas() noexcept {
     const int before = g_failures;
+#if defined(__EMSCRIPTEN__)
+    CheckC15WebStagingReuse();
+#endif
+    CheckC15WhitespaceCache();
     TestRhiFixture fx;
     CHECK("C15-ATLAS", fx.Init());
     UiSystem ui;
@@ -312,6 +408,7 @@ void TestC15Atlas() noexcept {
     CHECK("C15-ATLAS", ui.PendingActionEvents(ctx).IsEmpty());
     ui.NotifyFrameSubmitted({});
     fx.device->CompleteAllSubmissions();
+    CheckC15FontWrap(ui);
     ui.Shutdown();
     CheckC15GlyphUvs(fx, config);
     if (g_failures == before) {

@@ -1,6 +1,8 @@
 #include "asset.hpp"
 #include "backends/null/null_device.hpp"
 #include "domain_budget_allocator.hpp"
+#include "hydration.hpp"
+#include "world/world.hpp"
 
 #include <inttypes.h>
 #include <stdint.h>
@@ -278,6 +280,146 @@ struct BundlePayloads {
 Content MakeContent(AssetVersion version, Span<const uint8_t> bytes) noexcept {
     return Content{version, static_cast<uint32_t>(bytes.Size()), Fnv1a64(bytes.Data(), bytes.Size())};
 }
+
+// Test-local mount and transactional swap coordinator composing the decoupled
+// engine Manifest, AssetManager, SceneWorld, and TextureHydrator/Hydration
+// (RFC-0012 WP-06 stripped BundleRuntime/Mount from nova_asset core to break
+// the nova_asset -> nova_scene + nova_rhi compile dependency inversion).
+class Mount {
+public:
+    Mount(AllocatorContext allocator, Domain domain, Manifest&& manifest)
+        : m_manifest(std::move(manifest)), m_world(domain.world, allocator), m_assets(allocator, domain),
+          m_visual(allocator, m_assets), m_bindings(allocator) {}
+    const Manifest& Registry() const noexcept { return m_manifest; }
+    SceneWorld& World() noexcept { return m_world; }
+    AssetManager& Assets() noexcept { return m_assets; }
+    Hydration& Visual() noexcept { return m_visual; }
+    const ReadLease* Binding(AssetGUID guid) const noexcept {
+        for (size_t i = 0; i < m_bindings.Size(); ++i) {
+            if (m_bindings[i] && m_bindings[i].Ticket().key.guid == guid) {
+                return &m_bindings[i];
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    friend class BundleRuntime;
+    Manifest m_manifest;
+    SceneWorld m_world;
+    AssetManager m_assets;
+    Hydration m_visual;
+    Array<ReadLease> m_bindings;
+};
+
+struct Binder {
+    void* context = nullptr;
+    Result<ReadLease> (*bind)(void*, Mount&, const BundleEntry&) = nullptr;
+    Result<void> (*finalize)(void*, Mount&) = nullptr;
+};
+
+class BundleRuntime {
+public:
+    BundleRuntime(AllocatorContext allocator, uint64_t session) noexcept
+        : m_allocator(allocator), m_session(session) {}
+    Mount* Active() const noexcept { return m_active.Get(); }
+
+    [[nodiscard]] Result<void> Prepare(StringView json, bool layoutAvailable = false) noexcept {
+        if (m_binding) {
+            return Error{ErrorCode::InvalidState, "BundleRuntime", "reentrant prepare"};
+        }
+        m_candidate.Reset();
+        m_bound = false;
+        auto manifest = Manifest::Parse(m_allocator, json, layoutAvailable);
+        if (!manifest) {
+            return manifest.GetError();
+        }
+        const uint64_t epoch = ++m_nextEpoch;
+        const Domain domain{m_session, epoch, PackWorld(static_cast<uint32_t>(epoch), 1u)};
+        Unique<Mount> candidate = MakeUnique<Mount>(m_allocator, m_allocator, domain, std::move(manifest.Value()));
+        if (!candidate || !candidate->Assets().IsValid()) {
+            return Error{ErrorCode::OutOfMemory, "BundleRuntime", "mount allocation"};
+        }
+        auto initWorld = candidate->World().Initialize();
+        if (!initWorld) {
+            return initWorld.GetError();
+        }
+        m_candidate = std::move(candidate);
+        return {};
+    }
+
+    [[nodiscard]] Result<void> Bind(Binder binder) noexcept {
+        if (!m_candidate || m_binding || binder.bind == nullptr) {
+            return Error{ErrorCode::InvalidState, "BundleRuntime", "invalid bind state"};
+        }
+        m_binding = true;
+        const Span<const BundleEntry> entries = m_candidate->Registry().Entries();
+        const Span<const uint32_t> closure = m_candidate->Registry().Closure();
+        if (!m_candidate->m_bindings.Reserve(closure.Size())) {
+            RollbackLocked();
+            return Error{ErrorCode::OutOfMemory, "BundleRuntime", "binding table"};
+        }
+        for (size_t i = 0; i < closure.Size(); ++i) {
+            auto bound = binder.bind(binder.context, *m_candidate, entries[closure[i]]);
+            if (!bound) {
+                RollbackLocked();
+                return bound.GetError();
+            }
+            if (!m_candidate->m_bindings.TryPushBack(std::move(bound.Value()))) {
+                RollbackLocked();
+                return Error{ErrorCode::OutOfMemory, "BundleRuntime", "binding push"};
+            }
+        }
+        if (binder.finalize != nullptr) {
+            auto fin = binder.finalize(binder.context, *m_candidate);
+            if (!fin) {
+                RollbackLocked();
+                return fin.GetError();
+            }
+        }
+        m_bound = true;
+        m_binding = false;
+        return {};
+    }
+
+    [[nodiscard]] Result<void> AtomicCommit() noexcept {
+        if (!m_candidate || !m_bound || m_binding) {
+            return Error{ErrorCode::InvalidState, "BundleRuntime", "no bound candidate"};
+        }
+        m_active = std::move(m_candidate);
+        m_bound = false;
+        return {};
+    }
+
+    [[nodiscard]] Result<void> Complete(LoadTicket ticket, Span<const uint8_t> bytes) noexcept {
+        if (m_active && ticket.domain == m_active->Assets().Identity()) {
+            return m_active->Assets().Complete(ticket, bytes);
+        }
+        return Error{ErrorCode::StaleLease, "BundleRuntime", "retired mount"};
+    }
+
+    void Rollback() noexcept {
+        if (!m_binding) {
+            m_candidate.Reset();
+            m_bound = false;
+        }
+    }
+
+private:
+    void RollbackLocked() noexcept {
+        m_candidate.Reset();
+        m_bound = false;
+        m_binding = false;
+    }
+
+    AllocatorContext m_allocator;
+    uint64_t m_session = 0;
+    uint64_t m_nextEpoch = 0;
+    Unique<Mount> m_active;
+    Unique<Mount> m_candidate;
+    bool m_bound = false;
+    bool m_binding = false;
+};
 
 // Failure injection modes for BundleBinder
 enum class BindFaultMode : uint8_t {

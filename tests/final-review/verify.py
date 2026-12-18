@@ -22,7 +22,9 @@ DEFAULT_TC = TEMP / "TASK-008-03/toolchain"
 COMBINED_DIR = TEMP / "M0-WEBGL-COMBINED"
 COMBINED_JOINED_SEAL = "61f1da3861cd7be4b611b16e399019c541bed425c0ba56a1e51e08c597197812"
 COMBINED_ACTIVE_SEAL = "2163233110ba73e1da70dfd204e987674d82f6197306e3ddda930490dddfb175"
-COMBINED_ACTIVE_SEALS = {
+# The historical joined experiment and today's standalone swap have separate seals.
+C41_SWAP_SEAL = "c059816273673753214ffb74db7b8a51825b39c7bed68456a8ed71305f6943fa"
+C41_HISTORICAL_SEALS = {
     COMBINED_ACTIVE_SEAL,
     "fd1bc7c99f41c14e0354849f922c84e9aeda052d5debcfa1d0ec57a4eb783621",
 }
@@ -156,7 +158,7 @@ OUTSIDE_BATCH_CLASSIFICATION = {
     ),
     "tools/asset_baker/verify.py": (
         "covered_by_parent_suite",
-        "covered by bundle and export suites",
+        "covered by data01_cook_runtime and export suites",
     ),
     "tools/binding_generator/verify_generated.py": (
         "covered_by_parent_suite",
@@ -167,6 +169,14 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "covered by shader_runtime",
     ),
     # External sealed archive / physical-device or open-defect gated harnesses:
+    "tests/asan_native/verify.py": (
+        "device_or_external_blocked",
+        "N02 independent Windows x64 MSVC ASan runner requires the native runtime, separate from mandatory Web sanitizers",
+    ),
+    "shells/windows_dx12/tests/verify_windows.py": (
+        "device_or_external_blocked",
+        "N02 Win32 interactive desktop and D3D12 hardware required for the window smoke test and DXGI probe",
+    ),
     "probes/combined/verify.py": (
         "device_or_external_blocked",
         "M0 joined WebGL2 shell generator tied to sealed external archive M0-WEBGL-COMBINED; audited by combined_shells()",
@@ -178,6 +188,11 @@ OUTSIDE_BATCH_CLASSIFICATION = {
     "probes/new-game/verify.py": (
         "device_or_external_blocked",
         "M0 SWAP-01..04 harness operating on sealed external archive M0-WEBGL-COMBINED; superseded in-batch by c41_swap",
+    ),
+    "tests/final-review/verify_inputs.py": (
+        "legacy_or_manual_probe",
+        "Manual post-archive source identity check across clean, Chrome and review batches. "
+        "The aggregator runs test_verify_inputs.py.",
     ),
     # Legacy M0 probes & on-demand deep hardening/stress suites (opt-in via --extra-suite):
     "probes/foundation/verify.py": (
@@ -252,6 +267,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
         "legacy_or_manual_probe",
         "On-demand UI model/binding and layout hardening suite (opt-in via --extra-suite)",
     ),
+    "tests/industrial_budget/verify.py": (
+        "legacy_or_manual_probe",
+        "Offline industrial budget diagnostics suite (TASK-009-04-prep; never changes performance gate, opt-in via --extra-suite)",
+    ),
     "tests/job_stress/verify.py": (
         "legacy_or_manual_probe",
         "On-demand 500-round multi-core job barrier stress suite (opt-in via --extra-suite)",
@@ -267,6 +286,10 @@ OUTSIDE_BATCH_CLASSIFICATION = {
     "tests/scene_stress/verify.py": (
         "legacy_or_manual_probe",
         "On-demand multi-world 50K scene stress suite (opt-in via --extra-suite)",
+    ),
+    "tests/reload_dascript/verify_world_bridge.py": (
+        "legacy_or_manual_probe",
+        "Standalone G14 / WP-12 WorldCtx parity and sanitizer checks, run separately from reload_dascript",
     ),
     "tests/shader_stress/verify.py": (
         "legacy_or_manual_probe",
@@ -447,6 +470,53 @@ def save(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
+VENDOR_LOCK = "vendor-lock.json"
+
+
+def vendor_record(out):
+    """Only use the local reader, never Python code from an untrusted archive."""
+    path = out / VENDOR_LOCK
+    require(path.resolve() == out.resolve() / VENDOR_LOCK, "redirected vendor lock")
+    reader = runpy.run_path(str(ROOT / "scripts/nova_vendor_lock.py"))
+    return dict(path=VENDOR_LOCK, sha256=digest(path), pins=reader["load_vendor_lock"](path))
+
+
+def freeze_vendor_lock(out, source, env):
+    (out / VENDOR_LOCK).write_bytes(source.read_bytes())
+    record = vendor_record(out)
+    cache = env.get("NOVA_DAS_CACHE_DIR") or env.get("NOVA_DAS_CACHE")
+    require(cache, "--vendor-lock requires NOVA_DAS_CACHE_DIR or NOVA_DAS_CACHE")
+    root = Path(cache).resolve()
+    restore = Path(env.get("NOVA_RESTORE_CACHE_DIR") or root / "restore").resolve()
+    reader = runpy.run_path(str(ROOT / "scripts/nova_vendor_lock.py"))
+    require(reader["verify_vendor_lock"](out / VENDOR_LOCK, root, restore) == record["pins"],
+            "vendor lock changed while freezing")
+    env.update(NOVA_VENDOR_LOCK=str(out / VENDOR_LOCK), NOVA_DAS_CACHE=str(root),
+               NOVA_DAS_CACHE_DIR=str(root), NOVA_RESTORE_CACHE_DIR=str(restore))
+    inputs = read(out / "inputs.json")
+    save(out / "inputs.json", dict(inputs, vendor_lock=record))
+    return record
+
+
+def check_budget_lock(out, command, metrics):
+    plan = read(out / "plan.json")
+    args = command.get("argv", [])
+    deps = metrics.get("dependencies", {})
+    mode = deps.get("archivePinMode", "")
+    if "vendor_lock" not in plan:
+        require(not mode.startswith("vendor-lock:") and "--vendor-lock" not in args,
+                "unrecorded vendor lock")
+        return
+    # Evaluate the original command relative to its output, so moving a batch is safe.
+    target = Path(args[args.index("--output") + 1])
+    require(args.count("--vendor-lock") == 1 and args[-2] == "--vendor-lock"
+            and Path(args[-1]) == target.parents[1] / VENDOR_LOCK
+            and "--rebuild-vendor" not in args, "wrong vendor lock command")
+    require(mode == f"vendor-lock:{VENDOR_LOCK}" and
+            all(deps.get(key) == value for key, value in plan["vendor_lock"]["pins"].items()),
+            "vendor lock disagrees with measured dependencies")
+
+
 def inventory(root):
     return {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*"))
             if p.is_file() and not set(p.relative_to(root).parts) & {".git", "__pycache__"}
@@ -454,24 +524,51 @@ def inventory(root):
 
 
 def environment():
+    inherited_cache = os.environ.get("NOVA_EM_CACHE_SEED", "").strip() or os.environ.get("EM_CACHE", "").strip()
+    inherited_cfg = os.environ.get("EM_CONFIG", "").strip()
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONUNBUFFERED="1",
                GIT_OPTIONAL_LOCKS="0", BINARYEN_CORES="3", CMAKE_BUILD_PARALLEL_LEVEL="4")
-    for key in ("EM_CACHE", "EMSDK", "EMSDK_NODE", "EMSDK_PYTHON", "CC", "CXX", "CMAKE_TOOLCHAIN_FILE"):
+    for key in ("EM_CACHE", "EM_FROZEN_CACHE", "EMSDK", "EMSDK_NODE", "CC", "CXX", "CMAKE_TOOLCHAIN_FILE"):
         env.pop(key, None)
     override = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
     root = Path(override).resolve() if override else DEFAULT_TC
     mirror = bool(override) or root.is_dir()
-    if not mirror:
-        root = Path("F:/")
-    em = root / ("emsdk/install/emscripten" if mirror else "emsdk/upstream/emscripten")
-    ninja = root if mirror else root / "ninja-win"
     if mirror:
+        em = root / "emsdk/install/emscripten"
+        if not (em / "em++.bat").is_file() and (root / "emsdk/upstream/emscripten/em++.bat").is_file():
+            em = root / "emsdk/upstream/emscripten"
+        ninja = root if (root / "ninja.exe").is_file() else (Path(shutil.which("ninja") or str(root / "ninja.exe")).resolve().parent)
         env["NOVA_TOOLCHAIN_ROOT"] = str(root)
+        cfg_path = root / "emsdk/.emscripten"
+        if cfg_path.is_file():
+            env["EM_CONFIG"] = str(cfg_path)
     else:
         env.pop("NOVA_TOOLCHAIN_ROOT", None)
-    env["EM_CONFIG"] = str(root / "emsdk/.emscripten")
-    for path in (em / "em++.bat", ninja / "ninja.exe", Path(env["EM_CONFIG"])):
+        em_which = shutil.which("em++")
+        ninja_which = shutil.which("ninja")
+        if em_which and ninja_which:
+            em = Path(em_which).resolve().parent
+            ninja = Path(ninja_which).resolve().parent
+            if inherited_cfg:
+                env["EM_CONFIG"] = inherited_cfg
+        else:
+            root = Path("F:/")
+            em = root / "emsdk/upstream/emscripten"
+            ninja = root / "ninja-win"
+            env["EM_CONFIG"] = str(root / "emsdk/.emscripten")
+    for path in (em / "em++.bat", ninja / "ninja.exe"):
         require(path.is_file(), f"missing toolchain input {path}")
+    if env.get("EM_CONFIG"):
+        require(Path(env["EM_CONFIG"]).is_file(), f"missing toolchain input {env['EM_CONFIG']}")
+    cache_seed = next(
+        (p for p in (
+            Path(inherited_cache).resolve() if inherited_cache else None,
+            em / "cache",
+        ) if p is not None and p.is_dir()),
+        None,
+    )
+    if cache_seed is not None:
+        env["NOVA_EM_CACHE_SEED"] = str(cache_seed)
     clean = [p for p in env["PATH"].split(os.pathsep) if p and not p.strip(' "').upper().startswith("F:")]
     prepend = [str(em), str(ninja), str(em.parent / "bin")]
     clean = [p for p in clean if "w64devkit" not in p.lower()]
@@ -515,19 +612,27 @@ def freeze(out, em, ninja):
     return src, frozen, batch
 
 
-def command(folder, name, argv, cwd, env):
+def command(folder, name, argv, cwd, env, timeout=1800):
     log = folder / (name + ".log")
     args = list(map(str, argv))
     started = time.monotonic()
+    timed_out = False
     with log.open("wb") as stream:
         try:
             rc = subprocess.run(args, cwd=cwd, env=env, shell=False, stdout=stream,
-                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            stream.write(f"\nCOMMAND TIMEOUT after {timeout}s\n".encode())
+            timed_out = True
+            rc = None
         except OSError as error:
             stream.write(str(error).encode())
             rc = None
-    return dict(step=name, argv=args, cwd=str(cwd), exit_code=rc, seconds=round(time.monotonic() - started, 3),
-                log=log.relative_to(folder.parent).as_posix(), sha256=digest(log))
+    result = dict(step=name, argv=args, cwd=str(cwd), exit_code=rc, seconds=round(time.monotonic() - started, 3),
+                  log=log.relative_to(folder.parent).as_posix(), sha256=digest(log))
+    if timed_out:
+        result["timed_out"] = True
+    return result
 
 
 def blind_counts(plan, rows):
@@ -699,9 +804,11 @@ def web_delivery(log):
 
 
 WINDOW_PROFILES = {"wasm": "none", "wasm_asan": "address", "wasm_ubsan": "undefined"}
+WINDOW_CASES = tuple(f"PASS WSTACK-{i:02} " for i in range(1, 18))
 
 
 def window_metrics(data, log):
+    suites = f"{len(WINDOW_CASES)}/{len(WINDOW_CASES)}"
     targets = data.get("targets", {})
     require(data.get("crossTargetParity") is True and set(targets) == set(WINDOW_PROFILES),
             "ui_window_stack requires exactly WASM Release, ASan and UBSan")
@@ -717,7 +824,7 @@ def window_metrics(data, log):
         row = targets[name]
         lines = row.get("outputLines", [])
         perf = row.get("perfMetrics")
-        require(row.get("sanitizer") == sanitizer and row.get("suites") == "13/13"
+        require(row.get("sanitizer") == sanitizer and row.get("suites") == suites
                 and type(row.get("checks")) is int and row.get("checks", 0) > 0
                 and row.get("failures") == row.get("leaks") == 0
                 and row.get("allocs") == row.get("deallocs") and row.get("allocs", 0) > 0
@@ -727,15 +834,16 @@ def window_metrics(data, log):
                 and type(perf.get("stack_bytes")) is int and perf.get("stack_bytes") == 65536
                 and re.fullmatch("[0-9a-f]{16}", row.get("overallFingerprint", "")),
                 f"ui_window_stack {name} missing checks, 64 KiB stack, symbols or clean allocation result")
-        summary = (f"suites=13/13 checks={row['checks']} failures=0 allocs={row['allocs']}/{row['deallocs']} "
+        summary = (f"suites={suites} checks={row['checks']} failures=0 allocs={row['allocs']}/{row['deallocs']} "
                    f"leaks=0 overall_fp={row['overallFingerprint']}")
         require(isinstance(lines, list), f"ui_window_stack {name} outputLines must be a list")
         perf_lines = [line for line in lines if line.startswith("PERF_METRIC ")]
         det_lines = deterministic_lines(lines)
         require(len(perf_lines) == 1 and "stack_bytes=65536" in perf_lines[0].split()
                 and det_lines == base_det
-                and all(any(line.startswith(f"PASS WSTACK-{i:02} ") for line in det_lines) for i in range(1, 14))
-                and f"UI_WINDOW_STACK_TESTS {summary}" in det_lines
+                and len(det_lines) == len(WINDOW_CASES) + 1
+                and all(line.startswith(prefix) for line, prefix in zip(det_lines, WINDOW_CASES))
+                and det_lines[-1] == f"UI_WINDOW_STACK_TESTS {summary}"
                 and f"ALL CHECKS PASSED: targets=3(wasm,wasm_asan,wasm_ubsan) {summary} parity=100%" in log.splitlines(),
                 f"ui_window_stack {name} output, 64 KiB stack or fingerprint mismatch")
     return data
@@ -945,8 +1053,12 @@ def suite_metrics(name, folder, track=Path):
                 and all(set(data["deterministic_results"][p]) == {"wasm"} for p in data["profiles"]), "DIAG evidence")
     elif name == "export":
         c = data["releaseChecklistSummary"]
-        require(data["status"] == "PASS" and data["exportedTargets"] == ["web", "macos", "ios", "android", "headless"] and
-                c["approvedCount"] == 0 and c["targetCount"] == 6, "release denominator")
+        require(data["status"] == "PASS" and
+                data["exportedTargets"] == ["web", "macos", "ios", "windows", "android", "headless"] and
+                data["signedTemplates"] == ["web/WebGL2", "macos/Metal", "ios/Metal", "windows/D3D12",
+                                            "android/Vulkan", "android/GLES3", "headless/None"] and
+                c == dict(approvedCount=0, blockedCount=1, targetCount=8, uncertifiedCount=7),
+                "release denominator")
     return data
 
 
@@ -1037,6 +1149,8 @@ def verify_evidence(folder, row, evidence_files=None):
                 if digest(track(folder / "run/summary.json")) != row["summary_sha256"]:
                     return False
             metrics = suite_metrics(name, folder, track)
+            if name == "wasm_budget_2d":
+                check_budget_lock(folder.parent, row["commands"][0], metrics)
         return metrics == row["metrics"]
     except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError, ET.ParseError):
         return False
@@ -1052,8 +1166,13 @@ def execute(name, src, out, revision, batch_id, base, em, suites=None):
     try:
         if name in WASM_SUITES:
             cache = out / "cache" / name
-            shutil.copytree(em / "cache", cache, ignore=shutil.ignore_patterns("build", "*.lock"))
+            seed_cache = Path(env["NOVA_EM_CACHE_SEED"]) if env.get("NOVA_EM_CACHE_SEED") else (em / "cache")
+            if seed_cache.is_dir():
+                shutil.copytree(seed_cache, cache, ignore=shutil.ignore_patterns("build", "*.lock"))
+            else:
+                cache.mkdir(parents=True, exist_ok=True)
             env["EM_CACHE"] = str(cache)
+            env.pop("EM_FROZEN_CACHE", None)
         if name in PROFILES:
             commands = profile_commands(name, src, folder, em)
         elif name in GATES:
@@ -1064,6 +1183,8 @@ def execute(name, src, out, revision, batch_id, base, em, suites=None):
             args = ["--out", target_out] if name == "runtime_2d" else ["--output", target_out]
             if name == "web_host":
                 args = ["--compiled", "--chrome", chrome, "--output", target_out]
+            if name == "wasm_budget_2d" and env.get("NOVA_VENDOR_LOCK"):
+                args.extend(["--vendor-lock", env["NOVA_VENDOR_LOCK"]])
             entry = src / active[name]
             if name in ("rhi_gles3", "vulkan_android"):
                 entry = src / "tests/final-review/android_ndk.py"
@@ -1134,11 +1255,13 @@ def historical_modules(src):
     return rows
 
 
-def validate_c41(data):
+def validate_c41(data, *, historical=False):
     v = data["validation"]
-    require(data["status"] == "PASS" and data["sealSha256"] in COMBINED_ACTIVE_SEALS
-            and data["sealedByteIdenticalPrePost"] is True and data["c41BrotliBytes"] == 800885
-            and data["c41RawBytes"] == 5497916, "C41 sealed shell mismatch")
+    sealed = (data["sealSha256"] in C41_HISTORICAL_SEALS if historical
+              else data["sealSha256"] == C41_SWAP_SEAL)
+    sizes = (5497916, 800885) if historical else (5497958, 803454)
+    require(data["status"] == "PASS" and sealed and data["sealedByteIdenticalPrePost"] is True
+            and (data["c41RawBytes"], data["c41BrotliBytes"]) == sizes, "C41 sealed shell mismatch")
     require(v["instances"] == v["pageLoadCount"] == 1 and v["requestCounts"]["C41.wasm"] == 1
             and v["requestCounts"]["A.nvprog"] == 2 and v["requestCounts"]["B.nvprog"] == 1
             and [row["rc"] for row in v["loadResults"]] == [0, -66, -60, -65, -67, 0, 0]
@@ -1159,7 +1282,7 @@ def c41_evidence(combined, current, archive=TEMP / "c41_swap/summary.json"):
         result["sha256"] = digest(archive)
         require(result["sha256"] == "754c7c39d20893b497283a758927c132b779ca2094f6dfe8259431fc44481254",
                 "standalone C41 historical summary changed")
-        validate_c41(read(archive))
+        validate_c41(read(archive), historical=True)
         result["history"] = "pass_chrome_only"
     except (OSError, KeyError, TypeError, ValueError) as error:
         result["error"] = str(error)
@@ -1546,6 +1669,13 @@ def markdown(report):
         lines += ["", "## Archive readback", "",
                   f"Keep budget_audit.json and all {len(report['evidence_files'])} relative paths in "
                   f"its evidence_files SHA-256 manifest. Invalid evidence: {report['invalid_evidence']}."]
+        if readback := report.get("archive_readback"):
+            status = "PASS" if readback.get("ok") else f"FAIL ({readback.get('error', 'unknown')})"
+            lines.append(f"Post-run archive readback: `{status}` "
+                         f"(verified={readback.get('verified', 0)}, files={readback.get('files', 0)}).")
+        if pruned := report.get("archive_pruned"):
+            lines.append(f"Pruned unreferenced artifacts: removed {pruned.get('removed_files', 0)} files "
+                         f"and {pruned.get('removed_dirs', 0)} directories; kept all {pruned.get('kept_files', 0)} protected paths.")
     scope = audit["suite_inventory"]
     if ci := audit.get("ci"):
         lines += ["", "## Local checks (inventory only)", "",
@@ -1681,7 +1811,87 @@ def archive_inputs(out):
         path = out / name
         require(path.resolve().parent == out.resolve(), f"external archive input: {name}")
         files[name] = digest(path)
+    plan, inputs = read(out / "plan.json"), read(out / "inputs.json")
+    if "vendor_lock" in plan or "vendor_lock" in inputs or (out / VENDOR_LOCK).exists():
+        record = vendor_record(out)
+        require(plan.get("vendor_lock") == inputs.get("vendor_lock") == record
+                and "wasm_budget_2d" in plan["expected"], "vendor lock mismatch")
+        files[VENDOR_LOCK] = record["sha256"]
     return files
+
+
+def protected_archive_paths(out, report):
+    """Return all relative archive paths that post-run cleanup must never delete."""
+    root = Path(out).resolve()
+    recorded = report.get("evidence_files")
+    require(isinstance(recorded, dict) and recorded, "evidence_files manifest absent or empty")
+    require("inputs.json" in recorded and "plan.json" in recorded,
+            "evidence_files manifest missing inputs.json or plan.json")
+    protected = {"budget_audit.json", "budget_audit.md"}
+    for rel, expected_sha in recorded.items():
+        require(isinstance(rel, str) and rel and "\\" not in rel
+                and not Path(rel).is_absolute()
+                and ".." not in Path(rel).parts
+                and Path(rel).as_posix() == rel,
+                f"invalid evidence path: {rel}")
+        require(isinstance(expected_sha, str) and re.fullmatch("[0-9a-f]{64}", expected_sha),
+                f"invalid evidence digest for {rel}")
+        candidate = root / rel
+        require(candidate.resolve() == root / rel and candidate.resolve().is_relative_to(root),
+                f"external or redirected evidence path: {rel}")
+        protected.add(rel)
+    return protected
+
+
+def prune_unreferenced_artifacts(out, report):
+    """Remove only scratch files not referenced by budget_audit.json; never delete checked artifacts."""
+    root = Path(out).resolve()
+    protected = protected_archive_paths(root, report)
+    recorded = report["evidence_files"]
+    # Pre-flight: refuse cleanup if any referenced artifact is already missing or mutated.
+    for rel, expected_sha in sorted(recorded.items()):
+        path = root / rel
+        require(path.is_file() and not path.is_symlink() and path.resolve() == path,
+                f"missing or redirected protected artifact before cleanup: {rel}")
+        require(digest(path) == expected_sha,
+                f"protected artifact digest mismatch before cleanup: {rel}")
+    # A partial manifest can have entirely valid hashes. Recompute the complete
+    # evidence set before deleting anything, including files omitted by mistake.
+    verify_archive_readback(root)
+    require(read(root / "budget_audit.json")["evidence_files"] == recorded,
+            "cleanup manifest differs from archived evidence")
+    # os.walk(followlinks=False) may still descend into Windows junctions.
+    # Validate every directory before starting the bottom-up deletion pass.
+    directories = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current = Path(dirpath)
+        for name in dirnames:
+            sub = current / name
+            require(not sub.is_symlink() and sub.resolve() == sub,
+                    f"redirected scratch directory before cleanup: {sub}")
+        directories.append((current, filenames))
+    removed_files = 0
+    removed_dirs = 0
+    for current, filenames in reversed(directories):
+        require(current.resolve() == current, f"redirected scratch directory during cleanup: {current}")
+        for name in filenames:
+            path = current / name
+            rel = path.relative_to(root).as_posix()
+            if rel in protected:
+                continue
+            path.unlink()
+            removed_files += 1
+        if current != root and not any(current.iterdir()):
+            current.rmdir()
+            removed_dirs += 1
+    # Post-flight: prove every referenced artifact survives intact and full archive readback passes.
+    for rel, expected_sha in sorted(recorded.items()):
+        path = root / rel
+        require(path.is_file() and digest(path) == expected_sha,
+                f"protected artifact lost during cleanup: {rel}")
+    readback = verify_archive_readback(root)
+    return dict(kept_files=len(protected), removed_files=removed_files, removed_dirs=removed_dirs,
+                verified=readback["verified"], files=readback["files"])
 
 
 def verify_archive_readback(directory):
@@ -1722,6 +1932,12 @@ def verify_archive_readback(directory):
             (unchecked if path.is_file() else missing).append(key)
         raise ValueError(f"batch_gate={ok}, invalid={failed}, missing={missing}, changed={changed}, "
                          f"unchecked={unchecked}, unlisted={sorted(files.keys() - recorded.keys())}")
+    # Validate all recorded evidence_files entries are strictly local relative paths with valid digests.
+    protected_archive_paths(out, report)
+    if report.get("product_release_gate") == "approved" or report.get("gates", {}).get("product_release_gate") == "approved":
+        rechecked = evaluate_gates(True, audit, gate_mode="release", inventory_only=False)
+        require(rechecked["product_release_gate"] == "approved" and rechecked["exit_code"] == EXIT_OK,
+                "tampered product_release_gate approval in archive")
     require(report["engineering_regression_gate"] == "pass" and not report.get("invalid_evidence")
             and audit["ci"]["tier_plan"] == standard_plan
             and all(r["sha256"] and frozen.get(r["path"]) == r["sha256"]
@@ -1739,17 +1955,22 @@ def main():
                              help="Read back all recorded engineering evidence without running suites")
     parser.add_argument("--tier", choices=TIER_CHOICES,
                         help="CI execution tier filter: pr, nightly, release, or all (default: all)")
+    parser.add_argument("--vendor-lock", type=Path,
+                        help="Freeze five daScript SHA-256 pins for a run including wasm_budget_2d")
     parser.add_argument("--gate-mode", choices=GATE_MODES, default="engineering",
                         help="Gate exit semantics: engineering (exit 0 on engineering pass while marking product_release_gate=BLOCKED) "
                              "or release (fail-closed exit 2 whenever product_release_gate != approved)")
     parser.add_argument("--include-reserved", action="store_true",
                         help="Include future reserved suites. GPU and AOT checks now run by default.")
     parser.add_argument("--inventory-only", action="store_true", help="Audit source inventory without executing suites or reading external archives")
+    parser.add_argument("--prune-unreferenced", action="store_true",
+                        help="After a passing engineering run, safely remove unreferenced scratch files while preserving every path in evidence_files")
     parser.add_argument("--extra-suite", action="append", default=[],
                         help="Register an additional verified suite as name=relative/verify.py")
     args = parser.parse_args()
     if args.verify_archive is not None:
-        if args.inventory_only or args.include_reserved or args.extra_suite or args.gate_mode != "engineering":
+        if (args.inventory_only or args.include_reserved or args.extra_suite or args.vendor_lock
+                or args.prune_unreferenced or args.gate_mode != "engineering"):
             parser.error("--verify-archive is a standalone engineering readback")
         try:
             summary = verify_archive_readback(args.verify_archive)
@@ -1759,10 +1980,18 @@ def main():
             return EXIT_ENGINEERING_FAIL
         print("Archive readback PASS", summary)
         return EXIT_OK
+    if args.inventory_only and args.prune_unreferenced:
+        parser.error("--prune-unreferenced cannot be combined with --inventory-only")
     args.tier = args.tier or "all"
+    if args.vendor_lock:
+        if args.inventory_only or not tier_includes(args.tier, SUITE_TIERS["wasm_budget_2d"]):
+            parser.error("--vendor-lock requires a run including wasm_budget_2d")
+        if os.environ.get("NOVA_ALLOW_CUSTOM_DAS_ARCHIVES", "").strip() == "1":
+            parser.error("--vendor-lock cannot be used with NOVA_ALLOW_CUSTOM_DAS_ARCHIVES=1")
     out = args.output.resolve()
-    if out.is_relative_to(ROOT) or out.is_relative_to(ROOT.parent) or ROOT.is_relative_to(out):
-        parser.error(f"output directory must be outside repository parent {ROOT.parent}: {out}")
+    repo = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    if out.is_relative_to(repo) or repo.is_relative_to(out):
+        parser.error(f"output directory must be outside repository {repo}: {out}")
     if out.exists() and any(out.iterdir()):
         parser.error("refusing to overwrite a prior batch; choose a new directory")
     out.mkdir(parents=True, exist_ok=True)
@@ -1793,6 +2022,7 @@ def main():
               audit["c41_swap"], f"exit_code={gate['exit_code']}")
         return gate["exit_code"]
     env, em, ninja = environment()
+    env.pop("NOVA_VENDOR_LOCK", None)  # Only an explicit, frozen lock may override historical pins.
     src, frozen, revision = freeze(out, em, ninja)
     print("Frozen", revision, flush=True)
     active_suites = resolve_active_suites(src, args.include_reserved, args.extra_suite, tier=args.tier)
@@ -1802,8 +2032,14 @@ def main():
     extra_serial = [name for name in active_suites if name not in SUITES]
     names = [*active_gates, *active_suites, *active_profiles]
     batch_id = uuid.uuid4().hex
-    save(out / "plan.json", dict(revision=revision, batch_id=batch_id, tier=args.tier, gate_mode=args.gate_mode,
-                                 tier_plan=tplan, expected=names, reserved=sorted(RESERVED_SUITES), extra=extra_serial))
+    plan = dict(revision=revision, batch_id=batch_id, tier=args.tier, gate_mode=args.gate_mode,
+                tier_plan=tplan, expected=names, reserved=sorted(RESERVED_SUITES), extra=extra_serial)
+    if args.vendor_lock:
+        try:
+            plan["vendor_lock"] = freeze_vendor_lock(out, args.vendor_lock, env)
+        except (OSError, ValueError) as error:
+            parser.error(f"invalid vendor lock: {error}")
+    save(out / "plan.json", plan)
 
     def run(name):
         return execute(name, src, out, revision, batch_id, env, em, active_suites)
@@ -1840,6 +2076,24 @@ def main():
                   status=gate["product_release_gate"])
     save(out / "budget_audit.json", report)
     (out / "budget_audit.md").write_text(markdown(report), encoding="utf-8")
+    if ok:
+        try:
+            if args.prune_unreferenced:
+                report["archive_pruned"] = prune_unreferenced_artifacts(out, report)
+            readback = verify_archive_readback(out)
+            report["archive_readback"] = dict(ok=True, **readback)
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, ET.ParseError) as error:
+            ok = False
+            gate = evaluate_gates(False, audit, gate_mode=args.gate_mode, inventory_only=False)
+            report.update(
+                archive_readback=dict(ok=False, error=f"{type(error).__name__}: {error}"),
+                engineering_regression_gate=gate["engineering_regression_gate"],
+                product_release_gate=gate["product_release_gate"],
+                gates=gate, exit_code=gate["exit_code"],
+                local_regression="fail", status=gate["product_release_gate"],
+            )
+        save(out / "budget_audit.json", report)
+        (out / "budget_audit.md").write_text(markdown(report), encoding="utf-8")
     print(f"gate_mode={args.gate_mode} engineering_regression_gate={gate['engineering_regression_gate'].upper()} "
           f"product_release_gate={gate['product_release_gate'].upper()} "
           f"blockers={gate['release_blocker_count']} exit_code={gate['exit_code']} "

@@ -3,6 +3,8 @@
 #include "device/device.hpp"
 #include "device/handles.hpp"
 #include "device/rhi_types.hpp"
+#include "memory/allocator.hpp"
+#include "sequence/array.hpp"
 #include "sequence/error.hpp"
 
 namespace nova::render {
@@ -13,7 +15,73 @@ struct RenderTargetDesc {
     bool hasDepth = true;
     rhi::Format depthFormat = rhi::Format::D32Float;
     rhi::u32 sampleCount = 1;
+
+    [[nodiscard]] bool operator==(const RenderTargetDesc& other) const noexcept {
+        return extent.width == other.extent.width && extent.height == other.extent.height &&
+               colorFormat == other.colorFormat && hasDepth == other.hasDepth &&
+               (!hasDepth || depthFormat == other.depthFormat) && sampleCount == other.sampleCount;
+    }
+    [[nodiscard]] bool operator!=(const RenderTargetDesc& other) const noexcept { return !(*this == other); }
 };
+
+enum class OutputTargetRoute : rhi::u8 {
+    SuspendedZeroArea = 0,
+    DirectDefaultFramebuffer = 1,
+    ManagedOffscreenTarget = 2,
+};
+
+[[nodiscard]] const char* OutputTargetRouteName(OutputTargetRoute route) noexcept;
+
+enum class DirectOutputBlocker : rhi::u32 {
+    None = 0u,
+    ZeroExtent = 1u << 0,
+    DirectOutputDisabled = 1u << 1,
+    SurfaceUnavailable = 1u << 2,
+    RequiresPostProcess = 1u << 3,
+    RequiresIntermediateSample = 1u << 4,
+    RequiresResolutionScaling = 1u << 5,
+    RequiresColorConversion = 1u << 6,
+    RequiresReadback = 1u << 7,
+    RequiresRollbackIsolation = 1u << 8,
+    HostBlitActive = 1u << 9,
+    SampleCountMismatch = 1u << 10,
+};
+
+[[nodiscard]] constexpr DirectOutputBlocker operator|(DirectOutputBlocker a, DirectOutputBlocker b) noexcept {
+    return static_cast<DirectOutputBlocker>(static_cast<rhi::u32>(a) | static_cast<rhi::u32>(b));
+}
+[[nodiscard]] constexpr DirectOutputBlocker operator&(DirectOutputBlocker a, DirectOutputBlocker b) noexcept {
+    return static_cast<DirectOutputBlocker>(static_cast<rhi::u32>(a) & static_cast<rhi::u32>(b));
+}
+[[nodiscard]] constexpr bool HasDirectOutputBlocker(DirectOutputBlocker set, DirectOutputBlocker flag) noexcept {
+    return (static_cast<rhi::u32>(set) & static_cast<rhi::u32>(flag)) != 0u;
+}
+[[nodiscard]] const char* PrimaryDirectOutputBlockerName(DirectOutputBlocker blockers) noexcept;
+
+struct OutputTargetRequest {
+    rhi::Extent2D surfaceExtent{0, 0};
+    rhi::Extent2D renderExtent{0, 0};
+    rhi::u32 targetSampleCount = 1;
+    rhi::u32 surfaceSampleCount = 1;
+    bool allowDirectDefaultFramebuffer = false;
+    bool surfaceAvailable = true;
+    bool hasPostProcess = false;
+    bool requiresIntermediateSample = false;
+    bool requiresColorConversion = false;
+    bool hasReadback = false;
+    bool requiresRollbackIsolation = false;
+    bool hostBlitActive = false;
+};
+
+struct OutputTargetDecision {
+    OutputTargetRoute route = OutputTargetRoute::ManagedOffscreenTarget;
+    DirectOutputBlocker blockers = DirectOutputBlocker::None;
+    bool singlePresenterConfirmed = true;
+};
+
+// Selects between zero-area pause, safe direct FBO 0 output, or managed offscreen target
+// + single final present (RFC-0013 §04 / §07). Never allows dual presenters when hostBlitActive.
+[[nodiscard]] OutputTargetDecision SelectOutputTargetRoute(const OutputTargetRequest& request) noexcept;
 
 // Owns a color texture (and optional depth texture) plus their default views.
 class RenderTarget {
@@ -39,6 +107,7 @@ public:
     [[nodiscard]] rhi::TextureHandle DepthTexture() const noexcept { return m_depth; }
     [[nodiscard]] rhi::TextureViewHandle DepthView() const noexcept { return m_depthView; }
     [[nodiscard]] rhi::u64 Generation() const noexcept { return m_generation; }
+    [[nodiscard]] rhi::u64 EstimatedBytes() const noexcept;
 
 private:
     void ResetFields() noexcept;
@@ -53,6 +122,59 @@ private:
     rhi::u32 m_sampleCount = 1;
     rhi::u64 m_generation = 0;
     bool m_hasDepth = false;
+};
+
+// Graph-owned pool for transient offscreen targets (RFC-0013 §03 / Renderer2D §4).
+// Matches exact target descriptions and requires same-epoch GPU fence completion
+// via device.IsComplete(token) before reusing a released entry (never infers
+// completion from idle frame count).
+class TransientRenderTargetPool {
+public:
+    TransientRenderTargetPool() noexcept = default;
+    ~TransientRenderTargetPool() = default;
+    TransientRenderTargetPool(const TransientRenderTargetPool&) = delete;
+    TransientRenderTargetPool& operator=(const TransientRenderTargetPool&) = delete;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, rhi::u32 maxEntries = 16u,
+                                          rhi::u64 maxResidentBytes = UINT64_C(64) * 1024u * 1024u) noexcept;
+    [[nodiscard]] Result<rhi::u32> Acquire(rhi::IDevice& device, const RenderTargetDesc& desc) noexcept;
+    [[nodiscard]] Result<void> Release(rhi::u32 entryIndex, rhi::SubmissionToken retireToken) noexcept;
+    [[nodiscard]] Result<void> ReclaimCompleted(rhi::IDevice& device, rhi::u64 targetMaxResidentBytes = 0u) noexcept;
+    [[nodiscard]] Result<void> Reset(rhi::IDevice& device) noexcept;
+
+    [[nodiscard]] const RenderTarget* TryGet(rhi::u32 entryIndex) const noexcept;
+    [[nodiscard]] RenderTarget* TryGet(rhi::u32 entryIndex) noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] rhi::u32 EntryCount() const noexcept { return static_cast<rhi::u32>(m_entries.Size()); }
+    [[nodiscard]] rhi::u32 ActiveCount() const noexcept { return m_activeCount; }
+    [[nodiscard]] rhi::u64 ResidentBytes() const noexcept { return m_residentBytes; }
+    [[nodiscard]] rhi::u64 ActiveBytes() const noexcept { return m_activeBytes; }
+    [[nodiscard]] rhi::u64 PeakConcurrentBytes() const noexcept { return m_peakConcurrentBytes; }
+    [[nodiscard]] rhi::u64 AcquireHits() const noexcept { return m_acquireHits; }
+    [[nodiscard]] rhi::u64 AcquireMisses() const noexcept { return m_acquireMisses; }
+
+private:
+    struct PoolEntry {
+        RenderTarget target;
+        RenderTargetDesc desc{};
+        rhi::u32 deviceEpoch = 0;
+        rhi::u64 estimatedBytes = 0;
+        rhi::SubmissionToken retireToken{};
+        bool inUse = false;
+        bool hasRetireToken = false;
+    };
+
+    AllocatorContext m_allocator{};
+    Array<PoolEntry> m_entries;
+    rhi::u32 m_maxEntries = 16u;
+    rhi::u64 m_maxResidentBytes = UINT64_C(64) * 1024u * 1024u;
+    rhi::u32 m_activeCount = 0;
+    rhi::u64 m_residentBytes = 0;
+    rhi::u64 m_activeBytes = 0;
+    rhi::u64 m_peakConcurrentBytes = 0;
+    rhi::u64 m_acquireHits = 0;
+    rhi::u64 m_acquireMisses = 0;
+    bool m_initialized = false;
 };
 
 // Window/main render-target lifecycle: resizing creates a new pair of targets,

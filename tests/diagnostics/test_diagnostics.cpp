@@ -715,16 +715,82 @@ void TestDiag05LogRedactionFailureCaptureAndCrashMarker() {
                      "Timeout loading C:\\Users\\Alice\\profile.json Bearer jwt_secret_1",
                      Span<const LogField>(fields, 3), 1200u, 25u, 40u),
           "DIAG-05 emits after rate-limit window rolls over");
-    const LogRecord* latest = logger.RecordAt(logger.RecordCount() - 1u);
-    Check(latest != nullptr && latest->suppressedSinceLastEmit == 7u,
+    const Optional<LogRecord> latest = logger.RecordAt(logger.RecordCount() - 1u);
+    Check(latest.HasValue() && latest.Value().suppressedSinceLastEmit == 7u,
           "DIAG-05 reports suppressed count on rollover");
-    const StringView logLine(latest->serializedLine);
+    const StringView logLine(latest.HasValue() ? latest.Value().serializedLine : "");
     Check(!ContainsSubstring(logLine, "secret player chat text") && !ContainsSubstring(logLine, "5500-0000") &&
                   !ContainsSubstring(logLine, "never_persist_me") && !ContainsSubstring(logLine, "Alice") &&
                   !ContainsSubstring(logLine, "jwt_secret_1"),
           "DIAG-05 serialized structured log line contains zero sensitive data");
     Check(ContainsSubstring(logLine, "loc=ui.err.asset_timeout"),
           "DIAG-05 error code and localization key separated cleanly");
+
+    // RecordAt snapshot independence (race-free by-value copy) + custom sink + reentrancy + Web dev-console gating.
+    {
+        struct SinkCapture {
+            StructuredLogger* logger = nullptr;
+            uint32_t calls = 0u;
+            bool reenter = false;
+            bool reentrantReadOk = false;
+            char lastLine[512]{};
+        };
+        const auto onSink = [](void* user, const LogRecord& rec) noexcept {
+            auto* cap = static_cast<SinkCapture*>(user);
+            ++cap->calls;
+            memcpy(cap->lastLine, rec.serializedLine, sizeof(cap->lastLine));
+            if (cap->reenter && cap->logger != nullptr) {
+                cap->reenter = false;
+                const Optional<LogRecord> snap = cap->logger->RecordAt(cap->logger->RecordCount() - 1u);
+                cap->reentrantReadOk = snap.HasValue() && strcmp(snap.Value().category, rec.category) == 0;
+                cap->logger->SetSink(nullptr, nullptr);
+            }
+        };
+
+        logger.Reset();
+        logger.ConfigureRateLimit(RateLimitConfig{1000u, 1u});
+        const bool initialWebConsole = logger.IsWebConsoleSinkEnabled();
+#if NOVA_DIAG_IS_SHIPPING
+        Check(!initialWebConsole, "DIAG-05 Shipping keeps Web dev-console sink disabled");
+        logger.SetWebConsoleSinkEnabled(true);
+        Check(!logger.IsWebConsoleSinkEnabled(), "DIAG-05 Shipping refuses enabling Web dev-console sink");
+#else
+#    if defined(__EMSCRIPTEN__)
+        Check(initialWebConsole, "DIAG-05 Dev/Debug defaults Web dev-console sink enabled on Emscripten");
+#    else
+        (void)initialWebConsole;
+#    endif
+        logger.SetWebConsoleSinkEnabled(false);
+        Check(!logger.IsWebConsoleSinkEnabled(), "DIAG-05 Dev/Debug allows disabling Web dev-console sink");
+        logger.SetWebConsoleSinkEnabled(true);
+        Check(logger.IsWebConsoleSinkEnabled(), "DIAG-05 Dev/Debug allows re-enabling Web dev-console sink");
+        logger.SetWebConsoleSinkEnabled(false);
+#endif
+
+        SinkCapture sc{};
+        sc.logger = &logger;
+        sc.reenter = true;
+        logger.SetSink(onSink, &sc);
+        Check(logger.Log(LogLevel::Warn, "SinkCat", ErrorCode::IOError, "loc.sink",
+                         "sink token=SECRET_SINK_999", {}, 100u, 1u, 2u, 3u),
+              "DIAG-05 sink first emit succeeds");
+        Check(sc.calls == 1u && sc.reentrantReadOk && !ContainsSubstring(StringView(sc.lastLine), "SECRET_SINK_999"),
+              "DIAG-05 sink receives redacted record and supports deadlock-free reentrant RecordAt/SetSink");
+
+        // Detached sink is not called again; suppressed duplicates never invoke sink.
+        sc.calls = 0u;
+        logger.SetSink(onSink, &sc);
+        Check(!logger.Log(LogLevel::Warn, "SinkCat", ErrorCode::IOError, "loc.sink",
+                          "sink token=SECRET_SINK_999", {}, 150u, 2u, 3u, 3u),
+              "DIAG-05 suppressed duplicate rejected");
+        Check(sc.calls == 0u, "DIAG-05 suppressed duplicate never invokes sink");
+
+        const Optional<LogRecord> ownedCopy = logger.RecordAt(0u);
+        logger.Reset();
+        Check(ownedCopy.HasValue() && strcmp(ownedCopy.Value().category, "SinkCat") == 0,
+              "DIAG-05 RecordAt returns value snapshot unaffected by subsequent Reset");
+        logger.SetSink(nullptr, nullptr);
+    }
 
     // A severity change is a distinct event. Reconfiguration can unblock an event before rollover.
     logger.Reset();

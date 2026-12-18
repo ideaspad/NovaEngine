@@ -1,19 +1,32 @@
-"""End-to-end SL-01..05 acceptance using the installed SDK, with no mocked compilers."""
+"""G06 / SL-01..05 offline shader compiler, NVSH v1, and prewarm v2 acceptance verifier.
+
+Always verifies the full SHADER_PACKAGE.md v2 contract, NVSH v1 wire round-trip,
+single-image dual-sampler bindings, cross-profile isolation, determinism, zero host
+path leakage, fail-closed toolchain discovery, and reproducible positive & negative
+handoff samples. When real Slang + Vulkan SDK binaries are present, also runs full
+live SL-01..05 compilation, SPIRV-Cross translation, and glslangValidator linking.
+"""
 import argparse
 from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 from tempfile import mkdtemp
 
 sys.dont_write_bytecode = True
 from nova_shader.catalog import BASE, FAMILIES, catalog
 from nova_shader.compiler import Compiler, INDEX, bind_variant, load_variant, pipeline_remap
 from nova_shader.request import ROOT, Request, ShaderError, canonical, digest, normalize
+from nova_shader.samples import (
+    EXPECTED_DUAL_SAMPLER_MAPPING_SHA256,
+    EXPECTED_EMPTY_MAPPING_SHA256,
+    export_handoff_samples,
+)
 from nova_shader.toolchain import Toolchain
 
-DEFAULT = Path("C:/AA/.temp/NovaEngine/TASK-003-01/shader-compiler-20261215")
+DEFAULT = Path(tempfile.gettempdir()) / "nova-shader-compiler"
 
 
 def check(condition, message):
@@ -81,18 +94,55 @@ def verify_layout(products):
     check((push["offset"], push["size"], push["members"][1]["offset"]) == (16, 20, 32), "push range")
 
 
-def exercise(output):
-    output = output.resolve()
-    check(not output.is_relative_to(ROOT), "choose an output directory outside GameEngine")
-    output.mkdir(parents=True, exist_ok=True)
-    run = Path(mkdtemp(prefix="run-", dir=output))
-    os.environ.update(TEMP=str(run), TMP=str(run), TMPDIR=str(run))
-    tools = Toolchain()
+def verify_v2_contract_and_samples(output: Path, run: Path) -> dict:
+    """Verify SHADER_PACKAGE.md v2 contract, NVSH v1 wire parity, determinism, and handoff samples."""
+    samples_a = run / "samples_a"
+    samples_b = run / "samples_b"
+    summary_a = export_handoff_samples(samples_a)
+    summary_b = export_handoff_samples(samples_b)
+
+    tree_a = tree(samples_a)
+    tree_b = tree(samples_b)
+    check(tree_a == tree_b, "v2 sample generation is non-deterministic across clean directories")
+    check(summary_a["samplesManifestSha256"] == summary_b["samplesManifestSha256"], "samples_manifest SHA-256 drift")
+    check(summary_a["crossImplVectors"]["dualSamplerMappingSha256"] == EXPECTED_DUAL_SAMPLER_MAPPING_SHA256,
+          "dual-sampler mappingSha256 mismatch")
+    check(summary_a["crossImplVectors"]["emptyMappingSha256"] == EXPECTED_EMPTY_MAPPING_SHA256,
+          "empty mappingSha256 mismatch")
+
+    # Verify zero absolute host paths leak into any generated artifact
+    for file in samples_a.rglob("*"):
+        if file.is_file():
+            blob = file.read_bytes()
+            for location in (ROOT, run, output):
+                for spelling in (str(location), location.as_posix()):
+                    check(spelling.encode("utf-8") not in blob, f"absolute path leaked in {file.name}")
+
+    # Publish stable handoff copy at <output>/samples for G07 & G12 consumption
+    stable_samples = output / "samples"
+    if stable_samples.exists():
+        shutil.rmtree(stable_samples)
+    shutil.copytree(samples_a, stable_samples)
+
+    # Verify request normalization (macro ordering & relative include closure) works without SDK
     requests = catalog()
-    errors = {}
-    print("Run:", run, tools.identity["versions"], flush=True)
     check(normalize(replace(requests[0], defines=("Z=1", "A"))).variant ==
           normalize(replace(requests[0], defines=("A=1", "Z=1"))).variant, "macro ordering")
+
+    return {
+        "ok": True,
+        "samplesDir": str(stable_samples),
+        "samplesTreeSha256": digest(canonical(tree_a)),
+        "samplesManifestSha256": summary_a["samplesManifestSha256"],
+        "positiveTargets": sorted(summary_a["positive"].keys()),
+        "verifiedNegativeCount": summary_a["verifiedNegativeCount"],
+        "summary": summary_a,
+    }
+
+
+def exercise_live_sdk(run: Path, tools: Toolchain) -> dict:
+    requests = catalog()
+    errors = {}
     compiler = Compiler(run / "a", ROOT, tools)
     a = compiler.build(requests, replace=True)
     check(len(a) == len(requests) == 17 and not any(p.cache_hit for p in a), "incomplete first build")
@@ -116,12 +166,12 @@ def exercise(output):
     cases = [
         ("missing-entry", "entry", replace(base, entry=""), (base.source, 1, 1), None),
         ("absent-symbol", "entry", replace(base, entry="doesNotExist"), (base.source, 1, 1), "doesNotExist"),
-        ("invalid-stage", "stage", replace(requests[0], stage="geometry"), (BASE+"shared/draw.slang", 6, 10), None),
-        ("wrong-stage", "stage", replace(requests[0], stage="fragment"), (BASE+"shared/draw.slang", 6, 10), None),
-        ("syntax", "compile", replace(base, source=BASE+"negative/broken.slang"),
-         (BASE+"negative/broken.slang", 3, 12), "invalidSymbol"),
-        ("slot", "collision", replace(base, source=BASE+"negative/conflict.slang"), None, "set=1 binding=2"),
-        ("gather", "webgl2", replace(base, source=BASE+"negative/gather.slang"), None, "ESSL 310"),
+        ("invalid-stage", "stage", replace(requests[0], stage="geometry"), (BASE + "shared/draw.slang", 6, 10), None),
+        ("wrong-stage", "stage", replace(requests[0], stage="fragment"), (BASE + "shared/draw.slang", 6, 10), None),
+        ("syntax", "compile", replace(base, source=BASE + "negative/broken.slang"),
+         (BASE + "negative/broken.slang", 3, 12), "invalidSymbol"),
+        ("slot", "collision", replace(base, source=BASE + "negative/conflict.slang"), None, "set=1 binding=2"),
+        ("gather", "webgl2", replace(base, source=BASE + "negative/gather.slang"), None, "ESSL 310"),
         ("storage", "webgl2", replace(requests[-2], profiles=("glsl_es300",)), None, "storage"),
         ("push", "webgl2", replace(requests[-1], profiles=("glsl_es300",)), None, "push constants"),
     ]
@@ -129,7 +179,6 @@ def exercise(output):
     for name, code, req, position, text in cases:
         negative(errors, name, code, lambda: second.build([req]), position, text)
         check(tree(second.output) == prior, f"{name}: failure polluted package")
-    # Same variant ID and same source path as the published module, with a real compiler error.
     header = copy / BASE / "shared/sprite_effect.slang"
     old = header.read_bytes()
     header.write_bytes(old.replace(b"texel * tint", b"badName * tint"))
@@ -143,7 +192,7 @@ def exercise(output):
     updated = second.build(requests, replace=True)
     changed = []
     for before, after in zip(a, updated, strict=True):
-        dependent = BASE+"shared/sprite_effect.slang" in before.record["depDigests"]
+        dependent = BASE + "shared/sprite_effect.slang" in before.record["depDigests"]
         check(after.cache_hit != dependent, "wrong cache hit after dependency update")
         check((before.record["cacheKey"] != after.record["cacheKey"]) == dependent, "bad cache key")
         if dependent:
@@ -155,20 +204,86 @@ def exercise(output):
     negative(errors, "old-digest", "stale", lambda: bind_variant(*identity, original["reflectionSha256"]))
     bind_variant(*identity, updated[1].record["reflectionSha256"], root=copy)
     check(not list(second.output.glob(".stage-*")), "temporary package leaked")
-    report = dict(schema=1, toolchain=tools.identity, cases=[f"SL-0{i}" for i in range(1, 6)],
-                  indexSha256=index_sha, cleanTreeSha256=digest(canonical(tree(compiler.output))),
-                  modules=len(a), esModules=sum(p.es is not None for p in a),
-                  updatedIndexSha256=digest((second.output / INDEX).read_bytes()),
-                  changedVariants=changed, hits=len(a)-len(changed), negative=errors,
-                  original=original, updated=updated[1].record)
+    return dict(
+        status="PASS",
+        toolchain=tools.identity,
+        cases=[f"SL-0{i}" for i in range(1, 6)],
+        indexSha256=index_sha,
+        cleanTreeSha256=digest(canonical(tree(compiler.output))),
+        modules=len(a),
+        esModules=sum(p.es is not None for p in a),
+        updatedIndexSha256=digest((second.output / INDEX).read_bytes()),
+        changedVariants=changed,
+        hits=len(a) - len(changed),
+        negative=errors,
+        original=original,
+        updated=updated[1].record,
+    )
+
+
+def exercise(output: Path, *, sdk=None, slang=None, toolchain_root=None, allow_missing_sdk: bool = False) -> tuple[dict, int]:
+    output = output.resolve()
+    check(not output.is_relative_to(ROOT), "choose an output directory outside GameEngine")
+    output.mkdir(parents=True, exist_ok=True)
+    run = Path(mkdtemp(prefix="run-", dir=output))
+    os.environ.update(TEMP=str(run), TMP=str(run), TMPDIR=str(run))
+
+    v2_report = verify_v2_contract_and_samples(output, run)
+    print(
+        f"PASS G06 contract/NVSH-v1/prewarm-v2: {len(v2_report['positiveTargets'])} targets, "
+        f"{v2_report['verifiedNegativeCount']} negative rejections, "
+        f"samplesManifestSha256={v2_report['samplesManifestSha256']}",
+        flush=True,
+    )
+
+    probe = Toolchain.probe(sdk=sdk, slang=slang, toolchain_root=toolchain_root)
+    if probe["available"]:
+        tools = Toolchain(sdk=sdk, slang=slang, toolchain_root=toolchain_root)
+        print("Run:", run, tools.identity["versions"], flush=True)
+        live = exercise_live_sdk(run, tools)
+        exit_code = 0
+        print(
+            f"PASS SL-01..05: {live['modules']} modules, {live['esModules']} ES, "
+            f"{len(live['negative'])} refusals, {len(live['changedVariants'])} misses / {live['hits']} hits",
+            flush=True,
+        )
+    else:
+        live = {
+            "status": "BLOCKED_MISSING_EXTERNAL_SDK",
+            "missingBinaries": probe["missing"],
+            "note": "Configure --sdk/--slangc or VULKAN_SDK, NOVA_SLANGC, or NOVA_TOOLCHAIN_ROOT to execute live SL-01..05 compilation.",
+        }
+        exit_code = 0 if allow_missing_sdk else 2
+        print(
+            f"BLOCKED live SL-01..05: missing external shader SDK binaries ({', '.join(probe['missing'])}); "
+            "fail-closed (pass --allow-missing-sdk for offline contract-only gate).",
+            flush=True,
+        )
+
+    report = dict(
+        schema=2,
+        v2Contract=v2_report,
+        liveSdk=live,
+    )
     (run / "report.json").write_bytes(canonical(report))
     (output / "latest.json").write_bytes(canonical(dict(directory=run.name, report=report)))
-    print(f"PASS SL-01..05: {len(a)} modules, {report['esModules']} ES, {len(errors)} refusals, "
-          f"{len(changed)} misses / {report['hits']} hits", flush=True)
-    return report
+    return report, exit_code
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT)
-    exercise(parser.parse_args().output)
+    parser.add_argument("--sdk", type=Path, default=None)
+    parser.add_argument("--slangc", type=Path, default=None)
+    parser.add_argument("--toolchain-root", type=Path, default=None)
+    parser.add_argument("--allow-missing-sdk", action="store_true",
+                        help="Exit 0 after verifying offline v2/NVSH/samples contract when external Slang/Vulkan SDK is absent")
+    parsed = parser.parse_args()
+    _, rc = exercise(
+        parsed.output,
+        sdk=parsed.sdk,
+        slang=parsed.slangc,
+        toolchain_root=parsed.toolchain_root,
+        allow_missing_sdk=parsed.allow_missing_sdk,
+    )
+    raise SystemExit(rc)

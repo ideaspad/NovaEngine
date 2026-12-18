@@ -298,8 +298,8 @@ inline constexpr char kStressRmlDoc[] =
     "</body></rml>";
 
 // ============================================================================
-// Suite 1: Full 6-stage End-to-End Multi-Script Pipeline
-// Foundation String -> Localization -> Save (Binary/RLE/JSON) -> Reflection Variant
+// Suite 1: Full 5-stage End-to-End Multi-Script Pipeline
+// Foundation String -> Localization -> Reflection Variant
 // -> DynamicGlyphAtlas -> UI (RmlUi)
 // ============================================================================
 uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
@@ -419,7 +419,7 @@ uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
             CHECK(kSuite, reflectedView == localizedView);
             CHECK(kSuite, reflectedView.CheckUtf8().IsValid());
 
-            // --- STAGE 5: DynamicGlyphAtlas codepoint resolution + dirty upload ---
+            // --- STAGE 4: DynamicGlyphAtlas codepoint resolution + dirty upload ---
             standaloneAtlas.BeginFrame(static_cast<uint64_t>(i + 1u));
             Array<uint32_t> localizedCps(alloc);
             CHECK(kSuite, VerifyUtf8RoundTripAndExtractCodepoints(alloc, reflectedView, localizedCps));
@@ -431,7 +431,7 @@ uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
                 gk.scaleMilli = 1000u;
                 const AtlasGlyphEntry entry = standaloneAtlas.ResolveGlyph(gk, "NovaSans", polyglotRasterizer);
                 CHECK(kSuite, !entry.isPlaceholder);
-                CHECK(kSuite, entry.advancePx > 0);
+                CHECK(kSuite, gk.codepoint == 0x200Du ? entry.advancePx == 0 : entry.advancePx > 0);
                 fp = FoldU64(fp, entry.key.codepoint);
                 fp = FoldU64(fp, static_cast<uint64_t>(entry.advancePx));
             }
@@ -444,7 +444,7 @@ uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
             }
             CHECK(kSuite, VerifyTofuSlotIntact(standaloneAtlas));
 
-            // --- STAGE 6: UI System (RmlUi DataModel + DOM + MeasureText + Render + Snapshot) ---
+            // --- STAGE 5: UI System (RmlUi DataModel + DOM + MeasureText + Render + Snapshot) ---
             if (reflectedView.Size() < 128u) {
                 CHECK(kSuite, ui.SetFieldText(ctx, "hud", "banner", reflectedView).IsOk());
             }
@@ -505,6 +505,62 @@ uint64_t Suite1PipelineEndToEndMultiScript() noexcept {
     if (suiteFails == 0u) {
         ++g_passedSuites;
         printf("PASS %s checks=%llu leaks=0 fp=%016llx\n", kSuite, static_cast<unsigned long long>(suiteChecks),
+               static_cast<unsigned long long>(fp));
+    }
+    return fp;
+}
+
+// ============================================================================
+// Suite 2: LANG-01 transactional reload across UTF-16 surrogate boundaries
+// ============================================================================
+uint64_t Suite2UnicodeTableReload() noexcept {
+    static constexpr const char* kSuite = "UNICODE_TABLE_RELOAD";
+    const uint64_t checksBefore = g_checks;
+    const uint64_t failsBefore = g_failures;
+    uint64_t fp = kFnvOffset;
+    HeapAllocator heap;
+    {
+        const AllocatorContext alloc = heap.Context();
+        StringTable table(alloc);
+        CHECK(kSuite, table.LoadJson(R"({"title":"\u4E2D\uD83D\uDE80"})").IsOk());
+        const uint64_t generation = table.Generation();
+
+        // A bad final entry must not publish the earlier replacement.
+        static constexpr const char* kInvalidTables[] = {
+            R"({"title":"new","tail":"\uD800"})",
+            R"({"title":"new","tail":"\uDFFF"})",
+            R"({"title":"new","tail":"\uDBFF\uE000"})",
+            R"({"title":"new","tail":"\uD800\uD800"})",
+            R"({"title":"new","tail":"\uD83D\uDE8"})",
+            R"({"title":"new","tail":"\u0000"})",
+            "{\"title\":\"new\",\"tail\":\"\xED\xA0\x80\"}",
+            "{\"title\":\"new\",\"tail\":\"\xF4\x90\x80\x80\"}",
+        };
+        for (const char* input : kInvalidTables) {
+            const Result<void> result = table.LoadJson(input);
+            CHECK(kSuite, result.IsErr() && result.GetError().code == ErrorCode::InvalidEncoding);
+            CHECK(kSuite, table.Generation() == generation);
+            CHECK(kSuite, table.Size() == 1u && table.Find("tail") == nullptr);
+            const StringTableEntry* title = table.Find("title");
+            CHECK(kSuite, title && title->text.View() == "\xE4\xB8\xAD\xF0\x9F\x9A\x80");
+        }
+
+        CHECK(kSuite, table.LoadJson(R"({"title":"\uD7FF\uE000\uD800\uDC00\uDBFF\uDFFF"})").IsOk());
+        CHECK(kSuite, table.Generation() == generation + 1u);
+        const StringTableEntry* title = table.Find("title");
+        CHECK(kSuite, title != nullptr);
+        if (title) {
+            Array<uint32_t> scalars(alloc);
+            CHECK(kSuite, VerifyUtf8RoundTripAndExtractCodepoints(alloc, title->text.View(), scalars));
+            CHECK(kSuite, scalars.Size() == 4u && scalars[0] == 0xD7FFu && scalars[1] == 0xE000u &&
+                              scalars[2] == 0x10000u && scalars[3] == 0x10FFFFu);
+            fp = FoldStr(fp, title->text.View());
+        }
+    }
+    VerifyZeroLeaks(kSuite, heap);
+    if (g_failures == failsBefore) {
+        ++g_passedSuites;
+        printf("PASS %s checks=%llu leaks=0 fp=%016llx\n", kSuite, static_cast<unsigned long long>(g_checks - checksBefore),
                static_cast<unsigned long long>(fp));
     }
     return fp;
@@ -675,7 +731,7 @@ uint64_t Suite4GlyphAtlasMultiScriptEvictionStress() noexcept {
 }
 
 // ============================================================================
-// Suite 5: UI (RmlUi) + LocalizationServer + Save Hot-Switch (120 rounds), PseudoLoc & IME
+// Suite 5: UI (RmlUi) + LocalizationServer Hot-Switch (120 rounds), PseudoLoc & IME
 // ============================================================================
 class UiLocaleBridgeConsumer final : public ILocaleConsumer {
 public:
@@ -893,7 +949,11 @@ uint64_t Suite5UiRmlUiLocaleSwitchImeStress() noexcept {
         CHECK(kSuite, ui.UpdateContext(ctx, 0.016).IsOk());
         UiFixedText<256> plainAfterEsc{};
         CHECK(kSuite, ui.GetElementText(domBannerRes.Value(), plainAfterEsc).IsOk());
-        // RmlUi decodes &lt;b&gt; to literal text "<b>" without creating a <b> child tag!
+        // G11: SetElementText writes a text node. Neither entities nor raw tags are parsed as RML.
+        CHECK(kSuite, plainAfterEsc.View() == escFmt.Value().View());
+        CHECK(kSuite, ui.SetElementText(domBannerRes.Value(), "<b>\xE4\xB8\xAD&\"'</b>: 1 quest").IsOk());
+        CHECK(kSuite, ui.UpdateContext(ctx, 0.016).IsOk());
+        CHECK(kSuite, ui.GetElementText(domBannerRes.Value(), plainAfterEsc).IsOk());
         CHECK(kSuite, plainAfterEsc.View() == "<b>\xE4\xB8\xAD&\"'</b>: 1 quest");
 
         fp = FoldStr(fp, pseudoRes.Value().View());
@@ -930,7 +990,6 @@ uint64_t Suite6CorruptionFailureRecoveryClosedLoop() noexcept {
     HeapAllocator heap;
     {
         const AllocatorContext alloc = heap.Context();
-        const SaveLimits limits{};
 
         // 1. Foundation malformed UTF-8 exact error classification & offset verification
         for (size_t i = 0u; i < kMalformedUtf8CorpusCount; ++i) {
@@ -1199,7 +1258,7 @@ uint64_t Suite7EnduranceDeterministicSeededStress() noexcept {
                 gk.pixelSize = pxSz;
                 gk.scaleMilli = 1000u;
                 const AtlasGlyphEntry e = atlas.ResolveGlyph(gk, "EndureSans", canvasRast);
-                CHECK(kSuite, e.advancePx > 0);
+                CHECK(kSuite, gk.codepoint == 0x200Du ? e.advancePx == 0 : e.advancePx > 0);
             }
             if ((step % 4u) == 3u) {
                 rhi::SubmissionToken tok{};
@@ -1260,17 +1319,24 @@ uint64_t Suite7EnduranceDeterministicSeededStress() noexcept {
 } // namespace
 
 int main() {
+    static constexpr uint64_t (*kSuites[])() noexcept = {
+        Suite1PipelineEndToEndMultiScript,
+        Suite2UnicodeTableReload,
+        Suite3ReflectionVariantCowUnicodeStress,
+        Suite4GlyphAtlasMultiScriptEvictionStress,
+        Suite5UiRmlUiLocaleSwitchImeStress,
+        Suite6CorruptionFailureRecoveryClosedLoop,
+        Suite7EnduranceDeterministicSeededStress,
+    };
+    constexpr int kSuiteCount = sizeof(kSuites) / sizeof(kSuites[0]);
     uint64_t overallFp = kFnvOffset;
-    overallFp = FoldU64(overallFp, Suite1PipelineEndToEndMultiScript());
-    overallFp = FoldU64(overallFp, Suite3ReflectionVariantCowUnicodeStress());
-    overallFp = FoldU64(overallFp, Suite4GlyphAtlasMultiScriptEvictionStress());
-    overallFp = FoldU64(overallFp, Suite5UiRmlUiLocaleSwitchImeStress());
-    overallFp = FoldU64(overallFp, Suite6CorruptionFailureRecoveryClosedLoop());
-    overallFp = FoldU64(overallFp, Suite7EnduranceDeterministicSeededStress());
+    for (const auto suite : kSuites) {
+        overallFp = FoldU64(overallFp, suite());
+    }
 
-    printf("STRESS_UNICODE_I18N suites=%d/6 checks=%llu failures=%llu allocs=%llu/%llu leaks=%llu overall_fp=%016llx\n",
-           g_passedSuites, static_cast<unsigned long long>(g_checks), static_cast<unsigned long long>(g_failures),
+    printf("STRESS_UNICODE_I18N suites=%d/%d checks=%llu failures=%llu allocs=%llu/%llu leaks=%llu overall_fp=%016llx\n",
+           g_passedSuites, kSuiteCount, static_cast<unsigned long long>(g_checks), static_cast<unsigned long long>(g_failures),
            static_cast<unsigned long long>(g_totalAllocs), static_cast<unsigned long long>(g_totalDeallocs),
            static_cast<unsigned long long>(g_totalLeaks), static_cast<unsigned long long>(overallFp));
-    return (g_failures == 0u && g_passedSuites == 6 && g_totalLeaks == 0u) ? 0 : 1;
+    return (g_failures == 0u && g_passedSuites == kSuiteCount && g_totalLeaks == 0u) ? 0 : 1;
 }

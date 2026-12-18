@@ -6,6 +6,7 @@ Run from GameEngine root with Python 3.11+:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
@@ -45,6 +46,7 @@ ALLOWED_WASM_IMPORTS = {
     "exit",
     "__handle_stack_overflow",
     "emscripten_memcpy_big",
+    "emscripten_memcpy_js",
     "emscripten_resize_heap",
     "fd_write",
     "fd_close",
@@ -75,7 +77,13 @@ def load_module(name: str, path: Path):
 
 def build_env(out: Path) -> dict[str, str]:
     env = dict(os.environ)
-    tc_root_raw = env.get("NOVA_TOOLCHAIN_ROOT", r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
+    tc_root_raw = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    if not tc_root_raw:
+        home_tc = Path.home() / ".nova_toolchains"
+        if (home_tc / "emsdk" / "install" / "emscripten").is_dir() or (home_tc / "emsdk" / "upstream" / "emscripten").is_dir():
+            tc_root_raw = str(home_tc)
+        else:
+            tc_root_raw = r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain"
     tc_root = Path(tc_root_raw)
     extra_dirs: list[str] = []
     if tc_root.is_dir():
@@ -84,15 +92,22 @@ def build_env(out: Path) -> dict[str, str]:
             "emsdk/install/bin",
             "emsdk/upstream/emscripten",
             "emsdk/upstream/bin",
+            "bin",
             ".",
         ):
             cand = (tc_root / rel).resolve()
             if cand.is_dir():
                 extra_dirs.append(str(cand))
+    dn_base = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+    dn_cache = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+    dn_py = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
+    for cand in (dn_base / "emscripten", dn_base / "bin"):
+        if cand.is_dir() and str(cand) not in extra_dirs:
+            extra_dirs.append(str(cand))
     if extra_dirs:
         existing = env.get("PATH", "")
-        # Append fallback toolchain dirs after PATH so active PATH tools work, and fallback fills any missing tool.
-        env["PATH"] = existing + (os.pathsep if existing else "") + os.pathsep.join(extra_dirs)
+        # Prepend toolchain dirs when tc_root is active so emsdk install takes precedence over stale PATH entries.
+        env["PATH"] = os.pathsep.join(extra_dirs) + (os.pathsep + existing if existing else "")
 
     tmp = out / "tmp"
     tmp.mkdir(parents=True, exist_ok=True)
@@ -101,7 +116,40 @@ def build_env(out: Path) -> dict[str, str]:
     env["TMPDIR"] = str(tmp)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-    if not env.get("EM_CACHE"):
+    tc_em_cfg = tc_root / "emsdk" / ".emscripten"
+    tc_em_cache = tc_root / "emsdk" / "cache"
+    if not env.get("EM_CONFIG") and tc_em_cfg.is_file():
+        env["EM_CONFIG"] = str(tc_em_cfg)
+        if tc_em_cache.is_dir() and not env.get("EM_CACHE"):
+            env["EM_CACHE"] = str(tc_em_cache)
+            env["EM_FROZEN_CACHE"] = "1"
+    elif not env.get("EM_CONFIG") and (dn_base / "emscripten" / "em++.bat").is_file():
+        dst_cache = Path(env["EM_CACHE"]) if env.get("EM_CACHE") else (out / "em_cache")
+        dst_cache.mkdir(parents=True, exist_ok=True)
+        if dn_cache.is_dir() and not (dst_cache / "sysroot_install.stamp").exists():
+            shutil.copytree(
+                dn_cache,
+                dst_cache,
+                ignore=shutil.ignore_patterns("build", "*.lock"),
+                dirs_exist_ok=True,
+            )
+            sanity_file = dst_cache / "sanity.txt"
+            if sanity_file.is_file():
+                sanity_file.write_text(f"3.1.56|{dn_base / 'bin'}\n", encoding="ascii")
+        node_exe = shutil.which("node", path=env["PATH"]) or r"C:\Program Files\nodejs\node.exe"
+        em_cfg = out / "emconfig.py"
+        em_cfg.write_text(
+            f"LLVM_ROOT = r'{dn_base / 'bin'}'\n"
+            f"BINARYEN_ROOT = r'{dn_base}'\n"
+            f"NODE_JS = r'{node_exe}'\n"
+            f"CACHE = r'{dst_cache}'\n",
+            encoding="ascii",
+        )
+        env["EM_CONFIG"] = str(em_cfg)
+        env["EM_CACHE"] = str(dst_cache)
+        if dn_py.is_file() and not env.get("EMSDK_PYTHON"):
+            env["EMSDK_PYTHON"] = str(dn_py)
+    elif not env.get("EM_CACHE"):
         dst_cache = out / "em_cache"
         dst_cache.mkdir(parents=True, exist_ok=True)
         empp = shutil.which("em++", path=env["PATH"])
@@ -123,7 +171,7 @@ def invoke(
     env: dict[str, str],
     *args,
     check: bool = True,
-    timeout: float = 300.0,
+    timeout: float = 900.0,
 ) -> tuple[subprocess.CompletedProcess, float]:
     exe = shutil.which(str(args[0]), path=env.get("PATH")) or str(args[0])
     cmd = [exe, *[str(a) for a in args[1:]]]
@@ -175,53 +223,229 @@ def check_stl_purity() -> int:
 
 
 def check_shipping_negative_compile(out: Path, env: dict[str, str]) -> int:
-    """Confirm LocalProbe cannot even be referenced under NOVA_SHIPPING=1 on Emscripten wasm32."""
+    """Confirm LocalProbe and WorldStateSource cannot be referenced under NOVA_SHIPPING=1 on Emscripten wasm32."""
     neg_dir = out / "shipping_negative"
     neg_dir.mkdir(parents=True, exist_ok=True)
-    neg_src = neg_dir / "forbidden_shipping_probe.cpp"
-    neg_src.write_text('#include "ai_probe.hpp"\nnova::probe::LocalProbe forbidden;\n', encoding="utf-8")
     inc = [
         f"-I{ROOT / 'engine' / p}"
         for p in ("ai_probe", "scripting", "foundation", "scene", "kernel/core", "kernel/jobs", "platform/core")
     ]
-    run, _ = invoke(
-        neg_dir,
-        env,
-        "em++",
-        *REQUIRED_OWN_FLAGS,
-        "-O2",
-        *inc,
-        "-DNOVA_SHIPPING=1",
-        "-fsyntax-only",
-        neg_src,
-        check=False,
+    cases = (
+        ("forbidden_shipping_probe.cpp", '#include "ai_probe.hpp"\nnova::probe::LocalProbe forbidden;\n', "LocalProbe"),
+        (
+            "forbidden_shipping_world_source.cpp",
+            '#include "ai_probe.hpp"\nstruct Bad : nova::probe::WorldStateSource { nova::probe::WorldSnapshotView QueryWorld() override { return {}; } };\n',
+            "WorldStateSource",
+        ),
     )
-    combined = run.stdout + "\n" + run.stderr
-    require(run.returncode != 0 and "LocalProbe" in combined, "wasm NOVA_SHIPPING=1 failed to reject LocalProbe")
-    return 1
+    for fname, code, token in cases:
+        neg_src = neg_dir / fname
+        neg_src.write_text(code, encoding="utf-8")
+        run, _ = invoke(
+            neg_dir,
+            env,
+            "em++",
+            *REQUIRED_OWN_FLAGS,
+            "-O2",
+            *inc,
+            "-DNOVA_SHIPPING=1",
+            "-fsyntax-only",
+            neg_src,
+            check=False,
+        )
+        combined = run.stdout + "\n" + run.stderr
+        require(run.returncode != 0 and token in combined, f"wasm NOVA_SHIPPING=1 failed to reject {token}")
+
+    # Also confirm compiling every ai_probe TU directly with -DNOVA_SHIPPING=1 emits 0 Probe symbols.
+    nm_tool = "llvm-nm" if shutil.which("llvm-nm", path=env.get("PATH")) else "emnm"
+    for tu_name in ("ai_probe.cpp", "compiler.cpp", "png.cpp"):
+        ship_tu_obj = neg_dir / f"{Path(tu_name).stem}_shipping_tu.o"
+        invoke(
+            neg_dir,
+            env,
+            "em++",
+            *REQUIRED_OWN_FLAGS,
+            "-O2",
+            *inc,
+            f"-I{ROOT / 'engine/input'}",
+            f"-I{ROOT / 'engine/camera/2d'}",
+            f"-I{ROOT / 'engine/diagnostics'}",
+            "-DNOVA_SHIPPING=1",
+            "-c",
+            MODULE / tu_name,
+            "-o",
+            ship_tu_obj,
+        )
+        nm_ship, _ = invoke(neg_dir, env, nm_tool, "-C", ship_tu_obj)
+        leak_hit = re.search(r"LocalProbe|WorldStateSource|ObservedEntity|nova::probe::detail", nm_ship.stdout)
+        require(leak_hit is None, f"{tu_name} under -DNOVA_SHIPPING=1 leaked symbol: {leak_hit.group(0) if leak_hit else ''}")
+    return len(cases)
 
 
 def build_and_audit(out: Path, env: dict[str, str], name: str, *, sanitizer: str = "") -> dict:
     build_dir = out / f"build_{name}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    cmake_cmd = [
-        "emcmake",
-        "cmake",
-        "-G",
-        "Ninja",
-        "-S",
-        HERE,
-        "-B",
-        build_dir,
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
-    ]
-    if sanitizer:
-        cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
-
-    invoke(build_dir, env, *cmake_cmd)
     targets = ("harden_ai_probe_runner", "harden_ai_probe_schema", "harden_ai_probe_shipping")
-    invoke(build_dir, env, "cmake", "--build", build_dir, "--target", *targets, "--parallel", "6")
+    has_cmake_ninja = bool(shutil.which("cmake", path=env.get("PATH")) and shutil.which("ninja", path=env.get("PATH")))
+    if has_cmake_ninja:
+        cmake_cmd = [
+            "emcmake",
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            HERE,
+            "-B",
+            build_dir,
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            f"-DCMAKE_BUILD_TYPE={'RelWithDebInfo' if sanitizer else 'Release'}",
+        ]
+        if sanitizer:
+            cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
+
+        invoke(build_dir, env, *cmake_cmd)
+        invoke(build_dir, env, "cmake", "--build", build_dir, "--target", *targets, "--parallel", "6")
+    else:
+        opt_flag = "-O1" if sanitizer else "-O2"
+        san_flags = (
+            [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"]
+            if sanitizer
+            else []
+        )
+        cc_flags = [*REQUIRED_OWN_FLAGS, opt_flag, *san_flags]
+        eng = ROOT / "engine"
+        compile_cmds: list[dict[str, str]] = []
+
+        ar_tool = "llvm-ar" if shutil.which("llvm-ar", path=env.get("PATH")) else "emar"
+
+        def build_lib(lib_rel: str, srcs: list[Path], incs: list[Path], defs: list[str] = (), record_own: bool = False) -> Path:
+            lib_path = build_dir / lib_rel
+            lib_path.parent.mkdir(parents=True, exist_ok=True)
+            inc_flags = [f"-I{p}" for p in incs]
+            objs: list[Path] = [lib_path.parent / (src.name + ".o") for src in srcs]
+            cmds = [
+                ["em++", *cc_flags, *defs, *inc_flags, "-c", str(src), "-o", str(obj)]
+                for src, obj in zip(srcs, objs)
+            ]
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(lambda cmd: invoke(build_dir, env, *cmd), cmds))
+            if record_own:
+                for src, cmd in zip(srcs, cmds):
+                    compile_cmds.append({"directory": str(build_dir), "file": str(src), "command": " ".join(cmd)})
+            invoke(build_dir, env, ar_tool, "rcs", lib_path, *objs)
+            return lib_path
+
+        lib_found = build_lib(
+            "foundation/libnova_foundation.a",
+            [eng / "foundation/nova_foundation.cpp"],
+            [eng / "foundation"],
+        )
+        lib_scene = build_lib(
+            "scene/libnova_scene.a",
+            [
+                eng / "scene/world/entity.cpp",
+                eng / "scene/world/world.cpp",
+                eng / "scene/world/world_sync.cpp",
+                eng / "scene/hierarchy/hierarchy.cpp",
+                eng / "scene/tick/timeline.cpp",
+                eng / "scene/snapshot/json.cpp",
+                eng / "scene/snapshot/binary.cpp",
+                eng / "scene/prefab/prefab.cpp",
+            ],
+            [eng / "scene", eng / "foundation"],
+        )
+        lib_cam2d = build_lib(
+            "camera/2d/libnova_camera_2d.a",
+            [
+                eng / "camera/2d/screen_adapter.cpp",
+                eng / "camera/2d/camera2d_controller.cpp",
+                eng / "camera/2d/camera2d_system.cpp",
+            ],
+            [eng / "camera/2d", eng / "foundation"],
+        )
+        lib_input = build_lib(
+            "input/libnova_input.a",
+            [
+                eng / "input/key_codes.cpp",
+                eng / "input/raw_events.cpp",
+                eng / "input/action_map.cpp",
+                eng / "input/input_router.cpp",
+            ],
+            [eng / "input", eng / "camera/2d", eng / "foundation"],
+        )
+        lib_diag = build_lib(
+            "diagnostics/libnova_diagnostics.a",
+            sorted((eng / "diagnostics").glob("*.cpp")),
+            [eng / "diagnostics", eng / "foundation"],
+            defs=["-DNOVA_DIAG_PROFILE=1"],
+        )
+        lib_scripting = build_lib(
+            "scripting/libnova_scripting.a",
+            [eng / "scripting/scripting.cpp", eng / "scripting/mock_language.cpp"],
+            [eng / "scripting", eng / "scene", eng / "foundation"],
+        )
+        lib_refl = build_lib(
+            "reflection/libnova_reflection.a",
+            [
+                eng / "reflection/value/variant.cpp",
+                eng / "reflection/registry/class_db.cpp",
+                eng / "reflection/registry/schema_export.cpp",
+                eng / "reflection/call/call.cpp",
+            ],
+            [eng / "reflection", eng / "foundation"],
+        )
+        lib_probe = build_lib(
+            "ai_probe/libnova_ai_probe.a",
+            [MODULE / "ai_probe.cpp", MODULE / "compiler.cpp", MODULE / "png.cpp"],
+            [MODULE, eng / "scripting", eng / "scene", eng / "input", eng / "camera/2d", eng / "diagnostics", eng / "foundation"],
+            defs=["-DNOVA_DIAG_PROFILE=1"],
+            record_own=True,
+        )
+
+        def build_exe(target_name: str, src: Path, incs: list[Path], libs: list[Path], defs: list[str] = ()) -> None:
+            obj_dir = build_dir / "CMakeFiles" / f"{target_name}.dir"
+            obj_dir.mkdir(parents=True, exist_ok=True)
+            obj = obj_dir / (src.name + ".o")
+            cc = ["em++", *cc_flags, *defs, *[f"-I{p}" for p in incs], "-c", str(src), "-o", str(obj)]
+            invoke(build_dir, env, *cc)
+            compile_cmds.append({"directory": str(build_dir), "file": str(src), "command": " ".join(cc)})
+            link = [
+                "em++",
+                opt_flag,
+                *san_flags,
+                f"-Wl,-Map={build_dir / (target_name + '.map')}",
+                "-sENVIRONMENT=node",
+                "-sWASM_ASYNC_COMPILATION=0",
+                "-sEXIT_RUNTIME=1",
+                "-sSTACK_SIZE=1048576",
+                "-sALLOW_MEMORY_GROWTH=1",
+            ]
+            if not sanitizer:
+                link.append("-sSTACK_OVERFLOW_CHECK=2")
+            link.extend([str(obj), *[str(lib) for lib in libs], "-o", str(build_dir / (target_name + ".js"))])
+            invoke(build_dir, env, *link)
+
+        build_exe(
+            "harden_ai_probe_runner",
+            HERE / "test_harden_ai_probe.cpp",
+            [MODULE, eng / "scripting", eng / "scene", eng / "input", eng / "camera/2d", eng / "diagnostics", eng / "foundation"],
+            [lib_probe, lib_scripting, lib_input, lib_cam2d, lib_diag, lib_scene, lib_found],
+            defs=["-DNOVA_DIAG_PROFILE=1"],
+        )
+        build_exe(
+            "harden_ai_probe_schema",
+            HERE / "harden_schema.cpp",
+            [eng / "reflection", eng / "foundation"],
+            [lib_refl, lib_found],
+        )
+        build_exe(
+            "harden_ai_probe_shipping",
+            HERE / "shipping_probe.cpp",
+            [MODULE, eng / "scripting", eng / "scene", eng / "foundation"],
+            [lib_scripting, lib_scene, lib_found],
+            defs=["-DNOVA_SHIPPING=1"],
+        )
+        (build_dir / "compile_commands.json").write_text(json.dumps(compile_cmds, indent=2), encoding="utf-8")
 
     # Verify compile_commands.json flags for all own translation units.
     commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
@@ -252,7 +476,7 @@ def build_and_audit(out: Path, env: dict[str, str], name: str, *, sanitizer: str
             require("libnova_ai_probe.a" not in map_text, f"Shipping binary linked libnova_ai_probe.a in {name}")
             forbidden_shipping_re = re.compile(
                 r"LocalProbe|nova::probe::detail|CaptureFrame(?:Png|Gpu)|Complete(?:Gpu)?Frame|"
-                r"StepHeadless|CompileCheck|CommitBoundary",
+                r"StepHeadless|CompileCheck|CommitBoundary|WorldStateSource|ObservedEntity|WorldSnapshotView|ObservedField",
             )
             ship_hit = forbidden_shipping_re.search(map_text)
             require(ship_hit is None, f"Shipping map retained Probe symbol in {name}: {ship_hit.group(0) if ship_hit else ''}")
@@ -294,7 +518,7 @@ def build_and_audit(out: Path, env: dict[str, str], name: str, *, sanitizer: str
         elif ln.startswith("ACTIVE "):
             active = ln
 
-    require(len(groups) == 12, f"Expected 12 groups in {name}, got {len(groups)}")
+    require(len(groups) == 13, f"Expected 13 groups in {name}, got {len(groups)}")
     require(summary.get("failures") == "0", f"Failures reported in {name}: {summary}")
     require(summary.get("leaks") == "0", f"Leaks reported in {name}: {summary}")
     require(active == "ACTIVE count=0 bytes=0", f"Active allocations remaining in {name}: {active}")

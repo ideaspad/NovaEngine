@@ -632,7 +632,8 @@ template <class Device>
 inline Result<void> RenderCapture(Device& device, AllocatorContext alloc, CaptureMode mode, uint32_t slotIndex,
                                   Result<void> (*readback)(Device&, rhi::TextureHandle, Span<uint8_t>)) noexcept {
     GpuFrameResources res(device);
-    const bool bottomLeft = (device.GetBackendType() == rhi::BackendType::WebGL2);
+    // WebGL2Device CopyBufferToTexture uploads top-row-first (storedTopRowFirst=true, row 0 = v=0.0).
+    const bool bottomLeft = false;
     const OfflineShaderSet shaders = OfflineShaders();
 
     auto createTexAndView = [&](const char* label, uint32_t w, uint32_t h, rhi::TextureUsage usage,

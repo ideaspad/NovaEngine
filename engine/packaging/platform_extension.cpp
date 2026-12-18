@@ -227,10 +227,12 @@ CallbackDispatchStatus PlatformExtensionHost::DeliverCallback(const ExtensionCal
         return CallbackDispatchStatus::DuplicateTransactionIgnored;
     }
 
-    target->completed = true;
     if (envelope.transactionId != 0) {
-        (void)RecordAppliedTransaction(envelope.transactionId);
+        if (!RecordAppliedTransaction(envelope.transactionId)) {
+            return CallbackDispatchStatus::RejectedLedgerFull;
+        }
     }
+    target->completed = true;
     ++m_appliedCallbacks;
     return CallbackDispatchStatus::Applied;
 }

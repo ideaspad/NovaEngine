@@ -107,8 +107,9 @@ uint32_t RunCookVerification(AllocatorContext alloc, StringView expectedProfile,
         } else if (entry.kind == Kind::Atlas) {
             const auto atlas = COOK_GET(AtlasView::Parse(data.AsSpan()));
             COOK_CHECK(atlas.Count() == entry.count && atlas.Width() >= 3 && atlas.Height() >= 3);
-            for (uint32_t d = 0; d < entry.count; ++d) {
-                const auto tile = COOK_GET(atlas.Find(entry.dependencies[d]));
+            const auto deps = bundle.Dependencies(entry);
+            for (size_t d = 0; d < deps.Size(); ++d) {
+                const auto tile = COOK_GET(atlas.Find(deps[d]));
                 COOK_CHECK(tile.width > 0 && tile.height > 0);
                 COOK_CHECK(tile.uv.size.x > 0.0f && tile.uv.size.y > 0.0f);
                 fp = Mix64(fp ^ (uint64_t(tile.x) | (uint64_t(tile.y) << 16) | (uint64_t(tile.width) << 32) |

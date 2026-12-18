@@ -150,6 +150,9 @@ static int32_t mock_call(void* instance, void* user_data, const char* method_nam
         if (arg_count != 1u || args == NULL || args[0].kind != NOVA_VALUE_KIND_INT64 || out_result == NULL) {
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
+        if (state->counter == INT64_MAX) {
+            return NOVA_EXT_ERR_OUT_OF_CAPACITY;
+        }
         updated = (int64_t)((uint64_t)state->score + (uint64_t)args[0].int_value);
         state->score = updated;
         state->counter += 1;
@@ -229,7 +232,10 @@ static int32_t mock_set(void* instance, void* user_data, const char* property_na
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
         if (value->string_length > 0u) {
-            memcpy(state->name, value->string_data, value->string_length);
+            memmove(state->name, value->string_data, value->string_length);
+        }
+        if (value->string_length < MOCK_NAME_CAPACITY) {
+            memset(state->name + value->string_length, 0, MOCK_NAME_CAPACITY - value->string_length);
         }
         state->name_length = value->string_length;
         return NOVA_EXT_OK;
@@ -288,7 +294,7 @@ static int32_t mock_restore(void* instance, void* user_data, const uint8_t* byte
     score = (int64_t)read_u64le(bytes + 8u);
     counter = (int64_t)read_u64le(bytes + 16u);
     name_length = read_u32le(bytes + 24u);
-    if (name_length > MOCK_NAME_CAPACITY || byte_count < MOCK_SNAPSHOT_FIXED_SIZE + name_length) {
+    if (name_length > MOCK_NAME_CAPACITY || byte_count != MOCK_SNAPSHOT_FIXED_SIZE + name_length) {
         return NOVA_EXT_ERR_INVALID_ARGUMENT;
     }
     state->score = score;
@@ -296,6 +302,9 @@ static int32_t mock_restore(void* instance, void* user_data, const uint8_t* byte
     state->name_length = name_length;
     if (name_length > 0u) {
         memcpy(state->name, bytes + MOCK_SNAPSHOT_FIXED_SIZE, name_length);
+    }
+    if (name_length < MOCK_NAME_CAPACITY) {
+        memset(state->name + name_length, 0, MOCK_NAME_CAPACITY - name_length);
     }
     return NOVA_EXT_OK;
 }

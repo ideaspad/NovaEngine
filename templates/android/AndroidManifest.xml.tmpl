@@ -1,12 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-          package="com.novaengine.{{PROJECT_NAME}}">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-feature android:glEsVersion="0x00030000" android:required="${requireGles}"/>
+  <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00401000" android:required="${requireVulkan}"/>
   <!-- NOVA_OVERLAY_BEGIN:android_permissions -->
-  <uses-feature android:name="android.hardware.vulkan.level" android:required="false"/>
   <!-- NOVA_OVERLAY_END:android_permissions -->
-  <application android:label="{{PROJECT_NAME}}" android:allowBackup="false">
-    <activity android:name="com.google.androidgamesdk.GameActivity" android:exported="true">
-      <meta-data android:name="android.app.lib_name" android:value="nova_game"/>
+  <application android:label="{{PROJECT_NAME}}" android:allowBackup="false"
+      android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+    <meta-data android:name="nova.backend" android:value="{{GPU_BACKEND}}"/>
+    <meta-data android:name="nova.build" android:value="{{BUILD_ID}}"/>
+    <activity android:name="com.novaengine.game.GameActivity" android:exported="true"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|density|uiMode"
+        android:windowSoftInputMode="stateAlwaysHidden|adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
     </activity>
   </application>
 </manifest>

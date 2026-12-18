@@ -4,7 +4,7 @@
 
 **领到 WP、G、N 编号时从[派工台账](../specs/rendering-work.md)开始。** 先定位唯一写者、交接版本和依赖，再按下方分包与验收表执行。旧 C 组、历史任务表和看板不能用来认领这些新行。
 
-**二维渲染整改**　[分包与交接](../specs/rendering-plan.md)中的 G00 文档、G01 六项契约已一次交付。[渲染规格](rfc/0013-rendering-architecture.md)、[原生规格](rfc/0014-native-graphics.md)和[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)为同一版。G02–G16、N00–N04 用于日后代码实施与验证，本轮未启动，不增加历史任务分母。
+**二维渲染整改**　[分包与交接](../specs/rendering-plan.md)中的 G00 文档、G01 六项契约已一次交付。[渲染规格](rfc/0013-rendering-architecture.md)、[原生规格](rfc/0014-native-graphics.md)（含 [ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal 正式定案）和[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)为同一版。G02–G16 按[派工台账](../specs/rendering-work.md)推进，N00–N04 待 G16 归档并释放共享写集后启动，不增加历史任务分母。
 
 **当前 P0 精简加固与并行分包 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md)**　Wave 0（`WP-00`）已落地契约冻结与文档对齐；Phase A（`WP-01` 至 `WP-06` 六路并行止血瘦身）→ Gate A → Phase B（`WP-07` 至 `WP-14` 端到端闭环）待启动。性能超红线在实现阶段仅实测留档、不改基线阈值。
 

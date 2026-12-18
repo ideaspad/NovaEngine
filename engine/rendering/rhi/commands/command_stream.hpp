@@ -1,6 +1,8 @@
 #pragma once
 
+#include <stdint.h>
 #include <string.h>
+#include <type_traits>
 
 #include "device/handles.hpp"
 #include "device/rhi_types.hpp"
@@ -13,6 +15,8 @@ namespace nova::rhi {
 
 inline constexpr u32 kMaxRenderPassColorAttachments = 4;
 inline constexpr u32 kMaxDynamicOffsets = 4;
+inline constexpr u32 kCommandStreamFormatVersion = 1u;
+inline constexpr u32 kMaxCommandPayloadBytes = 4096u;
 
 struct RenderPassColorAttachment {
     TextureViewHandle view{};
@@ -53,6 +57,7 @@ enum class CommandOp : u16 {
     DrawIndexed,
     CopyBufferToBuffer,
     CopyBufferToTexture,
+    Barriers,
 };
 
 struct CommandRecordHeader {
@@ -61,6 +66,22 @@ struct CommandRecordHeader {
     u32 payloadSize = 0;
 };
 static_assert(sizeof(CommandRecordHeader) == 8, "CommandRecordHeader must be fixed 8 bytes");
+
+enum class CommandOpScope : u8 {
+    OutsideRenderPass = 0,
+    InsideRenderPass = 1,
+};
+
+struct CommandOpSpec {
+    CommandOp op = CommandOp::BeginRenderPass;
+    const char* name = "Unknown";
+    u32 payloadSize = 0;
+    CommandOpScope scope = CommandOpScope::OutsideRenderPass;
+    bool beginsPass = false;
+    bool endsPass = false;
+    bool readsResources = false;
+    bool writesResources = false;
+};
 
 struct CommandBeginRenderPassPayload {
     u32 colorCount = 0;
@@ -143,6 +164,12 @@ struct CommandCopyBufferToTexturePayload {
     Extent3D extent{};
 };
 
+struct CommandBarriersPayload {
+    u32 first = 0;
+    u32 count = 0;
+};
+static_assert(sizeof(CommandBarriersPayload) == 8, "CommandBarriersPayload must be fixed 8 bytes");
+
 struct BufferTextureCopy {
     BufferHandle buffer{};
     u64 bufferOffset = 0;
@@ -161,7 +188,10 @@ class CommandStream {
 public:
     CommandStream() noexcept = default;
 
-    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t capacityBytes) noexcept;
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t capacityBytes,
+                                          u32 commandLimit = UINT32_MAX) noexcept;
+    void SetCommandLimit(u32 commandLimit) noexcept { m_commandLimit = commandLimit; }
+    [[nodiscard]] u32 CommandLimit() const noexcept { return m_commandLimit; }
     void Reset() noexcept;
 
     [[nodiscard]] Result<size_t> Append(CommandOp op, const void* payload, size_t payloadSize) noexcept;
@@ -182,19 +212,34 @@ public:
 private:
     LinearArena m_arena;
     u32 m_commandCount = 0;
+    u32 m_commandLimit = UINT32_MAX;
     u64 m_failureCount = 0;
 };
 
 struct CommandRecordView {
     CommandOp op = CommandOp::BeginRenderPass;
+    u16 flags = 0;
     const void* payload = nullptr;
     size_t payloadSize = 0;
     size_t byteOffset = 0;
     u32 commandIndex = 0;
 
     template <typename T>
+    [[nodiscard]] bool ReadPayload(T& out) const noexcept {
+        static_assert(std::is_trivially_copyable_v<T>, "CommandRecordView::ReadPayload requires trivially copyable T");
+        if (payload == nullptr || payloadSize != sizeof(T)) {
+            return false;
+        }
+        memcpy(&out, payload, sizeof(T));
+        return true;
+    }
+
+    template <typename T>
     [[nodiscard]] const T* TryAs() const noexcept {
         if (payload == nullptr || payloadSize != sizeof(T)) {
+            return nullptr;
+        }
+        if ((reinterpret_cast<uintptr_t>(payload) % alignof(T)) != 0u) {
             return nullptr;
         }
         return static_cast<const T*>(payload);
@@ -210,6 +255,7 @@ public:
         m_index = 0;
     }
     [[nodiscard]] bool Next(CommandRecordView& out) noexcept;
+    [[nodiscard]] bool IsAtEnd() const noexcept { return m_offset == m_bytes.Size(); }
     [[nodiscard]] size_t Offset() const noexcept { return m_offset; }
     [[nodiscard]] u32 Index() const noexcept { return m_index; }
 
@@ -219,10 +265,43 @@ private:
     u32 m_index = 0;
 };
 
-[[nodiscard]] inline size_t CommandRecordStride(size_t payloadSize) noexcept {
+struct CommandStreamValidationResult {
+    bool ok = true;
+    ErrorCode code = ErrorCode::Ok;
+    const char* message = "";
+    StringView messageView{};
+    size_t byteOffset = 0;
+    u32 commandPosition = 0;
+    u32 parsedCommands = 0;
+    u32 consumedBarriers = 0;
+};
+
+using CommandRecordCallback = Result<void> (*)(void* userData, const CommandRecordView& record,
+                                               const CommandOpSpec& spec) noexcept;
+
+[[nodiscard]] constexpr size_t CommandRecordStride(size_t payloadSize) noexcept {
+    if (payloadSize > kMaxCommandPayloadBytes) {
+        return 0u;
+    }
     const size_t raw = sizeof(CommandRecordHeader) + payloadSize;
     return (raw + (kCommandRecordAlignment - 1u)) & ~static_cast<size_t>(kCommandRecordAlignment - 1u);
 }
+
+static_assert(CommandRecordStride(sizeof(CommandBarriersPayload)) == kCommandRecordAlignment,
+              "CommandBarriers record must occupy a single 64-byte slot");
+
+[[nodiscard]] const CommandOpSpec* FindCommandOpSpec(u16 rawOp) noexcept;
+[[nodiscard]] inline const CommandOpSpec* FindCommandOpSpec(CommandOp op) noexcept {
+    return FindCommandOpSpec(static_cast<u16>(op));
+}
+
+// Single authoritative stream pre-validator shared across DeviceBase and all backends.
+// Validates 64B alignment, flags==0, known op, exact payload size, zero padding,
+// render-pass scope, monotonic full-coverage barrier cursor, and optional per-record
+// semantic checks before any native device write occurs.
+[[nodiscard]] CommandStreamValidationResult ValidateCommandStream(
+        Span<const u8> bytes, u32 expectedCommandCount, size_t barrierTableCount,
+        CommandRecordCallback perRecordCheck = nullptr, void* userData = nullptr) noexcept;
 
 [[nodiscard]] const char* CommandOpName(CommandOp op) noexcept;
 

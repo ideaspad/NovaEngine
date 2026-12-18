@@ -9,6 +9,7 @@
 
 #include "../memory/allocator.hpp"
 #include "../memory/capacity.hpp"
+#include "../hash/hash.hpp"
 #include "string_view.hpp"
 #include "utf8.hpp"
 
@@ -36,7 +37,9 @@ public:
     }
     String& operator=(String&& other) noexcept {
         if (this != &other) {
-            Release();
+            const AllocatorContext oldAllocator = m_allocator;
+            char* const oldData = m_data;
+            const size_t oldCapacity = m_capacity;
             m_allocator = other.m_allocator;
             m_data = other.m_data;
             m_size = other.m_size;
@@ -46,6 +49,12 @@ public:
             other.m_size = 0;
             other.m_capacity = 0;
             other.m_generation = 0;
+            if (oldData != nullptr && oldAllocator.IsValid()) {
+                size_t oldBytes = 0;
+                if (CheckAddSize(oldCapacity, 1, oldBytes)) {
+                    oldAllocator.DeallocateRaw(oldData, oldBytes, 1);
+                }
+            }
         }
         return *this;
     }
@@ -106,6 +115,20 @@ public:
     }
 
     [[nodiscard]] bool TryCopyFrom(const String& other) noexcept { return TryAssign(other.View()); }
+
+    // Ensures storage can hold at least newCapacity bytes (excluding trailing NUL)
+    // without further reallocation. Preserves existing content and state on failure.
+    [[nodiscard]] bool Reserve(size_t newCapacity) noexcept {
+        if (newCapacity <= m_capacity) {
+            return true;
+        }
+        return ReallocateTo(newCapacity);
+    }
+
+    [[nodiscard]] bool operator==(const String& other) const noexcept { return View() == other.View(); }
+    [[nodiscard]] bool operator!=(const String& other) const noexcept { return !(*this == other); }
+    [[nodiscard]] bool operator==(StringView other) const noexcept { return View() == other; }
+    [[nodiscard]] bool operator!=(StringView other) const noexcept { return !(*this == other); }
 
     [[nodiscard]] bool ContainsEmbeddedNul() const noexcept {
         if (m_data == nullptr) {
@@ -174,21 +197,9 @@ private:
         return false;
     }
 
-    [[nodiscard]] bool EnsureCapacity(size_t requiredBytes) noexcept {
-        if (requiredBytes <= m_capacity) {
-            return true;
-        }
+    [[nodiscard]] bool ReallocateTo(size_t newCapacity) noexcept {
         if (!m_allocator.IsValid()) {
             return false;
-        }
-        size_t newCapacity = m_capacity == 0 ? requiredBytes : m_capacity;
-        while (newCapacity < requiredBytes) {
-            size_t doubled = 0;
-            if (!CheckAddSize(newCapacity, newCapacity, doubled)) {
-                newCapacity = requiredBytes;
-                break;
-            }
-            newCapacity = doubled;
         }
         size_t allocationBytes = 0;
         if (!CheckAddSize(newCapacity, 1, allocationBytes)) {
@@ -215,11 +226,32 @@ private:
         return true;
     }
 
+    [[nodiscard]] bool EnsureCapacity(size_t requiredBytes) noexcept {
+        if (requiredBytes <= m_capacity) {
+            return true;
+        }
+        if (!m_allocator.IsValid()) {
+            return false;
+        }
+        size_t newCapacity = m_capacity == 0 ? requiredBytes : m_capacity;
+        while (newCapacity < requiredBytes) {
+            size_t doubled = 0;
+            if (!CheckAddSize(newCapacity, newCapacity, doubled)) {
+                newCapacity = requiredBytes;
+                break;
+            }
+            newCapacity = doubled;
+        }
+        return ReallocateTo(newCapacity);
+    }
+
     AllocatorContext m_allocator{};
     char* m_data = nullptr;
     size_t m_size = 0;
     size_t m_capacity = 0;
     uint64_t m_generation = 0;
 };
+
+[[nodiscard]] inline uint64_t HashKey(const String& key) noexcept { return Fnv1a64(key.View()); }
 
 } // namespace nova

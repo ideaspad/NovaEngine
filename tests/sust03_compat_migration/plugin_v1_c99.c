@@ -116,6 +116,9 @@ static int32_t v1_call(void* instance, void* user_data, const char* method_name,
         if (arg_count != 1u || args == NULL || args[0].kind != NOVA_VALUE_KIND_INT64) {
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
+        if (st->counter == INT64_MAX) {
+            return NOVA_EXT_ERR_OUT_OF_CAPACITY;
+        }
         next = (int64_t)((uint64_t)st->score + (uint64_t)args[0].int_value);
         st->score = next;
         st->counter += 1;
@@ -188,7 +191,10 @@ static int32_t v1_set(void* instance, void* user_data, const char* property_name
             return NOVA_EXT_ERR_INVALID_ARGUMENT;
         }
         if (value->string_length > 0u) {
-            memcpy(st->name, value->string_data, value->string_length);
+            memmove(st->name, value->string_data, value->string_length);
+        }
+        if (value->string_length < V1_NAME_CAPACITY) {
+            memset(st->name + value->string_length, 0, V1_NAME_CAPACITY - value->string_length);
         }
         st->name_len = value->string_length;
         return NOVA_EXT_OK;

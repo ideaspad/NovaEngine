@@ -40,7 +40,7 @@
 | Batcher2D → 图执行器 | 批次区间、布局、纹理集合、上传范围、封批原因。图拥有物理 Begin / End | 不允许批内隐式开关通道。旧测试入口复用同一 Draw 录制函数，空帧仍保留清屏 |
 | RenderCore → RHI | 子资源版本、首末用、候选写区间、屏障位置、附件动作、成功前缀 | 写 48 B 读 96 B 应拒绝。既有字节流新增操作先锁大小、对齐与未知操作拒绝，再同批更新所有解释端 |
 | 资产 / UI → Runtime2D → 设备 | 来源版本、设备代次、所有者、借用期限、末次提交令牌、显式失效事件 | 关窗和热更不得销毁在途资源。资产上传器持有资产默认视图，UI 持有自建字形页，图池持有临时目标，索引不取得销毁权 |
-| 离线编译器 → ShaderLibrary → RenderCore → 后端 | 目标档、阶段配对、反射与映射、整数输入、方向、固定状态、完整描述比较 | 一图双采样器保留两条组合。Web、Android、Windows 用 NVSH v1，iOS Metal 目标用 NVSH v2。各端预热清单 v2。管线描述尾部增加版本化引用，消费者与代理同版重编，保留设备虚表 |
+| 离线编译器 → ShaderLibrary → RenderCore → 后端 | 目标档、阶段配对、反射与映射、整数输入、方向、固定状态、完整描述比较 | 一图双采样器保留两条组合。Web、Android、Windows（DX12 / DXIL）用 NVSH v1，iOS Metal 目标用 NVSH v2。各端预热清单 v2。管线描述尾部增加版本化引用，消费者与代理同版重编，保留设备虚表 |
 | 构建器 → Runtime2D → 宿主 | 清单版本与摘要、表面代次、渲染尺寸、显示方向、呈现授权、首帧可交互条件 | 中途失败不得双呈现或展示不完整输出。新旧宿主与制品禁止混装，未知版本明确拒载 |
 
 ### 接口改动与唯一写者
@@ -132,7 +132,7 @@ Web 由 G15、G16 负责。其余三端（Android、Windows、iOS）与 Web 同�
 |---|---|---|
 | N00 / 平台集成 | G16 本轮归档并经 WP-14 交还共享写权。平台维护人与构建器负责人登记 `CMakeLists.txt`、`ci/check_ctest.py`、`tools/project_builder/`、目标清单及共享 PAL 变更。与 G12、G15、G16 串行交接 | 先保留已有 WASM 与 NDK 基线，再加显式目标档与不支持诊断。给各端分配工具链、GPU、独立制品目录与复核人。单端失败只撤回该适配及对应导出配置 |
 | N01 / Android | N00、G07、G13。复用 WP-P1-AND 交集。`engine/platform/gles3/`、`engine/platform/vulkan_android/`、`shells/android/`、`templates/android/`。先修目标档，再接窗口、字体、资源和正式打包 | 同源工程分别导出各档签名 APK 和 AAB，核验 AAB 生成的可安装包，分别验证 GLES3 与 Android Vulkan 的材质、回读方向、窗口销毁、前后台、输入与长稳。保留机型和驱动。开发壳结果不能代替正式包 |
-| N02 / Windows | 采用 x64 Win32 / MSVC / Vulkan 1.3 设计，实施依赖 N00、G07、G13。重建 Win32 表面、平台字形、原生运行壳、`templates/windows/`、原生测试与内存检测。按 `shells/windows_vulkan/` 恢复 | 可独立运行的原生游戏包，覆盖窗口缩放、最小化、表面替换、图形校验和恢复。重用图与命令协议，不从历史清理档整树恢复旧系统 |
+| N02 / Windows | 采用 x64 Win32 / MSVC / Direct3D 12（DX12 / DXIL，[ADR-0026](../docs/adr/0026-native-graphics.md)）设计，实施依赖 N00、G07、G13。落地 `engine/rendering/rhi/backends/d3d12/`、DXGI Flip Model 表面、DirectWrite/GDI 平台字形、`shells/windows_dx12/`、`templates/windows/`、`tests/rhi_d3d12/` 与 `tests/asan_native/` | 可独立运行的原生游戏包（`release-2d-windows-static`，仅链接 `rhi_d3d12`，不依赖 Vulkan SDK/VMA），覆盖窗口缩放、最小化、DPI/表面替换、D3D12 Debug Layer/GBV/DRED 校验与设备丢失恢复。重用图与命令协议，不从历史清理档恢复旧 Vulkan 壳 |
 | N03 / iOS | 采用 arm64 / Xcode / Apple Clang / Metal 设计，实施依赖 N00、G07、G13。先补离线目标及后端，再建 `shells/ios/`、CoreText、静态注册、`templates/ios/` 和 Xcode 导出 | macOS/Xcode 产出已签名 IPA 并安装，iOS 真机验证纹理方向、安全区、旋转、内存压力、恢复与长稳。缺少签发或设备时保留缺口，Safari 结果单列 |
 | N04 / 交付复核 | G16、N01–N03。只汇总四端同源内容、目标制品、证据与剩余风险 | 逐端复核包摘要、环境、同输入画面、冷帧、长稳、错误恢复与实际可交互帧。缺任一目标则保留该端缺口，按 [ADR-0019](../docs/adr/0019-production-gates.md) 单独作发布判断 |
 
@@ -143,10 +143,10 @@ N00 只读盘点可以提前进行。G16 归档后，按台账逐次领用下表
 | 写者 | 唯一范围与交付 |
 |---|---|
 | N00 集成 | 根 `CMakeLists.txt`、`cmake/` 中目标注册、`ci/check_ctest.py`、共享 PAL 与 RHI 构建入口按文件登记。平台私有接口先交类型及工厂，禁止无关目标探测平台 SDK |
-| WP-03 原写者 | G02 负责设备和共享类型，G03 负责 `engine/rendering/rhi/backends/vulkan/` 共用初始化及构建限制。N01、N02 仅提交平台表面与实例扩展需求。重跑受影响的 Gate A 项、Android 和 Windows 对照 |
-| G07 → G06 → G12 原写者 | 先交 Metal NVSH v2 读端与拒载向量，再接 `tools/shader_compiler/` 生产，最后切 `tools/project_builder/` 的目标注册、分档与校验。平台 Agent 不写这些目录 |
+| WP-03 原写者 | G02 负责设备和共享类型（含 `BackendType::D3D12 = 4` 等公共枚举与接口），G03 负责 Android 专用 `engine/rendering/rhi/backends/vulkan/` 初始化及构建限制。N01 仅提交 Android Vulkan 表面与实例扩展需求，N02 独占 `engine/rendering/rhi/backends/d3d12/`。重跑受影响的 Gate A 项与对应平台对照 |
+| G07 → G06 → G12 原写者 | 先交 DXIL（NVSH v1，`BackendType::D3D12 = 4`、`ShaderPayloadFormat::Dxil = 3`）与 Metal NVSH v2 读端及拒载向量，再接 `tools/shader_compiler/`（Slang/DXC+`dxil.dll` 与 Metal）生产，最后切 `tools/project_builder/` 的目标注册（`windows/D3D12` `release-2d-windows-static`、Android 双后端、iOS Metal）、分档与校验。平台 Agent 不写这些目录 |
 | N01 | 按本节平台行接管 GLES3、Android Vulkan 平台桥、Android 壳和模板，专项测试用 `tests/android/`、`tests/rhi_gles3/`、`tests/vulkan_android/` |
-| N02 | `shells/windows_vulkan/`、`templates/windows/`、拟恢复的 `engine/ui/win32_glyph.cpp` 及 `tests/asan_native/`。Win32 专有表面桥在壳内，共用 Vulkan 目录归 G03 |
+| N02 | `engine/rendering/rhi/backends/d3d12/`、`shells/windows_dx12/`、`templates/windows/`、`engine/ui/win32_glyph.cpp`、`tests/rhi_d3d12/` 及 `tests/asan_native/`。Win32/DXGI 表面桥与 DX12 后端均由 N02 独占，不依赖 Vulkan SDK/VMA |
 | N03 | `engine/rendering/rhi/backends/metal/`、`shells/ios/`、`templates/ios/`。CoreText 和 Objective-C++ 平台桥在 iOS 壳内。通用解析、工具及目标清单交还上游 |
 | N04 | 只读制品与仓外报告。若原生接入改变了 G16 归档的源码、工具锁或输入，先按最终基线复测 Web 和受影响目标，再合并证据 |
 

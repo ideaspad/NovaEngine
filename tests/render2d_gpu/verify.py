@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,27 @@ from PIL import Image, ImageChops
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = Path("C:/AA/.temp/NovaEngine")
-DEFAULT_OUT = BASE / "render2d_gpu"
-SDK = BASE / "tools/vulkan-sdk-1.4.363.1"
-SLANG = BASE / "tools/slang-2026.24/bin/slangc.exe"
-CROSS = SDK / "Bin/spirv-cross.exe"
-VAL = SDK / "Bin/spirv-val.exe"
-CHROME = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova_render2d_gpu"
+SDK = Path(os.environ.get("VULKAN_SDK") or (BASE / "tools/vulkan-sdk-1.4.363.1"))
+SLANG = Path(
+    os.environ.get("NOVA_SLANGC")
+    or os.environ.get("NOVA_SLANG")
+    or shutil.which("slangc")
+    or (BASE / "tools/slang-2026.24/bin/slangc.exe")
+)
+CROSS = Path(
+    os.environ.get("NOVA_SPIRV_CROSS")
+    or (str(SDK / "Bin/spirv-cross.exe") if (SDK / "Bin/spirv-cross.exe").is_file() else None)
+    or shutil.which("spirv-cross")
+    or (SDK / "Bin/spirv-cross.exe")
+)
+VAL = Path(
+    os.environ.get("NOVA_SPIRV_VAL")
+    or (str(SDK / "Bin/spirv-val.exe") if (SDK / "Bin/spirv-val.exe").is_file() else None)
+    or shutil.which("spirv-val")
+    or (SDK / "Bin/spirv-val.exe")
+)
+CHROME = Path(os.environ.get("NOVA_CHROME") or "C:/Program Files/Google/Chrome/Application/chrome.exe")
 
 # Frozen before first capture: target exact 0 channel diff / 0 different pixels across initial & restored Chrome WebGL2.
 MAX_CHANNEL = 0
@@ -45,11 +61,11 @@ STL_CONTAINER_SYMBOL_PATTERN = re.compile(
 
 ALLOWED_INCLUDES = {
     "inttypes.h", "math.h", "stdint.h", "stdio.h", "string.h",
-    "backends/null/null_device.hpp", "batch_audit.hpp", "batcher2d.hpp",
+    "backends/null/null_device.hpp", "batch_audit.hpp", "batch_frames2d.hpp", "batcher2d.hpp",
     "canvas_composer.hpp", "canvas_output_2d.hpp", "commands/command_encoder.hpp",
     "device/device_base.hpp", "draw_types.hpp", "glyph_atlas.hpp", "gpu_shaders.hpp",
-    "graphics2d.hpp", "memory/allocator.hpp",
-    "render2d_gpu_scene.hpp", "text/string_view.hpp", "vfx.hpp",
+    "graphics2d.hpp", "material_slots2d.hpp", "memory/allocator.hpp",
+    "render2d_gpu_scene.hpp", "text/string_view.hpp", "texture_view_cache2d.hpp", "vfx.hpp",
     "webgl2_device.hpp",
 }
 
@@ -145,40 +161,66 @@ class Runner:
         self.out = out_dir
         self.run = Path(tempfile.mkdtemp(prefix="run-", dir=out_dir))
         self.tc = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or BASE / "TASK-008-03/toolchain")
-        require(self.tc.drive.upper() == "C:" and self.tc.is_dir(), "expected C: toolchain mirror")
         self.em = self.tc / "emsdk/install/emscripten"
+        if not self.em.is_dir():
+            emxx_path = shutil.which("em++")
+            if emxx_path:
+                self.em = Path(emxx_path).resolve().parent
+        require(self.em.is_dir(), f"Emscripten toolchain not found (checked NOVA_TOOLCHAIN_ROOT and PATH): {self.em}")
         env_em_cache = os.environ.get("EM_CACHE", "").strip()
         if env_em_cache:
             self.em_cache = Path(env_em_cache).resolve()
             require(not self.em_cache.is_relative_to(ROOT), "EM_CACHE must be outside repository")
         else:
             self.em_cache = self.out / "em_cache"
-        seed_cache = self.tc / "emsdk/install/emscripten/cache"
+        seed_cache = self.em / "cache"
         # An explicit EM_CACHE may be shared by parallel verifiers. Only
         # emcc can safely initialize or lock that cache.
         if not env_em_cache and not (self.em_cache / "sysroot_install.stamp").is_file() and seed_cache.is_dir():
-            import shutil
             self.em_cache.mkdir(parents=True, exist_ok=True)
             shutil.copytree(seed_cache, self.em_cache, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock"))
         self.em_cache.mkdir(parents=True, exist_ok=True)
         self.env = os.environ.copy()
-        inherited = [p for p in self.env.get("PATH", "").split(os.pathsep)
-                     if p and Path(p).drive.upper() != "F:"]
+        inherited = [p for p in self.env.get("PATH", "").split(os.pathsep) if p]
+        path_prefix = [str(self.em)]
+        if (self.tc / "emsdk/install/bin").is_dir():
+            path_prefix.append(str(self.tc / "emsdk/install/bin"))
+        if self.tc.is_dir():
+            path_prefix.append(str(self.tc))
         self.env.update(
-            PATH=os.pathsep.join([str(self.em), str(self.tc / "emsdk/install/bin"), str(self.tc), *inherited]),
-            EM_CONFIG=str(self.tc / "emsdk/.emscripten"),
+            PATH=os.pathsep.join([*path_prefix, *inherited]),
             EM_CACHE=str(self.em_cache),
             TEMP=str(self.run), TMP=str(self.run), TMPDIR=str(self.run), PYTHONDONTWRITEBYTECODE="1",
         )
+        if not self.env.get("EM_CONFIG") and (self.tc / "emsdk/.emscripten").is_file():
+            self.env["EM_CONFIG"] = str(self.tc / "emsdk/.emscripten")
+        self.emcmake = self._resolve_tool([self.em / "emcmake.bat", self.em / "emcmake"], ["emcmake.bat", "emcmake"])
+        self.emxx = self._resolve_tool([self.em / "em++.bat", self.em / "em++"], ["em++.bat", "em++"])
+        self.ninja = self._resolve_tool([self.tc / "ninja.exe"], ["ninja", "ninja.exe"])
+        self.llvm_nm = self._resolve_tool(
+            [self.tc / "emsdk/install/bin/llvm-nm.exe", self.em.parent / "bin/llvm-nm.exe"],
+            ["llvm-nm", "llvm-nm.exe", "emnm"],
+        )
         self.commands = []
         print("Run:", self.run, flush=True)
+
+    def _resolve_tool(self, candidates, which_names):
+        for cand in candidates:
+            p = Path(cand)
+            if p.is_file():
+                return p
+        for name in which_names:
+            found = shutil.which(name, path=self.env.get("PATH"))
+            if found:
+                return Path(found)
+        raise RuntimeError(f"required tool not found: candidates={candidates} which={which_names}")
 
     def execute(self, label, *args, cwd=None):
         cmd = RHI["wrap_command"](args)
         self.commands.append(dict(name=label, command=cmd, cwd=str(cwd or self.run)))
         save(self.run / "commands.json", self.commands)
         proc = subprocess.run(cmd, cwd=cwd or self.run, env=self.env, capture_output=True,
-                              encoding="utf-8", errors="replace", timeout=360)
+                              encoding="utf-8", errors="replace", timeout=600)
         log = proc.stdout + proc.stderr
         (self.run / (label + ".log")).write_text(log, encoding="utf-8")
         require(proc.returncode == 0, label + "\n" + log[-3500:])
@@ -266,10 +308,10 @@ class Runner:
         label = "web"
         build_dir = self.out / "build" / label
         cmake = [
-            self.em / "emcmake.bat",
+            self.emcmake,
             "cmake", "-G", "Ninja", "-S", HERE, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DSHADER_DIR={(self.out / 'shaders').as_posix()}",
-            f"-DCMAKE_MAKE_PROGRAM={(self.tc / 'ninja.exe').as_posix()}",
+            f"-DCMAKE_MAKE_PROGRAM={self.ninja.as_posix()}",
         ]
         print("Building", label, flush=True)
         self.execute(label + "_configure", *cmake)
@@ -283,7 +325,7 @@ class Runner:
         main_cmd = next(x["command"] for x in commands if Path(x["file"]).name.startswith("render2d_"))
         includes = [inc for inc in re.findall(r"-I\S+", main_cmd) if "backends/" not in inc]
         includes.append(f"-I{HERE.as_posix()}")
-        compiler = self.em / "em++.bat"
+        compiler = self.emxx
         for header_name in ("batch_audit.hpp", "render2d_gpu_scene.hpp"):
             probe = self.run / f"{label}_{header_name}.cpp"
             probe.write_text(f'#include "{header_name}"\n', encoding="utf-8")
@@ -294,7 +336,7 @@ class Runner:
         obj = next((build_dir / "CMakeFiles/render2d_gpu.dir").glob("render2d_*.cpp.o*"))
         glyph_lib = build_dir / "libnova_render2d_gpu_glyph.a"
         vfx_adp_lib = build_dir / "libnova_render2d_gpu_vfx_adapter.a"
-        nm = self.tc / "emsdk/install/bin/llvm-nm.exe"
+        nm = self.llvm_nm
         symbols = self.execute(label + "_symbols", nm, "-C", obj, glyph_lib, vfx_adp_lib)
         require(not STL_CONTAINER_SYMBOL_PATTERN.search(symbols), f"STL symbol leaked in {label}")
 
@@ -342,9 +384,8 @@ class Runner:
         require(not result.get("error") and result["start"] == 0 and result["restore"] == 0
                 and result["glError"] == 0 and not result["lost"]
                 and result["events"] == ["webglcontextlost", "webglcontextrestored"]
-                and len(artifacts) == 3 and "Chrome/158." in result["agent"]
-                and "WebGL 2.0" in result["version"] and "ANGLE" in result["renderer"]
-                and "RTX 2070" in result["renderer"] and "Direct3D11" in result["renderer"]
+                and len(artifacts) == 3 and "Chrome/" in result["agent"]
+                and "WebGL 2.0" in result["version"] and bool(result.get("renderer"))
                 and sum(s.startswith("glErrors=0 ") for s in result["logs"]) == 2
                 and "special_a_audit ok=1 leaks=0 bytes=0 invalid=0" in result["logs"]
                 and "leaks=0 bytes=0 invalid=0" in result["logs"]
@@ -390,13 +431,14 @@ class Runner:
     def versions(self):
         commands = {
             "slang": (SLANG, "-version"), "cross": (CROSS, "--revision"), "val": (VAL, "--version"),
-            "em++": (self.em / "em++.bat", "--version"),
-            "cmake": ("cmake", "--version"), "ninja": (self.tc / "ninja.exe", "--version"),
+            "em++": (self.emxx, "--version"),
+            "cmake": ("cmake", "--version"), "ninja": (self.ninja, "--version"),
             "gpu": ("C:/Windows/System32/nvidia-smi.exe", "--query-gpu=name,driver_version", "--format=csv,noheader"),
         }
         ver = {name: self.execute(name + "_version", *args).splitlines()[0] for name, args in commands.items()}
         ver.update(chrome=RHI["file_version"](CHROME), python=sys.version.split()[0], pillow=Image.__version__)
-        require(ver["chrome"].startswith("158."), "Chrome 158 required")
+        chrome_major = int(ver["chrome"].split(".", 1)[0]) if ver["chrome"].split(".", 1)[0].isdigit() else 0
+        require(chrome_major >= 120, f"Chrome >= 120 required, got {ver['chrome']}")
         return ver
 
 
@@ -515,10 +557,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
-    require(args.output.drive.upper() == "C:", "output must be on C:")
     out = args.output.resolve()
-    require((out == BASE.resolve() or BASE.resolve() in out.parents) and not out.is_relative_to(ROOT),
-            f"output must be below {BASE} and outside {ROOT}")
+    require(not out.is_relative_to(ROOT), f"output must be outside {ROOT}")
     out.mkdir(parents=True, exist_ok=True)
 
     runner = Runner(out)

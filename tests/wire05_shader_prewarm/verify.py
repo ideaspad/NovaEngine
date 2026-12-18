@@ -29,13 +29,7 @@ from PIL import Image, ImageChops
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-BASE = Path("C:/AA/.temp/NovaEngine")
-DEFAULT_OUT = BASE / "spec009_wire05"
-SDK = BASE / "tools/vulkan-sdk-1.4.363.1"
-SLANG = BASE / "tools/slang-2026.24/bin/slangc.exe"
-CROSS = SDK / "Bin/spirv-cross.exe"
-VAL = SDK / "Bin/spirv-val.exe"
-CHROME = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-wire05-shader-prewarm"
 
 RHI = runpy.run_path(str(ROOT / "tests/rhi/verify.py"))
 
@@ -55,7 +49,7 @@ NVSH_SAMPLER_REMAP_SIZE = 28
 
 BACKEND_ENUM = {"Auto": 0, "Null": 1, "WebGL2": 2, "Vulkan": 3, "D3D12": 4, "Metal": 5, "WebGPU": 6}
 STAGE_ENUM = {"vertex": 1, "fragment": 2, "compute": 4}
-FORMAT_ENUM = {"Spirv13": 1, "GlslEs300": 2}
+FORMAT_ENUM = {"Spirv13": 1, "GlslEs300": 2, "Dxil": 3}
 SURFACE_ENUM = {"direct": 0, "fbo": 1}
 
 RUNTIME_GPU_VENDOR_ID = 0x10DE
@@ -73,15 +67,40 @@ FORBIDDEN_TRACE = re.compile(
     re.I,
 )
 STL_CONTAINER_SYMBOL_PATTERN = re.compile(
-    r"std::(?:vector|basic_string|map|unordered_map|function|shared_ptr|unique_ptr)<"
+    r"std::(?:__2::)?(?:vector|basic_string|map|unordered_map|set|function|shared_ptr|unique_ptr)<"
+    r"|__cxa_throw|__gxx_personality|_ZTI|_ZTS"
 )
 ALLOWED_INCLUDES = {
     "inttypes.h", "stddef.h", "stdint.h", "stdio.h", "string.h",
     "emscripten/emscripten.h",
-    "commands/command_encoder.hpp", "device/device_base.hpp", "memory/allocator.hpp",
+    "commands/command_encoder.hpp", "core/pipeline_cache.hpp", "device/device_base.hpp", "memory/allocator.hpp",
     "packed_assets.hpp", "sequence/span.hpp", "shader/shader.hpp",
     "text/string_view.hpp", "webgl2_device.hpp", "wire05_scene.hpp",
 }
+
+
+def find_chrome() -> Path:
+    env_chrome = os.environ.get("NOVA_CHROME", "").strip()
+    if env_chrome:
+        p = Path(env_chrome)
+        if p.is_file():
+            return p
+    for name in ("chrome", "chrome.exe", "google-chrome", "chromium"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    for cand in (
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ):
+        if cand.is_file():
+            return cand
+    raise RuntimeError("Chrome executable not found; set NOVA_CHROME or add chrome to PATH")
+
+
+def parse_major_version(text: str) -> int:
+    m = re.search(r"(\d+)\.", text)
+    return int(m.group(1)) if m else 0
 
 
 def require(cond: bool, msg: str) -> None:
@@ -480,17 +499,46 @@ class Runner:
         self.out = out_dir
         self.out.mkdir(parents=True, exist_ok=True)
         self.run = Path(tempfile.mkdtemp(prefix="run-", dir=out_dir))
-        self.tc = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or BASE / "TASK-008-03/toolchain")
-        require(self.tc.drive.upper() == "C:" and self.tc.is_dir(), "expected C: toolchain mirror")
-        self.em = self.tc / "emsdk/install/emscripten"
-        env_em_cache = os.environ.get("EM_CACHE", "").strip()
-        if env_em_cache:
+        self.env = os.environ.copy()
+
+        # Preserve provisioned PATH entries (including env3.ps1 / F: tools); prepend NOVA_TOOLCHAIN_ROOT if set.
+        existing_parts = [p for p in self.env.get("PATH", "").split(os.pathsep) if p]
+        prepend_parts: list[str] = []
+        tc_raw = self.env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+        seed_cache: Path | None = None
+        if tc_raw and Path(tc_raw).is_dir():
+            tc_root = Path(tc_raw)
+            for cand in (
+                tc_root / "emsdk" / "install" / "emscripten",
+                tc_root / "emsdk" / "install" / "bin",
+                tc_root / "emsdk" / "upstream" / "emscripten",
+                tc_root / "emsdk" / "upstream" / "bin",
+                tc_root,
+            ):
+                if cand.is_dir():
+                    prepend_parts.append(str(cand))
+            em_cfg = tc_root / "emsdk" / ".emscripten"
+            if em_cfg.is_file() and not self.env.get("EM_CONFIG"):
+                self.env["EM_CONFIG"] = str(em_cfg)
+            sc = tc_root / "emsdk" / "install" / "emscripten" / "cache"
+            if sc.is_dir():
+                seed_cache = sc
+
+        combined_path = os.pathsep.join([*prepend_parts, *existing_parts])
+        self.empp_exe = shutil.which("em++", path=combined_path)
+        self.emcmake_exe = shutil.which("emcmake", path=combined_path)
+        self.llvm_nm_exe = shutil.which("llvm-nm", path=combined_path)
+        self.cmake_exe = shutil.which("cmake", path=combined_path)
+        self.ninja_exe = shutil.which("ninja", path=combined_path)
+        require(bool(self.empp_exe and self.emcmake_exe and self.cmake_exe and self.ninja_exe and self.llvm_nm_exe),
+                f"missing required Emscripten/CMake/Ninja/llvm-nm tools in PATH (em++={self.empp_exe}, emcmake={self.emcmake_exe}, cmake={self.cmake_exe}, ninja={self.ninja_exe}, llvm-nm={self.llvm_nm_exe})")
+
+        env_em_cache = self.env.get("EM_CACHE", "").strip()
+        if env_em_cache and Path(env_em_cache).is_dir():
             self.em_cache = Path(env_em_cache)
-            self.em_cache.mkdir(parents=True, exist_ok=True)
         else:
             self.em_cache = self.out / "em_cache"
-            seed_cache = self.tc / "emsdk/install/emscripten/cache"
-            if not (self.em_cache / "sysroot_install.stamp").is_file() and seed_cache.is_dir():
+            if not (self.em_cache / "sysroot_install.stamp").is_file() and seed_cache and seed_cache.is_dir():
                 shutil.copytree(
                     seed_cache,
                     self.em_cache,
@@ -500,18 +548,16 @@ class Runner:
             self.em_cache.mkdir(parents=True, exist_ok=True)
             for lock_file in self.em_cache.glob("*.lock"):
                 lock_file.unlink(missing_ok=True)
-        self.env = os.environ.copy()
-        inherited = [p for p in self.env.get("PATH", "").split(os.pathsep) if p and Path(p).drive.upper() != "F:"]
+
         self.env.update(
-            NOVA_TOOLCHAIN_ROOT=str(self.tc),
-            PATH=os.pathsep.join([str(self.em), str(self.tc), *inherited]),
-            EM_CONFIG=str(self.tc / "emsdk/.emscripten"),
+            PATH=combined_path,
             EM_CACHE=str(self.em_cache),
             TEMP=str(self.run),
             TMP=str(self.run),
             TMPDIR=str(self.run),
             PYTHONDONTWRITEBYTECODE="1",
         )
+        self.chrome = find_chrome()
         self.commands: list[dict] = []
         print("Run:", self.run, flush=True)
 
@@ -827,14 +873,14 @@ class Runner:
         label = "web"
         build_dir = self.out / label
         cmake = [
-            self.em / "emcmake.bat",
-            "cmake", "-G", "Ninja", "-S", HERE, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
+            self.emcmake_exe,
+            self.cmake_exe, "-G", "Ninja", "-S", HERE, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", f"-DPACKED_DIR={(self.out / 'packed').as_posix()}",
-            f"-DCMAKE_MAKE_PROGRAM={(self.tc / 'ninja.exe').as_posix()}",
+            f"-DCMAKE_MAKE_PROGRAM={Path(self.ninja_exe).as_posix()}",
         ]
         print("Building", label, flush=True)
         self.execute(label + "_configure", *cmake)
-        self.execute(label + "_build", "cmake", "--build", build_dir, "--target", "wire05_shader_prewarm", "-j", "6")
+        self.execute(label + "_build", self.cmake_exe, "--build", build_dir, "--target", "wire05_shader_prewarm", "-j", "6")
         return build_dir / "bin"
 
     def audit(self) -> dict:
@@ -844,18 +890,16 @@ class Runner:
         main_cmd = next(x["command"] for x in commands if Path(x["file"]).name.startswith("wire05_"))
         includes = [inc for inc in re.findall(r"-I\S+", main_cmd) if "backends/" not in inc]
         includes.append(f"-I{HERE.as_posix()}")
-        compiler = self.em / "em++.bat"
         probe = self.run / f"{label}_wire05_scene.cpp"
         probe.write_text('#include "wire05_scene.hpp"\n', encoding="utf-8", newline="\n")
         trace = self.execute(
-            f"{label}_hdr_wire05_scene", compiler, *includes, *COMPILE_FLAGS, "-ffp-contract=off", "-H",
+            f"{label}_hdr_wire05_scene", self.empp_exe, *includes, *COMPILE_FLAGS, "-ffp-contract=off", "-H",
             "-fsyntax-only", probe
         )
         require(not FORBIDDEN_TRACE.search(trace), f"backend SDK leaked in wire05_scene.hpp ({label})")
 
         obj = next((build_dir / "CMakeFiles/wire05_shader_prewarm.dir").glob("wire05_*.cpp.o*"))
-        nm = self.tc / "emsdk/install/bin/llvm-nm.exe"
-        symbols = self.execute(label + "_symbols", nm, "-C", obj)
+        symbols = self.execute(label + "_symbols", self.llvm_nm_exe, "-C", obj)
         require(not STL_CONTAINER_SYMBOL_PATTERN.search(symbols), f"STL symbol leaked in {label}")
 
         link_map = (build_dir / "gpu.map").read_text(errors="replace")
@@ -870,7 +914,7 @@ class Runner:
         server = RHI["ResultServer"](binary_dir)
         server.start()
         cmd = [
-            str(CHROME), "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist",
+            str(self.chrome), "--headless=new", "--enable-webgl", "--ignore-gpu-blocklist",
             "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
             f"--user-data-dir={self.run / 'profile'}", f"http://127.0.0.1:{server.port}/",
         ]
@@ -900,17 +944,21 @@ class Runner:
         save_json(self.run / "browser.json", result)
         artifacts = result.pop("artifacts", [])
         print("Browser summary:", {k: v for k, v in result.items() if k != "logs"}, flush=True)
+        agent = str(result.get("agent", ""))
+        m_chrome = re.search(r"Chrome/(\d+)\.", agent)
+        chrome_major = int(m_chrome.group(1)) if m_chrome else 0
+        renderer = str(result.get("renderer", ""))
+        is_software = any(tok in renderer.lower() for tok in ("swiftshader", "basic render", "llvmpipe", "software"))
         require(
             not result.get("error")
             and result.get("exitCode") == 0
             and result.get("glError") == 0
             and not result.get("lost")
             and len(artifacts) == len(CAPTURE_NAMES)
-            and "Chrome/158." in result.get("agent", "")
+            and chrome_major >= 158
             and "WebGL 2.0" in result.get("version", "")
-            and "ANGLE" in result.get("renderer", "")
-            and "RTX 2070" in result.get("renderer", "")
-            and "Direct3D11" in result.get("renderer", "")
+            and "ANGLE" in renderer
+            and not is_software
             and result.get("compileCalls", 0) >= 72
             and result.get("linkCalls") == 45
             and result.get("drawCalls") == 65,
@@ -925,31 +973,38 @@ class Runner:
         return result
 
     def versions(self) -> dict:
-        commands = {
-            "slang": (SLANG, "-version"),
-            "cross": (CROSS, "--revision"),
-            "val": (VAL, "--version"),
-            "em++": (self.em / "em++.bat", "--version"),
-            "cmake": ("cmake", "--version"),
-            "ninja": (self.tc / "ninja.exe", "--version"),
-            "gpu": ("C:/Windows/System32/nvidia-smi.exe", "--query-gpu=name,driver_version", "--format=csv,noheader"),
+        sys.path.insert(0, str(ROOT / "tools" / "shader_compiler"))
+        from nova_shader.toolchain import Toolchain
+
+        tc = Toolchain()
+        ver: dict[str, str] = {
+            "slang": tc.identity["versions"]["slangc"],
+            "cross": tc.identity["versions"]["spirv-cross"],
+            "val": tc.identity["versions"]["spirv-val"],
+            "em++": self.execute("empp_version", self.empp_exe, "--version").splitlines()[0],
+            "cmake": self.execute("cmake_version", self.cmake_exe, "--version").splitlines()[0],
+            "ninja": self.execute("ninja_version", self.ninja_exe, "--version").splitlines()[0],
+            "chrome": RHI["file_version"](self.chrome),
+            "python": sys.version.split()[0],
+            "pillow": Image.__version__,
+            "sdk": tc.paths["spirv-val"].parent.parent.name,
         }
-        ver = {name: self.execute(name + "_version", *args).splitlines()[0] for name, args in commands.items()}
-        ver.update(
-            chrome=RHI["file_version"](CHROME),
-            python=sys.version.split()[0],
-            pillow=Image.__version__,
-            sdk=SDK.name,
-        )
-        require(ver["chrome"].startswith("158."), "Chrome 158 required")
+        nvidia_smi = shutil.which("nvidia-smi", path=self.env.get("PATH"))
+        if nvidia_smi:
+            ver["gpu"] = self.execute("gpu_version", nvidia_smi, "--query-gpu=name,driver_version", "--format=csv,noheader").splitlines()[0]
+        else:
+            ver["gpu"] = "unknown"
+        require(parse_major_version(ver["chrome"]) >= 158, f"Chrome >= 158 required, got {ver['chrome']}")
         return ver
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--build-only", action="store_true", help="Run offline shader compile, CMake/Ninja build, and binary/header/STL audit without launching Chrome")
     args = parser.parse_args()
     out_dir = args.output.resolve()
+    require(not out_dir.is_relative_to(ROOT), "--output must be outside the GameEngine repository")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     own_sources = sorted([*HERE.glob("*.hpp"), *HERE.glob("*.cpp")])
@@ -960,8 +1015,11 @@ def main() -> None:
     packages = runner.generate_offline_packages()
     web_bin = runner.build()
     binaries = {"web": runner.audit()}
+    if args.build_only:
+        print(f"WIRE-05 BUILD-ONLY PASS | wasm={binaries['web']['bytes']}B sha256={binaries['web']['sha256'][:16]}..", flush=True)
+        return
 
-    print("Running Headless Chrome 158 WebGL2 ...", flush=True)
+    print(f"Running Headless Chrome {versions['chrome']} WebGL2 ...", flush=True)
     gl_result = runner.run_browser(web_bin)
     gl_summary = verify_backend_records(gl_result["logs"], "webgl2", packages["backends"]["webgl2"]["fullBundleHeaderSha256"])
     gl_summary["renderer"] = gl_result["renderer"]

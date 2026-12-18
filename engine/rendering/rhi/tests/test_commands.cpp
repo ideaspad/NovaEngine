@@ -292,6 +292,21 @@ void Cmd02RenderPassBoundaries(TestContext& context) {
         RenderPassDesc mismatched;
         mismatched.colorAttachments = Span<const RenderPassColorAttachment>(two, 2);
         NOVA_CHECK(context, encoder2.BeginRenderPass(mismatched).IsErr());
+        // Distinct attachments bypass overlap validation. The first extent
+        // must still constrain all subsequent color and depth attachments.
+        const auto small = device->CreateTexture(ColorTextureDesc(32, 32, Format::RGBA8Unorm));
+        NOVA_CHECK(context, small.IsOk());
+        if (small.IsOk()) {
+            const auto smallView = device->CreateTextureView(small.Value(), TextureViewDesc{});
+            NOVA_CHECK(context, smallView.IsOk());
+            if (smallView.IsOk()) {
+                two[1].view = smallView.Value();
+                NOVA_CHECK(context, encoder2.BeginRenderPass(mismatched).Code() == ErrorCode::InvalidArgument);
+                NOVA_CHECK(context, !encoder2.InRenderPass() && encoder2.CommandCount() == 0);
+                NOVA_CHECK(context, device->DestroyTextureView(smallView.Value()).IsOk());
+            }
+            NOVA_CHECK(context, device->DestroyTexture(small.Value()).IsOk());
+        }
         TextureDesc depthDesc = ColorTextureDesc(64, 64, Format::D32Float,
                                                  TextureUsage::DepthStencilAttachment | TextureUsage::Sampled);
         const Result<TextureHandle> depthTexture = device->CreateTexture(depthDesc);
@@ -845,6 +860,182 @@ void Cmd05FreezeAndSubmitSequence(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void Cmd06InStreamBarriersFinishIntoAndValidation(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto created = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, created.IsOk());
+        if (created.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> device = std::move(created.Value());
+        BufferDesc bufDesc;
+        bufDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst | BufferUsage::Vertex;
+        bufDesc.size = 64;
+        const Result<BufferHandle> srcBuf = device->CreateBuffer(bufDesc);
+        const Result<BufferHandle> dstBuf = device->CreateBuffer(bufDesc);
+        TextureDesc texDesc;
+        texDesc.format = Format::RGBA8Unorm;
+        texDesc.extent = Extent3D{16, 16, 1};
+        texDesc.usage = TextureUsage::ColorAttachment | TextureUsage::Sampled;
+        const Result<TextureHandle> colorTex = device->CreateTexture(texDesc);
+        NOVA_CHECK(context, srcBuf.IsOk() && dstBuf.IsOk() && colorTex.IsOk());
+        if (srcBuf.IsErr() || dstBuf.IsErr() || colorTex.IsErr()) {
+            return;
+        }
+        TextureViewDesc viewDesc;
+        const Result<TextureViewHandle> colorView = device->CreateTextureView(colorTex.Value(), viewDesc);
+        NOVA_CHECK(context, colorView.IsOk());
+        if (colorView.IsErr()) {
+            return;
+        }
+
+        // Verify VertexFormat::Unorm8x4 pipeline creation & properties.
+        NOVA_CHECK(context, VertexFormatByteSize(VertexFormat::Unorm8x4) == 4u);
+        NOVA_CHECK(context, IsVertexFormatNormalized(VertexFormat::Unorm8x4));
+        NOVA_CHECK(context, !IsVertexFormatInteger(VertexFormat::Unorm8x4));
+        ShaderModuleDesc vsDesc = ShaderDesc(ShaderStage::Vertex);
+        vsDesc.source = StringView("vs_unorm8x4");
+        ShaderModuleDesc fsDesc = ShaderDesc(ShaderStage::Fragment);
+        fsDesc.source = StringView("fs_unorm8x4");
+        PipelineLayoutDesc plDesc;
+        const Result<ShaderModuleHandle> vs = device->CreateShaderModule(vsDesc);
+        const Result<ShaderModuleHandle> fs = device->CreateShaderModule(fsDesc);
+        const Result<PipelineLayoutHandle> pl = device->CreatePipelineLayout(plDesc);
+        NOVA_CHECK(context, vs.IsOk() && fs.IsOk() && pl.IsOk());
+        RenderPipelineHandle unormPipe{};
+        if (vs.IsOk() && fs.IsOk() && pl.IsOk()) {
+            VertexBufferLayout vbLayout{0, 16, false};
+            VertexAttribute attrs[3] = {
+                {0, 0, VertexFormat::Float32x2, 0},
+                {1, 0, VertexFormat::Unorm8x4, 8},
+                {2, 0, VertexFormat::Uint32, 12},
+            };
+            ColorTargetState colorTarget;
+            colorTarget.format = Format::RGBA8Unorm;
+            RenderPipelineDesc rpDesc;
+            rpDesc.layout = pl.Value();
+            rpDesc.vertexShader = vs.Value();
+            rpDesc.fragmentShader = fs.Value();
+            rpDesc.vertexLayout.buffers = Span<const VertexBufferLayout>(&vbLayout, 1);
+            rpDesc.vertexLayout.attributes = Span<const VertexAttribute>(attrs, 3);
+            rpDesc.colorTargets = Span<const ColorTargetState>(&colorTarget, 1);
+            const Result<RenderPipelineHandle> rp = device->CreateRenderPipeline(rpDesc);
+            NOVA_CHECK(context, rp.IsOk());
+            if (rp.IsOk()) {
+                unormPipe = rp.Value();
+            }
+        }
+
+        // In-stream Barriers exact order + empty RecordBarriers no-op + inside-pass rejection.
+        Barrier b[3]{};
+        b[0].kind = ResourceKind::Buffer;
+        b[0].handle = srcBuf.Value().value;
+        b[0].bufferSize = 64;
+        b[0].srcStageMask = PipelineStage::Host;
+        b[0].srcAccessMask = AccessFlags::MemoryWrite;
+        b[0].dstStageMask = PipelineStage::Transfer;
+        b[0].dstAccessMask = AccessFlags::TransferRead;
+        b[1].kind = ResourceKind::Buffer;
+        b[1].handle = dstBuf.Value().value;
+        b[1].bufferSize = 64;
+        b[1].srcStageMask = PipelineStage::Host;
+        b[1].srcAccessMask = AccessFlags::MemoryWrite;
+        b[1].dstStageMask = PipelineStage::Transfer;
+        b[1].dstAccessMask = AccessFlags::TransferWrite;
+        b[2].kind = ResourceKind::Texture;
+        b[2].handle = colorTex.Value().value;
+        b[2].oldLayout = ResourceLayout::Undefined;
+        b[2].newLayout = ResourceLayout::ColorAttachment;
+        b[2].srcStageMask = PipelineStage::TopOfPipe;
+        b[2].dstStageMask = PipelineStage::ColorAttachmentOutput;
+        b[2].dstAccessMask = AccessFlags::ColorAttachmentWrite;
+
+        CommandEncoder encoder = std::move(MakeEncoder(*device, allocator.Context()).Value());
+        // Empty barrier span emits nothing.
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>()).IsOk());
+        NOVA_CHECK(context, encoder.CommandCount() == 0u && encoder.Barriers().Size() == 0u);
+        // Barriers(0, 2) -> Copy -> Barriers(2, 1) -> Pass(SetPipeline(Unorm8x4), Draw) -> EndPass.
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>(b, 2)).IsOk());
+        NOVA_CHECK(context, encoder.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 16).IsOk());
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>(b + 2, 1)).IsOk());
+
+        RenderPassColorAttachment colorAtt;
+        colorAtt.view = colorView.Value();
+        colorAtt.loadOp = LoadOp::Clear;
+        colorAtt.storeOp = StoreOp::Store;
+        RenderPassDesc passDesc;
+        passDesc.colorAttachments = Span<const RenderPassColorAttachment>(&colorAtt, 1);
+        NOVA_CHECK(context, encoder.BeginRenderPass(passDesc).IsOk());
+        // RecordBarriers inside render pass MUST fail without mutating stream or barrier table.
+        const u32 cmdsBefore = encoder.CommandCount();
+        const size_t barriersBefore = encoder.Barriers().Size();
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>(b, 1)).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, encoder.CommandCount() == cmdsBefore && encoder.Barriers().Size() == barriersBefore);
+        if (unormPipe.IsValid()) {
+            NOVA_CHECK(context, encoder.SetPipeline(unormPipe).IsOk());
+            NOVA_CHECK(context, encoder.SetVertexBuffer(0, srcBuf.Value(), 0).IsOk());
+            NOVA_CHECK(context, encoder.Draw(3, 1, 0, 0).IsOk());
+        }
+        NOVA_CHECK(context, encoder.EndRenderPass().IsOk());
+
+        CommandBuffer reused;
+        NOVA_CHECK(context, encoder.FinishInto(reused).IsOk());
+        NOVA_CHECK(context, reused.IsSealed() && reused.FormatVersion() == kCommandStreamFormatVersion &&
+                                   reused.DeviceEpoch() == device->GetEpoch());
+        NOVA_CHECK(context, (reinterpret_cast<uintptr_t>(reused.Bytes().Data()) % kCommandRecordAlignment) == 0u);
+        NOVA_CHECK(context, reused.Barriers().Size() == 3u);
+
+        // Verify exact in-stream CommandOp::Barriers positions and (first, count) payloads.
+        CommandStreamReader reader = reused.Reader();
+        CommandRecordView rec{};
+        NOVA_CHECK(context, reader.Next(rec) && rec.op == CommandOp::Barriers);
+        CommandBarriersPayload bp0{};
+        NOVA_CHECK(context, rec.ReadPayload(bp0) && bp0.first == 0u && bp0.count == 2u);
+        NOVA_CHECK(context, reader.Next(rec) && rec.op == CommandOp::CopyBufferToBuffer);
+        NOVA_CHECK(context, reader.Next(rec) && rec.op == CommandOp::Barriers);
+        CommandBarriersPayload bp1{};
+        NOVA_CHECK(context, rec.ReadPayload(bp1) && bp1.first == 2u && bp1.count == 1u);
+        NOVA_CHECK(context, reader.Next(rec) && rec.op == CommandOp::BeginRenderPass);
+
+        // Steady-state FinishInto reuse via memcpy: 0 new allocations on equal/smaller command buffer.
+        CommandEncoderDescriptor reuseDesc;
+        NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), reuseDesc).IsOk());
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>(b, 2)).IsOk());
+        NOVA_CHECK(context, encoder.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 16).IsOk());
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>(b + 2, 1)).IsOk());
+        const u64 attemptsBefore = allocator.Attempts();
+        NOVA_CHECK(context, encoder.FinishInto(reused).IsOk());
+        NOVA_CHECK(context, allocator.Attempts() == attemptsBefore);
+
+        // CommandEncoderDescriptor::commandLimit enforcement.
+        CommandEncoderDescriptor limitDesc;
+        limitDesc.commandLimit = 2u;
+        NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), limitDesc).IsOk());
+        NOVA_CHECK(context, encoder.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 8).IsOk());
+        NOVA_CHECK(context, encoder.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 8).IsOk());
+        NOVA_CHECK(context, encoder.CopyBufferToBuffer(srcBuf.Value(), 0, dstBuf.Value(), 0, 8).Code() ==
+                                   ErrorCode::OutOfCapacity);
+
+        // CommandRecordStride overflow guard and unaligned ValidateCommandStream ReadPayload safety.
+        NOVA_CHECK(context, CommandRecordStride(static_cast<size_t>(-1)) == 0u);
+        NOVA_CHECK(context, CommandRecordStride(kMaxCommandPayloadBytes + 1u) == 0u);
+        alignas(64) u8 rawBuf[136]{};
+        // Copy valid 2-command stream starting at +1 (intentionally unaligned pointer) to verify UB-free ReadPayload.
+        CommandEncoderDescriptor smallDesc;
+        NOVA_CHECK(context, encoder.Initialize(*device, allocator.Context(), smallDesc).IsOk());
+        NOVA_CHECK(context, encoder.RecordBarriers(Span<const Barrier>(b, 1)).IsOk());
+        CommandBuffer smallBuf;
+        NOVA_CHECK(context, encoder.FinishInto(smallBuf).IsOk());
+        NOVA_CHECK(context, smallBuf.Bytes().Size() == 64u);
+        memcpy(rawBuf + 1u, smallBuf.Bytes().Data(), 64u);
+        const CommandStreamValidationResult unalignedOk =
+                ValidateCommandStream(Span<const u8>(rawBuf + 1u, 64u), 1u, 1u);
+        NOVA_CHECK(context, unalignedOk.ok && unalignedOk.consumedBarriers == 1u && unalignedOk.parsedCommands == 1u);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunCommandTests(TestContext& context) {
@@ -857,6 +1048,8 @@ void RunCommandTests(TestContext& context) {
     RunCase(context, "CMD-04 draw/index range replay and command-localized errors",
             Cmd04DrawAndIndexBounds);
     RunCase(context, "CMD-05 frozen submission sequence and rejection paths", Cmd05FreezeAndSubmitSequence);
+    RunCase(context, "CMD-06 in-stream barriers, FinishInto memcpy reuse, Unorm8x4 and validation",
+            Cmd06InStreamBarriersFinishIntoAndValidation);
     RunCase(context, "BUD-03 metadata growth failure and retry", CmdMetadataGrowthFailure);
 }
 

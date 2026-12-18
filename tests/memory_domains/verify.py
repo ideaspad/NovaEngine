@@ -154,7 +154,7 @@ def verify_stl_and_selftest() -> None:
 
 def parse_output(text: str, label: str) -> tuple[list[str], dict[str, str]]:
     case_lines = [line for line in text.splitlines() if line.startswith(("PASS ", "FAIL "))]
-    require(len(case_lines) == 22, f"{label}: expected 22 test cases, got {len(case_lines)}")
+    require(len(case_lines) == 23, f"{label}: expected 23 test cases, got {len(case_lines)}")
     for line in case_lines:
         require(line.startswith("PASS "), f"{label}: test case failed: {line}")
     m = SUMMARY_RE.search(text)
@@ -302,11 +302,43 @@ def main() -> int:
     cost = out / "memory_cost.js"
     run_cmd(out, "cost_build", [
         "em++", *WASM_RELEASE_FLAGS, *includes, str(HERE / "test_memory_cost.cpp"),
-        *WASM_RELEASE_LINK_FLAGS, "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc", "-o", str(cost),
+        *WASM_RELEASE_LINK_FLAGS, "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free", "-o", str(cost),
     ], env)
     _, cost_text = run_cmd(out, "cost_run", ["node", str(cost)], env)
-    require("COST PASS" in cost_text, "heap allocation probe failed")
+    require("COST PASS" in cost_text and "magic_zeroed=1" in cost_text, "heap allocation / magic zero probe failed")
     print(cost_text.strip(), flush=True)
+
+    # Verify Shipping profile demotes DomainBoundAllocator while exposing TrackedMemorySession via foundation.hpp.
+    ship_dir = out / "shipping_probe"
+    ship_dir.mkdir(parents=True, exist_ok=True)
+    ship_ok = ship_dir / "ship_ok.cpp"
+    ship_ok.write_text(
+        '#include "foundation.hpp"\n'
+        'void CheckTracked(nova::MemoryAccounting& a, nova::AllocatorContext c) {\n'
+        '    nova::TrackedMemorySession s(a, c);\n'
+        '    nova::TrackedMemorySnapshot snap{};\n'
+        '    s.CopySnapshot(snap);\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    run_cmd(out, "shipping_ok_build", [
+        "em++", *COMMON_WARN_FLAGS, "-DNOVA_SHIPPING=1", *includes, "-fsyntax-only", str(ship_ok),
+    ], env)
+    ship_neg = ship_dir / "ship_neg.cpp"
+    ship_neg.write_text(
+        '#include "foundation.hpp"\n'
+        'void Bad(nova::MemoryAccounting& a) {\n'
+        '    nova::DomainBoundAllocator d(a, 0);\n'
+        '    (void)d;\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    rc_ship, ship_neg_out = run_cmd(out, "shipping_neg_build", [
+        "em++", *COMMON_WARN_FLAGS, "-DNOVA_SHIPPING=1", *includes, "-fsyntax-only", str(ship_neg),
+    ], env, check=False)
+    require(rc_ship != 0 and "DomainBoundAllocator" in ship_neg_out,
+            f"NOVA_SHIPPING=1 must reject DomainBoundAllocator:\n{ship_neg_out}")
+    print("SHIPPING-DEMOTION PASS (TrackedMemorySession exposed, DomainBoundAllocator rejected under NOVA_SHIPPING=1)", flush=True)
 
     # A fixed shared heap avoids view replacement in the worker stress test.
     threads = out / "memory_threads.js"

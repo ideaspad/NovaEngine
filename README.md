@@ -10,7 +10,7 @@
 
 当前聚焦离线二维引擎的独立复用、状态一致性和运行成本。优先核对驱动选择、固定步事务和真实消费者，再优化热路径。规则、关卡和界面内容由调用方提供。按 [ADR-0022](docs/adr/0022-showcase-regression.md) 移除的内置工程和对应专项不进入研发计划，已有引擎与工具验证继续保留。
 
-[ADR-0020](docs/adr/0020-core-scope.md) 保留 25 个领域，含 Testing & CI，并移出小游戏与自研动画。按 [ADR-0024](docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](docs/adr/0021-drop-native-windows.md)，鸿蒙不纳入当前范围），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品供桌面与移动浏览器分测）。当前仓库已具备 Emscripten WASM `30/30` CTest、Web 模板编译导出及 Android NDK/真机基础路径；Windows 原生运行壳/构建导出与 iOS 原生运行壳/后端/导出尚待重建或落地（详见 ADR-0024）。本轮 Kernel 固定步、Web 宿主恢复、Vulkan 分块上传及 `CommandEncoder`/`Batcher2D` 稳态零分配等核心修复均已落地并独立复核，但完整产品放行仍保持 `BLOCKED`。
+[ADR-0020](docs/adr/0020-core-scope.md) 保留 25 个领域，含 Testing & CI，并移出小游戏与自研动画。按 [ADR-0024](docs/adr/0024-four-platform-delivery.md)（取代 [ADR-0021](docs/adr/0021-drop-native-windows.md)，鸿蒙不纳入当前范围）与 [ADR-0026](docs/adr/0026-native-graphics.md)，**Windows（Native Win32 / Direct3D 12）、Android（GLES3 + Vulkan）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品供桌面与移动浏览器分测）。当前仓库已具备 Emscripten WASM `30/30` CTest、Web 模板编译导出及 Android NDK/真机基础路径；Windows 原生 DX12 后端/运行壳/构建导出（`shells/windows_dx12/`）与 iOS 原生运行壳/Metal 后端/导出尚待 N02/N03 落地（详见 ADR-0024、ADR-0026 与 [RFC-0014](docs/rfc/0014-native-graphics.md)）。本轮 Kernel 固定步、Web 宿主恢复、Vulkan 分块上传及 `CommandEncoder`/`Batcher2D` 稳态零分配等核心修复均已落地并独立复核，但完整产品放行仍保持 `BLOCKED`。
 
 M0–M5 和 IA–IE、IG 继续用于原任务调度与追溯。核心模块可独立交接，完整产品验收需要外部调用方制品及实际设备证据。当前尚未放行。范围详见[扩展边界](docs/architecture/EXTENSIONS.md)。
 

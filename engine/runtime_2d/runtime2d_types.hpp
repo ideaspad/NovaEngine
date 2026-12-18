@@ -13,6 +13,16 @@
 #include "math/vec2.hpp"
 #include "screen_adapter.hpp"
 
+namespace nova::ui {
+class UiSystem;
+class UiWindowStack;
+}
+
+namespace nova::i18n {
+class LocalizationServer;
+struct LocaleSnapshot;
+}
+
 namespace nova::runtime2d {
 
 inline constexpr uint32_t kDefaultViewportWidth = 640u;
@@ -23,6 +33,7 @@ inline constexpr double kDefaultMaxFrameDelta = 0.25;
 inline constexpr uint32_t kDefaultMaxSubSteps = 4u;
 
 inline constexpr uint32_t kMaxActors = 64u;
+inline constexpr uint32_t kDefaultSceneEntityCapacity = 512u;
 inline constexpr uint32_t kMaxScriptFields = 16u;
 
 // Canonical input action IDs wired into nova::input::ActionMap.
@@ -157,7 +168,12 @@ struct ScriptTickOutput {
     char statusUtf8[64]{};
 };
 
+class IScriptWorldContext;
+
 // Pure Foundation script host contract (zero daScript or STL leakage per ADR-0012).
+// Legacy Step(ScriptTickInput, ScriptTickOutput) stays compilable during G13 -> G14 transition;
+// hosts implementing the unified G13/G14 world bridge override SupportsWorldContext(), ResetWorld(),
+// and StepWorld() using engine/runtime_2d/script_world_api.hpp.
 class IScriptHost2D {
 public:
     virtual ~IScriptHost2D() = default;
@@ -170,6 +186,18 @@ public:
     [[nodiscard]] virtual uint32_t CurrentVersion() const noexcept = 0;
     [[nodiscard]] virtual uint32_t BindingFailureCount() const noexcept = 0;
     [[nodiscard]] virtual StringView LastDiagnostic() const noexcept { return StringView(); }
+
+    // Unified IScriptWorldContext bridge (G13 -> G14, RFC-0012 WP-11/WP-12).
+    [[nodiscard]] virtual uint64_t BoundTypeGuid() const noexcept { return 0u; }
+    [[nodiscard]] virtual bool SupportsWorldContext() const noexcept { return false; }
+    [[nodiscard]] virtual Result<void> ResetWorld(IScriptWorldContext& /*world*/) noexcept {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
+                                           StringView("IScriptWorldContext not implemented by script host"), 1u});
+    }
+    [[nodiscard]] virtual Result<void> StepWorld(IScriptWorldContext& /*world*/) noexcept {
+        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
+                                           StringView("IScriptWorldContext not implemented by script host"), 2u});
+    }
 };
 
 // Optional platform-specific GPU readback hook (keeps Vulkan/WebGL2 headers out of runtime_2d).
@@ -457,6 +485,21 @@ struct RuntimeSnapshot {
     uint64_t vfxEmitterHash = 0u;
 };
 
+// RFC-0012 WP-11. Rebuild consumers with the extended ProjectConfig and migrate
+// project-specific HUD checks into this optional, synchronous prepare hook.
+// A null hook keeps the generic locale path. The caller owns the context through
+// Shutdown. Never publish or retain borrowed candidate data here. Returning an
+// error cancels the candidate and preserves the currently published locale.
+using PrepareHudLocaleFn = Result<void> (*)(void* context, ui::UiSystem& uiSystem,
+                                            i18n::LocalizationServer& localization,
+                                            const i18n::LocaleSnapshot& candidate, StringView rmlOverride,
+                                            bool faultLast, uint32_t& writes) noexcept;
+
+struct InitialLocaleCsv {
+    StringView tag{};
+    StringView csv{};
+};
+
 struct ProjectConfig {
     AllocatorContext allocator{};
     rhi::IDevice* device = nullptr;
@@ -550,6 +593,24 @@ struct ProjectConfig {
     camera::SafeAreaPolicy safeAreaPolicy = camera::SafeAreaPolicy::WorldFullBleed_UIInset;
     camera::SafeAreaInsets safeAreaInsets{};
     float maxDpr = 2.0f;
+
+    // G13 / RFC-0012 Pillar 6 extensions (appended at tail; zero breakage for existing callers).
+    uint32_t sceneEntityCapacity = kDefaultSceneEntityCapacity;
+    bool enableModalBackdropBlur = false;
+    bool enableLegacyHudFixture = false;
+    PrepareHudLocaleFn prepareHudLocale = nullptr;
+    void* hudUserData = nullptr;
+    // Project-owned model and action registration before the first window opens.
+    // Errors unwind the entire unpublished UI stack during initialization.
+    Result<void> (*configureHud)(ui::UiWindowStack&) noexcept = nullptr;
+
+    // Borrowed until Initialize returns. Renderer2D retains its own validated package
+    // for device recovery. Both empty selects the embedded module fixture.
+    Span<const uint8_t> shaderManifestV2{};
+    Span<const uint8_t> builtinNvsh{};
+    // Borrowed until Initialize returns. Rebuild callers with this extended
+    // config. Each locale must be unique across these tables and the overrides.
+    Span<const InitialLocaleCsv> initialLocaleTables{};
 };
 
 // Pure Foundation summary of EngineApp::LastFrameReport() + Runtime2D joint-commit & quarantine state (C22-02 / C04-01).
@@ -910,6 +971,56 @@ struct ActiveModulesReport {
     uint64_t sessionId = 0u;
     uint64_t worldKey = 0u;
     char buildId[64]{};
+};
+
+// ============================================================================
+// G13 / RFC-0012 Frame Result Protocol, AsyncVFS Producer Hooks, Four Clock
+// Domains, and Cross-Frame External Texture View Cache Telemetry
+// ============================================================================
+
+enum class RuntimeFrameResultCode : int32_t {
+    Failed = 0,
+    Presented = 1,
+    FrameSlotBusy = 2,
+    NoOutput = 3,
+};
+
+struct RuntimeFrameResult {
+    RuntimeFrameResultCode code = RuntimeFrameResultCode::NoOutput;
+    uint64_t frameId = 0u;
+    uint64_t sessionId = 0u;
+    uint64_t worldKey = 0u;
+    uint64_t simTick = 0u;
+    uint64_t surfaceVersion = 0u;
+    uint32_t deviceGeneration = 0u;
+    uint32_t committedSteps = 0u;
+    uint8_t firstErrorStage = 0u;
+    Error firstError{};
+    bool directToDefaultFramebuffer = false;
+};
+
+struct RuntimeAsyncReadProducerHooks {
+    void* context = nullptr;
+    Result<void> (*onSubmit)(void* ctx, RuntimeAsyncReadTicket ticket, StringView path,
+                             uint64_t declaredBytes) noexcept = nullptr;
+    void (*onCancel)(void* ctx, RuntimeAsyncReadTicket ticket) noexcept = nullptr;
+};
+
+struct ExternalViewCacheStats {
+    uint64_t hits = 0u;
+    uint64_t creates = 0u;
+    uint64_t invalidations = 0u;
+    uint64_t reclaims = 0u;
+    uint64_t lastGeneration = 0u;
+    uint32_t activeCount = 0u;
+    uint32_t retiredPendingCount = 0u;
+};
+
+struct RuntimeClockState {
+    double fixedDt = kDefaultFixedDt;
+    float visualDt = 0.0f;
+    float uiUnscaledDt = 0.0f;
+    float interpolationAlpha = 1.0f;
 };
 
 using Runtime2DConfig = ProjectConfig;

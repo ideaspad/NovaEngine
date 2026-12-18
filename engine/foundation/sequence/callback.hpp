@@ -1,5 +1,6 @@
 #pragma once
 
+#include <assert.h>
 #include <type_traits>
 #include <utility>
 
@@ -28,8 +29,16 @@ public:
     Callback(Callback&& other) noexcept { MoveFrom(other); }
     Callback& operator=(Callback&& other) noexcept {
         if (this != &other) {
+            Function nextFunction = other.m_function;
+            void* nextContext = other.m_context;
+            Destroy nextDestroy = other.m_destroy;
+            other.m_function = nullptr;
+            other.m_context = nullptr;
+            other.m_destroy = nullptr;
             Reset();
-            MoveFrom(other);
+            m_function = nextFunction;
+            m_context = nextContext;
+            m_destroy = nextDestroy;
         }
         return *this;
     }
@@ -39,6 +48,7 @@ public:
 
     // Precondition: IsValid(). Invocation performs no allocation.
     R Invoke(Args... args) const {
+        assert(m_function != nullptr && "Callback::Invoke() called on invalid Callback");
         if constexpr (std::is_void_v<R>) {
             m_function(m_context, std::forward<Args>(args)...);
         } else {
@@ -47,12 +57,14 @@ public:
     }
 
     void Reset() noexcept {
-        if (m_destroy != nullptr) {
-            m_destroy(m_context);
-        }
+        Destroy destroy = m_destroy;
+        void* context = m_context;
         m_function = nullptr;
         m_context = nullptr;
         m_destroy = nullptr;
+        if (destroy != nullptr) {
+            destroy(context);
+        }
     }
 
 private:

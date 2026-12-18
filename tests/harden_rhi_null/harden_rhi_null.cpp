@@ -2179,6 +2179,673 @@ void CaseDefer04C07LifecyclePartialFailGenExhaustAndRetry(SuiteRunner& r) {
     r.RecordAllocator(alloc);
 }
 
+void CaseDefer05G02BudgetedTablesBackendIsolationSamplerAndPipeline(SuiteRunner& r) {
+    TrackingAllocator alloc;
+    {
+        // 1. Budgeted growable ResourceTable: OOM during growth preserves live entries,
+        //    maxCapacity enforces hard budget, FIFO free-list preserves slot ordering.
+        {
+            ResourceTable<BufferTag, u32> table;
+            H_ERR(r, table.Initialize(alloc.Context(), 4, 7u, 2), ErrorCode::InvalidArgument);
+            H_CHECK(r, table.Initialize(alloc.Context(), 2, 7u, 4).IsOk());
+            const Result<BufferHandle> h0 = table.Add(10u, 100u);
+            const Result<BufferHandle> h1 = table.Add(20u, 200u);
+            H_CHECK(r, h0.IsOk() && h1.IsOk() && table.LiveCount() == 2u && table.MaxCapacity() == 4u);
+
+            // Inject OOM on growth from 2 -> 4: MUST fail cleanly and keep h0/h1 intact.
+            alloc.FailOnAttempt(alloc.Attempts() + 1u);
+            const Result<BufferHandle> oomAdd = table.Add(30u, 300u);
+            alloc.AllowAll();
+            H_ERR(r, oomAdd, ErrorCode::OutOfMemory);
+            ErrorCode findErr = ErrorCode::Ok;
+            const u32* v0 = table.Find(h0.Value(), findErr);
+            const u32* v1 = table.Find(h1.Value(), findErr);
+            H_CHECK(r, v0 != nullptr && *v0 == 10u && v1 != nullptr && *v1 == 20u && table.LiveCount() == 2u);
+
+            // Retry growth succeeds up to budget=4; 5th exceeds budget.
+            const Result<BufferHandle> h2 = table.Add(30u, 300u);
+            const Result<BufferHandle> h3 = table.Add(40u, 400u);
+            H_CHECK(r, h2.IsOk() && h3.IsOk() && table.LiveCount() == 4u);
+            H_ERR(r, table.Add(50u, 500u), ErrorCode::OutOfCapacity);
+
+            // FIFO slot reuse order: remove h1 then h0 -> next Add reuses h1's slot first.
+            u64 outId = 0;
+            H_CHECK(r, table.Remove(h1.Value(), findErr, outId) && outId == 200u);
+            H_CHECK(r, table.Remove(h0.Value(), findErr, outId) && outId == 100u);
+            const Result<BufferHandle> reusedFirst = table.Add(21u, 201u);
+            const Result<BufferHandle> reusedSecond = table.Add(11u, 101u);
+            H_CHECK(r, reusedFirst.IsOk() && reusedFirst.Value().Index() == h1.Value().Index() &&
+                               reusedFirst.Value().Generation() == h1.Value().Generation() + 1u);
+            H_CHECK(r, reusedSecond.IsOk() && reusedSecond.Value().Index() == h0.Value().Index() &&
+                               reusedSecond.Value().Generation() == h0.Value().Generation() + 1u);
+        }
+
+        // 2. O(1) BackendObjectTable strict isolation from BeginDestroy deferred deletion.
+        {
+            auto devRes = MakeDevice(alloc.Context());
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            BackendObjectTable<BufferTag, u32> backendIndex;
+            H_CHECK(r, backendIndex.Initialize(alloc.Context(), 2, device->GetEpoch(), 16, 8).IsOk());
+
+            const BufferHandle bufA = device->CreateBuffer(MakeBufferDesc(32, BufferUsage::Vertex)).Value();
+            u64 idA = 0;
+            ErrorCode idErr = ErrorCode::Ok;
+            H_CHECK(r, device->GetResourceBackendId(ResourceKind::Buffer, bufA.value, idA, idErr) && idA != 0u);
+            H_CHECK(r, backendIndex.Insert(bufA, idA, u32(0xAAA1u)).IsOk());
+
+            const SubmissionToken tok1 = SubmitEmpty(*device, alloc.Context()).Value();
+            H_CHECK(r, tok1.IsValid());
+
+            // Retire A while tok1 is in-flight, detach into retired hash table keyed by idA.
+            H_CHECK(r, device->DestroyBuffer(bufA).IsOk());
+            const u64 allocsBeforeRetire = alloc.Succeeded();
+            H_CHECK(r, backendIndex.DetachToRetired(bufA, idA).IsOk());
+            H_CHECK(r, alloc.Succeeded() == allocsBeforeRetire); // Zero-alloc retire!
+            H_CHECK(r, backendIndex.LiveCount() == 0u && backendIndex.RetiredCount() == 1u);
+
+            // Reuse logical slot 0 immediately for bufB while bufA is still pending GPU completion!
+            const BufferHandle bufB = device->CreateBuffer(MakeBufferDesc(64, BufferUsage::Vertex)).Value();
+            H_CHECK(r, bufB.Index() == bufA.Index() && bufB.Generation() == bufA.Generation() + 1u);
+            u64 idB = 0;
+            H_CHECK(r, device->GetResourceBackendId(ResourceKind::Buffer, bufB.value, idB, idErr) && idB != idA);
+            H_CHECK(r, backendIndex.Insert(bufB, idB, u32(0xBBB2u)).IsOk());
+
+            // O(1) live lookup: bufA rejected (stale gen), bufB resolves cleanly, retired A untouched!
+            H_CHECK(r, backendIndex.Find(bufA) == nullptr);
+            const u32* liveB = backendIndex.Find(bufB);
+            const u32* retA = backendIndex.FindRetired(idA);
+            H_CHECK(r, liveB != nullptr && *liveB == 0xBBB2u && retA != nullptr && *retA == 0xAAA1u);
+
+            // Complete tok1 -> Take(bufA, idA) destroys ONLY bufA; bufB stays live and intact!
+            device->CompleteSubmissionsUpTo(tok1.value);
+            u32 destroyedObj = 0;
+            H_CHECK(r, backendIndex.Take(bufA, idA, destroyedObj) && destroyedObj == 0xAAA1u);
+            H_CHECK(r, !backendIndex.Take(bufA, idA, destroyedObj)); // Destroyed exactly once!
+            H_CHECK(r, backendIndex.RetiredCount() == 0u && backendIndex.LiveCount() == 1u);
+            H_CHECK(r, backendIndex.Find(bufB) != nullptr && *backendIndex.Find(bufB) == 0xBBB2u);
+            H_CHECK(r, device->GetBufferDesc(bufB).IsOk() && device->GetBufferDesc(bufB).Value().size == 64u);
+
+            // ResetForNewEpoch invalidates old-epoch lookups cleanly.
+            backendIndex.ResetForNewEpoch(device->GetEpoch() + 1u);
+            H_CHECK(r, backendIndex.LiveCount() == 0u && backendIndex.Find(bufB) == nullptr);
+            H_ERR(r, backendIndex.Insert(bufB, idB, u32(1u)), ErrorCode::CrossContext);
+            H_CHECK(r, device->DestroyBuffer(bufB).IsOk());
+        }
+
+        // 3. 65th+ active BindGroup succeeds within budget (aligned with BatchFrames2D 128+ growth).
+        {
+            auto devRes = MakeDevice(alloc.Context());
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            const BufferHandle ubo =
+                    device->CreateBuffer(MakeBufferDesc(256, BufferUsage::Uniform | BufferUsage::CopyDst)).Value();
+            BindingLayoutEntry bglEntry{};
+            bglEntry.binding = 0;
+            bglEntry.type = BindingType::UniformBuffer;
+            bglEntry.visibility = ShaderStage::Vertex | ShaderStage::Fragment;
+            BindGroupLayoutDesc bglDesc{};
+            bglDesc.group = 0;
+            bglDesc.entries = Span<const BindingLayoutEntry>(&bglEntry, 1);
+            const BindGroupLayoutHandle bgl = device->CreateBindGroupLayout(bglDesc).Value();
+
+            BindGroupEntry bgEntry{};
+            bgEntry.binding = 0;
+            bgEntry.resource = BindGroupResource::FromBuffer(ubo, 0, 256);
+            BindGroupDesc bgDesc{};
+            bgDesc.layout = bgl;
+            bgDesc.entries = Span<const BindGroupEntry>(&bgEntry, 1);
+
+            BindGroupHandle groups[130]{};
+            bool allCreated = true;
+            for (u32 i = 0; i < 130u; ++i) {
+                const Result<BindGroupHandle> bg = device->CreateBindGroup(bgDesc);
+                if (bg.IsErr()) {
+                    allCreated = false;
+                    break;
+                }
+                groups[i] = bg.Value();
+            }
+            H_CHECK(r, allCreated && device->LiveBindGroupCount() == 130u);
+            H_CHECK(r, device->GetBindGroupEntries(groups[0]).IsOk() &&
+                               device->GetBindGroupEntries(groups[64]).IsOk() &&
+                               device->GetBindGroupEntries(groups[127]).IsOk() &&
+                               device->GetBindGroupEntries(groups[129]).IsOk());
+            for (u32 i = 0; i < 130u; ++i) {
+                H_CHECK(r, device->DestroyBindGroup(groups[i]).IsOk());
+            }
+            H_CHECK(r, device->LiveBindGroupCount() == 0u);
+            H_CHECK(r, device->DestroyBindGroupLayout(bgl).IsOk());
+            H_CHECK(r, device->DestroyBuffer(ubo).IsOk());
+        }
+
+        // 4. CreateSampler refcounting: 1st release decrements only (bound BG stays valid),
+        //    final release checks live BindGroup & deferred capacity transactionally and frees once.
+        {
+            auto devRes = MakeDevice(alloc.Context());
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            SamplerDesc sDesc{};
+            sDesc.minFilter = FilterMode::Linear;
+            sDesc.magFilter = FilterMode::Linear;
+            sDesc.label = StringView("shared_a");
+            const SamplerHandle s1 = device->CreateSampler(sDesc).Value();
+            sDesc.label = StringView("shared_b");
+            const SamplerHandle s2 = device->CreateSampler(sDesc).Value();
+            H_CHECK(r, s1 == s2 && device->LiveSamplerCount() == 1u &&
+                               device->Stats().samplerBackendCreates == 1u &&
+                               device->GetSamplerRefCount(s1).Value() == 2u);
+
+            BindingLayoutEntry bglEntry{};
+            bglEntry.binding = 0;
+            bglEntry.type = BindingType::Sampler;
+            bglEntry.visibility = ShaderStage::Fragment;
+            BindGroupLayoutDesc bglDesc{};
+            bglDesc.group = 0;
+            bglDesc.entries = Span<const BindingLayoutEntry>(&bglEntry, 1);
+            const BindGroupLayoutHandle bgl = device->CreateBindGroupLayout(bglDesc).Value();
+            BindGroupEntry bgEntry{};
+            bgEntry.binding = 0;
+            bgEntry.resource = BindGroupResource::FromSampler(s1);
+            BindGroupDesc bgDesc{};
+            bgDesc.layout = bgl;
+            bgDesc.entries = Span<const BindGroupEntry>(&bgEntry, 1);
+            const BindGroupHandle bg = device->CreateBindGroup(bgDesc).Value();
+
+            // Releasing first reference while bound in bg MUST succeed (refCount 2 -> 1), keeping s2 alive.
+            H_CHECK(r, device->DestroySampler(s1).IsOk());
+            H_CHECK(r, device->LiveSamplerCount() == 1u && device->GetSamplerRefCount(s2).Value() == 1u &&
+                               device->GetBindGroupEntries(bg).IsOk());
+
+            // Final release while still bound in bg MUST fail and preserve refCount == 1.
+            H_ERR(r, device->DestroySampler(s2), ErrorCode::InvalidState);
+            H_CHECK(r, device->LiveSamplerCount() == 1u && device->GetSamplerRefCount(s2).Value() == 1u);
+
+            // Destroy bg, then verify final release destroys backend sampler once.
+            H_CHECK(r, device->DestroyBindGroup(bg).IsOk());
+            H_CHECK(r, device->DestroyBindGroupLayout(bgl).IsOk());
+            H_CHECK(r, device->DestroySampler(s2).IsOk());
+            H_CHECK(r, device->LiveSamplerCount() == 0u);
+            H_ERR(r, device->DestroySampler(s2), ErrorCode::InvalidHandle);
+            H_CHECK(r, CountDestroyAuditMatches(*device, ResourceKind::Sampler, s1.value) == 1u);
+        }
+
+        // 5. ResourceStateTracker::UnregisterBuffer / UnregisterTexture / UnregisterResource / Reset.
+        {
+            ResourceStateTracker tracker;
+            H_CHECK(r, tracker.Initialize(alloc.Context(), 16).IsOk());
+            NormalizedTextureDesc td{};
+            td.format = Format::RGBA8Unorm;
+            td.extent = Extent3D{8, 8, 1};
+            td.mipLevels = 1;
+            td.arrayLayers = 1;
+            H_CHECK(r, tracker.RegisterBuffer(0xB1, 64).IsOk());
+            H_CHECK(r, tracker.RegisterBuffer(0xB2, 64).IsOk());
+            H_CHECK(r, tracker.RegisterTexture(0xD1, td).IsOk());
+            H_CHECK(r, tracker.RegisterTexture(0xD2, td).IsOk());
+            H_CHECK(r, tracker.BufferCount() == 2u && tracker.TextureCount() == 2u);
+
+            // Unregister refused while scope is active.
+            H_CHECK(r, tracker.BeginScope(1).IsOk());
+            H_CHECK(r, !tracker.UnregisterBuffer(0xB1) && !tracker.UnregisterTexture(0xD1));
+            H_CHECK(r, tracker.EndScope().IsOk());
+
+            // Unregister outside scope shrinks tables and rejects duplicate unregister.
+            H_CHECK(r, tracker.UnregisterBuffer(0xB1) && !tracker.UnregisterBuffer(0xB1));
+            H_CHECK(r, tracker.UnregisterResource(ResourceKind::Texture, 0xD1) &&
+                               !tracker.UnregisterTexture(0xD1));
+            H_CHECK(r, tracker.BufferCount() == 1u && tracker.TextureCount() == 1u &&
+                               !tracker.HasResource(ResourceKind::Buffer, 0xB1) &&
+                               tracker.HasResource(ResourceKind::Buffer, 0xB2) &&
+                               !tracker.HasResource(ResourceKind::Texture, 0xD1) &&
+                               tracker.HasResource(ResourceKind::Texture, 0xD2));
+
+            // Reset clears all tracked state while preserving allocator for immediate reuse.
+            tracker.Reset();
+            H_CHECK(r, tracker.BufferCount() == 0u && tracker.TextureCount() == 0u);
+            H_CHECK(r, tracker.RegisterBuffer(0xB1, 128).IsOk() && tracker.BufferCount() == 1u);
+        }
+
+        // 6. VertexFormat::Unorm8x4, real DeviceTier validation, DepthStencilState stencil ops,
+        //    versioned PipelineProgramDesc v1 (1-tex/2-sampler, deep copy, canonical key & full match).
+        {
+            H_CHECK(r, static_cast<u8>(VertexFormat::Unorm8x4) == 8u && IsValidVertexFormat(VertexFormat::Unorm8x4) &&
+                               VertexFormatComponentCount(VertexFormat::Unorm8x4) == 4u &&
+                               VertexFormatByteSize(VertexFormat::Unorm8x4) == 4u &&
+                               !IsVertexFormatInteger(VertexFormat::Unorm8x4) &&
+                               IsVertexFormatNormalized(VertexFormat::Unorm8x4) &&
+                               IsVertexFormatInteger(VertexFormat::Uint32) &&
+                               !IsVertexFormatNormalized(VertexFormat::Uint32));
+
+            auto devRes = MakeDevice(alloc.Context());
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            BindingLayoutEntry bglEntries[4]{};
+            bglEntries[0] = {0, BindingType::SampledTexture, ShaderStage::Fragment, 1};
+            bglEntries[1] = {1, BindingType::Sampler, ShaderStage::Fragment, 1};
+            bglEntries[2] = {2, BindingType::Sampler, ShaderStage::Fragment, 1};
+            bglEntries[3] = {3, BindingType::UniformBuffer, ShaderStage::Vertex | ShaderStage::Fragment, 1};
+            BindGroupLayoutDesc bglDesc{};
+            bglDesc.group = 0;
+            bglDesc.entries = Span<const BindingLayoutEntry>(bglEntries, 4);
+            const BindGroupLayoutHandle bgl = device->CreateBindGroupLayout(bglDesc).Value();
+            PipelineLayoutDesc plDesc{};
+            plDesc.layouts = Span<const BindGroupLayoutHandle>(&bgl, 1);
+            const PipelineLayoutHandle pl = device->CreatePipelineLayout(plDesc).Value();
+            const ShaderModuleHandle vs = device->CreateShaderModule(MakeShaderDesc(ShaderStage::Vertex)).Value();
+            const ShaderModuleHandle fs = device->CreateShaderModule(MakeShaderDesc(ShaderStage::Fragment)).Value();
+
+            VertexBufferLayout vb{0, 48, true};
+            VertexAttribute attrs[3] = {
+                    {0, 0, VertexFormat::Float32x4, 0},
+                    {2, 0, VertexFormat::Unorm8x4, 24},
+                    {3, 0, VertexFormat::Uint32, 28},
+            };
+            ColorTargetState ct{};
+            ct.format = Format::RGBA8Unorm;
+            ct.blend.enabled = true;
+            ct.blend.color = {BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
+            ct.blend.alpha = {BlendFactor::One, BlendFactor::OneMinusSrcAlpha, BlendOp::Add};
+
+            RenderPipelineDesc rpDesc{};
+            rpDesc.label = StringView("label_one");
+            rpDesc.layout = pl;
+            rpDesc.vertexShader = vs;
+            rpDesc.fragmentShader = fs;
+            rpDesc.vertexLayout.buffers = Span<const VertexBufferLayout>(&vb, 1);
+            rpDesc.vertexLayout.attributes = Span<const VertexAttribute>(attrs, 3);
+            rpDesc.colorTargets = Span<const ColorTargetState>(&ct, 1);
+            rpDesc.depthStencil.format = Format::D24UnormS8Uint;
+            rpDesc.depthStencil.stencilEnabled = true;
+            rpDesc.depthStencil.stencilFront = {CompareOp::Equal, StencilOp::Keep, StencilOp::Keep, StencilOp::Replace};
+            rpDesc.depthStencil.stencilBack = rpDesc.depthStencil.stencilFront;
+
+            // Invalid stencil op rejected; real device tier parameter accepted.
+            RenderPipelineDesc badStencil = rpDesc;
+            badStencil.depthStencil.stencilFront.passOp = static_cast<StencilOp>(99);
+            H_ERR(r, ValidateRenderPipelineState(badStencil, device->GetLimits(), nullptr, DeviceTier::Tier0),
+                  ErrorCode::UnsupportedPlatform);
+
+            // Versioned PipelineProgramDesc v1 validation negatives.
+            PipelineProgramDesc badProg{};
+            badProg.version = 99u;
+            RenderPipelineDesc withProg = rpDesc;
+            withProg.programDesc = &badProg;
+            H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::UnsupportedPlatform);
+
+            badProg.version = kPipelineProgramDescVersion1;
+            badProg.structSize = 8u;
+            H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::InvalidArgument);
+
+            // ARR-01 normalizes nullptr to an empty span. Optional reflection
+            // inputs are omitted on this path (also exercised by WebGL2 GL13).
+            badProg.structSize = sizeof(PipelineProgramDesc);
+            badProg.inputs = Span<const PipelineShaderInputDesc>(nullptr, 2);
+            const PipelineKey128 safeKey = ComputeCanonicalPipelineKey(withProg);
+            H_CHECK(r, safeKey.IsValid() && badProg.inputs.IsEmpty());
+            const Result<RenderPipelineHandle> emptyInputs = device->CreateRenderPipeline(withProg);
+            H_CHECK(r, emptyInputs.IsOk() && device->DestroyRenderPipeline(emptyInputs.Value()).IsOk());
+            PipelineShaderInputDesc emptyComponents{0, ShaderScalarType::Float32, 0};
+            badProg.inputs = Span<const PipelineShaderInputDesc>(&emptyComponents, 1);
+            H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::InvalidArgument);
+
+            // Scalar mismatch (Uint32 shader input vs Float32x4 attribute) rejected.
+            PipelineShaderInputDesc badInput{0, ShaderScalarType::Uint32, 4};
+            badProg.inputs = Span<const PipelineShaderInputDesc>(&badInput, 1);
+            H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::InvalidArgument);
+
+            // Valid v1 programDesc: 1 image (0,0) + 2 samplers (0,1 Nearest -> unit 0, 0,2 Linear -> unit 1) + shared UBO.
+            char nearestBuf[16] = "zNearest";
+            char linearBuf[16] = "aLinear";
+            char uboBuf[16] = "uFrame";
+            PipelineShaderInputDesc goodInputs[3] = {
+                    {0, ShaderScalarType::Float32, 4},
+                    {2, ShaderScalarType::Float32, 4}, // Unorm8x4 normalizes to f32x4!
+                    {3, ShaderScalarType::Uint32, 1},  // Uint32 flags stays integer!
+            };
+            PipelineUniformBlockMapping uboBlock{};
+            uboBlock.group = 0;
+            uboBlock.binding = 3;
+            uboBlock.bindingPoint = 0;
+            uboBlock.visibility = ShaderStage::Vertex | ShaderStage::Fragment;
+            uboBlock.byteSize = 96;
+            uboBlock.aliasCount = 1;
+            uboBlock.aliases[0] = {ShaderStage::Vertex, StringView(uboBuf, 6), false};
+
+            PipelineUniformRangeDesc uboRange{};
+            uboRange.group = 0;
+            uboRange.binding = 3;
+            uboRange.visibility = ShaderStage::Vertex;
+            uboRange.byteOffset = 64;
+            uboRange.byteSize = 32;
+            uboRange.blockByteSize = 96;
+
+            PipelineCombinedSamplerMapping dualPairs[2]{};
+            dualPairs[0].imageGroup = 0;
+            dualPairs[0].imageBinding = 0;
+            dualPairs[0].samplerGroup = 0;
+            dualPairs[0].samplerBinding = 1;
+            dualPairs[0].textureUnit = 0;
+            dualPairs[0].visibility = ShaderStage::Fragment;
+            dualPairs[0].aliasCount = 1;
+            dualPairs[0].aliases[0] = {ShaderStage::Fragment, StringView(nearestBuf, 8), false};
+
+            dualPairs[1].imageGroup = 0;
+            dualPairs[1].imageBinding = 0;
+            dualPairs[1].samplerGroup = 0;
+            dualPairs[1].samplerBinding = 2;
+            dualPairs[1].textureUnit = 1;
+            dualPairs[1].visibility = ShaderStage::Fragment;
+            dualPairs[1].aliasCount = 1;
+            dualPairs[1].aliases[0] = {ShaderStage::Fragment, StringView(linearBuf, 7), false};
+
+            PipelineProgramDesc goodProg{};
+            goodProg.outputOrientation = PipelineOutputOrientation::OffscreenFbo;
+            goodProg.inputs = Span<const PipelineShaderInputDesc>(goodInputs, 3);
+            goodProg.uniformRanges = Span<const PipelineUniformRangeDesc>(&uboRange, 1);
+            goodProg.uniformBlocks = Span<const PipelineUniformBlockMapping>(&uboBlock, 1);
+            goodProg.combinedSamplers = Span<const PipelineCombinedSamplerMapping>(dualPairs, 2);
+
+            // Out-of-bounds uniformRange (subtraction overflow guard) rejected.
+            PipelineUniformRangeDesc overflowRange = uboRange;
+            overflowRange.byteSize = UINT32_MAX;
+            PipelineProgramDesc badRangeProg = goodProg;
+            badRangeProg.uniformRanges = Span<const PipelineUniformRangeDesc>(&overflowRange, 1);
+            withProg.programDesc = &badRangeProg;
+            H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::InvalidArgument);
+
+            // R1 (#460): duplicate alias across distinct combinedSamplers, cross-kind UBO+sampler alias collision,
+            // and embedded NUL in alias name must be rejected.
+            {
+                PipelineCombinedSamplerMapping dupPairs[2] = {dualPairs[0], dualPairs[1]};
+                dupPairs[1].aliases[0].name = dupPairs[0].aliases[0].name;
+                PipelineProgramDesc dupAliasProg = goodProg;
+                dupAliasProg.combinedSamplers = Span<const PipelineCombinedSamplerMapping>(dupPairs, 2);
+                withProg.programDesc = &dupAliasProg;
+                H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::AlreadyExists);
+
+                PipelineCombinedSamplerMapping crossPairs[2] = {dualPairs[0], dualPairs[1]};
+                crossPairs[0].aliases[0].name = uboBlock.aliases[0].name;
+                PipelineProgramDesc crossAliasProg = goodProg;
+                crossAliasProg.combinedSamplers = Span<const PipelineCombinedSamplerMapping>(crossPairs, 2);
+                withProg.programDesc = &crossAliasProg;
+                H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::AlreadyExists);
+
+                const char nulName[5] = {'u', 'A', '\0', 'B', 'C'};
+                PipelineCombinedSamplerMapping nulPairs[2] = {dualPairs[0], dualPairs[1]};
+                nulPairs[0].aliases[0].name = StringView(nulName, 5);
+                PipelineProgramDesc nulAliasProg = goodProg;
+                nulAliasProg.combinedSamplers = Span<const PipelineCombinedSamplerMapping>(nulPairs, 2);
+                withProg.programDesc = &nulAliasProg;
+                H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::InvalidArgument);
+            }
+
+            // R2 (#460): programDesc visibility exceeding BindGroupLayout entry visibility must be rejected.
+            {
+                PipelineCombinedSamplerMapping overVisPairs[2] = {dualPairs[0], dualPairs[1]};
+                overVisPairs[0].visibility = ShaderStage::Vertex | ShaderStage::Fragment; // BGL is Fragment-only!
+                PipelineProgramDesc overVisProg = goodProg;
+                overVisProg.combinedSamplers = Span<const PipelineCombinedSamplerMapping>(overVisPairs, 2);
+                withProg.programDesc = &overVisProg;
+                H_ERR(r, device->CreateRenderPipeline(withProg), ErrorCode::InvalidArgument);
+            }
+
+            // Create valid pipeline & wipe caller stack strings to verify deep copy!
+            withProg.programDesc = &goodProg;
+            const Result<RenderPipelineHandle> pDual = device->CreateRenderPipeline(withProg);
+            H_CHECK(r, pDual.IsOk());
+            memset(nearestBuf, 'X', sizeof(nearestBuf));
+            memset(linearBuf, 'Y', sizeof(linearBuf));
+            memset(uboBuf, 'Z', sizeof(uboBuf));
+
+            const RenderPipelineInfo* info = device->GetRenderPipelineInfo(pDual.Value()).Value();
+            H_CHECK(r, info != nullptr && info->hasProgramDesc && info->programDesc.combinedSamplers.Size() == 2u &&
+                               info->programDesc.combinedSamplers[0].aliases[0].name.View() == StringView("zNearest") &&
+                               info->programDesc.combinedSamplers[1].aliases[0].name.View() == StringView("aLinear") &&
+                               info->programDesc.uniformBlocks[0].aliases[0].name.View() == StringView("uFrame"));
+
+            // Restore strings and verify canonical key + RenderPipelineDescMatchesInfo parity:
+            // - Label change & reordered attributes match!
+            // - Blend change (Premul vs Alpha) and orientation change (Direct vs OffscreenFbo) do NOT match!
+            memcpy(nearestBuf, "zNearest", 8);
+            memcpy(linearBuf, "aLinear", 7);
+            memcpy(uboBuf, "uFrame", 6);
+            VertexAttribute reorderedAttrs[3] = {attrs[2], attrs[0], attrs[1]};
+            RenderPipelineDesc equiv = withProg;
+            equiv.label = StringView("different_label");
+            equiv.vertexLayout.attributes = Span<const VertexAttribute>(reorderedAttrs, 3);
+            H_CHECK(r, ComputeCanonicalPipelineKey(equiv) == ComputeCanonicalPipelineKey(withProg) &&
+                               RenderPipelineDescMatchesInfo(equiv, *info));
+
+            ColorTargetState premulCt = ct;
+            premulCt.blend.color.srcFactor = BlendFactor::One;
+            RenderPipelineDesc diffBlend = withProg;
+            diffBlend.colorTargets = Span<const ColorTargetState>(&premulCt, 1);
+            H_CHECK(r, ComputeCanonicalPipelineKey(diffBlend) != ComputeCanonicalPipelineKey(withProg) &&
+                               !RenderPipelineDescMatchesInfo(diffBlend, *info));
+
+            PipelineProgramDesc directProg = goodProg;
+            directProg.outputOrientation = PipelineOutputOrientation::Direct;
+            RenderPipelineDesc diffOrient = withProg;
+            diffOrient.programDesc = &directProg;
+            H_CHECK(r, ComputeCanonicalPipelineKey(diffOrient) != ComputeCanonicalPipelineKey(withProg) &&
+                               !RenderPipelineDescMatchesInfo(diffOrient, *info));
+
+            H_CHECK(r, device->DestroyRenderPipeline(pDual.Value()).IsOk());
+            H_CHECK(r, device->DestroyShaderModule(fs).IsOk());
+            H_CHECK(r, device->DestroyShaderModule(vs).IsOk());
+            H_CHECK(r, device->DestroyPipelineLayout(pl).IsOk());
+            H_CHECK(r, device->DestroyBindGroupLayout(bgl).IsOk());
+        }
+
+        // 7. Non-virtual DevicePreflightHandle / PreflightFrame: bad segment 1 rejects whole frame
+        //    with zero UploadRing consumption and zero device writes; valid 2-segment frame reserves & releases.
+        {
+            auto devRes = MakeDevice(alloc.Context(), 512);
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+
+            const DevicePreflightHandle preflight = device->GetPreflightHandle();
+            H_CHECK(r, preflight.IsValid() && preflight.epoch == device->GetEpoch());
+
+            const BufferHandle upBuf =
+                    device->CreateBuffer(MakeBufferDesc(128, BufferUsage::CopyDst | BufferUsage::Vertex)).Value();
+            const BufferHandle tempSrc =
+                    device->CreateBuffer(MakeBufferDesc(64, BufferUsage::CopySrc | BufferUsage::Vertex)).Value();
+
+            // Segment 0: valid empty command buffer.
+            CommandEncoder enc0 = std::move(MakeEncoder(*device, alloc.Context()).Value());
+            CommandBuffer seg0 = std::move(enc0.Finish().Value());
+            // Segment 1: copy referencing tempSrc (which we destroy after seal!).
+            CommandEncoder enc1 = std::move(MakeEncoder(*device, alloc.Context()).Value());
+            H_CHECK(r, enc1.CopyBufferToBuffer(tempSrc, 0, upBuf, 0, 32).IsOk());
+            CommandBuffer seg1Bad = std::move(enc1.Finish().Value());
+            H_CHECK(r, device->DestroyBuffer(tempSrc).IsOk());
+
+            PlannedSegmentDesc badSegs[2] = {{&seg0, 0u}, {&seg1Bad, 1u}};
+            PlannedUploadDesc up0{};
+            up0.segmentIndex = 0;
+            up0.uploadIndex = 0;
+            up0.commandByteOffset = kInvalidIndex32;
+            up0.kind = ResourceKind::Buffer;
+            up0.handleRaw = upBuf.value;
+            up0.byteOffset = 0;
+            up0.byteSize = 64;
+
+            FramePreflightRequest badReq{};
+            badReq.frameId = 42u;
+            badReq.expectedEpoch = device->GetEpoch();
+            badReq.segments = Span<const PlannedSegmentDesc>(badSegs, 2);
+            badReq.uploads = Span<const PlannedUploadDesc>(&up0, 1);
+
+            const size_t usedBefore = device->GetUploadRing().UsedBytes();
+            const Result<FramePreflightResult> badRes = preflight.Preflight(badReq);
+            H_CHECK(r, badRes.IsOk() && !badRes.Value().ok && badRes.Value().reservationId == 0u &&
+                               badRes.Value().firstError.segmentIndex == 1u &&
+                               badRes.Value().firstError.code == ErrorCode::InvalidHandle &&
+                               badRes.Value().firstError.commandByteOffset == 0u &&
+                               badRes.Value().firstError.resourceHandle == tempSrc.value &&
+                               device->GetUploadRing().UsedBytes() == usedBefore &&
+                               device->Stats().submissionsSucceeded == 0u);
+
+            // Valid 2-segment request succeeds and enforces single active reservation until released.
+            PlannedSegmentDesc goodSegs[2] = {{&seg0, 0u}, {&seg0, 1u}};
+            FramePreflightRequest goodReq = badReq;
+            goodReq.segments = Span<const PlannedSegmentDesc>(goodSegs, 2);
+            const Result<FramePreflightResult> goodRes = preflight.Preflight(goodReq);
+            H_CHECK(r, goodRes.IsOk() && goodRes.Value().ok && goodRes.Value().reservationId != 0u &&
+                               goodRes.Value().reservedUploadBytes == 64u);
+            H_ERR(r, preflight.Preflight(goodReq), ErrorCode::InvalidState);
+            preflight.Release(goodRes.Value().reservationId);
+            const Result<FramePreflightResult> retryRes = preflight.Preflight(goodReq);
+            H_CHECK(r, retryRes.IsOk() && retryRes.Value().ok);
+            preflight.Release(retryRes.Value().reservationId);
+
+            // Five writes fit by byte count but the second one needs three
+            // bytes of padding. Trial placement must leave no active segments.
+            PlannedUploadDesc writes[5] = {up0, up0, up0, up0, up0};
+            writes[0].byteSize = 1;
+            writes[1].byteSize = 128;
+            writes[2].byteSize = 128;
+            writes[3].byteSize = 128;
+            writes[4].byteSize = 127;
+            writes[4].segmentIndex = 1;
+            writes[4].uploadIndex = 4;
+            goodReq.uploads = Span<const PlannedUploadDesc>(writes, 5);
+            const Result<FramePreflightResult> padded = preflight.Preflight(goodReq);
+            const UploadRing& ring = device->GetUploadRing();
+            H_CHECK(r, padded.IsOk() && !padded.Value().ok &&
+                               padded.Value().firstError.code == ErrorCode::OutOfCapacity &&
+                               padded.Value().firstError.uploadIndex == 4u &&
+                               padded.Value().firstError.segmentIndex == 1u &&
+                               ring.UsedBytes() == 0 && ring.Cursor() == 0 && ring.FailureCount() == 0 &&
+                               ring.InFlightCount() == 0 && ring.WrapCount() == 0);
+            writes[4].byteSize = 124;
+            const Result<FramePreflightResult> exact = preflight.Preflight(goodReq);
+            H_CHECK(r, exact.IsOk() && exact.Value().ok && ring.UsedBytes() == 0 && ring.Cursor() == 0);
+            preflight.Release(exact.Value().reservationId);
+
+            const TextureHandle tex = device->CreateTexture(
+                    MakeTexture2DDesc(16, 16, Format::RGBA8Unorm, TextureUsage::Sampled, 2, 2)).Value();
+            Barrier valid{};
+            valid.kind = ResourceKind::Buffer;
+            valid.handle = upBuf.value;
+            valid.bufferSize = 128;
+            valid.srcStageMask = PipelineStage::Transfer;
+            valid.srcAccessMask = AccessFlags::TransferWrite;
+            valid.dstStageMask = PipelineStage::VertexInput;
+            valid.dstAccessMask = AccessFlags::VertexBufferRead;
+            Barrier invalid[4] = {valid, valid, valid, valid};
+            invalid[0].bufferOffset = UINT64_MAX;
+            for (size_t i = 1; i < 4; ++i) {
+                invalid[i].kind = ResourceKind::Texture;
+                invalid[i].handle = tex.value;
+            }
+            invalid[1].baseMipLevel = 2;
+            invalid[2].layerCount = UINT32_MAX;
+            invalid[3].aspect = TextureAspect::Depth;
+            for (const Barrier& bad : invalid) {
+                CommandEncoder encoder = std::move(MakeEncoder(*device, alloc.Context()).Value());
+                H_CHECK(r, encoder.RecordBarriers(Span<const Barrier>(&valid, 1)).IsOk());
+                H_CHECK(r, encoder.RecordBarriers(Span<const Barrier>(&bad, 1)).IsOk());
+                CommandBuffer badTail = std::move(encoder.Finish().Value());
+                goodSegs[1].commandBuffer = &badTail;
+                const Result<FramePreflightResult> rejected = preflight.Preflight(goodReq);
+                H_CHECK(r, rejected.IsOk() && !rejected.Value().ok &&
+                                   rejected.Value().firstError.code == ErrorCode::InvalidArgument &&
+                                   rejected.Value().firstError.commandByteOffset ==
+                                           CommandRecordStride(sizeof(CommandBarriersPayload)) &&
+                                   rejected.Value().firstError.resourceKind == bad.kind &&
+                                   rejected.Value().firstError.resourceHandle == bad.handle &&
+                                   ring.UsedBytes() == 0 && device->Stats().submissionsSucceeded == 0u);
+            }
+            H_CHECK(r, device->DestroyTexture(tex).IsOk());
+            H_CHECK(r, device->DestroyBuffer(upBuf).IsOk());
+        }
+
+        // 8. Security & bounds hardening regressions (#291):
+        //    epoch > kHandleEpochMask, null-Span WriteBuffer, MSAA+mipLevels=0,
+        //    Cube layerCount!=6, UploadRing zero-epoch token, overlapping texture unit remap.
+        {
+            // Epoch > kHandleEpochMask rejected by ResourceTable, BackendObjectTable, and UploadRing.
+            ResourceTable<BufferTag, u32> badTable;
+            H_ERR(r, badTable.Initialize(alloc.Context(), 8, kHandleEpochMask + 1u, 16), ErrorCode::InvalidArgument);
+            BackendObjectTable<BufferTag, u32> badIdx;
+            H_ERR(r, badIdx.Initialize(alloc.Context(), 8, kHandleEpochMask + 1u, 16, 8), ErrorCode::InvalidArgument);
+            UploadRing badRing;
+            H_ERR(r, badRing.Initialize(alloc.Context(), 256, kHandleEpochMask + 1u, 4), ErrorCode::InvalidArgument);
+
+            // UploadRing rejects non-zero value with zero epoch (prevents permanent segment leak).
+            UploadRing ring;
+            H_CHECK(r, ring.Initialize(alloc.Context(), 256, 3u, 4).IsOk());
+            UploadAllocation ua{};
+            H_ERR(r, ring.Allocate(16, 4, SubmissionToken{1u, 0u}, ua), ErrorCode::CrossContext);
+            H_ERR(r, ring.Allocate(16, 4, SubmissionToken{0u, 3u}, ua), ErrorCode::InvalidArgument);
+            H_CHECK(r, ring.InFlightCount() == 0u && ring.UsedBytes() == 0u);
+            ring.Release();
+
+            // MSAA + mipLevels=0 (>1x1) rejected; Cube with 12 layers rejected; unknown MemoryType rejected.
+            Limits lim{};
+            TextureDesc msaaMip0 = MakeTexture2DDesc(16, 16, Format::RGBA8Unorm, TextureUsage::ColorAttachment, 0, 1);
+            msaaMip0.sampleCount = 4;
+            NormalizedTextureDesc normTex{};
+            H_ERR(r, NormalizeTextureDesc(msaaMip0, lim, normTex), ErrorCode::InvalidArgument);
+
+            TextureDesc cube12 = MakeTexture2DDesc(16, 16, Format::RGBA8Unorm, TextureUsage::Sampled, 1, 12);
+            H_CHECK(r, NormalizeTextureDesc(cube12, lim, normTex).IsOk());
+            TextureViewDesc badCube{};
+            badCube.viewType = TextureViewType::Cube;
+            badCube.range.layerCount = 12;
+            NormalizedTextureViewDesc normView{};
+            H_ERR(r, NormalizeTextureViewDesc(normTex, badCube, normView), ErrorCode::InvalidArgument);
+            badCube.viewType = TextureViewType::CubeArray;
+            H_CHECK(r, NormalizeTextureViewDesc(normTex, badCube, normView).IsOk());
+
+            BufferDesc badMem = MakeBufferDesc(64, BufferUsage::Vertex);
+            badMem.memory = static_cast<MemoryType>(99);
+            NormalizedBufferDesc normBuf{};
+            H_ERR(r, NormalizeBufferDesc(badMem, lim, normBuf), ErrorCode::InvalidArgument);
+
+            // ARR-01 canonicalizes nullptr to an empty write (GPU-01).
+            auto devRes = MakeDevice(alloc.Context(), 512);
+            H_CHECK(r, devRes.IsOk());
+            Unique<NullDevice> device = std::move(devRes.Value());
+            const BufferHandle wbBuf =
+                    device->CreateBuffer(MakeBufferDesc(64, BufferUsage::CopyDst | BufferUsage::Vertex)).Value();
+            const Span<const u8> emptyWrite(nullptr, 16);
+            H_CHECK(r, emptyWrite.IsEmpty() && device->WriteBuffer(wbBuf, 0, emptyWrite).IsOk());
+            const u8 bytes[16]{};
+            H_ERR(r, device->WriteBuffer(wbBuf, 49, Span<const u8>(bytes, 16)), ErrorCode::InvalidArgument);
+            H_CHECK(r, device->GetUploadRing().UsedBytes() == 0u);
+            H_CHECK(r, device->DestroyBuffer(wbBuf).IsOk());
+
+            // Logical image/sampler pairs share physical stage capacity.
+            // The ninth image or sampler must still fail independently.
+            BindingLayoutEntry entries[16]{};
+            for (u32 i = 0; i < 16; ++i) {
+                entries[i].binding = i;
+                entries[i].visibility = ShaderStage::Fragment;
+                entries[i].type = i < 8 ? BindingType::SampledTexture : BindingType::Sampler;
+            }
+            BindGroupLayoutDesc eightPairs{};
+            eightPairs.entries = Span<const BindingLayoutEntry>(entries, 16);
+            const Result<BindGroupLayoutHandle> paired = device->CreateBindGroupLayout(eightPairs);
+            H_CHECK(r, paired.IsOk());
+            entries[0].count = 2;
+            H_ERR(r, device->CreateBindGroupLayout(eightPairs), ErrorCode::OutOfCapacity);
+            entries[0].count = 1;
+            entries[8].count = 2;
+            H_ERR(r, device->CreateBindGroupLayout(eightPairs), ErrorCode::OutOfCapacity);
+            H_CHECK(r, paired.IsOk() && device->DestroyBindGroupLayout(paired.Value()).IsOk());
+        }
+    }
+    r.RecordAllocator(alloc);
+}
+
 } // namespace
 
 } // namespace nova::rhi::harden
@@ -2231,6 +2898,9 @@ int main() {
     runner.EndCase();
     runner.BeginCase("DEFER_04_c07_lifecycle_partial_fail_gen_exhaust_and_retry");
     CaseDefer04C07LifecyclePartialFailGenExhaustAndRetry(runner);
+    runner.EndCase();
+    runner.BeginCase("DEFER_05_g02_budgeted_tables_backend_isolation_sampler_and_pipeline");
+    CaseDefer05G02BudgetedTablesBackendIsolationSamplerAndPipeline(runner);
     runner.EndCase();
     const uint64_t deferHash = runner.currentHash;
 

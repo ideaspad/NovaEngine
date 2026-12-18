@@ -45,7 +45,7 @@ if(NOT (EMSCRIPTEN AND CMAKE_SIZEOF_VOID_P EQUAL 4))
 endif()
 
 add_executable(asset_stress_runtime test_asset_stress.cpp)
-target_link_libraries(asset_stress_runtime PRIVATE nova_asset)
+target_link_libraries(asset_stress_runtime PRIVATE nova_asset nova_scene nova_rhi)
 nova_apply_own_target_options(asset_stress_runtime)
 
 add_executable(asset_stress_cook_reader test_cook_stress.cpp)

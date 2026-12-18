@@ -150,6 +150,9 @@ struct Utf8Validation {
 // Encodes a code point into out[0..3]. Returns 0 for invalid code points
 // (surrogates and values above U+10FFFF); out is not modified on failure.
 [[nodiscard]] inline uint32_t EncodeUtf8(uint32_t codePoint, uint8_t out[4]) noexcept {
+    if (out == nullptr) {
+        return 0;
+    }
     if (codePoint <= 0x7Fu) {
         out[0] = static_cast<uint8_t>(codePoint);
         return 1;

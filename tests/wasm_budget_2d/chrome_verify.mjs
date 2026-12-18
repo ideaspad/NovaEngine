@@ -1,4 +1,4 @@
-// Headless Chrome 158 WebGL2 CDP verifier for P0-5 Tier A (Nano AOT) and Tier B (C40-NoFusion-Oz .nvprog).
+// Headless Chrome WebGL2 CDP verifier for P0-5 Tier A (Nano AOT) and Tier B (C40-NoFusion-Oz .nvprog).
 // Verifies:
 //   1. Chinese RmlUi 6.1 rendering (WebCanvasGlyphRasterizer + non-bg pixels in every HUD box + 0 overflow)
 //   2. Universal fixed-step clock + VFX2D (particles + ribbon trail)
@@ -272,8 +272,13 @@ async function main() {
         return await evaluate(`(async () => {
           const b = window.__novaBudget;
           const check = (c, m) => { if (!c) throw new Error('ASSERT: ' + m); };
+          const renderFrame = () => new Promise((resolve, reject) => {
+            requestAnimationFrame(() => {
+              try { resolve(b.render()); } catch (e) { reject(e); }
+            });
+          });
 
-          const initSnap = b.render();
+          const initSnap = await renderFrame();
           const initRb = await b.readbackRgba();
           check(initSnap.webgl2.isWebGL2 === true && initSnap.webgl2.glError === 0, 'WebGL2 init error');
           check(initSnap.tick === 0 && initSnap.score === 0 && initSnap.ruleId === 1, 'initial world state');
@@ -294,7 +299,7 @@ async function main() {
           b.step(1, 1, 0, 0);
           b.step(3, 1, 1, 1);
           b.step(4, -1, 0, 0);
-          const midSnap = b.render();
+          const midSnap = await renderFrame();
           const midRb = await b.readbackRgba();
           check(midSnap.tick === 12, 'expected tick 12, got ' + midSnap.tick);
           check(midSnap.boostClicks === 1, 'same-tick dedup failed, boostClicks=' + midSnap.boostClicks);
@@ -307,7 +312,7 @@ async function main() {
           b.clickButton(0, 1);
           b.step(1, 1, 0, 0);
           b.step(3, 1, -1, 1);
-          const ctrlEndSnap = b.render();
+          const ctrlEndSnap = await renderFrame();
           const ctrlEndRb = await b.readbackRgba();
           check(ctrlEndSnap.tick === 16, 'expected tick 16, got ' + ctrlEndSnap.tick);
           check(ctrlEndSnap.webgl2.glError === 0, 'glError at tick 16');
@@ -322,7 +327,7 @@ async function main() {
           // Restart via Chinese UI button -> must return to exact initial pixel frame
           b.clickButton(1, 1);
           b.step(1, 0, 0, 0);
-          const restartSnap = b.render();
+          const restartSnap = await renderFrame();
           const restartRb = await b.readbackRgba();
           check(restartSnap.tick === 0 && restartSnap.score === 0 && restartSnap.restartCount === 1, 'restart failed');
           check(restartSnap.webgl2.glError === 0, 'glError after restart');
@@ -358,7 +363,7 @@ async function main() {
             b.step(1, 1, 0, 0);
             b.clickButton(0, 1);
             b.step(1, 1, -1, 0);
-            const ruleBSnap = b.render();
+            const ruleBSnap = await renderFrame();
             const ruleBRb = await b.readbackRgba();
             check(ruleBSnap.ruleId === 2 && ruleBSnap.scoreDelta === 17, 'Rule B ruleId/delta');
             check(ruleBSnap.boostClicks === 2, 'Rule B boostClicks=' + ruleBSnap.boostClicks);
@@ -379,10 +384,42 @@ async function main() {
             };
           }
 
+          // C10. Repeat the already rendered scene after all timing and readback
+          // samples. The budget host's render() explicitly snapshots afterwards,
+          // so measure that diagnostic query separately from the Shipping draw.
+          const gl = document.getElementById('nova-canvas').getContext('webgl2');
+          const proto = WebGL2RenderingContext.prototype;
+          const getError = proto.getError;
+          const fenceSync = proto.fenceSync;
+          let polls = 0;
+          let fences = 0;
+          let snapshotPolls = 0;
+          try {
+            proto.getError = function() {
+              if (this === gl) ++polls;
+              return getError.call(this);
+            };
+            proto.fenceSync = function(condition, flags) {
+              if (this === gl) ++fences;
+              return fenceSync.call(this, condition, flags);
+            };
+            check(b.snapshot().webgl2.glError === 0, 'GL error before warm submission');
+            snapshotPolls = polls;
+            polls = 0;
+            const warm = await renderFrame();
+            check(warm.webgl2.glError === 0, 'GL error during warm submission');
+          } finally {
+            proto.getError = getError;
+            proto.fenceSync = fenceSync;
+          }
+          check(snapshotPolls === 1 && fences > 0, 'missing snapshot or warm submission');
+          check(polls === snapshotPolls, 'Shipping warm draw getError count: ' + (polls - snapshotPolls));
+          const warmSubmit = { fences, snapshotPolls, drawPolls: polls - snapshotPolls };
+
           const shut = b.shutdown();
           check(shut.ok === true, 'shutdown leak: ' + JSON.stringify(shut));
           return {
-            initSnap, initRb, midSnap, midRb, ctrlEndSnap, ctrlEndRb, restartSnap, restartRb, swapReport, shutdown: shut,
+            initSnap, initRb, midSnap, midRb, ctrlEndSnap, ctrlEndRb, restartSnap, restartRb, swapReport, warmSubmit, shutdown: shut,
           };
         })()`);
       },
@@ -432,6 +469,7 @@ async function main() {
       ok: true,
       tier,
       browser: s1.browser,
+      warmSubmit: s1.output.warmSubmit,
       pageLoadCountSession1: htmlLoadsS1,
       instantiateMs: s1.bootResult.instantiateMs,
       initialLoadMs: s1.bootResult.initialLoadMs,

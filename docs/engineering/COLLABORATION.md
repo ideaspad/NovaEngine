@@ -2,6 +2,32 @@
 
 [任务入口](../TASKS.md) · [交接模板](../templates/HANDOFF.md) · [完成标准](DEFINITION_OF_DONE.md)
 
+## 在同一工作区协作
+
+任意数量的 Agent、开发者和自动化任务都从 [AGENTS.md](../../AGENTS.md) 接入。客户端的[兼容入口](../../GEMINI.md)只指向公共指南。新增参与者无需调整仓库配置。每个写入者用一个稳定的 `--owner` 标识，区分大小写，可直接沿用已有会话 ID。不同会话不要共用同一标识。工具名、模型名称、团队和层级都不参与冲突判断。
+
+在 Git 根目录用 Python 3.11+ 运行 [agent_claims.py](../../scripts/agent_claims.py)。缺少现成标识时运行一次 `python -B scripts/agent_claims.py new-id`，保存输出供此会话后续操作复用。此命令只生成随机 UUID，不创建预约。接续已持有的任务时沿用原标识，换人则由当前持有人转交。
+
+先查[任务索引](../TASKS.md)、[整改台账](../../specs/rendering-work.md)和 Git 差异。多个参与者可以同时只读。集成负责人协调分工，独立执行者可以兼任该职责。取得写权前核实没有未交回的工作，独占资源按约定的统一名称登记，如 `device:gpu-01`、`port:9100`。任务可细分为带原编号的不重叠子项，公共头、生成器和共享索引指定单一写者。
+
+以下为演示，使用时换成真实任务、负责人和准确路径。在取得任务授权和依赖后才执行认领。
+
+```powershell
+python -B scripts/agent_claims.py list --legacy
+git status --short --untracked-files=all -- .
+python -B scripts/agent_claims.py check --path tests/example/ --resource port:9100
+python -B scripts/agent_claims.py claim EXAMPLE-01 --owner session-17 --path tests/example/ --resource port:9100 --note "已核对输入版本，新增隔离用例"
+python -B scripts/agent_claims.py review EXAMPLE-01 --owner session-17 --note "用例已交付，待独立复核"
+python -B scripts/agent_claims.py handoff EXAMPLE-01 --owner session-17 --to session-42 --note "接收人已确认范围，重跑失败输入"
+python -B scripts/agent_claims.py release EXAMPLE-01 --owner session-42 --note "已核对差异并交回全部路径和端口"
+python -B scripts/agent_claims.py history
+```
+
+- `check` 只查询。只有 `claim` 成功才新增预约。多个 `--path`、`--resource` 一次提交，任一冲突则全部不占用。路径使用仓库相对路径，按大小写不敏感的完整路径段比较。退出码 0 表示操作成功，1 表示冲突或归属不符，2 表示输入、台账或环境错误。失败时只暂停受影响范围。
+- `review`、`block` 保留写权，`resume` 恢复开发。交接前对照实际差异、摘要、未通过项及同意接收的范围。`handoff` 一次转交整单，接收人可以继续交接。需要独立交回的文件或设备分单领取。不得冒用其他负责人的身份释放。超时、断线或额度耗尽不会自动回收。遇到离线写者，由集成负责人核实已有成果与授权后协调交回。
+- `list` 查看本地未释放记录，`list --legacy` 还列出整改台账中原有的写入范围。脚本对历史表作保守检查，不能判断先前会话是否在线。历史登记的交接由原台账负责人维护，不能用本地命令解除。各阶段手工台账、未登记的工作和设备仍需人工核对。
+- 预约记录位于 Git 公共目录下的 `nova-claims.sqlite3`，同一仓库关联的工作树共享。命令自动记录时间、领取时的 HEAD、路径、负责人和说明，历史可追溯。它是协作工具，不认证身份或拦截编辑器写入。不同克隆、不同机器须由集成负责人同步，不能依赖本机列表。未提交文件在主工作区保留，仓外仅放隔离构建、诊断输出与原始证据。
+
 ## 分工与写入权
 
 | 角色 | 职责与交付 | 不得代替的判断 |
@@ -33,7 +59,7 @@ RFC-0012 及图形子包使用[派工台账](../../specs/rendering-work.md)记�
 - `Planned → Ready → Active → Review → Done`。Ready 表示依赖和环境核对完毕。Active 由实际负责人持有。Review 保留写入范围，返工退回 Active。Done 需要独立复核和证据链接。工作包完成可交付失败报告，实验结论仍按原记录。
 - `Blocked` 记录原因、负责人与恢复条件，保留写入范围。解除后重新核对基线和依赖。要让出范围，先交接未合入差异并由集成负责人调整登记。任务状态与“未测、阻塞、失败、通过”分开。
 - 路径从 GameEngine 起算，目录以斜杠结束，多个范围用英文逗号，文件用精确路径。`Active / Review / Blocked` 之间不得有同文件或父子目录冲突。公共表由集成负责人独占，各负责人提交独立记录。工作区按实际情况隔离，禁止使用整树还原、清理或全量暂存处理冲突。
-- 发现同写、基线变动或代次不一致时暂停受影响路径，保留双方差异和最早分歧，回报集成负责人指定合并者。明确完成交接后再接管，超时不能自动取得所有权。
+- 发现同写、基线变动或代次不一致时暂停受影响路径，保留各方差异和最早分歧，回报集成负责人指定合并者。明确完成交接后再接管，超时不能自动取得所有权。
 
 ## 子项分工
 

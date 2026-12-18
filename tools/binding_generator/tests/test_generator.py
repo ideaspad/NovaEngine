@@ -424,6 +424,24 @@ class GeneratorTests(unittest.TestCase):
             generate.generate_all(future_abi)
         self.assertIn("unsupported ABI major 2", str(context.exception))
 
+        overflow_guid = copy.deepcopy(raw)
+        overflow_guid["types"][0]["guid"] = str(1 << 64)
+        with self.assertRaises(export_schema.SchemaError) as context:
+            export_schema.canonicalize(overflow_guid)
+        self.assertIn("exceeds maximum", str(context.exception))
+
+        overflow_i64 = copy.deepcopy(raw)
+        overflow_i64["enums"][0]["values"][0]["value"] = str(1 << 63)
+        with self.assertRaises(export_schema.SchemaError) as context:
+            export_schema.canonicalize(overflow_i64)
+        self.assertIn("exceeds maximum", str(context.exception))
+
+        macro_collision = copy.deepcopy(raw)
+        macro_collision["enums"][0]["values"].append({"name": "player", "value": "99"})
+        with self.assertRaises(export_schema.SchemaError) as context:
+            generate.generate_all(macro_collision)
+        self.assertIn("collides with", str(context.exception))
+
     def test_generated_code_compiles_and_stl_scan_negative_control(self):
         raw = load_fixture()
         raw["types"][0]["tombstoneFieldIds"] = ["900", "500"]

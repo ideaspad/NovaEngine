@@ -8,7 +8,20 @@
 #include "text/string.hpp"
 #include "text/string_view.hpp"
 
+namespace nova::rhi {
+class VulkanDevice;
+struct VulkanDiagnostics;
+}
+
 namespace nova::platform::vulkan_android {
+
+#if defined(NOVA_ANDROID_VULKAN_DRIVER)
+// The caller keeps the window, logical surface and diagnostics alive until
+// device destruction. The shared RHI owns the Vulkan instance and VkSurfaceKHR.
+[[nodiscard]] Result<Unique<rhi::VulkanDevice>> OpenAndroidVulkanDevice(
+        AllocatorContext allocator, void* nativeWindow, rhi::ISurface& surface,
+        rhi::VulkanDiagnostics& diagnostics, bool validation = false) noexcept;
+#endif
 
 namespace detail {
 struct Impl;

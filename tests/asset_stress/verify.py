@@ -3,7 +3,7 @@
 Run from GameEngine root with Python 3.11+:
     python -B tests/asset_stress/verify.py
 Temporary builds, cooked publications, and logs are placed in
-C:/AA/.temp/NovaEngine/asset_stress/ (or --output).
+$TEMP/nova-asset-stress/ (or --output).
 """
 
 import argparse
@@ -16,13 +16,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BAKER = ROOT / "tools/asset_baker/baker.py"
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\asset_stress")
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-asset-stress"
 
 PROFILES = ("web_webgl2",)
 OWN_FLAGS_RELEASE = ("-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions")
@@ -229,7 +230,7 @@ def build_config(out: Path, name: str, sanitizer: str, env: dict) -> dict:
     if sanitizer:
         cmake_cmd.append(f"-DNOVA_SANITIZER={sanitizer}")
     invoke(log_dir, "configure", *cmake_cmd, cwd=bdir, env=env)
-    invoke(log_dir, "build", "cmake", "--build", bdir, "--parallel", "6", cwd=bdir, env=env)
+    invoke(log_dir, "build", "cmake", "--build", bdir, "--parallel", env.get("CMAKE_BUILD_PARALLEL_LEVEL", "6"), cwd=bdir, env=env)
 
     # Verify compile_commands flags on our own stress translation units.
     db = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
@@ -253,6 +254,12 @@ def build_config(out: Path, name: str, sanitizer: str, env: dict) -> dict:
             not re.search(r"std::(?:__\w+::)?(vector|basic_string|map|unordered_map|set|function|shared_ptr)<", syms.stdout),
             f"{name}: STL symbol leaked into {lib_rel}",
         )
+
+    asset_links = (bdir / "asset" / "asset_links.txt").read_text(encoding="utf-8").strip()
+    require(
+        asset_links == "nova_foundation",
+        f"{name}: nova_asset core dependency inversion regression (expected 'nova_foundation', got {asset_links!r})",
+    )
 
     print(f"[BUILD] {name}: OK (flags, maps, symbols verified)", flush=True)
     return {"dir": bdir, "wasm": True, "sanitizer": sanitizer}
@@ -504,11 +511,34 @@ def run_baker_stress(out: Path, builds: dict, env: dict) -> dict:
         require(rep_corrupt["rebuilt"] == [fmt_guid(0x0006)] and len(rep_corrupt["hits"]) == 20, f"corrupt cache rebuild: {rep_corrupt}")
         assert_byte_identical_publications(inc_out, cold_4c, f"{profile}_4D_cache_corrupt")
 
-        # Interrupt pre-commit (--fail-last) after mutating tex/enemy.png
+        # Interrupt pre-commit (NOVA_BAKER_TEST_FAIL_LAST=1) after mutating tex/enemy.png
+        # and verify removed CLI flag --fail-last is rejected without mutating output.
         before_root_hash = tree_hash(inc_out)
         before_manifest_bytes = (inc_out / "cooked_manifest.json").read_bytes()
         (src / "tex/enemy.png").write_bytes(make_png([180, 30, 220, 255], 3, 2))
-        fail_diag = run_baker(log_dir, f"{profile}_4d_fail_last", env, "cook", src, "--profile", profile, "--output", inc_out, "--cache", shared_cache, "--fail-last", expected_code=2)
+        cli_reject_res, _ = invoke(
+            log_dir,
+            f"{profile}_4d_fail_last_cli_rejected",
+            sys.executable,
+            "-B",
+            BAKER,
+            "cook",
+            src,
+            "--profile",
+            profile,
+            "--output",
+            inc_out,
+            "--cache",
+            shared_cache,
+            "--fail-last",
+            expected_code=2,
+            env=env,
+        )
+        require("--fail-last" in cli_reject_res.stderr, f"removed --fail-last should be rejected: {cli_reject_res.stderr}")
+        require(tree_hash(inc_out) == before_root_hash, "rejected --fail-last mutated output!")
+
+        fail_env = {**env, "NOVA_BAKER_TEST_FAIL_LAST": "1"}
+        fail_diag = run_baker(log_dir, f"{profile}_4d_fail_last", fail_env, "cook", src, "--profile", profile, "--output", inc_out, "--cache", shared_cache, expected_code=2)
         require(fail_diag["code"] == "interrupted_before_commit", f"unexpected fail_last diag: {fail_diag}")
         require(tree_hash(inc_out) == before_root_hash and (inc_out / "cooked_manifest.json").read_bytes() == before_manifest_bytes, "interrupted cook mutated output!")
 
@@ -645,18 +675,106 @@ def run_baker_stress(out: Path, builds: dict, env: dict) -> dict:
     return {"profiles": profile_reports, "cycles": cycle_cases}
 
 
+def _seed_em_cache(src_cache: Path, dst_cache: Path) -> None:
+    if not src_cache.is_dir() or (dst_cache / "sysroot_install.stamp").is_file():
+        return
+    dst_cache.mkdir(parents=True, exist_ok=True)
+    for item_name in ("sysroot", "symbol_lists", "sanity.txt", "sysroot_install.stamp"):
+        src_item = src_cache / item_name
+        dst_item = dst_cache / item_name
+        if src_item.is_dir():
+            shutil.copytree(src_item, dst_item, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock", "cache.lock"))
+        elif src_item.is_file():
+            shutil.copy2(src_item, dst_item)
+
+
+def prepare_env(out: Path) -> dict:
+    env = dict(os.environ, TEMP=str(out), TMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
+    dotnet_sdk = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Sdk.win-x64\10.0.14\tools")
+    dotnet_cache = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Cache.win-x64\10.0.14\tools\emscripten\cache")
+    dotnet_py = Path(r"C:\Program Files\dotnet\packs\Microsoft.NET.Runtime.Emscripten.3.1.56.Python.win-x64\10.0.14\tools\python.exe")
+    seed_cache: Path | None = None
+    using_dotnet = False
+
+    if os.name == "nt":
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        nova_tc_bin = Path.home() / ".nova_toolchains" / "bin"
+        if nova_tc_bin.is_dir():
+            parts.append(str(nova_tc_bin))
+        if not shutil.which("em++", path=os.pathsep.join(parts)) and (dotnet_sdk / "emscripten" / "em++.bat").is_file():
+            parts = [str(dotnet_sdk / "emscripten"), str(dotnet_sdk / "bin"), *parts]
+            using_dotnet = True
+            if dotnet_cache.is_dir():
+                seed_cache = dotnet_cache
+            if dotnet_py.is_file():
+                env["EMSDK_PYTHON"] = str(dotnet_py)
+        env["PATH"] = os.pathsep.join(parts)
+
+    em_cache_raw = env.get("EM_CACHE", "").strip()
+    em_cache_prebuilt_san = bool(
+        em_cache_raw
+        and all(
+            (Path(em_cache_raw) / "sysroot" / "lib" / "wasm32-emscripten" / lib).is_file()
+            for lib in ("libasan_rt.a", "libubsan_rt.a", "libc-asan.a")
+        )
+    )
+    if em_cache_prebuilt_san:
+        em_cache = Path(em_cache_raw)
+    else:
+        frozen = env.pop("EM_FROZEN_CACHE", None)
+        readonly_hint = em_cache_raw and (
+            frozen == "1" or "program files" in em_cache_raw.lower() or not os.access(em_cache_raw, os.W_OK)
+        )
+        if em_cache_raw and not readonly_hint:
+            em_cache = Path(em_cache_raw)
+        else:
+            if em_cache_raw and Path(em_cache_raw).is_dir() and seed_cache is None:
+                seed_cache = Path(em_cache_raw)
+            em_cache = out / "em_cache"
+        em_cache.mkdir(parents=True, exist_ok=True)
+        if seed_cache is not None:
+            _seed_em_cache(seed_cache, em_cache)
+
+        em_cfg_raw = env.get("EM_CONFIG", "").strip()
+        if using_dotnet:
+            node_js = shutil.which("node", path=env.get("PATH")) or "node"
+            cfg_path = out / "emconfig_writable.py"
+            cfg_path.write_text(
+                f"LLVM_ROOT = r'{dotnet_sdk / 'bin'}'\n"
+                f"BINARYEN_ROOT = r'{dotnet_sdk}'\n"
+                f"NODE_JS = r'{node_js}'\n"
+                f"CACHE = r'{em_cache}'\n",
+                encoding="ascii",
+            )
+            env["EM_CONFIG"] = str(cfg_path)
+        elif em_cfg_raw and Path(em_cfg_raw).is_file():
+            cfg_text = Path(em_cfg_raw).read_text(encoding="utf-8", errors="replace")
+            if "FROZEN_CACHE" in cfg_text or readonly_hint:
+                lines = [ln for ln in cfg_text.splitlines() if "FROZEN_CACHE" not in ln and not ln.strip().startswith("CACHE")]
+                lines.append(f"CACHE = r'{em_cache}'")
+                cfg_path = out / "emconfig_writable.py"
+                cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                env["EM_CONFIG"] = str(cfg_path)
+
+    env["EM_CACHE"] = str(em_cache)
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description="NovaEngine M3/M4 Asset Concurrency & Baker Stress Suite")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
     out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), "Output directory must be outside repository parent")
+    require(not out.is_relative_to(ROOT), "Output directory must be outside repository")
     out.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, TEMP=str(out), TMP=str(out), PYTHONDONTWRITEBYTECODE="1")
-    em_cache_raw = env.get("EM_CACHE", "").strip()
-    em_cache = Path(em_cache_raw) if em_cache_raw else (out / "em_cache")
-    em_cache.mkdir(parents=True, exist_ok=True)
-    env["EM_CACHE"] = str(em_cache)
+    env = prepare_env(out)
+
+    required_tools = ("em++", "emcmake", "llvm-nm", "cmake", "ninja", "node", "python")
+    missing_tools = [t for t in required_tools if shutil.which(t, path=env.get("PATH")) is None]
+    require(
+        not missing_tools,
+        f"Missing required host tools on PATH: {', '.join(missing_tools)} (set NOVA_TOOLCHAIN_ROOT or install tools)",
+    )
 
     # Tool versions
     versions = {}

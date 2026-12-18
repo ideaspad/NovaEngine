@@ -243,6 +243,27 @@ def run_sanitizer_selfchecks(out: Path, env: dict, emxx) -> dict:
     return results
 
 
+def validate_wasm_glue(cfg_name: str, imports: list[dict], js_text: str) -> None:
+    require(
+        all(item["module"] in {"env", "wasi_snapshot_preview1"} for item in imports),
+        f"{cfg_name}: unexpected wasm imports {imports}",
+    )
+    require(not re.search(r"\bwasmMemory\s*\.\s*grow\b", js_text),
+            f"{cfg_name}: wasmMemory.grow found in JS despite ALLOW_MEMORY_GROWTH=0!")
+    # Emscripten 3.1.56 emits an arrow function. Only accept a false return
+    # inside the resize stub itself, never one from an unrelated function.
+    stub = re.search(
+        r"(?:\bfunction\s+_emscripten_resize_heap\s*\([^)]*\)"
+        r"|\b_emscripten_resize_heap\s*=\s*(?:\(\s*\w+\s*\)|\w+)\s*=>)"
+        r"\s*\{([^{}]*)\}", js_text,
+    )
+    require(
+        stub is not None and re.search(r"\breturn\s+false\s*;?\s*$", stub[1])
+        and not re.search(r"\b(?:abort|throw|abortOnCannotGrowMemory)\b", stub[1]),
+        f"{cfg_name}: non-growing non-aborting _emscripten_resize_heap stub missing in JS!",
+    )
+
+
 def build_and_audit(
     out: Path,
     cfg_name: str,
@@ -314,22 +335,11 @@ def build_and_audit(
     )
     imp_res, _ = invoke(log_dir, "wasm_imports", "node", "-e", script, wasm_file, env=env)
     imports = json.loads(imp_res.stdout)
-    require(
-        all(item["module"] in {"env", "wasi_snapshot_preview1"} for item in imports),
-        f"{cfg_name}: unexpected wasm imports {imports}",
-    )
     import_names = sorted({item["name"] for item in imports})
     # Strictly verify ALLOW_MEMORY_GROWTH=0 + ABORTING_MALLOC=0 in generated JS glue:
     # wasmMemory.grow MUST NOT exist, and _emscripten_resize_heap returns false cleanly.
     js_text = js_file.read_text(encoding="utf-8", errors="replace")
-    require(
-        "wasmMemory.grow" not in js_text,
-        f"{cfg_name}: wasmMemory.grow found in JS despite ALLOW_MEMORY_GROWTH=0!",
-    )
-    require(
-        "function _emscripten_resize_heap" in js_text and "return false" in js_text,
-        f"{cfg_name}: non-growing non-aborting _emscripten_resize_heap stub missing in JS!",
-    )
+    validate_wasm_glue(cfg_name, imports, js_text)
     audit_info["wasm_import_names"] = import_names
     audit_info["wasm_bytes"] = wasm_file.stat().st_size
     audit_info["exe"] = str(js_file)
@@ -338,13 +348,62 @@ def build_and_audit(
     return audit_info
 
 
+def validate_output(path: Path) -> Path:
+    out = path.resolve()
+    require(not out.is_relative_to(ROOT), f"output must be out-of-tree: {out}")
+    return out
+
+
+def validate_scenarios(cfg_name: str, lines: list[str], summary: dict) -> None:
+    expected = {"S1_ASSET_OOM_HYDRATION", "S3_SCENE_OOM_ROLLBACK", "S4_VFX_OOM_PRESSURE",
+                "S7_CROSS_SUBSYSTEM_ENDURANCE"}
+    names = [line.split()[1] for line in lines]
+    require(len(names) == len(expected) and set(names) == expected,
+            f"{cfg_name}: missing, duplicate or unexpected scenarios: {names}")
+    require(summary.get("scenarios") == str(len(expected))
+            and summary.get("failures") == "0" and summary.get("leaks") == "0",
+            f"{cfg_name}: summary failure: {summary}")
+    totals = {"checks": 0, "injected": 0, "recoveries": 0}
+    for line in lines:
+        kv = parse_kv(line)
+        require(kv.get("status") == "PASS" and kv.get("failures") == "0" and kv.get("leaks") == "0",
+                f"{cfg_name}: scenario failure: {line}")
+        for field in totals:
+            value = kv.get(field, "")
+            require(value.isdecimal() and int(value) > 0, f"{cfg_name}: invalid {field}: {line}")
+            totals[field] += int(value)
+    for field, total in totals.items():
+        require(summary.get(field) == str(total), f"{cfg_name}: {field} total differs from scenarios: {summary}")
+
+
+def validate_cap(cfg_name: str, line: str, lsan_lines: list[str]) -> dict:
+    cap = parse_kv(line)
+    target = {"wasm_capped_release": "wasm32_capped_release",
+              "wasm_asan_ubsan_lsan": "wasm32_asan_ubsan_lsan"}[cfg_name]
+    require(cap.get("target") == target and cap.get("ptr_bits") == "32",
+            f"{cfg_name}: wrong cap probe target: {line}")
+    require(cap.get("huge_rejected") == "1" and cap.get("recovered") == "1" and cap.get("leaks") == "0",
+            f"{cfg_name}: linear-memory cap probe failed: {line}")
+    if cfg_name == "wasm_capped_release":
+        # The fixed 32 MiB heap also holds the stack and allocator metadata.
+        blocks = cap.get("exhausted_1mib", "")
+        require(blocks.isdecimal() and 16 <= int(blocks) < 32,
+                f"{cfg_name}: invalid exhaustion count inside 32MiB cap: {line}")
+        require(not lsan_lines, f"{cfg_name}: unexpected sanitizer report")
+    else:
+        # ASan must keep its stack depot alive. Only the oversized request is exercised here.
+        require(cap.get("exhausted_1mib") == "0", f"{cfg_name}: unexpected ASan exhaustion: {line}")
+        require(lsan_lines == ["SANITIZER_LSAN_CHECK status=CLEAN"],
+                f"{cfg_name}: missing clean LSan check confirmation")
+    return cap
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify NovaEngine WASM OOM & Fault-Injection Endurance Suite")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
 
-    out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), f"output must be out-of-tree: {out}")
+    out = validate_output(args.output)
     out.mkdir(parents=True, exist_ok=True)
 
     env, em = build_env(out)
@@ -408,43 +467,12 @@ def main() -> int:
         lsan_lines = [ln for ln in lines if ln.startswith("SANITIZER_LSAN_CHECK ")]
         summary_lines = [ln for ln in lines if ln.startswith("STRESS_WASM_OOM_SUMMARY ")]
 
-        require(len(scenario_lines) == 4, f"{cfg_name}: expected 4 SCENARIO lines, got {len(scenario_lines)}")
         require(len(cap_lines) == 1, f"{cfg_name}: expected 1 TARGET_CAP_PROBE line")
         require(len(summary_lines) == 1, f"{cfg_name}: expected 1 STRESS_WASM_OOM_SUMMARY line")
 
-        for sl in scenario_lines:
-            kv = parse_kv(sl)
-            require(
-                kv.get("status") == "PASS" and kv.get("failures") == "0" and kv.get("leaks") == "0",
-                f"{cfg_name}: scenario failure: {sl}",
-            )
-            require(int(kv.get("injected", "0")) > 0 and int(kv.get("recoveries", "0")) > 0, f"{cfg_name}: no faults/recoveries: {sl}")
-
-        cap_kv = parse_kv(cap_lines[0])
-        require(
-            cap_kv.get("huge_rejected") == "1"
-            and cap_kv.get("recovered") == "1"
-            and cap_kv.get("leaks") == "0",
-            f"{cfg_name}: linear-memory cap probe failed: {cap_lines[0]}",
-        )
-        if cfg_name == "wasm_capped_release":
-            require(
-                int(cap_kv.get("exhausted_1mib", "0")) >= 16,
-                f"{cfg_name}: expected >=16 1MiB blocks exhausted inside 32MiB cap: {cap_lines[0]}",
-            )
-        if cfg_name == "wasm_asan_ubsan_lsan":
-            require(
-                len(lsan_lines) == 1 and lsan_lines[0] == "SANITIZER_LSAN_CHECK status=CLEAN",
-                f"{cfg_name}: missing clean LSan check confirmation",
-            )
-
         sum_kv = parse_kv(summary_lines[0])
-        require(
-            sum_kv.get("scenarios") == "4"
-            and sum_kv.get("failures") == "0"
-            and sum_kv.get("leaks") == "0",
-            f"{cfg_name}: summary failure: {summary_lines[0]}",
-        )
+        validate_scenarios(cfg_name, scenario_lines, sum_kv)
+        cap_kv = validate_cap(cfg_name, cap_lines[0], lsan_lines)
 
         det_block = "\n".join([*scenario_lines, summary_lines[0]])
         if baseline_det is None:

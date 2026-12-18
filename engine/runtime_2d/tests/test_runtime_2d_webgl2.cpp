@@ -1,10 +1,12 @@
 #include <inttypes.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "memory/allocator.hpp"
 #include "runtime_app.hpp"
+#include "arena_simulation.hpp"
 #include "webgl2_device.hpp"
 
 #ifdef __EMSCRIPTEN__
@@ -33,6 +35,7 @@ char gReport[1024]{};
 #define R2D_HIERARCHY_WEBGL 1
 #include "hierarchy_visibility.inc"
 #undef R2D_HIERARCHY_WEBGL
+#include "camera_projection.inc"
 
 uint32_t GlTestCrc32(const uint8_t* data, size_t len) noexcept {
     uint32_t crc = 0xFFFFFFFFu;
@@ -157,6 +160,8 @@ struct WebGL2VerifySession {
     int32_t score = 0;
     int32_t scoreBeforeRebind = 0;
     uint64_t tickBeforeRebind = 0u;
+    uint64_t observationBeforeReset = 0u;
+    uint32_t asyncCallbacks = 0u;
     char failTag[128]{};
 
     WebGL2VerifySession() noexcept : alloc(heap.Context()) {}
@@ -190,6 +195,44 @@ bool PollUntilDeviceCanAdvance(WebGL2VerifySession& s) noexcept {
         return false;
     }
     s.waitPolls = 0u;
+    return true;
+}
+
+// C22-05 requires a hardware capture source. Run these checks on the rendered
+// WebGL2 session and retain the negative software-source checks in the Node suite.
+bool CheckObservationFaults(WebGL2VerifySession& s) noexcept {
+    Runtime2DApp& app = *s.app;
+    const auto tick = app.Snapshot().simTick;
+    const auto commits = app.CommittedStepCount();
+    const auto hash = app.ComputeWorldStateHash();
+    const auto unchanged = [&]() noexcept {
+        return app.Snapshot().simTick == tick && app.CommittedStepCount() == commits &&
+               app.ComputeWorldStateHash() == hash;
+    };
+    app.SetDevObservationFaultForTest(DevObservationFaultMode::FailSubmit);
+    if (app.BeginDevGpuObservation(kW).IsOk() || !unchanged()) {
+        SetFailTag(s, "dev_obs_fail_submit");
+        return false;
+    }
+    const auto poll = app.BeginDevGpuObservation(kW);
+    app.SetDevObservationFaultForTest(DevObservationFaultMode::FailReadbackOnPoll);
+    if (poll.IsErr() || app.CompleteDevGpuObservation(poll.Value()).IsOk() || !unchanged()) {
+        SetFailTag(s, "dev_obs_fail_poll");
+        return false;
+    }
+    const auto stale = app.BeginDevGpuObservation(kW);
+    app.SetDevObservationFaultForTest(DevObservationFaultMode::StaleFrameIdOnPoll);
+    if (stale.IsErr() || app.CompleteDevGpuObservation(stale.Value()).Code() != ErrorCode::VersionMismatch ||
+        !unchanged()) {
+        SetFailTag(s, "dev_obs_stale_frame");
+        return false;
+    }
+    const auto prior = app.BeginDevGpuObservation(kW);
+    if (prior.IsErr() || app.Restart().IsErr() || app.RenderFrame().IsErr() ||
+        app.CompleteDevGpuObservation(prior.Value()).Code() != ErrorCode::StaleLease) {
+        SetFailTag(s, "dev_obs_cross_reset");
+        return false;
+    }
     return true;
 }
 
@@ -232,8 +275,7 @@ int32_t nova_r2d_webgl2_begin() {
     cfg.device = s.dev.Get();
     cfg.readbackProvider = s.rbProvider.Get();
     cfg.gameId = StringView("webgl2_gpu_probe");
-    cfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-    cfg.simulationMode = SimulationMode::DefaultSandbox;
+    test::UseArena(cfg);
     cfg.initialLocale = StringView("zh-Hans");
     cfg.width = kW;
     cfg.height = kH;
@@ -304,7 +346,7 @@ int32_t nova_r2d_webgl2_step() {
                                  rgTel.bindGroupCacheHits > 0u && warmStats.builtinPipelinesCreated == 4u &&
                                  warmStats.pipelineIndexHits > 0u;
             if (!frameOk) {
-                SetFailTag(s, "initial_8frame_metrics");
+                SetFailTag(s, rgTel.planCacheHits == 0u ? "initial_plan_miss" : "initial_8frame_metrics");
                 return 0;
             }
             s.phase = 1u;
@@ -319,6 +361,17 @@ int32_t nova_r2d_webgl2_step() {
         const TextureHandle origColor = s.app->ColorTexture();
         if (s.app->Resize(badWidth, kH).IsOk() || s.app->ColorTexture() != origColor) {
             SetFailTag(s, "resize_oversized");
+            return 0;
+        }
+        // §2.3 Path C: Actual dimension resize must invalidate any pending old-size readback request.
+        s.app->RequestReadback();
+        if (s.app->Resize(kW - 16u, kH - 16u).IsErr()) {
+            SetFailTag(s, "resize_shrink");
+            return 0;
+        }
+        const Result<bool> staleRb = s.app->ConsumePendingReadback(Span<uint8_t>(gFrameZh, kFrameBytes));
+        if (staleRb.IsErr() || staleRb.Value()) {
+            SetFailTag(s, "resize_readback_not_invalidated");
             return 0;
         }
         const Result<void> okResize = s.app->Resize(kW, kH);
@@ -487,7 +540,20 @@ int32_t nova_r2d_webgl2_step() {
             SetFailTag(s, "pre_rebind");
             return 0;
         }
+        if (s.app->EnableDevObservation(UINT64_C(0xC2205612)).IsErr()) {
+            SetFailTag(s, "dev_obs_enable");
+            return 0;
+        }
+        const auto beforeLoss = s.app->BeginDevGpuObservation(kW);
+        if (beforeLoss.IsErr()) {
+            SetFailTag(s, "dev_obs_before_loss", beforeLoss.Code());
+            return 0;
+        }
         s.app->OnDeviceLost();
+        if (s.app->CompleteDevGpuObservation(beforeLoss.Value()).Code() != ErrorCode::DeviceLost) {
+            SetFailTag(s, "dev_obs_lost");
+            return 0;
+        }
         if (!s.app->IsDeviceLost() || s.app->RenderFrame().Code() != ErrorCode::DeviceLost ||
             s.app->LastVfxRenderStats().outputState != VfxOutputState::DeviceLost) {
             SetFailTag(s, "device_lost");
@@ -553,22 +619,59 @@ int32_t nova_r2d_webgl2_step() {
         }
         // C22-05: Hardware WebGL2 C24-01 AI Probe observation + idempotent Shutdown + same-process re-Initialize!
         const uint64_t tickBeforeProbe = afterRebind.simTick;
-        if (s.app->EnableDevObservation(UINT64_C(0xC2205612)).IsErr()) {
-            SetFailTag(s, "dev_obs_enable");
-            return 0;
-        }
+        const auto commits = s.app->CommittedStepCount();
+        const auto hash = s.app->ComputeWorldStateHash();
         Result<DevObservationTicket> obsTk = s.app->BeginDevGpuObservation(kW);
-        if (obsTk.IsErr()) {
+        if (obsTk.IsErr() || !obsTk.Value().IsValid()) {
             SetFailTag(s, "dev_obs_begin", obsTk.Code());
             return 0;
         }
         Result<DevObservationFrameSummary> obsFr = s.app->CompleteDevGpuObservation(obsTk.Value());
+        if (obsFr.IsOk() && obsFr.Value().frozenElementCount < 2u) {
+            SetFailTag(s, "dev_obs_missing_elements");
+            return 0;
+        }
         if (obsFr.IsErr() || !obsFr.Value().valid || !obsFr.Value().gpuReadback || obsFr.Value().pngBytes == 0u ||
-            obsFr.Value().frozenElementCount < 2u || s.app->Snapshot().simTick != tickBeforeProbe) {
+            s.app->Snapshot().simTick != tickBeforeProbe ||
+            obsFr.Value().stateHash == 0u || obsFr.Value().runtimeWorldStateHash != hash ||
+            obsFr.Value().worldKey != s.app->ActiveWorldKey() ||
+            obsFr.Value().deviceEpoch != s.app->ActiveDeviceGeneration() ||
+            obsFr.Value().sessionId != UINT64_C(0x1002003004005006) ||
+            StringView(obsFr.Value().buildId) != StringView("webgl2-c22-03-probe") ||
+            s.app->CommittedStepCount() != commits || s.app->ComputeWorldStateHash() != hash) {
             SetFailTag(s, "dev_obs_complete", obsFr.IsErr() ? obsFr.Code() : ErrorCode::InvalidState);
             return 0;
         }
-        // In-flight readback + idempotent double Shutdown() -> same-process re-Initialize()!
+        s.observationBeforeReset = obsFr.Value().frameId;
+        if (!CheckObservationFaults(s)) {
+            return 0;
+        }
+        s.phase = 6u;
+        return 1;
+    }
+    if (s.phase == 6u) {
+        const auto afterReset = s.app->BeginDevGpuObservation(kW);
+        if (afterReset.IsErr()) {
+            SetFailTag(s, "dev_obs_after_reset", afterReset.Code());
+            return 0;
+        }
+        const auto frame = s.app->CompleteDevGpuObservation(afterReset.Value());
+        if (frame.IsErr() || frame.Value().frameId <= s.observationBeforeReset) {
+            SetFailTag(s, "dev_obs_reset_frame_id");
+            return 0;
+        }
+
+        // In-flight observation, readback, async request and world ticket at shutdown.
+        const auto pending = s.app->BeginDevGpuObservation(kW);
+        const auto job = s.app->BeginWorldJobTicket();
+        const auto read = s.app->SubmitAsyncRead("res://assets/inflight_s1.bin", 64u, &s.asyncCallbacks,
+            [](void* raw, RuntimeAsyncReadTicket, ErrorCode, Span<const uint8_t>) noexcept {
+                ++*static_cast<uint32_t*>(raw);
+            });
+        if (pending.IsErr() || job.IsErr() || read.IsErr()) {
+            SetFailTag(s, "dev_obs_inflight");
+            return 0;
+        }
         s.app->RequestReadback();
         s.app->Shutdown();
         s.app->Shutdown();
@@ -578,8 +681,7 @@ int32_t nova_r2d_webgl2_step() {
         reCfg.device = s.dev.Get();
         reCfg.readbackProvider = s.rbProvider.Get();
         reCfg.gameId = StringView("webgl2_gpu_probe");
-        reCfg.driverPolicy = DriverSelectionPolicy::LegacyCompatible;
-        reCfg.simulationMode = SimulationMode::DefaultSandbox;
+        test::UseArena(reCfg);
         reCfg.initialLocale = StringView("zh-Hans");
         reCfg.width = kW;
         reCfg.height = kH;
@@ -594,13 +696,56 @@ int32_t nova_r2d_webgl2_step() {
             SetFailTag(s, "reinit_after_shutdown", reInit.Code());
             return 0;
         }
+        const uint8_t stale[] = {1u, 2u, 3u, 4u};
+        if (s.app->CompleteDevGpuObservation(pending.Value()).IsOk() ||
+            s.app->CompleteWorldJobTicket(job.Value()).IsOk() ||
+            s.app->CompleteAsyncReadProducerForTest(read.Value(), ErrorCode::Ok, {stale, sizeof(stale)}) ||
+            s.asyncCallbacks != 0u) {
+            SetFailTag(s, "dev_obs_cross_session");
+            return 0;
+        }
         if (s.app->StepFixedTicks(1u).IsErr() || s.app->RenderFrame().IsErr()) {
             SetFailTag(s, "step_render_after_reinit");
             return 0;
         }
+        // default_hud.rcss uses 16px text in backing pixels. At the same physical
+        // size, a new 2.75 DPR session must render the same glyphs, not 44px.
+        // Resize alone would retain the rasterizer built during initialization.
+        if (s.app->Snapshot().uiGlyphsRasterized == 0u ||
+            s.app->ReadbackRGBA8({gFrameZh, kFrameBytes}).IsErr()) {
+            SetFailTag(s, "px_glyph_reference");
+            return 0;
+        }
         s.app->Shutdown();
-        if (!CheckHierarchyPixels(s.alloc, *s.dev, *s.rbProvider, Span<uint8_t>(gFrameZh, kFrameBytes))) {
-            SetFailTag(s, "hierarchy_pixels");
+        reCfg.dpr = 2.75f;
+        reCfg.sessionId = UINT64_C(0x1002003004005008);
+        if (s.app->Initialize(reCfg).IsErr() || s.app->StepFixedTicks(1u).IsErr() ||
+            s.app->RenderFrame().IsErr() || s.app->Snapshot().uiGlyphsRasterized == 0u ||
+            s.app->ReadbackRGBA8({gFrameRecovered, kFrameBytes}).IsErr()) {
+            SetFailTag(s, "px_glyph_high_dpr");
+            return 0;
+        }
+        if (CountDiffPixels(gFrameZh, gFrameRecovered) != 0u) {
+            SetFailTag(s, "px_glyph_dpr_mismatch");
+            return 0;
+        }
+        s.app->Shutdown();
+        const auto hierarchy = CheckHierarchyPixels(s.alloc, *s.dev, *s.rbProvider, {gFrameZh, kFrameBytes});
+        if (hierarchy.IsErr()) {
+            const Error& e = hierarchy.GetError();
+            char reason[96]{};
+            snprintf(reason, sizeof(reason), "hierarchy_pixels_%u_%.*s", e.position,
+                     static_cast<int>(e.message.Size()), e.message.Data());
+            SetFailTag(s, reason, e.code);
+            return 0;
+        }
+        const auto projection = CheckCameraProjection(s.alloc, *s.dev, s.rbProvider.Get(), {gFrameZh, kFrameBytes});
+        if (projection.IsErr()) {
+            const Error& e = projection.GetError();
+            char reason[96]{};
+            snprintf(reason, sizeof(reason), "projection_%u_%.*s", e.position,
+                     static_cast<int>(e.message.Size()), e.message.Data());
+            SetFailTag(s, reason, e.code);
             return 0;
         }
         s.done = true;
@@ -643,7 +788,7 @@ const char* nova_r2d_webgl2_finish() {
                  "PASS|draws=%u|normalWaitIdle=%u|glyphs=%llu|diffZhEn=%llu|diffPngAB=%llu|diffPngBad=%llu|"
                  "diffRecover=%llu|planHits=%llu|bgHits=%llu|pipeHits=%llu|"
                  "workers=%u|jobs=%llu|score=%d|glErr=%u|leaks=%llu|spriteABC=PASS|diffAfterUploadFailure=%llu|"
-                 "versionA=%llu|versionC=%llu|hierarchyPixels=PASS",
+                 "versionA=%llu|versionC=%llu|hierarchyPixels=PASS|gpuLifecycle=PASS|pxGlyphDpr=PASS",
                  s.draws, s.normalWaitIdle, static_cast<unsigned long long>(s.glyphs),
                  static_cast<unsigned long long>(s.diffZhEn), static_cast<unsigned long long>(s.diffPngAB),
                  static_cast<unsigned long long>(s.diffPngBad), static_cast<unsigned long long>(s.diffRecover),

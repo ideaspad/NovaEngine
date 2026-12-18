@@ -845,6 +845,96 @@ void TestGroup3_PauseResumeClockIsolationAndOriginRebase(TestState& t, HeapAlloc
         groupHash.MixU64(sys.ComputeStateFingerprint());
     }
 
+    // 3C. Two-phase PrepareFixedStep / CommitPreparedStep 60-cycle zero-alloc stress,
+    //     DiscardPreparedStep rollback parity, single-publish guard, and device-restore emitter survival.
+    {
+        EmitterDesc tpDesc;
+        tpDesc.emitterId = 3300u;
+        tpDesc.simulation.maxParticles = 128u;
+        tpDesc.simulation.localSpace = false;
+        tpDesc.simulation.seed = UINT64_C(0x51A6E001);
+        tpDesc.attributeMask = Attr_Default2D;
+        tpDesc.spawnRate = 120.0f;
+        tpDesc.burstCount = 1u;
+        tpDesc.bursts[0] = BurstEntry{0.0f, 8u, 1u, 0.0f};
+        tpDesc.lifetimeMin = 0.5f;
+        tpDesc.lifetimeMax = 0.8f;
+        tpDesc.alphaOverLife.keyCount = 2u;
+        tpDesc.alphaOverLife.interpMode = CurveInterpMode::SmoothStep;
+        tpDesc.alphaOverLife.keys[0] = AlphaKey{0.0f, 1.0f};
+        tpDesc.alphaOverLife.keys[1] = AlphaKey{1.0f, 0.0f};
+        tpDesc.ribbon.enabled = true;
+        tpDesc.ribbon.maxPoints = 32u;
+        tpDesc.ribbon.pointLifetime = 0.8f;
+        tpDesc.ribbon.minVertexDistance = 0.5f;
+        tpDesc.outputCount = 2u;
+        tpDesc.outputs[0].type = OutputType::CanvasQuad;
+        tpDesc.outputs[0].blendMode = static_cast<uint8_t>(BlendMode::PremultipliedAlpha);
+        tpDesc.outputs[1].type = OutputType::CanvasTrail;
+        tpDesc.outputs[1].blendMode = static_cast<uint8_t>(BlendMode::PremultipliedAlpha);
+
+        const Result<CompiledEmitter> compTp = CompileEmitter(tpDesc);
+        STRESS_CHECK(t, compTp.IsOk());
+
+        VfxSystem sysTp;
+        VfxSystem sysRef;
+        STRESS_CHECK(t, sysTp.Initialize(alloc, caps, 4u).IsOk());
+        STRESS_CHECK(t, sysRef.Initialize(alloc, caps, 4u).IsOk());
+        sysTp.SetActiveWorld(1u);
+        sysRef.SetActiveWorld(1u);
+
+        const Result<EffectInstanceHandle> hTp = sysTp.SpawnEmitter(compTp.Value(), 1u, nova::vfx::Vec3{0.0f, 0.0f, 0.0f});
+        const Result<EffectInstanceHandle> hRef = sysRef.SpawnEmitter(compTp.Value(), 1u, nova::vfx::Vec3{0.0f, 0.0f, 0.0f});
+        STRESS_CHECK(t, hTp.IsOk() && hRef.IsOk());
+
+        // Warmup staging pools on ticks 1..2.
+        for (uint64_t tick = 1u; tick <= 2u; ++tick) {
+            const nova::vfx::Vec3 p(static_cast<float>(tick) * 2.0f, 0.0f, 0.0f);
+            STRESS_CHECK(t, sysTp.StageEffectTransform(hTp.Value(), p).IsOk());
+            STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk() && sysTp.CommitPreparedStep());
+            STRESS_CHECK(t, sysRef.SetEffectTransform(hRef.Value(), p).IsOk() && sysRef.StepFixed(1u, kDt).IsOk());
+        }
+
+        // Measure 60 consecutive two-phase cycles: MUST incur 0 heap allocations and 0 frees!
+        const uint64_t allocsBefore60 = heap.TotalAllocationCount();
+        const uint64_t freesBefore60 = heap.TotalDeallocationCount();
+        for (uint64_t tick = 3u; tick <= 62u; ++tick) {
+            const nova::vfx::Vec3 p(static_cast<float>(tick) * 2.0f, 0.0f, 0.0f);
+            STRESS_CHECK(t, sysTp.StageEffectTransform(hTp.Value(), p).IsOk());
+            STRESS_CHECK(t, sysTp.PrepareFixedStep(tick, kDt).IsOk());
+            STRESS_CHECK(t, sysTp.CommitPreparedStep());
+            STRESS_CHECK(t, !sysTp.CommitPreparedStep()); // Duplicate commit rejected
+            STRESS_CHECK(t, sysRef.SetEffectTransform(hRef.Value(), p).IsOk() && sysRef.StepFixed(1u, kDt).IsOk());
+        }
+        STRESS_CHECK(t, heap.TotalAllocationCount() == allocsBefore60);
+        STRESS_CHECK(t, heap.TotalDeallocationCount() == freesBefore60);
+        STRESS_CHECK(t, sysTp.ComputeStateFingerprint() == sysRef.ComputeStateFingerprint());
+
+        // DiscardPreparedStep rollback byte-parity + retry + duplicate tick rejection.
+        const uint64_t fpBeforeDiscard = sysTp.ComputeStateFingerprint();
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(62u, kDt).Code() == ErrorCode::AlreadyExists);
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(63u, kDt).IsOk());
+        sysTp.DiscardPreparedStep();
+        STRESS_CHECK(t, sysTp.ComputeStateFingerprint() == fpBeforeDiscard);
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(63u, kDt).IsOk() && sysTp.CommitPreparedStep());
+
+        // Device-loss suspension + restore preserves active particles & ribbon without duplicate emissions.
+        const ParticleBufferSoA* pb = sysTp.TryGetParticleBuffer(hTp.Value(), 0u);
+        const RibbonTrailBuffer* rb = sysTp.TryGetRibbonTrail(hTp.Value(), 0u);
+        STRESS_CHECK(t, pb != nullptr && pb->aliveCount > 0u && rb != nullptr && rb->points.Size() > 2u);
+        const uint64_t spawnedAtLoss = pb->totalSpawned;
+        sysTp.SetEmissionSuspended(true);
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(63u, kDt).Code() == ErrorCode::AlreadyExists);
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(64u, kDt).IsOk() && sysTp.CommitPreparedStep());
+        pb = sysTp.TryGetParticleBuffer(hTp.Value(), 0u);
+        STRESS_CHECK(t, pb != nullptr && pb->totalSpawned == spawnedAtLoss && pb->aliveCount > 0u);
+        sysTp.SetEmissionSuspended(false);
+        STRESS_CHECK(t, sysTp.PrepareFixedStep(65u, kDt).IsOk() && sysTp.CommitPreparedStep());
+        pb = sysTp.TryGetParticleBuffer(hTp.Value(), 0u);
+        STRESS_CHECK(t, pb != nullptr && pb->totalSpawned > spawnedAtLoss);
+        groupHash.MixU64(sysTp.ComputeStateFingerprint());
+    }
+
     groupHash.MixU64(pausedWorldFp);
     groupHash.MixU64(resumedWorldFp);
     groupHash.MixU64(uiActiveFp);

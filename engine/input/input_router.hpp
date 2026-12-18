@@ -81,9 +81,33 @@ struct ActionSnapshot {
         return {float(x) / scale, float(y) / scale};
     }
 };
+struct TouchPoint {
+    uint64_t pointer = 0;
+    uint64_t target = 0; // Zero denotes the game surface.
+    int32_t x = 0;       // Quantized Q24.8 design X.
+    int32_t y = 0;       // Quantized Q24.8 design Y.
+    bool operator==(const TouchPoint&) const = default;
+    Vec2 Position() const noexcept {
+        return {float(x) / 256.0f, float(y) / 256.0f};
+    }
+};
 struct RouterState;
 class ActionFrame {
 public:
+    static constexpr uint32_t kEdgeCapacity = 4096;
+    static constexpr uint32_t kMaxTouchPoints = 10;
+
+    ActionFrame() noexcept = default;
+    ~ActionFrame() = default;
+    ActionFrame(const ActionFrame&) = delete;
+    ActionFrame& operator=(const ActionFrame&) = delete;
+    ActionFrame(ActionFrame&&) noexcept = default;
+    ActionFrame& operator=(ActionFrame&&) noexcept = default;
+
+    [[nodiscard]] Result<void> ReserveEdges(AllocatorContext allocator, uint32_t capacity = kEdgeCapacity);
+    [[nodiscard]] Result<void> CopyFrom(AllocatorContext allocator, const ActionFrame& source);
+    void Reset() noexcept;
+
     InputScope Scope() const {
         return m_scope;
     }
@@ -94,19 +118,59 @@ public:
         return {m_actions, m_count};
     }
     Span<const Edge> Edges() const {
-        return {m_edges, m_edgeCount};
+        return m_edges.AsSpan();
+    }
+    Span<const TouchPoint> Touches() const {
+        return {m_touches, m_touchCount};
+    }
+    uint32_t EdgeCapacity() const noexcept {
+        return static_cast<uint32_t>(m_edges.Capacity());
+    }
+    uint8_t Modifiers() const noexcept {
+        return m_modifiers;
+    }
+    Vec2 WheelDelta() const noexcept {
+        return {float(m_wheelX) / 256.0f, float(m_wheelY) / 256.0f};
+    }
+    int32_t WheelXQuantized() const noexcept {
+        return m_wheelX;
+    }
+    int32_t WheelYQuantized() const noexcept {
+        return m_wheelY;
+    }
+    bool HasHover() const noexcept {
+        return m_hasHover;
+    }
+    Vec2 HoverPosition() const noexcept {
+        return {float(m_hoverX) / 256.0f, float(m_hoverY) / 256.0f};
+    }
+    int32_t HoverXQuantized() const noexcept {
+        return m_hoverX;
+    }
+    int32_t HoverYQuantized() const noexcept {
+        return m_hoverY;
+    }
+    uint64_t HoverTarget() const noexcept {
+        return m_hoverTarget;
     }
     const ActionSnapshot* Find(ActionId id) const;
 
 private:
     friend struct RouterState;
-    static constexpr uint32_t kEdgeCapacity = 4096;
     InputScope m_scope{};
     uint64_t m_tick = 0;
-    uint32_t m_edgeCount = 0;
     uint32_t m_count = 0;
+    uint32_t m_touchCount = 0;
+    int32_t m_wheelX = 0;
+    int32_t m_wheelY = 0;
+    int32_t m_hoverX = 0;
+    int32_t m_hoverY = 0;
+    uint64_t m_hoverTarget = 0;
+    uint8_t m_modifiers = kModNone;
+    bool m_hasHover = false;
     ActionSnapshot m_actions[kMaxActions]{};
-    Edge m_edges[kEdgeCapacity]{};
+    TouchPoint m_touches[kMaxTouchPoints]{};
+    Array<Edge> m_edges;
 };
 struct PointerEvent {
     DeviceId device{};
@@ -118,6 +182,8 @@ struct PointerEvent {
     uint64_t tick = 0;
     uint32_t code = 0;
     bool clickEligible = false;
+    Vec2 wheelDelta{};
+    uint8_t modifiers = kModNone;
 };
 struct RouteHooks {
     void* context = nullptr;
@@ -132,6 +198,9 @@ struct InputContext {
     // A higher explicit PassThrough match permits a system action. Empty
     // BlockLower blocks all. Nonempty lists limit interception to those IDs.
     Span<const ActionId> actions{};
+    // When actions is empty and contextGroup != kGlobalContextGroup, applies to
+    // every action in the ActionMap belonging to that contextGroup.
+    ContextGroupId contextGroup = kGlobalContextGroup;
 };
 class InputRouter;
 struct TokenOwner {
@@ -171,6 +240,7 @@ public:
                                           RouteHooks hooks = {});
     void Shutdown();
     [[nodiscard]] Result<void> SetRouteHooks(RouteHooks hooks);
+    [[nodiscard]] Result<void> SetActionMap(const ActionMap& mapping);
     [[nodiscard]] Result<void> SetSurface(const camera::ScreenAdapter& adapter);
     [[nodiscard]] Result<DeviceId> Connect(DeviceKind kind, uint64_t hostUs);
     [[nodiscard]] Result<uint32_t> PadSlot(DeviceId device) const;
@@ -186,6 +256,7 @@ public:
     [[nodiscard]] Result<void> OnHostSuspend(uint64_t hostUs, bool latchHeldControls = true);
     [[nodiscard]] Result<void> CancelTarget(uint64_t target);
     [[nodiscard]] Result<void> CancelCapture(DeviceId device, uint64_t pointer);
+    [[nodiscard]] Result<void> CancelPointerById(uint64_t pointer);
     [[nodiscard]] Result<void> CancelAllCaptures(bool uiOnly = false);
     [[nodiscard]] Result<void> StageUiCommand(const UiCommandRecord& command);
     [[nodiscard]] Result<void> ReplayRaw(const RawEvent& event);
@@ -215,6 +286,8 @@ public:
     RebindState Rebinding() const;
     uint32_t BindingCode(BindingId id) const;
     uint32_t CaptureCount() const;
+    uint32_t ActiveTouchCount() const;
+    uint8_t Modifiers() const;
     QueueStats Stats() const;
     RouterMetrics Metrics() const;
     RouterMemoryReport MemoryReport() const;

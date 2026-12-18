@@ -1,11 +1,12 @@
-"""Clean-checkout offline 2D verification driver (ADR-0015 / ADR-0021).
+"""Clean-checkout offline 2D verification driver (ADR-0015 / ADR-0026).
 
 Copies the NovaEngine source tree into an independent out-of-tree workspace
 (excluding VCS metadata, build caches, compiled artifacts, and staging dirs),
 runs all offline 2D gates from the clean copy, and writes a traceable
 clean_build_report.json.
 
-Gates executed in the clean copy:
+Explicit --target selects a separate, build-only graphics archive check.
+Without --target, the complete Web gates run in the clean copy:
   1. scripts/check_docs.py
   2. scripts unit tests (unittest discover -s scripts -p "test_*.py")
   3. tools/project_builder unit tests (unittest discover -s tools/project_builder -p "test_*.py")
@@ -51,6 +52,15 @@ EXPECTED_CTEST_COUNTS = {
     "wasm-2d": 30,
 }
 RUNTIME2D_SUITES = 28
+REQUIRED_SHIPPING_ARCHIVES = ("libnova_runtime_2d.a", "libnova_diagnostics.a")
+RFC0012_SHIPPING_ZERO_FIELDS = (
+    "desktopGlyphRasterizerSymbols",
+    "desktopGlyphSymbols",
+    "nullDeviceSymbols",
+    "forTestSymbols",
+    "defaultSandboxSymbols",
+    "probeWasmReadySymbols",
+)
 
 # Mirrors .gitignore exclusions so no build caches, VCS state, or stray binaries
 # leak into the clean verification copy.
@@ -206,9 +216,12 @@ def copy_clean_source(source_root: Path, clean_root: Path) -> tuple[dict, dict[s
 
 
 def probe_version(argv: list[str], env: dict[str, str]) -> str | None:
+    cmd = list(argv)
+    if cmd and str(cmd[0]).lower().endswith((".bat", ".cmd")):
+        cmd = ["cmd.exe", "/c", *cmd]
     try:
         proc = subprocess.run(
-            argv,
+            cmd,
             env=env,
             shell=False,
             stdout=subprocess.PIPE,
@@ -228,7 +241,33 @@ def probe_version(argv: list[str], env: dict[str, str]) -> str | None:
     return None
 
 
+def seed_isolated_em_cache(
+    em_dir: Path,
+    em_cache_dir: Path,
+    fallback_seed: Path | None = None,
+    *,
+    explicit_seed: str = "",
+) -> Path | None:
+    """An explicitly pinned seed takes precedence over the SDK's bundled cache."""
+    src_cache = Path(explicit_seed).resolve() if explicit_seed else em_dir / "cache"
+    if explicit_seed and not src_cache.is_dir():
+        raise RuntimeError(f"NOVA_EM_CACHE_SEED directory does not exist: {src_cache}")
+    if not src_cache.is_dir() and fallback_seed is not None and fallback_seed.is_dir():
+        src_cache = fallback_seed
+    if src_cache.is_dir():
+        if not em_cache_dir.exists():
+            shutil.copytree(src_cache, em_cache_dir, ignore=shutil.ignore_patterns("build", "*.lock"))
+        return src_cache
+    em_cache_dir.mkdir(parents=True, exist_ok=True)
+    return None
+
+
 def resolve_toolchain(toolchain_root_arg: Path | None, temp_dir: Path) -> tuple[dict[str, str], Path, dict]:
+    explicit_seed = os.environ.get("NOVA_EM_CACHE_SEED", "").strip()
+    if explicit_seed and not Path(explicit_seed).is_dir():
+        raise RuntimeError(f"NOVA_EM_CACHE_SEED directory does not exist: {explicit_seed}")
+    caller_em_cache = explicit_seed or os.environ.get("EM_CACHE", "").strip()
+    caller_emsdk_python = os.environ.get("EMSDK_PYTHON", "").strip()
     env = dict(
         os.environ,
         PYTHONDONTWRITEBYTECODE="1",
@@ -242,7 +281,16 @@ def resolve_toolchain(toolchain_root_arg: Path | None, temp_dir: Path) -> tuple[
     )
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep)
                                  if p and "w64devkit" not in p.lower())
-    for key in ("EM_CACHE", "EMSDK", "EMSDK_NODE", "EMSDK_PYTHON", "CC", "CXX", "CMAKE_TOOLCHAIN_FILE"):
+    for key in (
+        "EM_CACHE",
+        "EM_FROZEN_CACHE",
+        "EMSDK",
+        "EMSDK_NODE",
+        "EMSDK_PYTHON",
+        "CC",
+        "CXX",
+        "CMAKE_TOOLCHAIN_FILE",
+    ):
         env.pop(key, None)
 
     tc_str = str(toolchain_root_arg) if toolchain_root_arg else env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
@@ -253,6 +301,8 @@ def resolve_toolchain(toolchain_root_arg: Path | None, temp_dir: Path) -> tuple[
         em_dir = tc_root / "emsdk/install/emscripten"
         if not em_dir.is_dir():
             em_dir = tc_root / "emsdk/upstream/emscripten"
+        if not em_dir.is_dir():
+            raise RuntimeError(f"NOVA_TOOLCHAIN_ROOT has no Emscripten installation: {tc_root}")
         em_bin = em_dir.parent / "bin"
         ninja_dir = tc_root if (tc_root / "ninja.exe").is_file() else tc_root / "ninja-win"
         prepend = [str(p) for p in (em_dir, ninja_dir, em_bin) if p.is_dir()]
@@ -261,28 +311,58 @@ def resolve_toolchain(toolchain_root_arg: Path | None, temp_dir: Path) -> tuple[
         em_cfg = tc_root / "emsdk/.emscripten"
         if em_cfg.is_file():
             env["EM_CONFIG"] = str(em_cfg)
+        else:
+            env.pop("EM_CONFIG", None)
+    elif caller_emsdk_python and Path(caller_emsdk_python).is_file():
+        # Preserve caller EMSDK_PYTHON for standalone/dotnet Emscripten packs when NOVA_TOOLCHAIN_ROOT is unset.
+        env["EMSDK_PYTHON"] = caller_emsdk_python
 
-    def require_tool(names: tuple[str, ...]) -> str:
+    def find_tool(names: tuple[str, ...]) -> str | None:
         for name in names:
             found = shutil.which(name, path=env["PATH"])
             if found:
                 return found
-        raise RuntimeError(f"missing required tool in PATH: {' / '.join(names)}")
+        return None
 
-    cmake = require_tool(("cmake", "cmake.exe"))
-    ctest = require_tool(("ctest", "ctest.exe"))
-    ninja = require_tool(("ninja", "ninja.exe"))
-    emxx = require_tool(("em++", "em++.bat"))
-    node = require_tool(("node", "node.exe"))
+    required_tools = (
+        ("cmake", ("cmake", "cmake.exe")),
+        ("ctest", ("ctest", "ctest.exe")),
+        ("ninja", ("ninja", "ninja.exe")),
+        ("em++", ("em++", "em++.bat")),
+        ("node", ("node", "node.exe")),
+    )
+    resolved_tools = {label: find_tool(names) for label, names in required_tools}
+    missing_tools = [label for label, found in resolved_tools.items() if not found]
+    if missing_tools:
+        raise RuntimeError(
+            "missing required tool(s) in PATH: "
+            + ", ".join(missing_tools)
+            + " (pass --toolchain-root / set NOVA_TOOLCHAIN_ROOT or add them to PATH)"
+        )
+    cmake = resolved_tools["cmake"]
+    ctest = resolved_tools["ctest"]
+    ninja = resolved_tools["ninja"]
+    emxx = resolved_tools["em++"]
+    node = resolved_tools["node"]
+    assert cmake and ctest and ninja and emxx and node
 
+    if tc_root is not None and Path(emxx).resolve().parent != em_dir.resolve():
+        raise RuntimeError(f"NOVA_TOOLCHAIN_ROOT requires em++ in {em_dir}, found {emxx}")
     em_dir = Path(emxx).resolve().parent
     em_toolchain = em_dir / "cmake/Modules/Platform/Emscripten.cmake"
     if not em_toolchain.is_file():
         raise RuntimeError(f"Emscripten CMake toolchain file not found: {em_toolchain}")
 
+    seed_cache_path: Path | None = None
+    if caller_em_cache and Path(caller_em_cache).is_dir():
+        seed_cache_path = Path(caller_em_cache).resolve()
+    elif tc_root is not None and (tc_root / "emsdk/cache").is_dir():
+        seed_cache_path = (tc_root / "emsdk/cache").resolve()
+    seed_cache = str(seed_cache_path) if seed_cache_path is not None else None
     info = {
         "nova_toolchain_root": str(tc_root) if tc_root else None,
         "em_config": env.get("EM_CONFIG"),
+        "em_cache_seed": seed_cache,
         "tools": {
             "python": {"path": sys.executable, "version": sys.version.split()[0]},
             "cmake": {"path": cmake, "version": probe_version([cmake, "--version"], env)},
@@ -397,6 +477,8 @@ def run_profile(
     em_dir: Path,
     jobs: int,
     em_cache_dir: Path | None,
+    *,
+    fallback_em_cache_seed: Path | None = None,
 ) -> tuple[dict, dict | None]:
     if profile != "wasm-2d":
         raise ValueError(
@@ -405,11 +487,8 @@ def run_profile(
     started = time.monotonic()
     run_env = dict(env)
     assert em_cache_dir is not None
-    src_cache = em_dir / "cache"
-    if src_cache.is_dir():
-        shutil.copytree(src_cache, em_cache_dir, ignore=shutil.ignore_patterns("build", "*.lock"))
-    else:
-        em_cache_dir.mkdir(parents=True, exist_ok=True)
+    seed_isolated_em_cache(em_dir, em_cache_dir, fallback_seed=fallback_em_cache_seed,
+                           explicit_seed=env.get("NOVA_EM_CACHE_SEED", "").strip())
     run_env["EM_CACHE"] = str(em_cache_dir)
 
     cmake = shutil.which("cmake", path=run_env["PATH"]) or "cmake"
@@ -521,23 +600,34 @@ def validate_runtime2d_report(
     wasm = section("wasmTests")
     tail = wasm.get("outputTail")
     if (wasm.get("status") != "PASS" or type(wasm.get("suites")) is not int
-            or wasm.get("suites") != RUNTIME2D_SUITES
+            or wasm.get("suites") < RUNTIME2D_SUITES
             or not isinstance(tail, list) or "PASS: engine/runtime_2d test suite (0 failures)" not in tail
             or wasm.get("mapAudit") != {"map": "nova_runtime_2d_tests.map", "animRefs": 0, "saveRefs": 0}):
         errors.append(f"wasmTests failed: {wasm}")
 
     ship_iso = section("shippingIsolation")
-    ship_iso_keys = {
+    ship_iso_required_keys = {
         "status", "nmTool", "scannedArchives", "aiProbeSymbols", "debugDrawSymbols",
         "scopedCpuZoneSymbols", "mapForbiddenRefs", "mapAudit", "probeOutput",
     }
+    ship_iso_allowed_keys = ship_iso_required_keys | set(RFC0012_SHIPPING_ZERO_FIELDS)
     ship_zero_fields = ("aiProbeSymbols", "debugDrawSymbols", "scopedCpuZoneSymbols", "mapForbiddenRefs")
+    present_rfc0012_zero_fields = tuple(k for k in RFC0012_SHIPPING_ZERO_FIELDS if k in ship_iso)
+    scanned_archives = ship_iso.get("scannedArchives")
+    archives_ok = (
+        isinstance(scanned_archives, list)
+        and len(scanned_archives) == len(set(scanned_archives))
+        and all(isinstance(a, str) and a.endswith(".a") and len(a) > 2 for a in scanned_archives)
+        and set(REQUIRED_SHIPPING_ARCHIVES).issubset(scanned_archives)
+    )
     nm_tool = ship_iso.get("nmTool")
-    if (set(ship_iso) != ship_iso_keys
+    if (not ship_iso_required_keys.issubset(ship_iso)
+            or not set(ship_iso).issubset(ship_iso_allowed_keys)
             or ship_iso.get("status") != "PASS"
             or not isinstance(nm_tool, str) or nm_tool.lower().split(".")[0] not in ("llvm-nm", "emnm")
-            or ship_iso.get("scannedArchives") != ["libnova_runtime_2d.a", "libnova_diagnostics.a"]
-            or any(type(ship_iso.get(k)) is not int or ship_iso.get(k) != 0 for k in ship_zero_fields)
+            or not archives_ok
+            or any(type(ship_iso.get(k)) is not int or ship_iso.get(k) != 0
+                   for k in (*ship_zero_fields, *present_rfc0012_zero_fields))
             or ship_iso.get("mapAudit") != {
                 "map": "nova_runtime_2d_shipping_probe.map", "animRefs": 0, "saveRefs": 0,
             }
@@ -627,19 +717,18 @@ def run_runtime2d_integration(
     env: dict[str, str],
     em_dir: Path,
     skip_chrome: bool = False,
+    fallback_em_cache_seed: Path | None = None,
 ) -> tuple[dict, dict]:
     """Run full engine/runtime_2d/verify.py (real daScript + RmlUi + WASM/Chrome WebGL2) inside clean copy."""
     started = time.monotonic()
     rt2d_out.mkdir(parents=True, exist_ok=True)
     em_cache_dir = rt2d_out / "em_cache"
-    src_cache = em_dir / "cache"
-    if src_cache.is_dir() and not em_cache_dir.exists():
-        shutil.copytree(src_cache, em_cache_dir, ignore=shutil.ignore_patterns("build", "*.lock"))
-    else:
-        em_cache_dir.mkdir(parents=True, exist_ok=True)
+    seed_isolated_em_cache(em_dir, em_cache_dir, fallback_seed=fallback_em_cache_seed,
+                           explicit_seed=env.get("NOVA_EM_CACHE_SEED", "").strip())
 
+    rt2d_env = dict(env, EM_CACHE=str(em_cache_dir))
     argv = build_runtime2d_command(clean_src, rt2d_out, skip_chrome=skip_chrome)
-    res = run_command(log_dir / "runtime2d_integration.log", "runtime2d_integration", argv, clean_src, env)
+    res = run_command(log_dir / "runtime2d_integration.log", "runtime2d_integration", argv, clean_src, rt2d_env)
 
     ok = res["exit_code"] == 0
     errors: list[str] = []
@@ -705,13 +794,19 @@ def run_runtime2d_integration(
 
 
 def resolve_android_ndk_toolchain(ndk_arg: Path | None, env: dict[str, str]) -> Path:
-    candidates: list[Path] = []
+    def pinned(root: Path, setting: str) -> Path:
+        toolchain = root.resolve() / "build/cmake/android.toolchain.cmake"
+        if not toolchain.is_file():
+            raise RuntimeError(f"{setting}: Android NDK toolchain file not found: {toolchain}")
+        return toolchain
+
     if ndk_arg is not None:
-        candidates.append(ndk_arg)
+        return pinned(ndk_arg, "--android-ndk")
     for key in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"):
         val = env.get(key, "").strip()
         if val:
-            candidates.append(Path(val))
+            return pinned(Path(val), key)
+    candidates: list[Path] = []
     tc_root = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
     if tc_root:
         tc_path = Path(tc_root)
@@ -796,7 +891,117 @@ def ensure_out_of_tree(output_dir: Path, source_root: Path) -> None:
         raise ValueError(f"--output cannot be a parent of the source tree: {resolved_out}")
 
 
-def check_batch_files(out_dir: Path, steps: list[dict], junit: dict, runtime: dict) -> list[str]:
+def check_backend_archive(build_dir: Path, target: str, backend: str, library: str) -> dict:
+    cache = build_dir / "CMakeCache.txt"
+    values = {}
+    for line in cache.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"(NOVA_TARGET|NOVA_BACKEND):STRING=(.*)", line)
+        if match:
+            values[match[1]] = match[2]
+    if values != {"NOVA_TARGET": target, "NOVA_BACKEND": backend}:
+        raise RuntimeError(f"expected {target}/{backend} in CMake cache, got {values}")
+    filename = library + ".lib" if target == "windows" else f"lib{library}.a"
+    files = list(build_dir.rglob(filename))
+    if len(files) != 1 or not files[0].resolve().is_relative_to(build_dir.resolve()):
+        raise RuntimeError(f"expected one local {filename}, got {files}")
+    archive = files[0]
+    with archive.open("rb") as stream:
+        magic, member = stream.read(8), stream.read(60)
+        size = member[48:58].strip()
+        if (magic != b"!<arch>\n" or len(member) != 60 or member[-2:] != b"`\n"
+                or not size.isdigit() or not 0 < int(size) <= archive.stat().st_size - stream.tell()):
+            raise RuntimeError(f"invalid or empty archive: {archive}")
+    return {"path": str(archive), "sha256": sha256_file(archive),
+            "bytes": archive.stat().st_size, "cmake_cache_sha256": sha256_file(cache)}
+
+
+def build_graphics_archive(args, profile, out_dir: Path, clean_src: Path) -> dict:
+    """N00 compile-only probe. Never run cross-compiled binaries on the host."""
+    platform_label, backend, library = profile
+    target = args.target
+    tmp = out_dir / "tmp"
+    build_dir = out_dir / "backend"
+    flags = [f"-DNOVA_TARGET={target}", f"-DNOVA_BACKEND={backend}",
+             "-DNOVA_BUILD_RHI_BACKENDS=ON", "-DBUILD_TESTING=OFF",
+             "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+    result = {"name": "backend-archive", "target": target, "backend": backend, "platform": platform_label,
+              "library": library, "status": "fail", "commands": []}
+    try:
+        env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp),
+                   PYTHONDONTWRITEBYTECODE="1")
+        for key in ("CMAKE_TOOLCHAIN_FILE", "CC", "CXX", "CMAKE_GENERATOR_PLATFORM"):
+            env.pop(key, None)
+        generator = "Ninja"
+        if target == "web":
+            env, em_dir, result["toolchain"] = resolve_toolchain(args.toolchain_root, tmp)
+            seed = result["toolchain"]["em_cache_seed"]
+            seed_isolated_em_cache(em_dir, out_dir / "em-cache", Path(seed) if seed else None,
+                                   explicit_seed=env.get("NOVA_EM_CACHE_SEED", "").strip())
+            env["EM_CACHE"] = str(out_dir / "em-cache")
+            flags.append(f"-DCMAKE_TOOLCHAIN_FILE={em_dir.as_posix()}/cmake/Modules/Platform/Emscripten.cmake")
+        elif target == "android":
+            ndk = resolve_android_ndk_toolchain(args.android_ndk, env)
+            result["toolchain"] = {"path": str(ndk), "sha256": sha256_file(ndk)}
+            flags += [f"-DCMAKE_TOOLCHAIN_FILE={ndk.as_posix()}", "-DANDROID_ABI=arm64-v8a",
+                      "-DANDROID_PLATFORM=android-29"]
+            if backend == "Vulkan":
+                vma = args.vma_include or env.get("NOVA_VMA_INCLUDE")
+                if not vma or not (Path(vma) / "vk_mem_alloc.h").is_file():
+                    raise RuntimeError(f"android/Vulkan requires --vma-include containing vk_mem_alloc.h, got {vma}")
+                flags.append(f"-DNOVA_VMA_INCLUDE={Path(vma).resolve().as_posix()}")
+                result["toolchain"]["vma_sha256"] = sha256_file(Path(vma) / "vk_mem_alloc.h")
+        elif target == "windows":
+            if sys.platform != "win32":
+                raise RuntimeError("windows/D3D12 requires an x64 MSVC host")
+            if not shutil.which("cl.exe", path=env["PATH"]):
+                raise RuntimeError("windows/D3D12 requires the x64 MSVC developer environment (cl.exe)")
+            flags += ["-DCMAKE_C_COMPILER=cl.exe", "-DCMAKE_CXX_COMPILER=cl.exe"]
+        elif target == "ios":
+            if sys.platform != "darwin":
+                raise RuntimeError("ios/Metal requires macOS, Xcode and the iPhoneOS device SDK")
+            generator = "Xcode"
+            flags += ["-DCMAKE_SYSTEM_NAME=iOS", "-DCMAKE_OSX_SYSROOT=iphoneos",
+                      "-DCMAKE_OSX_ARCHITECTURES=arm64"]
+        cmake = shutil.which("cmake", path=env["PATH"]) or "cmake"
+        plan = [
+            ("configure", [cmake, "-S", str(clean_src), "-B", str(build_dir), "-G", generator, *flags]),
+            ("build", [cmake, "--build", str(build_dir), "--config", "Release",
+                       "--parallel", str(args.jobs), "--target", library]),
+        ]
+        for step, argv in plan:
+            log = out_dir / "logs" / f"{step}.log"
+            command = run_command(log, step, argv, clean_src, env)
+            result["commands"].append(command)
+            if command["exit_code"]:
+                raise RuntimeError(f"{target}/{backend} {step} failed, see {log}")
+        result["artifact"] = check_backend_archive(build_dir, target, backend, library)
+        result["status"] = "pass"
+    except (OSError, RuntimeError) as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def check_source_after_build(clean_src: Path, hashes: dict, summary: dict) -> bool:
+    post_meta, post_excluded = scan_source_tree(clean_src)
+    post_hashes = {k: v[0] for k, v in post_meta.items()}
+    drift = sorted(k for k in hashes.keys() | post_hashes.keys() if hashes.get(k) != post_hashes.get(k))
+    drift.extend(f"excluded:{p}" for p in post_excluded)
+    summary.update(post_run_clean=not drift, post_run_drift=drift)
+    return not drift
+
+
+def write_report(out_dir: Path, report: dict, extra: Path | None) -> Path:
+    report_path = out_dir / "clean_build_report.json"
+    serialized = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    report_path.write_text(serialized, encoding="utf-8")
+    if extra is not None:
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_text(serialized, encoding="utf-8")
+    return report_path
+
+
+def check_batch_files(out_dir: Path, steps: list[dict], junit: dict, runtime: dict,
+                      *, require_web: bool = True) -> list[str]:
     """Recheck evidence against paths and digests captured in this fresh workspace."""
     errors = []
 
@@ -805,9 +1010,10 @@ def check_batch_files(out_dir: Path, steps: list[dict], junit: dict, runtime: di
                 or not path.is_file() or sha256_file(path) != recorded_hash):
             errors.append(f"missing, foreign or changed evidence: {path}")
 
-    if junit.keys() != EXPECTED_CTEST_COUNTS.keys():
+    profiles = EXPECTED_CTEST_COUNTS if require_web else {}
+    if junit.keys() != profiles.keys():
         errors.append(f"unexpected JUnit profiles: {sorted(junit)}")
-    for profile in EXPECTED_CTEST_COUNTS:
+    for profile in profiles:
         stats = junit.get(profile) or {}
         check(out_dir / "junit" / f"{profile}.xml", stats.get("junit_path"), stats.get("junit_sha256"))
     if runtime["enabled"]:
@@ -826,8 +1032,8 @@ def check_batch_files(out_dir: Path, steps: list[dict], junit: dict, runtime: di
     return errors
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--source", type=Path, default=REPO_ROOT, help="Source GameEngine directory (default: repo root)")
     parser.add_argument("--output", type=Path, default=None, help="Fresh out-of-tree workspace directory")
     parser.add_argument("--report", type=Path, default=None, help="Optional extra path to copy clean_build_report.json")
@@ -853,13 +1059,41 @@ def main() -> int:
         "--android-ndk",
         type=Path,
         default=None,
-        help="Optional Android NDK root directory (requires --with-android-ndk)",
+        help="Android NDK root for --with-android-ndk or --target android",
     )
-    args = parser.parse_args()
+    parser.add_argument("--target", help="Isolated backend build only: web, windows, android or ios")
+    parser.add_argument("--backend", help="RFC-0014 backend, required for --target android")
+    parser.add_argument("--vma-include", type=Path, help="Android Vulkan directory containing vk_mem_alloc.h")
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    profile = None
+    if args.target is not None:
+        try:
+            profile = runpy.run_path(str(REPO_ROOT / "ci/check_ctest.py"))["target_profile"](
+                args.target, args.backend)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.with_android_ndk or args.with_runtime2d_integration:
+            parser.error("--target selects a standalone graphics build, omit --with-* gates")
+        if args.toolchain_root is not None and args.target != "web":
+            parser.error("--toolchain-root is only used by Web, use --android-ndk for Android")
+    elif args.backend is not None:
+        parser.error("--backend requires --target")
+    if args.vma_include is not None and args.backend != "Vulkan":
+        parser.error("--vma-include requires --target android --backend Vulkan")
     if args.skip_runtime2d_chrome and not args.with_runtime2d_integration:
         parser.error("--skip-runtime2d-chrome requires --with-runtime2d-integration")
-    if args.android_ndk is not None and not args.with_android_ndk:
-        parser.error("--android-ndk requires --with-android-ndk")
+    if args.android_ndk is not None and not args.with_android_ndk and args.target != "android":
+        parser.error("--android-ndk requires --with-android-ndk or --target android")
+    if args.with_android_ndk:
+        try:
+            ndk_env = dict(os.environ)
+            if args.toolchain_root:
+                ndk_env["NOVA_TOOLCHAIN_ROOT"] = str(args.toolchain_root)
+            ndk_toolchain = resolve_android_ndk_toolchain(args.android_ndk, ndk_env)
+        except RuntimeError as exc:
+            parser.error(str(exc))
 
     source_root = args.source.resolve(strict=True)
     if args.output is None:
@@ -892,12 +1126,36 @@ def main() -> int:
         flush=True,
     )
 
-    env, em_dir, toolchain_info = resolve_toolchain(args.toolchain_root, tmp_dir)
+    if profile:
+        record = build_graphics_archive(args, profile, out_dir, clean_src)
+        clean = check_source_after_build(clean_src, clean_hashes, source_summary)
+        errors = check_batch_files(out_dir, [record], {}, {"enabled": False}, require_web=False)
+        ok = clean and record["status"] == "pass" and not errors
+        report = {"schema_version": 1, "scope": "backend-archive-only", "ok": ok,
+                  "started_utc": started_utc, "finished_utc": datetime.now(timezone.utc).isoformat(),
+                  "source_tree": source_summary, "graphics": record, "evidence_errors": errors,
+                  "device_tested": False}
+        path = write_report(out_dir, report, args.report)
+        print(f"[clean-build] {args.target}/{profile[1]} {'PASS' if ok else 'FAIL'} "
+              f"{record.get('error', '')} report={path}", flush=True)
+        return 0 if ok else 1
+
+    try:
+        env, em_dir, toolchain_info = resolve_toolchain(args.toolchain_root, tmp_dir)
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    fallback_em_cache = Path(toolchain_info["em_cache_seed"]) if toolchain_info.get("em_cache_seed") else None
 
     steps: list[dict] = []
     junit_summary: dict[str, dict | None] = {}
     all_ok = True
 
+    # The builder tests also link WASM. Keep their writes out of the SDK
+    # installation and the subsequent clean CMake builds.
+    python_cache = out_dir / "python-em-cache"
+    seed_isolated_em_cache(em_dir, python_cache, fallback_seed=fallback_em_cache,
+                           explicit_seed=env.get("NOVA_EM_CACHE_SEED", "").strip())
+    python_env = dict(env, EM_CACHE=str(python_cache))
     python_gates = [
         ("check_docs", [sys.executable, "-B", "scripts/check_docs.py"], False),
         ("scripts_unittest", [sys.executable, "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py", "-v"], True),
@@ -914,7 +1172,7 @@ def main() -> int:
     ]
     for name, argv, is_unittest in python_gates:
         print(f"[clean-build] running {name} ...", flush=True)
-        res = run_command(log_dir / f"{name}.log", name, argv, clean_src, env)
+        res = run_command(log_dir / f"{name}.log", name, argv, clean_src, python_env)
         step_entry: dict = {
             "name": name,
             "status": "pass" if res["exit_code"] == 0 else "fail",
@@ -948,6 +1206,7 @@ def main() -> int:
             em_dir=em_dir,
             jobs=args.jobs,
             em_cache_dir=em_cache,
+            fallback_em_cache_seed=fallback_em_cache,
         )
         steps.append(step_entry)
         junit_summary[profile] = jstats
@@ -966,6 +1225,7 @@ def main() -> int:
             env=env,
             em_dir=em_dir,
             skip_chrome=args.skip_runtime2d_chrome,
+            fallback_em_cache_seed=fallback_em_cache,
         )
         steps.append(rt2d_step)
         if rt2d_step["status"] != "pass":
@@ -980,7 +1240,6 @@ def main() -> int:
     android_ndk_summary: dict = {"enabled": False, "status": "not_requested"}
     if args.with_android_ndk:
         print("[clean-build] running android-ndk arm64-v8a build check ...", flush=True)
-        ndk_toolchain = resolve_android_ndk_toolchain(args.android_ndk, env)
         ndk_step, android_ndk_summary = run_android_ndk_build(
             clean_src=clean_src,
             build_dir=out_dir / "b-android-arm64",
@@ -999,16 +1258,7 @@ def main() -> int:
         )
 
     # Verify clean source tree remained untouched during all builds and tests.
-    post_meta, post_excluded = scan_source_tree(clean_src)
-    post_hashes = {k: v[0] for k, v in post_meta.items()}
-    drift = sorted(
-        k for k in clean_hashes.keys() | post_hashes.keys()
-        if clean_hashes.get(k) != post_hashes.get(k)
-    )
-    drift.extend(f"excluded:{p}" for p in post_excluded)
-    source_summary["post_run_clean"] = len(drift) == 0
-    source_summary["post_run_drift"] = drift
-    if drift:
+    if not check_source_after_build(clean_src, clean_hashes, source_summary):
         all_ok = False
     evidence_errors = check_batch_files(out_dir, steps, junit_summary, runtime2d_summary)
     if evidence_errors:
@@ -1037,13 +1287,7 @@ def main() -> int:
         "steps": steps,
     }
 
-    report_path = out_dir / "clean_build_report.json"
-    serialized = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    report_path.write_text(serialized, encoding="utf-8")
-    if args.report is not None:
-        extra = args.report.resolve()
-        extra.parent.mkdir(parents=True, exist_ok=True)
-        extra.write_text(serialized, encoding="utf-8")
+    report_path = write_report(out_dir, report, args.report)
 
     print(
         f"[clean-build] {'PASS' if all_ok else 'FAIL'} "

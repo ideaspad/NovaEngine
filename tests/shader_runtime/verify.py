@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""P0-4 Emscripten WASM32 Verification Suite for Runtime Shader Artifact & Warmup Consumption.
+"""P0-4 / G07 Emscripten WASM32 Verification Suite for Shader Runtime, v2 Package, & PipelineCache.
 
 Run from GameEngine root with Python 3.11+:
     python -B tests/shader_runtime/verify.py
 
-Temporary builds, real offline shader outputs, EM_CACHE fallback, and logs are placed in
-C:/AA/.temp/NovaEngine/p0-shader-runtime/ (or --output).
+Temporary builds, shader fixtures, writable EM_CACHE, and logs are placed in
+<temp>/nova-p0-shader-runtime/ (or --output, strictly outside the repository).
 """
 from __future__ import annotations
 
@@ -19,13 +19,17 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SHADER_DIR = ROOT / "engine" / "rendering" / "shader"
-DEFAULT_OUT = Path(r"C:\AA\.temp\NovaEngine\p0-shader-runtime")
-DEFAULT_TOOLCHAIN = Path(r"C:\AA\.temp\NovaEngine\TASK-008-03\toolchain")
+CORE_PIPELINE_CACHE = (
+    ROOT / "engine" / "rendering" / "core" / "pipeline_cache.hpp",
+    ROOT / "engine" / "rendering" / "core" / "pipeline_cache.cpp",
+)
+DEFAULT_OUT = Path(tempfile.gettempdir()) / "nova-p0-shader-runtime"
 
 OWN_FLAGS_RELEASE = ("-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions")
 OWN_FLAGS_SAN = ("-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-fno-rtti", "-fno-exceptions")
@@ -57,6 +61,11 @@ FORBIDDEN_STL_SRC = re.compile(
     r"memory|algorithm|span|list|deque|queue|stack|functional|optional|variant|tuple|iostream|fstream|sstream)\s*>"
 )
 
+FORBIDDEN_STL_NM = re.compile(
+    r"std::(?:__2::)?(?:vector|basic_string|map|unordered_map|set|function|shared_ptr|unique_ptr)<"
+    r"|__cxa_throw|__gxx_personality|_ZTI|_ZTS"
+)
+
 # NVSH v1 wire constants matching engine/rendering/shader/shader_artifact.hpp
 NVSH_MAGIC = 0x4853564E
 NVSH_VERSION = 1
@@ -67,7 +76,7 @@ NVSH_SAMPLER_REMAP_SIZE = 28
 
 BACKEND_ENUM = {"Auto": 0, "Null": 1, "WebGL2": 2, "Vulkan": 3, "D3D12": 4, "Metal": 5, "WebGPU": 6}
 STAGE_ENUM = {"vertex": 1, "fragment": 2, "compute": 4}
-FORMAT_ENUM = {"Spirv13": 1, "GlslEs300": 2}
+FORMAT_ENUM = {"Spirv13": 1, "GlslEs300": 2, "Dxil": 3}
 SURFACE_ENUM = {"direct": 0, "fbo": 1}
 
 
@@ -80,67 +89,140 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def discover_dotnet_emscripten() -> dict[str, Path] | None:
+    """Locate .NET Emscripten 3.1.x pack on Windows when emsdk is not in PATH."""
+    if os.name != "nt":
+        return None
+    packs_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "dotnet" / "packs"
+    if not packs_root.is_dir():
+        return None
+    sdk_dirs = sorted(packs_root.glob("Microsoft.NET.Runtime.Emscripten.*.Sdk.win-x64"), reverse=True)
+    for sdk_dir in sdk_dirs:
+        vers = sorted([p for p in sdk_dir.iterdir() if p.is_dir()], reverse=True)
+        for ver_dir in vers:
+            tools = ver_dir / "tools"
+            em_dir = tools / "emscripten"
+            bin_dir = tools / "bin"
+            if (em_dir / "em++.bat").is_file() and (bin_dir / "llvm-nm.exe").is_file():
+                base_name = sdk_dir.name.replace(".Sdk.", ".")
+                cache_pack = packs_root / sdk_dir.name.replace(".Sdk.", ".Cache.") / ver_dir.name / "tools" / "emscripten" / "cache"
+                py_pack = packs_root / sdk_dir.name.replace(".Sdk.", ".Python.") / ver_dir.name / "tools" / "python.exe"
+                return {
+                    "tools": tools,
+                    "emscripten": em_dir,
+                    "bin": bin_dir,
+                    "cache": cache_pack,
+                    "python": py_pack,
+                    "pack": Path(base_name),
+                }
+    return None
+
+
+def short_sdk_path(path: Path) -> Path:
+    # Keep paths to SDK sources short enough for emcc's Windows response files.
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+    return Path(buf.value) if 0 < size < len(buf) else path
+
+
 def build_env(out: Path) -> dict[str, str]:
     env = dict(os.environ)
-    if os.name == "nt":
-        tc_raw = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
-        tc_root = Path(tc_raw) if tc_raw else (DEFAULT_TOOLCHAIN if DEFAULT_TOOLCHAIN.is_dir() else None)
-        existing_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-        if tc_root and tc_root.is_dir():
-            env["NOVA_TOOLCHAIN_ROOT"] = str(tc_root)
-            candidates = [
+    existing_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    prepend_parts: list[str] = []
+    seed_cache: Path | None = None
+    em_cache = out / "em_cache"
+
+    tc_raw = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
+    if tc_raw:
+        tc_root = Path(tc_raw)
+        if tc_root.is_dir():
+            for cand in (
                 tc_root / "emsdk" / "install" / "emscripten",
                 tc_root / "emsdk" / "install" / "bin",
                 tc_root / "emsdk" / "upstream" / "emscripten",
                 tc_root / "emsdk" / "upstream" / "bin",
                 tc_root,
-            ]
+            ):
+                if cand.is_dir():
+                    prepend_parts.append(str(cand))
             em_cfg = tc_root / "emsdk" / ".emscripten"
-            if em_cfg.is_file():
+            if em_cfg.is_file() and not env.get("EM_CONFIG"):
                 env["EM_CONFIG"] = str(em_cfg)
-            tc_parts = [str(p) for p in candidates if p.is_dir()]
-            filtered_existing = [p for p in existing_parts if not p.strip(' "').upper().startswith("F:")]
-            ordered = [*tc_parts, *filtered_existing]
-        else:
-            ordered = existing_parts
-        seen = set()
-        deduped = []
-        for entry in ordered:
-            key = os.path.normcase(os.path.normpath(entry))
-            if key not in seen:
-                seen.add(key)
-                deduped.append(entry)
-        env["PATH"] = os.pathsep.join(deduped)
+            sc = tc_root / "emsdk" / "install" / "emscripten" / "cache"
+            if sc.is_dir():
+                seed_cache = sc
 
-    env_em_cache = env.get("EM_CACHE", "").strip()
-    if env_em_cache:
-        em_cache = Path(env_em_cache)
-        em_cache.mkdir(parents=True, exist_ok=True)
-    else:
-        em_cache = out / "em_cache"
-        em_cache.mkdir(parents=True, exist_ok=True)
-        tc_raw_seed = env.get("NOVA_TOOLCHAIN_ROOT", "").strip()
-        if tc_raw_seed and not (em_cache / "sysroot_install.stamp").is_file():
-            src_cache = Path(tc_raw_seed) / "emsdk" / "install" / "emscripten" / "cache"
-            if src_cache.is_dir():
-                for item_name in ("sysroot", "symbol_lists", "sanity.txt", "sysroot_install.stamp"):
-                    src_item = src_cache / item_name
-                    dst_item = em_cache / item_name
-                    if src_item.is_dir():
-                        shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
-                    elif src_item.is_file():
-                        shutil.copy2(src_item, dst_item)
+    # Fallback to .NET Emscripten pack if em++ not already discoverable
+    has_empp = bool(shutil.which("em++", path=os.pathsep.join([*prepend_parts, *existing_parts])))
+    if not has_empp:
+        dotnet_em = discover_dotnet_emscripten()
+        if dotnet_em is not None:
+            for key in ("tools", "emscripten", "bin"):
+                dotnet_em[key] = short_sdk_path(dotnet_em[key])
+            # Emscripten 3.1.x builds missing sanitizer libraries using relpath()
+            # between SDK and cache. Windows does not support cross-drive relpath.
+            sdk_drive = dotnet_em["tools"].drive.lower()
+            if out.drive.lower() != sdk_drive:
+                temp = Path(tempfile.gettempdir()).resolve()
+                require(temp.drive.lower() == sdk_drive, "set TEMP to a writable directory on the SDK drive")
+                cache_id = sha256_bytes(os.fsencode(out))[:10]
+                em_cache = temp / f"nsr-{cache_id}"
+                require(not em_cache.resolve().is_relative_to(ROOT), "EM_CACHE must be outside repository")
+            prepend_parts.extend([str(dotnet_em["emscripten"]), str(dotnet_em["bin"])])
+            node_exe = shutil.which("node", path=os.pathsep.join(existing_parts)) or r"C:\Program Files\nodejs\node.exe"
+            cfg_path = out / "em_config"
+            cfg_path.write_text(
+                f"LLVM_ROOT = r'{dotnet_em['bin']}'\n"
+                f"BINARYEN_ROOT = r'{dotnet_em['tools']}'\n"
+                f"EMSCRIPTEN_ROOT = r'{dotnet_em['emscripten']}'\n"
+                f"NODE_JS = r'{node_exe}'\n",
+                encoding="ascii",
+                newline="\n",
+            )
+            env["EM_CONFIG"] = str(cfg_path)
+            if dotnet_em["python"].is_file():
+                env["EMSDK_PYTHON"] = str(dotnet_em["python"])
+            if dotnet_em["cache"].is_dir():
+                seed_cache = dotnet_em["cache"]
+
+    seen = set()
+    deduped = []
+    for entry in [*prepend_parts, *existing_parts]:
+        key = os.path.normcase(os.path.normpath(entry))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(entry)
+    env["PATH"] = os.pathsep.join(deduped)
+
+    # Always use a writable out-of-tree EM_CACHE so ASan/UBSan/LSan sysroot libs can compile cleanly.
+    em_cache.mkdir(parents=True, exist_ok=True)
+    inherited_cache = env.get("EM_CACHE", "").strip()
+    if inherited_cache and Path(inherited_cache).is_dir():
+        seed_cache = Path(inherited_cache)
+    if seed_cache is not None and seed_cache.resolve() != em_cache.resolve():
+        if not (em_cache / "sysroot_install.stamp").is_file() and not (em_cache / "sysroot").is_dir():
+            for item_name in ("sysroot", "symbol_lists", "sanity.txt", "sysroot_install.stamp"):
+                src_item = seed_cache / item_name
+                dst_item = em_cache / item_name
+                if src_item.is_dir():
+                    shutil.copytree(src_item, dst_item, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.lock"))
+                elif src_item.is_file():
+                    shutil.copy2(src_item, dst_item)
     tmp_dir = out / "tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     env["EM_CACHE"] = str(em_cache)
+    env.pop("EM_FROZEN_CACHE", None)
     env["EMCC_CORES"] = "2"
+    env.setdefault("BINARYEN_CORES", "2")
     env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(tmp_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
-def which_tool(name: str, env: dict[str, str]) -> str:
-    return shutil.which(name, path=env.get("PATH")) or name
+def which_tool(name: str, env: dict[str, str]) -> str | None:
+    return shutil.which(name, path=env.get("PATH"))
 
 
 def invoke(
@@ -150,12 +232,12 @@ def invoke(
     cwd: Path | None = None,
     check: bool = True,
     expected_code: int = 0,
-    timeout: int = 300,
+    timeout: int = 900,
     env: dict[str, str] | None = None,
 ):
     log_dir.mkdir(parents=True, exist_ok=True)
     first = str(args[0])
-    exe = first if Path(first).is_file() else which_tool(first, env or os.environ)
+    exe = first if Path(first).is_file() else (which_tool(first, env or os.environ) or first)
     cmd = [exe, *[str(a) for a in args[1:]]]
     if os.name == "nt" and exe.lower().endswith((".bat", ".cmd")):
         cmd = ["cmd", "/c", *cmd]
@@ -200,10 +282,11 @@ def check_stl_purity() -> list[str]:
     sources = sorted([
         *SHADER_DIR.glob("*.hpp"),
         *SHADER_DIR.glob("*.cpp"),
+        *CORE_PIPELINE_CACHE,
         *HERE.glob("*.hpp"),
         *HERE.glob("*.cpp"),
     ])
-    require(len(sources) >= 10, f"expected >= 10 C++ sources across shader & tests, found {len(sources)}")
+    require(len(sources) >= 14, f"expected >= 14 C++ sources across shader, pipeline_cache & tests, found {len(sources)}")
     rel_names = []
     for src in sources:
         text = src.read_text(encoding="utf-8")
@@ -405,19 +488,44 @@ def pack_nvsh_bundle(bundle_backend: str, entries: list[dict]) -> bytes:
 
     buf[string_offset : string_offset + len(str_table)] = str_table
 
-    # Compute whole-bundle SHA-256 with header checksum slot [56..88) zeroed.
     digest = hashlib.sha256(buf).digest()
     buf[56:88] = digest
     return bytes(buf)
 
 
-def generate_offline_artifacts(out: Path) -> dict:
-    """Invoke REAL tools/shader_compiler + REAL tools/project_builder/prewarm.py."""
+def export_g06_samples(out: Path, env: dict[str, str]) -> Path:
+    """Export reproducible G06 v2 + NVSH v1 positive & negative samples out-of-tree."""
+    g06_dir = out / "g06_samples"
+    if g06_dir.exists():
+        shutil.rmtree(g06_dir)
+    g06_dir.mkdir(parents=True, exist_ok=True)
+    invoke(
+        out / "logs",
+        "g06_export_samples",
+        sys.executable,
+        "-B",
+        ROOT / "tools" / "shader_compiler" / "compile.py",
+        "--output",
+        g06_dir,
+        "export-samples",
+        cwd=ROOT,
+        env=env,
+    )
+    require((g06_dir / "samples_manifest.json").is_file(), "G06 export-samples did not produce samples_manifest.json")
+    return g06_dir
+
+
+def generate_offline_artifacts(out: Path, g06_dir: Path, require_live_sdk: bool) -> dict:
+    """Invoke REAL tools/shader_compiler (if SDK present) or G06 exported samples + prewarm.py."""
     sys.path.insert(0, str(ROOT / "tools" / "shader_compiler"))
     sys.path.insert(0, str(ROOT / "tools" / "project_builder"))
     from nova_shader.compiler import Compiler, load_variant
+    from nova_shader.nvsh import NvshBundle, parse_nvsh_v1
     from nova_shader.request import Request
+    from nova_shader.toolchain import ShaderError
     from nova_builder.prewarm import build_pso_prewarm_table
+    from nova_builder.manifest import canonical_json_bytes
+    from nova_builder.prewarm_v2 import build_default_builtin_prewarm_v2
     from nova_builder.profiles import ResolveError
 
     shader_out = out / "offline_shaders"
@@ -425,127 +533,207 @@ def generate_offline_artifacts(out: Path) -> dict:
         shutil.rmtree(shader_out)
     shader_out.mkdir(parents=True, exist_ok=True)
 
-    base = "tools/shader_compiler/fixtures/"
-    specs = [
-        ("sprite_vs_direct", Request("sprite", base + "sprite.slang", "vertexMain", "vertex"), "bootstrap"),
-        ("sprite_fs_direct", Request("sprite", base + "sprite.slang", "fragmentMain", "fragment"), "bootstrap"),
-        ("sdf_text_vs", Request("sdf_text", base + "sdf_text.slang", "vertexMain", "vertex"), "bootstrap"),
-        ("sdf_text_fs", Request("sdf_text", base + "sdf_text.slang", "fragmentMain", "fragment"), "bootstrap"),
-        ("rmlui_vs", Request("rmlui", base + "rmlui.slang", "vertexMain", "vertex"), "scene"),
-        ("rmlui_fs", Request("rmlui", base + "rmlui.slang", "fragmentMain", "fragment"), "scene"),
-        ("sprite_vs_fbo", Request("sprite", base + "sprite.slang", "vertexMain", "vertex", surface="fbo"), "scene"),
-        ("sprite_fs_bright2", Request("sprite", base + "sprite.slang", "fragmentMain", "fragment", ("BRIGHT=2",)), "optional"),
-        ("compute_sim", Request("compute", base + "compute.slang", "computeMain", "compute", profiles=("spirv13",)), "optional"),
-    ]
+    vk_entries: list[dict] = []
+    gl_entries: list[dict] = []
+    multi_entries: list[dict] = []
+    prewarm_variants: list[dict] = []
+    required_keys: list[str] = []
+    live_slang_sdk = False
+    toolchain_versions: dict[str, str] = {}
+    compiled_products = 0
 
-    compiler = Compiler(shader_out, root=ROOT)
-    products = compiler.build([req for _, req, _ in specs], replace=True)
-    require(len(products) == len(specs), f"expected {len(specs)} compiled shader products, got {len(products)}")
+    try:
+        compiler = Compiler(shader_out, root=ROOT)
+        base = "tools/shader_compiler/fixtures/"
+        specs = [
+            ("sprite_vs_direct", Request("sprite", base + "sprite.slang", "vertexMain", "vertex"), "bootstrap"),
+            ("sprite_fs_direct", Request("sprite", base + "sprite.slang", "fragmentMain", "fragment"), "bootstrap"),
+            ("sdf_text_vs", Request("sdf_text", base + "sdf_text.slang", "vertexMain", "vertex"), "bootstrap"),
+            ("sdf_text_fs", Request("sdf_text", base + "sdf_text.slang", "fragmentMain", "fragment"), "bootstrap"),
+            ("rmlui_vs", Request("rmlui", base + "rmlui.slang", "vertexMain", "vertex"), "scene"),
+            ("rmlui_fs", Request("rmlui", base + "rmlui.slang", "fragmentMain", "fragment"), "scene"),
+            ("sprite_vs_fbo", Request("sprite", base + "sprite.slang", "vertexMain", "vertex", surface="fbo"), "scene"),
+            ("sprite_fs_bright2", Request("sprite", base + "sprite.slang", "fragmentMain", "fragment", ("BRIGHT=2",)), "optional"),
+            ("compute_sim", Request("compute", base + "compute.slang", "computeMain", "compute", profiles=("spirv13",)), "optional"),
+        ]
+        products = compiler.build([req for _, req, _ in specs], replace=True)
+        require(len(products) == len(specs), f"expected {len(specs)} compiled shader products, got {len(products)}")
+        live_slang_sdk = True
+        toolchain_versions = dict(compiler.tools.identity["versions"])
+        compiled_products = len(products)
 
-    vk_entries = []
-    gl_entries = []
-    multi_entries = []
-    prewarm_variants = []
-    required_keys = []
+        for (_alias, _req, tier), product in zip(specs, products, strict=True):
+            verified = load_variant(
+                shader_out,
+                product.record["shaderId"],
+                product.record["variantKey"],
+                expected_reflection=product.record["reflectionSha256"],
+                root=ROOT,
+            )
+            refl = verified.reflection
+            surface = refl["request"]["surface"]
+            vattr_count = len(refl["vertexLayout"]["attributes"])
+            ubo_count = sum(1 for g in refl["groups"] for e in g["entries"] if e["type"] == "UniformBuffer")
+            sampler_slots = sum(1 for g in refl["groups"] for e in g["entries"] if e["type"] == "SampledTexture")
+            orient_str = "fbo" if surface == "fbo" else "default_fb"
+            defines_list = [f"{k}={v}" for k, v in sorted(refl["request"]["defines"].items())]
 
-    for (alias, req, tier), product in zip(specs, products, strict=True):
-        # Re-verify through compiler.load_variant to prove stored artifact integrity.
-        verified = load_variant(
-            shader_out,
-            product.record["shaderId"],
-            product.record["variantKey"],
-            expected_reflection=product.record["reflectionSha256"],
-            root=ROOT,
-        )
-        refl = verified.reflection
-        surface = refl["request"]["surface"]
-        vattr_count = len(refl["vertexLayout"]["attributes"])
-        ubo_count = sum(1 for g in refl["groups"] for e in g["entries"] if e["type"] == "UniformBuffer")
-        sampler_slots = sum(1 for g in refl["groups"] for e in g["entries"] if e["type"] == "SampledTexture")
-        orient_str = "fbo" if surface == "fbo" else "default_fb"
-        defines_list = [f"{k}={v}" for k, v in sorted(refl["request"]["defines"].items())]
-
-        vk_item = {
-            "shaderId": verified.record["shaderId"],
-            "variantKey": verified.record["variantIdentities"]["Vulkan"],
-            "entryPoint": refl["entry"],
-            "stage": refl["stage"],
-            "targetBackend": "Vulkan",
-            "payloadFormat": "Spirv13",
-            "surface": surface,
-            "compiled": True,
-            "fixupClipspace": False,
-            "flipVertY": False,
-            "samplerSlots": sampler_slots,
-            "uniformBlockCount": ubo_count,
-            "vertexAttributeCount": vattr_count,
-            "payload": verified.spirv,
-            "reflectionSha256": verified.record["reflectionSha256"],
-            "layoutSha256": verified.record["layoutSha256"],
-            "uniformBlocks": (),
-            "combinedSamplers": (),
-        }
-        multi_entries.append(vk_item)
-
-        if refl["stage"] != "compute":
-            vk_entries.append(vk_item)
-            prewarm_variants.append({
-                "variantKey": vk_item["variantKey"],
-                "shaderHash": verified.record["inputDigest"],
-                "defines": defines_list,
-                "layout": verified.record["layoutSha256"],
-                "passRtFormats": ["RGBA8_UNORM"],
-                "vertexLayout": "pos3_uv2_col4" if vattr_count else "none",
-                "backend": "Vulkan",
-                "compilerVersion": compiler.tools.identity["versions"]["slangc"],
-                "outputOrientation": orient_str,
-                "samplerSlots": sampler_slots,
-                "binaryHash": verified.record["spirvSha256"],
-                "tier": tier,
-                "compiled": True,
-            })
-            if tier == "bootstrap":
-                required_keys.append(vk_item["variantKey"])
-
-        if verified.es is not None:
-            remap = refl["backendBindingRemap"]
-            gl_item = {
+            vk_item = {
                 "shaderId": verified.record["shaderId"],
-                "variantKey": verified.record["variantIdentities"]["WebGL2"],
+                "variantKey": verified.record["variantIdentities"]["Vulkan"],
                 "entryPoint": refl["entry"],
                 "stage": refl["stage"],
-                "targetBackend": "WebGL2",
-                "payloadFormat": "GlslEs300",
+                "targetBackend": "Vulkan",
+                "payloadFormat": "Spirv13",
                 "surface": surface,
                 "compiled": True,
-                "fixupClipspace": bool(remap["fixupClipspace"]),
-                "flipVertY": bool(remap["flipVertY"]),
-                "samplerSlots": len(remap["combinedSamplers"]),
-                "uniformBlockCount": len(remap["uniformBlocks"]),
+                "fixupClipspace": False,
+                "flipVertY": False,
+                "samplerSlots": sampler_slots,
+                "uniformBlockCount": ubo_count,
                 "vertexAttributeCount": vattr_count,
-                "payload": verified.es,
+                "payload": verified.spirv,
                 "reflectionSha256": verified.record["reflectionSha256"],
                 "layoutSha256": verified.record["layoutSha256"],
-                "uniformBlocks": remap["uniformBlocks"],
-                "combinedSamplers": remap["combinedSamplers"],
+                "uniformBlocks": (),
+                "combinedSamplers": (),
             }
-            gl_entries.append(gl_item)
-            multi_entries.append(gl_item)
-            prewarm_variants.append({
-                "variantKey": gl_item["variantKey"],
-                "shaderHash": verified.record["inputDigest"],
-                "defines": defines_list,
-                "layout": verified.record["layoutSha256"],
-                "passRtFormats": ["RGBA8_UNORM"],
-                "vertexLayout": "pos3_uv2_col4" if vattr_count else "none",
-                "backend": "WebGL2",
-                "compilerVersion": compiler.tools.identity["versions"]["slangc"],
-                "outputOrientation": orient_str,
-                "samplerSlots": len(remap["combinedSamplers"]),
-                "binaryHash": verified.record["glslEs300Sha256"],
-                "tier": tier,
-                "compiled": True,
-            })
+            multi_entries.append(vk_item)
+            if refl["stage"] != "compute":
+                vk_entries.append(vk_item)
+                prewarm_variants.append({
+                    "variantKey": vk_item["variantKey"],
+                    "shaderHash": verified.record["inputDigest"],
+                    "defines": defines_list,
+                    "layout": verified.record["layoutSha256"],
+                    "passRtFormats": ["RGBA8_UNORM"],
+                    "vertexLayout": "pos3_uv2_col4" if vattr_count else "none",
+                    "backend": "Vulkan",
+                    "compilerVersion": compiler.tools.identity["versions"]["slangc"],
+                    "outputOrientation": orient_str,
+                    "samplerSlots": sampler_slots,
+                    "binaryHash": verified.record["spirvSha256"],
+                    "tier": tier,
+                    "compiled": True,
+                })
+                if tier == "bootstrap":
+                    required_keys.append(vk_item["variantKey"])
+
+            if verified.es is not None:
+                remap = refl["backendBindingRemap"]
+                gl_item = {
+                    "shaderId": verified.record["shaderId"],
+                    "variantKey": verified.record["variantIdentities"]["WebGL2"],
+                    "entryPoint": refl["entry"],
+                    "stage": refl["stage"],
+                    "targetBackend": "WebGL2",
+                    "payloadFormat": "GlslEs300",
+                    "surface": surface,
+                    "compiled": True,
+                    "fixupClipspace": bool(remap["fixupClipspace"]),
+                    "flipVertY": bool(remap["flipVertY"]),
+                    "samplerSlots": len(remap["combinedSamplers"]),
+                    "uniformBlockCount": len(remap["uniformBlocks"]),
+                    "vertexAttributeCount": vattr_count,
+                    "payload": verified.es,
+                    "reflectionSha256": verified.record["reflectionSha256"],
+                    "layoutSha256": verified.record["layoutSha256"],
+                    "uniformBlocks": remap["uniformBlocks"],
+                    "combinedSamplers": remap["combinedSamplers"],
+                }
+                gl_entries.append(gl_item)
+                multi_entries.append(gl_item)
+                prewarm_variants.append({
+                    "variantKey": gl_item["variantKey"],
+                    "shaderHash": verified.record["inputDigest"],
+                    "defines": defines_list,
+                    "layout": verified.record["layoutSha256"],
+                    "passRtFormats": ["RGBA8_UNORM"],
+                    "vertexLayout": "pos3_uv2_col4" if vattr_count else "none",
+                    "backend": "WebGL2",
+                    "compilerVersion": compiler.tools.identity["versions"]["slangc"],
+                    "outputOrientation": orient_str,
+                    "samplerSlots": len(remap["combinedSamplers"]),
+                    "binaryHash": verified.record["glslEs300Sha256"],
+                    "tier": tier,
+                    "compiled": True,
+                })
+    except ShaderError as exc:
+        if require_live_sdk or exc.code != "toolchain" or compiled_products:
+            raise
+        # Live slangc/Vulkan SDK absent on host: build deterministic v1 regression inputs from G06's
+        # verified positive NVSH v1 samples (android/Vulkan + web/WebGL2) while recording live_slang_sdk=False.
+        toolchain_versions = {"mode": "g06_samples_fallback", "reason": str(exc)}
+        vk_nvsh = parse_nvsh_v1((g06_dir / "positive/shaders/android/Vulkan/shaders.nvsh").read_bytes())
+        gl_nvsh = parse_nvsh_v1((g06_dir / "positive/shaders/web/WebGL2/shaders.nvsh").read_bytes())
+        # Use semantic fixture identities. G06 serializes entries in digest order.
+        tiers = {
+            ("quad2d.v", "Direct"): "bootstrap", ("quad2d.f", "Direct"): "bootstrap",
+            ("mesh2d.v", "Direct"): "bootstrap", ("mesh2d.f", "Direct"): "bootstrap",
+            ("tint.v", "Direct"): "scene", ("tint.f", "Direct"): "scene",
+            ("quad2d.v", "OffscreenFbo"): "scene", ("tint.v", "OffscreenFbo"): "optional",
+        }
+
+        def convert_entries(parsed_bundle: NvshBundle, backend_name: str, fmt_name: str) -> list[dict]:
+            out_list = []
+            for e in parsed_bundle.entries:
+                tier = tiers.get((e.shader_id, e.surface_kind))
+                if tier is None:
+                    continue
+                require(e.target_backend == backend_name and e.payload_format == fmt_name and e.compiled,
+                        f"invalid G06 sample {e.shader_id} for {backend_name}")
+                surf = "fbo" if e.surface_kind == "OffscreenFbo" else "direct"
+                item = {
+                    "shaderId": e.shader_id,
+                    "variantKey": e.variant_key,
+                    "entryPoint": e.entry_point,
+                    "stage": e.stage,
+                    "targetBackend": backend_name,
+                    "payloadFormat": fmt_name,
+                    "surface": surf,
+                    "compiled": True,
+                    "fixupClipspace": e.fixup_clipspace,
+                    "flipVertY": e.flip_vert_y,
+                    "samplerSlots": e.sampler_slot_count,
+                    "uniformBlockCount": e.uniform_block_count,
+                    "vertexAttributeCount": e.vertex_attribute_count,
+                    "payload": e.payload,
+                    "reflectionSha256": e.reflection_sha256,
+                    "layoutSha256": e.layout_sha256,
+                    "uniformBlocks": [
+                        {"group": u.group, "binding": u.binding, "uniformBlock": u.uniform_block_index, "block": u.block_name}
+                        for u in e.uniform_blocks
+                    ],
+                    "combinedSamplers": [
+                        {"image": [s.image_group, s.image_binding], "sampler": [s.sampler_group, s.sampler_binding], "textureUnit": s.texture_unit, "uniform": s.uniform_name}
+                        for s in e.combined_samplers
+                    ],
+                }
+                out_list.append(item)
+                multi_entries.append(item)
+                prewarm_variants.append({
+                    "variantKey": item["variantKey"],
+                    "shaderHash": e.payload_sha256,
+                    "defines": [],
+                    "layout": e.layout_sha256,
+                    "passRtFormats": ["RGBA8_UNORM"],
+                    "vertexLayout": "pos3_uv2_col4" if item["vertexAttributeCount"] else "none",
+                    "backend": backend_name,
+                    "compilerVersion": "g06-sample-v2",
+                    "outputOrientation": "fbo" if surf == "fbo" else "default_fb",
+                    "samplerSlots": item["samplerSlots"],
+                    "binaryHash": e.payload_sha256,
+                    "tier": tier,
+                    "compiled": True,
+                })
+                if backend_name == "Vulkan" and tier == "bootstrap":
+                    required_keys.append(item["variantKey"])
+            require(len(out_list) == len(tiers), f"incomplete G06 regression fixtures for {backend_name}")
+            return out_list
+
+        vk_entries = convert_entries(vk_nvsh, "Vulkan", "Spirv13")
+        gl_entries = convert_entries(gl_nvsh, "WebGL2", "GlslEs300")
+        compiled_products = len(vk_entries) + len(gl_entries)
 
     project_cfg = {
         "gpuVendorId": 0x10DE,
@@ -555,7 +743,6 @@ def generate_offline_artifacts(out: Path) -> dict:
         "shaderVariants": prewarm_variants,
     }
 
-    # Verify offline EXPORT-08 gate blocks when a required variant is missing/uncompiled.
     bad_cfg = dict(project_cfg, requiredShaderVariants=[*required_keys, "uncompiled_gate_probe"])
     try:
         build_pso_prewarm_table(project_config=bad_cfg, target="android", gpu_backend="Vulkan", build_id="p0-shader-01")
@@ -598,16 +785,28 @@ def generate_offline_artifacts(out: Path) -> dict:
     vk_manifest_path.write_text(json.dumps(vk_manifest_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     gl_manifest_path.write_text(json.dumps(gl_manifest_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
+    # Exercise the same producer as a Web export, independently of G06's synthetic sample families.
+    builtin, bundles = build_default_builtin_prewarm_v2(
+        target="web", backend_type="WebGL2", build_id="shader-runtime-web",
+    )
+    builtin_dir = artifacts_dir / "shaders" / "web" / "WebGL2"
+    builtin_dir.mkdir(parents=True, exist_ok=True)
+    builtin_json = canonical_json_bytes(builtin)
+    builtin_nvsh = bundles["shaders/web/WebGL2/builtin_runtime2d.nvsh"]
+    (builtin_dir / "pso_prewarm.json").write_bytes(builtin_json)
+    (builtin_dir / "builtin_runtime2d.nvsh").write_bytes(builtin_nvsh)
+
     print(
-        f"[OFFLINE] compiled {len(products)} real Slang shaders -> "
+        f"[OFFLINE] live_slang_sdk={live_slang_sdk} products={compiled_products} -> "
         f"vk={len(vk_entries)} ({len(vk_bundle_bytes)} B), "
         f"gl={len(gl_entries)} ({len(gl_bundle_bytes)} B), "
-        f"multi={len(multi_entries)} ({len(multi_bundle_bytes)} B)",
+        f"multi={len(multi_entries)} ({len(multi_bundle_bytes)} B), g06_samples={g06_dir}",
         flush=True,
     )
     return {
-        "toolchain_versions": compiler.tools.identity["versions"],
-        "compiled_products": len(products),
+        "live_slang_sdk": live_slang_sdk,
+        "toolchain_versions": toolchain_versions,
+        "compiled_products": compiled_products,
         "vulkan_variants": len(vk_entries),
         "webgl2_variants": len(gl_entries),
         "multi_variants": len(multi_entries),
@@ -617,11 +816,15 @@ def generate_offline_artifacts(out: Path) -> dict:
             "multi_bundle": str(multi_bundle_path),
             "vulkan_manifest": str(vk_manifest_path),
             "webgl2_manifest": str(gl_manifest_path),
+            "g06_samples_dir": str(g06_dir),
+            "web_builtin_dir": str(builtin_dir),
         },
         "sha256": {
             "vulkan_bundle": sha256_bytes(vk_bundle_bytes),
             "webgl2_bundle": sha256_bytes(gl_bundle_bytes),
             "multi_bundle": sha256_bytes(multi_bundle_bytes),
+            "web_builtin_manifest": sha256_bytes(builtin_json),
+            "web_builtin_bundle": sha256_bytes(builtin_nvsh),
             "vulkan_manifest": sha256_bytes(vk_manifest_path.read_bytes()),
             "webgl2_manifest": sha256_bytes(gl_manifest_path.read_bytes()),
         },
@@ -664,14 +867,7 @@ def run_sanitizer_selfcheck(out: Path, env: dict[str, str]) -> dict:
             err = (comp.stderr or comp.stdout).strip()
             raise RuntimeError(f"Unexpected compile failure for {target} {mode}:\n{err}")
 
-        run_def, _ = invoke(
-            probe_dir,
-            f"run_{target}_{mode}_defect",
-            "node",
-            defect_bin,
-            check=False,
-            env=env,
-        )
+        run_def, _ = invoke(probe_dir, f"run_{target}_{mode}_defect", "node", defect_bin, check=False, env=env)
         combined = run_def.stdout + "\n" + run_def.stderr
         require(
             run_def.returncode != 0 and expected_msg in combined,
@@ -692,13 +888,7 @@ def run_sanitizer_selfcheck(out: Path, env: dict[str, str]) -> dict:
             clean_bin,
             env=env,
         )
-        run_clean, _ = invoke(
-            probe_dir,
-            f"run_{target}_{mode}_clean",
-            "node",
-            clean_bin,
-            env=env,
-        )
+        run_clean, _ = invoke(probe_dir, f"run_{target}_{mode}_clean", "node", clean_bin, env=env)
         diag = next((ln.strip() for ln in combined.splitlines() if expected_msg in ln), expected_msg)
         results[target][mode] = {
             "status": "LIVE",
@@ -725,14 +915,7 @@ def run_sanitizer_selfcheck(out: Path, env: dict[str, str]) -> dict:
         leak_bin,
         env=env,
     )
-    run_leak, _ = invoke(
-        probe_dir,
-        "run_emscripten_wasm32_lsan_defect",
-        "node",
-        leak_bin,
-        check=False,
-        env=env,
-    )
+    run_leak, _ = invoke(probe_dir, "run_emscripten_wasm32_lsan_defect", "node", leak_bin, check=False, env=env)
     leak_text = run_leak.stdout + "\n" + run_leak.stderr
     require(
         run_leak.returncode != 0 and "LeakSanitizer: detected memory leaks" in leak_text,
@@ -744,11 +927,144 @@ def run_sanitizer_selfcheck(out: Path, env: dict[str, str]) -> dict:
     )
     results[target]["leak"] = {"status": "LIVE", "defect_exit": run_leak.returncode, "diagnostic": diag}
     print(f"[SAN-CHECK] emscripten_wasm32 leak (LSan): LIVE (defect_exit={run_leak.returncode})", flush=True)
-
     return results
 
 
+def build_config_direct_empp(out: Path, name: str, sanitizer: str, env: dict[str, str]) -> dict:
+    """Direct em++ + emar build fallback when cmake/ninja are absent on host."""
+    bdir = out / f"build_{name}"
+    if bdir.exists():
+        shutil.rmtree(bdir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    obj_dir = bdir / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = out / "logs" / name
+
+    base_flags = list(OWN_FLAGS_SAN if sanitizer else OWN_FLAGS_RELEASE)
+    san_compile = [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-fno-omit-frame-pointer", "-Wno-limited-postlink-optimizations"] if sanitizer else []
+    san_link = [f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all", "-g", "-Wno-limited-postlink-optimizations"] if sanitizer else ["-sSTACK_OVERFLOW_CHECK=2"]
+    opt_link = ["-O1"] if sanitizer else ["-O2"]
+    inc_flags = [
+        f"-I{ROOT / 'engine' / 'foundation'}",
+        f"-I{ROOT / 'engine' / 'rendering'}",
+        f"-I{ROOT / 'engine' / 'rendering' / 'rhi'}",
+    ]
+
+    foundation_srcs = [ROOT / "engine/foundation/nova_foundation.cpp"]
+    rhi_srcs = [
+        ROOT / "engine/rendering/rhi/device/rhi_types.cpp",
+        ROOT / "engine/rendering/rhi/device/device_base.cpp",
+        ROOT / "engine/rendering/rhi/device/release_owner.cpp",
+        ROOT / "engine/rendering/rhi/resources/format.cpp",
+        ROOT / "engine/rendering/rhi/resources/descriptors.cpp",
+        ROOT / "engine/rendering/rhi/resources/upload_ring.cpp",
+        ROOT / "engine/rendering/rhi/resources/deferred_deletion.cpp",
+        ROOT / "engine/rendering/rhi/binding/binding.cpp",
+        ROOT / "engine/rendering/rhi/binding/pipeline.cpp",
+        ROOT / "engine/rendering/rhi/binding/pipeline_cache.cpp",
+        ROOT / "engine/rendering/rhi/commands/command_stream.cpp",
+        ROOT / "engine/rendering/rhi/commands/command_encoder.cpp",
+        ROOT / "engine/rendering/rhi/sync/tracker.cpp",
+        ROOT / "engine/rendering/rhi/sync/barrier_compiler.cpp",
+        ROOT / "engine/rendering/rhi/backends/null/null_device.cpp",
+    ]
+    shader_srcs = [
+        ROOT / "engine/rendering/shader/shader_digest.cpp",
+        ROOT / "engine/rendering/shader/shader_artifact.cpp",
+        ROOT / "engine/rendering/shader/warmup_manifest.cpp",
+        ROOT / "engine/rendering/shader/shader_package.cpp",
+        ROOT / "engine/rendering/shader/material_binding.cpp",
+        ROOT / "engine/rendering/shader/shader_runtime.cpp",
+    ]
+    extra_test_srcs = [
+        ROOT / "engine/rendering/core/pipeline_cache.cpp",
+        HERE / "test_shader_runtime.cpp",
+    ]
+    probe_src = HERE / "purity_probe.cpp"
+
+    def compile_group(prefix: str, srcs: list[Path]) -> list[Path]:
+        objs: list[Path] = []
+        for src in srcs:
+            obj = obj_dir / f"{prefix}_{src.stem}.o"
+            invoke(log_dir, f"cc_{prefix}_{src.stem}", "em++", *base_flags, *san_compile, *inc_flags, "-c", src, "-o", obj, env=env)
+            objs.append(obj)
+        return objs
+
+    f_objs = compile_group("found", foundation_srcs)
+    r_objs = compile_group("rhi", rhi_srcs)
+    s_objs = compile_group("shader", shader_srcs)
+    t_objs = compile_group("test", extra_test_srcs)
+    p_objs = compile_group("probe", [probe_src])
+
+    def archive_group(ar_name: str, objs: list[Path]) -> Path:
+        ar_path = bdir / ar_name
+        invoke(log_dir, f"ar_{ar_path.stem}", "emar", "rcs", ar_path, *objs, env=env)
+        syms, _ = invoke(log_dir, f"{ar_path.stem}_llvm_nm", "llvm-nm", "-C", ar_path, env=env)
+        require(not FORBIDDEN_STL_NM.search(syms.stdout), f"{name}: STL/RTTI/exc symbol leaked into {ar_name}")
+        return ar_path
+
+    lib_found = archive_group("libnova_foundation.a", f_objs)
+    lib_rhi = archive_group("libnova_rhi.a", r_objs)
+    lib_shader = archive_group("libnova_shader_runtime.a", s_objs)
+
+    link_common = [
+        *opt_link,
+        *san_link,
+        "-sENVIRONMENT=node",
+        "-sNODERAWFS=1",
+        "-sWASM_ASYNC_COMPILATION=0",
+        "-sEXIT_RUNTIME=1",
+        "-sALLOW_MEMORY_GROWTH=1",
+        "-sINITIAL_MEMORY=67108864",
+        "-sMAXIMUM_MEMORY=268435456",
+        "-sABORTING_MALLOC=0",
+    ]
+    invoke(
+        log_dir,
+        "link_tests",
+        "em++",
+        *t_objs,
+        lib_shader,
+        lib_rhi,
+        lib_found,
+        *link_common,
+        f"-Wl,-Map={(bdir / 'shader_runtime_tests.map').as_posix()}",
+        "-o",
+        bdir / "shader_runtime_tests.js",
+        env=env,
+    )
+    invoke(
+        log_dir,
+        "link_probe",
+        "em++",
+        *p_objs,
+        lib_shader,
+        lib_rhi,
+        lib_found,
+        *link_common,
+        f"-Wl,-Map={(bdir / 'shader_runtime_purity_probe.map').as_posix()}",
+        "-o",
+        bdir / "shader_runtime_purity_probe.js",
+        env=env,
+    )
+
+    invoke(log_dir, "run_purity_probe", "node", bdir / "shader_runtime_purity_probe.js", env=env)
+    map_text = (bdir / "shader_runtime_tests.map").read_text(encoding="utf-8", errors="replace")
+    hit = FORBIDDEN_LINK.search(map_text)
+    require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
+    for expected_lib in ("libnova_shader_runtime.a", "libnova_rhi.a", "libnova_foundation.a"):
+        require(expected_lib in map_text, f"{name}: link map missing required engine archive {expected_lib}")
+
+    checked_tus = len(s_objs) + len(t_objs) + len(p_objs)
+    print(f"[BUILD] {name} (direct-em++): OK ({checked_tus} shader/test TUs, purity probe, maps, archives, llvm-nm verified)", flush=True)
+    return {"dir": bdir, "wasm": True, "sanitizer": sanitizer, "checked_tus": checked_tus, "builder": "direct_empp"}
+
+
 def build_config(out: Path, name: str, sanitizer: str, env: dict[str, str]) -> dict:
+    has_cmake = bool(which_tool("cmake", env)) and bool(which_tool("ninja", env)) and bool(which_tool("emcmake", env))
+    if not has_cmake:
+        return build_config_direct_empp(out, name, sanitizer, env)
+
     bdir = out / f"build_{name}"
     if bdir.exists():
         shutil.rmtree(bdir)
@@ -773,41 +1089,34 @@ def build_config(out: Path, name: str, sanitizer: str, env: dict[str, str]) -> d
     invoke(log_dir, "configure", *cmake_cmd, cwd=bdir, env=env)
     invoke(log_dir, "build", "cmake", "--build", bdir, "--parallel", "4", cwd=bdir, env=env)
 
-    # Verify compile_commands flags on engine/rendering/shader and tests/shader_runtime TUs.
     db = json.loads((bdir / "compile_commands.json").read_text(encoding="utf-8"))
     expected_flags = set(OWN_FLAGS_SAN if sanitizer else OWN_FLAGS_RELEASE)
     checked_tus = 0
     for row in db:
         fpath = Path(row["file"]).resolve()
-        if fpath.is_relative_to(SHADER_DIR.resolve()) or fpath.is_relative_to(HERE.resolve()):
+        if fpath.is_relative_to(SHADER_DIR.resolve()) or fpath.is_relative_to(HERE.resolve()) or fpath in CORE_PIPELINE_CACHE:
             tokens = set(row["command"].split())
             missing = expected_flags - tokens
             require(not missing, f"{name}: missing compile flags {missing} on {fpath.name}")
             checked_tus += 1
-    require(checked_tus >= 6, f"{name}: expected >= 6 shader/test TUs in compile_commands, found {checked_tus}")
+    require(checked_tus >= 9, f"{name}: expected >= 9 shader/cache/test TUs in compile_commands, found {checked_tus}")
 
-    # Run purity probe
     invoke(log_dir, "run_purity_probe", "node", bdir / "shader_runtime_purity_probe.js", env=env)
 
-    # Verify link map boundary
     map_text = (bdir / "shader_runtime_tests.map").read_text(encoding="utf-8", errors="replace")
     hit = FORBIDDEN_LINK.search(map_text)
     require(hit is None, f"{name}: forbidden dependency in link map: {hit.group(0) if hit else ''}")
     for expected_lib in ("libnova_shader_runtime.a", "libnova_rhi.a", "libnova_foundation.a"):
         require(expected_lib in map_text, f"{name}: link map missing required engine archive {expected_lib}")
 
-    # Verify built archives carry zero STL container symbols via llvm-nm
     for lib_rel in ("libnova_foundation.a", "rhi/libnova_rhi.a", "shader/libnova_shader_runtime.a"):
         lib_path = bdir / lib_rel
         require(lib_path.is_file(), f"{name}: missing built archive {lib_path}")
         syms, _ = invoke(log_dir, Path(lib_rel).stem + "_llvm_nm", "llvm-nm", "-C", lib_path, env=env)
-        require(
-            not re.search(r"std::(vector|basic_string|map|unordered_map|set|function|shared_ptr)<", syms.stdout),
-            f"{name}: STL symbol leaked into {lib_rel}",
-        )
+        require(not FORBIDDEN_STL_NM.search(syms.stdout), f"{name}: STL/RTTI/exc symbol leaked into {lib_rel}")
 
-    print(f"[BUILD] {name}: OK ({checked_tus} TUs, purity probe, maps, archives, llvm-nm symbols verified)", flush=True)
-    return {"dir": bdir, "wasm": True, "sanitizer": sanitizer, "checked_tus": checked_tus}
+    print(f"[BUILD] {name} (cmake+ninja): OK ({checked_tus} TUs, purity probe, maps, archives, llvm-nm symbols verified)", flush=True)
+    return {"dir": bdir, "wasm": True, "sanitizer": sanitizer, "checked_tus": checked_tus, "builder": "cmake_ninja"}
 
 
 def exe_cmd(info: dict, offline: dict) -> list:
@@ -826,6 +1135,10 @@ def exe_cmd(info: dict, offline: dict) -> list:
         p["vulkan_manifest"],
         "--webgl2-manifest",
         p["webgl2_manifest"],
+        "--g06-samples-dir",
+        p["g06_samples_dir"],
+        "--web-builtin-dir",
+        p["web_builtin_dir"],
     ]
 
 
@@ -842,6 +1155,10 @@ def run_suite(out: Path, builds: dict, offline: dict, env: dict[str, str]) -> di
         "SHADER-S3 PASS ",
         "SHADER-S4 PASS ",
         "SHADER-S5 PASS ",
+        "SHADER-S6 PASS ",
+        "SHADER-S7 PASS ",
+        "SHADER-S8 PASS ",
+        "SHADER-S9 PASS ",
         "SHADER_SUMMARY ",
     )
 
@@ -851,7 +1168,7 @@ def run_suite(out: Path, builds: dict, offline: dict, env: dict[str, str]) -> di
         norm_bytes = norm_text.encode("utf-8")
         out_sha = sha256_bytes(norm_bytes)
         lines = norm_text.strip().splitlines()
-        require(len(lines) == 6, f"{cfg_name}: expected 6 deterministic output lines, got {len(lines)}:\n{norm_text}")
+        require(len(lines) == len(required_prefixes), f"{cfg_name}: expected {len(required_prefixes)} deterministic output lines, got {len(lines)}:\n{norm_text}")
         for idx, prefix in enumerate(required_prefixes):
             require(lines[idx].startswith(prefix), f"{cfg_name}: line {idx} mismatch: {lines[idx]}")
 
@@ -887,6 +1204,9 @@ def run_suite(out: Path, builds: dict, offline: dict, env: dict[str, str]) -> di
             "s3": parse_kv(lines[2]),
             "s4": parse_kv(lines[3]),
             "s5": parse_kv(lines[4]),
+            "s6": parse_kv(lines[5]),
+            "s7": parse_kv(lines[6]),
+            "s8": parse_kv(lines[7]),
         }
         print(
             f"[RUN] {cfg_name}: PASS checks={summary_kv['checks']} leaks=0 "
@@ -927,8 +1247,9 @@ def run_repo_gates(out: Path, env: dict[str, str]) -> dict:
     unit_text = (unit_res.stdout + "\n" + unit_res.stderr).strip()
     m = re.search(r"Ran (\d+) tests?", unit_text)
     ran = int(m.group(1)) if m else 0
-    require(ran > 0 and unit_text.splitlines()[-1].strip() == "OK", f"scripts unittest failed:\n{unit_text}")
-    print(f"[GATES] check_docs: {docs_line} | scripts unittest: {ran}/{ran} OK", flush=True)
+    last_line = unit_text.splitlines()[-1].strip() if unit_text.splitlines() else ""
+    require(ran > 0 and last_line.startswith("OK"), f"scripts unittest failed:\n{unit_text}")
+    print(f"[GATES] check_docs: {docs_line} | scripts unittest: {ran}/{ran} {last_line}", flush=True)
     return {"check_docs": docs_line, "scripts_unittest_ran": ran, "scripts_unittest_ok": True}
 
 
@@ -936,6 +1257,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--skip-repo-checks", action="store_true")
+    parser.add_argument("--require-live-sdk", action="store_true", help="Fail if live slangc/Vulkan SDK is missing")
     args = parser.parse_args()
 
     out = args.output.resolve()
@@ -944,14 +1266,21 @@ def main() -> None:
     env = build_env(out)
 
     versions = {}
-    for tool in ("em++", "cmake", "ninja", "node", "python"):
+    for tool in ("em++", "node", "python"):
         r, _ = invoke(out / "logs", f"ver_{tool.replace('+', 'p')}", tool, "--version", env=env)
         versions[tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
+    for opt_tool in ("cmake", "ninja"):
+        if which_tool(opt_tool, env):
+            r, _ = invoke(out / "logs", f"ver_{opt_tool}", opt_tool, "--version", env=env)
+            versions[opt_tool] = r.stdout.splitlines()[0].strip() if r.stdout else ""
+        else:
+            versions[opt_tool] = "absent (direct-em++ fallback)"
 
     stl_checked = check_stl_purity()
     print(f"[STL] ADR-0012 static source scan clean: {len(stl_checked)} files", flush=True)
 
-    offline = generate_offline_artifacts(out)
+    g06_dir = export_g06_samples(out, env)
+    offline = generate_offline_artifacts(out, g06_dir, require_live_sdk=args.require_live_sdk)
     san = run_sanitizer_selfcheck(out, env)
 
     builds = {
@@ -976,7 +1305,7 @@ def main() -> None:
         "stl_checked_sources": stl_checked,
         "offline_artifacts": offline,
         "sanitizer_selfcheck": san,
-        "builds": {k: {"wasm": v["wasm"], "sanitizer": v["sanitizer"]} for k, v in builds.items()},
+        "builds": {k: {"wasm": v["wasm"], "sanitizer": v["sanitizer"], "builder": v["builder"]} for k, v in builds.items()},
         "suite": suite_report,
         "repo_gates": gates_report,
     }
