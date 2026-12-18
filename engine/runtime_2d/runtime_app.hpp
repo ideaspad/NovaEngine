@@ -104,6 +104,7 @@ public:
     // Unified raw input ingestion (routed through InputSystem2D -> nova::input::InputRouter, C14-01).
     // Platform text is UTF-8. Deliver a commit once, separately from physical key events.
     [[nodiscard]] bool WantsTextInput() const noexcept;
+    [[nodiscard]] bool QueryTextCaret(float& x, float& y, float& height) const noexcept;
     [[nodiscard]] Result<void> FeedTextInput(StringView utf8) noexcept;
     [[nodiscard]] Result<void> ImeSetComposition(StringView preeditUtf8) noexcept;
     [[nodiscard]] Result<void> ImeCommitComposition(StringView commitUtf8) noexcept;

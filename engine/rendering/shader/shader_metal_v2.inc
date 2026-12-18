@@ -6,6 +6,65 @@ constexpr uint64_t kMetalStageBytes = 128;
 constexpr uint64_t kMetalLibraryBytes = 48;
 constexpr uint64_t kMetalRemapBytes = 20;
 
+// A valid NVSH checksum authenticates neither the platform nor the actual
+// deployment target. Inspect each linked MTLB once, before exposing any stage.
+[[nodiscard]] bool MatchesDeviceLibrary(const uint8_t* data, uint32_t size, uint32_t minIos,
+                                         uint32_t msl) noexcept {
+    // MTLB executable, 64-bit iPhoneOS (2). Simulator (7) is a distinct target.
+    if (size < 92 || memcmp(data, "MTLB", 4) || ReadLe16(data + 4) != 1 || data[10] != 0 || data[11] != 0x82 ||
+        ReadLe16(data + 12) != minIos >> 16 || data[14] != ((minIos >> 8) & 255u) || data[15] != (minIos & 255u) ||
+        ReadLe64(data + 16) != size || (msl & 255u)) {
+        return false;
+    }
+    const uint64_t start = ReadLe64(data + 24);
+    const uint64_t length = ReadLe64(data + 32);
+    const uint64_t modules = ReadLe64(data + 72);
+    const uint64_t moduleBytes = ReadLe64(data + 80);
+    if (start < 88 || start > size - 4u || length > size - start - 4u || modules < start + 4 + length ||
+        modules > size || !moduleBytes || moduleBytes > size - modules) {
+        return false;
+    }
+    const uint32_t count = ReadLe32(data + start);
+    uint64_t cursor = start + 4;
+    const uint64_t end = cursor + length;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (cursor + 4 > end) {
+            return false;
+        }
+        const uint32_t bytes = ReadLe32(data + cursor);
+        const uint64_t stop = cursor + bytes;
+        if (bytes < 8 || stop > end || memcmp(data + stop - 4, "ENDT", 4)) {
+            return false;
+        }
+        cursor += 4;
+        bool found = false;
+        while (cursor < stop - 4) {
+            if (cursor + 6 > stop - 4) {
+                return false;
+            }
+            const uint8_t* tag = data + cursor;
+            const uint16_t n = ReadLe16(tag + 4);
+            cursor += 6 + n;
+            if (cursor > stop - 4) {
+                return false;
+            }
+            // VERS contains AIR major/minor followed by MSL major/minor.
+            if (!memcmp(tag, "VERS", 4)) {
+                if (found || n != 8 || ReadLe16(tag + 10) != msl >> 16 ||
+                    ReadLe16(tag + 12) != ((msl >> 8) & 255u)) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        cursor = stop;
+    }
+    return count && cursor == end;
+}
+
 [[nodiscard]] bool IsMetalPadding(const uint8_t* raw, uint64_t start, uint64_t end, size_t size) noexcept {
     if (end != ((start + 7u) & ~uint64_t{7}) || end > size) {
         return false;
@@ -124,6 +183,9 @@ Result<void> ShaderArtifactBundle::LoadMetalV2(AllocatorContext allocator, Span<
         const Digest32 digest = ComputeSha256(raw + offset, length);
         if (memcmp(digest.bytes, lib, kSha256Size)) {
             return reject("Metal library checksum mismatch", i + 1u);
+        }
+        if (!MatchesDeviceLibrary(raw + offset, length, options.metalMinIosVersion, options.metalMslVersion)) {
+            return reject("incompatible iPhoneOS Metal library", i + 1u);
         }
         cursor = offset + length;
     }

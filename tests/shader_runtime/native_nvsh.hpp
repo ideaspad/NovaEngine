@@ -78,8 +78,9 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
     // RFC-0014 §6.1 handoff vector. Fixed offsets are independent of the decoder.
     constexpr uint32_t minIos = 0x000f0000u;
     constexpr uint32_t msl = 0x00020300u;
-    uint8_t wire[433] = {
-        'N','V','S','H', 2,0,0,0, 88,0,0,0, 5,1,1,0, 177,1,0,0,
+    constexpr uint32_t librarySize = 118;
+    uint8_t wire[424 + librarySize] = {
+        'N','V','S','H', 2,0,0,0, 88,0,0,0, 5,1,1,0, 30,2,0,0,
         2,0,0,0, 88,0,0,0, 1,0,0,0, 88,1,0,0, 1,0,0,0, 136,1,0,0,
         156,1,0,0, 12,0,0,0, 168,1,0,0,
     };
@@ -94,10 +95,32 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
         row[112] = i;
         row[116] = 1 - i;
     }
-    memcpy(wire + 412, "vsMainfsMainMTLB-test", 21);
-    memcpy(wire + 344, ComputeSha256(wire + 424, 9).bytes, 32);
+    memcpy(wire + 412, "vsMainfsMain", 12);
+    // Minimal MTLB envelope with one VERS record and dummy module bytes.
+    uint8_t* lib = wire + 424;
+    memcpy(lib, "MTLB", 4);
+    lib[4] = 1;
+    lib[6] = 2;
+    lib[8] = 6;
+    lib[11] = 0x82;
+    lib[12] = 15;
+    lib[16] = librarySize;
+    lib[24] = 88;
+    lib[32] = 22;
+    lib[72] = 114;
+    lib[80] = 4;
+    lib[88] = 1;
+    lib[92] = 22;
+    memcpy(lib + 96, "VERS", 4);
+    lib[100] = 8;
+    lib[102] = 2;
+    lib[104] = 4;
+    lib[106] = 2;
+    lib[108] = 3;
+    memcpy(lib + 110, "ENDT", 4);
+    memcpy(wire + 344, ComputeSha256(lib, librarySize).bytes, 32);
     WriteLe16(wire + 376, 424);
-    wire[380] = 9;
+    wire[380] = librarySize;
     wire[386] = 15;
     wire[389] = 3;
     wire[390] = 2;
@@ -105,7 +128,7 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
     wire[408] = 2;
     SealMetalFixture(wire, sizeof(wire));
     const Span<const uint8_t> bytes(wire, sizeof(wire));
-    CheckNativeDigest(bytes, "4f964120ba0effa3945c80acce098d2237c724d50fc0737cb98dd7b1c9f95d9b");
+    CheckNativeDigest(bytes, "b001f7924c88a181dc961f3c257b2bbbe6e0dbb4ea100ed7ec7481514b3015bd");
 
     ShaderArtifactBundle bundle;
     BundleLoadOptions opts{};
@@ -123,8 +146,8 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
     if (!vs || !fs) return 0;
     CHECK(vs->entryPoint == StringView("vsMain") && fs->entryPoint == StringView("fsMain"));
     CHECK(vs->payloadFormat == ShaderPayloadFormat::MetalLibrary && fs->payloadFormat == vs->payloadFormat);
-    CHECK(vs->payload.Data() == fs->payload.Data() && vs->payload.Size() == 9u &&
-          memcmp(vs->payload.Data(), "MTLB-test", 9) == 0);
+    CHECK(vs->payload.Data() == fs->payload.Data() && vs->payload.Size() == librarySize &&
+          memcmp(vs->payload.Data(), lib, librarySize) == 0);
     CHECK(vs->metalMinIosVersion == minIos && vs->metalMslVersion == msl && vs->metalLibraryIndex == 0u);
     CHECK(vs->metalBindings.Size() == 1u && fs->metalBindings.Size() == 0u);
     if (vs->metalBindings.Size()) {
@@ -161,6 +184,18 @@ uint64_t CheckMetalWire(AllocatorContext allocator) noexcept {
         {412,0}, {412,0xc0}, {417,0xe2}, {418,'v'}, // NUL, invalid UTF-8, conflicting entry
     };
     uint8_t changed[sizeof(wire)];
+    // Recompute both checksums so only the actual MTLB target or layout is wrong.
+    constexpr Change libraryCases[] = {
+        {0,0}, {11,0x87}, {12,27}, {14,1}, {15,1}, {16,0}, {31,255}, {39,255},
+        {72,0}, {80,0}, {88,2}, {92,255}, {96,0}, {100,9}, {106,3}, {108,4}, {110,0},
+    };
+    for (const auto& change : libraryCases) {
+        memcpy(changed, wire, sizeof(wire));
+        changed[424 + change.offset] = change.value;
+        memcpy(changed + 344, ComputeSha256(changed + 424, librarySize).bytes, 32);
+        SealMetalFixture(changed, sizeof(changed));
+        reject({changed, sizeof(changed)}, opts);
+    }
     for (const auto& change : cases) {
         memcpy(changed, wire, sizeof(wire));
         CHECK(changed[change.offset] != change.value);

@@ -1,9 +1,11 @@
-"""Host-only N03 contract tests. They do not emulate Apple compilation or signing."""
+"""N03 contracts. On macOS set RMLUI_SOURCE_DIR to also build an unsigned iPhoneOS archive."""
 import datetime as dt
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -46,6 +48,43 @@ class ArchiveContract(unittest.TestCase):
         self.assertIn("// retained", host)
         self.assertIn("nova::ios_host::Run(", host)
         self.assertEqual(set(p.name for p in self.package.iterdir()), ios.FILES)
+
+    def test_scene_delegate(self):
+        self.render()
+        info = plistlib.loads((self.package / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleDevelopmentRegion"], "en")
+        scenes = info["UIApplicationSceneManifest"]["UISceneConfigurations"]
+        self.assertEqual(scenes["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"],
+                         "NovaSceneDelegate")
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("RMLUI_SOURCE_DIR"),
+                         "requires macOS, Xcode, CMake and RMLUI_SOURCE_DIR")
+    def test_unsigned_device_archive(self):
+        self.render()
+        build = self.root / "build"
+        archive = self.root / "NovaGame.xcarchive"
+        fixture = Path(__file__).resolve().parent / "tests/ArchiveFixture.cmake"
+        cfg = SimpleNamespace(package=self.package, native="", dascript="", rmlui=os.environ["RMLUI_SOURCE_DIR"])
+        inventory = dict(minimumOS="15.0", platform=dict(msl="2.4"), tools={"cmake": {"path": "cmake"}})
+        configure = ios.project_args(cfg, self.cfg, inventory, build)
+        configure.remove("-DDASCRIPT_DIR=")
+        subprocess.run([*configure, f"-DCMAKE_PROJECT_NovaEngine_INCLUDE={fixture}",
+                        "-DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO"], check=True)
+        subprocess.run(["xcodebuild", "-quiet", "-project", build / "NovaEngine.xcodeproj",
+                        "-scheme", "NovaGame", "-destination", "generic/platform=iOS",
+                        "-configuration", "Release", "-derivedDataPath", self.root / "derived",
+                        "-archivePath", archive, "CODE_SIGNING_ALLOWED=NO", "archive"], check=True)
+        app = archive / "Products/Applications/NovaGame.app"
+        binary = app / "NovaGame"
+        symbols = archive / "dSYMs/NovaGame.app.dSYM/Contents/Resources/DWARF/NovaGame"
+        self.assertEqual(plistlib.loads((app / "Info.plist").read_bytes())["NovaBuildId"], self.build_id)
+        self.assertTrue((app / "PrivacyInfo.xcprivacy").is_file())
+        self.assertEqual(ios.output("xcrun", "lipo", "-archs", binary).strip(), b"arm64")
+        uuid = ios.output("xcrun", "dwarfdump", "--uuid", binary).split()[1]
+        self.assertEqual(ios.output("xcrun", "dwarfdump", "--uuid", symbols).split()[1], uuid)
+        sources = ios.output("xcrun", "dwarfdump", "--show-sources", symbols)
+        for unit in (b"metal_device.mm", b"ios_host.mm", b"runtime_app.cpp"):
+            self.assertIn(unit, sources)
 
     def test_version_lock(self):
         self.assertEqual(ios.version("15.0"), 0x000f0000)

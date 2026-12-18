@@ -5,6 +5,11 @@
 namespace nova::rhi {
 
 struct MetalDiagnostics {
+    // First presentation of the current swapchain configuration, in host seconds.
+    double firstSubmittedAt = 0;
+    double firstGpuEnd = 0;
+    double firstDisplayedAt = 0;
+    bool firstSkipped = false;
     u64 submitted = 0;
     u64 completed = 0;
     u64 presents = 0;

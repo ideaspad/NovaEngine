@@ -8,6 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from .cross import BINDING, SET, UBO, Cross
+from .metal_bundle import validate_device_library
 from .request import NAME, Request, ShaderError, canonical_v2, digest
 
 
@@ -124,16 +125,17 @@ class MetalCompiler:
             raise ShaderError("toolchain", "missing SPIRV-Cross MSL C API") from exc
         return source, target
 
-    def _run(self, args: list[str], folder: Path) -> str:
+    def _run(self, args: list[str], folder: Path, *, source: bytes | None = None) -> str:
         try:
             result = subprocess.run([str(self._xcrun), "--sdk", "iphoneos", *args], cwd=folder,
-                                    capture_output=True, text=True, errors="replace", timeout=120, check=False)
+                                    input=source, capture_output=True, timeout=120, check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ShaderError("toolchain", f"xcrun {args[0]} failed: {type(exc).__name__}") from exc
         if result.returncode:
-            detail = (result.stderr or result.stdout).replace(str(folder), "<stage>")[:1500]
+            output = (result.stderr or result.stdout).decode("utf-8", errors="replace")
+            detail = output.replace(str(folder), "<stage>")[:1500]
             raise ShaderError("compile" if "-o" in args else "toolchain", f"xcrun {args[0]}: {detail}")
-        return result.stdout.strip()
+        return result.stdout.decode("utf-8", errors="replace").strip()
 
     def _discover(self, folder: Path):
         command = shutil.which(os.environ.get("NOVA_XCRUN", "xcrun"))
@@ -155,23 +157,27 @@ class MetalCompiler:
 
     def compile_stage(self, *, spirv: bytes, stage: str, source_entry: str, reflection: dict, directory: Path):
         source, entry = self.translate_stage(spirv=spirv, stage=stage, source_entry=source_entry, reflection=reflection)
-        metal = ["-std=metal" + _dotted(self.msl_version), "-mios-version-min=" + _dotted(self.min_ios), "-c"]
+        # Apple uses platform-specific names up to MSL 2.4 and unified names from MSL 3.
+        standard = "ios-metal" if self.msl_version < (3 << 16) else "metal"
+        minimum = "-mios-version-min=" + _dotted(self.min_ios)
+        # A source file embeds its absolute path in AIR, making variant keys
+        # depend on the random scratch directory. Feed the exact MSL bytes on stdin.
+        metal = ["-std=" + standard + _dotted(self.msl_version), minimum, "-c", "-x", "metal", "-"]
         with TemporaryDirectory(prefix="metal-", dir=directory) as temp:
             folder = Path(temp)
             if self._apple_tools is None:
                 self._discover(folder)
-            (folder / "stage.metal").write_bytes(source)
-            self._run(["metal", *metal, "stage.metal", "-o", "stage.air"], folder)
+            self._run(["metal", *metal, "-o", "stage.air"], folder, source=source)
             air = folder / "stage.air"
             if not air.is_file() or not air.stat().st_size:
                 raise ShaderError("shader_stage", "metal did not produce AIR")
-            self._run(["metal", "stage.air", "-o", "stage.metallib"], folder)
+            # The linker otherwise targets the installed SDK, ignoring the AIR minimum.
+            self._run(["metal", minimum, "stage.air", "-o", "stage.metallib"], folder)
             library = folder / "stage.metallib"
             if not library.is_file() or not 4 < library.stat().st_size <= 64 * 1024 * 1024:
                 raise ShaderError("shader_stage", "invalid Metal device library length")
             payload = library.read_bytes()
-            if not payload.startswith(b"MTLB"):
-                raise ShaderError("shader_stage", "expected an iPhoneOS Metal library")
+            validate_device_library(payload, self.min_ios, self.msl_version)
             # Offline evidence belongs to the build directory, never the game payload.
             receipt = dict(spirv=digest(spirv), msl=digest(source), air=digest(air.read_bytes()), library=digest(payload))
             (directory / ("metal-" + receipt["library"] + ".json")).write_bytes(canonical_v2(receipt))
@@ -179,7 +185,7 @@ class MetalCompiler:
             ["spirv-cross-c-shared", ["msl", "ios", _dotted(self.msl_version), stage, source_entry, entry,
                                      canonical_v2(reflection["metalBindings"]).decode()]],
             ["xcrun", ["--sdk", "iphoneos", "metal", *metal]],
-            ["xcrun", ["--sdk", "iphoneos", "metal"]],
+            ["xcrun", ["--sdk", "iphoneos", "metal", minimum]],
             # Pin the three intermediate inputs. The final payload has a separate
             # digest and is deliberately excluded from the variant input key.
             ["nova-metal", [f"{name}-sha256={receipt[name]}" for name in ("spirv", "msl", "air")]],

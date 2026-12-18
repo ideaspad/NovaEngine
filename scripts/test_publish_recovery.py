@@ -185,19 +185,27 @@ class PublishRecovery(unittest.TestCase):
             with self.subTest(link=link, target=target):
                 target.mkdir(exist_ok=True)
                 junction = make_alias(link, target)
-                with self.assertRaises(pipeline.PipelineError) as failure:
-                    export(self.root)
-                self.assertEqual(failure.exception.code, code)
-                if junction:
-                    self.assertEqual(link.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
-                else:
-                    self.assertTrue(link.is_symlink())
-                self.assertTrue(link.samefile(target))
-                self.assertEqual(snapshot(self.out), self.previous)
-                if junction:
-                    link.rmdir()
-                else:
-                    link.unlink()
+                try:
+                    with self.assertRaises(pipeline.PipelineError) as failure:
+                        export(self.root)
+                    self.assertEqual(failure.exception.stage, "01_validate_config")
+                    # Symlinks are rejected before the real-path overlap check for junctions.
+                    self.assertEqual(failure.exception.code, code if junction else "staging_symlink_rejected")
+                    if junction:
+                        self.assertEqual(link.lstat().st_reparse_tag, stat.IO_REPARSE_TAG_MOUNT_POINT)
+                    else:
+                        self.assertTrue(link.is_symlink())
+                        # Still cover the overlap diagnostic on hosts without junctions.
+                        with self.assertRaises(pipeline.PipelineError) as overlap:
+                            pipeline._check_publish_directories(output=self.out, staging=staging, backup=self.backup)
+                        self.assertEqual(overlap.exception.code, code)
+                    self.assertTrue(link.samefile(target))
+                    self.assertEqual(snapshot(self.out), self.previous)
+                finally:
+                    if junction:
+                        link.rmdir()
+                    else:
+                        link.unlink()
 
     def test_logs_cannot_replace_the_validated_package_or_overlap_staging(self):
         staging = self.root / ".nova_staging_web"

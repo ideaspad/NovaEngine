@@ -30,6 +30,20 @@ uint64_t Now() {
     return static_cast<uint64_t>(CACurrentMediaTime() * 1000000.0) + 1u;
 }
 
+UIInterfaceOrientation Orientation(UIWindowScene* scene) {
+    if (@available(iOS 16.0, *)) {
+        return scene.effectiveGeometry.interfaceOrientation;
+    }
+    return scene.interfaceOrientation;
+}
+
+// A custom CAMetalLayer view may start at 1x. Use the screen attached to
+// this scene, including after display changes, never the process main screen.
+CGFloat DrawableScale(UIView* view) {
+    const CGFloat scale = view.window.windowScene.screen.nativeScale;
+    return scale > 0 ? scale : view.traitCollection.displayScale;
+}
+
 struct Metrics {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -102,10 +116,10 @@ public:
 
     void Layout(UIView* view) {
         const Metrics& metrics = surface.metrics;
-        const CGFloat scale = view.contentScaleFactor;
+        const CGFloat scale = DrawableScale(view);
         if (scale != metrics.scale || static_cast<uint32_t>(lround(view.bounds.size.width * scale)) != metrics.width ||
             static_cast<uint32_t>(lround(view.bounds.size.height * scale)) != metrics.height ||
-            view.window.windowScene.interfaceOrientation != metrics.orientation ||
+            Orientation(view.window.windowScene) != metrics.orientation ||
             !UIEdgeInsetsEqualToEdgeInsets(view.safeAreaInsets, metrics.insets)) {
             m_resetSurface = true;
             m_visibleFrame = false;
@@ -128,7 +142,7 @@ public:
             Lose();
         }
         CAMetalLayer* layer = (CAMetalLayer*)view.layer;
-        const CGFloat scale = view.contentScaleFactor;
+        const CGFloat scale = DrawableScale(view);
         const CGSize points = view.bounds.size;
         if (!view.window || points.width <= 0 || points.height <= 0 || scale <= 0) {
             surface.active = false;
@@ -137,9 +151,15 @@ public:
             return true;
         }
         surface.active = true;
+        if (view.contentScaleFactor != scale) {
+            view.contentScaleFactor = scale;
+        }
+        if (layer.contentsScale != scale) {
+            layer.contentsScale = scale;
+        }
         const Metrics next{static_cast<uint32_t>(lround(points.width * scale)),
                            static_cast<uint32_t>(lround(points.height * scale)), scale,
-                           view.window.windowScene.interfaceOrientation, view.safeAreaInsets};
+                           Orientation(view.window.windowScene), view.safeAreaInsets};
         if (!next.width || !next.height) {
             surface.active = false;
             return true;
@@ -149,6 +169,7 @@ public:
         }
         const bool changed = !surface.metrics.Same(next);
         if (changed || !m_device || m_resetSurface) {
+            m_waitingForDisplay = false;
             m_visibleFrame = false;
             const bool rotated = surface.metrics.orientation != next.orientation;
             surface.metrics = next;
@@ -187,6 +208,31 @@ public:
             m_resetSurface = false;
             m_lastTime = 0;
         }
+        // Present only enqueues GPU work. Freeze this first tick until both the
+        // ordered Metal completion and this configuration's drawable arrive.
+        if (m_waitingForDisplay) {
+            if (m_diagnostics.firstSkipped) {
+                m_resetSurface = true;
+                return true;
+            }
+            if (!m_diagnostics.firstDisplayedAt) {
+                if (CACurrentMediaTime() - m_diagnostics.firstSubmittedAt > 3.0) {
+                    NSLog(@"Nova iOS first display timed out");
+                    Lose();
+                }
+                return true;
+            }
+            NSLog(@"Nova iOS frame visible %ux%u tick=%llu attempt=%u submit=%.6f gpu=%.6f display=%.6f",
+                  next.width, next.height, app.LastFrameResult().simTick, m_attempts,
+                  m_diagnostics.firstSubmittedAt, m_diagnostics.firstGpuEnd, m_diagnostics.firstDisplayedAt);
+            m_attempts = 0;
+            m_visibleFrame = true;
+            m_recovering = false;
+            m_waitingForDisplay = false;
+            m_redraw = false;
+            m_lastTime = time;
+            return true;
+        }
         const double dt = m_lastTime && time > m_lastTime ? time - m_lastTime : 0.0;
         m_lastTime = time;
         if (!m_image.valid) {
@@ -224,10 +270,8 @@ public:
         if (m_recovering && app.LastFrameResult().simTick != m_lostTick) {
             return false;
         }
-        m_attempts = 0;
-        m_visibleFrame = true;
-        m_recovering = false;
-        m_redraw = false;
+        m_waitingForDisplay = !m_visibleFrame;
+        m_redraw = m_waitingForDisplay;
         return true;
     }
 
@@ -247,6 +291,7 @@ private:
     bool m_recovering = false;
     bool m_suspended = false;
     bool m_visibleFrame = false;
+    bool m_waitingForDisplay = false;
     bool m_failed = false;
 #ifdef NOVA_NATIVE_PACKAGE
     bool m_prepared = false;
@@ -266,6 +311,7 @@ private:
     }
 
     void Lose() {
+        m_waitingForDisplay = false;
         m_visibleFrame = false;
         m_lostTick = app.LastFrameResult().simTick;
         m_recovering = true;
@@ -378,6 +424,25 @@ private:
 
 @implementation NovaTextInput {
     BOOL _composing;
+    BOOL _resetting;
+}
+
+// RmlUi draws the actual control. UIKit only supplies the keyboard and
+// candidate UI, anchored at this field's origin, and must not capture taps.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+    (void)point;
+    (void)event;
+    return NO;
+}
+
+- (CGRect)caretRectForPosition:(UITextPosition*)position {
+    (void)position;
+    return self.bounds;
+}
+
+- (CGRect)firstRectForRange:(UITextRange*)range {
+    (void)range;
+    return self.bounds;
 }
 
 - (void)deleteBackward {
@@ -392,6 +457,9 @@ private:
 }
 
 - (void)changed {
+    if (_resetting) {
+        return;
+    }
     if (!_session || !_session->CanInput() || !_session->app.WantsTextInput()) {
         [self cancelComposition];
         return;
@@ -399,7 +467,13 @@ private:
     NSString* text = self.text ?: @"";
     const nova::StringView utf8(text.UTF8String, [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
     if (self.markedTextRange) {
-        _composing = _session->app.ImeSetComposition(utf8).IsOk();
+        const auto sent = _session->app.ImeSetComposition(utf8);
+        if (sent.IsErr()) {
+            NSLog(@"Nova iOS preedit rejected %u", static_cast<unsigned>(sent.GetError().code));
+            [self cancelComposition];
+            return;
+        }
+        _composing = YES;
         return;
     }
     if (text.length) {
@@ -417,11 +491,13 @@ private:
 }
 
 - (void)cancelComposition {
+    _resetting = YES;
     if (_composing && _session && _session->app.IsInitialized()) {
         (void)_session->app.ImeCancelComposition();
     }
     _composing = NO;
     self.text = @"";
+    _resetting = NO;
 }
 @end
 
@@ -440,7 +516,10 @@ private:
 - (void)loadView {
     self.view = [[NovaMetalView alloc] initWithFrame:CGRectZero];
     self.view.multipleTouchEnabled = YES;
-    _editor = [[NovaTextInput alloc] initWithFrame:CGRectMake(-8, -8, 1, 1)];
+    _editor = [[NovaTextInput alloc] initWithFrame:CGRectMake(0, 0, 1, 1)];
+    _editor.textColor = UIColor.clearColor;
+    _editor.tintColor = UIColor.clearColor;
+    _editor.backgroundColor = UIColor.clearColor;
     _editor.session = &_session;
     _editor.autocorrectionType = UITextAutocorrectionTypeNo;
     [_editor addTarget:_editor action:@selector(changed) forControlEvents:UIControlEventEditingChanged];
@@ -483,6 +562,16 @@ private:
             [self cancelTouches];
         }
         const bool wantsInput = _session.CanInput() && _session.app.WantsTextInput();
+        if (wantsInput) {
+            float x, y, height;
+            if (_session.app.QueryTextCaret(x, y, height) && isfinite(x) && isfinite(y) && isfinite(height)) {
+                const CGFloat scale = _session.surface.metrics.scale;
+                const CGRect caret = CGRectMake(x / scale, y / scale, 1, height / scale);
+                if (!CGRectEqualToRect(_editor.frame, caret)) {
+                    _editor.frame = caret;
+                }
+            }
+        }
         if (wantsInput && !_editor.isFirstResponder) {
             [_editor becomeFirstResponder];
         } else if (!wantsInput && _editor.isFirstResponder) {
@@ -555,41 +644,60 @@ private:
 }
 @end
 
-@interface NovaAppDelegate : UIResponder <UIApplicationDelegate>
+@interface NovaSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow* window;
 @property(nonatomic, strong) NovaViewController* controller;
 @end
 
-@implementation NovaAppDelegate
-- (BOOL)application:(UIApplication*)application didFinishLaunchingWithOptions:(NSDictionary*)options {
-    (void)application;
+@implementation NovaSceneDelegate
+- (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session options:(UISceneConnectionOptions*)options {
+    (void)session;
     (void)options;
+    if (![scene isKindOfClass:UIWindowScene.class]) {
+        return;
+    }
     self.controller = [[NovaViewController alloc] init];
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
     self.window.rootViewController = self.controller;
     [self.window makeKeyAndVisible];
-    return YES;
+    [self.controller suspend:scene.activationState != UISceneActivationStateForegroundActive];
 }
-- (void)applicationWillResignActive:(UIApplication*)application {
-    (void)application;
+- (void)sceneWillResignActive:(UIScene*)scene {
+    (void)scene;
     [self.controller suspend:YES];
 }
-- (void)applicationDidEnterBackground:(UIApplication*)application {
-    (void)application;
+- (void)sceneDidEnterBackground:(UIScene*)scene {
+    (void)scene;
     nova::ios_host::Notify(nova::ios_host::Lifecycle::Background);
 }
-- (void)applicationWillEnterForeground:(UIApplication*)application {
-    (void)application;
+- (void)sceneWillEnterForeground:(UIScene*)scene {
+    (void)scene;
     nova::ios_host::Notify(nova::ios_host::Lifecycle::Foreground);
 }
-- (void)applicationDidBecomeActive:(UIApplication*)application {
-    (void)application;
+- (void)sceneDidBecomeActive:(UIScene*)scene {
+    (void)scene;
     [self.controller suspend:NO];
 }
-- (void)applicationWillTerminate:(UIApplication*)application {
-    (void)application;
-    nova::ios_host::Notify(nova::ios_host::Lifecycle::Terminate);
+- (void)sceneDidDisconnect:(UIScene*)scene {
+    (void)scene;
     [self.controller stop];
+    self.window.rootViewController = nil;
+    self.window = nil;
+    self.controller = nil;
+}
+@end
+
+@interface NovaAppDelegate : UIResponder <UIApplicationDelegate>
+@end
+
+@implementation NovaAppDelegate
+- (void)applicationWillTerminate:(UIApplication*)application {
+    nova::ios_host::Notify(nova::ios_host::Lifecycle::Terminate);
+    for (UIScene* scene in application.connectedScenes) {
+        if ([scene.delegate isKindOfClass:NovaSceneDelegate.class]) {
+            [((NovaSceneDelegate*)scene.delegate).controller stop];
+        }
+    }
 }
 @end
 

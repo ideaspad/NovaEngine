@@ -3,13 +3,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from nova_shader.metal import MetalCompiler, read_versions
+from nova_shader.metal_bundle import validate_device_library
 from nova_shader.request import ROOT, Request, ShaderError, digest, normalize
 from nova_shader.toolchain import Toolchain
+from test_metal_bundle import library_fixture
 
 LOCK = {"NOVA_IOS_MIN_VERSION": "15.0", "NOVA_MSL_VERSION": "2.4"}
 
@@ -56,18 +59,18 @@ class MetalDriverTests(unittest.TestCase):
                 elif "-o" not in args:
                     output = "fixture version"
                 elif fault == "error":
-                    return subprocess.CompletedProcess(argv, 1, "", "compiler error")
+                    return subprocess.CompletedProcess(argv, 1, b"", b"compiler error")
                 elif "-c" in args:
                     output = ""
-                    self.assertEqual((cwd / "stage.metal").read_bytes(), b"source")
+                    self.assertEqual(kwargs["input"], b"source")
                     if fault != "air":
                         (cwd / "stage.air").write_bytes(b"fixture-air")
                 else:
                     output = ""
                     self.assertEqual((cwd / "stage.air").read_bytes(), b"fixture-air")
                     if fault != "missing":
-                        (cwd / "stage.metallib").write_bytes(b"bad magic" if fault == "magic" else b"MTLB-test")
-                return subprocess.CompletedProcess(argv, 0, output, "")
+                        (cwd / "stage.metallib").write_bytes(b"bad magic" if fault == "magic" else library_fixture())
+                return subprocess.CompletedProcess(argv, 0, output.encode(), b"")
 
             with (patch.object(compiler, "translate_stage", return_value=(b"source", "nova_vertex")),
                   patch("nova_shader.metal.shutil.which", return_value=None if fault == "xcrun" else str(tool)),
@@ -76,11 +79,12 @@ class MetalDriverTests(unittest.TestCase):
                                                 reflection={"metalBindings": []}, directory=root)
             self.assertIsNone(fault)
             payload, entry, tools, options = result
-            self.assertEqual((payload, entry), (b"MTLB-test", "nova_vertex"))
+            self.assertEqual((payload, entry), (library_fixture(), "nova_vertex"))
             self.assertEqual(invocations[-2:], [
-                ["metal", "-std=metal2.4", "-mios-version-min=15.0", "-c", "stage.metal", "-o", "stage.air"],
-                ["metal", "stage.air", "-o", "stage.metallib"],
+                ["metal", "-std=ios-metal2.4", "-mios-version-min=15.0", "-c", "-x", "metal", "-", "-o", "stage.air"],
+                ["metal", "-mios-version-min=15.0", "stage.air", "-o", "stage.metallib"],
             ])
+            self.assertIn(["xcrun", ["--sdk", "iphoneos", "metal", "-mios-version-min=15.0"]], options)
             self.assertNotIn(str(root), repr((tools, options)))
             receipt = json.loads(next(root.glob("metal-*.json")).read_bytes())
             self.assertEqual(receipt["library"], digest(payload))
@@ -95,6 +99,36 @@ class MetalDriverTests(unittest.TestCase):
         for fault in ("xcrun", "timeout", "error", "air", "missing", "magic"):
             with self.subTest(fault=fault), self.assertRaises(ShaderError):
                 self.drive(fault)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires Xcode Metal")
+    def test_linked_device_and_simulator_targets(self):
+        if subprocess.run(["xcrun", "--sdk", "iphoneos", "metal", "--version"], capture_output=True).returncode:
+            self.skipTest("iPhoneOS Metal toolchain unavailable")
+        source = b"#include <metal_stdlib>\nvertex metal::float4 nova_vertex() {return metal::float4(0);}"
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            # Supply MSL directly so the Apple compiler and linker are tested even without Slang.
+            for ios, msl in (("15.0", "2.4"), ("16.0", "3.0")):
+                with self.subTest(ios=ios, msl=msl), patch.dict(
+                        os.environ, NOVA_IOS_MIN_VERSION=ios, NOVA_MSL_VERSION=msl):
+                    compiler = MetalCompiler(None)
+                    with patch.object(compiler, "translate_stage", return_value=(source, "nova_vertex")):
+                        args = dict(spirv=b"input", stage="vertex", source_entry="vertexMain",
+                                    reflection={"metalBindings": []}, directory=folder)
+                        result = compiler.compile_stage(**args)
+                        self.assertEqual(result, compiler.compile_stage(**args))
+                        payload = result[0]
+                    validate_device_library(payload, *read_versions())
+                    with self.assertRaises(ShaderError):
+                        validate_device_library(payload, 17 << 16, compiler.msl_version)
+                    with self.assertRaises(ShaderError):
+                        validate_device_library(payload, compiler.min_ios, 2 << 16 | 3 << 8)
+            (folder / "sim.metal").write_bytes(source)
+            subprocess.run(["xcrun", "--sdk", "iphonesimulator", "metal", "-std=ios-metal2.4",
+                            "-mios-simulator-version-min=15.0", "sim.metal", "-o", "sim.metallib"],
+                           cwd=folder, check=True, capture_output=True)
+            with self.assertRaises(ShaderError):
+                validate_device_library((folder / "sim.metallib").read_bytes(), *read_versions())
 
 
 @unittest.skipUnless(Toolchain.probe()["available"], "requires Slang and SPIRV-Cross")

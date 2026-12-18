@@ -51,6 +51,18 @@ bool Runtime2DApp::WantsTextInput() const noexcept {
 #endif
 }
 
+bool Runtime2DApp::QueryTextCaret(float& x, float& y, float& height) const noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    return IsInitialized() && CanAcceptUiInput() && IsFocused() && m_impl->uiEnabled &&
+           m_impl->uiSystem.QueryTextCaret(m_impl->uiCtx, x, y, height);
+#else
+    (void)x;
+    (void)y;
+    (void)height;
+    return false;
+#endif
+}
+
 Result<void> Runtime2DApp::FeedTextInput(StringView utf8) noexcept {
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (WantsTextInput()) {

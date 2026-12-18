@@ -843,16 +843,20 @@ void TestFONT06() noexcept {
     CHECK("FONT-06", afterDarkTheme.focusedElementId.Equals(StringView("name_field")));
 
     const auto editDoc = ui.LoadDocumentFromMemory(ctx, StringView(
-        "<rml><body><input type=\"text\" id=\"editable\"/>"
+        "<rml><head><link type=\"text/rcss\" href=\"light.rcss\"/></head>"
+        "<body><input type=\"text\" id=\"editable\" style=\"width: 200px; height: 30px;\"/>"
         "<input type=\"text\" readonly=\"readonly\" id=\"locked\"/>"
         "<input type=\"checkbox\" id=\"toggle\"/></body></rml>"), StringView("edit.rml"));
     CHECK("FONT-06", editDoc.IsOk());
     CHECK("FONT-06", ui.UpdateContext(ctx).IsOk());
+    float caretX = 0, caretY = 0, lineHeight = 0;
     for (const char* id : {"locked", "toggle", "editable"}) {
         const auto elem = ui.FindElementById(ctx, editDoc.Value(), StringView(id));
         CHECK("FONT-06", elem.IsOk() && ui.FocusElement(elem.Value()).IsOk());
         CHECK("FONT-06", ui.WantsTextInput(ctx) == (StringView(id) == StringView("editable")));
+        CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight) == ui.WantsTextInput(ctx));
     }
+    CHECK("FONT-06", lineHeight > 0);
     CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("ni")).IsOk());
     char tooLong[256];
     memset(tooLong, 'a', sizeof(tooLong));
@@ -861,13 +865,16 @@ void TestFONT06() noexcept {
     CHECK("FONT-06", ui.GetImeState(ctx).preeditText.Equals(StringView("ni")));
     CHECK("FONT-06", ui.ImeCancelComposition(ctx).IsOk());
     CHECK("FONT-06", !ui.GetImeState(ctx).composing);
+    const float beforeTyping = caretX;
     CHECK("FONT-06", ui.ProcessTextInput(ctx, StringView("A")).IsOk());
+    CHECK("FONT-06", ui.QueryTextCaret(ctx, caretX, caretY, lineHeight) && caretX > beforeTyping);
     CHECK("FONT-06", ui.ImeSetComposition(ctx, StringView("ni")).IsOk());
     CHECK("FONT-06", ui.ImeCommitComposition(ctx, StringView("\xE4\xBD\xA0")).IsOk());
     CHECK("FONT-06", ui.GetImeState(ctx).committedValue.Equals(StringView("A\xE4\xBD\xA0")));
 
     ui.Shutdown();
     CHECK("FONT-06", !ui.WantsTextInput(ctx));
+    CHECK("FONT-06", !ui.QueryTextCaret(ctx, caretX, caretY, lineHeight));
     if (g_failures == failBefore) {
         ++g_passedUnits;
         printf("PASS FONT-06 ime_separated=1 failed_theme_preserved=1\n");

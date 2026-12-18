@@ -4,6 +4,11 @@
 using namespace nova::rhi;
 using namespace nova::rhi::metal;
 
+static_assert(FirstPresentation(false, 1.0) == Completion::Pending);
+static_assert(FirstPresentation(true, -1.0) == Completion::Pending);
+static_assert(FirstPresentation(true, 0.0) == Completion::Fault);
+static_assert(FirstPresentation(true, 1.0) == Completion::Ready);
+
 static_assert(CheckCompletion(2, 5, 2, 6, false, 0) == Completion::Pending);
 static_assert(CheckCompletion(2, 5, 2, 6, false, 1) == Completion::Ready);
 static_assert(CheckCompletion(2, 5, 2, 6, false, -1) == Completion::Fault);

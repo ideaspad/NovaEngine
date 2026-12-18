@@ -55,6 +55,15 @@ template <class T> [[nodiscard]] T* EnsureSlot(Array<T>& table, u32 index) noexc
 
 enum class Completion { Pending, Ready, Fault };
 
+// A drawable may be skipped (zero timestamp) or arrive before the GPU callback.
+// The owner must also retire the queue prefix including the present command.
+[[nodiscard]] constexpr Completion FirstPresentation(bool retired, double shownAt) noexcept {
+    if (!retired || shownAt < 0.0) {
+        return Completion::Pending;
+    }
+    return shownAt > 0.0 ? Completion::Ready : Completion::Fault;
+}
+
 // Each callback writes only its own event. The owner polls events from the head.
 // A presentation event repeats the last successful submission's sequence number.
 [[nodiscard]] constexpr Completion CheckCompletion(u32 epoch, u64 prefix, u32 eventEpoch, u64 sequence, bool present,

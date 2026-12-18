@@ -119,6 +119,23 @@ class NovaRmlSystemInterface final : public Rml::SystemInterface {
 public:
     double GetElapsedTime() override { return m_elapsedSeconds; }
 
+    void ActivateKeyboard(Rml::Vector2f position, float lineHeight) override {
+        m_caret = position;
+        m_lineHeight = lineHeight;
+    }
+
+    void DeactivateKeyboard() override { m_lineHeight = 0; }
+
+    [[nodiscard]] bool QueryTextCaret(float& x, float& y, float& height) const noexcept {
+        if (m_lineHeight <= 0) {
+            return false;
+        }
+        x = m_caret.x;
+        y = m_caret.y;
+        height = m_lineHeight;
+        return true;
+    }
+
     bool LogMessage(Rml::Log::Type type, const Rml::String& /*message*/) override {
         if (type == Rml::Log::LT_ERROR || type == Rml::Log::LT_ASSERT) {
             ++m_errorCount;
@@ -135,6 +152,7 @@ public:
     }
 
     void Reset() noexcept {
+        DeactivateKeyboard();
         m_elapsedSeconds = 0.0;
         m_errorCount = 0u;
         m_warningCount = 0u;
@@ -144,6 +162,8 @@ public:
     [[nodiscard]] uint64_t WarningCount() const noexcept { return m_warningCount; }
 
 private:
+    Rml::Vector2f m_caret{};
+    float m_lineHeight = 0;
     double m_elapsedSeconds = 0.0;
     uint64_t m_errorCount = 0u;
     uint64_t m_warningCount = 0u;

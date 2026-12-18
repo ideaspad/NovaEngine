@@ -26,6 +26,45 @@ def _lock(min_ios, msl_version):
              "missing or invalid iPhoneOS/MSL lock", "shader_target")
 
 
+def validate_device_library(data, min_ios, msl_version):
+    """Check the linked MTLB target, independently of the NVSH metadata."""
+    # The executable platform byte combines the 64-bit flag with platform
+    # 2 (iOS). An iOS simulator library has 0x87 instead of 0x82.
+    _require(len(data) >= 92 and data[:6] == b"MTLB\x01\x00" and data[10:12] == b"\x00\x82",
+             "expected a 64-bit iPhoneOS executable library", "shader_target")
+    major, minor, patch, size, start, length = struct.unpack_from("<HBBQQQ", data, 12)
+    _require((major << 16 | minor << 8 | patch) == min_ios, "Metal deployment target mismatch", "shader_target")
+    modules, module_bytes = struct.unpack_from("<QQ", data, 72)
+    end = start + 4 + length
+    _require(size == len(data) and 88 <= start and end <= modules and module_bytes and
+             modules + module_bytes <= size, "invalid Metal library ranges")
+    count, = struct.unpack_from("<I", data, start)
+    cursor = start + 4
+    _require(count, "empty Metal function list")
+    for _ in range(count):
+        _require(cursor + 4 <= end, "truncated Metal function")
+        length, = struct.unpack_from("<I", data, cursor)
+        stop = cursor + length
+        _require(length >= 8 and stop <= end and data[stop - 4:stop] == b"ENDT", "invalid Metal function")
+        cursor += 4
+        found = False
+        while cursor < stop - 4:
+            _require(cursor + 6 <= stop - 4, "truncated Metal function tag")
+            tag, n = struct.unpack_from("<4sH", data, cursor)
+            cursor += 6
+            _require(cursor + n <= stop - 4, "invalid Metal function tag size")
+            if tag == b"VERS":
+                # VERS contains AIR major/minor followed by MSL major/minor.
+                _require(not found and n == 8 and struct.unpack_from("<HH", data, cursor + 4) ==
+                         (msl_version >> 16, (msl_version >> 8) & 255) and not msl_version & 255,
+                         "Metal language version mismatch", "shader_target")
+                found = True
+            cursor += n
+        _require(found, "missing Metal language version")
+        cursor = stop
+    _require(cursor == end, "invalid Metal function count")
+
+
 def metal_bindings(resources, stage):
     """Canonical Metal indices, independent for each stage and binding kind."""
     slots = {"buffer": 2 if stage == "vertex" else 0, "texture": 0, "sampler": 0}
@@ -70,6 +109,7 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
         digest = _digest(st["payloadSha256"])
         if digest not in libraries:
             _require(sha256(data).digest() == digest, "library digest mismatch")
+            validate_device_library(data, min_ios, msl_version)
             libraries[digest] = data
         else:
             _require(libraries[digest] == data, "library digest collision")
@@ -141,6 +181,7 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
                  and not any(raw[cursor:offset]), "invalid library range or padding")
         cursor = offset + length
         _require(sha256(memoryview(raw)[offset:cursor]).digest() == digest, "library digest mismatch")
+        validate_device_library(memoryview(raw)[offset:cursor], min_ios, msl_version)
         libraries.append(digest)
     _require(cursor == size, "trailing content")
     result, aliases, used = {}, {}, set()

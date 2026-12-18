@@ -2389,6 +2389,10 @@ bool UiSystem::WantsTextInput(UiContextHandle context) const noexcept {
     return IsInitialized() && EditableFocus(m_impl->ResolveContextConst(context)) != nullptr;
 }
 
+bool UiSystem::QueryTextCaret(UiContextHandle context, float& x, float& y, float& height) const noexcept {
+    return WantsTextInput(context) && m_impl->systemInterface.QueryTextCaret(x, y, height);
+}
+
 Result<void> UiSystem::ImeSetComposition(UiContextHandle context, StringView preeditUtf8) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));

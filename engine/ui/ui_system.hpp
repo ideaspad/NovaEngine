@@ -314,6 +314,8 @@ public:
 
     [[nodiscard]] Result<void> FocusElement(UiElementHandle element) noexcept;
     [[nodiscard]] bool WantsTextInput(UiContextHandle context) const noexcept;
+    // The system keyboard's caret in absolute UI coordinates while editing.
+    [[nodiscard]] bool QueryTextCaret(UiContextHandle context, float& x, float& y, float& height) const noexcept;
     [[nodiscard]] Result<void> ImeSetComposition(UiContextHandle context, StringView preeditUtf8) noexcept;
     [[nodiscard]] Result<void> ImeCommitComposition(UiContextHandle context, StringView commitUtf8) noexcept;
     [[nodiscard]] Result<void> ImeCancelComposition(UiContextHandle context) noexcept;

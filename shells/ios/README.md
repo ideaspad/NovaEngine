@@ -52,3 +52,29 @@ python3 -B shells/ios/export_ios.py \
 ## 真机验收交接
 
 使用与登记设备匹配的可安装包，保留设备型号、系统、构建号、包与工具锁摘要和 dSYM。按 [验收矩阵](../../docs/engineering/RENDERING_ACCEPTANCE.md) 逐项核对四角异色、裁剪、旋转与安全区、CJK 字形与输入法、双指取消、切后台和恢复首触、低内存、空 drawable、命令错误与恢复首绘、冷启及长稳。Metal 验证和内存诊断使用单独的开发配置。导出报告固定记录 physicalDeviceExecuted=false，真机记录独立保存。
+
+## iPhone 开发签名回归
+
+[设备测试入口](device/arena.cmake)单独链接 Runtime2D 的 Arena 测试调用方。在同一台 Mac 上准备 Xcode、iPhoneOS SDK、Metal 工具、CMake 3.31、Python 3.11+、锁定版 RmlUi 源码和着色器 SDK。设置 NOVA_SHADER_SDK 与 NOVA_SLANGC，将 SDK 的 bin 目录加入 PATH。设置 RMLUI_SOURCE_DIR、TEAM、BUNDLE_ID、DEVICE，分别指定源码目录、开发团队、独立开发包标识和已配对的开发设备。OUT 指向仓外尚不存在的目录。以下命令从仓库根运行，允许 Xcode 更新开发描述文件。已安装的同标识应用会被替换。
+
+~~~sh
+python3 -B shells/ios/device/prepare.py --out "$OUT"
+cmake -S . -B "$OUT/xcode" -G Xcode \
+  -DCMAKE_PROJECT_NovaEngine_INCLUDE="$PWD/shells/ios/device/arena.cmake" \
+  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DCMAKE_CONFIGURATION_TYPES=Release \
+  -DCMAKE_XCODE_ATTRIBUTE_SKIP_INSTALL=YES -DNOVA_TARGET=ios -DNOVA_BACKEND=Metal \
+  -DNOVA_BUILD_RHI_BACKENDS=ON -DNOVA_BUILD_SHELLS=ON -DBUILD_TESTING=OFF \
+  -DNOVA_SHIPPING=ON -DNOVA_DIAG_PROFILE_MODE=SHIPPING -DNOVA_BUILD_FOUNDATION_TESTS=OFF \
+  -DNOVA_IOS_MIN_VERSION=0x000f0000 -DNOVA_MSL_VERSION=0x00020400 \
+  -DRMLUI_SOURCE_DIR="$RMLUI_SOURCE_DIR" -DNOVA_IOS_TEMPLATE_DIR="$OUT/tpl" \
+  -DNOVA_IOS_TEAM_ID="$TEAM" -DNOVA_IOS_BUNDLE_ID="$BUNDLE_ID" \
+  -DNOVA_IOS_VERSION=1.0.0 -DNOVA_IOS_BUILD_NUMBER=1
+xcodebuild -project "$OUT/xcode/NovaEngine.xcodeproj" -scheme NovaGame \
+  -destination "platform=iOS,id=$DEVICE" -configuration Release -allowProvisioningUpdates \
+  -derivedDataPath "$OUT/derived" -archivePath "$OUT/QA.xcarchive" archive
+xcrun devicectl device install app --device "$DEVICE" "$OUT/QA.xcarchive/Products/Applications/NovaGame.app"
+xcrun devicectl device process launch --device "$DEVICE" --terminate-existing --console "$BUNDLE_ID" -- -NovaQAReplay
+~~~
+
+在 iOS 16 及以上允许旋转的设备上，观察由竖屏转为横屏再回到竖屏，简体切换为繁体。日志应出现两次双指取消，分数从 0 到 10 再到 20，fatal 和 lost 为 0。回放将事件送入 Runtime2D，真机手势、候选框和系统输入法需要另外实测。省略最后的 `-- -NovaQAReplay` 可手动操作。这个调用方不包含项目脚本，也不生成发行验签记录。正式导出使用上面的独立签发流程，不能复用测试构建目录。

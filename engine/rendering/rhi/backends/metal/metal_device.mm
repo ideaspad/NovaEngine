@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CABase.h>
 #include <atomic>
 
 #if !TARGET_OS_IOS || TARGET_OS_SIMULATOR
@@ -15,6 +16,9 @@
 @interface NovaMetalEvent : NSObject {
 @public
     std::atomic<int> state;
+    std::atomic<double> shownAt;
+    double gpuEnd;
+    bool retired;
     uint32_t epoch;
     uint64_t sequence;
     int64_t error;
@@ -111,6 +115,7 @@ struct MetalDevice::Impl {
     Array<Native> tables[kTables];
     Array<Upload> uploads;
     Flight flights[kFlightCount]{};
+    NovaMetalEvent* firstPresentation = nil;
     u32 head = 0;
     u32 count = 0;
     SwapchainHandle chain{};
@@ -118,6 +123,14 @@ struct MetalDevice::Impl {
     id<CAMetalDrawable> drawable = nil;
     u64 written = 0;
     bool creatingImages = false;
+
+    void ResetPresentation() noexcept {
+        firstPresentation = nil;
+        diagnostics->firstSubmittedAt = 0;
+        diagnostics->firstGpuEnd = 0;
+        diagnostics->firstDisplayedAt = 0;
+        diagnostics->firstSkipped = false;
+    }
 
     Native* Find(ResourceKind kind, u64 raw) noexcept {
         if (!raw || static_cast<usize>(kind) >= kTables) {
@@ -153,9 +166,20 @@ struct MetalDevice::Impl {
         ++count;
         [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
           event->error = completed.error.code;
+          if (event->presentation) {
+              event->gpuEnd = completed.GPUEndTime;
+          }
           event->state.store(completed.status == MTLCommandBufferStatusCompleted ? 1 : -1, std::memory_order_release);
         }];
         if (present) {
+            if (!firstPresentation) {
+                firstPresentation = event;
+                event->shownAt.store(-1.0, std::memory_order_relaxed);
+                [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+                  event->shownAt.store(shown.presentedTime, std::memory_order_release);
+                }];
+                diagnostics->firstSubmittedAt = CACurrentMediaTime();
+            }
             [command presentDrawable:drawable];
         }
         [command commit];
@@ -1037,9 +1061,20 @@ void MetalDevice::Poll() noexcept {
         }
         SetCompletedSubmissionValue(event->sequence);
         impl.diagnostics->completed = event->sequence;
+        event->retired = true;
         flight = {};
         impl.head = (impl.head + 1) % kFlightCount;
         --impl.count;
+    }
+    NovaMetalEvent* first = impl.firstPresentation;
+    if (first && !impl.diagnostics->firstDisplayedAt && !impl.diagnostics->firstSkipped) {
+        const double shown = first->shownAt.load(std::memory_order_acquire);
+        const auto result = metal::FirstPresentation(first->retired, shown);
+        if (result != metal::Completion::Pending) {
+            impl.diagnostics->firstGpuEnd = first->gpuEnd;
+            impl.diagnostics->firstDisplayedAt = shown;
+            impl.diagnostics->firstSkipped = result == metal::Completion::Fault;
+        }
     }
     CollectGarbage();
 }
@@ -1064,6 +1099,7 @@ Result<SwapchainHandle> MetalDevice::CreateSwapchain(const SwapchainDesc& desc) 
     m_impl->creatingImages = false;
     if (result.IsOk()) {
         m_impl->chain = result.Value();
+        m_impl->ResetPresentation();
     }
     return result;
 }
@@ -1130,6 +1166,9 @@ Result<void> MetalDevice::ReconfigureSwapchain(SwapchainHandle swapchain, u32 wi
     m_impl->creatingImages = true;
     const Result<void> result = DeviceBase::ReconfigureSwapchain(swapchain, width, height);
     m_impl->creatingImages = false;
+    if (result.IsOk()) {
+        m_impl->ResetPresentation();
+    }
     return result;
 }
 

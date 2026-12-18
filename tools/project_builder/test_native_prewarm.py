@@ -13,7 +13,17 @@ from nova_builder.prewarm import ShaderPackageError, verify_nvsh_v2_bytes
 
 LOCK = dict(expected_min_ios=15 << 16, expected_msl=(2 << 16) + (4 << 8))
 METAL_PATH = "shaders/ios/Metal/shaders.nvsh"
-LIB = b"fixture-only"
+
+
+def library_fixture():
+    # Minimal MTLB envelope for structural validation. The module is not executable.
+    data = bytearray(118)
+    struct.pack_into("<4s5HBBQQQ", data, 0, b"MTLB", 1, 2, 6, 0x8200, 15, 0, 0, len(data), 88, 22)
+    struct.pack_into("<QQII4s5H4s", data, 72, 114, 4, 1, 22, b"VERS", 8, 2, 4, 2, 4, b"ENDT")
+    return bytes(data)
+
+
+LIB = library_fixture()
 LIB_SHA = hashlib.sha256(LIB).hexdigest()
 
 
@@ -181,6 +191,14 @@ class NativePrewarmTests(unittest.TestCase):
             bad = bytearray(metal_wire())
             bad[offset:offset + len(value)] = value
             with self.subTest(offset=offset, value=value), self.assertRaises(ShaderPackageError):
+                verify_nvsh_v2_bytes(reseal(bad), **LOCK)
+
+    def test_rehashed_metal_device_target(self):
+        for index in (0, 11, 12, 14, 15, 16, 24, 32, 72, 80, 88, 92, 96, 100, 106, 108, 110):
+            bad = bytearray(metal_wire())
+            bad[424 + index] ^= 5 if index == 11 else 128
+            bad[344:376] = hashlib.sha256(bad[424:]).digest()
+            with self.subTest(index=index), self.assertRaises(ShaderPackageError):
                 verify_nvsh_v2_bytes(reseal(bad), **LOCK)
 
     def test_metal_round_trip_cross_checks_manifest_and_bundle(self):

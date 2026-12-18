@@ -16,6 +16,45 @@ from .prewarm_v2 import (
 )
 
 
+def _matches_device_library(data: memoryview, ios: int, msl: int) -> bool:
+    """Independently check the MTLB header and every function's language version."""
+    if len(data) < 92 or data[:6] != b"MTLB\x01\x00" or data[10:12] != b"\x00\x82" or msl & 255:
+        return False
+    major, minor, patch, size, start, length = struct.unpack_from("<HBBQQQ", data, 12)
+    modules, module_bytes = struct.unpack_from("<QQ", data, 72)
+    end = start + 4 + length
+    if (major << 16 | minor << 8 | patch) != ios or not (
+            size == len(data) and 88 <= start and end <= modules < modules + module_bytes <= size):
+        return False
+    count, = struct.unpack_from("<I", data, start)
+    pos = start + 4
+    for _ in range(count):
+        if pos + 4 > end:
+            return False
+        record_size, = struct.unpack_from("<I", data, pos)
+        limit = pos + record_size - 4
+        if record_size < 8 or limit + 4 > end or data[limit:limit + 4] != b"ENDT":
+            return False
+        pos += 4
+        version = None
+        while pos < limit:
+            if pos + 6 > limit:
+                return False
+            tag, n = struct.unpack_from("<4sH", data, pos)
+            pos += 6
+            if pos + n > limit:
+                return False
+            if tag == b"VERS":
+                if version is not None or n != 8:
+                    return False
+                version = struct.unpack_from("<HH", data, pos + 4)
+            pos += n
+        if version != (msl >> 16, (msl >> 8) & 255):
+            return False
+        pos = limit + 4
+    return count > 0 and pos == end
+
+
 def verify_nvsh_v2_bytes(
     raw: bytes,
     *,
@@ -66,6 +105,8 @@ def verify_nvsh_v2_bytes(
         cursor = off + length
         require(hashlib.sha256(memoryview(raw)[off:cursor]).digest() == digest,
                 f"libraries[{i}].payloadSha256", "shader_artifact")
+        require(_matches_device_library(memoryview(raw)[off:cursor], minimum, msl),
+                f"libraries[{i}].deviceTarget", "shader_target")
         libraries.append(dict(payloadSha256=digest.hex(), minIOS=minimum, mslVersion=msl, payloadSize=length))
     require(cursor == size, "trailing bytes")
 

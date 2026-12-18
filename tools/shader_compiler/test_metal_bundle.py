@@ -11,8 +11,17 @@ from nova_shader.request import ShaderError
 LOCK = dict(min_ios=15 << 16, msl_version=2 << 16 | 4 << 8)
 
 
-def fixture():
-    blob = b"device-library-fixture"
+def library_fixture():
+    # Minimal MTLB envelope for structural validation. The module is not executable.
+    data = bytearray(118)
+    struct.pack_into("<4s5HBBQQQ", data, 0, b"MTLB", 1, 2, 6, 0x8200, 15, 0, 0, len(data), 88, 22)
+    struct.pack_into("<QQII4s5H4s", data, 72, 114, 4, 1, 22, b"VERS", 8, 2, 4, 2, 4, b"ENDT")
+    return bytes(data)
+
+
+def fixture(blob=None):
+    if blob is None:
+        blob = library_fixture()
     stages = []
     for i, name in enumerate(("vertex", "fragment")):
         binding = 2 if i == 0 else 0
@@ -53,6 +62,21 @@ class MetalBundleTests(unittest.TestCase):
                 parse_nvsh_v2(damaged, **LOCK)
         with self.assertRaises(ShaderError):
             parse_nvsh_v2(raw[:-1], **LOCK)
+
+    def test_reject_rehashed_metal_target(self):
+        raw = serialize_nvsh_v2(*fixture(), **LOCK)
+        for index in (0, 11, 12, 14, 15, 16, 24, 32, 72, 80, 88, 92, 96, 100, 106, 108, 110):
+            blob = bytearray(library_fixture())
+            blob[index] ^= 5 if index == 11 else 128
+            with self.subTest(index=index), self.assertRaises(ShaderError):
+                serialize_nvsh_v2(*fixture(bytes(blob)), **LOCK)
+            bad = bytearray(raw)
+            bad[-len(blob):] = blob
+            bad[344:376] = sha256(blob).digest()
+            bad[56:88] = bytes(32)
+            bad[56:88] = sha256(bad).digest()
+            with self.subTest(index=index), self.assertRaises(ShaderError):
+                parse_nvsh_v2(bad, **LOCK)
 
     def test_reject_wrong_bindings_and_conflicting_entry(self):
         stages, data = fixture()
