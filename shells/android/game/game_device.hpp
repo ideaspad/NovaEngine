@@ -2,6 +2,7 @@
 
 #include <android/native_window.h>
 #include "device/device_factory.hpp"
+#include "startup_diagnostics.hpp"
 #if defined(NOVA_ANDROID_VULKAN)
 #include "vulkan_device.hpp"
 #else
@@ -25,7 +26,8 @@ public:
     // Takes ownership of one ANativeWindow reference, including on failure.
     enum class OpenResult { Failed, Ready, RetrySurface };
     [[nodiscard]] OpenResult Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
-                                  ANativeWindow* acquired, uint32_t width, uint32_t height) noexcept;
+                                  ANativeWindow* acquired, uint32_t width, uint32_t height,
+                                  uint64_t runId = 0) noexcept;
     void Close() noexcept;
 
 #if defined(NOVA_ANDROID_VULKAN)
@@ -36,6 +38,8 @@ public:
 #endif
     rhi::SwapchainHandle chain{};
     rhi::SwapchainImage image{};
+    uint32_t deviceGeneration = 0;
+    StartupDiagnosticRecord lastStartup{};
 
 private:
     ANativeWindow* window = nullptr;

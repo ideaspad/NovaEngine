@@ -118,8 +118,13 @@ bool Identity(JNIEnv* env, jstring value, char (&dest)[N]) noexcept {
     const auto size = env->GetStringUTFLength(value);
     if (size <= 0 || static_cast<size_t>(size) >= N) return false;
     env->GetStringUTFRegion(value, 0, env->GetStringLength(value), dest);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        dest[0] = 0;
+        return false;
+    }
     dest[size] = 0;
-    return !env->ExceptionCheck();
+    return true;
 }
 
 } // namespace
@@ -149,15 +154,23 @@ extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSu
     const auto insets = camera::SafeAreaInsets{static_cast<float>(top), static_cast<float>(bottom),
                                                static_cast<float>(left), static_cast<float>(right)};
     const auto result = current->graphics.Open(heap.Context(), current->profile,
-                                               ANativeWindow_fromSurface(env, surface), w, h);
+                                               ANativeWindow_fromSurface(env, surface), w, h,
+                                               static_cast<uint64_t>(id));
     if (result == GameDevice::OpenResult::RetrySurface) return 2;
     if (result != GameDevice::OpenResult::Ready) {
         __android_log_write(ANDROID_LOG_ERROR, "NovaGame", "device or swapchain unavailable");
         return 0;
     }
     __android_log_print(ANDROID_LOG_INFO, "NovaGame", "swapchain %dx%d density %.2f", w, h, density);
-    if (!current->Start(heap.Context(), w, h, density)) return 0;
-    return Check(current->app.UpdateSurface(w, h, density, insets)) ? 1 : 0;
+    if (!current->Start(heap.Context(), w, h, density)) {
+        current->Detach();
+        return 0;
+    }
+    if (!Check(current->app.UpdateSurface(w, h, density, insets))) {
+        current->Detach();
+        return 0;
+    }
+    return 1;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_novaengine_game_GameActivity_detach(JNIEnv*, jclass, jlong id) {
@@ -220,8 +233,12 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_text
     if (operation == 0) return Check(app.ImeCancelComposition());
     if (!Active(id) || !bytes || !app.WantsTextInput()) return false;
     const auto size = env->GetArrayLength(bytes);
+    if (size < 0) return false;
     auto data = env->GetByteArrayElements(bytes, nullptr);
-    if (!data) return false;
+    if (!data) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
     StringView value(reinterpret_cast<const char*>(data), static_cast<size_t>(size));
     const bool accepted = operation == 1 ? Check(app.ImeSetComposition(value)) :
                           operation == 2 ? Check(app.ImeCommitComposition(value)) :

@@ -55,12 +55,56 @@ static GameDevice::OpenResult OpenFailure(const Error& error) noexcept {
     return GameDevice::OpenResult::Failed;
 }
 
+static StartupOutcome MapOutcome(GameDevice::OpenResult result) noexcept {
+    switch (result) {
+        case GameDevice::OpenResult::Ready: return StartupOutcome::Ready;
+        case GameDevice::OpenResult::RetrySurface: return StartupOutcome::RetrySurface;
+        case GameDevice::OpenResult::Failed:
+        default: return StartupOutcome::Failed;
+    }
+}
+
+static void LogStructuredStartup(const StartupDiagnosticRecord& record) noexcept {
+    char line[640]{};
+    (void)FormatStartupDiagnosticLine(record, line, sizeof(line));
+    const int priority = record.outcome == StartupOutcome::Ready
+                             ? ANDROID_LOG_INFO
+                             : (record.outcome == StartupOutcome::RetrySurface ? ANDROID_LOG_WARN : ANDROID_LOG_ERROR);
+    __android_log_write(priority, "NovaGame", line);
+}
+
 GameDevice::OpenResult GameDevice::Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
-                                        ANativeWindow* acquired, uint32_t width, uint32_t height) noexcept {
+                                        ANativeWindow* acquired, uint32_t width, uint32_t height,
+                                        uint64_t runId) noexcept {
     Close();
+    ++deviceGeneration;
     window = acquired;
     extent = {width, height};
+    const bool windowValid = window != nullptr;
+    auto recordAndLog = [&](bool profileMismatch, bool deviceCreated, bool swapchainCreated,
+                            OpenResult outcome) noexcept {
+#if defined(NOVA_ANDROID_VULKAN)
+        const auto in = MakeVulkanStartupInput(runId, deviceGeneration, width, height, windowValid,
+                                               profileMismatch, deviceCreated, swapchainCreated,
+                                               MapOutcome(outcome), diagnostics.startup);
+        lastStartup = BuildVulkanStartupRecord(in);
+#else
+        Gles3StartupInput in{};
+        in.runId = runId;
+        in.deviceGeneration = deviceGeneration;
+        in.width = width;
+        in.height = height;
+        in.windowValid = windowValid;
+        in.profileMismatch = profileMismatch;
+        in.deviceCreated = deviceCreated;
+        in.swapchainCreated = swapchainCreated;
+        in.outcome = MapOutcome(outcome);
+        lastStartup = BuildGles3StartupRecord(in);
+#endif
+        LogStructuredStartup(lastStartup);
+    };
     if (!window || width == 0 || height == 0) {
+        recordAndLog(false, false, false, OpenResult::RetrySurface);
         Close();
         return OpenResult::RetrySurface;
     }
@@ -81,13 +125,17 @@ GameDevice::OpenResult GameDevice::Open(AllocatorContext allocator, rhi::Graphic
         return rhi::gles3::Gles3Device::Create(allocator, desc);
     };
 #endif
+    const bool profileMismatch = profile != compiled;
     request.backend = rhi::GraphicsBackend(compiled);
     auto created = rhi::CreateGraphicsDevice<compiled>(profile, request, create);
 #if defined(NOVA_ANDROID_VULKAN)
-    LogVulkanStartup(diagnostics, created.IsOk());
+    if (!profileMismatch) {
+        LogVulkanStartup(diagnostics, created.IsOk());
+    }
 #endif
     if (created.IsErr()) {
         const auto failure = OpenFailure(created.GetError());
+        recordAndLog(profileMismatch, false, false, failure);
         Close();
         return failure;
     }
@@ -95,10 +143,12 @@ GameDevice::OpenResult GameDevice::Open(AllocatorContext allocator, rhi::Graphic
     const auto result = device->CreateSwapchain({"NovaGame", this, width, height, 3, PreferredFormat(), true});
     if (result.IsErr()) {
         const auto failure = OpenFailure(result.GetError());
+        recordAndLog(false, true, false, failure);
         Close();
         return failure;
     }
     chain = result.Value();
+    recordAndLog(false, true, true, OpenResult::Ready);
     return OpenResult::Ready;
 }
 

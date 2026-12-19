@@ -10,6 +10,7 @@ class AndroidFont final : public ui::IGlyphRasterizer {
 public:
     ~AndroidFont() override;
     [[nodiscard]] bool Bind(JNIEnv* thread, jclass activity) noexcept;
+    void Unbind() noexcept;
     [[nodiscard]] ui::GlyphRasterizerBackend BackendKind() const noexcept override {
         return ui::GlyphRasterizerBackend::AndroidNative;
     }
@@ -18,11 +19,18 @@ public:
     [[nodiscard]] bool RasterizeGlyph(const ui::GlyphRasterizeRequest& request, Span<uint8_t> pixels,
                                       ui::RasterizedGlyphInfo& info) noexcept override;
 private:
+    static constexpr size_t kCachedFamilyCapacity = 128;
+    [[nodiscard]] jbyteArray AcquireFamilyArray(StringView family) const noexcept;
     [[nodiscard]] jint Query(StringView family, int32_t cp, float size, uint16_t weight, uint8_t style,
                              Span<uint8_t> pixels, float (&metrics)[6]) const noexcept;
     JNIEnv* env = nullptr;
     jclass owner = nullptr;
     jmethodID glyph = nullptr;
+    jfloatArray metricsArray = nullptr;
+    mutable jbyteArray cachedFamilyArray = nullptr;
+    mutable char cachedFamily[kCachedFamilyCapacity]{};
+    mutable size_t cachedFamilySize = 0;
+    mutable bool hasCachedFamily = false;
 };
 
 } // namespace nova::android_game

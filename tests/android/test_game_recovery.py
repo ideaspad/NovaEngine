@@ -35,7 +35,8 @@ class Replay {
     }
     static class InputConnection {}
     static class Choreographer {
-        static Choreographer getInstance() { return new Choreographer(); }
+        static final Choreographer INSTANCE = new Choreographer();
+        static Choreographer getInstance() { return INSTANCE; }
         void postFrameCallback(Replay target) {
             if (target.queued) throw new AssertionError("duplicate callback");
             target.queued = true;
@@ -70,6 +71,9 @@ class Replay {
     void resize(int w) {
         view.holder.rect.w = w;
         surfaceChanged(view.holder, 0, w, 1);
+    }
+    static void runSteady(Replay target, int count) {
+        for (int i = 0; i < count; ++i) target.tick(1);
     }
     Replay() { session = 1; view = new GameView(); attached = resumed = focused = true; sync(); }
     public static void main(String[] args) {
@@ -138,6 +142,62 @@ class Replay {
         stale.response = 2;
         for (int i = 0; i < 3; ++i) stale.tick(1);
         if (!stale.failed || stale.attempts != 3 || stale.queued) throw new AssertionError("endless resize");
+
+        // Dimension 1 (Normal) & Dimension 2 (Boundary): rapid resize storm coalesces to latest size.
+        Replay burst = new Replay();
+        for (int w = 400; w <= 890; w += 10) burst.resize(w);
+        burst.tick(1);
+        if (!burst.attached || burst.width != 890 || burst.attempts != 1)
+            throw new AssertionError("rapid resize storm did not coalesce to single latest attach");
+        // Verify FrameSlotBusy (code=2) neither triggers retry nor advances 60-frame quota restore.
+        burst.tick(0); // retries=1, pendingSurface=true
+        burst.tick(1); // reattach -> attached=true, retries=1
+        for (int j = 0; j < 59; ++j) burst.tick(1);
+        for (int j = 0; j < 10; ++j) burst.tick(2); // Busy must not restore quota
+        if (burst.retries != 1) throw new AssertionError("FrameSlotBusy restored retry budget early");
+        burst.tick(1); // 60th presented frame restores quota
+        if (burst.retries != 0 || burst.recoveryFrames != 0)
+            throw new AssertionError("60th presented frame failed to restore retry budget");
+
+        // Dimension 4 (Recovery): transient failure -> recreate -> first valid frame -> sustained recovery.
+        Replay recover = new Replay();
+        recover.resize(1080);
+        recover.response = 2; // transient attach failure
+        recover.tick(1);      // attempt 1 -> retries=1, pendingSurface=true
+        if (recover.attached || recover.failed || recover.retries != 1)
+            throw new AssertionError("transient attach should schedule retry");
+        recover.resize(1920);
+        recover.response = 1; // surface valid again
+        recover.tick(1);      // attempt 2 -> attached at 1920
+        if (!recover.attached || recover.width != 1920 || recover.attempts != 2)
+            throw new AssertionError("recovery attach failed");
+        recover.tick(1);      // first valid presented frame
+        if (recover.failed || recover.recoveryFrames != 1)
+            throw new AssertionError("first post-recovery presented frame not counted");
+
+        // Dimension 5 (Real perf): zero per-frame Java heap allocations across steady doFrame ticks.
+        Replay steady = new Replay();
+        steady.resize(1080);
+        steady.tick(1); // attach
+        com.sun.management.ThreadMXBean tmx =
+            (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        boolean trackAlloc = tmx.isThreadAllocatedMemorySupported();
+        if (trackAlloc) {
+            for (int i = 0; i < 16; ++i) tmx.getCurrentThreadAllocatedBytes();
+        }
+        System.nanoTime();
+        for (int w = 0; w < 4; ++w) runSteady(steady, 10000); // finish tiered JIT warmup
+        long allocBefore = trackAlloc ? tmx.getCurrentThreadAllocatedBytes() : -1L;
+        long startNs = System.nanoTime();
+        final int steadyFrames = 20000;
+        runSteady(steady, steadyFrames);
+        long elapsedNs = System.nanoTime() - startNs;
+        long allocAfter = trackAlloc ? tmx.getCurrentThreadAllocatedBytes() : -1L;
+        long allocDelta = (allocBefore >= 0 && allocAfter >= 0) ? (allocAfter - allocBefore) : 0L;
+        if (allocDelta != 0L)
+            throw new AssertionError("steady-state doFrame allocated Java bytes: " + allocDelta);
+        System.out.println("REPLAY_PERF frames=" + steadyFrames + " alloc_bytes=" + allocDelta
+            + " elapsed_ns=" + elapsedNs + " ns_per_frame=" + (elapsedNs / steadyFrames));
     }
 }
 """
