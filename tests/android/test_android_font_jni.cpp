@@ -40,6 +40,7 @@ struct FakeJniState {
     int newFloatArrayCalls = 0;
     int newByteArrayCalls = 0;
     int newDirectByteBufferCalls = 0;
+    int setFloatArrayRegionCalls = 0;
     int callStaticIntMethodCalls = 0;
     int exceptionClears = 0;
 
@@ -47,9 +48,13 @@ struct FakeJniState {
     bool failGetStaticMethodID = false;
     bool failNewFloatArray = false;
     bool failPushLocalFrame = false;
+    bool failSetFloatArrayRegion = false;
     bool throwInGlyph = false;
     jint nextGlyphReturn = 1;
+    int metricsWriteCount = 6;
     jfloat metricsToReturn[6] = {12.0f, 8.0f, 16.0f, 1.0f, 13.0f, 2.0f};
+    jfloat metricsBuffer[6]{};
+    jfloat metricsObservedAtCall[6]{};
 
     char lastFamilyBytes[512]{};
     jsize lastFamilyLen = 0;
@@ -135,14 +140,29 @@ struct FakeJniState {
             s->pendingException = true;
             return nullptr;
         }
+        for (int i = 0; i < 6; ++i) {
+            s->metricsBuffer[i] = 0.0f;
+        }
         s->nextHandle += 8u;
         return reinterpret_cast<jfloatArray>(s->nextHandle);
+    }
+
+    static void JNICALL FakeSetFloatArrayRegion(JNIEnv* e, jfloatArray, jsize start, jsize len, const jfloat* buf) {
+        auto* s = From(e);
+        ++s->setFloatArrayRegionCalls;
+        if (s->failSetFloatArrayRegion) {
+            s->pendingException = true;
+            return;
+        }
+        for (jsize i = 0; i < len && (start + i) < 6; ++i) {
+            s->metricsBuffer[start + i] = buf[i];
+        }
     }
 
     static void JNICALL FakeGetFloatArrayRegion(JNIEnv* e, jfloatArray, jsize start, jsize len, jfloat* buf) {
         auto* s = From(e);
         for (jsize i = 0; i < len && (start + i) < 6; ++i) {
-            buf[i] = s->metricsToReturn[start + i];
+            buf[i] = s->metricsBuffer[start + i];
         }
     }
 
@@ -167,9 +187,16 @@ struct FakeJniState {
         if (!buf) {
             s->lastBufferAddr = nullptr;
         }
+        for (int i = 0; i < 6; ++i) {
+            s->metricsObservedAtCall[i] = s->metricsBuffer[i];
+        }
         if (s->throwInGlyph) {
             s->pendingException = true;
             return -1;
+        }
+        const int count = s->metricsWriteCount < 6 ? s->metricsWriteCount : 6;
+        for (int i = 0; i < count; ++i) {
+            s->metricsBuffer[i] = s->metricsToReturn[i];
         }
         return s->nextGlyphReturn;
     }
@@ -195,6 +222,7 @@ struct FakeJniState {
         vtable.NewByteArray = FakeNewByteArray;
         vtable.SetByteArrayRegion = FakeSetByteArrayRegion;
         vtable.NewFloatArray = FakeNewFloatArray;
+        vtable.SetFloatArrayRegion = FakeSetFloatArrayRegion;
         vtable.GetFloatArrayRegion = FakeGetFloatArrayRegion;
         vtable.NewDirectByteBuffer = FakeNewDirectByteBuffer;
         vtable.CallStaticIntMethodV = FakeCallStaticIntMethodV;
@@ -333,8 +361,127 @@ void TestFailureAndRecovery() {
     const auto recovered = font.QueryFaceMetrics(StringView("sans-serif"), 16, 400, 1.0f);
     EXPECT(recovered.actualFontId == 1u && recovered.ascent == 12.0f, "post-exception query recovered");
 
+    // Exception during SetFloatArrayRegion is cleared, skips JNI call, and pops local frame
+    const int callsBeforeSetFail = jni.callStaticIntMethodCalls;
+    jni.failSetFloatArrayRegion = true;
+    const auto failedZero = font.QueryFaceMetrics(StringView("sans-serif"), 16, 400, 1.0f);
+    EXPECT(failedZero.actualFontId == 0u, "SetFloatArrayRegion failure reported as invalid metrics");
+    EXPECT(jni.callStaticIntMethodCalls == callsBeforeSetFail, "glyph not invoked after SetFloatArrayRegion exception");
+    EXPECT(!jni.pendingException && jni.localFrameDepth == 0,
+           "SetFloatArrayRegion exception cleared and local frame popped");
+    jni.failSetFloatArrayRegion = false;
+
+    // Recovery query after SetFloatArrayRegion exception succeeds cleanly
+    const auto recoveredZero = font.QueryFaceMetrics(StringView("sans-serif"), 16, 400, 1.0f);
+    EXPECT(recoveredZero.actualFontId == 1u && recoveredZero.ascent == 12.0f,
+           "post-SetFloatArrayRegion-exception query recovered");
+
     font.Unbind();
     EXPECT(jni.activeGlobalRefs == 0 && jni.localFrameDepth == 0, "Unbind releases all global refs");
+}
+
+void TestWhitespaceDoesNotLeakStaleMetrics() {
+    FakeJniState jni;
+    {
+        AndroidFont font;
+        EXPECT(font.Bind(&jni.env, FakeActivityClass()), "bind succeeds for whitespace regression");
+
+        // Step 1: Query a non-whitespace glyph ('A') writing non-zero metrics[0..5] into reusable metricsArray.
+        jni.metricsToReturn[0] = 14.0f; // advance
+        jni.metricsToReturn[1] = 11.0f; // width
+        jni.metricsToReturn[2] = 16.0f; // height
+        jni.metricsToReturn[3] = 2.0f;  // bearingX
+        jni.metricsToReturn[4] = 15.0f; // bearingY
+        jni.metricsToReturn[5] = 3.0f;  // extra
+        jni.metricsWriteCount = 6;
+        jni.nextGlyphReturn = 1;
+
+        uint8_t scratch[256]{};
+        memset(scratch, 0xA5, sizeof(scratch));
+        ui::GlyphRasterizeRequest reqA{};
+        reqA.family = StringView("sans-serif");
+        reqA.codepoint = 'A';
+        reqA.pixelSize = 24;
+        reqA.weight = 400;
+        reqA.scale = 1.0f;
+        ui::RasterizedGlyphInfo infoA{};
+        EXPECT(font.RasterizeGlyph(reqA, Span<uint8_t>(scratch, sizeof(scratch)), infoA), "glyph 'A' rasterizes");
+        EXPECT(infoA.found && !infoA.isWhitespace && !infoA.hostFailed, "'A' is non-whitespace glyph");
+        EXPECT(infoA.advancePx == 14 && infoA.bitmapWidth == 11 && infoA.bitmapHeight == 16 &&
+                   infoA.bearingX == 2 && infoA.bearingY == 15,
+               "'A' reports expected non-zero bitmap metrics");
+        EXPECT(jni.metricsBuffer[1] == 11.0f && jni.metricsBuffer[2] == 16.0f && jni.metricsBuffer[5] == 3.0f,
+               "metricsArray retains non-zero values after 'A' before next call");
+
+        // Record steady-state JNI allocation counters before whitespace query.
+        const int floatBefore = jni.newFloatArrayCalls;
+        const int byteBefore = jni.newByteArrayCalls;
+        const int globalBefore = jni.totalGlobalRefsCreated;
+        const int setFloatBefore = jni.setFloatArrayRegionCalls;
+
+        // Step 2: Immediately query whitespace (' ') where GameActivity.glyph writes ONLY out[0] = advance and returns 2.
+        jni.metricsToReturn[0] = 7.0f;
+        jni.metricsWriteCount = 1;
+        jni.nextGlyphReturn = 2;
+
+        ui::GlyphRasterizeRequest reqSpace{};
+        reqSpace.family = StringView("sans-serif");
+        reqSpace.codepoint = ' ';
+        reqSpace.pixelSize = 24;
+        reqSpace.weight = 400;
+        reqSpace.scale = 1.0f;
+        ui::RasterizedGlyphInfo infoSpace{};
+        EXPECT(font.RasterizeGlyph(reqSpace, Span<uint8_t>(scratch, sizeof(scratch)), infoSpace),
+               "whitespace ' ' rasterizes as found");
+        EXPECT(infoSpace.found && !infoSpace.hostFailed && infoSpace.isWhitespace,
+               "whitespace ' ' sets isWhitespace=true");
+        EXPECT(infoSpace.advancePx == 7 && infoSpace.advancePx > 0, "whitespace ' ' keeps positive advance");
+        EXPECT(infoSpace.bitmapWidth == 0 && infoSpace.bitmapHeight == 0 &&
+                   infoSpace.bearingX == 0 && infoSpace.bearingY == 0,
+               "whitespace ' ' must have zero bitmap dimensions and bearings");
+        EXPECT(jni.setFloatArrayRegionCalls == setFloatBefore + 1,
+               "Query calls SetFloatArrayRegion to clear metricsArray before glyph");
+        EXPECT(jni.metricsObservedAtCall[0] == 0.0f && jni.metricsObservedAtCall[1] == 0.0f &&
+                   jni.metricsObservedAtCall[2] == 0.0f && jni.metricsObservedAtCall[3] == 0.0f &&
+                   jni.metricsObservedAtCall[4] == 0.0f && jni.metricsObservedAtCall[5] == 0.0f,
+               "metricsArray[0..5] was zeroed before CallStaticIntMethod");
+        EXPECT(jni.metricsBuffer[0] == 7.0f && jni.metricsBuffer[1] == 0.0f && jni.metricsBuffer[2] == 0.0f &&
+                   jni.metricsBuffer[3] == 0.0f && jni.metricsBuffer[4] == 0.0f && jni.metricsBuffer[5] == 0.0f,
+               "metricsArray[1..5] remains zero after partial whitespace write");
+        EXPECT(jni.newFloatArrayCalls == floatBefore, "zero float[] allocations on whitespace query");
+        EXPECT(jni.newByteArrayCalls == byteBefore, "zero byte[] allocations on whitespace query");
+        EXPECT(jni.totalGlobalRefsCreated == globalBefore, "zero global ref allocations on whitespace query");
+        EXPECT(jni.localFrameDepth == 0, "local frame balanced after whitespace query");
+
+        // Step 3: Defensive check: even if JNI wrote non-zero out[1..5] alongside status==2,
+        // RasterizeGlyph forces bitmapWidth/bitmapHeight/bearingX/bearingY to 0 with zero JNI allocations.
+        const int bufBefore = jni.newDirectByteBufferCalls;
+        jni.metricsToReturn[0] = 6.0f;
+        jni.metricsToReturn[1] = 20.0f;
+        jni.metricsToReturn[2] = 18.0f;
+        jni.metricsToReturn[3] = 3.0f;
+        jni.metricsToReturn[4] = 14.0f;
+        jni.metricsToReturn[5] = 9.0f;
+        jni.metricsWriteCount = 6;
+        jni.nextGlyphReturn = 2;
+
+        ui::RasterizedGlyphInfo infoDefensive{};
+        EXPECT(font.RasterizeGlyph(reqSpace, Span<uint8_t>{}, infoDefensive),
+               "whitespace with empty span succeeds");
+        EXPECT(infoDefensive.isWhitespace && infoDefensive.advancePx == 6 &&
+                   infoDefensive.bitmapWidth == 0 && infoDefensive.bitmapHeight == 0 &&
+                   infoDefensive.bearingX == 0 && infoDefensive.bearingY == 0,
+               "status==2 defensively forces bitmapWidth/Height and bearings to zero");
+        EXPECT(jni.metricsObservedAtCall[0] == 0.0f && jni.metricsObservedAtCall[1] == 0.0f &&
+                   jni.metricsObservedAtCall[2] == 0.0f && jni.metricsObservedAtCall[3] == 0.0f &&
+                   jni.metricsObservedAtCall[4] == 0.0f && jni.metricsObservedAtCall[5] == 0.0f,
+               "metricsArray[0..5] zeroed again before defensive whitespace call");
+        EXPECT(jni.newFloatArrayCalls == floatBefore && jni.newByteArrayCalls == byteBefore &&
+                   jni.newDirectByteBufferCalls == bufBefore && jni.totalGlobalRefsCreated == globalBefore,
+               "zero steady-state JNI allocations across whitespace query with empty span");
+        EXPECT(jni.localFrameDepth == 0, "local frame balanced after defensive whitespace query");
+    }
+    EXPECT(jni.activeGlobalRefs == 0, "all global refs freed after whitespace regression test");
 }
 
 } // namespace
@@ -343,6 +490,7 @@ int main() {
     TestNormalAndZeroSteadyStateAllocations();
     TestBoundaryFamilyLengthsAndRebind();
     TestFailureAndRecovery();
+    TestWhitespaceDoesNotLeakStaleMetrics();
     printf("ANDROID_FONT_JNI %s checks=%d failures=%d\n",
            gFailures == 0 ? "PASS" : "FAIL", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;

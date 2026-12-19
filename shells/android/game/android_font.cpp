@@ -97,13 +97,18 @@ jint AndroidFont::Query(StringView family, int32_t cp, float size, uint16_t weig
     jint result = -1;
     jbyteArray name = AcquireFamilyArray(family);
     if (name && !env->ExceptionCheck()) {
-        jobject buffer = (pixels.Data() && !pixels.IsEmpty())
-                             ? env->NewDirectByteBuffer(pixels.Data(), static_cast<jlong>(pixels.Size()))
-                             : nullptr;
+        const float zeros[6]{};
+        env->SetFloatArrayRegion(metricsArray, 0, 6, zeros);
         if (!env->ExceptionCheck()) {
-            result = env->CallStaticIntMethod(owner, glyph, name, cp, static_cast<double>(size),
-                                              static_cast<int>(weight), static_cast<int>(style), buffer, metricsArray);
-            if (!env->ExceptionCheck()) env->GetFloatArrayRegion(metricsArray, 0, 6, metrics);
+            jobject buffer = (pixels.Data() && !pixels.IsEmpty())
+                                 ? env->NewDirectByteBuffer(pixels.Data(), static_cast<jlong>(pixels.Size()))
+                                 : nullptr;
+            if (!env->ExceptionCheck()) {
+                result = env->CallStaticIntMethod(owner, glyph, name, cp, static_cast<double>(size),
+                                                  static_cast<int>(weight), static_cast<int>(style), buffer,
+                                                  metricsArray);
+                if (!env->ExceptionCheck()) env->GetFloatArrayRegion(metricsArray, 0, 6, metrics);
+            }
         }
     }
     if (env->ExceptionCheck()) {
@@ -131,15 +136,22 @@ bool AndroidFont::RasterizeGlyph(const ui::GlyphRasterizeRequest& request, Span<
         request.pixelSize * request.scale, request.weight, request.style, pixels, values);
     // Return dimensions even on insufficient scratch space. The atlas grows and retries once.
     info.advancePx = static_cast<int32_t>(values[0]);
-    info.bitmapWidth = static_cast<int32_t>(values[1]);
-    info.bitmapHeight = static_cast<int32_t>(values[2]);
-    info.bearingX = static_cast<int32_t>(values[3]);
-    info.bearingY = static_cast<int32_t>(values[4]);
+    info.isWhitespace = status == 2;
+    if (info.isWhitespace) {
+        info.bitmapWidth = 0;
+        info.bitmapHeight = 0;
+        info.bearingX = 0;
+        info.bearingY = 0;
+    } else {
+        info.bitmapWidth = static_cast<int32_t>(values[1]);
+        info.bitmapHeight = static_cast<int32_t>(values[2]);
+        info.bearingX = static_cast<int32_t>(values[3]);
+        info.bearingY = static_cast<int32_t>(values[4]);
+    }
     info.actualFontId = 1;
     info.actualScale = request.scale;
     info.hostFailed = status < 0;
     info.found = status > 0;
-    info.isWhitespace = status == 2;
     return info.found;
 }
 
