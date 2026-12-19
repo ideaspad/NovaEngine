@@ -345,7 +345,26 @@ constexpr bool TestBufferSyncTracker() {
         tracker.QueryWrite(202u, 128u, 64u, 512u, 64u, overflowB, overflowWriteB, 1u).requiredSubmit != 3u) {
         return false;
     }
-    // 7. ForgetBuffer clears destroyed buffer entries cleanly.
+    // 7. Overflow isolation: >256 ranges on buffer A spill only to A; idle buffer B stays zero-wait.
+    BufferSyncTracker ov{};
+    u64 ovA = 0u;
+    u64 ovB = 0u;
+    bool ovWriteA = false;
+    bool ovWriteB = false;
+    for (u32 i = 0; i < BufferSyncTracker::kMaxRanges + 8u; ++i) {
+        ov.RecordRange(101u, static_cast<u64>(i) * 256u, 64u, 10u + (i & 1u), false, ovA, ovWriteA, 0u);
+    }
+    if (ovA != 11u || ovB != 0u ||
+        ov.QueryWrite(101u, 900000u, 64u, 1000000u, 64u, ovA, ovWriteA, 0u).requiredSubmit != 11u ||
+        ov.QueryWrite(202u, 0u, 64u, 512u, 64u, ovB, ovWriteB, 0u).requiredSubmit != 0u) {
+        return false;
+    }
+    // 8. Non-coherent atom clamp at end of allocation avoids u64 overflow.
+    const ByteRange clamped = AlignRangeToAtom(96u, 32u, 112u, 64u);
+    if (clamped.start != 64u || clamped.end != 112u) {
+        return false;
+    }
+    // 9. ForgetBuffer clears destroyed buffer entries cleanly.
     tracker.ForgetBuffer(101u);
     if (tracker.QueryWrite(101u, 256u, 64u, 512u, 64u, 0u, false, 1u).requiredSubmit != 0u) {
         return false;
@@ -364,11 +383,13 @@ struct Frame {
 };
 void ReleaseLegacyPasses(VkDevice device, AllocatorContext allocator, Frame& frame);
 struct Chain {
+    u64 chainId = 0;
     VkSwapchainKHR handle{};
     VkImage images[kImages]{};
     VkSemaphore ready[kImages]{};
     VkFence presented[kImages]{};
     bool pending[kImages]{};
+    bool presentedOk[kImages]{};
     bool retired = false;
     u32 count = 0;
     u32 importing = 0;
@@ -440,6 +461,10 @@ VkImageAspectFlags Aspect(Format f) {
 }
 } // namespace
 
+#define NOVA_VULKAN_SWAPCHAIN_POLICY_ONLY 1
+#include "vulkan_swapchain.inc"
+#undef NOVA_VULKAN_SWAPCHAIN_POLICY_ONLY
+
 struct VulkanDevice::Impl {
     VulkanDevice& owner;
     VulkanDiagnostics& log;
@@ -463,6 +488,7 @@ struct VulkanDevice::Impl {
     u32 sets = 0;
     VkCommandPool commandPool{};
     bool enhanced = false;
+    bool presentFences = true; // Effective only when enhanced is true; false enables RFC-0017 modern mode.
     VkSemaphore timeline{};
     Frame frames[kFrames]{};
     u32 slot = 0;
@@ -470,6 +496,9 @@ struct VulkanDevice::Impl {
     Chain retiredChains[kImages]{};
     u32 retiredCount = 0;
     u64 retireAfter = 0;
+    u64 nextChainId = 0;
+    u32 desiredImages = 0;
+    SwapchainRetireState retire{};
     Chain* importing = nullptr;
     SwapchainHandle swapchain{};
     SwapchainImage current{};
@@ -485,6 +514,17 @@ struct VulkanDevice::Impl {
     BufferSyncTracker bufferSync{};
     Object objects[512]{};
 
+    [[nodiscard]] SwapchainSyncMode SyncMode() const noexcept {
+        if (!enhanced) {
+            return SwapchainSyncMode::Classic;
+        }
+        // Aligned with RFC-0017 split selection: Impl::enhanced indicates modern rendering/timeline,
+        // while log.startup.enhanced is true only when VK_EXT_swapchain_maintenance1 present fences are active.
+        return (presentFences && log.startup.enhanced) ? SwapchainSyncMode::Enhanced : SwapchainSyncMode::Modern;
+    }
+    [[nodiscard]] bool UsesTimelineSubmit() const noexcept { return ModeUsesTimeline(SyncMode()); }
+    [[nodiscard]] bool UsesPresentFences() const noexcept { return ModeUsesPresentFences(SyncMode()); }
+
     Result<void> Status(VkResult value, const char* msg) {
         if (value == VK_SUCCESS) {
             return Ok();
@@ -494,9 +534,11 @@ struct VulkanDevice::Impl {
         }
         if (value == VK_ERROR_SURFACE_LOST_KHR) {
             surfaceLost = true;
+            retire.surfaceLost = true;
         }
         if (value == VK_ERROR_OUT_OF_DATE_KHR) {
             obsolete = true;
+            retire.obsolete = true;
         }
         ErrorCode code = ErrorCode::InternalError;
         if (value == VK_ERROR_DEVICE_LOST) {
@@ -576,14 +618,22 @@ struct VulkanDevice::Impl {
         o = Object{};
     }
     void Drop(Chain& c) {
-        for (u32 i = 0; i < kImages; ++i) {
-            vkDestroyFence(device, c.presented[i], nullptr);
-            vkDestroySemaphore(device, c.ready[i], nullptr);
+        if (c.handle) {
+            vkDestroySwapchainKHR(device, c.handle, nullptr);
         }
-        vkDestroySwapchainKHR(device, c.handle, nullptr);
+        for (u32 i = 0; i < kImages; ++i) {
+            if (c.presented[i]) {
+                vkDestroyFence(device, c.presented[i], nullptr);
+            }
+            if (c.ready[i]) {
+                vkDestroySemaphore(device, c.ready[i], nullptr);
+            }
+        }
         c = Chain{};
     }
     void DropRetired();
+    void DropRetiredAt(u32 index);
+    Result<void> ReapRetired(bool waitFences);
     void ReplaceChain(const Chain& replacement);
     Result<void> WaitPresents();
 
@@ -676,17 +726,27 @@ struct VulkanDevice::Impl {
         if (value > owner.m_lastSubmittedValue) {
             return Fail("unsubmitted value");
         }
-        if (!enhanced) {
+        if (!UsesTimelineSubmit()) {
+            VkFence waitFences[kFrames]{};
+            u32 waitCount = 0;
+            bool foundTarget = false;
             for (auto& frame : frames) {
-                if (frame.submitted == value) {
-                    auto result = Status(vkWaitForFences(device, 1, &frame.fence, VK_TRUE, kTimeout), "submit fence");
-                    if (result.IsOk()) {
-                        CompleteLegacy(value);
+                if (frame.submitted > owner.m_completedValue && frame.submitted <= value) {
+                    waitFences[waitCount++] = frame.fence;
+                    if (frame.submitted == value) {
+                        foundTarget = true;
                     }
-                    return result;
                 }
             }
-            return Fail("missing submit fence");
+            if (!foundTarget || waitCount == 0u) {
+                return Fail("missing submit fence");
+            }
+            auto result = Status(vkWaitForFences(device, waitCount, waitFences, VK_TRUE, kTimeout), "submit fence");
+            if (result.IsOk()) {
+                CompleteLegacy(value);
+                (void)ReapRetired(false);
+            }
+            return result;
         }
         auto wait = Info<VkSemaphoreWaitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
         wait.semaphoreCount = 1;
@@ -697,6 +757,7 @@ struct VulkanDevice::Impl {
         if (r.IsOk()) {
             owner.SetCompletedSubmissionValue(value);
             PruneBufferSync();
+            (void)ReapRetired(false);
         }
         return r;
     }
@@ -778,6 +839,9 @@ Result<void> VulkanDevice::Open(void* window, ISurface& surface, VulkanDiagnosti
     m_impl->capacity = capacity;
     auto result = m_impl->Init(window, validation);
     m_initialized = result.IsOk();
+    if (m_initialized) {
+        m_impl->retire.BeginDeviceGeneration(m_epoch, m_impl->SyncMode());
+    }
     return result;
 }
 
@@ -810,6 +874,9 @@ template <class H, class Build> Result<H> VulkanDevice::Materialize(ResourceKind
     return Fail<H>("native object capacity", ErrorCode::OutOfCapacity);
 }
 void VulkanDevice::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
+    if (!m_impl) {
+        return;
+    }
     if (Object* o = m_impl->Find(kind, raw)) {
         m_impl->Release(*o);
     }
@@ -841,6 +908,18 @@ void VulkanDevice::OnDeviceLostMarked(ErrorCode) noexcept {
     m_textures = {};
     m_buffers = {};
     m_fences = {};
+    if (m_impl) {
+        m_impl->retire.OnDeviceLost();
+        m_impl->current = {};
+        m_impl->presentValue = 0;
+        m_impl->swapchain = {};
+        m_impl->obsolete = true;
+        m_impl->bufferSync = {};
+        for (auto& o : m_impl->objects) {
+            o.overflowSubmit = 0;
+            o.overflowWrite = false;
+        }
+    }
 }
 Result<void> VulkanDevice::DestroyTextureView(TextureViewHandle view) {
     if (m_impl && !m_impl->releasingChain && !m_impl->importing) {
@@ -1499,19 +1578,19 @@ Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool finis
     if (r.IsErr()) {
         return r;
     }
-    const FrameSubmit sync = FrameSync(current.valid, presentValue, finishing);
-    if (!enhanced) {
+    const PresentSubmitSync sync = PlanSubmitSync(SyncMode(), current.valid, presentValue, finishing, value);
+    if (!UsesTimelineSubmit()) {
         Frame& frame = frames[slot];
         auto submit = Info<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
         const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
-        if (sync.waitAcquire) {
+        if (sync.waitAcquireBinary) {
             submit.waitSemaphoreCount = 1;
             submit.pWaitSemaphores = &frame.acquired;
             submit.pWaitDstStageMask = &stages;
         }
-        if (sync.signalReady) {
+        if (sync.signalReadyBinary) {
             submit.signalSemaphoreCount = 1;
             submit.pSignalSemaphores = &chain.ready[current.imageIndex];
         }
@@ -1531,21 +1610,30 @@ Result<void> VulkanDevice::Impl::Send(VkCommandBuffer cmd, u64 value, bool finis
         wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         VkSemaphoreSubmitInfo signals[] = {wait, wait};
         signals[0].semaphore = timeline;
-        signals[0].value = value;
-        if (sync.waitAcquire) {
+        signals[0].value = sync.signalTimelineValue;
+        if (sync.waitAcquireBinary) {
             wait.semaphore = frames[slot].acquired;
             submit.waitSemaphoreInfoCount = 1;
             submit.pWaitSemaphoreInfos = &wait;
+        } else if (sync.waitPriorTimeline) {
+            wait.semaphore = timeline;
+            wait.value = sync.waitTimelineValue;
+            submit.waitSemaphoreInfoCount = 1;
+            submit.pWaitSemaphoreInfos = &wait;
         }
-        if (sync.signalReady) {
+        if (sync.signalReadyBinary) {
             signals[1].semaphore = chain.ready[current.imageIndex];
         }
-        submit.signalSemaphoreInfoCount = sync.signalReady ? 2 : 1;
+        submit.signalSemaphoreInfoCount = sync.signalReadyBinary ? 2 : 1;
         submit.pSignalSemaphoreInfos = signals;
         r = Status(queueSubmit2(queue, 1, &submit, VK_NULL_HANDLE), "queue submit");
     }
     if (r.IsErr()) {
         return r;
+    }
+    if (sync.waitAcquireBinary) {
+        retire.OnAcquireWaitSubmitted(value);
+        retireAfter = retire.retireAfter;
     }
     if (current.valid) {
         presentValue = value;
@@ -1616,25 +1704,41 @@ Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
     return Result<SubmissionToken>::Success(PublishSubmission(commands, candidate));
 }
 void VulkanDevice::Poll() noexcept {
-    if (!m_initialized || IsLost()) {
+    if (!m_initialized || IsLost() || !m_impl) {
         return;
     }
-    if (!m_impl->enhanced) {
-        u64 completed = m_completedValue;
+    if (!m_impl->UsesTimelineSubmit()) {
+        // Advance only across a contiguous signaled prefix so an out-of-order
+        // fence signal cannot prematurely clear or reset an earlier in-flight fence.
+        u64 earliestPending = UINT64_MAX;
+        u64 highestSignaled = m_completedValue;
         for (const auto& frame : m_impl->frames) {
-            if (frame.submitted > completed) {
+            if (frame.submitted > m_completedValue) {
                 const VkResult status = vkGetFenceStatus(m_impl->device, frame.fence);
                 if (status == VK_SUCCESS) {
-                    completed = frame.submitted;
-                } else if (status != VK_NOT_READY) {
+                    if (frame.submitted > highestSignaled) {
+                        highestSignaled = frame.submitted;
+                    }
+                } else if (status == VK_NOT_READY) {
+                    if (frame.submitted < earliestPending) {
+                        earliestPending = frame.submitted;
+                    }
+                } else {
                     (void)m_impl->Status(status, "poll submit fence");
                     return;
                 }
             }
         }
+        u64 completed = m_completedValue;
+        for (const auto& frame : m_impl->frames) {
+            if (frame.submitted > completed && frame.submitted < earliestPending && frame.submitted <= highestSignaled) {
+                completed = frame.submitted;
+            }
+        }
         if (completed > m_completedValue) {
             m_impl->CompleteLegacy(completed);
         }
+        (void)m_impl->ReapRetired(false);
         CollectGarbage();
         return;
     }
@@ -1642,6 +1746,7 @@ void VulkanDevice::Poll() noexcept {
     if (m_impl->Status(m_impl->semaphoreValue(m_impl->device, m_impl->timeline, &value), "poll timeline").IsOk()) {
         SetCompletedSubmissionValue(value);
         m_impl->PruneBufferSync();
+        (void)m_impl->ReapRetired(false);
         CollectGarbage();
     }
 }

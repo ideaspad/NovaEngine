@@ -1,4 +1,414 @@
 // Included in vulkan_device.cpp inside nova::rhi. One render thread, one surface.
+// Also included with NOVA_VULKAN_SWAPCHAIN_POLICY_ONLY by host contract tests
+// to verify the exact production swapchain retirement and semaphore reuse rules.
+#if defined(NOVA_VULKAN_SWAPCHAIN_POLICY_ONLY)
+#ifndef NOVA_VULKAN_SWAPCHAIN_POLICY_INCLUDED
+#define NOVA_VULKAN_SWAPCHAIN_POLICY_INCLUDED
+
+constexpr uint32_t kSwapchainMaxImages = 8u;
+constexpr uint32_t kSwapchainMaxRetired = 8u;
+
+enum class SwapchainSyncMode : uint8_t {
+    Classic = 0,  // Legacy VkFence submit + classic present retirement (reacquire + wait proof)
+    Modern = 1,   // Timeline semaphore submit + classic present retirement (RFC-0017 section 3)
+    Enhanced = 2, // Timeline semaphore submit + VK_EXT_swapchain_maintenance1 present fences
+};
+
+enum class PresentOutcome : uint8_t {
+    Success = 0,
+    Suboptimal = 1,
+    OutOfDate = 2,
+    SurfaceLost = 3,
+    AllocationFailed = 4,
+    DeviceLost = 5,
+};
+
+[[nodiscard]] constexpr bool ModeUsesTimeline(SwapchainSyncMode mode) noexcept {
+    return mode != SwapchainSyncMode::Classic;
+}
+
+[[nodiscard]] constexpr bool ModeUsesPresentFences(SwapchainSyncMode mode) noexcept {
+    return mode == SwapchainSyncMode::Enhanced;
+}
+
+struct PresentSubmitSync {
+    bool waitAcquireBinary = false;
+    bool waitPriorTimeline = false;
+    uint64_t waitTimelineValue = 0;
+    bool signalReadyBinary = false;
+    bool signalTimeline = false;
+    uint64_t signalTimelineValue = 0;
+};
+
+[[nodiscard]] constexpr PresentSubmitSync PlanSubmitSync(SwapchainSyncMode mode, bool acquired,
+                                                         uint64_t priorPresentValue, bool finishing,
+                                                         uint64_t submitValue) noexcept {
+    PresentSubmitSync out{};
+    out.waitAcquireBinary = acquired && priorPresentValue == 0u;
+    out.signalReadyBinary = acquired && finishing;
+    if (ModeUsesTimeline(mode)) {
+        out.signalTimeline = true;
+        out.signalTimelineValue = submitValue;
+        // Ensure the finishing submission that signals the per-image present-wait
+        // semaphore happens-after the prior acquire-waiting submission even when
+        // the intermediate submit did not touch the swapchain image.
+        if (out.signalReadyBinary && !out.waitAcquireBinary && priorPresentValue > 0u &&
+            submitValue > priorPresentValue) {
+            out.waitPriorTimeline = true;
+            out.waitTimelineValue = priorPresentValue;
+        }
+    }
+    return out;
+}
+
+struct ChainTracker {
+    uint64_t chainId = 0;
+    uint32_t imageCount = 0;
+    uint32_t deviceGeneration = 0;
+    uint32_t swapchainGeneration = 0;
+    bool pending[kSwapchainMaxImages]{};
+    bool presentedOk[kSwapchainMaxImages]{};
+    bool retired = false;
+
+    [[nodiscard]] constexpr bool HasPendingPresent() const noexcept {
+        for (uint32_t i = 0; i < imageCount && i < kSwapchainMaxImages; ++i) {
+            if (pending[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] constexpr bool HasAcceptedPresent() const noexcept {
+        for (uint32_t i = 0; i < imageCount && i < kSwapchainMaxImages; ++i) {
+            if (presentedOk[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct SwapchainRetireState {
+    SwapchainSyncMode mode = SwapchainSyncMode::Classic;
+    uint32_t deviceGeneration = 0;
+    uint32_t swapchainGeneration = 0;
+    ChainTracker active{};
+    ChainTracker retired[kSwapchainMaxRetired]{};
+    uint32_t retiredCount = 0;
+    uint64_t retireAfter = 0;
+    bool acquireReacquiredPresented = false;
+    bool acquired = false;
+    uint32_t acquiredIndex = 0;
+    bool obsolete = false;
+    bool surfaceLost = false;
+    bool deviceLost = false;
+    bool paused = false;
+
+    constexpr void BeginDeviceGeneration(uint32_t newGeneration, SwapchainSyncMode newMode) noexcept {
+        *this = SwapchainRetireState{};
+        mode = newMode;
+        deviceGeneration = newGeneration;
+    }
+
+    constexpr void OnDeviceLost() noexcept {
+        deviceLost = true;
+        deviceGeneration = 0;
+        acquired = false;
+        acquiredIndex = 0;
+        acquireReacquiredPresented = false;
+        obsolete = true;
+    }
+
+    [[nodiscard]] constexpr bool IsCallbackValid(uint32_t callbackDeviceGen,
+                                                 uint32_t callbackSwapchainGen) const noexcept {
+        if (deviceLost || deviceGeneration == 0u || callbackDeviceGen != deviceGeneration) {
+            return false;
+        }
+        if (callbackSwapchainGen != 0u && callbackSwapchainGen != swapchainGeneration) {
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] constexpr bool CanBeginCreateChain() const noexcept {
+        if (deviceLost || surfaceLost) {
+            return false;
+        }
+        if (retiredCount >= kSwapchainMaxRetired && active.HasPendingPresent()) {
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] constexpr uint64_t PrepareOldSwapchainId() noexcept {
+        // A replacement attempt retires oldSwapchain even if vkCreateSwapchainKHR fails.
+        // Retries must never pass the same retired handle a second time.
+        const uint64_t oldId = active.retired ? 0u : active.chainId;
+        if (active.chainId != 0u) {
+            active.retired = true;
+            obsolete = true;
+        }
+        return oldId;
+    }
+
+    constexpr bool CommitReplacement(uint64_t newChainId, uint32_t imageCount, bool& outDropOldImmediately,
+                                     uint64_t& outDroppedOldId) noexcept {
+        outDropOldImmediately = false;
+        outDroppedOldId = 0;
+        if (newChainId == 0u || imageCount == 0u || imageCount > kSwapchainMaxImages) {
+            return false;
+        }
+        if (active.chainId != 0u) {
+            if (active.HasPendingPresent()) {
+                if (retiredCount >= kSwapchainMaxRetired) {
+                    return false;
+                }
+                retired[retiredCount++] = active;
+            } else {
+                outDropOldImmediately = true;
+                outDroppedOldId = active.chainId;
+            }
+        }
+        ++swapchainGeneration;
+        active = ChainTracker{};
+        active.chainId = newChainId;
+        active.imageCount = imageCount;
+        active.deviceGeneration = deviceGeneration;
+        active.swapchainGeneration = swapchainGeneration;
+        retireAfter = 0;
+        acquireReacquiredPresented = false;
+        acquired = false;
+        acquiredIndex = 0;
+        obsolete = false;
+        paused = false;
+        return true;
+    }
+
+    constexpr bool OnAcquireSuccess(uint32_t imageIndex, bool isAndroid, bool suboptimal) noexcept {
+        if (deviceLost || surfaceLost || active.chainId == 0u || imageIndex >= active.imageCount || acquired) {
+            return false;
+        }
+        if (!isAndroid && suboptimal) {
+            obsolete = true;
+        }
+        acquired = true;
+        acquiredIndex = imageIndex;
+        acquireReacquiredPresented = active.presentedOk[imageIndex];
+        return true;
+    }
+
+    constexpr void OnAcquireWaitSubmitted(uint64_t submitValue) noexcept {
+        // In classic and modern (timeline + classic present) modes, only completing
+        // a submission that waited on the acquire semaphore of a *re-acquired
+        // previously-presented* image on the successor chain proves that retired
+        // ancestor swapchains have completed presentation (RFC-0017 section 3).
+        if (!ModeUsesPresentFences(mode) && retiredCount > 0u && retireAfter == 0u && acquireReacquiredPresented &&
+            submitValue > 0u) {
+            retireAfter = submitValue;
+        }
+        acquireReacquiredPresented = false;
+    }
+
+    constexpr void OnPresentSubmitFailed() noexcept {
+        obsolete = true;
+        acquired = false;
+        acquiredIndex = 0;
+        acquireReacquiredPresented = false;
+    }
+
+    constexpr void OnActivePresentFenceSignaled(uint32_t imageIndex) noexcept {
+        if (imageIndex < active.imageCount && imageIndex < kSwapchainMaxImages) {
+            active.pending[imageIndex] = false;
+        }
+    }
+
+    constexpr void OnRetiredPresentFenceSignaled(uint32_t retiredIndex, uint32_t imageIndex) noexcept {
+        if (retiredIndex < retiredCount && imageIndex < retired[retiredIndex].imageCount &&
+            imageIndex < kSwapchainMaxImages) {
+            retired[retiredIndex].pending[imageIndex] = false;
+        }
+    }
+
+    constexpr void OnPresentResult(uint32_t imageIndex, PresentOutcome outcome, bool isAndroid) noexcept {
+        acquired = false;
+        acquiredIndex = 0;
+        acquireReacquiredPresented = false;
+        if (imageIndex >= active.imageCount || imageIndex >= kSwapchainMaxImages) {
+            obsolete = true;
+            return;
+        }
+        if (outcome == PresentOutcome::Success || outcome == PresentOutcome::Suboptimal) {
+            active.pending[imageIndex] = true;
+            active.presentedOk[imageIndex] = true;
+            if (!isAndroid && outcome == PresentOutcome::Suboptimal) {
+                obsolete = true;
+            }
+            return;
+        }
+        if (outcome == PresentOutcome::DeviceLost) {
+            OnDeviceLost();
+            return;
+        }
+        obsolete = true;
+        if (outcome == PresentOutcome::SurfaceLost) {
+            surfaceLost = true;
+        }
+        // Per Vulkan WSI, OUT_OF_DATE and SURFACE_LOST still enqueue the wait operation
+        // on the ready semaphore (and present fence if enabled), so the chain stays
+        // pending until retired. Host/device allocation failure does not enqueue a wait
+        // (and will never signal a present fence), while the ready semaphore was already
+        // signaled by the finishing submit -> obsolete forces swapchain replacement.
+        if (outcome == PresentOutcome::OutOfDate || outcome == PresentOutcome::SurfaceLost) {
+            active.pending[imageIndex] = true;
+        }
+    }
+
+    constexpr void RemoveRetiredAt(uint32_t index) noexcept {
+        if (index >= retiredCount) {
+            return;
+        }
+        for (uint32_t j = index; j + 1u < retiredCount; ++j) {
+            retired[j] = retired[j + 1u];
+        }
+        retired[--retiredCount] = ChainTracker{};
+    }
+
+    constexpr uint32_t ReapCompletedRetired(uint64_t completedValue, uint64_t* outDroppedIds,
+                                            uint32_t maxDrops) noexcept {
+        uint32_t dropped = 0;
+        if (ModeUsesPresentFences(mode)) {
+            uint32_t idx = 0;
+            while (idx < retiredCount) {
+                if (!retired[idx].HasPendingPresent()) {
+                    if (outDroppedIds && dropped < maxDrops) {
+                        outDroppedIds[dropped] = retired[idx].chainId;
+                    }
+                    ++dropped;
+                    RemoveRetiredAt(idx);
+                } else {
+                    ++idx;
+                }
+            }
+            return dropped;
+        }
+        // Classic and Modern modes: never retire solely on completedValue when retireAfter == 0.
+        if (retiredCount > 0u && retireAfter != 0u && completedValue >= retireAfter) {
+            while (retiredCount > 0u) {
+                const uint32_t tail = retiredCount - 1u;
+                if (outDroppedIds && dropped < maxDrops) {
+                    outDroppedIds[dropped] = retired[tail].chainId;
+                }
+                ++dropped;
+                retired[tail] = ChainTracker{};
+                --retiredCount;
+            }
+            retireAfter = 0;
+        }
+        return dropped;
+    }
+
+    constexpr void OnDestroySwapchain(bool& outDropActiveImmediately, uint64_t& outDroppedActiveId) noexcept {
+        outDropActiveImmediately = false;
+        outDroppedActiveId = 0;
+        acquired = false;
+        acquiredIndex = 0;
+        acquireReacquiredPresented = false;
+        if (active.chainId != 0u && !active.HasPendingPresent()) {
+            outDropActiveImmediately = true;
+            outDroppedActiveId = active.chainId;
+            active = ChainTracker{};
+        }
+    }
+
+    constexpr uint32_t OnTeardownDrain(uint64_t* outDroppedIds, uint32_t maxDrops) noexcept {
+        uint32_t dropped = 0;
+        if (active.chainId != 0u) {
+            if (outDroppedIds && dropped < maxDrops) {
+                outDroppedIds[dropped] = active.chainId;
+            }
+            ++dropped;
+            active = ChainTracker{};
+        }
+        while (retiredCount > 0u) {
+            const uint32_t tail = retiredCount - 1u;
+            if (outDroppedIds && dropped < maxDrops) {
+                outDroppedIds[dropped] = retired[tail].chainId;
+            }
+            ++dropped;
+            retired[tail] = ChainTracker{};
+            --retiredCount;
+        }
+        retireAfter = 0;
+        acquired = false;
+        acquiredIndex = 0;
+        acquireReacquiredPresented = false;
+        return dropped;
+    }
+};
+
+constexpr bool TestSwapchainRetirePolicy() {
+    // 1. Modern mode (timeline submit + classic present retirement): submission completion
+    //    alone MUST NOT retire old swapchain; only re-acquired presented image wait proof does.
+    SwapchainRetireState s{};
+    s.BeginDeviceGeneration(1u, SwapchainSyncMode::Modern);
+    bool dropOld = false;
+    uint64_t droppedId = 0;
+    if (!s.CommitReplacement(10u, 3u, dropOld, droppedId) || dropOld) {
+        return false;
+    }
+    if (!s.OnAcquireSuccess(0u, true, false)) {
+        return false;
+    }
+    s.OnAcquireWaitSubmitted(1u);
+    s.OnPresentResult(0u, PresentOutcome::Success, true);
+
+    // Replace S10 with S20 -> S10 must be retired (pending present).
+    if (s.PrepareOldSwapchainId() != 10u) {
+        return false;
+    }
+    if (!s.CommitReplacement(20u, 3u, dropOld, droppedId) || dropOld || s.retiredCount != 1u) {
+        return false;
+    }
+    // First frame on S20 (image 0 never presented yet): completing submit 5 MUST NOT drop S10!
+    if (!s.OnAcquireSuccess(0u, true, false)) {
+        return false;
+    }
+    s.OnAcquireWaitSubmitted(5u);
+    if (s.retireAfter != 0u || s.ReapCompletedRetired(5u, nullptr, 0u) != 0u || s.retiredCount != 1u) {
+        return false;
+    }
+    s.OnPresentResult(0u, PresentOutcome::Success, true);
+    // Re-acquire image 0 on S20 -> submit 8 waits on acquire -> completing submit 8 drops S10.
+    if (!s.OnAcquireSuccess(0u, true, false)) {
+        return false;
+    }
+    s.OnAcquireWaitSubmitted(8u);
+    if (s.retireAfter != 8u || s.ReapCompletedRetired(7u, nullptr, 0u) != 0u) {
+        return false;
+    }
+    uint64_t drops[4]{};
+    if (s.ReapCompletedRetired(8u, drops, 4u) != 1u || drops[0] != 10u || s.retiredCount != 0u) {
+        return false;
+    }
+    // 2. PlanSubmitSync in Modern mode chains timeline wait on finishing submit.
+    const PresentSubmitSync finishPlan = PlanSubmitSync(SwapchainSyncMode::Modern, true, 8u, true, 9u);
+    if (!finishPlan.waitPriorTimeline || finishPlan.waitTimelineValue != 8u || !finishPlan.signalReadyBinary ||
+        !finishPlan.signalTimeline || finishPlan.signalTimelineValue != 9u) {
+        return false;
+    }
+    // 3. Stale device generation callback rejection.
+    s.OnDeviceLost();
+    if (s.IsCallbackValid(1u, s.swapchainGeneration)) {
+        return false;
+    }
+    return true;
+}
+static_assert(TestSwapchainRetirePolicy());
+
+#endif // NOVA_VULKAN_SWAPCHAIN_POLICY_INCLUDED
+#else  // !NOVA_VULKAN_SWAPCHAIN_POLICY_ONLY
+
 namespace {
 bool HasPendingPresent(const Chain& c) {
     for (u32 i = 0; i < c.count; ++i) {
@@ -14,34 +424,102 @@ void VulkanDevice::Impl::DropRetired() {
     while (retiredCount) {
         Drop(retiredChains[--retiredCount]);
     }
+    retire.retiredCount = 0;
+    retire.retireAfter = 0;
     retireAfter = 0;
+}
+
+void VulkanDevice::Impl::DropRetiredAt(u32 index) {
+    if (index >= retiredCount) {
+        return;
+    }
+    Drop(retiredChains[index]);
+    for (u32 j = index; j + 1u < retiredCount; ++j) {
+        retiredChains[j] = retiredChains[j + 1u];
+    }
+    retiredChains[--retiredCount] = Chain{};
+    retire.RemoveRetiredAt(index);
+}
+
+Result<void> VulkanDevice::Impl::ReapRetired(bool waitFences) {
+    if (UsesPresentFences()) {
+        u32 idx = 0;
+        while (idx < retiredCount) {
+            Chain& rc = retiredChains[idx];
+            for (u32 i = 0; i < rc.count; ++i) {
+                if (!rc.pending[i]) {
+                    continue;
+                }
+                if (waitFences) {
+                    auto r = Status(vkWaitForFences(device, 1, &rc.presented[i], VK_TRUE, kTimeout),
+                                    "retired present fence");
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                    r = Status(vkResetFences(device, 1, &rc.presented[i]), "reset retired present fence");
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                    rc.pending[i] = false;
+                    retire.OnRetiredPresentFenceSignaled(idx, i);
+                } else {
+                    const VkResult st = vkGetFenceStatus(device, rc.presented[i]);
+                    if (st == VK_SUCCESS) {
+                        auto r = Status(vkResetFences(device, 1, &rc.presented[i]), "reset retired present fence");
+                        if (r.IsErr()) {
+                            return r;
+                        }
+                        rc.pending[i] = false;
+                        retire.OnRetiredPresentFenceSignaled(idx, i);
+                    } else if (st != VK_NOT_READY) {
+                        return Status(st, "poll retired present fence");
+                    }
+                }
+            }
+            if (!HasPendingPresent(rc)) {
+                DropRetiredAt(idx);
+            } else {
+                ++idx;
+            }
+        }
+        return Ok();
+    }
+    // Classic and Modern paths: drawing completion alone never proves presentation
+    // completion. Only after a re-acquired previously-presented image of the successor
+    // chain completes its acquire-waiting submission (retire.retireAfter) may retired
+    // swapchains and their present-wait semaphores be destroyed.
+    if (retiredCount && retire.retireAfter && owner.m_completedValue >= retire.retireAfter) {
+        DropRetired();
+    }
+    return Ok();
 }
 
 void VulkanDevice::Impl::ReplaceChain(const Chain& replacement) {
     // MakeChain reserves room before it can retire the previous handle.
     // A second resize before reacquisition extends the same history.
+    bool dropOld = false;
+    uint64_t droppedId = 0;
+    (void)retire.CommitReplacement(replacement.chainId, replacement.count, dropOld, droppedId);
     if (HasPendingPresent(chain)) {
         retiredChains[retiredCount++] = chain;
     } else {
         Drop(chain);
     }
     chain = replacement;
-    retireAfter = 0;
+    retireAfter = retire.retireAfter;
 }
 
 Result<void> VulkanDevice::Impl::WaitPresents() {
-    if (!enhanced) {
-        // Drawing completion alone says nothing about the final WSI wait.
-        // The tracked submission also waited on a reacquired *presented*
-        // image of the successor chain. Only that proof can drain history.
-        if (retireAfter && owner.m_completedValue >= retireAfter) {
-            DropRetired();
-        }
+    auto r = ReapRetired(UsesPresentFences());
+    if (r.IsErr()) {
+        return r;
+    }
+    if (!UsesPresentFences()) {
         return Ok();
     }
     for (u32 i = 0; i < chain.count; ++i) {
         if (chain.pending[i]) {
-            auto r = Status(vkWaitForFences(device, 1, &chain.presented[i], VK_TRUE, kTimeout), "present fence");
+            r = Status(vkWaitForFences(device, 1, &chain.presented[i], VK_TRUE, kTimeout), "present fence");
             if (r.IsErr()) {
                 return r;
             }
@@ -50,6 +528,7 @@ Result<void> VulkanDevice::Impl::WaitPresents() {
                 return r;
             }
             chain.pending[i] = false;
+            retire.OnActivePresentFenceSignaled(i);
         }
     }
     return Ok();
@@ -57,13 +536,36 @@ Result<void> VulkanDevice::Impl::WaitPresents() {
 
 Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired, Extent2D size, bool useVsync) {
     if (surfaceLost || surface.State() == SurfaceState::Lost) {
+        retire.surfaceLost = true;
         return Fail("lost surface", ErrorCode::SurfaceLost);
     }
-    if (retiredCount >= kImages && HasPendingPresent(chain)) {
+    auto r = ReapRetired(false);
+    if (r.IsErr()) {
+        return r;
+    }
+    if (!retire.CanBeginCreateChain() && UsesPresentFences()) {
+        r = ReapRetired(true);
+        if (r.IsErr()) {
+            return r;
+        }
+    }
+    if (!retire.CanBeginCreateChain() || (retiredCount >= kImages && HasPendingPresent(chain))) {
         return Fail("pending swapchain retirement limit", ErrorCode::OutOfCapacity);
     }
+    // RFC-0017 section 3: surface/swapchain rebuild must re-verify queue present support.
+    VkBool32 canPresent = VK_FALSE;
+    r = Status(vkGetPhysicalDeviceSurfaceSupportKHR(gpu, family, nativeSurface, &canPresent),
+               "reverify surface present support");
+    if (r.IsErr()) {
+        return r;
+    }
+    if (canPresent != VK_TRUE) {
+        surfaceLost = true;
+        retire.surfaceLost = true;
+        return Fail("queue family lost surface present support", ErrorCode::SurfaceLost);
+    }
     VkSurfaceCapabilitiesKHR caps{};
-    auto r = Status(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, nativeSurface, &caps), "surface capabilities");
+    r = Status(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, nativeSurface, &caps), "surface capabilities");
     if (r.IsErr()) {
         return r;
     }
@@ -152,7 +654,8 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
         VkCompositeAlphaFlagBitsKHR(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1u));
     // A replacement attempt retires oldSwapchain even when creation fails.
     // A retry must not supply that retired handle a second time.
-    ci.oldSwapchain = chain.retired ? VK_NULL_HANDLE : chain.handle;
+    const uint64_t oldId = retire.PrepareOldSwapchainId();
+    ci.oldSwapchain = (oldId && !chain.retired) ? chain.handle : VK_NULL_HANDLE;
     chain.retired = chain.handle != VK_NULL_HANDLE;
     if (chain.handle) {
         obsolete = true;
@@ -161,6 +664,7 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
     if (r.IsErr()) {
         return r;
     }
+    c.chainId = ++nextChainId;
     c.format = format;
     c.count = kImages;
     const auto images = vkGetSwapchainImagesKHR(device, c.handle, &c.count, c.images);
@@ -178,7 +682,7 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
         if (r.IsErr()) {
             return r;
         }
-        if (enhanced) {
+        if (UsesPresentFences()) {
             r = Status(vkCreateFence(device, &fence, nullptr, &c.presented[i]), "present fence");
             if (r.IsErr()) {
                 return r;
@@ -207,6 +711,10 @@ Result<SwapchainHandle> VulkanDevice::CreateSwapchain(const SwapchainDesc& d) {
     if (r.IsErr()) {
         return Result<SwapchainHandle>::Failure(r.GetError());
     }
+    r = p.WaitPresents();
+    if (r.IsErr()) {
+        return Result<SwapchainHandle>::Failure(r.GetError());
+    }
     r = p.MakeChain(c, d.format, d.imageCount, size, d.vsync);
     if (r.IsErr()) {
         p.Drop(c);
@@ -222,6 +730,7 @@ Result<SwapchainHandle> VulkanDevice::CreateSwapchain(const SwapchainDesc& d) {
         return result;
     }
     p.ReplaceChain(c);
+    p.desiredImages = d.imageCount;
     p.vsync = d.vsync;
     p.swapchain = result.Value();
     p.obsolete = p.paused = false;
@@ -240,7 +749,10 @@ Result<void> VulkanDevice::DestroySwapchain(SwapchainHandle h) {
     if (r.IsOk()) {
         // With no presentation fences, retain the last native chain until
         // replacement (as oldSwapchain) or final device teardown.
-        if (!HasPendingPresent(m_impl->chain)) {
+        bool dropActive = false;
+        uint64_t droppedId = 0;
+        m_impl->retire.OnDestroySwapchain(dropActive, droppedId);
+        if (dropActive && !HasPendingPresent(m_impl->chain)) {
             m_impl->Drop(m_impl->chain);
         }
         m_impl->swapchain = {};
@@ -263,14 +775,16 @@ Result<void> VulkanDevice::ReconfigureSwapchain(SwapchainHandle h, u32 width, u3
     }
     if (!width || !height) {
         p.paused = true;
+        p.retire.paused = true;
         return Ok();
     }
     r = WaitIdle();
     if (r.IsErr()) {
         return r;
     }
+    const u32 desired = p.desiredImages ? p.desiredImages : p.chain.count;
     Chain next{};
-    r = p.MakeChain(next, s->format, p.chain.count, {width, height}, p.vsync);
+    r = p.MakeChain(next, s->format, desired, {width, height}, p.vsync);
     if (r.IsErr()) {
         p.Drop(next);
         return r;
@@ -312,6 +826,7 @@ Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
         return Fail<SwapchainImage>("stale swapchain", code);
     }
     if (p.surfaceLost || p.surface.State() == SurfaceState::Lost) {
+        p.retire.surfaceLost = true;
         return Fail<SwapchainImage>("surface lost", ErrorCode::SurfaceLost);
     }
     auto size = p.surface.Extent();
@@ -324,8 +839,9 @@ Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
     if (r.IsErr()) {
         return Result<SwapchainImage>::Failure(r.GetError());
     }
-    if (p.retireAfter && m_completedValue >= p.retireAfter) {
-        p.DropRetired();
+    r = p.ReapRetired(false);
+    if (r.IsErr()) {
+        return Result<SwapchainImage>::Failure(r.GetError());
     }
     u32 i = 0;
     VkResult acquired = p.failAcquire
@@ -334,14 +850,23 @@ Result<SwapchainImage> VulkanDevice::AcquireNextImage(SwapchainHandle h) {
     p.failAcquire = false;
     // Android can report suboptimal continuously during compositor rotation.
     // Continue until a SurfaceView change or OUT_OF_DATE invalidates the chain.
-#if !defined(__ANDROID__)
-    if (acquired == VK_SUBOPTIMAL_KHR) {
-        p.obsolete = true;
-    }
+#if defined(__ANDROID__)
+    constexpr bool kIsAndroidPlatform = true;
+#else
+    constexpr bool kIsAndroidPlatform = false;
 #endif
     if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
         return Result<SwapchainImage>::Failure(p.Status(acquired, "acquire").GetError());
     }
+    if (i >= p.chain.count || i >= s->textures.Size() || i >= s->views.Size()) {
+        p.obsolete = true;
+        p.retire.obsolete = true;
+        return Fail<SwapchainImage>("acquire returned out-of-range image index", ErrorCode::InternalError);
+    }
+    if (!p.retire.OnAcquireSuccess(i, kIsAndroidPlatform, acquired == VK_SUBOPTIMAL_KHR)) {
+        return Fail<SwapchainImage>("acquire state mismatch", ErrorCode::InvalidState);
+    }
+    p.obsolete = p.retire.obsolete;
     // Both submit paths wait on f.acquired before signalling ready[i].
     // Frame-slot completion protects f.acquired; only reacquiring image i
     // and consuming its wait protects the corresponding ready semaphore.
@@ -354,12 +879,14 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
     if (IsLost()) {
         return Fail("device lost", ErrorCode::DeviceLost);
     }
-    if (!m_impl || !m_impl->presentValue || m_impl->presentValue != token.value) {
+    if (!m_impl || !m_impl->presentValue || m_impl->presentValue != token.value || !token.IsValid() ||
+        token.epoch != m_epoch) {
         return Fail("present needs current submit");
     }
     Impl& p = *m_impl;
     const u32 i = image.imageIndex;
-    if (!p.current.valid || i != p.current.imageIndex || i >= p.chain.count) {
+    if (!p.current.valid || !image.valid || image.epoch != m_epoch || i != p.current.imageIndex ||
+        image.texture != p.current.texture || image.view != p.current.view || i >= p.chain.count) {
         return Fail("present image does not match acquire", ErrorCode::InvalidHandle);
     }
     auto* target = p.Find(ResourceKind::Texture, p.current.texture.value);
@@ -367,8 +894,8 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
         return Fail("missing swapchain image or exhausted submit counter", ErrorCode::InvalidState);
     }
     // Recycle a maintenance1 fence only after its last signal. Doing this
-    // here leaves a retryable acquisition and submission on timeout.
-    if (p.enhanced && p.chain.pending[i]) {
+    // after validating image/token epoch leaves stale-generation calls side-effect free.
+    if (p.UsesPresentFences() && p.chain.pending[i]) {
         auto waited = p.Status(vkWaitForFences(p.device, 1, &p.chain.presented[i], VK_TRUE, kTimeout),
                                "previous present");
         if (waited.IsErr()) {
@@ -379,6 +906,7 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
             return waited;
         }
         p.chain.pending[i] = false;
+        p.retire.OnActivePresentFenceSignaled(i);
     }
     auto r = DeviceBase::Present(h, image, token);
     if (r.IsErr()) {
@@ -399,6 +927,7 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
     if (r.IsErr()) {
         // DeviceBase consumed the image, so a failed final submit invalidates
         // this chain. Never present an unsignalled semaphore or reuse the image.
+        p.retire.OnPresentSubmitFailed();
         p.obsolete = true;
         p.current = {};
         p.presentValue = 0;
@@ -406,14 +935,10 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
     }
     target->beforePresent = logical;
     m_lastSubmittedToken = {++m_lastSubmittedValue, m_epoch};
-    if (!p.enhanced && p.retiredCount && !p.retireAfter && p.chain.pending[i]) {
-        // The next completed submit for this re-acquired image proves that
-        // a presentation on the replacement chain has finished.
-        p.retireAfter = token.value;
-    }
+    p.retireAfter = p.retire.retireAfter;
     auto pi = Info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
     VkSwapchainPresentFenceInfoEXT fence{};
-    if (p.enhanced) {
+    if (p.UsesPresentFences()) {
         fence.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
         fence.swapchainCount = 1;
         fence.pFences = &p.chain.presented[i];
@@ -427,21 +952,31 @@ Result<void> VulkanDevice::Present(SwapchainHandle h, const SwapchainImage& imag
     VkResult result = vkQueuePresentKHR(p.queue, &pi);
     p.current = {};
     p.presentValue = 0;
-    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-        p.chain.pending[i] = true;
-        ++p.log.presents;
-#if !defined(__ANDROID__)
-        if (result == VK_SUBOPTIMAL_KHR) {
-            p.obsolete = true;
-        }
+#if defined(__ANDROID__)
+    constexpr bool kIsAndroidPresent = true;
+#else
+    constexpr bool kIsAndroidPresent = false;
 #endif
-        return Ok();
+    PresentOutcome outcome = PresentOutcome::AllocationFailed;
+    if (result == VK_SUCCESS) {
+        outcome = PresentOutcome::Success;
+    } else if (result == VK_SUBOPTIMAL_KHR) {
+        outcome = PresentOutcome::Suboptimal;
+    } else if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+        outcome = PresentOutcome::OutOfDate;
+    } else if (result == VK_ERROR_SURFACE_LOST_KHR) {
+        outcome = PresentOutcome::SurfaceLost;
+    } else if (result == VK_ERROR_DEVICE_LOST) {
+        outcome = PresentOutcome::DeviceLost;
     }
-    p.obsolete = true;
-    // WSI may reject the presentation yet still enqueue the semaphore wait.
-    // Allocation failure, in contrast, does not enqueue any operations.
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
-        p.chain.pending[i] = true;
+    p.retire.OnPresentResult(i, outcome, kIsAndroidPresent);
+    p.chain.pending[i] = p.retire.active.pending[i];
+    p.chain.presentedOk[i] = p.retire.active.presentedOk[i];
+    p.obsolete = p.retire.obsolete;
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+        ++p.log.presents;
+        return Ok();
     }
     return p.Status(result, "present");
 }
+#endif // NOVA_VULKAN_SWAPCHAIN_POLICY_ONLY
