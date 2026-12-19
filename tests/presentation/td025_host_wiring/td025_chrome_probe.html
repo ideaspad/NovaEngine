@@ -1,0 +1,178 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<iframe src="index.html" title="TD-025 + TD-018 Compiled WebGL2 Package" width="640" height="384"></iframe>
+<img hidden src="/wait" alt="">
+<pre></pre>
+<script>
+'use strict';
+const frame = document.querySelector('iframe');
+const next = () => new Promise(resolve => setTimeout(resolve, 30));
+function expect(condition, message) {
+  if (!condition) throw Error(message);
+}
+
+async function check() {
+  const tBootStart = performance.now();
+  const game = frame.contentWindow;
+  while (!game.__novaRuntime2DReady) await next();
+  const ready = await game.__novaRuntime2DReady;
+  const bootMs = performance.now() - tBootStart;
+  expect(ready.ok, 'cold start failed: ' + JSON.stringify(ready));
+  const api = game.__novaRuntime2D;
+  api.stopLoop();
+  const doc = game.document;
+  const canvas = doc.getElementById('nova-canvas');
+  const gl = canvas.getContext('webgl2');
+  expect(!canvas.hidden && gl instanceof game.WebGL2RenderingContext, 'missing WebGL2 canvas');
+
+  // 1. TD-025: Verify cold start automatically mounted build-manifest NPAC presentation catalog
+  //    and applied Spine/Compute switches with ZERO manual C++ test calls!
+  const presState = api.presentationState();
+  const snap0 = api.snapshot();
+  expect(presState && presState.catalogMounted === true, 'catalog not auto-mounted: ' + JSON.stringify(presState));
+  expect(snap0.presentation && snap0.presentation.initialized === true && snap0.presentation.catalogMounted === true,
+    'WASM runtime presentation catalog not mounted: ' + JSON.stringify(snap0.presentation));
+  expect(snap0.presentation.explicitEmptyCatalog === false && snap0.presentation.catalogRecordCount >= 1,
+    'expected populated catalog records: ' + JSON.stringify(snap0.presentation));
+  expect(snap0.presentation.materialActiveCount >= 2 && snap0.presentation.materialStaleCount === 0,
+    'expected >=2 auto-registered project materials at cold start: ' + JSON.stringify(snap0.presentation));
+  expect(snap0.presentation.computeEnabled === false && snap0.presentation.spineEnabled === false,
+    'unexpected Spine/Compute switches on WebGL2 common-subset: ' + JSON.stringify(snap0.presentation));
+
+  const nextFrame = () => new Promise(resolve => game.requestAnimationFrame(resolve));
+  async function stepOnce() {
+    await nextFrame();
+    let s = api.step();
+    for (let i = 0; i < 8 && (s.frameResultCode === 2 || s.awaitingFirstFrame); ++i) {
+      await nextFrame();
+      s = api.render();
+    }
+    expect(s.frameResultCode === 1 && !s.awaitingFirstFrame && s.webgl2.glError === 0, 'step failed: ' + JSON.stringify(s));
+    return s;
+  }
+
+  function toClient(x, y) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      clientX: rect.left + x * rect.width / canvas.width,
+      clientY: rect.top + y * rect.height / canvas.height,
+    };
+  }
+  function tapHudBox(name, pointerId = 1) {
+    const box = api.snapshot().hudLayout[name];
+    expect(box && box.width > 0 && box.height > 0, 'missing HUD box ' + name);
+    const pt = toClient(box.x + box.width / 2, box.y + box.height / 2);
+    for (const type of ['pointerdown', 'pointerup']) {
+      canvas.dispatchEvent(new game.PointerEvent(type, {
+        clientX: pt.clientX, clientY: pt.clientY, pointerId, button: 0, pointerType: 'mouse',
+        bubbles: true, cancelable: true,
+      }));
+    }
+  }
+
+  // Advance one action before context loss to confirm live gameplay & committed tick.
+  tapHudBox('actionBtn', 1);
+  const beforeLoss = await stepOnce();
+  expect(Math.round(beforeLoss.primaryActorX) === 140, 'pre-loss action failed: ' + JSON.stringify(beforeLoss));
+
+  // 2. TD-018: Real WEBGL_lose_context -> 1st rebuild failure (#nova-retry) -> 2nd failure (#nova-reload) ->
+  //    3rd click on #nova-retry succeeds -> committed ticks preserved -> first click after full frame works!
+  const loseExt = gl.getExtension('WEBGL_lose_context');
+  expect(Boolean(loseExt), 'missing WEBGL_lose_context extension in Chrome');
+  const statusEl = doc.getElementById('nova-status');
+  const rec0 = api.contextRecoveryState();
+  const waitCanvasEvent = type => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('timeout waiting for ' + type)), 5000);
+    canvas.addEventListener(type, () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+  const wrappedGetContext = canvas.getContext;
+  let failRestoreCount = 2;
+  canvas.getContext = function faultedGetContext(type, attrs) {
+    if (type === 'webgl2' && failRestoreCount > 0) {
+      --failRestoreCount;
+      return null;
+    }
+    return wrappedGetContext.call(canvas, type, attrs);
+  };
+  let recoveryMs = 0;
+  try {
+    const lostDone = waitCanvasEvent('webglcontextlost');
+    loseExt.loseContext();
+    await lostDone;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(api.contextRecoveryState().contextLost && statusEl.dataset.reason === 'context_lost', 'lost state mismatch');
+
+    const restoredDone = waitCanvasEvent('webglcontextrestored');
+    loseExt.restoreContext();
+    await restoredDone;
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // 1st rebuild failed: accessible #nova-retry visible, committed tick preserved.
+    const retry1 = doc.getElementById('nova-retry');
+    expect(retry1 && !retry1.disabled && retry1.getBoundingClientRect().height >= 44 &&
+      game.getComputedStyle(retry1).pointerEvents === 'auto' &&
+      retry1.getAttribute('aria-label') === 'Retry graphics recovery', '1st failure #nova-retry accessibility failed');
+    expect(!doc.getElementById('nova-reload'), '#nova-reload should appear only at persistent threshold');
+    expect(api.snapshot().simTick === beforeLoss.simTick, 'committed tick mutated on 1st rebuild failure');
+
+    // 2nd attempt via real DOM click fails -> persistent failure + #nova-reload visible.
+    retry1.click();
+    const retry2 = doc.getElementById('nova-retry');
+    const reloadBtn = doc.getElementById('nova-reload');
+    expect(retry2 && retry2 !== retry1 && reloadBtn && reloadBtn.getBoundingClientRect().height >= 44 &&
+      game.getComputedStyle(reloadBtn).pointerEvents === 'auto' &&
+      reloadBtn.getAttribute('aria-label') === 'Reload page', 'persistent #nova-reload accessibility failed');
+
+    // 3rd attempt via real DOM click succeeds.
+    const tRecStart = performance.now();
+    retry2.click();
+    if (api.snapshot().awaitingFirstFrame) {
+      await nextFrame();
+      api.render();
+    }
+    recoveryMs = performance.now() - tRecStart;
+
+    const snapOk = api.snapshot();
+    const recOk = api.contextRecoveryState();
+    expect(!recOk.contextLost && !recOk.deviceRebuildPending && !snapOk.awaitingFirstFrame &&
+      recOk.deviceGeneration === rec0.deviceGeneration + 1 &&
+      snapOk.simTick === beforeLoss.simTick &&
+      snapOk.presentation.catalogMounted === true &&
+      snapOk.presentation.materialActiveCount === snap0.presentation.materialActiveCount &&
+      snapOk.presentation.materialStaleCount === 0,
+      'recovery verification failed: ' + JSON.stringify({ recOk, snapOk }));
+    expect(statusEl.hidden && !doc.getElementById('nova-retry') && !doc.getElementById('nova-reload'),
+      'recovery UI not cleared');
+
+    // First click after full frame works cleanly!
+    tapHudBox('actionBtn', 2);
+    const afterClick = await stepOnce();
+    expect(Math.round(afterClick.primaryActorX) === 180, 'post-recovery first click failed: ' + JSON.stringify(afterClick));
+  } finally {
+    canvas.getContext = wrappedGetContext;
+  }
+
+  const shutdown = api.shutdown();
+  expect(shutdown.deviceClean && !shutdown.liveResources && !shutdown.pendingDeferred &&
+    shutdown.heap.activeCount === 0 && shutdown.heap.invalidDeallocations === 0,
+    'shutdown leak: ' + JSON.stringify(shutdown));
+
+  return {
+    passed: true,
+    bootMs: Number(bootMs.toFixed(2)),
+    recoveryMs: Number(recoveryMs.toFixed(2)),
+    catalogRecords: snap0.presentation.catalogRecordCount,
+    materialActiveCount: snap0.presentation.materialActiveCount,
+    deviceClean: shutdown.deviceClean,
+  };
+}
+
+check().then(result => {
+  document.body.dataset.result = 'pass';
+  fetch('/passed', { method: 'POST', body: JSON.stringify(result) });
+}).catch(error => {
+  document.querySelector('pre').textContent = String(error);
+  fetch('/failed', { method: 'POST', body: String(error) + '\n' + (error?.stack || '') });
+});
+</script>

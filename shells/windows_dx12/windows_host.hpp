@@ -16,6 +16,7 @@ struct GamePackage {
     bool (*ready)(runtime2d::Runtime2DApp&) noexcept;
     void (*shutdown)() noexcept;
     Error (*error)() noexcept;
+    StringView packageDir{};
 };
 
 [[nodiscard]] int RunWindowsGame(const GamePackage& package, bool validation = false) noexcept;

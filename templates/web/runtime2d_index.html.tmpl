@@ -54,6 +54,27 @@
     #nova-status[hidden] {
       display: none;
     }
+    #nova-retry, #nova-reload {
+      pointer-events: auto;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 8px 14px;
+      border: 1px solid #8fe5de;
+      border-radius: 6px;
+      background: #13314a;
+      color: #e9f5fa;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #nova-retry:focus-visible, #nova-reload:focus-visible {
+      outline: 2px solid #ffffff;
+      outline-offset: 2px;
+    }
+    #nova-retry[disabled], #nova-reload[disabled] {
+      opacity: 0.6;
+      cursor: wait;
+    }
   </style>
   <!-- NOVA_OVERLAY_BEGIN:html_head -->
   <meta name="nova-build-id" content="{{BUILD_ID}}">

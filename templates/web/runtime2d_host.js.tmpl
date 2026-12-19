@@ -1095,7 +1095,16 @@ async function readBytes(base, path, limit, signal) {
   const response = await fetch(new URL(path, base), {
     mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
   });
-  if (!response.ok || !response.body) throw failure('artifact_unavailable', path);
+  if (!response.ok) throw failure('artifact_unavailable', path);
+  if (!response.body) {
+    if (limit === 0) return new Uint8Array(0);
+    if (typeof response.arrayBuffer === 'function') {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (buf.length > limit) throw failure('size_limit_exceeded', path);
+      return buf;
+    }
+    throw failure('artifact_unavailable', path);
+  }
   const reader = response.body.getReader();
   const chunks = [];
   let size = 0;
@@ -1118,16 +1127,39 @@ async function readBytes(base, path, limit, signal) {
   return bytes;
 }
 
-function artifact(manifest, path, bundleId) {
+function artifact(manifest, path, bundleId, { allowZeroBytes = false } = {}) {
   if (!Array.isArray(manifest.artifacts)) throw failure('missing_artifacts');
   const entries = manifest.artifacts.filter(entry => entry?.path === path);
   const entry = entries[0];
+  const minSize = allowZeroBytes ? 0 : 1;
   if (entries.length !== 1 || entry.bundleId !== bundleId ||
-      !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes <= 0 ||
+      !Number.isSafeInteger(entry.sizeBytes) || entry.sizeBytes < minSize ||
       typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) {
     throw failure('invalid_artifact_record', path);
   }
   return entry;
+}
+
+function canonicalJsonString(value) {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (t === 'number') {
+    if (!Number.isFinite(value)) throw failure('invalid_manifest');
+    return JSON.stringify(value);
+  }
+  if (t === 'string') {
+    return JSON.stringify(value).replace(/[\u007f-\uffff]/g, ch =>
+      '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map(item => canonicalJsonString(item)).join(',') + ']';
+  }
+  if (t === 'object') {
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return '{' + keys.map(k => canonicalJsonString(k) + ':' + canonicalJsonString(value[k])).join(',') + '}';
+  }
+  return 'null';
 }
 
 async function sha256HexBytes(bytes) {
@@ -1357,6 +1389,341 @@ async function readProjectUiFiles(base, manifest, bundle, signal) {
   return files;
 }
 
+// TD-025: Resolve & SHA-256 verify build-manifest presentation catalog (NPAC v1 + payloads.nbl) at cold start.
+async function readPresentationCatalog(base, manifest, bundle, signal) {
+  const mCat = manifest?.presentationCatalog;
+  const bCat = bundle?.presentationCatalog;
+  if (mCat === undefined && bCat === undefined) return null;
+  if (!mCat || typeof mCat !== 'object' || Array.isArray(mCat) ||
+      !bCat || typeof bCat !== 'object' || Array.isArray(bCat) ||
+      canonicalJsonString(mCat) !== canonicalJsonString(bCat)) {
+    throw failure('presentation_catalog_mismatch');
+  }
+  if (mCat.protocolVersion !== 1 || typeof mCat.buildId !== 'string' || !mCat.buildId ||
+      typeof mCat.explicitEmpty !== 'boolean' || typeof mCat.spineEnabled !== 'boolean' ||
+      typeof mCat.computeEnabled !== 'boolean' ||
+      !Number.isSafeInteger(mCat.recordCount) || mCat.recordCount < 0 || mCat.recordCount > 16384 ||
+      !Number.isSafeInteger(mCat.rootCount) || mCat.rootCount < 0 || mCat.rootCount > mCat.recordCount ||
+      !Number.isSafeInteger(mCat.catalogBytes) || mCat.catalogBytes < 32 || mCat.catalogBytes > 32 * 1024 * 1024 ||
+      !Number.isSafeInteger(mCat.payloadBytes) || mCat.payloadBytes < 0 || mCat.payloadBytes > 64 * 1024 * 1024) {
+    throw failure('invalid_presentation_catalog');
+  }
+  if (mCat.computeEnabled && NOVA_WEB_HOST_CONFIG.gpuBackend === 'WebGL2') {
+    throw failure('compute_unsupported_backend');
+  }
+  if (mCat.explicitEmpty && (mCat.recordCount !== 0 || mCat.rootCount !== 0 || mCat.payloadBytes !== 0)) {
+    throw failure('invalid_presentation_catalog', 'explicit_empty_nonzero');
+  }
+  for (const field of ['manifestPath', 'catalogPath', 'payloadPath']) {
+    const rel = mCat[field];
+    if (typeof rel !== 'string' || !rel.startsWith('content/presentation/') ||
+        normalizeResVfsPath('res://' + rel) !== rel || /[%?#\u0000-\u001f\u007f]/.test(rel)) {
+      throw failure('invalid_presentation_catalog_path', field);
+    }
+  }
+  for (const field of ['manifestSha256', 'catalogSha256', 'payloadSha256']) {
+    if (typeof mCat[field] !== 'string' || !HEX64_RE.test(mCat[field])) {
+      throw failure('invalid_presentation_catalog', field);
+    }
+  }
+  const manifestArt = artifact(manifest, mCat.manifestPath, 'bootstrap');
+  if (manifestArt.sha256 !== mCat.manifestSha256 || manifestArt.sizeBytes > 4 * 1024 * 1024) {
+    throw failure('presentation_catalog_mismatch', mCat.manifestPath);
+  }
+  const catalogArt = artifact(manifest, mCat.catalogPath, 'bootstrap');
+  if (catalogArt.sha256 !== mCat.catalogSha256 || catalogArt.sizeBytes !== mCat.catalogBytes) {
+    throw failure('presentation_catalog_mismatch', mCat.catalogPath);
+  }
+  const payloadArt = artifact(manifest, mCat.payloadPath, 'bootstrap', { allowZeroBytes: mCat.explicitEmpty });
+  if (payloadArt.sha256 !== mCat.payloadSha256 || payloadArt.sizeBytes !== mCat.payloadBytes) {
+    throw failure('presentation_catalog_mismatch', mCat.payloadPath);
+  }
+
+  const presManifestObj = decodeJson(
+    await checkedBytes(base, manifestArt, signal),
+    'invalid_presentation_manifest'
+  );
+  if (!presManifestObj || typeof presManifestObj !== 'object' ||
+      presManifestObj.catalogProtocolVersion !== 1 ||
+      (presManifestObj.catalog && presManifestObj.catalog.sha256 !== mCat.catalogSha256) ||
+      (presManifestObj.payload && presManifestObj.payload.sha256 !== mCat.payloadSha256)) {
+    throw failure('invalid_presentation_manifest', mCat.manifestPath);
+  }
+  const catalogBytes = await checkedBytes(base, catalogArt, signal);
+  if (catalogBytes.length < 32 ||
+      catalogBytes[0] !== 0x4E || catalogBytes[1] !== 0x50 ||
+      catalogBytes[2] !== 0x41 || catalogBytes[3] !== 0x43) {
+    throw failure('invalid_presentation_catalog', 'bad_npac_magic');
+  }
+  const payloadBytes = await checkedBytes(base, payloadArt, signal);
+  return {
+    meta: mCat,
+    manifestJson: presManifestObj,
+    catalogBytes,
+    payloadBytes,
+    explicitEmpty: mCat.explicitEmpty,
+    spineEnabled: mCat.spineEnabled,
+    computeEnabled: mCat.computeEnabled,
+  };
+}
+
+// TD-025: Resolve & verify build-manifest Spine/Compute presentation profile / features switches at cold start.
+async function readPresentationProfile(manifest, bundle, presentationCatalog) {
+  const mProf = manifest?.presentationProfile;
+  const bProf = bundle?.presentationProfile;
+  const mFeat = manifest?.presentationFeatures;
+  const bFeat = bundle?.presentationFeatures;
+  const modeMap = { Auto: 0, CpuOnly: 1, ForceGpu: 2 };
+
+  let parsedFeat = null;
+  if (mFeat !== undefined || bFeat !== undefined) {
+    if (!mFeat || typeof mFeat !== 'object' || Array.isArray(mFeat) ||
+        !bFeat || typeof bFeat !== 'object' || Array.isArray(bFeat) ||
+        canonicalJsonString(mFeat) !== canonicalJsonString(bFeat)) {
+      throw failure('presentation_features_mismatch');
+    }
+    if (typeof mFeat.spineEnabled !== 'boolean' || typeof mFeat.computeEnabled !== 'boolean') {
+      throw failure('invalid_presentation_features');
+    }
+    const fReqMode = typeof mFeat.computeRequestedMode === 'string' ? mFeat.computeRequestedMode : 'Auto';
+    if (!(fReqMode in modeMap)) throw failure('invalid_presentation_features', 'compute_requested_mode');
+    if (mFeat.computeEnabled && NOVA_WEB_HOST_CONFIG.gpuBackend === 'WebGL2') {
+      throw failure('compute_unsupported_backend');
+    }
+    parsedFeat = {
+      spineEnabled: mFeat.spineEnabled,
+      computeEnabled: mFeat.computeEnabled,
+      spineRuntimeMode: typeof mFeat.spineRuntimeMode === 'string'
+        ? mFeat.spineRuntimeMode : (mFeat.spineEnabled ? 'MockPrivateBridge' : 'Disabled'),
+      computeRequestedMode: fReqMode,
+      computeRequestedModeCode: modeMap[fReqMode],
+      officialSpineVendorAdmitted: mFeat.officialSpineVendorAdmitted === true,
+    };
+  }
+
+  if (mProf === undefined && bProf === undefined) {
+    if (parsedFeat) {
+      if (presentationCatalog && presentationCatalog.spineEnabled && !parsedFeat.spineEnabled) {
+        throw failure('presentation_features_mismatch', 'spine_switch_mismatch');
+      }
+      return {
+        present: true,
+        profileTier: parsedFeat.computeEnabled ? 'enhanced' : 'common-subset',
+        spineEnabled: parsedFeat.spineEnabled,
+        spineRequired: false,
+        spineRuntimeMode: parsedFeat.spineRuntimeMode,
+        computeEnabled: parsedFeat.computeEnabled,
+        computeRequestedMode: parsedFeat.computeRequestedMode,
+        computeRequestedModeCode: parsedFeat.computeRequestedModeCode,
+        computeDrawMode: 'None',
+        summarySha256: '',
+      };
+    }
+    return {
+      present: false,
+      profileTier: 'common-subset',
+      spineEnabled: Boolean(presentationCatalog?.spineEnabled),
+      spineRequired: false,
+      spineRuntimeMode: presentationCatalog?.spineEnabled ? 'MockPrivateBridge' : 'Disabled',
+      computeEnabled: false,
+      computeRequestedMode: 'Auto',
+      computeRequestedModeCode: 0,
+      computeDrawMode: 'None',
+      summarySha256: '',
+    };
+  }
+  if (!mProf || typeof mProf !== 'object' || Array.isArray(mProf) ||
+      !bProf || typeof bProf !== 'object' || Array.isArray(bProf) ||
+      canonicalJsonString(mProf) !== canonicalJsonString(bProf)) {
+    throw failure('presentation_profile_mismatch');
+  }
+  if (mProf.schemaVersion !== 1 ||
+      (mProf.profileTier !== 'common-subset' && mProf.profileTier !== 'enhanced') ||
+      mProf.target !== manifest.target || mProf.profile !== manifest.profile ||
+      mProf.gpuBackend !== NOVA_WEB_HOST_CONFIG.gpuBackend ||
+      typeof mProf.summarySha256 !== 'string' || !HEX64_RE.test(mProf.summarySha256)) {
+    throw failure('invalid_presentation_profile');
+  }
+  const coreCopy = {};
+  for (const [k, v] of Object.entries(mProf)) {
+    if (k !== 'summarySha256') coreCopy[k] = v;
+  }
+  const expectedSha = await sha256HexBytes(new TextEncoder().encode(canonicalJsonString(coreCopy)));
+  if (expectedSha !== mProf.summarySha256) {
+    throw failure('presentation_profile_digest_mismatch');
+  }
+  const comp = mProf.compute;
+  const spine = mProf.spine;
+  if (!comp || typeof comp !== 'object' || !spine || typeof spine !== 'object') {
+    throw failure('invalid_presentation_profile');
+  }
+  if (!(comp.requestedMode in modeMap)) {
+    throw failure('invalid_presentation_profile', 'compute_requested_mode');
+  }
+  const compEnabled = comp.enabled === true;
+  if (compEnabled) {
+    if (mProf.profileTier !== 'enhanced') throw failure('compute_requires_enhanced');
+    if (NOVA_WEB_HOST_CONFIG.gpuBackend === 'WebGL2') throw failure('compute_unsupported_backend');
+  } else {
+    if (comp.liveComputeHardwareVerified === true) throw failure('compute_spoof_rejected');
+    if (comp.requestedMode === 'ForceGpu' && comp.requiresStatefulGroups === true) {
+      const fbs = Array.isArray(mProf.fallbackAssets) ? mProf.fallbackAssets : [];
+      const hasAnalyticFb = fbs.some(fb => fb && fb.allowSwitch === true && fb.supportsAnalyticGpu === true);
+      if (!hasAnalyticFb) throw failure('force_gpu_compute_unavailable');
+    }
+  }
+  if (comp.liveComputeHardwareVerified === true && comp.requestedMode === 'CpuOnly') {
+    throw failure('compute_spoof_rejected');
+  }
+  const spineEnabled = spine.enabled === true;
+  if (spine.required === true && !spineEnabled) throw failure('spine_unavailable');
+  if (spine.claimOfficialVendorV15Pass === true && spine.officialVendorAdmitted !== true) {
+    throw failure('spine_vendor_spoof');
+  }
+  if (presentationCatalog && presentationCatalog.spineEnabled && !spineEnabled) {
+    throw failure('presentation_profile_mismatch', 'spine_switch_mismatch');
+  }
+  if (parsedFeat && (parsedFeat.spineEnabled !== spineEnabled || parsedFeat.computeEnabled !== compEnabled)) {
+    throw failure('presentation_features_mismatch');
+  }
+  return {
+    present: true,
+    profileTier: mProf.profileTier,
+    spineEnabled,
+    spineRequired: spine.required === true,
+    spineRuntimeMode: typeof spine.runtimeMode === 'string' ? spine.runtimeMode : (spineEnabled ? 'MockPrivateBridge' : 'Disabled'),
+    computeEnabled: compEnabled,
+    computeRequestedMode: comp.requestedMode,
+    computeRequestedModeCode: modeMap[comp.requestedMode],
+    computeDrawMode: typeof comp.drawMode === 'string' ? comp.drawMode : 'None',
+    summarySha256: mProf.summarySha256,
+  };
+}
+
+function inferMaterialBlendCodeFromPipeline(pl, fallbackBlend) {
+  if (typeof fallbackBlend === 'number' && Number.isInteger(fallbackBlend) && fallbackBlend >= 0 && fallbackBlend <= 4) {
+    return fallbackBlend;
+  }
+  const blendNameMap = {
+    Alpha: 0, Opaque: 1, Additive: 2, PremultipliedAlpha: 3, Multiply: 4,
+    alpha: 0, opaque: 1, additive: 2, premultiplied_alpha: 3, premultiplied: 3, multiply: 4,
+  };
+  if (typeof fallbackBlend === 'string' && fallbackBlend in blendNameMap) {
+    return blendNameMap[fallbackBlend];
+  }
+  const ct = Array.isArray(pl?.colorTargets) ? pl.colorTargets[0] : null;
+  const bl = ct?.blend;
+  if (!bl || bl.enabled === false) return 1; // Opaque
+  const src = String(bl.srcColor || bl.color?.srcFactor || '');
+  const dst = String(bl.dstColor || bl.color?.dstFactor || '');
+  if (src === 'One' && dst === 'One') return 2; // Additive
+  if (src === 'One' && dst === 'OneMinusSrcAlpha') return 3; // PremultipliedAlpha
+  if (src === 'DstColor' || src === 'DestColor') return 4; // Multiply
+  return 0; // Alpha
+}
+
+function inferMaterialIsMeshFromPipeline(pl, fallbackIsMesh) {
+  if (typeof fallbackIsMesh === 'boolean') return fallbackIsMesh;
+  const vbs = Array.isArray(pl?.vertexLayout?.buffers) ? pl.vertexLayout.buffers : [];
+  return vbs.some(vb => vb && vb.slot === 0 && vb.stride === 20 && vb.stepMode !== 'instance');
+}
+
+// TD-025 / TD-019: Validate project material descriptors against manifest, bootstrap.pak, and pso_prewarm.json.
+function readProjectShaderMaterials(manifest, bundle, shaderPackage) {
+  const mList = manifest?.projectShaderMaterials;
+  const bList = bundle?.projectShaderMaterials;
+  if ((!mList || (Array.isArray(mList) && mList.length === 0)) &&
+      (!bList || (Array.isArray(bList) && bList.length === 0))) {
+    return [];
+  }
+  if (!Array.isArray(mList) || !Array.isArray(bList) ||
+      canonicalJsonString(mList) !== canonicalJsonString(bList)) {
+    throw failure('project_materials_mismatch');
+  }
+  if (mList.length > 128) {
+    throw failure('invalid_project_materials', 'too_many_materials');
+  }
+  let prewarmDoc = null;
+  let stagesByKey = null;
+  let programsByKey = null;
+  let pipelinesByKey = null;
+  if (shaderPackage?.json) {
+    prewarmDoc = decodeJson(shaderPackage.json, 'invalid_shader_manifest');
+    stagesByKey = new Map((prewarmDoc.stages || []).map(st => [st.variantKey, st]));
+    programsByKey = new Map((prewarmDoc.programs || []).map(pr => [pr.programKey, pr]));
+    pipelinesByKey = new Map((prewarmDoc.pipelines || []).map(pl => [pl.pipelineKey, pl]));
+  }
+  const seenSlots = new Map();
+  const seenKeys = new Set();
+  const enc = new TextEncoder();
+  const resolved = [];
+  for (let i = 0; i < mList.length; ++i) {
+    const row = mList[i];
+    if (!row || typeof row !== 'object') throw failure('invalid_project_materials', 'row_' + i);
+    const matId = row.materialId;
+    const passId = row.passId;
+    if (typeof matId !== 'string' || !matId || matId.startsWith('Runtime2D.') || enc.encode(matId).length >= 64 ||
+        typeof passId !== 'string' || !passId || enc.encode(passId).length >= 32) {
+      throw failure('invalid_project_materials', String(matId || ('row_' + i)));
+    }
+    const vsSha = row.vsLayoutSha256;
+    const fsSha = row.fsLayoutSha256;
+    const matSha = row.materialLayoutSha256;
+    const vtxSha = typeof row.vertexLayoutSha256 === 'string' ? row.vertexLayoutSha256 : '';
+    if (typeof vsSha !== 'string' || !HEX64_RE.test(vsSha) || /^0+$/.test(vsSha) ||
+        typeof fsSha !== 'string' || !HEX64_RE.test(fsSha) || /^0+$/.test(fsSha) ||
+        typeof matSha !== 'string' || !HEX64_RE.test(matSha) || /^0+$/.test(matSha) ||
+        (vtxSha && (!HEX64_RE.test(vtxSha) || /^0+$/.test(vtxSha)))) {
+      throw failure('project_material_layout_mismatch', matId);
+    }
+    let pl = null;
+    if (pipelinesByKey) {
+      pl = pipelinesByKey.get(row.pipelineKey);
+      const pr = pl ? programsByKey.get(pl.programKey) : null;
+      const vs = pr ? stagesByKey.get(pr.vs) : null;
+      const fs = pr ? stagesByKey.get(pr.fs) : null;
+      if (!pl || !pr || !vs || !fs ||
+          row.programKey !== pr.programKey ||
+          row.vsVariantKey !== pr.vs || row.fsVariantKey !== pr.fs ||
+          vs.layoutSha256 !== vsSha || fs.layoutSha256 !== fsSha) {
+        throw failure('project_material_layout_mismatch', matId);
+      }
+    }
+    const slotId = Number.isInteger(row.materialSlotId) ? row.materialSlotId : (i + 1);
+    if (!Number.isInteger(slotId) || slotId <= 0 || slotId > 128) {
+      throw failure('invalid_project_materials', 'slot_' + slotId);
+    }
+    const dedupKey = `${matId}|${passId}|${row.orientation || 'Direct'}|${row.slotCount || 4}|${row.sceneId || ''}`;
+    if (seenKeys.has(dedupKey)) {
+      throw failure('invalid_project_materials', 'duplicate_' + matId);
+    }
+    seenKeys.add(dedupKey);
+    const pairKey = `${matId}|${passId}`;
+    const priorSlot = seenSlots.get(slotId);
+    if (priorSlot !== undefined) {
+      if (priorSlot !== pairKey) {
+        throw failure('invalid_project_materials', 'slot_collision_' + slotId);
+      }
+      continue;
+    }
+    seenSlots.set(slotId, pairKey);
+    resolved.push({
+      materialSlotId: slotId,
+      materialId: matId,
+      passId,
+      pipelineKey: row.pipelineKey || '',
+      blendModeCode: inferMaterialBlendCodeFromPipeline(pl, row.blendMode),
+      isMesh: inferMaterialIsMeshFromPipeline(pl, row.isMesh),
+      vsLayoutSha256: vsSha,
+      fsLayoutSha256: fsSha,
+      materialLayoutSha256: matSha,
+      vertexLayoutSha256: vtxSha,
+      checkVertexLayout: Boolean(vtxSha),
+    });
+  }
+  return resolved;
+}
+
 async function bootWebHost(base) {
   if (!globalThis.crypto?.subtle) return failure('secure_context_required');
   if (!globalThis.WebAssembly) return failure('wasm_unavailable');
@@ -1433,6 +1800,9 @@ async function bootWebHost(base) {
 
     const shaderPackage = NOVA_WEB_EXECUTABLE
       ? await readShaderPackage(base, manifest, bundle, controller.signal) : null;
+    const presentationCatalog = await readPresentationCatalog(base, manifest, bundle, controller.signal);
+    const presentationProfile = await readPresentationProfile(manifest, bundle, presentationCatalog);
+    const projectShaderMaterials = readProjectShaderMaterials(manifest, bundle, shaderPackage);
     const projectAtlas = await readProjectAtlas(base, manifest, bundle, controller.signal);
     const scriptUtf8 = scriptArt
       ? decodeUtf8(await checkedBytes(base, scriptArt, controller.signal), 'invalid_script_utf8')
@@ -1482,6 +1852,9 @@ async function bootWebHost(base) {
       manifest,
       bundle,
       shaderPackage,
+      presentationCatalog,
+      presentationProfile,
+      projectShaderMaterials,
       wasmBytes,
       scriptUtf8,
       rmlUtf8,
@@ -1532,6 +1905,7 @@ async function startRuntime2D(options) {
 
 async function prepareRuntime2D({
   base, manifest, bundle, wasmBytes, shaderPackage,
+  presentationCatalog = null, presentationProfile = null, projectShaderMaterials = [],
   projectAtlas = [], projectUiFiles = [],
   scriptUtf8, rmlUtf8, rcssUtf8, zhHansUtf8, enUsUtf8, zhHantUtf8, spritePngBytes, vfxJsonBytes, vfxJsonUtf8, signal,
   activeSessionRegistry: injectedSessionRegistry,
@@ -1908,6 +2282,100 @@ async function prepareRuntime2D({
   if (!initOk) {
     const detail = mod.UTF8ToString(mod._nova_r2d_last_error());
     return failure('game_init_failed', detail);
+  }
+
+  // TD-025 formal cold-start wiring: automatically apply build-manifest Spine/Compute profile switches,
+  // mount the verified NPAC presentation catalog, and register project material pipelines before first frame.
+  const coldStartPresentation = {
+    profileConfigured: false,
+    catalogMounted: false,
+    explicitEmptyCatalog: Boolean(presentationCatalog?.explicitEmpty),
+    catalogRecordCount: presentationCatalog?.meta?.recordCount || 0,
+    registeredMaterials: 0,
+    spineEnabled: Boolean(presentationProfile?.spineEnabled || presentationCatalog?.spineEnabled),
+    computeEnabled: Boolean(presentationProfile?.computeEnabled || presentationCatalog?.computeEnabled),
+    computeRequestedMode: presentationProfile?.computeRequestedMode || 'Auto',
+  };
+  const needsPresentationConfig = Boolean(presentationProfile?.present || presentationCatalog);
+  if (needsPresentationConfig) {
+    if (typeof mod._nova_r2d_configure_presentation !== 'function') {
+      return failure('presentation_config_failed', 'missing _nova_r2d_configure_presentation export');
+    }
+    const cfgOk = mod._nova_r2d_configure_presentation(
+      coldStartPresentation.spineEnabled ? 1 : 0,
+      coldStartPresentation.computeEnabled ? 1 : 0,
+      (presentationProfile?.computeRequestedModeCode ?? 0) | 0,
+      coldStartPresentation.explicitEmptyCatalog ? 1 : 0
+    );
+    if (!cfgOk) {
+      return failure('presentation_config_failed', mod.UTF8ToString(mod._nova_r2d_last_error()));
+    }
+    coldStartPresentation.profileConfigured = true;
+  }
+  if (presentationCatalog) {
+    if (typeof mod._nova_r2d_mount_presentation_catalog !== 'function') {
+      return failure('presentation_catalog_mount_failed', 'missing _nova_r2d_mount_presentation_catalog export');
+    }
+    const catAllocs = {};
+    let mountOk = 0;
+    try {
+      catAllocs.cat = presentationCatalog.catalogBytes?.byteLength
+        ? allocShaderBytes(mod, presentationCatalog.catalogBytes) : { ptr: 0, len: 0 };
+      catAllocs.pay = presentationCatalog.payloadBytes?.byteLength
+        ? allocShaderBytes(mod, presentationCatalog.payloadBytes) : { ptr: 0, len: 0 };
+      catAllocs.apiSha = allocUtf8(mod, manifest?.apiSchemaSha256 || '');
+      catAllocs.shaderSha = allocUtf8(mod, manifest?.prewarmManifest?.sha256 || '');
+      catAllocs.opSha = allocUtf8(mod, '');
+      mountOk = mod._nova_r2d_mount_presentation_catalog(
+        catAllocs.cat.ptr, catAllocs.cat.len,
+        catAllocs.pay.ptr, catAllocs.pay.len,
+        presentationCatalog.explicitEmpty ? 1 : 0,
+        coldStartPresentation.spineEnabled ? 1 : 0,
+        catAllocs.apiSha.ptr, catAllocs.shaderSha.ptr, catAllocs.opSha.ptr
+      );
+    } finally {
+      for (const a of Object.values(catAllocs)) {
+        if (a && a.ptr) mod._free(a.ptr);
+      }
+    }
+    if (!mountOk) {
+      return failure('presentation_catalog_mount_failed', mod.UTF8ToString(mod._nova_r2d_last_error()));
+    }
+    coldStartPresentation.catalogMounted = true;
+  }
+  if (Array.isArray(projectShaderMaterials) && projectShaderMaterials.length > 0) {
+    if (typeof mod._nova_r2d_register_project_material !== 'function') {
+      return failure('project_material_register_failed', 'missing _nova_r2d_register_project_material export');
+    }
+    for (const mat of projectShaderMaterials) {
+      const mAllocs = {};
+      let regOk = 0;
+      try {
+        mAllocs.matId = allocUtf8(mod, mat.materialId);
+        mAllocs.passId = allocUtf8(mod, mat.passId);
+        mAllocs.vsSha = allocUtf8(mod, mat.vsLayoutSha256);
+        mAllocs.fsSha = allocUtf8(mod, mat.fsLayoutSha256);
+        mAllocs.matSha = allocUtf8(mod, mat.materialLayoutSha256);
+        mAllocs.vtxSha = allocUtf8(mod, mat.vertexLayoutSha256 || '');
+        regOk = mod._nova_r2d_register_project_material(
+          mat.materialSlotId >>> 0,
+          mat.blendModeCode | 0,
+          mat.isMesh ? 1 : 0,
+          mAllocs.matId.ptr, mAllocs.passId.ptr,
+          mAllocs.vsSha.ptr, mAllocs.fsSha.ptr, mAllocs.matSha.ptr, mAllocs.vtxSha.ptr,
+          mat.checkVertexLayout ? 1 : 0
+        );
+      } finally {
+        for (const a of Object.values(mAllocs)) {
+          if (a && a.ptr) mod._free(a.ptr);
+        }
+      }
+      if (!regOk) {
+        return failure('project_material_register_failed',
+          mat.materialId + ': ' + mod.UTF8ToString(mod._nova_r2d_last_error()));
+      }
+      ++coldStartPresentation.registeredMaterials;
+    }
   }
 
   const statusEl = document.getElementById('nova-status');
@@ -2982,6 +3450,7 @@ async function prepareRuntime2D({
     button.type = 'button';
     button.id = 'nova-retry';
     button.textContent = 'Retry graphics recovery';
+    button.setAttribute?.('aria-label', 'Retry graphics recovery');
     // The status overlay itself ignores pointers so gameplay remains accessible.
     button.style.pointerEvents = 'auto';
     button.style.minHeight = '44px';
@@ -3006,6 +3475,7 @@ async function prepareRuntime2D({
       reloadBtn.type = 'button';
       reloadBtn.id = 'nova-reload';
       reloadBtn.textContent = 'Reload page';
+      reloadBtn.setAttribute?.('aria-label', 'Reload page');
       reloadBtn.style.pointerEvents = 'auto';
       reloadBtn.style.minHeight = '44px';
       reloadBtn.style.marginInlineStart = '8px';
@@ -3424,6 +3894,13 @@ async function prepareRuntime2D({
     triggerContextRestore,
     retryContextRecovery,
     contextRecoveryState,
+    presentationState() {
+      const snap = getSnapshot();
+      return {
+        ...coldStartPresentation,
+        runtime: snap?.presentation || null,
+      };
+    },
     updateSurface,
     resize(w, h, nextDpr = 1.0) {
       return updateSurface(w, h, nextDpr, readSafeAreaInsets());
@@ -3479,6 +3956,10 @@ if (typeof module !== 'undefined' && module.exports) {
     createActiveSessionRegistry,
     createSessionCrashStore,
     startRuntime2D,
+    canonicalJsonString,
+    readPresentationCatalog,
+    readPresentationProfile,
+    readProjectShaderMaterials,
     verifyCapabilityAgreement,
     tryLoadDynamicScript,
     bootWebHost,

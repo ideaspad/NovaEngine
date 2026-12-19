@@ -4,6 +4,7 @@
 #include "key_codes.hpp"
 #include "runtime_app.hpp"
 #include "windows_device.hpp"
+#include "windows_manifest_wiring.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -62,6 +63,7 @@ struct Clock {
 struct Host {
     Clock clock{};
     Runtime2DApp app;
+    WindowsColdStartState coldStart{};
     ui::Win32GlyphRasterizer glyphs;
     wchar_t composition[1024]{};
     char utf8[3072]{};
@@ -332,6 +334,13 @@ void Report(const char* stage, const Error& error) noexcept {
         graphics.Close();
         return false;
     }
+    const auto reboundPres = RebindWindowsColdStartPresentation(host.app, host.coldStart, graphics.Device());
+    if (!reboundPres) {
+        Report("rebind_presentation", reboundPres.GetError());
+        host.app.OnDeviceLost();
+        graphics.Close();
+        return false;
+    }
     host.dirty = true;
     return true;
 }
@@ -377,6 +386,7 @@ void Report(const char* stage, const Error& error) noexcept {
         const auto token = host.app.LastSubmissionToken();
         const auto& stats = graphics.Diagnostics();
         const auto* input = host.app.Input();
+        const auto presTel = runtime2d::presentation::QueryRuntimePresentationTelemetry(host.app);
         const StringView top = host.app.TopUiWindowId();
         printf("NOVA_FRAME {\"top\":\"");
         for (size_t i = 0; i < top.Size(); ++i) {
@@ -386,13 +396,17 @@ void Report(const char* stage, const Error& error) noexcept {
                "\"before\":%llu,\"replay\":%d,\"surface\":%llu,\"width\":%u,\"height\":%u,\"dpi\":%u,"
                "\"key\":%u,\"held\":%d,\"down\":%u,\"up\":%u,\"wheel\":%u,\"focusLosses\":%u,"
                "\"busy\":%u,\"glyphs\":%llu,\"font\":%u,\"windows\":%u,\"uiDraws\":%u,"
-               "\"x\":%.6f,\"y\":%.6f,\"fatal\":%d,\"errors\":%u}\n",
+               "\"x\":%.6f,\"y\":%.6f,\"fatal\":%d,\"errors\":%u,"
+               "\"presCatalogMounted\":%d,\"presRecords\":%u,\"presMaterials\":%u,"
+               "\"presSpine\":%d,\"presCompute\":%d}\n",
                stats.presents, token.value, token.epoch, frame.lastRenderStats.drawCalls, frame.simTick,
                committed.simTick, replay, host.app.SurfaceVersion(), host.width, host.height, host.dpi, host.observedKey,
                input && input->IsKeyCurrentlyHeld(host.observedKey), host.buttonDowns, host.buttonUps, host.wheelEvents,
                host.focusLosses, host.busy, frame.uiGlyphsRasterized, frame.uiRasterizerBackend, frame.uiWindowStackDepth,
                frame.uiDrawCommands, static_cast<double>(frame.primaryActorX), static_cast<double>(frame.primaryActorY),
-               frame.hasFatalError, stats.errors);
+               frame.hasFatalError, stats.errors,
+               presTel.catalogMounted ? 1 : 0, presTel.catalogRecordCount, presTel.materialActiveCount,
+               host.coldStart.spineEnabled ? 1 : 0, host.coldStart.computeEnabled ? 1 : 0);
         fflush(stdout);
 #endif
         host.redraw = false;
@@ -537,6 +551,11 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
     if (!package.ready(host.app)) {
         Report("ready", package.error());
         return 16;
+    }
+    const auto wired = LoadAndWireWindowsPackagePresentation(host.app, package.packageDir, host.coldStart, allocator);
+    if (!wired) {
+        Report("presentation", wired.GetError());
+        return 17;
     }
     ShowWindow(window, SW_SHOW);
     host.Focus(GetFocus() == window);

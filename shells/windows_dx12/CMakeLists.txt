@@ -24,7 +24,7 @@ if(TARGET nova_ui)
 endif()
 
 if(TARGET nova_runtime_2d AND TARGET nova_ui)
-    target_sources(nova_windows_dx12_shell PRIVATE windows_host.cpp)
+    target_sources(nova_windows_dx12_shell PRIVATE windows_host.cpp windows_manifest_wiring.cpp)
     target_link_libraries(nova_windows_dx12_shell PRIVATE nova_runtime_2d nova_input imm32)
 endif()
 if(TARGET nova_native_package)
