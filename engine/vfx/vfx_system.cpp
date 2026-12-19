@@ -12,10 +12,17 @@ inline constexpr float kTwoPi = 6.28318530717958647692f;
 inline constexpr double kMaxExactFloatU64Boundary = 18446744073709551616.0; // 2^64
 inline constexpr double kFloat32ExactIntLimit = 16777216.0;                 // 2^24
 
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] inline Error MakeSystemError(ErrorCode code, const char*, const char*,
+                                           uint32_t position = 0u) noexcept {
+    return Error{code, StringView{}, StringView{}, position};
+}
+#else
 [[nodiscard]] Error MakeSystemError(ErrorCode code, const char* source, const char* message,
                                     uint32_t position = 0u) noexcept {
     return Error{code, StringView(source), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] float Clamp01(float v) noexcept {
     if (!(v > 0.0f)) {

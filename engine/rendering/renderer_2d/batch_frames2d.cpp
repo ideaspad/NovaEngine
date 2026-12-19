@@ -4,9 +4,15 @@ namespace nova::render {
 
 namespace {
 
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] inline Error FrameError(ErrorCode code, const char*) noexcept {
+    return Error{code, StringView{}, StringView{}};
+}
+#else
 [[nodiscard]] Error FrameError(ErrorCode code, const char* reason) noexcept {
     return Error{code, StringView("Renderer2D.BatchFrames2D"), StringView(reason)};
 }
+#endif
 
 } // namespace
 

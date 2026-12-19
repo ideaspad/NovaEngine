@@ -6,9 +6,15 @@ namespace nova::render {
 
 namespace {
 
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] inline Error MakeCanvasError(ErrorCode code, const char*, uint32_t position = 0u) noexcept {
+    return Error{code, StringView{}, StringView{}, position};
+}
+#else
 [[nodiscard]] Error MakeCanvasError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("Renderer2D.CanvasComposer"), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] Mat3 BuildScreenToNdc(float width, float height) noexcept {
     Mat3 m = Mat3::Identity();

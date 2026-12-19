@@ -1578,6 +1578,7 @@ void Runtime2DApp::Shutdown() noexcept {
 
             m_impl->batcher.Reset();
             m_impl->graphics.ResetState();
+            m_impl->ShutdownLivePresentation(true);
             m_impl->renderer.Shutdown();
             if (m_impl->device != nullptr && !m_impl->device->IsLost()) {
                 (void)m_impl->device->WaitIdle();

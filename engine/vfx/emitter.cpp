@@ -8,9 +8,15 @@ inline constexpr float kPi = 3.14159265358979323846f;
 inline constexpr float kTwoPi = 6.28318530717958647692f;
 inline constexpr float kHalfPi = 1.57079632679489661923f;
 
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] inline Error MakeCompileError(const char*, uint32_t position) noexcept {
+    return Error{ErrorCode::InvalidArgument, StringView{}, StringView{}, position};
+}
+#else
 [[nodiscard]] Error MakeCompileError(const char* message, uint32_t position) noexcept {
     return Error{ErrorCode::InvalidArgument, StringView("VFX.Compiler"), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] bool IsFiniteVec2(Vec2 v) noexcept { return IsFiniteFloat(v.x) && IsFiniteFloat(v.y); }
 [[nodiscard]] bool IsFiniteVec3(Vec3 v) noexcept {

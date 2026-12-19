@@ -2161,6 +2161,7 @@ Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentati
 
 void Runtime2DAppImpl::ShutdownLivePresentation(bool releaseGpuTextures) noexcept {
     presentation::UnbindAppMaterialRegistry(this);
+    presentation::UnbindAppMaterialRegistry(&renderer);
     if (livePresentation.bundle) {
         auto& b = *livePresentation.bundle;
         if (releaseGpuTextures && device != nullptr && !device->IsLost()) {

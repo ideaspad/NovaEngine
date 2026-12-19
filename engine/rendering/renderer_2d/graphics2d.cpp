@@ -7,9 +7,15 @@ namespace nova::render {
 
 namespace {
 
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] inline Error MakeGraphicsError(ErrorCode code, const char*, uint32_t position = 0u) noexcept {
+    return Error{code, StringView{}, StringView{}, position};
+}
+#else
 [[nodiscard]] Error MakeGraphicsError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("Renderer2D.Graphics2D"), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] float MinF(float a, float b) noexcept { return a < b ? a : b; }
 [[nodiscard]] float MaxF(float a, float b) noexcept { return a > b ? a : b; }

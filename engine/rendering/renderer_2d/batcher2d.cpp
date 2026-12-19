@@ -8,9 +8,15 @@ namespace nova::render {
 
 namespace {
 
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] inline Error MakeBatchError(ErrorCode code, const char*, uint32_t position = 0u) noexcept {
+    return Error{code, StringView{}, StringView{}, position};
+}
+#else
 [[nodiscard]] Error MakeBatchError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("Renderer2D.Batcher2D"), StringView(message), position};
 }
+#endif
 
 [[nodiscard]] Result<void> ValidateBatchBindings(rhi::IDevice& device, const DrawBatch2D& batch,
                                                   const BatchBindings2D& binding, uint32_t position) noexcept {
