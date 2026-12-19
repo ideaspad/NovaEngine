@@ -7,6 +7,7 @@
 #include "backends/null/null_device.hpp"
 #include "memory/allocator.hpp"
 #include "sync/resource_state.hpp"
+#include "sync/tracker.hpp"
 
 namespace nova::td021_test {
 
@@ -844,6 +845,252 @@ inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
             (void)vkDev.DestroyBuffer(stUntracked.Value());
             (void)vkDev.DestroyBuffer(stOk.Value());
         }
+    }
+
+    // 13. Vulkan image barrier & RepeatedUploadRead regression (f1f2635 Android Vulkan P0):
+    //     MarkExternalTextureRegionWritten must populate frontierStages/frontierAccess/lastWasWrite
+    //     so CopyDst -> ShaderReadOnly emits Transfer/TransferWrite -> AllCommands/MemoryRead
+    //     (preserving transfer visibility and matching VulkanDevice RepeatedUploadRead on UI
+    //     view invalidation / re-seeding, mid-frame dirty glyph uploads, and offscreen RTs).
+    {
+        // Exact mirror of VulkanDevice::Impl::Barrier2 image transition & RepeatedUploadRead
+        // (engine/rendering/rhi/backends/vulkan/vulkan_barriers.inc:88-144,196-200).
+        struct VkImageTrackMirror {
+            bool external = false;
+            bool valid = false;
+            bool sampledUpload = false;
+            ResourceState state{};
+
+            static constexpr bool RepeatedUploadRead(bool ext, bool isValid, bool sampled, ResourceLayout physical,
+                                                     const Barrier& b) noexcept {
+                return !ext && isValid && sampled && physical == ResourceLayout::ShaderReadOnly &&
+                       b.oldLayout == ResourceLayout::CopyDst && b.newLayout == ResourceLayout::ShaderReadOnly &&
+                       b.srcStageMask == PipelineStage::Transfer && b.srcAccessMask == AccessFlags::TransferWrite &&
+                       b.dstStageMask == PipelineStage::AllCommands && b.dstAccessMask == AccessFlags::MemoryRead;
+            }
+
+            Result<void> ApplyBarrier(const Barrier& b) noexcept {
+                if (RepeatedUploadRead(external, valid, sampledUpload, state.layout, b)) {
+                    Barrier read = b;
+                    read.oldLayout = state.layout;
+                    read.srcStageMask = state.stages;
+                    read.srcAccessMask = state.access;
+                    return ApplyBarrier(read);
+                }
+                if (b.oldLayout != state.layout || b.newLayout == ResourceLayout::Undefined || b.baseMipLevel != 0u ||
+                    b.baseArrayLayer != 0u || b.mipLevelCount != 1u || b.layerCount != 1u ||
+                    (!external && b.newLayout == ResourceLayout::Present)) {
+                    return Result<void>::Failure(
+                        Error{ErrorCode::InvalidState, StringView("RHI.Vulkan"), StringView("invalid image transition"), 0u});
+                }
+                sampledUpload = (b.newLayout == ResourceLayout::ShaderReadOnly) &&
+                                (b.oldLayout == ResourceLayout::CopyDst || sampledUpload);
+                state = {b.dstStageMask, b.dstAccessMask, b.newLayout};
+                return Result<void>::Success();
+            }
+
+            Result<void> Use(ResourceState next) noexcept {
+                Barrier b{};
+                b.kind = ResourceKind::Texture;
+                b.handle = 1u;
+                b.srcStageMask = state.stages;
+                b.srcAccessMask = state.access;
+                b.oldLayout = state.layout;
+                b.dstStageMask = next.stages;
+                b.dstAccessMask = next.access;
+                b.newLayout = next.layout;
+                return ApplyBarrier(b);
+            }
+        };
+
+        constexpr ResourceState kTransferWrite{PipelineStage::Transfer, AccessFlags::TransferWrite,
+                                               ResourceLayout::CopyDst};
+        constexpr ResourceState kSample{PipelineStage::VertexShader | PipelineStage::FragmentShader,
+                                        AccessFlags::SampledTextureRead, ResourceLayout::ShaderReadOnly};
+        constexpr ResourceState kColor{PipelineStage::ColorAttachmentOutput,
+                                       AccessFlags::ColorAttachmentRead | AccessFlags::ColorAttachmentWrite,
+                                       ResourceLayout::ColorAttachment};
+
+        ResourceStateTracker imgTracker;
+        check(imgTracker.Initialize(alloc).IsOk(), "vk_img_barrier_tracker_init");
+
+        TextureDesc atlasDesc{};
+        atlasDesc.dimension = TextureDimension::Dim2D;
+        atlasDesc.extent = {64u, 64u, 1u};
+        atlasDesc.mipLevels = 1u;
+        atlasDesc.arrayLayers = 1u;
+        atlasDesc.format = Format::RGBA8Unorm;
+        atlasDesc.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
+        auto atlasTexRes = dev.CreateTexture(atlasDesc);
+        check(atlasTexRes.IsOk(), "vk_img_barrier_create_atlas");
+        const TextureHandle atlasTex = atlasTexRes.Value();
+        const NormalizedTextureDesc normAtlas = dev.GetTextureDesc(atlasTex).Value();
+
+        auto sampleInTracker = [&](u64 scopeId, TextureHandle tex) -> Result<Span<const Barrier>> {
+            const ResourceUse sampleUse = MakeTextureUse(
+                tex.value, 0u, 1u, 0u, 1u, TextureAspect::Color, PipelineStage::FragmentShader,
+                AccessFlags::SampledTextureRead, ResourceLayout::ShaderReadOnly, false, true, false, false, false);
+            auto bRes = imgTracker.BeginScope(scopeId);
+            if (bRes.IsErr()) {
+                return Result<Span<const Barrier>>::Failure(bRes.GetError());
+            }
+            auto rRes = imgTracker.RecordUse(sampleUse);
+            if (rRes.IsErr()) {
+                imgTracker.AbortSubmission();
+                return Result<Span<const Barrier>>::Failure(rRes.GetError());
+            }
+            auto eRes = imgTracker.EndScope();
+            if (eRes.IsErr()) {
+                imgTracker.AbortSubmission();
+                return Result<Span<const Barrier>>::Failure(eRes.GetError());
+            }
+            return Result<Span<const Barrier>>::Success(imgTracker.LastScopeBarriers());
+        };
+
+        // (a) Frame 1 (Title screen): CopyBufferToTexture -> SeedTextureInTracker -> RenderPipeline sample.
+        VkImageTrackMirror vkAtlas{};
+        check(vkAtlas.Use(kTransferWrite).IsOk(), "vk_img_barrier_initial_upload_use");
+        vkAtlas.valid = true;
+
+        check(imgTracker.RegisterTexture(atlasTex.value, normAtlas).IsOk(), "vk_img_barrier_reg_atlas");
+        check(imgTracker.MarkExternalTextureRegionWritten(atlasTex, 0u, 0u, TextureAspect::Color, Origin3D{0u, 0u, 0u},
+                                                          Extent3D{64u, 64u, 1u}, ResourceLayout::CopyDst, true)
+                  .IsOk(),
+              "vk_img_barrier_seed_copy_dst_1");
+
+        const auto snapSeed =
+            imgTracker.Query(ResourceKind::Texture, atlasTex.value, 0u, 0u, TextureAspect::Color, false);
+        check(snapSeed.IsOk() && snapSeed.Value().layout == ResourceLayout::CopyDst &&
+                  snapSeed.Value().frontierStages == PipelineStage::Transfer &&
+                  snapSeed.Value().frontierAccess == AccessFlags::TransferWrite && snapSeed.Value().lastWasWrite &&
+                  !snapSeed.Value().hasReaders && snapSeed.Value().contentsValid,
+              "vk_img_barrier_seed_tracks_transfer_write_frontier");
+
+        auto frame1Barriers = sampleInTracker(101u, atlasTex);
+        check(frame1Barriers.IsOk() && frame1Barriers.Value().Size() == 1u, "vk_img_barrier_frame1_emits_1");
+        if (frame1Barriers.IsOk() && frame1Barriers.Value().Size() == 1u) {
+            const Barrier& b0 = frame1Barriers.Value()[0];
+            check(b0.oldLayout == ResourceLayout::CopyDst && b0.newLayout == ResourceLayout::ShaderReadOnly &&
+                      b0.srcStageMask == PipelineStage::Transfer && b0.srcAccessMask == AccessFlags::TransferWrite &&
+                      b0.dstStageMask == PipelineStage::AllCommands && b0.dstAccessMask == AccessFlags::MemoryRead,
+                  "vk_img_barrier_frame1_transfer_write_src_scope");
+            check(vkAtlas.ApplyBarrier(b0).IsOk(), "vk_img_barrier_frame1_vk_apply_ok");
+            check(vkAtlas.Use(kSample).IsOk(), "vk_img_barrier_frame1_encode_pass_sample_ok");
+            check(vkAtlas.state.layout == ResourceLayout::ShaderReadOnly && vkAtlas.sampledUpload,
+                  "vk_img_barrier_frame1_vk_sampled_upload_set");
+        }
+        imgTracker.CommitSubmission();
+
+        // (b) Steady state (Frames 2..3): no barrier emitted while registered at ShaderReadOnly.
+        auto frame2Barriers = sampleInTracker(102u, atlasTex);
+        check(frame2Barriers.IsOk() && frame2Barriers.Value().IsEmpty(), "vk_img_barrier_steady_state_zero_barriers");
+        check(vkAtlas.Use(kSample).IsOk(), "vk_img_barrier_steady_state_encode_pass_ok");
+        imgTracker.CommitSubmission();
+
+        // (c) UI transition (Title->Play / Pause->Continue / Continue->Pause):
+        //     InvalidateAllExternalTextureViews unregisters the still-live atlas texture from
+        //     ResourceStateTracker while VulkanDevice keeps it in ShaderReadOnly (sampledUpload=true).
+        //     Next frame re-seeds via MarkExternalTextureRegionWritten(..., CopyDst, true) and samples.
+        //     Before fix: emitted srcStageMask=TopOfPipe/srcAccessMask=None -> RepeatedUploadRead=false ->
+        //     RHI.Vulkan [8] invalid image transition at 0!
+        check(imgTracker.UnregisterTexture(atlasTex.value), "vk_img_barrier_unregister_on_ui_transition");
+        check(imgTracker.RegisterTexture(atlasTex.value, normAtlas).IsOk(), "vk_img_barrier_rereg_after_ui_transition");
+        check(imgTracker.MarkExternalTextureRegionWritten(atlasTex, 0u, 0u, TextureAspect::Color, Origin3D{0u, 0u, 0u},
+                                                          Extent3D{64u, 64u, 1u}, ResourceLayout::CopyDst, true)
+                  .IsOk(),
+              "vk_img_barrier_reseed_copy_dst_after_ui_transition");
+        auto frame3Barriers = sampleInTracker(103u, atlasTex);
+        check(frame3Barriers.IsOk() && frame3Barriers.Value().Size() == 1u, "vk_img_barrier_reseed_emits_1");
+        if (frame3Barriers.IsOk() && frame3Barriers.Value().Size() == 1u) {
+            const Result<void> applyRes = vkAtlas.ApplyBarrier(frame3Barriers.Value()[0]);
+            check(applyRes.IsOk(), "vk_img_barrier_reseed_repeated_upload_read_passes");
+            check(vkAtlas.Use(kSample).IsOk(), "vk_img_barrier_reseed_encode_pass_ok");
+            check(vkAtlas.state.layout == ResourceLayout::ShaderReadOnly && vkAtlas.sampledUpload,
+                  "vk_img_barrier_reseed_stays_sampled_upload");
+        }
+        imgTracker.CommitSubmission();
+
+        // (d) Mid-frame dirty glyph upload (FlushDirtyUploads CopyBufferToTexture on already-sampled atlas):
+        //     VulkanDevice moves atlas ShaderReadOnly -> CopyDst (sampledUpload=false).
+        //     d1: Without tracker invalidation, RenderPipeline emits 0 barriers and EncodePass Use(kSample)
+        //         transitions CopyDst -> ShaderReadOnly and restores sampledUpload=true.
+        check(vkAtlas.Use(kTransferWrite).IsOk(), "vk_img_barrier_midframe_dirty_upload_1");
+        check(vkAtlas.state.layout == ResourceLayout::CopyDst && !vkAtlas.sampledUpload,
+              "vk_img_barrier_midframe_dirty_in_copy_dst");
+        auto frame4Barriers = sampleInTracker(104u, atlasTex);
+        check(frame4Barriers.IsOk() && frame4Barriers.Value().IsEmpty(), "vk_img_barrier_midframe_no_inval_0_barriers");
+        check(vkAtlas.Use(kSample).IsOk(), "vk_img_barrier_midframe_encode_pass_transitions_copy_dst_to_read");
+        check(vkAtlas.state.layout == ResourceLayout::ShaderReadOnly && vkAtlas.sampledUpload,
+              "vk_img_barrier_midframe_restores_sampled_upload");
+        imgTracker.CommitSubmission();
+
+        //     d2: Mid-frame dirty glyph upload combined with UI invalidation (tracker re-seeds CopyDst):
+        //         VulkanDevice is physically in CopyDst, barrier matches CopyDst -> ShaderReadOnly directly.
+        check(vkAtlas.Use(kTransferWrite).IsOk(), "vk_img_barrier_midframe_dirty_upload_2");
+        check(imgTracker.UnregisterTexture(atlasTex.value), "vk_img_barrier_midframe_unregister");
+        check(imgTracker.RegisterTexture(atlasTex.value, normAtlas).IsOk(), "vk_img_barrier_midframe_rereg");
+        check(imgTracker.MarkExternalTextureRegionWritten(atlasTex, 0u, 0u, TextureAspect::Color, Origin3D{0u, 0u, 0u},
+                                                          Extent3D{64u, 64u, 1u}, ResourceLayout::CopyDst, true)
+                  .IsOk(),
+              "vk_img_barrier_midframe_reseed_copy_dst");
+        auto frame5Barriers = sampleInTracker(105u, atlasTex);
+        check(frame5Barriers.IsOk() && frame5Barriers.Value().Size() == 1u, "vk_img_barrier_midframe_inval_emits_1");
+        if (frame5Barriers.IsOk() && frame5Barriers.Value().Size() == 1u) {
+            check(vkAtlas.ApplyBarrier(frame5Barriers.Value()[0]).IsOk(),
+                  "vk_img_barrier_midframe_inval_vk_apply_ok");
+            check(vkAtlas.Use(kSample).IsOk(), "vk_img_barrier_midframe_inval_encode_pass_ok");
+            check(vkAtlas.state.layout == ResourceLayout::ShaderReadOnly && vkAtlas.sampledUpload,
+                  "vk_img_barrier_midframe_inval_sampled_upload_ok");
+        }
+        imgTracker.CommitSubmission();
+
+        // (e) Offscreen RT written as ColorAttachment outside RenderPipeline -> sampled in RenderPipeline.
+        TextureDesc rtDesc = atlasDesc;
+        rtDesc.usage = TextureUsage::ColorAttachment | TextureUsage::Sampled;
+        auto rtTexRes = dev.CreateTexture(rtDesc);
+        check(rtTexRes.IsOk(), "vk_img_barrier_create_offscreen_rt");
+        const TextureHandle rtTex = rtTexRes.Value();
+        const NormalizedTextureDesc normRt = dev.GetTextureDesc(rtTex).Value();
+
+        VkImageTrackMirror vkRt{};
+        check(vkRt.Use(kColor).IsOk(), "vk_img_barrier_offscreen_rt_color_pass");
+        vkRt.valid = true;
+        check(imgTracker.RegisterTexture(rtTex.value, normRt).IsOk(), "vk_img_barrier_reg_offscreen_rt");
+        check(imgTracker.MarkExternalTextureRegionWritten(rtTex, 0u, 0u, TextureAspect::Color, Origin3D{0u, 0u, 0u},
+                                                          Extent3D{64u, 64u, 1u}, ResourceLayout::ColorAttachment, true)
+                  .IsOk(),
+              "vk_img_barrier_seed_offscreen_rt_color");
+        auto rtBarriers = sampleInTracker(106u, rtTex);
+        check(rtBarriers.IsOk() && rtBarriers.Value().Size() == 1u, "vk_img_barrier_offscreen_rt_emits_1");
+        if (rtBarriers.IsOk() && rtBarriers.Value().Size() == 1u) {
+            const Barrier& brt = rtBarriers.Value()[0];
+            check(brt.oldLayout == ResourceLayout::ColorAttachment && brt.newLayout == ResourceLayout::ShaderReadOnly &&
+                      brt.srcStageMask == PipelineStage::ColorAttachmentOutput &&
+                      brt.srcAccessMask == AccessFlags::ColorAttachmentWrite,
+                  "vk_img_barrier_offscreen_rt_color_src_scope");
+            check(vkRt.ApplyBarrier(brt).IsOk(), "vk_img_barrier_offscreen_rt_vk_apply_ok");
+            check(vkRt.Use(kSample).IsOk(), "vk_img_barrier_offscreen_rt_encode_pass_ok");
+        }
+        imgTracker.CommitSubmission();
+
+        // (f) Strict negative guard: barrier validation MUST NOT be relaxed!
+        //     A mismatched CopyDst -> ShaderReadOnly with TopOfPipe/None (pre-fix broken barrier)
+        //     against a ShaderReadOnly physical image MUST still fail with ErrorCode::InvalidState.
+        Barrier badBarrier{};
+        badBarrier.kind = ResourceKind::Texture;
+        badBarrier.handle = atlasTex.value;
+        badBarrier.oldLayout = ResourceLayout::CopyDst;
+        badBarrier.newLayout = ResourceLayout::ShaderReadOnly;
+        badBarrier.srcStageMask = PipelineStage::TopOfPipe;
+        badBarrier.srcAccessMask = AccessFlags::None;
+        badBarrier.dstStageMask = PipelineStage::AllCommands;
+        badBarrier.dstAccessMask = AccessFlags::MemoryRead;
+        const Result<void> negRes = vkAtlas.ApplyBarrier(badBarrier);
+        check(negRes.IsErr() && negRes.Code() == ErrorCode::InvalidState,
+              "vk_img_barrier_negative_top_of_pipe_still_rejected");
+
+        (void)dev.DestroyTexture(rtTex);
+        (void)dev.DestroyTexture(atlasTex);
     }
 }
 

@@ -2360,7 +2360,9 @@ R2D_NOINLINE void RecordFrameTelemetryInternal(Renderer2DImpl& impl, const rende
     tel.presentDurationNs = presentEndNs >= presentStartNs ? (presentEndNs - presentStartNs) : 0u;
 }
 
-R2D_NOINLINE void SeedTextureInTracker(Renderer2DImpl& impl, rhi::IDevice& device, rhi::TextureHandle tex) noexcept {
+R2D_NOINLINE void SeedTextureInTracker(Renderer2DImpl& impl, rhi::IDevice& device, rhi::TextureHandle tex,
+                                       rhi::ResourceLayout layout = rhi::ResourceLayout::CopyDst,
+                                       bool forceLayoutSync = false) noexcept {
     if (!tex.IsValid()) {
         return;
     }
@@ -2372,18 +2374,19 @@ R2D_NOINLINE void SeedTextureInTracker(Renderer2DImpl& impl, rhi::IDevice& devic
     if (!tracker.HasResource(rhi::ResourceKind::Texture, tex.value)) {
         (void)tracker.RegisterTexture(tex.value, td.Value());
     }
-    const Result<bool> alreadyValid =
-        tracker.IsTextureSubresourceValid(tex, 0u, 0u, rhi::TextureAspect::Color, false);
-    if (alreadyValid.IsOk() && alreadyValid.Value()) {
-        return;
+    if (!forceLayoutSync) {
+        const Result<bool> alreadyValid =
+            tracker.IsTextureSubresourceValid(tex, 0u, 0u, rhi::TextureAspect::Color, false);
+        if (alreadyValid.IsOk() && alreadyValid.Value()) {
+            return;
+        }
     }
     // TD-015: Never forge fullCoverage=true for uninitialized or partially written textures.
     // Sync committed validity strictly from RHI device ground truth.
     if (device.IsTextureSubresourceWritten(tex, 0u, 0u, rhi::TextureAspect::Color)) {
         const rhi::Extent3D ext{td.Value().extent.width, td.Value().extent.height, 1u};
         (void)tracker.MarkExternalTextureRegionWritten(tex, 0u, 0u, rhi::TextureAspect::Color,
-                                                       rhi::Origin3D{0u, 0u, 0u}, ext, rhi::ResourceLayout::CopyDst,
-                                                       true);
+                                                       rhi::Origin3D{0u, 0u, 0u}, ext, layout, true);
     }
 }
 
@@ -5810,7 +5813,7 @@ Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
         return sub.GetError();
     }
     rb.inFlightToken = sub.Value();
-    SeedTextureInTracker(*m_impl, *m_device, targetTex);
+    SeedTextureInTracker(*m_impl, *m_device, targetTex, rhi::ResourceLayout::ColorAttachment, true);
     if (outDrawCalls != nullptr) {
         *outDrawCalls = recordedDraws;
     }

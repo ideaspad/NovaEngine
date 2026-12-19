@@ -891,6 +891,49 @@ Result<void> ResourceStateTracker::MarkExternalTextureRegionWritten(TextureHandl
     }
     const Rect2U region{origin.x, origin.y, origin.x + extent.width, origin.y + extent.height};
     const Rect2U fullMip{0, 0, mipExtent.width, mipExtent.height};
+    auto applyLayoutFrontier = [](TrackedState& state, ResourceLayout targetLayout) noexcept {
+        if (targetLayout == ResourceLayout::Undefined) {
+            return;
+        }
+        state.layout = targetLayout;
+        switch (targetLayout) {
+            case ResourceLayout::CopyDst:
+                state.frontierStages = PipelineStage::Transfer;
+                state.frontierAccess = AccessFlags::TransferWrite;
+                state.hasReaders = false;
+                state.lastWasWrite = true;
+                break;
+            case ResourceLayout::ColorAttachment:
+                state.frontierStages = PipelineStage::ColorAttachmentOutput;
+                state.frontierAccess = AccessFlags::ColorAttachmentWrite;
+                state.hasReaders = false;
+                state.lastWasWrite = true;
+                break;
+            case ResourceLayout::DepthStencilAttachment:
+                state.frontierStages = PipelineStage::DepthStencilAttachment;
+                state.frontierAccess = AccessFlags::DepthStencilWrite;
+                state.hasReaders = false;
+                state.lastWasWrite = true;
+                break;
+            case ResourceLayout::General:
+                state.frontierStages = PipelineStage::AllCommands;
+                state.frontierAccess = AccessFlags::MemoryWrite;
+                state.hasReaders = false;
+                state.lastWasWrite = true;
+                break;
+            case ResourceLayout::ShaderReadOnly:
+            case ResourceLayout::DepthStencilReadOnly:
+            case ResourceLayout::CopySrc:
+            case ResourceLayout::Present:
+                state.frontierStages = PipelineStage::None;
+                state.frontierAccess = AccessFlags::None;
+                state.hasReaders = false;
+                state.lastWasWrite = false;
+                break;
+            case ResourceLayout::Undefined:
+                break;
+        }
+    };
     for (u32 a = 0; a < aspectCount; ++a) {
         TextureSubresource* sub = EnsureSubresource(*texture, mipLevel, arrayLayer, aspects[a]);
         if (sub == nullptr) {
@@ -899,17 +942,13 @@ Result<void> ResourceStateTracker::MarkExternalTextureRegionWritten(TextureHandl
         if (!AddRect(sub->candidateRegions, region)) {
             return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "candidate region allocation failed", 7));
         }
-        if (layout != ResourceLayout::Undefined) {
-            sub->candidate.layout = layout;
-        }
+        applyLayoutFrontier(sub->candidate, layout);
         sub->candidate.contentsValid = IsRectCoveredByUnion2D(sub->candidateRegions.AsSpan(), fullMip);
         if (commitImmediately) {
             if (!AddRect(sub->committedRegions, region)) {
                 return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "committed region allocation failed", 8));
             }
-            if (layout != ResourceLayout::Undefined) {
-                sub->committed.layout = layout;
-            }
+            applyLayoutFrontier(sub->committed, layout);
             sub->committed.contentsValid = IsRectCoveredByUnion2D(sub->committedRegions.AsSpan(), fullMip);
         }
     }

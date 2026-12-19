@@ -64,6 +64,11 @@ constexpr bool TestRepeatedUploadRead() {
         RepeatedUploadRead(false, false, true, read, b) || RepeatedUploadRead(false, true, false, read, b) ||
         RepeatedUploadRead(false, true, true, ResourceLayout::ColorAttachment, b))
         return false;
+    Barrier missingSrc = b;
+    missingSrc.srcStageMask = PipelineStage::TopOfPipe;
+    missingSrc.srcAccessMask = AccessFlags::None;
+    if (RepeatedUploadRead(false, true, true, read, missingSrc))
+        return false;
     b.dstAccessMask = AccessFlags::MemoryWrite;
     return !RepeatedUploadRead(false, true, true, read, b);
 }

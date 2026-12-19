@@ -743,6 +743,98 @@ void Sync05CandidateStateCommitAbort(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void Sync06ExternalTextureWriteFrontier(TestContext& context) {
+    TestAllocator allocator;
+    {
+        ResourceStateTracker tracker;
+        NOVA_CHECK(context, SetupTracker(tracker, allocator.Context()));
+        const TextureHandle tex{0x2001};
+        const TextureHandle depthTex{0x2002};
+
+        // CopyDst external write must seed Transfer/TransferWrite frontier so the first
+        // read barrier carries Transfer/TransferWrite (never TopOfPipe/None).
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(tex, 0, 0, TextureAspect::Color, Origin3D{0, 0, 0},
+                                                            Extent3D{16, 16, 1}, ResourceLayout::CopyDst, true)
+                           .IsOk());
+        const Result<ResourceSnapshot> copySnap =
+                tracker.Query(ResourceKind::Texture, tex.value, 0, 0, TextureAspect::Color, false);
+        NOVA_CHECK(context, copySnap.IsOk() && copySnap.Value().layout == ResourceLayout::CopyDst &&
+                                   copySnap.Value().frontierStages == PipelineStage::Transfer &&
+                                   copySnap.Value().frontierAccess == AccessFlags::TransferWrite &&
+                                   copySnap.Value().lastWasWrite && !copySnap.Value().hasReaders &&
+                                   copySnap.Value().contentsValid);
+
+        const ResourceUse sample = TextureColorUse(tex.value, 0, 0, PipelineStage::FragmentShader,
+                                                   AccessFlags::SampledTextureRead, ResourceLayout::ShaderReadOnly,
+                                                   false, true, false, false);
+        NOVA_CHECK(context, tracker.BeginScope(1).IsOk() && tracker.RecordUse(sample).IsOk() &&
+                                   tracker.EndScope().IsOk());
+        const Span<const Barrier> copyBarriers = tracker.LastScopeBarriers();
+        NOVA_CHECK(context, copyBarriers.Size() == 1 &&
+                                   copyBarriers[0].oldLayout == ResourceLayout::CopyDst &&
+                                   copyBarriers[0].newLayout == ResourceLayout::ShaderReadOnly &&
+                                   copyBarriers[0].srcStageMask == PipelineStage::Transfer &&
+                                   copyBarriers[0].srcAccessMask == AccessFlags::TransferWrite &&
+                                   copyBarriers[0].dstStageMask == PipelineStage::AllCommands &&
+                                   copyBarriers[0].dstAccessMask == AccessFlags::MemoryRead);
+        tracker.CommitSubmission();
+
+        // ColorAttachment external write must seed ColorAttachmentOutput/ColorAttachmentWrite.
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(tex, 0, 0, TextureAspect::Color, Origin3D{0, 0, 0},
+                                                            Extent3D{16, 16, 1}, ResourceLayout::ColorAttachment, true)
+                           .IsOk());
+        NOVA_CHECK(context, tracker.BeginScope(2).IsOk() && tracker.RecordUse(sample).IsOk() &&
+                                   tracker.EndScope().IsOk());
+        const Span<const Barrier> colorBarriers = tracker.LastScopeBarriers();
+        NOVA_CHECK(context, colorBarriers.Size() == 1 &&
+                                   colorBarriers[0].oldLayout == ResourceLayout::ColorAttachment &&
+                                   colorBarriers[0].newLayout == ResourceLayout::ShaderReadOnly &&
+                                   colorBarriers[0].srcStageMask == PipelineStage::ColorAttachmentOutput &&
+                                   colorBarriers[0].srcAccessMask == AccessFlags::ColorAttachmentWrite &&
+                                   colorBarriers[0].dstStageMask == PipelineStage::AllCommands &&
+                                   colorBarriers[0].dstAccessMask == AccessFlags::MemoryRead);
+        tracker.CommitSubmission();
+
+        // DepthStencilAttachment external write must seed DepthStencilAttachment/DepthStencilWrite.
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(depthTex, 0, 0, TextureAspect::Depth, Origin3D{0, 0, 0},
+                                                            Extent3D{16, 16, 1},
+                                                            ResourceLayout::DepthStencilAttachment, true)
+                           .IsOk());
+        const ResourceUse depthSample = MakeTextureUse(depthTex.value, 0, 1, 0, 1, TextureAspect::Depth,
+                                                       PipelineStage::FragmentShader, AccessFlags::SampledTextureRead,
+                                                       ResourceLayout::DepthStencilReadOnly, false, true, false, false,
+                                                       false);
+        NOVA_CHECK(context, tracker.BeginScope(3).IsOk() && tracker.RecordUse(depthSample).IsOk() &&
+                                   tracker.EndScope().IsOk());
+        const Span<const Barrier> depthBarriers = tracker.LastScopeBarriers();
+        NOVA_CHECK(context, depthBarriers.Size() == 1 &&
+                                   depthBarriers[0].oldLayout == ResourceLayout::DepthStencilAttachment &&
+                                   depthBarriers[0].newLayout == ResourceLayout::DepthStencilReadOnly &&
+                                   depthBarriers[0].srcStageMask == PipelineStage::DepthStencilAttachment &&
+                                   depthBarriers[0].srcAccessMask == AccessFlags::DepthStencilWrite &&
+                                   depthBarriers[0].dstStageMask == PipelineStage::AllCommands &&
+                                   depthBarriers[0].dstAccessMask == AccessFlags::MemoryRead);
+        tracker.CommitSubmission();
+
+        // ShaderReadOnly external write leaves read-ready state with no spurious self-barrier.
+        NOVA_CHECK(context,
+                   tracker.MarkExternalTextureRegionWritten(tex, 1, 0, TextureAspect::Color, Origin3D{0, 0, 0},
+                                                            Extent3D{8, 8, 1}, ResourceLayout::ShaderReadOnly, true)
+                           .IsOk());
+        const ResourceUse sampleMip1 = TextureColorUse(tex.value, 1, 0, PipelineStage::FragmentShader,
+                                                       AccessFlags::SampledTextureRead, ResourceLayout::ShaderReadOnly,
+                                                       false, true, false, false);
+        NOVA_CHECK(context, tracker.BeginScope(4).IsOk() && tracker.RecordUse(sampleMip1).IsOk() &&
+                                   tracker.EndScope().IsOk());
+        NOVA_CHECK(context, tracker.LastScopeBarriers().IsEmpty());
+        tracker.CommitSubmission();
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunSyncTests(TestContext& context) {
@@ -755,6 +847,8 @@ void RunSyncTests(TestContext& context) {
     RunCase(context, "SYNC-04 compatible barrier merging and conflict preservation", Sync04MergeBarriers);
     RunCase(context, "SYNC-05 candidate state commit/abort and retry equivalence",
             Sync05CandidateStateCommitAbort);
+    RunCase(context, "SYNC-06 MarkExternalTextureRegionWritten frontier stage/access propagation",
+            Sync06ExternalTextureWriteFrontier);
 }
 
 } // namespace nova::rhi::test
