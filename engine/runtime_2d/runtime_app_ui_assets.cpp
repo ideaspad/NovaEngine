@@ -61,6 +61,7 @@ void Runtime2DAppImpl::OnWindowWorldChanged() noexcept {
                 (void)b.uiBridge.CloseDocument(b.uiMountedDocs[i], 0u);
                 b.uiMountedDocActive[i] = false;
                 b.uiMountedDocs[i] = ui_presentation::DocumentTableIdentity{};
+                b.uiMountedDocWindowIds[i].Clear();
             }
         }
     }
@@ -1172,6 +1173,11 @@ void Runtime2DAppImpl::ShutdownLivePresentation(bool releaseGpuTextures) noexcep
             ui_presentation::UnregisterNovaViewRmlUiElementScope();
             b.novaViewRegistered = false;
         }
+        for (size_t i = 0u; i < b.uiMountedDocWindowIds.Size(); ++i) {
+            b.uiMountedDocWindowIds[i].Clear();
+            b.uiMountedDocActive[i] = false;
+            b.uiMountedDocs[i] = ui_presentation::DocumentTableIdentity{};
+        }
         b.uiBridge.Reset();
 #endif
         b.activeCpuVfx.Reset();
@@ -1229,10 +1235,19 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
     }
     rhi::IDevice* const targetDevice = activeDevice != nullptr ? activeDevice : device;
     auto& b = *livePresentation.bundle;
+    b.lastReboundHadError = false;
+    b.lastReboundError = Error{};
     const uint32_t effectiveGen = newGeneration > 0u ? newGeneration : (b.lastObservedDeviceGeneration + 1u);
     b.lastObservedDeviceGeneration = effectiveGen;
     const uint32_t poolEpoch = b.renderTexturePool.CurrentDeviceEpoch();
     const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+
+    auto recordReboundError = [&b](Error err) noexcept {
+        if (!b.lastReboundHadError) {
+            b.lastReboundHadError = true;
+            b.lastReboundError = err;
+        }
+    };
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     (void)b.uiBridge.RebuildDevice(false);
@@ -1251,27 +1266,45 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
             rec.gpuTexture = rhi::TextureHandle{};
         }
         rec.gpuTexture = CreateOffscreenBackingTexture(targetDevice, allocator, rec.width, rec.height);
-        if (rec.gpuTexture.IsValid()) {
-            const uint64_t attempt = b.nextPresentationFrameId++;
-            Result<nova::presentation::targets::TargetCommandReceipt> beg =
-                b.renderTexturePool.BeginCandidateWrite(worldKey, rec.handle, attempt, nullptr, &b.targetFences);
-            if (beg.IsOk()) {
-                nova::presentation::targets::SubmissionFenceToken tok{};
-                tok.deviceEpoch = poolEpoch;
-                tok.queueId = 0u;
-                tok.value = attempt;
-                Result<nova::presentation::targets::TargetCommandReceipt> pub =
-                    b.renderTexturePool.PublishCandidate(worldKey, rec.handle, attempt, tok, true, &b.targetFences);
-                if (pub.IsOk()) {
-                    rec.contentVersion = pub.Value().contentVersion;
-                    b.targetFences.MarkQueueCompleted(poolEpoch, 0u, attempt);
-#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
-                    (void)b.uiBridge.UpdateTargetContent(rec.handle.slot, rec.contentVersion,
-                                                         b.uiBridge.DeviceEpoch(), rec.gpuTexture);
-#endif
-                }
-            }
+        if (!rec.gpuTexture.IsValid()) {
+            recordReboundError(
+                MakeRuntimeError(ErrorCode::DeviceLost, "failed to recreate backing RHI offscreen texture", 124u));
+            continue;
         }
+        const uint64_t attempt = b.nextPresentationFrameId++;
+        Result<nova::presentation::targets::TargetCommandReceipt> beg =
+            b.renderTexturePool.BeginCandidateWrite(worldKey, rec.handle, attempt, nullptr, &b.targetFences);
+        if (beg.IsErr()) {
+            if (targetDevice != nullptr && !targetDevice->IsLost()) {
+                (void)targetDevice->DestroyTexture(rec.gpuTexture);
+            }
+            rec.gpuTexture = rhi::TextureHandle{};
+            recordReboundError(beg.GetError());
+            continue;
+        }
+        nova::presentation::targets::SubmissionFenceToken tok{};
+        tok.deviceEpoch = poolEpoch;
+        tok.queueId = 0u;
+        tok.value = attempt;
+        Result<nova::presentation::targets::TargetCommandReceipt> pub =
+            b.renderTexturePool.PublishCandidate(worldKey, rec.handle, attempt, tok, true, &b.targetFences);
+        if (pub.IsErr()) {
+            if (targetDevice != nullptr && !targetDevice->IsLost()) {
+                (void)targetDevice->DestroyTexture(rec.gpuTexture);
+            }
+            rec.gpuTexture = rhi::TextureHandle{};
+            recordReboundError(pub.GetError());
+            continue;
+        }
+        rec.contentVersion = pub.Value().contentVersion;
+        b.targetFences.MarkQueueCompleted(poolEpoch, 0u, attempt);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        Result<void> upd = b.uiBridge.UpdateTargetContent(rec.handle.slot, rec.contentVersion,
+                                                          b.uiBridge.DeviceEpoch(), rec.gpuTexture);
+        if (upd.IsErr()) {
+            recordReboundError(upd.GetError());
+        }
+#endif
     }
 
     // Recover standalone sprite textures AND device-bound pipeline/sampler handles onto the new device epoch.
@@ -1305,7 +1338,7 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
         }
     }
 
-    // Recover active CPU VFX instances on the new device epoch from their decoded NEF1 plans.
+    // Recover active CPU VFX instances on the new device epoch using each instance's pinned Shared<Nef1Plan> lease.
     vfx::VfxInjectedCapabilities vfxCaps{};
     if (targetDevice != nullptr) {
         vfxCaps.deviceCaps = targetDevice->GetCaps();
@@ -1315,12 +1348,7 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
         if (!slot.active) {
             continue;
         }
-        for (size_t p = 0u; p < b.decodedNef1Guids.Size(); ++p) {
-            if (b.decodedNef1Guids.Data()[p] == slot.assetGuid) {
-                (void)slot.instance.RecoverFromDeviceLost(b.decodedNef1Plans.Data()[p], vfxCaps, effectiveGen);
-                break;
-            }
-        }
+        (void)slot.instance.RecoverFromDeviceLost(vfxCaps, effectiveGen);
     }
 
     b.qualityController.OnDeviceGenerationChanged(effectiveGen);
@@ -1356,7 +1384,18 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
             return Result<void>::Failure(
                 MakeRuntimeError(ErrorCode::InvalidArgument, "explicit empty catalog cannot carry payload bytes", 112u));
         }
-        return b.assemblySession.MountExplicitEmptyCatalog();
+        Result<void> emptyRes = b.assemblySession.MountExplicitEmptyCatalog();
+        if (emptyRes.IsErr()) {
+            return emptyRes;
+        }
+        if (b.catalogMount) {
+            b.catalogMount->Reset();
+        }
+        b.decodedNef1Plans.Clear();
+        b.decodedNef1Guids.Clear();
+        b.decodedSpriteMapCount = 0u;
+        ++b.nef1CatalogVersion;
+        return Result<void>::Success();
     }
 
     // Parse & collect roots for asset::PresentationCatalogMount atomic transaction.
@@ -1376,10 +1415,13 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
         if (asmRes.IsErr()) {
             return asmRes;
         }
-        b.catalogMount->Reset();
+        if (b.catalogMount) {
+            b.catalogMount->Reset();
+        }
         b.decodedNef1Plans.Clear();
         b.decodedNef1Guids.Clear();
         b.decodedSpriteMapCount = 0u;
+        ++b.nef1CatalogVersion;
         return Result<void>::Success();
     }
 
@@ -1409,7 +1451,7 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
     }
 
     // Decode candidate NEF1 effects BEFORE committing so any corrupt NEF1 rolls back cleanly.
-    Array<vfx::Nef1Plan> candNef1Plans(impl->allocator);
+    Array<Shared<vfx::Nef1Plan>> candNef1Plans(impl->allocator);
     Array<uint64_t> candNef1Guids(impl->allocator);
     if (!records.IsEmpty() && (!candNef1Plans.Reserve(records.Size()) || !candNef1Guids.Reserve(records.Size()))) {
         b.catalogMount->RollbackCandidate();
@@ -1435,7 +1477,13 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
                 b.catalogMount->RollbackCandidate();
                 return plan.GetError();
             }
-            if (!candNef1Plans.TryPushBack(std::move(plan.Value())) || !candNef1Guids.TryPushBack(rec.guid)) {
+            Shared<vfx::Nef1Plan> sharedPlan = MakeShared<vfx::Nef1Plan>(impl->allocator, std::move(plan.Value()));
+            if (!sharedPlan) {
+                b.catalogMount->RollbackCandidate();
+                return Result<void>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 shared plan allocation OOM", 114u));
+            }
+            if (!candNef1Plans.TryPushBack(std::move(sharedPlan)) || !candNef1Guids.TryPushBack(rec.guid)) {
                 b.catalogMount->RollbackCandidate();
                 return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store OOM", 114u));
             }
@@ -1458,6 +1506,7 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
     b.decodedNef1Plans = std::move(candNef1Plans);
     b.decodedNef1Guids = std::move(candNef1Guids);
     b.decodedSpriteMapCount = candSpriteMaps;
+    ++b.nef1CatalogVersion;
 
     // Register standalone NRG1 textures into Renderer2D + SpriteBindingCache if present.
     for (size_t i = 0u; i < records.Size(); ++i) {
@@ -1629,8 +1678,9 @@ Result<uint32_t> CreateRuntimeOffscreenTarget(Runtime2DApp& app, uint32_t width,
     return Result<uint32_t>::Success(handle.slot);
 }
 
-Result<uint32_t> MountRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
-                                                    Span<const UiSlotMountDesc> slots) noexcept {
+Result<uint32_t> MountRuntimeUiPresentationDocumentForWindow(Runtime2DApp& app, uint32_t documentSlot,
+                                                             StringView windowId,
+                                                             Span<const UiSlotMountDesc> slots) noexcept {
     Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
     if (impl == nullptr) {
         return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 119u));
@@ -1703,12 +1753,19 @@ Result<uint32_t> MountRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t 
     }
     b.uiMountedDocs[documentSlot - 1u] = mounted.Value();
     b.uiMountedDocActive[documentSlot - 1u] = true;
+    b.uiMountedDocWindowIds[documentSlot - 1u].Assign(windowId);
     return Result<uint32_t>::Success(mounted.Value().documentGeneration);
 #else
     (void)documentSlot;
+    (void)windowId;
     (void)slots;
     return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 119u));
 #endif
+}
+
+Result<uint32_t> MountRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
+                                                    Span<const UiSlotMountDesc> slots) noexcept {
+    return MountRuntimeUiPresentationDocumentForWindow(app, documentSlot, StringView(), slots);
 }
 
 Result<void> CloseRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
@@ -1729,6 +1786,7 @@ Result<void> CloseRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t docu
     if (res.IsOk()) {
         b.uiMountedDocActive[documentSlot - 1u] = false;
         b.uiMountedDocs[documentSlot - 1u] = ui_presentation::DocumentTableIdentity{};
+        b.uiMountedDocWindowIds[documentSlot - 1u].Clear();
     }
     return res;
 #else
@@ -1840,6 +1898,9 @@ Result<void> RecoverRuntimePresentationAfterRebind(Runtime2DApp& app) noexcept {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::DeviceLost, "device still lost", 123u));
     }
     impl->OnLivePresentationDeviceRebound(impl->renderer.DeviceGeneration(), impl->device);
+    if (impl->livePresentation.bundle && impl->livePresentation.bundle->lastReboundHadError) {
+        return Result<void>::Failure(impl->livePresentation.bundle->lastReboundError);
+    }
     return Result<void>::Success();
 }
 

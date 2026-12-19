@@ -1112,6 +1112,62 @@ Result<uint32_t> ScriptWorldContextAdapter::StagePresentationCommand(const Scrip
     return Result<uint32_t>::Success(createdLocalRef);
 }
 
+uint32_t ScriptWorldContextAdapter::ActivePresentationReceiptCount() const noexcept {
+    if (m_owner == nullptr || !m_owner->livePresentation.bundle) {
+        return 0u;
+    }
+    const auto& b = *m_owner->livePresentation.bundle;
+    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
+    uint32_t count = 0u;
+    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
+        if (b.receiptActive[i] && b.receipts[i].session == m_owner->runtimeSessionId &&
+            b.receipts[i].world.raw == expectedWorld) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool ScriptWorldContextAdapter::ReadActivePresentationReceiptAt(uint32_t index,
+                                                                PresentationReceiptSummary& out) const noexcept {
+    out = PresentationReceiptSummary{};
+    if (m_owner == nullptr || !m_owner->livePresentation.bundle) {
+        return false;
+    }
+    const auto& b = *m_owner->livePresentation.bundle;
+    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
+    uint32_t matchingSlots[LivePresentationBundle::kMaxReceiptEntries]{};
+    uint32_t count = 0u;
+    for (size_t i = 0u; i < b.receiptActive.Size() && count < LivePresentationBundle::kMaxReceiptEntries; ++i) {
+        if (b.receiptActive[i] && b.receipts[i].session == m_owner->runtimeSessionId &&
+            b.receipts[i].world.raw == expectedWorld) {
+            matchingSlots[count++] = static_cast<uint32_t>(i);
+        }
+    }
+    if (index >= count) {
+        return false;
+    }
+    // Sort matching indices by requestId ascending on stack (zero heap allocs, zero STL).
+    for (uint32_t i = 1u; i < count; ++i) {
+        const uint32_t slotIdx = matchingSlots[i];
+        const uint64_t keyReq = b.receipts[slotIdx].requestId;
+        uint32_t j = i;
+        while (j > 0u && b.receipts[matchingSlots[j - 1u]].requestId > keyReq) {
+            matchingSlots[j] = matchingSlots[j - 1u];
+            --j;
+        }
+        matchingSlots[j] = slotIdx;
+    }
+    const auto& rcpt = b.receipts[matchingSlots[index]];
+    out.requestId = rcpt.requestId;
+    out.status = static_cast<int32_t>(rcpt.status);
+    out.errorCode = static_cast<uint32_t>(rcpt.errorCode);
+    out.resultHandle = rcpt.resultHandle.IsValid() ? static_cast<uint64_t>(rcpt.resultHandle.slot) : 0u;
+    out.playGeneration = rcpt.resultHandle.IsValid() ? rcpt.resultHandle.playGeneration : 0u;
+    out.opOrdinal = rcpt.opOrdinal;
+    return true;
+}
+
 Result<nova::presentation::contract::CommandReceipt> ScriptWorldContextAdapter::QueryPresentationReceipt(
     uint64_t requestId) const noexcept {
     if (m_owner == nullptr || !m_owner->livePresentation.bundle || requestId == 0u) {
@@ -1119,8 +1175,11 @@ Result<nova::presentation::contract::CommandReceipt> ScriptWorldContextAdapter::
             MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 51u));
     }
     const auto& b = *m_owner->livePresentation.bundle;
+    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
     for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
-        if (b.receiptActive[i] && b.receipts[i].requestId == requestId) {
+        if (b.receiptActive[i] && b.receipts[i].requestId == requestId &&
+            b.receipts[i].session == m_owner->runtimeSessionId &&
+            b.receipts[i].world.raw == expectedWorld) {
             return Result<nova::presentation::contract::CommandReceipt>::Success(b.receipts[i]);
         }
     }
@@ -1137,8 +1196,11 @@ Result<void> ScriptWorldContextAdapter::AcknowledgePresentationReceipt(uint64_t 
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 52u));
     }
     auto& b = *m_owner->livePresentation.bundle;
+    const uint64_t expectedWorld = m_owner->activeWorldKey != 0u ? m_owner->activeWorldKey : 1u;
     for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
-        if (b.receiptActive[i] && b.receipts[i].requestId == requestId) {
+        if (b.receiptActive[i] && b.receipts[i].requestId == requestId &&
+            b.receipts[i].session == m_owner->runtimeSessionId &&
+            b.receipts[i].world.raw == expectedWorld) {
             b.receiptActive[i] = false;
             b.receipts[i] = nova::presentation::contract::CommandReceipt{};
             return Result<void>::Success();
@@ -2224,18 +2286,21 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                 PreparedUiOpEntry entry{};
                 entry.op = op;
                 const uint32_t entryIdx = static_cast<uint32_t>(outTx.entries.Size());
-                if (!uiWindowStack.IsWindowAlive(winId)) {
-                    Result<ui::UiWindowPrepareTicket> pr = uiWindowStack.BeginPushWindow(desc, true);
-                    if (pr.IsErr()) {
-                        return failPrepare(pr.GetError());
-                    }
+                const bool sameStepReopen = uiWindowStack.IsWindowAlive(winId);
+                Result<ui::UiWindowPrepareTicket> pr =
+                    uiWindowStack.BeginPushWindow(desc, true, /*allowActiveSameId=*/sameStepReopen);
+                if (pr.IsOk()) {
                     entry.hasPreparedTicket = true;
                     entry.prepareTicket = pr.Value();
-                } else {
-                    // Window was closed earlier in this same step; validate payload before deferring reopen to commit.
-                    if ((op.inlineRml && desc.rmlContent.IsEmpty()) || (!op.inlineRml && desc.rmlPath.IsEmpty())) {
-                        return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "empty RML for window reopen", 19u));
+                } else if (sameStepReopen && pr.Code() == ErrorCode::OutOfCapacity) {
+                    // All 32 physical slots are live until the earlier same-step close runs at commit;
+                    // still validate the candidate RML/CSS/document payload so invalid payloads fail in prepare.
+                    Result<void> vr = uiWindowStack.ValidateWindowCandidate(desc);
+                    if (vr.IsErr()) {
+                        return failPrepare(vr.GetError());
                     }
+                } else {
+                    return failPrepare(pr.GetError());
                 }
                 if (!outTx.entries.TryPushBack(entry)) {
                     if (entry.hasPreparedTicket) {
@@ -2244,7 +2309,7 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                     return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
                 }
                 CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), winId);
-                vstack[vcount].preparedEntryIdx = entry.hasPreparedTicket ? entryIdx : UINT32_MAX;
+                vstack[vcount].preparedEntryIdx = entryIdx;
                 ++vcount;
                 break;
             }
@@ -3061,6 +3126,8 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
         Result<void> uiCommit = CommitStagedUiTransaction(trans.uiTx, meta);
         if (uiCommit.IsErr()) {
             EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
+            trans.Reset();
+            return;
         }
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
@@ -3317,6 +3384,33 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
         return;
     }
 
+    if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
+        Result<void> uiCommit = CommitStagedUiTransaction(scriptWorldCtx->PreparedUiTx(), candidateMeta);
+        if (uiCommit.IsErr()) {
+            EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
+            RollbackStagedPresentationCommands();
+            if (stepVfxPrepared) {
+                vfxSystem.DiscardPreparedStep();
+                stepVfxPrepared = false;
+            }
+            if (stepInputBegun) {
+                (void)input.RollbackStep(stepInputTick);
+                stepInputBegun = false;
+            }
+            candidateVisibilityValid = false;
+            candidateMeta = meta;
+            candidateScriptOut = ScriptTickOutput{};
+            stepActive = false;
+            stepHasScriptBackup = false;
+            stepScriptMutated = false;
+            stepSceneSynced = false;
+            stepCameraStepped = false;
+            stepLocaleChanged = false;
+            stepWasRestart = false;
+            return;
+        }
+    }
+
     // ADR-0018 strictly infallible zero-alloc O(1) VFX commit (prepared in FixedSimulate!).
     if (stepVfxPrepared) {
         if (vfxSystem.CommitPreparedStep()) {
@@ -3328,13 +3422,6 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
     if (stepInputBegun) {
         (void)input.CommitStep(stepInputTick);
         stepInputBegun = false;
-    }
-
-    if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
-        Result<void> uiCommit = CommitStagedUiTransaction(scriptWorldCtx->PreparedUiTx(), candidateMeta);
-        if (uiCommit.IsErr()) {
-            EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
-        }
     }
 
     meta = candidateMeta;
@@ -4019,36 +4106,136 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
         return;
     }
 
+    namespace pc = nova::presentation::contract;
+
     const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
     const uint64_t effectiveTick = committedTick > 0u ? committedTick : 1u;
+
+    auto mapNonOkContractError = [](ErrorCode code) noexcept -> pc::ContractError {
+        const pc::ContractError ce = ErrorCodeToContractError(code);
+        return (ce != pc::ContractError::Ok) ? ce : pc::ContractError::InternalError;
+    };
+
+    // Protected receipt recording: always store into the FIRST free slot; NEVER overwrite an active
+    // unacknowledged receipt (TD-027 / P1-03).
+    auto recordReceipt = [&](const pc::CommandReceipt& rcpt) noexcept {
+        for (size_t s = 0u; s < b.receiptActive.Size(); ++s) {
+            if (!b.receiptActive[s]) {
+                b.receipts[s] = rcpt;
+                b.receiptActive[s] = true;
+                return;
+            }
+        }
+        ++b.receiptOverflowRejected;
+    };
+
     Result<presentation::BatchCommitReceipt> batchRes = b.assemblySession.CommitFixedStepBatch(
         runtimeSessionId, worldKey, effectiveTick, b.stagedAssemblyCmds.AsSpan(), false);
-    if (batchRes.IsOk()) {
-        ++b.committedBatches;
-        b.committedOps += static_cast<uint64_t>(b.stagedStepCmds.Size());
-        (void)b.assemblySession.ConsumePendingPresentationFacts(false);
+    if (batchRes.IsErr()) {
+        const pc::ContractError batchErr = mapNonOkContractError(batchRes.Code());
+        for (size_t i = 0u; i < b.stagedStepCmds.Size(); ++i) {
+            pc::CommandReceipt rcpt{};
+            rcpt.requestId = b.nextRequestId++;
+            rcpt.session = runtimeSessionId;
+            rcpt.world.raw = worldKey;
+            rcpt.programVersion = meta.scriptVersion;
+            rcpt.opOrdinal = static_cast<uint32_t>(i + 1u);
+            rcpt.status = pc::ReceiptStatus::Failed;
+            rcpt.domain = pc::RequestDomain::FixedStep;
+            rcpt.errorCode = batchErr;
+            recordReceipt(rcpt);
+        }
+        b.stagedStepCmds.Clear();
+        b.stagedAssemblyCmds.Clear();
+        return;
     }
+
+    ++b.committedBatches;
+    b.committedOps += static_cast<uint64_t>(b.stagedStepCmds.Size());
+    (void)b.assemblySession.ConsumePendingPresentationFacts(false);
 
     vfx::VfxInjectedCapabilities vfxCaps{};
     if (device != nullptr) {
         vfxCaps.deviceCaps = device->GetCaps();
     }
 
+    uint32_t batchCreatedRef = 0u;
+
     for (size_t i = 0u; i < b.stagedStepCmds.Size(); ++i) {
         const ScriptPresentationCmd& cmd = b.stagedStepCmds.Data()[i];
         const uint32_t op1 = static_cast<uint32_t>(i + 1u);
+        if (UnifiedOpCreatesLocalRef(cmd.opcode)) {
+            ++batchCreatedRef;
+        }
+
+        // Fail-closed receipt default (TD-026 / P1-02): only real verified execution sets Published/Ok.
+        pc::CommandReceipt rcpt{};
+        rcpt.requestId = b.nextRequestId++;
+        rcpt.session = runtimeSessionId;
+        rcpt.world.raw = worldKey;
+        rcpt.programVersion = meta.scriptVersion;
+        rcpt.opOrdinal = op1;
+        rcpt.status = pc::ReceiptStatus::Failed;
+        rcpt.domain = pc::RequestDomain::FixedStep;
+        rcpt.errorCode = pc::ContractError::UnsupportedPlatform;
 
         switch (cmd.opcode) {
             case ScriptUnifiedOpCode::PresPrefabInstantiate: {
-                if (b.presentationScene) {
-                    EntityUUID uuid{cmd.uuidHigh, cmd.uuidLow};
-                    Transform2D tr = ComposeTransform2D(Vec2(cmd.f0, cmd.f1), 0.0f, Vec2(cmd.f2, cmd.f3));
-                    scene::SceneCommand sc = scene::SceneCommand::MakeSpawn(allocator, uuid, op1, tr, op1, true, true);
-                    (void)b.presentationScene->CommitBatch(Span<const scene::SceneCommand>(&sc, 1u));
+                if (!b.presentationScene) {
+                    rcpt.errorCode = pc::ContractError::InvalidState;
+                    break;
+                }
+                EntityUUID uuid{cmd.uuidHigh, cmd.uuidLow};
+                Transform2D tr = ComposeTransform2D(Vec2(cmd.f0, cmd.f1), 0.0f, Vec2(cmd.f2, cmd.f3));
+                scene::SceneCommand sc = scene::SceneCommand::MakeSpawn(allocator, uuid, op1, tr, op1, true, true);
+                scene::BatchCommitReceipt sceneRcpt(allocator);
+                Result<void> sr = b.presentationScene->CommitBatch(Span<const scene::SceneCommand>(&sc, 1u), &sceneRcpt);
+                if (sr.IsOk()) {
+                    const EntityRef ent = sceneRcpt.FindEntity(op1);
+                    const uint32_t entSlot = ent.local.IsValid() ? (ent.local.Index() + 1u) : batchCreatedRef;
+                    const uint32_t entGen =
+                        (ent.local.IsValid() && ent.local.Generation() != 0u) ? ent.local.Generation() : 1u;
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                    rcpt.resultHandle = pc::PresentationHandle{runtimeSessionId, pc::WorldKey{worldKey}, entSlot,
+                                                               entGen, 1u, pc::ObjectKind::Entity, 0u};
+                } else {
+                    rcpt.errorCode = mapNonOkContractError(sr.Code());
                 }
                 break;
             }
             case ScriptUnifiedOpCode::PresTweenSequence: {
+                // Reclaim finished/failed tracked tween slots before checking capacity.
+                size_t freeTweenIdx = b.activeTweens.Size();
+                for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+                    auto& rec = b.activeTweens[ti];
+                    if (rec.active) {
+                        if (rec.handle.IsValid()) {
+                            if (!b.tweenEngine.IsAlive(rec.handle)) {
+                                rec = internal::LiveTweenRecord{};
+                            }
+                        } else {
+                            const tween::ResolveResult rr = b.tweenEngine.Resolve(rec.ticket);
+                            if (rr.status == tween::ResolveStatus::Succeeded && rr.handle.IsValid()) {
+                                rec.handle = rr.handle;
+                                if (!b.tweenEngine.IsAlive(rec.handle)) {
+                                    rec = internal::LiveTweenRecord{};
+                                }
+                            } else if (rr.status == tween::ResolveStatus::Failed ||
+                                       rr.status == tween::ResolveStatus::NotFound) {
+                                rec = internal::LiveTweenRecord{};
+                            }
+                        }
+                    }
+                    if (!rec.active && freeTweenIdx == b.activeTweens.Size()) {
+                        freeTweenIdx = ti;
+                    }
+                }
+                if (freeTweenIdx >= b.activeTweens.Size()) {
+                    rcpt.errorCode = pc::ContractError::OutOfCapacity;
+                    break;
+                }
+
                 tween::PropertyBindingKey key{};
                 key.target.entityHandleRaw = cmd.targetLocalRef != 0u ? static_cast<uint64_t>(cmd.targetLocalRef) : 1u;
                 key.target.componentStableKey = cmd.keyA != 0u ? cmd.keyA : 1u;
@@ -4057,34 +4244,292 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                 key.layoutGeneration = 1u;
                 key.channelMask = 0x1u;
                 key.valueType = tween::PropertyValueType::Scalar;
-                if (b.tweenPropertyBridge.EnsureSlot(key, tween::PropertyValue::Scalar(cmd.f0)) == ErrorCode::Ok) {
-                    const tween::TimeDomain dom =
-                        (cmd.u32A == static_cast<uint32_t>(nova::presentation::contract::ClockDomain::UiUnscaled))
-                            ? tween::TimeDomain::UiUnscaled
-                            : tween::TimeDomain::WorldVisual;
-                    tween::TweenPlanBuilder builder(allocator, dom, tween::LoopMode::Once, 1u);
-                    tween::TimeNs durNs = tween::MillisecondsToNs(250);
-                    if (cmd.f2 > 0.0f) {
-                        (void)tween::CheckedSecondsToNs(static_cast<double>(cmd.f2), durNs);
+
+                const ErrorCode slotErr = b.tweenPropertyBridge.EnsureSlot(key, tween::PropertyValue::Scalar(cmd.f0));
+                if (slotErr != ErrorCode::Ok) {
+                    rcpt.errorCode = mapNonOkContractError(slotErr);
+                    break;
+                }
+                const tween::TimeDomain dom =
+                    (cmd.u32A == static_cast<uint32_t>(pc::ClockDomain::UiUnscaled))
+                        ? tween::TimeDomain::UiUnscaled
+                        : tween::TimeDomain::WorldVisual;
+                tween::TweenPlanBuilder builder(allocator, dom, tween::LoopMode::Once, 1u);
+                tween::TimeNs durNs = tween::MillisecondsToNs(250);
+                if (cmd.f2 > 0.0f) {
+                    if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f2), durNs)) {
+                        rcpt.errorCode = pc::ContractError::InvalidArgument;
+                        break;
                     }
-                    const tween::TweenSegmentSpec seg = tween::TweenSegmentSpec::FromTo(
-                        key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
-                        tween::EaseType::Linear, 0);
-                    if (builder.Append(seg).IsOk()) {
-                        tween::TweenPlan plan(allocator);
-                        tween::PlanLimits pl{};
-                        if (builder.Seal(pl, plan).IsOk()) {
-                            tween::SubmitOptions opts{};
-                            opts.conflictPolicy = tween::ConflictPolicy::Replace;
-                            opts.scopeId = b.nextTweenScopeId++;
-                            opts.ownerTarget = key.target;
-                            (void)b.tweenEngine.Submit(plan, opts);
+                }
+                const tween::TweenSegmentSpec seg = tween::TweenSegmentSpec::FromTo(
+                    key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
+                    tween::EaseType::Linear, 0);
+                Result<void> appRes = builder.Append(seg);
+                if (appRes.IsErr()) {
+                    rcpt.errorCode = mapNonOkContractError(appRes.Code());
+                    break;
+                }
+                tween::TweenPlan plan(allocator);
+                tween::PlanLimits pl{};
+                Result<void> sealRes = builder.Seal(pl, plan);
+                if (sealRes.IsErr()) {
+                    rcpt.errorCode = mapNonOkContractError(sealRes.Code());
+                    break;
+                }
+                tween::SubmitOptions opts{};
+                opts.conflictPolicy = tween::ConflictPolicy::Replace;
+                opts.scopeId = b.nextTweenScopeId++;
+                opts.ownerTarget = key.target;
+                Result<tween::RequestTicket> submitRes = b.tweenEngine.Submit(plan, opts);
+                if (submitRes.IsErr()) {
+                    rcpt.errorCode = mapNonOkContractError(submitRes.Code());
+                    break;
+                }
+                const uint64_t instId = b.nextTweenInstanceId++;
+                internal::LiveTweenRecord& rec = b.activeTweens[freeTweenIdx];
+                rec = internal::LiveTweenRecord{};
+                rec.active = true;
+                rec.worldKey = worldKey;
+                rec.createdBatchTick = effectiveTick;
+                rec.localRef = batchCreatedRef;
+                rec.instanceId = instId;
+                rec.ticket = submitRes.Value();
+                rcpt.status = pc::ReceiptStatus::Published;
+                rcpt.errorCode = pc::ContractError::Ok;
+                rcpt.resultHandle = pc::PresentationHandle{runtimeSessionId, pc::WorldKey{worldKey},
+                                                           static_cast<uint32_t>(instId), 1u, 1u,
+                                                           pc::ObjectKind::TweenInstance, 0u};
+                break;
+            }
+            case ScriptUnifiedOpCode::PresTweenControl: {
+                // Aligned with script_world_api.hpp & script_bridge_das.cpp:
+                // cmd.u32A = playGen, cmd.u32B = action (0=Pause, 1=Seek, 2=Stop, 3=Complete), cmd.f3 = seekSec.
+                internal::LiveTweenRecord* foundRec = nullptr;
+                if (cmd.keyA != 0u) {
+                    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+                        auto& rec = b.activeTweens[ti];
+                        if (rec.active && rec.worldKey == worldKey && rec.instanceId == cmd.keyA) {
+                            foundRec = &rec;
+                            break;
                         }
                     }
+                } else {
+                    for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+                        auto& rec = b.activeTweens[ti];
+                        if (rec.active && rec.worldKey == worldKey && rec.createdBatchTick == effectiveTick &&
+                            rec.localRef == cmd.targetLocalRef) {
+                            foundRec = &rec;
+                            break;
+                        }
+                    }
+                    if (foundRec == nullptr && cmd.targetLocalRef != 0u) {
+                        const uint64_t targetId = static_cast<uint64_t>(cmd.targetLocalRef);
+                        for (size_t ti = 0u; ti < b.activeTweens.Size(); ++ti) {
+                            auto& rec = b.activeTweens[ti];
+                            if (rec.active && rec.worldKey == worldKey && rec.instanceId == targetId) {
+                                foundRec = &rec;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (foundRec == nullptr) {
+                    rcpt.errorCode = pc::ContractError::NotFound;
+                    break;
+                }
+                if (!foundRec->handle.IsValid()) {
+                    const tween::ResolveResult rr = b.tweenEngine.Resolve(foundRec->ticket);
+                    if (rr.status == tween::ResolveStatus::Succeeded && rr.handle.IsValid()) {
+                        foundRec->handle = rr.handle;
+                    } else if (rr.status == tween::ResolveStatus::Failed) {
+                        foundRec->active = false;
+                        rcpt.errorCode = mapNonOkContractError(rr.error.code);
+                        break;
+                    } else if (rr.status == tween::ResolveStatus::NotFound) {
+                        foundRec->active = false;
+                        rcpt.errorCode = pc::ContractError::NotFound;
+                        break;
+                    } else {
+                        rcpt.errorCode = pc::ContractError::InvalidState;
+                        break;
+                    }
+                }
+                if (cmd.u32A != 0u && cmd.u32A != foundRec->handle.playGeneration) {
+                    rcpt.errorCode = pc::ContractError::StaleLease;
+                    break;
+                }
+                Result<void> ctrlRes = Result<void>::Failure(
+                    MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween control action", op1));
+                switch (cmd.u32B) {
+                    case 0u: // SCRIPT_TWEEN_PAUSE
+                        ctrlRes = b.tweenEngine.Pause(foundRec->handle);
+                        break;
+                    case 1u: { // SCRIPT_TWEEN_SEEK
+                        tween::TimeNs seekNs = 0;
+                        if (!tween::CheckedSecondsToNs(static_cast<double>(cmd.f3), seekNs)) {
+                            ctrlRes = Result<void>::Failure(
+                                MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tween seek time", op1));
+                        } else {
+                            ctrlRes = b.tweenEngine.Seek(foundRec->handle, seekNs);
+                        }
+                        break;
+                    }
+                    case 2u: // SCRIPT_TWEEN_STOP
+                        ctrlRes = b.tweenEngine.Stop(foundRec->handle);
+                        if (ctrlRes.IsOk()) {
+                            foundRec->active = false;
+                        }
+                        break;
+                    case 3u: // SCRIPT_TWEEN_COMPLETE
+                        ctrlRes = b.tweenEngine.Complete(foundRec->handle);
+                        if (ctrlRes.IsOk()) {
+                            foundRec->active = false;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                if (ctrlRes.IsOk()) {
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                } else {
+                    rcpt.errorCode = mapNonOkContractError(ctrlRes.Code());
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresMaterialSetParam: {
+                if (cmd.keyA == 0u && cmd.keyB == 0u) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                const uint64_t targetRef = static_cast<uint64_t>(cmd.targetLocalRef);
+                const uint64_t matKey = (cmd.keyA != 0u) ? cmd.keyA : static_cast<uint64_t>(cmd.u32A);
+                const uint64_t fieldId = cmd.keyB;
+                size_t matchIdx = b.materialParamOverrides.Size();
+                size_t freeIdx = b.materialParamOverrides.Size();
+                for (size_t mi = 0u; mi < b.materialParamOverrides.Size(); ++mi) {
+                    const auto& ov = b.materialParamOverrides[mi];
+                    if (ov.active && ov.worldKey == worldKey && ov.targetRef == targetRef &&
+                        ov.materialKey == matKey && ov.fieldId == fieldId) {
+                        matchIdx = mi;
+                        break;
+                    }
+                    if (!ov.active && freeIdx == b.materialParamOverrides.Size()) {
+                        freeIdx = mi;
+                    }
+                }
+                const size_t dstIdx = (matchIdx < b.materialParamOverrides.Size()) ? matchIdx : freeIdx;
+                if (dstIdx >= b.materialParamOverrides.Size()) {
+                    rcpt.errorCode = pc::ContractError::OutOfCapacity;
+                    break;
+                }
+                auto& dst = b.materialParamOverrides[dstIdx];
+                dst.active = true;
+                dst.worldKey = worldKey;
+                dst.targetRef = targetRef;
+                dst.materialKey = matKey;
+                dst.fieldId = fieldId;
+                dst.valueType = cmd.u32B;
+                dst.f0 = cmd.f0;
+                dst.f1 = cmd.f1;
+                dst.f2 = cmd.f2;
+                dst.f3 = cmd.f3;
+                rcpt.status = pc::ReceiptStatus::Published;
+                rcpt.errorCode = pc::ContractError::Ok;
+                break;
+            }
+            case ScriptUnifiedOpCode::PresMaterialClearParam: {
+                if (cmd.keyA == 0u && cmd.keyB == 0u) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                const uint64_t targetRef = static_cast<uint64_t>(cmd.targetLocalRef);
+                const uint64_t matKey = (cmd.keyA != 0u) ? cmd.keyA : static_cast<uint64_t>(cmd.u32A);
+                const uint64_t fieldId = cmd.keyB;
+                bool cleared = false;
+                for (size_t mi = 0u; mi < b.materialParamOverrides.Size(); ++mi) {
+                    auto& ov = b.materialParamOverrides[mi];
+                    if (ov.active && ov.worldKey == worldKey && ov.targetRef == targetRef &&
+                        ov.materialKey == matKey && ov.fieldId == fieldId) {
+                        ov = internal::LiveMaterialParamOverride{};
+                        cleared = true;
+                        break;
+                    }
+                }
+                if (cleared) {
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                } else {
+                    rcpt.errorCode = pc::ContractError::NotFound;
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresUiBindImage:
+            case ScriptUnifiedOpCode::PresUiBindVisual: {
+                if (cmd.keyA == 0u || cmd.keyB == 0u || (cmd.assetGuid == 0u && cmd.targetLocalRef == 0u)) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                const uint64_t srcKey = (cmd.assetGuid != 0u) ? cmd.assetGuid : static_cast<uint64_t>(cmd.targetLocalRef);
+                const uint32_t bindKind = (cmd.opcode == ScriptUnifiedOpCode::PresUiBindImage) ? 1u : 2u;
+                size_t matchIdx = b.uiSlotBindings.Size();
+                size_t freeIdx = b.uiSlotBindings.Size();
+                for (size_t ui = 0u; ui < b.uiSlotBindings.Size(); ++ui) {
+                    const auto& rec = b.uiSlotBindings[ui];
+                    if (rec.active && rec.worldKey == worldKey && rec.docOrWindowKey == cmd.keyA &&
+                        rec.slotKey == cmd.keyB) {
+                        matchIdx = ui;
+                        break;
+                    }
+                    if (!rec.active && freeIdx == b.uiSlotBindings.Size()) {
+                        freeIdx = ui;
+                    }
+                }
+                const size_t dstIdx = (matchIdx < b.uiSlotBindings.Size()) ? matchIdx : freeIdx;
+                if (dstIdx >= b.uiSlotBindings.Size()) {
+                    rcpt.errorCode = pc::ContractError::OutOfCapacity;
+                    break;
+                }
+                auto& dst = b.uiSlotBindings[dstIdx];
+                dst.active = true;
+                dst.worldKey = worldKey;
+                dst.docOrWindowKey = cmd.keyA;
+                dst.slotKey = cmd.keyB;
+                dst.sourceAssetOrTarget = srcKey;
+                dst.kind = bindKind;
+                rcpt.status = pc::ReceiptStatus::Published;
+                rcpt.errorCode = pc::ContractError::Ok;
+                break;
+            }
+            case ScriptUnifiedOpCode::PresUiUnbind: {
+                if (cmd.keyA == 0u || cmd.keyB == 0u) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                bool unbound = false;
+                for (size_t ui = 0u; ui < b.uiSlotBindings.Size(); ++ui) {
+                    auto& rec = b.uiSlotBindings[ui];
+                    if (rec.active && rec.worldKey == worldKey && rec.docOrWindowKey == cmd.keyA &&
+                        rec.slotKey == cmd.keyB) {
+                        rec = internal::LiveUiSlotBindingRecord{};
+                        unbound = true;
+                        break;
+                    }
+                }
+                if (unbound) {
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                } else {
+                    rcpt.errorCode = pc::ContractError::NotFound;
                 }
                 break;
             }
             case ScriptUnifiedOpCode::PresSpriteBind: {
+                if (cmd.assetGuid == 0u) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
                 nova::presentation::sprites::SpriteDrawRequest req{};
                 req.image = nova::presentation::sprites::SpriteImageRef::MakeTexture(cmd.assetGuid, 0u);
                 req.worldTransform = ComposeTransform2D(
@@ -4097,59 +4542,122 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                 req.style.sampler = renderer.NearestSampler();
                 req.sourceOrder.creationOrder = cmd.keyA != 0u ? cmd.keyA : op1;
                 req.sourceOrder.componentOrder = op1;
+                bool ok = true;
                 if (b.activeSpriteDraws.Size() >= b.activeSpriteDraws.Capacity()) {
                     const size_t nc = b.activeSpriteDraws.Capacity() == 0u ? 64u : b.activeSpriteDraws.Capacity() * 2u;
-                    (void)b.activeSpriteDraws.Reserve(nc);
+                    ok = b.activeSpriteDraws.Reserve(nc);
                 }
-                (void)b.activeSpriteDraws.TryPushBack(req);
+                if (ok) {
+                    ok = b.activeSpriteDraws.TryPushBack(req);
+                }
+                if (ok) {
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                } else {
+                    rcpt.errorCode = pc::ContractError::OutOfMemory;
+                }
                 break;
             }
             case ScriptUnifiedOpCode::PresEffectPlay: {
-                const vfx::Nef1Plan* foundPlan = nullptr;
-                for (size_t p = 0u; p < b.decodedNef1Guids.Size(); ++p) {
+                Shared<vfx::Nef1Plan> foundPlan{};
+                for (size_t p = 0u; p < b.decodedNef1Guids.Size() && p < b.decodedNef1Plans.Size(); ++p) {
                     if (b.decodedNef1Guids.Data()[p] == cmd.assetGuid) {
-                        foundPlan = &b.decodedNef1Plans.Data()[p];
+                        foundPlan = b.decodedNef1Plans.Data()[p];
                         break;
                     }
                 }
-                if (foundPlan != nullptr) {
-                    internal::LiveCpuVfxSlot slot{};
-                    slot.active = true;
-                    slot.assetGuid = cmd.assetGuid;
-                    slot.localRef = op1;
-                    slot.playGeneration = 1u;
-                    slot.instanceId = b.nextVfxInstanceId++;
-                    slot.worldScaled =
-                        (cmd.u32A != static_cast<uint32_t>(nova::presentation::contract::ClockDomain::UiUnscaled));
-                    Result<void> initRes = slot.instance.Initialize(
-                        allocator, *foundPlan, worldKey, slot.instanceId, slot.playGeneration, vfx::Nef1SimMode::Auto,
-                        vfxCaps, Vec2(cmd.f0, cmd.f1), 64u);
-                    if (initRes.IsOk()) {
-                        if (b.activeCpuVfx.Size() >= b.activeCpuVfx.Capacity()) {
-                            const size_t nc = b.activeCpuVfx.Capacity() == 0u ? 32u : b.activeCpuVfx.Capacity() * 2u;
-                            (void)b.activeCpuVfx.Reserve(nc);
-                        }
-                        (void)b.activeCpuVfx.TryPushBack(std::move(slot));
-                    }
+                if (!foundPlan.IsValid()) {
+                    rcpt.errorCode = pc::ContractError::NotFound;
+                    break;
+                }
+                internal::ReclaimInactiveCpuVfxSlots(b);
+                internal::LiveCpuVfxSlot slot{};
+                slot.active = true;
+                slot.worldKey = worldKey;
+                slot.assetGuid = cmd.assetGuid;
+                slot.createdBatchTick = effectiveTick;
+                slot.localRef = batchCreatedRef;
+                slot.instanceId = b.nextVfxInstanceId++;
+                slot.playGeneration = b.nextVfxPlayGeneration++;
+                if (b.nextVfxPlayGeneration == 0u) {
+                    b.nextVfxPlayGeneration = 1u;
+                }
+                slot.worldScaled = (cmd.u32A != static_cast<uint32_t>(pc::ClockDomain::UiUnscaled));
+                const uint64_t instId = slot.instanceId;
+                const uint32_t playGen = slot.playGeneration;
+                Result<void> initRes = slot.instance.Initialize(
+                    allocator, foundPlan, worldKey, instId, playGen, vfx::Nef1SimMode::Auto, vfxCaps,
+                    Vec2(cmd.f0, cmd.f1), 64u);
+                if (initRes.IsErr()) {
+                    rcpt.errorCode = mapNonOkContractError(initRes.Code());
+                    break;
+                }
+                bool pushed = true;
+                if (b.activeCpuVfx.Size() >= b.activeCpuVfx.Capacity()) {
+                    const size_t nc = b.activeCpuVfx.Capacity() == 0u ? 32u : b.activeCpuVfx.Capacity() * 2u;
+                    pushed = b.activeCpuVfx.Reserve(nc);
+                }
+                if (pushed) {
+                    pushed = b.activeCpuVfx.TryPushBack(std::move(slot));
+                }
+                if (pushed) {
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                    rcpt.leaseVersion = b.nef1CatalogVersion;
+                    rcpt.resultHandle = pc::PresentationHandle{runtimeSessionId, pc::WorldKey{worldKey},
+                                                               static_cast<uint32_t>(instId), 1u, playGen,
+                                                               pc::ObjectKind::EffectInstance, 0u};
+                } else {
+                    rcpt.errorCode = pc::ContractError::OutOfMemory;
                 }
                 break;
             }
-            case ScriptUnifiedOpCode::PresEffectStopEmission: {
-                for (size_t v = 0u; v < b.activeCpuVfx.Size(); ++v) {
-                    if (b.activeCpuVfx.Data()[v].active &&
-                        (cmd.targetLocalRef == 0u || b.activeCpuVfx.Data()[v].localRef == cmd.targetLocalRef)) {
-                        b.activeCpuVfx.Data()[v].instance.StopEmission();
-                    }
-                }
-                break;
-            }
+            case ScriptUnifiedOpCode::PresEffectStopEmission:
             case ScriptUnifiedOpCode::PresEffectRelease: {
+                if (cmd.targetLocalRef == 0u && cmd.keyA == 0u) {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
+                    break;
+                }
+                bool matched = false;
+                bool sawStaleGen = false;
                 for (size_t v = 0u; v < b.activeCpuVfx.Size(); ++v) {
-                    if (b.activeCpuVfx.Data()[v].active &&
-                        (cmd.targetLocalRef == 0u || b.activeCpuVfx.Data()[v].localRef == cmd.targetLocalRef)) {
-                        b.activeCpuVfx.Data()[v].instance.Cancel();
-                        b.activeCpuVfx.Data()[v].active = false;
+                    auto& slot = b.activeCpuVfx.Data()[v];
+                    if (!slot.active || slot.worldKey != worldKey) {
+                        continue;
                     }
+                    bool isMatch = false;
+                    if (cmd.u32A == 0u) {
+                        isMatch = (slot.createdBatchTick == effectiveTick && slot.localRef == cmd.targetLocalRef);
+                    } else {
+                        const uint64_t targetInst =
+                            (cmd.keyA != 0u) ? cmd.keyA : static_cast<uint64_t>(cmd.targetLocalRef);
+                        if (slot.instanceId == targetInst) {
+                            if (slot.playGeneration == cmd.u32A) {
+                                isMatch = true;
+                            } else {
+                                sawStaleGen = true;
+                            }
+                        }
+                    }
+                    if (isMatch) {
+                        if (cmd.opcode == ScriptUnifiedOpCode::PresEffectStopEmission) {
+                            slot.instance.StopEmission();
+                        } else {
+                            slot.instance.Cancel();
+                            slot.active = false;
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    if (cmd.opcode == ScriptUnifiedOpCode::PresEffectRelease) {
+                        internal::ReclaimInactiveCpuVfxSlots(b);
+                    }
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                } else {
+                    rcpt.errorCode = sawStaleGen ? pc::ContractError::StaleLease : pc::ContractError::NotFound;
                 }
                 break;
             }
@@ -4157,26 +4665,19 @@ void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) 
                 if (cmd.u32C < static_cast<uint32_t>(nova::presentation::quality::QualityTier::Count)) {
                     b.qualityController.ResetState(static_cast<nova::presentation::quality::QualityTier>(cmd.u32C),
                                                    renderer.DeviceGeneration(), 1u);
+                    rcpt.status = pc::ReceiptStatus::Published;
+                    rcpt.errorCode = pc::ContractError::Ok;
+                } else {
+                    rcpt.errorCode = pc::ContractError::InvalidArgument;
                 }
                 break;
             }
             default:
+                // Fail-closed: unimplemented opcodes keep Failed / UnsupportedPlatform.
                 break;
         }
 
-        // Record bounded CommandReceipt for QueryPresentationReceipt / AcknowledgePresentationReceipt.
-        const size_t rcptSlot = static_cast<size_t>((b.nextRequestId - 1u) % b.receipts.Size());
-        nova::presentation::contract::CommandReceipt rcpt{};
-        rcpt.requestId = b.nextRequestId++;
-        rcpt.session = runtimeSessionId;
-        rcpt.world.raw = worldKey;
-        rcpt.programVersion = meta.scriptVersion;
-        rcpt.opOrdinal = op1;
-        rcpt.status = nova::presentation::contract::ReceiptStatus::Published;
-        rcpt.domain = nova::presentation::contract::RequestDomain::FixedStep;
-        rcpt.errorCode = nova::presentation::contract::ContractError::Ok;
-        b.receipts[rcptSlot] = rcpt;
-        b.receiptActive[rcptSlot] = true;
+        recordReceipt(rcpt);
     }
 
     b.stagedStepCmds.Clear();

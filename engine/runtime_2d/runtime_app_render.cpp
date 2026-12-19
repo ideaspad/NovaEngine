@@ -188,15 +188,33 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
 
     // Advance live NEF1 CPU VFX instances in their respective clock domain (60Hz discrete substeps).
     if (!b.activeCpuVfx.IsEmpty()) {
+        constexpr double kCpuVfxFixedStepSec = 1.0 / 60.0;
+        constexpr uint32_t kMaxCpuVfxSubstepsPerFrame = 4u;
+        constexpr double kMaxCpuVfxRemainderSec =
+            kCpuVfxFixedStepSec * static_cast<double>(kMaxCpuVfxSubstepsPerFrame);
+
         uint32_t worldSubsteps = 0u;
         if (!worldPaused && ft.visualDt > 0.0f) {
             b.vfxStepRemainderSec += static_cast<double>(ft.visualDt);
-            while (b.vfxStepRemainderSec >= (1.0 / 60.0) && worldSubsteps < 4u) {
-                b.vfxStepRemainderSec -= (1.0 / 60.0);
+            if (b.vfxStepRemainderSec > kMaxCpuVfxRemainderSec) {
+                b.vfxStepRemainderSec = kMaxCpuVfxRemainderSec;
+            }
+            while (b.vfxStepRemainderSec >= kCpuVfxFixedStepSec && worldSubsteps < kMaxCpuVfxSubstepsPerFrame) {
+                b.vfxStepRemainderSec -= kCpuVfxFixedStepSec;
                 ++worldSubsteps;
             }
         }
-        const uint32_t uiSubsteps = (!hostBlocked && ft.uiUnscaledDt > 0.0f) ? 1u : 0u;
+        uint32_t uiSubsteps = 0u;
+        if (!hostBlocked && ft.uiUnscaledDt > 0.0f) {
+            b.uiVfxStepRemainderSec += static_cast<double>(ft.uiUnscaledDt);
+            if (b.uiVfxStepRemainderSec > kMaxCpuVfxRemainderSec) {
+                b.uiVfxStepRemainderSec = kMaxCpuVfxRemainderSec;
+            }
+            while (b.uiVfxStepRemainderSec >= kCpuVfxFixedStepSec && uiSubsteps < kMaxCpuVfxSubstepsPerFrame) {
+                b.uiVfxStepRemainderSec -= kCpuVfxFixedStepSec;
+                ++uiSubsteps;
+            }
+        }
         for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
             auto& slot = b.activeCpuVfx.Data()[i];
             if (!slot.active || !slot.instance.IsInitialized()) {
@@ -207,6 +225,7 @@ void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, boo
                 (void)slot.instance.AdvanceSteps(steps, {});
             }
         }
+        internal::ReclaimInactiveCpuVfxSlots(b);
     }
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
@@ -332,12 +351,19 @@ void Runtime2DAppImpl::RecordLivePresentationFrameTelemetry(uint64_t extractDura
 
 void Runtime2DAppImpl::DiscardExtractedCandidateFrame() noexcept {
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (extractedUiPresentationPrepared && livePresentation.bundle) {
+        livePresentation.bundle->uiBridge.DiscardPreparedFrame();
+    }
+    extractedUiPresentationPrepared = false;
+    extractedUiNovaViewCallbacks = 0u;
     if (extractedUiFrameBegun && uiEnabled && uiSystem.IsInitialized()) {
         uiSystem.NotifyBatchSubmitted({}, true);
         ++totalUiBatchNotifications;
     }
     extractedUiFrameBegun = false;
 #else
+    extractedUiPresentationPrepared = false;
+    extractedUiNovaViewCallbacks = 0u;
     extractedUiFrameBegun = false;
 #endif
     extractedFrameReady = false;
@@ -568,6 +594,8 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
     uint32_t extractedUiDraws = 0u;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     extractedUiFrameBegun = false;
+    extractedUiPresentationPrepared = false;
+    extractedUiNovaViewCallbacks = 0u;
     extractedUiGraphicsCpuBefore = graphics.CpuCopyBytes();
     if (uiEnabled && uiSystem.IsInitialized() && uiWindowStack.IsInitialized() &&
         uiWindowStack.GetStackDepth() > 0u) {
@@ -580,36 +608,40 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
             extractedUiFrameBegun = true;
             const size_t itemsBeforeUi = graphics.Items().Size();
 
-            // P20: If a <nova-view> presentation document table is mounted, wrap RmlUi render in
-            // ScopedRmlUiPresentationRenderFrame so <nova-view> elements emit inline Graphics2D draws.
-            bool hasMountedUiPresDoc = false;
-            ui_presentation::DocumentTableIdentity activeDocId{};
+            // P20: If one or more <nova-view> presentation document tables are mounted, wrap RmlUi
+            // render in ScopedRmlUiPresentationRenderFrame with all active window bindings so
+            // <nova-view> elements emit inline Graphics2D draws. FinalizeAndPublishFrame is deferred
+            // to StageRenderImpl after GPU submission succeeds (TD-030).
             if (livePresentation.bundle) {
                 auto& b = *livePresentation.bundle;
+                FixedArray<ui_presentation::WindowDocumentBinding, ui_presentation::kMaxDocuments> bindings{};
+                uint32_t bindingCount = 0u;
                 for (size_t di = 0u; di < b.uiMountedDocActive.Size(); ++di) {
-                    if (b.uiMountedDocActive[di]) {
-                        hasMountedUiPresDoc = true;
-                        activeDocId = b.uiMountedDocs[di];
-                        break;
+                    if (b.uiMountedDocActive[di] && bindingCount < bindings.Size()) {
+                        auto& binding = bindings[bindingCount++];
+                        binding.windowId = b.uiMountedDocWindowIds[di].View();
+                        binding.identity = b.uiMountedDocs[di];
                     }
                 }
-                if (hasMountedUiPresDoc) {
+                if (bindingCount > 0u) {
                     ui_presentation::ResetNovaViewRenderTrace();
                     const uint64_t surfRev =
                         screenAdapter.MetricsRevision() > 0u ? screenAdapter.MetricsRevision() : 1u;
-                    (void)b.uiBridge.PrepareFrame(surfRev);
-                    ui_presentation::ScopedRmlUiPresentationRenderFrame scope(
-                        &b.uiBridge, activeDocId, &graphics, dpr > 0.0f ? dpr : 1.0f);
-                    step = uiWindowStack.Render(&graphics);
+                    Result<void> prepPres = b.uiBridge.PrepareFrame(surfRev);
+                    if (prepPres.IsErr()) {
+                        step = prepPres.GetError();
+                    } else {
+                        extractedUiPresentationPrepared = true;
+                        ui_presentation::ScopedRmlUiPresentationRenderFrame scope(
+                            &b.uiBridge,
+                            Span<const ui_presentation::WindowDocumentBinding>(bindings.Data(), bindingCount),
+                            &graphics, dpr > 0.0f ? dpr : 1.0f);
+                        step = uiWindowStack.Render(&graphics);
+                        extractedUiNovaViewCallbacks =
+                            ui_presentation::GetLastNovaViewRenderTrace().onRenderCallbacks;
+                    }
                 } else {
                     step = uiWindowStack.Render(&graphics);
-                }
-                if (hasMountedUiPresDoc) {
-                    (void)b.uiBridge.FinalizeAndPublishFrame(presentFrameId + 1u);
-                    const ui_presentation::RmlUiNovaViewRenderTrace trace =
-                        ui_presentation::GetLastNovaViewRenderTrace();
-                    b.uiNovaViewRenderCallbacks += trace.onRenderCallbacks;
-                    b.uiSlotDrawsLastFrame = static_cast<uint32_t>(b.uiBridge.LastFrameDraws().Size());
                 }
             } else {
                 step = uiWindowStack.Render(&graphics);
@@ -801,6 +833,21 @@ Result<void> Runtime2DAppImpl::StageRenderImpl() noexcept {
         lastUiRenderCostStats.uiPageSamples = urs.pageSamples;
         lastUiRenderCostStats.uiSubmittedChunksLastFrame = uiChunksNotified;
     }
+    if (extractedUiPresentationPrepared && livePresentation.bundle) {
+        if (step.IsOk()) {
+            Result<uint64_t> pub = livePresentation.bundle->uiBridge.FinalizeAndPublishFrame(presentFrameId);
+            livePresentation.bundle->uiNovaViewRenderCallbacks += extractedUiNovaViewCallbacks;
+            livePresentation.bundle->uiSlotDrawsLastFrame =
+                pub.IsOk() ? static_cast<uint32_t>(livePresentation.bundle->uiBridge.LastFrameDraws().Size()) : 0u;
+        } else {
+            livePresentation.bundle->uiBridge.DiscardPreparedFrame();
+        }
+    }
+    extractedUiPresentationPrepared = false;
+    extractedUiNovaViewCallbacks = 0u;
+#else
+    extractedUiPresentationPrepared = false;
+    extractedUiNovaViewCallbacks = 0u;
 #endif
     extractedUiFrameBegun = false;
     extractedFrameReady = false;

@@ -30,9 +30,9 @@
 | 编号与前置 | 已具备的开发证据 | R32 责任与未决条件 |
 |---|---|---|
 | N00 · WP-14 | 已有四端目标、离线图形工具和原生导出入口。R31 干净构建包含 WASM、Android NDK 与 Runtime2D | 平台集成与构建器维护人冻结引擎、同一仓外游戏、工具链和目标清单，核查错误目标拒绝路径，保留 WASM 与 NDK 回归 |
-| N01 · N00、G07、G13 | R29 红米 Android 11，GLES3 与 Vulkan 1.1 直装和通用开发包实跑。Vulkan 五次前后台恢复通过 | Android 维护人用同源工程重建两档 APK、AAB 及派生包，逐包核验签名、实际后端、画面、前后台、输入与长稳。Vulkan 1.3 增强路径和预旋转警告另列 |
+| N01 · N00、G07、G13 | R29 红米 Android 11，GLES3 与 Vulkan 1.1 直装和通用开发包实跑。Vulkan 五次前后台恢复通过 | Android 维护人用同源工程重建两档 APK、AAB 及派生包，逐包核验签名、实际后端、画面、前后台、输入与长稳。按[版本矩阵](../docs/engineering/RENDERING_ACCEPTANCE.md#android-vulkan-版本覆盖)补同包完整 1.3 与缺增强能力设备对照，交 N04 复核。预旋转警告另列。[RFC-0017](../docs/rfc/0017-android-vulkan-capabilities.md) 候选组合待评审 |
 | N02 · N00、G07、G13 | R29 Win32/D3D12 独立窗口、游戏与 20 次新进程启动通过，早期设备移除有独立诊断 | Windows 维护人重建同版原生包，核验 DPI、表面替换、设备丢失恢复、Debug Layer、GBV、DRED 和原生内存。未启用的调试层不计通过 |
-| N03 · N00、G07、G13 | [iPhone 12 开发包复验](../reports/ios-N03-device.md)通过，基于 `8195e75` 加 Mac 侧修改。AOT 与 QA 两个项目和 N04 同源游戏分列 | Windows 提供同版输入和主机检查。项目负责人在 Mac 提交工具链锁、IPA 与签发摘要、dSYM、真机交互与首触、系统选词、逐像素、压力恢复、温升和长稳结果 |
+| N03 · N00、G07、G13 | [iPhone 12 开发包复验](../reports/ios-N03-device.md)通过，基于 `8195e75` 加 Mac 侧修改。AOT 与 QA 两个项目和 N04 同源游戏分列 | 按 [N03 分包](metal-plan.md)和 [A0–A8](../docs/engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)复核。Windows 提供同版输入和主机检查。项目负责人在 Mac 提交工具链锁、IPA 与签发摘要、dSYM、真机交互与首触、系统选词、逐像素、压力恢复、温升和长稳结果 |
 | N04 · G16、N01–N03 | 当前主线。四端均有开发运行记录，版本和游戏输入未统一，尚无同版四端结论 | 集成负责人逐端关联源码、游戏、目标、制品与报告摘要，按相同输入复核画面、冷帧、交互、恢复和长稳。缺端、缺项、不同制品及人工复核分别列出 |
 
 ## 可追溯证据

@@ -65,6 +65,13 @@ concept HasP21PresentationFields = requires(TWorldCtx& w) {
     w.receiptAckCount;
 };
 
+template <typename TWorldCtx>
+concept HasP21ExtendedReceiptFields = requires(TWorldCtx& w) {
+    w.receiptErrorCodes;
+    w.receiptResultHandles;
+    w.receiptPlayGens;
+};
+
 template <typename TArr>
 constexpr uint32_t FixedArrayLen(const TArr& arr) noexcept {
     return static_cast<uint32_t>(sizeof(arr) / sizeof(arr[0]));
@@ -506,6 +513,25 @@ struct NanoAotScriptHostImpl {
             CopyBoundedUtf8(worldStrings.protocolDigest, sizeof(worldStrings.protocolDigest),
                             kScriptPresentationProtocolDigestSha256);
             wctx.protocolDigest = worldStrings.protocolDigest;
+
+            const uint32_t rcptCap = FixedArrayLen(wctx.receiptIds);
+            const uint32_t rcptCount = world.ActivePresentationReceiptCount();
+            uint32_t outIdx = 0u;
+            for (uint32_t i = 0u; i < rcptCount && outIdx < rcptCap; ++i) {
+                IScriptWorldContext::PresentationReceiptSummary summary{};
+                if (!world.ReadActivePresentationReceiptAt(i, summary) || summary.requestId == 0u) {
+                    continue;
+                }
+                wctx.receiptIds[outIdx] = summary.requestId;
+                wctx.receiptStatuses[outIdx] = summary.status;
+                if constexpr (HasP21ExtendedReceiptFields<TWorldCtx>) {
+                    wctx.receiptErrorCodes[outIdx] = summary.errorCode;
+                    wctx.receiptResultHandles[outIdx] = summary.resultHandle;
+                    wctx.receiptPlayGens[outIdx] = summary.playGeneration;
+                }
+                ++outIdx;
+            }
+            wctx.receiptCount = outIdx;
         }
 
         wctx.rngState = world.CurrentRngState();
@@ -1157,6 +1183,9 @@ struct NanoAotScriptHostImpl {
                 const Result<void> ackRes = world.AcknowledgePresentationReceipt(wctx.receiptAcks[a]);
                 if (ackRes.IsErr()) {
                     CopyBoundedView(lastDiag, sizeof(lastDiag), ackRes.GetError().message);
+                    if (!world.ErrorLatch().hasError) {
+                        world.LatchScriptFault(ackRes.GetError());
+                    }
                     return ackRes;
                 }
             }

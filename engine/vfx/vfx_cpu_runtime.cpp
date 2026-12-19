@@ -471,6 +471,81 @@ Result<void> VfxCpuEffectInstance::CloneNodeStates(const Array<NodeState>& src, 
     return Result<void>::Success();
 }
 
+VfxCpuEffectInstance::VfxCpuEffectInstance(VfxCpuEffectInstance&& other) noexcept
+    : m_allocator(other.m_allocator),
+      m_ownedPlan(std::move(other.m_ownedPlan)),
+      m_plan(other.m_plan),
+      m_initialized(other.m_initialized),
+      m_worldKey(other.m_worldKey),
+      m_instanceId(other.m_instanceId),
+      m_playGeneration(other.m_playGeneration),
+      m_deviceEpoch(other.m_deviceEpoch),
+      m_requestedMode(other.m_requestedMode),
+      m_selection(other.m_selection),
+      m_drain(other.m_drain),
+      m_recoveryLog(std::move(other.m_recoveryLog)),
+      m_cascadeStats(other.m_cascadeStats),
+      m_currentStep(other.m_currentStep),
+      m_advanceSeq(other.m_advanceSeq),
+      m_prevAnchor(other.m_prevAnchor),
+      m_currentAnchor(other.m_currentAnchor),
+      m_emitting(other.m_emitting),
+      m_nodes(std::move(other.m_nodes)),
+      m_lastDeathSnapshots(std::move(other.m_lastDeathSnapshots)),
+      m_stepDeathQueue(std::move(other.m_stepDeathQueue)) {
+    other.m_plan = nullptr;
+    other.m_initialized = false;
+    other.m_emitting = false;
+}
+
+VfxCpuEffectInstance& VfxCpuEffectInstance::operator=(VfxCpuEffectInstance&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    m_allocator = other.m_allocator;
+    m_ownedPlan = std::move(other.m_ownedPlan);
+    m_plan = other.m_plan;
+    m_initialized = other.m_initialized;
+    m_worldKey = other.m_worldKey;
+    m_instanceId = other.m_instanceId;
+    m_playGeneration = other.m_playGeneration;
+    m_deviceEpoch = other.m_deviceEpoch;
+    m_requestedMode = other.m_requestedMode;
+    m_selection = other.m_selection;
+    m_drain = other.m_drain;
+    m_recoveryLog = std::move(other.m_recoveryLog);
+    m_cascadeStats = other.m_cascadeStats;
+    m_currentStep = other.m_currentStep;
+    m_advanceSeq = other.m_advanceSeq;
+    m_prevAnchor = other.m_prevAnchor;
+    m_currentAnchor = other.m_currentAnchor;
+    m_emitting = other.m_emitting;
+    m_nodes = std::move(other.m_nodes);
+    m_lastDeathSnapshots = std::move(other.m_lastDeathSnapshots);
+    m_stepDeathQueue = std::move(other.m_stepDeathQueue);
+    other.m_plan = nullptr;
+    other.m_initialized = false;
+    other.m_emitting = false;
+    return *this;
+}
+
+Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, Shared<Nef1Plan> plan, uint64_t worldKey,
+                                              uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                              const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
+                                              uint32_t recoveryLogCapacity) noexcept {
+    if (!plan.IsValid()) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("null shared plan lease"), 0u});
+    }
+    Result<void> res = Initialize(allocator, *plan.Get(), worldKey, instanceId, playGeneration, requestedMode, caps,
+                                  initialAnchor, recoveryLogCapacity);
+    if (res.IsOk()) {
+        m_ownedPlan = std::move(plan);
+        m_plan = m_ownedPlan.Get();
+    }
+    return res;
+}
+
 Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const Nef1Plan& plan, uint64_t worldKey,
                                               uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
                                               const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
@@ -487,6 +562,7 @@ Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const 
                   StringView(CapabilityDiagnosticName(sel.diagnostic)), sel.firstFailedGroupRow});
     }
 
+    m_ownedPlan = Shared<Nef1Plan>{};
     m_allocator = allocator;
     m_plan = &plan;
     m_worldKey = worldKey;
@@ -1225,6 +1301,15 @@ Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t
     return Result<void>::Success();
 }
 
+Result<void> VfxCpuEffectInstance::RecoverFromDeviceLost(const VfxInjectedCapabilities& caps,
+                                                         uint64_t newDeviceEpoch) noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("VFX.Recovery"),
+                                           StringView("cannot recover: missing bound plan"), 0u});
+    }
+    return RecoverFromDeviceLost(*m_plan, caps, newDeviceEpoch);
+}
+
 Result<void> VfxCpuEffectInstance::RecoverFromDeviceLost(const Nef1Plan& plan, const VfxInjectedCapabilities& caps,
                                                          uint64_t newDeviceEpoch) noexcept {
     if (!m_initialized || newDeviceEpoch <= m_deviceEpoch || m_recoveryLog.IsOverflowed() ||
@@ -1232,6 +1317,10 @@ Result<void> VfxCpuEffectInstance::RecoverFromDeviceLost(const Nef1Plan& plan, c
         return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("VFX.Recovery"),
                                            StringView("cannot recover: invalid epoch or missing recovery history"),
                                            0u});
+    }
+    if (!plan.IsValid() || plan.Nodes().Size() != m_nodes.Size()) {
+        return Result<void>::Failure(Error{ErrorCode::IncompatibleContent, StringView("VFX.Recovery"),
+                                           StringView("cannot recover: plan node topology mismatch"), 0u});
     }
     const VfxPlanSelectionResult sel = SelectExecutionPlan(plan, m_requestedMode, caps);
     if (!sel.supported) {

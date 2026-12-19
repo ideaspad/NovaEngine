@@ -17,7 +17,9 @@ python -B shells/ios/export_ios.py --help
 
 ## 在受控 Mac 生成候选
 
-1. 在同一份源码快照准备 [RFC-0014 §2](../../docs/rfc/0014-native-graphics.md) 的受控实装清单与经独立核对的工具链锁。目标为 ios / Metal / release-2d-mobile / arm64 / Release。锁内 minimumOS 使用数字版本，宿主使用 iOS 13 及以上的窗口和字体接口。platform.msl 为 Metal 语言版本。platform.xcodeBuild、sdk.build 分别取 Xcode 和 iPhoneOS SDK 的实际构建号。使用同一份锁定的 RmlUi 和 daScript 源树。实际选中的 Xcode 工具必须与清单一致。
+**当前差异。** [导出工具](export_ios.py)仍保留 13.0 的旧下限，不能用脚本退出成功证明已满足新要求。按 [N03-M01](../../specs/metal-plan.md)补齐版本检查，按 [A0–A4](../../docs/engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)分验。Xcode 27 直接连接调试从 iOS 17 起，15、16 的签名安装与运行单独留证。
+
+1. 在同一份源码快照准备 [RFC-0014 §2](../../docs/rfc/0014-native-graphics.md) 的受控实装清单与经独立核对的工具链锁。目标为 ios / Metal / release-2d-mobile / arm64 / Release。按 [ADR-0031](../../docs/adr/0031-ios-metal-baseline.md) 使用 Xcode 27 起的工具链，基线设 `minimumOS=15.0`、`platform.msl=2.4`，目标三元组为 `arm64-apple-ios15.0`。核对 `xcodebuild -version` 的产品版本，`platform.xcodeBuild`、`sdk.build` 分别取 Xcode 和 iPhoneOS SDK 的实际构建号。使用同一份锁定的 RmlUi 和 daScript 源树。实际选中的 Xcode 工具必须与清单一致。
 2. 在实装清单的 dependencies 中以 dascript 和 rmlui 索引两份源码根目录，在 tools 中登记系统 xcrun、codesign、security 和构建所用的 cmake、xcodebuild、apple-clang、ld、metal、metallib 及离线 Shader 工具。归档前后均会复查受控输入。源码树摘要使用 [CI 快照](../../ci/verify_clean_build.py) 的口径。
 3. 在本机钥匙串预置签名身份，并安装与 Bundle ID 精确匹配的签发描述文件。签发 JSON 仅含下表七个字符串字段。私钥、密码、签名种子均留在受控环境中。引擎清单 Ed25519 签名与 Apple 代码签名分开验证。
 

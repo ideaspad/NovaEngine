@@ -171,6 +171,8 @@ protected:
     void RecordCommittedBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept;
     void RecordCommittedTextureWrite(TextureHandle texture, u32 mipLevel, u32 arrayLayer, TextureAspect aspect,
                                      Origin3D origin, Extent3D extent) noexcept;
+    void EraseCommittedTextureRegion(TextureHandle texture, u32 mipLevel, u32 arrayLayer, TextureAspect aspect,
+                                     Origin3D origin, Extent3D extent) noexcept;
     void MarkViewCommittedWritten(TextureViewHandle view, TextureAspect aspect, bool clearInvalidated) noexcept;
     void InvalidateTextureViewTarget(TextureViewHandle view) noexcept;
     // Direct buffer write validation/tracking for backends (e.g. WebGL2) that

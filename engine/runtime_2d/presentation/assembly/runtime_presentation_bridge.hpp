@@ -127,8 +127,12 @@ struct RuntimePresentationTelemetry {
 [[nodiscard]] Result<uint32_t> CreateRuntimeOffscreenTarget(Runtime2DApp& app, uint32_t width, uint32_t height) noexcept;
 
 // Mounts / closes a document's <nova-view> slot binding table on P20 UiPresentationBridge.
+// MountRuntimeUiPresentationDocumentForWindow scopes bindings to an explicit RmlUi windowId (TD-030).
 [[nodiscard]] Result<uint32_t> MountRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
                                                                   Span<const UiSlotMountDesc> slots) noexcept;
+[[nodiscard]] Result<uint32_t> MountRuntimeUiPresentationDocumentForWindow(Runtime2DApp& app, uint32_t documentSlot,
+                                                                           StringView windowId,
+                                                                           Span<const UiSlotMountDesc> slots) noexcept;
 [[nodiscard]] Result<void> CloseRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
                                                               uint64_t gpuRetireFence = 0u) noexcept;
 

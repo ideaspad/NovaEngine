@@ -24,7 +24,7 @@
 | Web | WASM + WebGL2，ESSL 300，Canvas 或受管 FBO | 已有浏览器运行路径。桌面和移动端使用同一包，分别核对首次绘制、恢复与长稳 |
 | Windows | Win32 表面 + Direct3D 12（DX12，Feature Level 12_0+），离线 DXIL（SM 6.0+） | 依 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014](rfc/0014-native-graphics.md) 独立实现 `d3d12` 后端、DXGI Flip Model、`shells/windows_dx12/` 与正式导出（待实施） |
 | Android | GLES3 + EGL 使用对应 ESSL，Android Vulkan 1.1 及以上使用 SPIR-V | 既有 `vulkan` 后端专职服务 Android Vulkan；两条路径分别核验表面重挂、前后台和设备重建，正式包及完整游戏仍待验收 |
-| iOS | [原生设计](rfc/0014-native-graphics.md)采用 Metal 离线库与 NVSH v2，MoltenVK 为备选 | 后端、原生壳、导出和真机验证待实施。Safari 属于 Web 路径 |
+| iOS | [ADR-0031](adr/0031-ios-metal-baseline.md) 确立 Xcode 27 起，iOS / iPadOS 15.0 起，arm64 Metal 离线库与 NVSH v2 | 后端、原生壳与导出已有[历史开发包实测](../reports/ios-N03-device.md)。本代按 [N03](engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)复测。Safari 属于 Web 路径 |
 
 Null 只提供命令、状态与寿命对照。WebGPU 风格描述显式资源与命令模型。高级特性和其他后端的枚举只作预留。
 
@@ -43,6 +43,8 @@ Null 只提供命令、状态与寿命对照。WebGPU 风格描述显式资源�
 - Tier 0 承担二维基础绘制，限制见 §4.3。启动时查询纹理尺寸、各阶段与合计单元、UBO 范围与对齐、顶点属性和附件上限。
 - Tier 1 规划 Compute、Storage、PushConstants、动态偏移、时间戳与压缩格式等逐项探测能力。
 - Tier 2 规划 Bindless、间接多绘制、独立队列与资源别名。Tier 3 预留网格着色、光线追踪等扩展。档位名称不能代替后端能力查询或用例证据。
+
+**跨后端能力报告。** 公共接口报告当前设备代次内后端能够兑现的能力。设备支持、后端实现、引擎允许和实际选用分别留证。硬件支持某个采样数但后端只创建单采样时，公共报告只允许单采样。未知项保留来源，禁止把未查询解释成硬件不支持。Vulkan 的路径组合见 §7.2.1，Metal 的具体交接见 §7.2.3。
 
 ### 2.3 设备入口
 
@@ -279,14 +281,25 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 
 ### 7.2 原生后端基线：Windows Direct3D 12 与 Android Vulkan 1.1 及以上
 - **Windows Direct3D 12（DX12，已确立）**：最低 `D3D_FEATURE_LEVEL_12_0` 与 Resource Binding Tier 2+；单 `DIRECT` 队列、每在途帧槽独立 `ID3D12CommandAllocator`、流内屏障在渲染通道外翻译为 D3D12 资源屏障；以 64 位单调 `ID3D12Fence` 追踪提交完成与延迟退役（禁止正常帧逐帧等待空闲）；交换链采用 `IDXGISwapChain4` **DXGI Flip Model**（`DXGI_SWAP_EFFECT_FLIP_DISCARD`，可选 `ALLOW_TEARING`），缩放须先等待引用旧缓冲的围栏完成后释放 RTV 再 `ResizeBuffers`；开发验证档强开 `ID3D12Debug` + GPU-Based Validation（GBV）+ `ID3D12InfoQueue` + DRED（缺 `d3d12sdklayers.dll` 必须初始化失败，且禁止静默回退 WARP 或 Vulkan）。详见 [RFC-0014 §4.1](rfc/0014-native-graphics.md)。
-- **Android Vulkan 1.1 基础路径**按 [RFC-0015](rfc/0015-android-vulkan11.md) 使用传统渲染通道、屏障、提交围栏和 VMA。
-- **Android Vulkan 1.3 增强路径**：使用 **`Dynamic Rendering`**（免 `VkRenderPass / VkFramebuffer` 组合缓存）+ **`Synchronization2`**（`vkCmdPipelineBarrier2 / vkQueueSubmit2`）+ **`Timeline Semaphore`** + **VMA**；
-- **`Swapchain ImageCount` 与 `MaxFramesInFlight`（2~3）独立管理**；
-- **Vulkan WSI Binary Semaphore 隔离**：Swapchain Acquire / Present 使用的 Binary Semaphore 不能与普通每帧 Fence/Timeline 混用，Present Wait Semaphore 必须按 Swapchain Image 索引独立管理；窗口最小化/Resize/`OutOfDate`/`SurfaceLost`/`DeviceLost` 均有独立受控恢复流程。
 
-**Vulkan 协商与回收。** 仅在增强路径分别查询并启用 dynamicRendering、synchronization2、timelineSemaphore，检查格式、深度模板和呈现队列，基线要求一个图形队列同时支持呈现。Acquire 信号量随帧槽，在该次等待完成后再用。Present 等待信号量按图像独立分配，重新获得同一图像并等待对应 acquire 后才复用。提交完成不能单独证明呈现已完成。重建时用可用的 present fence 或延后回收旧链，见 [Khronos WSI 指南](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)。
+#### 7.2.1 Android Vulkan 设备选择与回收
 
-**故障恢复与内存。**
+按 [ADR-0028](adr/0028-android-vulkan11.md) 和 [RFC-0015](rfc/0015-android-vulkan11.md)，同一 Vulkan 制品由一个后端在创建设备时选择执行路径。两条路径共用 RHI、Slang 离线产物和游戏内容。路径名称只用于后端诊断，与 §2.2 的公共能力分级分开。指定 Vulkan 时禁止切换到 GLES3。
+
+| 执行路径 | 选择条件 | 渲染与提交 | 呈现资源回收 |
+| --- | --- | --- | --- |
+| `classic` | 基础要求满足，增强条件未齐。包含 1.1、1.2 和缺增强能力的高版本设备 | RenderPass 与 Framebuffer、传统屏障、QueueSubmit 和提交围栏 | 重新取得同一图像并等待获取信号后复用呈现等待信号量，旧链延后回收 |
+| `enhanced` | 实例与物理设备均达到 1.3，增强扩展和特性齐全 | Dynamic Rendering、Synchronization2、QueueSubmit2 和时间线信号量 | 呈现围栏确认完成后回收 |
+
+**基础要求。** [准入判断](../engine/rendering/rhi/backends/vulkan/vulkan_requirements.hpp)分别检查加载器和物理设备达到 1.1、实例支持 `VK_KHR_surface` 与 `VK_KHR_android_surface`、设备支持 `VK_KHR_swapchain`。在同一物理设备上核对同族图形与呈现队列、当前表面可作颜色附件的 RGBA8 UNORM 与 sRGB 非线性色彩空间组合、D32 深度附件、R8 与 RGBA8 采样和上传、RGBA8 读回与颜色混合。无合格设备则报告缺项。验证档另查验证层、调试与同步验证依赖。
+
+**增强要求。** [初始化](../engine/rendering/rhi/backends/vulkan/vulkan_init.inc)另查实例扩展 `VK_KHR_get_surface_capabilities2`、`VK_EXT_surface_maintenance1` 和设备扩展 `VK_EXT_swapchain_maintenance1`。满足查询前提后检查 `dynamicRendering`、`synchronization2`、`timelineSemaphore` 和 `swapchainMaintenance1`。逐设备独立判定，优先完整增强设备，同档保留枚举顺序。创建逻辑设备时按所选路径启用特性和扩展，核对函数入口，VMA 使用协商版本。创建或装载失败须报告阶段，不得将计划路径记为启动成功。
+
+**交换链寿命。** 当前 [Vulkan 后端](../engine/rendering/rhi/backends/vulkan/vulkan_device.cpp#L24)固定使用 2 个在途帧槽，交换链图像数独立确定。Acquire 二进制信号量随帧槽，在该次等待完成后再用。Present 等待信号量按图像分配。提交围栏或时间线到达只能证明提交完成。最小化、改尺寸、表面过期或丢失、设备丢失分别恢复，按[交换链实现](../engine/rendering/rhi/backends/vulkan/vulkan_swapchain.inc)和 [Khronos WSI 指南](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html)核对旧链回收。设备重建时重新协商，旧代句柄、回调与完成值失效。
+
+现行路径按 [N01 矩阵](engineering/RENDERING_ACCEPTANCE.md#android-vulkan-版本覆盖)分验。[RFC-0017](rfc/0017-android-vulkan-capabilities.md) 提议分开选择呈现完成机制，尚未改变本节规则。
+
+#### 7.2.2 跨后端故障恢复与内存
 
 | 场景 | 后端处理 | 验收 |
 | --- | --- | --- |
@@ -294,6 +307,12 @@ Result<void> ProcessScopeUsage(TrackedSubresource& prev, const ResourceUse& next
 | OutOfDate / Suboptimal / SurfaceLost | 暂停获取，处理已取得图像及信号量，按需重建 surface、swapchain 与尺寸相关 RT | 连续缩放、最小化再恢复，旧视图不再解析 |
 | WebGL 上下文丢失 / D3D12 `DEVICE_REMOVED` / Vulkan `DeviceLost` | 停止录制，取消未完成截帧/上传，作废设备代次（D3D12 记录 `GetDeviceRemovedReason()` 及开发档 DRED）。恢复可用后重建管线、占位、常驻资源、图集与几何，再恢复提交。重建失败报告可诊断错误 | 丢失前后玩法指纹不因 GPU 改变，旧设备回调无法覆盖新资源 |
 | 上传环、命令区耗尽 | 纹理上传延至下一帧，必要 Draw 数据不足则明确取消本帧并计数。所有分段按完成令牌回收 | 50K × 48 B 仅实例就占 2,400,000 B，2 MiB 单段不足。测满载、回绕和多帧在途 |
+
+#### 7.2.3 iOS Metal 基础路径与能力边界
+
+按 [ADR-0031](adr/0031-ios-metal-baseline.md) 和 [RFC-0014 §5–6](rfc/0014-native-graphics.md)，在同一原生 Metal 后端验证 Apple3、单采样、设备、队列和表面，基础库采用 MSL 2.4。当前 [MetalDevice](../engine/rendering/rhi/backends/metal/metal_device.mm) 主要提供单层二维纹理、直接绘制和离屏读回。分别核对格式用途、管线与绑定，跟踪命令完成和 drawable 实际显示，重建时重新发布能力。
+
+[RFC-0018](rfc/0018-metal-capabilities.md) 规定待评审的查询与增强方案。Compute、单条间接绘制、Memoryless、纹理数组、MSAA 和 Argument Buffers 各自以可执行的消费者为准。一个可选功能缺失不应关闭无关功能。不得由系统版本、Metal 大版本或 GPU 家族推断整档已通过。按 [N03 开发计划](../specs/metal-plan.md)交回。
 
 ### 7.3 分段帧与提交协议（RFC-0013）
 

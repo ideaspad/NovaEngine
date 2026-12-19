@@ -892,6 +892,170 @@ void Null05SegmentedSubmitPreflightAndPrefix(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void Null06CopyValidityNoLaundering(TestContext& context) {
+    TestAllocator allocator;
+    {
+        auto devRes = MakeDevice(allocator.Context());
+        NOVA_CHECK(context, devRes.IsOk());
+        if (devRes.IsErr()) {
+            return;
+        }
+        Unique<NullDevice> deviceHolder = std::move(devRes.Value());
+        auto& device = *deviceHolder;
+
+        BufferDesc bufDesc{};
+        bufDesc.size = 4096u;
+        bufDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst | BufferUsage::Vertex;
+        auto srcBuf = device.CreateBuffer(bufDesc);
+        auto dstBuf = device.CreateBuffer(bufDesc);
+        auto cleanSrcBuf = device.CreateBuffer(bufDesc);
+        NOVA_CHECK(context, srcBuf.IsOk() && dstBuf.IsOk() && cleanSrcBuf.IsOk());
+        if (srcBuf.IsErr() || dstBuf.IsErr() || cleanSrcBuf.IsErr()) {
+            return;
+        }
+
+        // 1. Write only 48 bytes into srcBuf, then copy 96 bytes into dstBuf.
+        // dstBuf must only report [0, 48) valid, never [0, 96).
+        u8 payload48[48]{};
+        for (u32 i = 0u; i < 48u; ++i) {
+            payload48[i] = static_cast<u8>(i + 1u);
+        }
+        NOVA_CHECK(context, device.WriteBuffer(srcBuf.Value(), 0u, Span<const u8>(payload48, 48u)).IsOk());
+        NOVA_CHECK(context, device.IsBufferRangeWritten(srcBuf.Value(), 0u, 48u));
+        NOVA_CHECK(context, !device.IsBufferRangeWritten(srcBuf.Value(), 0u, 96u));
+
+        {
+            CommandEncoder enc{};
+            NOVA_CHECK(context, enc.Initialize(device, allocator.Context(), {}).IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToBuffer(srcBuf.Value(), 0u, dstBuf.Value(), 0u, 96u).IsOk());
+            auto cb = enc.Finish();
+            NOVA_CHECK(context, cb.IsOk());
+            if (cb.IsOk()) {
+                NOVA_CHECK(context, device.Submit(cb.Value()).IsOk());
+            }
+        }
+        NOVA_CHECK(context, device.IsBufferRangeWritten(dstBuf.Value(), 0u, 48u));
+        NOVA_CHECK(context, !device.IsBufferRangeWritten(dstBuf.Value(), 0u, 96u));
+        NOVA_CHECK(context, !device.IsBufferRangeWritten(dstBuf.Value(), 48u, 48u));
+
+        // 2. Copying an uninitialized source over dstBuf[0..48) must erase dstBuf's prior valid bytes.
+        {
+            CommandEncoder enc{};
+            NOVA_CHECK(context, enc.Initialize(device, allocator.Context(), {}).IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToBuffer(cleanSrcBuf.Value(), 0u, dstBuf.Value(), 0u, 32u).IsOk());
+            auto cb = enc.Finish();
+            NOVA_CHECK(context, cb.IsOk());
+            if (cb.IsOk()) {
+                NOVA_CHECK(context, device.Submit(cb.Value()).IsOk());
+            }
+        }
+        NOVA_CHECK(context, !device.IsBufferRangeWritten(dstBuf.Value(), 0u, 32u));
+        NOVA_CHECK(context, device.IsBufferRangeWritten(dstBuf.Value(), 32u, 16u));
+
+        // 3. Complete writing [48..96) in srcBuf, then copy 96 bytes into dstBuf -> full [0..96) is valid.
+        NOVA_CHECK(context, device.WriteBuffer(srcBuf.Value(), 48u, Span<const u8>(payload48, 48u)).IsOk());
+        {
+            CommandEncoder enc{};
+            NOVA_CHECK(context, enc.Initialize(device, allocator.Context(), {}).IsOk());
+            NOVA_CHECK(context, enc.CopyBufferToBuffer(srcBuf.Value(), 0u, dstBuf.Value(), 0u, 96u).IsOk());
+            auto cb = enc.Finish();
+            NOVA_CHECK(context, cb.IsOk());
+            if (cb.IsOk()) {
+                NOVA_CHECK(context, device.Submit(cb.Value()).IsOk());
+            }
+        }
+        NOVA_CHECK(context, device.IsBufferRangeWritten(dstBuf.Value(), 0u, 96u));
+
+        // 4. CopyBufferToTexture from partially-written staging buffer must NOT mark texture valid.
+        TextureDesc texDesc{};
+        texDesc.extent = Extent3D{4u, 4u, 1u};
+        texDesc.format = Format::RGBA8Unorm;
+        texDesc.usage = TextureUsage::CopyDst | TextureUsage::Sampled;
+        auto tex = device.CreateTexture(texDesc);
+        NOVA_CHECK(context, tex.IsOk());
+        if (tex.IsOk()) {
+            // 4x4 RGBA8 requires 64 bytes; cleanSrcBuf has 0 bytes written, srcBuf at offset 64 has only 32 bytes.
+            {
+                BufferTextureCopy c{};
+                c.buffer = srcBuf.Value();
+                c.bufferOffset = 64u;
+                c.bytesPerRow = 16u;
+                c.rowsPerImage = 4u;
+                c.texture = tex.Value();
+                c.mipLevel = 0u;
+                c.arrayLayer = 0u;
+                c.origin = Origin3D{0u, 0u, 0u};
+                c.extent = Extent3D{4u, 4u, 1u};
+                CommandEncoder enc{};
+                NOVA_CHECK(context, enc.Initialize(device, allocator.Context(), {}).IsOk());
+                NOVA_CHECK(context, enc.CopyBufferToTexture(c).IsOk());
+                auto cb = enc.Finish();
+                NOVA_CHECK(context, cb.IsOk());
+                if (cb.IsOk()) {
+                    NOVA_CHECK(context, device.Submit(cb.Value()).IsOk());
+                }
+            }
+            NOVA_CHECK(context, !device.IsTextureSubresourceWritten(tex.Value(), 0u, 0u, TextureAspect::Color));
+
+            // Copy from fully valid [0..64) of srcBuf -> texture becomes valid.
+            {
+                BufferTextureCopy c{};
+                c.buffer = srcBuf.Value();
+                c.bufferOffset = 0u;
+                c.bytesPerRow = 16u;
+                c.rowsPerImage = 4u;
+                c.texture = tex.Value();
+                c.mipLevel = 0u;
+                c.arrayLayer = 0u;
+                c.origin = Origin3D{0u, 0u, 0u};
+                c.extent = Extent3D{4u, 4u, 1u};
+                CommandEncoder enc{};
+                NOVA_CHECK(context, enc.Initialize(device, allocator.Context(), {}).IsOk());
+                NOVA_CHECK(context, enc.CopyBufferToTexture(c).IsOk());
+                auto cb = enc.Finish();
+                NOVA_CHECK(context, cb.IsOk());
+                if (cb.IsOk()) {
+                    NOVA_CHECK(context, device.Submit(cb.Value()).IsOk());
+                }
+            }
+            NOVA_CHECK(context, device.IsTextureSubresourceWritten(tex.Value(), 0u, 0u, TextureAspect::Color));
+
+            // Overwrite sub-region with uninitialized cleanSrcBuf -> full subresource no longer valid.
+            {
+                BufferTextureCopy c{};
+                c.buffer = cleanSrcBuf.Value();
+                c.bufferOffset = 0u;
+                c.bytesPerRow = 8u;
+                c.rowsPerImage = 2u;
+                c.texture = tex.Value();
+                c.mipLevel = 0u;
+                c.arrayLayer = 0u;
+                c.origin = Origin3D{0u, 0u, 0u};
+                c.extent = Extent3D{2u, 2u, 1u};
+                CommandEncoder enc{};
+                NOVA_CHECK(context, enc.Initialize(device, allocator.Context(), {}).IsOk());
+                NOVA_CHECK(context, enc.CopyBufferToTexture(c).IsOk());
+                auto cb = enc.Finish();
+                NOVA_CHECK(context, cb.IsOk());
+                if (cb.IsOk()) {
+                    NOVA_CHECK(context, device.Submit(cb.Value()).IsOk());
+                }
+            }
+            NOVA_CHECK(context, !device.IsTextureSubresourceWritten(tex.Value(), 0u, 0u, TextureAspect::Color));
+            NOVA_CHECK(context, !device.IsTextureRegionWritten(tex.Value(), 0u, 0u, TextureAspect::Color,
+                                                               Origin3D{0u, 0u, 0u}, Extent3D{2u, 2u, 1u}));
+            NOVA_CHECK(context, device.IsTextureRegionWritten(tex.Value(), 0u, 0u, TextureAspect::Color,
+                                                              Origin3D{2u, 0u, 0u}, Extent3D{2u, 4u, 1u}));
+            (void)device.DestroyTexture(tex.Value());
+        }
+
+        (void)device.DestroyBuffer(srcBuf.Value());
+        (void)device.DestroyBuffer(dstBuf.Value());
+        (void)device.DestroyBuffer(cleanSrcBuf.Value());
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
+}
+
 } // namespace
 
 void RunNullTests(TestContext& context) {
@@ -905,6 +1069,8 @@ void RunNullTests(TestContext& context) {
             Null04InStreamBarriersAndZeroWritePreflight);
     RunCase(context, "NULL-05 segmented submit preflight zero-write and 1st-segment prefix publication",
             Null05SegmentedSubmitPreflightAndPrefix);
+    RunCase(context, "NULL-06 TD-015 buffer and texture copy validity propagation without laundering",
+            Null06CopyValidityNoLaundering);
 }
 
 } // namespace nova::rhi::test

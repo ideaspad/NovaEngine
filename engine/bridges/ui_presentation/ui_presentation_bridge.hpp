@@ -99,6 +99,8 @@ public:
 
     // Finalizes frame, checks latched first error, atomically publishes hit snapshot & presentation token.
     [[nodiscard]] Result<uint64_t> FinalizeAndPublishFrame(uint64_t gpuSubmitFence = 0u) noexcept;
+    // Discards an extracted/prepared frame without modifying published hit snapshots or GPU retire fences.
+    void DiscardPreparedFrame() noexcept;
 
     // Hit testing & pointer capture state machine (rmlui.md §6, frame-walkthrough.md §4).
     [[nodiscard]] SlotHitResult HitTestLogical(Vec2 logicalPoint, float dpr, uint64_t expectedSurfaceRevision) const noexcept;

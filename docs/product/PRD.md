@@ -22,6 +22,8 @@
 
 ## 目标边界
 
+**iOS 兼容范围**　PRD-001、PRD-005 按 [ADR-0031](../adr/0031-ios-metal-baseline.md) 使用 Xcode 27 起的工具链，原生 arm64 包最低部署到 iOS / iPadOS 15.0。GPU 须满足 Apple3 功能集合，按 [N03](../engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)核对安装、实际呈现和恢复。可选增强缺失时保留已验证的基础功能，内容声明的必需能力缺失时明确拒绝。
+
 **二维表现**　调用方能够从工程资产创建 Spine 角色，给武器挂载特效，将同一姿态用于世界与 RmlUi 预览，暂停、换装、关窗和重建后继续使用。按[选型决定](../adr/0029-presentation.md)和[技术方案](../rfc/0016-presentation.md)补充现有需求，含 RenderTexture、离屏渲染与动态二维绘图。逐项对应见[验收矩阵](../engineering/PRESENTATION_ACCEPTANCE.md)。
 
 按 [ADR-0020](../adr/0020-core-scope.md) 聚焦 25 个领域。当前研发目标为[纯核心引擎独立复用](../architecture.md)。调用方负责规则、内容与界面绑定，核心负责确定性执行、资源生命周期、通用交互和绘制。按 [ADR-0022](../adr/0022-showcase-regression.md) 不随引擎维护内置工程及其配套专项。按 [ADR-0024](../adr/0024-four-platform-delivery.md)（取代 [ADR-0021](../adr/0021-drop-native-windows.md)）、[ADR-0026](../adr/0026-native-graphics.md) 与 [ADR-0028](../adr/0028-android-vulkan11.md)，**Windows（Direct3D 12）、Android（GLES3 / Vulkan 1.1 及以上）、iOS（Metal）、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品分验桌面与移动浏览器；各原生平台正式导出、运行壳与真机验收按目标分别留证）。小游戏平台与鸿蒙当前不纳入支持范围。

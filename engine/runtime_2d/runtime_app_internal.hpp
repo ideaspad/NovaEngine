@@ -617,6 +617,9 @@ public:
 
     // Group 6 (P21): Unified Presentation Ops, Receipts, First-Error & Generation
     [[nodiscard]] Result<uint32_t> StagePresentationCommand(const ScriptPresentationCmd& cmd) noexcept override;
+    [[nodiscard]] uint32_t ActivePresentationReceiptCount() const noexcept override;
+    [[nodiscard]] bool ReadActivePresentationReceiptAt(uint32_t index,
+                                                       PresentationReceiptSummary& out) const noexcept override;
     [[nodiscard]] Result<nova::presentation::contract::CommandReceipt> QueryPresentationReceipt(
         uint64_t requestId) const noexcept override;
     [[nodiscard]] Result<void> AcknowledgePresentationReceipt(uint64_t requestId) noexcept override;
@@ -770,7 +773,9 @@ private:
 
 struct LiveCpuVfxSlot {
     bool active = false;
+    uint64_t worldKey = 0u;
     uint64_t assetGuid = 0u;
+    uint64_t createdBatchTick = 0u;
     uint32_t localRef = 0u;
     uint32_t playGeneration = 1u;
     uint64_t instanceId = 0u;
@@ -794,9 +799,44 @@ struct LiveOffscreenTargetRecord {
     uint64_t contentVersion = 0u;
 };
 
+struct LiveTweenRecord {
+    bool active = false;
+    uint64_t worldKey = 0u;
+    uint64_t createdBatchTick = 0u;
+    uint32_t localRef = 0u;
+    uint64_t instanceId = 0u;
+    tween::RequestTicket ticket{};
+    tween::TweenHandle handle{};
+};
+
+struct LiveMaterialParamOverride {
+    bool active = false;
+    uint64_t worldKey = 0u;
+    uint64_t targetRef = 0u;
+    uint64_t materialKey = 0u;
+    uint64_t fieldId = 0u;
+    uint32_t valueType = 0u;
+    float f0 = 0.0f;
+    float f1 = 0.0f;
+    float f2 = 0.0f;
+    float f3 = 0.0f;
+};
+
+struct LiveUiSlotBindingRecord {
+    bool active = false;
+    uint64_t worldKey = 0u;
+    uint64_t docOrWindowKey = 0u;
+    uint64_t slotKey = 0u;
+    uint64_t sourceAssetOrTarget = 0u;
+    uint32_t kind = 0u; // 1 = image, 2 = visual
+};
+
 struct LivePresentationBundle {
     static constexpr size_t kMaxOffscreenTargets = 16u;
     static constexpr size_t kMaxReceiptEntries = 64u;
+    static constexpr size_t kMaxTrackedTweens = 64u;
+    static constexpr size_t kMaxMaterialParamOverrides = 64u;
+    static constexpr size_t kMaxUiSlotBindings = 64u;
 
     AllocatorContext allocator{};
     presentation::PresentationAssemblySession assemblySession{};
@@ -808,8 +848,9 @@ struct LivePresentationBundle {
     tween::TweenEngine tweenEngine{};
     LiveTweenPropertyBridge tweenPropertyBridge{};
 
-    Array<vfx::Nef1Plan> decodedNef1Plans;
+    Array<Shared<vfx::Nef1Plan>> decodedNef1Plans;
     Array<uint64_t> decodedNef1Guids;
+    uint64_t nef1CatalogVersion = 0u;
     Array<LiveCpuVfxSlot> activeCpuVfx;
     vfx::VfxCpuExtractionOutput cpuVfxExtractScratch;
 
@@ -827,6 +868,7 @@ struct LivePresentationBundle {
     ui_presentation::UiPresentationBridge uiBridge{};
     FixedArray<ui_presentation::DocumentTableIdentity, ui_presentation::kMaxDocuments> uiMountedDocs{};
     FixedArray<bool, ui_presentation::kMaxDocuments> uiMountedDocActive{};
+    FixedArray<ui::UiFixedText<64>, ui_presentation::kMaxDocuments> uiMountedDocWindowIds{};
     bool novaViewRegistered = false;
 #endif
 
@@ -834,8 +876,16 @@ struct LivePresentationBundle {
     Array<presentation::StagedPresentationCommand> stagedAssemblyCmds;
     FixedArray<nova::presentation::contract::CommandReceipt, kMaxReceiptEntries> receipts{};
     FixedArray<bool, kMaxReceiptEntries> receiptActive{};
+    FixedArray<LiveTweenRecord, kMaxTrackedTweens> activeTweens{};
+    FixedArray<LiveMaterialParamOverride, kMaxMaterialParamOverrides> materialParamOverrides{};
+    FixedArray<LiveUiSlotBindingRecord, kMaxUiSlotBindings> uiSlotBindings{};
     uint64_t nextRequestId = 1u;
     uint64_t nextVfxInstanceId = 1u;
+    uint32_t nextVfxPlayGeneration = 1u;
+    uint64_t nextTweenInstanceId = 1u;
+    uint64_t receiptOverflowRejected = 0u;
+    bool lastReboundHadError = false;
+    Error lastReboundError{};
     uint64_t nextPresentationFrameId = 1u;
     uint64_t nextQualityFrameId = 1u;
     uint32_t nextTweenScopeId = 1u;
@@ -857,6 +907,7 @@ struct LivePresentationBundle {
     uint32_t qualityEvaluatedWindows = 0u;
     uint32_t qualityGpuUnavailableWindows = 0u;
     double vfxStepRemainderSec = 0.0;
+    double uiVfxStepRemainderSec = 0.0;
 
     explicit LivePresentationBundle(AllocatorContext alloc) noexcept
         : allocator(alloc),
@@ -876,6 +927,26 @@ struct LivePresentationBundle {
           stagedStepCmds(alloc),
           stagedAssemblyCmds(alloc) {}
 };
+
+// Order-preserving compaction for inactive/finished CPU VFX slots so deterministic
+// draw ordering is preserved and Shared<Nef1Plan> leases drop immediately on exit (TD-024/TD-028).
+inline void ReclaimInactiveCpuVfxSlots(LivePresentationBundle& b) noexcept {
+    size_t write = 0u;
+    for (size_t read = 0u; read < b.activeCpuVfx.Size(); ++read) {
+        auto& slot = b.activeCpuVfx.Data()[read];
+        if (!slot.active || slot.instance.IsFinished()) {
+            slot.active = false;
+            continue;
+        }
+        if (write != read) {
+            b.activeCpuVfx.Data()[write] = std::move(slot);
+        }
+        ++write;
+    }
+    while (b.activeCpuVfx.Size() > write) {
+        b.activeCpuVfx.PopBack();
+    }
+}
 
 struct LivePresentationRuntime {
     Unique<LivePresentationBundle> bundle;
@@ -1067,6 +1138,8 @@ struct Runtime2DAppImpl {
     uint64_t totalUiBatchNotifications = 0u;
     bool extractedFrameReady = false;
     bool extractedUiFrameBegun = false;
+    bool extractedUiPresentationPrepared = false;
+    uint32_t extractedUiNovaViewCallbacks = 0u;
     rhi::TextureViewHandle extractedTargetOverride{};
     uint64_t extractedUiGraphicsCpuBefore = 0u;
     uint64_t extractedUiGraphicsCpuAfter = 0u;

@@ -1,5 +1,9 @@
 # 方案提议与评审
 
+[RFC-0018 Metal 设备能力、基础绘制与可选增强](0018-metal-capabilities.md) 评审中。[ADR-0031](../adr/0031-ios-metal-baseline.md) 的构建与部署下限已定，按 [N03 任务表](../../specs/metal-plan.md)交接。
+
+[RFC-0017 Android Vulkan 渲染与呈现能力分开选择](0017-android-vulkan-capabilities.md) 为草案。现行双路径沿用 [ADR-0028](../adr/0028-android-vulkan11.md)，先按 [N01 矩阵](../engineering/RENDERING_ACCEPTANCE.md#android-vulkan-版本覆盖)补齐真机证据。
+
 [RFC-0016 二维游戏表现与运行时集成](0016-presentation.md) 评审中。关联 [ADR-0029](../adr/0029-presentation.md)、[执行计划](../../specs/presentation-plan.md)和[验收矩阵](../engineering/PRESENTATION_ACCEPTANCE.md)。
 
 [RFC-0015 Android Vulkan 1.1 兼容与验证](0015-android-vulkan11.md) 已采纳，关联 [ADR-0028](../adr/0028-android-vulkan11.md)。

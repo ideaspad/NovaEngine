@@ -156,6 +156,26 @@ def check_zero_stl() -> dict[str, Any]:
     return {"status": "PASS" if not violations else "FAIL", "checkedFiles": len(targets), "violations": violations}
 
 
+def _find_vcvars64() -> Path | None:
+    candidates: list[Path] = []
+    env_vcvars = os.environ.get("VCVARS64_BAT", "").strip()
+    if env_vcvars:
+        candidates.append(Path(env_vcvars))
+    candidates.extend([
+        Path(r"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat"),
+        Path(r"D:\BuildTools\VS2022\VC\Auxiliary\Build\vcvars64.bat"),
+    ])
+    for prog_dir in (r"C:\Program Files", r"C:\Program Files (x86)"):
+        for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
+            candidates.append(
+                Path(prog_dir) / "Microsoft Visual Studio" / "2022" / edition / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+            )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def run_cpp_assembly_tests(out_dir: Path, *, clean: bool = False) -> dict[str, Any]:
     build_dir = out_dir / "cpp_build"
     if clean and build_dir.exists():
@@ -164,7 +184,7 @@ def run_cpp_assembly_tests(out_dir: Path, *, clean: bool = False) -> dict[str, A
     need_configure = not (build_dir / "build.ninja").is_file()
 
     # Prefer MSVC via vcvars64.bat on Windows if cl is not already on PATH.
-    vcvars = Path(r"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat")
+    vcvars = _find_vcvars64()
     cmake_exe = shutil.which("cmake")
     ninja_exe = shutil.which("ninja")
     if not cmake_exe or not ninja_exe:
@@ -187,7 +207,7 @@ def run_cpp_assembly_tests(out_dir: Path, *, clean: bool = False) -> dict[str, A
             return {"status": "FAIL", "step": "assert_marker", "output": proc.stdout[-4000:]}
         return {"status": "PASS", "compiler": "cl", "output": proc.stdout.strip()}
 
-    if os.name == "nt" and vcvars.is_file():
+    if os.name == "nt" and vcvars is not None:
         run_bat = out_dir / "run_p23_msvc.cmd"
         lines = [
             "@echo off",
@@ -430,18 +450,18 @@ def run_live_runtime_e2e(out_dir: Path, *, clean: bool = False) -> dict[str, Any
         shutil.rmtree(build_dir)
     src_dir = REPO_ROOT / "tests/presentation/integration"
     need_configure = not (build_dir / "build.ninja").is_file()
-    vcvars = Path(r"D:\UnityBuildTools2022\VC\Auxiliary\Build\vcvars64.bat")
+    vcvars = _find_vcvars64()
     cmake_exe = shutil.which("cmake")
     ninja_exe = shutil.which("ninja")
     if not cmake_exe or not ninja_exe:
         return {"status": "BLOCKED", "reason": "cmake or ninja missing from PATH"}
-    if not (os.name == "nt" and (shutil.which("cl") or vcvars.is_file())):
+    if not (os.name == "nt" and (shutil.which("cl") or vcvars is not None)):
         return {"status": "BLOCKED", "reason": "No C++ host compiler (cl) found on PATH or vcvars64.bat"}
 
     # 1. Build both native P12 nova_vfx_cook_cli and live nova_p23_live_runtime_e2e (with real RmlUi 6.1).
     build_bat = out_dir / "build_p23_live_e2e.cmd"
     lines = ["@echo off"]
-    if not shutil.which("cl") and vcvars.is_file():
+    if not shutil.which("cl") and vcvars is not None:
         lines.extend([f'call "{vcvars}" >nul', "if errorlevel 1 exit /b 1"])
     if need_configure:
         lines.extend([
@@ -601,13 +621,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--cpp-only", action="store_true", help="Run zero-STL audit and C++ assembly tests only")
     parser.add_argument("--clean", action="store_true", help="Clean C++ build directory before configuring")
+    parser.add_argument(
+        "--require-slangc",
+        action="store_true",
+        help="Fail instead of skipping when slangc is unavailable for TD-019 live Slang verification",
+    )
     args = parser.parse_args(argv)
     out_dir = args.output.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    all_keys = (
+        "zeroStl",
+        "p21OpTableParity",
+        "cppAssemblyTests",
+        "v00Exports",
+        "td019LiveSlang",
+        "liveRuntimeE2E",
+    )
+
     report: dict[str, Any] = {
         "suite": "p23_presentation_integration",
         "outputDir": str(out_dir),
+        "requireSlangc": bool(args.require_slangc),
         "zeroStl": check_zero_stl(),
         "p21OpTableParity": run_p21_op_table_parity(),
         "cppAssemblyTests": run_cpp_assembly_tests(out_dir, clean=args.clean),
@@ -616,18 +651,42 @@ def main(argv: list[str] | None = None) -> int:
         report["v00Exports"] = run_v00_exports(out_dir)
         report["td019LiveSlang"] = run_td019_live_slang_check(out_dir)
         report["liveRuntimeE2E"] = run_live_runtime_e2e(out_dir, clean=args.clean)
+    else:
+        for omitted in ("v00Exports", "td019LiveSlang", "liveRuntimeE2E"):
+            report[omitted] = {
+                "status": "SKIPPED_CPP_ONLY",
+                "reason": "omitted by --cpp-only",
+            }
+
+    skipped_checks = [
+        {
+            "check": k,
+            "status": str(report[k].get("status", "UNKNOWN")),
+            "reason": str(report[k].get("reason", "")),
+        }
+        for k in all_keys
+        if str(report[k].get("status", "")).startswith("SKIPPED_")
+    ]
+    executed_checks = len(all_keys) - len(skipped_checks)
+    passed_checks = sum(1 for k in all_keys if report[k].get("status") == "PASS")
+    report["totalChecks"] = len(all_keys)
+    report["executedChecks"] = executed_checks
+    report["passedChecks"] = passed_checks
+    report["skippedChecks"] = skipped_checks
+    report["allChecksExecuted"] = len(skipped_checks) == 0
+
     report_path = out_dir / "p23_integration_report.json"
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     print(json.dumps(report, indent=2, sort_keys=True))
 
-    keys = (
-        ("zeroStl", "p21OpTableParity", "cppAssemblyTests")
-        if args.cpp_only
-        else ("zeroStl", "p21OpTableParity", "cppAssemblyTests", "v00Exports", "td019LiveSlang", "liveRuntimeE2E")
-    )
+    allowed_statuses = {"PASS"}
+    if not args.require_slangc:
+        allowed_statuses.add("SKIPPED_NO_SLANGC")
+    if args.cpp_only:
+        allowed_statuses.add("SKIPPED_CPP_ONLY")
     failed = [
-        k for k in keys
-        if report[k].get("status") not in ("PASS", "SKIPPED_NO_SLANGC")
+        k for k in all_keys
+        if report[k].get("status") not in allowed_statuses
     ]
     return 1 if failed else 0
 

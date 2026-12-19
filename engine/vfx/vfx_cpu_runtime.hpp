@@ -6,6 +6,7 @@
 #include "data/nef1_format.hpp"
 #include "math/vec2.hpp"
 #include "memory/allocator.hpp"
+#include "memory/ownership.hpp"
 #include "particle_buffer.hpp"
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
@@ -240,12 +241,19 @@ public:
     ~VfxCpuEffectInstance() = default;
     VfxCpuEffectInstance(const VfxCpuEffectInstance&) = delete;
     VfxCpuEffectInstance& operator=(const VfxCpuEffectInstance&) = delete;
-    VfxCpuEffectInstance(VfxCpuEffectInstance&&) noexcept = default;
-    VfxCpuEffectInstance& operator=(VfxCpuEffectInstance&&) noexcept = default;
+    VfxCpuEffectInstance(VfxCpuEffectInstance&& other) noexcept;
+    VfxCpuEffectInstance& operator=(VfxCpuEffectInstance&& other) noexcept;
 
     // Initializes preallocated pools from `plan`, selects execution plan with `caps`,
     // and executes initial step-0 sample at `initialAnchor` (with optional prewarm steps).
     [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const Nef1Plan& plan, uint64_t worldKey,
+                                          uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                          const VfxInjectedCapabilities& caps, Vec2 initialAnchor = Vec2(0.0f, 0.0f),
+                                          uint32_t recoveryLogCapacity = 256u) noexcept;
+
+    // Versioned/leased overload (TD-024 / P0-01): pins a Shared<Nef1Plan> lease inside the instance so
+    // catalog replacement or explicit-empty clear cannot dangle m_plan while the effect is still playing.
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, Shared<Nef1Plan> plan, uint64_t worldKey,
                                           uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
                                           const VfxInjectedCapabilities& caps, Vec2 initialAnchor = Vec2(0.0f, 0.0f),
                                           uint32_t recoveryLogCapacity = 256u) noexcept;
@@ -277,6 +285,9 @@ public:
     // Replays from step 0 up to committedStep with notifications suppressed, preserving playGeneration.
     [[nodiscard]] Result<void> RecoverFromDeviceLost(const Nef1Plan& plan, const VfxInjectedCapabilities& caps,
                                                      uint64_t newDeviceEpoch) noexcept;
+    // Recovers using the instance's own pinned plan (safe across catalog replace/clear).
+    [[nodiscard]] Result<void> RecoverFromDeviceLost(const VfxInjectedCapabilities& caps,
+                                                     uint64_t newDeviceEpoch) noexcept;
 
     // Stops root emission while allowing existing particles, child cascades, and keepTail trails to drain.
     void StopEmission() noexcept { m_emitting = false; }
@@ -287,6 +298,10 @@ public:
 
     // World/identity & inspection accessors
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] bool IsFinished() const noexcept {
+        return !m_initialized || m_drain.canceled || m_drain.AllGroupsLatched();
+    }
+    [[nodiscard]] const Shared<Nef1Plan>& OwnedPlan() const noexcept { return m_ownedPlan; }
     [[nodiscard]] uint64_t WorldKey() const noexcept { return m_worldKey; }
     [[nodiscard]] uint64_t InstanceId() const noexcept { return m_instanceId; }
     [[nodiscard]] uint32_t PlayGeneration() const noexcept { return m_playGeneration; }
@@ -354,6 +369,7 @@ private:
     [[nodiscard]] bool IsGroupDrained(const Nef1Plan& plan, uint32_t groupRow) const noexcept;
 
     AllocatorContext m_allocator{};
+    Shared<Nef1Plan> m_ownedPlan{};
     const Nef1Plan* m_plan = nullptr;
     bool m_initialized = false;
     uint64_t m_worldKey = 0u;

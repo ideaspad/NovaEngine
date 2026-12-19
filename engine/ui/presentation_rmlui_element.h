@@ -16,6 +16,8 @@ namespace nova::ui_presentation::detail {
 struct ActiveRmlRenderScope {
     UiPresentationBridge* bridge = nullptr;
     DocumentTableIdentity identity{};
+    FixedArray<WindowDocumentBinding, kMaxDocuments> bindings{};
+    uint32_t bindingCount = 0u;
     render::Graphics2D* graphics2D = nullptr;
     float dpr = 1.0f;
 };
@@ -34,9 +36,11 @@ protected:
 private:
     ui::UiFixedText<64> m_viewKey{};
     uint32_t m_cachedSlotIndex = UINT32_MAX;
+    uint32_t m_cachedDocumentSlot = 0u;
     uint32_t m_cachedDocumentGeneration = 0u;
     uint32_t m_cachedBindingGeneration = 0u;
     uint64_t m_cachedSessionId = 0u;
+    uint64_t m_cachedWorldKey = 0u;
 };
 
 } // namespace nova::ui_presentation::detail

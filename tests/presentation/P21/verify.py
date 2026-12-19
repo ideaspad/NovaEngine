@@ -103,9 +103,10 @@ def discover_sdk(out: Path) -> dict[str, Path]:
         require(builtin_das.is_file(), f"missing {builtin_das}")
         data = builtin_das.read_bytes()
         rows = [",".join(str(b) for b in data[i : i + 32]) for i in range(0, len(data), 32)]
+        joined_rows = ",\n".join(rows)
         hdr = (
             "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n"
-            f"inline constexpr unsigned char kNovaBuiltinDasBytes[] = {{\n{',\n'.join(rows)}\n}};\n"
+            f"inline constexpr unsigned char kNovaBuiltinDasBytes[] = {{\n{joined_rows}\n}};\n"
             f"inline constexpr size_t kNovaBuiltinDasLen = {len(data)}u;\n"
         )
         (gen_inc / "nova_embedded_builtin_das.h").write_text(hdr, encoding="utf-8", newline="\n")
@@ -347,7 +348,8 @@ def main() -> int:
     # 7. Exact 1:1 parity comparison between REAL Interpreter and REAL NanoAOT!
     interp_parity = extract_parity_map(interp_out, "INTERP")
     nano_parity = extract_parity_map(nano_out, "NANO")
-    require(len(interp_parity) == 17, f"unexpected interpreter parity keys: {sorted(interp_parity)}")
+    require(len(interp_parity) == 18, f"unexpected interpreter parity keys: {sorted(interp_parity)}")
+    require("TD027_RECEIPTS" in interp_parity, f"missing TD027_RECEIPTS parity key: {sorted(interp_parity)}")
     require(
         interp_parity == nano_parity,
         f"Interpreter vs NanoAOT parity mismatch!\nINTERP={interp_parity}\nNANO={nano_parity}",

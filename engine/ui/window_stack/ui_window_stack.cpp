@@ -1886,6 +1886,9 @@ struct UiWindowStackImpl {
         const bool hadBarrier = cachedModalBarrierIndex >= 0;
 
         ws->document = doc;
+        if (ws->document != nullptr) {
+            ws->document->SetAttribute("__nova_window_id", MakeRmlString(ws->windowId.View()));
+        }
         ws->documentGeneration = BumpGen(ws->documentGeneration);
         slotDocGenerations[slotIdx] = ws->documentGeneration;
         ws->state = UiWindowState::Active;
@@ -2949,7 +2952,53 @@ size_t UiWindowStack::DrainTextureInvalidations(Span<UiTextureInvalidationEvent>
 
 // ---- Window stack lifecycle operations ----
 
-Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc& desc, bool preloadCandidate) noexcept {
+Result<void> UiWindowStack::ValidateWindowCandidate(const UiWindowDesc& desc) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 3));
+    }
+    if (desc.windowId.IsEmpty() || desc.windowId.Size() >= 64u) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "windowId empty or exceeds 63 bytes", 4));
+    }
+    if (desc.requiredHitElementIds.Size() > kMaxRequiredHitTargets) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::OutOfCapacity, "requiredHitElementIds exceeds max 8", 14));
+    }
+    if (desc.isHudLayer && desc.mode != UiWindowMode::Overlay) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "Layer 0 HUD must use UiWindowMode::Overlay", 11));
+    }
+    Rml::SharedPtr<Rml::StyleSheetContainer> preSheet{};
+    if (desc.applyInitialStyle) {
+        Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes =
+            m_impl->ParseStyleSheet(desc.stylePathOrContent, desc.isInlineStyle);
+        if (sRes.IsErr()) {
+            return Result<void>::Failure(sRes.GetError());
+        }
+        preSheet = std::move(sRes.Value());
+    }
+    Result<Rml::ElementDocument*> dRes =
+        m_impl->LoadCandidateDocument(rmlCtx, desc.rmlPath, desc.rmlContent, desc.isInlineRml);
+    if (dRes.IsErr()) {
+        return Result<void>::Failure(dRes.GetError());
+    }
+    Rml::ElementDocument* tmpDoc = dRes.Value();
+    if (tmpDoc != nullptr) {
+        if (preSheet) {
+            tmpDoc->SetStyleSheetContainer(preSheet);
+            tmpDoc->UpdateDocument();
+        }
+        tmpDoc->Close();
+    }
+    return Result<void>::Success();
+}
+
+Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc& desc, bool preloadCandidate,
+                                                             bool allowActiveSameId) noexcept {
     if (!IsInitialized()) {
         return Result<UiWindowPrepareTicket>::Failure(
             MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
@@ -2985,6 +3034,7 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
     }
 
     bool queuedBehindClosing = false;
+    bool replacingActiveSameId = false;
     uint32_t waitCloseSlot = 0u;
     uint32_t waitCloseGen = 0u;
     const int32_t existingOrderIdx = m_impl->FindOrderIndexById(desc.windowId);
@@ -2999,13 +3049,15 @@ Result<UiWindowPrepareTicket> UiWindowStack::BeginPushWindow(const UiWindowDesc&
             queuedBehindClosing = true;
             waitCloseSlot = existSlot;
             waitCloseGen = ews->generation;
+        } else if (allowActiveSameId && ews != nullptr && ews->state == UiWindowState::Active) {
+            replacingActiveSameId = true;
         } else {
             return Result<UiWindowPrepareTicket>::Failure(
                 MakeStackError(ErrorCode::AlreadyExists, "duplicate active windowId", 5));
         }
     }
 
-    if (m_impl->count >= kMaxWindowStackDepth) {
+    if (!replacingActiveSameId && m_impl->count >= kMaxWindowStackDepth) {
         return Result<UiWindowPrepareTicket>::Failure(
             MakeStackError(ErrorCode::OutOfCapacity, "window stack full", 7));
     }
@@ -4676,6 +4728,9 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
                     ws.document->Close();
                 }
                 ws.document = st.candidateDoc;
+                if (ws.document != nullptr) {
+                    ws.document->SetAttribute("__nova_window_id", MakeRmlString(ws.windowId.View()));
+                }
                 st.candidateDoc = nullptr;
                 ws.documentGeneration = BumpGen(ws.documentGeneration);
                 m_impl->slotDocGenerations[st.slotIndex] = ws.documentGeneration;

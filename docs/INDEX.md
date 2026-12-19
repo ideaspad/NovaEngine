@@ -6,6 +6,8 @@
 
 ## 研发与交付入口
 
+**N03 iOS Metal**　[部署基线](adr/0031-ios-metal-baseline.md) · [能力与增强方案](rfc/0018-metal-capabilities.md) · [开发分包与命令](../specs/metal-plan.md) · [A0–A8 验收](engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)
+
 **二维游戏表现**　[选型边界](adr/0029-presentation.md)确定 RmlUi、官方 Spine、自研特效与对照方向。[技术方案](rfc/0016-presentation.md)串联 01–12、RenderTexture、动态绘图和两项接入。按[实施计划](../specs/presentation-plan.md)查阶段，按[台账](../specs/presentation-work.md)领取 P00–P25，按[验收矩阵](engineering/PRESENTATION_ACCEPTANCE.md)复测。
 
 **二维渲染整改**　从[架构一致性](adr/0025-architecture-consistency.md)、[渲染架构](rfc/0013-rendering-architecture.md)与[原生后端](rfc/0014-native-graphics.md)了解取舍。查[R32 台账](../specs/r32-work.md)与[原派工记录](../specs/rendering-work.md)，按协作规程登记，按[分包表](../specs/rendering-plan.md)查范围，按[集成契约](architecture/RUNTIME_INTEGRATION.md)交接，按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)复核。

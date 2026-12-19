@@ -211,6 +211,58 @@ void MergeBufferValidRange(detail::PodVec<BufferValidRange>& ranges, AllocatorCo
     return cursor >= end;
 }
 
+void SubtractBufferValidRange(detail::PodVec<BufferValidRange>& ranges, AllocatorContext allocator, u64 offset,
+                              u64 size) noexcept {
+    if (size == 0u || ranges.Size() == 0u) {
+        return;
+    }
+    const u64 cutEnd = offset + size;
+    size_t i = 0u;
+    while (i < ranges.Size()) {
+        BufferValidRange* cur = ranges.TryGet(i);
+        const u64 curStart = cur->offset;
+        const u64 curEnd = curStart + cur->size;
+        if (curEnd <= offset) {
+            ++i;
+            continue;
+        }
+        if (curStart >= cutEnd) {
+            break;
+        }
+        if (curStart >= offset && curEnd <= cutEnd) {
+            for (size_t k = i; k + 1u < ranges.Size(); ++k) {
+                *ranges.TryGet(k) = *ranges.TryGet(k + 1u);
+            }
+            ranges.PopBack();
+            continue;
+        }
+        if (curStart < offset && curEnd > cutEnd) {
+            const BufferValidRange right{cutEnd, curEnd - cutEnd};
+            cur->size = offset - curStart;
+            if (!ranges.GetAllocator().IsValid()) {
+                ranges = detail::PodVec<BufferValidRange>(allocator);
+                return;
+            }
+            if (ranges.Reserve(ranges.Size() + 1u) && ranges.TryPushBack(right)) {
+                const size_t insertPos = i + 1u;
+                for (size_t k = ranges.Size() - 1u; k > insertPos; --k) {
+                    *ranges.TryGet(k) = *ranges.TryGet(k - 1u);
+                }
+                *ranges.TryGet(insertPos) = right;
+            }
+            break;
+        }
+        if (curStart < offset) {
+            cur->size = offset - curStart;
+            ++i;
+        } else {
+            cur->offset = cutEnd;
+            cur->size = curEnd - cutEnd;
+            ++i;
+        }
+    }
+}
+
 } // namespace
 
 namespace detail {
@@ -2890,7 +2942,9 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                             MakeError(ErrorCode::InvalidState,
                                       "cannot copy from buffer invalidated by partial submission failure", pos));
                 }
-                if (payload->destinationOffset == 0 && payload->size == dstRec->desc.size) {
+                if (payload->destinationOffset == 0 && payload->size == dstRec->desc.size &&
+                    !srcRec->contentsInvalidated &&
+                    IsBufferRangeCovered(srcRec->writtenRanges, payload->sourceOffset, payload->size)) {
                     ctx.MarkRestored(ResourceKind::Buffer, payload->destination.value);
                 }
                 return Result<void>::Success();
@@ -2935,7 +2989,10 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                     payload->origin.y == 0 && payload->origin.z == 0 &&
                     payload->extent.width == dstTex->desc.extent.width &&
                     payload->extent.height == dstTex->desc.extent.height &&
-                    payload->extent.depth == dstTex->desc.extent.depth) {
+                    payload->extent.depth == dstTex->desc.extent.depth &&
+                    !srcBuf->contentsInvalidated &&
+                    (copyLayout.requiredBytes == 0u ||
+                     IsBufferRangeCovered(srcBuf->writtenRanges, payload->bufferOffset, copyLayout.requiredBytes))) {
                     ctx.MarkRestored(ResourceKind::Texture, payload->texture.value);
                 }
                 return Result<void>::Success();
@@ -3141,6 +3198,86 @@ void DeviceBase::RecordCommittedTextureWrite(TextureHandle texture, u32 mipLevel
         if (!alreadyCovered && record->writtenRegions.Reserve(record->writtenRegions.Size() + 1u)) {
             (void)record->writtenRegions.TryPushBack(
                     TextureWrittenRegion{mipLevel, arrayLayer, aspects[a], x0, y0, x1, y1});
+        }
+    }
+}
+
+void DeviceBase::EraseCommittedTextureRegion(TextureHandle texture, u32 mipLevel, u32 arrayLayer, TextureAspect aspect,
+                                             Origin3D origin, Extent3D extent) noexcept {
+    if (extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    TextureRecord* record = m_textures.Find(texture, code);
+    if (record == nullptr || record->writtenRegions.Size() == 0u || mipLevel >= record->desc.mipLevels ||
+        arrayLayer >= record->desc.arrayLayers) {
+        return;
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(record->desc, mipLevel, mipExtent).IsErr()) {
+        return;
+    }
+    if (origin.x >= mipExtent.width || origin.y >= mipExtent.height) {
+        return;
+    }
+    const u32 cutX0 = origin.x;
+    const u32 cutY0 = origin.y;
+    const u32 maxW = mipExtent.width - origin.x;
+    const u32 maxH = mipExtent.height - origin.y;
+    const u32 cutX1 = cutX0 + (extent.width > maxW ? maxW : extent.width);
+    const u32 cutY1 = cutY0 + (extent.height > maxH ? maxH : extent.height);
+    if (cutX1 <= cutX0 || cutY1 <= cutY0) {
+        return;
+    }
+    TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+    u32 aspectCount = 0;
+    if (!ResolveDeviceAspects(record->desc.format, aspect, aspects, aspectCount)) {
+        return;
+    }
+    for (u32 a = 0; a < aspectCount; ++a) {
+        size_t i = 0u;
+        const size_t initialCount = record->writtenRegions.Size();
+        size_t remaining = initialCount;
+        while (i < remaining) {
+            const TextureWrittenRegion cur = *record->writtenRegions.TryGet(i);
+            if (cur.mipLevel != mipLevel || cur.arrayLayer != arrayLayer || cur.aspect != aspects[a] ||
+                cur.x1 <= cutX0 || cur.x0 >= cutX1 || cur.y1 <= cutY0 || cur.y0 >= cutY1) {
+                ++i;
+                continue;
+            }
+            const u32 ix0 = cur.x0 > cutX0 ? cur.x0 : cutX0;
+            const u32 iy0 = cur.y0 > cutY0 ? cur.y0 : cutY0;
+            const u32 ix1 = cur.x1 < cutX1 ? cur.x1 : cutX1;
+            const u32 iy1 = cur.y1 < cutY1 ? cur.y1 : cutY1;
+            // Remove cur by swapping with the last active entry in [0, remaining) or end.
+            const size_t lastIdx = record->writtenRegions.Size() - 1u;
+            if (i != lastIdx) {
+                *record->writtenRegions.TryGet(i) = *record->writtenRegions.TryGet(lastIdx);
+            }
+            record->writtenRegions.PopBack();
+            if (lastIdx < remaining) {
+                --remaining;
+            }
+            // Emit up to 4 non-overlapping remainder pieces outside [ix0, ix1) x [iy0, iy1).
+            TextureWrittenRegion pieces[4]{};
+            u32 pieceCount = 0u;
+            if (cur.y0 < iy0) {
+                pieces[pieceCount++] = TextureWrittenRegion{mipLevel, arrayLayer, aspects[a], cur.x0, cur.y0, cur.x1, iy0};
+            }
+            if (iy1 < cur.y1) {
+                pieces[pieceCount++] = TextureWrittenRegion{mipLevel, arrayLayer, aspects[a], cur.x0, iy1, cur.x1, cur.y1};
+            }
+            if (cur.x0 < ix0) {
+                pieces[pieceCount++] = TextureWrittenRegion{mipLevel, arrayLayer, aspects[a], cur.x0, iy0, ix0, iy1};
+            }
+            if (ix1 < cur.x1) {
+                pieces[pieceCount++] = TextureWrittenRegion{mipLevel, arrayLayer, aspects[a], ix1, iy0, cur.x1, iy1};
+            }
+            if (pieceCount > 0u && record->writtenRegions.Reserve(record->writtenRegions.Size() + pieceCount)) {
+                for (u32 p = 0u; p < pieceCount; ++p) {
+                    (void)record->writtenRegions.TryPushBack(pieces[p]);
+                }
+            }
         }
     }
 }
@@ -3515,28 +3652,76 @@ SubmissionToken DeviceBase::PublishSubmission(const CommandBuffer& commandBuffer
         } else if (rec.op == CommandOp::CopyBufferToBuffer) {
             const CommandCopyBufferToBufferPayload* payload = rec.TryAs<CommandCopyBufferToBufferPayload>();
             if (payload != nullptr) {
+                const BufferRecord* srcRec = m_buffers.Find(payload->source, code);
                 BufferRecord* dstRec = m_buffers.Find(payload->destination, code);
-                if (dstRec != nullptr) {
-                    if (payload->destinationOffset == 0 && payload->size == dstRec->desc.size) {
+                if (srcRec != nullptr && dstRec != nullptr && payload->size > 0u) {
+                    // Snapshot valid sub-ranges of source within [sourceOffset, sourceOffset + size)
+                    // before mutating dstRec (safe for self-copy where source == destination).
+                    detail::PodVec<BufferValidRange> copiedValid(m_allocator);
+                    const u64 srcStart = payload->sourceOffset;
+                    const u64 srcEnd = srcStart + payload->size;
+                    const bool srcFullyValid =
+                            !srcRec->contentsInvalidated &&
+                            IsBufferRangeCovered(srcRec->writtenRanges, srcStart, payload->size);
+                    if (!srcRec->contentsInvalidated && srcRec->writtenRanges.Size() > 0u) {
+                        for (size_t ri = 0u; ri < srcRec->writtenRanges.Size(); ++ri) {
+                            const BufferValidRange* r = srcRec->writtenRanges.TryGet(ri);
+                            const u64 rStart = r->offset;
+                            const u64 rEnd = rStart + r->size;
+                            if (rEnd <= srcStart || rStart >= srcEnd) {
+                                continue;
+                            }
+                            const u64 isectStart = rStart > srcStart ? rStart : srcStart;
+                            const u64 isectEnd = rEnd < srcEnd ? rEnd : srcEnd;
+                            const u64 dstOff = payload->destinationOffset + (isectStart - srcStart);
+                            const u64 dstLen = isectEnd - isectStart;
+                            if (dstLen > 0u && copiedValid.Reserve(copiedValid.Size() + 1u)) {
+                                (void)copiedValid.TryPushBack(BufferValidRange{dstOff, dstLen});
+                            }
+                        }
+                    }
+                    // Copying unwritten bytes over destination invalidates previously valid bytes in that span.
+                    SubtractBufferValidRange(dstRec->writtenRanges, m_allocator, payload->destinationOffset,
+                                             payload->size);
+                    for (size_t ci = 0u; ci < copiedValid.Size(); ++ci) {
+                        const BufferValidRange* c = copiedValid.TryGet(ci);
+                        RecordCommittedBufferWrite(payload->destination, c->offset, c->size);
+                    }
+                    if (srcFullyValid && payload->destinationOffset == 0 && payload->size == dstRec->desc.size) {
                         dstRec->contentsInvalidated = false;
                     }
-                    RecordCommittedBufferWrite(payload->destination, payload->destinationOffset, payload->size);
                 }
             }
         } else if (rec.op == CommandOp::CopyBufferToTexture) {
             const CommandCopyBufferToTexturePayload* payload = rec.TryAs<CommandCopyBufferToTexturePayload>();
             if (payload != nullptr) {
+                const BufferRecord* srcBuf = m_buffers.Find(payload->buffer, code);
                 TextureRecord* dstTex = m_textures.Find(payload->texture, code);
                 if (dstTex != nullptr) {
-                    if (dstTex->desc.mipLevels == 1u && dstTex->desc.arrayLayers == 1u && payload->origin.x == 0 &&
-                        payload->origin.y == 0 && payload->origin.z == 0 &&
-                        payload->extent.width == dstTex->desc.extent.width &&
-                        payload->extent.height == dstTex->desc.extent.height &&
-                        payload->extent.depth == dstTex->desc.extent.depth) {
-                        dstTex->contentsInvalidated = false;
+                    BufferTextureCopyLayout copyLayout{};
+                    const Result<void> layoutRes = ValidateBufferTextureCopyLayout(
+                            dstTex->desc, payload->mipLevel, payload->arrayLayer, payload->origin, payload->extent,
+                            payload->bytesPerRow, payload->rowsPerImage, false, false, copyLayout);
+                    const bool srcValid =
+                            srcBuf != nullptr && !srcBuf->contentsInvalidated && layoutRes.IsOk() &&
+                            (copyLayout.requiredBytes == 0u ||
+                             IsBufferRangeCovered(srcBuf->writtenRanges, payload->bufferOffset,
+                                                  copyLayout.requiredBytes));
+                    if (srcValid) {
+                        if (dstTex->desc.mipLevels == 1u && dstTex->desc.arrayLayers == 1u && payload->origin.x == 0 &&
+                            payload->origin.y == 0 && payload->origin.z == 0 &&
+                            payload->extent.width == dstTex->desc.extent.width &&
+                            payload->extent.height == dstTex->desc.extent.height &&
+                            payload->extent.depth == dstTex->desc.extent.depth) {
+                            dstTex->contentsInvalidated = false;
+                        }
+                        RecordCommittedTextureWrite(payload->texture, payload->mipLevel, payload->arrayLayer,
+                                                    TextureAspect::All, payload->origin, payload->extent);
+                    } else {
+                        // Do not launder uninitialized buffer bytes into valid texture subresource state.
+                        EraseCommittedTextureRegion(payload->texture, payload->mipLevel, payload->arrayLayer,
+                                                    TextureAspect::All, payload->origin, payload->extent);
                     }
-                    RecordCommittedTextureWrite(payload->texture, payload->mipLevel, payload->arrayLayer,
-                                                TextureAspect::All, payload->origin, payload->extent);
                 }
             }
         }

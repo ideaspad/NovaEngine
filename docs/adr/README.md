@@ -21,6 +21,8 @@
 
 ## 工程决策
 
+- [ADR-0031 iOS Metal 构建与部署基线](0031-ios-metal-baseline.md) 已接受。Xcode 27 起，最低 iOS / iPadOS 15.0。对应 [N03 开发交接](../../specs/metal-plan.md)。
+
 - [ADR-0030 首次正式发布前允许破坏式迭代](0030-pre-release-iteration.md) 局部修订 ADR-0017、0026 的跨版本义务。
 
 - [ADR-0029 二维表现的选型与实现边界](0029-presentation.md) 已接受（2026-12-18）。确定 RmlUi、官方 Spine、自研特效及行为对照，部分修订 ADR-0006、ADR-0020。[RFC-0016](../rfc/0016-presentation.md) 仍在评审。

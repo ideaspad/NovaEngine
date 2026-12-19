@@ -1051,6 +1051,22 @@ Result<void> UiPresentationBridge::PrepareFrame(uint64_t surfaceRevision) noexce
     return Result<void>::Success();
 }
 
+void UiPresentationBridge::DiscardPreparedFrame() noexcept {
+    m_framePrepared = false;
+    m_frameDrawCount = 0u;
+    m_candidateHitCount = 0u;
+    m_nextPaintOrder = 1u;
+    if (m_frameIsolateAllocCount > 0u) {
+        if (m_leases.activeIsolateTargetLeases >= m_frameIsolateAllocCount) {
+            m_leases.activeIsolateTargetLeases -= m_frameIsolateAllocCount;
+        } else {
+            m_leases.activeIsolateTargetLeases = 0u;
+        }
+        m_frameIsolateAllocCount = 0u;
+    }
+    m_firstError.Clear();
+}
+
 Result<uint64_t> UiPresentationBridge::RecordRegularUiDraw(uint32_t documentSlot, const RectF& dstRectPhysical,
                                                            const PixelRectI& clipRectPhysical,
                                                            StringView label) noexcept {

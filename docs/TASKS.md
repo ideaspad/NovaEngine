@@ -12,6 +12,10 @@
 
 **二维渲染整改**　[分包与交接](../specs/rendering-plan.md)中的 G00 文档、G01 六项契约已一次交付。[渲染规格](rfc/0013-rendering-architecture.md)、[原生规格](rfc/0014-native-graphics.md)（含 [ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal 正式定案）和[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)为同一版。G16 和 WP-14 已有 R32 工程验收，N00–N03 已有各平台开发证据。按 [R32 台账](../specs/r32-work.md)复核 N04，不增加历史任务分母。
 
+**N01 Android Vulkan**　按 [RHI §7.2.1](rhi.md#721-android-vulkan-设备选择与回收)和[版本覆盖矩阵](engineering/RENDERING_ACCEPTANCE.md#android-vulkan-版本覆盖)复核同一 Vulkan 包的两条路径，结果交 [N04](../specs/r32-work.md)。[RFC-0017](rfc/0017-android-vulkan-capabilities.md) 的候选组合另行评审。
+
+**N03 iOS Metal**　从 [M00–M10 开发任务表](../specs/metal-plan.md)接手。先按 [ADR-0031](adr/0031-ios-metal-baseline.md) 对齐 Xcode 27、iOS / iPadOS 15.0 和设备报告，再按 [RFC-0018](rfc/0018-metal-capabilities.md) 逐项验证增强功能，交 [A0–A8](engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性) 与 N04 复核。
+
 **P0 精简加固与并行分包 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md)**　Wave 0（`WP-00`）已落地契约冻结与文档对齐；Phase A（`WP-01` 至 `WP-06` 六路并行止血瘦身）→ Gate A → Phase B（`WP-07` 至 `WP-14` 端到端闭环）为原计划顺序。WP-14 已完成 R31、R32 工程回归，产品放行仍被阻塞。性能超红线在实现阶段仅实测留档、不改基线阈值。
 
 **原核心实施包 [TASK-009-08 至 11](../specs/009-industrial/tasks.md)**　按[实施顺序](../specs/implementation.md)派发 25 个领域、30 个子项。先对照[写入范围](../specs/coverage.md)及[原表末尾 C 组](../specs/009-industrial/work.md)认领。技术方案见交付列链接，命令和交接规则见[执行说明](../specs/009-industrial/plan.md)。历史任务不重开。

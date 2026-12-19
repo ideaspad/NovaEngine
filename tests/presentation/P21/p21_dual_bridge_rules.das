@@ -361,4 +361,80 @@ def on_step(var world : Runtime2DWorldCtx) {
         }
         return
     }
+
+    // Mode 25: TD-027 Dual-bridge 64-slot receipt snapshot inspection & same-step ack parity
+    if (tick == 25ul) {
+        let pubStatus = pres_receipt_status(world, 101ul)
+        let pubErr = pres_receipt_error(world, 101ul)
+        let pubHandle = pres_receipt_handle(world, 101ul)
+        let pubPlayGen = pres_receipt_play_gen(world, 101ul)
+
+        let failStatus = pres_receipt_status(world, 102ul)
+        let failErr = pres_receipt_error(world, 102ul)
+        let failHandle = pres_receipt_handle(world, 102ul)
+        let failPlayGen = pres_receipt_play_gen(world, 102ul)
+
+        let staleStatus = pres_receipt_status(world, 103ul)
+        let staleErr = pres_receipt_error(world, 103ul)
+        let staleHandle = pres_receipt_handle(world, 103ul)
+        let stalePlayGen = pres_receipt_play_gen(world, 103ul)
+
+        // Verify 64-slot snapshot coverage at #32 (132), #33 (133), and #64 (164)
+        let s32Status = pres_receipt_status(world, 132ul)
+        let s33Status = pres_receipt_status(world, 133ul)
+        let s64Status = pres_receipt_status(world, 164ul)
+        let s64Handle = pres_receipt_handle(world, 164ul)
+        let s64PlayGen = pres_receipt_play_gen(world, 164ul)
+
+        // Missing receipt must return 0 / false
+        let missStatus = pres_receipt_status(world, 999ul)
+        let missAck = pres_receipt_ack(world, 999ul)
+
+        // Acknowledge #1 (101), #2 (102), and #64 (164); verify same-step status==0 & duplicate ack==false
+        let ack101First = pres_receipt_ack(world, 101ul)
+        let status101After = pres_receipt_status(world, 101ul)
+        let handle101After = pres_receipt_handle(world, 101ul)
+        let playGen101After = pres_receipt_play_gen(world, 101ul)
+        let ack101Dup = pres_receipt_ack(world, 101ul)
+
+        let ack102First = pres_receipt_ack(world, 102ul)
+        let status102After = pres_receipt_status(world, 102ul)
+        let err102After = pres_receipt_error(world, 102ul)
+        let ack102Dup = pres_receipt_ack(world, 102ul)
+
+        let ack164First = pres_receipt_ack(world, 164ul)
+        let status164After = pres_receipt_status(world, 164ul)
+        let ack164Dup = pres_receipt_ack(world, 164ul)
+
+        // Unacked receipt #3 (103) must remain readable
+        let staleAfter = pres_receipt_status(world, 103ul)
+
+        let constOk = (pubStatus == SCRIPT_RECEIPT_PUBLISHED && failStatus == SCRIPT_RECEIPT_FAILED &&
+                       staleStatus == SCRIPT_RECEIPT_STALE && s32Status == SCRIPT_RECEIPT_READY &&
+                       s33Status == SCRIPT_RECEIPT_READY && s64Status == SCRIPT_RECEIPT_PUBLISHED &&
+                       missStatus == SCRIPT_RECEIPT_NONE && status101After == SCRIPT_RECEIPT_NONE &&
+                       status102After == SCRIPT_RECEIPT_NONE && status164After == SCRIPT_RECEIPT_NONE &&
+                       staleAfter == SCRIPT_RECEIPT_STALE) ? 1 : 0
+        let postAckOk = (ack101First && !ack101Dup && handle101After == 0ul && playGen101After == 0u &&
+                         ack102First && !ack102Dup && err102After == 0u &&
+                         ack164First && !ack164Dup && !missAck &&
+                         failHandle == 0ul && failPlayGen == 0u &&
+                         staleHandle == 0ul && stalePlayGen == 0u) ? 1 : 0
+
+        stage_ui_bind_i32(world, "td027", "pub_status", pubStatus)
+        stage_ui_bind_i32(world, "td027", "pub_err", int(pubErr))
+        stage_ui_bind_i32(world, "td027", "pub_handle", int(pubHandle))
+        stage_ui_bind_i32(world, "td027", "pub_play_gen", int(pubPlayGen))
+        stage_ui_bind_i32(world, "td027", "fail_status", failStatus)
+        stage_ui_bind_i32(world, "td027", "fail_err", int(failErr))
+        stage_ui_bind_i32(world, "td027", "stale_status", staleStatus)
+        stage_ui_bind_i32(world, "td027", "stale_err", int(staleErr))
+        stage_ui_bind_i32(world, "td027", "s33_status", s33Status)
+        stage_ui_bind_i32(world, "td027", "s64_status", s64Status)
+        stage_ui_bind_i32(world, "td027", "s64_handle", int(s64Handle))
+        stage_ui_bind_i32(world, "td027", "s64_play_gen", int(s64PlayGen))
+        stage_ui_bind_i32(world, "td027", "const_ok", constOk)
+        stage_ui_bind_i32(world, "td027", "post_ack_ok", postAckOk)
+        return
+    }
 }

@@ -71,6 +71,48 @@ public:
     Sha256Hasher presHasher{};
     Sha256Digest lastPresDigest{};
 
+    // TD-027 deterministic 64-slot presentation receipt table & script observation capture
+    static constexpr uint32_t kReceiptCap = 64u;
+    CommandReceipt seededReceipts[kReceiptCap]{};
+    bool seededReceiptActive[kReceiptCap]{};
+    uint32_t seededReceiptAckCount = 0u;
+    int32_t td027PubStatus = -1;
+    int32_t td027PubErr = -1;
+    int32_t td027PubHandle = -1;
+    int32_t td027PubPlayGen = -1;
+    int32_t td027FailStatus = -1;
+    int32_t td027FailErr = -1;
+    int32_t td027StaleStatus = -1;
+    int32_t td027StaleErr = -1;
+    int32_t td027S33Status = -1;
+    int32_t td027S64Status = -1;
+    int32_t td027S64Handle = -1;
+    int32_t td027S64PlayGen = -1;
+    int32_t td027ConstOk = 0;
+    int32_t td027PostAckOk = 0;
+
+    void ResetReceipts() noexcept {
+        for (uint32_t i = 0u; i < kReceiptCap; ++i) {
+            seededReceipts[i] = CommandReceipt{};
+            seededReceiptActive[i] = false;
+        }
+        seededReceiptAckCount = 0u;
+    }
+
+    bool SeedReceipt(const CommandReceipt& rcpt) noexcept {
+        if (!rcpt.IsConsistent() || rcpt.requestId == 0u) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < kReceiptCap; ++i) {
+            if (!seededReceiptActive[i]) {
+                seededReceipts[i] = rcpt;
+                seededReceiptActive[i] = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
     void ResetQueue() noexcept {
         queueHead = 0u;
         queueTail = 0u;
@@ -130,6 +172,20 @@ public:
         lastIdSum = 0;
         lastRecoveryGen = 0;
         lastUiArg[0] = '\0';
+        td027PubStatus = -1;
+        td027PubErr = -1;
+        td027PubHandle = -1;
+        td027PubPlayGen = -1;
+        td027FailStatus = -1;
+        td027FailErr = -1;
+        td027StaleStatus = -1;
+        td027StaleErr = -1;
+        td027S33Status = -1;
+        td027S64Status = -1;
+        td027S64Handle = -1;
+        td027S64PlayGen = -1;
+        td027ConstOk = 0;
+        td027PostAckOk = 0;
         presHasher.Reset();
         candidateFieldCount = committedFieldCount;
         for (uint32_t i = 0u; i < committedFieldCount; ++i) {
@@ -291,6 +347,22 @@ public:
             if (model == StringView("td017") && field == StringView("seq_sum")) lastSeqSum = value;
             if (model == StringView("td017") && field == StringView("id_sum")) lastIdSum = value;
             if (model == StringView("recovery") && field == StringView("gen")) lastRecoveryGen = value;
+            if (model == StringView("td027")) {
+                if (field == StringView("pub_status")) td027PubStatus = value;
+                if (field == StringView("pub_err")) td027PubErr = value;
+                if (field == StringView("pub_handle")) td027PubHandle = value;
+                if (field == StringView("pub_play_gen")) td027PubPlayGen = value;
+                if (field == StringView("fail_status")) td027FailStatus = value;
+                if (field == StringView("fail_err")) td027FailErr = value;
+                if (field == StringView("stale_status")) td027StaleStatus = value;
+                if (field == StringView("stale_err")) td027StaleErr = value;
+                if (field == StringView("s33_status")) td027S33Status = value;
+                if (field == StringView("s64_status")) td027S64Status = value;
+                if (field == StringView("s64_handle")) td027S64Handle = value;
+                if (field == StringView("s64_play_gen")) td027S64PlayGen = value;
+                if (field == StringView("const_ok")) td027ConstOk = value;
+                if (field == StringView("post_ack_ok")) td027PostAckOk = value;
+            }
         }
         return r;
     }
@@ -366,6 +438,79 @@ public:
         presHasher.Update(wire, sizeof(wire));
         ++presCmdCount;
         return Result<uint32_t>::Success(localRef);
+    }
+
+    uint32_t ActivePresentationReceiptCount() const noexcept override {
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < kReceiptCap; ++i) {
+            if (seededReceiptActive[i]) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    bool ReadActivePresentationReceiptAt(uint32_t index, PresentationReceiptSummary& out) const noexcept override {
+        uint32_t activeIdx[kReceiptCap]{};
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < kReceiptCap; ++i) {
+            if (seededReceiptActive[i]) {
+                activeIdx[count++] = i;
+            }
+        }
+        // Deterministic ascending sort by requestId (zero heap, zero STL).
+        for (uint32_t i = 1u; i < count; ++i) {
+            const uint32_t key = activeIdx[i];
+            const uint64_t keyReq = seededReceipts[key].requestId;
+            uint32_t j = i;
+            while (j > 0u && seededReceipts[activeIdx[j - 1u]].requestId > keyReq) {
+                activeIdx[j] = activeIdx[j - 1u];
+                --j;
+            }
+            activeIdx[j] = key;
+        }
+        if (index >= count) {
+            return false;
+        }
+        const CommandReceipt& r = seededReceipts[activeIdx[index]];
+        out.requestId = r.requestId;
+        out.status = static_cast<int32_t>(r.status);
+        out.errorCode = static_cast<uint32_t>(r.errorCode);
+        out.resultHandle = r.resultHandle.IsValid() ? static_cast<uint64_t>(r.resultHandle.slot) : 0u;
+        out.playGeneration = r.resultHandle.IsValid() ? r.resultHandle.playGeneration : 0u;
+        out.opOrdinal = r.opOrdinal;
+        return true;
+    }
+
+    Result<CommandReceipt> QueryPresentationReceipt(uint64_t requestId) const noexcept override {
+        if (requestId == 0u) {
+            return Result<CommandReceipt>::Failure(
+                Error{ErrorCode::NotFound, StringView("P21"), StringView("receipt not found"), 51u});
+        }
+        for (uint32_t i = 0u; i < kReceiptCap; ++i) {
+            if (seededReceiptActive[i] && seededReceipts[i].requestId == requestId) {
+                return Result<CommandReceipt>::Success(seededReceipts[i]);
+            }
+        }
+        return Result<CommandReceipt>::Failure(
+            Error{ErrorCode::NotFound, StringView("P21"), StringView("receipt not found"), 51u});
+    }
+
+    Result<void> AcknowledgePresentationReceipt(uint64_t requestId) noexcept override {
+        if (requestId == 0u) {
+            return Result<void>::Failure(
+                Error{ErrorCode::NotFound, StringView("P21"), StringView("receipt not found"), 52u});
+        }
+        for (uint32_t i = 0u; i < kReceiptCap; ++i) {
+            if (seededReceiptActive[i] && seededReceipts[i].requestId == requestId) {
+                seededReceiptActive[i] = false;
+                seededReceipts[i] = CommandReceipt{};
+                ++seededReceiptAckCount;
+                return Result<void>::Success();
+            }
+        }
+        return Result<void>::Failure(
+            Error{ErrorCode::NotFound, StringView("P21"), StringView("receipt not found"), 52u});
     }
 
     FirstError FirstErrorRecord() const noexcept override { return batch.errorLatch.First(); }
@@ -672,6 +817,97 @@ bool RunCommonBridgeParitySuite(IScriptHost2D& host, const char* profileTag) {
     CHECK(world.FirstErrorRecord().code == ContractError::OutOfCapacity && world.FirstErrorRecord().opIndex == 258u);
     printf("PARITY[%s] MIXED_UI_256_257_PARITY=PASS err=%u op=%u\n", profileTag,
            static_cast<unsigned>(world.FirstErrorRecord().code), world.FirstErrorRecord().opIndex);
+
+    // 9. TD-027 Dual-bridge 64-slot receipt snapshot inspection & same-step ack parity
+    world.ResetReceipts();
+    const WorldKey wk = WorldKey::Pack(1u, 1u);
+    {
+        CommandReceipt rPub{};
+        rPub.requestId = 101u;
+        rPub.session = 1u;
+        rPub.world = wk;
+        rPub.programVersion = 1u;
+        rPub.opOrdinal = 1u;
+        rPub.status = ReceiptStatus::Published;
+        rPub.errorCode = ContractError::Ok;
+        rPub.resultHandle = PresentationHandle{1u, wk, 42u, 3u, 7u, ObjectKind::EffectInstance, 0u};
+        CHECK(world.SeedReceipt(rPub));
+
+        CommandReceipt rFail{};
+        rFail.requestId = 102u;
+        rFail.session = 1u;
+        rFail.world = wk;
+        rFail.programVersion = 1u;
+        rFail.opOrdinal = 2u;
+        rFail.status = ReceiptStatus::Failed;
+        rFail.errorCode = ContractError::UnsupportedPlatform;
+        CHECK(world.SeedReceipt(rFail));
+
+        CommandReceipt rStale{};
+        rStale.requestId = 103u;
+        rStale.session = 1u;
+        rStale.world = wk;
+        rStale.programVersion = 1u;
+        rStale.opOrdinal = 3u;
+        rStale.status = ReceiptStatus::Stale;
+        rStale.errorCode = ContractError::StaleLease;
+        CHECK(world.SeedReceipt(rStale));
+
+        for (uint32_t slot = 4u; slot <= 63u; ++slot) {
+            CommandReceipt rMid{};
+            rMid.requestId = 100u + slot;
+            rMid.session = 1u;
+            rMid.world = wk;
+            rMid.programVersion = 1u;
+            rMid.opOrdinal = slot;
+            rMid.status = ReceiptStatus::Ready;
+            rMid.errorCode = ContractError::Ok;
+            rMid.resultHandle = PresentationHandle{1u, wk, 100u + slot, 1u, 1u, ObjectKind::TweenInstance, 0u};
+            CHECK(world.SeedReceipt(rMid));
+        }
+
+        CommandReceipt r64{};
+        r64.requestId = 164u;
+        r64.session = 1u;
+        r64.world = wk;
+        r64.programVersion = 1u;
+        r64.opOrdinal = 64u;
+        r64.status = ReceiptStatus::Published;
+        r64.errorCode = ContractError::Ok;
+        r64.resultHandle = PresentationHandle{1u, wk, 640u, 2u, 9u, ObjectKind::EffectInstance, 0u};
+        CHECK(world.SeedReceipt(r64));
+        CHECK(world.ActivePresentationReceiptCount() == 64u);
+    }
+
+    world.BeginStep(25u);
+    CHECK(host.StepWorld(world).IsOk());
+    CHECK(!world.ErrorLatch().hasError);
+    CHECK(world.td027PubStatus == static_cast<int32_t>(ReceiptStatus::Published));
+    CHECK(world.td027PubErr == static_cast<int32_t>(ContractError::Ok));
+    CHECK(world.td027PubHandle == 42);
+    CHECK(world.td027PubPlayGen == 7);
+    CHECK(world.td027FailStatus == static_cast<int32_t>(ReceiptStatus::Failed));
+    CHECK(world.td027FailErr == static_cast<int32_t>(ContractError::UnsupportedPlatform));
+    CHECK(world.td027StaleStatus == static_cast<int32_t>(ReceiptStatus::Stale));
+    CHECK(world.td027StaleErr == static_cast<int32_t>(ContractError::StaleLease));
+    CHECK(world.td027S33Status == static_cast<int32_t>(ReceiptStatus::Ready));
+    CHECK(world.td027S64Status == static_cast<int32_t>(ReceiptStatus::Published));
+    CHECK(world.td027S64Handle == 640);
+    CHECK(world.td027S64PlayGen == 9);
+    CHECK(world.td027ConstOk == 1);
+    CHECK(world.td027PostAckOk == 1);
+    CHECK(world.seededReceiptAckCount == 3u);
+    CHECK(world.ActivePresentationReceiptCount() == 61u);
+    CHECK(world.QueryPresentationReceipt(101u).Code() == ErrorCode::NotFound);
+    CHECK(world.QueryPresentationReceipt(102u).Code() == ErrorCode::NotFound);
+    CHECK(world.QueryPresentationReceipt(164u).Code() == ErrorCode::NotFound);
+    CHECK(world.QueryPresentationReceipt(103u).IsOk());
+    printf("PARITY[%s] TD027_RECEIPTS=PASS pub=%d/%d/%d/%d fail=%d/%d stale=%d/%d s33=%d s64=%d/%d/%d ack=%u/%u\n",
+           profileTag, world.td027PubStatus, world.td027PubErr, world.td027PubHandle, world.td027PubPlayGen,
+           world.td027FailStatus, world.td027FailErr, world.td027StaleStatus, world.td027StaleErr,
+           world.td027S33Status, world.td027S64Status, world.td027S64Handle, world.td027S64PlayGen,
+           world.seededReceiptAckCount, world.ActivePresentationReceiptCount());
+    world.ResetReceipts();
 
     return true;
 }

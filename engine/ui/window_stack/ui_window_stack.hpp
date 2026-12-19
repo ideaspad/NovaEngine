@@ -391,7 +391,9 @@ public:
     // Explicit async state machine transitions:
     //   Idle -> Preparing -> Active -> Closing -> Idle
     [[nodiscard]] Result<UiWindowPrepareTicket> BeginPushWindow(const UiWindowDesc& desc,
-                                                                bool preloadCandidate = false) noexcept;
+                                                                bool preloadCandidate = false,
+                                                                bool allowActiveSameId = false) noexcept;
+    [[nodiscard]] Result<void> ValidateWindowCandidate(const UiWindowDesc& desc) noexcept;
     [[nodiscard]] Result<UiWindowHandle> CompletePushWindow(UiWindowPrepareTicket ticket,
                                                             const UiWindowPreparedPayload* payload = nullptr) noexcept;
     [[nodiscard]] Result<void> CancelPreparingWindow(UiWindowPrepareTicket ticket) noexcept;

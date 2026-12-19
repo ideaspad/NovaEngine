@@ -1198,6 +1198,20 @@ public:
                                                StringView("presentation commands not enabled on this world context"),
                                                50u});
     }
+    // Snapshot summary of an active unacknowledged presentation receipt (used by NanoAOT host parity).
+    struct PresentationReceiptSummary {
+        uint64_t requestId = 0u;
+        int32_t status = 0;
+        uint32_t errorCode = 0u;
+        uint64_t resultHandle = 0u;
+        uint32_t playGeneration = 0u;
+        uint32_t opOrdinal = 0u;
+    };
+    [[nodiscard]] virtual uint32_t ActivePresentationReceiptCount() const noexcept { return 0u; }
+    [[nodiscard]] virtual bool ReadActivePresentationReceiptAt(uint32_t /*index*/,
+                                                               PresentationReceiptSummary& /*out*/) const noexcept {
+        return false;
+    }
     [[nodiscard]] virtual Result<nova::presentation::contract::CommandReceipt> QueryPresentationReceipt(
         uint64_t /*requestId*/) const noexcept {
         return Result<nova::presentation::contract::CommandReceipt>::Failure(

@@ -52,14 +52,54 @@ void NovaViewElement::OnAttributeChange(const Rml::ElementAttributes& changedAtt
         const Rml::String key = GetAttribute<Rml::String>("view-key", "");
         m_viewKey.Assign(StringView(key.c_str(), key.size()));
         m_cachedSlotIndex = UINT32_MAX;
+        m_cachedDocumentSlot = 0u;
         m_cachedDocumentGeneration = 0u;
         m_cachedBindingGeneration = 0u;
+        m_cachedWorldKey = 0u;
     }
 }
 
 void NovaViewElement::OnRender() {
     ++g_trace.onRenderCallbacks;
-    if (g_activeScope.bridge == nullptr || !g_activeScope.identity.IsValid()) {
+    if (g_activeScope.bridge == nullptr) {
+        return;
+    }
+
+    // Resolve the DocumentTableIdentity scoped to this element's owner window document (TD-030).
+    DocumentTableIdentity resolvedDocId{};
+    if (g_activeScope.bindingCount > 0u) {
+        StringView ownerWindowId{};
+        Rml::String ownerWinAttr{};
+        if (Rml::ElementDocument* ownerDoc = GetOwnerDocument(); ownerDoc != nullptr) {
+            ownerWinAttr = ownerDoc->GetAttribute<Rml::String>("__nova_window_id", "");
+            ownerWindowId = StringView(ownerWinAttr.c_str(), ownerWinAttr.size());
+        }
+        bool matchedExplicit = false;
+        if (!ownerWindowId.IsEmpty()) {
+            for (uint32_t bi = 0u; bi < g_activeScope.bindingCount; ++bi) {
+                const WindowDocumentBinding& b = g_activeScope.bindings[bi];
+                if (!b.windowId.IsEmpty() && b.windowId == ownerWindowId && b.identity.IsValid()) {
+                    resolvedDocId = b.identity;
+                    matchedExplicit = true;
+                    break;
+                }
+            }
+        }
+        if (!matchedExplicit) {
+            // Fallback ONLY to an unbound (empty windowId) entry for legacy single-doc mounts.
+            for (uint32_t bi = 0u; bi < g_activeScope.bindingCount; ++bi) {
+                const WindowDocumentBinding& b = g_activeScope.bindings[bi];
+                if (b.windowId.IsEmpty() && b.identity.IsValid()) {
+                    resolvedDocId = b.identity;
+                    break;
+                }
+            }
+        }
+    } else if (g_activeScope.identity.IsValid()) {
+        resolvedDocId = g_activeScope.identity;
+    }
+
+    if (!resolvedDocId.IsValid()) {
         return;
     }
 
@@ -71,19 +111,22 @@ void NovaViewElement::OnRender() {
         return;
     }
 
-    // Resolve view-key to bounded slot index once per (session, docGen, bindingGen): zero string lookup on hot path!
-    if (m_cachedSlotIndex == UINT32_MAX || m_cachedSessionId != g_activeScope.identity.sessionId ||
-        m_cachedDocumentGeneration != g_activeScope.identity.documentGeneration ||
-        m_cachedBindingGeneration != g_activeScope.identity.bindingGeneration) {
+    // Resolve view-key to bounded slot index once per (session, world, docSlot, docGen, bindingGen).
+    if (m_cachedSlotIndex == UINT32_MAX || m_cachedSessionId != resolvedDocId.sessionId ||
+        m_cachedWorldKey != resolvedDocId.worldKey || m_cachedDocumentSlot != resolvedDocId.documentSlot ||
+        m_cachedDocumentGeneration != resolvedDocId.documentGeneration ||
+        m_cachedBindingGeneration != resolvedDocId.bindingGeneration) {
         const Result<uint32_t> lookupRes =
-            g_activeScope.bridge->LookupSlotIndexByKey(g_activeScope.identity, m_viewKey.View());
+            g_activeScope.bridge->LookupSlotIndexByKey(resolvedDocId, m_viewKey.View());
         if (lookupRes.IsErr()) {
             return;
         }
         m_cachedSlotIndex = lookupRes.Value();
-        m_cachedSessionId = g_activeScope.identity.sessionId;
-        m_cachedDocumentGeneration = g_activeScope.identity.documentGeneration;
-        m_cachedBindingGeneration = g_activeScope.identity.bindingGeneration;
+        m_cachedSessionId = resolvedDocId.sessionId;
+        m_cachedWorldKey = resolvedDocId.worldKey;
+        m_cachedDocumentSlot = resolvedDocId.documentSlot;
+        m_cachedDocumentGeneration = resolvedDocId.documentGeneration;
+        m_cachedBindingGeneration = resolvedDocId.bindingGeneration;
         ++g_trace.resolvedSlotLookups;
     } else {
         ++g_trace.cachedSlotHits;
@@ -134,7 +177,7 @@ void NovaViewElement::OnRender() {
             : 0u;
 
     const Result<void> renderRes =
-        g_activeScope.bridge->RenderSlotInPlace(g_activeScope.identity, geom, g_activeScope.graphics2D);
+        g_activeScope.bridge->RenderSlotInPlace(resolvedDocId, geom, g_activeScope.graphics2D);
     (void)renderRes;
 
     const uint64_t g2dItemsAfter =
@@ -172,8 +215,25 @@ ScopedRmlUiPresentationRenderFrame::ScopedRmlUiPresentationRenderFrame(UiPresent
                                                                        render::Graphics2D* graphics2D,
                                                                        float dpr) noexcept
     : m_active(true) {
+    detail::g_activeScope = detail::ActiveRmlRenderScope{};
     detail::g_activeScope.bridge = bridge;
     detail::g_activeScope.identity = identity;
+    detail::g_activeScope.graphics2D = graphics2D;
+    detail::g_activeScope.dpr = dpr > 0.0f ? dpr : 1.0f;
+}
+
+ScopedRmlUiPresentationRenderFrame::ScopedRmlUiPresentationRenderFrame(UiPresentationBridge* bridge,
+                                                                       Span<const WindowDocumentBinding> bindings,
+                                                                       render::Graphics2D* graphics2D,
+                                                                       float dpr) noexcept
+    : m_active(true) {
+    detail::g_activeScope = detail::ActiveRmlRenderScope{};
+    detail::g_activeScope.bridge = bridge;
+    const size_t n = bindings.Size() < kMaxDocuments ? bindings.Size() : kMaxDocuments;
+    for (size_t i = 0u; i < n; ++i) {
+        detail::g_activeScope.bindings[i] = bindings[i];
+    }
+    detail::g_activeScope.bindingCount = static_cast<uint32_t>(n);
     detail::g_activeScope.graphics2D = graphics2D;
     detail::g_activeScope.dpr = dpr > 0.0f ? dpr : 1.0f;
 }

@@ -35,11 +35,20 @@ struct RmlUiNovaViewRenderTrace {
 [[nodiscard]] RmlUiNovaViewRenderTrace GetLastNovaViewRenderTrace() noexcept;
 void ResetNovaViewRenderTrace() noexcept;
 
+// Per-window binding associating an RmlUi windowId with a mounted DocumentTableIdentity.
+// An empty windowId acts as a fallback ONLY for windows without an explicit binding.
+struct WindowDocumentBinding {
+    StringView windowId{};
+    DocumentTableIdentity identity{};
+};
+
 // RAII scope that installs the active UiPresentationBridge & document table identity
 // around UiSystem::RenderContext(ctx, graphics2D), matching rmlui.md §4.
 class ScopedRmlUiPresentationRenderFrame {
 public:
     ScopedRmlUiPresentationRenderFrame(UiPresentationBridge* bridge, const DocumentTableIdentity& identity,
+                                       render::Graphics2D* graphics2D, float dpr = 1.0f) noexcept;
+    ScopedRmlUiPresentationRenderFrame(UiPresentationBridge* bridge, Span<const WindowDocumentBinding> bindings,
                                        render::Graphics2D* graphics2D, float dpr = 1.0f) noexcept;
     ~ScopedRmlUiPresentationRenderFrame() noexcept;
 

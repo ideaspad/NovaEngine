@@ -30,7 +30,7 @@
 用 `nova_build.py export` 指定 `--project`、`--out`、`--target`、`--backend`、`--profile`、`--runtime-mode runtime-2d` 和独立的新目录 `--native-package-dir`。Windows 选 `release-2d-windows-static`，Android 与 iOS 选 `release-2d-mobile`。以 `--signing-key` 引用受控签名文件。清单中的 `nativePackageSha256` 绑定生成件索引。编译器、生成源码、原始备份和私钥均不得随游戏分发。
 
 - [原生候选构建器](../tools/project_builder/build_native.py) 支持 Windows 和 Android。传入 `--package` 指向导出目录，复用 `--native-package-dir`，以 `--trusted-public-key` 指定独立信任的 Ed25519 公钥十六进制，指定 `--dascript`、`--rmlui` 和全新仓外 `--output`。Windows 在 MSVC x64 开发环境中运行。Android 还需 `--ndk`，Vulkan 另需 `--vma` 指向头文件目录。`--check-only` 只校验输入。构建成功的 `native_build.json` 记录架构核验后的二进制摘要。
-- iOS 的预热清单与 NVSH v2 使用同一最低系统版本和 MSL 版本。缺 iPhoneOS 工具链或版本不符时拒绝设备库。按 [RFC-0014](rfc/0014-native-graphics.md) 和 [iOS 运行壳说明](../shells/ios/README.md) 在 Mac 上签发与验证。
+- iOS 按 [ADR-0031](adr/0031-ios-metal-baseline.md) 从 Xcode 27 起，arm64 基线包部署到 iOS / iPadOS 15.0，基础 MSL 2.4。分别校验 Xcode 产品版本、精确 build 和 iPhoneOS SDK。锁清单、目标三元组、编译及链接参数、预热清单、NVSH v2、真实 MTLB、应用 Info.plist 与 Mach-O 的部署目标须一致。低于 15.0、错平台或版本不符时拒绝，不发布半成品。按 [N03 计划](../specs/metal-plan.md)补齐检查，按 [iOS 运行壳说明](../shells/ios/README.md) 在 Mac 上签发与验证。
 - 受控导出另以 `--toolchain-lock`、`--toolchain-sha256`、`--toolchain-inventory` 传入已复核的工具链锁、批准摘要和实装清单。缺锁的开发候选保留 `unlocked_candidate` 标记。即使内容验签通过，仍需独立核验编译环境、平台签发、真机运行及发布条件。
 
 生成目录与项目源码分开维护。模板定制通过 `--overlay` 指向允许覆盖的文件，手工修改应保留在源工程中，成功发布时交付目录会被替换。

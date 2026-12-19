@@ -1291,7 +1291,7 @@ uint32_t FirstErrorCodeFn(const ScriptWorldBridgeCtx& ctx) {
     }
     return ctx.world != nullptr ? static_cast<uint32_t>(ctx.world->FirstErrorRecord().code) : 0u;
 }
-int32_t PresReceiptStatusFn(ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+int32_t PresReceiptStatusFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
     if (ctx.world == nullptr || requestId == 0u) {
         return 0;
     }
@@ -1300,6 +1300,38 @@ int32_t PresReceiptStatusFn(ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
         return 0;
     }
     return static_cast<int32_t>(res.Value().status);
+}
+uint32_t PresReceiptErrorFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    if (ctx.world == nullptr || requestId == 0u) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryPresentationReceipt(requestId);
+    if (res.IsErr()) {
+        return 0u;
+    }
+    return static_cast<uint32_t>(res.Value().errorCode);
+}
+uint64_t PresReceiptHandleFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    if (ctx.world == nullptr || requestId == 0u) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryPresentationReceipt(requestId);
+    if (res.IsErr()) {
+        return 0u;
+    }
+    const auto& rcpt = res.Value();
+    return rcpt.resultHandle.IsValid() ? static_cast<uint64_t>(rcpt.resultHandle.slot) : uint64_t{0u};
+}
+uint32_t PresReceiptPlayGenFn(const ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    if (ctx.world == nullptr || requestId == 0u) {
+        return 0u;
+    }
+    const auto res = ctx.world->QueryPresentationReceipt(requestId);
+    if (res.IsErr()) {
+        return 0u;
+    }
+    const auto& rcpt = res.Value();
+    return rcpt.resultHandle.IsValid() ? rcpt.resultHandle.playGeneration : 0u;
 }
 bool PresReceiptAckFn(ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
     return ctx.world != nullptr && requestId != 0u && ctx.world->AcknowledgePresentationReceipt(requestId).IsOk();
@@ -1830,6 +1862,8 @@ public:
         das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_READY", 3);
         das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_FAILED", 4);
         das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_CANCELED", 5);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_STALE", 6);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_PUBLISHED", 7);
 
         const auto mod = das::SideEffects::modifyExternal;
         const auto rd = das::SideEffects::accessExternal;
@@ -1971,6 +2005,9 @@ public:
         das::addExtern<DAS_BIND_FUN(FirstErrorOpIndexFn)>(*this, lib, "first_error_op_index", rd, "FirstErrorOpIndexFn");
         das::addExtern<DAS_BIND_FUN(FirstErrorCodeFn)>(*this, lib, "first_error_code", rd, "FirstErrorCodeFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptStatusFn)>(*this, lib, "pres_receipt_status", rd, "PresReceiptStatusFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptErrorFn)>(*this, lib, "pres_receipt_error", rd, "PresReceiptErrorFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptHandleFn)>(*this, lib, "pres_receipt_handle", rd, "PresReceiptHandleFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptPlayGenFn)>(*this, lib, "pres_receipt_play_gen", rd, "PresReceiptPlayGenFn");
         das::addExtern<DAS_BIND_FUN(PresReceiptAckFn)>(*this, lib, "pres_receipt_ack", mod, "PresReceiptAckFn");
 
         das::addExtern<DAS_BIND_FUN(PresPrefabPrewarmFn)>(*this, lib, "pres_prefab_prewarm", mod, "PresPrefabPrewarmFn");

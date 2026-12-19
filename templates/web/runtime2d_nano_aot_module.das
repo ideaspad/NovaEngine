@@ -43,6 +43,8 @@ let public SCRIPT_RECEIPT_PENDING = 2
 let public SCRIPT_RECEIPT_READY = 3
 let public SCRIPT_RECEIPT_FAILED = 4
 let public SCRIPT_RECEIPT_CANCELED = 5
+let public SCRIPT_RECEIPT_STALE = 6
+let public SCRIPT_RECEIPT_PUBLISHED = 7
 
 let kPresentationProtocolDigest = "9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3"
 
@@ -473,11 +475,14 @@ struct Runtime2DWorldCtx {
     uiOpCount : uint
     vfxOpCount : uint
 
-    // P21 Presentation Receipt Snapshot & Ack Log
-    receiptIds : uint64[32]
-    receiptStatuses : int[32]
+    // P21 Presentation Receipt Snapshot & Ack Log (capacity 64 matches LivePresentationBundle::kMaxReceiptEntries)
+    receiptIds : uint64[64]
+    receiptStatuses : int[64]
+    receiptErrorCodes : uint[64]
+    receiptResultHandles : uint64[64]
+    receiptPlayGens : uint[64]
     receiptCount : uint
-    receiptAcks : uint64[32]
+    receiptAcks : uint64[64]
     receiptAckCount : uint
 
     spawns : WorldSpawnCmd[512]
@@ -1841,7 +1846,7 @@ def public pres_receipt_status(world : Runtime2DWorldCtx; requestId : uint64) : 
     if (requestId == 0ul) {
         return 0
     }
-    let n = world.receiptCount < 32u ? int(world.receiptCount) : 32
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
     for (i in range(n)) {
         if (world.receiptIds[i] == requestId) {
             return world.receiptStatuses[i]
@@ -1850,15 +1855,60 @@ def public pres_receipt_status(world : Runtime2DWorldCtx; requestId : uint64) : 
     return 0
 }
 
+def public pres_receipt_error(world : Runtime2DWorldCtx; requestId : uint64) : uint {
+    if (requestId == 0ul) {
+        return 0u
+    }
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return world.receiptErrorCodes[i]
+        }
+    }
+    return 0u
+}
+
+def public pres_receipt_handle(world : Runtime2DWorldCtx; requestId : uint64) : uint64 {
+    if (requestId == 0ul) {
+        return 0ul
+    }
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return world.receiptResultHandles[i]
+        }
+    }
+    return 0ul
+}
+
+def public pres_receipt_play_gen(world : Runtime2DWorldCtx; requestId : uint64) : uint {
+    if (requestId == 0ul) {
+        return 0u
+    }
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return world.receiptPlayGens[i]
+        }
+    }
+    return 0u
+}
+
 def public pres_receipt_ack(var world : Runtime2DWorldCtx; requestId : uint64) : bool {
-    if (requestId == 0ul || world.receiptAckCount >= 32u) {
+    if (requestId == 0ul || world.receiptAckCount >= 64u) {
         return false
     }
-    let n = world.receiptCount < 32u ? int(world.receiptCount) : 32
+    let n = world.receiptCount < 64u ? int(world.receiptCount) : 64
     var found = false
     for (i in range(n)) {
         if (world.receiptIds[i] == requestId) {
+            world.receiptIds[i] = 0ul
+            world.receiptStatuses[i] = SCRIPT_RECEIPT_NONE
+            world.receiptErrorCodes[i] = 0u
+            world.receiptResultHandles[i] = 0ul
+            world.receiptPlayGens[i] = 0u
             found = true
+            break
         }
     }
     if (!found) {

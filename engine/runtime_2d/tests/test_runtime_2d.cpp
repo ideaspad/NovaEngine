@@ -6792,6 +6792,318 @@ void TestTd015ExactWrittenRangeTracking() {
         R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
         dev.CompleteAllSubmissions();
 
+        // 2d. TD-015 CopyBufferToBuffer propagation (no false 96 B validity laundering!):
+        //     4 KiB source with ONLY [0, 48) written -> CopyBufferToBuffer(src, 0, dst, 0, 96):
+        //     - Reading 96 B from dst MUST FAIL before any device write/submit.
+        //     - Reading 48 B from dst MUST PASS.
+        //     - Completing [48, 96) in src and re-copying 96 B -> reading 96 B MUST PASS.
+        auto submitCopyB2B = [&](NullDevice& d, rhi::BufferHandle src, uint64_t srcOff, rhi::BufferHandle dst,
+                                 uint64_t dstOff, uint64_t sz) noexcept -> bool {
+            rhi::CommandEncoder enc;
+            Result<void> step = enc.Initialize(d, alloc, {});
+            if (step.IsOk()) {
+                step = enc.CopyBufferToBuffer(src, srcOff, dst, dstOff, sz);
+            }
+            if (step.IsOk()) {
+                Result<rhi::CommandBuffer> cmd = enc.Finish();
+                if (cmd.IsErr()) {
+                    step = cmd.GetError();
+                } else {
+                    Result<rhi::SubmissionToken> sub = d.Submit(cmd.Value());
+                    if (sub.IsErr()) {
+                        step = sub.GetError();
+                    } else {
+                        step = d.WaitIdle();
+                    }
+                }
+            } else {
+                enc.Abort();
+            }
+            d.Poll();
+            return step.IsOk();
+        };
+
+        auto submitCopyB2T = [&](NullDevice& d, rhi::BufferHandle src, uint64_t srcOff, rhi::TextureHandle dst,
+                                 uint32_t w, uint32_t h) noexcept -> bool {
+            rhi::CommandEncoder enc;
+            Result<void> step = enc.Initialize(d, alloc, {});
+            if (step.IsOk()) {
+                rhi::BufferTextureCopy cp{};
+                cp.buffer = src;
+                cp.bufferOffset = srcOff;
+                cp.bytesPerRow = w * 4u;
+                cp.rowsPerImage = h;
+                cp.texture = dst;
+                cp.origin = rhi::Origin3D{0u, 0u, 0u};
+                cp.extent = rhi::Extent3D{w, h, 1u};
+                step = enc.CopyBufferToTexture(cp);
+            }
+            if (step.IsOk()) {
+                Result<rhi::CommandBuffer> cmd = enc.Finish();
+                if (cmd.IsErr()) {
+                    step = cmd.GetError();
+                } else {
+                    Result<rhi::SubmissionToken> sub = d.Submit(cmd.Value());
+                    if (sub.IsErr()) {
+                        step = sub.GetError();
+                    } else {
+                        step = d.WaitIdle();
+                    }
+                }
+            } else {
+                enc.Abort();
+            }
+            d.Poll();
+            return step.IsOk();
+        };
+
+        rhi::BufferDesc copySrcDesc{};
+        copySrcDesc.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
+        copySrcDesc.memory = rhi::MemoryType::CPUToGPU;
+        copySrcDesc.size = 4096u;
+        Result<rhi::BufferHandle> copySrcRes = dev.CreateBuffer(copySrcDesc);
+        Result<rhi::BufferHandle> copyDst48Res = dev.CreateBuffer(ibDesc);
+        Result<rhi::BufferHandle> copyDst96Res = dev.CreateBuffer(ibDesc);
+        R2D_CHECK(copySrcRes.IsOk() && copyDst48Res.IsOk() && copyDst96Res.IsOk());
+
+        // Write ONLY [0, 48) into copySrc.
+        R2D_CHECK(dev.WriteBuffer(copySrcRes.Value(), 0u,
+                                  Span<const uint8_t>(reinterpret_cast<const uint8_t*>(idx12), sizeof(idx12)))
+                      .IsOk());
+
+        // Positive 48 B copy: dst48 receives [0, 48) -> reading 48 B succeeds, 96 B fails.
+        R2D_CHECK(submitCopyB2B(dev, copySrcRes.Value(), 0u, copyDst48Res.Value(), 0u, 48u));
+        R2D_CHECK(dev.IsBufferRangeWritten(copyDst48Res.Value(), 0u, 48u));
+        R2D_CHECK(!dev.IsBufferRangeWritten(copyDst48Res.Value(), 0u, 96u));
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshCopy48 = mesh48;
+        meshCopy48.indexBuffer = copyDst48Res.Value();
+        meshCopy48.indexCount = 12u;
+        R2D_CHECK(gfx.DrawMesh(meshCopy48).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // Independent uninitialized dst96: CopyBufferToBuffer(src, 0, dst96, 0, 96) when src only has [0, 48):
+        // MUST NOT launder [48, 96) as valid!
+        R2D_CHECK(submitCopyB2B(dev, copySrcRes.Value(), 0u, copyDst96Res.Value(), 0u, 96u));
+        R2D_CHECK(dev.IsBufferRangeWritten(copyDst96Res.Value(), 0u, 48u));
+        R2D_CHECK(!dev.IsBufferRangeWritten(copyDst96Res.Value(), 0u, 96u));
+
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshCopy96 = mesh96;
+        meshCopy96.indexBuffer = copyDst96Res.Value();
+        meshCopy96.indexCount = 24u;
+        R2D_CHECK(gfx.DrawMesh(meshCopy96).IsOk());
+        const uint64_t upCopy96 = dev.Stats().uploadBytes;
+        const uint64_t subCopy96 = dev.Stats().submissionsSucceeded;
+        RenderFrameStats stCopy96{};
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}, &stCopy96).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upCopy96);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subCopy96);
+        R2D_CHECK(stCopy96.uploadBytes == 0u);
+        R2D_CHECK(!r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // Reading only the propagated 48 B from copyDst96 MUST SUCCEED.
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshCopy96Half = meshCopy96;
+        meshCopy96Half.indexCount = 12u;
+        R2D_CHECK(gfx.DrawMesh(meshCopy96Half).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // Complete [48, 96) in copySrc, re-copy 96 B to copyDst96 -> reading 96 B MUST SUCCEED!
+        R2D_CHECK(dev.WriteBuffer(copySrcRes.Value(), 48u,
+                                  Span<const uint8_t>(reinterpret_cast<const uint8_t*>(idx12), sizeof(idx12)))
+                      .IsOk());
+        R2D_CHECK(submitCopyB2B(dev, copySrcRes.Value(), 0u, copyDst96Res.Value(), 0u, 96u));
+        R2D_CHECK(dev.IsBufferRangeWritten(copyDst96Res.Value(), 0u, 96u));
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawMesh(meshCopy96).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // 2e. TD-015 in-stream order distinction (copy-before-write vs write-before-copy) & texture copy propagation:
+        Result<rhi::BufferHandle> stageMidBad = dev.CreateBuffer(copySrcDesc);
+        Result<rhi::BufferHandle> dstOrderBad = dev.CreateBuffer(ibDesc);
+        Result<rhi::BufferHandle> stageMidGood = dev.CreateBuffer(copySrcDesc);
+        Result<rhi::BufferHandle> dstOrderGood = dev.CreateBuffer(ibDesc);
+        R2D_CHECK(stageMidBad.IsOk() && dstOrderBad.IsOk() && stageMidGood.IsOk() && dstOrderGood.IsOk());
+
+        // Single stream: copy(stageMidBad -> dstOrderBad) BEFORE filling stageMidBad -> dstOrderBad stays invalid!
+        {
+            rhi::CommandEncoder enc;
+            R2D_CHECK(enc.Initialize(dev, alloc, {}).IsOk());
+            R2D_CHECK(enc.CopyBufferToBuffer(stageMidBad.Value(), 0u, dstOrderBad.Value(), 0u, 96u).IsOk());
+            R2D_CHECK(enc.CopyBufferToBuffer(copySrcRes.Value(), 0u, stageMidBad.Value(), 0u, 96u).IsOk());
+            Result<rhi::CommandBuffer> cmd = enc.Finish();
+            R2D_CHECK(cmd.IsOk());
+            R2D_CHECK(dev.Submit(cmd.Value()).IsOk());
+            R2D_CHECK(dev.WaitIdle().IsOk());
+            dev.Poll();
+        }
+        R2D_CHECK(dev.IsBufferRangeWritten(stageMidBad.Value(), 0u, 96u));
+        R2D_CHECK(!dev.IsBufferRangeWritten(dstOrderBad.Value(), 0u, 96u));
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshOrderBad = mesh96;
+        meshOrderBad.indexBuffer = dstOrderBad.Value();
+        R2D_CHECK(gfx.DrawMesh(meshOrderBad).IsOk());
+        const uint64_t upOrderBad = dev.Stats().uploadBytes;
+        const uint64_t subOrderBad = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upOrderBad);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subOrderBad);
+
+        // Single stream: fill stageMidGood FIRST, THEN copy(stageMidGood -> dstOrderGood) -> dstOrderGood valid!
+        {
+            rhi::CommandEncoder enc;
+            R2D_CHECK(enc.Initialize(dev, alloc, {}).IsOk());
+            R2D_CHECK(enc.CopyBufferToBuffer(copySrcRes.Value(), 0u, stageMidGood.Value(), 0u, 96u).IsOk());
+            R2D_CHECK(enc.CopyBufferToBuffer(stageMidGood.Value(), 0u, dstOrderGood.Value(), 0u, 96u).IsOk());
+            Result<rhi::CommandBuffer> cmd = enc.Finish();
+            R2D_CHECK(cmd.IsOk());
+            R2D_CHECK(dev.Submit(cmd.Value()).IsOk());
+            R2D_CHECK(dev.WaitIdle().IsOk());
+            dev.Poll();
+        }
+        R2D_CHECK(dev.IsBufferRangeWritten(dstOrderGood.Value(), 0u, 96u));
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshOrderGood = mesh96;
+        meshOrderGood.indexBuffer = dstOrderGood.Value();
+        R2D_CHECK(gfx.DrawMesh(meshOrderGood).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+
+        // External texture copy propagation: unwritten / partial staging buffer & copy-before-fill MUST NOT validate!
+        rhi::BufferDesc texStageDesc{};
+        texStageDesc.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
+        texStageDesc.memory = rhi::MemoryType::CPUToGPU;
+        texStageDesc.size = 64u; // 4x4 RGBA8
+        Result<rhi::TextureHandle> copyTexRes = dev.CreateTexture(extTd);
+        Result<rhi::TextureHandle> copyTexDirectRes = dev.CreateTexture(extTd);
+        Result<rhi::BufferHandle> texStageUninit = dev.CreateBuffer(texStageDesc);
+        Result<rhi::BufferHandle> texStagePartial = dev.CreateBuffer(texStageDesc);
+        Result<rhi::BufferHandle> texStageFull = dev.CreateBuffer(texStageDesc);
+        Result<rhi::BufferHandle> texStageOrderBad = dev.CreateBuffer(texStageDesc);
+        Result<rhi::BufferHandle> texStageOrderGood = dev.CreateBuffer(texStageDesc);
+        R2D_CHECK(copyTexRes.IsOk() && copyTexDirectRes.IsOk() && texStageUninit.IsOk() && texStagePartial.IsOk() &&
+                  texStageFull.IsOk() && texStageOrderBad.IsOk() && texStageOrderGood.IsOk());
+
+        uint8_t fullPixels[64]{};
+        memset(fullPixels, 0xCC, sizeof(fullPixels));
+        R2D_CHECK(dev.WriteBuffer(texStageFull.Value(), 0u, Span<const uint8_t>(fullPixels, sizeof(fullPixels))).IsOk());
+
+        // Copy from unwritten staging buffer -> texture stays invalid!
+        R2D_CHECK(submitCopyB2T(dev, texStageUninit.Value(), 0u, copyTexRes.Value(), 4u, 4u));
+        R2D_CHECK(!dev.IsTextureSubresourceWritten(copyTexRes.Value(), 0u, 0u));
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawImage(copyTexRes.Value(), Rect2(Vec2(0.0f, 0.0f), Vec2(8.0f, 8.0f)),
+                                Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), 0.0f, 0.5f, 0xFFFFFFFFu)
+                      .IsOk());
+        const uint64_t upTexUninit = dev.Stats().uploadBytes;
+        const uint64_t subTexUninit = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upTexUninit);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subTexUninit);
+
+        // Copy from partial staging buffer (only 32 of 64 B written) -> texture stays invalid!
+        R2D_CHECK(dev.WriteBuffer(texStagePartial.Value(), 0u, Span<const uint8_t>(fullPixels, 32u)).IsOk());
+        R2D_CHECK(submitCopyB2T(dev, texStagePartial.Value(), 0u, copyTexRes.Value(), 4u, 4u));
+        R2D_CHECK(!dev.IsTextureSubresourceWritten(copyTexRes.Value(), 0u, 0u));
+        const uint64_t upTexPartialCopy = dev.Stats().uploadBytes;
+        const uint64_t subTexPartialCopy = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upTexPartialCopy);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subTexPartialCopy);
+
+        // Single stream copy-before-fill to texture -> texture stays invalid!
+        {
+            rhi::CommandEncoder enc;
+            R2D_CHECK(enc.Initialize(dev, alloc, {}).IsOk());
+            rhi::BufferTextureCopy cp{};
+            cp.buffer = texStageOrderBad.Value();
+            cp.bufferOffset = 0u;
+            cp.bytesPerRow = 16u;
+            cp.rowsPerImage = 4u;
+            cp.texture = copyTexRes.Value();
+            cp.origin = rhi::Origin3D{0u, 0u, 0u};
+            cp.extent = rhi::Extent3D{4u, 4u, 1u};
+            R2D_CHECK(enc.CopyBufferToTexture(cp).IsOk());
+            R2D_CHECK(enc.CopyBufferToBuffer(texStageFull.Value(), 0u, texStageOrderBad.Value(), 0u, 64u).IsOk());
+            Result<rhi::CommandBuffer> cmd = enc.Finish();
+            R2D_CHECK(cmd.IsOk());
+            R2D_CHECK(dev.Submit(cmd.Value()).IsOk());
+            R2D_CHECK(dev.WaitIdle().IsOk());
+            dev.Poll();
+        }
+        R2D_CHECK(!dev.IsTextureSubresourceWritten(copyTexRes.Value(), 0u, 0u));
+        const uint64_t upTexOrderBad = dev.Stats().uploadBytes;
+        const uint64_t subTexOrderBad = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upTexOrderBad);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subTexOrderBad);
+
+        // Single stream fill-before-copy to texture -> texture becomes valid and Renderer2D PASSES!
+        {
+            rhi::CommandEncoder enc;
+            R2D_CHECK(enc.Initialize(dev, alloc, {}).IsOk());
+            R2D_CHECK(enc.CopyBufferToBuffer(texStageFull.Value(), 0u, texStageOrderGood.Value(), 0u, 64u).IsOk());
+            rhi::BufferTextureCopy cp{};
+            cp.buffer = texStageOrderGood.Value();
+            cp.bufferOffset = 0u;
+            cp.bytesPerRow = 16u;
+            cp.rowsPerImage = 4u;
+            cp.texture = copyTexRes.Value();
+            cp.origin = rhi::Origin3D{0u, 0u, 0u};
+            cp.extent = rhi::Extent3D{4u, 4u, 1u};
+            R2D_CHECK(enc.CopyBufferToTexture(cp).IsOk());
+            Result<rhi::CommandBuffer> cmd = enc.Finish();
+            R2D_CHECK(cmd.IsOk());
+            R2D_CHECK(dev.Submit(cmd.Value()).IsOk());
+            R2D_CHECK(dev.WaitIdle().IsOk());
+            dev.Poll();
+        }
+        R2D_CHECK(dev.IsTextureSubresourceWritten(copyTexRes.Value(), 0u, 0u));
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+
+        // Direct full write into texStagePartial ([32, 64)) before CopyBufferToTexture -> valid!
+        R2D_CHECK(dev.WriteBuffer(texStagePartial.Value(), 32u, Span<const uint8_t>(fullPixels + 32u, 32u)).IsOk());
+        R2D_CHECK(submitCopyB2T(dev, texStagePartial.Value(), 0u, copyTexDirectRes.Value(), 4u, 4u));
+        R2D_CHECK(dev.IsTextureSubresourceWritten(copyTexDirectRes.Value(), 0u, 0u));
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawImage(copyTexDirectRes.Value(), Rect2(Vec2(0.0f, 0.0f), Vec2(8.0f, 8.0f)),
+                                Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), 0.0f, 0.5f, 0xFFFFFFFFu)
+                      .IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+
+        r2d.ReleaseExternalTextureViews();
+        R2D_CHECK(dev.DestroyBuffer(copySrcRes.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(copyDst48Res.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(copyDst96Res.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(stageMidBad.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(dstOrderBad.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(stageMidGood.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(dstOrderGood.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(texStageUninit.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(texStagePartial.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(texStageFull.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(texStageOrderBad.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(texStageOrderGood.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTexture(copyTexRes.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTexture(copyTexDirectRes.Value()).IsOk());
+
         // 3. New device rebuild (RebindDevice): unuploaded texture on fresh device MUST be rejected!
         auto dev2Res = MakeNullDevice(alloc);
         R2D_CHECK(dev2Res.IsOk());
@@ -6942,9 +7254,20 @@ void TestTd016TransactionalWindowStackOperations() {
     AllocatorContext alloc = heap.Context();
     {
         struct Td016ScriptHost final : public IScriptHost2D {
-            enum class Mode : uint8_t { Idle = 0u, SingleValidPush, DupIdInOneStep, TwoDistinctModalAndVfx };
+            enum class Mode : uint8_t {
+                Idle = 0u,
+                SingleValidPush,
+                DupIdInOneStep,
+                TwoDistinctModalAndVfx,
+                OpenShopModal,
+                CloseReopenShopMissingRml,
+                CloseReopenShopValid,
+            };
             Mode mode = Mode::Idle;
             int64_t uiActionFires = 0;
+            int64_t shopValidCommits = 0;
+            uint32_t lastSeenReceiptCount = 0u;
+            IScriptWorldContext::PresentationReceiptSummary lastSeenReceipt0{};
             uint32_t version = 1u;
 
             Result<void> LoadSource(StringView, StringView) noexcept override {
@@ -6960,21 +7283,26 @@ void TestTd016TransactionalWindowStackOperations() {
                 return Result<void>::Success();
             }
             Result<void> ExportState(Span<ScriptFieldKV> outFields, uint32_t& outCount) const noexcept override {
-                if (outFields.Size() < 1u) {
+                if (outFields.Size() < 2u) {
                     return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, "TD016", "small"});
                 }
                 outFields[0] = ScriptFieldKV{301u, uiActionFires};
-                outCount = 1u;
+                outFields[1] = ScriptFieldKV{302u, shopValidCommits};
+                outCount = 2u;
                 return Result<void>::Success();
             }
             Result<void> ImportState(Span<const ScriptFieldKV> fields) noexcept override {
                 for (size_t i = 0u; i < fields.Size(); ++i) {
                     if (fields[i].fieldId == 301u) uiActionFires = fields[i].value;
+                    if (fields[i].fieldId == 302u) shopValidCommits = fields[i].value;
                 }
                 return Result<void>::Success();
             }
             Result<void> Reset() noexcept override {
                 uiActionFires = 0;
+                shopValidCommits = 0;
+                lastSeenReceiptCount = 0u;
+                lastSeenReceipt0 = IScriptWorldContext::PresentationReceiptSummary{};
                 return Result<void>::Success();
             }
             uint32_t CurrentVersion() const noexcept override { return version; }
@@ -6983,9 +7311,20 @@ void TestTd016TransactionalWindowStackOperations() {
             bool SupportsWorldContext() const noexcept override { return true; }
             Result<void> ResetWorld(IScriptWorldContext& world) noexcept override {
                 uiActionFires = 0;
-                return world.WriteFieldI64(BoundTypeGuid(), 301u, 0);
+                shopValidCommits = 0;
+                lastSeenReceiptCount = 0u;
+                lastSeenReceipt0 = IScriptWorldContext::PresentationReceiptSummary{};
+                Result<void> r = world.WriteFieldI64(BoundTypeGuid(), 301u, 0);
+                if (r.IsErr()) return r;
+                return world.WriteFieldI64(BoundTypeGuid(), 302u, 0);
             }
             Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+                lastSeenReceiptCount = world.ActivePresentationReceiptCount();
+                lastSeenReceipt0 = IScriptWorldContext::PresentationReceiptSummary{};
+                if (lastSeenReceiptCount > 0u) {
+                    (void)world.ReadActivePresentationReceiptAt(0u, lastSeenReceipt0);
+                }
+
                 const Result<int64_t> prevFires = world.ReadFieldI64(BoundTypeGuid(), 301u, 0);
                 if (prevFires.IsErr()) return prevFires.GetError();
                 const int64_t nextFires = prevFires.Value() + static_cast<int64_t>(world.UiActionEventCount());
@@ -6996,6 +7335,10 @@ void TestTd016TransactionalWindowStackOperations() {
                     "<rml><head><title>WinA</title></head><body><div id=\"a\">WinA</div></body></rml>";
                 static constexpr char kWinBRml[] =
                     "<rml><head><title>WinB</title></head><body><div id=\"b\">WinB</div></body></rml>";
+                static constexpr char kShopModalRml[] =
+                    "<rml><head></head><body><input id=\"shop_input\" type=\"text\"/></body></rml>";
+                static constexpr char kShopOverlayRml[] =
+                    "<rml><head><title>ShopV2</title></head><body><div id=\"shop_v2\">ShopV2</div></body></rml>";
 
                 if (mode == Mode::SingleValidPush) {
                     ScriptUiWindowCommand cmd{};
@@ -7048,6 +7391,89 @@ void TestTd016TransactionalWindowStackOperations() {
                     vfx.y = 64.0f;
                     vfx.burstCount = 4u;
                     return world.StageVfxEvent(vfx);
+                }
+                if (mode == Mode::OpenShopModal) {
+                    ScriptUiWindowCommand cmd{};
+                    cmd.kind = ScriptUiWindowCommandKind::Push;
+                    cmd.layerMode = UiLayerMode::Modal;
+                    cmd.windowId = StringView("shop_w");
+                    cmd.rmlAssetOrContent = StringView(kShopModalRml);
+                    cmd.defaultFocusElementId = StringView("shop_input");
+                    cmd.isInlineRml = true;
+                    return world.StageUiWindowCommand(cmd);
+                }
+                if (mode == Mode::CloseReopenShopMissingRml) {
+                    const Result<int64_t> prevShop = world.ReadFieldI64(BoundTypeGuid(), 302u, 0);
+                    if (prevShop.IsErr()) return prevShop.GetError();
+                    Result<void> r = world.WriteFieldI64(BoundTypeGuid(), 302u, prevShop.Value() + 1);
+                    if (r.IsErr()) return r;
+                    shopValidCommits = prevShop.Value() + 1;
+
+                    ScriptUiWindowCommand closeCmd{};
+                    closeCmd.kind = ScriptUiWindowCommandKind::Close;
+                    closeCmd.windowId = StringView("shop_w");
+                    r = world.StageUiWindowCommand(closeCmd);
+                    if (r.IsErr()) return r;
+
+                    ScriptUiWindowCommand reopenCmd{};
+                    reopenCmd.kind = ScriptUiWindowCommandKind::Push;
+                    reopenCmd.layerMode = UiLayerMode::Overlay;
+                    reopenCmd.windowId = StringView("shop_w");
+                    reopenCmd.rmlAssetOrContent = StringView("ui/nonexistent_td016_shop.rml");
+                    reopenCmd.isInlineRml = false;
+                    r = world.StageUiWindowCommand(reopenCmd);
+                    if (r.IsErr()) return r;
+
+                    ScriptVfxEventRequest vfx{};
+                    vfx.x = 32.0f;
+                    vfx.y = 32.0f;
+                    vfx.burstCount = 4u;
+                    r = world.StageVfxEvent(vfx);
+                    if (r.IsErr()) return r;
+
+                    ScriptPresentationCmd presCmd{};
+                    presCmd.opcode = ScriptUnifiedOpCode::PresQualityRequestTier;
+                    presCmd.u32C = 1u;
+                    Result<uint32_t> pr = world.StagePresentationCommand(presCmd);
+                    return pr.IsOk() ? Result<void>::Success() : pr.GetError();
+                }
+                if (mode == Mode::CloseReopenShopValid) {
+                    const Result<int64_t> prevShop = world.ReadFieldI64(BoundTypeGuid(), 302u, 0);
+                    if (prevShop.IsErr()) return prevShop.GetError();
+                    Result<void> r = world.WriteFieldI64(BoundTypeGuid(), 302u, prevShop.Value() + 1);
+                    if (r.IsErr()) return r;
+                    shopValidCommits = prevShop.Value() + 1;
+
+                    ScriptUiWindowCommand closeCmd{};
+                    closeCmd.kind = ScriptUiWindowCommandKind::Close;
+                    closeCmd.windowId = StringView("shop_w");
+                    r = world.StageUiWindowCommand(closeCmd);
+                    if (r.IsErr()) return r;
+
+                    ScriptUiWindowCommand reopenCmd{};
+                    reopenCmd.kind = ScriptUiWindowCommandKind::Push;
+                    reopenCmd.layerMode = UiLayerMode::Overlay;
+                    reopenCmd.windowId = StringView("shop_w");
+                    reopenCmd.rmlAssetOrContent = StringView(kShopOverlayRml);
+                    reopenCmd.isInlineRml = true;
+                    r = world.StageUiWindowCommand(reopenCmd);
+                    if (r.IsErr()) return r;
+
+                    r = world.StageUiBindInt32(StringView("hud"), StringView("score"), 4242);
+                    if (r.IsErr()) return r;
+
+                    ScriptVfxEventRequest vfx{};
+                    vfx.x = 48.0f;
+                    vfx.y = 48.0f;
+                    vfx.burstCount = 4u;
+                    r = world.StageVfxEvent(vfx);
+                    if (r.IsErr()) return r;
+
+                    ScriptPresentationCmd presCmd{};
+                    presCmd.opcode = ScriptUnifiedOpCode::PresQualityRequestTier;
+                    presCmd.u32C = 1u;
+                    Result<uint32_t> pr = world.StagePresentationCommand(presCmd);
+                    return pr.IsOk() ? Result<void>::Success() : pr.GetError();
                 }
                 return Result<void>::Success();
             }
@@ -7151,6 +7577,78 @@ void TestTd016TransactionalWindowStackOperations() {
         scriptHost.mode = Td016ScriptHost::Mode::Idle;
         R2D_CHECK(app.StepFixedTicks(1u).IsOk());
         R2D_CHECK(scriptHost.uiActionFires == firesB + 1);
+
+        // Case C (TD-016): Same-step CloseWindow("shop_w") + PushWindow("shop_w", nonExistentRmlPath) + VFX/presentation:
+        //   MUST be rejected in Prepare/FixedStep while leaving original "shop_w" alive with original focus/modal state,
+        //   0 simTick/committedStepCount/vfxStepCount/presentation receipt advancement, and subsequent valid step commits ONCE!
+        R2D_CHECK(app.CloseUiWindow(StringView("td016_win_b")).IsOk());
+        R2D_CHECK(app.CloseUiWindow(StringView("td016_win_a")).IsOk());
+        R2D_CHECK(app.UiWindowStackDepth() == baseDepth && !app.HasActiveModalUiWindow());
+
+        dev.CompleteAllSubmissions();
+        scriptHost.mode = Td016ScriptHost::Mode::OpenShopModal;
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(app.UiWindowStackDepth() == baseDepth + 1u);
+        R2D_CHECK(app.TopUiWindowId() == StringView("shop_w"));
+        R2D_CHECK(app.HasActiveModalUiWindow());
+        R2D_CHECK(app.WantsTextInput());
+
+        const RuntimeSnapshot snapC = app.Snapshot();
+        const uint64_t hashC = app.ComputeWorldStateHash();
+        const uint32_t depthC = app.UiWindowStackDepth();
+        const bool modalC = app.HasActiveModalUiWindow();
+        const uint64_t barrierC = app.ModalBarrierChangeCount();
+        const bool wantsTextC = app.WantsTextInput();
+        const uint64_t commitsC = app.CommittedStepCount();
+        const uint64_t rollbacksC = app.RolledBackStepCount();
+        const int64_t shopCommitsBefore = scriptHost.shopValidCommits;
+
+        dev.CompleteAllSubmissions();
+        scriptHost.mode = Td016ScriptHost::Mode::CloseReopenShopMissingRml;
+        R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+        R2D_CHECK(!app.IsWorldQuarantined());
+        R2D_CHECK(!WindowPreparingForTest(app, StringView("shop_w")));
+        R2D_CHECK(app.UiWindowStackDepth() == depthC);
+        R2D_CHECK(app.TopUiWindowId() == StringView("shop_w"));
+        R2D_CHECK(app.HasActiveModalUiWindow() == modalC);
+        R2D_CHECK(app.ModalBarrierChangeCount() == barrierC);
+        R2D_CHECK(app.WantsTextInput() == wantsTextC);
+        R2D_CHECK(app.IsFocused());
+        R2D_CHECK(app.Snapshot().simTick == snapC.simTick);
+        R2D_CHECK(app.CommittedStepCount() == commitsC);
+        R2D_CHECK(app.RolledBackStepCount() == rollbacksC + 1u);
+        R2D_CHECK(app.Snapshot().vfxStepCount == snapC.vfxStepCount);
+        R2D_CHECK(app.ComputeWorldStateHash() == hashC);
+        R2D_CHECK(scriptHost.shopValidCommits == shopCommitsBefore);
+
+        // Clear error and run valid same-step close+reopen -> previous failed step published 0 receipts,
+        // and this valid step commits cleanly ONCE!
+        app.ClearLastError();
+        dev.CompleteAllSubmissions();
+        scriptHost.mode = Td016ScriptHost::Mode::CloseReopenShopValid;
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(scriptHost.lastSeenReceiptCount == 0u);
+        R2D_CHECK(app.UiWindowStackDepth() == depthC);
+        R2D_CHECK(app.TopUiWindowId() == StringView("shop_w"));
+        R2D_CHECK(!app.HasActiveModalUiWindow());
+        R2D_CHECK(app.ModalBarrierChangeCount() == barrierC + 1u);
+        R2D_CHECK(!app.WantsTextInput());
+        R2D_CHECK(app.Snapshot().simTick == snapC.simTick + 1u);
+        R2D_CHECK(app.CommittedStepCount() == commitsC + 1u);
+        R2D_CHECK(app.Snapshot().vfxStepCount == snapC.vfxStepCount + 1u);
+        R2D_CHECK(scriptHost.shopValidCommits == shopCommitsBefore + 1);
+
+        // Next idle step verifies exact-once publication of the 1 valid presentation receipt and zero replay!
+        dev.CompleteAllSubmissions();
+        scriptHost.mode = Td016ScriptHost::Mode::Idle;
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(scriptHost.lastSeenReceiptCount == 1u);
+        R2D_CHECK(scriptHost.lastSeenReceipt0.status ==
+                  static_cast<int32_t>(nova::presentation::contract::ReceiptStatus::Published));
+        R2D_CHECK(scriptHost.lastSeenReceipt0.errorCode == 0u);
+        R2D_CHECK(scriptHost.shopValidCommits == shopCommitsBefore + 1);
+        R2D_CHECK(app.CloseUiWindow(StringView("shop_w")).IsOk());
+        R2D_CHECK(app.UiWindowStackDepth() == baseDepth);
 
         dev.CompleteAllSubmissions();
         const Result<void> finalRender = app.RenderFrame();
