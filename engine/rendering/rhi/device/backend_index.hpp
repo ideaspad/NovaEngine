@@ -109,19 +109,48 @@ template <typename Tag, typename BackendObject>
 class BackendObjectTable {
     static_assert(std::is_trivially_copyable_v<BackendObject>,
                   "BackendObjectTable requires trivially copyable BackendObject");
+    static_assert(std::is_standard_layout_v<BackendObject>,
+                  "BackendObjectTable requires standard-layout BackendObject");
 
 public:
     using HandleType = Handle<Tag>;
     static constexpr size_t kDefaultMaxSlotCapacity = 4096u;
     static constexpr size_t kDefaultRetiredCapacity = 256u;
 
-    struct LiveSlot : detail::BackendLiveSlotHeader {
+    struct LiveSlot {
+        bool occupied = false;
+        u32 generation = 0;
+        u64 handleRaw = 0;
+        u64 backendId = 0;
         BackendObject object{};
     };
 
-    struct RetiredBucket : detail::BackendRetiredBucketHeader {
+    struct RetiredBucket {
+        bool occupied = false;
+        u64 handleRaw = 0;
+        u64 backendId = 0;
         BackendObject object{};
     };
+
+    static_assert(std::is_standard_layout_v<detail::BackendLiveSlotHeader>,
+                  "BackendLiveSlotHeader must be standard-layout");
+    static_assert(std::is_standard_layout_v<detail::BackendRetiredBucketHeader>,
+                  "BackendRetiredBucketHeader must be standard-layout");
+    static_assert(std::is_standard_layout_v<LiveSlot>,
+                  "LiveSlot must be standard-layout for offsetof and header prefix layout");
+    static_assert(std::is_standard_layout_v<RetiredBucket>,
+                  "RetiredBucket must be standard-layout for offsetof and header prefix layout");
+    static_assert(offsetof(LiveSlot, occupied) == offsetof(detail::BackendLiveSlotHeader, occupied) &&
+                  offsetof(LiveSlot, generation) == offsetof(detail::BackendLiveSlotHeader, generation) &&
+                  offsetof(LiveSlot, handleRaw) == offsetof(detail::BackendLiveSlotHeader, handleRaw) &&
+                  offsetof(LiveSlot, backendId) == offsetof(detail::BackendLiveSlotHeader, backendId) &&
+                  offsetof(LiveSlot, object) >= sizeof(detail::BackendLiveSlotHeader),
+                  "LiveSlot prefix layout must match BackendLiveSlotHeader");
+    static_assert(offsetof(RetiredBucket, occupied) == offsetof(detail::BackendRetiredBucketHeader, occupied) &&
+                  offsetof(RetiredBucket, handleRaw) == offsetof(detail::BackendRetiredBucketHeader, handleRaw) &&
+                  offsetof(RetiredBucket, backendId) == offsetof(detail::BackendRetiredBucketHeader, backendId) &&
+                  offsetof(RetiredBucket, object) >= sizeof(detail::BackendRetiredBucketHeader),
+                  "RetiredBucket prefix layout must match BackendRetiredBucketHeader");
 
     BackendObjectTable() noexcept = default;
 

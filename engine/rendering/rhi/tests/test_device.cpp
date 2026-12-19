@@ -558,6 +558,138 @@ void SurfaceLifecycleAndLoss(TestContext& context) {
     NOVA_CHECK(context, allocator.ActiveBlocks() == 0);
 }
 
+void BackendIndexLayoutAndLifecycle(TestContext& context) {
+    struct StandardPayload {
+        u64 tag = 0;
+        u32 nativeId = 0;
+        bool active = false;
+    };
+    struct alignas(16) OverAlignedPayload {
+        u64 lo = 0;
+        u64 hi = 0;
+    };
+
+    using StdTable = BackendObjectTable<BufferTag, StandardPayload>;
+    using AlignedTable = BackendObjectTable<TextureTag, OverAlignedPayload>;
+
+    static_assert(std::is_standard_layout_v<StdTable::LiveSlot>);
+    static_assert(std::is_standard_layout_v<StdTable::RetiredBucket>);
+    static_assert(std::is_standard_layout_v<AlignedTable::LiveSlot>);
+    static_assert(std::is_standard_layout_v<AlignedTable::RetiredBucket>);
+    static_assert(offsetof(StdTable::LiveSlot, object) == sizeof(detail::BackendLiveSlotHeader));
+    static_assert(offsetof(StdTable::RetiredBucket, object) == sizeof(detail::BackendRetiredBucketHeader));
+    static_assert(offsetof(AlignedTable::LiveSlot, object) >= sizeof(detail::BackendLiveSlotHeader));
+    static_assert(offsetof(AlignedTable::LiveSlot, object) % alignof(OverAlignedPayload) == 0u);
+    static_assert(offsetof(AlignedTable::RetiredBucket, object) >= sizeof(detail::BackendRetiredBucketHeader));
+    static_assert(offsetof(AlignedTable::RetiredBucket, object) % alignof(OverAlignedPayload) == 0u);
+
+    TestAllocator allocator;
+    {
+        StdTable table;
+        const BufferHandle h0Gen1 = MakeHandle<BufferTag>(1u, 0u, 1u);
+        const BufferHandle h0GenMax = MakeHandle<BufferTag>(1u, 0u, kHandleGenerationMask);
+        const BufferHandle h1Gen1 = MakeHandle<BufferTag>(1u, 1u, 1u);
+        const BufferHandle hCapOob = MakeHandle<BufferTag>(1u, 2u, 1u);
+        const BufferHandle hWrongEpoch = MakeHandle<BufferTag>(2u, 0u, 1u);
+
+        // Failure: uninitialized table rejects operations cleanly.
+        NOVA_CHECK(context, table.Insert(h0Gen1, 10u, StandardPayload{1u, 100u, true}).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(context, table.Find(h0Gen1) == nullptr);
+        NOVA_CHECK(context, table.DetachToRetired(h0Gen1, 10u).Code() == ErrorCode::InvalidState);
+
+        // Normal: initialize with tight capacity (max 2 live slots, max 2 retired buckets).
+        NOVA_CHECK(context, table.Initialize(allocator.Context(), 1u, 1u, 2u, 2u).IsOk());
+        NOVA_CHECK(context, table.Epoch() == 1u && table.MaxSlotCapacity() == 2u && table.RetiredCapacity() == 2u);
+
+        // Failure: invalid handle/backendId & cross-epoch rejected.
+        NOVA_CHECK(context, table.Insert(BufferHandle{}, 10u, StandardPayload{}).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, table.Insert(h0Gen1, 0u, StandardPayload{}).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, table.Insert(hWrongEpoch, 10u, StandardPayload{}).Code() == ErrorCode::CrossContext);
+
+        // Boundary: slot index at capacity limit rejected.
+        NOVA_CHECK(context, table.Insert(hCapOob, 99u, StandardPayload{}).Code() == ErrorCode::OutOfCapacity);
+
+        // Normal: insert, O(1) lookup, and LiveSlots() direct header/object access.
+        NOVA_CHECK(context, table.Insert(h0GenMax, 11u, StandardPayload{0xA1u, 7u, true}).IsOk());
+        NOVA_CHECK(context, table.Insert(h0GenMax, 12u, StandardPayload{}).Code() == ErrorCode::AlreadyExists);
+        NOVA_CHECK(context, table.Insert(h1Gen1, 22u, StandardPayload{0xB2u, 8u, true}).IsOk());
+        NOVA_CHECK(context, table.LiveCount() == 2u);
+        const StandardPayload* found0 = table.Find(h0GenMax);
+        NOVA_CHECK(context, found0 != nullptr && found0->tag == 0xA1u && found0->nativeId == 7u && found0->active);
+        NOVA_CHECK(context, table.Find(h0Gen1) == nullptr); // stale/mismatched generation rejected
+
+        u32 liveVisited = 0;
+        for (const auto& s : table.LiveSlots()) {
+            if (s.occupied) {
+                ++liveVisited;
+                NOVA_CHECK(context, s.object.active);
+            }
+        }
+        NOVA_CHECK(context, liveVisited == 2u);
+
+        // Boundary + Normal: retire slot 0 at max generation (zero heap allocations) and wrap to gen 1.
+        const uint64_t allocAttemptsBeforeRetire = allocator.Attempts();
+        NOVA_CHECK(context, table.DetachToRetired(h0GenMax, 999u).Code() == ErrorCode::InvalidHandle);
+        NOVA_CHECK(context, table.DetachToRetired(h0GenMax, 11u).IsOk());
+        NOVA_CHECK(context, allocator.Attempts() == allocAttemptsBeforeRetire);
+        NOVA_CHECK(context, table.LiveCount() == 1u && table.RetiredCount() == 1u);
+        NOVA_CHECK(context, table.Find(h0GenMax) == nullptr);
+
+        NOVA_CHECK(context, table.Insert(h0Gen1, 33u, StandardPayload{0xC3u, 9u, true}).IsOk());
+        NOVA_CHECK(context, table.Find(h0GenMax) == nullptr);
+        const StandardPayload* wrapped = table.Find(h0Gen1);
+        NOVA_CHECK(context, wrapped != nullptr && wrapped->tag == 0xC3u && wrapped->nativeId == 9u);
+
+        // RetiredBuckets() direct header/object access + retired capacity boundary.
+        u32 retiredVisited = 0;
+        for (const auto& b : table.RetiredBuckets()) {
+            if (b.occupied) {
+                ++retiredVisited;
+                NOVA_CHECK(context, b.backendId == 11u && b.object.tag == 0xA1u && b.object.nativeId == 7u);
+            }
+        }
+        NOVA_CHECK(context, retiredVisited == 1u);
+        NOVA_CHECK(context, table.DetachToRetired(h1Gen1, 22u).IsOk());
+        NOVA_CHECK(context, table.RetiredCount() == 2u);
+        NOVA_CHECK(context, table.DetachToRetired(h0Gen1, 33u).Code() == ErrorCode::OutOfCapacity);
+
+        // Take retired once; double Take fails cleanly; live wrapped slot untouched.
+        StandardPayload taken{};
+        NOVA_CHECK(context, table.Take(h0GenMax, 11u, taken) && taken.tag == 0xA1u && taken.nativeId == 7u);
+        NOVA_CHECK(context, !table.Take(h0GenMax, 11u, taken));
+        NOVA_CHECK(context, table.RetiredCount() == 1u && table.LiveCount() == 1u);
+        NOVA_CHECK(context, table.Find(h0Gen1) != nullptr && table.Find(h0Gen1)->nativeId == 9u);
+
+        // Recovery: ResetForNewEpoch invalidates old-epoch handles and allows clean rebind.
+        table.ResetForNewEpoch(2u);
+        NOVA_CHECK(context, table.Epoch() == 2u && table.LiveCount() == 0u && table.RetiredCount() == 0u);
+        NOVA_CHECK(context, table.Find(h0Gen1) == nullptr);
+        NOVA_CHECK(context, table.Insert(h0Gen1, 44u, StandardPayload{}).Code() == ErrorCode::CrossContext);
+        NOVA_CHECK(context, table.Insert(hWrongEpoch, 55u, StandardPayload{0xD4u, 10u, true}).IsOk());
+        StandardPayload immediate{};
+        NOVA_CHECK(context, table.TakeImmediate(hWrongEpoch, 55u, immediate) && immediate.nativeId == 10u);
+        NOVA_CHECK(context, table.LiveCount() == 0u);
+
+        // Boundary: over-aligned payload (alignas(16)) preserves alignment and exact object values.
+        AlignedTable alignedTable;
+        NOVA_CHECK(context, alignedTable.Initialize(allocator.Context(), 2u, 3u, 4u, 4u).IsOk());
+        const TextureHandle t0 = MakeHandle<TextureTag>(3u, 0u, 1u);
+        NOVA_CHECK(context, alignedTable.Insert(t0, 77u, OverAlignedPayload{0x1122334455667788ull, 0x99AABBCCDDEEFF00ull})
+                                    .IsOk());
+        const OverAlignedPayload* alignedPtr = alignedTable.Find(t0);
+        NOVA_CHECK(context, alignedPtr != nullptr &&
+                                   (reinterpret_cast<uintptr_t>(alignedPtr) % alignof(OverAlignedPayload)) == 0u &&
+                                   alignedPtr->lo == 0x1122334455667788ull &&
+                                   alignedPtr->hi == 0x99AABBCCDDEEFF00ull);
+        NOVA_CHECK(context, alignedTable.DetachToRetired(t0, 77u).IsOk());
+        OverAlignedPayload alignedOut{};
+        NOVA_CHECK(context, alignedTable.TakeRetired(77u, alignedOut) &&
+                                   alignedOut.lo == 0x1122334455667788ull &&
+                                   alignedOut.hi == 0x99AABBCCDDEEFF00ull);
+    }
+    NOVA_CHECK(context, allocator.ActiveBlocks() == 0u);
+}
+
 } // namespace
 
 void RunDeviceTests(TestContext& context) {
@@ -571,6 +703,8 @@ void RunDeviceTests(TestContext& context) {
     RunCase(context, "N00-G02 graphics profiles and device factory", DeviceFactoryProfiles);
     RunCase(context, "SURFACE-01 swapchain lifecycle, resize, SurfaceLost and DeviceLost",
             SurfaceLifecycleAndLoss);
+    RunCase(context, "DEV-07 BackendObjectTable standard-layout, boundary and epoch recovery",
+            BackendIndexLayoutAndLifecycle);
 }
 
 } // namespace nova::rhi::test
