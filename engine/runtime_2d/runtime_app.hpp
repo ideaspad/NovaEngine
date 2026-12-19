@@ -37,6 +37,108 @@ struct HudLayoutInfo {
     uint32_t domOverflowCount = 0u;
 };
 
+// Formal TD-025 + TD-019 runtime presentation auto-mounting, capability passthrough,
+// validation hooks, and custom project material shader pipeline registration types.
+// Pure Foundation ABI: zero STL, RmlUi, daScript, shader_package, or Spine header leaks (ADR-0012).
+enum class PresentationEffectMode : uint8_t {
+    Auto = 0u,
+    CpuOnly = 1u,
+    ForceGpu = 2u,
+};
+
+enum class PresentationEffectPlan : uint8_t {
+    Rejected = 0u,
+    CpuReference = 1u,
+    AnalyticGpu = 2u,
+    ComputeGpu = 3u,
+};
+
+struct PresentationValidationCallbacks {
+    uint32_t maxTextureDimension = 4096u;
+    void* spineContext = nullptr;
+    Result<void> (*validateSpine)(void* context, uint16_t bodyVersion, Span<const uint8_t> spn1Body) noexcept = nullptr;
+    void* materialContext = nullptr;
+    Result<void> (*validateMaterial)(void* context, uint16_t bodyVersion, Span<const uint8_t> body) noexcept = nullptr;
+    void* meshContext = nullptr;
+    Result<void> (*validateMesh)(void* context, uint16_t bodyVersion, Span<const uint8_t> body) noexcept = nullptr;
+    void* effectContext = nullptr;
+    Result<void> (*validateEffect)(void* context, uint16_t bodyVersion, Span<const uint8_t> body) noexcept = nullptr;
+};
+
+struct PresentationNamedShaderBundle {
+    StringView bundlePath{};
+    Span<const uint8_t> bytes{};
+};
+
+struct ProjectMaterialMountSpec {
+    // 0 => auto-assign deterministic slot (1..128) in canonical sorted order; non-zero => explicit slot ID.
+    uint32_t materialSlotId = 0u;
+    StringView materialId{};
+    StringView passId{};
+    StringView sceneId{};
+    // 0 => select highest legal slot count k fitting active device limits; non-zero => exact slotCountK.
+    uint32_t slotCountK = 0u;
+    // Optional expected 64-char hex SHA-256 layout digests from build-manifest.json (empty => unchecked).
+    StringView expectedVsLayoutSha256Hex{};
+    StringView expectedFsLayoutSha256Hex{};
+    StringView expectedMaterialLayoutSha256Hex{};
+    StringView expectedMappingSha256Hex{};
+    StringView expectedVertexLayoutSha256Hex{};
+    // Optional per-material constant block (<= 256B).
+    Span<const uint8_t> constantBytes{};
+};
+
+struct PresentationAutoMountRequest {
+    // Capability & profile switches passed through from build-manifest.json / formal host (TD-025).
+    bool explicitEmptyCatalog = false;
+    bool enableSpine = false;
+    bool enableCompute = false;
+
+    // Optional expected 64-char hex SHA-256 contract digests verified before catalog activation.
+    StringView expectedApiSchemaSha256Hex{};
+    StringView expectedShaderPackageSha256Hex{};
+    StringView expectedOpTableSha256Hex{};
+
+    // Exported presentation catalog (NPAC v1) + payload bytes.
+    bool mountCatalog = true;
+    Span<const uint8_t> catalogBytes{};
+    Span<const uint8_t> payloadBytes{};
+
+    // Exported Shader Package v2 (pso_prewarm.json) + NVSH bundle(s) for TD-019 project material pipelines.
+    Span<const uint8_t> shaderManifestV2Bytes{};
+    Span<const uint8_t> singleShaderBundleBytes{};
+    Span<const PresentationNamedShaderBundle> shaderBundles{};
+
+    // Optional explicit project material slot specs; when empty and autoDiscoverProjectMaterials == true,
+    // all source=="project" uses in shaderManifestV2Bytes are registered automatically in sorted order.
+    Span<const ProjectMaterialMountSpec> projectMaterials{};
+    bool autoDiscoverProjectMaterials = true;
+    StringView activeSceneId{};
+
+    // Validation hooks (e.g. P03 Spine validator when enableSpine == true).
+    PresentationValidationCallbacks validation{};
+};
+
+struct PresentationAutoMountReport {
+    bool initialized = false;
+    bool catalogMounted = false;
+    bool explicitEmptyCatalog = false;
+    bool spineEnabled = false;
+    bool computeEnabled = false;
+    bool hasSpineValidator = false;
+    uint64_t catalogMountEpoch = 0u;
+    uint32_t catalogRecordCount = 0u;
+    uint32_t decodedNef1Count = 0u;
+    uint32_t decodedSpriteMapCount = 0u;
+    uint32_t activeMaterialCount = 0u;
+    uint32_t staleMaterialCount = 0u;
+    uint32_t autoManagedMaterialCount = 0u;
+    uint32_t autoReboundMaterialCount = 0u;
+    uint32_t rejectedCatalogMountCount = 0u;
+    uint32_t rejectedMaterialMountCount = 0u;
+    uint32_t deviceGeneration = 0u;
+};
+
 struct Runtime2DAppImpl;
 
 // Single convergence point for runtimeMode / simulationMode / ownership / conflict resolution (C22-01).
@@ -210,6 +312,22 @@ public:
                                                         Span<const uint8_t> projectBundleBytes = {},
                                                         bool rejectStaleDiskCache = true) noexcept;
     [[nodiscard]] ShaderWarmupStats LastShaderWarmupStats() const noexcept;
+
+    // TD-025 + TD-019: Formal Web/Native cold-start & reload presentation auto-mounting,
+    // custom project material shader pipeline registration (with automatic RebindDevice recovery),
+    // and Spine/Compute capability + validation hook passthrough.
+    [[nodiscard]] Result<void> ConfigurePresentationCapabilities(
+        bool explicitEmptyCatalog, bool enableSpine, bool enableCompute,
+        const PresentationValidationCallbacks& validation = {}) noexcept;
+    [[nodiscard]] Result<void> AutoMountPresentationPackage(const PresentationAutoMountRequest& request) noexcept;
+    [[nodiscard]] Result<void> RegisterProjectMaterialsFromPackage(
+        Span<const uint8_t> shaderManifestV2Bytes, Span<const uint8_t> singleShaderBundleBytes,
+        Span<const PresentationNamedShaderBundle> shaderBundles = {},
+        Span<const ProjectMaterialMountSpec> explicitMaterials = {}, bool autoDiscoverAll = true,
+        StringView activeSceneId = {}) noexcept;
+    [[nodiscard]] Result<PresentationEffectPlan> SelectPresentationEffectPlan(
+        PresentationEffectMode mode, bool hasDependencyGroup, bool hasAnalyticPlan) const noexcept;
+    [[nodiscard]] PresentationAutoMountReport QueryPresentationAutoMountReport() const noexcept;
 
     // Data-driven VFX emitter & multi-emitter effect JSON loading (C18-01 transactional; bad JSON preserves active).
     [[nodiscard]] Result<void> LoadVfxEmitterJson(StringView emitterJsonUtf8) noexcept;

@@ -1,5 +1,10 @@
 #include "runtime_app_internal.hpp"
 
+#include "core/pipeline_cache.hpp"
+#include "shader/shader_package.hpp"
+#include "shader/shader_pipeline_contract.hpp"
+#include "shader/shader_runtime.hpp"
+
 namespace nova::runtime2d {
 
 using namespace internal;
@@ -959,12 +964,433 @@ void OnRendererShutdownStatic(void* userData) noexcept {
     return tex;
 }
 
+// ============================================================================
+// TD-025 + TD-019: Canonical Shader Layout Digests, Validation Hook Adapters,
+// and Auto-Managed Project Material Pipeline Runtime State (strictly zero-STL)
+// ============================================================================
+
+struct CompactJsonBuffer {
+    Array<char> chars;
+    explicit CompactJsonBuffer(AllocatorContext alloc) noexcept : chars(alloc) {}
+
+    [[nodiscard]] bool Grow(size_t extra) noexcept {
+        const size_t needed = chars.Size() + extra;
+        if (needed <= chars.Capacity()) {
+            return true;
+        }
+        size_t cap = chars.Capacity() > 0u ? chars.Capacity() : 256u;
+        while (cap < needed) {
+            if (cap > (SIZE_MAX / 2u)) {
+                return false;
+            }
+            cap *= 2u;
+        }
+        return chars.Reserve(cap);
+    }
+
+    [[nodiscard]] bool Char(char c) noexcept { return Grow(1u) && chars.TryPushBack(c); }
+
+    [[nodiscard]] bool Raw(StringView s) noexcept {
+        if (s.IsEmpty()) {
+            return true;
+        }
+        if (s.Data() == nullptr || !Grow(s.Size())) {
+            return false;
+        }
+        for (size_t i = 0u; i < s.Size(); ++i) {
+            if (!chars.TryPushBack(s.Data()[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool U32(uint32_t v) noexcept {
+        char buf[16]{};
+        const int n = snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(v));
+        return n > 0 && Raw(StringView(buf, static_cast<size_t>(n)));
+    }
+
+    [[nodiscard]] bool Bool(bool v) noexcept { return Raw(v ? StringView("true") : StringView("false")); }
+
+    [[nodiscard]] bool Str(StringView s) noexcept {
+        if (!Char('"')) {
+            return false;
+        }
+        for (size_t i = 0u; i < s.Size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(s.Data()[i]);
+            if (c == '"' || c == '\\') {
+                if (!Char('\\') || !Char(static_cast<char>(c))) {
+                    return false;
+                }
+            } else if (c < 0x20u) {
+                char esc[8]{};
+                const int n = snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(c));
+                if (n <= 0 || !Raw(StringView(esc, static_cast<size_t>(n)))) {
+                    return false;
+                }
+            } else {
+                if (!Char(static_cast<char>(c))) {
+                    return false;
+                }
+            }
+        }
+        return Char('"');
+    }
+};
+
+[[nodiscard]] const char* ShaderScalarJsonName(shader::ReflectionScalar s) noexcept {
+    switch (s) {
+        case shader::ReflectionScalar::F32: return "f32";
+        case shader::ReflectionScalar::I32: return "i32";
+        case shader::ReflectionScalar::U32: return "u32";
+    }
+    return "";
+}
+
+[[nodiscard]] const char* ShaderResourceKindJsonName(shader::ReflectionResourceKind k) noexcept {
+    switch (k) {
+        case shader::ReflectionResourceKind::Buffer: return "buffer";
+        case shader::ReflectionResourceKind::Texture: return "texture";
+        case shader::ReflectionResourceKind::Sampler: return "sampler";
+        case shader::ReflectionResourceKind::StorageBufferRead: return "storage_buffer_ro";
+        case shader::ReflectionResourceKind::StorageBufferReadWrite: return "storage_buffer_rw";
+        case shader::ReflectionResourceKind::StorageTextureRead: return "storage_texture_ro";
+        case shader::ReflectionResourceKind::StorageTextureReadWrite: return "storage_texture_rw";
+    }
+    return "";
+}
+
+[[nodiscard]] presentation::LayoutDigest32 ShaderDigestToLayoutDigest(const shader::Digest32& src) noexcept {
+    presentation::LayoutDigest32 out{};
+    memcpy(out.bytes.Data(), src.bytes, 32u);
+    return out;
+}
+
+[[nodiscard]] Result<presentation::LayoutDigest32> ComputeCanonicalMaterialLayoutSha256(
+    AllocatorContext alloc, Span<const shader::ProgramResourceEntry> layout) noexcept {
+    CompactJsonBuffer w(alloc);
+    if (!w.Char('[')) {
+        return Result<presentation::LayoutDigest32>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+    }
+    for (size_t i = 0u; i < layout.Size(); ++i) {
+        if (i > 0u && !w.Char(',')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+        }
+        const shader::ProgramResourceEntry& r = layout[i];
+        if (!w.Char('[') || !w.U32(r.group) || !w.Char(',') || !w.U32(r.binding) || !w.Char(',') ||
+            !w.Str(StringView(ShaderResourceKindJsonName(r.kind))) || !w.Char(',') || !w.U32(r.byteSize) ||
+            !w.Char(',') || !w.Char('[')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+        }
+        for (size_t m = 0u; m < r.members.Size(); ++m) {
+            if (m > 0u && !w.Char(',')) {
+                return Result<presentation::LayoutDigest32>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+            }
+            const shader::UboMemberReflection& mem = r.members[m];
+            if (!w.Char('[') || !w.Str(mem.name.View()) || !w.Char(',') ||
+                !w.Str(StringView(ShaderScalarJsonName(mem.scalar))) || !w.Char(',') || !w.U32(mem.rows) ||
+                !w.Char(',') || !w.U32(mem.columns) || !w.Char(',') || !w.U32(mem.offset) || !w.Char(',') ||
+                !w.U32(mem.size) || !w.Char(',') || !w.U32(mem.count) || !w.Char(',') || !w.U32(mem.arrayStride) ||
+                !w.Char(',') || !w.U32(mem.matrixStride) || !w.Char(',') || !w.Bool(mem.rowMajor) || !w.Char(']')) {
+                return Result<presentation::LayoutDigest32>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+            }
+        }
+        if (!w.Char(']') || !w.Char(',') || !w.U32(r.stageVisibility) || !w.Char(']')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+        }
+    }
+    if (!w.Char(']')) {
+        return Result<presentation::LayoutDigest32>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "materialLayout digest OOM", 131u));
+    }
+    const Span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(w.chars.Data()), w.chars.Size());
+    return Result<presentation::LayoutDigest32>::Success(presentation::ComputeSha256(bytes));
+}
+
+[[nodiscard]] Result<presentation::LayoutDigest32> ComputeCanonicalVertexLayoutSha256(
+    AllocatorContext alloc, const shader::PipelineRecordV2& pipe) noexcept {
+    CompactJsonBuffer w(alloc);
+    if (!w.Raw(StringView("{\"attributes\":["))) {
+        return Result<presentation::LayoutDigest32>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+    }
+    for (size_t i = 0u; i < pipe.vertexAttributes.Size(); ++i) {
+        if (i > 0u && !w.Char(',')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+        }
+        const shader::PackageVertexAttribute& a = pipe.vertexAttributes[i];
+        if (!w.Char('[') || !w.U32(a.location) || !w.Char(',') || !w.U32(a.bufferSlot) || !w.Char(',') ||
+            !w.Str(StringView(shader::PackageVertexFormatName(a.format))) || !w.Char(',') || !w.U32(a.offset) ||
+            !w.Char(']')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+        }
+    }
+    if (!w.Raw(StringView("],\"buffers\":["))) {
+        return Result<presentation::LayoutDigest32>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+    }
+    for (size_t i = 0u; i < pipe.vertexBuffers.Size(); ++i) {
+        if (i > 0u && !w.Char(',')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+        }
+        const rhi::VertexBufferLayout& vb = pipe.vertexBuffers[i];
+        if (!w.Char('[') || !w.U32(vb.slot) || !w.Char(',') || !w.U32(static_cast<uint32_t>(vb.stride)) ||
+            !w.Char(',') || !w.Bool(vb.perInstance) || !w.Char(']')) {
+            return Result<presentation::LayoutDigest32>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+        }
+    }
+    if (!w.Raw(StringView("]}"))) {
+        return Result<presentation::LayoutDigest32>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "vertexLayout digest OOM", 132u));
+    }
+    const Span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(w.chars.Data()), w.chars.Size());
+    return Result<presentation::LayoutDigest32>::Success(presentation::ComputeSha256(bytes));
+}
+
+[[nodiscard]] Result<void> ParseOptionalHexDigest(StringView hex, presentation::LayoutDigest32& out,
+                                                  bool& outProvided, const char* label) noexcept {
+    out = presentation::LayoutDigest32{};
+    outProvided = false;
+    if (hex.IsEmpty()) {
+        return Result<void>::Success();
+    }
+    Result<presentation::LayoutDigest32> parsed = presentation::LayoutDigest32::ParseHex64(hex);
+    if (parsed.IsErr()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, label, 133u));
+    }
+    if (parsed.Value().IsZero()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::IncompatibleContent, label, 133u));
+    }
+    out = parsed.Value();
+    outProvided = true;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] render::BlendMode2D InferBlendModeFromPipeline(const shader::PipelineRecordV2& pipe) noexcept {
+    if (pipe.colorTargets.IsEmpty()) {
+        return render::BlendMode2D::Alpha;
+    }
+    const rhi::ColorTargetState& ct = pipe.colorTargets[0];
+    if (!ct.blend.enabled) {
+        return render::BlendMode2D::Opaque;
+    }
+    const rhi::BlendFactor sc = ct.blend.color.srcFactor;
+    const rhi::BlendFactor dc = ct.blend.color.dstFactor;
+    if (sc == rhi::BlendFactor::One && dc == rhi::BlendFactor::OneMinusSrcAlpha) {
+        return render::BlendMode2D::PremultipliedAlpha;
+    }
+    if ((sc == rhi::BlendFactor::SrcAlpha || sc == rhi::BlendFactor::One) && dc == rhi::BlendFactor::One) {
+        return render::BlendMode2D::Additive;
+    }
+    if (sc == rhi::BlendFactor::DstColor && dc == rhi::BlendFactor::OneMinusSrcAlpha) {
+        return render::BlendMode2D::Multiply;
+    }
+    return render::BlendMode2D::Alpha;
+}
+
+[[nodiscard]] bool IsMeshPipelineRecord(const shader::PipelineRecordV2& pipe) noexcept {
+    for (size_t i = 0u; i < pipe.vertexBuffers.Size(); ++i) {
+        const rhi::VertexBufferLayout& vb = pipe.vertexBuffers[i];
+        if (vb.slot == 0u && vb.stride == shader::kMeshVertexStrideBytes && !vb.perInstance) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] int CompareUtf8Views(StringView a, StringView b) noexcept {
+    const size_t minLen = a.Size() < b.Size() ? a.Size() : b.Size();
+    if (minLen > 0u && a.Data() != nullptr && b.Data() != nullptr) {
+        const int cmp = memcmp(a.Data(), b.Data(), minLen);
+        if (cmp != 0) {
+            return cmp;
+        }
+    }
+    if (a.Size() < b.Size()) {
+        return -1;
+    }
+    if (a.Size() > b.Size()) {
+        return 1;
+    }
+    return 0;
+}
+
+struct ValidationHookAdapterState {
+    PresentationValidationCallbacks callbacks{};
+    bool enableSpine = false;
+};
+
+[[nodiscard]] Result<void> InvokeSpineValidatorAdapter(void* rawCtx, uint16_t bodyVersion, asset::Bytes spn1Body,
+                                                       asset::CatalogDiagnostic*) noexcept {
+    const auto* st = static_cast<const ValidationHookAdapterState*>(rawCtx);
+    if (st == nullptr || !st->enableSpine || st->callbacks.validateSpine == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "Spine validator unavailable", 134u));
+    }
+    return st->callbacks.validateSpine(st->callbacks.spineContext, bodyVersion, spn1Body);
+}
+
+[[nodiscard]] Result<void> InvokeMaterialValidatorAdapter(void* rawCtx, asset::CatalogKind, uint16_t bodyVersion,
+                                                          asset::Bytes body, asset::CatalogDiagnostic*) noexcept {
+    const auto* st = static_cast<const ValidationHookAdapterState*>(rawCtx);
+    if (st == nullptr || st->callbacks.validateMaterial == nullptr) {
+        return Result<void>::Success();
+    }
+    return st->callbacks.validateMaterial(st->callbacks.materialContext, bodyVersion, body);
+}
+
+[[nodiscard]] Result<void> InvokeMeshValidatorAdapter(void* rawCtx, asset::CatalogKind, uint16_t bodyVersion,
+                                                      asset::Bytes body, asset::CatalogDiagnostic*) noexcept {
+    const auto* st = static_cast<const ValidationHookAdapterState*>(rawCtx);
+    if (st == nullptr || st->callbacks.validateMesh == nullptr) {
+        return Result<void>::Success();
+    }
+    return st->callbacks.validateMesh(st->callbacks.meshContext, bodyVersion, body);
+}
+
+[[nodiscard]] Result<void> InvokeEffectValidatorAdapter(void* rawCtx, asset::CatalogKind, uint16_t bodyVersion,
+                                                        asset::Bytes body, asset::CatalogDiagnostic*) noexcept {
+    const auto* st = static_cast<const ValidationHookAdapterState*>(rawCtx);
+    if (st == nullptr || st->callbacks.validateEffect == nullptr) {
+        return Result<void>::Success();
+    }
+    return st->callbacks.validateEffect(st->callbacks.effectContext, bodyVersion, body);
+}
+
+[[nodiscard]] asset::CatalogValidationHooks BuildCatalogValidationHooks(ValidationHookAdapterState& adapter) noexcept {
+    asset::CatalogValidationHooks hooks{};
+    hooks.maxTextureDimension =
+        adapter.callbacks.maxTextureDimension > 0u ? adapter.callbacks.maxTextureDimension : 4096u;
+    if (adapter.enableSpine && adapter.callbacks.validateSpine != nullptr) {
+        hooks.spineValidator.context = &adapter;
+        hooks.spineValidator.validate = &InvokeSpineValidatorAdapter;
+    }
+    if (adapter.callbacks.validateMaterial != nullptr) {
+        hooks.materialValidator.context = &adapter;
+        hooks.materialValidator.validate = &InvokeMaterialValidatorAdapter;
+    }
+    if (adapter.callbacks.validateMesh != nullptr) {
+        hooks.meshValidator.context = &adapter;
+        hooks.meshValidator.validate = &InvokeMeshValidatorAdapter;
+    }
+    if (adapter.callbacks.validateEffect != nullptr) {
+        hooks.effectValidator.context = &adapter;
+        hooks.effectValidator.validate = &InvokeEffectValidatorAdapter;
+    }
+    return hooks;
+}
+
+[[nodiscard]] bool SameProfileConfig(const presentation::PresentationProfileConfig& a,
+                                     const presentation::PresentationProfileConfig& b) noexcept {
+    return a.explicitEmptyCatalog == b.explicitEmptyCatalog && a.enableSpine == b.enableSpine &&
+           a.enableCompute == b.enableCompute && a.shippingProfile == b.shippingProfile &&
+           a.expectedApiSchemaSha256 == b.expectedApiSchemaSha256 &&
+           a.expectedShaderPackageSha256 == b.expectedShaderPackageSha256 &&
+           a.expectedOpTableSha256 == b.expectedOpTableSha256;
+}
+
 } // namespace
 
 namespace internal {
 
+struct RetainedShaderBundle {
+    String path;
+    Array<uint8_t> bytes;
+
+    explicit RetainedShaderBundle(AllocatorContext alloc) noexcept : path(alloc), bytes(alloc) {}
+};
+
+struct ManagedProjectMaterialSlot {
+    uint32_t materialSlotId = 0u;
+    uint32_t pipelineIndex = 0u;
+    uint32_t slotCountK = 0u;
+    bool isMesh = false;
+    bool checkVertexLayout = false;
+    render::BlendMode2D blendMode = render::BlendMode2D::Alpha;
+    rhi::RenderPipelineHandle pipeline{};
+    presentation::LayoutDigest32 vsLayoutSha256{};
+    presentation::LayoutDigest32 fsLayoutSha256{};
+    presentation::LayoutDigest32 materialLayoutSha256{};
+    presentation::LayoutDigest32 mappingSha256{};
+    presentation::LayoutDigest32 vertexLayoutSha256{};
+    FixedArray<char, presentation::kMaxMaterialIdBytes> materialIdUtf8{};
+    uint32_t materialIdLen = 0u;
+    FixedArray<char, presentation::kMaxPassIdBytes> passIdUtf8{};
+    uint32_t passIdLen = 0u;
+    FixedArray<uint8_t, presentation::kMaxMaterialConstantBytes> constantBytes{};
+    uint32_t constantByteCount = 0u;
+
+    [[nodiscard]] StringView MaterialId() const noexcept { return StringView(materialIdUtf8.Data(), materialIdLen); }
+    [[nodiscard]] StringView PassId() const noexcept { return StringView(passIdUtf8.Data(), passIdLen); }
+    [[nodiscard]] Span<const uint8_t> Constants() const noexcept {
+        return Span<const uint8_t>(constantBytes.Data(), constantByteCount);
+    }
+};
+
+struct ProjectMaterialRuntimeState {
+    AllocatorContext allocator{};
+    shader::ShaderPackageManifest manifest;
+    shader::ShaderLibrary shaderLibrary;
+    shader::PackageLeaseToken lease{};
+    render::PipelineCache pipelineCache{};
+    Array<RetainedShaderBundle> retainedBundles;
+    Array<ManagedProjectMaterialSlot> managedSlots;
+    bool gpuReady = false;
+
+    explicit ProjectMaterialRuntimeState(AllocatorContext alloc) noexcept
+        : allocator(alloc), retainedBundles(alloc), managedSlots(alloc) {}
+
+    void DestroyGpuResources(bool issueDestroyCalls) noexcept {
+        if (pipelineCache.IsInitialized()) {
+            if (issueDestroyCalls) {
+                pipelineCache.DestroyAllPipelines();
+            } else {
+                pipelineCache.Clear();
+            }
+        }
+        if (shaderLibrary.IsInitialized()) {
+            if (lease.IsValid()) {
+                (void)shaderLibrary.ReleasePackageLease(lease);
+            }
+            shaderLibrary.Shutdown();
+        }
+        lease = {};
+        gpuReady = false;
+        for (size_t i = 0u; i < managedSlots.Size(); ++i) {
+            managedSlots.Data()[i].pipeline = rhi::RenderPipelineHandle{};
+        }
+    }
+};
+
+void DestroyProjectMaterialRuntimeState(ProjectMaterialRuntimeState*& state, bool releaseGpuResources) noexcept {
+    if (state == nullptr) {
+        return;
+    }
+    AllocatorContext alloc = state->allocator;
+    state->DestroyGpuResources(releaseGpuResources);
+    state->managedSlots.Reset();
+    state->retainedBundles.Reset();
+    state->manifest.Reset();
+    state->~ProjectMaterialRuntimeState();
+    if (alloc.IsValid()) {
+        (void)alloc.DeallocateRaw(state, sizeof(ProjectMaterialRuntimeState), alignof(ProjectMaterialRuntimeState));
+    }
+    state = nullptr;
+}
+
 LivePresentationRuntime::~LivePresentationRuntime() noexcept {
     if (bundle) {
+        DestroyProjectMaterialRuntimeState(bundle->projectMaterialState, false);
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
         if (bundle->novaViewRegistered) {
             ui_presentation::UnregisterNovaViewRmlUiElementScope();
@@ -980,6 +1406,578 @@ LivePresentationRuntime::~LivePresentationRuntime() noexcept {
 }
 
 } // namespace internal
+
+namespace {
+
+[[nodiscard]] Result<void> BuildProjectMaterialGpuPipelines(Runtime2DAppImpl& impl, rhi::IDevice* targetDevice,
+                                                            internal::ProjectMaterialRuntimeState& st) noexcept {
+    if (targetDevice == nullptr || targetDevice->IsLost()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "device unavailable for project material pipelines", 135u));
+    }
+    const rhi::BackendType devBackend = targetDevice->GetBackendType();
+    const rhi::BackendType pkgBackend = st.manifest.Profile().nvshBackend;
+    if (devBackend != rhi::BackendType::Null && devBackend != pkgBackend) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::IncompatibleContent, "project shader package backend disagrees with active RHI device", 135u));
+    }
+
+    st.DestroyGpuResources(false);
+
+    shader::ShaderLibraryConfig libCfg{};
+    libCfg.targetBackend = pkgBackend;
+    libCfg.graphicsProfile = st.manifest.Profile().graphicsProfile;
+    libCfg.missingPolicy = shader::MissingVariantPolicy::StrictFail;
+    libCfg.verifyPayloadDigestOnLoad = true;
+    libCfg.diskCacheIdentity.gpuVendorId = 0x4E56u;
+    libCfg.diskCacheIdentity.deviceId = 0x2204u;
+    libCfg.diskCacheIdentity.driverVersion = StringView("1.0.0");
+    libCfg.diskCacheIdentity.backendType = pkgBackend;
+    libCfg.diskCacheIdentity.engineCacheVersion = 1u;
+    libCfg.diskCacheIdentity.buildId = StringView(impl.buildIdStorage);
+
+    Result<void> step = st.shaderLibrary.Initialize(st.allocator, *targetDevice, libCfg);
+    if (step.IsErr()) {
+        return step;
+    }
+
+    Array<shader::NamedBundleBytes> bundleViews(st.allocator);
+    if (!bundleViews.Reserve(st.retainedBundles.Size())) {
+        st.DestroyGpuResources(true);
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "shader bundle views OOM", 136u));
+    }
+    for (size_t i = 0u; i < st.retainedBundles.Size(); ++i) {
+        const auto& rb = st.retainedBundles.Data()[i];
+        (void)bundleViews.TryPushBack(shader::NamedBundleBytes{rb.path.View(), rb.bytes.AsSpan()});
+    }
+
+    shader::ShaderPackageDiagnostic pkgDiag{};
+    Result<shader::MountReport> mounted =
+        st.shaderLibrary.MountPackageV2(st.manifest, bundleViews.AsSpan(), &st.lease, &pkgDiag);
+    if (mounted.IsErr()) {
+        st.DestroyGpuResources(true);
+        return mounted.GetError();
+    }
+
+    step = st.pipelineCache.Initialize(st.allocator, *targetDevice);
+    if (step.IsErr()) {
+        st.DestroyGpuResources(true);
+        return step;
+    }
+    st.pipelineCache.SetLeaseValidator(
+        {&st.shaderLibrary, [](void* ctx, render::PipelineLeaseTag tag, rhi::u32 epoch) noexcept {
+             return static_cast<shader::ShaderLibrary*>(ctx)->Leases().IsLive({tag.id, tag.generation}, epoch);
+         }});
+
+    const rhi::PipelineLayoutHandle quadLayout = impl.RendererQuadPipelineLayout();
+    const rhi::PipelineLayoutHandle meshLayout = impl.RendererMeshPipelineLayout();
+    if (!quadLayout.IsValid() || !meshLayout.IsValid()) {
+        st.DestroyGpuResources(true);
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "renderer pipeline layouts unavailable", 137u));
+    }
+
+    const render::PipelineLeaseTag leaseTag{st.lease.id, st.lease.generation};
+    for (size_t i = 0u; i < st.managedSlots.Size(); ++i) {
+        internal::ManagedProjectMaterialSlot& slot = st.managedSlots.Data()[i];
+        const shader::PipelineRecordV2* pipe = st.manifest.Pipeline(slot.pipelineIndex);
+        if (pipe == nullptr) {
+            st.DestroyGpuResources(true);
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "project pipeline index invalid", 138u));
+        }
+        const shader::ProgramRecordV2* prog = st.manifest.Program(pipe->programIndex);
+        if (prog == nullptr) {
+            st.DestroyGpuResources(true);
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "project program index invalid", 138u));
+        }
+        const shader::StageRecordV2* vs = st.manifest.Stage(prog->vsIndex);
+        const shader::StageRecordV2* fs = st.manifest.Stage(prog->fsIndex);
+        if (vs == nullptr || fs == nullptr) {
+            st.DestroyGpuResources(true);
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "project shader stage index invalid", 138u));
+        }
+
+        Result<shader::AcquiredShader> vsAcq =
+            st.shaderLibrary.AcquireVariant(vs->variantKey.View(), rhi::ShaderStage::Vertex);
+        if (vsAcq.IsErr()) {
+            st.DestroyGpuResources(true);
+            return vsAcq.GetError();
+        }
+        Result<shader::AcquiredShader> fsAcq =
+            st.shaderLibrary.AcquireVariant(fs->variantKey.View(), rhi::ShaderStage::Fragment);
+        if (fsAcq.IsErr()) {
+            st.DestroyGpuResources(true);
+            return fsAcq.GetError();
+        }
+
+        shader::PreparedPipelineProgramDesc prepared{};
+        Result<void> descRes = st.manifest.BuildRhiPipelineProgramDesc(st.allocator, slot.pipelineIndex, prepared, &pkgDiag);
+        if (descRes.IsErr()) {
+            st.DestroyGpuResources(true);
+            return descRes;
+        }
+        // Real GPU backends enforce strict targetBackend == deviceBackend; host NullDevice tests
+        // validate real WebGL2/GLES3/Vulkan/Metal packages against NullDevice while keeping all
+        // PipelineLayout, binding, vertex layout, and mappingDigest checks active.
+        if (targetDevice->GetCaps().backend == rhi::BackendType::Null) {
+            prepared.programDesc.targetBackend = rhi::BackendType::Null;
+        }
+
+        rhi::RenderPipelineDesc rpDesc{};
+        rpDesc.label = slot.MaterialId();
+        rpDesc.layout = slot.isMesh ? meshLayout : quadLayout;
+        rpDesc.vertexShader = vsAcq.Value().handle;
+        rpDesc.fragmentShader = fsAcq.Value().handle;
+        rpDesc.vertexLayout.buffers =
+            Span<const rhi::VertexBufferLayout>(pipe->vertexBuffers.Data(), pipe->vertexBuffers.Size());
+        rpDesc.vertexLayout.attributes =
+            Span<const rhi::VertexAttribute>(prepared.vertexAttributes.Data(), prepared.vertexAttributes.Size());
+        rpDesc.primitive = pipe->primitive;
+        rpDesc.depthStencil = pipe->depthStencil;
+        rpDesc.colorTargets = Span<const rhi::ColorTargetState>(pipe->colorTargets.Data(), pipe->colorTargets.Size());
+        rpDesc.sampleCount = pipe->sampleCount;
+        rpDesc.programDesc = &prepared.programDesc;
+
+        Result<render::PipelineAcquireResult> psoRes =
+            st.pipelineCache.GetOrCreateEx(render::ShaderDomain::Canvas2D, rpDesc, leaseTag);
+        if (psoRes.IsErr()) {
+            st.DestroyGpuResources(true);
+            return psoRes.GetError();
+        }
+        slot.pipeline = psoRes.Value().handle;
+    }
+
+    st.gpuReady = true;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<internal::ProjectMaterialRuntimeState*> StageCandidateProjectMaterials(
+    Runtime2DAppImpl& impl, Span<const uint8_t> shaderManifestV2Bytes, Span<const uint8_t> singleShaderBundleBytes,
+    Span<const PresentationNamedShaderBundle> shaderBundles, Span<const ProjectMaterialMountSpec> explicitMaterials,
+    bool autoDiscoverAll, StringView activeSceneId) noexcept {
+    if (impl.deviceLost || impl.device == nullptr || impl.device->IsLost() || impl.renderer.IsDeviceLost()) {
+        return Result<internal::ProjectMaterialRuntimeState*>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "device lost during project material staging", 140u));
+    }
+    if (shaderManifestV2Bytes.Data() == nullptr || shaderManifestV2Bytes.IsEmpty() ||
+        shaderManifestV2Bytes.Size() > shader::kMaxShaderPackageBytes) {
+        return Result<internal::ProjectMaterialRuntimeState*>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid shaderManifestV2 bytes", 140u));
+    }
+
+    void* raw = impl.renderAllocator.AllocateRaw(sizeof(internal::ProjectMaterialRuntimeState),
+                                                 alignof(internal::ProjectMaterialRuntimeState));
+    if (raw == nullptr) {
+        return Result<internal::ProjectMaterialRuntimeState*>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "ProjectMaterialRuntimeState alloc failed", 140u));
+    }
+    auto* candidate = new (raw) internal::ProjectMaterialRuntimeState(impl.renderAllocator);
+    auto failCandidate = [&](Error err) noexcept -> Result<internal::ProjectMaterialRuntimeState*> {
+        internal::DestroyProjectMaterialRuntimeState(candidate, true);
+        return Result<internal::ProjectMaterialRuntimeState*>::Failure(err);
+    };
+
+    shader::ShaderPackageDiagnostic pkgDiag{};
+    const StringView jsonView(reinterpret_cast<const char*>(shaderManifestV2Bytes.Data()), shaderManifestV2Bytes.Size());
+    Result<void> parsed = candidate->manifest.LoadFromCanonicalJson(impl.renderAllocator, jsonView, &pkgDiag);
+    if (parsed.IsErr()) {
+        return failCandidate(parsed.GetError());
+    }
+
+    // Retain validated NVSH bundle bytes for mount and automatic RebindDevice recovery.
+    if (!shaderBundles.IsEmpty()) {
+        if (shaderBundles.Data() == nullptr || !candidate->retainedBundles.Reserve(shaderBundles.Size())) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "shaderBundles reserve failed", 141u));
+        }
+        for (size_t i = 0u; i < shaderBundles.Size(); ++i) {
+            const PresentationNamedShaderBundle& nb = shaderBundles[i];
+            if (nb.bundlePath.IsEmpty() || nb.bytes.Data() == nullptr || nb.bytes.IsEmpty() ||
+                nb.bytes.Size() > shader::kMaxBundleBytes) {
+                return failCandidate(
+                    MakeRuntimeError(ErrorCode::InvalidArgument, "invalid named NVSH shader bundle", 141u));
+            }
+            internal::RetainedShaderBundle rec(impl.renderAllocator);
+            if (!rec.path.TryAssign(nb.bundlePath) || !rec.bytes.Reserve(nb.bytes.Size())) {
+                return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "shader bundle copy OOM", 141u));
+            }
+            for (size_t b = 0u; b < nb.bytes.Size(); ++b) {
+                (void)rec.bytes.TryPushBack(nb.bytes[b]);
+            }
+            if (!candidate->retainedBundles.TryPushBack(std::move(rec))) {
+                return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "shader bundle push OOM", 141u));
+            }
+        }
+    } else if (!singleShaderBundleBytes.IsEmpty() && singleShaderBundleBytes.Data() != nullptr) {
+        if (singleShaderBundleBytes.Size() > shader::kMaxBundleBytes || candidate->manifest.StageCount() == 0u) {
+            return failCandidate(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid single NVSH bundle", 141u));
+        }
+        const StringView firstPath = candidate->manifest.Stage(0u)->bundlePath.View();
+        for (size_t s = 1u; s < candidate->manifest.StageCount(); ++s) {
+            if (candidate->manifest.Stage(s)->bundlePath.View() != firstPath) {
+                return failCandidate(MakeRuntimeError(
+                    ErrorCode::MissingDependency,
+                    "manifest references multiple NVSH bundle paths; supply shaderBundles explicitly", 141u));
+            }
+        }
+        if (!candidate->retainedBundles.Reserve(1u)) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "shader bundle reserve OOM", 141u));
+        }
+        internal::RetainedShaderBundle rec(impl.renderAllocator);
+        if (!rec.path.TryAssign(firstPath) || !rec.bytes.Reserve(singleShaderBundleBytes.Size())) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "shader bundle copy OOM", 141u));
+        }
+        for (size_t b = 0u; b < singleShaderBundleBytes.Size(); ++b) {
+            (void)rec.bytes.TryPushBack(singleShaderBundleBytes[b]);
+        }
+        (void)candidate->retainedBundles.TryPushBack(std::move(rec));
+    } else {
+        return failCandidate(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "missing NVSH shader bundle bytes for project materials", 141u));
+    }
+
+    const rhi::Limits deviceLimits = impl.device->GetLimits();
+
+    auto populateSlotFromUse = [&](uint32_t assignedSlotId, const shader::PipelineUseV2& use,
+                                   const ProjectMaterialMountSpec* spec) noexcept -> Result<void> {
+        if (assignedSlotId == 0u) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "materialSlotId 0 is reserved for built-in material", 142u));
+        }
+        for (size_t k = 0u; k < candidate->managedSlots.Size(); ++k) {
+            if (candidate->managedSlots.Data()[k].materialSlotId == assignedSlotId) {
+                return Result<void>::Failure(MakeRuntimeError(
+                    ErrorCode::DuplicateKey, "duplicate materialSlotId in project material set", assignedSlotId));
+            }
+        }
+        if (candidate->managedSlots.Size() >= presentation::kDefaultMaterialPipelineSlots) {
+            return Result<void>::Failure(MakeRuntimeError(
+                ErrorCode::OutOfCapacity, "project material count exceeds MaterialPipelineRegistry capacity", 142u));
+        }
+        const StringView matId = use.materialId.View();
+        const StringView passId = use.passId.View();
+        if (matId.IsEmpty() || matId.Size() >= presentation::kMaxMaterialIdBytes ||
+            matId.StartsWith(StringView("Runtime2D."))) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "invalid project materialId", 142u));
+        }
+        if (passId.IsEmpty() || passId.Size() >= presentation::kMaxPassIdBytes) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::IncompatibleContent, "invalid project passId", 142u));
+        }
+
+        Result<void> contractOk = shader::ValidateUnifiedGraphicsPipeline(candidate->manifest, use.pipelineIndex);
+        if (contractOk.IsErr()) {
+            return contractOk;
+        }
+        const shader::PipelineRecordV2* pipe = candidate->manifest.Pipeline(use.pipelineIndex);
+        const shader::ProgramRecordV2* prog = pipe != nullptr ? candidate->manifest.Program(pipe->programIndex) : nullptr;
+        const shader::StageRecordV2* vs = prog != nullptr ? candidate->manifest.Stage(prog->vsIndex) : nullptr;
+        const shader::StageRecordV2* fs = prog != nullptr ? candidate->manifest.Stage(prog->fsIndex) : nullptr;
+        if (pipe == nullptr || prog == nullptr || vs == nullptr || fs == nullptr) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "broken project shader pipeline reference", 143u));
+        }
+
+        const presentation::LayoutDigest32 actualVs = ShaderDigestToLayoutDigest(vs->layoutSha256);
+        const presentation::LayoutDigest32 actualFs = ShaderDigestToLayoutDigest(fs->layoutSha256);
+        const presentation::LayoutDigest32 actualMapping = ShaderDigestToLayoutDigest(prog->mappingSha256);
+        Result<presentation::LayoutDigest32> actualMatRes = ComputeCanonicalMaterialLayoutSha256(
+            impl.allocator, Span<const shader::ProgramResourceEntry>(prog->materialLayout.Data(), prog->materialLayout.Size()));
+        if (actualMatRes.IsErr()) {
+            return actualMatRes.GetError();
+        }
+        Result<presentation::LayoutDigest32> actualVertRes = ComputeCanonicalVertexLayoutSha256(impl.allocator, *pipe);
+        if (actualVertRes.IsErr()) {
+            return actualVertRes.GetError();
+        }
+        const presentation::LayoutDigest32 actualMat = actualMatRes.Value();
+        const presentation::LayoutDigest32 actualVert = actualVertRes.Value();
+
+        if (actualVs.IsZero() || actualFs.IsZero() || actualMat.IsZero()) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::IncompatibleContent, "zero shader layout digest in project package", 143u));
+        }
+
+        bool checkVert = false;
+        if (spec != nullptr) {
+            if (spec->constantBytes.Size() > presentation::kMaxMaterialConstantBytes ||
+                (spec->constantBytes.Size() > 0u && spec->constantBytes.Data() == nullptr)) {
+                return Result<void>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfCapacity, "invalid project material constantBytes", 143u));
+            }
+            presentation::LayoutDigest32 expVs{};
+            presentation::LayoutDigest32 expFs{};
+            presentation::LayoutDigest32 expMat{};
+            presentation::LayoutDigest32 expMap{};
+            presentation::LayoutDigest32 expVert{};
+            bool hasVs = false, hasFs = false, hasMat = false, hasMap = false, hasVert = false;
+            Result<void> p = ParseOptionalHexDigest(spec->expectedVsLayoutSha256Hex, expVs, hasVs, "invalid expectedVsLayoutSha256Hex");
+            if (p.IsOk()) p = ParseOptionalHexDigest(spec->expectedFsLayoutSha256Hex, expFs, hasFs, "invalid expectedFsLayoutSha256Hex");
+            if (p.IsOk()) p = ParseOptionalHexDigest(spec->expectedMaterialLayoutSha256Hex, expMat, hasMat, "invalid expectedMaterialLayoutSha256Hex");
+            if (p.IsOk()) p = ParseOptionalHexDigest(spec->expectedMappingSha256Hex, expMap, hasMap, "invalid expectedMappingSha256Hex");
+            if (p.IsOk()) p = ParseOptionalHexDigest(spec->expectedVertexLayoutSha256Hex, expVert, hasVert, "invalid expectedVertexLayoutSha256Hex");
+            if (p.IsErr()) {
+                return p;
+            }
+            if ((hasVs && expVs != actualVs) || (hasFs && expFs != actualFs) || (hasMat && expMat != actualMat) ||
+                (hasMap && expMap != actualMapping) || (hasVert && expVert != actualVert)) {
+                return Result<void>::Failure(MakeRuntimeError(
+                    ErrorCode::IncompatibleContent, "project material shader layout digest mismatch", assignedSlotId));
+            }
+            checkVert = hasVert;
+        }
+
+        internal::ManagedProjectMaterialSlot slot{};
+        slot.materialSlotId = assignedSlotId;
+        slot.pipelineIndex = use.pipelineIndex;
+        slot.slotCountK = use.slotCountK;
+        slot.isMesh = IsMeshPipelineRecord(*pipe);
+        slot.checkVertexLayout = checkVert;
+        slot.blendMode = InferBlendModeFromPipeline(*pipe);
+        slot.vsLayoutSha256 = actualVs;
+        slot.fsLayoutSha256 = actualFs;
+        slot.materialLayoutSha256 = actualMat;
+        slot.mappingSha256 = actualMapping;
+        slot.vertexLayoutSha256 = actualVert;
+        slot.materialIdLen = static_cast<uint32_t>(matId.Size());
+        memcpy(slot.materialIdUtf8.Data(), matId.Data(), matId.Size());
+        slot.materialIdUtf8[matId.Size()] = '\0';
+        slot.passIdLen = static_cast<uint32_t>(passId.Size());
+        memcpy(slot.passIdUtf8.Data(), passId.Data(), passId.Size());
+        slot.passIdUtf8[passId.Size()] = '\0';
+        if (spec != nullptr && !spec->constantBytes.IsEmpty()) {
+            slot.constantByteCount = static_cast<uint32_t>(spec->constantBytes.Size());
+            memcpy(slot.constantBytes.Data(), spec->constantBytes.Data(), slot.constantByteCount);
+        }
+        if (!candidate->managedSlots.TryPushBack(slot)) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "managedSlots push OOM", 144u));
+        }
+        return Result<void>::Success();
+    };
+
+    if (!explicitMaterials.IsEmpty()) {
+        if (explicitMaterials.Data() == nullptr) {
+            return failCandidate(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "null explicitMaterials pointer", 142u));
+        }
+        if (explicitMaterials.Size() > presentation::kDefaultMaterialPipelineSlots) {
+            return failCandidate(MakeRuntimeError(
+                ErrorCode::OutOfCapacity, "explicit project materials exceed registry slot limit", 142u));
+        }
+        if (!candidate->managedSlots.Reserve(explicitMaterials.Size())) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "managedSlots reserve OOM", 142u));
+        }
+
+        auto isExplicitlyClaimed = [&](uint32_t slotId) noexcept -> bool {
+            for (size_t i = 0u; i < explicitMaterials.Size(); ++i) {
+                if (explicitMaterials[i].materialSlotId == slotId) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        uint32_t nextAutoSlot = 1u;
+
+        for (size_t i = 0u; i < explicitMaterials.Size(); ++i) {
+            const ProjectMaterialMountSpec& spec = explicitMaterials[i];
+            if (spec.materialId.IsEmpty() || spec.passId.IsEmpty()) {
+                return failCandidate(
+                    MakeRuntimeError(ErrorCode::InvalidArgument, "empty materialId or passId in mount spec", 142u));
+            }
+            if (spec.materialId.StartsWith(StringView("Runtime2D."))) {
+                return failCandidate(MakeRuntimeError(
+                    ErrorCode::IncompatibleContent, "project materialId cannot use Runtime2D. prefix", 142u));
+            }
+            uint32_t slotId = spec.materialSlotId;
+            if (slotId == 0u) {
+                while (isExplicitlyClaimed(nextAutoSlot)) {
+                    ++nextAutoSlot;
+                }
+                slotId = nextAutoSlot++;
+            }
+
+            const shader::PipelineUseV2* chosenUse = nullptr;
+            const StringView effectiveScene = !spec.sceneId.IsEmpty() ? spec.sceneId : activeSceneId;
+            if (spec.slotCountK != 0u) {
+                chosenUse = candidate->manifest.FindUse(shader::PipelineUseSource::Project, spec.materialId, spec.passId,
+                                                        shader::ShaderSurfaceKind::Direct, spec.slotCountK,
+                                                        effectiveScene);
+            } else {
+                Array<uint32_t> legal(impl.allocator);
+                shader::ShaderPackageDiagnostic selDiag{};
+                Result<size_t> selRes = candidate->manifest.SelectLegalCandidatesForUse(
+                    impl.allocator, shader::PipelineUseSource::Project, spec.materialId, spec.passId, effectiveScene,
+                    shader::ShaderSurfaceKind::Direct, deviceLimits, legal, &selDiag);
+                if (selRes.IsOk() && !legal.IsEmpty()) {
+                    chosenUse = candidate->manifest.Use(legal[0]);
+                }
+            }
+            if (chosenUse == nullptr) {
+                return failCandidate(
+                    MakeRuntimeError(ErrorCode::NotFound, "missing project material shader pass in package", slotId));
+            }
+            Result<void> addRes = populateSlotFromUse(slotId, *chosenUse, &spec);
+            if (addRes.IsErr()) {
+                return failCandidate(addRes.GetError());
+            }
+        }
+    } else if (autoDiscoverAll) {
+        Array<uint32_t> projectUses(impl.allocator);
+        Result<size_t> collected = candidate->manifest.CollectProjectUses(impl.allocator, activeSceneId, projectUses);
+        if (collected.IsErr()) {
+            return failCandidate(collected.GetError());
+        }
+        // Filter Direct orientation and sort canonically by (materialId, passId, slotCountK desc, pipelineKey asc).
+        Array<uint32_t> directUses(impl.allocator);
+        if (!projectUses.IsEmpty() && !directUses.Reserve(projectUses.Size())) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "directUses reserve OOM", 143u));
+        }
+        for (size_t i = 0u; i < projectUses.Size(); ++i) {
+            const shader::PipelineUseV2* u = candidate->manifest.Use(projectUses[i]);
+            if (u == nullptr) {
+                continue;
+            }
+            const shader::PipelineRecordV2* pipe = candidate->manifest.Pipeline(u->pipelineIndex);
+            const shader::ProgramRecordV2* prog =
+                pipe != nullptr ? candidate->manifest.Program(pipe->programIndex) : nullptr;
+            const shader::StageRecordV2* vs = prog != nullptr ? candidate->manifest.Stage(prog->vsIndex) : nullptr;
+            if (vs != nullptr && vs->outputOrientation == shader::ShaderSurfaceKind::Direct) {
+                (void)directUses.TryPushBack(projectUses[i]);
+            }
+        }
+        // Deterministic insertion sort matching prewarm_v2.py canonical order (highest slotCountK first per pair).
+        for (size_t i = 1u; i < directUses.Size(); ++i) {
+            const uint32_t keyIdx = directUses.Data()[i];
+            const shader::PipelineUseV2* ku = candidate->manifest.Use(keyIdx);
+            size_t j = i;
+            while (j > 0u) {
+                const shader::PipelineUseV2* pu = candidate->manifest.Use(directUses.Data()[j - 1u]);
+                int cmp = CompareUtf8Views(pu->materialId.View(), ku->materialId.View());
+                if (cmp == 0) cmp = CompareUtf8Views(pu->passId.View(), ku->passId.View());
+                if (cmp == 0) cmp = CompareUtf8Views(pu->sceneId.View(), ku->sceneId.View());
+                if (cmp == 0 && pu->slotCountK != ku->slotCountK) {
+                    cmp = pu->slotCountK < ku->slotCountK ? 1 : -1;
+                }
+                if (cmp == 0) cmp = CompareUtf8Views(pu->pipelineKey.View(), ku->pipelineKey.View());
+                if (cmp <= 0) {
+                    break;
+                }
+                directUses.Data()[j] = directUses.Data()[j - 1u];
+                --j;
+            }
+            directUses.Data()[j] = keyIdx;
+        }
+
+        // Deduplicate by (materialId, passId), selecting highest legal slotCountK for active device limits.
+        Array<uint32_t> uniqueSelected(impl.allocator);
+        if (!directUses.IsEmpty() && !uniqueSelected.Reserve(directUses.Size())) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "uniqueSelected reserve OOM", 143u));
+        }
+        for (size_t i = 0u; i < directUses.Size(); ++i) {
+            const shader::PipelineUseV2* u = candidate->manifest.Use(directUses[i]);
+            bool seenPair = false;
+            for (size_t s = 0u; s < uniqueSelected.Size(); ++s) {
+                const shader::PipelineUseV2* prev = candidate->manifest.Use(uniqueSelected[s]);
+                if (prev->materialId.View() == u->materialId.View() && prev->passId.View() == u->passId.View()) {
+                    seenPair = true;
+                    break;
+                }
+            }
+            if (seenPair) {
+                continue;
+            }
+            Array<uint32_t> legal(impl.allocator);
+            shader::ShaderPackageDiagnostic selDiag{};
+            Result<size_t> selRes = candidate->manifest.SelectLegalCandidatesForUse(
+                impl.allocator, shader::PipelineUseSource::Project, u->materialId.View(), u->passId.View(),
+                activeSceneId, shader::ShaderSurfaceKind::Direct, deviceLimits, legal, &selDiag);
+            if (selRes.IsErr() || legal.IsEmpty()) {
+                return failCandidate(MakeRuntimeError(
+                    ErrorCode::IncompatibleContent, "no legal project material candidate for device limits", 143u));
+            }
+            (void)uniqueSelected.TryPushBack(legal[0]);
+        }
+
+        if (uniqueSelected.Size() > presentation::kDefaultMaterialPipelineSlots) {
+            return failCandidate(MakeRuntimeError(
+                ErrorCode::OutOfCapacity, "discovered project materials exceed registry slot capacity", 143u));
+        }
+        if (!uniqueSelected.IsEmpty() && !candidate->managedSlots.Reserve(uniqueSelected.Size())) {
+            return failCandidate(MakeRuntimeError(ErrorCode::OutOfMemory, "managedSlots reserve OOM", 143u));
+        }
+        for (size_t i = 0u; i < uniqueSelected.Size(); ++i) {
+            const shader::PipelineUseV2* u = candidate->manifest.Use(uniqueSelected[i]);
+            Result<void> addRes = populateSlotFromUse(static_cast<uint32_t>(i + 1u), *u, nullptr);
+            if (addRes.IsErr()) {
+                return failCandidate(addRes.GetError());
+            }
+        }
+    }
+
+    // Create real GPU pipelines for every staged project material slot BEFORE activation.
+    if (!candidate->managedSlots.IsEmpty()) {
+        Result<void> gpuRes = BuildProjectMaterialGpuPipelines(impl, impl.device, *candidate);
+        if (gpuRes.IsErr()) {
+            return failCandidate(gpuRes.GetError());
+        }
+    }
+
+    return Result<internal::ProjectMaterialRuntimeState*>::Success(candidate);
+}
+
+void CommitCandidateProjectMaterials(Runtime2DAppImpl& impl, internal::LivePresentationBundle& b,
+                                     internal::ProjectMaterialRuntimeState*& candidate) noexcept {
+    // Unregister previously auto-managed slots before registering the new candidate set.
+    if (b.projectMaterialState != nullptr) {
+        for (size_t i = 0u; i < b.projectMaterialState->managedSlots.Size(); ++i) {
+            (void)b.materialRegistry.Unregister(b.projectMaterialState->managedSlots.Data()[i].materialSlotId);
+        }
+        internal::DestroyProjectMaterialRuntimeState(
+            b.projectMaterialState, impl.device != nullptr && !impl.device->IsLost());
+    }
+
+    const uint32_t devGen = impl.renderer.DeviceGeneration();
+    const uint32_t devEpoch = impl.device != nullptr ? static_cast<uint32_t>(impl.device->GetEpoch()) : 0u;
+    if (candidate != nullptr) {
+        for (size_t i = 0u; i < candidate->managedSlots.Size(); ++i) {
+            const internal::ManagedProjectMaterialSlot& s = candidate->managedSlots.Data()[i];
+            presentation::MaterialPipelineDesc desc{};
+            desc.materialSlotId = s.materialSlotId;
+            desc.deviceGeneration = devGen;
+            desc.deviceEpoch = devEpoch;
+            desc.pipeline = s.pipeline;
+            desc.blendMode = s.blendMode;
+            desc.isMesh = s.isMesh;
+            desc.vsLayoutSha256 = s.vsLayoutSha256;
+            desc.fsLayoutSha256 = s.fsLayoutSha256;
+            desc.materialLayoutSha256 = s.materialLayoutSha256;
+            desc.vertexLayoutSha256 = s.vertexLayoutSha256;
+            desc.materialId = s.MaterialId();
+            desc.passId = s.PassId();
+            desc.constantBytes = s.Constants();
+
+            presentation::ExpectedMaterialLayout expected{};
+            expected.vsLayoutSha256 = s.vsLayoutSha256;
+            expected.fsLayoutSha256 = s.fsLayoutSha256;
+            expected.materialLayoutSha256 = s.materialLayoutSha256;
+            expected.vertexLayoutSha256 = s.vertexLayoutSha256;
+            expected.checkVertexLayout = s.checkVertexLayout;
+            (void)b.materialRegistry.RegisterOrUpdate(desc, &expected);
+        }
+        b.autoManagedMaterialCount = static_cast<uint32_t>(candidate->managedSlots.Size());
+        b.projectMaterialState = candidate;
+        candidate = nullptr;
+    } else {
+        b.autoManagedMaterialCount = 0u;
+    }
+
+    (void)presentation::BindAppMaterialRegistry(&impl, &b.materialRegistry);
+    (void)presentation::BindAppMaterialRegistry(&impl.renderer, &b.materialRegistry);
+}
+
+} // namespace
 
 void Runtime2DAppImpl::RegisterPresentationHost() noexcept {
     if (livePresentation.hostRegistered) {
@@ -1036,10 +2034,13 @@ Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentati
         return r.GetError();
     }
 
-    presentation::PresentationProfileConfig profCfg{};
-    profCfg.explicitEmptyCatalog = true;
-    profCfg.enableSpine = false;
-    profCfg.enableCompute = false;
+    presentation::PresentationProfileConfig profCfg = configuredPresentationProfile;
+    if (!presentationProfileConfigured) {
+        profCfg = presentation::PresentationProfileConfig{};
+        profCfg.explicitEmptyCatalog = true;
+        profCfg.enableSpine = false;
+        profCfg.enableCompute = false;
+    }
 #if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
     profCfg.shippingProfile = true;
 #endif
@@ -1047,6 +2048,8 @@ Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentati
     if (r.IsErr()) {
         return r.GetError();
     }
+    created->activeProfileConfig = profCfg;
+    created->validationCallbacks = configuredPresentationValidation;
 
     created->catalogMount =
         MakeUnique<asset::PresentationCatalogMount>(allocator, allocator, runtimeSessionId, worldKey, 1u);
@@ -1180,6 +2183,9 @@ void Runtime2DAppImpl::ShutdownLivePresentation(bool releaseGpuTextures) noexcep
         }
         b.uiBridge.Reset();
 #endif
+        internal::DestroyProjectMaterialRuntimeState(
+            b.projectMaterialState, releaseGpuTextures && device != nullptr && !device->IsLost());
+        b.autoManagedMaterialCount = 0u;
         b.activeCpuVfx.Reset();
         b.decodedNef1Plans.Reset();
         b.decodedNef1Guids.Reset();
@@ -1204,6 +2210,9 @@ void Runtime2DAppImpl::OnLivePresentationDeviceLost(uint32_t oldGeneration) noex
     }
     auto& b = *livePresentation.bundle;
     b.materialRegistry.InvalidateDeviceGeneration(oldGeneration);
+    if (b.projectMaterialState != nullptr) {
+        b.projectMaterialState->DestroyGpuResources(device != nullptr && !device->IsLost());
+    }
 
     for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
         if (b.offscreenTargets[i].gpuTexture.IsValid()) {
@@ -1351,7 +2360,614 @@ void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, r
         (void)slot.instance.RecoverFromDeviceLost(vfxCaps, effectiveGen);
     }
 
+    // TD-019 + TD-025: Automatically rebuild and rebind managed custom project material pipelines
+    // onto the recovered device so the first valid draw succeeds without manual C++ rebind calls.
+    if (b.projectMaterialState != nullptr && !b.projectMaterialState->managedSlots.IsEmpty()) {
+        Result<void> matRebuild = BuildProjectMaterialGpuPipelines(*this, targetDevice, *b.projectMaterialState);
+        if (matRebuild.IsErr()) {
+            recordReboundError(matRebuild.GetError());
+        } else {
+            const uint32_t newEpoch = targetDevice != nullptr ? static_cast<uint32_t>(targetDevice->GetEpoch()) : 0u;
+            for (size_t i = 0u; i < b.projectMaterialState->managedSlots.Size(); ++i) {
+                const auto& slot = b.projectMaterialState->managedSlots.Data()[i];
+                presentation::ExpectedMaterialLayout expected{};
+                expected.vsLayoutSha256 = slot.vsLayoutSha256;
+                expected.fsLayoutSha256 = slot.fsLayoutSha256;
+                expected.materialLayoutSha256 = slot.materialLayoutSha256;
+                expected.vertexLayoutSha256 = slot.vertexLayoutSha256;
+                expected.checkVertexLayout = slot.checkVertexLayout;
+                Result<void> rebindRes = b.materialRegistry.RebindMaterial(
+                    slot.materialSlotId, effectiveGen, newEpoch, slot.pipeline, {}, {}, &expected);
+                if (rebindRes.IsErr()) {
+                    recordReboundError(rebindRes.GetError());
+                } else {
+                    ++b.autoReboundMaterialCount;
+                }
+            }
+        }
+    }
+
     b.qualityController.OnDeviceGenerationChanged(effectiveGen);
+}
+
+namespace {
+
+struct StagedCatalogCandidate {
+    bool isEmptyFastPath = false;
+    bool isEmpty32BPath = false;
+    bool hasPreparedMount = false;
+    bool needProfileReinit = false;
+    presentation::PresentationProfileConfig desiredProfile{};
+    presentation::LayoutDigest32 apiSchemaSha256{};
+    presentation::LayoutDigest32 shaderPackageSha256{};
+    presentation::LayoutDigest32 opTableSha256{};
+    asset::PresentationCatalog parsedCatalog{};
+    Array<Shared<vfx::Nef1Plan>> nef1Plans;
+    Array<uint64_t> nef1Guids;
+    uint32_t spriteMapCount = 0u;
+
+    explicit StagedCatalogCandidate(AllocatorContext alloc) noexcept : nef1Plans(alloc), nef1Guids(alloc) {}
+};
+
+[[nodiscard]] Result<void> StageCatalogCandidate(Runtime2DAppImpl& impl, internal::LivePresentationBundle& b,
+                                                 Span<const uint8_t> catalogBytes, Span<const uint8_t> payloadBytes,
+                                                 const presentation::PresentationProfileConfig& desiredProfile,
+                                                 const presentation::LayoutDigest32& apiSchemaSha256,
+                                                 const presentation::LayoutDigest32& shaderPackageSha256,
+                                                 const presentation::LayoutDigest32& opTableSha256,
+                                                 const PresentationValidationCallbacks& validation,
+                                                 StagedCatalogCandidate& out) noexcept {
+    out.desiredProfile = desiredProfile;
+    out.apiSchemaSha256 = apiSchemaSha256;
+    out.shaderPackageSha256 = shaderPackageSha256;
+    out.opTableSha256 = opTableSha256;
+    out.needProfileReinit = !SameProfileConfig(b.activeProfileConfig, desiredProfile);
+
+    // Pre-verify expected profile digests before touching catalogMount.
+    if (!desiredProfile.expectedApiSchemaSha256.IsZero() && apiSchemaSha256 != desiredProfile.expectedApiSchemaSha256) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::VersionMismatch, "apiSchemaSha256 mismatch before catalog mount", 111u));
+    }
+    if (!desiredProfile.expectedShaderPackageSha256.IsZero() &&
+        shaderPackageSha256 != desiredProfile.expectedShaderPackageSha256) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::VersionMismatch, "shaderPackageSha256 mismatch before catalog mount", 111u));
+    }
+    if (!desiredProfile.expectedOpTableSha256.IsZero() && opTableSha256 != desiredProfile.expectedOpTableSha256) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::VersionMismatch, "opTableSha256 mismatch before catalog mount", 111u));
+    }
+
+    // Case A: explicit empty catalog without bytes.
+    if (desiredProfile.explicitEmptyCatalog && catalogBytes.IsEmpty()) {
+        if (!payloadBytes.IsEmpty()) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "explicit empty catalog cannot carry payload bytes", 112u));
+        }
+        out.isEmptyFastPath = true;
+        return Result<void>::Success();
+    }
+
+    // Parse & collect roots for asset::PresentationCatalogMount atomic transaction.
+    asset::CatalogLimits catLimits{};
+    catLimits.allowEmptyCatalog = desiredProfile.explicitEmptyCatalog;
+    catLimits.maxTextureDimension =
+        validation.maxTextureDimension > 0u ? validation.maxTextureDimension : 4096u;
+    asset::CatalogDiagnostic diag{};
+    Result<asset::PresentationCatalog> parsed =
+        asset::PresentationCatalog::Parse(impl.allocator, catalogBytes, true, payloadBytes.Size(), catLimits, &diag);
+    if (parsed.IsErr()) {
+        return parsed.GetError();
+    }
+
+    // Explicit empty 32B NPAC (0 records, 0 roots).
+    if (desiredProfile.explicitEmptyCatalog && parsed.Value().Records().IsEmpty()) {
+        if (catalogBytes.Size() != presentation::kNpacHeaderBytes || !payloadBytes.IsEmpty()) {
+            return Result<void>::Failure(MakeRuntimeError(
+                ErrorCode::IncompatibleContent, "empty NPAC requires exact 32B header and empty payload", 112u));
+        }
+        out.parsedCatalog = std::move(parsed.Value());
+        out.isEmpty32BPath = true;
+        return Result<void>::Success();
+    }
+
+    // Pre-validate full NPAC catalog rules (including Spine/Compute profile switches & digests)
+    // inside an isolated temporary PresentationAssemblySession so active session state is NEVER mutated on failure.
+    {
+        presentation::PresentationAssemblySession probeSession{};
+        Result<void> pInit = probeSession.Initialize(impl.allocator, desiredProfile);
+        if (pInit.IsErr()) {
+            return pInit;
+        }
+        Result<void> pMount = probeSession.MountCandidateCatalog(catalogBytes, payloadBytes, apiSchemaSha256,
+                                                                 shaderPackageSha256, opTableSha256);
+        probeSession.Shutdown();
+        if (pMount.IsErr()) {
+            return pMount;
+        }
+    }
+
+    Array<asset::PresentationCatalog::RootRequest> roots(impl.allocator);
+    const Span<const uint32_t> rootIndices = parsed.Value().Roots();
+    const Span<const asset::CatalogRecord> records = parsed.Value().Records();
+    if (!rootIndices.IsEmpty() && !roots.Reserve(rootIndices.Size())) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "catalog roots reserve failed", 113u));
+    }
+    for (size_t i = 0u; i < rootIndices.Size(); ++i) {
+        const uint32_t idx = rootIndices[i];
+        if (idx < records.Size()) {
+            asset::PresentationCatalog::RootRequest rr{};
+            rr.guid = records[idx].guid;
+            rr.variant = records[idx].variant;
+            (void)roots.TryPushBack(rr);
+        }
+    }
+
+    // Stage into isolated candidate AssetManager mount using real validation hooks (Spine gated by enableSpine).
+    ValidationHookAdapterState adapter{};
+    adapter.callbacks = validation;
+    adapter.enableSpine = desiredProfile.enableSpine;
+    const asset::CatalogValidationHooks hooks = BuildCatalogValidationHooks(adapter);
+    Result<void> prep = b.catalogMount->PrepareCandidate(catalogBytes, payloadBytes, roots.AsSpan(), hooks,
+                                                         asset::AssetManager::kCapacity, asset::Limits{}, catLimits,
+                                                         &diag);
+    if (prep.IsErr()) {
+        return prep;
+    }
+    out.hasPreparedMount = true;
+
+    // Decode candidate NEF1 effects BEFORE committing so any corrupt NEF1 rolls back cleanly.
+    if (!records.IsEmpty() && (!out.nef1Plans.Reserve(records.Size()) || !out.nef1Guids.Reserve(records.Size()))) {
+        b.catalogMount->RollbackCandidate();
+        out.hasPreparedMount = false;
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store reserve OOM", 114u));
+    }
+    uint32_t candSpriteMaps = 0u;
+    for (size_t i = 0u; i < records.Size(); ++i) {
+        const asset::CatalogRecord& rec = records[i];
+        if (rec.kind == asset::CatalogKind::SpriteMap) {
+            ++candSpriteMaps;
+            continue;
+        }
+        if (rec.kind == asset::CatalogKind::Effect) {
+            Result<asset::Bytes> wire = parsed.Value().SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
+            if (wire.IsErr()) {
+                b.catalogMount->RollbackCandidate();
+                out.hasPreparedMount = false;
+                return wire.GetError();
+            }
+            vfx::Nef1Diagnostic nefDiag{};
+            Result<vfx::Nef1Plan> plan =
+                vfx::ValidateAndReadNef1Envelope(wire.Value(), impl.allocator, nullptr, &nefDiag);
+            if (plan.IsErr()) {
+                b.catalogMount->RollbackCandidate();
+                out.hasPreparedMount = false;
+                return plan.GetError();
+            }
+            Shared<vfx::Nef1Plan> sharedPlan = MakeShared<vfx::Nef1Plan>(impl.allocator, std::move(plan.Value()));
+            if (!sharedPlan) {
+                b.catalogMount->RollbackCandidate();
+                out.hasPreparedMount = false;
+                return Result<void>::Failure(
+                    MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 shared plan allocation OOM", 114u));
+            }
+            if (!out.nef1Plans.TryPushBack(std::move(sharedPlan)) || !out.nef1Guids.TryPushBack(rec.guid)) {
+                b.catalogMount->RollbackCandidate();
+                out.hasPreparedMount = false;
+                return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store OOM", 114u));
+            }
+        }
+    }
+
+    out.parsedCatalog = std::move(parsed.Value());
+    out.spriteMapCount = candSpriteMaps;
+    return Result<void>::Success();
+}
+
+[[nodiscard]] Result<void> CommitStagedCatalogCandidate(Runtime2DAppImpl& impl, internal::LivePresentationBundle& b,
+                                                        Span<const uint8_t> catalogBytes,
+                                                        Span<const uint8_t> payloadBytes,
+                                                        StagedCatalogCandidate& staged) noexcept {
+    if (staged.needProfileReinit) {
+        b.assemblySession.Shutdown();
+        Result<void> reinit = b.assemblySession.Initialize(impl.allocator, staged.desiredProfile);
+        if (reinit.IsErr()) {
+            if (staged.hasPreparedMount && b.catalogMount) {
+                b.catalogMount->RollbackCandidate();
+                staged.hasPreparedMount = false;
+            }
+            return reinit;
+        }
+        b.activeProfileConfig = staged.desiredProfile;
+    }
+
+    if (staged.isEmptyFastPath) {
+        Result<void> emptyRes = b.assemblySession.MountExplicitEmptyCatalog();
+        if (emptyRes.IsErr()) {
+            return emptyRes;
+        }
+        if (b.catalogMount) {
+            b.catalogMount->Reset();
+        }
+        b.decodedNef1Plans.Clear();
+        b.decodedNef1Guids.Clear();
+        b.decodedSpriteMapCount = 0u;
+        ++b.nef1CatalogVersion;
+        ++b.monotonicCatalogMountEpoch;
+        return Result<void>::Success();
+    }
+
+    if (staged.isEmpty32BPath) {
+        Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
+            catalogBytes, payloadBytes, staged.apiSchemaSha256, staged.shaderPackageSha256, staged.opTableSha256);
+        if (asmRes.IsErr()) {
+            return asmRes;
+        }
+        if (b.catalogMount) {
+            b.catalogMount->Reset();
+        }
+        b.decodedNef1Plans.Clear();
+        b.decodedNef1Guids.Clear();
+        b.decodedSpriteMapCount = 0u;
+        ++b.nef1CatalogVersion;
+        ++b.monotonicCatalogMountEpoch;
+        return Result<void>::Success();
+    }
+
+    Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
+        catalogBytes, payloadBytes, staged.apiSchemaSha256, staged.shaderPackageSha256, staged.opTableSha256);
+    if (asmRes.IsErr()) {
+        if (staged.hasPreparedMount && b.catalogMount) {
+            b.catalogMount->RollbackCandidate();
+            staged.hasPreparedMount = false;
+        }
+        return asmRes;
+    }
+
+    Result<void> commitRes = b.catalogMount->CommitCandidate();
+    staged.hasPreparedMount = false;
+    if (commitRes.IsErr()) {
+        return commitRes;
+    }
+
+    b.decodedNef1Plans = std::move(staged.nef1Plans);
+    b.decodedNef1Guids = std::move(staged.nef1Guids);
+    b.decodedSpriteMapCount = staged.spriteMapCount;
+    ++b.nef1CatalogVersion;
+    ++b.monotonicCatalogMountEpoch;
+
+    // Register standalone NRG1 textures into Renderer2D + SpriteBindingCache if present.
+    const Span<const asset::CatalogRecord> records = staged.parsedCatalog.Records();
+    asset::CatalogDiagnostic diag{};
+    for (size_t i = 0u; i < records.Size(); ++i) {
+        const asset::CatalogRecord& rec = records[i];
+        if (rec.kind != asset::CatalogKind::TextureNrg1) {
+            continue;
+        }
+        Result<asset::Bytes> wire = staged.parsedCatalog.SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
+        if (wire.IsErr()) {
+            continue;
+        }
+        Result<asset::Nrg1TextureView> nrg = asset::Nrg1TextureView::Parse(wire.Value(), 4096u, &diag);
+        if (nrg.IsOk()) {
+            (void)impl.renderer.RegisterProjectTextureRGBA8(rec.guid, nrg.Value().Width(), nrg.Value().Height(),
+                                                            nrg.Value().Pixels(), false);
+            const rhi::TextureHandle h = impl.renderer.ResolveProjectTexture(rec.guid);
+            if (h.IsValid()) {
+                nova::presentation::sprites::StandaloneTextureDesc sdesc{};
+                sdesc.textureGuid = rec.guid;
+                sdesc.variant = rec.variant;
+                sdesc.width = nrg.Value().Width();
+                sdesc.height = nrg.Value().Height();
+                sdesc.texture = h;
+                sdesc.contentVersion = rec.contentVersion;
+                sdesc.deviceEpoch = b.spriteCache.CurrentDeviceEpoch();
+                (void)b.spriteCache.RegisterStandaloneTexture(sdesc);
+            }
+        }
+    }
+
+    return Result<void>::Success();
+}
+
+} // namespace
+
+// ============================================================================
+// TD-025 + TD-019: Formal Runtime2DApp Cold-Start Auto-Mount & Material APIs
+// ============================================================================
+
+Result<void> Runtime2DApp::ConfigurePresentationCapabilities(
+    bool explicitEmptyCatalog, bool enableSpine, bool enableCompute,
+    const PresentationValidationCallbacks& validation) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 150u));
+    }
+    presentation::PresentationProfileConfig nextProfile = m_impl->configuredPresentationProfile;
+    nextProfile.explicitEmptyCatalog = explicitEmptyCatalog;
+    nextProfile.enableSpine = enableSpine;
+    nextProfile.enableCompute = enableCompute;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    nextProfile.shippingProfile = true;
+#endif
+
+    if (m_impl->livePresentation.bundle) {
+        auto& b = *m_impl->livePresentation.bundle;
+        if (!enableSpine && b.assemblySession.HasResidentExtensionPools()) {
+            return Result<void>::Failure(MakeRuntimeError(
+                ErrorCode::InvalidState, "cannot disable Spine while SPN1 assets remain mounted in active catalog", 150u));
+        }
+        if (b.assemblySession.ActiveMountEpoch() == 0u && b.assemblySession.CommittedStepCount() == 0u) {
+            b.assemblySession.Shutdown();
+            Result<void> reinit = b.assemblySession.Initialize(m_impl->allocator, nextProfile);
+            if (reinit.IsErr()) {
+                return reinit;
+            }
+        }
+        b.activeProfileConfig = nextProfile;
+        b.validationCallbacks = validation;
+    }
+
+    m_impl->configuredPresentationProfile = nextProfile;
+    m_impl->presentationProfileConfigured = true;
+    m_impl->configuredPresentationValidation = validation;
+    return Result<void>::Success();
+}
+
+Result<void> Runtime2DApp::RegisterProjectMaterialsFromPackage(
+    Span<const uint8_t> shaderManifestV2Bytes, Span<const uint8_t> singleShaderBundleBytes,
+    Span<const PresentationNamedShaderBundle> shaderBundles,
+    Span<const ProjectMaterialMountSpec> explicitMaterials, bool autoDiscoverAll,
+    StringView activeSceneId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 151u));
+    }
+    Result<internal::LivePresentationBundle*> ready = m_impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+
+    Result<internal::ProjectMaterialRuntimeState*> staged = StageCandidateProjectMaterials(
+        *m_impl, shaderManifestV2Bytes, singleShaderBundleBytes, shaderBundles, explicitMaterials, autoDiscoverAll,
+        activeSceneId);
+    if (staged.IsErr()) {
+        ++b.rejectedMaterialMountCount;
+        m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Material"), StringView("rt.material_pkg_rejected"),
+                         staged.GetError().message, staged.GetError().code);
+        return staged.GetError();
+    }
+
+    internal::ProjectMaterialRuntimeState* candidate = staged.Value();
+    CommitCandidateProjectMaterials(*m_impl, b, candidate);
+    m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Material"), StringView("rt.material_pkg_mounted"),
+                     StringView("project materials registered"));
+    return Result<void>::Success();
+}
+
+Result<void> Runtime2DApp::AutoMountPresentationPackage(const PresentationAutoMountRequest& request) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 152u));
+    }
+    if (!request.mountCatalog && request.shaderManifestV2Bytes.IsEmpty() && !request.projectMaterials.IsEmpty()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidArgument, "projectMaterials specified without shaderManifestV2Bytes", 152u));
+    }
+
+    presentation::LayoutDigest32 apiSha{};
+    presentation::LayoutDigest32 shaderPkgSha{};
+    presentation::LayoutDigest32 opTableSha{};
+    bool hasApi = false, hasShaderPkg = false, hasOpTable = false;
+    Result<void> p = ParseOptionalHexDigest(request.expectedApiSchemaSha256Hex, apiSha, hasApi,
+                                            "invalid expectedApiSchemaSha256Hex");
+    if (p.IsOk()) {
+        p = ParseOptionalHexDigest(request.expectedShaderPackageSha256Hex, shaderPkgSha, hasShaderPkg,
+                                   "invalid expectedShaderPackageSha256Hex");
+    }
+    if (p.IsOk()) {
+        p = ParseOptionalHexDigest(request.expectedOpTableSha256Hex, opTableSha, hasOpTable,
+                                   "invalid expectedOpTableSha256Hex");
+    }
+    if (p.IsErr()) {
+        return p;
+    }
+
+    presentation::PresentationProfileConfig desiredProfile{};
+    desiredProfile.explicitEmptyCatalog = request.explicitEmptyCatalog;
+    desiredProfile.enableSpine = request.enableSpine;
+    desiredProfile.enableCompute = request.enableCompute;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    desiredProfile.shippingProfile = true;
+#endif
+    desiredProfile.expectedApiSchemaSha256 = apiSha;
+    desiredProfile.expectedShaderPackageSha256 = shaderPkgSha;
+    desiredProfile.expectedOpTableSha256 = opTableSha;
+
+    // Store initial capability config before lazy bundle allocation so EnsureLivePresentationReady uses it.
+    const bool prevProfileConfigured = m_impl->presentationProfileConfigured;
+    const presentation::PresentationProfileConfig prevProfile = m_impl->configuredPresentationProfile;
+    const PresentationValidationCallbacks prevValidation = m_impl->configuredPresentationValidation;
+    if (!m_impl->livePresentation.bundle) {
+        m_impl->configuredPresentationProfile = desiredProfile;
+        m_impl->presentationProfileConfigured = true;
+        m_impl->configuredPresentationValidation = request.validation;
+    }
+
+    Result<internal::LivePresentationBundle*> ready = m_impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        m_impl->configuredPresentationProfile = prevProfile;
+        m_impl->presentationProfileConfigured = prevProfileConfigured;
+        m_impl->configuredPresentationValidation = prevValidation;
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+
+    if (!request.mountCatalog && !request.enableSpine && b.assemblySession.HasResidentExtensionPools()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "cannot disable Spine while SPN1 assets remain mounted in active catalog", 152u));
+    }
+
+    // Phase 1a: Stage candidate catalog (without mutating active catalog state).
+    StagedCatalogCandidate stagedCat(m_impl->allocator);
+    if (request.mountCatalog) {
+        Result<void> catStage = StageCatalogCandidate(*m_impl, b, request.catalogBytes, request.payloadBytes,
+                                                      desiredProfile, apiSha, shaderPkgSha, opTableSha,
+                                                      request.validation, stagedCat);
+        if (catStage.IsErr()) {
+            ++b.rejectedCatalogMountCount;
+            if (!prevProfileConfigured) {
+                m_impl->configuredPresentationProfile = prevProfile;
+                m_impl->presentationProfileConfigured = false;
+                m_impl->configuredPresentationValidation = prevValidation;
+            }
+            m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Presentation"),
+                             StringView("rt.catalog_mount_rejected"), catStage.GetError().message,
+                             catStage.GetError().code);
+            return catStage;
+        }
+    }
+
+    // Phase 1b: Stage candidate project material shader pipelines (without mutating active material set).
+    internal::ProjectMaterialRuntimeState* stagedMaterials = nullptr;
+    const bool hasShaderPkgInputs = !request.shaderManifestV2Bytes.IsEmpty();
+    if (hasShaderPkgInputs) {
+        Result<internal::ProjectMaterialRuntimeState*> matStage = StageCandidateProjectMaterials(
+            *m_impl, request.shaderManifestV2Bytes, request.singleShaderBundleBytes, request.shaderBundles,
+            request.projectMaterials, request.autoDiscoverProjectMaterials, request.activeSceneId);
+        if (matStage.IsErr()) {
+            if (stagedCat.hasPreparedMount && b.catalogMount) {
+                b.catalogMount->RollbackCandidate();
+                stagedCat.hasPreparedMount = false;
+            }
+            ++b.rejectedMaterialMountCount;
+            m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Material"),
+                             StringView("rt.material_auto_mount_rejected"), matStage.GetError().message,
+                             matStage.GetError().code);
+            return matStage.GetError();
+        }
+        stagedMaterials = matStage.Value();
+    }
+
+    // Phase 2: Atomic commit (both catalog and materials passed full preflight).
+    if (request.mountCatalog) {
+        Result<void> catCommit =
+            CommitStagedCatalogCandidate(*m_impl, b, request.catalogBytes, request.payloadBytes, stagedCat);
+        if (catCommit.IsErr()) {
+            internal::DestroyProjectMaterialRuntimeState(
+                stagedMaterials, m_impl->device != nullptr && !m_impl->device->IsLost());
+            ++b.rejectedCatalogMountCount;
+            return catCommit;
+        }
+    } else if (b.assemblySession.ActiveMountEpoch() == 0u && b.assemblySession.CommittedStepCount() == 0u &&
+               !SameProfileConfig(b.activeProfileConfig, desiredProfile)) {
+        b.assemblySession.Shutdown();
+        Result<void> reinit = b.assemblySession.Initialize(m_impl->allocator, desiredProfile);
+        if (reinit.IsErr()) {
+            internal::DestroyProjectMaterialRuntimeState(
+                stagedMaterials, m_impl->device != nullptr && !m_impl->device->IsLost());
+            return reinit;
+        }
+    }
+
+    if (hasShaderPkgInputs) {
+        CommitCandidateProjectMaterials(*m_impl, b, stagedMaterials);
+    }
+
+    b.activeProfileConfig = desiredProfile;
+    b.validationCallbacks = request.validation;
+    m_impl->configuredPresentationProfile = desiredProfile;
+    m_impl->presentationProfileConfigured = true;
+    m_impl->configuredPresentationValidation = request.validation;
+
+    m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Presentation"),
+                     StringView("rt.presentation_auto_mounted"), StringView("presentation package mounted"));
+    return Result<void>::Success();
+}
+
+Result<PresentationEffectPlan> Runtime2DApp::SelectPresentationEffectPlan(PresentationEffectMode mode,
+                                                                          bool hasDependencyGroup,
+                                                                          bool hasAnalyticPlan) const noexcept {
+    if (!IsInitialized()) {
+        return Result<PresentationEffectPlan>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 153u));
+    }
+    const presentation::PresentationProfileConfig& prof =
+        m_impl->livePresentation.bundle ? m_impl->livePresentation.bundle->activeProfileConfig
+                                        : m_impl->configuredPresentationProfile;
+    const auto mappedMode = static_cast<presentation::EffectExecutionMode>(static_cast<uint8_t>(mode));
+
+    if (m_impl->livePresentation.bundle &&
+        SameProfileConfig(m_impl->livePresentation.bundle->activeProfileConfig, m_impl->configuredPresentationProfile)) {
+        // Delegate to PresentationAssemblySession when initialized with the active profile.
+        Result<presentation::EffectResolvedPlan> res =
+            m_impl->livePresentation.bundle->assemblySession.SelectEffectExecutionPlan(mappedMode, hasDependencyGroup,
+                                                                                       hasAnalyticPlan);
+        if (res.IsErr()) {
+            return res.GetError();
+        }
+        return Result<PresentationEffectPlan>::Success(
+            static_cast<PresentationEffectPlan>(static_cast<uint8_t>(res.Value())));
+    }
+
+    // Mirror PresentationAssemblySession::SelectEffectExecutionPlan against configured profile capabilities.
+    if (mode == PresentationEffectMode::CpuOnly) {
+        return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::CpuReference);
+    }
+    if (mode == PresentationEffectMode::ForceGpu) {
+        if (hasDependencyGroup) {
+            if (!prof.enableCompute) {
+                return Result<PresentationEffectPlan>::Failure(MakeRuntimeError(
+                    ErrorCode::UnsupportedPlatform, "ForceGpu rejected for dependency group while Compute is disabled",
+                    153u));
+            }
+            return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::ComputeGpu);
+        }
+        if (hasAnalyticPlan) {
+            return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::AnalyticGpu);
+        }
+        return Result<PresentationEffectPlan>::Failure(MakeRuntimeError(
+            ErrorCode::UnsupportedPlatform, "ForceGpu rejected: no verified GPU plan available", 153u));
+    }
+    if (!hasDependencyGroup && hasAnalyticPlan) {
+        return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::AnalyticGpu);
+    }
+    if (hasDependencyGroup && prof.enableCompute) {
+        return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::ComputeGpu);
+    }
+    return Result<PresentationEffectPlan>::Success(PresentationEffectPlan::CpuReference);
+}
+
+PresentationAutoMountReport Runtime2DApp::QueryPresentationAutoMountReport() const noexcept {
+    PresentationAutoMountReport out{};
+    if (!IsInitialized()) {
+        return out;
+    }
+    out.deviceGeneration = m_impl->renderer.DeviceGeneration();
+    if (!m_impl->livePresentation.bundle) {
+        out.explicitEmptyCatalog = m_impl->configuredPresentationProfile.explicitEmptyCatalog;
+        out.spineEnabled = m_impl->configuredPresentationProfile.enableSpine;
+        out.computeEnabled = m_impl->configuredPresentationProfile.enableCompute;
+        out.hasSpineValidator = m_impl->configuredPresentationValidation.validateSpine != nullptr;
+        return out;
+    }
+    const auto& b = *m_impl->livePresentation.bundle;
+    out.initialized = true;
+    out.catalogMounted = b.assemblySession.ActiveMountEpoch() > 0u;
+    out.explicitEmptyCatalog = b.assemblySession.IsExplicitEmptyCatalog();
+    out.spineEnabled = b.activeProfileConfig.enableSpine;
+    out.computeEnabled = b.activeProfileConfig.enableCompute;
+    out.hasSpineValidator = b.validationCallbacks.validateSpine != nullptr;
+    out.catalogMountEpoch =
+        b.monotonicCatalogMountEpoch > 0u ? b.monotonicCatalogMountEpoch : b.assemblySession.ActiveMountEpoch();
+    out.catalogRecordCount = static_cast<uint32_t>(b.assemblySession.ActiveRecords().Size());
+    out.decodedNef1Count = static_cast<uint32_t>(b.decodedNef1Plans.Size());
+    out.decodedSpriteMapCount = b.decodedSpriteMapCount;
+    out.activeMaterialCount = static_cast<uint32_t>(b.materialRegistry.ActiveCount());
+    out.staleMaterialCount = static_cast<uint32_t>(b.materialRegistry.StaleCount());
+    out.autoManagedMaterialCount = b.autoManagedMaterialCount;
+    out.autoReboundMaterialCount = b.autoReboundMaterialCount;
+    out.rejectedCatalogMountCount = b.rejectedCatalogMountCount;
+    out.rejectedMaterialMountCount = b.rejectedMaterialMountCount;
+    return out;
 }
 
 namespace presentation {
@@ -1378,165 +2994,27 @@ Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8
     }
     auto& b = *ready.Value();
 
-    // Case A: explicit empty catalog without bytes -> fast path via PresentationAssemblySession.
-    if (options.explicitEmptyCatalog && catalogBytes.IsEmpty()) {
-        if (!payloadBytes.IsEmpty()) {
-            return Result<void>::Failure(
-                MakeRuntimeError(ErrorCode::InvalidArgument, "explicit empty catalog cannot carry payload bytes", 112u));
-        }
-        Result<void> emptyRes = b.assemblySession.MountExplicitEmptyCatalog();
-        if (emptyRes.IsErr()) {
-            return emptyRes;
-        }
-        if (b.catalogMount) {
-            b.catalogMount->Reset();
-        }
-        b.decodedNef1Plans.Clear();
-        b.decodedNef1Guids.Clear();
-        b.decodedSpriteMapCount = 0u;
-        ++b.nef1CatalogVersion;
-        return Result<void>::Success();
-    }
+    PresentationProfileConfig desiredProfile = b.activeProfileConfig;
+    desiredProfile.explicitEmptyCatalog = options.explicitEmptyCatalog || desiredProfile.explicitEmptyCatalog;
+    desiredProfile.enableSpine = options.enableSpine || desiredProfile.enableSpine;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    desiredProfile.shippingProfile = true;
+#endif
 
-    // Parse & collect roots for asset::PresentationCatalogMount atomic transaction.
-    asset::CatalogLimits catLimits{};
-    catLimits.allowEmptyCatalog = options.explicitEmptyCatalog;
-    asset::CatalogDiagnostic diag{};
-    Result<asset::PresentationCatalog> parsed =
-        asset::PresentationCatalog::Parse(impl->allocator, catalogBytes, true, payloadBytes.Size(), catLimits, &diag);
-    if (parsed.IsErr()) {
-        return parsed.GetError();
+    StagedCatalogCandidate staged(impl->allocator);
+    Result<void> stageRes = StageCatalogCandidate(*impl, b, catalogBytes, payloadBytes, desiredProfile,
+                                                  options.apiSchemaSha256, options.shaderPackageSha256,
+                                                  options.opTableSha256, b.validationCallbacks, staged);
+    if (stageRes.IsErr()) {
+        ++b.rejectedCatalogMountCount;
+        return stageRes;
     }
-
-    // Explicit empty 32B NPAC (0 records, 0 roots): validated by PresentationCatalog::Parse + PresentationAssemblySession.
-    if (options.explicitEmptyCatalog && parsed.Value().Records().IsEmpty()) {
-        Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
-            catalogBytes, payloadBytes, options.apiSchemaSha256, options.shaderPackageSha256, options.opTableSha256);
-        if (asmRes.IsErr()) {
-            return asmRes;
-        }
-        if (b.catalogMount) {
-            b.catalogMount->Reset();
-        }
-        b.decodedNef1Plans.Clear();
-        b.decodedNef1Guids.Clear();
-        b.decodedSpriteMapCount = 0u;
-        ++b.nef1CatalogVersion;
-        return Result<void>::Success();
-    }
-
-    Array<asset::PresentationCatalog::RootRequest> roots(impl->allocator);
-    const Span<const uint32_t> rootIndices = parsed.Value().Roots();
-    const Span<const asset::CatalogRecord> records = parsed.Value().Records();
-    if (!rootIndices.IsEmpty() && !roots.Reserve(rootIndices.Size())) {
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "catalog roots reserve failed", 113u));
-    }
-    for (size_t i = 0u; i < rootIndices.Size(); ++i) {
-        const uint32_t idx = rootIndices[i];
-        if (idx < records.Size()) {
-            asset::PresentationCatalog::RootRequest rr{};
-            rr.guid = records[idx].guid;
-            rr.variant = records[idx].variant;
-            (void)roots.TryPushBack(rr);
-        }
-    }
-
-    // Stage into isolated candidate AssetManager mount first (rejects bad deps / digests / Spine disabled).
-    asset::CatalogValidationHooks hooks{};
-    Result<void> prep = b.catalogMount->PrepareCandidate(catalogBytes, payloadBytes, roots.AsSpan(), hooks,
-                                                         asset::AssetManager::kCapacity, asset::Limits{}, catLimits,
-                                                         &diag);
-    if (prep.IsErr()) {
-        return prep;
-    }
-
-    // Decode candidate NEF1 effects BEFORE committing so any corrupt NEF1 rolls back cleanly.
-    Array<Shared<vfx::Nef1Plan>> candNef1Plans(impl->allocator);
-    Array<uint64_t> candNef1Guids(impl->allocator);
-    if (!records.IsEmpty() && (!candNef1Plans.Reserve(records.Size()) || !candNef1Guids.Reserve(records.Size()))) {
-        b.catalogMount->RollbackCandidate();
-        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store reserve OOM", 114u));
-    }
-    uint32_t candSpriteMaps = 0u;
-    for (size_t i = 0u; i < records.Size(); ++i) {
-        const asset::CatalogRecord& rec = records[i];
-        if (rec.kind == asset::CatalogKind::SpriteMap) {
-            ++candSpriteMaps;
-            continue;
-        }
-        if (rec.kind == asset::CatalogKind::Effect) {
-            Result<asset::Bytes> wire = parsed.Value().SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
-            if (wire.IsErr()) {
-                b.catalogMount->RollbackCandidate();
-                return wire.GetError();
-            }
-            vfx::Nef1Diagnostic nefDiag{};
-            Result<vfx::Nef1Plan> plan = vfx::ValidateAndReadNef1Envelope(wire.Value(), impl->allocator, nullptr,
-                                                                          &nefDiag);
-            if (plan.IsErr()) {
-                b.catalogMount->RollbackCandidate();
-                return plan.GetError();
-            }
-            Shared<vfx::Nef1Plan> sharedPlan = MakeShared<vfx::Nef1Plan>(impl->allocator, std::move(plan.Value()));
-            if (!sharedPlan) {
-                b.catalogMount->RollbackCandidate();
-                return Result<void>::Failure(
-                    MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 shared plan allocation OOM", 114u));
-            }
-            if (!candNef1Plans.TryPushBack(std::move(sharedPlan)) || !candNef1Guids.TryPushBack(rec.guid)) {
-                b.catalogMount->RollbackCandidate();
-                return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store OOM", 114u));
-            }
-        }
-    }
-
-    // Validate & commit on PresentationAssemblySession (preserves active state on failure).
-    Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
-        catalogBytes, payloadBytes, options.apiSchemaSha256, options.shaderPackageSha256, options.opTableSha256);
-    if (asmRes.IsErr()) {
-        b.catalogMount->RollbackCandidate();
-        return asmRes;
-    }
-
-    Result<void> commitRes = b.catalogMount->CommitCandidate();
+    Result<void> commitRes = CommitStagedCatalogCandidate(*impl, b, catalogBytes, payloadBytes, staged);
     if (commitRes.IsErr()) {
+        ++b.rejectedCatalogMountCount;
         return commitRes;
     }
-
-    b.decodedNef1Plans = std::move(candNef1Plans);
-    b.decodedNef1Guids = std::move(candNef1Guids);
-    b.decodedSpriteMapCount = candSpriteMaps;
-    ++b.nef1CatalogVersion;
-
-    // Register standalone NRG1 textures into Renderer2D + SpriteBindingCache if present.
-    for (size_t i = 0u; i < records.Size(); ++i) {
-        const asset::CatalogRecord& rec = records[i];
-        if (rec.kind != asset::CatalogKind::TextureNrg1) {
-            continue;
-        }
-        Result<asset::Bytes> wire = parsed.Value().SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
-        if (wire.IsErr()) {
-            continue;
-        }
-        Result<asset::Nrg1TextureView> nrg = asset::Nrg1TextureView::Parse(wire.Value(), 4096u, &diag);
-        if (nrg.IsOk()) {
-            (void)impl->renderer.RegisterProjectTextureRGBA8(rec.guid, nrg.Value().Width(), nrg.Value().Height(),
-                                                             nrg.Value().Pixels(), false);
-            const rhi::TextureHandle h = impl->renderer.ResolveProjectTexture(rec.guid);
-            if (h.IsValid()) {
-                nova::presentation::sprites::StandaloneTextureDesc sdesc{};
-                sdesc.textureGuid = rec.guid;
-                sdesc.variant = rec.variant;
-                sdesc.width = nrg.Value().Width();
-                sdesc.height = nrg.Value().Height();
-                sdesc.texture = h;
-                sdesc.contentVersion = rec.contentVersion;
-                sdesc.deviceEpoch = b.spriteCache.CurrentDeviceEpoch();
-                (void)b.spriteCache.RegisterStandaloneTexture(sdesc);
-            }
-        }
-    }
-
+    b.activeProfileConfig = desiredProfile;
     return Result<void>::Success();
 }
 
@@ -1914,7 +3392,8 @@ RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DAp
     out.initialized = true;
     out.catalogMounted = b.assemblySession.ActiveMountEpoch() > 0u;
     out.explicitEmptyCatalog = b.assemblySession.IsExplicitEmptyCatalog();
-    out.catalogMountEpoch = b.assemblySession.ActiveMountEpoch();
+    out.catalogMountEpoch =
+        b.monotonicCatalogMountEpoch > 0u ? b.monotonicCatalogMountEpoch : b.assemblySession.ActiveMountEpoch();
     out.catalogRecordCount = static_cast<uint32_t>(b.assemblySession.ActiveRecords().Size());
     out.decodedNef1Count = static_cast<uint32_t>(b.decodedNef1Plans.Size());
     out.decodedSpriteMapCount = b.decodedSpriteMapCount;

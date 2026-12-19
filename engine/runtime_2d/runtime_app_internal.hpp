@@ -831,6 +831,11 @@ struct LiveUiSlotBindingRecord {
     uint32_t kind = 0u; // 1 = image, 2 = visual
 };
 
+// Private state holding validated ShaderPackageManifest + NVSH bundles + ShaderLibrary + PipelineCache
+// for TD-019/TD-025 custom project material pipelines and automatic RebindDevice recovery.
+struct ProjectMaterialRuntimeState;
+void DestroyProjectMaterialRuntimeState(ProjectMaterialRuntimeState*& state, bool releaseGpuResources) noexcept;
+
 struct LivePresentationBundle {
     static constexpr size_t kMaxOffscreenTargets = 16u;
     static constexpr size_t kMaxReceiptEntries = 64u;
@@ -908,6 +913,16 @@ struct LivePresentationBundle {
     uint32_t qualityGpuUnavailableWindows = 0u;
     double vfxStepRemainderSec = 0.0;
     double uiVfxStepRemainderSec = 0.0;
+
+    // TD-025 + TD-019: Auto-mounted capability profile, catalog epoch, and managed project material pipelines.
+    presentation::PresentationProfileConfig activeProfileConfig{};
+    PresentationValidationCallbacks validationCallbacks{};
+    ProjectMaterialRuntimeState* projectMaterialState = nullptr;
+    uint64_t monotonicCatalogMountEpoch = 0u;
+    uint32_t autoManagedMaterialCount = 0u;
+    uint32_t autoReboundMaterialCount = 0u;
+    uint32_t rejectedCatalogMountCount = 0u;
+    uint32_t rejectedMaterialMountCount = 0u;
 
     explicit LivePresentationBundle(AllocatorContext alloc) noexcept
         : allocator(alloc),
@@ -1324,6 +1339,9 @@ struct Runtime2DAppImpl {
 
     // P23 Closeout Stream 1: lazily-allocated live presentation runtime (0 startup allocations for legacy callers).
     internal::LivePresentationRuntime livePresentation;
+    presentation::PresentationProfileConfig configuredPresentationProfile{true, false, false, false, {}, {}, {}};
+    bool presentationProfileConfigured = false;
+    PresentationValidationCallbacks configuredPresentationValidation{};
 
     explicit Runtime2DAppImpl(AllocatorContext parentAlloc, void* clockCtx,
                               uint64_t (*clockFn)(void*) noexcept) noexcept;
@@ -1436,6 +1454,12 @@ struct Runtime2DAppImpl {
     void StagePostUpdate(float dt) noexcept;
 
     // P23 live presentation runtime hooks (implemented across runtime_app_ui_assets/sim/render.cpp)
+    [[nodiscard]] rhi::PipelineLayoutHandle RendererQuadPipelineLayout() const noexcept {
+        return renderer.m_quadPipeLayout;
+    }
+    [[nodiscard]] rhi::PipelineLayoutHandle RendererMeshPipelineLayout() const noexcept {
+        return renderer.m_meshPipeLayout;
+    }
     void RegisterPresentationHost() noexcept;
     void UnregisterPresentationHost() noexcept;
     [[nodiscard]] Result<internal::LivePresentationBundle*> EnsureLivePresentationReady() noexcept;
