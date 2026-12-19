@@ -17,7 +17,7 @@ python -B shells/ios/export_ios.py --help
 
 ## 在受控 Mac 生成候选
 
-**当前差异。** [导出工具](export_ios.py)仍保留 13.0 的旧下限，不能用脚本退出成功证明已满足新要求。按 [N03-M01](../../specs/metal-plan.md)补齐版本检查，按 [A0–A4](../../docs/engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)分验。Xcode 27 直接连接调试从 iOS 17 起，15、16 的签名安装与运行单独留证。
+**N03-M01 主机与导出边界。** [导出工具](export_ios.py)、[工具链锁](../../tools/project_builder/nova_builder/toolchain_lock.py)、[CMake 入口](CMakeLists.txt)、[诊断包脚本](device/prepare.py)与 [Info.plist 模板](../../templates/ios/Info.plist.tmpl)已按 [ADR-0031](../../docs/adr/0031-ios-metal-baseline.md) 强制 iOS/iPadOS 15.0 起与 Xcode 27 起（拒绝 13/14、Xcode 26、空版本三元组与模拟器目标），并在导出与 IPA 内部独立核验工具版本、build、SDK、三元组、部署目标与 Mach-O `LC_BUILD_VERSION`。Windows 主机测试仅覆盖主机契约（HOST-ONLY）；实际 Xcode 27 归档、Apple 签名与物理真机验收需在受控 Mac 完成（MAC-HANDOFF-REQUIRED），按 [A0–A4](../../docs/engineering/RENDERING_ACCEPTANCE.md#ios-metal-兼容性)分验。Xcode 27 直接连接调试从 iOS 17 起，15、16 的签名安装与运行单独留证。
 
 1. 在同一份源码快照准备 [RFC-0014 §2](../../docs/rfc/0014-native-graphics.md) 的受控实装清单与经独立核对的工具链锁。目标为 ios / Metal / release-2d-mobile / arm64 / Release。按 [ADR-0031](../../docs/adr/0031-ios-metal-baseline.md) 使用 Xcode 27 起的工具链，基线设 `minimumOS=15.0`、`platform.msl=2.4`，目标三元组为 `arm64-apple-ios15.0`。核对 `xcodebuild -version` 的产品版本，`platform.xcodeBuild`、`sdk.build` 分别取 Xcode 和 iPhoneOS SDK 的实际构建号。使用同一份锁定的 RmlUi 和 daScript 源树。实际选中的 Xcode 工具必须与清单一致。
 2. 在实装清单的 dependencies 中以 dascript 和 rmlui 索引两份源码根目录，在 tools 中登记系统 xcrun、codesign、security 和构建所用的 cmake、xcodebuild、apple-clang、ld、metal、metallib 及离线 Shader 工具。归档前后均会复查受控输入。源码树摘要使用 [CI 快照](../../ci/verify_clean_build.py) 的口径。

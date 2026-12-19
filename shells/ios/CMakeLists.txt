@@ -1,7 +1,5 @@
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" OR NOT NOVA_BACKEND STREQUAL "Metal"
-   OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
-    message(FATAL_ERROR "nova_ios_shell requires arm64 iPhoneOS and Metal")
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/ios_baseline.cmake")
+nova_validate_ios_baseline()
 foreach(component nova_runtime_2d nova_ui nova_rhi_metal)
     if(NOT TARGET ${component})
         message(FATAL_ERROR "nova_ios_shell requires ${component}")
@@ -12,7 +10,8 @@ add_library(nova_ios_shell STATIC ios_host.mm core_text.mm)
 target_include_directories(nova_ios_shell PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(nova_ios_shell PRIVATE -fobjc-arc -fno-exceptions -fno-rtti)
 set_target_properties(nova_ios_shell PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES
-    OBJCXX_EXTENSIONS NO XCODE_ATTRIBUTE_SKIP_INSTALL YES)
+    OBJCXX_EXTENSIONS NO XCODE_ATTRIBUTE_SKIP_INSTALL YES
+    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
 target_link_libraries(nova_ios_shell PRIVATE nova_runtime_2d nova_rhi_metal nova_ui
     "-framework UIKit" "-framework Foundation" "-framework CoreGraphics" "-framework CoreText"
     "-framework QuartzCore" "-framework Metal")
@@ -44,6 +43,7 @@ set_target_properties(NovaGame PROPERTIES
     XCODE_GENERATE_SCHEME YES
     XCODE_ATTRIBUTE_CLANG_CXX_LANGUAGE_STANDARD "c++20"
     XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS iphoneos
+    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
     XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${NOVA_IOS_BUNDLE_ID}"
     XCODE_ATTRIBUTE_MARKETING_VERSION "${NOVA_IOS_VERSION}"

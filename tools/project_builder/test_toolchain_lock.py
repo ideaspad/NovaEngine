@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -71,9 +72,10 @@ class ToolchainLockTests(unittest.TestCase):
                 data["dependencies"].update(files("vma"))
         elif target == "ios":
             data.update(abi="arm64", profile="release-2d-mobile", minimumOS="15.0",
-                        targetTriple="arm64-apple-ios15.0", platform=dict(msl="2.4", xcodeBuild="15A"),
-                        sdk=dict(name="iPhoneOS", build="15A", components=files("Metal.framework")))
+                        targetTriple="arm64-apple-ios15.0", platform=dict(msl="2.4", xcodeBuild="27A100"),
+                        sdk=dict(name="iPhoneOS", build="24A100", components=files("Metal.framework")))
             data["tools"].update(files("apple-clang", "ld", "xcodebuild", "metal", "metallib"))
+            data["tools"]["xcodebuild"]["version"] = "27.0"
         return data
 
     def request(self, item):
@@ -310,6 +312,150 @@ class ToolchainLockTests(unittest.TestCase):
                 with self.assertRaises(locks.ToolchainLockError):
                     locks.write_toolchain_lock(self.path, item)
                 self.assertFalse(self.path.exists())
+
+    def test_host_only_ios_adr0031_normal_boundary_failure_recovery_and_perf(self):
+        """HOST-ONLY (Windows): N03-M01 / ADR-0031 iOS/iPadOS 15.0 + Xcode 27 baseline checks.
+
+        Real Xcode 27 compilation, codesign, and physical iPhone/iPad execution are MAC-HANDOFF-REQUIRED.
+        """
+        with patch.object(locks.platform, "system", return_value="Darwin"):
+            # 1. Normal & Boundary: exact 15.0 + Xcode 27.0, 15.0.1, 16.4, Xcode 27.1 prefix normalization.
+            for idx, (min_os, xcode_ver) in enumerate((
+                ("15.0", "27.0"),
+                ("15.0", "Xcode 27.0"),
+                ("15.0.1", "27.0.1"),
+                ("16.4", "27.1"),
+            )):
+                with self.subTest(case="normal_boundary", min_os=min_os, xcode_ver=xcode_ver):
+                    item = self.inventory("ios", "Metal")
+                    item["minimumOS"] = min_os
+                    item["targetTriple"] = f"arm64-apple-ios{min_os}"
+                    item["tools"]["xcodebuild"]["version"] = xcode_ver
+                    item["options"]["compile"] = [f"-mios-version-min={min_os}", f"--target=arm64-apple-ios{min_os}"]
+                    lock_path = self.root / f"ios-ok-{idx}.json"
+                    pin = locks.write_toolchain_lock(lock_path, item)
+                    res = locks.verify_toolchain_lock(lock_path, pin, item, **self.request(item))
+                    self.assertEqual(res["toolchainLockSha256"], pin)
+
+            # 2. Failure: iOS 13/14, Xcode 26, empty triple, simulator triple, mismatched triple/options/SDK/MSL.
+            failures = [
+                ("ios_13_rejected", lambda d: d.update(minimumOS="13.0", targetTriple="arm64-apple-ios13.0"), "15.0"),
+                ("ios_14_rejected", lambda d: d.update(minimumOS="14.0", targetTriple="arm64-apple-ios14.0"), "15.0"),
+                ("ios_14_9_9_boundary_rejected", lambda d: d.update(minimumOS="14.9.9", targetTriple="arm64-apple-ios14.9.9"), "15.0"),
+                ("xcode_26_rejected", lambda d: d["tools"]["xcodebuild"].update(version="26.0"), "27.0"),
+                ("xcode_26_9_9_rejected", lambda d: d["tools"]["xcodebuild"].update(version="Xcode 26.9.9"), "27.0"),
+                ("xcode_16_rejected", lambda d: d["tools"]["xcodebuild"].update(version="16.4"), "27.0"),
+                ("empty_version_triple_rejected", lambda d: d.update(targetTriple="arm64-apple-ios"), "empty version triple"),
+                ("arm64_simulator_triple_rejected", lambda d: d.update(targetTriple="arm64-apple-ios15.0-simulator"), "simulator"),
+                ("x86_64_simulator_triple_rejected", lambda d: d.update(targetTriple="x86_64-apple-ios15.0-simulator"), "simulator"),
+                ("triple_deployment_mismatch_rejected", lambda d: d.update(minimumOS="15.0", targetTriple="arm64-apple-ios16.0"), "deployment target"),
+                ("simulator_sdk_name_rejected", lambda d: d["sdk"].update(name="iPhoneSimulator"), "sdk.name"),
+                ("msl_2_3_rejected", lambda d: d["platform"].update(msl="2.3"), "2.4"),
+                ("msl_patch_rejected", lambda d: d["platform"].update(msl="2.4.1"), "platform.msl"),
+                ("option_ios_14_mismatch", lambda d: d["options"]["compile"].append("-mios-version-min=14.0"), "deployment target"),
+                ("option_simulator_flag", lambda d: d["options"]["link"].append("-mios-simulator-version-min=15.0"), "simulator"),
+                ("option_target_mismatch", lambda d: d["options"]["compile"].append("--target=arm64-apple-ios16.0"), "target triple"),
+                ("xcode_build_whitespace", lambda d: d["platform"].update(xcodeBuild="27A 100"), "xcodeBuild"),
+                ("sdk_build_whitespace", lambda d: d["sdk"].update(build="24A 100"), "sdk.build"),
+            ]
+            for label, mutate, pattern in failures:
+                with self.subTest(failure=label):
+                    bad = self.inventory("ios", "Metal")
+                    mutate(bad)
+                    bad_lock = self.root / f"bad-{label}.json"
+                    with self.assertRaisesRegex(locks.ToolchainLockError, pattern):
+                        locks.write_toolchain_lock(bad_lock, bad)
+                    self.assertFalse(bad_lock.exists(), f"stale lock created for {label}")
+
+            # 3. Recovery: fix rejected iOS 14 + Xcode 26 config -> re-validates cleanly with zero stale artifacts.
+            rec_lock = self.root / "ios-recovery.json"
+            rec_item = self.inventory("ios", "Metal")
+            rec_item["minimumOS"] = "14.5"
+            rec_item["targetTriple"] = "arm64-apple-ios14.5"
+            rec_item["tools"]["xcodebuild"]["version"] = "26.4"
+            with self.assertRaises(locks.ToolchainLockError):
+                locks.write_toolchain_lock(rec_lock, rec_item)
+            self.assertFalse(rec_lock.exists())
+            rec_item["minimumOS"] = "15.0"
+            rec_item["targetTriple"] = "arm64-apple-ios15.0"
+            rec_item["tools"]["xcodebuild"]["version"] = "27.0"
+            rec_pin = locks.write_toolchain_lock(rec_lock, rec_item)
+            self.assertTrue(rec_lock.is_file())
+            verified = locks.verify_toolchain_lock(rec_lock, rec_pin, rec_item, **self.request(rec_item))
+            self.assertEqual(verified["toolchainLockSha256"], rec_pin)
+
+            # 4. Real perf (HOST-ONLY): verify lock verification latency stays fast.
+            start = time.perf_counter()
+            for _ in range(25):
+                locks.verify_toolchain_lock(rec_lock, rec_pin, rec_item, **self.request(rec_item))
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            self.assertLess(elapsed_ms, 5000.0, f"HOST-ONLY lock verification unexpectedly slow: {elapsed_ms:.2f}ms")
+
+    def test_host_only_check_xcode_independently_verifies_version_build_sdk_and_tools(self):
+        """HOST-ONLY: Exercise _check_xcode against simulated xcrun responses (MAC-HANDOFF-REQUIRED for live Xcode)."""
+        item = self.inventory("ios", "Metal")
+        tool_dir = self.root / "xcode27"
+        tool_dir.mkdir()
+        for name in ("apple-clang", "ld", "metal", "metallib", "xcodebuild", "xcrun"):
+            p = tool_dir / name
+            p.write_bytes(b"host-only stub")
+            item["tools"][name] = dict(origin="xcode27", version="27.0" if name == "xcodebuild" else "1.0", path=str(p))
+
+        env = {"NOVA_XCRUN": str(tool_dir / "xcrun")}
+
+        def make_responder(*, xcode_ver="Xcode 27.0", xcode_build="Build version 27A100",
+                           sdk_ver="27.0", sdk_build="24A100",
+                           sdk_path="/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS27.0.sdk",
+                           find_override=None):
+            mapping = {
+                "clang": str(tool_dir / "apple-clang"),
+                "ld": str(tool_dir / "ld"),
+                "metal": str(tool_dir / "metal"),
+                "metallib": str(tool_dir / "metallib"),
+                "xcodebuild": str(tool_dir / "xcodebuild"),
+            }
+            if find_override:
+                mapping.update(find_override)
+
+            def fake_check_output(cmd, **_kwargs):
+                args = cmd[3:]  # skip [xcrun, --sdk, iphoneos]
+                if args[0] == "--find":
+                    return mapping[args[1]] + "\n"
+                if args == ["--show-sdk-path"]:
+                    return sdk_path + "\n"
+                if args == ["--show-sdk-version"]:
+                    return sdk_ver + "\n"
+                if args == ["--show-sdk-build-version"]:
+                    return sdk_build + "\n"
+                if args == ["xcodebuild", "-version"]:
+                    return f"{xcode_ver}\n{xcode_build}\n"
+                raise AssertionError(f"unexpected xcrun args: {args}")
+
+            return fake_check_output
+
+        with patch.object(locks.subprocess, "check_output", side_effect=make_responder()):
+            locks._check_xcode(item, env)
+
+        # Reject Xcode 26, wrong product version, wrong build, wrong SDK build, low SDK version, simulator path, wrong tool path.
+        bad_cases = [
+            ("live_xcode_26", dict(xcode_ver="Xcode 26.4"), "27.0"),
+            ("live_xcode_ver_mismatch", dict(xcode_ver="Xcode 27.1"), "tools.xcodebuild.version"),
+            ("live_xcode_build_mismatch", dict(xcode_build="Build version 27A999"), "platform.xcodeBuild"),
+            ("live_sdk_build_mismatch", dict(sdk_build="24A999"), "sdk.build"),
+            ("live_sdk_ver_too_low", dict(sdk_ver="14.5"), "sdk.version"),
+            ("live_simulator_sdk_path", dict(sdk_path="/Developer/Platforms/iPhoneSimulator.platform/SDKs/iPhoneSimulator27.0.sdk"), "sdk.path"),
+            ("live_wrong_clang_path", dict(find_override={"clang": str(self.probe)}), "apple-clang"),
+            ("live_wrong_ld_path", dict(find_override={"ld": str(self.probe)}), "ld"),
+        ]
+        for label, kwargs, pattern in bad_cases:
+            with self.subTest(case=label):
+                with patch.object(locks.subprocess, "check_output", side_effect=make_responder(**kwargs)):
+                    with self.assertRaisesRegex(locks.ToolchainLockError, pattern):
+                        locks._check_xcode(item, env)
+
+        # Recovery: restoring valid Xcode 27 response passes cleanly.
+        with patch.object(locks.subprocess, "check_output", side_effect=make_responder()):
+            locks._check_xcode(item, env)
 
 
 if __name__ == "__main__":

@@ -49,8 +49,62 @@ _TRIPLES = {
     "web": r"wasm32-(?:unknown-)?emscripten",
     "windows": r"x86_64-(?:pc-)?windows-msvc[0-9.]*",
     "android": r"aarch64-(?:none-)?linux-android([0-9]*)",
-    "ios": r"arm64-apple-ios([0-9.]*)",
+    "ios": r"arm64-apple-ios([1-9][0-9]{0,4}\.(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2}))?)",
 }
+IOS_MIN_DEPLOYMENT_TARGET = (15, 0, 0)
+IOS_MIN_XCODE_VERSION = (27, 0, 0)
+IOS_MIN_MSL_VERSION = (2, 4, 0)
+_SEMVER_RE = re.compile(r"[1-9][0-9]{0,4}\.(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2}))?", re.ASCII)
+_MAJOR_MINOR_RE = re.compile(r"[1-9][0-9]{0,4}\.(?:0|[1-9][0-9]{0,2})", re.ASCII)
+_XCODE_VER_RE = re.compile(
+    r"(?:Xcode\s+)?([1-9][0-9]{0,4}\.(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2}))?)", re.ASCII
+)
+_BUILD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
+
+
+def _parse_ios_semver(value: Any, field: str, *, allow_patch: bool = True,
+                      max_minor: int = 255) -> tuple[int, int, int]:
+    pattern = _SEMVER_RE if allow_patch else _MAJOR_MINOR_RE
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        fmt = "major.minor[.patch]" if allow_patch else "major.minor (zero patch)"
+        raise ToolchainLockError(f"{field}: expected {fmt}, got {value!r}")
+    parts = [int(x) for x in (value.split(".") + ["0"])[:3]]
+    major, minor, patch = parts
+    if major > 65535 or minor > max_minor or patch > 255:
+        raise ToolchainLockError(f"{field}: version out of NVSH 16/8/8 range: {value!r}")
+    return major, minor, patch
+
+
+def _parse_xcode_version(value: Any, field: str) -> tuple[str, tuple[int, int, int]]:
+    if not isinstance(value, str):
+        raise ToolchainLockError(f"{field}: expected Xcode version >= 27.0, got {value!r}")
+    match = _XCODE_VER_RE.fullmatch(value.strip())
+    if not match:
+        raise ToolchainLockError(f"{field}: expected Xcode major.minor[.patch], got {value!r}")
+    normalized = match.group(1)
+    parsed = _parse_ios_semver(normalized, field, allow_patch=True)
+    if parsed < IOS_MIN_XCODE_VERSION:
+        raise ToolchainLockError(
+            f"{field}: ADR-0031 requires Xcode 27.0 or later (Xcode 26 and earlier rejected), got {value!r}")
+    return normalized, parsed
+
+
+def _check_ios_options(options: dict, *, minimum_os: str, target_triple: str) -> None:
+    for group in ("compile", "link"):
+        args = options[group]
+        for idx, arg in enumerate(args):
+            lower = arg.lower()
+            if "simulator" in lower:
+                raise ToolchainLockError(
+                    f"options.{group}: simulator flag or triple {arg!r} is forbidden for arm64 iPhoneOS target")
+            dep_match = re.fullmatch(r"-m(?:ios|iphoneos)-version-min=(.+)", arg)
+            if dep_match:
+                _expect(f"options.{group} deployment target", minimum_os, dep_match.group(1))
+            target_eq = re.fullmatch(r"--?target=(.+)", arg)
+            if target_eq:
+                _expect(f"options.{group} target triple", target_triple, target_eq.group(1))
+            if arg in ("-target", "--target") and idx + 1 < len(args):
+                _expect(f"options.{group} target triple", target_triple, args[idx + 1])
 
 
 def _expect(field: str, wanted: Any, actual: Any) -> None:
@@ -195,6 +249,14 @@ def _validate_target(row: dict, host: dict) -> None:
         raise ToolchainLockError(f"profile: expected {profiles}, got {row['profile']!r}")
     if row["configuration"] not in ("Release", "Debug", "Development"):
         raise ToolchainLockError(f"unsupported configuration: {row['configuration']!r}")
+    if target == "ios":
+        triple_text = row["targetTriple"]
+        if "simulator" in triple_text.lower():
+            raise ToolchainLockError(
+                f"targetTriple: simulator triple {triple_text!r} is forbidden for arm64 iPhoneOS device target")
+        if triple_text == "arm64-apple-ios":
+            raise ToolchainLockError(
+                "targetTriple: explicit iOS deployment target version required (empty version triple rejected)")
     triple = re.fullmatch(_TRIPLES[target], row["targetTriple"])
     if not triple:
         raise ToolchainLockError(f"targetTriple: expected {_TRIPLES[target]}, got {row['targetTriple']!r}")
@@ -242,9 +304,24 @@ def _validate_target(row: dict, host: dict) -> None:
         _expect("host.system", "Darwin", host["system"])
         _object(settings, "platform", {"xcodeBuild", "msl"})
         _text(settings["xcodeBuild"], "platform.xcodeBuild")
-        _text(settings["msl"], "platform.msl")
-        if triple[1]:
-            _expect("deployment target", triple[1], row["minimumOS"])
+        if not _BUILD_ID_RE.fullmatch(settings["xcodeBuild"]):
+            raise ToolchainLockError(f"platform.xcodeBuild: expected compact build identifier, got {settings['xcodeBuild']!r}")
+        if not _BUILD_ID_RE.fullmatch(sdk["build"]):
+            raise ToolchainLockError(f"sdk.build: expected compact iPhoneOS SDK build identifier, got {sdk['build']!r}")
+        min_ios = _parse_ios_semver(row["minimumOS"], "minimumOS", allow_patch=True)
+        if min_ios < IOS_MIN_DEPLOYMENT_TARGET:
+            raise ToolchainLockError(
+                f"minimumOS: ADR-0031 requires iOS/iPadOS 15.0 or later (13/14 rejected), got {row['minimumOS']!r}")
+        _expect("deployment target", triple[1], row["minimumOS"])
+        msl_ver = _parse_ios_semver(settings["msl"], "platform.msl", allow_patch=False, max_minor=99)
+        if msl_ver < IOS_MIN_MSL_VERSION:
+            raise ToolchainLockError(
+                f"platform.msl: ADR-0031 requires MSL 2.4 or later, got {settings['msl']!r}")
+        xcode_tool = _object(tools["xcodebuild"], "tools.xcodebuild")
+        if "version" not in xcode_tool:
+            raise ToolchainLockError("tools.xcodebuild.version: missing Xcode product version")
+        _parse_xcode_version(xcode_tool["version"], "tools.xcodebuild.version")
+        _check_ios_options(row["options"], minimum_os=row["minimumOS"], target_triple=row["targetTriple"])
     else:
         _object(settings, "platform", set())
 
@@ -363,6 +440,11 @@ def _same_path(label: str, wanted: Path, actual: str | Path) -> None:
 def _check_xcode(installed: dict, env: dict[str, str]) -> None:
     """xcrun chooses Metal tools independently of PATH and may use DEVELOPER_DIR."""
     tools = installed["tools"]
+    expected_xcode_ver, _ = _parse_xcode_version(tools["xcodebuild"]["version"], "tools.xcodebuild.version")
+    expected_min_ios = _parse_ios_semver(installed["minimumOS"], "minimumOS", allow_patch=True)
+    if expected_min_ios < IOS_MIN_DEPLOYMENT_TARGET:
+        raise ToolchainLockError(
+            f"minimumOS: ADR-0031 requires iOS/iPadOS 15.0 or later, got {installed['minimumOS']!r}")
 
     def query(*args):
         try:
@@ -372,11 +454,28 @@ def _check_xcode(installed: dict, env: dict[str, str]) -> None:
         except (OSError, subprocess.SubprocessError) as exc:
             raise ToolchainLockError(f"xcrun {args}: {exc}") from exc
 
-    for name in ("metal", "metallib", "xcodebuild"):
-        _same_path(name, Path(tools[name]["path"]), query("--find", name))
+    for name, tool_cmd in (
+        ("apple-clang", "clang"),
+        ("ld", "ld"),
+        ("metal", "metal"),
+        ("metallib", "metallib"),
+        ("xcodebuild", "xcodebuild"),
+    ):
+        _same_path(name, Path(tools[name]["path"]), query("--find", tool_cmd))
+    sdk_path = query("--show-sdk-path")
+    if "simulator" in sdk_path.lower() or "iphoneos" not in sdk_path.lower():
+        raise ToolchainLockError(f"sdk.path: expected iPhoneOS device SDK, got {sdk_path!r}")
+    sdk_ver = _parse_ios_semver(query("--show-sdk-version"), "sdk.version", allow_patch=True)
+    if sdk_ver < expected_min_ios:
+        raise ToolchainLockError(
+            f"sdk.version: iPhoneOS SDK {sdk_ver} is below locked minimumOS {installed['minimumOS']!r}")
     _expect("sdk.build", installed["sdk"]["build"], query("--show-sdk-build-version"))
-    _expect("platform.xcodeBuild", "Build version " + installed["platform"]["xcodeBuild"],
-            query("xcodebuild", "-version").split("\n")[-1])
+    xcode_lines = [line.strip() for line in query("xcodebuild", "-version").splitlines() if line.strip()]
+    if len(xcode_lines) != 2 or not xcode_lines[0].startswith("Xcode ") or not xcode_lines[1].startswith("Build version "):
+        raise ToolchainLockError(f"xcodebuild -version: unexpected output {xcode_lines!r}")
+    actual_xcode_ver, _ = _parse_xcode_version(xcode_lines[0], "xcodebuild -version")
+    _expect("tools.xcodebuild.version", expected_xcode_ver, actual_xcode_ver)
+    _expect("platform.xcodeBuild", "Build version " + installed["platform"]["xcodeBuild"], xcode_lines[1])
 
 
 def verified_build_environment(installed: dict, environ: dict[str, str], *,
