@@ -26,11 +26,22 @@ FORBIDDEN = (r"(?:vector|array|deque|(?:forward_)?list|(?:unordered_)?(?:multi)?
 STL = re.compile(r"\bstd::(?:__\w+::)*" + FORBIDDEN + r"\b")
 ADB = SDK / "platform-tools/adb.exe"
 PACKAGE = "com.novaengine.android"
+HOLD_SWIPE_DURATION_MS = 8000
+HOLD_DOWN_WAIT_TIMEOUT_S = 10.0
+HOLD_COMMUNICATE_TIMEOUT_S = 20.0
 
 
 def check(condition, error):
     if not condition:
         raise ValueError(error)
+
+
+def validate_output_dir(output):
+    out = Path(output).resolve()
+    repo_root = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    check(not out.is_relative_to(repo_root) and not repo_root.is_relative_to(out),
+          "Select a fresh directory outside the source tree")
+    return out
 
 
 def sources():
@@ -351,6 +362,27 @@ def find_markers(lines, tag):
     return out
 
 
+def find_active_hold_down(lines, pre_hold_downs, hold_proc=None):
+    events = [t for t in find_markers(lines, "touch_event") if t.get("accepted") == "1"]
+    downs = [t for t in events if t.get("action") == "down"]
+    if len(downs) <= pre_hold_downs:
+        if hold_proc is not None and hold_proc.poll() is not None:
+            raise RuntimeError(
+                f"held touch swipe exited (code={hold_proc.returncode}) before touch down was observed"
+            )
+        return None
+    hold_down = downs[pre_hold_downs]
+    if any(t["_index"] > hold_down["_index"] and t.get("action") in ("up", "cancel") for t in events):
+        raise RuntimeError(
+            f"held touch released before KEYCODE_HOME could be dispatched: {hold_down['_line']}"
+        )
+    if hold_proc is not None and hold_proc.poll() is not None:
+        raise RuntimeError(
+            f"held touch swipe exited early (code={hold_proc.returncode}) before KEYCODE_HOME"
+        )
+    return hold_down
+
+
 def extract_surface_ready(lines, predicate):
     layouts = find_markers(lines, "surface_layout")
     for ready in find_markers(lines, "gles3_ready"):
@@ -496,22 +528,29 @@ def deploy(b):
                                   if t.get("action") == "down" and t.get("accepted") == "1"])
             hold_proc = subprocess.Popen(
                 [str(a) for a in (*device, "shell", "input", "swipe",
-                                  str(hold_x), str(hold_y), str(hold_x), str(hold_y), "1800")],
+                                  str(hold_x), str(hold_y), str(hold_x), str(hold_y),
+                                  str(HOLD_SWIPE_DURATION_MS))],
                 cwd=b.out, env=b.env, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
+            hold_out = b""
             try:
                 wait_for_log(
                     b, device, start, pid,
-                    lambda lines: True if len([t for t in find_markers(lines, "touch_event")
-                                               if t.get("action") == "down" and t.get("accepted") == "1"]) > pre_hold_downs else None,
+                    lambda lines: find_active_hold_down(lines, pre_hold_downs, hold_proc),
                     "active held touch down before KEYCODE_HOME",
-                    timeout_s=4.0,
+                    timeout_s=HOLD_DOWN_WAIT_TIMEOUT_S,
                     interval_s=0.15,
                 )
                 b.run(f"bg-home-{i}", *device, "shell", "input", "keyevent", "KEYCODE_HOME")
             finally:
-                hold_out, _ = hold_proc.communicate(timeout=10)
-            (b.out / f"logs/touch-hold-{i}.txt").write_bytes(hold_out or b"")
+                try:
+                    hold_out, _ = hold_proc.communicate(timeout=HOLD_COMMUNICATE_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    hold_proc.kill()
+                    hold_out, _ = hold_proc.communicate()
+                    raise
+                finally:
+                    (b.out / f"logs/touch-hold-{i}.txt").write_bytes(hold_out or b"")
 
             bg_lines, bg_stop = wait_for_log(
                 b, device, start, pid,
@@ -738,6 +777,7 @@ def main():
     no_device = os.environ.get("NOVA_ANDROID_NO_DEVICE", "").strip()
     if no_device not in ("", "0", "1"):
         parser.error("NOVA_ANDROID_NO_DEVICE must be 0 or 1")
+    validate_output_dir(args.output)
     b = Build(args.output)
     result = {"platform": platform.platform(), "python": platform.python_version(), "cpp_sources": sources()}
     report = b.out / "verification.json"
