@@ -31,8 +31,14 @@ D3D12Device::~D3D12Device() {
         Drop(f.staging);
     }
     for (auto& obj : p.objects)
-        if (obj.raw)
+        if (obj.slotState == 1u)
             p.Release(obj);
+    for (auto& block : p.blocks) {
+        if (block.heap) {
+            Drop(block.heap);
+            block.mask = 0;
+        }
+    }
     Drop(p.chain);
     Drop(p.drawIndexedSignature);
     Drop(p.dsv.heap);
@@ -42,6 +48,7 @@ D3D12Device::~D3D12Device() {
     if (p.event)
         CloseHandle(p.event);
     p.Audit();
+    p.AuditLiveObjects();
     Drop(p.info);
     Drop(p.dev);
     Drop(p.factory);
@@ -52,42 +59,168 @@ Result<void> D3D12Device::Impl::Status(HRESULT hr, const char* origin) {
     if (SUCCEEDED(hr))
         return Ok();
     if (dev && (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-                FAILED(dev->GetDeviceRemovedReason())))
+                FAILED(dev->GetDeviceRemovedReason()))) {
+        if (SUCCEEDED(lastFatalHr))
+            lastFatalHr = hr;
         owner.MarkDeviceLost(ErrorCode::DeviceLost);
+    }
     return Fail(origin,
                 owner.IsLost()        ? ErrorCode::DeviceLost
                 : hr == E_OUTOFMEMORY ? ErrorCode::OutOfMemory
                                       : ErrorCode::InternalError,
                 static_cast<u32>(hr));
 }
-void D3D12Device::OnDeviceLostMarked(ErrorCode) noexcept {
-    auto& p = *m_impl;
-    p.log.removedReason = p.dev->GetDeviceRemovedReason();
+namespace {
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+void CopyDredNodeName(D3D12Diagnostics& log, const char* nameA, const wchar_t* nameW) noexcept {
+    if (nameA && nameA[0]) {
+        snprintf(log.dredLastCommandList, sizeof(log.dredLastCommandList), "%s", nameA);
+    } else if (nameW && nameW[0]) {
+        WideCharToMultiByte(CP_UTF8, 0, nameW, -1, log.dredLastCommandList,
+                            static_cast<int>(sizeof(log.dredLastCommandList)), nullptr, nullptr);
+    }
+}
+void ParseDredBreadcrumbs1(D3D12Diagnostics& log, const D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1& bc1) noexcept {
+    for (const auto* node = bc1.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
+        ++log.dredNodeCount;
+        ++log.dredBreadcrumbs;
+        log.dredTotalOps += node->BreadcrumbCount;
+        if (node->pLastBreadcrumbValue) {
+            const u32 done = *node->pLastBreadcrumbValue;
+            log.dredCompletedOps += done;
+            if (node->pCommandHistory && node->BreadcrumbCount > 0u) {
+                const u32 idx = done < node->BreadcrumbCount ? done : (node->BreadcrumbCount - 1u);
+                log.dredLastOp = static_cast<u32>(node->pCommandHistory[idx]);
+            }
+        }
+        CopyDredNodeName(log, node->pCommandListDebugNameA, node->pCommandListDebugNameW);
+    }
+}
+void ParseDredPageFault1(D3D12Diagnostics& log, const D3D12_DRED_PAGE_FAULT_OUTPUT1& pf1) noexcept {
+    log.faultAddress = pf1.PageFaultVA;
+    for (const auto* e = pf1.pHeadExistingAllocationNode; e; e = e->pNext)
+        ++log.dredExistingAllocNodes;
+    for (const auto* f = pf1.pHeadRecentFreedAllocationNode; f; f = f->pNext)
+        ++log.dredFreedAllocNodes;
+}
+#endif
+} // namespace
+
+void D3D12Device::Impl::ReadDredDiagnostics() noexcept {
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (!dev || !log.validation)
+        return;
+    log.dredNodeCount = 0;
+    log.dredBreadcrumbs = 0;
+    log.dredTotalOps = 0;
+    log.dredCompletedOps = 0;
+    log.dredLastOp = 0;
+    log.dredExistingAllocNodes = 0;
+    log.dredFreedAllocNodes = 0;
+    log.dredAutoBreadcrumbsHr = E_FAIL;
+    log.dredPageFaultHr = E_FAIL;
+    log.faultAddress = 0;
+    log.dredCaptured = false;
+    log.dredLastCommandList[0] = '\0';
+
+    ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dred1)))) {
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc1{};
+        const HRESULT hrBc = dred1->GetAutoBreadcrumbsOutput1(&bc1);
+        log.dredAutoBreadcrumbsHr = hrBc;
+        if (SUCCEEDED(hrBc)) {
+            log.dredCaptured = true;
+            ParseDredBreadcrumbs1(log, bc1);
+        }
+        D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
+        const HRESULT hrPf = dred1->GetPageFaultAllocationOutput1(&pf1);
+        log.dredPageFaultHr = hrPf;
+        if (SUCCEEDED(hrPf)) {
+            log.dredCaptured = true;
+            ParseDredPageFault1(log, pf1);
+        }
+        Drop(dred1);
+        return;
+    }
+
     ID3D12DeviceRemovedExtendedData* dred = nullptr;
-    if (p.log.validation && SUCCEEDED(p.dev->QueryInterface(IID_PPV_ARGS(&dred)))) {
+    if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dred)))) {
         D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT data{};
-        if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&data))) {
-            for (auto* entry = data.pHeadAutoBreadcrumbNode; entry; entry = entry->pNext)
-                ++p.log.dredBreadcrumbs;
+        const HRESULT hrBc = dred->GetAutoBreadcrumbsOutput(&data);
+        log.dredAutoBreadcrumbsHr = hrBc;
+        if (SUCCEEDED(hrBc)) {
+            log.dredCaptured = true;
+            for (const auto* node = data.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
+                ++log.dredNodeCount;
+                ++log.dredBreadcrumbs;
+                log.dredTotalOps += node->BreadcrumbCount;
+                if (node->pLastBreadcrumbValue) {
+                    const u32 done = *node->pLastBreadcrumbValue;
+                    log.dredCompletedOps += done;
+                    if (node->pCommandHistory && node->BreadcrumbCount > 0u) {
+                        const u32 idx = done < node->BreadcrumbCount ? done : (node->BreadcrumbCount - 1u);
+                        log.dredLastOp = static_cast<u32>(node->pCommandHistory[idx]);
+                    }
+                }
+                CopyDredNodeName(log, node->pCommandListDebugNameA, node->pCommandListDebugNameW);
+            }
         }
         D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
-        if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)))
-            p.log.faultAddress = fault.PageFaultVA;
+        const HRESULT hrPf = dred->GetPageFaultAllocationOutput(&fault);
+        log.dredPageFaultHr = hrPf;
+        if (SUCCEEDED(hrPf)) {
+            log.dredCaptured = true;
+            log.faultAddress = fault.PageFaultVA;
+            for (const auto* e = fault.pHeadExistingAllocationNode; e; e = e->pNext)
+                ++log.dredExistingAllocNodes;
+            for (const auto* f = fault.pHeadRecentFreedAllocationNode; f; f = f->pNext)
+                ++log.dredFreedAllocNodes;
+        }
         Drop(dred);
     }
 #endif
+}
+void D3D12Device::OnDeviceLostMarked(ErrorCode) noexcept {
+    if (!m_impl || !m_impl->dev)
+        return;
+    auto& p = *m_impl;
+    p.obsolete = true;
+    p.acquired = {};
+    p.presentValue = 0;
+    HRESULT reason = p.dev->GetDeviceRemovedReason();
+    if (SUCCEEDED(reason) && FAILED(p.lastFatalHr))
+        reason = p.lastFatalHr;
+    p.log.removedReason = reason;
+    p.ReadDredDiagnostics();
 }
 void D3D12Device::Impl::Audit() {
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     if (!info)
         return;
-    alignas(D3D12_MESSAGE) u8 mem[2048]{};
-    for (u64 i = 0; i < info->GetNumStoredMessages(); ++i) {
-        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(mem);
-        SIZE_T bytes = sizeof(mem);
+    alignas(D3D12_MESSAGE) u8 stackMem[8192]{};
+    const u64 count = info->GetNumStoredMessages();
+    for (u64 i = 0; i < count; ++i) {
+        SIZE_T bytes = 0;
+        if (FAILED(info->GetMessage(i, nullptr, &bytes)) || bytes == 0u) {
+            ++log.errors;
+            continue;
+        }
+        u8* dynamicMem = nullptr;
+        D3D12_MESSAGE* msg = nullptr;
+        if (bytes <= sizeof(stackMem)) {
+            msg = reinterpret_cast<D3D12_MESSAGE*>(stackMem);
+        } else {
+            dynamicMem = static_cast<u8*>(owner.m_allocator.AllocateRaw(bytes, alignof(D3D12_MESSAGE)));
+            if (!dynamicMem) {
+                ++log.errors;
+                continue;
+            }
+            msg = reinterpret_cast<D3D12_MESSAGE*>(dynamicMem);
+        }
         if (FAILED(info->GetMessage(i, msg, &bytes))) {
             ++log.errors;
+            if (dynamicMem)
+                owner.m_allocator.DeallocateRaw(dynamicMem, bytes, alignof(D3D12_MESSAGE));
             continue;
         }
         if (msg->Severity <= D3D12_MESSAGE_SEVERITY_ERROR)
@@ -99,6 +232,52 @@ void D3D12Device::Impl::Audit() {
             fprintf(stderr, "D3D12_DEBUG[sev=%d id=%d]: %s\n", static_cast<int>(msg->Severity),
                     static_cast<int>(msg->ID), msg->pDescription);
         }
+        if (dynamicMem)
+            owner.m_allocator.DeallocateRaw(dynamicMem, bytes, alignof(D3D12_MESSAGE));
+    }
+    info->ClearStoredMessages();
+#endif
+}
+void D3D12Device::Impl::AuditLiveObjects() noexcept {
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    if (!log.validation || !dev || !info)
+        return;
+    ID3D12DebugDevice* debugDev = nullptr;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&debugDev))))
+        return;
+    info->ClearStoredMessages();
+    (void)debugDev->ReportLiveDeviceObjects(D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL);
+    Drop(debugDev);
+    alignas(D3D12_MESSAGE) u8 stackMem[8192]{};
+    const u64 count = info->GetNumStoredMessages();
+    for (u64 i = 0; i < count; ++i) {
+        SIZE_T bytes = 0;
+        if (FAILED(info->GetMessage(i, nullptr, &bytes)) || bytes == 0u)
+            continue;
+        u8* dynamicMem = nullptr;
+        D3D12_MESSAGE* msg = nullptr;
+        if (bytes <= sizeof(stackMem)) {
+            msg = reinterpret_cast<D3D12_MESSAGE*>(stackMem);
+        } else {
+            dynamicMem = static_cast<u8*>(owner.m_allocator.AllocateRaw(bytes, alignof(D3D12_MESSAGE)));
+            if (!dynamicMem)
+                continue;
+            msg = reinterpret_cast<D3D12_MESSAGE*>(dynamicMem);
+        }
+        if (SUCCEEDED(info->GetMessage(i, msg, &bytes))) {
+            // The device itself still holds refs (dev + info) while ReportLiveDeviceObjects runs;
+            // any other live D3D12 child object indicates a real COM resource leak.
+            if (msg->ID != D3D12_MESSAGE_ID_LIVE_DEVICE &&
+                msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) {
+                ++log.liveLeaks;
+                ++log.errors;
+                OutputDebugStringA(msg->pDescription);
+                fprintf(stderr, "D3D12_LIVE_LEAK[id=%d]: %s\n", static_cast<int>(msg->ID),
+                        msg->pDescription);
+            }
+        }
+        if (dynamicMem)
+            owner.m_allocator.DeallocateRaw(dynamicMem, bytes, alignof(D3D12_MESSAGE));
     }
     info->ClearStoredMessages();
 #endif
@@ -132,14 +311,22 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
         debug->EnableDebugLayer();
         debug->SetEnableGPUBasedValidation(TRUE);
         Drop(debug);
-        ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
-        const HRESULT dredHr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
-        if (FAILED(dredHr)) {
-            return Fail("DRED unavailable", ErrorCode::UnsupportedPlatform, static_cast<u32>(dredHr));
+        ID3D12DeviceRemovedExtendedDataSettings1* settings1 = nullptr;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&settings1)))) {
+            settings1->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            settings1->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            settings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            Drop(settings1);
+        } else {
+            ID3D12DeviceRemovedExtendedDataSettings* settings = nullptr;
+            const HRESULT dredHr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
+            if (FAILED(dredHr)) {
+                return Fail("DRED unavailable", ErrorCode::UnsupportedPlatform, static_cast<u32>(dredHr));
+            }
+            settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            Drop(settings);
         }
-        settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        Drop(settings);
 #endif
     }
     HRESULT hr = CreateDXGIFactory2(validation ? DXGI_CREATE_FACTORY_DEBUG : 0, IID_PPV_ARGS(&factory));
@@ -186,6 +373,8 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
             return Fail("InfoQueue unavailable", ErrorCode::InvalidState, static_cast<u32>(hr));
     }
     log.validation = validation;
+    log.suppressedMessages = 0;
+    log.dpi = surface.Dpi();
     D3D12_COMMAND_QUEUE_DESC q{};
     hr = dev->CreateCommandQueue(&q, IID_PPV_ARGS(&queue));
     if (SUCCEEDED(hr))
@@ -196,10 +385,15 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
         hr = dsv.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kSlots, false);
     if (FAILED(hr))
         return Status(hr, "D3D12 queue/fence/attachment heap");
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+    (void)queue->SetName(L"NovaD3D12DirectQueue");
+    (void)fence->SetName(L"NovaD3D12FrameFence");
+#endif
     event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event)
         return Fail("fence event");
-    for (auto& f : frames) {
+    for (u32 fi = 0; fi < kFrames; ++fi) {
+        auto& f = frames[fi];
         hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocator));
         if (SUCCEEDED(hr))
             hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, f.allocator, nullptr, IID_PPV_ARGS(&f.list));
@@ -211,6 +405,13 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
             hr = f.samplers.Init(dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, kSamplers, true);
         if (FAILED(hr))
             return Status(hr, "D3D12 frame creation");
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+        wchar_t label[48]{};
+        swprintf(label, 48, L"NovaD3D12CmdList_%u", fi);
+        (void)f.list->SetName(label);
+        swprintf(label, 48, L"NovaD3D12CmdAlloc_%u", fi);
+        (void)f.allocator->SetName(label);
+#endif
     }
     owner.m_caps.limits.maxUniformBufferBindingSize = 65536;
     owner.m_caps.limits.maxTextureDimension2D = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
@@ -275,6 +476,66 @@ Result<void> D3D12Device::RemoveLocalTestDevice() {
     Drop(local);
     return Ok();
 }
+Result<void> D3D12Device::InjectLocalTestDeviceReset() {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return ready;
+    auto& p = *m_impl;
+    DWORD process = 0;
+    const HWND window = static_cast<HWND>(p.surface.Window());
+    if (GetWindowThreadProcessId(window, &process) != GetCurrentThreadId() || process != GetCurrentProcessId() ||
+        IsWindowVisible(window) || !p.chain || !p.log.presents)
+        return Fail("expected a private test window with prior presents");
+    p.injectPresentHr = DXGI_ERROR_DEVICE_RESET;
+    return Ok();
+}
+bool D3D12Device::SelfTestDredParser(D3D12Diagnostics& out) noexcept {
+    out = {};
+    const D3D12_AUTO_BREADCRUMB_OP ops0[2]{D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER,
+                                           D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW};
+    const D3D12_AUTO_BREADCRUMB_OP ops1[3]{D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER,
+                                           D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED,
+                                           D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION};
+    const UINT32 done0 = 2u;
+    const UINT32 done1 = 1u;
+    D3D12_AUTO_BREADCRUMB_NODE1 node1{};
+    node1.pCommandListDebugNameW = L"NovaD3D12CmdList_1";
+    node1.BreadcrumbCount = 3u;
+    node1.pLastBreadcrumbValue = &done1;
+    node1.pCommandHistory = ops1;
+    node1.pNext = nullptr;
+
+    D3D12_AUTO_BREADCRUMB_NODE1 node0{};
+    node0.pCommandListDebugNameW = L"NovaD3D12CmdList_0";
+    node0.BreadcrumbCount = 2u;
+    node0.pLastBreadcrumbValue = &done0;
+    node0.pCommandHistory = ops0;
+    node0.pNext = &node1;
+
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc1{};
+    bc1.pHeadAutoBreadcrumbNode = &node0;
+    ParseDredBreadcrumbs1(out, bc1);
+
+    D3D12_DRED_ALLOCATION_NODE1 ex1{};
+    ex1.ObjectNameW = L"RT_Color";
+    D3D12_DRED_ALLOCATION_NODE1 ex0{};
+    ex0.ObjectNameW = L"VB_Quad";
+    ex0.pNext = &ex1;
+    D3D12_DRED_ALLOCATION_NODE1 fr0{};
+    fr0.ObjectNameW = L"Staging_Old";
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 pf1{};
+    pf1.PageFaultVA = 0x0000000100042000ull;
+    pf1.pHeadExistingAllocationNode = &ex0;
+    pf1.pHeadRecentFreedAllocationNode = &fr0;
+    ParseDredPageFault1(out, pf1);
+
+    return out.dredNodeCount == 2u && out.dredBreadcrumbs == 2u && out.dredTotalOps == 5u &&
+           out.dredCompletedOps == 3u &&
+           out.dredLastOp == static_cast<u32>(D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED) &&
+           strcmp(out.dredLastCommandList, "NovaD3D12CmdList_1") == 0 &&
+           out.faultAddress == 0x0000000100042000ull && out.dredExistingAllocNodes == 2u &&
+           out.dredFreedAllocNodes == 1u;
+}
 #endif
 
 void D3D12Device::Poll() noexcept {
@@ -337,6 +598,7 @@ void D3D12Device::Impl::Release(Native& n) {
         }
     }
     n = {};
+    n.slotState = 2u;
 }
 void D3D12Device::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
     if (!m_impl || (kind != ResourceKind::Texture && kind != ResourceKind::Buffer &&
@@ -410,11 +672,17 @@ Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3
     return Status(hr, "CreatePlacedResource");
 }
 Result<BufferHandle> D3D12Device::CreateBuffer(const BufferDesc& d) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return Result<BufferHandle>::Failure(ready.GetError());
+    if (d.size == 0u || d.size > (UINT64_MAX - 255ull))
+        return Fail<BufferHandle>("invalid buffer size", ErrorCode::InvalidArgument);
     auto h = DeviceBase::CreateBuffer(d);
     if (h.IsErr())
         return h;
     auto* n = m_impl->Find(ResourceKind::Buffer, h.Value().value, true);
     if (n) {
+        n->logicalBytes = d.size;
         n->bytes = Align(d.size, 256);
         n->shadow = static_cast<u8*>(m_allocator.AllocateRaw(n->bytes, 16));
         if (n->shadow) {
@@ -425,19 +693,28 @@ Result<BufferHandle> D3D12Device::CreateBuffer(const BufferDesc& d) {
             auto r = m_impl->Allocate(*n, bufDesc, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
             if (r.IsOk())
                 return h;
+            m_impl->Release(*n);
             (void)DestroyBuffer(h.Value());
             return Result<BufferHandle>::Failure(r.GetError());
         }
+        m_impl->Release(*n);
     }
     (void)DestroyBuffer(h.Value());
     return Fail<BufferHandle>("buffer storage unavailable", ErrorCode::OutOfMemory);
 }
 Result<void> D3D12Device::WriteBuffer(BufferHandle h, u64 offset, Span<const u8> bytes) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return ready;
     auto d = GetBufferDesc(h);
     if (d.IsErr())
         return Result<void>::Failure(d.GetError());
+    if (!bytes.Data() || bytes.Size() == 0u)
+        return Fail("empty buffer write", ErrorCode::InvalidArgument);
+    if (offset > d.Value().size || bytes.Size() > d.Value().size - offset)
+        return Fail("buffer write out of bounds", ErrorCode::OutOfCapacity);
     auto* n = m_impl->Find(ResourceKind::Buffer, h.value);
-    if (!n || !bytes.Data() || !bytes.Size() || (n->gpuWritten && (offset || bytes.Size() != d.Value().size)))
+    if (!n || (n->gpuWritten && (offset || bytes.Size() != d.Value().size)))
         return Fail("buffer requires complete refresh");
     auto r = ValidateAndTrackDirectBufferWrite(h, offset, bytes.Size());
     if (r.IsErr())
@@ -448,6 +725,9 @@ Result<void> D3D12Device::WriteBuffer(BufferHandle h, u64 offset, Span<const u8>
     return Ok();
 }
 Result<TextureHandle> D3D12Device::CreateTexture(const TextureDesc& d) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return Result<TextureHandle>::Failure(ready.GetError());
     const auto caps = GetFormatCapabilities(d.format);
     if ((d.mipLevels == 0 && (d.extent.width > 1 || d.extent.height > 1)) ||
         (HasUsage(d.usage, TextureUsage::Sampled) && !caps.sampled) ||
@@ -488,6 +768,7 @@ Result<TextureHandle> D3D12Device::CreateTexture(const TextureDesc& d) {
                                   : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES);
     }
     if (r.IsErr()) {
+        p.Release(*n);
         (void)DestroyTexture(h.Value());
         return Result<TextureHandle>::Failure(r.GetError());
     }

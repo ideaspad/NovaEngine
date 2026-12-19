@@ -16,18 +16,31 @@ using namespace nova::rhi;
         }                                                                                                              \
     } while (0)
 
-bool LoadShader(D3D12Device& device, const char* path, ShaderStage stage, ShaderModuleHandle& out) {
+struct ShaderBytes {
+    u8 data[65536]{};
+    size_t size = 0;
+};
+
+bool ReadFileBytes(const char* path, ShaderBytes& out) {
     FILE* input = nullptr;
-    CHECK(fopen_s(&input, path, "rb") == 0 && input);
-    static char bytes[65536];
-    const size_t count = fread(bytes, 1, sizeof(bytes), input);
+    CHECK(path && fopen_s(&input, path, "rb") == 0 && input);
+    const size_t count = fread(out.data, 1, sizeof(out.data), input);
     const bool end = feof(input) != 0;
     fclose(input);
-    CHECK(end && count);
+    CHECK(end && count > 0u);
+    out.size = count;
+    return true;
+}
+
+bool LoadShader(D3D12Device& device, const char* path, ShaderStage stage, ShaderModuleHandle& out) {
+    ShaderBytes bytes{};
+    CHECK(ReadFileBytes(path, bytes));
     ShaderModuleDesc desc{};
     desc.stage = stage;
-    desc.entryPoint = stage == ShaderStage::Vertex ? "vertexMain" : "fragmentMain";
-    desc.source = StringView(bytes, count);
+    desc.entryPoint = stage == ShaderStage::Vertex ? "vertexMain"
+                      : stage == ShaderStage::Fragment ? "fragmentMain"
+                                                       : "computeMain";
+    desc.source = StringView(reinterpret_cast<const char*>(bytes.data), bytes.size);
     auto shader = device.CreateShaderModule(desc);
     CHECK(shader.IsOk());
     out = shader.Value();
@@ -155,14 +168,412 @@ bool Mesh(D3D12Device& device, AllocatorContext allocator, const char* vsPath, c
     return true;
 }
 
+// Compute DXIL dispatch (tools/shader_compiler/fixtures/compute.slang: RWStructuredBuffer<uint> at u3, space3).
+bool ComputeCheck(D3D12Device& device, const char* csPath) {
+    ShaderBytes csBytes{};
+    CHECK(ReadFileBytes(csPath, csBytes));
+    constexpr u32 kCount = 64u;
+    u32 initial[kCount]{};
+    for (u32 i = 0; i < kCount; ++i)
+        initial[i] = 1000u + i * 3u;
+    auto bufRes = device.CreateBuffer(
+        {"compute_uav", BufferUsage::Storage | BufferUsage::CopySrc | BufferUsage::CopyDst, MemoryType::GPUOnly,
+         sizeof(initial)});
+    CHECK(bufRes.IsOk());
+    const BufferHandle buf = bufRes.Value();
+    CHECK(device.WriteBuffer(buf, 0u, {reinterpret_cast<const u8*>(initial), sizeof(initial)}).IsOk());
+
+    D3D12ComputeBinding binding{};
+    binding.kind = D3D12ComputeBinding::Kind::StructuredUav;
+    binding.shaderRegister = 0u;
+    binding.registerSpace = 0u;
+    binding.buffer = buf;
+    binding.byteOffset = 0u;
+    binding.byteSize = sizeof(initial);
+    binding.structureByteStride = sizeof(u32);
+
+    D3D12ComputePassDesc pass{};
+    pass.dxilBytecode = {csBytes.data, csBytes.size};
+    pass.bindings = {&binding, 1u};
+    pass.groupCountX = kCount / 8u;
+    pass.groupCountY = 1u;
+    pass.groupCountZ = 1u;
+    pass.emitUavBarriersAfter = true;
+
+    auto execRes = device.ExecuteComputePasses({&pass, 1u});
+    if (execRes.IsErr()) {
+        printf("ComputeCheck err=%.*s hr=0x%08x\n", static_cast<int>(execRes.GetError().message.Size()),
+               execRes.GetError().message.Data(), execRes.GetError().position);
+    }
+    CHECK(execRes.IsOk());
+
+    u32 readback[kCount]{};
+    CHECK(device.ReadbackBuffer(buf, 0u, {reinterpret_cast<u8*>(readback), sizeof(readback)}).IsOk());
+    for (u32 i = 0; i < kCount; ++i) {
+        if (readback[i] != initial[i] + 1u) {
+            printf("compute mismatch [%u] actual=%u expected=%u\n", i, readback[i], initial[i] + 1u);
+            return false;
+        }
+    }
+    CHECK(device.DestroyBuffer(buf).IsOk());
+    printf("compute DXIL 64/64 elements verified\n");
+    return true;
+}
+
+// Dimension 3 (non-fatal failures): OOB upload rejection, bad DXIL & invalid PSO rejection with ZERO D3D12 errors.
+bool ExerciseInvalidInputsAndOob(D3D12Device& device, const char* vsPath, const char* psPath, const char* csPath) {
+    // 1. OOB buffer creation & WriteBuffer rejection + preservation of prior valid bytes.
+    CHECK(device.CreateBuffer({"zero", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 0u}).IsErr());
+    CHECK(device.CreateBuffer({"overflow", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU,
+                               UINT64_MAX})
+              .IsErr());
+
+    auto bufRes = device.CreateBuffer(
+        {"oob_buf", BufferUsage::Storage | BufferUsage::CopySrc | BufferUsage::CopyDst, MemoryType::CPUToGPU, 64u});
+    CHECK(bufRes.IsOk());
+    const BufferHandle buf = bufRes.Value();
+    u8 pattern[64]{};
+    for (u32 i = 0; i < 64u; ++i)
+        pattern[i] = static_cast<u8>(0xA0u + (i & 0x3Fu));
+    CHECK(device.WriteBuffer(buf, 0u, {pattern, sizeof(pattern)}).IsOk());
+
+    // OOB writes: exact overflow, start past end, wraparound offset+size, empty write.
+    const u8 badByte[8]{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    CHECK(device.WriteBuffer(buf, 60u, {badByte, 8u}).IsErr());
+    CHECK(device.WriteBuffer(buf, 64u, {badByte, 1u}).IsErr());
+    CHECK(device.WriteBuffer(buf, 128u, {badByte, 4u}).IsErr());
+    CHECK(device.WriteBuffer(buf, UINT64_MAX - 4u, {badByte, 8u}).IsErr());
+    CHECK(device.WriteBuffer(buf, 0u, {nullptr, 0u}).IsErr());
+
+    // OOB ReadbackBuffer rejection.
+    u8 rbOut[64]{};
+    CHECK(device.ReadbackBuffer(buf, 60u, {rbOut, 8u}).IsErr());
+    CHECK(device.ReadbackBuffer(buf, 64u, {rbOut, 4u}).IsErr());
+
+    // Verify original valid 64 bytes survived untouched on GPU!
+    CHECK(device.ReadbackBuffer(buf, 0u, {rbOut, sizeof(rbOut)}).IsOk());
+    CHECK(memcmp(rbOut, pattern, sizeof(pattern)) == 0);
+
+    // 2. Corrupt / malformed DXIL shader rejection (ZERO Debug Layer errors!).
+    const char garbage[64]{"NOT_DXBC_GARBAGE_PAYLOAD_0123456789"};
+    ShaderModuleDesc badShader{};
+    badShader.stage = ShaderStage::Vertex;
+    badShader.entryPoint = "vertexMain";
+    badShader.source = StringView(garbage, sizeof(garbage));
+    CHECK(device.CreateShaderModule(badShader).IsErr());
+
+    u8 fakeDxbc[64]{};
+    memcpy(fakeDxbc, "DXBC", 4u);
+    badShader.source = StringView(reinterpret_cast<const char*>(fakeDxbc), sizeof(fakeDxbc));
+    CHECK(device.CreateShaderModule(badShader).IsErr());
+
+    // Truncated DXBC header.
+    badShader.source = StringView(reinterpret_cast<const char*>(fakeDxbc), 16u);
+    CHECK(device.CreateShaderModule(badShader).IsErr());
+
+    // Stage mismatch and bad PSO tests when real DXIL shaders are provided.
+    if (vsPath && psPath) {
+        ShaderBytes vsBytes{}, psBytes{};
+        CHECK(ReadFileBytes(vsPath, vsBytes));
+        CHECK(ReadFileBytes(psPath, psBytes));
+
+        // Corrupt DXBC container size field (offset 24).
+        ShaderBytes corruptSize = vsBytes;
+        corruptSize.data[24] ^= 0xFFu;
+        badShader.stage = ShaderStage::Vertex;
+        badShader.source = StringView(reinterpret_cast<const char*>(corruptSize.data), corruptSize.size);
+        CHECK(device.CreateShaderModule(badShader).IsErr());
+
+        // Stage mismatch: PS bytecode passed as Vertex, VS bytecode passed as Fragment/Compute.
+        badShader.stage = ShaderStage::Vertex;
+        badShader.source = StringView(reinterpret_cast<const char*>(psBytes.data), psBytes.size);
+        CHECK(device.CreateShaderModule(badShader).IsErr());
+
+        badShader.stage = ShaderStage::Fragment;
+        badShader.source = StringView(reinterpret_cast<const char*>(vsBytes.data), vsBytes.size);
+        CHECK(device.CreateShaderModule(badShader).IsErr());
+
+        badShader.stage = ShaderStage::Compute;
+        badShader.source = StringView(reinterpret_cast<const char*>(vsBytes.data), vsBytes.size);
+        CHECK(device.CreateShaderModule(badShader).IsErr());
+
+        // Load valid VS/PS + layout, then feed multiple invalid PSO descriptors.
+        ShaderModuleHandle vsMod{}, psMod{};
+        CHECK(LoadShader(device, vsPath, ShaderStage::Vertex, vsMod));
+        CHECK(LoadShader(device, psPath, ShaderStage::Fragment, psMod));
+        const BindingLayoutEntry texLayout[]{{0, BindingType::SampledTexture, ShaderStage::Fragment},
+                                             {1, BindingType::Sampler, ShaderStage::Fragment}};
+        const BindingLayoutEntry cbLayout[]{{0, BindingType::UniformBuffer, ShaderStage::Vertex}};
+        auto l0 = device.CreateBindGroupLayout({"bad_pso_l0", 0, {texLayout, 2}});
+        auto l1 = device.CreateBindGroupLayout({"bad_pso_l1", 1, {cbLayout, 1}});
+        CHECK(l0.IsOk() && l1.IsOk());
+        const BindGroupLayoutHandle layouts[]{l0.Value(), l1.Value()};
+        auto pl = device.CreatePipelineLayout({"bad_pso_pl", {layouts, 2}});
+        CHECK(pl.IsOk());
+
+        const VertexBufferLayout vb{0, 20, false};
+        const VertexAttribute goodAttrs[]{
+            {0, 0, VertexFormat::Float32x2, 0}, {1, 0, VertexFormat::Uint8x4, 8}, {2, 0, VertexFormat::Float32x2, 12}};
+        const ColorTargetState goodTarget{Format::RGBA8Unorm};
+
+        const size_t psoCountBefore = device.LiveRenderPipelineCount();
+
+        // Bad PSO A: unsupported MSAA sampleCount=4.
+        RenderPipelineDesc pso{};
+        pso.layout = pl.Value();
+        pso.vertexShader = vsMod;
+        pso.fragmentShader = psMod;
+        pso.vertexLayout = {{&vb, 1}, {goodAttrs, 3}};
+        pso.colorTargets = {&goodTarget, 1};
+        pso.sampleCount = 4u;
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO B: no color targets and no depth format.
+        pso.sampleCount = 1u;
+        pso.colorTargets = {};
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO C: stencilEnabled without stencil format.
+        pso.colorTargets = {&goodTarget, 1};
+        pso.depthStencil.format = Format::D32Float;
+        pso.depthStencil.stencilEnabled = true;
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO D: depthWriteEnabled without depth format.
+        pso.depthStencil.format = Format::Undefined;
+        pso.depthStencil.stencilEnabled = false;
+        pso.depthStencil.depthWriteEnabled = true;
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO E: attribute references undeclared bufferSlot=5.
+        pso.depthStencil.depthWriteEnabled = false;
+        const VertexAttribute badSlotAttr[]{{0, 5, VertexFormat::Float32x2, 0}};
+        pso.vertexLayout = {{&vb, 1}, {badSlotAttr, 1}};
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO F: duplicate attribute location=0.
+        const VertexAttribute dupLocAttrs[]{{0, 0, VertexFormat::Float32x2, 0}, {0, 0, VertexFormat::Float32x2, 8}};
+        pso.vertexLayout = {{&vb, 1}, {dupLocAttrs, 2}};
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO G: depth format passed as color target.
+        pso.vertexLayout = {{&vb, 1}, {goodAttrs, 3}};
+        const ColorTargetState depthAsColor{Format::D32Float};
+        pso.colorTargets = {&depthAsColor, 1};
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        // Bad PSO H: non-blendable R32Uint format with blend enabled.
+        ColorTargetState nonBlendable{Format::R32Uint};
+        nonBlendable.blend.enabled = true;
+        pso.colorTargets = {&nonBlendable, 1};
+        CHECK(device.CreateRenderPipeline(pso).IsErr());
+
+        CHECK(device.LiveRenderPipelineCount() == psoCountBefore);
+
+        CHECK(device.DestroyPipelineLayout(pl.Value()).IsOk());
+        CHECK(device.DestroyBindGroupLayout(l0.Value()).IsOk() && device.DestroyBindGroupLayout(l1.Value()).IsOk());
+        CHECK(device.DestroyShaderModule(vsMod).IsOk() && device.DestroyShaderModule(psMod).IsOk());
+    }
+
+    // 3. Invalid compute passes: bad DXIL + OOB compute binding + misaligned CBV/Raw/Structured.
+    {
+        D3D12ComputeBinding b{};
+        b.kind = D3D12ComputeBinding::Kind::StructuredUav;
+        b.buffer = buf;
+        b.byteOffset = 0u;
+        b.byteSize = 64u;
+        b.structureByteStride = 4u;
+
+        D3D12ComputePassDesc badPass{};
+        badPass.dxilBytecode = {fakeDxbc, sizeof(fakeDxbc)};
+        badPass.bindings = {&b, 1u};
+        badPass.groupCountX = 1u;
+        CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+
+        if (csPath) {
+            ShaderBytes csBytes{};
+            CHECK(ReadFileBytes(csPath, csBytes));
+            badPass.dxilBytecode = {csBytes.data, csBytes.size};
+
+            // OOB compute binding (offset 32, size 64 > 64-byte logical buffer!).
+            b.byteOffset = 32u;
+            b.byteSize = 64u;
+            CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+
+            // Offset beyond logical buffer with byteSize=0.
+            b.byteOffset = 128u;
+            b.byteSize = 0u;
+            CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+
+            // Misaligned StructuredUav stride.
+            b.byteOffset = 2u;
+            b.byteSize = 8u;
+            b.structureByteStride = 4u;
+            CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+
+            // Dispatch groupCountX == 0 rejected.
+            b.byteOffset = 0u;
+            b.byteSize = 64u;
+            badPass.groupCountX = 0u;
+            CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+        }
+    }
+
+    CHECK(device.DestroyBuffer(buf).IsOk());
+    printf("oob upload + corrupt DXIL + bad PSO rejection verified (0 D3D12 errors)\n");
+    return true;
+}
+
+// Dimension 2 (Boundary): 0x0 minimize, rapid DPI/resize storm, max in-flight frame saturation.
+bool ExerciseBoundaryResizeAndInFlight(HWND window, D3D12Surface& surface, D3D12Device& device,
+                                       D3D12Diagnostics& diagnostics, SwapchainHandle h, AllocatorContext allocator) {
+    CHECK(diagnostics.dpi >= 96u);
+    CHECK(surface.Dpi() >= 96u);
+
+    // 1. 0x0 minimize boundary (real 0x0 client area -> Minimized state -> Acquire & Reconfigure(0,0) fail cleanly).
+    CHECK(SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(surface.Extent().width == 0u && surface.Extent().height == 0u);
+    CHECK(surface.State() == SurfaceState::Minimized);
+    auto minAcq = device.AcquireNextImage(h);
+    CHECK(minAcq.IsErr() && minAcq.GetError().code == ErrorCode::SurfaceLost);
+    auto minReconf = device.ReconfigureSwapchain(h, 0u, 0u);
+    CHECK(minReconf.IsErr() && minReconf.GetError().code == ErrorCode::SurfaceLost);
+
+    // Restore from 0x0 minimize to 96x64 and verify clean swapchain recovery + exact readback.
+    CHECK(SetWindowPos(window, nullptr, 0, 0, 96, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(surface.State() == SurfaceState::Active);
+    CHECK(device.ReconfigureSwapchain(h, 96u, 64u).IsOk());
+
+    // 2. Rapid DPI & odd-dimension resize storm (simulating 96/120/144/192 DPI steps + 1x1 + 257x129 + mid-acquire resize).
+    struct Dim {
+        int w;
+        int h;
+    };
+    const Dim storm[]{{120, 90}, {144, 108}, {192, 144}, {1, 1}, {63, 37}, {257, 129}, {320, 180}, {48, 32}};
+    const u32 resizesBefore = diagnostics.swapchainResizes;
+    for (size_t i = 0; i < sizeof(storm) / sizeof(storm[0]); ++i) {
+        if (i == 3u) {
+            // Mid-acquire resize: acquire at 192x144, then resize to 1x1 before present -> stale present must fail cleanly!
+            auto mid = device.AcquireNextImage(h);
+            CHECK(mid.IsOk());
+            const TextureHandle staleTex = mid.Value().texture;
+            CHECK(SetWindowPos(window, nullptr, 0, 0, storm[i].w, storm[i].h,
+                               SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            CHECK(device.ReconfigureSwapchain(h, static_cast<u32>(storm[i].w), static_cast<u32>(storm[i].h)).IsOk());
+            CHECK(device.GetTextureDesc(staleTex).IsErr());
+            continue;
+        }
+        CHECK(SetWindowPos(window, nullptr, 0, 0, storm[i].w, storm[i].h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+        CHECK(device.ReconfigureSwapchain(h, static_cast<u32>(storm[i].w), static_cast<u32>(storm[i].h)).IsOk());
+    }
+    CHECK(diagnostics.swapchainResizes >= resizesBefore + 8u);
+
+    // 3. Max in-flight frames saturation (12 consecutive submissions without WaitIdle -> wraps 8-slot Frame ring!).
+    // Each submission executes both a render pass clear (matching optimized clear value 0,0,0,1 for 0 warnings)
+    // and a distinct CopyBufferToBuffer write into a 12-slot verification buffer read back after WaitIdle.
+    TextureDesc rtDesc{};
+    rtDesc.format = Format::RGBA8Unorm;
+    rtDesc.extent = {32u, 32u, 1u};
+    rtDesc.mipLevels = 1u;
+    rtDesc.usage = TextureUsage::ColorAttachment | TextureUsage::CopySrc;
+    auto rtRes = device.CreateTexture(rtDesc);
+    CHECK(rtRes.IsOk());
+    auto rtView = device.CreateTextureView(rtRes.Value(), {});
+    CHECK(rtView.IsOk());
+
+    auto srcBufRes =
+        device.CreateBuffer({"inflight_src", BufferUsage::CopySrc | BufferUsage::CopyDst, MemoryType::CPUToGPU, 48u});
+    auto dstBufRes =
+        device.CreateBuffer({"inflight_dst", BufferUsage::CopySrc | BufferUsage::CopyDst, MemoryType::GPUOnly, 48u});
+    CHECK(srcBufRes.IsOk() && dstBufRes.IsOk());
+    u32 srcWords[12]{};
+    for (u32 k = 0; k < 12u; ++k)
+        srcWords[k] = 0x51A00000u + k;
+    CHECK(device.WriteBuffer(srcBufRes.Value(), 0u, {reinterpret_cast<const u8*>(srcWords), sizeof(srcWords)}).IsOk());
+
+    SubmissionToken tokens[12]{};
+    for (u32 k = 0; k < 12u; ++k) {
+        CommandEncoder enc;
+        CHECK(enc.Initialize(device, allocator).IsOk());
+        CHECK(enc.CopyBufferToBuffer(srcBufRes.Value(), k * sizeof(u32), dstBufRes.Value(), k * sizeof(u32),
+                                     sizeof(u32))
+                  .IsOk());
+        RenderPassColorAttachment color{};
+        color.view = rtView.Value();
+        color.clearValue = {0.0f, 0.0f, 0.0f, 1.0f};
+        RenderPassDesc rp{};
+        rp.colorAttachments = {&color, 1u};
+        CHECK(enc.BeginRenderPass(rp).IsOk());
+        CHECK(enc.EndRenderPass().IsOk());
+        auto cb = enc.Finish();
+        CHECK(cb.IsOk());
+        auto tok = device.Submit(cb.Value());
+        CHECK(tok.IsOk());
+        tokens[k] = tok.Value();
+        if (k > 0u)
+            CHECK(tokens[k].value > tokens[k - 1u].value && tokens[k].epoch == tokens[k - 1u].epoch);
+    }
+    CHECK(device.WaitIdle().IsOk());
+    for (u32 k = 0; k < 12u; ++k)
+        CHECK(device.IsComplete(tokens[k]));
+
+    u32 dstWords[12]{};
+    CHECK(device.ReadbackBuffer(dstBufRes.Value(), 0u, {reinterpret_cast<u8*>(dstWords), sizeof(dstWords)}).IsOk());
+    for (u32 k = 0; k < 12u; ++k)
+        CHECK(dstWords[k] == srcWords[k]);
+
+    u8 rtPixels[32 * 32 * 4]{};
+    CHECK(device.Readback(rtRes.Value(), {rtPixels, sizeof(rtPixels)}).IsOk());
+    CHECK(rtPixels[0] == 0u && rtPixels[1] == 0u && rtPixels[2] == 0u && rtPixels[3] == 255u);
+
+    CHECK(device.DestroyBuffer(srcBufRes.Value()).IsOk());
+    CHECK(device.DestroyBuffer(dstBufRes.Value()).IsOk());
+    CHECK(device.DestroyTextureView(rtView.Value()).IsOk());
+    CHECK(device.DestroyTexture(rtRes.Value()).IsOk());
+
+    // Restore window back to 64x64 and reconfigure cleanly.
+    CHECK(SetWindowPos(window, nullptr, 0, 0, 64, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(device.ReconfigureSwapchain(h, 64u, 64u).IsOk());
+    printf("boundary 0x0 minimize + %u rapid DPI/resizes + 12 max in-flight submits verified\n",
+           diagnostics.swapchainResizes);
+    return true;
+}
+
 struct Generation {
     SubmissionToken token;
     TextureHandle texture;
     SwapchainHandle chain;
+    BufferHandle buffer;
 };
 
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
-bool Retire(D3D12Device& device, D3D12Diagnostics& log, Generation previous, const CommandBuffer& commands) {
+bool VerifyLostStateContract(D3D12Device& device, const Generation& previous, const CommandBuffer& commands) {
+    CHECK(device.IsLost());
+    CHECK(!device.IsComplete(previous.token));
+    const auto submit = device.Submit(commands);
+    CHECK(submit.IsErr() && submit.GetError().code == ErrorCode::DeviceLost);
+    const auto acquire = device.AcquireNextImage(previous.chain);
+    CHECK(acquire.IsErr() && acquire.GetError().code == ErrorCode::DeviceLost);
+    const auto reconf = device.ReconfigureSwapchain(previous.chain, 64u, 64u);
+    CHECK(reconf.IsErr() && reconf.GetError().code == ErrorCode::DeviceLost);
+    u8 pixels[64 * 64 * 4]{};
+    const auto read = device.Readback(previous.texture, {pixels, sizeof(pixels)});
+    CHECK(read.IsErr() && read.GetError().code == ErrorCode::DeviceLost);
+    const auto wait = device.WaitIdle();
+    CHECK(wait.IsErr() && wait.GetError().code == ErrorCode::DeviceLost);
+    const auto createBuf =
+        device.CreateBuffer({"lost_buf", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 64u});
+    CHECK(createBuf.IsErr() && createBuf.GetError().code == ErrorCode::DeviceLost);
+    const u8 byte[4]{1, 2, 3, 4};
+    if (previous.buffer.IsValid()) {
+        const auto wb = device.WriteBuffer(previous.buffer, 0u, {byte, sizeof(byte)});
+        CHECK(wb.IsErr() && wb.GetError().code == ErrorCode::DeviceLost);
+    }
+    return true;
+}
+
+bool RetireByDeviceRemoved(D3D12Device& device, D3D12Diagnostics& log, Generation previous,
+                           const CommandBuffer& commands) {
     CHECK(device.WaitIdle().IsOk() && device.IsComplete(previous.token));
     CHECK(device.GetTextureDesc(previous.texture).IsOk());
     auto removed = device.RemoveLocalTestDevice();
@@ -177,24 +588,61 @@ bool Retire(D3D12Device& device, D3D12Diagnostics& log, Generation previous, con
             break;
         Sleep(1);
     } while (GetTickCount64() - start < 2000);
-    printf("removed epoch=%u reason=0x%08lx lost=%u presents=%u\n", previous.token.epoch,
+    printf("removed epoch=%u reason=0x%08lx lost=%u presents=%u dredCaptured=%u dredBcHr=0x%08lx dredPfHr=0x%08lx "
+           "dredNodes=%u dredTotalOps=%u dredCompletedOps=%u dredLastOp=%u dredCmdList=\"%s\" faultVA=0x%llx\n",
+           previous.token.epoch, static_cast<unsigned long>(log.removedReason), static_cast<unsigned>(device.IsLost()),
+           log.presents, static_cast<unsigned>(log.dredCaptured), static_cast<unsigned long>(log.dredAutoBreadcrumbsHr),
+           static_cast<unsigned long>(log.dredPageFaultHr), log.dredNodeCount, log.dredTotalOps, log.dredCompletedOps,
+           log.dredLastOp, log.dredLastCommandList, static_cast<unsigned long long>(log.faultAddress));
+    CHECK(device.IsLost() && FAILED(log.removedReason));
+    if (log.validation) {
+        // Live DRED API query must succeed (S_OK) on both auto-breadcrumbs and page fault outputs.
+        // Note: synthetic CPU-side ID3D12Device5::RemoveDevice() on Windows 10 19041 does not trigger
+        // a hardware WDDM TDR, so pHeadAutoBreadcrumbNode may legitimately be empty (0 nodes).
+        CHECK(log.dredCaptured && SUCCEEDED(log.dredAutoBreadcrumbsHr) && SUCCEEDED(log.dredPageFaultHr));
+    }
+    return VerifyLostStateContract(device, previous, commands);
+}
+
+bool RetireByDeviceReset(D3D12Device& device, D3D12Diagnostics& log, SwapchainHandle h, AllocatorContext allocator,
+                         Generation& outPrevious) {
+    auto image = device.AcquireNextImage(h);
+    CHECK(image.IsOk());
+    CommandEncoder encoder;
+    CHECK(encoder.Initialize(device, allocator).IsOk());
+    RenderPassColorAttachment color{};
+    color.view = image.Value().view;
+    color.clearValue = {0.25f, 0.5f, 0.75f, 1.0f};
+    RenderPassDesc pass{};
+    pass.colorAttachments = {&color, 1u};
+    CHECK(encoder.BeginRenderPass(pass).IsOk());
+    CHECK(encoder.EndRenderPass().IsOk());
+    auto commands = encoder.Finish();
+    CHECK(commands.IsOk());
+    auto submit = device.Submit(commands.Value());
+    CHECK(submit.IsOk());
+
+    CHECK(device.InjectLocalTestDeviceReset().IsOk());
+    const auto pres = device.Present(h, image.Value(), submit.Value());
+    CHECK(pres.IsErr() && pres.GetError().code == ErrorCode::DeviceLost);
+    CHECK(device.IsLost() && log.removedReason == DXGI_ERROR_DEVICE_RESET);
+    outPrevious = {submit.Value(), image.Value().texture, h, BufferHandle{}};
+    printf("reset epoch=%u reason=0x%08lx lost=%u presents=%u\n", submit.Value().epoch,
            static_cast<unsigned long>(log.removedReason), static_cast<unsigned>(device.IsLost()), log.presents);
-    CHECK(device.IsLost() && FAILED(log.removedReason) && !device.IsComplete(previous.token));
-    const auto submit = device.Submit(commands);
-    CHECK(submit.IsErr() && submit.GetError().code == ErrorCode::DeviceLost);
-    const auto acquire = device.AcquireNextImage(previous.chain);
-    CHECK(acquire.IsErr() && acquire.GetError().code == ErrorCode::DeviceLost);
-    u8 pixels[48 * 32 * 4]{};
-    const auto read = device.Readback(previous.texture, {pixels, sizeof(pixels)});
-    CHECK(read.IsErr() && read.GetError().code == ErrorCode::DeviceLost);
-    const auto wait = device.WaitIdle();
-    CHECK(wait.IsErr() && wait.GetError().code == ErrorCode::DeviceLost);
-    return true;
+    return VerifyLostStateContract(device, outPrevious, commands.Value());
 }
 #endif
 
-bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext allocator, bool validation, char** shaders,
-              Generation* retired = nullptr) {
+enum class RecoveryMode : u8 {
+    None = 0,
+    DeviceRemoved,
+    DeviceReset,
+};
+
+bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext allocator, bool validation,
+              const char* vsPath, const char* psPath, const char* csPath, Generation* retired = nullptr,
+              RecoveryMode mode = RecoveryMode::None) {
+    (void)mode;
     D3D12Surface surface(window);
     D3D12Device device(allocator);
     const auto open = device.Open(surface, diagnostics, validation);
@@ -204,14 +652,16 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
         return false;
     }
     CHECK(device.GetBackendType() == BackendType::D3D12 && diagnostics.bindingTier >= 2 &&
-          diagnostics.validation == validation);
+          diagnostics.validation == validation && diagnostics.suppressedMessages == 0u);
     SwapchainDesc desc{};
     desc.surface = &surface;
     desc.format = Format::RGBA8Unorm;
     desc.vsync = false;
     desc.imageCount = 1;
     CHECK(device.CreateSwapchain(desc).IsErr());
-    desc.imageCount = 2;
+    desc.imageCount = 9;
+    CHECK(device.CreateSwapchain(desc).IsErr());
+    desc.imageCount = 3;
     auto chain = device.CreateSwapchain(desc);
     CHECK(chain.IsOk());
     const auto h = chain.Value();
@@ -220,10 +670,14 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
         CHECK(!device.IsComplete(retired->token));
         CHECK(device.GetTextureDesc(retired->texture).IsErr());
         CHECK(device.AcquireNextImage(retired->chain).IsErr());
-        printf("rebuilt epoch=%u old epoch=%u stale token, texture and chain rejected\n", device.GetEpoch(),
+        if (retired->buffer.IsValid())
+            CHECK(device.GetBufferDesc(retired->buffer).IsErr());
+        printf("rebuilt epoch=%u old epoch=%u stale token, texture, buffer and chain rejected\n", device.GetEpoch(),
                retired->token.epoch);
     }
     CHECK(device.ReconfigureSwapchain(h, 0, 0).IsErr());
+    CHECK(ExerciseInvalidInputsAndOob(device, vsPath, psPath, csPath));
+
     TextureHandle old{};
     for (u32 i = 0; i < 20; ++i) {
         if (i == 8) {
@@ -262,48 +716,242 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
         CHECK(device.Present(h, image.Value(), submit.Value()).IsOk());
         CHECK(device.Present(h, image.Value(), submit.Value()).IsErr());
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
-        if (i == 19 && retired && !retired->token.IsValid()) {
-            *retired = {submit.Value(), image.Value().texture, h};
-            CHECK(Mesh(device, allocator, shaders[0], shaders[1]));
-            return Retire(device, diagnostics, *retired, commands.Value());
+        if (i == 19 && retired && mode != RecoveryMode::None) {
+            if (vsPath && psPath)
+                CHECK(Mesh(device, allocator, vsPath, psPath));
+            if (csPath)
+                CHECK(ComputeCheck(device, csPath));
+            auto canaryBuf = device.CreateBuffer(
+                {"canary", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 64u});
+            CHECK(canaryBuf.IsOk());
+            if (mode == RecoveryMode::DeviceRemoved) {
+                *retired = {submit.Value(), image.Value().texture, h, canaryBuf.Value()};
+                return RetireByDeviceRemoved(device, diagnostics, *retired, commands.Value());
+            } else {
+                Generation resetGen{};
+                const bool ok = RetireByDeviceReset(device, diagnostics, h, allocator, resetGen);
+                resetGen.buffer = canaryBuf.Value();
+                *retired = resetGen;
+                return ok;
+            }
         }
 #endif
     }
+    CHECK(ExerciseBoundaryResizeAndInFlight(window, surface, device, diagnostics, h, allocator));
+    // Verify one more clean present after boundary storm (21+ presents total!).
+    {
+        auto image = device.AcquireNextImage(h);
+        CHECK(image.IsOk());
+        CommandEncoder encoder;
+        CHECK(encoder.Initialize(device, allocator).IsOk());
+        RenderPassColorAttachment color{};
+        color.view = image.Value().view;
+        color.clearValue = {0.0f, 1.0f, 128.0f / 255.0f, 1.0f};
+        RenderPassDesc pass{};
+        pass.colorAttachments = {&color, 1u};
+        CHECK(encoder.BeginRenderPass(pass).IsOk());
+        CHECK(encoder.EndRenderPass().IsOk());
+        auto commands = encoder.Finish();
+        CHECK(commands.IsOk());
+        auto submit = device.Submit(commands.Value());
+        CHECK(submit.IsOk());
+        u8 pixels[64 * 64 * 4]{};
+        CHECK(device.Readback(image.Value().texture, {pixels, sizeof(pixels)}).IsOk());
+        CHECK(pixels[0] == 0u && pixels[1] == 255u && pixels[2] == 128u && pixels[3] == 255u);
+        CHECK(device.Present(h, image.Value(), submit.Value()).IsOk());
+    }
     CHECK(device.DestroySwapchain(h).IsOk());
-    if (shaders)
-        CHECK(Mesh(device, allocator, shaders[0], shaders[1]));
+    if (vsPath && psPath)
+        CHECK(Mesh(device, allocator, vsPath, psPath));
+    if (csPath)
+        CHECK(ComputeCheck(device, csPath));
     CHECK(device.WaitIdle().IsOk() && device.PendingDeferredCount() == 0);
-    if (retired)
+    if (retired && retired->token.IsValid())
         CHECK(!device.IsComplete(retired->token) && device.GetTextureDesc(retired->texture).IsErr());
     CHECK(!device.LiveTextureCount() && !device.LiveTextureViewCount() && !device.LiveSwapchainCount());
     return true;
 }
 
+void SortDoubles(double* values, size_t count) noexcept {
+    for (size_t i = 1; i < count; ++i) {
+        const double key = values[i];
+        size_t j = i;
+        while (j > 0u && values[j - 1u] > key) {
+            values[j] = values[j - 1u];
+            --j;
+        }
+        values[j] = key;
+    }
+}
+
+struct PerfMetrics {
+    double minMs = 0.0;
+    double p50Ms = 0.0;
+    double p95Ms = 0.0;
+    double p99Ms = 0.0;
+    double maxMs = 0.0;
+    double meanMs = 0.0;
+};
+
+bool MeasurePresentPerf(HWND window, AllocatorContext allocator, bool validation, PerfMetrics& out) {
+    CHECK(SetWindowPos(window, nullptr, 0, 0, 128, 128, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    D3D12Surface surface(window);
+    D3D12Diagnostics diag{};
+    {
+        D3D12Device device(allocator);
+        auto open = device.Open(surface, diag, validation);
+        CHECK(open.IsOk());
+        SwapchainDesc desc{};
+        desc.surface = &surface;
+        desc.format = Format::RGBA8Unorm;
+        desc.imageCount = 3u;
+        desc.vsync = false;
+        auto chain = device.CreateSwapchain(desc);
+        CHECK(chain.IsOk());
+        const SwapchainHandle h = chain.Value();
+
+        LARGE_INTEGER freq{};
+        CHECK(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0);
+        const double msScale = 1000.0 / static_cast<double>(freq.QuadPart);
+
+        constexpr u32 kWarmup = 10u;
+        constexpr u32 kSamples = 50u;
+        double samples[kSamples]{};
+        double sum = 0.0;
+        for (u32 i = 0; i < kWarmup + kSamples; ++i) {
+            LARGE_INTEGER t0{}, t1{};
+            QueryPerformanceCounter(&t0);
+            auto img = device.AcquireNextImage(h);
+            CHECK(img.IsOk());
+            CommandEncoder enc;
+            CHECK(enc.Initialize(device, allocator).IsOk());
+            RenderPassColorAttachment color{};
+            color.view = img.Value().view;
+            color.clearValue = {0.1f, 0.2f, 0.3f, 1.0f};
+            RenderPassDesc pass{};
+            pass.colorAttachments = {&color, 1u};
+            CHECK(enc.BeginRenderPass(pass).IsOk());
+            CHECK(enc.EndRenderPass().IsOk());
+            auto cb = enc.Finish();
+            CHECK(cb.IsOk());
+            auto tok = device.Submit(cb.Value());
+            CHECK(tok.IsOk());
+            CHECK(device.Present(h, img.Value(), tok.Value()).IsOk());
+            QueryPerformanceCounter(&t1);
+            if (i >= kWarmup) {
+                const double dt = static_cast<double>(t1.QuadPart - t0.QuadPart) * msScale;
+                samples[i - kWarmup] = dt;
+                sum += dt;
+            }
+        }
+        CHECK(device.DestroySwapchain(h).IsOk());
+        CHECK(device.WaitIdle().IsOk());
+        SortDoubles(samples, kSamples);
+        out.minMs = samples[0];
+        out.p50Ms = samples[kSamples / 2u];
+        out.p95Ms = samples[(kSamples * 95u) / 100u];
+        out.p99Ms = samples[(kSamples * 99u) / 100u];
+        out.maxMs = samples[kSamples - 1u];
+        out.meanMs = sum / static_cast<double>(kSamples);
+    }
+    CHECK(diag.errors == 0u && diag.warnings == 0u && diag.liveLeaks == 0u && diag.allocations == 0u &&
+          diag.memoryBlocks == 0u);
+    printf("PERF validation=%u frames=50 min=%.3fms p50=%.3fms p95=%.3fms p99=%.3fms max=%.3fms mean=%.3fms "
+           "errors=%u warnings=%u liveLeaks=%u\n",
+           static_cast<unsigned>(validation), out.minMs, out.p50Ms, out.p95Ms, out.p99Ms, out.maxMs, out.meanMs,
+           diag.errors, diag.warnings, diag.liveLeaks);
+    return true;
+}
+
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
-bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator& alloc, char** shaders) {
-    Generation retired{};
-    D3D12Diagnostics old{};
-    CHECK(Exercise(window, old, alloc.Context(), false, shaders, &retired));
-    // Exercise has returned, releasing every old device reference before reopening on the same HWND.
-    CHECK(retired.token.IsValid() && FAILED(old.removedReason) && old.presents == 20);
-    CHECK(!old.errors && !old.warnings && !old.allocations && !old.memoryBlocks);
+bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator& alloc, bool validation,
+              const char* vsPath, const char* psPath, const char* csPath) {
+    // Phase 0: Verify DRED breadcrumb & page-fault linked-list parser against multi-node D3D12 DRED v1 structs.
+    D3D12Diagnostics parserDiag{};
+    CHECK(D3D12Device::SelfTestDredParser(parserDiag));
+    printf("dred_parser_selftest nodes=%u totalOps=%u completedOps=%u lastOp=%u cmdList=\"%s\" faultVA=0x%llx "
+           "existingAllocs=%u freedAllocs=%u\n",
+           parserDiag.dredNodeCount, parserDiag.dredTotalOps, parserDiag.dredCompletedOps, parserDiag.dredLastOp,
+           parserDiag.dredLastCommandList, static_cast<unsigned long long>(parserDiag.faultAddress),
+           parserDiag.dredExistingAllocNodes, parserDiag.dredFreedAllocNodes);
+
+    // Phase 1: DXGI_ERROR_DEVICE_REMOVED (real ID3D12Device5::RemoveDevice) + live DRED API readback + full rebuild.
+    Generation retiredRemoved{};
+    D3D12Diagnostics removedDiag{};
+    CHECK(Exercise(window, removedDiag, alloc.Context(), validation, vsPath, psPath, csPath, &retiredRemoved,
+                   RecoveryMode::DeviceRemoved));
+    CHECK(retiredRemoved.token.IsValid() && FAILED(removedDiag.removedReason) && removedDiag.presents == 20u);
+    CHECK(!removedDiag.errors && !removedDiag.warnings && !removedDiag.liveLeaks && !removedDiag.allocations &&
+          !removedDiag.memoryBlocks);
     CHECK(!alloc.ActiveBlocks() && !alloc.ActiveBytes());
+    CHECK(removedDiag.suppressedMessages == 0u);
+    if (validation) {
+        CHECK(removedDiag.dredCaptured && SUCCEEDED(removedDiag.dredAutoBreadcrumbsHr) &&
+              SUCCEEDED(removedDiag.dredPageFaultHr));
+    }
+    printf("phase1_removed_teardown errors=%u warnings=%u liveLeaks=%u allocs=%u heaps=%u cpuBytes=%llu\n",
+           removedDiag.errors, removedDiag.warnings, removedDiag.liveLeaks, removedDiag.allocations,
+           removedDiag.memoryBlocks, static_cast<unsigned long long>(alloc.ActiveBytes()));
+
+    // Phase 2: Full rebuild on same HWND -> verify first frame + DXGI_ERROR_DEVICE_RESET on Present().
     CHECK(SetWindowPos(window, nullptr, 0, 0, 64, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
-    CHECK(Exercise(window, log, alloc.Context(), false, shaders, &retired));
-    CHECK(!log.removedReason && strcmp(old.adapter, log.adapter) == 0);
+    Generation retiredReset = retiredRemoved;
+    D3D12Diagnostics resetDiag{};
+    CHECK(Exercise(window, resetDiag, alloc.Context(), validation, vsPath, psPath, csPath, &retiredReset,
+                   RecoveryMode::DeviceReset));
+    CHECK(retiredReset.token.IsValid() && resetDiag.removedReason == DXGI_ERROR_DEVICE_RESET &&
+          resetDiag.presents == 20u);
+    CHECK(!resetDiag.errors && !resetDiag.warnings && !resetDiag.liveLeaks && !resetDiag.allocations &&
+          !resetDiag.memoryBlocks);
+    CHECK(!alloc.ActiveBlocks() && !alloc.ActiveBytes());
+    CHECK(resetDiag.suppressedMessages == 0u);
+    printf("phase2_reset_teardown errors=%u warnings=%u liveLeaks=%u allocs=%u heaps=%u cpuBytes=%llu\n",
+           resetDiag.errors, resetDiag.warnings, resetDiag.liveLeaks, resetDiag.allocations, resetDiag.memoryBlocks,
+           static_cast<unsigned long long>(alloc.ActiveBytes()));
+
+    // Phase 3: Full rebuild after DXGI_ERROR_DEVICE_RESET -> 21 presents + boundary + mesh 256/256 + compute 64/64!
+    CHECK(SetWindowPos(window, nullptr, 0, 0, 64, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(Exercise(window, log, alloc.Context(), validation, vsPath, psPath, csPath, &retiredReset,
+                   RecoveryMode::None));
+    CHECK(!log.removedReason && strcmp(removedDiag.adapter, log.adapter) == 0);
+    CHECK(!log.errors && !log.warnings && !log.liveLeaks && !log.suppressedMessages);
+    CHECK(!log.allocations && !log.memoryBlocks && !alloc.ActiveBlocks() && !alloc.ActiveBytes());
     return true;
 }
 #endif
 } // namespace
 
 int main(int argc, char** argv) {
+    bool validation = false;
+    bool runPerf = false;
+    bool removeLocalDevice = false;
+    const char* vsPath = nullptr;
+    const char* psPath = nullptr;
+    const char* csPath = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--validation") == 0) {
+            validation = true;
+        } else if (strcmp(argv[i], "--perf") == 0) {
+            runPerf = true;
+        } else if (strcmp(argv[i], "--remove-local-device") == 0) {
+            removeLocalDevice = true;
+        } else if (strcmp(argv[i], "--compute") == 0 && i + 1 < argc) {
+            csPath = argv[++i];
+        } else if (!vsPath) {
+            vsPath = argv[i];
+        } else if (!psPath) {
+            psPath = argv[i];
+        } else {
+            return 2;
+        }
+    }
+    if ((vsPath != nullptr) != (psPath != nullptr))
+        return 2;
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
-    if (argc != 4 || strcmp(argv[1], "--remove-local-device") != 0)
+    if (!removeLocalDevice || !vsPath || !psPath)
         return 2;
 #else
-    const bool validation = argc >= 2 && strcmp(argv[1], "--validation") == 0;
-    const int first = validation ? 2 : 1;
-    if (argc != first && argc != first + 2)
+    if (removeLocalDevice)
         return 2;
 #endif
     HWND window = CreateWindowExW(0, L"STATIC", L"Nova D3D12 test", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr,
@@ -313,18 +961,30 @@ int main(int argc, char** argv) {
     nova::rhi::test::TestAllocator alloc;
     nova::rhi::D3D12Diagnostics log{};
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
-    const bool ok = Recovery(window, log, alloc, argv + 2);
+    bool ok = Recovery(window, log, alloc, validation, vsPath, psPath, csPath);
 #else
-    const bool ok = Exercise(window, log, alloc.Context(), validation, argc == first ? nullptr : argv + first);
+    bool ok = Exercise(window, log, alloc.Context(), validation, vsPath, psPath, csPath);
 #endif
+    if (ok && runPerf) {
+        PerfMetrics offPerf{}, onPerf{};
+        ok = MeasurePresentPerf(window, alloc.Context(), false, offPerf) &&
+             MeasurePresentPerf(window, alloc.Context(), true, onPerf);
+        if (ok) {
+            const double deltaP50 = onPerf.p50Ms - offPerf.p50Ms;
+            const double ratioP50 = offPerf.p50Ms > 0.0001 ? (onPerf.p50Ms / offPerf.p50Ms) : 0.0;
+            printf("PERF_OVERHEAD p50_off=%.3fms p50_on=%.3fms delta=%.3fms ratio=%.2fx\n", offPerf.p50Ms,
+                   onPerf.p50Ms, deltaP50, ratioP50);
+        }
+    }
     DestroyWindow(window);
-    printf("adapter=%s tier=%u validation=%u presents=%u waits=%llu errors=%u warnings=%u allocations=%u heaps=%u "
-           "cpuBytes=%llu\n",
-           log.adapter, log.bindingTier, static_cast<unsigned>(log.validation), log.presents,
-           static_cast<unsigned long long>(log.fenceWaits), log.errors, log.warnings, log.allocations, log.memoryBlocks,
+    printf("adapter=%s tier=%u validation=%u presents=%u resizes=%u dpi=%u waits=%llu errors=%u warnings=%u "
+           "liveLeaks=%u suppressed=%u allocations=%u heaps=%u cpuBytes=%llu\n",
+           log.adapter, log.bindingTier, static_cast<unsigned>(log.validation), log.presents, log.swapchainResizes,
+           log.dpi, static_cast<unsigned long long>(log.fenceWaits), log.errors, log.warnings, log.liveLeaks,
+           log.suppressedMessages, log.allocations, log.memoryBlocks,
            static_cast<unsigned long long>(alloc.ActiveBytes()));
-    return ok && log.presents == 20 && !log.errors && !log.warnings && !log.allocations && !log.memoryBlocks &&
-                   !alloc.ActiveBlocks()
+    return ok && log.presents >= 20u && !log.errors && !log.warnings && !log.liveLeaks && !log.suppressedMessages &&
+                   !log.allocations && !log.memoryBlocks && !alloc.ActiveBlocks()
                ? 0
                : 1;
 }

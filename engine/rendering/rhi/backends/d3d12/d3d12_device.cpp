@@ -103,6 +103,8 @@ struct Native {
     D3D12_RESOURCE_STATES candidate = D3D12_RESOURCE_STATE_COMMON;
     u8* shadow = nullptr;
     u64 bytes = 0;
+    u64 logicalBytes = 0;
+    u8 slotState = 0; // 0 = empty, 1 = occupied, 2 = tombstone
     bool backbuffer = false;
     bool gpuWritten = false;
     bool candidateWrite = false;
@@ -132,6 +134,100 @@ D3D12_RESOURCE_DESC BufferResource(u64 size) {
 constexpr u64 Align(u64 value, u64 alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
+u32 ReadU32LE(const u8* ptr) noexcept {
+    u32 v = 0;
+    memcpy(&v, ptr, sizeof(v));
+    return v;
+}
+bool ValidateDxilContainer(Span<const u8> data, ShaderStage expectedStage, const char*& outReason) noexcept {
+    if (!data.Data() || data.Size() < 36u) {
+        outReason = "DXIL payload too small";
+        return false;
+    }
+    if (memcmp(data.Data(), "DXBC", 4u) != 0) {
+        outReason = "missing DXBC container magic";
+        return false;
+    }
+    const u64 totalSize = data.Size();
+    const u32 containerSize = ReadU32LE(data.Data() + 24u);
+    const u32 partCount = ReadU32LE(data.Data() + 28u);
+    if (containerSize != totalSize || partCount == 0u || partCount > 64u) {
+        outReason = "invalid DXBC container size or part count";
+        return false;
+    }
+    const u64 tableEnd = 32ull + static_cast<u64>(partCount) * 4ull;
+    if (tableEnd > totalSize) {
+        outReason = "truncated DXBC part table";
+        return false;
+    }
+    u32 expectedPtype = UINT32_MAX;
+    if (expectedStage == ShaderStage::Fragment)
+        expectedPtype = 0u;
+    else if (expectedStage == ShaderStage::Vertex)
+        expectedPtype = 1u;
+    else if (expectedStage == ShaderStage::Compute)
+        expectedPtype = 5u;
+    else {
+        outReason = "unsupported shader stage for DXIL";
+        return false;
+    }
+    bool foundDxil = false;
+    for (u32 i = 0u; i < partCount; ++i) {
+        const u32 partOffset = ReadU32LE(data.Data() + 32u + static_cast<size_t>(i) * 4u);
+        if (partOffset < tableEnd || partOffset > totalSize || totalSize - partOffset < 8ull) {
+            outReason = "corrupt DXBC part offset";
+            return false;
+        }
+        const u32 partSize = ReadU32LE(data.Data() + partOffset + 4u);
+        if (partSize > totalSize - (static_cast<u64>(partOffset) + 8ull)) {
+            outReason = "corrupt DXBC part length";
+            return false;
+        }
+        if (memcmp(data.Data() + partOffset, "DXIL", 4u) == 0) {
+            if (partSize < 24u) {
+                outReason = "truncated DXIL program header";
+                return false;
+            }
+            const u8* hdr = data.Data() + partOffset + 8u;
+            const u32 programVersion = ReadU32LE(hdr + 0u);
+            const u32 sizeInU32 = ReadU32LE(hdr + 4u);
+            const u32 dxilMagic = ReadU32LE(hdr + 8u);
+            const u32 bitcodeOffset = ReadU32LE(hdr + 16u);
+            const u32 bitcodeSize = ReadU32LE(hdr + 20u);
+            if (dxilMagic != 0x4C495844u || static_cast<u64>(sizeInU32) * 4ull > partSize) {
+                outReason = "invalid DXIL program magic or length";
+                return false;
+            }
+            if (bitcodeOffset > partSize - 8u || bitcodeSize < 4u ||
+                bitcodeSize > (partSize - 8u) - bitcodeOffset) {
+                outReason = "invalid DXIL bitcode range";
+                return false;
+            }
+            const u8* bc = hdr + 8u + bitcodeOffset;
+            if (bc[0] != 'B' || bc[1] != 'C' || bc[2] != 0xC0u || bc[3] != 0xDEu) {
+                outReason = "invalid DXIL LLVM bitcode magic";
+                return false;
+            }
+            const u32 major = (programVersion >> 4u) & 0xFu;
+            const u32 ptype = (programVersion >> 16u) & 0xFFFFu;
+            if (major < 6u) {
+                outReason = "DXIL requires Shader Model 6.0+";
+                return false;
+            }
+            if (ptype != expectedPtype) {
+                outReason = "DXIL shader stage mismatch";
+                return false;
+            }
+            foundDxil = true;
+        }
+    }
+    if (!foundDxil) {
+        outReason = "missing DXIL bytecode chunk";
+        return false;
+    }
+    outReason = "";
+    return true;
+}
 } // namespace
 
 Extent2D D3D12Surface::Extent() const noexcept {
@@ -146,6 +242,22 @@ SurfaceState D3D12Surface::State() const noexcept {
     const auto extent = Extent();
     return IsIconic(static_cast<HWND>(m_window)) || !extent.width || !extent.height ? SurfaceState::Minimized
                                                                                     : SurfaceState::Active;
+}
+u32 D3D12Surface::Dpi() const noexcept {
+    const HWND hwnd = static_cast<HWND>(m_window);
+    if (!IsWindow(hwnd))
+        return 96u;
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        const auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
+        if (fn) {
+            const UINT dpi = fn(hwnd);
+            if (dpi > 0u)
+                return static_cast<u32>(dpi);
+        }
+    }
+    return 96u;
 }
 
 struct D3D12Device::Impl {
@@ -169,6 +281,10 @@ struct D3D12Device::Impl {
     bool changing = false;
     bool obsolete = false;
     bool vsync = true;
+    HRESULT lastFatalHr = S_OK;
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+    HRESULT injectPresentHr = S_OK;
+#endif
     HeapBlock blocks[kHeaps]{};
     Frame frames[kFrames]{};
     struct Signal {
@@ -178,19 +294,30 @@ struct D3D12Device::Impl {
     Signal signals[kFrames]{};
     Native objects[kSlots]{};
     // Full raw handles keep deferred generations separate from newly reused slots.
+    // Tombstones prevent duplicate insertion while preserving O(1) average lookup.
     Native* Find(ResourceKind kind, u64 raw, bool create = false) {
         if (!raw)
             return nullptr;
-        u32 pos = static_cast<u32>((raw ^ (raw >> 24) ^ (u64(kind) * 2654435761u)) % kSlots);
+        const u32 pos = static_cast<u32>((raw ^ (raw >> 24) ^ (u64(kind) * 2654435761u)) % kSlots);
+        Native* firstFree = nullptr;
         for (u32 i = 0; i < kSlots; ++i) {
             auto& n = objects[(pos + i) % kSlots];
-            if (n.raw == raw && n.kind == kind)
-                return &n;
-            if (!n.raw && create) {
-                n.kind = kind;
-                n.raw = raw;
-                return &n;
+            if (n.slotState == 1u) {
+                if (n.raw == raw && n.kind == kind)
+                    return &n;
+                continue;
             }
+            if (!firstFree)
+                firstFree = &n;
+            if (n.slotState == 0u)
+                break;
+        }
+        if (create && firstFree) {
+            *firstFree = {};
+            firstFree->slotState = 1u;
+            firstFree->kind = kind;
+            firstFree->raw = raw;
+            return firstFree;
         }
         return nullptr;
     }
@@ -202,7 +329,9 @@ struct D3D12Device::Impl {
     void Release(Native& n);
     Result<void> Init(bool validation);
     Result<void> Status(HRESULT hr, const char* origin);
+    void ReadDredDiagnostics() noexcept;
     void Audit();
+    void AuditLiveObjects() noexcept;
     Result<void> Wait(u64 value);
     Result<void> Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3D12_HEAP_FLAGS flags);
     Result<void> Begin(Frame& frame, u64 bytes);

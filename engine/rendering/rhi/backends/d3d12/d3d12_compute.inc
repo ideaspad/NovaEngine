@@ -6,10 +6,12 @@ namespace {
     return off <= cap && len <= cap - off;
 }
 
-[[nodiscard]] Result<void> CreateComputeView(ID3D12Device* dev, const D3D12ComputeBinding& b, const Native& n,
-                                             D3D12_CPU_DESCRIPTOR_HANDLE cpu) noexcept {
-    const u64 resolvedSize = b.byteSize == 0u ? (n.bytes - b.byteOffset) : b.byteSize;
-    if (!CheckComputeRangeU64(n.bytes, b.byteOffset, resolvedSize) || resolvedSize == 0u)
+[[nodiscard]] Result<void> ValidateComputeBinding(const D3D12ComputeBinding& b, const Native& n) noexcept {
+    const u64 logicalCap = n.logicalBytes ? n.logicalBytes : n.bytes;
+    if (b.byteOffset > logicalCap)
+        return Fail("compute binding offset out of bounds", ErrorCode::OutOfCapacity);
+    const u64 resolvedSize = b.byteSize == 0u ? (logicalCap - b.byteOffset) : b.byteSize;
+    if (!CheckComputeRangeU64(logicalCap, b.byteOffset, resolvedSize) || resolvedSize == 0u)
         return Fail("compute binding range out of bounds", ErrorCode::OutOfCapacity);
 
     switch (b.kind) {
@@ -19,6 +21,36 @@ namespace {
             const u64 aligned = Align(resolvedSize, 256u);
             if (aligned > 65536u || !CheckComputeRangeU64(n.bytes, b.byteOffset, aligned))
                 return Fail("CBV size out of bounds", ErrorCode::OutOfCapacity);
+            return Ok();
+        }
+        case D3D12ComputeBinding::Kind::RawSrv:
+        case D3D12ComputeBinding::Kind::RawUav: {
+            if ((b.byteOffset % 4u) != 0u || (resolvedSize % 4u) != 0u)
+                return Fail("Raw view offset/size must be 4-byte aligned", ErrorCode::InvalidAlignment);
+            return Ok();
+        }
+        case D3D12ComputeBinding::Kind::StructuredSrv:
+        case D3D12ComputeBinding::Kind::StructuredUav: {
+            if (b.structureByteStride == 0u || (b.byteOffset % b.structureByteStride) != 0u ||
+                (resolvedSize % b.structureByteStride) != 0u)
+                return Fail("Structured view stride/offset/size invalid", ErrorCode::InvalidAlignment);
+            return Ok();
+        }
+    }
+    return Fail("unknown compute binding kind", ErrorCode::InvalidArgument);
+}
+
+[[nodiscard]] Result<void> CreateComputeView(ID3D12Device* dev, const D3D12ComputeBinding& b, const Native& n,
+                                             D3D12_CPU_DESCRIPTOR_HANDLE cpu) noexcept {
+    auto valid = ValidateComputeBinding(b, n);
+    if (valid.IsErr())
+        return valid;
+    const u64 logicalCap = n.logicalBytes ? n.logicalBytes : n.bytes;
+    const u64 resolvedSize = b.byteSize == 0u ? (logicalCap - b.byteOffset) : b.byteSize;
+
+    switch (b.kind) {
+        case D3D12ComputeBinding::Kind::Cbv: {
+            const u64 aligned = Align(resolvedSize, 256u);
             D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
             d.BufferLocation = n.resource->GetGPUVirtualAddress() + b.byteOffset;
             d.SizeInBytes = static_cast<UINT>(aligned);
@@ -26,8 +58,6 @@ namespace {
             return Ok();
         }
         case D3D12ComputeBinding::Kind::RawSrv: {
-            if ((b.byteOffset % 4u) != 0u || (resolvedSize % 4u) != 0u)
-                return Fail("RawSrv offset/size must be 4-byte aligned", ErrorCode::InvalidAlignment);
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
             d.Format = DXGI_FORMAT_R32_TYPELESS;
             d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -40,8 +70,6 @@ namespace {
             return Ok();
         }
         case D3D12ComputeBinding::Kind::RawUav: {
-            if ((b.byteOffset % 4u) != 0u || (resolvedSize % 4u) != 0u)
-                return Fail("RawUav offset/size must be 4-byte aligned", ErrorCode::InvalidAlignment);
             D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
             d.Format = DXGI_FORMAT_R32_TYPELESS;
             d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -54,9 +82,6 @@ namespace {
             return Ok();
         }
         case D3D12ComputeBinding::Kind::StructuredSrv: {
-            if (b.structureByteStride == 0u || (b.byteOffset % b.structureByteStride) != 0u ||
-                (resolvedSize % b.structureByteStride) != 0u)
-                return Fail("StructuredSrv stride/offset/size invalid", ErrorCode::InvalidAlignment);
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
             d.Format = DXGI_FORMAT_UNKNOWN;
             d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -69,9 +94,6 @@ namespace {
             return Ok();
         }
         case D3D12ComputeBinding::Kind::StructuredUav: {
-            if (b.structureByteStride == 0u || (b.byteOffset % b.structureByteStride) != 0u ||
-                (resolvedSize % b.structureByteStride) != 0u)
-                return Fail("StructuredUav stride/offset/size invalid", ErrorCode::InvalidAlignment);
             D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
             d.Format = DXGI_FORMAT_UNKNOWN;
             d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -138,10 +160,9 @@ Result<void> D3D12Device::ExecuteComputePasses(Span<const D3D12ComputePassDesc> 
     u32 totalDescriptors = 0;
     for (size_t pi = 0; pi < passes.Size(); ++pi) {
         const auto& pass = passes[pi];
-        if (!pass.dxilBytecode.Data() || pass.dxilBytecode.Size() < 36u ||
-            memcmp(pass.dxilBytecode.Data(), "DXBC", 4) != 0)
-            return Fail("compute pass requires valid DXIL bytecode", ErrorCode::InvalidArgument,
-                        static_cast<u32>(pi));
+        const char* dxilReason = "compute pass requires valid DXIL bytecode";
+        if (!ValidateDxilContainer(pass.dxilBytecode, ShaderStage::Compute, dxilReason))
+            return Fail(dxilReason, ErrorCode::InvalidArgument, static_cast<u32>(pi));
         if (pass.groupCountX == 0u || pass.groupCountY == 0u || pass.groupCountZ == 0u ||
             pass.groupCountX > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
             pass.groupCountY > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
@@ -165,9 +186,9 @@ Result<void> D3D12Device::ExecuteComputePasses(Span<const D3D12ComputePassDesc> 
             auto* n = p.Find(ResourceKind::Buffer, b.buffer.value);
             if (!n || !n->resource)
                 return Fail("missing native D3D12 compute buffer", ErrorCode::InvalidHandle, static_cast<u32>(bi));
-            const u64 sz = b.byteSize == 0u ? (n->bytes - b.byteOffset) : b.byteSize;
-            if (!CheckComputeRangeU64(n->bytes, b.byteOffset, sz) || sz == 0u)
-                return Fail("compute binding range out of bounds", ErrorCode::OutOfCapacity, static_cast<u32>(bi));
+            auto bindingCheck = ValidateComputeBinding(b, *n);
+            if (bindingCheck.IsErr())
+                return bindingCheck;
             if (n->modified && !n->pendingUpload) {
                 uploadBytes += Align(n->modified, 512u);
                 n->pendingUpload = true;
@@ -421,6 +442,9 @@ Result<void> D3D12Device::ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectD
         auto* n = p.Find(ResourceKind::Buffer, desc.graphicsBindings[i].buffer.value);
         if (!n || !n->resource)
             return Fail("missing graphics SRV/CBV buffer", ErrorCode::InvalidHandle);
+        auto bindingCheck = ValidateComputeBinding(desc.graphicsBindings[i], *n);
+        if (bindingCheck.IsErr())
+            return bindingCheck;
         markUpload(n);
     }
 

@@ -13,6 +13,7 @@ public:
         return Format::RGBA8Unorm;
     }
     void Recover() noexcept override {}
+    [[nodiscard]] u32 Dpi() const noexcept;
     [[nodiscard]] void* Window() const noexcept {
         return m_window;
     }
@@ -40,6 +41,20 @@ struct D3D12Diagnostics {
     u64 dedicatedVideoMemory = 0;
     bool computeReady = false;
     bool indirectReady = false;
+    u32 liveLeaks = 0;
+    u32 dredNodeCount = 0;
+    u32 dredTotalOps = 0;
+    u32 dredCompletedOps = 0;
+    u32 dredLastOp = 0;
+    u32 dredExistingAllocNodes = 0;
+    u32 dredFreedAllocNodes = 0;
+    long dredAutoBreadcrumbsHr = 0;
+    long dredPageFaultHr = 0;
+    bool dredCaptured = false;
+    char dredLastCommandList[128]{};
+    u32 swapchainResizes = 0;
+    u32 suppressedMessages = 0;
+    u32 dpi = 96;
 };
 
 struct D3D12ComputeBinding {
@@ -117,6 +132,8 @@ public:
     [[nodiscard]] Result<void> ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectDrawDesc& desc);
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
     [[nodiscard]] Result<void> RemoveLocalTestDevice();
+    [[nodiscard]] Result<void> InjectLocalTestDeviceReset();
+    static bool SelfTestDredParser(D3D12Diagnostics& out) noexcept;
 #endif
 
 private:

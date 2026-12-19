@@ -1,11 +1,15 @@
 Result<SwapchainHandle> D3D12Device::CreateSwapchain(const SwapchainDesc& d) {
-    if (!m_initialized || IsLost() || m_impl->chain || d.surface != &m_impl->surface ||
-        d.surface->State() != SurfaceState::Active || d.imageCount < 2 || d.imageCount > 8 ||
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return Result<SwapchainHandle>::Failure(ready.GetError());
+    if (!m_impl || m_impl->chain || d.surface != &m_impl->surface || d.imageCount < 2 || d.imageCount > 8 ||
         (d.format != Format::RGBA8Unorm && d.format != Format::BGRA8Unorm))
         return Fail<SwapchainHandle>("expected active flip surface with 2..8 RGBA8/BGRA8 buffers");
+    if (d.surface->State() != SurfaceState::Active)
+        return Fail<SwapchainHandle>("surface minimized or inactive", ErrorCode::SurfaceLost);
     auto& p = *m_impl;
     const auto extent = d.surface->Extent();
-    if ((d.width && d.width != extent.width) || (d.height && d.height != extent.height))
+    if (!extent.width || !extent.height || (d.width && d.width != extent.width) || (d.height && d.height != extent.height))
         return Fail<SwapchainHandle>("stale window extent", ErrorCode::SurfaceLost);
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = extent.width;
@@ -35,6 +39,7 @@ Result<SwapchainHandle> D3D12Device::CreateSwapchain(const SwapchainDesc& d) {
         return h;
     }
     p.log.imageCount = desc.BufferCount;
+    p.log.dpi = p.surface.Dpi();
     p.swap = h.Value();
     p.vsync = d.vsync;
     p.obsolete = false;
@@ -50,8 +55,8 @@ Result<SwapchainImage> D3D12Device::AcquireNextImage(SwapchainHandle h) {
     if (!s || h != p.swap || s->acquired)
         return Fail<SwapchainImage>("invalid acquire state");
     const auto e = p.surface.Extent();
-    if (p.obsolete || p.surface.State() != SurfaceState::Active || e.width != s->extent.width ||
-        e.height != s->extent.height)
+    if (p.obsolete || p.surface.State() != SurfaceState::Active || !e.width || !e.height ||
+        e.width != s->extent.width || e.height != s->extent.height)
         return Fail<SwapchainImage>("surface changed", ErrorCode::SurfaceLost);
     const u32 i = p.chain->GetCurrentBackBufferIndex();
     if (i >= s->views.Size())
@@ -63,20 +68,39 @@ Result<SwapchainImage> D3D12Device::AcquireNextImage(SwapchainHandle h) {
     return Result<SwapchainImage>::Success(p.acquired);
 }
 Result<void> D3D12Device::Present(SwapchainHandle h, const SwapchainImage& image, SubmissionToken token) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return ready;
     if (!m_impl || !token.value || token.value != m_impl->presentValue)
         return Fail("missing output submission");
     auto& p = *m_impl;
     const auto e = p.surface.Extent();
     ErrorCode code{};
     auto* s = m_swapchains.Find(h, code);
-    if (!s || p.surface.State() != SurfaceState::Active || e.width != s->extent.width || e.height != s->extent.height)
+    if (!s || p.surface.State() != SurfaceState::Active || !e.width || !e.height ||
+        e.width != s->extent.width || e.height != s->extent.height) {
+        p.obsolete = true;
+        if (s)
+            s->acquired = false;
+        p.acquired = {};
+        p.presentValue = 0;
         return Fail("surface changed", ErrorCode::SurfaceLost);
+    }
     auto r = DeviceBase::Present(h, image, token);
     if (r.IsErr())
         return r;
     p.acquired = {};
     p.presentValue = 0;
-    const HRESULT hr = p.chain->Present(p.vsync ? 1 : 0, 0);
+    HRESULT hr = S_OK;
+#if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
+    if (FAILED(p.injectPresentHr)) {
+        hr = p.injectPresentHr;
+        p.injectPresentHr = S_OK;
+    } else
+#endif
+    {
+        hr = p.chain->Present(p.vsync ? 1 : 0, 0);
+    }
     if (hr == DXGI_STATUS_OCCLUDED)
         return Fail("window occluded", ErrorCode::SurfaceLost);
     if (FAILED(hr)) {
@@ -109,6 +133,9 @@ Result<void> D3D12Device::DestroySwapchain(SwapchainHandle h) {
     return r;
 }
 Result<void> D3D12Device::ReconfigureSwapchain(SwapchainHandle h, u32 width, u32 height) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return ready;
     if (!m_impl || !width || !height || m_impl->surface.State() != SurfaceState::Active)
         return Fail("inactive surface", ErrorCode::SurfaceLost);
     ErrorCode code{};
@@ -132,7 +159,8 @@ Result<void> D3D12Device::ReconfigureSwapchain(SwapchainHandle h, u32 width, u32
     s->acquired = false;
     for (size_t i = 0; i < s->textures.Size(); ++i) {
         auto* n = p.Find(ResourceKind::Texture, s->textures.Data()[i].value);
-        Drop(n->resource);
+        if (n)
+            Drop(n->resource);
     }
     auto hr = p.chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hr))
@@ -142,5 +170,9 @@ Result<void> D3D12Device::ReconfigureSwapchain(SwapchainHandle h, u32 width, u32
     r = DeviceBase::ReconfigureSwapchain(h, width, height);
     p.changing = false;
     p.obsolete = r.IsErr();
+    if (r.IsOk()) {
+        ++p.log.swapchainResizes;
+        p.log.dpi = p.surface.Dpi();
+    }
     return r;
 }

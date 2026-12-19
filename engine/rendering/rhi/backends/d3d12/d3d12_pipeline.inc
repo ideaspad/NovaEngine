@@ -43,19 +43,27 @@ D3D12_TEXTURE_ADDRESS_MODE Address(AddressMode mode) {
 } // namespace
 
 Result<ShaderModuleHandle> D3D12Device::CreateShaderModule(const ShaderModuleDesc& d) {
-    // The offline validator and G07 check digest and container structure before publication.
-    if ((d.stage != ShaderStage::Vertex && d.stage != ShaderStage::Fragment && d.stage != ShaderStage::Compute) ||
-        d.source.Size() < 36 || memcmp(d.source.Data(), "DXBC", 4) != 0)
-        return Fail<ShaderModuleHandle>("expected DXIL", ErrorCode::InvalidArgument);
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return Result<ShaderModuleHandle>::Failure(ready.GetError());
+    const char* reason = "expected DXIL";
+    const Span<const u8> bytes(reinterpret_cast<const u8*>(d.source.Data()), d.source.Size());
+    if (!ValidateDxilContainer(bytes, d.stage, reason))
+        return Fail<ShaderModuleHandle>(reason, ErrorCode::InvalidArgument);
     return DeviceBase::CreateShaderModule(d);
 }
 Result<PipelineLayoutHandle> D3D12Device::CreatePipelineLayout(const PipelineLayoutDesc& d) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return Result<PipelineLayoutHandle>::Failure(ready.GetError());
     auto h = DeviceBase::CreatePipelineLayout(d);
     if (h.IsErr())
         return h;
     auto* n = m_impl->Find(ResourceKind::PipelineLayout, h.Value().value, true);
     auto r = n ? m_impl->BuildLayout(*n, d) : Fail("root signature budget");
     if (r.IsErr()) {
+        if (n)
+            m_impl->Release(*n);
         (void)DestroyPipelineLayout(h.Value());
         return Result<PipelineLayoutHandle>::Failure(r.GetError());
     }
@@ -114,12 +122,17 @@ Result<void> D3D12Device::Impl::BuildLayout(Native& n, const PipelineLayoutDesc&
     return Status(hr, "root signature");
 }
 Result<RenderPipelineHandle> D3D12Device::CreateRenderPipeline(const RenderPipelineDesc& d) {
+    auto ready = EnsureOperational();
+    if (ready.IsErr())
+        return Result<RenderPipelineHandle>::Failure(ready.GetError());
     auto h = DeviceBase::CreateRenderPipeline(d);
     if (h.IsErr())
         return h;
     auto* n = m_impl->Find(ResourceKind::RenderPipeline, h.Value().value, true);
     auto r = n ? m_impl->BuildPipeline(*n, *GetRenderPipelineInfo(h.Value()).Value()) : Fail("PSO budget");
     if (r.IsErr()) {
+        if (n)
+            m_impl->Release(*n);
         (void)DestroyRenderPipeline(h.Value());
         return Result<RenderPipelineHandle>::Failure(r.GetError());
     }
@@ -131,23 +144,59 @@ Result<void> D3D12Device::Impl::BuildPipeline(Native& n, const RenderPipelineInf
     ErrorCode code{};
     auto* vs = owner.m_shaders.Find(p.vertexShader, code);
     auto* ps = owner.m_shaders.Find(p.fragmentShader, code);
-    if (!layout || !vs || !ps || p.vertexAttributes.Size() > 16 || p.sampleCount != 1)
-        return Fail("invalid 2D PSO");
+    if (!layout || !layout->root || !vs || !ps || vs->desc.stage != ShaderStage::Vertex ||
+        ps->desc.stage != ShaderStage::Fragment || p.vertexAttributes.Size() > 16 || p.sampleCount != 1 ||
+        p.colorTargetCount > 4 || (p.colorTargetCount == 0u && p.depthFormat == Format::Undefined))
+        return Fail("invalid 2D PSO", ErrorCode::InvalidArgument);
+    if (static_cast<u32>(p.primitive.cullMode) > static_cast<u32>(CullMode::Back) ||
+        static_cast<u32>(p.primitive.topology) > static_cast<u32>(PrimitiveTopology::PointList))
+        return Fail("invalid primitive state", ErrorCode::InvalidArgument);
+    const auto& s = p.depthStencil;
+    if (static_cast<u32>(s.depthCompare) > static_cast<u32>(CompareOp::Always) ||
+        static_cast<u32>(s.stencilFront.compare) > static_cast<u32>(CompareOp::Always) ||
+        static_cast<u32>(s.stencilBack.compare) > static_cast<u32>(CompareOp::Always) ||
+        static_cast<u32>(s.stencilFront.failOp) > static_cast<u32>(StencilOp::DecrementWrap) ||
+        static_cast<u32>(s.stencilFront.depthFailOp) > static_cast<u32>(StencilOp::DecrementWrap) ||
+        static_cast<u32>(s.stencilFront.passOp) > static_cast<u32>(StencilOp::DecrementWrap) ||
+        static_cast<u32>(s.stencilBack.failOp) > static_cast<u32>(StencilOp::DecrementWrap) ||
+        static_cast<u32>(s.stencilBack.depthFailOp) > static_cast<u32>(StencilOp::DecrementWrap) ||
+        static_cast<u32>(s.stencilBack.passOp) > static_cast<u32>(StencilOp::DecrementWrap))
+        return Fail("invalid depth-stencil state", ErrorCode::InvalidArgument);
+    if (p.depthFormat == Format::Undefined) {
+        if (s.depthWriteEnabled || s.stencilEnabled)
+            return Fail("depth/stencil enabled without depth format", ErrorCode::InvalidArgument);
+    } else {
+        if (!IsDepthFormat(p.depthFormat) || NativeFormat(p.depthFormat) == DXGI_FORMAT_UNKNOWN ||
+            !owner.GetFormatCapabilities(p.depthFormat).renderAttachment)
+            return Fail("unsupported depth format", ErrorCode::InvalidArgument);
+        if (s.stencilEnabled && p.depthFormat != Format::D24UnormS8Uint)
+            return Fail("stencil enabled without stencil format", ErrorCode::InvalidArgument);
+    }
     d.pRootSignature = layout->root;
     d.VS = {vs->desc.source.Data(), vs->desc.source.Size()};
     d.PS = {ps->desc.source.Data(), ps->desc.source.Size()};
     D3D12_INPUT_ELEMENT_DESC attrs[16]{};
+    u32 seenLocationMask = 0u;
     for (size_t i = 0; i < p.vertexAttributes.Size(); ++i) {
         auto& a = p.vertexAttributes.Data()[i];
+        bool foundBuffer = false;
         bool instance = false;
-        for (size_t j = 0; j < p.vertexBuffers.Size(); ++j)
-            if (p.vertexBuffers.Data()[j].slot == a.bufferSlot)
+        for (size_t j = 0; j < p.vertexBuffers.Size(); ++j) {
+            if (p.vertexBuffers.Data()[j].slot == a.bufferSlot) {
+                foundBuffer = true;
                 instance = p.vertexBuffers.Data()[j].perInstance;
-        if (a.location >= 16 || a.offset > UINT32_MAX)
-            return Fail("attribute range");
+                break;
+            }
+        }
+        const DXGI_FORMAT attrFmt = AttributeFormat(a.format);
+        if (!foundBuffer || attrFmt == DXGI_FORMAT_UNKNOWN || a.location >= 16 || a.offset > UINT32_MAX ||
+            a.bufferSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+            (seenLocationMask & (1u << a.location)) != 0u)
+            return Fail("attribute range or layout mismatch", ErrorCode::InvalidArgument);
+        seenLocationMask |= (1u << a.location);
         attrs[i] = {"TEXCOORD",
                     a.location,
-                    AttributeFormat(a.format),
+                    attrFmt,
                     a.bufferSlot,
                     static_cast<u32>(a.offset),
                     instance ? D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
@@ -160,7 +209,6 @@ Result<void> D3D12Device::Impl::BuildPipeline(Native& n, const RenderPipelineInf
     d.RasterizerState.FrontCounterClockwise = p.primitive.frontFace == FrontFace::CounterClockwise;
     d.RasterizerState.DepthClipEnable = TRUE;
     d.DSVFormat = NativeFormat(p.depthFormat);
-    const auto& s = p.depthStencil;
     auto& ds = d.DepthStencilState;
     ds.DepthEnable = p.depthFormat != Format::Undefined;
     ds.DepthWriteMask = s.depthWriteEnabled ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -173,8 +221,22 @@ Result<void> D3D12Device::Impl::BuildPipeline(Native& n, const RenderPipelineInf
     d.BlendState.IndependentBlendEnable = TRUE;
     d.NumRenderTargets = p.colorTargetCount;
     for (u32 i = 0; i < p.colorTargetCount; ++i) {
-        d.RTVFormats[i] = NativeFormat(p.colorFormats[i]);
+        const Format cf = p.colorFormats[i];
+        const DXGI_FORMAT nf = NativeFormat(cf);
+        const FormatCapabilities fc = owner.GetFormatCapabilities(cf);
+        if (nf == DXGI_FORMAT_UNKNOWN || IsDepthFormat(cf) || !fc.renderAttachment)
+            return Fail("unsupported color target format", ErrorCode::InvalidArgument);
+        d.RTVFormats[i] = nf;
         const auto& c = p.colorTargets[i];
+        if (static_cast<u32>(c.blend.color.srcFactor) > static_cast<u32>(BlendFactor::OneMinusDstAlpha) ||
+            static_cast<u32>(c.blend.color.dstFactor) > static_cast<u32>(BlendFactor::OneMinusDstAlpha) ||
+            static_cast<u32>(c.blend.color.operation) > static_cast<u32>(BlendOp::Max) ||
+            static_cast<u32>(c.blend.alpha.srcFactor) > static_cast<u32>(BlendFactor::OneMinusDstAlpha) ||
+            static_cast<u32>(c.blend.alpha.dstFactor) > static_cast<u32>(BlendFactor::OneMinusDstAlpha) ||
+            static_cast<u32>(c.blend.alpha.operation) > static_cast<u32>(BlendOp::Max))
+            return Fail("invalid blend state", ErrorCode::InvalidArgument);
+        if (c.blend.enabled && !fc.blendable)
+            return Fail("non-blendable color target format", ErrorCode::InvalidArgument);
         auto& t = d.BlendState.RenderTarget[i];
         t.BlendEnable = c.blend.enabled;
         t.RenderTargetWriteMask = c.writeMask;
@@ -231,8 +293,11 @@ Result<void> D3D12Device::Impl::Bind(Frame& f, Native& root, const CommandSetBin
             dev->CreateShaderResourceView(n->resource, nullptr, cpu);
         } else {
             auto* n = Find(ResourceKind::Buffer, r.handle);
-            if (!n || r.offset % 256 || r.offset >= n->bytes)
+            const u64 logicalCap = n ? (n->logicalBytes ? n->logicalBytes : n->bytes) : 0u;
+            if (!n || r.offset % 256 || r.offset >= logicalCap)
                 return Fail("invalid CBV");
+            if (r.size != UINT64_MAX && (r.size == 0u || r.size > logicalCap - r.offset))
+                return Fail("CBV range");
             const u64 size = r.size == UINT64_MAX ? n->bytes - r.offset : Align(r.size, 256);
             if (!size || size > 65536 || size > n->bytes - r.offset)
                 return Fail("CBV range");

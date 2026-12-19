@@ -315,11 +315,13 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
             }
             case CommandOp::CopyBufferToBuffer: {
                 auto* a = rec.TryAs<CommandCopyBufferToBufferPayload>();
-                if (!a || pass || a->source == a->destination)
+                if (!a || pass || a->source == a->destination || !a->size)
                     return bad();
                 auto* src = Find(ResourceKind::Buffer, a->source.value);
                 auto* dst = Find(ResourceKind::Buffer, a->destination.value);
-                if (!src || !dst)
+                if (!src || !dst || a->sourceOffset > src->logicalBytes ||
+                    a->size > src->logicalBytes - a->sourceOffset || a->destinationOffset > dst->logicalBytes ||
+                    a->size > dst->logicalBytes - a->destinationOffset)
                     return bad();
                 Transition(f, *src, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 Transition(f, *dst, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -329,14 +331,17 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
             }
             case CommandOp::CopyBufferToTexture: {
                 auto* a = rec.TryAs<CommandCopyBufferToTexturePayload>();
-                if (!a || pass || a->mipLevel || a->arrayLayer || a->extent.depth != 1 || a->origin.z)
+                if (!a || pass || a->mipLevel || a->arrayLayer || !a->extent.width || !a->extent.height ||
+                    a->extent.depth != 1 || a->origin.z)
                     return bad();
                 auto* src = Find(ResourceKind::Buffer, a->buffer.value);
                 auto* dst = Find(ResourceKind::Texture, a->texture.value);
                 if (!src || !dst || dst->backbuffer)
                     return bad();
                 auto desc = dst->resource->GetDesc();
-                if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || a->origin.x > desc.Width ||
+                    a->extent.width > desc.Width - a->origin.x || a->origin.y > desc.Height ||
+                    a->extent.height > desc.Height - a->origin.y)
                     return bad();
                 desc.Width = a->extent.width;
                 desc.Height = a->extent.height;
@@ -346,8 +351,10 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
                 u64 rowBytes = 0;
                 dev->GetCopyableFootprints(&desc, 0, 1, 0, &from.PlacedFootprint, nullptr, &rowBytes, nullptr);
                 const u64 stride = a->bytesPerRow ? a->bytesPerRow : rowBytes;
-                if (stride < rowBytes || !desc.Height || rowBytes > UINT32_MAX || a->bufferOffset > src->bytes ||
-                    (desc.Height - 1) * stride + rowBytes > src->bytes - a->bufferOffset)
+                if (stride < rowBytes || !desc.Height || rowBytes > UINT32_MAX || a->bufferOffset > src->logicalBytes)
+                    return bad();
+                const u64 remaining = src->logicalBytes - a->bufferOffset;
+                if (rowBytes > remaining || (desc.Height > 1u && stride > (remaining - rowBytes) / (desc.Height - 1u)))
                     return bad();
                 if (!(a->bufferOffset % 512) && !(stride % 256)) {
                     Transition(f, *src, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -466,7 +473,7 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
                 if (!pipeline || !a)
                     return bad();
                 auto* n = Find(ResourceKind::Buffer, a->buffer.value);
-                if (!n || a->offset >= n->bytes)
+                if (!n || a->offset >= n->logicalBytes || (n->logicalBytes - a->offset) > UINT32_MAX)
                     return bad();
                 u32 stride = 0;
                 for (size_t i = 0; i < pipeline->vertexBuffers.Size(); ++i) {
@@ -478,7 +485,7 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
                     return bad();
                 Transition(f, *n, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
                 D3D12_VERTEX_BUFFER_VIEW view{n->resource->GetGPUVirtualAddress() + a->offset,
-                                              static_cast<u32>(n->bytes - a->offset), stride};
+                                              static_cast<u32>(n->logicalBytes - a->offset), stride};
                 cmd->IASetVertexBuffers(a->slot, 1, &view);
                 break;
             }
@@ -487,11 +494,11 @@ Result<void> D3D12Device::Impl::Record(Frame& f, const CommandBuffer& commands, 
                 if (!pass || !a)
                     return bad();
                 auto* n = Find(ResourceKind::Buffer, a->buffer.value);
-                if (!n || a->offset >= n->bytes)
+                if (!n || a->offset >= n->logicalBytes || (n->logicalBytes - a->offset) > UINT32_MAX)
                     return bad();
                 Transition(f, *n, D3D12_RESOURCE_STATE_INDEX_BUFFER);
                 D3D12_INDEX_BUFFER_VIEW view{
-                    n->resource->GetGPUVirtualAddress() + a->offset, static_cast<u32>(n->bytes - a->offset),
+                    n->resource->GetGPUVirtualAddress() + a->offset, static_cast<u32>(n->logicalBytes - a->offset),
                     a->format == IndexFormat::Uint16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT};
                 cmd->IASetIndexBuffer(&view);
                 break;
