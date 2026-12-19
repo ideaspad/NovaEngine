@@ -419,17 +419,32 @@ def extract_surface_ready(lines, predicate):
     return None
 
 
+def select_target_devices(ready):
+    requested = os.environ.get("ANDROID_SERIAL", "").strip()
+    if not requested:
+        return list(ready), ""
+    if requested not in ready:
+        available = ", ".join(ready) if ready else "(none)"
+        raise RuntimeError(
+            f"ANDROID_SERIAL={requested!r} is not among ready ADB devices: {available}"
+        )
+    return [requested], requested
+
+
 def deploy(b):
     listing = b.run("adb-devices", ADB, "devices", "-l")
     check("List of devices attached" in listing, listing)
     rows = [r.split() for r in listing.split("List of devices attached", 1)[1].splitlines() if r.strip()]
     ready = [r[0] for r in rows if len(r) > 1 and r[1] == "device"]
-    report = dict(adb_devices=len(ready), listing=rows, launches=[], runtime="unverified")
+    targets, requested = select_target_devices(ready)
+    report = dict(adb_devices=len(targets), listing=rows, launches=[], runtime="unverified")
+    if requested:
+        report["android_serial"] = requested
     if not rows:
         print("adb_devices=0 (APK built, ABI-verified, and cryptographically signed; "
               "ready for adb install on physical device or emulator)")
         return report
-    for i, serial in enumerate(ready):
+    for i, serial in enumerate(targets):
         device = [ADB, "-s", serial]
         props_raw = b.run(
             f"device-props-{i}", *device, "shell",
@@ -762,7 +777,7 @@ def deploy(b):
                 if orig_accel.isdecimal():
                     b.run(f"rot-restore-accel-{i}", *device, "shell", "settings", "put", "system",
                           "accelerometer_rotation", orig_accel)
-    if ready:
+    if targets:
         report["runtime"] = "device_lifecycle_and_memory_verified"
     return report
 
