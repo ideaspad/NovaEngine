@@ -27,6 +27,8 @@ struct UiWindowStackBridge {
     static void SyncContextState(UiSystem& ui, UiContextHandle context, Rml::ElementDocument* topDocument,
                                  bool modalBarrierActive, StringView modalBackdropId, Rml::Element* focusedElement,
                                  bool markDirty, bool enableInput) noexcept;
+    static void NotifyDocumentClosing(UiSystem& ui, UiContextHandle context,
+                                      const Rml::ElementDocument* doc) noexcept;
     static void SuppressHeldKeysOnBarrierChange(UiSystem& ui, UiContextHandle context) noexcept;
     [[nodiscard]] static bool ProcessKeyCapture(UiSystem& ui, UiContextHandle context, uint32_t keyCode, bool pressed,
                                                 bool modalBarrierActive) noexcept;

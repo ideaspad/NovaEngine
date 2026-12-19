@@ -881,6 +881,12 @@ void UiSystemImpl::PruneStaleElementHandles(ContextSlot& ctx, const Rml::Element
         ctx.primaryDocument = nullptr;
         ctx.primaryDocumentGeneration = 0u;
     }
+    if (ctx.activeDocument != nullptr &&
+        ((closedDoc != nullptr && ctx.activeDocument == closedDoc) ||
+         !IsDocumentAliveInContext(ctx.rmlContext, ctx.activeDocument))) {
+        ctx.activeDocument = nullptr;
+        ctx.hiddenElementRects.Clear();
+    }
 }
 
 Rml::Element* UiSystemImpl::ResolveElementHandle(UiElementHandle handle, ContextSlot** outCtx) noexcept {
@@ -966,7 +972,8 @@ UiElementHandle UiSystemImpl::RegisterElementHandle(ContextSlot& ctx, uint32_t c
 
 void UiSystemImpl::RefreshHiddenElementRectCache(ContextSlot& ctx) noexcept {
     ctx.hiddenElementRects.Clear();
-    if (ctx.activeDocument == nullptr) {
+    if (ctx.activeDocument == nullptr || !IsDocumentAliveInContext(ctx.rmlContext, ctx.activeDocument)) {
+        ctx.activeDocument = nullptr;
         return;
     }
     Array<Rml::Element*> stack(allocator);
@@ -1628,11 +1635,17 @@ Result<void> UiSystem::UpdateContext(UiContextHandle context, double advanceSeco
     ctx->rmlContext->Update();
     NovaTrackedDocument::SetActiveLayoutCounter(nullptr, nullptr);
 
+    if ((ctx->activeDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->activeDocument)) ||
+        (ctx->primaryDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->primaryDocument)) ||
+        (ctx->focusedElement != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->focusedElementOwner))) {
+        m_impl->PruneStaleElementHandles(*ctx);
+    }
+
     ++ctx->stats.updatePassCount;
     if (ctx->activeDocument != nullptr && ctx->stats.layoutVersion == layoutVerBefore && !ctx->initialLayoutDone) {
         ++ctx->stats.layoutVersion;
     }
-    if (!wasInitialLayoutDone || ctx->stats.layoutVersion != layoutVerBefore) {
+    if ((!wasInitialLayoutDone || ctx->stats.layoutVersion != layoutVerBefore) && ctx->activeDocument != nullptr) {
         m_impl->RefreshHiddenElementRectCache(*ctx);
     }
     ctx->dirty = false;
@@ -2647,6 +2660,7 @@ void UiWindowStackBridge::SyncContextState(UiSystem& ui, UiContextHandle context
     if (effectiveTop == nullptr) {
         effectiveTop = FindTopLiveDocument(ctx->rmlContext);
     }
+    const bool activeDocChanged = (ctx->activeDocument != effectiveTop);
     ctx->activeDocument = effectiveTop;
     ctx->modalActive = modalBarrierActive;
     ctx->modalBackdropId.Assign(modalBackdropId);
@@ -2685,9 +2699,24 @@ void UiWindowStackBridge::SyncContextState(UiSystem& ui, UiContextHandle context
         ctx->initialLayoutDone = true;
         ctx->inputEnabled = true;
     }
+    if (activeDocChanged) {
+        ui.m_impl->RefreshHiddenElementRectCache(*ctx);
+    }
     if (markDirty) {
         ctx->dirty = true;
     }
+}
+
+void UiWindowStackBridge::NotifyDocumentClosing(UiSystem& ui, UiContextHandle context,
+                                                const Rml::ElementDocument* doc) noexcept {
+    if (!ui.IsInitialized() || doc == nullptr) {
+        return;
+    }
+    ContextSlot* ctx = ui.m_impl->ResolveContext(context);
+    if (ctx == nullptr) {
+        return;
+    }
+    ui.m_impl->PruneStaleElementHandles(*ctx, doc);
 }
 
 void UiWindowStackBridge::SuppressHeldKeysOnBarrierChange(UiSystem& ui, UiContextHandle context) noexcept {
@@ -2749,7 +2778,12 @@ void UiWindowStackBridge::FlushContextUpdate(UiSystem& ui, UiContextHandle conte
     NovaTrackedDocument::SetActiveLayoutCounter(&ctx->stats.layoutCount, &ctx->stats.layoutVersion);
     ctx->rmlContext->Update();
     NovaTrackedDocument::SetActiveLayoutCounter(nullptr, nullptr);
-    if (ctx->stats.layoutVersion != layoutVerBefore) {
+    if ((ctx->activeDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->activeDocument)) ||
+        (ctx->primaryDocument != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->primaryDocument)) ||
+        (ctx->focusedElement != nullptr && !IsDocumentAliveInContext(ctx->rmlContext, ctx->focusedElementOwner))) {
+        ui.m_impl->PruneStaleElementHandles(*ctx);
+    }
+    if (ctx->stats.layoutVersion != layoutVerBefore && ctx->activeDocument != nullptr) {
         ui.m_impl->RefreshHiddenElementRectCache(*ctx);
     }
     ++ctx->stats.updatePassCount;

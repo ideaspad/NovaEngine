@@ -877,6 +877,98 @@ inline uint64_t RunSuite17() noexcept {
         CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
         ui.Shutdown();
     }
+    // 6. Targeted UAF regression:
+    //    (a) Dirty lower window + top window PopWindow/CloseWindow (FlushContextUpdate runs OnLayout after freeing
+    //        old activeDocument -> must NOT UAF in RefreshHiddenElementRectCache),
+    //    (b) ValidateWindowCandidate invalid RML reject without UAF/side-effects + clean recovery push/click,
+    //    (c) Same-step close+reopen (BeginPushWindow allowActiveSameId=true -> CloseWindow -> CompletePushWindow).
+    {
+        const AllocatorContext alloc = MakeAllocatorContext(heap);
+        RhiFixture fx;
+        CHECK(kSuite, fx.Init(alloc));
+
+        UiSystem ui;
+        UiSystemConfig uiCfg{};
+        uiCfg.allocator = alloc;
+        uiCfg.device = fx.device.Get();
+        uiCfg.graphics2D = &fx.g2d;
+        CHECK(kSuite, ui.Initialize(uiCfg).IsOk());
+        RegisterBaseVirtualFiles(kSuite, ui);
+
+        const UiContextHandle ctx = ui.CreateContext(StringView("ws17_uaf_reg"), 1280, 720, 1.0f).Value();
+        RegisterGameDataModel(kSuite, ui, ctx);
+
+        UiWindowStack stack;
+        UiWindowStackConfig sCfg{};
+        sCfg.allocator = MakeAllocatorContext(stackHeap);
+        sCfg.uiSystem = &ui;
+        sCfg.context = ctx;
+        CHECK(kSuite, stack.Initialize(sCfg).IsOk());
+
+        // (a) Push HUD + Inventory, dirty HUD layout, then PopWindow() top ("inventory"):
+        //     FlushContextUpdate frees old activeDocument ("inventory") AND lays out dirty "hud" in one Update().
+        CHECK(kSuite, stack.PushWindow(MakeHudDesc()).IsOk());
+        CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+        CHECK(kSuite, stack.Update(0.016).IsOk());
+        CHECK(kSuite, stack.SetWindowElementText(StringView("hud"), StringView("hud_title"),
+                                                 StringView("HUD Relayout Trigger")).IsOk());
+        CHECK(kSuite, stack.PopWindow().IsOk());
+        CHECK(kSuite, stack.GetStackDepth() == 1u);
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 1u);
+        CHECK(kSuite, stack.Update(0.016).IsOk());
+        const Result<UiRectI> bagRect = stack.GetWindowElementRect(StringView("hud"), StringView("btn_bag"));
+        CHECK(kSuite, bagRect.IsOk() && !bagRect.Value().IsEmpty());
+        const Result<UiInputRouteResult> hudClick =
+            stack.ProcessPointerClick(bagRect.Value().CenterX(), bagRect.Value().CenterY(), 41u);
+        CHECK(kSuite, hudClick.IsOk() && hudClick.Value().triggeredClick &&
+                          hudClick.Value().hitWindowId.Equals(StringView("hud")));
+
+        // (b) Invalid RML / malformed RCSS candidate rejection leaves active stack intact & zero leaked docs.
+        UiWindowDesc badDesc{};
+        badDesc.windowId = StringView("bad_win");
+        badDesc.mode = UiWindowMode::Overlay;
+        badDesc.isInlineRml = true;
+        badDesc.rmlPath = StringView("bad.rml");
+        badDesc.rmlContent = StringView("<rml><head><style>body { color: ;</style></head><body><div/></body></rml>");
+        CHECK(kSuite, stack.ValidateWindowCandidate(badDesc).IsErr());
+        CHECK(kSuite, stack.PushWindow(badDesc).IsErr());
+        CHECK(kSuite, stack.GetStackDepth() == 1u);
+        CHECK(kSuite, stack.Update(0.016).IsOk());
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 1u);
+
+        // Recovery: valid push & click immediately after invalid RML rejection succeeds cleanly.
+        CHECK(kSuite, stack.PushWindow(MakeInventoryDesc()).IsOk());
+        CHECK(kSuite, stack.Update(0.016).IsOk());
+        const Result<UiRectI> swordRect = stack.GetWindowElementRect(StringView("inventory"), StringView("slot_sword"));
+        CHECK(kSuite, swordRect.IsOk() && !swordRect.Value().IsEmpty());
+        const Result<UiInputRouteResult> invClick =
+            stack.ProcessPointerClick(swordRect.Value().CenterX(), swordRect.Value().CenterY(), 42u);
+        CHECK(kSuite, invClick.IsOk() && invClick.Value().triggeredClick &&
+                          invClick.Value().hitWindowId.Equals(StringView("inventory")));
+
+        // (c) Same-step close + reopen (TD-016 Case C pattern: allowActiveSameId=true).
+        const Result<UiWindowPrepareTicket> reopenTicket =
+            stack.BeginPushWindow(MakeInventoryDesc(), true, true);
+        CHECK(kSuite, reopenTicket.IsOk());
+        CHECK(kSuite, stack.CloseWindow(StringView("inventory")).IsOk());
+        CHECK(kSuite, stack.CompletePushWindow(reopenTicket.Value()).IsOk());
+        CHECK(kSuite, stack.GetStackDepth() == 2u);
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 2u);
+        CHECK(kSuite, stack.Update(0.016).IsOk());
+        const Result<UiRectI> swordRect2 = stack.GetWindowElementRect(StringView("inventory"), StringView("slot_sword"));
+        CHECK(kSuite, swordRect2.IsOk() && !swordRect2.Value().IsEmpty());
+        const Result<UiInputRouteResult> invClick2 =
+            stack.ProcessPointerClick(swordRect2.Value().CenterX(), swordRect2.Value().CenterY(), 43u);
+        CHECK(kSuite, invClick2.IsOk() && invClick2.Value().triggeredClick &&
+                          invClick2.Value().hitWindowId.Equals(StringView("inventory")));
+
+        stack.ClearAll();
+        CHECK(kSuite, stack.GetStackDepth() == 0u);
+        CHECK(kSuite, stack.GetLiveRmlDocumentCount() == 0u);
+        stack.Shutdown();
+        CHECK(kSuite, ui.DestroyContext(ctx).IsOk());
+        ui.Shutdown();
+    }
     VerifyZeroLeaks(kSuite, stackHeap);
     VerifyZeroLeaks(kSuite, heap);
 

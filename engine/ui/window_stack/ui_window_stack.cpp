@@ -1057,6 +1057,21 @@ struct UiWindowStackImpl {
         }
     }
 
+    void CloseDocumentSafe(Rml::Context* rmlCtx, Rml::ElementDocument* doc, bool unfocus = false) noexcept {
+        if (doc == nullptr) {
+            return;
+        }
+        if (ui != nullptr && ui->IsInitialized()) {
+            UiWindowStackBridge::NotifyDocumentClosing(*ui, context, doc);
+        }
+        if (rmlCtx != nullptr) {
+            if (unfocus) {
+                rmlCtx->UnfocusDocument(doc);
+            }
+            doc->Close();
+        }
+    }
+
     void ClearWindowSlotToIdle(uint32_t slotIdx, Rml::Context* rmlCtx) noexcept {
         if (slotIdx >= UiWindowStack::kMaxWindowStackDepth) {
             return;
@@ -1066,18 +1081,12 @@ struct UiWindowStackImpl {
             return;
         }
         if (ws->candidateDocument != nullptr) {
-            if (rmlCtx != nullptr) {
-                rmlCtx->UnfocusDocument(ws->candidateDocument);
-                ws->candidateDocument->Close();
-            }
+            CloseDocumentSafe(rmlCtx, ws->candidateDocument, true);
             ws->candidateDocument = nullptr;
         }
         ws->candidateSheet.reset();
         if (ws->document != nullptr) {
-            if (rmlCtx != nullptr) {
-                rmlCtx->UnfocusDocument(ws->document);
-                ws->document->Close();
-            }
+            CloseDocumentSafe(rmlCtx, ws->document, true);
             ws->document = nullptr;
         }
         slotGenerations[slotIdx] = BumpGen(ws->generation);
@@ -1200,7 +1209,7 @@ struct UiWindowStackImpl {
         Rml::ElementDocument* doc = rmlCtx->LoadDocumentFromMemory(MakeRmlString(rmlView), MakeRmlString(sourceUrl));
         if (doc == nullptr || UiWindowStackBridge::GetSystemErrorCount(*ui) > errBefore) {
             if (doc != nullptr) {
-                doc->Close();
+                CloseDocumentSafe(rmlCtx, doc, false);
             }
             UiWindowStackBridge::RecordMalformedStyleRejection(*ui, context);
             return Result<Rml::ElementDocument*>::Failure(
@@ -1674,9 +1683,7 @@ struct UiWindowStackImpl {
         if (stagedSlots != nullptr) {
             for (uint32_t i = 0; i < stagedCount; ++i) {
                 if (stagedSlots[i].candidateDoc != nullptr) {
-                    if (rmlCtx != nullptr) {
-                        stagedSlots[i].candidateDoc->Close();
-                    }
+                    CloseDocumentSafe(rmlCtx, stagedSlots[i].candidateDoc, false);
                     stagedSlots[i].candidateDoc = nullptr;
                 }
                 stagedSlots[i].candidateSheet.reset();
@@ -1769,10 +1776,7 @@ struct UiWindowStackImpl {
                         MakeStackError(ErrorCode::OutOfMemory, "payload inline RML OOM", 2));
                 }
                 if (ws->candidateDocument != nullptr) {
-                    if (rmlCtx != nullptr) {
-                        rmlCtx->UnfocusDocument(ws->candidateDocument);
-                        ws->candidateDocument->Close();
-                    }
+                    CloseDocumentSafe(rmlCtx, ws->candidateDocument, true);
                     ws->candidateDocument = nullptr;
                 }
                 ws->isInlineRml = payload->isInlineRml;
@@ -1856,7 +1860,7 @@ struct UiWindowStackImpl {
             Result<void> hitCheck = ValidateCandidateHitTargets(rmlCtx, doc, ws->requiredHitIds, ws->requiredHitCount,
                                                                 ws->defaultFocusElementId.View(), false);
             if (hitCheck.IsErr()) {
-                doc->Close();
+                CloseDocumentSafe(rmlCtx, doc, false);
                 ClearWindowSlotToIdle(slotIdx, rmlCtx);
                 UiWindowStackBridge::FlushContextUpdate(*ui, context);
                 UpdateResourcePeaks();
@@ -2055,9 +2059,7 @@ struct UiWindowStackImpl {
         if (stagedSlots != nullptr) {
             for (uint32_t i = 0; i < stagedCount; ++i) {
                 if (stagedSlots[i].candidateDoc != nullptr) {
-                    if (rmlCtx != nullptr) {
-                        stagedSlots[i].candidateDoc->Close();
-                    }
+                    CloseDocumentSafe(rmlCtx, stagedSlots[i].candidateDoc, false);
                     stagedSlots[i].candidateDoc = nullptr;
                 }
                 stagedSlots[i].candidateSheet.reset();
@@ -2992,7 +2994,7 @@ Result<void> UiWindowStack::ValidateWindowCandidate(const UiWindowDesc& desc) no
             tmpDoc->SetStyleSheetContainer(preSheet);
             tmpDoc->UpdateDocument();
         }
-        tmpDoc->Close();
+        m_impl->CloseDocumentSafe(rmlCtx, tmpDoc, false);
     }
     return Result<void>::Success();
 }
@@ -3222,8 +3224,7 @@ Result<UiWindowHandle> UiWindowStack::CompletePushWindow(UiWindowPrepareTicket t
             }
             if (payload->useOverrideRml) {
                 if (ws->candidateDocument != nullptr) {
-                    rmlCtx->UnfocusDocument(ws->candidateDocument);
-                    ws->candidateDocument->Close();
+                    m_impl->CloseDocumentSafe(rmlCtx, ws->candidateDocument, true);
                     ws->candidateDocument = nullptr;
                 }
                 ws->isInlineRml = payload->isInlineRml;
@@ -4724,8 +4725,7 @@ void UiWindowStack::CommitValidatedLocaleRefreshNoFail() noexcept {
             WindowSlot& ws = *m_impl->slotPtrs[st.slotIndex];
             if (st.replaceDocument && st.candidateDoc != nullptr) {
                 if (ws.document != nullptr) {
-                    rmlCtx->UnfocusDocument(ws.document);
-                    ws.document->Close();
+                    m_impl->CloseDocumentSafe(rmlCtx, ws.document, true);
                 }
                 ws.document = st.candidateDoc;
                 if (ws.document != nullptr) {
