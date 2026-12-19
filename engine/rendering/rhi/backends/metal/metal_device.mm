@@ -19,6 +19,7 @@
     std::atomic<double> shownAt;
     double gpuEnd;
     bool retired;
+    uint32_t generation;
     uint32_t epoch;
     uint64_t sequence;
     int64_t error;
@@ -31,29 +32,113 @@
 namespace nova::rhi {
 namespace {
 
-DeviceCaps MetalCaps() noexcept {
-    DeviceCaps caps;
-    caps.backend = BackendType::Metal;
-    caps.features = Feature::BaseVertexFirstInst;
-    caps.limits.maxVertexBuffers = 2;
-    // Conservative subset of Apple GPU family 3. No desktop texture paths.
-    caps.limits.maxTextureDimension3D = 1;
-    caps.limits.maxTextureArrayLayers = 1;
-    caps.limits.maxVertexTextureImageUnits = 31u;
-    caps.limits.maxFragmentTextureImageUnits = 31u;
-    caps.limits.maxCombinedTextureImageUnits = 62u;
-    caps.limits.hasPerStageTextureUnitLimits = true;
-    caps.limits.maxVertexBufferStride = 4096u;
-    caps.limits.maxVertexBufferOffset = 0xFFFFFFFFull;
-    caps.limits.readbackRowAlignment = 256u;
-    caps.limits.readbackOffsetAlignment = 4u;
-    caps.limits.supportsIntegerVertexAttributes = true;
-    caps.limits.supportsInstancedStepRate = true;
-    caps.limits.supportsVertexBufferOffset = true;
-    caps.limits.supportsAsyncReadback = true;
-    caps.limits.supportsDrawIndexedIndirect = false;
-    caps.limits.isLiveHardwareReport = true;
-    return caps;
+std::atomic<u32> g_metalGenerationCounter{0};
+
+[[nodiscard]] u32 NextMetalGeneration() noexcept {
+    u32 current = g_metalGenerationCounter.load(std::memory_order_relaxed);
+    for (;;) {
+        if (current == UINT32_MAX) {
+            return 0u;
+        }
+        const u32 next = current + 1u;
+        if (g_metalGenerationCounter.compare_exchange_weak(current, next, std::memory_order_relaxed)) {
+            return next;
+        }
+    }
+}
+
+[[nodiscard]] metal::DeviceProbe ProbeMetalDevice(id<MTLDevice> device) noexcept {
+    metal::DeviceProbe probe{};
+    probe.featureSetTableRevision = metal::kMetalFeatureSetTableRevision;
+    if (!device) {
+        probe.hasDevice = false;
+        probe.familyQueryOrigin = metal::ValueOrigin::QueryFailed;
+        return probe;
+    }
+    probe.hasDevice = true;
+    if (@available(iOS 15.0, *)) {
+        const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+        probe.osApiAvailable = true;
+        probe.iosMajor = os.majorVersion > 0 ? static_cast<u32>(os.majorVersion) : 0u;
+        probe.iosMinor = os.minorVersion > 0 ? static_cast<u32>(os.minorVersion) : 0u;
+
+        metal::AppleGpuFamily family = metal::AppleGpuFamily::Unknown;
+#if defined(__IPHONE_17_0)
+        if (@available(iOS 17.0, *)) {
+            if ([device supportsFamily:MTLGPUFamilyApple9]) {
+                family = metal::AppleGpuFamily::Apple9;
+            }
+        }
+#endif
+        if (family == metal::AppleGpuFamily::Unknown) {
+            if ([device supportsFamily:MTLGPUFamilyApple8]) {
+                family = metal::AppleGpuFamily::Apple8;
+            } else if ([device supportsFamily:MTLGPUFamilyApple7]) {
+                family = metal::AppleGpuFamily::Apple7;
+            } else if ([device supportsFamily:MTLGPUFamilyApple6]) {
+                family = metal::AppleGpuFamily::Apple6;
+            } else if ([device supportsFamily:MTLGPUFamilyApple5]) {
+                family = metal::AppleGpuFamily::Apple5;
+            } else if ([device supportsFamily:MTLGPUFamilyApple4]) {
+                family = metal::AppleGpuFamily::Apple4;
+            } else if ([device supportsFamily:MTLGPUFamilyApple3]) {
+                family = metal::AppleGpuFamily::Apple3;
+            } else if ([device supportsFamily:MTLGPUFamilyApple2]) {
+                family = metal::AppleGpuFamily::Apple2;
+            } else if ([device supportsFamily:MTLGPUFamilyApple1]) {
+                family = metal::AppleGpuFamily::Apple1;
+            }
+        }
+        probe.highestAppleFamily = family;
+        if (static_cast<u8>(family) >= static_cast<u8>(metal::kMinimumAppleGpuFamily)) {
+            probe.familyQueryOrigin = metal::ValueOrigin::LiveQueried;
+            u8 sampleMask = 0u;
+            if ([device supportsTextureSampleCount:1]) {
+                sampleMask |= metal::kSampleMask1x;
+            }
+            if ([device supportsTextureSampleCount:2]) {
+                sampleMask |= metal::kSampleMask2x;
+            }
+            if ([device supportsTextureSampleCount:4]) {
+                sampleMask |= metal::kSampleMask4x;
+            }
+            if ([device supportsTextureSampleCount:8]) {
+                sampleMask |= metal::kSampleMask8x;
+            }
+            probe.sampleCountMask = {sampleMask, metal::ValueOrigin::LiveQueried};
+
+            probe.maxBufferLength = {static_cast<u64>(device.maxBufferLength), metal::ValueOrigin::LiveQueried};
+            const MTLSize tg = device.maxThreadsPerThreadgroup;
+            probe.maxThreadsPerThreadgroupX = {static_cast<u32>(tg.width), metal::ValueOrigin::LiveQueried};
+            probe.maxThreadsPerThreadgroupY = {static_cast<u32>(tg.height), metal::ValueOrigin::LiveQueried};
+            probe.maxThreadsPerThreadgroupZ = {static_cast<u32>(tg.depth), metal::ValueOrigin::LiveQueried};
+            probe.maxThreadgroupMemoryLength = {static_cast<u32>(device.maxThreadgroupMemoryLength),
+                                                metal::ValueOrigin::LiveQueried};
+
+            const MTLReadWriteTextureTier rwTier = device.readWriteTextureSupport;
+            const u32 rwValue = rwTier == MTLReadWriteTextureTier2   ? 2u
+                                : rwTier == MTLReadWriteTextureTier1 ? 1u
+                                                                     : 0u;
+            probe.readWriteTextureTier = {rwValue, metal::ValueOrigin::LiveQueried};
+
+            const MTLArgumentBuffersTier argTier = device.argumentBuffersSupport;
+            const u32 argValue = argTier == MTLArgumentBuffersTier2 ? 2u : 1u;
+            probe.argumentBuffersTier = {argValue, metal::ValueOrigin::LiveQueried};
+
+            const bool f32Filter = device.supports32BitFloatFiltering;
+            probe.supports32BitFloatFiltering = {
+                f32Filter, f32Filter ? metal::ValueOrigin::LiveQueried : metal::ValueOrigin::Unsupported};
+            const bool msaa32 = device.supports32BitMSAA;
+            probe.supports32BitMsaa = {
+                msaa32, msaa32 ? metal::ValueOrigin::LiveQueried : metal::ValueOrigin::Unsupported};
+        } else {
+            probe.familyQueryOrigin = metal::ValueOrigin::Unsupported;
+        }
+    } else {
+        probe.osApiAvailable = false;
+        probe.familyQueryOrigin = metal::ValueOrigin::Unqueried;
+    }
+    return probe;
 }
 
 MTLPixelFormat Pixel(Format format) noexcept {
@@ -87,6 +172,8 @@ MTLPixelFormat Pixel(Format format) noexcept {
 
 struct Native {
     u64 raw = 0;
+    u32 generation = 0;
+    u64 cacheRevision = 0;
     id<MTLBuffer> buffer = nil;
     id<MTLTexture> texture = nil;
     id<MTLSamplerState> sampler = nil;
@@ -127,6 +214,7 @@ struct MetalDevice::Impl {
     CAMetalLayer* layer = nil;
     ISurface* surface = nullptr;
     MetalDiagnostics* diagnostics = nullptr;
+    metal::DeviceSession session{};
 
     Array<Native> tables[kTables];
     Array<Upload> uploads;
@@ -174,6 +262,7 @@ struct MetalDevice::Impl {
     }
 
     void Commit(id<MTLCommandBuffer> command, NovaMetalEvent* event, SubmissionToken token, bool present) {
+        event->generation = session.generation;
         event->epoch = token.epoch;
         event->sequence = token.value;
         event->presentation = present;
@@ -207,39 +296,66 @@ struct MetalDevice::Impl {
                               bool& touchesImage);
 };
 
-MetalDevice::MetalDevice(AllocatorContext allocator) noexcept : DeviceBase(allocator, MetalCaps(), DeviceDesc{}) {}
+MetalDevice::MetalDevice(AllocatorContext allocator) noexcept
+    : DeviceBase(allocator, metal::UnopenedMetalCaps(), DeviceDesc{}) {}
 
 MetalDevice::~MetalDevice() {
     if (m_impl) {
         (void)WaitIdle();
         m_impl->DropImage(*this);
+        m_impl->session.MarkLost();
         EnqueueAllDeferredForTeardown();
         m_impl->~Impl();
         m_allocator.DeallocateRaw(m_impl, sizeof(Impl), alignof(Impl));
         m_impl = nullptr;
     }
+    m_caps = metal::UnopenedMetalCaps();
 }
 
 Result<void> MetalDevice::Open(void* nativeLayer, ISurface& surface, MetalDiagnostics& diagnostics) {
     CAMetalLayer* layer = (__bridge CAMetalLayer*)nativeLayer;
-    if (!m_initialized || m_impl || !layer || layer.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+    if (!m_initialized || (m_impl && !IsLost()) || !layer || layer.pixelFormat != MTLPixelFormatBGRA8Unorm ||
         surface.PreferredFormat() != Format::RGBA8Unorm || ![NSThread isMainThread]) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "Metal layer or device state"));
     }
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (@available(iOS 13.0, *)) {
-        if (![device supportsFamily:MTLGPUFamilyApple3] || ![device supportsTextureSampleCount:1]) {
-            return Result<void>::Failure(MakeError(ErrorCode::UnsupportedPlatform, "Metal Apple3 capabilities"));
+    if (m_impl && IsLost()) {
+        // Rebuild / renegotiation after device loss: drop old resources, invalidate
+        // old caches/callbacks/tokens, and move DeviceBase to a fresh device epoch.
+        m_impl->DropImage(*this);
+        m_impl->session.MarkLost();
+        EnqueueAllDeferredForTeardown();
+        m_impl->~Impl();
+        m_allocator.DeallocateRaw(m_impl, sizeof(Impl), alignof(Impl));
+        m_impl = nullptr;
+        m_caps = metal::UnopenedMetalCaps();
+        const u32 nextEpoch = AllocateNextDeviceEpoch();
+        if (nextEpoch == 0u || !ResetResourceTablesForNewEpoch(nextEpoch)) {
+            return Result<void>::Failure(MakeError(ErrorCode::OutOfCapacity, "Metal device epoch reset"));
         }
-    } else {
-        return Result<void>::Failure(MakeError(ErrorCode::UnsupportedPlatform, "Metal GPU family query"));
+    }
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    const metal::DeviceProbe probe = ProbeMetalDevice(device);
+    const u32 nextGeneration = NextMetalGeneration();
+    metal::DeviceSession session{};
+    if (nextGeneration == 0u || !session.Open(probe, metal::EnginePolicy{}, GetEpoch(), nextGeneration)) {
+        m_caps = session.caps.effectiveCaps;
+        const ErrorCode code =
+            session.caps.failureCode == ErrorCode::Ok ? ErrorCode::UnsupportedPlatform : session.caps.failureCode;
+        const char* reason =
+            session.caps.firstFailureField ? session.caps.firstFailureField : "Metal capability admission";
+        return Result<void>::Failure(MakeError(code, reason));
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
     void* storage = queue ? m_allocator.AllocateRaw(sizeof(Impl), alignof(Impl)) : nullptr;
     if (!storage) {
+        m_caps = metal::UnopenedMetalCaps();
         return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "Metal command queue"));
     }
     m_impl = new (storage) Impl(m_allocator);
+    m_impl->session = session;
+    m_caps = m_impl->session.caps.effectiveCaps;
+    m_lost = false;
+    m_lostReason = ErrorCode::Ok;
     layer.device = device;
     layer.framebufferOnly = YES;
     m_impl->device = device;
@@ -252,21 +368,12 @@ Result<void> MetalDevice::Open(void* nativeLayer, ISurface& surface, MetalDiagno
 }
 
 FormatCapabilities MetalDevice::GetFormatCapabilities(Format format) const noexcept {
-    if (Pixel(format) == MTLPixelFormatInvalid) {
-        return {};
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        FormatCapabilities unavailable{};
+        unavailable.status = CapabilityStatus::Unavailable;
+        return unavailable;
     }
-    FormatCapabilities caps = DeviceBase::GetFormatCapabilities(format);
-    caps.storage = false;
-    caps.msaaSampleMask &= 1u;
-    if (format == Format::R32Float) {
-        caps.linearFilter = false;
-    }
-    if (format == Format::D24UnormS8Uint) {
-        caps.copySrc = false;
-        caps.copyDst = false;
-        caps.sampled = false;
-    }
-    return caps;
+    return metal::ToPublicFormatCapabilities(metal::QueryFormat(m_impl->session.caps, format));
 }
 
 template <class H, class Build> Result<H> MetalDevice::Materialize(ResourceKind kind, Result<H> result, Build build) {
@@ -310,25 +417,39 @@ void MetalDevice::OnBackendDestroy(ResourceKind kind, u64 raw, u64) noexcept {
 }
 
 Result<BufferHandle> MetalDevice::CreateBuffer(const BufferDesc& desc) {
-    return Materialize(ResourceKind::Buffer, DeviceBase::CreateBuffer(desc), [this, &desc](Native& object) {
-        object.buffer = [m_impl->device newBufferWithLength:desc.size options:MTLResourceStorageModePrivate];
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<BufferHandle>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
+    const char* reason = nullptr;
+    const ErrorCode check = metal::ValidateBufferDescForMetal(m_impl->session.caps, desc, &reason);
+    if (check != ErrorCode::Ok) {
+        return Result<BufferHandle>::Failure(MakeError(check, reason ? reason : "Metal buffer rejected"));
+    }
+    return Materialize(ResourceKind::Buffer, DeviceBase::CreateBuffer(desc), [this](Native& object) {
+        const NormalizedBufferDesc normalized = GetBufferDesc(BufferHandle(object.raw)).Value();
+        object.generation = m_impl->session.generation;
+        object.cacheRevision = m_impl->session.cacheRevision;
+        object.buffer = [m_impl->device newBufferWithLength:normalized.size options:MTLResourceStorageModePrivate];
         return object.buffer != nil;
     });
 }
 
 Result<TextureHandle> MetalDevice::CreateTexture(const TextureDesc& desc) {
-    const FormatCapabilities caps = GetFormatCapabilities(desc.format);
-    if (caps.status != CapabilityStatus::Supported || desc.sampleCount != 1 ||
-        desc.dimension != TextureDimension::Dim2D || desc.arrayLayers != 1 ||
-        HasUsage(desc.usage, TextureUsage::Storage) ||
-        (HasUsage(desc.usage, TextureUsage::Present) && (!m_impl || !m_impl->creatingImages)) ||
-        (HasUsage(desc.usage, TextureUsage::Sampled) && !caps.sampled) ||
-        (HasUsage(desc.usage, TextureUsage::CopySrc) && !caps.copySrc) ||
-        (HasUsage(desc.usage, TextureUsage::CopyDst) && !caps.copyDst)) {
-        return Result<TextureHandle>::Failure(MakeError(ErrorCode::UnsupportedPlatform, "Metal texture usage"));
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<TextureHandle>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
+    const char* reason = nullptr;
+    const ErrorCode check =
+        metal::ValidateTextureDescForMetal(m_impl->session.caps, desc, m_impl->creatingImages, &reason);
+    if (check != ErrorCode::Ok) {
+        return Result<TextureHandle>::Failure(MakeError(check, reason ? reason : "Metal texture usage"));
     }
     return Materialize(ResourceKind::Texture, DeviceBase::CreateTexture(desc), [this](Native& object) {
         const NormalizedTextureDesc texture = GetTextureDesc(TextureHandle(object.raw)).Value();
+        object.generation = m_impl->session.generation;
+        object.cacheRevision = m_impl->session.cacheRevision;
         if (HasUsage(texture.usage, TextureUsage::Present)) {
             return true; // Resolved only inside a valid drawable lease.
         }
@@ -353,14 +474,32 @@ Result<TextureHandle> MetalDevice::CreateTexture(const TextureDesc& desc) {
 }
 
 Result<TextureViewHandle> MetalDevice::CreateTextureView(TextureHandle texture, const TextureViewDesc& desc) {
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<TextureViewHandle>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
+    const auto texResult = GetTextureDesc(texture);
+    if (texResult.IsErr()) {
+        return Result<TextureViewHandle>::Failure(texResult.GetError());
+    }
+    const char* reason = nullptr;
+    const bool isPresent = HasUsage(texResult.Value().usage, TextureUsage::Present);
+    const ErrorCode check = metal::ValidateTextureViewDescForMetal(m_impl->session.caps, desc, isPresent,
+                                                                   m_impl->creatingImages, &reason);
+    if (check != ErrorCode::Ok) {
+        return Result<TextureViewHandle>::Failure(MakeError(check, reason ? reason : "Metal texture view rejected"));
+    }
     return Materialize(
         ResourceKind::TextureView, DeviceBase::CreateTextureView(texture, desc), [this, texture](Native& object) {
             const Native* source = m_impl->Find(ResourceKind::Texture, texture.value);
             const NormalizedTextureDesc config = GetTextureDesc(texture).Value();
             const NormalizedTextureViewDesc view = GetTextureViewDesc(TextureViewHandle(object.raw)).Value();
-            if (!source || view.viewType != TextureViewType::D2) {
+            if (!source || view.viewType != TextureViewType::D2 ||
+                !m_impl->session.ValidateCacheEntry(source->generation, source->cacheRevision)) {
                 return false;
             }
+            object.generation = m_impl->session.generation;
+            object.cacheRevision = m_impl->session.cacheRevision;
             if (HasUsage(config.usage, TextureUsage::Present)) {
                 return m_impl->creatingImages;
             }
@@ -374,10 +513,18 @@ Result<TextureViewHandle> MetalDevice::CreateTextureView(TextureHandle texture, 
 }
 
 Result<SamplerHandle> MetalDevice::CreateSampler(const SamplerDesc& desc) {
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<SamplerHandle>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
+    const char* reason = nullptr;
+    const ErrorCode check = metal::ValidateSamplerDescForMetal(m_impl->session.caps, desc, &reason);
+    if (check != ErrorCode::Ok) {
+        return Result<SamplerHandle>::Failure(MakeError(check, reason ? reason : "Metal sampler rejected"));
+    }
     return Materialize(ResourceKind::Sampler, DeviceBase::CreateSampler(desc), [this, &desc](Native& object) {
-        if (desc.mipLodBias != 0.0f || desc.maxAnisotropy > 16.0f) {
-            return false;
-        }
+        object.generation = m_impl->session.generation;
+        object.cacheRevision = m_impl->session.cacheRevision;
         constexpr MTLSamplerAddressMode address[] = {MTLSamplerAddressModeClampToEdge, MTLSamplerAddressModeRepeat,
                                                      MTLSamplerAddressModeMirrorRepeat};
         MTLSamplerDescriptor* config = [MTLSamplerDescriptor new];
@@ -400,6 +547,10 @@ Result<SamplerHandle> MetalDevice::CreateSampler(const SamplerDesc& desc) {
 }
 
 Result<ShaderModuleHandle> MetalDevice::CreateShaderModule(const ShaderModuleDesc& desc) {
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<ShaderModuleHandle>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
     u8 digest[32]{};
     if (desc.payloadDigest.Size() != sizeof(digest) || !desc.payloadDigest.Data() || desc.source.Size() < 4 ||
         desc.source.Size() > 64 * 1024 * 1024 || memcmp(desc.source.Data(), "MTLB", 4) != 0 ||
@@ -414,7 +565,9 @@ Result<ShaderModuleHandle> MetalDevice::CreateShaderModule(const ShaderModuleDes
                            Array<Native>& shaders = m_impl->tables[static_cast<usize>(ResourceKind::ShaderModule)];
                            for (usize i = 0; i < shaders.Size(); ++i) {
                                const Native& cached = shaders.Data()[i];
-                               if (cached.library && !memcmp(cached.digest, digest, sizeof(digest))) {
+                               if (cached.library &&
+                                   m_impl->session.ValidateCacheEntry(cached.generation, cached.cacheRevision) &&
+                                   !memcmp(cached.digest, digest, sizeof(digest))) {
                                    object.library = cached.library;
                                    ++m_impl->diagnostics->libraryHits;
                                    break;
@@ -432,6 +585,8 @@ Result<ShaderModuleHandle> MetalDevice::CreateShaderModule(const ShaderModuleDes
                                }
                                ++m_impl->diagnostics->libraryLoads;
                            }
+                           object.generation = m_impl->session.generation;
+                           object.cacheRevision = m_impl->session.cacheRevision;
                            memcpy(object.digest, digest, sizeof(digest));
                            NSString* entry = [[NSString alloc] initWithBytes:desc.entryPoint.Data()
                                                                       length:desc.entryPoint.Size()
@@ -527,7 +682,9 @@ void Blend(MTLRenderPipelineColorAttachmentDescriptor* attachment, const ColorTa
 bool MetalDevice::Impl::Pipeline(MetalDevice& owner, Native& native, const RenderPipelineInfo& info) {
     const Native* vertex = Find(ResourceKind::ShaderModule, info.vertexShader.value);
     const Native* fragment = Find(ResourceKind::ShaderModule, info.fragmentShader.value);
-    if (!vertex || !fragment || !info.hasProgramDesc || info.programDesc.targetBackend != BackendType::Metal ||
+    if (!vertex || !fragment || !session.ValidateCacheEntry(vertex->generation, vertex->cacheRevision) ||
+        !session.ValidateCacheEntry(fragment->generation, fragment->cacheRevision) || !info.hasProgramDesc ||
+        info.programDesc.targetBackend != BackendType::Metal ||
         !MappingMatches(*vertex, ShaderStage::Vertex, info.programDesc) ||
         !MappingMatches(*fragment, ShaderStage::Fragment, info.programDesc) || info.sampleCount != 1) {
         return false;
@@ -598,17 +755,35 @@ bool MetalDevice::Impl::Pipeline(MetalDevice& owner, Native& native, const Rende
             return false;
         }
     }
+    native.generation = session.generation;
+    native.cacheRevision = session.cacheRevision;
     return true;
 }
 
 Result<RenderPipelineHandle> MetalDevice::CreateRenderPipeline(const RenderPipelineDesc& desc) {
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<RenderPipelineHandle>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
+    const char* reason = nullptr;
+    const ErrorCode check = metal::ValidateRenderPipelineForMetal(
+        m_impl->session.caps, desc.sampleCount, static_cast<u32>(desc.colorTargets.Size()), desc.colorTargets.Data(),
+        desc.depthStencil.format, static_cast<u32>(desc.vertexLayout.buffers.Size()),
+        static_cast<u32>(desc.vertexLayout.attributes.Size()), &reason);
+    if (check != ErrorCode::Ok) {
+        return Result<RenderPipelineHandle>::Failure(MakeError(check, reason ? reason : "Metal pipeline rejected"));
+    }
     return Materialize(ResourceKind::RenderPipeline, DeviceBase::CreateRenderPipeline(desc), [this](Native& object) {
         return m_impl->Pipeline(*this, object, *GetRenderPipelineInfo(RenderPipelineHandle(object.raw)).Value());
     });
 }
 
 Result<void> MetalDevice::WriteBuffer(BufferHandle handle, u64 offset, Span<const u8> data) {
-    Native* object = m_impl ? m_impl->Find(ResourceKind::Buffer, handle.value) : nullptr;
+    if (!m_impl || !m_impl->session.active || IsLost()) {
+        return Result<void>::Failure(
+            MakeError(IsLost() ? ErrorCode::DeviceLost : ErrorCode::InvalidState, "Metal device unavailable"));
+    }
+    Native* object = m_impl->Find(ResourceKind::Buffer, handle.value);
     if (!object || (data.Size() && !data.Data()) || offset > object->buffer.length ||
         data.Size() > object->buffer.length - offset) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "Metal buffer write range"));
@@ -1056,7 +1231,9 @@ Result<SubmissionToken> MetalDevice::Submit(const CommandBuffer& commands) {
         impl.written = candidate.value;
     }
     impl.diagnostics->submitted = candidate.value;
-    return Result<SubmissionToken>::Success(PublishSubmission(commands, candidate));
+    const SubmissionToken published = PublishSubmission(commands, candidate);
+    (void)impl.session.RecordSubmission(published);
+    return Result<SubmissionToken>::Success(published);
 }
 
 void MetalDevice::Poll() noexcept {
@@ -1068,16 +1245,25 @@ void MetalDevice::Poll() noexcept {
         Flight& flight = impl.flights[impl.head];
         NovaMetalEvent* event = flight.event;
         const int state = event->state.load(std::memory_order_acquire);
-        const metal::Completion next = metal::CheckCompletion(GetEpoch(), CompletedSubmissionValue(), event->epoch,
-                                                              event->sequence, event->presentation, state);
-        if (next == metal::Completion::Pending) {
+        const metal::CallbackDisposition next = impl.session.EvaluateCallback(
+            event->generation, event->epoch, event->sequence, event->presentation, state);
+        if (next == metal::CallbackDisposition::IgnoreStale) {
+            flight = {};
+            impl.head = (impl.head + 1) % kFlightCount;
+            --impl.count;
+            continue;
+        }
+        if (next == metal::CallbackDisposition::Pending) {
             break;
         }
-        if (next == metal::Completion::Fault) {
+        if (next == metal::CallbackDisposition::Fault) {
             impl.diagnostics->lastError = state ? event->error : -1;
+            impl.session.MarkLost();
+            m_caps.limits.isLiveHardwareReport = false;
             MarkDeviceLost(ErrorCode::DeviceLost);
             return;
         }
+        (void)impl.session.AdvanceCompleted(event->sequence);
         SetCompletedSubmissionValue(event->sequence);
         impl.diagnostics->completed = event->sequence;
         event->retired = true;
@@ -1086,7 +1272,8 @@ void MetalDevice::Poll() noexcept {
         --impl.count;
     }
     NovaMetalEvent* first = impl.firstPresentation;
-    if (first && !impl.diagnostics->firstDisplayedAt && !impl.diagnostics->firstSkipped) {
+    if (first && first->generation == impl.session.generation && !impl.diagnostics->firstDisplayedAt &&
+        !impl.diagnostics->firstSkipped) {
         const double shown = first->shownAt.load(std::memory_order_acquire);
         const auto result = metal::FirstPresentation(first->retired, shown);
         if (result != metal::Completion::Pending) {
@@ -1156,8 +1343,9 @@ Result<SwapchainImage> MetalDevice::AcquireNextImage(SwapchainHandle swapchain) 
 
 Result<void> MetalDevice::Present(SwapchainHandle swapchain, const SwapchainImage& image, SubmissionToken token) {
     Poll();
-    if (!m_impl || !m_impl->drawable || m_impl->chain != swapchain || !m_impl->written ||
-        m_impl->written > token.value || token != LastSubmittedToken() || m_impl->count >= kFlightCount) {
+    if (!m_impl || !m_impl->session.active || !m_impl->drawable || m_impl->chain != swapchain || !m_impl->written ||
+        m_impl->written > token.value || token != LastSubmittedToken() ||
+        !m_impl->session.ValidateSubmissionToken(m_impl->session.generation, token) || m_impl->count >= kFlightCount) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "Metal present token"));
     }
     // A separate ordered presentation command permits multiple rendering
@@ -1206,18 +1394,20 @@ Result<void> MetalDevice::DestroySwapchain(SwapchainHandle swapchain) {
 Result<void> MetalDevice::Readback(TextureHandle source, Span<u8> rgba) {
     const auto result = GetTextureDesc(source);
     const Native* object = m_impl ? m_impl->Find(ResourceKind::Texture, source.value) : nullptr;
-    if (IsLost() || !object || !object->texture || result.IsErr() || !rgba.Data()) {
+    if (IsLost() || !m_impl || !m_impl->session.active || !object || !object->texture || result.IsErr() ||
+        !rgba.Data()) {
         return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "Metal capture"));
     }
     const NormalizedTextureDesc& desc = result.Value();
     const u32 width = desc.extent.width;
     const u32 height = desc.extent.height;
     const u64 pitch = (static_cast<u64>(width) * 4 + 255) & ~u64(255);
-    if (!HasUsage(desc.usage, TextureUsage::CopySrc) || HasUsage(desc.usage, TextureUsage::Present) ||
-        (desc.format != Format::RGBA8Unorm && desc.format != Format::BGRA8Unorm) ||
-        rgba.Size() < static_cast<u64>(width) * height * 4 ||
-        IsResourceContentsInvalidated(ResourceKind::Texture, source.value)) {
-        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "Metal capture texture"));
+    const char* reason = nullptr;
+    const ErrorCode check = metal::ValidateReadbackForMetal(m_impl->session.caps, desc.format, desc.usage, width,
+                                                            height, rgba.Size(), false, &reason);
+    if (check != ErrorCode::Ok || IsResourceContentsInvalidated(ResourceKind::Texture, source.value)) {
+        return Result<void>::Failure(MakeError(check != ErrorCode::Ok ? check : ErrorCode::InvalidArgument,
+                                               reason ? reason : "Metal capture texture"));
     }
     id<MTLBuffer> data = [m_impl->device newBufferWithLength:pitch * height options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> command = [m_impl->queue commandBuffer];
@@ -1240,6 +1430,8 @@ Result<void> MetalDevice::Readback(TextureHandle source, Span<u8> rgba) {
     Poll();
     if (IsLost() || command.status != MTLCommandBufferStatusCompleted) {
         m_impl->diagnostics->lastError = command.error.code;
+        m_impl->session.MarkLost();
+        m_caps.limits.isLiveHardwareReport = false;
         MarkDeviceLost(ErrorCode::DeviceLost);
         return Result<void>::Failure(MakeError(ErrorCode::DeviceLost, "Metal capture failed"));
     }
