@@ -26,6 +26,10 @@ struct PresentationMountOptions {
     LayoutDigest32 apiSchemaSha256{};
     LayoutDigest32 shaderPackageSha256{};
     LayoutDigest32 opTableSha256{};
+    // P24 + TD-025 formal Spine/Compute passthrough & VFX routing mode (backward-compatible defaults).
+    bool enableCompute = false;
+    bool requireOfficialSpineVendor = false;
+    EffectExecutionMode defaultEffectExecutionMode = EffectExecutionMode::Auto;
 };
 
 struct UiSlotMountDesc {
@@ -103,6 +107,13 @@ struct RuntimePresentationTelemetry {
     // TD-019 per-material pipeline registry
     uint32_t materialActiveCount = 0u;
     uint32_t materialStaleCount = 0u;
+
+    // P24 + TD-025 formal Spine/Compute runtime passthrough & routing counters
+    bool spineEnabled = false;
+    bool computeEnabled = false;
+    uint8_t defaultEffectExecutionMode = 0u;
+    uint32_t computeRoutedEffects = 0u;
+    uint32_t computeRejectedForceGpuCount = 0u;
 };
 
 // Explicitly initializes the lazy live presentation bundle on a Runtime2DApp instance.

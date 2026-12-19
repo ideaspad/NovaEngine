@@ -220,6 +220,13 @@ public:
     // Cancels playback before drain confirmation arrives (0 completion notifications).
     void Cancel() noexcept;
 
+    // Resets simulation & drain latches for a new playGeneration with optional quality-tier emission scaling
+    // (0=Minimal 25%, 1=Low 50%, 2=Medium 75%, 3=High 100%). Rejects old-playGeneration late tickets cleanly
+    // without emitting duplicate completion notifications.
+    [[nodiscard]] Result<void> ReplayWithNewPlayGeneration(uint32_t newPlayGeneration,
+                                                           uint32_t qualityTier = 3u) noexcept;
+    [[nodiscard]] uint32_t ActiveQualityTier() const noexcept { return m_qualityTier; }
+
     // Injects device loss (invalidates old-device tickets, preserves bounded input history).
     void MarkDeviceLost() noexcept;
 
@@ -281,6 +288,7 @@ private:
         uint64_t candidateTotalDropped = 0u;
         double committedRateResidual = 0.0;
         double candidateRateResidual = 0.0;
+        FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> baseBurstCounts{};
         FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> committedBurstCyclesFired{};
         FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> candidateBurstCyclesFired{};
 
@@ -312,6 +320,7 @@ private:
     uint64_t m_worldKey = 0u;
     uint64_t m_instanceId = 0u;
     uint32_t m_playGeneration = 0u;
+    uint32_t m_qualityTier = 3u;
     uint64_t m_seed = 0u;
     uint32_t m_stepHz = 120u;
     float m_stepDt = 1.0f / 120.0f;

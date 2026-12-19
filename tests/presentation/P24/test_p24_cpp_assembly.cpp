@@ -212,7 +212,43 @@ void TestCanvasComputeOutputAntiSpoofing(AllocatorContext alloc) noexcept {
     P24_CHECK(out.RecordCompute(sub, ctx, nullptr, res).IsOk());
     P24_CHECK(res.resolvedPath == runtime2d::VfxExecutionPath::ComputeGpu);
     P24_CHECK(res.drawMode == ComputeDrawMode::SingleIndexedIndirect);
+    P24_CHECK(res.vertexStageConsumedComputeOutput);
     P24_CHECK(ctx.computeIndirectDrawsSubmitted == 1u);
+
+    // Missing compute shader variant under ForceGpu -> fail-closed (UnsupportedPlatform / MissingKernelVariant)!
+    sub.hasComputeShaderVariant = false;
+    sub.requestedMode = SimMode::ForceGpu;
+    P24_CHECK(out.RecordCompute(sub, ctx, nullptr, res).Code() == ErrorCode::UnsupportedPlatform);
+    P24_CHECK(res.exclusionReason == ComputeExclusionReason::MissingKernelVariant);
+    P24_CHECK(!res.vertexStageConsumedComputeOutput);
+
+    // Missing compute shader variant under Auto with CPU equivalent -> explicit fallback (never claims Compute!).
+    sub.requestedMode = SimMode::Auto;
+    sub.hasEquivalentCpuPath = true;
+    P24_CHECK(out.RecordCompute(sub, ctx, nullptr, res).IsOk());
+    P24_CHECK(res.resolvedPath == runtime2d::VfxExecutionPath::Cpu);
+    P24_CHECK(!res.vertexStageConsumedComputeOutput);
+
+    // Missing compute shader variant under Auto WITHOUT CPU equivalent -> fail-closed!
+    sub.hasEquivalentCpuPath = false;
+    P24_CHECK(out.RecordCompute(sub, ctx, nullptr, res).Code() == ErrorCode::UnsupportedPlatform);
+    sub.hasEquivalentCpuPath = true;
+    sub.hasComputeShaderVariant = true;
+
+    // Tampered/spoofed capabilities (WebGL2 claiming Compute or D3D12+WebWebGL2 profile) -> InvalidArgument!
+    {
+        runtime2d::VfxCanvasExtractionContext spoofCtx{};
+        spoofCtx.computeCaps = MakeWebGL2Caps();
+        spoofCtx.computeCaps.features = rhi::Feature::Compute | rhi::Feature::StorageBuffer;
+        spoofCtx.computeCaps.supportsDirectInstancedComputeDraw = true;
+        sub.requestedMode = SimMode::Auto;
+        P24_CHECK(out.RecordCompute(sub, spoofCtx, nullptr, res).Code() == ErrorCode::InvalidArgument);
+        P24_CHECK(res.exclusionReason == ComputeExclusionReason::TamperedCapability);
+
+        ComputeDeviceCapabilities mismatchCaps = MakeVerifiedD3D12Caps(true);
+        mismatchCaps.profile = rhi::GraphicsProfile::WebWebGL2;
+        P24_CHECK(ValidateComputeCapabilitiesIntegrity(mismatchCaps).Code() == ErrorCode::InvalidArgument);
+    }
 }
 
 void TestSpineAdmissionAndGate(AllocatorContext alloc) noexcept {
@@ -435,6 +471,63 @@ void TestPresentationAssemblyEnhancedRouting(AllocatorContext alloc) noexcept {
     d3dCaps.computePipelinesVerified = true;
     d3dCaps.deviceLost = true;
     P24_CHECK(enhSession.EvaluateEnhancedEffectRouting(req, d3dCaps).Code() == ErrorCode::DeviceLost);
+    d3dCaps.deviceLost = false;
+
+    // TD-025 runtime profile passthrough: ConfigureRuntimeProfile updates enableSpine/enableCompute cleanly!
+    {
+        PresentationProfileConfig toggleCfg = enhCfg;
+        toggleCfg.enableCompute = false;
+        P24_CHECK(enhSession.ConfigureRuntimeProfile(toggleCfg).IsOk());
+        P24_CHECK(!enhSession.ActiveProfileConfig().enableCompute);
+        // With Compute disabled via ConfigureRuntimeProfile, ForceGpu on stateful groups MUST fail closed!
+        req.requestedMode = EffectExecutionMode::ForceGpu;
+        P24_CHECK(enhSession.EvaluateEnhancedEffectRouting(req, d3dCaps).Code() == ErrorCode::UnsupportedPlatform);
+
+        // Re-enable Compute -> ForceGpu succeeds again!
+        toggleCfg.enableCompute = true;
+        P24_CHECK(enhSession.ConfigureRuntimeProfile(toggleCfg).IsOk());
+        P24_CHECK(enhSession.ActiveProfileConfig().enableCompute);
+        P24_CHECK(enhSession.EvaluateEnhancedEffectRouting(req, d3dCaps).IsOk());
+    }
+
+    // Tampered capabilities rejected in EvaluateEnhancedEffectRouting!
+    {
+        EnhancedRoutingCapabilities spoofCaps = d3dCaps;
+        spoofCaps.backend = rhi::BackendType::WebGL2;
+        spoofCaps.graphicsProfile = rhi::GraphicsProfile::WebWebGL2;
+        P24_CHECK(enhSession.EvaluateEnhancedEffectRouting(req, spoofCaps).Code() == ErrorCode::InvalidArgument);
+
+        EnhancedRoutingCapabilities spineSpoof = d3dCaps;
+        spineSpoof.officialSpineVendorAdmitted = true;
+        spineSpoof.spineMinor = 3u;
+        P24_CHECK(enhSession.EvaluateEnhancedEffectRouting(req, spineSpoof).Code() == ErrorCode::InvalidArgument);
+    }
+
+    // Quality tier switch + replay budget scaling (High -> Medium -> Low -> Minimal) preserves logic fingerprint!
+    {
+        const uint64_t fpBefore = enhSession.HeadlessLogicFingerprint();
+        const Result<QualityTierEffectBudget> bHigh = ComputeQualityTierEffectBudget(
+            PresentationQualityTier::High, 64u, 32u, true, EffectResolvedPlan::ComputeGpu,
+            EnhancedComputeDrawMode::SingleIndexedIndirect);
+        const Result<QualityTierEffectBudget> bMed = ComputeQualityTierEffectBudget(
+            PresentationQualityTier::Medium, 64u, 32u, true, EffectResolvedPlan::ComputeGpu,
+            EnhancedComputeDrawMode::SingleIndexedIndirect);
+        const Result<QualityTierEffectBudget> bLow = ComputeQualityTierEffectBudget(
+            PresentationQualityTier::Low, 64u, 32u, true, EffectResolvedPlan::ComputeGpu,
+            EnhancedComputeDrawMode::SingleIndexedIndirect);
+        const Result<QualityTierEffectBudget> bMin = ComputeQualityTierEffectBudget(
+            PresentationQualityTier::Minimal, 64u, 32u, true, EffectResolvedPlan::ComputeGpu,
+            EnhancedComputeDrawMode::SingleIndexedIndirect);
+        P24_CHECK(bHigh.IsOk() && bMed.IsOk() && bLow.IsOk() && bMin.IsOk());
+        if (bHigh.IsOk() && bMed.IsOk() && bLow.IsOk() && bMin.IsOk()) {
+            P24_CHECK(bHigh.Value().scaledBurstCount == 32u);
+            P24_CHECK(bMed.Value().scaledBurstCount == 24u);
+            P24_CHECK(bLow.Value().scaledBurstCount == 16u);
+            P24_CHECK(bMin.Value().scaledBurstCount == 8u);
+            P24_CHECK(bMin.Value().estimatedStateBytes < bHigh.Value().estimatedStateBytes);
+        }
+        P24_CHECK(enhSession.HeadlessLogicFingerprint() == fpBefore);
+    }
 
     enhSession.Shutdown();
 }

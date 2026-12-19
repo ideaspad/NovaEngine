@@ -30,7 +30,7 @@ struct SimUniforms {
     uint emitterId;
     uint playGeneration;
     uint spawnRequestCount;
-    uint pad0;
+    uint blockCount; // 0 or 1 = single-wg (total at bBlockSums[0]); >1 = multi-wg (total at bBlockSums[blockCount])
     uint pad1;
     uint pad2;
 };
@@ -198,6 +198,49 @@ void cs_prefix_scan_local(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_Group
     }
 }
 
+// Pass 2b: Exclusive prefix scan of per-workgroup block sums (supports up to 64 workgroups = 4096 items,
+// including canonical 65-item / wg64 boundary!). Writes exclusive block offsets back into bBlockSums[0..blockCount-1]
+// and stores total surviving particle count at bBlockSums[blockCount].
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cs_prefix_scan_blocks(uint3 gtid : SV_GroupThreadID) {
+    uint lane = gtid.x;
+    uint numBlocks = (uSim.blockCount > 0u) ? min(uSim.blockCount, 64u) : 1u;
+    uint val = (lane < numBlocks) ? bBlockSums[lane] : 0u;
+    gScanScratch[lane] = val;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint offset = 1u; offset < 64u; offset <<= 1u) {
+        uint ai = ((lane + 1u) * offset * 2u) - 1u;
+        if (ai < 64u) {
+            gScanScratch[ai] += gScanScratch[ai - offset];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (lane == 0u) {
+        bBlockSums[numBlocks] = gScanScratch[63u];
+        gScanScratch[63u] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint offset = 32u; offset >= 1u; offset >>= 1u) {
+        uint ai = ((lane + 1u) * offset * 2u) - 1u;
+        if (ai < 64u) {
+            uint t = gScanScratch[ai - offset];
+            gScanScratch[ai - offset] = gScanScratch[ai];
+            gScanScratch[ai] += t;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (lane < numBlocks) {
+        bBlockSums[lane] = gScanScratch[lane];
+    }
+}
+
 // Pass 2c: Add scanned block offsets back to local exclusive prefixes.
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -211,7 +254,8 @@ void cs_prefix_add_back(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID)
 // Pass 3: Stable compaction (particle-compute.md §4.2 & §6).
 // Scatters alive particles from bReadPage[idx] -> bWritePage[bPrefixSums[idx]] preserving exact birth order,
 // and writes the compacted 64-byte StatePageHeader into bWritePage[0..63].
-// For single-workgroup cap <= 64, totalSurviving = bBlockSums[0].
+// Single-workgroup (blockCount <= 1): totalSurviving = bBlockSums[0].
+// Multi-workgroup (blockCount > 1, e.g. 65-item/wg64): totalSurviving = bBlockSums[blockCount].
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void cs_stable_compact(uint3 tid : SV_DispatchThreadID) {
@@ -220,7 +264,8 @@ void cs_stable_compact(uint3 tid : SV_DispatchThreadID) {
     uint cap = bReadPage.Load(4u);
 
     if (idx == 0u) {
-        uint surviving = min(bBlockSums[0u], cap);
+        uint totalIdx = (uSim.blockCount > 1u) ? min(uSim.blockCount, 64u) : 0u;
+        uint surviving = min(bBlockSums[totalIdx], cap);
         bWritePage.Store(0u, surviving);
         bWritePage.Store(4u, cap);
         bWritePage.Store(8u, bReadPage.Load(8u));   // nextBirthSeqLow
@@ -272,12 +317,14 @@ void cs_stable_compact(uint3 tid : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void cs_normal_emit(uint3 tid : SV_DispatchThreadID) {
     uint k = tid.x;
-    uint surviving = bWritePage.Load(0u);
-    uint cap = bWritePage.Load(4u);
-    uint baseSeqLo = bWritePage.Load(8u);
-    uint baseSeqHi = bWritePage.Load(12u);
-    uint prevDropLo = bWritePage.Load(16u);
-    uint prevDropHi = bWritePage.Load(20u);
+    bool multiWgSafe = (uSim.flags & 8u) != 0u;
+    uint totalIdx = (uSim.blockCount > 1u) ? min(uSim.blockCount, 64u) : 0u;
+    uint cap = multiWgSafe ? uSim.capacity : bWritePage.Load(4u);
+    uint surviving = multiWgSafe ? min(bBlockSums[totalIdx], cap) : bWritePage.Load(0u);
+    uint baseSeqLo = multiWgSafe ? bReadPage.Load(8u) : bWritePage.Load(8u);
+    uint baseSeqHi = multiWgSafe ? bReadPage.Load(12u) : bWritePage.Load(12u);
+    uint prevDropLo = multiWgSafe ? 0u : bWritePage.Load(16u);
+    uint prevDropHi = multiWgSafe ? 0u : bWritePage.Load(20u);
 
     uint remaining = (cap > surviving) ? (cap - surviving) : 0u;
     uint reqCount = uSim.spawnRequestCount;
@@ -321,13 +368,15 @@ void cs_normal_emit(uint3 tid : SV_DispatchThreadID) {
 }
 
 // Pass 6: Write single DrawIndexedIndirect argument block (20 B = 5 u32 words).
+// flags bit 2 (4u): read post-emit alive count directly from bWritePage[0]; otherwise read bBlockSums[totalIdx].
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void cs_write_indirect_args(uint3 tid : SV_DispatchThreadID) {
     if (tid.x != 0u) {
         return;
     }
-    uint visibleCount = bBlockSums[0u];
+    uint totalIdx = (uSim.blockCount > 1u) ? min(uSim.blockCount, 64u) : 0u;
+    uint visibleCount = ((uSim.flags & 4u) != 0u) ? bWritePage.Load(0u) : bBlockSums[totalIdx];
     uint clamped = min(visibleCount, uSim.capacity);
     DrawIndexedIndirectArgsGpu args;
     args.indexCount = 6u;
@@ -338,7 +387,7 @@ void cs_write_indirect_args(uint3 tid : SV_DispatchThreadID) {
     bIndirectArgs[0u] = args;
 }
 
-// Pass 7: Write latched drain summary (never overwrites an already-latched firstDrainStep).
+// Pass 7: Write latched drain summary (never overwrites an already-latched firstDrainStep unless reset bit 4 set).
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void cs_write_drain_summary(uint3 tid : SV_DispatchThreadID) {
@@ -346,6 +395,15 @@ void cs_write_drain_summary(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     DrainSummaryGpu cur = bDrainSummary[0u];
+    if ((uSim.flags & 16u) != 0u) {
+        cur.playGeneration = uSim.playGeneration;
+        cur.drained = 0u;
+        cur.errorBits = 0u;
+        cur.firstDrainStepLow = 0u;
+        cur.firstDrainStepHigh = 0u;
+        bDrainSummary[0u] = cur;
+        return;
+    }
     if (cur.drained != 0u) {
         return;
     }

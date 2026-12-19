@@ -69,3 +69,55 @@ endif()
 set_target_properties(nova_p24_enhanced_assembly_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+option(NOVA_P24_EMIT_LINK_MAP "Emit linker map file for Shipping/Spine=OFF zero-symbol audit" OFF)
+if(NOVA_P24_EMIT_LINK_MAP AND MSVC)
+    target_link_options(nova_p24_enhanced_assembly_tests PRIVATE
+        "/MAP:${CMAKE_BINARY_DIR}/bin/nova_p24_enhanced_assembly_tests.map"
+    )
+endif()
+
+option(NOVA_BUILD_P24_D3D12_HW "Build live Windows D3D12 Compute->Draw hardware verification test" OFF)
+if(NOVA_BUILD_P24_D3D12_HW)
+    set(NOVA_TARGET "windows" CACHE STRING "" FORCE)
+    set(NOVA_BACKEND "D3D12" CACHE STRING "" FORCE)
+    add_subdirectory("${NOVA_ROOT}/engine/rendering/rhi/backends/d3d12" "${CMAKE_BINARY_DIR}/d3d12_build" EXCLUDE_FROM_ALL)
+
+    add_executable(nova_p24_d3d12_compute_draw_tests
+        "${CMAKE_CURRENT_LIST_DIR}/test_p24_d3d12_compute_draw.cpp"
+        "${NOVA_ROOT}/engine/runtime_2d/vfx_canvas_output.cpp"
+        "${NOVA_ROOT}/engine/vfx/particle_buffer.cpp"
+        "${NOVA_ROOT}/engine/vfx/emitter.cpp"
+        "${NOVA_ROOT}/engine/vfx/vfx_system.cpp"
+    )
+    target_compile_definitions(nova_p24_d3d12_compute_draw_tests PRIVATE
+        NOVA_VFX_SEPARATE_DATA_LOADER_TU=1
+    )
+    target_include_directories(nova_p24_d3d12_compute_draw_tests PRIVATE
+        "${NOVA_ROOT}/engine/runtime_2d"
+        "${NOVA_ROOT}/engine/vfx"
+        "${NOVA_ROOT}/engine/vfx/data"
+        "${NOVA_ROOT}/engine/rendering/rhi/backends/d3d12"
+    )
+    target_link_libraries(nova_p24_d3d12_compute_draw_tests PRIVATE
+        nova_presentation_assembly
+        nova_presentation_contract
+        nova_vfx_compute
+        nova_rhi_compute
+        nova_rhi_d3d12
+        nova_presentation_time
+        nova_renderer_2d
+        nova_camera_2d
+        nova_render_core
+        nova_rhi
+        nova_scene
+        nova_foundation
+        d3d12
+        dxgi
+        user32
+    )
+    nova_apply_own_target_options(nova_p24_d3d12_compute_draw_tests)
+    set_target_properties(nova_p24_d3d12_compute_draw_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+endif()

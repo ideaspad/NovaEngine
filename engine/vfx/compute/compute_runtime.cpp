@@ -136,6 +136,9 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
 
         EmitterState st{};
         st.desc = ed;
+        for (uint32_t b = 0u; b < ed.burstCount && b < kMaxComputeBurstsPerEmitter; ++b) {
+            st.baseBurstCounts[b] = ed.bursts[b].count;
+        }
         st.groupId = graphRes.Value().emitterToGroup[i];
         st.expireStepDelta = expireDeltaRes.Value();
         st.layout = layoutRes.Value();
@@ -216,6 +219,7 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
     m_worldKey = desc.worldKey;
     m_instanceId = desc.instanceId;
     m_playGeneration = desc.playGeneration;
+    m_qualityTier = 3u;
     m_seed = desc.seed;
     m_stepHz = desc.stepHz;
     m_stepDt = stepDt;
@@ -1098,6 +1102,74 @@ void ComputeParticleRuntime::Cancel() noexcept {
     if (m_initialized) {
         m_drainCoordinator.Cancel();
     }
+}
+
+Result<void> ComputeParticleRuntime::ReplayWithNewPlayGeneration(uint32_t newPlayGeneration,
+                                                                 uint32_t qualityTier) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 55u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::DeviceLost, "cannot replay while device lost", 56u));
+    }
+    if (newPlayGeneration == 0u || newPlayGeneration <= m_playGeneration) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "newPlayGeneration must strictly increase", 57u));
+    }
+    if (qualityTier > 3u) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "qualityTier must be in 0..3", 58u));
+    }
+
+    static constexpr uint32_t kTierScalePct[4] = {25u, 50u, 75u, 100u};
+    const uint32_t scalePct = kTierScalePct[qualityTier];
+
+    const Result<void> drainReset = m_drainCoordinator.ResetForNewPlayGeneration(
+        m_worldKey, m_instanceId, newPlayGeneration, m_caps.deviceGeneration, m_groupGraph.groupCount);
+    if (drainReset.IsErr()) {
+        return drainReset;
+    }
+
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        em.committedPage.ClearContents();
+        em.candidatePageA.ClearContents();
+        em.candidatePageB.ClearContents();
+        if (em.desc.hasTrail) {
+            em.committedTrail.ClearHistory();
+            em.candidateTrail.ClearHistory();
+        }
+        em.committedTotalDropped = 0u;
+        em.candidateTotalDropped = 0u;
+        em.committedRateResidual = 0.0;
+        em.candidateRateResidual = 0.0;
+        for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
+            em.committedBurstCyclesFired[b] = 0u;
+            em.candidateBurstCyclesFired[b] = 0u;
+            if (b < em.desc.burstCount) {
+                const uint32_t baseCount = em.baseBurstCounts[b];
+                if (baseCount > 0u) {
+                    uint32_t scaled = static_cast<uint32_t>((static_cast<uint64_t>(baseCount) * scalePct + 50u) / 100u);
+                    if (scaled == 0u) {
+                        scaled = 1u;
+                    }
+                    em.desc.bursts[b].count = scaled > baseCount ? baseCount : scaled;
+                }
+            }
+        }
+    }
+
+    m_playGeneration = newPlayGeneration;
+    m_qualityTier = qualityTier;
+    m_committedStep = 0u;
+    m_stepZeroExecuted = false;
+    m_lastCommittedAnchor = Vec2(0.0f, 0.0f);
+    m_anchorHistory.Clear();
+    m_cascadeStats = ComputeCascadeStats{};
+    m_lastRoundDispatches.Clear();
+    m_lastRoundBarriers.Clear();
+    m_deviceState = ComputeRuntimeDeviceState::Ready;
+    return Result<void>::Success();
 }
 
 void ComputeParticleRuntime::MarkDeviceLost() noexcept {

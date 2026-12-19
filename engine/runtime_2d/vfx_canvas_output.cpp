@@ -1156,9 +1156,36 @@ namespace {
            caps.backend == rhi::BackendType::Vulkan || caps.backend == rhi::BackendType::WebGPU;
 }
 
+[[nodiscard]] bool ComputeCapabilitiesTampered(const vfx::compute::ComputeDeviceCapabilities& caps) noexcept {
+    if (caps.backend != rhi::BackendType::Auto && caps.profile != rhi::GraphicsProfile::Invalid &&
+        rhi::GraphicsBackend(caps.profile) != caps.backend) {
+        return true;
+    }
+    const bool nonComputeBackend = !ComputeBackendEligible(caps);
+    if (nonComputeBackend &&
+        (rhi::HasFeature(caps.features, rhi::Feature::Compute) || caps.supportsDirectInstancedComputeDraw ||
+         caps.supportsSingleDrawIndexedIndirect)) {
+        return true;
+    }
+    if (caps.supportsSingleDrawIndexedIndirect &&
+        (!caps.supportsDirectInstancedComputeDraw || !rhi::HasFeature(caps.features, rhi::Feature::Compute) ||
+         !rhi::HasFeature(caps.features, rhi::Feature::StorageBuffer))) {
+        return true;
+    }
+    if (caps.minStorageBufferOffsetAlignment != 0u &&
+        (!vfx::compute::IsPowerOfTwoU32(caps.minStorageBufferOffsetAlignment) ||
+         caps.minStorageBufferOffsetAlignment < 16u)) {
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] vfx::compute::ComputeExclusionReason CheckCanvasComputeCaps(
-    const vfx::compute::ComputeDeviceCapabilities& caps) noexcept {
+    const vfx::compute::ComputeDeviceCapabilities& caps, bool submissionHasComputeVariant) noexcept {
     using Reason = vfx::compute::ComputeExclusionReason;
+    if (ComputeCapabilitiesTampered(caps)) {
+        return Reason::TamperedCapability;
+    }
     if (!ComputeBackendEligible(caps)) {
         return Reason::UnsupportedBackend;
     }
@@ -1171,7 +1198,7 @@ namespace {
     if (!caps.queueSupportsComputeAndGraphics) {
         return Reason::MissingComputeGraphicsQueue;
     }
-    if (!caps.computeKernelVariantAvailable) {
+    if (!caps.computeKernelVariantAvailable || !submissionHasComputeVariant) {
         return Reason::MissingKernelVariant;
     }
     if (!caps.pipelinesVerified) {
@@ -1222,24 +1249,37 @@ Result<void> CanvasComputeOutput2D::RecordCompute(const VfxComputeCanvasSubmissi
     }
 
     const vfx::compute::ComputeDeviceCapabilities& caps = domainCtx.computeCaps;
+    outResult.appliedQualityTier = submission.qualityTier;
+    if (ComputeCapabilitiesTampered(caps)) {
+        outResult.exclusionReason = vfx::compute::ComputeExclusionReason::TamperedCapability;
+        domainCtx.lastComputeExclusion = vfx::compute::ComputeExclusionReason::TamperedCapability;
+        return Result<void>::Failure(MakeVfxOutputError(
+            ErrorCode::InvalidArgument, "tampered or spoofed compute capabilities rejected", 64u));
+    }
     if (submission.requestedMode == vfx::SimMode::CpuOnly) {
         outResult.resolvedPath = VfxExecutionPath::Cpu;
         outResult.drawMode = vfx::compute::ComputeDrawMode::None;
+        outResult.vertexStageConsumedComputeOutput = false;
         return Result<void>::Success();
     }
 
-    // 2. Capability & ForceGpu gate (WebGL2/GLES3/missing Compute/StorageBuffer/AsyncSummary rejected).
-    const vfx::compute::ComputeExclusionReason excl = CheckCanvasComputeCaps(caps);
+    // 2. Capability, shader-variant, & ForceGpu gate (WebGL2/GLES3/missing variant/AsyncSummary rejected).
+    const vfx::compute::ComputeExclusionReason excl = CheckCanvasComputeCaps(caps, submission.hasComputeShaderVariant);
     if (excl != vfx::compute::ComputeExclusionReason::None) {
         outResult.exclusionReason = excl;
         domainCtx.lastComputeExclusion = excl;
         if (submission.requestedMode == vfx::SimMode::ForceGpu || !submission.hasEquivalentCpuPath) {
             ++domainCtx.computeForceGpuRejectedCount;
             return Result<void>::Failure(MakeVfxOutputError(
-                ErrorCode::UnsupportedPlatform, "ForceGpu compute rejected on unsupported backend/capability", 64u));
+                ErrorCode::UnsupportedPlatform,
+                excl == vfx::compute::ComputeExclusionReason::MissingKernelVariant
+                    ? "ForceGpu compute rejected: required compute shader variant missing"
+                    : "ForceGpu compute rejected on unsupported backend/capability",
+                64u));
         }
         outResult.resolvedPath = VfxExecutionPath::Cpu;
         outResult.drawMode = vfx::compute::ComputeDrawMode::None;
+        outResult.vertexStageConsumedComputeOutput = false;
         ++domainCtx.computeFallbackToCpuCount;
         return Result<void>::Success();
     }
@@ -1306,7 +1346,8 @@ Result<void> CanvasComputeOutput2D::RecordCompute(const VfxComputeCanvasSubmissi
         }
     }
 
-    // 4. Optional RHI CommandEncoder recording for Direct path (or pass/pipeline validation for Indirect).
+    // 4. Optional RHI CommandEncoder recording for Direct path (or pass/pipeline/binding validation for Indirect).
+    // When an encoder is supplied, NEVER silently skip draw recording or accept missing compute-output bindings!
     if (encoder != nullptr) {
         if (!encoder->InRenderPass()) {
             return Result<void>::Failure(
@@ -1315,6 +1356,21 @@ Result<void> CanvasComputeOutput2D::RecordCompute(const VfxComputeCanvasSubmissi
         if (!submission.pipeline.IsValid()) {
             return Result<void>::Failure(
                 MakeVfxOutputError(ErrorCode::InvalidHandle, "invalid compute render pipeline", 76u));
+        }
+        if (!submission.quadVertexBuffer.IsValid() || !submission.quadIndexBuffer.IsValid()) {
+            return Result<void>::Failure(MakeVfxOutputError(
+                ErrorCode::InvalidHandle, "compute canvas draw requires valid quad vertex and index buffers", 76u));
+        }
+        uint32_t validBindGroups = 0u;
+        for (uint32_t g = 0u; g < static_cast<uint32_t>(submission.bindGroups.Size()); ++g) {
+            if (submission.bindGroups[g].IsValid()) {
+                ++validBindGroups;
+            }
+        }
+        if (submission.requireComputeOutputBinding && validBindGroups == 0u) {
+            return Result<void>::Failure(MakeVfxOutputError(
+                ErrorCode::InvalidHandle,
+                "compute canvas draw requires bind group exposing compute-written state page to vertex stage", 76u));
         }
         const Result<void> pipeRes = encoder->SetPipeline(submission.pipeline);
         if (pipeRes.IsErr()) {
@@ -1328,19 +1384,17 @@ Result<void> CanvasComputeOutput2D::RecordCompute(const VfxComputeCanvasSubmissi
                 }
             }
         }
-        if (!useIndirect && submission.quadVertexBuffer.IsValid() && submission.quadIndexBuffer.IsValid() &&
-            direct.drawInstanceUpperBound > 0u) {
-            const Result<void> vbRes =
-                encoder->SetVertexBuffer(0u, submission.quadVertexBuffer, submission.quadVertexOffset,
-                                         submission.quadVertexBytes);
-            if (vbRes.IsErr()) {
-                return vbRes;
-            }
-            const Result<void> ibRes =
-                encoder->SetIndexBuffer(submission.quadIndexBuffer, submission.quadIndexFormat, submission.quadIndexOffset);
-            if (ibRes.IsErr()) {
-                return ibRes;
-            }
+        const Result<void> vbRes = encoder->SetVertexBuffer(0u, submission.quadVertexBuffer, submission.quadVertexOffset,
+                                                            submission.quadVertexBytes);
+        if (vbRes.IsErr()) {
+            return vbRes;
+        }
+        const Result<void> ibRes =
+            encoder->SetIndexBuffer(submission.quadIndexBuffer, submission.quadIndexFormat, submission.quadIndexOffset);
+        if (ibRes.IsErr()) {
+            return ibRes;
+        }
+        if (!useIndirect) {
             const Result<void> drawRes =
                 encoder->DrawIndexed(direct.indexCountPerInstance, direct.drawInstanceUpperBound, 0u, 0, 0u);
             if (drawRes.IsErr()) {
@@ -1351,6 +1405,7 @@ Result<void> CanvasComputeOutput2D::RecordCompute(const VfxComputeCanvasSubmissi
 
     outResult.resolvedPath = VfxExecutionPath::ComputeGpu;
     outResult.recorded = true;
+    outResult.vertexStageConsumedComputeOutput = true;
     ++domainCtx.computeOutputsEvaluated;
     ++domainCtx.outputsEvaluated;
     domainCtx.computeStateUploadBytes += submission.stateUploadBytes;

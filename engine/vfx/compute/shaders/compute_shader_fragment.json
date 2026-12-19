@@ -5,6 +5,7 @@
   "excludedProfiles": ["web/WebGL2", "android/GLES3"],
   "supportedProfiles": ["windows/D3D12", "android/Vulkan", "ios/Metal"],
   "sourceFile": "engine/vfx/compute/shaders/particle_compute_kernels.slang",
+  "drawShaderSource": "engine/vfx/compute/shaders/particle_compute_draw.slang",
   "statePageHeaderBytes": 64,
   "spawnRequestStrideBytes": 64,
   "simUniformsBytes": 80,
@@ -26,6 +27,14 @@
     {
       "kernelId": "vfx.compute.prefix_scan_local",
       "entryPoint": "cs_prefix_scan_local",
+      "stage": "compute",
+      "workgroupSize": [64, 1, 1],
+      "sharedMemoryBytes": 256,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.prefix_scan_blocks",
+      "entryPoint": "cs_prefix_scan_blocks",
       "stage": "compute",
       "workgroupSize": [64, 1, 1],
       "sharedMemoryBytes": 256,
@@ -84,14 +93,33 @@
     {"group": 0, "binding": 8, "d3d12Register": "u6", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 40, "elementStride": 40},
     {"group": 0, "binding": 9, "d3d12Register": "t1", "kind": "storage_buffer_ro", "access": "read", "stageVisibility": 4, "minByteSize": 64, "elementStride": 64}
   ],
+  "drawStages": [
+    {
+      "stageId": "vfx.compute.draw_vs",
+      "entryPoint": "vs_compute_particle",
+      "stage": "vertex",
+      "consumesStatePageBinding": 1,
+      "consumesVisibleIndexBinding": 2,
+      "requiredCapabilities": ["StorageBuffer"]
+    },
+    {
+      "stageId": "vfx.compute.draw_ps",
+      "entryPoint": "ps_compute_particle",
+      "stage": "fragment",
+      "requiredCapabilities": []
+    }
+  ],
   "computeUses": [
     {
       "purposeId": "vfx.compute.stateful_direct",
       "drawMode": "DirectInstanced",
+      "drawVertexStage": "vfx.compute.draw_vs",
+      "drawFragmentStage": "vfx.compute.draw_ps",
       "requiredCapabilities": ["Compute", "StorageBuffer"],
       "stageSequence": [
         "vfx.compute.age_and_mark",
         "vfx.compute.prefix_scan_local",
+        "vfx.compute.prefix_scan_blocks",
         "vfx.compute.prefix_add_back",
         "vfx.compute.stable_compact",
         "vfx.compute.normal_emit",
@@ -101,10 +129,13 @@
     {
       "purposeId": "vfx.compute.stateful_indirect",
       "drawMode": "IndirectIndexed",
+      "drawVertexStage": "vfx.compute.draw_vs",
+      "drawFragmentStage": "vfx.compute.draw_ps",
       "requiredCapabilities": ["Compute", "IndirectIndexed", "StorageBuffer"],
       "stageSequence": [
         "vfx.compute.age_and_mark",
         "vfx.compute.prefix_scan_local",
+        "vfx.compute.prefix_scan_blocks",
         "vfx.compute.prefix_add_back",
         "vfx.compute.stable_compact",
         "vfx.compute.normal_emit",

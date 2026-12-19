@@ -211,6 +211,44 @@ class TestEnhancedRoutingRules(unittest.TestCase):
         d_ok = evaluate_enhanced_routing(spec_spine, DEVICE_PRESETS["WindowsD3D12"])
         self.assertTrue(d_ok.accepted)
 
+    def test_missing_compute_variant_force_gpu_fails_and_auto_falls_back_only_with_equivalent(self) -> None:
+        # Remove compute shader variant on capable D3D12 device:
+        # ForceGpu MUST fail closed; Auto falls back to CPU ONLY when cpu equivalent is declared!
+        spec_force = make_four_node_effect(SimMode.FORCE_GPU, has_compute_variants=False)
+        d_force = evaluate_enhanced_routing(spec_force, DEVICE_PRESETS["WindowsD3D12"])
+        self.assertFalse(d_force.accepted)
+        self.assertEqual(d_force.error_code, "UnsupportedPlatform")
+        self.assertIn("ComputeShaderVariant", d_force.missing_capabilities)
+
+        spec_auto_cpu = make_four_node_effect(SimMode.AUTO, has_compute_variants=False, has_cpu_equivalent=True)
+        d_auto_cpu = evaluate_enhanced_routing(spec_auto_cpu, DEVICE_PRESETS["WindowsD3D12"])
+        self.assertTrue(d_auto_cpu.accepted)
+        self.assertEqual(d_auto_cpu.diagnostic, DiagnosticCode.FALLBACK_TO_CPU)
+        by_g = {g.group_id: g for g in d_auto_cpu.group_decisions}
+        self.assertEqual(by_g["G10_halo"].selected_path, ExecutionPath.ANALYTIC_GPU)
+        self.assertEqual(by_g["G20_30_smoke_sparks"].selected_path, ExecutionPath.CPU_SOA)
+        self.assertEqual(by_g["G40_trail"].selected_path, ExecutionPath.CPU_SOA)
+
+        spec_auto_no_cpu = make_four_node_effect(
+            SimMode.AUTO, has_compute_variants=False, has_cpu_equivalent=False, fallback_asset=None
+        )
+        d_auto_fail = evaluate_enhanced_routing(spec_auto_no_cpu, DEVICE_PRESETS["WindowsD3D12"])
+        self.assertFalse(d_auto_fail.accepted)
+        self.assertEqual(d_auto_fail.diagnostic, DiagnosticCode.NO_EQUIVALENT_PATH)
+
+    def test_tampered_webgl2_claiming_compute_is_rejected(self) -> None:
+        tampered = replace(
+            DEVICE_PRESETS["WebGL2Desktop"],
+            has_compute_shader=True,
+            has_storage_buffer=True,
+            has_compute_vertex_storage_read=True,
+            compute_pipeline_verified=True,
+        )
+        d_force = evaluate_enhanced_routing(make_four_node_effect(SimMode.FORCE_GPU), tampered)
+        self.assertFalse(d_force.accepted)
+        self.assertEqual(d_force.error_code, "UnsupportedPlatform")
+        self.assertIn("ComputeBackend", d_force.missing_capabilities)
+
     def test_device_lost_blocks_assembly_until_rebuild(self) -> None:
         lost_caps = replace(DEVICE_PRESETS["WindowsD3D12"], device_lost=True)
         decision = evaluate_enhanced_routing(make_four_node_effect(SimMode.AUTO), lost_caps)
@@ -593,7 +631,7 @@ class TestShippingProfileStripping(unittest.TestCase):
             self.assertIn(token, web_audit)
 
     def test_live_p19_compute_shader_fragment_contract(self) -> None:
-        """Read-only verification of P19's landed compute_shader_fragment.json schemaVersion=3."""
+        """Read-only verification of P19/P24 compute_shader_fragment.json schemaVersion=3 & draw shader binding."""
         import json
 
         frag_path = REPO_ROOT / "engine/vfx/compute/shaders/compute_shader_fragment.json"
@@ -603,11 +641,18 @@ class TestShippingProfileStripping(unittest.TestCase):
         self.assertEqual(frag["schemaVersion"], 3)
         self.assertIn("web/WebGL2", frag["excludedProfiles"])
         self.assertIn("android/GLES3", frag["excludedProfiles"])
-        self.assertEqual(len(frag["computeStages"]), 7)
+        self.assertEqual(len(frag["computeStages"]), 8)
         self.assertEqual(len(frag["computeUses"]), 2)
+        draw_src = REPO_ROOT / frag["drawShaderSource"]
+        self.assertTrue(draw_src.is_file(), f"Missing compute draw shader: {draw_src}")
+        self.assertEqual(len(frag.get("drawStages", [])), 2)
         stage_ids = {s["kernelId"] for s in frag["computeStages"]}
+        self.assertIn("vfx.compute.prefix_scan_blocks", stage_ids)
+        draw_stage_ids = {s["stageId"] for s in frag["drawStages"]}
         for use in frag["computeUses"]:
             self.assertIn(use["drawMode"], ("DirectInstanced", "IndirectIndexed"))
+            self.assertIn(use.get("drawVertexStage"), draw_stage_ids)
+            self.assertIn(use.get("drawFragmentStage"), draw_stage_ids)
             for kid in use["stageSequence"]:
                 self.assertIn(kid, stage_ids)
             if use["drawMode"] == "IndirectIndexed":
@@ -853,7 +898,7 @@ class TestLiveProjectBuilderReexportCommonVsEnhanced(unittest.TestCase):
             self.assertEqual(em1["presentationProfile"]["profileTier"], "enhanced")
             self.assertTrue(em1["presentationProfile"]["compute"]["enabled"])
             self.assertFalse(em1["presentationProfile"]["compute"]["liveComputeHardwareVerified"])
-            self.assertEqual(em1["presentationProfile"]["compute"]["shaderFragment"]["stageCount"], 7)
+            self.assertEqual(em1["presentationProfile"]["compute"]["shaderFragment"]["stageCount"], 8)
             self.assertEqual(em1["presentationProfile"]["spine"]["runtimeMode"], "MockPrivateBridge")
             self.assertFalse(em1["presentationProfile"]["spine"]["officialVendorAdmitted"])
 

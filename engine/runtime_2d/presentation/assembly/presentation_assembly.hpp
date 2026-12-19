@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "device/rhi_types.hpp"
 #include "material_pipeline_registry.hpp"
 #include "memory/allocator.hpp"
 #include "sequence/array.hpp"
@@ -78,6 +79,15 @@ enum class EnhancedRoutingRejectReason : uint8_t {
     SpineOfficialVendorNotAdmitted = 12u,
     DeviceLost = 13u,
     InvalidConfig = 14u,
+    TamperedCapability = 15u,
+};
+
+// Explicit quality tier matching P22 quality.md & V12 (0=Minimal, 1=Low, 2=Medium, 3=High).
+enum class PresentationQualityTier : uint8_t {
+    Minimal = 0u,
+    Low = 1u,
+    Medium = 2u,
+    High = 3u,
 };
 
 inline constexpr uint32_t kMaxEnhancedRoutingGroups = 16u;
@@ -200,6 +210,9 @@ struct EnhancedRoutingCapabilities {
     uint16_t spineMajor = 0u;
     uint16_t spineMinor = 0u;
     bool deviceLost = false;
+    // Optional explicit backend/profile tags for tamper/spoofing cross-checks (Auto/Invalid skips tag check).
+    rhi::BackendType backend = rhi::BackendType::Auto;
+    rhi::GraphicsProfile graphicsProfile = rhi::GraphicsProfile::Invalid;
 };
 
 struct EnhancedGroupRoutingInput {
@@ -253,6 +266,50 @@ struct EnhancedEffectRoutingReport {
     FixedArray<EnhancedGroupRoutingDecision, kMaxEnhancedRoutingGroups> groupDecisions{};
 };
 
+// Quality-tier switch + replay budget result (V12 / P24).
+// Adjusts visual emission count / state bytes on replay while leaving HeadlessLogicFingerprint() untouched.
+struct QualityTierEffectBudget {
+    PresentationQualityTier tier = PresentationQualityTier::High;
+    uint32_t baseMaxParticles = 0u;
+    uint32_t scaledMaxParticles = 0u;
+    uint32_t baseBurstCount = 0u;
+    uint32_t scaledBurstCount = 0u;
+    uint32_t emissionScalePercent = 100u;
+    uint64_t estimatedStateBytes = 0u;
+    EffectResolvedPlan resolvedPlan = EffectResolvedPlan::Rejected;
+    EnhancedComputeDrawMode drawMode = EnhancedComputeDrawMode::None;
+};
+
+// Anti-spoofing verification record proving Compute output was genuinely consumed by draw stage (P24 / V01).
+struct ComputeDrawConsumptionEvidence {
+    rhi::BackendType declaredBackend = rhi::BackendType::Null;
+    rhi::BackendType actualBackend = rhi::BackendType::Null;
+    EffectResolvedPlan claimedPlan = EffectResolvedPlan::Rejected;
+    EffectResolvedPlan actualPlan = EffectResolvedPlan::Rejected;
+    EnhancedComputeDrawMode drawMode = EnhancedComputeDrawMode::None;
+    uint32_t computeDispatchCount = 0u;
+    uint32_t indirectDrawCount = 0u;
+    uint32_t directDrawCount = 0u;
+    bool storageBarrierVerified = false;
+    bool drawConsumesWrittenStatePage = false;
+    bool indirectArgsVerified = false;
+    bool cpuSyncReadbackDriven = false;
+    uint64_t renderedPixelHash = 0u;
+    uint64_t deviceGeneration = 0u;
+};
+
+// Validates that Compute capabilities are internally consistent and not spoofed/tampered.
+[[nodiscard]] Result<void> ValidateEnhancedRoutingCapabilities(const EnhancedRoutingCapabilities& caps) noexcept;
+
+// Scales an effect's visual emission budget deterministically for a quality tier switch + replay.
+[[nodiscard]] Result<QualityTierEffectBudget> ComputeQualityTierEffectBudget(
+    PresentationQualityTier tier, uint32_t baseMaxParticles, uint32_t baseBurstCount, bool criticalVisibility,
+    EffectResolvedPlan resolvedPlan, EnhancedComputeDrawMode drawMode = EnhancedComputeDrawMode::None) noexcept;
+
+// Validates a real Compute->Draw consumption record and rejects CPU/Analytic spoofing or disconnected draws.
+[[nodiscard]] Result<void> ValidateComputeDrawConsumptionEvidence(
+    const ComputeDrawConsumptionEvidence& evidence) noexcept;
+
 // Pure zero-STL SHA-256 (FIPS 180-4) for NPAC catalog, record, and closure digest verification.
 [[nodiscard]] LayoutDigest32 ComputeSha256(Span<const uint8_t> data) noexcept;
 
@@ -285,6 +342,12 @@ public:
 
     [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const PresentationProfileConfig& config) noexcept;
     void Shutdown() noexcept;
+
+    // TD-025 / P24: Atomically updates formal runtime feature switches (enableSpine, enableCompute,
+    // explicitEmptyCatalog, expected SHA-256 digests) without wiping active mounted catalog or logic fingerprint.
+    // Fails closed if attempting to disable Spine while SPN1 records are currently mounted.
+    [[nodiscard]] Result<void> ConfigureRuntimeProfile(const PresentationProfileConfig& config) noexcept;
+    [[nodiscard]] const PresentationProfileConfig& ActiveProfileConfig() const noexcept { return m_config; }
 
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] bool IsExplicitEmptyCatalog() const noexcept { return m_activeEmptyCatalog; }

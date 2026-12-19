@@ -347,6 +347,144 @@ FirstDivergenceReport CompareStageDigests(const FixedArray<uint64_t, 7>& expecte
     return FirstDivergenceReport{};
 }
 
+Result<void> ValidateEnhancedRoutingCapabilities(const EnhancedRoutingCapabilities& caps) noexcept {
+    const bool nonComputeBackend = (caps.backend == rhi::BackendType::WebGL2 || caps.backend == rhi::BackendType::Null ||
+                                    caps.graphicsProfile == rhi::GraphicsProfile::WebWebGL2 ||
+                                    caps.graphicsProfile == rhi::GraphicsProfile::AndroidGLES3);
+    if (nonComputeBackend &&
+        (caps.backendSupportsCompute || caps.computePipelinesVerified || caps.supportsSingleDrawIndexedIndirect)) {
+        return Result<void>::Failure(MakeAssemblyError(
+            ErrorCode::InvalidArgument, "tampered capability: non-compute backend/profile claims Compute support", 70u));
+    }
+    if (caps.backend != rhi::BackendType::Auto && caps.graphicsProfile != rhi::GraphicsProfile::Invalid &&
+        rhi::GraphicsBackend(caps.graphicsProfile) != caps.backend) {
+        return Result<void>::Failure(MakeAssemblyError(
+            ErrorCode::InvalidArgument, "tampered capability: backend disagrees with graphicsProfile", 71u));
+    }
+    if (caps.computePipelinesVerified &&
+        (!caps.backendSupportsCompute || !caps.hasComputeAndStorage || !caps.hasVertexStorageRead)) {
+        return Result<void>::Failure(MakeAssemblyError(
+            ErrorCode::InvalidArgument, "tampered capability: computePipelinesVerified without required compute features",
+            72u));
+    }
+    if (caps.supportsSingleDrawIndexedIndirect && (!caps.backendSupportsCompute || !caps.hasComputeAndStorage)) {
+        return Result<void>::Failure(MakeAssemblyError(
+            ErrorCode::InvalidArgument, "tampered capability: SingleDrawIndexedIndirect without Compute/Storage", 73u));
+    }
+    if (caps.officialSpineVendorAdmitted &&
+        (!caps.spineBridgeAvailable || caps.spineMajor != 4u || caps.spineMinor != 2u)) {
+        return Result<void>::Failure(MakeAssemblyError(
+            ErrorCode::InvalidArgument, "tampered capability: officialSpineVendorAdmitted without Spine 4.2 bridge", 74u));
+    }
+    return Result<void>::Success();
+}
+
+Result<QualityTierEffectBudget> ComputeQualityTierEffectBudget(
+    PresentationQualityTier tier, uint32_t baseMaxParticles, uint32_t baseBurstCount, bool criticalVisibility,
+    EffectResolvedPlan resolvedPlan, EnhancedComputeDrawMode drawMode) noexcept {
+    if (baseMaxParticles == 0u || resolvedPlan == EffectResolvedPlan::Rejected) {
+        return Result<QualityTierEffectBudget>::Failure(
+            MakeAssemblyError(ErrorCode::InvalidArgument, "invalid baseMaxParticles or rejected plan for quality budget", 75u));
+    }
+    uint32_t scalePct = 100u;
+    switch (tier) {
+        case PresentationQualityTier::Minimal: scalePct = 25u; break;
+        case PresentationQualityTier::Low: scalePct = 50u; break;
+        case PresentationQualityTier::Medium: scalePct = 75u; break;
+        case PresentationQualityTier::High: scalePct = 100u; break;
+        default:
+            return Result<QualityTierEffectBudget>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidArgument, "unknown PresentationQualityTier", 76u));
+    }
+    auto scaleCount = [&](uint32_t baseVal) noexcept -> uint32_t {
+        if (baseVal == 0u) {
+            return 0u;
+        }
+        uint32_t scaled = static_cast<uint32_t>((static_cast<uint64_t>(baseVal) * scalePct + 50u) / 100u);
+        if (scaled == 0u && criticalVisibility) {
+            scaled = 1u;
+        }
+        return scaled > baseVal ? baseVal : scaled;
+    };
+
+    QualityTierEffectBudget out{};
+    out.tier = tier;
+    out.baseMaxParticles = baseMaxParticles;
+    out.scaledMaxParticles = scaleCount(baseMaxParticles);
+    if (out.scaledMaxParticles == 0u) {
+        out.scaledMaxParticles = 1u;
+    }
+    out.baseBurstCount = baseBurstCount;
+    out.scaledBurstCount = scaleCount(baseBurstCount);
+    out.emissionScalePercent = scalePct;
+    // Matches P19 base SoA layout (64B header + 60B/particle aligned up to 256B).
+    const uint64_t rawBytes = 64u + static_cast<uint64_t>(out.scaledMaxParticles) * 60u;
+    out.estimatedStateBytes = (rawBytes + 255u) & ~UINT64_C(255);
+    out.resolvedPlan = resolvedPlan;
+    out.drawMode = drawMode;
+    return Result<QualityTierEffectBudget>::Success(out);
+}
+
+Result<void> ValidateComputeDrawConsumptionEvidence(const ComputeDrawConsumptionEvidence& ev) noexcept {
+    if (ev.declaredBackend != ev.actualBackend) {
+        return Result<void>::Failure(MakeAssemblyError(
+            ErrorCode::IncompatibleContent, "compute evidence backend mismatch (silent backend switch)", 80u));
+    }
+    if (ev.claimedPlan == EffectResolvedPlan::ComputeGpu) {
+        if (ev.actualPlan != EffectResolvedPlan::ComputeGpu) {
+            return Result<void>::Failure(MakeAssemblyError(
+                ErrorCode::IncompatibleContent, "compute spoofing rejected: CPU or Analytic masquerading as Compute", 81u));
+        }
+        const bool computeCapable = (ev.actualBackend == rhi::BackendType::D3D12 ||
+                                     ev.actualBackend == rhi::BackendType::Vulkan ||
+                                     ev.actualBackend == rhi::BackendType::Metal ||
+                                     ev.actualBackend == rhi::BackendType::WebGPU);
+        if (!computeCapable) {
+            return Result<void>::Failure(MakeAssemblyError(
+                ErrorCode::UnsupportedPlatform, "compute evidence on non-compute backend rejected", 82u));
+        }
+        if (ev.computeDispatchCount == 0u) {
+            return Result<void>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidState, "compute evidence missing GPU compute dispatch", 83u));
+        }
+        if (!ev.storageBarrierVerified) {
+            return Result<void>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidState, "compute evidence missing storage write->read barrier", 84u));
+        }
+        if (!ev.drawConsumesWrittenStatePage) {
+            return Result<void>::Failure(MakeAssemblyError(
+                ErrorCode::InvalidState, "compute evidence draw does not consume compute-written state page", 85u));
+        }
+        if (ev.cpuSyncReadbackDriven) {
+            return Result<void>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidState, "CPU synchronous readback driving step is forbidden", 86u));
+        }
+        if (ev.deviceGeneration == 0u) {
+            return Result<void>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidArgument, "compute evidence missing deviceGeneration", 87u));
+        }
+        if (ev.drawMode == EnhancedComputeDrawMode::SingleIndexedIndirect) {
+            if (!ev.indirectArgsVerified || ev.indirectDrawCount == 0u) {
+                return Result<void>::Failure(MakeAssemblyError(
+                    ErrorCode::InvalidState, "SingleIndexedIndirect evidence requires verified indirect args & draw", 88u));
+            }
+        } else if (ev.drawMode == EnhancedComputeDrawMode::DirectInstanced) {
+            if (ev.directDrawCount == 0u) {
+                return Result<void>::Failure(
+                    MakeAssemblyError(ErrorCode::InvalidState, "DirectInstanced evidence requires directDrawCount > 0", 89u));
+            }
+        } else {
+            return Result<void>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidArgument, "compute evidence missing Direct/Indirect draw mode", 90u));
+        }
+        if (ev.renderedPixelHash == 0u) {
+            return Result<void>::Failure(
+                MakeAssemblyError(ErrorCode::InvalidState, "compute evidence missing non-zero rendered pixel hash", 91u));
+        }
+    }
+    return Result<void>::Success();
+}
+
 Result<void> PresentationAssemblySession::Initialize(AllocatorContext allocator,
                                                      const PresentationProfileConfig& config) noexcept {
     if (!allocator.IsValid()) {
@@ -384,6 +522,22 @@ void PresentationAssemblySession::Shutdown() noexcept {
     m_residentExtensionPools = 0u;
     m_activeEmptyCatalog = false;
     m_initialized = false;
+}
+
+Result<void> PresentationAssemblySession::ConfigureRuntimeProfile(const PresentationProfileConfig& config) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeAssemblyError(ErrorCode::InvalidState, "assembly not initialized", 5u));
+    }
+    if (!config.enableSpine && m_residentExtensionPools > 0u) {
+        for (size_t i = 0u; i < m_activeRecords.Size(); ++i) {
+            if (m_activeRecords.Data()[i].kind == PresentationAssetKind::Spn1Spine) {
+                return Result<void>::Failure(MakeAssemblyError(
+                    ErrorCode::IncompatibleContent, "cannot disable Spine while SPN1 records remain mounted", 6u));
+            }
+        }
+    }
+    m_config = config;
+    return Result<void>::Success();
 }
 
 Result<void> PresentationAssemblySession::MountExplicitEmptyCatalog() noexcept {
@@ -818,6 +972,19 @@ Result<EnhancedEffectRoutingReport> PresentationAssemblySession::EvaluateEnhance
         report.rejectReason = EnhancedRoutingRejectReason::InvalidConfig;
         return Result<EnhancedEffectRoutingReport>::Failure(
             MakeAssemblyError(ErrorCode::InvalidArgument, "invalid enhanced routing request", 54u));
+    }
+    if (req.requestedMode != EffectExecutionMode::Auto && req.requestedMode != EffectExecutionMode::CpuOnly &&
+        req.requestedMode != EffectExecutionMode::ForceGpu) {
+        report.errorCode = ErrorCode::InvalidArgument;
+        report.rejectReason = EnhancedRoutingRejectReason::InvalidConfig;
+        return Result<EnhancedEffectRoutingReport>::Failure(
+            MakeAssemblyError(ErrorCode::InvalidArgument, "unknown EffectExecutionMode in enhanced routing request", 54u));
+    }
+    const Result<void> capIntegrity = ValidateEnhancedRoutingCapabilities(caps);
+    if (capIntegrity.IsErr()) {
+        report.errorCode = ErrorCode::InvalidArgument;
+        report.rejectReason = EnhancedRoutingRejectReason::TamperedCapability;
+        return Result<EnhancedEffectRoutingReport>::Failure(capIntegrity.GetError());
     }
     if (caps.deviceLost) {
         report.errorCode = ErrorCode::DeviceLost;

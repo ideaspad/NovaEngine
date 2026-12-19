@@ -53,6 +53,7 @@ enum class ComputeExclusionReason : uint8_t {
     MissingCpuEquivalent = 15u,
     MissingKernelVariant = 16u,
     SingleIndirectNotSupported = 17u,
+    TamperedCapability = 18u,
 };
 
 [[nodiscard]] const char* ComputeExclusionReasonName(ComputeExclusionReason reason) noexcept;
@@ -89,6 +90,9 @@ struct ComputeDeviceCapabilities {
     bool recoveryHistorySupported = false;
     bool computeKernelVariantAvailable = true;
 };
+
+// Validates that ComputeDeviceCapabilities has no spoofed/contradictory backend/profile/feature flags.
+[[nodiscard]] Result<void> ValidateComputeCapabilitiesIntegrity(const ComputeDeviceCapabilities& caps) noexcept;
 
 // Describes one emitter node participating in dependency-group locking and path routing.
 struct ComputeEmitterPlanInput {

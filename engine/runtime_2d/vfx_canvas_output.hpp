@@ -415,6 +415,10 @@ struct VfxComputeCanvasSubmission {
     vfx::compute::ComputeDirectDrawDescriptor directDraw{};
     vfx::compute::ComputeIndirectDrawDescriptor indirectDraw{};
     uint64_t stateUploadBytes = 0u;
+    // P24 formal compute variant & draw-stage consumption gates (backward-compatible defaults).
+    bool hasComputeShaderVariant = true;
+    bool requireComputeOutputBinding = true;
+    uint32_t qualityTier = 3u;
 };
 
 struct VfxComputeCanvasResult {
@@ -424,6 +428,8 @@ struct VfxComputeCanvasResult {
     uint32_t instancesSubmitted = 0u;
     uint32_t emptyInstanceVertexCost = 0u;
     bool recorded = false;
+    bool vertexStageConsumedComputeOutput = false;
+    uint32_t appliedQualityTier = 3u;
 };
 
 // P19 Stateful GPU Compute particle canvas output adapter (header-only dep on engine/vfx/compute/ types

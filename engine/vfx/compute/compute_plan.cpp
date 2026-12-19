@@ -31,6 +31,9 @@ namespace {
                                                              const ComputeDeviceCapabilities& caps,
                                                              ComputeRecoveryPolicy recoveryPolicy,
                                                              rhi::Feature& outMissingFeatures) noexcept {
+    if (ValidateComputeCapabilitiesIntegrity(caps).IsErr()) {
+        return ComputeExclusionReason::TamperedCapability;
+    }
     if (!BackendSupportsCompute(caps)) {
         if (!rhi::HasFeature(caps.features, rhi::Feature::Compute)) {
             outMissingFeatures = outMissingFeatures | rhi::Feature::Compute;
@@ -133,8 +136,33 @@ const char* ComputeExclusionReasonName(ComputeExclusionReason reason) noexcept {
         case ComputeExclusionReason::MissingCpuEquivalent: return "MissingCpuEquivalent";
         case ComputeExclusionReason::MissingKernelVariant: return "MissingKernelVariant";
         case ComputeExclusionReason::SingleIndirectNotSupported: return "SingleIndirectNotSupported";
+        case ComputeExclusionReason::TamperedCapability: return "TamperedCapability";
     }
     return "Unknown";
+}
+
+Result<void> ValidateComputeCapabilitiesIntegrity(const ComputeDeviceCapabilities& caps) noexcept {
+    if (caps.backend != rhi::BackendType::Auto && caps.profile != rhi::GraphicsProfile::Invalid &&
+        rhi::GraphicsBackend(caps.profile) != caps.backend) {
+        return Result<void>::Failure(
+            MakePlanError(ErrorCode::InvalidArgument, "tampered capabilities: backend disagrees with profile", 30u));
+    }
+    const bool nonCompute = !BackendSupportsCompute(caps);
+    if (nonCompute &&
+        (rhi::HasFeature(caps.features, rhi::Feature::Compute) || caps.supportsDirectInstancedComputeDraw ||
+         caps.supportsSingleDrawIndexedIndirect)) {
+        return Result<void>::Failure(MakePlanError(
+            ErrorCode::InvalidArgument, "tampered capabilities: non-compute backend claims Compute support", 31u));
+    }
+    if (caps.supportsSingleDrawIndexedIndirect &&
+        (!caps.supportsDirectInstancedComputeDraw || !rhi::HasFeature(caps.features, rhi::Feature::Compute) ||
+         !rhi::HasFeature(caps.features, rhi::Feature::StorageBuffer))) {
+        return Result<void>::Failure(MakePlanError(
+            ErrorCode::InvalidArgument,
+            "tampered capabilities: SingleDrawIndexedIndirect claimed without DirectInstanced/Compute/StorageBuffer",
+            32u));
+    }
+    return Result<void>::Success();
 }
 
 Result<ComputeGroupGraphResult> BuildComputeDependencyGroups(Span<const ComputeEmitterPlanInput> emitters) noexcept {
@@ -318,6 +346,12 @@ ComputeEffectPlanReport EvaluateComputeEffectPlan(const ComputeGroupGraphResult&
         report.reason = StringView("empty or invalid ComputeGroupGraphResult");
         return report;
     }
+    if (ValidateComputeCapabilitiesIntegrity(caps).IsErr()) {
+        report.supported = false;
+        report.diagnostic = CapabilityDiagnosticCode::InvalidConfig;
+        report.reason = StringView("InvalidConfig: tampered or contradictory ComputeDeviceCapabilities rejected");
+        return report;
+    }
     report.groupCount = graph.groupCount;
 
     bool allSupported = true;
@@ -440,6 +474,10 @@ Result<ComputeEffectPlanReport> SelectComputeEffectPlan(const ComputeGroupGraphR
     if (graph.groupCount == 0u || graph.groupCount > kMaxComputeDependencyGroups) {
         return Result<ComputeEffectPlanReport>::Failure(
             MakePlanError(ErrorCode::InvalidArgument, "empty or invalid ComputeGroupGraphResult", 1u));
+    }
+    const Result<void> capCheck = ValidateComputeCapabilitiesIntegrity(caps);
+    if (capCheck.IsErr()) {
+        return Result<ComputeEffectPlanReport>::Failure(capCheck.GetError());
     }
     const ComputeEffectPlanReport report = EvaluateComputeEffectPlan(graph, caps, requestedMode, recoveryPolicy);
     if (!report.supported) {
