@@ -43,6 +43,84 @@ struct Renderer2DConfig {
     // Borrowed for Initialize only. Formal packages require both, rebuilt together on device recovery.
     Span<const uint8_t> shaderManifestV2{};
     Span<const uint8_t> builtinNvsh{};
+    bool enableModalBackdropBlur = false;
+};
+
+// TD-020: Path A/B/C & TD-030 dynamic offscreen render target telemetry.
+struct FramePathTelemetry {
+    uint32_t logicalPassCount = 0u;
+    uint32_t physicalPassCount = 0u;
+    uint32_t mergedPassCount = 0u;
+    uint32_t culledPassCount = 0u;
+    uint32_t blurPassesExecuted = 0u;
+    uint32_t blurPassesCulled = 0u;
+    bool modalBackdropBlurEnabled = false;
+    bool modalBackdropBlurActive = false;
+    bool passMergingEnabled = true;
+    bool worldCaptureExecuted = false;
+    bool fullFrameCaptureExecuted = false;
+    uint64_t blurResidentBytes = 0u;
+    uint64_t blurPeakBytes = 0u;
+    uint32_t offscreenTargetsRendered = 0u;
+    uint32_t offscreenPassCount = 0u;
+    uint32_t offscreenSubmitCount = 0u;
+    uint64_t offscreenCpuRenderNs = 0u;
+};
+
+// TD-030: Per-offscreen-target dynamic camera descriptor.
+struct OffscreenCameraConfig {
+    Vec2 position{0.0f, 0.0f};
+    float zoom = 1.0f;
+    float rotationRad = 0.0f;
+    rhi::ColorF clearColor{0.08f, 0.12f, 0.20f, 1.0f};
+    Rect2 viewportRect{};
+    bool hasViewportRect = false;
+    uint32_t kindMask = 0u; // 0 => include all active SceneWorld entity kinds
+    bool renderLivePresentation = true;
+};
+
+// TD-030: Per-target render / error status (localized to individual logical target slot).
+struct OffscreenTargetRenderStatus {
+    uint32_t targetSlot = 0u;
+    bool active = false;
+    bool hasCamera = false;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint64_t contentVersion = 0u;
+    uint64_t cameraGeneration = 0u;
+    uint64_t extractedSceneHash = 0u;
+    uint32_t extractedDrawCount = 0u;
+    uint32_t renderCount = 0u;
+    uint32_t failureCount = 0u;
+    bool clampedEmptyViewport = false;
+    rhi::SubmissionToken lastSubmissionToken{};
+    Error lastError{};
+};
+
+// TD-030: Explicit per-target recovery report on RebindDevice (never masks partial failure).
+struct OffscreenRecoveryReport {
+    uint32_t totalActiveTargets = 0u;
+    uint32_t recoveredTargetCount = 0u;
+    uint32_t failedTargetCount = 0u;
+    uint32_t firstFailedTargetSlot = 0u;
+    uint32_t firstFailedTargetOrdinal = UINT32_MAX;
+    bool allRecovered = true;
+    Error firstError{};
+};
+
+// TD-030: Result of hit-testing / clicking a <nova-view> slot via last committed frame snapshot.
+struct OffscreenSlotHitInfo {
+    bool hit = false;
+    ErrorCode rejectReason = ErrorCode::Ok;
+    uint32_t documentSlot = 0u;
+    uint32_t slotIndex = 0u;
+    uint32_t targetSlot = 0u;
+    uint64_t presentationToken = 0u;
+    Vec2 sourcePoint{};
+    Vec2 uvPoint{};
+    Vec2 targetPixelPoint{};
+    Vec2 worldPoint{};
+    bool hasWorldPoint = false;
 };
 
 struct Renderer2DImpl;
@@ -108,6 +186,33 @@ public:
     // Synchronizes GPU and reads back the offscreen color texture into tightly-packed top-left RGBA8.
     [[nodiscard]] Result<void> ReadbackRGBA8(Span<uint8_t> outRgba) noexcept;
     [[nodiscard]] Result<bool> ConsumePendingReadback(Span<uint8_t> outRgba) noexcept;
+
+    // TD-020: Path A / Path B (modal backdrop blur) / Path C (world vs full-frame capture) controls.
+    void SetModalBackdropBlurEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsModalBackdropBlurEnabled() const noexcept;
+    void SetModalBackdropActive(bool active) noexcept;
+    [[nodiscard]] bool IsModalBackdropActive() const noexcept;
+    void SetPassMergingEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsPassMergingEnabled() const noexcept;
+    void RequestWorldCapture() noexcept;
+    void RequestFullFrameCapture() noexcept;
+    void CancelPendingCaptures() noexcept;
+    [[nodiscard]] bool HasPendingWorldCapture() const noexcept;
+    [[nodiscard]] bool HasPendingFullFrameCapture() const noexcept;
+    [[nodiscard]] bool HasCapturedWorldFrame() const noexcept;
+    [[nodiscard]] bool HasCapturedFullFrame() const noexcept;
+    [[nodiscard]] Result<void> ReadbackWorldCaptureRGBA8(Span<uint8_t> outRgba) noexcept;
+    [[nodiscard]] Result<void> ReadbackFullFrameCaptureRGBA8(Span<uint8_t> outRgba) noexcept;
+    [[nodiscard]] FramePathTelemetry LastFramePathTelemetry() const noexcept;
+
+    // TD-030: Dynamic offscreen render target execution (0 WaitIdle, clamped viewport, real RHI pass).
+    [[nodiscard]] Result<rhi::SubmissionToken> RenderOffscreenTarget(
+        rhi::TextureHandle targetTex, uint32_t targetWidth, uint32_t targetHeight,
+        const Mat3& worldToTargetPixel, rhi::Rect2D clampedViewport, rhi::ColorF clearColor,
+        const render::Graphics2D& graphics, render::Batcher2D& batcher,
+        uint32_t* outDrawCalls = nullptr, bool skipDrawsOnEmptyViewport = false) noexcept;
+    [[nodiscard]] Result<void> ReadbackTextureRGBA8(rhi::TextureHandle texture, uint32_t width, uint32_t height,
+                                                    Span<uint8_t> outRgba) noexcept;
 
     // External sprite texture loading (PNG file, PNG byte stream, raw RGBA8 pixels, or C12 CookedBundle).
     // All paths unify through C12 AssetManager + Hydration monotonic versions, leases & reader/fence retirement.
@@ -186,6 +291,13 @@ private:
     friend class Runtime2DApp;
     [[nodiscard]] Result<void> ValidateReplacementDevice(const rhi::IDevice* newDevice) const noexcept;
     void BindWorldProjection(uint16_t canvas, const Mat3& toScreen) noexcept;
+    void SetScreenCanvasId(uint16_t screenCanvasId) noexcept;
+    void RecordOffscreenFrameStats(uint32_t targetsRendered, uint32_t passCount, uint32_t submitCount,
+                                   uint64_t cpuRenderNs) noexcept;
+    void SetRuntimeAppLifecycleHooks(
+        void* ctx,
+        Result<void> (*onRebound)(void* ctx, uint32_t newGeneration, rhi::IDevice* activeDevice) noexcept,
+        void (*onLost)(void* ctx) noexcept, void (*onShutdown)(void* ctx) noexcept) noexcept;
     struct FrameBuffers {
         rhi::BufferHandle instanceBuf{};
         size_t instanceCapBytes = 0u;
@@ -288,5 +400,41 @@ private:
     uint32_t m_deviceGeneration = 0u;
     Renderer2DImpl* m_impl = nullptr;
 };
+
+class Runtime2DApp;
+
+// TD-020 formal Runtime2D Path B modal backdrop blur & Path C world/full-frame capture facade.
+[[nodiscard]] Result<void> SetRuntimeModalBackdropBlurEnabled(Runtime2DApp& app, bool enabled) noexcept;
+[[nodiscard]] bool IsRuntimeModalBackdropBlurEnabled(const Runtime2DApp& app) noexcept;
+void SetRuntimePassMergingEnabled(Runtime2DApp& app, bool enabled) noexcept;
+[[nodiscard]] Result<void> RequestRuntimeWorldCapture(Runtime2DApp& app) noexcept;
+[[nodiscard]] Result<void> RequestRuntimeFullFrameCapture(Runtime2DApp& app) noexcept;
+[[nodiscard]] bool HasRuntimeCapturedWorldFrame(const Runtime2DApp& app) noexcept;
+[[nodiscard]] bool HasRuntimeCapturedFullFrame(const Runtime2DApp& app) noexcept;
+[[nodiscard]] Result<void> ReadbackRuntimeWorldCaptureRGBA8(Runtime2DApp& app, Span<uint8_t> outRgba) noexcept;
+[[nodiscard]] Result<void> ReadbackRuntimeFullFrameCaptureRGBA8(Runtime2DApp& app, Span<uint8_t> outRgba) noexcept;
+[[nodiscard]] FramePathTelemetry QueryRuntimeFramePathTelemetry(const Runtime2DApp& app) noexcept;
+
+// TD-030 formal Runtime2D dynamic camera-driven offscreen RT & hit-test/recovery facade.
+[[nodiscard]] Result<void> SetRuntimeOffscreenTargetCamera(Runtime2DApp& app, uint32_t targetSlot,
+                                                           const OffscreenCameraConfig& camera) noexcept;
+[[nodiscard]] Result<void> ClearRuntimeOffscreenTargetCamera(Runtime2DApp& app, uint32_t targetSlot) noexcept;
+[[nodiscard]] Result<void> ReadbackRuntimeOffscreenTargetRGBA8(Runtime2DApp& app, uint32_t targetSlot,
+                                                               Span<uint8_t> outRgba) noexcept;
+[[nodiscard]] Result<OffscreenTargetRenderStatus> QueryRuntimeOffscreenTargetStatus(const Runtime2DApp& app,
+                                                                                    uint32_t targetSlot) noexcept;
+[[nodiscard]] OffscreenRecoveryReport QueryRuntimeOffscreenRecoveryReport(const Runtime2DApp& app) noexcept;
+[[nodiscard]] Result<OffscreenSlotHitInfo> HitTestRuntimeNovaViewLogical(const Runtime2DApp& app,
+                                                                         Vec2 logicalPoint) noexcept;
+[[nodiscard]] Result<OffscreenSlotHitInfo> ClickRuntimeNovaViewLogical(Runtime2DApp& app, Vec2 logicalPoint,
+                                                                       uint32_t pointerId = 1u) noexcept;
+
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+void SetRuntimeOffscreenUploadFaultForTest(Runtime2DApp& app, uint32_t targetSlot, bool failNextUpload) noexcept;
+void SetRuntimeOffscreenRebuildAllocFaultForTest(Runtime2DApp& app, uint32_t targetSlot,
+                                                 bool failNextRebuild) noexcept;
+void SetRuntimeOffscreenRebuildOrdinalFaultForTest(Runtime2DApp& app, uint32_t activeTargetOrdinal,
+                                                   bool failNextRebuild) noexcept;
+#endif
 
 } // namespace nova::runtime2d

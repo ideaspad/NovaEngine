@@ -29,6 +29,14 @@ inline constexpr uint64_t kSpriteAtlasAssetGuid = UINT64_C(0x5232445350520001);
 inline constexpr size_t kBindGroupCacheLimit = 128u;
 inline constexpr size_t kMaxExternalViewCache = 128u;
 inline constexpr size_t kMaxProjectTextures = 64u;
+inline constexpr uint32_t kMaxOffscreenGpuTargets = 16u;
+inline constexpr uint32_t kOffscreenBindGroupCacheLimit = 64u;
+inline constexpr uint32_t kPostInstanceCount = 16u;
+inline constexpr uint32_t kPostBlurHOffset = 0u;
+inline constexpr uint32_t kPostBlurVOffset = 5u;
+inline constexpr uint32_t kPostCompSceneOffset = 10u;
+inline constexpr uint32_t kPostCompBlurOffset = 11u;
+inline constexpr uint32_t kPostBlitOffset = 12u;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define R2D_NOINLINE __attribute__((noinline))
@@ -211,6 +219,23 @@ struct CanvasFrameData {
 };
 static_assert(offsetof(CanvasFrameData, world) == 256u);
 
+struct PostViewportData {
+    ViewportUboData full{};
+    uint8_t padding[256u - sizeof(ViewportUboData)]{};
+    ViewportUboData half{};
+};
+static_assert(offsetof(PostViewportData, half) == 256u);
+
+[[nodiscard]] constexpr uint32_t PackAbgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept {
+    return static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8u) | (static_cast<uint32_t>(b) << 16u) |
+           (static_cast<uint32_t>(a) << 24u);
+}
+
+[[nodiscard]] inline bool BackendUsesBottomLeftFbo(rhi::BackendType backend) noexcept {
+    // WebGL2 and Android GLES3 share BackendType::WebGL2 (value 2) and bottom-left FBO texture origin.
+    return backend == rhi::BackendType::WebGL2;
+}
+
 [[nodiscard]] R2D_NOINLINE Result<Array<uint8_t>> PackNrg1Texture(AllocatorContext alloc, uint32_t width,
                                                                   uint32_t height,
                                                                   Span<const uint8_t> rgbaPixels) noexcept {
@@ -304,11 +329,23 @@ struct Renderer2DImpl {
     };
 
     struct FramePassState {
-        rhi::TextureHandle targetTex{};
-        rhi::TextureViewHandle targetView{};
+        rhi::TextureHandle worldTargetTex{};
+        rhi::TextureViewHandle worldTargetView{};
+        rhi::TextureHandle finalTargetTex{};
+        rhi::TextureViewHandle finalTargetView{};
         rhi::Extent2D targetExtent{0u, 0u};
+        rhi::Extent2D blurExtent{0u, 0u};
         rhi::ColorF clearColor{0.0f, 0.0f, 0.0f, 1.0f};
         const render::Batcher2D* batcher = nullptr;
+        size_t worldBatchBegin = 0u;
+        size_t worldBatchEnd = 0u;
+        size_t uiBatchBegin = 0u;
+        size_t uiBatchEnd = 0u;
+        bool splitWorldAndUi = false;
+        bool modalBackdropBlurEnabled = false;
+        bool blurActive = false;
+        bool captureWorld = false;
+        bool captureFullFrame = false;
         rhi::BufferHandle instanceBuf{};
         rhi::BufferHandle meshVertBuf{};
         rhi::BufferHandle meshIdx16Buf{};
@@ -323,9 +360,224 @@ struct Renderer2DImpl {
         bool hasMeshIdx16 = false;
         bool hasMeshIdx32 = false;
         rhi::TextureHandle whiteTex{};
+        // TD-020 Path B / Path C textures, pipelines, and post-process buffers.
+        rhi::TextureHandle blurSceneTex{};
+        rhi::TextureViewHandle blurSceneView{};
+        rhi::TextureHandle blurTexX{};
+        rhi::TextureViewHandle blurViewX{};
+        rhi::TextureHandle blurTexY{};
+        rhi::TextureViewHandle blurViewY{};
+        rhi::TextureHandle worldCaptureTex{};
+        rhi::TextureViewHandle worldCaptureView{};
+        rhi::TextureHandle fullCaptureTex{};
+        rhi::TextureViewHandle fullCaptureView{};
+        rhi::BufferHandle postInstanceBuf{};
+        rhi::BufferHandle postViewportUbo{};
+        rhi::BindGroupHandle postFullVpBg{};
+        rhi::BindGroupHandle postHalfVpBg{};
+        rhi::BindGroupHandle blurHBg{};
+        rhi::BindGroupHandle blurVBg{};
+        rhi::BindGroupHandle compSceneBg{};
+        rhi::BindGroupHandle compBlurBg{};
+        rhi::BindGroupHandle worldCapBg{};
+        rhi::BindGroupHandle fullCapBg{};
+        rhi::RenderPipelineHandle quadOpaquePipeline{};
+        rhi::RenderPipelineHandle quadAlphaPipeline{};
+        rhi::RenderPipelineHandle quadAdditivePipeline{};
         RenderGraphFaultMode faultMode = RenderGraphFaultMode::None;
         render::BatchSubmitResult recordedResult{};
     };
+
+    [[nodiscard]] static Result<void> DeclareBatchRangeUses(const FramePassState& st, size_t beginBatch,
+                                                            size_t endBatch, bool allowFaultOmit,
+                                                            render::PassUsageList& out) noexcept {
+        Result<void> r = Result<void>::Success();
+        if (beginBatch >= endBatch || st.batcher == nullptr) {
+            return r;
+        }
+        if (st.viewportUbo.IsValid()) {
+            r = out.Add(render::PassUsage::BufferRead(st.viewportUbo.value, rhi::PipelineStage::VertexShader,
+                                                      rhi::AccessFlags::UniformRead, 0u, sizeof(CanvasFrameData)));
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+        if (st.hasInstances && st.instanceBuf.IsValid() && st.instanceBytes > 0u) {
+            render::PassUsage u = render::PassUsage::BufferRead(
+                st.instanceBuf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead, 0u,
+                static_cast<uint64_t>(st.instanceBytes));
+            u.dynamicSize = true;
+            r = out.Add(u);
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+        if (st.hasMeshVerts && st.meshVertBuf.IsValid() && st.meshVertBytes > 0u) {
+            render::PassUsage u = render::PassUsage::BufferRead(
+                st.meshVertBuf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead, 0u,
+                static_cast<uint64_t>(st.meshVertBytes));
+            u.dynamicSize = true;
+            r = out.Add(u);
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+        if (st.hasMeshIdx16 && st.meshIdx16Buf.IsValid() && st.meshIdx16Bytes > 0u) {
+            render::PassUsage u = render::PassUsage::BufferRead(
+                st.meshIdx16Buf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::IndexBufferRead, 0u,
+                static_cast<uint64_t>(st.meshIdx16Bytes));
+            u.dynamicSize = true;
+            r = out.Add(u);
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+        if (st.hasMeshIdx32 && st.meshIdx32Buf.IsValid() && st.meshIdx32Bytes > 0u) {
+            render::PassUsage u = render::PassUsage::BufferRead(
+                st.meshIdx32Buf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::IndexBufferRead, 0u,
+                static_cast<uint64_t>(st.meshIdx32Bytes));
+            u.dynamicSize = true;
+            r = out.Add(u);
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+
+        // Collect deduplicated sampled textures and external buffers referenced by batches in [beginBatch, endBatch).
+        // P1-03: Never silently drop over-capacity declarations; fail explicitly with OutOfCapacity.
+        rhi::TextureHandle declaredTex[64]{};
+        uint32_t declaredTexCount = 0u;
+        auto addTex = [&](rhi::TextureHandle t) noexcept -> Result<void> {
+            const rhi::TextureHandle resolved = t.IsValid() ? t : st.whiteTex;
+            if (!resolved.IsValid()) {
+                return Result<void>::Success();
+            }
+            for (uint32_t i = 0u; i < declaredTexCount; ++i) {
+                if (declaredTex[i] == resolved) {
+                    return Result<void>::Success();
+                }
+            }
+            if (declaredTexCount >= 64u) {
+                return Result<void>::Failure(MakeRendererError(
+                    ErrorCode::OutOfCapacity, "pass exceeds 64 distinct sampled texture declarations", 35u));
+            }
+            declaredTex[declaredTexCount++] = resolved;
+            return Result<void>::Success();
+        };
+
+        struct DeclaredExtBufRange {
+            rhi::BufferHandle buf{};
+            rhi::AccessFlags access = rhi::AccessFlags::None;
+            uint64_t offset = 0u;
+            uint64_t sizeBytes = 0u;
+        };
+        DeclaredExtBufRange declaredExtBuf[32]{};
+        uint32_t declaredExtBufCount = 0u;
+        auto addExtBuf = [&](rhi::BufferHandle b, rhi::AccessFlags access, uint64_t offset,
+                             uint64_t sizeBytes) noexcept -> Result<void> {
+            if (!b.IsValid() || sizeBytes == 0u) {
+                return Result<void>::Success();
+            }
+            for (uint32_t i = 0u; i < declaredExtBufCount; ++i) {
+                if (declaredExtBuf[i].buf == b && declaredExtBuf[i].access == access &&
+                    declaredExtBuf[i].offset == offset && declaredExtBuf[i].sizeBytes == sizeBytes) {
+                    return Result<void>::Success();
+                }
+            }
+            if (declaredExtBufCount >= 32u) {
+                return Result<void>::Failure(MakeRendererError(
+                    ErrorCode::OutOfCapacity, "pass exceeds 32 distinct external buffer declarations", 36u));
+            }
+            declaredExtBuf[declaredExtBufCount++] = DeclaredExtBufRange{b, access, offset, sizeBytes};
+            return out.Add(
+                render::PassUsage::BufferRead(b.value, rhi::PipelineStage::VertexInput, access, offset, sizeBytes));
+        };
+
+        const Span<const render::DrawBatch2D> batches = st.batcher->Batches();
+        for (size_t i = beginBatch; i < endBatch && i < batches.Size(); ++i) {
+            const render::DrawBatch2D& b = batches[i];
+            if (b.kind == render::Draw2DKind::InstancedQuad48B) {
+                r = addTex(st.whiteTex);
+                if (r.IsErr()) {
+                    return r;
+                }
+                for (uint32_t s = 0u; s < b.textureSlotCount && s < 4u; ++s) {
+                    r = addTex(b.textureSlots[s]);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                }
+            } else {
+                const rhi::TextureHandle srcTex = b.textureSlotCount > 0u ? b.textureSlots[0] : st.whiteTex;
+                r = addTex(srcTex);
+                if (r.IsErr()) {
+                    return r;
+                }
+                if (b.usesExternalGpuBuffers) {
+                    const uint64_t vbBytes = static_cast<uint64_t>(b.vertexCount) * sizeof(render::Vertex2D);
+                    r = addExtBuf(b.externalVertexBuffer, rhi::AccessFlags::VertexBufferRead, 0u, vbBytes);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                    const uint64_t idxElemBytes = (b.indexFormat == rhi::IndexFormat::Uint16) ? 2u : 4u;
+                    const uint64_t ibOffset = static_cast<uint64_t>(b.externalIndexOffset) * idxElemBytes;
+                    const uint64_t ibBytes = static_cast<uint64_t>(b.elementCount) * idxElemBytes;
+                    r = addExtBuf(b.externalIndexBuffer, rhi::AccessFlags::IndexBufferRead, ibOffset, ibBytes);
+                    if (r.IsErr()) {
+                        return r;
+                    }
+                }
+            }
+        }
+
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+        const uint32_t startIdx =
+            (allowFaultOmit && st.faultMode == RenderGraphFaultMode::OmitSampledTextureDecl && declaredTexCount > 0u)
+                ? 1u
+                : 0u;
+#else
+        (void)allowFaultOmit;
+        const uint32_t startIdx = 0u;
+#endif
+        for (uint32_t i = startIdx; i < declaredTexCount; ++i) {
+            r = out.Add(render::PassUsage::SampledTextureRead(declaredTex[i].value,
+                                                              rhi::PipelineStage::FragmentShader));
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+        return Result<void>::Success();
+    }
+
+    [[nodiscard]] static Result<void> EncodePostQuadDraw(rhi::CommandEncoder& enc, rhi::Extent2D extent,
+                                                         rhi::RenderPipelineHandle pipeline,
+                                                         rhi::BindGroupHandle texBg, rhi::BindGroupHandle vpBg,
+                                                         rhi::BufferHandle instBuf, uint32_t firstInstanceOffset,
+                                                         uint32_t instanceCount) noexcept {
+        Result<void> step = enc.SetViewport(rhi::ViewportRect{
+            0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f});
+        if (step.IsOk()) {
+            step = enc.SetScissor(rhi::Rect2D{0, 0, extent.width, extent.height});
+        }
+        if (step.IsOk()) {
+            step = enc.SetPipeline(pipeline);
+        }
+        if (step.IsOk()) {
+            step = enc.SetBindGroup(0u, texBg);
+        }
+        if (step.IsOk()) {
+            step = enc.SetBindGroup(1u, vpBg);
+        }
+        if (step.IsOk()) {
+            const uint64_t byteOffset = static_cast<uint64_t>(firstInstanceOffset) * sizeof(render::Instance2D);
+            const uint64_t byteSize = static_cast<uint64_t>(instanceCount) * sizeof(render::Instance2D);
+            step = enc.SetVertexBuffer(0u, instBuf, byteOffset, byteSize);
+        }
+        if (step.IsOk()) {
+            step = enc.Draw(6u, instanceCount, 0u, 0u);
+        }
+        return step;
+    }
 
     class ClearTargetPass final : public render::IRenderPass {
     public:
@@ -333,19 +585,19 @@ struct Renderer2DImpl {
         StringView Name() const override { return StringView("Runtime2D.PreWorld2D.Clear"); }
         render::PassSlot Slot() const override { return render::PassSlot::PreWorld2D; }
         bool IsEnabled(const render::RenderContext&) const override {
-            return m_state != nullptr && m_state->targetTex.IsValid() && m_state->targetView.IsValid();
+            return m_state != nullptr && m_state->worldTargetTex.IsValid() && m_state->worldTargetView.IsValid();
         }
         render::PassFlags Flags(const render::RenderContext&) const override {
             return render::PassFlags::AllowPassMerge;
         }
         bool DescribeRenderPass(const render::RenderContext&,
                                 render::RenderPassAttachmentDesc& outDesc) const override {
-            if (m_state == nullptr || !m_state->targetView.IsValid()) {
+            if (m_state == nullptr || !m_state->worldTargetView.IsValid()) {
                 return false;
             }
             outDesc = render::RenderPassAttachmentDesc{};
             outDesc.colorAttachmentCount = 1u;
-            outDesc.colorAttachments[0].view = m_state->targetView;
+            outDesc.colorAttachments[0].view = m_state->worldTargetView;
             outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
             outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
             outDesc.colorAttachments[0].clearValue = m_state->clearColor;
@@ -358,25 +610,22 @@ struct Renderer2DImpl {
             return true;
         }
         Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
-            Result<void> r = out.Add(render::PassUsage::ColorAttachmentClear(m_state->targetTex.value, rhi::StoreOp::Store));
+            Result<void> r =
+                out.Add(render::PassUsage::ColorAttachmentClear(m_state->worldTargetTex.value, rhi::StoreOp::Store));
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
             if (r.IsOk() && m_state->faultMode == RenderGraphFaultMode::InjectFeedbackLoopDecl) {
-                // Deliberate feedback-loop counterexample: same target texture declared as both
-                // color attachment write and fragment sampled read in one pass -> rejected by BuildDependencyGraph.
-                r = out.Add(render::PassUsage::SampledTextureRead(m_state->targetTex.value,
+                r = out.Add(render::PassUsage::SampledTextureRead(m_state->worldTargetTex.value,
                                                                   rhi::PipelineStage::FragmentShader));
             }
 #endif
             return r;
         }
         Result<void> Execute(render::RenderContext& ctx) override {
-            // TD-020: When RenderPipeline owns the physical render pass (AllowPassMerge), the attachment
-            // LoadOp::Clear already runs at physical BeginRenderPass; never open a nested render pass.
             if (ctx.encoder->InRenderPass()) {
                 return Result<void>::Success();
             }
             rhi::RenderPassColorAttachment colorAtt{};
-            colorAtt.view = m_state->targetView;
+            colorAtt.view = m_state->worldTargetView;
             colorAtt.loadOp = rhi::LoadOp::Clear;
             colorAtt.storeOp = rhi::StoreOp::Store;
             colorAtt.clearValue = m_state->clearColor;
@@ -400,19 +649,20 @@ struct Renderer2DImpl {
         StringView Name() const override { return StringView("Runtime2D.WorldAndUI.Batch2D"); }
         render::PassSlot Slot() const override { return render::PassSlot::World2DTransparent; }
         bool IsEnabled(const render::RenderContext&) const override {
-            return m_state != nullptr && m_state->batcher != nullptr && !m_state->batcher->Batches().IsEmpty();
+            return m_state != nullptr && m_state->batcher != nullptr &&
+                   m_state->worldBatchEnd > m_state->worldBatchBegin;
         }
         render::PassFlags Flags(const render::RenderContext&) const override {
             return render::PassFlags::AllowPassMerge;
         }
         bool DescribeRenderPass(const render::RenderContext&,
                                 render::RenderPassAttachmentDesc& outDesc) const override {
-            if (m_state == nullptr || !m_state->targetView.IsValid()) {
+            if (m_state == nullptr || !m_state->worldTargetView.IsValid()) {
                 return false;
             }
             outDesc = render::RenderPassAttachmentDesc{};
             outDesc.colorAttachmentCount = 1u;
-            outDesc.colorAttachments[0].view = m_state->targetView;
+            outDesc.colorAttachments[0].view = m_state->worldTargetView;
             outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Load;
             outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
             outDesc.colorAttachments[0].clearValue = m_state->clearColor;
@@ -425,177 +675,451 @@ struct Renderer2DImpl {
             return true;
         }
         Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
-            Result<void> r = out.Add(render::PassUsage::ColorAttachmentLoad(m_state->targetTex.value, rhi::StoreOp::Store));
+            Result<void> r =
+                out.Add(render::PassUsage::ColorAttachmentLoad(m_state->worldTargetTex.value, rhi::StoreOp::Store));
             if (r.IsErr()) {
                 return r;
             }
-            if (m_state->viewportUbo.IsValid()) {
-                r = out.Add(render::PassUsage::BufferRead(m_state->viewportUbo.value, rhi::PipelineStage::VertexShader,
-                                                          rhi::AccessFlags::UniformRead, 0u, sizeof(CanvasFrameData)));
-                if (r.IsErr()) {
-                    return r;
-                }
-            }
-            if (m_state->hasInstances && m_state->instanceBuf.IsValid() && m_state->instanceBytes > 0u) {
-                render::PassUsage u = render::PassUsage::BufferRead(
-                    m_state->instanceBuf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead, 0u,
-                    static_cast<uint64_t>(m_state->instanceBytes));
-                u.dynamicSize = true;
-                r = out.Add(u);
-                if (r.IsErr()) {
-                    return r;
-                }
-            }
-            if (m_state->hasMeshVerts && m_state->meshVertBuf.IsValid() && m_state->meshVertBytes > 0u) {
-                render::PassUsage u = render::PassUsage::BufferRead(
-                    m_state->meshVertBuf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead, 0u,
-                    static_cast<uint64_t>(m_state->meshVertBytes));
-                u.dynamicSize = true;
-                r = out.Add(u);
-                if (r.IsErr()) {
-                    return r;
-                }
-            }
-            if (m_state->hasMeshIdx16 && m_state->meshIdx16Buf.IsValid() && m_state->meshIdx16Bytes > 0u) {
-                render::PassUsage u = render::PassUsage::BufferRead(
-                    m_state->meshIdx16Buf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::IndexBufferRead, 0u,
-                    static_cast<uint64_t>(m_state->meshIdx16Bytes));
-                u.dynamicSize = true;
-                r = out.Add(u);
-                if (r.IsErr()) {
-                    return r;
-                }
-            }
-            if (m_state->hasMeshIdx32 && m_state->meshIdx32Buf.IsValid() && m_state->meshIdx32Bytes > 0u) {
-                render::PassUsage u = render::PassUsage::BufferRead(
-                    m_state->meshIdx32Buf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::IndexBufferRead, 0u,
-                    static_cast<uint64_t>(m_state->meshIdx32Bytes));
-                u.dynamicSize = true;
-                r = out.Add(u);
-                if (r.IsErr()) {
-                    return r;
-                }
-            }
-
-            // Collect deduplicated sampled textures and external buffers referenced by batches.
-            // P1-03: Never silently drop over-capacity declarations; fail explicitly with OutOfCapacity.
-            rhi::TextureHandle declaredTex[64]{};
-            uint32_t declaredTexCount = 0u;
-            auto addTex = [&](rhi::TextureHandle t) noexcept -> Result<void> {
-                const rhi::TextureHandle resolved = t.IsValid() ? t : m_state->whiteTex;
-                if (!resolved.IsValid()) {
-                    return Result<void>::Success();
-                }
-                for (uint32_t i = 0u; i < declaredTexCount; ++i) {
-                    if (declaredTex[i] == resolved) {
-                        return Result<void>::Success();
-                    }
-                }
-                if (declaredTexCount >= 64u) {
-                    return Result<void>::Failure(MakeRendererError(
-                        ErrorCode::OutOfCapacity, "pass exceeds 64 distinct sampled texture declarations", 35u));
-                }
-                declaredTex[declaredTexCount++] = resolved;
-                return Result<void>::Success();
-            };
-
-            struct DeclaredExtBufRange {
-                rhi::BufferHandle buf{};
-                rhi::AccessFlags access = rhi::AccessFlags::None;
-                uint64_t offset = 0u;
-                uint64_t sizeBytes = 0u;
-            };
-            DeclaredExtBufRange declaredExtBuf[32]{};
-            uint32_t declaredExtBufCount = 0u;
-            auto addExtBuf = [&](rhi::BufferHandle b, rhi::AccessFlags access, uint64_t offset,
-                                 uint64_t sizeBytes) noexcept -> Result<void> {
-                if (!b.IsValid() || sizeBytes == 0u) {
-                    return Result<void>::Success();
-                }
-                for (uint32_t i = 0u; i < declaredExtBufCount; ++i) {
-                    if (declaredExtBuf[i].buf == b && declaredExtBuf[i].access == access &&
-                        declaredExtBuf[i].offset == offset && declaredExtBuf[i].sizeBytes == sizeBytes) {
-                        return Result<void>::Success();
-                    }
-                }
-                if (declaredExtBufCount >= 32u) {
-                    return Result<void>::Failure(MakeRendererError(
-                        ErrorCode::OutOfCapacity, "pass exceeds 32 distinct external buffer declarations", 36u));
-                }
-                declaredExtBuf[declaredExtBufCount++] = DeclaredExtBufRange{b, access, offset, sizeBytes};
-                return out.Add(render::PassUsage::BufferRead(b.value, rhi::PipelineStage::VertexInput, access, offset,
-                                                             sizeBytes));
-            };
-
-            const Span<const render::DrawBatch2D> batches = m_state->batcher->Batches();
-            for (size_t i = 0u; i < batches.Size(); ++i) {
-                const render::DrawBatch2D& b = batches[i];
-                if (b.kind == render::Draw2DKind::InstancedQuad48B) {
-                    r = addTex(m_state->whiteTex);
-                    if (r.IsErr()) {
-                        return r;
-                    }
-                    for (uint32_t s = 0u; s < b.textureSlotCount && s < 4u; ++s) {
-                        r = addTex(b.textureSlots[s]);
-                        if (r.IsErr()) {
-                            return r;
-                        }
-                    }
-                } else {
-                    const rhi::TextureHandle srcTex =
-                        b.textureSlotCount > 0u ? b.textureSlots[0] : m_state->whiteTex;
-                    r = addTex(srcTex);
-                    if (r.IsErr()) {
-                        return r;
-                    }
-                    if (b.usesExternalGpuBuffers) {
-                        const uint64_t vbBytes = static_cast<uint64_t>(b.vertexCount) * sizeof(render::Vertex2D);
-                        r = addExtBuf(b.externalVertexBuffer, rhi::AccessFlags::VertexBufferRead, 0u, vbBytes);
-                        if (r.IsErr()) {
-                            return r;
-                        }
-                        const uint64_t idxElemBytes = (b.indexFormat == rhi::IndexFormat::Uint16) ? 2u : 4u;
-                        const uint64_t ibOffset = static_cast<uint64_t>(b.externalIndexOffset) * idxElemBytes;
-                        const uint64_t ibBytes = static_cast<uint64_t>(b.elementCount) * idxElemBytes;
-                        r = addExtBuf(b.externalIndexBuffer, rhi::AccessFlags::IndexBufferRead, ibOffset, ibBytes);
-                        if (r.IsErr()) {
-                            return r;
-                        }
-                    }
-                }
-            }
-
-            // Counterexample: omitting a sampled texture declaration must be caught by
-            // RenderPipeline::VerifyPassEncodedAccesses BEFORE any WriteBuffer or Submit.
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
-            const uint32_t startIdx =
-                (m_state->faultMode == RenderGraphFaultMode::OmitSampledTextureDecl && declaredTexCount > 0u) ? 1u : 0u;
-#else
-            const uint32_t startIdx = 0u;
-#endif
-            for (uint32_t i = startIdx; i < declaredTexCount; ++i) {
-                r = out.Add(render::PassUsage::SampledTextureRead(declaredTex[i].value,
-                                                                  rhi::PipelineStage::FragmentShader));
-                if (r.IsErr()) {
-                    return r;
-                }
-            }
-            return Result<void>::Success();
+            return DeclareBatchRangeUses(*m_state, m_state->worldBatchBegin, m_state->worldBatchEnd, true, out);
         }
         Result<void> Execute(render::RenderContext& ctx) override {
-            // TD-020: Graph-owned physical render pass uses RecordDraws (no nested Begin/EndRenderPass).
-            Result<render::BatchSubmitResult> rec = ctx.encoder->InRenderPass()
-                                                        ? m_state->batcher->RecordDraws(*ctx.encoder)
-                                                        : m_state->batcher->Record(*ctx.encoder);
+            Result<render::BatchSubmitResult> rec =
+                ctx.encoder->InRenderPass()
+                    ? m_state->batcher->RecordDrawsRange(*ctx.encoder, m_state->worldBatchBegin, m_state->worldBatchEnd)
+                    : m_state->batcher->Record(*ctx.encoder);
             if (rec.IsErr()) {
                 return rec.GetError();
             }
-            m_state->recordedResult = rec.Value();
+            m_state->recordedResult.drawCallsEncoded += rec.Value().drawCallsEncoded;
+            m_state->recordedResult.instancedDrawsEncoded += rec.Value().instancedDrawsEncoded;
+            m_state->recordedResult.indexedDrawsEncoded += rec.Value().indexedDrawsEncoded;
             return Result<void>::Success();
         }
 
     private:
         FramePassState* m_state = nullptr;
+    };
+
+    class WorldCapturePass final : public render::IRenderPass {
+    public:
+        explicit WorldCapturePass(FramePassState* state) noexcept : m_state(state) {}
+        StringView Name() const override { return StringView("Runtime2D.PostProcess.WorldCapture"); }
+        render::PassSlot Slot() const override { return render::PassSlot::PostProcess; }
+        bool IsEnabled(const render::RenderContext&) const override {
+            return m_state != nullptr && m_state->captureWorld && m_state->worldCaptureTex.IsValid() &&
+                   m_state->worldCaptureView.IsValid();
+        }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::Readback | render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->worldCaptureView.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->worldCaptureView;
+            outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f};
+            outDesc.surfaceExtent = m_state->targetExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->targetExtent.width, m_state->targetExtent.height};
+            return true;
+        }
+        Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+            Result<void> r =
+                out.Add(render::PassUsage::ColorAttachmentClear(m_state->worldCaptureTex.value, rhi::StoreOp::Store));
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::SampledTextureRead(m_state->worldTargetTex.value,
+                                                                  rhi::PipelineStage::FragmentShader));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(m_state->postViewportUbo.value,
+                                                          rhi::PipelineStage::VertexShader,
+                                                          rhi::AccessFlags::UniformRead, 0u, sizeof(ViewportUboData)));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(
+                    m_state->postInstanceBuf.value, rhi::PipelineStage::VertexInput,
+                    rhi::AccessFlags::VertexBufferRead,
+                    static_cast<uint64_t>(kPostBlitOffset) * sizeof(render::Instance2D), sizeof(render::Instance2D)));
+            }
+            return r;
+        }
+        Result<void> Execute(render::RenderContext& ctx) override {
+            Result<void> step = EncodePostQuadDraw(*ctx.encoder, m_state->targetExtent, m_state->quadOpaquePipeline,
+                                                   m_state->worldCapBg, m_state->postFullVpBg,
+                                                   m_state->postInstanceBuf, kPostBlitOffset, 1u);
+            if (step.IsOk()) {
+                ++m_state->recordedResult.drawCallsEncoded;
+            }
+            return step;
+        }
+
+    private:
+        FramePassState* m_state = nullptr;
+    };
+
+    class BlurHorizontalPass final : public render::IRenderPass {
+    public:
+        explicit BlurHorizontalPass(FramePassState* state) noexcept : m_state(state) {}
+        StringView Name() const override { return StringView("Runtime2D.PostProcess.ModalBlurH"); }
+        render::PassSlot Slot() const override { return render::PassSlot::PostProcess; }
+        bool IsEnabled(const render::RenderContext&) const override {
+            return m_state != nullptr && m_state->modalBackdropBlurEnabled && m_state->blurTexX.IsValid() &&
+                   m_state->blurViewX.IsValid();
+        }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::AllowCulling | render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->blurViewX.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->blurViewX;
+            outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = rhi::ColorF{0.0f, 0.0f, 0.0f, 0.0f};
+            outDesc.surfaceExtent = m_state->blurExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->blurExtent.width, m_state->blurExtent.height};
+            return true;
+        }
+        Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+            Result<void> r = out.Add(
+                render::PassUsage::TransientColorAttachmentClear(m_state->blurTexX.value, rhi::StoreOp::Store));
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::SampledTextureRead(m_state->worldTargetTex.value,
+                                                                  rhi::PipelineStage::FragmentShader));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(
+                    m_state->postViewportUbo.value, rhi::PipelineStage::VertexShader, rhi::AccessFlags::UniformRead,
+                    offsetof(PostViewportData, half), sizeof(ViewportUboData)));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(
+                    m_state->postInstanceBuf.value, rhi::PipelineStage::VertexInput,
+                    rhi::AccessFlags::VertexBufferRead,
+                    static_cast<uint64_t>(kPostBlurHOffset) * sizeof(render::Instance2D),
+                    5u * sizeof(render::Instance2D)));
+            }
+            return r;
+        }
+        Result<void> Execute(render::RenderContext& ctx) override {
+            Result<void> step = EncodePostQuadDraw(*ctx.encoder, m_state->blurExtent, m_state->quadAdditivePipeline,
+                                                   m_state->blurHBg, m_state->postHalfVpBg, m_state->postInstanceBuf,
+                                                   kPostBlurHOffset, 5u);
+            if (step.IsOk()) {
+                ++m_state->recordedResult.drawCallsEncoded;
+            }
+            return step;
+        }
+
+    private:
+        FramePassState* m_state = nullptr;
+    };
+
+    class BlurVerticalPass final : public render::IRenderPass {
+    public:
+        explicit BlurVerticalPass(FramePassState* state) noexcept : m_state(state) {}
+        StringView Name() const override { return StringView("Runtime2D.PostProcess.ModalBlurV"); }
+        render::PassSlot Slot() const override { return render::PassSlot::PostProcess; }
+        bool IsEnabled(const render::RenderContext&) const override {
+            return m_state != nullptr && m_state->modalBackdropBlurEnabled && m_state->blurTexY.IsValid() &&
+                   m_state->blurViewY.IsValid();
+        }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::AllowCulling | render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->blurViewY.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->blurViewY;
+            outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = rhi::ColorF{0.0f, 0.0f, 0.0f, 0.0f};
+            outDesc.surfaceExtent = m_state->blurExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->blurExtent.width, m_state->blurExtent.height};
+            return true;
+        }
+        Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+            Result<void> r = out.Add(
+                render::PassUsage::TransientColorAttachmentClear(m_state->blurTexY.value, rhi::StoreOp::Store));
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::SampledTextureRead(m_state->blurTexX.value,
+                                                                  rhi::PipelineStage::FragmentShader));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(
+                    m_state->postViewportUbo.value, rhi::PipelineStage::VertexShader, rhi::AccessFlags::UniformRead,
+                    offsetof(PostViewportData, half), sizeof(ViewportUboData)));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(
+                    m_state->postInstanceBuf.value, rhi::PipelineStage::VertexInput,
+                    rhi::AccessFlags::VertexBufferRead,
+                    static_cast<uint64_t>(kPostBlurVOffset) * sizeof(render::Instance2D),
+                    5u * sizeof(render::Instance2D)));
+            }
+            return r;
+        }
+        Result<void> Execute(render::RenderContext& ctx) override {
+            Result<void> step = EncodePostQuadDraw(*ctx.encoder, m_state->blurExtent, m_state->quadAdditivePipeline,
+                                                   m_state->blurVBg, m_state->postHalfVpBg, m_state->postInstanceBuf,
+                                                   kPostBlurVOffset, 5u);
+            if (step.IsOk()) {
+                ++m_state->recordedResult.drawCallsEncoded;
+            }
+            return step;
+        }
+
+    private:
+        FramePassState* m_state = nullptr;
+    };
+
+    class UiBatch2DPass final : public render::IRenderPass {
+    public:
+        explicit UiBatch2DPass(FramePassState* state) noexcept : m_state(state) {}
+        StringView Name() const override { return StringView("Runtime2D.ScreenCanvasUI.Batch2D"); }
+        render::PassSlot Slot() const override { return render::PassSlot::ScreenCanvasUI; }
+        bool IsEnabled(const render::RenderContext&) const override {
+            return m_state != nullptr && m_state->splitWorldAndUi &&
+                   (m_state->blurActive || m_state->uiBatchEnd > m_state->uiBatchBegin);
+        }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->finalTargetView.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->finalTargetView;
+            outDesc.colorAttachments[0].loadOp = m_state->blurActive ? rhi::LoadOp::Clear : rhi::LoadOp::Load;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = m_state->clearColor;
+            outDesc.surfaceExtent = m_state->targetExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->targetExtent.width, m_state->targetExtent.height};
+            return true;
+        }
+        Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+            Result<void> r = m_state->blurActive
+                                 ? out.Add(render::PassUsage::ColorAttachmentClear(m_state->finalTargetTex.value,
+                                                                                   rhi::StoreOp::Store))
+                                 : out.Add(render::PassUsage::ColorAttachmentLoad(m_state->finalTargetTex.value,
+                                                                                  rhi::StoreOp::Store));
+            if (r.IsErr()) {
+                return r;
+            }
+            if (m_state->blurActive) {
+                r = out.Add(render::PassUsage::SampledTextureRead(m_state->blurSceneTex.value,
+                                                                  rhi::PipelineStage::FragmentShader));
+                if (r.IsOk()) {
+                    r = out.Add(render::PassUsage::SampledTextureRead(m_state->blurTexY.value,
+                                                                      rhi::PipelineStage::FragmentShader));
+                }
+                if (r.IsOk()) {
+                    r = out.Add(render::PassUsage::BufferRead(
+                        m_state->postViewportUbo.value, rhi::PipelineStage::VertexShader, rhi::AccessFlags::UniformRead,
+                        0u, sizeof(ViewportUboData)));
+                }
+                if (r.IsOk()) {
+                    r = out.Add(render::PassUsage::BufferRead(
+                        m_state->postInstanceBuf.value, rhi::PipelineStage::VertexInput,
+                        rhi::AccessFlags::VertexBufferRead,
+                        static_cast<uint64_t>(kPostCompSceneOffset) * sizeof(render::Instance2D),
+                        2u * sizeof(render::Instance2D)));
+                }
+                if (r.IsErr()) {
+                    return r;
+                }
+            }
+            return DeclareBatchRangeUses(*m_state, m_state->uiBatchBegin, m_state->uiBatchEnd, false, out);
+        }
+        Result<void> Execute(render::RenderContext& ctx) override {
+            if (m_state->blurActive) {
+                Result<void> comp = EncodePostQuadDraw(*ctx.encoder, m_state->targetExtent, m_state->quadOpaquePipeline,
+                                                       m_state->compSceneBg, m_state->postFullVpBg,
+                                                       m_state->postInstanceBuf, kPostCompSceneOffset, 1u);
+                if (comp.IsErr()) {
+                    return comp;
+                }
+                comp = EncodePostQuadDraw(*ctx.encoder, m_state->targetExtent, m_state->quadAlphaPipeline,
+                                          m_state->compBlurBg, m_state->postFullVpBg, m_state->postInstanceBuf,
+                                          kPostCompBlurOffset, 1u);
+                if (comp.IsErr()) {
+                    return comp;
+                }
+                m_state->recordedResult.drawCallsEncoded += 2u;
+            }
+            if (m_state->batcher != nullptr && m_state->uiBatchEnd > m_state->uiBatchBegin) {
+                Result<render::BatchSubmitResult> rec =
+                    m_state->batcher->RecordDrawsRange(*ctx.encoder, m_state->uiBatchBegin, m_state->uiBatchEnd);
+                if (rec.IsErr()) {
+                    return rec.GetError();
+                }
+                m_state->recordedResult.drawCallsEncoded += rec.Value().drawCallsEncoded;
+                m_state->recordedResult.instancedDrawsEncoded += rec.Value().instancedDrawsEncoded;
+                m_state->recordedResult.indexedDrawsEncoded += rec.Value().indexedDrawsEncoded;
+            }
+            return Result<void>::Success();
+        }
+
+    private:
+        FramePassState* m_state = nullptr;
+    };
+
+    class FullFrameCapturePass final : public render::IRenderPass {
+    public:
+        explicit FullFrameCapturePass(FramePassState* state) noexcept : m_state(state) {}
+        StringView Name() const override { return StringView("Runtime2D.PresentBlit.FullFrameCapture"); }
+        render::PassSlot Slot() const override { return render::PassSlot::PresentBlit; }
+        bool IsEnabled(const render::RenderContext&) const override {
+            return m_state != nullptr && m_state->captureFullFrame && m_state->fullCaptureTex.IsValid() &&
+                   m_state->fullCaptureView.IsValid();
+        }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::Readback | render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->fullCaptureView.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->fullCaptureView;
+            outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f};
+            outDesc.surfaceExtent = m_state->targetExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->targetExtent.width, m_state->targetExtent.height};
+            return true;
+        }
+        Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+            Result<void> r =
+                out.Add(render::PassUsage::ColorAttachmentClear(m_state->fullCaptureTex.value, rhi::StoreOp::Store));
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::SampledTextureRead(m_state->finalTargetTex.value,
+                                                                  rhi::PipelineStage::FragmentShader));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(m_state->postViewportUbo.value,
+                                                          rhi::PipelineStage::VertexShader,
+                                                          rhi::AccessFlags::UniformRead, 0u, sizeof(ViewportUboData)));
+            }
+            if (r.IsOk()) {
+                r = out.Add(render::PassUsage::BufferRead(
+                    m_state->postInstanceBuf.value, rhi::PipelineStage::VertexInput,
+                    rhi::AccessFlags::VertexBufferRead,
+                    static_cast<uint64_t>(kPostBlitOffset) * sizeof(render::Instance2D), sizeof(render::Instance2D)));
+            }
+            return r;
+        }
+        Result<void> Execute(render::RenderContext& ctx) override {
+            Result<void> step = EncodePostQuadDraw(*ctx.encoder, m_state->targetExtent, m_state->quadOpaquePipeline,
+                                                   m_state->fullCapBg, m_state->postFullVpBg, m_state->postInstanceBuf,
+                                                   kPostBlitOffset, 1u);
+            if (step.IsOk()) {
+                ++m_state->recordedResult.drawCallsEncoded;
+            }
+            return step;
+        }
+
+    private:
+        FramePassState* m_state = nullptr;
+    };
+
+    struct PostResources {
+        rhi::TextureHandle blurSceneTex{};
+        rhi::TextureViewHandle blurSceneView{};
+        rhi::TextureHandle blurTexX{};
+        rhi::TextureViewHandle blurViewX{};
+        rhi::TextureHandle blurTexY{};
+        rhi::TextureViewHandle blurViewY{};
+        rhi::TextureHandle worldCaptureTex{};
+        rhi::TextureViewHandle worldCaptureView{};
+        rhi::TextureHandle fullCaptureTex{};
+        rhi::TextureViewHandle fullCaptureView{};
+        rhi::BufferHandle postInstanceBuf{};
+        rhi::BufferHandle postViewportUbo{};
+        rhi::BindGroupHandle postFullVpBg{};
+        rhi::BindGroupHandle postHalfVpBg{};
+        rhi::BindGroupHandle blurHSceneBg{};
+        rhi::BindGroupHandle blurHFinalBg{};
+        rhi::BindGroupHandle blurVBg{};
+        rhi::BindGroupHandle compSceneBg{};
+        rhi::BindGroupHandle compBlurBg{};
+        rhi::BindGroupHandle worldCapFinalBg{};
+        rhi::BindGroupHandle worldCapSceneBg{};
+        rhi::BindGroupHandle fullCapFinalBg{};
+        rhi::TextureViewHandle cachedColorView{};
+        uint32_t allocatedWidth = 0u;
+        uint32_t allocatedHeight = 0u;
+        uint32_t blurWidth = 0u;
+        uint32_t blurHeight = 0u;
+        bool postBuffersUploaded = false;
+        uint8_t postInstancesBytes[kPostInstanceCount * sizeof(render::Instance2D)]{};
+        PostViewportData postVpCpu{};
+        uint64_t blurResidentBytes = 0u;
+        uint64_t blurPeakBytes = 0u;
+        bool modalBackdropBlurEnabled = false;
+        bool modalBackdropActive = false;
+        bool passMergingEnabled = true;
+        bool pendingWorldCapture = false;
+        bool pendingFullFrameCapture = false;
+        bool capturedWorldValid = false;
+        bool capturedFullValid = false;
+        bool capturedWorldStaleByResize = false;
+        bool capturedFullStaleByResize = false;
+        uint32_t capturedWorldWidth = 0u;
+        uint32_t capturedWorldHeight = 0u;
+        uint32_t capturedFullWidth = 0u;
+        uint32_t capturedFullHeight = 0u;
+        uint32_t capturedWorldGen = 0u;
+        uint32_t capturedFullGen = 0u;
+    };
+
+    struct OffscreenRingBuffers {
+        rhi::BufferHandle instanceBuf{};
+        size_t instanceCapBytes = 0u;
+        rhi::BufferHandle meshVertBuf{};
+        size_t meshVertCapBytes = 0u;
+        rhi::BufferHandle meshIdx16Buf{};
+        size_t meshIdx16CapBytes = 0u;
+        rhi::BufferHandle meshIdx32Buf{};
+        size_t meshIdx32CapBytes = 0u;
+        rhi::BufferHandle viewportUbo{};
+        rhi::BindGroupHandle viewportBg{};
+        rhi::SubmissionToken inFlightToken{};
+    };
+
+    struct OffscreenTargetGpuSlot {
+        bool occupied = false;
+        rhi::TextureHandle texture{};
+        rhi::TextureViewHandle view{};
+        uint32_t deviceGeneration = 0u;
+        uint64_t lastUsedSeq = 0u;
+        OffscreenRingBuffers ring[Renderer2D::kFrameSlots]{};
+    };
+
+    struct OffscreenBindGroupEntry {
+        bool occupied = false;
+        bool isMesh = false;
+        rhi::TextureViewHandle views[4]{};
+        rhi::SamplerHandle sampler{};
+        rhi::BindGroupHandle group{};
+        uint64_t lastUsedSeq = 0u;
     };
 
     struct BuiltinTargets {
@@ -628,6 +1152,13 @@ struct Renderer2DImpl {
           buildId(alloc),
           clearPass(&passState),
           batchPass(&passState),
+          worldCapturePass(&passState),
+          blurHPass(&passState),
+          blurVPass(&passState),
+          uiBatchPass(&passState),
+          fullCapturePass(&passState),
+          offscreenBgPairsScratch(alloc),
+          offscreenBindingsScratch(alloc),
           plannedUploadsScratch(alloc),
           bufferRangesScratch(alloc),
           retiredExternalViews(alloc),
@@ -664,7 +1195,24 @@ struct Renderer2DImpl {
     FramePassState passState{};
     ClearTargetPass clearPass;
     Batch2DPass batchPass;
+    WorldCapturePass worldCapturePass;
+    BlurHorizontalPass blurHPass;
+    BlurVerticalPass blurVPass;
+    UiBatch2DPass uiBatchPass;
+    FullFrameCapturePass fullCapturePass;
     bool passesRegistered = false;
+    uint16_t screenCanvasId = 0u;
+    PostResources post{};
+    FramePathTelemetry lastPathTelemetry{};
+    FixedArray<OffscreenTargetGpuSlot, kMaxOffscreenGpuTargets> offscreenSlots{};
+    FixedArray<OffscreenBindGroupEntry, kOffscreenBindGroupCacheLimit> offscreenBgCache{};
+    uint64_t offscreenSeq = 0u;
+    Array<rhi::BindGroupHandle> offscreenBgPairsScratch;
+    Array<render::BatchBindings2D> offscreenBindingsScratch;
+    void* runtimeHookCtx = nullptr;
+    Result<void> (*runtimeOnRebound)(void* ctx, uint32_t newGeneration, rhi::IDevice* activeDevice) noexcept = nullptr;
+    void (*runtimeOnLost)(void* ctx) noexcept = nullptr;
+    void (*runtimeOnShutdown)(void* ctx) noexcept = nullptr;
     uint32_t graphResourceVersion = 1u;
     uint32_t graphFrameIndex = 0u;
     rhi::CommandEncoder segEncoders[2]{};
@@ -789,7 +1337,7 @@ R2D_NOINLINE Result<void> Renderer2D::CreateOffscreenTargetHandles(uint32_t widt
     td.format = m_colorFormat;
     td.extent = rhi::Extent3D{width, height, 1u};
     td.mipLevels = 1u;
-    td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc;
+    td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
 
     Result<void> step = TakeHandle(m_device->CreateTexture(td), outTex);
     if (step.IsOk()) {
@@ -889,6 +1437,487 @@ void Renderer2D::BindWorldProjection(uint16_t canvas, const Mat3& toScreen) noex
 }
 
 namespace {
+
+[[nodiscard]] R2D_NOINLINE Result<void> CreateQuadSingleTexBgInternal(
+    rhi::IDevice& device, rhi::BindGroupLayoutHandle quadTexBgl, rhi::TextureViewHandle view,
+    rhi::TextureViewHandle fallbackWhiteView, rhi::SamplerHandle sampler, const char* label,
+    rhi::BindGroupHandle& outBg) noexcept {
+    const rhi::TextureViewHandle v0 = view.IsValid() ? view : fallbackWhiteView;
+    const rhi::BindGroupEntry entries[8] = {
+        {0u, rhi::BindGroupResource::FromTextureView(v0)},
+        {1u, rhi::BindGroupResource::FromTextureView(v0)},
+        {2u, rhi::BindGroupResource::FromTextureView(v0)},
+        {3u, rhi::BindGroupResource::FromTextureView(v0)},
+        {4u, rhi::BindGroupResource::FromSampler(sampler)},
+        {5u, rhi::BindGroupResource::FromSampler(sampler)},
+        {6u, rhi::BindGroupResource::FromSampler(sampler)},
+        {7u, rhi::BindGroupResource::FromSampler(sampler)},
+    };
+    return TakeHandle(device.CreateBindGroup({label != nullptr ? StringView(label) : StringView{}, quadTexBgl,
+                                              Span<const rhi::BindGroupEntry>(entries, 8u)}),
+                      outBg);
+}
+
+[[nodiscard]] R2D_NOINLINE Result<void> CreateRenderTargetTexInternal(
+    rhi::IDevice& device, rhi::Format format, uint32_t width, uint32_t height, rhi::TextureUsage usage,
+    const char* label, rhi::TextureHandle& outTex, rhi::TextureViewHandle& outView) noexcept {
+    outTex = rhi::TextureHandle{};
+    outView = rhi::TextureViewHandle{};
+    rhi::TextureDesc td{};
+    td.label = label != nullptr ? StringView(label) : StringView{};
+    td.dimension = rhi::TextureDimension::Dim2D;
+    td.format = format;
+    td.extent = rhi::Extent3D{width, height, 1u};
+    td.mipLevels = 1u;
+    td.usage = usage;
+    Result<void> step = TakeHandle(device.CreateTexture(td), outTex);
+    if (step.IsOk()) {
+        rhi::TextureViewDesc tvd{};
+        tvd.label = label != nullptr ? StringView(label) : StringView{};
+        step = TakeHandle(device.CreateTextureView(outTex, tvd), outView);
+    }
+    if (step.IsErr()) {
+        if (outView.IsValid()) {
+            (void)device.DestroyTextureView(outView);
+            outView = {};
+        }
+        if (outTex.IsValid()) {
+            (void)device.DestroyTexture(outTex);
+            outTex = {};
+        }
+    }
+    return step;
+}
+
+R2D_NOINLINE void DestroyPostResourcesInternal(Renderer2DImpl& impl, rhi::IDevice* device, bool liveDevice,
+                                               bool clearPeak) noexcept {
+    Renderer2DImpl::PostResources& p = impl.post;
+    if (impl.renderPipeline.IsInitialized()) {
+        const rhi::TextureHandle txs[5] = {p.blurSceneTex, p.blurTexX, p.blurTexY, p.worldCaptureTex, p.fullCaptureTex};
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            if (txs[i].IsValid()) {
+                (void)impl.renderPipeline.StateTracker().UnregisterTexture(txs[i].value);
+            }
+        }
+        if (p.postInstanceBuf.IsValid()) {
+            (void)impl.renderPipeline.StateTracker().UnregisterBuffer(p.postInstanceBuf.value);
+        }
+        if (p.postViewportUbo.IsValid()) {
+            (void)impl.renderPipeline.StateTracker().UnregisterBuffer(p.postViewportUbo.value);
+        }
+    }
+    rhi::BindGroupHandle* bgs[10] = {&p.postFullVpBg,    &p.postHalfVpBg,    &p.blurHSceneBg, &p.blurHFinalBg,
+                                     &p.blurVBg,         &p.compSceneBg,     &p.compBlurBg,   &p.worldCapFinalBg,
+                                     &p.worldCapSceneBg, &p.fullCapFinalBg};
+    for (auto* bg : bgs) {
+        if (liveDevice && device != nullptr && bg->IsValid()) {
+            (void)device->DestroyBindGroup(*bg);
+        }
+        *bg = {};
+    }
+    rhi::BufferHandle* bufs[2] = {&p.postInstanceBuf, &p.postViewportUbo};
+    for (auto* buf : bufs) {
+        if (liveDevice && device != nullptr && buf->IsValid()) {
+            (void)device->DestroyBuffer(*buf);
+        }
+        *buf = {};
+    }
+    rhi::TextureViewHandle* views[5] = {&p.fullCaptureView, &p.worldCaptureView, &p.blurViewY, &p.blurViewX,
+                                        &p.blurSceneView};
+    rhi::TextureHandle* texs[5] = {&p.fullCaptureTex, &p.worldCaptureTex, &p.blurTexY, &p.blurTexX, &p.blurSceneTex};
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if (liveDevice && device != nullptr) {
+            if (views[i]->IsValid()) {
+                (void)device->DestroyTextureView(*views[i]);
+            }
+            if (texs[i]->IsValid()) {
+                (void)device->DestroyTexture(*texs[i]);
+            }
+        }
+        *views[i] = {};
+        *texs[i] = {};
+    }
+    p.cachedColorView = {};
+    p.allocatedWidth = 0u;
+    p.allocatedHeight = 0u;
+    p.blurWidth = 0u;
+    p.blurHeight = 0u;
+    p.postBuffersUploaded = false;
+    p.blurResidentBytes = 0u;
+    if (clearPeak) {
+        p.blurPeakBytes = 0u;
+    }
+    p.capturedWorldValid = false;
+    p.capturedFullValid = false;
+    p.capturedWorldWidth = 0u;
+    p.capturedWorldHeight = 0u;
+    p.capturedFullWidth = 0u;
+    p.capturedFullHeight = 0u;
+}
+
+R2D_NOINLINE void DestroyOffscreenGpuResourcesInternal(Renderer2DImpl& impl, rhi::IDevice* device,
+                                                       bool liveDevice) noexcept {
+    for (uint32_t i = 0u; i < kOffscreenBindGroupCacheLimit; ++i) {
+        Renderer2DImpl::OffscreenBindGroupEntry& e = impl.offscreenBgCache[i];
+        if (liveDevice && device != nullptr && e.group.IsValid()) {
+            (void)device->DestroyBindGroup(e.group);
+        }
+        e = Renderer2DImpl::OffscreenBindGroupEntry{};
+    }
+    for (uint32_t t = 0u; t < kMaxOffscreenGpuTargets; ++t) {
+        Renderer2DImpl::OffscreenTargetGpuSlot& slot = impl.offscreenSlots[t];
+        for (uint32_t r = 0u; r < Renderer2D::kFrameSlots; ++r) {
+            Renderer2DImpl::OffscreenRingBuffers& rb = slot.ring[r];
+            if (liveDevice && device != nullptr) {
+                if (rb.viewportBg.IsValid()) {
+                    (void)device->DestroyBindGroup(rb.viewportBg);
+                }
+                const rhi::BufferHandle bufs[5] = {rb.viewportUbo, rb.instanceBuf, rb.meshVertBuf, rb.meshIdx16Buf,
+                                                   rb.meshIdx32Buf};
+                for (uint32_t b = 0u; b < 5u; ++b) {
+                    if (bufs[b].IsValid()) {
+                        (void)device->DestroyBuffer(bufs[b]);
+                    }
+                }
+            }
+            rb = Renderer2DImpl::OffscreenRingBuffers{};
+        }
+        if (liveDevice && device != nullptr && slot.view.IsValid()) {
+            (void)device->DestroyTextureView(slot.view);
+        }
+        slot = Renderer2DImpl::OffscreenTargetGpuSlot{};
+    }
+}
+
+R2D_NOINLINE void BuildPostCpuGeometryInternal(Renderer2DImpl::PostResources& p, uint32_t fullW, uint32_t fullH,
+                                               uint32_t blurW, uint32_t blurH, bool flipFboV) noexcept {
+    const float fW = static_cast<float>(fullW);
+    const float fH = static_cast<float>(fullH);
+    const float bW = static_cast<float>(blurW);
+    const float bH = static_cast<float>(blurH);
+    const float flipFlag = flipFboV ? 1.0f : 0.0f;
+
+    p.postVpCpu = PostViewportData{};
+    p.postVpCpu.full = {{2.0f / fW, 0.0f, -1.0f, flipFlag}, {0.0f, -2.0f / fH, 1.0f, 0.0f}};
+    p.postVpCpu.half = {{2.0f / bW, 0.0f, -1.0f, flipFlag}, {0.0f, -2.0f / bH, 1.0f, 0.0f}};
+
+    // 5-tap separable Gaussian weights summing strictly to 255 for exact energy conservation under Additive SrcAlpha.
+    const uint8_t weights[5] = {31u, 56u, 81u, 56u, 31u};
+    const float tapOffsets[5] = {-2.5f, -1.25f, 0.0f, 1.25f, 2.5f};
+    const float du = 1.0f / fW;
+    const float dv = 1.0f / bH;
+
+    render::Instance2D inst[kPostInstanceCount]{};
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        render::Instance2D& h = inst[kPostBlurHOffset + i];
+        h = render::Instance2D{};
+        h.x = bW * 0.5f;
+        h.y = bH * 0.5f;
+        h.sx = bW;
+        h.sy = bH;
+        h.colorRGBA = PackAbgr(255u, 255u, 255u, weights[i]);
+        h.packedFlags = 0u;
+        const float offU = tapOffsets[i] * du;
+        h.u0 = offU;
+        h.v0 = 0.0f;
+        h.u1 = 1.0f + offU;
+        h.v1 = 1.0f;
+
+        render::Instance2D& v = inst[kPostBlurVOffset + i];
+        v = render::Instance2D{};
+        v.x = bW * 0.5f;
+        v.y = bH * 0.5f;
+        v.sx = bW;
+        v.sy = bH;
+        v.colorRGBA = PackAbgr(255u, 255u, 255u, weights[i]);
+        v.packedFlags = 0u;
+        const float offV = tapOffsets[i] * dv;
+        v.u0 = 0.0f;
+        v.v0 = offV;
+        v.u1 = 1.0f;
+        v.v1 = 1.0f + offV;
+    }
+
+    // Composite scene opaque quad + blurred modal backdrop scrim quad.
+    render::Instance2D& compScene = inst[kPostCompSceneOffset];
+    compScene = render::Instance2D{};
+    compScene.x = fW * 0.5f;
+    compScene.y = fH * 0.5f;
+    compScene.sx = fW;
+    compScene.sy = fH;
+    compScene.colorRGBA = PackAbgr(255u, 255u, 255u, 255u);
+    compScene.packedFlags = 0u;
+    compScene.u0 = 0.0f;
+    compScene.v0 = 0.0f;
+    compScene.u1 = 1.0f;
+    compScene.v1 = 1.0f;
+
+    render::Instance2D& compBlur = inst[kPostCompBlurOffset];
+    compBlur = render::Instance2D{};
+    compBlur.x = fW * 0.5f;
+    compBlur.y = fH * 0.5f;
+    compBlur.sx = fW;
+    compBlur.sy = fH;
+    // Modal backdrop scrim: 88% blurred scene with gentle cool modal dimming.
+    compBlur.colorRGBA = PackAbgr(214u, 220u, 232u, 224u);
+    compBlur.packedFlags = 0u;
+    compBlur.u0 = 0.0f;
+    compBlur.v0 = 0.0f;
+    compBlur.u1 = 1.0f;
+    compBlur.v1 = 1.0f;
+
+    // Fullscreen capture blit quad (exact 1:1 opaque copy).
+    render::Instance2D& blit = inst[kPostBlitOffset];
+    blit = render::Instance2D{};
+    blit.x = fW * 0.5f;
+    blit.y = fH * 0.5f;
+    blit.sx = fW;
+    blit.sy = fH;
+    blit.colorRGBA = PackAbgr(255u, 255u, 255u, 255u);
+    blit.packedFlags = 0u;
+    blit.u0 = 0.0f;
+    blit.v0 = 0.0f;
+    blit.u1 = 1.0f;
+    blit.v1 = 1.0f;
+
+    memcpy(p.postInstancesBytes, inst, sizeof(inst));
+}
+
+[[nodiscard]] R2D_NOINLINE Result<void> EnsurePostResourcesInternal(
+    Renderer2DImpl& impl, rhi::IDevice& device, rhi::Format colorFormat, uint32_t width, uint32_t height,
+    rhi::TextureViewHandle finalColorView, rhi::TextureViewHandle whiteView, rhi::BindGroupLayoutHandle quadTexBgl,
+    rhi::BindGroupLayoutHandle viewportBgl, rhi::SamplerHandle nearestSampler, rhi::SamplerHandle linearSampler,
+    bool needBlur, bool needWorldCap, bool needFullCap) noexcept {
+    Renderer2DImpl::PostResources& p = impl.post;
+    if (!needBlur && !needWorldCap && !needFullCap) {
+        return Result<void>::Success();
+    }
+    const uint32_t blurW = width > 1u ? (width / 2u) : 1u;
+    const uint32_t blurH = height > 1u ? (height / 2u) : 1u;
+    if (p.allocatedWidth != 0u && (p.allocatedWidth != width || p.allocatedHeight != height)) {
+        DestroyPostResourcesInternal(impl, &device, true, false);
+    }
+    p.allocatedWidth = width;
+    p.allocatedHeight = height;
+    p.blurWidth = blurW;
+    p.blurHeight = blurH;
+
+    Result<void> step = Result<void>::Success();
+    if (!p.postInstanceBuf.IsValid()) {
+        rhi::BufferDesc ibd{};
+        ibd.label = R2D_LABEL("Runtime2D.PostInstances");
+        ibd.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        ibd.memory = rhi::MemoryType::CPUToGPU;
+        ibd.size = static_cast<uint64_t>(kPostInstanceCount) * sizeof(render::Instance2D);
+        step = TakeHandle(device.CreateBuffer(ibd), p.postInstanceBuf);
+        p.postBuffersUploaded = false;
+    }
+    if (step.IsOk() && !p.postViewportUbo.IsValid()) {
+        rhi::BufferDesc ubd{};
+        ubd.label = R2D_LABEL("Runtime2D.PostViewportUBO");
+        ubd.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
+        ubd.memory = rhi::MemoryType::CPUToGPU;
+        ubd.size = sizeof(PostViewportData);
+        step = TakeHandle(device.CreateBuffer(ubd), p.postViewportUbo);
+        p.postBuffersUploaded = false;
+    }
+    if (step.IsOk() && !p.postFullVpBg.IsValid()) {
+        const rhi::BindGroupEntry e{0u, rhi::BindGroupResource::FromBuffer(p.postViewportUbo, 0u,
+                                                                           sizeof(ViewportUboData))};
+        step = TakeHandle(device.CreateBindGroup({R2D_LABEL("Runtime2D.PostFullVP"), viewportBgl,
+                                                  Span<const rhi::BindGroupEntry>(&e, 1u)}),
+                          p.postFullVpBg);
+    }
+    if (step.IsOk() && !p.postHalfVpBg.IsValid()) {
+        const rhi::BindGroupEntry e{0u, rhi::BindGroupResource::FromBuffer(
+            p.postViewportUbo, offsetof(PostViewportData, half), sizeof(ViewportUboData))};
+        step = TakeHandle(device.CreateBindGroup({R2D_LABEL("Runtime2D.PostHalfVP"), viewportBgl,
+                                                  Span<const rhi::BindGroupEntry>(&e, 1u)}),
+                          p.postHalfVpBg);
+    }
+
+    if (step.IsOk() && needBlur && !p.blurSceneTex.IsValid()) {
+        step = CreateRenderTargetTexInternal(
+            device, colorFormat, width, height,
+            rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc,
+            R2D_CSTR("Runtime2D.BlurScene"), p.blurSceneTex, p.blurSceneView);
+        if (step.IsOk()) {
+            step = CreateRenderTargetTexInternal(device, colorFormat, blurW, blurH,
+                                                 rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled,
+                                                 R2D_CSTR("Runtime2D.BlurX"), p.blurTexX, p.blurViewX);
+        }
+        if (step.IsOk()) {
+            step = CreateRenderTargetTexInternal(device, colorFormat, blurW, blurH,
+                                                 rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled,
+                                                 R2D_CSTR("Runtime2D.BlurY"), p.blurTexY, p.blurViewY);
+        }
+        if (step.IsOk()) {
+            step = CreateQuadSingleTexBgInternal(device, quadTexBgl, p.blurSceneView, whiteView, linearSampler,
+                                                 R2D_CSTR("Runtime2D.BlurHSceneBG"), p.blurHSceneBg);
+        }
+        if (step.IsOk()) {
+            step = CreateQuadSingleTexBgInternal(device, quadTexBgl, p.blurViewX, whiteView, linearSampler,
+                                                 R2D_CSTR("Runtime2D.BlurVBG"), p.blurVBg);
+        }
+        if (step.IsOk()) {
+            step = CreateQuadSingleTexBgInternal(device, quadTexBgl, p.blurSceneView, whiteView, nearestSampler,
+                                                 R2D_CSTR("Runtime2D.CompSceneBG"), p.compSceneBg);
+        }
+        if (step.IsOk()) {
+            step = CreateQuadSingleTexBgInternal(device, quadTexBgl, p.blurViewY, whiteView, linearSampler,
+                                                 R2D_CSTR("Runtime2D.CompBlurBG"), p.compBlurBg);
+        }
+        if (step.IsOk()) {
+            step = CreateQuadSingleTexBgInternal(device, quadTexBgl, p.blurSceneView, whiteView, nearestSampler,
+                                                 R2D_CSTR("Runtime2D.WorldCapSceneBG"), p.worldCapSceneBg);
+        }
+        if (step.IsOk()) {
+            const uint64_t sceneBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
+            const uint64_t halfBytes = static_cast<uint64_t>(blurW) * static_cast<uint64_t>(blurH) * 4u;
+            p.blurResidentBytes = sceneBytes + halfBytes * 2u;
+            if (p.blurResidentBytes > p.blurPeakBytes) {
+                p.blurPeakBytes = p.blurResidentBytes;
+            }
+            ++impl.graphResourceVersion;
+        }
+    }
+
+    if (step.IsOk() && needWorldCap && !p.worldCaptureTex.IsValid()) {
+        step = CreateRenderTargetTexInternal(device, colorFormat, width, height,
+                                             rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc,
+                                             R2D_CSTR("Runtime2D.WorldCapture"), p.worldCaptureTex, p.worldCaptureView);
+        if (step.IsOk()) {
+            ++impl.graphResourceVersion;
+        }
+    }
+    if (step.IsOk() && needFullCap && !p.fullCaptureTex.IsValid()) {
+        step = CreateRenderTargetTexInternal(device, colorFormat, width, height,
+                                             rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::CopySrc,
+                                             R2D_CSTR("Runtime2D.FullCapture"), p.fullCaptureTex, p.fullCaptureView);
+        if (step.IsOk()) {
+            ++impl.graphResourceVersion;
+        }
+    }
+
+    // BindGroups sampling finalColorView (rebuilt whenever finalColorView changes).
+    if (step.IsOk() && finalColorView.IsValid() && p.cachedColorView != finalColorView) {
+        rhi::BindGroupHandle* colorBgs[3] = {&p.blurHFinalBg, &p.worldCapFinalBg, &p.fullCapFinalBg};
+        for (auto* bg : colorBgs) {
+            if (bg->IsValid()) {
+                (void)device.DestroyBindGroup(*bg);
+                *bg = {};
+            }
+        }
+        const Result<rhi::TextureHandle> finalTexRes = device.GetTextureViewTexture(finalColorView);
+        bool canSampleFinal = false;
+        if (finalTexRes.IsOk()) {
+            const Result<rhi::NormalizedTextureDesc> td = device.GetTextureDesc(finalTexRes.Value());
+            if (td.IsOk()) {
+                canSampleFinal = (static_cast<uint32_t>(td.Value().usage) &
+                                  static_cast<uint32_t>(rhi::TextureUsage::Sampled)) != 0u;
+            }
+        }
+        if (canSampleFinal) {
+            step = CreateQuadSingleTexBgInternal(device, quadTexBgl, finalColorView, whiteView, linearSampler,
+                                                 R2D_CSTR("Runtime2D.BlurHFinalBG"), p.blurHFinalBg);
+            if (step.IsOk()) {
+                step = CreateQuadSingleTexBgInternal(device, quadTexBgl, finalColorView, whiteView, nearestSampler,
+                                                     R2D_CSTR("Runtime2D.WorldCapFinalBG"), p.worldCapFinalBg);
+            }
+            if (step.IsOk()) {
+                step = CreateQuadSingleTexBgInternal(device, quadTexBgl, finalColorView, whiteView, nearestSampler,
+                                                     R2D_CSTR("Runtime2D.FullCapFinalBG"), p.fullCapFinalBg);
+            }
+            if (step.IsOk()) {
+                p.cachedColorView = finalColorView;
+            }
+        } else if (needWorldCap || needFullCap || needBlur) {
+            step = Result<void>::Failure(MakeRendererError(
+                ErrorCode::UnsupportedPlatform, "target color view lacks TextureUsage::Sampled for post/capture", 71u));
+        }
+    }
+
+    if (step.IsOk() && !p.postBuffersUploaded) {
+        BuildPostCpuGeometryInternal(p, width, height, blurW, blurH, BackendUsesBottomLeftFbo(device.GetBackendType()));
+    }
+    return step;
+}
+
+[[nodiscard]] R2D_NOINLINE Result<rhi::BindGroupHandle> ResolveOffscreenBindGroupInternal(
+    Renderer2DImpl& impl, rhi::IDevice& device, bool isMesh, rhi::BindGroupLayoutHandle layout,
+    const rhi::TextureViewHandle (&views)[4], rhi::SamplerHandle sampler) noexcept {
+    const uint64_t seq = ++impl.offscreenSeq;
+    uint32_t freeIdx = kOffscreenBindGroupCacheLimit;
+    uint32_t lruIdx = 0u;
+    uint64_t lruSeq = UINT64_MAX;
+    for (uint32_t i = 0u; i < kOffscreenBindGroupCacheLimit; ++i) {
+        Renderer2DImpl::OffscreenBindGroupEntry& e = impl.offscreenBgCache[i];
+        if (!e.occupied) {
+            if (freeIdx == kOffscreenBindGroupCacheLimit) {
+                freeIdx = i;
+            }
+            continue;
+        }
+        const bool viewsMatch = isMesh
+                                    ? (e.views[0] == views[0])
+                                    : (e.views[0] == views[0] && e.views[1] == views[1] && e.views[2] == views[2] &&
+                                       e.views[3] == views[3]);
+        if (e.isMesh == isMesh && e.sampler == sampler && viewsMatch && e.group.IsValid()) {
+            e.lastUsedSeq = seq;
+            return Result<rhi::BindGroupHandle>::Success(e.group);
+        }
+        if (e.lastUsedSeq < lruSeq) {
+            lruSeq = e.lastUsedSeq;
+            lruIdx = i;
+        }
+    }
+    const uint32_t slotIdx = (freeIdx < kOffscreenBindGroupCacheLimit) ? freeIdx : lruIdx;
+    Renderer2DImpl::OffscreenBindGroupEntry& dst = impl.offscreenBgCache[slotIdx];
+    if (dst.occupied && dst.group.IsValid()) {
+        (void)device.DestroyBindGroup(dst.group);
+        dst.group = {};
+    }
+    rhi::BindGroupHandle created{};
+    Result<void> step = Result<void>::Success();
+    if (isMesh) {
+        const rhi::BindGroupEntry entries[2] = {
+            {0u, rhi::BindGroupResource::FromTextureView(views[0])},
+            {1u, rhi::BindGroupResource::FromSampler(sampler)},
+        };
+        step = TakeHandle(
+            device.CreateBindGroup(
+                {R2D_LABEL("Runtime2D.OffscreenMeshBG"), layout, Span<const rhi::BindGroupEntry>(entries, 2u)}),
+            created);
+    } else {
+        const rhi::BindGroupEntry entries[8] = {
+            {0u, rhi::BindGroupResource::FromTextureView(views[0])},
+            {1u, rhi::BindGroupResource::FromTextureView(views[1])},
+            {2u, rhi::BindGroupResource::FromTextureView(views[2])},
+            {3u, rhi::BindGroupResource::FromTextureView(views[3])},
+            {4u, rhi::BindGroupResource::FromSampler(sampler)},
+            {5u, rhi::BindGroupResource::FromSampler(sampler)},
+            {6u, rhi::BindGroupResource::FromSampler(sampler)},
+            {7u, rhi::BindGroupResource::FromSampler(sampler)},
+        };
+        step = TakeHandle(
+            device.CreateBindGroup(
+                {R2D_LABEL("Runtime2D.OffscreenQuadBG"), layout, Span<const rhi::BindGroupEntry>(entries, 8u)}),
+            created);
+    }
+    if (step.IsErr()) {
+        dst = Renderer2DImpl::OffscreenBindGroupEntry{};
+        return step.GetError();
+    }
+    dst.occupied = true;
+    dst.isMesh = isMesh;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        dst.views[k] = views[k];
+    }
+    dst.sampler = sampler;
+    dst.group = created;
+    dst.lastUsedSeq = seq;
+    return Result<rhi::BindGroupHandle>::Success(created);
+}
 
 [[nodiscard]] R2D_NOINLINE Result<void> CreateSampledTextureInternal(rhi::IDevice& device, const char* label,
                                                                      uint32_t w, uint32_t h,
@@ -1821,10 +2850,10 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
             step = m_impl->renderWorld.Initialize(m_allocator, 16u);
         }
         if (step.IsOk() && !m_impl->renderPipeline.IsInitialized()) {
-            step = m_impl->renderPipeline.Initialize(m_allocator, 8u, 64u);
+            step = m_impl->renderPipeline.Initialize(m_allocator, 16u, 128u);
         } else if (step.IsOk()) {
             // Clear stale ResourceStateTracker entries across device generations / RebindDevice!
-            step = m_impl->renderPipeline.StateTracker().Initialize(m_allocator, 64u);
+            step = m_impl->renderPipeline.StateTracker().Initialize(m_allocator, 128u);
         }
         if (step.IsOk()) {
             // Rebuild any registered multi-texture project assets from CPU copies onto the new device.
@@ -1841,9 +2870,11 @@ Result<void> Renderer2D::CreateDeviceResources() noexcept {
             }
         }
         if (step.IsOk() && !m_impl->passesRegistered) {
-            step = m_impl->renderPipeline.RegisterPass(&m_impl->clearPass);
-            if (step.IsOk()) {
-                step = m_impl->renderPipeline.RegisterPass(&m_impl->batchPass);
+            render::IRenderPass* passes[7] = {&m_impl->clearPass,        &m_impl->batchPass, &m_impl->worldCapturePass,
+                                              &m_impl->blurHPass,        &m_impl->blurVPass, &m_impl->uiBatchPass,
+                                              &m_impl->fullCapturePass};
+            for (uint32_t pi = 0u; pi < 7u && step.IsOk(); ++pi) {
+                step = m_impl->renderPipeline.RegisterPass(passes[pi]);
             }
             if (step.IsOk()) {
                 m_impl->passesRegistered = true;
@@ -1892,6 +2923,10 @@ R2D_NOINLINE void Renderer2D::DestroyDeviceResources(bool issueDestroyCalls) noe
 
         // Shutdown BatchFrames2D first so all cached bind groups are retired cleanly (or dropped if lost).
         (void)m_impl->batchFrames.Shutdown();
+
+        // Destroy TD-020 post/blur/capture GPU resources and TD-030 offscreen target GPU ring buffers/bind groups.
+        DestroyPostResourcesInternal(*m_impl, m_device, liveDevice, false);
+        DestroyOffscreenGpuResourcesInternal(*m_impl, m_device, liveDevice);
 
         // Clean external cached views, retired external views, project texture handles, and retired sprite views.
         for (uint32_t i = 0u; i < m_impl->externalViewCount; ++i) {
@@ -2064,6 +3099,7 @@ Result<void> Renderer2D::Initialize(const Renderer2DConfig& config) noexcept {
     m_impl->sessionId = config.sessionId != 0u ? config.sessionId : 1u;
     m_impl->clockContext = config.clockContext;
     m_impl->clockNowNs = config.clockNowNs;
+    m_impl->post.modalBackdropBlurEnabled = config.enableModalBackdropBlur;
     const StringView effectiveBuild = !config.buildId.IsEmpty() ? config.buildId : StringView("runtime2d-default");
     if (!m_impl->buildId.TryAssign(effectiveBuild)) {
         Shutdown();
@@ -2198,6 +3234,25 @@ R2D_NOINLINE void Renderer2D::ReclaimRetiredExternalViews() noexcept {
 void Renderer2D::ReleaseExternalTextureViews() noexcept {
     InvalidateAllExternalTextureViews();
     ReclaimRetiredExternalViews();
+    if (m_impl != nullptr) {
+        const bool live = m_device != nullptr && !m_deviceLost && !m_device->IsLost();
+        for (uint32_t i = 0u; i < kOffscreenBindGroupCacheLimit; ++i) {
+            Renderer2DImpl::OffscreenBindGroupEntry& e = m_impl->offscreenBgCache[i];
+            if (live && e.group.IsValid()) {
+                (void)m_device->DestroyBindGroup(e.group);
+            }
+            e = Renderer2DImpl::OffscreenBindGroupEntry{};
+        }
+        for (uint32_t t = 0u; t < kMaxOffscreenGpuTargets; ++t) {
+            Renderer2DImpl::OffscreenTargetGpuSlot& s = m_impl->offscreenSlots[t];
+            if (live && s.view.IsValid()) {
+                (void)m_device->DestroyTextureView(s.view);
+            }
+            s.view = {};
+            s.texture = {};
+            s.occupied = false;
+        }
+    }
 }
 
 ExternalViewCacheStats Renderer2D::ExternalViewStats() const noexcept {
@@ -2225,6 +3280,15 @@ void Renderer2D::OnDeviceLost() noexcept {
     }
     m_deviceLost = true;
     m_readbackPending = false;
+    if (m_impl != nullptr) {
+        m_impl->post.pendingWorldCapture = false;
+        m_impl->post.pendingFullFrameCapture = false;
+        m_impl->post.capturedWorldValid = false;
+        m_impl->post.capturedFullValid = false;
+        if (m_impl->runtimeOnLost != nullptr) {
+            m_impl->runtimeOnLost(m_impl->runtimeHookCtx);
+        }
+    }
     // C07-01 / C22-04 / TD-019: On device loss, NEVER wait on dead GPU signals; invalidate old caches/pipelines/fences immediately.
     presentation::InvalidateAppMaterialRegistryGeneration(this, m_deviceGeneration);
     DestroyDeviceResources(m_device != nullptr && !m_device->IsLost());
@@ -2283,10 +3347,33 @@ Result<void> Renderer2D::RebindDevice(rhi::IDevice* newDevice, IReadbackProvider
     }
     m_deviceLost = false;
     presentation::NotifyAppDeviceRebound(this, m_deviceGeneration, m_device);
+    if (m_impl->runtimeOnRebound != nullptr) {
+        Result<void> hookRes = m_impl->runtimeOnRebound(m_impl->runtimeHookCtx, m_deviceGeneration, m_device);
+        if (hookRes.IsErr()) {
+            presentation::InvalidateAppMaterialRegistryGeneration(this, m_deviceGeneration);
+            DestroyDeviceResources(m_device != nullptr && !m_device->IsLost());
+            m_device = nullptr;
+            m_deviceLost = true;
+            return hookRes;
+        }
+    }
     return Result<void>::Success();
 }
 
 void Renderer2D::Shutdown() noexcept {
+    void* hookCtx = nullptr;
+    void (*hookShutdown)(void*) noexcept = nullptr;
+    if (m_impl != nullptr) {
+        hookCtx = m_impl->runtimeHookCtx;
+        hookShutdown = m_impl->runtimeOnShutdown;
+        m_impl->runtimeHookCtx = nullptr;
+        m_impl->runtimeOnRebound = nullptr;
+        m_impl->runtimeOnLost = nullptr;
+        m_impl->runtimeOnShutdown = nullptr;
+    }
+    if (hookShutdown != nullptr) {
+        hookShutdown(hookCtx);
+    }
     presentation::UnbindAppMaterialRegistry(this);
     DestroyDeviceResources(m_device != nullptr && !m_device->IsLost());
     if (m_impl != nullptr) {
@@ -2297,6 +3384,8 @@ void Renderer2D::Shutdown() noexcept {
         m_impl->projectTextures.Reset();
         m_impl->retiredSprites.Reset();
         m_impl->stagedSprite.cachedRgba.Reset();
+        m_impl->offscreenBgPairsScratch.Reset();
+        m_impl->offscreenBindingsScratch.Reset();
         m_impl->spriteHydration.Reset();
         m_impl->assetManager.Reset();
         if (m_impl->shutdownProjectWarmup != nullptr) {
@@ -2341,6 +3430,9 @@ uint64_t Renderer2D::TrackedGpuResourceBytes() const noexcept {
     // Offscreen color target (if created).
     if (m_createOffscreenTarget && m_colorTex.IsValid()) {
         bytes += static_cast<uint64_t>(m_width) * static_cast<uint64_t>(m_height) * 4u;
+    }
+    if (m_impl != nullptr) {
+        bytes += m_impl->post.blurResidentBytes;
     }
     // Triple-buffered GPU ring buffers + viewport UBOs.
     for (uint32_t s = 0u; s < kFrameSlots; ++s) {
@@ -2878,6 +3970,17 @@ Result<void> Renderer2D::Resize(uint32_t width, uint32_t height) noexcept {
         m_slots[s].uboDirty = true;
     }
     if (m_impl != nullptr) {
+        const bool hadWorldCapture = m_impl->post.capturedWorldValid || m_impl->post.pendingWorldCapture;
+        const bool hadFullCapture = m_impl->post.capturedFullValid || m_impl->post.pendingFullFrameCapture;
+        DestroyPostResourcesInternal(*m_impl, m_device, m_device != nullptr && !m_device->IsLost(), false);
+        m_impl->post.pendingWorldCapture = false;
+        m_impl->post.pendingFullFrameCapture = false;
+        if (hadWorldCapture) {
+            m_impl->post.capturedWorldStaleByResize = true;
+        }
+        if (hadFullCapture) {
+            m_impl->post.capturedFullStaleByResize = true;
+        }
         (void)m_impl->viewport.SetReferenceExtent(m_width, m_height);
         (void)m_impl->viewport.SetRect(0, 0, m_width, m_height);
         (void)m_impl->viewport.SetTargetExtent(rhi::Extent2D{m_width, m_height});
@@ -3435,16 +4538,58 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
         step = batcher.Prepare(graphics, scfg);
     }
 
-    // Step 5: Execute unified C09 7-slot RenderPipeline via ExecuteSegmentedFrame (deferStateCommit=true semantics).
+    // Step 5: Prepare TD-020 Path A / Path B (modal backdrop blur) / Path C (world vs full capture) state
+    // and execute unified C09 7-slot RenderPipeline via ExecuteSegmentedFrame (deferStateCommit=true semantics).
+    const bool modalBlurEnabled = m_impl->post.modalBackdropBlurEnabled;
+    const bool blurActive = modalBlurEnabled && m_impl->post.modalBackdropActive;
+    const bool captureWorld = m_impl->post.pendingWorldCapture;
+    const bool captureFullFrame = m_impl->post.pendingFullFrameCapture;
+    const bool needPostPasses = modalBlurEnabled || captureWorld || captureFullFrame;
+    const bool splitWorldAndUi = needPostPasses;
+
+    size_t worldBatchEnd = batches.Size();
+    if (splitWorldAndUi) {
+        worldBatchEnd = batches.Size();
+        for (size_t i = 0u; i < batches.Size(); ++i) {
+            const render::DrawBatch2D& b = batches[i];
+            const bool isUiBatch = (m_impl->screenCanvasId != 0u && b.key.canvasId == m_impl->screenCanvasId) ||
+                                   (b.canvasOrder >= render::kScreenCanvasDefaultOrder);
+            if (isUiBatch) {
+                worldBatchEnd = i;
+                break;
+            }
+        }
+    }
+
+    if (step.IsOk() && needPostPasses) {
+        step = EnsurePostResourcesInternal(*m_impl, *m_device, m_colorFormat, m_width, m_height, targetView,
+                                           m_whiteView, m_quadTexBgl, m_viewportBgl, m_nearestSampler, m_linearSampler,
+                                           modalBlurEnabled, captureWorld, captureFullFrame);
+    }
+
     render::SegmentedSubmitResult segResult{};
     uint64_t presentStartNs = encodeStartNs;
     uint64_t presentEndNs = encodeStartNs;
     if (step.IsOk()) {
-        m_impl->passState.targetTex = targetTex;
-        m_impl->passState.targetView = targetView;
+        const Renderer2DImpl::PostResources& pr = m_impl->post;
+        m_impl->passState.worldTargetTex = blurActive ? pr.blurSceneTex : targetTex;
+        m_impl->passState.worldTargetView = blurActive ? pr.blurSceneView : targetView;
+        m_impl->passState.finalTargetTex = targetTex;
+        m_impl->passState.finalTargetView = targetView;
         m_impl->passState.targetExtent = rhi::Extent2D{m_width, m_height};
+        m_impl->passState.blurExtent = rhi::Extent2D{pr.blurWidth > 0u ? pr.blurWidth : 1u,
+                                                     pr.blurHeight > 0u ? pr.blurHeight : 1u};
         m_impl->passState.clearColor = clearColor;
         m_impl->passState.batcher = &batcher;
+        m_impl->passState.worldBatchBegin = 0u;
+        m_impl->passState.worldBatchEnd = splitWorldAndUi ? worldBatchEnd : batches.Size();
+        m_impl->passState.uiBatchBegin = splitWorldAndUi ? worldBatchEnd : batches.Size();
+        m_impl->passState.uiBatchEnd = batches.Size();
+        m_impl->passState.splitWorldAndUi = splitWorldAndUi;
+        m_impl->passState.modalBackdropBlurEnabled = modalBlurEnabled;
+        m_impl->passState.blurActive = blurActive;
+        m_impl->passState.captureWorld = captureWorld;
+        m_impl->passState.captureFullFrame = captureFullFrame;
         m_impl->passState.instanceBuf = slot.instanceBuf;
         m_impl->passState.meshVertBuf = slot.meshVertBuf;
         m_impl->passState.meshIdx16Buf = slot.meshIdx16Buf;
@@ -3459,28 +4604,73 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
         m_impl->passState.hasMeshIdx16 = idx16Bytes > 0u;
         m_impl->passState.hasMeshIdx32 = idx32Bytes > 0u;
         m_impl->passState.whiteTex = m_whiteTex;
+        m_impl->passState.blurSceneTex = pr.blurSceneTex;
+        m_impl->passState.blurSceneView = pr.blurSceneView;
+        m_impl->passState.blurTexX = pr.blurTexX;
+        m_impl->passState.blurViewX = pr.blurViewX;
+        m_impl->passState.blurTexY = pr.blurTexY;
+        m_impl->passState.blurViewY = pr.blurViewY;
+        m_impl->passState.worldCaptureTex = pr.worldCaptureTex;
+        m_impl->passState.worldCaptureView = pr.worldCaptureView;
+        m_impl->passState.fullCaptureTex = pr.fullCaptureTex;
+        m_impl->passState.fullCaptureView = pr.fullCaptureView;
+        m_impl->passState.postInstanceBuf = pr.postInstanceBuf;
+        m_impl->passState.postViewportUbo = pr.postViewportUbo;
+        m_impl->passState.postFullVpBg = pr.postFullVpBg;
+        m_impl->passState.postHalfVpBg = pr.postHalfVpBg;
+        m_impl->passState.blurHBg = blurActive ? pr.blurHSceneBg : pr.blurHFinalBg;
+        m_impl->passState.blurVBg = pr.blurVBg;
+        m_impl->passState.compSceneBg = pr.compSceneBg;
+        m_impl->passState.compBlurBg = pr.compBlurBg;
+        m_impl->passState.worldCapBg = blurActive ? pr.worldCapSceneBg : pr.worldCapFinalBg;
+        m_impl->passState.fullCapBg = pr.fullCapFinalBg;
+        m_impl->passState.quadOpaquePipeline = m_quadOpaquePipeline;
+        m_impl->passState.quadAlphaPipeline = m_quadAlphaPipeline;
+        m_impl->passState.quadAdditivePipeline = m_quadAdditivePipeline;
         m_impl->passState.faultMode = m_impl->faultMode;
         m_impl->passState.recordedResult = render::BatchSubmitResult{};
 
+        uint32_t enabledPassCount = 1u; // ClearTargetPass
+        if (m_impl->passState.worldBatchEnd > m_impl->passState.worldBatchBegin) {
+            ++enabledPassCount;
+        }
+        if (captureWorld) {
+            ++enabledPassCount;
+        }
+        if (modalBlurEnabled) {
+            enabledPassCount += 2u; // BlurHorizontalPass + BlurVerticalPass
+        }
+        if (splitWorldAndUi && (blurActive || m_impl->passState.uiBatchEnd > m_impl->passState.uiBatchBegin)) {
+            ++enabledPassCount;
+        }
+        if (captureFullFrame) {
+            ++enabledPassCount;
+        }
+
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
         const bool splitTwoSegments =
-            !batches.IsEmpty() && (m_impl->faultMode == RenderGraphFaultMode::ForceTwoSegmentSplit ||
-                                   m_impl->faultMode == RenderGraphFaultMode::FailSecondSegmentPreSubmit);
+            !splitWorldAndUi && !batches.IsEmpty() &&
+            (m_impl->faultMode == RenderGraphFaultMode::ForceTwoSegmentSplit ||
+             m_impl->faultMode == RenderGraphFaultMode::FailSecondSegmentPreSubmit);
         const uint32_t segCount = splitTwoSegments ? 2u : 1u;
 #else
         const uint32_t segCount = 1u;
 #endif
-        const uint32_t enabledPassCount = batches.IsEmpty() ? 1u : 2u;
 
         rhi::CommandEncoderDescriptor encDesc{};
+        const size_t extraCmds = needPostPasses ? 160u : 32u;
         if (!batches.IsEmpty()) {
             const Result<rhi::CommandEncoderDescriptor> sized =
-                batcher.ComputeCommandRegionSize(32u, 0u, R2D_LABEL("Runtime2D.Segment"));
+                batcher.ComputeCommandRegionSize(extraCmds, 0u, R2D_LABEL("Runtime2D.Segment"));
             if (sized.IsOk()) {
                 encDesc = sized.Value();
             } else {
                 step = sized.GetError();
             }
+        } else if (needPostPasses) {
+            encDesc.label = R2D_LABEL("Runtime2D.Segment");
+            encDesc.commandLimit = static_cast<uint32_t>(extraCmds);
+            encDesc.arenaCapacityBytes = extraCmds * rhi::kCommandRecordAlignment;
         }
 
         render::FrameSegmentSpec segSpecs[2]{};
@@ -3507,12 +4697,41 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
             // each live upload once after whole-frame preflight (zero double-upload in preSubmitFn!).
             m_impl->plannedUploadsScratch.Clear();
             uint64_t plannedUploadTotalBytes = 0u;
-            if (!batches.IsEmpty()) {
-                const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
-                if (!m_impl->plannedUploadsScratch.Reserve(uploads.Size())) {
+            const size_t batchUploadCount = batches.IsEmpty() ? 0u : batcher.Uploads().Size();
+            const size_t postUploadCount = (needPostPasses && !m_impl->post.postBuffersUploaded) ? 2u : 0u;
+            if (batchUploadCount + postUploadCount > 0u) {
+                if (!m_impl->plannedUploadsScratch.Reserve(batchUploadCount + postUploadCount)) {
                     step = Result<void>::Failure(
                         MakeRendererError(ErrorCode::OutOfMemory, "planned upload scratch allocation failed", 63u));
                 }
+            }
+            if (step.IsOk() && postUploadCount > 0u) {
+                render::PlannedBufferUpload puVp{};
+                puVp.buffer = m_impl->post.postViewportUbo;
+                puVp.offset = 0u;
+                puVp.bytes = Span<const rhi::u8>(reinterpret_cast<const rhi::u8*>(&m_impl->post.postVpCpu),
+                                                 sizeof(PostViewportData));
+                puVp.segmentIndex = 0u;
+                puVp.beforePassIndex = 0u;
+                puVp.exclusiveToPass = false;
+                puVp.dynamicSize = false;
+                (void)m_impl->plannedUploadsScratch.TryPushBack(puVp);
+                plannedUploadTotalBytes += sizeof(PostViewportData);
+
+                render::PlannedBufferUpload puInst{};
+                puInst.buffer = m_impl->post.postInstanceBuf;
+                puInst.offset = 0u;
+                puInst.bytes = Span<const rhi::u8>(m_impl->post.postInstancesBytes,
+                                                   sizeof(m_impl->post.postInstancesBytes));
+                puInst.segmentIndex = 0u;
+                puInst.beforePassIndex = 0u;
+                puInst.exclusiveToPass = false;
+                puInst.dynamicSize = false;
+                (void)m_impl->plannedUploadsScratch.TryPushBack(puInst);
+                plannedUploadTotalBytes += sizeof(m_impl->post.postInstancesBytes);
+            }
+            if (step.IsOk() && !batches.IsEmpty()) {
+                const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
                 for (size_t i = 0u; i < uploads.Size() && step.IsOk(); ++i) {
                     const render::BatchUpload2D& u = uploads[i];
                     render::PlannedBufferUpload pu{};
@@ -3567,6 +4786,10 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
                 for (uint32_t i = 0u; i < m_impl->externalViewCount; ++i) {
                     SeedTextureInTracker(*m_impl, *m_device, m_impl->externalViews[i].texture);
                 }
+                if (needPostPasses && m_impl->post.postBuffersUploaded) {
+                    SeedBufferInTracker(*m_impl, *m_device, m_impl->post.postViewportUbo);
+                    SeedBufferInTracker(*m_impl, *m_device, m_impl->post.postInstanceBuf);
+                }
                 if (!batches.IsEmpty()) {
                     SeedBufferInTracker(*m_impl, *m_device, slot.viewportUbo);
                 }
@@ -3600,6 +4823,10 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
                 rctx.resourceVersionHint = m_impl->graphResourceVersion;
                 rctx.plannedUploads = m_impl->plannedUploadsScratch.AsSpan();
                 rctx.autoFlushPlannedUploads = true;
+                rctx.enableDeadPassCulling = true;
+                rctx.enablePassMerging = m_impl->post.passMergingEnabled;
+                rctx.hasReadback = captureWorld || captureFullFrame;
+                rctx.hasPostProcess = blurActive;
                 rctx.preflightHandle = m_device->GetPreflightHandle();
 
                 step = m_impl->renderPipeline.ExecuteSegmentedFrame(
@@ -3607,6 +4834,25 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
                 presentEndNs = m_impl->SampleClockNs();
 
                 if (step.IsOk()) {
+                    if (needPostPasses) {
+                        m_impl->post.postBuffersUploaded = true;
+                    }
+                    if (captureWorld) {
+                        m_impl->post.pendingWorldCapture = false;
+                        m_impl->post.capturedWorldValid = true;
+                        m_impl->post.capturedWorldStaleByResize = false;
+                        m_impl->post.capturedWorldWidth = m_width;
+                        m_impl->post.capturedWorldHeight = m_height;
+                        m_impl->post.capturedWorldGen = m_deviceGeneration;
+                    }
+                    if (captureFullFrame) {
+                        m_impl->post.pendingFullFrameCapture = false;
+                        m_impl->post.capturedFullValid = true;
+                        m_impl->post.capturedFullStaleByResize = false;
+                        m_impl->post.capturedFullWidth = m_width;
+                        m_impl->post.capturedFullHeight = m_height;
+                        m_impl->post.capturedFullGen = m_deviceGeneration;
+                    }
                     // A clear-only submission did not upload this slot's camera constants.
                     if (!batches.IsEmpty()) {
                         slot.uboDirty = false;
@@ -3680,9 +4926,37 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
     }
     m_lastFrameDirectTarget = (!m_createOffscreenTarget) || (overrideColorView.IsValid() && overrideColorView != m_colorView);
 
-    // Step 7: Record C09 + C10 telemetry and encode/present cost breakdown.
+    // Step 7: Record C09 + C10 + TD-020 Path A/B/C telemetry and encode/present cost breakdown.
     RecordFrameTelemetryInternal(*m_impl, segResult, step, retireToken, slotIdx, m_deviceGeneration, encodeStartNs,
                                  presentStartNs, presentEndNs);
+    {
+        const render::FramePlanStats& ps = m_impl->renderPipeline.LastPlanStats();
+        FramePathTelemetry& fpt = m_impl->lastPathTelemetry;
+        fpt.logicalPassCount = ps.enabledPassCount;
+        fpt.physicalPassCount = ps.physicalPassCount;
+        fpt.mergedPassCount = ps.mergedPassCount;
+        fpt.culledPassCount = ps.culledPassCount;
+        fpt.blurPassesExecuted = 0u;
+        fpt.blurPassesCulled = 0u;
+        const Span<const render::CompiledPassInfo> compiled = m_impl->renderPipeline.CompiledPasses();
+        for (size_t ci = 0u; ci < compiled.Size(); ++ci) {
+            const render::CompiledPassInfo& cp = compiled[ci];
+            if (cp.pass == &m_impl->blurHPass || cp.pass == &m_impl->blurVPass) {
+                if (cp.culled) {
+                    ++fpt.blurPassesCulled;
+                } else if (step.IsOk()) {
+                    ++fpt.blurPassesExecuted;
+                }
+            }
+        }
+        fpt.modalBackdropBlurEnabled = modalBlurEnabled;
+        fpt.modalBackdropBlurActive = blurActive;
+        fpt.passMergingEnabled = m_impl->post.passMergingEnabled;
+        fpt.worldCaptureExecuted = step.IsOk() && captureWorld;
+        fpt.fullFrameCaptureExecuted = step.IsOk() && captureFullFrame;
+        fpt.blurResidentBytes = m_impl->post.blurResidentBytes;
+        fpt.blurPeakBytes = m_impl->post.blurPeakBytes;
+    }
 
     stats.waitIdleCalls = m_waitIdleCalls;
     stats.readbackCount = m_readbackCount;
@@ -3692,19 +4966,21 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
     return step;
 }
 
-Result<void> Renderer2D::ReadbackRGBA8(Span<uint8_t> outRgba) noexcept {
+Result<void> Renderer2D::ReadbackTextureRGBA8(rhi::TextureHandle texture, uint32_t width, uint32_t height,
+                                              Span<uint8_t> outRgba) noexcept {
     if (!m_initialized) {
         return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 10u));
     }
     if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
         return Result<void>::Failure(
-            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice before ReadbackRGBA8", 10u));
+            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice before readback", 10u));
     }
-    if (!m_colorTex.IsValid()) {
-        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "offscreen target unavailable", 10u));
+    if (!texture.IsValid() || width == 0u || height == 0u) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::InvalidArgument, "invalid texture or dimensions for readback", 10u));
     }
-    const size_t requiredBytes = static_cast<size_t>(m_width) * static_cast<size_t>(m_height) * 4u;
-    if (outRgba.Size() < requiredBytes) {
+    const size_t requiredBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (outRgba.Data() == nullptr || outRgba.Size() < requiredBytes) {
         return Result<void>::Failure(MakeRendererError(ErrorCode::OutOfCapacity, "readback buffer too small", 11u));
     }
 
@@ -3716,8 +4992,8 @@ Result<void> Renderer2D::ReadbackRGBA8(Span<uint8_t> outRgba) noexcept {
     }
 
     if (m_readbackProvider != nullptr) {
-        const Result<void> rb = m_readbackProvider->ReadTextureRGBA8(m_colorTex, m_width, m_height,
-                                                                     outRgba.Subspan(0u, requiredBytes));
+        const Result<void> rb =
+            m_readbackProvider->ReadTextureRGBA8(texture, width, height, outRgba.Subspan(0u, requiredBytes));
         if (rb.IsErr()) {
             return rb;
         }
@@ -3729,8 +5005,26 @@ Result<void> Renderer2D::ReadbackRGBA8(Span<uint8_t> outRgba) noexcept {
     }
 
     ++m_readbackCount;
-    m_readbackPending = false;
     return Result<void>::Success();
+}
+
+Result<void> Renderer2D::ReadbackRGBA8(Span<uint8_t> outRgba) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 10u));
+    }
+    if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice before ReadbackRGBA8",
+                              10u));
+    }
+    if (!m_colorTex.IsValid()) {
+        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "offscreen target unavailable", 10u));
+    }
+    Result<void> r = ReadbackTextureRGBA8(m_colorTex, m_width, m_height, outRgba);
+    if (r.IsOk()) {
+        m_readbackPending = false;
+    }
+    return r;
 }
 
 Result<bool> Renderer2D::ConsumePendingReadback(Span<uint8_t> outRgba) noexcept {
@@ -3742,6 +5036,496 @@ Result<bool> Renderer2D::ConsumePendingReadback(Span<uint8_t> outRgba) noexcept 
         return rb.GetError();
     }
     return Result<bool>::Success(true);
+}
+
+void Renderer2D::SetScreenCanvasId(uint16_t screenCanvasId) noexcept {
+    if (m_impl != nullptr) {
+        m_impl->screenCanvasId = screenCanvasId;
+    }
+}
+
+void Renderer2D::RecordOffscreenFrameStats(uint32_t targetsRendered, uint32_t passCount, uint32_t submitCount,
+                                           uint64_t cpuRenderNs) noexcept {
+    if (m_impl != nullptr) {
+        m_impl->lastPathTelemetry.offscreenTargetsRendered = targetsRendered;
+        m_impl->lastPathTelemetry.offscreenPassCount = passCount;
+        m_impl->lastPathTelemetry.offscreenSubmitCount = submitCount;
+        m_impl->lastPathTelemetry.offscreenCpuRenderNs = cpuRenderNs;
+    }
+}
+
+void Renderer2D::SetRuntimeAppLifecycleHooks(
+    void* ctx, Result<void> (*onRebound)(void* ctx, uint32_t newGeneration, rhi::IDevice* activeDevice) noexcept,
+    void (*onLost)(void* ctx) noexcept, void (*onShutdown)(void* ctx) noexcept) noexcept {
+    if (m_impl != nullptr) {
+        m_impl->runtimeHookCtx = ctx;
+        m_impl->runtimeOnRebound = onRebound;
+        m_impl->runtimeOnLost = onLost;
+        m_impl->runtimeOnShutdown = onShutdown;
+    }
+}
+
+void Renderer2D::SetModalBackdropBlurEnabled(bool enabled) noexcept {
+    if (m_impl == nullptr || m_impl->post.modalBackdropBlurEnabled == enabled) {
+        return;
+    }
+    m_impl->post.modalBackdropBlurEnabled = enabled;
+    if (!enabled) {
+        // Release blur-only GPU textures when modal backdrop blur is explicitly disabled.
+        Renderer2DImpl::PostResources& p = m_impl->post;
+        const bool live = m_device != nullptr && !m_deviceLost && !m_device->IsLost();
+        if (live) {
+            (void)m_device->WaitIdle();
+        }
+        if (m_impl->renderPipeline.IsInitialized()) {
+            const rhi::TextureHandle txs[3] = {p.blurSceneTex, p.blurTexX, p.blurTexY};
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                if (txs[i].IsValid()) {
+                    (void)m_impl->renderPipeline.StateTracker().UnregisterTexture(txs[i].value);
+                }
+            }
+        }
+        rhi::BindGroupHandle* bgs[5] = {&p.blurHSceneBg, &p.blurVBg, &p.compSceneBg, &p.compBlurBg, &p.worldCapSceneBg};
+        for (auto* bg : bgs) {
+            if (live && bg->IsValid()) {
+                (void)m_device->DestroyBindGroup(*bg);
+            }
+            *bg = {};
+        }
+        rhi::TextureViewHandle* vs[3] = {&p.blurViewY, &p.blurViewX, &p.blurSceneView};
+        rhi::TextureHandle* ts[3] = {&p.blurTexY, &p.blurTexX, &p.blurSceneTex};
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            if (live) {
+                if (vs[i]->IsValid()) {
+                    (void)m_device->DestroyTextureView(*vs[i]);
+                }
+                if (ts[i]->IsValid()) {
+                    (void)m_device->DestroyTexture(*ts[i]);
+                }
+            }
+            *vs[i] = {};
+            *ts[i] = {};
+        }
+        p.blurResidentBytes = 0u;
+    }
+    if (m_impl->renderPipeline.IsInitialized()) {
+        m_impl->renderPipeline.InvalidatePlanCache();
+    }
+    ++m_impl->graphResourceVersion;
+}
+
+bool Renderer2D::IsModalBackdropBlurEnabled() const noexcept {
+    return m_impl != nullptr && m_impl->post.modalBackdropBlurEnabled;
+}
+
+void Renderer2D::SetModalBackdropActive(bool active) noexcept {
+    if (m_impl != nullptr && m_impl->post.modalBackdropActive != active) {
+        m_impl->post.modalBackdropActive = active;
+        if (m_impl->renderPipeline.IsInitialized()) {
+            m_impl->renderPipeline.InvalidatePlanCache();
+        }
+        ++m_impl->graphResourceVersion;
+    }
+}
+
+bool Renderer2D::IsModalBackdropActive() const noexcept {
+    return m_impl != nullptr && m_impl->post.modalBackdropActive;
+}
+
+void Renderer2D::SetPassMergingEnabled(bool enabled) noexcept {
+    if (m_impl != nullptr && m_impl->post.passMergingEnabled != enabled) {
+        m_impl->post.passMergingEnabled = enabled;
+        if (m_impl->renderPipeline.IsInitialized()) {
+            m_impl->renderPipeline.InvalidatePlanCache();
+        }
+    }
+}
+
+bool Renderer2D::IsPassMergingEnabled() const noexcept {
+    return m_impl == nullptr || m_impl->post.passMergingEnabled;
+}
+
+void Renderer2D::RequestWorldCapture() noexcept {
+    if (m_impl != nullptr) {
+        m_impl->post.pendingWorldCapture = true;
+        m_impl->post.capturedWorldStaleByResize = false;
+    }
+}
+
+void Renderer2D::RequestFullFrameCapture() noexcept {
+    if (m_impl != nullptr) {
+        m_impl->post.pendingFullFrameCapture = true;
+        m_impl->post.capturedFullStaleByResize = false;
+    }
+}
+
+void Renderer2D::CancelPendingCaptures() noexcept {
+    if (m_impl != nullptr) {
+        m_impl->post.pendingWorldCapture = false;
+        m_impl->post.pendingFullFrameCapture = false;
+    }
+}
+
+bool Renderer2D::HasPendingWorldCapture() const noexcept {
+    return m_impl != nullptr && m_impl->post.pendingWorldCapture;
+}
+
+bool Renderer2D::HasPendingFullFrameCapture() const noexcept {
+    return m_impl != nullptr && m_impl->post.pendingFullFrameCapture;
+}
+
+bool Renderer2D::HasCapturedWorldFrame() const noexcept {
+    return m_impl != nullptr && m_impl->post.capturedWorldValid && m_impl->post.worldCaptureTex.IsValid() &&
+           m_impl->post.capturedWorldGen == m_deviceGeneration;
+}
+
+bool Renderer2D::HasCapturedFullFrame() const noexcept {
+    return m_impl != nullptr && m_impl->post.capturedFullValid && m_impl->post.fullCaptureTex.IsValid() &&
+           m_impl->post.capturedFullGen == m_deviceGeneration;
+}
+
+Result<void> Renderer2D::ReadbackWorldCaptureRGBA8(Span<uint8_t> outRgba) noexcept {
+    if (!m_initialized || m_impl == nullptr) {
+        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 72u));
+    }
+    if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice before capture readback",
+                              72u));
+    }
+    if (m_impl->post.capturedWorldStaleByResize) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::StaleLease, "world capture invalidated by surface resize", 72u));
+    }
+    if (!HasCapturedWorldFrame()) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::InvalidState, "no valid world capture available", 72u));
+    }
+    return ReadbackTextureRGBA8(m_impl->post.worldCaptureTex, m_impl->post.capturedWorldWidth,
+                                m_impl->post.capturedWorldHeight, outRgba);
+}
+
+Result<void> Renderer2D::ReadbackFullFrameCaptureRGBA8(Span<uint8_t> outRgba) noexcept {
+    if (!m_initialized || m_impl == nullptr) {
+        return Result<void>::Failure(MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 73u));
+    }
+    if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; call RebindDevice before capture readback",
+                              73u));
+    }
+    if (m_impl->post.capturedFullStaleByResize) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::StaleLease, "full-frame capture invalidated by surface resize", 73u));
+    }
+    if (!HasCapturedFullFrame()) {
+        return Result<void>::Failure(
+            MakeRendererError(ErrorCode::InvalidState, "no valid full-frame capture available", 73u));
+    }
+    return ReadbackTextureRGBA8(m_impl->post.fullCaptureTex, m_impl->post.capturedFullWidth,
+                                m_impl->post.capturedFullHeight, outRgba);
+}
+
+FramePathTelemetry Renderer2D::LastFramePathTelemetry() const noexcept {
+    return m_impl != nullptr ? m_impl->lastPathTelemetry : FramePathTelemetry{};
+}
+
+Result<rhi::SubmissionToken> Renderer2D::RenderOffscreenTarget(
+    rhi::TextureHandle targetTex, uint32_t targetWidth, uint32_t targetHeight, const Mat3& worldToTargetPixel,
+    rhi::Rect2D clampedViewport, rhi::ColorF clearColor, const render::Graphics2D& graphics, render::Batcher2D& batcher,
+    uint32_t* outDrawCalls, bool skipDrawsOnEmptyViewport) noexcept {
+    if (outDrawCalls != nullptr) {
+        *outDrawCalls = 0u;
+    }
+    if (!m_initialized || m_impl == nullptr) {
+        return Result<rhi::SubmissionToken>::Failure(
+            MakeRendererError(ErrorCode::InvalidState, "Renderer2D not initialized", 80u));
+    }
+    if (m_deviceLost || m_device == nullptr || m_device->IsLost()) {
+        return Result<rhi::SubmissionToken>::Failure(
+            MakeRendererError(ErrorCode::DeviceLost, "renderer device lost; cannot render offscreen target", 80u));
+    }
+    if (!targetTex.IsValid() || targetWidth == 0u || targetHeight == 0u) {
+        return Result<rhi::SubmissionToken>::Failure(
+            MakeRendererError(ErrorCode::InvalidArgument, "invalid offscreen render target handle or dimensions", 81u));
+    }
+    if (m_device->GetTextureDesc(targetTex).IsErr()) {
+        return Result<rhi::SubmissionToken>::Failure(
+            MakeRendererError(ErrorCode::InvalidHandle, "offscreen render target texture not live on active device",
+                              82u));
+    }
+
+    // Zero WaitIdle: poll only to retire completed ring slots.
+    m_device->Poll();
+    const uint32_t curEpoch = m_device->GetEpoch();
+
+    // Find or allocate a per-target GPU slot (sweep stale handles whose texture was destroyed).
+    uint32_t targetSlotIdx = kMaxOffscreenGpuTargets;
+    uint32_t freeSlotIdx = kMaxOffscreenGpuTargets;
+    uint32_t lruSlotIdx = kMaxOffscreenGpuTargets;
+    uint64_t lruSeq = UINT64_MAX;
+    for (uint32_t i = 0u; i < kMaxOffscreenGpuTargets; ++i) {
+        Renderer2DImpl::OffscreenTargetGpuSlot& s = m_impl->offscreenSlots[i];
+        if (!s.occupied) {
+            if (freeSlotIdx == kMaxOffscreenGpuTargets) {
+                freeSlotIdx = i;
+            }
+            continue;
+        }
+        if (s.deviceGeneration != m_deviceGeneration || m_device->GetTextureDesc(s.texture).IsErr()) {
+            if (s.view.IsValid()) {
+                (void)m_device->DestroyTextureView(s.view);
+                s.view = {};
+            }
+            s.occupied = false;
+            s.texture = {};
+            if (freeSlotIdx == kMaxOffscreenGpuTargets) {
+                freeSlotIdx = i;
+            }
+            continue;
+        }
+        if (s.texture == targetTex) {
+            targetSlotIdx = i;
+            break;
+        }
+        if (s.lastUsedSeq < lruSeq) {
+            lruSeq = s.lastUsedSeq;
+            lruSlotIdx = i;
+        }
+    }
+    if (targetSlotIdx >= kMaxOffscreenGpuTargets) {
+        targetSlotIdx = (freeSlotIdx < kMaxOffscreenGpuTargets) ? freeSlotIdx : lruSlotIdx;
+        if (targetSlotIdx >= kMaxOffscreenGpuTargets) {
+            return Result<rhi::SubmissionToken>::Failure(
+                MakeRendererError(ErrorCode::OutOfCapacity, "offscreen GPU target slot table full", 83u));
+        }
+        Renderer2DImpl::OffscreenTargetGpuSlot& s = m_impl->offscreenSlots[targetSlotIdx];
+        if (s.view.IsValid()) {
+            (void)m_device->DestroyTextureView(s.view);
+            s.view = {};
+        }
+        rhi::TextureViewDesc tvd{};
+        tvd.label = R2D_LABEL("Runtime2D.OffscreenRTView");
+        Result<void> vr = TakeHandle(m_device->CreateTextureView(targetTex, tvd), s.view);
+        if (vr.IsErr()) {
+            return vr.GetError();
+        }
+        s.occupied = true;
+        s.texture = targetTex;
+        s.deviceGeneration = m_deviceGeneration;
+    }
+
+    Renderer2DImpl::OffscreenTargetGpuSlot& gpuSlot = m_impl->offscreenSlots[targetSlotIdx];
+    gpuSlot.lastUsedSeq = ++m_impl->offscreenSeq;
+
+    // Acquire a genuinely free ring slot for this offscreen target (0 WaitIdle).
+    uint32_t ringIdx = kFrameSlots;
+    for (uint32_t r = 0u; r < kFrameSlots; ++r) {
+        const rhi::SubmissionToken tok = gpuSlot.ring[r].inFlightToken;
+        if (!tok.IsValid() || tok.epoch != curEpoch || m_device->IsComplete(tok)) {
+            ringIdx = r;
+            break;
+        }
+    }
+    if (ringIdx >= kFrameSlots) {
+        return Result<rhi::SubmissionToken>::Failure(
+            MakeRendererError(ErrorCode::OutOfCapacity, "all offscreen target ring slots in flight", 84u));
+    }
+    Renderer2DImpl::OffscreenRingBuffers& rb = gpuSlot.ring[ringIdx];
+
+    const bool drawContent = !skipDrawsOnEmptyViewport && clampedViewport.width > 0u && clampedViewport.height > 0u &&
+                             !graphics.Items().IsEmpty();
+
+    Result<void> step = Result<void>::Success();
+    Span<const render::DrawBatch2D> batches{};
+    if (drawContent) {
+        render::BatcherConfig bcfg{};
+        bcfg.maxTextureSlots = m_maxTextureSlots;
+        bcfg.uploadChunkBytes = 2u * 1024u * 1024u;
+        step = batcher.Compile(graphics, bcfg);
+        if (step.IsOk()) {
+            batches = batcher.Batches();
+        }
+    }
+
+    if (step.IsOk() && drawContent && !batches.IsEmpty()) {
+        if (!rb.viewportUbo.IsValid()) {
+            rhi::BufferDesc uboDesc{};
+            uboDesc.label = R2D_LABEL("Runtime2D.OffscreenVpUBO");
+            uboDesc.usage = rhi::BufferUsage::Uniform | rhi::BufferUsage::CopyDst;
+            uboDesc.memory = rhi::MemoryType::CPUToGPU;
+            uboDesc.size = sizeof(ViewportUboData);
+            step = TakeHandle(m_device->CreateBuffer(uboDesc), rb.viewportUbo);
+            if (step.IsOk()) {
+                const rhi::BindGroupEntry e{
+                    0u, rhi::BindGroupResource::FromBuffer(rb.viewportUbo, 0u, sizeof(ViewportUboData))};
+                step = TakeHandle(
+                    m_device->CreateBindGroup(
+                        {R2D_LABEL("Runtime2D.OffscreenVpBG"), m_viewportBgl, Span<const rhi::BindGroupEntry>(&e, 1u)}),
+                    rb.viewportBg);
+            }
+        }
+        const size_t instBytes = batcher.UploadInstances().Size() * sizeof(render::Instance2D);
+        const size_t vertBytes = batcher.MergedVertices().Size() * sizeof(render::Vertex2D);
+        const size_t idx16Bytes = batcher.MergedIndices16().Size() * sizeof(uint16_t);
+        const size_t idx32Bytes = batcher.MergedIndices32().Size() * sizeof(uint32_t);
+        if (step.IsOk() && instBytes > 0u) {
+            step = EnsureSlotBuffer(rb.instanceBuf, rb.instanceCapBytes, instBytes, rhi::BufferUsage::Vertex,
+                                    R2D_CSTR("Runtime2D.OffscreenInst"));
+        }
+        if (step.IsOk() && vertBytes > 0u) {
+            step = EnsureSlotBuffer(rb.meshVertBuf, rb.meshVertCapBytes, vertBytes, rhi::BufferUsage::Vertex,
+                                    R2D_CSTR("Runtime2D.OffscreenVert"));
+        }
+        if (step.IsOk() && idx16Bytes > 0u) {
+            step = EnsureSlotBuffer(rb.meshIdx16Buf, rb.meshIdx16CapBytes, idx16Bytes, rhi::BufferUsage::Index,
+                                    R2D_CSTR("Runtime2D.OffscreenIdx16"));
+        }
+        if (step.IsOk() && idx32Bytes > 0u) {
+            step = EnsureSlotBuffer(rb.meshIdx32Buf, rb.meshIdx32CapBytes, idx32Bytes, rhi::BufferUsage::Index,
+                                    R2D_CSTR("Runtime2D.OffscreenIdx32"));
+        }
+
+        // Resolve bind groups for each compiled batch.
+        m_impl->offscreenBgPairsScratch.Clear();
+        m_impl->offscreenBindingsScratch.Clear();
+        if (step.IsOk() &&
+            (!m_impl->offscreenBgPairsScratch.Reserve(batches.Size() * 2u) ||
+             !m_impl->offscreenBindingsScratch.Reserve(batches.Size()))) {
+            step = Result<void>::Failure(
+                MakeRendererError(ErrorCode::OutOfMemory, "offscreen batch bindings reserve failed", 85u));
+        }
+        for (size_t bi = 0u; bi < batches.Size() && step.IsOk(); ++bi) {
+            const render::DrawBatch2D& b = batches[bi];
+            const rhi::SamplerHandle samp = b.key.sampler.IsValid() ? b.key.sampler : m_nearestSampler;
+            rhi::TextureViewHandle views[4] = {m_whiteView, m_whiteView, m_whiteView, m_whiteView};
+            const bool isMesh = (b.kind != render::Draw2DKind::InstancedQuad48B);
+            const uint32_t slotCount = isMesh ? 1u : (b.textureSlotCount < 4u ? b.textureSlotCount : 4u);
+            for (uint32_t s = 0u; s < slotCount; ++s) {
+                const rhi::TextureHandle srcTex = (s < b.textureSlotCount) ? b.textureSlots[s] : rhi::TextureHandle{};
+                Result<rhi::TextureViewHandle> tv = ResolveViewForFrame(srcTex);
+                if (tv.IsErr()) {
+                    step = tv.GetError();
+                    break;
+                }
+                views[s] = tv.Value();
+            }
+            if (step.IsErr()) {
+                break;
+            }
+            Result<rhi::BindGroupHandle> bgRes = ResolveOffscreenBindGroupInternal(
+                *m_impl, *m_device, isMesh, isMesh ? m_meshTexBgl : m_quadTexBgl, views, samp);
+            if (bgRes.IsErr()) {
+                step = bgRes.GetError();
+                break;
+            }
+            (void)m_impl->offscreenBgPairsScratch.TryPushBack(bgRes.Value());
+            (void)m_impl->offscreenBgPairsScratch.TryPushBack(rb.viewportBg);
+        }
+
+        const float sx = 2.0f / static_cast<float>(targetWidth);
+        const float sy = -2.0f / static_cast<float>(targetHeight);
+        const ViewportUboData vpUbo{
+            {sx * worldToTargetPixel.m[0][0], sx * worldToTargetPixel.m[0][1], sx * worldToTargetPixel.m[0][2] - 1.0f,
+             0.0f},
+            {sy * worldToTargetPixel.m[1][0], sy * worldToTargetPixel.m[1][1], sy * worldToTargetPixel.m[1][2] + 1.0f,
+             0.0f}};
+
+        if (step.IsOk()) {
+            for (size_t bi = 0u; bi < batches.Size(); ++bi) {
+                render::BatchBindings2D bb{};
+                bb.groups = Span<const rhi::BindGroupHandle>(m_impl->offscreenBgPairsScratch.Data() + bi * 2u, 2u);
+                bb.textureGroup = 0u;
+                (void)m_impl->offscreenBindingsScratch.TryPushBack(bb);
+            }
+            render::BatchSubmitConfig scfg{};
+            scfg.device = m_device;
+            scfg.colorTarget = gpuSlot.view;
+            scfg.targetExtent = rhi::Extent2D{targetWidth, targetHeight};
+            scfg.instanceGpuBuffer = rb.instanceBuf;
+            scfg.meshVertexGpuBuffer = rb.meshVertBuf;
+            scfg.meshIndex16GpuBuffer = rb.meshIdx16Buf;
+            scfg.meshIndex32GpuBuffer = rb.meshIdx32Buf;
+            scfg.initialColorLoadOp = rhi::LoadOp::Load;
+            scfg.clearColor = clearColor;
+            scfg.uploadChunkBytes = 2u * 1024u * 1024u;
+            scfg.allowStallReclaim = false;
+            scfg.completeFinalSubmission = false;
+            scfg.bindings = m_impl->offscreenBindingsScratch.AsSpan();
+            scfg.constants = render::BatchUpload2D{
+                rb.viewportUbo, 0u, Span<const rhi::u8>(reinterpret_cast<const rhi::u8*>(&vpUbo), sizeof(vpUbo)), 0u};
+            step = batcher.Prepare(graphics, scfg);
+        }
+        if (step.IsOk()) {
+            const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
+            for (size_t ui = 0u; ui < uploads.Size() && step.IsOk(); ++ui) {
+                step = m_device->WriteBuffer(uploads[ui].buffer, uploads[ui].offset, uploads[ui].bytes);
+            }
+        }
+    }
+
+    if (step.IsErr()) {
+        return step.GetError();
+    }
+
+    rhi::CommandEncoderDescriptor encDesc{};
+    if (drawContent && !batches.IsEmpty()) {
+        Result<rhi::CommandEncoderDescriptor> sized =
+            batcher.ComputeCommandRegionSize(32u, 0u, R2D_LABEL("Runtime2D.OffscreenRT"));
+        if (sized.IsErr()) {
+            return sized.GetError();
+        }
+        encDesc = sized.Value();
+    } else {
+        encDesc.label = R2D_LABEL("Runtime2D.OffscreenRTClear");
+    }
+
+    rhi::CommandEncoder enc;
+    step = enc.Initialize(*m_device, m_allocator, encDesc);
+    if (step.IsErr()) {
+        return step.GetError();
+    }
+
+    rhi::RenderPassColorAttachment colorAtt{};
+    colorAtt.view = gpuSlot.view;
+    colorAtt.loadOp = rhi::LoadOp::Clear;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+    colorAtt.clearValue = clearColor;
+    rhi::RenderPassDesc passDesc{};
+    passDesc.label = R2D_LABEL("Runtime2D.OffscreenTargetPass");
+    passDesc.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&colorAtt, 1u);
+
+    uint32_t recordedDraws = 0u;
+    step = enc.BeginRenderPass(passDesc);
+    if (step.IsOk() && drawContent && !batches.IsEmpty()) {
+        Result<render::BatchSubmitResult> rec = batcher.RecordDraws(enc);
+        if (rec.IsErr()) {
+            step = rec.GetError();
+        } else {
+            recordedDraws = rec.Value().drawCallsEncoded;
+        }
+    }
+    if (step.IsOk()) {
+        step = enc.EndRenderPass();
+    }
+    if (step.IsErr()) {
+        enc.Abort();
+        return step.GetError();
+    }
+    Result<rhi::CommandBuffer> cmd = enc.Finish();
+    if (cmd.IsErr()) {
+        return cmd.GetError();
+    }
+    Result<rhi::SubmissionToken> sub = m_device->Submit(cmd.Value());
+    if (sub.IsErr()) {
+        return sub.GetError();
+    }
+    rb.inFlightToken = sub.Value();
+    SeedTextureInTracker(*m_impl, *m_device, targetTex);
+    if (outDrawCalls != nullptr) {
+        *outDrawCalls = recordedDraws;
+    }
+    return sub;
 }
 
 } // namespace nova::runtime2d
