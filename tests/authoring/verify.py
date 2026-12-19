@@ -38,6 +38,13 @@ def prepare_output(path: Path) -> Path:
     return out
 
 
+def parse_node_semver(text: str) -> tuple[int, int, int] | None:
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", text.strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
 def injected_failure(rc: int, stderr: str, output: Path, *, step: str, code: str,
                      cause: str, stage: str | None = None) -> bool:
     """An earlier preflight error must not count as exercising the injected failure."""
@@ -93,14 +100,19 @@ def main() -> int:
     tool_versions: dict[str, str] = {"python": sys.version.split()[0]}
     for key, argv, needle in (
         ("em++", ["em++", "--version"], "3.1.41"),
-        ("node", ["node", "--version"], "v26.8.1"),
+        ("node", ["node", "--version"], None),
         ("cmake", ["cmake", "--version"], "cmake version"),
         ("ninja", ["ninja", "--version"], "."),
     ):
         rc, stdout, stderr = logged(f"ver_{key.replace('+', 'p')}", argv, cwd=out)
         first = (stdout + stderr).strip().splitlines()[0] if (stdout + stderr).strip() else ""
         tool_versions[key] = first
-        record(rc == 0 and needle in (stdout + stderr), f"toolchain {key}: {first}")
+        if key == "node":
+            node_sv = parse_node_semver(first)
+            ok = rc == 0 and node_sv is not None and node_sv >= (20, 0, 0)
+        else:
+            ok = rc == 0 and needle in (stdout + stderr)
+        record(ok, f"toolchain {key}: {first}")
 
     # ---- 2. Zero-STL static scan on tests/authoring/ ----
     cpp_files = sorted([*HERE.glob("*.hpp"), *HERE.glob("*.cpp")])

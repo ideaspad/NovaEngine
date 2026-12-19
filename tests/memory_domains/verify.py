@@ -181,7 +181,11 @@ def main() -> int:
     args = parser.parse_args()
 
     out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), f"output directory must be outside repository: {out}")
+    repo_root = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    require(
+        not out.is_relative_to(repo_root) and not repo_root.is_relative_to(out),
+        f"output directory must be outside repository: {out}",
+    )
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)

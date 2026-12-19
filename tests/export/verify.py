@@ -141,7 +141,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     out = parser.parse_args().output.resolve()
-    require(not out.is_relative_to(ROOT.parent), "use an out-of-tree output directory")
+    repo_root = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    require(
+        not out.is_relative_to(repo_root) and not repo_root.is_relative_to(out),
+        "use an out-of-tree output directory",
+    )
     out.mkdir(parents=True, exist_ok=True)
     logs_dir = out / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)

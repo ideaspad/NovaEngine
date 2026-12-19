@@ -262,7 +262,11 @@ def main():
     parser.add_argument("--direct-emxx", action="store_true", help="Force direct em++ build instead of emcmake/ninja")
     args = parser.parse_args()
     out = args.output.resolve()
-    require(not out.is_relative_to(ROOT.parent), f"output must be out-of-tree: {out}")
+    repo_root = ROOT.parent if (ROOT.parent / ".git").exists() else ROOT
+    require(
+        not out.is_relative_to(repo_root) and not repo_root.is_relative_to(out),
+        f"output must be out-of-tree: {out}",
+    )
     out.mkdir(parents=True, exist_ok=True)
 
     # 1. ADR-0012 zero-STL source audit with negative & positive self-controls.

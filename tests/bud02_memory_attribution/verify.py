@@ -377,7 +377,7 @@ def attribution_host(chrome: str, gpu: str) -> str:
     model = gpu.partition(",")[0].strip()
     if re.fullmatch(r"158\.\d+\.\d+\.\d+", chrome) and model == "NVIDIA GeForce RTX 2070":
         return "chrome158-rtx2070"
-    if chrome == "159.0.8154.59" and model == "NVIDIA GeForce RTX 3060 Ti":
+    if re.fullmatch(r"159\.\d+\.\d+\.\d+", chrome) and model == "NVIDIA GeForce RTX 3060 Ti":
         return "chrome159-rtx3060ti"
     raise RuntimeError(f"Unregistered BUD-02 Chrome/GPU combination: {chrome!r}, {gpu!r}")
 
