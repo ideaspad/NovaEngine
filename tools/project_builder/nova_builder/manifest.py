@@ -8,7 +8,7 @@ import re
 import struct
 from typing import Any
 
-from .baker_bridge import BakerBridgeError, verify_cooked_bundle_dir
+from .baker_bridge import BakerBridgeError, verify_cooked_bundle_dir, verify_presentation_catalog_dir
 from .crypto import ed25519_verify, sha256_hex
 from .enhanced_profile import validate_presentation_profile_manifest
 from .path_safety import PathTraversalError, safe_join
@@ -274,6 +274,150 @@ def _validate_shader_package(
         errors.append(f"PREWARM_ERROR [shader_artifact]: unused or cross-target files {sorted(declared - required)}")
 
 
+def _validate_presentation_catalog_manifest(
+    manifest: dict[str, Any],
+    bootstrap: dict[str, Any] | None,
+    root_dir: Path,
+    artifact_by_path: dict[str, dict[str, Any]],
+    target: str,
+    gpu_backend: str | None,
+    errors: list[str],
+) -> None:
+    """Validate presentationCatalog metadata, bootstrap parity, NPAC v1 binary, and Spine/Compute switches (TD-025)."""
+    m_cat = manifest.get("presentationCatalog")
+    b_cat = bootstrap.get("presentationCatalog") if isinstance(bootstrap, dict) else None
+    pres_artifacts = sorted(p for p in artifact_by_path if p.startswith("content/presentation/"))
+    if m_cat is None and b_cat is None:
+        if pres_artifacts:
+            errors.append(
+                f"PRESENTATION_CATALOG_ERROR: presentation catalog files present without manifest presentationCatalog: {pres_artifacts}"
+            )
+        return
+    if not isinstance(m_cat, dict):
+        errors.append("PRESENTATION_CATALOG_ERROR: manifest presentationCatalog must be a JSON object")
+        return
+    if bootstrap is not None and canonical_json_bytes(m_cat) != canonical_json_bytes(b_cat):
+        errors.append("PRESENTATION_CATALOG_ERROR: build-manifest presentationCatalog disagrees with bootstrap.pak")
+
+    if m_cat.get("protocolVersion") != 1:
+        errors.append(f"PRESENTATION_CATALOG_ERROR: unsupported protocolVersion {m_cat.get('protocolVersion')!r}")
+    for bkey in ("explicitEmpty", "spineEnabled", "computeEnabled"):
+        if type(m_cat.get(bkey)) is not bool:
+            errors.append(f"PRESENTATION_CATALOG_ERROR: {bkey} must be a boolean")
+    for ikey in ("catalogBytes", "payloadBytes", "recordCount", "rootCount"):
+        val = m_cat.get(ikey)
+        if type(val) is not int or val < 0:
+            errors.append(f"PRESENTATION_CATALOG_ERROR: {ikey} must be a non-negative integer")
+    for hkey in ("manifestSha256", "catalogSha256", "payloadSha256"):
+        hval = m_cat.get(hkey)
+        if not isinstance(hval, str) or not re.fullmatch(r"[0-9a-f]{64}", hval):
+            errors.append(f"PRESENTATION_CATALOG_ERROR: {hkey} must be a 64-hex lowercase SHA-256")
+
+    if gpu_backend is not None:
+        expected_profile = f"{target}_{gpu_backend.lower()}" if target in ("android", "windows", "ios") else "web_webgl2"
+        if m_cat.get("profile") != expected_profile:
+            errors.append(
+                f"PRESENTATION_CATALOG_ERROR: profile '{m_cat.get('profile')}' != expected '{expected_profile}'"
+            )
+
+    if m_cat.get("spineEnabled") is False:
+        spine_mods = [m for m in manifest.get("enabledModules", []) if "spine" in str(m).lower()]
+        if spine_mods:
+            errors.append(
+                f"PRESENTATION_CATALOG_ERROR: spineEnabled=false but enabledModules includes Spine modules: {spine_mods}"
+            )
+    if m_cat.get("computeEnabled") is True and gpu_backend in ("WebGL2", "GLES3", "None", "Null"):
+        errors.append(
+            f"PRESENTATION_CATALOG_ERROR: computeEnabled=true is forbidden on backend '{gpu_backend}'"
+        )
+
+    m_prof = manifest.get("presentationProfile")
+    if isinstance(m_prof, dict):
+        prof_comp = (m_prof.get("compute") or {}).get("enabled") is True
+        prof_spine = (m_prof.get("spine") or {}).get("enabled") is True
+        if m_cat.get("computeEnabled") != prof_comp:
+            errors.append(
+                "PRESENTATION_CATALOG_ERROR: presentationCatalog.computeEnabled disagrees with presentationProfile.compute.enabled"
+            )
+        if m_cat.get("spineEnabled") is True and not prof_spine:
+            errors.append(
+                "PRESENTATION_CATALOG_ERROR: presentationCatalog.spineEnabled=true conflicts with presentationProfile.spine.enabled=false"
+            )
+
+    paths_ok = True
+    for pkey, skey, bkey in (
+        ("manifestPath", "manifestSha256", None),
+        ("catalogPath", "catalogSha256", "catalogBytes"),
+        ("payloadPath", "payloadSha256", "payloadBytes"),
+    ):
+        rel = m_cat.get(pkey)
+        if not isinstance(rel, str) or rel not in artifact_by_path:
+            errors.append(f"PRESENTATION_CATALOG_ERROR: {pkey} '{rel}' missing from manifest artifacts")
+            paths_ok = False
+            continue
+        art = artifact_by_path[rel]
+        if art.get("role") != "logic_content":
+            errors.append(f"PRESENTATION_CATALOG_ERROR: '{rel}' must have role 'logic_content'")
+        if art.get("sha256") != m_cat.get(skey):
+            errors.append(f"PRESENTATION_CATALOG_ERROR: '{rel}' sha256 disagrees with presentationCatalog.{skey}")
+        if bkey is not None and art.get("sizeBytes") != m_cat.get(bkey):
+            errors.append(f"PRESENTATION_CATALOG_ERROR: '{rel}' sizeBytes disagrees with presentationCatalog.{bkey}")
+
+    if paths_ok and isinstance(m_cat.get("manifestPath"), str):
+        try:
+            pm_disk = safe_join(root_dir, m_cat["manifestPath"], label="presentationCatalog.manifestPath")
+            verify_presentation_catalog_dir(
+                pm_disk.parent,
+                expected_profile=m_cat.get("profile") if isinstance(m_cat.get("profile"), str) else None,
+                expected_catalog_sha256=m_cat.get("catalogSha256") if isinstance(m_cat.get("catalogSha256"), str) else None,
+                expected_payload_sha256=m_cat.get("payloadSha256") if isinstance(m_cat.get("payloadSha256"), str) else None,
+                expected_explicit_empty=m_cat.get("explicitEmpty") if type(m_cat.get("explicitEmpty")) is bool else None,
+                expected_spine_enabled=m_cat.get("spineEnabled") if type(m_cat.get("spineEnabled")) is bool else None,
+                expected_record_count=m_cat.get("recordCount") if type(m_cat.get("recordCount")) is int else None,
+                expected_root_count=m_cat.get("rootCount") if type(m_cat.get("rootCount")) is int else None,
+            )
+        except (PathTraversalError, BakerBridgeError) as exc:
+            errors.append(f"PRESENTATION_CATALOG_ERROR [{getattr(exc, 'code', 'invalid')}]: {exc}")
+
+
+def _validate_presentation_features_manifest(
+    manifest: dict[str, Any],
+    bootstrap: dict[str, Any] | None,
+    gpu_backend: str | None,
+    errors: list[str],
+) -> None:
+    """Validate optional presentationFeatures summary in build-manifest.json and bootstrap.pak (TD-025)."""
+    m_feat = manifest.get("presentationFeatures")
+    b_feat = bootstrap.get("presentationFeatures") if isinstance(bootstrap, dict) else None
+    if m_feat is None and b_feat is None:
+        return
+    if not isinstance(m_feat, dict):
+        errors.append("PRESENTATION_FEATURES_ERROR: manifest presentationFeatures must be a JSON object")
+        return
+    if bootstrap is not None and canonical_json_bytes(m_feat) != canonical_json_bytes(b_feat):
+        errors.append("PRESENTATION_FEATURES_ERROR: build-manifest presentationFeatures disagrees with bootstrap.pak")
+    for bkey in ("spineEnabled", "computeEnabled", "officialSpineVendorAdmitted"):
+        if type(m_feat.get(bkey)) is not bool:
+            errors.append(f"PRESENTATION_FEATURES_ERROR: {bkey} must be a boolean")
+    if m_feat.get("spineEnabled") is False:
+        if any("spine" in str(m).lower() for m in manifest.get("enabledModules", [])):
+            errors.append("PRESENTATION_FEATURES_ERROR: spineEnabled=false but Spine module present in enabledModules")
+    if m_feat.get("computeEnabled") is True and gpu_backend in ("WebGL2", "GLES3", "None", "Null"):
+        errors.append(f"PRESENTATION_FEATURES_ERROR: computeEnabled=true unsupported on backend '{gpu_backend}'")
+    m_cat = manifest.get("presentationCatalog")
+    if isinstance(m_cat, dict):
+        if m_cat.get("spineEnabled") != m_feat.get("spineEnabled"):
+            errors.append("PRESENTATION_FEATURES_ERROR: spineEnabled disagrees with presentationCatalog.spineEnabled")
+        if m_cat.get("computeEnabled") != m_feat.get("computeEnabled"):
+            errors.append("PRESENTATION_FEATURES_ERROR: computeEnabled disagrees with presentationCatalog.computeEnabled")
+    m_prof = manifest.get("presentationProfile")
+    if isinstance(m_prof, dict):
+        if ((m_prof.get("spine") or {}).get("enabled") is True) != m_feat.get("spineEnabled"):
+            errors.append("PRESENTATION_FEATURES_ERROR: spineEnabled disagrees with presentationProfile.spine.enabled")
+        if ((m_prof.get("compute") or {}).get("enabled") is True) != m_feat.get("computeEnabled"):
+            errors.append("PRESENTATION_FEATURES_ERROR: computeEnabled disagrees with presentationProfile.compute.enabled")
+
+
 def validate_manifest(
     manifest_path: Path,
     *,
@@ -533,6 +677,10 @@ def validate_manifest(
         except (OSError, ValueError, PathTraversalError):
             bootstrap_for_pres = None
     validate_presentation_profile_manifest(manifest, bootstrap_for_pres, errors)
+    _validate_presentation_catalog_manifest(
+        manifest, bootstrap_for_pres, root_dir, artifact_by_path, target, gpu_backend, errors
+    )
+    _validate_presentation_features_manifest(manifest, bootstrap_for_pres, gpu_backend, errors)
 
     # 7e. CookedBundle verification (WP-10 / nova_baker multi-asset bundle integrity)
     cooked_meta = manifest.get("cookedBundle")

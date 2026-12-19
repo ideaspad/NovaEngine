@@ -24,6 +24,10 @@ PREWARM_V2_SCHEMA_VERSION = 2
 PREWARM_V2_ENGINE_CACHE_VERSION = 1
 MAX_PREWARM_V2_BYTES = 4 * 1024 * 1024
 MAX_PREWARM_V2_TABLE_ENTRIES = 4096
+# Aligned with engine/runtime_2d/presentation/assembly/material_pipeline_registry.hpp (TD-019).
+MAX_PROJECT_SHADER_PASSES = 128
+MAX_MATERIAL_ID_BYTES = 64
+MAX_PASS_ID_BYTES = 32
 
 # NVSH v1 binary constants (must match engine/rendering/shader/shader_artifact.hpp)
 NVSH_MAGIC = 0x4853564E  # "NVSH" little-endian
@@ -2399,11 +2403,65 @@ def validate_pso_prewarm_v2(
     return root
 
 
+def _infer_blend_mode_2d(color_targets: list[Any]) -> str:
+    """Deterministically map colorTargets[0] blend spec to Runtime2D BlendMode2D literal (TD-019/TD-025)."""
+    if not color_targets or type(color_targets[0]) is not list or len(color_targets[0]) != 5:
+        return "Custom"
+    _, _, enabled, color_blend, alpha_blend = color_targets[0]
+    if not enabled and color_blend == ["One", "Zero", "Add"] and alpha_blend == ["One", "Zero", "Add"]:
+        return "Opaque"
+    if enabled and alpha_blend == ["One", "OneMinusSrcAlpha", "Add"]:
+        if color_blend == ["SrcAlpha", "OneMinusSrcAlpha", "Add"]:
+            return "Alpha"
+        if color_blend == ["One", "OneMinusSrcAlpha", "Add"]:
+            return "Premul"
+        if color_blend == ["DstColor", "OneMinusSrcAlpha", "Add"]:
+            return "Multiply"
+        if color_blend == ["One", "OneMinusSrcColor", "Add"]:
+            return "Screen"
+    if enabled and alpha_blend == ["One", "One", "Add"] and color_blend in (
+        ["SrcAlpha", "One", "Add"],
+        ["One", "One", "Add"],
+    ):
+        return "Additive"
+    return "Custom"
+
+
+def _infer_is_mesh(vertex_layout: dict[str, Any]) -> bool:
+    """Infer quad (perInstance=True) vs mesh (perInstance=False) from primary vertex buffer slot."""
+    buffers = vertex_layout.get("buffers", [])
+    if not buffers:
+        return False
+    return not bool(buffers[0][2])
+
+
 def extract_project_material_bindings(package: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract deterministic per-material layout & pipeline bindings for all project uses (TD-019)."""
+    """Extract deterministic per-material layout & pipeline bindings for all project uses (TD-019/TD-025)."""
     stages_by_key = {st["variantKey"]: st for st in package.get("stages", [])}
     programs_by_key = {pr["programKey"]: pr for pr in package.get("programs", [])}
     pipelines_by_key = {pl["pipelineKey"]: pl for pl in package.get("pipelines", [])}
+
+    unique_pairs = sorted(
+        {
+            (use[1], use[2])
+            for use in package.get("uses", [])
+            if use[0] == "project"
+        },
+        key=lambda pair: (_utf8_key(pair[0]), _utf8_key(pair[1])),
+    )
+    if len(unique_pairs) > MAX_PROJECT_SHADER_PASSES:
+        raise ShaderPackageError(
+            "shader_coverage",
+            f"Project material passes ({len(unique_pairs)}) exceed maximum runtime slots ({MAX_PROJECT_SHADER_PASSES})",
+            field="uses",
+            expected=MAX_PROJECT_SHADER_PASSES,
+            actual=len(unique_pairs),
+            target=str(package.get("target", "")),
+            backend_type=str(package.get("backendType", "")),
+            build_id=str(package.get("buildId", "")),
+        )
+    slot_id_by_pair = {pair: idx + 1 for idx, pair in enumerate(unique_pairs)}
+
     bindings: list[dict[str, Any]] = []
     for use in package.get("uses", []):
         source, mat_id, pass_id, scene_id, tier, slot_count, pl_key = use
@@ -2414,16 +2472,21 @@ def extract_project_material_bindings(package: dict[str, Any]) -> list[dict[str,
         vs = stages_by_key[pr["vs"]]
         fs = stages_by_key[pr["fs"]]
         bindings.append({
+            "materialSlotId": slot_id_by_pair[(mat_id, pass_id)],
             "materialId": mat_id,
             "passId": pass_id,
             "sceneId": scene_id,
             "tier": tier,
             "slotCount": slot_count,
             "orientation": vs["outputOrientation"],
+            "blendMode": _infer_blend_mode_2d(pl["colorTargets"]),
+            "isMesh": _infer_is_mesh(pl["vertexLayout"]),
             "pipelineKey": pl_key,
             "programKey": pr["programKey"],
             "vsVariantKey": pr["vs"],
             "fsVariantKey": pr["fs"],
+            "vsBundlePath": vs["bundlePath"],
+            "fsBundlePath": fs["bundlePath"],
             "vsLayoutSha256": vs["layoutSha256"],
             "fsLayoutSha256": fs["layoutSha256"],
             "materialLayoutSha256": canonical_sha256_v2(pr["materialLayout"]),
@@ -2584,14 +2647,43 @@ def validate_shader_passes_config(
         return []
     if type(raw_passes) is not list:
         raise ShaderPackageError("shader_schema", "shaderPasses must be a JSON array", field="shaderPasses", **ctx)
+    if len(raw_passes) > MAX_PROJECT_SHADER_PASSES:
+        raise ShaderPackageError(
+            "shader_schema",
+            f"shaderPasses count ({len(raw_passes)}) exceeds maximum {MAX_PROJECT_SHADER_PASSES} project material passes",
+            field="shaderPasses",
+            expected=MAX_PROJECT_SHADER_PASSES,
+            actual=len(raw_passes),
+            **ctx,
+        )
 
     validated: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
+    total_expanded_uses = 0
+    resolved_project_root = project_dir.resolve() if project_dir is not None else None
     for i, item in enumerate(raw_passes):
         pfield = f"shaderPasses[{i}]"
         p = _check_exact_keys(item, SHADER_PASS_KEYS_V2, code="shader_schema", field=pfield, ctx=ctx)
         mat_id = _check_clean_utf8_string(p["materialId"], allow_empty=False, code="shader_schema", field=f"{pfield}.materialId", ctx=ctx)
         pass_id = _check_clean_utf8_string(p["passId"], allow_empty=False, code="shader_schema", field=f"{pfield}.passId", ctx=ctx)
+        if len(mat_id.encode("utf-8")) > MAX_MATERIAL_ID_BYTES:
+            raise ShaderPackageError(
+                "shader_schema",
+                f"{pfield}.materialId exceeds {MAX_MATERIAL_ID_BYTES} UTF-8 bytes",
+                field=f"{pfield}.materialId",
+                expected=MAX_MATERIAL_ID_BYTES,
+                actual=len(mat_id.encode("utf-8")),
+                **ctx,
+            )
+        if len(pass_id.encode("utf-8")) > MAX_PASS_ID_BYTES:
+            raise ShaderPackageError(
+                "shader_schema",
+                f"{pfield}.passId exceeds {MAX_PASS_ID_BYTES} UTF-8 bytes",
+                field=f"{pfield}.passId",
+                expected=MAX_PASS_ID_BYTES,
+                actual=len(pass_id.encode("utf-8")),
+                **ctx,
+            )
         if mat_id.startswith("Runtime2D."):
             raise ShaderPackageError("shader_schema", f"Prefix 'Runtime2D.' is reserved for engine builtins ({mat_id})", field=f"{pfield}.materialId", **ctx)
         if (mat_id, pass_id) in seen_pairs:
@@ -2605,9 +2697,20 @@ def validate_shader_passes_config(
             _check_clean_utf8_string(st[0], allow_empty=False, code="shader_schema", field=f"{pfield}.{role}[0]", ctx=ctx)
             rel = validate_package_rel_path(st[1], code="shader_artifact", field=f"{pfield}.{role}[1]", ctx=ctx)
             _check_clean_utf8_string(st[2], allow_empty=False, code="shader_schema", field=f"{pfield}.{role}[2]", ctx=ctx)
-            if project_dir is not None:
-                src_file = (project_dir / rel).resolve()
-                if not src_file.is_relative_to(project_dir.resolve()) or not src_file.is_file():
+            if resolved_project_root is not None:
+                raw_src = resolved_project_root.joinpath(*rel.split("/"))
+                cur = resolved_project_root
+                for seg in rel.split("/"):
+                    cur = cur / seg
+                    if cur.is_symlink():
+                        raise ShaderPackageError(
+                            "shader_artifact",
+                            f"Symlink shader source rejected: '{rel}' for {pfield}.{role}",
+                            field=f"{pfield}.{role}[1]",
+                            **ctx,
+                        )
+                src_file = raw_src.resolve()
+                if not src_file.is_relative_to(resolved_project_root) or not src_file.is_file():
                     raise ShaderPackageError("shader_artifact", f"Missing shader source '{rel}' for {pfield}.{role}", field=f"{pfield}.{role}[1]", **ctx)
 
         defines = p["defines"]
@@ -2659,6 +2762,16 @@ def validate_shader_passes_config(
             field=f"{pfield}.state",
             ctx=ctx,
         )
+        total_expanded_uses += len(orients) * len(slots) * len(usage)
+        if total_expanded_uses > MAX_PREWARM_V2_TABLE_ENTRIES:
+            raise ShaderPackageError(
+                "shader_schema",
+                f"Expanded project shaderPasses uses ({total_expanded_uses}) exceed table cap ({MAX_PREWARM_V2_TABLE_ENTRIES})",
+                field="shaderPasses",
+                expected=MAX_PREWARM_V2_TABLE_ENTRIES,
+                actual=total_expanded_uses,
+                **ctx,
+            )
         validated.append(p)
     return validated
 

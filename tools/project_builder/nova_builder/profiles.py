@@ -459,6 +459,28 @@ def resolve_feature_profile(
         seed_modules.append(mod)
 
     for switch_name, enabled in requested_switches.items():
+        if switch_name in ("spine", "compute"):
+            if type(enabled) is not bool:
+                raise ResolveError(
+                    "invalid_feature_switch",
+                    f"Feature switch '{switch_name}' must be a boolean",
+                    {"switch": switch_name},
+                )
+            if not enabled:
+                continue
+            if switch_name == "spine" and target == "headless":
+                raise ResolveError(
+                    "spine_headless_forbidden",
+                    "Spine cannot be enabled on headless target",
+                    {"target": target, "switch": "spine"},
+                )
+            if switch_name == "compute" and policy["gpuBackend"] in ("WebGL2", "GLES3", "None", "Null"):
+                raise ResolveError(
+                    "compute_unsupported_backend",
+                    f"Compute cannot be enabled on target '{target}' backend '{policy['gpuBackend']}'",
+                    {"target": target, "backend": policy["gpuBackend"], "switch": "compute"},
+                )
+            continue
         if not enabled:
             continue
         switch_to_module = {

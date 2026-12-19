@@ -341,7 +341,19 @@ def _compile_shader_passes(
     try:
         rc, detail = _run_tool_argv(command, cwd=work, env=env, timeout=900)
         if rc:
-            raise ShaderPackageError("shader_artifact", f"G06 shader compilation failed: {redact_secrets(detail[-2000:])}")
+            err_code = "shader_artifact"
+            # Preserve structured G06 schema/program/pipeline/target/coverage codes when present
+            # (ShaderError formats as "<source>:<line>:<col>: [<code>] <message>").
+            m_code = re.search(r"\[(shader_(?:schema|target|program|pipeline|coverage))\]", detail)
+            if m_code:
+                err_code = m_code.group(1)
+            raise ShaderPackageError(
+                err_code,
+                f"G06 shader compilation failed: {redact_secrets(detail[-2000:])}",
+                target=target,
+                backend_type=backend,
+                build_id=build_id,
+            )
         rel = f"shaders/{target}/{backend}/pso_prewarm.json"
         package = validate_pso_prewarm_v2(
             safe_join(work, rel).read_bytes(), package_root=work,
@@ -2026,6 +2038,7 @@ def run_export_pipeline(
     stage_logs_dir: Path | None = None,
     baseline_api_schema_path: Path | None = None,
     cache_dir: Path | None = None,
+    effect_compiler_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the full 9-stage offline export pipeline with isolated staging and atomic publish."""
     # Reject retired ADR-0020 targets/profiles and unsupported requests BEFORE creating staging,
@@ -2327,6 +2340,24 @@ def run_export_pipeline(
         if web_game:
             from .web_runtime import toolchain_env
             env = toolchain_env(env)
+        shader_source_fingerprints: dict[str, str] = {}
+        raw_shader_passes = project_cfg.get("shaderPasses")
+        if isinstance(raw_shader_passes, list) and raw_shader_passes:
+            for item in raw_shader_passes:
+                if not isinstance(item, dict):
+                    continue
+                for role in ("vertex", "fragment"):
+                    st = item.get(role)
+                    if isinstance(st, list) and len(st) == 3 and isinstance(st[1], str) and st[1]:
+                        rel = st[1]
+                        if rel in shader_source_fingerprints:
+                            continue
+                        try:
+                            sp = safe_join(project_dir, rel, label="shader source")
+                            if sp.is_file() and not sp.is_symlink():
+                                shader_source_fingerprints[rel] = sha256_hex(sp.read_bytes())
+                        except PathTraversalError:
+                            pass
         build_id_seed = canonical_json_bytes({
             "projectName": project_name,
             **({"gameId": game_id} if runtime_mode == "runtime-2d" else {}),
@@ -2339,6 +2370,10 @@ def run_export_pipeline(
             **({"nativeBuildInputs": True} if native_package_dir is not None else {}),
             "templateDigest": template_digest,
             **({"shaderPasses": project_cfg["shaderPasses"]} if project_cfg.get("shaderPasses") else {}),
+            **({"shaderSources": shader_source_fingerprints} if shader_source_fingerprints else {}),
+            **({"presentationCatalog": project_cfg["presentationCatalog"]} if project_cfg.get("presentationCatalog") is not None else {}),
+            **({"presentationProfile": project_cfg["presentationProfile"]} if project_cfg.get("presentationProfile") is not None else {}),
+            **({"featureSwitches": project_cfg["featureSwitches"]} if project_cfg.get("featureSwitches") is not None else {}),
             **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
             **({"webScriptProfile": web_script_profile} if web_script_profile != "interpreter" else {}),
             "schemaHash": schema_hash,
@@ -2561,13 +2596,72 @@ def run_export_pipeline(
                     package_stage=package_stage,
                     baker_profile=(f"{target}_{gpu_backend.lower()}" if target in NATIVE_TARGETS else "web_webgl2"),
                     cache_dir=resolved_cache_dir,
+                    presentation_profile_meta=presentation_profile_meta,
+                    gpu_backend=gpu_backend,
+                    target=target,
+                    effect_compiler_path=effect_compiler_path,
+                    env=env,
                 )
             except BakerBridgeError as exc:
                 raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
+        raw_feature_switches = project_cfg.get("featureSwitches")
+        if raw_feature_switches is not None:
+            if not isinstance(raw_feature_switches, dict):
+                raise PipelineError("04_cook_assets", "invalid_project_config", "'featureSwitches' must be a JSON object")
+            for fs_key in ("spine", "compute"):
+                if fs_key in raw_feature_switches and type(raw_feature_switches[fs_key]) is not bool:
+                    raise PipelineError("04_cook_assets", "invalid_project_config", f"featureSwitches.{fs_key} must be a boolean")
+            if target == "headless" and (raw_feature_switches.get("spine") or raw_feature_switches.get("compute")):
+                raise PipelineError("04_cook_assets", "headless_enhanced_forbidden", "Headless target forbids Spine/Compute")
+            if raw_feature_switches.get("compute") and gpu_backend in ("WebGL2", "GLES3", "None", "Null"):
+                raise PipelineError(
+                    "04_cook_assets",
+                    "compute_unsupported_backend",
+                    f"Compute cannot be enabled on target '{target}' backend '{gpu_backend}'",
+                    {"target": target, "backend": gpu_backend},
+                )
+        presentation_features_meta: dict[str, Any] | None = None
+        if (
+            presentation_catalog_meta is not None
+            or presentation_profile_meta is not None
+            or raw_feature_switches is not None
+            or project_shader_materials
+        ):
+            eff_spine = bool(
+                (presentation_catalog_meta or {}).get("spineEnabled", False)
+                or ((presentation_profile_meta or {}).get("spine") or {}).get("enabled", False)
+                or (raw_feature_switches or {}).get("spine", False)
+            )
+            eff_compute = bool(
+                (presentation_catalog_meta or {}).get("computeEnabled", False)
+                or ((presentation_profile_meta or {}).get("compute") or {}).get("enabled", False)
+                or (raw_feature_switches or {}).get("compute", False)
+            )
+            presentation_features_meta = {
+                "spineEnabled": eff_spine,
+                "computeEnabled": eff_compute,
+                "spineRuntimeMode": (
+                    presentation_profile_meta["spine"]["runtimeMode"]
+                    if presentation_profile_meta is not None
+                    else ("MockPrivateBridge" if eff_spine else "Disabled")
+                ),
+                "computeRequestedMode": (
+                    presentation_profile_meta["compute"]["requestedMode"]
+                    if presentation_profile_meta is not None
+                    else ("Auto" if eff_compute else "CpuOnly")
+                ),
+                "officialSpineVendorAdmitted": (
+                    bool(presentation_profile_meta["spine"]["officialVendorAdmitted"])
+                    if presentation_profile_meta is not None
+                    else False
+                ),
+            }
         if presentation_catalog_meta is not None:
             bootstrap["presentationCatalog"] = presentation_catalog_meta
         if presentation_profile_meta is not None:
             bootstrap["presentationProfile"] = presentation_profile_meta
+        if presentation_features_meta is not None:
+            bootstrap["presentationFeatures"] = presentation_features_meta
         if prewarm_summary is not None:
             bootstrap["prewarmManifest"] = prewarm_summary
         if project_shader_materials:
@@ -2669,6 +2763,13 @@ def run_export_pipeline(
             "AOT_PROGRAM_HASH": static_program_manifest["programHash"] if static_program_manifest else "",
             "SIGNING_PUBLIC_KEY": ed25519_public_key(signing_seed).hex() if signing_seed is not None else "",
             "SUBPACKAGES_JSON": json.dumps(game_json_subpackages, sort_keys=True),
+            "PRESENTATION_CATALOG_PATH": presentation_catalog_meta["catalogPath"] if presentation_catalog_meta else "",
+            "PRESENTATION_CATALOG_SHA256": presentation_catalog_meta["catalogSha256"] if presentation_catalog_meta else "",
+            "PRESENTATION_PAYLOAD_PATH": presentation_catalog_meta["payloadPath"] if presentation_catalog_meta else "",
+            "PRESENTATION_PAYLOAD_SHA256": presentation_catalog_meta["payloadSha256"] if presentation_catalog_meta else "",
+            "PRESENTATION_EXPLICIT_EMPTY": "1" if (presentation_catalog_meta and presentation_catalog_meta.get("explicitEmpty")) else "0",
+            "PRESENTATION_SPINE_ENABLED": "1" if (presentation_features_meta and presentation_features_meta.get("spineEnabled")) else "0",
+            "PRESENTATION_COMPUTE_ENABLED": "1" if (presentation_features_meta and presentation_features_meta.get("computeEnabled")) else "0",
         }
         if runtime_mode == "runtime-2d":
             def _opt_asset(k: str) -> tuple[str, str, str]:
@@ -2907,6 +3008,7 @@ def run_export_pipeline(
             **({"cookedBundle": cooked_bundle_meta} if cooked_bundle_meta is not None else {}),
             **({"presentationCatalog": presentation_catalog_meta} if presentation_catalog_meta is not None else {}),
             **({"presentationProfile": presentation_profile_meta} if presentation_profile_meta is not None else {}),
+            **({"presentationFeatures": presentation_features_meta} if presentation_features_meta is not None else {}),
             **({"prewarmManifest": prewarm_summary} if prewarm_summary is not None else {}),
             **({"projectShaderMaterials": project_shader_materials} if project_shader_materials else {}),
             "artifacts": artifact_list,

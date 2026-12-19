@@ -5,8 +5,11 @@ import re
 from typing import Any
 
 from .prewarm_v2 import (
+    MAX_MATERIAL_ID_BYTES,
+    MAX_PASS_ID_BYTES,
     MAX_PREWARM_V2_BYTES,
     MAX_PREWARM_V2_TABLE_ENTRIES,
+    MAX_PROJECT_SHADER_PASSES,
     NVSH_MAGIC,
     NVSH_V1_VERSION,
     PREWARM_V2_ENGINE_CACHE_VERSION,
