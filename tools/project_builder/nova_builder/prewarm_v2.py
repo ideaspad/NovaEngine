@@ -1349,6 +1349,7 @@ def _validate_pipeline_fixed_state(
         buf_strides[slot] = stride
 
     attr_inputs: list[list[Any]] = []
+    slot_ranges: dict[int, list[tuple[int, int, int]]] = {}
     prev_loc = -1
     for i, a in enumerate(attrs):
         af = f"{field}.vertexLayout.attributes[{i}]"
@@ -1372,6 +1373,16 @@ def _validate_pipeline_fixed_state(
                 field=af,
                 **c,
             )
+        end_off = off + bsize
+        for prev_start, prev_end, prev_attr_loc in slot_ranges.setdefault(slot, []):
+            if off < prev_end and prev_start < end_off:
+                raise ShaderPackageError(
+                    "shader_pipeline",
+                    f"Vertex attribute location {loc} ([{off},{end_off})) overlaps location {prev_attr_loc} ([{prev_start},{prev_end})) in buffer slot {slot}",
+                    field=af,
+                    **c,
+                )
+        slot_ranges[slot].append((off, end_off, loc))
         attr_inputs.append([loc, scalar, comps])
 
     if program_inputs is not None and attr_inputs != program_inputs:
@@ -2302,6 +2313,14 @@ def validate_pso_prewarm_v2(
 
         if source == "builtin":
             has_builtin = True
+        elif mat_id.startswith("Runtime2D."):
+            raise ShaderPackageError(
+                "shader_schema",
+                f"Project use '{mat_id}' cannot use reserved builtin prefix 'Runtime2D.'",
+                field=f"{ufield}[1]",
+                key=pl_key,
+                **ctx,
+            )
         pl = pipelines_by_key[pl_key]
         pr = programs_by_key[pl["programKey"]]
         vs_st = stages_by_key[pr["vs"]]
@@ -2378,6 +2397,153 @@ def validate_pso_prewarm_v2(
         raise ShaderPackageError("shader_coverage", "requiredVariants disagrees with bootstrap+scene uses", field="requiredVariants", expected=expected_required, actual=root["requiredVariants"], **ctx)
 
     return root
+
+
+def extract_project_material_bindings(package: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract deterministic per-material layout & pipeline bindings for all project uses (TD-019)."""
+    stages_by_key = {st["variantKey"]: st for st in package.get("stages", [])}
+    programs_by_key = {pr["programKey"]: pr for pr in package.get("programs", [])}
+    pipelines_by_key = {pl["pipelineKey"]: pl for pl in package.get("pipelines", [])}
+    bindings: list[dict[str, Any]] = []
+    for use in package.get("uses", []):
+        source, mat_id, pass_id, scene_id, tier, slot_count, pl_key = use
+        if source != "project":
+            continue
+        pl = pipelines_by_key[pl_key]
+        pr = programs_by_key[pl["programKey"]]
+        vs = stages_by_key[pr["vs"]]
+        fs = stages_by_key[pr["fs"]]
+        bindings.append({
+            "materialId": mat_id,
+            "passId": pass_id,
+            "sceneId": scene_id,
+            "tier": tier,
+            "slotCount": slot_count,
+            "orientation": vs["outputOrientation"],
+            "pipelineKey": pl_key,
+            "programKey": pr["programKey"],
+            "vsVariantKey": pr["vs"],
+            "fsVariantKey": pr["fs"],
+            "vsLayoutSha256": vs["layoutSha256"],
+            "fsLayoutSha256": fs["layoutSha256"],
+            "materialLayoutSha256": canonical_sha256_v2(pr["materialLayout"]),
+            "mappingSha256": pr["mappingSha256"],
+            "vertexLayoutSha256": canonical_sha256_v2(pl["vertexLayout"]),
+            "colorTargetsSha256": canonical_sha256_v2(pl["colorTargets"]),
+        })
+    bindings.sort(
+        key=lambda row: (
+            _utf8_key(row["materialId"]),
+            _utf8_key(row["passId"]),
+            _utf8_key(row["sceneId"]),
+            _utf8_key(row["tier"]),
+            row["slotCount"],
+            _utf8_key(row["orientation"]),
+            _utf8_key(row["pipelineKey"]),
+        )
+    )
+    return bindings
+
+
+def validate_project_shader_passes_package(
+    package: dict[str, Any],
+    project_passes: list[dict[str, Any]],
+    *,
+    target: str = "",
+    backend_type: str = "",
+    build_id: str = "",
+) -> list[dict[str, Any]]:
+    """Cross-check compiled project shaderPasses against declared shader IDs, fixed states, and layout digests (TD-019)."""
+    ctx = {"target": target or package.get("target", ""), "backend_type": backend_type or package.get("backendType", ""), "build_id": build_id or package.get("buildId", "")}
+    stages_by_key = {st["variantKey"]: st for st in package.get("stages", [])}
+    programs_by_key = {pr["programKey"]: pr for pr in package.get("programs", [])}
+    pipelines_by_key = {pl["pipelineKey"]: pl for pl in package.get("pipelines", [])}
+
+    declared_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    expected_project_uses: set[tuple[str, str, str, str, int, str]] = set()
+    for row in project_passes:
+        pair = (row["materialId"], row["passId"])
+        if pair in declared_by_pair:
+            raise ShaderPackageError(
+                "shader_schema",
+                f"Duplicate project shaderPass declaration ({pair[0]!r}, {pair[1]!r})",
+                field="shaderPasses",
+                **ctx,
+            )
+        declared_by_pair[pair] = row
+        for orient in row["orientations"]:
+            for slots in row["slotCounts"]:
+                for tier, scene_id in row["usage"]:
+                    expected_project_uses.add((row["materialId"], row["passId"], scene_id, tier, slots, orient))
+
+    actual_project_uses: set[tuple[str, str, str, str, int, str]] = set()
+    for use in package.get("uses", []):
+        source, mat_id, pass_id, scene_id, tier, slots, pl_key = use
+        if source != "project":
+            continue
+        row = declared_by_pair.get((mat_id, pass_id))
+        if row is None:
+            raise ShaderPackageError(
+                "shader_coverage",
+                f"Undeclared project shader pass use ({mat_id!r}, {pass_id!r})",
+                field="uses",
+                key=pl_key,
+                **ctx,
+            )
+        pl = pipelines_by_key[pl_key]
+        pr = programs_by_key[pl["programKey"]]
+        vs = stages_by_key[pr["vs"]]
+        fs = stages_by_key[pr["fs"]]
+        orient = vs["outputOrientation"]
+        actual_project_uses.add((mat_id, pass_id, scene_id, tier, slots, orient))
+
+        if (vs["request"]["shaderId"] != row["vertex"][0]
+                or vs["request"]["sourceEntry"] != row["vertex"][2]
+                or fs["request"]["shaderId"] != row["fragment"][0]
+                or fs["request"]["sourceEntry"] != row["fragment"][2]):
+            raise ShaderPackageError(
+                "shader_stage",
+                f"Compiled shaderId/entryPoint mismatch for project pass ({mat_id!r}, {pass_id!r})",
+                field="uses",
+                key=pl_key,
+                expected={"vertex": [row["vertex"][0], row["vertex"][2]], "fragment": [row["fragment"][0], row["fragment"][2]]},
+                actual={"vertex": [vs["request"]["shaderId"], vs["request"]["sourceEntry"]], "fragment": [fs["request"]["shaderId"], fs["request"]["sourceEntry"]]},
+                **ctx,
+            )
+        for state_field, expected_val in row["state"].items():
+            if pl.get(state_field) != expected_val:
+                raise ShaderPackageError(
+                    "shader_pipeline",
+                    f"Compiled pipeline '{state_field}' layout/state mismatch for project pass ({mat_id!r}, {pass_id!r})",
+                    field=f"pipelines.{state_field}",
+                    key=pl_key,
+                    expected=expected_val,
+                    actual=pl.get(state_field),
+                    **ctx,
+                )
+        for role_name, stage_obj in (("vertex", vs), ("fragment", fs)):
+            recomp_layout_sha = canonical_sha256_v2(stage_obj["reflection"]["layout"])
+            if stage_obj["layoutSha256"] != recomp_layout_sha:
+                raise ShaderPackageError(
+                    "shader_stage",
+                    f"Project pass ({mat_id!r}, {pass_id!r}) {role_name} layoutSha256 mismatch",
+                    field="stages.layoutSha256",
+                    key=stage_obj["variantKey"],
+                    expected=recomp_layout_sha,
+                    actual=stage_obj["layoutSha256"],
+                    **ctx,
+                )
+
+    if actual_project_uses != expected_project_uses:
+        raise ShaderPackageError(
+            "shader_coverage",
+            "Compiled project shaderPasses uses do not match project declarations",
+            field="uses",
+            expected=sorted(expected_project_uses),
+            actual=sorted(actual_project_uses),
+            **ctx,
+        )
+    return extract_project_material_bindings(package)
 
 
 def validate_shader_passes_config(

@@ -81,6 +81,32 @@ bool ExerciseWorld(AllocatorContext alloc) {
         printf("WORLD tick=%u score=%d x=%08x rng=%llu\n", tick, world.lastUiBindI32, xBits,
                static_cast<unsigned long long>(world.rng.State()));
     }
+    // TD-017: exercise the last valid reader index in each real VM. Only the final
+    // event scores, so neither an empty tail nor replay of a previous slot can pass.
+    static_assert(kScriptMaxUiEventsPerStep == 32u);
+    const uint32_t sizes[] = {0u, 16u, 17u, 32u, 1u, 0u};
+    int32_t expected = 20;
+    for (uint32_t count : sizes) {
+        world.ResetStepTelemetry();
+        ++world.stepInfo.simTick;
+        world.uiEventCount = count;
+        for (uint32_t i = 0u; i < count; ++i) {
+            ScriptUiActionEvent& ev = world.uiEvents[i];
+            ev.sequence = i + 1u;
+            ev.actionId = 100u + i;
+            snprintf(ev.sourceId, sizeof(ev.sourceId), "button_%u", i);
+            snprintf(ev.argUtf8, sizeof(ev.argUtf8), "事件%u", i);
+            memcpy(ev.windowId, "hud", sizeof("hud"));
+            const char* name = i + 1u == count ? "ui_action" : "ignored";
+            memcpy(ev.actionName, name, strlen(name) + 1u);
+        }
+        REQUIRE(host.StepWorld(world).IsOk());
+        expected += count ? 10 : 0;
+        REQUIRE(!world.latch.hasError && world.vfxCount == (count ? 1u : 0u));
+        REQUIRE(world.lastUiBindI32 == expected);
+        REQUIRE(world.ReadFieldI64(world.typeGuid, 1u, -1).Value() == expected);
+        printf("WORLD ui_events=%u score=%d\n", count, expected);
+    }
     return true;
 }
 } // namespace

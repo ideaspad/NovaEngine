@@ -17,7 +17,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(NOVA_BUILD_ASSET_TESTS ON)
 endif()
 
-add_library(nova_asset STATIC asset_manager.cpp bundle.cpp)
+add_library(nova_asset STATIC asset_manager.cpp bundle.cpp presentation_catalog.cpp)
 target_include_directories(nova_asset PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(nova_asset PUBLIC nova_foundation)
 nova_apply_own_target_options(nova_asset)

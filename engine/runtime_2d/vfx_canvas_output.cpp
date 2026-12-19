@@ -886,4 +886,499 @@ Result<void> CanvasTrailOutput2D::RecordGPU(rhi::BufferHandle gpuParticleBuf, rh
         MakeVfxOutputError(ErrorCode::UnsupportedPlatform, "GPU trail draw unavailable", 31u));
 }
 
+// ============================================================================
+// CanvasAnalyticOutput2D (P17 Analytic GPU Particles)
+// ============================================================================
+
+Result<void> CanvasAnalyticOutput2D::Initialize(AllocatorContext allocator, size_t initialSegmentCapacity) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid allocator", 40u));
+    }
+    m_lastRecordedSegments = Array<VfxAnalyticSegmentRef>(allocator);
+    if (initialSegmentCapacity > 0u && !m_lastRecordedSegments.Reserve(initialSegmentCapacity)) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::OutOfMemory, "analytic segment scratch reserve failed", 41u));
+    }
+    m_initialized = true;
+    return Result<void>::Success();
+}
+
+Result<void> CanvasAnalyticOutput2D::RecordAnalytic(const VfxAnalyticCanvasSubmission& submission,
+                                                    VfxCanvasExtractionContext& domainCtx,
+                                                    rhi::CommandEncoder* encoder,
+                                                    VfxAnalyticCanvasResult& outResult) noexcept {
+    outResult = VfxAnalyticCanvasResult{};
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidState, "CanvasAnalyticOutput2D uninitialized", 42u));
+    }
+    m_lastRecordedSegments.Clear();
+
+    // 1. Device-lost & device-generation gate (never submit stale-device birth pages).
+    if (domainCtx.deviceLost || (domainCtx.outputSet != nullptr && domainCtx.outputSet->IsDeviceLost())) {
+        ++domainCtx.outputsSkippedDeviceLost;
+        outResult.routing.firstRejectReason = vfx::analytic::AnalyticRejectReason::DeviceLost;
+        outResult.routing.errorCode = ErrorCode::DeviceLost;
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::DeviceLost, "device lost: refusing stale analytic VFX submission", 43u));
+    }
+    if (domainCtx.outputSet != nullptr && submission.birthPageDeviceGeneration != 0u &&
+        submission.birthPageDeviceGeneration != domainCtx.outputSet->ActiveDeviceGeneration()) {
+        ++domainCtx.outputsSkippedDeviceLost;
+        outResult.routing.firstRejectReason = vfx::analytic::AnalyticRejectReason::DeviceLost;
+        outResult.routing.errorCode = ErrorCode::DeviceLost;
+        return Result<void>::Failure(MakeVfxOutputError(
+            ErrorCode::DeviceLost, "stale birth page device generation: rebuild required", 44u));
+    }
+
+    // 2. Evaluate analytic capability, dual-stream layout, integer channels, and curve slot binding.
+    vfx::analytic::AnalyticRouteRequest routeReq{};
+    routeReq.requestedMode = submission.requestedMode;
+    routeReq.hasEquivalentCpuPath = submission.hasEquivalentCpuPath;
+    routeReq.requiresHistoryOrFeedback = submission.requiresHistoryOrFeedback;
+    routeReq.requiresCurveTexture = submission.requiresCurveTexture;
+    routeReq.hasValidCurveSlotBinding = submission.curveTexture.IsValid() && submission.curveSampler.IsValid();
+    routeReq.requireRngSeqAttributes = submission.requireRngSeqAttributes;
+    routeReq.curveTableWidth = submission.curveTableWidth;
+    routeReq.curveTableHeight = submission.curveTableHeight;
+    routeReq.requiredVsTextureUnits = submission.requiresCurveTexture ? 1u : 0u;
+    routeReq.requiredFsTextureUnits = 1u;
+    routeReq.maxLiveAgeSteps = submission.maxLiveAgeSteps;
+    routeReq.vertexLayout = submission.vertexLayout;
+
+    vfx::analytic::AnalyticDeviceCapabilities effectiveCaps = domainCtx.analyticCaps;
+    effectiveCaps.deviceLost = domainCtx.deviceLost;
+    const vfx::analytic::AnalyticRoutingResult routing =
+        vfx::analytic::EvaluateAnalyticRouting(effectiveCaps, routeReq);
+    outResult.routing = routing;
+
+    if (!routing.ok) {
+        domainCtx.lastAnalyticRejectReason = routing.firstRejectReason;
+        if (submission.requestedMode == vfx::SimMode::ForceGpu) {
+            ++domainCtx.analyticForceGpuRejectedCount;
+        }
+        return Result<void>::Failure(
+            Error{routing.errorCode, StringView("Runtime2D.VfxAnalytic"), routing.reasonText, routing.detailLocation});
+    }
+
+    if (routing.resolvedPath == vfx::analytic::AnalyticResolvedPath::Cpu) {
+        outResult.resolvedPath = VfxExecutionPath::Cpu;
+        if (routing.firstRejectReason != vfx::analytic::AnalyticRejectReason::None) {
+            domainCtx.lastAnalyticRejectReason = routing.firstRejectReason;
+            ++domainCtx.analyticFallbackToCpuCount;
+        }
+        return Result<void>::Success();
+    }
+
+    outResult.resolvedPath = VfxExecutionPath::AnalyticGpu;
+    ++domainCtx.analyticOutputsEvaluated;
+    ++domainCtx.outputsEvaluated;
+
+    // 3. Coarse viewport & clip culling (viewport-2 full-cull emits 0 draws and 0 extra upload).
+    bool culled = false;
+    if (domainCtx.graphics != nullptr) {
+        vfx::EffectInstanceState tmpInst{};
+        tmpInst.worldBounds = submission.worldBounds;
+        const ViewportProjectionInfo vpInfo = EvaluateViewportCulling(domainCtx, tmpInst, submission.canvasTarget);
+        culled = vpInfo.completelyCulled;
+    } else if (domainCtx.enableViewportCulling && submission.worldBounds.hasGeometry &&
+               !submission.worldBounds.conservative) {
+        if (domainCtx.hasExplicitViewportRect) {
+            const Rect2& r = domainCtx.explicitViewportRect;
+            if (IsFiniteF32(r.position.x) && IsFiniteF32(r.position.y) && IsFiniteF32(r.size.x) &&
+                IsFiniteF32(r.size.y) && r.size.x >= 0.0f && r.size.y >= 0.0f) {
+                const float rMaxX = r.position.x + r.size.x;
+                const float rMaxY = r.position.y + r.size.y;
+                if (submission.worldBounds.maxPoint.x < r.position.x || submission.worldBounds.minPoint.x > rMaxX ||
+                    submission.worldBounds.maxPoint.y < r.position.y || submission.worldBounds.minPoint.y > rMaxY) {
+                    culled = true;
+                    ++domainCtx.outputsCulled;
+                }
+            }
+        } else if (submission.canvasTarget == vfx::CanvasTarget::WorldCanvas && domainCtx.worldCameraView != nullptr &&
+                   domainCtx.worldCameraView->projection.valid) {
+            const Rect2& wb = domainCtx.worldCameraView->worldBounds;
+            if (IsFiniteF32(wb.position.x) && IsFiniteF32(wb.position.y) && IsFiniteF32(wb.size.x) &&
+                IsFiniteF32(wb.size.y) && wb.size.x >= 0.0f && wb.size.y >= 0.0f) {
+                const float wMaxX = wb.position.x + wb.size.x;
+                const float wMaxY = wb.position.y + wb.size.y;
+                if (submission.worldBounds.maxPoint.x < wb.position.x || submission.worldBounds.minPoint.x > wMaxX ||
+                    submission.worldBounds.maxPoint.y < wb.position.y || submission.worldBounds.minPoint.y > wMaxY) {
+                    culled = true;
+                    ++domainCtx.outputsCulled;
+                }
+            }
+        }
+    }
+
+    if (culled) {
+        outResult.culled = true;
+        ++domainCtx.analyticOutputsCulled;
+        return Result<void>::Success();
+    }
+
+    // 4. Zero-instance skip before geometry/buffer recording.
+    uint32_t nonEmptySegments = 0u;
+    for (size_t i = 0u; i < submission.segments.Size(); ++i) {
+        if (submission.segments[i].instanceCount > 0u) {
+            ++nonEmptySegments;
+        }
+    }
+    if (nonEmptySegments == 0u) {
+        return Result<void>::Success();
+    }
+
+    // 5. Preflight geometry slice, pipeline handle, and overflow-safe birth-page ranges before any draw.
+    if (!submission.pipeline.IsValid()) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidHandle, "invalid analytic render pipeline", 45u));
+    }
+    const vfx::analytic::AnalyticGeometrySlice& geom = submission.geometry;
+    if (!geom.vertexBuffer.IsValid() || !geom.indexBuffer.IsValid() || geom.vertexCount == 0u ||
+        geom.indexCount == 0u || geom.maxIndexValue >= geom.vertexCount) {
+        domainCtx.lastAnalyticRejectReason = vfx::analytic::AnalyticRejectReason::InvalidGeometrySlice;
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid analytic geometry slice", 46u));
+    }
+    for (size_t i = 0u; i < submission.segments.Size(); ++i) {
+        const VfxAnalyticSegmentRef& seg = submission.segments[i];
+        if (seg.instanceCount == 0u) {
+            continue;
+        }
+        if (!seg.birthBuffer.IsValid()) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidHandle, "invalid analytic birth page buffer", static_cast<uint32_t>(i)));
+        }
+        if (seg.byteOffset > submission.birthPageBufferByteSize ||
+            static_cast<uint64_t>(seg.instanceCount) >
+                (submission.birthPageBufferByteSize - seg.byteOffset) / vfx::analytic::kAnalyticBirthRecordBytes) {
+            domainCtx.lastAnalyticRejectReason = vfx::analytic::AnalyticRejectReason::BufferRangeOutOfBounds;
+            return Result<void>::Failure(MakeVfxOutputError(
+                ErrorCode::InvalidArgument, "analytic birth segment exceeds buffer bounds", static_cast<uint32_t>(i)));
+        }
+    }
+
+    if (nonEmptySegments > m_lastRecordedSegments.Capacity() && !m_lastRecordedSegments.Reserve(nonEmptySegments)) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::OutOfMemory, "analytic segment record reserve failed", 47u));
+    }
+
+    // 6. Optional RHI CommandEncoder recording (dual-stream slot 0 = 20B geom, slot 1 = 64B birth page).
+    if (encoder != nullptr) {
+        if (!encoder->InRenderPass()) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidState, "CanvasAnalyticOutput2D requires active render pass", 48u));
+        }
+        const Result<void> pipeRes = encoder->SetPipeline(submission.pipeline);
+        if (pipeRes.IsErr()) {
+            return pipeRes;
+        }
+        if (domainCtx.graphics != nullptr && domainCtx.graphics->HasActiveClip()) {
+            const render::ClipState2D clip = domainCtx.graphics->CurrentClipState();
+            const Result<void> scRes = encoder->SetScissor(clip.rect);
+            if (scRes.IsErr()) {
+                return scRes;
+            }
+        }
+        for (uint32_t g = 0u; g < static_cast<uint32_t>(submission.bindGroups.Size()); ++g) {
+            if (submission.bindGroups[g].IsValid()) {
+                const Result<void> bgRes = encoder->SetBindGroup(g, submission.bindGroups[g]);
+                if (bgRes.IsErr()) {
+                    return bgRes;
+                }
+            }
+        }
+        const uint64_t geomVbBytes =
+            static_cast<uint64_t>(geom.vertexCount) * vfx::analytic::kAnalyticGeometryVertexBytes;
+        const Result<void> vb0Res = encoder->SetVertexBuffer(0u, geom.vertexBuffer, geom.vertexByteOffset, geomVbBytes);
+        if (vb0Res.IsErr()) {
+            return vb0Res;
+        }
+        const Result<void> ibRes = encoder->SetIndexBuffer(geom.indexBuffer, geom.indexFormat, geom.indexByteOffset);
+        if (ibRes.IsErr()) {
+            return ibRes;
+        }
+
+        for (size_t i = 0u; i < submission.segments.Size(); ++i) {
+            const VfxAnalyticSegmentRef& seg = submission.segments[i];
+            if (seg.instanceCount == 0u) {
+                continue;
+            }
+            const uint64_t segBytes =
+                static_cast<uint64_t>(seg.instanceCount) * vfx::analytic::kAnalyticBirthRecordBytes;
+            const Result<void> vb1Res = encoder->SetVertexBuffer(1u, seg.birthBuffer, seg.byteOffset, segBytes);
+            if (vb1Res.IsErr()) {
+                return vb1Res;
+            }
+            const Result<void> drawRes = encoder->DrawIndexed(geom.indexCount, seg.instanceCount, 0u, 0, 0u);
+            if (drawRes.IsErr()) {
+                return drawRes;
+            }
+            (void)m_lastRecordedSegments.TryPushBack(seg);
+            ++outResult.segmentsRecorded;
+            outResult.instancesRecorded += seg.instanceCount;
+        }
+    } else {
+        for (size_t i = 0u; i < submission.segments.Size(); ++i) {
+            const VfxAnalyticSegmentRef& seg = submission.segments[i];
+            if (seg.instanceCount == 0u) {
+                continue;
+            }
+            (void)m_lastRecordedSegments.TryPushBack(seg);
+            ++outResult.segmentsRecorded;
+            outResult.instancesRecorded += seg.instanceCount;
+        }
+    }
+
+    outResult.birthUploadBytes = submission.birthUploadBytes;
+    outResult.compactUploadBytes = submission.compactUploadBytes;
+    domainCtx.analyticDrawSegmentsSubmitted += outResult.segmentsRecorded;
+    domainCtx.analyticInstancesSubmitted += outResult.instancesRecorded;
+    domainCtx.analyticBirthUploadBytes += submission.birthUploadBytes;
+    domainCtx.analyticCompactUploadBytes += submission.compactUploadBytes;
+    if (submission.usedCompaction) {
+        ++domainCtx.analyticCompactPagesUsed;
+    }
+    return Result<void>::Success();
+}
+
+// ============================================================================
+// CanvasComputeOutput2D (P19 Stateful GPU Compute Particles)
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] bool ComputeBackendEligible(const vfx::compute::ComputeDeviceCapabilities& caps) noexcept {
+    if (caps.profile == rhi::GraphicsProfile::WebWebGL2 || caps.profile == rhi::GraphicsProfile::AndroidGLES3) {
+        return false;
+    }
+    return caps.backend == rhi::BackendType::D3D12 || caps.backend == rhi::BackendType::Metal ||
+           caps.backend == rhi::BackendType::Vulkan || caps.backend == rhi::BackendType::WebGPU;
+}
+
+[[nodiscard]] vfx::compute::ComputeExclusionReason CheckCanvasComputeCaps(
+    const vfx::compute::ComputeDeviceCapabilities& caps) noexcept {
+    using Reason = vfx::compute::ComputeExclusionReason;
+    if (!ComputeBackendEligible(caps)) {
+        return Reason::UnsupportedBackend;
+    }
+    if (!rhi::HasFeature(caps.features, rhi::Feature::Compute)) {
+        return Reason::MissingComputeFeature;
+    }
+    if (!rhi::HasFeature(caps.features, rhi::Feature::StorageBuffer)) {
+        return Reason::MissingStorageBufferFeature;
+    }
+    if (!caps.queueSupportsComputeAndGraphics) {
+        return Reason::MissingComputeGraphicsQueue;
+    }
+    if (!caps.computeKernelVariantAvailable) {
+        return Reason::MissingKernelVariant;
+    }
+    if (!caps.pipelinesVerified) {
+        return Reason::PipelinesNotVerified;
+    }
+    if (!caps.supportsDirectInstancedComputeDraw) {
+        return Reason::DirectComputeDrawNotVerified;
+    }
+    if (!caps.supportsAsyncCompletionSummary) {
+        return Reason::MissingAsyncCompletionSummary;
+    }
+    return Reason::None;
+}
+
+} // namespace
+
+Result<void> CanvasComputeOutput2D::Initialize(AllocatorContext allocator, size_t initialCapacity) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid allocator", 60u));
+    }
+    m_lastRecordedDirect = Array<vfx::compute::ComputeDirectDrawDescriptor>(allocator);
+    m_lastRecordedIndirect = Array<vfx::compute::ComputeIndirectDrawDescriptor>(allocator);
+    if (initialCapacity > 0u &&
+        (!m_lastRecordedDirect.Reserve(initialCapacity) || !m_lastRecordedIndirect.Reserve(initialCapacity))) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::OutOfMemory, "compute canvas output reserve failed", 61u));
+    }
+    m_initialized = true;
+    return Result<void>::Success();
+}
+
+Result<void> CanvasComputeOutput2D::RecordCompute(const VfxComputeCanvasSubmission& submission,
+                                                  VfxCanvasExtractionContext& domainCtx, rhi::CommandEncoder* encoder,
+                                                  VfxComputeCanvasResult& outResult) noexcept {
+    outResult = VfxComputeCanvasResult{};
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidState, "CanvasComputeOutput2D uninitialized", 62u));
+    }
+    m_lastRecordedDirect.Clear();
+    m_lastRecordedIndirect.Clear();
+
+    // 1. Device-lost & device-generation gate.
+    if (domainCtx.deviceLost || (domainCtx.outputSet != nullptr && domainCtx.outputSet->IsDeviceLost())) {
+        ++domainCtx.outputsSkippedDeviceLost;
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::DeviceLost, "device lost: refusing stale compute VFX submission", 63u));
+    }
+
+    const vfx::compute::ComputeDeviceCapabilities& caps = domainCtx.computeCaps;
+    if (submission.requestedMode == vfx::SimMode::CpuOnly) {
+        outResult.resolvedPath = VfxExecutionPath::Cpu;
+        outResult.drawMode = vfx::compute::ComputeDrawMode::None;
+        return Result<void>::Success();
+    }
+
+    // 2. Capability & ForceGpu gate (WebGL2/GLES3/missing Compute/StorageBuffer/AsyncSummary rejected).
+    const vfx::compute::ComputeExclusionReason excl = CheckCanvasComputeCaps(caps);
+    if (excl != vfx::compute::ComputeExclusionReason::None) {
+        outResult.exclusionReason = excl;
+        domainCtx.lastComputeExclusion = excl;
+        if (submission.requestedMode == vfx::SimMode::ForceGpu || !submission.hasEquivalentCpuPath) {
+            ++domainCtx.computeForceGpuRejectedCount;
+            return Result<void>::Failure(MakeVfxOutputError(
+                ErrorCode::UnsupportedPlatform, "ForceGpu compute rejected on unsupported backend/capability", 64u));
+        }
+        outResult.resolvedPath = VfxExecutionPath::Cpu;
+        outResult.drawMode = vfx::compute::ComputeDrawMode::None;
+        ++domainCtx.computeFallbackToCpuCount;
+        return Result<void>::Success();
+    }
+
+    // 3. Preflight Direct descriptor (deviceGeneration, layoutDigest, handles, alignment, bounds, VS barrier).
+    const vfx::compute::ComputeDirectDrawDescriptor& direct = submission.directDraw;
+    if (direct.key.deviceGeneration == 0u || direct.key.deviceGeneration != caps.deviceGeneration) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::VersionMismatch, "compute canvas draw deviceGeneration mismatch", 65u));
+    }
+    if (domainCtx.outputSet != nullptr && direct.key.deviceGeneration != domainCtx.outputSet->ActiveDeviceGeneration()) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::DeviceLost, "stale compute state page device generation", 66u));
+    }
+    if (submission.expectedLayoutDigest == 0u || direct.key.layoutDigest != submission.expectedLayoutDigest) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::IncompatibleContent, "compute state page layoutDigest mismatch", 67u));
+    }
+    if (!direct.statePageBuffer.IsValid() || !direct.visibleIndexBuffer.IsValid()) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidHandle, "invalid compute statePage or visibleIndex handle", 68u));
+    }
+    if (!direct.hasStateWriteToVsReadBarrier) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidState, "missing ComputeWrite -> VertexShaderRead barrier", 69u));
+    }
+    const uint64_t align = caps.minStorageBufferOffsetAlignment > 0u ? caps.minStorageBufferOffsetAlignment : 256u;
+    if ((direct.statePageOffsetBytes % align) != 0u || (direct.visibleOffsetBytes % align) != 0u) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::InvalidAlignment, "compute storage offset violates alignment", 70u));
+    }
+    if (direct.statePageSizeBytes < vfx::compute::kStatePageHeaderBytes ||
+        !vfx::compute::CheckByteRangeU64(direct.stateBufferTotalBytes, direct.statePageOffsetBytes,
+                                         direct.statePageSizeBytes) ||
+        direct.visibleSizeBytes == 0u ||
+        !vfx::compute::CheckByteRangeU64(direct.visibleBufferTotalBytes, direct.visibleOffsetBytes,
+                                         direct.visibleSizeBytes)) {
+        return Result<void>::Failure(
+            MakeVfxOutputError(ErrorCode::OutOfCapacity, "compute storage buffer range out of bounds", 71u));
+    }
+    if (direct.drawInstanceUpperBound == 0u || direct.drawInstanceUpperBound > caps.maxDrawInstances) {
+        return Result<void>::Failure(MakeVfxOutputError(
+            ErrorCode::OutOfCapacity, "compute direct draw instance upper bound invalid or exceeds limit", 71u));
+    }
+
+    const bool useIndirect = submission.preferIndirectDraw && caps.supportsSingleDrawIndexedIndirect &&
+                             submission.indirectDraw.indirectArgsBuffer.IsValid();
+    if (useIndirect) {
+        const vfx::compute::ComputeIndirectDrawDescriptor& ind = submission.indirectDraw;
+        if (!ind.hasComputeToIndirectBarrier) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidState, "missing ComputeWrite -> IndirectRead barrier", 72u));
+        }
+        if ((ind.indirectArgsOffsetBytes % 4u) != 0u ||
+            ind.indirectArgsRangeBytes != sizeof(vfx::compute::DrawIndexedIndirectArgs) ||
+            !vfx::compute::CheckByteRangeU64(ind.indirectBufferTotalBytes, ind.indirectArgsOffsetBytes,
+                                             ind.indirectArgsRangeBytes)) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::OutOfCapacity, "invalid 20B compute indirect args range", 73u));
+        }
+        if (ind.args.vertexOffset != 0 || ind.args.firstInstance != 0u || ind.args.instanceCount > ind.visibleCapacity) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid single DrawIndexedIndirect args", 74u));
+        }
+    }
+
+    // 4. Optional RHI CommandEncoder recording for Direct path (or pass/pipeline validation for Indirect).
+    if (encoder != nullptr) {
+        if (!encoder->InRenderPass()) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidState, "CanvasComputeOutput2D requires active render pass", 75u));
+        }
+        if (!submission.pipeline.IsValid()) {
+            return Result<void>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidHandle, "invalid compute render pipeline", 76u));
+        }
+        const Result<void> pipeRes = encoder->SetPipeline(submission.pipeline);
+        if (pipeRes.IsErr()) {
+            return pipeRes;
+        }
+        for (uint32_t g = 0u; g < static_cast<uint32_t>(submission.bindGroups.Size()); ++g) {
+            if (submission.bindGroups[g].IsValid()) {
+                const Result<void> bgRes = encoder->SetBindGroup(g, submission.bindGroups[g]);
+                if (bgRes.IsErr()) {
+                    return bgRes;
+                }
+            }
+        }
+        if (!useIndirect && submission.quadVertexBuffer.IsValid() && submission.quadIndexBuffer.IsValid() &&
+            direct.drawInstanceUpperBound > 0u) {
+            const Result<void> vbRes =
+                encoder->SetVertexBuffer(0u, submission.quadVertexBuffer, submission.quadVertexOffset,
+                                         submission.quadVertexBytes);
+            if (vbRes.IsErr()) {
+                return vbRes;
+            }
+            const Result<void> ibRes =
+                encoder->SetIndexBuffer(submission.quadIndexBuffer, submission.quadIndexFormat, submission.quadIndexOffset);
+            if (ibRes.IsErr()) {
+                return ibRes;
+            }
+            const Result<void> drawRes =
+                encoder->DrawIndexed(direct.indexCountPerInstance, direct.drawInstanceUpperBound, 0u, 0, 0u);
+            if (drawRes.IsErr()) {
+                return drawRes;
+            }
+        }
+    }
+
+    outResult.resolvedPath = VfxExecutionPath::ComputeGpu;
+    outResult.recorded = true;
+    ++domainCtx.computeOutputsEvaluated;
+    ++domainCtx.outputsEvaluated;
+    domainCtx.computeStateUploadBytes += submission.stateUploadBytes;
+
+    if (useIndirect) {
+        if (m_lastRecordedIndirect.Capacity() == 0u && !m_lastRecordedIndirect.Reserve(1u)) {
+            return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "indirect record reserve failed", 77u));
+        }
+        (void)m_lastRecordedIndirect.TryPushBack(submission.indirectDraw);
+        outResult.drawMode = vfx::compute::ComputeDrawMode::SingleIndexedIndirect;
+        outResult.instancesSubmitted = submission.indirectDraw.args.instanceCount;
+        outResult.emptyInstanceVertexCost = 0u;
+        ++domainCtx.computeIndirectDrawsSubmitted;
+    } else {
+        if (m_lastRecordedDirect.Capacity() == 0u && !m_lastRecordedDirect.Reserve(1u)) {
+            return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "direct record reserve failed", 78u));
+        }
+        (void)m_lastRecordedDirect.TryPushBack(direct);
+        outResult.drawMode = vfx::compute::ComputeDrawMode::DirectInstanced;
+        outResult.instancesSubmitted = direct.drawInstanceUpperBound;
+        outResult.emptyInstanceVertexCost = direct.emptyInstanceVertexCost;
+        ++domainCtx.computeDirectDrawsSubmitted;
+        domainCtx.computeEmptyInstanceVertexCost += direct.emptyInstanceVertexCost;
+    }
+    if (submission.isTrailStrip) {
+        ++domainCtx.computeTrailDrawsSubmitted;
+    }
+    return Result<void>::Success();
+}
+
 } // namespace nova::runtime2d

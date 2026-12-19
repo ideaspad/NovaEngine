@@ -211,7 +211,7 @@ class Toolchain:
         )
         # Capture the generator implementation as well as the external tools.
         # Neither absolute paths nor the checkout's line ending policy affect it.
-        modules = ("compiler", "cross", "nvsh", "package_v2", "reflection", "request", "toolchain")
+        modules = ("compiler", "container", "cross", "fragments", "nvsh", "package_v2", "reflection", "request", "toolchain")
         self.generator_sha256 = hash_v2([
             [name, digest(Path(__file__).with_name(name + ".py").read_text(encoding="utf-8").encode("utf-8"))]
             for name in modules

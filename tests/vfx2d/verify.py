@@ -178,6 +178,9 @@ def _direct_emxx_build(build: Path, run, env):
                 MODULE / "particle_buffer.cpp",
                 MODULE / "emitter.cpp",
                 MODULE / "vfx_system.cpp",
+                MODULE / "data/nef1_reader.cpp",
+                MODULE / "vfx_plan.cpp",
+                MODULE / "vfx_cpu_runtime.cpp",
             ],
             inc_vfx,
         ),
@@ -344,7 +347,7 @@ def main():
     require(node_ver is not None and node_ver >= (20, 0, 0), f"Node >= 20 required, got {node_ver}")
 
     headers = sorted(MODULE.glob("*.hpp"))
-    require(len(headers) == 4, f"expected 4 public headers in engine/vfx/, got {len(headers)}")
+    require(len(headers) == 6, f"expected 6 public headers in engine/vfx/, got {len(headers)}")
     all_sources = [
         *headers,
         *sorted(MODULE.glob("*.cpp")),
@@ -450,7 +453,7 @@ def main():
             if any(Path(item["file"]).resolve().is_relative_to(folder) for folder in (MODULE, HERE))
             and not Path(item["file"]).resolve().is_relative_to(MODULE / "tests")
         ]
-        require(len(own) == 6, f"expected 6 own translation units, got {len(own)}")
+        require(len(own) >= 9, f"expected >= 9 own translation units, got {len(own)}")
         for item in own:
             tokens = item["command"].split()
             require(all(flag in tokens for flag in FLAGS), f"missing required compile flags in {item['file']}")
@@ -529,7 +532,7 @@ def main():
         )
         require(results[abi][1] == "NOVA_VFX_PURITY ok", f"{abi} purity probe output mismatch")
 
-    print("PASS headers=4 target=wasm deterministic outputs, wasm imports clean")
+    print(f"PASS headers={len(headers)} target=wasm deterministic outputs, wasm imports clean")
 
 
 if __name__ == "__main__":

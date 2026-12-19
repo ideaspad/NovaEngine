@@ -2,6 +2,7 @@
 
 #include "binding/binding.hpp"
 #include "binding/pipeline.hpp"
+#include "device/frame_preflight.hpp"
 #include "device/handles.hpp"
 #include "device/rhi_types.hpp"
 #include "device/surface.hpp"
@@ -40,6 +41,8 @@ struct DeviceDesc {
                                                         const DeviceRequirements& requirements) noexcept;
 [[nodiscard]] Result<void> FormatRequirementMismatch(const RequirementMismatch& mismatch, AllocatorContext allocator,
                                                      String& outDiagnostic) noexcept;
+class IDevice;
+[[nodiscard]] GraphicsCapabilityReport QueryGraphicsCapabilities(const IDevice& device) noexcept;
 
 struct RenderPipelineInfo {
     PipelineLayoutHandle layout{};
@@ -133,6 +136,29 @@ public:
 
     [[nodiscard]] virtual UploadRing& GetUploadRing() noexcept = 0;
     [[nodiscard]] virtual const UploadRing& GetUploadRing() const noexcept = 0;
+
+    // Defaulted virtual hooks (preserve compatibility with non-DeviceBase proxies):
+    // whole-frame preflight handle and ground-truth committed written-range queries.
+    [[nodiscard]] virtual DevicePreflightHandle GetPreflightHandle() noexcept { return {}; }
+    [[nodiscard]] virtual bool IsBufferRangeWritten(BufferHandle /*buffer*/, u64 /*offset*/,
+                                                    u64 /*size*/) const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual Result<void> GetBufferWrittenRanges(BufferHandle /*buffer*/,
+                                                              Array<BufferValidRange>& outRanges) const {
+        outRanges.Clear();
+        return Result<void>::Success();
+    }
+    [[nodiscard]] virtual bool IsTextureSubresourceWritten(TextureHandle /*texture*/, u32 /*mipLevel*/,
+                                                           u32 /*arrayLayer*/,
+                                                           TextureAspect /*aspect*/ = TextureAspect::Color) const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool IsTextureRegionWritten(TextureHandle /*texture*/, u32 /*mipLevel*/, u32 /*arrayLayer*/,
+                                                      TextureAspect /*aspect*/, Origin3D /*origin*/,
+                                                      Extent3D /*extent*/) const noexcept {
+        return false;
+    }
 };
 
 } // namespace nova::rhi

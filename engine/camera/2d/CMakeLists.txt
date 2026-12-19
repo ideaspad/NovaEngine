@@ -4,6 +4,8 @@ add_library(nova_camera_2d STATIC
     ${CMAKE_CURRENT_LIST_DIR}/screen_adapter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/camera2d_controller.cpp
     ${CMAKE_CURRENT_LIST_DIR}/camera2d_system.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/camera2d_director.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/parallax2d.cpp
 )
 target_include_directories(nova_camera_2d PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(nova_camera_2d PUBLIC nova_foundation)

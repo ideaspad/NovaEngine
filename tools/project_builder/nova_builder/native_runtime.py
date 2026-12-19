@@ -64,8 +64,8 @@ def _shader_inputs(package, variables, **options):
         raise ValueError("Metal requires pinned deployment and MSL versions")
     stages = json.loads(raw)["stages"]
     paths = {stage["bundlePath"] for stage in stages}
-    if len(stages) != 4 or len(paths) != 1:
-        raise ValueError("Runtime2D requires one four-stage builtin bundle")
+    if len(stages) < 4 or len(paths) != 1:
+        raise ValueError("Runtime2D requires at least the four builtin stages in one verified NVSH bundle")
     path = safe_join(package, paths.pop(), label="builtin NVSH")
     if not 88 <= path.stat().st_size <= 64 * 1024 * 1024:
         raise ValueError("Invalid native NVSH size")

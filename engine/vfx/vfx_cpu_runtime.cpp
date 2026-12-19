@@ -1,0 +1,1365 @@
+#include "vfx_cpu_runtime.hpp"
+
+#include <math.h>
+#include <utility>
+
+#include "hash/hash.hpp"
+
+namespace nova::vfx {
+
+namespace {
+
+void HashU32(uint64_t& h, uint32_t v) noexcept {
+    for (uint32_t s = 0u; s < 32u; s += 8u) {
+        h ^= static_cast<uint64_t>((v >> s) & 0xFFu);
+        h *= kFnvPrime64;
+    }
+}
+
+void HashU64(uint64_t& h, uint64_t v) noexcept {
+    HashU32(h, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    HashU32(h, static_cast<uint32_t>((v >> 32u) & 0xFFFFFFFFu));
+}
+
+void HashF32(uint64_t& h, float v) noexcept { HashU32(h, CanonicalFloatBits(v)); }
+
+void HashF64(uint64_t& h, double v) noexcept {
+    uint64_t bits = 0u;
+    if (v == 0.0) {
+        v = 0.0;
+    }
+    memcpy(&bits, &v, sizeof(bits));
+    HashU64(h, bits);
+}
+
+[[nodiscard]] bool DeathSnapshotLess(const VfxFrozenDeathSnapshot& a, const VfxFrozenDeathSnapshot& b) noexcept {
+    if (a.instanceId != b.instanceId) {
+        return a.instanceId < b.instanceId;
+    }
+    if (a.parentEmitterId != b.parentEmitterId) {
+        return a.parentEmitterId < b.parentEmitterId;
+    }
+    if (a.parentBirthSeq != b.parentBirthSeq) {
+        return a.parentBirthSeq < b.parentBirthSeq;
+    }
+    return a.triggerOrder < b.triggerOrder;
+}
+
+[[nodiscard]] bool IntersectsClip(const VfxViewportClipRect& clip, Vec2 bMin, Vec2 bMax) noexcept {
+    if (!clip.enabled) {
+        return true;
+    }
+    if (bMax.x < clip.minPoint.x || bMin.x > clip.maxPoint.x || bMax.y < clip.minPoint.y ||
+        bMin.y > clip.maxPoint.y) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] Vec2 ApplySpeedLimit(Vec2 v, float speedLimit) noexcept {
+    if (!(speedLimit > 0.0f)) {
+        return v;
+    }
+    const double speedSq = static_cast<double>(v.x) * static_cast<double>(v.x) +
+                           static_cast<double>(v.y) * static_cast<double>(v.y);
+    const double limSq = static_cast<double>(speedLimit) * static_cast<double>(speedLimit);
+    if (speedSq <= limSq || speedSq <= 0.0) {
+        return v;
+    }
+    const double scale = static_cast<double>(speedLimit) / sqrt(speedSq);
+    return Vec2(static_cast<float>(static_cast<double>(v.x) * scale),
+                static_cast<float>(static_cast<double>(v.y) * scale));
+}
+
+} // namespace
+
+// ============================================================================
+// Deterministic Channel RNG (vfx.md §4.2)
+// ============================================================================
+
+uint32_t VfxChannelRngWords(const uint32_t words[7]) noexcept {
+    uint32_t x = 0x811c9dc5u;
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        x = (x ^ words[i]) * 0x01000193u;
+    }
+    x = (x ^ (x >> 16u)) * 0x7feb352du;
+    x = (x ^ (x >> 15u)) * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+uint32_t VfxChannelRngWord(uint64_t instanceSeed, uint64_t emitterId, uint64_t birthSeq, uint32_t channel) noexcept {
+    const uint32_t words[7] = {
+        static_cast<uint32_t>(instanceSeed & 0xFFFFFFFFu),
+        static_cast<uint32_t>((instanceSeed >> 32u) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(emitterId & 0xFFFFFFFFu),
+        static_cast<uint32_t>((emitterId >> 32u) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(birthSeq & 0xFFFFFFFFu),
+        static_cast<uint32_t>((birthSeq >> 32u) & 0xFFFFFFFFu),
+        channel,
+    };
+    return VfxChannelRngWords(words);
+}
+
+float VfxChannelRngFloat01(uint64_t instanceSeed, uint64_t emitterId, uint64_t birthSeq, uint32_t channel) noexcept {
+    const uint32_t x = VfxChannelRngWord(instanceSeed, emitterId, birthSeq, channel);
+    return static_cast<float>(x >> 8u) / 16777216.0f;
+}
+
+// ============================================================================
+// Rate + Distance Integration Emitter (vfx.md §3.1-3.2)
+// ============================================================================
+
+Result<void> VfxRateDistanceSim::Initialize(AllocatorContext allocator, const VfxRateDistConfig& cfg,
+                                            Vec2 initialAnchor) noexcept {
+    if (!allocator.IsValid() || cfg.stepHz == 0u || cfg.capacity == 0u || cfg.lifetimeNs == 0u ||
+        cfg.ratePerSec < 0.0 || cfg.ratePerUnit < 0.0 || cfg.maxSubstepsPerCall == 0u) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.RateDistSim"), StringView("invalid config"), 0u});
+    }
+    if (!CheckedLifetimeNsToSteps(cfg.lifetimeNs, cfg.stepHz, m_lifetimeSteps)) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.RateDistSim"), StringView("invalid lifetime"), 0u});
+    }
+    m_cfg = cfg;
+    m_particles = Array<VfxRateDistParticle>(allocator);
+    m_scratch = Array<VfxRateDistParticle>(allocator);
+    if (!m_particles.Reserve(cfg.capacity) || !m_scratch.Reserve(cfg.capacity)) {
+        return Result<void>::Failure(
+            Error{ErrorCode::OutOfMemory, StringView("VFX.RateDistSim"), StringView("OOM allocating particles"), 0u});
+    }
+    m_currentStep = 0u;
+    m_simTimeCursor = 0.0;
+    m_dtRemainder = 0.0;
+    m_timeRateRem = 0.0;
+    m_distRateRem = 0.0;
+    m_lastAnchor = initialAnchor;
+    m_nextBirthSeq = 0u;
+    m_droppedSpawns = 0u;
+    m_initialized = true;
+
+    // Handle t=0 bursts on initial sample (step 0)
+    for (uint32_t bi = 0u; bi < m_cfg.burstCount; ++bi) {
+        VfxRateDistBurst& b = m_cfg.bursts[bi];
+        if (!b.fired && b.timeNs == 0u) {
+            b.fired = true;
+            for (uint32_t k = 0u; k < b.count; ++k) {
+                if (m_particles.Size() < m_cfg.capacity) {
+                    VfxRateDistParticle p{};
+                    p.birthSeq = m_nextBirthSeq++;
+                    p.birthStep = 0u;
+                    p.pos = initialAnchor;
+                    p.ageSeconds = 0.0;
+                    (void)m_particles.TryPushBack(p);
+                } else {
+                    ++m_droppedSpawns;
+                }
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+void VfxRateDistanceSim::ResetDistanceAnchor(Vec2 newAnchor) noexcept { m_lastAnchor = newAnchor; }
+
+Vec2 VfxRateDistanceSim::SampleAnchorAt(double t, Span<const VfxAnchorKeyframe> curve,
+                                        bool& outTeleported) const noexcept {
+    outTeleported = false;
+    if (curve.IsEmpty()) {
+        return m_lastAnchor;
+    }
+    if (t <= curve.Data()[0u].localTimeSeconds) {
+        outTeleported = curve.Data()[0u].teleport;
+        return curve.Data()[0u].position;
+    }
+    const size_t last = curve.Size() - 1u;
+    if (t >= curve.Data()[last].localTimeSeconds) {
+        return curve.Data()[last].position;
+    }
+    for (size_t i = 0u; i < last; ++i) {
+        const VfxAnchorKeyframe& a = curve.Data()[i];
+        const VfxAnchorKeyframe& b = curve.Data()[i + 1u];
+        if (t <= b.localTimeSeconds) {
+            if (b.teleport) {
+                outTeleported = true;
+                return (t >= b.localTimeSeconds) ? b.position : a.position;
+            }
+            const double span = b.localTimeSeconds - a.localTimeSeconds;
+            if (!(span > 0.0)) {
+                return b.position;
+            }
+            const double u = (t - a.localTimeSeconds) / span;
+            return Vec2(static_cast<float>(static_cast<double>(a.position.x) +
+                                           (static_cast<double>(b.position.x) - static_cast<double>(a.position.x)) * u),
+                        static_cast<float>(static_cast<double>(a.position.y) +
+                                           (static_cast<double>(b.position.y) - static_cast<double>(a.position.y)) *
+                                               u));
+        }
+    }
+    return curve.Data()[last].position;
+}
+
+void VfxRateDistanceSim::ExecuteSingleStep(double stepStartT, double stepEndT,
+                                           Span<const VfxAnchorKeyframe> curve) noexcept {
+    const uint64_t nextStep = m_currentStep + 1u;
+    const double h = 1.0 / static_cast<double>(m_cfg.stepHz);
+
+    // 1. Age & expire + stable compaction preserving birth order
+    m_scratch.Clear();
+    for (size_t i = 0u; i < m_particles.Size(); ++i) {
+        VfxRateDistParticle p = m_particles.Data()[i];
+        if (nextStep - p.birthStep >= m_lifetimeSteps) {
+            continue; // Expired
+        }
+        p.pos.x += static_cast<float>(static_cast<double>(p.vel.x) * h);
+        p.pos.y += static_cast<float>(static_cast<double>(p.vel.y) * h);
+        p.ageSeconds = static_cast<double>(nextStep - p.birthStep) * h;
+        (void)m_scratch.TryPushBack(p);
+    }
+    m_particles.Clear();
+    for (size_t i = 0u; i < m_scratch.Size(); ++i) {
+        (void)m_particles.TryPushBack(m_scratch.Data()[i]);
+    }
+
+    // 2. Collect normal spawn requests for (stepStartT, stepEndT]
+    // Sources merged in canonical order: (occurrenceTime, sourceOrder: Time=0 < Dist=1 < Burst=2, moduleOrder, ord).
+    struct PendingSpawn {
+        double time = 0.0;
+        uint8_t sourceOrder = 0u;
+        uint32_t moduleOrder = 0u;
+        uint32_t requestOrd = 0u;
+        Vec2 pos{0.0f, 0.0f};
+    };
+    static constexpr uint32_t kMaxStepReq = 256u;
+    FixedArray<PendingSpawn, kMaxStepReq> reqs{};
+    uint32_t reqCount = 0u;
+    uint64_t excessDrops = 0u;
+
+    auto pushReq = [&](double t, uint8_t srcOrd, uint32_t modOrd, uint32_t rOrd, Vec2 pos) noexcept {
+        if (reqCount < kMaxStepReq) {
+            reqs[reqCount++] = PendingSpawn{t, srcOrd, modOrd, rOrd, pos};
+        } else {
+            ++excessDrops;
+        }
+    };
+
+    // Time-rate integral I = ratePerSec * h
+    if (m_cfg.ratePerSec > 0.0) {
+        const double I = m_cfg.ratePerSec * h;
+        const double total = m_timeRateRem + I;
+        const uint64_t N = static_cast<uint64_t>(floor(total + 1e-12));
+        const double oldRem = m_timeRateRem;
+        m_timeRateRem = total - static_cast<double>(N);
+        if (m_timeRateRem < 1e-12) {
+            m_timeRateRem = 0.0;
+        }
+        for (uint64_t k = 1u; k <= N; ++k) {
+            const double frac = (static_cast<double>(k) - oldRem) / I;
+            const double occT = stepStartT + frac * h;
+            bool tp = false;
+            const Vec2 pos = SampleAnchorAt(occT, curve, tp);
+            pushReq(occT, 0u, 0u, static_cast<uint32_t>(k - 1u), pos);
+        }
+    }
+
+    // Distance-rate integral along anchor polyline within (stepStartT, stepEndT]
+    if (m_cfg.ratePerUnit > 0.0) {
+        bool tpEnd = false;
+        const Vec2 endPos = SampleAnchorAt(stepEndT, curve, tpEnd);
+        if (tpEnd) {
+            // Teleport resets anchor without emitting across jump
+            m_lastAnchor = endPos;
+        } else {
+            // Walk subsegments between stepStartT and stepEndT including any interior keyframes
+            double segT0 = stepStartT;
+            Vec2 segP0 = m_lastAnchor;
+            auto processSegment = [&](double t0, Vec2 p0, double t1, Vec2 p1) noexcept {
+                const double dx = static_cast<double>(p1.x) - static_cast<double>(p0.x);
+                const double dy = static_cast<double>(p1.y) - static_cast<double>(p0.y);
+                const double dist = sqrt(dx * dx + dy * dy);
+                if (!(dist > 0.0)) {
+                    return;
+                }
+                const double I = m_cfg.ratePerUnit * dist;
+                const double total = m_distRateRem + I;
+                const uint64_t N = static_cast<uint64_t>(floor(total + 1e-12));
+                const double oldRem = m_distRateRem;
+                m_distRateRem = total - static_cast<double>(N);
+                if (m_distRateRem < 1e-12) {
+                    m_distRateRem = 0.0;
+                }
+                for (uint64_t k = 1u; k <= N; ++k) {
+                    const double frac = (static_cast<double>(k) - oldRem) / I;
+                    const double occT = t0 + frac * (t1 - t0);
+                    const Vec2 pos(static_cast<float>(static_cast<double>(p0.x) + dx * frac),
+                                   static_cast<float>(static_cast<double>(p0.y) + dy * frac));
+                    pushReq(occT, 1u, 0u, static_cast<uint32_t>(k - 1u), pos);
+                }
+            };
+            for (size_t i = 0u; i < curve.Size(); ++i) {
+                const VfxAnchorKeyframe& kf = curve.Data()[i];
+                if (kf.localTimeSeconds > segT0 && kf.localTimeSeconds < stepEndT) {
+                    if (kf.teleport) {
+                        segT0 = kf.localTimeSeconds;
+                        segP0 = kf.position;
+                    } else {
+                        processSegment(segT0, segP0, kf.localTimeSeconds, kf.position);
+                        segT0 = kf.localTimeSeconds;
+                        segP0 = kf.position;
+                    }
+                }
+            }
+            processSegment(segT0, segP0, stepEndT, endPos);
+            m_lastAnchor = endPos;
+        }
+    } else {
+        bool tp = false;
+        m_lastAnchor = SampleAnchorAt(stepEndT, curve, tp);
+    }
+
+    // Due bursts in (stepStartT, stepEndT]
+    for (uint32_t bi = 0u; bi < m_cfg.burstCount; ++bi) {
+        VfxRateDistBurst& b = m_cfg.bursts[bi];
+        if (b.fired) {
+            continue;
+        }
+        uint64_t dueStep = 0u;
+        uint32_t remNs = 0u;
+        if (CheckedTimeNsToDueStep(b.timeNs, m_cfg.stepHz, dueStep, remNs) && dueStep == nextStep) {
+            b.fired = true;
+            const double frac = (remNs != 0u) ? (static_cast<double>(remNs) / 1e9) : 1.0;
+            const double occT = stepStartT + frac * h;
+            bool tp = false;
+            const Vec2 pos = SampleAnchorAt(occT, curve, tp);
+            for (uint32_t k = 0u; k < b.count; ++k) {
+                pushReq(occT, 2u, b.authoredOrder, k, pos);
+            }
+        }
+    }
+
+    // Stable sort pending spawn requests by (time, sourceOrder, moduleOrder, requestOrd)
+    for (uint32_t i = 0u; i < reqCount; ++i) {
+        for (uint32_t j = i + 1u; j < reqCount; ++j) {
+            const PendingSpawn& a = reqs[i];
+            const PendingSpawn& b = reqs[j];
+            const bool timeLess = (b.time + 1e-12) < a.time;
+            const bool timeEq = fabs(b.time - a.time) <= 1e-12;
+            const bool less = timeLess || (timeEq && (b.sourceOrder < a.sourceOrder ||
+                                                      (b.sourceOrder == a.sourceOrder &&
+                                                       (b.moduleOrder < a.moduleOrder ||
+                                                        (b.moduleOrder == a.moduleOrder &&
+                                                         b.requestOrd < a.requestOrd)))));
+            if (less) {
+                const PendingSpawn tmp = reqs[i];
+                reqs[i] = reqs[j];
+                reqs[j] = tmp;
+            }
+        }
+    }
+
+    // Admit up to capacity; full-pool rejects do NOT consume birthSeq!
+    for (uint32_t i = 0u; i < reqCount; ++i) {
+        if (m_particles.Size() < m_cfg.capacity) {
+            VfxRateDistParticle p{};
+            p.birthSeq = m_nextBirthSeq++;
+            p.birthStep = nextStep;
+            p.pos = reqs[i].pos;
+            p.ageSeconds = 0.0;
+            (void)m_particles.TryPushBack(p);
+        } else {
+            ++m_droppedSpawns;
+        }
+    }
+    m_droppedSpawns += excessDrops;
+    m_currentStep = nextStep;
+    m_simTimeCursor = stepEndT;
+}
+
+Result<uint32_t> VfxRateDistanceSim::AdvanceDt(double dtSeconds, Span<const VfxAnchorKeyframe> anchorCurve,
+                                               bool isRedrawOnly) noexcept {
+    if (!m_initialized || isfinite(dtSeconds) == 0 || dtSeconds < 0.0) {
+        return Result<uint32_t>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.RateDistSim"), StringView("invalid dtSeconds"), 0u});
+    }
+    if (isRedrawOnly) {
+        return Result<uint32_t>::Success(0u);
+    }
+
+    const double h = 1.0 / static_cast<double>(m_cfg.stepHz);
+    const double s = m_dtRemainder + dtSeconds;
+    const uint64_t availableSteps = static_cast<uint64_t>(floor((s + 1e-12) / h));
+    const uint32_t runSteps =
+        availableSteps > m_cfg.maxSubstepsPerCall ? m_cfg.maxSubstepsPerCall : static_cast<uint32_t>(availableSteps);
+    const uint64_t remainingBacklog = availableSteps - runSteps;
+    if (remainingBacklog > m_cfg.maxBacklogSteps) {
+        // Preflight rejects entire advance without mutating state!
+        return Result<uint32_t>::Failure(
+            Error{ErrorCode::OutOfCapacity, StringView("VFX.RateDistSim"), StringView("substep backlog exceeded"), 0u});
+    }
+
+    m_dtRemainder = s - static_cast<double>(runSteps) * h;
+    if (m_dtRemainder < 1e-12) {
+        m_dtRemainder = 0.0;
+    }
+
+    for (uint32_t i = 0u; i < runSteps; ++i) {
+        const double t0 = static_cast<double>(m_currentStep) * h;
+        const double t1 = static_cast<double>(m_currentStep + 1u) * h;
+        ExecuteSingleStep(t0, t1, anchorCurve);
+    }
+    return Result<uint32_t>::Success(runSteps);
+}
+
+uint64_t VfxRateDistanceSim::ComputeFingerprint() const noexcept {
+    uint64_t h = kFnvOffsetBasis64;
+    HashU64(h, m_currentStep);
+    HashU64(h, m_nextBirthSeq);
+    HashU64(h, m_droppedSpawns);
+    HashF64(h, m_timeRateRem);
+    HashF64(h, m_distRateRem);
+    HashU32(h, static_cast<uint32_t>(m_particles.Size()));
+    for (size_t i = 0u; i < m_particles.Size(); ++i) {
+        const VfxRateDistParticle& p = m_particles.Data()[i];
+        HashU64(h, p.birthSeq);
+        HashU64(h, p.birthStep);
+        HashF32(h, p.pos.x);
+        HashF32(h, p.pos.y);
+        HashF64(h, p.ageSeconds);
+    }
+    return h;
+}
+
+// ============================================================================
+// NEF1 Deterministic CPU Reference Runtime (P12.c + P12.d)
+// ============================================================================
+
+Result<void> VfxCpuEffectInstance::CloneNodeStates(const Array<NodeState>& src, Array<NodeState>& dst) noexcept {
+    dst = Array<NodeState>(m_allocator);
+    if (!dst.Reserve(src.Size())) {
+        return Result<void>::Failure(
+            Error{ErrorCode::OutOfMemory, StringView("VFX.CpuRef"), StringView("OOM cloning node states"), 0u});
+    }
+    for (size_t i = 0u; i < src.Size(); ++i) {
+        const NodeState& s = src.Data()[i];
+        NodeState c;
+        c.particles = Array<VfxCpuParticle>(m_allocator);
+        c.writeScratch = Array<VfxCpuParticle>(m_allocator);
+        c.trail = Array<VfxTrailPointCpu>(m_allocator);
+        c.trailScratch = Array<VfxTrailPointCpu>(m_allocator);
+        if ((s.particles.Capacity() > 0u &&
+             (!c.particles.Reserve(s.particles.Capacity()) || !c.writeScratch.Reserve(s.particles.Capacity()))) ||
+            (s.trail.Capacity() > 0u &&
+             (!c.trail.Reserve(s.trail.Capacity()) || !c.trailScratch.Reserve(s.trail.Capacity())))) {
+            return Result<void>::Failure(
+                Error{ErrorCode::OutOfMemory, StringView("VFX.CpuRef"), StringView("OOM cloning node arrays"), 0u});
+        }
+        for (size_t k = 0u; k < s.particles.Size(); ++k) {
+            (void)c.particles.TryPushBack(s.particles.Data()[k]);
+        }
+        for (size_t k = 0u; k < s.trail.Size(); ++k) {
+            (void)c.trail.TryPushBack(s.trail.Data()[k]);
+        }
+        c.burstFired = s.burstFired;
+        c.lifetimeSteps = s.lifetimeSteps;
+        c.historyLifetimeSteps = s.historyLifetimeSteps;
+        c.historyRow = s.historyRow;
+        c.nextBirthSeq = s.nextBirthSeq;
+        c.acceptedTotal = s.acceptedTotal;
+        c.droppedTotal = s.droppedTotal;
+        (void)dst.TryPushBack(std::move(c));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const Nef1Plan& plan, uint64_t worldKey,
+                                              uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                              const VfxInjectedCapabilities& caps, Vec2 initialAnchor,
+                                              uint32_t recoveryLogCapacity) noexcept {
+    if (!allocator.IsValid() || !plan.IsValid() || worldKey == 0u || instanceId == 0u || playGeneration == 0u) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("invalid initialization args"), 0u});
+    }
+
+    const VfxPlanSelectionResult sel = SelectExecutionPlan(plan, requestedMode, caps);
+    if (!sel.supported) {
+        return Result<void>::Failure(
+            Error{sel.errorCode, StringView("VFX.PlanSelect"),
+                  StringView(CapabilityDiagnosticName(sel.diagnostic)), sel.firstFailedGroupRow});
+    }
+
+    m_allocator = allocator;
+    m_plan = &plan;
+    m_worldKey = worldKey;
+    m_instanceId = instanceId;
+    m_playGeneration = playGeneration;
+    m_deviceEpoch = 1u;
+    m_requestedMode = requestedMode;
+    m_selection = sel;
+    m_currentStep = 0u;
+    m_advanceSeq = 0u;
+    m_prevAnchor = initialAnchor;
+    m_currentAnchor = initialAnchor;
+    m_emitting = true;
+    m_cascadeStats = VfxCpuCascadeStats{};
+
+    m_drain.Initialize(worldKey, instanceId, playGeneration, static_cast<uint32_t>(plan.Groups().Size()));
+
+    if (recoveryLogCapacity > 0u) {
+        Result<void> logRes = m_recoveryLog.Initialize(allocator, recoveryLogCapacity, plan.Header().defaultSeed, 1u);
+        if (logRes.IsErr()) {
+            return logRes;
+        }
+    } else {
+        m_recoveryLog.Reset();
+    }
+
+    const Span<const Nef1NodeRow> nodes = plan.Nodes();
+    m_nodes = Array<NodeState>(allocator);
+    m_lastDeathSnapshots = Array<VfxFrozenDeathSnapshot>(allocator);
+    m_stepDeathQueue = Array<VfxFrozenDeathSnapshot>(allocator);
+    if (!m_nodes.Reserve(nodes.Size()) || !m_lastDeathSnapshots.Reserve(kNef1MaxParentEventsPerStep) ||
+        !m_stepDeathQueue.Reserve(kNef1MaxParentEventsPerStep)) {
+        return Result<void>::Failure(
+            Error{ErrorCode::OutOfMemory, StringView("VFX.CpuRef"), StringView("OOM allocating runtime pools"), 0u});
+    }
+
+    for (size_t i = 0u; i < nodes.Size(); ++i) {
+        const Nef1NodeRow& nr = nodes.Data()[i];
+        NodeState ns;
+        ns.particles = Array<VfxCpuParticle>(allocator);
+        ns.writeScratch = Array<VfxCpuParticle>(allocator);
+        ns.trail = Array<VfxTrailPointCpu>(allocator);
+        ns.trailScratch = Array<VfxTrailPointCpu>(allocator);
+        if (!ns.particles.Reserve(nr.maxParticles) || !ns.writeScratch.Reserve(nr.maxParticles)) {
+            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.CpuRef"),
+                                               StringView("OOM reserving node particle pool"),
+                                               static_cast<uint32_t>(i)});
+        }
+        (void)CheckedLifetimeNsToSteps(nr.lifetimeNs, plan.Header().stepHz, ns.lifetimeSteps);
+
+        // Find optional trail history config for this node
+        ns.historyRow = -1;
+        for (uint32_t oi = 0u; oi < nr.outputs.count; ++oi) {
+            const Nef1OutputRow& o = plan.Outputs().Data()[nr.outputs.first + oi];
+            if (o.kind == static_cast<uint8_t>(Nef1OutputKind::Trail) && o.historyRow >= 0) {
+                ns.historyRow = o.historyRow;
+                const Nef1HistoryRow& hr = plan.Histories().Data()[static_cast<uint32_t>(o.historyRow)];
+                (void)CheckedLifetimeNsToSteps(hr.lifetimeNs, plan.Header().stepHz, ns.historyLifetimeSteps);
+                if (!ns.trail.Reserve(hr.capacity) || !ns.trailScratch.Reserve(hr.capacity)) {
+                    return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.CpuRef"),
+                                                       StringView("OOM reserving trail history"),
+                                                       static_cast<uint32_t>(i)});
+                }
+                break;
+            }
+        }
+        (void)m_nodes.TryPushBack(std::move(ns));
+    }
+
+    ExecuteInitialStep0(plan, initialAnchor);
+    if (m_recoveryLog.Capacity() > 0u) {
+        VfxAnchorSample s0{};
+        s0.step = 0u;
+        s0.position = initialAnchor;
+        (void)m_recoveryLog.TryRecordSample(s0);
+        m_recoveryLog.SetLastAcceptedCommit(0u, 0u);
+    }
+
+    m_initialized = true;
+    return Result<void>::Success();
+}
+
+void VfxCpuEffectInstance::ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor) noexcept {
+    const Span<const Nef1NodeRow> nodes = plan.Nodes();
+    const Span<const Nef1BurstRow> bursts = plan.Bursts();
+
+    for (uint32_t nIdx = 0u; nIdx < nodes.Size(); ++nIdx) {
+        const Nef1NodeRow& nr = nodes.Data()[nIdx];
+        NodeState& ns = m_nodes.Data()[nIdx];
+        for (uint32_t bi = 0u; bi < nr.bursts.count; ++bi) {
+            const Nef1BurstRow& b = bursts.Data()[nr.bursts.first + bi];
+            if (b.firstTimeNs == 0u && !ns.burstFired[bi]) {
+                ns.burstFired[bi] = true;
+                for (uint32_t k = 0u; k < b.count; ++k) {
+                    if (ns.particles.Size() < nr.maxParticles) {
+                        VfxCpuParticle p{};
+                        p.birthSeq = ns.nextBirthSeq++;
+                        p.birthStep = 0u;
+                        p.lifetimeSteps = ns.lifetimeSteps;
+                        p.pos = (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? Vec2(0.0f, 0.0f) : anchor;
+                        p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY), nr.speedLimit);
+                        p.size = Vec2(nr.sizeX, nr.sizeY);
+                        p.rotationRad = 0.0f;
+                        p.angularVelocity = nr.angularVelocity;
+                        p.alphaMultiplier = plan.EvaluateNodeAlpha(nIdx, 0.0f);
+                        p.cascadeDepth = 0u;
+                        (void)ns.particles.TryPushBack(p);
+                        ++ns.acceptedTotal;
+
+                        // Initial trail sample at birth step 0
+                        if (ns.historyRow >= 0) {
+                            const Nef1HistoryRow& hr = plan.Histories().Data()[static_cast<uint32_t>(ns.historyRow)];
+                            VfxTrailPointCpu tp{};
+                            tp.worldPos =
+                                (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? (anchor + p.pos) : p.pos;
+                            tp.width = hr.width;
+                            tp.birthStep = 0u;
+                            tp.normalizedAge = 0.0f;
+                            if (ns.trail.Size() < hr.capacity) {
+                                (void)ns.trail.TryPushBack(tp);
+                            }
+                        }
+                    } else {
+                        ++ns.droppedTotal;
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool VfxCpuEffectInstance::IsGroupDrained(const Nef1Plan& plan, uint32_t groupRow) const noexcept {
+    const Span<const Nef1NodeRow> nodes = plan.Nodes();
+    for (uint32_t i = 0u; i < nodes.Size(); ++i) {
+        const Nef1NodeRow& nr = nodes.Data()[i];
+        if (nr.groupRow != groupRow) {
+            continue;
+        }
+        const NodeState& ns = m_nodes.Data()[i];
+        if (!ns.particles.IsEmpty() || !ns.trail.IsEmpty()) {
+            return false;
+        }
+        if (m_emitting) {
+            for (uint32_t bi = 0u; bi < nr.bursts.count; ++bi) {
+                if (!ns.burstFired[bi]) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevAnchor, Vec2 nextAnchor,
+                                                uint32_t shardCount, bool suppressNotifications) noexcept {
+    const uint64_t nextStep = m_currentStep + 1u;
+    const double h = 1.0 / static_cast<double>(plan.Header().stepHz);
+    const Span<const Nef1NodeRow> nodes = plan.Nodes();
+    const Span<const Nef1BurstRow> bursts = plan.Bursts();
+    const Span<const Nef1DeathEdgeRow> edges = plan.DeathEdges();
+
+    if (shardCount == 0u) {
+        shardCount = 1u;
+    }
+
+    m_stepDeathQueue.Clear();
+    m_lastDeathSnapshots.Clear();
+
+    // ========================================================================
+    // Phase 1 & 2: Age, Freeze Death Snapshots BEFORE Recycle, Stable Compaction
+    // Supports sharded execution (1..N shards) with exclusive prefix sum preserving
+    // identical birth order!
+    // ========================================================================
+    for (uint32_t nIdx = 0u; nIdx < nodes.Size(); ++nIdx) {
+        const Nef1NodeRow& nr = nodes.Data()[nIdx];
+        NodeState& ns = m_nodes.Data()[nIdx];
+        const uint32_t aliveBefore = static_cast<uint32_t>(ns.particles.Size());
+        const bool isParentOfChild = (nr.dataNeeds & Nef1Need_ParentDeathSnapshot) != 0u;
+
+        ns.writeScratch.Clear();
+        if (aliveBefore > 0u) {
+            const uint32_t effShards = shardCount < aliveBefore ? shardCount : aliveBefore;
+            const uint32_t chunk = (aliveBefore + effShards - 1u) / effShards;
+
+            // Process shards in canonical shard index order (0..effShards-1)
+            for (uint32_t sh = 0u; sh < effShards; ++sh) {
+                const uint32_t begin = sh * chunk;
+                uint32_t end = begin + chunk;
+                if (end > aliveBefore) {
+                    end = aliveBefore;
+                }
+                for (uint32_t pIdx = begin; pIdx < end; ++pIdx) {
+                    VfxCpuParticle p = ns.particles.Data()[pIdx];
+                    const uint64_t ageSteps = nextStep - p.birthStep;
+                    if (ageSteps >= p.lifetimeSteps) {
+                        // FREEZE last alive posture BEFORE slot recycling!
+                        if (isParentOfChild) {
+                            ++m_cascadeStats.deathEventsCaptured;
+                            if (p.cascadeDepth >= kNef1MaxCascadeDepth) {
+                                ++m_cascadeStats.droppedDepthCap;
+                            } else if (m_stepDeathQueue.Size() >= kNef1MaxParentEventsPerStep) {
+                                ++m_cascadeStats.droppedQueueCap;
+                            } else {
+                                VfxFrozenDeathSnapshot snap{};
+                                snap.instanceId = m_instanceId;
+                                snap.parentEmitterId = nr.emitterId;
+                                snap.parentNodeRow = static_cast<uint16_t>(nIdx);
+                                snap.parentBirthSeq = p.birthSeq;
+                                snap.triggerOrder = pIdx;
+                                snap.lastAlivePos = (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local))
+                                                        ? (prevAnchor + p.pos)
+                                                        : p.pos;
+                                snap.lastAliveVel = p.vel;
+                                snap.lastAliveColor = 0xFFFFFFFFu;
+                                snap.parentDepth = p.cascadeDepth;
+                                (void)m_stepDeathQueue.TryPushBack(snap);
+                                (void)m_lastDeathSnapshots.TryPushBack(snap);
+                            }
+                        }
+                        continue; // Dead -> not copied into writeScratch
+                    }
+
+                    // Alive -> integrate motion (semi-implicit v1 = limit(v0), p1 = p0 + v1 * h)
+                    p.vel = ApplySpeedLimit(p.vel, nr.speedLimit);
+                    p.pos.x = static_cast<float>(static_cast<double>(p.pos.x) + static_cast<double>(p.vel.x) * h);
+                    p.pos.y = static_cast<float>(static_cast<double>(p.pos.y) + static_cast<double>(p.vel.y) * h);
+                    // Exact rational angle & normalized age from integer step delta!
+                    const double ageSec = static_cast<double>(ageSteps) * h;
+                    p.rotationRad = static_cast<float>(static_cast<double>(p.angularVelocity) * ageSec);
+                    const float u = static_cast<float>(static_cast<double>(ageSteps) /
+                                                       static_cast<double>(p.lifetimeSteps));
+                    p.alphaMultiplier = plan.EvaluateNodeAlpha(nIdx, u);
+                    (void)ns.writeScratch.TryPushBack(p);
+                }
+            }
+        }
+
+        // Swap compacted survivors back into particles (preserves exact birth order!)
+        ns.particles.Clear();
+        for (size_t k = 0u; k < ns.writeScratch.Size(); ++k) {
+            (void)ns.particles.TryPushBack(ns.writeScratch.Data()[k]);
+        }
+    }
+
+    // ========================================================================
+    // Phase 3: Normal Spawns (Bursts due on nextStep)
+    // Interpolates anchor at exact intra-step fraction; newborns enter with age 0 (NOT integrated!).
+    // ========================================================================
+    if (m_emitting) {
+        for (uint32_t nIdx = 0u; nIdx < nodes.Size(); ++nIdx) {
+            const Nef1NodeRow& nr = nodes.Data()[nIdx];
+            NodeState& ns = m_nodes.Data()[nIdx];
+            for (uint32_t bi = 0u; bi < nr.bursts.count; ++bi) {
+                if (ns.burstFired[bi]) {
+                    continue;
+                }
+                const Nef1BurstRow& b = bursts.Data()[nr.bursts.first + bi];
+                uint64_t dueStep = 0u;
+                uint32_t remNs = 0u;
+                if (CheckedTimeNsToDueStep(b.firstTimeNs, plan.Header().stepHz, dueStep, remNs) &&
+                    dueStep == nextStep) {
+                    ns.burstFired[bi] = true;
+                    const double frac = (remNs != 0u) ? (static_cast<double>(remNs) / 1e9) : 1.0;
+                    const Vec2 interpAnchor(
+                        static_cast<float>(static_cast<double>(prevAnchor.x) +
+                                           (static_cast<double>(nextAnchor.x) - static_cast<double>(prevAnchor.x)) *
+                                               frac),
+                        static_cast<float>(static_cast<double>(prevAnchor.y) +
+                                           (static_cast<double>(nextAnchor.y) - static_cast<double>(prevAnchor.y)) *
+                                               frac));
+                    for (uint32_t k = 0u; k < b.count; ++k) {
+                        if (ns.particles.Size() < nr.maxParticles) {
+                            VfxCpuParticle p{};
+                            p.birthSeq = ns.nextBirthSeq++;
+                            p.birthStep = nextStep;
+                            p.lifetimeSteps = ns.lifetimeSteps;
+                            p.pos = (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? Vec2(0.0f, 0.0f)
+                                                                                             : interpAnchor;
+                            p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY), nr.speedLimit);
+                            p.size = Vec2(nr.sizeX, nr.sizeY);
+                            p.rotationRad = 0.0f;
+                            p.angularVelocity = nr.angularVelocity;
+                            p.alphaMultiplier = plan.EvaluateNodeAlpha(nIdx, 0.0f);
+                            p.cascadeDepth = 0u;
+                            (void)ns.particles.TryPushBack(p);
+                            ++ns.acceptedTotal;
+                        } else {
+                            // Full pool: reject WITHOUT consuming nextBirthSeq!
+                            ++ns.droppedTotal;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // Phase 4: Bounded Cascade Spawns from Frozen Death Snapshots
+    // Canonical sort: (instanceId, parentEmitterId, parentBirthSeq, triggerOrder).
+    // Child enters with age 0 at step end (NOT integrated on birth step!).
+    // ========================================================================
+    for (size_t i = 0u; i < m_stepDeathQueue.Size(); ++i) {
+        for (size_t j = i + 1u; j < m_stepDeathQueue.Size(); ++j) {
+            if (DeathSnapshotLess(m_stepDeathQueue.Data()[j], m_stepDeathQueue.Data()[i])) {
+                const VfxFrozenDeathSnapshot tmp = m_stepDeathQueue.Data()[i];
+                m_stepDeathQueue.Data()[i] = m_stepDeathQueue.Data()[j];
+                m_stepDeathQueue.Data()[j] = tmp;
+            }
+        }
+    }
+
+    for (size_t di = 0u; di < m_stepDeathQueue.Size(); ++di) {
+        const VfxFrozenDeathSnapshot& snap = m_stepDeathQueue.Data()[di];
+        ++m_cascadeStats.deathEventsConsumed;
+        for (size_t ei = 0u; ei < edges.Size(); ++ei) {
+            const Nef1DeathEdgeRow& edge = edges.Data()[ei];
+            if (edge.parentNodeRow != snap.parentNodeRow) {
+                continue;
+            }
+            const uint32_t childRow = edge.childNodeRow;
+            const Nef1NodeRow& cnr = nodes.Data()[childRow];
+            NodeState& cns = m_nodes.Data()[childRow];
+            const Vec2 inheritedVel(
+                static_cast<float>(static_cast<double>(cnr.velX) +
+                                   static_cast<double>(edge.inheritVelocity) * static_cast<double>(snap.lastAliveVel.x)),
+                static_cast<float>(static_cast<double>(cnr.velY) +
+                                   static_cast<double>(edge.inheritVelocity) *
+                                       static_cast<double>(snap.lastAliveVel.y)));
+            const Vec2 childVel = ApplySpeedLimit(inheritedVel, cnr.speedLimit);
+            for (uint32_t k = 0u; k < edge.childCount; ++k) {
+                if (cns.particles.Size() < cnr.maxParticles) {
+                    VfxCpuParticle cp{};
+                    cp.birthSeq = cns.nextBirthSeq++;
+                    cp.birthStep = nextStep;
+                    cp.lifetimeSteps = cns.lifetimeSteps;
+                    cp.pos = snap.lastAlivePos;
+                    cp.vel = childVel;
+                    cp.size = Vec2(cnr.sizeX, cnr.sizeY);
+                    cp.rotationRad = 0.0f;
+                    cp.angularVelocity = cnr.angularVelocity;
+                    cp.alphaMultiplier = plan.EvaluateNodeAlpha(childRow, 0.0f);
+                    cp.cascadeDepth = static_cast<uint8_t>(snap.parentDepth + 1u);
+                    (void)cns.particles.TryPushBack(cp);
+                    ++cns.acceptedTotal;
+                } else {
+                    ++cns.droppedTotal;
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // Phase 5: Trail History Expiry & Distance Sampling (preserves keepTail!)
+    // ========================================================================
+    for (uint32_t nIdx = 0u; nIdx < nodes.Size(); ++nIdx) {
+        NodeState& ns = m_nodes.Data()[nIdx];
+        if (ns.historyRow < 0) {
+            continue;
+        }
+        const Nef1NodeRow& nr = nodes.Data()[nIdx];
+        const Nef1HistoryRow& hr = plan.Histories().Data()[static_cast<uint32_t>(ns.historyRow)];
+        const bool keepTail = (hr.flags & Nef1HistoryFlag_KeepTail) != 0u;
+
+        ns.trailScratch.Clear();
+        if (!ns.particles.IsEmpty() || keepTail) {
+            for (size_t ti = 0u; ti < ns.trail.Size(); ++ti) {
+                VfxTrailPointCpu tp = ns.trail.Data()[ti];
+                const uint64_t ptAgeSteps = nextStep - tp.birthStep;
+                if (ptAgeSteps >= ns.historyLifetimeSteps) {
+                    continue; // Expired
+                }
+                tp.normalizedAge = static_cast<float>(static_cast<double>(ptAgeSteps) /
+                                                      static_cast<double>(ns.historyLifetimeSteps));
+                (void)ns.trailScratch.TryPushBack(tp);
+            }
+        }
+        ns.trail.Clear();
+        for (size_t ti = 0u; ti < ns.trailScratch.Size(); ++ti) {
+            (void)ns.trail.TryPushBack(ns.trailScratch.Data()[ti]);
+        }
+
+        // Append new trail sample from live source particle if distance >= spacing
+        if (!ns.particles.IsEmpty()) {
+            const VfxCpuParticle& srcP = ns.particles.Data()[0u];
+            const Vec2 headWorld =
+                (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? (nextAnchor + srcP.pos) : srcP.pos;
+            bool shouldAppend = ns.trail.IsEmpty();
+            if (!shouldAppend) {
+                const Vec2 prevPos = ns.trail.Data()[ns.trail.Size() - 1u].worldPos;
+                const double dx = static_cast<double>(headWorld.x) - static_cast<double>(prevPos.x);
+                const double dy = static_cast<double>(headWorld.y) - static_cast<double>(prevPos.y);
+                const double dist = sqrt(dx * dx + dy * dy);
+                if (dist + 1e-6 >= static_cast<double>(hr.spacing)) {
+                    shouldAppend = true;
+                }
+            }
+            if (shouldAppend) {
+                if (ns.trail.Size() >= hr.capacity) {
+                    // Evict oldest point (shift left to preserve chronological order)
+                    for (size_t k = 1u; k < ns.trail.Size(); ++k) {
+                        ns.trail.Data()[k - 1u] = ns.trail.Data()[k];
+                    }
+                    ns.trail.PopBack();
+                }
+                VfxTrailPointCpu tp{};
+                tp.worldPos = headWorld;
+                tp.width = hr.width;
+                tp.birthStep = nextStep;
+                tp.normalizedAge = 0.0f;
+                (void)ns.trail.TryPushBack(tp);
+            }
+        }
+    }
+
+    m_prevAnchor = prevAnchor;
+    m_currentAnchor = nextAnchor;
+    m_currentStep = nextStep;
+
+    // ========================================================================
+    // Phase 6: Per-Group Drain Latch Check (exact step latch!)
+    // ========================================================================
+    const uint32_t gCount = static_cast<uint32_t>(plan.Groups().Size());
+    for (uint32_t g = 0u; g < gCount; ++g) {
+        if (IsGroupDrained(plan, g)) {
+            m_drain.LatchGroupDrained(g, m_currentStep);
+            if (!suppressNotifications && !m_drain.canceled) {
+                (void)m_drain.TryEnqueueReceipt(g, m_advanceSeq + 1u, VfxDrainLatchState::kReceiptRingCap);
+            }
+        }
+    }
+}
+
+Result<void> VfxCpuEffectInstance::AdvanceSteps(uint32_t substeps, Span<const Vec2> stepAnchors, uint32_t shardCount,
+                                                bool suppressNotifications, bool injectFailLastGroup) noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    if (!stepAnchors.IsEmpty() && stepAnchors.Size() < substeps) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("insufficient stepAnchors"), 0u});
+    }
+    for (size_t i = 0u; i < stepAnchors.Size(); ++i) {
+        if (!IsFiniteFloat(stepAnchors.Data()[i].x) || !IsFiniteFloat(stepAnchors.Data()[i].y)) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("non-finite stepAnchor"), 0u});
+        }
+    }
+
+    // 0 substeps: strict no-op (no RNG, no emission, no state change).
+    if (substeps == 0u) {
+        return Result<void>::Success();
+    }
+
+    // Atomic candidate execution: snapshot before multi-step/mixed-group work so failure publishes ZERO partial state!
+    if (injectFailLastGroup) {
+        // Save full state, run candidate, fail on last group before publish, restore state cleanly!
+        Array<NodeState> backupNodes;
+        Result<void> cloneRes = CloneNodeStates(m_nodes, backupNodes);
+        if (cloneRes.IsErr()) {
+            return cloneRes;
+        }
+        const uint64_t savedStep = m_currentStep;
+        const uint64_t savedAdvance = m_advanceSeq;
+        const Vec2 savedPrev = m_prevAnchor;
+        const Vec2 savedCur = m_currentAnchor;
+        const bool savedEmit = m_emitting;
+        const VfxCpuCascadeStats savedStats = m_cascadeStats;
+        const VfxDrainLatchState savedDrain = m_drain;
+
+        for (uint32_t s = 0u; s < substeps; ++s) {
+            const Vec2 nextA = stepAnchors.IsEmpty() ? m_currentAnchor : stepAnchors.Data()[s];
+            ExecuteSingleSubstep(*m_plan, m_currentAnchor, nextA, shardCount, true);
+        }
+
+        // Last group failed -> roll back completely! Zero partial publication!
+        m_nodes = std::move(backupNodes);
+        m_currentStep = savedStep;
+        m_advanceSeq = savedAdvance;
+        m_prevAnchor = savedPrev;
+        m_currentAnchor = savedCur;
+        m_emitting = savedEmit;
+        m_cascadeStats = savedStats;
+        m_drain = savedDrain;
+        m_lastDeathSnapshots.Clear();
+        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"),
+                                           StringView("last group failed pre-publish; rolled back atomically"),
+                                           static_cast<uint32_t>(m_plan->Groups().Size() - 1u)});
+    }
+
+    for (uint32_t s = 0u; s < substeps; ++s) {
+        const Vec2 prevA = m_currentAnchor;
+        const Vec2 nextA = stepAnchors.IsEmpty() ? m_currentAnchor : stepAnchors.Data()[s];
+        ExecuteSingleSubstep(*m_plan, prevA, nextA, shardCount, suppressNotifications);
+        if (m_recoveryLog.Capacity() > 0u) {
+            VfxAnchorSample sample{};
+            sample.step = m_currentStep;
+            sample.position = nextA;
+            (void)m_recoveryLog.TryRecordSample(sample);
+        }
+    }
+    ++m_advanceSeq;
+    if (m_recoveryLog.Capacity() > 0u) {
+        m_recoveryLog.SetLastAcceptedCommit(m_advanceSeq, m_currentStep);
+    }
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::Prewarm(uint32_t steps, Span<const Vec2> stepAnchors,
+                                           uint32_t maxPrewarmBudget) noexcept {
+    if (steps > maxPrewarmBudget) {
+        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.CpuRef"),
+                                           StringView("prewarm steps exceed budget"), steps});
+    }
+    return AdvanceSteps(steps, stepAnchors, 1u, true, false);
+}
+
+VfxStepCommandBatchResult VfxCpuEffectInstance::ApplyCommandBatch(Span<const VfxStepCommand> commands) noexcept {
+    VfxStepCommandBatchResult res{};
+    if (!m_initialized) {
+        res.ok = false;
+        res.errorCode = ErrorCode::InvalidState;
+        res.firstErrorIndex = 0u;
+        return res;
+    }
+    // Preflight pass: validate ALL commands before mutating any state!
+    // 64 legal commands; 65th (index 64) atomically fails the whole step!
+    if (commands.Size() > kNef1MaxScriptCommandsPerStep) {
+        res.ok = false;
+        res.errorCode = ErrorCode::OutOfCapacity;
+        res.firstErrorIndex = kNef1MaxScriptCommandsPerStep;
+        res.committedCount = 0u;
+        return res;
+    }
+    for (size_t i = 0u; i < commands.Size(); ++i) {
+        const VfxStepCommand& cmd = commands.Data()[i];
+        if (cmd.kind == VfxStepCmdKind::None || cmd.worldKey != m_worldKey || cmd.instanceId != m_instanceId ||
+            cmd.playGeneration != m_playGeneration || !IsFiniteFloat(cmd.position.x) ||
+            !IsFiniteFloat(cmd.position.y) || !IsFiniteFloat(cmd.rotation) || !IsFiniteFloat(cmd.scale.x) ||
+            !IsFiniteFloat(cmd.scale.y)) {
+            res.ok = false;
+            res.errorCode = ErrorCode::InvalidArgument;
+            res.firstErrorIndex = static_cast<uint32_t>(i);
+            res.committedCount = 0u;
+            return res;
+        }
+    }
+    // Commit pass (guaranteed infallible after preflight)
+    for (size_t i = 0u; i < commands.Size(); ++i) {
+        const VfxStepCommand& cmd = commands.Data()[i];
+        switch (cmd.kind) {
+            case VfxStepCmdKind::SetAnchor:
+                m_currentAnchor = cmd.position;
+                break;
+            case VfxStepCmdKind::StopEmission:
+                StopEmission();
+                break;
+            case VfxStepCmdKind::Cancel:
+                Cancel();
+                break;
+            case VfxStepCmdKind::Spawn:
+            case VfxStepCmdKind::ManualEmit:
+            case VfxStepCmdKind::None:
+                break;
+        }
+    }
+    res.ok = true;
+    res.errorCode = ErrorCode::Ok;
+    res.committedCount = static_cast<uint32_t>(commands.Size());
+    return res;
+}
+
+Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t targetVersion, uint64_t deviceEpoch,
+                                                   const VfxViewportClipRect& clip, bool deviceLost,
+                                                   VfxCpuExtractionOutput& out) const noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    out.Clear();
+    out.viewportId = viewportId;
+    out.observedStep = m_currentStep;
+
+    const Span<const Nef1NodeRow> nodes = m_plan->Nodes();
+    const Span<const Nef1OutputRow> outputs = m_plan->Outputs();
+    const Span<const Nef1VariantRow> variants = m_plan->Variants();
+
+    for (uint32_t oIdx = 0u; oIdx < outputs.Size(); ++oIdx) {
+        const Nef1OutputRow& o = outputs.Data()[oIdx];
+        const Nef1NodeRow& nr = nodes.Data()[o.nodeRow];
+        const NodeState& ns = m_nodes.Data()[o.nodeRow];
+
+        VfxOutputExtractionView view{};
+        view.key.worldKey = m_worldKey;
+        view.key.instanceId = m_instanceId;
+        view.key.playGeneration = m_playGeneration;
+        view.key.groupRow = nr.groupRow;
+        view.key.nodeRow = o.nodeRow;
+        view.key.outputRow = static_cast<uint16_t>(oIdx);
+        view.key.viewportId = viewportId;
+        view.key.targetVersion = targetVersion;
+        view.key.localOrder = o.localOrder;
+        view.key.deviceEpoch = deviceEpoch;
+        view.key.leaseId = m_instanceId;
+        view.sourcePath = m_selection.groups[nr.groupRow].selectedPath;
+        view.materialDepRow = o.materialDepRow;
+        view.textureDepRow = o.textureDepRow;
+
+        // Attach CPU variant layout digest if present
+        for (uint32_t vi = 0u; vi < o.variants.count; ++vi) {
+            const Nef1VariantRow& vr = variants.Data()[o.variants.first + vi];
+            if (vr.pathBit == Nef1Path_Cpu) {
+                view.key.layoutDigest = vr.variantDigest;
+                break;
+            }
+        }
+
+        if (deviceLost) {
+            view.kind = VfxOutputViewKind::Empty;
+            view.emptyReason = VfxEmptyViewReason::DeviceLost;
+            if (!out.views.TryPushBack(view)) {
+                return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.Extract"),
+                                                   StringView("out.views capacity exceeded"), oIdx});
+            }
+            continue;
+        }
+
+        if (o.kind == static_cast<uint8_t>(Nef1OutputKind::Quad)) {
+            if (ns.particles.IsEmpty()) {
+                view.kind = VfxOutputViewKind::Empty;
+                view.emptyReason = m_drain.groups[nr.groupRow].latched ? VfxEmptyViewReason::InstanceDrained
+                                                                       : VfxEmptyViewReason::ZeroAliveParticles;
+            } else {
+                const uint32_t firstQuad = static_cast<uint32_t>(out.quads.Size());
+                uint32_t added = 0u;
+                Vec2 bMin(1e30f, 1e30f);
+                Vec2 bMax(-1e30f, -1e30f);
+
+                for (size_t pi = 0u; pi < ns.particles.Size(); ++pi) {
+                    const VfxCpuParticle& p = ns.particles.Data()[pi];
+                    const Vec2 worldPos =
+                        (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? (m_currentAnchor + p.pos) : p.pos;
+                    const float halfW = p.size.x * 0.5f;
+                    const float halfH = p.size.y * 0.5f;
+                    const Vec2 pMin(worldPos.x - halfW, worldPos.y - halfH);
+                    const Vec2 pMax(worldPos.x + halfW, worldPos.y + halfH);
+                    if (!IntersectsClip(clip, pMin, pMax)) {
+                        continue;
+                    }
+                    VfxQuadInstanceCpu q{};
+                    q.birthSeq = p.birthSeq;
+                    q.worldPos = worldPos;
+                    q.size = p.size;
+                    q.rotationRad = p.rotationRad;
+                    q.alphaMultiplier = p.alphaMultiplier;
+                    q.normalizedAge = (p.lifetimeSteps > 0u)
+                                          ? static_cast<float>(static_cast<double>(m_currentStep - p.birthStep) /
+                                                               static_cast<double>(p.lifetimeSteps))
+                                          : 1.0f;
+                    q.straightRgba = ScaleAlphaRGBA8(0xFFFFFFFFu, p.alphaMultiplier);
+                    q.localOrder = o.localOrder;
+                    if (!out.quads.TryPushBack(q)) {
+                        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.Extract"),
+                                                           StringView("out.quads capacity exceeded"), oIdx});
+                    }
+                    if (pMin.x < bMin.x) bMin.x = pMin.x;
+                    if (pMin.y < bMin.y) bMin.y = pMin.y;
+                    if (pMax.x > bMax.x) bMax.x = pMax.x;
+                    if (pMax.y > bMax.y) bMax.y = pMax.y;
+                    ++added;
+                }
+
+                if (added == 0u) {
+                    view.kind = VfxOutputViewKind::Empty;
+                    view.emptyReason = VfxEmptyViewReason::ViewportCulled;
+                } else {
+                    view.kind = VfxOutputViewKind::CpuQuad;
+                    view.emptyReason = VfxEmptyViewReason::None;
+                    view.firstElement = firstQuad;
+                    view.elementCount = added;
+                    view.boundsMin = bMin;
+                    view.boundsMax = bMax;
+                    view.hasBounds = true;
+                }
+            }
+        } else {
+            // Trail output (does NOT draw source particle itself; requires >= 2 trail points)
+            const Nef1HistoryRow& hr = m_plan->Histories().Data()[static_cast<uint32_t>(o.historyRow)];
+            view.trailWidth = hr.width;
+            view.keepTail = (hr.flags & Nef1HistoryFlag_KeepTail) != 0u;
+            if (ns.trail.Size() < 2u) {
+                view.kind = VfxOutputViewKind::Empty;
+                view.emptyReason = ns.trail.IsEmpty()
+                                       ? (m_drain.groups[nr.groupRow].latched ? VfxEmptyViewReason::InstanceDrained
+                                                                              : VfxEmptyViewReason::ZeroAliveParticles)
+                                       : VfxEmptyViewReason::TrailBelowTwoPoints;
+            } else {
+                Vec2 bMin(1e30f, 1e30f);
+                Vec2 bMax(-1e30f, -1e30f);
+                const float halfW = hr.width * 0.5f;
+                for (size_t ti = 0u; ti < ns.trail.Size(); ++ti) {
+                    const Vec2 tp = ns.trail.Data()[ti].worldPos;
+                    if (tp.x - halfW < bMin.x) bMin.x = tp.x - halfW;
+                    if (tp.y - halfW < bMin.y) bMin.y = tp.y - halfW;
+                    if (tp.x + halfW > bMax.x) bMax.x = tp.x + halfW;
+                    if (tp.y + halfW > bMax.y) bMax.y = tp.y + halfW;
+                }
+                if (!IntersectsClip(clip, bMin, bMax)) {
+                    view.kind = VfxOutputViewKind::Empty;
+                    view.emptyReason = VfxEmptyViewReason::ViewportCulled;
+                } else {
+                    const uint32_t firstPt = static_cast<uint32_t>(out.trailPoints.Size());
+                    for (size_t ti = 0u; ti < ns.trail.Size(); ++ti) {
+                        if (!out.trailPoints.TryPushBack(ns.trail.Data()[ti])) {
+                            return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.Extract"),
+                                                               StringView("out.trailPoints capacity exceeded"), oIdx});
+                        }
+                    }
+                    view.kind = VfxOutputViewKind::CpuTrail;
+                    view.emptyReason = VfxEmptyViewReason::None;
+                    view.firstElement = firstPt;
+                    view.elementCount = static_cast<uint32_t>(ns.trail.Size());
+                    view.boundsMin = bMin;
+                    view.boundsMax = bMax;
+                    view.hasBounds = true;
+                }
+            }
+        }
+
+        if (!out.views.TryPushBack(view)) {
+            return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.Extract"),
+                                               StringView("out.views capacity exceeded"), oIdx});
+        }
+    }
+
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::RecoverFromDeviceLost(const Nef1Plan& plan, const VfxInjectedCapabilities& caps,
+                                                         uint64_t newDeviceEpoch) noexcept {
+    if (!m_initialized || newDeviceEpoch <= m_deviceEpoch || m_recoveryLog.IsOverflowed() ||
+        m_recoveryLog.Samples().IsEmpty()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("VFX.Recovery"),
+                                           StringView("cannot recover: invalid epoch or missing recovery history"),
+                                           0u});
+    }
+    const VfxPlanSelectionResult sel = SelectExecutionPlan(plan, m_requestedMode, caps);
+    if (!sel.supported) {
+        return Result<void>::Failure(
+            Error{sel.errorCode, StringView("VFX.Recovery"), StringView("recovery plan selection failed"), 0u});
+    }
+
+    // Preserve already-dispatched completion latch so recovery NEVER double-notifies!
+    const bool alreadyDispatched = m_drain.completionDispatched;
+    const uint32_t priorDispatchCount = m_drain.completionDispatchCount;
+    const bool priorCanceled = m_drain.canceled;
+    const uint64_t targetCommittedStep = m_recoveryLog.LastCommittedStep();
+    const uint64_t targetCommitSeq = m_recoveryLog.LastAcceptedCommitSeq();
+
+    // Reset simulation pools cleanly and replay 0..targetCommittedStep silently from recorded anchor samples!
+    const Span<const VfxAnchorSample> samples = m_recoveryLog.Samples();
+    const Vec2 anchor0 = samples.Data()[0u].position;
+    for (size_t i = 0u; i < m_nodes.Size(); ++i) {
+        NodeState& ns = m_nodes.Data()[i];
+        ns.particles.Clear();
+        ns.writeScratch.Clear();
+        ns.trail.Clear();
+        ns.trailScratch.Clear();
+        ns.burstFired = FixedArray<bool, kNef1MaxBurstsPerNode>{};
+        ns.nextBirthSeq = 0u;
+        ns.acceptedTotal = 0u;
+        ns.droppedTotal = 0u;
+    }
+    m_currentStep = 0u;
+    m_prevAnchor = anchor0;
+    m_currentAnchor = anchor0;
+    m_emitting = true;
+    m_cascadeStats = VfxCpuCascadeStats{};
+    m_drain.Initialize(m_worldKey, m_instanceId, m_playGeneration, static_cast<uint32_t>(plan.Groups().Size()));
+    m_drain.completionDispatched = alreadyDispatched;
+    m_drain.completionDispatchCount = priorDispatchCount;
+    m_drain.canceled = priorCanceled;
+    m_plan = &plan;
+    m_selection = sel;
+
+    ExecuteInitialStep0(plan, anchor0);
+
+    for (size_t si = 1u; si < samples.Size(); ++si) {
+        const VfxAnchorSample& s = samples.Data()[si];
+        if (s.step > targetCommittedStep) {
+            break;
+        }
+        ExecuteSingleSubstep(plan, m_currentAnchor, s.position, 1u, true);
+    }
+
+    m_advanceSeq = targetCommitSeq;
+    m_deviceEpoch = newDeviceEpoch;
+    return Result<void>::Success();
+}
+
+Span<const VfxCpuParticle> VfxCpuEffectInstance::NodeParticles(uint32_t nodeRow) const noexcept {
+    if (nodeRow >= m_nodes.Size()) {
+        return {};
+    }
+    return m_nodes.Data()[nodeRow].particles.AsSpan();
+}
+
+Span<const VfxTrailPointCpu> VfxCpuEffectInstance::NodeTrailPoints(uint32_t nodeRow) const noexcept {
+    if (nodeRow >= m_nodes.Size()) {
+        return {};
+    }
+    return m_nodes.Data()[nodeRow].trail.AsSpan();
+}
+
+VfxNodeRuntimeSnapshot VfxCpuEffectInstance::GetNodeSnapshot(uint32_t nodeRow) const noexcept {
+    VfxNodeRuntimeSnapshot snap{};
+    if (!m_initialized || m_plan == nullptr || nodeRow >= m_nodes.Size()) {
+        return snap;
+    }
+    snap.emitterId = m_plan->Nodes().Data()[nodeRow].emitterId;
+    snap.aliveCount = static_cast<uint32_t>(m_nodes.Data()[nodeRow].particles.Size());
+    snap.acceptedTotal = m_nodes.Data()[nodeRow].acceptedTotal;
+    snap.droppedTotal = m_nodes.Data()[nodeRow].droppedTotal;
+    snap.trailPointCount = static_cast<uint32_t>(m_nodes.Data()[nodeRow].trail.Size());
+    return snap;
+}
+
+uint64_t VfxCpuEffectInstance::ComputeStateFingerprint(uint64_t seed) const noexcept {
+    uint64_t h = kFnvOffsetBasis64 ^ Mix64(seed);
+    HashU64(h, m_worldKey);
+    HashU64(h, m_instanceId);
+    HashU32(h, m_playGeneration);
+    HashU64(h, m_currentStep);
+    HashF32(h, m_currentAnchor.x);
+    HashF32(h, m_currentAnchor.y);
+    HashU32(h, static_cast<uint32_t>(m_nodes.Size()));
+    for (size_t n = 0u; n < m_nodes.Size(); ++n) {
+        const NodeState& ns = m_nodes.Data()[n];
+        HashU64(h, ns.nextBirthSeq);
+        HashU64(h, ns.acceptedTotal);
+        HashU64(h, ns.droppedTotal);
+        HashU32(h, static_cast<uint32_t>(ns.particles.Size()));
+        for (size_t i = 0u; i < ns.particles.Size(); ++i) {
+            const VfxCpuParticle& p = ns.particles.Data()[i];
+            HashU64(h, p.birthSeq);
+            HashU64(h, p.birthStep);
+            HashF32(h, p.pos.x);
+            HashF32(h, p.pos.y);
+            HashF32(h, p.vel.x);
+            HashF32(h, p.vel.y);
+            HashF32(h, p.rotationRad);
+            HashF32(h, p.alphaMultiplier);
+        }
+        HashU32(h, static_cast<uint32_t>(ns.trail.Size()));
+        for (size_t i = 0u; i < ns.trail.Size(); ++i) {
+            const VfxTrailPointCpu& tp = ns.trail.Data()[i];
+            HashF32(h, tp.worldPos.x);
+            HashF32(h, tp.worldPos.y);
+            HashU64(h, tp.birthStep);
+        }
+    }
+    return h;
+}
+
+void VfxCpuEffectInstance::TestBoundedDeathQueueCap(uint32_t incomingDeaths, uint32_t& outStaged,
+                                                    uint32_t& outDropped) noexcept {
+    if (incomingDeaths <= kNef1MaxParentEventsPerStep) {
+        outStaged = incomingDeaths;
+        outDropped = 0u;
+    } else {
+        outStaged = kNef1MaxParentEventsPerStep;
+        outDropped = incomingDeaths - kNef1MaxParentEventsPerStep;
+    }
+}
+
+} // namespace nova::vfx

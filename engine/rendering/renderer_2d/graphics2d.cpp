@@ -254,15 +254,17 @@ Result<void> Graphics2D::Initialize(AllocatorContext allocator, size_t initialIt
     m_allocator = allocator;
     m_items = Array<DrawItem2D>(allocator);
     m_instances = Array<Instance2D>(allocator);
+    m_inlineParams = Array<uint32_t>(allocator);
     m_meshes = Array<RecordedMeshPayload>(allocator);
     m_meshVertices = Array<Vertex2D>(allocator);
     m_meshIndices16 = Array<uint16_t>(allocator);
     m_meshIndices32 = Array<uint32_t>(allocator);
+    m_analyticPayloads = Array<RecordedAnalyticPayload>(allocator);
     m_clipTable = Array<ClipState2D>(allocator);
     m_clipLookup = FlatHashMap<ClipState2D, uint32_t>(allocator);
 
     if ((initialItemCapacity > 0 && (!m_items.Reserve(initialItemCapacity) || !m_instances.Reserve(initialItemCapacity))) ||
-        !m_meshes.Reserve(64u) ||
+        !m_inlineParams.Reserve(64u) || !m_meshes.Reserve(64u) || !m_analyticPayloads.Reserve(32u) ||
         (initialVertexCapacity > 0 && !m_meshVertices.Reserve(initialVertexCapacity)) ||
         (initialIndexCapacity > 0 && !m_meshIndices16.Reserve(initialIndexCapacity)) ||
         !m_meshIndices32.Reserve(64u) || !m_clipTable.Reserve(64u)) {
@@ -276,10 +278,12 @@ Result<void> Graphics2D::Initialize(AllocatorContext allocator, size_t initialIt
 void Graphics2D::BeginFrame() noexcept {
     m_items.Clear();
     m_instances.Clear();
+    m_inlineParams.Clear();
     m_meshes.Clear();
     m_meshVertices.Clear();
     m_meshIndices16.Clear();
     m_meshIndices32.Clear();
+    m_analyticPayloads.Clear();
     m_clipTable.Clear();
     m_clipLookup.Clear();
     m_nextStableOrder = 1u;
@@ -353,7 +357,14 @@ Result<void> Graphics2D::EnsureInitialized() const noexcept {
 }
 
 Result<void> Graphics2D::EnsureItemCapacity(size_t extra) noexcept {
+    if (extra > SIZE_MAX - m_items.Size()) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfCapacity, "DrawItem2D count overflow", 2));
+    }
     const size_t needed = m_items.Size() + extra;
+    if (m_frameLimits.maxItems > 0u && needed > m_frameLimits.maxItems) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfCapacity, "DrawItem2D frame limit exceeded", 2));
+    }
     if (needed <= m_items.Capacity()) {
         return Result<void>::Success();
     }
@@ -364,7 +375,14 @@ Result<void> Graphics2D::EnsureItemCapacity(size_t extra) noexcept {
 }
 
 Result<void> Graphics2D::EnsureInstanceCapacity(size_t extra) noexcept {
+    if (extra > SIZE_MAX - m_instances.Size()) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfCapacity, "Instance2D count overflow", 3));
+    }
     const size_t needed = m_instances.Size() + extra;
+    if (m_frameLimits.maxInstances > 0u && needed > m_frameLimits.maxInstances) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfCapacity, "Instance2D frame limit exceeded", 3));
+    }
     if (needed <= m_instances.Capacity()) {
         return Result<void>::Success();
     }
@@ -374,31 +392,156 @@ Result<void> Graphics2D::EnsureInstanceCapacity(size_t extra) noexcept {
     return Result<void>::Success();
 }
 
+Result<void> Graphics2D::EnsureInlineParamCapacity(size_t extra) noexcept {
+    if (extra == 0u) {
+        return Result<void>::Success();
+    }
+    if (extra > SIZE_MAX - m_inlineParams.Size()) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfCapacity, "inline param count overflow", 8));
+    }
+    const size_t needed = m_inlineParams.Size() + extra;
+    if (m_frameLimits.maxInlineParams > 0u && needed > m_frameLimits.maxInlineParams) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfCapacity, "inline param frame limit exceeded", 8));
+    }
+    if (needed <= m_inlineParams.Capacity()) {
+        return Result<void>::Success();
+    }
+    if (!m_inlineParams.Reserve(NextGrowthCapacity(m_inlineParams.Capacity(), needed))) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfMemory, "inline param buffer growth failed", 8));
+    }
+    return Result<void>::Success();
+}
+
 Result<void> Graphics2D::EnsureMeshCapacity(size_t extraMeshes, size_t extraVerts, size_t extraIdx16,
                                             size_t extraIdx32) noexcept {
-    if (m_meshes.Size() + extraMeshes > m_meshes.Capacity()) {
-        if (!m_meshes.Reserve(NextGrowthCapacity(m_meshes.Capacity(), m_meshes.Size() + extraMeshes))) {
+    if (extraMeshes > SIZE_MAX - m_meshes.Size() || extraVerts > SIZE_MAX - m_meshVertices.Size() ||
+        extraIdx16 > SIZE_MAX - m_meshIndices16.Size() || extraIdx32 > SIZE_MAX - m_meshIndices32.Size()) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfCapacity, "mesh capacity count overflow", 4));
+    }
+    const size_t needMeshes = m_meshes.Size() + extraMeshes;
+    const size_t needVerts = m_meshVertices.Size() + extraVerts;
+    const size_t needIdx16 = m_meshIndices16.Size() + extraIdx16;
+    const size_t needIdx32 = m_meshIndices32.Size() + extraIdx32;
+    if ((m_frameLimits.maxMeshes > 0u && needMeshes > m_frameLimits.maxMeshes) ||
+        (m_frameLimits.maxVertices > 0u && needVerts > m_frameLimits.maxVertices) ||
+        (m_frameLimits.maxIndices16 > 0u && needIdx16 > m_frameLimits.maxIndices16) ||
+        (m_frameLimits.maxIndices32 > 0u && needIdx32 > m_frameLimits.maxIndices32)) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfCapacity, "mesh frame limit exceeded", 4));
+    }
+    if (needMeshes > m_meshes.Capacity()) {
+        if (!m_meshes.Reserve(NextGrowthCapacity(m_meshes.Capacity(), needMeshes))) {
             return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfMemory, "mesh payload growth failed", 4));
         }
     }
-    if (extraVerts > 0 && m_meshVertices.Size() + extraVerts > m_meshVertices.Capacity()) {
-        if (!m_meshVertices.Reserve(NextGrowthCapacity(m_meshVertices.Capacity(), m_meshVertices.Size() + extraVerts))) {
+    if (extraVerts > 0 && needVerts > m_meshVertices.Capacity()) {
+        if (!m_meshVertices.Reserve(NextGrowthCapacity(m_meshVertices.Capacity(), needVerts))) {
             return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfMemory, "mesh vertex growth failed", 5));
         }
     }
-    if (extraIdx16 > 0 && m_meshIndices16.Size() + extraIdx16 > m_meshIndices16.Capacity()) {
-        if (!m_meshIndices16.Reserve(
-                NextGrowthCapacity(m_meshIndices16.Capacity(), m_meshIndices16.Size() + extraIdx16))) {
+    if (extraIdx16 > 0 && needIdx16 > m_meshIndices16.Capacity()) {
+        if (!m_meshIndices16.Reserve(NextGrowthCapacity(m_meshIndices16.Capacity(), needIdx16))) {
             return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfMemory, "mesh index16 growth failed", 6));
         }
     }
-    if (extraIdx32 > 0 && m_meshIndices32.Size() + extraIdx32 > m_meshIndices32.Capacity()) {
-        if (!m_meshIndices32.Reserve(
-                NextGrowthCapacity(m_meshIndices32.Capacity(), m_meshIndices32.Size() + extraIdx32))) {
+    if (extraIdx32 > 0 && needIdx32 > m_meshIndices32.Capacity()) {
+        if (!m_meshIndices32.Reserve(NextGrowthCapacity(m_meshIndices32.Capacity(), needIdx32))) {
             return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfMemory, "mesh index32 growth failed", 7));
         }
     }
     return Result<void>::Success();
+}
+
+Result<void> Graphics2D::EnsureAnalyticCapacity(size_t extra) noexcept {
+    if (extra == 0u) {
+        return Result<void>::Success();
+    }
+    if (extra > SIZE_MAX - m_analyticPayloads.Size()) {
+        return Result<void>::Failure(MakeGraphicsError(ErrorCode::OutOfCapacity, "analytic payload count overflow", 9));
+    }
+    const size_t needed = m_analyticPayloads.Size() + extra;
+    if (m_frameLimits.maxAnalyticDraws > 0u && needed > m_frameLimits.maxAnalyticDraws) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfCapacity, "analytic draw frame limit exceeded", 9));
+    }
+    if (needed <= m_analyticPayloads.Capacity()) {
+        return Result<void>::Success();
+    }
+    if (!m_analyticPayloads.Reserve(NextGrowthCapacity(m_analyticPayloads.Capacity(), needed))) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfMemory, "analytic payload buffer growth failed", 9));
+    }
+    return Result<void>::Success();
+}
+
+Graphics2DWatermark Graphics2D::CaptureWatermark() const noexcept {
+    Graphics2DWatermark w{};
+    w.itemCount = m_items.Size();
+    w.instanceCount = m_instances.Size();
+    w.inlineParamCount = m_inlineParams.Size();
+    w.meshCount = m_meshes.Size();
+    w.vertexCount = m_meshVertices.Size();
+    w.index16Count = m_meshIndices16.Size();
+    w.index32Count = m_meshIndices32.Size();
+    w.analyticCount = m_analyticPayloads.Size();
+    w.nextStableOrder = m_nextStableOrder;
+    w.culledCount = m_culledCount;
+    w.skippedEmptyAtlasCount = m_skippedEmptyAtlasCount;
+    w.shearFallbackCount = m_shearFallbackCount;
+    w.cpuCopyBytes = m_cpuCopyBytes;
+    return w;
+}
+
+void Graphics2D::RollbackToWatermark(const Graphics2DWatermark& w) noexcept {
+    while (m_items.Size() > w.itemCount) m_items.PopBack();
+    while (m_instances.Size() > w.instanceCount) m_instances.PopBack();
+    while (m_inlineParams.Size() > w.inlineParamCount) m_inlineParams.PopBack();
+    while (m_meshes.Size() > w.meshCount) m_meshes.PopBack();
+    while (m_meshVertices.Size() > w.vertexCount) m_meshVertices.PopBack();
+    while (m_meshIndices16.Size() > w.index16Count) m_meshIndices16.PopBack();
+    while (m_meshIndices32.Size() > w.index32Count) m_meshIndices32.PopBack();
+    while (m_analyticPayloads.Size() > w.analyticCount) m_analyticPayloads.PopBack();
+    m_nextStableOrder = w.nextStableOrder;
+    m_culledCount = w.culledCount;
+    m_skippedEmptyAtlasCount = w.skippedEmptyAtlasCount;
+    m_shearFallbackCount = w.shearFallbackCount;
+    m_cpuCopyBytes = w.cpuCopyBytes;
+}
+
+Result<MultiSegmentReservation2D> Graphics2D::ReserveMultiSegment(const MultiSegmentBudget2D& budget) noexcept {
+    const Result<void> init = EnsureInitialized();
+    if (init.IsErr()) {
+        return Result<MultiSegmentReservation2D>::Failure(init.GetError());
+    }
+    const Graphics2DWatermark mark = CaptureWatermark();
+    const Result<void> cItems = EnsureItemCapacity(budget.itemCount);
+    if (cItems.IsErr()) return Result<MultiSegmentReservation2D>::Failure(cItems.GetError());
+    const Result<void> cInst = EnsureInstanceCapacity(budget.instanceCount);
+    if (cInst.IsErr()) return Result<MultiSegmentReservation2D>::Failure(cInst.GetError());
+    const Result<void> cParams = EnsureInlineParamCapacity(budget.inlineParamCount);
+    if (cParams.IsErr()) return Result<MultiSegmentReservation2D>::Failure(cParams.GetError());
+    const Result<void> cMesh =
+        EnsureMeshCapacity(budget.meshPayloadCount, budget.vertexCount, budget.index16Count, budget.index32Count);
+    if (cMesh.IsErr()) return Result<MultiSegmentReservation2D>::Failure(cMesh.GetError());
+    const Result<void> cAnalytic = EnsureAnalyticCapacity(budget.analyticDrawCount);
+    if (cAnalytic.IsErr()) return Result<MultiSegmentReservation2D>::Failure(cAnalytic.GetError());
+
+    MultiSegmentReservation2D res{};
+    res.watermark = mark;
+    res.reserved = budget;
+    res.active = true;
+    return res;
+}
+
+void Graphics2D::CommitMultiSegment(MultiSegmentReservation2D& reservation) noexcept { reservation.active = false; }
+
+void Graphics2D::RollbackMultiSegment(MultiSegmentReservation2D& reservation) noexcept {
+    if (!reservation.active) {
+        return;
+    }
+    RollbackToWatermark(reservation.watermark);
+    reservation.active = false;
 }
 
 Result<uint32_t> Graphics2D::RegisterClipState(const ClipState2D& state) noexcept {
@@ -652,6 +795,14 @@ Result<void> Graphics2D::DrawImage(rhi::TextureHandle texture, Rect2 uv, Rect2 d
         return capInst;
     }
 
+    const bool hasInlineWord = options.usesInlineParamStream || options.usesParamPage;
+    if (hasInlineWord) {
+        const Result<void> capParam = EnsureInlineParamCapacity(1u);
+        if (capParam.IsErr()) {
+            return capParam;
+        }
+    }
+
     Instance2D inst;
     inst.x = decomp.translation.x;
     inst.y = decomp.translation.y;
@@ -668,6 +819,11 @@ Result<void> Graphics2D::DrawImage(rhi::TextureHandle texture, Rect2 uv, Rect2 d
 
     const uint32_t payloadIndex = static_cast<uint32_t>(m_instances.Size());
     (void)m_instances.TryPushBack(inst);
+    const uint32_t paramWord = options.usesParamPage ? options.paramRowIndex : options.inlineParamWord;
+    if (hasInlineWord) {
+        (void)m_inlineParams.TryPushBack(paramWord);
+        m_cpuCopyBytes += sizeof(uint32_t);
+    }
 
     DrawItem2D item;
     item.batchKey.pipeline = ResolveInstancedPipeline(options.pipeline, options.blendMode);
@@ -679,6 +835,12 @@ Result<void> Graphics2D::DrawImage(rhi::TextureHandle texture, Rect2 uv, Rect2 d
     item.batchKey.vertexLayout = Draw2DKind::InstancedQuad48B;
     item.batchKey.canvasId = m_activeCanvasId;
     item.batchKey.viewportId = m_activeViewportId;
+    item.batchKey.paramPageId = options.usesParamPage ? options.paramPageId : 0u;
+    item.batchKey.paramPageGeneration = options.usesParamPage ? options.paramPageGeneration : 0u;
+    item.batchKey.maskStateId = options.maskStateId;
+    item.batchKey.compositeSlotId = options.compositeSlotId;
+    item.batchKey.sortingGroupId = options.sortingGroupId;
+    item.batchKey.usesInlineParamStream = hasInlineWord;
     item.canvasOrder = m_activeCanvasOrder;
     item.canvasCreateOrder = m_activeCanvasCreateOrder;
     item.sortingLayer = options.sortingLayer;
@@ -692,6 +854,13 @@ Result<void> Graphics2D::DrawImage(rhi::TextureHandle texture, Rect2 uv, Rect2 d
     item.sortY = inst.y + AbsFloat(inst.sy) * 0.5f;
     item.payloadIndex = payloadIndex;
     item.isOpaque = options.isOpaque;
+    item.inlineParamWord = paramWord;
+    item.paramRowIndex = options.paramRowIndex;
+    item.paramPageEpoch = options.paramPageEpoch;
+    item.usesParamPage = options.usesParamPage;
+    item.componentLocalOrder = options.componentLocalOrder;
+    item.partOrder = options.partOrder;
+    item.maskInteraction = options.maskInteraction;
     (void)m_items.TryPushBack(item);
     m_cpuCopyBytes += sizeof(Instance2D);
     return Result<void>::Success();
@@ -828,6 +997,12 @@ Result<void> Graphics2D::DrawRoundedRect(Rect2 dst, uint32_t rgba, float cornerR
 
 Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const Instance2D> instances,
                                        const DrawSubmitOptions& options) noexcept {
+    return DrawInstancesWithParams(texture, instances, Span<const uint32_t>{}, options);
+}
+
+Result<void> Graphics2D::DrawInstancesWithParams(rhi::TextureHandle texture, Span<const Instance2D> instances,
+                                                 Span<const uint32_t> inlineParams,
+                                                 const DrawSubmitOptions& options) noexcept {
     const Result<void> init = EnsureInitialized();
     if (init.IsErr()) {
         return init;
@@ -835,10 +1010,15 @@ Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const In
     if (instances.IsEmpty()) {
         return Result<void>::Success();
     }
+    if (!inlineParams.IsEmpty() && inlineParams.Size() != instances.Size()) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::InvalidArgument, "inlineParams size must match instances size", 1u));
+    }
     if (m_clipDepth > 0u && m_clipRectStack[m_clipDepth - 1u].empty) {
         m_culledCount += static_cast<uint32_t>(instances.Size());
         return Result<void>::Success();
     }
+    const bool hasInlineStream = !inlineParams.IsEmpty() || options.usesInlineParamStream || options.usesParamPage;
     const Result<void> capItem = EnsureItemCapacity(instances.Size());
     if (capItem.IsErr()) {
         return capItem;
@@ -846,6 +1026,12 @@ Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const In
     const Result<void> capInst = EnsureInstanceCapacity(instances.Size());
     if (capInst.IsErr()) {
         return capInst;
+    }
+    if (hasInlineStream) {
+        const Result<void> capParam = EnsureInlineParamCapacity(instances.Size());
+        if (capParam.IsErr()) {
+            return capParam;
+        }
     }
 
     const float opacity = CurrentOpacity();
@@ -862,6 +1048,14 @@ Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const In
         const uint32_t payloadIndex = static_cast<uint32_t>(m_instances.Size());
         (void)m_instances.TryPushBack(copy);
 
+        const uint32_t paramWord = !inlineParams.IsEmpty()
+                                       ? inlineParams[i]
+                                       : (options.usesParamPage ? (options.paramRowIndex + static_cast<uint32_t>(i))
+                                                                : options.inlineParamWord);
+        if (hasInlineStream) {
+            (void)m_inlineParams.TryPushBack(paramWord);
+        }
+
         DrawItem2D item;
         item.batchKey.pipeline = pipe;
         item.batchKey.materialBindingId = options.materialBindingId;
@@ -872,6 +1066,12 @@ Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const In
         item.batchKey.vertexLayout = Draw2DKind::InstancedQuad48B;
         item.batchKey.canvasId = m_activeCanvasId;
         item.batchKey.viewportId = m_activeViewportId;
+        item.batchKey.paramPageId = options.usesParamPage ? options.paramPageId : 0u;
+        item.batchKey.paramPageGeneration = options.usesParamPage ? options.paramPageGeneration : 0u;
+        item.batchKey.maskStateId = options.maskStateId;
+        item.batchKey.compositeSlotId = options.compositeSlotId;
+        item.batchKey.sortingGroupId = options.sortingGroupId;
+        item.batchKey.usesInlineParamStream = hasInlineStream;
         item.canvasOrder = m_activeCanvasOrder;
         item.canvasCreateOrder = m_activeCanvasCreateOrder;
         item.sortingLayer = options.sortingLayer;
@@ -887,15 +1087,36 @@ Result<void> Graphics2D::DrawInstances(rhi::TextureHandle texture, Span<const In
         item.sortY = copy.y + AbsFloat(copy.sy) * 0.5f;
         item.payloadIndex = payloadIndex;
         item.isOpaque = options.isOpaque;
+        item.inlineParamWord = paramWord;
+        item.paramRowIndex = options.usesParamPage ? paramWord : options.paramRowIndex;
+        item.paramPageEpoch = options.paramPageEpoch;
+        item.usesParamPage = options.usesParamPage;
+        item.componentLocalOrder = options.componentLocalOrder;
+        item.partOrder = options.partOrder + static_cast<uint32_t>(i);
+        item.maskInteraction = options.maskInteraction;
         (void)m_items.TryPushBack(item);
     }
     m_cpuCopyBytes += static_cast<uint64_t>(instances.Size()) * sizeof(Instance2D);
+    if (hasInlineStream) {
+        m_cpuCopyBytes += static_cast<uint64_t>(instances.Size()) * sizeof(uint32_t);
+    }
     return Result<void>::Success();
 }
 
 Result<void> Graphics2D::DrawMesh(const Mesh2DData& mesh, int16_t sortingLayer, int16_t zIndex, uint32_t groupOrder,
                                   DrawGroupMode groupMode, uint64_t explicitStableOrder,
                                   uint64_t entityStableId) noexcept {
+    DrawSubmitOptions opts{};
+    opts.sortingLayer = sortingLayer;
+    opts.zIndex = zIndex;
+    opts.groupOrder = groupOrder;
+    opts.groupMode = groupMode;
+    opts.explicitStableOrder = explicitStableOrder;
+    opts.entityStableId = entityStableId;
+    return DrawMeshWithOptions(mesh, opts);
+}
+
+Result<void> Graphics2D::DrawMeshWithOptions(const Mesh2DData& mesh, const DrawSubmitOptions& options) noexcept {
     const Result<void> init = EnsureInitialized();
     if (init.IsErr()) {
         return init;
@@ -982,30 +1203,267 @@ Result<void> Graphics2D::DrawMesh(const Mesh2DData& mesh, int16_t sortingLayer, 
 
     const rhi::TextureHandle resolvedTexture = mesh.texture.IsValid() ? mesh.texture : m_whiteTexture;
     DrawItem2D item;
-    item.batchKey.pipeline = ResolveMeshPipeline(mesh.pipeline, mesh.blendMode);
-    item.batchKey.materialBindingId = mesh.materialBindingId;
+    item.batchKey.pipeline =
+        ResolveMeshPipeline(mesh.pipeline.IsValid() ? mesh.pipeline : options.pipeline, mesh.blendMode);
+    item.batchKey.materialBindingId =
+        mesh.materialBindingId != 0u ? mesh.materialBindingId : options.materialBindingId;
     item.batchKey.textureBindingId = static_cast<uint32_t>(resolvedTexture.value & 0xFFFFFFFFu);
-    item.batchKey.sampler = ResolveSampler(mesh.sampler, FilterMode2D::Nearest);
+    item.batchKey.sampler =
+        ResolveSampler(mesh.sampler.IsValid() ? mesh.sampler : options.sampler, options.filterMode);
     item.batchKey.blendMode = mesh.blendMode;
     item.batchKey.clipStateId = CurrentClipStateId();
     item.batchKey.vertexLayout = Draw2DKind::IndexedMesh20B;
     item.batchKey.canvasId = m_activeCanvasId;
     item.batchKey.viewportId = m_activeViewportId;
+    item.batchKey.paramPageId = options.usesParamPage ? options.paramPageId : 0u;
+    item.batchKey.paramPageGeneration = options.usesParamPage ? options.paramPageGeneration : 0u;
+    item.batchKey.maskStateId = options.maskStateId;
+    item.batchKey.compositeSlotId = options.compositeSlotId;
+    item.batchKey.sortingGroupId = options.sortingGroupId;
     item.canvasOrder = m_activeCanvasOrder;
     item.canvasCreateOrder = m_activeCanvasCreateOrder;
-    item.sortingLayer = sortingLayer;
-    item.zIndex = zIndex;
-    item.groupOrder = groupOrder;
-    item.groupMode = groupMode;
-    item.stableOrder = AllocateStableOrder(explicitStableOrder);
-    item.entityStableId = entityStableId;
+    item.sortingLayer = options.sortingLayer;
+    item.zIndex = options.zIndex;
+    item.groupOrder = options.groupOrder;
+    item.groupMode = options.groupMode;
+    item.stableOrder = AllocateStableOrder(options.explicitStableOrder);
+    item.entityStableId = options.entityStableId;
     item.sourceTexture = resolvedTexture;
     item.zDepth = mesh.zDepth;
     item.sortY = maxY;
     item.payloadIndex = payloadIndex;
     item.isOpaque = opaque;
+    item.paramRowIndex = options.paramRowIndex;
+    item.paramPageEpoch = options.paramPageEpoch;
+    item.usesParamPage = options.usesParamPage;
+    item.componentLocalOrder = options.componentLocalOrder;
+    item.partOrder = options.partOrder;
+    item.maskInteraction = options.maskInteraction;
     (void)m_items.TryPushBack(item);
     return Result<void>::Success();
+}
+
+Result<void> Graphics2D::DrawIndexedInstanced64B(const AnalyticDrawDesc2D& desc) noexcept {
+    const Result<void> init = EnsureInitialized();
+    if (init.IsErr()) {
+        return init;
+    }
+    if (!IsFiniteFloat2D(desc.zDepth) || !IsFiniteFloat2D(desc.sortY)) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::InvalidArgument, "AnalyticDrawDesc2D zDepth or sortY is non-finite", 1u));
+    }
+    if (!desc.geometryVertexBuffer.IsValid() || !desc.geometryIndexBuffer.IsValid() || !desc.birthBuffer.IsValid()) {
+        return Result<void>::Failure(MakeGraphicsError(
+            ErrorCode::InvalidArgument, "AnalyticDrawDesc2D requires valid geometry and birth buffers", 2u));
+    }
+    if (desc.geometryVertexCount == 0u || desc.indexCount == 0u) {
+        return Result<void>::Failure(MakeGraphicsError(
+            ErrorCode::InvalidArgument, "AnalyticDrawDesc2D requires non-zero geometry vertex/index counts", 3u));
+    }
+    // Zero instances skips cleanly without emitting a draw (particle-analytic.md §1, §6).
+    if (desc.instanceCount == 0u) {
+        return Result<void>::Success();
+    }
+    if ((desc.birthByteOffset % sizeof(AnalyticBirthInstance64B)) != 0u) {
+        return Result<void>::Failure(MakeGraphicsError(
+            ErrorCode::InvalidArgument, "AnalyticDrawDesc2D birthByteOffset must be 64-byte aligned", 4u));
+    }
+    const uint64_t birthBytes = static_cast<uint64_t>(desc.instanceCount) * sizeof(AnalyticBirthInstance64B);
+    if (desc.birthByteOffset > UINT64_MAX - birthBytes) {
+        return Result<void>::Failure(
+            MakeGraphicsError(ErrorCode::OutOfCapacity, "AnalyticDrawDesc2D birth byte range overflow", 5u));
+    }
+    if (desc.birthBufferTotalBytes > 0u && desc.birthByteOffset + birthBytes > desc.birthBufferTotalBytes) {
+        return Result<void>::Failure(MakeGraphicsError(
+            ErrorCode::OutOfCapacity, "AnalyticDrawDesc2D birth byte range exceeds birthBufferTotalBytes", 6u));
+    }
+    if (m_clipDepth > 0u && m_clipRectStack[m_clipDepth - 1u].empty) {
+        ++m_culledCount;
+        return Result<void>::Success();
+    }
+
+    const Result<void> capItem = EnsureItemCapacity(1u);
+    if (capItem.IsErr()) {
+        return capItem;
+    }
+    const Result<void> capAnalytic = EnsureAnalyticCapacity(1u);
+    if (capAnalytic.IsErr()) {
+        return capAnalytic;
+    }
+
+    RecordedAnalyticPayload payload{};
+    payload.geometryVertexBuffer = desc.geometryVertexBuffer;
+    payload.geometryVertexByteOffset = desc.geometryVertexByteOffset;
+    payload.geometryVertexCount = desc.geometryVertexCount;
+    payload.geometryIndexBuffer = desc.geometryIndexBuffer;
+    payload.indexFormat = desc.indexFormat;
+    payload.geometryIndexByteOffset = desc.geometryIndexByteOffset;
+    payload.indexCount = desc.indexCount;
+    payload.firstIndex = desc.firstIndex;
+    payload.birthBuffer = desc.birthBuffer;
+    payload.birthByteOffset = desc.birthByteOffset;
+    payload.birthBufferTotalBytes = desc.birthBufferTotalBytes;
+    payload.instanceCount = desc.instanceCount;
+    payload.birthPageGeneration = desc.birthPageGeneration;
+    payload.birthDeviceEpoch = desc.birthDeviceEpoch;
+
+    const uint32_t payloadIndex = static_cast<uint32_t>(m_analyticPayloads.Size());
+    (void)m_analyticPayloads.TryPushBack(payload);
+
+    const DrawSubmitOptions& opts = desc.options;
+    const rhi::TextureHandle resolvedTexture = desc.texture.IsValid() ? desc.texture : m_whiteTexture;
+    DrawItem2D item{};
+    item.batchKey.pipeline = ResolveMeshPipeline(opts.pipeline, opts.blendMode);
+    item.batchKey.materialBindingId = opts.materialBindingId;
+    item.batchKey.textureBindingId = static_cast<uint32_t>(resolvedTexture.value & 0xFFFFFFFFu);
+    item.batchKey.sampler = ResolveSampler(opts.sampler, opts.filterMode);
+    item.batchKey.blendMode = opts.blendMode;
+    item.batchKey.clipStateId = CurrentClipStateId();
+    item.batchKey.vertexLayout = Draw2DKind::AnalyticIndexedInstanced64B;
+    item.batchKey.canvasId = m_activeCanvasId;
+    item.batchKey.viewportId = m_activeViewportId;
+    item.batchKey.paramPageId = opts.usesParamPage ? opts.paramPageId : 0u;
+    item.batchKey.paramPageGeneration = opts.usesParamPage ? opts.paramPageGeneration : 0u;
+    item.batchKey.maskStateId = opts.maskStateId;
+    item.batchKey.compositeSlotId = opts.compositeSlotId;
+    item.batchKey.sortingGroupId = opts.sortingGroupId;
+    item.canvasOrder = m_activeCanvasOrder;
+    item.canvasCreateOrder = m_activeCanvasCreateOrder;
+    item.sortingLayer = opts.sortingLayer;
+    item.zIndex = opts.zIndex;
+    item.groupOrder = opts.groupOrder;
+    item.groupMode = opts.groupMode;
+    item.stableOrder = AllocateStableOrder(opts.explicitStableOrder);
+    item.entityStableId = opts.entityStableId;
+    item.sourceTexture = resolvedTexture;
+    item.zDepth = desc.zDepth;
+    item.sortY = desc.sortY;
+    item.payloadIndex = payloadIndex;
+    item.isOpaque = opts.isOpaque;
+    item.paramRowIndex = opts.paramRowIndex;
+    item.paramPageEpoch = opts.paramPageEpoch;
+    item.usesParamPage = opts.usesParamPage;
+    item.componentLocalOrder = opts.componentLocalOrder;
+    item.partOrder = opts.partOrder;
+    item.maskInteraction = opts.maskInteraction;
+    (void)m_items.TryPushBack(item);
+    return Result<void>::Success();
+}
+
+Result<uint32_t> Graphics2D::SubmitSegmentsAtomic(Span<const MultiSegmentEntry2D> segments) noexcept {
+    const Result<void> init = EnsureInitialized();
+    if (init.IsErr()) {
+        return Result<uint32_t>::Failure(init.GetError());
+    }
+    if (segments.IsEmpty()) {
+        return 0u;
+    }
+
+    // Phase 1: Preflight aggregate budget and validate every segment before mutating any array.
+    MultiSegmentBudget2D budget{};
+    for (size_t i = 0u; i < segments.Size(); ++i) {
+        const MultiSegmentEntry2D& seg = segments[i];
+        switch (seg.kind) {
+            case Draw2DKind::InstancedQuad48B: {
+                if (!seg.inlineParams.IsEmpty() && seg.inlineParams.Size() != seg.instances.Size()) {
+                    return Result<uint32_t>::Failure(MakeGraphicsError(
+                        ErrorCode::InvalidArgument, "segment inlineParams size mismatch", static_cast<uint32_t>(i)));
+                }
+                if (seg.instances.Size() > UINT32_MAX - budget.itemCount ||
+                    seg.instances.Size() > UINT32_MAX - budget.instanceCount) {
+                    return Result<uint32_t>::Failure(MakeGraphicsError(
+                        ErrorCode::OutOfCapacity, "segment instance budget overflow", static_cast<uint32_t>(i)));
+                }
+                const uint32_t n = static_cast<uint32_t>(seg.instances.Size());
+                budget.itemCount += n;
+                budget.instanceCount += n;
+                if (!seg.inlineParams.IsEmpty() || seg.options.usesInlineParamStream || seg.options.usesParamPage) {
+                    if (n > UINT32_MAX - budget.inlineParamCount) {
+                        return Result<uint32_t>::Failure(MakeGraphicsError(
+                            ErrorCode::OutOfCapacity, "segment inline param budget overflow", static_cast<uint32_t>(i)));
+                    }
+                    budget.inlineParamCount += n;
+                }
+                break;
+            }
+            case Draw2DKind::IndexedMesh20B: {
+                const Result<void> valid = ValidateMesh2DData(seg.mesh);
+                if (valid.IsErr()) {
+                    return Result<uint32_t>::Failure(valid.GetError());
+                }
+                if (1u > UINT32_MAX - budget.itemCount || 1u > UINT32_MAX - budget.meshPayloadCount) {
+                    return Result<uint32_t>::Failure(MakeGraphicsError(
+                        ErrorCode::OutOfCapacity, "segment mesh count overflow", static_cast<uint32_t>(i)));
+                }
+                budget.itemCount += 1u;
+                budget.meshPayloadCount += 1u;
+                if (!seg.mesh.vertices.IsEmpty()) {
+                    const uint32_t vCnt = static_cast<uint32_t>(seg.mesh.vertices.Size());
+                    const bool isU16 = (seg.mesh.indexFormat == rhi::IndexFormat::Uint16);
+                    const uint32_t iCnt =
+                        seg.mesh.indexCount != 0u
+                            ? seg.mesh.indexCount
+                            : static_cast<uint32_t>(isU16 ? seg.mesh.indices16.Size() : seg.mesh.indices32.Size());
+                    if (vCnt > UINT32_MAX - budget.vertexCount ||
+                        (isU16 && iCnt > UINT32_MAX - budget.index16Count) ||
+                        (!isU16 && iCnt > UINT32_MAX - budget.index32Count)) {
+                        return Result<uint32_t>::Failure(MakeGraphicsError(
+                            ErrorCode::OutOfCapacity, "segment geometry budget overflow", static_cast<uint32_t>(i)));
+                    }
+                    budget.vertexCount += vCnt;
+                    if (isU16) {
+                        budget.index16Count += iCnt;
+                    } else {
+                        budget.index32Count += iCnt;
+                    }
+                }
+                break;
+            }
+            case Draw2DKind::AnalyticIndexedInstanced64B: {
+                if (seg.analytic.instanceCount == 0u) {
+                    break;
+                }
+                if (1u > UINT32_MAX - budget.itemCount || 1u > UINT32_MAX - budget.analyticDrawCount) {
+                    return Result<uint32_t>::Failure(MakeGraphicsError(
+                        ErrorCode::OutOfCapacity, "segment analytic count overflow", static_cast<uint32_t>(i)));
+                }
+                budget.itemCount += 1u;
+                budget.analyticDrawCount += 1u;
+                break;
+            }
+        }
+    }
+
+    const Result<MultiSegmentReservation2D> res = ReserveMultiSegment(budget);
+    if (res.IsErr()) {
+        return Result<uint32_t>::Failure(res.GetError());
+    }
+    MultiSegmentReservation2D reservation = res.Value();
+
+    // Phase 2: Emit every segment; on ANY error (including the last segment), rollback completely!
+    const size_t itemsBefore = m_items.Size();
+    for (size_t i = 0u; i < segments.Size(); ++i) {
+        const MultiSegmentEntry2D& seg = segments[i];
+        Result<void> stepRes = Result<void>::Success();
+        switch (seg.kind) {
+            case Draw2DKind::InstancedQuad48B:
+                stepRes = DrawInstancesWithParams(seg.texture, seg.instances, seg.inlineParams, seg.options);
+                break;
+            case Draw2DKind::IndexedMesh20B:
+                stepRes = DrawMeshWithOptions(seg.mesh, seg.options);
+                break;
+            case Draw2DKind::AnalyticIndexedInstanced64B:
+                stepRes = DrawIndexedInstanced64B(seg.analytic);
+                break;
+        }
+        if (stepRes.IsErr()) {
+            RollbackMultiSegment(reservation);
+            return Result<uint32_t>::Failure(stepRes.GetError());
+        }
+    }
+
+    CommitMultiSegment(reservation);
+    return static_cast<uint32_t>(m_items.Size() - itemsBefore);
 }
 
 Result<void> Graphics2D::DrawNinePatch(const NinePatchData& data) noexcept {

@@ -7,12 +7,14 @@
 #include "device/device.hpp"
 #include "draw_types.hpp"
 #include "graphics2d.hpp"
+#include "material_params2d.hpp"
 #include "memory/allocator.hpp"
 #include "resources/upload_ring.hpp"
 #include "sequence/array.hpp"
 #include "sequence/error.hpp"
 #include "sequence/fixed_array.hpp"
 #include "sequence/span.hpp"
+#include "sorting_group2d.hpp"
 
 namespace nova::render {
 
@@ -57,6 +59,9 @@ struct BatcherConfig {
     bool hasDepthAttachment = false;
     bool screenCanvasUI = false;
     OptionalMetric<uint64_t> extractTimeNs = OptionalMetric<uint64_t>::Unavailable();
+    // Optional material parameter page pool for V02 bounds preflight and upload byte accounting.
+    const MaterialParamPagePool2D* paramPages = nullptr;
+    uint32_t expectedDeviceEpoch = 0u;
 };
 
 struct DrawBatch2D {
@@ -84,6 +89,27 @@ struct DrawBatch2D {
     uint32_t externalIndexOffset = 0;
     bool usesExternalGpuBuffers = false;
     DrawGroupMode groupMode = DrawGroupMode::NormalPainterOrder;
+    // Extended P11 per-batch stream, material param page, sorting/mask, and analytic 64B fields:
+    uint32_t firstInlineParam = 0u;
+    uint32_t inlineParamByteSize = 0u;
+    bool usesInlineParamStream = false;
+    uint32_t paramPageId = 0u;
+    uint32_t paramPageGeneration = 0u;
+    uint32_t minParamRow = 0u;
+    uint32_t maxParamRow = 0u;
+    bool usesParamPage = false;
+    uint32_t sortingGroupId = 0u;
+    uint32_t compositeSlotId = 0u;
+    uint32_t maskStateId = 0u;
+    rhi::BufferHandle analyticGeomVertexBuffer{};
+    uint64_t analyticGeomVertexByteOffset = 0u;
+    rhi::BufferHandle analyticGeomIndexBuffer{};
+    uint64_t analyticGeomIndexByteOffset = 0u;
+    rhi::BufferHandle analyticBirthBuffer{};
+    uint64_t analyticBirthByteOffset = 0u;
+    uint32_t analyticInstanceCount = 0u;
+    uint32_t analyticFirstIndex = 0u;
+    bool physicalPassBoundaryBefore = false;
 };
 
 // Borrowed for SubmitToDevice. Groups follow pipeline layout order. Within the
@@ -106,6 +132,7 @@ struct BatchSubmitConfig {
     rhi::TextureViewHandle depthTarget{};
     rhi::Extent2D targetExtent{1280u, 720u};
     rhi::BufferHandle instanceGpuBuffer{};
+    rhi::BufferHandle inlineParamGpuBuffer{};
     rhi::BufferHandle meshVertexGpuBuffer{};
     rhi::BufferHandle meshIndex16GpuBuffer{};
     rhi::BufferHandle meshIndex32GpuBuffer{};
@@ -119,6 +146,7 @@ struct BatchSubmitConfig {
     // One record per compiled batch. May be omitted for pipelines with no groups.
     Span<const BatchBindings2D> bindings{};
     uint64_t instanceOffset = 0;
+    uint64_t inlineParamOffset = 0;
     uint64_t meshVertexOffset = 0;
     uint64_t meshIndex16Offset = 0;
     uint64_t meshIndex32Offset = 0;
@@ -162,11 +190,18 @@ public:
     [[nodiscard]] Result<void> Compile(const Graphics2D& graphics, const BatcherConfig& config,
                                        ClockSource clock = ClockSource{}) noexcept;
 
+    // Step 1 (Ordered P11 entry): Consumes a pre-ordered SortingDomain2D plan WITHOUT re-sorting.
+    // Strictly validates non-overlapping contiguous segments, monotonic orderedSeq, depth mode, and
+    // material param-page bounds preflight (rejecting OOB with zero upload bytes).
+    [[nodiscard]] Result<void> CompileOrdered(const Graphics2D& graphics, const OrderedDrawPlanView2D& plan,
+                                              const BatcherConfig& config,
+                                              ClockSource clock = ClockSource{}) noexcept;
+
     // One batcher per outstanding graph pass. Prepare freezes groups, scissors and ranges.
-    // Prepare/Record/RecordDraws never write or submit. Discard the encoder on error. Uploads and batches
-    // expire on next Prepare, Compile or Reset.
-    // - RecordDraws: formal G08 RenderGraph entry -- requires encoder.InRenderPass(), NEVER opens/closes
-    //   physical render passes, and explicitly sets all required state on first draw.
+    // Prepare/Record/RecordDraws/RecordDrawsRange never write or submit. Discard the encoder on error.
+    // - RecordDraws / RecordDrawsRange: formal RenderGraph / TD-020 Path A single-physical-pass entry --
+    //   requires encoder.InRenderPass(), NEVER opens/closes physical render passes, and explicitly sets
+    //   all required state on first draw.
     // - Record: compatibility wrapper issuing BeginRenderPass -> RecordDraws -> EndRenderPass.
     [[nodiscard]] Result<void> Prepare(const Graphics2D& graphics, const BatchSubmitConfig& config) noexcept;
     [[nodiscard]] Span<const BatchUpload2D> Uploads() const noexcept {
@@ -174,7 +209,11 @@ public:
     }
     [[nodiscard]] Result<BatchBindings2D> PreparedBindings(size_t batchIndex) const noexcept;
     [[nodiscard]] Result<BatchSubmitResult> RecordDraws(rhi::CommandEncoder& encoder) const noexcept;
+    [[nodiscard]] Result<BatchSubmitResult> RecordDrawsRange(rhi::CommandEncoder& encoder, size_t beginBatch,
+                                                             size_t endBatch) const noexcept;
     [[nodiscard]] Result<BatchSubmitResult> Record(rhi::CommandEncoder& encoder) const noexcept;
+    // TD-020 helper: returns true if two adjacent batches may execute within the same physical render pass.
+    [[nodiscard]] static bool CanMergePhysicalPass(const DrawBatch2D& prev, const DrawBatch2D& next) noexcept;
     // Dynamic command region sizing proportional to compiled batch count and bind groups.
     [[nodiscard]] Result<rhi::CommandEncoderDescriptor> ComputeCommandRegionSize(
         size_t extraCommands = 16u, size_t minArenaBytes = 0u,
@@ -197,6 +236,7 @@ public:
     [[nodiscard]] Span<const uint32_t> SortedIndices() const noexcept { return m_sortedIndices.AsSpan(); }
     [[nodiscard]] Span<const DrawBatch2D> Batches() const noexcept { return m_batches.AsSpan(); }
     [[nodiscard]] Span<const Instance2D> UploadInstances() const noexcept { return m_uploadInstances.AsSpan(); }
+    [[nodiscard]] Span<const uint32_t> UploadInlineParams() const noexcept { return m_uploadInlineParams.AsSpan(); }
     [[nodiscard]] Span<const Vertex2D> MergedVertices() const noexcept { return m_mergedVertices.AsSpan(); }
     [[nodiscard]] Span<const uint16_t> MergedIndices16() const noexcept { return m_mergedIndices16.AsSpan(); }
     [[nodiscard]] Span<const uint32_t> MergedIndices32() const noexcept { return m_mergedIndices32.AsSpan(); }
@@ -207,6 +247,7 @@ public:
 private:
     struct ChunkBindingOffset {
         uint64_t vertexByteOffset = 0u;
+        uint64_t inlineParamByteOffset = 0u;
         uint64_t indexByteOffset = 0u;
         rhi::Rect2D scissor{};
         size_t groupStart = 0;
@@ -219,20 +260,23 @@ private:
         uint64_t end = 0;
         rhi::SubmissionToken token{};
     };
+    [[nodiscard]] Result<void> CompileCore(const Graphics2D& graphics, const OrderedDrawPlanView2D* orderedPlan,
+                                           const BatcherConfig& config, ClockSource clock) noexcept;
     [[nodiscard]] Result<void> Plan(const Graphics2D&, const BatchSubmitConfig&, bool streaming) noexcept;
-    [[nodiscard]] Result<BatchSubmitResult> RecordDrawsRange(rhi::CommandEncoder&, size_t begin,
-                                                             size_t end) const noexcept;
+    [[nodiscard]] Result<BatchSubmitResult> RecordDrawsRangeUnchecked(rhi::CommandEncoder&, size_t begin,
+                                                                      size_t end) const noexcept;
     [[nodiscard]] Result<BatchSubmitResult> RecordRange(rhi::CommandEncoder&, size_t begin, size_t end) const noexcept;
     [[nodiscard]] Result<rhi::CommandEncoderDescriptor> ComputeRangeCommandRegionSize(
         size_t begin, size_t end, size_t extraCommands, size_t minArenaBytes, StringView label) const noexcept;
 
     [[nodiscard]] Result<void> EnsureSortedCapacity(size_t count) noexcept;
     [[nodiscard]] Result<void> EnsureUploadInstanceCapacity(size_t count) noexcept;
+    [[nodiscard]] Result<void> EnsureUploadInlineParamCapacity(size_t count) noexcept;
     [[nodiscard]] Result<void> EnsureMergedMeshCapacity(size_t extraVerts, size_t extraIdx16,
                                                         size_t extraIdx32) noexcept;
     [[nodiscard]] Result<void> EnsureBatchCapacity(size_t extra) noexcept;
     void RecordBreak(uint32_t batchIndex, uint32_t sortedItemIndex, BatchBreakReason primary,
-                     uint32_t diffMask, uint32_t maxRecords) noexcept;
+                     uint32_t diffMask, uint32_t maxRecords, const DrawItem2D& item) noexcept;
 
     AllocatorContext m_allocator{};
     bool m_initialized = false;
@@ -241,6 +285,7 @@ private:
     Array<uint32_t> m_mergeScratch;
     Array<DrawBatch2D> m_batches;
     Array<Instance2D> m_uploadInstances;
+    Array<uint32_t> m_uploadInlineParams;
     Array<Vertex2D> m_mergedVertices;
     Array<uint16_t> m_mergedIndices16;
     Array<uint32_t> m_mergedIndices32;

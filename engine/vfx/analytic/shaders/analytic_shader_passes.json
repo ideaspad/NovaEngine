@@ -1,0 +1,141 @@
+{
+  "fragmentVersion": 1,
+  "moduleId": "vfx.analytic",
+  "source": "project",
+  "sourceRoot": ".",
+  "graphicsPasses": [
+    {
+      "materialId": "VfxAnalytic.QuadAlpha",
+      "passId": "main",
+      "purpose": "analytic_particle",
+      "staticCurveReads": 24,
+      "vertex": ["VfxAnalytic.quad.vertex", "particle_analytic_quad.slang", "vertexMain"],
+      "fragment": ["VfxAnalytic.quad.fragment", "particle_analytic_quad.slang", "fragmentMain"],
+      "defines": [],
+      "slotCounts": [1],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 20, false], [1, 64, true]],
+          "attributes": [
+            [0, 0, "Float32x2", 0],
+            [1, 0, "Unorm8x4", 8],
+            [2, 0, "Float32x2", 12],
+            [3, 1, "Float32x4", 0],
+            [4, 1, "Float32x4", 16],
+            [5, 1, "Float32x4", 32],
+            [6, 1, "Uint32", 48],
+            [7, 1, "Uint32", 52],
+            [8, 1, "Uint32", 56],
+            [9, 1, "Uint32", 60]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["SrcAlpha", "OneMinusSrcAlpha", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "VfxAnalytic.QuadAdditive",
+      "passId": "main",
+      "purpose": "analytic_particle",
+      "staticCurveReads": 24,
+      "vertex": ["VfxAnalytic.quad.vertex", "particle_analytic_quad.slang", "vertexMain"],
+      "fragment": ["VfxAnalytic.quad.fragment", "particle_analytic_quad.slang", "fragmentMain"],
+      "defines": [],
+      "slotCounts": [1],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 20, false], [1, 64, true]],
+          "attributes": [
+            [0, 0, "Float32x2", 0],
+            [1, 0, "Unorm8x4", 8],
+            [2, 0, "Float32x2", 12],
+            [3, 1, "Float32x4", 0],
+            [4, 1, "Float32x4", 16],
+            [5, 1, "Float32x4", 32],
+            [6, 1, "Uint32", 48],
+            [7, 1, "Uint32", 52],
+            [8, 1, "Uint32", 56],
+            [9, 1, "Uint32", 60]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["SrcAlpha", "One", "Add"], ["One", "One", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "VfxAnalytic.QuadDiagnostic",
+      "passId": "diagnostic",
+      "purpose": "analytic_particle",
+      "staticCurveReads": 24,
+      "vertex": ["VfxAnalytic.quad.vertex", "particle_analytic_quad.slang", "vertexMain"],
+      "fragment": ["VfxAnalytic.quad.diag", "particle_analytic_quad.slang", "diagnosticFragmentMain"],
+      "defines": [],
+      "slotCounts": [0],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["optional", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 20, false], [1, 64, true]],
+          "attributes": [
+            [0, 0, "Float32x2", 0],
+            [1, 0, "Unorm8x4", 8],
+            [2, 0, "Float32x2", 12],
+            [3, 1, "Float32x4", 0],
+            [4, 1, "Float32x4", 16],
+            [5, 1, "Float32x4", 32],
+            [6, 1, "Uint32", 48],
+            [7, 1, "Uint32", 52],
+            [8, 1, "Uint32", 56],
+            [9, 1, "Uint32", 60]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, false, ["One", "Zero", "Add"], ["One", "Zero", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "VfxAnalytic.MeshAlpha",
+      "passId": "main",
+      "purpose": "analytic_particle",
+      "staticCurveReads": 24,
+      "vertex": ["VfxAnalytic.mesh.vertex", "particle_analytic_mesh.slang", "vertexMain"],
+      "fragment": ["VfxAnalytic.mesh.fragment", "particle_analytic_mesh.slang", "fragmentMain"],
+      "defines": [],
+      "slotCounts": [1],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 20, false], [1, 64, true]],
+          "attributes": [
+            [0, 0, "Float32x2", 0],
+            [1, 0, "Unorm8x4", 8],
+            [2, 0, "Float32x2", 12],
+            [3, 1, "Float32x4", 0],
+            [4, 1, "Float32x4", 16],
+            [5, 1, "Float32x4", 32],
+            [6, 1, "Uint32", 48],
+            [7, 1, "Uint32", 52],
+            [8, 1, "Uint32", 56],
+            [9, 1, "Uint32", 60]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["SrcAlpha", "OneMinusSrcAlpha", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    }
+  ],
+  "computePasses": []
+}

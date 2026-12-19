@@ -299,7 +299,7 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
         world.ResetStepTelemetry();
         world.actionCount = i == 0u ? 33u : 2u;
         world.pointerCount = i == 1u ? 17u : 1u;
-        world.uiEventCount = i == 2u ? 17u : 1u;
+        world.uiEventCount = i == 2u ? 33u : 1u;
         CHECK(host.StepWorld(world).Code() == ErrorCode::OutOfCapacity);
         CHECK(world.ErrorLatch().hasError && world.rngSteps == 0u && world.spawnCount == 0u);
         CHECK(world.ReadFieldI64(world.typeGuid, 10u, 0).Value() == 357);
@@ -343,6 +343,25 @@ bool TestNanoAotWorldBridgeContract(AllocatorContext allocator) {
     world.localizedTitle = StringView("启航");
     CHECK(host.StepWorld(world).IsOk());
     CHECK(world.uiBindTextCount == 1u && strcmp(world.lastUiBindText, "启航") == 0);
+    world.stepInfo.simTick = 7u;
+    for (uint32_t i = 0u; i < kScriptMaxUiEventsPerStep; ++i) {
+        ScriptUiActionEvent& ev = world.uiEvents[i];
+        ev.sequence = 77u + i;
+        ev.actionId = 123u + i;
+        memcpy(ev.windowId, "hud", sizeof("hud"));
+        memcpy(ev.actionName, "ui_action", sizeof("ui_action"));
+        snprintf(ev.sourceId, sizeof(ev.sourceId), "btn_%u", i);
+        snprintf(ev.argUtf8, sizeof(ev.argUtf8), "事件%u", i);
+    }
+    const uint32_t sizes[] = {0u, 16u, 17u, 32u, 1u};
+    for (uint32_t count : sizes) {
+        world.uiEventCount = count;
+        world.ResetStepTelemetry();
+        CHECK(host.StepWorld(world).IsOk());
+        CHECK(!world.ErrorLatch().hasError && world.uiBindI32Count == 1u);
+        CHECK(world.lastUiBindI32 == static_cast<int32_t>(count));
+    }
+    world.uiEventCount = 0u;
     world.localizedTitle = StringView("Launch");
     memcpy(world.localeTag, "en-US", sizeof("en-US"));
     world.stepInfo.phase = ScriptCallPhase::ResetCandidate;

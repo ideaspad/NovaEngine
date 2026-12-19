@@ -63,7 +63,7 @@ Result<void> Canvas::SetViewportRect(i32 x, i32 y, u32 width, u32 height) noexce
 Result<void> Canvas::SetClipRect(i32 x, i32 y, u32 width, u32 height) noexcept {
     if (x < 0 || y < 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("Render.Canvas"), StringView("canvas clip origin is negative"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.Canvas", "canvas clip origin is negative", 1));
     }
     m_hasClip = true;
     m_clipRect.x = x;

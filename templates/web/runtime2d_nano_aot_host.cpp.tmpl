@@ -45,6 +45,31 @@ static_assert(kMaxScriptFields == 16u, "Keep field capacity in sync with runtime
 template <typename T>
 concept IsCompleteType = requires { sizeof(T); };
 
+template <typename TWorldCtx>
+concept HasP21PresentationFields = requires(TWorldCtx& w) {
+    w.firstErrorOpIndex;
+    w.firstErrorOpCode;
+    w.firstErrorCode;
+    w.firstErrorStage;
+    w.firstErrorRequired;
+    w.firstErrorAvailable;
+    w.firstErrorFieldId;
+    w.presCmds;
+    w.presCmdCount;
+    w.programGeneration;
+    w.protocolDigest;
+    w.receiptIds;
+    w.receiptStatuses;
+    w.receiptCount;
+    w.receiptAcks;
+    w.receiptAckCount;
+};
+
+template <typename TArr>
+constexpr uint32_t FixedArrayLen(const TArr& arr) noexcept {
+    return static_cast<uint32_t>(sizeof(arr) / sizeof(arr[0]));
+}
+
 template <typename TStandalone, typename TCtx>
 concept HasOnStep = IsCompleteType<TCtx> && requires(TStandalone& s, TCtx& c) {
     s.on_step(c);
@@ -295,8 +320,9 @@ static_assert(kLocaleKeyCount <= 256u && kLocaleBufferBytes > 0u);
 
 // Persistent string backing buffers for WorldCtx inputs (UI events + active locale tag).
 struct WorldInputStringScratch {
-    static constexpr uint32_t kMaxUiEvents = 16u;
+    static constexpr uint32_t kMaxUiEvents = kScriptMaxUiEventsPerStep;
     char localeTag[64]{};
+    char protocolDigest[65]{};
     char uiWindowId[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
     char uiActionName[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
     char uiSourceId[kMaxUiEvents][kScriptMaxUiActionNameBytes]{};
@@ -452,6 +478,15 @@ struct NanoAotScriptHostImpl {
 
     template <typename TWorldCtx>
     Result<void> PopulateWorldCtx(IScriptWorldContext& world, TWorldCtx& wctx) noexcept {
+        static_assert(sizeof(wctx.uiEvents) == kScriptMaxUiEventsPerStep * sizeof(wctx.uiEvents[0]),
+                      "Regenerate the Nano world context after changing UI input capacity");
+        const StringView worldDigest = world.PresentationProtocolDigest();
+        if (!worldDigest.IsEmpty() && worldDigest != StringView(kScriptPresentationProtocolDigestSha256)) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "presentation protocol digest mismatch");
+            const Error err = MakeAotScriptError(ErrorCode::IncompatibleContent, "presentation protocol digest mismatch", 40u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
         memset(&wctx, 0, sizeof(TWorldCtx));
         memset(&worldStrings, 0, sizeof(worldStrings));
 
@@ -466,6 +501,12 @@ struct NanoAotScriptHostImpl {
         wctx.viewportWidth = info.viewportWidth;
         wctx.viewportHeight = info.viewportHeight;
         wctx.dpr = info.dpr;
+        if constexpr (HasP21PresentationFields<TWorldCtx>) {
+            wctx.programGeneration = world.ActiveProgramGeneration();
+            CopyBoundedUtf8(worldStrings.protocolDigest, sizeof(worldStrings.protocolDigest),
+                            kScriptPresentationProtocolDigestSha256);
+            wctx.protocolDigest = worldStrings.protocolDigest;
+        }
 
         wctx.rngState = world.CurrentRngState();
         wctx.rngInc = world.CurrentRngIncrement();
@@ -680,13 +721,78 @@ struct NanoAotScriptHostImpl {
 
     template <typename TWorldCtx>
     Result<void> ReplayWorldOps(IScriptWorldContext& world, const TWorldCtx& wctx) noexcept {
-        if (wctx.cmdOverflow != 0 || wctx.opCount > 2048u || wctx.fieldCount > kMaxScriptFields) {
-            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT world command buffer overflow");
-            const Error err = MakeAotScriptError(ErrorCode::OutOfCapacity, "NanoAOT world command buffer overflow", 41u);
-            world.LatchScriptFault(err);
-            return Result<void>::Failure(err);
+        using namespace nova::presentation::contract;
+
+        // Step 1: Security bounds checks on ALL raw counts BEFORE trusting any error index or payload.
+        const uint32_t spawnCap = FixedArrayLen(wctx.spawns);
+        const uint32_t destroyCap = FixedArrayLen(wctx.destroys);
+        const uint32_t parentCap = FixedArrayLen(wctx.parents);
+        const uint32_t transformCap = FixedArrayLen(wctx.transforms);
+        const uint32_t propCap = FixedArrayLen(wctx.props);
+        const uint32_t spriteCap = FixedArrayLen(wctx.sprites);
+        const uint32_t cameraCap = FixedArrayLen(wctx.cameras);
+        const uint32_t vfxCap = FixedArrayLen(wctx.vfxEvents);
+        const uint32_t fieldWriteCap = FixedArrayLen(wctx.fieldWrites);
+        const uint32_t uiBindCap = FixedArrayLen(wctx.uiBinds);
+        const uint32_t uiWindowCap = FixedArrayLen(wctx.uiWindows);
+        const uint32_t localeCap = FixedArrayLen(wctx.localeSwitches);
+        const uint32_t lifecycleCap = FixedArrayLen(wctx.lifecycleCmds);
+
+        bool countForged = (wctx.opCount > kScriptMaxTotalOpsPerStep || wctx.fieldCount > kMaxScriptFields ||
+                            wctx.spawnCount > spawnCap || wctx.destroyCount > destroyCap ||
+                            wctx.parentCount > parentCap || wctx.transformCount > transformCap ||
+                            wctx.propCount > propCap || wctx.spriteCount > spriteCap ||
+                            wctx.cameraCount > cameraCap || wctx.vfxCount > vfxCap ||
+                            wctx.fieldWriteCount > fieldWriteCap || wctx.uiBindCount > uiBindCap ||
+                            wctx.uiWindowCount > uiWindowCap || wctx.localeSwitchCount > localeCap ||
+                            wctx.lifecycleCmdCount > lifecycleCap);
+        if constexpr (HasP21PresentationFields<TWorldCtx>) {
+            const uint32_t presCap = FixedArrayLen(wctx.presCmds);
+            const uint32_t ackCap = FixedArrayLen(wctx.receiptAcks);
+            if (wctx.presCmdCount > presCap || wctx.receiptAckCount > ackCap) {
+                countForged = true;
+            }
         }
+        if (countForged) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT forged or out-of-bounds command count");
+            const FirstError fe = FirstError::Make(ContractError::OutOfCapacity, ErrorStage::WireDecode,
+                                                   wctx.opCount > kScriptMaxTotalOpsPerStep ? kScriptMaxTotalOpsPerStep + 1u : 0u,
+                                                   UINT32_MAX, 0u, 0u, 0u, wctx.opCount, kScriptMaxTotalOpsPerStep);
+            world.LatchFirstError(fe);
+            return Result<void>::Failure(
+                MakeAotScriptError(ErrorCode::OutOfCapacity, "NanoAOT forged or out-of-bounds command count", fe.opIndex));
+        }
+
+        // Step 2: Check first-error latch BEFORE cmdOverflow so tail overflow NEVER masks an earlier error (script-bridge.md §4).
         if (wctx.errorLatched != 0) {
+            if constexpr (HasP21PresentationFields<TWorldCtx>) {
+                if (wctx.firstErrorCode != 0u) {
+                    // Never trust a forged firstErrorOpIndex outside [1, opCount + 1].
+                    if (wctx.firstErrorOpIndex == 0u || wctx.firstErrorOpIndex > wctx.opCount + 1u ||
+                        wctx.firstErrorOpIndex > kScriptMaxTotalOpsPerStep + 1u ||
+                        wctx.firstErrorCode > static_cast<uint32_t>(ContractError::BufferTooSmall)) {
+                        CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT forged first-error metadata");
+                        const FirstError badFe =
+                            FirstError::Make(ContractError::InvalidArgument, ErrorStage::WireDecode, 0u);
+                        world.LatchFirstError(badFe);
+                        return Result<void>::Failure(
+                            MakeAotScriptError(ErrorCode::InvalidArgument, "NanoAOT forged first-error metadata", 0u));
+                    }
+                    const ContractError cErr = static_cast<ContractError>(wctx.firstErrorCode);
+                    const ErrorStage eStage = (wctx.firstErrorStage <= static_cast<uint32_t>(ErrorStage::HotReload))
+                                                  ? static_cast<ErrorStage>(wctx.firstErrorStage)
+                                                  : ErrorStage::SemanticValidate;
+                    const FirstError fe = FirstError::Make(cErr, eStage, wctx.firstErrorOpIndex, UINT32_MAX, 0u, 0u,
+                                                           wctx.firstErrorFieldId, wctx.firstErrorRequired,
+                                                           wctx.firstErrorAvailable);
+                    const char* msg = (wctx.faultMessage != nullptr && wctx.faultMessage[0] != '\0')
+                                          ? wctx.faultMessage
+                                          : "NanoAOT script world fault";
+                    CopyBoundedUtf8(lastDiag, sizeof(lastDiag), msg);
+                    world.LatchFirstError(fe);
+                    return Result<void>::Failure(MakeAotScriptError(ContractErrorToErrorCode(cErr), lastDiag, fe.opIndex));
+                }
+            }
             ErrorCode code = ErrorCode::InvalidState;
             switch (wctx.faultCode) {
                 case 1u: code = ErrorCode::InvalidArgument; break;
@@ -706,6 +812,16 @@ struct NanoAotScriptHostImpl {
             return Result<void>::Failure(err);
         }
 
+        if (wctx.cmdOverflow != 0) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT world command buffer overflow");
+            const FirstError fe = FirstError::Make(ContractError::OutOfCapacity, ErrorStage::BatchEncode,
+                                                   wctx.opCount + 1u, UINT32_MAX, 0u, 0u, 0u,
+                                                   kScriptMaxTotalOpsPerStep + 1u, kScriptMaxTotalOpsPerStep);
+            world.LatchFirstError(fe);
+            return Result<void>::Failure(
+                MakeAotScriptError(ErrorCode::OutOfCapacity, "NanoAOT world command buffer overflow", fe.opIndex));
+        }
+
         // Advance host candidate RNG in exact lockstep with NanoAOT Pcg32 steps consumed.
         for (uint32_t r = 0u; r < wctx.rngStepsConsumed; ++r) {
             const Result<uint32_t> stepRes = world.NextRandomU32();
@@ -715,16 +831,39 @@ struct NanoAotScriptHostImpl {
             }
         }
 
-        // Replay every queued command in exact script call order so validation & opIndex latch match Interpreter 1:1.
+        // Step 3: Replay every queued command in exact script call order with unified V17 batch budgets
+        // (Scene 1024, UI 256, VFX 64, Total 2048) so validation & 1-based opIndex latch match Interpreter 1:1.
+        ScriptBatchBudgetTracker budget{};
+        budget.Reset();
+
         for (uint32_t oi = 0u; oi < wctx.opCount; ++oi) {
             const uint32_t kind = wctx.opKinds[oi];
             const uint32_t idx = wctx.opIndices[oi];
+            const uint32_t opOrdinal = oi + 1u;
+
+            if (!IsValidUnifiedOpCode(static_cast<uint16_t>(kind))) {
+                const FirstError fe = FirstError::Make(ContractError::InvalidArgument, ErrorStage::WireDecode, opOrdinal,
+                                                       UINT32_MAX, 0u, 0u, kind);
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "unknown NanoAOT op kind");
+                world.LatchFirstError(fe);
+                return Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "unknown NanoAOT op kind", opOrdinal));
+            }
+
+            const ScriptUnifiedOpCode opCode = static_cast<ScriptUnifiedOpCode>(kind);
+            const uint32_t opBytes = (kind >= 16u) ? static_cast<uint32_t>(kScriptPresentationCmdWireBytes) : 48u;
+            if (!budget.TryAcceptOp(opCode, opBytes, ErrorStage::FixedStepPreflight)) {
+                const FirstError fe = budget.errorLatch.First();
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "NanoAOT domain or batch capacity exceeded");
+                world.LatchFirstError(fe);
+                return Result<void>::Failure(MakeAotScriptError(ContractErrorToErrorCode(fe.code), lastDiag, fe.opIndex));
+            }
+
             Result<void> res = Result<void>::Success();
 
             switch (kind) {
                 case 1u: { // Spawn
-                    if (idx >= wctx.spawnCount || idx >= 512u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid spawn op index", oi));
+                    if (idx >= wctx.spawnCount || idx >= spawnCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid spawn op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.spawns[idx];
@@ -741,8 +880,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 2u: { // Destroy
-                    if (idx >= wctx.destroyCount || idx >= 512u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid destroy op index", oi));
+                    if (idx >= wctx.destroyCount || idx >= destroyCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid destroy op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.destroys[idx];
@@ -750,8 +889,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 3u: { // SetParent
-                    if (idx >= wctx.parentCount || idx >= 256u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid parent op index", oi));
+                    if (idx >= wctx.parentCount || idx >= parentCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid parent op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.parents[idx];
@@ -760,8 +899,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 4u: { // SetLocalTransform
-                    if (idx >= wctx.transformCount || idx >= 512u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid transform op index", oi));
+                    if (idx >= wctx.transformCount || idx >= transformCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid transform op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.transforms[idx];
@@ -770,8 +909,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 5u: { // SetEntityProps
-                    if (idx >= wctx.propCount || idx >= 512u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid props op index", oi));
+                    if (idx >= wctx.propCount || idx >= propCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid props op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.props[idx];
@@ -791,15 +930,15 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 6u: { // StageSpriteVisual
-                    if (idx >= wctx.spriteCount || idx >= 512u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid sprite op index", oi));
+                    if (idx >= wctx.spriteCount || idx >= spriteCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid sprite op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.sprites[idx];
                     ScriptSpriteVisualDesc desc{};
                     if (!DecodeShapeKind(c.shape, desc.shape) || !DecodeBlendMode(c.blend, desc.blend) ||
                         !DecodeSamplerMode(c.sampler, desc.sampler)) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum", oi));
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum", opOrdinal));
                         world.LatchScriptFault(res.GetError());
                         break;
                     }
@@ -820,8 +959,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 7u: { // StageCameraRequest
-                    if (idx >= wctx.cameraCount || idx >= 16u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid camera op index", oi));
+                    if (idx >= wctx.cameraCount || idx >= cameraCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid camera op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.cameras[idx];
@@ -838,8 +977,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 8u: { // StageVfxEvent
-                    if (idx >= wctx.vfxCount || idx >= 64u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid vfx op index", oi));
+                    if (idx >= wctx.vfxCount || idx >= vfxCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid vfx op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.vfxEvents[idx];
@@ -857,8 +996,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 9u: { // WriteField
-                    if (idx >= wctx.fieldWriteCount || idx >= 64u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid field op index", oi));
+                    if (idx >= wctx.fieldWriteCount || idx >= fieldWriteCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid field op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.fieldWrites[idx];
@@ -872,8 +1011,8 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 10u: { // StageUiBind
-                    if (idx >= wctx.uiBindCount || idx >= 64u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui bind op index", oi));
+                    if (idx >= wctx.uiBindCount || idx >= uiBindCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui bind op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.uiBinds[idx];
@@ -889,15 +1028,15 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 11u: { // StageUiWindow
-                    if (idx >= wctx.uiWindowCount || idx >= 16u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui window op index", oi));
+                    if (idx >= wctx.uiWindowCount || idx >= uiWindowCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui window op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.uiWindows[idx];
                     ScriptUiWindowCommand cmd{};
                     if (!DecodeUiWindowKind(c.kind, cmd.kind) ||
                         (cmd.kind == ScriptUiWindowCommandKind::Push && !DecodeUiLayerMode(c.layerMode, cmd.layerMode))) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui window enum", oi));
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid ui window enum", opOrdinal));
                         world.LatchScriptFault(res.GetError());
                         break;
                     }
@@ -914,16 +1053,16 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 12u: { // StageLocaleSwitch
-                    if (idx >= wctx.localeSwitchCount || idx >= 8u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid locale op index", oi));
+                    if (idx >= wctx.localeSwitchCount || idx >= localeCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid locale op index", opOrdinal));
                         break;
                     }
                     res = world.StageLocaleSwitch(SafeView(wctx.localeSwitches[idx]));
                     break;
                 }
                 case 13u: { // RequestLevelSwitch
-                    if (idx >= wctx.lifecycleCmdCount || idx >= 8u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid lifecycle op index", oi));
+                    if (idx >= wctx.lifecycleCmdCount || idx >= lifecycleCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid lifecycle op index", opOrdinal));
                         break;
                     }
                     const auto& c = wctx.lifecycleCmds[idx];
@@ -935,22 +1074,91 @@ struct NanoAotScriptHostImpl {
                     break;
                 }
                 case 15u: { // RequestSetPaused
-                    if (idx >= wctx.lifecycleCmdCount || idx >= 8u) {
-                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid pause op index", oi));
+                    if (idx >= wctx.lifecycleCmdCount || idx >= lifecycleCap) {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "invalid pause op index", opOrdinal));
                         break;
                     }
                     res = world.RequestSetPaused(wctx.lifecycleCmds[idx].pauseState != 0);
                     break;
                 }
-                default:
-                    res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "unknown NanoAOT op kind", oi));
-                    world.LatchScriptFault(res.GetError());
+                default: {
+                    if constexpr (HasP21PresentationFields<TWorldCtx>) {
+                        const uint32_t presCap = FixedArrayLen(wctx.presCmds);
+                        if (idx >= wctx.presCmdCount || idx >= presCap) {
+                            res = Result<void>::Failure(
+                                MakeAotScriptError(ErrorCode::InvalidArgument, "invalid presentation op index", opOrdinal));
+                            break;
+                        }
+                        const auto& raw = wctx.presCmds[idx];
+                        if (raw.opcode != kind) {
+                            res = Result<void>::Failure(
+                                MakeAotScriptError(ErrorCode::InvalidArgument, "presentation opcode mismatch", opOrdinal));
+                            break;
+                        }
+                        ScriptPresentationCmd cmd{};
+                        cmd.opcode = opCode;
+                        cmd.flags = static_cast<uint16_t>(raw.flags & 0xFFFFu);
+                        cmd.targetLocalRef = raw.targetLocalRef;
+                        cmd.secondaryLocalRef = raw.secondaryLocalRef;
+                        cmd.auxLocalRef = raw.auxLocalRef;
+                        cmd.assetGuid = raw.assetGuid;
+                        cmd.uuidHigh = raw.uuidHigh;
+                        cmd.uuidLow = raw.uuidLow;
+                        cmd.keyA = raw.keyA;
+                        cmd.keyB = raw.keyB;
+                        cmd.valueBits = raw.valueBits;
+                        if (opCode == ScriptUnifiedOpCode::PresDrawSector ||
+                            opCode == ScriptUnifiedOpCode::PresDrawPolyline) {
+                            cmd.valueBits = static_cast<uint64_t>(F32ToBits(raw.f4));
+                        }
+                        cmd.u32A = raw.u32A;
+                        cmd.u32B = raw.u32B;
+                        cmd.u32C = raw.u32C;
+                        cmd.i32A = raw.i32A;
+                        cmd.f0 = raw.f0;
+                        cmd.f1 = raw.f1;
+                        cmd.f2 = raw.f2;
+                        cmd.f3 = raw.f3;
+
+                        const uint32_t priorLocalRefs =
+                            UnifiedOpCreatesLocalRef(opCode) ? (budget.createdLocalRefs - 1u) : budget.createdLocalRefs;
+                        const FirstError valErr = ValidatePresentationCommand(cmd, opOrdinal, priorLocalRefs);
+                        if (valErr.HasError()) {
+                            world.LatchFirstError(valErr);
+                            res = Result<void>::Failure(MakeAotScriptError(ContractErrorToErrorCode(valErr.code),
+                                                                           "invalid presentation command", opOrdinal));
+                            break;
+                        }
+                        const Result<uint32_t> stageRes = world.StagePresentationCommand(cmd);
+                        if (stageRes.IsErr()) {
+                            res = stageRes.GetError();
+                        }
+                    } else {
+                        res = Result<void>::Failure(MakeAotScriptError(ErrorCode::InvalidArgument, "unknown NanoAOT op kind", opOrdinal));
+                        world.LatchScriptFault(res.GetError());
+                    }
                     break;
+                }
             }
 
             if (res.IsErr()) {
+                const FirstError fe = FirstError::Make(ErrorCodeToContractError(res.Code()),
+                                                       ErrorStage::FixedStepPreflight, opOrdinal, UINT32_MAX, 0u, 0u, kind);
+                if (!world.ErrorLatch().hasError) {
+                    world.LatchFirstError(fe);
+                }
                 CopyBoundedView(lastDiag, sizeof(lastDiag), res.GetError().message);
                 return res;
+            }
+        }
+
+        if constexpr (HasP21PresentationFields<TWorldCtx>) {
+            for (uint32_t a = 0u; a < wctx.receiptAckCount; ++a) {
+                const Result<void> ackRes = world.AcknowledgePresentationReceipt(wctx.receiptAcks[a]);
+                if (ackRes.IsErr()) {
+                    CopyBoundedView(lastDiag, sizeof(lastDiag), ackRes.GetError().message);
+                    return ackRes;
+                }
             }
         }
 

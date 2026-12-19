@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/retired_animation_fields",
+  "purpose": "Frozen ADR-0020 retired animation field fixtures matching tools/project_builder/nova_builder/pipeline.py and engine/runtime_2d/verify.py (V00, RFC-0016 §4).",
+  "adrReference": "ADR-0020",
+  "expectedBuilderErrorStage": "01_validate_config",
+  "expectedBuilderErrorCode": "retired_field_adr0020",
+  "expectedMigrationHint": "migrate animation markers to fixed-step script events",
+  "retiredProjectConfigCases": [
+    {
+      "id": "root_animJson",
+      "qualifiedField": "animJson",
+      "projectConfig": {
+        "name": "p00_retired_anim_root_json",
+        "animJson": "assets/legacy_anim.json"
+      }
+    },
+    {
+      "id": "root_animClip",
+      "qualifiedField": "animClip",
+      "projectConfig": {
+        "name": "p00_retired_anim_root_clip",
+        "animClip": "idle"
+      }
+    },
+    {
+      "id": "root_animation",
+      "qualifiedField": "animation",
+      "projectConfig": {
+        "name": "p00_retired_anim_root_obj",
+        "animation": {"clip": "idle"}
+      }
+    },
+    {
+      "id": "runtime2d_animJson",
+      "qualifiedField": "runtime2d.animJson",
+      "projectConfig": {
+        "name": "p00_retired_anim_r2d_json",
+        "runtime2d": {
+          "animJson": "assets/legacy_anim.json"
+        }
+      }
+    },
+    {
+      "id": "runtime2d_animClip",
+      "qualifiedField": "runtime2d.animClip",
+      "projectConfig": {
+        "name": "p00_retired_anim_r2d_clip",
+        "runtime2d": {
+          "animClip": "walk"
+        }
+      }
+    },
+    {
+      "id": "runtime2d_animation",
+      "qualifiedField": "runtime2d.animation",
+      "projectConfig": {
+        "name": "p00_retired_anim_r2d_obj",
+        "runtime2d": {
+          "animation": {"enabled": true}
+        }
+      }
+    }
+  ],
+  "forbiddenRuntime2dAnimationTokens": [
+    "nova_animation",
+    "engine/animation",
+    "anim::",
+    "anim_data_loader.hpp",
+    "animation.hpp",
+    "LoadAnimationClipJson",
+    "ActiveAnimationClipHash",
+    "ActiveAnimationClipName",
+    "animClockTick",
+    "animConfirmedMarkers",
+    "animClipHash",
+    "ClockBank",
+    "TweenScheduler",
+    "AnimationSystem",
+    "LoadedAnimationClip"
+  ]
+}

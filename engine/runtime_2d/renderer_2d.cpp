@@ -12,6 +12,7 @@
 #include "core/viewport.hpp"
 #include "hydration.hpp"
 #include "png_decoder_2d.hpp"
+#include "presentation/assembly/material_pipeline_registry.hpp"
 #if defined(NOVA_BACKEND_GLES3) || defined(NOVA_BACKEND_VULKAN) || defined(NOVA_BACKEND_D3D12) || defined(NOVA_BACKEND_METAL)
 #define NOVA_R2D_NATIVE_PACKAGE 1
 #else
@@ -305,6 +306,7 @@ struct Renderer2DImpl {
     struct FramePassState {
         rhi::TextureHandle targetTex{};
         rhi::TextureViewHandle targetView{};
+        rhi::Extent2D targetExtent{0u, 0u};
         rhi::ColorF clearColor{0.0f, 0.0f, 0.0f, 1.0f};
         const render::Batcher2D* batcher = nullptr;
         rhi::BufferHandle instanceBuf{};
@@ -312,6 +314,10 @@ struct Renderer2DImpl {
         rhi::BufferHandle meshIdx16Buf{};
         rhi::BufferHandle meshIdx32Buf{};
         rhi::BufferHandle viewportUbo{};
+        size_t instanceBytes = 0u;
+        size_t meshVertBytes = 0u;
+        size_t meshIdx16Bytes = 0u;
+        size_t meshIdx32Bytes = 0u;
         bool hasInstances = false;
         bool hasMeshVerts = false;
         bool hasMeshIdx16 = false;
@@ -329,6 +335,28 @@ struct Renderer2DImpl {
         bool IsEnabled(const render::RenderContext&) const override {
             return m_state != nullptr && m_state->targetTex.IsValid() && m_state->targetView.IsValid();
         }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->targetView.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->targetView;
+            outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Clear;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = m_state->clearColor;
+            outDesc.hasDepthStencil = false;
+            outDesc.targetsDefaultFramebuffer = false;
+            outDesc.surfaceExtent = m_state->targetExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->targetExtent.width, m_state->targetExtent.height};
+            outDesc.usesStencil = false;
+            outDesc.isEmptyClearOnly = true;
+            return true;
+        }
         Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
             Result<void> r = out.Add(render::PassUsage::ColorAttachmentClear(m_state->targetTex.value, rhi::StoreOp::Store));
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
@@ -342,6 +370,11 @@ struct Renderer2DImpl {
             return r;
         }
         Result<void> Execute(render::RenderContext& ctx) override {
+            // TD-020: When RenderPipeline owns the physical render pass (AllowPassMerge), the attachment
+            // LoadOp::Clear already runs at physical BeginRenderPass; never open a nested render pass.
+            if (ctx.encoder->InRenderPass()) {
+                return Result<void>::Success();
+            }
             rhi::RenderPassColorAttachment colorAtt{};
             colorAtt.view = m_state->targetView;
             colorAtt.loadOp = rhi::LoadOp::Clear;
@@ -369,6 +402,28 @@ struct Renderer2DImpl {
         bool IsEnabled(const render::RenderContext&) const override {
             return m_state != nullptr && m_state->batcher != nullptr && !m_state->batcher->Batches().IsEmpty();
         }
+        render::PassFlags Flags(const render::RenderContext&) const override {
+            return render::PassFlags::AllowPassMerge;
+        }
+        bool DescribeRenderPass(const render::RenderContext&,
+                                render::RenderPassAttachmentDesc& outDesc) const override {
+            if (m_state == nullptr || !m_state->targetView.IsValid()) {
+                return false;
+            }
+            outDesc = render::RenderPassAttachmentDesc{};
+            outDesc.colorAttachmentCount = 1u;
+            outDesc.colorAttachments[0].view = m_state->targetView;
+            outDesc.colorAttachments[0].loadOp = rhi::LoadOp::Load;
+            outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+            outDesc.colorAttachments[0].clearValue = m_state->clearColor;
+            outDesc.hasDepthStencil = false;
+            outDesc.targetsDefaultFramebuffer = false;
+            outDesc.surfaceExtent = m_state->targetExtent;
+            outDesc.renderArea = rhi::Rect2D{0, 0, m_state->targetExtent.width, m_state->targetExtent.height};
+            outDesc.usesStencil = false;
+            outDesc.isEmptyClearOnly = false;
+            return true;
+        }
         Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
             Result<void> r = out.Add(render::PassUsage::ColorAttachmentLoad(m_state->targetTex.value, rhi::StoreOp::Store));
             if (r.IsErr()) {
@@ -381,30 +436,42 @@ struct Renderer2DImpl {
                     return r;
                 }
             }
-            if (m_state->hasInstances && m_state->instanceBuf.IsValid()) {
-                r = out.Add(render::PassUsage::BufferRead(m_state->instanceBuf.value, rhi::PipelineStage::VertexInput,
-                                                          rhi::AccessFlags::VertexBufferRead, 0u, 0u));
+            if (m_state->hasInstances && m_state->instanceBuf.IsValid() && m_state->instanceBytes > 0u) {
+                render::PassUsage u = render::PassUsage::BufferRead(
+                    m_state->instanceBuf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead, 0u,
+                    static_cast<uint64_t>(m_state->instanceBytes));
+                u.dynamicSize = true;
+                r = out.Add(u);
                 if (r.IsErr()) {
                     return r;
                 }
             }
-            if (m_state->hasMeshVerts && m_state->meshVertBuf.IsValid()) {
-                r = out.Add(render::PassUsage::BufferRead(m_state->meshVertBuf.value, rhi::PipelineStage::VertexInput,
-                                                          rhi::AccessFlags::VertexBufferRead, 0u, 0u));
+            if (m_state->hasMeshVerts && m_state->meshVertBuf.IsValid() && m_state->meshVertBytes > 0u) {
+                render::PassUsage u = render::PassUsage::BufferRead(
+                    m_state->meshVertBuf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::VertexBufferRead, 0u,
+                    static_cast<uint64_t>(m_state->meshVertBytes));
+                u.dynamicSize = true;
+                r = out.Add(u);
                 if (r.IsErr()) {
                     return r;
                 }
             }
-            if (m_state->hasMeshIdx16 && m_state->meshIdx16Buf.IsValid()) {
-                r = out.Add(render::PassUsage::BufferRead(m_state->meshIdx16Buf.value, rhi::PipelineStage::VertexInput,
-                                                          rhi::AccessFlags::IndexBufferRead, 0u, 0u));
+            if (m_state->hasMeshIdx16 && m_state->meshIdx16Buf.IsValid() && m_state->meshIdx16Bytes > 0u) {
+                render::PassUsage u = render::PassUsage::BufferRead(
+                    m_state->meshIdx16Buf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::IndexBufferRead, 0u,
+                    static_cast<uint64_t>(m_state->meshIdx16Bytes));
+                u.dynamicSize = true;
+                r = out.Add(u);
                 if (r.IsErr()) {
                     return r;
                 }
             }
-            if (m_state->hasMeshIdx32 && m_state->meshIdx32Buf.IsValid()) {
-                r = out.Add(render::PassUsage::BufferRead(m_state->meshIdx32Buf.value, rhi::PipelineStage::VertexInput,
-                                                          rhi::AccessFlags::IndexBufferRead, 0u, 0u));
+            if (m_state->hasMeshIdx32 && m_state->meshIdx32Buf.IsValid() && m_state->meshIdx32Bytes > 0u) {
+                render::PassUsage u = render::PassUsage::BufferRead(
+                    m_state->meshIdx32Buf.value, rhi::PipelineStage::VertexInput, rhi::AccessFlags::IndexBufferRead, 0u,
+                    static_cast<uint64_t>(m_state->meshIdx32Bytes));
+                u.dynamicSize = true;
+                r = out.Add(u);
                 if (r.IsErr()) {
                     return r;
                 }
@@ -432,14 +499,22 @@ struct Renderer2DImpl {
                 return Result<void>::Success();
             };
 
-            rhi::BufferHandle declaredExtBuf[32]{};
+            struct DeclaredExtBufRange {
+                rhi::BufferHandle buf{};
+                rhi::AccessFlags access = rhi::AccessFlags::None;
+                uint64_t offset = 0u;
+                uint64_t sizeBytes = 0u;
+            };
+            DeclaredExtBufRange declaredExtBuf[32]{};
             uint32_t declaredExtBufCount = 0u;
-            auto addExtBuf = [&](rhi::BufferHandle b, rhi::AccessFlags access) noexcept -> Result<void> {
-                if (!b.IsValid()) {
+            auto addExtBuf = [&](rhi::BufferHandle b, rhi::AccessFlags access, uint64_t offset,
+                                 uint64_t sizeBytes) noexcept -> Result<void> {
+                if (!b.IsValid() || sizeBytes == 0u) {
                     return Result<void>::Success();
                 }
                 for (uint32_t i = 0u; i < declaredExtBufCount; ++i) {
-                    if (declaredExtBuf[i] == b) {
+                    if (declaredExtBuf[i].buf == b && declaredExtBuf[i].access == access &&
+                        declaredExtBuf[i].offset == offset && declaredExtBuf[i].sizeBytes == sizeBytes) {
                         return Result<void>::Success();
                     }
                 }
@@ -447,8 +522,9 @@ struct Renderer2DImpl {
                     return Result<void>::Failure(MakeRendererError(
                         ErrorCode::OutOfCapacity, "pass exceeds 32 distinct external buffer declarations", 36u));
                 }
-                declaredExtBuf[declaredExtBufCount++] = b;
-                return out.Add(render::PassUsage::BufferRead(b.value, rhi::PipelineStage::VertexInput, access, 0u, 0u));
+                declaredExtBuf[declaredExtBufCount++] = DeclaredExtBufRange{b, access, offset, sizeBytes};
+                return out.Add(render::PassUsage::BufferRead(b.value, rhi::PipelineStage::VertexInput, access, offset,
+                                                             sizeBytes));
             };
 
             const Span<const render::DrawBatch2D> batches = m_state->batcher->Batches();
@@ -473,11 +549,15 @@ struct Renderer2DImpl {
                         return r;
                     }
                     if (b.usesExternalGpuBuffers) {
-                        r = addExtBuf(b.externalVertexBuffer, rhi::AccessFlags::VertexBufferRead);
+                        const uint64_t vbBytes = static_cast<uint64_t>(b.vertexCount) * sizeof(render::Vertex2D);
+                        r = addExtBuf(b.externalVertexBuffer, rhi::AccessFlags::VertexBufferRead, 0u, vbBytes);
                         if (r.IsErr()) {
                             return r;
                         }
-                        r = addExtBuf(b.externalIndexBuffer, rhi::AccessFlags::IndexBufferRead);
+                        const uint64_t idxElemBytes = (b.indexFormat == rhi::IndexFormat::Uint16) ? 2u : 4u;
+                        const uint64_t ibOffset = static_cast<uint64_t>(b.externalIndexOffset) * idxElemBytes;
+                        const uint64_t ibBytes = static_cast<uint64_t>(b.elementCount) * idxElemBytes;
+                        r = addExtBuf(b.externalIndexBuffer, rhi::AccessFlags::IndexBufferRead, ibOffset, ibBytes);
                         if (r.IsErr()) {
                             return r;
                         }
@@ -503,7 +583,10 @@ struct Renderer2DImpl {
             return Result<void>::Success();
         }
         Result<void> Execute(render::RenderContext& ctx) override {
-            Result<render::BatchSubmitResult> rec = m_state->batcher->Record(*ctx.encoder);
+            // TD-020: Graph-owned physical render pass uses RecordDraws (no nested Begin/EndRenderPass).
+            Result<render::BatchSubmitResult> rec = ctx.encoder->InRenderPass()
+                                                        ? m_state->batcher->RecordDraws(*ctx.encoder)
+                                                        : m_state->batcher->Record(*ctx.encoder);
             if (rec.IsErr()) {
                 return rec.GetError();
             }
@@ -545,6 +628,8 @@ struct Renderer2DImpl {
           buildId(alloc),
           clearPass(&passState),
           batchPass(&passState),
+          plannedUploadsScratch(alloc),
+          bufferRangesScratch(alloc),
           retiredExternalViews(alloc),
           projectTextures(alloc),
           retiredSprites(alloc) {
@@ -584,6 +669,8 @@ struct Renderer2DImpl {
     uint32_t graphFrameIndex = 0u;
     rhi::CommandEncoder segEncoders[2]{};
     rhi::CommandBuffer segCmdBufs[2]{};
+    Array<render::PlannedBufferUpload> plannedUploadsScratch;
+    Array<rhi::BufferValidRange> bufferRangesScratch;
 
     // C10 BatchFrames2D (3-slot ring + bounded bind group cache).
     render::BatchFrames2D batchFrames;
@@ -631,9 +718,6 @@ struct Renderer2DImpl {
 
 R2D_NOINLINE Result<void> Renderer2D::UploadTextureRGBA8(rhi::TextureHandle texture, uint32_t width, uint32_t height,
                                                          Span<const uint8_t> pixels) noexcept {
-    if (m_device->GetBackendType() == rhi::BackendType::Null) {
-        return Result<void>::Success();
-    }
     rhi::BufferDesc bd{};
     bd.label = R2D_LABEL("Runtime2D.TexUpload");
     bd.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
@@ -990,45 +1074,29 @@ R2D_NOINLINE void SeedTextureInTracker(Renderer2DImpl& impl, rhi::IDevice& devic
         return;
     }
     rhi::ResourceStateTracker& tracker = impl.renderPipeline.StateTracker();
+    const Result<rhi::NormalizedTextureDesc> td = device.GetTextureDesc(tex);
+    if (td.IsErr()) {
+        return;
+    }
     if (!tracker.HasResource(rhi::ResourceKind::Texture, tex.value)) {
-        const Result<rhi::NormalizedTextureDesc> td = device.GetTextureDesc(tex);
-        if (td.IsErr()) {
-            return;
-        }
         (void)tracker.RegisterTexture(tex.value, td.Value());
     }
-    const Result<rhi::ResourceSnapshot> q =
-        tracker.Query(rhi::ResourceKind::Texture, tex.value, 0u, 0u, rhi::TextureAspect::Color, false);
-    if (q.IsOk() && !q.Value().contentsValid) {
-        rhi::ResourceUse initUse{};
-        initUse.kind = rhi::ResourceKind::Texture;
-        initUse.handle = tex.value;
-        initUse.stages = rhi::PipelineStage::Transfer;
-        initUse.access = rhi::AccessFlags::TransferWrite;
-        initUse.layout = rhi::ResourceLayout::CopyDst;
-        initUse.writes = true;
-        initUse.needsOldContents = false;
-        initUse.fullCoverage = true;
-        initUse.initializesContents = true;
-        initUse.baseMipLevel = 0u;
-        initUse.mipLevelCount = 1u;
-        initUse.baseArrayLayer = 0u;
-        initUse.layerCount = 1u;
-        initUse.aspect = rhi::TextureAspect::Color;
-        if (tracker.BeginScope(++impl.externalSeedScopeId).IsOk()) {
-            (void)tracker.RecordUse(initUse);
-            if (tracker.EndScope().IsOk()) {
-                tracker.CommitSubmission();
-            } else {
-                tracker.AbortSubmission();
-            }
-        }
+    const Result<bool> alreadyValid =
+        tracker.IsTextureSubresourceValid(tex, 0u, 0u, rhi::TextureAspect::Color, false);
+    if (alreadyValid.IsOk() && alreadyValid.Value()) {
+        return;
+    }
+    // TD-015: Never forge fullCoverage=true for uninitialized or partially written textures.
+    // Sync committed validity strictly from RHI device ground truth.
+    if (device.IsTextureSubresourceWritten(tex, 0u, 0u, rhi::TextureAspect::Color)) {
+        const rhi::Extent3D ext{td.Value().extent.width, td.Value().extent.height, 1u};
+        (void)tracker.MarkExternalTextureRegionWritten(tex, 0u, 0u, rhi::TextureAspect::Color,
+                                                       rhi::Origin3D{0u, 0u, 0u}, ext, rhi::ResourceLayout::CopyDst,
+                                                       true);
     }
 }
 
-R2D_NOINLINE void SeedBufferInTracker(Renderer2DImpl& impl, rhi::IDevice& device, rhi::BufferHandle buf,
-                                      bool trackRollback, rhi::BufferHandle* rollbackBufs,
-                                      uint32_t& rollbackCount) noexcept {
+R2D_NOINLINE void SeedBufferInTracker(Renderer2DImpl& impl, rhi::IDevice& device, rhi::BufferHandle buf) noexcept {
     if (!buf.IsValid()) {
         return;
     }
@@ -1041,29 +1109,15 @@ R2D_NOINLINE void SeedBufferInTracker(Renderer2DImpl& impl, rhi::IDevice& device
     if (!tracker.HasResource(rhi::ResourceKind::Buffer, buf.value)) {
         (void)tracker.RegisterBuffer(buf.value, bufSize);
     }
-    const Result<bool> valid = tracker.IsBufferRangeValid(buf.value, 0u, bufSize, false);
-    if (valid.IsOk() && !valid.Value()) {
-        rhi::ResourceUse initUse{};
-        initUse.kind = rhi::ResourceKind::Buffer;
-        initUse.handle = buf.value;
-        initUse.stages = rhi::PipelineStage::Transfer;
-        initUse.access = rhi::AccessFlags::TransferWrite;
-        initUse.writes = true;
-        initUse.needsOldContents = false;
-        initUse.fullCoverage = true;
-        initUse.initializesContents = true;
-        initUse.offset = 0u;
-        initUse.sizeBytes = 0u;
-        if (tracker.BeginScope(++impl.externalSeedScopeId).IsOk()) {
-            (void)tracker.RecordUse(initUse);
-            if (tracker.EndScope().IsOk()) {
-                tracker.CommitSubmission();
-                if (trackRollback && rollbackBufs != nullptr && rollbackCount < 8u) {
-                    rollbackBufs[rollbackCount++] = buf;
-                }
-            } else {
-                tracker.AbortSubmission();
-            }
+    // TD-015: Mirror ONLY true committed written byte intervals from the device (never forge fullCoverage).
+    impl.bufferRangesScratch.Clear();
+    if (device.GetBufferWrittenRanges(buf, impl.bufferRangesScratch).IsErr()) {
+        return;
+    }
+    for (size_t i = 0u; i < impl.bufferRangesScratch.Size(); ++i) {
+        const rhi::BufferValidRange& r = impl.bufferRangesScratch.Data()[i];
+        if (r.size > 0u) {
+            (void)tracker.MarkExternalBufferWritten(buf, r.offset, r.size, true);
         }
     }
 }
@@ -2036,6 +2090,7 @@ Result<void> Renderer2D::Initialize(const Renderer2DConfig& config) noexcept {
     m_cachedExternalSpriteRgba = Array<uint8_t>(m_allocator);
     m_visibilityResults = Array<ActorVisibilityResult>(m_allocator);
     if (!m_visibilityResults.Reserve(kDefaultSceneEntityCapacity) ||
+        !m_impl->plannedUploadsScratch.Reserve(16u) || !m_impl->bufferRangesScratch.Reserve(16u) ||
         !m_impl->retiredExternalViews.Reserve(kMaxExternalViewCache * 3u) ||
         !m_impl->projectTextures.Reserve(kMaxProjectTextures)) {
         Shutdown();
@@ -2170,7 +2225,8 @@ void Renderer2D::OnDeviceLost() noexcept {
     }
     m_deviceLost = true;
     m_readbackPending = false;
-    // C07-01 / C22-04: On device loss, NEVER wait on dead GPU signals; invalidate old caches/pipelines/fences immediately.
+    // C07-01 / C22-04 / TD-019: On device loss, NEVER wait on dead GPU signals; invalidate old caches/pipelines/fences immediately.
+    presentation::InvalidateAppMaterialRegistryGeneration(this, m_deviceGeneration);
     DestroyDeviceResources(m_device != nullptr && !m_device->IsLost());
     m_device = nullptr;
 }
@@ -2206,6 +2262,7 @@ Result<void> Renderer2D::RebindDevice(rhi::IDevice* newDevice, IReadbackProvider
     }
 
     if (m_device != nullptr) {
+        presentation::InvalidateAppMaterialRegistryGeneration(this, m_deviceGeneration);
         DestroyDeviceResources(!m_device->IsLost());
         m_device = nullptr;
     }
@@ -2225,13 +2282,17 @@ Result<void> Renderer2D::RebindDevice(rhi::IDevice* newDevice, IReadbackProvider
         return step;
     }
     m_deviceLost = false;
+    presentation::NotifyAppDeviceRebound(this, m_deviceGeneration, m_device);
     return Result<void>::Success();
 }
 
 void Renderer2D::Shutdown() noexcept {
+    presentation::UnbindAppMaterialRegistry(this);
     DestroyDeviceResources(m_device != nullptr && !m_device->IsLost());
     if (m_impl != nullptr) {
         m_impl->activeSpriteLease = {};
+        m_impl->plannedUploadsScratch.Reset();
+        m_impl->bufferRangesScratch.Reset();
         m_impl->retiredExternalViews.Reset();
         m_impl->projectTextures.Reset();
         m_impl->retiredSprites.Reset();
@@ -3381,6 +3442,7 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
     if (step.IsOk()) {
         m_impl->passState.targetTex = targetTex;
         m_impl->passState.targetView = targetView;
+        m_impl->passState.targetExtent = rhi::Extent2D{m_width, m_height};
         m_impl->passState.clearColor = clearColor;
         m_impl->passState.batcher = &batcher;
         m_impl->passState.instanceBuf = slot.instanceBuf;
@@ -3388,6 +3450,10 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
         m_impl->passState.meshIdx16Buf = slot.meshIdx16Buf;
         m_impl->passState.meshIdx32Buf = slot.meshIdx32Buf;
         m_impl->passState.viewportUbo = slot.viewportUbo;
+        m_impl->passState.instanceBytes = instBytes;
+        m_impl->passState.meshVertBytes = vertBytes;
+        m_impl->passState.meshIdx16Bytes = idx16Bytes;
+        m_impl->passState.meshIdx32Bytes = idx32Bytes;
         m_impl->passState.hasInstances = instBytes > 0u;
         m_impl->passState.hasMeshVerts = vertBytes > 0u;
         m_impl->passState.hasMeshIdx16 = idx16Bytes > 0u;
@@ -3406,9 +3472,20 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
 #endif
         const uint32_t enabledPassCount = batches.IsEmpty() ? 1u : 2u;
 
+        rhi::CommandEncoderDescriptor encDesc{};
+        if (!batches.IsEmpty()) {
+            const Result<rhi::CommandEncoderDescriptor> sized =
+                batcher.ComputeCommandRegionSize(32u, 0u, R2D_LABEL("Runtime2D.Segment"));
+            if (sized.IsOk()) {
+                encDesc = sized.Value();
+            } else {
+                step = sized.GetError();
+            }
+        }
+
         render::FrameSegmentSpec segSpecs[2]{};
         for (uint32_t s = 0u; s < segCount && step.IsOk(); ++s) {
-            step = m_impl->segEncoders[s].Initialize(*m_device, m_allocator, {});
+            step = m_impl->segEncoders[s].Initialize(*m_device, m_allocator, encDesc);
         }
         if (step.IsOk()) {
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
@@ -3426,146 +3503,160 @@ Result<void> Renderer2D::RenderFrame(const render::Graphics2D& graphics, render:
             const uint32_t uploadSegIdx = 0u;
 #endif
 
-            struct PreSubmitCtx {
-                rhi::IDevice* device = nullptr;
-                const render::Batcher2D* batcher = nullptr;
-                Renderer2DImpl* impl = nullptr;
-                uint32_t uploadSegmentIndex = 0u;
-                bool hasBatches = false;
-                uint64_t uploadedBytes = 0u;
-                uint64_t* presentStartNs = nullptr;
-            } preCtx{m_device, &batcher, m_impl, uploadSegIdx, !batches.IsEmpty(), 0u, &presentStartNs};
-
-            auto preSubmitFn = [](rhi::u32 segIdx, void* raw) noexcept -> Result<void> {
-                auto* pc = static_cast<PreSubmitCtx*>(raw);
-                if (segIdx == 0u && pc->presentStartNs != nullptr) {
-                    *pc->presentStartNs = pc->impl->SampleClockNs();
-                }
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
-                if (segIdx == 1u && pc->impl->faultMode == RenderGraphFaultMode::FailSecondSegmentPreSubmit) {
-                    return Result<void>::Failure(
-                        MakeRendererError(ErrorCode::InternalError, "injected second segment pre-submit failure", 61u));
-                }
-#endif
-                if (pc->hasBatches && segIdx == pc->uploadSegmentIndex) {
-                    const Span<const render::BatchUpload2D> uploads = pc->batcher->Uploads();
-                    for (size_t i = 0u; i < uploads.Size(); ++i) {
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
-                        if (pc->impl->faultMode == RenderGraphFaultMode::FailMidUpload &&
-                            (i == 1u || (uploads.Size() == 1u && i == 0u))) {
-                            return Result<void>::Failure(
-                                MakeRendererError(ErrorCode::IOError, "injected mid-upload failure", 62u));
-                        }
-#endif
-                        const render::BatchUpload2D& u = uploads[i];
-                        Result<void> wr = pc->device->WriteBuffer(u.buffer, u.offset, u.bytes);
-                        if (wr.IsErr()) {
-                            return wr;
-                        }
-                        pc->uploadedBytes += static_cast<uint64_t>(u.bytes.Size());
-                    }
-                }
-                return Result<void>::Success();
-            };
-
-            rhi::BufferHandle newlySeededSlotBufs[8]{};
-            uint32_t newlySeededSlotBufCount = 0u;
-
-            // Seed already-completed texture uploads and dynamic frame slot buffers; any newly seeded
-            // slot buffer is explicitly invalidated in ResourceStateTracker if upload or submit fails!
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                SeedTextureInTracker(*m_impl, *m_device, coreTexs[i]);
-            }
-            for (size_t i = 0u; i < m_impl->projectTextures.Size(); ++i) {
-                SeedTextureInTracker(*m_impl, *m_device, m_impl->projectTextures.Data()[i].texture);
-            }
-            for (uint32_t i = 0u; i < m_impl->externalViewCount; ++i) {
-                SeedTextureInTracker(*m_impl, *m_device, m_impl->externalViews[i].texture);
-            }
+            // TD-014: Populate RenderPipeline plannedUploads once; autoFlushPlannedUploads=true flushes
+            // each live upload once after whole-frame preflight (zero double-upload in preSubmitFn!).
+            m_impl->plannedUploadsScratch.Clear();
+            uint64_t plannedUploadTotalBytes = 0u;
             if (!batches.IsEmpty()) {
-                SeedBufferInTracker(*m_impl, *m_device, slot.viewportUbo, !slot.uboValidInTracker, newlySeededSlotBufs,
-                                    newlySeededSlotBufCount);
-            }
-            for (uint32_t i = 0u; i < 4u; ++i) {
-                if (slotSpecs[i].bytes > 0u) {
-                    SeedBufferInTracker(*m_impl, *m_device, *slotSpecs[i].buf, !(*slotSpecs[i].validInTracker),
-                                        newlySeededSlotBufs, newlySeededSlotBufCount);
+                const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
+                if (!m_impl->plannedUploadsScratch.Reserve(uploads.Size())) {
+                    step = Result<void>::Failure(
+                        MakeRendererError(ErrorCode::OutOfMemory, "planned upload scratch allocation failed", 63u));
+                }
+                for (size_t i = 0u; i < uploads.Size() && step.IsOk(); ++i) {
+                    const render::BatchUpload2D& u = uploads[i];
+                    render::PlannedBufferUpload pu{};
+                    pu.buffer = u.buffer;
+                    pu.offset = u.offset;
+                    pu.bytes = u.bytes;
+                    pu.segmentIndex = uploadSegIdx;
+                    pu.beforePassIndex = 1u;
+                    pu.exclusiveToPass = false;
+                    pu.dynamicSize = (u.buffer == slot.instanceBuf || u.buffer == slot.meshVertBuf ||
+                                      u.buffer == slot.meshIdx16Buf || u.buffer == slot.meshIdx32Buf);
+                    (void)m_impl->plannedUploadsScratch.TryPushBack(pu);
+                    plannedUploadTotalBytes += static_cast<uint64_t>(u.bytes.Size());
                 }
             }
-            for (size_t bi = 0u; bi < batches.Size(); ++bi) {
-                const render::DrawBatch2D& b = batches[bi];
-                if (b.usesExternalGpuBuffers) {
-                    SeedBufferInTracker(*m_impl, *m_device, b.externalVertexBuffer, false, nullptr,
-                                        newlySeededSlotBufCount);
-                    SeedBufferInTracker(*m_impl, *m_device, b.externalIndexBuffer, false, nullptr,
-                                        newlySeededSlotBufCount);
-                }
-                for (uint32_t s = 0u; s < b.textureSlotCount && s < 4u; ++s) {
-                    SeedTextureInTracker(*m_impl, *m_device, b.textureSlots[s]);
-                }
-            }
-
-            m_impl->renderWorld.SetFrameIndex(++m_impl->graphFrameIndex);
-            render::RenderContext rctx{};
-            rctx.device = m_device;
-            rctx.encoder = &m_impl->segEncoders[0];
-            rctx.renderWorld = &m_impl->renderWorld;
-            rctx.activeViewport = &m_impl->viewport;
-            rctx.sceneColorView = targetView;
-            rctx.frameIndex = m_impl->graphFrameIndex;
-            rctx.clockNowNs = &Renderer2DImpl::SampleClockStatic;
-            rctx.clockUserData = m_impl;
-            rctx.deferStateCommit = true;
-            rctx.resourceVersionHint = m_impl->graphResourceVersion;
-
-            step = m_impl->renderPipeline.ExecuteSegmentedFrame(
-                rctx, Span<const render::FrameSegmentSpec>(segSpecs, segCount), preSubmitFn, &preCtx, segResult);
-            presentEndNs = m_impl->SampleClockNs();
 
             if (step.IsOk()) {
-                // A clear-only submission did not upload this slot's camera constants.
-                if (!batches.IsEmpty()) {
-                    slot.uboDirty = false;
-                    slot.uboValidInTracker = true;
-                }
-                if (instBytes > 0u) {
-                    slot.instanceValidInTracker = true;
-                }
-                if (vertBytes > 0u) {
-                    slot.meshVertValidInTracker = true;
-                }
-                if (idx16Bytes > 0u) {
-                    slot.meshIdx16ValidInTracker = true;
-                }
-                if (idx32Bytes > 0u) {
-                    slot.meshIdx32ValidInTracker = true;
-                }
-                stats.chunksSubmitted = segResult.succeededSegments;
-                stats.drawCalls = m_impl->passState.recordedResult.drawCallsEncoded;
-                stats.uploadBytes = preCtx.uploadedBytes;
-                stats.submissionToken = segResult.lastValidPrefixToken;
-            } else {
-                // P1-03: Partial upload or frame failure MUST NEVER leave unuploaded/partially-uploaded buffers
-                // marked validly initialized in ResourceStateTracker!
-                rhi::ResourceStateTracker& tracker = m_impl->renderPipeline.StateTracker();
-                for (uint32_t i = 0u; i < newlySeededSlotBufCount; ++i) {
-                    tracker.InvalidateResourceContents(rhi::ResourceKind::Buffer, newlySeededSlotBufs[i].value, 0u, 0u);
-                }
-#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
-                if (m_impl->faultMode == RenderGraphFaultMode::FailMidUpload) {
-                    const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
-                    for (size_t i = 0u; i < uploads.Size(); ++i) {
-                        tracker.InvalidateResourceContents(rhi::ResourceKind::Buffer, uploads[i].buffer.value, 0u, 0u);
+                struct PreSubmitCtx {
+                    Renderer2DImpl* impl = nullptr;
+                    uint32_t uploadSegmentIndex = 0u;
+                    bool hasBatches = false;
+                    uint64_t* presentStartNs = nullptr;
+                } preCtx{m_impl, uploadSegIdx, !batches.IsEmpty(), &presentStartNs};
+
+                auto preSubmitFn = [](rhi::u32 segIdx, void* raw) noexcept -> Result<void> {
+                    auto* pc = static_cast<PreSubmitCtx*>(raw);
+                    if (segIdx == 0u && pc->presentStartNs != nullptr) {
+                        *pc->presentStartNs = pc->impl->SampleClockNs();
                     }
-                    slot.uboValidInTracker = false;
-                    slot.instanceValidInTracker = false;
-                    slot.meshVertValidInTracker = false;
-                    slot.meshIdx16ValidInTracker = false;
-                    slot.meshIdx32ValidInTracker = false;
-                }
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+                    if (segIdx == 1u && pc->impl->faultMode == RenderGraphFaultMode::FailSecondSegmentPreSubmit) {
+                        return Result<void>::Failure(MakeRendererError(
+                            ErrorCode::InternalError, "injected second segment pre-submit failure", 61u));
+                    }
+                    if (pc->hasBatches && segIdx == pc->uploadSegmentIndex &&
+                        pc->impl->faultMode == RenderGraphFaultMode::FailMidUpload) {
+                        return Result<void>::Failure(
+                            MakeRendererError(ErrorCode::IOError, "injected mid-upload failure", 62u));
+                    }
 #endif
-                stats.chunksSubmitted = segResult.succeededSegments;
-                stats.submissionToken = segResult.lastValidPrefixToken;
+                    return Result<void>::Success();
+                };
+
+                // TD-015: Sync ONLY genuinely committed written ranges from the RHI device into tracker.
+                // Never forge fullCoverage=true; this frame's dynamic uploads enter candidate state via plannedUploads.
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    SeedTextureInTracker(*m_impl, *m_device, coreTexs[i]);
+                }
+                for (size_t i = 0u; i < m_impl->projectTextures.Size(); ++i) {
+                    SeedTextureInTracker(*m_impl, *m_device, m_impl->projectTextures.Data()[i].texture);
+                }
+                for (uint32_t i = 0u; i < m_impl->externalViewCount; ++i) {
+                    SeedTextureInTracker(*m_impl, *m_device, m_impl->externalViews[i].texture);
+                }
+                if (!batches.IsEmpty()) {
+                    SeedBufferInTracker(*m_impl, *m_device, slot.viewportUbo);
+                }
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    if (slotSpecs[i].bytes > 0u) {
+                        SeedBufferInTracker(*m_impl, *m_device, *slotSpecs[i].buf);
+                    }
+                }
+                for (size_t bi = 0u; bi < batches.Size(); ++bi) {
+                    const render::DrawBatch2D& b = batches[bi];
+                    if (b.usesExternalGpuBuffers) {
+                        SeedBufferInTracker(*m_impl, *m_device, b.externalVertexBuffer);
+                        SeedBufferInTracker(*m_impl, *m_device, b.externalIndexBuffer);
+                    }
+                    for (uint32_t s = 0u; s < b.textureSlotCount && s < 4u; ++s) {
+                        SeedTextureInTracker(*m_impl, *m_device, b.textureSlots[s]);
+                    }
+                }
+
+                m_impl->renderWorld.SetFrameIndex(++m_impl->graphFrameIndex);
+                render::RenderContext rctx{};
+                rctx.device = m_device;
+                rctx.encoder = &m_impl->segEncoders[0];
+                rctx.renderWorld = &m_impl->renderWorld;
+                rctx.activeViewport = &m_impl->viewport;
+                rctx.sceneColorView = targetView;
+                rctx.frameIndex = m_impl->graphFrameIndex;
+                rctx.clockNowNs = &Renderer2DImpl::SampleClockStatic;
+                rctx.clockUserData = m_impl;
+                rctx.deferStateCommit = true;
+                rctx.resourceVersionHint = m_impl->graphResourceVersion;
+                rctx.plannedUploads = m_impl->plannedUploadsScratch.AsSpan();
+                rctx.autoFlushPlannedUploads = true;
+                rctx.preflightHandle = m_device->GetPreflightHandle();
+
+                step = m_impl->renderPipeline.ExecuteSegmentedFrame(
+                    rctx, Span<const render::FrameSegmentSpec>(segSpecs, segCount), preSubmitFn, &preCtx, segResult);
+                presentEndNs = m_impl->SampleClockNs();
+
+                if (step.IsOk()) {
+                    // A clear-only submission did not upload this slot's camera constants.
+                    if (!batches.IsEmpty()) {
+                        slot.uboDirty = false;
+                        slot.uboValidInTracker = true;
+                    }
+                    if (instBytes > 0u) {
+                        slot.instanceValidInTracker = true;
+                    }
+                    if (vertBytes > 0u) {
+                        slot.meshVertValidInTracker = true;
+                    }
+                    if (idx16Bytes > 0u) {
+                        slot.meshIdx16ValidInTracker = true;
+                    }
+                    if (idx32Bytes > 0u) {
+                        slot.meshIdx32ValidInTracker = true;
+                    }
+                    stats.chunksSubmitted = segResult.succeededSegments;
+                    stats.drawCalls = m_impl->passState.recordedResult.drawCallsEncoded;
+                    stats.uploadBytes = segResult.succeededPlannedUploads > 0u ? plannedUploadTotalBytes : 0u;
+                    stats.submissionToken = segResult.lastValidPrefixToken;
+                } else {
+                    // P1-03 / TD-014 / TD-015: Partial upload or frame failure MUST NEVER leave unuploaded/failed
+                    // buffers marked validly initialized in ResourceStateTracker!
+                    rhi::ResourceStateTracker& tracker = m_impl->renderPipeline.StateTracker();
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+                    if (m_impl->faultMode == RenderGraphFaultMode::FailMidUpload) {
+                        const Span<const render::BatchUpload2D> uploads = batcher.Uploads();
+                        for (size_t i = 0u; i < uploads.Size(); ++i) {
+                            tracker.InvalidateResourceContents(rhi::ResourceKind::Buffer, uploads[i].buffer.value, 0u,
+                                                               0u);
+                        }
+                        slot.uboDirty = true;
+                        slot.uboValidInTracker = false;
+                        slot.instanceValidInTracker = false;
+                        slot.meshVertValidInTracker = false;
+                        slot.meshIdx16ValidInTracker = false;
+                        slot.meshIdx32ValidInTracker = false;
+                    }
+#else
+                    (void)tracker;
+#endif
+                    stats.chunksSubmitted = segResult.succeededSegments;
+                    stats.submissionToken = segResult.lastValidPrefixToken;
+                }
+            } else {
+                for (uint32_t s = 0u; s < segCount; ++s) {
+                    m_impl->segEncoders[s].Abort();
+                }
+                presentEndNs = m_impl->SampleClockNs();
             }
         }
     } else {

@@ -12,7 +12,10 @@ import tempfile
 TARGETS = {profile: "RGBA8" for profile in (
     "web_webgl2", "android_gles3", "android_vulkan", "windows_d3d12", "ios_metal",
 )}
-KINDS = ("Texture", "Atlas", "Material", "Prefab", "Scene", "Font", "UIDocument", "UIStyle", "Script", "Blob")
+KINDS = (
+    "Texture", "Atlas", "Material", "Prefab", "Scene", "Font", "UIDocument", "UIStyle", "Script", "Blob",
+    "SpriteMap", "PrefabTree", "Effect", "Mesh", "Spine",
+)
 # Per-publication safety ceilings. Keep v1 row and manifest limits in sync
 # with engine/asset/cook/cooked_bundle.cpp.
 MAX_ASSETS = 16_384

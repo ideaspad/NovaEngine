@@ -44,11 +44,13 @@ struct ScriptStepCtx {
 
 // Borrowed per-call bridge adapter over IScriptWorldContext.
 // Never exposes render-graph handles, RHI device queues, or raw engine pointers to scripts.
-// Kept compact (< 512 B) so WASM 64 KiB stack budget is never threatened; string returns
+// Kept compact (< 768 B) so WASM 64 KiB stack budget is never threatened; string returns
 // allocate directly into daScript's per-call stringHeap (reclaimed by InvocationCleanup).
 struct ScriptWorldBridgeCtx {
     IScriptWorldContext* world = nullptr;
     ScriptStepInfo stepInfo{};
+    uint64_t programGeneration = 1u;
+    ScriptBatchBudgetTracker batch{};
 
     bool hasCachedAction = false;
     uint64_t cachedActionId = 0u;
@@ -540,6 +542,10 @@ bool PointerActiveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
 uint32_t UiActionEventCountFn(const ScriptWorldBridgeCtx& ctx) {
     return ctx.world != nullptr ? ctx.world->UiActionEventCount() : 0u;
 }
+uint64_t UiActionEventSequenceFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
+    const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
+    return ev != nullptr ? ev->sequence : 0u;
+}
 uint32_t UiActionEventIdFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
     const ScriptUiActionEvent* ev = ResolveCachedUiEvent(ctx, index);
     return ev != nullptr ? ev->actionId : 0u;
@@ -698,10 +704,65 @@ bool EntityAliveFn(ScriptWorldBridgeCtx& ctx, uint32_t index) {
     return e != nullptr && e->alive;
 }
 
+// Shared pre-append latch helper ensuring identical first-error indices across Interpreter & NanoAOT.
+void LatchBridgeFirstError(ScriptWorldBridgeCtx& ctx,
+                           nova::presentation::contract::ContractError code,
+                           nova::presentation::contract::ErrorStage stage,
+                           uint32_t opIndex,
+                           uint64_t fieldId = 0u,
+                           uint32_t requiredCap = 0u,
+                           uint32_t availCap = 0u) noexcept {
+    using namespace nova::presentation::contract;
+    const FirstError fe = FirstError::Make(code, stage, opIndex, UINT32_MAX, 0u, 0u, fieldId, requiredCap, availCap);
+    ctx.batch.LatchExternalError(fe);
+    if (ctx.world != nullptr) {
+        ctx.world->LatchFirstError(fe);
+    }
+}
+
+[[nodiscard]] bool BeginBridgeCoreOp(ScriptWorldBridgeCtx& ctx,
+                                     ScriptUnifiedOpCode op,
+                                     uint32_t payloadBytes,
+                                     uint32_t& outOpIndex) noexcept {
+    using namespace nova::presentation::contract;
+    if (ctx.world == nullptr) {
+        return false;
+    }
+    if (ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    outOpIndex = ctx.batch.totalOps + 1u;
+    if (!ctx.batch.TryAcceptOp(op, payloadBytes, ErrorStage::BatchEncode)) {
+        ctx.world->LatchFirstError(ctx.batch.errorLatch.First());
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool FinishBridgeCoreOp(ScriptWorldBridgeCtx& ctx, uint32_t opIndex, const Result<void>& res) noexcept {
+    if (res.IsOk()) {
+        return true;
+    }
+    LatchBridgeFirstError(ctx, ErrorCodeToContractError(res.Code()),
+                          nova::presentation::contract::ErrorStage::FixedStepPreflight, opIndex);
+    return false;
+}
+
 bool QueueSpawnEntityFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo, uint64_t parentHi,
                         uint64_t parentLo, uint32_t kind, uint32_t flags, float x, float y, float rotRad,
                         float scaleX, float scaleY, float width, float height, int32_t hp) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if ((uuidHi == 0u && uuidLo == 0u) || !ValidateScale2D(scaleX, scaleY) || !isfinite(x) || !isfinite(y) ||
+        !isfinite(rotRad) || !ValidateNonNegativeFinite(width) || !ValidateNonNegativeFinite(height)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 1u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::SpawnEntity, 72u, opIdx)) {
         return false;
     }
     ScriptSpawnEntityDesc desc{};
@@ -713,27 +774,78 @@ bool QueueSpawnEntityFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uui
     desc.width = width;
     desc.height = height;
     desc.hp = hp;
-    return ctx.world->QueueSpawnEntity(desc).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->QueueSpawnEntity(desc));
 }
 bool QueueDestroyEntityByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo) {
-    return ctx.world != nullptr && ctx.world->QueueDestroyEntityByUuid(ScriptEntityUuid{uuidHi, uuidLo}).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (uuidHi == 0u && uuidLo == 0u) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 2u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::DestroyEntity, 16u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->QueueDestroyEntityByUuid(ScriptEntityUuid{uuidHi, uuidLo}));
 }
 bool QueueSetParentByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t childHi, uint64_t childLo,
                             uint64_t parentHi, uint64_t parentLo) {
-    return ctx.world != nullptr &&
-           ctx.world->QueueSetParentByUuid(ScriptEntityUuid{childHi, childLo},
-                                           ScriptEntityUuid{parentHi, parentLo}).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if ((childHi == 0u && childLo == 0u) || (childHi == parentHi && childLo == parentLo)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 3u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::SetParent, 32u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx,
+                              ctx.world->QueueSetParentByUuid(ScriptEntityUuid{childHi, childLo},
+                                                              ScriptEntityUuid{parentHi, parentLo}));
 }
 bool QueueSetLocalTransformByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
                                     float x, float y, float rotRad, float scaleX, float scaleY) {
-    return ctx.world != nullptr &&
-           ctx.world->QueueSetLocalTransformByUuid(ScriptEntityUuid{uuidHi, uuidLo},
-                                                   ScriptTransform2D{x, y, rotRad, scaleX, scaleY}).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if ((uuidHi == 0u && uuidLo == 0u) || !isfinite(x) || !isfinite(y) || !isfinite(rotRad) ||
+        !ValidateScale2D(scaleX, scaleY)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 4u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::SetLocalTransform, 36u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx,
+                              ctx.world->QueueSetLocalTransformByUuid(ScriptEntityUuid{uuidHi, uuidLo},
+                                                                      ScriptTransform2D{x, y, rotRad, scaleX, scaleY}));
 }
 bool QueueSetEntityPropsByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
                                  uint32_t kind, uint32_t flags, float vx, float vy, float width, float height,
                                  int32_t hp, int64_t c0, int64_t c1, int64_t c2, int64_t c3) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if ((uuidHi == 0u && uuidLo == 0u) || !isfinite(vx) || !isfinite(vy) || !ValidateNonNegativeFinite(width) ||
+        !ValidateNonNegativeFinite(height)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 5u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::SetEntityProps, 80u, opIdx)) {
         return false;
     }
     ScriptEntityPropsPatch patch{};
@@ -748,7 +860,7 @@ bool QueueSetEntityPropsByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uin
     patch.custom[1] = c1;
     patch.custom[2] = c2;
     patch.custom[3] = c3;
-    return ctx.world->QueueSetEntityPropsByUuid(ScriptEntityUuid{uuidHi, uuidLo}, patch).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->QueueSetEntityPropsByUuid(ScriptEntityUuid{uuidHi, uuidLo}, patch));
 }
 
 // --- Group 3: Presentation & Feedback ---
@@ -801,13 +913,20 @@ bool StageSpriteVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint6
                                int32_t shapeRaw, int32_t blendRaw, int32_t samplerRaw,
                                float cornerRadius, uint32_t materialSlotId, float zOrder,
                                int32_t sortLayer, bool visible) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
         return false;
     }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
     ScriptSpriteVisualDesc desc{};
-    if (!DecodeShapeKind(shapeRaw, desc.shape) || !DecodeBlendMode(blendRaw, desc.blend) ||
-        !DecodeSamplerMode(samplerRaw, desc.sampler)) {
-        ctx.world->LatchScriptFault(MakeScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum"));
+    if ((uuidHi == 0u && uuidLo == 0u) || !DecodeShapeKind(shapeRaw, desc.shape) ||
+        !DecodeBlendMode(blendRaw, desc.blend) || !DecodeSamplerMode(samplerRaw, desc.sampler) ||
+        !ValidateNonNegativeFinite(cornerRadius) || !isfinite(zOrder)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 6u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageSpriteVisual, 80u, opIdx)) {
         return false;
     }
     desc.textureAssetId = textureAssetId;
@@ -819,7 +938,7 @@ bool StageSpriteVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint6
     desc.zOrder = zOrder;
     desc.sortLayer = sortLayer;
     desc.visible = visible;
-    return ctx.world->StageSpriteVisualByUuid(ScriptEntityUuid{uuidHi, uuidLo}, desc).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageSpriteVisualByUuid(ScriptEntityUuid{uuidHi, uuidLo}, desc));
 }
 
 bool StageSpriteUvVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uint64_t uuidLo,
@@ -827,13 +946,21 @@ bool StageSpriteUvVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uin
                                  uint32_t colorRgba, int32_t shapeRaw, int32_t blendRaw, int32_t samplerRaw,
                                  float cornerRadius, uint32_t materialSlotId, float zOrder,
                                  int32_t sortLayer, bool visible) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
         return false;
     }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
     ScriptSpriteVisualDesc desc{};
-    if (!DecodeShapeKind(shapeRaw, desc.shape) || !DecodeBlendMode(blendRaw, desc.blend) ||
-        !DecodeSamplerMode(samplerRaw, desc.sampler)) {
-        ctx.world->LatchScriptFault(MakeScriptError(ErrorCode::InvalidArgument, "invalid sprite visual enum"));
+    if ((uuidHi == 0u && uuidLo == 0u) || !DecodeShapeKind(shapeRaw, desc.shape) ||
+        !DecodeBlendMode(blendRaw, desc.blend) || !DecodeSamplerMode(samplerRaw, desc.sampler) ||
+        !isfinite(u0) || !isfinite(v0) || !isfinite(u1) || !isfinite(v1) ||
+        !ValidateNonNegativeFinite(cornerRadius) || !isfinite(zOrder)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 6u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageSpriteVisual, 96u, opIdx)) {
         return false;
     }
     desc.textureAssetId = textureAssetId;
@@ -848,12 +975,23 @@ bool StageSpriteUvVisualByUuidFn(ScriptWorldBridgeCtx& ctx, uint64_t uuidHi, uin
     desc.zOrder = zOrder;
     desc.sortLayer = sortLayer;
     desc.visible = visible;
-    return ctx.world->StageSpriteVisualByUuid(ScriptEntityUuid{uuidHi, uuidLo}, desc).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageSpriteVisualByUuid(ScriptEntityUuid{uuidHi, uuidLo}, desc));
 }
 
 bool StageCameraRequestFn(ScriptWorldBridgeCtx& ctx, float x, float y, float zoom, float rotRad,
                           bool setPos, bool setZoom, bool setRot, bool snapImmediate) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if ((setPos && (!isfinite(x) || !isfinite(y))) || (setZoom && !ValidatePositiveFinite(zoom)) ||
+        (setRot && !isfinite(rotRad))) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 7u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageCameraRequest, 24u, opIdx)) {
         return false;
     }
     ScriptCameraRequest req{};
@@ -865,13 +1003,23 @@ bool StageCameraRequestFn(ScriptWorldBridgeCtx& ctx, float x, float y, float zoo
     req.setZoom = setZoom;
     req.setRotation = setRot;
     req.snapImmediate = snapImmediate;
-    return ctx.world->StageCameraRequest(req).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageCameraRequest(req));
 }
 
 bool StageVfxEventFn(ScriptWorldBridgeCtx& ctx, uint64_t effectAssetId, uint64_t attachHi, uint64_t attachLo,
                      float x, float y, float dirX, float dirY, uint32_t burstCount,
                      uint32_t tintRgba, float scale) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(dirX) || !isfinite(dirY) || !ValidatePositiveFinite(scale)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 8u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageVfxEvent, 56u, opIdx)) {
         return false;
     }
     ScriptVfxEventRequest ev{};
@@ -884,7 +1032,7 @@ bool StageVfxEventFn(ScriptWorldBridgeCtx& ctx, uint64_t effectAssetId, uint64_t
     ev.burstCount = burstCount;
     ev.tintRgba = tintRgba;
     ev.scale = scale;
-    return ctx.world->StageVfxEvent(ev).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageVfxEvent(ev));
 }
 
 // --- Group 4: Persistent Instance Fields & UI / Locale ---
@@ -899,7 +1047,14 @@ int64_t ReadFieldI64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t st
     return res.IsOk() ? res.Value() : fallbackValue;
 }
 bool WriteFieldI64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, int64_t value) {
-    return ctx.world != nullptr && ctx.world->WriteFieldI64(typeGuid, stableFieldId, value).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::WriteField, 32u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->WriteFieldI64(typeGuid, stableFieldId, value));
 }
 double ReadFieldF64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, double fallbackValue) {
     if (ctx.world == nullptr) {
@@ -909,7 +1064,20 @@ double ReadFieldF64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t sta
     return res.IsOk() ? res.Value() : fallbackValue;
 }
 bool WriteFieldF64Fn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, double value) {
-    return ctx.world != nullptr && ctx.world->WriteFieldF64(typeGuid, stableFieldId, value).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(value)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 9u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::WriteField, 32u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->WriteFieldF64(typeGuid, stableFieldId, value));
 }
 bool ReadFieldBoolFn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, bool fallbackValue) {
     if (ctx.world == nullptr) {
@@ -919,32 +1087,80 @@ bool ReadFieldBoolFn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stab
     return res.IsOk() ? res.Value() : fallbackValue;
 }
 bool WriteFieldBoolFn(ScriptWorldBridgeCtx& ctx, uint64_t typeGuid, uint64_t stableFieldId, bool value) {
-    return ctx.world != nullptr && ctx.world->WriteFieldBool(typeGuid, stableFieldId, value).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::WriteField, 32u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->WriteFieldBool(typeGuid, stableFieldId, value));
 }
 
 bool StageUiBindI32Fn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, int32_t value) {
-    return ctx.world != nullptr && ctx.world->StageUiBindInt32(SafeView(modelName), SafeView(fieldName), value).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiBind, 48u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageUiBindInt32(SafeView(modelName), SafeView(fieldName), value));
 }
 bool StageUiBindF32Fn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, float value) {
-    return ctx.world != nullptr && ctx.world->StageUiBindFloat32(SafeView(modelName), SafeView(fieldName), value).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    if (!isfinite(value)) {
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 10u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiBind, 48u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx,
+                              ctx.world->StageUiBindFloat32(SafeView(modelName), SafeView(fieldName), value));
 }
 bool StageUiBindBoolFn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, bool value) {
-    return ctx.world != nullptr && ctx.world->StageUiBindBool(SafeView(modelName), SafeView(fieldName), value).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiBind, 48u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageUiBindBool(SafeView(modelName), SafeView(fieldName), value));
 }
 bool StageUiBindTextFn(ScriptWorldBridgeCtx& ctx, const char* modelName, const char* fieldName, const char* utf8Text) {
-    return ctx.world != nullptr &&
-           ctx.world->StageUiBindText(SafeView(modelName), SafeView(fieldName), SafeView(utf8Text)).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiBind, 64u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(
+        ctx, opIdx, ctx.world->StageUiBindText(SafeView(modelName), SafeView(fieldName), SafeView(utf8Text)));
 }
 
 bool StageUiPushWindowFn(ScriptWorldBridgeCtx& ctx, int32_t layerModeRaw, const char* windowId,
                          const char* rmlAsset, const char* styleAsset, const char* defaultFocusId,
                          const char* backdropId, bool handleBack, bool closeOnBackdrop) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
         return false;
     }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
     ScriptUiWindowCommand cmd{};
     if (!DecodeUiLayerMode(layerModeRaw, cmd.layerMode)) {
-        ctx.world->LatchScriptFault(MakeScriptError(ErrorCode::InvalidArgument, "invalid UI layer mode"));
+        LatchBridgeFirstError(ctx, nova::presentation::contract::ContractError::InvalidArgument,
+                              nova::presentation::contract::ErrorStage::SemanticValidate, nextOp, 11u);
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiWindow, 96u, opIdx)) {
         return false;
     }
     cmd.kind = ScriptUiWindowCommandKind::Push;
@@ -957,37 +1173,56 @@ bool StageUiPushWindowFn(ScriptWorldBridgeCtx& ctx, int32_t layerModeRaw, const 
     cmd.isInlineStyle = false;
     cmd.handleBackAction = handleBack;
     cmd.closeOnBackdropClick = closeOnBackdrop;
-    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageUiWindowCommand(cmd));
 }
 bool StageUiPopWindowFn(ScriptWorldBridgeCtx& ctx) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiWindow, 32u, opIdx)) {
         return false;
     }
     ScriptUiWindowCommand cmd{};
     cmd.kind = ScriptUiWindowCommandKind::Pop;
-    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageUiWindowCommand(cmd));
 }
 bool StageUiCloseWindowFn(ScriptWorldBridgeCtx& ctx, const char* windowId) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiWindow, 48u, opIdx)) {
         return false;
     }
     ScriptUiWindowCommand cmd{};
     cmd.kind = ScriptUiWindowCommandKind::Close;
     cmd.windowId = SafeView(windowId);
-    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageUiWindowCommand(cmd));
 }
 bool StageUiPopToWindowFn(ScriptWorldBridgeCtx& ctx, const char* windowId) {
-    if (ctx.world == nullptr) {
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageUiWindow, 48u, opIdx)) {
         return false;
     }
     ScriptUiWindowCommand cmd{};
     cmd.kind = ScriptUiWindowCommandKind::PopTo;
     cmd.windowId = SafeView(windowId);
-    return ctx.world->StageUiWindowCommand(cmd).IsOk();
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageUiWindowCommand(cmd));
 }
 
 bool StageLocaleSwitchFn(ScriptWorldBridgeCtx& ctx, const char* localeTag) {
-    return ctx.world != nullptr && ctx.world->StageLocaleSwitch(SafeView(localeTag)).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::StageLocaleSwitch, 32u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->StageLocaleSwitch(SafeView(localeTag)));
 }
 char* ActiveLocaleTagFn(const ScriptWorldBridgeCtx& ctx, das::Context* dasCtx, das::LineInfoArg* at) {
     return ctx.world != nullptr ? AllocDasString(dasCtx, at, ctx.world->ActiveLocaleTag()) : nullptr;
@@ -999,20 +1234,561 @@ char* ResolveLocalizedTextFn(const ScriptWorldBridgeCtx& ctx, const char* locKey
 
 // --- Group 5: Level & Lifecycle + Error Latch ---
 bool RequestLevelSwitchFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLevelId, const char* targetSceneName) {
-    return ctx.world != nullptr &&
-           ctx.world->RequestLevelSwitch(targetLevelId, SafeView(targetSceneName)).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::RequestLevelSwitch, 48u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->RequestLevelSwitch(targetLevelId, SafeView(targetSceneName)));
 }
 bool RequestRestartFn(ScriptWorldBridgeCtx& ctx) {
-    return ctx.world != nullptr && ctx.world->RequestRestart().IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::RequestRestart, 8u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->RequestRestart());
 }
 bool RequestSetPausedFn(ScriptWorldBridgeCtx& ctx, bool paused) {
-    return ctx.world != nullptr && ctx.world->RequestSetPaused(paused).IsOk();
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return false;
+    }
+    uint32_t opIdx = 0u;
+    if (!BeginBridgeCoreOp(ctx, ScriptUnifiedOpCode::RequestSetPaused, 8u, opIdx)) {
+        return false;
+    }
+    return FinishBridgeCoreOp(ctx, opIdx, ctx.world->RequestSetPaused(paused));
 }
 bool HasPendingLifecycleRequestFn(const ScriptWorldBridgeCtx& ctx) {
     return ctx.world != nullptr && ctx.world->HasPendingLifecycleRequest();
 }
 bool HasErrorLatchFn(const ScriptWorldBridgeCtx& ctx) {
-    return ctx.world != nullptr && ctx.world->ErrorLatch().hasError;
+    return ctx.batch.errorLatch.HasError() || (ctx.world != nullptr && ctx.world->ErrorLatch().hasError);
+}
+
+// --- Group 6 (P21): Unified Presentation Operation Table, Receipts & Generation ---
+uint64_t WorldProgramGenerationFn(const ScriptWorldBridgeCtx& ctx) {
+    return ctx.programGeneration;
+}
+char* PresentationProtocolDigestFn(const ScriptWorldBridgeCtx& ctx, das::Context* dasCtx, das::LineInfoArg* at) {
+    const StringView dig =
+        ctx.world != nullptr ? ctx.world->PresentationProtocolDigest() : StringView(kScriptPresentationProtocolDigestSha256);
+    return AllocDasString(dasCtx, at, dig);
+}
+uint32_t FirstErrorOpIndexFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.batch.errorLatch.HasError()) {
+        return ctx.batch.errorLatch.First().opIndex;
+    }
+    return ctx.world != nullptr ? ctx.world->FirstErrorRecord().opIndex : 0u;
+}
+uint32_t FirstErrorCodeFn(const ScriptWorldBridgeCtx& ctx) {
+    if (ctx.batch.errorLatch.HasError()) {
+        return static_cast<uint32_t>(ctx.batch.errorLatch.First().code);
+    }
+    return ctx.world != nullptr ? static_cast<uint32_t>(ctx.world->FirstErrorRecord().code) : 0u;
+}
+int32_t PresReceiptStatusFn(ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    if (ctx.world == nullptr || requestId == 0u) {
+        return 0;
+    }
+    const auto res = ctx.world->QueryPresentationReceipt(requestId);
+    if (res.IsErr()) {
+        return 0;
+    }
+    return static_cast<int32_t>(res.Value().status);
+}
+bool PresReceiptAckFn(ScriptWorldBridgeCtx& ctx, uint64_t requestId) {
+    return ctx.world != nullptr && requestId != 0u && ctx.world->AcknowledgePresentationReceipt(requestId).IsOk();
+}
+
+[[nodiscard]] uint32_t SubmitPresCmd(ScriptWorldBridgeCtx& ctx, const ScriptPresentationCmd& cmd, bool& outOk) noexcept {
+    using namespace nova::presentation::contract;
+    outOk = false;
+    if (ctx.world == nullptr || ctx.batch.errorLatch.HasError() || ctx.world->ErrorLatch().hasError) {
+        return 0u;
+    }
+    const uint32_t nextOp = ctx.batch.totalOps + 1u;
+    const FirstError valErr = ValidatePresentationCommand(cmd, nextOp, ctx.batch.createdLocalRefs);
+    if (valErr.HasError()) {
+        ctx.batch.LatchExternalError(valErr);
+        ctx.world->LatchFirstError(valErr);
+        return 0u;
+    }
+    uint32_t localRef = 0u;
+    if (!ctx.batch.TryAcceptOp(cmd.opcode, static_cast<uint32_t>(kScriptPresentationCmdWireBytes),
+                               ErrorStage::BatchEncode, &localRef)) {
+        ctx.world->LatchFirstError(ctx.batch.errorLatch.First());
+        return 0u;
+    }
+    const Result<uint32_t> hostRes = ctx.world->StagePresentationCommand(cmd);
+    if (hostRes.IsErr()) {
+        LatchBridgeFirstError(ctx, ErrorCodeToContractError(hostRes.Code()), ErrorStage::FixedStepPreflight, nextOp,
+                              static_cast<uint64_t>(cmd.opcode));
+        return 0u;
+    }
+    outOk = true;
+    return UnifiedOpCreatesLocalRef(cmd.opcode) ? (hostRes.Value() != 0u ? hostRes.Value() : localRef) : 0u;
+}
+
+bool SubmitPresBool(ScriptWorldBridgeCtx& ctx, const ScriptPresentationCmd& cmd) noexcept {
+    bool ok = false;
+    (void)SubmitPresCmd(ctx, cmd, ok);
+    return ok;
+}
+
+// Family 1: Create & Assemble (16..25)
+bool PresPrefabPrewarmFn(ScriptWorldBridgeCtx& ctx, uint64_t assetGuid, uint64_t scopeId) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresPrefabPrewarm;
+    c.assetGuid = assetGuid;
+    c.keyA = scopeId;
+    return SubmitPresBool(ctx, c);
+}
+uint32_t PresPrefabInstantiateFn(ScriptWorldBridgeCtx& ctx, uint64_t assetGuid, uint64_t uuidHi, uint64_t uuidLo,
+                                 uint32_t parentLocalRef, uint64_t scopeId, float x, float y, float scaleX, float scaleY) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresPrefabInstantiate;
+    c.assetGuid = assetGuid;
+    c.uuidHigh = uuidHi;
+    c.uuidLow = uuidLo;
+    c.secondaryLocalRef = parentLocalRef;
+    c.keyA = scopeId;
+    c.f0 = x;
+    c.f1 = y;
+    c.f2 = scaleX;
+    c.f3 = scaleY;
+    bool ok = false;
+    return SubmitPresCmd(ctx, c, ok);
+}
+bool PresPrefabPatchFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey,
+                       uint64_t fieldId, uint64_t valueBits) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresPrefabPatch;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.keyB = fieldId;
+    c.valueBits = valueBits;
+    return SubmitPresBool(ctx, c);
+}
+bool PresComponentAddFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compTypeGuid, uint64_t compLocalKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresComponentAdd;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.keyB = compTypeGuid;
+    return SubmitPresBool(ctx, c);
+}
+bool PresComponentEnableFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey, bool enabled) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresComponentEnable;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.flags = enabled ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresComponentSetParentFn(ScriptWorldBridgeCtx& ctx, uint32_t childLocalRef, uint32_t parentLocalRef, bool keepWorld) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresComponentSetParent;
+    c.targetLocalRef = childLocalRef;
+    c.secondaryLocalRef = parentLocalRef;
+    c.flags = keepWorld ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresComponentRemoveFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresComponentRemove;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    return SubmitPresBool(ctx, c);
+}
+bool PresSpriteBindFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey,
+                      uint64_t spriteGuid, bool flipX, bool flipY) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpriteBind;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.assetGuid = spriteGuid;
+    c.flags = static_cast<uint16_t>((flipX ? 1u : 0u) | (flipY ? 2u : 0u));
+    return SubmitPresBool(ctx, c);
+}
+bool PresOrderSetGroupFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t groupId,
+                         uint32_t axisMode, int32_t order) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresOrderSetGroup;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = groupId;
+    c.u32B = axisMode;
+    c.i32A = order;
+    return SubmitPresBool(ctx, c);
+}
+bool PresOrderInsertAtSlotFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t hostLocalRef, uint64_t slotKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresOrderInsertAtSlot;
+    c.targetLocalRef = targetLocalRef;
+    c.secondaryLocalRef = hostLocalRef;
+    c.keyA = slotKey;
+    return SubmitPresBool(ctx, c);
+}
+
+// Family 2: Character & Skill (26..35)
+uint32_t PresEffectPlayFn(ScriptWorldBridgeCtx& ctx, uint64_t effectAssetGuid, uint32_t attachLocalRef,
+                          uint64_t socketKey, uint32_t timeDomain, float x, float y, float scale, uint32_t burstCount) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresEffectPlay;
+    c.assetGuid = effectAssetGuid;
+    c.targetLocalRef = attachLocalRef;
+    c.keyA = socketKey;
+    c.u32A = timeDomain;
+    c.u32B = burstCount;
+    c.f0 = x;
+    c.f1 = y;
+    c.f2 = scale;
+    bool ok = false;
+    return SubmitPresCmd(ctx, c, ok);
+}
+bool PresEffectBurstFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen,
+                       uint32_t burstCount, float scale) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresEffectBurst;
+    c.targetLocalRef = instLocalRef;
+    c.u32A = playGen;
+    c.u32B = burstCount;
+    c.f2 = scale;
+    return SubmitPresBool(ctx, c);
+}
+bool PresSpinePlayTrackFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t trackIndex,
+                          uint64_t animKey, bool loop, float mixDurationSec) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpinePlayTrack;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = trackIndex;
+    c.keyB = animKey;
+    c.flags = loop ? 1u : 0u;
+    c.f2 = mixDurationSec;
+    return SubmitPresBool(ctx, c);
+}
+bool PresSpineSetSkinFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t skinKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineSetSkin;
+    c.targetLocalRef = targetLocalRef;
+    c.keyB = skinKey;
+    return SubmitPresBool(ctx, c);
+}
+uint32_t PresSpineBindSocketFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t socketKey) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineBindSocket;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = socketKey;
+    bool ok = false;
+    return SubmitPresCmd(ctx, c, ok);
+}
+bool PresSpineSplitSlotFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t slotKey, int32_t splitOrder) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresSpineSplitSlot;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = slotKey;
+    c.i32A = splitOrder;
+    return SubmitPresBool(ctx, c);
+}
+bool PresTimeSetRateFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t timeDomain, float rate) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTimeSetRate;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = timeDomain;
+    c.f0 = rate;
+    return SubmitPresBool(ctx, c);
+}
+bool PresTimePauseFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t timeDomain, bool paused) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTimePause;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = timeDomain;
+    c.flags = paused ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresTimeRestartFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t timeDomain) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTimeRestart;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = timeDomain;
+    return SubmitPresBool(ctx, c);
+}
+bool PresTimeSubscribeFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t eventKey,
+                         uint64_t subKey, uint32_t playGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTimeSubscribe;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = eventKey;
+    c.keyB = subKey;
+    c.u32A = playGen;
+    return SubmitPresBool(ctx, c);
+}
+
+// Family 3: Property & Draw (36..49)
+bool PresMaterialSetParamFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t matSlotId,
+                            uint64_t paramId, uint32_t valType, float v0, float v1, float v2, float v3) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresMaterialSetParam;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = matSlotId;
+    c.u32B = valType;
+    c.keyB = paramId;
+    c.f0 = v0;
+    c.f1 = v1;
+    c.f2 = v2;
+    c.f3 = v3;
+    return SubmitPresBool(ctx, c);
+}
+bool PresMaterialClearParamFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t matSlotId, uint64_t paramId) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresMaterialClearParam;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = matSlotId;
+    c.keyB = paramId;
+    return SubmitPresBool(ctx, c);
+}
+uint32_t PresTweenSequenceFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey,
+                             uint64_t propId, float fromVal, float toVal, float durationSec,
+                             uint32_t easeKind, uint32_t timeDomain) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTweenSequence;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.keyB = propId;
+    c.u32A = timeDomain;
+    c.u32B = easeKind;
+    c.f0 = fromVal;
+    c.f1 = toVal;
+    c.f2 = durationSec;
+    bool ok = false;
+    return SubmitPresCmd(ctx, c, ok);
+}
+bool PresTweenControlFn(ScriptWorldBridgeCtx& ctx, uint32_t tweenLocalRef, uint32_t playGen,
+                        uint32_t action, float seekSec) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTweenControl;
+    c.targetLocalRef = tweenLocalRef;
+    c.u32A = playGen;
+    c.u32B = action;
+    c.f3 = seekSec;
+    return SubmitPresBool(ctx, c);
+}
+bool PresGeometrySetPointsFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey,
+                             uint32_t pointCount, float width) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresGeometrySetPoints;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.u32C = pointCount;
+    c.f3 = width;
+    return SubmitPresBool(ctx, c);
+}
+bool PresGeometryAttachEndpointsFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey,
+                                   uint32_t startLocalRef, uint32_t endLocalRef) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresGeometryAttachEndpoints;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.secondaryLocalRef = startLocalRef;
+    c.auxLocalRef = endLocalRef;
+    return SubmitPresBool(ctx, c);
+}
+bool PresDrawBeginFn(ScriptWorldBridgeCtx& ctx, uint32_t cameraId, int32_t layerOrder) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresDrawBegin;
+    c.u32A = cameraId;
+    c.i32A = layerOrder;
+    return SubmitPresBool(ctx, c);
+}
+bool PresDrawSectorFn(ScriptWorldBridgeCtx& ctx, float x, float y, float radius, float facingRad,
+                      float angleRad, uint32_t colorRgba, uint32_t segments) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresDrawSector;
+    c.f0 = x;
+    c.f1 = y;
+    c.f2 = radius;
+    c.f3 = facingRad;
+    c.valueBits = static_cast<uint64_t>(nova::presentation::contract::F32ToBits(angleRad));
+    c.u32B = colorRgba;
+    c.u32C = segments;
+    return SubmitPresBool(ctx, c);
+}
+bool PresDrawPolylineFn(ScriptWorldBridgeCtx& ctx, float x0, float y0, float x1, float y1,
+                        float width, uint32_t colorRgba) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresDrawPolyline;
+    c.f0 = x0;
+    c.f1 = y0;
+    c.f2 = x1;
+    c.f3 = width;
+    c.valueBits = static_cast<uint64_t>(nova::presentation::contract::F32ToBits(y1));
+    c.u32C = colorRgba;
+    return SubmitPresBool(ctx, c);
+}
+bool PresDrawEndFn(ScriptWorldBridgeCtx& ctx) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresDrawEnd;
+    return SubmitPresBool(ctx, c);
+}
+bool PresMaskPushFn(ScriptWorldBridgeCtx& ctx, uint32_t canvasId, uint32_t maskLocalRef,
+                    float softEdge, bool inverted) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresMaskPush;
+    c.u32A = canvasId;
+    c.targetLocalRef = maskLocalRef;
+    c.f2 = softEdge;
+    c.flags = inverted ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresMaskBindFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t maskAssetGuid) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresMaskBind;
+    c.targetLocalRef = targetLocalRef;
+    c.assetGuid = maskAssetGuid;
+    return SubmitPresBool(ctx, c);
+}
+bool PresMaskPopFn(ScriptWorldBridgeCtx& ctx, uint32_t canvasId) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresMaskPop;
+    c.u32A = canvasId;
+    return SubmitPresBool(ctx, c);
+}
+bool PresQualityRequestTierFn(ScriptWorldBridgeCtx& ctx, uint32_t tierId) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresQualityRequestTier;
+    c.u32C = tierId;
+    return SubmitPresBool(ctx, c);
+}
+
+// Family 4: Camera, RT & UI (50..58)
+bool PresCameraFollowFn(ScriptWorldBridgeCtx& ctx, uint32_t cameraId, uint32_t targetLocalRef, float damping) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresCameraFollow;
+    c.u32A = cameraId;
+    c.targetLocalRef = targetLocalRef;
+    c.f0 = damping;
+    return SubmitPresBool(ctx, c);
+}
+bool PresCameraShakeFn(ScriptWorldBridgeCtx& ctx, uint32_t cameraId, float amplitude, float durationSec) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresCameraShake;
+    c.u32A = cameraId;
+    c.f0 = amplitude;
+    c.f1 = durationSec;
+    return SubmitPresBool(ctx, c);
+}
+bool PresCameraParallaxFn(ScriptWorldBridgeCtx& ctx, uint32_t layerId, uint32_t cameraId, float factorX, float factorY) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresCameraParallax;
+    c.u32A = cameraId;
+    c.u32C = layerId;
+    c.f0 = factorX;
+    c.f1 = factorY;
+    return SubmitPresBool(ctx, c);
+}
+uint32_t PresTargetCreateFn(ScriptWorldBridgeCtx& ctx, uint32_t width, uint32_t height, uint32_t format, uint64_t scopeId) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTargetCreate;
+    c.u32A = width;
+    c.u32B = height;
+    c.u32C = format;
+    c.keyA = scopeId;
+    bool ok = false;
+    return SubmitPresCmd(ctx, c, ok);
+}
+bool PresTargetRouteFn(ScriptWorldBridgeCtx& ctx, uint32_t cameraId, uint32_t rootLocalRef, uint32_t targetLocalRef) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTargetRoute;
+    c.u32A = cameraId;
+    c.targetLocalRef = rootLocalRef;
+    c.secondaryLocalRef = targetLocalRef;
+    return SubmitPresBool(ctx, c);
+}
+bool PresTargetReadAsyncFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t requestTag) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTargetReadAsync;
+    c.targetLocalRef = targetLocalRef;
+    c.valueBits = requestTag;
+    return SubmitPresBool(ctx, c);
+}
+bool PresUiBindImageFn(ScriptWorldBridgeCtx& ctx, uint64_t winLeaseId, uint64_t slotKey,
+                       uint32_t targetLocalRef, uint32_t bindGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresUiBindImage;
+    c.keyA = winLeaseId;
+    c.keyB = slotKey;
+    c.targetLocalRef = targetLocalRef;
+    c.u32B = bindGen;
+    return SubmitPresBool(ctx, c);
+}
+bool PresUiBindVisualFn(ScriptWorldBridgeCtx& ctx, uint64_t winLeaseId, uint64_t slotKey,
+                        uint32_t visualLocalRef, uint32_t bindGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresUiBindVisual;
+    c.keyA = winLeaseId;
+    c.keyB = slotKey;
+    c.targetLocalRef = visualLocalRef;
+    c.u32B = bindGen;
+    return SubmitPresBool(ctx, c);
+}
+bool PresUiUnbindFn(ScriptWorldBridgeCtx& ctx, uint64_t winLeaseId, uint64_t slotKey, uint32_t bindGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresUiUnbind;
+    c.keyA = winLeaseId;
+    c.keyB = slotKey;
+    c.u32B = bindGen;
+    return SubmitPresBool(ctx, c);
+}
+
+// Family 5: Stop & Recycle (59..64)
+bool PresEffectDetachFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen, bool keepWorld) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresEffectDetach;
+    c.targetLocalRef = instLocalRef;
+    c.u32A = playGen;
+    c.flags = keepWorld ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresEffectStopEmissionFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen, bool keepTail) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresEffectStopEmission;
+    c.targetLocalRef = instLocalRef;
+    c.u32A = playGen;
+    c.flags = keepTail ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresEffectReleaseFn(ScriptWorldBridgeCtx& ctx, uint32_t instLocalRef, uint32_t playGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresEffectRelease;
+    c.targetLocalRef = instLocalRef;
+    c.u32A = playGen;
+    return SubmitPresBool(ctx, c);
+}
+bool PresGeometryStopSamplingFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint64_t compLocalKey, bool keepTail) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresGeometryStopSampling;
+    c.targetLocalRef = targetLocalRef;
+    c.keyA = compLocalKey;
+    c.flags = keepTail ? 1u : 0u;
+    return SubmitPresBool(ctx, c);
+}
+bool PresTargetReleaseFn(ScriptWorldBridgeCtx& ctx, uint32_t targetLocalRef, uint32_t deviceGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresTargetRelease;
+    c.targetLocalRef = targetLocalRef;
+    c.u32A = deviceGen;
+    return SubmitPresBool(ctx, c);
+}
+bool PresScopeRetireFn(ScriptWorldBridgeCtx& ctx, uint64_t scopeId, uint32_t scopeGen) {
+    ScriptPresentationCmd c{};
+    c.opcode = ScriptUnifiedOpCode::PresScopeRetire;
+    c.keyA = scopeId;
+    c.u32A = scopeGen;
+    return SubmitPresBool(ctx, c);
 }
 
 class Module_NovaRuntime2D final : public das::Module {
@@ -1040,6 +1816,20 @@ public:
         das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_POP", 1);
         das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_CLOSE", 2);
         das::addConstant<int32_t>(*this, "SCRIPT_UI_WIN_POP_TO", 3);
+        das::addConstant<int32_t>(*this, "SCRIPT_CLOCK_FIXED", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_CLOCK_VISUAL", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_CLOCK_UI", 3);
+        das::addConstant<int32_t>(*this, "SCRIPT_CLOCK_INSTANCE", 4);
+        das::addConstant<int32_t>(*this, "SCRIPT_TWEEN_PAUSE", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_TWEEN_SEEK", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_TWEEN_STOP", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_TWEEN_COMPLETE", 3);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_NONE", 0);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_STAGED", 1);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_PENDING", 2);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_READY", 3);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_FAILED", 4);
+        das::addConstant<int32_t>(*this, "SCRIPT_RECEIPT_CANCELED", 5);
 
         const auto mod = das::SideEffects::modifyExternal;
         const auto rd = das::SideEffects::accessExternal;
@@ -1099,6 +1889,7 @@ public:
         das::addExtern<DAS_BIND_FUN(PointerActiveFn)>(*this, lib, "pointer_active", rd, "PointerActiveFn");
 
         das::addExtern<DAS_BIND_FUN(UiActionEventCountFn)>(*this, lib, "ui_action_event_count", rd, "UiActionEventCountFn");
+        das::addExtern<DAS_BIND_FUN(UiActionEventSequenceFn)>(*this, lib, "ui_action_event_sequence", rd, "UiActionEventSequenceFn");
         das::addExtern<DAS_BIND_FUN(UiActionEventIdFn)>(*this, lib, "ui_action_event_id", rd, "UiActionEventIdFn");
         das::addExtern<DAS_BIND_FUN(UiActionEventWindowFn)>(*this, lib, "ui_action_event_window", rd, "UiActionEventWindowFn");
         das::addExtern<DAS_BIND_FUN(UiActionEventNameFn)>(*this, lib, "ui_action_event_name", rd, "UiActionEventNameFn");
@@ -1173,6 +1964,68 @@ public:
         das::addExtern<DAS_BIND_FUN(RequestSetPausedFn)>(*this, lib, "request_set_paused", mod, "RequestSetPausedFn");
         das::addExtern<DAS_BIND_FUN(HasPendingLifecycleRequestFn)>(*this, lib, "has_pending_lifecycle_request", rd, "HasPendingLifecycleRequestFn");
         das::addExtern<DAS_BIND_FUN(HasErrorLatchFn)>(*this, lib, "has_error_latch", rd, "HasErrorLatchFn");
+
+        // Group 6 (P21): Unified Presentation Operation Table, Receipts & Generation.
+        das::addExtern<DAS_BIND_FUN(WorldProgramGenerationFn)>(*this, lib, "world_program_generation", rd, "WorldProgramGenerationFn");
+        das::addExtern<DAS_BIND_FUN(PresentationProtocolDigestFn)>(*this, lib, "presentation_protocol_digest", rd, "PresentationProtocolDigestFn");
+        das::addExtern<DAS_BIND_FUN(FirstErrorOpIndexFn)>(*this, lib, "first_error_op_index", rd, "FirstErrorOpIndexFn");
+        das::addExtern<DAS_BIND_FUN(FirstErrorCodeFn)>(*this, lib, "first_error_code", rd, "FirstErrorCodeFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptStatusFn)>(*this, lib, "pres_receipt_status", rd, "PresReceiptStatusFn");
+        das::addExtern<DAS_BIND_FUN(PresReceiptAckFn)>(*this, lib, "pres_receipt_ack", mod, "PresReceiptAckFn");
+
+        das::addExtern<DAS_BIND_FUN(PresPrefabPrewarmFn)>(*this, lib, "pres_prefab_prewarm", mod, "PresPrefabPrewarmFn");
+        das::addExtern<DAS_BIND_FUN(PresPrefabInstantiateFn)>(*this, lib, "pres_prefab_instantiate", mod, "PresPrefabInstantiateFn");
+        das::addExtern<DAS_BIND_FUN(PresPrefabPatchFn)>(*this, lib, "pres_prefab_patch", mod, "PresPrefabPatchFn");
+        das::addExtern<DAS_BIND_FUN(PresComponentAddFn)>(*this, lib, "pres_component_add", mod, "PresComponentAddFn");
+        das::addExtern<DAS_BIND_FUN(PresComponentEnableFn)>(*this, lib, "pres_component_enable", mod, "PresComponentEnableFn");
+        das::addExtern<DAS_BIND_FUN(PresComponentSetParentFn)>(*this, lib, "pres_component_set_parent", mod, "PresComponentSetParentFn");
+        das::addExtern<DAS_BIND_FUN(PresComponentRemoveFn)>(*this, lib, "pres_component_remove", mod, "PresComponentRemoveFn");
+        das::addExtern<DAS_BIND_FUN(PresSpriteBindFn)>(*this, lib, "pres_sprite_bind", mod, "PresSpriteBindFn");
+        das::addExtern<DAS_BIND_FUN(PresOrderSetGroupFn)>(*this, lib, "pres_order_set_group", mod, "PresOrderSetGroupFn");
+        das::addExtern<DAS_BIND_FUN(PresOrderInsertAtSlotFn)>(*this, lib, "pres_order_insert_at_slot", mod, "PresOrderInsertAtSlotFn");
+
+        das::addExtern<DAS_BIND_FUN(PresEffectPlayFn)>(*this, lib, "pres_effect_play", mod, "PresEffectPlayFn");
+        das::addExtern<DAS_BIND_FUN(PresEffectBurstFn)>(*this, lib, "pres_effect_burst", mod, "PresEffectBurstFn");
+        das::addExtern<DAS_BIND_FUN(PresSpinePlayTrackFn)>(*this, lib, "pres_spine_play_track", mod, "PresSpinePlayTrackFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSetSkinFn)>(*this, lib, "pres_spine_set_skin", mod, "PresSpineSetSkinFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineBindSocketFn)>(*this, lib, "pres_spine_bind_socket", mod, "PresSpineBindSocketFn");
+        das::addExtern<DAS_BIND_FUN(PresSpineSplitSlotFn)>(*this, lib, "pres_spine_split_slot", mod, "PresSpineSplitSlotFn");
+        das::addExtern<DAS_BIND_FUN(PresTimeSetRateFn)>(*this, lib, "pres_time_set_rate", mod, "PresTimeSetRateFn");
+        das::addExtern<DAS_BIND_FUN(PresTimePauseFn)>(*this, lib, "pres_time_pause", mod, "PresTimePauseFn");
+        das::addExtern<DAS_BIND_FUN(PresTimeRestartFn)>(*this, lib, "pres_time_restart", mod, "PresTimeRestartFn");
+        das::addExtern<DAS_BIND_FUN(PresTimeSubscribeFn)>(*this, lib, "pres_time_subscribe", mod, "PresTimeSubscribeFn");
+
+        das::addExtern<DAS_BIND_FUN(PresMaterialSetParamFn)>(*this, lib, "pres_material_set_param", mod, "PresMaterialSetParamFn");
+        das::addExtern<DAS_BIND_FUN(PresMaterialClearParamFn)>(*this, lib, "pres_material_clear_param", mod, "PresMaterialClearParamFn");
+        das::addExtern<DAS_BIND_FUN(PresTweenSequenceFn)>(*this, lib, "pres_tween_sequence", mod, "PresTweenSequenceFn");
+        das::addExtern<DAS_BIND_FUN(PresTweenControlFn)>(*this, lib, "pres_tween_control", mod, "PresTweenControlFn");
+        das::addExtern<DAS_BIND_FUN(PresGeometrySetPointsFn)>(*this, lib, "pres_geometry_set_points", mod, "PresGeometrySetPointsFn");
+        das::addExtern<DAS_BIND_FUN(PresGeometryAttachEndpointsFn)>(*this, lib, "pres_geometry_attach_endpoints", mod, "PresGeometryAttachEndpointsFn");
+        das::addExtern<DAS_BIND_FUN(PresDrawBeginFn)>(*this, lib, "pres_draw_begin", mod, "PresDrawBeginFn");
+        das::addExtern<DAS_BIND_FUN(PresDrawSectorFn)>(*this, lib, "pres_draw_sector", mod, "PresDrawSectorFn");
+        das::addExtern<DAS_BIND_FUN(PresDrawPolylineFn)>(*this, lib, "pres_draw_polyline", mod, "PresDrawPolylineFn");
+        das::addExtern<DAS_BIND_FUN(PresDrawEndFn)>(*this, lib, "pres_draw_end", mod, "PresDrawEndFn");
+        das::addExtern<DAS_BIND_FUN(PresMaskPushFn)>(*this, lib, "pres_mask_push", mod, "PresMaskPushFn");
+        das::addExtern<DAS_BIND_FUN(PresMaskBindFn)>(*this, lib, "pres_mask_bind", mod, "PresMaskBindFn");
+        das::addExtern<DAS_BIND_FUN(PresMaskPopFn)>(*this, lib, "pres_mask_pop", mod, "PresMaskPopFn");
+        das::addExtern<DAS_BIND_FUN(PresQualityRequestTierFn)>(*this, lib, "pres_quality_request_tier", mod, "PresQualityRequestTierFn");
+
+        das::addExtern<DAS_BIND_FUN(PresCameraFollowFn)>(*this, lib, "pres_camera_follow", mod, "PresCameraFollowFn");
+        das::addExtern<DAS_BIND_FUN(PresCameraShakeFn)>(*this, lib, "pres_camera_shake", mod, "PresCameraShakeFn");
+        das::addExtern<DAS_BIND_FUN(PresCameraParallaxFn)>(*this, lib, "pres_camera_parallax", mod, "PresCameraParallaxFn");
+        das::addExtern<DAS_BIND_FUN(PresTargetCreateFn)>(*this, lib, "pres_target_create", mod, "PresTargetCreateFn");
+        das::addExtern<DAS_BIND_FUN(PresTargetRouteFn)>(*this, lib, "pres_target_route", mod, "PresTargetRouteFn");
+        das::addExtern<DAS_BIND_FUN(PresTargetReadAsyncFn)>(*this, lib, "pres_target_read_async", mod, "PresTargetReadAsyncFn");
+        das::addExtern<DAS_BIND_FUN(PresUiBindImageFn)>(*this, lib, "pres_ui_bind_image", mod, "PresUiBindImageFn");
+        das::addExtern<DAS_BIND_FUN(PresUiBindVisualFn)>(*this, lib, "pres_ui_bind_visual", mod, "PresUiBindVisualFn");
+        das::addExtern<DAS_BIND_FUN(PresUiUnbindFn)>(*this, lib, "pres_ui_unbind", mod, "PresUiUnbindFn");
+
+        das::addExtern<DAS_BIND_FUN(PresEffectDetachFn)>(*this, lib, "pres_effect_detach", mod, "PresEffectDetachFn");
+        das::addExtern<DAS_BIND_FUN(PresEffectStopEmissionFn)>(*this, lib, "pres_effect_stop_emission", mod, "PresEffectStopEmissionFn");
+        das::addExtern<DAS_BIND_FUN(PresEffectReleaseFn)>(*this, lib, "pres_effect_release", mod, "PresEffectReleaseFn");
+        das::addExtern<DAS_BIND_FUN(PresGeometryStopSamplingFn)>(*this, lib, "pres_geometry_stop_sampling", mod, "PresGeometryStopSamplingFn");
+        das::addExtern<DAS_BIND_FUN(PresTargetReleaseFn)>(*this, lib, "pres_target_release", mod, "PresTargetReleaseFn");
+        das::addExtern<DAS_BIND_FUN(PresScopeRetireFn)>(*this, lib, "pres_scope_retire", mod, "PresScopeRetireFn");
     }
 };
 
@@ -1323,6 +2176,7 @@ struct DasScriptHostImpl {
     nova::dascript::DasRuntimeLease lease;
     DasProgramCandidate* active = nullptr;
     DasProgramCandidate* prepared = nullptr;
+    uint64_t programGeneration = 0u;
     uint32_t bindingFailures = 0u;
     ScriptFields fields{};
     bool hasSchema = false;
@@ -1546,6 +2400,7 @@ struct DasScriptHostImpl {
         DasProgramCandidate* oldActive = active;
         active = prepared;
         prepared = nullptr;
+        ++programGeneration;
         if (active->hasSchema) {
             schema = active->schema;
             hasSchema = true;
@@ -1563,6 +2418,13 @@ struct DasScriptHostImpl {
             return Result<void>::Failure(
                 MakeScriptError(ErrorCode::InvalidState, "no active Runtime2DWorldCtx program", 40u));
         }
+        const StringView worldDigest = world.PresentationProtocolDigest();
+        if (!worldDigest.IsEmpty() && worldDigest != StringView(kScriptPresentationProtocolDigestSha256)) {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "presentation protocol digest mismatch");
+            const Error err = MakeScriptError(ErrorCode::IncompatibleContent, "presentation protocol digest mismatch", 40u);
+            world.LatchScriptFault(err);
+            return Result<void>::Failure(err);
+        }
         if (fn == nullptr) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
             return Result<void>::Success();
@@ -1570,6 +2432,8 @@ struct DasScriptHostImpl {
         ScriptWorldBridgeCtx bridgeCtx{};
         bridgeCtx.world = &world;
         bridgeCtx.stepInfo = world.StepInfo();
+        bridgeCtx.programGeneration = programGeneration;
+        bridgeCtx.batch.Reset();
         InvocationCleanup cleanup{*active};
 
         try {
@@ -1590,6 +2454,15 @@ struct DasScriptHostImpl {
             return Result<void>::Failure(err);
         }
 
+        if (bridgeCtx.batch.errorLatch.HasError()) {
+            const auto fe = bridgeCtx.batch.errorLatch.First();
+            const Error err = MakeScriptError(ContractErrorToErrorCode(fe.code), "script batch error latched", fe.opIndex);
+            CopyBoundedView(lastDiag, sizeof(lastDiag), err.message);
+            if (!world.ErrorLatch().hasError) {
+                world.LatchFirstError(fe);
+            }
+            return Result<void>::Failure(err);
+        }
         const ScriptErrorLatch latch = world.ErrorLatch();
         if (latch.hasError) {
             CopyBoundedView(lastDiag, sizeof(lastDiag), latch.firstError.message);
@@ -1728,6 +2601,7 @@ Result<void> DasScriptHost2D::LoadSource(StringView moduleName, StringView dasSo
     m_impl->prepared = nullptr;
     DasProgramCandidate* oldActive = m_impl->active;
     m_impl->active = built.Value();
+    ++m_impl->programGeneration;
     m_impl->fields = ScriptFields{};
     delete oldActive;
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
@@ -1791,6 +2665,44 @@ bool DasScriptHost2D::HasPreparedReload() const noexcept {
 
 uint32_t DasScriptHost2D::PreparedVersion() const noexcept {
     return (m_impl != nullptr && m_impl->prepared != nullptr) ? m_impl->prepared->version : 0u;
+}
+
+uint64_t DasScriptHost2D::ProgramGeneration() const noexcept {
+    return (m_impl != nullptr && m_impl->active != nullptr) ? m_impl->programGeneration : 0u;
+}
+
+bool DasScriptHost2D::IsProgramGenerationCurrent(uint64_t generation) const noexcept {
+    return generation != 0u && generation == ProgramGeneration();
+}
+
+Result<void> DasScriptHost2D::ValidateTicketProgramGeneration(uint64_t ticketProgramGen) const noexcept {
+    if (m_impl == nullptr || m_impl->active == nullptr) {
+        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "no active daScript program", 53u));
+    }
+    if (ticketProgramGen == 0u) {
+        return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidHandle, "zero ticket program generation", 53u));
+    }
+    if (ticketProgramGen != m_impl->programGeneration) {
+        return Result<void>::Failure(
+            MakeScriptError(ErrorCode::VersionMismatch, "ticket invalidated by script hot reload", 53u));
+    }
+    return Result<void>::Success();
+}
+
+StringView DasScriptHost2D::PresentationProtocolDigest() const noexcept {
+    return StringView(kScriptPresentationProtocolDigestSha256);
+}
+
+Result<void> DasScriptHost2D::VerifyPresentationProtocolDigest(StringView expectedDigest) const noexcept {
+    if (expectedDigest.IsEmpty() || expectedDigest != StringView(kScriptPresentationProtocolDigestSha256)) {
+        if (m_impl != nullptr) {
+            ++m_impl->bindingFailures;
+            CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "presentation protocol digest mismatch");
+        }
+        return Result<void>::Failure(
+            MakeScriptError(ErrorCode::IncompatibleContent, "presentation protocol digest mismatch", 54u));
+    }
+    return Result<void>::Success();
 }
 
 Result<void> DasScriptHost2D::TryReload(StringView moduleName, StringView dasSource) noexcept {

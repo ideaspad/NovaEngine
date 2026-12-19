@@ -88,6 +88,20 @@ DeviceCaps NullDevice::NullCaps() noexcept {
     caps.tier = DeviceTier::Tier1;
     caps.features = NullSupportedFeatures();
     caps.limits = Limits{};
+    caps.limits.maxVertexTextureImageUnits = kDefaultMaxSampledTexturesPerStage;
+    caps.limits.maxFragmentTextureImageUnits = kDefaultMaxSampledTexturesPerStage;
+    caps.limits.maxCombinedTextureImageUnits = kDefaultMaxSampledTexturesPerStage * 2u;
+    caps.limits.hasPerStageTextureUnitLimits = true;
+    caps.limits.maxVertexBufferStride = 4096u;
+    caps.limits.maxVertexBufferOffset = 0xFFFFFFFFull;
+    caps.limits.readbackRowAlignment = 256u;
+    caps.limits.readbackOffsetAlignment = 4u;
+    caps.limits.supportsIntegerVertexAttributes = true;
+    caps.limits.supportsInstancedStepRate = true;
+    caps.limits.supportsVertexBufferOffset = true;
+    caps.limits.supportsAsyncReadback = true;
+    caps.limits.supportsDrawIndexedIndirect = false;
+    caps.limits.isLiveHardwareReport = false;
     return caps;
 }
 

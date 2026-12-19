@@ -39,3 +39,31 @@ function(nova_add_das_nano)
             -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections)
     endif()
 endfunction()
+
+# P21 script dual-bridge contract version & SHA-256 digests for P23 integration/manifest checks.
+set(NOVA_DAS_NANO_CONTRACT_VERSION "1.0" CACHE INTERNAL "P21 script presentation protocol version")
+set(NOVA_DAS_NANO_PRESENTATION_PROTOCOL_SHA256
+    "9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3"
+    CACHE INTERNAL "P21 frozen presentation operation table SHA-256")
+
+function(nova_das_nano_contract_info OUT_PREFIX)
+    set(_root "${CMAKE_CURRENT_LIST_DIR}/..")
+    set(_files
+        "${_root}/engine/runtime_2d/script_world_api.hpp"
+        "${_root}/templates/web/runtime2d_nano_aot_module.das"
+        "${_root}/templates/web/runtime2d_nano_aot_host.cpp.tmpl"
+        "${_root}/tools/binding_generator/presentation_ops.py"
+    )
+    set(_combined "")
+    foreach(_f IN LISTS _files)
+        if(NOT EXISTS "${_f}")
+            message(FATAL_ERROR "Missing P21 script bridge contract file: ${_f}")
+        endif()
+        file(SHA256 "${_f}" _fhash)
+        string(APPEND _combined "${_fhash}\n")
+    endforeach()
+    string(SHA256 _bundle_digest "${_combined}")
+    set(${OUT_PREFIX}_VERSION "${NOVA_DAS_NANO_CONTRACT_VERSION}" PARENT_SCOPE)
+    set(${OUT_PREFIX}_PROTOCOL_SHA256 "${NOVA_DAS_NANO_PRESENTATION_PROTOCOL_SHA256}" PARENT_SCOPE)
+    set(${OUT_PREFIX}_BRIDGE_BUNDLE_SHA256 "${_bundle_digest}" PARENT_SCOPE)
+endfunction()

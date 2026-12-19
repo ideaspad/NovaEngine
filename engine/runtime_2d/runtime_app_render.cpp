@@ -1,4 +1,5 @@
 #include "runtime_app_internal.hpp"
+#include "presentation/assembly/material_pipeline_registry.hpp"
 
 namespace nova::runtime2d {
 
@@ -21,6 +22,24 @@ namespace {
         default:
             return renderer.QuadAlphaPipeline();
     }
+}
+
+[[nodiscard]] Result<rhi::RenderPipelineHandle> ResolveSpriteMaterialPipeline(
+    const void* appKey, const Renderer2D& renderer, SpriteBlendMode2D blend, uint32_t materialSlotId,
+    bool isMesh) noexcept {
+    if (materialSlotId != 0u) {
+        const presentation::MaterialPipelineRegistry* registry = presentation::LookupAppMaterialRegistry(appKey);
+        if (registry == nullptr || !registry->IsInitialized()) {
+            registry = presentation::LookupAppMaterialRegistry(&renderer);
+        }
+        if (registry == nullptr || !registry->IsInitialized()) {
+            return Result<rhi::RenderPipelineHandle>::Failure(MakeRuntimeError(
+                ErrorCode::NotFound, "project material slot requested without active MaterialPipelineRegistry",
+                materialSlotId));
+        }
+        return registry->ResolvePipeline(materialSlotId, renderer.DeviceGeneration(), isMesh);
+    }
+    return Result<rhi::RenderPipelineHandle>::Success(ResolveSpritePipeline(renderer, blend));
 }
 
 [[nodiscard]] uint8_t ToRenderBlendMode(SpriteBlendMode2D blend) noexcept {
@@ -51,6 +70,7 @@ void DecomposeTransform2D(const Transform2D& tr, Vec2& outPos, float& outRot, Ve
 } // namespace
 
 Result<void> Runtime2DAppImpl::ConfigureScreenAdapter() noexcept {
+    RegisterPresentationHost();
     camera::ScreenAdapterConfig scfg{};
     scfg.designWidth = static_cast<float>(width);
     scfg.designHeight = static_cast<float>(height);
@@ -119,6 +139,195 @@ void Runtime2DAppImpl::StageUpdate(float dt) noexcept {
         }
     }
 #endif
+
+    AdvanceLivePresentationFrame(ft, worldPaused, hostBlocked);
+}
+
+void Runtime2DAppImpl::AdvanceLivePresentationFrame(const FrameTimeView& ft, bool worldPaused,
+                                                    bool hostBlocked) noexcept {
+    if (!livePresentation.bundle) {
+        return;
+    }
+    auto& b = *livePresentation.bundle;
+    const bool manualPaused = hostServices && hostServices->lifecycle.ManualPaused();
+    b.clockController.SetManualPaused(manualPaused);
+    b.clockController.SetHostBlocked(hostBlocked);
+
+    const bool redrawOnly = (ft.visualDt <= 0.0f && ft.uiUnscaledDt <= 0.0f);
+    if (redrawOnly) {
+        (void)b.clockController.BeginRedrawOnly();
+        ++b.redrawSkippedAdvances;
+        return;
+    }
+
+    const double rawFrameDt = static_cast<double>(ft.uiUnscaledDt > 0.0f ? ft.uiUnscaledDt : ft.visualDt);
+    (void)b.clockController.BeginRealtimeFrame(rawFrameDt);
+    const nova::presentation::time::WorldTimeObservation obs =
+        b.clockController.FinishFixedBatchAndEnterUpdate(true);
+
+    if (ft.visualDt > 0.0f && !worldPaused) {
+        ++b.worldVisualAdvances;
+    }
+    if (ft.uiUnscaledDt > 0.0f && !hostBlocked) {
+        ++b.uiUnscaledAdvances;
+    }
+
+    tween::StepClock twClock{};
+    twClock.sessionId = runtimeSessionId;
+    twClock.worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+    twClock.updateSequence = obs.presentationUpdateSeq;
+    twClock.worldPaused = worldPaused;
+    twClock.uiPaused = hostBlocked;
+    twClock.isRedrawOnly = false;
+    (void)tween::CheckedSecondsToNs(worldPaused ? 0.0 : static_cast<double>(ft.visualDt), twClock.visualDtNs);
+    (void)tween::CheckedSecondsToNs(hostBlocked ? 0.0 : static_cast<double>(ft.uiUnscaledDt), twClock.uiUnscaledDtNs);
+    const tween::StepReport twRep = b.tweenEngine.Step(twClock, b.tweenPropertyBridge, nullptr);
+    if (twRep.error.IsOk() && !twRep.skippedDuplicateSequence) {
+        ++b.tweenStepsExecuted;
+    }
+
+    // Advance live NEF1 CPU VFX instances in their respective clock domain (60Hz discrete substeps).
+    if (!b.activeCpuVfx.IsEmpty()) {
+        uint32_t worldSubsteps = 0u;
+        if (!worldPaused && ft.visualDt > 0.0f) {
+            b.vfxStepRemainderSec += static_cast<double>(ft.visualDt);
+            while (b.vfxStepRemainderSec >= (1.0 / 60.0) && worldSubsteps < 4u) {
+                b.vfxStepRemainderSec -= (1.0 / 60.0);
+                ++worldSubsteps;
+            }
+        }
+        const uint32_t uiSubsteps = (!hostBlocked && ft.uiUnscaledDt > 0.0f) ? 1u : 0u;
+        for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
+            auto& slot = b.activeCpuVfx.Data()[i];
+            if (!slot.active || !slot.instance.IsInitialized()) {
+                continue;
+            }
+            const uint32_t steps = slot.worldScaled ? worldSubsteps : uiSubsteps;
+            if (steps > 0u) {
+                (void)slot.instance.AdvanceSteps(steps, {});
+            }
+        }
+    }
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (!hostBlocked && ft.uiUnscaledDt > 0.0f) {
+        b.uiBridge.AdvanceClocks(static_cast<double>(ft.uiUnscaledDt), worldPaused);
+    }
+#endif
+}
+
+Result<void> Runtime2DAppImpl::ExtractLivePresentationWorld(const camera::Camera2DSnapshot& /*visualCamera*/) noexcept {
+    if (!livePresentation.bundle) {
+        return Result<void>::Success();
+    }
+    auto& b = *livePresentation.bundle;
+    b.lastExtractedSpriteSegments = 0u;
+    b.lastExtractedVfxQuads = 0u;
+
+    // 1. Extract P14 SpriteExtractor plan onto WorldCanvas when live sprite draws exist.
+    if (!b.activeSpriteDraws.IsEmpty()) {
+        nova::presentation::sprites::ViewportExtractionDesc vp{};
+        vp.viewportId = kPrimaryViewportId;
+        vp.targetId = 1u;
+        vp.targetGeneration = 1u;
+        vp.deviceEpoch = renderer.DeviceGeneration();
+        vp.canvasId = kWorldCanvasId;
+        vp.canvasOrder = render::kWorldCanvasDefaultOrder;
+        vp.enableCulling = false;
+
+        const nova::presentation::sprites::SpriteBatchSubmitResult exRes =
+            nova::presentation::sprites::SpriteExtractor::ExtractViewport(
+                b.spriteCache, vp, {}, b.activeSpriteDraws.AsSpan(), {}, allocator, b.spritePlanScratch);
+        if (exRes.error.IsOk()) {
+            b.lastExtractedSpriteSegments = b.spritePlanScratch.stats.segmentCount;
+            if (!b.spritePlanScratch.segments.IsEmpty()) {
+                Result<void> sub =
+                    nova::presentation::sprites::SpriteExtractor::SubmitPlanToGraphics2D(b.spritePlanScratch, graphics);
+                if (sub.IsErr()) {
+                    return sub;
+                }
+            }
+        }
+    }
+
+    // 2. Read-only extraction of active P12 NEF1 VfxCpuEffectInstance quads onto WorldCanvas.
+    if (!b.activeCpuVfx.IsEmpty()) {
+        uint32_t totalQuads = 0u;
+        vfx::VfxViewportClipRect clip{};
+        clip.enabled = false;
+        const uint64_t devGen = renderer.DeviceGeneration();
+        for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
+            const auto& slot = b.activeCpuVfx.Data()[i];
+            if (!slot.active || !slot.instance.IsInitialized()) {
+                continue;
+            }
+            b.cpuVfxExtractScratch.Clear();
+            Result<void> ex = slot.instance.ExtractReadOnly(kPrimaryViewportId, 1u, devGen, clip, deviceLost,
+                                                            b.cpuVfxExtractScratch);
+            if (ex.IsErr()) {
+                return ex;
+            }
+            const Span<const vfx::VfxQuadInstanceCpu> quads = b.cpuVfxExtractScratch.quads.AsSpan();
+            for (size_t q = 0u; q < quads.Size(); ++q) {
+                const vfx::VfxQuadInstanceCpu& qi = quads[q];
+                const Rect2 dstRect(Vec2(qi.worldPos.x - qi.size.x * 0.5f, qi.worldPos.y - qi.size.y * 0.5f),
+                                    Vec2(qi.size.x, qi.size.y));
+                render::DrawSubmitOptions opts{};
+                opts.pipeline = renderer.QuadAlphaPipeline();
+                opts.sampler = renderer.NearestSampler();
+                opts.blendMode = static_cast<uint8_t>(render::BlendMode2D::Alpha);
+                opts.sortingLayer = 2;
+                opts.zIndex = static_cast<int16_t>(qi.localOrder);
+                opts.explicitStableOrder = UINT64_C(50000) + static_cast<uint64_t>(totalQuads);
+                opts.entityStableId = slot.instanceId;
+                Result<void> dr = graphics.DrawImage(renderer.ParticleTexture(),
+                                                     Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), dstRect,
+                                                     qi.rotationRad, 0.35f, qi.straightRgba, opts);
+                if (dr.IsErr()) {
+                    return dr;
+                }
+                ++totalQuads;
+            }
+        }
+        b.lastExtractedVfxQuads = totalQuads;
+    }
+
+    return Result<void>::Success();
+}
+
+void Runtime2DAppImpl::RecordLivePresentationFrameTelemetry(uint64_t extractDurationNs) noexcept {
+    if (!livePresentation.bundle || !livePresentation.bundle->qualityController.IsConfigured()) {
+        return;
+    }
+    auto& b = *livePresentation.bundle;
+    const uint64_t frameId = b.nextQualityFrameId++;
+    const uint64_t devGen = b.qualityController.DeviceGeneration();
+    const uint64_t polGen = b.qualityController.PolicyGeneration();
+
+    const double cpuMs = static_cast<double>(extractDurationNs) / 1000000.0;
+    nova::presentation::quality::WindowEvaluationResult settled{};
+    bool didSettle = false;
+    (void)b.qualityController.SubmitFrameCpu(devGen, polGen, frameId, nova::diag::MetricValue::Available(cpuMs),
+                                             settled, didSettle);
+    if (didSettle) {
+        ++b.qualityEvaluatedWindows;
+        if (!settled.valid && settled.invalidReason == nova::presentation::quality::WindowInvalidReason::GpuUnavailable) {
+            ++b.qualityGpuUnavailableWindows;
+        }
+    }
+
+    // Honestly report GPU timing unavailable on backends without GPU timestamp queries (never fake 0 ms!).
+    didSettle = false;
+    settled = nova::presentation::quality::WindowEvaluationResult{};
+    (void)b.qualityController.CompleteFrameGpu(
+        devGen, polGen, frameId, frameId,
+        nova::diag::MetricValue::Unavailable(nova::diag::UnavailableReason::UnsupportedBackend), settled, didSettle);
+    if (didSettle) {
+        ++b.qualityEvaluatedWindows;
+        if (!settled.valid && settled.invalidReason == nova::presentation::quality::WindowInvalidReason::GpuUnavailable) {
+            ++b.qualityGpuUnavailableWindows;
+        }
+    }
 }
 
 void Runtime2DAppImpl::DiscardExtractedCandidateFrame() noexcept {
@@ -225,13 +434,20 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
         const uint32_t colorRgba = sp != nullptr ? sp->colorRgba : 0xFFFFFFFFu;
         const float zDepth = sp != nullptr ? sp->zOrder : 0.0f;
 
+        const uint32_t materialSlotId = sp != nullptr ? sp->materialSlotId : 0u;
+        const Result<rhi::RenderPipelineHandle> resolvedPipeline =
+            ResolveSpriteMaterialPipeline(this, renderer, blend, materialSlotId, false);
+        if (resolvedPipeline.IsErr()) {
+            return resolvedPipeline.GetError();
+        }
+
         render::DrawSubmitOptions opts{};
-        opts.pipeline = ResolveSpritePipeline(renderer, blend);
+        opts.pipeline = resolvedPipeline.Value();
         opts.sampler = sampMode == SpriteSamplerMode2D::Linear ? renderer.LinearSampler() : renderer.NearestSampler();
         opts.blendMode = ToRenderBlendMode(blend);
         opts.filterMode = sampMode == SpriteSamplerMode2D::Linear ? render::FilterMode2D::Linear
                                                                   : render::FilterMode2D::Nearest;
-        opts.materialBindingId = sp != nullptr ? sp->materialSlotId : 0u;
+        opts.materialBindingId = materialSlotId;
         opts.sortingLayer = sp != nullptr ? sp->sortingLayer : 0;
         opts.zIndex = sp != nullptr ? sp->zIndex : static_cast<int16_t>(mc != nullptr ? mc->kind : 0u);
         opts.explicitStableOrder = 100u + static_cast<uint64_t>(visIdx);
@@ -342,6 +558,12 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
     lastVfxRenderStats.totalUploadBytes = vfxCtx.TotalUploadBytes();
     lastVfxRenderStats.totalEstimatedCoveragePx2 = vfxCtx.TotalEstimatedCoveragePx2();
 
+    // 4b. Extract P23 live presentation world items (SpriteExtractor + NEF1 VfxCpuEffectInstance) onto WorldCanvas.
+    step = ExtractLivePresentationWorld(*visualCamera);
+    if (step.IsErr()) {
+        return step;
+    }
+
     // 5. Unified single-context UI submission into primary `graphics` on kScreenCanvasId.
     uint32_t extractedUiDraws = 0u;
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
@@ -357,7 +579,42 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
             uiSystem.BeginFrame();
             extractedUiFrameBegun = true;
             const size_t itemsBeforeUi = graphics.Items().Size();
-            step = uiWindowStack.Render(&graphics);
+
+            // P20: If a <nova-view> presentation document table is mounted, wrap RmlUi render in
+            // ScopedRmlUiPresentationRenderFrame so <nova-view> elements emit inline Graphics2D draws.
+            bool hasMountedUiPresDoc = false;
+            ui_presentation::DocumentTableIdentity activeDocId{};
+            if (livePresentation.bundle) {
+                auto& b = *livePresentation.bundle;
+                for (size_t di = 0u; di < b.uiMountedDocActive.Size(); ++di) {
+                    if (b.uiMountedDocActive[di]) {
+                        hasMountedUiPresDoc = true;
+                        activeDocId = b.uiMountedDocs[di];
+                        break;
+                    }
+                }
+                if (hasMountedUiPresDoc) {
+                    ui_presentation::ResetNovaViewRenderTrace();
+                    const uint64_t surfRev =
+                        screenAdapter.MetricsRevision() > 0u ? screenAdapter.MetricsRevision() : 1u;
+                    (void)b.uiBridge.PrepareFrame(surfRev);
+                    ui_presentation::ScopedRmlUiPresentationRenderFrame scope(
+                        &b.uiBridge, activeDocId, &graphics, dpr > 0.0f ? dpr : 1.0f);
+                    step = uiWindowStack.Render(&graphics);
+                } else {
+                    step = uiWindowStack.Render(&graphics);
+                }
+                if (hasMountedUiPresDoc) {
+                    (void)b.uiBridge.FinalizeAndPublishFrame(presentFrameId + 1u);
+                    const ui_presentation::RmlUiNovaViewRenderTrace trace =
+                        ui_presentation::GetLastNovaViewRenderTrace();
+                    b.uiNovaViewRenderCallbacks += trace.onRenderCallbacks;
+                    b.uiSlotDrawsLastFrame = static_cast<uint32_t>(b.uiBridge.LastFrameDraws().Size());
+                }
+            } else {
+                step = uiWindowStack.Render(&graphics);
+            }
+
             if (step.IsOk()) {
                 extractedUiDraws = static_cast<uint32_t>(graphics.Items().Size() - itemsBeforeUi);
                 rhi::SubmissionToken uploadTok{};
@@ -409,6 +666,7 @@ Result<void> Runtime2DAppImpl::StageExtractImpl(rhi::TextureViewHandle targetOve
 
     lastExtractedSnapshot = info;
     lastRenderStageCostStats = info.stageCosts;
+    RecordLivePresentationFrameTelemetry(info.stageCosts.extractDurationNs);
     extractedTargetOverride = targetOverride;
     extractedFrameReady = true;
     return Result<void>::Success();
@@ -609,6 +867,10 @@ void Runtime2DApp::SetOverrideColorView(rhi::TextureViewHandle view) noexcept {
 Result<void> Runtime2DApp::RenderFrame(rhi::TextureViewHandle overrideColorView) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 33u));
+    }
+    if (m_impl->livePresentation.bundle) {
+        (void)m_impl->livePresentation.bundle->clockController.BeginRedrawOnly();
+        ++m_impl->livePresentation.bundle->redrawSkippedAdvances;
     }
     const rhi::TextureViewHandle target =
         overrideColorView.IsValid() ? overrideColorView : m_impl->overrideColorView;

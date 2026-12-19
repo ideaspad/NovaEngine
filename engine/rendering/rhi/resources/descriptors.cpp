@@ -56,15 +56,14 @@ Result<void> NormalizeBufferDesc(const BufferDesc& desc, const Limits& limits, N
                                 static_cast<u32>(BufferUsage::AccelerationStructure);
     if (usageBits == 0u || (usageBits & ~kKnownUsage) != 0u) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"), StringView("invalid or empty usage"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "invalid or empty usage", 1));
     }
     if (desc.size == 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"), StringView("buffer size is zero"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "buffer size is zero", 2));
     }
     if (HasUsage(desc.usage, BufferUsage::MapRead) && HasUsage(desc.usage, BufferUsage::MapWrite)) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
-                                           StringView("MapRead and MapWrite cannot be combined"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "MapRead and MapWrite cannot be combined", 3));
     }
     MemoryType memory = desc.memory;
     if (memory == MemoryType::Auto) {
@@ -77,28 +76,23 @@ Result<void> NormalizeBufferDesc(const BufferDesc& desc, const Limits& limits, N
         }
     } else if (memory == MemoryType::GPUToCPU) {
         if (!HasUsage(desc.usage, BufferUsage::MapRead)) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
-                                               StringView("GPUToCPU requires MapRead usage"), 4});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "GPUToCPU requires MapRead usage", 4));
         }
     } else if (memory == MemoryType::CPUToGPU) {
         if (!HasUsage(desc.usage, BufferUsage::MapWrite) && !HasUsage(desc.usage, BufferUsage::CopyDst)) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
-                                               StringView("CPUToGPU requires MapWrite or CopyDst usage"), 5});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "CPUToGPU requires MapWrite or CopyDst usage", 5));
         }
     } else if (memory != MemoryType::GPUOnly) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
-                                           StringView("unknown buffer memory type"), 5});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "unknown buffer memory type", 5));
     }
     if (memory == MemoryType::GPUOnly &&
         (HasUsage(desc.usage, BufferUsage::MapRead) || HasUsage(desc.usage, BufferUsage::MapWrite))) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BufferDesc"),
-                                           StringView("GPUOnly memory cannot be mapped"), 6});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BufferDesc", "GPUOnly memory cannot be mapped", 6));
     }
     bool alignedOk = false;
     const u64 alignedSize = AlignUpU64(desc.size, kBufferSizeAlignment, alignedOk);
     if (!alignedOk || alignedSize > limits.maxBufferSize) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BufferDesc"),
-                                           StringView("buffer size exceeds maxBufferSize or overflows"), 7});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BufferDesc", "buffer size exceeds maxBufferSize or overflows", 7));
     }
     NormalizedBufferDesc normalized;
     normalized.usage = desc.usage;
@@ -128,53 +122,45 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
                                   NormalizedTextureDesc& out) noexcept {
     if (!IsKnownFormat(desc.format) || desc.format == Format::Undefined) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"), StringView("unknown texture format"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "unknown texture format", 1));
     }
     if (desc.extent.width == 0 || desc.extent.height == 0 || desc.extent.depth == 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"), StringView("zero extent"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "zero extent", 2));
     }
     if (desc.extent.width > limits.maxTextureDimension2D || desc.extent.height > limits.maxTextureDimension2D) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.TextureDesc"),
-                                           StringView("2D texture extent exceeds device limits"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.TextureDesc", "2D texture extent exceeds device limits", 3));
     }
     if (desc.extent.depth > limits.maxTextureDimension3D) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.TextureDesc"),
-                                           StringView("3D texture depth exceeds device limits"), 4});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.TextureDesc", "3D texture depth exceeds device limits", 4));
     }
     if (desc.dimension == TextureDimension::Dim1D) {
         if (desc.extent.height != 1 || desc.extent.depth != 1) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("1D texture requires height=1 depth=1"), 5});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "1D texture requires height=1 depth=1", 5));
         }
     } else if (desc.dimension == TextureDimension::Dim2D) {
         if (desc.extent.depth != 1) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("2D texture requires depth=1"), 6});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "2D texture requires depth=1", 6));
         }
     } else if (desc.dimension == TextureDimension::Dim3D) {
         if (desc.arrayLayers != 1) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("3D texture requires arrayLayers=1"), 7});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "3D texture requires arrayLayers=1", 7));
         }
     } else {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"), StringView("invalid dimension"), 8});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "invalid dimension", 8));
     }
     if (desc.arrayLayers == 0 || desc.arrayLayers > limits.maxTextureArrayLayers) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.TextureDesc"),
-                                           StringView("arrayLayers exceeds limits"), 9});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.TextureDesc", "arrayLayers exceeds limits", 9));
     }
     const FormatInfo info = GetFormatInfo(desc.format);
     const FormatCapabilities caps = GetFormatCapabilities(desc.format, DeviceTier::Tier1);
     if (info.compressed) {
         if (desc.dimension != TextureDimension::Dim2D || desc.extent.depth != 1) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("compressed format requires 2D texture"), 10});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "compressed format requires 2D texture", 10));
         }
         if ((desc.extent.width % info.blockWidth) != 0 || (desc.extent.height % info.blockHeight) != 0) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("compressed extent must be block aligned"), 11});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "compressed extent must be block aligned", 11));
         }
     }
     const u32 maxMips = ComputeMaxMipLevels(desc.extent, desc.dimension);
@@ -183,8 +169,7 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
         mipLevels = maxMips;
     }
     if (mipLevels == 0 || mipLevels > maxMips) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                           StringView("mipLevels exceeds maximum mip chain"), 12});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "mipLevels exceeds maximum mip chain", 12));
     }
     const u32 usageBits = static_cast<u32>(desc.usage);
     constexpr u32 kKnownUsage = static_cast<u32>(TextureUsage::Sampled) |
@@ -193,12 +178,10 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
                                 static_cast<u32>(TextureUsage::Storage) | static_cast<u32>(TextureUsage::CopySrc) |
                                 static_cast<u32>(TextureUsage::CopyDst) | static_cast<u32>(TextureUsage::Present);
     if (usageBits == 0u || (usageBits & ~kKnownUsage) != 0u) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                           StringView("invalid or empty texture usage"), 13});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "invalid or empty texture usage", 13));
     }
     if (desc.sampleCount != 1 && desc.sampleCount != 2 && desc.sampleCount != 4 && desc.sampleCount != 8) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                           StringView("unsupported sample count"), 14});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "unsupported sample count", 14));
     }
     u32 sampleBit = 0;
     if (desc.sampleCount == 1) {
@@ -211,53 +194,43 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
         sampleBit = 1u << 3;
     }
     if ((caps.msaaSampleMask & static_cast<u8>(sampleBit)) == 0u) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.TextureDesc"),
-                                           StringView("sample count not supported by format"), 15});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.TextureDesc", "sample count not supported by format", 15));
     }
     if (HasUsage(desc.usage, TextureUsage::Sampled) && !caps.sampled) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.TextureDesc"),
-                                           StringView("format cannot be sampled"), 16});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.TextureDesc", "format cannot be sampled", 16));
     }
     if (HasUsage(desc.usage, TextureUsage::ColorAttachment)) {
         if (!IsColorFormat(desc.format) || !caps.renderAttachment) {
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.TextureDesc"),
-                                               StringView("format cannot be a color attachment"), 17});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.TextureDesc", "format cannot be a color attachment", 17));
         }
     }
     if (HasUsage(desc.usage, TextureUsage::DepthStencilAttachment)) {
         if (!info.depth && !info.stencil) {
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.TextureDesc"),
-                                               StringView("format is not a depth/stencil format"), 18});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.TextureDesc", "format is not a depth/stencil format", 18));
         }
         if (!caps.renderAttachment) {
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.TextureDesc"),
-                                               StringView("depth/stencil format is not attachable"), 19});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.TextureDesc", "depth/stencil format is not attachable", 19));
         }
     }
     if (HasUsage(desc.usage, TextureUsage::Storage) && !caps.storage) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.TextureDesc"),
-                                           StringView("format does not support storage usage"), 20});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.TextureDesc", "format does not support storage usage", 20));
     }
     if (HasUsage(desc.usage, TextureUsage::Present)) {
         if (!IsColorFormat(desc.format) || desc.format == Format::D16Unorm || !caps.renderAttachment) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("format cannot be presented"), 21});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "format cannot be presented", 21));
         }
         if (desc.sampleCount != 1) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("present texture must be single-sampled"), 22});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "present texture must be single-sampled", 22));
         }
     }
     if (desc.sampleCount > 1) {
         if (HasUsage(desc.usage, TextureUsage::Storage) || HasUsage(desc.usage, TextureUsage::CopyDst) ||
             HasUsage(desc.usage, TextureUsage::Sampled)) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                               StringView("multisampled texture cannot be sampled/storage/copy-dst"), 23});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "multisampled texture cannot be sampled/storage/copy-dst", 23));
         }
     }
     if (desc.sampleCount > 1 && mipLevels > 1) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureDesc"),
-                                           StringView("multisampled texture must have one mip level"), 24});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureDesc", "multisampled texture must have one mip level", 24));
     }
     NormalizedTextureDesc normalized;
     normalized.dimension = desc.dimension;
@@ -274,7 +247,7 @@ Result<void> NormalizeTextureDesc(const TextureDesc& desc, const Limits& limits,
 Result<void> ComputeMipExtent(const NormalizedTextureDesc& desc, u32 mipLevel, Extent3D& out) noexcept {
     if (mipLevel >= 32u || mipLevel >= desc.mipLevels) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.Texture"), StringView("mip level out of range"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Texture", "mip level out of range", 1));
     }
     Extent3D extent;
     extent.width = desc.extent.width >> mipLevel;
@@ -300,7 +273,7 @@ Result<void> ComputeTextureByteSize(const NormalizedTextureDesc& desc, u64& outB
     const u64 bytesPerBlock = info.bytesPerBlock;
     if (bytesPerBlock == 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.Texture"), StringView("unknown format info"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Texture", "unknown format info", 1));
     }
     u64 total = 0;
     for (u32 mip = 0; mip < desc.mipLevels; ++mip) {
@@ -330,13 +303,11 @@ Result<void> ComputeTextureByteSize(const NormalizedTextureDesc& desc, u64& outB
             !TryMulU64(blockLayerBytes, bytesPerBlock, levelBytes) ||
             !TryMulU64(levelBytes, planes, depthBytes) ||
             !TryMulU64(depthBytes, desc.arrayLayers, totalBytes)) {
-            return Result<void>::Failure(Error{ErrorCode::SizeOverflow, StringView("RHI.Texture"),
-                                               StringView("texture size overflow"), 3});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Texture", "texture size overflow", 3));
         }
         u64 nextTotal = 0;
         if (!TryAddU64(total, totalBytes, nextTotal)) {
-            return Result<void>::Failure(Error{ErrorCode::SizeOverflow, StringView("RHI.Texture"),
-                                               StringView("texture size overflow"), 4});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Texture", "texture size overflow", 4));
         }
         total = nextTotal;
     }
@@ -361,6 +332,102 @@ bool TextureFormatSupportsAspect(Format format, TextureAspect aspect) noexcept {
     return aspect == TextureAspect::Color || aspect == TextureAspect::All;
 }
 
+Result<void> ValidateBufferTextureCopyLayout(const NormalizedTextureDesc& texDesc, u32 mipLevel, u32 arrayLayer,
+                                             Origin3D origin, Extent3D extent, u32 bytesPerRow, u32 rowsPerImage,
+                                             bool requireExplicitMultiRowStride, bool checkCompressedAlignment,
+                                             BufferTextureCopyLayout& out) noexcept {
+    out = BufferTextureCopyLayout{};
+    if (extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy", "copy extent is zero", 1));
+    }
+    if (mipLevel >= texDesc.mipLevels || arrayLayer >= texDesc.arrayLayers) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy", "copy mip or layer out of range", 2));
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(texDesc, mipLevel, mipExtent).IsErr() ||
+        origin.x > mipExtent.width || extent.width > mipExtent.width - origin.x ||
+        origin.y > mipExtent.height || extent.height > mipExtent.height - origin.y ||
+        origin.z > mipExtent.depth || extent.depth > mipExtent.depth - origin.z) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy", "copy region out of bounds", 3));
+    }
+    const FormatInfo info = GetFormatInfo(texDesc.format);
+    if (!info.known || info.blockWidth == 0u || info.blockHeight == 0u || info.bytesPerBlock == 0u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy", "unknown texture format for copy", 4));
+    }
+    if (checkCompressedAlignment && info.compressed) {
+        if ((origin.x % info.blockWidth) != 0u || (origin.y % info.blockHeight) != 0u ||
+            (extent.width % info.blockWidth) != 0u || (extent.height % info.blockHeight) != 0u) {
+            return Result<void>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidAlignment, "RHI.Copy", "compressed copy region is not block aligned", 5));
+        }
+    }
+    const u64 blocksX = (static_cast<u64>(extent.width) + info.blockWidth - 1u) / info.blockWidth;
+    const u64 blocksY = (static_cast<u64>(extent.height) + info.blockHeight - 1u) / info.blockHeight;
+    u64 tightRowBytes = 0;
+    if (!TryMulU64(blocksX, info.bytesPerBlock, tightRowBytes)) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Copy", "copy row byte size overflow", 6));
+    }
+    u64 rowStride = bytesPerRow;
+    if (rowStride == 0u) {
+        if (requireExplicitMultiRowStride) {
+            if (extent.height != 1u) {
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy",
+                                                                 "bytesPerRow is required for multi-row copies", 7));
+            }
+            if (tightRowBytes > UINT32_MAX) {
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.Copy",
+                                                                 "copy row exceeds 32-bit bytesPerRow", 8));
+            }
+        }
+        rowStride = tightRowBytes;
+    } else if (rowStride < tightRowBytes) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy", "bytesPerRow smaller than tight row bytes", 9));
+    }
+    const u64 minRows = requireExplicitMultiRowStride ? static_cast<u64>(extent.height) : blocksY;
+    const u64 rowCount = rowsPerImage == 0u ? minRows : static_cast<u64>(rowsPerImage);
+    if (rowCount < minRows) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Copy", "rowsPerImage smaller than copy height", 10));
+    }
+    const u64 depthSlices = static_cast<u64>(extent.depth);
+    u64 requiredBytes = 0;
+    if (depthSlices == 1u) {
+        if (minRows == 1u) {
+            requiredBytes = tightRowBytes;
+        } else {
+            u64 fullRowsBytes = 0;
+            if (!TryMulU64(minRows - 1u, rowStride, fullRowsBytes) ||
+                !TryAddU64(fullRowsBytes, tightRowBytes, requiredBytes)) {
+                return Result<void>::Failure(
+                        NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Copy", "copy byte size overflow", 11));
+            }
+        }
+    } else {
+        u64 sliceStride = 0;
+        u64 leadingBytes = 0;
+        u64 lastSliceRowsBytes = 0;
+        u64 lastSliceBytes = 0;
+        if (!TryMulU64(rowCount, rowStride, sliceStride) ||
+            !TryMulU64(depthSlices - 1u, sliceStride, leadingBytes) ||
+            !TryMulU64(minRows - 1u, rowStride, lastSliceRowsBytes) ||
+            !TryAddU64(lastSliceRowsBytes, tightRowBytes, lastSliceBytes) ||
+            !TryAddU64(leadingBytes, lastSliceBytes, requiredBytes)) {
+            return Result<void>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Copy", "copy total size overflow", 12));
+        }
+    }
+    out.tightRowBytes = tightRowBytes;
+    out.bytesPerRow = rowStride;
+    out.rowsPerImage = rowCount;
+    out.requiredBytes = requiredBytes;
+    return Result<void>::Success();
+}
+
 Result<void> NormalizeTextureViewDesc(const NormalizedTextureDesc& texture, const TextureViewDesc& desc,
                                       NormalizedTextureViewDesc& out) noexcept {
     const SubresourceRange range = desc.range;
@@ -368,12 +435,10 @@ Result<void> NormalizeTextureViewDesc(const NormalizedTextureDesc& texture, cons
         range.mipLevelCount > texture.mipLevels - range.baseMipLevel ||
         range.baseArrayLayer >= texture.arrayLayers ||
         range.layerCount > texture.arrayLayers - range.baseArrayLayer) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("subresource range exceeds texture"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "subresource range exceeds texture", 1));
     }
     if (!TextureFormatSupportsAspect(texture.format, range.aspect)) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("aspect is incompatible with texture format"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "aspect is incompatible with texture format", 2));
     }
     TextureViewType viewType = desc.viewType;
     if (viewType == TextureViewType::Default) {
@@ -391,38 +456,31 @@ Result<void> NormalizeTextureViewDesc(const NormalizedTextureDesc& texture, cons
     }
     if (viewType != TextureViewType::D1 && viewType != TextureViewType::D2 && viewType != TextureViewType::D2Array &&
         viewType != TextureViewType::Cube && viewType != TextureViewType::CubeArray && viewType != TextureViewType::D3) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("unknown texture view type"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "unknown texture view type", 3));
     }
     if (viewType == TextureViewType::D1 && texture.dimension != TextureDimension::Dim1D) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("D1 view requires 1D texture"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "D1 view requires 1D texture", 3));
     }
     if (viewType == TextureViewType::D3 && texture.dimension != TextureDimension::Dim3D) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("D3 view requires 3D texture"), 4});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "D3 view requires 3D texture", 4));
     }
     if ((viewType == TextureViewType::D2 || viewType == TextureViewType::D2Array ||
          viewType == TextureViewType::Cube || viewType == TextureViewType::CubeArray) &&
         texture.dimension != TextureDimension::Dim2D) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("2D view requires 2D texture"), 5});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "2D view requires 2D texture", 5));
     }
     if (viewType == TextureViewType::Cube) {
         if (range.layerCount != 6u || texture.sampleCount != 1u) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                               StringView("cube view requires exactly 6 single-sampled layers"), 6});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "cube view requires exactly 6 single-sampled layers", 6));
         }
     }
     if (viewType == TextureViewType::CubeArray) {
         if ((range.layerCount % 6u) != 0u || texture.sampleCount != 1u) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                               StringView("cube array view requires 6-aligned single-sampled layers"), 6});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "cube array view requires 6-aligned single-sampled layers", 6));
         }
     }
     if (viewType == TextureViewType::D2Array && range.layerCount <= 1u) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.TextureViewDesc"),
-                                           StringView("2D array view requires layerCount > 1"), 7});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.TextureViewDesc", "2D array view requires layerCount > 1", 7));
     }
     NormalizedTextureViewDesc normalized;
     normalized.viewType = viewType;
@@ -445,8 +503,7 @@ Result<void> NormalizeSamplerDesc(const SamplerDesc& desc, NormalizedSamplerDesc
     const u8 mipF = static_cast<u8>(desc.mipmapFilter);
     if (minF > static_cast<u8>(FilterMode::Linear) || magF > static_cast<u8>(FilterMode::Linear) ||
         mipF > static_cast<u8>(FilterMode::Linear)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.SamplerDesc"),
-                                           StringView("unsupported filter mode"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.SamplerDesc", "unsupported filter mode", 1));
     }
     const u8 addrU = static_cast<u8>(desc.addressU);
     const u8 addrV = static_cast<u8>(desc.addressV);
@@ -454,35 +511,28 @@ Result<void> NormalizeSamplerDesc(const SamplerDesc& desc, NormalizedSamplerDesc
     if (addrU > static_cast<u8>(AddressMode::MirrorRepeat) ||
         addrV > static_cast<u8>(AddressMode::MirrorRepeat) ||
         addrW > static_cast<u8>(AddressMode::MirrorRepeat)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.SamplerDesc"),
-                                           StringView("unsupported address mode"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.SamplerDesc", "unsupported address mode", 2));
     }
     if (static_cast<u8>(desc.compare) > static_cast<u8>(CompareOp::Always)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.SamplerDesc"),
-                                           StringView("unsupported compare operation"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.SamplerDesc", "unsupported compare operation", 3));
     }
     if (!IsFiniteFloat(desc.mipLodBias) || desc.mipLodBias < -16.0f || desc.mipLodBias > 16.0f) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.SamplerDesc"),
-                                           StringView("mipLodBias out of range"), 4});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.SamplerDesc", "mipLodBias out of range", 4));
     }
     if (!IsFiniteFloat(desc.maxAnisotropy) || desc.maxAnisotropy < 1.0f || desc.maxAnisotropy > 16.0f) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.SamplerDesc"),
-                                           StringView("maxAnisotropy out of range"), 5});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.SamplerDesc", "maxAnisotropy out of range", 5));
     }
     const u32 anisotropy = static_cast<u32>(desc.maxAnisotropy);
     if (static_cast<float>(anisotropy) != desc.maxAnisotropy || !IsPowerOfTwoU32(anisotropy)) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.SamplerDesc"),
-                                           StringView("maxAnisotropy must be power-of-two 1..16"), 6});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.SamplerDesc", "maxAnisotropy must be power-of-two 1..16", 6));
     }
     if (anisotropy > 1u && (desc.minFilter != FilterMode::Linear || desc.magFilter != FilterMode::Linear ||
                             desc.mipmapFilter != FilterMode::Linear)) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.SamplerDesc"),
-                                           StringView("anisotropy requires linear filtering"), 7});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.SamplerDesc", "anisotropy requires linear filtering", 7));
     }
     if (desc.compareEnabled && (desc.minFilter != FilterMode::Nearest || desc.magFilter != FilterMode::Nearest ||
                                 desc.mipmapFilter != FilterMode::Nearest)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.SamplerDesc"),
-                                           StringView("comparison sampler requires nearest filtering"), 8});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.SamplerDesc", "comparison sampler requires nearest filtering", 8));
     }
     NormalizedSamplerDesc normalized;
     normalized.minFilter = desc.minFilter;
@@ -523,20 +573,17 @@ bool SamplerDescEqual(const NormalizedSamplerDesc& a, const NormalizedSamplerDes
 Result<void> NormalizeShaderModuleDesc(const ShaderModuleDesc& desc, AllocatorContext allocator,
                                        NormalizedShaderModuleDesc& out) noexcept {
     if (desc.stage != ShaderStage::Vertex && desc.stage != ShaderStage::Fragment && desc.stage != ShaderStage::Compute) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.ShaderModuleDesc"),
-                                           StringView("invalid shader stage"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.ShaderModuleDesc", "invalid shader stage", 1));
     }
     if (desc.entryPoint.IsEmpty() || desc.source.IsEmpty()) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.ShaderModuleDesc"),
-                                           StringView("entry point and source must be non-empty"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.ShaderModuleDesc", "entry point and source must be non-empty", 2));
     }
     NormalizedShaderModuleDesc normalized;
     normalized.stage = desc.stage;
     normalized.entryPoint = String(allocator);
     normalized.source = String(allocator);
     if (!normalized.entryPoint.TryAssign(desc.entryPoint) || !normalized.source.TryAssign(desc.source)) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.ShaderModuleDesc"),
-                                           StringView("failed to copy shader source"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.ShaderModuleDesc", "failed to copy shader source", 3));
     }
     out = std::move(normalized);
     return Result<void>::Success();

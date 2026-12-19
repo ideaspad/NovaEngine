@@ -43,6 +43,25 @@ void SwapRemoveColumn(Array<T>& column, uint32_t index, bool enabled) noexcept {
     (void)column.TrySwapRemove(static_cast<size_t>(index), removed);
 }
 
+template <typename T>
+void StableCompactColumn(Array<T>& column, Span<const uint8_t> aliveFlags, uint32_t count, bool enabled) noexcept {
+    if (!enabled) {
+        return;
+    }
+    uint32_t writeIdx = 0u;
+    for (uint32_t readIdx = 0u; readIdx < count; ++readIdx) {
+        if (aliveFlags.Data()[readIdx] != 0u) {
+            if (writeIdx != readIdx) {
+                column.Data()[writeIdx] = column.Data()[readIdx];
+            }
+            ++writeIdx;
+        }
+    }
+    while (column.Size() > writeIdx) {
+        column.PopBack();
+    }
+}
+
 void HashU32(uint64_t& hash, uint32_t value) noexcept {
     const uint8_t bytes[4] = {
         static_cast<uint8_t>(value & 0xFFu),
@@ -260,6 +279,39 @@ bool ParticleBufferSoA::SwapRemove(uint32_t index) noexcept {
         ++totalKilled;
     }
     return true;
+}
+
+uint32_t ParticleBufferSoA::StableCompact(Span<const uint8_t> aliveFlags) noexcept {
+    if (aliveCount == 0u || aliveFlags.Size() < aliveCount) {
+        return 0u;
+    }
+    uint32_t kept = 0u;
+    for (uint32_t i = 0u; i < aliveCount; ++i) {
+        if (aliveFlags.Data()[i] != 0u) {
+            ++kept;
+        }
+    }
+    const uint32_t killed = aliveCount - kept;
+    if (killed == 0u) {
+        return 0u;
+    }
+    StableCompactColumn(positions, aliveFlags, aliveCount, HasAttr(Attr_Position));
+    StableCompactColumn(velocities, aliveFlags, aliveCount, HasAttr(Attr_Velocity));
+    StableCompactColumn(colorsRGBA, aliveFlags, aliveCount, HasAttr(Attr_Color));
+    StableCompactColumn(ages, aliveFlags, aliveCount, HasAttr(Attr_Age));
+    StableCompactColumn(lifetimes, aliveFlags, aliveCount, HasAttr(Attr_Lifetime));
+    StableCompactColumn(sizes, aliveFlags, aliveCount, HasAttr(Attr_Size));
+    StableCompactColumn(rotations, aliveFlags, aliveCount, HasAttr(Attr_Rotation));
+    StableCompactColumn(subUvFrames, aliveFlags, aliveCount, HasAttr(Attr_SubUV));
+    StableCompactColumn(custom0, aliveFlags, aliveCount, HasAttr(Attr_Custom0));
+
+    aliveCount = kept;
+    if (killed <= UINT64_MAX - totalKilled) {
+        totalKilled += killed;
+    } else {
+        totalKilled = UINT64_MAX;
+    }
+    return killed;
 }
 
 uint64_t ParticleBufferSoA::ComputeFingerprint(uint64_t seed) const noexcept {

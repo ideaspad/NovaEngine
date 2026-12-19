@@ -1,0 +1,380 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "data/nef1_format.hpp"
+#include "math/vec2.hpp"
+#include "memory/allocator.hpp"
+#include "particle_buffer.hpp"
+#include "sequence/array.hpp"
+#include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
+#include "sequence/span.hpp"
+#include "vfx_plan.hpp"
+
+namespace nova::vfx {
+
+// ============================================================================
+// Deterministic Channel RNG (docs/architecture/presentation/vfx.md §4.2)
+// ============================================================================
+
+inline constexpr uint32_t kVfxRngChanLifetime = 1u;
+inline constexpr uint32_t kVfxRngChanShape0 = 2u;
+inline constexpr uint32_t kVfxRngChanShape1 = 3u;
+inline constexpr uint32_t kVfxRngChanShape2 = 4u;
+inline constexpr uint32_t kVfxRngChanVelocity0 = 5u;
+inline constexpr uint32_t kVfxRngChanVelocity1 = 6u;
+inline constexpr uint32_t kVfxRngChanRadialSpeed = 7u;
+inline constexpr uint32_t kVfxRngChanSizeX = 8u;
+inline constexpr uint32_t kVfxRngChanSizeY = 9u;
+inline constexpr uint32_t kVfxRngChanInitialAngle = 10u;
+inline constexpr uint32_t kVfxRngChanCenterRadialDir = 11u;
+inline constexpr uint32_t kVfxRngChanInitialAngVel = 12u;
+inline constexpr uint32_t kVfxRngChanInitialColorR = 13u;
+inline constexpr uint32_t kVfxRngChanInitialColorG = 14u;
+inline constexpr uint32_t kVfxRngChanInitialColorB = 15u;
+inline constexpr uint32_t kVfxRngChanInitialColorA = 16u;
+inline constexpr uint32_t kVfxRngChanCurveVel0 = 32u;
+inline constexpr uint32_t kVfxRngChanCurveSize0 = 34u;
+inline constexpr uint32_t kVfxRngChanCurveAngVel = 36u;
+inline constexpr uint32_t kVfxRngChanCurveColor0 = 37u;
+inline constexpr uint32_t kVfxRngChanCurveCustom0 = 41u;
+
+// Exact FNV-1a + Murmur3 finalizer over 7 u32 words:
+// [seedLo, seedHi, emitterIdLo, emitterIdHi, birthSeqLo, birthSeqHi, channel].
+// Test vector: [1, 0, 7, 0, 0, 0, 1] -> 0x937b451d.
+[[nodiscard]] uint32_t VfxChannelRngWords(const uint32_t words[7]) noexcept;
+[[nodiscard]] uint32_t VfxChannelRngWord(uint64_t instanceSeed, uint64_t emitterId, uint64_t birthSeq,
+                                         uint32_t channel) noexcept;
+[[nodiscard]] float VfxChannelRngFloat01(uint64_t instanceSeed, uint64_t emitterId, uint64_t birthSeq,
+                                         uint32_t channel) noexcept;
+
+// ============================================================================
+// Bounded Script Command Batch (64 legal, 65th atomically fails step)
+// ============================================================================
+
+enum class VfxStepCmdKind : uint8_t {
+    None = 0u,
+    Spawn = 1u,
+    SetAnchor = 2u,
+    StopEmission = 3u,
+    Cancel = 4u,
+    ManualEmit = 5u,
+};
+
+struct VfxStepCommand {
+    VfxStepCmdKind kind = VfxStepCmdKind::None;
+    uint64_t worldKey = 1u;
+    uint64_t instanceId = 0u;
+    uint32_t playGeneration = 0u;
+    uint32_t emitterId = 0u;
+    uint32_t count = 0u;
+    Vec2 position{0.0f, 0.0f};
+    float rotation = 0.0f;
+    Vec2 scale{1.0f, 1.0f};
+    bool teleportReset = false;
+};
+
+struct VfxStepCommandBatchResult {
+    bool ok = false;
+    ErrorCode errorCode = ErrorCode::Ok;
+    uint32_t firstErrorIndex = UINT32_MAX;
+    uint32_t committedCount = 0u;
+};
+
+// ============================================================================
+// Rate + Distance Integration Emitter (docs/architecture/presentation/vfx.md §3.1-3.2)
+// ============================================================================
+
+struct VfxRateDistBurst {
+    uint64_t timeNs = 0u;
+    uint32_t count = 0u;
+    uint32_t authoredOrder = 0u;
+    bool fired = false;
+};
+
+struct VfxRateDistParticle {
+    uint64_t birthSeq = 0u;
+    uint64_t birthStep = 0u;
+    Vec2 pos{0.0f, 0.0f};
+    Vec2 vel{0.0f, 0.0f};
+    double ageSeconds = 0.0;
+};
+
+struct VfxRateDistConfig {
+    uint16_t stepHz = 4u; // e.g. 4 Hz -> h = 0.25 s
+    uint32_t capacity = 2u;
+    uint64_t lifetimeNs = UINT64_C(500000000); // 0.5 s
+    double ratePerSec = 0.0;
+    double ratePerUnit = 0.0;
+    uint32_t maxSubstepsPerCall = 4u;
+    uint32_t maxBacklogSteps = 8u;
+    FixedArray<VfxRateDistBurst, kNef1MaxBurstsPerNode> bursts{};
+    uint32_t burstCount = 0u;
+};
+
+struct VfxAnchorKeyframe {
+    double localTimeSeconds = 0.0;
+    Vec2 position{0.0f, 0.0f};
+    bool teleport = false;
+};
+
+class VfxRateDistanceSim {
+public:
+    VfxRateDistanceSim() noexcept = default;
+    ~VfxRateDistanceSim() = default;
+    VfxRateDistanceSim(const VfxRateDistanceSim&) = delete;
+    VfxRateDistanceSim& operator=(const VfxRateDistanceSim&) = delete;
+    VfxRateDistanceSim(VfxRateDistanceSim&&) noexcept = default;
+    VfxRateDistanceSim& operator=(VfxRateDistanceSim&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const VfxRateDistConfig& cfg,
+                                          Vec2 initialAnchor) noexcept;
+
+    // Advances with variable deltaTime and piecewise anchor polyline.
+    // Respects maxSubstepsPerCall (M) and backlog cap; returns actual substeps executed.
+    // Zero-delta redraw does NOT consume backlog or emit particles.
+    [[nodiscard]] Result<uint32_t> AdvanceDt(double dtSeconds, Span<const VfxAnchorKeyframe> anchorCurve,
+                                             bool isRedrawOnly = false) noexcept;
+
+    // Resets distance anchor without emitting across jump (teleport / rebind / pause-resume).
+    void ResetDistanceAnchor(Vec2 newAnchor) noexcept;
+
+    [[nodiscard]] uint64_t CurrentStep() const noexcept { return m_currentStep; }
+    [[nodiscard]] double TimeRemainder() const noexcept { return m_timeRateRem; }
+    [[nodiscard]] double DistanceRemainder() const noexcept { return m_distRateRem; }
+    [[nodiscard]] double SubstepRemainderSeconds() const noexcept { return m_dtRemainder; }
+    [[nodiscard]] uint64_t AcceptedBirthCount() const noexcept { return m_nextBirthSeq; }
+    [[nodiscard]] uint64_t DroppedSpawns() const noexcept { return m_droppedSpawns; }
+    [[nodiscard]] Span<const VfxRateDistParticle> AliveParticles() const noexcept { return m_particles.AsSpan(); }
+    [[nodiscard]] uint64_t ComputeFingerprint() const noexcept;
+
+private:
+    [[nodiscard]] Vec2 SampleAnchorAt(double t, Span<const VfxAnchorKeyframe> curve, bool& outTeleported) const noexcept;
+    void ExecuteSingleStep(double stepStartT, double stepEndT, Span<const VfxAnchorKeyframe> curve) noexcept;
+
+    VfxRateDistConfig m_cfg{};
+    Array<VfxRateDistParticle> m_particles;
+    Array<VfxRateDistParticle> m_scratch;
+    uint64_t m_lifetimeSteps = 0u;
+    uint64_t m_currentStep = 0u;
+    double m_simTimeCursor = 0.0;
+    double m_dtRemainder = 0.0;
+    double m_timeRateRem = 0.0;
+    double m_distRateRem = 0.0;
+    Vec2 m_lastAnchor{0.0f, 0.0f};
+    uint64_t m_nextBirthSeq = 0u;
+    uint64_t m_droppedSpawns = 0u;
+    bool m_initialized = false;
+};
+
+// ============================================================================
+// NEF1 Deterministic CPU Reference Runtime (P12.c + P12.d)
+// ============================================================================
+
+struct VfxCpuParticle {
+    uint64_t birthSeq = 0u;
+    uint64_t birthStep = 0u;
+    uint64_t lifetimeSteps = 0u;
+    Vec2 pos{0.0f, 0.0f};
+    Vec2 vel{0.0f, 0.0f};
+    Vec2 size{8.0f, 8.0f};
+    float rotationRad = 0.0f;
+    float angularVelocity = 0.0f;
+    float alphaMultiplier = 1.0f;
+    uint8_t cascadeDepth = 0u;
+};
+
+struct VfxFrozenDeathSnapshot {
+    uint64_t instanceId = 0u;
+    uint32_t parentEmitterId = 0u;
+    uint16_t parentNodeRow = 0u;
+    uint64_t parentBirthSeq = 0u;
+    uint32_t triggerOrder = 0u;
+    Vec2 lastAlivePos{0.0f, 0.0f};
+    Vec2 lastAliveVel{0.0f, 0.0f};
+    uint32_t lastAliveColor = 0xFFFFFFFFu;
+    uint8_t parentDepth = 0u;
+};
+
+struct VfxCpuCascadeStats {
+    uint64_t deathEventsCaptured = 0u;
+    uint64_t deathEventsConsumed = 0u;
+    uint64_t droppedQueueCap = 0u;
+    uint64_t droppedDepthCap = 0u;
+};
+
+struct VfxNodeRuntimeSnapshot {
+    uint32_t emitterId = 0u;
+    uint32_t aliveCount = 0u;
+    uint64_t acceptedTotal = 0u;
+    uint64_t droppedTotal = 0u;
+    uint32_t trailPointCount = 0u;
+};
+
+struct VfxCpuExtractionOutput {
+    Array<VfxOutputExtractionView> views;
+    Array<VfxQuadInstanceCpu> quads;
+    Array<VfxTrailPointCpu> trailPoints;
+    uint32_t viewportId = 1u;
+    uint64_t observedStep = 0u;
+
+    void Clear() noexcept {
+        views.Clear();
+        quads.Clear();
+        trailPoints.Clear();
+    }
+};
+
+struct VfxViewportClipRect {
+    bool enabled = false;
+    Vec2 minPoint{0.0f, 0.0f};
+    Vec2 maxPoint{0.0f, 0.0f};
+};
+
+// One deterministic CPU reference instance executing a validated Nef1Plan.
+class VfxCpuEffectInstance {
+public:
+    VfxCpuEffectInstance() noexcept = default;
+    ~VfxCpuEffectInstance() = default;
+    VfxCpuEffectInstance(const VfxCpuEffectInstance&) = delete;
+    VfxCpuEffectInstance& operator=(const VfxCpuEffectInstance&) = delete;
+    VfxCpuEffectInstance(VfxCpuEffectInstance&&) noexcept = default;
+    VfxCpuEffectInstance& operator=(VfxCpuEffectInstance&&) noexcept = default;
+
+    // Initializes preallocated pools from `plan`, selects execution plan with `caps`,
+    // and executes initial step-0 sample at `initialAnchor` (with optional prewarm steps).
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const Nef1Plan& plan, uint64_t worldKey,
+                                          uint64_t instanceId, uint32_t playGeneration, Nef1SimMode requestedMode,
+                                          const VfxInjectedCapabilities& caps, Vec2 initialAnchor = Vec2(0.0f, 0.0f),
+                                          uint32_t recoveryLogCapacity = 256u) noexcept;
+
+    // Advances `substeps` discrete local steps (0, 1, 4, ...).
+    // `stepAnchors` must have length `substeps` giving anchor at end of each step (step+1..step+substeps),
+    // or be empty to keep the current anchor static.
+    // `substeps == 0` is a strict no-op (no state mutation, no new emissions, no duplicate receipts).
+    // `shardCount` (1..4) tests sharded aging/prefix-sum compaction equivalence against single-threaded order.
+    // `injectFailLastGroup` tests atomic mixed-group failure -> zero partial publication!
+    [[nodiscard]] Result<void> AdvanceSteps(uint32_t substeps, Span<const Vec2> stepAnchors,
+                                            uint32_t shardCount = 1u, bool suppressNotifications = false,
+                                            bool injectFailLastGroup = false) noexcept;
+
+    // Prewarms `steps` using the exact same deterministic step loop while suppressing notifications.
+    [[nodiscard]] Result<void> Prewarm(uint32_t steps, Span<const Vec2> stepAnchors,
+                                       uint32_t maxPrewarmBudget = 1024u) noexcept;
+
+    // Validates & applies a step script command batch (cap = 64).
+    // On 65th command or any invalid command, fails atomically with firstErrorIndex and zero state mutation!
+    [[nodiscard]] VfxStepCommandBatchResult ApplyCommandBatch(Span<const VfxStepCommand> commands) noexcept;
+
+    // Pure READ-ONLY extraction for a viewport (physically `const`: never mutates sim state!).
+    [[nodiscard]] Result<void> ExtractReadOnly(uint16_t viewportId, uint32_t targetVersion, uint64_t deviceEpoch,
+                                               const VfxViewportClipRect& clip, bool deviceLost,
+                                               VfxCpuExtractionOutput& out) const noexcept;
+
+    // Device-lost & continuous recovery from bounded input log:
+    // Replays from step 0 up to committedStep with notifications suppressed, preserving playGeneration.
+    [[nodiscard]] Result<void> RecoverFromDeviceLost(const Nef1Plan& plan, const VfxInjectedCapabilities& caps,
+                                                     uint64_t newDeviceEpoch) noexcept;
+
+    // Stops root emission while allowing existing particles, child cascades, and keepTail trails to drain.
+    void StopEmission() noexcept { m_emitting = false; }
+    void Cancel() noexcept {
+        m_emitting = false;
+        m_drain.Cancel();
+    }
+
+    // World/identity & inspection accessors
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] uint64_t WorldKey() const noexcept { return m_worldKey; }
+    [[nodiscard]] uint64_t InstanceId() const noexcept { return m_instanceId; }
+    [[nodiscard]] uint32_t PlayGeneration() const noexcept { return m_playGeneration; }
+    [[nodiscard]] uint64_t CurrentStep() const noexcept { return m_currentStep; }
+    [[nodiscard]] uint64_t AdvanceSeq() const noexcept { return m_advanceSeq; }
+    [[nodiscard]] uint64_t DeviceEpoch() const noexcept { return m_deviceEpoch; }
+    [[nodiscard]] Vec2 CurrentAnchor() const noexcept { return m_currentAnchor; }
+    [[nodiscard]] const VfxPlanSelectionResult& PlanSelection() const noexcept { return m_selection; }
+    [[nodiscard]] const VfxDrainLatchState& DrainState() const noexcept { return m_drain; }
+    [[nodiscard]] VfxDrainLatchState& MutableDrainState() noexcept { return m_drain; }
+    [[nodiscard]] const VfxRecoveryInputLog& RecoveryLog() const noexcept { return m_recoveryLog; }
+    [[nodiscard]] const VfxCpuCascadeStats& CascadeStats() const noexcept { return m_cascadeStats; }
+    [[nodiscard]] Span<const VfxFrozenDeathSnapshot> LastStepDeathSnapshots() const noexcept {
+        return m_lastDeathSnapshots.AsSpan();
+    }
+
+    [[nodiscard]] Span<const VfxCpuParticle> NodeParticles(uint32_t nodeRow) const noexcept;
+    [[nodiscard]] Span<const VfxTrailPointCpu> NodeTrailPoints(uint32_t nodeRow) const noexcept;
+    [[nodiscard]] VfxNodeRuntimeSnapshot GetNodeSnapshot(uint32_t nodeRow) const noexcept;
+    [[nodiscard]] uint64_t ComputeStateFingerprint(uint64_t seed = 0u) const noexcept;
+
+    // Helper for 65th death event drop verification: injects `count` synthetic deaths into a single step's
+    // bounded death event queue (cap = kNef1MaxParentEventsPerStep = 64) and returns staged vs dropped counts.
+    static void TestBoundedDeathQueueCap(uint32_t incomingDeaths, uint32_t& outStaged,
+                                         uint32_t& outDropped) noexcept;
+
+private:
+    struct NodeState {
+        Array<VfxCpuParticle> particles;
+        Array<VfxCpuParticle> writeScratch;
+        Array<VfxTrailPointCpu> trail;
+        Array<VfxTrailPointCpu> trailScratch;
+        FixedArray<bool, kNef1MaxBurstsPerNode> burstFired{};
+        uint64_t lifetimeSteps = 0u;
+        uint64_t historyLifetimeSteps = 0u;
+        int32_t historyRow = -1;
+        uint64_t nextBirthSeq = 0u;
+        uint64_t acceptedTotal = 0u;
+        uint64_t droppedTotal = 0u;
+
+        NodeState() noexcept = default;
+        ~NodeState() = default;
+        NodeState(const NodeState&) = delete;
+        NodeState& operator=(const NodeState&) = delete;
+        NodeState(NodeState&&) noexcept = default;
+        NodeState& operator=(NodeState&&) noexcept = default;
+    };
+
+    struct SimSnapshot {
+        uint64_t currentStep = 0u;
+        uint64_t advanceSeq = 0u;
+        Vec2 prevAnchor{0.0f, 0.0f};
+        Vec2 currentAnchor{0.0f, 0.0f};
+        bool emitting = true;
+        VfxCpuCascadeStats cascadeStats{};
+        VfxDrainLatchState drain{};
+        Array<NodeState> nodes;
+        Array<VfxFrozenDeathSnapshot> lastDeaths;
+    };
+
+    [[nodiscard]] Result<void> CloneNodeStates(const Array<NodeState>& src, Array<NodeState>& dst) noexcept;
+    void ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor) noexcept;
+    void ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevAnchor, Vec2 nextAnchor, uint32_t shardCount,
+                              bool suppressNotifications) noexcept;
+    [[nodiscard]] bool IsGroupDrained(const Nef1Plan& plan, uint32_t groupRow) const noexcept;
+
+    AllocatorContext m_allocator{};
+    const Nef1Plan* m_plan = nullptr;
+    bool m_initialized = false;
+    uint64_t m_worldKey = 0u;
+    uint64_t m_instanceId = 0u;
+    uint32_t m_playGeneration = 0u;
+    uint64_t m_deviceEpoch = 1u;
+    Nef1SimMode m_requestedMode = Nef1SimMode::Auto;
+    VfxPlanSelectionResult m_selection{};
+    VfxDrainLatchState m_drain{};
+    VfxRecoveryInputLog m_recoveryLog{};
+    VfxCpuCascadeStats m_cascadeStats{};
+
+    uint64_t m_currentStep = 0u;
+    uint64_t m_advanceSeq = 0u;
+    Vec2 m_prevAnchor{0.0f, 0.0f};
+    Vec2 m_currentAnchor{0.0f, 0.0f};
+    bool m_emitting = true;
+
+    Array<NodeState> m_nodes;
+    Array<VfxFrozenDeathSnapshot> m_lastDeathSnapshots;
+    Array<VfxFrozenDeathSnapshot> m_stepDeathQueue;
+};
+
+} // namespace nova::vfx

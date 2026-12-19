@@ -1,0 +1,38 @@
+{
+  "schema": 2,
+  "assetGuid": "ab00000000000002",
+  "clock": "visual",
+  "stepHz": 120,
+  "seed": 424242,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10,
+      "space": "local",
+      "maxParticles": 1,
+      "bursts": [
+        {
+          "time": 0,
+          "count": 1
+        }
+      ],
+      "lifetime": 0.75,
+      "size": [48, 48],
+      "angularVelocity": 2,
+      "alpha": [
+        [0, 0],
+        [0.5, 1],
+        [1, 0]
+      ],
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": -2,
+          "material": "ab00000000000101",
+          "texture": "ab00000000000201"
+        }
+      ]
+    }
+  ]
+}

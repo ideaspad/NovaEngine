@@ -26,7 +26,7 @@ public:
     ScriptPointerState pointers[17]{};
     uint32_t pointerCount = 0u;
 
-    ScriptUiActionEvent uiEvents[17]{};
+    ScriptUiActionEvent uiEvents[kScriptMaxUiEventsPerStep + 1u]{};
     uint32_t uiEventCount = 0u;
 
     ScriptEntitySnapshot entities[300]{};

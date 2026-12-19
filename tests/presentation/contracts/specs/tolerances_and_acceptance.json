@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.b/tolerances_and_acceptance",
+  "purpose": "Frozen discrete/numeric/image tolerances, V00-V17 acceptance parameters, V01/V12 A-E paired experiments, 9-window adaptive quality hysteresis, and platform/device matrix (PRESENTATION_ACCEPTANCE.md, VFX_ACCEPTANCE.md, quality.md).",
+  "comparisonRules": {
+    "discreteExactFields": [
+      "assetGuid",
+      "entityUuid",
+      "birthSequence",
+      "droppedCount",
+      "drainStep",
+      "callCount",
+      "batchCount",
+      "rejectionCode",
+      "firstErrorIndex",
+      "logicFingerprint",
+      "leaseBaselineCount"
+    ],
+    "floatTolerances": {
+      "cpuReferenceVsSpec": {"abs": 1e-6, "rel": 1e-6},
+      "analyticGpuVsCpuPositionUnits": {"abs": 1e-3, "rel": 1e-4},
+      "analyticGpuVsCpuAngleRad": {"abs": 1e-4, "rel": 1e-4},
+      "analyticGpuVsCpuAlpha": {"abs": 1e-3, "rel": 1e-3},
+      "computeGpuVsCpuPositionUnits": {"abs": 1e-4, "rel": 1e-4},
+      "cameraProjectionRoundTripPx": {"abs": 1e-3, "rel": 1e-5},
+      "curveQuantizationMaxAbsError": 1e-4,
+      "geometryArcSagittaDefaultPx": 0.25,
+      "geometryArcSagittaFallbackPx": 1.0,
+      "polygonAreaConservationRel": 1e-5
+    },
+    "imageTolerancesRGBA8": {
+      "comparisonColorspace": "linear_premul_rgba8_top_left",
+      "interiorRegion": {"maxChannelDiff": 1, "maxOutlierPixelFraction": 0.0},
+      "transparentBackgroundRegion": {"maxChannelDiff": 0, "maxOutlierPixelFraction": 0.0},
+      "translucentAndBlendRegion": {"maxChannelDiff": 2, "maxOutlierPixelFraction": 0.001},
+      "rasterEdgeAndAaRegion": {"maxChannelDiff": 4, "maxOutlierPixelFraction": 0.005},
+      "missingToleranceMustNotPass": true,
+      "mustArchiveOriginalDiffAndFirstMismatch": true
+    }
+  },
+  "referenceSoftwareLocks": {
+    "unityTargetPlayer": {
+      "version": "7000.0.0b2",
+      "status": "target_reference_no_player_capture_in_p00",
+      "localStaticSampleNote": "Unity7Urp2D inspected on 2026-12-18 was 7000.0.0b1 (6a6fc7a3751b), URP/Core 17.7.0, uGUI 7.0.0, 2D Animation 18.0.1; b1 package source cannot substitute for b2 Player capture."
+    },
+    "tweenReferences": {
+      "primeTween": "lock_version_and_commit_in_p10_external_harness",
+      "doTween": "lock_version_and_commit_in_p10_external_harness"
+    },
+    "spineReference": {
+      "target": "spine-cpp 4.2 (export 4.2.43)",
+      "status": "pending_p03_license_and_vendor_audit"
+    },
+    "rmluiReference": {
+      "source": "project_locked_rmlui_6_1"
+    }
+  },
+  "v03TweenTimingAndLoopVectors": {
+    "worldVsUiPause": {
+      "worldStart": 0.0,
+      "worldEnd": 10.0,
+      "uiStart": 0.0,
+      "uiEnd": 1.0,
+      "durationMs": 100,
+      "step1AdvanceMs": 40,
+      "step2WorldPausedAdvanceMs": 60,
+      "expectedAfterStep2": {"world": 4.0, "ui": 1.0, "worldCompleted": 0, "uiCompleted": 1},
+      "step3WorldResumedAdvanceMs": 60,
+      "expectedAfterStep3": {"world": 10.0, "ui": 1.0, "worldCompleted": 1, "uiCompleted": 1}
+    },
+    "sequenceSchedule": {
+      "append1Ms": 100,
+      "join1Ms": 150,
+      "insertAtMs": 120,
+      "insertDurationMs": 60,
+      "expectedNextAppendStartMs": 180,
+      "expectedTotalWith20msTailMs": 200
+    },
+    "quadInLoopModesAt150Ms": {
+      "start": 0.0,
+      "end": 10.0,
+      "durationMs": 100,
+      "sampleMs": 150,
+      "Restart": 2.5,
+      "Yoyo": 7.5,
+      "Rewind": 2.5,
+      "Incremental": 12.5
+    }
+  },
+  "v12AdaptiveQualityHysteresisVector": {
+    "sourceDoc": "docs/architecture/presentation/quality.md §3.1",
+    "windowSampleCount": 60,
+    "p95AscendingIndex1Based": 57,
+    "downgradeThresholdExclusive": 1.0,
+    "downgradeConsecutiveWindows": 2,
+    "upgradeThresholdExclusive": 0.8,
+    "upgradeConsecutiveWindows": 5,
+    "cooldownWindowsAfterSwitch": 2,
+    "inputRatios9Windows": [1.1, 1.1, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+    "expectedSwitchWindowIndices1Based": [2, 9],
+    "expectedSwitchDirections": ["downgrade", "upgrade"],
+    "missingGpuTimerMustNotReportZero": true
+  },
+  "v12QualityTierScalingVector": {
+    "sourceDoc": "docs/architecture/presentation/quality.md §1",
+    "baseConfig": {"capacity": 128, "ratePerSec": 40, "burstCount": 9, "ribbonEnabled": true},
+    "expectedTiers": {
+      "High": {"capacity": 128, "ratePerSec": 40, "burstCount": 9, "ribbonEnabled": true},
+      "Medium": {"capacity": 64, "ratePerSec": 30, "burstCount": 6, "ribbonEnabled": true},
+      "Low": {"capacity": 32, "ratePerSec": 20, "burstCount": 4, "ribbonEnabled": false},
+      "Minimal": {"capacity": 16, "ratePerSec": 10, "burstCount": 2, "ribbonEnabled": false}
+    },
+    "overrideNegativeVector": {
+      "tier": "Low",
+      "overrideCapacity": 80,
+      "loadCap": 48,
+      "rateScale": 0.0,
+      "burstScale": 0.1,
+      "explicitKeepRibbon": true,
+      "expected": {"capacity": 48, "ratePerSec": 0, "burstCount": 1, "ribbonEnabled": true}
+    }
+  },
+  "v01V12ExperimentMatrix": {
+    "A_uploadAndEvalIsolation": "Analytic vs CPU at 0, 128/frame, and full replacement; stateful vs CPU for history workload",
+    "B_emitterGroupSplit": "8192 visible particles split 8x1024 vs 64x128 with identical positions/coverage/order",
+    "C_overdrawScaling": "1024x1024 target, 8192 quads side 8 (0.5x overdraw) vs side 16 (2.0x overdraw) vs side 32 (8.0x overdraw)",
+    "D_negativeControls": ["mutate_parent_x", "swap_birth_seq", "pixel_outlier_over_cap", "break_draw_write_page_link"],
+    "E_failureAndRecovery": ["pre_record_failure", "post_submit_present_failure", "unknown_submit_outcome_bounded_replay"]
+  },
+  "acceptanceMatrixV00ToV17": [
+    {"id": "V00", "scope": "Clean rebuild determinism, empty catalog, single/4-node, malformed/layout/retired-anim rejections, 14-metric WASM & check02 regressions", "p00Status": "contracts_frozen_untested"},
+    {"id": "V01", "scope": "4-node VFX trajectory, 0/1/4 substeps, CPU/Analytic/Compute path proof & ForceGpu rejection", "p00Status": "contracts_frozen_untested"},
+    {"id": "V02", "scope": "100 instances flash-white, middle mask swap -> 1,3,1 batches, OOB param page -> zero upload", "p00Status": "contracts_frozen_untested"},
+    {"id": "V03", "scope": "World vs UI unscaled tween pause, sequence scheduling, 1k/10k pool steady-state", "p00Status": "contracts_frozen_untested"},
+    {"id": "V04", "scope": "Multi-world slot reuse, effective active-change notifications, zero-scale reparent rejection", "p00Status": "contracts_frozen_untested"},
+    {"id": "V05", "scope": "NSM1 sub-sprite crop/pivot/flipX (-30,-44)->(30,-44), half-res clockwise repack, cross-page fallback", "p00Status": "contracts_frozen_untested"},
+    {"id": "V06", "scope": "Dual-character SortingGroups, tie-break A before B, slot interleaving, sortAtRoot", "p00Status": "contracts_frozen_untested"},
+    {"id": "V07", "scope": "Shared Trail/Ribbon/Line single-sample multi-viewport, tail expiry, slot reuse, atomic index cap", "p00Status": "contracts_frozen_untested"},
+    {"id": "V08", "scope": "Overlapping Sprite Masks, nested clip, inverse/ignore/soft mask, stencil exhaustion handling", "p00Status": "contracts_frozen_untested"},
+    {"id": "V09", "scope": "64-bit GUID non-collapse (0020000000000000 vs 0020000000000001), nested PrefabTree, late callback rejection", "p00Status": "contracts_frozen_untested"},
+    {"id": "V10", "scope": "Non-fullscreen viewport, DPR/orientation round-trip, follow/damping/shake, negative-coord parallax wrap", "p00Status": "contracts_frozen_untested"},
+    {"id": "V11", "scope": "3-step PostUpdate failure on step 2 & exact retry, Tick(0) redraw, 3 viewports 1 sim, callback re-entrancy", "p00Status": "contracts_frozen_untested"},
+    {"id": "V12", "scope": "1/32/128 characters, 64x128 vs 8x1024 particles, 9-window hysteresis, missing GPU timer not zero", "p00Status": "contracts_frozen_untested"},
+    {"id": "V13", "scope": "257x129 4-corner RT, premul group alpha 0.375 vs 0.4375, feedback loop rejection, async readback cancel/device-lost", "p00Status": "contracts_frozen_untested"},
+    {"id": "V14", "scope": "5-point concave polygon -> 3 triangles area=12, mirror consistency, bow-tie/self-intersect atomic rejection", "p00Status": "contracts_frozen_untested"},
+    {"id": "V15", "scope": "Spine two-instance Sequence isolation, 2-page outfit swap, dynamic slot order, weapon insertion", "p00Status": "contracts_frozen_untested_pending_vendor"},
+    {"id": "V16", "scope": "RmlUi nested scrollbox CJK + world mirror + UI actor + additive spark, group alpha 0, reopen stale ticket rejection", "p00Status": "contracts_frozen_untested"},
+    {"id": "V17", "scope": "Out-of-tree project interpreter & NanoAOT limits (1024/256/64/2048), end-to-end play/hot-swap/reopen, headless parity", "p00Status": "contracts_frozen_untested"}
+  ],
+  "platformDeviceMatrix": [
+    {"platform": "web", "backend": "WebGL2", "tier": "desktop_browser", "computeAllowed": false, "status": "untested"},
+    {"platform": "web", "backend": "WebGL2", "tier": "mobile_browser", "computeAllowed": false, "status": "untested"},
+    {"platform": "android", "backend": "GLES3", "tier": "native_gles3", "computeAllowed": false, "status": "untested"},
+    {"platform": "android", "backend": "Vulkan", "tier": "vulkan_1_1_base", "computeAllowed": false, "status": "untested"},
+    {"platform": "android", "backend": "Vulkan", "tier": "vulkan_1_2_base", "computeAllowed": false, "status": "untested"},
+    {"platform": "android", "backend": "Vulkan", "tier": "vulkan_1_3_partial_base", "computeAllowed": false, "status": "untested"},
+    {"platform": "android", "backend": "Vulkan", "tier": "vulkan_1_3_full_enhanced", "computeAllowed": true, "status": "untested"},
+    {"platform": "windows", "backend": "D3D12", "tier": "native_d3d12_enhanced", "computeAllowed": true, "status": "untested"},
+    {"platform": "ios", "backend": "Metal", "tier": "native_metal_enhanced", "computeAllowed": true, "status": "untested"},
+    {"platform": "headless", "backend": "None", "tier": "logic_fingerprint_only", "computeAllowed": false, "status": "untested"}
+  ]
+}

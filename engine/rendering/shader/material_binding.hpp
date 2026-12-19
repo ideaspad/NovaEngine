@@ -16,13 +16,14 @@
 
 namespace nova::shader {
 
-// Unified 5 blend presets for WP-07 / RFC-0013 §06 / docs/rhi.md §5.3.
+// Unified 6 blend presets for WP-07 / RFC-0013 §06 / docs/rhi.md §5.3 / presentation material.md §5.
 enum class BlendPreset : uint8_t {
     Opaque = 0,
     Alpha = 1,
     Premul = 2,
     Additive = 3,
     Multiply = 4,
+    Screen = 5,
 };
 
 struct BlendPresetSpec {

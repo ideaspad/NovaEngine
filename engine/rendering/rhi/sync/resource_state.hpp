@@ -18,9 +18,10 @@ enum class PipelineStage : u64 {
     ComputeShader = UINT64_C(1) << 6,
     Transfer = UINT64_C(1) << 7,
     Host = UINT64_C(1) << 8,
+    DrawIndirect = UINT64_C(1) << 9,
     AllCommands = (UINT64_C(1) << 0) | (UINT64_C(1) << 1) | (UINT64_C(1) << 2) | (UINT64_C(1) << 3) |
                   (UINT64_C(1) << 4) | (UINT64_C(1) << 5) | (UINT64_C(1) << 6) | (UINT64_C(1) << 7) |
-                  (UINT64_C(1) << 8),
+                  (UINT64_C(1) << 8) | (UINT64_C(1) << 9),
 };
 
 [[nodiscard]] constexpr PipelineStage operator|(PipelineStage a, PipelineStage b) noexcept {
@@ -51,6 +52,7 @@ enum class AccessFlags : u64 {
     IndirectRead = UINT64_C(1) << 12,
     MemoryRead = UINT64_C(1) << 13,
     MemoryWrite = UINT64_C(1) << 14,
+    HostRead = UINT64_C(1) << 15,
 };
 
 [[nodiscard]] constexpr AccessFlags operator|(AccessFlags a, AccessFlags b) noexcept {
@@ -68,7 +70,7 @@ enum class AccessFlags : u64 {
     return AccessFlags::VertexBufferRead | AccessFlags::IndexBufferRead | AccessFlags::UniformRead |
            AccessFlags::SampledTextureRead | AccessFlags::StorageRead | AccessFlags::ColorAttachmentRead |
            AccessFlags::DepthStencilRead | AccessFlags::TransferRead | AccessFlags::IndirectRead |
-           AccessFlags::MemoryRead;
+           AccessFlags::MemoryRead | AccessFlags::HostRead;
 }
 
 enum class ResourceLayout : u8 {

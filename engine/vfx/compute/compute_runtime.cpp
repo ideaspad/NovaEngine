@@ -1,0 +1,1424 @@
+#include "compute_runtime.hpp"
+
+#include <math.h>
+
+#include "hash/hash.hpp"
+
+namespace nova::vfx::compute {
+namespace {
+
+[[nodiscard]] Error MakeRuntimeError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
+    return Error{code, StringView("VFX.Compute.Runtime"), StringView(message), position};
+}
+
+void MixU64(uint64_t& hash, uint64_t value) noexcept {
+    for (uint32_t shift = 0u; shift < 64u; shift += 8u) {
+        hash ^= static_cast<uint64_t>((value >> shift) & 0xFFu);
+        hash *= kFnvPrime64;
+    }
+}
+
+[[nodiscard]] uint32_t DeviceEpochFromGeneration(uint64_t deviceGeneration) noexcept {
+    const uint64_t clamped = deviceGeneration == 0u ? 1u : (deviceGeneration & rhi::kHandleEpochMask);
+    return clamped == 0u ? 1u : static_cast<uint32_t>(clamped);
+}
+
+template <typename T>
+[[nodiscard]] bool PushBackGrowing(Array<T>& arr, const T& value) noexcept {
+    if (arr.Size() >= arr.Capacity()) {
+        const size_t nextCap = arr.Capacity() == 0u ? 16u : arr.Capacity() * 2u;
+        if (!arr.Reserve(nextCap)) {
+            return false;
+        }
+    }
+    return arr.TryPushBack(value);
+}
+
+[[nodiscard]] float EvalRuntimeAlpha0(const AlphaOverLifeConfig& curve) noexcept {
+    if (curve.keyCount == 0u) {
+        return 1.0f;
+    }
+    return curve.keys[0u].alpha;
+}
+
+} // namespace
+
+// ============================================================================
+// ComputeViewportOutput
+// ============================================================================
+
+Result<void> ComputeViewportOutput::Initialize(AllocatorContext allocator) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid allocator for viewport output", 1u));
+    }
+    emitterDraws = Array<ComputeEmitterViewportDraw>(allocator);
+    Clear();
+    return Result<void>::Success();
+}
+
+void ComputeViewportOutput::Clear() noexcept {
+    emitterDraws.Clear();
+    committedStep = 0u;
+    submitId = 0u;
+    deviceGeneration = 0u;
+}
+
+// ============================================================================
+// ComputeParticleRuntime
+// ============================================================================
+
+Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, const ComputeEffectRuntimeDesc& desc,
+                                                const ComputeDeviceCapabilities& caps) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid allocator", 1u));
+    }
+    if (desc.assetGuid == 0u || desc.worldKey == 0u || desc.instanceId == 0u || desc.playGeneration == 0u ||
+        desc.stepHz == 0u || desc.emitters.IsEmpty() || desc.emitters.Size() > kMaxComputeEmittersPerEffect) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid ComputeEffectRuntimeDesc identity or emitters", 2u));
+    }
+
+    const float stepDt = 1.0f / static_cast<float>(desc.stepHz);
+
+    // 1. Build and validate dependency groups (e.g. locking 20+30 together; rejecting parent 99 / cycles / depth > 2).
+    FixedArray<ComputeEmitterPlanInput, kMaxComputeEmittersPerEffect> planInputs{};
+    const uint32_t n = static_cast<uint32_t>(desc.emitters.Size());
+    for (uint32_t i = 0u; i < n; ++i) {
+        const ComputeEmitterRuntimeDesc& ed = desc.emitters[i];
+        ComputeEmitterPlanInput pi{};
+        pi.emitterId = ed.emitterId;
+        pi.maxParticles = ed.maxParticles;
+        pi.columnFlags = ed.columnFlags;
+        pi.workgroupSize = ed.workgroupSize;
+        pi.deathParentEmitterId = ed.deathParentEmitterId;
+        pi.analyticEligible = ed.analyticEligible;
+        pi.requiresStatefulHistory = ed.requiresStatefulHistory || ed.hasTrail || (ed.deathParentEmitterId != 0u);
+        pi.hasTrailHistory = ed.hasTrail;
+        pi.cpuEquivalentAvailable = ed.cpuEquivalentAvailable;
+        planInputs[i] = pi;
+    }
+
+    const Result<ComputeGroupGraphResult> graphRes =
+        BuildComputeDependencyGroups(Span<const ComputeEmitterPlanInput>(planInputs.Data(), n));
+    if (graphRes.IsErr()) {
+        return Result<void>::Failure(graphRes.GetError());
+    }
+
+    // 2. Evaluate execution plan & ForceGpu capability gate atomically BEFORE allocating or mutating active state.
+    const Result<ComputeEffectPlanReport> planRes =
+        SelectComputeEffectPlan(graphRes.Value(), caps, desc.requestedMode, desc.recoveryPolicy);
+    if (planRes.IsErr()) {
+        return Result<void>::Failure(planRes.GetError());
+    }
+
+    // 3. Build complete candidate emitter array before swapping into *this (zero partial publish on failure).
+    Array<EmitterState> candidateEmitters(allocator);
+    if (!candidateEmitters.Reserve(n)) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "failed to reserve emitter states", 3u));
+    }
+
+    const uint32_t pageAlign =
+        IsPowerOfTwoU32(caps.minStorageBufferOffsetAlignment) && caps.minStorageBufferOffsetAlignment >= 16u
+            ? caps.minStorageBufferOffsetAlignment
+            : kDefaultPageAlignmentBytes;
+
+    for (uint32_t i = 0u; i < n; ++i) {
+        const ComputeEmitterRuntimeDesc& ed = desc.emitters[i];
+        const Result<uint32_t> expireDeltaRes = QuantizeExpireStepDelta(ed.lifetimeSeconds, stepDt);
+        if (expireDeltaRes.IsErr()) {
+            return Result<void>::Failure(expireDeltaRes.GetError());
+        }
+        const Result<StatePageLayout> layoutRes =
+            ComputeStatePageLayout(ed.maxParticles, ed.columnFlags, pageAlign, 1u);
+        if (layoutRes.IsErr()) {
+            return Result<void>::Failure(layoutRes.GetError());
+        }
+
+        EmitterState st{};
+        st.desc = ed;
+        st.groupId = graphRes.Value().emitterToGroup[i];
+        st.expireStepDelta = expireDeltaRes.Value();
+        st.layout = layoutRes.Value();
+
+        const Result<void> allocC = st.committedPage.Allocate(allocator, st.layout);
+        const Result<void> allocA = st.candidatePageA.Allocate(allocator, st.layout);
+        const Result<void> allocB = st.candidatePageB.Allocate(allocator, st.layout);
+        if (allocC.IsErr() || allocA.IsErr() || allocB.IsErr()) {
+            return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "state page allocation failed", 4u));
+        }
+
+        if (ed.hasTrail) {
+            const Result<void> tC = st.committedTrail.Initialize(allocator, ed.trailConfig, stepDt);
+            const Result<void> tCand = st.candidateTrail.Initialize(allocator, ed.trailConfig, stepDt);
+            if (tC.IsErr() || tCand.IsErr()) {
+                return Result<void>::Failure(tC.IsErr() ? tC.GetError() : tCand.GetError());
+            }
+        }
+
+        (void)candidateEmitters.TryPushBack(std::move(st));
+    }
+
+    // Wire parent -> child death cascade metadata and cascade depths.
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t parentId = candidateEmitters[i].desc.deathParentEmitterId;
+        if (parentId == 0u) {
+            continue;
+        }
+        for (uint32_t j = 0u; j < n; ++j) {
+            if (candidateEmitters[j].desc.emitterId == parentId) {
+                candidateEmitters[j].deathChildEmitterId = candidateEmitters[i].desc.emitterId;
+                candidateEmitters[j].deathSpawnCount = candidateEmitters[i].desc.deathSpawnCount;
+                candidateEmitters[j].deathInheritVelocity = candidateEmitters[i].desc.deathInheritVelocity;
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint8_t d = 0u;
+        uint32_t curParent = candidateEmitters[i].desc.deathParentEmitterId;
+        while (curParent != 0u && d <= kMaxCascadeDepth) {
+            ++d;
+            uint32_t nextParent = 0u;
+            for (uint32_t j = 0u; j < n; ++j) {
+                if (candidateEmitters[j].desc.emitterId == curParent) {
+                    nextParent = candidateEmitters[j].desc.deathParentEmitterId;
+                    break;
+                }
+            }
+            curParent = nextParent;
+        }
+        candidateEmitters[i].cascadeDepth = d;
+    }
+
+    DrainCompletionCoordinator candidateDrain{};
+    const Result<void> drainRes = candidateDrain.Initialize(
+        desc.worldKey, desc.instanceId, desc.playGeneration, caps.deviceGeneration, graphRes.Value().groupCount,
+        desc.asyncSummaryRingCapacity);
+    if (drainRes.IsErr()) {
+        return drainRes;
+    }
+
+    Array<ComputeAnchorSample> anchorHist(allocator);
+    if (!anchorHist.Reserve(kMaxAnchorHistorySamples)) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "anchor history reserve failed", 5u));
+    }
+    Array<ComputeDispatchRecord> dispLog(allocator);
+    Array<ComputeBarrierRecord> barLog(allocator);
+    (void)dispLog.Reserve(64u);
+    (void)barLog.Reserve(64u);
+
+    // Commit complete initialized runtime atomically.
+    m_allocator = allocator;
+    m_caps = caps;
+    m_groupGraph = graphRes.Value();
+    m_planReport = planRes.Value();
+    m_assetGuid = desc.assetGuid;
+    m_worldKey = desc.worldKey;
+    m_instanceId = desc.instanceId;
+    m_playGeneration = desc.playGeneration;
+    m_seed = desc.seed;
+    m_stepHz = desc.stepHz;
+    m_stepDt = stepDt;
+    m_requestedMode = desc.requestedMode;
+    m_recoveryPolicy = desc.recoveryPolicy;
+    m_cascadeLimits = desc.cascadeLimits;
+
+    m_emitters = std::move(candidateEmitters);
+    m_anchorHistory = std::move(anchorHist);
+    m_lastRoundDispatches = std::move(dispLog);
+    m_lastRoundBarriers = std::move(barLog);
+    m_drainCoordinator = std::move(candidateDrain);
+    m_cascadeStats = ComputeCascadeStats{};
+
+    m_committedStep = 0u;
+    m_advanceSeq = 0u;
+    m_submitId = 0u;
+    m_contentVersion = 1u;
+    m_lastCommittedAnchor = Vec2(0.0f, 0.0f);
+    m_stepZeroExecuted = false;
+    m_deviceState = ComputeRuntimeDeviceState::Ready;
+    m_initialized = true;
+
+    AssignDeviceHandles(DeviceEpochFromGeneration(caps.deviceGeneration));
+    return Result<void>::Success();
+}
+
+void ComputeParticleRuntime::Reset() noexcept {
+    m_emitters.Reset();
+    m_anchorHistory.Reset();
+    m_lastRoundDispatches.Reset();
+    m_lastRoundBarriers.Reset();
+    m_initialized = false;
+    m_stepZeroExecuted = false;
+    m_deviceState = ComputeRuntimeDeviceState::Uninitialized;
+}
+
+void ComputeParticleRuntime::AssignDeviceHandles(uint32_t deviceEpoch) noexcept {
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        const uint32_t baseSlot = static_cast<uint32_t>(i) * 4u + 1u;
+        m_emitters[i].stateBufferHandle = rhi::MakeHandle<rhi::BufferTag>(deviceEpoch, baseSlot + 0u, 1u);
+        m_emitters[i].visibleBufferHandle = rhi::MakeHandle<rhi::BufferTag>(deviceEpoch, baseSlot + 1u, 1u);
+        m_emitters[i].indirectBufferHandle = rhi::MakeHandle<rhi::BufferTag>(deviceEpoch, baseSlot + 2u, 1u);
+    }
+}
+
+int32_t ComputeParticleRuntime::FindEmitterIndexById(uint32_t emitterId) const noexcept {
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        if (m_emitters[i].desc.emitterId == emitterId) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
+}
+
+bool ComputeParticleRuntime::EmitterHasFutureEmission(const EmitterState& em, uint64_t currentStep) const noexcept {
+    if (em.desc.looping) {
+        return true;
+    }
+    if (em.desc.spawnRate > 0.0f) {
+        const double curT = static_cast<double>(currentStep) * static_cast<double>(m_stepDt);
+        if (em.desc.durationSeconds <= 0.0f || curT + 1e-9 < static_cast<double>(em.desc.durationSeconds)) {
+            return true;
+        }
+    }
+    for (uint32_t b = 0u; b < em.desc.burstCount; ++b) {
+        if (em.candidateBurstCyclesFired[b] < em.desc.bursts[b].cycles) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Vec2 ComputeParticleRuntime::LookupAnchorForStep(uint64_t stepIndex) const noexcept {
+    for (size_t i = m_anchorHistory.Size(); i > 0u; --i) {
+        if (m_anchorHistory[i - 1u].substepIndex == stepIndex) {
+            return m_anchorHistory[i - 1u].position;
+        }
+    }
+    return m_lastCommittedAnchor;
+}
+
+Result<ComputeRoundResult> ComputeParticleRuntime::InitializeStepZero(Vec2 initialAnchor) noexcept {
+    if (!m_initialized || m_deviceState != ComputeRuntimeDeviceState::Ready) {
+        return Result<ComputeRoundResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "ComputeParticleRuntime not Ready for step 0", 10u));
+    }
+    if (m_stepZeroExecuted) {
+        ComputeRoundResult noop{};
+        noop.startStep = 0u;
+        noop.endStep = 0u;
+        noop.submitId = m_submitId;
+        noop.advanceSeq = m_advanceSeq;
+        noop.substepsExecuted = 0u;
+        noop.simulationCommitted = true;
+        return Result<ComputeRoundResult>::Success(noop);
+    }
+
+    m_lastRoundDispatches.Clear();
+    m_lastRoundBarriers.Clear();
+
+    // Prepare candidates from committed (empty at step 0).
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        em.candidatePageA.ClearContents();
+        em.candidatePageB.ClearContents();
+        em.candidateTotalDropped = 0u;
+        em.candidateRateResidual = 0.0;
+        for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
+            em.candidateBurstCyclesFired[b] = 0u;
+        }
+        if (em.desc.hasTrail) {
+            em.candidateTrail.ClearHistory();
+        }
+    }
+
+    // Fire exact t == 0.0 bursts on step 0 (effect-asset.md §4: step 0 creates halo and trail source).
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        Array<ComputeSpawnRequest> spawns(m_allocator);
+        for (uint32_t b = 0u; b < em.desc.burstCount; ++b) {
+            const ComputeBurstSpec& bs = em.desc.bursts[b];
+            if (bs.timeSeconds <= 0.0f && bs.cycles > 0u) {
+                em.candidateBurstCyclesFired[b] = 1u;
+                for (uint32_t k = 0u; k < bs.count; ++k) {
+                    ComputeSpawnRequest req{};
+                    req.position = em.desc.localSpace
+                                       ? em.desc.initialPositionOffset
+                                       : Vec2(initialAnchor.x + em.desc.initialPositionOffset.x,
+                                              initialAnchor.y + em.desc.initialPositionOffset.y);
+                    req.velocity = em.desc.initialVelocity;
+                    req.lifetime = em.desc.lifetimeSeconds;
+                    req.expireStepDelta = em.expireStepDelta;
+                    req.rotation = em.desc.initialRotation;
+                    req.angularVelocity = em.desc.angularVelocity;
+                    req.size = em.desc.initialSize;
+                    uint32_t c = em.desc.initialColorRGBA;
+                    if (em.desc.alphaOverLife.keyCount > 0u) {
+                        c = ScaleAlphaRGBA8(c, EvalRuntimeAlpha0(em.desc.alphaOverLife));
+                    }
+                    req.colorRGBA = c;
+                    if (!PushBackGrowing(spawns, req)) {
+                        return Result<ComputeRoundResult>::Failure(
+                            MakeRuntimeError(ErrorCode::OutOfMemory, "step 0 spawn request push failed", 11u));
+                    }
+                }
+            }
+        }
+
+        if (!spawns.IsEmpty()) {
+            uint64_t dropped = 0u;
+            const Result<uint32_t> emitRes = KernelNormalEmit(em.candidatePageA, spawns.AsSpan(), 0u, dropped);
+            if (emitRes.IsErr()) {
+                return Result<ComputeRoundResult>::Failure(emitRes.GetError());
+            }
+            em.candidateTotalDropped += dropped;
+
+            // Step 0 initial trail sample for live source particles.
+            if (em.desc.hasTrail) {
+                const StatePageHeader hdr = em.candidatePageA.ReadHeader();
+                for (uint32_t p = 0u; p < hdr.aliveCount; ++p) {
+                    const ComputeParticleRecord rec = em.candidatePageA.ReadParticle(p);
+                    const Result<bool> tr = em.candidateTrail.AppendTrailSample(
+                        1u, m_playGeneration, em.desc.emitterId, rec.birthSeq, 0u, rec.position,
+                        em.desc.trailConfig.defaultWidth, rec.colorRGBA);
+                    if (tr.IsErr()) {
+                        return Result<ComputeRoundResult>::Failure(tr.GetError());
+                    }
+                }
+            }
+        }
+    }
+
+    // Commit step 0 candidate pages atomically.
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        const Result<void> cp = em.committedPage.CopyFrom(em.candidatePageA);
+        if (cp.IsErr()) {
+            return Result<ComputeRoundResult>::Failure(cp.GetError());
+        }
+        if (em.desc.hasTrail) {
+            const Result<void> ct = em.committedTrail.CopyFrom(em.candidateTrail);
+            if (ct.IsErr()) {
+                return Result<ComputeRoundResult>::Failure(ct.GetError());
+            }
+        }
+        em.committedTotalDropped = em.candidateTotalDropped;
+        em.committedRateResidual = em.candidateRateResidual;
+        em.committedBurstCyclesFired = em.candidateBurstCyclesFired;
+    }
+
+    m_anchorHistory.Clear();
+    (void)m_anchorHistory.TryPushBack(ComputeAnchorSample{0u, initialAnchor});
+    m_lastCommittedAnchor = initialAnchor;
+    m_committedStep = 0u;
+    ++m_advanceSeq;
+    ++m_submitId;
+    m_stepZeroExecuted = true;
+
+    ComputeRoundResult res{};
+    res.startStep = 0u;
+    res.endStep = 0u;
+    res.submitId = m_submitId;
+    res.advanceSeq = m_advanceSeq;
+    res.submissionToken = rhi::SubmissionToken{m_submitId, DeviceEpochFromGeneration(m_caps.deviceGeneration)};
+    res.substepsExecuted = 0u;
+    res.simulationCommitted = true;
+    res.presentationSucceeded = true;
+    return Result<ComputeRoundResult>::Success(res);
+}
+
+Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
+    uint64_t targetStep, Vec2 prevAnchor, Vec2 curAnchor, bool useCandidateAAsRead, bool recordDiagnostics,
+    Array<ComputeDispatchRecord>& dispatches, Array<ComputeBarrierRecord>& barriers,
+    ComputeCascadeStats& cascadeStats, DrainCompletionCoordinator& drainCoord) noexcept {
+    const double tPrev = static_cast<double>(targetStep - 1u) * static_cast<double>(m_stepDt);
+    const double tCur = static_cast<double>(targetStep) * static_cast<double>(m_stepDt);
+
+    Array<ComputeDeathEvent> stepDeathEvents(m_allocator);
+    (void)stepDeathEvents.Reserve(kMaxPendingDeathEvents);
+
+    // Phase A: For every emitter: Upload -> Age & Mark -> Prefix Scan -> Stable Compact -> Normal Emit.
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        StatePageBuffer& readPage = useCandidateAAsRead ? em.candidatePageA : em.candidatePageB;
+        StatePageBuffer& writePage = useCandidateAAsRead ? em.candidatePageB : em.candidatePageA;
+        const uint32_t wg = em.desc.workgroupSize > 0u ? em.desc.workgroupSize : kDefaultWorkgroupSize;
+        const uint32_t prevAlive = readPage.ReadHeader().aliveCount;
+
+        if (recordDiagnostics) {
+            // Barrier 1: Upload params/curves -> Compute read.
+            ComputeBarrierRecord upBar{};
+            upBar.buffer = em.stateBufferHandle;
+            upBar.offsetBytes = 0u;
+            upBar.sizeBytes = em.layout.alignedPageStrideBytes;
+            upBar.srcContentVersion = m_contentVersion;
+            upBar.dstContentVersion = m_contentVersion + 1u;
+            upBar.srcStage = ComputeStageMask::Transfer;
+            upBar.dstStage = ComputeStageMask::ComputeShader;
+            upBar.srcAccess = ComputeAccessMask::TransferWrite;
+            upBar.dstAccess = ComputeAccessMask::StorageRead | ComputeAccessMask::UniformRead;
+            upBar.externalRetain = true;
+            (void)PushBackGrowing(barriers, upBar);
+            ++m_contentVersion;
+        }
+
+        // Pass 1: Aging & Alive Marking.
+        ComputeEmitterSimParams simParams{};
+        simParams.emitterId = em.desc.emitterId;
+        simParams.instanceOrder = static_cast<uint32_t>(i);
+        simParams.instanceGeneration = 1u;
+        simParams.playGeneration = m_playGeneration;
+        simParams.cascadeDepth = em.cascadeDepth;
+        simParams.stepDt = m_stepDt;
+        simParams.gravity = em.desc.gravity;
+        simParams.drag = em.desc.drag;
+        simParams.speedLimit = em.desc.speedLimit;
+        simParams.baseSize = em.desc.initialSize;
+        simParams.baseColorRGBA = em.desc.initialColorRGBA;
+        simParams.sizeOverLife = em.desc.sizeOverLife;
+        simParams.colorOverLife = em.desc.colorOverLife;
+        simParams.alphaOverLife = em.desc.alphaOverLife;
+        simParams.emitDeathEvents = (em.deathChildEmitterId != 0u && em.deathSpawnCount > 0u);
+        simParams.deathChildEmitterId = em.deathChildEmitterId;
+        simParams.deathSpawnCount = em.deathSpawnCount;
+        simParams.deathInheritVelocity = em.deathInheritVelocity;
+
+        Array<uint32_t> aliveBits(m_allocator);
+        Array<ComputeParticleRecord> staging(m_allocator);
+        const Result<uint32_t> ageRes =
+            KernelAgeAndMark(readPage, simParams, targetStep, aliveBits, staging, stepDeathEvents);
+        if (ageRes.IsErr()) {
+            return Result<void>::Failure(ageRes.GetError());
+        }
+
+        if (recordDiagnostics) {
+            (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                ComputeKernelPassKind::AgeAndMark, em.groupId, em.desc.emitterId, wg,
+                ComputeWorkgroupCount(em.desc.maxParticles, wg), prevAlive, true, targetStep});
+
+            // Barrier 2: AgeAndMark write -> PrefixScan read.
+            ComputeBarrierRecord scanBar{};
+            scanBar.buffer = em.stateBufferHandle;
+            scanBar.offsetBytes = 0u;
+            scanBar.sizeBytes = em.layout.alignedPageStrideBytes;
+            scanBar.srcContentVersion = m_contentVersion;
+            scanBar.dstContentVersion = m_contentVersion + 1u;
+            scanBar.srcStage = ComputeStageMask::ComputeShader;
+            scanBar.dstStage = ComputeStageMask::ComputeShader;
+            scanBar.srcAccess = ComputeAccessMask::StorageWrite;
+            scanBar.dstAccess = ComputeAccessMask::StorageRead;
+            scanBar.externalRetain = true;
+            (void)PushBackGrowing(barriers, scanBar);
+            ++m_contentVersion;
+        }
+
+        // Pass 2: Hierarchical Workgroup Exclusive Prefix Scan.
+        Array<uint32_t> prefix(m_allocator);
+        uint32_t scanPasses = 0u;
+        const Result<uint32_t> scanRes =
+            KernelExclusivePrefixScan(aliveBits.AsSpan(), wg, m_allocator, prefix, &scanPasses);
+        if (scanRes.IsErr()) {
+            return Result<void>::Failure(scanRes.GetError());
+        }
+
+        if (recordDiagnostics) {
+            (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                ComputeKernelPassKind::PrefixScanLocal, em.groupId, em.desc.emitterId, wg,
+                ComputeWorkgroupCount(em.desc.maxParticles, wg), prevAlive, true, targetStep});
+            if (scanPasses > 1u) {
+                (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                    ComputeKernelPassKind::PrefixScanBlocks, em.groupId, em.desc.emitterId, wg, 1u,
+                    ComputeWorkgroupCount(em.desc.maxParticles, wg), true, targetStep});
+                (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                    ComputeKernelPassKind::PrefixAddBack, em.groupId, em.desc.emitterId, wg,
+                    ComputeWorkgroupCount(em.desc.maxParticles, wg), prevAlive, true, targetStep});
+            }
+        }
+
+        // Pass 3: Stable Compaction into writePage.
+        const Result<uint32_t> compRes =
+            KernelStableCompact(readPage, aliveBits.AsSpan(), prefix.AsSpan(), staging.AsSpan(), targetStep, writePage);
+        if (compRes.IsErr()) {
+            return Result<void>::Failure(compRes.GetError());
+        }
+
+        if (recordDiagnostics) {
+            (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                ComputeKernelPassKind::StableCompact, em.groupId, em.desc.emitterId, wg,
+                ComputeWorkgroupCount(em.desc.maxParticles, wg), prevAlive, true, targetStep});
+        }
+
+        // Pass 4: Ordered Normal Emission for (tPrev, tCur].
+        Array<ComputeSpawnRequest> normalSpawns(m_allocator);
+
+        // 4a. Time-rate emission.
+        if (em.desc.spawnRate > 0.0f) {
+            const double integral = static_cast<double>(em.desc.spawnRate) * static_cast<double>(m_stepDt);
+            const double accum = em.candidateRateResidual + integral;
+            const uint32_t rateCount = static_cast<uint32_t>(floor(accum));
+            em.candidateRateResidual = accum - static_cast<double>(rateCount);
+            for (uint32_t k = 1u; k <= rateCount; ++k) {
+                const double frac = integral > 1e-12 ? ((static_cast<double>(k) - (accum - integral)) / integral) : 1.0;
+                const float f = static_cast<float>(frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
+                const Vec2 interpAnchor(prevAnchor.x + (curAnchor.x - prevAnchor.x) * f,
+                                        prevAnchor.y + (curAnchor.y - prevAnchor.y) * f);
+                ComputeSpawnRequest req{};
+                req.position = em.desc.localSpace
+                                   ? em.desc.initialPositionOffset
+                                   : Vec2(interpAnchor.x + em.desc.initialPositionOffset.x,
+                                          interpAnchor.y + em.desc.initialPositionOffset.y);
+                req.velocity = em.desc.initialVelocity;
+                req.lifetime = em.desc.lifetimeSeconds;
+                req.expireStepDelta = em.expireStepDelta;
+                req.rotation = em.desc.initialRotation;
+                req.angularVelocity = em.desc.angularVelocity;
+                req.size = em.desc.initialSize;
+                req.colorRGBA = em.desc.initialColorRGBA;
+                (void)PushBackGrowing(normalSpawns, req);
+            }
+        }
+
+        // 4b. Scheduled Bursts firing in (tPrev, tCur].
+        for (uint32_t b = 0u; b < em.desc.burstCount; ++b) {
+            const ComputeBurstSpec& bs = em.desc.bursts[b];
+            while (em.candidateBurstCyclesFired[b] < bs.cycles) {
+                const uint32_t cyc = em.candidateBurstCyclesFired[b];
+                const double burstT =
+                    static_cast<double>(bs.timeSeconds) + static_cast<double>(cyc) * static_cast<double>(bs.intervalSeconds);
+                if (burstT <= tPrev + 1e-9) {
+                    // Already before this interval (e.g. t == 0 handled in step 0).
+                    ++em.candidateBurstCyclesFired[b];
+                    continue;
+                }
+                if (burstT > tCur + 1e-9) {
+                    break;
+                }
+                ++em.candidateBurstCyclesFired[b];
+                const double frac = (burstT - tPrev) / static_cast<double>(m_stepDt);
+                const float f = static_cast<float>(frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac));
+                const Vec2 interpAnchor(prevAnchor.x + (curAnchor.x - prevAnchor.x) * f,
+                                        prevAnchor.y + (curAnchor.y - prevAnchor.y) * f);
+                for (uint32_t k = 0u; k < bs.count; ++k) {
+                    ComputeSpawnRequest req{};
+                    req.position = em.desc.localSpace
+                                       ? em.desc.initialPositionOffset
+                                       : Vec2(interpAnchor.x + em.desc.initialPositionOffset.x,
+                                              interpAnchor.y + em.desc.initialPositionOffset.y);
+                    req.velocity = em.desc.initialVelocity;
+                    req.lifetime = em.desc.lifetimeSeconds;
+                    req.expireStepDelta = em.expireStepDelta;
+                    req.rotation = em.desc.initialRotation;
+                    req.angularVelocity = em.desc.angularVelocity;
+                    req.size = em.desc.initialSize;
+                    uint32_t c = em.desc.initialColorRGBA;
+                    if (em.desc.alphaOverLife.keyCount > 0u) {
+                        c = ScaleAlphaRGBA8(c, EvalRuntimeAlpha0(em.desc.alphaOverLife));
+                    }
+                    req.colorRGBA = c;
+                    if (!PushBackGrowing(normalSpawns, req)) {
+                        return Result<void>::Failure(
+                            MakeRuntimeError(ErrorCode::OutOfMemory, "burst spawn request push failed", 20u));
+                    }
+                }
+            }
+        }
+
+        if (!normalSpawns.IsEmpty()) {
+            uint64_t dropped = 0u;
+            const Result<uint32_t> emitRes = KernelNormalEmit(writePage, normalSpawns.AsSpan(), targetStep, dropped);
+            if (emitRes.IsErr()) {
+                return Result<void>::Failure(emitRes.GetError());
+            }
+            em.candidateTotalDropped += dropped;
+
+            if (recordDiagnostics) {
+                (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                    ComputeKernelPassKind::NormalEmit, em.groupId, em.desc.emitterId, wg, 1u,
+                    static_cast<uint32_t>(normalSpawns.Size()), true, targetStep});
+            }
+        }
+    }
+
+    // Phase B: Sub-Emitter Cascade (after ALL emitters have compacted & accepted normal emissions).
+    if (!stepDeathEvents.IsEmpty()) {
+        for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+            EmitterState& child = m_emitters[i];
+            if (child.desc.deathParentEmitterId == 0u) {
+                continue;
+            }
+            StatePageBuffer& childWritePage = useCandidateAAsRead ? child.candidatePageB : child.candidatePageA;
+            ComputeChildSpawnTemplate tmpl{};
+            tmpl.lifetime = child.desc.lifetimeSeconds;
+            tmpl.expireStepDelta = child.expireStepDelta;
+            tmpl.baseVelocity = child.desc.initialVelocity;
+            tmpl.baseSize = child.desc.initialSize;
+            tmpl.baseColorRGBA = child.desc.initialColorRGBA;
+            tmpl.rotation = child.desc.initialRotation;
+            tmpl.angularVelocity = child.desc.angularVelocity;
+
+            const uint64_t prevPoolDrop = cascadeStats.droppedPoolFull;
+            const Result<uint32_t> casRes = KernelCascadeCollectAndEmit(
+                stepDeathEvents.AsSpan(), child.desc.emitterId, tmpl, m_cascadeLimits, targetStep, m_allocator,
+                childWritePage, cascadeStats);
+            if (casRes.IsErr()) {
+                return Result<void>::Failure(casRes.GetError());
+            }
+            child.candidateTotalDropped += (cascadeStats.droppedPoolFull - prevPoolDrop);
+
+            if (recordDiagnostics && casRes.Value() > 0u) {
+                const uint32_t wg = child.desc.workgroupSize > 0u ? child.desc.workgroupSize : kDefaultWorkgroupSize;
+                (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                    ComputeKernelPassKind::CascadeEmit, child.groupId, child.desc.emitterId, wg, 1u, casRes.Value(),
+                    true, targetStep});
+            }
+        }
+    }
+
+    // Phase C: Trail / Ribbon history expiration & sampling (runs even after source dies so tail ages cleanly!).
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        if (!em.desc.hasTrail) {
+            continue;
+        }
+        StatePageBuffer& writePage = useCandidateAAsRead ? em.candidatePageB : em.candidatePageA;
+        em.candidateTrail.ExpireAtStep(targetStep);
+
+        const StatePageHeader hdr = writePage.ReadHeader();
+        for (uint32_t p = 0u; p < hdr.aliveCount; ++p) {
+            const ComputeParticleRecord rec = writePage.ReadParticle(p);
+            const Result<bool> tr = em.candidateTrail.AppendTrailSample(
+                1u, m_playGeneration, em.desc.emitterId, rec.birthSeq, targetStep, rec.position,
+                em.desc.trailConfig.defaultWidth, rec.colorRGBA);
+            if (tr.IsErr()) {
+                return Result<void>::Failure(tr.GetError());
+            }
+        }
+        if (recordDiagnostics) {
+            const uint32_t wg = em.desc.workgroupSize > 0u ? em.desc.workgroupSize : kDefaultWorkgroupSize;
+            (void)PushBackGrowing(dispatches, ComputeDispatchRecord{
+                ComputeKernelPassKind::TrailUpdate, em.groupId, em.desc.emitterId, wg, 1u,
+                em.candidateTrail.LivePointCount(), true, targetStep});
+        }
+    }
+
+    // Phase D: Per-group drain latch evaluation at the end of EVERY substep (particle-runtime.md §4).
+    for (uint32_t g = 0u; g < m_groupGraph.groupCount; ++g) {
+        const ComputeDependencyGroup& grp = m_groupGraph.groups[g];
+        DrainCheckInputs dci{};
+        dci.substepIndex = targetStep;
+        for (uint32_t m = 0u; m < grp.memberCount; ++m) {
+            const EmitterState& em = m_emitters[grp.memberIndices[m]];
+            const StatePageBuffer& writePage = useCandidateAAsRead ? em.candidatePageB : em.candidatePageA;
+            dci.aliveParticles += writePage.ReadHeader().aliveCount;
+            if (em.desc.hasTrail) {
+                dci.liveTrailPoints += em.candidateTrail.LivePointCount();
+            }
+            if (EmitterHasFutureEmission(em, targetStep)) {
+                dci.hasFutureScheduledEmission = true;
+            }
+            if (em.desc.looping) {
+                dci.loopingActive = true;
+            }
+        }
+        // Pending cascade events were consumed in Phase B above; none remain pending for this substep.
+        dci.pendingCascadeEvents = 0u;
+        drainCoord.RecordGroupSubstep(g, dci);
+    }
+
+    return Result<void>::Success();
+}
+
+Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
+    uint32_t substepCount, Span<const ComputeAnchorSample> stepBoundaryAnchors,
+    const ComputeRoundFaultInjection& fault) noexcept {
+    if (!m_initialized) {
+        return Result<ComputeRoundResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "ComputeParticleRuntime uninitialized", 30u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<ComputeRoundResult>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "device lost: refusing compute simulation advance", 31u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::PresentPending) {
+        return Result<ComputeRoundResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "presentation pending: call RetryPresentationOnly instead of re-simulating", 32u));
+    }
+
+    // Zero-step advance: strict no-op for simulation (no emission, no RNG/cursor advance),
+    // but allows redraw & pending summary retry (particle-compute.md §4, particle-runtime.md §4.2).
+    if (substepCount == 0u) {
+        if (m_drainCoordinator.HasPendingSummaryRetry()) {
+            const rhi::SubmissionToken tok{m_submitId > 0u ? m_submitId : 1u,
+                                           DeviceEpochFromGeneration(m_caps.deviceGeneration)};
+            m_drainCoordinator.TrySubmitSummaries(m_advanceSeq, m_submitId, tok);
+        }
+        ComputeRoundResult noop{};
+        noop.startStep = m_committedStep;
+        noop.endStep = m_committedStep;
+        noop.submitId = m_submitId;
+        noop.advanceSeq = m_advanceSeq;
+        noop.submissionToken = rhi::SubmissionToken{m_submitId, DeviceEpochFromGeneration(m_caps.deviceGeneration)};
+        noop.substepsExecuted = 0u;
+        noop.simulationCommitted = true;
+        noop.presentationSucceeded = true;
+        return Result<ComputeRoundResult>::Success(noop);
+    }
+
+    if (!m_stepZeroExecuted) {
+        const Vec2 initPos = !stepBoundaryAnchors.IsEmpty() ? stepBoundaryAnchors[0u].position : Vec2(0.0f, 0.0f);
+        const Result<ComputeRoundResult> zRes = InitializeStepZero(initPos);
+        if (zRes.IsErr()) {
+            return zRes;
+        }
+    }
+
+    // Preflight anchor history capacity for continuous recovery before touching any candidate state.
+    if (m_recoveryPolicy == ComputeRecoveryPolicy::Continuous &&
+        (m_anchorHistory.Size() + static_cast<size_t>(substepCount)) > kMaxAnchorHistorySamples) {
+        return Result<ComputeRoundResult>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfCapacity, "bounded recovery anchor history capacity exceeded", 33u));
+    }
+
+    // Clone committed pages & cursors into candidateA (leaving committedPage untouched on any failure!).
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        const Result<void> cp = em.candidatePageA.CopyFrom(em.committedPage);
+        if (cp.IsErr()) {
+            return Result<ComputeRoundResult>::Failure(cp.GetError());
+        }
+        if (em.desc.hasTrail) {
+            const Result<void> ct = em.candidateTrail.CopyFrom(em.committedTrail);
+            if (ct.IsErr()) {
+                return Result<ComputeRoundResult>::Failure(ct.GetError());
+            }
+        }
+        em.candidateTotalDropped = em.committedTotalDropped;
+        em.candidateRateResidual = em.committedRateResidual;
+        em.candidateBurstCyclesFired = em.committedBurstCyclesFired;
+    }
+
+    Array<ComputeDispatchRecord> candDispatches(m_allocator);
+    Array<ComputeBarrierRecord> candBarriers(m_allocator);
+    ComputeCascadeStats candCascade = m_cascadeStats;
+    DrainCompletionCoordinator candDrain = m_drainCoordinator;
+
+    bool readFromA = true;
+    Vec2 prevAnchor = m_lastCommittedAnchor;
+    const uint64_t startStep = m_committedStep;
+
+    for (uint32_t s = 0u; s < substepCount; ++s) {
+        const uint64_t targetStep = startStep + static_cast<uint64_t>(s) + 1u;
+        Vec2 curAnchor = prevAnchor;
+        if (s < stepBoundaryAnchors.Size()) {
+            curAnchor = stepBoundaryAnchors[s].position;
+        } else if (!stepBoundaryAnchors.IsEmpty()) {
+            curAnchor = stepBoundaryAnchors[stepBoundaryAnchors.Size() - 1u].position;
+        }
+
+        const Result<void> stepRes = ExecuteSingleSubstepOnCandidates(
+            targetStep, prevAnchor, curAnchor, readFromA, true, candDispatches, candBarriers, candCascade, candDrain);
+        if (stepRes.IsErr()) {
+            // Failure before submit: committed pages & cursor remain completely intact!
+            return Result<ComputeRoundResult>::Failure(stepRes.GetError());
+        }
+        readFromA = !readFromA;
+        prevAnchor = curAnchor;
+    }
+
+    // Finalize preflight barrier checks (ComputeWrite -> VertexShaderRead, IndirectRead, TransferRead for summary).
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        const EmitterState& em = m_emitters[i];
+        if (!fault.omitVsReadBarrier) {
+            ComputeBarrierRecord vsBar{};
+            vsBar.buffer = em.stateBufferHandle;
+            vsBar.offsetBytes = 0u;
+            vsBar.sizeBytes = em.layout.alignedPageStrideBytes;
+            vsBar.srcContentVersion = m_contentVersion;
+            vsBar.dstContentVersion = m_contentVersion;
+            vsBar.srcStage = ComputeStageMask::ComputeShader;
+            vsBar.dstStage = ComputeStageMask::VertexShader;
+            vsBar.srcAccess = ComputeAccessMask::StorageWrite;
+            vsBar.dstAccess = ComputeAccessMask::StorageRead;
+            vsBar.externalRetain = true;
+            (void)PushBackGrowing(candBarriers, vsBar);
+        }
+        if (m_caps.supportsSingleDrawIndexedIndirect && !fault.omitIndirectBarrier) {
+            ComputeBarrierRecord indBar{};
+            indBar.buffer = em.indirectBufferHandle;
+            indBar.offsetBytes = 0u;
+            indBar.sizeBytes = sizeof(DrawIndexedIndirectArgs);
+            indBar.srcContentVersion = m_contentVersion;
+            indBar.dstContentVersion = m_contentVersion;
+            indBar.srcStage = ComputeStageMask::ComputeShader;
+            indBar.dstStage = ComputeStageMask::DrawIndirect;
+            indBar.srcAccess = ComputeAccessMask::StorageWrite;
+            indBar.dstAccess = ComputeAccessMask::IndirectRead;
+            indBar.externalRetain = false;
+            (void)PushBackGrowing(candBarriers, indBar);
+        }
+    }
+
+    // Drain summary write -> TransferRead -> HostRead barrier.
+    if (!m_emitters.IsEmpty()) {
+        ComputeBarrierRecord sumBar{};
+        sumBar.buffer = m_emitters[0u].stateBufferHandle;
+        sumBar.offsetBytes = 0u;
+        sumBar.sizeBytes = sizeof(ComputeCompletionSummary);
+        sumBar.srcStage = ComputeStageMask::ComputeShader;
+        sumBar.dstStage = ComputeStageMask::Transfer;
+        sumBar.srcAccess = ComputeAccessMask::StorageWrite;
+        sumBar.dstAccess = ComputeAccessMask::TransferRead;
+        (void)PushBackGrowing(candBarriers, sumBar);
+
+        ComputeBarrierRecord hostBar{};
+        hostBar.buffer = m_emitters[0u].stateBufferHandle;
+        hostBar.offsetBytes = 0u;
+        hostBar.sizeBytes = sizeof(ComputeCompletionSummary);
+        hostBar.srcStage = ComputeStageMask::Transfer;
+        hostBar.dstStage = ComputeStageMask::Host;
+        hostBar.srcAccess = ComputeAccessMask::TransferWrite;
+        hostBar.dstAccess = ComputeAccessMask::HostRead;
+        (void)PushBackGrowing(candBarriers, hostBar);
+
+        (void)PushBackGrowing(candDispatches, ComputeDispatchRecord{
+            ComputeKernelPassKind::WriteDrainSummary, 0u, 0u, 1u, 1u, m_groupGraph.groupCount, true,
+            startStep + substepCount});
+    }
+
+    // Fault injection: Fail BEFORE submit -> preserve old committed pages and cursor!
+    if (fault.failBeforeSubmit) {
+        return Result<ComputeRoundResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "injected pre-submit failure (committed state preserved)", 34u));
+    }
+
+    // All preflight checks passed: atomically publish the final candidate page (result of last substep)
+    // as the new committed state!
+    const bool finalIsInA = readFromA; // readFromA flipped after each substep, so final written page is in A iff readFromA is true
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        const StatePageBuffer& finalCand = finalIsInA ? em.candidatePageA : em.candidatePageB;
+        const Result<void> cp = em.committedPage.CopyFrom(finalCand);
+        if (cp.IsErr()) {
+            return Result<ComputeRoundResult>::Failure(cp.GetError());
+        }
+        if (em.desc.hasTrail) {
+            const Result<void> ct = em.committedTrail.CopyFrom(em.candidateTrail);
+            if (ct.IsErr()) {
+                return Result<ComputeRoundResult>::Failure(ct.GetError());
+            }
+        }
+        em.committedTotalDropped = em.candidateTotalDropped;
+        em.committedRateResidual = em.candidateRateResidual;
+        em.committedBurstCyclesFired = em.candidateBurstCyclesFired;
+    }
+
+    // Record anchor history samples for continuous device-lost recovery.
+    for (uint32_t s = 0u; s < substepCount; ++s) {
+        const uint64_t targetStep = startStep + static_cast<uint64_t>(s) + 1u;
+        Vec2 anc = m_lastCommittedAnchor;
+        if (s < stepBoundaryAnchors.Size()) {
+            anc = stepBoundaryAnchors[s].position;
+        } else if (!stepBoundaryAnchors.IsEmpty()) {
+            anc = stepBoundaryAnchors[stepBoundaryAnchors.Size() - 1u].position;
+        }
+        (void)m_anchorHistory.TryPushBack(ComputeAnchorSample{targetStep, anc});
+    }
+
+    m_lastCommittedAnchor = prevAnchor;
+    m_committedStep = startStep + static_cast<uint64_t>(substepCount);
+    ++m_advanceSeq;
+    ++m_submitId;
+    m_cascadeStats = candCascade;
+    m_drainCoordinator = std::move(candDrain);
+    m_lastRoundDispatches = std::move(candDispatches);
+    m_lastRoundBarriers = std::move(candBarriers);
+
+    const rhi::SubmissionToken tok{m_submitId, DeviceEpochFromGeneration(m_caps.deviceGeneration)};
+    m_drainCoordinator.TrySubmitSummaries(m_advanceSeq, m_submitId, tok);
+
+    ComputeRoundResult round{};
+    round.startStep = startStep;
+    round.endStep = m_committedStep;
+    round.submitId = m_submitId;
+    round.advanceSeq = m_advanceSeq;
+    round.submissionToken = tok;
+    round.substepsExecuted = substepCount;
+    round.simulationCommitted = true;
+
+    if (fault.failPresentAfterSubmit) {
+        // Simulation was accepted by the device; ONLY presentation failed -> prohibit re-simulating!
+        m_deviceState = ComputeRuntimeDeviceState::PresentPending;
+        round.presentationSucceeded = false;
+        return Result<ComputeRoundResult>::Success(round);
+    }
+
+    round.presentationSucceeded = true;
+    return Result<ComputeRoundResult>::Success(round);
+}
+
+Result<void> ComputeParticleRuntime::RetryPresentationOnly() noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 40u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::DeviceLost, "device lost during present retry", 41u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::PresentPending) {
+        m_deviceState = ComputeRuntimeDeviceState::Ready;
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportRequest& request,
+                                                        ComputeViewportOutput& outOutput,
+                                                        const ComputeRoundFaultInjection& fault) const noexcept {
+    outOutput.Clear();
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 50u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "device lost: refusing stale compute viewport extraction", 51u));
+    }
+
+    outOutput.viewportId = request.viewportId;
+    outOutput.committedStep = m_committedStep;
+    outOutput.submitId = m_submitId;
+    outOutput.deviceGeneration = m_caps.deviceGeneration;
+    outOutput.isMirrorUi = request.isMirrorUi;
+
+    if (!outOutput.emitterDraws.Reserve(m_emitters.Size())) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "viewport emitterDraws reserve failed", 52u));
+    }
+
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        const EmitterState& em = m_emitters[i];
+        const ComputeGroupPlanDecision& dec = m_planReport.groupDecisions[em.groupId];
+
+        ComputeEmitterViewportDraw draw{};
+        draw.emitterId = em.desc.emitterId;
+        draw.groupId = em.groupId;
+        draw.executionPath = dec.selectedPath;
+        draw.drawMode = dec.drawMode;
+
+        const Result<void> visInit = draw.visibleList.Initialize(m_allocator, em.desc.maxParticles);
+        if (visInit.IsErr()) {
+            return visInit;
+        }
+        const Result<void> visRes = KernelBuildVisibleList(
+            em.committedPage, request.viewport, m_lastCommittedAnchor, em.desc.localSpace, m_committedStep, m_stepDt,
+            request.sortMode, em.desc.workgroupSize, m_allocator, draw.visibleList);
+        if (visRes.IsErr()) {
+            return visRes;
+        }
+
+        ComputeOutputCommonKey key{};
+        key.worldKey = m_worldKey;
+        key.instanceId = m_instanceId;
+        key.playGeneration = m_playGeneration;
+        key.groupId = em.groupId;
+        key.nodeId = em.desc.emitterId;
+        key.outputIndex = 0u;
+        key.viewportId = request.viewportId;
+        key.targetVersion = request.targetVersion;
+        key.sortSegment = em.desc.outputOrder;
+        key.clipRect = request.viewport;
+        key.deviceGeneration = m_caps.deviceGeneration;
+        key.layoutDigest = em.layout.layoutDigest;
+        key.leaseId = m_submitId + 1u;
+
+        const uint64_t visBytes = static_cast<uint64_t>(em.desc.maxParticles) * sizeof(uint32_t);
+        const bool hasVsBar = !fault.omitVsReadBarrier;
+        draw.directDraw = BuildComputeDirectDrawDescriptor(
+            key, em.stateBufferHandle, 0u, em.layout.alignedPageStrideBytes, em.layout.alignedPageStrideBytes,
+            em.visibleBufferHandle, 0u, visBytes > 0u ? visBytes : 4u, visBytes > 0u ? visBytes : 4u,
+            em.desc.maxParticles, draw.visibleList.visibleCount, hasVsBar);
+
+        if (dec.selectedPath == ComputeExecutionPath::ComputeGpu) {
+            const Result<void> pfDirect = PreflightComputeDirectDraw(draw.directDraw, m_caps, em.layout.layoutDigest);
+            if (pfDirect.IsErr()) {
+                return pfDirect;
+            }
+        }
+
+        const bool useIndirect =
+            request.preferIndirectDraw && dec.drawMode == ComputeDrawMode::SingleIndexedIndirect &&
+            m_caps.supportsSingleDrawIndexedIndirect;
+        if (useIndirect) {
+            draw.indirectDraw = BuildComputeIndirectDrawDescriptor(
+                draw.directDraw, em.indirectBufferHandle, 0u, sizeof(DrawIndexedIndirectArgs), em.desc.maxParticles,
+                draw.visibleList.visibleCount, !fault.omitIndirectBarrier);
+            const Result<void> pfInd = PreflightComputeIndirectDraw(draw.indirectDraw, m_caps, em.layout.layoutDigest);
+            if (pfInd.IsErr()) {
+                return pfInd;
+            }
+        } else {
+            draw.drawMode = dec.selectedPath == ComputeExecutionPath::ComputeGpu ? ComputeDrawMode::DirectInstanced
+                                                                                 : ComputeDrawMode::None;
+        }
+
+        if (em.desc.hasTrail) {
+            draw.hasTrailStrip = true;
+            const Result<void> stInit = draw.trailStrip.Initialize(m_allocator);
+            if (stInit.IsErr()) {
+                return stInit;
+            }
+            const Result<void> stripRes =
+                em.committedTrail.BuildStripForViewport(request.viewport, request.trailTriangleBudget, draw.trailStrip);
+            if (stripRes.IsErr()) {
+                return stripRes;
+            }
+        }
+
+        (void)outOutput.emitterDraws.TryPushBack(std::move(draw));
+    }
+
+    return Result<void>::Success();
+}
+
+bool ComputeParticleRuntime::PollDrainCompletion(uint64_t completedFenceValue, uint64_t& outCompletedStep,
+                                                 bool retryPendingSummarySubmit) noexcept {
+    outCompletedStep = 0u;
+    if (!m_initialized) {
+        return false;
+    }
+    const uint32_t epoch = DeviceEpochFromGeneration(m_caps.deviceGeneration);
+    const bool dispatched = m_drainCoordinator.PollAndConsume(epoch, completedFenceValue, outCompletedStep);
+
+    // If previous rounds were delayed by a full summary ring and space opened up, enqueue now without blocking.
+    if (retryPendingSummarySubmit && m_drainCoordinator.HasPendingSummaryRetry() &&
+        m_deviceState != ComputeRuntimeDeviceState::DeviceLost) {
+        const rhi::SubmissionToken tok{m_submitId > 0u ? m_submitId : 1u, epoch};
+        m_drainCoordinator.TrySubmitSummaries(m_advanceSeq, m_submitId, tok);
+    }
+    return dispatched;
+}
+
+void ComputeParticleRuntime::Cancel() noexcept {
+    if (m_initialized) {
+        m_drainCoordinator.Cancel();
+    }
+}
+
+void ComputeParticleRuntime::MarkDeviceLost() noexcept {
+    if (!m_initialized) {
+        return;
+    }
+    m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
+    m_drainCoordinator.OnDeviceLost();
+}
+
+Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabilities& newCaps,
+                                                       bool failLastPipelineRebuild) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 60u));
+    }
+    if (newCaps.deviceGeneration <= m_caps.deviceGeneration) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "new deviceGeneration must strictly increase", 61u));
+    }
+
+    // Re-validate plan against rebuilt device capabilities (never reuse old pipelines!).
+    const Result<ComputeEffectPlanReport> newPlanRes =
+        SelectComputeEffectPlan(m_groupGraph, newCaps, m_requestedMode, m_recoveryPolicy);
+    if (newPlanRes.IsErr()) {
+        m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
+        return Result<void>::Failure(newPlanRes.GetError());
+    }
+
+    if (failLastPipelineRebuild) {
+        // Stay unavailable & retryable without publishing partial state or emitting notifications.
+        m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::CompileFailed, "injected last-pipeline rebuild failure (stays DeviceLost)", 62u));
+    }
+
+    const uint64_t targetStep = m_committedStep;
+    const uint64_t preLossDigest = ComputeCommittedStateDigest();
+
+    // Rebind new device epoch/capabilities and replay bounded input history from step 0 -> targetStep
+    // with historical external notifications suppressed!
+    m_caps = newCaps;
+    m_planReport = newPlanRes.Value();
+    AssignDeviceHandles(DeviceEpochFromGeneration(newCaps.deviceGeneration));
+    m_drainCoordinator.OnDeviceRebuilt(newCaps.deviceGeneration);
+
+    if (m_recoveryPolicy == ComputeRecoveryPolicy::RestartableDecorative) {
+        for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+            m_emitters[i].committedPage.ClearContents();
+            if (m_emitters[i].desc.hasTrail) {
+                m_emitters[i].committedTrail.ClearHistory();
+            }
+        }
+        m_deviceState = ComputeRuntimeDeviceState::Ready;
+        return Result<void>::Success();
+    }
+
+    // Continuous recovery replay on candidate buffers, suppressing history notifications.
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        em.candidatePageA.ClearContents();
+        em.candidatePageB.ClearContents();
+        em.candidateTotalDropped = 0u;
+        em.candidateRateResidual = 0.0;
+        for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
+            em.candidateBurstCyclesFired[b] = 0u;
+        }
+        if (em.desc.hasTrail) {
+            em.candidateTrail.ClearHistory();
+        }
+    }
+
+    const Vec2 step0Anchor = LookupAnchorForStep(0u);
+    if (m_stepZeroExecuted) {
+        for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+            EmitterState& em = m_emitters[i];
+            Array<ComputeSpawnRequest> spawns(m_allocator);
+            for (uint32_t b = 0u; b < em.desc.burstCount; ++b) {
+                const ComputeBurstSpec& bs = em.desc.bursts[b];
+                if (bs.timeSeconds <= 0.0f && bs.cycles > 0u) {
+                    em.candidateBurstCyclesFired[b] = 1u;
+                    for (uint32_t k = 0u; k < bs.count; ++k) {
+                        ComputeSpawnRequest req{};
+                        req.position = em.desc.localSpace
+                                           ? em.desc.initialPositionOffset
+                                           : Vec2(step0Anchor.x + em.desc.initialPositionOffset.x,
+                                                  step0Anchor.y + em.desc.initialPositionOffset.y);
+                        req.velocity = em.desc.initialVelocity;
+                        req.lifetime = em.desc.lifetimeSeconds;
+                        req.expireStepDelta = em.expireStepDelta;
+                        req.rotation = em.desc.initialRotation;
+                        req.angularVelocity = em.desc.angularVelocity;
+                        req.size = em.desc.initialSize;
+                        uint32_t c = em.desc.initialColorRGBA;
+                        if (em.desc.alphaOverLife.keyCount > 0u) {
+                            c = ScaleAlphaRGBA8(c, EvalRuntimeAlpha0(em.desc.alphaOverLife));
+                        }
+                        req.colorRGBA = c;
+                        (void)PushBackGrowing(spawns, req);
+                    }
+                }
+            }
+            if (!spawns.IsEmpty()) {
+                uint64_t dropped = 0u;
+                const Result<uint32_t> emitRes = KernelNormalEmit(em.candidatePageA, spawns.AsSpan(), 0u, dropped);
+                if (emitRes.IsErr()) {
+                    return Result<void>::Failure(emitRes.GetError());
+                }
+                em.candidateTotalDropped += dropped;
+                if (em.desc.hasTrail) {
+                    const StatePageHeader hdr = em.candidatePageA.ReadHeader();
+                    for (uint32_t p = 0u; p < hdr.aliveCount; ++p) {
+                        const ComputeParticleRecord rec = em.candidatePageA.ReadParticle(p);
+                        (void)em.candidateTrail.AppendTrailSample(1u, m_playGeneration, em.desc.emitterId, rec.birthSeq,
+                                                                  0u, rec.position, em.desc.trailConfig.defaultWidth,
+                                                                  rec.colorRGBA);
+                    }
+                }
+            }
+        }
+    }
+
+    Array<ComputeDispatchRecord> replayDispatches(m_allocator);
+    Array<ComputeBarrierRecord> replayBarriers(m_allocator);
+    ComputeCascadeStats replayCascade{};
+    DrainCompletionCoordinator replayDrain = m_drainCoordinator;
+    replayDrain.SetSuppressHistoryNotifications(true);
+
+    bool readFromA = true;
+    Vec2 prevAnchor = step0Anchor;
+    for (uint64_t s = 1u; s <= targetStep; ++s) {
+        const Vec2 curAnchor = LookupAnchorForStep(s);
+        const Result<void> sr = ExecuteSingleSubstepOnCandidates(
+            s, prevAnchor, curAnchor, readFromA, false, replayDispatches, replayBarriers, replayCascade, replayDrain);
+        if (sr.IsErr()) {
+            m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
+            return sr;
+        }
+        readFromA = !readFromA;
+        prevAnchor = curAnchor;
+    }
+
+    // Publish replayed pages into new device's committed pages and verify bit-exact digest parity!
+    const bool finalIsInA = readFromA;
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        const StatePageBuffer& finalCand = finalIsInA ? em.candidatePageA : em.candidatePageB;
+        const Result<void> cp = em.committedPage.CopyFrom(finalCand);
+        if (cp.IsErr()) {
+            return cp;
+        }
+        if (em.desc.hasTrail) {
+            const Result<void> ct = em.committedTrail.CopyFrom(em.candidateTrail);
+            if (ct.IsErr()) {
+                return ct;
+            }
+        }
+        em.committedTotalDropped = em.candidateTotalDropped;
+        em.committedRateResidual = em.candidateRateResidual;
+        em.committedBurstCyclesFired = em.candidateBurstCyclesFired;
+    }
+
+    const uint64_t recoveredDigest = ComputeCommittedStateDigest();
+    if (recoveredDigest != preLossDigest) {
+        m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::IncompatibleContent, "continuous recovery replay digest mismatch", 63u));
+    }
+
+    // Keep history notification suppression active only during historical replay; resume normal notification mode
+    // while preserving already-dispatched state in m_drainCoordinator.
+    m_cascadeStats = replayCascade;
+    m_deviceState = ComputeRuntimeDeviceState::Ready;
+    return Result<void>::Success();
+}
+
+const StatePageBuffer* ComputeParticleRuntime::TryGetCommittedPage(uint32_t emitterId) const noexcept {
+    const int32_t idx = FindEmitterIndexById(emitterId);
+    if (idx < 0) {
+        return nullptr;
+    }
+    return &m_emitters[static_cast<size_t>(idx)].committedPage;
+}
+
+const ComputeTrailHistoryPage* ComputeParticleRuntime::TryGetCommittedTrail(uint32_t emitterId) const noexcept {
+    const int32_t idx = FindEmitterIndexById(emitterId);
+    if (idx < 0 || !m_emitters[static_cast<size_t>(idx)].desc.hasTrail) {
+        return nullptr;
+    }
+    return &m_emitters[static_cast<size_t>(idx)].committedTrail;
+}
+
+uint64_t ComputeParticleRuntime::TotalDroppedForEmitter(uint32_t emitterId) const noexcept {
+    const int32_t idx = FindEmitterIndexById(emitterId);
+    if (idx < 0) {
+        return 0u;
+    }
+    return m_emitters[static_cast<size_t>(idx)].committedTotalDropped;
+}
+
+uint64_t ComputeParticleRuntime::TotalAcceptedForEmitter(uint32_t emitterId) const noexcept {
+    const int32_t idx = FindEmitterIndexById(emitterId);
+    if (idx < 0) {
+        return 0u;
+    }
+    return m_emitters[static_cast<size_t>(idx)].committedPage.ReadHeader().NextBirthSeq();
+}
+
+uint64_t ComputeParticleRuntime::ComputeCommittedStateDigest(uint64_t seed) const noexcept {
+    uint64_t h = seed == 0u ? kFnvOffsetBasis64 : seed;
+    MixU64(h, m_committedStep);
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        const EmitterState& em = m_emitters[i];
+        MixU64(h, em.desc.emitterId);
+        MixU64(h, em.committedPage.ComputeContentDigest(h));
+        MixU64(h, em.committedTotalDropped);
+        if (em.desc.hasTrail) {
+            MixU64(h, em.committedTrail.ComputeDigest(h));
+        }
+    }
+    return h;
+}
+
+ComputeCanvasBridgeDescriptor ComputeParticleRuntime::BuildCanvasBridgeDescriptor() const noexcept {
+    ComputeCanvasBridgeDescriptor bridge{};
+    bridge.worldKey = m_worldKey;
+    bridge.instanceId = m_instanceId;
+    bridge.playGeneration = m_playGeneration;
+    bridge.deviceGeneration = m_caps.deviceGeneration;
+    bridge.committedStep = m_committedStep;
+    bridge.submitId = m_submitId;
+    bridge.deviceState = m_deviceState;
+    bridge.planReport = &m_planReport;
+    return bridge;
+}
+
+// ============================================================================
+// Canonical 4-Node Effect Fixture Builder (effect-asset.md §2)
+// ============================================================================
+
+void FillCanonicalFourNodeEffectDescs(FixedArray<ComputeEmitterRuntimeDesc, 4>& outEmitters) noexcept {
+    // Node 10: Halo (local space, maxParticles=1, burst {0,1}, lifetime=0.75s, size=[48,48], angVel=2, alpha [[0,0],[0.5,1],[1,0]])
+    {
+        ComputeEmitterRuntimeDesc e{};
+        e.emitterId = 10u;
+        e.maxParticles = 1u;
+        e.localSpace = true;
+        e.analyticEligible = true;
+        e.requiresStatefulHistory = false;
+        e.burstCount = 1u;
+        e.bursts[0u] = ComputeBurstSpec{0.0f, 1u, 1u, 0.0f};
+        e.lifetimeSeconds = 0.75f;
+        e.initialSize = Vec2(48.0f, 48.0f);
+        e.angularVelocity = 2.0f;
+        e.alphaOverLife.keyCount = 3u;
+        e.alphaOverLife.interpMode = CurveInterpMode::Linear;
+        e.alphaOverLife.keys[0u] = AlphaKey{0.0f, 0.0f};
+        e.alphaOverLife.keys[1u] = AlphaKey{0.5f, 1.0f};
+        e.alphaOverLife.keys[2u] = AlphaKey{1.0f, 0.0f};
+        e.outputOrder = -2;
+        outEmitters[0u] = e;
+    }
+    // Node 20: Smoke (world space, maxParticles=1, bursts {0.0125,1} & {0.2625,2}, lifetime=0.25s, size=[16,16], vel=[0,-12], speedLimit=12)
+    {
+        ComputeEmitterRuntimeDesc e{};
+        e.emitterId = 20u;
+        e.maxParticles = 1u;
+        e.localSpace = false;
+        e.analyticEligible = false;
+        e.requiresStatefulHistory = true;
+        e.burstCount = 2u;
+        e.bursts[0u] = ComputeBurstSpec{0.0125f, 1u, 1u, 0.0f};
+        e.bursts[1u] = ComputeBurstSpec{0.2625f, 2u, 1u, 0.0f};
+        e.lifetimeSeconds = 0.25f;
+        e.initialSize = Vec2(16.0f, 16.0f);
+        e.initialVelocity = Vec2(0.0f, -12.0f);
+        e.speedLimit = 12.0f;
+        e.outputOrder = -1;
+        outEmitters[1u] = e;
+    }
+    // Node 30: Death Sparks (world space, maxParticles=2, onDeath source=20 count=2 inheritVel=0.5, lifetime=0.25s, size=[3,3], vel=[6,0])
+    {
+        ComputeEmitterRuntimeDesc e{};
+        e.emitterId = 30u;
+        e.maxParticles = 2u;
+        e.localSpace = false;
+        e.analyticEligible = false;
+        e.requiresStatefulHistory = true;
+        e.deathParentEmitterId = 20u;
+        e.deathSpawnCount = 2u;
+        e.deathInheritVelocity = 0.5f;
+        e.lifetimeSeconds = 0.25f;
+        e.initialSize = Vec2(3.0f, 3.0f);
+        e.initialVelocity = Vec2(6.0f, 0.0f);
+        e.outputOrder = 2;
+        outEmitters[2u] = e;
+    }
+    // Node 40: Trail (world space, maxParticles=1, burst {0,1}, lifetime=0.5s, vel=[120,0], trail cap=32 spacing=1 life=0.125s width=2 keepTail=true)
+    {
+        ComputeEmitterRuntimeDesc e{};
+        e.emitterId = 40u;
+        e.maxParticles = 1u;
+        e.localSpace = false;
+        e.analyticEligible = false;
+        e.requiresStatefulHistory = true;
+        e.burstCount = 1u;
+        e.bursts[0u] = ComputeBurstSpec{0.0f, 1u, 1u, 0.0f};
+        e.lifetimeSeconds = 0.5f;
+        e.initialVelocity = Vec2(120.0f, 0.0f);
+        e.hasTrail = true;
+        e.trailConfig.mode = ComputeTrailMode::TrailPerParticle;
+        e.trailConfig.uvMode = ComputeTrailUvMode::TileArcLength;
+        e.trailConfig.capacity = 32u;
+        e.trailConfig.minSpacing = 1.0f;
+        e.trailConfig.pointLifetimeSeconds = 0.125f;
+        e.trailConfig.defaultWidth = 2.0f;
+        e.trailConfig.uvTilePeriod = 1.0f;
+        e.trailConfig.keepTailOnDeath = true;
+        e.trailConfig.allowRollingEviction = true;
+        e.outputOrder = 1;
+        outEmitters[3u] = e;
+    }
+}
+
+} // namespace nova::vfx::compute

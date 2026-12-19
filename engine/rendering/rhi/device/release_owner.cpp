@@ -12,8 +12,7 @@ DeviceReleaseOwner::DeviceReleaseOwner(IDevice& device, u64 ownerThreadId, Alloc
 
 Result<void> DeviceReleaseOwner::Initialize(IDevice& device, u64 ownerThreadId, AllocatorContext allocator) noexcept {
     if (!allocator.IsValid() || ownerThreadId == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.ReleaseOwner"),
-                                           StringView("invalid release owner parameters"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.ReleaseOwner", "invalid release owner parameters", 1));
     }
     m_device = &device;
     m_ownerThreadId = ownerThreadId;
@@ -23,8 +22,7 @@ Result<void> DeviceReleaseOwner::Initialize(IDevice& device, u64 ownerThreadId, 
     if (!m_entries.Reserve(64) || !m_ownerQueue.Reserve(64)) {
         m_entries.Reset();
         m_ownerQueue.Reset();
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.ReleaseOwner"),
-                                           StringView("release owner allocation failed"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.ReleaseOwner", "release owner allocation failed", 2));
     }
     m_returnedCount = 0;
     m_transferredCount = 0;
@@ -53,16 +51,13 @@ const DeviceReleaseOwner::Entry* DeviceReleaseOwner::FindEntry(ResourceKind kind
 
 Result<void> DeviceReleaseOwner::Track(ResourceKind kind, u64 handleRaw) noexcept {
     if (m_device == nullptr || handleRaw == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.ReleaseOwner"),
-                                           StringView("invalid track parameters"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.ReleaseOwner", "invalid track parameters", 1));
     }
     if (FindEntry(kind, handleRaw) != nullptr) {
-        return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.ReleaseOwner"),
-                                           StringView("resource is already tracked by this release owner"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.ReleaseOwner", "resource is already tracked by this release owner", 2));
     }
     if (m_entries.Size() == SIZE_MAX || !m_entries.Reserve(m_entries.Size() + 1)) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.ReleaseOwner"),
-                                           StringView("track allocation failed"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.ReleaseOwner", "track allocation failed", 3));
     }
     Entry entry;
     entry.kind = kind;
@@ -76,12 +71,10 @@ Result<void> DeviceReleaseOwner::Track(ResourceKind kind, u64 handleRaw) noexcep
 Result<void> DeviceReleaseOwner::Retain(ResourceKind kind, u64 handleRaw) noexcept {
     Entry* entry = FindEntry(kind, handleRaw);
     if (entry == nullptr) {
-        return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.ReleaseOwner"),
-                                           StringView("resource is not tracked"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.ReleaseOwner", "resource is not tracked", 1));
     }
     if (entry->released) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("RHI.ReleaseOwner"),
-                                           StringView("cannot retain a released resource"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.ReleaseOwner", "cannot retain a released resource", 2));
     }
     ++entry->refCount;
     return Result<void>::Success();

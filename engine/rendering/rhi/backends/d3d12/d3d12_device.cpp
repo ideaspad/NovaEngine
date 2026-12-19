@@ -6,6 +6,10 @@
 #include <dxgi1_6.h>
 #include <windows.h>
 
+#if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
+#include <stdio.h>
+#endif
+
 #include "sync/resource_state.hpp"
 
 namespace nova::rhi {
@@ -155,6 +159,7 @@ struct D3D12Device::Impl {
     HANDLE event = nullptr;
     IDXGISwapChain4* chain = nullptr;
     ID3D12InfoQueue* info = nullptr;
+    ID3D12CommandSignature* drawIndexedSignature = nullptr;
     Descriptors rtv{}, dsv{};
     SwapchainHandle swap{};
     SwapchainImage acquired{};
@@ -211,6 +216,7 @@ struct D3D12Device::Impl {
 };
 
 #include "d3d12_commands.inc"
+#include "d3d12_compute.inc"
 #include "d3d12_core.inc"
 #include "d3d12_pipeline.inc"
 #include "d3d12_surface.inc"

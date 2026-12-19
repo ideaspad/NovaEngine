@@ -1,4 +1,5 @@
 #include "android_vulkan_surface.hpp"
+#include "td021_buffer_sync_tests.hpp"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -100,6 +101,9 @@ int main() {
         Check(surf.State() == SurfaceState::Lost, "state_lost");
         Check(!surf.AcquireNextSwapchainImage().IsOk(), "acquire_rejected_lost");
         Check(!surf.Resize(800, 600).IsOk(), "resize_rejected_lost");
+
+        // TD-021: Per-buffer / in-flight range sync regression & double-buffer comparison.
+        nova::td021_test::RunTd021BufferSyncTests(alloc, Check);
     }
 
     const uint64_t leaks = heap.ActiveCount();

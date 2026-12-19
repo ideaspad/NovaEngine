@@ -5,14 +5,12 @@ namespace nova::rhi {
 Result<void> DeferredDeletionQueue::Initialize(AllocatorContext allocator, size_t capacity) noexcept {
     Reset();
     if (!allocator.IsValid() || capacity == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.DeferredDeletion"),
-                                           StringView("invalid queue parameters"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.DeferredDeletion", "invalid queue parameters", 1));
     }
     m_records = Array<DeletionRecord>(allocator);
     if (!m_records.Reserve(capacity)) {
         m_records = Array<DeletionRecord>();
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.DeferredDeletion"),
-                                           StringView("queue allocation failed"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.DeferredDeletion", "queue allocation failed", 2));
     }
     m_nextSequence = 0;
     m_destroyedCount = 0;
@@ -28,13 +26,11 @@ void DeferredDeletionQueue::Reset() noexcept {
 Result<void> DeferredDeletionQueue::Enqueue(u64 id, ResourceKind kind, u64 handleRaw, u64 backendObjectId,
                                             SubmissionToken retireAfter) noexcept {
     if (id == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.DeferredDeletion"),
-                                           StringView("deletion id must be nonzero"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.DeferredDeletion", "deletion id must be nonzero", 1));
     }
     for (size_t i = 0; i < m_records.Size(); ++i) {
         if (m_records.TryGet(i)->id == id && !m_records.TryGet(i)->destroyed) {
-            return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.DeferredDeletion"),
-                                               StringView("duplicate pending deletion id"), 2});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.DeferredDeletion", "duplicate pending deletion id", 2));
         }
     }
     if (m_records.Size() >= m_records.Capacity()) {
@@ -54,8 +50,7 @@ Result<void> DeferredDeletionQueue::Enqueue(u64 id, ResourceKind kind, u64 handl
         }
     }
     if (m_records.Size() >= m_records.Capacity()) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.DeferredDeletion"),
-                                           StringView("deferred queue full"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.DeferredDeletion", "deferred queue full", 3));
     }
     DeletionRecord record;
     record.id = id;
@@ -66,8 +61,7 @@ Result<void> DeferredDeletionQueue::Enqueue(u64 id, ResourceKind kind, u64 handl
     record.sequence = ++m_nextSequence;
     record.destroyed = false;
     if (!m_records.TryPushBack(record)) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.DeferredDeletion"),
-                                           StringView("deferred queue full"), 4});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.DeferredDeletion", "deferred queue full", 4));
     }
     return Result<void>::Success();
 }

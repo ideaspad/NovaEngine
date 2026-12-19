@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/catalog_effect_7entry_v1",
+  "purpose": "7-entry NPAC v1 catalog contract for the 4-node effect ab00000000000001 and its 6 direct dependencies (asset-catalog.md §5, effect-asset.md §2).",
+  "header": {
+    "magic": "NPAC",
+    "major": 1,
+    "minor": 0,
+    "featureFlags": 0,
+    "recordCount": 7,
+    "edgeCount": 6,
+    "rootCount": 1,
+    "reserved0": 0,
+    "reserved1": 0
+  },
+  "expectedCatalogByteLength": 620,
+  "records": [
+    {
+      "index": 0,
+      "guidHex": "ab00000000000001",
+      "variant": 0,
+      "kind": 6,
+      "kindName": "Effect(NEF1)",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 0,
+      "edgeCount": 6,
+      "role": "root_four_node_effect"
+    },
+    {
+      "index": 1,
+      "guidHex": "ab00000000000101",
+      "variant": 0,
+      "kind": 5,
+      "kindName": "Material",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 6,
+      "edgeCount": 0,
+      "role": "material_additive_quad"
+    },
+    {
+      "index": 2,
+      "guidHex": "ab00000000000102",
+      "variant": 0,
+      "kind": 5,
+      "kindName": "Material",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 6,
+      "edgeCount": 0,
+      "role": "material_premul_quad_and_trail"
+    },
+    {
+      "index": 3,
+      "guidHex": "ab00000000000201",
+      "variant": 0,
+      "kind": 1,
+      "kindName": "Texture(NRG1)",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 6,
+      "edgeCount": 0,
+      "role": "texture_halo"
+    },
+    {
+      "index": 4,
+      "guidHex": "ab00000000000202",
+      "variant": 0,
+      "kind": 1,
+      "kindName": "Texture(NRG1)",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 6,
+      "edgeCount": 0,
+      "role": "texture_smoke"
+    },
+    {
+      "index": 5,
+      "guidHex": "ab00000000000203",
+      "variant": 0,
+      "kind": 1,
+      "kindName": "Texture(NRG1)",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 6,
+      "edgeCount": 0,
+      "role": "texture_spark"
+    },
+    {
+      "index": 6,
+      "guidHex": "ab00000000000204",
+      "variant": 0,
+      "kind": 1,
+      "kindName": "Texture(NRG1)",
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "edgeStart": 6,
+      "edgeCount": 0,
+      "role": "texture_trail"
+    }
+  ],
+  "edges": [1, 2, 3, 4, 5, 6],
+  "roots": [0],
+  "topologicalOrder": [1, 2, 3, 4, 5, 6, 0],
+  "closureMutationCheck": {
+    "mutatedGuid": "ab00000000000202",
+    "mutatedRecordIndex": 4,
+    "expectedChangedClosureIndices": [0, 4],
+    "expectedUnchangedClosureIndices": [1, 2, 3, 5, 6],
+    "closureDomainTag": "NPAC-closure-v1"
+  },
+  "edgeBodyMismatchNegative": {
+    "description": "Drop edge pointing to record 4 (ab00000000000202) and add 4 as an extra root so catalog reaches all records while NEF1 body references disagree with declared edge list.",
+    "mutatedEdges": [1, 2, 3, 5, 6],
+    "mutatedRoots": [0, 4],
+    "expectedRejectionLayer": "P07_dependency_edge_parity"
+  },
+  "testTextureInputs": {
+    "geometryAndEventRegression": "4x4 opaque white RGBA8 per distinct GUID (test fixture only; production catalog never auto-synthesizes white textures)",
+    "pixelOrderingRegression": "Distinguishable colored semi-transparent textures with separate content digests; white squares cannot prove draw order (VFX_ACCEPTANCE.md §2)"
+  }
+}

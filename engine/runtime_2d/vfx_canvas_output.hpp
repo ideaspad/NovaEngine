@@ -2,8 +2,12 @@
 
 #include <stdint.h>
 
+#include "analytic/analytic_types.hpp"
 #include "camera2d_system.hpp"
 #include "canvas_composer.hpp"
+#include "commands/command_encoder.hpp"
+#include "compute/compute_kernels.hpp"
+#include "compute/compute_plan.hpp"
 #include "draw_types.hpp"
 #include "graphics2d.hpp"
 #include "memory/allocator.hpp"
@@ -14,6 +18,73 @@
 #include "vfx.hpp"
 
 namespace nova::runtime2d {
+
+// Unified presentation VFX execution path shared across P17 (Analytic) and P19 (Compute).
+enum class VfxExecutionPath : uint8_t {
+    Cpu = 0u,
+    AnalyticGpu = 1u,
+    ComputeGpu = 2u,
+};
+
+// Lightweight POD segment reference for CanvasAnalyticOutput2D (avoids hard link on nova_vfx_analytic
+// from legacy standalone CPU-only test targets while staying 1:1 with AnalyticDrawSegment).
+struct VfxAnalyticSegmentRef {
+    uint32_t pageIndex = 0u;
+    rhi::BufferHandle birthBuffer{};
+    uint32_t firstSlot = 0u;
+    uint32_t instanceCount = 0u;
+    uint64_t byteOffset = 0u;
+    uint32_t batchStateKey = 0u;
+    bool usesCompactPage = false;
+};
+
+// Ordered analytic GPU draw submission for one emitter output (Quad or SharedMesh).
+// Never converts 64 B birth records into per-frame 48 B CPU Instance2D.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(16) on AnalyticFrameUniforms
+#endif
+struct VfxAnalyticCanvasSubmission {
+    uint16_t viewportId = 1u;
+    uint64_t worldKey = 0u;
+    uint64_t completedStep = 0u;
+    uint64_t birthPageDeviceGeneration = 1u;
+    uint64_t birthPageBufferByteSize = 0u;
+    vfx::SimMode requestedMode = vfx::SimMode::Auto;
+    bool hasEquivalentCpuPath = true;
+    bool requiresHistoryOrFeedback = false;
+    bool requiresCurveTexture = true;
+    bool requireRngSeqAttributes = true;
+    uint32_t maxLiveAgeSteps = 1024u;
+    vfx::CanvasTarget canvasTarget = vfx::CanvasTarget::WorldCanvas;
+    vfx::EmitterBounds2D worldBounds{};
+    vfx::analytic::AnalyticGeometrySlice geometry{};
+    rhi::TextureHandle curveTexture{};
+    rhi::SamplerHandle curveSampler{};
+    uint32_t curveTableWidth = vfx::analytic::kAnalyticCurveTableWidth;
+    uint32_t curveTableHeight = vfx::analytic::kAnalyticCurveDefaultHeight;
+    rhi::RenderPipelineHandle pipeline{};
+    const rhi::VertexLayoutDesc* vertexLayout = nullptr;
+    Span<const rhi::BindGroupHandle> bindGroups{};
+    Span<const VfxAnalyticSegmentRef> segments{};
+    uint64_t birthUploadBytes = 0u;
+    uint64_t compactUploadBytes = 0u;
+    bool usedCompaction = false;
+    vfx::analytic::AnalyticFrameUniforms uniforms{};
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+struct VfxAnalyticCanvasResult {
+    VfxExecutionPath resolvedPath = VfxExecutionPath::Cpu;
+    vfx::analytic::AnalyticRoutingResult routing{};
+    bool culled = false;
+    uint32_t segmentsRecorded = 0u;
+    uint32_t instancesRecorded = 0u;
+    uint64_t birthUploadBytes = 0u;
+    uint64_t compactUploadBytes = 0u;
+};
 
 // Explicit per-(instanceGeneration, emitterIndex, outputIndex) resource override entry.
 // Avoids sharing a single flat override table across multiple instances or emitters.
@@ -173,8 +244,34 @@ struct VfxCanvasExtractionContext {
     FixedArray<rhi::RenderPipelineHandle, static_cast<size_t>(vfx::BlendMode::Count)> fallbackInstancedPipelines{};
     FixedArray<rhi::RenderPipelineHandle, static_cast<size_t>(vfx::BlendMode::Count)> fallbackMeshPipelines{};
 
+    // P17 Analytic GPU particle capabilities and per-frame diagnostic counters (consumed by P22).
+    vfx::analytic::AnalyticDeviceCapabilities analyticCaps{};
+    uint32_t analyticOutputsEvaluated = 0u;
+    uint32_t analyticOutputsCulled = 0u;
+    uint32_t analyticDrawSegmentsSubmitted = 0u;
+    uint32_t analyticInstancesSubmitted = 0u;
+    uint64_t analyticBirthUploadBytes = 0u;
+    uint64_t analyticCompactUploadBytes = 0u;
+    uint32_t analyticCompactPagesUsed = 0u;
+    uint32_t analyticFallbackToCpuCount = 0u;
+    uint32_t analyticForceGpuRejectedCount = 0u;
+    vfx::analytic::AnalyticRejectReason lastAnalyticRejectReason = vfx::analytic::AnalyticRejectReason::None;
+
+    // P19 Stateful GPU Compute particle capabilities and per-frame diagnostic counters (consumed by P22/P24).
+    vfx::compute::ComputeDeviceCapabilities computeCaps{};
+    uint32_t computeOutputsEvaluated = 0u;
+    uint32_t computeDirectDrawsSubmitted = 0u;
+    uint32_t computeIndirectDrawsSubmitted = 0u;
+    uint32_t computeTrailDrawsSubmitted = 0u;
+    uint32_t computeEmptyInstanceVertexCost = 0u;
+    uint32_t computeFallbackToCpuCount = 0u;
+    uint32_t computeForceGpuRejectedCount = 0u;
+    uint64_t computeStateUploadBytes = 0u;
+    vfx::compute::ComputeExclusionReason lastComputeExclusion = vfx::compute::ComputeExclusionReason::None;
+
     [[nodiscard]] uint64_t TotalUploadBytes() const noexcept {
-        return quadUploadBytes + trailVertexUploadBytes + trailIndexUploadBytes;
+        return quadUploadBytes + trailVertexUploadBytes + trailIndexUploadBytes + analyticBirthUploadBytes +
+               analyticCompactUploadBytes + computeStateUploadBytes;
     }
     [[nodiscard]] double TotalEstimatedCoveragePx2() const noexcept {
         return estimatedQuadCoveragePx2 + estimatedTrailCoveragePx2;
@@ -198,6 +295,25 @@ struct VfxCanvasExtractionContext {
         trailIndexUploadBytes = 0u;
         estimatedQuadCoveragePx2 = 0.0;
         estimatedTrailCoveragePx2 = 0.0;
+        analyticOutputsEvaluated = 0u;
+        analyticOutputsCulled = 0u;
+        analyticDrawSegmentsSubmitted = 0u;
+        analyticInstancesSubmitted = 0u;
+        analyticBirthUploadBytes = 0u;
+        analyticCompactUploadBytes = 0u;
+        analyticCompactPagesUsed = 0u;
+        analyticFallbackToCpuCount = 0u;
+        analyticForceGpuRejectedCount = 0u;
+        lastAnalyticRejectReason = vfx::analytic::AnalyticRejectReason::None;
+        computeOutputsEvaluated = 0u;
+        computeDirectDrawsSubmitted = 0u;
+        computeIndirectDrawsSubmitted = 0u;
+        computeTrailDrawsSubmitted = 0u;
+        computeEmptyInstanceVertexCost = 0u;
+        computeFallbackToCpuCount = 0u;
+        computeForceGpuRejectedCount = 0u;
+        computeStateUploadBytes = 0u;
+        lastComputeExclusion = vfx::compute::ComputeExclusionReason::None;
     }
 };
 
@@ -244,6 +360,107 @@ public:
 private:
     Array<render::Vertex2D> m_scratchVertices;
     Array<uint16_t> m_scratchIndices;
+    bool m_initialized = false;
+};
+
+// P17 Analytic GPU particle canvas output adapter (Quad & SharedMesh dual-stream indexed-instanced path).
+// Hands off cleanly to P19 (ComputeGpu) which may extend VfxCanvasExtractionContext / add CanvasComputeOutput2D.
+class CanvasAnalyticOutput2D {
+public:
+    CanvasAnalyticOutput2D() noexcept = default;
+    ~CanvasAnalyticOutput2D() = default;
+    CanvasAnalyticOutput2D(const CanvasAnalyticOutput2D&) = delete;
+    CanvasAnalyticOutput2D& operator=(const CanvasAnalyticOutput2D&) = delete;
+    CanvasAnalyticOutput2D(CanvasAnalyticOutput2D&&) noexcept = default;
+    CanvasAnalyticOutput2D& operator=(CanvasAnalyticOutput2D&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialSegmentCapacity = 32u) noexcept;
+    void Reset() noexcept {
+        m_lastRecordedSegments.Reset();
+        m_initialized = false;
+    }
+
+    // Evaluates routing (Auto/CpuOnly/ForceGpu), viewport culling (including viewport-2 full-cull),
+    // layout/curve-slot/range preflight, and optionally records dual-stream DrawIndexed commands to `encoder`.
+    [[nodiscard]] Result<void> RecordAnalytic(const VfxAnalyticCanvasSubmission& submission,
+                                              VfxCanvasExtractionContext& domainCtx, rhi::CommandEncoder* encoder,
+                                              VfxAnalyticCanvasResult& outResult) noexcept;
+
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] Span<const VfxAnalyticSegmentRef> LastRecordedSegments() const noexcept {
+        return m_lastRecordedSegments.AsSpan();
+    }
+
+private:
+    Array<VfxAnalyticSegmentRef> m_lastRecordedSegments;
+    bool m_initialized = false;
+};
+
+// P19 Stateful GPU Compute particle canvas output submission & result (Direct & Single-Indirect).
+struct VfxComputeCanvasSubmission {
+    uint64_t expectedLayoutDigest = 0u;
+    vfx::SimMode requestedMode = vfx::SimMode::Auto;
+    bool hasEquivalentCpuPath = true;
+    bool preferIndirectDraw = true;
+    bool isTrailStrip = false;
+    vfx::CanvasTarget canvasTarget = vfx::CanvasTarget::WorldCanvas;
+    rhi::RenderPipelineHandle pipeline{};
+    rhi::BufferHandle quadVertexBuffer{};
+    uint64_t quadVertexOffset = 0u;
+    uint64_t quadVertexBytes = 0u;
+    rhi::BufferHandle quadIndexBuffer{};
+    uint64_t quadIndexOffset = 0u;
+    rhi::IndexFormat quadIndexFormat = rhi::IndexFormat::Uint16;
+    Span<const rhi::BindGroupHandle> bindGroups{};
+    vfx::compute::ComputeDirectDrawDescriptor directDraw{};
+    vfx::compute::ComputeIndirectDrawDescriptor indirectDraw{};
+    uint64_t stateUploadBytes = 0u;
+};
+
+struct VfxComputeCanvasResult {
+    VfxExecutionPath resolvedPath = VfxExecutionPath::Cpu;
+    vfx::compute::ComputeDrawMode drawMode = vfx::compute::ComputeDrawMode::None;
+    vfx::compute::ComputeExclusionReason exclusionReason = vfx::compute::ComputeExclusionReason::None;
+    uint32_t instancesSubmitted = 0u;
+    uint32_t emptyInstanceVertexCost = 0u;
+    bool recorded = false;
+};
+
+// P19 Stateful GPU Compute particle canvas output adapter (header-only dep on engine/vfx/compute/ types
+// so CPU-only and P17-only targets link cleanly without nova_vfx_compute).
+class CanvasComputeOutput2D {
+public:
+    CanvasComputeOutput2D() noexcept = default;
+    ~CanvasComputeOutput2D() = default;
+    CanvasComputeOutput2D(const CanvasComputeOutput2D&) = delete;
+    CanvasComputeOutput2D& operator=(const CanvasComputeOutput2D&) = delete;
+    CanvasComputeOutput2D(CanvasComputeOutput2D&&) noexcept = default;
+    CanvasComputeOutput2D& operator=(CanvasComputeOutput2D&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialCapacity = 16u) noexcept;
+    void Reset() noexcept {
+        m_lastRecordedDirect.Reset();
+        m_lastRecordedIndirect.Reset();
+        m_initialized = false;
+    }
+
+    // Evaluates Compute capabilities (rejecting ForceGpu on unsupported backends), preflights
+    // Direct or Single-Indirect descriptors & required barriers, and records draw commands.
+    [[nodiscard]] Result<void> RecordCompute(const VfxComputeCanvasSubmission& submission,
+                                             VfxCanvasExtractionContext& domainCtx, rhi::CommandEncoder* encoder,
+                                             VfxComputeCanvasResult& outResult) noexcept;
+
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] Span<const vfx::compute::ComputeDirectDrawDescriptor> LastRecordedDirect() const noexcept {
+        return m_lastRecordedDirect.AsSpan();
+    }
+    [[nodiscard]] Span<const vfx::compute::ComputeIndirectDrawDescriptor> LastRecordedIndirect() const noexcept {
+        return m_lastRecordedIndirect.AsSpan();
+    }
+
+private:
+    Array<vfx::compute::ComputeDirectDrawDescriptor> m_lastRecordedDirect;
+    Array<vfx::compute::ComputeIndirectDrawDescriptor> m_lastRecordedIndirect;
     bool m_initialized = false;
 };
 

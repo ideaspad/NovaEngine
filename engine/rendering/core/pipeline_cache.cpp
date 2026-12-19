@@ -27,12 +27,10 @@ template <typename T>
 
 Result<void> PipelineCache::Initialize(AllocatorContext allocator, rhi::IDevice& device) noexcept {
     if (!allocator.IsValid()) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.PipelineCache"),
-                                           StringView("invalid allocator"), 0});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.PipelineCache", "invalid allocator", 0));
     }
     if (device.GetEpoch() == 0u) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.PipelineCache"),
-                                           StringView("invalid device epoch"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.PipelineCache", "invalid device epoch", 1));
     }
     m_device = &device;
     m_epoch = device.GetEpoch();
@@ -41,8 +39,7 @@ Result<void> PipelineCache::Initialize(AllocatorContext allocator, rhi::IDevice&
     if (!m_entries.Reserve(32)) {
         m_device = nullptr;
         m_entries.Reset();
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("Render.PipelineCache"),
-                                           StringView("cache allocation failed"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.PipelineCache", "cache allocation failed", 2));
     }
     m_leaseValidator = {};
     m_hits = 0;
@@ -163,17 +160,15 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
         PipelineLeaseTag lease,
         PipelineNowUsFn nowUs) noexcept {
     if (m_device == nullptr || !m_allocator.IsValid()) {
-        return Result<PipelineAcquireResult>::Failure(Error{ErrorCode::InvalidState,
-                                                            StringView("Render.PipelineCache"),
-                                                            StringView("pipeline cache not initialized"), 0});
+        return Result<PipelineAcquireResult>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.PipelineCache", "pipeline cache not initialized", 0));
     }
     if (!IsValidShaderDomain(domain)) {
         return Result<PipelineAcquireResult>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("Render.PipelineCache"), StringView("invalid shader domain"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.PipelineCache", "invalid shader domain", 0));
     }
     if (m_device->IsLost()) {
         return Result<PipelineAcquireResult>::Failure(
-                Error{ErrorCode::DeviceLost, StringView("Render.PipelineCache"), StringView("device is lost"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::DeviceLost, "Render.PipelineCache", "device is lost", 0));
     }
 
     const rhi::u32 currentEpoch = m_device->GetEpoch();
@@ -186,9 +181,7 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
     // Reject expired package leases BEFORE consulting or inserting into the cache.
     if (!m_leaseValidator.Check(lease, currentEpoch)) {
         ++m_leaseRejections;
-        return Result<PipelineAcquireResult>::Failure(Error{ErrorCode::InvalidState,
-                                                            StringView("Render.PipelineCache"),
-                                                            StringView("package lease expired"), 1});
+        return Result<PipelineAcquireResult>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "Render.PipelineCache", "package lease expired", 1));
     }
 
     const rhi::PipelineKey128 key = forcedKey != nullptr ? *forcedKey : ComputeKey(domain, desc);
@@ -217,9 +210,7 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
         const Result<const rhi::RenderPipelineInfo*> infoRes =
                 (entry->handle.DeviceEpoch() == currentEpoch) ? m_device->GetRenderPipelineInfo(entry->handle)
                                                               : Result<const rhi::RenderPipelineInfo*>::Failure(
-                                                                        Error{ErrorCode::CrossContext,
-                                                                              StringView("Render.PipelineCache"),
-                                                                              StringView("stale device epoch"), 0});
+                                                                        NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "Render.PipelineCache", "stale device epoch", 0));
         if (infoRes.IsErr() || infoRes.Value() == nullptr || !VerifyDependenciesLive(*infoRes.Value(), currentEpoch)) {
             SwapRemoveResult removed{};
             (void)m_entries.TrySwapRemove(i, removed);
@@ -254,9 +245,7 @@ Result<PipelineAcquireResult> PipelineCache::GetOrCreateInternal(
     }
     if (!EnsureEntryCapacity(m_entries)) {
         (void)m_device->DestroyRenderPipeline(created.Value());
-        return Result<PipelineAcquireResult>::Failure(Error{ErrorCode::OutOfMemory,
-                                                            StringView("Render.PipelineCache"),
-                                                            StringView("cache entry allocation failed"), 2});
+        return Result<PipelineAcquireResult>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "Render.PipelineCache", "cache entry allocation failed", 2));
     }
 
     const double elapsedUs = (t1 >= t0) ? (t1 - t0) : 0.0;

@@ -31,11 +31,99 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     set(NOVA_BUILD_VFX_TESTS ON)
 endif()
 
-# VFX Core static library: links ONLY nova_foundation and nova_rhi (zero Renderer2D dependency).
+# ============================================================================
+# P12.a Explicit Split Source Lists & Optional Subdir Hooks
+# - nova_vfx_plan      : Runtime read-only NEF1 validator & reader (Foundation ONLY; zero JSON, zero RHI)
+# - nova_vfx_cpu       : Runtime CPU reference sim, plan selection, extraction & recovery (zero host JSON!)
+# - nova_vfx_host_cook : Host-only NEF1 JSON scanner, compiler & readback verifier (never linked into Player)
+# - nova_vfx           : Compatibility aggregate target for existing consumers (links ONLY nova_foundation nova_rhi)
+# - analytic/ & compute/: Optional build fragments owned by P17 & P19 (zero parent-file write contention)
+# ============================================================================
+
+set(NOVA_VFX_PLAN_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/data/nef1_reader.cpp"
+)
+
+set(NOVA_VFX_CPU_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/particle_buffer.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/emitter.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/vfx_system.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/vfx_plan.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/vfx_cpu_runtime.cpp"
+)
+
+set(NOVA_VFX_HOST_COOK_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/data/nef1_compiler.cpp"
+)
+
+# 1. Runtime read-only NEF1 structural & semantic validator / reader (Foundation ONLY).
+add_library(nova_vfx_plan STATIC
+    ${NOVA_VFX_PLAN_SOURCES}
+)
+target_include_directories(nova_vfx_plan PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/data")
+target_link_libraries(nova_vfx_plan PUBLIC nova_foundation)
+nova_apply_own_target_options(nova_vfx_plan)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(nova_vfx_plan PRIVATE -ffp-contract=off)
+endif()
+
+# 2. Pure runtime CPU VFX simulation & plan selection (strictly excludes host JSON parser/compiler!).
+add_library(nova_vfx_cpu STATIC
+    ${NOVA_VFX_CPU_SOURCES}
+)
+target_compile_definitions(nova_vfx_cpu PRIVATE NOVA_VFX_SEPARATE_DATA_LOADER_TU=1)
+target_include_directories(nova_vfx_cpu PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/data")
+target_link_libraries(nova_vfx_cpu PUBLIC nova_vfx_plan nova_foundation nova_rhi)
+nova_apply_own_target_options(nova_vfx_cpu)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(nova_vfx_cpu PRIVATE -ffp-contract=off)
+endif()
+
+# 3. Host-only NEF1 source scanner, compiler & readback verifier (EXCLUDE_FROM_ALL; never linked into runtime).
+add_library(nova_vfx_host_cook STATIC EXCLUDE_FROM_ALL
+    ${NOVA_VFX_HOST_COOK_SOURCES}
+)
+target_include_directories(nova_vfx_host_cook PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/data")
+target_link_libraries(nova_vfx_host_cook PUBLIC nova_vfx_plan nova_foundation)
+nova_apply_own_target_options(nova_vfx_host_cook)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(nova_vfx_host_cook PRIVATE -ffp-contract=off)
+endif()
+
+# Optional host CLI tool for P09 Asset Baker (scan / compile / readback).
+option(NOVA_BUILD_VFX_HOST_TOOLS "Build host-only nova_vfx_cook_cli tool" OFF)
+if(NOVA_BUILD_VFX_HOST_TOOLS)
+    add_executable(nova_vfx_cook_cli
+        "${CMAKE_CURRENT_LIST_DIR}/data/nef1_cook_cli.cpp"
+    )
+    target_link_libraries(nova_vfx_cook_cli PRIVATE nova_vfx_host_cook)
+    nova_apply_own_target_options(nova_vfx_cook_cli)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(nova_vfx_cook_cli PRIVATE -ffp-contract=off)
+    endif()
+    if(EMSCRIPTEN)
+        target_link_options(nova_vfx_cook_cli PRIVATE
+            -sENVIRONMENT=node
+            -sWASM_ASYNC_COMPILATION=0
+            -sEXIT_RUNTIME=1
+            -sSTACK_OVERFLOW_CHECK=2
+            -sALLOW_MEMORY_GROWTH=1
+            -sNODERAWFS=1
+        )
+        set_target_properties(nova_vfx_cook_cli PROPERTIES SUFFIX ".js")
+    elseif(MINGW)
+        target_link_options(nova_vfx_cook_cli PRIVATE -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp)
+    endif()
+endif()
+
+# 4. Compatibility VFX Core static library: links ONLY nova_foundation and nova_rhi (zero Renderer2D dependency).
 add_library(nova_vfx STATIC
     ${CMAKE_CURRENT_LIST_DIR}/particle_buffer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/emitter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vfx_system.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/data/nef1_reader.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vfx_plan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vfx_cpu_runtime.cpp
 )
 target_include_directories(nova_vfx PUBLIC "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/data")
 target_link_libraries(nova_vfx PUBLIC nova_foundation nova_rhi)
@@ -43,6 +131,35 @@ nova_apply_own_target_options(nova_vfx)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(nova_vfx PRIVATE -ffp-contract=off)
 endif()
+
+# 5. Optional extension build fragments owned independently by P17 (analytic) and P19 (compute).
+# Standalone builds with extensions OFF never reference or require undelivered directories.
+option(NOVA_VFX_ENABLE_ANALYTIC "Enable optional engine/vfx/analytic build fragment (P17)" OFF)
+option(NOVA_VFX_ENABLE_COMPUTE "Enable optional engine/vfx/compute build fragment (P19)" OFF)
+
+if(NOVA_VFX_ENABLE_ANALYTIC)
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/analytic/CMakeLists.txt")
+        add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/analytic" "${CMAKE_CURRENT_BINARY_DIR}/analytic")
+    else()
+        message(FATAL_ERROR "NOVA_VFX_ENABLE_ANALYTIC=ON requires engine/vfx/analytic/CMakeLists.txt")
+    endif()
+endif()
+
+if(NOVA_VFX_ENABLE_COMPUTE)
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/compute/CMakeLists.txt")
+        add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/compute" "${CMAKE_CURRENT_BINARY_DIR}/compute")
+    else()
+        message(FATAL_ERROR "NOVA_VFX_ENABLE_COMPUTE=ON requires engine/vfx/compute/CMakeLists.txt")
+    endif()
+endif()
+
+# Export target link-graph verification files.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/links_plan.txt"
+     CONTENT "$<TARGET_PROPERTY:nova_vfx_plan,LINK_LIBRARIES>")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/links_cpu.txt"
+     CONTENT "$<TARGET_PROPERTY:nova_vfx_cpu,LINK_LIBRARIES>")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/links_host_cook.txt"
+     CONTENT "$<TARGET_PROPERTY:nova_vfx_host_cook,LINK_LIBRARIES>")
 
 option(NOVA_BUILD_VFX_DATA_TESTS "Build standalone nova_vfx_data_tests" OFF)
 if(NOVA_BUILD_VFX_DATA_TESTS)

@@ -34,6 +34,7 @@ D3D12Device::~D3D12Device() {
         if (obj.raw)
             p.Release(obj);
     Drop(p.chain);
+    Drop(p.drawIndexedSignature);
     Drop(p.dsv.heap);
     Drop(p.rtv.heap);
     Drop(p.queue);
@@ -93,8 +94,11 @@ void D3D12Device::Impl::Audit() {
             ++log.errors;
         else if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING)
             ++log.warnings;
-        if (msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING)
+        if (msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) {
             OutputDebugStringA(msg->pDescription);
+            fprintf(stderr, "D3D12_DEBUG[sev=%d id=%d]: %s\n", static_cast<int>(msg->Severity),
+                    static_cast<int>(msg->ID), msg->pDescription);
+        }
     }
     info->ClearStoredMessages();
 #endif
@@ -159,6 +163,9 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
         D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_0};
         if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts)))) {
             log.bindingTier = static_cast<u32>(opts.ResourceBindingTier);
+            log.vendorId = desc.VendorId;
+            log.deviceId = desc.DeviceId;
+            log.dedicatedVideoMemory = static_cast<u64>(desc.DedicatedVideoMemory);
             WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, log.adapter, sizeof(log.adapter), nullptr, nullptr);
             if (log.bindingTier >= 2 &&
                 SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
@@ -208,6 +215,37 @@ Result<void> D3D12Device::Impl::Init(bool validation) {
     owner.m_caps.limits.maxUniformBufferBindingSize = 65536;
     owner.m_caps.limits.maxTextureDimension2D = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     owner.m_caps.limits.maxTextureArrayLayers = 1;
+    owner.m_caps.limits.maxVertexTextureImageUnits = 128u;
+    owner.m_caps.limits.maxFragmentTextureImageUnits = 128u;
+    owner.m_caps.limits.maxCombinedTextureImageUnits = 128u;
+    owner.m_caps.limits.hasPerStageTextureUnitLimits = true;
+    owner.m_caps.limits.maxVertexBufferStride = 2048u;
+    owner.m_caps.limits.maxVertexBufferOffset = 0xFFFFFFFFull;
+    owner.m_caps.limits.readbackRowAlignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    owner.m_caps.limits.readbackOffsetAlignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    owner.m_caps.limits.supportsIntegerVertexAttributes = true;
+    owner.m_caps.limits.supportsInstancedStepRate = true;
+    owner.m_caps.limits.supportsVertexBufferOffset = true;
+    owner.m_caps.limits.supportsAsyncReadback = true;
+    D3D12_INDIRECT_ARGUMENT_DESC indArg{};
+    indArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC sigDesc{};
+    sigDesc.ByteStride = 20u;
+    sigDesc.NumArgumentDescs = 1u;
+    sigDesc.pArgumentDescs = &indArg;
+    if (FAILED(dev->CreateCommandSignature(&sigDesc, nullptr, IID_PPV_ARGS(&drawIndexedSignature)))) {
+        Drop(drawIndexedSignature);
+    }
+    owner.m_caps.features = owner.m_caps.features | Feature::Compute | Feature::StorageBuffer;
+    owner.m_caps.limits.maxStorageBufferBindingSize = 128u * 1024u * 1024u;
+    owner.m_caps.limits.minStorageBufferOffsetAlignment = 256u;
+    owner.m_caps.limits.maxComputeWorkgroupSizeX = D3D12_CS_THREAD_GROUP_MAX_X;
+    owner.m_caps.limits.maxComputeWorkgroupSizeY = D3D12_CS_THREAD_GROUP_MAX_Y;
+    owner.m_caps.limits.maxComputeWorkgroupSizeZ = D3D12_CS_THREAD_GROUP_MAX_Z;
+    owner.m_caps.limits.supportsDrawIndexedIndirect = (drawIndexedSignature != nullptr);
+    owner.m_caps.limits.isLiveHardwareReport = true;
+    log.computeReady = true;
+    log.indirectReady = (drawIndexedSignature != nullptr);
     return Ok();
 }
 
@@ -350,7 +388,24 @@ Result<void> D3D12Device::Impl::Allocate(Native& n, D3D12_RESOURCE_DESC desc, D3
     n.mask = bits << offset;
     n.block->mask |= n.mask;
     ++log.allocations;
-    auto hr = dev->CreatePlacedResource(n.block->heap, offset * kGranule, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+    D3D12_CLEAR_VALUE clearVal{};
+    const D3D12_CLEAR_VALUE* pClear = nullptr;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+            clearVal.Format = desc.Format;
+            clearVal.Color[0] = 0.0f;
+            clearVal.Color[1] = 0.0f;
+            clearVal.Color[2] = 0.0f;
+            clearVal.Color[3] = 1.0f;
+            pClear = &clearVal;
+        } else if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+            clearVal.Format = desc.Format;
+            clearVal.DepthStencil.Depth = 1.0f;
+            clearVal.DepthStencil.Stencil = 0;
+            pClear = &clearVal;
+        }
+    }
+    auto hr = dev->CreatePlacedResource(n.block->heap, offset * kGranule, &desc, D3D12_RESOURCE_STATE_COMMON, pClear,
                                         IID_PPV_ARGS(&n.resource));
     return Status(hr, "CreatePlacedResource");
 }
@@ -364,7 +419,10 @@ Result<BufferHandle> D3D12Device::CreateBuffer(const BufferDesc& d) {
         n->shadow = static_cast<u8*>(m_allocator.AllocateRaw(n->bytes, 16));
         if (n->shadow) {
             memset(n->shadow, 0, n->bytes);
-            auto r = m_impl->Allocate(*n, BufferResource(n->bytes), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+            D3D12_RESOURCE_DESC bufDesc = BufferResource(n->bytes);
+            if (HasUsage(d.usage, BufferUsage::Storage))
+                bufDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            auto r = m_impl->Allocate(*n, bufDesc, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
             if (r.IsOk())
                 return h;
             (void)DestroyBuffer(h.Value());

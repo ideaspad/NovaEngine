@@ -1,0 +1,618 @@
+#pragma once
+
+#include <stdint.h>
+#include <stdio.h>
+
+#include "commands/command_encoder.hpp"
+#include "backends/null/null_device.hpp"
+#include "memory/allocator.hpp"
+#include "sync/resource_state.hpp"
+
+namespace nova::td021_test {
+
+using namespace nova::rhi;
+
+// Exact host-testable mirror of VulkanDevice's TD-021 per-buffer range sync
+// tracker (engine/rendering/rhi/backends/vulkan/vulkan_device.cpp).
+struct ByteRange {
+    u64 start = 0;
+    u64 end = 0;
+};
+
+[[nodiscard]] constexpr ByteRange AlignRangeToAtom(u64 offset, u64 size, u64 limit, u64 atom) noexcept {
+    if (size == 0u || offset >= limit) {
+        return {offset, offset};
+    }
+    const u64 writeEnd = size > limit - offset ? limit : (offset + size);
+    if (atom <= 1u) {
+        return {offset, writeEnd};
+    }
+    const u64 alignedStart = (offset / atom) * atom;
+    const u64 rem = writeEnd % atom;
+    u64 alignedEnd = writeEnd;
+    if (rem != 0u) {
+        const u64 pad = atom - rem;
+        alignedEnd = pad > limit - writeEnd ? limit : (writeEnd + pad);
+    }
+    return {alignedStart, alignedEnd};
+}
+
+[[nodiscard]] constexpr bool RangesOverlap(u64 aStart, u64 aEnd, u64 bStart, u64 bEnd) noexcept {
+    return aStart < aEnd && bStart < bEnd && aStart < bEnd && bStart < aEnd;
+}
+
+struct BufferInFlightRange {
+    u64 bufferRaw = 0;
+    u64 start = 0;
+    u64 end = 0;
+    u64 submitValue = 0;
+    bool isWrite = false;
+};
+
+struct BufferWriteSyncQuery {
+    u64 requiredSubmit = 0;
+    bool hasOtherInFlight = false;
+    bool hasOtherGpuWrite = false;
+};
+
+struct BufferSyncTracker {
+    static constexpr u32 kMaxRanges = 256u;
+
+    BufferInFlightRange entries[kMaxRanges]{};
+    u32 count = 0;
+
+    void Prune(u64 completedValue) noexcept {
+        u32 out = 0;
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].submitValue > completedValue) {
+                if (out != i) {
+                    entries[out] = entries[i];
+                }
+                ++out;
+            }
+        }
+        for (u32 i = out; i < count; ++i) {
+            entries[i] = BufferInFlightRange{};
+        }
+        count = out;
+    }
+
+    void ForgetBuffer(u64 bufferRaw) noexcept {
+        if (!bufferRaw) {
+            return;
+        }
+        u32 out = 0;
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].bufferRaw != bufferRaw) {
+                if (out != i) {
+                    entries[out] = entries[i];
+                }
+                ++out;
+            }
+        }
+        for (u32 i = out; i < count; ++i) {
+            entries[i] = BufferInFlightRange{};
+        }
+        count = out;
+    }
+
+    [[nodiscard]] bool HasSubmissionRange(u64 bufferRaw, u64 submitValue) const noexcept {
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].bufferRaw == bufferRaw && entries[i].submitValue == submitValue) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void RecordRange(u64 bufferRaw, u64 offset, u64 sizeBytes, u64 submitValue, bool isWrite,
+                     u64& overflowSubmit, bool& overflowWrite, u64 completedValue) noexcept {
+        if (!bufferRaw || submitValue <= completedValue) {
+            return;
+        }
+        const u64 start = offset;
+        const u64 end =
+            (sizeBytes == 0u || sizeBytes > UINT64_MAX - offset) ? UINT64_MAX : (offset + sizeBytes);
+        if (start >= end) {
+            return;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            BufferInFlightRange& e = entries[i];
+            if (e.bufferRaw != bufferRaw || e.submitValue <= completedValue) {
+                continue;
+            }
+            if (e.submitValue == submitValue && e.start <= end && start <= e.end) {
+                if (start < e.start) {
+                    e.start = start;
+                }
+                if (end > e.end) {
+                    e.end = end;
+                }
+                e.isWrite = e.isWrite || isWrite;
+                return;
+            }
+            if (e.start == start && e.end == end) {
+                if (submitValue > e.submitValue) {
+                    e.submitValue = submitValue;
+                }
+                e.isWrite = e.isWrite || isWrite;
+                return;
+            }
+            if (e.start <= start && e.end >= end && e.submitValue >= submitValue && (e.isWrite || !isWrite)) {
+                return;
+            }
+        }
+        if (count >= kMaxRanges) {
+            Prune(completedValue);
+        }
+        if (count >= kMaxRanges) {
+            if (submitValue > overflowSubmit) {
+                overflowSubmit = submitValue;
+            }
+            overflowWrite = overflowWrite || isWrite;
+            return;
+        }
+        entries[count++] = BufferInFlightRange{bufferRaw, start, end, submitValue, isWrite};
+    }
+
+    [[nodiscard]] BufferWriteSyncQuery QueryWrite(u64 bufferRaw, u64 offset, u64 sizeBytes, u64 limit, u64 atom,
+                                                  u64 overflowSubmit, bool overflowWrite,
+                                                  u64 completedValue) const noexcept {
+        BufferWriteSyncQuery out{};
+        if (!bufferRaw || sizeBytes == 0u) {
+            return out;
+        }
+        const ByteRange aligned = AlignRangeToAtom(offset, sizeBytes, limit, atom);
+        if (overflowSubmit > completedValue) {
+            out.requiredSubmit = overflowSubmit;
+            out.hasOtherInFlight = true;
+            out.hasOtherGpuWrite = overflowWrite;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const BufferInFlightRange& e = entries[i];
+            if (e.bufferRaw != bufferRaw || e.submitValue <= completedValue) {
+                continue;
+            }
+            if (RangesOverlap(aligned.start, aligned.end, e.start, e.end)) {
+                if (e.submitValue > out.requiredSubmit) {
+                    out.requiredSubmit = e.submitValue;
+                }
+            } else {
+                out.hasOtherInFlight = true;
+                out.hasOtherGpuWrite = out.hasOtherGpuWrite || e.isWrite;
+            }
+        }
+        return out;
+    }
+
+    [[nodiscard]] bool HasActiveInFlight(u64 bufferRaw, u64 overflowSubmit, u64 completedValue) const noexcept {
+        if (overflowSubmit > completedValue) {
+            return true;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].bufferRaw == bufferRaw && entries[i].submitValue > completedValue) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct TrackedBufferMeta {
+    u64 handle = 0;
+    u64 overflowSubmit = 0;
+    bool overflowWrite = false;
+    ResourceState state{};
+};
+
+inline void TrackCommandBuffer(BufferSyncTracker& tracker, const IDevice& device, const CommandBuffer& commands,
+                               u64 submitValue, u64 completedValue, TrackedBufferMeta* metas,
+                               u32 metaCount) noexcept {
+    auto findMeta = [&](u64 raw) -> TrackedBufferMeta* {
+        for (u32 i = 0; i < metaCount; ++i) {
+            if (metas[i].handle == raw) {
+                return &metas[i];
+            }
+        }
+        return nullptr;
+    };
+    const Span<const CommandUsageRecord> usages = commands.UsageSummary();
+    for (size_t i = 0; i < usages.Size(); ++i) {
+        const CommandUsageRecord& rec = usages[i];
+        if (rec.kind != ResourceKind::Buffer) {
+            continue;
+        }
+        if (TrackedBufferMeta* m = findMeta(rec.handle)) {
+            tracker.RecordRange(m->handle, rec.offset, rec.sizeBytes, submitValue, rec.writes, m->overflowSubmit,
+                                m->overflowWrite, completedValue);
+        }
+    }
+    const Span<const Barrier> barriers = commands.Barriers();
+    for (size_t i = 0; i < barriers.Size(); ++i) {
+        const Barrier& b = barriers[i];
+        if (b.kind != ResourceKind::Buffer) {
+            continue;
+        }
+        if (TrackedBufferMeta* m = findMeta(b.handle)) {
+            const bool writes = AnyAccess(b.dstAccessMask & AllWriteAccess());
+            if (b.bufferSize != 0u || writes || !tracker.HasSubmissionRange(m->handle, submitValue)) {
+                tracker.RecordRange(m->handle, b.bufferOffset, b.bufferSize, submitValue, writes, m->overflowSubmit,
+                                    m->overflowWrite, completedValue);
+            }
+        }
+    }
+    const Span<const CommandReference> refs = commands.ReferencedHandles();
+    for (size_t i = 0; i < refs.Size(); ++i) {
+        const CommandReference& ref = refs[i];
+        if (ref.kind == ResourceKind::Buffer) {
+            if (TrackedBufferMeta* m = findMeta(ref.handle)) {
+                if (!tracker.HasSubmissionRange(m->handle, submitValue) && m->overflowSubmit < submitValue) {
+                    tracker.RecordRange(m->handle, 0u, 0u, submitValue, false, m->overflowSubmit, m->overflowWrite,
+                                        completedValue);
+                }
+            }
+        } else if (ref.kind == ResourceKind::BindGroup) {
+            const auto entries = device.GetBindGroupEntries(BindGroupHandle(ref.handle));
+            if (entries.IsOk()) {
+                for (size_t j = 0; j < entries.Value()->Size(); ++j) {
+                    const auto& res = entries.Value()->Data()[j].resource;
+                    if (res.kind != BindGroupResource::Kind::Buffer) {
+                        continue;
+                    }
+                    if (TrackedBufferMeta* m = findMeta(res.handle)) {
+                        if (m->overflowSubmit < submitValue) {
+                            const u64 size = res.size == UINT64_MAX ? 0u : res.size;
+                            tracker.RecordRange(m->handle, res.offset, size, submitValue, false, m->overflowSubmit,
+                                                m->overflowWrite, completedValue);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename CheckFn>
+inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
+    // 1. Real RHI CommandEncoder -> CommandBuffer::UsageSummary() extraction.
+    DeviceDesc devDesc{};
+    devDesc.backend = BackendType::Null;
+    auto devRes = NullDevice::Create(alloc, devDesc);
+    check(devRes.IsOk(), "td021_null_device_create");
+    if (devRes.IsErr()) {
+        return;
+    }
+    NullDevice& dev = *devRes.Value();
+
+    BufferDesc bd{};
+    bd.size = 1024u;
+    bd.usage = BufferUsage::CopySrc | BufferUsage::CopyDst | BufferUsage::Vertex | BufferUsage::Index |
+               BufferUsage::Uniform | BufferUsage::MapWrite;
+    bd.memory = MemoryType::CPUToGPU;
+    auto bufARes = dev.CreateBuffer(bd);
+    auto bufBRes = dev.CreateBuffer(bd);
+    auto bufCRes = dev.CreateBuffer(bd);
+    check(bufARes.IsOk() && bufBRes.IsOk() && bufCRes.IsOk(), "td021_create_buffers");
+    if (bufARes.IsErr() || bufBRes.IsErr() || bufCRes.IsErr()) {
+        return;
+    }
+    const BufferHandle bufA = bufARes.Value();
+    const BufferHandle bufB = bufBRes.Value();
+    const BufferHandle bufC = bufCRes.Value();
+
+    TextureDesc td{};
+    td.extent = {4u, 4u, 1u};
+    td.format = Format::RGBA8Unorm;
+    td.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
+    auto texRes = dev.CreateTexture(td);
+    check(texRes.IsOk(), "td021_create_texture");
+    if (texRes.IsErr()) {
+        return;
+    }
+
+    u8 seed[256]{};
+    for (u32 i = 0; i < 256u; ++i) {
+        seed[i] = static_cast<u8>(i & 0xFFu);
+    }
+    check(dev.WriteBuffer(bufA, 0u, Span<const u8>(seed, 64u)).IsOk(), "td021_seed_bufA");
+    check(dev.WriteBuffer(bufA, 256u, Span<const u8>(seed, 64u)).IsOk(), "td021_seed_bufA_hi");
+
+    // Encode Submit #1: CopyBufferToBuffer A[0, 32) -> C[0, 32) and CopyBufferToTexture A[256, 320) -> T.
+    CommandEncoder enc;
+    check(enc.Initialize(dev, alloc).IsOk(), "td021_enc_init_1");
+    check(enc.CopyBufferToBuffer(bufA, 0u, bufC, 0u, 32u).IsOk(), "td021_copy_b2b");
+    BufferTextureCopy b2t{};
+    b2t.buffer = bufA;
+    b2t.bufferOffset = 256u;
+    b2t.bytesPerRow = 16u;
+    b2t.rowsPerImage = 4u;
+    b2t.texture = texRes.Value();
+    b2t.extent = {4u, 4u, 1u};
+    check(enc.CopyBufferToTexture(b2t).IsOk(), "td021_copy_b2t");
+    auto cb1Res = enc.Finish();
+    check(cb1Res.IsOk(), "td021_cb1_finish");
+    auto tok1Res = dev.Submit(cb1Res.Value());
+    check(tok1Res.IsOk() && !dev.IsComplete(tok1Res.Value()), "td021_submit1_in_flight");
+
+    BufferSyncTracker tracker{};
+    TrackedBufferMeta metas[3]{
+        {bufA.value, 0u, false, {PipelineStage::Transfer, AccessFlags::TransferRead, ResourceLayout::CopySrc}},
+        {bufB.value, 0u, false, {}},
+        {bufC.value, 0u, false, {PipelineStage::Transfer, AccessFlags::TransferWrite, ResourceLayout::CopyDst}},
+    };
+    const u64 sub1 = tok1Res.Value().value;
+    u64 completed = 0u;
+    TrackCommandBuffer(tracker, dev, cb1Res.Value(), sub1, completed, metas, 3u);
+
+    // 2. Idle independent buffer B does NOT wait on submit #1.
+    const auto qIdleB = tracker.QueryWrite(bufB.value, 0u, 256u, 1024u, 64u, metas[1].overflowSubmit,
+                                           metas[1].overflowWrite, completed);
+    check(qIdleB.requiredSubmit == 0u && !qIdleB.hasOtherInFlight, "td021_idle_buffer_zero_wait");
+
+    // 3. Disjoint range A[64, 192) (outside 64B atom of [0,32) and [256,320)) does NOT wait.
+    const auto qDisjointA = tracker.QueryWrite(bufA.value, 64u, 128u, 1024u, 64u, metas[0].overflowSubmit,
+                                               metas[0].overflowWrite, completed);
+    check(qDisjointA.requiredSubmit == 0u && qDisjointA.hasOtherInFlight, "td021_disjoint_range_zero_wait");
+
+    // 4. Sub-atom neighbor A[32, 64) shares 64B flush atom [0, 64) with in-flight A[0, 32) -> MUST wait on sub1.
+    const auto qAtomA = tracker.QueryWrite(bufA.value, 32u, 32u, 1024u, 64u, metas[0].overflowSubmit,
+                                           metas[0].overflowWrite, completed);
+    check(qAtomA.requiredSubmit == sub1, "td021_noncoherent_atom_overlap_waits");
+
+    // 5. Direct overlap with CopyBufferToTexture source A[280, 296) -> MUST wait on sub1.
+    const auto qTexSrcA = tracker.QueryWrite(bufA.value, 280u, 16u, 1024u, 64u, metas[0].overflowSubmit,
+                                             metas[0].overflowWrite, completed);
+    check(qTexSrcA.requiredSubmit == sub1, "td021_b2t_source_overlap_waits");
+
+    // 6. Disjoint write to GPU-written buffer C[64, 128) does NOT wait, and preserves TransferWrite state.
+    const auto qDisjointC = tracker.QueryWrite(bufC.value, 64u, 64u, 1024u, 64u, metas[2].overflowSubmit,
+                                               metas[2].overflowWrite, completed);
+    check(qDisjointC.requiredSubmit == 0u && qDisjointC.hasOtherInFlight && qDisjointC.hasOtherGpuWrite,
+          "td021_gpu_write_disjoint_preserves_state");
+    const bool keepGpuState = tracker.HasActiveInFlight(bufC.value, metas[2].overflowSubmit, completed) ||
+                              AnyAccess(metas[2].state.access & AllWriteAccess());
+    check(keepGpuState, "td021_keep_gpu_write_state");
+    metas[2].state.stages = metas[2].state.stages | PipelineStage::Host;
+    metas[2].state.access = metas[2].state.access | AccessFlags::MemoryWrite;
+    check(HasAnyStage(metas[2].state.stages, PipelineStage::Transfer) &&
+              HasAnyStage(metas[2].state.stages, PipelineStage::Host) &&
+              AnyAccess(metas[2].state.access & AccessFlags::TransferWrite) &&
+              AnyAccess(metas[2].state.access & AccessFlags::MemoryWrite),
+          "td021_merged_host_transfer_state");
+
+    // 7. Submit #2 touches ONLY buffer C[512, 576). Writing A[0, 32) waits ONLY on sub1 (not sub2!),
+    //    writing C[512, 576) waits on sub2, and idle buffer B still has 0 wait.
+    CommandEncoder enc2;
+    check(enc2.Initialize(dev, alloc).IsOk(), "td021_enc_init_2");
+    check(dev.WriteBuffer(bufC, 512u, Span<const u8>(seed, 64u)).IsOk(), "td021_seed_bufC_hi");
+    check(enc2.CopyBufferToBuffer(bufC, 512u, bufC, 640u, 64u).IsOk(), "td021_copy_c2c");
+    auto cb2Res = enc2.Finish();
+    check(cb2Res.IsOk(), "td021_cb2_finish");
+    auto tok2Res = dev.Submit(cb2Res.Value());
+    check(tok2Res.IsOk(), "td021_submit2_ok");
+    const u64 sub2 = tok2Res.Value().value;
+    check(sub2 > sub1, "td021_monotonic_submit_values");
+    TrackCommandBuffer(tracker, dev, cb2Res.Value(), sub2, completed, metas, 3u);
+
+    check(tracker.QueryWrite(bufA.value, 0u, 32u, 1024u, 64u, metas[0].overflowSubmit, metas[0].overflowWrite,
+                             completed)
+                  .requiredSubmit == sub1,
+          "td021_selective_wait_sub1_not_sub2");
+    check(tracker.QueryWrite(bufC.value, 512u, 64u, 1024u, 64u, metas[2].overflowSubmit, metas[2].overflowWrite,
+                             completed)
+                  .requiredSubmit == sub2,
+          "td021_selective_wait_sub2");
+    check(tracker.QueryWrite(bufB.value, 0u, 128u, 1024u, 64u, metas[1].overflowSubmit, metas[1].overflowWrite,
+                             completed)
+                  .requiredSubmit == 0u,
+          "td021_idle_B_unaffected_by_sub2");
+
+    // 8. Completing sub1 prunes A's ranges while sub2 on C remains protected.
+    dev.CompleteSubmissionsUpTo(tok1Res.Value().value);
+    completed = sub1;
+    tracker.Prune(completed);
+    check(tracker.QueryWrite(bufA.value, 0u, 32u, 1024u, 64u, metas[0].overflowSubmit, metas[0].overflowWrite,
+                             completed)
+                  .requiredSubmit == 0u,
+          "td021_completed_sub1_no_wait");
+    check(tracker.QueryWrite(bufC.value, 640u, 64u, 1024u, 64u, metas[2].overflowSubmit, metas[2].overflowWrite,
+                             completed)
+                  .requiredSubmit == sub2,
+          "td021_uncompleted_sub2_still_waits");
+
+    // 9. Overflow isolation: >256 disjoint ranges on buffer A spill ONLY to A's overflowSubmit;
+    //    independent buffer B still has 0 wait.
+    BufferSyncTracker ovTracker{};
+    u64 ovA = 0u;
+    u64 ovB = 0u;
+    bool ovWriteA = false;
+    bool ovWriteB = false;
+    for (u32 i = 0; i < 300u; ++i) {
+        ovTracker.RecordRange(bufA.value, static_cast<u64>(i) * 256u, 64u, 10u + (i & 1u), false, ovA, ovWriteA, 0u);
+    }
+    check(ovA == 11u && ovB == 0u, "td021_overflow_isolated_to_bufA");
+    check(ovTracker.QueryWrite(bufA.value, 900000u, 64u, 1000000u, 64u, ovA, ovWriteA, 0u).requiredSubmit == 11u,
+          "td021_overflow_bufA_conservative_safe");
+    check(ovTracker.QueryWrite(bufB.value, 0u, 64u, 1024u, 64u, ovB, ovWriteB, 0u).requiredSubmit == 0u,
+          "td021_overflow_bufB_still_zero_wait");
+
+    // 10. Multi-range same-submit regression (#151): one submission touching buffer B at [0, 64)
+    //     via CopyBufferToBuffer AND [256, 320) via an explicit read Barrier AND [512, 576) via a
+    //     second BindGroup entry MUST track all three ranges while leaving disjoint [128, 192) wait-free.
+    {
+        check(dev.WriteBuffer(bufB, 0u, Span<const u8>(seed, 64u)).IsOk(), "td021_mr_seed_b0");
+        check(dev.WriteBuffer(bufB, 256u, Span<const u8>(seed, 64u)).IsOk(), "td021_mr_seed_b256");
+        check(dev.WriteBuffer(bufB, 512u, Span<const u8>(seed, 64u)).IsOk(), "td021_mr_seed_b512");
+
+        BindingLayoutEntry bglEntries[2]{};
+        bglEntries[0].binding = 0u;
+        bglEntries[0].type = BindingType::UniformBuffer;
+        bglEntries[0].visibility = ShaderStage::Vertex;
+        bglEntries[1].binding = 1u;
+        bglEntries[1].type = BindingType::UniformBuffer;
+        bglEntries[1].visibility = ShaderStage::Fragment;
+        BindGroupLayoutDesc bglDesc{};
+        bglDesc.group = 0u;
+        bglDesc.entries = Span<const BindingLayoutEntry>(bglEntries, 2u);
+        auto bglRes = dev.CreateBindGroupLayout(bglDesc);
+        check(bglRes.IsOk(), "td021_mr_bgl_create");
+
+        BindGroupEntry bgEntries[2]{};
+        bgEntries[0].binding = 0u;
+        bgEntries[0].resource = BindGroupResource::FromBuffer(bufB, 0u, 64u);
+        bgEntries[1].binding = 1u;
+        bgEntries[1].resource = BindGroupResource::FromBuffer(bufB, 512u, 64u);
+        BindGroupDesc bgDesc{};
+        bgDesc.layout = bglRes.Value();
+        bgDesc.entries = Span<const BindGroupEntry>(bgEntries, 2u);
+        auto bgRes = dev.CreateBindGroup(bgDesc);
+        check(bgRes.IsOk(), "td021_mr_bg_create");
+
+        TextureDesc rtDesc{};
+        rtDesc.extent = {4u, 4u, 1u};
+        rtDesc.format = Format::RGBA8Unorm;
+        rtDesc.usage = TextureUsage::ColorAttachment;
+        auto rtRes = dev.CreateTexture(rtDesc);
+        check(rtRes.IsOk(), "td021_mr_rt_create");
+        TextureViewDesc rtvDesc{};
+        auto rtvRes = dev.CreateTextureView(rtRes.Value(), rtvDesc);
+        check(rtvRes.IsOk(), "td021_mr_rtv_create");
+
+        CommandEncoder encMr;
+        check(encMr.Initialize(dev, alloc).IsOk(), "td021_mr_enc_init");
+        // UsageSummary records B[0, 64) first.
+        check(encMr.CopyBufferToBuffer(bufB, 0u, bufA, 0u, 64u).IsOk(), "td021_mr_copy_b0");
+        // Explicit read-only sub-range Barrier on B[256, 320).
+        Barrier rdBarrier{};
+        rdBarrier.kind = ResourceKind::Buffer;
+        rdBarrier.handle = bufB.value;
+        rdBarrier.bufferOffset = 256u;
+        rdBarrier.bufferSize = 64u;
+        rdBarrier.srcStageMask = PipelineStage::Host;
+        rdBarrier.srcAccessMask = AccessFlags::MemoryWrite;
+        rdBarrier.dstStageMask = PipelineStage::VertexShader;
+        rdBarrier.dstAccessMask = AccessFlags::UniformRead;
+        rdBarrier.oldLayout = ResourceLayout::General;
+        rdBarrier.newLayout = ResourceLayout::General;
+        check(encMr.RecordBarriers(Span<const Barrier>(&rdBarrier, 1u)).IsOk(), "td021_mr_record_barrier");
+        // Render pass binds BindGroup referencing B[0, 64) and B[512, 576) (without Draw, hitting ReferencedHandles BindGroup path).
+        RenderPassColorAttachment colorAtt{};
+        colorAtt.view = rtvRes.Value();
+        colorAtt.loadOp = LoadOp::Clear;
+        colorAtt.storeOp = StoreOp::Store;
+        RenderPassDesc rp{};
+        rp.colorAttachments = Span<const RenderPassColorAttachment>(&colorAtt, 1u);
+        check(encMr.BeginRenderPass(rp).IsOk(), "td021_mr_begin_rp");
+        check(encMr.SetBindGroup(0u, bgRes.Value()).IsOk(), "td021_mr_set_bg");
+        check(encMr.EndRenderPass().IsOk(), "td021_mr_end_rp");
+        auto cbMrRes = encMr.Finish();
+        check(cbMrRes.IsOk(), "td021_mr_finish");
+        auto tokMrRes = dev.Submit(cbMrRes.Value());
+        check(tokMrRes.IsOk(), "td021_mr_submit");
+        const u64 subMr = tokMrRes.Value().value;
+
+        BufferSyncTracker mrTracker{};
+        TrackedBufferMeta mrMetas[2]{{bufA.value, 0u, false, {}}, {bufB.value, 0u, false, {}}};
+        TrackCommandBuffer(mrTracker, dev, cbMrRes.Value(), subMr, completed, mrMetas, 2u);
+
+        check(mrTracker.QueryWrite(bufB.value, 0u, 64u, 1024u, 64u, mrMetas[1].overflowSubmit, mrMetas[1].overflowWrite,
+                                   completed)
+                      .requiredSubmit == subMr,
+              "td021_mr_range0_waits");
+        check(mrTracker.QueryWrite(bufB.value, 256u, 64u, 1024u, 64u, mrMetas[1].overflowSubmit,
+                                   mrMetas[1].overflowWrite, completed)
+                      .requiredSubmit == subMr,
+              "td021_mr_barrier_range256_waits");
+        check(mrTracker.QueryWrite(bufB.value, 512u, 64u, 1024u, 64u, mrMetas[1].overflowSubmit,
+                                   mrMetas[1].overflowWrite, completed)
+                      .requiredSubmit == subMr,
+              "td021_mr_bindgroup_range512_waits");
+        check(mrTracker.QueryWrite(bufB.value, 128u, 64u, 1024u, 64u, mrMetas[1].overflowSubmit,
+                                   mrMetas[1].overflowWrite, completed)
+                      .requiredSubmit == 0u,
+              "td021_mr_disjoint_range128_zero_wait");
+
+        dev.CompleteSubmissionsUpTo(subMr);
+        (void)dev.DestroyTextureView(rtvRes.Value());
+        (void)dev.DestroyTexture(rtRes.Value());
+        (void)dev.DestroyBindGroup(bgRes.Value());
+        (void)dev.DestroyBindGroupLayout(bglRes.Value());
+    }
+
+    // 11. ForgetBuffer clears destroyed buffer's entries cleanly.
+    tracker.ForgetBuffer(bufC.value);
+    check(tracker.QueryWrite(bufC.value, 640u, 64u, 1024u, 64u, 0u, false, completed).requiredSubmit == 0u,
+          "td021_forget_destroyed_buffer");
+
+    // 11. 1,000-frame double-buffered & ring-upload comparison: global wait vs TD-021 per-resource sync.
+    BufferSyncTracker bench{};
+    u64 ov0 = 0u;
+    u64 ov1 = 0u;
+    u64 ovRing = 0u;
+    bool ow0 = false;
+    bool ow1 = false;
+    bool owRing = false;
+    constexpr u64 kBuf0 = 0x1001u;
+    constexpr u64 kBuf1 = 0x1002u;
+    constexpr u64 kRing = 0x1003u;
+    u64 lastSub = 0u;
+    u64 doneSub = 0u;
+    u32 globalIdleWaits = 0u;
+    u32 td021IdleWaits = 0u;
+    u32 td021RingDisjointWaits = 0u;
+    u32 td021HazardCaughtWaits = 0u;
+    constexpr u32 kBenchFrames = 1000u;
+    for (u32 f = 0; f < kBenchFrames; ++f) {
+        // Double-buffered pipeline (kFrames = 2): frame f-2 has completed while frame f-1 (lastSub)
+        // is still executing on the GPU.
+        if (lastSub >= 2u) {
+            doneSub = lastSub - 1u;
+            bench.Prune(doneSub);
+        }
+        const u64 writeBuf = (f & 1u) == 0u ? kBuf0 : kBuf1;
+        const u64 inFlightBuf = (f & 1u) == 0u ? kBuf1 : kBuf0;
+        u64& writeOv = (f & 1u) == 0u ? ov0 : ov1;
+        bool& writeOw = (f & 1u) == 0u ? ow0 : ow1;
+        const u64 inFlightOv = (f & 1u) == 0u ? ov1 : ov0;
+        const bool inFlightOw = (f & 1u) == 0u ? ow1 : ow0;
+        const u64 writeRingOff = (f & 1u) == 0u ? 0u : 2048u;
+
+        // GPU is still busy with frame f-1 (lastSub > doneSub) while CPU writes the idle buffer
+        // and the disjoint half of the shared ring buffer.
+        if (lastSub > doneSub) {
+            ++globalIdleWaits;
+            if (bench.QueryWrite(writeBuf, 0u, 256u, 4096u, 64u, writeOv, writeOw, doneSub).requiredSubmit > doneSub) {
+                ++td021IdleWaits;
+            }
+            if (bench.QueryWrite(kRing, writeRingOff, 256u, 4096u, 64u, ovRing, owRing, doneSub).requiredSubmit >
+                doneSub) {
+                ++td021RingDisjointWaits;
+            }
+            // Intentional overlapping hazard probe on inFlightBuf (still read by frame f-1):
+            if (bench.QueryWrite(inFlightBuf, 64u, 64u, 4096u, 64u, inFlightOv, inFlightOw, doneSub).requiredSubmit ==
+                lastSub) {
+                ++td021HazardCaughtWaits;
+            }
+        }
+        ++lastSub;
+        bench.RecordRange(writeBuf, 0u, 256u, lastSub, false, writeOv, writeOw, doneSub);
+        bench.RecordRange(kRing, writeRingOff, 256u, lastSub, false, ovRing, owRing, doneSub);
+    }
+    check(globalIdleWaits == kBenchFrames - 1u, "td021_bench_global_stalls_every_frame");
+    check(td021IdleWaits == 0u, "td021_bench_idle_zero_stalls");
+    check(td021RingDisjointWaits == 0u, "td021_bench_ring_disjoint_zero_stalls");
+    check(td021HazardCaughtWaits == kBenchFrames - 1u, "td021_bench_all_hazards_caught");
+
+    printf("TD021_BUFFER_SYNC frames=%u global_idle_waits=%u td021_idle_waits=%u td021_ring_disjoint_waits=%u "
+           "td021_hazards_caught=%u\n",
+           kBenchFrames, globalIdleWaits, td021IdleWaits, td021RingDisjointWaits, td021HazardCaughtWaits);
+
+    dev.CompleteAllSubmissions();
+    (void)dev.WaitIdle();
+    (void)dev.DestroyTexture(texRes.Value());
+    (void)dev.DestroyBuffer(bufA);
+    (void)dev.DestroyBuffer(bufB);
+    (void)dev.DestroyBuffer(bufC);
+}
+
+} // namespace nova::td021_test

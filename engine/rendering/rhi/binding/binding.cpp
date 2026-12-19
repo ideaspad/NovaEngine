@@ -52,64 +52,52 @@ Result<void> ValidateAndNormalizeBindGroupLayout(const BindGroupLayoutDesc& desc
                                                  String* outDiagnostic) noexcept {
     if (desc.group >= limits.maxBindGroups) {
         SetDiagnostic(outDiagnostic, out.entries.GetAllocator(), "bind group index exceeds maxBindGroups");
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindGroupLayout"),
-                                           StringView("bind group index exceeds maxBindGroups"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindGroupLayout", "bind group index exceeds maxBindGroups", 1));
     }
     if (desc.entries.Size() > limits.maxBindingsPerBindGroup) {
         SetDiagnostic(outDiagnostic, out.entries.GetAllocator(),
                       "bind group layout entry count exceeds maxBindingsPerBindGroup");
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindGroupLayout"),
-                                           StringView("too many bind group layout entries"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindGroupLayout", "too many bind group layout entries", 2));
     }
     const ShaderStage validVisibility = VisibilityMask();
     for (size_t i = 0; i < desc.entries.Size(); ++i) {
         const BindingLayoutEntry& entry = desc.entries[i];
         if (entry.binding >= limits.maxBindingsPerBindGroup) {
             SetDiagnostic(outDiagnostic, out.entries.GetAllocator(), "binding index exceeds maxBindingsPerBindGroup");
-            return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BindGroupLayout"),
-                                               StringView("binding index exceeds device limit"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BindGroupLayout", "binding index exceeds device limit", static_cast<u32>(i + 1)));
         }
         if (!IsValidBindingType(entry.type)) {
             SetDiagnostic(outDiagnostic, out.entries.GetAllocator(), "unknown binding type");
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.BindGroupLayout"),
-                                               StringView("unknown binding type"), static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.BindGroupLayout", "unknown binding type", static_cast<u32>(i + 1)));
         }
         if (entry.count == 0 || entry.visibility == ShaderStage::None ||
             (static_cast<u32>(entry.visibility) & ~static_cast<u32>(validVisibility)) != 0) {
             SetDiagnostic(outDiagnostic, out.entries.GetAllocator(), "invalid binding visibility or count");
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindGroupLayout"),
-                                               StringView("invalid visibility or array count"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindGroupLayout", "invalid visibility or array count", static_cast<u32>(i + 1)));
         }
         if ((entry.type == BindingType::StorageBuffer || entry.type == BindingType::ReadOnlyStorageBuffer ||
              entry.type == BindingType::StorageTexture) &&
             limits.maxStorageBufferBindingSize == 0 &&
             entry.type != BindingType::StorageTexture) {
             SetDiagnostic(outDiagnostic, out.entries.GetAllocator(), "storage buffer bindings are unsupported by limits");
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.BindGroupLayout"),
-                                               StringView("storage buffer binding unsupported"), static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.BindGroupLayout", "storage buffer binding unsupported", static_cast<u32>(i + 1)));
         }
         for (size_t j = 0; j < i; ++j) {
             if (desc.entries[j].binding == entry.binding) {
                 SetDiagnostic(outDiagnostic, out.entries.GetAllocator(), "duplicate binding slot");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindGroupLayout"),
-                                                   StringView("duplicate binding slot in bind group layout"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BindGroupLayout", "duplicate binding slot in bind group layout", static_cast<u32>(i + 1)));
             }
         }
     }
     Array<BindingLayoutEntry> sorted(out.entries.GetAllocator());
     if (!sorted.Reserve(desc.entries.Size())) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.BindGroupLayout"),
-                                           StringView("layout entry allocation failed"), 0});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BindGroupLayout", "layout entry allocation failed", 0));
     }
     for (size_t i = 0; i < desc.entries.Size(); ++i) {
         BindingLayoutEntry entry = desc.entries[i];
         size_t pos = sorted.Size();
         if (!sorted.TryPushBack(entry)) {
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.BindGroupLayout"),
-                                               StringView("layout entry allocation failed"), 0});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BindGroupLayout", "layout entry allocation failed", 0));
         }
         while (pos > 0 && sorted.TryGet(pos - 1)->binding > entry.binding) {
             *sorted.TryGet(pos) = *sorted.TryGet(pos - 1);
@@ -130,8 +118,7 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
                                       BackendBindingRemap& out, String* outDiagnostic) noexcept {
     Array<RemapBinding> remapped(out.bindings.GetAllocator());
     if (!remapped.Reserve(layout.entries.Size())) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.BindingRemap"),
-                                           StringView("remap allocation failed"), 0});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BindingRemap", "remap allocation failed", 0));
     }
     u32 textureUnit = 0;
     u32 uniformBlock = 0;
@@ -163,8 +150,7 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
             u32* stageUse = entry.type == BindingType::Sampler ? stageSamplerUse : stageTextureUse;
             if (entry.count > 65535u || textureUnit > 65535u - units) {
                 SetDiagnostic(outDiagnostic, out.bindings.GetAllocator(), "texture unit overflow");
-                return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BindingRemap"),
-                                                   StringView("texture unit overflow"), static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BindingRemap", "texture unit overflow", static_cast<u32>(i + 1)));
             }
             for (u32 stage = 0; stage < 3; ++stage) {
                 const ShaderStage stageBit = static_cast<ShaderStage>(1u << stage);
@@ -172,9 +158,7 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
                     if (units > limits.maxSampledTexturesPerShaderStage - stageUse[stage]) {
                         SetDiagnostic(outDiagnostic, out.bindings.GetAllocator(),
                                       "sampled texture units exceed per-stage limit");
-                        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BindingRemap"),
-                                                           StringView("per-stage texture unit limit exceeded"),
-                                                           static_cast<u32>(i + 1)});
+                        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BindingRemap", "per-stage texture unit limit exceeded", static_cast<u32>(i + 1)));
                     }
                     stageUse[stage] += units;
                 }
@@ -182,8 +166,7 @@ Result<void> BuildBackendBindingRemap(const NormalizedBindGroupLayoutDesc& layou
             textureUnit += units;
         }
         if (!remapped.TryPushBack(remap)) {
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.BindingRemap"),
-                                               StringView("remap push failed"), 0});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BindingRemap", "remap push failed", 0));
         }
     }
     out.layoutHash = layout.hash;
@@ -204,13 +187,11 @@ Result<void> ValidateBackendBindingRemap(const BackendBindingRemap& remap,
                                          String* outDiagnostic) noexcept {
     if (remap.layoutHash == 0 || remap.layoutHash != layout.hash) {
         SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "immutable layout hash mismatch");
-        return Result<void>::Failure(Error{ErrorCode::VersionMismatch, StringView("RHI.BindingRemap"),
-                                           StringView("remap layout hash does not match layout"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::VersionMismatch, "RHI.BindingRemap", "remap layout hash does not match layout", 1));
     }
     if (remap.group != layout.group || remap.bindings.Size() != layout.entries.Size()) {
         SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "remap does not match layout entries");
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindingRemap"),
-                                           StringView("remap group or entry count mismatch"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindingRemap", "remap group or entry count mismatch", 2));
     }
     for (size_t i = 0; i < remap.bindings.Size(); ++i) {
         const RemapBinding* binding = remap.bindings.TryGet(i);
@@ -224,25 +205,19 @@ Result<void> ValidateBackendBindingRemap(const BackendBindingRemap& remap,
             if (entry->type != binding->type || entry->visibility != binding->visibility ||
                 entry->count != binding->count) {
                 SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "binding type mismatch in remap");
-                return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindingRemap"),
-                                                   StringView("binding type or visibility mismatch"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindingRemap", "binding type or visibility mismatch", static_cast<u32>(i + 1)));
             }
             break;
         }
         if (!found) {
             SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "remap binding not present in layout");
-            return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.BindingRemap"),
-                                               StringView("remap binding missing from layout"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.BindingRemap", "remap binding missing from layout", static_cast<u32>(i + 1)));
         }
         for (size_t j = 0; j < i; ++j) {
             const RemapBinding* previous = remap.bindings.TryGet(j);
             if (previous->flattenedSlot == binding->flattenedSlot) {
                 SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "flattened remap slot conflict");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
-                                                   StringView("flattened remap slot conflict"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BindingRemap", "flattened remap slot conflict", static_cast<u32>(i + 1)));
             }
             if (binding->usesTextureUnit && previous->usesTextureUnit && binding->type == previous->type) {
                 const u64 aStart = binding->textureUnit;
@@ -251,9 +226,7 @@ Result<void> ValidateBackendBindingRemap(const BackendBindingRemap& remap,
                 const u64 bEnd = bStart + (previous->count == 0 ? 1u : previous->count);
                 if (aStart < bEnd && bStart < aEnd) {
                     SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "texture unit slot conflict");
-                    return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
-                                                       StringView("texture unit slot conflict"),
-                                                       static_cast<u32>(i + 1)});
+                    return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BindingRemap", "texture unit slot conflict", static_cast<u32>(i + 1)));
                 }
             }
             if (!binding->usesTextureUnit && !previous->usesTextureUnit &&
@@ -264,9 +237,7 @@ Result<void> ValidateBackendBindingRemap(const BackendBindingRemap& remap,
                 const u64 bEnd = bStart + (previous->count == 0 ? 1u : previous->count);
                 if (aStart < bEnd && bStart < aEnd) {
                     SetDiagnostic(outDiagnostic, remap.bindings.GetAllocator(), "uniform block remap conflict");
-                    return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindingRemap"),
-                                                       StringView("uniform block remap conflict"),
-                                                       static_cast<u32>(i + 1)});
+                    return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BindingRemap", "uniform block remap conflict", static_cast<u32>(i + 1)));
                 }
             }
         }
@@ -278,27 +249,23 @@ Result<void> NormalizeBindGroupDesc(const BindGroupDesc& desc, const NormalizedB
                                     const Limits& limits, Array<NormalizedBindGroupEntry>& outEntries,
                                     String* outDiagnostic) noexcept {
     if (desc.layout.value == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidHandle, StringView("RHI.BindGroup"),
-                                           StringView("bind group layout handle is invalid"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "RHI.BindGroup", "bind group layout handle is invalid", 1));
     }
     if (desc.entries.Size() != layout.entries.Size()) {
         SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "bind group entry count does not match layout");
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindGroup"),
-                                           StringView("missing or extra bind group entries"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindGroup", "missing or extra bind group entries", 2));
     }
     Array<NormalizedBindGroupEntry> normalized(outEntries.GetAllocator());
     if (!normalized.Reserve(layout.entries.Size())) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.BindGroup"), StringView("entry allocation failed"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BindGroup", "entry allocation failed", 0));
     }
     for (size_t i = 0; i < desc.entries.Size(); ++i) {
         const BindGroupEntry& entry = desc.entries[i];
         for (size_t j = 0; j < i; ++j) {
             if (desc.entries[j].binding == entry.binding) {
                 SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "duplicate bind group entry binding");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.BindGroup"),
-                                                   StringView("duplicate bind group entry"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BindGroup", "duplicate bind group entry", static_cast<u32>(i + 1)));
             }
         }
         const BindingLayoutEntry* layoutEntry = nullptr;
@@ -310,9 +277,7 @@ Result<void> NormalizeBindGroupDesc(const BindGroupDesc& desc, const NormalizedB
         }
         if (layoutEntry == nullptr) {
             SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "bind group entry has no layout slot");
-            return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.BindGroup"),
-                                               StringView("bind group entry not declared by layout"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.BindGroup", "bind group entry not declared by layout", static_cast<u32>(i + 1)));
         }
         bool kindMatches = false;
         switch (layoutEntry->type) {
@@ -331,15 +296,11 @@ Result<void> NormalizeBindGroupDesc(const BindGroupDesc& desc, const NormalizedB
         }
         if (!kindMatches) {
             SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "binding type mismatch");
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.BindGroup"),
-                                               StringView("binding type mismatch between resource and layout"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BindGroup", "binding type mismatch between resource and layout", static_cast<u32>(i + 1)));
         }
         if (entry.resource.handle == 0) {
             SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "bind group resource handle is invalid");
-            return Result<void>::Failure(Error{ErrorCode::InvalidHandle, StringView("RHI.BindGroup"),
-                                               StringView("bind group resource handle is invalid"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "RHI.BindGroup", "bind group resource handle is invalid", static_cast<u32>(i + 1)));
         }
         if (layoutEntry->type == BindingType::UniformBuffer ||
             layoutEntry->type == BindingType::StorageBuffer ||
@@ -350,25 +311,20 @@ Result<void> NormalizeBindGroupDesc(const BindGroupDesc& desc, const NormalizedB
                 (entry.resource.size != UINT64_MAX &&
                  (entry.resource.size > maxSize || entry.resource.offset > maxSize - entry.resource.size))) {
                 SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "buffer binding range exceeds limit");
-                return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.BindGroup"),
-                                                   StringView("buffer binding range exceeds device limit"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BindGroup", "buffer binding range exceeds device limit", static_cast<u32>(i + 1)));
             }
             if (layoutEntry->type == BindingType::UniformBuffer &&
                 (limits.minUniformBufferOffsetAlignment == 0 ||
                  (entry.resource.offset % limits.minUniformBufferOffsetAlignment) != 0)) {
                 SetDiagnostic(outDiagnostic, outEntries.GetAllocator(), "uniform binding offset misaligned");
-                return Result<void>::Failure(Error{ErrorCode::InvalidAlignment, StringView("RHI.BindGroup"),
-                                                   StringView("uniform buffer binding offset misaligned"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidAlignment, "RHI.BindGroup", "uniform buffer binding offset misaligned", static_cast<u32>(i + 1)));
             }
         }
         NormalizedBindGroupEntry normalizedEntry;
         normalizedEntry.binding = entry.binding;
         normalizedEntry.resource = entry.resource;
         if (!normalized.TryPushBack(normalizedEntry)) {
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.BindGroup"),
-                                               StringView("entry push failed"), 0});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BindGroup", "entry push failed", 0));
         }
     }
     outEntries = std::move(normalized);

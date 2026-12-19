@@ -289,6 +289,7 @@ struct OwnedPipelineProgramDesc {
     u32 version = 0;
     BackendType targetBackend = BackendType::Auto;
     PipelineOutputOrientation outputOrientation = PipelineOutputOrientation::Direct;
+    u64 contentHash = 0;
     Digest256 vertexPayloadDigest{};
     Digest256 fragmentPayloadDigest{};
     Digest256 mappingDigest{};

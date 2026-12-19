@@ -781,12 +781,17 @@ def validate_fixed_state(
         slot = validate_u32(buf[0], f"{field}.vertexLayout.buffers[{idx}][0]", error_code="shader_schema")
         stride = validate_u32(buf[1], f"{field}.vertexLayout.buffers[{idx}][1]", error_code="shader_schema")
         _check_bool(buf[2], f"{field}.vertexLayout.buffers[{idx}][2]", code="shader_schema")
-        if slot >= 8 or stride == 0:
+        if slot >= 8 or stride == 0 or stride > 4096 or (stride % 4) != 0:
             raise PackageError("shader_pipeline", f"invalid vertex buffer slot/stride {buf!r}", field=f"{field}.vertexLayout.buffers[{idx}]")
         buf_strides[slot] = stride
     _check_strictly_sorted(buffers, lambda b: b[0], f"{field}.vertexLayout.buffers", code="shader_schema")
 
     attr_by_loc: dict[int, tuple[str, int]] = {}
+    slot_ranges: dict[int, list[tuple[int, int, int]]] = {}
+    _fmt_align = {
+        "Float32": 4, "Float32x2": 4, "Float32x3": 4, "Float32x4": 4,
+        "Uint32": 4, "Uint16x2": 2, "Uint16x4": 2, "Unorm8x4": 4, "Uint8x4": 4,
+    }
     for idx, attr in enumerate(attributes):
         if not isinstance(attr, list) or len(attr) != 4:
             raise PackageError("shader_schema", f"invalid vertex attribute tuple at {field}.vertexLayout.attributes[{idx}]", field=f"{field}.vertexLayout.attributes[{idx}]")
@@ -799,14 +804,37 @@ def validate_fixed_state(
         if slot not in buf_strides:
             raise PackageError("shader_pipeline", f"vertex attribute references undeclared buffer slot {slot}", field=f"{field}.vertexLayout.attributes[{idx}]")
         exp_scalar, comps, byte_size = VERTEX_FORMATS[fmt]
+        if (offset % _fmt_align[fmt]) != 0:
+            raise PackageError(
+                "shader_pipeline",
+                f"vertex attribute location {loc} offset {offset} is not aligned for {fmt}",
+                field=f"{field}.vertexLayout.attributes[{idx}]",
+            )
         if offset + byte_size > buf_strides[slot]:
             raise PackageError(
                 "shader_pipeline",
                 f"vertex attribute location {loc} range [{offset},{offset + byte_size}) exceeds buffer {slot} stride {buf_strides[slot]}",
                 field=f"{field}.vertexLayout.attributes[{idx}]",
             )
+        for prev_start, prev_end, prev_loc in slot_ranges.get(slot, ()):
+            if not (offset + byte_size <= prev_start or prev_end <= offset):
+                raise PackageError(
+                    "shader_pipeline",
+                    f"vertex attribute location {loc} [{offset},{offset + byte_size}) overlaps location {prev_loc} "
+                    f"[{prev_start},{prev_end}) in buffer slot {slot}",
+                    field=f"{field}.vertexLayout.attributes[{idx}]",
+                )
+        slot_ranges.setdefault(slot, []).append((offset, offset + byte_size, loc))
         attr_by_loc[loc] = (exp_scalar, comps)
     _check_strictly_sorted(attributes, lambda a: a[0], f"{field}.vertexLayout.attributes", code="shader_schema")
+
+    unused_slots = sorted(set(buf_strides) - set(slot_ranges))
+    if unused_slots:
+        raise PackageError(
+            "shader_pipeline",
+            f"unused vertex buffer slot(s) declared without attributes: {unused_slots}",
+            field=f"{field}.vertexLayout.buffers",
+        )
 
     if vs_inputs is not None:
         expected_locs = {inp[0]: (inp[1], inp[2]) for inp in vs_inputs}
@@ -840,6 +868,8 @@ def validate_fixed_state(
     se = _check_bool(ds[3], f"{field}.depthStencil[3]", code="shader_schema")
     if ds[0] == "Undefined" and (dw or ds[2] != "Always" or se):
         raise PackageError("shader_pipeline", "Undefined depthStencil must be ['Undefined', false, 'Always', false]", field=f"{field}.depthStencil")
+    if se and ds[0] != "D24UnormS8Uint":
+        raise PackageError("shader_pipeline", "stencilEnabled requires depthStencil format 'D24UnormS8Uint'", field=f"{field}.depthStencil")
 
     targets = state["colorTargets"]
     if not isinstance(targets, list) or not targets or len(targets) > 4:

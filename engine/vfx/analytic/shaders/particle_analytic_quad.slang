@@ -1,0 +1,30 @@
+// P17 Analytic GPU Particle Quad Shader (indexed unit quad +/-0.5 in slot 0 + 64 B birth stream in slot 1).
+#include "particle_analytic_common.slang"
+
+AnalyticVertexOutput vertexMain(
+    float2 localPos : TEXCOORD0,
+    float4 vertexColor : TEXCOORD1,
+    float2 uv : TEXCOORD2,
+    float4 posVel : TEXCOORD3,
+    float4 sizeRot : TEXCOORD4,
+    float4 lifeDepthOrbit : TEXCOORD5,
+    uint birthStepLo : TEXCOORD6,
+    uint birthSeqLo : TEXCOORD7,
+    uint birthSeqHi : TEXCOORD8,
+    uint initialColorRGBA : TEXCOORD9)
+{
+    return EvaluateAnalyticVertexCommon(
+        localPos, vertexColor, uv, posVel, sizeRot, lifeDepthOrbit,
+        birthStepLo, birthSeqLo, birthSeqHi, initialColorRGBA);
+}
+
+float4 fragmentMain(AnalyticVertexOutput i) : SV_Target
+{
+    float4 texel = srcTex.SampleLevel(srcSamp, i.uv, 0.0);
+    return i.color * texel;
+}
+
+float4 diagnosticFragmentMain(AnalyticVertexOutput i) : SV_Target
+{
+    return EncodeDiagnosticCenterRGBA8(i.simCenter);
+}

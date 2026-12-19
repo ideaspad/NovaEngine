@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/catalog_two_textures_v1",
+  "purpose": "Canonical 200-byte NPAC v1 binary vector with two 1x1 NRG1 textures (asset-catalog.md §5, V09 GUID non-collapse check).",
+  "header": {
+    "magic": "NPAC",
+    "major": 1,
+    "minor": 0,
+    "featureFlags": 0,
+    "recordCount": 2,
+    "edgeCount": 0,
+    "rootCount": 2,
+    "reserved0": 0,
+    "reserved1": 0,
+    "headerHex": "4e50414301000000000000000200000000000000020000000000000000000000"
+  },
+  "records": [
+    {
+      "index": 0,
+      "label": "red_1x1_nrg1",
+      "guidHex": "0020000000000000",
+      "guidU64": 9007199254740992,
+      "jsWords": [2097152, 0],
+      "variant": 0,
+      "kind": 1,
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "payloadOffset": 0,
+      "payloadBytes": 12,
+      "edgeStart": 0,
+      "edgeCount": 0,
+      "reserved": 0,
+      "payloadHex": "4e52473101000100ff0000ff",
+      "expectedPayloadSha256": "09a24d75b62b40d60002e22bbdde901065ddf2e6c27b4a127d01762a0d4832bb"
+    },
+    {
+      "index": 1,
+      "label": "green_1x1_nrg1",
+      "guidHex": "0020000000000001",
+      "guidU64": 9007199254740993,
+      "jsWords": [2097152, 1],
+      "variant": 0,
+      "kind": 1,
+      "bodyVersion": 1,
+      "contentVersion": 1,
+      "payloadOffset": 12,
+      "payloadBytes": 12,
+      "edgeStart": 0,
+      "edgeCount": 0,
+      "reserved": 0,
+      "payloadHex": "4e5247310100010000ff00ff",
+      "expectedPayloadSha256": "108708a5ae37759eb602f44816c29c679fc430816b6b3cb67d9929de38a1c4d7"
+    }
+  ],
+  "edges": [],
+  "roots": [0, 1],
+  "expectedCatalogByteLength": 200,
+  "expectedCatalogSha256": "78eab86d7b1ea87256eecbfa020ccb7c06aa161ab1cecbe699ca88d63662dca4",
+  "jsNumberCollisionCheck": {
+    "guid0EqualsGuid1InIeee754Double": true,
+    "bridgeMustRejectJsNumberGuid": true
+  }
+}

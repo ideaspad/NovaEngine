@@ -28,14 +28,25 @@
 #include "kernel.hpp"
 #include "localization.hpp"
 #include "math/pcg32.hpp"
+#include "presentation/assembly/runtime_presentation_bridge.hpp"
+#include "presentation/presentation_scene.hpp"
+#include "presentation_catalog.hpp"
+#include "presentation_time.hpp"
+#include "quality_controller.hpp"
+#include "sprite_binding_cache.hpp"
+#include "sprite_extractor.hpp"
+#include "targets.hpp"
+#include "tween.hpp"
 #include "vfx.hpp"
 #include "vfx_canvas_output.hpp"
+#include "vfx_cpu_runtime.hpp"
 #include "vfx_data_loader.hpp"
 #include "world/world.hpp"
 #include "world/world_sync.hpp"
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
 #include "ui.hpp"
+#include "ui_presentation_rmlui_host.hpp"
 #include "ui_window_stack.hpp"
 #endif
 
@@ -56,7 +67,7 @@ inline constexpr const char* kDefaultInternalBuildId = "nova-r2d-dev";
 inline constexpr uint32_t kMaxStagedSceneOps = 1024u;
 inline constexpr uint32_t kMaxStagedUiOps = 256u;
 inline constexpr uint32_t kMaxStagedVfxEvents = 64u;
-inline constexpr uint32_t kMaxBufferedUiActions = 32u;
+inline constexpr uint32_t kMaxBufferedUiActions = kScriptMaxUiEventsPerStep;
 
 [[nodiscard]] inline Error MakeRuntimeError(ErrorCode code, const char* message, uint32_t position = 0u) noexcept {
     return Error{code, StringView("Runtime2D.App"), StringView(message), position};
@@ -442,6 +453,32 @@ struct StagedUiOp {
     UiLayerMode layerMode = UiLayerMode::Overlay;
 };
 
+struct PreparedUiOpEntry {
+    StagedUiOp op{};
+    bool hasPreparedTicket = false;
+    bool skipOnCommit = false;
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    ui::UiWindowPrepareTicket prepareTicket{};
+#endif
+};
+
+struct StagedUiTransaction {
+    Array<PreparedUiOpEntry> entries;
+    bool active = false;
+
+    StagedUiTransaction() noexcept = default;
+    explicit StagedUiTransaction(AllocatorContext alloc) noexcept : entries(alloc) {}
+
+    void ClearState() noexcept {
+        entries.Clear();
+        active = false;
+    }
+    void Release() noexcept {
+        entries.Reset();
+        active = false;
+    }
+};
+
 struct StagedScriptUiActionRecord {
     uint64_t sequence = 0u;
     char windowId[64]{};
@@ -466,14 +503,20 @@ public:
           m_sceneOps(alloc),
           m_uiOps(alloc),
           m_vfxEvents(alloc),
+          m_presentationCmds(alloc),
           m_entityCache(alloc),
-          m_uiActionRecords(alloc) {}
+          m_uiActionRecords(alloc),
+          m_preparedUiTx(alloc) {}
 
     [[nodiscard]] bool Reserve(uint32_t entityCapacity) noexcept {
         return m_sceneOps.Reserve(kMaxStagedSceneOps) && m_uiOps.Reserve(kMaxStagedUiOps) &&
                m_vfxEvents.Reserve(kMaxStagedVfxEvents) && m_entityCache.Reserve(entityCapacity) &&
-               m_uiActionRecords.Reserve(kMaxBufferedUiActions);
+               m_uiActionRecords.Reserve(kMaxBufferedUiActions) &&
+               m_preparedUiTx.entries.Reserve(kMaxStagedUiOps);
     }
+
+    [[nodiscard]] StagedUiTransaction& PreparedUiTx() noexcept { return m_preparedUiTx; }
+    [[nodiscard]] const StagedUiTransaction& PreparedUiTx() const noexcept { return m_preparedUiTx; }
 
     void Bind(Runtime2DAppImpl* owner, SceneWorld* targetScene, WorldMetaState* targetMeta,
               ScriptCallPhase phase, bool pausedUi = false) noexcept;
@@ -482,6 +525,12 @@ public:
     [[nodiscard]] Span<const StagedSceneOp> StagedSceneOps() const noexcept { return m_sceneOps.AsSpan(); }
     [[nodiscard]] Span<const StagedUiOp> StagedUiOps() const noexcept { return m_uiOps.AsSpan(); }
     [[nodiscard]] Span<const ScriptVfxEventRequest> StagedVfxEvents() const noexcept { return m_vfxEvents.AsSpan(); }
+    [[nodiscard]] Span<const ScriptPresentationCmd> StagedPresentationCommands() const noexcept {
+        return m_presentationCmds.AsSpan();
+    }
+    [[nodiscard]] const ScriptBatchBudgetTracker& PresentationBudgetTracker() const noexcept {
+        return m_presentationBudget;
+    }
     [[nodiscard]] bool HasCameraRequest() const noexcept { return m_hasCameraReq; }
     [[nodiscard]] ScriptCameraRequest CameraRequest() const noexcept { return m_cameraReq; }
     [[nodiscard]] bool HasLevelSwitchRequest() const noexcept { return m_hasLevelSwitch; }
@@ -566,6 +615,17 @@ public:
     [[nodiscard]] bool HasPendingLifecycleRequest() const noexcept override;
     [[nodiscard]] ScriptErrorLatch ErrorLatch() const noexcept override { return m_latch; }
 
+    // Group 6 (P21): Unified Presentation Ops, Receipts, First-Error & Generation
+    [[nodiscard]] Result<uint32_t> StagePresentationCommand(const ScriptPresentationCmd& cmd) noexcept override;
+    [[nodiscard]] Result<nova::presentation::contract::CommandReceipt> QueryPresentationReceipt(
+        uint64_t requestId) const noexcept override;
+    [[nodiscard]] Result<void> AcknowledgePresentationReceipt(uint64_t requestId) noexcept override;
+    [[nodiscard]] nova::presentation::contract::FirstError FirstErrorRecord() const noexcept override;
+    void LatchFirstError(const nova::presentation::contract::FirstError& err) noexcept override;
+    [[nodiscard]] uint64_t ActiveProgramGeneration() const noexcept override;
+    [[nodiscard]] Result<void> ValidateTicketGeneration(
+        const nova::presentation::contract::AsyncTicket& ticket) const noexcept override;
+
 private:
     Error Latch(Error err) noexcept;
     [[nodiscard]] bool EnsureBound(Error& outErr) noexcept;
@@ -583,8 +643,11 @@ private:
     Array<StagedSceneOp> m_sceneOps;
     Array<StagedUiOp> m_uiOps;
     Array<ScriptVfxEventRequest> m_vfxEvents;
+    Array<ScriptPresentationCmd> m_presentationCmds;
+    ScriptBatchBudgetTracker m_presentationBudget{};
     Array<EntityHandle> m_entityCache;
     Array<StagedScriptUiActionRecord> m_uiActionRecords;
+    StagedUiTransaction m_preparedUiTx;
     ScriptCameraRequest m_cameraReq{};
     bool m_hasCameraReq = false;
     bool m_hasLevelSwitch = false;
@@ -609,6 +672,7 @@ struct CandidateWorldTransition {
     bool hasScriptBackup = false;
     ScriptFieldKV prevScriptFields[kMaxScriptFields]{};
     uint32_t prevScriptFieldCount = 0u;
+    StagedUiTransaction uiTx;
 
     void Reset() noexcept {
         active = false;
@@ -621,7 +685,206 @@ struct CandidateWorldTransition {
         scriptMutated = false;
         hasScriptBackup = false;
         prevScriptFieldCount = 0u;
+        uiTx.Release();
     }
+};
+
+struct LiveTweenPropertySlot {
+    bool occupied = false;
+    tween::PropertyBindingKey binding{};
+    tween::PropertyValue value{};
+};
+
+class LiveTweenPropertyBridge final : public tween::IPropertyBridge {
+public:
+    static constexpr size_t kMaxSlots = 64u;
+
+    void Reset() noexcept {
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            m_slots[i] = LiveTweenPropertySlot{};
+        }
+    }
+
+    [[nodiscard]] ErrorCode EnsureSlot(const tween::PropertyBindingKey& binding,
+                                       const tween::PropertyValue& initialValue) noexcept {
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            if (m_slots[i].occupied && m_slots[i].binding.target == binding.target &&
+                m_slots[i].binding.fieldId == binding.fieldId) {
+                return ErrorCode::Ok;
+            }
+        }
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            if (!m_slots[i].occupied) {
+                m_slots[i].occupied = true;
+                m_slots[i].binding = binding;
+                m_slots[i].value = initialValue;
+                return ErrorCode::Ok;
+            }
+        }
+        return ErrorCode::OutOfCapacity;
+    }
+
+    [[nodiscard]] ErrorCode ValidateTarget(const tween::PropertyBindingKey& binding) const noexcept override {
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            if (m_slots[i].occupied && m_slots[i].binding.target == binding.target &&
+                m_slots[i].binding.fieldId == binding.fieldId) {
+                return ErrorCode::Ok;
+            }
+        }
+        return ErrorCode::StaleLease;
+    }
+
+    [[nodiscard]] ErrorCode ReadAbsolute(const tween::PropertyBindingKey& binding,
+                                         tween::PropertyValue& outValue) const noexcept override {
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            if (m_slots[i].occupied && m_slots[i].binding.target == binding.target &&
+                m_slots[i].binding.fieldId == binding.fieldId) {
+                outValue = m_slots[i].value;
+                return ErrorCode::Ok;
+            }
+        }
+        return ErrorCode::NotFound;
+    }
+
+    [[nodiscard]] ErrorCode ApplyWrites(Span<const tween::PropertyWriteItem> writes) noexcept override {
+        for (size_t w = 0u; w < writes.Size(); ++w) {
+            bool found = false;
+            for (size_t i = 0u; i < kMaxSlots; ++i) {
+                if (m_slots[i].occupied && m_slots[i].binding.target == writes[w].binding.target &&
+                    m_slots[i].binding.fieldId == writes[w].binding.fieldId) {
+                    m_slots[i].value = writes[w].value;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return ErrorCode::StaleLease;
+            }
+        }
+        return ErrorCode::Ok;
+    }
+
+private:
+    FixedArray<LiveTweenPropertySlot, kMaxSlots> m_slots{};
+};
+
+struct LiveCpuVfxSlot {
+    bool active = false;
+    uint64_t assetGuid = 0u;
+    uint32_t localRef = 0u;
+    uint32_t playGeneration = 1u;
+    uint64_t instanceId = 0u;
+    bool worldScaled = true;
+    vfx::VfxCpuEffectInstance instance;
+
+    LiveCpuVfxSlot() noexcept = default;
+    ~LiveCpuVfxSlot() = default;
+    LiveCpuVfxSlot(const LiveCpuVfxSlot&) = delete;
+    LiveCpuVfxSlot& operator=(const LiveCpuVfxSlot&) = delete;
+    LiveCpuVfxSlot(LiveCpuVfxSlot&&) noexcept = default;
+    LiveCpuVfxSlot& operator=(LiveCpuVfxSlot&&) noexcept = default;
+};
+
+struct LiveOffscreenTargetRecord {
+    bool active = false;
+    ::nova::presentation::targets::LogicalTargetHandle handle{};
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    rhi::TextureHandle gpuTexture{};
+    uint64_t contentVersion = 0u;
+};
+
+struct LivePresentationBundle {
+    static constexpr size_t kMaxOffscreenTargets = 16u;
+    static constexpr size_t kMaxReceiptEntries = 64u;
+
+    AllocatorContext allocator{};
+    presentation::PresentationAssemblySession assemblySession{};
+    Unique<asset::PresentationCatalogMount> catalogMount;
+    presentation::MaterialPipelineRegistry materialRegistry{};
+    ::nova::presentation::time::WorldClockController clockController{};
+    scene::ComponentRegistry sceneComponentRegistry;
+    Unique<scene::PresentationScene> presentationScene;
+    tween::TweenEngine tweenEngine{};
+    LiveTweenPropertyBridge tweenPropertyBridge{};
+
+    Array<vfx::Nef1Plan> decodedNef1Plans;
+    Array<uint64_t> decodedNef1Guids;
+    Array<LiveCpuVfxSlot> activeCpuVfx;
+    vfx::VfxCpuExtractionOutput cpuVfxExtractScratch;
+
+    ::nova::presentation::targets::FenceCompletionState targetFences{1u};
+    ::nova::presentation::targets::RenderTexturePool renderTexturePool{};
+    FixedArray<LiveOffscreenTargetRecord, kMaxOffscreenTargets> offscreenTargets{};
+
+    ::nova::presentation::sprites::SpriteBindingCache spriteCache{};
+    Array<::nova::presentation::sprites::SpriteDrawRequest> activeSpriteDraws;
+    ::nova::presentation::sprites::SpriteFramePlan spritePlanScratch{};
+
+    ::nova::presentation::quality::QualityTierController qualityController{};
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    ui_presentation::UiPresentationBridge uiBridge{};
+    FixedArray<ui_presentation::DocumentTableIdentity, ui_presentation::kMaxDocuments> uiMountedDocs{};
+    FixedArray<bool, ui_presentation::kMaxDocuments> uiMountedDocActive{};
+    bool novaViewRegistered = false;
+#endif
+
+    Array<ScriptPresentationCmd> stagedStepCmds;
+    Array<presentation::StagedPresentationCommand> stagedAssemblyCmds;
+    FixedArray<nova::presentation::contract::CommandReceipt, kMaxReceiptEntries> receipts{};
+    FixedArray<bool, kMaxReceiptEntries> receiptActive{};
+    uint64_t nextRequestId = 1u;
+    uint64_t nextVfxInstanceId = 1u;
+    uint64_t nextPresentationFrameId = 1u;
+    uint64_t nextQualityFrameId = 1u;
+    uint32_t nextTweenScopeId = 1u;
+    uint32_t decodedSpriteMapCount = 0u;
+    uint32_t lastObservedDeviceGeneration = 0u;
+
+    uint64_t worldVisualAdvances = 0u;
+    uint64_t uiUnscaledAdvances = 0u;
+    uint64_t redrawSkippedAdvances = 0u;
+    uint64_t committedBatches = 0u;
+    uint64_t committedOps = 0u;
+    uint64_t rolledBackBatches = 0u;
+    uint64_t tweenStepsExecuted = 0u;
+    uint32_t lastExtractedVfxQuads = 0u;
+    uint32_t lastExtractedSpriteSegments = 0u;
+    uint32_t uiNovaViewRenderCallbacks = 0u;
+    uint32_t uiSlotDrawsLastFrame = 0u;
+    uint32_t uiStaleTicketsRejected = 0u;
+    uint32_t qualityEvaluatedWindows = 0u;
+    uint32_t qualityGpuUnavailableWindows = 0u;
+    double vfxStepRemainderSec = 0.0;
+
+    explicit LivePresentationBundle(AllocatorContext alloc) noexcept
+        : allocator(alloc),
+          sceneComponentRegistry(alloc),
+          decodedNef1Plans(alloc),
+          decodedNef1Guids(alloc),
+          activeCpuVfx(alloc),
+          cpuVfxExtractScratch{Array<vfx::VfxOutputExtractionView>(alloc), Array<vfx::VfxQuadInstanceCpu>(alloc),
+                               Array<vfx::VfxTrailPointCpu>(alloc), 1u, 0u},
+          activeSpriteDraws(alloc),
+          spritePlanScratch{::nova::presentation::sprites::ViewportExtractionDesc{},
+                            Array<::nova::presentation::sprites::SpriteDrawSegment>(alloc),
+                            Array<::nova::presentation::sprites::SpriteOrderedDrawRecord>(alloc),
+                            Array<render::Instance2D>(alloc), Array<render::Vertex2D>(alloc),
+                            Array<uint16_t>(alloc), Array<uint32_t>(alloc),
+                            ::nova::presentation::sprites::SpriteExtractionStats{}},
+          stagedStepCmds(alloc),
+          stagedAssemblyCmds(alloc) {}
+};
+
+struct LivePresentationRuntime {
+    Unique<LivePresentationBundle> bundle;
+    bool hostRegistered = false;
+
+    LivePresentationRuntime() noexcept = default;
+    ~LivePresentationRuntime() noexcept;
+    LivePresentationRuntime(const LivePresentationRuntime&) = delete;
+    LivePresentationRuntime& operator=(const LivePresentationRuntime&) = delete;
 };
 
 } // namespace nova::runtime2d::internal
@@ -852,6 +1115,7 @@ struct Runtime2DAppImpl {
     bool pendingUiRestart = false;
 
     internal::StagedScriptUiActionRecord scriptUiRecords[internal::kMaxBufferedUiActions]{};
+    internal::StagedScriptUiActionRecord stagedStepUiRecords[internal::kMaxBufferedUiActions]{};
     uint32_t pendingUiActionQueue[internal::kMaxBufferedUiActions]{};
     uint32_t pendingUiActionCount = 0u;
     uint32_t stagedStepUiActions[internal::kMaxBufferedUiActions]{};
@@ -985,6 +1249,9 @@ struct Runtime2DAppImpl {
     char lastFatalError[256]{};
     uint64_t worldStateHash = 0u;
 
+    // P23 Closeout Stream 1: lazily-allocated live presentation runtime (0 startup allocations for legacy callers).
+    internal::LivePresentationRuntime livePresentation;
+
     explicit Runtime2DAppImpl(AllocatorContext parentAlloc, void* clockCtx,
                               uint64_t (*clockFn)(void*) noexcept) noexcept;
     ~Runtime2DAppImpl() = default;
@@ -1044,6 +1311,12 @@ struct Runtime2DAppImpl {
     [[nodiscard]] Result<void> RestoreStepEntityBackup(SceneWorld& world) noexcept;
     [[nodiscard]] Result<void> ApplyStagedScriptOpsToScene(SceneWorld& world, internal::WorldMetaState& targetMeta,
                                                            const internal::ScriptWorldContextAdapter& ctx) noexcept;
+    [[nodiscard]] Result<void> PrepareStagedScriptUiOps(const internal::ScriptWorldContextAdapter& ctx,
+                                                        internal::WorldMetaState& targetMeta,
+                                                        internal::StagedUiTransaction& outTx) noexcept;
+    [[nodiscard]] Result<void> CommitStagedUiTransaction(internal::StagedUiTransaction& tx,
+                                                         internal::WorldMetaState& targetMeta) noexcept;
+    void CancelStagedUiTransaction(internal::StagedUiTransaction& tx) noexcept;
     [[nodiscard]] Result<void> ApplyStagedScriptUiOps(const internal::ScriptWorldContextAdapter& ctx,
                                                       internal::WorldMetaState& targetMeta) noexcept;
 
@@ -1088,6 +1361,21 @@ struct Runtime2DAppImpl {
     void FixedGatherInputs(float dt) noexcept;
     void FixedSimulate(float dt) noexcept;
     void StagePostUpdate(float dt) noexcept;
+
+    // P23 live presentation runtime hooks (implemented across runtime_app_ui_assets/sim/render.cpp)
+    void RegisterPresentationHost() noexcept;
+    void UnregisterPresentationHost() noexcept;
+    [[nodiscard]] Result<internal::LivePresentationBundle*> EnsureLivePresentationReady() noexcept;
+    void ShutdownLivePresentation(bool releaseGpuTextures) noexcept;
+    void OnLivePresentationDeviceLost(uint32_t oldGeneration) noexcept;
+    void OnLivePresentationDeviceRebound(uint32_t newGeneration, rhi::IDevice* activeDevice = nullptr) noexcept;
+    [[nodiscard]] Result<void> PreflightStagedPresentationCommands(
+        const internal::ScriptWorldContextAdapter& ctx) noexcept;
+    void CommitStagedPresentationCommands(uint64_t committedTick) noexcept;
+    void RollbackStagedPresentationCommands() noexcept;
+    void AdvanceLivePresentationFrame(const FrameTimeView& ft, bool worldPaused, bool hostBlocked) noexcept;
+    [[nodiscard]] Result<void> ExtractLivePresentationWorld(const camera::Camera2DSnapshot& visualCamera) noexcept;
+    void RecordLivePresentationFrameTelemetry(uint64_t extractDurationNs) noexcept;
 
     // Render & surface (runtime_app_render.cpp)
     [[nodiscard]] Result<void> ConfigureScreenAdapter() noexcept;

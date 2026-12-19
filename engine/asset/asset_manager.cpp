@@ -199,6 +199,23 @@ bool IsValidNat2(Span<const uint8_t> data, uint32_t limit) noexcept {
         if (tx + tw >= pw || ty + th >= ph) {
             return false;
         }
+        const uint32_t tx2 = tx + tw + 2u;
+        const uint32_t ty2 = ty + th + 2u;
+        for (uint32_t j = 0u; j < i; ++j) {
+            const uint8_t* oj = data.Data() + size_t(tileTableOff) + size_t(j) * 20u;
+            if (ReadU16Le(oj + 16u) != pageIdx) {
+                continue;
+            }
+            const uint32_t ox = ReadU16Le(oj + 8u);
+            const uint32_t ow = ReadU16Le(oj + 12u);
+            if (tx < ox + ow + 2u && ox < tx2) {
+                const uint32_t oy = ReadU16Le(oj + 10u);
+                const uint32_t oh = ReadU16Le(oj + 14u);
+                if (ty < oy + oh + 2u && oy < ty2) {
+                    return false;
+                }
+            }
+        }
         prevGuid = guid;
     }
     return true;

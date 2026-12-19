@@ -27,6 +27,25 @@ let public SCRIPT_UI_WIN_POP = 1
 let public SCRIPT_UI_WIN_CLOSE = 2
 let public SCRIPT_UI_WIN_POP_TO = 3
 
+let public SCRIPT_CLOCK_FIXED = 1
+let public SCRIPT_CLOCK_VISUAL = 2
+let public SCRIPT_CLOCK_UI = 3
+let public SCRIPT_CLOCK_INSTANCE = 4
+
+let public SCRIPT_TWEEN_PAUSE = 0
+let public SCRIPT_TWEEN_SEEK = 1
+let public SCRIPT_TWEEN_STOP = 2
+let public SCRIPT_TWEEN_COMPLETE = 3
+
+let public SCRIPT_RECEIPT_NONE = 0
+let public SCRIPT_RECEIPT_STAGED = 1
+let public SCRIPT_RECEIPT_PENDING = 2
+let public SCRIPT_RECEIPT_READY = 3
+let public SCRIPT_RECEIPT_FAILED = 4
+let public SCRIPT_RECEIPT_CANCELED = 5
+
+let kPresentationProtocolDigest = "9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3"
+
 // ============================================================================
 // Legacy Runtime2DStepCtx (retained during G13 -> G14 transition)
 // ============================================================================
@@ -359,6 +378,29 @@ struct WorldLifecycleCmd {
     pauseState : int
 }
 
+struct WorldPresentationCmd {
+    opcode : uint
+    flags : uint
+    targetLocalRef : uint
+    secondaryLocalRef : uint
+    auxLocalRef : uint
+    assetGuid : uint64
+    uuidHigh : uint64
+    uuidLow : uint64
+    keyA : uint64
+    keyB : uint64
+    valueBits : uint64
+    u32A : uint
+    u32B : uint
+    u32C : uint
+    i32A : int
+    f0 : float
+    f1 : float
+    f2 : float
+    f3 : float
+    f4 : float
+}
+
 struct Runtime2DWorldCtx {
     // Group 1: StepInfo + RNG + Keys + Actions + Pointers + UI Events
     worldKey : uint64
@@ -371,6 +413,8 @@ struct Runtime2DWorldCtx {
     viewportWidth : uint
     viewportHeight : uint
     dpr : float
+    programGeneration : uint64
+    protocolDigest : string
 
     rngState : uint64
     rngInc : uint64
@@ -384,7 +428,7 @@ struct Runtime2DWorldCtx {
     pointers : WorldPointerState[16]
     pointerCount : uint
 
-    uiEvents : WorldUiActionEvent[16]
+    uiEvents : WorldUiActionEvent[32]
     uiEventCount : uint
 
     // Group 2: Entity snapshots (step-start, up to 512 entities)
@@ -413,8 +457,28 @@ struct Runtime2DWorldCtx {
     cmdOverflow : int
     hasPendingLifecycle : int
     errorLatched : int
-    faultCode : uint // 0=Ok, 1=InvalidArgument, 2=OutOfRange, 3=NotFound, 4=InvalidState, 5=IncompatibleContent, 6=OutOfCapacity
+    faultCode : uint // Legacy mirror: 0=Ok, 1=InvalidArgument, 2=OutOfRange, 3=NotFound, 4=InvalidState, 5=IncompatibleContent, 6=OutOfCapacity
     faultMessage : string
+
+    // P21 First-Error Latch (immutable once latched; tail overflow cannot overwrite earlier errors)
+    firstErrorOpIndex : uint
+    firstErrorOpCode : uint
+    firstErrorCode : uint // ContractError 0..28
+    firstErrorStage : uint // ErrorStage 0..14
+    firstErrorRequired : uint
+    firstErrorAvailable : uint
+    firstErrorFieldId : uint64
+    createdLocalRefCount : uint
+    sceneOpCount : uint
+    uiOpCount : uint
+    vfxOpCount : uint
+
+    // P21 Presentation Receipt Snapshot & Ack Log
+    receiptIds : uint64[32]
+    receiptStatuses : int[32]
+    receiptCount : uint
+    receiptAcks : uint64[32]
+    receiptAckCount : uint
 
     spawns : WorldSpawnCmd[512]
     spawnCount : uint
@@ -425,7 +489,7 @@ struct Runtime2DWorldCtx {
     parents : WorldParentCmd[256]
     parentCount : uint
 
-    transforms : WorldTransformCmd[512]
+    transforms : WorldTransformCmd[1024]
     transformCount : uint
 
     props : WorldPropsCmd[512]
@@ -434,19 +498,19 @@ struct Runtime2DWorldCtx {
     sprites : WorldSpriteCmd[512]
     spriteCount : uint
 
-    cameras : WorldCameraCmd[16]
+    cameras : WorldCameraCmd[32]
     cameraCount : uint
 
     vfxEvents : WorldVfxCmd[64]
     vfxCount : uint
 
-    fieldWrites : WorldFieldWriteCmd[64]
+    fieldWrites : WorldFieldWriteCmd[1024]
     fieldWriteCount : uint
 
-    uiBinds : WorldUiBindCmd[64]
+    uiBinds : WorldUiBindCmd[256]
     uiBindCount : uint
 
-    uiWindows : WorldUiWindowCmd[16]
+    uiWindows : WorldUiWindowCmd[32]
     uiWindowCount : uint
 
     localeSwitches : string[8]
@@ -454,26 +518,148 @@ struct Runtime2DWorldCtx {
 
     lifecycleCmds : WorldLifecycleCmd[8]
     lifecycleCmdCount : uint
+
+    presCmds : WorldPresentationCmd[256]
+    presCmdCount : uint
+}
+
+def private is_finite_f32(v : float) : bool {
+    return (v - v) == 0.0f
+}
+
+def private is_finite_f64(v : double) : bool {
+    return (v - v) == 0.0lf
+}
+
+def private is_valid_scale2d(sx : float; sy : float) : bool {
+    return is_finite_f32(sx) && is_finite_f32(sy) && sx != 0.0f && sy != 0.0f
+}
+
+def private is_pos_finite(v : float) : bool {
+    return is_finite_f32(v) && v > 0.0f
+}
+
+def private is_nonneg_finite(v : float) : bool {
+    return is_finite_f32(v) && v >= 0.0f
+}
+
+def private contract_err_to_legacy_fault(contractErr : uint) : uint {
+    if (contractErr == 1u) { return 1u } // InvalidArgument
+    if (contractErr == 2u) { return 3u } // NotFound
+    if (contractErr == 4u) { return 6u } // OutOfCapacity
+    if (contractErr == 8u) { return 4u } // InvalidState
+    if (contractErr == 18u) { return 5u } // IncompatibleContent
+    return 4u
+}
+
+def private latch_first_error(var world : Runtime2DWorldCtx; contractErr : uint; stage : uint;
+                              opIndex : uint; opCode : uint; fieldId : uint64;
+                              reqCap : uint; availCap : uint; msg : string) {
+    if (world.errorLatched == 0) {
+        world.errorLatched = 1
+        world.faultCode = contract_err_to_legacy_fault(contractErr)
+        world.faultMessage = msg
+        world.firstErrorOpIndex = opIndex
+        world.firstErrorOpCode = opCode
+        world.firstErrorCode = contractErr
+        world.firstErrorStage = stage
+        world.firstErrorRequired = reqCap
+        world.firstErrorAvailable = availCap
+        world.firstErrorFieldId = fieldId
+    }
 }
 
 def private latch_world_fault(var world : Runtime2DWorldCtx; code : uint; msg : string) {
     if (world.errorLatched == 0) {
+        var contractErr = 8u
+        if (code == 1u || code == 2u) { contractErr = 1u }
+        elif (code == 3u) { contractErr = 2u }
+        elif (code == 4u) { contractErr = 8u }
+        elif (code == 5u) { contractErr = 18u }
+        elif (code == 6u) { contractErr = 4u }
         world.errorLatched = 1
         world.faultCode = code
         world.faultMessage = msg
+        world.firstErrorOpIndex = world.opCount + 1u
+        world.firstErrorOpCode = 0u
+        world.firstErrorCode = contractErr
+        world.firstErrorStage = 5u
+        world.firstErrorRequired = 0u
+        world.firstErrorAvailable = 0u
+        world.firstErrorFieldId = 0ul
     }
 }
 
-def private record_world_op(var world : Runtime2DWorldCtx; opKind : uint; payloadIdx : uint) : bool {
+def private unified_op_budget_domain(opKind : uint) : uint {
+    // 1 = Scene (cap 1024), 2 = Ui (cap 256), 3 = Vfx (cap 64), 0 = Other
+    if ((opKind >= 1u && opKind <= 6u) || (opKind >= 16u && opKind <= 25u) ||
+        (opKind >= 28u && opKind <= 31u) || (opKind >= 36u && opKind <= 41u) ||
+        (opKind >= 46u && opKind <= 48u) || opKind == 62u) {
+        return 1u
+    }
+    if ((opKind >= 10u && opKind <= 12u) || (opKind >= 56u && opKind <= 58u)) {
+        return 2u
+    }
+    if (opKind == 8u || opKind == 26u || opKind == 27u || (opKind >= 59u && opKind <= 61u)) {
+        return 3u
+    }
+    return 0u
+}
+
+def private preflight_op_budget(var world : Runtime2DWorldCtx; opKind : uint) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
     if (world.cmdOverflow != 0 || world.opCount >= 2048u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT world command buffer overflow")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, opKind, uint64(opKind), 2049u, 2048u,
+                          "total op capacity exceeded")
+        return false
+    }
+    let dom = unified_op_budget_domain(opKind)
+    if (dom == 1u && world.sceneOpCount >= 1024u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, opKind, uint64(opKind), 1025u, 1024u,
+                          "scene op capacity exceeded")
+        return false
+    }
+    if (dom == 2u && world.uiOpCount >= 256u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, opKind, uint64(opKind), 257u, 256u,
+                          "ui op capacity exceeded")
+        return false
+    }
+    if (dom == 3u && world.vfxOpCount >= 64u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, opKind, uint64(opKind), 65u, 64u,
+                          "vfx op capacity exceeded")
+        return false
+    }
+    if (opKind >= 16u && world.presCmdCount >= 256u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, opKind, uint64(opKind), 257u, 256u,
+                          "presentation op capacity exceeded")
+        return false
+    }
+    return true
+}
+
+def private record_world_op(var world : Runtime2DWorldCtx; opKind : uint; payloadIdx : uint) : bool {
+    if (!preflight_op_budget(world, opKind)) {
         return false
     }
     let idx = int(world.opCount)
     world.opKinds[idx] = opKind
     world.opIndices[idx] = payloadIdx
     world.opCount = world.opCount + 1u
+    let dom = unified_op_budget_domain(opKind)
+    if (dom == 1u) {
+        world.sceneOpCount = world.sceneOpCount + 1u
+    } elif (dom == 2u) {
+        world.uiOpCount = world.uiOpCount + 1u
+    } elif (dom == 3u) {
+        world.vfxOpCount = world.vfxOpCount + 1u
+    }
     return true
 }
 
@@ -598,7 +784,7 @@ def public pointer_active(var world : Runtime2DWorldCtx; index : uint) : bool {
 }
 
 def private check_ui_event_index(var world : Runtime2DWorldCtx; index : uint) : bool {
-    if (index < world.uiEventCount && index < 16u) {
+    if (index < world.uiEventCount && index < 32u) {
         return true
     }
     latch_world_fault(world, 2u, "ui action event index out of range")
@@ -606,6 +792,9 @@ def private check_ui_event_index(var world : Runtime2DWorldCtx; index : uint) : 
 }
 
 def public ui_action_event_count(world : Runtime2DWorldCtx) : uint { return world.uiEventCount }
+def public ui_action_event_sequence(var world : Runtime2DWorldCtx; index : uint) : uint64 {
+    return check_ui_event_index(world, index) ? world.uiEvents[int(index)].sequence : 0ul
+}
 def public ui_action_event_id(var world : Runtime2DWorldCtx; index : uint) : uint {
     return check_ui_event_index(world, index) ? world.uiEvents[int(index)].actionId : 0u
 }
@@ -743,8 +932,22 @@ def public queue_spawn_entity(var world : Runtime2DWorldCtx; uuidHi : uint64; uu
                               parentHi : uint64; parentLo : uint64; kind : uint; flags : uint;
                               x : float; y : float; rotRad : float; scaleX : float; scaleY : float;
                               width : float; height : float; hp : int) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || !is_valid_scale2d(scaleX, scaleY) || !is_finite_f32(x) ||
+        !is_finite_f32(y) || !is_finite_f32(rotRad) || !is_nonneg_finite(width) || !is_nonneg_finite(height)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 1u, 1ul, 0u, 0u, "invalid spawn desc")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 1u, 1ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.spawnCount >= 512u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 1u, 1ul, 513u, 512u, "spawn command capacity exceeded")
         return false
     }
     let idx = world.spawnCount
@@ -768,8 +971,21 @@ def public queue_spawn_entity(var world : Runtime2DWorldCtx; uuidHi : uint64; uu
 }
 
 def public queue_destroy_entity_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (uuidHi == 0ul && uuidLo == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 2u, 2ul, 0u, 0u, "zero uuid in destroy")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 2u, 2ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.destroyCount >= 512u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 2u, 2ul, 513u, 512u, "destroy command capacity exceeded")
         return false
     }
     let idx = world.destroyCount
@@ -782,8 +998,21 @@ def public queue_destroy_entity_by_uuid(var world : Runtime2DWorldCtx; uuidHi : 
 
 def public queue_set_parent_by_uuid(var world : Runtime2DWorldCtx; childHi : uint64; childLo : uint64;
                                     parentHi : uint64; parentLo : uint64) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((childHi == 0ul && childLo == 0ul) || (childHi == parentHi && childLo == parentLo)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 3u, 3ul, 0u, 0u, "invalid parent/child uuid")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 3u, 3ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.parentCount >= 256u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 3u, 3ul, 257u, 256u, "parent command capacity exceeded")
         return false
     }
     let idx = world.parentCount
@@ -798,8 +1027,22 @@ def public queue_set_parent_by_uuid(var world : Runtime2DWorldCtx; childHi : uin
 
 def public queue_set_local_transform_by_uuid(var world : Runtime2DWorldCtx; uuidHi : uint64; uuidLo : uint64;
                                              x : float; y : float; rotRad : float; scaleX : float; scaleY : float) : bool {
-    if (world.transformCount >= 512u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || !is_finite_f32(x) || !is_finite_f32(y) ||
+        !is_finite_f32(rotRad) || !is_valid_scale2d(scaleX, scaleY)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 4u, 4ul, 0u, 0u, "invalid local transform")
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 4u, 4ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.transformCount >= 1024u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 4u, 4ul, 1025u, 1024u, "transform command capacity exceeded")
         return false
     }
     let idx = world.transformCount
@@ -819,8 +1062,22 @@ def public queue_set_entity_props_by_uuid(var world : Runtime2DWorldCtx; uuidHi 
                                           kind : uint; flags : uint; vx : float; vy : float;
                                           width : float; height : float; hp : int;
                                           c0 : int64; c1 : int64; c2 : int64; c3 : int64) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || !is_finite_f32(vx) || !is_finite_f32(vy) ||
+        !is_nonneg_finite(width) || !is_nonneg_finite(height)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 5u, 5ul, 0u, 0u, "invalid entity props")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 5u, 5ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.propCount >= 512u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 5u, 5ul, 513u, 512u, "props command capacity exceeded")
         return false
     }
     let idx = world.propCount
@@ -848,8 +1105,22 @@ def public stage_sprite_visual_by_uuid(var world : Runtime2DWorldCtx; uuidHi : u
                                        textureAssetId : uint64; atlasTileIndex : uint; colorRgba : uint;
                                        shape : int; blend : int; sampler : int; cornerRadius : float;
                                        materialSlotId : uint; zOrder : float; sortLayer : int; visible : bool) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || shape < 0 || shape > 1 || blend < 0 || blend > 4 ||
+        sampler < 0 || sampler > 1 || !is_nonneg_finite(cornerRadius) || !is_finite_f32(zOrder)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 6u, 6ul, 0u, 0u, "invalid sprite visual")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 6u, 6ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.spriteCount >= 512u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 6u, 6ul, 513u, 512u, "sprite command capacity exceeded")
         return false
     }
     let idx = world.spriteCount
@@ -881,8 +1152,23 @@ def public stage_sprite_uv_visual_by_uuid(var world : Runtime2DWorldCtx; uuidHi 
                                           colorRgba : uint; shape : int; blend : int; sampler : int;
                                           cornerRadius : float; materialSlotId : uint; zOrder : float;
                                           sortLayer : int; visible : bool) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((uuidHi == 0ul && uuidLo == 0ul) || shape < 0 || shape > 1 || blend < 0 || blend > 4 ||
+        sampler < 0 || sampler > 1 || !is_finite_f32(u0) || !is_finite_f32(v0) || !is_finite_f32(u1) ||
+        !is_finite_f32(v1) || !is_nonneg_finite(cornerRadius) || !is_finite_f32(zOrder)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 6u, 6ul, 0u, 0u, "invalid sprite uv visual")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 6u, 6ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.spriteCount >= 512u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 6u, 6ul, 513u, 512u, "sprite command capacity exceeded")
         return false
     }
     let idx = world.spriteCount
@@ -911,8 +1197,22 @@ def public stage_sprite_uv_visual_by_uuid(var world : Runtime2DWorldCtx; uuidHi 
 
 def public stage_camera_request(var world : Runtime2DWorldCtx; x : float; y : float; zoom : float; rotRad : float;
                                 setPos : bool; setZoom : bool; setRot : bool; snapImmediate : bool) : bool {
-    if (world.cameraCount >= 16u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if ((setPos && (!is_finite_f32(x) || !is_finite_f32(y))) || (setZoom && !is_pos_finite(zoom)) ||
+        (setRot && !is_finite_f32(rotRad))) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 7u, 7ul, 0u, 0u, "invalid camera request")
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.cameraCount >= 32u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 7u, 7ul, 33u, 32u, "camera command capacity exceeded")
         return false
     }
     let idx = world.cameraCount
@@ -932,8 +1232,22 @@ def public stage_camera_request(var world : Runtime2DWorldCtx; x : float; y : fl
 def public stage_vfx_event(var world : Runtime2DWorldCtx; effectAssetId : uint64; attachHi : uint64; attachLo : uint64;
                            x : float; y : float; dirX : float; dirY : float; burstCount : uint;
                            tintRgba : uint; scale : float) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_finite_f32(x) || !is_finite_f32(y) || !is_finite_f32(dirX) || !is_finite_f32(dirY) ||
+        !is_pos_finite(scale)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 8u, 8ul, 0u, 0u, "invalid vfx event")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 8u, 8ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.vfxCount >= 64u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 8u, 8ul, 65u, 64u, "vfx event capacity exceeded")
         return false
     }
     let idx = world.vfxCount
@@ -1015,14 +1329,14 @@ def public read_field_bool(var world : Runtime2DWorldCtx; typeGuid : uint64; sta
 }
 
 def private mirror_world_field_write(var world : Runtime2DWorldCtx; fieldId : uint64; kind : uint;
-                                     i64Val : int64; f64Val : double; boolVal : int) {
+                                     i64Val : int64; f64Val : double; boolVal : int) : bool {
     let existing = find_world_field(world, fieldId)
     if (existing >= 0) {
         world.fieldKinds[existing] = kind
         world.fieldI64[existing] = i64Val
         world.fieldF64[existing] = f64Val
         world.fieldBool[existing] = boolVal
-        return
+        return true
     }
     if (world.fieldCount < 16u) {
         let idx = int(world.fieldCount)
@@ -1032,20 +1346,33 @@ def private mirror_world_field_write(var world : Runtime2DWorldCtx; fieldId : ui
         world.fieldF64[idx] = f64Val
         world.fieldBool[idx] = boolVal
         world.fieldCount = world.fieldCount + 1u
+        return true
     }
+    return false
 }
 
 def public write_field_i64(var world : Runtime2DWorldCtx; typeGuid : uint64; stableFieldId : uint64; value : int64) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
     if (typeGuid == 0ul || typeGuid != world.scriptTypeGuid || stableFieldId == 0ul) {
-        latch_world_fault(world, 5u, "script field typeGuid mismatch")
+        latch_first_error(world, 18u, 5u, world.opCount + 1u, 9u, stableFieldId, 0u, 0u, "script field typeGuid mismatch")
         return false
     }
-    if (world.fieldWriteCount >= 64u) {
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT field write capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 2049u, 2048u, "total op capacity exceeded")
         return false
     }
-    mirror_world_field_write(world, stableFieldId, 0u, value, 0.0lf, 0)
+    if (world.fieldWriteCount >= 1024u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 1025u, 1024u, "NanoAOT field write capacity exceeded")
+        return false
+    }
+    if (!mirror_world_field_write(world, stableFieldId, 0u, value, 0.0lf, 0)) {
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 17u, 16u, "script field capacity exceeded")
+        return false
+    }
     let idx = world.fieldWriteCount
     let i = int(idx)
     world.fieldWrites[i].typeGuid = typeGuid
@@ -1059,16 +1386,31 @@ def public write_field_i64(var world : Runtime2DWorldCtx; typeGuid : uint64; sta
 }
 
 def public write_field_f64(var world : Runtime2DWorldCtx; typeGuid : uint64; stableFieldId : uint64; value : double) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
     if (typeGuid == 0ul || typeGuid != world.scriptTypeGuid || stableFieldId == 0ul) {
-        latch_world_fault(world, 5u, "script field typeGuid mismatch")
+        latch_first_error(world, 18u, 5u, world.opCount + 1u, 9u, stableFieldId, 0u, 0u, "script field typeGuid mismatch")
         return false
     }
-    if (world.fieldWriteCount >= 64u) {
+    if (!is_finite_f64(value)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 9u, stableFieldId, 0u, 0u, "non-finite f64 field value")
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT field write capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 2049u, 2048u, "total op capacity exceeded")
         return false
     }
-    mirror_world_field_write(world, stableFieldId, 1u, 0l, value, 0)
+    if (world.fieldWriteCount >= 1024u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 1025u, 1024u, "NanoAOT field write capacity exceeded")
+        return false
+    }
+    if (!mirror_world_field_write(world, stableFieldId, 1u, 0l, value, 0)) {
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 17u, 16u, "script field capacity exceeded")
+        return false
+    }
     let idx = world.fieldWriteCount
     let i = int(idx)
     world.fieldWrites[i].typeGuid = typeGuid
@@ -1082,17 +1424,28 @@ def public write_field_f64(var world : Runtime2DWorldCtx; typeGuid : uint64; sta
 }
 
 def public write_field_bool(var world : Runtime2DWorldCtx; typeGuid : uint64; stableFieldId : uint64; value : bool) : bool {
-    if (typeGuid == 0ul || typeGuid != world.scriptTypeGuid || stableFieldId == 0ul) {
-        latch_world_fault(world, 5u, "script field typeGuid mismatch")
+    if (world.errorLatched != 0) {
         return false
     }
-    if (world.fieldWriteCount >= 64u) {
+    if (typeGuid == 0ul || typeGuid != world.scriptTypeGuid || stableFieldId == 0ul) {
+        latch_first_error(world, 18u, 5u, world.opCount + 1u, 9u, stableFieldId, 0u, 0u, "script field typeGuid mismatch")
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT field write capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.fieldWriteCount >= 1024u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 1025u, 1024u, "NanoAOT field write capacity exceeded")
         return false
     }
     let bv = value ? 1 : 0
-    mirror_world_field_write(world, stableFieldId, 2u, 0l, 0.0lf, bv)
+    if (!mirror_world_field_write(world, stableFieldId, 2u, 0l, 0.0lf, bv)) {
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 9u, stableFieldId, 17u, 16u, "script field capacity exceeded")
+        return false
+    }
     let idx = world.fieldWriteCount
     let i = int(idx)
     world.fieldWrites[i].typeGuid = typeGuid
@@ -1106,8 +1459,17 @@ def public write_field_bool(var world : Runtime2DWorldCtx; typeGuid : uint64; st
 }
 
 def public stage_ui_bind_i32(var world : Runtime2DWorldCtx; modelName : string; fieldName : string; value : int) : bool {
-    if (world.uiBindCount >= 64u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiBindCount >= 256u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 257u, 256u, "ui bind capacity exceeded")
         return false
     }
     let idx = world.uiBindCount
@@ -1124,8 +1486,21 @@ def public stage_ui_bind_i32(var world : Runtime2DWorldCtx; modelName : string; 
 }
 
 def public stage_ui_bind_f32(var world : Runtime2DWorldCtx; modelName : string; fieldName : string; value : float) : bool {
-    if (world.uiBindCount >= 64u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (!is_finite_f32(value)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 10u, 10ul, 0u, 0u, "non-finite ui float bind")
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiBindCount >= 256u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 257u, 256u, "ui bind capacity exceeded")
         return false
     }
     let idx = world.uiBindCount
@@ -1142,8 +1517,17 @@ def public stage_ui_bind_f32(var world : Runtime2DWorldCtx; modelName : string; 
 }
 
 def public stage_ui_bind_bool(var world : Runtime2DWorldCtx; modelName : string; fieldName : string; value : bool) : bool {
-    if (world.uiBindCount >= 64u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiBindCount >= 256u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 257u, 256u, "ui bind capacity exceeded")
         return false
     }
     let idx = world.uiBindCount
@@ -1160,8 +1544,17 @@ def public stage_ui_bind_bool(var world : Runtime2DWorldCtx; modelName : string;
 }
 
 def public stage_ui_bind_text(var world : Runtime2DWorldCtx; modelName : string; fieldName : string; utf8Text : string) : bool {
-    if (world.uiBindCount >= 64u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiBindCount >= 256u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 10u, 10ul, 257u, 256u, "ui bind capacity exceeded")
         return false
     }
     let idx = world.uiBindCount
@@ -1180,8 +1573,21 @@ def public stage_ui_bind_text(var world : Runtime2DWorldCtx; modelName : string;
 def public stage_ui_push_window(var world : Runtime2DWorldCtx; layerMode : int; windowId : string;
                                 rmlAsset : string; styleAsset : string; defaultFocusId : string;
                                 backdropId : string; handleBack : bool; closeOnBackdrop : bool) : bool {
-    if (world.uiWindowCount >= 16u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (layerMode < 0 || layerMode > 2) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 11u, 11ul, 0u, 0u, "invalid ui layer mode")
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiWindowCount >= 32u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 33u, 32u, "ui window capacity exceeded")
         return false
     }
     let idx = world.uiWindowCount
@@ -1200,8 +1606,17 @@ def public stage_ui_push_window(var world : Runtime2DWorldCtx; layerMode : int; 
 }
 
 def public stage_ui_pop_window(var world : Runtime2DWorldCtx) : bool {
-    if (world.uiWindowCount >= 16u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiWindowCount >= 32u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 33u, 32u, "ui window capacity exceeded")
         return false
     }
     let idx = world.uiWindowCount
@@ -1220,8 +1635,17 @@ def public stage_ui_pop_window(var world : Runtime2DWorldCtx) : bool {
 }
 
 def public stage_ui_close_window(var world : Runtime2DWorldCtx; windowId : string) : bool {
-    if (world.uiWindowCount >= 16u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiWindowCount >= 32u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 33u, 32u, "ui window capacity exceeded")
         return false
     }
     let idx = world.uiWindowCount
@@ -1240,8 +1664,17 @@ def public stage_ui_close_window(var world : Runtime2DWorldCtx; windowId : strin
 }
 
 def public stage_ui_pop_to_window(var world : Runtime2DWorldCtx; windowId : string) : bool {
-    if (world.uiWindowCount >= 16u) {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
+    if (world.uiWindowCount >= 32u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 11u, 11ul, 33u, 32u, "ui window capacity exceeded")
         return false
     }
     let idx = world.uiWindowCount
@@ -1260,8 +1693,17 @@ def public stage_ui_pop_to_window(var world : Runtime2DWorldCtx; windowId : stri
 }
 
 def public stage_locale_switch(var world : Runtime2DWorldCtx; localeTag : string) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 12u, 12ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.localeSwitchCount >= 8u) {
         world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 12u, 12ul, 9u, 8u, "locale switch capacity exceeded")
         return false
     }
     let idx = world.localeSwitchCount
@@ -1285,13 +1727,21 @@ def public resolve_localized_text(var world : Runtime2DWorldCtx; locKey : string
 // --- Group 5: Level & Lifecycle + Error Latch ---
 
 def public request_level_switch(var world : Runtime2DWorldCtx; targetLevelId : uint; targetSceneName : string) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
     if (world.isResetPhase != 0) {
-        latch_world_fault(world, 4u, "lifecycle switch forbidden inside ResetCandidate")
+        latch_first_error(world, 8u, 5u, world.opCount + 1u, 13u, 13ul, 0u, 0u, "lifecycle switch forbidden inside ResetCandidate")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 13u, 13ul, 2049u, 2048u, "total op capacity exceeded")
         return false
     }
     if (world.lifecycleCmdCount >= 8u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT lifecycle command capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 13u, 13ul, 9u, 8u, "NanoAOT lifecycle command capacity exceeded")
         return false
     }
     let idx = world.lifecycleCmdCount
@@ -1306,13 +1756,21 @@ def public request_level_switch(var world : Runtime2DWorldCtx; targetLevelId : u
 }
 
 def public request_restart(var world : Runtime2DWorldCtx) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
     if (world.isResetPhase != 0) {
-        latch_world_fault(world, 4u, "lifecycle restart forbidden inside ResetCandidate")
+        latch_first_error(world, 8u, 5u, world.opCount + 1u, 14u, 14ul, 0u, 0u, "lifecycle restart forbidden inside ResetCandidate")
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 14u, 14ul, 2049u, 2048u, "total op capacity exceeded")
         return false
     }
     if (world.lifecycleCmdCount >= 8u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT lifecycle command capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 14u, 14ul, 9u, 8u, "NanoAOT lifecycle command capacity exceeded")
         return false
     }
     let idx = world.lifecycleCmdCount
@@ -1327,9 +1785,17 @@ def public request_restart(var world : Runtime2DWorldCtx) : bool {
 }
 
 def public request_set_paused(var world : Runtime2DWorldCtx; paused : bool) : bool {
+    if (world.errorLatched != 0) {
+        return false
+    }
+    if (world.opCount >= 2048u) {
+        world.cmdOverflow = 1
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 15u, 15ul, 2049u, 2048u, "total op capacity exceeded")
+        return false
+    }
     if (world.lifecycleCmdCount >= 8u) {
         world.cmdOverflow = 1
-        latch_world_fault(world, 6u, "NanoAOT lifecycle command capacity exceeded")
+        latch_first_error(world, 4u, 6u, world.opCount + 1u, 15u, 15ul, 9u, 8u, "NanoAOT lifecycle command capacity exceeded")
         return false
     }
     let idx = world.lifecycleCmdCount
@@ -1349,4 +1815,844 @@ def public has_pending_lifecycle_request(world : Runtime2DWorldCtx) : bool {
 
 def public has_error_latch(world : Runtime2DWorldCtx) : bool {
     return world.errorLatched != 0 || world.cmdOverflow != 0
+}
+
+// ============================================================================
+// Group 6 (P21): Unified Presentation Operation Table (16..64), Receipts & Generation
+// ============================================================================
+
+def public world_program_generation(world : Runtime2DWorldCtx) : uint64 {
+    return world.programGeneration
+}
+
+def public presentation_protocol_digest(world : Runtime2DWorldCtx) : string {
+    return world.protocolDigest
+}
+
+def public first_error_op_index(world : Runtime2DWorldCtx) : uint {
+    return world.firstErrorOpIndex
+}
+
+def public first_error_code(world : Runtime2DWorldCtx) : uint {
+    return world.firstErrorCode
+}
+
+def public pres_receipt_status(world : Runtime2DWorldCtx; requestId : uint64) : int {
+    if (requestId == 0ul) {
+        return 0
+    }
+    let n = world.receiptCount < 32u ? int(world.receiptCount) : 32
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            return world.receiptStatuses[i]
+        }
+    }
+    return 0
+}
+
+def public pres_receipt_ack(var world : Runtime2DWorldCtx; requestId : uint64) : bool {
+    if (requestId == 0ul || world.receiptAckCount >= 32u) {
+        return false
+    }
+    let n = world.receiptCount < 32u ? int(world.receiptCount) : 32
+    var found = false
+    for (i in range(n)) {
+        if (world.receiptIds[i] == requestId) {
+            found = true
+        }
+    }
+    if (!found) {
+        return false
+    }
+    world.receiptAcks[int(world.receiptAckCount)] = requestId
+    world.receiptAckCount = world.receiptAckCount + 1u
+    return true
+}
+
+def private valid_local_ref(world : Runtime2DWorldCtx; refVal : uint; allowZero : bool) : bool {
+    if (refVal == 0u) {
+        return allowZero
+    }
+    return refVal <= world.createdLocalRefCount
+}
+
+def private append_pres_cmd(var world : Runtime2DWorldCtx; cmd : WorldPresentationCmd; createsRef : bool) : uint {
+    if (!preflight_op_budget(world, cmd.opcode)) {
+        return 0u
+    }
+    let idx = world.presCmdCount
+    world.presCmds[int(idx)] = cmd
+    world.presCmdCount = idx + 1u
+    // Record op & increment unified domain counter (already preflighted above).
+    let opIdx = int(world.opCount)
+    world.opKinds[opIdx] = cmd.opcode
+    world.opIndices[opIdx] = idx
+    world.opCount = world.opCount + 1u
+    let dom = unified_op_budget_domain(cmd.opcode)
+    if (dom == 1u) {
+        world.sceneOpCount = world.sceneOpCount + 1u
+    } elif (dom == 2u) {
+        world.uiOpCount = world.uiOpCount + 1u
+    } elif (dom == 3u) {
+        world.vfxOpCount = world.vfxOpCount + 1u
+    }
+    if (createsRef) {
+        world.createdLocalRefCount = world.createdLocalRefCount + 1u
+        return world.createdLocalRefCount
+    }
+    return 1u
+}
+
+// Family 1: Create & Assemble (16..25)
+def public pres_prefab_prewarm(var world : Runtime2DWorldCtx; assetGuid : uint64; scopeId : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (assetGuid == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 16u, 1ul, 0u, 0u, "zero prefab assetGuid")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 16u
+    c.assetGuid = assetGuid
+    c.keyA = scopeId
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_prefab_instantiate(var world : Runtime2DWorldCtx; assetGuid : uint64; uuidHi : uint64; uuidLo : uint64;
+                                   parentLocalRef : uint; scopeId : uint64; x : float; y : float; scaleX : float; scaleY : float) : uint {
+    if (world.errorLatched != 0) { return 0u }
+    if (assetGuid == 0ul || (uuidHi == 0ul && uuidLo == 0ul) || !valid_local_ref(world, parentLocalRef, true) ||
+        !is_finite_f32(x) || !is_finite_f32(y) || !is_valid_scale2d(scaleX, scaleY)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 17u, 1ul, 0u, 0u, "invalid prefab instantiate")
+        return 0u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 17u
+    c.assetGuid = assetGuid
+    c.uuidHigh = uuidHi
+    c.uuidLow = uuidLo
+    c.secondaryLocalRef = parentLocalRef
+    c.keyA = scopeId
+    c.f0 = x
+    c.f1 = y
+    c.f2 = scaleX
+    c.f3 = scaleY
+    return append_pres_cmd(world, c, true)
+}
+
+def public pres_prefab_patch(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64;
+                             fieldId : uint64; valueBits : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul || fieldId == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 18u, 1ul, 0u, 0u, "invalid prefab patch")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 18u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.keyB = fieldId
+    c.valueBits = valueBits
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_component_add(var world : Runtime2DWorldCtx; targetLocalRef : uint; compTypeGuid : uint64; compLocalKey : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compTypeGuid == 0ul || compLocalKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 19u, 1ul, 0u, 0u, "invalid component add")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 19u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.keyB = compTypeGuid
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_component_enable(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64; enabled : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 20u, 1ul, 0u, 0u, "invalid component enable")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 20u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.flags = enabled ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_component_set_parent(var world : Runtime2DWorldCtx; childLocalRef : uint; parentLocalRef : uint; keepWorld : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, childLocalRef, false) || !valid_local_ref(world, parentLocalRef, true) ||
+        (parentLocalRef != 0u && childLocalRef == parentLocalRef)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 21u, 1ul, 0u, 0u, "invalid component set parent")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 21u
+    c.targetLocalRef = childLocalRef
+    c.secondaryLocalRef = parentLocalRef
+    c.flags = keepWorld ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_component_remove(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 22u, 1ul, 0u, 0u, "invalid component remove")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 22u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_sprite_bind(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64;
+                            spriteGuid : uint64; flipX : bool; flipY : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul || spriteGuid == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 23u, 1ul, 0u, 0u, "invalid sprite bind")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 23u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.assetGuid = spriteGuid
+    c.flags = (flipX ? 1u : 0u) | (flipY ? 2u : 0u)
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_order_set_group(var world : Runtime2DWorldCtx; targetLocalRef : uint; groupId : uint; axisMode : uint; order : int) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || axisMode > 3u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 24u, 1ul, 0u, 0u, "invalid order set group")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 24u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = groupId
+    c.u32B = axisMode
+    c.i32A = order
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_order_insert_at_slot(var world : Runtime2DWorldCtx; targetLocalRef : uint; hostLocalRef : uint; slotKey : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || !valid_local_ref(world, hostLocalRef, false) ||
+        slotKey == 0ul || targetLocalRef == hostLocalRef) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 25u, 1ul, 0u, 0u, "invalid order insert at slot")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 25u
+    c.targetLocalRef = targetLocalRef
+    c.secondaryLocalRef = hostLocalRef
+    c.keyA = slotKey
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+// Family 2: Character & Skill (26..35)
+def public pres_effect_play(var world : Runtime2DWorldCtx; effectAssetGuid : uint64; attachLocalRef : uint;
+                            socketKey : uint64; timeDomain : uint; x : float; y : float; scale : float; burstCount : uint) : uint {
+    if (world.errorLatched != 0) { return 0u }
+    if (effectAssetGuid == 0ul || !valid_local_ref(world, attachLocalRef, true) || timeDomain > 4u ||
+        !is_finite_f32(x) || !is_finite_f32(y) || !is_pos_finite(scale)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 26u, 1ul, 0u, 0u, "invalid pres_effect_play")
+        return 0u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 26u
+    c.assetGuid = effectAssetGuid
+    c.targetLocalRef = attachLocalRef
+    c.keyA = socketKey
+    c.u32A = timeDomain
+    c.u32B = burstCount
+    c.f0 = x
+    c.f1 = y
+    c.f2 = scale
+    return append_pres_cmd(world, c, true)
+}
+
+def public pres_effect_burst(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint; burstCount : uint; scale : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, instLocalRef, false) || playGen == 0u || !is_pos_finite(scale)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 27u, 1ul, 0u, 0u, "invalid pres_effect_burst")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 27u
+    c.targetLocalRef = instLocalRef
+    c.u32A = playGen
+    c.u32B = burstCount
+    c.f2 = scale
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_play_track(var world : Runtime2DWorldCtx; targetLocalRef : uint; trackIndex : uint;
+                                 animKey : uint64; loop : bool; mixDurationSec : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || animKey == 0ul || !is_nonneg_finite(mixDurationSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 28u, 1ul, 0u, 0u, "invalid spine play track")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 28u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = trackIndex
+    c.keyB = animKey
+    c.flags = loop ? 1u : 0u
+    c.f2 = mixDurationSec
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_set_skin(var world : Runtime2DWorldCtx; targetLocalRef : uint; skinKey : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || skinKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 29u, 1ul, 0u, 0u, "invalid spine set skin")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 29u
+    c.targetLocalRef = targetLocalRef
+    c.keyB = skinKey
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_spine_bind_socket(var world : Runtime2DWorldCtx; targetLocalRef : uint; socketKey : uint64) : uint {
+    if (world.errorLatched != 0) { return 0u }
+    if (!valid_local_ref(world, targetLocalRef, false) || socketKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 30u, 1ul, 0u, 0u, "invalid spine bind socket")
+        return 0u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 30u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = socketKey
+    return append_pres_cmd(world, c, true)
+}
+
+def public pres_spine_split_slot(var world : Runtime2DWorldCtx; targetLocalRef : uint; slotKey : uint64; splitOrder : int) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || slotKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 31u, 1ul, 0u, 0u, "invalid spine split slot")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 31u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = slotKey
+    c.i32A = splitOrder
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_time_set_rate(var world : Runtime2DWorldCtx; targetLocalRef : uint; timeDomain : uint; rate : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (timeDomain <= 1u || timeDomain > 4u) {
+        latch_first_error(world, 8u, 5u, world.opCount + 1u, 32u, 1ul, 0u, 0u, "cannot rewrite fixed clock domain")
+        return false
+    }
+    if (!valid_local_ref(world, targetLocalRef, true) || !is_nonneg_finite(rate)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 32u, 2ul, 0u, 0u, "invalid time set rate")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 32u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = timeDomain
+    c.f0 = rate
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_time_pause(var world : Runtime2DWorldCtx; targetLocalRef : uint; timeDomain : uint; paused : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (timeDomain <= 1u || timeDomain > 4u) {
+        latch_first_error(world, 8u, 5u, world.opCount + 1u, 33u, 1ul, 0u, 0u, "cannot pause fixed clock domain")
+        return false
+    }
+    if (!valid_local_ref(world, targetLocalRef, true)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 33u, 2ul, 0u, 0u, "invalid time pause")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 33u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = timeDomain
+    c.flags = paused ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_time_restart(var world : Runtime2DWorldCtx; targetLocalRef : uint; timeDomain : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (timeDomain <= 1u || timeDomain > 4u) {
+        latch_first_error(world, 8u, 5u, world.opCount + 1u, 34u, 1ul, 0u, 0u, "cannot restart fixed clock domain")
+        return false
+    }
+    if (!valid_local_ref(world, targetLocalRef, true)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 34u, 2ul, 0u, 0u, "invalid time restart")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 34u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = timeDomain
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_time_subscribe(var world : Runtime2DWorldCtx; targetLocalRef : uint; eventKey : uint64;
+                               subKey : uint64; playGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || eventKey == 0ul || subKey == 0ul || playGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 35u, 1ul, 0u, 0u, "invalid time subscribe")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 35u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = eventKey
+    c.keyB = subKey
+    c.u32A = playGen
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+// Family 3: Property & Draw (36..49)
+def public pres_material_set_param(var world : Runtime2DWorldCtx; targetLocalRef : uint; matSlotId : uint;
+                                   paramId : uint64; valType : uint; v0 : float; v1 : float; v2 : float; v3 : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || paramId == 0ul ||
+        !is_finite_f32(v0) || !is_finite_f32(v1) || !is_finite_f32(v2) || !is_finite_f32(v3)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 36u, 1ul, 0u, 0u, "invalid material set param")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 36u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = matSlotId
+    c.u32B = valType
+    c.keyB = paramId
+    c.f0 = v0
+    c.f1 = v1
+    c.f2 = v2
+    c.f3 = v3
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_material_clear_param(var world : Runtime2DWorldCtx; targetLocalRef : uint; matSlotId : uint; paramId : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || paramId == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 37u, 1ul, 0u, 0u, "invalid material clear param")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 37u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = matSlotId
+    c.keyB = paramId
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_tween_sequence(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64;
+                               propId : uint64; fromVal : float; toVal : float; durationSec : float;
+                               easeKind : uint; timeDomain : uint) : uint {
+    if (world.errorLatched != 0) { return 0u }
+    if (timeDomain <= 1u || timeDomain > 4u) {
+        latch_first_error(world, 8u, 5u, world.opCount + 1u, 38u, 3ul, 0u, 0u, "invalid tween clock domain")
+        return 0u
+    }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul || propId == 0ul ||
+        !is_finite_f32(fromVal) || !is_finite_f32(toVal) || !is_nonneg_finite(durationSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 38u, 1ul, 0u, 0u, "invalid tween sequence")
+        return 0u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 38u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.keyB = propId
+    c.u32A = timeDomain
+    c.u32B = easeKind
+    c.f0 = fromVal
+    c.f1 = toVal
+    c.f2 = durationSec
+    return append_pres_cmd(world, c, true)
+}
+
+def public pres_tween_control(var world : Runtime2DWorldCtx; tweenLocalRef : uint; playGen : uint;
+                              action : uint; seekSec : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, tweenLocalRef, false) || playGen == 0u || action > 3u || !is_nonneg_finite(seekSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 39u, 1ul, 0u, 0u, "invalid tween control")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 39u
+    c.targetLocalRef = tweenLocalRef
+    c.u32A = playGen
+    c.u32B = action
+    c.f3 = seekSec
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_geometry_set_points(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64;
+                                    pointCount : uint; width : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul ||
+        pointCount == 0u || pointCount > 64u || !is_pos_finite(width)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 40u, 1ul, 0u, 0u, "invalid geometry set points")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 40u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.u32C = pointCount
+    c.f3 = width
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_geometry_attach_endpoints(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64;
+                                          startLocalRef : uint; endLocalRef : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul ||
+        !valid_local_ref(world, startLocalRef, false) || !valid_local_ref(world, endLocalRef, false)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 41u, 1ul, 0u, 0u, "invalid geometry attach endpoints")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 41u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.secondaryLocalRef = startLocalRef
+    c.auxLocalRef = endLocalRef
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_draw_begin(var world : Runtime2DWorldCtx; cameraId : uint; layerOrder : int) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (cameraId == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 42u, 1ul, 0u, 0u, "invalid draw begin")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 42u
+    c.u32A = cameraId
+    c.i32A = layerOrder
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_draw_sector(var world : Runtime2DWorldCtx; x : float; y : float; radius : float; facingRad : float;
+                            angleRad : float; colorRgba : uint; segments : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!is_finite_f32(x) || !is_finite_f32(y) || !is_pos_finite(radius) || !is_finite_f32(facingRad) ||
+        !is_finite_f32(angleRad) || segments == 0u || segments > 256u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 43u, 1ul, 0u, 0u, "invalid draw sector")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 43u
+    c.f0 = x
+    c.f1 = y
+    c.f2 = radius
+    c.f3 = facingRad
+    c.f4 = angleRad
+    c.u32B = colorRgba
+    c.u32C = segments
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_draw_polyline(var world : Runtime2DWorldCtx; x0 : float; y0 : float; x1 : float; y1 : float;
+                              width : float; colorRgba : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(x1) || !is_finite_f32(y1) || !is_pos_finite(width)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 44u, 1ul, 0u, 0u, "invalid draw polyline")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 44u
+    c.f0 = x0
+    c.f1 = y0
+    c.f2 = x1
+    c.f3 = width
+    c.f4 = y1
+    c.u32C = colorRgba
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_draw_end(var world : Runtime2DWorldCtx) : bool {
+    if (world.errorLatched != 0) { return false }
+    var c : WorldPresentationCmd
+    c.opcode = 45u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_mask_push(var world : Runtime2DWorldCtx; canvasId : uint; maskLocalRef : uint;
+                          softEdge : float; inverted : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (canvasId == 0u || !valid_local_ref(world, maskLocalRef, false) || !is_nonneg_finite(softEdge)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 46u, 1ul, 0u, 0u, "invalid mask push")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 46u
+    c.u32A = canvasId
+    c.targetLocalRef = maskLocalRef
+    c.f2 = softEdge
+    c.flags = inverted ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_mask_bind(var world : Runtime2DWorldCtx; targetLocalRef : uint; maskAssetGuid : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || maskAssetGuid == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 47u, 1ul, 0u, 0u, "invalid mask bind")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 47u
+    c.targetLocalRef = targetLocalRef
+    c.assetGuid = maskAssetGuid
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_mask_pop(var world : Runtime2DWorldCtx; canvasId : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (canvasId == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 48u, 1ul, 0u, 0u, "invalid mask pop")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 48u
+    c.u32A = canvasId
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_quality_request_tier(var world : Runtime2DWorldCtx; tierId : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (tierId > 3u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 49u, 1ul, 0u, 0u, "invalid quality tier")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 49u
+    c.u32C = tierId
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+// Family 4: Camera, RT & UI (50..58)
+def public pres_camera_follow(var world : Runtime2DWorldCtx; cameraId : uint; targetLocalRef : uint; damping : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (cameraId == 0u || !valid_local_ref(world, targetLocalRef, false) || !is_nonneg_finite(damping)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 50u, 1ul, 0u, 0u, "invalid camera follow")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 50u
+    c.u32A = cameraId
+    c.targetLocalRef = targetLocalRef
+    c.f0 = damping
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_camera_shake(var world : Runtime2DWorldCtx; cameraId : uint; amplitude : float; durationSec : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (cameraId == 0u || !is_nonneg_finite(amplitude) || !is_nonneg_finite(durationSec)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 51u, 1ul, 0u, 0u, "invalid camera shake")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 51u
+    c.u32A = cameraId
+    c.f0 = amplitude
+    c.f1 = durationSec
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_camera_parallax(var world : Runtime2DWorldCtx; layerId : uint; cameraId : uint; factorX : float; factorY : float) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (layerId == 0u || cameraId == 0u || !is_finite_f32(factorX) || !is_finite_f32(factorY)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 52u, 1ul, 0u, 0u, "invalid camera parallax")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 52u
+    c.u32A = cameraId
+    c.u32C = layerId
+    c.f0 = factorX
+    c.f1 = factorY
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_target_create(var world : Runtime2DWorldCtx; width : uint; height : uint; format : uint; scopeId : uint64) : uint {
+    if (world.errorLatched != 0) { return 0u }
+    if (width == 0u || height == 0u || width > 4096u || height > 4096u || scopeId == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 53u, 1ul, 0u, 0u, "invalid target create")
+        return 0u
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 53u
+    c.u32A = width
+    c.u32B = height
+    c.u32C = format
+    c.keyA = scopeId
+    return append_pres_cmd(world, c, true)
+}
+
+def public pres_target_route(var world : Runtime2DWorldCtx; cameraId : uint; rootLocalRef : uint; targetLocalRef : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (cameraId == 0u || !valid_local_ref(world, rootLocalRef, false) || !valid_local_ref(world, targetLocalRef, false)) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 54u, 1ul, 0u, 0u, "invalid target route")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 54u
+    c.u32A = cameraId
+    c.targetLocalRef = rootLocalRef
+    c.secondaryLocalRef = targetLocalRef
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_target_read_async(var world : Runtime2DWorldCtx; targetLocalRef : uint; requestTag : uint64) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || requestTag == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 55u, 1ul, 0u, 0u, "invalid target read async")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 55u
+    c.targetLocalRef = targetLocalRef
+    c.valueBits = requestTag
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_ui_bind_image(var world : Runtime2DWorldCtx; winLeaseId : uint64; slotKey : uint64;
+                              targetLocalRef : uint; bindGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (winLeaseId == 0ul || slotKey == 0ul || !valid_local_ref(world, targetLocalRef, false) || bindGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 56u, 1ul, 0u, 0u, "invalid ui bind image")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 56u
+    c.keyA = winLeaseId
+    c.keyB = slotKey
+    c.targetLocalRef = targetLocalRef
+    c.u32B = bindGen
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_ui_bind_visual(var world : Runtime2DWorldCtx; winLeaseId : uint64; slotKey : uint64;
+                               visualLocalRef : uint; bindGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (winLeaseId == 0ul || slotKey == 0ul || !valid_local_ref(world, visualLocalRef, false) || bindGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 57u, 1ul, 0u, 0u, "invalid ui bind visual")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 57u
+    c.keyA = winLeaseId
+    c.keyB = slotKey
+    c.targetLocalRef = visualLocalRef
+    c.u32B = bindGen
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_ui_unbind(var world : Runtime2DWorldCtx; winLeaseId : uint64; slotKey : uint64; bindGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (winLeaseId == 0ul || slotKey == 0ul || bindGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 58u, 1ul, 0u, 0u, "invalid ui unbind")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 58u
+    c.keyA = winLeaseId
+    c.keyB = slotKey
+    c.u32B = bindGen
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+// Family 5: Stop & Recycle (59..64)
+def public pres_effect_detach(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint; keepWorld : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, instLocalRef, false) || playGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 59u, 1ul, 0u, 0u, "invalid effect detach")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 59u
+    c.targetLocalRef = instLocalRef
+    c.u32A = playGen
+    c.flags = keepWorld ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_effect_stop_emission(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint; keepTail : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, instLocalRef, false) || playGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 60u, 1ul, 0u, 0u, "invalid effect stop emission")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 60u
+    c.targetLocalRef = instLocalRef
+    c.u32A = playGen
+    c.flags = keepTail ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_effect_release(var world : Runtime2DWorldCtx; instLocalRef : uint; playGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, instLocalRef, false) || playGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 61u, 1ul, 0u, 0u, "invalid effect release")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 61u
+    c.targetLocalRef = instLocalRef
+    c.u32A = playGen
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_geometry_stop_sampling(var world : Runtime2DWorldCtx; targetLocalRef : uint; compLocalKey : uint64; keepTail : bool) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || compLocalKey == 0ul) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 62u, 1ul, 0u, 0u, "invalid geometry stop sampling")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 62u
+    c.targetLocalRef = targetLocalRef
+    c.keyA = compLocalKey
+    c.flags = keepTail ? 1u : 0u
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_target_release(var world : Runtime2DWorldCtx; targetLocalRef : uint; deviceGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (!valid_local_ref(world, targetLocalRef, false) || deviceGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 63u, 1ul, 0u, 0u, "invalid target release")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 63u
+    c.targetLocalRef = targetLocalRef
+    c.u32A = deviceGen
+    return append_pres_cmd(world, c, false) != 0u
+}
+
+def public pres_scope_retire(var world : Runtime2DWorldCtx; scopeId : uint64; scopeGen : uint) : bool {
+    if (world.errorLatched != 0) { return false }
+    if (scopeId == 0ul || scopeGen == 0u) {
+        latch_first_error(world, 1u, 5u, world.opCount + 1u, 64u, 1ul, 0u, 0u, "invalid scope retire")
+        return false
+    }
+    var c : WorldPresentationCmd
+    c.opcode = 64u
+    c.keyA = scopeId
+    c.u32A = scopeGen
+    return append_pres_cmd(world, c, false) != 0u
 }

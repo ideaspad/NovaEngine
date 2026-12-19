@@ -228,7 +228,7 @@ Result<void> ShaderArtifactBundle::LoadMetalV2(AllocatorContext allocator, Span<
         art.payload = {raw + ReadLe32(lib + 32), ReadLe32(lib + 36)};
         if (ValidatePayloadForTarget(art.targetBackend, art.payloadFormat, art.stage, art.payload, art.entryPoint).IsErr() ||
             !IsValidSurfaceKind(art.surfaceKind) ||
-            (art.stage == rhi::ShaderStage::Fragment && art.surfaceKind != ShaderSurfaceKind::Direct)) {
+            (art.stage != rhi::ShaderStage::Vertex && art.surfaceKind != ShaderSurfaceKind::Direct)) {
             return reject("invalid Metal stage type, orientation or entry point", i + 1u);
         }
         if (!ReadMetalBindings(staged.m_metalBindings, raw + mappingOffset + nextMap * kMetalRemapBytes,

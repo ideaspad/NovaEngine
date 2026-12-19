@@ -86,7 +86,17 @@ function makeFakeDomAndGl() {
     hidden: false,
     _text: '',
     get textContent() { return this._text; },
-    set textContent(v) { ++statusWrites; this._text = v; },
+    set textContent(v) { ++statusWrites; this._text = v; this.button = null; this.reloadButton = null; },
+    prepend(button) {
+      assert.equal(this.button, null);
+      this.button = button;
+      button.remove = () => { if (this.button === button) this.button = null; };
+    },
+    append(button) {
+      assert.equal(this.reloadButton, null);
+      this.reloadButton = button;
+      button.remove = () => { if (this.reloadButton === button) this.reloadButton = null; };
+    },
   };
   const canvasEl = {
     width: 640,
@@ -99,11 +109,16 @@ function makeFakeDomAndGl() {
     setPointerCapture: () => {},
     releasePointerCapture: () => {},
     hasPointerCapture: () => false,
+    focus() { doc.activeElement = this; },
   };
   const doc = {
     hidden: false,
     documentElement: {},
     head: { appendChild() {} },
+    createElement(tag) {
+      assert.equal(tag, 'button');
+      return { style: {}, focus() { doc.activeElement = this; } };
+    },
     getElementById: id => id === 'nova-canvas' ? canvasEl : (id === 'nova-status' ? statusEl : null),
     addEventListener: (t, fn, o) => add(docListeners, t, fn, o),
   };
@@ -555,6 +570,189 @@ async function checkHostPurificationAndAsyncVfs() {
     await tooLarge;
     assert.equal(mock.stats.asyncFails.at(-1).err, host.ASYNC_VFS_ERR.OUT_OF_CAPACITY);
     assert.equal(mock.stats.asyncCommits.length, 1);
+
+    // TD-018: a spontaneous browser restore only fires once. No test API drives retry.
+    const lose = () => {
+      dom.setGlLost(true);
+      dom.emitCanvas('webglcontextlost', { preventDefault() {} });
+    };
+    const restore = () => {
+      dom.setGlLost(false);
+      dom.emitCanvas('webglcontextrestored');
+    };
+    const button = (expectedReason = 'context_restore_failed') => {
+      assert.equal(dom.statusEl.dataset.reason, expectedReason);
+      assert.equal(dom.statusEl.hidden, false);
+      const b = dom.statusEl.button;
+      assert.ok(b, 'TD-018 requires a visible retry control');
+      assert.equal(b.id, 'nova-retry');
+      assert.equal(b.type, 'button');
+      assert.match(b.textContent, /retry/i);
+      assert.equal(b.style.pointerEvents, 'auto');
+      assert.ok(!b.disabled);
+      return b;
+    };
+    let attempts = 0;
+    const before = mock.stats.advanceCalls;
+    const gen = mock.mod._nova_r2d_device_generation();
+    mock.mod._nova_r2d_context_restored = () => { ++attempts; return 0; };
+    lose();
+    // While GL is still genuinely lost, host retryContextRecovery must refuse cleanly.
+    const whileLost = api.retryContextRecovery();
+    assert.equal(whileLost.ok, false);
+    assert.equal(whileLost.reason, 'context_still_lost');
+    assert.equal(attempts, 0);
+    restore();
+    // First failure: clear error, retry button offered, not yet persistent.
+    assert.equal(dom.statusEl.dataset.recoveryFailures, '1');
+    assert.equal(dom.statusEl.dataset.recoveryPersistent, 'false');
+    assert.equal(dom.statusEl.reloadButton, null);
+    assert.equal(api.contextRecoveryState().deviceRebuildPending, true);
+    assert.equal(api.contextRecoveryState().consecutiveRecoveryFailures, 1);
+    assert.equal(api.contextRecoveryState().persistentFailure, false);
+    assert.equal(api.contextRecoveryState().retryAvailable, true);
+    const stale = button().onclick;
+    restore();
+    assert.equal(attempts, 1, 'late restore must not retry');
+    stale();
+    stale();
+    assert.equal(attempts, 2, 'a detached button must not retry twice');
+    assert.equal(mock.mod._nova_r2d_device_generation(), gen);
+    // Persistent failure (2nd consecutive failure): explicit persistent banner + reachable reload fallback.
+    assert.equal(dom.statusEl.dataset.recoveryFailures, '2');
+    assert.equal(dom.statusEl.dataset.recoveryPersistent, 'true');
+    assert.match(dom.statusEl.textContent, /Persistent Restore Failure/i);
+    assert.match(dom.statusEl.textContent, /attempt 2/i);
+    assert.equal(api.contextRecoveryState().persistentFailure, true);
+    const persistentReload = dom.statusEl.reloadButton;
+    assert.ok(persistentReload, 'persistent failure must expose reachable reload fallback');
+    assert.equal(persistentReload.id, 'nova-reload');
+    assert.equal(persistentReload.type, 'button');
+    assert.equal(persistentReload.style.pointerEvents, 'auto');
+    assert.ok(!persistentReload.disabled);
+    const staleReloadClick = persistentReload.onclick;
+    const oldGeneration = button().onclick;
+    lose();
+    assert.equal(dom.statusEl.reloadButton, null, 'new context loss clears old reload fallback');
+    const prevLocation = globalThis.location;
+    let reloadCalls = 0;
+    globalThis.location = { reload() { ++reloadCalls; } };
+    try {
+      staleReloadClick();
+      assert.equal(reloadCalls, 0, 'stale reload callback must be ignored');
+    } finally {
+      globalThis.location = prevLocation;
+    }
+    restore();
+    oldGeneration();
+    assert.equal(attempts, 3, 'old retry must not run on a new loss');
+    assert.equal(api.feedKey(65, true), false);
+    dom.flushRaf(92);
+    assert.equal(mock.stats.advanceCalls, before);
+
+    let busy = true;
+    mock.mod._nova_r2d_render = () => busy ? 2 : 1;
+    mock.mod._nova_r2d_context_restored = () => { ++attempts; return originalRestore(); };
+    const retry = button();
+    const activation = { code: 'Enter', key: 'Enter', target: retry };
+    dom.emitWin('keydown', activation);
+    retry.onclick();
+    assert.equal(dom.statusEl.button, null);
+    assert.equal(dom.statusEl.dataset.reason, 'context_redrawing');
+    assert.equal(dom.doc.activeElement, dom.canvasEl, 'canvas regains focus after keyboard retry activation');
+    restore();
+    assert.equal(attempts, 4);
+    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    assert.equal(mock.mod._nova_r2d_device_generation(), gen + 1);
+    const pointer = { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 80, clientY: 120 };
+    const clicks = [];
+    mock.mod._nova_r2d_feed_pointer_button = (code, down) => { clicks.push(down); return 1; };
+    dom.emitCanvas('pointerdown', pointer);
+    dom.emitCanvas('pointerup', pointer);
+    assert.deepEqual(clicks, []);
+    dom.flushRaf(108);
+    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    busy = false;
+    dom.flushRaf(124);
+    assert.equal(api.snapshot().awaitingFirstFrame, false);
+    assert.equal(mock.stats.advanceCalls, before);
+    assert.equal(dom.statusEl.hidden, true);
+    assert.equal(dom.statusEl.dataset.recoveryFailures, undefined);
+    assert.equal(api.contextRecoveryState().consecutiveRecoveryFailures, 0);
+    assert.equal(api.contextRecoveryState().persistentFailure, false);
+    const keys = mock.stats.keyEvents.length;
+    dom.emitWin('keyup', { code: 'Enter', key: 'Enter' });
+    assert.equal(mock.stats.keyEvents.length, keys, 'retry key release does not reach gameplay');
+    dom.emitCanvas('pointerdown', pointer);
+    dom.emitCanvas('pointerup', pointer);
+    assert.deepEqual(clicks, [1, 0], 'first post-recovery input forwarded once');
+    restore();
+    assert.equal(attempts, 4, 'stale event after recovery must be ignored');
+    assert.equal(api.retryContextRecovery().alreadyRecovered, true);
+
+    // TD-018: keyboard activation followed by blur (missed keyup) must NOT leave Enter stuck on next press.
+    mock.mod._nova_r2d_context_restored = () => { ++attempts; return 0; };
+    lose();
+    restore();
+    mock.mod._nova_r2d_context_restored = () => { ++attempts; return originalRestore(); };
+    mock.mod._nova_r2d_render = () => 1;
+    const retryForBlur = button();
+    dom.emitWin('keydown', { code: 'Enter', key: 'Enter', target: retryForBlur });
+    retryForBlur.onclick();
+    dom.emitWin('blur', {});
+    dom.emitWin('focus', {});
+    const keysBeforeEnter = mock.stats.keyEvents.length;
+    dom.emitWin('keydown', { code: 'Enter', key: 'Enter', preventDefault() {} });
+    dom.emitWin('keyup', { code: 'Enter', key: 'Enter' });
+    assert.equal(mock.stats.keyEvents.length, keysBeforeEnter + 2, 'blur clears retryKey so next Enter keyup is not swallowed');
+
+    // TD-018: post-restore first-frame redraw failure (render returns 0) surfaces error + retry + persistent reload,
+    // does NOT spin render/advance in rAF, and recovers cleanly on retry without advancing committed steps.
+    let renderAttempts = 0;
+    let renderOk = false;
+    mock.mod._nova_r2d_render = () => { ++renderAttempts; return renderOk ? 1 : 0; };
+    mock.mod._nova_r2d_context_restored = () => { ++attempts; return originalRestore(); };
+    lose();
+    restore();
+    assert.equal(dom.statusEl.dataset.reason, 'context_redraw_failed');
+    assert.equal(dom.statusEl.dataset.recoveryFailures, '1');
+    assert.equal(api.contextRecoveryState().firstFrameRedrawFailed, true);
+    assert.equal(api.snapshot().awaitingFirstFrame, true);
+    const rendersAfterFirstFail = renderAttempts;
+    dom.flushRaf(140);
+    assert.equal(renderAttempts, rendersAfterFirstFail, 'rAF must not spin render while awaiting user redraw retry');
+    assert.equal(mock.stats.advanceCalls, before);
+    assert.equal(api.feedKey(65, true), false);
+    // Second redraw failure via #nova-retry -> persistent redraw failure with reload fallback.
+    button('context_redraw_failed').onclick();
+    assert.equal(dom.statusEl.dataset.reason, 'context_redraw_failed');
+    assert.equal(dom.statusEl.dataset.recoveryPersistent, 'true');
+    assert.match(dom.statusEl.textContent, /Persistent Redraw Failure/i);
+    assert.ok(dom.statusEl.reloadButton, 'persistent redraw failure exposes reload fallback');
+    // Third redraw attempt via host retryContextRecovery succeeds.
+    renderOk = true;
+    const hostRedraw = api.retryContextRecovery();
+    assert.equal(hostRedraw.ok, true);
+    assert.equal(hostRedraw.firstFrameDrawn, true);
+    assert.equal(dom.statusEl.hidden, true);
+    assert.equal(dom.statusEl.button, null);
+    assert.equal(dom.statusEl.reloadButton, null);
+    assert.equal(api.contextRecoveryState().firstFrameRedrawFailed, false);
+    assert.equal(mock.stats.advanceCalls, before);
+    mock.mod._nova_r2d_render = originalRender;
+
+    // TD-018: shutdown cancels pending controls and rejects host retryContextRecovery.
+    mock.mod._nova_r2d_context_restored = () => { ++attempts; return 0; };
+    lose();
+    restore();
+    const afterExit = button().onclick;
+    api.shutdown();
+    delete globalThis.__novaRuntime2D;
+    assert.equal(dom.statusEl.button, null);
+    assert.equal(dom.statusEl.reloadButton, null);
+    afterExit();
+    assert.equal(api.retryContextRecovery().reason, 'shutdown');
+    assert.equal(attempts, 8, 'shutdown cancels pending controls');
 
   } finally {
     globalThis.__novaRuntime2D?.shutdown();

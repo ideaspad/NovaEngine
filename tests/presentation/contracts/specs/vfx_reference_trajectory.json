@@ -1,0 +1,231 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.b/vfx_reference_trajectory",
+  "purpose": "Exact hand-verified reference trajectory for 4-node effect ab00000000000001 (seed 424242, 120 Hz, anchor (120t,0)) covering VFX_ACCEPTANCE steps 0/2/15/31/32/33/44/45/46/59/60/61/62/74/89/90/92, 0/1/4 substeps, RNG hash, rate+distance, analytic wraparound, and 5 fault-injection points.",
+  "effectGuid": "ab00000000000001",
+  "seed": 424242,
+  "stepHz": 120,
+  "stepSeconds": 0.008333333333333333,
+  "anchorFormula": "anchor(t) = (120 * t, 0); at step k, t = k / 120, anchor = (k, 0)",
+  "dependencyGroups": [
+    {"groupIndex": 0, "emitters": [10], "preferredPath": "AnalyticGpu", "fallbackPath": "Cpu"},
+    {"groupIndex": 1, "emitters": [20, 30], "preferredPath": "ComputeGpu", "fallbackPath": "Cpu", "mustNotSplit": true},
+    {"groupIndex": 2, "emitters": [40], "preferredPath": "ComputeGpu", "fallbackPath": "Cpu"}
+  ],
+  "channelRngVector": {
+    "sourceDoc": "docs/architecture/presentation/vfx.md §4.2",
+    "inputWordsU32": [1, 0, 7, 0, 0, 0, 1],
+    "expectedHashU32": 2474329373,
+    "expectedHashHex": "0x937b451d",
+    "expectedXiNumerator": 9665349,
+    "expectedXiDenominator": 16777216
+  },
+  "checkpoints": [
+    {
+      "step": 0,
+      "anchor": [0.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.0, "alpha": 0.0, "worldPos": [0.0, 0.0]},
+      "node20": {"alive": 0, "birthSeqs": [], "acceptedTotal": 0, "droppedTotal": 0},
+      "node30": {"alive": 0, "birthSeqs": [], "acceptedTotal": 0, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [0.0, 0.0], "trailPoints": 1},
+      "drainLatched": false
+    },
+    {
+      "step": 2,
+      "anchor": [2.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.03333333333333333, "alpha": 0.044444444444444446, "worldPos": [2.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [0], "positions": [[1.5, 0.0]], "velocities": [[0.0, -12.0]], "ageSteps": [0], "acceptedTotal": 1, "droppedTotal": 0},
+      "node30": {"alive": 0, "birthSeqs": [], "acceptedTotal": 0, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [2.0, 0.0], "trailPoints": 3},
+      "drainLatched": false
+    },
+    {
+      "step": 15,
+      "anchor": [15.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.25, "alpha": 0.3333333333333333, "worldPos": [15.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [0], "positions": [[1.5, -1.3]], "ageSteps": [13], "acceptedTotal": 1, "droppedTotal": 0},
+      "node30": {"alive": 0, "birthSeqs": [], "acceptedTotal": 0, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [15.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 31,
+      "anchor": [31.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.5166666666666667, "alpha": 0.6888888888888889, "worldPos": [31.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [0], "positions": [[1.5, -2.9]], "velocities": [[0.0, -12.0]], "ageSteps": [29], "acceptedTotal": 1, "droppedTotal": 0},
+      "node30": {"alive": 0, "birthSeqs": [], "acceptedTotal": 0, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [31.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 32,
+      "anchor": [32.0, 0.0],
+      "frozenParent20DeathSnapshot": {"birthSeq": 0, "pos": [1.5, -2.9], "vel": [0.0, -12.0]},
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.5333333333333333, "alpha": 0.7111111111111111, "worldPos": [32.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, 0.0]], "velocities": [[0.0, -12.0]], "ageSteps": [0], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[1.5, -2.9], [1.5, -2.9]], "velocities": [[6.0, -6.0], [6.0, -6.0]], "ageSteps": [0, 0], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [32.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 33,
+      "anchor": [33.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.55, "alpha": 0.7333333333333333, "worldPos": [33.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -0.1]], "velocities": [[0.0, -12.0]], "ageSteps": [1], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[1.55, -2.95], [1.55, -2.95]], "velocities": [[6.0, -6.0], [6.0, -6.0]], "ageSteps": [1, 1], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [33.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 44,
+      "anchor": [44.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.7333333333333333, "alpha": 0.9777777777777777, "alphaExact": "44/45", "worldPos": [44.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -1.2]], "ageSteps": [12], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[2.1, -3.5], [2.1, -3.5]], "ageSteps": [12, 12], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [44.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 45,
+      "anchor": [45.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.75, "alpha": 1.0, "alphaExact": "1", "worldPos": [45.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -1.3]], "ageSteps": [13], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[2.15, -3.55], [2.15, -3.55]], "ageSteps": [13, 13], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [45.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 46,
+      "anchor": [46.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "angleRad": 0.7666666666666667, "alpha": 0.9777777777777777, "alphaExact": "44/45", "worldPos": [46.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -1.4]], "ageSteps": [14], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[2.2, -3.6], [2.2, -3.6]], "ageSteps": [14, 14], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [46.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 59,
+      "anchor": [59.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "worldPos": [59.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -2.7]], "ageSteps": [27], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[2.85, -4.25], [2.85, -4.25]], "ageSteps": [27, 27], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 1, "birthSeqs": [0], "worldPos": [59.0, 0.0], "trailPoints": 15},
+      "drainLatched": false
+    },
+    {
+      "step": 60,
+      "anchor": [60.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "worldPos": [60.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -2.8]], "ageSteps": [28], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[2.9, -4.3], [2.9, -4.3]], "ageSteps": [28, 28], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "trailPoints": 14, "keepTailPreservesUnexpired": true},
+      "drainLatched": false
+    },
+    {
+      "step": 61,
+      "anchor": [61.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "worldPos": [61.0, 0.0]},
+      "node20": {"alive": 1, "birthSeqs": [1], "positions": [[31.5, -2.9]], "ageSteps": [29], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [0, 1], "positions": [[2.95, -4.35], [2.95, -4.35]], "ageSteps": [29, 29], "acceptedTotal": 2, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "trailPoints": 13},
+      "drainLatched": false
+    },
+    {
+      "step": 62,
+      "anchor": [62.0, 0.0],
+      "frozenParent20DeathSnapshot": {"birthSeq": 1, "pos": [31.5, -2.9], "vel": [0.0, -12.0]},
+      "node10": {"alive": 1, "birthSeqs": [0], "worldPos": [62.0, 0.0]},
+      "node20": {"alive": 0, "birthSeqs": [], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [2, 3], "positions": [[31.5, -2.9], [31.5, -2.9]], "velocities": [[6.0, -6.0], [6.0, -6.0]], "ageSteps": [0, 0], "acceptedTotal": 4, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "trailPoints": 12},
+      "drainLatched": false
+    },
+    {
+      "step": 74,
+      "anchor": [74.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "worldPos": [74.0, 0.0]},
+      "node20": {"alive": 0, "birthSeqs": [], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [2, 3], "positions": [[32.1, -3.5], [32.1, -3.5]], "ageSteps": [12, 12], "acceptedTotal": 4, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "trailPoints": 0},
+      "drainLatched": false
+    },
+    {
+      "step": 89,
+      "anchor": [89.0, 0.0],
+      "node10": {"alive": 1, "birthSeqs": [0], "alphaExact": "1/45", "worldPos": [89.0, 0.0]},
+      "node20": {"alive": 0, "birthSeqs": [], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [2, 3], "positions": [[32.85, -4.25], [32.85, -4.25]], "ageSteps": [27, 27], "acceptedTotal": 4, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "trailPoints": 0},
+      "drainLatched": false
+    },
+    {
+      "step": 90,
+      "anchor": [90.0, 0.0],
+      "node10": {"alive": 0, "birthSeqs": [], "acceptedTotal": 1, "droppedTotal": 0},
+      "node20": {"alive": 0, "birthSeqs": [], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 2, "birthSeqs": [2, 3], "positions": [[32.9, -4.3], [32.9, -4.3]], "ageSteps": [28, 28], "acceptedTotal": 4, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "trailPoints": 0},
+      "drainLatched": false
+    },
+    {
+      "step": 92,
+      "anchor": [92.0, 0.0],
+      "node10": {"alive": 0, "birthSeqs": [], "acceptedTotal": 1, "droppedTotal": 0},
+      "node20": {"alive": 0, "birthSeqs": [], "acceptedTotal": 2, "droppedTotal": 1},
+      "node30": {"alive": 0, "birthSeqs": [], "acceptedTotal": 4, "droppedTotal": 0},
+      "node40": {"alive": 0, "birthSeqs": [], "acceptedTotal": 1, "droppedTotal": 0, "trailPoints": 0},
+      "drainLatched": true,
+      "drainStep": 92,
+      "finalAcceptedByNode": {"10": 1, "20": 2, "30": 4, "40": 1},
+      "finalDroppedByNode": {"10": 0, "20": 1, "30": 0, "40": 0}
+    }
+  ],
+  "substepEquivalenceCases": {
+    "zeroStepRedrawAfter32": {"fromStep": 32, "substeps": 0, "mustNotMutateStateOrBirthSeq": true},
+    "fourStepBatch29To33": {"fromStep": 29, "substeps": 4, "targetStep": 33, "mustMatchSingleStepAt33": true},
+    "drainCross89To93": {"fromStep": 89, "substeps": 4, "targetStep": 93, "expectedLatchedDrainStep": 92, "expectedSingleNotificationAfterDelay": 1}
+  },
+  "rateAndDistanceNumericVector": {
+    "sourceDoc": "docs/architecture/presentation/vfx.md §3.2",
+    "stepSeconds": 0.25,
+    "capacity": 2,
+    "lifetimeSeconds": 0.5,
+    "ratePerSec": 4.0,
+    "ratePerUnit": 0.5,
+    "anchorSpeedX": 4.0,
+    "anchorStopX": 3.0,
+    "bursts": [{"time": 0.0, "count": 1}, {"time": 0.5, "count": 1}],
+    "steps": [
+      {"t": 0.00, "alive": [[0, 0.00, 0.0]], "distRem": 0.0, "dropped": 0},
+      {"t": 0.25, "alive": [[0, 0.25, 0.0], [1, 0.00, 1.0]], "distRem": 0.5, "dropped": 0},
+      {"t": 0.50, "alive": [[1, 0.25, 1.0], [2, 0.00, 2.0]], "distRem": 0.0, "dropped": 2},
+      {"t": 0.75, "alive": [[2, 0.25, 2.0], [3, 0.00, 3.0]], "distRem": 0.5, "dropped": 2},
+      {"t": 1.00, "alive": [[3, 0.25, 3.0], [4, 0.00, 3.0]], "distRem": 0.5, "dropped": 2}
+    ]
+  },
+  "analyticWraparoundVector": {
+    "sourceDoc": "docs/architecture/presentation/particle-analytic.md §6.1",
+    "stepSeconds": 0.25,
+    "birthStepLowHex": "0xfffffffe",
+    "lifetimeSeconds": 2.0,
+    "initialCenter": [10.0, 20.0],
+    "initialVelocity": [3.0, -2.0],
+    "acceleration": [0.0, 4.0],
+    "velocityOffsetXRecords": [[0.0, 0.0, 4.0, 0.0], [1.0, 4.0, 0.0, 2.0]],
+    "alphaStepAtHalf": {"before": 0.25, "atAndAfter": 1.0},
+    "samples": [
+      {"stepDelta": 0, "currentLowHex": "0xfffffffe", "ageSec": 0.0, "expectedCenter": [10.0, 20.0], "alpha": 0.25, "alive": true},
+      {"stepDelta": 2, "currentLowHex": "0x00000000", "ageSec": 0.5, "expectedCenter": [11.75, 19.5], "alpha": 0.25, "alive": true},
+      {"stepDelta": 4, "currentLowHex": "0x00000002", "ageSec": 1.0, "expectedCenter": [14.0, 20.0], "alpha": 1.0, "alive": true, "diagRgba8CenterTimes16": [224, 0, 64, 1], "wrongLinearIntegralX": 15.0},
+      {"stepDelta": 7, "currentLowHex": "0x00000005", "ageSec": 1.75, "expectedCenter": [18.3125, 22.625], "alpha": 1.0, "alive": true},
+      {"stepDelta": 8, "currentLowHex": "0x00000006", "ageSec": 2.0, "alive": false}
+    ]
+  },
+  "fiveFaultInjectionPoints": [
+    {"id": "F1_last_post_update_failure", "mustNotHappen": "early_fact_or_receipt_publish", "nextValidOp": "retry_same_input_receive_fact_once"},
+    {"id": "F2_visual_notify_last_slot_full", "mustNotHappen": "partial_property_write_or_logic_replay", "nextValidOp": "restore_capacity_reprepare_same_interval"},
+    {"id": "F3_preview_last_binding_invalid", "mustNotHappen": "partial_gpu_work_after_known_preflight_fail", "nextValidOp": "restore_binding_record_same_advance_seq"},
+    {"id": "F4_compute_accepted_present_failed", "mustNotHappen": "re_simulate_step_32_on_same_page", "nextValidOp": "redraw_only_or_rebuild_from_trusted_checkpoint"},
+    {"id": "F5_closed_doc_reused_slot_stale_reply", "mustNotHappen": "write_new_doc_or_reuse_in_flight_target", "nextValidOp": "stale_cleanup_only_new_doc_first_frame_and_hit_pass"}
+  ]
+}

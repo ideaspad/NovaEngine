@@ -173,6 +173,7 @@ struct GlVaoAttribKey {
     rhi::u32 glBuffer = 0;
     rhi::u64 bufferHandleRaw = 0;
     rhi::u32 stride = 0;
+    rhi::u32 segmentBaseOffset = 0;
     rhi::u32 relativeOffset = 0;
     rhi::VertexFormat format = rhi::VertexFormat::Float32;
     rhi::u8 divisor = 0;
@@ -181,20 +182,21 @@ struct GlVaoAttribKey {
 
     [[nodiscard]] bool operator==(const GlVaoAttribKey& o) const noexcept {
         return location == o.location && glBuffer == o.glBuffer && bufferHandleRaw == o.bufferHandleRaw &&
-               stride == o.stride && relativeOffset == o.relativeOffset && format == o.format &&
-               divisor == o.divisor && isInteger == o.isInteger && normalized == o.normalized;
+               stride == o.stride && segmentBaseOffset == o.segmentBaseOffset && relativeOffset == o.relativeOffset &&
+               format == o.format && divisor == o.divisor && isInteger == o.isInteger && normalized == o.normalized;
     }
 };
 
 struct GlVaoKey {
+    rhi::u32 contextGeneration = 0;
     rhi::u32 attribCount = 0;
     rhi::u32 indexGlBuffer = 0;
     rhi::u64 indexHandleRaw = 0;
     GlVaoAttribKey attribs[kMaxVaoAttribs]{};
 
     [[nodiscard]] bool operator==(const GlVaoKey& o) const noexcept {
-        if (attribCount != o.attribCount || indexGlBuffer != o.indexGlBuffer ||
-            indexHandleRaw != o.indexHandleRaw) {
+        if (contextGeneration != o.contextGeneration || attribCount != o.attribCount ||
+            indexGlBuffer != o.indexGlBuffer || indexHandleRaw != o.indexHandleRaw) {
             return false;
         }
         for (rhi::u32 i = 0; i < attribCount; ++i) {
@@ -342,7 +344,7 @@ struct DrawState {
 };
 
 template <typename T>
-[[nodiscard]] inline bool PushBack(Array<T>& array, const T& value) noexcept {
+[[nodiscard]] inline bool PushBack(rhi::detail::PodVec<T>& array, const T& value) noexcept {
     if (array.Size() >= array.Capacity()) {
         if (array.Capacity() > (SIZE_MAX / 2u)) {
             return false;
@@ -356,7 +358,7 @@ template <typename T>
 }
 
 template <typename T>
-inline void EraseAt(Array<T>& array, size_t index) noexcept {
+inline void EraseAt(rhi::detail::PodVec<T>& array, size_t index) noexcept {
     if (index >= array.Size()) {
         return;
     }
@@ -398,9 +400,9 @@ struct Impl {
     rhi::BackendObjectTable<rhi::SamplerTag, GlSamplerEntry> samplers;
     rhi::BackendObjectTable<rhi::ShaderModuleTag, GlShaderEntry> shaders;
     rhi::BackendObjectTable<rhi::RenderPipelineTag, GlPipelineEntry> pipelines;
-    Array<GlProgramEntry> programs;
-    Array<GlFboEntry> fbos;
-    Array<GlInFlightSync> inFlightSyncs;
+    rhi::detail::PodVec<GlProgramEntry> programs;
+    rhi::detail::PodVec<GlFboEntry> fbos;
+    rhi::detail::PodVec<GlInFlightSync> inFlightSyncs;
     GlVaoCacheSlot vaoCache[kMaxCachedVaos]{};
     GlStateCache state{};
     WebGL2ProgramStats programStats{};

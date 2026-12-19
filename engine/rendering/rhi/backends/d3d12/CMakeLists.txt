@@ -21,6 +21,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja")
         TARGET_DIRECTORY ${_d3d12_targets} APPEND PROPERTY OBJECT_DEPENDS
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_device.hpp"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_commands.inc"
+        "${CMAKE_CURRENT_LIST_DIR}/d3d12_compute.inc"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_core.inc"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_pipeline.inc"
         "${CMAKE_CURRENT_LIST_DIR}/d3d12_surface.inc")

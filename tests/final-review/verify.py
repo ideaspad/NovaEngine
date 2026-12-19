@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -314,6 +315,103 @@ OUTSIDE_BATCH_CLASSIFICATION = {
     "tests/vfx_stress/verify.py": (
         "legacy_or_manual_probe",
         "On-demand VFX2D high-throughput boundary stress suite (opt-in via --extra-suite)",
+    ),
+    # 2D Presentation, VFX & Runtime2D TD-014..022 standalone package verification suites (opt-in via --extra-suite):
+    "tests/presentation/contracts/verify_contracts.py": (
+        "legacy_or_manual_probe",
+        "Standalone P00 presentation/VFX canonical golden vector and schema contract verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P02/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P02 unified v2/v3 shader container reader and TD-019 pass verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P03/verify.py": (
+        "device_or_external_blocked",
+        "Standalone P03 Spine private bridge gate verifier; live official spine-cpp 4.2 vendor runtime parity requires admitted vendor checkout",
+    ),
+    "tests/presentation/P04/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P04 scene presentation hierarchy, PrefabTree NPTR v1, and object pool verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P07/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P07 presentation asset catalog NPAC/NBL1/NSM1/NAT2/NPTR/NEF1 reader verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P08/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P08 shader compiler reflection, unified v3 container, and fragment verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P09/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P09 presentation asset baker NPAC/NPTR/NSM1/NEF1 cook verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P11/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P11 Renderer2D sorting groups, param pages, SpriteMask, and dual-stream verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P12/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P12 VFX NEF1 compiler and deterministic CPU reference runtime verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P13/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P13 multi-camera director, parallax, RenderTexture pool, and readback verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P14/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P14 sprite extraction, NSM1/NAT2 sub-sprites, 9-slice, and tiled verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P15/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P15 shared trail/ribbon/line dynamic mesh and Painter2D geometry verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P16/verify.py": (
+        "device_or_external_blocked",
+        "Standalone P16 Spine 2D bridge verifier; verified against P03 ContractMock while official spine-cpp 4.2 vendor admission is pending",
+    ),
+    "tests/presentation/P17/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P17 analytic GPU particle curve-table, birth-page, and Slang verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P18/verify.py": (
+        "device_or_external_blocked",
+        "Standalone P18 GPU compute RHI protocol and reflection verifier; live Vulkan/D3D12/Metal compute dispatch requires hardware GPU run",
+    ),
+    "tests/presentation/P18/verify_d3d12_hw.py": (
+        "device_or_external_blocked",
+        "Standalone P18 live Windows D3D12 hardware compute, ExecuteIndirect, P19 compaction, and windows_dx12 shell verifier (requires D3D12 GPU hardware)",
+    ),
+    "tests/presentation/P19/verify.py": (
+        "device_or_external_blocked",
+        "Standalone P19 stateful GPU compute particle runtime and Slang/SPIR-V verifier; live hardware GPU compute execution requires target GPU",
+    ),
+    "tests/presentation/P20/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P20 RmlUi presentation bridge and dynamic UI geometry verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P21/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P21 script dual-bridge (Interpreter + NanoAOT) and TD-017 parity verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P22/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P22 presentation quality tiers, hysteresis, and telemetry verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/P24/verify.py": (
+        "device_or_external_blocked",
+        "Standalone P24 enhanced routing (Compute + Spine) suite; live hardware Compute & official Spine vendor admission gated on external hardware/SDK",
+    ),
+    "tests/presentation/integration/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone P23 presentation assembly, TD-019 project shaderPasses, V00, and V17 integration verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/td022_ui_memory/verify.py": (
+        "legacy_or_manual_probe",
+        "Standalone TD-022 UI dynamic geometry slot reuse memory benchmark and regression verifier (opt-in via --extra-suite)",
+    ),
+    "tests/presentation/td_runtime_chain/verify.py": (
+        "covered_by_parent_suite",
+        "Standalone TD-014/015/016/020 Runtime2D execution-chain verifier; covered by runtime_2d suite",
     ),
 }
 
@@ -651,8 +749,8 @@ def batch_gate(expected, results, revision, batch_id, out=None, *, evidence_file
     require(expected and len(results) == len(set(expected)) == len(expected)
             and {r["name"] for r in results} == set(expected),
             "missing or duplicate batch entry")
-    require(revision and all(r["revision"] == revision for r in results), "mixed revisions")
-    require(batch_id and all(r.get("batch_id") == batch_id for r in results), "mixed batches")
+    require(nonblank(revision) and all(r["revision"] == revision for r in results), "mixed revisions")
+    require(nonblank(batch_id) and all(r.get("batch_id") == batch_id for r in results), "mixed batches")
     if out is not None:
         plan = read(out / "plan.json")
         require(plan.get("revision") == revision and plan.get("batch_id") == batch_id
@@ -1506,6 +1604,51 @@ def inventory_complete(audit):
             and all(row["entry_exists"] and row["evidence_exists"] for row in audit["standalone_suites"]))
 
 
+def nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def valid_digest(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{64}", value))
+
+
+def valid_measurement(value):
+    """Zero is a measurement. A flag, an empty value or a non-finite sample is not."""
+    if isinstance(value, list):
+        return bool(value) and all(valid_measurement(v) for v in value)
+    if isinstance(value, dict):
+        return bool(value) and all(nonblank(k) and valid_measurement(v) for k, v in value.items())
+    return type(value) is int or (type(value) is float and math.isfinite(value)) or nonblank(value)
+
+
+def complete_release_inventory(inv):
+    """Reconcile counts with actual passing entries, including optional extra suites."""
+    if inv.get("tier") not in ("all", "release") or inv.get("uncategorized") != 0:
+        return False
+    paths, names = set(), set()
+    outside = 0
+    for row in inv.get("rows", []):
+        path, name = row.get("script"), row.get("name")
+        if not nonblank(path) or path in paths or not valid_digest(row.get("sha256")):
+            return False
+        paths.add(path)
+        if row.get("state") == "outside_batch":
+            if name is not None or row.get("registered_name") is not None or path not in OUTSIDE_BATCH_CLASSIFICATION:
+                return False
+            outside += 1
+        elif (row.get("state") != "pass" or not nonblank(name) or name in names
+              or row.get("registered_name") != (name if name in SUITES else None)
+              or (name in SUITES and SUITES[name] != path)):
+            return False
+        else:
+            names.add(name)
+    counts = inv.get("counts", {})
+    expected = {"pass": len(names), "fail": 0, "not_run": 0, "outside_batch": outside, "missing_script": 0}
+    return (inv.get("required") == len(SUITES) and inv.get("selected") == len(names)
+            and inv.get("discovered") == len(paths) and not inv.get("uncategorized_scripts")
+            and all(type(counts.get(k)) is int and counts[k] == v for k, v in expected.items()))
+
+
 def evaluate_gates(engineering_ok, audit, gate_mode="engineering", *, inventory_only=False):
     """Explicitly separate engineering_regression_gate from product_release_gate.
 
@@ -1554,11 +1697,13 @@ def evaluate_gates(engineering_ok, audit, gate_mode="engineering", *, inventory_
             ))
     package = audit.get("web_artifact_sha256")
 
-    def measured_for_package(row):
-        return (row.get("status") == "pass" and row.get("measured") not in (None, "")
-                and all(audit.get(k) and row.get(k) == audit[k] for k in ("revision", "batch_id"))
-                and isinstance(package, str) and re.fullmatch("[0-9a-f]{64}", package)
+    def same_package(row):
+        return (all(nonblank(audit.get(k)) and row.get(k) == audit[k] for k in ("revision", "batch_id"))
+                and valid_digest(package)
                 and row.get("artifact_sha256") == package)
+
+    def measured_for_package(row):
+        return row.get("status") == "pass" and valid_measurement(row.get("measured")) and same_package(row)
 
     for g in audit.get("gates", []):
         if not measured_for_package(g):
@@ -1583,7 +1728,7 @@ def evaluate_gates(engineering_ok, audit, gate_mode="engineering", *, inventory_
             release_blockers.append(dict(category="coverage", target=label, status="incomplete",
                                          detail="Missing, duplicate or unexpected release evidence"))
 
-    if inv.get("tier") not in ("all", "release") or inv.get("uncategorized") != 0:
+    if not complete_release_inventory(inv):
         release_blockers.append(dict(category="inventory", target="release", status="incomplete",
                                      detail="A complete release-tier inventory is required"))
     check_coverage("registered suites",
@@ -1605,6 +1750,7 @@ def evaluate_gates(engineering_ok, audit, gate_mode="engineering", *, inventory_
         # A true caller flag cannot substitute for a non-empty, completed plan.
         engineering_ok = (engineering_ok and inv.get("selected", 0) > 0
                           and inv.get("counts", {}).get("pass", 0) == inv["selected"]
+                          and all(inv["counts"].get(k, 0) == 0 for k in ("fail", "not_run"))
                           and inv.get("uncategorized") == 0 and not inv.get("missing_required")
                           and not inv.get("missing_registered")
                           and not inv.get("counts", {}).get("missing_script", 0)
@@ -1934,10 +2080,19 @@ def verify_archive_readback(directory):
                          f"unchecked={unchecked}, unlisted={sorted(files.keys() - recorded.keys())}")
     # Validate all recorded evidence_files entries are strictly local relative paths with valid digests.
     protected_archive_paths(out, report)
-    if report.get("product_release_gate") == "approved" or report.get("gates", {}).get("product_release_gate") == "approved":
-        rechecked = evaluate_gates(True, audit, gate_mode="release", inventory_only=False)
-        require(rechecked["product_release_gate"] == "approved" and rechecked["exit_code"] == EXIT_OK,
-                "tampered product_release_gate approval in archive")
+    # Old engineering-only archives may lack the dual-gate summary. If a
+    # decision is recorded, every representation must agree with the ledger.
+    fields = ("gate_mode", "product_release_gate", "exit_code")
+    if ("gate_mode" in plan or audit.get("status") == "approved"
+            or any(k in report for k in (*fields, "gates", "status"))):
+        mode = plan.get("gate_mode", report.get("gate_mode"))
+        rechecked = evaluate_gates(True, audit, gate_mode=mode)
+        require(report.get("local_regression") == "pass"
+                and report.get("status") == rechecked["product_release_gate"]
+                and all(report.get(k) == rechecked[k] for k in fields)
+                and report.get("gates") == rechecked
+                and (audit.get("status") != "approved" or rechecked["product_release_gate"] == "approved"),
+                "tampered product_release_gate or inconsistent archive summary")
     require(report["engineering_regression_gate"] == "pass" and not report.get("invalid_evidence")
             and audit["ci"]["tier_plan"] == standard_plan
             and all(r["sha256"] and frozen.get(r["path"]) == r["sha256"]

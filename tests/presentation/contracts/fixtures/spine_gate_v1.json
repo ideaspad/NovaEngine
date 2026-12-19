@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/spine_gate_v1",
+  "purpose": "Frozen P03 Spine admission contract, SPN1 v1 structural binary vector (328 bytes), disabled-build isolation requirements, and two-instance Sequence isolation test contract (spine.md §1, §2.3, §7.1).",
+  "admissionGate": {
+    "targetRuntime": "spine-cpp 4.2",
+    "targetExportVersion": "4.2.43",
+    "majorMinorExactMatchRequired": true,
+    "vendorHeadersIsolatedBehind": "engine/extension/spine/",
+    "zeroStlInPublicHeaders": true,
+    "licenseAuditRequiredBeforeDistribution": [
+      "development_scope",
+      "engine_redistribution_scope",
+      "shipped_game_distribution_scope",
+      "sample_asset_authorization"
+    ],
+    "vendorPresenceStatusAtP00Freeze": "unverified_pending_p03_audit",
+    "fallbackWhenVendorAbsent": {
+      "allowNonSkeletonTestsWithColorPatchesAndRecordedMatrices": true,
+      "v15StatusMustRemain": "untested_or_blocked",
+      "fullV17CharacterBranchMustRemain": "untested_or_blocked"
+    }
+  },
+  "disabledBuildContract": {
+    "zeroSpineLinkerSymbols": true,
+    "zeroResidentSpinePools": true,
+    "zeroEmptyUpdateRegistrations": true,
+    "catalogWithRequiredKind8EntryMustReject": true,
+    "catalogWithoutKind8EntryMustBootCleanly": true
+  },
+  "spn1StructuralVectorV1": {
+    "note": "Pure structural payload vector from spine.md §2.3; validates NBL1+SPN1 framing only and does NOT substitute for live official Spine parser verification.",
+    "envelopePrefix": "NBL1",
+    "catalogKind": 8,
+    "header": {
+      "magic": "SPN1",
+      "version": 1,
+      "format": 1,
+      "formatName": "json",
+      "reserved0": 0,
+      "bodyTotalBytes": 324,
+      "scale": 1.0,
+      "exportMajor": 4,
+      "exportMinor": 2,
+      "exportPatch": 43,
+      "reserved1": 0,
+      "requiredCapabilityBits": 3,
+      "reserved2": 0,
+      "sections": {
+        "skeleton": [64, 100],
+        "atlas": [164, 80],
+        "pageTable": [244, 48],
+        "capacityTable": [292, 32]
+      }
+    },
+    "pages": [
+      {
+        "textureGuidHex": "0000000000000021",
+        "width": 512,
+        "height": 512,
+        "sourceEncoding": 0,
+        "uploadEncoding": 1,
+        "filter": 1,
+        "wrapU": 0,
+        "wrapV": 0
+      },
+      {
+        "textureGuidHex": "0000000000000022",
+        "width": 512,
+        "height": 512,
+        "sourceEncoding": 0,
+        "uploadEncoding": 1,
+        "filter": 1,
+        "wrapU": 0,
+        "wrapV": 0
+      }
+    ],
+    "capacityTable": {
+      "bones": 32,
+      "slots": 16,
+      "maxAttachmentVertices": 64,
+      "maxAttachmentIndices": 192,
+      "maxClipContourPoints": 8,
+      "maxPoseVertices": 512,
+      "maxPoseIndices": 1024,
+      "maxMarkersPerLoop": 8
+    },
+    "expectedTotalBytes": 328,
+    "corruptedPageTableLengthNegative": {
+      "section": "pageTable",
+      "validBytes": 48,
+      "corruptBytes": 47,
+      "expectedRejectionLayer": "P07_spn1_structure_validation"
+    }
+  },
+  "twoInstanceSequenceIsolationContract": {
+    "hazard": "spine-cpp 4.2 Sequence::apply mutates attachment region/UV state; two instances sharing an attachment at different phases must not corrupt each other.",
+    "instanceAPhasePage": 0,
+    "instanceBPhasePage": 1,
+    "interleavePoint": "after_instance_A_compute_vertices_before_UV_read",
+    "assertion": "Interleaved output matches serial reference per-instance page, UV, vertices, and indices; if isolation is unproven, parallel evaluation must stay disabled."
+  }
+}

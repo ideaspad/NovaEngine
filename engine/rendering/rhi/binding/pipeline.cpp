@@ -140,6 +140,18 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
     return hash;
 }
 
+[[nodiscard]] u64 HashStageAliases(const PipelineStageAlias* aliases, size_t maxAliases, u32 aliasCount,
+                                   u64 hash) noexcept {
+    const u32 safeAliases = aliasCount < maxAliases ? aliasCount : static_cast<u32>(maxAliases);
+    for (u32 a = 0; a < safeAliases; ++a) {
+        const PipelineStageAlias& alias = aliases[a];
+        const u64 aliasWords[2] = {static_cast<u64>(alias.stage), alias.mayOptimize ? 1u : 0u};
+        hash = Hash64(aliasWords, sizeof(aliasWords), hash);
+        hash = HashStringView(alias.name, hash);
+    }
+    return hash;
+}
+
 [[nodiscard]] u64 HashProgramDesc(const PipelineProgramDesc& programDesc, u64 seed) noexcept {
     const u64 headerWords[4] = {
             static_cast<u64>(programDesc.version),
@@ -178,14 +190,7 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
             const u64 words[6] = {block.group, block.binding, block.bindingPoint, static_cast<u64>(block.visibility),
                                   block.byteSize, block.aliasCount};
             hash = Hash64(words, sizeof(words), hash);
-            const u32 safeAliases = block.aliasCount < block.aliases.Size() ? block.aliasCount
-                                                                            : static_cast<u32>(block.aliases.Size());
-            for (u32 a = 0; a < safeAliases; ++a) {
-                const PipelineStageAlias& alias = block.aliases[a];
-                const u64 aliasWords[2] = {static_cast<u64>(alias.stage), alias.mayOptimize ? 1u : 0u};
-                hash = Hash64(aliasWords, sizeof(aliasWords), hash);
-                hash = HashStringView(alias.name, hash);
-            }
+            hash = HashStageAliases(block.aliases.Data(), block.aliases.Size(), block.aliasCount, hash);
         }
     }
     if (programDesc.combinedSamplers.Data() != nullptr) {
@@ -195,18 +200,12 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
                                   pair.samplerBinding, pair.textureUnit,  static_cast<u64>(pair.visibility),
                                   pair.aliasCount};
             hash = Hash64(words, sizeof(words), hash);
-            const u32 safeAliases = pair.aliasCount < pair.aliases.Size() ? pair.aliasCount
-                                                                          : static_cast<u32>(pair.aliases.Size());
-            for (u32 a = 0; a < safeAliases; ++a) {
-                const PipelineStageAlias& alias = pair.aliases[a];
-                const u64 aliasWords[2] = {static_cast<u64>(alias.stage), alias.mayOptimize ? 1u : 0u};
-                hash = Hash64(aliasWords, sizeof(aliasWords), hash);
-                hash = HashStringView(alias.name, hash);
-            }
+            hash = HashStageAliases(pair.aliases.Data(), pair.aliases.Size(), pair.aliasCount, hash);
         }
     }
     const u64 metalCount = static_cast<u64>(programDesc.metalBindings.Size());
     hash = Hash64(&metalCount, sizeof(metalCount), hash);
+#if !defined(__EMSCRIPTEN__)
     if (programDesc.metalBindings.Data() != nullptr) {
         for (size_t i = 0; i < programDesc.metalBindings.Size(); ++i) {
             const PipelineMetalBinding& mb = programDesc.metalBindings[i];
@@ -215,6 +214,7 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
             hash = Hash64(words, sizeof(words), hash);
         }
     }
+#endif
     return hash;
 }
 
@@ -284,6 +284,7 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
             }
         }
     }
+#if !defined(__EMSCRIPTEN__)
     for (size_t i = 0; i < desc.metalBindings.Size(); ++i) {
         const PipelineMetalBinding& a = desc.metalBindings[i];
         const PipelineMetalBinding& b = *owned.metalBindings.TryGet(i);
@@ -292,6 +293,7 @@ NOVA_RHI_PIPE_NOINLINE Result<void> ProgramFailShipping(ErrorCode code, u32 posi
             return false;
         }
     }
+#endif
     return true;
 }
 
@@ -427,37 +429,36 @@ Result<void> CompileVertexLayout(const VertexLayoutDesc& desc, const Limits& lim
                                  CompiledVertexLayout& out, String* outDiagnostic) noexcept {
     if (!allocator.IsValid()) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.VertexLayout"), StringView("invalid allocator"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.VertexLayout", "invalid allocator", 0));
     }
     if (desc.buffers.Size() > limits.maxVertexBuffers) {
         SetPipelineDiagnostic(outDiagnostic, allocator, "vertex buffer count exceeds maxVertexBuffers");
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.VertexLayout"),
-                                           StringView("too many vertex buffers"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.VertexLayout", "too many vertex buffers", 1));
     }
     if (desc.attributes.Size() > limits.maxVertexAttributes) {
         SetPipelineDiagnostic(outDiagnostic, allocator, "vertex attribute count exceeds maxVertexAttributes");
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.VertexLayout"),
-                                           StringView("too many vertex attributes"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.VertexLayout", "too many vertex attributes", 2));
     }
     Array<NormalizedVertexBuffer> buffers(allocator);
     if (!buffers.Reserve(desc.buffers.Size())) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.VertexLayout"), StringView("buffer allocation failed"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.VertexLayout", "buffer allocation failed", 0));
     }
     for (size_t i = 0; i < desc.buffers.Size(); ++i) {
         const VertexBufferLayout& buffer = desc.buffers[i];
-        if (buffer.slot >= limits.maxVertexBuffers || buffer.stride == 0 || buffer.stride > 4096) {
+        const u32 maxStride = limits.maxVertexBufferStride == 0u ? 4096u : limits.maxVertexBufferStride;
+        if (buffer.slot >= limits.maxVertexBuffers || buffer.stride == 0 || buffer.stride > maxStride) {
             SetPipelineDiagnostic(outDiagnostic, allocator, "invalid vertex buffer slot or stride");
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.VertexLayout"),
-                                               StringView("invalid vertex buffer slot or stride"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.VertexLayout", "invalid vertex buffer slot or stride", static_cast<u32>(i + 1)));
+        }
+        if (buffer.perInstance && !limits.supportsInstancedStepRate) {
+            SetPipelineDiagnostic(outDiagnostic, allocator, "instanced vertex step rate is unsupported");
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.VertexLayout", "instanced vertex step rate is unsupported", static_cast<u32>(i + 1)));
         }
         for (size_t j = 0; j < i; ++j) {
             if (desc.buffers[j].slot == buffer.slot) {
                 SetPipelineDiagnostic(outDiagnostic, allocator, "duplicate vertex buffer slot");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.VertexLayout"),
-                                                   StringView("duplicate vertex buffer slot"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.VertexLayout", "duplicate vertex buffer slot", static_cast<u32>(i + 1)));
             }
         }
         NormalizedVertexBuffer normalized;
@@ -465,35 +466,32 @@ Result<void> CompileVertexLayout(const VertexLayoutDesc& desc, const Limits& lim
         normalized.stride = buffer.stride;
         normalized.perInstance = buffer.perInstance;
         if (!buffers.TryPushBack(normalized)) {
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.VertexLayout"),
-                                               StringView("buffer push failed"), 0});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.VertexLayout", "buffer push failed", 0));
         }
     }
     Array<NormalizedVertexAttribute> attributes(allocator);
     if (!attributes.Reserve(desc.attributes.Size())) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.VertexLayout"), StringView("attribute allocation failed"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.VertexLayout", "attribute allocation failed", 0));
     }
     for (size_t i = 0; i < desc.attributes.Size(); ++i) {
         const VertexAttribute& attribute = desc.attributes[i];
         if (!IsValidVertexFormat(attribute.format)) {
             SetPipelineDiagnostic(outDiagnostic, allocator, "unknown vertex attribute format");
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.VertexLayout"),
-                                               StringView("unknown vertex attribute format"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.VertexLayout", "unknown vertex attribute format", static_cast<u32>(i + 1)));
+        }
+        if (IsVertexFormatInteger(attribute.format) && !limits.supportsIntegerVertexAttributes) {
+            SetPipelineDiagnostic(outDiagnostic, allocator, "integer vertex attributes are unsupported");
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.VertexLayout", "integer vertex attributes are unsupported", static_cast<u32>(i + 1)));
         }
         if (attribute.location >= limits.maxVertexAttributes) {
             SetPipelineDiagnostic(outDiagnostic, allocator, "vertex attribute location exceeds limit");
-            return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.VertexLayout"),
-                                               StringView("vertex attribute location exceeds limit"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.VertexLayout", "vertex attribute location exceeds limit", static_cast<u32>(i + 1)));
         }
         for (size_t j = 0; j < i; ++j) {
             if (desc.attributes[j].location == attribute.location) {
                 SetPipelineDiagnostic(outDiagnostic, allocator, "duplicate vertex attribute location");
-                return Result<void>::Failure(Error{ErrorCode::AlreadyExists, StringView("RHI.VertexLayout"),
-                                                   StringView("duplicate vertex attribute location"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.VertexLayout", "duplicate vertex attribute location", static_cast<u32>(i + 1)));
             }
         }
         const NormalizedVertexBuffer* buffer = nullptr;
@@ -505,16 +503,12 @@ Result<void> CompileVertexLayout(const VertexLayoutDesc& desc, const Limits& lim
         }
         if (buffer == nullptr) {
             SetPipelineDiagnostic(outDiagnostic, allocator, "vertex attribute references undeclared buffer slot");
-            return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.VertexLayout"),
-                                               StringView("vertex attribute buffer slot not declared"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.VertexLayout", "vertex attribute buffer slot not declared", static_cast<u32>(i + 1)));
         }
         const u32 byteSize = VertexFormatByteSize(attribute.format);
         if (attribute.offset > buffer->stride || static_cast<u64>(byteSize) > buffer->stride - attribute.offset) {
             SetPipelineDiagnostic(outDiagnostic, allocator, "vertex attribute exceeds stride (out of bounds)");
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.VertexLayout"),
-                                               StringView("vertex attribute out of bounds for stride"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.VertexLayout", "vertex attribute out of bounds for stride", static_cast<u32>(i + 1)));
         }
         NormalizedVertexAttribute normalized;
         normalized.location = attribute.location;
@@ -524,8 +518,7 @@ Result<void> CompileVertexLayout(const VertexLayoutDesc& desc, const Limits& lim
         normalized.componentCount = VertexFormatComponentCount(attribute.format);
         normalized.byteSize = byteSize;
         if (!attributes.TryPushBack(normalized)) {
-            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.VertexLayout"),
-                                               StringView("attribute push failed"), 0});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.VertexLayout", "attribute push failed", 0));
         }
     }
     // Canonical insertion sort by location/slot for deterministic hashing.
@@ -570,91 +563,73 @@ Result<void> ValidateRenderPipelineState(const RenderPipelineDesc& desc, const L
                                          String* outDiagnostic, DeviceTier tier) noexcept {
     if (desc.layout.value == 0 || desc.vertexShader.value == 0 || desc.fragmentShader.value == 0) {
         SetPipelineDiagnostic(outDiagnostic, AllocatorContext{}, "pipeline requires layout and shader handles");
-        return Result<void>::Failure(Error{ErrorCode::InvalidHandle, StringView("RHI.Pipeline"),
-                                           StringView("pipeline requires valid layout and shader handles"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "RHI.Pipeline", "pipeline requires valid layout and shader handles", 1));
     }
     if (static_cast<u8>(desc.primitive.topology) > static_cast<u8>(PrimitiveTopology::PointList) ||
         static_cast<u8>(desc.primitive.cullMode) > static_cast<u8>(CullMode::Back) ||
         static_cast<u8>(desc.primitive.frontFace) > static_cast<u8>(FrontFace::Clockwise)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                           StringView("unsupported primitive state"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "unsupported primitive state", 2));
     }
     if (!IsValidSampleCount(desc.sampleCount)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                           StringView("unsupported sample count"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "unsupported sample count", 3));
     }
     if (desc.colorTargets.Size() > limits.maxColorAttachments) {
-        return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("RHI.Pipeline"),
-                                           StringView("color target count exceeds limit"), 4});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.Pipeline", "color target count exceeds limit", 4));
     }
     if (desc.colorTargets.IsEmpty() && desc.depthStencil.format == Format::Undefined) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Pipeline"),
-                                           StringView("render pipeline has no color or depth attachment"), 5});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline", "render pipeline has no color or depth attachment", 5));
     }
     for (size_t i = 0; i < desc.colorTargets.Size(); ++i) {
         const ColorTargetState& target = desc.colorTargets[i];
         if (!IsKnownFormat(target.format) || !IsColorFormat(target.format)) {
             SetPipelineDiagnostic(outDiagnostic, AllocatorContext{}, "color target format is not a color format");
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Pipeline"),
-                                               StringView("invalid color target format"), static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline", "invalid color target format", static_cast<u32>(i + 1)));
         }
         const FormatCapabilities caps = GetFormatCapabilities(target.format, tier);
         if (caps.status != CapabilityStatus::Supported || !caps.renderAttachment ||
             (caps.msaaSampleMask & SampleCountBit(desc.sampleCount)) == 0) {
             SetPipelineDiagnostic(outDiagnostic, AllocatorContext{},
                                   "color target format cannot be rendered at sample count");
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                               StringView("color target format or sample count unsupported"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "color target format or sample count unsupported", static_cast<u32>(i + 1)));
         }
         if ((target.writeMask & static_cast<u8>(~0x0Fu)) != 0) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Pipeline"),
-                                               StringView("invalid color write mask"), static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline", "invalid color write mask", static_cast<u32>(i + 1)));
         }
         if (target.blend.enabled) {
             if (!caps.blendable) {
                 SetPipelineDiagnostic(outDiagnostic, AllocatorContext{}, "blend enabled on non-blendable color format");
-                return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                                   StringView("format is not blendable"), static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "format is not blendable", static_cast<u32>(i + 1)));
             }
             if (!IsValidBlendComponent(target.blend.color) || !IsValidBlendComponent(target.blend.alpha)) {
-                return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                                   StringView("unsupported blend factor or operation"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "unsupported blend factor or operation", static_cast<u32>(i + 1)));
             }
         }
     }
     const DepthStencilState& depth = desc.depthStencil;
     if (!IsValidCompareOp(depth.depthCompare)) {
-        return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                           StringView("unsupported depth compare operation"), 6});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "unsupported depth compare operation", 6));
     }
     if (depth.format == Format::Undefined) {
         if (depth.depthWriteEnabled || depth.depthCompare != CompareOp::Always || depth.stencilEnabled) {
             SetPipelineDiagnostic(outDiagnostic, AllocatorContext{},
                                   "depth/stencil write configured without depth attachment");
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Pipeline"),
-                                               StringView("depth/stencil state requires depth attachment"), 7});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline", "depth/stencil state requires depth attachment", 7));
         }
     } else {
         if (!IsKnownFormat(depth.format) || (!IsDepthFormat(depth.format) && !IsStencilFormat(depth.format))) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Pipeline"),
-                                               StringView("depth attachment format is not depth/stencil"), 8});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline", "depth attachment format is not depth/stencil", 8));
         }
         const FormatCapabilities caps = GetFormatCapabilities(depth.format, tier);
         if (caps.status != CapabilityStatus::Supported || !caps.renderAttachment ||
             (caps.msaaSampleMask & SampleCountBit(desc.sampleCount)) == 0) {
-            return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                               StringView("depth attachment format unsupported at sample count"), 9});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "depth attachment format unsupported at sample count", 9));
         }
         if (depth.stencilEnabled) {
             if (!IsStencilFormat(depth.format)) {
-                return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.Pipeline"),
-                                                   StringView("stencil state requires stencil format"), 10});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Pipeline", "stencil state requires stencil format", 10));
             }
             if (!IsValidStencilFace(depth.stencilFront) || !IsValidStencilFace(depth.stencilBack)) {
-                return Result<void>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("RHI.Pipeline"),
-                                                   StringView("unsupported stencil compare or operation"), 11});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::UnsupportedPlatform, "RHI.Pipeline", "unsupported stencil compare or operation", 11));
             }
         }
     }
@@ -804,6 +779,23 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
     }
 
     // 4. Validate merged uniform block bindings.
+    auto validateAliases = [](const PipelineStageAlias* aliases, u32 aliasCount, ShaderStage visibility,
+                              bool requireNonEmpty, u32 pos) noexcept -> Result<void> {
+        for (u32 a = 0; a < aliasCount; ++a) {
+            const PipelineStageAlias& alias = aliases[a];
+            if (!IsSingleGraphicsStage(alias.stage) || !HasStage(visibility, alias.stage) ||
+                (alias.name.Size() != 0 && alias.name.Data() == nullptr) || HasEmbeddedNul(alias.name) ||
+                (requireNonEmpty && (alias.name.IsEmpty() || alias.name.Data() == nullptr))) {
+                return ProgramFail(ErrorCode::InvalidArgument, "invalid stage alias", pos);
+            }
+            for (u32 prev = 0; prev < a; ++prev) {
+                if (aliases[prev].stage == alias.stage) {
+                    return ProgramFail(ErrorCode::AlreadyExists, "duplicate alias stage", pos);
+                }
+            }
+        }
+        return Result<void>::Success();
+    };
     const bool requiresWebGlNames =
             programDesc.targetBackend == BackendType::WebGL2 || deviceBackend == BackendType::WebGL2;
     for (size_t i = 0; i < programDesc.uniformBlocks.Size(); ++i) {
@@ -821,17 +813,10 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
         if (block.byteSize > limits.maxUniformBufferBindingSize) {
             return ProgramFail(ErrorCode::OutOfCapacity, "uniform block byteSize exceeds limit", pos);
         }
-        for (u32 a = 0; a < block.aliasCount; ++a) {
-            const PipelineStageAlias& alias = block.aliases[a];
-            if (!IsSingleGraphicsStage(alias.stage) || !HasStage(block.visibility, alias.stage) ||
-                alias.name.IsEmpty() || alias.name.Data() == nullptr || HasEmbeddedNul(alias.name)) {
-                return ProgramFail(ErrorCode::InvalidArgument, "invalid uniform block stage alias", pos);
-            }
-            for (u32 prev = 0; prev < a; ++prev) {
-                if (block.aliases[prev].stage == alias.stage) {
-                    return ProgramFail(ErrorCode::AlreadyExists, "duplicate uniform block alias stage", pos);
-                }
-            }
+        const Result<void> aliasCheck =
+                validateAliases(block.aliases.Data(), block.aliasCount, block.visibility, true, pos);
+        if (aliasCheck.IsErr()) {
+            return aliasCheck;
         }
         for (size_t j = 0; j < i; ++j) {
             const PipelineUniformBlockMapping& other = programDesc.uniformBlocks[j];
@@ -849,9 +834,9 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
     //    distinct samplers on distinct texture units is explicitly supported).
     u32 vertexTextureUnits = 0;
     u32 fragmentTextureUnits = 0;
-    const u32 maxCombinedUnits = limits.maxSampledTexturesPerShaderStage <= (UINT32_MAX / 2u)
-                                         ? limits.maxSampledTexturesPerShaderStage * 2u
-                                         : UINT32_MAX;
+    const u32 maxVertexUnits = EffectiveVertexTextureUnits(limits);
+    const u32 maxFragmentUnits = EffectiveFragmentTextureUnits(limits);
+    const u32 maxCombinedUnits = EffectiveCombinedTextureUnits(limits);
     for (size_t i = 0; i < programDesc.combinedSamplers.Size(); ++i) {
         const u32 pos = static_cast<u32>(i + 1);
         const PipelineCombinedSamplerMapping& pair = programDesc.combinedSamplers[i];
@@ -868,18 +853,10 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
         if (pair.textureUnit >= maxCombinedUnits) {
             return ProgramFail(ErrorCode::OutOfCapacity, "combined sampler textureUnit exceeds device unit limit", pos);
         }
-        for (u32 a = 0; a < pair.aliasCount; ++a) {
-            const PipelineStageAlias& alias = pair.aliases[a];
-            if (!IsSingleGraphicsStage(alias.stage) || !HasStage(pair.visibility, alias.stage) ||
-                (alias.name.Size() != 0 && alias.name.Data() == nullptr) || HasEmbeddedNul(alias.name) ||
-                (requiresWebGlNames && alias.name.IsEmpty())) {
-                return ProgramFail(ErrorCode::InvalidArgument, "invalid combined sampler stage alias", pos);
-            }
-            for (u32 prev = 0; prev < a; ++prev) {
-                if (pair.aliases[prev].stage == alias.stage) {
-                    return ProgramFail(ErrorCode::AlreadyExists, "duplicate combined sampler alias stage", pos);
-                }
-            }
+        const Result<void> aliasCheck =
+                validateAliases(pair.aliases.Data(), pair.aliasCount, pair.visibility, requiresWebGlNames, pos);
+        if (aliasCheck.IsErr()) {
+            return aliasCheck;
         }
         for (size_t j = 0; j < i; ++j) {
             const PipelineCombinedSamplerMapping& other = programDesc.combinedSamplers[j];
@@ -908,14 +885,28 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
             ++fragmentTextureUnits;
         }
     }
-    if (vertexTextureUnits > limits.maxSampledTexturesPerShaderStage ||
-        fragmentTextureUnits > limits.maxSampledTexturesPerShaderStage) {
+    if (vertexTextureUnits > maxVertexUnits) {
         SetPipelineDiagnostic(outDiagnostic, AllocatorContext{},
-                              "combined sampler count exceeds maxSampledTexturesPerShaderStage");
-        return ProgramFail(ErrorCode::OutOfCapacity, "combined samplers exceed per-stage texture unit limit", 7);
+                              "combined sampler count exceeds vertex stage texture unit limit");
+        return ProgramFail(ErrorCode::OutOfCapacity, "combined samplers exceed vertex texture unit limit", 7);
+    }
+    if (fragmentTextureUnits > maxFragmentUnits) {
+        SetPipelineDiagnostic(outDiagnostic, AllocatorContext{},
+                              "combined sampler count exceeds fragment stage texture unit limit");
+        return ProgramFail(ErrorCode::OutOfCapacity, "combined samplers exceed fragment texture unit limit", 7);
+    }
+    if (programDesc.combinedSamplers.Size() > maxCombinedUnits) {
+        SetPipelineDiagnostic(outDiagnostic, AllocatorContext{},
+                              "combined sampler count exceeds combined texture unit limit");
+        return ProgramFail(ErrorCode::OutOfCapacity, "combined samplers exceed combined texture unit limit", 7);
     }
 
     // 6. Validate optional Metal per-stage bindings.
+#if defined(__EMSCRIPTEN__)
+    if (!programDesc.metalBindings.IsEmpty()) {
+        return ProgramFail(ErrorCode::UnsupportedPlatform, "Metal bindings are unsupported on WebGL2", 1);
+    }
+#else
     for (size_t i = 0; i < programDesc.metalBindings.Size(); ++i) {
         const u32 pos = static_cast<u32>(i + 1);
         const PipelineMetalBinding& mb = programDesc.metalBindings[i];
@@ -933,6 +924,7 @@ Result<void> ValidatePipelineProgramDesc(const PipelineProgramDesc& programDesc,
             }
         }
     }
+#endif
 
     return Result<void>::Success();
 }
@@ -965,6 +957,7 @@ NOVA_RHI_PIPE_NOINLINE Result<void> CopyPipelineProgramDesc(const PipelineProgra
     copy.version = src.version;
     copy.targetBackend = src.targetBackend;
     copy.outputOrientation = src.outputOrientation;
+    copy.contentHash = HashProgramDesc(src, 0x50524F47u);
     copy.vertexPayloadDigest = src.vertexPayloadDigest;
     copy.fragmentPayloadDigest = src.fragmentPayloadDigest;
     copy.mappingDigest = src.mappingDigest;
@@ -974,23 +967,29 @@ NOVA_RHI_PIPE_NOINLINE Result<void> CopyPipelineProgramDesc(const PipelineProgra
     copy.combinedSamplers = Array<OwnedPipelineCombinedSamplerMapping>(allocator);
     copy.metalBindings = Array<PipelineMetalBinding>(allocator);
 
-    if (!copy.inputs.Reserve(src.inputs.Size()) || !copy.uniformRanges.Reserve(src.uniformRanges.Size()) ||
-        !copy.uniformBlocks.Reserve(src.uniformBlocks.Size()) ||
-        !copy.combinedSamplers.Reserve(src.combinedSamplers.Size()) ||
-        !copy.metalBindings.Reserve(src.metalBindings.Size())) {
-        return ProgramFail(ErrorCode::OutOfMemory, "programDesc deep copy reservation failed", 2);
+    u32 failPos = 0u;
+    bool ok = copy.inputs.Reserve(src.inputs.Size()) && copy.uniformRanges.Reserve(src.uniformRanges.Size()) &&
+              copy.uniformBlocks.Reserve(src.uniformBlocks.Size()) &&
+              copy.combinedSamplers.Reserve(src.combinedSamplers.Size());
+#if !defined(__EMSCRIPTEN__)
+    ok = ok && copy.metalBindings.Reserve(src.metalBindings.Size());
+#endif
+    if (!ok) {
+        failPos = 2u;
     }
-    for (size_t i = 0; i < src.inputs.Size(); ++i) {
+    for (size_t i = 0; ok && i < src.inputs.Size(); ++i) {
         if (!copy.inputs.TryPushBack(src.inputs[i])) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc inputs copy failed", 3);
+            ok = false;
+            failPos = 3u;
         }
     }
-    for (size_t i = 0; i < src.uniformRanges.Size(); ++i) {
+    for (size_t i = 0; ok && i < src.uniformRanges.Size(); ++i) {
         if (!copy.uniformRanges.TryPushBack(src.uniformRanges[i])) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc uniformRanges copy failed", 4);
+            ok = false;
+            failPos = 4u;
         }
     }
-    for (size_t i = 0; i < src.uniformBlocks.Size(); ++i) {
+    for (size_t i = 0; ok && i < src.uniformBlocks.Size(); ++i) {
         const PipelineUniformBlockMapping& s = src.uniformBlocks[i];
         OwnedPipelineUniformBlockMapping dst;
         dst.group = s.group;
@@ -1000,13 +999,14 @@ NOVA_RHI_PIPE_NOINLINE Result<void> CopyPipelineProgramDesc(const PipelineProgra
         dst.byteSize = s.byteSize;
         dst.aliasCount = s.aliasCount;
         if (!CopyStageAliases(s.aliases.Data(), s.aliases.Size(), s.aliasCount, allocator, dst.aliases.Data())) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc uniform block alias copy failed", 5);
-        }
-        if (!copy.uniformBlocks.TryPushBack(std::move(dst))) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc uniformBlocks push failed", 6);
+            ok = false;
+            failPos = 5u;
+        } else if (!copy.uniformBlocks.TryPushBack(std::move(dst))) {
+            ok = false;
+            failPos = 6u;
         }
     }
-    for (size_t i = 0; i < src.combinedSamplers.Size(); ++i) {
+    for (size_t i = 0; ok && i < src.combinedSamplers.Size(); ++i) {
         const PipelineCombinedSamplerMapping& s = src.combinedSamplers[i];
         OwnedPipelineCombinedSamplerMapping dst;
         dst.imageGroup = s.imageGroup;
@@ -1017,16 +1017,23 @@ NOVA_RHI_PIPE_NOINLINE Result<void> CopyPipelineProgramDesc(const PipelineProgra
         dst.visibility = s.visibility;
         dst.aliasCount = s.aliasCount;
         if (!CopyStageAliases(s.aliases.Data(), s.aliases.Size(), s.aliasCount, allocator, dst.aliases.Data())) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc combined sampler alias copy failed", 7);
-        }
-        if (!copy.combinedSamplers.TryPushBack(std::move(dst))) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc combinedSamplers push failed", 8);
+            ok = false;
+            failPos = 7u;
+        } else if (!copy.combinedSamplers.TryPushBack(std::move(dst))) {
+            ok = false;
+            failPos = 8u;
         }
     }
-    for (size_t i = 0; i < src.metalBindings.Size(); ++i) {
+#if !defined(__EMSCRIPTEN__)
+    for (size_t i = 0; ok && i < src.metalBindings.Size(); ++i) {
         if (!copy.metalBindings.TryPushBack(src.metalBindings[i])) {
-            return ProgramFail(ErrorCode::OutOfMemory, "programDesc metalBindings copy failed", 9);
+            ok = false;
+            failPos = 9u;
         }
+    }
+#endif
+    if (!ok) {
+        return ProgramFail(ErrorCode::OutOfMemory, "programDesc deep copy failed", failPos);
     }
     out = std::move(copy);
     return Result<void>::Success();

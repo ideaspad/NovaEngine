@@ -13,6 +13,7 @@
 #include "shader/material_binding.hpp"
 #include "shader/shader_artifact.hpp"
 #include "shader/shader_package.hpp"
+#include "shader/shader_pipeline_contract.hpp"
 #include "shader/warmup_manifest.hpp"
 #include "text/string.hpp"
 #include "text/string_view.hpp"

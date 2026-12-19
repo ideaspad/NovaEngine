@@ -183,6 +183,8 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
     m_sceneOps.Clear();
     m_uiOps.Clear();
     m_vfxEvents.Clear();
+    m_presentationCmds.Clear();
+    m_presentationBudget.Reset();
     m_uiActionRecords.Clear();
     m_cameraReq = ScriptCameraRequest{};
     m_hasCameraReq = false;
@@ -195,8 +197,10 @@ void ScriptWorldContextAdapter::Bind(Runtime2DAppImpl* owner, SceneWorld* target
     RebuildEntityCache();
 
     if (m_owner != nullptr && phase == ScriptCallPhase::FixedStep) {
+        const StagedScriptUiActionRecord* srcRecords =
+            pausedUi ? owner->scriptUiRecords : owner->stagedStepUiRecords;
         for (uint32_t i = 0; i < owner->stagedStepUiActionCount; ++i) {
-            if (!m_uiActionRecords.TryPushBack(owner->scriptUiRecords[i])) {
+            if (!m_uiActionRecords.TryPushBack(srcRecords[i])) {
                 (void)Latch(MakeRuntimeError(ErrorCode::OutOfMemory, "cannot copy frozen UI actions", 3u));
                 return;
             }
@@ -1062,6 +1066,115 @@ bool ScriptWorldContextAdapter::HasPendingLifecycleRequest() const noexcept {
     return m_hasLevelSwitch || m_hasRestart || m_hasPauseReq;
 }
 
+Result<uint32_t> ScriptWorldContextAdapter::StagePresentationCommand(const ScriptPresentationCmd& cmd) noexcept {
+    Error err{};
+    if (!EnsureBound(err)) {
+        return Result<uint32_t>::Failure(err);
+    }
+    using namespace nova::presentation::contract;
+    const uint32_t nextOrdinal = m_presentationBudget.totalOps + 1u;
+    const FirstError valErr = ValidatePresentationCommand(cmd, nextOrdinal, m_presentationBudget.createdLocalRefs);
+    if (valErr.HasError()) {
+        m_presentationBudget.LatchExternalError(valErr);
+        const Error rtErr = MakeRuntimeError(ContractErrorToErrorCode(valErr.code),
+                                             "presentation command semantic validation failed", valErr.opIndex);
+        (void)Latch(rtErr);
+        return Result<uint32_t>::Failure(rtErr);
+    }
+    uint32_t createdLocalRef = 0u;
+    if (!m_presentationBudget.TryAcceptOp(cmd.opcode, kScriptPresentationCmdWireBytes, ErrorStage::FixedStepPreflight,
+                                          &createdLocalRef)) {
+        const FirstError fe = m_presentationBudget.errorLatch.First();
+        const Error rtErr = MakeRuntimeError(ContractErrorToErrorCode(fe.code),
+                                             "presentation command budget exceeded", fe.opIndex);
+        (void)Latch(rtErr);
+        return Result<uint32_t>::Failure(rtErr);
+    }
+    if (m_presentationCmds.Size() >= m_presentationCmds.Capacity()) {
+        const size_t nextCap = m_presentationCmds.Capacity() == 0u ? 64u : m_presentationCmds.Capacity() * 2u;
+        if (!m_presentationCmds.Reserve(nextCap)) {
+            const FirstError oomFe =
+                FirstError::Make(ContractError::OutOfMemory, ErrorStage::FixedStepPreflight, nextOrdinal);
+            m_presentationBudget.LatchExternalError(oomFe);
+            const Error rtErr = MakeRuntimeError(ErrorCode::OutOfMemory, "presentation command queue OOM", nextOrdinal);
+            (void)Latch(rtErr);
+            return Result<uint32_t>::Failure(rtErr);
+        }
+    }
+    if (!m_presentationCmds.TryPushBack(cmd)) {
+        const FirstError oomFe = FirstError::Make(ContractError::OutOfMemory, ErrorStage::FixedStepPreflight,
+                                                  nextOrdinal);
+        m_presentationBudget.LatchExternalError(oomFe);
+        const Error rtErr = MakeRuntimeError(ErrorCode::OutOfMemory, "presentation command queue OOM", nextOrdinal);
+        (void)Latch(rtErr);
+        return Result<uint32_t>::Failure(rtErr);
+    }
+    return Result<uint32_t>::Success(createdLocalRef);
+}
+
+Result<nova::presentation::contract::CommandReceipt> ScriptWorldContextAdapter::QueryPresentationReceipt(
+    uint64_t requestId) const noexcept {
+    if (m_owner == nullptr || !m_owner->livePresentation.bundle || requestId == 0u) {
+        return Result<nova::presentation::contract::CommandReceipt>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 51u));
+    }
+    const auto& b = *m_owner->livePresentation.bundle;
+    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
+        if (b.receiptActive[i] && b.receipts[i].requestId == requestId) {
+            return Result<nova::presentation::contract::CommandReceipt>::Success(b.receipts[i]);
+        }
+    }
+    return Result<nova::presentation::contract::CommandReceipt>::Failure(
+        MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 51u));
+}
+
+Result<void> ScriptWorldContextAdapter::AcknowledgePresentationReceipt(uint64_t requestId) noexcept {
+    Error err{};
+    if (!EnsureBound(err)) {
+        return Result<void>::Failure(err);
+    }
+    if (m_owner == nullptr || !m_owner->livePresentation.bundle || requestId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 52u));
+    }
+    auto& b = *m_owner->livePresentation.bundle;
+    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
+        if (b.receiptActive[i] && b.receipts[i].requestId == requestId) {
+            b.receiptActive[i] = false;
+            b.receipts[i] = nova::presentation::contract::CommandReceipt{};
+            return Result<void>::Success();
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "presentation receipt not found", 52u));
+}
+
+nova::presentation::contract::FirstError ScriptWorldContextAdapter::FirstErrorRecord() const noexcept {
+    if (m_presentationBudget.errorLatch.HasError()) {
+        return m_presentationBudget.errorLatch.First();
+    }
+    if (m_latch.hasError) {
+        return nova::presentation::contract::FirstError::Make(
+            ErrorCodeToContractError(m_latch.firstError.code),
+            nova::presentation::contract::ErrorStage::FixedStepPreflight, m_latch.opIndex);
+    }
+    return nova::presentation::contract::FirstError{};
+}
+
+void ScriptWorldContextAdapter::LatchFirstError(const nova::presentation::contract::FirstError& err) noexcept {
+    if (err.HasError()) {
+        m_presentationBudget.LatchExternalError(err);
+        (void)Latch(MakeRuntimeError(ContractErrorToErrorCode(err.code), "presentation command rejected", err.opIndex));
+    }
+}
+
+uint64_t ScriptWorldContextAdapter::ActiveProgramGeneration() const noexcept {
+    return m_meta != nullptr ? static_cast<uint64_t>(m_meta->scriptVersion) : 0u;
+}
+
+Result<void> ScriptWorldContextAdapter::ValidateTicketGeneration(
+    const nova::presentation::contract::AsyncTicket& ticket) const noexcept {
+    return IScriptWorldContext::ValidateTicketGeneration(ticket);
+}
+
 } // namespace internal
 
 // ============================================================================
@@ -1911,19 +2024,130 @@ Result<void> Runtime2DAppImpl::ApplyStagedScriptOpsToScene(SceneWorld& world, Wo
     return Result<void>::Success();
 }
 
-Result<void> Runtime2DAppImpl::ApplyStagedScriptUiOps(const ScriptWorldContextAdapter& ctx,
-                                                      WorldMetaState& targetMeta) noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+namespace {
+ui::UiWindowDesc BuildWindowDescFromStagedOp(const StagedUiOp& op) noexcept {
+    ui::UiWindowDesc desc{};
+    desc.windowId = StringView(op.modelOrWinId);
+    desc.mode = static_cast<ui::UiWindowMode>(static_cast<uint8_t>(op.layerMode));
+    if (op.inlineRml) {
+        desc.rmlContent = StringView(op.fieldOrRml);
+    } else {
+        desc.rmlPath = StringView(op.fieldOrRml);
+    }
+    desc.isInlineRml = op.inlineRml;
+    if (op.textOrStyle[0] != '\0') {
+        desc.stylePathOrContent = StringView(op.textOrStyle);
+        desc.applyInitialStyle = true;
+        desc.isInlineStyle = op.inlineStyle;
+    }
+    desc.defaultFocusElementId = StringView(op.focusId);
+    desc.backdropElementId = StringView(op.backdropId);
+    desc.handleBackAction = op.handleBack;
+    desc.closeOnBackdropClick = op.closeOnBackdrop;
+    return desc;
+}
+} // namespace
+#endif
+
+void Runtime2DAppImpl::CancelStagedUiTransaction(StagedUiTransaction& tx) noexcept {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (uiEnabled && uiWindowStack.IsInitialized()) {
+        for (size_t i = tx.entries.Size(); i > 0u; --i) {
+            PreparedUiOpEntry& entry = tx.entries.Data()[i - 1u];
+            if (entry.hasPreparedTicket) {
+                (void)uiWindowStack.CancelPreparingWindow(entry.prepareTicket);
+                entry.hasPreparedTicket = false;
+                entry.prepareTicket = ui::UiWindowPrepareTicket{};
+            }
+        }
+    }
+#endif
+    tx.ClearState();
+}
+
+Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContextAdapter& ctx,
+                                                        WorldMetaState& targetMeta,
+                                                        StagedUiTransaction& outTx) noexcept {
+    CancelStagedUiTransaction(outTx);
     const Span<const StagedUiOp> ops = ctx.StagedUiOps();
+    if (ops.IsEmpty()) {
+        return Result<void>::Success();
+    }
+    if (!outTx.entries.GetAllocator().IsValid()) {
+        outTx.entries = Array<PreparedUiOpEntry>(allocator);
+    }
+    if (outTx.entries.Capacity() < ops.Size() && !outTx.entries.Reserve(ops.Size())) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI transaction OOM", 19u));
+    }
+
+    auto failPrepare = [&](Error err) noexcept -> Result<void> {
+        CancelStagedUiTransaction(outTx);
+        return Result<void>::Failure(err);
+    };
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    struct VirtualWinEntry {
+        char id[64]{};
+        uint32_t preparedEntryIdx = UINT32_MAX;
+    };
+    FixedArray<VirtualWinEntry, ui::UiWindowStack::kMaxWindowStackDepth> vstack{};
+    uint32_t vcount = 0u;
+    if (uiEnabled && uiWindowStack.IsInitialized()) {
+        const uint32_t depth = uiWindowStack.GetStackDepth();
+        for (uint32_t i = 0u; i < depth && vcount < ui::UiWindowStack::kMaxWindowStackDepth; ++i) {
+            CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), uiWindowStack.GetWindowIdAt(i));
+            vstack[vcount].preparedEntryIdx = UINT32_MAX;
+            ++vcount;
+        }
+    }
+
+    auto findVirtualWin = [&](StringView id) noexcept -> int32_t {
+        for (uint32_t i = 0u; i < vcount; ++i) {
+            if (StringView(vstack[i].id) == id) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    };
+
+    struct VirtualFieldEntry {
+        char model[64]{};
+        char field[64]{};
+        StagedUiOpKind kind = StagedUiOpKind::BindInt32;
+    };
+    Array<VirtualFieldEntry> vfields(allocator);
+    if (!vfields.Reserve(ops.Size())) {
+        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI field validation OOM", 18u));
+    }
+#endif
+
     for (size_t i = 0u; i < ops.Size(); ++i) {
         const StagedUiOp& op = ops[i];
         if (op.kind == StagedUiOpKind::LocaleSwitch) {
             if (loc) {
-                Result<void> lr = SwitchLocaleTransactional(StringView(op.modelOrWinId));
-                if (lr.IsErr()) {
-                    return lr;
+                const StringView tag(op.modelOrWinId);
+                if (tag.IsEmpty() || tag.Size() >= 32u) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid locale tag", 20u));
                 }
-                CopyUtf8(targetMeta.activeLocale, sizeof(targetMeta.activeLocale), StringView(op.modelOrWinId));
-                stepLocaleChanged = true;
+                if (!registeredLocales.IsEmpty()) {
+                    bool found = false;
+                    for (size_t li = 0u; li < registeredLocales.Size(); ++li) {
+                        if (StringView(registeredLocales.Data()[li].localeTag) == tag) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "unregistered locale tag", 20u));
+                    }
+                }
+                PreparedUiOpEntry entry{};
+                entry.op = op;
+                if (!outTx.entries.TryPushBack(entry)) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 20u));
+                }
+                CopyUtf8(targetMeta.activeLocale, sizeof(targetMeta.activeLocale), tag);
             }
             continue;
         }
@@ -1931,72 +2155,293 @@ Result<void> Runtime2DAppImpl::ApplyStagedScriptUiOps(const ScriptWorldContextAd
         if (!uiEnabled || !uiWindowStack.IsInitialized()) {
             continue;
         }
-        Result<void> applied = Result<void>::Success();
         switch (op.kind) {
             case StagedUiOpKind::BindInt32:
-                applied = uiWindowStack.SetModelInt32(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.i32Val);
-                break;
             case StagedUiOpKind::BindFloat32:
-                applied = uiWindowStack.SetModelFloat32(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.f32Val);
-                break;
             case StagedUiOpKind::BindBool:
-                applied = uiWindowStack.SetModelBool(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.boolVal);
-                break;
-            case StagedUiOpKind::BindText:
-                applied = uiWindowStack.SetModelText(StringView(op.modelOrWinId), StringView(op.fieldOrRml),
-                                                 StringView(op.textOrStyle));
-                break;
-            case StagedUiOpKind::PushWindow: {
-                ui::UiWindowDesc desc{};
-                desc.windowId = StringView(op.modelOrWinId);
-                desc.mode = static_cast<ui::UiWindowMode>(static_cast<uint8_t>(op.layerMode));
-                if (op.inlineRml) {
-                    desc.rmlContent = StringView(op.fieldOrRml);
+            case StagedUiOpKind::BindText: {
+                const StringView modelName(op.modelOrWinId);
+                const StringView fieldName(op.fieldOrRml);
+                if (modelName.IsEmpty() || modelName.Size() >= 64u || fieldName.IsEmpty() || fieldName.Size() >= 64u) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI model or field name", 18u));
+                }
+                if (op.kind == StagedUiOpKind::BindFloat32 && !isfinite(op.f32Val)) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite UI float bind", 18u));
+                }
+                if (op.kind == StagedUiOpKind::BindText && !StringView(op.textOrStyle).CheckUtf8().IsValid()) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidEncoding, "invalid UI text UTF-8", 18u));
+                }
+                for (size_t fi = 0u; fi < vfields.Size(); ++fi) {
+                    const VirtualFieldEntry& vf = vfields.Data()[fi];
+                    if (StringView(vf.model) == modelName && StringView(vf.field) == fieldName) {
+                        if (vf.kind != op.kind) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "staged UI field type mismatch", 18u));
+                        }
+                        break;
+                    }
+                }
+                Result<void> typeCheck = Result<void>::Success();
+                if (op.kind == StagedUiOpKind::BindInt32) {
+                    int32_t tmp = 0;
+                    typeCheck = uiWindowStack.GetModelInt32(modelName, fieldName, tmp);
+                } else if (op.kind == StagedUiOpKind::BindFloat32) {
+                    float tmp = 0.0f;
+                    typeCheck = uiWindowStack.GetModelFloat32(modelName, fieldName, tmp);
+                } else if (op.kind == StagedUiOpKind::BindBool) {
+                    bool tmp = false;
+                    typeCheck = uiWindowStack.GetModelBool(modelName, fieldName, tmp);
                 } else {
-                    desc.rmlPath = StringView(op.fieldOrRml);
+                    ui::UiFixedText<256> tmp{};
+                    typeCheck = uiWindowStack.GetModelText(modelName, fieldName, tmp);
                 }
-                desc.isInlineRml = op.inlineRml;
-                if (op.textOrStyle[0] != '\0') {
-                    desc.stylePathOrContent = StringView(op.textOrStyle);
-                    desc.applyInitialStyle = true;
-                    desc.isInlineStyle = op.inlineStyle;
+                if (typeCheck.IsErr() && typeCheck.Code() != ErrorCode::NotFound) {
+                    return failPrepare(typeCheck.GetError());
                 }
-                desc.defaultFocusElementId = StringView(op.focusId);
-                desc.backdropElementId = StringView(op.backdropId);
-                desc.handleBackAction = op.handleBack;
-                desc.closeOnBackdropClick = op.closeOnBackdrop;
-                Result<ui::UiWindowHandle> pr = uiWindowStack.PushWindow(desc);
-                if (pr.IsErr()) {
-                    return pr.GetError();
+                VirtualFieldEntry vf{};
+                CopyUtf8(vf.model, sizeof(vf.model), modelName);
+                CopyUtf8(vf.field, sizeof(vf.field), fieldName);
+                vf.kind = op.kind;
+                (void)vfields.TryPushBack(vf);
+                PreparedUiOpEntry entry{};
+                entry.op = op;
+                if (!outTx.entries.TryPushBack(entry)) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
                 }
                 break;
             }
-            case StagedUiOpKind::PopWindow:
-                applied = uiWindowStack.PopWindow();
+            case StagedUiOpKind::PushWindow: {
+                const StringView winId(op.modelOrWinId);
+                if (winId.IsEmpty() || winId.Size() >= 64u) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid windowId", 19u));
+                }
+                if (findVirtualWin(winId) >= 0) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::AlreadyExists, "duplicate windowId in step transaction", 19u));
+                }
+                if (vcount >= ui::UiWindowStack::kMaxWindowStackDepth) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity, "window stack full", 19u));
+                }
+                const ui::UiWindowDesc desc = BuildWindowDescFromStagedOp(op);
+                PreparedUiOpEntry entry{};
+                entry.op = op;
+                const uint32_t entryIdx = static_cast<uint32_t>(outTx.entries.Size());
+                if (!uiWindowStack.IsWindowAlive(winId)) {
+                    Result<ui::UiWindowPrepareTicket> pr = uiWindowStack.BeginPushWindow(desc, true);
+                    if (pr.IsErr()) {
+                        return failPrepare(pr.GetError());
+                    }
+                    entry.hasPreparedTicket = true;
+                    entry.prepareTicket = pr.Value();
+                } else {
+                    // Window was closed earlier in this same step; validate payload before deferring reopen to commit.
+                    if ((op.inlineRml && desc.rmlContent.IsEmpty()) || (!op.inlineRml && desc.rmlPath.IsEmpty())) {
+                        return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "empty RML for window reopen", 19u));
+                    }
+                }
+                if (!outTx.entries.TryPushBack(entry)) {
+                    if (entry.hasPreparedTicket) {
+                        (void)uiWindowStack.CancelPreparingWindow(entry.prepareTicket);
+                    }
+                    return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
+                }
+                CopyUtf8(vstack[vcount].id, sizeof(vstack[vcount].id), winId);
+                vstack[vcount].preparedEntryIdx = entry.hasPreparedTicket ? entryIdx : UINT32_MAX;
+                ++vcount;
                 break;
-            case StagedUiOpKind::CloseWindow:
-                applied = uiWindowStack.CloseWindow(StringView(op.modelOrWinId));
+            }
+            case StagedUiOpKind::PopWindow: {
+                if (vcount == 0u) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "window stack is empty", 19u));
+                }
+                --vcount;
+                if (vstack[vcount].preparedEntryIdx != UINT32_MAX) {
+                    PreparedUiOpEntry& pe = outTx.entries.Data()[vstack[vcount].preparedEntryIdx];
+                    if (pe.hasPreparedTicket) {
+                        (void)uiWindowStack.CancelPreparingWindow(pe.prepareTicket);
+                        pe.hasPreparedTicket = false;
+                        pe.prepareTicket = ui::UiWindowPrepareTicket{};
+                    }
+                    pe.skipOnCommit = true;
+                } else {
+                    PreparedUiOpEntry entry{};
+                    entry.op = op;
+                    if (!outTx.entries.TryPushBack(entry)) {
+                        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
+                    }
+                }
                 break;
+            }
+            case StagedUiOpKind::CloseWindow: {
+                const StringView winId(op.modelOrWinId);
+                const int32_t idx = findVirtualWin(winId);
+                if (idx < 0) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "windowId not found", 19u));
+                }
+                const uint32_t uIdx = static_cast<uint32_t>(idx);
+                const uint32_t prepIdx = vstack[uIdx].preparedEntryIdx;
+                for (uint32_t k = uIdx; k + 1u < vcount; ++k) {
+                    vstack[k] = vstack[k + 1u];
+                }
+                --vcount;
+                if (prepIdx != UINT32_MAX) {
+                    PreparedUiOpEntry& pe = outTx.entries.Data()[prepIdx];
+                    if (pe.hasPreparedTicket) {
+                        (void)uiWindowStack.CancelPreparingWindow(pe.prepareTicket);
+                        pe.hasPreparedTicket = false;
+                        pe.prepareTicket = ui::UiWindowPrepareTicket{};
+                    }
+                    pe.skipOnCommit = true;
+                } else {
+                    PreparedUiOpEntry entry{};
+                    entry.op = op;
+                    if (!outTx.entries.TryPushBack(entry)) {
+                        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
+                    }
+                }
+                break;
+            }
             case StagedUiOpKind::PopToWindow: {
-                const auto popped = uiWindowStack.PopTo(StringView(op.modelOrWinId));
-                if (popped.IsErr()) {
-                    return popped.GetError();
+                const StringView winId(op.modelOrWinId);
+                const int32_t idx = findVirtualWin(winId);
+                if (idx < 0) {
+                    return failPrepare(MakeRuntimeError(ErrorCode::NotFound, "PopTo target windowId not found", 19u));
+                }
+                const uint32_t targetU = static_cast<uint32_t>(idx);
+                bool hasLiveToPop = false;
+                for (uint32_t k = vcount; k > targetU + 1u; --k) {
+                    const uint32_t popIdx = k - 1u;
+                    if (vstack[popIdx].preparedEntryIdx != UINT32_MAX) {
+                        PreparedUiOpEntry& pe = outTx.entries.Data()[vstack[popIdx].preparedEntryIdx];
+                        if (pe.hasPreparedTicket) {
+                            (void)uiWindowStack.CancelPreparingWindow(pe.prepareTicket);
+                            pe.hasPreparedTicket = false;
+                            pe.prepareTicket = ui::UiWindowPrepareTicket{};
+                        }
+                        pe.skipOnCommit = true;
+                    } else {
+                        hasLiveToPop = true;
+                    }
+                }
+                vcount = targetU + 1u;
+                if (hasLiveToPop) {
+                    PreparedUiOpEntry entry{};
+                    entry.op = op;
+                    if (!outTx.entries.TryPushBack(entry)) {
+                        return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 19u));
+                    }
                 }
                 break;
             }
             case StagedUiOpKind::LocaleSwitch:
                 break;
         }
-        if (applied.IsErr()) {
-            return applied;
+#endif
+    }
+
+    outTx.active = !outTx.entries.IsEmpty();
+    return Result<void>::Success();
+}
+
+Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx,
+                                                         WorldMetaState& targetMeta) noexcept {
+    if (!tx.active) {
+        tx.ClearState();
+        return Result<void>::Success();
+    }
+    Result<void> result = Result<void>::Success();
+    for (size_t i = 0u; i < tx.entries.Size() && result.IsOk(); ++i) {
+        PreparedUiOpEntry& entry = tx.entries.Data()[i];
+        if (entry.skipOnCommit) {
+            continue;
         }
-        if (op.kind == StagedUiOpKind::PopWindow || op.kind == StagedUiOpKind::CloseWindow ||
-            op.kind == StagedUiOpKind::PopToWindow) {
-            renderer.InvalidateAllExternalTextureViews();
+        const StagedUiOp& op = entry.op;
+        if (op.kind == StagedUiOpKind::LocaleSwitch) {
+            if (loc) {
+                result = SwitchLocaleTransactional(StringView(op.modelOrWinId));
+                if (result.IsOk()) {
+                    CopyUtf8(targetMeta.activeLocale, sizeof(targetMeta.activeLocale), StringView(op.modelOrWinId));
+                    stepLocaleChanged = true;
+                }
+            }
+            continue;
+        }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        if (!uiEnabled || !uiWindowStack.IsInitialized()) {
+            continue;
+        }
+        switch (op.kind) {
+            case StagedUiOpKind::BindInt32:
+                result = uiWindowStack.SetModelInt32(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.i32Val);
+                break;
+            case StagedUiOpKind::BindFloat32:
+                result = uiWindowStack.SetModelFloat32(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.f32Val);
+                break;
+            case StagedUiOpKind::BindBool:
+                result = uiWindowStack.SetModelBool(StringView(op.modelOrWinId), StringView(op.fieldOrRml), op.boolVal);
+                break;
+            case StagedUiOpKind::BindText:
+                result = uiWindowStack.SetModelText(StringView(op.modelOrWinId), StringView(op.fieldOrRml),
+                                                    StringView(op.textOrStyle));
+                break;
+            case StagedUiOpKind::PushWindow: {
+                if (entry.hasPreparedTicket) {
+                    const ui::UiWindowPrepareTicket ticket = entry.prepareTicket;
+                    entry.hasPreparedTicket = false;
+                    entry.prepareTicket = ui::UiWindowPrepareTicket{};
+                    Result<ui::UiWindowHandle> cr = uiWindowStack.CompletePushWindow(ticket, nullptr);
+                    if (cr.IsErr()) {
+                        result = cr.GetError();
+                    }
+                } else {
+                    const ui::UiWindowDesc desc = BuildWindowDescFromStagedOp(op);
+                    Result<ui::UiWindowHandle> pr = uiWindowStack.PushWindow(desc);
+                    if (pr.IsErr()) {
+                        result = pr.GetError();
+                    }
+                }
+                break;
+            }
+            case StagedUiOpKind::PopWindow:
+                result = uiWindowStack.PopWindow();
+                if (result.IsOk()) {
+                    renderer.InvalidateAllExternalTextureViews();
+                }
+                break;
+            case StagedUiOpKind::CloseWindow:
+                result = uiWindowStack.CloseWindow(StringView(op.modelOrWinId));
+                if (result.IsOk()) {
+                    renderer.InvalidateAllExternalTextureViews();
+                }
+                break;
+            case StagedUiOpKind::PopToWindow: {
+                const auto popped = uiWindowStack.PopTo(StringView(op.modelOrWinId));
+                if (popped.IsErr()) {
+                    result = popped.GetError();
+                } else {
+                    renderer.InvalidateAllExternalTextureViews();
+                }
+                break;
+            }
+            case StagedUiOpKind::LocaleSwitch:
+                break;
         }
 #endif
     }
+    if (result.IsErr()) {
+        CancelStagedUiTransaction(tx);
+        return result;
+    }
+    tx.ClearState();
     return Result<void>::Success();
+}
+
+Result<void> Runtime2DAppImpl::ApplyStagedScriptUiOps(const ScriptWorldContextAdapter& ctx,
+                                                      WorldMetaState& targetMeta) noexcept {
+    StagedUiTransaction localTx(allocator);
+    Result<void> prep = PrepareStagedScriptUiOps(ctx, targetMeta, localTx);
+    if (prep.IsErr()) {
+        return prep;
+    }
+    return CommitStagedUiTransaction(localTx, targetMeta);
 }
 
 // ============================================================================
@@ -2398,15 +2843,21 @@ void Runtime2DAppImpl::RestoreStagedUiActionsOnRollback() noexcept {
     }
     if (stagedStepUiActionCount > 0u) {
         uint32_t merged[kMaxBufferedUiActions]{};
+        StagedScriptUiActionRecord mergedRecords[kMaxBufferedUiActions]{};
         uint32_t mergedCount = 0u;
         for (uint32_t i = 0u; i < stagedStepUiActionCount && mergedCount < kMaxBufferedUiActions; ++i) {
-            merged[mergedCount++] = stagedStepUiActions[i];
+            merged[mergedCount] = stagedStepUiActions[i];
+            mergedRecords[mergedCount] = stagedStepUiRecords[i];
+            ++mergedCount;
         }
         for (uint32_t i = 0u; i < pendingUiActionCount && mergedCount < kMaxBufferedUiActions; ++i) {
-            merged[mergedCount++] = pendingUiActionQueue[i];
+            merged[mergedCount] = pendingUiActionQueue[i];
+            mergedRecords[mergedCount] = scriptUiRecords[i];
+            ++mergedCount;
         }
         for (uint32_t i = 0u; i < mergedCount; ++i) {
             pendingUiActionQueue[i] = merged[i];
+            scriptUiRecords[i] = mergedRecords[i];
         }
         pendingUiActionCount = mergedCount;
     }
@@ -2484,7 +2935,7 @@ Result<void> Runtime2DAppImpl::PrepareCandidateWorldTransition(
                 r = ApplyStagedScriptOpsToScene(*candScene, outTrans.meta, *scriptWorldCtx);
             }
             if (r.IsOk()) {
-                r = ApplyStagedScriptUiOps(*scriptWorldCtx, outTrans.meta);
+                r = PrepareStagedScriptUiOps(*scriptWorldCtx, outTrans.meta, outTrans.uiTx);
             }
             scriptWorldCtx->Unbind();
         } else {
@@ -2606,6 +3057,12 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
     if (hostServices) {
         hostServices->asyncQueue.SetOwner(runtimeSessionId, activeWorldKey, worldDataVersion, true);
     }
+    if (trans.uiTx.active) {
+        Result<void> uiCommit = CommitStagedUiTransaction(trans.uiTx, meta);
+        if (uiCommit.IsErr()) {
+            EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
+        }
+    }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     OnWindowWorldChanged();
     if (uiEnabled && uiWindowStack.IsInitialized()) {
@@ -2642,6 +3099,9 @@ void Runtime2DAppImpl::AbortCandidateWorldTransition(CandidateWorldTransition& t
             EnterWorldQuarantine(
                 primaryErr, MakeRuntimeError(ErrorCode::InvalidState, "missing script backup during rollback", 82u));
         }
+    }
+    if (trans.uiTx.active) {
+        CancelStagedUiTransaction(trans.uiTx);
     }
     if (trans.localeChanged && loc && trans.prevLocale[0] != '\0') {
         (void)SwitchLocaleTransactional(StringView(trans.prevLocale));
@@ -2870,8 +3330,16 @@ void Runtime2DAppImpl::OnFixedStepCommit(uint64_t /*committedTick*/) noexcept {
         stepInputBegun = false;
     }
 
+    if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
+        Result<void> uiCommit = CommitStagedUiTransaction(scriptWorldCtx->PreparedUiTx(), candidateMeta);
+        if (uiCommit.IsErr()) {
+            EnterWorldQuarantine(uiCommit.GetError(), uiCommit.GetError());
+        }
+    }
+
     meta = candidateMeta;
     lastScriptOut = candidateScriptOut;
+    CommitStagedPresentationCommands(meta.simTick);
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (uiEnabled && uiWindowStack.IsInitialized()) {
@@ -2911,6 +3379,7 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
         vfxSystem.DiscardPreparedStep();
         stepVfxPrepared = false;
     }
+    RollbackStagedPresentationCommands();
 
     if (stagedTransition.active || stagedTransition.vfxHandle.IsValid() || stagedTransition.scene) {
         AbortCandidateWorldTransition(stagedTransition, lastStepError);
@@ -2933,6 +3402,10 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
                 lastStepError, MakeRuntimeError(ErrorCode::InvalidState, "missing SceneWorld during rollback", 84u));
         }
         stepSceneSynced = false;
+    }
+
+    if (scriptWorldCtx && scriptWorldCtx->PreparedUiTx().active) {
+        CancelStagedUiTransaction(scriptWorldCtx->PreparedUiTx());
     }
 
     if (stepLocaleChanged && loc) {
@@ -3177,7 +3650,9 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
     stagedStepUiActionCount = 0u;
     for (uint32_t i = 0u; i < pendingUiActionCount && i < kMaxBufferedUiActions; ++i) {
         const uint32_t aid = pendingUiActionQueue[i];
-        stagedStepUiActions[stagedStepUiActionCount++] = aid;
+        stagedStepUiActions[stagedStepUiActionCount] = aid;
+        stagedStepUiRecords[stagedStepUiActionCount] = scriptUiRecords[i];
+        ++stagedStepUiActionCount;
         if (!legacyHudFixtureEnabled) {
             continue;
         }
@@ -3294,10 +3769,20 @@ void Runtime2DAppImpl::FixedDecision(float) noexcept {
             return;
         }
         stepSceneSynced = true;
-        Result<void> applyUi = ApplyStagedScriptUiOps(*scriptWorldCtx, candidateMeta);
+        Result<void> applyUi =
+            PrepareStagedScriptUiOps(*scriptWorldCtx, candidateMeta, scriptWorldCtx->PreparedUiTx());
+        Result<void> applyPres = Result<void>::Success();
+        if (applyUi.IsOk() && !scriptWorldCtx->StagedPresentationCommands().IsEmpty()) {
+            applyPres = PreflightStagedPresentationCommands(*scriptWorldCtx);
+        }
         scriptWorldCtx->Unbind();
         if (applyUi.IsErr()) {
             AbortStepInStage(applyUi.GetError(), StringView("Runtime2D.UI"), StringView("rt.script_ui_error"));
+            return;
+        }
+        if (applyPres.IsErr()) {
+            AbortStepInStage(applyPres.GetError(), StringView("Runtime2D.Presentation"),
+                             StringView("rt.presentation_preflight_error"));
             return;
         }
         return;
@@ -3452,6 +3937,263 @@ void Runtime2DAppImpl::FixedSimulate(float dt) noexcept {
         return;
     }
     stepVfxPrepared = true;
+}
+
+Result<void> Runtime2DAppImpl::PreflightStagedPresentationCommands(
+    const internal::ScriptWorldContextAdapter& ctx) noexcept {
+    const Span<const ScriptPresentationCmd> cmds = ctx.StagedPresentationCommands();
+    if (cmds.IsEmpty()) {
+        return Result<void>::Success();
+    }
+    Result<internal::LivePresentationBundle*> ready = EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+    b.stagedStepCmds.Clear();
+    b.stagedAssemblyCmds.Clear();
+    if (!b.stagedStepCmds.Reserve(cmds.Size()) || !b.stagedAssemblyCmds.Reserve(cmds.Size())) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "staged presentation buffer reserve failed", 130u));
+    }
+
+    const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+    const bool hasNonEmptyCatalog =
+        b.assemblySession.ActiveMountEpoch() > 0u && !b.assemblySession.IsExplicitEmptyCatalog();
+
+    for (size_t i = 0u; i < cmds.Size(); ++i) {
+        const ScriptPresentationCmd& cmd = cmds[i];
+        const uint32_t op1 = static_cast<uint32_t>(i + 1u);
+
+        if (cmd.opcode == ScriptUnifiedOpCode::PresEffectPlay && hasNonEmptyCatalog) {
+            bool foundNef1 = false;
+            for (size_t p = 0u; p < b.decodedNef1Guids.Size(); ++p) {
+                if (b.decodedNef1Guids.Data()[p] == cmd.assetGuid) {
+                    foundNef1 = true;
+                    break;
+                }
+            }
+            if (!foundNef1) {
+                b.stagedStepCmds.Clear();
+                b.stagedAssemblyCmds.Clear();
+                return Result<void>::Failure(
+                    MakeRuntimeError(ErrorCode::NotFound, "PresEffectPlay assetGuid not in active NPAC catalog", op1));
+            }
+        }
+
+        presentation::StagedPresentationCommand ac{};
+        const ScriptOpBudgetDomain dom = GetUnifiedOpBudgetDomain(cmd.opcode);
+        if (dom == ScriptOpBudgetDomain::Scene) {
+            ac.kind = presentation::StagedCommandKind::Scene;
+        } else if (dom == ScriptOpBudgetDomain::Ui) {
+            ac.kind = presentation::StagedCommandKind::Ui;
+        } else if (dom == ScriptOpBudgetDomain::Vfx) {
+            ac.kind = presentation::StagedCommandKind::Vfx;
+        } else {
+            ac.kind = presentation::StagedCommandKind::Camera;
+        }
+        ac.targetWorldKey = worldKey;
+        ac.localSlot = cmd.targetLocalRef != 0u ? cmd.targetLocalRef : op1;
+        ac.assetGuid = presentation::AssetGuid64{cmd.assetGuid};
+        ac.assetVariant = 0u;
+        ac.requiresDeclaredAsset = (cmd.opcode == ScriptUnifiedOpCode::PresEffectPlay && hasNonEmptyCatalog);
+        ac.payloadHash32 = static_cast<uint32_t>(Hash64(&cmd, sizeof(cmd), static_cast<uint64_t>(op1)));
+
+        if (!b.stagedStepCmds.TryPushBack(cmd) || !b.stagedAssemblyCmds.TryPushBack(ac)) {
+            b.stagedStepCmds.Clear();
+            b.stagedAssemblyCmds.Clear();
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "staged presentation push OOM", op1));
+        }
+    }
+    return Result<void>::Success();
+}
+
+void Runtime2DAppImpl::CommitStagedPresentationCommands(uint64_t committedTick) noexcept {
+    if (!livePresentation.bundle) {
+        return;
+    }
+    auto& b = *livePresentation.bundle;
+    (void)b.clockController.CommitFixedStep();
+    if (b.stagedStepCmds.IsEmpty()) {
+        return;
+    }
+
+    const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+    const uint64_t effectiveTick = committedTick > 0u ? committedTick : 1u;
+    Result<presentation::BatchCommitReceipt> batchRes = b.assemblySession.CommitFixedStepBatch(
+        runtimeSessionId, worldKey, effectiveTick, b.stagedAssemblyCmds.AsSpan(), false);
+    if (batchRes.IsOk()) {
+        ++b.committedBatches;
+        b.committedOps += static_cast<uint64_t>(b.stagedStepCmds.Size());
+        (void)b.assemblySession.ConsumePendingPresentationFacts(false);
+    }
+
+    vfx::VfxInjectedCapabilities vfxCaps{};
+    if (device != nullptr) {
+        vfxCaps.deviceCaps = device->GetCaps();
+    }
+
+    for (size_t i = 0u; i < b.stagedStepCmds.Size(); ++i) {
+        const ScriptPresentationCmd& cmd = b.stagedStepCmds.Data()[i];
+        const uint32_t op1 = static_cast<uint32_t>(i + 1u);
+
+        switch (cmd.opcode) {
+            case ScriptUnifiedOpCode::PresPrefabInstantiate: {
+                if (b.presentationScene) {
+                    EntityUUID uuid{cmd.uuidHigh, cmd.uuidLow};
+                    Transform2D tr = ComposeTransform2D(Vec2(cmd.f0, cmd.f1), 0.0f, Vec2(cmd.f2, cmd.f3));
+                    scene::SceneCommand sc = scene::SceneCommand::MakeSpawn(allocator, uuid, op1, tr, op1, true, true);
+                    (void)b.presentationScene->CommitBatch(Span<const scene::SceneCommand>(&sc, 1u));
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresTweenSequence: {
+                tween::PropertyBindingKey key{};
+                key.target.entityHandleRaw = cmd.targetLocalRef != 0u ? static_cast<uint64_t>(cmd.targetLocalRef) : 1u;
+                key.target.componentStableKey = cmd.keyA != 0u ? cmd.keyA : 1u;
+                key.target.leaseGeneration = 1u;
+                key.fieldId = static_cast<uint32_t>(cmd.keyB & UINT64_C(0xFFFFFFFF));
+                key.layoutGeneration = 1u;
+                key.channelMask = 0x1u;
+                key.valueType = tween::PropertyValueType::Scalar;
+                if (b.tweenPropertyBridge.EnsureSlot(key, tween::PropertyValue::Scalar(cmd.f0)) == ErrorCode::Ok) {
+                    const tween::TimeDomain dom =
+                        (cmd.u32A == static_cast<uint32_t>(nova::presentation::contract::ClockDomain::UiUnscaled))
+                            ? tween::TimeDomain::UiUnscaled
+                            : tween::TimeDomain::WorldVisual;
+                    tween::TweenPlanBuilder builder(allocator, dom, tween::LoopMode::Once, 1u);
+                    tween::TimeNs durNs = tween::MillisecondsToNs(250);
+                    if (cmd.f2 > 0.0f) {
+                        (void)tween::CheckedSecondsToNs(static_cast<double>(cmd.f2), durNs);
+                    }
+                    const tween::TweenSegmentSpec seg = tween::TweenSegmentSpec::FromTo(
+                        key, tween::PropertyValue::Scalar(cmd.f0), tween::PropertyValue::Scalar(cmd.f1), durNs,
+                        tween::EaseType::Linear, 0);
+                    if (builder.Append(seg).IsOk()) {
+                        tween::TweenPlan plan(allocator);
+                        tween::PlanLimits pl{};
+                        if (builder.Seal(pl, plan).IsOk()) {
+                            tween::SubmitOptions opts{};
+                            opts.conflictPolicy = tween::ConflictPolicy::Replace;
+                            opts.scopeId = b.nextTweenScopeId++;
+                            opts.ownerTarget = key.target;
+                            (void)b.tweenEngine.Submit(plan, opts);
+                        }
+                    }
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresSpriteBind: {
+                nova::presentation::sprites::SpriteDrawRequest req{};
+                req.image = nova::presentation::sprites::SpriteImageRef::MakeTexture(cmd.assetGuid, 0u);
+                req.worldTransform = ComposeTransform2D(
+                    Vec2(cmd.f0, cmd.f1), 0.0f,
+                    Vec2(cmd.f2 != 0.0f ? cmd.f2 : 1.0f, cmd.f3 != 0.0f ? cmd.f3 : 1.0f));
+                req.style.colorRgba = 0xFFFFFFFFu;
+                req.style.sortingLayer = static_cast<int16_t>(cmd.i32A);
+                req.style.orderInLayer = static_cast<int16_t>(op1);
+                req.style.pipeline = renderer.QuadAlphaPipeline();
+                req.style.sampler = renderer.NearestSampler();
+                req.sourceOrder.creationOrder = cmd.keyA != 0u ? cmd.keyA : op1;
+                req.sourceOrder.componentOrder = op1;
+                if (b.activeSpriteDraws.Size() >= b.activeSpriteDraws.Capacity()) {
+                    const size_t nc = b.activeSpriteDraws.Capacity() == 0u ? 64u : b.activeSpriteDraws.Capacity() * 2u;
+                    (void)b.activeSpriteDraws.Reserve(nc);
+                }
+                (void)b.activeSpriteDraws.TryPushBack(req);
+                break;
+            }
+            case ScriptUnifiedOpCode::PresEffectPlay: {
+                const vfx::Nef1Plan* foundPlan = nullptr;
+                for (size_t p = 0u; p < b.decodedNef1Guids.Size(); ++p) {
+                    if (b.decodedNef1Guids.Data()[p] == cmd.assetGuid) {
+                        foundPlan = &b.decodedNef1Plans.Data()[p];
+                        break;
+                    }
+                }
+                if (foundPlan != nullptr) {
+                    internal::LiveCpuVfxSlot slot{};
+                    slot.active = true;
+                    slot.assetGuid = cmd.assetGuid;
+                    slot.localRef = op1;
+                    slot.playGeneration = 1u;
+                    slot.instanceId = b.nextVfxInstanceId++;
+                    slot.worldScaled =
+                        (cmd.u32A != static_cast<uint32_t>(nova::presentation::contract::ClockDomain::UiUnscaled));
+                    Result<void> initRes = slot.instance.Initialize(
+                        allocator, *foundPlan, worldKey, slot.instanceId, slot.playGeneration, vfx::Nef1SimMode::Auto,
+                        vfxCaps, Vec2(cmd.f0, cmd.f1), 64u);
+                    if (initRes.IsOk()) {
+                        if (b.activeCpuVfx.Size() >= b.activeCpuVfx.Capacity()) {
+                            const size_t nc = b.activeCpuVfx.Capacity() == 0u ? 32u : b.activeCpuVfx.Capacity() * 2u;
+                            (void)b.activeCpuVfx.Reserve(nc);
+                        }
+                        (void)b.activeCpuVfx.TryPushBack(std::move(slot));
+                    }
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresEffectStopEmission: {
+                for (size_t v = 0u; v < b.activeCpuVfx.Size(); ++v) {
+                    if (b.activeCpuVfx.Data()[v].active &&
+                        (cmd.targetLocalRef == 0u || b.activeCpuVfx.Data()[v].localRef == cmd.targetLocalRef)) {
+                        b.activeCpuVfx.Data()[v].instance.StopEmission();
+                    }
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresEffectRelease: {
+                for (size_t v = 0u; v < b.activeCpuVfx.Size(); ++v) {
+                    if (b.activeCpuVfx.Data()[v].active &&
+                        (cmd.targetLocalRef == 0u || b.activeCpuVfx.Data()[v].localRef == cmd.targetLocalRef)) {
+                        b.activeCpuVfx.Data()[v].instance.Cancel();
+                        b.activeCpuVfx.Data()[v].active = false;
+                    }
+                }
+                break;
+            }
+            case ScriptUnifiedOpCode::PresQualityRequestTier: {
+                if (cmd.u32C < static_cast<uint32_t>(nova::presentation::quality::QualityTier::Count)) {
+                    b.qualityController.ResetState(static_cast<nova::presentation::quality::QualityTier>(cmd.u32C),
+                                                   renderer.DeviceGeneration(), 1u);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+
+        // Record bounded CommandReceipt for QueryPresentationReceipt / AcknowledgePresentationReceipt.
+        const size_t rcptSlot = static_cast<size_t>((b.nextRequestId - 1u) % b.receipts.Size());
+        nova::presentation::contract::CommandReceipt rcpt{};
+        rcpt.requestId = b.nextRequestId++;
+        rcpt.session = runtimeSessionId;
+        rcpt.world.raw = worldKey;
+        rcpt.programVersion = meta.scriptVersion;
+        rcpt.opOrdinal = op1;
+        rcpt.status = nova::presentation::contract::ReceiptStatus::Published;
+        rcpt.domain = nova::presentation::contract::RequestDomain::FixedStep;
+        rcpt.errorCode = nova::presentation::contract::ContractError::Ok;
+        b.receipts[rcptSlot] = rcpt;
+        b.receiptActive[rcptSlot] = true;
+    }
+
+    b.stagedStepCmds.Clear();
+    b.stagedAssemblyCmds.Clear();
+}
+
+void Runtime2DAppImpl::RollbackStagedPresentationCommands() noexcept {
+    if (!livePresentation.bundle) {
+        return;
+    }
+    auto& b = *livePresentation.bundle;
+    b.clockController.RollbackFixedStep();
+    if (!b.stagedStepCmds.IsEmpty()) {
+        ++b.rolledBackBatches;
+        b.stagedStepCmds.Clear();
+        b.stagedAssemblyCmds.Clear();
+    }
 }
 
 void Runtime2DAppImpl::StagePostUpdate(float) noexcept {

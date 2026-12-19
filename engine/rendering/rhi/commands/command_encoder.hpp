@@ -48,117 +48,36 @@ class TrivialSlab {
 
 public:
     TrivialSlab() noexcept = default;
-    explicit TrivialSlab(AllocatorContext allocator) noexcept : m_allocator(allocator) {}
+    explicit TrivialSlab(AllocatorContext allocator) noexcept : m_raw(allocator) {}
     ~TrivialSlab() { Reset(); }
 
     TrivialSlab(const TrivialSlab&) = delete;
     TrivialSlab& operator=(const TrivialSlab&) = delete;
 
-    TrivialSlab(TrivialSlab&& other) noexcept
-        : m_allocator(other.m_allocator), m_data(other.m_data), m_size(other.m_size), m_capacity(other.m_capacity) {
-        other.m_data = nullptr;
-        other.m_size = 0;
-        other.m_capacity = 0;
-    }
+    TrivialSlab(TrivialSlab&& other) noexcept { m_raw.MoveFrom(other.m_raw, sizeof(T), kAlignment); }
 
     TrivialSlab& operator=(TrivialSlab&& other) noexcept {
         if (this != &other) {
-            Reset();
-            m_allocator = other.m_allocator;
-            m_data = other.m_data;
-            m_size = other.m_size;
-            m_capacity = other.m_capacity;
-            other.m_data = nullptr;
-            other.m_size = 0;
-            other.m_capacity = 0;
+            m_raw.MoveFrom(other.m_raw, sizeof(T), kAlignment);
         }
         return *this;
     }
 
-    void Clear() noexcept { m_size = 0; }
-
-    void Reset() noexcept {
-        if (m_data != nullptr) {
-            size_t bytes = 0;
-            if (m_allocator.IsValid() && CheckByteSize(m_capacity, sizeof(T), bytes)) {
-                m_allocator.DeallocateRaw(m_data, bytes, kAlignment);
-            }
-        }
-        m_data = nullptr;
-        m_size = 0;
-        m_capacity = 0;
-    }
-
-    [[nodiscard]] bool Reserve(size_t newCapacity) noexcept {
-        if (newCapacity <= m_capacity) {
-            return true;
-        }
-        if (!m_allocator.IsValid()) {
-            return false;
-        }
-        size_t newBytes = 0;
-        if (!CheckByteSize(newCapacity, sizeof(T), newBytes)) {
-            return false;
-        }
-        void* raw = m_allocator.AllocateRaw(newBytes, kAlignment);
-        if (raw == nullptr) {
-            return false;
-        }
-        T* next = static_cast<T*>(raw);
-        if (m_size != 0 && m_data != nullptr) {
-            memcpy(next, m_data, m_size * sizeof(T));
-        }
-        if (m_data != nullptr) {
-            size_t oldBytes = 0;
-            if (CheckByteSize(m_capacity, sizeof(T), oldBytes)) {
-                m_allocator.DeallocateRaw(m_data, oldBytes, kAlignment);
-            }
-        }
-        m_data = next;
-        m_capacity = newCapacity;
-        return true;
-    }
-
+    void Clear() noexcept { m_raw.Clear(); }
+    void Reset() noexcept { m_raw.Reset(sizeof(T), kAlignment); }
+    [[nodiscard]] bool Reserve(size_t newCapacity) noexcept { return m_raw.Reserve(newCapacity, sizeof(T), kAlignment); }
     [[nodiscard]] bool AssignCopy(const T* source, size_t count) noexcept {
-        m_size = 0;
-        if (count == 0) {
-            return true;
-        }
-        if (source == nullptr) {
-            return false;
-        }
-        if (count > m_capacity) {
-            size_t targetCap = count;
-            if (m_capacity > 0u) {
-                targetCap = m_capacity;
-                while (targetCap < count) {
-                    if (targetCap > (static_cast<size_t>(-1) / 2u)) {
-                        targetCap = count;
-                        break;
-                    }
-                    targetCap *= 2u;
-                }
-            }
-            if (!Reserve(targetCap)) {
-                return false;
-            }
-        }
-        memcpy(m_data, source, count * sizeof(T));
-        m_size = count;
-        return true;
+        return m_raw.AssignCopy(source, count, sizeof(T), kAlignment);
     }
 
-    [[nodiscard]] size_t Size() const noexcept { return m_size; }
-    [[nodiscard]] size_t Capacity() const noexcept { return m_capacity; }
-    [[nodiscard]] T* Data() noexcept { return m_data; }
-    [[nodiscard]] const T* Data() const noexcept { return m_data; }
-    [[nodiscard]] Span<const T> AsSpan() const noexcept { return Span<const T>(m_data, m_size); }
+    [[nodiscard]] size_t Size() const noexcept { return m_raw.Size(); }
+    [[nodiscard]] size_t Capacity() const noexcept { return m_raw.Capacity(); }
+    [[nodiscard]] T* Data() noexcept { return static_cast<T*>(m_raw.Data()); }
+    [[nodiscard]] const T* Data() const noexcept { return static_cast<const T*>(m_raw.Data()); }
+    [[nodiscard]] Span<const T> AsSpan() const noexcept { return Span<const T>(Data(), Size()); }
 
 private:
-    AllocatorContext m_allocator{};
-    T* m_data = nullptr;
-    size_t m_size = 0;
-    size_t m_capacity = 0;
+    RawPodVec m_raw;
 };
 
 } // namespace detail
@@ -267,7 +186,8 @@ public:
     [[nodiscard]] Result<void> SetPipeline(RenderPipelineHandle pipeline) noexcept;
     [[nodiscard]] Result<void> SetBindGroup(u32 group, BindGroupHandle bindGroup,
                                             Span<const u32> dynamicOffsets = Span<const u32>()) noexcept;
-    [[nodiscard]] Result<void> SetVertexBuffer(u32 slot, BufferHandle buffer, u64 offset = 0) noexcept;
+    [[nodiscard]] Result<void> SetVertexBuffer(u32 slot, BufferHandle buffer, u64 offset = 0,
+                                               u64 sizeBytes = UINT64_MAX) noexcept;
     [[nodiscard]] Result<void> SetIndexBuffer(BufferHandle buffer, IndexFormat format, u64 offset = 0) noexcept;
     [[nodiscard]] Result<void> SetViewport(const ViewportRect& viewport) noexcept;
     [[nodiscard]] Result<void> SetScissor(const Rect2D& scissor) noexcept;
@@ -304,6 +224,8 @@ private:
     [[nodiscard]] Result<void> ValidateVertexInputForDraw(const RenderPipelineInfo& info, u32 firstVertex,
                                                           u32 firstInstance, u32 vertexCount,
                                                           u32 instanceCount) noexcept;
+    [[nodiscard]] Result<void> DrawCommon(bool indexed, u32 vertexOrIndexCount, u32 instanceCount, u32 firstVertexOrIndex,
+                                          i32 baseVertex, u32 firstInstance) noexcept;
     void RecordUsage(ResourceKind kind, u64 handle, u64 offset, u64 sizeBytes, bool reads, bool writes) noexcept;
     void RecordReference(ResourceKind kind, u64 handle) noexcept;
     void RecordBindGroupUsages(BindGroupHandle bindGroup) noexcept;
@@ -314,9 +236,9 @@ private:
     IDevice* m_device = nullptr;
     AllocatorContext m_allocator{};
     CommandStream m_stream;
-    Array<CommandUsageRecord> m_usage;
-    Array<Barrier> m_barriers;
-    Array<CommandReference> m_references;
+    detail::PodVec<CommandUsageRecord> m_usage;
+    detail::PodVec<Barrier> m_barriers;
+    detail::PodVec<CommandReference> m_references;
     bool m_initialized = false;
     bool m_finished = false;
     bool m_inPass = false;

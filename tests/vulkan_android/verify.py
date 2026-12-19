@@ -107,9 +107,10 @@ def main() -> int:
     win_exe = win_build / "nova_vulkan_android_tests.exe"
     if win_exe.is_file():
         rc, run_out = run([str(win_exe)], env, logs / "win_run.log", timeout=60)
-        rec(rc == 0 and "failures=0 leaks=0" in run_out, f"Windows contract test suite exit={rc}")
+        rec(rc == 0 and "failures=0 leaks=0" in run_out and "TD021_BUFFER_SYNC " in run_out,
+            f"Windows contract test suite exit={rc}")
         for line in run_out.splitlines():
-            if line.startswith("NOVA_VULKAN_ANDROID_TESTS"):
+            if line.startswith(("NOVA_VULKAN_ANDROID_TESTS", "TD021_BUFFER_SYNC")):
                 print("  " + line, flush=True)
         objdump = str(ndk_bin / "llvm-objdump.exe" if msvc else tc / "w64devkit/bin/objdump.exe")
         rc_imp, imp_txt = run([objdump, "-p", str(win_exe)], env, logs / "win_imports.log")

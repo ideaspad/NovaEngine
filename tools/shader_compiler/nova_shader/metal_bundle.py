@@ -11,7 +11,18 @@ _STAGE = struct.Struct("<32s32s32sBBH5I8s")
 _LIBRARY = struct.Struct("<32s4I")
 _BIND = struct.Struct("<5I")
 _KINDS = ("buffer", "texture", "sampler")
-_STAGES = ("vertex", "fragment")
+_METAL_KIND_CLASS = {
+    "buffer": "buffer",
+    "storage_buffer_ro": "buffer",
+    "storage_buffer_rw": "buffer",
+    "texture": "texture",
+    "storage_texture_ro": "texture",
+    "storage_texture_rw": "texture",
+    "sampler": "sampler",
+}
+_STAGES = ("vertex", "fragment", "compute")
+_STAGE_CODE = {"vertex": 1, "fragment": 2, "compute": 4}
+_STAGE_BY_CODE = {1: "vertex", 2: "fragment", 4: "compute"}
 _ORIENTATIONS = ("Direct", "OffscreenFbo")
 _LIMIT = 64 << 20
 
@@ -70,11 +81,12 @@ def metal_bindings(resources, stage):
     slots = {"buffer": 2 if stage == "vertex" else 0, "texture": 0, "sampler": 0}
     result = []
     for group, binding, kind, *_ in resources:
-        _require(kind in slots and type(group) is int and type(binding) is int
+        metal_kind = _METAL_KIND_CLASS.get(kind)
+        _require(metal_kind in slots and type(group) is int and type(binding) is int
                  and 0 <= group < 4 and 0 <= binding < 16, "invalid resource slot")
         _require(not result or result[-1][:2] < [group, binding], "unordered or duplicate resource")
-        result.append([group, binding, 0, kind, slots[kind]])
-        slots[kind] += 1
+        result.append([group, binding, 0, metal_kind, slots[metal_kind]])
+        slots[metal_kind] += 1
     return result
 
 
@@ -130,7 +142,7 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
         identity = (stage, st["layoutSha256"], st["reflectionSha256"], mapping)
         _require(aliases.setdefault((digest, name), identity) == identity, "conflicting library entry")
         records.append((_digest(key), _digest(st["layoutSha256"]), _digest(st["reflectionSha256"]),
-                        _STAGES.index(stage) + 1, _ORIENTATIONS.index(orientation), digest,
+                        _STAGE_CODE[stage], _ORIENTATIONS.index(orientation), digest,
                         len(names), len(name), len(bindings) // 20, len(mapping)))
         names.extend(name)
         for group, binding, element, kind, index in mapping:
@@ -188,7 +200,7 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
     cursor, first, prev = names, 0, b""
     for i in range(ns):
         key, layout, reflection, sid, direction, pad, lib, off, length, start, count, tail = _STAGE.unpack_from(raw, so + i * 128)
-        _require(key > prev and sid in (1, 2) and direction in (0, 1) and not (sid == 2 and direction)
+        _require(key > prev and sid in _STAGE_BY_CODE and direction in (0, 1) and not (sid != 1 and direction)
                  and pad == 0 and not any(tail), "invalid stage, order or reserved bytes")
         _require(lib < nl and start == first and start + count <= nm and off == cursor
                  and length and off + length <= names + name_size, "invalid stage ranges")
@@ -202,7 +214,7 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
             g, b, elem, kind, index = _BIND.unpack_from(raw, mo + j * 20)
             _require(1 <= kind <= 3, "invalid resource kind")
             mapping.append([g, b, elem, _KINDS[kind - 1], index])
-        stage = _STAGES[sid - 1]
+        stage = _STAGE_BY_CODE[sid]
         _require(mapping == metal_bindings([(g, b, k) for g, b, _, k, _ in mapping], stage), "invalid resource mapping")
         identity = (sid, layout, reflection, mapping)
         _require(aliases.setdefault((lib, name), identity) == identity, "conflicting library entry")

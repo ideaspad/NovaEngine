@@ -34,3 +34,8 @@ endforeach()
 nova_register_test(nova_schema unit)
 nova_register_test(nova_shipping unit)
 nova_register_test(nova_vm_probe unit)
+
+# Opt-in presentation integration test (OFF by default so 16/16 MSVC & 30/30 WASM CTest inventories stay exact).
+if(NOVA_BUILD_PRESENTATION_TESTS)
+    nova_register_test(nova_p23_assembly_tests unit)
+endif()

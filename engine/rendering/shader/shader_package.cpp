@@ -24,12 +24,26 @@ inline constexpr uint32_t kMaxCanonicalJsonDepth = 32u;
 // Web shipping accepts only web/WebGL2, even though Android GLES3 uses the
 // same ESSL encoding. Keep cross-target inspection in tools and non-shipping tests.
 #if defined(__EMSCRIPTEN__) && defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_SHADER_WEB_SHIPPING 1
 inline constexpr bool kWebShipping = true;
 #else
+#define NOVA_SHADER_WEB_SHIPPING 0
 inline constexpr bool kWebShipping = false;
 #endif
 
-[[nodiscard]] bool TryCopyString(AllocatorContext alloc, StringView src, String& out) noexcept {
+// Desktop/mobile native targets (and P02 Emscripten container tests with
+// NOVA_SHADER_ENABLE_COMPUTE_PARSER=1) parse and validate v3 compute sections.
+// Default WebGL2 builds fail-closed on non-empty computePipelines/computeUses
+// or storage_* resources without carrying the desktop compute validator in WASM.
+#if !defined(__EMSCRIPTEN__) || defined(NOVA_SHADER_ENABLE_COMPUTE_PARSER)
+#define NOVA_SHADER_HAS_COMPUTE_PARSER 1
+inline constexpr bool kEnableComputeParser = true;
+#else
+#define NOVA_SHADER_HAS_COMPUTE_PARSER 0
+inline constexpr bool kEnableComputeParser = false;
+#endif
+
+[[nodiscard]] NOVA_SHADER_NOINLINE bool TryCopyString(AllocatorContext alloc, StringView src, String& out) noexcept {
     String tmp(alloc);
     if (!tmp.TryAssign(src)) {
         return false;
@@ -38,16 +52,17 @@ inline constexpr bool kWebShipping = false;
     return true;
 }
 
-template <typename T>
-[[nodiscard]] bool GrowArray(Array<T>& arr, size_t extra = 1u) noexcept {
+[[nodiscard]] NOVA_SHADER_NOINLINE bool ComputeNextGrowCapacity(
+        size_t curSize, size_t curCap, size_t extra, size_t& outCap) noexcept {
     size_t needed = 0;
-    if (!CheckAddSize(arr.Size(), extra, needed)) {
+    if (!CheckAddSize(curSize, extra, needed)) {
         return false;
     }
-    if (needed <= arr.Capacity()) {
+    if (needed <= curCap) {
+        outCap = curCap;
         return true;
     }
-    size_t nextCap = arr.Capacity() == 0 ? 8u : arr.Capacity();
+    size_t nextCap = curCap == 0 ? 8u : curCap;
     while (nextCap < needed) {
         size_t doubled = 0;
         if (!CheckAddSize(nextCap, nextCap, doubled)) {
@@ -56,9 +71,51 @@ template <typename T>
         }
         nextCap = doubled;
     }
-    return arr.Reserve(nextCap);
+    outCap = nextCap;
+    return true;
 }
 
+template <typename T>
+[[nodiscard]] bool GrowArray(Array<T>& arr, size_t extra = 1u) noexcept {
+    size_t nextCap = 0;
+    if (!ComputeNextGrowCapacity(arr.Size(), arr.Capacity(), extra, nextCap)) {
+        return false;
+    }
+    return nextCap <= arr.Capacity() || arr.Reserve(nextCap);
+}
+
+#if NOVA_SHADER_WEB_SHIPPING
+[[nodiscard]] NOVA_SHADER_NOINLINE Error MakePackageErrorShipping(
+        ShaderPackageDiagnostic* diag,
+        ShaderPackageErrorCode pkgCode,
+        ErrorCode code,
+        uint32_t tableIndex = 0) noexcept {
+    if (diag != nullptr) {
+        diag->Reset();
+        diag->code = pkgCode;
+        diag->errorCode = code;
+        diag->tableIndex = tableIndex;
+    }
+    return Error{code, StringView{}, StringView{}, tableIndex};
+}
+
+[[nodiscard]] inline Error MakePackageError(ShaderPackageDiagnostic* diag,
+                                            AllocatorContext,
+                                            ShaderPackageErrorCode pkgCode,
+                                            ErrorCode code,
+                                            const char*,
+                                            const char* = "",
+                                            uint32_t tableIndex = 0,
+                                            StringView = {},
+                                            StringView = {},
+                                            StringView = {},
+                                            StringView = {},
+                                            StringView = {},
+                                            StringView = {},
+                                            StringView = {}) noexcept {
+    return MakePackageErrorShipping(diag, pkgCode, code, tableIndex);
+}
+#else
 [[nodiscard]] NOVA_SHADER_NOINLINE Error MakePackageError(ShaderPackageDiagnostic* diag,
                                      AllocatorContext alloc,
                                      ShaderPackageErrorCode pkgCode,
@@ -92,6 +149,7 @@ template <typename T>
     }
     return Error{code, StringView(ShaderPackageErrorCodeName(pkgCode)), StringView(message), tableIndex};
 }
+#endif
 
 [[nodiscard]] const char* ScalarName(ReflectionScalar s) noexcept {
     switch (s) {
@@ -123,6 +181,10 @@ template <typename T>
         case ReflectionResourceKind::Buffer: return "buffer";
         case ReflectionResourceKind::Texture: return "texture";
         case ReflectionResourceKind::Sampler: return "sampler";
+        case ReflectionResourceKind::StorageBufferRead: return "storage_buffer_ro";
+        case ReflectionResourceKind::StorageBufferReadWrite: return "storage_buffer_rw";
+        case ReflectionResourceKind::StorageTextureRead: return "storage_texture_ro";
+        case ReflectionResourceKind::StorageTextureReadWrite: return "storage_texture_rw";
     }
     return "";
 }
@@ -140,8 +202,49 @@ template <typename T>
         out = ReflectionResourceKind::Sampler;
         return true;
     }
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    if (text == StringView("storage_buffer_ro")) {
+        out = ReflectionResourceKind::StorageBufferRead;
+        return true;
+    }
+    if (text == StringView("storage_buffer_rw")) {
+        out = ReflectionResourceKind::StorageBufferReadWrite;
+        return true;
+    }
+    if (text == StringView("storage_texture_ro")) {
+        out = ReflectionResourceKind::StorageTextureRead;
+        return true;
+    }
+    if (text == StringView("storage_texture_rw")) {
+        out = ReflectionResourceKind::StorageTextureReadWrite;
+        return true;
+    }
+#endif
     return false;
 }
+
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+[[nodiscard]] bool ParseComputeDrawMode(StringView text, ComputeDrawMode& out) noexcept {
+    if (text == StringView("DirectInstanced")) {
+        out = ComputeDrawMode::DirectInstanced;
+        return true;
+    }
+    if (text == StringView("IndirectIndexed")) {
+        out = ComputeDrawMode::IndirectIndexed;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ParseComputeCapability(StringView text, ComputeCapabilityBits& out) noexcept {
+    if (text == StringView("Compute")) { out = ComputeCapabilityBits::Compute; return true; }
+    if (text == StringView("IndirectIndexed")) { out = ComputeCapabilityBits::IndirectIndexed; return true; }
+    if (text == StringView("StorageBuffer")) { out = ComputeCapabilityBits::StorageBuffer; return true; }
+    if (text == StringView("StorageTexture")) { out = ComputeCapabilityBits::StorageTexture; return true; }
+    if (text == StringView("Subgroup")) { out = ComputeCapabilityBits::Subgroup; return true; }
+    return false;
+}
+#endif
 
 [[nodiscard]] const char* OrientationV2Name(ShaderSurfaceKind k) noexcept {
     return k == ShaderSurfaceKind::OffscreenFbo ? "OffscreenFbo" : "Direct";
@@ -162,6 +265,7 @@ template <typename T>
 [[nodiscard]] const char* StageV2Name(rhi::ShaderStage stage) noexcept {
     if (stage == rhi::ShaderStage::Vertex) return "vertex";
     if (stage == rhi::ShaderStage::Fragment) return "fragment";
+    if (stage == rhi::ShaderStage::Compute) return "compute";
     return "";
 }
 
@@ -172,6 +276,10 @@ template <typename T>
     }
     if (text == StringView("fragment")) {
         out = rhi::ShaderStage::Fragment;
+        return true;
+    }
+    if (text == StringView("compute")) {
+        out = rhi::ShaderStage::Compute;
         return true;
     }
     return false;
@@ -393,10 +501,10 @@ class CanonicalJsonWriter {
 public:
     explicit CanonicalJsonWriter(AllocatorContext alloc) noexcept : m_out(alloc) {}
 
-    [[nodiscard]] bool AppendRaw(StringView text) noexcept { return m_out.TryAppend(text); }
+    [[nodiscard]] NOVA_SHADER_NOINLINE bool AppendRaw(StringView text) noexcept { return m_out.TryAppend(text); }
     [[nodiscard]] bool AppendChar(char c) noexcept { return m_out.TryAppend(StringView(&c, 1u)); }
 
-    [[nodiscard]] bool WriteU32(uint32_t value) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE bool WriteU32(uint32_t value) noexcept {
         char buf[16]{};
         const int n = snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(value));
         if (n <= 0 || static_cast<size_t>(n) >= sizeof(buf)) {
@@ -406,16 +514,16 @@ public:
     }
 
     [[nodiscard]] bool WriteBool(bool value) noexcept {
-        return m_out.TryAppend(value ? StringView("true") : StringView("false"));
+        return AppendRaw(value ? StringView("true") : StringView("false"));
     }
 
-    [[nodiscard]] bool WriteHexDigest(const Digest32& digest) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE bool WriteHexDigest(const Digest32& digest) noexcept {
         char hex[65]{};
         FormatDigestHex(digest, hex);
         return WriteString(StringView(hex, 64u));
     }
 
-    [[nodiscard]] bool WriteString(StringView utf8) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE bool WriteString(StringView utf8) noexcept {
         if (!AppendChar('"')) {
             return false;
         }
@@ -519,7 +627,7 @@ public:
         return false;
     }
 
-    [[nodiscard]] Result<bool> ReadBool(const char* fieldPath) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE Result<bool> ReadBoolImpl(const char* fieldPath) noexcept {
         if (m_size - m_pos >= 4u && memcmp(m_data + m_pos, "true", 4u) == 0) {
             m_pos += 4u;
             return Result<bool>::Success(true);
@@ -532,8 +640,16 @@ public:
                 m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding,
                 "expected canonical JSON boolean", fieldPath));
     }
+    [[nodiscard]] inline Result<bool> ReadBool(const char* fieldPath) noexcept {
+#if NOVA_SHADER_WEB_SHIPPING
+        (void)fieldPath;
+        return ReadBoolImpl("");
+#else
+        return ReadBoolImpl(fieldPath);
+#endif
+    }
 
-    [[nodiscard]] Result<uint32_t> ReadU32(const char* fieldPath) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE Result<uint32_t> ReadU32Impl(const char* fieldPath) noexcept {
         if (m_pos >= m_size || m_data[m_pos] < '0' || m_data[m_pos] > '9') {
             return Result<uint32_t>::Failure(MakePackageError(
                     m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding,
@@ -561,8 +677,16 @@ public:
         }
         return Result<uint32_t>::Success(static_cast<uint32_t>(val));
     }
+    [[nodiscard]] inline Result<uint32_t> ReadU32(const char* fieldPath) noexcept {
+#if NOVA_SHADER_WEB_SHIPPING
+        (void)fieldPath;
+        return ReadU32Impl("");
+#else
+        return ReadU32Impl(fieldPath);
+#endif
+    }
 
-    [[nodiscard]] Result<void> ReadString(String& out, bool allowEmpty, const char* fieldPath) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ReadStringImpl(String& out, bool allowEmpty, const char* fieldPath) noexcept {
         if (m_pos >= m_size || m_data[m_pos] != '"') {
             return Result<void>::Failure(MakePackageError(
                     m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding,
@@ -695,8 +819,16 @@ public:
                 m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding,
                 "unterminated JSON string", fieldPath));
     }
+    [[nodiscard]] inline Result<void> ReadString(String& out, bool allowEmpty, const char* fieldPath) noexcept {
+#if NOVA_SHADER_WEB_SHIPPING
+        (void)fieldPath;
+        return ReadStringImpl(out, allowEmpty, "");
+#else
+        return ReadStringImpl(out, allowEmpty, fieldPath);
+#endif
+    }
 
-    [[nodiscard]] Result<void> ReadStrictDigest(Digest32& outDigest, String* outText, const char* fieldPath) noexcept {
+    [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ReadStrictDigestImpl(Digest32& outDigest, String* outText, const char* fieldPath) noexcept {
         String hex;
         Result<void> r = ReadString(hex, false, fieldPath);
         if (r.IsErr()) return r;
@@ -710,9 +842,20 @@ public:
         }
         return Result<void>::Success();
     }
+    [[nodiscard]] inline Result<void> ReadStrictDigest(Digest32& outDigest, String* outText, const char* fieldPath) noexcept {
+#if NOVA_SHADER_WEB_SHIPPING
+        (void)fieldPath;
+        return ReadStrictDigestImpl(outDigest, outText, "");
+#else
+        return ReadStrictDigestImpl(outDigest, outText, fieldPath);
+#endif
+    }
 
-    template <typename Fn>
-    [[nodiscard]] Result<void> ReadObject(uint32_t depth, const char* fieldPath, Fn&& onField) noexcept {
+    using ObjectFieldFn = Result<void> (*)(void*, StringView, uint32_t) noexcept;
+    using ArrayItemFn = Result<void> (*)(void*, size_t, uint32_t) noexcept;
+
+    [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ReadObjectImpl(
+            uint32_t depth, const char* fieldPath, void* ctx, ObjectFieldFn onField) noexcept {
         if (depth >= kMaxCanonicalJsonDepth) {
             return Result<void>::Failure(MakePackageError(
                     m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::OutOfCapacity,
@@ -742,7 +885,7 @@ public:
                         m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding,
                         "expected ':'", fieldPath, 0, key.View()));
             }
-            Result<void> fr = onField(key.View(), depth + 1u);
+            Result<void> fr = onField(ctx, key.View(), depth + 1u);
             if (fr.IsErr()) return fr;
             prevKey = std::move(key);
             hasPrev = true;
@@ -759,7 +902,21 @@ public:
     }
 
     template <typename Fn>
-    [[nodiscard]] Result<void> ReadArray(uint32_t depth, const char* fieldPath, size_t maxItems, Fn&& onItem) noexcept {
+    [[nodiscard]] inline Result<void> ReadObject(uint32_t depth, const char* fieldPath, Fn&& onField) noexcept {
+#if NOVA_SHADER_WEB_SHIPPING
+        (void)fieldPath;
+        const char* p = "";
+#else
+        const char* p = fieldPath;
+#endif
+        return ReadObjectImpl(depth, p, &onField,
+                              [](void* ctx, StringView key, uint32_t nextDepth) noexcept -> Result<void> {
+                                  return (*static_cast<Fn*>(ctx))(key, nextDepth);
+                              });
+    }
+
+    [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ReadArrayImpl(
+            uint32_t depth, const char* fieldPath, size_t maxItems, void* ctx, ArrayItemFn onItem) noexcept {
         if (depth >= kMaxCanonicalJsonDepth) {
             return Result<void>::Failure(MakePackageError(
                     m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::OutOfCapacity,
@@ -780,7 +937,7 @@ public:
                         m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::OutOfCapacity,
                         "array length exceeds table limit", fieldPath, static_cast<uint32_t>(index)));
             }
-            Result<void> ir = onItem(index, depth + 1u);
+            Result<void> ir = onItem(ctx, index, depth + 1u);
             if (ir.IsErr()) return ir;
             ++index;
             if (Consume(',')) {
@@ -793,6 +950,20 @@ public:
                     m_diag, m_alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding,
                     "expected ',' or ']'", fieldPath, static_cast<uint32_t>(index)));
         }
+    }
+
+    template <typename Fn>
+    [[nodiscard]] inline Result<void> ReadArray(uint32_t depth, const char* fieldPath, size_t maxItems, Fn&& onItem) noexcept {
+#if NOVA_SHADER_WEB_SHIPPING
+        (void)fieldPath;
+        const char* p = "";
+#else
+        const char* p = fieldPath;
+#endif
+        return ReadArrayImpl(depth, p, maxItems, &onItem,
+                             [](void* ctx, size_t idx, uint32_t nextDepth) noexcept -> Result<void> {
+                                 return (*static_cast<Fn*>(ctx))(idx, nextDepth);
+                             });
     }
 
 private:
@@ -1021,8 +1192,10 @@ private:
     return w.AppendChar(']');
 }
 
-[[nodiscard]] bool WritePipelineKeyInputJson(CanonicalJsonWriter& w, const PipelineRecordV2& p) noexcept {
-    if (!w.AppendRaw(StringView("[\"graphics\",2,")) || !w.WriteString(p.programKey.View()) ||
+[[nodiscard]] bool WritePipelineKeyInputJson(CanonicalJsonWriter& w, const PipelineRecordV2& p,
+                                             uint32_t schemaVersion) noexcept {
+    if (!w.AppendRaw(StringView("[\"graphics\",")) || !w.WriteU32(schemaVersion) || !w.AppendChar(',') ||
+        !w.WriteString(p.programKey.View()) ||
         !w.AppendRaw(StringView(",{\"attributes\":["))) {
         return false;
     }
@@ -1214,6 +1387,7 @@ private:
 
 [[nodiscard]] bool AttachmentsEqual(const PipelineRecordV2& a, const PipelineRecordV2& b) noexcept {
     if (a.sampleCount != b.sampleCount || a.depthStencil.format != b.depthStencil.format ||
+        a.depthStencil.stencilEnabled != b.depthStencil.stencilEnabled ||
         a.colorTargets.Size() != b.colorTargets.Size()) {
         return false;
     }
@@ -1225,12 +1399,41 @@ private:
     return true;
 }
 
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+[[nodiscard]] int CompareComputeUseTuple(const ComputeUseRecord& a, const ComputeUseRecord& b) noexcept {
+    const char* as = a.source == PipelineUseSource::Builtin ? "builtin" : "project";
+    const char* bs = b.source == PipelineUseSource::Builtin ? "builtin" : "project";
+    int c = detail::CompareKey(StringView(as), StringView(bs));
+    if (c != 0) return c;
+    c = detail::CompareKey(a.materialId.View(), b.materialId.View());
+    if (c != 0) return c;
+    c = detail::CompareKey(a.passId.View(), b.passId.View());
+    if (c != 0) return c;
+    c = detail::CompareKey(a.sceneId.View(), b.sceneId.View());
+    if (c != 0) return c;
+    c = detail::CompareKey(StringView(WarmupTierName(a.tier)), StringView(WarmupTierName(b.tier)));
+    if (c != 0) return c;
+    c = detail::CompareKey(StringView(ComputeDrawModeName(a.drawMode)), StringView(ComputeDrawModeName(b.drawMode)));
+    if (c != 0) return c;
+    c = detail::CompareKey(a.pairedGraphicsPipelineKey.View(), b.pairedGraphicsPipelineKey.View());
+    if (c != 0) return c;
+    return detail::CompareKey(a.computePipelineKey.View(), b.computePipelineKey.View());
+}
+#endif
+
+[[nodiscard]] bool IsReservedEngineMaterialId(StringView materialId) noexcept {
+    return materialId.StartsWith(StringView("Runtime2D."));
+}
+
 [[nodiscard]] bool IsValidSlotCountK(uint32_t k) noexcept {
     return k == 0u || k == 1u || k == 2u || k == 4u || k == 8u;
 }
 
 [[nodiscard]] bool IsMemberValid(const UboMemberReflection& m, uint32_t blockSize) noexcept {
     if (m.name.View().IsEmpty() || m.rows < 1u || m.rows > 4u || m.columns < 1u || m.columns > 4u || m.count < 1u) {
+        return false;
+    }
+    if ((m.offset % 4u) != 0u || (m.size % 4u) != 0u || (m.arrayStride % 4u) != 0u || (m.matrixStride % 4u) != 0u) {
         return false;
     }
     if (m.count == 1u && m.arrayStride != 0u) return false;
@@ -1431,7 +1634,7 @@ private:
         if (item.group >= kMaxDescriptorGroups || item.binding >= kMaxDescriptorBindings) {
             return Result<void>::Failure(MakePackageError(diag, alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "resource group or binding out of range", path, static_cast<uint32_t>(idx)));
         }
-        if (item.kind != ReflectionResourceKind::Buffer) {
+        if (!IsBufferResourceKind(item.kind)) {
             if (item.byteSize != 0u || !item.members.IsEmpty()) {
                 return Result<void>::Failure(MakePackageError(diag, alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "non-buffer resource must have byteSize=0 and empty members", path, static_cast<uint32_t>(idx)));
             }
@@ -1874,8 +2077,8 @@ private:
         if (opt.IsErr()) return opt.GetError();
         a.mayOptimize = opt.Value();
         if (!r.Consume(']')) return Result<void>::Failure(MakePackageError(diag, alloc, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ']'", path));
-        if (a.stageBit != 1u && a.stageBit != 2u) {
-            return Result<void>::Failure(MakePackageError(diag, alloc, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "alias stageBit must be 1 or 2", path, static_cast<uint32_t>(idx)));
+        if (a.stageBit != 1u && a.stageBit != 2u && a.stageBit != 4u) {
+            return Result<void>::Failure(MakePackageError(diag, alloc, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "alias stageBit must be 1, 2, or 4", path, static_cast<uint32_t>(idx)));
         }
         if (out.Size() > 0 && a.stageBit <= out[out.Size() - 1u].stageBit) {
             return Result<void>::Failure(MakePackageError(diag, alloc, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "aliases must be strictly ascending by stageBit", path, static_cast<uint32_t>(idx)));
@@ -2526,7 +2729,7 @@ Result<void> MergeStageReflections(AllocatorContext allocator,
             uint32_t nextSmp = 0u;
             for (size_t i = 0; i < list.Size(); ++i) {
                 const StageMetalBinding& src = list[i];
-                if (src.kind == ReflectionResourceKind::Buffer) {
+                if (IsBufferResourceKind(src.kind)) {
                     if (stageBit == 1u && src.index < 2u) {
                         return Result<void>::Failure(MakePackageError(
                                 outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument,
@@ -2540,7 +2743,7 @@ Result<void> MergeStageReflections(AllocatorContext allocator,
                                 "programs.mapping.metalBindings", static_cast<uint32_t>(i)));
                     }
                     ++nextBuf;
-                } else if (src.kind == ReflectionResourceKind::Texture) {
+                } else if (IsTextureResourceKind(src.kind)) {
                     if (src.index != nextTex) {
                         return Result<void>::Failure(MakePackageError(
                                 outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument,
@@ -2609,6 +2812,8 @@ void ShaderPackageManifest::Reset() noexcept {
     m_programs.Reset();
     m_pipelines.Reset();
     m_uses.Reset();
+    m_computePipelines.Reset();
+    m_computeUses.Reset();
     m_tierBootstrap.Reset();
     m_tierScene.Reset();
     m_tierOptional.Reset();
@@ -2636,6 +2841,15 @@ const PipelineRecordV2* ShaderPackageManifest::FindPipeline(StringView pipelineK
         return detail::CompareKey(p.pipelineKey.View(), pipelineKey) < 0;
     });
     return (i < m_pipelines.Size() && m_pipelines[i].pipelineKey.View() == pipelineKey) ? m_pipelines.TryGet(i) : nullptr;
+}
+
+const ComputePipelineRecord* ShaderPackageManifest::FindComputePipeline(StringView computePipelineKey) const noexcept {
+    const size_t i = detail::LowerBound(m_computePipelines, [&](const ComputePipelineRecord& p) noexcept {
+        return detail::CompareKey(p.computePipelineKey.View(), computePipelineKey) < 0;
+    });
+    return (i < m_computePipelines.Size() && m_computePipelines[i].computePipelineKey.View() == computePipelineKey)
+                   ? m_computePipelines.TryGet(i)
+                   : nullptr;
 }
 
 namespace {
@@ -2928,37 +3142,41 @@ namespace {
 
 [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ParseProgramMaterialLayoutArray(
         CanonicalJsonReader& reader, AllocatorContext allocator, uint32_t fd,
-        Array<ProgramResourceEntry>& outLayout, ShaderPackageDiagnostic* outDiag) noexcept {
-    return reader.ReadArray(fd, "programs.materialLayout", 64u, [&](size_t ridx, uint32_t rd) noexcept -> Result<void> {
-        if (!reader.Consume('[')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected materialLayout tuple", "programs.materialLayout"));
+        Array<ProgramResourceEntry>& outLayout, ShaderPackageDiagnostic* outDiag,
+        uint32_t allowedVisMask = 3u, const char* path = "programs.materialLayout") noexcept {
+    return reader.ReadArray(fd, path, 64u, [&](size_t ridx, uint32_t rd) noexcept -> Result<void> {
+        if (!reader.Consume('[')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected materialLayout tuple", path));
         ProgramResourceEntry item{};
-        Result<uint32_t> g = reader.ReadU32("programs.materialLayout");
+        Result<uint32_t> g = reader.ReadU32(path);
         if (g.IsErr()) return g.GetError();
         item.group = g.Value();
-        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "programs.materialLayout"));
-        Result<uint32_t> b = reader.ReadU32("programs.materialLayout");
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", path));
+        Result<uint32_t> b = reader.ReadU32(path);
         if (b.IsErr()) return b.GetError();
         item.binding = b.Value();
-        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "programs.materialLayout"));
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", path));
         String ks;
-        if (Result<void> e = reader.ReadString(ks, false, "programs.materialLayout"); e.IsErr()) return e;
-        if (!ParseResourceKind(ks.View(), item.kind)) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "invalid materialLayout kind", "programs.materialLayout"));
-        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "programs.materialLayout"));
-        Result<uint32_t> sz = reader.ReadU32("programs.materialLayout");
+        if (Result<void> e = reader.ReadString(ks, false, path); e.IsErr()) return e;
+        if (!ParseResourceKind(ks.View(), item.kind)) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "invalid materialLayout kind", path));
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", path));
+        Result<uint32_t> sz = reader.ReadU32(path);
         if (sz.IsErr()) return sz.GetError();
         item.byteSize = sz.Value();
-        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "programs.materialLayout"));
-        if (Result<void> e = ParseMembersArray(reader, allocator, rd, item.byteSize, item.members, "programs.materialLayout.members", outDiag); e.IsErr()) return e;
-        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "programs.materialLayout"));
-        Result<uint32_t> vis = reader.ReadU32("programs.materialLayout");
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", path));
+        if (Result<void> e = ParseMembersArray(reader, allocator, rd, item.byteSize, item.members, "materialLayout.members", outDiag); e.IsErr()) return e;
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", path));
+        Result<uint32_t> vis = reader.ReadU32(path);
         if (vis.IsErr()) return vis.GetError();
         item.stageVisibility = vis.Value();
-        if (!reader.Consume(']')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ']'", "programs.materialLayout"));
-        if (item.stageVisibility == 0u || item.stageVisibility > 3u) {
-            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "invalid stageVisibility mask", "programs.materialLayout", static_cast<uint32_t>(ridx)));
+        if (!reader.Consume(']')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ']'", path));
+        if (item.group >= kMaxDescriptorGroups || item.binding >= kMaxDescriptorBindings) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "layout group or binding out of range", path, static_cast<uint32_t>(ridx)));
+        }
+        if (item.stageVisibility == 0u || (item.stageVisibility & ~allowedVisMask) != 0u) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "invalid stageVisibility mask", path, static_cast<uint32_t>(ridx)));
         }
         if (!GrowArray(outLayout) || !outLayout.TryPushBack(std::move(item))) {
-            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "materialLayout push failed", "programs.materialLayout"));
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "materialLayout push failed", path));
         }
         return Result<void>::Success();
     });
@@ -3176,6 +3394,9 @@ namespace {
         if (Result<void> e = reader.ReadStrictDigest(pd, &u.pipelineKey, "uses"); e.IsErr()) return e;
         if (!reader.Consume(']')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ']'", "uses"));
 
+        if (u.source == PipelineUseSource::Project && IsReservedEngineMaterialId(u.materialId.View())) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "project use cannot use reserved Runtime2D. materialId prefix", "uses", static_cast<uint32_t>(idx), u.materialId.View()));
+        }
         if (!IsValidSlotCountK(u.slotCountK)) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "invalid slotCountK (must be 0,1,2,4,8)", "uses", static_cast<uint32_t>(idx)));
         }
@@ -3193,8 +3414,171 @@ namespace {
     });
 }
 
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+[[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ParseRootComputePipelines(
+        CanonicalJsonReader& reader, AllocatorContext allocator, uint32_t d,
+        Array<ComputePipelineRecord>& outComputePipelines, ShaderPackageDiagnostic* outDiag) noexcept {
+    return reader.ReadArray(d, "computePipelines", kMaxShaderPackageTableItems, [&](size_t idx, uint32_t pd) noexcept -> Result<void> {
+        ComputePipelineRecord cp{};
+        cp.requiredCapabilityNames = Array<String>(allocator);
+        cp.layout = Array<ProgramResourceEntry>(allocator);
+        bool hKey = false, hCs = false, hLay = false, hMap = false, hMapSha = false;
+        bool hOutSha = false, hCaps = false, hShared = false, hWg = false;
+        Result<void> pr = reader.ReadObject(pd, "computePipelines", [&](StringView pk, uint32_t fd) noexcept -> Result<void> {
+            if (pk == StringView("computePipelineKey")) {
+                hKey = true;
+                Digest32 d0{};
+                return reader.ReadStrictDigest(d0, &cp.computePipelineKey, "computePipelines.computePipelineKey");
+            }
+            if (pk == StringView("cs")) {
+                hCs = true;
+                Digest32 d0{};
+                return reader.ReadStrictDigest(d0, &cp.csKey, "computePipelines.cs");
+            }
+            if (pk == StringView("layout")) {
+                hLay = true;
+                return ParseProgramMaterialLayoutArray(reader, allocator, fd, cp.layout, outDiag, 4u, "computePipelines.layout");
+            }
+            if (pk == StringView("mapping")) {
+                hMap = true;
+                return ParseProgramMapping(reader, allocator, fd, cp.mapping, "computePipelines.mapping", outDiag);
+            }
+            if (pk == StringView("mappingSha256")) {
+                hMapSha = true;
+                return reader.ReadStrictDigest(cp.mappingSha256, nullptr, "computePipelines.mappingSha256");
+            }
+            if (pk == StringView("outputLayoutSha256")) {
+                hOutSha = true;
+                return reader.ReadStrictDigest(cp.outputLayoutSha256, nullptr, "computePipelines.outputLayoutSha256");
+            }
+            if (pk == StringView("requiredCapabilities")) {
+                hCaps = true;
+                return reader.ReadArray(fd, "computePipelines.requiredCapabilities", 16u, [&](size_t cidx, uint32_t) noexcept -> Result<void> {
+                    String capName;
+                    if (Result<void> e = reader.ReadString(capName, false, "computePipelines.requiredCapabilities"); e.IsErr()) return e;
+                    ComputeCapabilityBits bit = ComputeCapabilityBits::None;
+                    if (!ParseComputeCapability(capName.View(), bit)) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "unknown compute capability", "computePipelines.requiredCapabilities", static_cast<uint32_t>(cidx), capName.View()));
+                    }
+                    if (cp.requiredCapabilityNames.Size() > 0 &&
+                        detail::CompareKey(cp.requiredCapabilityNames[cp.requiredCapabilityNames.Size() - 1u].View(), capName.View()) >= 0) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "requiredCapabilities must be strictly ascending without duplicates", "computePipelines.requiredCapabilities", static_cast<uint32_t>(cidx), capName.View()));
+                    }
+                    cp.requiredCapabilities = cp.requiredCapabilities | bit;
+                    if (!GrowArray(cp.requiredCapabilityNames) || !cp.requiredCapabilityNames.TryPushBack(std::move(capName))) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "cap alloc failed", "computePipelines.requiredCapabilities"));
+                    }
+                    return Result<void>::Success();
+                });
+            }
+            if (pk == StringView("sharedMemoryBytes")) {
+                hShared = true;
+                Result<uint32_t> sm = reader.ReadU32("computePipelines.sharedMemoryBytes");
+                if (sm.IsErr()) return sm.GetError();
+                cp.sharedMemoryBytes = sm.Value();
+                return Result<void>::Success();
+            }
+            if (pk == StringView("workgroupSize")) {
+                hWg = true;
+                if (!reader.Consume('[')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected workgroupSize tuple", "computePipelines.workgroupSize"));
+                for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                    if (axis > 0u && !reader.Consume(',')) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ',' in workgroupSize", "computePipelines.workgroupSize"));
+                    }
+                    Result<uint32_t> v = reader.ReadU32("computePipelines.workgroupSize");
+                    if (v.IsErr()) return v.GetError();
+                    cp.workgroupSize[axis] = v.Value();
+                }
+                if (!reader.Consume(']')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ']' in workgroupSize", "computePipelines.workgroupSize"));
+                return Result<void>::Success();
+            }
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "unknown field in computePipeline", "computePipelines", static_cast<uint32_t>(idx), pk));
+        });
+        if (pr.IsErr()) return pr;
+        if (!hKey || !hCs || !hLay || !hMap || !hMapSha || !hOutSha || !hCaps || !hShared || !hWg) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "computePipeline missing required fields", "computePipelines", static_cast<uint32_t>(idx)));
+        }
+        if (outComputePipelines.Size() > 0 &&
+            detail::CompareKey(outComputePipelines[outComputePipelines.Size() - 1u].computePipelineKey.View(), cp.computePipelineKey.View()) >= 0) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "computePipelines must be strictly ascending by computePipelineKey", "computePipelines", static_cast<uint32_t>(idx), cp.computePipelineKey.View()));
+        }
+        if (!GrowArray(outComputePipelines) || !outComputePipelines.TryPushBack(std::move(cp))) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "computePipeline push failed", "computePipelines"));
+        }
+        return Result<void>::Success();
+    });
+}
+
+[[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ParseRootComputeUses(
+        CanonicalJsonReader& reader, AllocatorContext allocator, uint32_t d,
+        Array<ComputeUseRecord>& outComputeUses, ShaderPackageDiagnostic* outDiag) noexcept {
+    return reader.ReadArray(d, "computeUses", kMaxShaderPackageTableItems * 4u, [&](size_t idx, uint32_t) noexcept -> Result<void> {
+        if (!reader.Consume('[')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected computeUse tuple", "computeUses"));
+        ComputeUseRecord cu{};
+        String srcStr, tierStr, modeStr;
+        if (Result<void> e = reader.ReadString(srcStr, false, "computeUses"); e.IsErr()) return e;
+        if (!ParseUseSource(srcStr.View(), cu.source)) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "invalid computeUse source", "computeUses", static_cast<uint32_t>(idx)));
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        if (Result<void> e = reader.ReadString(cu.materialId, false, "computeUses"); e.IsErr()) return e;
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        if (Result<void> e = reader.ReadString(cu.passId, false, "computeUses"); e.IsErr()) return e;
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        if (Result<void> e = reader.ReadString(cu.sceneId, true, "computeUses"); e.IsErr()) return e;
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        if (Result<void> e = reader.ReadString(tierStr, false, "computeUses"); e.IsErr()) return e;
+        if (!ParseTierV2(tierStr.View(), cu.tier)) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "invalid computeUse tier", "computeUses", static_cast<uint32_t>(idx)));
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        if (Result<void> e = reader.ReadString(modeStr, false, "computeUses"); e.IsErr()) return e;
+        if (!ParseComputeDrawMode(modeStr.View(), cu.drawMode)) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "invalid computeUse drawMode", "computeUses", static_cast<uint32_t>(idx)));
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        if (Result<void> e = reader.ReadString(cu.pairedGraphicsPipelineKey, true, "computeUses"); e.IsErr()) return e;
+        if (!cu.pairedGraphicsPipelineKey.View().IsEmpty()) {
+            Digest32 pgd{};
+            if (!ParseStrictLowerHexDigest(cu.pairedGraphicsPipelineKey.View(), pgd)) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "invalid pairedGraphicsPipelineKey digest", "computeUses", static_cast<uint32_t>(idx), cu.pairedGraphicsPipelineKey.View()));
+            }
+        }
+        if (!reader.Consume(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ','", "computeUses"));
+        Digest32 cpd{};
+        if (Result<void> e = reader.ReadStrictDigest(cpd, &cu.computePipelineKey, "computeUses"); e.IsErr()) return e;
+        if (!reader.Consume(']')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected ']'", "computeUses"));
+
+        if (cu.source == PipelineUseSource::Project && IsReservedEngineMaterialId(cu.materialId.View())) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "project computeUse cannot use reserved Runtime2D. prefix", "computeUses", static_cast<uint32_t>(idx), cu.materialId.View()));
+        }
+        if ((cu.tier == WarmupTier::Scene && cu.sceneId.View().IsEmpty()) ||
+            (cu.tier != WarmupTier::Scene && !cu.sceneId.View().IsEmpty())) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "computeUse sceneId must be non-empty iff tier is scene", "computeUses", static_cast<uint32_t>(idx)));
+        }
+        if (outComputeUses.Size() > 0 && CompareComputeUseTuple(outComputeUses[outComputeUses.Size() - 1u], cu) >= 0) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "computeUses must be strictly ascending without duplicates", "computeUses", static_cast<uint32_t>(idx)));
+        }
+        if (!GrowArray(outComputeUses) || !outComputeUses.TryPushBack(std::move(cu))) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "computeUse push failed", "computeUses"));
+        }
+        return Result<void>::Success();
+    });
+}
+#else
+[[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ExpectEmptyComputeArray(
+        CanonicalJsonReader& reader, AllocatorContext allocator, uint32_t d,
+        const char* fieldPath, ShaderPackageDiagnostic* outDiag) noexcept {
+    if (d >= kMaxCanonicalJsonDepth) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfCapacity, "JSON nesting exceeds depth limit", fieldPath));
+    }
+    if (!reader.Consume('[')) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidEncoding, "expected '['", fieldPath));
+    }
+    if (!reader.Consume(']')) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform, "WebGL2 requires empty compute tables", fieldPath));
+    }
+    return Result<void>::Success();
+}
+#endif
+
 [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ValidateStagesV2(
         AllocatorContext allocator,
+        uint32_t schemaVersion,
         const TargetBackendProfile& profile,
         StringView target,
         StringView backendName,
@@ -3205,6 +3589,34 @@ namespace {
         const StageRecordV2& st = stages[i];
         if (st.nvshVersion != profile.nvshVersion) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::VersionMismatch, "stage nvshVersion mismatches target profile", "stages.nvshVersion", static_cast<uint32_t>(i), st.variantKey.View(), {}, {}, target, backendName, buildId, st.bundlePath.View()));
+        }
+        if (st.stage == rhi::ShaderStage::Compute) {
+            if (schemaVersion < kShaderPackageUnifiedSchemaVersion) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::VersionMismatch, "compute stage requires unified schemaVersion=3", "stages.stage", static_cast<uint32_t>(i), st.variantKey.View()));
+            }
+            if (profile.isEssl) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform, "ESSL targets (WebGL2/GLES3) forbid compute stages", "stages.stage", static_cast<uint32_t>(i), st.variantKey.View(), {}, {}, target, backendName, buildId, st.bundlePath.View()));
+            }
+            if (st.outputOrientation != ShaderSurfaceKind::Direct) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Stage, ErrorCode::InvalidArgument, "compute outputOrientation must be Direct", "stages.outputOrientation", static_cast<uint32_t>(i), st.variantKey.View()));
+            }
+            if (!st.reflection.inputs.IsEmpty()) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Stage, ErrorCode::InvalidArgument, "compute stage inputs must be empty", "stages.reflection.layout.inputs", static_cast<uint32_t>(i), st.variantKey.View()));
+            }
+        }
+        for (size_t ri = 0; ri < st.reflection.resources.Size(); ++ri) {
+            const StageReflectionResource& r = st.reflection.resources[ri];
+            if (IsStorageResourceKind(r.kind)) {
+                if (schemaVersion < kShaderPackageUnifiedSchemaVersion) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::VersionMismatch, "storage resources require unified schemaVersion=3", "stages.reflection.layout.resources", static_cast<uint32_t>(i), st.variantKey.View()));
+                }
+                if (profile.isEssl) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform, "ESSL targets (WebGL2/GLES3) forbid storage resources", "stages.reflection.layout.resources", static_cast<uint32_t>(i), st.variantKey.View(), {}, {}, target, backendName, buildId, st.bundlePath.View()));
+                }
+                if (IsWritableResourceKind(r.kind) && st.stage != rhi::ShaderStage::Compute) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Stage, ErrorCode::InvalidArgument, "writable storage resources are only permitted in compute stages", "stages.reflection.layout.resources", static_cast<uint32_t>(i), st.variantKey.View()));
+                }
+            }
         }
         if (profile.isEssl && st.entryPoint.View() != StringView("main")) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Stage, ErrorCode::InvalidArgument, "ESSL stage entryPoint must be 'main'", "stages.entryPoint", static_cast<uint32_t>(i), st.variantKey.View(), StringView("main"), st.entryPoint.View()));
@@ -3226,8 +3638,12 @@ namespace {
             }
             for (size_t mi = 0; mi < st.reflection.metalBindings.Size(); ++mi) {
                 const StageMetalBinding& mb = st.reflection.metalBindings[mi];
+                const bool validWireKind = (mb.kind == ReflectionResourceKind::Buffer ||
+                                            mb.kind == ReflectionResourceKind::Texture ||
+                                            mb.kind == ReflectionResourceKind::Sampler);
                 const StageReflectionResource* res = FindStageResource(st.reflection.resources, mb.group, mb.binding);
-                if (res == nullptr || res->kind != mb.kind) {
+                if (!validWireKind || res == nullptr ||
+                    MetalWireKindForResource(res->kind) != MetalWireKindForResource(mb.kind)) {
                     return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Stage, ErrorCode::IncompatibleContent, "Metal binding does not match layout.resources entry", "stages.reflection.metalBindings", static_cast<uint32_t>(i), st.variantKey.View()));
                 }
             }
@@ -3261,7 +3677,8 @@ namespace {
         }
 
         CanonicalJsonWriter vw(allocator);
-        if (!vw.AppendRaw(StringView("[\"stage\",2,")) || !vw.WriteString(target) ||
+        if (!vw.AppendRaw(StringView("[\"stage\",")) || !vw.WriteU32(schemaVersion) ||
+            !vw.AppendChar(',') || !vw.WriteString(target) ||
             !vw.AppendChar(',') || !vw.WriteString(backendName) ||
             !vw.AppendChar(',') || !vw.WriteU32(st.nvshVersion) ||
             !vw.AppendChar(',') || !vw.WriteString(StringView(StageV2Name(st.stage))) ||
@@ -3283,6 +3700,7 @@ namespace {
 
 [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ValidateProgramsV2(
         AllocatorContext allocator,
+        uint32_t schemaVersion,
         const TargetBackendProfile& profile,
         StringView target,
         StringView backendName,
@@ -3333,7 +3751,8 @@ namespace {
         }
 
         CanonicalJsonWriter pw(allocator);
-        if (!pw.AppendRaw(StringView("[\"program\",2,")) || !pw.WriteString(target) ||
+        if (!pw.AppendRaw(StringView("[\"program\",")) || !pw.WriteU32(schemaVersion) ||
+            !pw.AppendChar(',') || !pw.WriteString(target) ||
             !pw.AppendChar(',') || !pw.WriteString(backendName) ||
             !pw.AppendChar(',') || !pw.WriteString(prog.vsKey.View()) ||
             !pw.AppendChar(',') || !pw.WriteString(prog.fsKey.View()) ||
@@ -3359,6 +3778,7 @@ namespace {
 
 [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ValidatePipelinesV2(
         AllocatorContext allocator,
+        uint32_t schemaVersion,
         const Array<ProgramRecordV2>& programs,
         Array<PipelineRecordV2>& pipelines,
         ShaderPackageDiagnostic* outDiag) noexcept {
@@ -3368,7 +3788,7 @@ namespace {
             return detail::CompareKey(p.programKey.View(), pipe.programKey.View()) < 0;
         });
         if (progIdx >= programs.Size() || programs[progIdx].programKey.View() != pipe.programKey.View()) {
-            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::NotFound, "pipeline programKey not found", "pipelines.programKey", static_cast<uint32_t>(i), pipe.programKey.View()));
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::NotFound, "pipeline programKey not found", "pipelines.programKey", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
         }
         pipe.programIndex = static_cast<uint32_t>(progIdx);
         const ProgramRecordV2& prog = programs[progIdx];
@@ -3384,11 +3804,16 @@ namespace {
              pipe.depthStencil.stencilEnabled)) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "undefined depth format must use [Undefined,false,Always,false]", "pipelines.depthStencil", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
         }
+        if (pipe.depthStencil.stencilEnabled && pipe.depthStencil.format != rhi::Format::D24UnormS8Uint) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "stencilEnabled requires D24UnormS8Uint depth-stencil format", "pipelines.depthStencil", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
+        }
         if (pipe.vertexAttributes.Size() != prog.inputs.Size()) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::IncompatibleContent, "vertexAttributes count mismatches VS reflection inputs", "pipelines.vertexLayout.attributes", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
         }
+        bool bufSlotUsed[8]{};
         for (size_t bi = 0; bi < pipe.vertexBuffers.Size(); ++bi) {
-            if (pipe.vertexBuffers[bi].slot >= 8u || pipe.vertexBuffers[bi].stride == 0u || pipe.vertexBuffers[bi].stride > 4096u) {
+            if (pipe.vertexBuffers[bi].slot >= 8u || pipe.vertexBuffers[bi].stride == 0u || pipe.vertexBuffers[bi].stride > 4096u ||
+                (pipe.vertexBuffers[bi].stride % 4u) != 0u) {
                 return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "invalid vertex buffer slot or stride", "pipelines.vertexLayout.buffers", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
             }
         }
@@ -3401,23 +3826,48 @@ namespace {
                 return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::IncompatibleContent, "vertex attribute does not match VS input scalar/components", "pipelines.vertexLayout.attributes", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
             }
             const rhi::VertexBufferLayout* vbuf = nullptr;
+            size_t vbufIdx = 0;
             for (size_t bi = 0; bi < pipe.vertexBuffers.Size(); ++bi) {
                 if (pipe.vertexBuffers[bi].slot == attr.bufferSlot) {
                     vbuf = pipe.vertexBuffers.TryGet(bi);
+                    vbufIdx = bi;
                     break;
                 }
             }
             if (vbuf == nullptr) {
                 return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::NotFound, "vertex attribute references missing buffer slot", "pipelines.vertexLayout.attributes", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
             }
+            bufSlotUsed[vbufIdx] = true;
             const uint32_t fmtBytes = PackageVertexFormatByteSize(attr.format);
+            const uint32_t attrAlign = (attr.format == PackageVertexFormat::Uint16x2 || attr.format == PackageVertexFormat::Uint16x4) ? 2u : 4u;
+            if ((attr.offset % attrAlign) != 0u) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidAlignment, "vertex attribute offset is misaligned for its format", "pipelines.vertexLayout.attributes", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
+            }
             if (attr.offset > vbuf->stride || static_cast<uint64_t>(fmtBytes) > vbuf->stride - attr.offset) {
                 return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "vertex attribute exceeds buffer stride", "pipelines.vertexLayout.attributes", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
+            }
+            const uint64_t aStart = attr.offset;
+            const uint64_t aEnd = aStart + fmtBytes;
+            for (size_t aj = 0; aj < ai; ++aj) {
+                const PackageVertexAttribute& prev = pipe.vertexAttributes[aj];
+                if (prev.bufferSlot != attr.bufferSlot) {
+                    continue;
+                }
+                const uint64_t bStart = prev.offset;
+                const uint64_t bEnd = bStart + PackageVertexFormatByteSize(prev.format);
+                if (aStart < bEnd && bStart < aEnd) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "overlapping vertex attribute byte ranges in same buffer slot", "pipelines.vertexLayout.attributes", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
+                }
+            }
+        }
+        for (size_t bi = 0; bi < pipe.vertexBuffers.Size(); ++bi) {
+            if (!bufSlotUsed[bi]) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "unused vertex buffer slot declared without attributes", "pipelines.vertexLayout.buffers", static_cast<uint32_t>(i), pipe.pipelineKey.View()));
             }
         }
 
         CanonicalJsonWriter kw(allocator);
-        if (!WritePipelineKeyInputJson(kw, pipe)) {
+        if (!WritePipelineKeyInputJson(kw, pipe, schemaVersion)) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfMemory, "pipelineKey serialize failed"));
         }
         const Digest32 expectedPipeDigest = ComputeSha256(kw.View().Data(), kw.View().Size());
@@ -3430,23 +3880,242 @@ namespace {
     return Result<void>::Success();
 }
 
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+[[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ValidateComputePipelinesV3(
+        AllocatorContext allocator,
+        uint32_t schemaVersion,
+        const TargetBackendProfile& profile,
+        StringView target,
+        StringView backendName,
+        const Array<StageRecordV2>& stages,
+        Array<ComputePipelineRecord>& computePipelines,
+        ShaderPackageDiagnostic* outDiag) noexcept {
+    if (profile.isEssl && !computePipelines.IsEmpty()) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform, "ESSL targets require empty computePipelines", "computePipelines"));
+    }
+    for (size_t i = 0; i < computePipelines.Size(); ++i) {
+        ComputePipelineRecord& cp = computePipelines.Data()[i];
+        const size_t csIdx = detail::LowerBound(stages, [&](const StageRecordV2& s) noexcept {
+            return detail::CompareKey(s.variantKey.View(), cp.csKey.View()) < 0;
+        });
+        if (csIdx >= stages.Size() || stages[csIdx].variantKey.View() != cp.csKey.View() ||
+            stages[csIdx].stage != rhi::ShaderStage::Compute) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::NotFound, "computePipeline cs does not resolve to compute stage", "computePipelines.cs", static_cast<uint32_t>(i), cp.csKey.View()));
+        }
+        cp.csIndex = static_cast<uint32_t>(csIdx);
+        const StageRecordV2& cs = stages[csIdx];
+
+        if (cp.workgroupSize[0] == 0u || cp.workgroupSize[1] == 0u || cp.workgroupSize[2] == 0u) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "compute workgroupSize axes must all be >= 1", "computePipelines.workgroupSize", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+        size_t xy = 0;
+        size_t xyz = 0;
+        if (!CheckByteSize(cp.workgroupSize[0], cp.workgroupSize[1], xy) ||
+            !CheckByteSize(xy, cp.workgroupSize[2], xyz) || xyz > kMaxComputeWorkgroupThreads) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfCapacity, "compute workgroup thread count exceeds limit", "computePipelines.workgroupSize", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+        if (cp.sharedMemoryBytes > kMaxComputeSharedMemoryBytes) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfCapacity, "compute sharedMemoryBytes exceeds limit", "computePipelines.sharedMemoryBytes", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+        if (!HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::Compute)) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "computePipeline must declare Compute capability", "computePipelines.requiredCapabilities", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+
+        // Independently derive layout (visibility=4), mapping (stageBit=4), and outputLayoutSha256.
+        Array<ProgramResourceEntry> expectedLayout(allocator);
+        Array<StageReflectionResource> writableResources(allocator);
+        bool usesStorageBuf = false;
+        bool usesStorageTex = false;
+        for (size_t ri = 0; ri < cs.reflection.resources.Size(); ++ri) {
+            const StageReflectionResource& r = cs.reflection.resources[ri];
+            if (r.kind == ReflectionResourceKind::StorageBufferRead ||
+                r.kind == ReflectionResourceKind::StorageBufferReadWrite) {
+                usesStorageBuf = true;
+            }
+            if (r.kind == ReflectionResourceKind::StorageTextureRead ||
+                r.kind == ReflectionResourceKind::StorageTextureReadWrite) {
+                usesStorageTex = true;
+            }
+            ProgramResourceEntry pe{};
+            pe.group = r.group;
+            pe.binding = r.binding;
+            pe.kind = r.kind;
+            pe.byteSize = r.byteSize;
+            pe.stageVisibility = 4u;
+            if (!CloneMembers(allocator, r.members, pe.members) ||
+                !GrowArray(expectedLayout) || !expectedLayout.TryPushBack(std::move(pe))) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::OutOfMemory, "compute layout build failed"));
+            }
+            if (IsWritableResourceKind(r.kind)) {
+                StageReflectionResource wr{};
+                wr.group = r.group;
+                wr.binding = r.binding;
+                wr.kind = r.kind;
+                wr.byteSize = r.byteSize;
+                if (!CloneMembers(allocator, r.members, wr.members) ||
+                    !GrowArray(writableResources) || !writableResources.TryPushBack(std::move(wr))) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::OutOfMemory, "compute output layout build failed"));
+                }
+            }
+        }
+        if (usesStorageBuf && !HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::StorageBuffer)) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "computePipeline using storage buffer must declare StorageBuffer capability", "computePipelines.requiredCapabilities", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+        if (usesStorageTex && !HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::StorageTexture)) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::InvalidArgument, "computePipeline using storage texture must declare StorageTexture capability", "computePipelines.requiredCapabilities", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+        if (!MaterialLayoutsEqual(cp.layout, expectedLayout)) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::IncompatibleContent, "computePipeline layout disagrees with compute stage reflection", "computePipelines.layout", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+
+        ProgramMapping expectedMapping{};
+        expectedMapping.blocks = Array<ProgramBlockMapping>(allocator);
+        expectedMapping.pairs = Array<ProgramPairMapping>(allocator);
+        expectedMapping.metalBindings = Array<ProgramMetalBinding>(allocator);
+        for (size_t bi = 0; bi < cs.reflection.blocks.Size(); ++bi) {
+            const StageReflectionBlock& b = cs.reflection.blocks[bi];
+            ProgramBlockMapping bm{};
+            bm.group = b.group;
+            bm.binding = b.binding;
+            bm.point = static_cast<uint32_t>(bi);
+            bm.aliases = Array<ProgramBindingAlias>(allocator);
+            ProgramBindingAlias alias{};
+            alias.stageBit = 4u;
+            alias.mayOptimize = b.mayOptimize;
+            if (!TryCopyString(allocator, b.name.View(), alias.name) ||
+                !GrowArray(bm.aliases) || !bm.aliases.TryPushBack(std::move(alias)) ||
+                !GrowArray(expectedMapping.blocks) || !expectedMapping.blocks.TryPushBack(std::move(bm))) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::OutOfMemory, "compute mapping block build failed"));
+            }
+        }
+        for (size_t pi = 0; pi < cs.reflection.pairs.Size(); ++pi) {
+            const StageReflectionPair& p = cs.reflection.pairs[pi];
+            ProgramPairMapping pm{};
+            pm.imageGroup = p.imageGroup;
+            pm.imageBinding = p.imageBinding;
+            pm.samplerGroup = p.samplerGroup;
+            pm.samplerBinding = p.samplerBinding;
+            pm.unit = static_cast<uint32_t>(pi);
+            pm.aliases = Array<ProgramBindingAlias>(allocator);
+            ProgramBindingAlias alias{};
+            alias.stageBit = 4u;
+            alias.mayOptimize = p.mayOptimize;
+            if (!TryCopyString(allocator, p.name.View(), alias.name) ||
+                !GrowArray(pm.aliases) || !pm.aliases.TryPushBack(std::move(alias)) ||
+                !GrowArray(expectedMapping.pairs) || !expectedMapping.pairs.TryPushBack(std::move(pm))) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::OutOfMemory, "compute mapping pair build failed"));
+            }
+        }
+        if (profile.isMetal) {
+            uint32_t nextBuf = 0u, nextTex = 0u, nextSmp = 0u;
+            for (size_t mi = 0; mi < cs.reflection.metalBindings.Size(); ++mi) {
+                const StageMetalBinding& src = cs.reflection.metalBindings[mi];
+                if (IsBufferResourceKind(src.kind)) {
+                    if (src.index != nextBuf++) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "Metal compute buffer binding indices must be contiguous from 0", "computePipelines.mapping.metalBindings", static_cast<uint32_t>(mi)));
+                    }
+                } else if (IsTextureResourceKind(src.kind)) {
+                    if (src.index != nextTex++) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "Metal compute texture binding indices must be contiguous from 0", "computePipelines.mapping.metalBindings", static_cast<uint32_t>(mi)));
+                    }
+                } else {
+                    if (src.index != nextSmp++) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::InvalidArgument, "Metal compute sampler binding indices must be contiguous from 0", "computePipelines.mapping.metalBindings", static_cast<uint32_t>(mi)));
+                    }
+                }
+                ProgramMetalBinding dst{4u, src.group, src.binding, src.element, src.kind, src.index};
+                if (!GrowArray(expectedMapping.metalBindings) || !expectedMapping.metalBindings.TryPushBack(dst)) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::OutOfMemory, "compute metal binding build failed"));
+                }
+            }
+        }
+        String mappingJson;
+        Digest32 expectedMapSha{};
+        Result<void> serMap = SerializeProgramMappingCanonical(allocator, expectedMapping, mappingJson, expectedMapSha);
+        if (serMap.IsErr()) return serMap;
+        if (!MappingsEqual(cp.mapping, expectedMapping) || cp.mappingSha256 != expectedMapSha) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::IncompatibleContent, "computePipeline mapping or mappingSha256 mismatch", "computePipelines.mapping", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+
+        CanonicalJsonWriter ow(allocator);
+        if (!WriteStageResourcesJson(ow, Span<const StageReflectionResource>(writableResources.Data(), writableResources.Size()))) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::OutOfMemory, "compute outputLayout serialize failed"));
+        }
+        const Digest32 expectedOutSha = ComputeSha256(ow.View().Data(), ow.View().Size());
+        if (expectedOutSha != cp.outputLayoutSha256) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::IncompatibleContent, "computePipeline outputLayoutSha256 mismatch", "computePipelines.outputLayoutSha256", static_cast<uint32_t>(i), cp.computePipelineKey.View()));
+        }
+
+        CanonicalJsonWriter cw(allocator);
+        if (!cw.AppendRaw(StringView("[\"compute\",")) || !cw.WriteU32(schemaVersion) ||
+            !cw.AppendChar(',') || !cw.WriteString(target) ||
+            !cw.AppendChar(',') || !cw.WriteString(backendName) ||
+            !cw.AppendChar(',') || !cw.WriteString(cp.csKey.View()) ||
+            !cw.AppendChar(',') || !cw.WriteHexDigest(cs.payloadSha256) ||
+            !cw.AppendChar(',') || !cw.WriteHexDigest(cs.reflectionSha256) ||
+            !cw.AppendRaw(StringView(",[")) || !cw.WriteU32(cp.workgroupSize[0]) ||
+            !cw.AppendChar(',') || !cw.WriteU32(cp.workgroupSize[1]) ||
+            !cw.AppendChar(',') || !cw.WriteU32(cp.workgroupSize[2]) ||
+            !cw.AppendRaw(StringView("],")) || !cw.WriteU32(cp.sharedMemoryBytes) ||
+            !cw.AppendRaw(StringView(",["))) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfMemory, "computePipelineKey serialize failed"));
+        }
+        for (size_t ci = 0; ci < cp.requiredCapabilityNames.Size(); ++ci) {
+            if (ci > 0 && !cw.AppendChar(',')) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfMemory, "computePipelineKey serialize failed"));
+            if (!cw.WriteString(cp.requiredCapabilityNames[ci].View())) return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfMemory, "computePipelineKey serialize failed"));
+        }
+        if (!cw.AppendRaw(StringView("],")) ||
+            !WriteMaterialLayoutJson(cw, Span<const ProgramResourceEntry>(cp.layout.Data(), cp.layout.Size())) ||
+            !cw.AppendChar(',') || !cw.WriteHexDigest(cp.mappingSha256) ||
+            !cw.AppendChar(',') || !cw.WriteHexDigest(cp.outputLayoutSha256) ||
+            !cw.AppendChar(']')) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::OutOfMemory, "computePipelineKey serialize failed"));
+        }
+        const Digest32 expectedCpDigest = ComputeSha256(cw.View().Data(), cw.View().Size());
+        char expectedCpHex[65]{};
+        FormatDigestHex(expectedCpDigest, expectedCpHex);
+        if (cp.computePipelineKey.View() != StringView(expectedCpHex, 64u)) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Pipeline, ErrorCode::IncompatibleContent, "computePipelineKey mismatch", "computePipelines.computePipelineKey", static_cast<uint32_t>(i), cp.computePipelineKey.View(), StringView(expectedCpHex, 64u), cp.computePipelineKey.View()));
+        }
+    }
+    return Result<void>::Success();
+}
+#endif
+
 [[nodiscard]] NOVA_SHADER_NOINLINE Result<void> ValidateCoverageV2(
         AllocatorContext allocator,
+        const TargetBackendProfile& profile,
         uint32_t declaredTotalVariants,
         const Array<StageRecordV2>& stages,
         const Array<ProgramRecordV2>& programs,
         const Array<PipelineRecordV2>& pipelines,
         Array<PipelineUseV2>& uses,
+        const Array<ComputePipelineRecord>& computePipelines,
+        Array<ComputeUseRecord>& computeUses,
         const Array<String>& tierBootstrap,
         const Array<String>& tierScene,
         const Array<String>& tierOptional,
         const Array<String>& builtinPipelines,
         const Array<String>& requiredVariants,
         ShaderPackageDiagnostic* outDiag) noexcept {
+    if ((profile.isEssl || !kEnableComputeParser) && (!computePipelines.IsEmpty() || !computeUses.IsEmpty())) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform, "ESSL targets require empty computeUses", "computeUses"));
+    }
     Array<uint8_t> stageUsed(allocator);
     Array<uint8_t> programUsed(allocator);
     Array<uint8_t> pipelineUsed(allocator);
     Array<uint8_t> pipelineBestTier(allocator);
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    Array<uint8_t> computePipeUsed(allocator);
+    Array<uint8_t> computePipeBestTier(allocator);
+    if (!computePipeUsed.Reserve(computePipelines.Size()) || !computePipeBestTier.Reserve(computePipelines.Size())) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "coverage alloc failed"));
+    }
+    for (size_t i = 0; i < computePipelines.Size(); ++i) {
+        (void)computePipeUsed.TryPushBack(0u);
+        (void)computePipeBestTier.TryPushBack(255u);
+    }
+#endif
     if (!stageUsed.Reserve(stages.Size()) || !programUsed.Reserve(programs.Size()) ||
         !pipelineUsed.Reserve(pipelines.Size()) || !pipelineBestTier.Reserve(pipelines.Size())) {
         return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::OutOfMemory, "coverage alloc failed"));
@@ -3535,10 +4204,94 @@ namespace {
         }
     }
 
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    // Validate compute uses, compute->graphics output storage layout pairing, and reachability.
+    for (size_t i = 0; i < computeUses.Size(); ++i) {
+        ComputeUseRecord& cu = computeUses.Data()[i];
+        const size_t cpIdx = detail::LowerBound(computePipelines, [&](const ComputePipelineRecord& p) noexcept {
+            return detail::CompareKey(p.computePipelineKey.View(), cu.computePipelineKey.View()) < 0;
+        });
+        if (cpIdx >= computePipelines.Size() || computePipelines[cpIdx].computePipelineKey.View() != cu.computePipelineKey.View()) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::NotFound, "computeUse references unknown computePipelineKey", "computeUses", static_cast<uint32_t>(i), cu.computePipelineKey.View()));
+        }
+        cu.computePipelineIndex = static_cast<uint32_t>(cpIdx);
+        computePipeUsed.Data()[cpIdx] = 1u;
+        const uint8_t tierRank = static_cast<uint8_t>(cu.tier);
+        if (tierRank < computePipeBestTier.Data()[cpIdx]) {
+            computePipeBestTier.Data()[cpIdx] = tierRank;
+        }
+        const ComputePipelineRecord& cp = computePipelines[cpIdx];
+        stageUsed.Data()[cp.csIndex] = 1u;
+        if (cu.drawMode == ComputeDrawMode::IndirectIndexed &&
+            !HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::IndirectIndexed)) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "IndirectIndexed computeUse requires IndirectIndexed capability on computePipeline", "computeUses", static_cast<uint32_t>(i), cu.computePipelineKey.View()));
+        }
+        cu.pairedGraphicsPipelineIndex = UINT32_MAX;
+        if (!cu.pairedGraphicsPipelineKey.View().IsEmpty()) {
+            const size_t gpIdx = detail::LowerBound(pipelines, [&](const PipelineRecordV2& p) noexcept {
+                return detail::CompareKey(p.pipelineKey.View(), cu.pairedGraphicsPipelineKey.View()) < 0;
+            });
+            if (gpIdx >= pipelines.Size() || pipelines[gpIdx].pipelineKey.View() != cu.pairedGraphicsPipelineKey.View()) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::NotFound, "computeUse pairedGraphicsPipelineKey not found", "computeUses", static_cast<uint32_t>(i), cu.pairedGraphicsPipelineKey.View()));
+            }
+            cu.pairedGraphicsPipelineIndex = static_cast<uint32_t>(gpIdx);
+            // Cross-check EVERY paired graphics VS storage_buffer_ro binding against compute
+            // storage_buffer_rw writers (exact byteSize and members; aligned 1:1 with P08 container.py).
+            const ProgramRecordV2& gpProg = programs[pipelines[gpIdx].programIndex];
+            const StageRecordV2& gpVs = stages[gpProg.vsIndex];
+            for (size_t vi = 0; vi < gpVs.reflection.resources.Size(); ++vi) {
+                const StageReflectionResource& vr = gpVs.reflection.resources[vi];
+                if (vr.kind != ReflectionResourceKind::StorageBufferRead) {
+                    continue;
+                }
+                const ProgramResourceEntry* sameSlotWriter = nullptr;
+                bool matchedAnyWriter = false;
+                for (size_t ci = 0; ci < cp.layout.Size(); ++ci) {
+                    const ProgramResourceEntry& cr = cp.layout[ci];
+                    if (cr.kind != ReflectionResourceKind::StorageBufferReadWrite) {
+                        continue;
+                    }
+                    if (cr.group == vr.group && cr.binding == vr.binding) {
+                        sameSlotWriter = &cr;
+                        break;
+                    }
+                    if (cr.byteSize == vr.byteSize && MembersEqual(vr.members, cr.members)) {
+                        matchedAnyWriter = true;
+                    }
+                }
+                if (sameSlotWriter != nullptr) {
+                    if (sameSlotWriter->byteSize != vr.byteSize ||
+                        !MembersEqual(vr.members, sameSlotWriter->members)) {
+                        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::IncompatibleContent, "compute writer storage layout mismatches paired graphics VS reader layout", "computeUses", static_cast<uint32_t>(i), cu.computePipelineKey.View()));
+                    }
+                } else if (!matchedAnyWriter) {
+                    return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Program, ErrorCode::IncompatibleContent, "paired graphics VS storage_buffer_ro has no matching compute storage_buffer_rw layout", "computeUses", static_cast<uint32_t>(i), cu.computePipelineKey.View()));
+                }
+            }
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const ComputeUseRecord& prev = computeUses[j];
+            if (prev.source == cu.source && prev.materialId.View() == cu.materialId.View() &&
+                prev.passId.View() == cu.passId.View() && prev.drawMode == cu.drawMode &&
+                prev.pairedGraphicsPipelineKey.View() == cu.pairedGraphicsPipelineKey.View() &&
+                prev.computePipelineIndex != cu.computePipelineIndex) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::DuplicateKey, "conflicting computePipelines for identical (material,pass,drawMode,pairedGraphics)", "computeUses", static_cast<uint32_t>(i), cu.computePipelineKey.View()));
+            }
+        }
+    }
+#endif
+
     if (!hasAnyBuiltin) {
         return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::InvalidArgument, "formal shader package requires at least one builtin use", "uses"));
     }
 
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    for (size_t i = 0; i < computePipelines.Size(); ++i) {
+        if (!computePipeUsed[i]) {
+            return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::IncompatibleContent, "unreachable computePipeline in manifest", "computePipelines", static_cast<uint32_t>(i), computePipelines[i].computePipelineKey.View()));
+        }
+    }
+#endif
     for (size_t i = 0; i < pipelines.Size(); ++i) {
         if (!pipelineUsed[i]) {
             return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::IncompatibleContent, "unreachable pipeline in manifest", "pipelines", static_cast<uint32_t>(i), pipelines[i].pipelineKey.View()));
@@ -3581,6 +4334,15 @@ namespace {
             }
         }
     }
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    for (size_t i = 0; i < computePipelines.Size(); ++i) {
+        if (computePipeBestTier[i] <= static_cast<uint8_t>(WarmupTier::Scene)) {
+            if (!PushUniqueSortedString(allocator, expReqVars, computePipelines[i].csKey.View())) {
+                return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::OutOfMemory, "compute requiredVariants alloc failed"));
+            }
+        }
+    }
+#endif
 
     if (declaredTotalVariants != stages.Size()) {
         return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::IncompatibleContent, "totalVariants disagrees with stages length", "totalVariants"));
@@ -3636,6 +4398,8 @@ Result<void> ShaderPackageManifest::LoadFromCanonicalJson(AllocatorContext alloc
     staged.m_programs = Array<ProgramRecordV2>(allocator);
     staged.m_pipelines = Array<PipelineRecordV2>(allocator);
     staged.m_uses = Array<PipelineUseV2>(allocator);
+    staged.m_computePipelines = Array<ComputePipelineRecord>(allocator);
+    staged.m_computeUses = Array<ComputeUseRecord>(allocator);
     staged.m_tierBootstrap = Array<String>(allocator);
     staged.m_tierScene = Array<String>(allocator);
     staged.m_tierOptional = Array<String>(allocator);
@@ -3643,6 +4407,7 @@ Result<void> ShaderPackageManifest::LoadFromCanonicalJson(AllocatorContext alloc
     staged.m_requiredVariants = Array<String>(allocator);
 
     bool hasBackendType = false, hasBuildId = false, hasBuiltinPipelines = false, hasDiskCacheHeader = false;
+    bool hasComputePipelines = false, hasComputeUses = false;
     bool hasPipelines = false, hasPrograms = false, hasRequiredVariants = false, hasSchemaVersion = false;
     bool hasStages = false, hasTarget = false, hasTiers = false, hasTotalVariants = false, hasUses = false;
     uint32_t declaredTotalVariants = 0;
@@ -3660,6 +4425,22 @@ Result<void> ShaderPackageManifest::LoadFromCanonicalJson(AllocatorContext alloc
         if (key == StringView("builtinPipelines")) {
             hasBuiltinPipelines = true;
             return ParseSortedKeyArray(reader, allocator, d, staged.m_builtinPipelines, "builtinPipelines", outDiag);
+        }
+        if (key == StringView("computePipelines")) {
+            hasComputePipelines = true;
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+            return ParseRootComputePipelines(reader, allocator, d, staged.m_computePipelines, outDiag);
+#else
+            return ExpectEmptyComputeArray(reader, allocator, d, "computePipelines", outDiag);
+#endif
+        }
+        if (key == StringView("computeUses")) {
+            hasComputeUses = true;
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+            return ParseRootComputeUses(reader, allocator, d, staged.m_computeUses, outDiag);
+#else
+            return ExpectEmptyComputeArray(reader, allocator, d, "computeUses", outDiag);
+#endif
         }
         if (key == StringView("diskCacheHeader")) {
             hasDiskCacheHeader = true;
@@ -3682,10 +4463,11 @@ Result<void> ShaderPackageManifest::LoadFromCanonicalJson(AllocatorContext alloc
             Result<uint32_t> sv = reader.ReadU32("schemaVersion");
             if (sv.IsErr()) return sv.GetError();
             staged.m_schemaVersion = sv.Value();
-            if (staged.m_schemaVersion != kShaderPackageSchemaVersion) {
+            if (staged.m_schemaVersion != kShaderPackageSchemaVersion &&
+                staged.m_schemaVersion != kShaderPackageUnifiedSchemaVersion) {
                 return Result<void>::Failure(MakePackageError(
                         outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::VersionMismatch,
-                        "unsupported shader package schemaVersion (expected 2)", "schemaVersion", staged.m_schemaVersion));
+                        "unsupported shader package schemaVersion (expected 2 or 3)", "schemaVersion", staged.m_schemaVersion));
             }
             return Result<void>::Success();
         }
@@ -3723,6 +4505,12 @@ Result<void> ShaderPackageManifest::LoadFromCanonicalJson(AllocatorContext alloc
         !hasTiers || !hasTotalVariants || !hasUses) {
         return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "manifest missing required root fields", "root"));
     }
+    if (staged.m_schemaVersion == kShaderPackageSchemaVersion && (hasComputePipelines || hasComputeUses)) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "schemaVersion=2 forbids computePipelines/computeUses", "root"));
+    }
+    if (staged.m_schemaVersion == kShaderPackageUnifiedSchemaVersion && (!hasComputePipelines || !hasComputeUses)) {
+        return Result<void>::Failure(MakePackageError(outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidArgument, "schemaVersion=3 requires explicit computePipelines and computeUses fields", "root"));
+    }
 
     // -----------------------------------------------------------------------
     // §5 Step 3: Target & header validation (shader_target)
@@ -3740,16 +4528,23 @@ Result<void> ShaderPackageManifest::LoadFromCanonicalJson(AllocatorContext alloc
     }
 
     // §5 Steps 4-7 delegated to noinline helpers to keep WASM stack frames small (< 4096 B).
-    if (Result<void> vr = ValidateStagesV2(allocator, staged.m_profile, staged.m_target.View(), staged.m_backendName.View(), staged.m_buildId.View(), staged.m_stages, outDiag); vr.IsErr()) {
+    if (Result<void> vr = ValidateStagesV2(allocator, staged.m_schemaVersion, staged.m_profile, staged.m_target.View(), staged.m_backendName.View(), staged.m_buildId.View(), staged.m_stages, outDiag); vr.IsErr()) {
         return vr;
     }
-    if (Result<void> vr = ValidateProgramsV2(allocator, staged.m_profile, staged.m_target.View(), staged.m_backendName.View(), staged.m_stages, staged.m_programs, outDiag); vr.IsErr()) {
+    if (Result<void> vr = ValidateProgramsV2(allocator, staged.m_schemaVersion, staged.m_profile, staged.m_target.View(), staged.m_backendName.View(), staged.m_stages, staged.m_programs, outDiag); vr.IsErr()) {
         return vr;
     }
-    if (Result<void> vr = ValidatePipelinesV2(allocator, staged.m_programs, staged.m_pipelines, outDiag); vr.IsErr()) {
+    if (Result<void> vr = ValidatePipelinesV2(allocator, staged.m_schemaVersion, staged.m_programs, staged.m_pipelines, outDiag); vr.IsErr()) {
         return vr;
     }
-    if (Result<void> vr = ValidateCoverageV2(allocator, declaredTotalVariants, staged.m_stages, staged.m_programs, staged.m_pipelines, staged.m_uses, staged.m_tierBootstrap, staged.m_tierScene, staged.m_tierOptional, staged.m_builtinPipelines, staged.m_requiredVariants, outDiag); vr.IsErr()) {
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    if (staged.m_schemaVersion == kShaderPackageUnifiedSchemaVersion) {
+        if (Result<void> vr = ValidateComputePipelinesV3(allocator, staged.m_schemaVersion, staged.m_profile, staged.m_target.View(), staged.m_backendName.View(), staged.m_stages, staged.m_computePipelines, outDiag); vr.IsErr()) {
+            return vr;
+        }
+    }
+#endif
+    if (Result<void> vr = ValidateCoverageV2(allocator, staged.m_profile, declaredTotalVariants, staged.m_stages, staged.m_programs, staged.m_pipelines, staged.m_uses, staged.m_computePipelines, staged.m_computeUses, staged.m_tierBootstrap, staged.m_tierScene, staged.m_tierOptional, staged.m_builtinPipelines, staged.m_requiredVariants, outDiag); vr.IsErr()) {
         return vr;
     }
 
@@ -3853,10 +4648,10 @@ Result<size_t> ShaderPackageManifest::ValidateBundleForPath(const ShaderArtifact
             for (size_t mi = 0; mi < art->metalBindings.Size(); ++mi) {
                 const MetalBindingRemap& binding = art->metalBindings[mi];
                 const StageMetalBinding& expected = st.reflection.metalBindings[mi];
-                // RFC-0014 §6.1 numbers the three resource kinds from one.
+                // RFC-0014 §6.1 numbers the three resource kinds from one (buffer/storage_buffer=1, texture/storage_texture=2, sampler=3).
                 if (binding.group != expected.group || binding.binding != expected.binding ||
                     binding.element != expected.element || binding.index != expected.index ||
-                    binding.kind != static_cast<uint32_t>(expected.kind) + 1u) {
+                    binding.kind != MetalWireKindForResource(expected.kind)) {
                     return Result<size_t>::Failure(MakePackageError(
                             outDiag, AllocatorContext{}, ShaderPackageErrorCode::Stage, ErrorCode::IncompatibleContent,
                             "Metal NVSH mapping disagrees with reflection", "stages.reflection.metalBindings",
@@ -3948,6 +4743,7 @@ Result<size_t> ShaderPackageManifest::SelectLegalCandidatesForUse(
         uint32_t maxGroupPlusOne = 0u;
         uint32_t groupCounts[kMaxDescriptorGroups]{};
         bool uboSizeOk = true;
+        bool storageOk = true;
         uint32_t vsTexRes = 0u, fsTexRes = 0u, vsSmpRes = 0u, fsSmpRes = 0u;
         for (size_t ri = 0; ri < prog.materialLayout.Size(); ++ri) {
             const ProgramResourceEntry& r = prog.materialLayout[ri];
@@ -3956,7 +4752,12 @@ Result<size_t> ShaderPackageManifest::SelectLegalCandidatesForUse(
             if (r.kind == ReflectionResourceKind::Buffer && r.byteSize > deviceLimits.maxUniformBufferBindingSize) {
                 uboSizeOk = false;
             }
-            if (r.kind == ReflectionResourceKind::Texture) {
+            if ((r.kind == ReflectionResourceKind::StorageBufferRead ||
+                 r.kind == ReflectionResourceKind::StorageBufferReadWrite) &&
+                (deviceLimits.maxStorageBufferBindingSize == 0u || r.byteSize > deviceLimits.maxStorageBufferBindingSize)) {
+                storageOk = false;
+            }
+            if (IsTextureResourceKind(r.kind)) {
                 if ((r.stageVisibility & 1u) != 0u) ++vsTexRes;
                 if ((r.stageVisibility & 2u) != 0u) ++fsTexRes;
             } else if (r.kind == ReflectionResourceKind::Sampler) {
@@ -3998,7 +4799,7 @@ Result<size_t> ShaderPackageManifest::SelectLegalCandidatesForUse(
                                 pipe.vertexAttributes.Size() <= deviceLimits.maxVertexAttributes &&
                                 pipe.colorTargets.Size() <= deviceLimits.maxColorAttachments;
 
-        if (!uboSizeOk || !groupsOk || !samplersOk || !fitsVertex) {
+        if (!uboSizeOk || !storageOk || !groupsOk || !samplersOk || !fitsVertex) {
             continue;
         }
         if (!GrowArray(candidates) || !candidates.TryPushBack(static_cast<uint32_t>(i))) {
@@ -4027,6 +4828,194 @@ Result<size_t> ShaderPackageManifest::SelectLegalCandidatesForUse(
     const size_t count = candidates.Size();
     outCandidateUseIndices = std::move(candidates);
     return Result<size_t>::Success(count);
+}
+
+Result<size_t> ShaderPackageManifest::SelectLegalComputeCandidatesForUse(
+        AllocatorContext allocator,
+        PipelineUseSource source,
+        StringView materialId,
+        StringView passId,
+        StringView sceneId,
+        ComputeDrawMode drawMode,
+        const rhi::Limits& deviceLimits,
+        rhi::Feature deviceFeatures,
+        bool supportsDrawIndexedIndirect,
+        Array<uint32_t>& outCandidateComputeUseIndices,
+        ShaderPackageDiagnostic* outDiag) const noexcept {
+    if (outDiag != nullptr) {
+        outDiag->Reset();
+    }
+    if (!m_loaded || !allocator.IsValid()) {
+        return Result<size_t>::Failure(MakePackageError(
+                outDiag, allocator, ShaderPackageErrorCode::Schema, ErrorCode::InvalidState,
+                "manifest not loaded or invalid allocator"));
+    }
+    if (m_profile.isEssl || !kEnableComputeParser) {
+        return Result<size_t>::Failure(MakePackageError(
+                outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform,
+                "ESSL targets do not support compute pipelines", "computeUses", 0, materialId));
+    }
+
+#if NOVA_SHADER_HAS_COMPUTE_PARSER
+    Array<uint32_t> candidates(allocator);
+    bool matchedAnyUse = false;
+    for (size_t i = 0; i < m_computeUses.Size(); ++i) {
+        const ComputeUseRecord& cu = m_computeUses[i];
+        if (cu.source != source || cu.materialId.View() != materialId || cu.passId.View() != passId ||
+            cu.drawMode != drawMode) {
+            continue;
+        }
+        if (cu.tier == WarmupTier::Scene && (sceneId.IsEmpty() || cu.sceneId.View() != sceneId)) {
+            continue;
+        }
+        matchedAnyUse = true;
+
+        const ComputePipelineRecord& cp = m_computePipelines[cu.computePipelineIndex];
+        if (!rhi::HasFeature(deviceFeatures, rhi::Feature::Compute)) {
+            continue;
+        }
+        if (HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::StorageBuffer) &&
+            !rhi::HasFeature(deviceFeatures, rhi::Feature::StorageBuffer)) {
+            continue;
+        }
+        if (HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::StorageTexture) &&
+            !rhi::HasFeature(deviceFeatures, rhi::Feature::StorageTexture)) {
+            continue;
+        }
+        if (HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::Subgroup) &&
+            !rhi::HasFeature(deviceFeatures, rhi::Feature::Subgroup)) {
+            continue;
+        }
+        if ((cu.drawMode == ComputeDrawMode::IndirectIndexed ||
+             HasComputeCapability(cp.requiredCapabilities, ComputeCapabilityBits::IndirectIndexed)) &&
+            !supportsDrawIndexedIndirect) {
+            continue;
+        }
+        if (cp.workgroupSize[0] > deviceLimits.maxComputeWorkgroupSizeX ||
+            cp.workgroupSize[1] > deviceLimits.maxComputeWorkgroupSizeY ||
+            cp.workgroupSize[2] > deviceLimits.maxComputeWorkgroupSizeZ) {
+            continue;
+        }
+
+        uint32_t maxGroupPlusOne = 0u;
+        uint32_t groupCounts[kMaxDescriptorGroups]{};
+        uint32_t texRes = 0u, smpRes = 0u;
+        bool limitsOk = true;
+        for (size_t ri = 0; ri < cp.layout.Size(); ++ri) {
+            const ProgramResourceEntry& r = cp.layout[ri];
+            if (r.group + 1u > maxGroupPlusOne) maxGroupPlusOne = r.group + 1u;
+            if (r.group < kMaxDescriptorGroups) ++groupCounts[r.group];
+            if (r.kind == ReflectionResourceKind::Buffer && r.byteSize > deviceLimits.maxUniformBufferBindingSize) {
+                limitsOk = false;
+            }
+            if ((r.kind == ReflectionResourceKind::StorageBufferRead ||
+                 r.kind == ReflectionResourceKind::StorageBufferReadWrite) &&
+                (deviceLimits.maxStorageBufferBindingSize == 0u || r.byteSize > deviceLimits.maxStorageBufferBindingSize)) {
+                limitsOk = false;
+            }
+            if (IsTextureResourceKind(r.kind)) ++texRes;
+            if (r.kind == ReflectionResourceKind::Sampler) ++smpRes;
+        }
+        if (maxGroupPlusOne > deviceLimits.maxBindGroups ||
+            texRes > deviceLimits.maxSampledTexturesPerShaderStage ||
+            smpRes > deviceLimits.maxSampledTexturesPerShaderStage) {
+            limitsOk = false;
+        }
+        for (uint32_t g = 0; g < kMaxDescriptorGroups; ++g) {
+            if (groupCounts[g] > deviceLimits.maxBindingsPerBindGroup) {
+                limitsOk = false;
+            }
+        }
+        if (!limitsOk) {
+            continue;
+        }
+        if (!GrowArray(candidates) || !candidates.TryPushBack(static_cast<uint32_t>(i))) {
+            return Result<size_t>::Failure(MakePackageError(
+                    outDiag, allocator, ShaderPackageErrorCode::Device, ErrorCode::OutOfMemory, "compute candidate alloc failed"));
+        }
+    }
+
+    if (!matchedAnyUse) {
+        return Result<size_t>::Failure(MakePackageError(
+                outDiag, allocator, ShaderPackageErrorCode::Coverage, ErrorCode::NotFound,
+                "no declared computeUse matches requested material/pass/drawMode", "computeUses", 0, materialId));
+    }
+    if (candidates.IsEmpty()) {
+        return Result<size_t>::Failure(MakePackageError(
+                outDiag, allocator, ShaderPackageErrorCode::Device, ErrorCode::UnsupportedPlatform,
+                "device lacks required compute capability or limits for computeUse", "computeUses", 0, materialId));
+    }
+    const size_t count = candidates.Size();
+    outCandidateComputeUseIndices = std::move(candidates);
+    return Result<size_t>::Success(count);
+#else
+    (void)source;
+    (void)passId;
+    (void)sceneId;
+    (void)drawMode;
+    (void)deviceLimits;
+    (void)deviceFeatures;
+    (void)supportsDrawIndexedIndirect;
+    (void)outCandidateComputeUseIndices;
+    return Result<size_t>::Failure(MakePackageError(
+            outDiag, allocator, ShaderPackageErrorCode::Target, ErrorCode::UnsupportedPlatform,
+            "compute parser disabled on target", "computeUses", 0, materialId));
+#endif
+}
+
+Result<size_t> ShaderPackageManifest::CollectProjectUses(
+        AllocatorContext allocator,
+        StringView sceneId,
+        Array<uint32_t>& outUseIndices) const noexcept {
+    if (!m_loaded || !allocator.IsValid()) {
+        return Result<size_t>::Failure(Error{ErrorCode::InvalidState, StringView("shader_schema"),
+                                             StringView("manifest not loaded or invalid allocator"), 0});
+    }
+    Array<uint32_t> found(allocator);
+    for (size_t i = 0; i < m_uses.Size(); ++i) {
+        const PipelineUseV2& u = m_uses[i];
+        if (u.source != PipelineUseSource::Project) {
+            continue;
+        }
+        if (!sceneId.IsEmpty() && u.tier == WarmupTier::Scene && u.sceneId.View() != sceneId) {
+            continue;
+        }
+        if (!GrowArray(found) || !found.TryPushBack(static_cast<uint32_t>(i))) {
+            return Result<size_t>::Failure(Error{ErrorCode::OutOfMemory, StringView("shader_coverage"),
+                                                 StringView("project use list alloc failed"), 0});
+        }
+    }
+    const size_t count = found.Size();
+    outUseIndices = std::move(found);
+    return Result<size_t>::Success(count);
+}
+
+const PipelineUseV2* ShaderPackageManifest::FindUse(
+        PipelineUseSource source,
+        StringView materialId,
+        StringView passId,
+        ShaderSurfaceKind orientation,
+        uint32_t slotCountK,
+        StringView sceneId) const noexcept {
+    if (!m_loaded) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < m_uses.Size(); ++i) {
+        const PipelineUseV2& u = m_uses[i];
+        if (u.source != source || u.materialId.View() != materialId || u.passId.View() != passId ||
+            u.slotCountK != slotCountK) {
+            continue;
+        }
+        if (u.tier == WarmupTier::Scene && !sceneId.IsEmpty() && u.sceneId.View() != sceneId) {
+            continue;
+        }
+        const PipelineRecordV2& pipe = m_pipelines[u.pipelineIndex];
+        const ProgramRecordV2& prog = m_programs[pipe.programIndex];
+        if (m_stages[prog.vsIndex].outputOrientation == orientation) {
+            return m_uses.TryGet(i);
+        }
+    }
+    return nullptr;
 }
 
 Result<void> ShaderPackageManifest::BuildRhiPipelineProgramDesc(
@@ -4079,6 +5068,11 @@ Result<void> ShaderPackageManifest::BuildRhiPipelineProgramDesc(
             case ReflectionResourceKind::Buffer: return rhi::BindingType::UniformBuffer;
             case ReflectionResourceKind::Texture: return rhi::BindingType::SampledTexture;
             case ReflectionResourceKind::Sampler: return rhi::BindingType::Sampler;
+            case ReflectionResourceKind::StorageBufferRead: return rhi::BindingType::ReadOnlyStorageBuffer;
+            case ReflectionResourceKind::StorageBufferReadWrite: return rhi::BindingType::StorageBuffer;
+            case ReflectionResourceKind::StorageTextureRead:
+            case ReflectionResourceKind::StorageTextureReadWrite:
+                return rhi::BindingType::StorageTexture;
         }
         return rhi::BindingType::UniformBuffer;
     };

@@ -1,0 +1,59 @@
+{
+  "schema": 2,
+  "assetGuid": "ab00000000000003",
+  "clock": "visual",
+  "stepHz": 120,
+  "seed": 424242,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 20,
+      "space": "world",
+      "maxParticles": 1,
+      "bursts": [
+        {
+          "time": 0.0125,
+          "count": 1
+        },
+        {
+          "time": 0.2625,
+          "count": 2
+        }
+      ],
+      "lifetime": 0.25,
+      "size": [16, 16],
+      "velocity": [0, -12],
+      "speedLimit": 12,
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": -1,
+          "material": "ab00000000000102",
+          "texture": "ab00000000000202"
+        }
+      ]
+    },
+    {
+      "emitterId": 30,
+      "space": "world",
+      "maxParticles": 2,
+      "onDeath": {
+        "source": 20,
+        "count": 2,
+        "inheritVelocity": 0.5
+      },
+      "lifetime": 0.25,
+      "size": [3, 3],
+      "velocity": [6, 0],
+      "outputs": [
+        {
+          "kind": "quad",
+          "order": 2,
+          "material": "ab00000000000101",
+          "texture": "ab00000000000203"
+        }
+      ]
+    }
+  ]
+}

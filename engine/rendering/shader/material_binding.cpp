@@ -10,7 +10,7 @@ namespace nova::shader {
 
 namespace {
 
-inline constexpr BlendPresetSpec kBlendPresetTable[5] = {
+inline constexpr BlendPresetSpec kBlendPresetTable[6] = {
     {
         BlendPreset::Opaque,
         "Opaque",
@@ -52,6 +52,15 @@ inline constexpr BlendPresetSpec kBlendPresetTable[5] = {
         "Multiply",
         {true,
          {rhi::BlendFactor::DstColor, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add},
+         {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add}},
+        true,
+        false,
+    },
+    {
+        BlendPreset::Screen,
+        "Screen",
+        {true,
+         {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcColor, rhi::BlendOp::Add},
          {rhi::BlendFactor::One, rhi::BlendFactor::OneMinusSrcAlpha, rhi::BlendOp::Add}},
         true,
         false,
@@ -159,7 +168,7 @@ void HashString(Sha256Hasher& h, StringView s) noexcept {
 
 const BlendPresetSpec& GetBlendPresetSpec(BlendPreset preset) noexcept {
     const size_t idx = static_cast<size_t>(preset);
-    return idx < 5u ? kBlendPresetTable[idx] : kBlendPresetTable[0];
+    return idx < 6u ? kBlendPresetTable[idx] : kBlendPresetTable[0];
 }
 
 const char* BlendPresetName(BlendPreset preset) noexcept {

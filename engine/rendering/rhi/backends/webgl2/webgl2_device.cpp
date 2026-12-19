@@ -121,18 +121,29 @@ NOVA_WEBGL2_NOINLINE DeviceCaps BuildWebGL2Caps(const WebGL2ContextInfo& info) n
     limits.maxBindingsPerBindGroup =
             info.maxUniformBufferBindings > 0 ? static_cast<u32>(info.maxUniformBufferBindings)
                                               : kDefaultMaxBindingsPerBindGroup;
-    u32 sampledLimit = 0;
-    if (info.maxTextureImageUnits > 0 && info.maxVertexTextureImageUnits > 0) {
-        sampledLimit = static_cast<u32>(info.maxTextureImageUnits < info.maxVertexTextureImageUnits
-                                                ? info.maxTextureImageUnits
-                                                : info.maxVertexTextureImageUnits);
-    } else if (info.maxTextureImageUnits > 0) {
-        sampledLimit = static_cast<u32>(info.maxTextureImageUnits);
-    }
-    limits.maxSampledTexturesPerShaderStage = sampledLimit;
+    const u32 vsUnits = info.maxVertexTextureImageUnits > 0 ? static_cast<u32>(info.maxVertexTextureImageUnits) : 0u;
+    const u32 fsUnits = info.maxTextureImageUnits > 0 ? static_cast<u32>(info.maxTextureImageUnits) : 0u;
+    const u32 combinedUnits =
+            info.maxCombinedTextureImageUnits > 0 ? static_cast<u32>(info.maxCombinedTextureImageUnits) : 0u;
+    limits.maxVertexTextureImageUnits = vsUnits;
+    limits.maxFragmentTextureImageUnits = fsUnits;
+    limits.maxCombinedTextureImageUnits = combinedUnits;
+    limits.hasPerStageTextureUnitLimits = true;
+    // Never mask 0 vertex texture units behind maxTextureImageUnits.
+    limits.maxSampledTexturesPerShaderStage = vsUnits < fsUnits ? vsUnits : fsUnits;
     limits.maxColorAttachments = static_cast<u32>(info.maxColorAttachments);
     limits.maxVertexAttributes = static_cast<u32>(info.maxVertexAttribs);
     limits.maxVertexBuffers = info.maxVertexAttribs > 8 ? 8u : static_cast<u32>(info.maxVertexAttribs);
+    limits.maxVertexBufferStride = 4096u;
+    limits.maxVertexBufferOffset = 0x7FFFFFFFull;
+    limits.readbackRowAlignment = 1u;
+    limits.readbackOffsetAlignment = 4u;
+    limits.supportsIntegerVertexAttributes = true;
+    limits.supportsInstancedStepRate = true;
+    limits.supportsVertexBufferOffset = true;
+    limits.supportsAsyncReadback = true;
+    limits.supportsDrawIndexedIndirect = false;
+    limits.isLiveHardwareReport = true;
     limits.maxBufferSize = info.maxElementIndex > 0
                                    ? (info.maxElementIndex < UINT64_MAX ? info.maxElementIndex + 1u : UINT64_MAX)
                                    : (UINT64_C(1) << 32);
@@ -1356,102 +1367,6 @@ void DeleteGlProgramSafe(Impl& impl, u32 glProgram) noexcept {
     glDeleteProgram(static_cast<GLuint>(glProgram));
 }
 
-NOVA_WEBGL2_NOINLINE void MixHashBytes(u64& h, const u8* data, size_t size) noexcept {
-    for (size_t i = 0; i < size; ++i) {
-        h ^= static_cast<u64>(data[i]);
-        h *= 1099511628211ull;
-    }
-}
-
-NOVA_WEBGL2_NOINLINE void MixHashU32(u64& h, u32 v) noexcept {
-    const u8 bytes[4] = {
-            static_cast<u8>(v & 0xFFu),
-            static_cast<u8>((v >> 8u) & 0xFFu),
-            static_cast<u8>((v >> 16u) & 0xFFu),
-            static_cast<u8>((v >> 24u) & 0xFFu),
-    };
-    MixHashBytes(h, bytes, 4u);
-}
-
-NOVA_WEBGL2_NOINLINE void MixHashStr(u64& h, StringView s) noexcept {
-    MixHashU32(h, static_cast<u32>(s.Size()));
-    if (s.Data() != nullptr && s.Size() > 0u) {
-        MixHashBytes(h, reinterpret_cast<const u8*>(s.Data()), s.Size());
-    }
-}
-
-NOVA_WEBGL2_NOINLINE u64 HashOwnedProgramDesc(const OwnedPipelineProgramDesc& pd) noexcept {
-    u64 h = 14695981039346656037ull;
-    auto mixByte = [&](u8 b) noexcept { MixHashBytes(h, &b, 1u); };
-    auto mixU32 = [&](u32 v) noexcept { MixHashU32(h, v); };
-    auto mixStr = [&](StringView s) noexcept { MixHashStr(h, s); };
-    auto mixDigest = [&](const Digest256& d) noexcept { MixHashBytes(h, d.bytes, 32u); };
-    mixU32(static_cast<u32>(pd.targetBackend));
-    mixU32(static_cast<u32>(pd.outputOrientation));
-    mixDigest(pd.vertexPayloadDigest);
-    mixDigest(pd.fragmentPayloadDigest);
-    mixU32(static_cast<u32>(pd.inputs.Size()));
-    for (size_t i = 0; i < pd.inputs.Size(); ++i) {
-        const PipelineShaderInputDesc* inp = pd.inputs.TryGet(i);
-        if (inp != nullptr) {
-            mixU32(inp->location);
-            mixU32(static_cast<u32>(inp->scalar));
-            mixU32(inp->components);
-        }
-    }
-    mixU32(static_cast<u32>(pd.uniformRanges.Size()));
-    for (size_t i = 0; i < pd.uniformRanges.Size(); ++i) {
-        const PipelineUniformRangeDesc* r = pd.uniformRanges.TryGet(i);
-        if (r != nullptr) {
-            mixU32(r->group);
-            mixU32(r->binding);
-            mixU32(static_cast<u32>(r->visibility));
-            mixU32(r->byteOffset);
-            mixU32(r->byteSize);
-            mixU32(r->blockByteSize);
-            mixU32(r->arrayStride);
-            mixU32(r->matrixStride);
-            mixByte(r->rowMajor ? 1u : 0u);
-        }
-    }
-    mixU32(static_cast<u32>(pd.uniformBlocks.Size()));
-    for (size_t i = 0; i < pd.uniformBlocks.Size(); ++i) {
-        const OwnedPipelineUniformBlockMapping* m = pd.uniformBlocks.TryGet(i);
-        if (m != nullptr) {
-            mixU32(m->group);
-            mixU32(m->binding);
-            mixU32(m->bindingPoint);
-            mixU32(static_cast<u32>(m->visibility));
-            mixU32(m->byteSize);
-            mixU32(m->aliasCount);
-            for (u32 a = 0; a < m->aliasCount && a < 2u; ++a) {
-                mixU32(static_cast<u32>(m->aliases[a].stage));
-                mixByte(m->aliases[a].mayOptimize ? 1u : 0u);
-                mixStr(m->aliases[a].name.View());
-            }
-        }
-    }
-    mixU32(static_cast<u32>(pd.combinedSamplers.Size()));
-    for (size_t i = 0; i < pd.combinedSamplers.Size(); ++i) {
-        const OwnedPipelineCombinedSamplerMapping* c = pd.combinedSamplers.TryGet(i);
-        if (c != nullptr) {
-            mixU32(c->imageGroup);
-            mixU32(c->imageBinding);
-            mixU32(c->samplerGroup);
-            mixU32(c->samplerBinding);
-            mixU32(c->textureUnit);
-            mixU32(static_cast<u32>(c->visibility));
-            mixU32(c->aliasCount);
-            for (u32 a = 0; a < c->aliasCount && a < 2u; ++a) {
-                mixU32(static_cast<u32>(c->aliases[a].stage));
-                mixByte(c->aliases[a].mayOptimize ? 1u : 0u);
-                mixStr(c->aliases[a].name.View());
-            }
-        }
-    }
-    return h;
-}
-
 // Resolves binding plan and programs link-time glUniformBlockBinding + glUniform1i once.
 NOVA_WEBGL2_NOINLINE bool BuildAndBindProgramPlan(Impl& impl, const WebGL2ContextInfo& contextInfo, const Limits& limits,
                              const RenderPipelineInfo& pipelineInfo, const PipelineLayoutHandle layoutHandle,
@@ -1788,9 +1703,11 @@ Result<Unique<WebGL2Device>> WebGL2Device::Create(AllocatorContext allocator, co
     }
     if (desc.canvasSelector.IsEmpty() || desc.canvasSelector.Size() >= 128u ||
         desc.canvasSelector.ContainsEmbeddedNul()) {
+#if !(defined(NOVA_SHIPPING) && NOVA_SHIPPING)
         if (outDiagnostic != nullptr) {
             (void)outDiagnostic->TryAssignCString(StringView("WebGL2 context unavailable: invalid canvas selector"));
         }
+#endif
         return Result<Unique<WebGL2Device>>::Failure(
                 NOVA_GL_ERROR(ErrorCode::InvalidArgument, "canvas selector must be nonempty, NUL-terminated and shorter than 128 bytes", 0));
     }
@@ -1844,10 +1761,12 @@ Result<Unique<WebGL2Device>> WebGL2Device::Create(AllocatorContext allocator, co
         info.maxArrayTextureLayers <= 0 || info.maxTextureImageUnits <= 0 || info.maxColorAttachments <= 0 ||
         info.maxUniformBlockSize <= 0 || info.uniformBufferOffsetAlignment <= 0 || info.maxVertexAttribs <= 0) {
         emscripten_webgl_destroy_context(context);
+#if !(defined(NOVA_SHIPPING) && NOVA_SHIPPING)
         if (outDiagnostic != nullptr) {
             (void)outDiagnostic->TryAssignCString(
                     StringView("WebGL2 context unavailable: required GL limits were not probed"));
         }
+#endif
         return Result<Unique<WebGL2Device>>::Failure(
                 NOVA_GL_ERROR(ErrorCode::UnsupportedPlatform, "WebGL2 context probe failed or not a WebGL2 context", 0));
     }
@@ -1881,9 +1800,11 @@ Result<Unique<WebGL2Device>> WebGL2Device::Create(AllocatorContext allocator, co
                 NOVA_GL_ERROR(ErrorCode::OutOfMemory, "WebGL2Device partial initialization failed; objects reclaimed", 0));
     }
     Unique<WebGL2Device> unique(object, &DestroyWebGL2DeviceObject, nullptr);
+#if !(defined(NOVA_SHIPPING) && NOVA_SHIPPING)
     if (outDiagnostic != nullptr) {
         (void)outDiagnostic->TryAssignCString(StringView("WebGL2 context initialized"));
     }
+#endif
     return Result<Unique<WebGL2Device>>::Success(static_cast<Unique<WebGL2Device>&&>(unique));
 }
 
@@ -2401,15 +2322,11 @@ Result<TextureHandle> WebGL2Device::CreateTexture(const TextureDesc& desc) {
             glTexImage2D(target, static_cast<GLint>(level), static_cast<GLint>(mapping.internalFormat),
                          static_cast<GLsizei>(mipExtent.width), static_cast<GLsizei>(mipExtent.height), 0,
                          static_cast<GLenum>(mapping.format), static_cast<GLenum>(mapping.type), nullptr);
-        } else if (target == GL_TEXTURE_2D_ARRAY) {
-            glTexImage3D(target, static_cast<GLint>(level), static_cast<GLint>(mapping.internalFormat),
-                         static_cast<GLsizei>(mipExtent.width), static_cast<GLsizei>(mipExtent.height),
-                         static_cast<GLsizei>(normalized.arrayLayers), 0, static_cast<GLenum>(mapping.format),
-                         static_cast<GLenum>(mapping.type), nullptr);
         } else {
+            const u32 depthOrLayers = target == GL_TEXTURE_2D_ARRAY ? normalized.arrayLayers : mipExtent.depth;
             glTexImage3D(target, static_cast<GLint>(level), static_cast<GLint>(mapping.internalFormat),
                          static_cast<GLsizei>(mipExtent.width), static_cast<GLsizei>(mipExtent.height),
-                         static_cast<GLsizei>(mipExtent.depth), 0, static_cast<GLenum>(mapping.format),
+                         static_cast<GLsizei>(depthOrLayers), 0, static_cast<GLenum>(mapping.format),
                          static_cast<GLenum>(mapping.type), nullptr);
         }
         const u32 error = DrainGlError();
@@ -2605,7 +2522,7 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
     const PipelineOutputOrientation orientation =
             info.hasProgramDesc ? info.programDesc.outputOrientation : PipelineOutputOrientation::Direct;
     const Digest256 mappingDigest = info.hasProgramDesc ? info.programDesc.mappingDigest : Digest256{};
-    const u64 programDescHash = info.hasProgramDesc ? HashOwnedProgramDesc(info.programDesc) : 0ull;
+    const u64 programDescHash = info.hasProgramDesc ? info.programDesc.contentHash : 0ull;
 
     // Check shared GL program cache: PSOs with identical VS/FS, layout, orientation, and mapping
     // share one linked GL program (e.g., 4 PSOs with 2 blend modes -> 2 GL links).
@@ -2629,17 +2546,29 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
         glProgram = sharedProg->glProgram;
         ++m_impl->programStats.programCacheHits;
     } else {
+        auto failNewProgram = [&](ErrorCode errCode, const char* msg) noexcept {
+            (void)msg;
+            if (glProgram != 0u) {
+                DeleteGlProgramSafe(*m_impl, glProgram);
+            }
+            (void)DeviceBase::DestroyRenderPipeline(handle);
+            if (msg != nullptr) {
+                NOVA_GL_SET_DIAG(*m_impl, msg);
+            }
+            return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, errCode, 0));
+        };
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_FAIL_NEW_PROG(code, msg) failNewProgram((code), nullptr)
+#else
+#define NOVA_FAIL_NEW_PROG(code, msg) failNewProgram((code), (msg))
+#endif
         if (!LinkGlProgram(glProgram, vs->glShader, fs->glShader, *m_impl, vsRecord->desc.source.View(),
                            fsRecord->desc.source.View())) {
-            (void)DeviceBase::DestroyRenderPipeline(handle);
-            return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::CompileFailed, 0));
+            return NOVA_FAIL_NEW_PROG(ErrorCode::CompileFailed, nullptr);
         }
         ScopedProgramScratch progScratch(m_allocator);
         if (progScratch.ptr == nullptr) {
-            DeleteGlProgramSafe(*m_impl, glProgram);
-            (void)DeviceBase::DestroyRenderPipeline(handle);
-            return Result<RenderPipelineHandle>::Failure(
-                    NOVA_GL_ERROR(ErrorCode::OutOfMemory, "program scratch allocation failed", 0));
+            return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfMemory, "program scratch allocation failed");
         }
         GlProgramEntry& progEntry = *progScratch.ptr;
         progEntry.programId = ++m_impl->nextProgramId;
@@ -2653,29 +2582,21 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
         progEntry.mappingDigest = mappingDigest;
         progEntry.programDescHash = programDescHash;
         if (!ReflectProgram(*m_impl, progEntry, glProgram)) {
-            DeleteGlProgramSafe(*m_impl, glProgram);
-            (void)DeviceBase::DestroyRenderPipeline(handle);
-            return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
+            return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfCapacity, nullptr);
         }
 
         if (info.hasProgramDesc) {
             ErrorCode bindErr = ErrorCode::Ok;
             if (!BuildAndBindProgramPlan(*m_impl, m_contextInfo, m_caps.limits, info, info.layout, *this, progEntry,
                                          bindErr)) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, bindErr, 0));
+                return NOVA_FAIL_NEW_PROG(bindErr, nullptr);
             }
         } else {
             // Legacy omitted programDesc: derive deterministic binding plan from PipelineLayout
             // with strict same-group 1:1 tex/sampler pairing and dense unit assignment.
             progEntry.bindingPlan.groupCount = static_cast<u32>(layoutRecord->layouts.Size());
             if (progEntry.bindingPlan.groupCount > 4u) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                NOVA_GL_SET_DIAG(*m_impl, "pipeline layout exposes more than four bind groups");
-                return Result<RenderPipelineHandle>::Failure(
-                        NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
+                return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfCapacity, "pipeline layout exposes more than four bind groups");
             }
             struct LegacyTex {
                 u32 group = 0;
@@ -2697,33 +2618,23 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
                 ErrorCode bgCode = ErrorCode::Ok;
                 const BindGroupLayoutRecord* bgLayout = m_bindGroupLayouts.Find(bgHandle, bgCode);
                 if (bgLayout == nullptr) {
-                    DeleteGlProgramSafe(*m_impl, glProgram);
-                    (void)DeviceBase::DestroyRenderPipeline(handle);
-                    NOVA_GL_SET_DIAG(*m_impl, "bind group layout record is invalid");
-                    return Result<RenderPipelineHandle>::Failure(
-                            NOVA_GL_DIAG_ERROR(*m_impl, bgCode, 0));
+                    return NOVA_FAIL_NEW_PROG(bgCode, "bind group layout record is invalid");
                 }
                 u32 groupTexCount = 0;
                 u32 groupSampCount = 0;
-                for (size_t i = 0; i < bgLayout->remap.bindings.Size(); ++i) {
-                    const RemapBinding* remapBinding = bgLayout->remap.bindings.TryGet(i);
+                for (size_t i = 0; i < bgLayout->desc.entries.Size(); ++i) {
+                    const BindingLayoutEntry* remapBinding = bgLayout->desc.entries.TryGet(i);
                     if (remapBinding == nullptr) {
                         continue;
                     }
                     if (remapBinding->type == BindingType::UniformBuffer) {
                         if (remapBinding->count != 1u) {
-                            DeleteGlProgramSafe(*m_impl, glProgram);
-                            (void)DeviceBase::DestroyRenderPipeline(handle);
-                            NOVA_GL_SET_DIAG(*m_impl, "WebGL2 backend does not support uniform buffer arrays");
-                            return Result<RenderPipelineHandle>::Failure(
-                                    NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::UnsupportedPlatform, 0));
+                            return NOVA_FAIL_NEW_PROG(ErrorCode::UnsupportedPlatform,
+                                                      "WebGL2 backend does not support uniform buffer arrays");
                         }
                         if (uboCount >= kMaxPipelineBlocks) {
-                            DeleteGlProgramSafe(*m_impl, glProgram);
-                            (void)DeviceBase::DestroyRenderPipeline(handle);
-                            NOVA_GL_SET_DIAG(*m_impl, "uniform buffer binding table overflow");
-                            return Result<RenderPipelineHandle>::Failure(
-                                    NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
+                            return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfCapacity,
+                                                      "uniform buffer binding table overflow");
                         }
                         GlBindingPlan::UboSlot uboSlot;
                         uboSlot.group = static_cast<u32>(g);
@@ -2734,20 +2645,14 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
                         ++uboCount;
                     } else if (remapBinding->type == BindingType::SampledTexture) {
                         if (remapBinding->count != 1u) {
-                            DeleteGlProgramSafe(*m_impl, glProgram);
-                            (void)DeviceBase::DestroyRenderPipeline(handle);
-                            NOVA_GL_SET_DIAG(*m_impl, "WebGL2 backend does not support sampled texture arrays");
-                            return Result<RenderPipelineHandle>::Failure(
-                                    NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::UnsupportedPlatform, 0));
+                            return NOVA_FAIL_NEW_PROG(ErrorCode::UnsupportedPlatform,
+                                                      "WebGL2 backend does not support sampled texture arrays");
                         }
                         const u32 unit = texCount;
                         if (unit >= static_cast<u32>(m_contextInfo.maxCombinedTextureImageUnits) ||
                             texCount >= kMaxPipelineSamplers) {
-                            DeleteGlProgramSafe(*m_impl, glProgram);
-                            (void)DeviceBase::DestroyRenderPipeline(handle);
-                            NOVA_GL_SET_DIAG(*m_impl, "sampled texture unit exceeds probed WebGL2 limit");
-                            return Result<RenderPipelineHandle>::Failure(
-                                    NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
+                            return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfCapacity,
+                                                      "sampled texture unit exceeds probed WebGL2 limit");
                         }
                         legacyTex[texCount].group = static_cast<u32>(g);
                         legacyTex[texCount].binding = remapBinding->binding;
@@ -2756,73 +2661,50 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
                         ++groupTexCount;
                     } else if (remapBinding->type == BindingType::Sampler) {
                         if (remapBinding->count != 1u) {
-                            DeleteGlProgramSafe(*m_impl, glProgram);
-                            (void)DeviceBase::DestroyRenderPipeline(handle);
-                            NOVA_GL_SET_DIAG(*m_impl, "WebGL2 backend does not support sampler arrays");
-                            return Result<RenderPipelineHandle>::Failure(
-                                    NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::UnsupportedPlatform, 0));
+                            return NOVA_FAIL_NEW_PROG(ErrorCode::UnsupportedPlatform,
+                                                      "WebGL2 backend does not support sampler arrays");
                         }
                         if (sampCount >= kMaxPipelineSamplers) {
-                            DeleteGlProgramSafe(*m_impl, glProgram);
-                            (void)DeviceBase::DestroyRenderPipeline(handle);
-                            NOVA_GL_SET_DIAG(*m_impl, "sampler binding table overflow");
-                            return Result<RenderPipelineHandle>::Failure(
-                                    NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
+                            return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfCapacity, "sampler binding table overflow");
                         }
                         legacySamp[sampCount].group = static_cast<u32>(g);
                         legacySamp[sampCount].binding = remapBinding->binding;
                         ++sampCount;
                         ++groupSampCount;
                     } else {
-                        DeleteGlProgramSafe(*m_impl, glProgram);
-                        (void)DeviceBase::DestroyRenderPipeline(handle);
-                        NOVA_GL_SET_DIAG(*m_impl, "binding type is unavailable in the WebGL2 Tier0 backend");
-                        return Result<RenderPipelineHandle>::Failure(
-                                NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::UnsupportedPlatform, 0));
+                        return NOVA_FAIL_NEW_PROG(ErrorCode::UnsupportedPlatform,
+                                                  "binding type is unavailable in the WebGL2 Tier0 backend");
                     }
                 }
                 if (groupSampCount != groupTexCount) {
-                    DeleteGlProgramSafe(*m_impl, glProgram);
-                    (void)DeviceBase::DestroyRenderPipeline(handle);
-                    NOVA_GL_SET_DIAG(*m_impl,
+                    return NOVA_FAIL_NEW_PROG(
+                            ErrorCode::InvalidState,
                             "legacy pipeline without programDesc requires matching texture and sampler counts per bind group");
-                    return Result<RenderPipelineHandle>::Failure(
-                            NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InvalidState, 0));
                 }
             }
             if (progEntry.blockCount > uboCount ||
                 uboCount > static_cast<u32>(m_contextInfo.maxUniformBufferBindings)) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                NOVA_GL_SET_DIAG(*m_impl, "pipeline active uniform blocks exceed layout UniformBuffer bindings");
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InvalidArgument, 0));
+                return NOVA_FAIL_NEW_PROG(ErrorCode::InvalidArgument,
+                                          "pipeline active uniform blocks exceed layout UniformBuffer bindings");
             }
             if (uboCount > 1u && progEntry.blockCount != uboCount) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                NOVA_GL_SET_DIAG(*m_impl, "multi-UBO pipeline with inactive uniform blocks requires explicit PipelineProgramDesc");
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InvalidState, 0));
+                return NOVA_FAIL_NEW_PROG(ErrorCode::InvalidState,
+                                          "multi-UBO pipeline with inactive uniform blocks requires explicit PipelineProgramDesc");
             }
             if (texCount > static_cast<u32>(m_contextInfo.maxTextureImageUnits) ||
                 texCount > m_caps.limits.maxSampledTexturesPerShaderStage) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                NOVA_GL_SET_DIAG(*m_impl, "sampled texture count exceeds probed per-stage WebGL2 texture unit limit");
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::OutOfCapacity, 0));
+                return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfCapacity,
+                                          "sampled texture count exceeds probed per-stage WebGL2 texture unit limit");
             }
             if (sampCount != texCount) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                NOVA_GL_SET_DIAG(*m_impl, "legacy pipeline without programDesc requires equal texture and sampler counts");
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InvalidState, 0));
+                return NOVA_FAIL_NEW_PROG(ErrorCode::InvalidState,
+                                          "legacy pipeline without programDesc requires equal texture and sampler counts");
             }
             if (progEntry.samplerUniformCount > texCount ||
                 (texCount > 1u && progEntry.samplerUniformCount != texCount)) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
-                NOVA_GL_SET_DIAG(*m_impl,
+                return NOVA_FAIL_NEW_PROG(
+                        ErrorCode::InvalidState,
                         "multi-sampler pipeline active sampler count mismatches layout; provide explicit PipelineProgramDesc");
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InvalidState, 0));
             }
             progEntry.bindingPlan.uboCount = uboCount;
             for (u32 i = 0; i < progEntry.blockCount; ++i) {
@@ -2853,19 +2735,15 @@ Result<RenderPipelineHandle> WebGL2Device::CreateRenderPipeline(const RenderPipe
             }
             const u32 linkBindErr = DrainGlError();
             if (linkBindErr != 0) {
-                DeleteGlProgramSafe(*m_impl, glProgram);
-                (void)DeviceBase::DestroyRenderPipeline(handle);
                 NOVA_GL_SET_DIAG_ERR(*m_impl, "WebGL2 link-time uniform binding failed", linkBindErr);
-                return Result<RenderPipelineHandle>::Failure(NOVA_GL_DIAG_ERROR(*m_impl, ErrorCode::InternalError, 0));
+                return NOVA_FAIL_NEW_PROG(ErrorCode::InternalError, nullptr);
             }
         }
 
         if (!PushBack(m_impl->programs, progEntry)) {
-            DeleteGlProgramSafe(*m_impl, glProgram);
-            (void)DeviceBase::DestroyRenderPipeline(handle);
-            return Result<RenderPipelineHandle>::Failure(
-                    NOVA_GL_ERROR(ErrorCode::OutOfMemory, "program table allocation failed", 0));
+            return NOVA_FAIL_NEW_PROG(ErrorCode::OutOfMemory, "program table allocation failed");
         }
+#undef NOVA_FAIL_NEW_PROG
         ++m_impl->programStats.programsLinked;
         m_impl->programStats.livePrograms = m_impl->programs.Size();
         programId = progEntry.programId;
@@ -2970,9 +2848,13 @@ void WebGL2Device::OnBackendRetire(ResourceKind kind, u64 handleRaw, u64 backend
     // Detach retired native object out of its reusable logical slot into the
     // backendId-keyed retired hash table BEFORE any new resource can reuse the slot.
     switch (kind) {
-        case ResourceKind::Buffer:
+        case ResourceKind::Buffer: {
+            const GlBufferEntry* entry = m_impl->buffers.Find(BufferHandle(handleRaw));
+            const u32 glBuffer = entry != nullptr ? entry->glBuffer : 0u;
+            InvalidateBufferFromCaches(*m_impl, handleRaw, glBuffer);
             (void)m_impl->buffers.DetachToRetired(BufferHandle(handleRaw), backendId);
             break;
+        }
         case ResourceKind::Texture:
             (void)m_impl->textures.DetachToRetired(TextureHandle(handleRaw), backendId);
             break;
@@ -2989,6 +2871,37 @@ void WebGL2Device::OnBackendRetire(ResourceKind kind, u64 handleRaw, u64 backend
             break;
     }
 }
+
+namespace {
+
+void InvalidateFbosReferencing(Impl& impl, u64 handleRaw, bool isTexture) noexcept {
+    for (size_t i = impl.fbos.Size(); i > 0; --i) {
+        GlFboEntry* fbo = impl.fbos.TryGet(i - 1u);
+        if (fbo == nullptr) {
+            continue;
+        }
+        bool refs = (isTexture ? fbo->key.depthTexture : fbo->key.depthView) == handleRaw;
+        for (u32 c = 0; c < fbo->key.colorCount; ++c) {
+            const u64 candidate = isTexture ? fbo->key.colorTextures[c] : fbo->key.colorViews[c];
+            if (candidate == handleRaw) {
+                refs = true;
+            }
+        }
+        if (refs) {
+            if (fbo->glFbo != 0) {
+                if (impl.boundFbo == fbo->glFbo) {
+                    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                    impl.boundFbo = 0;
+                }
+                GLuint id = fbo->glFbo;
+                glDeleteFramebuffers(1, &id);
+            }
+            EraseAt(impl.fbos, i - 1u);
+        }
+    }
+}
+
+} // namespace
 
 void WebGL2Device::OnBackendDestroy(ResourceKind kind, u64 handleRaw, u64 backendId) noexcept {
     if (m_impl == nullptr || m_impl->contextLost) {
@@ -3007,54 +2920,14 @@ void WebGL2Device::OnBackendDestroy(ResourceKind kind, u64 handleRaw, u64 backen
         GlTextureEntry entry{};
         if (m_impl->textures.Take(TextureHandle(handleRaw), backendId, entry)) {
             InvalidateTextureFromCaches(*m_impl, entry.handleRaw, entry.glTexture);
-            for (size_t i = m_impl->fbos.Size(); i > 0; --i) {
-                GlFboEntry* fbo = m_impl->fbos.TryGet(i - 1u);
-                if (fbo == nullptr) continue;
-                bool refs = fbo->key.depthTexture == handleRaw;
-                for (u32 c = 0; c < fbo->key.colorCount; ++c) {
-                    if (fbo->key.colorTextures[c] == handleRaw) refs = true;
-                }
-                if (refs) {
-                    if (fbo->glFbo != 0) {
-                        if (m_impl->boundFbo == fbo->glFbo) {
-                            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                            m_impl->boundFbo = 0;
-                        }
-                        GLuint id = fbo->glFbo;
-                        glDeleteFramebuffers(1, &id);
-                    }
-                    EraseAt(m_impl->fbos, i - 1u);
-                }
-            }
+            InvalidateFbosReferencing(*m_impl, handleRaw, true);
             if (!entry.isDefaultFramebuffer && entry.glTexture != 0) {
                 GLuint id = entry.glTexture;
                 glDeleteTextures(1, &id);
             }
         }
     } else if (kind == ResourceKind::TextureView) {
-        for (size_t i = m_impl->fbos.Size(); i > 0; --i) {
-            GlFboEntry* entry = m_impl->fbos.TryGet(i - 1u);
-            if (entry == nullptr) {
-                continue;
-            }
-            bool referencesView = entry->key.depthView == handleRaw;
-            for (u32 c = 0; c < entry->key.colorCount; ++c) {
-                if (entry->key.colorViews[c] == handleRaw) {
-                    referencesView = true;
-                }
-            }
-            if (referencesView) {
-                if (entry->glFbo != 0) {
-                    if (m_impl->boundFbo == entry->glFbo) {
-                        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                        m_impl->boundFbo = 0;
-                    }
-                    GLuint id = entry->glFbo;
-                    glDeleteFramebuffers(1, &id);
-                }
-                EraseAt(m_impl->fbos, i - 1u);
-            }
-        }
+        InvalidateFbosReferencing(*m_impl, handleRaw, false);
     } else if (kind == ResourceKind::Sampler) {
         GlSamplerEntry entry{};
         if (m_impl->samplers.Take(SamplerHandle(handleRaw), backendId, entry)) {

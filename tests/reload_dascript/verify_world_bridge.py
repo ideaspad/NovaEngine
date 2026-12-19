@@ -130,8 +130,53 @@ def render_nano_host_templates(gen_dir: Path, world_mode: bool) -> tuple[Path, P
     return hpp_out, cpp_out
 
 
+SYNTHETIC_INVOCATION_STATE = r"""
+// Model a rootless Nano context. Every invocation dirties both heaps and the
+// scratch state, including the path that exits via longjmp. A missed cleanup
+// must fail before another invocation can hide it, or on final destruction.
+struct InvocationState {
+    struct Scratch {
+        uint32_t bytes = 0;
+        uint32_t bytesAllocated() const noexcept { return bytes; }
+        bool empty() const noexcept { return bytes == 0u; }
+        void reset() noexcept { bytes = 0; }
+    };
+    Scratch stack, regular, strings;
+    Scratch* heap = &regular;
+    Scratch* stringHeap = &strings;
+    void* stringDisposeQue = nullptr;
+    bool tempStringBusy = false;
+    bool tempStringWanted = false;
+    bool persistent = false;
+    uint32_t insideContext = 0;
+    uint32_t getTotalVariables() const noexcept { return 0; }
+    uint32_t getGlobalSize() const noexcept { return 0; }
+    uint32_t getSharedSize() const noexcept { return 0; }
+    bool pendingRestart = false;
+    void restart() noexcept { pendingRestart = false; }
+
+    void CheckClean() const noexcept {
+        if (pendingRestart || !stack.empty() || !regular.empty() || !strings.empty() ||
+            stringDisposeQue || tempStringBusy || tempStringWanted) {
+            abort();
+        }
+    }
+    void BeginCall() noexcept {
+        CheckClean();
+        pendingRestart = true;
+        stack.bytes = regular.bytes = strings.bytes = 1u;
+        stringDisposeQue = this;
+        tempStringBusy = tempStringWanted = true;
+    }
+    ~InvocationState() noexcept { CheckClean(); }
+};
+"""
+
+
 SYNTHETIC_WORLD_AOT_HEADER = r"""#pragma once
 #include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -170,7 +215,7 @@ struct WorldPointerState {
 };
 
 struct WorldUiActionEvent {
-    uint32_t sequence = 0;
+    uint64_t sequence = 0;
     uint32_t actionId = 0;
     const char* windowId = "";
     const char* actionName = "";
@@ -291,7 +336,7 @@ struct Runtime2DWorldCtx {
     uint32_t actionCount = 0;
     WorldPointerState pointers[16]{};
     uint32_t pointerCount = 0;
-    WorldUiActionEvent uiEvents[16]{};
+    WorldUiActionEvent uiEvents[32]{};
     uint32_t uiEventCount = 0;
 
     WorldEntitySnapshot entities[512]{};
@@ -349,7 +394,8 @@ struct Runtime2DWorldCtx {
 
 } // namespace nova_runtime2d
 
-struct StandaloneContext {
+""" + SYNTHETIC_INVOCATION_STATE + r"""
+struct StandaloneContext : InvocationState {
     jmp_buf* throwBuf = nullptr;
     const char* exception = nullptr;
     char textScratch[128]{};
@@ -394,6 +440,7 @@ struct StandaloneContext {
     }
 
     void on_reset(nova_runtime2d::Runtime2DWorldCtx& w) noexcept {
+        BeginCall();
         if (w.locCount != 2u || !w.locKeys[0] || strcmp(w.locKeys[0], "title.hero") != 0 ||
             !w.locValues[0] || strcmp(w.locValues[0], "Launch") != 0) {
             w.errorLatched = 1;
@@ -407,6 +454,7 @@ struct StandaloneContext {
     }
 
     void on_step(nova_runtime2d::Runtime2DWorldCtx& w) noexcept {
+        BeginCall();
         if (w.simTick == 1u) {
             // Mode 1: Exercise all 5 core primitive groups + 256 entities + W3C keys + PCG32 lockstep.
             const bool keyP = (w.keyBits[80u >> 6u] & (UINT64_C(1) << (80u & 63u))) != 0u;
@@ -533,6 +581,26 @@ struct StandaloneContext {
             w.uiBinds[0] = {3u, "hud", "title", 0, 0.0f, 0, w.locValues[0]};
             w.uiBindCount = 1u;
             RecordOp(w, 10u, 0u);
+        } else if (w.simTick == 7u) {
+            for (uint32_t i = 0; i < w.uiEventCount; ++i) {
+                const auto& ev = w.uiEvents[i];
+                char source[32], argument[32];
+                snprintf(source, sizeof(source), "btn_%u", i);
+                snprintf(argument, sizeof(argument), "\xe4\xba\x8b\xe4\xbb\xb6%u", i);
+                if (ev.sequence != 77u + i || ev.actionId != 123u + i ||
+                    !ev.windowId || strcmp(ev.windowId, "hud") ||
+                    !ev.actionName || strcmp(ev.actionName, "ui_action") ||
+                    !ev.sourceId || strcmp(ev.sourceId, source) ||
+                    !ev.argUtf8 || strcmp(ev.argUtf8, argument)) {
+                    w.errorLatched = 1;
+                    w.faultCode = 4u;
+                    w.faultMessage = "UI event order or payload changed";
+                    return;
+                }
+            }
+            w.uiBinds[0] = {0u, "hud", "count", static_cast<int32_t>(w.uiEventCount), 0.0f, 0, ""};
+            w.uiBindCount = 1u;
+            RecordOp(w, 10u, 0u);
         }
     }
 };
@@ -542,6 +610,7 @@ struct StandaloneContext {
 
 SYNTHETIC_LEGACY_AOT_HEADER = r"""#pragma once
 #include <setjmp.h>
+#include <stdlib.h>
 #include <stdint.h>
 
 namespace das {
@@ -567,7 +636,8 @@ struct Runtime2DStepCtx {
 };
 } // namespace nova_runtime2d
 
-struct StandaloneContext {
+""" + SYNTHETIC_INVOCATION_STATE + r"""
+struct StandaloneContext : InvocationState {
     jmp_buf* throwBuf = nullptr;
     const char* exception = nullptr;
     void on_reset(nova_runtime2d::Runtime2DStepCtx& ctx) noexcept { ctx.fieldCount = 0u; }

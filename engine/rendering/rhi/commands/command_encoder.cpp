@@ -122,7 +122,7 @@ struct PendingAttachmentRecords {
 // Reserve metadata before appending a command. Once appended the stream cannot
 // roll back, so all following metadata writes must fit without allocation.
 template <typename T>
-[[nodiscard]] bool ReserveRecords(Array<T>& records, size_t count) noexcept {
+[[nodiscard]] bool ReserveRecords(detail::PodVec<T>& records, size_t count) noexcept {
     if (count <= records.Capacity() - records.Size()) {
         return true;
     }
@@ -132,7 +132,7 @@ template <typename T>
     return records.Reserve(NextGrowthCapacity(records.Capacity(), records.Size() + count, 128u));
 }
 
-[[nodiscard]] Result<void> ReserveDrawUsages(Array<CommandUsageRecord>& usages, IDevice& device,
+[[nodiscard]] Result<void> ReserveDrawUsages(detail::PodVec<CommandUsageRecord>& usages, IDevice& device,
                                              const bool* bound, const BindGroupHandle* groups,
                                              size_t bufferCount, u32 position) noexcept {
     // Each slot and each bind group entry contributes at most one usage.
@@ -212,9 +212,9 @@ Result<void> CommandEncoder::Initialize(IDevice& device, AllocatorContext alloca
             }
         }
     } else {
-        m_usage = Array<CommandUsageRecord>(allocator);
-        m_barriers = Array<Barrier>(allocator);
-        m_references = Array<CommandReference>(allocator);
+        m_usage = detail::PodVec<CommandUsageRecord>(allocator);
+        m_barriers = detail::PodVec<Barrier>(allocator);
+        m_references = detail::PodVec<CommandReference>(allocator);
         if (!m_usage.Reserve(128u) || !m_barriers.Reserve(64u) || !m_references.Reserve(128u)) {
             m_initialized = false;
             return Fail(ErrorCode::OutOfMemory, "command encoder metadata allocation failed", 0);
@@ -647,13 +647,14 @@ Result<void> CommandEncoder::SetBindGroup(u32 group, BindGroupHandle bindGroup,
     return Result<void>::Success();
 }
 
-Result<void> CommandEncoder::SetVertexBuffer(u32 slot, BufferHandle buffer, u64 offset) noexcept {
+Result<void> CommandEncoder::SetVertexBuffer(u32 slot, BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept {
     const Result<void> inPass = EnsureInPass();
     if (inPass.IsErr()) {
         return inPass;
     }
     const u32 position = NextPosition();
-    if (slot >= m_device->GetLimits().maxVertexBuffers || slot >= kEncoderMaxVertexBuffers) {
+    const Limits& limits = m_device->GetLimits();
+    if (slot >= limits.maxVertexBuffers || slot >= kEncoderMaxVertexBuffers) {
         return Fail(ErrorCode::OutOfCapacity, "vertex buffer slot exceeds maxVertexBuffers", position);
     }
     const Result<NormalizedBufferDesc> desc = m_device->GetBufferDesc(buffer);
@@ -663,11 +664,22 @@ Result<void> CommandEncoder::SetVertexBuffer(u32 slot, BufferHandle buffer, u64 
     if (!HasUsage(desc.Value().usage, BufferUsage::Vertex)) {
         return Fail(ErrorCode::InvalidArgument, "buffer does not declare Vertex usage", position);
     }
+    if (offset != 0u && !limits.supportsVertexBufferOffset) {
+        return Fail(ErrorCode::UnsupportedPlatform, "non-zero vertex buffer offset is unsupported", position);
+    }
+    if (offset > limits.maxVertexBufferOffset) {
+        return Fail(ErrorCode::OutOfCapacity, "vertex buffer offset exceeds maxVertexBufferOffset", position);
+    }
     if (offset > desc.Value().size) {
         return Fail(ErrorCode::InvalidArgument, "vertex buffer offset exceeds buffer size", position);
     }
     if ((offset % 4u) != 0) {
         return Fail(ErrorCode::InvalidAlignment, "vertex buffer offset must be 4-byte aligned", position);
+    }
+    const u64 maxRemaining = desc.Value().size - offset;
+    const u64 boundBytes = sizeBytes == UINT64_MAX ? maxRemaining : sizeBytes;
+    if (boundBytes > maxRemaining) {
+        return Fail(ErrorCode::InvalidArgument, "vertex buffer bound size exceeds remaining buffer size", position);
     }
     CommandSetVertexBufferPayload payload;
     payload.slot = slot;
@@ -684,7 +696,7 @@ Result<void> CommandEncoder::SetVertexBuffer(u32 slot, BufferHandle buffer, u64 
     VertexBinding& binding = m_vertexBuffers[slot];
     binding.buffer = buffer;
     binding.offset = offset;
-    binding.size = desc.Value().size;
+    binding.size = offset + boundBytes;
     binding.bound = true;
     return Result<void>::Success();
 }
@@ -844,7 +856,8 @@ Result<void> CommandEncoder::ValidateVertexInputForDraw(const RenderPipelineInfo
     return Result<void>::Success();
 }
 
-Result<void> CommandEncoder::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance) noexcept {
+Result<void> CommandEncoder::DrawCommon(bool indexed, u32 vertexOrIndexCount, u32 instanceCount,
+                                        u32 firstVertexOrIndex, i32 baseVertex, u32 firstInstance) noexcept {
     const Result<void> inPass = EnsureInPass();
     if (inPass.IsErr()) {
         return inPass;
@@ -858,12 +871,39 @@ Result<void> CommandEncoder::Draw(u32 vertexCount, u32 instanceCount, u32 firstV
         return Fail(infoResult.Code(), "bound pipeline is stale or invalid", position);
     }
     const RenderPipelineInfo& info = *infoResult.Value();
-    if (firstInstance != 0 && !HasFeature(m_device->GetFeatures(), Feature::BaseVertexFirstInst)) {
-        return Fail(ErrorCode::UnsupportedPlatform, "firstInstance requires BaseVertexFirstInst feature", position);
+    if ((firstInstance != 0 || (indexed && baseVertex != 0)) &&
+        !HasFeature(m_device->GetFeatures(), Feature::BaseVertexFirstInst)) {
+        return Fail(ErrorCode::UnsupportedPlatform, "baseVertex/firstInstance requires BaseVertexFirstInst feature",
+                    position);
     }
-    if (vertexCount != 0 && instanceCount != 0) {
+    u64 indexStart = 0;
+    u64 indexBytes = 0;
+    if (indexed) {
+        if (!m_indexBuffer.bound) {
+            return Fail(ErrorCode::InvalidState, "DrawIndexed requires a bound index buffer", position);
+        }
+        const Result<NormalizedBufferDesc> indexDesc = m_device->GetBufferDesc(m_indexBuffer.buffer);
+        if (indexDesc.IsErr()) {
+            return Fail(indexDesc.Code(), "bound index buffer is stale or invalid", position);
+        }
+        const u64 indexSize = m_indexBuffer.format == IndexFormat::Uint16 ? 2u : 4u;
+        u64 indexEnd = 0;
+        if (!MulAddU64(static_cast<u64>(firstVertexOrIndex), indexSize, m_indexBuffer.offset, indexStart) ||
+            !MulAddU64(static_cast<u64>(vertexOrIndexCount), indexSize, indexStart, indexEnd)) {
+            return Fail(ErrorCode::SizeOverflow, "index range calculation overflow", position);
+        }
+        indexBytes = indexEnd - indexStart;
+        if (indexEnd > m_indexBuffer.size) {
+            return Fail(ErrorCode::InvalidArgument, "index range exceeds bound index buffer", position);
+        }
         const Result<void> vertexCheck =
-                ValidateVertexInputForDraw(info, firstVertex, firstInstance, vertexCount, instanceCount);
+                ValidateVertexInputForDraw(info, 0u, firstInstance, 0u, instanceCount);
+        if (vertexCheck.IsErr()) {
+            return vertexCheck;
+        }
+    } else if (vertexOrIndexCount != 0 && instanceCount != 0) {
+        const Result<void> vertexCheck =
+                ValidateVertexInputForDraw(info, firstVertexOrIndex, firstInstance, vertexOrIndexCount, instanceCount);
         if (vertexCheck.IsErr()) {
             return vertexCheck;
         }
@@ -872,27 +912,47 @@ Result<void> CommandEncoder::Draw(u32 vertexCount, u32 instanceCount, u32 firstV
     if (bindCheck.IsErr()) {
         return bindCheck;
     }
-    CommandDrawPayload payload;
-    payload.vertexCount = vertexCount;
-    payload.instanceCount = instanceCount;
-    payload.firstVertex = firstVertex;
-    payload.firstInstance = firstInstance;
     const Result<void> reserved = ReserveDrawUsages(m_usage, *m_device, m_bindGroupBound, m_bindGroups,
-                                                  info.vertexBuffers.Size(), position);
+                                                    info.vertexBuffers.Size() + (indexed ? 1u : 0u), position);
     if (reserved.IsErr()) {
         return reserved;
     }
-    const Result<size_t> appendResult = m_stream.Append(CommandOp::Draw, &payload, sizeof(payload));
+    Result<size_t> appendResult = Result<size_t>::Success(0u);
+    if (indexed) {
+        CommandDrawIndexedPayload payload{vertexOrIndexCount, instanceCount, firstVertexOrIndex, baseVertex,
+                                          firstInstance};
+        appendResult = m_stream.Append(CommandOp::DrawIndexed, &payload, sizeof(payload));
+    } else {
+        CommandDrawPayload payload{vertexOrIndexCount, instanceCount, firstVertexOrIndex, firstInstance};
+        appendResult = m_stream.Append(CommandOp::Draw, &payload, sizeof(payload));
+    }
     if (appendResult.IsErr()) {
         return Fail(appendResult.Code(), "command arena full for Draw", position);
     }
-    for (size_t i = 0; i < info.vertexBuffers.Size(); ++i) {
-        const NormalizedVertexBuffer* buffer = info.vertexBuffers.TryGet(i);
-        if (UsesBufferSlot(info, buffer->slot) && buffer->slot < kEncoderMaxVertexBuffers &&
-            m_vertexBuffers[buffer->slot].bound) {
-            const VertexBinding& binding = m_vertexBuffers[buffer->slot];
-            RecordUsage(ResourceKind::Buffer, binding.buffer.value, binding.offset, binding.size - binding.offset,
-                        true, false);
+    if (vertexOrIndexCount != 0 && instanceCount != 0) {
+        if (indexed && indexBytes != 0u) {
+            RecordUsage(ResourceKind::Buffer, m_indexBuffer.buffer.value, indexStart, indexBytes, true, false);
+        }
+        for (size_t i = 0; i < info.vertexBuffers.Size(); ++i) {
+            const NormalizedVertexBuffer* buffer = info.vertexBuffers.TryGet(i);
+            if (UsesBufferSlot(info, buffer->slot) && buffer->slot < kEncoderMaxVertexBuffers &&
+                m_vertexBuffers[buffer->slot].bound) {
+                const VertexBinding& binding = m_vertexBuffers[buffer->slot];
+                if (!indexed || buffer->perInstance) {
+                    const u64 base =
+                            buffer->perInstance ? static_cast<u64>(firstInstance) : static_cast<u64>(firstVertexOrIndex);
+                    const u64 count =
+                            buffer->perInstance ? static_cast<u64>(instanceCount) : static_cast<u64>(vertexOrIndexCount);
+                    const u64 accessOffset = binding.offset + base * static_cast<u64>(buffer->stride);
+                    const u64 accessBytes = count * static_cast<u64>(buffer->stride);
+                    if (accessBytes != 0u) {
+                        RecordUsage(ResourceKind::Buffer, binding.buffer.value, accessOffset, accessBytes, true, false);
+                    }
+                } else if (binding.size > binding.offset) {
+                    RecordUsage(ResourceKind::Buffer, binding.buffer.value, binding.offset,
+                                binding.size - binding.offset, true, false);
+                }
+            }
         }
     }
     for (u32 group = 0; group < kEncoderMaxBindGroups; ++group) {
@@ -903,107 +963,13 @@ Result<void> CommandEncoder::Draw(u32 vertexCount, u32 instanceCount, u32 firstV
     return Result<void>::Success();
 }
 
+Result<void> CommandEncoder::Draw(u32 vertexCount, u32 instanceCount, u32 firstVertex, u32 firstInstance) noexcept {
+    return DrawCommon(false, vertexCount, instanceCount, firstVertex, 0, firstInstance);
+}
+
 Result<void> CommandEncoder::DrawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex, i32 baseVertex,
                                          u32 firstInstance) noexcept {
-    const Result<void> inPass = EnsureInPass();
-    if (inPass.IsErr()) {
-        return inPass;
-    }
-    const u32 position = NextPosition();
-    if (!m_hasPipeline) {
-        return Fail(ErrorCode::InvalidState, "draw requires a bound pipeline", position);
-    }
-    const Result<const RenderPipelineInfo*> infoResult = m_device->GetRenderPipelineInfo(m_pipeline);
-    if (infoResult.IsErr()) {
-        return Fail(infoResult.Code(), "bound pipeline is stale or invalid", position);
-    }
-    const RenderPipelineInfo& info = *infoResult.Value();
-    if ((firstInstance != 0 || baseVertex != 0) &&
-        !HasFeature(m_device->GetFeatures(), Feature::BaseVertexFirstInst)) {
-        return Fail(ErrorCode::UnsupportedPlatform, "baseVertex/firstInstance requires BaseVertexFirstInst feature",
-                    position);
-    }
-    if (!m_indexBuffer.bound) {
-        return Fail(ErrorCode::InvalidState, "DrawIndexed requires a bound index buffer", position);
-    }
-    const Result<NormalizedBufferDesc> indexDesc = m_device->GetBufferDesc(m_indexBuffer.buffer);
-    if (indexDesc.IsErr()) {
-        return Fail(indexDesc.Code(), "bound index buffer is stale or invalid", position);
-    }
-    const u64 indexSize = m_indexBuffer.format == IndexFormat::Uint16 ? 2u : 4u;
-    u64 indexStart = 0;
-    if (!MulAddU64(static_cast<u64>(firstIndex), indexSize, m_indexBuffer.offset, indexStart)) {
-        return Fail(ErrorCode::SizeOverflow, "index range calculation overflow", position);
-    }
-    u64 indexBytes = 0;
-    u64 indexEnd = 0;
-    if (!MulAddU64(static_cast<u64>(indexCount), indexSize, indexStart, indexEnd)) {
-        return Fail(ErrorCode::SizeOverflow, "index range calculation overflow", position);
-    }
-    indexBytes = indexEnd - indexStart;
-    if (indexEnd > m_indexBuffer.size) {
-        return Fail(ErrorCode::InvalidArgument, "index range exceeds bound index buffer", position);
-    }
-    for (size_t i = 0; i < info.vertexBuffers.Size(); ++i) {
-        const NormalizedVertexBuffer* buffer = info.vertexBuffers.TryGet(i);
-        if (!UsesBufferSlot(info, buffer->slot)) {
-            continue;
-        }
-        if (buffer->slot >= kEncoderMaxVertexBuffers || !m_vertexBuffers[buffer->slot].bound) {
-            return Fail(ErrorCode::InvalidState, "vertex buffer slot required by pipeline is not bound", position);
-        }
-        const VertexBinding& binding = m_vertexBuffers[buffer->slot];
-        const Result<NormalizedBufferDesc> desc = m_device->GetBufferDesc(binding.buffer);
-        if (desc.IsErr()) {
-            return Fail(desc.Code(), "bound vertex buffer is stale or invalid", position);
-        }
-        if (buffer->perInstance && instanceCount != 0) {
-            u64 elements = 0;
-            u64 required = 0;
-            if (!AddU64(static_cast<u64>(firstInstance), static_cast<u64>(instanceCount), elements) ||
-                !MulAddU64(elements, buffer->stride, binding.offset, required)) {
-                return Fail(ErrorCode::SizeOverflow, "vertex range calculation overflow", position);
-            }
-            if (required > binding.size) {
-                return Fail(ErrorCode::InvalidArgument, "instance vertex range exceeds bound vertex buffer", position);
-            }
-        }
-    }
-    const Result<void> bindCheck = ValidateBoundBindGroups(info);
-    if (bindCheck.IsErr()) {
-        return bindCheck;
-    }
-    CommandDrawIndexedPayload payload;
-    payload.indexCount = indexCount;
-    payload.instanceCount = instanceCount;
-    payload.firstIndex = firstIndex;
-    payload.baseVertex = baseVertex;
-    payload.firstInstance = firstInstance;
-    const Result<void> reserved = ReserveDrawUsages(m_usage, *m_device, m_bindGroupBound, m_bindGroups,
-                                                  info.vertexBuffers.Size() + 1u, position);
-    if (reserved.IsErr()) {
-        return reserved;
-    }
-    const Result<size_t> appendResult = m_stream.Append(CommandOp::DrawIndexed, &payload, sizeof(payload));
-    if (appendResult.IsErr()) {
-        return Fail(appendResult.Code(), "command arena full for DrawIndexed", position);
-    }
-    RecordUsage(ResourceKind::Buffer, m_indexBuffer.buffer.value, indexStart, indexBytes, true, false);
-    for (size_t i = 0; i < info.vertexBuffers.Size(); ++i) {
-        const NormalizedVertexBuffer* buffer = info.vertexBuffers.TryGet(i);
-        if (UsesBufferSlot(info, buffer->slot) && buffer->slot < kEncoderMaxVertexBuffers &&
-            m_vertexBuffers[buffer->slot].bound) {
-            const VertexBinding& binding = m_vertexBuffers[buffer->slot];
-            RecordUsage(ResourceKind::Buffer, binding.buffer.value, binding.offset, binding.size - binding.offset,
-                        true, false);
-        }
-    }
-    for (u32 group = 0; group < kEncoderMaxBindGroups; ++group) {
-        if (m_bindGroupBound[group]) {
-            RecordBindGroupUsages(m_bindGroups[group]);
-        }
-    }
-    return Result<void>::Success();
+    return DrawCommon(true, indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
 }
 
 Result<void> CommandEncoder::CopyBufferToBuffer(BufferHandle source, u64 sourceOffset, BufferHandle destination,
@@ -1077,82 +1043,24 @@ Result<void> CommandEncoder::CopyBufferToTexture(const BufferTextureCopy& copy) 
     if (!HasUsage(textureDesc.Value().usage, TextureUsage::CopyDst)) {
         return Fail(ErrorCode::InvalidArgument, "copy destination texture lacks CopyDst usage", position);
     }
-    if (copy.extent.width == 0 || copy.extent.height == 0 || copy.extent.depth == 0) {
-        return Fail(ErrorCode::InvalidArgument, "copy extent is zero", position);
-    }
-    if (copy.mipLevel >= textureDesc.Value().mipLevels) {
-        return Fail(ErrorCode::InvalidArgument, "copy mip level out of range", position);
-    }
-    if (copy.arrayLayer >= textureDesc.Value().arrayLayers) {
-        return Fail(ErrorCode::InvalidArgument, "copy array layer out of range", position);
-    }
     if (textureDesc.Value().dimension == TextureDimension::Dim3D && copy.arrayLayer != 0) {
         return Fail(ErrorCode::InvalidArgument, "3D texture copy requires arrayLayer 0", position);
     }
     if (textureDesc.Value().dimension != TextureDimension::Dim3D && copy.extent.depth != 1) {
         return Fail(ErrorCode::InvalidArgument, "2D texture copy requires depth 1", position);
     }
-    Extent3D mipExtent{};
-    const Result<void> mipResult = ComputeMipExtent(textureDesc.Value(), copy.mipLevel, mipExtent);
-    if (mipResult.IsErr()) {
-        return Fail(ErrorCode::InvalidArgument, "copy mip extent failed", position);
+    BufferTextureCopyLayout copyLayout{};
+    const Result<void> layoutValid = ValidateBufferTextureCopyLayout(
+            textureDesc.Value(), copy.mipLevel, copy.arrayLayer, copy.origin, copy.extent, copy.bytesPerRow,
+            copy.rowsPerImage, true, true, copyLayout);
+    if (layoutValid.IsErr()) {
+        return Fail(layoutValid.Code(), "copy layout is invalid", position);
     }
-    u64 originXEnd = 0;
-    u64 originYEnd = 0;
-    u64 originZEnd = 0;
-    if (!AddU64(copy.origin.x, copy.extent.width, originXEnd) ||
-        !AddU64(copy.origin.y, copy.extent.height, originYEnd) ||
-        !AddU64(copy.origin.z, copy.extent.depth, originZEnd) ||
-        originXEnd > mipExtent.width || originYEnd > mipExtent.height || originZEnd > mipExtent.depth) {
-        return Fail(ErrorCode::InvalidArgument, "copy region exceeds texture mip extent", position);
-    }
-    const FormatInfo info = GetFormatInfo(textureDesc.Value().format);
-    if (!info.known || info.blockWidth == 0u || info.blockHeight == 0u || info.bytesPerBlock == 0u) {
-        return Fail(ErrorCode::InvalidArgument, "unsupported or unknown texture format for copy", position);
-    }
-    if (info.compressed) {
-        if ((copy.origin.x % info.blockWidth) != 0 || (copy.origin.y % info.blockHeight) != 0 ||
-            (copy.extent.width % info.blockWidth) != 0 || (copy.extent.height % info.blockHeight) != 0) {
-            return Fail(ErrorCode::InvalidAlignment, "compressed copy region is not block aligned", position);
-        }
-    }
-    const u64 blocksX = (static_cast<u64>(copy.extent.width) + info.blockWidth - 1u) / info.blockWidth;
-    u64 tightRowBytes = 0;
-    if (!MulAddU64(blocksX, info.bytesPerBlock, 0, tightRowBytes)) {
-        return Fail(ErrorCode::SizeOverflow, "copy row size overflow", position);
-    }
-    u32 bytesPerRow = copy.bytesPerRow;
-    if (bytesPerRow == 0) {
-        if (copy.extent.height != 1) {
-            return Fail(ErrorCode::InvalidArgument, "bytesPerRow is required for multi-row copies", position);
-        }
-        if (tightRowBytes > UINT32_MAX) {
-            return Fail(ErrorCode::OutOfCapacity, "copy row exceeds 32-bit bytesPerRow", position);
-        }
-        bytesPerRow = static_cast<u32>(tightRowBytes);
-    } else if (bytesPerRow < tightRowBytes) {
-        return Fail(ErrorCode::InvalidArgument, "bytesPerRow is smaller than tight row bytes", position);
-    }
-    u32 rowsPerImage = copy.rowsPerImage;
-    if (rowsPerImage == 0) {
-        rowsPerImage = copy.extent.height;
-    }
-    if (rowsPerImage < copy.extent.height) {
-        return Fail(ErrorCode::InvalidArgument, "rowsPerImage is smaller than copy height", position);
-    }
-    u64 totalRows = 0;
-    u64 depthMinusOne = copy.extent.depth - 1u;
-    if (!MulAddU64(depthMinusOne, rowsPerImage, copy.extent.height, totalRows) || totalRows == 0) {
-        return Fail(ErrorCode::SizeOverflow, "copy row count overflow", position);
-    }
-    u64 lastRowOffset = 0;
-    if (!MulAddU64(totalRows - 1u, bytesPerRow, 0, lastRowOffset)) {
-        return Fail(ErrorCode::SizeOverflow, "copy row stride overflow", position);
-    }
-    u64 requiredBytes = 0;
+    const u32 bytesPerRow = static_cast<u32>(copyLayout.bytesPerRow);
+    const u32 rowsPerImage = static_cast<u32>(copyLayout.rowsPerImage);
+    const u64 requiredBytes = copyLayout.requiredBytes;
     u64 bufferEnd = 0;
-    if (!AddU64(lastRowOffset, tightRowBytes, requiredBytes) ||
-        !AddU64(copy.bufferOffset, requiredBytes, bufferEnd)) {
+    if (!AddU64(copy.bufferOffset, requiredBytes, bufferEnd)) {
         return Fail(ErrorCode::SizeOverflow, "copy buffer range overflow", position);
     }
     if (bufferEnd > bufferDesc.Value().size) {

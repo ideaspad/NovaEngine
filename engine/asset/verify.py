@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti".split()
 TARGETS = ("nova_asset_tests", "nova_asset_purity_probe")
-CORE_HEADERS = ("asset.hpp", "asset_manager.hpp", "bundle.hpp")
+CORE_HEADERS = ("asset.hpp", "asset_manager.hpp", "bundle.hpp", "presentation_catalog.hpp")
 GPU_BRIDGE_HEADERS = ("texture_hydrator.hpp", "hydration.hpp")
 
 
@@ -77,12 +77,13 @@ def build_direct_empp(out: Path, build: Path, run):
         ("nova_foundation.o", ROOT / "engine/foundation/nova_foundation.cpp"),
         ("asset_manager.o", HERE / "asset_manager.cpp"),
         ("bundle.o", HERE / "bundle.cpp"),
+        ("presentation_catalog.o", HERE / "presentation_catalog.cpp"),
     ):
         obj = build / name
         run("cc_" + name, "em++", *FLAGS, *inc_core, "-c", src, "-o", obj)
         objs_core.append(obj)
     asset_lib = build / "libnova_asset.a"
-    run("ar_asset", "emar", "rcs", asset_lib, build / "asset_manager.o", build / "bundle.o")
+    run("ar_asset", "emar", "rcs", asset_lib, build / "asset_manager.o", build / "bundle.o", build / "presentation_catalog.o")
     (build / "asset_links.txt").write_text("nova_foundation", encoding="utf-8")
 
     # Build pure asset probe (zero RHI, zero Scene!).

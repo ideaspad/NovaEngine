@@ -22,14 +22,21 @@ try:
 except ModuleNotFoundError:
     _brotli_mod = None
 
-from .baker_bridge import BakerBridgeError, cook_project_bundle_with_nova_baker
+from .baker_bridge import (
+    BakerBridgeError,
+    cook_presentation_catalog_with_nova_baker,
+    cook_project_bundle_with_nova_baker,
+)
 from .crypto import ed25519_public_key, ed25519_sign, sha256_hex
+from .enhanced_profile import EnhancedProfileError, resolve_presentation_profile
 from .manifest import canonical_json_bytes, compute_separate_digests, validate_manifest
 from .path_safety import PathTraversalError, safe_join, validate_identifier
 from .prewarm import (
     ShaderPackageError,
     build_default_builtin_prewarm_v2,
     canonical_json_v2_bytes,
+    extract_project_material_bindings,
+    validate_project_shader_passes_package,
     validate_pso_prewarm_v2,
     validate_shader_passes_config,
 )
@@ -358,6 +365,10 @@ def _compile_shader_passes(
             actual.add((*use[:-1], stages[program["vs"]]["outputOrientation"]))
         if actual != expected:
             raise ShaderPackageError("shader_coverage", "Compiled shader uses differ from builtin or project declarations")
+        if passes:
+            validate_project_shader_passes_package(
+                package, passes, target=target, backend_type=backend, build_id=build_id,
+            )
         paths = {stage["bundlePath"] for stage in package["stages"]}
         return package, {name: safe_join(work, name).read_bytes() for name in paths}
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -2362,9 +2373,24 @@ def run_export_pipeline(
         _validate_subpackage_closure(project_cfg)
 
         gpu_backend = resolved["capabilityTable"]["gpuBackend"]
+        presentation_profile_meta: dict[str, Any] | None = None
+        if project_cfg.get("presentationProfile") is not None:
+            try:
+                presentation_profile_meta = resolve_presentation_profile(
+                    project_cfg,
+                    target=target,
+                    profile_name=profile,
+                    gpu_backend=gpu_backend,
+                    enabled_modules=resolved["enabledModules"],
+                    third_party_licenses=_build_third_party_licenses(project_cfg, resolved["enabledModules"]),
+                    engine_root=Path(__file__).resolve().parents[3],
+                )
+            except EnhancedProfileError as exc:
+                raise PipelineError("02_resolve_profile", exc.code, exc.message, exc.details) from exc
         prewarm_v2_rel: str | None = None
         prewarm_v2_sha = ""
         prewarm_summary: dict[str, Any] | None = None
+        project_shader_materials: list[dict[str, Any]] = []
         # A metadata-only template has no device library. Never fabricate an empty Metal/DXIL package.
         defer_library = (
             target in ("ios", "macos", "windows") and native_package_dir is None
@@ -2392,14 +2418,9 @@ def run_export_pipeline(
                         target=target, backend_type=gpu_backend, build_id=build_id,
                     )
                 if validated_passes or gpu_backend in ("D3D12", "Metal"):
-                    # The executable consumes only the two built-in vertex layouts and
-                    # their ten PSOs. Do not sign a game the renderer cannot mount.
-                    if web_game:
-                        raise ShaderPackageError(
-                            "shader_coverage",
-                            "Compiled Web Runtime2D does not support project shaderPasses",
-                            target=target, backend_type=gpu_backend, build_id=build_id, field="shaderPasses",
-                        )
+                    # TD-019: Non-empty project shaderPasses are compiled via G06 and validated
+                    # for exact layout digests, fixed pipeline state, and NVSH coverage across
+                    # both template and compiled Web/Native Runtime2D packages.
                     prewarm_v2_obj, nvsh_files = _compile_shader_passes(
                         project_dir, staging_parent / "shader_work", target, gpu_backend, build_id, validated_passes, env,
                         metal_versions,
@@ -2433,6 +2454,14 @@ def run_export_pipeline(
                     expected_build_id=build_id,
                     manifest_rel_path=prewarm_v2_rel, **metal_versions,
                 )
+                if validated_passes:
+                    project_shader_materials = validate_project_shader_passes_package(
+                        prewarm_v2_obj,
+                        validated_passes,
+                        target=target,
+                        backend_type=gpu_backend,
+                        build_id=build_id,
+                    )
             except ShaderPackageError as exc:
                 raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
             prewarm_v2_sha = sha256_hex(prewarm_v2_bytes)
@@ -2521,8 +2550,28 @@ def run_export_pipeline(
                 "tree": cooked_bundle_meta["tree"],
                 "assetCount": cooked_bundle_meta["assetCount"],
             }
+        presentation_catalog_meta: dict[str, Any] | None = None
+        if project_cfg.get("presentationCatalog") is not None:
+            try:
+                presentation_catalog_meta = cook_presentation_catalog_with_nova_baker(
+                    project_cfg=project_cfg,
+                    validated_dep_paths=validated_dep_paths,
+                    source_fingerprints=source_fingerprints,
+                    staging_parent=staging_parent,
+                    package_stage=package_stage,
+                    baker_profile=(f"{target}_{gpu_backend.lower()}" if target in NATIVE_TARGETS else "web_webgl2"),
+                    cache_dir=resolved_cache_dir,
+                )
+            except BakerBridgeError as exc:
+                raise PipelineError("04_cook_assets", exc.code, exc.message, exc.details) from exc
+        if presentation_catalog_meta is not None:
+            bootstrap["presentationCatalog"] = presentation_catalog_meta
+        if presentation_profile_meta is not None:
+            bootstrap["presentationProfile"] = presentation_profile_meta
         if prewarm_summary is not None:
             bootstrap["prewarmManifest"] = prewarm_summary
+        if project_shader_materials:
+            bootstrap["projectShaderMaterials"] = project_shader_materials
         bootstrap_payload = canonical_json_bytes(bootstrap)
         (content_dir / "bootstrap.pak").write_bytes(bootstrap_payload)
         if resolved_cache_dir is not None and build_cache_data is not None:
@@ -2856,7 +2905,10 @@ def run_export_pipeline(
             "linkMapSymbols": sorted(link_map_symbols),
             "subpackages": subpackage_table,
             **({"cookedBundle": cooked_bundle_meta} if cooked_bundle_meta is not None else {}),
+            **({"presentationCatalog": presentation_catalog_meta} if presentation_catalog_meta is not None else {}),
+            **({"presentationProfile": presentation_profile_meta} if presentation_profile_meta is not None else {}),
             **({"prewarmManifest": prewarm_summary} if prewarm_summary is not None else {}),
+            **({"projectShaderMaterials": project_shader_materials} if project_shader_materials else {}),
             "artifacts": artifact_list,
             "thirdPartyLicenses": third_party_licenses,
             "fontLicenses": font_licenses,

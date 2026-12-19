@@ -16,19 +16,46 @@
 //   - Newly queued entities are referenced by ScriptEntityUuid within the same batch; formal handles are never
 //     minted prior to structural commit.
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <foundation.hpp>
 
+#include "presentation/contract/commands.hpp"
 #include "runtime2d_types.hpp"
 
 namespace nova::runtime2d {
 
 inline constexpr uint32_t kScriptWorldApiVersion = 1u;
+inline constexpr uint16_t kScriptPresentationProtocolMajor = nova::presentation::contract::kCommandProtocolMajor;
+inline constexpr uint16_t kScriptPresentationProtocolMinor = nova::presentation::contract::kCommandProtocolMinor;
+inline constexpr uint64_t kScriptP01CommandProtocolDigest64 = nova::presentation::contract::kCommandProtocolDigest64;
+inline constexpr const char* kScriptPresentationProtocolDigestSha256 =
+    "9eabd05317606873d338d3a975e02adbfaa2e9566dea56cde54f330eb5653ae3";
+
+// One fixed-step input snapshot (TD-017). Window queue depth and script output limits are independent.
+inline constexpr uint32_t kScriptMaxUiEventsPerStep = nova::presentation::contract::kMaxInboundUiActionsPerStep;
 inline constexpr uint32_t kScriptMaxUiActionNameBytes = 64u;
 inline constexpr uint32_t kScriptMaxUiActionArgBytes = 128u;
 inline constexpr uint32_t kScriptMaxSceneNameBytes = 48u;
+
+// Frozen V17 per-context per-step output command limits (aligned 1:1 with P01 commands.hpp).
+inline constexpr uint32_t kScriptMaxSceneOpsPerStep = nova::presentation::contract::kMaxSceneOpsPerStep;
+inline constexpr uint32_t kScriptMaxUiOpsPerStep = nova::presentation::contract::kMaxUiOpsPerStep;
+inline constexpr uint32_t kScriptMaxVfxOpsPerStep = nova::presentation::contract::kMaxVfxOpsPerStep;
+inline constexpr uint32_t kScriptMaxTotalOpsPerStep = nova::presentation::contract::kMaxTotalOpsPerBatch;
+inline constexpr uint32_t kScriptMaxPresentationOpsPerStep = 256u;
+inline constexpr uint32_t kScriptMaxBatchPayloadBytes = nova::presentation::contract::kMaxBatchPayloadBytes;
+inline constexpr uint32_t kScriptMaxGeometryPointsPerOp = 64u;
+
+static_assert(kScriptMaxUiEventsPerStep == 32u);
+static_assert(kScriptMaxSceneOpsPerStep == 1024u);
+static_assert(kScriptMaxUiOpsPerStep == 256u);
+static_assert(kScriptMaxVfxOpsPerStep == 64u);
+static_assert(kScriptMaxTotalOpsPerStep == 2048u);
+static_assert(kMaxScriptFields == nova::presentation::contract::kMaxScriptPersistentFields);
 
 // ============================================================================
 // Common Identity, Transform & Failure-Latch Types (Zero Raw Handles/Pointers)
@@ -280,6 +307,776 @@ struct ScriptLifecycleRequest {
 };
 
 // ============================================================================
+// Group 6 (P21): Unified Presentation Operation Table, First-Error & Wire Codec
+// Aligned with nova::presentation::contract (P01) & tools/binding_generator/presentation_ops.py
+// ============================================================================
+
+enum class ScriptOpFamily : uint8_t {
+    CoreWorld = 0u,
+    CreateAssemble = 1u,
+    CharacterSkill = 2u,
+    PropertyDraw = 3u,
+    CameraRtUi = 4u,
+    StopRecycle = 5u,
+};
+
+enum class ScriptOpBudgetDomain : uint8_t {
+    Other = 0u,
+    Scene = 1u,
+    Ui = 2u,
+    Vfx = 3u,
+};
+
+enum class ScriptUnifiedOpCode : uint16_t {
+    None = 0u,
+    // Core World / Scene / UI / Field / Lifecycle (1..15)
+    SpawnEntity = 1u,
+    DestroyEntity = 2u,
+    SetParent = 3u,
+    SetLocalTransform = 4u,
+    SetEntityProps = 5u,
+    StageSpriteVisual = 6u,
+    StageCameraRequest = 7u,
+    StageVfxEvent = 8u,
+    WriteField = 9u,
+    StageUiBind = 10u,
+    StageUiWindow = 11u,
+    StageLocaleSwitch = 12u,
+    RequestLevelSwitch = 13u,
+    RequestRestart = 14u,
+    RequestSetPaused = 15u,
+    // Family 1: Create & Assemble (16..25)
+    PresPrefabPrewarm = 16u,
+    PresPrefabInstantiate = 17u,
+    PresPrefabPatch = 18u,
+    PresComponentAdd = 19u,
+    PresComponentEnable = 20u,
+    PresComponentSetParent = 21u,
+    PresComponentRemove = 22u,
+    PresSpriteBind = 23u,
+    PresOrderSetGroup = 24u,
+    PresOrderInsertAtSlot = 25u,
+    // Family 2: Character & Skill (26..35)
+    PresEffectPlay = 26u,
+    PresEffectBurst = 27u,
+    PresSpinePlayTrack = 28u,
+    PresSpineSetSkin = 29u,
+    PresSpineBindSocket = 30u,
+    PresSpineSplitSlot = 31u,
+    PresTimeSetRate = 32u,
+    PresTimePause = 33u,
+    PresTimeRestart = 34u,
+    PresTimeSubscribe = 35u,
+    // Family 3: Property & Draw (36..49)
+    PresMaterialSetParam = 36u,
+    PresMaterialClearParam = 37u,
+    PresTweenSequence = 38u,
+    PresTweenControl = 39u,
+    PresGeometrySetPoints = 40u,
+    PresGeometryAttachEndpoints = 41u,
+    PresDrawBegin = 42u,
+    PresDrawSector = 43u,
+    PresDrawPolyline = 44u,
+    PresDrawEnd = 45u,
+    PresMaskPush = 46u,
+    PresMaskBind = 47u,
+    PresMaskPop = 48u,
+    PresQualityRequestTier = 49u,
+    // Family 4: Camera, RT & UI (50..58)
+    PresCameraFollow = 50u,
+    PresCameraShake = 51u,
+    PresCameraParallax = 52u,
+    PresTargetCreate = 53u,
+    PresTargetRoute = 54u,
+    PresTargetReadAsync = 55u,
+    PresUiBindImage = 56u,
+    PresUiBindVisual = 57u,
+    PresUiUnbind = 58u,
+    // Family 5: Stop & Recycle (59..64)
+    PresEffectDetach = 59u,
+    PresEffectStopEmission = 60u,
+    PresEffectRelease = 61u,
+    PresGeometryStopSampling = 62u,
+    PresTargetRelease = 63u,
+    PresScopeRetire = 64u,
+};
+
+inline constexpr uint16_t kScriptMaxUnifiedOpCode = 64u;
+
+[[nodiscard]] constexpr bool IsValidUnifiedOpCode(uint16_t raw) noexcept {
+    return raw >= 1u && raw <= kScriptMaxUnifiedOpCode;
+}
+
+[[nodiscard]] constexpr ScriptOpFamily GetUnifiedOpFamily(ScriptUnifiedOpCode op) noexcept {
+    const uint16_t code = static_cast<uint16_t>(op);
+    if (code >= 1u && code <= 15u) return ScriptOpFamily::CoreWorld;
+    if (code >= 16u && code <= 25u) return ScriptOpFamily::CreateAssemble;
+    if (code >= 26u && code <= 35u) return ScriptOpFamily::CharacterSkill;
+    if (code >= 36u && code <= 49u) return ScriptOpFamily::PropertyDraw;
+    if (code >= 50u && code <= 58u) return ScriptOpFamily::CameraRtUi;
+    if (code >= 59u && code <= 64u) return ScriptOpFamily::StopRecycle;
+    return ScriptOpFamily::CoreWorld;
+}
+
+[[nodiscard]] constexpr ScriptOpBudgetDomain GetUnifiedOpBudgetDomain(ScriptUnifiedOpCode op) noexcept {
+    switch (op) {
+        case ScriptUnifiedOpCode::SpawnEntity:
+        case ScriptUnifiedOpCode::DestroyEntity:
+        case ScriptUnifiedOpCode::SetParent:
+        case ScriptUnifiedOpCode::SetLocalTransform:
+        case ScriptUnifiedOpCode::SetEntityProps:
+        case ScriptUnifiedOpCode::StageSpriteVisual:
+        case ScriptUnifiedOpCode::PresPrefabPrewarm:
+        case ScriptUnifiedOpCode::PresPrefabInstantiate:
+        case ScriptUnifiedOpCode::PresPrefabPatch:
+        case ScriptUnifiedOpCode::PresComponentAdd:
+        case ScriptUnifiedOpCode::PresComponentEnable:
+        case ScriptUnifiedOpCode::PresComponentSetParent:
+        case ScriptUnifiedOpCode::PresComponentRemove:
+        case ScriptUnifiedOpCode::PresSpriteBind:
+        case ScriptUnifiedOpCode::PresOrderSetGroup:
+        case ScriptUnifiedOpCode::PresOrderInsertAtSlot:
+        case ScriptUnifiedOpCode::PresSpinePlayTrack:
+        case ScriptUnifiedOpCode::PresSpineSetSkin:
+        case ScriptUnifiedOpCode::PresSpineBindSocket:
+        case ScriptUnifiedOpCode::PresSpineSplitSlot:
+        case ScriptUnifiedOpCode::PresMaterialSetParam:
+        case ScriptUnifiedOpCode::PresMaterialClearParam:
+        case ScriptUnifiedOpCode::PresTweenSequence:
+        case ScriptUnifiedOpCode::PresTweenControl:
+        case ScriptUnifiedOpCode::PresGeometrySetPoints:
+        case ScriptUnifiedOpCode::PresGeometryAttachEndpoints:
+        case ScriptUnifiedOpCode::PresMaskPush:
+        case ScriptUnifiedOpCode::PresMaskBind:
+        case ScriptUnifiedOpCode::PresMaskPop:
+        case ScriptUnifiedOpCode::PresGeometryStopSampling:
+            return ScriptOpBudgetDomain::Scene;
+        case ScriptUnifiedOpCode::StageUiBind:
+        case ScriptUnifiedOpCode::StageUiWindow:
+        case ScriptUnifiedOpCode::StageLocaleSwitch:
+        case ScriptUnifiedOpCode::PresUiBindImage:
+        case ScriptUnifiedOpCode::PresUiBindVisual:
+        case ScriptUnifiedOpCode::PresUiUnbind:
+            return ScriptOpBudgetDomain::Ui;
+        case ScriptUnifiedOpCode::StageVfxEvent:
+        case ScriptUnifiedOpCode::PresEffectPlay:
+        case ScriptUnifiedOpCode::PresEffectBurst:
+        case ScriptUnifiedOpCode::PresEffectDetach:
+        case ScriptUnifiedOpCode::PresEffectStopEmission:
+        case ScriptUnifiedOpCode::PresEffectRelease:
+            return ScriptOpBudgetDomain::Vfx;
+        default:
+            return ScriptOpBudgetDomain::Other;
+    }
+}
+
+[[nodiscard]] constexpr bool UnifiedOpCreatesLocalRef(ScriptUnifiedOpCode op) noexcept {
+    return op == ScriptUnifiedOpCode::PresPrefabInstantiate || op == ScriptUnifiedOpCode::PresEffectPlay ||
+           op == ScriptUnifiedOpCode::PresSpineBindSocket || op == ScriptUnifiedOpCode::PresTweenSequence ||
+           op == ScriptUnifiedOpCode::PresTargetCreate;
+}
+
+// 1:1 mapping from P21 ScriptUnifiedOpCode (1..64) to P01 frozen CommandOpCode (commands.hpp).
+[[nodiscard]] constexpr nova::presentation::contract::CommandOpCode MapUnifiedOpToContractOp(
+    ScriptUnifiedOpCode op) noexcept {
+    using C = nova::presentation::contract::CommandOpCode;
+    switch (op) {
+        case ScriptUnifiedOpCode::SpawnEntity: return C::SceneSpawnEntity;
+        case ScriptUnifiedOpCode::DestroyEntity: return C::SceneDestroyEntity;
+        case ScriptUnifiedOpCode::SetParent: return C::SceneSetParent;
+        case ScriptUnifiedOpCode::SetLocalTransform: return C::SceneSetLocalTransform;
+        case ScriptUnifiedOpCode::SetEntityProps: return C::SceneSetEntityProps;
+        case ScriptUnifiedOpCode::StageSpriteVisual: return C::SpriteSetStyle;
+        case ScriptUnifiedOpCode::StageCameraRequest: return C::CameraSetRequest;
+        case ScriptUnifiedOpCode::StageVfxEvent: return C::VfxPlay;
+        case ScriptUnifiedOpCode::WriteField: return C::ScriptWriteFieldI64;
+        case ScriptUnifiedOpCode::StageUiBind: return C::UiBindInt32;
+        case ScriptUnifiedOpCode::StageUiWindow: return C::UiWindowCommand;
+        case ScriptUnifiedOpCode::StageLocaleSwitch: return C::UiLocaleSwitch;
+        case ScriptUnifiedOpCode::RequestLevelSwitch: return C::LifecycleLoadLevel;
+        case ScriptUnifiedOpCode::RequestRestart: return C::LifecycleRestart;
+        case ScriptUnifiedOpCode::RequestSetPaused: return C::LifecycleSetPaused;
+        case ScriptUnifiedOpCode::PresPrefabPrewarm: return C::PrefabPrewarm;
+        case ScriptUnifiedOpCode::PresPrefabInstantiate: return C::PrefabInstantiate;
+        case ScriptUnifiedOpCode::PresPrefabPatch: return C::PrefabPatch;
+        case ScriptUnifiedOpCode::PresComponentAdd: return C::ComponentAdd;
+        case ScriptUnifiedOpCode::PresComponentEnable: return C::ComponentSetEnabled;
+        case ScriptUnifiedOpCode::PresComponentSetParent: return C::SceneSetParent;
+        case ScriptUnifiedOpCode::PresComponentRemove: return C::ComponentRemove;
+        case ScriptUnifiedOpCode::PresSpriteBind: return C::SpriteBind;
+        case ScriptUnifiedOpCode::PresOrderSetGroup: return C::SortingSetGroup;
+        case ScriptUnifiedOpCode::PresOrderInsertAtSlot: return C::SortingInsertAtSlot;
+        case ScriptUnifiedOpCode::PresEffectPlay: return C::VfxPlay;
+        case ScriptUnifiedOpCode::PresEffectBurst: return C::VfxBurst;
+        case ScriptUnifiedOpCode::PresSpinePlayTrack: return C::SpinePlayTrack;
+        case ScriptUnifiedOpCode::PresSpineSetSkin: return C::SpineSetSkin;
+        case ScriptUnifiedOpCode::PresSpineBindSocket: return C::SpineBindSocket;
+        case ScriptUnifiedOpCode::PresSpineSplitSlot: return C::SpineSplitSlot;
+        case ScriptUnifiedOpCode::PresTimeSetRate: return C::TimeSetRate;
+        case ScriptUnifiedOpCode::PresTimePause: return C::TimePause;
+        case ScriptUnifiedOpCode::PresTimeRestart: return C::TimeRestart;
+        case ScriptUnifiedOpCode::PresTimeSubscribe: return C::TimeSubscribe;
+        case ScriptUnifiedOpCode::PresMaterialSetParam: return C::MaterialSetParam;
+        case ScriptUnifiedOpCode::PresMaterialClearParam: return C::MaterialClearParam;
+        case ScriptUnifiedOpCode::PresTweenSequence: return C::TweenSequence;
+        case ScriptUnifiedOpCode::PresTweenControl: return C::TweenSeek;
+        case ScriptUnifiedOpCode::PresGeometrySetPoints: return C::GeometrySetPoints;
+        case ScriptUnifiedOpCode::PresGeometryAttachEndpoints: return C::GeometryAttachEndpoints;
+        case ScriptUnifiedOpCode::PresDrawBegin: return C::DynamicDrawBegin;
+        case ScriptUnifiedOpCode::PresDrawSector: return C::DynamicDrawSector;
+        case ScriptUnifiedOpCode::PresDrawPolyline: return C::DynamicDrawPolyline;
+        case ScriptUnifiedOpCode::PresDrawEnd: return C::DynamicDrawEnd;
+        case ScriptUnifiedOpCode::PresMaskPush: return C::MaskPush;
+        case ScriptUnifiedOpCode::PresMaskBind: return C::MaskBind;
+        case ScriptUnifiedOpCode::PresMaskPop: return C::MaskPop;
+        case ScriptUnifiedOpCode::PresQualityRequestTier: return C::QualityRequestTier;
+        case ScriptUnifiedOpCode::PresCameraFollow: return C::CameraFollow;
+        case ScriptUnifiedOpCode::PresCameraShake: return C::CameraShake;
+        case ScriptUnifiedOpCode::PresCameraParallax: return C::CameraParallax;
+        case ScriptUnifiedOpCode::PresTargetCreate: return C::RenderTargetCreate;
+        case ScriptUnifiedOpCode::PresTargetRoute: return C::RenderTargetRoute;
+        case ScriptUnifiedOpCode::PresTargetReadAsync: return C::RenderTargetReadAsync;
+        case ScriptUnifiedOpCode::PresUiBindImage: return C::RmlUiBindImage;
+        case ScriptUnifiedOpCode::PresUiBindVisual: return C::RmlUiBindVisual;
+        case ScriptUnifiedOpCode::PresUiUnbind: return C::RmlUiUnbind;
+        case ScriptUnifiedOpCode::PresEffectDetach: return C::VfxDetach;
+        case ScriptUnifiedOpCode::PresEffectStopEmission: return C::VfxStopEmission;
+        case ScriptUnifiedOpCode::PresEffectRelease: return C::VfxRelease;
+        case ScriptUnifiedOpCode::PresGeometryStopSampling: return C::GeometryStopSampling;
+        case ScriptUnifiedOpCode::PresTargetRelease: return C::RenderTargetRelease;
+        case ScriptUnifiedOpCode::PresScopeRetire: return C::LifecycleRetireScope;
+        default: return C::Invalid;
+    }
+}
+
+[[nodiscard]] constexpr bool VerifyAllUnifiedOpsMapToP01Contract() noexcept {
+    for (uint16_t raw = 1u; raw <= kScriptMaxUnifiedOpCode; ++raw) {
+        const auto mapped = MapUnifiedOpToContractOp(static_cast<ScriptUnifiedOpCode>(raw));
+        if (mapped == nova::presentation::contract::CommandOpCode::Invalid) {
+            return false;
+        }
+        if (nova::presentation::contract::FindCommandOp(mapped) == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(VerifyAllUnifiedOpsMapToP01Contract(), "Every P21 unified op must map to a frozen P01 CommandOpCode");
+
+[[nodiscard]] constexpr ErrorCode ContractErrorToErrorCode(nova::presentation::contract::ContractError c) noexcept {
+    const uint16_t raw = static_cast<uint16_t>(c);
+    if (raw <= static_cast<uint16_t>(ErrorCode::BufferTooSmall)) {
+        return static_cast<ErrorCode>(raw);
+    }
+    return ErrorCode::InternalError;
+}
+
+[[nodiscard]] constexpr nova::presentation::contract::ContractError ErrorCodeToContractError(ErrorCode e) noexcept {
+    const uint16_t raw = static_cast<uint16_t>(e);
+    if (raw <= static_cast<uint16_t>(nova::presentation::contract::ContractError::BufferTooSmall)) {
+        return static_cast<nova::presentation::contract::ContractError>(raw);
+    }
+    return nova::presentation::contract::ContractError::InternalError;
+}
+
+// Flat, trivially-copyable, zero-pointer presentation command payload shared identically
+// between the daScript Interpreter bridge and NanoAOT host replay (ADR-0012 compliant).
+struct ScriptPresentationCmd {
+    ScriptUnifiedOpCode opcode = ScriptUnifiedOpCode::None;
+    uint16_t flags = 0u;
+    uint32_t targetLocalRef = 0u;    // 0 = none/global, 1..createdLocalRefs = earlier item in same batch
+    uint32_t secondaryLocalRef = 0u; // parent/host/start/target ref in same batch
+    uint32_t auxLocalRef = 0u;       // end endpoint ref in same batch
+    uint64_t assetGuid = 0u;         // Non-zero 64-bit AssetGUID for asset-bearing ops
+    uint64_t uuidHigh = 0u;
+    uint64_t uuidLow = 0u;
+    uint64_t keyA = 0u;              // componentLocalKey / socketKey / slotKey / windowLeaseId / scopeId / eventKey
+    uint64_t keyB = 0u;              // fieldStableId / animKey / skinKey / subscriptionKey / componentTypeGuid
+    uint64_t valueBits = 0u;         // raw 64-bit value / requestTag
+    uint32_t u32A = 0u;              // groupId / trackIndex / timeDomain / materialSlotId / cameraId / width / playGen
+    uint32_t u32B = 0u;              // axisMode / burstCount / valueType / easeKind / height / format / bindingGen
+    uint32_t u32C = 0u;              // colorRgba / segments / pointCount / tierId / layerId
+    int32_t i32A = 0;                // order / splitOrder / layerOrder
+    float f0 = 0.0f;                 // x / x0 / v0 / fromValue / radius / rate / damping / amplitude / factorX
+    float f1 = 0.0f;                 // y / y0 / v1 / toValue / facingRad / durationSec / factorY
+    float f2 = 0.0f;                 // scaleX / scale / x1 / v2 / angleRad / mixDurationSec / softEdge
+    float f3 = 0.0f;                 // scaleY / y1 / v3 / width / seekTimeSec
+};
+
+static_assert(std::is_trivially_copyable_v<ScriptPresentationCmd>);
+static_assert(std::is_standard_layout_v<ScriptPresentationCmd>);
+
+inline constexpr size_t kScriptPresentationCmdWireBytes = 104u;
+
+// Canonical little-endian wire encoding (no struct padding copied, -0.0f canonicalized to +0.0f).
+[[nodiscard]] inline bool EncodePresentationCmdLe(const ScriptPresentationCmd& cmd,
+                                                  uint8_t* outBuf,
+                                                  size_t capacity,
+                                                  size_t offset) noexcept {
+    using namespace nova::presentation::contract;
+    if (outBuf == nullptr || CheckByteRange(capacity, offset, kScriptPresentationCmdWireBytes) != RangeCheckStatus::Ok) {
+        return false;
+    }
+    if (!IsFiniteF32(cmd.f0) || !IsFiniteF32(cmd.f1) || !IsFiniteF32(cmd.f2) || !IsFiniteF32(cmd.f3)) {
+        return false;
+    }
+    uint64_t wireValueBits = cmd.valueBits;
+    if (cmd.opcode == ScriptUnifiedOpCode::PresDrawSector || cmd.opcode == ScriptUnifiedOpCode::PresDrawPolyline) {
+        if (cmd.valueBits > UINT32_MAX) {
+            return false;
+        }
+        const float packedF = BitsToF32(static_cast<uint32_t>(cmd.valueBits));
+        if (!IsFiniteF32(packedF)) {
+            return false;
+        }
+        wireValueBits = static_cast<uint64_t>(F32ToBits(packedF));
+    }
+    uint8_t* p = outBuf + offset;
+    WriteLe16(p + 0u, static_cast<uint16_t>(cmd.opcode));
+    WriteLe16(p + 2u, cmd.flags);
+    WriteLe32(p + 4u, cmd.targetLocalRef);
+    WriteLe32(p + 8u, cmd.secondaryLocalRef);
+    WriteLe32(p + 12u, cmd.auxLocalRef);
+    WriteLe64(p + 16u, cmd.assetGuid);
+    WriteLe64(p + 24u, cmd.uuidHigh);
+    WriteLe64(p + 32u, cmd.uuidLow);
+    WriteLe64(p + 40u, cmd.keyA);
+    WriteLe64(p + 48u, cmd.keyB);
+    WriteLe64(p + 56u, wireValueBits);
+    WriteLe32(p + 64u, cmd.u32A);
+    WriteLe32(p + 68u, cmd.u32B);
+    WriteLe32(p + 72u, cmd.u32C);
+    WriteLeI32(p + 76u, cmd.i32A);
+    WriteLeF32(p + 80u, cmd.f0);
+    WriteLeF32(p + 84u, cmd.f1);
+    WriteLeF32(p + 88u, cmd.f2);
+    WriteLeF32(p + 92u, cmd.f3);
+    // Explicit zeroed 8-byte trailer reserved for future aligned checksums; never leaks padding.
+    WriteLe64(p + 96u, 0u);
+    return true;
+}
+
+[[nodiscard]] inline bool DecodePresentationCmdLe(const uint8_t* buf,
+                                                  size_t size,
+                                                  size_t offset,
+                                                  ScriptPresentationCmd& outCmd) noexcept {
+    using namespace nova::presentation::contract;
+    if (buf == nullptr || CheckByteRange(size, offset, kScriptPresentationCmdWireBytes) != RangeCheckStatus::Ok) {
+        return false;
+    }
+    const uint8_t* p = buf + offset;
+    const uint16_t rawOp = ReadLe16(p + 0u);
+    if (!IsValidUnifiedOpCode(rawOp) || ReadLe64(p + 96u) != 0u) {
+        return false;
+    }
+    const float f0 = ReadLeF32(p + 80u);
+    const float f1 = ReadLeF32(p + 84u);
+    const float f2 = ReadLeF32(p + 88u);
+    const float f3 = ReadLeF32(p + 92u);
+    if (!IsFiniteF32(f0) || !IsFiniteF32(f1) || !IsFiniteF32(f2) || !IsFiniteF32(f3)) {
+        return false;
+    }
+    ScriptPresentationCmd cmd{};
+    cmd.opcode = static_cast<ScriptUnifiedOpCode>(rawOp);
+    cmd.flags = ReadLe16(p + 2u);
+    cmd.targetLocalRef = ReadLe32(p + 4u);
+    cmd.secondaryLocalRef = ReadLe32(p + 8u);
+    cmd.auxLocalRef = ReadLe32(p + 12u);
+    cmd.assetGuid = ReadLe64(p + 16u);
+    cmd.uuidHigh = ReadLe64(p + 24u);
+    cmd.uuidLow = ReadLe64(p + 32u);
+    cmd.keyA = ReadLe64(p + 40u);
+    cmd.keyB = ReadLe64(p + 48u);
+    cmd.valueBits = ReadLe64(p + 56u);
+    if (cmd.opcode == ScriptUnifiedOpCode::PresDrawSector || cmd.opcode == ScriptUnifiedOpCode::PresDrawPolyline) {
+        if (cmd.valueBits > UINT32_MAX) {
+            return false;
+        }
+        const float packedF = BitsToF32(static_cast<uint32_t>(cmd.valueBits));
+        if (!IsFiniteF32(packedF)) {
+            return false;
+        }
+        cmd.valueBits = static_cast<uint64_t>(F32ToBits(packedF));
+    }
+    cmd.u32A = ReadLe32(p + 64u);
+    cmd.u32B = ReadLe32(p + 68u);
+    cmd.u32C = ReadLe32(p + 72u);
+    cmd.i32A = ReadLeI32(p + 76u);
+    cmd.f0 = f0;
+    cmd.f1 = f1;
+    cmd.f2 = f2;
+    cmd.f3 = f3;
+    outCmd = cmd;
+    return true;
+}
+
+// Shared value precheck executed identically BEFORE appending in both Interpreter & NanoAOT.
+[[nodiscard]] inline bool ValidateScale2D(float sx, float sy) noexcept {
+    return isfinite(sx) != 0 && isfinite(sy) != 0 && sx != 0.0f && sy != 0.0f;
+}
+
+[[nodiscard]] inline bool ValidatePositiveFinite(float v) noexcept {
+    return isfinite(v) != 0 && v > 0.0f;
+}
+
+[[nodiscard]] inline bool ValidateNonNegativeFinite(float v) noexcept {
+    return isfinite(v) != 0 && v >= 0.0f;
+}
+
+[[nodiscard]] inline bool ValidateBatchLocalRef(uint32_t localRef, uint32_t createdLocalCount, bool allowZero) noexcept {
+    if (localRef == 0u) {
+        return allowZero;
+    }
+    return localRef <= createdLocalCount;
+}
+
+[[nodiscard]] inline nova::presentation::contract::FirstError ValidatePresentationCommand(
+    const ScriptPresentationCmd& cmd,
+    uint32_t opIndex1Based,
+    uint32_t createdLocalCount) noexcept {
+    using namespace nova::presentation::contract;
+    const uint16_t rawOp = static_cast<uint16_t>(cmd.opcode);
+    if (rawOp < 16u || rawOp > kScriptMaxUnifiedOpCode) {
+        return FirstError::Make(ContractError::InvalidArgument, ErrorStage::SemanticValidate, opIndex1Based,
+                                UINT32_MAX, 0u, cmd.assetGuid, rawOp);
+    }
+    if (!IsFiniteF32(cmd.f0) || !IsFiniteF32(cmd.f1) || !IsFiniteF32(cmd.f2) || !IsFiniteF32(cmd.f3)) {
+        return FirstError::Make(ContractError::InvalidArgument, ErrorStage::SemanticValidate, opIndex1Based,
+                                UINT32_MAX, 0u, cmd.assetGuid, rawOp);
+    }
+
+    auto badArg = [&](uint64_t fieldId = 0u) noexcept {
+        return FirstError::Make(ContractError::InvalidArgument, ErrorStage::SemanticValidate, opIndex1Based,
+                                UINT32_MAX, 0u, cmd.assetGuid, fieldId);
+    };
+
+    switch (cmd.opcode) {
+        case ScriptUnifiedOpCode::PresPrefabPrewarm:
+            if (cmd.assetGuid == 0u) return badArg(1u);
+            break;
+        case ScriptUnifiedOpCode::PresPrefabInstantiate:
+            if (cmd.assetGuid == 0u) return badArg(1u);
+            if (cmd.uuidHigh == 0u && cmd.uuidLow == 0u) return badArg(2u);
+            if (!ValidateBatchLocalRef(cmd.secondaryLocalRef, createdLocalCount, true)) return badArg(3u);
+            if (!ValidateScale2D(cmd.f2, cmd.f3)) return badArg(4u);
+            break;
+        case ScriptUnifiedOpCode::PresPrefabPatch:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u || cmd.keyB == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresComponentAdd:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyB == 0u || cmd.keyA == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresComponentEnable:
+        case ScriptUnifiedOpCode::PresComponentRemove:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresComponentSetParent:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (!ValidateBatchLocalRef(cmd.secondaryLocalRef, createdLocalCount, true)) return badArg(2u);
+            if (cmd.secondaryLocalRef != 0u && cmd.targetLocalRef == cmd.secondaryLocalRef) return badArg(3u);
+            break;
+        case ScriptUnifiedOpCode::PresSpriteBind:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u || cmd.assetGuid == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresOrderSetGroup:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.u32B > 3u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresOrderInsertAtSlot:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (!ValidateBatchLocalRef(cmd.secondaryLocalRef, createdLocalCount, false)) return badArg(2u);
+            if (cmd.keyA == 0u || cmd.targetLocalRef == cmd.secondaryLocalRef) return badArg(3u);
+            break;
+        case ScriptUnifiedOpCode::PresEffectPlay:
+            // All effects MUST use non-zero AssetGUID and strictly positive finite scale.
+            if (cmd.assetGuid == 0u) return badArg(1u);
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, true)) return badArg(2u);
+            if (!ValidatePositiveFinite(cmd.f2)) return badArg(3u);
+            if (cmd.u32A > static_cast<uint32_t>(ClockDomain::InstanceLocal)) return badArg(4u);
+            break;
+        case ScriptUnifiedOpCode::PresEffectBurst:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.u32A == 0u || !ValidatePositiveFinite(cmd.f2)) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresSpinePlayTrack:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyB == 0u || !ValidateNonNegativeFinite(cmd.f2)) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresSpineSetSkin:
+        case ScriptUnifiedOpCode::PresSpineBindSocket:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u && cmd.keyB == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresSpineSplitSlot:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresTimeSetRate:
+            // Forbid rewriting SimulationFixed or MonotonicWall clock domains from presentation scripts.
+            if (cmd.u32A <= static_cast<uint32_t>(ClockDomain::SimulationFixed) ||
+                cmd.u32A > static_cast<uint32_t>(ClockDomain::InstanceLocal)) {
+                return FirstError::Make(ContractError::InvalidState, ErrorStage::SemanticValidate, opIndex1Based,
+                                        UINT32_MAX, 0u, 0u, 1u);
+            }
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, true)) return badArg(2u);
+            if (!ValidateNonNegativeFinite(cmd.f0)) return badArg(3u);
+            break;
+        case ScriptUnifiedOpCode::PresTimePause:
+        case ScriptUnifiedOpCode::PresTimeRestart:
+            if (cmd.u32A <= static_cast<uint32_t>(ClockDomain::SimulationFixed) ||
+                cmd.u32A > static_cast<uint32_t>(ClockDomain::InstanceLocal)) {
+                return FirstError::Make(ContractError::InvalidState, ErrorStage::SemanticValidate, opIndex1Based,
+                                        UINT32_MAX, 0u, 0u, 1u);
+            }
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, true)) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresTimeSubscribe:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u || cmd.keyB == 0u || cmd.u32A == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresMaterialSetParam:
+        case ScriptUnifiedOpCode::PresMaterialClearParam:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyB == 0u) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresTweenSequence:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u || cmd.keyB == 0u || !ValidateNonNegativeFinite(cmd.f2)) return badArg(2u);
+            if (cmd.u32A <= static_cast<uint32_t>(ClockDomain::SimulationFixed) ||
+                cmd.u32A > static_cast<uint32_t>(ClockDomain::InstanceLocal)) {
+                return FirstError::Make(ContractError::InvalidState, ErrorStage::SemanticValidate, opIndex1Based,
+                                        UINT32_MAX, 0u, 0u, 3u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresTweenControl:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.u32A == 0u || cmd.u32B > 3u || !ValidateNonNegativeFinite(cmd.f3)) return badArg(2u);
+            break;
+        case ScriptUnifiedOpCode::PresGeometrySetPoints:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u || cmd.u32C == 0u || cmd.u32C > kScriptMaxGeometryPointsPerOp ||
+                !ValidatePositiveFinite(cmd.f3)) {
+                return badArg(2u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresGeometryAttachEndpoints:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false)) return badArg(1u);
+            if (cmd.keyA == 0u || !ValidateBatchLocalRef(cmd.secondaryLocalRef, createdLocalCount, false) ||
+                !ValidateBatchLocalRef(cmd.auxLocalRef, createdLocalCount, false)) {
+                return badArg(2u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresDrawBegin:
+            if (cmd.u32A == 0u) return badArg(1u);
+            break;
+        case ScriptUnifiedOpCode::PresDrawSector:
+            if (!ValidatePositiveFinite(cmd.f2) || cmd.u32C == 0u || cmd.u32C > 256u ||
+                cmd.valueBits > UINT32_MAX || !IsFiniteF32(BitsToF32(static_cast<uint32_t>(cmd.valueBits)))) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresDrawPolyline:
+            if (!ValidatePositiveFinite(cmd.f3) || cmd.valueBits > UINT32_MAX ||
+                !IsFiniteF32(BitsToF32(static_cast<uint32_t>(cmd.valueBits)))) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresDrawEnd:
+            break;
+        case ScriptUnifiedOpCode::PresMaskPush:
+            if (cmd.u32A == 0u || !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) ||
+                !ValidateNonNegativeFinite(cmd.f2)) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresMaskBind:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.assetGuid == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresMaskPop:
+            if (cmd.u32A == 0u) return badArg(1u);
+            break;
+        case ScriptUnifiedOpCode::PresQualityRequestTier:
+            if (cmd.u32C > 3u) return badArg(1u);
+            break;
+        case ScriptUnifiedOpCode::PresCameraFollow:
+            if (cmd.u32A == 0u || !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) ||
+                !ValidateNonNegativeFinite(cmd.f0)) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresCameraShake:
+            if (cmd.u32A == 0u || !ValidateNonNegativeFinite(cmd.f0) || !ValidateNonNegativeFinite(cmd.f1)) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresCameraParallax:
+            if (cmd.u32A == 0u || cmd.u32C == 0u) return badArg(1u);
+            break;
+        case ScriptUnifiedOpCode::PresTargetCreate:
+            if (cmd.u32A == 0u || cmd.u32B == 0u || cmd.u32A > 4096u || cmd.u32B > 4096u || cmd.keyA == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresTargetRoute:
+            if (cmd.u32A == 0u || !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) ||
+                !ValidateBatchLocalRef(cmd.secondaryLocalRef, createdLocalCount, false)) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresTargetReadAsync:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.valueBits == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresUiBindImage:
+        case ScriptUnifiedOpCode::PresUiBindVisual:
+            if (cmd.keyA == 0u || cmd.keyB == 0u || !ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) ||
+                cmd.u32B == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresUiUnbind:
+            if (cmd.keyA == 0u || cmd.keyB == 0u || cmd.u32B == 0u) return badArg(1u);
+            break;
+        case ScriptUnifiedOpCode::PresEffectDetach:
+        case ScriptUnifiedOpCode::PresEffectStopEmission:
+        case ScriptUnifiedOpCode::PresEffectRelease:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.u32A == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresGeometryStopSampling:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.keyA == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresTargetRelease:
+            if (!ValidateBatchLocalRef(cmd.targetLocalRef, createdLocalCount, false) || cmd.u32A == 0u) {
+                return badArg(1u);
+            }
+            break;
+        case ScriptUnifiedOpCode::PresScopeRetire:
+            if (cmd.keyA == 0u || cmd.u32A == 0u) return badArg(1u);
+            break;
+        default:
+            return badArg(0u);
+    }
+    return FirstError{};
+}
+
+// Per-step unified batch budget & first-error tracker shared by Interpreter and NanoAOT host.
+// Enforces V17 exact caps (Scene 1024, UI 256, VFX 64, Total 2048) and first-error immutability.
+struct ScriptBatchBudgetTracker {
+    uint32_t totalOps = 0u;
+    uint32_t sceneOps = 0u;
+    uint32_t uiOps = 0u;
+    uint32_t vfxOps = 0u;
+    uint32_t presentationOps = 0u;
+    uint32_t payloadBytes = 0u;
+    uint32_t createdLocalRefs = 0u;
+    nova::presentation::contract::FirstErrorLatch errorLatch{};
+
+    constexpr void Reset() noexcept {
+        totalOps = 0u;
+        sceneOps = 0u;
+        uiOps = 0u;
+        vfxOps = 0u;
+        presentationOps = 0u;
+        payloadBytes = 0u;
+        createdLocalRefs = 0u;
+        errorLatch.Reset();
+    }
+
+    [[nodiscard]] constexpr bool TryAcceptOp(ScriptUnifiedOpCode op,
+                                             uint32_t opPayloadBytes,
+                                             nova::presentation::contract::ErrorStage stage,
+                                             uint32_t* outLocalRef = nullptr) noexcept {
+        using namespace nova::presentation::contract;
+        if (outLocalRef != nullptr) {
+            *outLocalRef = 0u;
+        }
+        if (errorLatch.HasError()) {
+            return false;
+        }
+        const uint32_t nextOrdinal = totalOps + 1u;
+        if (!IsValidUnifiedOpCode(static_cast<uint16_t>(op))) {
+            errorLatch.TryLatch(FirstError::Make(ContractError::InvalidArgument, stage, nextOrdinal));
+            return false;
+        }
+        if (totalOps >= kScriptMaxTotalOpsPerStep) {
+            errorLatch.TryLatch(FirstError::Make(ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u,
+                                                 static_cast<uint64_t>(op), kScriptMaxTotalOpsPerStep + 1u,
+                                                 kScriptMaxTotalOpsPerStep));
+            return false;
+        }
+        const ScriptOpBudgetDomain dom = GetUnifiedOpBudgetDomain(op);
+        if (dom == ScriptOpBudgetDomain::Scene && sceneOps >= kScriptMaxSceneOpsPerStep) {
+            errorLatch.TryLatch(FirstError::Make(ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u,
+                                                 static_cast<uint64_t>(op), kScriptMaxSceneOpsPerStep + 1u,
+                                                 kScriptMaxSceneOpsPerStep));
+            return false;
+        }
+        if (dom == ScriptOpBudgetDomain::Ui && uiOps >= kScriptMaxUiOpsPerStep) {
+            errorLatch.TryLatch(FirstError::Make(ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u,
+                                                 static_cast<uint64_t>(op), kScriptMaxUiOpsPerStep + 1u,
+                                                 kScriptMaxUiOpsPerStep));
+            return false;
+        }
+        if (dom == ScriptOpBudgetDomain::Vfx && vfxOps >= kScriptMaxVfxOpsPerStep) {
+            errorLatch.TryLatch(FirstError::Make(ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u,
+                                                 static_cast<uint64_t>(op), kScriptMaxVfxOpsPerStep + 1u,
+                                                 kScriptMaxVfxOpsPerStep));
+            return false;
+        }
+        if (static_cast<uint16_t>(op) >= 16u && presentationOps >= kScriptMaxPresentationOpsPerStep) {
+            errorLatch.TryLatch(FirstError::Make(ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u,
+                                                 static_cast<uint64_t>(op), kScriptMaxPresentationOpsPerStep + 1u,
+                                                 kScriptMaxPresentationOpsPerStep));
+            return false;
+        }
+        if (opPayloadBytes > kScriptMaxBatchPayloadBytes ||
+            payloadBytes > kScriptMaxBatchPayloadBytes - opPayloadBytes) {
+            errorLatch.TryLatch(FirstError::Make(
+                ContractError::OutOfCapacity, stage, nextOrdinal, UINT32_MAX, 0u, 0u, static_cast<uint64_t>(op),
+                static_cast<uint64_t>(payloadBytes) + static_cast<uint64_t>(opPayloadBytes),
+                kScriptMaxBatchPayloadBytes));
+            return false;
+        }
+
+        totalOps = nextOrdinal;
+        if (dom == ScriptOpBudgetDomain::Scene) {
+            ++sceneOps;
+        } else if (dom == ScriptOpBudgetDomain::Ui) {
+            ++uiOps;
+        } else if (dom == ScriptOpBudgetDomain::Vfx) {
+            ++vfxOps;
+        }
+        if (static_cast<uint16_t>(op) >= 16u) {
+            ++presentationOps;
+        }
+        payloadBytes += opPayloadBytes;
+        if (UnifiedOpCreatesLocalRef(op)) {
+            ++createdLocalRefs;
+            if (outLocalRef != nullptr) {
+                *outLocalRef = createdLocalRefs;
+            }
+        }
+        return true;
+    }
+
+    constexpr void LatchExternalError(const nova::presentation::contract::FirstError& err) noexcept {
+        errorLatch.TryLatch(err);
+    }
+};
+
+// ============================================================================
 // Unified Script World Context (5 Core Primitive Groups)
 // ============================================================================
 
@@ -391,6 +1188,64 @@ public:
     [[nodiscard]] virtual bool HasPendingLifecycleRequest() const noexcept = 0;
     [[nodiscard]] virtual ScriptErrorLatch ErrorLatch() const noexcept = 0;
     virtual void LatchScriptFault(Error error) noexcept = 0;
+
+    // ------------------------------------------------------------------------
+    // Group 6 (P21): Unified Presentation Ops, Receipts, First-Error & Generation
+    // Defaulted so existing pre-P21 adapters keep compiling while P23/tests override.
+    // ------------------------------------------------------------------------
+    [[nodiscard]] virtual Result<uint32_t> StagePresentationCommand(const ScriptPresentationCmd& /*cmd*/) noexcept {
+        return Result<uint32_t>::Failure(Error{ErrorCode::UnsupportedPlatform, StringView("Runtime2D.Script"),
+                                               StringView("presentation commands not enabled on this world context"),
+                                               50u});
+    }
+    [[nodiscard]] virtual Result<nova::presentation::contract::CommandReceipt> QueryPresentationReceipt(
+        uint64_t /*requestId*/) const noexcept {
+        return Result<nova::presentation::contract::CommandReceipt>::Failure(
+            Error{ErrorCode::NotFound, StringView("Runtime2D.Script"), StringView("receipt not found"), 51u});
+    }
+    [[nodiscard]] virtual Result<void> AcknowledgePresentationReceipt(uint64_t /*requestId*/) noexcept {
+        return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("Runtime2D.Script"),
+                                           StringView("receipt not found"), 52u});
+    }
+    [[nodiscard]] virtual nova::presentation::contract::FirstError FirstErrorRecord() const noexcept {
+        const ScriptErrorLatch l = ErrorLatch();
+        if (!l.hasError) {
+            return nova::presentation::contract::FirstError{};
+        }
+        return nova::presentation::contract::FirstError::Make(
+            ErrorCodeToContractError(l.firstError.code),
+            nova::presentation::contract::ErrorStage::FixedStepPreflight, l.opIndex);
+    }
+    virtual void LatchFirstError(const nova::presentation::contract::FirstError& err) noexcept {
+        if (err.HasError()) {
+            LatchScriptFault(Error{ContractErrorToErrorCode(err.code), StringView("Runtime2D.Script"),
+                                   StringView("presentation command rejected"), err.opIndex});
+        }
+    }
+    [[nodiscard]] virtual StringView PresentationProtocolDigest() const noexcept {
+        return StringView(kScriptPresentationProtocolDigestSha256);
+    }
+    [[nodiscard]] virtual uint64_t ActiveProgramGeneration() const noexcept {
+        return static_cast<uint64_t>(StepInfo().scriptVersion);
+    }
+    [[nodiscard]] virtual Result<void> ValidateTicketGeneration(
+        const nova::presentation::contract::AsyncTicket& ticket) const noexcept {
+        using namespace nova::presentation::contract;
+        if (!ticket.IsValid()) {
+            return Result<void>::Failure(
+                Error{ErrorCode::InvalidHandle, StringView("Runtime2D.Script"), StringView("invalid async ticket"), 53u});
+        }
+        const ScriptStepInfo info = StepInfo();
+        if (ticket.world.raw != info.worldKey) {
+            return Result<void>::Failure(Error{ErrorCode::CrossContext, StringView("Runtime2D.Script"),
+                                               StringView("async ticket worldKey mismatch"), 53u});
+        }
+        if (static_cast<uint64_t>(ticket.programVersion) != ActiveProgramGeneration()) {
+            return Result<void>::Failure(Error{ErrorCode::VersionMismatch, StringView("Runtime2D.Script"),
+                                               StringView("async ticket invalidated by hot reload"), 53u});
+        }
+        return Result<void>::Success();
+    }
 };
 
 } // namespace nova::runtime2d

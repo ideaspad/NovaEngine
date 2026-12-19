@@ -137,6 +137,24 @@ struct RecordedMeshPayload {
     bool usesExternalGpuBuffers = false;
 };
 
+// GPU dual-stream analytic particle draw payload (20B Vertex2D slot 0 + 64B birth slot 1).
+struct RecordedAnalyticPayload {
+    rhi::BufferHandle geometryVertexBuffer{};
+    uint64_t geometryVertexByteOffset = 0u;
+    uint32_t geometryVertexCount = 0u;
+    rhi::BufferHandle geometryIndexBuffer{};
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
+    uint64_t geometryIndexByteOffset = 0u;
+    uint32_t indexCount = 0u;
+    uint32_t firstIndex = 0u;
+    rhi::BufferHandle birthBuffer{};
+    uint64_t birthByteOffset = 0u;
+    uint64_t birthBufferTotalBytes = 0u;
+    uint32_t instanceCount = 0u;
+    uint32_t birthPageGeneration = 0u;
+    uint32_t birthDeviceEpoch = 0u;
+};
+
 struct DrawSubmitOptions {
     rhi::RenderPipelineHandle pipeline{};
     rhi::SamplerHandle sampler{};
@@ -150,6 +168,101 @@ struct DrawSubmitOptions {
     uint64_t explicitStableOrder = 0; // 0 = auto-assign monotonic order
     uint64_t entityStableId = 0;
     bool isOpaque = false;
+    // Extended P11 options (zero-defaulted for full backward compatibility):
+    uint32_t inlineParamWord = 0u;
+    bool usesInlineParamStream = false;
+    uint32_t paramPageId = 0u;
+    uint32_t paramPageGeneration = 0u;
+    uint32_t paramPageEpoch = 0u;
+    uint32_t paramRowIndex = 0u;
+    bool usesParamPage = false;
+    uint32_t compositeSlotId = 0u;
+    uint32_t maskStateId = 0u;
+    uint32_t sortingGroupId = 0u;
+    uint32_t componentLocalOrder = 0u;
+    uint32_t partOrder = 0u;
+    uint8_t maskInteraction = 0u;
+};
+
+struct AnalyticDrawDesc2D {
+    rhi::BufferHandle geometryVertexBuffer{};
+    uint64_t geometryVertexByteOffset = 0u;
+    uint32_t geometryVertexCount = 0u;
+    rhi::BufferHandle geometryIndexBuffer{};
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
+    uint64_t geometryIndexByteOffset = 0u;
+    uint32_t indexCount = 0u;
+    uint32_t firstIndex = 0u;
+    rhi::BufferHandle birthBuffer{};
+    uint64_t birthByteOffset = 0u;
+    uint64_t birthBufferTotalBytes = 0u;
+    uint32_t instanceCount = 0u;
+    uint32_t birthPageGeneration = 0u;
+    uint32_t birthDeviceEpoch = 0u;
+    rhi::TextureHandle texture{};
+    float zDepth = 0.0f;
+    float sortY = 0.0f;
+    DrawSubmitOptions options{};
+};
+
+// Optional hard per-frame capacity caps for deterministic preflight / atomic multi-segment tests.
+// A limit of 0 means unbounded (limited only by allocator).
+struct Graphics2DFrameLimits {
+    size_t maxItems = 0u;
+    size_t maxInstances = 0u;
+    size_t maxInlineParams = 0u;
+    size_t maxMeshes = 0u;
+    size_t maxVertices = 0u;
+    size_t maxIndices16 = 0u;
+    size_t maxIndices32 = 0u;
+    size_t maxAnalyticDraws = 0u;
+};
+
+struct Graphics2DWatermark {
+    size_t itemCount = 0u;
+    size_t instanceCount = 0u;
+    size_t inlineParamCount = 0u;
+    size_t meshCount = 0u;
+    size_t vertexCount = 0u;
+    size_t index16Count = 0u;
+    size_t index32Count = 0u;
+    size_t analyticCount = 0u;
+    uint64_t nextStableOrder = 1u;
+    uint32_t culledCount = 0u;
+    uint32_t skippedEmptyAtlasCount = 0u;
+    uint32_t shearFallbackCount = 0u;
+    uint64_t cpuCopyBytes = 0u;
+};
+
+struct MultiSegmentBudget2D {
+    uint32_t itemCount = 0u;
+    uint32_t instanceCount = 0u;
+    uint32_t inlineParamCount = 0u;
+    uint32_t meshPayloadCount = 0u;
+    uint32_t vertexCount = 0u;
+    uint32_t index16Count = 0u;
+    uint32_t index32Count = 0u;
+    uint32_t analyticDrawCount = 0u;
+};
+
+struct MultiSegmentReservation2D {
+    Graphics2DWatermark watermark{};
+    MultiSegmentBudget2D reserved{};
+    bool active = false;
+};
+
+// Heterogeneous segment descriptor for atomic multi-segment submission (P11.a, P14, P15, P16, P17).
+struct MultiSegmentEntry2D {
+    Draw2DKind kind = Draw2DKind::IndexedMesh20B;
+    // InstancedQuad48B payload:
+    rhi::TextureHandle texture{};
+    Span<const Instance2D> instances{};
+    Span<const uint32_t> inlineParams{}; // Optional: empty or exact size == instances.Size()
+    DrawSubmitOptions options{};
+    // IndexedMesh20B payload:
+    Mesh2DData mesh{};
+    // AnalyticIndexedInstanced64B payload:
+    AnalyticDrawDesc2D analytic{};
 };
 
 // Unified 2D drawing producer (DRAW-01..06, CAN-04).
@@ -185,6 +298,18 @@ public:
         m_linearSampler = linearSampler;
     }
     void SetWhiteTexture(rhi::TextureHandle whiteTexture) noexcept { m_whiteTexture = whiteTexture; }
+    void SetFrameLimits(const Graphics2DFrameLimits& limits) noexcept { m_frameLimits = limits; }
+    [[nodiscard]] Graphics2DFrameLimits FrameLimits() const noexcept { return m_frameLimits; }
+
+    // Atomic transaction & multi-segment reservation (P11.a, P15, P16, P17).
+    // If any segment (including the last) fails validation or capacity, Rollback restores exact pre-call state
+    // so zero half-character or partial geometry is submitted.
+    [[nodiscard]] Graphics2DWatermark CaptureWatermark() const noexcept;
+    void RollbackToWatermark(const Graphics2DWatermark& watermark) noexcept;
+    [[nodiscard]] Result<MultiSegmentReservation2D> ReserveMultiSegment(const MultiSegmentBudget2D& budget) noexcept;
+    void CommitMultiSegment(MultiSegmentReservation2D& reservation) noexcept;
+    void RollbackMultiSegment(MultiSegmentReservation2D& reservation) noexcept;
+    [[nodiscard]] Result<uint32_t> SubmitSegmentsAtomic(Span<const MultiSegmentEntry2D> segments) noexcept;
 
     // Unified state stack (DRAW-05, CAN-04).
     [[nodiscard]] Result<void> PushTransform(const Mat3& transform) noexcept;
@@ -220,13 +345,21 @@ public:
                                                const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
     [[nodiscard]] Result<void> DrawInstances(rhi::TextureHandle texture, Span<const Instance2D> instances,
                                              const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
+    [[nodiscard]] Result<void> DrawInstancesWithParams(rhi::TextureHandle texture, Span<const Instance2D> instances,
+                                                       Span<const uint32_t> inlineParams,
+                                                       const DrawSubmitOptions& options = DrawSubmitOptions{}) noexcept;
 
     // Channel B: 20-byte indexed mesh & nine-patch (DRAW-03).
     [[nodiscard]] Result<void> DrawMesh(const Mesh2DData& mesh, int16_t sortingLayer = 0, int16_t zIndex = 0,
                                         uint32_t groupOrder = 0,
                                         DrawGroupMode groupMode = DrawGroupMode::NormalPainterOrder,
                                         uint64_t explicitStableOrder = 0, uint64_t entityStableId = 0) noexcept;
+    [[nodiscard]] Result<void> DrawMeshWithOptions(const Mesh2DData& mesh,
+                                                   const DrawSubmitOptions& options) noexcept;
     [[nodiscard]] Result<void> DrawNinePatch(const NinePatchData& data) noexcept;
+
+    // Channel C: Dual-stream 20B geometry (slot 0) + 64B analytic birth stream (slot 1) (P11.a, P17).
+    [[nodiscard]] Result<void> DrawIndexedInstanced64B(const AnalyticDrawDesc2D& desc) noexcept;
 
     // Emit frozen scene snapshot with optional camera frustum/AABB culling (DRAW-01, DRAW-06).
     [[nodiscard]] Result<uint32_t> EmitFrozenSnapshot(const FrozenScene2DSnapshot& snapshot,
@@ -239,10 +372,14 @@ public:
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] Span<const DrawItem2D> Items() const noexcept { return m_items.AsSpan(); }
     [[nodiscard]] Span<const Instance2D> Instances() const noexcept { return m_instances.AsSpan(); }
+    [[nodiscard]] Span<const uint32_t> InlineParams() const noexcept { return m_inlineParams.AsSpan(); }
     [[nodiscard]] Span<const RecordedMeshPayload> MeshPayloads() const noexcept { return m_meshes.AsSpan(); }
     [[nodiscard]] Span<const Vertex2D> MeshVertices() const noexcept { return m_meshVertices.AsSpan(); }
     [[nodiscard]] Span<const uint16_t> MeshIndices16() const noexcept { return m_meshIndices16.AsSpan(); }
     [[nodiscard]] Span<const uint32_t> MeshIndices32() const noexcept { return m_meshIndices32.AsSpan(); }
+    [[nodiscard]] Span<const RecordedAnalyticPayload> AnalyticPayloads() const noexcept {
+        return m_analyticPayloads.AsSpan();
+    }
     [[nodiscard]] uint32_t CulledCount() const noexcept { return m_culledCount; }
     [[nodiscard]] uint32_t SkippedEmptyAtlasCount() const noexcept { return m_skippedEmptyAtlasCount; }
     [[nodiscard]] uint32_t ShearFallbackCount() const noexcept { return m_shearFallbackCount; }
@@ -260,8 +397,10 @@ private:
     [[nodiscard]] Result<void> EnsureInitialized() const noexcept;
     [[nodiscard]] Result<void> EnsureItemCapacity(size_t extra) noexcept;
     [[nodiscard]] Result<void> EnsureInstanceCapacity(size_t extra) noexcept;
+    [[nodiscard]] Result<void> EnsureInlineParamCapacity(size_t extra) noexcept;
     [[nodiscard]] Result<void> EnsureMeshCapacity(size_t extraMeshes, size_t extraVerts, size_t extraIdx16,
                                                   size_t extraIdx32) noexcept;
+    [[nodiscard]] Result<void> EnsureAnalyticCapacity(size_t extra) noexcept;
     [[nodiscard]] Result<uint32_t> RegisterClipState(const ClipState2D& state) noexcept;
     [[nodiscard]] uint64_t AllocateStableOrder(uint64_t explicitOrder) noexcept;
     [[nodiscard]] Result<void> EmitTransformedQuadAsMesh(rhi::TextureHandle texture, const Mat3& worldMatrix,
@@ -295,12 +434,15 @@ private:
     Array<ClipState2D> m_clipTable;
     FlatHashMap<ClipState2D, uint32_t> m_clipLookup;
 
+    Graphics2DFrameLimits m_frameLimits{};
     Array<DrawItem2D> m_items;
     Array<Instance2D> m_instances;
+    Array<uint32_t> m_inlineParams;
     Array<RecordedMeshPayload> m_meshes;
     Array<Vertex2D> m_meshVertices;
     Array<uint16_t> m_meshIndices16;
     Array<uint32_t> m_meshIndices32;
+    Array<RecordedAnalyticPayload> m_analyticPayloads;
 
     uint64_t m_nextStableOrder = 1;
     uint32_t m_culledCount = 0;

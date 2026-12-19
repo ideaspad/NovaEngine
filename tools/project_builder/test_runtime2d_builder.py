@@ -213,7 +213,7 @@ class Runtime2DBuilderTests(unittest.TestCase):
             for i, (game_id, passes, code) in enumerate((
                 ("com.indie.starfield", [], "invalid_project_config"),
                 ("x" * 48, [], "invalid_project_config"),
-                ("x" * 47, [row], "shader_coverage"),
+                ("x" * 47, [row], "shader_artifact"),
             )):
                 with self.subTest(game_id=game_id):
                     project = _make_runtime2d_project(

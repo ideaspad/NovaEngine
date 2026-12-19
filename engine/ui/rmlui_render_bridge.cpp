@@ -775,29 +775,49 @@ Rml::CompiledGeometryHandle NovaRmlRenderInterface::CompileGeometry(Rml::Span<co
 
     // On a CPU miss, try other idle slots before growing three retained arrays.
     // Keep the original slot as fallback and bound lookahead to the reuse window.
+    // TD-022: For large/oversize misses landing on a virgin slot (e.g. after a
+    // heavy window closes and leaves hundreds of virgin slots in [0, m_cpuReuseEnd)),
+    // also search fitting idle slots once >=2 cached copies exist, preserving 2-way
+    // ABA cache hits while preventing unbounded duplicate oversize allocations.
     if (cpu) {
         const auto fits = [vCount, iCount](const GeometrySlot& item) noexcept {
             return item.cpuVertices.Capacity() >= vCount && item.cpuIndices.Capacity() >= iCount &&
                    (vCount > UINT16_MAX || item.cpuIndices16.Capacity() >= iCount);
         };
         const GeometrySlot& first = m_geometries[freeSlot];
-        if (first.cpuVertices.Capacity() != 0u && !fits(first)) {
+        const bool firstIsVirgin = (first.cpuVertices.Capacity() == 0u);
+        const bool isLargeMesh = (vCount >= 128u || iCount >= 192u);
+        if (!fits(first) && (!firstIsVirgin || (isLargeMesh && m_stats.releasedGeometries > 0u))) {
+            const uint32_t scanLimit = isLargeMesh ? m_cpuReuseEnd : (m_cpuReuseEnd < 256u ? m_cpuReuseEnd : 256u);
+            const size_t maxVirginCap =
+                (vCount <= SIZE_MAX / 4u) ? (static_cast<size_t>(vCount) * 4u + 64u) : SIZE_MAX;
             uint32_t next = m_freeCursor;
+            uint32_t bestSlot = freeSlot;
             size_t best = SIZE_MAX;
-            for (uint32_t n = 0u; n < m_cpuReuseEnd && n < 256u; ++n) {
+            uint32_t virginFitCount = 0u;
+            for (uint32_t n = 0u; n < scanLimit; ++n) {
                 if (next >= m_cpuReuseEnd) {
                     next = 0u;
                 }
                 const GeometrySlot& other = m_geometries[next];
                 if (!other.alive && !other.drawnInCurrentFrame && !other.vertexBuffer.IsValid() &&
-                    !other.indexBuffer.IsValid() && other.cpuVertices.Capacity() < best && fits(other)) {
-                    freeSlot = next;
-                    best = other.cpuVertices.Capacity();
-                    if (best == vCount) {
+                    !other.indexBuffer.IsValid() && fits(other) &&
+                    (!firstIsVirgin || other.cpuVertices.Capacity() <= maxVirginCap)) {
+                    if (firstIsVirgin) {
+                        ++virginFitCount;
+                    }
+                    if (other.cpuVertices.Capacity() < best) {
+                        bestSlot = next;
+                        best = other.cpuVertices.Capacity();
+                    }
+                    if (best == vCount && (!firstIsVirgin || virginFitCount >= 2u)) {
                         break;
                     }
                 }
                 ++next;
+            }
+            if (!firstIsVirgin || virginFitCount >= 2u) {
+                freeSlot = bestSlot;
             }
         }
     }

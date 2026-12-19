@@ -11,5 +11,8 @@
 #endif
 #include "draw_types.hpp"
 #include "graphics2d.hpp"
+#include "mask_clip2d.hpp"
+#include "material_params2d.hpp"
 #include "material_slots2d.hpp"
+#include "sorting_group2d.hpp"
 #include "texture_view_cache2d.hpp"

@@ -39,6 +39,20 @@ DeviceCaps MetalCaps() noexcept {
     // Conservative subset of Apple GPU family 3. No desktop texture paths.
     caps.limits.maxTextureDimension3D = 1;
     caps.limits.maxTextureArrayLayers = 1;
+    caps.limits.maxVertexTextureImageUnits = 31u;
+    caps.limits.maxFragmentTextureImageUnits = 31u;
+    caps.limits.maxCombinedTextureImageUnits = 62u;
+    caps.limits.hasPerStageTextureUnitLimits = true;
+    caps.limits.maxVertexBufferStride = 4096u;
+    caps.limits.maxVertexBufferOffset = 0xFFFFFFFFull;
+    caps.limits.readbackRowAlignment = 256u;
+    caps.limits.readbackOffsetAlignment = 4u;
+    caps.limits.supportsIntegerVertexAttributes = true;
+    caps.limits.supportsInstancedStepRate = true;
+    caps.limits.supportsVertexBufferOffset = true;
+    caps.limits.supportsAsyncReadback = true;
+    caps.limits.supportsDrawIndexedIndirect = false;
+    caps.limits.isLiveHardwareReport = true;
     return caps;
 }
 
@@ -58,6 +72,8 @@ MTLPixelFormat Pixel(Format format) noexcept {
             return MTLPixelFormatBGRA8Unorm_sRGB;
         case Format::RGBA16Float:
             return MTLPixelFormatRGBA16Float;
+        case Format::R32Float:
+            return MTLPixelFormatR32Float;
         case Format::D32Float:
             return MTLPixelFormatDepth32Float;
         // D24S8 is unavailable on iOS. Use greater depth precision internally,
@@ -242,6 +258,9 @@ FormatCapabilities MetalDevice::GetFormatCapabilities(Format format) const noexc
     FormatCapabilities caps = DeviceBase::GetFormatCapabilities(format);
     caps.storage = false;
     caps.msaaSampleMask &= 1u;
+    if (format == Format::R32Float) {
+        caps.linearFilter = false;
+    }
     if (format == Format::D24UnormS8Uint) {
         caps.copySrc = false;
         caps.copyDst = false;

@@ -12,19 +12,19 @@ Result<void> UploadRing::Initialize(AllocatorContext allocator, size_t capacityB
     if (!allocator.IsValid() || capacityBytes == 0 || maxSegments == 0 || deviceEpoch == 0 ||
         deviceEpoch > kHandleEpochMask) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.UploadRing"), StringView("invalid ring parameters"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.UploadRing", "invalid ring parameters", 1));
     }
     u8* buffer = static_cast<u8*>(allocator.AllocateRaw(capacityBytes, 64));
     if (buffer == nullptr) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.UploadRing"), StringView("ring allocation failed"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.UploadRing", "ring allocation failed", 2));
     }
     m_segments = Array<Segment>(allocator);
     if (!m_segments.Reserve(maxSegments)) {
         allocator.DeallocateRaw(buffer, capacityBytes, 64);
         m_segments = Array<Segment>();
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.UploadRing"), StringView("segment table allocation failed"), 3});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.UploadRing", "segment table allocation failed", 3));
     }
     m_allocator = allocator;
     m_buffer = buffer;
@@ -69,27 +69,25 @@ Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, Submission
     if (m_buffer == nullptr) {
         ++m_failureCount;
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidState, StringView("RHI.UploadRing"), StringView("ring not initialized"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.UploadRing", "ring not initialized", 1));
     }
     if (sizeBytes == 0 || !IsPowerOfTwo(alignment) || alignment > 65536u) {
         ++m_failureCount;
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.UploadRing"), StringView("invalid size or alignment"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.UploadRing", "invalid size or alignment", 2));
     }
     if (retireAfter.value == 0 && retireAfter.epoch != 0) {
         ++m_failureCount;
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.UploadRing"),
-                                           StringView("zero submission token must have zero epoch"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.UploadRing", "zero submission token must have zero epoch", 3));
     }
     if (retireAfter.value != 0 && retireAfter.epoch != m_epoch) {
         ++m_failureCount;
-        return Result<void>::Failure(Error{ErrorCode::CrossContext, StringView("RHI.UploadRing"),
-                                           StringView("submission token belongs to another or zero device epoch"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "RHI.UploadRing", "submission token belongs to another or zero device epoch", 3));
     }
     if (sizeBytes > m_capacity || m_segments.Size() >= m_segments.Capacity()) {
         ++m_failureCount;
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfCapacity, StringView("RHI.UploadRing"), StringView("upload ring capacity exceeded"), 4});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.UploadRing", "upload ring capacity exceeded", 4));
     }
     const u64 mask = static_cast<u64>(alignment) - 1u;
     const u64 alignedCursor = (static_cast<u64>(m_cursor) + mask) & ~mask;
@@ -112,7 +110,7 @@ Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, Submission
     if (!candidateOk) {
         ++m_failureCount;
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfCapacity, StringView("RHI.UploadRing"), StringView("in-flight segments prevent allocation"), 5});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.UploadRing", "in-flight segments prevent allocation", 5));
     }
     Segment segment;
     segment.offset = candidateOffset;
@@ -121,7 +119,7 @@ Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, Submission
     if (!m_segments.TryPushBack(segment)) {
         ++m_failureCount;
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfCapacity, StringView("RHI.UploadRing"), StringView("segment table full"), 6});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.UploadRing", "segment table full", 6));
     }
     if (wrapped) {
         ++m_wrapCount;
@@ -139,25 +137,25 @@ Result<void> UploadRing::Allocate(size_t sizeBytes, size_t alignment, Submission
 Result<void> UploadRing::Retire(u64 offset, SubmissionToken token) noexcept {
     if (m_buffer == nullptr) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidState, StringView("RHI.UploadRing"), StringView("ring not initialized"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.UploadRing", "ring not initialized", 1));
     }
     if (token.value == 0 || token.epoch != m_epoch) {
         return Result<void>::Failure(
-                Error{ErrorCode::CrossContext, StringView("RHI.UploadRing"), StringView("invalid retire token"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "RHI.UploadRing", "invalid retire token", 2));
     }
     for (size_t i = 0; i < m_segments.Size(); ++i) {
         Segment* segment = m_segments.TryGet(i);
         if (segment->offset == offset) {
             if (segment->token.value != 0) {
                 return Result<void>::Failure(
-                        Error{ErrorCode::InvalidState, StringView("RHI.UploadRing"), StringView("segment already retired"), 3});
+                        NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.UploadRing", "segment already retired", 3));
             }
             segment->token = token;
             return Result<void>::Success();
         }
     }
     return Result<void>::Failure(
-            Error{ErrorCode::NotFound, StringView("RHI.UploadRing"), StringView("upload segment not found"), 4});
+            NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.UploadRing", "upload segment not found", 4));
 }
 
 size_t UploadRing::CollectCompleted(SubmissionToken completed) noexcept {

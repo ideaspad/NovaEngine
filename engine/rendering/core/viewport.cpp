@@ -19,8 +19,7 @@ namespace {
 
 Result<void> Viewport::SetReferenceExtent(u32 width, u32 height) noexcept {
     if ((width == 0) != (height == 0)) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.Viewport"),
-                                           StringView("reference extent must have both dimensions zero or nonzero"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.Viewport", "reference extent must have both dimensions zero or nonzero", 1));
     }
     m_referenceWidth = width;
     m_referenceHeight = height;
@@ -30,7 +29,7 @@ Result<void> Viewport::SetReferenceExtent(u32 width, u32 height) noexcept {
 Result<void> Viewport::SetRect(i32 x, i32 y, u32 width, u32 height) noexcept {
     if (x < 0 || y < 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("Render.Viewport"), StringView("viewport origin is negative"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.Viewport", "viewport origin is negative", 1));
     }
     m_x = x;
     m_y = y;
@@ -42,7 +41,7 @@ Result<void> Viewport::SetRect(i32 x, i32 y, u32 width, u32 height) noexcept {
 Result<void> Viewport::SetScale(float scale) noexcept {
     if (!IsFinitePositive(scale)) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("Render.Viewport"), StringView("viewport scale must be positive finite"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "Render.Viewport", "viewport scale must be positive finite", 1));
     }
     m_scale = scale;
     return Result<void>::Success();

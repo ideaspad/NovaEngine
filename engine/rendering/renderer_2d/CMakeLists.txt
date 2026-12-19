@@ -6,6 +6,9 @@ add_library(nova_renderer_2d STATIC
     ${CMAKE_CURRENT_LIST_DIR}/batcher2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/batch_frames2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/material_slots2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/material_params2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sorting_group2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mask_clip2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/texture_view_cache2d.cpp
 )
 if(NOT NOVA_SHIPPING)

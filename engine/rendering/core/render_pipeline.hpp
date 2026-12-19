@@ -181,6 +181,7 @@ struct PassUsage {
     rhi::StoreOp storeOp = rhi::StoreOp::Store;
     bool isTransient = false;
     bool isReadback = false;
+    bool dynamicSize = false;
 
     [[nodiscard]] static PassUsage FromUse(const rhi::ResourceUse& use, bool isAttachment = false,
                                            rhi::LoadOp loadOp = rhi::LoadOp::Load,
@@ -216,6 +217,18 @@ struct PassUsage {
     [[nodiscard]] static PassUsage DepthAttachmentLoad(u64 textureHandle,
                                                        rhi::StoreOp storeOp = rhi::StoreOp::Store,
                                                        u32 baseMip = 0, u32 baseLayer = 0) noexcept;
+    [[nodiscard]] static PassUsage StencilAttachmentClear(u64 textureHandle,
+                                                          rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                                          u32 baseMip = 0, u32 baseLayer = 0) noexcept;
+    [[nodiscard]] static PassUsage StencilAttachmentLoad(u64 textureHandle,
+                                                         rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                                         u32 baseMip = 0, u32 baseLayer = 0) noexcept;
+    [[nodiscard]] static PassUsage DepthStencilAttachmentClear(u64 textureHandle,
+                                                               rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                                               u32 baseMip = 0, u32 baseLayer = 0) noexcept;
+    [[nodiscard]] static PassUsage DepthStencilAttachmentLoad(u64 textureHandle,
+                                                              rhi::StoreOp storeOp = rhi::StoreOp::Store,
+                                                              u32 baseMip = 0, u32 baseLayer = 0) noexcept;
 };
 
 class PassUsageList {
@@ -245,6 +258,7 @@ struct PlannedBufferUpload {
     // Identifies the consumer for exclusive-upload culling, not a mid-segment write.
     u32 beforePassIndex = 0;
     bool exclusiveToPass = false;
+    bool dynamicSize = false;
 };
 
 struct RenderPassAttachmentDesc {
@@ -487,6 +501,17 @@ public:
     [[nodiscard]] Result<void> BuildDiagnosticEdges() noexcept;
     void InvalidatePlanCache() noexcept;
 
+    // Seed real externally-written byte/region coverage into the internal tracker
+    // (auto-registers the handle from device descriptors when not yet tracked).
+    [[nodiscard]] Result<void> SeedExternalBufferRange(rhi::IDevice& device, rhi::BufferHandle buffer,
+                                                       rhi::u64 offset, rhi::u64 sizeBytes,
+                                                       bool commitImmediately = true) noexcept;
+    [[nodiscard]] Result<void> SeedExternalTextureRegion(rhi::IDevice& device, rhi::TextureHandle texture,
+                                                         rhi::u32 mipLevel, rhi::u32 arrayLayer,
+                                                         rhi::TextureAspect aspect, rhi::Origin3D origin,
+                                                         rhi::Extent3D extent, rhi::ResourceLayout layout,
+                                                         bool commitImmediately = true) noexcept;
+
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] bool HasPendingSubmission() const noexcept { return m_hasPendingSubmission; }
     [[nodiscard]] size_t PassCount() const noexcept { return m_passes.Size(); }
@@ -536,6 +561,7 @@ private:
         u32 segmentIndex = 0;
         u32 beforePassIndex = 0;
         bool exclusiveToPass = false;
+        bool dynamicSize = false;
         bool live = true;
     };
 
@@ -602,9 +628,9 @@ private:
                                                           u32& outLivePassCount, u32& outCulledPassCount,
                                                           u32& outSkippedUploadCount,
                                                           rhi::u64& outOffscreenPeakBytes) noexcept;
-    [[nodiscard]] Result<void> MaterializeDiagnosticEdges(const Array<CompiledPassInfo>& passes,
-                                                          const Array<FrozenUseEntry>& uses,
-                                                          Array<PassDependencyEdge>& outEdges) noexcept;
+    [[nodiscard]] Result<void> MaterializeDiagnosticEdges(const rhi::detail::PodVec<CompiledPassInfo>& passes,
+                                                          const rhi::detail::PodVec<FrozenUseEntry>& uses,
+                                                          rhi::detail::PodVec<PassDependencyEdge>& outEdges) noexcept;
     [[nodiscard]] Result<void> CompileTrackersAndBarriers(const RenderContext& context,
                                                           rhi::ResourceStateTracker& tracker,
                                                           u32& outRawBarrierCount,
@@ -639,34 +665,34 @@ private:
     void CommitContentVersionsForUploads(u32 uploadCount) noexcept;
 
     AllocatorContext m_allocator{};
-    Array<PassEntry> m_passes;
-    Array<PassSlot> m_lastExecutedSlots;
+    rhi::detail::PodVec<PassEntry> m_passes;
+    rhi::detail::PodVec<PassSlot> m_lastExecutedSlots;
     rhi::ResourceStateTracker m_tracker;
 
     // Pre-reserved per-frame compilation scratch arrays (reused across frames -> 0 steady-state allocs).
-    Array<CompiledPassInfo> m_scratchPasses;
+    rhi::detail::PodVec<CompiledPassInfo> m_scratchPasses;
     PassUsageList m_scratchPassUses;
-    Array<FrozenUseEntry> m_scratchUses;
-    Array<FrozenUploadEntry> m_scratchUploads;
-    Array<FrozenPassAttachEntry> m_scratchAttachments;
-    Array<PassDependencyEdge> m_scratchEdges;
-    Array<ResourceLifetimeEntry> m_scratchLifetimes;
-    Array<rhi::Barrier> m_scratchMergedBarriers;
-    Array<rhi::Barrier> m_compiledBarriers;
-    Array<rhi::Barrier> m_physicalBarriers;
-    Array<PhysicalPassInfo> m_compiledPhysicalPasses;
-    Array<uint8_t> m_scratchLiveMask;
-    Array<rhi::PlannedSegmentDesc> m_scratchPreflightSegments;
-    Array<rhi::PlannedUploadDesc> m_scratchPreflightUploads;
-    Array<ResourceVersionEntry> m_committedVersions;
+    rhi::detail::PodVec<FrozenUseEntry> m_scratchUses;
+    rhi::detail::PodVec<FrozenUploadEntry> m_scratchUploads;
+    rhi::detail::PodVec<FrozenPassAttachEntry> m_scratchAttachments;
+    rhi::detail::PodVec<PassDependencyEdge> m_scratchEdges;
+    rhi::detail::PodVec<ResourceLifetimeEntry> m_scratchLifetimes;
+    rhi::detail::PodVec<rhi::Barrier> m_scratchMergedBarriers;
+    rhi::detail::PodVec<rhi::Barrier> m_compiledBarriers;
+    rhi::detail::PodVec<rhi::Barrier> m_physicalBarriers;
+    rhi::detail::PodVec<PhysicalPassInfo> m_compiledPhysicalPasses;
+    rhi::detail::PodVec<uint8_t> m_scratchLiveMask;
+    rhi::detail::PodVec<rhi::PlannedSegmentDesc> m_scratchPreflightSegments;
+    rhi::detail::PodVec<rhi::PlannedUploadDesc> m_scratchPreflightUploads;
+    rhi::detail::PodVec<ResourceVersionEntry> m_committedVersions;
 
     // Cached structural plan (pass order, frozen declarations, culling, lifetimes, optional edges).
-    Array<CompiledPassInfo> m_cachedPasses;
-    Array<FrozenUseEntry> m_cachedUses;
-    Array<FrozenUploadEntry> m_cachedUploads;
-    Array<FrozenPassAttachEntry> m_cachedAttachments;
-    Array<PassDependencyEdge> m_cachedEdges;
-    Array<ResourceLifetimeEntry> m_cachedLifetimes;
+    rhi::detail::PodVec<CompiledPassInfo> m_cachedPasses;
+    rhi::detail::PodVec<FrozenUseEntry> m_cachedUses;
+    rhi::detail::PodVec<FrozenUploadEntry> m_cachedUploads;
+    rhi::detail::PodVec<FrozenPassAttachEntry> m_cachedAttachments;
+    rhi::detail::PodVec<PassDependencyEdge> m_cachedEdges;
+    rhi::detail::PodVec<ResourceLifetimeEntry> m_cachedLifetimes;
     ViewportSnapshot m_cachedViewport{};
     rhi::TextureViewHandle m_cachedSceneColorView{};
     rhi::TextureViewHandle m_cachedSceneDepthView{};

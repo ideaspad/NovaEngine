@@ -366,3 +366,189 @@ def cook_project_bundle_with_nova_baker(
             for row in cooked_manifest["assets"]
         ],
     }
+
+
+def cook_presentation_catalog_with_nova_baker(
+    *,
+    project_cfg: dict[str, Any],
+    validated_dep_paths: dict[str, Path],
+    source_fingerprints: dict[str, str],
+    staging_parent: Path,
+    package_stage: Path,
+    baker_profile: str = "web_webgl2",
+    cache_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Invoke tools/asset_baker/baker.py cook-presentation to emit content/presentation/ NPAC v1 bundle (P09->P23)."""
+    raw_cfg = project_cfg.get("presentationCatalog")
+    if raw_cfg is None:
+        return None
+    if not isinstance(raw_cfg, dict):
+        raise BakerBridgeError("invalid_presentation_catalog", "'presentationCatalog' must be a JSON object")
+    if not BAKER_CLI.is_file():
+        raise BakerBridgeError("missing_nova_baker", f"Missing nova_baker CLI: {BAKER_CLI}")
+
+    enabled = bool(raw_cfg.get("enabled", True))
+    explicit_empty = bool(raw_cfg.get("explicitEmpty", False))
+    allow_spine = bool(raw_cfg.get("allowSpine", False))
+    if not enabled and not explicit_empty:
+        raise BakerBridgeError(
+            "invalid_presentation_catalog",
+            "Disabled presentationCatalog must explicitly declare 'explicitEmpty': true (V00)",
+        )
+    if allow_spine and not bool(project_cfg.get("featureSwitches", {}).get("spine", False)):
+        raise BakerBridgeError(
+            "spine_extension_disabled",
+            "presentationCatalog.allowSpine=true requires featureSwitches.spine=true",
+        )
+
+    work_dir = staging_parent / "presentation_baker_work"
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    src_dir = work_dir / "src"
+    out_dir = work_dir / "out"
+    baker_cache = (cache_dir / "presentation_baker_cache") if cache_dir is not None else (work_dir / "cache")
+    src_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    baker_cache.mkdir(parents=True, exist_ok=True)
+
+    baker_env = {k: v for k, v in os.environ.items() if k != "NOVA_BAKER_TEST_FAIL_LAST"}
+    baker_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    baker_env["PYTHONUTF8"] = "1"
+
+    raw_assets = raw_cfg.get("assets", [])
+    if not isinstance(raw_assets, list):
+        raise BakerBridgeError("invalid_presentation_catalog", "presentationCatalog.assets must be an array")
+    if explicit_empty and raw_assets:
+        raise BakerBridgeError(
+            "invalid_presentation_catalog",
+            "presentationCatalog with explicitEmpty=true must not declare assets",
+        )
+    if not explicit_empty and not raw_assets:
+        raise BakerBridgeError(
+            "invalid_presentation_catalog",
+            "Active presentationCatalog requires at least one asset or explicitEmpty=true",
+        )
+
+    staged_specs: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for idx, item in enumerate(raw_assets):
+        if not isinstance(item, dict):
+            raise BakerBridgeError("invalid_presentation_catalog", f"presentationCatalog.assets[{idx}] must be an object")
+        rel = item.get("path")
+        kind = item.get("kind")
+        if not isinstance(rel, str) or rel not in validated_dep_paths:
+            raise BakerBridgeError(
+                "invalid_presentation_catalog",
+                f"presentationCatalog.assets[{idx}].path '{rel}' must be listed in requiredProjectFiles",
+            )
+        if not isinstance(kind, str) or not kind:
+            raise BakerBridgeError("invalid_presentation_catalog", f"Missing kind for presentationCatalog.assets[{idx}]")
+        if rel in seen_paths:
+            raise BakerBridgeError("invalid_presentation_catalog", f"Duplicate presentationCatalog asset path '{rel}'")
+        seen_paths.add(rel)
+        try:
+            staged_file = safe_join(src_dir, rel, label="presentation staged asset")
+        except PathTraversalError as exc:
+            raise BakerBridgeError("path_traversal_rejected", str(exc)) from exc
+        staged_file.parent.mkdir(parents=True, exist_ok=True)
+        raw = validated_dep_paths[rel].read_bytes()
+        if sha256_hex(raw) != source_fingerprints[rel]:
+            raise BakerBridgeError("source_changed", f"Source '{rel}' changed during presentation baking")
+        staged_file.write_bytes(raw)
+        staged_specs.append({
+            "path": rel,
+            "kind": kind,
+            "guid": item.get("guid"),
+            "dependencies": item.get("dependencies", []),
+            "params": item.get("params"),
+        })
+
+    if staged_specs:
+        spec_file = work_dir / "register_presentation.json"
+        spec_file.write_bytes(json.dumps(staged_specs, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        rc, out_txt, err_txt = _run_baker_cli(
+            ["register-batch", str(src_dir), str(spec_file)], cwd=work_dir, env=baker_env,
+        )
+        if rc != 0:
+            raise BakerBridgeError(
+                "presentation_bake_failed",
+                f"nova_baker register-batch failed (rc={rc}): {err_txt.strip() or out_txt.strip()}",
+                {"stderr": err_txt.strip()},
+            )
+
+    argv = [
+        "cook-presentation",
+        str(src_dir),
+        "--output", str(out_dir),
+        "--cache", str(baker_cache),
+        "--profile", baker_profile,
+        "--variant", str(int(raw_cfg.get("variant", 0))),
+        "--quality-tier", str(int(raw_cfg.get("qualityTier", 0))),
+    ]
+    for root_ref in raw_cfg.get("roots", []) or ():
+        argv.extend(["--root", str(root_ref)])
+    if allow_spine:
+        argv.append("--allow-spine")
+    if explicit_empty:
+        argv.append("--allow-empty")
+
+    rc, cook_out, cook_err = _run_baker_cli(argv, cwd=work_dir, env=baker_env)
+    if rc != 0:
+        raise BakerBridgeError(
+            "presentation_bake_failed",
+            f"nova_baker cook-presentation failed (rc={rc}): {cook_err.strip() or cook_out.strip()}",
+            {"profile": baker_profile, "stderr": cook_err.strip()},
+        )
+    try:
+        reply = json.loads(cook_out)
+        cat_sha = str(reply["catalogSha256"])
+        pay_sha = str(reply["payloadSha256"])
+        pres_build_id = str(reply["buildId"])
+    except (ValueError, KeyError) as exc:
+        raise BakerBridgeError("presentation_bake_failed", f"Malformed cook-presentation reply: {cook_out}") from exc
+
+    manifest_src = out_dir / "presentation_manifest.json"
+    if not manifest_src.is_file():
+        raise BakerBridgeError("presentation_bake_failed", "cook-presentation did not emit presentation_manifest.json")
+    pres_manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
+    cat_entry = pres_manifest.get("catalog") if isinstance(pres_manifest.get("catalog"), dict) else {}
+    pay_entry = pres_manifest.get("payload") if isinstance(pres_manifest.get("payload"), dict) else {}
+    cat_rel_out = str(cat_entry.get("path", pres_manifest.get("catalogPath", "catalog.npac")))
+    pay_rel_out = str(pay_entry.get("path", pres_manifest.get("payloadPath", "payloads.nbl")))
+    cat_src = safe_join(out_dir, cat_rel_out, label="presentation catalog")
+    pay_src = safe_join(out_dir, pay_rel_out, label="presentation payload")
+    cat_bytes = cat_src.read_bytes()
+    pay_bytes = pay_src.read_bytes()
+    if sha256_hex(cat_bytes) != cat_sha or sha256_hex(pay_bytes) != pay_sha:
+        raise BakerBridgeError("presentation_digest_mismatch", "Staged NPAC catalog/payload digest mismatch")
+
+    dst_pres = package_stage / "content" / "presentation"
+    if dst_pres.exists():
+        shutil.rmtree(dst_pres)
+    dst_pres.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(manifest_src, dst_pres / "presentation_manifest.json")
+    dst_cat = safe_join(dst_pres, cat_rel_out, label="staged presentation catalog")
+    dst_pay = safe_join(dst_pres, pay_rel_out, label="staged presentation payload")
+    dst_cat.parent.mkdir(parents=True, exist_ok=True)
+    dst_pay.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(cat_src, dst_cat)
+    shutil.copyfile(pay_src, dst_pay)
+
+    return {
+        "protocolVersion": int(pres_manifest.get("catalogProtocolVersion", 1)),
+        "profile": baker_profile,
+        "buildId": pres_build_id,
+        "explicitEmpty": explicit_empty,
+        "spineEnabled": allow_spine,
+        "computeEnabled": False,
+        "manifestPath": "content/presentation/presentation_manifest.json",
+        "manifestSha256": sha256_hex(manifest_src.read_bytes()),
+        "catalogPath": f"content/presentation/{cat_rel_out}",
+        "catalogSha256": cat_sha,
+        "catalogBytes": len(cat_bytes),
+        "payloadPath": f"content/presentation/{pay_rel_out}",
+        "payloadSha256": pay_sha,
+        "payloadBytes": len(pay_bytes),
+        "recordCount": len(pres_manifest.get("records", [])),
+        "rootCount": len(pres_manifest.get("roots", [])),
+    }

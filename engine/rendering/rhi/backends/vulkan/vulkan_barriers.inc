@@ -19,6 +19,7 @@ constexpr BarrierBit<PipelineStage> kBarrierStages[] = {
     {PipelineStage::ComputeShader, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT},
     {PipelineStage::Transfer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT},
     {PipelineStage::Host, VK_PIPELINE_STAGE_2_HOST_BIT, VK_PIPELINE_STAGE_HOST_BIT},
+    {PipelineStage::DrawIndirect, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT},
 };
 
 // Sampled/storage bits exceed the legacy mask width. Vulkan 1.1 uses coarser shader accesses.
@@ -40,6 +41,7 @@ constexpr BarrierBit<AccessFlags> kBarrierAccess[] = {
     {AccessFlags::IndirectRead, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT},
     {AccessFlags::MemoryRead, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_MEMORY_READ_BIT},
     {AccessFlags::MemoryWrite, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_WRITE_BIT},
+    {AccessFlags::HostRead, VK_ACCESS_2_HOST_READ_BIT, VK_ACCESS_HOST_READ_BIT},
 };
 
 template <class Mask, size_t N>

@@ -35,6 +35,54 @@ struct D3D12Diagnostics {
     u64 fenceWaits = 0;
     u32 dredBreadcrumbs = 0;
     u64 faultAddress = 0;
+    u32 vendorId = 0;
+    u32 deviceId = 0;
+    u64 dedicatedVideoMemory = 0;
+    bool computeReady = false;
+    bool indirectReady = false;
+};
+
+struct D3D12ComputeBinding {
+    enum class Kind : u8 {
+        Cbv = 0,
+        RawSrv = 1,
+        RawUav = 2,
+        StructuredSrv = 3,
+        StructuredUav = 4,
+    };
+    Kind kind = Kind::RawUav;
+    u32 shaderRegister = 0;
+    u32 registerSpace = 0;
+    BufferHandle buffer{};
+    u64 byteOffset = 0;
+    u64 byteSize = 0;
+    u32 structureByteStride = 0;
+};
+
+struct D3D12ComputePassDesc {
+    Span<const u8> dxilBytecode{};
+    Span<const D3D12ComputeBinding> bindings{};
+    u32 groupCountX = 1;
+    u32 groupCountY = 1;
+    u32 groupCountZ = 1;
+    bool emitUavBarriersAfter = true;
+};
+
+struct D3D12IndirectDrawDesc {
+    RenderPipelineHandle pipeline{};
+    TextureViewHandle colorTarget{};
+    u32 targetWidth = 0;
+    u32 targetHeight = 0;
+    BufferHandle vertexBuffer{};
+    u32 vertexStride = 0;
+    BufferHandle indexBuffer{};
+    IndexFormat indexFormat = IndexFormat::Uint16;
+    BufferHandle indirectBuffer{};
+    u64 indirectOffset = 0;
+    Span<const D3D12ComputeBinding> graphicsBindings{};
+    bool useDirectDrawInstead = false;
+    u32 directIndexCount = 0;
+    u32 directInstanceCount = 0;
 };
 
 // Single graphics queue. The borrowed window, surface and diagnostics outlive this object.
@@ -64,6 +112,9 @@ public:
     [[nodiscard]] Result<void> WaitIdle() override;
     void Poll() noexcept override;
     [[nodiscard]] Result<void> Readback(TextureHandle source, Span<u8> rgba);
+    [[nodiscard]] Result<void> ExecuteComputePasses(Span<const D3D12ComputePassDesc> passes);
+    [[nodiscard]] Result<void> ReadbackBuffer(BufferHandle source, u64 offset, Span<u8> outBytes);
+    [[nodiscard]] Result<void> ExecuteSingleIndirectOrDirectDraw(const D3D12IndirectDrawDesc& desc);
 #if defined(NOVA_D3D12_LOCAL_RECOVERY_TEST)
     [[nodiscard]] Result<void> RemoveLocalTestDevice();
 #endif

@@ -123,7 +123,15 @@ public:
     [[nodiscard]] Result<u32> GetSamplerRefCount(SamplerHandle handle) const noexcept;
     [[nodiscard]] bool GetResourceBackendId(ResourceKind kind, u64 handleRaw, u64& outBackendId,
                                             ErrorCode& outError) const noexcept;
-    [[nodiscard]] DevicePreflightHandle GetPreflightHandle() noexcept;
+    [[nodiscard]] DevicePreflightHandle GetPreflightHandle() noexcept override;
+    [[nodiscard]] bool IsBufferRangeWritten(BufferHandle buffer, u64 offset, u64 size) const noexcept override;
+    [[nodiscard]] Result<void> GetBufferWrittenRanges(BufferHandle buffer,
+                                                      Array<BufferValidRange>& outRanges) const override;
+    [[nodiscard]] bool IsTextureSubresourceWritten(TextureHandle texture, u32 mipLevel, u32 arrayLayer,
+                                                   TextureAspect aspect = TextureAspect::Color) const noexcept override;
+    [[nodiscard]] bool IsTextureRegionWritten(TextureHandle texture, u32 mipLevel, u32 arrayLayer,
+                                              TextureAspect aspect, Origin3D origin,
+                                              Extent3D extent) const noexcept override;
     [[nodiscard]] Result<FramePreflightResult> PreflightFrame(const FramePreflightRequest& request) noexcept;
     void ReleasePreflightReservation(u64 reservationId) noexcept;
 
@@ -160,6 +168,11 @@ protected:
     void MarkPartialExecutionFailure(const CommandBuffer& commandBuffer, u32 executedCommandCount) noexcept;
     void ClearResourceContentsInvalidated(ResourceKind kind, u64 handleRaw) noexcept;
     void ResetPartialExecutionTracking() noexcept;
+    void RecordCommittedBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept;
+    void RecordCommittedTextureWrite(TextureHandle texture, u32 mipLevel, u32 arrayLayer, TextureAspect aspect,
+                                     Origin3D origin, Extent3D extent) noexcept;
+    void MarkViewCommittedWritten(TextureViewHandle view, TextureAspect aspect, bool clearInvalidated) noexcept;
+    void InvalidateTextureViewTarget(TextureViewHandle view) noexcept;
     // Direct buffer write validation/tracking for backends (e.g. WebGL2) that
     // upload directly via glBufferSubData without copying into CPU UploadRing.
     [[nodiscard]] Result<void> ValidateAndTrackDirectBufferWrite(BufferHandle buffer, u64 offset,
@@ -201,11 +214,22 @@ protected:
     struct BufferRecord {
         NormalizedBufferDesc desc{};
         bool contentsInvalidated = false;
+        detail::PodVec<BufferValidRange> writtenRanges;
+    };
+    struct TextureWrittenRegion {
+        u32 mipLevel = 0;
+        u32 arrayLayer = 0;
+        TextureAspect aspect = TextureAspect::Color;
+        u32 x0 = 0;
+        u32 y0 = 0;
+        u32 x1 = 0;
+        u32 y1 = 0;
     };
     struct TextureRecord {
         NormalizedTextureDesc desc{};
         u64 byteSize = 0;
         bool contentsInvalidated = false;
+        detail::PodVec<TextureWrittenRegion> writtenRegions;
     };
     struct TextureViewRecord {
         TextureHandle texture{};
@@ -221,7 +245,6 @@ protected:
     };
     struct BindGroupLayoutRecord {
         NormalizedBindGroupLayoutDesc desc;
-        BackendBindingRemap remap;
     };
     struct BindGroupRecord {
         BindGroupLayoutHandle layout{};
@@ -251,6 +274,11 @@ protected:
     };
 #endif
 
+    [[nodiscard]] Result<void> BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bool found, u64 backendId,
+                                                  ErrorCode lookupCode,
+                                                  bool (*removeFn)(void* table, u64 handleRaw,
+                                                                   ErrorCode& outCode) noexcept,
+                                                  void* tablePtr) noexcept;
     template <typename Tag, typename Record>
     [[nodiscard]] Result<void> BeginDestroy(ResourceTable<Tag, Record>& table, Handle<Tag> handle,
                                             ResourceKind kind) noexcept;

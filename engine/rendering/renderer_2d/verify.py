@@ -298,6 +298,9 @@ def main(argv=None) -> int:
             "engine/rendering/renderer_2d/batch_frames2d.cpp",
             "engine/rendering/renderer_2d/debug_draw2d.cpp",
             "engine/rendering/renderer_2d/material_slots2d.cpp",
+            "engine/rendering/renderer_2d/material_params2d.cpp",
+            "engine/rendering/renderer_2d/sorting_group2d.cpp",
+            "engine/rendering/renderer_2d/mask_clip2d.cpp",
             "engine/rendering/renderer_2d/texture_view_cache2d.cpp",
         ]
         all_objs = []

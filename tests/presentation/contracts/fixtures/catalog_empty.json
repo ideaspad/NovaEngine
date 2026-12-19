@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/catalog_empty",
+  "purpose": "Explicit empty presentation catalog fixture for V00 baseline builds with presentation disabled or zero presentation assets (ADR-0030, RFC-0016 §4).",
+  "manifestDeclaration": {
+    "catalogProtocolVersion": 1,
+    "presentationEnabled": false,
+    "catalogPath": null,
+    "payloadPath": null,
+    "prewarmItems": [],
+    "extensions": {
+      "spine": false,
+      "vfxCompute": false
+    }
+  },
+  "emptyBinaryCatalog": {
+    "format": "NPAC",
+    "major": 1,
+    "minor": 0,
+    "featureFlags": 0,
+    "recordCount": 0,
+    "edgeCount": 0,
+    "rootCount": 0,
+    "reserved0": 0,
+    "reserved1": 0,
+    "byteLength": 32,
+    "hex": "4e50414301000000000000000000000000000000000000000000000000000000",
+    "expectedSha256": "a59dd15094e5085e1ab7aefb492ddc9f8c18be2b76d53a441b002f980e2dcfd7"
+  },
+  "assertions": {
+    "zeroSpineSymbols": true,
+    "zeroResidentExtensionPools": true,
+    "noImplicitFallbackCatalog": true,
+    "noDefaultEffectZero": true
+  }
+}

@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.22)
 
+if(WIN32)
+    set(CMAKE_OBJECT_PATH_MAX 220)
+endif()
+
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     # Prevent CMake from probing Emscripten with standalone -Wl,--help.
     set(CMAKE_CXX_LINKER_DEPFILE_SUPPORTED FALSE)
@@ -64,6 +68,27 @@ foreach(_entry ${_nova_r2d_engine_subdirs})
     endif()
 endforeach()
 
+# Presentation common-subset targets use short binary subdirs (_p/<id>) so deep Windows
+# staging build trees never exceed the 260-char MAX_PATH limit on cross-tree object paths.
+set(_nova_r2d_presentation_subdirs
+    "rendering/renderer_2d/geometry:nova_renderer_2d_geometry:g"
+    "presentation/tween:nova_presentation_tween:tw"
+    "runtime_2d/presentation/contract:nova_presentation_contract:c"
+    "runtime_2d/presentation/time:nova_presentation_time:tm"
+    "runtime_2d/presentation/quality:nova_presentation_quality:q"
+    "runtime_2d/presentation/targets:nova_presentation_targets:tg"
+    "runtime_2d/presentation/sprites:nova_presentation_sprites:sp"
+)
+foreach(_entry ${_nova_r2d_presentation_subdirs})
+    string(REPLACE ":" ";" _parts "${_entry}")
+    list(GET _parts 0 _sub)
+    list(GET _parts 1 _tgt)
+    list(GET _parts 2 _short)
+    if(NOT TARGET ${_tgt})
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/${_sub}" "${CMAKE_BINARY_DIR}/_p/${_short}" EXCLUDE_FROM_ALL)
+    endif()
+endforeach()
+
 if(NOVA_RUNTIME_2D_ENABLE_AI_PROBE AND NOT NOVA_SHIPPING)
     set(NOVA_BUILD_EXTENSION_TESTS OFF CACHE BOOL "" FORCE)
     set(NOVA_BUILD_SCRIPT_CAPACITY_TESTS OFF CACHE BOOL "" FORCE)
@@ -90,6 +115,9 @@ if(NOVA_RUNTIME_2D_ENABLE_UI)
         set(NOVA_BUILD_UI_TESTS OFF CACHE BOOL "" FORCE)
         add_subdirectory("${NOVA_REPO_ROOT}/engine/ui" "${CMAKE_CURRENT_BINARY_DIR}/engine/ui" EXCLUDE_FROM_ALL)
     endif()
+    if(NOT TARGET nova_ui_presentation)
+        add_subdirectory("${NOVA_REPO_ROOT}/engine/bridges/ui_presentation" "${CMAKE_BINARY_DIR}/_p/uip" EXCLUDE_FROM_ALL)
+    endif()
 endif()
 
 # Only tests own the bundled HUD. Runtime projects supply their own markup and style.
@@ -114,7 +142,7 @@ else()
     set(_nova_r2d_shader_backend vulkan)
 endif()
 
-# Core zero-STL, zero-examples 2D runtime static library (5 internal TUs per RFC-0012 WP-11).
+# Core zero-STL, zero-examples 2D runtime static library (5 internal TUs per RFC-0012 WP-11 + P23 presentation assembly).
 add_library(nova_runtime_2d STATIC
     "${CMAKE_CURRENT_LIST_DIR}/vfx_canvas_output.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/input_system_2d.cpp"
@@ -125,6 +153,8 @@ add_library(nova_runtime_2d STATIC
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_render.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_input.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/runtime_app_ui_assets.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/presentation/assembly/material_pipeline_registry.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/presentation/assembly/presentation_assembly.cpp"
 )
 target_include_directories(nova_runtime_2d
     PUBLIC
@@ -151,10 +181,17 @@ target_link_libraries(nova_runtime_2d
         nova_shader_runtime
         nova_asset
         nova_cook_reader
+        nova_presentation_contract
+        nova_presentation_time
+        nova_presentation_tween
+        nova_presentation_quality
+        nova_presentation_targets
+        nova_renderer_2d_geometry
+        nova_presentation_sprites
 )
 if(NOVA_RUNTIME_2D_ENABLE_UI)
     target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_UI=1)
-    target_link_libraries(nova_runtime_2d PRIVATE nova_ui)
+    target_link_libraries(nova_runtime_2d PRIVATE nova_ui nova_ui_presentation)
 else()
     target_compile_definitions(nova_runtime_2d PRIVATE NOVA_RUNTIME2D_HAS_UI=0)
 endif()

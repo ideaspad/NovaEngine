@@ -83,6 +83,13 @@ public:
     [[nodiscard]] bool HasPreparedReload() const noexcept;
     [[nodiscard]] uint32_t PreparedVersion() const noexcept;
 
+    // P21 hot-reload generation checks & presentation protocol identity verification.
+    [[nodiscard]] uint64_t ProgramGeneration() const noexcept;
+    [[nodiscard]] bool IsProgramGenerationCurrent(uint64_t generation) const noexcept;
+    [[nodiscard]] Result<void> ValidateTicketProgramGeneration(uint64_t ticketProgramGen) const noexcept;
+    [[nodiscard]] StringView PresentationProtocolDigest() const noexcept;
+    [[nodiscard]] Result<void> VerifyPresentationProtocolDigest(StringView expectedDigest) const noexcept;
+
     [[nodiscard]] StringView LastDiagnostic() const noexcept override;
     [[nodiscard]] StringView LastDiagnostics() const noexcept { return LastDiagnostic(); }
 

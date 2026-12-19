@@ -4,161 +4,230 @@ namespace nova::rhi {
 
 namespace {
 
-struct FormatEntry {
-    Format format;
-    const char* name;
-    FormatInfo info;
-    FormatCapabilities caps;
+struct PackedFormatEntry {
+    u8 bytesPerBlock;
+    u8 infoFlags;
+    u16 capsFlags;
 };
+static_assert(sizeof(PackedFormatEntry) == 4u, "PackedFormatEntry must remain 4 bytes");
 
-[[nodiscard]] constexpr FormatCapabilities MakeCaps(bool sampled, bool linearFilter, bool renderAttachment,
+constexpr u8 kInfoCompressed = 1u << 0;
+constexpr u8 kInfoDepth = 1u << 1;
+constexpr u8 kInfoStencil = 1u << 2;
+constexpr u8 kInfoSrgb = 1u << 3;
+constexpr u8 kInfoBlock4x4 = 1u << 4;
+
+constexpr u16 kCapSampled = 1u << 0;
+constexpr u16 kCapLinearFilter = 1u << 1;
+constexpr u16 kCapRenderAttachment = 1u << 2;
+constexpr u16 kCapBlendable = 1u << 3;
+constexpr u16 kCapStorage = 1u << 4;
+constexpr u16 kCapCopySrc = 1u << 5;
+constexpr u16 kCapCopyDst = 1u << 6;
+constexpr u16 kCapVertex = 1u << 7;
+constexpr u16 kCapMsaaShift = 8u;
+
+[[nodiscard]] constexpr PackedFormatEntry MakeEntry(u8 blockDim, u8 bytes, bool compressed, bool depth, bool stencil,
+                                                    bool srgb, bool sampled, bool linearFilter, bool renderAttachment,
                                                     bool blendable, bool storage, bool copySrc, bool copyDst,
-                                                    bool vertex, u8 msaaMask,
-                                                    CapabilityStatus status = CapabilityStatus::Supported) noexcept {
-    FormatCapabilities caps{};
-    caps.status = status;
-    caps.sampled = sampled;
-    caps.linearFilter = linearFilter;
-    caps.renderAttachment = renderAttachment;
-    caps.blendable = blendable;
-    caps.storage = storage;
-    caps.copySrc = copySrc;
-    caps.copyDst = copyDst;
-    caps.vertex = vertex;
-    caps.msaaSampleMask = msaaMask;
-    return caps;
-}
-
-[[nodiscard]] constexpr FormatInfo MakeInfo(u8 bw, u8 bh, u8 bytes, bool compressed, bool depth, bool stencil,
-                                            bool srgb) noexcept {
-    FormatInfo info{};
-    info.blockWidth = bw;
-    info.blockHeight = bh;
-    info.bytesPerBlock = bytes;
-    info.compressed = compressed;
-    info.depth = depth;
-    info.stencil = stencil;
-    info.srgb = srgb;
-    info.known = true;
-    return info;
+                                                    bool vertex, u8 msaaMask) noexcept {
+    const u8 iFlags = static_cast<u8>((compressed ? kInfoCompressed : 0u) | (depth ? kInfoDepth : 0u) |
+                                      (stencil ? kInfoStencil : 0u) | (srgb ? kInfoSrgb : 0u) |
+                                      (blockDim == 4u ? kInfoBlock4x4 : 0u));
+    const u16 cFlags = static_cast<u16>((sampled ? kCapSampled : 0u) | (linearFilter ? kCapLinearFilter : 0u) |
+                                        (renderAttachment ? kCapRenderAttachment : 0u) |
+                                        (blendable ? kCapBlendable : 0u) | (storage ? kCapStorage : 0u) |
+                                        (copySrc ? kCapCopySrc : 0u) | (copyDst ? kCapCopyDst : 0u) |
+                                        (vertex ? kCapVertex : 0u) | (static_cast<u16>(msaaMask) << kCapMsaaShift));
+    return PackedFormatEntry{bytes, iFlags, cFlags};
 }
 
 constexpr u8 kMsaa1 = 0x01u;
 constexpr u8 kMsaa1And4 = 0x07u;
 
-constexpr FormatEntry kEntries[] = {
-        {Format::R8Unorm, "R8Unorm", MakeInfo(1, 1, 1, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::RG8Unorm, "RG8Unorm", MakeInfo(1, 1, 2, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::RGBA8Unorm, "RGBA8Unorm", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, true, true, true, true, true, true, false, kMsaa1And4)},
-        {Format::RGBA8Srgb, "RGBA8Srgb", MakeInfo(1, 1, 4, false, false, false, true),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::BGRA8Unorm, "BGRA8Unorm", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::BGRA8Srgb, "BGRA8Srgb", MakeInfo(1, 1, 4, false, false, false, true),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::R16Float, "R16Float", MakeInfo(1, 1, 2, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::RG16Float, "RG16Float", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::RGBA16Float, "RGBA16Float", MakeInfo(1, 1, 8, false, false, false, false),
-         MakeCaps(true, true, true, true, true, true, true, false, kMsaa1And4)},
-        {Format::R32Float, "R32Float", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, true, false, false, true, true, true, false, kMsaa1)},
-        {Format::R32Uint, "R32Uint", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, false, false, false, true, true, true, false, kMsaa1)},
-        {Format::RGB10A2Unorm, "RGB10A2Unorm", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::RG11B10Float, "RG11B10Float", MakeInfo(1, 1, 4, false, false, false, false),
-         MakeCaps(true, true, true, true, false, true, true, false, kMsaa1And4)},
-        {Format::D16Unorm, "D16Unorm", MakeInfo(1, 1, 2, false, true, false, false),
-         MakeCaps(true, true, true, false, false, true, true, false, kMsaa1And4)},
-        {Format::D24UnormS8Uint, "D24UnormS8Uint", MakeInfo(1, 1, 4, false, true, true, false),
-         MakeCaps(true, true, true, false, false, true, true, false, kMsaa1And4)},
-        {Format::D32Float, "D32Float", MakeInfo(1, 1, 4, false, true, false, false),
-         MakeCaps(true, true, true, false, false, true, true, false, kMsaa1And4)},
-        {Format::BC1RGBAUnorm, "BC1RGBAUnorm", MakeInfo(4, 4, 8, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::BC2RGBAUnorm, "BC2RGBAUnorm", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::BC3RGBAUnorm, "BC3RGBAUnorm", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::BC4RUnorm, "BC4RUnorm", MakeInfo(4, 4, 8, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::BC5RGUnorm, "BC5RGUnorm", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::BC6HRGBUfloat, "BC6HRGBUfloat", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::BC7RGBAUnorm, "BC7RGBAUnorm", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::ETC2RGB8Unorm, "ETC2RGB8Unorm", MakeInfo(4, 4, 8, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::ETC2RGBA8Unorm, "ETC2RGBA8Unorm", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
-        {Format::ASTC4x4Unorm, "ASTC4x4Unorm", MakeInfo(4, 4, 16, true, false, false, false),
-         MakeCaps(true, true, false, false, false, true, true, false, kMsaa1)},
+constexpr PackedFormatEntry kEntries[] = {
+        MakeEntry(1, 1, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // R8Unorm
+        MakeEntry(1, 2, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // RG8Unorm
+        MakeEntry(1, 4, false, false, false, false, true, true, true, true, true, true, true, false, kMsaa1And4),    // RGBA8Unorm
+        MakeEntry(1, 4, false, false, false, true, true, true, true, true, false, true, true, false, kMsaa1And4),    // RGBA8Srgb
+        MakeEntry(1, 4, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // BGRA8Unorm
+        MakeEntry(1, 4, false, false, false, true, true, true, true, true, false, true, true, false, kMsaa1And4),    // BGRA8Srgb
+        MakeEntry(1, 2, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // R16Float
+        MakeEntry(1, 4, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // RG16Float
+        MakeEntry(1, 8, false, false, false, false, true, true, true, true, true, true, true, false, kMsaa1And4),    // RGBA16Float
+        MakeEntry(1, 4, false, false, false, false, true, true, false, false, true, true, true, false, kMsaa1),      // R32Float
+        MakeEntry(1, 4, false, false, false, false, true, false, false, false, true, true, true, false, kMsaa1),     // R32Uint
+        MakeEntry(1, 4, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // RGB10A2Unorm
+        MakeEntry(1, 4, false, false, false, false, true, true, true, true, false, true, true, false, kMsaa1And4),   // RG11B10Float
+        MakeEntry(1, 2, false, true, false, false, true, true, true, false, false, true, true, false, kMsaa1And4),   // D16Unorm
+        MakeEntry(1, 4, false, true, true, false, true, true, true, false, false, true, true, false, kMsaa1And4),    // D24UnormS8Uint
+        MakeEntry(1, 4, false, true, false, false, true, true, true, false, false, true, true, false, kMsaa1And4),   // D32Float
+        MakeEntry(4, 8, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),      // BC1RGBAUnorm
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // BC2RGBAUnorm
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // BC3RGBAUnorm
+        MakeEntry(4, 8, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),      // BC4RUnorm
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // BC5RGUnorm
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // BC6HRGBUfloat
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // BC7RGBAUnorm
+        MakeEntry(4, 8, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),      // ETC2RGB8Unorm
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // ETC2RGBA8Unorm
+        MakeEntry(4, 16, true, false, false, false, true, true, false, false, false, true, true, false, kMsaa1),     // ASTC4x4Unorm
 };
 static_assert(static_cast<u16>(Format::R8Unorm) == 1u, "Format table assumes R8Unorm == 1");
 static_assert(sizeof(kEntries) / sizeof(kEntries[0]) == static_cast<size_t>(Format::ASTC4x4Unorm),
               "Format table size must match Format enum count");
 
-[[nodiscard]] const FormatEntry* FindEntry(Format format) noexcept {
+// Kept separate from kEntries so LTO dead-strips all format name strings when FormatName() is unused.
+constexpr const char* const kFormatNames[] = {
+        "R8Unorm",      "RG8Unorm",      "RGBA8Unorm",    "RGBA8Srgb",     "BGRA8Unorm",    "BGRA8Srgb",
+        "R16Float",     "RG16Float",     "RGBA16Float",   "R32Float",      "R32Uint",       "RGB10A2Unorm",
+        "RG11B10Float", "D16Unorm",      "D24UnormS8Uint","D32Float",      "BC1RGBAUnorm",  "BC2RGBAUnorm",
+        "BC3RGBAUnorm", "BC4RUnorm",     "BC5RGUnorm",    "BC6HRGBUfloat", "BC7RGBAUnorm",  "ETC2RGB8Unorm",
+        "ETC2RGBA8Unorm","ASTC4x4Unorm",
+};
+static_assert(sizeof(kFormatNames) / sizeof(kFormatNames[0]) == sizeof(kEntries) / sizeof(kEntries[0]),
+              "Format name table size must match kEntries");
+
+[[nodiscard]] const PackedFormatEntry* FindEntry(Format format) noexcept {
     const u16 idx = static_cast<u16>(format);
     if (idx < 1u || idx > static_cast<u16>(sizeof(kEntries) / sizeof(kEntries[0]))) {
         return nullptr;
     }
-    const FormatEntry& entry = kEntries[idx - 1u];
-    return entry.format == format ? &entry : nullptr;
+    return &kEntries[idx - 1u];
 }
 
 } // namespace
 
 const char* FormatName(Format format) noexcept {
-    const FormatEntry* entry = FindEntry(format);
-    return entry != nullptr ? entry->name : "Undefined";
+    const u16 idx = static_cast<u16>(format);
+    if (idx < 1u || idx > static_cast<u16>(sizeof(kFormatNames) / sizeof(kFormatNames[0]))) {
+        return "Undefined";
+    }
+    return kFormatNames[idx - 1u];
 }
 
 FormatInfo GetFormatInfo(Format format) noexcept {
-    const FormatEntry* entry = FindEntry(format);
-    return entry != nullptr ? entry->info : FormatInfo{};
+    const PackedFormatEntry* entry = FindEntry(format);
+    if (entry == nullptr) {
+        return FormatInfo{};
+    }
+    const u8 dim = (entry->infoFlags & kInfoBlock4x4) != 0u ? 4u : 1u;
+    FormatInfo info{};
+    info.blockWidth = dim;
+    info.blockHeight = dim;
+    info.bytesPerBlock = entry->bytesPerBlock;
+    info.compressed = (entry->infoFlags & kInfoCompressed) != 0u;
+    info.depth = (entry->infoFlags & kInfoDepth) != 0u;
+    info.stencil = (entry->infoFlags & kInfoStencil) != 0u;
+    info.srgb = (entry->infoFlags & kInfoSrgb) != 0u;
+    info.known = true;
+    return info;
 }
 
 FormatCapabilities GetFormatCapabilities(Format format, DeviceTier tier) noexcept {
-    const FormatEntry* entry = FindEntry(format);
+    const PackedFormatEntry* entry = FindEntry(format);
     if (entry == nullptr) {
         FormatCapabilities unknown;
         unknown.status = CapabilityStatus::Unavailable;
         return unknown;
     }
-    FormatCapabilities caps = entry->caps;
-    if (entry->info.compressed && tier == DeviceTier::Tier0) {
-        caps.status = CapabilityStatus::Unavailable;
-        caps.sampled = false;
-        caps.linearFilter = false;
-        caps.copySrc = false;
-        caps.copyDst = false;
+    const u16 c = entry->capsFlags;
+    FormatCapabilities caps{};
+    caps.status = CapabilityStatus::Supported;
+    caps.sampled = (c & kCapSampled) != 0u;
+    caps.linearFilter = (c & kCapLinearFilter) != 0u;
+    caps.renderAttachment = (c & kCapRenderAttachment) != 0u;
+    caps.blendable = (c & kCapBlendable) != 0u;
+    caps.storage = (c & kCapStorage) != 0u;
+    caps.copySrc = (c & kCapCopySrc) != 0u;
+    caps.copyDst = (c & kCapCopyDst) != 0u;
+    caps.vertex = (c & kCapVertex) != 0u;
+    caps.msaaSampleMask = static_cast<u8>((c >> kCapMsaaShift) & 0xFFu);
+    if (tier == DeviceTier::Tier0) {
+        caps.storage = false;
+        if (format == Format::R32Float) {
+            caps.linearFilter = false;
+        }
+        if ((entry->infoFlags & kInfoCompressed) != 0u) {
+            caps.status = CapabilityStatus::Unavailable;
+            caps.sampled = false;
+            caps.linearFilter = false;
+            caps.copySrc = false;
+            caps.copyDst = false;
+        }
     }
     return caps;
 }
 
+Result<void> ComputeReadbackLayout(u32 width, u32 height, Format format, u32 rowAlignment, u32 offsetAlignment,
+                                   u64 requestedOffset, ReadbackLayout& outLayout) noexcept {
+    outLayout = ReadbackLayout{};
+    if (width == 0u || height == 0u || rowAlignment == 0u || offsetAlignment == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Readback", "readback dimensions and alignments must be nonzero", 0));
+    }
+    const FormatInfo info = GetFormatInfo(format);
+    if (!info.known || info.blockWidth == 0u || info.blockHeight == 0u || info.bytesPerBlock == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.Readback", "unknown readback format", 0));
+    }
+    const u64 blocksX = (static_cast<u64>(width) + info.blockWidth - 1u) / info.blockWidth;
+    const u64 blocksY = (static_cast<u64>(height) + info.blockHeight - 1u) / info.blockHeight;
+    if (blocksX > static_cast<u64>(UINT32_MAX) / info.bytesPerBlock) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "tight row bytes overflow", 0));
+    }
+    const u64 tightRow = blocksX * info.bytesPerBlock;
+    const u64 rowAlign64 = static_cast<u64>(rowAlignment);
+    if (tightRow > static_cast<u64>(UINT32_MAX) - (rowAlign64 - 1u)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "aligned row bytes overflow", 0));
+    }
+    const u64 alignedRow = ((tightRow + rowAlign64 - 1u) / rowAlign64) * rowAlign64;
+    if (alignedRow > static_cast<u64>(UINT32_MAX)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "aligned row bytes exceed u32", 0));
+    }
+    if (blocksY > UINT64_MAX / tightRow || blocksY > UINT64_MAX / alignedRow) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "readback total bytes overflow", 0));
+    }
+    const u64 tightTotal = blocksY * tightRow;
+    const u64 alignedPadded = blocksY * alignedRow;
+    const u64 alignedTotal = blocksY == 1u ? tightRow : ((blocksY - 1u) * alignedRow + tightRow);
+    const u64 offAlign64 = static_cast<u64>(offsetAlignment);
+    if (requestedOffset > UINT64_MAX - (offAlign64 - 1u)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "readback buffer offset overflow", 0));
+    }
+    const u64 alignedOffset = ((requestedOffset + offAlign64 - 1u) / offAlign64) * offAlign64;
+    if (alignedTotal > UINT64_MAX - alignedOffset || alignedPadded > UINT64_MAX - alignedOffset) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::SizeOverflow, "RHI.Readback", "readback required buffer bytes overflow", 0));
+    }
+    outLayout.width = width;
+    outLayout.height = height;
+    outLayout.format = format;
+    outLayout.tightBytesPerRow = static_cast<u32>(tightRow);
+    outLayout.alignedBytesPerRow = static_cast<u32>(alignedRow);
+    outLayout.tightTotalBytes = tightTotal;
+    outLayout.alignedTotalBytes = alignedTotal;
+    outLayout.alignedPaddedBytes = alignedPadded;
+    outLayout.bufferOffset = alignedOffset;
+    outLayout.requiredBufferBytes = alignedOffset + alignedTotal;
+    outLayout.requiredPaddedBufferBytes = alignedOffset + alignedPadded;
+    return Result<void>::Success();
+}
+
 bool IsKnownFormat(Format format) noexcept { return FindEntry(format) != nullptr; }
 bool IsDepthFormat(Format format) noexcept {
-    const FormatEntry* entry = FindEntry(format);
-    return entry != nullptr && entry->info.depth;
+    const PackedFormatEntry* entry = FindEntry(format);
+    return entry != nullptr && (entry->infoFlags & kInfoDepth) != 0u;
 }
 bool IsStencilFormat(Format format) noexcept {
-    const FormatEntry* entry = FindEntry(format);
-    return entry != nullptr && entry->info.stencil;
+    const PackedFormatEntry* entry = FindEntry(format);
+    return entry != nullptr && (entry->infoFlags & kInfoStencil) != 0u;
 }
 bool IsColorFormat(Format format) noexcept {
-    const FormatEntry* entry = FindEntry(format);
-    return entry != nullptr && !entry->info.depth && !entry->info.stencil;
+    const PackedFormatEntry* entry = FindEntry(format);
+    return entry != nullptr && (entry->infoFlags & (kInfoDepth | kInfoStencil)) == 0u;
 }
 bool IsCompressedFormat(Format format) noexcept {
-    const FormatEntry* entry = FindEntry(format);
-    return entry != nullptr && entry->info.compressed;
+    const PackedFormatEntry* entry = FindEntry(format);
+    return entry != nullptr && (entry->infoFlags & kInfoCompressed) != 0u;
 }
 
 } // namespace nova::rhi

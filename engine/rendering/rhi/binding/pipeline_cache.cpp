@@ -4,12 +4,10 @@ namespace nova::rhi {
 
 Result<void> PipelineCache::Initialize(AllocatorContext allocator, IDevice& device) noexcept {
     if (!allocator.IsValid()) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.PipelineCache"),
-                                           StringView("invalid cache allocator"), 0});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.PipelineCache", "invalid cache allocator", 0));
     }
     if (device.GetEpoch() == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.PipelineCache"),
-                                           StringView("invalid device epoch"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.PipelineCache", "invalid device epoch", 1));
     }
     m_device = &device;
     m_epoch = device.GetEpoch();
@@ -18,8 +16,7 @@ Result<void> PipelineCache::Initialize(AllocatorContext allocator, IDevice& devi
     if (!m_entries.Reserve(32)) {
         m_device = nullptr;
         m_entries.Reset();
-        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.PipelineCache"),
-                                           StringView("cache allocation failed"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.PipelineCache", "cache allocation failed", 2));
     }
     m_hits = 0;
     m_misses = 0;
@@ -40,13 +37,11 @@ PipelineKey128 PipelineCache::ComputeKey(const RenderPipelineDesc& desc) noexcep
 Result<RenderPipelineHandle> PipelineCache::GetOrCreate(const RenderPipelineDesc& desc,
                                                         PipelineKey128* outKey) noexcept {
     if (m_device == nullptr || !m_allocator.IsValid()) {
-        return Result<RenderPipelineHandle>::Failure(Error{ErrorCode::InvalidState,
-                                                           StringView("RHI.PipelineCache"),
-                                                           StringView("pipeline cache not initialized"), 0});
+        return Result<RenderPipelineHandle>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.PipelineCache", "pipeline cache not initialized", 0));
     }
     if (m_device->IsLost()) {
         return Result<RenderPipelineHandle>::Failure(
-                Error{ErrorCode::DeviceLost, StringView("RHI.PipelineCache"), StringView("device is lost"), 0});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::DeviceLost, "RHI.PipelineCache", "device is lost", 0));
     }
     const PipelineKey128 key = ComputeKey(desc);
     if (outKey != nullptr) {
@@ -110,7 +105,7 @@ Result<RenderPipelineHandle> PipelineCache::GetOrCreate(const RenderPipelineDesc
     if (!m_entries.Reserve(m_entries.Size() + 1)) {
         (void)m_device->DestroyRenderPipeline(created.Value());
         return Result<RenderPipelineHandle>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.PipelineCache"), StringView("cache entry allocation failed"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.PipelineCache", "cache entry allocation failed", 1));
     }
     Entry entry;
     entry.key = key;

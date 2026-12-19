@@ -40,9 +40,18 @@ constexpr auto kReaderBackend = rhi::BackendType::Null;
     return kReaderBackend == rhi::BackendType::Auto || kReaderBackend == backend;
 }
 
+#if defined(__EMSCRIPTEN__) && defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] __attribute__((noinline)) Error MakeArtifactErrorShipping(ErrorCode code, uint32_t pos = 0) noexcept {
+    return Error{code, StringView{}, StringView{}, pos};
+}
+[[nodiscard]] inline Error MakeArtifactError(ErrorCode code, const char*, uint32_t pos = 0) noexcept {
+    return MakeArtifactErrorShipping(code, pos);
+}
+#else
 [[nodiscard]] Error MakeArtifactError(ErrorCode code, const char* message, uint32_t pos = 0) noexcept {
     return Error{code, StringView("Shader.Artifact"), StringView(message), pos};
 }
+#endif
 
 [[nodiscard]] uint16_t ReadLe16(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u));
@@ -364,7 +373,8 @@ Result<void> ValidatePayloadForTarget(rhi::BackendType targetBackend,
                                       StringView entryPoint) noexcept {
     if (CanRead(rhi::BackendType::Metal) && targetBackend == rhi::BackendType::Metal) {
         if (payloadFormat != ShaderPayloadFormat::MetalLibrary || payload.IsEmpty() ||
-            (stage != rhi::ShaderStage::Vertex && stage != rhi::ShaderStage::Fragment) ||
+            (stage != rhi::ShaderStage::Vertex && stage != rhi::ShaderStage::Fragment &&
+             stage != rhi::ShaderStage::Compute) ||
             entryPoint.IsEmpty() || entryPoint.ContainsEmbeddedNul() || !entryPoint.CheckUtf8().IsValid()) {
             return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid Metal library stage"));
         }
@@ -993,9 +1003,13 @@ Result<void> ShaderArtifactBundle::LoadFromBytes(AllocatorContext allocator,
         art.compiled = HasEntryFlag(flags, ShaderEntryFlags::Compiled);
         art.fixupClipspace = HasEntryFlag(flags, ShaderEntryFlags::FixupClipspace);
         art.flipVertY = HasEntryFlag(flags, ShaderEntryFlags::FlipVertY);
+        if (art.stage == rhi::ShaderStage::Compute &&
+            (art.surfaceKind != ShaderSurfaceKind::Direct || art.fixupClipspace || art.flipVertY)) {
+            return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid compute stage orientation or flags", pos));
+        }
         if (CanRead(rhi::BackendType::D3D12) && art.targetBackend == rhi::BackendType::D3D12 &&
             (art.payloadFormat != ShaderPayloadFormat::Dxil || art.fixupClipspace || art.flipVertY ||
-             (art.stage == rhi::ShaderStage::Fragment && art.surfaceKind != ShaderSurfaceKind::Direct))) {
+             (art.stage != rhi::ShaderStage::Vertex && art.surfaceKind != ShaderSurfaceKind::Direct))) {
             return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, "invalid DXIL stage flags", pos));
         }
         art.samplerSlotCount = ReadLe16(e + 36u);

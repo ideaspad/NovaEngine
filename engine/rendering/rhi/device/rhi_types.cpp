@@ -1,5 +1,9 @@
 #include "device/rhi_types.hpp"
 
+#include <string.h>
+
+#include "memory/capacity.hpp"
+
 namespace nova::rhi {
 
 const char* FeatureName(Feature feature) noexcept {
@@ -46,5 +50,216 @@ u32 AppendFeatureNames(Feature set, const char** outNames, u32 capacity) noexcep
     }
     return count;
 }
+
+AnalyticDualStreamCheckResult CheckAnalyticDualStreamCapabilities(const GraphicsCapabilityReport& report,
+                                                                  const AnalyticDualStreamRequirement& req) noexcept {
+    AnalyticDualStreamCheckResult result{};
+    u32 missing = 0;
+    if (report.textureStages.maxVertexTextureUnits < req.minVertexTextureUnits) {
+        missing |= kMissingVertexTextureUnits;
+    }
+    if (report.textureStages.maxFragmentTextureUnits < req.minFragmentTextureUnits) {
+        missing |= kMissingFragmentTextureUnits;
+    }
+    if (report.textureStages.maxCombinedTextureUnits < req.minCombinedTextureUnits) {
+        missing |= kMissingCombinedTextureUnits;
+    }
+    if (report.vertexInput.maxVertexBuffers < req.minVertexBuffers) {
+        missing |= kMissingVertexBuffers;
+    }
+    if (report.vertexInput.maxVertexAttributes < req.minVertexAttributes) {
+        missing |= kMissingVertexAttributes;
+    }
+    if (report.vertexInput.maxVertexBufferStride < req.minVertexBufferStride) {
+        missing |= kMissingVertexBufferStride;
+    }
+    if (!report.vertexInput.supportsVertexBufferOffset ||
+        report.vertexInput.maxVertexBufferOffset < req.minVertexBufferOffset) {
+        missing |= kMissingVertexBufferOffset;
+    }
+    if (req.requireIntegerVertexAttributes && !report.vertexInput.supportsIntegerAttributes) {
+        missing |= kMissingIntegerVertexAttributes;
+    }
+    if (req.requireInstancedStepRate && !report.vertexInput.supportsInstancedStepRate) {
+        missing |= kMissingInstancedStepRate;
+    }
+    if (req.requireR32FloatSampleable && !report.formats.r32Float) {
+        missing |= kMissingR32FloatSampleable;
+    }
+    if (req.requireRgba8Sampleable && !report.formats.rgba8Unorm) {
+        missing |= kMissingRgba8Sampleable;
+    }
+    result.missingMask = missing;
+    result.supported = (missing == 0u);
+    return result;
+}
+
+bool IsRectCoveredByUnion2D(Span<const Rect2U> regions, Rect2U target) noexcept {
+    if (target.x0 >= target.x1 || target.y0 >= target.y1 || regions.Size() == 0u) {
+        return false;
+    }
+    // Fast path: a single region completely covers target.
+    for (size_t i = 0; i < regions.Size(); ++i) {
+        const Rect2U& r = regions[i];
+        if (r.x0 <= target.x0 && r.y0 <= target.y0 && r.x1 >= target.x1 && r.y1 >= target.y1) {
+            return true;
+        }
+    }
+
+    // Collect clipped Y boundaries (up to 128 unique Y coords on stack).
+    constexpr size_t kMaxCoords = 128u;
+    u32 ys[kMaxCoords]{};
+    size_t yCount = 0;
+    auto pushY = [&](u32 y) noexcept -> bool {
+        for (size_t k = 0; k < yCount; ++k) {
+            if (ys[k] == y) {
+                return true;
+            }
+        }
+        if (yCount >= kMaxCoords) {
+            return false;
+        }
+        size_t pos = yCount++;
+        while (pos > 0u && ys[pos - 1u] > y) {
+            ys[pos] = ys[pos - 1u];
+            --pos;
+        }
+        ys[pos] = y;
+        return true;
+    };
+
+    if (!pushY(target.y0) || !pushY(target.y1)) {
+        return false;
+    }
+    for (size_t i = 0; i < regions.Size(); ++i) {
+        const Rect2U& r = regions[i];
+        if (r.x0 >= r.x1 || r.y0 >= r.y1 || r.x1 <= target.x0 || r.x0 >= target.x1 || r.y1 <= target.y0 ||
+            r.y0 >= target.y1) {
+            continue;
+        }
+        if (!pushY(r.y0 < target.y0 ? target.y0 : r.y0) || !pushY(r.y1 > target.y1 ? target.y1 : r.y1)) {
+            return false;
+        }
+    }
+
+    for (size_t s = 0; s + 1u < yCount; ++s) {
+        const u32 yA = ys[s];
+        const u32 yB = ys[s + 1u];
+        u32 coveredX = target.x0;
+        bool advanced = true;
+        while (coveredX < target.x1 && advanced) {
+            advanced = false;
+            for (size_t i = 0; i < regions.Size(); ++i) {
+                const Rect2U& r = regions[i];
+                if (r.y0 <= yA && r.y1 >= yB && r.x0 <= coveredX && r.x1 > coveredX) {
+                    coveredX = r.x1 > target.x1 ? target.x1 : r.x1;
+                    advanced = true;
+                }
+            }
+        }
+        if (coveredX < target.x1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Error MakeRhiShippingError(ErrorCode code, u32 position) noexcept {
+    return Error{code, StringView(), StringView(), position};
+}
+
+namespace detail {
+
+void RawPodVec::Reset(size_t elemSize, size_t alignment) noexcept {
+    if (m_data != nullptr) {
+        size_t bytes = 0;
+        if (m_allocator.IsValid() && CheckByteSize(m_capacity, elemSize, bytes)) {
+            (void)m_allocator.DeallocateRaw(m_data, bytes, alignment);
+        }
+    }
+    m_data = nullptr;
+    m_size = 0;
+    m_capacity = 0;
+}
+
+bool RawPodVec::Reserve(size_t newCapacity, size_t elemSize, size_t alignment) noexcept {
+    if (newCapacity <= m_capacity) {
+        return true;
+    }
+    if (newCapacity > UINT32_MAX || !m_allocator.IsValid()) {
+        return false;
+    }
+    size_t newBytes = 0;
+    if (!CheckByteSize(newCapacity, elemSize, newBytes)) {
+        return false;
+    }
+    void* raw = m_allocator.AllocateRaw(newBytes, alignment);
+    if (raw == nullptr) {
+        return false;
+    }
+    if (m_size != 0u && m_data != nullptr) {
+        memcpy(raw, m_data, m_size * elemSize);
+    }
+    if (m_data != nullptr) {
+        size_t oldBytes = 0;
+        if (CheckByteSize(m_capacity, elemSize, oldBytes)) {
+            (void)m_allocator.DeallocateRaw(m_data, oldBytes, alignment);
+        }
+    }
+    m_data = raw;
+    m_capacity = newCapacity;
+    return true;
+}
+
+bool RawPodVec::TryPushBack(const void* elem, size_t elemSize) noexcept {
+    if (m_size >= m_capacity || m_data == nullptr || elem == nullptr) {
+        return false;
+    }
+    memcpy(static_cast<u8*>(m_data) + m_size * elemSize, elem, elemSize);
+    ++m_size;
+    return true;
+}
+
+bool RawPodVec::AssignCopy(const void* source, size_t count, size_t elemSize, size_t alignment) noexcept {
+    m_size = 0;
+    if (count == 0u) {
+        return true;
+    }
+    if (source == nullptr) {
+        return false;
+    }
+    if (count > m_capacity) {
+        size_t targetCap = count;
+        if (m_capacity > 0u) {
+            targetCap = m_capacity;
+            while (targetCap < count) {
+                if (targetCap > (static_cast<size_t>(-1) / 2u)) {
+                    targetCap = count;
+                    break;
+                }
+                targetCap *= 2u;
+            }
+        }
+        if (!Reserve(targetCap, elemSize, alignment)) {
+            return false;
+        }
+    }
+    memcpy(m_data, source, count * elemSize);
+    m_size = count;
+    return true;
+}
+
+void RawPodVec::MoveFrom(RawPodVec& other, size_t elemSize, size_t alignment) noexcept {
+    Reset(elemSize, alignment);
+    m_allocator = other.m_allocator;
+    m_data = other.m_data;
+    m_size = other.m_size;
+    m_capacity = other.m_capacity;
+    other.m_data = nullptr;
+    other.m_size = 0;
+    other.m_capacity = 0;
+}
+
+} // namespace detail
 
 } // namespace nova::rhi

@@ -1,0 +1,39 @@
+{
+  "schema": 2,
+  "assetGuid": "ab00000000000004",
+  "clock": "visual",
+  "stepHz": 120,
+  "seed": 424242,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 40,
+      "space": "world",
+      "maxParticles": 1,
+      "bursts": [
+        {
+          "time": 0,
+          "count": 1
+        }
+      ],
+      "lifetime": 0.5,
+      "velocity": [120, 0],
+      "outputs": [
+        {
+          "kind": "trail",
+          "order": 1,
+          "material": "ab00000000000102",
+          "texture": "ab00000000000204",
+          "history": {
+            "capacity": 32,
+            "spacing": 1,
+            "lifetime": 0.125,
+            "width": 2,
+            "keepTail": true
+          }
+        }
+      ]
+    }
+  ]
+}

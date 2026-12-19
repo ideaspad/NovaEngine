@@ -15,11 +15,18 @@ struct RenderTargetDesc {
     bool hasDepth = true;
     rhi::Format depthFormat = rhi::Format::D32Float;
     rhi::u32 sampleCount = 1;
+    // Optional explicit usages & stencil view (TextureUsage::None uses default target usages).
+    rhi::TextureUsage colorUsage = rhi::TextureUsage::None;
+    rhi::TextureUsage depthUsage = rhi::TextureUsage::None;
+    rhi::TextureAspect depthViewAspect = rhi::TextureAspect::Depth;
+    bool hasStencilView = false;
 
     [[nodiscard]] bool operator==(const RenderTargetDesc& other) const noexcept {
         return extent.width == other.extent.width && extent.height == other.extent.height &&
                colorFormat == other.colorFormat && hasDepth == other.hasDepth &&
-               (!hasDepth || depthFormat == other.depthFormat) && sampleCount == other.sampleCount;
+               (!hasDepth || (depthFormat == other.depthFormat && depthUsage == other.depthUsage &&
+                              depthViewAspect == other.depthViewAspect && hasStencilView == other.hasStencilView)) &&
+               sampleCount == other.sampleCount && colorUsage == other.colorUsage;
     }
     [[nodiscard]] bool operator!=(const RenderTargetDesc& other) const noexcept { return !(*this == other); }
 };
@@ -98,14 +105,18 @@ public:
 
     [[nodiscard]] bool IsValid() const noexcept { return m_color.IsValid() && m_colorView.IsValid(); }
     [[nodiscard]] bool HasDepth() const noexcept { return m_hasDepth; }
+    [[nodiscard]] bool HasStencilView() const noexcept { return m_stencilView.IsValid(); }
     [[nodiscard]] rhi::Extent2D Extent() const noexcept { return m_extent; }
     [[nodiscard]] rhi::Format ColorFormat() const noexcept { return m_colorFormat; }
     [[nodiscard]] rhi::Format DepthFormat() const noexcept { return m_depthFormat; }
     [[nodiscard]] rhi::u32 SampleCount() const noexcept { return m_sampleCount; }
+    [[nodiscard]] rhi::TextureUsage ColorUsage() const noexcept { return m_colorUsage; }
+    [[nodiscard]] rhi::TextureUsage DepthUsage() const noexcept { return m_depthUsage; }
     [[nodiscard]] rhi::TextureHandle ColorTexture() const noexcept { return m_color; }
     [[nodiscard]] rhi::TextureViewHandle ColorView() const noexcept { return m_colorView; }
     [[nodiscard]] rhi::TextureHandle DepthTexture() const noexcept { return m_depth; }
     [[nodiscard]] rhi::TextureViewHandle DepthView() const noexcept { return m_depthView; }
+    [[nodiscard]] rhi::TextureViewHandle StencilView() const noexcept { return m_stencilView; }
     [[nodiscard]] rhi::u64 Generation() const noexcept { return m_generation; }
     [[nodiscard]] rhi::u64 EstimatedBytes() const noexcept;
 
@@ -116,9 +127,12 @@ private:
     rhi::TextureHandle m_depth{};
     rhi::TextureViewHandle m_colorView{};
     rhi::TextureViewHandle m_depthView{};
+    rhi::TextureViewHandle m_stencilView{};
     rhi::Extent2D m_extent{0, 0};
     rhi::Format m_colorFormat = rhi::Format::Undefined;
     rhi::Format m_depthFormat = rhi::Format::Undefined;
+    rhi::TextureUsage m_colorUsage = rhi::TextureUsage::None;
+    rhi::TextureUsage m_depthUsage = rhi::TextureUsage::None;
     rhi::u32 m_sampleCount = 1;
     rhi::u64 m_generation = 0;
     bool m_hasDepth = false;

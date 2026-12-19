@@ -75,15 +75,16 @@ class TargetSpec:
     nvsh_backend: str
     payload_format: str
     is_essl: bool
+    supports_compute: bool = False
 
 
 # Authoritative 5-target table from docs/architecture/SHADER_PACKAGE.md §1 & ADR-0026.
 TARGET_SPECS: dict[tuple[str, str], TargetSpec] = {
-    ("web", "WebGL2"): TargetSpec("web", "WebGL2", 1, "WebGL2", "GlslEs300", True),
-    ("android", "GLES3"): TargetSpec("android", "GLES3", 1, "WebGL2", "GlslEs300", True),
-    ("android", "Vulkan"): TargetSpec("android", "Vulkan", 1, "Vulkan", "Spirv13", False),
-    ("windows", "D3D12"): TargetSpec("windows", "D3D12", 1, "D3D12", "Dxil", False),
-    ("ios", "Metal"): TargetSpec("ios", "Metal", 2, "Metal", "MetalLib", False),
+    ("web", "WebGL2"): TargetSpec("web", "WebGL2", 1, "WebGL2", "GlslEs300", True, False),
+    ("android", "GLES3"): TargetSpec("android", "GLES3", 1, "WebGL2", "GlslEs300", True, False),
+    ("android", "Vulkan"): TargetSpec("android", "Vulkan", 1, "Vulkan", "Spirv13", False, True),
+    ("windows", "D3D12"): TargetSpec("windows", "D3D12", 1, "D3D12", "Dxil", False, True),
+    ("ios", "Metal"): TargetSpec("ios", "Metal", 2, "Metal", "MetalLib", False, True),
 }
 
 
@@ -784,6 +785,10 @@ def build_nvsh_entry_from_stage(
         raise ShaderError("shader_target", f"({target}, {backend_type}) requires NVSH v{spec.nvsh_version}, not v1")
     stage = stage_record["stage"]
     orient = stage_record["outputOrientation"]
+    if stage == "compute" and not spec.supports_compute:
+        raise ShaderError("shader_target", f"compute stage is not supported on ({target}, {backend_type})")
+    if stage != "vertex" and orient != "Direct":
+        raise ShaderError("shader_stage", f"{stage} stage requires Direct outputOrientation, got {orient!r}")
     refl = stage_record["reflection"]
     layout = refl["layout"]
     blocks = refl["blocks"]

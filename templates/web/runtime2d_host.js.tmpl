@@ -1911,11 +1911,50 @@ async function prepareRuntime2D({
   }
 
   const statusEl = document.getElementById('nova-status');
-  function setStatusBanner(reason, message, visible) {
+  let retryButton = null;
+  let reloadButton = null;
+  let retryKey = '';
+  let deviceRebuildPending = false;
+  let firstFrameRedrawFailed = false;
+  let recoveryAttemptCount = 0;
+  let consecutiveRecoveryFailures = 0;
+  let lastRecoveryError = '';
+  const PERSISTENT_RECOVERY_FAILURE_THRESHOLD = 2;
+
+  function resetRecoveryCounters() {
+    recoveryAttemptCount = 0;
+    consecutiveRecoveryFailures = 0;
+    lastRecoveryError = '';
+    firstFrameRedrawFailed = false;
+  }
+
+  function clearRecoveryControls() {
+    if (retryButton) {
+      retryButton.onclick = null;
+      retryButton.remove();
+      retryButton = null;
+    }
+    if (reloadButton) {
+      reloadButton.onclick = null;
+      reloadButton.remove();
+      reloadButton = null;
+    }
+  }
+
+  function setStatusBanner(reason, message, visible, datasetExtras = null) {
+    clearRecoveryControls();
     if (!statusEl) return;
+    delete statusEl.dataset.recoveryAttempts;
+    delete statusEl.dataset.recoveryFailures;
+    delete statusEl.dataset.recoveryPersistent;
     statusEl.dataset.reason = reason;
     if (typeof message === 'string') {
       statusEl.textContent = message;
+    }
+    if (datasetExtras && typeof datasetExtras === 'object') {
+      for (const [k, v] of Object.entries(datasetExtras)) {
+        statusEl.dataset[k] = String(v);
+      }
     }
     statusEl.hidden = !visible;
   }
@@ -1968,6 +2007,7 @@ async function prepareRuntime2D({
     if (awaitingFirstFrame) {
       awaitingFirstFrame = false;
       lastRafMs = null;
+      resetRecoveryCounters();
       setStatusBanner('playing', '', false);
     }
     return 1;
@@ -2499,7 +2539,13 @@ async function prepareRuntime2D({
     if (awaitingFirstFrame) {
       // Recovery/startup first-frame gate: redraw committed state via RenderFrame (NEVER AdvanceFrame)
       // until result === 1 on unchanged (deviceGeneration, surfaceVersion) before releasing input.
-      if (redrawCommittedFrame() === 2) ++gpuBackpressureFrames;
+      if (!firstFrameRedrawFailed) {
+        const redrawCode = redrawCommittedFrame();
+        if (redrawCode === 2) ++gpuBackpressureFrames;
+        else if (redrawCode === 0) {
+          handleFirstFrameRedrawFailure(mod.UTF8ToString(mod._nova_r2d_last_error()) || 'first_frame_render_failed');
+        }
+      }
       rafId = requestAnimationFrame(rafTick);
       return;
     }
@@ -2841,6 +2887,17 @@ async function prepareRuntime2D({
   }, lopts);
 
   window.addEventListener('keydown', ev => {
+    // Native activation can detach the button before keyup. Keep that key out of gameplay.
+    const isRecoveryControl = (retryButton && ev.target === retryButton) || (reloadButton && ev.target === reloadButton);
+    if (isRecoveryControl && (ev.code === 'Enter' || ev.code === 'Space' || ev.code === 'NumpadEnter')) {
+      retryKey = ev.code;
+      if (ev.repeat) ev.preventDefault();
+      return;
+    }
+    if (retryKey && ev.code === retryKey && ev.repeat) {
+      ev.preventDefault();
+      return;
+    }
     if (inputBlocked() || ev.isComposing || ev.keyCode === 229) return;
     const code = resolveKeyCode(ev);
     if (!code) return;
@@ -2852,6 +2909,10 @@ async function prepareRuntime2D({
   }, lopts);
 
   window.addEventListener('keyup', ev => {
+    if (retryKey && ev.code === retryKey) {
+      retryKey = '';
+      return;
+    }
     const code = resolveKeyCode(ev);
     if (!code) return;
     feedKey(code, false, false, undefined, resolveKeyModifiers(ev));
@@ -2867,6 +2928,7 @@ async function prepareRuntime2D({
     if (isBlocked) {
       lastRafMs = null;
       if (!wasBlocked) {
+        retryKey = '';
         pressedKeys.clear();
         cancelAllPointers(hostUs);
       }
@@ -2911,14 +2973,91 @@ async function prepareRuntime2D({
 
   // WebGL2 context loss & restoration listeners (WIRE-04 / REC-13 / RUNTIME_INTEGRATION.md).
   // Input remains blocked across loss, rebuild, and until a complete first frame redraw returns 1!
-  let deviceRebuildPending = false;
+  // A failed rebuild leaves GL live. Only the current button (or host retryContextRecovery)
+  // can request another attempt. No reload, second restore event or test API is needed.
+  function offerDeviceRetry({ mode = 'rebuild', allowReload = false } = {}) {
+    if (!statusEl || listeners.signal.aborted) return;
+    const button = document.createElement('button');
+    retryButton = button;
+    button.type = 'button';
+    button.id = 'nova-retry';
+    button.textContent = 'Retry graphics recovery';
+    // The status overlay itself ignores pointers so gameplay remains accessible.
+    button.style.pointerEvents = 'auto';
+    button.style.minHeight = '44px';
+    button.style.marginInlineEnd = '8px';
+    button.onclick = () => {
+      if (button !== retryButton || button.disabled || listeners.signal.aborted ||
+          !capturedGl || capturedGl.isContextLost()) return;
+      if (mode === 'rebuild') {
+        if (!deviceRebuildPending) return;
+        button.disabled = true;
+        rebuildDevice();
+      } else if (mode === 'redraw') {
+        if (!firstFrameRedrawFailed || contextLost) return;
+        button.disabled = true;
+        retryFirstFrameOnly();
+      }
+    };
+    statusEl.prepend(button);
+    if (allowReload && typeof statusEl.append === 'function') {
+      const reloadBtn = document.createElement('button');
+      reloadButton = reloadBtn;
+      reloadBtn.type = 'button';
+      reloadBtn.id = 'nova-reload';
+      reloadBtn.textContent = 'Reload page';
+      reloadBtn.style.pointerEvents = 'auto';
+      reloadBtn.style.minHeight = '44px';
+      reloadBtn.style.marginInlineStart = '8px';
+      reloadBtn.onclick = () => {
+        if (reloadBtn !== reloadButton || reloadBtn.disabled || listeners.signal.aborted) return;
+        reloadBtn.disabled = true;
+        globalThis.location?.reload?.();
+      };
+      statusEl.append(reloadBtn);
+    }
+    button.focus({ preventScroll: true });
+  }
+
+  function handleFirstFrameRedrawFailure(errDetail) {
+    firstFrameRedrawFailed = true;
+    ++consecutiveRecoveryFailures;
+    lastRecoveryError = errDetail || 'first_frame_render_failed';
+    const persistent = consecutiveRecoveryFailures >= PERSISTENT_RECOVERY_FAILURE_THRESHOLD;
+    const msg = persistent
+      ? `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Persistent Redraw Failure (attempt ${consecutiveRecoveryFailures}: ${lastRecoveryError}). Retry graphics recovery or reload the page.`
+      : `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Redraw Failed (attempt ${consecutiveRecoveryFailures}: ${lastRecoveryError})`;
+    setStatusBanner('context_redraw_failed', msg, true, {
+      recoveryAttempts: recoveryAttemptCount,
+      recoveryFailures: consecutiveRecoveryFailures,
+      recoveryPersistent: persistent,
+    });
+    if (persistent) {
+      void crashStore.recordConfirmedError(
+        sessionParts.decimal, 'webgl_context_lost', 'persistent_redraw_failed:' + lastRecoveryError
+      );
+    }
+    offerDeviceRetry({ mode: 'redraw', allowReload: persistent });
+  }
+
+  listeners.signal.addEventListener('abort', () => {
+    retryKey = '';
+    if (retryButton || reloadButton) setStatusBanner('stopped', '', false);
+    deviceRebuildPending = false;
+    resetRecoveryCounters();
+    for (const resolve of pendingLostResolvers.splice(0)) resolve({ ok: false, reason: 'shutdown' });
+    for (const resolve of pendingRestoredResolvers.splice(0)) resolve({ ok: false, reason: 'shutdown' });
+  }, { once: true });
   function handleContextLost(ev) {
     if (ev && typeof ev.preventDefault === 'function') {
       ev.preventDefault();
     }
+    if (listeners.signal.aborted || (contextLost && !deviceRebuildPending)) return;
+    retryKey = '';
     pressedKeys.clear();
     cancelAllPointers();
     deviceRebuildPending = false;
+    resetRecoveryCounters();
     contextLost = true;
     awaitingFirstFrame = true;
     lastRafMs = null;
@@ -2931,6 +3070,10 @@ async function prepareRuntime2D({
       // Defer Promise resolution to a macrotask so dispatchEvent('webglcontextlost')
       // returns to Chromium/Blink first and sets restore_allowed_ from ev.preventDefault().
       setTimeout(() => {
+        if (listeners.signal.aborted) {
+          for (const resolve of resolvers) resolve({ ok: false, reason: 'shutdown' });
+          return;
+        }
         const latestSnap = getSnapshot();
         for (const resolve of resolvers) {
           resolve({ ok: true, event: 'webglcontextlost', snapshot: latestSnap });
@@ -2942,6 +3085,8 @@ async function prepareRuntime2D({
   function rebuildDevice() {
     lastRafMs = null;
     awaitingFirstFrame = true;
+    firstFrameRedrawFailed = false;
+    ++recoveryAttemptCount;
     // Rebind the engine-owned package copied by init, never freed JS staging pointers.
     const restoredOk = Boolean(mod._nova_r2d_context_restored());
     deviceRebuildPending = !restoredOk;
@@ -2950,6 +3095,10 @@ async function prepareRuntime2D({
     let firstFrameDrawn = false;
     if (restoredOk) {
       contextLost = false;
+      const restoreFocus = (retryButton && document.activeElement === retryButton) ||
+        (reloadButton && document.activeElement === reloadButton);
+      setStatusBanner('context_redrawing', 'WebGL2 · Redrawing…', true);
+      if (restoreFocus) glCanvas.focus?.({ preventScroll: true });
       // Redraw complete first frame via RenderFrame (NEVER AdvanceFrame) BEFORE releasing input,
       // regardless of whether rAF loop is running or stopped!
       const renderCode = redrawCommittedFrame();
@@ -2962,24 +3111,47 @@ async function prepareRuntime2D({
         errDetail = 'first_frame_no_output';
       } else {
         errDetail = mod.UTF8ToString(mod._nova_r2d_last_error()) || 'first_frame_render_failed';
+        handleFirstFrameRedrawFailure(errDetail);
       }
       snap = getSnapshot();
       onNovaLifecycle('context_restored');
     } else {
-      errDetail = mod.UTF8ToString(mod._nova_r2d_last_error());
+      ++consecutiveRecoveryFailures;
+      errDetail = mod.UTF8ToString(mod._nova_r2d_last_error()) || 'device rebuild failed';
+      lastRecoveryError = errDetail;
+      const persistent = consecutiveRecoveryFailures >= PERSISTENT_RECOVERY_FAILURE_THRESHOLD;
+      const msg = persistent
+        ? `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Persistent Restore Failure (attempt ${consecutiveRecoveryFailures}: ${errDetail}). Retry graphics recovery or reload the page.`
+        : `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Restore Failed (attempt ${consecutiveRecoveryFailures}: ${errDetail})`;
       snap = getSnapshot();
-      setStatusBanner('context_restore_failed', `${NOVA_WEB_HOST_CONFIG.projectName} · WebGL2 · Restore Failed (${errDetail})`, true);
+      setStatusBanner('context_restore_failed', msg, true, {
+        recoveryAttempts: recoveryAttemptCount,
+        recoveryFailures: consecutiveRecoveryFailures,
+        recoveryPersistent: persistent,
+      });
+      if (persistent) {
+        void crashStore.recordConfirmedError(
+          sessionParts.decimal, 'webgl_context_lost', 'persistent_restore_failed:' + errDetail
+        );
+      }
+      offerDeviceRetry({ mode: 'rebuild', allowReload: persistent });
     }
     return {
       ok: restoredOk && firstFrameDrawn && !errDetail,
       firstFrameDrawn,
       awaitingFirstFrame,
+      recoveryAttemptCount,
+      consecutiveRecoveryFailures,
+      persistentFailure: consecutiveRecoveryFailures >= PERSISTENT_RECOVERY_FAILURE_THRESHOLD,
       lastError: errDetail,
       snapshot: snap || getSnapshot(),
     };
   }
 
   function handleContextRestored() {
+    // Ignore duplicates after both success and failure, including a late event
+    // during loss of a newer context.
+    if (listeners.signal.aborted || !contextLost || deviceRebuildPending || capturedGl?.isContextLost()) return;
     const result = rebuildDevice();
     const resolvers = pendingRestoredResolvers;
     pendingRestoredResolvers = [];
@@ -3035,6 +3207,14 @@ async function prepareRuntime2D({
   }
 
   function retryFirstFrameOnly() {
+    ++recoveryAttemptCount;
+    firstFrameRedrawFailed = false;
+    const restoreFocus = (retryButton && document.activeElement === retryButton) ||
+      (reloadButton && document.activeElement === reloadButton);
+    if (retryButton || reloadButton) {
+      setStatusBanner('context_redrawing', 'WebGL2 · Redrawing…', true);
+      if (restoreFocus) glCanvas.focus?.({ preventScroll: true });
+    }
     const renderCode = redrawCommittedFrame();
     let firstFrameDrawn = false;
     let errDetail = '';
@@ -3047,12 +3227,66 @@ async function prepareRuntime2D({
       errDetail = 'first_frame_no_output';
     } else {
       errDetail = mod.UTF8ToString(mod._nova_r2d_last_error()) || 'first_frame_render_failed';
+      handleFirstFrameRedrawFailure(errDetail);
     }
     return {
       ok: firstFrameDrawn && !errDetail,
       firstFrameDrawn,
       awaitingFirstFrame,
+      recoveryAttemptCount,
+      consecutiveRecoveryFailures,
+      persistentFailure: consecutiveRecoveryFailures >= PERSISTENT_RECOVERY_FAILURE_THRESHOLD,
       lastError: errDetail,
+      snapshot: getSnapshot(),
+    };
+  }
+
+  function retryContextRecovery() {
+    if (listeners.signal.aborted) {
+      return {
+        ok: false,
+        reason: 'shutdown',
+        firstFrameDrawn: false,
+        awaitingFirstFrame,
+        lastError: 'shutdown',
+        snapshot: null,
+      };
+    }
+    if (capturedGl && capturedGl.isContextLost()) {
+      return {
+        ok: false,
+        reason: 'context_still_lost',
+        firstFrameDrawn: false,
+        awaitingFirstFrame,
+        lastError: 'context_still_lost',
+        snapshot: getSnapshot(),
+      };
+    }
+    if (deviceRebuildPending) {
+      return rebuildDevice();
+    }
+    if (awaitingFirstFrame && !contextLost) {
+      return retryFirstFrameOnly();
+    }
+    if (contextLost) {
+      return {
+        ok: false,
+        reason: 'context_still_lost',
+        firstFrameDrawn: false,
+        awaitingFirstFrame,
+        lastError: 'context_still_lost',
+        snapshot: getSnapshot(),
+      };
+    }
+    return {
+      ok: true,
+      alreadyRecovered: true,
+      firstFrameDrawn: true,
+      awaitingFirstFrame: false,
+      recoveryAttemptCount,
+      consecutiveRecoveryFailures,
+      persistentFailure: false,
+      lastError: '',
       snapshot: getSnapshot(),
     };
   }
@@ -3113,6 +3347,14 @@ async function prepareRuntime2D({
       deviceGeneration: Number(gl.deviceGeneration || 0),
       rejectedLostSubmits: Number(gl.rejectedLostSubmits || 0),
       hasLoseContextExtension: Boolean(loseContextExt || ensureLoseContextExtension()),
+      deviceRebuildPending: Boolean(deviceRebuildPending),
+      firstFrameRedrawFailed: Boolean(firstFrameRedrawFailed),
+      awaitingFirstFrame: Boolean(awaitingFirstFrame),
+      recoveryAttemptCount,
+      consecutiveRecoveryFailures,
+      persistentFailure: consecutiveRecoveryFailures >= PERSISTENT_RECOVERY_FAILURE_THRESHOLD,
+      lastRecoveryError,
+      retryAvailable: Boolean(retryButton && !retryButton.disabled && (deviceRebuildPending || firstFrameRedrawFailed)),
     };
   }
 
@@ -3180,6 +3422,7 @@ async function prepareRuntime2D({
     closeUiWindow,
     triggerContextLoss,
     triggerContextRestore,
+    retryContextRecovery,
     contextRecoveryState,
     updateSurface,
     resize(w, h, nextDpr = 1.0) {

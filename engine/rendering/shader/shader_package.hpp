@@ -19,12 +19,15 @@
 namespace nova::shader {
 
 inline constexpr uint32_t kShaderPackageSchemaVersion = 2u;
+inline constexpr uint32_t kShaderPackageUnifiedSchemaVersion = 3u;
 inline constexpr uint32_t kShaderPackageEngineCacheVersion = 1u;
 inline constexpr size_t kMaxShaderPackageBytes = 4u * 1024u * 1024u;
 inline constexpr size_t kMaxShaderPackageTableItems = 4096u;
 inline constexpr uint32_t kMaxVertexInputLocations = 16u;
 inline constexpr uint32_t kMaxDescriptorGroups = 4u;
 inline constexpr uint32_t kMaxDescriptorBindings = 16u;
+inline constexpr uint32_t kMaxComputeWorkgroupThreads = 1024u;
+inline constexpr uint32_t kMaxComputeSharedMemoryBytes = 65536u;
 
 // Shared diagnostic codes ordered strictly by SHADER_PACKAGE.md §5.
 enum class ShaderPackageErrorCode : uint8_t {
@@ -119,7 +122,76 @@ enum class ReflectionResourceKind : uint8_t {
     Buffer = 0,
     Texture = 1,
     Sampler = 2,
+    StorageBufferRead = 3,
+    StorageBufferReadWrite = 4,
+    StorageTextureRead = 5,
+    StorageTextureReadWrite = 6,
 };
+
+enum class ResourceAccess : uint8_t {
+    ReadOnly = 0,
+    ReadWrite = 1,
+};
+
+[[nodiscard]] constexpr bool IsStorageResourceKind(ReflectionResourceKind kind) noexcept {
+    return kind == ReflectionResourceKind::StorageBufferRead ||
+           kind == ReflectionResourceKind::StorageBufferReadWrite ||
+           kind == ReflectionResourceKind::StorageTextureRead ||
+           kind == ReflectionResourceKind::StorageTextureReadWrite;
+}
+
+[[nodiscard]] constexpr bool IsBufferResourceKind(ReflectionResourceKind kind) noexcept {
+    return kind == ReflectionResourceKind::Buffer ||
+           kind == ReflectionResourceKind::StorageBufferRead ||
+           kind == ReflectionResourceKind::StorageBufferReadWrite;
+}
+
+[[nodiscard]] constexpr bool IsTextureResourceKind(ReflectionResourceKind kind) noexcept {
+    return kind == ReflectionResourceKind::Texture ||
+           kind == ReflectionResourceKind::StorageTextureRead ||
+           kind == ReflectionResourceKind::StorageTextureReadWrite;
+}
+
+[[nodiscard]] constexpr bool IsWritableResourceKind(ReflectionResourceKind kind) noexcept {
+    return kind == ReflectionResourceKind::StorageBufferReadWrite ||
+           kind == ReflectionResourceKind::StorageTextureReadWrite;
+}
+
+[[nodiscard]] constexpr ResourceAccess ResourceAccessForKind(ReflectionResourceKind kind) noexcept {
+    return IsWritableResourceKind(kind) ? ResourceAccess::ReadWrite : ResourceAccess::ReadOnly;
+}
+
+[[nodiscard]] constexpr uint32_t MetalWireKindForResource(ReflectionResourceKind kind) noexcept {
+    if (IsBufferResourceKind(kind)) return 1u;
+    if (IsTextureResourceKind(kind)) return 2u;
+    return 3u;
+}
+
+enum class ComputeDrawMode : uint8_t {
+    DirectInstanced = 0,
+    IndirectIndexed = 1,
+};
+
+[[nodiscard]] inline const char* ComputeDrawModeName(ComputeDrawMode mode) noexcept {
+    return mode == ComputeDrawMode::IndirectIndexed ? "IndirectIndexed" : "DirectInstanced";
+}
+
+enum class ComputeCapabilityBits : uint32_t {
+    None = 0u,
+    Compute = 1u << 0,
+    StorageBuffer = 1u << 1,
+    StorageTexture = 1u << 2,
+    IndirectIndexed = 1u << 3,
+    Subgroup = 1u << 4,
+};
+
+[[nodiscard]] constexpr ComputeCapabilityBits operator|(ComputeCapabilityBits a, ComputeCapabilityBits b) noexcept {
+    return static_cast<ComputeCapabilityBits>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+[[nodiscard]] constexpr bool HasComputeCapability(ComputeCapabilityBits set, ComputeCapabilityBits bit) noexcept {
+    return (static_cast<uint32_t>(set) & static_cast<uint32_t>(bit)) != 0u;
+}
 
 enum class PackageVertexFormat : uint8_t {
     Float32 = 0,
@@ -423,6 +495,33 @@ struct PipelineUseV2 {
     uint32_t pipelineIndex = 0;
 };
 
+struct ComputePipelineRecord {
+    String computePipelineKey;
+    String csKey;
+    uint32_t csIndex = 0;
+    uint32_t workgroupSize[3] = {0u, 0u, 0u};
+    uint32_t sharedMemoryBytes = 0;
+    ComputeCapabilityBits requiredCapabilities = ComputeCapabilityBits::None;
+    Array<String> requiredCapabilityNames;
+    Array<ProgramResourceEntry> layout;
+    ProgramMapping mapping;
+    Digest32 mappingSha256{};
+    Digest32 outputLayoutSha256{};
+};
+
+struct ComputeUseRecord {
+    PipelineUseSource source = PipelineUseSource::Builtin;
+    String materialId;
+    String passId;
+    String sceneId;
+    WarmupTier tier = WarmupTier::Bootstrap;
+    ComputeDrawMode drawMode = ComputeDrawMode::DirectInstanced;
+    String pairedGraphicsPipelineKey;
+    uint32_t pairedGraphicsPipelineIndex = UINT32_MAX;
+    String computePipelineKey;
+    uint32_t computePipelineIndex = 0;
+};
+
 // Pure canonical JSON serialization & SHA-256 helper matching SHADER_PACKAGE.md §1/§3/§6.
 [[nodiscard]] Result<void> SerializeProgramMappingCanonical(AllocatorContext allocator,
                                                             const ProgramMapping& mapping,
@@ -480,6 +579,36 @@ public:
             ShaderPackageDiagnostic* outDiag = nullptr,
             const AttachmentSelectionFilter* attachmentFilter = nullptr) const noexcept;
 
+    // Select candidate compute use indices matching (source, materialId, passId, sceneId, drawMode)
+    // while checking device features, workgroup limits, storage binding sizes, and indirect capability.
+    [[nodiscard]] Result<size_t> SelectLegalComputeCandidatesForUse(
+            AllocatorContext allocator,
+            PipelineUseSource source,
+            StringView materialId,
+            StringView passId,
+            StringView sceneId,
+            ComputeDrawMode drawMode,
+            const rhi::Limits& deviceLimits,
+            rhi::Feature deviceFeatures,
+            bool supportsDrawIndexedIndirect,
+            Array<uint32_t>& outCandidateComputeUseIndices,
+            ShaderPackageDiagnostic* outDiag = nullptr) const noexcept;
+
+    // Collect all declared project shaderPasses uses (optional sceneId filter when non-empty) for TD-019.
+    [[nodiscard]] Result<size_t> CollectProjectUses(
+            AllocatorContext allocator,
+            StringView sceneId,
+            Array<uint32_t>& outUseIndices) const noexcept;
+
+    // Exact lookup of a graphics use matching (source, materialId, passId, orientation, slotCountK[, sceneId]).
+    [[nodiscard]] const PipelineUseV2* FindUse(
+            PipelineUseSource source,
+            StringView materialId,
+            StringView passId,
+            ShaderSurfaceKind orientation,
+            uint32_t slotCountK,
+            StringView sceneId = {}) const noexcept;
+
     // Convert a validated pipeline entry into G02's versioned neutral rhi::PipelineProgramDesc
     // and rhi::VertexAttribute array ready for RenderPipelineDesc.
     [[nodiscard]] Result<void> BuildRhiPipelineProgramDesc(
@@ -514,6 +643,18 @@ public:
     [[nodiscard]] size_t UseCount() const noexcept { return m_uses.Size(); }
     [[nodiscard]] const PipelineUseV2* Use(size_t index) const noexcept { return m_uses.TryGet(index); }
 
+    [[nodiscard]] size_t ComputePipelineCount() const noexcept { return m_computePipelines.Size(); }
+    [[nodiscard]] const ComputePipelineRecord* ComputePipeline(size_t index) const noexcept {
+        return m_computePipelines.TryGet(index);
+    }
+    [[nodiscard]] const ComputePipelineRecord* FindComputePipeline(StringView computePipelineKey) const noexcept;
+
+    [[nodiscard]] size_t ComputeUseCount() const noexcept { return m_computeUses.Size(); }
+    [[nodiscard]] const ComputeUseRecord* ComputeUse(size_t index) const noexcept {
+        return m_computeUses.TryGet(index);
+    }
+    [[nodiscard]] bool HasComputeUses() const noexcept { return !m_computeUses.IsEmpty(); }
+
     [[nodiscard]] Span<const String> BootstrapPipelines() const noexcept {
         return Span<const String>(m_tierBootstrap.Data(), m_tierBootstrap.Size());
     }
@@ -542,6 +683,8 @@ private:
     Array<ProgramRecordV2> m_programs;
     Array<PipelineRecordV2> m_pipelines;
     Array<PipelineUseV2> m_uses;
+    Array<ComputePipelineRecord> m_computePipelines;
+    Array<ComputeUseRecord> m_computeUses;
     Array<String> m_tierBootstrap;
     Array<String> m_tierScene;
     Array<String> m_tierOptional;

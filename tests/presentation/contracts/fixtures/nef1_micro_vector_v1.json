@@ -1,0 +1,279 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/nef1_micro_vector_v1",
+  "purpose": "Exact 1,092-byte NBL1+NEF1 v1 micro-vector for effect ab00000000000001 (effect-cook.md §2, §4, §5) enabling byte-identical verification across P01, P07, P09, and P12.",
+  "envelopePrefix": "NBL1",
+  "header": {
+    "magic": "NEF1",
+    "bodyVersion": 1,
+    "headerBytes": 144,
+    "bodyTotalBytes": 1088,
+    "sourceSchema": 2,
+    "qualityTier": 0,
+    "clock": 0,
+    "guidHex": "ab00000000000001",
+    "defaultSeed": 424242,
+    "variant": 0,
+    "stepHz": 120,
+    "mode": 1,
+    "recovery": 1,
+    "featureBits": 15,
+    "maxLiveSlots": 5,
+    "maxHistoryPoints": 32,
+    "maxParentEventsPerStep": 1,
+    "maxCascadeBirthsPerStep": 2,
+    "reserved0": 0,
+    "reservedTailU64": 0
+  },
+  "sectionDirectory": {
+    "G": [144, 3],
+    "N": [216, 4],
+    "B": [536, 4],
+    "E": [600, 1],
+    "K": [616, 3],
+    "O": [640, 4],
+    "H": [768, 1],
+    "D": [792, 6],
+    "V": [888, 5]
+  },
+  "sections": {
+    "G": [
+      {
+        "minEmitterId": 10,
+        "memberMask": 1,
+        "semanticPaths": 7,
+        "packagedPaths": 3,
+        "maxLiveSlots": 1,
+        "maxHistoryPoints": 0,
+        "maxParentEvents": 0,
+        "maxCascadeBirths": 0
+      },
+      {
+        "minEmitterId": 20,
+        "memberMask": 6,
+        "semanticPaths": 5,
+        "packagedPaths": 1,
+        "maxLiveSlots": 3,
+        "maxHistoryPoints": 0,
+        "maxParentEvents": 1,
+        "maxCascadeBirths": 2
+      },
+      {
+        "minEmitterId": 40,
+        "memberMask": 8,
+        "semanticPaths": 5,
+        "packagedPaths": 1,
+        "maxLiveSlots": 1,
+        "maxHistoryPoints": 32,
+        "maxParentEvents": 0,
+        "maxCascadeBirths": 0
+      }
+    ],
+    "N": [
+      {
+        "emitterId": 10,
+        "groupRow": 0,
+        "space": 1,
+        "featureBits": 1,
+        "maxParticles": 1,
+        "dataReqBits": 3,
+        "lifetimeNs": 750000000,
+        "size": [48.0, 48.0],
+        "velocity": [0.0, 0.0],
+        "angularVelocity": 2.0,
+        "speedLimit": 0.0,
+        "burstSpan": [0, 1],
+        "edgeSpan": [0, 0],
+        "keySpan": [0, 3],
+        "outputSpan": [0, 1]
+      },
+      {
+        "emitterId": 20,
+        "groupRow": 1,
+        "space": 0,
+        "featureBits": 2,
+        "maxParticles": 1,
+        "dataReqBits": 7,
+        "lifetimeNs": 250000000,
+        "size": [16.0, 16.0],
+        "velocity": [0.0, -12.0],
+        "angularVelocity": 0.0,
+        "speedLimit": 12.0,
+        "burstSpan": [1, 2],
+        "edgeSpan": [0, 0],
+        "keySpan": [3, 0],
+        "outputSpan": [1, 1]
+      },
+      {
+        "emitterId": 30,
+        "groupRow": 1,
+        "space": 0,
+        "featureBits": 4,
+        "maxParticles": 2,
+        "dataReqBits": 3,
+        "lifetimeNs": 250000000,
+        "size": [3.0, 3.0],
+        "velocity": [6.0, 0.0],
+        "angularVelocity": 0.0,
+        "speedLimit": 0.0,
+        "burstSpan": [3, 0],
+        "edgeSpan": [0, 1],
+        "keySpan": [3, 0],
+        "outputSpan": [2, 1]
+      },
+      {
+        "emitterId": 40,
+        "groupRow": 2,
+        "space": 0,
+        "featureBits": 8,
+        "maxParticles": 1,
+        "dataReqBits": 11,
+        "lifetimeNs": 500000000,
+        "size": [8.0, 8.0],
+        "velocity": [120.0, 0.0],
+        "angularVelocity": 0.0,
+        "speedLimit": 0.0,
+        "burstSpan": [3, 1],
+        "edgeSpan": [1, 0],
+        "keySpan": [3, 0],
+        "outputSpan": [3, 1]
+      }
+    ],
+    "B": [
+      {"timeNs": 0, "count": 1, "declIndex": 0},
+      {"timeNs": 12500000, "count": 1, "declIndex": 0},
+      {"timeNs": 262500000, "count": 2, "declIndex": 1},
+      {"timeNs": 0, "count": 1, "declIndex": 0}
+    ],
+    "E": [
+      {
+        "parentRow": 1,
+        "childRow": 2,
+        "childBirthCount": 2,
+        "inheritVelocity": 0.5,
+        "reserved": 0,
+        "expectedRowHex": "01000200020000000000003f00000000"
+      }
+    ],
+    "K": [
+      [0.0, 0.0],
+      [0.5, 1.0],
+      [1.0, 0.0]
+    ],
+    "O": [
+      {
+        "nodeRow": 0,
+        "kind": 0,
+        "canvas": 0,
+        "order": -2,
+        "materialDepRow": 0,
+        "textureDepRow": 2,
+        "historyRow": -1,
+        "variantSpan": [0, 2],
+        "sortRule": 0,
+        "paramSource": 0,
+        "packagedPaths": 3
+      },
+      {
+        "nodeRow": 1,
+        "kind": 0,
+        "canvas": 0,
+        "order": -1,
+        "materialDepRow": 1,
+        "textureDepRow": 3,
+        "historyRow": -1,
+        "variantSpan": [2, 1],
+        "sortRule": 0,
+        "paramSource": 0,
+        "packagedPaths": 1
+      },
+      {
+        "nodeRow": 2,
+        "kind": 0,
+        "canvas": 0,
+        "order": 2,
+        "materialDepRow": 0,
+        "textureDepRow": 4,
+        "historyRow": -1,
+        "variantSpan": [3, 1],
+        "sortRule": 0,
+        "paramSource": 0,
+        "packagedPaths": 1
+      },
+      {
+        "nodeRow": 3,
+        "kind": 1,
+        "canvas": 0,
+        "order": 1,
+        "materialDepRow": 1,
+        "textureDepRow": 5,
+        "historyRow": 0,
+        "variantSpan": [4, 1],
+        "sortRule": 0,
+        "paramSource": 0,
+        "packagedPaths": 1
+      }
+    ],
+    "H": [
+      {
+        "capacity": 32,
+        "flags": 1,
+        "lifetimeNs": 125000000,
+        "spacing": 1.0,
+        "width": 2.0
+      }
+    ],
+    "D": [
+      {"guidHex": "ab00000000000101", "variant": 0, "kind": 5, "reserved": 0},
+      {"guidHex": "ab00000000000102", "variant": 0, "kind": 5, "reserved": 0},
+      {"guidHex": "ab00000000000201", "variant": 0, "kind": 1, "reserved": 0},
+      {"guidHex": "ab00000000000202", "variant": 0, "kind": 1, "reserved": 0},
+      {"guidHex": "ab00000000000203", "variant": 0, "kind": 1, "reserved": 0},
+      {"guidHex": "ab00000000000204", "variant": 0, "kind": 1, "reserved": 0}
+    ],
+    "V": [
+      {"outputRow": 0, "pathBit": 1, "layoutId": 1, "testDigestInput": "fx/0/1"},
+      {"outputRow": 0, "pathBit": 2, "layoutId": 2, "testDigestInput": "fx/0/2"},
+      {"outputRow": 1, "pathBit": 1, "layoutId": 1, "testDigestInput": "fx/1/1"},
+      {"outputRow": 2, "pathBit": 1, "layoutId": 1, "testDigestInput": "fx/2/1"},
+      {"outputRow": 3, "pathBit": 1, "layoutId": 3, "testDigestInput": "fx/3/1"}
+    ]
+  },
+  "expectedTotalBytes": 1092,
+  "expectedNbl1PlusNef1Sha256": "af7eac9417e902e748ad3b3b8d5224ee0b3254bd9f140ec7f0cc11e1aae9cadb",
+  "targetedCorruptionVectors": [
+    {
+      "id": "outer_digest_mismatch",
+      "bodyOffset": 0,
+      "mutation": "flip_1_bit_keep_outer_sha256",
+      "expectedRejectionLayer": "P07_outer_sha256"
+    },
+    {
+      "id": "section_v_count_overflow",
+      "bodyOffset": 132,
+      "field": "sectionDirectory.V.count",
+      "validU32": 5,
+      "corruptU32": 6,
+      "recomputeOuterSha256": true,
+      "expectedRejectionLayer": "P07_remaining_bytes_bounds"
+    },
+    {
+      "id": "output_v_span_oob",
+      "bodyOffset": 752,
+      "field": "O[3].variantSpan.start",
+      "validU32": 4,
+      "corruptU32": 5,
+      "recomputeOuterSha256": true,
+      "expectedRejectionLayer": "P07_span_bounds"
+    },
+    {
+      "id": "group_semantic_paths_illegal_analytic_for_death_cascade",
+      "bodyOffset": 174,
+      "field": "G[1].semanticPaths",
+      "validU8": 5,
+      "corruptU8": 7,
+      "recomputeOuterSha256": true,
+      "expectedRejectionLayer": "P12_semantic_validation"
+    }
+  ]
+}

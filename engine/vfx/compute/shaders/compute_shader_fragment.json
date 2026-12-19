@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 3,
+  "module": "vfx.compute",
+  "ownerPackage": "P19",
+  "excludedProfiles": ["web/WebGL2", "android/GLES3"],
+  "supportedProfiles": ["windows/D3D12", "android/Vulkan", "ios/Metal"],
+  "sourceFile": "engine/vfx/compute/shaders/particle_compute_kernels.slang",
+  "statePageHeaderBytes": 64,
+  "spawnRequestStrideBytes": 64,
+  "simUniformsBytes": 80,
+  "referenceCapacity128Bytes": {
+    "baseUnaligned": 7744,
+    "baseAligned256": 7936,
+    "custom12Unaligned": 11840,
+    "custom12Aligned256": 12032
+  },
+  "computeStages": [
+    {
+      "kernelId": "vfx.compute.age_and_mark",
+      "entryPoint": "cs_age_and_mark",
+      "stage": "compute",
+      "workgroupSize": [64, 1, 1],
+      "sharedMemoryBytes": 0,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.prefix_scan_local",
+      "entryPoint": "cs_prefix_scan_local",
+      "stage": "compute",
+      "workgroupSize": [64, 1, 1],
+      "sharedMemoryBytes": 256,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.prefix_add_back",
+      "entryPoint": "cs_prefix_add_back",
+      "stage": "compute",
+      "workgroupSize": [64, 1, 1],
+      "sharedMemoryBytes": 0,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.stable_compact",
+      "entryPoint": "cs_stable_compact",
+      "stage": "compute",
+      "workgroupSize": [64, 1, 1],
+      "sharedMemoryBytes": 0,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.normal_emit",
+      "entryPoint": "cs_normal_emit",
+      "stage": "compute",
+      "workgroupSize": [64, 1, 1],
+      "sharedMemoryBytes": 0,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.write_indirect_args",
+      "entryPoint": "cs_write_indirect_args",
+      "stage": "compute",
+      "workgroupSize": [1, 1, 1],
+      "sharedMemoryBytes": 0,
+      "requiredCapabilities": ["Compute", "IndirectIndexed", "StorageBuffer"]
+    },
+    {
+      "kernelId": "vfx.compute.write_drain_summary",
+      "entryPoint": "cs_write_drain_summary",
+      "stage": "compute",
+      "workgroupSize": [1, 1, 1],
+      "sharedMemoryBytes": 0,
+      "requiredCapabilities": ["Compute", "StorageBuffer"]
+    }
+  ],
+  "bindings": [
+    {"group": 0, "binding": 0, "d3d12Register": "b0", "kind": "buffer", "access": "read", "stageVisibility": 4, "minByteSize": 80, "elementStride": 80},
+    {"group": 0, "binding": 1, "d3d12Register": "t0", "kind": "storage_buffer_ro", "access": "read", "stageVisibility": 4, "minByteSize": 64, "elementStride": 4},
+    {"group": 0, "binding": 2, "d3d12Register": "u0", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 64, "elementStride": 4},
+    {"group": 0, "binding": 3, "d3d12Register": "u1", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 4, "elementStride": 4},
+    {"group": 0, "binding": 4, "d3d12Register": "u2", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 4, "elementStride": 4},
+    {"group": 0, "binding": 5, "d3d12Register": "u3", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 4, "elementStride": 4},
+    {"group": 0, "binding": 6, "d3d12Register": "u4", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 4, "elementStride": 4},
+    {"group": 0, "binding": 7, "d3d12Register": "u5", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 20, "elementStride": 20},
+    {"group": 0, "binding": 8, "d3d12Register": "u6", "kind": "storage_buffer_rw", "access": "read_write", "stageVisibility": 4, "minByteSize": 40, "elementStride": 40},
+    {"group": 0, "binding": 9, "d3d12Register": "t1", "kind": "storage_buffer_ro", "access": "read", "stageVisibility": 4, "minByteSize": 64, "elementStride": 64}
+  ],
+  "computeUses": [
+    {
+      "purposeId": "vfx.compute.stateful_direct",
+      "drawMode": "DirectInstanced",
+      "requiredCapabilities": ["Compute", "StorageBuffer"],
+      "stageSequence": [
+        "vfx.compute.age_and_mark",
+        "vfx.compute.prefix_scan_local",
+        "vfx.compute.prefix_add_back",
+        "vfx.compute.stable_compact",
+        "vfx.compute.normal_emit",
+        "vfx.compute.write_drain_summary"
+      ]
+    },
+    {
+      "purposeId": "vfx.compute.stateful_indirect",
+      "drawMode": "IndirectIndexed",
+      "requiredCapabilities": ["Compute", "IndirectIndexed", "StorageBuffer"],
+      "stageSequence": [
+        "vfx.compute.age_and_mark",
+        "vfx.compute.prefix_scan_local",
+        "vfx.compute.prefix_add_back",
+        "vfx.compute.stable_compact",
+        "vfx.compute.normal_emit",
+        "vfx.compute.write_indirect_args",
+        "vfx.compute.write_drain_summary"
+      ]
+    }
+  ]
+}

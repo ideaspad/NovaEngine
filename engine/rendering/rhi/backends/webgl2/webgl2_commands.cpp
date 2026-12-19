@@ -427,14 +427,12 @@ struct ResolvedDrawCall {
         return FailWith(impl, ErrorCode::InvalidState, "pipeline depth format does not match pass", pos);
     }
 
-    const GlBindingPlan& plan = prog->bindingPlan;
-    for (u32 i = 0; i < plan.samplerCount; ++i) {
-        const GlBindingPlan::CombinedSamplerSlot& slot = plan.samplers[i];
-        if (slot.imageGroup >= 4u ||
-            slot.unit >= static_cast<u32>(contextInfo.maxCombinedTextureImageUnits)) {
-            return FailWith(impl, ErrorCode::OutOfCapacity, "texture unit exceeds probed WebGL2 limit", pos);
+    auto resolveBindEntry = [&](u32 groupIdx, u32 bindingIdx, BindGroupResource::Kind expectedKind,
+                                const NormalizedBindGroupEntry*& outEntry) noexcept -> Result<void> {
+        if (groupIdx >= 4u) {
+            return FailWith(impl, ErrorCode::OutOfCapacity, "bind group index out of range", pos);
         }
-        const BindGroupHandle group = state.bindGroups[slot.imageGroup];
+        const BindGroupHandle group = state.bindGroups[groupIdx];
         if (!group.IsValid()) {
             return FailWith(impl, ErrorCode::InvalidState, "required bind group is not bound", pos);
         }
@@ -442,9 +440,25 @@ struct ResolvedDrawCall {
         if (entriesResult.IsErr()) {
             return Result<void>::Failure(entriesResult.GetError());
         }
-        const NormalizedBindGroupEntry* entry = FindBindEntry(*entriesResult.Value(), slot.imageBinding);
-        if (entry == nullptr || entry->resource.kind != BindGroupResource::Kind::TextureView) {
-            return FailWith(impl, ErrorCode::InvalidState, "sampled texture bind group entry is missing or wrong type", pos);
+        const NormalizedBindGroupEntry* entry = FindBindEntry(*entriesResult.Value(), bindingIdx);
+        if (entry == nullptr || entry->resource.kind != expectedKind) {
+            return FailWith(impl, ErrorCode::InvalidState, "bind group entry is missing or wrong type", pos);
+        }
+        outEntry = entry;
+        return Result<void>::Success();
+    };
+
+    const GlBindingPlan& plan = prog->bindingPlan;
+    for (u32 i = 0; i < plan.samplerCount; ++i) {
+        const GlBindingPlan::CombinedSamplerSlot& slot = plan.samplers[i];
+        if (slot.unit >= static_cast<u32>(contextInfo.maxCombinedTextureImageUnits)) {
+            return FailWith(impl, ErrorCode::OutOfCapacity, "texture unit exceeds probed WebGL2 limit", pos);
+        }
+        const NormalizedBindGroupEntry* entry = nullptr;
+        const Result<void> texBind =
+                resolveBindEntry(slot.imageGroup, slot.imageBinding, BindGroupResource::Kind::TextureView, entry);
+        if (texBind.IsErr()) {
+            return texBind;
         }
         const TextureViewHandle view{entry->resource.handle};
         const Result<TextureHandle> textureHandleResult = device.GetTextureViewTexture(view);
@@ -462,22 +476,11 @@ struct ResolvedDrawCall {
         u32 glSampler = 0;
         u64 samplerHandleRaw = 0;
         if (slot.hasSampler) {
-            if (slot.samplerGroup >= 4u) {
-                return FailWith(impl, ErrorCode::OutOfCapacity, "sampler bind group index out of range", pos);
-            }
-            const BindGroupHandle samplerGroup = state.bindGroups[slot.samplerGroup];
-            if (!samplerGroup.IsValid()) {
-                return FailWith(impl, ErrorCode::InvalidState, "required sampler bind group is not bound", pos);
-            }
-            const Result<const Array<NormalizedBindGroupEntry>*> samplerEntriesResult =
-                    device.GetBindGroupEntries(samplerGroup);
-            if (samplerEntriesResult.IsErr()) {
-                return Result<void>::Failure(samplerEntriesResult.GetError());
-            }
-            const NormalizedBindGroupEntry* samplerEntry =
-                    FindBindEntry(*samplerEntriesResult.Value(), slot.samplerBinding);
-            if (samplerEntry == nullptr || samplerEntry->resource.kind != BindGroupResource::Kind::Sampler) {
-                return FailWith(impl, ErrorCode::InvalidState, "sampler bind group entry is missing or wrong type", pos);
+            const NormalizedBindGroupEntry* samplerEntry = nullptr;
+            const Result<void> sampBind = resolveBindEntry(slot.samplerGroup, slot.samplerBinding,
+                                                           BindGroupResource::Kind::Sampler, samplerEntry);
+            if (sampBind.IsErr()) {
+                return sampBind;
             }
             const SamplerHandle sh{samplerEntry->resource.handle};
             const GlSamplerEntry* glSamplerEntry = impl.samplers.Find(sh);
@@ -513,20 +516,11 @@ struct ResolvedDrawCall {
 
     for (u32 i = 0; i < plan.uboCount; ++i) {
         const GlBindingPlan::UboSlot& uboSlot = plan.ubos[i];
-        if (uboSlot.group >= 4u) {
-            return FailWith(impl, ErrorCode::OutOfCapacity, "uniform buffer bind group index out of range", pos);
-        }
-        const BindGroupHandle group = state.bindGroups[uboSlot.group];
-        if (!group.IsValid()) {
-            return FailWith(impl, ErrorCode::InvalidState, "required uniform buffer bind group is not bound", pos);
-        }
-        const Result<const Array<NormalizedBindGroupEntry>*> entriesResult = device.GetBindGroupEntries(group);
-        if (entriesResult.IsErr()) {
-            return Result<void>::Failure(entriesResult.GetError());
-        }
-        const NormalizedBindGroupEntry* entry = FindBindEntry(*entriesResult.Value(), uboSlot.binding);
-        if (entry == nullptr || entry->resource.kind != BindGroupResource::Kind::Buffer) {
-            return FailWith(impl, ErrorCode::InvalidState, "uniform buffer bind group entry missing or wrong type", pos);
+        const NormalizedBindGroupEntry* entry = nullptr;
+        const Result<void> uboBind =
+                resolveBindEntry(uboSlot.group, uboSlot.binding, BindGroupResource::Kind::Buffer, entry);
+        if (uboBind.IsErr()) {
+            return uboBind;
         }
         const BufferHandle buffer{entry->resource.handle};
         const Result<NormalizedBufferDesc> bufferDescResult = device.GetBufferDesc(buffer);
@@ -593,8 +587,13 @@ struct ResolvedDrawCall {
         if (descResult.IsErr()) {
             return Result<void>::Failure(descResult.GetError());
         }
-        if (bound.offset > descResult.Value().size) {
+        const u64 bufSize = descResult.Value().size;
+        if (bound.offset > bufSize) {
             return FailWith(impl, ErrorCode::InvalidArgument, "vertex buffer binding offset exceeds buffer size", pos);
+        }
+        if (bound.offset > 0x7FFFFFFFull) {
+            return FailWith(impl, ErrorCode::OutOfCapacity, "vertex buffer offset exceeds WebGL2 32-bit pointer range",
+                            pos);
         }
         const GlBufferEntry* glBuf = impl.buffers.Find(bound.handle);
         if (glBuf == nullptr) {
@@ -673,6 +672,7 @@ struct ResolvedDrawCall {
         outResolved->indexGlType = indexGlType;
         GlVaoKey& vaoKey = outResolved->vaoKey;
         vaoKey = GlVaoKey{};
+        vaoKey.contextGeneration = contextInfo.contextGeneration;
         vaoKey.attribCount = static_cast<u32>(pipelineInfo->vertexAttributes.Size());
         vaoKey.indexGlBuffer = indexed ? indexGlBuffer : 0u;
         vaoKey.indexHandleRaw = indexed ? indexHandleRaw : 0u;
@@ -684,6 +684,7 @@ struct ResolvedDrawCall {
             dst.glBuffer = slotGlBuffer[slot];
             dst.bufferHandleRaw = slotHandleRaw[slot];
             dst.stride = static_cast<u32>(slotStride[slot]);
+            dst.segmentBaseOffset = static_cast<u32>(slotOffset[slot]);
             dst.relativeOffset = static_cast<u32>(slotOffset[slot] + attribute->offset);
             dst.format = attribute->format;
             dst.divisor = slotPerInstance[slot] ? 1u : 0u;
@@ -772,6 +773,11 @@ struct ResolvedDrawCall {
     ApplyScissorState(impl, true, state.scissor.x, glScY, static_cast<i32>(state.scissor.width),
                       static_cast<i32>(state.scissor.height));
 
+    const u32 elementCount = indexed ? indexCount : vertexCount;
+    if (elementCount == 0u || instanceCount == 0u) {
+        return Result<void>::Success();
+    }
+
     BindOrBuildVao(impl, resolved.vaoKey);
 
     if (indexed) {
@@ -845,30 +851,23 @@ struct ResolvedB2TCopy {
         return FailWith(impl, ErrorCode::UnsupportedPlatform,
                         "buffer-to-texture copy requires an uncompressed mapped color format", pos);
     }
-    if (payload.mipLevel >= texDesc.mipLevels) {
-        return FailWith(impl, ErrorCode::InvalidArgument, "buffer-to-texture copy mip level out of range", pos);
-    }
-    Extent3D mipExtent;
-    if (ComputeMipExtent(texDesc, payload.mipLevel, mipExtent).IsErr()) {
-        return FailWith(impl, ErrorCode::InvalidArgument, "buffer-to-texture copy mip extent is invalid", pos);
-    }
-    if (payload.extent.width == 0 || payload.extent.height == 0 || payload.extent.depth != 1u ||
-        payload.origin.x > mipExtent.width || payload.extent.width > mipExtent.width - payload.origin.x ||
-        payload.origin.y > mipExtent.height || payload.extent.height > mipExtent.height - payload.origin.y) {
+    const u32 layer = payload.arrayLayer == 0 ? payload.origin.z : payload.arrayLayer;
+    if (payload.extent.depth != 1u) {
         return FailWith(impl, ErrorCode::InvalidArgument, "buffer-to-texture copy region is out of bounds", pos);
     }
-    const u32 layer = payload.arrayLayer == 0 ? payload.origin.z : payload.arrayLayer;
-    if (layer >= texDesc.arrayLayers) {
-        return FailWith(impl, ErrorCode::InvalidArgument, "buffer-to-texture copy array layer out of range", pos);
+    BufferTextureCopyLayout copyLayout{};
+    const Result<void> layoutRes = ValidateBufferTextureCopyLayout(
+            texDesc, payload.mipLevel, layer, Origin3D{payload.origin.x, payload.origin.y, 0u}, payload.extent,
+            payload.bytesPerRow, payload.rowsPerImage, false, false, copyLayout);
+    if (layoutRes.IsErr()) {
+        return FailWith(impl, layoutRes.Code(), "buffer-to-texture copy layout is invalid", pos);
     }
-    const u64 tightRow64 = static_cast<u64>(payload.extent.width) * textureMapping.bytesPerPixel;
-    const u64 bytesPerRow64 = payload.bytesPerRow == 0 ? tightRow64 : static_cast<u64>(payload.bytesPerRow);
-    const u32 rowsPerImage = payload.rowsPerImage == 0 ? payload.extent.height : payload.rowsPerImage;
-    if (tightRow64 > 0xFFFFFFFFull || bytesPerRow64 < tightRow64 ||
-        rowsPerImage < payload.extent.height) {
+    if (copyLayout.tightRowBytes > 0xFFFFFFFFull) {
         return FailWith(impl, ErrorCode::InvalidArgument, "buffer-to-texture copy layout is invalid", pos);
     }
-    const u64 requiredBytes = static_cast<u64>(payload.extent.height - 1u) * bytesPerRow64 + tightRow64;
+    const u64 tightRow64 = copyLayout.tightRowBytes;
+    const u64 bytesPerRow64 = copyLayout.bytesPerRow;
+    const u64 requiredBytes = copyLayout.requiredBytes;
     const Result<NormalizedBufferDesc> bufferDescResult = dev.GetBufferDesc(payload.buffer);
     if (bufferDescResult.IsErr()) {
         return Result<void>::Failure(bufferDescResult.GetError());
@@ -951,66 +950,41 @@ void FlipRowsTopLeft(u8* pixels, u32 width, u32 height, u32 bytesPerPixel) noexc
 u32 UploadSubImage2DOrArray(GLenum target, u32 mipLevel, u32 originX, u32 originY, u32 layer,
                             u32 width, u32 height, u32 bytesPerRow, const GlFormatMapping& mapping,
                             const u8* basePtrOrPboOffset) noexcept {
+    auto emitSubImage = [&](u32 y, u32 h, const void* ptr) noexcept {
+        if (target == GL_TEXTURE_2D) {
+            glTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
+                            static_cast<GLint>(y), static_cast<GLsizei>(width), static_cast<GLsizei>(h),
+                            static_cast<GLenum>(mapping.format), static_cast<GLenum>(mapping.type), ptr);
+        } else {
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
+                            static_cast<GLint>(y), static_cast<GLint>(layer), static_cast<GLsizei>(width),
+                            static_cast<GLsizei>(h), 1, static_cast<GLenum>(mapping.format),
+                            static_cast<GLenum>(mapping.type), ptr);
+        }
+    };
     const u32 bpp = mapping.bytesPerPixel;
     const u32 tightRow = width * bpp;
     u32 alignment = 1u;
-    if (height == 1u || bytesPerRow == tightRow) {
-        if ((tightRow % 4u) == 0u) {
+    if (height == 1u || bytesPerRow == tightRow || (bytesPerRow % bpp) == 0u) {
+        const bool tight = (height == 1u || bytesPerRow == tightRow);
+        const u32 rowMetric = tight ? tightRow : bytesPerRow;
+        if ((rowMetric % 4u) == 0u) {
             alignment = 4u;
-        } else if ((tightRow % 2u) == 0u) {
+        } else if ((rowMetric % 2u) == 0u) {
             alignment = 2u;
         }
         glPixelStorei(GL_UNPACK_ALIGNMENT, static_cast<GLint>(alignment));
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        if (target == GL_TEXTURE_2D) {
-            glTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
-                            static_cast<GLint>(originY), static_cast<GLsizei>(width), static_cast<GLsizei>(height),
-                            static_cast<GLenum>(mapping.format), static_cast<GLenum>(mapping.type),
-                            basePtrOrPboOffset);
-        } else {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
-                            static_cast<GLint>(originY), static_cast<GLint>(layer), static_cast<GLsizei>(width),
-                            static_cast<GLsizei>(height), 1, static_cast<GLenum>(mapping.format),
-                            static_cast<GLenum>(mapping.type), basePtrOrPboOffset);
-        }
-    } else if ((bytesPerRow % bpp) == 0u) {
-        if ((bytesPerRow % 4u) == 0u) {
-            alignment = 4u;
-        } else if ((bytesPerRow % 2u) == 0u) {
-            alignment = 2u;
-        }
-        glPixelStorei(GL_UNPACK_ALIGNMENT, static_cast<GLint>(alignment));
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(bytesPerRow / bpp));
-        if (target == GL_TEXTURE_2D) {
-            glTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
-                            static_cast<GLint>(originY), static_cast<GLsizei>(width), static_cast<GLsizei>(height),
-                            static_cast<GLenum>(mapping.format), static_cast<GLenum>(mapping.type),
-                            basePtrOrPboOffset);
-        } else {
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
-                            static_cast<GLint>(originY), static_cast<GLint>(layer), static_cast<GLsizei>(width),
-                            static_cast<GLsizei>(height), 1, static_cast<GLenum>(mapping.format),
-                            static_cast<GLenum>(mapping.type), basePtrOrPboOffset);
-        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, tight ? 0 : static_cast<GLint>(bytesPerRow / bpp));
+        emitSubImage(originY, height, basePtrOrPboOffset);
     } else {
         // Non-pixel-aligned row stride (e.g. bytesPerRow=14 with RGBA8 bpp=4): stream row by row
         // directly from the CPU pointer. The PBO path realigns such rows before calling here.
-        alignment = 1u;
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(basePtrOrPboOffset);
         for (u32 row = 0; row < height; ++row) {
-            const void* rowPtr = reinterpret_cast<const void*>(baseAddr + static_cast<uintptr_t>(row) * bytesPerRow);
-            if (target == GL_TEXTURE_2D) {
-                glTexSubImage2D(GL_TEXTURE_2D, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
-                                static_cast<GLint>(originY + row), static_cast<GLsizei>(width), 1,
-                                static_cast<GLenum>(mapping.format), static_cast<GLenum>(mapping.type), rowPtr);
-            } else {
-                glTexSubImage3D(GL_TEXTURE_2D_ARRAY, static_cast<GLint>(mipLevel), static_cast<GLint>(originX),
-                                static_cast<GLint>(originY + row), static_cast<GLint>(layer),
-                                static_cast<GLsizei>(width), 1, 1, static_cast<GLenum>(mapping.format),
-                                static_cast<GLenum>(mapping.type), rowPtr);
-            }
+            emitSubImage(originY + row, 1u,
+                         reinterpret_cast<const void*>(baseAddr + static_cast<uintptr_t>(row) * bytesPerRow));
         }
     }
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -1306,143 +1280,266 @@ Result<void> WebGL2Device::OnBackendPreflightFrame(const FramePreflightRequest& 
     return Result<void>::Success();
 }
 
-Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuffer) const noexcept {
-    if (m_impl == nullptr || !m_impl->runtimeReady || m_impl->contextLost) {
-        return Result<void>::Failure(
-                NOVA_GL_ERROR(ErrorCode::DeviceLost, "WebGL2 context is unavailable", 0));
+namespace {
+
+struct GlExecHooks {
+    WebGL2Device* mutDevice = nullptr;
+    WebGL2ContextInfo* contextInfo = nullptr;
+    void (*markDeviceLost)(WebGL2Device* dev) noexcept = nullptr;
+    void (*clearTextureInvalidated)(WebGL2Device* dev, u64 texHandleRaw) noexcept = nullptr;
+    bool* outIssuedNativeCommands = nullptr;
+};
+
+NOVA_WEBGL2_NOINLINE Result<void> CheckGlCommandError(const GlExecHooks& hooks, Impl& impl, u32 pos, u32 error,
+                                                      bool clearMapsOnLoss, const char* lostMsg,
+                                                      const char* failMsg) noexcept {
+    (void)lostMsg;
+    (void)failMsg;
+    if (error == 0u) {
+        return Result<void>::Success();
     }
-    Impl& impl = *m_impl;
+    if (impl.lastGlError == 0u) {
+        impl.lastGlError = error;
+    }
+    if (error == kGlContextLostWebgl || error == kGlContextLostKhr || hooks.mutDevice->IsContextLost()) {
+        impl.contextLost = true;
+        hooks.contextInfo->contextLost = true;
+        if (clearMapsOnLoss) {
+            ClearGlMapsWithoutDelete(impl);
+        }
+        hooks.markDeviceLost(hooks.mutDevice);
+        NOVA_GL_SET_DIAG_ERR(impl, lostMsg, error);
+        return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, pos));
+    }
+    NOVA_GL_SET_DIAG_ERR(impl, failMsg, error);
+    const ErrorCode code = (clearMapsOnLoss && error == GL_OUT_OF_MEMORY) ? ErrorCode::OutOfMemory
+                                                                           : ErrorCode::InternalError;
+    return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, code, pos));
+}
 
-    struct ValidationContext {
-        const WebGL2Device* device = nullptr;
-        Impl* impl = nullptr;
-        const CommandBuffer* cb = nullptr;
-        DrawState state{};
-    };
-    ValidationContext vctx;
-    vctx.device = this;
-    vctx.impl = &impl;
-    vctx.cb = &commandBuffer;
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_CHECK_GL_ERR(hooks, impl, pos, err, clear, lostMsg, failMsg) \
+    CheckGlCommandError((hooks), (impl), (pos), (err), (clear), nullptr, nullptr)
+#else
+#define NOVA_CHECK_GL_ERR(hooks, impl, pos, err, clear, lostMsg, failMsg) \
+    CheckGlCommandError((hooks), (impl), (pos), (err), (clear), (lostMsg), (failMsg))
+#endif
 
-    auto validateRecord = [](void* userData, const CommandRecordView& record,
-                             const CommandOpSpec& spec) noexcept -> Result<void> {
-        (void)spec;
-        ValidationContext& ctx = *static_cast<ValidationContext*>(userData);
-        const WebGL2Device& dev = *ctx.device;
-        Impl& im = *ctx.impl;
-        DrawState& state = ctx.state;
-        const u32 pos = record.commandIndex + 1u;
+struct WebGL2CommandDispatchCtx {
+    const WebGL2Device* device = nullptr;
+    Impl* impl = nullptr;
+    const CommandBuffer* cb = nullptr;
+    const WebGL2ContextInfo* contextInfo = nullptr;
+    DrawState state{};
+    GlExecHooks exec{};
+};
 
-#define NOVA_VALIDATE_FAIL(code, message) FailWith(im, (code), (message), pos)
-#define fail(code, message) NOVA_VALIDATE_FAIL((code), (message))
+NOVA_WEBGL2_NOINLINE Result<void> ProcessWebGL2CommandRecord(void* userData, const CommandRecordView& record,
+                                                             const CommandOpSpec& spec) noexcept {
+    (void)spec;
+    WebGL2CommandDispatchCtx& ctx = *static_cast<WebGL2CommandDispatchCtx*>(userData);
+    const WebGL2Device& dev = *ctx.device;
+    Impl& im = *ctx.impl;
+    DrawState& state = ctx.state;
+    const bool executeGl = ctx.exec.mutDevice != nullptr;
+    const u32 pos = record.commandIndex + 1u;
 
-        switch (record.op) {
-            case CommandOp::BeginRenderPass: {
-                const CommandBeginRenderPassPayload* payload = record.TryAs<CommandBeginRenderPassPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed BeginRenderPass payload");
+#define NOVA_CMD_FAIL(code, message) FailWith(im, (code), (message), pos)
+#define fail(code, message) NOVA_CMD_FAIL((code), (message))
+
+    switch (record.op) {
+        case CommandOp::BeginRenderPass: {
+            const CommandBeginRenderPassPayload* payload = record.TryAs<CommandBeginRenderPassPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed BeginRenderPass payload");
+            }
+            if (state.inPass) {
+                return fail(ErrorCode::InvalidState, "nested render pass in command buffer");
+            }
+            if (payload->colorCount > kMaxRenderPassColorAttachments) {
+                return fail(ErrorCode::OutOfCapacity, "render pass color attachment count exceeds limit");
+            }
+            WebGL2FramebufferDesc framebufferDesc;
+            framebufferDesc.colorCount = payload->colorCount;
+            AttachmentInfo colorInfos[4];
+            for (u32 i = 0; i < payload->colorCount; ++i) {
+                if (!executeGl && payload->colorAttachments[i].resolveTarget.IsValid()) {
+                    return fail(ErrorCode::UnsupportedPlatform,
+                                "WebGL2 Tier0 backend does not support multisample resolve targets");
                 }
-                if (state.inPass) {
-                    return fail(ErrorCode::InvalidState, "nested render pass in command buffer");
+                framebufferDesc.colorViews[i] = payload->colorAttachments[i].view;
+            }
+            if (payload->hasDepth != 0) {
+                framebufferDesc.depthView = payload->depthAttachment.view;
+            }
+            const Result<void> valid = dev.ValidateFramebufferAttachments(framebufferDesc);
+            if (valid.IsErr()) {
+                return valid;
+            }
+            for (u32 i = 0; i < payload->colorCount; ++i) {
+                const Result<void> resolved =
+                        ResolveAttachmentInfo(dev, im, framebufferDesc.colorViews[i], false, colorInfos[i]);
+                if (resolved.IsErr()) {
+                    return resolved;
                 }
-                if (payload->colorCount > kMaxRenderPassColorAttachments) {
-                    return fail(ErrorCode::OutOfCapacity, "render pass color attachment count exceeds limit");
+            }
+            AttachmentInfo depthInfo;
+            const AttachmentInfo* depthPtr = nullptr;
+            if (payload->hasDepth != 0) {
+                const Result<void> resolved =
+                        ResolveAttachmentInfo(dev, im, framebufferDesc.depthView, true, depthInfo);
+                if (resolved.IsErr()) {
+                    return resolved;
                 }
-                WebGL2FramebufferDesc framebufferDesc;
-                framebufferDesc.colorCount = payload->colorCount;
-                AttachmentInfo colorInfos[4];
-                for (u32 i = 0; i < payload->colorCount; ++i) {
-                    if (payload->colorAttachments[i].resolveTarget.IsValid()) {
-                        return fail(ErrorCode::UnsupportedPlatform,
-                                    "WebGL2 Tier0 backend does not support multisample resolve targets");
-                    }
-                    framebufferDesc.colorViews[i] = payload->colorAttachments[i].view;
-                }
-                if (payload->hasDepth != 0) {
-                    framebufferDesc.depthView = payload->depthAttachment.view;
-                }
-                const Result<void> valid = dev.ValidateFramebufferAttachments(framebufferDesc);
-                if (valid.IsErr()) {
-                    return valid;
-                }
-                for (u32 i = 0; i < payload->colorCount; ++i) {
-                    const Result<void> resolved =
-                            ResolveAttachmentInfo(dev, im, framebufferDesc.colorViews[i], false, colorInfos[i]);
-                    if (resolved.IsErr()) {
-                        return resolved;
-                    }
-                }
-                AttachmentInfo depthInfo;
-                if (payload->hasDepth != 0) {
-                    const Result<void> resolved =
-                            ResolveAttachmentInfo(dev, im, framebufferDesc.depthView, true, depthInfo);
-                    if (resolved.IsErr()) {
-                        return resolved;
-                    }
-                }
-                const bool passIsDefault =
-                        (payload->colorCount > 0 && colorInfos[0].isDefaultFramebuffer) ||
-                        (payload->hasDepth != 0 && depthInfo.isDefaultFramebuffer);
-                state = DrawState{};
-                state.inPass = true;
-                state.isDefaultFramebuffer = passIsDefault;
-                state.colorCount = payload->colorCount;
-                if (payload->colorCount > 0) {
-                    state.targetWidth = colorInfos[0].width;
-                    state.targetHeight = colorInfos[0].height;
-                    for (u32 i = 0; i < payload->colorCount; ++i) {
-                        state.colorFormats[i] = colorInfos[i].format;
-                        state.colorTextures[i] = colorInfos[i].texture;
-                    }
+                depthPtr = &depthInfo;
+            }
+            const bool passIsDefault =
+                    (payload->colorCount > 0 && colorInfos[0].isDefaultFramebuffer) ||
+                    (payload->hasDepth != 0 && depthInfo.isDefaultFramebuffer);
+            u32 fbo = 0u;
+            if (executeGl) {
+                if (passIsDefault) {
+                    fbo = 0u;
+                    ++im.syncStats.defaultFramebufferPasses;
                 } else {
-                    state.targetWidth = depthInfo.width;
-                    state.targetHeight = depthInfo.height;
+                    GlFboAttachmentKey key;
+                    key.colorCount = payload->colorCount;
+                    for (u32 i = 0; i < payload->colorCount; ++i) {
+                        key.colorViews[i] = framebufferDesc.colorViews[i].value;
+                        key.colorTextures[i] = colorInfos[i].texture.value;
+                    }
+                    key.depthView = payload->hasDepth != 0 ? framebufferDesc.depthView.value : 0u;
+                    key.depthTexture = payload->hasDepth != 0 ? depthInfo.texture.value : 0u;
+                    const Result<u32> fboResult = EnsureFramebuffer(im, key, colorInfos, payload->colorCount, depthPtr);
+                    if (fboResult.IsErr()) {
+                        return Result<void>::Failure(fboResult.GetError());
+                    }
+                    fbo = fboResult.Value();
                 }
-                state.depthFormat = payload->hasDepth != 0 ? depthInfo.format : Format::Undefined;
+                glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fbo));
+                im.boundFbo = fbo;
+            }
+
+            state = DrawState{};
+            state.inPass = true;
+            state.isDefaultFramebuffer = passIsDefault;
+            state.fbo = fbo;
+            state.colorCount = payload->colorCount;
+            if (payload->colorCount > 0) {
+                state.targetWidth = colorInfos[0].width;
+                state.targetHeight = colorInfos[0].height;
+                for (u32 i = 0; i < payload->colorCount; ++i) {
+                    state.colorFormats[i] = colorInfos[i].format;
+                    state.colorTextures[i] = colorInfos[i].texture;
+                }
+            } else {
+                state.targetWidth = depthInfo.width;
+                state.targetHeight = depthInfo.height;
+            }
+            state.depthFormat = payload->hasDepth != 0 ? depthInfo.format : Format::Undefined;
+            if (!executeGl) {
                 return Result<void>::Success();
             }
-            case CommandOp::EndRenderPass: {
-                if (!state.inPass) {
-                    return fail(ErrorCode::InvalidState, "EndRenderPass without an active render pass");
+
+            state.viewport.x = 0.0f;
+            state.viewport.y = 0.0f;
+            state.viewport.width = static_cast<float>(state.targetWidth);
+            state.viewport.height = static_cast<float>(state.targetHeight);
+            state.viewport.minDepth = 0.0f;
+            state.viewport.maxDepth = 1.0f;
+            state.scissor.x = 0;
+            state.scissor.y = 0;
+            state.scissor.width = state.targetWidth;
+            state.scissor.height = state.targetHeight;
+
+            // Render pass LoadOp::Clear clears the entire attachment; GL
+            // clears respect scissor/masks, so prepare state through cache.
+            SetColorMaskDirect(im, 0x0F);
+            ApplyScissorState(im, true, 0, 0, static_cast<i32>(state.targetWidth),
+                              static_cast<i32>(state.targetHeight));
+            for (u32 i = 0; i < payload->colorCount; ++i) {
+                const RenderPassColorAttachment& attachment = payload->colorAttachments[i];
+                if (attachment.loadOp == LoadOp::Clear) {
+                    *ctx.exec.outIssuedNativeCommands = true;
+                    ++im.syncStats.nativeClearCalls;
+                    const GLfloat clear[4] = {attachment.clearValue.r, attachment.clearValue.g,
+                                              attachment.clearValue.b, attachment.clearValue.a};
+                    glClearBufferfv(GL_COLOR, static_cast<GLint>(i), clear);
                 }
-                state.inPass = false;
-                return Result<void>::Success();
             }
-            case CommandOp::SetPipeline: {
-                const CommandSetPipelinePayload* payload = record.TryAs<CommandSetPipelinePayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetPipeline payload");
+            if (payload->hasDepth != 0) {
+                const RenderPassDepthStencilAttachment& depthAttachment = payload->depthAttachment;
+                if (depthAttachment.depthLoadOp == LoadOp::Clear) {
+                    *ctx.exec.outIssuedNativeCommands = true;
+                    ++im.syncStats.nativeClearCalls;
+                    SetDepthMaskDirect(im, true);
+                    const GLfloat clearDepth = depthAttachment.depthClearValue;
+                    glClearBufferfv(GL_DEPTH, 0, &clearDepth);
                 }
+                if (depthInfo.stencil && depthAttachment.stencilLoadOp == LoadOp::Clear) {
+                    *ctx.exec.outIssuedNativeCommands = true;
+                    ++im.syncStats.nativeClearCalls;
+                    SetStencilMaskDirect(im, 0xFFu);
+                    const GLint clearStencil = static_cast<GLint>(depthAttachment.stencilClearValue);
+                    glClearBufferiv(GL_STENCIL, 0, &clearStencil);
+                }
+            }
+            if (im.enableValidation) {
+                return NOVA_CHECK_GL_ERR(ctx.exec, im, pos, DrainGlError(), false,
+                                         "WebGL2 context lost during render pass clear",
+                                         "WebGL2 render pass clear failed");
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::EndRenderPass: {
+            if (!state.inPass) {
+                return fail(ErrorCode::InvalidState, "EndRenderPass without an active render pass");
+            }
+            if (executeGl) {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                im.boundFbo = 0;
+            }
+            state.inPass = false;
+            return Result<void>::Success();
+        }
+        case CommandOp::SetPipeline: {
+            const CommandSetPipelinePayload* payload = record.TryAs<CommandSetPipelinePayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed SetPipeline payload");
+            }
+            if (!executeGl) {
                 const Result<const RenderPipelineInfo*> infoRes = dev.GetRenderPipelineInfo(payload->pipeline);
                 if (infoRes.IsErr()) {
                     return Result<void>::Failure(infoRes.GetError());
                 }
-                const GlPipelineEntry* glPipe = im.pipelines.Find(payload->pipeline);
-                if (glPipe == nullptr) {
-                    return fail(ErrorCode::InvalidState, "pipeline has no linked WebGL2 program");
-                }
-                const GlProgramEntry* prog = FindProgramById(im, glPipe->programId);
-                if (prog == nullptr || prog->glProgram == 0u) {
-                    return fail(ErrorCode::InvalidState, "pipeline shared GL program missing");
-                }
-                state.pipeline = payload->pipeline;
-                for (u32 g = 0; g < prog->bindingPlan.groupCount && g < 4u; ++g) {
-                    state.bindGroups[g] = BindGroupHandle{};
-                }
-                return Result<void>::Success();
             }
-            case CommandOp::SetBindGroup: {
-                const CommandSetBindGroupPayload* payload = record.TryAs<CommandSetBindGroupPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetBindGroup payload");
-                }
-                if (payload->dynamicOffsetCount != 0) {
-                    return fail(ErrorCode::UnsupportedPlatform,
-                                "WebGL2 Tier0 backend does not support dynamic offsets");
-                }
-                if (payload->group >= 4u) {
-                    return fail(ErrorCode::OutOfCapacity, "bind group index exceeds WebGL2 backend table");
-                }
+            const GlPipelineEntry* glPipe = im.pipelines.Find(payload->pipeline);
+            if (glPipe == nullptr) {
+                return fail(ErrorCode::InvalidState, "pipeline has no linked WebGL2 program");
+            }
+            const GlProgramEntry* prog = FindProgramById(im, glPipe->programId);
+            if (prog == nullptr || prog->glProgram == 0u) {
+                return fail(ErrorCode::InvalidState, "pipeline shared GL program missing");
+            }
+            state.pipeline = payload->pipeline;
+            for (u32 g = 0; g < prog->bindingPlan.groupCount && g < 4u; ++g) {
+                state.bindGroups[g] = BindGroupHandle{};
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::SetBindGroup: {
+            const CommandSetBindGroupPayload* payload = record.TryAs<CommandSetBindGroupPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed SetBindGroup payload");
+            }
+            if (!executeGl && payload->dynamicOffsetCount != 0) {
+                return fail(ErrorCode::UnsupportedPlatform,
+                            "WebGL2 Tier0 backend does not support dynamic offsets");
+            }
+            if (payload->group >= 4u) {
+                return fail(ErrorCode::OutOfCapacity, "bind group index exceeds WebGL2 backend table");
+            }
+            if (!executeGl) {
                 const Result<u32> grpRes = dev.GetBindGroupGroup(payload->bindGroup);
                 if (grpRes.IsErr()) {
                     return Result<void>::Failure(grpRes.GetError());
@@ -1450,17 +1547,19 @@ Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuf
                 if (grpRes.Value() != payload->group) {
                     return fail(ErrorCode::InvalidArgument, "bind group index does not match pipeline layout group");
                 }
-                state.bindGroups[payload->group] = payload->bindGroup;
-                return Result<void>::Success();
             }
-            case CommandOp::SetVertexBuffer: {
-                const CommandSetVertexBufferPayload* payload = record.TryAs<CommandSetVertexBufferPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetVertexBuffer payload");
-                }
-                if (payload->slot >= 8u) {
-                    return fail(ErrorCode::OutOfCapacity, "vertex buffer slot exceeds WebGL2 backend table");
-                }
+            state.bindGroups[payload->group] = payload->bindGroup;
+            return Result<void>::Success();
+        }
+        case CommandOp::SetVertexBuffer: {
+            const CommandSetVertexBufferPayload* payload = record.TryAs<CommandSetVertexBufferPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed SetVertexBuffer payload");
+            }
+            if (payload->slot >= 8u) {
+                return fail(ErrorCode::OutOfCapacity, "vertex buffer slot exceeds WebGL2 backend table");
+            }
+            if (!executeGl) {
                 const Result<NormalizedBufferDesc> desc = dev.GetBufferDesc(payload->buffer);
                 if (desc.IsErr()) {
                     return Result<void>::Failure(desc.GetError());
@@ -1468,16 +1567,18 @@ Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuf
                 if (payload->offset > desc.Value().size) {
                     return fail(ErrorCode::InvalidArgument, "vertex buffer binding offset exceeds buffer size");
                 }
-                state.vertexBuffers[payload->slot].handle = payload->buffer;
-                state.vertexBuffers[payload->slot].offset = payload->offset;
-                state.vertexBuffers[payload->slot].bound = true;
-                return Result<void>::Success();
             }
-            case CommandOp::SetIndexBuffer: {
-                const CommandSetIndexBufferPayload* payload = record.TryAs<CommandSetIndexBufferPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetIndexBuffer payload");
-                }
+            state.vertexBuffers[payload->slot].handle = payload->buffer;
+            state.vertexBuffers[payload->slot].offset = payload->offset;
+            state.vertexBuffers[payload->slot].bound = true;
+            return Result<void>::Success();
+        }
+        case CommandOp::SetIndexBuffer: {
+            const CommandSetIndexBufferPayload* payload = record.TryAs<CommandSetIndexBufferPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed SetIndexBuffer payload");
+            }
+            if (!executeGl) {
                 const Result<NormalizedBufferDesc> desc = dev.GetBufferDesc(payload->buffer);
                 if (desc.IsErr()) {
                     return Result<void>::Failure(desc.GetError());
@@ -1485,49 +1586,95 @@ Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuf
                 if (payload->offset > desc.Value().size) {
                     return fail(ErrorCode::InvalidArgument, "index buffer binding offset exceeds buffer size");
                 }
-                state.index.handle = payload->buffer;
-                state.index.offset = payload->offset;
-                state.index.format = payload->format;
-                state.index.bound = true;
-                return Result<void>::Success();
             }
-            case CommandOp::SetViewport:
-                if (record.TryAs<CommandSetViewportPayload>() == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetViewport payload");
-                }
-                return Result<void>::Success();
-            case CommandOp::SetScissor:
-                if (record.TryAs<CommandSetScissorPayload>() == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetScissor payload");
-                }
-                return Result<void>::Success();
-            case CommandOp::Draw: {
-                const CommandDrawPayload* payload = record.TryAs<CommandDrawPayload>();
-                if (payload == nullptr) {
+            state.index.handle = payload->buffer;
+            state.index.offset = payload->offset;
+            state.index.format = payload->format;
+            state.index.bound = true;
+            return Result<void>::Success();
+        }
+        case CommandOp::SetViewport: {
+            const CommandSetViewportPayload* payload = record.TryAs<CommandSetViewportPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed SetViewport payload");
+            }
+            if (executeGl) {
+                state.viewport = payload->viewport;
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::SetScissor: {
+            const CommandSetScissorPayload* payload = record.TryAs<CommandSetScissorPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed SetScissor payload");
+            }
+            if (executeGl) {
+                state.scissor = payload->scissor;
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::Draw:
+        case CommandOp::DrawIndexed: {
+            const bool isIndexed = record.op == CommandOp::DrawIndexed;
+            u32 vertexCount = 0;
+            u32 instanceCount = 0;
+            u32 firstVertex = 0;
+            u32 indexCount = 0;
+            u32 firstIndex = 0;
+            i32 baseVertex = 0;
+            u32 firstInstance = 0;
+            if (!isIndexed) {
+                const CommandDrawPayload* p = record.TryAs<CommandDrawPayload>();
+                if (p == nullptr) {
                     return fail(ErrorCode::InternalError, "malformed Draw payload");
                 }
-                return ValidateWebGL2Draw(dev, im, dev.m_contextInfo, state, false, payload->vertexCount,
-                                          payload->instanceCount, payload->firstVertex, 0, 0, 0, 0, pos);
-            }
-            case CommandOp::DrawIndexed: {
-                const CommandDrawIndexedPayload* payload = record.TryAs<CommandDrawIndexedPayload>();
-                if (payload == nullptr) {
+                vertexCount = p->vertexCount;
+                instanceCount = p->instanceCount;
+                firstVertex = p->firstVertex;
+            } else {
+                const CommandDrawIndexedPayload* p = record.TryAs<CommandDrawIndexedPayload>();
+                if (p == nullptr) {
                     return fail(ErrorCode::InternalError, "malformed DrawIndexed payload");
                 }
-                return ValidateWebGL2Draw(dev, im, dev.m_contextInfo, state, true, 0, payload->instanceCount, 0,
-                                          payload->indexCount, payload->firstIndex, payload->baseVertex,
-                                          payload->firstInstance, pos);
+                instanceCount = p->instanceCount;
+                indexCount = p->indexCount;
+                firstIndex = p->firstIndex;
+                baseVertex = p->baseVertex;
+                firstInstance = p->firstInstance;
             }
-            case CommandOp::CopyBufferToBuffer: {
-                const CommandCopyBufferToBufferPayload* payload = record.TryAs<CommandCopyBufferToBufferPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed CopyBufferToBuffer payload");
+            if (!executeGl) {
+                return ValidateWebGL2Draw(dev, im, *ctx.contextInfo, state, isIndexed, vertexCount, instanceCount,
+                                          firstVertex, indexCount, firstIndex, baseVertex, firstInstance, pos);
+            }
+            const u64 drawsBefore = im.syncStats.nativeDrawCalls;
+            const Result<void> drawn = ExecuteWebGL2Draw(
+                    *ctx.exec.mutDevice, im, *ctx.contextInfo, state, isIndexed, vertexCount, instanceCount,
+                    firstVertex, indexCount, firstIndex, baseVertex, firstInstance, pos);
+            if (im.syncStats.nativeDrawCalls > drawsBefore) {
+                *ctx.exec.outIssuedNativeCommands = true;
+            }
+            if (drawn.IsErr()) {
+                if (im.enableValidation && ctx.exec.mutDevice->IsContextLost()) {
+                    im.contextLost = true;
+                    ctx.exec.contextInfo->contextLost = true;
+                    ctx.exec.markDeviceLost(ctx.exec.mutDevice);
+                    return Result<void>::Failure(NOVA_GL_DIAG_ERROR(im, ErrorCode::DeviceLost, pos));
                 }
-                const GlBufferEntry* src = im.buffers.Find(payload->source);
-                const GlBufferEntry* dst = im.buffers.Find(payload->destination);
-                if (src == nullptr || dst == nullptr) {
-                    return fail(ErrorCode::InvalidHandle, "copy buffer handle has no WebGL2 buffer object");
-                }
+                return drawn;
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::CopyBufferToBuffer: {
+            const CommandCopyBufferToBufferPayload* payload = record.TryAs<CommandCopyBufferToBufferPayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed CopyBufferToBuffer payload");
+            }
+            const GlBufferEntry* src = im.buffers.Find(payload->source);
+            const GlBufferEntry* dst = im.buffers.Find(payload->destination);
+            if (src == nullptr || dst == nullptr) {
+                return fail(ErrorCode::InvalidHandle, "copy buffer handle has no WebGL2 buffer object");
+            }
+            if (!executeGl) {
                 if (src->isIndexBuffer || dst->isIndexBuffer) {
                     return fail(ErrorCode::UnsupportedPlatform,
                                 "WebGL2 forbids copyBufferSubData on ELEMENT_ARRAY_BUFFER targets");
@@ -1540,21 +1687,121 @@ Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuf
                 }
                 return Result<void>::Success();
             }
-            case CommandOp::CopyBufferToTexture: {
-                const CommandCopyBufferToTexturePayload* payload = record.TryAs<CommandCopyBufferToTexturePayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed CopyBufferToTexture payload");
-                }
+            *ctx.exec.outIssuedNativeCommands = true;
+            ++im.syncStats.nativeCopyCalls;
+            glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(src->glBuffer));
+            glBindBuffer(GL_COPY_WRITE_BUFFER, static_cast<GLuint>(dst->glBuffer));
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                                static_cast<GLintptr>(payload->sourceOffset),
+                                static_cast<GLintptr>(payload->destinationOffset),
+                                static_cast<GLsizeiptr>(payload->size));
+            glBindBuffer(GL_COPY_READ_BUFFER, 0);
+            glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+            if (im.enableValidation) {
+                return NOVA_CHECK_GL_ERR(ctx.exec, im, pos, DrainGlError(), false,
+                                         "WebGL2 context lost during buffer copy",
+                                         "WebGL2 buffer copy failed");
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::CopyBufferToTexture: {
+            const CommandCopyBufferToTexturePayload* payload = record.TryAs<CommandCopyBufferToTexturePayload>();
+            if (payload == nullptr) {
+                return fail(ErrorCode::InternalError, "malformed CopyBufferToTexture payload");
+            }
+            if (!executeGl) {
                 return ResolveCopyBufferToTexture(dev, im, *payload, pos, nullptr);
             }
-            case CommandOp::Barriers: {
-                const CommandBarriersPayload* payload = record.TryAs<CommandBarriersPayload>();
-                if (payload == nullptr || payload->count == 0u) {
-                    return fail(ErrorCode::InvalidArgument, "malformed in-stream Barriers payload");
+            ResolvedB2TCopy copy;
+            const Result<void> validCopy = ResolveCopyBufferToTexture(dev, im, *payload, pos, &copy);
+            if (validCopy.IsErr()) {
+                return validCopy;
+            }
+            const NormalizedTextureDesc& texDesc = copy.texDesc;
+            const GlFormatMapping& textureMapping = copy.mapping;
+            const GlBufferEntry* source = copy.source;
+            GlTextureEntry* dest = copy.dest;
+            const u32 tightRow = copy.tightRow;
+            const u32 bytesPerRow = copy.bytesPerRow;
+            const u32 layer = copy.layer;
+            const GLenum target = copy.target;
+
+            // Pure GPU PBO upload: zero glGetBufferSubData readback, zero CPU copy, zero CPU flip!
+            *ctx.exec.outIssuedNativeCommands = true;
+            ++im.syncStats.nativeCopyCalls;
+            ++im.syncStats.pboTextureUploads;
+            glActiveTexture(GL_TEXTURE0);
+            InvalidateTextureUnitCache(im, 0u);
+            glBindTexture(target, static_cast<GLuint>(dest->glTexture));
+            // ANGLE/D3D11 can round a non-texel-aligned PBO offset down, even with
+            // UNPACK_ALIGNMENT=1. Realign on the GPU using at most one reusable row.
+            const u32 bpp = textureMapping.bytesPerPixel;
+            if (payload->bufferOffset % bpp != 0u ||
+                (payload->extent.height > 1u && bytesPerRow % bpp != 0u)) {
+                if (im.unpackRowBuffer == 0) {
+                    glGenBuffers(1, &im.unpackRowBuffer);
+                    if (im.unpackRowBuffer == 0) {
+                        const u32 err = DrainGlError();
+                        return NOVA_CHECK_GL_ERR(ctx.exec, im, pos, err != 0u ? err : GL_OUT_OF_MEMORY, true,
+                                                 "context lost during PBO row allocation",
+                                                 "PBO row allocation failed");
+                    }
                 }
-                if (state.inPass) {
-                    return fail(ErrorCode::InvalidState, "in-stream Barriers cannot appear inside a render pass");
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, im.unpackRowBuffer);
+                if (im.unpackRowCapacity < tightRow) {
+                    glBufferData(GL_PIXEL_UNPACK_BUFFER, tightRow, nullptr, GL_STREAM_COPY);
+                    const u32 error = DrainGlError();
+                    if (error != 0) {
+                        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                        return NOVA_CHECK_GL_ERR(ctx.exec, im, pos, error, true,
+                                                 "context lost during PBO row allocation",
+                                                 "PBO row allocation failed");
+                    }
+                    im.unpackRowCapacity = tightRow;
                 }
+                glBindBuffer(GL_COPY_READ_BUFFER, source->glBuffer);
+                for (u32 row = 0; row < payload->extent.height; ++row) {
+                    const u32 offset = static_cast<u32>(payload->bufferOffset) + row * bytesPerRow;
+                    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_PIXEL_UNPACK_BUFFER, offset, 0, tightRow);
+                    im.lastUnpackAlignment = UploadSubImage2DOrArray(
+                            target, payload->mipLevel, payload->origin.x, payload->origin.y + row, layer,
+                            payload->extent.width, 1u, tightRow, textureMapping, nullptr);
+                }
+                glBindBuffer(GL_COPY_READ_BUFFER, 0);
+            } else {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, source->glBuffer);
+                const u8* pboOffsetPtr =
+                        reinterpret_cast<const u8*>(static_cast<uintptr_t>(payload->bufferOffset));
+                im.lastUnpackAlignment = UploadSubImage2DOrArray(
+                        target, payload->mipLevel, payload->origin.x, payload->origin.y, layer,
+                        payload->extent.width, payload->extent.height, bytesPerRow, textureMapping, pboOffsetPtr);
+            }
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            dest->storedTopRowFirst = true;
+
+            Extent3D mipExtent;
+            if (texDesc.mipLevels == 1u && texDesc.arrayLayers == 1u &&
+                ComputeMipExtent(texDesc, payload->mipLevel, mipExtent).IsOk() &&
+                payload->origin.x == 0 && payload->origin.y == 0 && payload->origin.z == 0 &&
+                payload->extent.width == mipExtent.width && payload->extent.height == mipExtent.height) {
+                ctx.exec.clearTextureInvalidated(ctx.exec.mutDevice, payload->texture.value);
+            }
+            if (im.enableValidation) {
+                return NOVA_CHECK_GL_ERR(ctx.exec, im, pos, DrainGlError(), false,
+                                         "WebGL2 context lost during PBO buffer-to-texture copy",
+                                         "WebGL2 PBO buffer-to-texture copy failed");
+            }
+            return Result<void>::Success();
+        }
+        case CommandOp::Barriers: {
+            const CommandBarriersPayload* payload = record.TryAs<CommandBarriersPayload>();
+            if (payload == nullptr || payload->count == 0u) {
+                return fail(ErrorCode::InvalidArgument, "malformed in-stream Barriers payload");
+            }
+            if (state.inPass) {
+                return fail(ErrorCode::InvalidState, "in-stream Barriers cannot appear inside a render pass");
+            }
+            if (!executeGl) {
                 const Span<const Barrier> barriers = ctx.cb->Barriers();
                 if (payload->first > barriers.Size() || payload->count > barriers.Size() - payload->first) {
                     return fail(ErrorCode::InvalidArgument, "in-stream Barriers range out of bounds");
@@ -1571,18 +1818,36 @@ Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuf
                         }
                     }
                 }
-                return Result<void>::Success();
+            } else {
+                im.syncStats.inStreamBarriersConsumed += payload->count;
             }
-            default:
-                return fail(ErrorCode::InternalError, "unknown command op in command buffer");
+            return Result<void>::Success();
         }
+        default:
+            return fail(ErrorCode::InternalError, "unknown command op in command buffer");
+    }
 #undef fail
-#undef NOVA_VALIDATE_FAIL
-    };
+#undef NOVA_CMD_FAIL
+}
+
+} // namespace
+
+Result<void> WebGL2Device::ValidateCommandBuffer(const CommandBuffer& commandBuffer) const noexcept {
+    if (m_impl == nullptr || !m_impl->runtimeReady || m_impl->contextLost) {
+        return Result<void>::Failure(
+                NOVA_GL_ERROR(ErrorCode::DeviceLost, "WebGL2 context is unavailable", 0));
+    }
+    Impl& impl = *m_impl;
+
+    WebGL2CommandDispatchCtx vctx;
+    vctx.device = this;
+    vctx.impl = &impl;
+    vctx.cb = &commandBuffer;
+    vctx.contextInfo = &m_contextInfo;
 
     const CommandStreamValidationResult streamCheck = ValidateCommandStream(
-            commandBuffer.Bytes(), commandBuffer.CommandCount(), commandBuffer.Barriers().Size(), validateRecord,
-            &vctx);
+            commandBuffer.Bytes(), commandBuffer.CommandCount(), commandBuffer.Barriers().Size(),
+            &ProcessWebGL2CommandRecord, &vctx);
     if (!streamCheck.ok) {
         const u32 pos = streamCheck.commandPosition != 0u ? streamCheck.commandPosition
                                                           : static_cast<u32>(streamCheck.byteOffset);
@@ -1605,468 +1870,41 @@ Result<void> WebGL2Device::ExecuteCommandBuffer(const CommandBuffer& commandBuff
     }
     Impl& impl = *m_impl;
 
-#define NOVA_EXEC_FAIL2(code, message) FailWith(impl, (code), (message), 0u)
-#define NOVA_EXEC_FAIL3(code, message, position) FailWith(impl, (code), (message), (position))
-#define NOVA_EXEC_PICK(_1, _2, _3, NAME, ...) NAME
-#define fail(...) NOVA_EXEC_PICK(__VA_ARGS__, NOVA_EXEC_FAIL3, NOVA_EXEC_FAIL2)(__VA_ARGS__)
+    WebGL2CommandDispatchCtx ectx;
+    ectx.device = this;
+    ectx.impl = &impl;
+    ectx.cb = &commandBuffer;
+    ectx.contextInfo = &m_contextInfo;
+    ectx.exec.mutDevice = this;
+    ectx.exec.contextInfo = &m_contextInfo;
+    ectx.exec.markDeviceLost = [](WebGL2Device* dev) noexcept { dev->MarkDeviceLost(ErrorCode::DeviceLost); };
+    ectx.exec.clearTextureInvalidated = [](WebGL2Device* dev, u64 handleRaw) noexcept {
+        dev->ClearResourceContentsInvalidated(ResourceKind::Texture, handleRaw);
+    };
+    ectx.exec.outIssuedNativeCommands = &outIssuedNativeCommands;
 
-    DrawState state;
     CommandStreamReader reader(commandBuffer.Bytes());
     CommandRecordView record;
+    const CommandOpSpec dummySpec{};
     while (reader.Next(record)) {
         outExecutedCommands = record.commandIndex + 1u;
-        const u32 pos = outExecutedCommands;
-        switch (record.op) {
-            case CommandOp::BeginRenderPass: {
-                const CommandBeginRenderPassPayload* payload = record.TryAs<CommandBeginRenderPassPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed BeginRenderPass payload", pos);
-                }
-                if (state.inPass) {
-                    return fail(ErrorCode::InvalidState, "nested render pass in command buffer", pos);
-                }
-                WebGL2FramebufferDesc framebufferDesc;
-                framebufferDesc.colorCount = payload->colorCount;
-                AttachmentInfo colorInfos[4];
-                for (u32 i = 0; i < payload->colorCount; ++i) {
-                    framebufferDesc.colorViews[i] = payload->colorAttachments[i].view;
-                }
-                if (payload->hasDepth != 0) {
-                    framebufferDesc.depthView = payload->depthAttachment.view;
-                }
-                const Result<void> valid = ValidateFramebufferAttachments(framebufferDesc);
-                if (valid.IsErr()) {
-                    return valid;
-                }
-                for (u32 i = 0; i < payload->colorCount; ++i) {
-                    const Result<void> resolved = ResolveAttachmentInfo(*this, impl, framebufferDesc.colorViews[i],
-                                                                        false, colorInfos[i]);
-                    if (resolved.IsErr()) {
-                        return resolved;
-                    }
-                }
-                AttachmentInfo depthInfo;
-                const AttachmentInfo* depthPtr = nullptr;
-                if (payload->hasDepth != 0) {
-                    const Result<void> resolved =
-                            ResolveAttachmentInfo(*this, impl, framebufferDesc.depthView, true, depthInfo);
-                    if (resolved.IsErr()) {
-                        return resolved;
-                    }
-                    depthPtr = &depthInfo;
-                }
-                const bool passIsDefault =
-                        (payload->colorCount > 0 && colorInfos[0].isDefaultFramebuffer) ||
-                        (payload->hasDepth != 0 && depthInfo.isDefaultFramebuffer);
-                u32 fbo = 0u;
-                if (passIsDefault) {
-                    fbo = 0u;
-                    ++impl.syncStats.defaultFramebufferPasses;
-                } else {
-                    GlFboAttachmentKey key;
-                    key.colorCount = payload->colorCount;
-                    for (u32 i = 0; i < payload->colorCount; ++i) {
-                        key.colorViews[i] = framebufferDesc.colorViews[i].value;
-                        key.colorTextures[i] = colorInfos[i].texture.value;
-                    }
-                    key.depthView = payload->hasDepth != 0 ? framebufferDesc.depthView.value : 0u;
-                    key.depthTexture = payload->hasDepth != 0 ? depthInfo.texture.value : 0u;
-                    const Result<u32> fboResult = EnsureFramebuffer(impl, key, colorInfos, payload->colorCount, depthPtr);
-                    if (fboResult.IsErr()) {
-                        return Result<void>::Failure(fboResult.GetError());
-                    }
-                    fbo = fboResult.Value();
-                }
-                glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fbo));
-                impl.boundFbo = fbo;
-
-                state = DrawState{};
-                state.inPass = true;
-                state.isDefaultFramebuffer = passIsDefault;
-                state.fbo = fbo;
-                state.colorCount = payload->colorCount;
-                if (payload->colorCount > 0) {
-                    state.targetWidth = colorInfos[0].width;
-                    state.targetHeight = colorInfos[0].height;
-                    for (u32 i = 0; i < payload->colorCount; ++i) {
-                        state.colorFormats[i] = colorInfos[i].format;
-                        state.colorTextures[i] = colorInfos[i].texture;
-                    }
-                } else {
-                    state.targetWidth = depthInfo.width;
-                    state.targetHeight = depthInfo.height;
-                }
-                state.depthFormat = payload->hasDepth != 0 ? depthInfo.format : Format::Undefined;
-                state.viewport.x = 0.0f;
-                state.viewport.y = 0.0f;
-                state.viewport.width = static_cast<float>(state.targetWidth);
-                state.viewport.height = static_cast<float>(state.targetHeight);
-                state.viewport.minDepth = 0.0f;
-                state.viewport.maxDepth = 1.0f;
-                state.scissor.x = 0;
-                state.scissor.y = 0;
-                state.scissor.width = state.targetWidth;
-                state.scissor.height = state.targetHeight;
-
-                // Render pass LoadOp::Clear clears the entire attachment; GL
-                // clears respect scissor/masks, so prepare state through cache.
-                SetColorMaskDirect(impl, 0x0F);
-                ApplyScissorState(impl, true, 0, 0, static_cast<i32>(state.targetWidth),
-                                  static_cast<i32>(state.targetHeight));
-                for (u32 i = 0; i < payload->colorCount; ++i) {
-                    const RenderPassColorAttachment& attachment = payload->colorAttachments[i];
-                    if (attachment.loadOp == LoadOp::Clear) {
-                        outIssuedNativeCommands = true;
-                        ++impl.syncStats.nativeClearCalls;
-                        const GLfloat clear[4] = {attachment.clearValue.r, attachment.clearValue.g,
-                                                  attachment.clearValue.b, attachment.clearValue.a};
-                        glClearBufferfv(GL_COLOR, static_cast<GLint>(i), clear);
-                    }
-                }
-                if (payload->hasDepth != 0) {
-                    const RenderPassDepthStencilAttachment& depthAttachment = payload->depthAttachment;
-                    if (depthAttachment.depthLoadOp == LoadOp::Clear) {
-                        outIssuedNativeCommands = true;
-                        ++impl.syncStats.nativeClearCalls;
-                        SetDepthMaskDirect(impl, true);
-                        const GLfloat clearDepth = depthAttachment.depthClearValue;
-                        glClearBufferfv(GL_DEPTH, 0, &clearDepth);
-                    }
-                    if (depthInfo.stencil && depthAttachment.stencilLoadOp == LoadOp::Clear) {
-                        outIssuedNativeCommands = true;
-                        ++impl.syncStats.nativeClearCalls;
-                        SetStencilMaskDirect(impl, 0xFFu);
-                        const GLint clearStencil = static_cast<GLint>(depthAttachment.stencilClearValue);
-                        glClearBufferiv(GL_STENCIL, 0, &clearStencil);
-                    }
-                }
-                if (impl.enableValidation) {
-                    const u32 clearError = DrainGlError();
-                    if (clearError != 0) {
-                        if (impl.lastGlError == 0) {
-                            impl.lastGlError = clearError;
-                        }
-                        if (clearError == kGlContextLostWebgl || clearError == kGlContextLostKhr || IsContextLost()) {
-                            impl.contextLost = true;
-                            m_contextInfo.contextLost = true;
-                            MarkDeviceLost(ErrorCode::DeviceLost);
-                            NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 context lost during render pass clear", clearError);
-                            return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, pos));
-                        }
-                        NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 render pass clear failed", clearError);
-                        return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::InternalError, pos));
-                    }
-                }
-                break;
-            }
-            case CommandOp::EndRenderPass: {
-                if (!state.inPass) {
-                    return fail(ErrorCode::InvalidState, "EndRenderPass without an active render pass", pos);
-                }
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                impl.boundFbo = 0;
-                state.inPass = false;
-                break;
-            }
-            case CommandOp::SetPipeline: {
-                const CommandSetPipelinePayload* payload = record.TryAs<CommandSetPipelinePayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetPipeline payload", pos);
-                }
-                const GlPipelineEntry* glPipe = impl.pipelines.Find(payload->pipeline);
-                if (glPipe == nullptr) {
-                    return fail(ErrorCode::InvalidState, "pipeline has no linked WebGL2 program", pos);
-                }
-                const GlProgramEntry* prog = FindProgramById(impl, glPipe->programId);
-                if (prog == nullptr || prog->glProgram == 0u) {
-                    return fail(ErrorCode::InvalidState, "pipeline shared GL program missing", pos);
-                }
-                state.pipeline = payload->pipeline;
-                for (u32 g = 0; g < prog->bindingPlan.groupCount && g < 4u; ++g) {
-                    state.bindGroups[g] = BindGroupHandle{};
-                }
-                break;
-            }
-            case CommandOp::SetBindGroup: {
-                const CommandSetBindGroupPayload* payload = record.TryAs<CommandSetBindGroupPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetBindGroup payload", pos);
-                }
-                if (payload->group >= 4u) {
-                    return fail(ErrorCode::OutOfCapacity, "bind group index exceeds WebGL2 backend table", pos);
-                }
-                state.bindGroups[payload->group] = payload->bindGroup;
-                break;
-            }
-            case CommandOp::SetVertexBuffer: {
-                const CommandSetVertexBufferPayload* payload = record.TryAs<CommandSetVertexBufferPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetVertexBuffer payload", pos);
-                }
-                if (payload->slot >= 8u) {
-                    return fail(ErrorCode::OutOfCapacity, "vertex buffer slot exceeds WebGL2 backend table", pos);
-                }
-                state.vertexBuffers[payload->slot].handle = payload->buffer;
-                state.vertexBuffers[payload->slot].offset = payload->offset;
-                state.vertexBuffers[payload->slot].bound = true;
-                break;
-            }
-            case CommandOp::SetIndexBuffer: {
-                const CommandSetIndexBufferPayload* payload = record.TryAs<CommandSetIndexBufferPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetIndexBuffer payload", pos);
-                }
-                state.index.handle = payload->buffer;
-                state.index.offset = payload->offset;
-                state.index.format = payload->format;
-                state.index.bound = true;
-                break;
-            }
-            case CommandOp::SetViewport: {
-                const CommandSetViewportPayload* payload = record.TryAs<CommandSetViewportPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetViewport payload", pos);
-                }
-                state.viewport = payload->viewport;
-                break;
-            }
-            case CommandOp::SetScissor: {
-                const CommandSetScissorPayload* payload = record.TryAs<CommandSetScissorPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed SetScissor payload", pos);
-                }
-                state.scissor = payload->scissor;
-                break;
-            }
-            case CommandOp::Draw: {
-                const CommandDrawPayload* payload = record.TryAs<CommandDrawPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed Draw payload", pos);
-                }
-                const u64 drawsBefore = impl.syncStats.nativeDrawCalls;
-                const Result<void> drawn = ExecuteWebGL2Draw(*this, impl, m_contextInfo, state, false,
-                                                             payload->vertexCount, payload->instanceCount,
-                                                             payload->firstVertex, 0, 0, 0, 0, pos);
-                if (impl.syncStats.nativeDrawCalls > drawsBefore) {
-                    outIssuedNativeCommands = true;
-                }
-                if (drawn.IsErr()) {
-                    if (impl.enableValidation && IsContextLost()) {
-                        impl.contextLost = true;
-                        m_contextInfo.contextLost = true;
-                        MarkDeviceLost(ErrorCode::DeviceLost);
-                        return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, pos));
-                    }
-                    return drawn;
-                }
-                break;
-            }
-            case CommandOp::DrawIndexed: {
-                const CommandDrawIndexedPayload* payload = record.TryAs<CommandDrawIndexedPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed DrawIndexed payload", pos);
-                }
-                const u64 drawsBefore = impl.syncStats.nativeDrawCalls;
-                const Result<void> drawn = ExecuteWebGL2Draw(*this, impl, m_contextInfo, state, true, 0,
-                                                             payload->instanceCount, 0, payload->indexCount,
-                                                             payload->firstIndex, payload->baseVertex,
-                                                             payload->firstInstance, pos);
-                if (impl.syncStats.nativeDrawCalls > drawsBefore) {
-                    outIssuedNativeCommands = true;
-                }
-                if (drawn.IsErr()) {
-                    if (impl.enableValidation && IsContextLost()) {
-                        impl.contextLost = true;
-                        m_contextInfo.contextLost = true;
-                        MarkDeviceLost(ErrorCode::DeviceLost);
-                        return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, pos));
-                    }
-                    return drawn;
-                }
-                break;
-            }
-            case CommandOp::CopyBufferToBuffer: {
-                const CommandCopyBufferToBufferPayload* payload = record.TryAs<CommandCopyBufferToBufferPayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed CopyBufferToBuffer payload", pos);
-                }
-                const GlBufferEntry* source = impl.buffers.Find(payload->source);
-                const GlBufferEntry* destination = impl.buffers.Find(payload->destination);
-                if (source == nullptr || destination == nullptr) {
-                    return fail(ErrorCode::InvalidHandle, "copy buffer handle has no WebGL2 buffer object", pos);
-                }
-                outIssuedNativeCommands = true;
-                ++impl.syncStats.nativeCopyCalls;
-                glBindBuffer(GL_COPY_READ_BUFFER, static_cast<GLuint>(source->glBuffer));
-                glBindBuffer(GL_COPY_WRITE_BUFFER, static_cast<GLuint>(destination->glBuffer));
-                glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-                                    static_cast<GLintptr>(payload->sourceOffset),
-                                    static_cast<GLintptr>(payload->destinationOffset),
-                                    static_cast<GLsizeiptr>(payload->size));
-                glBindBuffer(GL_COPY_READ_BUFFER, 0);
-                glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-                if (impl.enableValidation) {
-                    const u32 error = DrainGlError();
-                    if (error != 0) {
-                        if (impl.lastGlError == 0) {
-                            impl.lastGlError = error;
-                        }
-                        if (error == kGlContextLostWebgl || error == kGlContextLostKhr || IsContextLost()) {
-                            impl.contextLost = true;
-                            m_contextInfo.contextLost = true;
-                            MarkDeviceLost(ErrorCode::DeviceLost);
-                            NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 context lost during buffer copy", error);
-                            return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, pos));
-                        }
-                        NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 buffer copy failed", error);
-                        return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::InternalError, pos));
-                    }
-                }
-                break;
-            }
-            case CommandOp::CopyBufferToTexture: {
-                const CommandCopyBufferToTexturePayload* payload = record.TryAs<CommandCopyBufferToTexturePayload>();
-                if (payload == nullptr) {
-                    return fail(ErrorCode::InternalError, "malformed CopyBufferToTexture payload", pos);
-                }
-                ResolvedB2TCopy copy;
-                const Result<void> validCopy = ResolveCopyBufferToTexture(*this, impl, *payload, pos, &copy);
-                if (validCopy.IsErr()) {
-                    return validCopy;
-                }
-                const NormalizedTextureDesc& texDesc = copy.texDesc;
-                const GlFormatMapping& textureMapping = copy.mapping;
-                const GlBufferEntry* source = copy.source;
-                GlTextureEntry* dest = copy.dest;
-                const u32 tightRow = copy.tightRow;
-                const u32 bytesPerRow = copy.bytesPerRow;
-                const u32 layer = copy.layer;
-                const GLenum target = copy.target;
-
-                // Pure GPU PBO upload: zero glGetBufferSubData readback, zero CPU copy, zero CPU flip!
-                outIssuedNativeCommands = true;
-                ++impl.syncStats.nativeCopyCalls;
-                ++impl.syncStats.pboTextureUploads;
-                glActiveTexture(GL_TEXTURE0);
-                InvalidateTextureUnitCache(impl, 0u);
-                glBindTexture(target, static_cast<GLuint>(dest->glTexture));
-                // ANGLE/D3D11 can round a non-texel-aligned PBO offset down, even with
-                // UNPACK_ALIGNMENT=1. Realign on the GPU using at most one reusable row.
-                const u32 bpp = textureMapping.bytesPerPixel;
-                if (payload->bufferOffset % bpp != 0u ||
-                    (payload->extent.height > 1u && bytesPerRow % bpp != 0u)) {
-                    auto allocationFailure = [&](u32 error) -> Result<void> {
-                        if (error == kGlContextLostWebgl || error == kGlContextLostKhr || IsContextLost()) {
-                            impl.contextLost = true;
-                            m_contextInfo.contextLost = true;
-                            ClearGlMapsWithoutDelete(impl);
-                            MarkDeviceLost(ErrorCode::DeviceLost);
-                            return fail(ErrorCode::DeviceLost, "context lost during PBO row allocation", pos);
-                        }
-                        if (impl.lastGlError == 0) {
-                            impl.lastGlError = error;
-                        }
-                        return fail(error == GL_OUT_OF_MEMORY ? ErrorCode::OutOfMemory : ErrorCode::InternalError,
-                                    "PBO row allocation failed", pos);
-                    };
-                    if (impl.unpackRowBuffer == 0) {
-                        glGenBuffers(1, &impl.unpackRowBuffer);
-                        if (impl.unpackRowBuffer == 0) {
-                            return allocationFailure(DrainGlError());
-                        }
-                    }
-                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, impl.unpackRowBuffer);
-                    if (impl.unpackRowCapacity < tightRow) {
-                        glBufferData(GL_PIXEL_UNPACK_BUFFER, tightRow, nullptr, GL_STREAM_COPY);
-                        const u32 error = DrainGlError();
-                        if (error != 0) {
-                            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-                            return allocationFailure(error);
-                        }
-                        impl.unpackRowCapacity = tightRow;
-                    }
-                    glBindBuffer(GL_COPY_READ_BUFFER, source->glBuffer);
-                    for (u32 row = 0; row < payload->extent.height; ++row) {
-                        const u32 offset = static_cast<u32>(payload->bufferOffset) + row * bytesPerRow;
-                        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_PIXEL_UNPACK_BUFFER, offset, 0, tightRow);
-                        impl.lastUnpackAlignment = UploadSubImage2DOrArray(
-                                target, payload->mipLevel, payload->origin.x, payload->origin.y + row, layer,
-                                payload->extent.width, 1u, tightRow, textureMapping, nullptr);
-                    }
-                    glBindBuffer(GL_COPY_READ_BUFFER, 0);
-                } else {
-                    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, source->glBuffer);
-                    const u8* pboOffsetPtr =
-                            reinterpret_cast<const u8*>(static_cast<uintptr_t>(payload->bufferOffset));
-                    impl.lastUnpackAlignment = UploadSubImage2DOrArray(
-                            target, payload->mipLevel, payload->origin.x, payload->origin.y, layer,
-                            payload->extent.width, payload->extent.height, bytesPerRow, textureMapping, pboOffsetPtr);
-                }
-                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-                dest->storedTopRowFirst = true;
-
-                Extent3D mipExtent;
-                if (texDesc.mipLevels == 1u && texDesc.arrayLayers == 1u &&
-                    ComputeMipExtent(texDesc, payload->mipLevel, mipExtent).IsOk() &&
-                    payload->origin.x == 0 && payload->origin.y == 0 && payload->origin.z == 0 &&
-                    payload->extent.width == mipExtent.width && payload->extent.height == mipExtent.height) {
-                    ClearResourceContentsInvalidated(ResourceKind::Texture, payload->texture.value);
-                }
-                if (impl.enableValidation) {
-                    const u32 error = DrainGlError();
-                    if (error != 0) {
-                        if (impl.lastGlError == 0) {
-                            impl.lastGlError = error;
-                        }
-                        if (error == kGlContextLostWebgl || error == kGlContextLostKhr || IsContextLost()) {
-                            impl.contextLost = true;
-                            m_contextInfo.contextLost = true;
-                            MarkDeviceLost(ErrorCode::DeviceLost);
-                            NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 context lost during PBO buffer-to-texture copy", error);
-                            return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, pos));
-                        }
-                        NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 PBO buffer-to-texture copy failed", error);
-                        return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::InternalError, pos));
-                    }
-                }
-                break;
-            }
-            case CommandOp::Barriers: {
-                const CommandBarriersPayload* payload = record.TryAs<CommandBarriersPayload>();
-                if (payload == nullptr || payload->count == 0u) {
-                    return fail(ErrorCode::InvalidArgument, "malformed in-stream Barriers payload", pos);
-                }
-                if (state.inPass) {
-                    return fail(ErrorCode::InvalidState, "in-stream Barriers cannot appear inside a render pass", pos);
-                }
-                impl.syncStats.inStreamBarriersConsumed += payload->count;
-                break;
-            }
-            default:
-                return fail(ErrorCode::InternalError, "unknown command op in command buffer", pos);
+        const Result<void> step = ProcessWebGL2CommandRecord(&ectx, record, dummySpec);
+        if (step.IsErr()) {
+            return step;
         }
     }
-    if (state.inPass) {
-        return fail(ErrorCode::InvalidState, "command buffer ended inside an open render pass");
+    if (ectx.state.inPass) {
+        return FailWith(impl, ErrorCode::InvalidState, "command buffer ended inside an open render pass");
     }
 #if !(defined(NOVA_SHIPPING) && NOVA_SHIPPING)
     // Development without per-command validation checks once per stream.
     // Shipping keeps the dry run, explicit validation and device loss checks.
     if (!impl.enableValidation) {
-        const u32 error = DrainGlError();
-        if (error != 0) {
-            if (impl.lastGlError == 0) {
-                impl.lastGlError = error;
-            }
-            if (error == kGlContextLostWebgl || error == kGlContextLostKhr || IsContextLost()) {
-                impl.contextLost = true;
-                m_contextInfo.contextLost = true;
-                MarkDeviceLost(ErrorCode::DeviceLost);
-                NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 context lost during command submission", error);
-                return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, 0));
-            }
-            NOVA_GL_SET_DIAG_ERR(impl, "WebGL2 command buffer submission failed", error);
-            return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::InternalError, 0));
+        const Result<void> glErr = CheckGlCommandError(ectx.exec, impl, 0u, DrainGlError(), false,
+                                                       "WebGL2 context lost during command submission",
+                                                       "WebGL2 command buffer submission failed");
+        if (glErr.IsErr()) {
+            return glErr;
         }
     }
 #endif
@@ -2078,10 +1916,6 @@ Result<void> WebGL2Device::ExecuteCommandBuffer(const CommandBuffer& commandBuff
         return Result<void>::Failure(NOVA_GL_DIAG_ERROR(impl, ErrorCode::DeviceLost, 0));
     }
     return Result<void>::Success();
-#undef fail
-#undef NOVA_EXEC_PICK
-#undef NOVA_EXEC_FAIL3
-#undef NOVA_EXEC_FAIL2
 }
 
 // ---------------------------------------------------------------------------

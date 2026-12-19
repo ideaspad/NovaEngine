@@ -290,6 +290,30 @@ Result<void> VulkanDevice::Impl::Init(void* window, bool validation) {
             family = adapter.family;
             log.atom = info.limits.nonCoherentAtomSize;
             memcpy(log.adapter, info.deviceName, sizeof(log.adapter));
+            owner.m_caps.limits.maxTextureDimension2D = info.limits.maxImageDimension2D;
+            owner.m_caps.limits.maxVertexBuffers = info.limits.maxVertexInputBindings > 8u ? 8u : info.limits.maxVertexInputBindings;
+            owner.m_caps.limits.maxVertexAttributes = info.limits.maxVertexInputAttributes;
+            owner.m_caps.limits.maxVertexBufferStride = info.limits.maxVertexInputBindingStride;
+            owner.m_caps.limits.maxVertexBufferOffset = 0xFFFFFFFFull;
+            owner.m_caps.limits.maxVertexTextureImageUnits = info.limits.maxPerStageDescriptorSampledImages;
+            owner.m_caps.limits.maxFragmentTextureImageUnits = info.limits.maxPerStageDescriptorSampledImages;
+            owner.m_caps.limits.maxCombinedTextureImageUnits = info.limits.maxDescriptorSetSampledImages;
+            owner.m_caps.limits.hasPerStageTextureUnitLimits = true;
+            owner.m_caps.limits.maxSampledTexturesPerShaderStage = info.limits.maxPerStageDescriptorSampledImages;
+            owner.m_caps.limits.readbackRowAlignment =
+                    info.limits.optimalBufferCopyRowPitchAlignment > 0u
+                            ? static_cast<u32>(info.limits.optimalBufferCopyRowPitchAlignment)
+                            : 1u;
+            owner.m_caps.limits.readbackOffsetAlignment =
+                    info.limits.optimalBufferCopyOffsetAlignment > 0u
+                            ? static_cast<u32>(info.limits.optimalBufferCopyOffsetAlignment)
+                            : 1u;
+            owner.m_caps.limits.supportsIntegerVertexAttributes = true;
+            owner.m_caps.limits.supportsInstancedStepRate = true;
+            owner.m_caps.limits.supportsVertexBufferOffset = true;
+            owner.m_caps.limits.supportsAsyncReadback = true;
+            owner.m_caps.limits.supportsDrawIndexedIndirect = false;
+            owner.m_caps.limits.isLiveHardwareReport = true;
         }
     }
     if (!startup.CanCreateDevice()) {

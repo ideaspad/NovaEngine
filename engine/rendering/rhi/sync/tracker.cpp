@@ -12,14 +12,13 @@ ResourceStateTracker::ResourceStateTracker(AllocatorContext allocator, size_t pe
 
 Result<void> ResourceStateTracker::Initialize(AllocatorContext allocator, size_t pendingUseCapacity) noexcept {
     if (!allocator.IsValid() || pendingUseCapacity == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                           StringView("invalid tracker allocator or capacity"), 1});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid tracker allocator or capacity", 1));
     }
     m_allocator = allocator;
     m_buffers = Array<BufferRecord>(allocator);
     m_textures = Array<TextureRecord>(allocator);
-    m_pendingUses = Array<ResourceUse>(allocator);
-    m_barriers = Array<Barrier>(allocator);
+    m_pendingUses = detail::PodVec<ResourceUse>(allocator);
+    m_barriers = detail::PodVec<Barrier>(allocator);
     if (!m_buffers.Reserve(16) || !m_textures.Reserve(16) || !m_pendingUses.Reserve(pendingUseCapacity) ||
         !m_barriers.Reserve(pendingUseCapacity * 2)) {
         m_buffers.Reset();
@@ -27,7 +26,7 @@ Result<void> ResourceStateTracker::Initialize(AllocatorContext allocator, size_t
         m_pendingUses.Reset();
         m_barriers.Reset();
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("tracker allocation failed"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "tracker allocation failed", 2));
     }
     m_scopeActive = false;
     m_currentScope = 0;
@@ -115,7 +114,9 @@ ResourceStateTracker::TextureSubresource* ResourceStateTracker::EnsureSubresourc
     created.mip = mip;
     created.layer = layer;
     created.aspect = aspect;
-    if (!texture.subresources.TryPushBack(created)) {
+    created.committedRegions = detail::PodVec<Rect2U>(m_allocator);
+    created.candidateRegions = detail::PodVec<Rect2U>(m_allocator);
+    if (!texture.subresources.TryPushBack(std::move(created))) {
         return nullptr;
     }
     return texture.subresources.TryGet(texture.subresources.Size() - 1);
@@ -124,28 +125,28 @@ ResourceStateTracker::TextureSubresource* ResourceStateTracker::EnsureSubresourc
 Result<void> ResourceStateTracker::RegisterBuffer(u64 handleRaw, u64 sizeBytes) noexcept {
     if (handleRaw == 0 || sizeBytes == 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("invalid buffer registration"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid buffer registration", 1));
     }
     if (FindBuffer(handleRaw) != nullptr) {
         return Result<void>::Failure(
-                Error{ErrorCode::AlreadyExists, StringView("RHI.StateTracker"), StringView("buffer already registered"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.StateTracker", "buffer already registered", 2));
     }
     if (!m_buffers.Reserve(m_buffers.Size() + 1)) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("buffer table allocation failed"), 3});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "buffer table allocation failed", 3));
     }
     BufferRecord record;
     record.handle = handleRaw;
     record.size = sizeBytes;
-    record.committedValid = Array<ByteInterval>(m_allocator);
-    record.candidateValid = Array<ByteInterval>(m_allocator);
+    record.committedValid = detail::PodVec<ByteInterval>(m_allocator);
+    record.candidateValid = detail::PodVec<ByteInterval>(m_allocator);
     if (!record.committedValid.Reserve(16) || !record.candidateValid.Reserve(16)) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("buffer range allocation failed"), 4});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "buffer range allocation failed", 4));
     }
     if (!m_buffers.TryPushBack(std::move(record))) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("buffer table push failed"), 5});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "buffer table push failed", 5));
     }
     return Result<void>::Success();
 }
@@ -153,15 +154,15 @@ Result<void> ResourceStateTracker::RegisterBuffer(u64 handleRaw, u64 sizeBytes) 
 Result<void> ResourceStateTracker::RegisterTexture(u64 handleRaw, const NormalizedTextureDesc& desc) noexcept {
     if (handleRaw == 0 || desc.mipLevels == 0 || desc.arrayLayers == 0) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("invalid texture registration"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid texture registration", 1));
     }
     if (FindTexture(handleRaw) != nullptr) {
         return Result<void>::Failure(
-                Error{ErrorCode::AlreadyExists, StringView("RHI.StateTracker"), StringView("texture already registered"), 2});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.StateTracker", "texture already registered", 2));
     }
     if (!m_textures.Reserve(m_textures.Size() + 1)) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("texture table allocation failed"), 3});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "texture table allocation failed", 3));
     }
     TextureRecord record;
     record.handle = handleRaw;
@@ -169,7 +170,7 @@ Result<void> ResourceStateTracker::RegisterTexture(u64 handleRaw, const Normaliz
     record.subresources = Array<TextureSubresource>(m_allocator);
     if (!m_textures.TryPushBack(std::move(record))) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("texture table push failed"), 4});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "texture table push failed", 4));
     }
     return Result<void>::Success();
 }
@@ -315,7 +316,7 @@ bool ResourceStateTracker::TextureRangesOverlap(const ResourceUse& a, const Reso
 Result<void> ResourceStateTracker::BeginScope(u64 scopeId) noexcept {
     if (m_scopeActive) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidState, StringView("RHI.StateTracker"), StringView("scope already active"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.StateTracker", "scope already active", 1));
     }
     m_pendingUses.Clear();
     m_currentScope = scopeId;
@@ -328,30 +329,27 @@ Result<void> ResourceStateTracker::BeginScope(u64 scopeId) noexcept {
 Result<void> ResourceStateTracker::RecordUse(const ResourceUse& use) noexcept {
     if (!m_scopeActive) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidState, StringView("RHI.StateTracker"), StringView("use recorded outside scope"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.StateTracker", "use recorded outside scope", 1));
     }
     if (use.handle == 0 || use.stages == PipelineStage::None || use.access == AccessFlags::None) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                           StringView("undeclared pipeline stage or access in usage"), 2});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "undeclared pipeline stage or access in usage", 2));
     }
     if (use.writes && (static_cast<u64>(use.access) & static_cast<u64>(AllWriteAccess())) == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                           StringView("write use declares no write access"), 3});
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "write use declares no write access", 3));
     }
     if (use.kind == ResourceKind::Buffer) {
         BufferRecord* buffer = FindBuffer(use.handle);
         if (buffer == nullptr) {
             return Result<void>::Failure(
-                    Error{ErrorCode::NotFound, StringView("RHI.StateTracker"), StringView("buffer is not registered"), 4});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "buffer is not registered", 4));
         }
         if (use.sizeBytes == 0) {
             if (use.offset != 0) {
-                return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                                   StringView("whole-buffer use must have offset 0"), 5});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "whole-buffer use must have offset 0", 5));
             }
         } else if (use.offset > buffer->size || use.sizeBytes > buffer->size - use.offset) {
             return Result<void>::Failure(
-                    Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("buffer use range exceeds size"), 6});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "buffer use range exceeds size", 6));
         }
         for (size_t i = 0; i < m_pendingUses.Size(); ++i) {
             const ResourceUse* other = m_pendingUses.TryGet(i);
@@ -363,31 +361,26 @@ Result<void> ResourceStateTracker::RecordUse(const ResourceUse& use) noexcept {
             const u64 bOff = use.offset;
             const u64 bSize = use.sizeBytes == 0 ? buffer->size - use.offset : use.sizeBytes;
             if (BufferRangesOverlap(aOff, aSize, bOff, bSize) && (other->writes || use.writes)) {
-                return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("RHI.StateTracker"),
-                                                   StringView("overlapping read/write buffer use in same scope"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.StateTracker", "overlapping read/write buffer use in same scope", static_cast<u32>(i + 1)));
             }
         }
     } else if (use.kind == ResourceKind::Texture) {
         TextureRecord* texture = FindTexture(use.handle);
         if (texture == nullptr) {
             return Result<void>::Failure(
-                    Error{ErrorCode::NotFound, StringView("RHI.StateTracker"), StringView("texture is not registered"), 7});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "texture is not registered", 7));
         }
         if (use.layout == ResourceLayout::Undefined) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                               StringView("image usage must declare a layout"), 8});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "image usage must declare a layout", 8));
         }
         if (use.mipLevelCount == 0 || use.layerCount == 0 || use.baseMipLevel >= texture->desc.mipLevels ||
             use.mipLevelCount > texture->desc.mipLevels - use.baseMipLevel ||
             use.baseArrayLayer >= texture->desc.arrayLayers ||
             use.layerCount > texture->desc.arrayLayers - use.baseArrayLayer) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                               StringView("texture use subresource range exceeds texture"), 9});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "texture use subresource range exceeds texture", 9));
         }
         if (!TextureFormatSupportsAspect(texture->desc.format, use.aspect)) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"),
-                                               StringView("texture use aspect incompatible with format"), 10});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "texture use aspect incompatible with format", 10));
         }
         for (size_t i = 0; i < m_pendingUses.Size(); ++i) {
             const ResourceUse* other = m_pendingUses.TryGet(i);
@@ -395,27 +388,25 @@ Result<void> ResourceStateTracker::RecordUse(const ResourceUse& use) noexcept {
                 continue;
             }
             if (TextureRangesOverlap(*other, use) && (other->writes || use.writes)) {
-                return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("RHI.StateTracker"),
-                                                   StringView("overlapping read/write texture use in same scope"),
-                                                   static_cast<u32>(i + 1)});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.StateTracker", "overlapping read/write texture use in same scope", static_cast<u32>(i + 1)));
             }
         }
     } else {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("unsupported resource kind"), 11});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "unsupported resource kind", 11));
     }
     if (!m_pendingUses.Reserve(m_pendingUses.Size() + 1)) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("pending use table allocation failed"), 12});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "pending use table allocation failed", 12));
     }
     if (!m_pendingUses.TryPushBack(use)) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"), StringView("pending use push failed"), 13});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "pending use push failed", 13));
     }
     return Result<void>::Success();
 }
 
-bool ResourceStateTracker::RangeCovered(const Array<ByteInterval>& intervals, u64 offset, u64 end) noexcept {
+bool ResourceStateTracker::RangeCovered(const detail::PodVec<ByteInterval>& intervals, u64 offset, u64 end) noexcept {
     if (offset >= end) {
         return true;
     }
@@ -436,7 +427,7 @@ bool ResourceStateTracker::RangeCovered(const Array<ByteInterval>& intervals, u6
     return position >= end;
 }
 
-bool ResourceStateTracker::AddInterval(Array<ByteInterval>& intervals, u64 offset, u64 end) noexcept {
+bool ResourceStateTracker::AddInterval(detail::PodVec<ByteInterval>& intervals, u64 offset, u64 end) noexcept {
     if (offset >= end) {
         return true;
     }
@@ -490,7 +481,7 @@ bool ResourceStateTracker::AddInterval(Array<ByteInterval>& intervals, u64 offse
     return true;
 }
 
-bool ResourceStateTracker::RemoveInterval(Array<ByteInterval>& intervals, u64 offset, u64 end) noexcept {
+bool ResourceStateTracker::RemoveInterval(detail::PodVec<ByteInterval>& intervals, u64 offset, u64 end) noexcept {
     if (offset >= end) {
         return true;
     }
@@ -540,17 +531,38 @@ bool ResourceStateTracker::RemoveInterval(Array<ByteInterval>& intervals, u64 of
     return true;
 }
 
-bool ResourceStateTracker::CopyIntervals(const Array<ByteInterval>& from, Array<ByteInterval>& to) noexcept {
-    to.Clear();
-    if (!to.Reserve(from.Size())) {
+bool ResourceStateTracker::CopyIntervals(const detail::PodVec<ByteInterval>& from,
+                                         detail::PodVec<ByteInterval>& to) noexcept {
+    return to.AssignCopy(from.Data(), from.Size());
+}
+
+bool ResourceStateTracker::CopyRects(const detail::PodVec<Rect2U>& from, detail::PodVec<Rect2U>& to) noexcept {
+    return to.AssignCopy(from.Data(), from.Size());
+}
+
+bool ResourceStateTracker::AddRect(detail::PodVec<Rect2U>& rects, Rect2U rect) noexcept {
+    if (rect.x0 >= rect.x1 || rect.y0 >= rect.y1) {
+        return true;
+    }
+    size_t i = 0;
+    while (i < rects.Size()) {
+        const Rect2U* r = rects.TryGet(i);
+        if (r->x0 <= rect.x0 && r->y0 <= rect.y0 && r->x1 >= rect.x1 && r->y1 >= rect.y1) {
+            return true;
+        }
+        if (rect.x0 <= r->x0 && rect.y0 <= r->y0 && rect.x1 >= r->x1 && rect.y1 >= r->y1) {
+            if (i + 1u < rects.Size()) {
+                *rects.TryGet(i) = *rects.TryGet(rects.Size() - 1u);
+            }
+            rects.PopBack();
+            continue;
+        }
+        ++i;
+    }
+    if (!rects.Reserve(rects.Size() + 1u)) {
         return false;
     }
-    for (size_t i = 0; i < from.Size(); ++i) {
-        if (!to.TryPushBack(*from.TryGet(i))) {
-            return false;
-        }
-    }
-    return true;
+    return rects.TryPushBack(rect);
 }
 
 bool ResourceStateTracker::IsBookedUseContentValid(const ResourceUse& use, u32 useIndex) const noexcept {
@@ -651,14 +663,12 @@ bool ResourceStateTracker::EmitBarrier(TrackedState& previous, const ResourceUse
 Result<void> ResourceStateTracker::EndScope() noexcept {
     if (!m_scopeActive) {
         return Result<void>::Failure(
-                Error{ErrorCode::InvalidState, StringView("RHI.StateTracker"), StringView("no active scope"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.StateTracker", "no active scope", 1));
     }
     for (size_t i = 0; i < m_pendingUses.Size(); ++i) {
         const ResourceUse* use = m_pendingUses.TryGet(i);
         if (!IsBookedUseContentValid(*use, static_cast<u32>(i + 1))) {
-            return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("RHI.StateTracker"),
-                                               StringView("uninitialized read of resource contents"),
-                                               static_cast<u32>(i + 1)});
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.StateTracker", "uninitialized read of resource contents", static_cast<u32>(i + 1)));
         }
     }
     const size_t start = m_barriers.Size();
@@ -667,34 +677,29 @@ Result<void> ResourceStateTracker::EndScope() noexcept {
         if (use->kind == ResourceKind::Buffer) {
             BufferRecord* buffer = FindBuffer(use->handle);
             if (buffer == nullptr) {
-                return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.StateTracker"),
-                                                   StringView("buffer unregistered before EndScope"), 1});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "buffer unregistered before EndScope", 1));
             }
             const u64 offset = use->offset;
             const u64 size = use->sizeBytes == 0 ? buffer->size : use->sizeBytes;
             if (!EmitBarrier(buffer->candidate, *use, ResourceKind::Buffer, use->handle, 0, 0, TextureAspect::Color,
                              false, offset, size)) {
-                return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"),
-                                                   StringView("barrier table allocation failed"), 2});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "barrier table allocation failed", 2));
             }
             if (use->discardContents) {
                 if (!RemoveInterval(buffer->candidateValid, offset, offset + size)) {
-                    return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"),
-                                                       StringView("valid range discard allocation failed"), 6});
+                    return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "valid range discard allocation failed", 6));
                 }
                 buffer->candidate.contentsValid = RangeCovered(buffer->candidateValid, 0, buffer->size);
             } else if (use->writes) {
                 if (!AddInterval(buffer->candidateValid, offset, offset + size)) {
-                    return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"),
-                                                       StringView("valid range allocation failed"), 3});
+                    return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "valid range allocation failed", 3));
                 }
                 buffer->candidate.contentsValid = RangeCovered(buffer->candidateValid, 0, buffer->size);
             }
         } else if (use->kind == ResourceKind::Texture) {
             TextureRecord* texture = FindTexture(use->handle);
             if (texture == nullptr) {
-                return Result<void>::Failure(Error{ErrorCode::NotFound, StringView("RHI.StateTracker"),
-                                                   StringView("texture unregistered before EndScope"), 4});
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "texture unregistered before EndScope", 4));
             }
             TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
             u32 aspectCount = 0;
@@ -704,19 +709,28 @@ Result<void> ResourceStateTracker::EndScope() noexcept {
                     for (u32 a = 0; a < aspectCount; ++a) {
                         TextureSubresource* sub = EnsureSubresource(*texture, mip, layer, aspects[a]);
                         if (sub == nullptr) {
-                            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"),
-                                                               StringView("subresource table allocation failed"), 4});
+                            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "subresource table allocation failed", 4));
                         }
                         if (!EmitBarrier(sub->candidate, *use, ResourceKind::Texture, use->handle, mip, layer,
                                          aspects[a], true, 0, 0)) {
-                            return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("RHI.StateTracker"),
-                                                               StringView("barrier table allocation failed"), 5});
+                            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "barrier table allocation failed", 5));
                         }
                         if (use->discardContents) {
                             sub->candidate.contentsValid = false;
+                            sub->candidateRegions.Clear();
                         } else if (use->writes) {
-                            sub->candidate.contentsValid =
+                            const bool nowValid =
                                     use->fullCoverage || (sub->candidate.contentsValid && use->needsOldContents);
+                            sub->candidate.contentsValid = nowValid;
+                            if (use->fullCoverage) {
+                                Extent3D mipExt{};
+                                if (ComputeMipExtent(texture->desc, mip, mipExt).IsOk()) {
+                                    sub->candidateRegions.Clear();
+                                    (void)AddRect(sub->candidateRegions, Rect2U{0, 0, mipExt.width, mipExt.height});
+                                }
+                            } else if (!nowValid) {
+                                sub->candidateRegions.Clear();
+                            }
                         }
                     }
                 }
@@ -748,6 +762,7 @@ void ResourceStateTracker::CommitSubmission() noexcept {
         for (size_t j = 0; j < texture->subresources.Size(); ++j) {
             TextureSubresource* sub = texture->subresources.TryGet(j);
             sub->committed = sub->candidate;
+            (void)CopyRects(sub->candidateRegions, sub->committedRegions);
         }
     }
     m_pendingUses.Clear();
@@ -769,6 +784,7 @@ void ResourceStateTracker::AbortSubmission() noexcept {
         for (size_t j = 0; j < texture->subresources.Size(); ++j) {
             TextureSubresource* sub = texture->subresources.TryGet(j);
             sub->candidate = sub->committed;
+            (void)CopyRects(sub->committedRegions, sub->candidateRegions);
         }
     }
     m_pendingUses.Clear();
@@ -813,8 +829,91 @@ void ResourceStateTracker::InvalidateResourceContents(ResourceKind kind, u64 han
             TextureSubresource* sub = texture->subresources.TryGet(j);
             sub->committed.contentsValid = false;
             sub->candidate.contentsValid = false;
+            sub->committedRegions.Clear();
+            sub->candidateRegions.Clear();
         }
     }
+}
+
+Result<void> ResourceStateTracker::MarkExternalBufferWritten(BufferHandle handle, u64 offset, u64 sizeBytes,
+                                                             bool commitImmediately) noexcept {
+    if (!handle.IsValid() || sizeBytes == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "external buffer write requires valid handle and nonzero size", 1));
+    }
+    BufferRecord* buffer = FindBuffer(handle.value);
+    if (buffer == nullptr) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "buffer not registered", 2));
+    }
+    if (offset > buffer->size || sizeBytes > buffer->size - offset) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "external buffer write exceeds buffer size", 3));
+    }
+    if (!AddInterval(buffer->candidateValid, offset, offset + sizeBytes)) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "range allocation failed", 4));
+    }
+    buffer->candidate.contentsValid = RangeCovered(buffer->candidateValid, 0, buffer->size);
+    if (commitImmediately) {
+        if (!AddInterval(buffer->committedValid, offset, offset + sizeBytes)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "committed range allocation failed", 5));
+        }
+        buffer->committed.contentsValid = RangeCovered(buffer->committedValid, 0, buffer->size);
+    }
+    return Result<void>::Success();
+}
+
+Result<void> ResourceStateTracker::MarkExternalTextureRegionWritten(TextureHandle handle, u32 mipLevel, u32 arrayLayer,
+                                                                    TextureAspect aspect, Origin3D origin,
+                                                                    Extent3D extent, ResourceLayout layout,
+                                                                    bool commitImmediately) noexcept {
+    if (!handle.IsValid() || extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "external texture write requires valid handle and nonzero extent", 1));
+    }
+    TextureRecord* texture = FindTexture(handle.value);
+    if (texture == nullptr) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "texture not registered", 2));
+    }
+    if (mipLevel >= texture->desc.mipLevels || arrayLayer >= texture->desc.arrayLayers) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "external texture mip or layer out of range", 3));
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(texture->desc, mipLevel, mipExtent).IsErr() || origin.x > mipExtent.width ||
+        extent.width > mipExtent.width - origin.x || origin.y > mipExtent.height ||
+        extent.height > mipExtent.height - origin.y || origin.z > mipExtent.depth ||
+        extent.depth > mipExtent.depth - origin.z) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "external texture write region out of bounds", 4));
+    }
+    TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+    u32 aspectCount = 0;
+    if (!ResolveAspects(texture->desc.format, aspect, aspects, aspectCount)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "external texture write aspect incompatible with format", 5));
+    }
+    const Rect2U region{origin.x, origin.y, origin.x + extent.width, origin.y + extent.height};
+    const Rect2U fullMip{0, 0, mipExtent.width, mipExtent.height};
+    for (u32 a = 0; a < aspectCount; ++a) {
+        TextureSubresource* sub = EnsureSubresource(*texture, mipLevel, arrayLayer, aspects[a]);
+        if (sub == nullptr) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "subresource table allocation failed", 6));
+        }
+        if (!AddRect(sub->candidateRegions, region)) {
+            return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "candidate region allocation failed", 7));
+        }
+        if (layout != ResourceLayout::Undefined) {
+            sub->candidate.layout = layout;
+        }
+        sub->candidate.contentsValid = IsRectCoveredByUnion2D(sub->candidateRegions.AsSpan(), fullMip);
+        if (commitImmediately) {
+            if (!AddRect(sub->committedRegions, region)) {
+                return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.StateTracker", "committed region allocation failed", 8));
+            }
+            if (layout != ResourceLayout::Undefined) {
+                sub->committed.layout = layout;
+            }
+            sub->committed.contentsValid = IsRectCoveredByUnion2D(sub->committedRegions.AsSpan(), fullMip);
+        }
+    }
+    return Result<void>::Success();
 }
 
 Result<ResourceSnapshot> ResourceStateTracker::Query(ResourceKind kind, u64 handleRaw, u32 mipLevel, u32 arrayLayer,
@@ -824,7 +923,7 @@ Result<ResourceSnapshot> ResourceStateTracker::Query(ResourceKind kind, u64 hand
         const BufferRecord* buffer = FindBuffer(handleRaw);
         if (buffer == nullptr) {
             return Result<ResourceSnapshot>::Failure(
-                    Error{ErrorCode::NotFound, StringView("RHI.StateTracker"), StringView("buffer not registered"), 1});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "buffer not registered", 1));
         }
         const TrackedState& state = candidate ? buffer->candidate : buffer->committed;
         snapshot.frontierStages = state.frontierStages;
@@ -840,7 +939,7 @@ Result<ResourceSnapshot> ResourceStateTracker::Query(ResourceKind kind, u64 hand
         const TextureRecord* texture = FindTexture(handleRaw);
         if (texture == nullptr) {
             return Result<ResourceSnapshot>::Failure(
-                    Error{ErrorCode::NotFound, StringView("RHI.StateTracker"), StringView("texture not registered"), 2});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "texture not registered", 2));
         }
         const TextureSubresource* sub = FindSubresource(*texture, mipLevel, arrayLayer, aspect);
         if (sub == nullptr) {
@@ -856,7 +955,7 @@ Result<ResourceSnapshot> ResourceStateTracker::Query(ResourceKind kind, u64 hand
         return Result<ResourceSnapshot>::Success(snapshot);
     }
     return Result<ResourceSnapshot>::Failure(
-            Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("unsupported resource kind"), 3});
+            NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "unsupported resource kind", 3));
 }
 
 Result<bool> ResourceStateTracker::IsBufferRangeValid(u64 handleRaw, u64 offset, u64 sizeBytes,
@@ -864,20 +963,91 @@ Result<bool> ResourceStateTracker::IsBufferRangeValid(u64 handleRaw, u64 offset,
     const BufferRecord* buffer = FindBuffer(handleRaw);
     if (buffer == nullptr) {
         return Result<bool>::Failure(
-                Error{ErrorCode::NotFound, StringView("RHI.StateTracker"), StringView("buffer not registered"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "buffer not registered", 1));
     }
     if (sizeBytes == 0) {
         if (offset != 0) {
             return Result<bool>::Failure(
-                    Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("invalid whole range"), 2});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid whole range", 2));
         }
         sizeBytes = buffer->size;
     } else if (offset > buffer->size || sizeBytes > buffer->size - offset) {
         return Result<bool>::Failure(
-                Error{ErrorCode::InvalidArgument, StringView("RHI.StateTracker"), StringView("range exceeds buffer"), 3});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "range exceeds buffer", 3));
     }
     return Result<bool>::Success(RangeCovered(candidate ? buffer->candidateValid : buffer->committedValid, offset,
                                               offset + sizeBytes));
+}
+
+Result<bool> ResourceStateTracker::IsTextureRegionValid(TextureHandle handle, u32 mipLevel, u32 arrayLayer,
+                                                        TextureAspect aspect, Origin3D origin, Extent3D extent,
+                                                        bool candidate) const noexcept {
+    if (!handle.IsValid() || extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return Result<bool>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid texture region query", 1));
+    }
+    const TextureRecord* texture = FindTexture(handle.value);
+    if (texture == nullptr) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "texture not registered", 2));
+    }
+    if (mipLevel >= texture->desc.mipLevels || arrayLayer >= texture->desc.arrayLayers) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "mip or layer out of range", 3));
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(texture->desc, mipLevel, mipExtent).IsErr() || origin.x > mipExtent.width ||
+        extent.width > mipExtent.width - origin.x || origin.y > mipExtent.height ||
+        extent.height > mipExtent.height - origin.y || origin.z > mipExtent.depth ||
+        extent.depth > mipExtent.depth - origin.z) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "region out of bounds", 4));
+    }
+    TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+    u32 aspectCount = 0;
+    if (!ResolveAspects(texture->desc.format, aspect, aspects, aspectCount)) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid aspect", 5));
+    }
+    const Rect2U target{origin.x, origin.y, origin.x + extent.width, origin.y + extent.height};
+    for (u32 a = 0; a < aspectCount; ++a) {
+        const TextureSubresource* sub = FindSubresource(*texture, mipLevel, arrayLayer, aspects[a]);
+        if (sub == nullptr) {
+            return Result<bool>::Success(false);
+        }
+        const TrackedState& state = candidate ? sub->candidate : sub->committed;
+        if (state.contentsValid) {
+            continue;
+        }
+        const detail::PodVec<Rect2U>& regions = candidate ? sub->candidateRegions : sub->committedRegions;
+        if (!IsRectCoveredByUnion2D(regions.AsSpan(), target)) {
+            return Result<bool>::Success(false);
+        }
+    }
+    return Result<bool>::Success(true);
+}
+
+Result<bool> ResourceStateTracker::IsTextureSubresourceValid(TextureHandle handle, u32 mipLevel, u32 arrayLayer,
+                                                             TextureAspect aspect, bool candidate) const noexcept {
+    if (!handle.IsValid()) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid texture handle", 1));
+    }
+    const TextureRecord* texture = FindTexture(handle.value);
+    if (texture == nullptr) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::NotFound, "RHI.StateTracker", "texture not registered", 2));
+    }
+    if (mipLevel >= texture->desc.mipLevels || arrayLayer >= texture->desc.arrayLayers) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "mip or layer out of range", 3));
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(texture->desc, mipLevel, mipExtent).IsErr()) {
+        return Result<bool>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.StateTracker", "invalid mip extent", 4));
+    }
+    return IsTextureRegionValid(handle, mipLevel, arrayLayer, aspect, Origin3D{0, 0, 0},
+                                Extent3D{mipExtent.width, mipExtent.height, 1}, candidate);
 }
 
 } // namespace nova::rhi

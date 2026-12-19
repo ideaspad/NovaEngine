@@ -7,6 +7,7 @@ import tempfile
 
 from .atlas import atlas, texture
 from .prefab import prefab
+from .presentation_cook import PresentationCookReport, cook_presentation
 from .registry import (MAX_FILE_BYTES, MAX_MANIFEST_BYTES, TARGETS, CookError, atomic_write,
                        canonical, digest, document, plan, scan)
 

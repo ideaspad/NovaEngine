@@ -79,14 +79,22 @@ struct DevicePreflightHandle {
 
     [[nodiscard]] Result<FramePreflightResult> Preflight(const FramePreflightRequest& request) const noexcept {
         if (!IsValid()) {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+            return Result<FramePreflightResult>::Failure(Error{ErrorCode::InvalidState, StringView(), StringView(), 0});
+#else
             return Result<FramePreflightResult>::Failure(
                     Error{ErrorCode::InvalidState, StringView("RHI.Preflight"),
                           StringView("preflight handle is not bound to a device"), 0});
+#endif
         }
         if (request.expectedEpoch != epoch) {
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+            return Result<FramePreflightResult>::Failure(Error{ErrorCode::CrossContext, StringView(), StringView(), 0});
+#else
             return Result<FramePreflightResult>::Failure(
                     Error{ErrorCode::CrossContext, StringView("RHI.Preflight"),
                           StringView("preflight handle belongs to a different device epoch"), 0});
+#endif
         }
         return preflight(context, request);
     }

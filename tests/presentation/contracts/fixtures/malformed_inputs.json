@@ -1,0 +1,220 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/malformed_inputs",
+  "purpose": "Frozen negative-control & malformed input fixtures covering JSON syntax, effect schema 2 semantic violations, NPAC catalog corruption, and script protocol violations (V00, V01, V04, V09, V17).",
+  "malformedJsonSyntaxRaw": "{\"schema\": 2, \"assetGuid\": \"ab00000000000001\", \"emitters\": [{\"emitterId\": 10,]}",
+  "duplicateJsonKeyRaw": "{\"schema\": 2, \"assetGuid\": \"ab00000000000001\", \"seed\": 1, \"seed\": 2, \"clock\": \"visual\", \"stepHz\": 120, \"mode\": \"auto\", \"recovery\": \"continuous\", \"emitters\": []}",
+  "effectRejections": [
+    {
+      "id": "zero_asset_guid",
+      "expectedErrorLayer": "P12_scan",
+      "expectedFieldPath": "/assetGuid",
+      "payload": {
+        "schema": 2,
+        "assetGuid": "0000000000000000",
+        "clock": "visual",
+        "stepHz": 120,
+        "seed": 424242,
+        "mode": "auto",
+        "recovery": "continuous",
+        "emitters": [
+          {
+            "emitterId": 10,
+            "space": "local",
+            "maxParticles": 1,
+            "bursts": [{"time": 0, "count": 1}],
+            "lifetime": 0.75,
+            "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+          }
+        ]
+      }
+    },
+    {
+      "id": "negative_capacity",
+      "expectedErrorLayer": "P12_scan",
+      "expectedFieldPath": "/emitters/0/maxParticles",
+      "payload": {
+        "schema": 2,
+        "assetGuid": "ab00000000000010",
+        "clock": "visual",
+        "stepHz": 120,
+        "seed": 424242,
+        "mode": "auto",
+        "recovery": "continuous",
+        "emitters": [
+          {
+            "emitterId": 10,
+            "space": "local",
+            "maxParticles": -1,
+            "bursts": [{"time": 0, "count": 1}],
+            "lifetime": 0.75,
+            "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+          }
+        ]
+      }
+    },
+    {
+      "id": "missing_parent_emitter_99",
+      "description": "Canonical error-location vector from effect-asset.md §4: change emitter 30 onDeath.source to 99.",
+      "expectedErrorLayer": "P12_graph",
+      "expectedAssetGuid": "ab00000000000001",
+      "expectedEmitterId": 30,
+      "expectedFieldPath": "/emitters/2/onDeath/source",
+      "expectedOffendingValue": 99,
+      "payload": {
+        "schema": 2,
+        "assetGuid": "ab00000000000001",
+        "clock": "visual",
+        "stepHz": 120,
+        "seed": 424242,
+        "mode": "auto",
+        "recovery": "continuous",
+        "emitters": [
+          {
+            "emitterId": 10,
+            "space": "local",
+            "maxParticles": 1,
+            "bursts": [{"time": 0, "count": 1}],
+            "lifetime": 0.75,
+            "outputs": [{"kind": "quad", "order": -2, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+          },
+          {
+            "emitterId": 20,
+            "space": "world",
+            "maxParticles": 1,
+            "bursts": [{"time": 0.0125, "count": 1}],
+            "lifetime": 0.25,
+            "outputs": [{"kind": "quad", "order": -1, "material": "ab00000000000102", "texture": "ab00000000000202"}]
+          },
+          {
+            "emitterId": 30,
+            "space": "world",
+            "maxParticles": 2,
+            "onDeath": {"source": 99, "count": 2, "inheritVelocity": 0.5},
+            "lifetime": 0.25,
+            "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]
+          }
+        ]
+      }
+    },
+    {
+      "id": "two_node_death_cycle",
+      "expectedErrorLayer": "P12_graph",
+      "expectedCycleIds": [20, 30, 20],
+      "payload": {
+        "schema": 2,
+        "assetGuid": "ab00000000000011",
+        "clock": "visual",
+        "stepHz": 120,
+        "seed": 424242,
+        "mode": "auto",
+        "recovery": "continuous",
+        "emitters": [
+          {
+            "emitterId": 20,
+            "space": "world",
+            "maxParticles": 1,
+            "onDeath": {"source": 30, "count": 1, "inheritVelocity": 0.0},
+            "lifetime": 0.25,
+            "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+          },
+          {
+            "emitterId": 30,
+            "space": "world",
+            "maxParticles": 1,
+            "onDeath": {"source": 20, "count": 1, "inheritVelocity": 0.0},
+            "lifetime": 0.25,
+            "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"}]
+          }
+        ]
+      }
+    },
+    {
+      "id": "unregistered_final_texture_guid",
+      "description": "Canonical error-location vector from effect-asset.md §4: unregistered texture GUID at /emitters/3/outputs/0/texture.",
+      "expectedErrorLayer": "P09_or_P07_dependency_resolution",
+      "expectedFieldPath": "/emitters/3/outputs/0/texture",
+      "offendingGuid": "deadbeef00000999",
+      "mustPreserveActiveCatalogAndNextFrame": true
+    },
+    {
+      "id": "non_finite_numeric_token_raw",
+      "expectedErrorLayer": "P12_scan",
+      "rawJsonSnippet": "{\"schema\":2,\"assetGuid\":\"ab00000000000012\",\"clock\":\"visual\",\"stepHz\":120,\"seed\":1,\"mode\":\"auto\",\"recovery\":\"continuous\",\"emitters\":[{\"emitterId\":10,\"space\":\"world\",\"maxParticles\":1,\"bursts\":[{\"time\":0,\"count\":1}],\"lifetime\":NaN,\"outputs\":[{\"kind\":\"quad\",\"order\":0,\"material\":\"ab00000000000101\",\"texture\":\"ab00000000000201\"}]}]}"
+    }
+  ],
+  "malformedCatalogVectors": [
+    {
+      "id": "bad_magic",
+      "description": "Magic bytes NPX1 instead of NPAC.",
+      "headerHex": "4e50583101000000000000000000000000000000000000000000000000000000",
+      "expectedRejection": "invalid_magic"
+    },
+    {
+      "id": "unknown_major_version",
+      "description": "Major version 2 in v1 reader.",
+      "headerHex": "4e50414302000000000000000000000000000000000000000000000000000000",
+      "expectedRejection": "unsupported_version"
+    },
+    {
+      "id": "truncated_header_31_bytes",
+      "description": "31-byte truncated catalog header.",
+      "headerHex": "4e504143010000000000000000000000000000000000000000000000000000",
+      "expectedRejection": "truncated_header"
+    },
+    {
+      "id": "payload_range_overlap_offset_11",
+      "description": "From asset-catalog.md §5: record 1 payloadOffset changed from 12 to 11 causing overlap with record 0 [0,12).",
+      "baseFixture": "catalog_two_textures_v1.json",
+      "mutation": {"recordIndex": 1, "field": "payloadOffset", "value": 11},
+      "expectedRejection": "payload_range_conflict"
+    },
+    {
+      "id": "duplicate_record_guid",
+      "description": "From asset-catalog.md §5: record 1 guid changed to match record 0 guid 0020000000000000.",
+      "baseFixture": "catalog_two_textures_v1.json",
+      "mutation": {"recordIndex": 1, "field": "guidHex", "value": "0020000000000000"},
+      "expectedRejection": "duplicate_or_unsorted_key"
+    },
+    {
+      "id": "two_record_dependency_cycle",
+      "description": "From asset-catalog.md §5: records 0 and 1 mutually depend on each other.",
+      "edges": [1, 0],
+      "expectedRejection": "dependency_cycle_with_both_guids"
+    },
+    {
+      "id": "truncated_nbl1_body_1_byte",
+      "description": "From asset-catalog.md §5: valid NBL1 envelope followed by only 1 payload byte (4e424c3100).",
+      "payloadHex": "4e424c3100",
+      "expectedRejection": "module_decoder_truncated_body"
+    },
+    {
+      "id": "missing_catalog_file",
+      "description": "Manifest sets presentationEnabled=true but catalogPath is missing.",
+      "expectedRejection": "missing_catalog_at_startup"
+    }
+  ],
+  "protocolRejectionVectors": [
+    {
+      "id": "forward_local_batch_ref",
+      "description": "Command 0 references local entity created by command 1 in same batch (script-bridge.md §2).",
+      "expectedError": "InvalidArgument"
+    },
+    {
+      "id": "cross_world_handle_access",
+      "description": "Handle from world A (slot 3, gen 7) submitted against world B (slot 3, gen 7) (V04, V17).",
+      "expectedError": "CrossContext"
+    },
+    {
+      "id": "stale_async_lease_after_window_reopen",
+      "description": "Readback/load callback arrives for closed preview window after same-name slot reopened (V13, V16).",
+      "expectedError": "StaleLease"
+    },
+    {
+      "id": "zero_scale_command_preceding_overflow",
+      "description": "Script writes scale=0 then attempts to append overflowing commands; first-error index must stay on scale=0 and never be overwritten by trailing overflow (script-bridge.md §4, §6).",
+      "expectedFirstError": "InvalidArgument",
+      "mustNotBeOverwrittenByOutOfCapacity": true
+    }
+  ]
+}

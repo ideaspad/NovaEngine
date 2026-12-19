@@ -54,6 +54,16 @@ Result<ui::UiWindowPrepareTicket> Runtime2DAppImpl::BeginWorldWindow(const ui::U
 }
 
 void Runtime2DAppImpl::OnWindowWorldChanged() noexcept {
+    if (livePresentation.bundle) {
+        auto& b = *livePresentation.bundle;
+        for (size_t i = 0u; i < b.uiMountedDocActive.Size(); ++i) {
+            if (b.uiMountedDocActive[i]) {
+                (void)b.uiBridge.CloseDocument(b.uiMountedDocs[i], 0u);
+                b.uiMountedDocActive[i] = false;
+                b.uiMountedDocs[i] = ui_presentation::DocumentTableIdentity{};
+            }
+        }
+    }
     if (!uiWindowStack.IsInitialized()) {
         return;
     }
@@ -388,12 +398,31 @@ Result<void> Runtime2DApp::RegisterProjectTextureRGBA8(uint64_t assetId, uint32_
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
     }
-    return m_impl->renderer.RegisterProjectTextureRGBA8(assetId, width, height, rgbaPixels, premultiplied);
+    Result<void> r = m_impl->renderer.RegisterProjectTextureRGBA8(assetId, width, height, rgbaPixels, premultiplied);
+    if (r.IsOk() && m_impl->livePresentation.bundle) {
+        const rhi::TextureHandle h = m_impl->renderer.ResolveProjectTexture(assetId);
+        if (h.IsValid()) {
+            nova::presentation::sprites::StandaloneTextureDesc desc{};
+            desc.textureGuid = assetId;
+            desc.variant = 0u;
+            desc.width = width;
+            desc.height = height;
+            desc.texture = h;
+            desc.contentVersion = 1u;
+            desc.deviceEpoch = m_impl->livePresentation.bundle->spriteCache.CurrentDeviceEpoch();
+            desc.premultiplied = premultiplied;
+            (void)m_impl->livePresentation.bundle->spriteCache.RegisterStandaloneTexture(desc);
+        }
+    }
+    return r;
 }
 
 Result<void> Runtime2DApp::UnregisterProjectTexture(uint64_t assetId) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 39u));
+    }
+    if (m_impl->livePresentation.bundle) {
+        (void)m_impl->livePresentation.bundle->spriteCache.UnregisterStandaloneTexture(assetId, 0u);
     }
     return m_impl->renderer.UnregisterProjectTexture(assetId);
 }
@@ -479,6 +508,11 @@ Result<void> Runtime2DApp::LoadShaderWarmupManifest(StringView manifestJson, Spa
         m_impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Shader"), StringView("rt.warmup_rejected"),
                          r.GetError().message, r.GetError().code);
     } else {
+        if (m_impl->livePresentation.bundle && m_impl->livePresentation.bundle->materialRegistry.IsInitialized()) {
+            (void)presentation::BindAppMaterialRegistry(m_impl, &m_impl->livePresentation.bundle->materialRegistry);
+            (void)presentation::BindAppMaterialRegistry(&m_impl->renderer,
+                                                        &m_impl->livePresentation.bundle->materialRegistry);
+        }
         m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Shader"), StringView("rt.warmup_loaded"),
                          StringView("warmup_manifest"));
     }
@@ -794,5 +828,1117 @@ StringView Runtime2DApp::TopUiWindowId() const noexcept {
 #endif
     return StringView();
 }
+
+// ============================================================================
+// P23 Closeout Stream 1: Live Presentation Host Table, Catalog Mount,
+// RmlUi <nova-view> Bridge, Offscreen Targets & Material Pipeline Registry
+// ============================================================================
+
+namespace {
+
+struct LivePresentationHostEntry {
+    const Renderer2D* rendererKey = nullptr;
+    Runtime2DAppImpl* impl = nullptr;
+};
+
+LivePresentationHostEntry g_livePresentationHosts[presentation::kMaxAttachedRuntimeApps]{};
+
+[[nodiscard]] Runtime2DAppImpl* LookupLivePresentationImpl(const Runtime2DApp& app) noexcept {
+    if (!app.IsInitialized()) {
+        return nullptr;
+    }
+    const Renderer2D* key = app.Renderer();
+    if (key == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
+        if (g_livePresentationHosts[i].rendererKey == key) {
+            return g_livePresentationHosts[i].impl;
+        }
+    }
+    return nullptr;
+}
+
+void UnregisterLivePresentationByImpl(const Runtime2DAppImpl* impl) noexcept {
+    if (impl == nullptr) {
+        return;
+    }
+    for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
+        if (g_livePresentationHosts[i].impl == impl) {
+            g_livePresentationHosts[i].rendererKey = nullptr;
+            g_livePresentationHosts[i].impl = nullptr;
+        }
+    }
+}
+
+void OnRendererDeviceLostStatic(void* userData, uint32_t oldGeneration) noexcept {
+    if (userData != nullptr) {
+        static_cast<Runtime2DAppImpl*>(userData)->OnLivePresentationDeviceLost(oldGeneration);
+    }
+}
+
+void OnRendererDeviceReboundStatic(void* userData, uint32_t newGeneration, rhi::IDevice* activeDevice) noexcept {
+    if (userData != nullptr) {
+        static_cast<Runtime2DAppImpl*>(userData)->OnLivePresentationDeviceRebound(newGeneration, activeDevice);
+    }
+}
+
+void OnRendererShutdownStatic(void* userData) noexcept {
+    if (userData != nullptr) {
+        static_cast<Runtime2DAppImpl*>(userData)->ShutdownLivePresentation(true);
+    }
+}
+
+[[nodiscard]] rhi::TextureHandle CreateOffscreenBackingTexture(rhi::IDevice* device, AllocatorContext allocator,
+                                                               uint32_t width, uint32_t height) noexcept {
+    if (device == nullptr || device->IsLost() || width == 0u || height == 0u) {
+        return rhi::TextureHandle{};
+    }
+    rhi::TextureDesc td{};
+    td.label = StringView("nova.presentation.offscreen");
+    td.dimension = rhi::TextureDimension::Dim2D;
+    td.format = rhi::Format::RGBA8Unorm;
+    td.extent = rhi::Extent3D{width, height, 1u};
+    td.mipLevels = 1u;
+    td.arrayLayers = 1u;
+    td.sampleCount = 1u;
+    td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
+    const Result<rhi::TextureHandle> created = device->CreateTexture(td);
+    if (created.IsErr()) {
+        return rhi::TextureHandle{};
+    }
+    const rhi::TextureHandle tex = created.Value();
+
+    // Perform an initial clear render pass so RHI ground-truth subresource validity (TD-015)
+    // is established before any <nova-view> Sample pass reads this RenderTexture.
+    rhi::TextureViewDesc tvd{};
+    tvd.label = StringView("nova.presentation.offscreen.init_view");
+    Result<rhi::TextureViewHandle> viewRes = device->CreateTextureView(tex, tvd);
+    if (viewRes.IsErr()) {
+        (void)device->DestroyTexture(tex);
+        return rhi::TextureHandle{};
+    }
+    rhi::RenderPassColorAttachment colorAtt{};
+    colorAtt.view = viewRes.Value();
+    colorAtt.loadOp = rhi::LoadOp::Clear;
+    colorAtt.storeOp = rhi::StoreOp::Store;
+    colorAtt.clearValue = rhi::ColorF{0.10f, 0.22f, 0.36f, 1.0f};
+    rhi::RenderPassDesc rp{};
+    rp.label = StringView("nova.presentation.offscreen.clear");
+    rp.colorAttachments = Span<const rhi::RenderPassColorAttachment>(&colorAtt, 1u);
+
+    rhi::CommandEncoder enc;
+    Result<void> passStep = enc.Initialize(*device, allocator, {});
+    if (passStep.IsOk()) {
+        passStep = enc.BeginRenderPass(rp);
+    }
+    if (passStep.IsOk()) {
+        passStep = enc.EndRenderPass();
+    }
+    if (passStep.IsOk()) {
+        Result<rhi::CommandBuffer> cmd = enc.Finish();
+        if (cmd.IsErr()) {
+            passStep = cmd.GetError();
+        } else {
+            Result<rhi::SubmissionToken> sub = device->Submit(cmd.Value());
+            if (sub.IsErr()) {
+                passStep = sub.GetError();
+            } else {
+                passStep = device->WaitIdle();
+            }
+        }
+    } else {
+        enc.Abort();
+    }
+    (void)device->DestroyTextureView(viewRes.Value());
+    if (passStep.IsErr()) {
+        (void)device->DestroyTexture(tex);
+        return rhi::TextureHandle{};
+    }
+    return tex;
+}
+
+} // namespace
+
+namespace internal {
+
+LivePresentationRuntime::~LivePresentationRuntime() noexcept {
+    if (bundle) {
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        if (bundle->novaViewRegistered) {
+            ui_presentation::UnregisterNovaViewRmlUiElementScope();
+            bundle->novaViewRegistered = false;
+        }
+#endif
+        bundle->tweenEngine.Shutdown();
+        bundle->assemblySession.Shutdown();
+        bundle->catalogMount.Reset();
+        bundle.Reset();
+    }
+    hostRegistered = false;
+}
+
+} // namespace internal
+
+void Runtime2DAppImpl::RegisterPresentationHost() noexcept {
+    if (livePresentation.hostRegistered) {
+        return;
+    }
+    const Renderer2D* key = &renderer;
+    for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
+        if (g_livePresentationHosts[i].rendererKey == key) {
+            g_livePresentationHosts[i].impl = this;
+            livePresentation.hostRegistered = true;
+            break;
+        }
+    }
+    if (!livePresentation.hostRegistered) {
+        for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
+            if (g_livePresentationHosts[i].rendererKey == nullptr) {
+                g_livePresentationHosts[i].rendererKey = key;
+                g_livePresentationHosts[i].impl = this;
+                livePresentation.hostRegistered = true;
+                break;
+            }
+        }
+    }
+    presentation::AppLifecycleCallbacks cbs{};
+    cbs.userData = this;
+    cbs.onDeviceLost = &OnRendererDeviceLostStatic;
+    cbs.onDeviceRebound = &OnRendererDeviceReboundStatic;
+    cbs.onShutdown = &OnRendererShutdownStatic;
+    (void)presentation::SetAppLifecycleCallbacks(key, cbs);
+}
+
+void Runtime2DAppImpl::UnregisterPresentationHost() noexcept {
+    UnregisterLivePresentationByImpl(this);
+    livePresentation.hostRegistered = false;
+}
+
+Result<internal::LivePresentationBundle*> Runtime2DAppImpl::EnsureLivePresentationReady() noexcept {
+    RegisterPresentationHost();
+    if (livePresentation.bundle) {
+        return Result<internal::LivePresentationBundle*>::Success(livePresentation.bundle.Get());
+    }
+
+    Unique<internal::LivePresentationBundle> created = MakeUnique<internal::LivePresentationBundle>(allocator, allocator);
+    if (!created) {
+        return Result<internal::LivePresentationBundle*>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "failed to allocate LivePresentationBundle", 101u));
+    }
+
+    const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+    const uint32_t devGen = renderer.DeviceGeneration() > 0u ? renderer.DeviceGeneration() : 1u;
+
+    Result<void> r = created->materialRegistry.Initialize(allocator, presentation::kDefaultMaterialPipelineSlots);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+
+    presentation::PresentationProfileConfig profCfg{};
+    profCfg.explicitEmptyCatalog = true;
+    profCfg.enableSpine = false;
+    profCfg.enableCompute = false;
+#if defined(NOVA_SHIPPING) && (NOVA_SHIPPING == 1)
+    profCfg.shippingProfile = true;
+#endif
+    r = created->assemblySession.Initialize(allocator, profCfg);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+
+    created->catalogMount =
+        MakeUnique<asset::PresentationCatalogMount>(allocator, allocator, runtimeSessionId, worldKey, 1u);
+    if (!created->catalogMount) {
+        return Result<internal::LivePresentationBundle*>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "failed to allocate PresentationCatalogMount", 102u));
+    }
+
+    nova::presentation::time::WorldClockConfig clockCfg{};
+    clockCfg.session = runtimeSessionId;
+    clockCfg.worldKey = worldKey;
+    clockCfg.worldCreationOrder = 0u;
+    r = created->clockController.Initialize(clockCfg);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+
+    const uint32_t presSceneCap = (sceneEntityCapacity > 0u && sceneEntityCapacity <= 256u) ? sceneEntityCapacity : 256u;
+    created->presentationScene = MakeUnique<scene::PresentationScene>(
+        allocator, worldKey, presSceneCap, created->sceneComponentRegistry, allocator);
+    if (!created->presentationScene) {
+        return Result<internal::LivePresentationBundle*>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "failed to allocate PresentationScene", 103u));
+    }
+    r = created->presentationScene->Initialize(256u);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+
+    tween::TweenEngineConfig twCfg{};
+    twCfg.sessionId = runtimeSessionId;
+    twCfg.worldKey = worldKey;
+    twCfg.maxRoots = 128u;
+    twCfg.maxSegments = 512u;
+    twCfg.maxBindings = 512u;
+    twCfg.maxEventsPerPlan = 64u;
+    twCfg.maxNotificationsPerStep = 256u;
+    twCfg.maxWritesPerStep = 512u;
+    twCfg.maxCommandsPerQueue = 256u;
+    twCfg.maxRequestReceipts = 512u;
+    twCfg.maxCustomCurves = 16u;
+    twCfg.maxSubsequenceDepth = 8u;
+    twCfg.maxInvalidatedTargets = 256u;
+    r = created->tweenEngine.Initialize(twCfg, allocator);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+
+    r = created->spriteCache.Initialize(allocator, devGen);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+    if (!created->activeSpriteDraws.Reserve(64u) || !created->activeCpuVfx.Reserve(32u) ||
+        !created->cpuVfxExtractScratch.views.Reserve(32u) ||
+        !created->cpuVfxExtractScratch.quads.Reserve(512u) ||
+        !created->cpuVfxExtractScratch.trailPoints.Reserve(512u)) {
+        return Result<internal::LivePresentationBundle*>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfMemory, "failed to reserve live presentation pools", 104u));
+    }
+
+    nova::presentation::targets::RenderTexturePoolConfig rtCfg{};
+    rtCfg.maxLogicalTargets = 16u;
+    rtCfg.maxPhysicalSlots = 16u;
+    rtCfg.initialDeviceEpoch = devGen;
+    nova::presentation::targets::TargetDeviceCapabilities rtCaps{};
+    if (device != nullptr) {
+        const rhi::DeviceCaps dc = device->GetCaps();
+        if (dc.limits.maxTextureDimension2D > 0u) {
+            rtCaps.maxTextureDimension2D = dc.limits.maxTextureDimension2D;
+        }
+    }
+    r = created->renderTexturePool.Initialize(rtCfg, rtCaps);
+    if (r.IsErr()) {
+        return r.GetError();
+    }
+    created->targetFences.ResetForNewEpoch(devGen);
+
+    nova::presentation::quality::QualityPolicy qPol{};
+    qPol.policyVersion = 1u;
+    qPol.mode = nova::presentation::quality::QualityPolicyMode::RecordOnly;
+    qPol.timingMode = nova::presentation::quality::TimingPolicyMode::CpuAndGpu;
+    qPol.windowFrameCount = nova::presentation::quality::QualityPolicy::kDefaultWindowFrames;
+    const ErrorCode qErr = created->qualityController.Configure(qPol, nova::presentation::quality::QualityTier::High,
+                                                                devGen, 1u);
+    if (qErr != ErrorCode::Ok) {
+        return Result<internal::LivePresentationBundle*>::Failure(
+            MakeRuntimeError(qErr, "QualityTierController::Configure failed", 104u));
+    }
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    created->uiBridge.Initialize(runtimeSessionId, devGen);
+    if (uiEnabled && uiSystem.IsInitialized()) {
+        Result<void> nvReg = ui_presentation::RegisterNovaViewRmlUiElement();
+        if (nvReg.IsOk()) {
+            created->novaViewRegistered = true;
+        }
+    }
+#endif
+
+    created->lastObservedDeviceGeneration = devGen;
+    livePresentation.bundle = std::move(created);
+
+    // Bind per-material registry to BOTH app impl and renderer so extraction & device loss stay synchronized.
+    (void)presentation::BindAppMaterialRegistry(this, &livePresentation.bundle->materialRegistry);
+    (void)presentation::BindAppMaterialRegistry(&renderer, &livePresentation.bundle->materialRegistry);
+
+    return Result<internal::LivePresentationBundle*>::Success(livePresentation.bundle.Get());
+}
+
+void Runtime2DAppImpl::ShutdownLivePresentation(bool releaseGpuTextures) noexcept {
+    presentation::UnbindAppMaterialRegistry(this);
+    if (livePresentation.bundle) {
+        auto& b = *livePresentation.bundle;
+        if (releaseGpuTextures && device != nullptr && !device->IsLost()) {
+            for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+                if (b.offscreenTargets[i].gpuTexture.IsValid()) {
+                    (void)device->DestroyTexture(b.offscreenTargets[i].gpuTexture);
+                    b.offscreenTargets[i].gpuTexture = rhi::TextureHandle{};
+                }
+            }
+        }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        if (b.novaViewRegistered) {
+            ui_presentation::UnregisterNovaViewRmlUiElementScope();
+            b.novaViewRegistered = false;
+        }
+        b.uiBridge.Reset();
+#endif
+        b.activeCpuVfx.Reset();
+        b.decodedNef1Plans.Reset();
+        b.decodedNef1Guids.Reset();
+        b.activeSpriteDraws.Reset();
+        b.spritePlanScratch.Clear();
+        b.stagedStepCmds.Reset();
+        b.stagedAssemblyCmds.Reset();
+        b.spriteCache.Reset();
+        b.tweenEngine.Shutdown();
+        b.presentationScene.Reset();
+        b.assemblySession.Shutdown();
+        b.catalogMount.Reset();
+        b.materialRegistry.Reset();
+        livePresentation.bundle.Reset();
+    }
+    UnregisterPresentationHost();
+}
+
+void Runtime2DAppImpl::OnLivePresentationDeviceLost(uint32_t oldGeneration) noexcept {
+    if (!livePresentation.bundle) {
+        return;
+    }
+    auto& b = *livePresentation.bundle;
+    b.materialRegistry.InvalidateDeviceGeneration(oldGeneration);
+
+    for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+        if (b.offscreenTargets[i].gpuTexture.IsValid()) {
+            if (device != nullptr && !device->IsLost()) {
+                (void)device->DestroyTexture(b.offscreenTargets[i].gpuTexture);
+            }
+            b.offscreenTargets[i].gpuTexture = rhi::TextureHandle{};
+        }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+        if (b.offscreenTargets[i].active && b.offscreenTargets[i].handle.IsValid()) {
+            b.uiBridge.MarkTargetUnwritten(b.offscreenTargets[i].handle.slot);
+        }
+#endif
+    }
+
+    const uint32_t nextEpoch = b.renderTexturePool.CurrentDeviceEpoch() + 1u;
+    (void)b.renderTexturePool.OnDeviceLost(nextEpoch, &b.targetFences);
+    b.spriteCache.NotifyDeviceLost(nextEpoch);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    b.uiBridge.OnDeviceLost(nextEpoch);
+#endif
+    b.qualityController.OnDeviceGenerationChanged(nextEpoch);
+    b.clockController.BumpLifecycleRevision();
+}
+
+void Runtime2DAppImpl::OnLivePresentationDeviceRebound(uint32_t newGeneration, rhi::IDevice* activeDevice) noexcept {
+    if (!livePresentation.bundle) {
+        return;
+    }
+    rhi::IDevice* const targetDevice = activeDevice != nullptr ? activeDevice : device;
+    auto& b = *livePresentation.bundle;
+    const uint32_t effectiveGen = newGeneration > 0u ? newGeneration : (b.lastObservedDeviceGeneration + 1u);
+    b.lastObservedDeviceGeneration = effectiveGen;
+    const uint32_t poolEpoch = b.renderTexturePool.CurrentDeviceEpoch();
+    const uint64_t worldKey = activeWorldKey != 0u ? activeWorldKey : 1u;
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    (void)b.uiBridge.RebuildDevice(false);
+#endif
+
+    // Recreate backing RHI textures for any active logical offscreen targets on the recovered device.
+    for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+        auto& rec = b.offscreenTargets[i];
+        if (!rec.active || !rec.handle.IsValid()) {
+            continue;
+        }
+        if (rec.gpuTexture.IsValid()) {
+            if (targetDevice != nullptr && !targetDevice->IsLost()) {
+                (void)targetDevice->DestroyTexture(rec.gpuTexture);
+            }
+            rec.gpuTexture = rhi::TextureHandle{};
+        }
+        rec.gpuTexture = CreateOffscreenBackingTexture(targetDevice, allocator, rec.width, rec.height);
+        if (rec.gpuTexture.IsValid()) {
+            const uint64_t attempt = b.nextPresentationFrameId++;
+            Result<nova::presentation::targets::TargetCommandReceipt> beg =
+                b.renderTexturePool.BeginCandidateWrite(worldKey, rec.handle, attempt, nullptr, &b.targetFences);
+            if (beg.IsOk()) {
+                nova::presentation::targets::SubmissionFenceToken tok{};
+                tok.deviceEpoch = poolEpoch;
+                tok.queueId = 0u;
+                tok.value = attempt;
+                Result<nova::presentation::targets::TargetCommandReceipt> pub =
+                    b.renderTexturePool.PublishCandidate(worldKey, rec.handle, attempt, tok, true, &b.targetFences);
+                if (pub.IsOk()) {
+                    rec.contentVersion = pub.Value().contentVersion;
+                    b.targetFences.MarkQueueCompleted(poolEpoch, 0u, attempt);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+                    (void)b.uiBridge.UpdateTargetContent(rec.handle.slot, rec.contentVersion,
+                                                         b.uiBridge.DeviceEpoch(), rec.gpuTexture);
+#endif
+                }
+            }
+        }
+    }
+
+    // Recover standalone sprite textures AND device-bound pipeline/sampler handles onto the new device epoch.
+    const uint64_t newSpriteEpoch = b.spriteCache.CurrentDeviceEpoch();
+    for (size_t i = 0u; i < b.activeSpriteDraws.Size(); ++i) {
+        auto& req = b.activeSpriteDraws.Data()[i];
+        req.style.pipeline = renderer.QuadAlphaPipeline();
+        req.style.sampler = renderer.NearestSampler();
+        if (req.image.tag == ::nova::presentation::sprites::SpriteImageTag::Texture && req.image.guid != 0u) {
+            const rhi::TextureHandle rebuiltTex = renderer.ResolveProjectTexture(req.image.guid);
+            if (rebuiltTex.IsValid()) {
+                uint32_t tw = 4u;
+                uint32_t th = 4u;
+                if (targetDevice != nullptr) {
+                    const Result<rhi::NormalizedTextureDesc> td = targetDevice->GetTextureDesc(rebuiltTex);
+                    if (td.IsOk()) {
+                        tw = td.Value().extent.width;
+                        th = td.Value().extent.height;
+                    }
+                }
+                ::nova::presentation::sprites::StandaloneTextureDesc sdesc{};
+                sdesc.textureGuid = req.image.guid;
+                sdesc.variant = req.image.variant;
+                sdesc.width = tw;
+                sdesc.height = th;
+                sdesc.texture = rebuiltTex;
+                sdesc.contentVersion = 1u;
+                sdesc.deviceEpoch = newSpriteEpoch;
+                (void)b.spriteCache.RegisterStandaloneTexture(sdesc);
+            }
+        }
+    }
+
+    // Recover active CPU VFX instances on the new device epoch from their decoded NEF1 plans.
+    vfx::VfxInjectedCapabilities vfxCaps{};
+    if (targetDevice != nullptr) {
+        vfxCaps.deviceCaps = targetDevice->GetCaps();
+    }
+    for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
+        auto& slot = b.activeCpuVfx.Data()[i];
+        if (!slot.active) {
+            continue;
+        }
+        for (size_t p = 0u; p < b.decodedNef1Guids.Size(); ++p) {
+            if (b.decodedNef1Guids.Data()[p] == slot.assetGuid) {
+                (void)slot.instance.RecoverFromDeviceLost(b.decodedNef1Plans.Data()[p], vfxCaps, effectiveGen);
+                break;
+            }
+        }
+    }
+
+    b.qualityController.OnDeviceGenerationChanged(effectiveGen);
+}
+
+namespace presentation {
+
+Result<void> EnsureRuntimePresentationReady(Runtime2DApp& app) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 110u));
+    }
+    Result<internal::LivePresentationBundle*> ready = impl->EnsureLivePresentationReady();
+    return ready.IsOk() ? Result<void>::Success() : ready.GetError();
+}
+
+Result<void> MountRuntimePresentationCatalog(Runtime2DApp& app, Span<const uint8_t> catalogBytes,
+                                             Span<const uint8_t> payloadBytes,
+                                             const PresentationMountOptions& options) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 111u));
+    }
+    Result<internal::LivePresentationBundle*> ready = impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+
+    // Case A: explicit empty catalog without bytes -> fast path via PresentationAssemblySession.
+    if (options.explicitEmptyCatalog && catalogBytes.IsEmpty()) {
+        if (!payloadBytes.IsEmpty()) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "explicit empty catalog cannot carry payload bytes", 112u));
+        }
+        return b.assemblySession.MountExplicitEmptyCatalog();
+    }
+
+    // Parse & collect roots for asset::PresentationCatalogMount atomic transaction.
+    asset::CatalogLimits catLimits{};
+    catLimits.allowEmptyCatalog = options.explicitEmptyCatalog;
+    asset::CatalogDiagnostic diag{};
+    Result<asset::PresentationCatalog> parsed =
+        asset::PresentationCatalog::Parse(impl->allocator, catalogBytes, true, payloadBytes.Size(), catLimits, &diag);
+    if (parsed.IsErr()) {
+        return parsed.GetError();
+    }
+
+    // Explicit empty 32B NPAC (0 records, 0 roots): validated by PresentationCatalog::Parse + PresentationAssemblySession.
+    if (options.explicitEmptyCatalog && parsed.Value().Records().IsEmpty()) {
+        Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
+            catalogBytes, payloadBytes, options.apiSchemaSha256, options.shaderPackageSha256, options.opTableSha256);
+        if (asmRes.IsErr()) {
+            return asmRes;
+        }
+        b.catalogMount->Reset();
+        b.decodedNef1Plans.Clear();
+        b.decodedNef1Guids.Clear();
+        b.decodedSpriteMapCount = 0u;
+        return Result<void>::Success();
+    }
+
+    Array<asset::PresentationCatalog::RootRequest> roots(impl->allocator);
+    const Span<const uint32_t> rootIndices = parsed.Value().Roots();
+    const Span<const asset::CatalogRecord> records = parsed.Value().Records();
+    if (!rootIndices.IsEmpty() && !roots.Reserve(rootIndices.Size())) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "catalog roots reserve failed", 113u));
+    }
+    for (size_t i = 0u; i < rootIndices.Size(); ++i) {
+        const uint32_t idx = rootIndices[i];
+        if (idx < records.Size()) {
+            asset::PresentationCatalog::RootRequest rr{};
+            rr.guid = records[idx].guid;
+            rr.variant = records[idx].variant;
+            (void)roots.TryPushBack(rr);
+        }
+    }
+
+    // Stage into isolated candidate AssetManager mount first (rejects bad deps / digests / Spine disabled).
+    asset::CatalogValidationHooks hooks{};
+    Result<void> prep = b.catalogMount->PrepareCandidate(catalogBytes, payloadBytes, roots.AsSpan(), hooks,
+                                                         asset::AssetManager::kCapacity, asset::Limits{}, catLimits,
+                                                         &diag);
+    if (prep.IsErr()) {
+        return prep;
+    }
+
+    // Decode candidate NEF1 effects BEFORE committing so any corrupt NEF1 rolls back cleanly.
+    Array<vfx::Nef1Plan> candNef1Plans(impl->allocator);
+    Array<uint64_t> candNef1Guids(impl->allocator);
+    if (!records.IsEmpty() && (!candNef1Plans.Reserve(records.Size()) || !candNef1Guids.Reserve(records.Size()))) {
+        b.catalogMount->RollbackCandidate();
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store reserve OOM", 114u));
+    }
+    uint32_t candSpriteMaps = 0u;
+    for (size_t i = 0u; i < records.Size(); ++i) {
+        const asset::CatalogRecord& rec = records[i];
+        if (rec.kind == asset::CatalogKind::SpriteMap) {
+            ++candSpriteMaps;
+            continue;
+        }
+        if (rec.kind == asset::CatalogKind::Effect) {
+            Result<asset::Bytes> wire = parsed.Value().SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
+            if (wire.IsErr()) {
+                b.catalogMount->RollbackCandidate();
+                return wire.GetError();
+            }
+            vfx::Nef1Diagnostic nefDiag{};
+            Result<vfx::Nef1Plan> plan = vfx::ValidateAndReadNef1Envelope(wire.Value(), impl->allocator, nullptr,
+                                                                          &nefDiag);
+            if (plan.IsErr()) {
+                b.catalogMount->RollbackCandidate();
+                return plan.GetError();
+            }
+            if (!candNef1Plans.TryPushBack(std::move(plan.Value())) || !candNef1Guids.TryPushBack(rec.guid)) {
+                b.catalogMount->RollbackCandidate();
+                return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "NEF1 plan store OOM", 114u));
+            }
+        }
+    }
+
+    // Validate & commit on PresentationAssemblySession (preserves active state on failure).
+    Result<void> asmRes = b.assemblySession.MountCandidateCatalog(
+        catalogBytes, payloadBytes, options.apiSchemaSha256, options.shaderPackageSha256, options.opTableSha256);
+    if (asmRes.IsErr()) {
+        b.catalogMount->RollbackCandidate();
+        return asmRes;
+    }
+
+    Result<void> commitRes = b.catalogMount->CommitCandidate();
+    if (commitRes.IsErr()) {
+        return commitRes;
+    }
+
+    b.decodedNef1Plans = std::move(candNef1Plans);
+    b.decodedNef1Guids = std::move(candNef1Guids);
+    b.decodedSpriteMapCount = candSpriteMaps;
+
+    // Register standalone NRG1 textures into Renderer2D + SpriteBindingCache if present.
+    for (size_t i = 0u; i < records.Size(); ++i) {
+        const asset::CatalogRecord& rec = records[i];
+        if (rec.kind != asset::CatalogKind::TextureNrg1) {
+            continue;
+        }
+        Result<asset::Bytes> wire = parsed.Value().SlicePayload(static_cast<uint32_t>(i), payloadBytes, &diag);
+        if (wire.IsErr()) {
+            continue;
+        }
+        Result<asset::Nrg1TextureView> nrg = asset::Nrg1TextureView::Parse(wire.Value(), 4096u, &diag);
+        if (nrg.IsOk()) {
+            (void)impl->renderer.RegisterProjectTextureRGBA8(rec.guid, nrg.Value().Width(), nrg.Value().Height(),
+                                                             nrg.Value().Pixels(), false);
+            const rhi::TextureHandle h = impl->renderer.ResolveProjectTexture(rec.guid);
+            if (h.IsValid()) {
+                nova::presentation::sprites::StandaloneTextureDesc sdesc{};
+                sdesc.textureGuid = rec.guid;
+                sdesc.variant = rec.variant;
+                sdesc.width = nrg.Value().Width();
+                sdesc.height = nrg.Value().Height();
+                sdesc.texture = h;
+                sdesc.contentVersion = rec.contentVersion;
+                sdesc.deviceEpoch = b.spriteCache.CurrentDeviceEpoch();
+                (void)b.spriteCache.RegisterStandaloneTexture(sdesc);
+            }
+        }
+    }
+
+    return Result<void>::Success();
+}
+
+Result<void> RegisterRuntimeMaterialPipeline(Runtime2DApp& app, const MaterialPipelineDesc& desc,
+                                             const ExpectedMaterialLayout* expected) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 115u));
+    }
+    Result<internal::LivePresentationBundle*> ready = impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    MaterialPipelineDesc effective = desc;
+    if (effective.deviceGeneration == 0u) {
+        effective.deviceGeneration = impl->renderer.DeviceGeneration();
+    }
+    if (effective.deviceEpoch == 0u && impl->device != nullptr) {
+        effective.deviceEpoch = static_cast<uint32_t>(impl->device->GetEpoch());
+    }
+    return ready.Value()->materialRegistry.RegisterOrUpdate(effective, expected);
+}
+
+Result<void> RebindRuntimeMaterialPipeline(Runtime2DApp& app, uint32_t materialSlotId, uint32_t newGeneration,
+                                           uint32_t newEpoch, rhi::RenderPipelineHandle newPipeline,
+                                           const ExpectedMaterialLayout* expected) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 116u));
+    }
+    Result<internal::LivePresentationBundle*> ready = impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    const uint32_t gen = newGeneration != 0u ? newGeneration : impl->renderer.DeviceGeneration();
+    const uint32_t ep = (newEpoch != 0u || impl->device == nullptr) ? newEpoch
+                                                                    : static_cast<uint32_t>(impl->device->GetEpoch());
+    return ready.Value()->materialRegistry.RebindMaterial(materialSlotId, gen, ep, newPipeline, {}, {}, expected);
+}
+
+Result<uint32_t> CreateRuntimeOffscreenTarget(Runtime2DApp& app, uint32_t width, uint32_t height) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 117u));
+    }
+    if (width == 0u || height == 0u || width > 4096u || height > 4096u) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid offscreen target dimensions", 117u));
+    }
+    Result<internal::LivePresentationBundle*> ready = impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+    size_t freeIdx = b.offscreenTargets.Size();
+    for (size_t i = 0u; i < b.offscreenTargets.Size(); ++i) {
+        if (!b.offscreenTargets[i].active) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == b.offscreenTargets.Size()) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::OutOfCapacity, "offscreen target table full", 117u));
+    }
+
+    const uint64_t worldKey = impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u;
+    nova::presentation::targets::RenderTextureDesc desc{};
+    desc.stableResourceKey = static_cast<uint64_t>(freeIdx + 1u);
+    desc.width = width;
+    desc.height = height;
+    desc.colorFormat = nova::presentation::targets::TargetFormat::RGBA8Unorm;
+    desc.colorEncoding = nova::presentation::targets::TargetColorEncoding::Linear;
+    desc.alphaMode = nova::presentation::targets::TargetAlphaMode::Premultiplied;
+    desc.usage = nova::presentation::targets::TargetUsageFlags::ColorAttachment |
+                 nova::presentation::targets::TargetUsageFlags::Sampled |
+                 nova::presentation::targets::TargetUsageFlags::CopySrc;
+    desc.retention = nova::presentation::targets::TargetRetentionPolicy::Persistent;
+
+    Result<nova::presentation::targets::TargetCommandReceipt> created =
+        b.renderTexturePool.CreateTarget(worldKey, desc, b.nextPresentationFrameId++);
+    if (created.IsErr()) {
+        return created.GetError();
+    }
+    const nova::presentation::targets::LogicalTargetHandle handle = created.Value().handle;
+    const rhi::TextureHandle gpuTex = CreateOffscreenBackingTexture(impl->device, impl->allocator, width, height);
+    if (!gpuTex.IsValid()) {
+        (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "failed to create backing RHI offscreen texture", 118u));
+    }
+
+    const uint64_t attempt = b.nextPresentationFrameId++;
+    const uint32_t poolEpoch = b.renderTexturePool.CurrentDeviceEpoch();
+    Result<nova::presentation::targets::TargetCommandReceipt> beg =
+        b.renderTexturePool.BeginCandidateWrite(worldKey, handle, attempt, nullptr, &b.targetFences);
+    if (beg.IsErr()) {
+        (void)impl->device->DestroyTexture(gpuTex);
+        (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
+        return beg.GetError();
+    }
+    nova::presentation::targets::SubmissionFenceToken tok{};
+    tok.deviceEpoch = poolEpoch;
+    tok.queueId = 0u;
+    tok.value = attempt;
+    Result<nova::presentation::targets::TargetCommandReceipt> pub =
+        b.renderTexturePool.PublishCandidate(worldKey, handle, attempt, tok, true, &b.targetFences);
+    if (pub.IsErr()) {
+        (void)impl->device->DestroyTexture(gpuTex);
+        (void)b.renderTexturePool.DestroyTarget(worldKey, handle);
+        return pub.GetError();
+    }
+    b.targetFences.MarkQueueCompleted(poolEpoch, 0u, attempt);
+
+    auto& rec = b.offscreenTargets[freeIdx];
+    rec.active = true;
+    rec.handle = handle;
+    rec.width = width;
+    rec.height = height;
+    rec.gpuTexture = gpuTex;
+    rec.contentVersion = pub.Value().contentVersion;
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    ui_presentation::RegisteredTargetDesc rtDesc{};
+    rtDesc.ref.worldKey = worldKey;
+    rtDesc.ref.slot = handle.slot;
+    rtDesc.ref.generation = handle.generation;
+    rtDesc.ref.descRevision = pub.Value().descRevision;
+    rtDesc.ref.contentVersion = rec.contentVersion;
+    rtDesc.ref.deviceEpoch = b.uiBridge.DeviceEpoch();
+    rtDesc.width = width;
+    rtDesc.height = height;
+    rtDesc.texture = gpuTex;
+    rtDesc.writtenThisFrameOrValidHistory = true;
+    rtDesc.alive = true;
+    (void)b.uiBridge.RegisterTarget(rtDesc);
+#endif
+
+    return Result<uint32_t>::Success(handle.slot);
+}
+
+Result<uint32_t> MountRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
+                                                    Span<const UiSlotMountDesc> slots) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 119u));
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (documentSlot == 0u || documentSlot > ui_presentation::kMaxDocuments || slots.IsEmpty() ||
+        slots.Size() > ui_presentation::kMaxSlotsPerDocument) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid documentSlot or slot count", 119u));
+    }
+    Result<internal::LivePresentationBundle*> ready = impl->EnsureLivePresentationReady();
+    if (ready.IsErr()) {
+        return ready.GetError();
+    }
+    auto& b = *ready.Value();
+    if (!b.novaViewRegistered && impl->uiEnabled && impl->uiSystem.IsInitialized()) {
+        if (ui_presentation::RegisterNovaViewRmlUiElement().IsOk()) {
+            b.novaViewRegistered = true;
+        }
+    }
+
+    const uint64_t worldKey = impl->activeWorldKey != 0u ? impl->activeWorldKey : 1u;
+    FixedArray<ui_presentation::SlotBindingDesc, ui_presentation::kMaxSlotsPerDocument> bindings{};
+    for (size_t i = 0u; i < slots.Size(); ++i) {
+        const UiSlotMountDesc& s = slots[i];
+        ui_presentation::SlotBindingDesc dst{};
+        dst.viewKey.Assign(s.viewKey);
+        dst.fitMode = ui_presentation::SlotFitMode::Contain;
+        dst.inputMode = s.interactive ? ui_presentation::SlotInputMode::Box : ui_presentation::SlotInputMode::None;
+        dst.elementPointerEventsAuto = s.interactive;
+        dst.ownership = s.ownedByDocument ? ui_presentation::SlotOwnership::Own : ui_presentation::SlotOwnership::Borrow;
+        dst.clockDomain = s.worldSpaceSource ? ui_presentation::PresentationClockDomain::WorldScaled
+                                             : ui_presentation::PresentationClockDomain::UIUnscaled;
+        dst.sourceWorldKey = worldKey;
+        dst.sourceExtent = Vec2(s.sourceWidth > 0.0f ? s.sourceWidth : 128.0f,
+                                s.sourceHeight > 0.0f ? s.sourceHeight : 128.0f);
+        if (s.targetSlot != 0u) {
+            dst.sourceKind = ui_presentation::SlotSourceKind::RenderTexture;
+            dst.renderMode = ui_presentation::SlotRenderMode::Sample;
+            dst.sampleTargetSlot = s.targetSlot;
+            dst.sourceInstanceId = 0u;
+        } else {
+            dst.sourceKind = ui_presentation::SlotSourceKind::ColorPatchMatrix;
+            dst.renderMode = ui_presentation::SlotRenderMode::Direct;
+            dst.sourceInstanceId = s.sourceInstanceId != 0u ? s.sourceInstanceId : (static_cast<uint64_t>(i) + 1u);
+            if (!b.uiBridge.IsSourceAlive(worldKey, dst.sourceInstanceId)) {
+                ui_presentation::PresentationSourceDesc src{};
+                src.worldKey = worldKey;
+                src.sourceInstanceId = dst.sourceInstanceId;
+                src.kind = ui_presentation::SlotSourceKind::ColorPatchMatrix;
+                src.clockDomain = dst.clockDomain;
+                src.extent = dst.sourceExtent;
+                src.primitiveCount = 1u;
+                src.primitives[0].localRect = ui_presentation::RectF{0.0f, 0.0f, dst.sourceExtent.x, dst.sourceExtent.y};
+                src.primitives[0].color = ui_presentation::ColorPremulF{0.25f, 0.75f, 1.0f, 1.0f};
+                src.primitives[0].stableSourceId = dst.sourceInstanceId;
+                src.alive = true;
+                (void)b.uiBridge.RegisterSource(src);
+            }
+        }
+        bindings[i] = dst;
+    }
+
+    const uint64_t layoutRev = impl->screenAdapter.MetricsRevision() > 0u ? impl->screenAdapter.MetricsRevision() : 1u;
+    Result<ui_presentation::DocumentTableIdentity> mounted = b.uiBridge.MountDocumentBindingTable(
+        worldKey, 1u, 1u, documentSlot, layoutRev,
+        Span<const ui_presentation::SlotBindingDesc>(bindings.Data(), slots.Size()));
+    if (mounted.IsErr()) {
+        return mounted.GetError();
+    }
+    b.uiMountedDocs[documentSlot - 1u] = mounted.Value();
+    b.uiMountedDocActive[documentSlot - 1u] = true;
+    return Result<uint32_t>::Success(mounted.Value().documentGeneration);
+#else
+    (void)documentSlot;
+    (void)slots;
+    return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 119u));
+#endif
+}
+
+Result<void> CloseRuntimeUiPresentationDocument(Runtime2DApp& app, uint32_t documentSlot,
+                                                uint64_t gpuRetireFence) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime uninitialized", 120u));
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (documentSlot == 0u || documentSlot > ui_presentation::kMaxDocuments) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid documentSlot", 120u));
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (!b.uiMountedDocActive[documentSlot - 1u]) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "document slot not mounted", 120u));
+    }
+    Result<void> res = b.uiBridge.CloseDocument(b.uiMountedDocs[documentSlot - 1u], gpuRetireFence);
+    if (res.IsOk()) {
+        b.uiMountedDocActive[documentSlot - 1u] = false;
+        b.uiMountedDocs[documentSlot - 1u] = ui_presentation::DocumentTableIdentity{};
+    }
+    return res;
+#else
+    (void)documentSlot;
+    (void)gpuRetireFence;
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 120u));
+#endif
+}
+
+Result<UiSlotAsyncTicketHandle> SubmitRuntimeUiSlotAsyncTicket(Runtime2DApp& app, uint32_t documentSlot,
+                                                               uint32_t slotIndex, uint64_t contentVersion) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return Result<UiSlotAsyncTicketHandle>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime uninitialized", 121u));
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (documentSlot == 0u || documentSlot > ui_presentation::kMaxDocuments) {
+        return Result<UiSlotAsyncTicketHandle>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid documentSlot", 121u));
+    }
+    auto& b = *impl->livePresentation.bundle;
+    if (!b.uiMountedDocActive[documentSlot - 1u]) {
+        return Result<UiSlotAsyncTicketHandle>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "document slot not mounted", 121u));
+    }
+    Result<ui_presentation::AsyncSlotTicket> t =
+        b.uiBridge.SubmitAsyncTicket(b.uiMountedDocs[documentSlot - 1u], slotIndex, contentVersion);
+    if (t.IsErr()) {
+        return t.GetError();
+    }
+    UiSlotAsyncTicketHandle h{};
+    h.sessionId = t.Value().sessionId;
+    h.worldKey = t.Value().worldKey;
+    h.documentSlot = t.Value().documentSlot;
+    h.documentGeneration = t.Value().documentGeneration;
+    h.bindingGeneration = t.Value().bindingGeneration;
+    h.slotIndex = t.Value().slotIndex;
+    h.deviceEpoch = t.Value().deviceEpoch;
+    h.ticketSeq = t.Value().ticketId;
+    h.contentVersion = t.Value().contentVersion;
+    return Result<UiSlotAsyncTicketHandle>::Success(h);
+#else
+    (void)documentSlot;
+    (void)slotIndex;
+    (void)contentVersion;
+    return Result<UiSlotAsyncTicketHandle>::Failure(
+        MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 121u));
+#endif
+}
+
+Result<void> DeliverRuntimeUiSlotAsyncTicket(Runtime2DApp& app, const UiSlotAsyncTicketHandle& ticket,
+                                             uint64_t payloadTag) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "presentation runtime uninitialized", 122u));
+    }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    auto& b = *impl->livePresentation.bundle;
+    ui_presentation::AsyncSlotTicket raw{};
+    raw.ticketId = ticket.ticketSeq;
+    raw.sessionId = ticket.sessionId;
+    raw.worldKey = ticket.worldKey;
+    raw.documentSlot = ticket.documentSlot;
+    raw.documentGeneration = ticket.documentGeneration;
+    raw.bindingGeneration = ticket.bindingGeneration;
+    raw.slotIndex = ticket.slotIndex;
+    raw.contentVersion = ticket.contentVersion;
+    raw.deviceEpoch = ticket.deviceEpoch;
+    raw.valid = ticket.IsValid();
+    Result<void> res = b.uiBridge.DeliverAsyncTicketCallback(raw, payloadTag);
+    if (res.IsErr() && (res.Code() == ErrorCode::StaleLease || res.Code() == ErrorCode::InvalidHandle)) {
+        ++b.uiStaleTicketsRejected;
+    }
+    return res;
+#else
+    (void)ticket;
+    (void)payloadTag;
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 122u));
+#endif
+}
+
+void NotifyRuntimePresentationGpuFenceCompleted(Runtime2DApp& app, uint64_t completedFence) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return;
+    }
+    auto& b = *impl->livePresentation.bundle;
+    b.targetFences.MarkQueueCompleted(b.renderTexturePool.CurrentDeviceEpoch(), 0u, completedFence);
+    b.renderTexturePool.PollCompletions(b.targetFences);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    b.uiBridge.CollectCompletedGpuFences(completedFence);
+#endif
+}
+
+void NotifyRuntimePresentationDeviceLost(Runtime2DApp& app) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl != nullptr) {
+        impl->OnLivePresentationDeviceLost(impl->renderer.DeviceGeneration());
+    }
+}
+
+Result<void> RecoverRuntimePresentationAfterRebind(Runtime2DApp& app) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 123u));
+    }
+    if (impl->deviceLost || impl->device == nullptr || impl->device->IsLost()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::DeviceLost, "device still lost", 123u));
+    }
+    impl->OnLivePresentationDeviceRebound(impl->renderer.DeviceGeneration(), impl->device);
+    return Result<void>::Success();
+}
+
+RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DApp& app) noexcept {
+    RuntimePresentationTelemetry out{};
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->livePresentation.bundle) {
+        return out;
+    }
+    const auto& b = *impl->livePresentation.bundle;
+    out.initialized = true;
+    out.catalogMounted = b.assemblySession.ActiveMountEpoch() > 0u;
+    out.explicitEmptyCatalog = b.assemblySession.IsExplicitEmptyCatalog();
+    out.catalogMountEpoch = b.assemblySession.ActiveMountEpoch();
+    out.catalogRecordCount = static_cast<uint32_t>(b.assemblySession.ActiveRecords().Size());
+    out.decodedNef1Count = static_cast<uint32_t>(b.decodedNef1Plans.Size());
+    out.decodedSpriteMapCount = b.decodedSpriteMapCount;
+
+    out.presentationUpdateSeq = b.clockController.PresentationUpdateSeq();
+    out.worldVisualAdvances = b.worldVisualAdvances;
+    out.uiUnscaledAdvances = b.uiUnscaledAdvances;
+    out.redrawSkippedAdvances = b.redrawSkippedAdvances;
+
+    out.committedPresentationBatches = b.committedBatches;
+    out.committedPresentationOps = b.committedOps;
+    out.rolledBackPresentationBatches = b.rolledBackBatches;
+    out.logicFingerprint = b.assemblySession.HeadlessLogicFingerprint();
+    uint32_t activeRcpts = 0u;
+    for (size_t i = 0u; i < b.receiptActive.Size(); ++i) {
+        if (b.receiptActive[i]) {
+            ++activeRcpts;
+        }
+    }
+    out.activeReceipts = activeRcpts;
+
+    if (b.presentationScene) {
+        uint32_t liveNodes = 0u;
+        const auto& ep = b.presentationScene->Entities();
+        for (uint32_t s = 0u; s < ep.Capacity(); ++s) {
+            const EntityHandle h = ep.At(s);
+            if (h.IsValid() && ep.IsAlive(h)) {
+                ++liveNodes;
+            }
+        }
+        out.presentationSceneNodeCount = liveNodes;
+    }
+    out.activeTweenRoots = b.tweenEngine.Stats().liveRoots;
+    out.tweenStepsExecuted = b.tweenStepsExecuted;
+
+    uint32_t activeVfx = 0u;
+    uint32_t activeParticles = 0u;
+    for (size_t i = 0u; i < b.activeCpuVfx.Size(); ++i) {
+        const auto& slot = b.activeCpuVfx.Data()[i];
+        if (!slot.active || !slot.instance.IsInitialized()) {
+            continue;
+        }
+        ++activeVfx;
+        for (uint32_t nr = 0u; nr < 16u; ++nr) {
+            const vfx::VfxNodeRuntimeSnapshot ns = slot.instance.GetNodeSnapshot(nr);
+            if (ns.emitterId == 0u && ns.aliveCount == 0u && ns.acceptedTotal == 0u) {
+                break;
+            }
+            activeParticles += ns.aliveCount;
+        }
+    }
+    out.activeCpuVfxEffects = activeVfx;
+    out.activeCpuVfxParticles = activeParticles;
+    out.extractedCpuVfxQuads = b.lastExtractedVfxQuads;
+    out.activeSpriteDraws = static_cast<uint32_t>(b.activeSpriteDraws.Size());
+    out.extractedSpriteSegments = b.lastExtractedSpriteSegments;
+    const nova::presentation::targets::RenderTexturePoolStats rtStats = b.renderTexturePool.Stats();
+    out.activeLogicalRenderTextures = rtStats.activeLogicalCount;
+    out.renderTextureDeviceEpoch = rtStats.currentDeviceEpoch;
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    out.uiNovaViewRegistered = b.novaViewRegistered;
+    uint32_t mountedDocs = 0u;
+    for (size_t i = 0u; i < b.uiMountedDocActive.Size(); ++i) {
+        if (b.uiMountedDocActive[i]) {
+            ++mountedDocs;
+        }
+    }
+    out.uiMountedDocuments = mountedDocs;
+    out.uiNovaViewRenderCallbacks = b.uiNovaViewRenderCallbacks;
+    out.uiSlotDrawsLastFrame = b.uiSlotDrawsLastFrame;
+    out.uiStaleTicketsRejected = b.uiStaleTicketsRejected;
+    const ui_presentation::LeaseCounters leases = b.uiBridge.Leases();
+    out.uiActiveLeases = leases.TotalAll();
+#endif
+
+    out.qualityCurrentTier = static_cast<uint8_t>(b.qualityController.CurrentTier());
+    out.qualityEvaluatedWindows = b.qualityEvaluatedWindows;
+    out.qualityGpuUnavailableWindows = b.qualityGpuUnavailableWindows;
+
+    out.materialActiveCount = static_cast<uint32_t>(b.materialRegistry.ActiveCount());
+    out.materialStaleCount = static_cast<uint32_t>(b.materialRegistry.StaleCount());
+    return out;
+}
+
+} // namespace presentation
 
 } // namespace nova::runtime2d

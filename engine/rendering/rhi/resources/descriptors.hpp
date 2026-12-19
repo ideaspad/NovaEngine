@@ -54,6 +54,18 @@ struct NormalizedTextureDesc {
 [[nodiscard]] Result<void> ComputeTextureByteSize(const NormalizedTextureDesc& desc, u64& outBytes) noexcept;
 [[nodiscard]] bool TextureFormatSupportsAspect(Format format, TextureAspect aspect) noexcept;
 
+struct BufferTextureCopyLayout {
+    u64 tightRowBytes = 0;
+    u64 bytesPerRow = 0;
+    u64 rowsPerImage = 0;
+    u64 requiredBytes = 0;
+};
+
+[[nodiscard]] Result<void> ValidateBufferTextureCopyLayout(
+        const NormalizedTextureDesc& texDesc, u32 mipLevel, u32 arrayLayer, Origin3D origin, Extent3D extent,
+        u32 bytesPerRow, u32 rowsPerImage, bool requireExplicitMultiRowStride, bool checkCompressedAlignment,
+        BufferTextureCopyLayout& out) noexcept;
+
 struct TextureViewDesc {
     StringView label;
     TextureViewType viewType = TextureViewType::Default;

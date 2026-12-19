@@ -1,0 +1,345 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "compute_drain.hpp"
+#include "compute_kernels.hpp"
+#include "compute_plan.hpp"
+#include "compute_state_layout.hpp"
+#include "compute_trail.hpp"
+#include "device/handles.hpp"
+#include "emitter.hpp"
+#include "memory/allocator.hpp"
+#include "sequence/array.hpp"
+#include "sequence/error.hpp"
+#include "sequence/fixed_array.hpp"
+#include "sequence/span.hpp"
+
+namespace nova::vfx::compute {
+
+inline constexpr uint32_t kMaxAnchorHistorySamples = 512u;
+inline constexpr uint32_t kMaxComputeBurstsPerEmitter = kMaxBurstsPerEmitter;
+
+struct ComputeBurstSpec {
+    float timeSeconds = 0.0f;
+    uint32_t count = 1u;
+    uint32_t cycles = 1u;
+    float intervalSeconds = 0.0f;
+};
+
+struct ComputeEmitterRuntimeDesc {
+    uint32_t emitterId = 1u;
+    uint32_t maxParticles = 16u;
+    uint32_t columnFlags = StateColumn_Base;
+    uint32_t workgroupSize = kDefaultWorkgroupSize;
+    bool localSpace = false;
+    bool analyticEligible = false;
+    bool requiresStatefulHistory = true;
+    bool cpuEquivalentAvailable = true;
+
+    // Emission sources (bursts, rate, or onDeath cascade).
+    float spawnRate = 0.0f;
+    FixedArray<ComputeBurstSpec, kMaxComputeBurstsPerEmitter> bursts{};
+    uint32_t burstCount = 0u;
+    bool looping = false;
+    float durationSeconds = 0.0f;
+
+    uint32_t deathParentEmitterId = 0u;
+    uint32_t deathSpawnCount = 0u;
+    float deathInheritVelocity = 0.0f;
+
+    // Initial & update attributes.
+    float lifetimeSeconds = 1.0f;
+    Vec2 initialPositionOffset{0.0f, 0.0f};
+    Vec2 initialVelocity{0.0f, 0.0f};
+    Vec2 initialSize{8.0f, 8.0f};
+    uint32_t initialColorRGBA = 0xFFFFFFFFu;
+    float initialRotation = 0.0f;
+    float angularVelocity = 0.0f;
+
+    Vec2 gravity{0.0f, 0.0f};
+    float drag = 0.0f;
+    float speedLimit = 0.0f;
+    SizeOverLifeConfig sizeOverLife{};
+    ColorOverLifeConfig colorOverLife{};
+    AlphaOverLifeConfig alphaOverLife{};
+
+    // Optional resident trail/ribbon output.
+    bool hasTrail = false;
+    ComputeTrailConfig trailConfig{};
+    int32_t outputOrder = 0;
+};
+
+struct ComputeEffectRuntimeDesc {
+    uint64_t assetGuid = 1u;
+    uint64_t worldKey = 1u;
+    uint64_t instanceId = 1u;
+    uint32_t playGeneration = 1u;
+    uint64_t seed = 424242u;
+    uint32_t stepHz = 120u;
+    SimMode requestedMode = SimMode::Auto;
+    ComputeRecoveryPolicy recoveryPolicy = ComputeRecoveryPolicy::Continuous;
+    ComputeCascadeLimits cascadeLimits{};
+    uint32_t asyncSummaryRingCapacity = kDefaultAsyncSummaryRingCapacity;
+    Span<const ComputeEmitterRuntimeDesc> emitters{};
+};
+
+// Bounded input history sample for continuous recovery (particle-compute.md §6, effect-asset.md §4).
+struct ComputeAnchorSample {
+    uint64_t substepIndex = 0u;
+    Vec2 position{0.0f, 0.0f};
+};
+
+// Per-viewport extraction request (supports multiple cameras & mirror UI read-only views).
+struct ComputeViewportRequest {
+    uint16_t viewportId = 1u;
+    uint64_t targetVersion = 1u;
+    bool isMirrorUi = false;
+    ComputeViewportRect2D viewport{};
+    ComputeVisibleSortMode sortMode = ComputeVisibleSortMode::None;
+    bool preferIndirectDraw = true;
+    uint32_t trailTriangleBudget = 65535u;
+};
+
+struct ComputeEmitterViewportDraw {
+    uint32_t emitterId = 0u;
+    uint32_t groupId = 0u;
+    ComputeExecutionPath executionPath = ComputeExecutionPath::None;
+    ComputeDrawMode drawMode = ComputeDrawMode::None;
+    ComputeDirectDrawDescriptor directDraw{};
+    ComputeIndirectDrawDescriptor indirectDraw{};
+    bool hasTrailStrip = false;
+    ComputeTrailStripOutput trailStrip;
+    ComputeVisibleListResult visibleList;
+
+    ComputeEmitterViewportDraw() noexcept = default;
+    ~ComputeEmitterViewportDraw() = default;
+    ComputeEmitterViewportDraw(const ComputeEmitterViewportDraw&) = delete;
+    ComputeEmitterViewportDraw& operator=(const ComputeEmitterViewportDraw&) = delete;
+    ComputeEmitterViewportDraw(ComputeEmitterViewportDraw&&) noexcept = default;
+    ComputeEmitterViewportDraw& operator=(ComputeEmitterViewportDraw&&) noexcept = default;
+};
+
+struct ComputeViewportOutput {
+    uint16_t viewportId = 1u;
+    uint64_t committedStep = 0u;
+    uint64_t submitId = 0u;
+    uint64_t deviceGeneration = 0u;
+    bool isMirrorUi = false;
+    Array<ComputeEmitterViewportDraw> emitterDraws;
+
+    ComputeViewportOutput() noexcept = default;
+    ~ComputeViewportOutput() = default;
+    ComputeViewportOutput(const ComputeViewportOutput&) = delete;
+    ComputeViewportOutput& operator=(const ComputeViewportOutput&) = delete;
+    ComputeViewportOutput(ComputeViewportOutput&&) noexcept = default;
+    ComputeViewportOutput& operator=(ComputeViewportOutput&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator) noexcept;
+    void Clear() noexcept;
+};
+
+enum class ComputeRuntimeDeviceState : uint8_t {
+    Uninitialized = 0u,
+    Ready = 1u,
+    PresentPending = 2u, // Simulation submitted & accepted; only presentation needs re-recording
+    DeviceLost = 3u,
+};
+
+struct ComputeRoundFaultInjection {
+    bool failBeforeSubmit = false;
+    bool failPresentAfterSubmit = false;
+    bool omitVsReadBarrier = false;
+    bool omitIndirectBarrier = false;
+};
+
+struct ComputeRoundResult {
+    uint64_t startStep = 0u;
+    uint64_t endStep = 0u;
+    uint64_t submitId = 0u;
+    uint64_t advanceSeq = 0u;
+    rhi::SubmissionToken submissionToken{};
+    uint32_t substepsExecuted = 0u;
+    bool simulationCommitted = false;
+    bool presentationSucceeded = true;
+};
+
+// Bridge descriptor for Runtime2D vfx_canvas_output integration (zero coupling to Renderer2D).
+struct ComputeCanvasBridgeDescriptor {
+    uint64_t worldKey = 0u;
+    uint64_t instanceId = 0u;
+    uint32_t playGeneration = 0u;
+    uint64_t deviceGeneration = 0u;
+    uint64_t committedStep = 0u;
+    uint64_t submitId = 0u;
+    ComputeRuntimeDeviceState deviceState = ComputeRuntimeDeviceState::Uninitialized;
+    const ComputeEffectPlanReport* planReport = nullptr;
+};
+
+// Stateful GPU Compute Particle Runtime (P19).
+// Manages dependency-group-locked emitters, double-buffered StatePageBuffers, hierarchical prefix scan,
+// stable compaction, bounded sub-emitter cascade, resident trail/ribbon history, drain latch + delayed
+// async confirmation, direct & indirect draw descriptors, and continuous device-lost recovery.
+class ComputeParticleRuntime {
+public:
+    ComputeParticleRuntime() noexcept = default;
+    ~ComputeParticleRuntime() { Reset(); }
+    ComputeParticleRuntime(const ComputeParticleRuntime&) = delete;
+    ComputeParticleRuntime& operator=(const ComputeParticleRuntime&) = delete;
+    ComputeParticleRuntime(ComputeParticleRuntime&&) noexcept = default;
+    ComputeParticleRuntime& operator=(ComputeParticleRuntime&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, const ComputeEffectRuntimeDesc& desc,
+                                          const ComputeDeviceCapabilities& caps) noexcept;
+    void Reset() noexcept;
+
+    // Executes step 0 initial burst/samples (idempotent; must be called once or implicitly on first Advance).
+    [[nodiscard]] Result<ComputeRoundResult> InitializeStepZero(Vec2 initialAnchor = Vec2(0.0f, 0.0f)) noexcept;
+
+    // Advances 0, 1, or N substeps as a SINGLE atomic submission unit.
+    // - substepCount == 0: zero simulation mutation, still polls summaries & allows redraw.
+    // - anchorAtTime: optional linear anchor trajectory (anchorSamples at step boundaries or fallback linear anchor).
+    [[nodiscard]] Result<ComputeRoundResult> AdvanceSubsteps(
+        uint32_t substepCount, Span<const ComputeAnchorSample> stepBoundaryAnchors,
+        const ComputeRoundFaultInjection& fault = ComputeRoundFaultInjection{}) noexcept;
+
+    // Re-records presentation after a post-submit Present failure WITHOUT re-simulating.
+    [[nodiscard]] Result<void> RetryPresentationOnly() noexcept;
+
+    // Pure read-only per-viewport extraction (never mutates simulation state, RNG, or sample counts!).
+    [[nodiscard]] Result<void> ExtractForViewport(const ComputeViewportRequest& request,
+                                                  ComputeViewportOutput& outOutput,
+                                                  const ComputeRoundFaultInjection& fault = ComputeRoundFaultInjection{}) const noexcept;
+
+    // Polls async drain summary completion (works on zero-step / hidden window).
+    // Returns true ONLY on the exact single notification transition.
+    [[nodiscard]] bool PollDrainCompletion(uint64_t completedFenceValue, uint64_t& outCompletedStep,
+                                           bool retryPendingSummarySubmit = true) noexcept;
+
+    // Cancels playback before drain confirmation arrives (0 completion notifications).
+    void Cancel() noexcept;
+
+    // Injects device loss (invalidates old-device tickets, preserves bounded input history).
+    void MarkDeviceLost() noexcept;
+
+    // Rebuilds capabilities/resources on new deviceGeneration and replays bounded history to committedStep
+    // with external notifications suppressed. If failLastPipelineRebuild is true, stays DeviceLost & retryable.
+    [[nodiscard]] Result<void> RebuildAndRecover(const ComputeDeviceCapabilities& newCaps,
+                                                 bool failLastPipelineRebuild = false) noexcept;
+
+    // Inspection & verification accessors.
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] ComputeRuntimeDeviceState DeviceState() const noexcept { return m_deviceState; }
+    [[nodiscard]] uint64_t CommittedStep() const noexcept { return m_committedStep; }
+    [[nodiscard]] uint64_t LastSubmitId() const noexcept { return m_submitId; }
+    [[nodiscard]] uint64_t ActiveDeviceGeneration() const noexcept { return m_caps.deviceGeneration; }
+    [[nodiscard]] const ComputeGroupGraphResult& GroupGraph() const noexcept { return m_groupGraph; }
+    [[nodiscard]] const ComputeEffectPlanReport& PlanReport() const noexcept { return m_planReport; }
+    [[nodiscard]] const ComputeCascadeStats& CascadeStats() const noexcept { return m_cascadeStats; }
+    [[nodiscard]] const DrainCompletionCoordinator& DrainCoordinator() const noexcept { return m_drainCoordinator; }
+    [[nodiscard]] DrainCompletionCoordinator& MutableDrainCoordinator() noexcept { return m_drainCoordinator; }
+
+    [[nodiscard]] uint32_t EmitterCount() const noexcept { return static_cast<uint32_t>(m_emitters.Size()); }
+    [[nodiscard]] const StatePageBuffer* TryGetCommittedPage(uint32_t emitterId) const noexcept;
+    [[nodiscard]] const ComputeTrailHistoryPage* TryGetCommittedTrail(uint32_t emitterId) const noexcept;
+    [[nodiscard]] uint64_t TotalDroppedForEmitter(uint32_t emitterId) const noexcept;
+    [[nodiscard]] uint64_t TotalAcceptedForEmitter(uint32_t emitterId) const noexcept;
+
+    [[nodiscard]] Span<const ComputeDispatchRecord> LastRoundDispatches() const noexcept {
+        return m_lastRoundDispatches.AsSpan();
+    }
+    [[nodiscard]] Span<const ComputeBarrierRecord> LastRoundBarriers() const noexcept {
+        return m_lastRoundBarriers.AsSpan();
+    }
+    [[nodiscard]] uint64_t ComputeCommittedStateDigest(uint64_t seed = 0u) const noexcept;
+    [[nodiscard]] ComputeCanvasBridgeDescriptor BuildCanvasBridgeDescriptor() const noexcept;
+
+private:
+    struct EmitterState {
+        ComputeEmitterRuntimeDesc desc{};
+        uint32_t groupId = 0u;
+        uint32_t expireStepDelta = 1u;
+        uint32_t deathChildEmitterId = 0u;
+        uint32_t deathSpawnCount = 0u;
+        float deathInheritVelocity = 0.0f;
+        uint8_t cascadeDepth = 0u;
+
+        StatePageLayout layout{};
+        StatePageBuffer committedPage;
+        StatePageBuffer candidatePageA;
+        StatePageBuffer candidatePageB;
+
+        ComputeTrailHistoryPage committedTrail;
+        ComputeTrailHistoryPage candidateTrail;
+
+        rhi::BufferHandle stateBufferHandle{};
+        rhi::BufferHandle visibleBufferHandle{};
+        rhi::BufferHandle indirectBufferHandle{};
+
+        uint64_t committedTotalDropped = 0u;
+        uint64_t candidateTotalDropped = 0u;
+        double committedRateResidual = 0.0;
+        double candidateRateResidual = 0.0;
+        FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> committedBurstCyclesFired{};
+        FixedArray<uint32_t, kMaxComputeBurstsPerEmitter> candidateBurstCyclesFired{};
+
+        EmitterState() noexcept = default;
+        ~EmitterState() = default;
+        EmitterState(const EmitterState&) = delete;
+        EmitterState& operator=(const EmitterState&) = delete;
+        EmitterState(EmitterState&&) noexcept = default;
+        EmitterState& operator=(EmitterState&&) noexcept = default;
+    };
+
+    [[nodiscard]] Result<void> ExecuteSingleSubstepOnCandidates(
+        uint64_t targetStep, Vec2 prevAnchor, Vec2 curAnchor, bool useCandidateAAsRead,
+        bool recordDiagnostics, Array<ComputeDispatchRecord>& dispatches,
+        Array<ComputeBarrierRecord>& barriers, ComputeCascadeStats& cascadeStats,
+        DrainCompletionCoordinator& drainCoord) noexcept;
+
+    [[nodiscard]] bool EmitterHasFutureEmission(const EmitterState& em, uint64_t currentStep) const noexcept;
+    [[nodiscard]] Vec2 LookupAnchorForStep(uint64_t stepIndex) const noexcept;
+    void AssignDeviceHandles(uint32_t deviceEpoch) noexcept;
+    [[nodiscard]] int32_t FindEmitterIndexById(uint32_t emitterId) const noexcept;
+
+    AllocatorContext m_allocator{};
+    ComputeDeviceCapabilities m_caps{};
+    ComputeGroupGraphResult m_groupGraph{};
+    ComputeEffectPlanReport m_planReport{};
+
+    uint64_t m_assetGuid = 0u;
+    uint64_t m_worldKey = 0u;
+    uint64_t m_instanceId = 0u;
+    uint32_t m_playGeneration = 0u;
+    uint64_t m_seed = 0u;
+    uint32_t m_stepHz = 120u;
+    float m_stepDt = 1.0f / 120.0f;
+    SimMode m_requestedMode = SimMode::Auto;
+    ComputeRecoveryPolicy m_recoveryPolicy = ComputeRecoveryPolicy::Continuous;
+    ComputeCascadeLimits m_cascadeLimits{};
+
+    bool m_initialized = false;
+    bool m_stepZeroExecuted = false;
+    ComputeRuntimeDeviceState m_deviceState = ComputeRuntimeDeviceState::Uninitialized;
+
+    uint64_t m_committedStep = 0u;
+    uint64_t m_advanceSeq = 0u;
+    uint64_t m_submitId = 0u;
+    uint64_t m_contentVersion = 1u;
+    Vec2 m_lastCommittedAnchor{0.0f, 0.0f};
+
+    Array<EmitterState> m_emitters;
+    Array<ComputeAnchorSample> m_anchorHistory;
+    ComputeCascadeStats m_cascadeStats{};
+    DrainCompletionCoordinator m_drainCoordinator{};
+
+    Array<ComputeDispatchRecord> m_lastRoundDispatches;
+    Array<ComputeBarrierRecord> m_lastRoundBarriers;
+};
+
+// Convenience builder constructing the exact V01 4-node effect fixture (effect-asset.md §2):
+// assetGuid = 0xab00000000000001, seed = 424242, 120 Hz, nodes 10 (halo), 20 (smoke), 30 (sparks), 40 (trail).
+void FillCanonicalFourNodeEffectDescs(FixedArray<ComputeEmitterRuntimeDesc, 4>& outEmitters) noexcept;
+
+} // namespace nova::vfx::compute

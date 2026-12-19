@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.b/coordinates_and_colorspace",
+  "purpose": "Frozen coordinate system, camera projection, sprite mapping, Spine socket, RmlUi hit-test, linear colorspace, and premultiplied alpha blending contracts (V02, V05, V10, V13, V14, V15, V16).",
+  "coordinates": {
+    "space2D": {
+      "xAxis": "right",
+      "yAxis": "down",
+      "angleUnits": "radians",
+      "positiveRotation": "from_plus_x_toward_plus_y",
+      "timeUnits": "seconds",
+      "integerTickMath": "exact_uint64_steps_and_nanoseconds"
+    },
+    "pixelOriginAlignment": {
+      "logicalOrigin": "top_left",
+      "bottomLeftToTopLeftRow": "H - 1 - y",
+      "bottomLeftToTopLeftContinuousEdge": "H - y",
+      "singleFlipOwnership": "Offscreen ESSL VS applies flipVertY=true once; sampling and RmlUi must not flip again (SHADER_PACKAGE.md §2, camera-target.md §5)"
+    },
+    "cameraDualMatrixVector": {
+      "sourceDoc": "docs/architecture/presentation/camera-target.md §2.4",
+      "designSize": [320, 180],
+      "viewportLogicalRectHalfOpen": {"x0": 40, "y0": 20, "x1": 680, "y1": 380},
+      "scaleFactor": 2.0,
+      "framebufferToLogicalRatio": 1.5,
+      "rotationRad": 0.0,
+      "zoom": 2.0,
+      "worldPoint": [110.0, 55.0],
+      "fixedCenter": [100.0, 50.0],
+      "visualCenter": [102.0, 50.0],
+      "expectedFixed": {
+        "canvas": [180.0, 100.0],
+        "screenLogical": [400.0, 220.0],
+        "framebufferContinuous": [600.0, 330.0]
+      },
+      "expectedVisual": {
+        "canvas": [176.0, 100.0],
+        "screenLogical": [392.0, 220.0],
+        "framebufferContinuous": [588.0, 330.0]
+      },
+      "inverseCheck": {
+        "inputScreenLogical": [392.0, 220.0],
+        "visualInverseWorld": [110.0, 55.0],
+        "wrongFixedInverseWorld": [108.0, 55.0],
+        "rightBoundaryOutOfViewportX": 680.0
+      }
+    },
+    "parallaxNegativeWrapVector": {
+      "sourceDoc": "docs/architecture/presentation/camera-target.md §3",
+      "viewRange": [0.0, 320.0],
+      "period": 128.0,
+      "anchorNeg1": {"A": -1.0, "phase": 127.0, "tileStarts": [-1.0, 127.0, 255.0]},
+      "anchorZero": {"A": 0.0, "phase": 0.0, "tileStarts": [0.0, 128.0, 256.0]}
+    },
+    "spriteV05MappingVector": {
+      "sourceDoc": "docs/architecture/presentation/sprite.md §4.1",
+      "sourceSize": [100, 60],
+      "pivot": [0.25, 0.5],
+      "cropRect": {"x": 10, "y": 8, "w": 40, "h": 20},
+      "targetSize": [200.0, 120.0],
+      "halfResClockwiseAtlasRect": {"x": 12, "y": 4, "w": 10, "h": 20},
+      "atlasPageSize": [64, 32],
+      "corners": [
+        {"source": [10, 8], "local": [-30.0, -44.0], "flippedX": [30.0, -44.0], "atlasTexel": [22, 4]},
+        {"source": [50, 8], "local": [50.0, -44.0], "flippedX": [-50.0, -44.0], "atlasTexel": [22, 24]},
+        {"source": [50, 28], "local": [50.0, -4.0], "flippedX": [-50.0, -4.0], "atlasTexel": [12, 24]},
+        {"source": [10, 28], "local": [-30.0, -4.0], "flippedX": [30.0, -4.0], "atlasTexel": [12, 4]}
+      ],
+      "croppedCenter": [-10.0, -24.0],
+      "rotatedPlus90AroundLogicalPivot": [24.0, -10.0],
+      "wrongRotatedAroundCroppedCenter": [-10.0, -24.0]
+    },
+    "spineHandSocketVector": {
+      "sourceDoc": "docs/architecture/presentation/spine.md §4",
+      "localOffset": [4.0, 0.0],
+      "boneTranslation": [20.0, 10.0],
+      "boneRotationDeg": 90.0,
+      "afterBoneB": [20.0, 14.0],
+      "importScalePixelsPerUnit": 2.0,
+      "importYUpToNovaYDown": true,
+      "afterCoordC": [40.0, -28.0],
+      "hostPosition": [100.0, 80.0],
+      "expectedUnflippedWorld": [140.0, 52.0],
+      "expectedMirroredXWorld": [60.0, 52.0]
+    },
+    "rmluiPreviewHitTestVector": {
+      "sourceDoc": "docs/architecture/presentation/frame-walkthrough.md §4",
+      "targetSize": [512, 512],
+      "contentBoxLogical": {"x": 40.0, "y": 60.0, "w": 128.0, "h": 128.0},
+      "logicalClick": [72.0, 156.0],
+      "dpr2HostPointer": [144.0, 312.0],
+      "expectedUv": [0.25, 0.75],
+      "expectedTargetLogicalPixel": [128.0, 384.0],
+      "rightOpenBoundaryOutsideX": 168.0
+    },
+    "dynamicDrawingV14ConcaveVector": {
+      "sourceDoc": "docs/architecture/presentation/geometry.md §5.3",
+      "vertices": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 2.0], [0.0, 4.0]],
+      "expectedTriangleCount": 3,
+      "expectedTriangles": [[1, 2, 3], [0, 1, 3], [0, 3, 4]],
+      "expectedTriangleAreas": [4.0, 4.0, 4.0],
+      "expectedTotalArea": 12.0
+    }
+  },
+  "colorspace": {
+    "workingSpace": "linear_rgba_no_implicit_srgb",
+    "targetFormatDefault": "RGBA8Unorm",
+    "alphaConvention": "premultiplied_over_single_application",
+    "clearColorDefault": [0.0, 0.0, 0.0, 0.0],
+    "zeroAlphaNoUnpremultiplyDivide": true,
+    "groupPremultipliedAlphaCheck": {
+      "sourceDoc": "docs/architecture/presentation/frame-walkthrough.md §4 & camera-target.md §5",
+      "primitiveCount": 2,
+      "primitiveAlphaEach": 0.5,
+      "parentGroupAlpha": 0.5,
+      "backgroundRgba": [0.0, 0.0, 0.0, 0.0],
+      "groupInnerCompositeAlpha": 0.75,
+      "expectedCorrectGroupAlpha": 0.375,
+      "buggyPerItemAlpha": 0.4375,
+      "alphaDelta": 0.0625,
+      "approx8BitDeltaLevels": 16,
+      "coloredRedUnderBlueExample": {
+        "bottomStraightRgba": [1.0, 0.0, 0.0, 0.5],
+        "topStraightRgba": [0.0, 0.0, 1.0, 0.5],
+        "groupInnerPremulRgba": [0.25, 0.0, 0.5, 0.75],
+        "expectedGroupPremulRgbaAtParentHalf": [0.125, 0.0, 0.25, 0.375],
+        "zeroParentAlphaMustYieldZeroRgbAndAlpha": [0.0, 0.0, 0.0, 0.0]
+      }
+    },
+    "materialBlendReferenceVectors": {
+      "sourceDoc": "docs/architecture/presentation/material.md §5",
+      "inputs": {"C": 0.8, "a": 0.5, "P": 0.4, "D": 0.25, "b": 0.4},
+      "expectedOutputs": {
+        "Premul": [0.525, 0.7],
+        "StraightAdditive": [0.65, 0.9],
+        "SpinePmaAdditive": [0.65, 0.4],
+        "Multiply": [0.225, 0.7],
+        "Screen": [0.55, 0.7]
+      }
+    },
+    "spineTwoColorTintReferenceVectors": {
+      "sourceDoc": "docs/architecture/presentation/spine.md §6",
+      "inputs": {
+        "t": [0.30, 0.15, 0.05],
+        "a": 0.5,
+        "L": [1.0, 0.8, 0.6],
+        "D": [0.2, 0.1, 0.0],
+        "O": 0.5,
+        "B": [0.2, 0.4, 0.6],
+        "b": 0.4
+      },
+      "expectedPreBlend": {"P": [0.17, 0.0775, 0.015], "A": 0.25},
+      "expectedComposite": {
+        "Normal": {"rgb": [0.32, 0.3775, 0.465], "a": 0.55},
+        "Additive": {"rgb": [0.37, 0.4775, 0.615], "a": 0.4},
+        "Multiply": {"rgb": [0.184, 0.331, 0.459], "a": 0.55},
+        "Screen": {"rgb": [0.336, 0.4465, 0.606], "a": 0.55}
+      }
+    }
+  }
+}

@@ -9,9 +9,18 @@ namespace nova::shader {
 
 namespace {
 
+#if defined(__EMSCRIPTEN__) && defined(NOVA_SHIPPING) && NOVA_SHIPPING
+[[nodiscard]] __attribute__((noinline)) Error MakeRuntimeErrorShipping(ErrorCode code, uint32_t pos = 0) noexcept {
+    return Error{code, StringView{}, StringView{}, pos};
+}
+[[nodiscard]] inline Error MakeRuntimeError(ErrorCode code, const char*, uint32_t pos = 0) noexcept {
+    return MakeRuntimeErrorShipping(code, pos);
+}
+#else
 [[nodiscard]] Error MakeRuntimeError(ErrorCode code, const char* message, uint32_t pos = 0) noexcept {
     return Error{code, StringView("Shader.Runtime"), StringView(message), pos};
 }
+#endif
 
 [[nodiscard]] bool MatchesModule(const WarmupEntry& entry, const ShaderVariantArtifact& art) noexcept {
     Digest32 layout{};

@@ -245,6 +245,11 @@ struct ParticleBufferSoA {
     // O(1) swap-remove of particle at index across all enabled attribute columns.
     [[nodiscard]] bool SwapRemove(uint32_t index) noexcept;
 
+    // Stable birth-order compaction across all enabled attribute columns (vfx.md §4.1).
+    // `aliveFlags` must have size >= aliveCount (non-zero = keep, 0 = kill/recycle).
+    // Returns number of particles removed; increments totalKilled accordingly.
+    [[nodiscard]] uint32_t StableCompact(Span<const uint8_t> aliveFlags) noexcept;
+
     // Deterministic canonical 64-bit state fingerprint across alive particles and counters.
     [[nodiscard]] uint64_t ComputeFingerprint(uint64_t seed = 0u) const noexcept;
 };

@@ -93,21 +93,23 @@ bool BarrierCompiler::TryMergeInto(Barrier& target, const Barrier& incoming) noe
     return true;
 }
 
-Result<void> BarrierCompiler::Merge(Span<const Barrier> input, Array<Barrier>& out) noexcept {
+namespace {
+
+template <typename Vec>
+Result<void> MergeBarriersImpl(Span<const Barrier> input, Vec& out) noexcept {
     if (!out.Reserve(out.Size() + input.Size())) {
         return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("RHI.BarrierCompiler"), StringView("output allocation failed"), 1});
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BarrierCompiler", "output allocation failed", 1));
     }
     for (size_t i = 0; i < input.Size(); ++i) {
         const Barrier& incoming = input[i];
         bool merged = false;
         for (size_t j = 0; j < out.Size(); ++j) {
             Barrier* existing = out.TryGet(j);
-            if (TryMergeInto(*existing, incoming)) {
-                // The merged range may now bridge to another existing barrier.
+            if (BarrierCompiler::TryMergeInto(*existing, incoming)) {
                 size_t k = j + 1;
                 while (k < out.Size()) {
-                    if (TryMergeInto(*out.TryGet(j), *out.TryGet(k))) {
+                    if (BarrierCompiler::TryMergeInto(*out.TryGet(j), *out.TryGet(k))) {
                         for (size_t m = k; m + 1 < out.Size(); ++m) {
                             *out.TryGet(m) = *out.TryGet(m + 1);
                         }
@@ -122,10 +124,20 @@ Result<void> BarrierCompiler::Merge(Span<const Barrier> input, Array<Barrier>& o
         }
         if (!merged && !out.TryPushBack(incoming)) {
             return Result<void>::Failure(
-                    Error{ErrorCode::OutOfMemory, StringView("RHI.BarrierCompiler"), StringView("output push failed"), 2});
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BarrierCompiler", "output push failed", 2));
         }
     }
     return Result<void>::Success();
+}
+
+} // namespace
+
+Result<void> BarrierCompiler::Merge(Span<const Barrier> input, Array<Barrier>& out) noexcept {
+    return MergeBarriersImpl(input, out);
+}
+
+Result<void> BarrierCompiler::Merge(Span<const Barrier> input, detail::PodVec<Barrier>& out) noexcept {
+    return MergeBarriersImpl(input, out);
 }
 
 } // namespace nova::rhi

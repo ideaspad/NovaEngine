@@ -1,0 +1,177 @@
+{
+  "fragmentVersion": 1,
+  "moduleId": "runtime2d.presentation",
+  "source": "builtin",
+  "sourceRoot": ".",
+  "graphicsPasses": [
+    {
+      "materialId": "Runtime2D.QuadScreen",
+      "passId": "main",
+      "purpose": "base_quad",
+      "vertex": ["Runtime2D.quad.vertex", "quad2d_inst.slang", "vertexMain"],
+      "fragment": ["Runtime2D.quad.fragment", "quad2d_inst.slang", "fragmentMain"],
+      "defines": [],
+      "slotCounts": [4],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 48, true]],
+          "attributes": [
+            [0, 0, "Float32x4", 0],
+            [1, 0, "Float32x2", 16],
+            [2, 0, "Uint8x4", 24],
+            [3, 0, "Uint32", 28],
+            [4, 0, "Float32x4", 32]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["One", "OneMinusSrcColor", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "Runtime2D.MeshScreen",
+      "passId": "main",
+      "purpose": "base_mesh",
+      "vertex": ["Runtime2D.mesh.vertex", "mesh2d_vert.slang", "vertexMain"],
+      "fragment": ["Runtime2D.mesh.fragment", "mesh2d_vert.slang", "fragmentMain"],
+      "defines": [],
+      "slotCounts": [1],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 20, false]],
+          "attributes": [
+            [0, 0, "Float32x2", 0],
+            [1, 0, "Uint8x4", 8],
+            [2, 0, "Float32x2", 12]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["One", "OneMinusSrcColor", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "Runtime2D.QuadStencilMask",
+      "passId": "stencil",
+      "purpose": "stencil_mask",
+      "vertex": ["Runtime2D.quad.vertex", "quad2d_inst.slang", "vertexMain"],
+      "fragment": ["Runtime2D.quad.fragment", "quad2d_inst.slang", "fragmentMain"],
+      "defines": [],
+      "slotCounts": [4],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 48, true]],
+          "attributes": [
+            [0, 0, "Float32x4", 0],
+            [1, 0, "Float32x2", 16],
+            [2, 0, "Uint8x4", 24],
+            [3, 0, "Uint32", 28],
+            [4, 0, "Float32x4", 32]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["D24UnormS8Uint", false, "Always", true],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["One", "OneMinusSrcAlpha", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "Runtime2D.QuadParamInline",
+      "passId": "pma.inline",
+      "purpose": "extended_quad_inline",
+      "vertex": ["Runtime2D.quad_param_inline.vertex", "quad2d_param_page.slang", "vertexMain"],
+      "fragment": ["Runtime2D.quad_param_inline.fragment", "quad2d_param_page.slang", "fragmentMain"],
+      "defines": [["NOVA_PARAM_INLINE", "1"]],
+      "slotCounts": [1, 2, 4],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 48, true], [1, 4, true]],
+          "attributes": [
+            [0, 0, "Float32x4", 0],
+            [1, 0, "Float32x2", 16],
+            [2, 0, "Unorm8x4", 24],
+            [3, 0, "Uint32", 28],
+            [4, 0, "Float32x4", 32],
+            [5, 1, "Uint32", 0]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["One", "OneMinusSrcAlpha", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "Runtime2D.QuadParamPage",
+      "passId": "pma.page",
+      "purpose": "extended_quad_param_page",
+      "vertex": ["Runtime2D.quad_param_page.vertex", "quad2d_param_page.slang", "vertexMain"],
+      "fragment": ["Runtime2D.quad_param_page.fragment", "quad2d_param_page.slang", "fragmentMain"],
+      "defines": [["NOVA_PARAM_PAGE", "1"]],
+      "slotCounts": [1, 2],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["bootstrap", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 48, true], [1, 4, true]],
+          "attributes": [
+            [0, 0, "Float32x4", 0],
+            [1, 0, "Float32x2", 16],
+            [2, 0, "Unorm8x4", 24],
+            [3, 0, "Uint32", 28],
+            [4, 0, "Float32x4", 32],
+            [5, 1, "Uint32", 0]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, true, ["One", "OneMinusSrcAlpha", "Add"], ["One", "OneMinusSrcAlpha", "Add"]]],
+        "sampleCount": 1
+      }
+    },
+    {
+      "materialId": "Runtime2D.AnalyticParticleDiag",
+      "passId": "diag",
+      "purpose": "analytic_particle",
+      "staticCurveReads": 24,
+      "vertex": ["Runtime2D.analytic_diag.vertex", "diag_analytic_particle.slang", "vertexMain"],
+      "fragment": ["Runtime2D.analytic_diag.fragment", "diag_analytic_particle.slang", "fragmentMain"],
+      "defines": [["NOVA_ANALYTIC_DIAG_POS", "1"]],
+      "slotCounts": [0],
+      "orientations": ["Direct", "OffscreenFbo"],
+      "usage": [["optional", ""]],
+      "state": {
+        "vertexLayout": {
+          "buffers": [[0, 20, false], [1, 64, true]],
+          "attributes": [
+            [0, 0, "Float32x2", 0],
+            [1, 0, "Unorm8x4", 8],
+            [2, 0, "Float32x2", 12],
+            [3, 1, "Float32x4", 0],
+            [4, 1, "Float32x4", 16],
+            [5, 1, "Float32x4", 32],
+            [6, 1, "Uint32", 48],
+            [7, 1, "Uint32", 52],
+            [8, 1, "Uint32", 56],
+            [9, 1, "Uint32", 60]
+          ]
+        },
+        "primitive": ["TriangleList", "None", "CounterClockwise"],
+        "depthStencil": ["Undefined", false, "Always", false],
+        "colorTargets": [["RGBA8Unorm", 15, false, ["One", "Zero", "Add"], ["One", "Zero", "Add"]]],
+        "sampleCount": 1
+      }
+    }
+  ],
+  "computePasses": []
+}

@@ -8,7 +8,10 @@
 #define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <android/native_window.h>
 #endif
+#include <new>
 #include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 #include <vk_mem_alloc.h>
 #include <vulkan/vulkan.h>
 #if defined(__ANDROID__)
@@ -113,6 +116,244 @@ constexpr bool RestoreAcquired(ResourceLayout native, ResourceLayout previous) {
 }
 #include "test_vulkan_frame.inc"
 
+// TD-021: Per-buffer in-flight byte-range fence tracking so WriteBuffer only
+// waits when the flush-aligned write range overlaps an uncompleted GPU access.
+struct ByteRange {
+    u64 start = 0;
+    u64 end = 0; // exclusive
+};
+
+constexpr ByteRange AlignRangeToAtom(u64 offset, u64 size, u64 limit, u64 atom) noexcept {
+    if (size == 0u || offset >= limit) {
+        return {offset, offset};
+    }
+    const u64 writeEnd = size > limit - offset ? limit : (offset + size);
+    if (atom <= 1u) {
+        return {offset, writeEnd};
+    }
+    const u64 alignedStart = (offset / atom) * atom;
+    const u64 rem = writeEnd % atom;
+    u64 alignedEnd = writeEnd;
+    if (rem != 0u) {
+        const u64 pad = atom - rem;
+        alignedEnd = pad > limit - writeEnd ? limit : (writeEnd + pad);
+    }
+    return {alignedStart, alignedEnd};
+}
+
+constexpr bool RangesOverlap(u64 aStart, u64 aEnd, u64 bStart, u64 bEnd) noexcept {
+    return aStart < aEnd && bStart < bEnd && aStart < bEnd && bStart < aEnd;
+}
+
+struct BufferInFlightRange {
+    u64 bufferRaw = 0;
+    u64 start = 0;
+    u64 end = 0; // exclusive; UINT64_MAX means to end of buffer
+    u64 submitValue = 0;
+    bool isWrite = false;
+};
+
+struct BufferWriteSyncQuery {
+    u64 requiredSubmit = 0;
+    bool hasOtherInFlight = false;
+    bool hasOtherGpuWrite = false;
+};
+
+struct BufferSyncTracker {
+    static constexpr u32 kMaxRanges = 256u;
+
+    BufferInFlightRange entries[kMaxRanges]{};
+    u32 count = 0;
+
+    constexpr void Prune(u64 completedValue) noexcept {
+        u32 out = 0;
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].submitValue > completedValue) {
+                if (out != i) {
+                    entries[out] = entries[i];
+                }
+                ++out;
+            }
+        }
+        for (u32 i = out; i < count; ++i) {
+            entries[i] = BufferInFlightRange{};
+        }
+        count = out;
+    }
+
+    constexpr void ForgetBuffer(u64 bufferRaw) noexcept {
+        if (!bufferRaw) {
+            return;
+        }
+        u32 out = 0;
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].bufferRaw != bufferRaw) {
+                if (out != i) {
+                    entries[out] = entries[i];
+                }
+                ++out;
+            }
+        }
+        for (u32 i = out; i < count; ++i) {
+            entries[i] = BufferInFlightRange{};
+        }
+        count = out;
+    }
+
+    constexpr bool HasSubmissionRange(u64 bufferRaw, u64 submitValue) const noexcept {
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].bufferRaw == bufferRaw && entries[i].submitValue == submitValue) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    constexpr void RecordRange(u64 bufferRaw, u64 offset, u64 sizeBytes, u64 submitValue, bool isWrite,
+                               u64& overflowSubmit, bool& overflowWrite, u64 completedValue) noexcept {
+        if (!bufferRaw || submitValue <= completedValue) {
+            return;
+        }
+        const u64 start = offset;
+        const u64 end =
+            (sizeBytes == 0u || sizeBytes > UINT64_MAX - offset) ? UINT64_MAX : (offset + sizeBytes);
+        if (start >= end) {
+            return;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            BufferInFlightRange& e = entries[i];
+            if (e.bufferRaw != bufferRaw || e.submitValue <= completedValue) {
+                continue;
+            }
+            if (e.submitValue == submitValue && e.start <= end && start <= e.end) {
+                if (start < e.start) {
+                    e.start = start;
+                }
+                if (end > e.end) {
+                    e.end = end;
+                }
+                e.isWrite = e.isWrite || isWrite;
+                return;
+            }
+            if (e.start == start && e.end == end) {
+                if (submitValue > e.submitValue) {
+                    e.submitValue = submitValue;
+                }
+                e.isWrite = e.isWrite || isWrite;
+                return;
+            }
+            if (e.start <= start && e.end >= end && e.submitValue >= submitValue && (e.isWrite || !isWrite)) {
+                return;
+            }
+        }
+        if (count >= kMaxRanges) {
+            Prune(completedValue);
+        }
+        if (count >= kMaxRanges) {
+            if (submitValue > overflowSubmit) {
+                overflowSubmit = submitValue;
+            }
+            overflowWrite = overflowWrite || isWrite;
+            return;
+        }
+        entries[count++] = BufferInFlightRange{bufferRaw, start, end, submitValue, isWrite};
+    }
+
+    constexpr BufferWriteSyncQuery QueryWrite(u64 bufferRaw, u64 offset, u64 sizeBytes, u64 limit, u64 atom,
+                                              u64 overflowSubmit, bool overflowWrite,
+                                              u64 completedValue) const noexcept {
+        BufferWriteSyncQuery out{};
+        if (!bufferRaw || sizeBytes == 0u) {
+            return out;
+        }
+        const ByteRange aligned = AlignRangeToAtom(offset, sizeBytes, limit, atom);
+        if (overflowSubmit > completedValue) {
+            out.requiredSubmit = overflowSubmit;
+            out.hasOtherInFlight = true;
+            out.hasOtherGpuWrite = overflowWrite;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const BufferInFlightRange& e = entries[i];
+            if (e.bufferRaw != bufferRaw || e.submitValue <= completedValue) {
+                continue;
+            }
+            if (RangesOverlap(aligned.start, aligned.end, e.start, e.end)) {
+                if (e.submitValue > out.requiredSubmit) {
+                    out.requiredSubmit = e.submitValue;
+                }
+            } else {
+                out.hasOtherInFlight = true;
+                out.hasOtherGpuWrite = out.hasOtherGpuWrite || e.isWrite;
+            }
+        }
+        return out;
+    }
+
+    constexpr bool HasActiveInFlight(u64 bufferRaw, u64 overflowSubmit, u64 completedValue) const noexcept {
+        if (overflowSubmit > completedValue) {
+            return true;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            if (entries[i].bufferRaw == bufferRaw && entries[i].submitValue > completedValue) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+constexpr bool TestBufferSyncTracker() {
+    BufferSyncTracker tracker{};
+    u64 overflowA = 0;
+    u64 overflowB = 0;
+    bool overflowWriteA = false;
+    bool overflowWriteB = false;
+
+    // Submit 1 reads buffer A [0, 32); submit 2 writes buffer A [256, 320).
+    tracker.RecordRange(101u, 0u, 32u, 1u, false, overflowA, overflowWriteA, 0u);
+    tracker.RecordRange(101u, 256u, 64u, 2u, true, overflowA, overflowWriteA, 0u);
+
+    // 1. Independent idle buffer B never stalls on A's in-flight submits.
+    const auto idleB = tracker.QueryWrite(202u, 0u, 64u, 512u, 64u, overflowB, overflowWriteB, 0u);
+    if (idleB.requiredSubmit != 0u || idleB.hasOtherInFlight) {
+        return false;
+    }
+    // 2. Disjoint range [64, 128) on A (outside 64B atom of [0, 32) and [256, 320)) does not stall.
+    const auto disjointA = tracker.QueryWrite(101u, 64u, 64u, 512u, 64u, overflowA, overflowWriteA, 0u);
+    if (disjointA.requiredSubmit != 0u || !disjointA.hasOtherInFlight || !disjointA.hasOtherGpuWrite) {
+        return false;
+    }
+    // 3. Sub-atom neighbor [32, 64) shares 64B flush atom [0, 64) with [0, 32) -> must wait on submit 1 only.
+    const auto atomOverlapA = tracker.QueryWrite(101u, 32u, 32u, 512u, 64u, overflowA, overflowWriteA, 0u);
+    if (atomOverlapA.requiredSubmit != 1u || !atomOverlapA.hasOtherInFlight) {
+        return false;
+    }
+    // 4. Direct overlap with submit 2 [256, 320) waits on submit 2.
+    const auto overlap2 = tracker.QueryWrite(101u, 300u, 16u, 512u, 64u, overflowA, overflowWriteA, 0u);
+    if (overlap2.requiredSubmit != 2u) {
+        return false;
+    }
+    // 5. Once completedValue reaches 1, [0, 64) no longer stalls, while [256, 320) still waits on 2.
+    tracker.Prune(1u);
+    if (tracker.QueryWrite(101u, 0u, 32u, 512u, 64u, overflowA, overflowWriteA, 1u).requiredSubmit != 0u ||
+        tracker.QueryWrite(101u, 256u, 64u, 512u, 64u, overflowA, overflowWriteA, 1u).requiredSubmit != 2u) {
+        return false;
+    }
+    // 6. Whole-buffer usage (sizeBytes == 0) from offset 128 overlaps [128, 192) but not [0, 64).
+    tracker.RecordRange(202u, 128u, 0u, 3u, false, overflowB, overflowWriteB, 1u);
+    if (tracker.QueryWrite(202u, 0u, 64u, 512u, 64u, overflowB, overflowWriteB, 1u).requiredSubmit != 0u ||
+        tracker.QueryWrite(202u, 128u, 64u, 512u, 64u, overflowB, overflowWriteB, 1u).requiredSubmit != 3u) {
+        return false;
+    }
+    // 7. ForgetBuffer clears destroyed buffer entries cleanly.
+    tracker.ForgetBuffer(101u);
+    if (tracker.QueryWrite(101u, 256u, 64u, 512u, 64u, 0u, false, 1u).requiredSubmit != 0u) {
+        return false;
+    }
+    return true;
+}
+static_assert(TestBufferSyncTracker());
+
 struct LegacyPass;
 struct Frame {
     LegacyPass* passes{};
@@ -162,6 +403,8 @@ struct Object {
     bool nextSampledUpload = false;
     u32 uploadedRows = 0;
     u32 nextUploadedRows = 0;
+    u64 overflowSubmit = 0;
+    bool overflowWrite = false;
     ResourceState state{};
     ResourceState beforePresent{};
     ResourceState next{};
@@ -239,6 +482,7 @@ struct VulkanDevice::Impl {
     bool surfaceLost = false;
     bool failAllocation = false;
     bool omitDependency = false;
+    BufferSyncTracker bufferSync{};
     Object objects[512]{};
 
     Result<void> Status(VkResult value, const char* msg) {
@@ -320,6 +564,7 @@ struct VulkanDevice::Impl {
             vkDestroyImageView(device, o.view, nullptr);
         }
         if (o.buffer) {
+            bufferSync.ForgetBuffer(o.raw);
             vmaDestroyBuffer(allocator, o.buffer, o.allocation);
         }
         if (o.image && !o.external) {
@@ -342,6 +587,73 @@ struct VulkanDevice::Impl {
     void ReplaceChain(const Chain& replacement);
     Result<void> WaitPresents();
 
+    void PruneBufferSync() noexcept {
+        const u64 completed = owner.m_completedValue;
+        bufferSync.Prune(completed);
+        for (auto& o : objects) {
+            if (o.raw && o.overflowSubmit && o.overflowSubmit <= completed) {
+                o.overflowSubmit = 0;
+                o.overflowWrite = false;
+            }
+        }
+    }
+    void TrackSubmittedBuffers(const CommandBuffer& commands, u64 submitValue) noexcept {
+        const u64 completed = owner.m_completedValue;
+        const Span<const CommandUsageRecord> usages = commands.UsageSummary();
+        for (size_t i = 0; i < usages.Size(); ++i) {
+            const CommandUsageRecord& rec = usages[i];
+            if (rec.kind != ResourceKind::Buffer) {
+                continue;
+            }
+            if (Object* o = Find(ResourceKind::Buffer, rec.handle)) {
+                bufferSync.RecordRange(o->raw, rec.offset, rec.sizeBytes, submitValue, rec.writes, o->overflowSubmit,
+                                       o->overflowWrite, completed);
+            }
+        }
+        const Span<const Barrier> barriers = commands.Barriers();
+        for (size_t i = 0; i < barriers.Size(); ++i) {
+            const Barrier& b = barriers[i];
+            if (b.kind != ResourceKind::Buffer) {
+                continue;
+            }
+            if (Object* o = Find(ResourceKind::Buffer, b.handle)) {
+                const bool writes = AnyAccess(b.dstAccessMask & AllWriteAccess());
+                if (b.bufferSize != 0u || writes || !bufferSync.HasSubmissionRange(o->raw, submitValue)) {
+                    bufferSync.RecordRange(o->raw, b.bufferOffset, b.bufferSize, submitValue, writes,
+                                           o->overflowSubmit, o->overflowWrite, completed);
+                }
+            }
+        }
+        const Span<const CommandReference> refs = commands.ReferencedHandles();
+        for (size_t i = 0; i < refs.Size(); ++i) {
+            const CommandReference& ref = refs[i];
+            if (ref.kind == ResourceKind::Buffer) {
+                if (Object* o = Find(ResourceKind::Buffer, ref.handle)) {
+                    if (!bufferSync.HasSubmissionRange(o->raw, submitValue) && o->overflowSubmit < submitValue) {
+                        bufferSync.RecordRange(o->raw, 0u, 0u, submitValue, false, o->overflowSubmit, o->overflowWrite,
+                                               completed);
+                    }
+                }
+            } else if (ref.kind == ResourceKind::BindGroup) {
+                const auto entries = owner.GetBindGroupEntries(BindGroupHandle(ref.handle));
+                if (entries.IsOk()) {
+                    for (size_t j = 0; j < entries.Value()->Size(); ++j) {
+                        const auto& res = entries.Value()->Data()[j].resource;
+                        if (res.kind != BindGroupResource::Kind::Buffer) {
+                            continue;
+                        }
+                        if (Object* o = Find(ResourceKind::Buffer, res.handle)) {
+                            if (o->overflowSubmit < submitValue) {
+                                const u64 size = res.size == UINT64_MAX ? 0u : res.size;
+                                bufferSync.RecordRange(o->raw, res.offset, size, submitValue, false, o->overflowSubmit,
+                                                       o->overflowWrite, completed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     void CompleteLegacy(u64 value) {
         // All commands use one queue. A later submit fence covers prior work
         // on that queue, but does not establish presentation completion.
@@ -352,6 +664,7 @@ struct VulkanDevice::Impl {
             }
         }
         owner.SetCompletedSubmissionValue(value);
+        PruneBufferSync();
     }
     Result<void> Wait(u64 value) {
         if (owner.IsLost()) {
@@ -383,6 +696,7 @@ struct VulkanDevice::Impl {
         auto r = Status(waitSemaphores(device, &wait, kTimeout), "timeline wait");
         if (r.IsOk()) {
             owner.SetCompletedSubmissionValue(value);
+            PruneBufferSync();
         }
         return r;
     }
@@ -553,6 +867,12 @@ Result<BufferHandle> VulkanDevice::CreateBuffer(const BufferDesc& d) {
         if (HasUsage(desc.usage, BufferUsage::Uniform)) {
             ci.usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         }
+        if (HasUsage(desc.usage, BufferUsage::Storage)) {
+            ci.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        }
+        if (HasUsage(desc.usage, BufferUsage::Indirect)) {
+            ci.usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        }
         if (HasUsage(desc.usage, BufferUsage::CopySrc) || HasUsage(desc.usage, BufferUsage::MapWrite)) {
             ci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         }
@@ -678,14 +998,10 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
     if (!bytes.Size()) {
         return Ok();
     }
-    Impl& p = *m_impl;
-    r = p.Wait(m_lastSubmittedValue);
-    if (r.IsErr()) {
-        return r;
-    }
-    if (bytes.Size() != 0 && bytes.Data() == nullptr) {
+    if (bytes.Data() == nullptr) {
         return Fail("null write buffer bytes", ErrorCode::InvalidArgument);
     }
+    Impl& p = *m_impl;
     Object* o = p.Find(ResourceKind::Buffer, buffer.value);
     if (!o) {
         return Fail("buffer missing in backend", ErrorCode::InvalidHandle);
@@ -698,26 +1014,46 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
     if (offset > a.size || bytes.Size() > a.size - offset) {
         return Fail("write range exceeds allocation", ErrorCode::InvalidArgument);
     }
-    if (bytes.Size() != 0) {
-        memcpy(static_cast<u8*>(a.pMappedData) + offset, bytes.Data(), bytes.Size());
-    }
-    VkMemoryPropertyFlags flags{};
-    vmaGetAllocationMemoryProperties(p.allocator, o->allocation, &flags);
-    p.log.coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     // Dedicated, persistently mapped allocation. The last atom may end at
     // allocationSize. Exercise the same path on coherent-only adapters.
     const u64 atom = p.log.atom > 0u ? p.log.atom : 1u;
-    const u64 writeEnd = offset + bytes.Size();
-    const u64 alignedEnd = writeEnd > UINT64_MAX - (atom - 1u) ? a.size : ((writeEnd + (atom - 1u)) & ~(atom - 1u));
+    const ByteRange flushRange = AlignRangeToAtom(offset, bytes.Size(), a.size, atom);
+    const BufferWriteSyncQuery sync = p.bufferSync.QueryWrite(
+        buffer.value, offset, bytes.Size(), a.size, atom, o->overflowSubmit, o->overflowWrite, m_completedValue);
+    if (sync.requiredSubmit > m_completedValue) {
+        // Non-blocking completion check before stalling on the specific overlapping submit.
+        Poll();
+        if (IsLost()) {
+            return Fail("device lost", ErrorCode::DeviceLost);
+        }
+        if (sync.requiredSubmit > m_completedValue) {
+            r = p.Wait(sync.requiredSubmit);
+            if (r.IsErr()) {
+                return r;
+            }
+        }
+    }
+    memcpy(static_cast<u8*>(a.pMappedData) + offset, bytes.Data(), bytes.Size());
+    VkMemoryPropertyFlags flags{};
+    vmaGetAllocationMemoryProperties(p.allocator, o->allocation, &flags);
+    p.log.coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     auto range = Info<VkMappedMemoryRange>(VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
     range.memory = a.deviceMemory;
-    range.offset = offset & ~(atom - 1u);
-    range.size = (alignedEnd > a.size ? a.size : alignedEnd) - range.offset;
+    range.offset = flushRange.start;
+    range.size = flushRange.end - flushRange.start;
     p.log.flushOffset = range.offset;
     p.log.flushBytes = range.size;
     r = p.Status(vkFlushMappedMemoryRanges(p.device, 1, &range), "flush mapped range");
     if (r.IsOk()) {
-        o->state = {PipelineStage::Host, AccessFlags::MemoryWrite, ResourceLayout::General};
+        const bool keepGpuState = p.bufferSync.HasActiveInFlight(buffer.value, o->overflowSubmit, m_completedValue) ||
+                                  AnyAccess(o->state.access & AllWriteAccess());
+        if (keepGpuState) {
+            o->state.stages = o->state.stages | PipelineStage::Host;
+            o->state.access = o->state.access | AccessFlags::MemoryWrite;
+            o->state.layout = ResourceLayout::General;
+        } else {
+            o->state = {PipelineStage::Host, AccessFlags::MemoryWrite, ResourceLayout::General};
+        }
     }
     return r;
 }
@@ -785,6 +1121,8 @@ Result<BindGroupLayoutHandle> VulkanDevice::CreateBindGroupLayout(const BindGrou
                 b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
             } else if (e.type == BindingType::UniformBuffer) {
                 b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            } else if (e.type == BindingType::StorageBuffer || e.type == BindingType::ReadOnlyStorageBuffer) {
+                b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             } else {
                 return Fail("Tier 0 binding type", ErrorCode::UnsupportedPlatform);
             }
@@ -793,6 +1131,9 @@ Result<BindGroupLayoutHandle> VulkanDevice::CreateBindGroupLayout(const BindGrou
             }
             if (HasStage(e.visibility, ShaderStage::Fragment)) {
                 b.stageFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+            }
+            if (HasStage(e.visibility, ShaderStage::Compute)) {
+                b.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
             }
             if (!b.stageFlags) {
                 return Fail("unsupported stage");
@@ -1271,6 +1612,7 @@ Result<SubmissionToken> VulkanDevice::Submit(const CommandBuffer& commands) {
         }
         return Result<SubmissionToken>::Failure(r.GetError());
     }
+    p.TrackSubmittedBuffers(commands, candidate.value);
     return Result<SubmissionToken>::Success(PublishSubmission(commands, candidate));
 }
 void VulkanDevice::Poll() noexcept {
@@ -1299,6 +1641,7 @@ void VulkanDevice::Poll() noexcept {
     u64 value = 0;
     if (m_impl->Status(m_impl->semaphoreValue(m_impl->device, m_impl->timeline, &value), "poll timeline").IsOk()) {
         SetCompletedSubmissionValue(value);
+        m_impl->PruneBufferSync();
         CollectGarbage();
     }
 }
@@ -1378,4 +1721,7 @@ Result<void> VulkanDevice::Readback(TextureHandle source, Span<u8> bytes) {
     auto released = DestroyBuffer(buffer.Value());
     return r.IsErr() ? r : released;
 }
+
+#include "vulkan_compute.inc"
+
 } // namespace nova::rhi

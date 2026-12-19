@@ -288,13 +288,110 @@ async function check() {
   point(await stepOnce(), 4);
 
   if (api.contextRecoveryState().hasLoseContextExtension) {
-    const lost = await api.triggerContextLoss();
-    expect(lost.ok && api.contextRecoveryState().contextLost, 'context loss failed');
-    tapHudBox('actionBtn', 23);
-    const rest = await api.triggerContextRestore();
-    expect(rest.ok && !rest.awaitingFirstFrame && !api.contextRecoveryState().contextLost,
-      'context restore failed: ' + JSON.stringify(rest));
-    point(await stepOnce(), 4);
+    // TD-018 / REC-13: fault injection (WEBGL_lose_context + transient getContext fault) is strictly
+    // external to the deliverable page. Recovery is triggered solely via the page's visible #nova-retry button.
+    const loseExt = gl.getExtension('WEBGL_lose_context');
+    expect(Boolean(loseExt), 'missing WEBGL_lose_context extension');
+    const beforeLoss = api.snapshot();
+    const rec0 = api.contextRecoveryState();
+    const statusEl = doc.getElementById('nova-status');
+    const waitCanvasEvent = type => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('timeout waiting for ' + type)), 5000);
+      canvas.addEventListener(type, () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    const wrappedGetContext = canvas.getContext;
+    let failRestoreCount = 2;
+    canvas.getContext = function faultedGetContext(type, attrs) {
+      if (type === 'webgl2' && failRestoreCount > 0) {
+        --failRestoreCount;
+        return null;
+      }
+      return wrappedGetContext.call(canvas, type, attrs);
+    };
+    try {
+      const lostDone = waitCanvasEvent('webglcontextlost');
+      loseExt.loseContext();
+      await lostDone;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(api.contextRecoveryState().contextLost && statusEl.dataset.reason === 'context_lost',
+        'context loss state mismatch: ' + JSON.stringify(api.contextRecoveryState()));
+      tapHudBox('actionBtn', 23);
+      keyboard('keydown', 'j');
+      keyboard('keyup', 'j');
+
+      const restoredDone = waitCanvasEvent('webglcontextrestored');
+      loseExt.restoreContext();
+      await restoredDone;
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      // 1st rebuild fails: page shows #nova-retry, preserves committed steps, blocks input, rejects stale restore.
+      const recFail1 = api.contextRecoveryState();
+      const retry1 = doc.getElementById('nova-retry');
+      expect(recFail1.deviceRebuildPending && recFail1.consecutiveRecoveryFailures === 1 && !recFail1.persistentFailure,
+        'expected first rebuild failure state: ' + JSON.stringify(recFail1));
+      expect(recFail1.deviceGeneration === rec0.deviceGeneration &&
+        recFail1.contextRestoredCount === rec0.contextRestoredCount,
+        'failed rebuild must not advance device generation');
+      expect(!statusEl.hidden && statusEl.dataset.reason === 'context_restore_failed' &&
+        statusEl.dataset.recoveryFailures === '1' && statusEl.dataset.recoveryPersistent === 'false' &&
+        !doc.getElementById('nova-reload'),
+        'unexpected first-failure status banner: ' + JSON.stringify(statusEl.dataset));
+      expect(retry1 && retry1.type === 'button' && !retry1.disabled &&
+        game.getComputedStyle(retry1).pointerEvents === 'auto' &&
+        retry1.getBoundingClientRect().height >= 44,
+        'deliverable page missing reachable #nova-retry button');
+      const snapFail1 = api.snapshot();
+      expect(snapFail1.simTick === beforeLoss.simTick && snapFail1.kernelTick === beforeLoss.kernelTick &&
+        snapFail1.worldStateHash === beforeLoss.worldStateHash && snapFail1.awaitingFirstFrame,
+        'committed steps mutated during failed rebuild');
+      tapHudBox('actionBtn', 23);
+      keyboard('keydown', 'j');
+      keyboard('keyup', 'j');
+      canvas.dispatchEvent(new game.Event('webglcontextrestored'));
+      expect(api.contextRecoveryState().recoveryAttemptCount === 1, 'stale webglcontextrestored must be ignored');
+
+      // 2nd attempt via real DOM button click fails -> persistent failure banner + #nova-reload fallback.
+      retry1.click();
+      const recFail2 = api.contextRecoveryState();
+      const retry2 = doc.getElementById('nova-retry');
+      const reloadBtn = doc.getElementById('nova-reload');
+      expect(recFail2.deviceRebuildPending && recFail2.consecutiveRecoveryFailures === 2 && recFail2.persistentFailure,
+        'expected persistent failure state: ' + JSON.stringify(recFail2));
+      expect(!statusEl.hidden && statusEl.dataset.reason === 'context_restore_failed' &&
+        statusEl.dataset.recoveryFailures === '2' && statusEl.dataset.recoveryPersistent === 'true' &&
+        /Persistent Restore Failure/i.test(statusEl.textContent),
+        'missing persistent failure message: ' + statusEl.textContent);
+      expect(retry2 && retry2 !== retry1 && !retry2.disabled &&
+        reloadBtn && reloadBtn.type === 'button' && !reloadBtn.disabled &&
+        game.getComputedStyle(reloadBtn).pointerEvents === 'auto',
+        'persistent failure missing retry/reload controls');
+      tapHudBox('actionBtn', 23);
+
+      // 3rd attempt via real DOM button click succeeds (no test API call!).
+      retry2.click();
+      if (api.snapshot().awaitingFirstFrame) {
+        await frameOnce(() => api.render());
+      }
+      const recOk = api.contextRecoveryState();
+      const snapOk = api.snapshot();
+      expect(!recOk.contextLost && !recOk.deviceRebuildPending && !snapOk.awaitingFirstFrame &&
+        recOk.consecutiveRecoveryFailures === 0 && !recOk.persistentFailure &&
+        recOk.deviceGeneration === rec0.deviceGeneration + 1 &&
+        recOk.contextRestoredCount === rec0.contextRestoredCount + 1,
+        'page-triggered recovery failed: ' + JSON.stringify(recOk));
+      expect(statusEl.hidden && !doc.getElementById('nova-retry') && !doc.getElementById('nova-reload'),
+        'recovery controls not cleared after first valid frame');
+      expect(snapOk.simTick === beforeLoss.simTick && snapOk.kernelTick === beforeLoss.kernelTick &&
+        snapOk.worldStateHash === beforeLoss.worldStateHash,
+        'recovery redraw unexpectedly advanced simulation');
+      await pixels();
+      // First post-recovery operation executes exactly once.
+      tapHudBox('actionBtn', 24);
+      point(await stepOnce(), 5);
+      point(await stepOnce(), 5);
+    } finally {
+      canvas.getContext = wrappedGetContext;
+    }
   }
 
   // 8. Generic pointer click on restart button resets score/progress cleanly.

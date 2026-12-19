@@ -44,8 +44,8 @@ D3D12_TEXTURE_ADDRESS_MODE Address(AddressMode mode) {
 
 Result<ShaderModuleHandle> D3D12Device::CreateShaderModule(const ShaderModuleDesc& d) {
     // The offline validator and G07 check digest and container structure before publication.
-    if ((d.stage != ShaderStage::Vertex && d.stage != ShaderStage::Fragment) || d.source.Size() < 36 ||
-        memcmp(d.source.Data(), "DXBC", 4) != 0)
+    if ((d.stage != ShaderStage::Vertex && d.stage != ShaderStage::Fragment && d.stage != ShaderStage::Compute) ||
+        d.source.Size() < 36 || memcmp(d.source.Data(), "DXBC", 4) != 0)
         return Fail<ShaderModuleHandle>("expected DXIL", ErrorCode::InvalidArgument);
     return DeviceBase::CreateShaderModule(d);
 }
@@ -81,7 +81,11 @@ Result<void> D3D12Device::Impl::BuildLayout(Native& n, const PipelineLayoutDesc&
                     type = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                     break;
                 case BindingType::SampledTexture:
+                case BindingType::ReadOnlyStorageBuffer:
                     type = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                    break;
+                case BindingType::StorageBuffer:
+                    type = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                     break;
                 case BindingType::Sampler:
                     type = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;

@@ -6,6 +6,8 @@
 #include <string.h>
 
 #include "backends/null/null_device.hpp"
+#include "commands/command_encoder.hpp"
+#include "core/render_pipeline.hpp"
 #include "memory/allocator.hpp"
 #include "nova_extension_reload.h"
 #include "runtime_app.hpp"
@@ -4728,18 +4730,57 @@ void TestC2204RenderGraph7SlotAndBatchFramesCounterexamples() {
             R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
 
             // E2: Create 65 distinct sampled textures; 64 total (white + 63) succeeds, 65th (white + 64) MUST return OutOfCapacity!
+            // TD-015: Upload real 2x2 RGBA8 pixels to each texture via CopyBufferToTexture so E2 tests texture capacity honestly.
             rhi::TextureHandle extraTex[64]{};
-            for (uint32_t ti = 0u; ti < 64u; ++ti) {
-                rhi::TextureDesc td{};
-                td.dimension = rhi::TextureDimension::Dim2D;
-                td.format = rhi::Format::RGBA8Unorm;
-                td.extent = rhi::Extent3D{2u, 2u, 1u};
-                td.mipLevels = 1u;
-                td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
-                Result<rhi::TextureHandle> th = devLim.CreateTexture(td);
-                R2D_CHECK(th.IsOk());
-                if (th.IsOk()) {
-                    extraTex[ti] = th.Value();
+            {
+                rhi::BufferDesc stBd{};
+                stBd.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
+                stBd.memory = rhi::MemoryType::CPUToGPU;
+                stBd.size = 16u;
+                Result<rhi::BufferHandle> stRes = devLim.CreateBuffer(stBd);
+                R2D_CHECK(stRes.IsOk());
+                const uint8_t px2x2[16] = {
+                    255u, 255u, 255u, 255u, 255u, 255u, 255u, 255u,
+                    255u, 255u, 255u, 255u, 255u, 255u, 255u, 255u,
+                };
+                if (stRes.IsOk()) {
+                    R2D_CHECK(devLim.WriteBuffer(stRes.Value(), 0u, Span<const uint8_t>(px2x2, sizeof(px2x2))).IsOk());
+                }
+                rhi::CommandEncoder initEnc;
+                R2D_CHECK(initEnc.Initialize(devLim, alloc, {}).IsOk());
+                for (uint32_t ti = 0u; ti < 64u; ++ti) {
+                    rhi::TextureDesc td{};
+                    td.dimension = rhi::TextureDimension::Dim2D;
+                    td.format = rhi::Format::RGBA8Unorm;
+                    td.extent = rhi::Extent3D{2u, 2u, 1u};
+                    td.mipLevels = 1u;
+                    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+                    Result<rhi::TextureHandle> th = devLim.CreateTexture(td);
+                    R2D_CHECK(th.IsOk());
+                    if (th.IsOk()) {
+                        extraTex[ti] = th.Value();
+                        if (stRes.IsOk()) {
+                            rhi::BufferTextureCopy cp{};
+                            cp.buffer = stRes.Value();
+                            cp.bufferOffset = 0u;
+                            cp.bytesPerRow = 8u;
+                            cp.rowsPerImage = 2u;
+                            cp.texture = extraTex[ti];
+                            cp.origin = rhi::Origin3D{0u, 0u, 0u};
+                            cp.extent = rhi::Extent3D{2u, 2u, 1u};
+                            R2D_CHECK(initEnc.CopyBufferToTexture(cp).IsOk());
+                        }
+                    }
+                }
+                Result<rhi::CommandBuffer> initCmd = initEnc.Finish();
+                R2D_CHECK(initCmd.IsOk());
+                if (initCmd.IsOk()) {
+                    R2D_CHECK(devLim.Submit(initCmd.Value()).IsOk());
+                    R2D_CHECK(devLim.WaitIdle().IsOk());
+                }
+                if (stRes.IsOk()) {
+                    R2D_CHECK(devLim.DestroyBuffer(stRes.Value()).IsOk());
+                    devLim.Poll();
                 }
             }
             // 64 distinct sampled textures (white + 63 extra) -> PASS.
@@ -6539,6 +6580,884 @@ void TestC2205PartialStartupFailureReverseUnwindAndZeroLeaks() {
 #include "paused_ui.inc"
 #include "restart_heaps.inc"
 
+// ============================================================================
+// Test 29 (TD-015): True written byte/subresource range tracking (buffers & textures)
+// ============================================================================
+void TestTd015ExactWrittenRangeTracking() {
+    printf("[Test 29] TD-015 exact written byte/subresource range tracking (48B vs 96B, partial tex, rebind)...\n");
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        auto devRes = MakeNullDevice(alloc);
+        R2D_CHECK(devRes.IsOk());
+        NullDevice& dev = *devRes.Value();
+
+        Renderer2D r2d;
+        Renderer2DConfig rcfg{};
+        rcfg.allocator = alloc;
+        rcfg.device = &dev;
+        rcfg.width = 128u;
+        rcfg.height = 128u;
+        R2D_CHECK(r2d.Initialize(rcfg).IsOk());
+
+        render::Graphics2D gfx;
+        render::Batcher2D b2d;
+        R2D_CHECK(gfx.Initialize(alloc, 128u, 256u, 512u).IsOk());
+        R2D_CHECK(b2d.Initialize(alloc, 128u, 256u, 512u).IsOk());
+
+        auto uploadTexRegion = [&](NullDevice& d, rhi::TextureHandle tex, uint32_t x, uint32_t y, uint32_t w,
+                                   uint32_t h) noexcept -> bool {
+            const uint32_t bytes = w * h * 4u;
+            rhi::BufferDesc stDesc{};
+            stDesc.usage = rhi::BufferUsage::CopySrc | rhi::BufferUsage::CopyDst;
+            stDesc.memory = rhi::MemoryType::CPUToGPU;
+            stDesc.size = bytes;
+            Result<rhi::BufferHandle> st = d.CreateBuffer(stDesc);
+            if (st.IsErr()) return false;
+            Array<uint8_t> px(alloc);
+            if (!px.Reserve(bytes)) {
+                (void)d.DestroyBuffer(st.Value());
+                return false;
+            }
+            for (uint32_t i = 0u; i < bytes; ++i) (void)px.TryPushBack(0xFFu);
+            Result<void> step = d.WriteBuffer(st.Value(), 0u, px.AsSpan());
+            if (step.IsOk()) {
+                rhi::CommandEncoder enc;
+                step = enc.Initialize(d, alloc, {});
+                if (step.IsOk()) {
+                    rhi::BufferTextureCopy cp{};
+                    cp.buffer = st.Value();
+                    cp.bufferOffset = 0u;
+                    cp.bytesPerRow = w * 4u;
+                    cp.rowsPerImage = h;
+                    cp.texture = tex;
+                    cp.origin = rhi::Origin3D{x, y, 0u};
+                    cp.extent = rhi::Extent3D{w, h, 1u};
+                    step = enc.CopyBufferToTexture(cp);
+                }
+                if (step.IsOk()) {
+                    Result<rhi::CommandBuffer> cmd = enc.Finish();
+                    if (cmd.IsErr()) {
+                        step = cmd.GetError();
+                    } else {
+                        Result<rhi::SubmissionToken> sub = d.Submit(cmd.Value());
+                        if (sub.IsErr()) {
+                            step = sub.GetError();
+                        } else {
+                            step = d.WaitIdle();
+                        }
+                    }
+                } else {
+                    enc.Abort();
+                }
+            }
+            (void)d.DestroyBuffer(st.Value());
+            d.Poll();
+            return step.IsOk();
+        };
+
+        // 1. External 4 KiB index buffer written ONLY [0, 48) (12 uint32 indices):
+        //    - Reading 48 B (12 uint32 indices) MUST PASS.
+        //    - Reading 96 B (24 uint32 indices) MUST FAIL before first WriteBuffer/Submit/Present!
+        rhi::BufferDesc vbDesc{};
+        vbDesc.usage = rhi::BufferUsage::Vertex | rhi::BufferUsage::CopyDst;
+        vbDesc.memory = rhi::MemoryType::CPUToGPU;
+        vbDesc.size = 4096u;
+        Result<rhi::BufferHandle> extVbRes = dev.CreateBuffer(vbDesc);
+        R2D_CHECK(extVbRes.IsOk());
+        rhi::BufferDesc ibDesc{};
+        ibDesc.usage = rhi::BufferUsage::Index | rhi::BufferUsage::CopyDst;
+        ibDesc.memory = rhi::MemoryType::CPUToGPU;
+        ibDesc.size = 4096u;
+        Result<rhi::BufferHandle> extIbRes = dev.CreateBuffer(ibDesc);
+        R2D_CHECK(extIbRes.IsOk());
+
+        // Write 12 vertices (240 B) to extVb and ONLY 48 B (12 uint32 indices) to extIb.
+        render::Vertex2D verts[12]{};
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            verts[i].x = static_cast<float>(i * 4u);
+            verts[i].y = static_cast<float>((i % 3u) * 8u);
+            verts[i].colorRGBA = 0xFFFFFFFFu;
+        }
+        uint32_t idx12[12] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u};
+        static_assert(sizeof(idx12) == 48u);
+        R2D_CHECK(dev.WriteBuffer(extVbRes.Value(), 0u,
+                                  Span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), sizeof(verts)))
+                      .IsOk());
+        R2D_CHECK(dev.WriteBuffer(extIbRes.Value(), 0u,
+                                  Span<const uint8_t>(reinterpret_cast<const uint8_t*>(idx12), sizeof(idx12)))
+                      .IsOk());
+
+        // 1a. Try reading 96 B (24 uint32 indices) when only 48 B written -> MUST BE REJECTED with 0 writes / 0 submits!
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData mesh96{};
+        mesh96.vertexBuffer = extVbRes.Value();
+        mesh96.indexBuffer = extIbRes.Value();
+        mesh96.vertexCount = 12u;
+        mesh96.indexCount = 24u;
+        mesh96.indexOffset = 0u;
+        mesh96.indexFormat = rhi::IndexFormat::Uint32;
+        R2D_CHECK(gfx.DrawMesh(mesh96).IsOk());
+        const uint64_t upBefore96 = dev.Stats().uploadBytes;
+        const uint64_t subBefore96 = dev.Stats().submissionsSucceeded;
+        RenderFrameStats st96{};
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}, &st96).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upBefore96);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subBefore96);
+        R2D_CHECK(st96.uploadBytes == 0u);
+        R2D_CHECK(!r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // 1b. Read ONLY the covered 48 B (12 uint32 indices) -> MUST PASS!
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData mesh48 = mesh96;
+        mesh48.indexCount = 12u;
+        R2D_CHECK(gfx.DrawMesh(mesh48).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // 1c. Write the second 48 B ([48, 96)) -> now 96 B read MUST PASS!
+        R2D_CHECK(dev.WriteBuffer(extIbRes.Value(), 48u,
+                                  Span<const uint8_t>(reinterpret_cast<const uint8_t*>(idx12), sizeof(idx12)))
+                      .IsOk());
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawMesh(mesh96).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // 1d. Partial external vertex buffer (60 B = 3 Vertex2D written in 4 KiB buffer):
+        //     - 3 vertices (60 B) PASSES; 6 vertices (120 B) REJECTED with 0 writes / 0 submits!
+        Result<rhi::BufferHandle> extVbPartial = dev.CreateBuffer(vbDesc);
+        R2D_CHECK(extVbPartial.IsOk());
+        R2D_CHECK(dev.WriteBuffer(extVbPartial.Value(), 0u,
+                                  Span<const uint8_t>(reinterpret_cast<const uint8_t*>(verts), 3u * sizeof(render::Vertex2D)))
+                      .IsOk());
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshVbOver = mesh48;
+        meshVbOver.vertexBuffer = extVbPartial.Value();
+        meshVbOver.vertexCount = 6u;
+        meshVbOver.indexCount = 3u;
+        R2D_CHECK(gfx.DrawMesh(meshVbOver).IsOk());
+        const uint64_t upBeforeVbOver = dev.Stats().uploadBytes;
+        const uint64_t subBeforeVbOver = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upBeforeVbOver);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subBeforeVbOver);
+
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        render::Mesh2DData meshVbOk = meshVbOver;
+        meshVbOk.vertexCount = 3u;
+        R2D_CHECK(gfx.DrawMesh(meshVbOk).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+
+        // 2. External texture: created-only REJECTED, missing-1-row partial upload REJECTED, full coverage PASSES!
+        rhi::TextureDesc extTd{};
+        extTd.dimension = rhi::TextureDimension::Dim2D;
+        extTd.format = rhi::Format::RGBA8Unorm;
+        extTd.extent = rhi::Extent3D{4u, 4u, 1u};
+        extTd.mipLevels = 1u;
+        extTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+        Result<rhi::TextureHandle> extTexRes = dev.CreateTexture(extTd);
+        R2D_CHECK(extTexRes.IsOk());
+
+        // 2a. Created-only texture -> REJECTED with 0 writes / 0 submits!
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawImage(extTexRes.Value(), Rect2(Vec2(0.0f, 0.0f), Vec2(8.0f, 8.0f)),
+                                Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), 0.0f, 0.5f, 0xFFFFFFFFu)
+                      .IsOk());
+        const uint64_t upTex0 = dev.Stats().uploadBytes;
+        const uint64_t subTex0 = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upTex0);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subTex0);
+
+        // 2b. Partial upload missing last row (rows 0..2 of 4) -> REJECTED with 0 writes / 0 submits!
+        R2D_CHECK(uploadTexRegion(dev, extTexRes.Value(), 0u, 0u, 4u, 3u));
+        const uint64_t upTexPart = dev.Stats().uploadBytes;
+        const uint64_t subTexPart = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev.Stats().uploadBytes == upTexPart);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subTexPart);
+
+        // 2c. Complete the missing row (row 3) -> PASSES!
+        R2D_CHECK(uploadTexRegion(dev, extTexRes.Value(), 0u, 3u, 4u, 1u));
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+
+        // 3. New device rebuild (RebindDevice): unuploaded texture on fresh device MUST be rejected!
+        auto dev2Res = MakeNullDevice(alloc);
+        R2D_CHECK(dev2Res.IsOk());
+        NullDevice& dev2 = *dev2Res.Value();
+        r2d.ReleaseExternalTextureViews();
+        R2D_CHECK(dev.DestroyBuffer(extVbRes.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(extIbRes.Value()).IsOk());
+        R2D_CHECK(dev.DestroyBuffer(extVbPartial.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTexture(extTexRes.Value()).IsOk());
+        R2D_CHECK(r2d.RebindDevice(&dev2).IsOk());
+
+        Result<rhi::TextureHandle> freshTex = dev2.CreateTexture(extTd);
+        R2D_CHECK(freshTex.IsOk());
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawImage(freshTex.Value(), Rect2(Vec2(0.0f, 0.0f), Vec2(8.0f, 8.0f)),
+                                Rect2(Vec2(0.0f, 0.0f), Vec2(1.0f, 1.0f)), 0.0f, 0.5f, 0xFFFFFFFFu)
+                      .IsOk());
+        const uint64_t upRebind = dev2.Stats().uploadBytes;
+        const uint64_t subRebind = dev2.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        R2D_CHECK(dev2.Stats().uploadBytes == upRebind);
+        R2D_CHECK(dev2.Stats().submissionsSucceeded == subRebind);
+
+        R2D_CHECK(uploadTexRegion(dev2, freshTex.Value(), 0u, 0u, 4u, 4u));
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev2.CompleteAllSubmissions();
+
+        r2d.ReleaseExternalTextureViews();
+        R2D_CHECK(dev2.DestroyTexture(freshTex.Value()).IsOk());
+        r2d.Shutdown();
+        R2D_CHECK(dev.LiveBufferCount() == 0u && dev.LiveTextureCount() == 0u);
+        R2D_CHECK(dev2.LiveBufferCount() == 0u && dev2.LiveTextureCount() == 0u);
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+// ============================================================================
+// Test 30 (TD-014): Whole-frame preflight, zero writes/submits on bad tail & zero double-upload
+// ============================================================================
+void TestTd014WholeFramePreflightAndNoDoubleUpload() {
+    printf("[Test 30] TD-014 whole-frame preflight, zero writes/submits on bad tail & zero double-upload...\n");
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        // Use a device with bounded 64 KiB UploadRing (large enough for 96x96 sprite init = 36 KiB,
+        // small enough that 1500 quads = 72 KiB exceeds UploadRing budget deterministically!).
+        rhi::DeviceDesc ddesc{};
+        ddesc.backend = rhi::BackendType::Null;
+        ddesc.uploadRingBytes = 64u * 1024u;
+        Result<Unique<NullDevice>> devRes = NullDevice::Create(alloc, ddesc);
+        R2D_CHECK(devRes.IsOk());
+        NullDevice& dev = *devRes.Value();
+
+        Renderer2D r2d;
+        Renderer2DConfig rcfg{};
+        rcfg.allocator = alloc;
+        rcfg.device = &dev;
+        rcfg.width = 128u;
+        rcfg.height = 128u;
+        R2D_CHECK(r2d.Initialize(rcfg).IsOk());
+
+        render::Graphics2D gfx;
+        render::Batcher2D b2d;
+        R2D_CHECK(gfx.Initialize(alloc, 2048u, 256u, 512u).IsOk());
+        R2D_CHECK(b2d.Initialize(alloc, 2048u, 256u, 512u).IsOk());
+
+        // 1. Hot-path exact single-upload verification (NO double-upload between autoFlushPlannedUploads & preSubmitFn).
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawRect(Rect2(Vec2(4.0f, 4.0f), Vec2(16.0f, 16.0f)), 0xFF00FF00u).IsOk());
+        const uint64_t upBefore1 = dev.Stats().uploadBytes;
+        RenderFrameStats st1{};
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}, &st1).IsOk());
+        dev.CompleteAllSubmissions();
+        const uint64_t deltaUp1 = dev.Stats().uploadBytes - upBefore1;
+        uint64_t expectedUp1 = 0u;
+        for (size_t i = 0u; i < b2d.Uploads().Size(); ++i) {
+            expectedUp1 += static_cast<uint64_t>(b2d.Uploads()[i].bytes.Size());
+        }
+        R2D_CHECK(expectedUp1 > 0u);
+        R2D_CHECK(deltaUp1 == expectedUp1);
+        R2D_CHECK(st1.uploadBytes == expectedUp1);
+
+        // 2. Predictable bad tail (2-segment frame whose planned uploads exceed 64 KiB UploadRing capacity):
+        //    Whole-frame preflight MUST reject with 0 WriteBuffer / 0 uploadBytes / 0 Submit / 0 Present / 0 leaked reservation!
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        for (uint32_t q = 0u; q < 1500u; ++q) {
+            R2D_CHECK(gfx.DrawRect(Rect2(Vec2(static_cast<float>(q % 64u), static_cast<float>(q / 64u)),
+                                         Vec2(2.0f, 2.0f)),
+                                   0xFFFFFFFFu)
+                          .IsOk());
+        }
+        r2d.SetRenderGraphFaultMode(RenderGraphFaultMode::ForceTwoSegmentSplit);
+        const uint64_t upBeforeOver = dev.Stats().uploadBytes;
+        const uint64_t subBeforeOver = dev.Stats().submissionsSucceeded;
+        const uint64_t presBeforeOver = dev.Stats().swapchainPresents;
+        RenderFrameStats stOver{};
+        const Result<void> overRes = r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}, &stOver);
+        R2D_CHECK(overRes.Code() == ErrorCode::OutOfCapacity);
+        R2D_CHECK(dev.Stats().uploadBytes == upBeforeOver);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subBeforeOver);
+        R2D_CHECK(dev.Stats().swapchainPresents == presBeforeOver);
+        R2D_CHECK(stOver.uploadBytes == 0u);
+        R2D_CHECK(!r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // Verify NO preflight reservation leaked: immediate next valid 2-segment frame MUST succeed!
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawRect(Rect2(Vec2(8.0f, 8.0f), Vec2(16.0f, 16.0f)), 0xFF0000FFu).IsOk());
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastTotalSegments == 2u);
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastSucceededSegments == 2u);
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // 3. Mid-execution failure (segment 0 commits, segment 1 fails pre-submit):
+        //    Retains segment 0 prefix token, forbids partial present, pins in-flight slot until fence completes!
+        r2d.SetRenderGraphFaultMode(RenderGraphFaultMode::FailSecondSegmentPreSubmit);
+        const uint64_t subBeforeMid = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsErr());
+        const RenderGraphTelemetry telMid = r2d.LastRenderGraphTelemetry();
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subBeforeMid + 1u);
+        R2D_CHECK(telMid.lastSucceededSegments == 1u && telMid.lastFailedSegmentIndex == 1u);
+        R2D_CHECK(telMid.lastValidPrefixToken.IsValid());
+        R2D_CHECK(!telMid.lastPresented);
+        // Complete prefix token & clear fault -> recovery frame succeeds cleanly!
+        dev.CompleteSubmissionsUpTo(telMid.lastValidPrefixToken.value);
+        r2d.SetRenderGraphFaultMode(RenderGraphFaultMode::None);
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.0f, 0.0f, 0.0f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        r2d.Shutdown();
+        R2D_CHECK(dev.LiveBufferCount() == 0u && dev.LiveTextureCount() == 0u);
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
+// ============================================================================
+// Test 31 (TD-016): Transactional window-stack operations on step/PostUpdate failure
+// ============================================================================
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+void TestTd016TransactionalWindowStackOperations() {
+    printf("[Test 31] TD-016 transactional window-stack ops (duplicate ID, 2 windows + Modal + PostUpdate fail)...\n");
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        struct Td016ScriptHost final : public IScriptHost2D {
+            enum class Mode : uint8_t { Idle = 0u, SingleValidPush, DupIdInOneStep, TwoDistinctModalAndVfx };
+            Mode mode = Mode::Idle;
+            int64_t uiActionFires = 0;
+            uint32_t version = 1u;
+
+            Result<void> LoadSource(StringView, StringView) noexcept override {
+                ++version;
+                return Result<void>::Success();
+            }
+            Result<void> TryReload(StringView, StringView) noexcept override {
+                ++version;
+                return Result<void>::Success();
+            }
+            Result<void> Step(const ScriptTickInput&, ScriptTickOutput& out) noexcept override {
+                out.scriptVersion = version;
+                return Result<void>::Success();
+            }
+            Result<void> ExportState(Span<ScriptFieldKV> outFields, uint32_t& outCount) const noexcept override {
+                if (outFields.Size() < 1u) {
+                    return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, "TD016", "small"});
+                }
+                outFields[0] = ScriptFieldKV{301u, uiActionFires};
+                outCount = 1u;
+                return Result<void>::Success();
+            }
+            Result<void> ImportState(Span<const ScriptFieldKV> fields) noexcept override {
+                for (size_t i = 0u; i < fields.Size(); ++i) {
+                    if (fields[i].fieldId == 301u) uiActionFires = fields[i].value;
+                }
+                return Result<void>::Success();
+            }
+            Result<void> Reset() noexcept override {
+                uiActionFires = 0;
+                return Result<void>::Success();
+            }
+            uint32_t CurrentVersion() const noexcept override { return version; }
+            uint32_t BindingFailureCount() const noexcept override { return 0u; }
+            uint64_t BoundTypeGuid() const noexcept override { return UINT64_C(0x7D01600000000001); }
+            bool SupportsWorldContext() const noexcept override { return true; }
+            Result<void> ResetWorld(IScriptWorldContext& world) noexcept override {
+                uiActionFires = 0;
+                return world.WriteFieldI64(BoundTypeGuid(), 301u, 0);
+            }
+            Result<void> StepWorld(IScriptWorldContext& world) noexcept override {
+                const Result<int64_t> prevFires = world.ReadFieldI64(BoundTypeGuid(), 301u, 0);
+                if (prevFires.IsErr()) return prevFires.GetError();
+                const int64_t nextFires = prevFires.Value() + static_cast<int64_t>(world.UiActionEventCount());
+                Result<void> wf = world.WriteFieldI64(BoundTypeGuid(), 301u, nextFires);
+                if (wf.IsErr()) return wf;
+                uiActionFires = nextFires;
+                static constexpr char kWinARml[] =
+                    "<rml><head><title>WinA</title></head><body><div id=\"a\">WinA</div></body></rml>";
+                static constexpr char kWinBRml[] =
+                    "<rml><head><title>WinB</title></head><body><div id=\"b\">WinB</div></body></rml>";
+
+                if (mode == Mode::SingleValidPush) {
+                    ScriptUiWindowCommand cmd{};
+                    cmd.kind = ScriptUiWindowCommandKind::Push;
+                    cmd.layerMode = UiLayerMode::Overlay;
+                    cmd.windowId = StringView("td016_single");
+                    cmd.rmlAssetOrContent = StringView(kWinARml);
+                    cmd.isInlineRml = true;
+                    Result<void> r = world.StageUiWindowCommand(cmd);
+                    if (r.IsErr()) return r;
+                    return world.StageUiBindInt32(StringView("hud"), StringView("score"), 111);
+                }
+                if (mode == Mode::DupIdInOneStep) {
+                    ScriptUiWindowCommand cmd1{};
+                    cmd1.kind = ScriptUiWindowCommandKind::Push;
+                    cmd1.layerMode = UiLayerMode::Modal;
+                    cmd1.windowId = StringView("td016_dup");
+                    cmd1.rmlAssetOrContent = StringView(kWinARml);
+                    cmd1.isInlineRml = true;
+                    Result<void> r = world.StageUiWindowCommand(cmd1);
+                    if (r.IsErr()) return r;
+                    r = world.StageUiBindInt32(StringView("hud"), StringView("score"), 777);
+                    if (r.IsErr()) return r;
+                    ScriptUiWindowCommand cmd2 = cmd1;
+                    cmd2.layerMode = UiLayerMode::Overlay;
+                    cmd2.rmlAssetOrContent = StringView(kWinBRml);
+                    return world.StageUiWindowCommand(cmd2);
+                }
+                if (mode == Mode::TwoDistinctModalAndVfx) {
+                    ScriptUiWindowCommand cmdA{};
+                    cmdA.kind = ScriptUiWindowCommandKind::Push;
+                    cmdA.layerMode = UiLayerMode::Overlay;
+                    cmdA.windowId = StringView("td016_win_a");
+                    cmdA.rmlAssetOrContent = StringView(kWinARml);
+                    cmdA.isInlineRml = true;
+                    Result<void> r = world.StageUiWindowCommand(cmdA);
+                    if (r.IsErr()) return r;
+                    ScriptUiWindowCommand cmdB{};
+                    cmdB.kind = ScriptUiWindowCommandKind::Push;
+                    cmdB.layerMode = UiLayerMode::Modal;
+                    cmdB.windowId = StringView("td016_win_b");
+                    cmdB.rmlAssetOrContent = StringView(kWinBRml);
+                    cmdB.isInlineRml = true;
+                    r = world.StageUiWindowCommand(cmdB);
+                    if (r.IsErr()) return r;
+                    r = world.StageUiBindInt32(StringView("hud"), StringView("score"), 999);
+                    if (r.IsErr()) return r;
+                    ScriptVfxEventRequest vfx{};
+                    vfx.x = 64.0f;
+                    vfx.y = 64.0f;
+                    vfx.burstCount = 4u;
+                    return world.StageVfxEvent(vfx);
+                }
+                return Result<void>::Success();
+            }
+        };
+
+        struct PostHookCtx {
+            bool failPostUpdate = false;
+        } hookCtx{};
+
+        auto devRes = MakeNullDevice(alloc);
+        R2D_CHECK(devRes.IsOk());
+        NullDevice& dev = *devRes.Value();
+
+        Td016ScriptHost scriptHost{};
+        Runtime2DApp app;
+        Runtime2DConfig cfg{};
+        cfg.allocator = alloc;
+        cfg.device = &dev;
+        cfg.scriptHost = &scriptHost;
+        cfg.gameId = StringView("td016_tx_ui");
+        cfg.buildId = StringView("td016-build");
+        cfg.sessionId = UINT64_C(0x0016000000000001);
+        cfg.requireExplicitSessionIdentity = true;
+        test::UseArenaHud(cfg);
+        cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
+        cfg.simulationMode = SimulationMode::ScriptDriven;
+        cfg.simulationModeExplicit = true;
+        cfg.enableUi = true;
+        cfg.postUpdatePluginContext = &hookCtx;
+        cfg.postUpdatePluginHook = [](void* raw, uint64_t) noexcept -> Result<void> {
+            auto* c = static_cast<PostHookCtx*>(raw);
+            if (c->failPostUpdate) {
+                return Result<void>::Failure(Error{ErrorCode::InternalError, "TD016Post", "injected postUpdate fail"});
+            }
+            return Result<void>::Success();
+        };
+        R2D_CHECK(app.Initialize(cfg).IsOk());
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(app.RenderFrame().IsOk());
+        dev.CompleteAllSubmissions();
+
+        // Baseline: single valid PushWindow commits cleanly.
+        const uint32_t baseDepth = app.UiWindowStackDepth();
+        scriptHost.mode = Td016ScriptHost::Mode::SingleValidPush;
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(app.UiWindowStackDepth() == baseDepth + 1u);
+        R2D_CHECK(app.TopUiWindowId() == StringView("td016_single"));
+        R2D_CHECK(app.CloseUiWindow(StringView("td016_single")).IsOk());
+        R2D_CHECK(app.UiWindowStackDepth() == baseDepth);
+
+        // Case A: Duplicate same-ID windows in one step -> 2nd fails, 1st rolled back with 0 stack/modal/sim changes!
+        const RuntimeSnapshot snapA = app.Snapshot();
+        const uint64_t hashA = app.ComputeWorldStateHash();
+        const uint32_t depthA = app.UiWindowStackDepth();
+        const bool modalA = app.HasActiveModalUiWindow();
+        const uint64_t commitsA = app.CommittedStepCount();
+        scriptHost.mode = Td016ScriptHost::Mode::DupIdInOneStep;
+        R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+        R2D_CHECK(app.UiWindowStackDepth() == depthA);
+        R2D_CHECK(app.HasActiveModalUiWindow() == modalA);
+        R2D_CHECK(app.Snapshot().simTick == snapA.simTick);
+        R2D_CHECK(app.CommittedStepCount() == commitsA);
+        R2D_CHECK(app.ComputeWorldStateHash() == hashA);
+        app.ClearLastError();
+
+        // Case B: Feed a real HUD action click, stage 2 distinct windows (Overlay + Modal) + binding + VFX,
+        //         then inject PostUpdate failure -> full rollback of stack, modal barrier, bindings, VFX, and input!
+        const HudLayoutInfo hud = app.QueryHudLayout();
+        R2D_CHECK(!hud.actionBtn.IsEmpty());
+        Result<bool> clicked = app.ClickPointer(hud.actionBtn.CenterX(), hud.actionBtn.CenterY(), 20u, 1000u);
+        R2D_CHECK(clicked.IsOk() && clicked.Value());
+
+        const RuntimeSnapshot snapB = app.Snapshot();
+        const uint64_t hashB = app.ComputeWorldStateHash();
+        const uint32_t depthB = app.UiWindowStackDepth();
+        const bool modalB = app.HasActiveModalUiWindow();
+        const int64_t firesB = scriptHost.uiActionFires;
+        scriptHost.mode = Td016ScriptHost::Mode::TwoDistinctModalAndVfx;
+        hookCtx.failPostUpdate = true;
+        R2D_CHECK(app.StepFixedTicks(1u).IsErr());
+
+        R2D_CHECK(app.UiWindowStackDepth() == depthB);
+        R2D_CHECK(app.HasActiveModalUiWindow() == modalB);
+        R2D_CHECK(app.Snapshot().simTick == snapB.simTick);
+        R2D_CHECK(app.Snapshot().vfxStepCount == snapB.vfxStepCount);
+        R2D_CHECK(app.ComputeWorldStateHash() == hashB);
+        R2D_CHECK(scriptHost.uiActionFires == firesB);
+        R2D_CHECK(app.PendingUiActionCount() >= 1u);
+
+        // Clear fault and replay -> restored input fires EXACTLY ONCE, and both windows + modal barrier commit!
+        hookCtx.failPostUpdate = false;
+        app.ClearLastError();
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(scriptHost.uiActionFires == firesB + 1);
+        R2D_CHECK(app.PendingUiActionCount() == 0u);
+        R2D_CHECK(app.UiWindowStackDepth() == depthB + 2u);
+        R2D_CHECK(app.HasActiveModalUiWindow());
+        R2D_CHECK(app.TopUiWindowId() == StringView("td016_win_b"));
+
+        // Next valid step with no new input -> fires 0 additional times!
+        scriptHost.mode = Td016ScriptHost::Mode::Idle;
+        R2D_CHECK(app.StepFixedTicks(1u).IsOk());
+        R2D_CHECK(scriptHost.uiActionFires == firesB + 1);
+
+        dev.CompleteAllSubmissions();
+        const Result<void> finalRender = app.RenderFrame();
+        R2D_CHECK(finalRender.IsOk());
+        dev.CompleteAllSubmissions();
+        app.Shutdown();
+        R2D_CHECK(dev.Stats().liveResources == 0u && dev.PendingDeferredCount() == 0u);
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+#endif
+
+// ============================================================================
+// Test 32 (TD-020): Path A single physical pass merging via RecordDraws + Path B/C boundaries
+// ============================================================================
+void TestTd020PhysicalPassMergingAndBoundaries() {
+    printf("[Test 32] TD-020 Path A single physical render pass merging + Path B blur & Path C readback boundaries...\n");
+    HeapAllocator heap;
+    AllocatorContext alloc = heap.Context();
+    {
+        auto devRes = MakeNullDevice(alloc);
+        R2D_CHECK(devRes.IsOk());
+        NullDevice& dev = *devRes.Value();
+
+        Renderer2D r2d;
+        Renderer2DConfig rcfg{};
+        rcfg.allocator = alloc;
+        rcfg.device = &dev;
+        rcfg.width = 128u;
+        rcfg.height = 128u;
+        R2D_CHECK(r2d.Initialize(rcfg).IsOk());
+
+        render::Graphics2D gfx;
+        render::Batcher2D b2d;
+        R2D_CHECK(gfx.Initialize(alloc, 128u, 256u, 512u).IsOk());
+        R2D_CHECK(b2d.Initialize(alloc, 128u, 256u, 512u).IsOk());
+
+        // 1. Formal Renderer2D::RenderFrame Path A: ClearTargetPass + Batch2DPass MUST merge into 1 physical pass!
+        gfx.BeginFrame();
+        r2d.ConfigureGraphics(gfx);
+        R2D_CHECK(gfx.DrawRect(Rect2(Vec2(8.0f, 8.0f), Vec2(32.0f, 32.0f)), 0xFF00FF00u).IsOk());
+        R2D_CHECK(gfx.DrawRect(Rect2(Vec2(48.0f, 8.0f), Vec2(32.0f, 32.0f)), 0xFFFF0000u).IsOk());
+
+        const uint64_t rpBeforeA = dev.Stats().renderPasses;
+        const uint64_t subBeforeA = dev.Stats().submissionsSucceeded;
+        const uint64_t drawBeforeA = dev.Stats().drawCalls;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.1f, 0.2f, 0.3f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(dev.Stats().renderPasses == rpBeforeA + 1u);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subBeforeA + 1u);
+        R2D_CHECK(dev.Stats().drawCalls > drawBeforeA);
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().enabledPassCount == 2u);
+        R2D_CHECK(r2d.LastRenderGraphTelemetry().lastPresented);
+
+        // 2. Two-segment split cleanly cuts merge at SegmentBoundary (2 physical render passes, 2 submits).
+        r2d.SetRenderGraphFaultMode(RenderGraphFaultMode::ForceTwoSegmentSplit);
+        const uint64_t rpBeforeSeg = dev.Stats().renderPasses;
+        const uint64_t subBeforeSeg = dev.Stats().submissionsSucceeded;
+        R2D_CHECK(r2d.RenderFrame(gfx, b2d, rhi::ColorF{0.1f, 0.2f, 0.3f, 1.0f}).IsOk());
+        dev.CompleteAllSubmissions();
+        R2D_CHECK(dev.Stats().renderPasses == rpBeforeSeg + 2u);
+        R2D_CHECK(dev.Stats().submissionsSucceeded == subBeforeSeg + 2u);
+        r2d.SetRenderGraphFaultMode(RenderGraphFaultMode::None);
+
+        // 3. Path A (blur OFF -> cull 2 blur passes, merge Clear+World+HUD into 1 physical pass),
+        //    Path B (blur ON -> SampledDependency cuts blur boundaries, 0 blur passes culled),
+        //    Path C (world screenshot cuts ReadbackBoundary before HUD; full screenshot runs after HUD).
+        rhi::TextureDesc td{};
+        td.dimension = rhi::TextureDimension::Dim2D;
+        td.format = rhi::Format::RGBA8Unorm;
+        td.extent = rhi::Extent3D{64u, 64u, 1u};
+        td.mipLevels = 1u;
+        td.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled | rhi::TextureUsage::CopySrc;
+        Result<rhi::TextureHandle> sceneTex = dev.CreateTexture(td);
+        Result<rhi::TextureHandle> blurTexA = dev.CreateTexture(td);
+        Result<rhi::TextureHandle> blurTexB = dev.CreateTexture(td);
+        R2D_CHECK(sceneTex.IsOk() && blurTexA.IsOk() && blurTexB.IsOk());
+        Result<rhi::TextureViewHandle> sceneView = dev.CreateTextureView(sceneTex.Value(), {});
+        Result<rhi::TextureViewHandle> blurViewA = dev.CreateTextureView(blurTexA.Value(), {});
+        Result<rhi::TextureViewHandle> blurViewB = dev.CreateTextureView(blurTexB.Value(), {});
+        R2D_CHECK(sceneView.IsOk() && blurViewA.IsOk() && blurViewB.IsOk());
+
+        struct MergeTestState {
+            rhi::TextureHandle sceneTex{};
+            rhi::TextureViewHandle sceneView{};
+            rhi::TextureHandle blurTexA{};
+            rhi::TextureViewHandle blurViewA{};
+            rhi::TextureHandle blurTexB{};
+            rhi::TextureViewHandle blurViewB{};
+            bool blurActive = false;
+            bool worldReadback = false;
+            bool fullReadback = false;
+            uint32_t worldExecOrder = 0u;
+            uint32_t hudExecOrder = 0u;
+            uint32_t readbackExecOrder = 0u;
+            uint32_t execSeq = 0u;
+        } mstate{sceneTex.Value(), sceneView.Value(), blurTexA.Value(), blurViewA.Value(),
+                 blurTexB.Value(), blurViewB.Value()};
+
+        class MergeColorPass final : public render::IRenderPass {
+        public:
+            MergeColorPass(const char* name, render::PassSlot slot, MergeTestState* st, rhi::LoadOp loadOp,
+                           bool isWorld, bool isHud, bool isBlurDown, bool isBlurUp) noexcept
+                : m_name(name),
+                  m_slot(slot),
+                  m_st(st),
+                  m_loadOp(loadOp),
+                  m_isWorld(isWorld),
+                  m_isHud(isHud),
+                  m_isBlurDown(isBlurDown),
+                  m_isBlurUp(isBlurUp) {}
+            StringView Name() const override { return StringView(m_name); }
+            render::PassSlot Slot() const override { return m_slot; }
+            render::PassFlags Flags(const render::RenderContext&) const override {
+                if (m_isBlurDown || m_isBlurUp) {
+                    return render::PassFlags::AllowCulling | render::PassFlags::AllowPassMerge;
+                }
+                return render::PassFlags::AllowPassMerge;
+            }
+            bool DescribeRenderPass(const render::RenderContext&,
+                                    render::RenderPassAttachmentDesc& outDesc) const override {
+                outDesc = render::RenderPassAttachmentDesc{};
+                outDesc.colorAttachmentCount = 1u;
+                outDesc.colorAttachments[0].view =
+                    m_isBlurDown ? m_st->blurViewA : (m_isBlurUp ? m_st->blurViewB : m_st->sceneView);
+                outDesc.colorAttachments[0].loadOp = m_loadOp;
+                outDesc.colorAttachments[0].storeOp = rhi::StoreOp::Store;
+                outDesc.surfaceExtent = rhi::Extent2D{64u, 64u};
+                outDesc.renderArea = rhi::Rect2D{0, 0, 64u, 64u};
+                return true;
+            }
+            Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+                if (m_isBlurDown) {
+                    Result<void> r = out.Add(render::PassUsage::SampledTextureRead(m_st->sceneTex.value));
+                    if (r.IsErr()) return r;
+                    return out.Add(render::PassUsage::TransientColorAttachmentClear(m_st->blurTexA.value));
+                }
+                if (m_isBlurUp) {
+                    Result<void> r = out.Add(render::PassUsage::SampledTextureRead(m_st->blurTexA.value));
+                    if (r.IsErr()) return r;
+                    return out.Add(render::PassUsage::TransientColorAttachmentClear(m_st->blurTexB.value));
+                }
+                if (m_isHud && m_st->blurActive) {
+                    Result<void> r = out.Add(render::PassUsage::SampledTextureRead(m_st->blurTexB.value));
+                    if (r.IsErr()) return r;
+                }
+                if (m_loadOp == rhi::LoadOp::Clear) {
+                    return out.Add(render::PassUsage::ColorAttachmentClear(m_st->sceneTex.value));
+                }
+                return out.Add(render::PassUsage::ColorAttachmentLoad(m_st->sceneTex.value));
+            }
+            Result<void> Execute(render::RenderContext& ctx) override {
+                if (!ctx.encoder->InRenderPass()) {
+                    return Result<void>::Failure(Error{ErrorCode::InvalidState, "TD020", "expected graph-owned pass"});
+                }
+                if (m_isWorld) m_st->worldExecOrder = ++m_st->execSeq;
+                if (m_isHud) m_st->hudExecOrder = ++m_st->execSeq;
+                return Result<void>::Success();
+            }
+
+        private:
+            const char* m_name = "";
+            render::PassSlot m_slot = render::PassSlot::PreWorld2D;
+            MergeTestState* m_st = nullptr;
+            rhi::LoadOp m_loadOp = rhi::LoadOp::Load;
+            bool m_isWorld = false;
+            bool m_isHud = false;
+            bool m_isBlurDown = false;
+            bool m_isBlurUp = false;
+        };
+
+        class ScreenshotPass final : public render::IRenderPass {
+        public:
+            ScreenshotPass(const char* name, render::PassSlot slot, MergeTestState* st, bool isWorldShot) noexcept
+                : m_name(name), m_slot(slot), m_st(st), m_isWorldShot(isWorldShot) {}
+            StringView Name() const override { return StringView(m_name); }
+            render::PassSlot Slot() const override { return m_slot; }
+            bool IsEnabled(const render::RenderContext&) const override {
+                return m_isWorldShot ? m_st->worldReadback : m_st->fullReadback;
+            }
+            render::PassFlags Flags(const render::RenderContext&) const override {
+                return render::PassFlags::Readback;
+            }
+            Result<void> DescribeUses(const render::RenderContext&, render::PassUsageList& out) const override {
+                return out.Add(render::PassUsage::ReadbackTextureRead(m_st->sceneTex.value));
+            }
+            Result<void> Execute(render::RenderContext&) override {
+                m_st->readbackExecOrder = ++m_st->execSeq;
+                return Result<void>::Success();
+            }
+
+        private:
+            const char* m_name = "";
+            render::PassSlot m_slot = render::PassSlot::PostProcess;
+            MergeTestState* m_st = nullptr;
+            bool m_isWorldShot = false;
+        };
+
+        MergeColorPass clearP("TD020.Clear", render::PassSlot::PreWorld2D, &mstate, rhi::LoadOp::Clear, false, false,
+                              false, false);
+        MergeColorPass worldP("TD020.World", render::PassSlot::World2DTransparent, &mstate, rhi::LoadOp::Load, true,
+                              false, false, false);
+        ScreenshotPass worldShot("TD020.WorldShot", render::PassSlot::PostProcess, &mstate, true);
+        MergeColorPass blurDown("TD020.BlurDown", render::PassSlot::PostProcess, &mstate, rhi::LoadOp::Clear, false,
+                                false, true, false);
+        MergeColorPass blurUp("TD020.BlurUp", render::PassSlot::PostProcess, &mstate, rhi::LoadOp::Clear, false, false,
+                              false, true);
+        MergeColorPass hudP("TD020.Hud", render::PassSlot::ScreenCanvasUI, &mstate, rhi::LoadOp::Load, false, true,
+                            false, false);
+        ScreenshotPass fullShot("TD020.FullShot", render::PassSlot::PresentBlit, &mstate, false);
+
+        render::RenderPipeline pipe;
+        render::Viewport vp{};
+        R2D_CHECK(vp.SetReferenceExtent(64u, 64u).IsOk());
+        R2D_CHECK(vp.SetRect(0, 0, 64u, 64u).IsOk());
+        R2D_CHECK(vp.SetTargetExtent(rhi::Extent2D{64u, 64u}).IsOk());
+        R2D_CHECK(pipe.Initialize(alloc, 16u, 64u).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&clearP).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&worldP).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&worldShot).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&blurDown).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&blurUp).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&hudP).IsOk());
+        R2D_CHECK(pipe.RegisterPass(&fullShot).IsOk());
+
+        auto runPipe = [&](uint32_t frameIdx, bool enableMerge) noexcept -> Result<void> {
+            mstate.execSeq = 0u;
+            mstate.worldExecOrder = 0u;
+            mstate.hudExecOrder = 0u;
+            mstate.readbackExecOrder = 0u;
+            rhi::CommandEncoder enc;
+            Result<void> r = enc.Initialize(dev, alloc, {});
+            if (r.IsErr()) return r;
+            rhi::CommandBuffer cmd{};
+            render::FrameSegmentSpec seg{0u, 0u, &enc, &cmd};
+            seg.passCount = 5u + (mstate.worldReadback ? 1u : 0u) + (mstate.fullReadback ? 1u : 0u);
+            render::RenderContext ctx{};
+            ctx.device = &dev;
+            ctx.encoder = &enc;
+            ctx.activeViewport = &vp;
+            ctx.sceneColorView = sceneView.Value();
+            ctx.frameIndex = frameIdx;
+            ctx.deferStateCommit = true;
+            ctx.enableDeadPassCulling = true;
+            ctx.enablePassMerging = enableMerge;
+            ctx.hasReadback = mstate.worldReadback || mstate.fullReadback;
+            ctx.preflightHandle = dev.GetPreflightHandle();
+            render::SegmentedSubmitResult sr{};
+            r = pipe.ExecuteSegmentedFrame(ctx, Span<const render::FrameSegmentSpec>(&seg, 1u), nullptr, nullptr, sr);
+            dev.CompleteAllSubmissions();
+            return r;
+        };
+
+        // 3a. Path A: blur OFF, no screenshot -> 2 blur passes culled, Clear+World+HUD merge into 1 physical pass!
+        mstate.blurActive = false;
+        mstate.worldReadback = false;
+        mstate.fullReadback = false;
+        const uint64_t rpPathA = dev.Stats().renderPasses;
+        R2D_CHECK(runPipe(1u, true).IsOk());
+        R2D_CHECK(pipe.LastPlanStats().culledPassCount == 2u);
+        R2D_CHECK(pipe.LastPlanStats().physicalPassCount == 1u);
+        R2D_CHECK(pipe.LastPlanStats().mergedPassCount == 2u);
+        R2D_CHECK(dev.Stats().renderPasses == rpPathA + 1u);
+
+        // Compare with merge OFF: 3 separate physical passes, same draw order (world before HUD).
+        const uint64_t rpMergeOff = dev.Stats().renderPasses;
+        R2D_CHECK(runPipe(2u, false).IsOk());
+        R2D_CHECK(pipe.LastPlanStats().physicalPassCount == 3u);
+        R2D_CHECK(pipe.LastPlanStats().mergedPassCount == 0u);
+        R2D_CHECK(dev.Stats().renderPasses == rpMergeOff + 3u);
+        R2D_CHECK(mstate.worldExecOrder < mstate.hudExecOrder);
+
+        // 3b. Path B: blur ON -> 0 blur passes culled, SampledDependency cuts World->BlurDown->BlurUp->HUD!
+        mstate.blurActive = true;
+        R2D_CHECK(runPipe(3u, true).IsOk());
+        R2D_CHECK(pipe.LastPlanStats().culledPassCount == 0u);
+        R2D_CHECK(pipe.LastPlanStats().physicalPassCount == 4u); // (Clear+World), BlurDown, BlurUp, HUD
+
+        // 3c. Path C (World screenshot): excludes HUD (executes between World and HUD, cuts at ReadbackBoundary).
+        mstate.blurActive = false;
+        mstate.worldReadback = true;
+        mstate.fullReadback = false;
+        R2D_CHECK(runPipe(4u, true).IsOk());
+        R2D_CHECK(mstate.worldExecOrder < mstate.readbackExecOrder);
+        R2D_CHECK(mstate.readbackExecOrder < mstate.hudExecOrder);
+        R2D_CHECK(pipe.LastPlanStats().culledPassCount == 2u);
+
+        // 3d. Path C (Full-frame screenshot): includes UI (executes after HUD), Clear+World+HUD stay merged!
+        mstate.worldReadback = false;
+        mstate.fullReadback = true;
+        R2D_CHECK(runPipe(5u, true).IsOk());
+        R2D_CHECK(mstate.worldExecOrder < mstate.hudExecOrder);
+        R2D_CHECK(mstate.hudExecOrder < mstate.readbackExecOrder);
+        R2D_CHECK(pipe.LastPlanStats().culledPassCount == 2u);
+
+        R2D_CHECK(dev.DestroyTextureView(sceneView.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTextureView(blurViewA.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTextureView(blurViewB.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTexture(sceneTex.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTexture(blurTexA.Value()).IsOk());
+        R2D_CHECK(dev.DestroyTexture(blurTexB.Value()).IsOk());
+        r2d.Shutdown();
+        R2D_CHECK(dev.LiveBufferCount() == 0u && dev.LiveTextureCount() == 0u);
+    }
+    R2D_CHECK(heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u && heap.InvalidDeallocationCount() == 0u);
+}
+
 R2D_NOINLINE void RunTestIsolated(void (*fn)()) { fn(); }
 R2D_NOINLINE void RunTestIsolatedArg(void (*fn)(const char*), const char* arg) { fn(arg); }
 
@@ -6582,6 +7501,12 @@ int main(int argc, char** argv) {
     run0(&TestAuditP102UiActionRollbackAndExactOnceDelivery);
     run0(&TestC2205EndToEndLifecycleProbeDeviceLossAndReentry);
     run0(&TestC2205PartialStartupFailureReverseUnwindAndZeroLeaks);
+    run0(&TestTd015ExactWrittenRangeTracking);
+    run0(&TestTd014WholeFramePreflightAndNoDoubleUpload);
+#if defined(NOVA_RUNTIME2D_HAS_UI) && NOVA_RUNTIME2D_HAS_UI
+    run0(&TestTd016TransactionalWindowStackOperations);
+#endif
+    run0(&TestTd020PhysicalPassMergingAndBoundaries);
 
     if (gFailures == 0) {
         printf("PASS: engine/runtime_2d test suite (0 failures)\n");

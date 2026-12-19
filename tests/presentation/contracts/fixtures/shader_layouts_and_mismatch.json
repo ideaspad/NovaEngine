@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.a/shader_layouts_and_mismatch",
+  "purpose": "Frozen vertex/instance/birth stream layouts, shader reflection/mapping SHA-256 vectors, and mismatched-layout rejection fixtures for P02, P06, P08, P11, P17, and P18.",
+  "validLayouts": {
+    "quad2d_instance_48b": {
+      "usage": "graphics_base_quad",
+      "buffers": [
+        {"slot": 0, "strideBytes": 48, "perInstance": true}
+      ],
+      "attributes": [
+        {"location": 0, "slot": 0, "format": "Float32x4", "offset": 0, "scalar": "f32", "components": 4},
+        {"location": 1, "slot": 0, "format": "Float32x2", "offset": 16, "scalar": "f32", "components": 2},
+        {"location": 2, "slot": 0, "format": "Unorm8x4", "offset": 24, "scalar": "f32", "components": 4},
+        {"location": 3, "slot": 0, "format": "Uint32", "offset": 28, "scalar": "u32", "components": 1},
+        {"location": 4, "slot": 0, "format": "Float32x4", "offset": 32, "scalar": "f32", "components": 4}
+      ]
+    },
+    "mesh2d_vertex_20b": {
+      "usage": "graphics_base_mesh_and_spine",
+      "buffers": [
+        {"slot": 0, "strideBytes": 20, "perInstance": false}
+      ],
+      "attributes": [
+        {"location": 0, "slot": 0, "format": "Float32x2", "offset": 0, "scalar": "f32", "components": 2},
+        {"location": 1, "slot": 0, "format": "Unorm8x4", "offset": 8, "scalar": "f32", "components": 4},
+        {"location": 2, "slot": 0, "format": "Float32x2", "offset": 12, "scalar": "f32", "components": 2}
+      ],
+      "optionalTwoColorTintStream": {
+        "slot": 1,
+        "strideBytes": 4,
+        "perInstance": false,
+        "format": "Unorm8x4",
+        "offset": 0,
+        "fourthChannelReservedZero": true
+      }
+    },
+    "hero_fx_pma_inline_48b_plus_4b": {
+      "usage": "graphics_extended_inline_param",
+      "materialId": "hero.fx",
+      "passId": "pma.inline",
+      "orientations": ["Direct", "OffscreenFbo"],
+      "slotCounts": [1, 2],
+      "buffers": [
+        {"slot": 0, "strideBytes": 48, "perInstance": true},
+        {"slot": 1, "strideBytes": 4, "perInstance": true}
+      ],
+      "attributes": [
+        {"location": 0, "slot": 0, "format": "Float32x4", "offset": 0, "scalar": "f32", "components": 4},
+        {"location": 1, "slot": 0, "format": "Float32x2", "offset": 16, "scalar": "f32", "components": 2},
+        {"location": 2, "slot": 0, "format": "Unorm8x4", "offset": 24, "scalar": "f32", "components": 4},
+        {"location": 3, "slot": 0, "format": "Uint32", "offset": 28, "scalar": "u32", "components": 1},
+        {"location": 4, "slot": 0, "format": "Float32x4", "offset": 32, "scalar": "f32", "components": 4},
+        {"location": 5, "slot": 1, "format": "Uint32", "offset": 0, "scalar": "u32", "components": 1}
+      ],
+      "fixedUboBytes": 16,
+      "fixedUboGroupBinding": [2, 0],
+      "fixedMaskGroupBindings": [[2, 1], [2, 2]],
+      "propertyBlockPackingVectors": {
+        "defaultWordHex": "0x00ff0000",
+        "rendererFlashHalfOpacityHalfHex": "0x00800080",
+        "materialIndex0DissolveQuarterHex": "0x00ff4000",
+        "afterClearIndex0Hex": "0x00800080",
+        "afterClearBothHex": "0x00ff0000"
+      }
+    },
+    "hero_fx_pma_page_32b_row": {
+      "usage": "graphics_extended_paged_param",
+      "materialId": "hero.fx",
+      "passId": "pma.page",
+      "pageTextureFormat": "RGBA32F",
+      "pageWidthTexels": 2,
+      "pageHeightRows": 128,
+      "rowBytes": 32,
+      "pageCapacityBytes": 4096,
+      "pageGroupBindings": [[3, 0], [3, 1]],
+      "v02HandCalc100Instances": {
+        "instanceCount": 100,
+        "availableFsSamplers": 4,
+        "selectedDynamicSlotsK": 2,
+        "instanceOffsetsBytes": {"0": 0, "49": 1568, "99": 3168},
+        "lastReadEndOffsetBytes": 3200,
+        "effectiveUploadBytesPaged": 8400,
+        "effectiveUploadBytesInline": 5200,
+        "middleMaskSwapBatchCounts": [1, 3, 1],
+        "middleMaskSwapIntervals": [[0, 49], [49, 50], [50, 100]],
+        "pageHeight64BatchCounts": [64, 36],
+        "oobRowIndexRejection": 100
+      }
+    },
+    "analytic_particle_20b_plus_64b": {
+      "usage": "graphics_analytic_particle",
+      "buffers": [
+        {"slot": 0, "strideBytes": 20, "perInstance": false},
+        {"slot": 1, "strideBytes": 64, "perInstance": true}
+      ],
+      "attributes": [
+        {"location": 0, "slot": 0, "format": "Float32x2", "offset": 0, "scalar": "f32", "components": 2},
+        {"location": 1, "slot": 0, "format": "Unorm8x4", "offset": 8, "scalar": "f32", "components": 4},
+        {"location": 2, "slot": 0, "format": "Float32x2", "offset": 12, "scalar": "f32", "components": 2},
+        {"location": 3, "slot": 1, "format": "Float32x4", "offset": 0, "scalar": "f32", "components": 4},
+        {"location": 4, "slot": 1, "format": "Float32x4", "offset": 16, "scalar": "f32", "components": 4},
+        {"location": 5, "slot": 1, "format": "Float32x4", "offset": 32, "scalar": "f32", "components": 4},
+        {"location": 6, "slot": 1, "format": "Uint32", "offset": 48, "scalar": "u32", "components": 1},
+        {"location": 7, "slot": 1, "format": "Uint32", "offset": 52, "scalar": "u32", "components": 1},
+        {"location": 8, "slot": 1, "format": "Uint32", "offset": 56, "scalar": "u32", "components": 1},
+        {"location": 9, "slot": 1, "format": "Uint32", "offset": 60, "scalar": "u32", "components": 1}
+      ],
+      "vsConstantsGroupBinding": [1, 1],
+      "vsConstantsBytes": 128,
+      "curveTextureGroupBindings": [[1, 2], [1, 3]],
+      "curveTextureSpec": {
+        "format": "R32Float",
+        "width": 256,
+        "height": 8,
+        "rowBytes": 1024,
+        "pageBytes": 8192,
+        "maxRecordsPerRow": 64
+      }
+    },
+    "compute_stateful_particle_base": {
+      "usage": "compute_optional_stateful",
+      "workgroupSize": [64, 1, 1],
+      "sentinelDispatchTest": {
+        "itemCount": 65,
+        "workgroupSizeX": 64,
+        "dispatchGroupsX": 2,
+        "checkLastElementIndex": 64,
+        "checkLeftAndRightSentinelsUntouched": true
+      },
+      "compactionVector": {
+        "capacity": 4,
+        "aliveBits": [1, 0, 1, 0],
+        "newSpawnCount": 3,
+        "expectedBirthSequence": [0, 2, 4, 5],
+        "expectedDroppedCount": 1
+      },
+      "allowedBackendsForCompute": ["D3D12", "Metal", "Vulkan1.1+"],
+      "disallowedBackendsForCompute": ["WebGL2", "GLES3"]
+    }
+  },
+  "canonicalShaderMappingVectors": {
+    "dualSamplerSingleTexture": {
+      "target": "web",
+      "backendType": "WebGL2",
+      "fsResources": [
+        [2, 0, "texture", 0, []],
+        [2, 1, "sampler", 0, []],
+        [2, 2, "sampler", 0, []]
+      ],
+      "fsPairs": [
+        [2, 0, 2, 1, "zNearest", false],
+        [2, 0, 2, 2, "aLinear", false]
+      ],
+      "canonicalMapping": {
+        "blocks": [],
+        "metalBindings": [],
+        "pairs": [
+          [2, 0, 2, 1, 0, [[2, "zNearest", false]]],
+          [2, 0, 2, 2, 1, [[2, "aLinear", false]]]
+        ]
+      },
+      "expectedMappingSha256": "3ffc3487868a0d16ce8ac70637982751aa7af263aebdef2dbfbe5dccae409fc5",
+      "swappedUnitNegative": {
+        "pairs": [
+          [2, 0, 2, 1, 1, [[2, "zNearest", false]]],
+          [2, 0, 2, 2, 0, [[2, "aLinear", false]]]
+        ],
+        "expectedErrorCode": "shader_program"
+      }
+    },
+    "emptyMapping": {
+      "canonicalMapping": {
+        "blocks": [],
+        "metalBindings": [],
+        "pairs": []
+      },
+      "expectedMappingSha256": "a16b51a2a4563ccc94897ae8fbd38dc1be4175aecbf75746b0335bcee8771132"
+    }
+  },
+  "mismatchedLayoutRejectionVectors": [
+    {
+      "id": "quad_inline_attr5_on_analytic_particle",
+      "description": "Applying Quad pma.inline attribute [5, 1, Uint32, 0] to analytic particle program where location 5 is Float32x4 at offset 32 (material.md §2.1).",
+      "targetUsage": "graphics_analytic_particle",
+      "injectedAttribute": {"location": 5, "slot": 1, "format": "Uint32", "offset": 0},
+      "expectedAttribute": {"location": 5, "slot": 1, "format": "Float32x4", "offset": 32},
+      "expectedErrorCode": "shader_pipeline"
+    },
+    {
+      "id": "analytic_loc6_float_instead_of_uint32",
+      "description": "Binding location 6 (birthStepLow) as Float32 instead of integer Uint32 (particle-analytic.md §6).",
+      "targetUsage": "graphics_analytic_particle",
+      "injectedAttribute": {"location": 6, "slot": 1, "format": "Float32", "offset": 48},
+      "expectedAttribute": {"location": 6, "slot": 1, "format": "Uint32", "offset": 48},
+      "expectedErrorCode": "shader_pipeline"
+    },
+    {
+      "id": "analytic_stride_short_by_1_byte",
+      "description": "Binding slot 1 birth stream with stride 63 instead of 64 (particle-analytic.md §6).",
+      "targetUsage": "graphics_analytic_particle",
+      "injectedStrideBytes": 63,
+      "expectedStrideBytes": 64,
+      "expectedErrorCode": "shader_pipeline"
+    },
+    {
+      "id": "fixed_ubo_reflected_12b_instead_of_16b",
+      "description": "Fixed material UBO at (2,0) reflected as 12 bytes instead of 16 bytes (material.md §3).",
+      "targetUsage": "graphics_extended_inline_param",
+      "injectedUboBytes": 12,
+      "expectedUboBytes": 16,
+      "expectedErrorCode": "shader_program"
+    },
+    {
+      "id": "legacy_nvsh_v1_v2_header_in_new_generation",
+      "description": "Legacy NVSH v1/v2 container fed to unified next-gen reader must be rejected at header check (material.md §1, ADR-0030).",
+      "injectedContainerGeneration": 1,
+      "expectedErrorCode": "shader_schema"
+    },
+    {
+      "id": "cross_target_essl_reuse_webgl2_vs_gles3",
+      "description": "Reusing a web/WebGL2 ESSL 300 shader bundle on android/GLES3 must be rejected by target tuple check (SHADER_PACKAGE.md §1, particle-analytic.md §2.2).",
+      "bundleTarget": ["web", "WebGL2"],
+      "runtimeTarget": ["android", "GLES3"],
+      "expectedErrorCode": "shader_target"
+    },
+    {
+      "id": "compute_storage_layout_write_read_stride_mismatch",
+      "description": "Compute write output layout stride differs from draw read layout stride (material.md §3).",
+      "computeWriteStrideBytes": 64,
+      "drawReadStrideBytes": 48,
+      "expectedErrorCode": "shader_program"
+    },
+    {
+      "id": "missing_compute_on_webgl2_force_gpu",
+      "description": "Effect dependency group [20, 30] requires stateful compute queue; ForceGpu on WebGL2 must reject entire effect instance (effect-cook.md §3).",
+      "backend": "WebGL2",
+      "requestMode": "ForceGpu",
+      "groupEmitters": [20, 30],
+      "expectedError": "UnsupportedPlatform",
+      "expectedDiagnostic": "UnsupportedCapability"
+    }
+  ]
+}

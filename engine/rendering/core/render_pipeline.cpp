@@ -20,7 +20,7 @@ namespace {
 
 #if defined(NOVA_SHIPPING) && NOVA_SHIPPING
 NOVA_RENDER_NOINLINE Result<void> MakePipeError(ErrorCode code, u32 pos) noexcept {
-    return Result<void>::Failure(Error{code, StringView("RP"), StringView(""), pos});
+    return Result<void>::Failure(Error{code, StringView(), StringView(), pos});
 }
 #define NOVA_RP_ERR(code, msg, pos) MakePipeError((code), (pos))
 #define NOVA_RP_MSG(msg) ""
@@ -360,6 +360,62 @@ PassUsage PassUsage::DepthAttachmentLoad(u64 textureHandle, rhi::StoreOp storeOp
     return usage;
 }
 
+PassUsage PassUsage::StencilAttachmentClear(u64 textureHandle, rhi::StoreOp storeOp, u32 baseMip,
+                                            u32 baseLayer) noexcept {
+    PassUsage usage;
+    usage.isAttachment = true;
+    usage.loadOp = rhi::LoadOp::Clear;
+    usage.storeOp = storeOp;
+    usage.use = rhi::MakeTextureUse(textureHandle, baseMip, 1, baseLayer, 1, rhi::TextureAspect::Stencil,
+                                    rhi::PipelineStage::DepthStencilAttachment,
+                                    rhi::AccessFlags::DepthStencilWrite,
+                                    rhi::ResourceLayout::DepthStencilAttachment, true, false, true, true,
+                                    storeOp == rhi::StoreOp::Discard);
+    return usage;
+}
+
+PassUsage PassUsage::StencilAttachmentLoad(u64 textureHandle, rhi::StoreOp storeOp, u32 baseMip,
+                                           u32 baseLayer) noexcept {
+    PassUsage usage;
+    usage.isAttachment = true;
+    usage.loadOp = rhi::LoadOp::Load;
+    usage.storeOp = storeOp;
+    usage.use = rhi::MakeTextureUse(textureHandle, baseMip, 1, baseLayer, 1, rhi::TextureAspect::Stencil,
+                                    rhi::PipelineStage::DepthStencilAttachment,
+                                    rhi::AccessFlags::DepthStencilRead | rhi::AccessFlags::DepthStencilWrite,
+                                    rhi::ResourceLayout::DepthStencilAttachment, true, true, true, false,
+                                    storeOp == rhi::StoreOp::Discard);
+    return usage;
+}
+
+PassUsage PassUsage::DepthStencilAttachmentClear(u64 textureHandle, rhi::StoreOp storeOp, u32 baseMip,
+                                                 u32 baseLayer) noexcept {
+    PassUsage usage;
+    usage.isAttachment = true;
+    usage.loadOp = rhi::LoadOp::Clear;
+    usage.storeOp = storeOp;
+    usage.use = rhi::MakeTextureUse(textureHandle, baseMip, 1, baseLayer, 1, rhi::TextureAspect::All,
+                                    rhi::PipelineStage::DepthStencilAttachment,
+                                    rhi::AccessFlags::DepthStencilWrite,
+                                    rhi::ResourceLayout::DepthStencilAttachment, true, false, true, true,
+                                    storeOp == rhi::StoreOp::Discard);
+    return usage;
+}
+
+PassUsage PassUsage::DepthStencilAttachmentLoad(u64 textureHandle, rhi::StoreOp storeOp, u32 baseMip,
+                                                u32 baseLayer) noexcept {
+    PassUsage usage;
+    usage.isAttachment = true;
+    usage.loadOp = rhi::LoadOp::Load;
+    usage.storeOp = storeOp;
+    usage.use = rhi::MakeTextureUse(textureHandle, baseMip, 1, baseLayer, 1, rhi::TextureAspect::All,
+                                    rhi::PipelineStage::DepthStencilAttachment,
+                                    rhi::AccessFlags::DepthStencilRead | rhi::AccessFlags::DepthStencilWrite,
+                                    rhi::ResourceLayout::DepthStencilAttachment, true, true, true, false,
+                                    storeOp == rhi::StoreOp::Discard);
+    return usage;
+}
+
 // ---- PassUsageList --------------------------------------------------------
 
 PassUsageList::PassUsageList(AllocatorContext allocator, size_t capacity) noexcept {
@@ -368,30 +424,25 @@ PassUsageList::PassUsageList(AllocatorContext allocator, size_t capacity) noexce
 
 Result<void> PassUsageList::Initialize(AllocatorContext allocator, size_t capacity) noexcept {
     if (!allocator.IsValid() || capacity == 0) {
-        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("Render.PassUsage"),
-                                           StringView("invalid usage list parameters"), 0});
+        return NOVA_RP_ERR(ErrorCode::InvalidArgument, "invalid usage list parameters", 0);
     }
     m_entries = Array<PassUsage>(allocator);
     if (!m_entries.Reserve(capacity)) {
         m_entries.Reset();
-        return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("Render.PassUsage"), StringView("usage list allocation failed"), 1});
+        return NOVA_RP_ERR(ErrorCode::OutOfMemory, "usage list allocation failed", 1);
     }
     return Result<void>::Success();
 }
 
 Result<void> PassUsageList::Add(const PassUsage& usage) noexcept {
     if (!m_entries.GetAllocator().IsValid()) {
-        return Result<void>::Failure(
-                Error{ErrorCode::InvalidState, StringView("Render.PassUsage"), StringView("usage list not initialized"), 0});
+        return NOVA_RP_ERR(ErrorCode::InvalidState, "usage list not initialized", 0);
     }
     if (m_entries.Size() >= m_entries.Capacity() && !m_entries.Reserve(m_entries.Size() + 1)) {
-        return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("Render.PassUsage"), StringView("usage list allocation failed"), 1});
+        return NOVA_RP_ERR(ErrorCode::OutOfMemory, "usage list allocation failed", 1);
     }
     if (!m_entries.TryPushBack(usage)) {
-        return Result<void>::Failure(
-                Error{ErrorCode::OutOfMemory, StringView("Render.PassUsage"), StringView("usage list push failed"), 2});
+        return NOVA_RP_ERR(ErrorCode::OutOfMemory, "usage list push failed", 2);
     }
     return Result<void>::Success();
 }
@@ -549,17 +600,8 @@ namespace {
 }
 
 template <typename T>
-[[nodiscard]] bool CopyArrayPreserveCapacity(const Array<T>& src, Array<T>& dst) noexcept {
-    dst.Clear();
-    if (src.Size() > dst.Capacity() && !dst.Reserve(src.Size())) {
-        return false;
-    }
-    for (size_t i = 0; i < src.Size(); ++i) {
-        if (!dst.TryPushBack(*src.TryGet(i))) {
-            return false;
-        }
-    }
-    return true;
+[[nodiscard]] bool CopyArrayPreserveCapacity(const rhi::detail::PodVec<T>& src, rhi::detail::PodVec<T>& dst) noexcept {
+    return dst.AssignCopy(src.Data(), src.Size());
 }
 
 struct SeenAttachmentSubresource {
@@ -659,28 +701,28 @@ Result<void> RenderPipeline::Initialize(AllocatorContext allocator, size_t passC
         return NOVA_RP_ERR(ErrorCode::InvalidArgument, "invalid pipeline parameters", 0);
     }
     m_allocator = allocator;
-    m_passes = Array<PassEntry>(allocator);
-    m_lastExecutedSlots = Array<PassSlot>(allocator);
-    m_scratchPasses = Array<CompiledPassInfo>(allocator);
-    m_scratchUses = Array<FrozenUseEntry>(allocator);
-    m_scratchUploads = Array<FrozenUploadEntry>(allocator);
-    m_scratchAttachments = Array<FrozenPassAttachEntry>(allocator);
-    m_scratchEdges = Array<PassDependencyEdge>(allocator);
-    m_scratchLifetimes = Array<ResourceLifetimeEntry>(allocator);
-    m_scratchMergedBarriers = Array<rhi::Barrier>(allocator);
-    m_compiledBarriers = Array<rhi::Barrier>(allocator);
-    m_physicalBarriers = Array<rhi::Barrier>(allocator);
-    m_compiledPhysicalPasses = Array<PhysicalPassInfo>(allocator);
-    m_scratchLiveMask = Array<uint8_t>(allocator);
-    m_scratchPreflightSegments = Array<rhi::PlannedSegmentDesc>(allocator);
-    m_scratchPreflightUploads = Array<rhi::PlannedUploadDesc>(allocator);
-    m_committedVersions = Array<ResourceVersionEntry>(allocator);
-    m_cachedPasses = Array<CompiledPassInfo>(allocator);
-    m_cachedUses = Array<FrozenUseEntry>(allocator);
-    m_cachedUploads = Array<FrozenUploadEntry>(allocator);
-    m_cachedAttachments = Array<FrozenPassAttachEntry>(allocator);
-    m_cachedEdges = Array<PassDependencyEdge>(allocator);
-    m_cachedLifetimes = Array<ResourceLifetimeEntry>(allocator);
+    m_passes = rhi::detail::PodVec<PassEntry>(allocator);
+    m_lastExecutedSlots = rhi::detail::PodVec<PassSlot>(allocator);
+    m_scratchPasses = rhi::detail::PodVec<CompiledPassInfo>(allocator);
+    m_scratchUses = rhi::detail::PodVec<FrozenUseEntry>(allocator);
+    m_scratchUploads = rhi::detail::PodVec<FrozenUploadEntry>(allocator);
+    m_scratchAttachments = rhi::detail::PodVec<FrozenPassAttachEntry>(allocator);
+    m_scratchEdges = rhi::detail::PodVec<PassDependencyEdge>(allocator);
+    m_scratchLifetimes = rhi::detail::PodVec<ResourceLifetimeEntry>(allocator);
+    m_scratchMergedBarriers = rhi::detail::PodVec<rhi::Barrier>(allocator);
+    m_compiledBarriers = rhi::detail::PodVec<rhi::Barrier>(allocator);
+    m_physicalBarriers = rhi::detail::PodVec<rhi::Barrier>(allocator);
+    m_compiledPhysicalPasses = rhi::detail::PodVec<PhysicalPassInfo>(allocator);
+    m_scratchLiveMask = rhi::detail::PodVec<uint8_t>(allocator);
+    m_scratchPreflightSegments = rhi::detail::PodVec<rhi::PlannedSegmentDesc>(allocator);
+    m_scratchPreflightUploads = rhi::detail::PodVec<rhi::PlannedUploadDesc>(allocator);
+    m_committedVersions = rhi::detail::PodVec<ResourceVersionEntry>(allocator);
+    m_cachedPasses = rhi::detail::PodVec<CompiledPassInfo>(allocator);
+    m_cachedUses = rhi::detail::PodVec<FrozenUseEntry>(allocator);
+    m_cachedUploads = rhi::detail::PodVec<FrozenUploadEntry>(allocator);
+    m_cachedAttachments = rhi::detail::PodVec<FrozenPassAttachEntry>(allocator);
+    m_cachedEdges = rhi::detail::PodVec<PassDependencyEdge>(allocator);
+    m_cachedLifetimes = rhi::detail::PodVec<ResourceLifetimeEntry>(allocator);
 
     const size_t useReserve = pendingUseCapacity < 64u ? 64u : pendingUseCapacity;
     const size_t uploadReserve = 32u;
@@ -984,59 +1026,66 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
 
     const rhi::u32 deviceEpoch = context.device->GetEpoch();
 
+    auto failFreeze = [&](ErrorCode code, u32 pos, bool invalidatePlan, u32 passOrd, IRenderPass* passPtr,
+                          rhi::ResourceKind kind, u64 handle, const char* msg) noexcept -> Result<void> {
+        (void)msg;
+        if (invalidatePlan) {
+            m_hasValidCachedPlan = false;
+        }
+        outFailedPassOrdinal = passOrd;
+        outFailedPass = passPtr;
+        outFailedKind = kind;
+        outFailedHandle = handle;
+        return NOVA_RP_ERR(code, msg, pos);
+    };
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_FREEZE_FAIL(code, pos, inv, pord, pptr, kind, h, msg) \
+    failFreeze((code), (pos), (inv), (pord), (pptr), (kind), (h), nullptr)
+#else
+#define NOVA_FREEZE_FAIL(code, pos, inv, pord, pptr, kind, h, msg) \
+    failFreeze((code), (pos), (inv), (pord), (pptr), (kind), (h), (msg))
+#endif
+
     // Pre-validate planned buffer uploads BEFORE any pass Execute or device write (RFC-0013 §07).
     for (size_t i = 0; i < context.plannedUploads.Size(); ++i) {
         const PlannedBufferUpload& up = context.plannedUploads[i];
-        // The tracker, device preflight and the successful-prefix replay must all see
-        // exactly the same ordered writes. A compatibility Render() only records.
+        const u32 upPos = static_cast<u32>(i + 1u);
         if ((segments.IsEmpty() && (!context.deferStateCommit || up.segmentIndex != 0u)) ||
             (!segments.IsEmpty() && (!context.autoFlushPlannedUploads || up.segmentIndex >= segments.Size())) ||
             (i > 0u && (up.segmentIndex < context.plannedUploads[i - 1u].segmentIndex ||
                         (up.segmentIndex == context.plannedUploads[i - 1u].segmentIndex &&
                          up.beforePassIndex < context.plannedUploads[i - 1u].beforePassIndex)))) {
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "planned upload has no valid ordered submission point", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, upPos, false, 0u, nullptr, rhi::ResourceKind::Buffer,
+                                    up.buffer.value, "planned upload has no valid ordered submission point");
         }
         if (!up.buffer.IsValid()) {
-            m_hasValidCachedPlan = false;
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::InvalidHandle, "planned buffer upload handle is invalid", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidHandle, upPos, true, 0u, nullptr, rhi::ResourceKind::Buffer,
+                                    up.buffer.value, "planned buffer upload handle is invalid");
         }
         if (up.buffer.DeviceEpoch() != deviceEpoch) {
-            m_hasValidCachedPlan = false;
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::CrossContext, "planned buffer upload belongs to another device epoch", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::CrossContext, upPos, true, 0u, nullptr, rhi::ResourceKind::Buffer,
+                                    up.buffer.value, "planned buffer upload belongs to another device epoch");
         }
         if (up.bytes.Data() == nullptr || up.bytes.Size() == 0u) {
-            m_hasValidCachedPlan = false;
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "planned buffer upload must supply non-empty source data", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, upPos, true, 0u, nullptr, rhi::ResourceKind::Buffer,
+                                    up.buffer.value, "planned buffer upload must supply non-empty source data");
         }
         const Result<rhi::NormalizedBufferDesc> bdesc = context.device->GetBufferDesc(up.buffer);
         if (bdesc.IsErr()) {
-            m_hasValidCachedPlan = false;
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
             const ErrorCode errCode =
                     bdesc.Code() == ErrorCode::CrossContext ? ErrorCode::CrossContext : ErrorCode::InvalidHandle;
-            return NOVA_RP_ERR(errCode, "planned buffer upload targets stale or destroyed buffer", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(errCode, upPos, true, 0u, nullptr, rhi::ResourceKind::Buffer, up.buffer.value,
+                                    "planned buffer upload targets stale or destroyed buffer");
         }
         const u64 uploadSize = static_cast<u64>(up.bytes.Size());
         if (!rhi::HasUsage(bdesc.Value().usage, rhi::BufferUsage::CopyDst) &&
             !rhi::HasUsage(bdesc.Value().usage, rhi::BufferUsage::MapWrite)) {
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "planned upload requires a host-writable buffer", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, upPos, false, 0u, nullptr, rhi::ResourceKind::Buffer,
+                                    up.buffer.value, "planned upload requires a host-writable buffer");
         }
         if (up.offset > bdesc.Value().size || uploadSize > bdesc.Value().size - up.offset) {
-            m_hasValidCachedPlan = false;
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "planned buffer upload byte range exceeds buffer size", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, upPos, true, 0u, nullptr, rhi::ResourceKind::Buffer,
+                                    up.buffer.value, "planned buffer upload byte range exceeds buffer size");
         }
         if (!tracker.HasResource(rhi::ResourceKind::Buffer, up.buffer.value)) {
             const Result<void> reg = tracker.RegisterBuffer(up.buffer.value, bdesc.Value().size);
@@ -1048,7 +1097,8 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
         }
         if (m_scratchUploads.Size() >= m_scratchUploads.Capacity() &&
             !m_scratchUploads.Reserve(m_scratchUploads.Size() + 16u)) {
-            return NOVA_RP_ERR(ErrorCode::OutOfMemory, "planned upload table allocation failed", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::OutOfMemory, upPos, false, 0u, nullptr, rhi::ResourceKind::Buffer, 0u,
+                                    "planned upload table allocation failed");
         }
         FrozenUploadEntry fu{};
         fu.buffer = up.buffer;
@@ -1057,6 +1107,7 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
         fu.segmentIndex = up.segmentIndex;
         fu.beforePassIndex = up.beforePassIndex;
         fu.exclusiveToPass = up.exclusiveToPass;
+        fu.dynamicSize = up.dynamicSize;
         fu.live = true;
         (void)m_scratchUploads.TryPushBack(fu);
     }
@@ -1097,6 +1148,41 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
         return 0u;
     };
 
+    auto resolveAttachmentView = [&](u32 passOrd, IRenderPass* passPtr, rhi::TextureViewHandle view, u64& outTex,
+                                     rhi::SubresourceRange& outRange, rhi::Extent3D* outExtent,
+                                     rhi::Format& outFormat, u32& outSamples) noexcept -> Result<void> {
+        if (!view.IsValid()) {
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidHandle, passOrd, false, passOrd, passPtr,
+                                    rhi::ResourceKind::TextureView, view.value, "DescribeRenderPass view is invalid");
+        }
+        if (view.DeviceEpoch() != deviceEpoch) {
+            return NOVA_FREEZE_FAIL(ErrorCode::CrossContext, passOrd, true, passOrd, passPtr,
+                                    rhi::ResourceKind::TextureView, view.value,
+                                    "DescribeRenderPass view belongs to another epoch");
+        }
+        const Result<rhi::TextureHandle> tex = context.device->GetTextureViewTexture(view);
+        const Result<rhi::NormalizedTextureViewDesc> vdesc = context.device->GetTextureViewDesc(view);
+        if (tex.IsErr() || vdesc.IsErr()) {
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidHandle, passOrd, true, passOrd, passPtr,
+                                    rhi::ResourceKind::TextureView, view.value,
+                                    "DescribeRenderPass view is stale or destroyed");
+        }
+        const Result<rhi::NormalizedTextureDesc> tdesc = context.device->GetTextureDesc(tex.Value());
+        if (tdesc.IsErr()) {
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidHandle, passOrd, true, passOrd, passPtr,
+                                    rhi::ResourceKind::Texture, tex.Value().value,
+                                    "DescribeRenderPass texture is invalid");
+        }
+        outTex = tex.Value().value;
+        outRange = vdesc.Value().range;
+        if (outExtent != nullptr) {
+            *outExtent = tdesc.Value().extent;
+        }
+        outFormat = tdesc.Value().format;
+        outSamples = tdesc.Value().sampleCount;
+        return Result<void>::Success();
+    };
+
     u32 passOrdinal = 0;
     for (size_t i = 0; i < m_passes.Size(); ++i) {
         const PassEntry* entry = m_passes.TryGet(i);
@@ -1132,96 +1218,33 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
             attachEntry.hasDesc = true;
             if (attachEntry.desc.colorAttachmentCount > rhi::kMaxRenderPassColorAttachments ||
                 (attachEntry.desc.colorAttachmentCount == 0u && !attachEntry.desc.hasDepthStencil)) {
-                outFailedPassOrdinal = passOrdinal;
-                outFailedPass = pass;
-                return NOVA_RP_ERR(ErrorCode::InvalidArgument, "invalid DescribeRenderPass attachment count", passOrdinal);
+                return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass,
+                                        rhi::ResourceKind::Buffer, 0u, "invalid DescribeRenderPass attachment count");
             }
-            if (attachEntry.desc.targetsDefaultFramebuffer) {
-                if (outOutputDecision.route != OutputTargetRoute::DirectDefaultFramebuffer) {
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    return NOVA_RP_ERR(ErrorCode::InvalidState, "direct default framebuffer output is blocked by active frame policy", passOrdinal);
-                }
+            if (attachEntry.desc.targetsDefaultFramebuffer &&
+                outOutputDecision.route != OutputTargetRoute::DirectDefaultFramebuffer) {
+                return NOVA_FREEZE_FAIL(ErrorCode::InvalidState, passOrdinal, false, passOrdinal, pass,
+                                        rhi::ResourceKind::Buffer, 0u,
+                                        "direct default framebuffer output is blocked by active frame policy");
             }
             for (u32 c = 0; c < attachEntry.desc.colorAttachmentCount; ++c) {
-                const rhi::RenderPassColorAttachment& att = attachEntry.desc.colorAttachments[c];
-                if (!att.view.IsValid()) {
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::TextureView;
-                    outFailedHandle = att.view.value;
-                    return NOVA_RP_ERR(ErrorCode::InvalidHandle, "DescribeRenderPass color view is invalid", passOrdinal);
+                const Result<void> r = resolveAttachmentView(
+                        passOrdinal, pass, attachEntry.desc.colorAttachments[c].view, attachEntry.colorTextures[c],
+                        attachEntry.colorRanges[c], &attachEntry.colorExtents[c], attachEntry.colorFormats[c],
+                        attachEntry.colorSamples[c]);
+                if (r.IsErr()) {
+                    return r;
                 }
-                if (att.view.DeviceEpoch() != deviceEpoch) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::TextureView;
-                    outFailedHandle = att.view.value;
-                    return NOVA_RP_ERR(ErrorCode::CrossContext, "DescribeRenderPass color view belongs to another epoch", passOrdinal);
-                }
-                const Result<rhi::TextureHandle> ctex = context.device->GetTextureViewTexture(att.view);
-                const Result<rhi::NormalizedTextureViewDesc> vdesc = context.device->GetTextureViewDesc(att.view);
-                if (ctex.IsErr() || vdesc.IsErr()) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::TextureView;
-                    outFailedHandle = att.view.value;
-                    return NOVA_RP_ERR(ErrorCode::InvalidHandle, "DescribeRenderPass color view is stale or destroyed", passOrdinal);
-                }
-                const Result<rhi::NormalizedTextureDesc> tdesc = context.device->GetTextureDesc(ctex.Value());
-                if (tdesc.IsErr()) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::Texture;
-                    outFailedHandle = ctex.Value().value;
-                    return NOVA_RP_ERR(ErrorCode::InvalidHandle, "DescribeRenderPass color texture is invalid", passOrdinal);
-                }
-                attachEntry.colorTextures[c] = ctex.Value().value;
-                attachEntry.colorRanges[c] = vdesc.Value().range;
-                attachEntry.colorExtents[c] = tdesc.Value().extent;
-                attachEntry.colorFormats[c] = tdesc.Value().format;
-                attachEntry.colorSamples[c] = tdesc.Value().sampleCount;
             }
             if (attachEntry.desc.hasDepthStencil) {
-                const rhi::TextureViewHandle dv = attachEntry.desc.depthStencil.view;
-                if (!dv.IsValid() || dv.DeviceEpoch() != deviceEpoch) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::TextureView;
-                    outFailedHandle = dv.value;
-                    return NOVA_RP_ERR(dv.IsValid() ? ErrorCode::CrossContext : ErrorCode::InvalidHandle, "DescribeRenderPass depth view is invalid or cross-context", passOrdinal);
+                const Result<void> r = resolveAttachmentView(
+                        passOrdinal, pass, attachEntry.desc.depthStencil.view, attachEntry.depthTexture,
+                        attachEntry.depthRange, nullptr, attachEntry.depthFormat, attachEntry.depthSamples);
+                if (r.IsErr()) {
+                    return r;
                 }
-                const Result<rhi::TextureHandle> dtex = context.device->GetTextureViewTexture(dv);
-                const Result<rhi::NormalizedTextureViewDesc> dvdesc = context.device->GetTextureViewDesc(dv);
-                if (dtex.IsErr() || dvdesc.IsErr()) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::TextureView;
-                    outFailedHandle = dv.value;
-                    return NOVA_RP_ERR(ErrorCode::InvalidHandle, "DescribeRenderPass depth view is stale", passOrdinal);
-                }
-                const Result<rhi::NormalizedTextureDesc> dtdesc = context.device->GetTextureDesc(dtex.Value());
-                if (dtdesc.IsErr()) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = rhi::ResourceKind::Texture;
-                    outFailedHandle = dtex.Value().value;
-                    return NOVA_RP_ERR(ErrorCode::InvalidHandle, "DescribeRenderPass depth texture is invalid", passOrdinal);
-                }
-                attachEntry.depthTexture = dtex.Value().value;
-                attachEntry.depthRange = dvdesc.Value().range;
-                attachEntry.depthFormat = dtdesc.Value().format;
-                attachEntry.depthSamples = dtdesc.Value().sampleCount;
             }
             if (HasPassFlag(flags, PassFlags::AllowPassMerge)) {
-                // Cross-check DescribeRenderPass attachments against DescribeUses so graph-owned passes
-                // cannot bypass attachment subresource/LoadOp/StoreOp declaration checks.
                 auto findDeclaredAttachment = [&](u64 texHandle, const rhi::SubresourceRange& range, bool needsRead,
                                                   bool needsWrite) noexcept -> const PassUsage* {
                     for (size_t u = 0; u < m_scratchPassUses.Size(); ++u) {
@@ -1246,23 +1269,18 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
                 };
                 for (u32 c = 0; c < attachEntry.desc.colorAttachmentCount; ++c) {
                     const rhi::RenderPassColorAttachment& att = attachEntry.desc.colorAttachments[c];
-                    const bool actualReads = att.loadOp == rhi::LoadOp::Load;
-                    const PassUsage* cov =
-                            findDeclaredAttachment(attachEntry.colorTextures[c], attachEntry.colorRanges[c],
-                                                   actualReads, true);
+                    const PassUsage* cov = findDeclaredAttachment(
+                            attachEntry.colorTextures[c], attachEntry.colorRanges[c], att.loadOp == rhi::LoadOp::Load,
+                            true);
                     if (cov == nullptr) {
-                        outFailedPassOrdinal = passOrdinal;
-                        outFailedPass = pass;
-                        outFailedKind = rhi::ResourceKind::Texture;
-                        outFailedHandle = attachEntry.colorTextures[c];
-                        return NOVA_RP_ERR(ErrorCode::InvalidState, "DescribeRenderPass color attachment is not covered by DescribeUses", passOrdinal);
+                        return NOVA_FREEZE_FAIL(ErrorCode::InvalidState, passOrdinal, false, passOrdinal, pass,
+                                                rhi::ResourceKind::Texture, attachEntry.colorTextures[c],
+                                                "DescribeRenderPass color attachment is not covered by DescribeUses");
                     }
                     if (att.storeOp == rhi::StoreOp::Discard && cov->storeOp != rhi::StoreOp::Discard) {
-                        outFailedPassOrdinal = passOrdinal;
-                        outFailedPass = pass;
-                        outFailedKind = rhi::ResourceKind::Texture;
-                        outFailedHandle = attachEntry.colorTextures[c];
-                        return NOVA_RP_ERR(ErrorCode::InvalidState, "DescribeRenderPass StoreOp::Discard conflicts with DescribeUses", passOrdinal);
+                        return NOVA_FREEZE_FAIL(ErrorCode::InvalidState, passOrdinal, false, passOrdinal, pass,
+                                                rhi::ResourceKind::Texture, attachEntry.colorTextures[c],
+                                                "DescribeRenderPass StoreOp::Discard conflicts with DescribeUses");
                     }
                 }
                 if (attachEntry.desc.hasDepthStencil) {
@@ -1271,31 +1289,25 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
                     const bool actualReads = (depth.depthLoadOp == rhi::LoadOp::Load) ||
                                              (hasStencil && depth.stencilLoadOp == rhi::LoadOp::Load) ||
                                              depth.depthReadOnly;
-                    const bool actualWrites = !depth.depthReadOnly;
                     const PassUsage* cov = findDeclaredAttachment(attachEntry.depthTexture, attachEntry.depthRange,
-                                                                  actualReads, actualWrites);
+                                                                  actualReads, !depth.depthReadOnly);
                     if (cov == nullptr) {
-                        outFailedPassOrdinal = passOrdinal;
-                        outFailedPass = pass;
-                        outFailedKind = rhi::ResourceKind::Texture;
-                        outFailedHandle = attachEntry.depthTexture;
-                        return NOVA_RP_ERR(ErrorCode::InvalidState, "DescribeRenderPass depth attachment is not covered by DescribeUses", passOrdinal);
+                        return NOVA_FREEZE_FAIL(ErrorCode::InvalidState, passOrdinal, false, passOrdinal, pass,
+                                                rhi::ResourceKind::Texture, attachEntry.depthTexture,
+                                                "DescribeRenderPass depth attachment is not covered by DescribeUses");
                     }
                     if (!depth.depthReadOnly && depth.depthStoreOp == rhi::StoreOp::Discard &&
                         cov->storeOp != rhi::StoreOp::Discard) {
-                        outFailedPassOrdinal = passOrdinal;
-                        outFailedPass = pass;
-                        outFailedKind = rhi::ResourceKind::Texture;
-                        outFailedHandle = attachEntry.depthTexture;
-                        return NOVA_RP_ERR(ErrorCode::InvalidState, "DescribeRenderPass depth StoreOp::Discard conflicts with DescribeUses", passOrdinal);
+                        return NOVA_FREEZE_FAIL(ErrorCode::InvalidState, passOrdinal, false, passOrdinal, pass,
+                                                rhi::ResourceKind::Texture, attachEntry.depthTexture,
+                                                "DescribeRenderPass depth StoreOp::Discard conflicts with DescribeUses");
                     }
                 }
                 info.graphOwnedRenderPass = true;
             }
         } else if (HasPassFlag(flags, PassFlags::AllowPassMerge)) {
-            outFailedPassOrdinal = passOrdinal;
-            outFailedPass = pass;
-            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "AllowPassMerge pass must provide DescribeRenderPass", passOrdinal);
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass,
+                                    rhi::ResourceKind::Buffer, 0u, "AllowPassMerge pass must provide DescribeRenderPass");
         }
 
         for (size_t u = 0; u < m_scratchPassUses.Size(); ++u) {
@@ -1306,11 +1318,8 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
                 (use.kind == rhi::ResourceKind::Texture && use.layout == rhi::ResourceLayout::Undefined) ||
                 (use.writes && (static_cast<u64>(use.access) & static_cast<u64>(rhi::AllWriteAccess())) == 0u) ||
                 !IsAttachmentLayoutValid(*usage)) {
-                outFailedPassOrdinal = passOrdinal;
-                outFailedPass = pass;
-                outFailedKind = use.kind;
-                outFailedHandle = use.handle;
-                return NOVA_RP_ERR(ErrorCode::InvalidArgument, "pass declares an invalid or incomplete resource usage", passOrdinal);
+                return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass, use.kind,
+                                        use.handle, "pass declares an invalid or incomplete resource usage");
             }
 
             FrozenUseEntry frozen{};
@@ -1318,38 +1327,24 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
             if (use.kind == rhi::ResourceKind::Buffer) {
                 const rhi::BufferHandle h(use.handle);
                 if (h.DeviceEpoch() != deviceEpoch) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
-                    return NOVA_RP_ERR(ErrorCode::CrossContext, "buffer handle belongs to another device epoch", passOrdinal);
+                    return NOVA_FREEZE_FAIL(ErrorCode::CrossContext, passOrdinal, true, passOrdinal, pass, use.kind,
+                                            use.handle, "buffer handle belongs to another device epoch");
                 }
                 const Result<rhi::NormalizedBufferDesc> desc = context.device->GetBufferDesc(h);
                 if (desc.IsErr()) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
                     const ErrorCode errCode =
                             desc.Code() == ErrorCode::CrossContext ? ErrorCode::CrossContext : ErrorCode::InvalidHandle;
-                    return NOVA_RP_ERR(errCode, "pass declares a stale or destroyed buffer handle", passOrdinal);
+                    return NOVA_FREEZE_FAIL(errCode, passOrdinal, true, passOrdinal, pass, use.kind, use.handle,
+                                            "pass declares a stale or destroyed buffer handle");
                 }
                 if (use.sizeBytes == 0 && use.offset != 0) {
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
-                    return NOVA_RP_ERR(ErrorCode::InvalidArgument, "whole-buffer usage must use offset 0", passOrdinal);
+                    return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass, use.kind,
+                                            use.handle, "whole-buffer usage must use offset 0");
                 }
                 u64 rangeEnd = 0;
                 if (!ResolveBufferRange(use.offset, use.sizeBytes, desc.Value().size, rangeEnd)) {
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
-                    return NOVA_RP_ERR(ErrorCode::InvalidArgument, "buffer usage byte range exceeds buffer size", passOrdinal);
+                    return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass, use.kind,
+                                            use.handle, "buffer usage byte range exceeds buffer size");
                 }
                 frozen.bufferSize = desc.Value().size;
                 if (!tracker.HasResource(rhi::ResourceKind::Buffer, use.handle)) {
@@ -1365,34 +1360,23 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
             } else if (use.kind == rhi::ResourceKind::Texture) {
                 const rhi::TextureHandle h(use.handle);
                 if (h.DeviceEpoch() != deviceEpoch) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
-                    return NOVA_RP_ERR(ErrorCode::CrossContext, "texture handle belongs to another device epoch", passOrdinal);
+                    return NOVA_FREEZE_FAIL(ErrorCode::CrossContext, passOrdinal, true, passOrdinal, pass, use.kind,
+                                            use.handle, "texture handle belongs to another device epoch");
                 }
                 const Result<rhi::NormalizedTextureDesc> desc = context.device->GetTextureDesc(h);
                 if (desc.IsErr()) {
-                    m_hasValidCachedPlan = false;
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
                     const ErrorCode errCode =
                             desc.Code() == ErrorCode::CrossContext ? ErrorCode::CrossContext : ErrorCode::InvalidHandle;
-                    return NOVA_RP_ERR(errCode, "pass declares a stale or destroyed texture handle", passOrdinal);
+                    return NOVA_FREEZE_FAIL(errCode, passOrdinal, true, passOrdinal, pass, use.kind, use.handle,
+                                            "pass declares a stale or destroyed texture handle");
                 }
                 if (use.mipLevelCount == 0 || use.layerCount == 0 || use.baseMipLevel >= desc.Value().mipLevels ||
                     use.mipLevelCount > desc.Value().mipLevels - use.baseMipLevel ||
                     use.baseArrayLayer >= desc.Value().arrayLayers ||
                     use.layerCount > desc.Value().arrayLayers - use.baseArrayLayer ||
                     !rhi::TextureFormatSupportsAspect(desc.Value().format, use.aspect)) {
-                    outFailedPassOrdinal = passOrdinal;
-                    outFailedPass = pass;
-                    outFailedKind = use.kind;
-                    outFailedHandle = use.handle;
-                    return NOVA_RP_ERR(ErrorCode::InvalidArgument, "texture usage subresource or aspect is out of range", passOrdinal);
+                    return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass, use.kind,
+                                            use.handle, "texture usage subresource or aspect is out of range");
                 }
                 frozen.textureExtent = desc.Value().extent;
                 frozen.textureFormat = desc.Value().format;
@@ -1410,17 +1394,13 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
                     }
                 }
             } else {
-                outFailedPassOrdinal = passOrdinal;
-                outFailedPass = pass;
-                outFailedKind = use.kind;
-                outFailedHandle = use.handle;
-                return NOVA_RP_ERR(ErrorCode::InvalidArgument, "unsupported resource kind in PassUsage", passOrdinal);
+                return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, passOrdinal, false, passOrdinal, pass, use.kind,
+                                        use.handle, "unsupported resource kind in PassUsage");
             }
 
             if (m_scratchUses.Size() >= m_scratchUses.Capacity() && !m_scratchUses.Reserve(m_scratchUses.Size() + 16u)) {
-                outFailedPassOrdinal = passOrdinal;
-                outFailedPass = pass;
-                return NOVA_RP_ERR(ErrorCode::OutOfMemory, "frozen usage table allocation failed", passOrdinal);
+                return NOVA_FREEZE_FAIL(ErrorCode::OutOfMemory, passOrdinal, false, passOrdinal, pass,
+                                        rhi::ResourceKind::Buffer, 0u, "frozen usage table allocation failed");
             }
             (void)m_scratchUses.TryPushBack(frozen);
         }
@@ -1429,9 +1409,8 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
              !m_scratchPasses.Reserve(m_scratchPasses.Size() + 8u)) ||
             (m_scratchAttachments.Size() >= m_scratchAttachments.Capacity() &&
              !m_scratchAttachments.Reserve(m_scratchAttachments.Size() + 8u))) {
-            outFailedPassOrdinal = passOrdinal;
-            outFailedPass = pass;
-            return NOVA_RP_ERR(ErrorCode::OutOfMemory, "frozen pass table allocation failed", passOrdinal);
+            return NOVA_FREEZE_FAIL(ErrorCode::OutOfMemory, passOrdinal, false, passOrdinal, pass,
+                                    rhi::ResourceKind::Buffer, 0u, "frozen pass table allocation failed");
         }
         (void)m_scratchPasses.TryPushBack(info);
         (void)m_scratchAttachments.TryPushBack(attachEntry);
@@ -1441,11 +1420,12 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::FreezeAndValidateInputs(const 
         const FrozenUploadEntry& up = *m_scratchUploads.TryGet(i);
         if (up.exclusiveToPass && (up.beforePassIndex >= m_scratchPasses.Size() ||
                                    m_scratchPasses.TryGet(up.beforePassIndex)->segmentIndex < up.segmentIndex)) {
-            outFailedKind = rhi::ResourceKind::Buffer;
-            outFailedHandle = up.buffer.value;
-            return NOVA_RP_ERR(ErrorCode::InvalidArgument, "exclusive upload requires a reachable consumer", static_cast<u32>(i + 1u));
+            return NOVA_FREEZE_FAIL(ErrorCode::InvalidArgument, static_cast<u32>(i + 1u), false, 0u, nullptr,
+                                    rhi::ResourceKind::Buffer, up.buffer.value,
+                                    "exclusive upload requires a reachable consumer");
         }
     }
+#undef NOVA_FREEZE_FAIL
     return Result<void>::Success();
 }
 
@@ -1525,7 +1505,9 @@ NOVA_RENDER_NOINLINE PlanInvalidationReason RenderPipeline::ClassifyCacheInvalid
         for (size_t i = 0; i < m_scratchUploads.Size(); ++i) {
             const FrozenUploadEntry& ua = *m_scratchUploads.TryGet(i);
             const FrozenUploadEntry& ub = *m_cachedUploads.TryGet(i);
-            if (ua.buffer != ub.buffer || ua.offset != ub.offset || ua.sizeBytes != ub.sizeBytes ||
+            const bool dynamicSizeUpload = ua.dynamicSize && ub.dynamicSize;
+            if (ua.buffer != ub.buffer || ua.offset != ub.offset || ua.dynamicSize != ub.dynamicSize ||
+                (!dynamicSizeUpload && ua.sizeBytes != ub.sizeBytes) ||
                 ua.segmentIndex != ub.segmentIndex || ua.beforePassIndex != ub.beforePassIndex ||
                 ua.exclusiveToPass != ub.exclusiveToPass) {
                 reasons = reasons | PlanInvalidationReason::PlannedUploadsChanged;
@@ -1578,7 +1560,10 @@ NOVA_RENDER_NOINLINE PlanInvalidationReason RenderPipeline::ClassifyCacheInvalid
                 pa.isReadback != pb.isReadback) {
                 reasons = reasons | PlanInvalidationReason::AttachmentPolicyChanged;
             }
-            if (pa.use.offset != pb.use.offset || pa.use.sizeBytes != pb.use.sizeBytes ||
+            const bool dynamicBufSize = pa.use.kind == rhi::ResourceKind::Buffer && pa.dynamicSize && pb.dynamicSize &&
+                                        (pa.use.sizeBytes != 0u) == (pb.use.sizeBytes != 0u);
+            if (pa.use.offset != pb.use.offset || pa.dynamicSize != pb.dynamicSize ||
+                (!dynamicBufSize && pa.use.sizeBytes != pb.use.sizeBytes) ||
                 pa.use.baseMipLevel != pb.use.baseMipLevel || pa.use.mipLevelCount != pb.use.mipLevelCount ||
                 pa.use.baseArrayLayer != pb.use.baseArrayLayer || pa.use.layerCount != pb.use.layerCount ||
                 pa.use.aspect != pb.use.aspect) {
@@ -1788,9 +1773,9 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileCullingAndLifetimes(con
     return Result<void>::Success();
 }
 
-NOVA_RENDER_NOINLINE Result<void> RenderPipeline::MaterializeDiagnosticEdges(const Array<CompiledPassInfo>& passes,
-                                                        const Array<FrozenUseEntry>& uses,
-                                                        Array<PassDependencyEdge>& outEdges) noexcept {
+NOVA_RENDER_NOINLINE Result<void> RenderPipeline::MaterializeDiagnosticEdges(
+        const rhi::detail::PodVec<CompiledPassInfo>& passes, const rhi::detail::PodVec<FrozenUseEntry>& uses,
+        rhi::detail::PodVec<PassDependencyEdge>& outEdges) noexcept {
     outEdges.Clear();
     auto addEdgeUnique = [&](const PassDependencyEdge& edge) noexcept -> bool {
         for (size_t i = 0; i < outEdges.Size(); ++i) {
@@ -1912,8 +1897,8 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileTrackersAndBarriers(con
     outFailedHandle = 0;
 
     m_compiledBarriers.Clear();
-    Array<CompiledPassInfo>& passes = m_scratchPasses;
-    const Array<FrozenUseEntry>& uses = m_scratchUses;
+    rhi::detail::PodVec<CompiledPassInfo>& passes = m_scratchPasses;
+    const rhi::detail::PodVec<FrozenUseEntry>& uses = m_scratchUses;
 
     size_t appliedUploadCursor = 0;
     auto applyLiveUploadsUpTo = [&](u32 segmentIndex, u32 passOrdinal, IRenderPass* pass) noexcept -> Result<void> {
@@ -2379,7 +2364,7 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::BuildPhysicalPasses(const Rend
     return Result<void>::Success();
 }
 
-Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::ResourceStateTracker& tracker,
+NOVA_RENDER_NOINLINE Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::ResourceStateTracker& tracker,
                                           Span<const FrameSegmentSpec> segments) noexcept {
     const bool hasClock = context.clockNowNs != nullptr;
     const rhi::u64 compileStartNs = hasClock ? context.clockNowNs(context.clockUserData) : 0u;
@@ -2400,7 +2385,7 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
         mutableCtx.encoder = context.encoder;
         return FailPass(mutableCtx, tracker, failedPass, frozen.Code(),
                         frozen.GetError().message.Data() != nullptr ? frozen.GetError().message.Data()
-                                                                    : "pass input freeze/validation failed",
+                                                                    : NOVA_RP_MSG("pass input freeze/validation failed"),
                         failedPassOrdinal, failedKind, failedHandle);
     }
 
@@ -2413,7 +2398,7 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
         return FailPass(mutableCtx, tracker, failedPass, conflicts.Code(),
                         conflicts.GetError().message.Data() != nullptr
                                 ? conflicts.GetError().message.Data()
-                                : "intra-pass resource conflict validation failed",
+                                : NOVA_RP_MSG("intra-pass resource conflict validation failed"),
                         failedPassOrdinal, failedKind, failedHandle);
     }
 
@@ -2442,7 +2427,7 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
             return FailPass(mutableCtx, tracker, nullptr, culled.Code(),
                             culled.GetError().message.Data() != nullptr
                                     ? culled.GetError().message.Data()
-                                    : "culling and lifetime compilation failed",
+                                    : NOVA_RP_MSG("culling and lifetime compilation failed"),
                             0u, rhi::ResourceKind::Buffer, 0u);
         }
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
@@ -2454,7 +2439,7 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
                 return FailPass(mutableCtx, tracker, nullptr, edgesBuilt.Code(),
                                 edgesBuilt.GetError().message.Data() != nullptr
                                         ? edgesBuilt.GetError().message.Data()
-                                        : "diagnostic edge generation failed",
+                                        : NOVA_RP_MSG("diagnostic edge generation failed"),
                                 0u, rhi::ResourceKind::Buffer, 0u);
             }
         } else {
@@ -2475,7 +2460,7 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
         return FailPass(mutableCtx, tracker, failedPass, compiledBarriers.Code(),
                         compiledBarriers.GetError().message.Data() != nullptr
                                 ? compiledBarriers.GetError().message.Data()
-                                : "tracker/barrier compilation failed",
+                                : NOVA_RP_MSG("tracker/barrier compilation failed"),
                         failedPassOrdinal, failedKind, failedHandle);
     }
 
@@ -2488,7 +2473,7 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
         return FailPass(mutableCtx, tracker, nullptr, physicalBuilt.Code(),
                         physicalBuilt.GetError().message.Data() != nullptr
                                 ? physicalBuilt.GetError().message.Data()
-                                : "physical pass compilation failed",
+                                : NOVA_RP_MSG("physical pass compilation failed"),
                         0u, rhi::ResourceKind::Buffer, 0u);
     }
 
@@ -2506,6 +2491,22 @@ Result<void> RenderPipeline::CompileFrame(const RenderContext& context, rhi::Res
             dst->barrierCount = src->barrierCount;
             dst->physicalPassIndex = src->physicalPassIndex;
             dst->cutReasonFromPrevious = src->cutReasonFromPrevious;
+        }
+        // Refresh exact per-frame byte sizes for dynamicSize streaming entries so
+        // preflight, VerifyPassEncodedAccesses, and rollback always check this frame's range.
+        for (size_t i = 0; i < m_cachedUploads.Size() && i < m_scratchUploads.Size(); ++i) {
+            FrozenUploadEntry* dst = m_cachedUploads.TryGet(i);
+            const FrozenUploadEntry* src = m_scratchUploads.TryGet(i);
+            if (dst->dynamicSize) {
+                dst->sizeBytes = src->sizeBytes;
+            }
+        }
+        for (size_t i = 0; i < m_cachedUses.Size() && i < m_scratchUses.Size(); ++i) {
+            FrozenUseEntry* dst = m_cachedUses.TryGet(i);
+            const FrozenUseEntry* src = m_scratchUses.TryGet(i);
+            if (dst->usage.dynamicSize && dst->usage.use.kind == rhi::ResourceKind::Buffer) {
+                dst->usage.use.sizeBytes = src->usage.use.sizeBytes;
+            }
         }
     } else {
         ++m_cacheMissCount;
@@ -2955,8 +2956,50 @@ NOVA_RENDER_NOINLINE Result<void> RenderPipeline::VerifyPassEncodedAccesses(cons
     return Result<void>::Success();
 }
 
-Result<void> RenderPipeline::RecordPassRange(RenderContext& context, rhi::ResourceStateTracker& tracker,
+NOVA_RENDER_NOINLINE Result<void> RenderPipeline::RecordPassRange(RenderContext& context, rhi::ResourceStateTracker& tracker,
                                              u32 firstPassIndex, u32 passCount) noexcept {
+    auto runSinglePass = [&](u32 p, bool graphOwned, ActiveBindGroupState& bindState) noexcept -> Result<void> {
+        const CompiledPassInfo& passInfo = *m_cachedPasses.TryGet(p);
+        IRenderPass* pass = passInfo.pass;
+        const u32 passOrdinal = p + 1u;
+        const size_t usageStart = context.encoder->UsageCount();
+        const size_t streamByteStart = context.encoder->EncodedBytes().Size();
+
+        const Result<void> executed = pass->Execute(context);
+        if (executed.IsErr()) {
+            return FailPass(context, tracker, pass, executed.Code(),
+                            graphOwned ? NOVA_RP_MSG("draw-only pass Execute failed")
+                                       : NOVA_RP_MSG("pass Execute failed"),
+                            passOrdinal, rhi::ResourceKind::Buffer, 0);
+        }
+        if (context.encoder->InRenderPass() != graphOwned) {
+            return FailPass(context, tracker, pass, ErrorCode::InvalidState,
+                            graphOwned ? NOVA_RP_MSG("draw-only AllowPassMerge pass illegally closed graph-owned render pass")
+                                       : NOVA_RP_MSG("pass returned with an unfinished render pass"),
+                            passOrdinal, rhi::ResourceKind::Buffer, 0);
+        }
+
+        rhi::ResourceKind failedKind = rhi::ResourceKind::Buffer;
+        rhi::u64 failedHandle = 0;
+        const Result<void> verified = VerifyPassEncodedAccesses(context, p, usageStart, streamByteStart, graphOwned,
+                                                                bindState, failedKind, failedHandle);
+        if (verified.IsErr()) {
+            const char* msg = verified.GetError().message.Data() != nullptr
+                                      ? verified.GetError().message.Data()
+                                      : NOVA_RP_MSG("pass accessed a resource not covered by its declared uses");
+            return FailPass(context, tracker, pass, verified.Code(), msg, passOrdinal, failedKind, failedHandle);
+        }
+
+        if (m_lastExecutedSlots.Size() >= m_lastExecutedSlots.Capacity() &&
+            !m_lastExecutedSlots.Reserve(m_lastExecutedSlots.Size() + 1u)) {
+            return FailPass(context, tracker, pass, ErrorCode::OutOfMemory,
+                            NOVA_RP_MSG("executed slot table allocation failed"), passOrdinal,
+                            rhi::ResourceKind::Buffer, 0);
+        }
+        (void)m_lastExecutedSlots.TryPushBack(passInfo.slot);
+        return Result<void>::Success();
+    };
+
     const u32 endPass = firstPassIndex + passCount;
     for (size_t physIdx = 0; physIdx < m_compiledPhysicalPasses.Size(); ++physIdx) {
         const PhysicalPassInfo& phys = *m_compiledPhysicalPasses.TryGet(physIdx);
@@ -2978,6 +3021,7 @@ Result<void> RenderPipeline::RecordPassRange(RenderContext& context, rhi::Resour
             }
         }
 
+        ActiveBindGroupState bindState{};
         if (phys.graphOwnedRenderPass) {
             rhi::RenderPassDesc rpd{};
             rpd.label = firstPass != nullptr ? firstPass->Name() : StringView("MergedPass");
@@ -2990,50 +3034,19 @@ Result<void> RenderPipeline::RecordPassRange(RenderContext& context, rhi::Resour
                 return FailPass(context, tracker, firstPass, began.Code(),
                                 began.GetError().message.Data() != nullptr
                                         ? began.GetError().message.Data()
-                                        : "graph-owned BeginRenderPass failed",
+                                        : NOVA_RP_MSG("graph-owned BeginRenderPass failed"),
                                 firstPassOrdinal, rhi::ResourceKind::Texture, 0);
             }
 
-            ActiveBindGroupState physBindState{};
             const u32 physEnd = phys.firstLogicalPass + phys.logicalPassCount;
             for (u32 p = phys.firstLogicalPass; p < physEnd && p < endPass; ++p) {
-                const CompiledPassInfo& passInfo = *m_cachedPasses.TryGet(p);
-                if (passInfo.culled) {
+                if (m_cachedPasses.TryGet(p)->culled) {
                     continue;
                 }
-                IRenderPass* pass = passInfo.pass;
-                const u32 passOrdinal = p + 1u;
-                const size_t usageStart = context.encoder->UsageCount();
-                const size_t streamByteStart = context.encoder->EncodedBytes().Size();
-
-                const Result<void> executed = pass->Execute(context);
-                if (executed.IsErr()) {
-                    return FailPass(context, tracker, pass, executed.Code(), NOVA_RP_MSG("draw-only pass Execute failed"),
-                                    passOrdinal, rhi::ResourceKind::Buffer, 0);
+                const Result<void> step = runSinglePass(p, true, bindState);
+                if (step.IsErr()) {
+                    return step;
                 }
-                if (!context.encoder->InRenderPass()) {
-                    return FailPass(context, tracker, pass, ErrorCode::InvalidState,
-                                    NOVA_RP_MSG("draw-only AllowPassMerge pass illegally closed graph-owned render pass"),
-                                    passOrdinal, rhi::ResourceKind::Buffer, 0);
-                }
-
-                rhi::ResourceKind failedKind = rhi::ResourceKind::Buffer;
-                rhi::u64 failedHandle = 0;
-                const Result<void> verified = VerifyPassEncodedAccesses(context, p, usageStart, streamByteStart, true,
-                                                                        physBindState, failedKind, failedHandle);
-                if (verified.IsErr()) {
-                    const char* msg = verified.GetError().message.Data() != nullptr
-                                              ? verified.GetError().message.Data()
-                                              : "pass accessed a resource not covered by its declared uses";
-                    return FailPass(context, tracker, pass, verified.Code(), msg, passOrdinal, failedKind, failedHandle);
-                }
-
-                if (m_lastExecutedSlots.Size() >= m_lastExecutedSlots.Capacity() &&
-                    !m_lastExecutedSlots.Reserve(m_lastExecutedSlots.Size() + 1u)) {
-                    return FailPass(context, tracker, pass, ErrorCode::OutOfMemory,
-                                    NOVA_RP_MSG("executed slot table allocation failed"), passOrdinal, rhi::ResourceKind::Buffer, 0);
-                }
-                (void)m_lastExecutedSlots.TryPushBack(passInfo.slot);
             }
 
             const Result<void> ended = context.encoder->EndRenderPass();
@@ -3043,42 +3056,10 @@ Result<void> RenderPipeline::RecordPassRange(RenderContext& context, rhi::Resour
             }
         } else {
             // Legacy self-managed render pass (pass emits its own BeginRenderPass/EndRenderPass).
-            const u32 p = phys.firstLogicalPass;
-            const CompiledPassInfo& passInfo = *m_cachedPasses.TryGet(p);
-            IRenderPass* pass = passInfo.pass;
-            const u32 passOrdinal = p + 1u;
-
-            const size_t usageStart = context.encoder->UsageCount();
-            const size_t streamByteStart = context.encoder->EncodedBytes().Size();
-            const Result<void> executed = pass->Execute(context);
-            if (executed.IsErr()) {
-                return FailPass(context, tracker, pass, executed.Code(), NOVA_RP_MSG("pass Execute failed"), passOrdinal,
-                                rhi::ResourceKind::Buffer, 0);
+            const Result<void> step = runSinglePass(phys.firstLogicalPass, false, bindState);
+            if (step.IsErr()) {
+                return step;
             }
-            if (context.encoder->InRenderPass()) {
-                return FailPass(context, tracker, pass, ErrorCode::InvalidState,
-                                NOVA_RP_MSG("pass returned with an unfinished render pass"), passOrdinal,
-                                rhi::ResourceKind::Buffer, 0);
-            }
-
-            rhi::ResourceKind failedKind = rhi::ResourceKind::Buffer;
-            rhi::u64 failedHandle = 0;
-            ActiveBindGroupState legacyBindState{};
-            const Result<void> verified = VerifyPassEncodedAccesses(context, p, usageStart, streamByteStart, false,
-                                                                    legacyBindState, failedKind, failedHandle);
-            if (verified.IsErr()) {
-                const char* msg = verified.GetError().message.Data() != nullptr
-                                          ? verified.GetError().message.Data()
-                                          : "pass accessed a resource not covered by its declared uses";
-                return FailPass(context, tracker, pass, verified.Code(), msg, passOrdinal, failedKind, failedHandle);
-            }
-
-            if (m_lastExecutedSlots.Size() >= m_lastExecutedSlots.Capacity() &&
-                !m_lastExecutedSlots.Reserve(m_lastExecutedSlots.Size() + 1u)) {
-                return FailPass(context, tracker, pass, ErrorCode::OutOfMemory, NOVA_RP_MSG("executed slot table allocation failed"),
-                                passOrdinal, rhi::ResourceKind::Buffer, 0);
-            }
-            (void)m_lastExecutedSlots.TryPushBack(passInfo.slot);
         }
     }
     return Result<void>::Success();
@@ -3342,10 +3323,12 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
         }
     };
 
-    // Phase 2.5: Optional RHI whole-frame preflight (validates all segments + planned uploads + upload ring budget
+    // Phase 2.5: RHI whole-frame preflight (validates all segments + planned uploads + upload ring budget
     // BEFORE the first WriteBuffer or Submit).
+    const rhi::DevicePreflightHandle effectivePreflight =
+            context.preflightHandle.IsValid() ? context.preflightHandle : context.device->GetPreflightHandle();
     rhi::u64 preflightReservationId = 0u;
-    if (context.preflightHandle.IsValid()) {
+    if (effectivePreflight.IsValid()) {
         m_scratchPreflightSegments.Clear();
         m_scratchPreflightUploads.Clear();
         if (!m_scratchPreflightSegments.Reserve(segments.Size())) {
@@ -3390,14 +3373,14 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
         req.expectedEpoch = context.device->GetEpoch();
         req.segments = m_scratchPreflightSegments.AsSpan();
         req.uploads = m_scratchPreflightUploads.AsSpan();
-        const Result<rhi::FramePreflightResult> pf = context.preflightHandle.Preflight(req);
+        const Result<rhi::FramePreflightResult> pf = effectivePreflight.Preflight(req);
         if (pf.IsErr() || !pf.Value().ok) {
             tracker.AbortSubmission();
             abortAllSegmentEncoders();
             m_lastExecutedSlots.Clear();
             ++m_abortedCount;
             if (pf.IsOk() && pf.Value().reservationId != 0u) {
-                context.preflightHandle.Release(pf.Value().reservationId);
+                effectivePreflight.Release(pf.Value().reservationId);
             }
             const ErrorCode errCode =
                     pf.IsErr() ? pf.Code()
@@ -3407,25 +3390,27 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
                                               ? pf.GetError().message
                                               : (!pf.Value().firstError.message.IsEmpty()
                                                          ? pf.Value().firstError.message
-                                                         : StringView("whole-frame preflight rejected frame"));
+                                                         : StringView(NOVA_RP_MSG("whole-frame preflight rejected frame")));
             m_lastFailure.code = errCode;
             m_lastFailure.reason = errMsg;
             if (pf.IsOk()) {
                 m_lastFailure.resourceKind = pf.Value().firstError.resourceKind;
                 m_lastFailure.resourceHandle = pf.Value().firstError.resourceHandle;
                 m_lastFailure.passOrdinal = pf.Value().firstError.logicalPassId;
+                outResult.failedSegmentIndex = pf.Value().firstError.segmentIndex;
+                outResult.failedPlannedUploadIndex = pf.Value().firstError.uploadIndex;
             }
             outResult.allSucceeded = false;
             outResult.presented = false;
-            return Result<void>::Failure(Error{errCode, StringView("Render.RenderPipeline"), errMsg,
+            return Result<void>::Failure(Error{errCode, StringView(NOVA_RP_MSG("Render.RenderPipeline")), errMsg,
                                                m_lastFailure.passOrdinal});
         }
         preflightReservationId = pf.Value().reservationId;
     }
 
     auto releasePreflight = [&]() noexcept {
-        if (preflightReservationId != 0u && context.preflightHandle.IsValid()) {
-            context.preflightHandle.Release(preflightReservationId);
+        if (preflightReservationId != 0u && effectivePreflight.IsValid()) {
+            effectivePreflight.Release(preflightReservationId);
             preflightReservationId = 0u;
         }
     };
@@ -3549,6 +3534,52 @@ Result<void> RenderPipeline::ExecuteSegmentedFrame(RenderContext& context, Span<
     ++m_renderCount;
     releasePreflight();
     return Result<void>::Success();
+}
+
+Result<void> RenderPipeline::SeedExternalBufferRange(rhi::IDevice& device, rhi::BufferHandle buffer, rhi::u64 offset,
+                                                     rhi::u64 sizeBytes, bool commitImmediately) noexcept {
+    if (!m_initialized) {
+        return NOVA_RP_ERR(ErrorCode::InvalidState, "render pipeline not initialized", 0);
+    }
+    if (!buffer.IsValid() || sizeBytes == 0u) {
+        return NOVA_RP_ERR(ErrorCode::InvalidArgument, "external buffer seed requires valid handle and nonzero size", 1);
+    }
+    const Result<rhi::NormalizedBufferDesc> desc = device.GetBufferDesc(buffer);
+    if (desc.IsErr()) {
+        return Result<void>::Failure(desc.GetError());
+    }
+    if (!m_tracker.HasResource(rhi::ResourceKind::Buffer, buffer.value)) {
+        const Result<void> reg = m_tracker.RegisterBuffer(buffer.value, desc.Value().size);
+        if (reg.IsErr()) {
+            return reg;
+        }
+    }
+    return m_tracker.MarkExternalBufferWritten(buffer, offset, sizeBytes, commitImmediately);
+}
+
+Result<void> RenderPipeline::SeedExternalTextureRegion(rhi::IDevice& device, rhi::TextureHandle texture,
+                                                       rhi::u32 mipLevel, rhi::u32 arrayLayer,
+                                                       rhi::TextureAspect aspect, rhi::Origin3D origin,
+                                                       rhi::Extent3D extent, rhi::ResourceLayout layout,
+                                                       bool commitImmediately) noexcept {
+    if (!m_initialized) {
+        return NOVA_RP_ERR(ErrorCode::InvalidState, "render pipeline not initialized", 0);
+    }
+    if (!texture.IsValid() || extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return NOVA_RP_ERR(ErrorCode::InvalidArgument, "external texture seed requires valid handle and nonzero extent", 1);
+    }
+    const Result<rhi::NormalizedTextureDesc> desc = device.GetTextureDesc(texture);
+    if (desc.IsErr()) {
+        return Result<void>::Failure(desc.GetError());
+    }
+    if (!m_tracker.HasResource(rhi::ResourceKind::Texture, texture.value)) {
+        const Result<void> reg = m_tracker.RegisterTexture(texture.value, desc.Value());
+        if (reg.IsErr()) {
+            return reg;
+        }
+    }
+    return m_tracker.MarkExternalTextureRegionWritten(texture, mipLevel, arrayLayer, aspect, origin, extent, layout,
+                                                      commitImmediately);
 }
 
 } // namespace nova::render

@@ -7,6 +7,8 @@ import sys
 sys.dont_write_bytecode = True
 from nova_shader.catalog import catalog
 from nova_shader.compiler import Compiler, bind_variant
+from nova_shader.container import validate_unified_v3
+from nova_shader.fragments import compile_unified_v3_package, load_module_fragment
 from nova_shader.nvsh import NVSH_MAX_BYTES
 from nova_shader.package_v2 import (
     MAX_PREWARM_BYTES,
@@ -73,6 +75,30 @@ def main():
     exp_samples = sub.add_parser("export-samples", help="Export reproducible positive & negative v2 package samples + SHA-256")
     exp_samples.add_argument("--build-id", default=SAMPLE_BUILD_ID)
 
+    build_u3 = sub.add_parser(
+        "build-unified",
+        help="Compile builtin passes, module fragments (P17/P19), and project shaderPasses into a unified v3 container",
+    )
+    build_u3.add_argument("--target", required=True, choices=["web", "android", "windows", "ios"])
+    build_u3.add_argument("--backend", required=True, choices=["WebGL2", "GLES3", "Vulkan", "D3D12", "Metal"])
+    build_u3.add_argument("--build-id", required=True)
+    build_u3.add_argument("--builtin-passes", required=True, type=Path, help="JSON file with {\"shaderPasses\": [...]}")
+    build_u3.add_argument("--builtin-root", required=True, type=Path)
+    build_u3.add_argument("--fragment", action="append", default=[], type=Path,
+                          help="Optional module shader fragment JSON (repeatable; e.g. P17 analytic or P19 compute)")
+    build_u3.add_argument("--builtin-fragment", action="append", default=[], type=Path,
+                          help="Optional trusted builtin shader fragment JSON (repeatable)")
+    build_u3.add_argument("--project-passes", type=Path, default=None, help="Optional project JSON with {\"shaderPasses\": [...]}")
+    build_u3.add_argument("--project-root", type=Path, default=None)
+    build_u3.add_argument("--bundle-name", default="shaders.nvsh")
+
+    val_u3 = sub.add_parser("validate-unified", help="Validate unified schemaVersion=3 manifest and referenced NVSH bundles")
+    val_u3.add_argument("--manifest", required=True, type=Path)
+    val_u3.add_argument("--package-root", type=Path, default=None)
+    val_u3.add_argument("--expected-target", default=None)
+    val_u3.add_argument("--expected-backend", default=None)
+    val_u3.add_argument("--expected-build-id", default=None)
+
     args = parser.parse_args()
     try:
         if args.action == "probe":
@@ -85,7 +111,7 @@ def main():
             }, indent=2))
             return 0
 
-        if args.action == "validate-v2":
+        if args.action in ("validate-v2", "validate-unified"):
             with args.manifest.open("rb") as stream:
                 raw = stream.read(MAX_PREWARM_BYTES + 1)
             if not raw or len(raw) > MAX_PREWARM_BYTES:
@@ -122,14 +148,15 @@ def main():
                             if resolved_disk.stat().st_size > NVSH_MAX_BYTES:
                                 raise ShaderError("shader_artifact", f"NVSH bundle exceeds 64 MiB limit: {bp!r}")
                             bundles[bp] = resolved_disk.read_bytes()
-            validated = validate_prewarm_v2(
+            validator = validate_unified_v3 if args.action == "validate-unified" else validate_prewarm_v2
+            validated = validator(
                 raw,
                 expected_target=args.expected_target,
                 expected_backend=args.expected_backend,
                 expected_build_id=args.expected_build_id,
                 bundle_bytes_by_path=bundles,
             )
-            print(json.dumps({
+            summary = {
                 "ok": True,
                 "schemaVersion": validated["schemaVersion"],
                 "target": validated["target"],
@@ -139,7 +166,11 @@ def main():
                 "programs": len(validated["programs"]),
                 "pipelines": len(validated["pipelines"]),
                 "uses": len(validated["uses"]),
-            }, indent=2))
+            }
+            if args.action == "validate-unified":
+                summary["computePipelines"] = len(validated["computePipelines"])
+                summary["computeUses"] = len(validated["computeUses"])
+            print(json.dumps(summary, indent=2))
             return 0
 
         if args.output is None:
@@ -148,6 +179,40 @@ def main():
         if args.action == "export-samples":
             summary = export_handoff_samples(args.output, build_id=args.build_id)
             print(json.dumps(summary, indent=2))
+            return 0
+
+        if args.action == "build-unified":
+            builtin_doc = parse_strict_json(args.builtin_passes.read_bytes(), require_canonical=False, error_code="shader_schema")
+            if not isinstance(builtin_doc, dict) or not isinstance(builtin_doc.get("shaderPasses"), list):
+                raise ShaderError("shader_schema", "builtin-passes JSON must contain a 'shaderPasses' array")
+            builtin_specs = validate_pass_specs_list(builtin_doc["shaderPasses"], source="builtin")
+            loaded_fragments = []
+            for bf in args.builtin_fragment:
+                loaded_fragments.append(load_module_fragment(bf, default_source="builtin", allow_builtin_source=True))
+            for mf in args.fragment:
+                loaded_fragments.append(load_module_fragment(mf, default_source="project", allow_builtin_source=False))
+            project_specs = []
+            if args.project_passes is not None:
+                project_doc = parse_strict_json(args.project_passes.read_bytes(), require_canonical=False, error_code="shader_schema")
+                validate_project_config_no_legacy(project_doc)
+                raw_proj_passes = project_doc.get("shaderPasses", [])
+                project_specs = validate_pass_specs_list(raw_proj_passes, source="project")
+            tools = Toolchain(args.sdk, args.slangc, args.toolchain_root)
+            result = compile_unified_v3_package(
+                output_dir=args.output,
+                target=args.target,
+                backend_type=args.backend,
+                build_id=args.build_id,
+                builtin_specs=builtin_specs,
+                builtin_root=args.builtin_root,
+                fragments=loaded_fragments,
+                project_specs=project_specs,
+                project_root=args.project_root,
+                tools=tools,
+                bundle_name=args.bundle_name,
+            )
+            omit = {"manifest", "manifestRaw", "bundleRaw"}
+            print(json.dumps({k: v for k, v in result.items() if k not in omit}, indent=2))
             return 0
 
         if args.action == "build-v2":

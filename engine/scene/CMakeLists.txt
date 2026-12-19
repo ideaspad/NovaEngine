@@ -1,6 +1,7 @@
 option(NOVA_SCENE_WITH_TIMELINE "Include optional Scene Timeline/Replay unit" ON)
 option(NOVA_SCENE_WITH_SNAPSHOT "Include optional Scene JSON/Binary Snapshot unit" ON)
 option(NOVA_SCENE_WITH_PREFAB "Include optional Scene Prefab unit" ON)
+option(NOVA_SCENE_WITH_PRESENTATION "Include optional P04 Presentation Scene unit" ON)
 option(NOVA_BUILD_SCENE_TESTS "Build standalone nova_scene_tests" ON)
 
 set(_nova_scene_sources
@@ -17,6 +18,14 @@ if(NOVA_SCENE_WITH_SNAPSHOT)
 endif()
 if(NOVA_SCENE_WITH_PREFAB)
     list(APPEND _nova_scene_sources prefab/prefab.cpp)
+endif()
+if(NOVA_SCENE_WITH_PRESENTATION)
+    list(APPEND _nova_scene_sources
+        presentation/component_slots.cpp
+        presentation/presentation_hierarchy.cpp
+        presentation/prefab_tree.cpp
+        presentation/instance_pool.cpp
+    )
 endif()
 
 add_library(nova_scene STATIC ${_nova_scene_sources})

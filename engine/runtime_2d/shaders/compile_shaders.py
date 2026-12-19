@@ -10,6 +10,7 @@ Supports --check mode for deterministic parity verification.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+SHADER_COMPILER_DIR = REPO_ROOT / "tools" / "shader_compiler"
 BASE = Path("C:/AA/.temp/NovaEngine")
 SDK = Path(os.environ.get("VULKAN_SDK") or str(BASE / "tools/vulkan-sdk-1.4.363.1"))
 SLANGC = Path(
@@ -210,10 +213,142 @@ def build_headers() -> tuple[str, str]:
     return "\n".join(vk_parts), "\n".join(gl_parts)
 
 
+def _import_nova_shader():
+    sc_str = str(SHADER_COMPILER_DIR)
+    if sc_str not in sys.path:
+        sys.path.insert(0, sc_str)
+    from nova_shader.fragments import (
+        compile_unified_v3_package,
+        load_module_fragment,
+        merge_shader_fragments,
+    )
+    from nova_shader.package_v2 import (
+        validate_pass_specs_list,
+        validate_project_config_no_legacy,
+    )
+    from nova_shader.request import parse_strict_json
+    from nova_shader.toolchain import Toolchain
+
+    return {
+        "compile_unified_v3_package": compile_unified_v3_package,
+        "load_module_fragment": load_module_fragment,
+        "merge_shader_fragments": merge_shader_fragments,
+        "validate_pass_specs_list": validate_pass_specs_list,
+        "validate_project_config_no_legacy": validate_project_config_no_legacy,
+        "parse_strict_json": parse_strict_json,
+        "Toolchain": Toolchain,
+    }
+
+
+def load_builtin_and_presentation_manifests(
+    *,
+    extra_fragments: list[Path] = (),
+    project_passes_path: Path | None = None,
+    project_root: Path | None = None,
+    include_presentation: bool = True,
+):
+    """Validate and merge builtin_shader_passes.json + presentation_shader_passes.json + module fragments."""
+    ns = _import_nova_shader()
+    builtin_doc = ns["parse_strict_json"](
+        (HERE / "builtin_shader_passes.json").read_bytes(),
+        require_canonical=False,
+        error_code="shader_schema",
+    )
+    if not isinstance(builtin_doc, dict) or not isinstance(builtin_doc.get("shaderPasses"), list):
+        raise ValueError("builtin_shader_passes.json must contain a 'shaderPasses' array")
+    builtin_specs = ns["validate_pass_specs_list"](builtin_doc["shaderPasses"], source="builtin")
+
+    fragments = []
+    pres_path = HERE / "presentation_shader_passes.json"
+    if include_presentation and pres_path.is_file():
+        fragments.append(ns["load_module_fragment"](pres_path, default_source="builtin", allow_builtin_source=True))
+    for frag_path in extra_fragments:
+        fragments.append(ns["load_module_fragment"](frag_path, default_source="project", allow_builtin_source=False))
+
+    project_specs = []
+    if project_passes_path is not None:
+        proj_doc = ns["parse_strict_json"](
+            project_passes_path.read_bytes(),
+            require_canonical=False,
+            error_code="shader_schema",
+        )
+        ns["validate_project_config_no_legacy"](proj_doc)
+        project_specs = ns["validate_pass_specs_list"](proj_doc.get("shaderPasses", []), source="project")
+
+    merged = ns["merge_shader_fragments"](
+        builtin_specs=builtin_specs,
+        builtin_root=HERE,
+        fragments=fragments,
+        project_specs=project_specs,
+        project_root=project_root,
+    )
+    return builtin_specs, fragments, project_specs, merged
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compile or verify engine/runtime_2d Slang shaders")
+    parser = argparse.ArgumentParser(description="Compile or verify engine/runtime_2d Slang shaders and module fragments")
     parser.add_argument("--check", action="store_true", help="Verify generated headers match .slang sources")
+    parser.add_argument("--validate-manifests", action="store_true",
+                        help="Validate builtin, presentation, and module shader fragment manifests without requiring SDK")
+    parser.add_argument("--emit-unified", action="store_true",
+                        help="Compile builtin + presentation + module fragments + project passes into unified v3 container")
+    parser.add_argument("--fragment", action="append", default=[], type=Path,
+                        help="External module shader fragment JSON (e.g. P17 analytic / P19 compute; repeatable)")
+    parser.add_argument("--project-passes", type=Path, default=None, help="Optional project JSON with shaderPasses")
+    parser.add_argument("--project-root", type=Path, default=None, help="Source root for project shaderPasses")
+    parser.add_argument("--target", choices=["web", "android", "windows", "ios"], default=None)
+    parser.add_argument("--backend", choices=["WebGL2", "GLES3", "Vulkan", "D3D12", "Metal"], default=None)
+    parser.add_argument("--build-id", default=None)
+    parser.add_argument("--output", type=Path, default=None, help="Out-of-tree output directory for --emit-unified")
+    parser.add_argument("--bundle-name", default="shaders.nvsh")
+    parser.add_argument("--no-presentation-builtins", action="store_true",
+                        help="Exclude presentation_shader_passes.json when validating/emitting")
     args = parser.parse_args()
+
+    if args.validate_manifests:
+        builtin_specs, fragments, project_specs, merged = load_builtin_and_presentation_manifests(
+            extra_fragments=args.fragment,
+            project_passes_path=args.project_passes,
+            project_root=args.project_root,
+            include_presentation=not args.no_presentation_builtins,
+        )
+        print(json.dumps({
+            "ok": True,
+            "builtinPasses": len(builtin_specs),
+            "fragments": [f.module_id for f in fragments],
+            "projectPasses": len(project_specs),
+            "totalGraphicsPasses": len(merged.graphics_items),
+            "totalComputePasses": len(merged.compute_items),
+        }, indent=2))
+        return 0
+
+    if args.emit_unified:
+        if not (args.target and args.backend and args.build_id and args.output):
+            parser.error("--emit-unified requires --target, --backend, --build-id, and --output")
+        ns = _import_nova_shader()
+        builtin_specs, fragments, project_specs, _merged = load_builtin_and_presentation_manifests(
+            extra_fragments=args.fragment,
+            project_passes_path=args.project_passes,
+            project_root=args.project_root,
+            include_presentation=not args.no_presentation_builtins,
+        )
+        tools = ns["Toolchain"]()
+        res = ns["compile_unified_v3_package"](
+            output_dir=args.output,
+            target=args.target,
+            backend_type=args.backend,
+            build_id=args.build_id,
+            builtin_specs=builtin_specs,
+            builtin_root=HERE,
+            fragments=fragments,
+            project_specs=project_specs,
+            project_root=args.project_root,
+            tools=tools,
+            bundle_name=args.bundle_name,
+        )
+        omit = {"manifest", "manifestRaw", "bundleRaw"}
+        print(json.dumps({k: v for k, v in res.items() if k not in omit}, indent=2))
+        return 0
 
     vk_header, gl_header = build_headers()
     vk_path = HERE / "generated/vulkan/runtime2d_shaders.hpp"

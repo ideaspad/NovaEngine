@@ -19,6 +19,64 @@ V2_INPUT_TYPES = {
     "uvec4": ("u32", 4),
 }
 
+UNIFIED_VERTEX_FORMATS = {
+    # format -> (expected_vs_scalar, components, byte_size, normalized)
+    "Float32": ("f32", 1, 4, False),
+    "Float32x2": ("f32", 2, 8, False),
+    "Float32x3": ("f32", 3, 12, False),
+    "Float32x4": ("f32", 4, 16, False),
+    "Unorm8x4": ("f32", 4, 4, True),
+    "Uint8x4": ("u32", 4, 4, False),
+    "Uint16x2": ("u32", 2, 4, False),
+    "Uint16x4": ("u32", 4, 8, False),
+    "Uint32": ("u32", 1, 4, False),
+}
+
+UNIFIED_RESOURCE_KINDS = (
+    "buffer",
+    "texture",
+    "sampler",
+    "storage_buffer_ro",
+    "storage_buffer_rw",
+    "storage_texture_ro",
+    "storage_texture_rw",
+)
+
+UNIFIED_STORAGE_KINDS = frozenset({
+    "storage_buffer_ro",
+    "storage_buffer_rw",
+    "storage_texture_ro",
+    "storage_texture_rw",
+})
+
+UNIFIED_WRITABLE_KINDS = frozenset({
+    "storage_buffer_rw",
+    "storage_texture_rw",
+})
+
+UNIFIED_ACCESS_BY_KIND = {
+    "buffer": "uniform_read",
+    "texture": "sampled_read",
+    "sampler": "sampler",
+    "storage_buffer_ro": "storage_read",
+    "storage_buffer_rw": "storage_read_write",
+    "storage_texture_ro": "storage_read",
+    "storage_texture_rw": "storage_read_write",
+}
+
+_LEGACY_TO_UNIFIED_KIND = {
+    "UniformBuffer": "buffer",
+    "SampledTexture": "texture",
+    "Sampler": "sampler",
+    "ReadOnlyStorageBuffer": "storage_buffer_ro",
+    "StorageBuffer": "storage_buffer_rw",
+    "ReadOnlyStorageTexture": "storage_texture_ro",
+    "StorageTexture": "storage_texture_rw",
+}
+
+MAX_WORKGROUP_AXIS = 1024
+MAX_WORKGROUP_INVOCATIONS = 1024
+
 _SCALAR_VEC_MAT_MAP = {
     "float": ("f32", 1, 1),
     "vec2": ("f32", 2, 1),
@@ -52,8 +110,17 @@ MAX_UBO_FLATTENED_MEMBERS = 1024
 MAX_UBO_STRUCT_ARRAY_COUNT = 256
 
 
-def _flatten_v2_members(members_list, *, prefix="", base_offset=0, source="<reflection>", depth=0, budget=None):
-    """Flatten nested UBO struct members and multi-dim arrays into SHADER_PACKAGE.md §3 tuples."""
+def _flatten_v2_members(
+    members_list,
+    *,
+    prefix="",
+    base_offset=0,
+    source="<reflection>",
+    depth=0,
+    budget=None,
+    allow_runtime_array=False,
+):
+    """Flatten nested UBO/SSBO struct members and multi-dim arrays into SHADER_PACKAGE.md §3 tuples."""
     if depth > MAX_UBO_NESTING_DEPTH:
         raise ShaderError("shader_stage", f"UBO struct nesting depth exceeds {MAX_UBO_NESTING_DEPTH}", source)
     if budget is None:
@@ -67,6 +134,18 @@ def _flatten_v2_members(members_list, *, prefix="", base_offset=0, source="<refl
         if nested and not element_type:
             arr = member.get("array", [])
             if arr:
+                if allow_runtime_array and arr == [0]:
+                    # Runtime-sized struct array in SSBO (OpTypeRuntimeArray): describe element 0 layout.
+                    flat.extend(_flatten_v2_members(
+                        nested,
+                        prefix=f"{full_name}[0]",
+                        base_offset=abs_offset,
+                        source=source,
+                        depth=depth + 1,
+                        budget=budget,
+                        allow_runtime_array=False,
+                    ))
+                    continue
                 count = 1
                 for dim in arr:
                     if int(dim) < 1:
@@ -85,6 +164,7 @@ def _flatten_v2_members(members_list, *, prefix="", base_offset=0, source="<refl
                         source=source,
                         depth=depth + 1,
                         budget=budget,
+                        allow_runtime_array=False,
                     ))
             else:
                 flat.extend(_flatten_v2_members(
@@ -94,6 +174,7 @@ def _flatten_v2_members(members_list, *, prefix="", base_offset=0, source="<refl
                     source=source,
                     depth=depth + 1,
                     budget=budget,
+                    allow_runtime_array=False,
                 ))
             continue
 
@@ -112,22 +193,30 @@ def _flatten_v2_members(members_list, *, prefix="", base_offset=0, source="<refl
         elem_min = (matrix_stride * (rows if row_major else cols)) if is_matrix else (4 * rows * cols)
         arr = member.get("array", [])
         if arr:
-            count = 1
-            for dim in arr:
-                if int(dim) < 1:
-                    raise ShaderError("shader_stage", f"invalid array dim in {full_name}", source)
-                count *= int(dim)
-            if count == 1:
+            if allow_runtime_array and arr == [0]:
+                # SPIR-V OpTypeRuntimeArray (RWStructuredBuffer<T>/StructuredBuffer<T>):
+                # represent one canonical element slot with its reflected stride/size.
+                count = 1
                 array_stride = 0
-            elif len(arr) == 1:
-                array_stride = int(member.get("arrayStride", 0))
+                raw_stride = int(member.get("arrayStride", 0))
+                member_size = max(member_size, raw_stride, elem_min)
             else:
-                if member_size % count != 0:
-                    raise ShaderError("shader_stage", f"non-uniform multi-dimensional array stride in {full_name}", source)
-                flattened_stride = member_size // count
-                if flattened_stride < elem_min:
-                    raise ShaderError("shader_stage", f"flattened multi-dimensional array stride too small in {full_name}", source)
-                array_stride = flattened_stride
+                count = 1
+                for dim in arr:
+                    if int(dim) < 1:
+                        raise ShaderError("shader_stage", f"invalid array dim in {full_name}", source)
+                    count *= int(dim)
+                if count == 1:
+                    array_stride = 0
+                elif len(arr) == 1:
+                    array_stride = int(member.get("arrayStride", 0))
+                else:
+                    if member_size % count != 0:
+                        raise ShaderError("shader_stage", f"non-uniform multi-dimensional array stride in {full_name}", source)
+                    flattened_stride = member_size // count
+                    if flattened_stride < elem_min:
+                        raise ShaderError("shader_stage", f"flattened multi-dimensional array stride too small in {full_name}", source)
+                    array_stride = flattened_stride
         else:
             count = 1
             array_stride = 0
@@ -244,6 +333,452 @@ def validate_stage_varying_interface(vs_reflection, fs_reflection):
             )
 
 
+def validate_vertex_layout_against_inputs(
+    vertex_layout,
+    vs_inputs,
+    *,
+    allow_overlap=False,
+    source="<reflection>",
+):
+    """Validate an explicit multi-stream vertexLayout against reflected VS inputs.
+
+    Enforces exact location coverage, stride/offset bounds, scalar type (no float<->u32
+    coercion), component count, and optional non-overlapping attribute intervals per slot.
+    Never infers offsets from single-stream tight packing (particle-analytic.md §1).
+    """
+    if not isinstance(vertex_layout, dict):
+        raise ShaderError("shader_pipeline", "vertexLayout must be a JSON object", source)
+    buffers = vertex_layout.get("buffers")
+    attrs = vertex_layout.get("attributes")
+    if not isinstance(buffers, list) or not isinstance(attrs, list):
+        raise ShaderError("shader_pipeline", "vertexLayout must contain buffers and attributes arrays", source)
+
+    strides_by_slot = {}
+    per_instance_slots = []
+    per_vertex_slots = []
+    prev_slot = -1
+    for idx, buf in enumerate(buffers):
+        if not isinstance(buf, (list, tuple)) or len(buf) != 3:
+            raise ShaderError("shader_pipeline", f"invalid vertex buffer entry at index {idx}", source)
+        slot, stride, per_instance = buf
+        if type(slot) is not int or not (0 <= slot < 8):
+            raise ShaderError("shader_pipeline", f"vertex buffer slot {slot!r} out of range 0..7", source)
+        if slot <= prev_slot:
+            raise ShaderError("shader_pipeline", f"vertex buffer slots must be strictly ascending (slot={slot})", source)
+        if type(stride) is not int or stride <= 0 or stride > 4096 or (stride % 4) != 0:
+            raise ShaderError("shader_pipeline", f"invalid vertex buffer stride {stride!r} for slot {slot} (must be 4-byte aligned in 4..4096)", source)
+        if type(per_instance) is not bool:
+            raise ShaderError("shader_pipeline", f"perInstance must be boolean for slot {slot}", source)
+        strides_by_slot[slot] = stride
+        (per_instance_slots if per_instance else per_vertex_slots).append(slot)
+        prev_slot = slot
+
+    attr_by_loc = {}
+    slot_ranges = {}
+    integer_attrs = 0
+    prev_loc = -1
+    for idx, attr in enumerate(attrs):
+        if not isinstance(attr, (list, tuple)) or len(attr) != 4:
+            raise ShaderError("shader_pipeline", f"invalid vertex attribute entry at index {idx}", source)
+        loc, slot, fmt, offset = attr
+        if type(loc) is not int or not (0 <= loc < 16):
+            raise ShaderError("shader_pipeline", f"vertex attribute location {loc!r} out of range 0..15", source)
+        if loc <= prev_loc:
+            raise ShaderError("shader_pipeline", f"vertex attribute locations must be strictly ascending (loc={loc})", source)
+        if type(slot) is not int or slot not in strides_by_slot:
+            raise ShaderError("shader_pipeline", f"vertex attribute location {loc} references undeclared buffer slot {slot!r}", source)
+        if fmt not in UNIFIED_VERTEX_FORMATS:
+            raise ShaderError("shader_pipeline", f"unsupported vertex attribute format {fmt!r} at location {loc}", source)
+        if type(offset) is not int or offset < 0:
+            raise ShaderError("shader_pipeline", f"invalid negative/non-int offset {offset!r} at location {loc}", source)
+        exp_scalar, comps, byte_size, _normalized = UNIFIED_VERTEX_FORMATS[fmt]
+        attr_align = 2 if fmt in ("Uint16x2", "Uint16x4") else 4
+        if (offset % attr_align) != 0:
+            raise ShaderError(
+                "shader_pipeline",
+                f"vertex attribute location {loc} offset {offset} is misaligned for {fmt} (requires {attr_align}-byte alignment)",
+                source,
+            )
+        stride = strides_by_slot[slot]
+        if offset + byte_size > stride:
+            raise ShaderError(
+                "shader_pipeline",
+                f"vertex attribute location {loc} range [{offset},{offset + byte_size}) exceeds slot {slot} stride {stride}",
+                source,
+            )
+        if not allow_overlap:
+            for prev_start, prev_end, other_loc in slot_ranges.get(slot, ()):
+                if not (offset + byte_size <= prev_start or prev_end <= offset):
+                    raise ShaderError(
+                        "shader_pipeline",
+                        f"vertex attribute location {loc} [{offset},{offset + byte_size}) overlaps location {other_loc} "
+                        f"[{prev_start},{prev_end}) in buffer slot {slot}",
+                        source,
+                    )
+        slot_ranges.setdefault(slot, []).append((offset, offset + byte_size, loc))
+        if exp_scalar == "u32":
+            integer_attrs += 1
+        attr_by_loc[loc] = (exp_scalar, comps, fmt, slot, offset)
+        prev_loc = loc
+
+    unused_slots = sorted(set(strides_by_slot) - set(slot_ranges))
+    if unused_slots:
+        raise ShaderError(
+            "shader_pipeline",
+            f"unused vertex buffer slot(s) declared without attributes: {unused_slots}",
+            source,
+        )
+
+    expected_by_loc = {}
+    for inp in vs_inputs:
+        if not isinstance(inp, (list, tuple)) or len(inp) != 3:
+            raise ShaderError("shader_stage", f"invalid VS reflection input {inp!r}", source)
+        loc, scalar, comps = inp
+        expected_by_loc[int(loc)] = (str(scalar), int(comps))
+
+    missing = sorted(set(expected_by_loc) - set(attr_by_loc))
+    extra = sorted(set(attr_by_loc) - set(expected_by_loc))
+    if missing or extra:
+        raise ShaderError(
+            "shader_pipeline",
+            f"vertexLayout active locations mismatch VS inputs (missing={missing}, extra={extra})",
+            source,
+        )
+    for loc, (exp_scalar, exp_comps) in sorted(expected_by_loc.items()):
+        act_scalar, act_comps, fmt, slot, offset = attr_by_loc[loc]
+        if act_scalar != exp_scalar:
+            raise ShaderError(
+                "shader_pipeline",
+                f"vertex attribute location {loc} (slot={slot}, offset={offset}, format={fmt}) scalar mismatch: "
+                f"expected {exp_scalar!r}, got {act_scalar!r}",
+                source,
+            )
+        if act_comps != exp_comps:
+            raise ShaderError(
+                "shader_pipeline",
+                f"vertex attribute location {loc} (slot={slot}, offset={offset}, format={fmt}) component mismatch: "
+                f"expected {exp_comps}, got {act_comps}",
+                source,
+            )
+
+    return {
+        "bufferCount": len(buffers),
+        "attributeCount": len(attrs),
+        "integerAttributeCount": integer_attrs,
+        "perVertexBufferSlots": per_vertex_slots,
+        "perInstanceBufferSlots": per_instance_slots,
+        "stridesBySlot": strides_by_slot,
+    }
+
+
+def validate_compute_graphics_shared_layout(compute_binding, graphics_binding, *, source="<reflection>"):
+    """Cross-check a compute-written storage layout against a graphics VS read-end layout field-by-field.
+
+    Per docs/architecture/presentation/material.md §3 and particle-compute.md §2, matching total
+    byte size alone is insufficient: elementStride, alignment, minByteSize/visibleRange, and every
+    member's (name, scalar, rows, columns, offset, size, count, arrayStride, matrixStride, rowMajor)
+    must agree.
+    """
+    if not isinstance(compute_binding, dict) or not isinstance(graphics_binding, dict):
+        raise ShaderError("shader_program", "shared layout bindings must be dicts", source)
+    if compute_binding.get("access") != "storage_read_write":
+        raise ShaderError(
+            "shader_program",
+            f"compute producer binding must have storage_read_write access, got {compute_binding.get('access')!r}",
+            source,
+        )
+    gfx_access = graphics_binding.get("access")
+    if gfx_access not in ("storage_read", "vertex_read", "uniform_read"):
+        raise ShaderError(
+            "shader_program",
+            f"graphics consumer binding must be read-only (storage_read/vertex_read/uniform_read), got {gfx_access!r}",
+            source,
+        )
+
+    c_stride = compute_binding.get("elementStride", 0)
+    g_stride = graphics_binding.get("elementStride", 0)
+    if type(c_stride) is not int or type(g_stride) is not int or c_stride <= 0 or c_stride != g_stride:
+        raise ShaderError(
+            "shader_program",
+            f"compute/graphics shared layout elementStride mismatch: compute={c_stride!r}, graphics={g_stride!r}",
+            source,
+        )
+
+    c_min = compute_binding.get("minByteSize", 0)
+    g_min = graphics_binding.get("minByteSize", 0)
+    if type(c_min) is not int or type(g_min) is not int or c_min <= 0 or g_min <= 0 or g_min > c_min:
+        raise ShaderError(
+            "shader_program",
+            f"compute/graphics shared layout minByteSize incompatible: compute={c_min!r}, graphics={g_min!r}",
+            source,
+        )
+
+    c_vis = compute_binding.get("visibleRange")
+    g_vis = graphics_binding.get("visibleRange")
+    if c_vis is not None or g_vis is not None:
+        if (not isinstance(c_vis, (list, tuple)) or not isinstance(g_vis, (list, tuple))
+                or len(c_vis) != 2 or len(g_vis) != 2):
+            raise ShaderError("shader_program", "visibleRange must be [offset, byteSize]", source)
+        c_off, c_len = c_vis
+        g_off, g_len = g_vis
+        if (any(type(v) is not int or v < 0 for v in (c_off, c_len, g_off, g_len))
+                or g_off < c_off or (g_off + g_len) > (c_off + c_len) or g_len == 0):
+            raise ShaderError(
+                "shader_program",
+                f"graphics visibleRange {list(g_vis)} exceeds compute written range {list(c_vis)}",
+                source,
+            )
+
+    c_members = compute_binding.get("members") or []
+    g_members = graphics_binding.get("members") or []
+    if not c_members or not g_members:
+        raise ShaderError("shader_program", "compute/graphics shared layout requires explicit member lists", source)
+    if len(c_members) != len(g_members):
+        raise ShaderError(
+            "shader_program",
+            f"compute/graphics shared layout member count mismatch: compute={len(c_members)}, graphics={len(g_members)}",
+            source,
+        )
+    for idx, (cm, gm) in enumerate(zip(c_members, g_members)):
+        if list(cm) != list(gm):
+            raise ShaderError(
+                "shader_program",
+                f"compute/graphics shared layout member[{idx}] mismatch: compute={cm!r} vs graphics={gm!r}",
+                source,
+            )
+
+
+def _compute_canonical_physical_slot(kind, group, binding, stage, counters):
+    """Deterministic physical slot assignment for unified binding tables."""
+    if stage == "compute":
+        slot = counters.get(kind, 0)
+        counters[kind] = slot + 1
+        return slot
+    return group * 16 + binding
+
+
+def reflect_to_unified(
+    legacy_reflection,
+    *,
+    target,
+    backend_type,
+    allow_storage=True,
+):
+    """Convert compiler reflection to unified v3 reflection supporting graphics + compute stages.
+
+    Preserves full v2 reflection shape for vertex/fragment stages while adding:
+    - Extended storage resource kinds (storage_buffer_ro/rw, storage_texture_ro/rw)
+    - Detailed binding descriptors (access, stages, alignment, minByteSize, elementStride, physicalSlot)
+    - Compute stage workgroupSize, sharedMemoryBytes, and requiredCapabilities
+    - Fail-closed rejection of compute/storage on WebGL2 and Android GLES3.
+    """
+    stage = legacy_reflection["stage"]
+    source = legacy_reflection.get("request", {}).get("source", "<reflection>")
+    if stage not in ("vertex", "fragment", "compute"):
+        raise ShaderError("shader_stage", f"unsupported unified stage {stage!r}", source)
+    if legacy_reflection.get("pushConstants"):
+        raise ShaderError("shader_stage", "unified presentation container rejects push constants", source)
+
+    is_essl = (target, backend_type) in (("web", "WebGL2"), ("android", "GLES3"))
+    if stage == "compute" and is_essl:
+        raise ShaderError("shader_target", f"compute stage is forbidden on ({target}, {backend_type})", source)
+
+    stage_bit = VISIBILITY[stage]
+    inputs = []
+    if stage == "vertex":
+        for attr in sorted(legacy_reflection["vertexLayout"]["attributes"], key=lambda a: a["location"]):
+            t = attr["type"]
+            if t not in V2_INPUT_TYPES:
+                raise ShaderError("shader_stage", f"unsupported vertex input type {t!r}", source)
+            scalar, comps = V2_INPUT_TYPES[t]
+            inputs.append([int(attr["location"]), scalar, comps])
+    elif stage == "compute" and legacy_reflection.get("vertexLayout", {}).get("attributes"):
+        raise ShaderError("shader_stage", "compute stage must not declare vertex inputs", source)
+
+    workgroup_size = None
+    shared_memory_bytes = 0
+    required_capabilities = []
+    if stage == "compute":
+        wg = legacy_reflection.get("workgroupSize")
+        if not isinstance(wg, (list, tuple)) or len(wg) != 3:
+            raise ShaderError("shader_stage", "compute stage missing 3D workgroupSize [x,y,z]", source)
+        if any(type(v) is not int or v <= 0 or v > MAX_WORKGROUP_AXIS for v in wg):
+            raise ShaderError("shader_stage", f"invalid compute workgroupSize {wg!r}", source)
+        if wg[0] * wg[1] * wg[2] > MAX_WORKGROUP_INVOCATIONS:
+            raise ShaderError(
+                "shader_stage",
+                f"compute workgroup invocations {wg[0] * wg[1] * wg[2]} exceed {MAX_WORKGROUP_INVOCATIONS}",
+                source,
+            )
+        workgroup_size = [int(wg[0]), int(wg[1]), int(wg[2])]
+        shared_memory_bytes = legacy_reflection.get("sharedMemoryBytes", 0)
+        if type(shared_memory_bytes) is not int or shared_memory_bytes < 0 or shared_memory_bytes > 65536:
+            raise ShaderError("shader_stage", f"invalid sharedMemoryBytes {shared_memory_bytes!r}", source)
+        raw_caps = legacy_reflection.get("requiredCapabilities") or ["Compute"]
+        if not isinstance(raw_caps, (list, tuple)):
+            raise ShaderError("shader_schema", "requiredCapabilities must be a list of strings", source)
+        required_capabilities = sorted({str(c) for c in raw_caps})
+
+    remap = legacy_reflection.get("backendBindingRemap") or {}
+    essl_block_names = {(int(b["group"]), int(b["binding"])): str(b["block"]) for b in remap.get("uniformBlocks", [])}
+
+    resources = []
+    blocks = []
+    bindings = []
+    slot_counters = {}
+    has_storage = False
+    for grp in legacy_reflection["groups"]:
+        g_idx = int(grp["group"])
+        for entry in grp["entries"]:
+            b_idx = int(entry["binding"])
+            if not (0 <= g_idx < 4 and 0 <= b_idx < 16):
+                raise ShaderError("shader_stage", f"resource slot ({g_idx},{b_idx}) out of Nova bounds", source)
+            if entry.get("count", 1) != 1:
+                raise ShaderError("shader_stage", f"unexpanded resource array at ({g_idx},{b_idx})", source)
+            kind = _LEGACY_TO_UNIFIED_KIND.get(entry["type"])
+            if kind is None:
+                raise ShaderError("shader_stage", f"unsupported unified resource kind {entry['type']!r}", source)
+            if kind in UNIFIED_STORAGE_KINDS:
+                if is_essl or not allow_storage:
+                    raise ShaderError(
+                        "shader_target",
+                        f"storage resource {kind!r} at ({g_idx},{b_idx}) is forbidden on ({target}, {backend_type})",
+                        source,
+                    )
+                has_storage = True
+            access = UNIFIED_ACCESS_BY_KIND[kind]
+            phys_slot = entry.get("physicalSlot")
+            if phys_slot is None:
+                phys_slot = _compute_canonical_physical_slot(kind, g_idx, b_idx, stage, slot_counters)
+            if kind == "buffer":
+                flat_members = _flatten_v2_members(entry.get("members", []), source=source)
+                byte_size = int(entry["blockSize"])
+                resources.append([g_idx, b_idx, "buffer", byte_size, flat_members])
+                block_name = essl_block_names[(g_idx, b_idx)] if is_essl else str(entry["name"])
+                blocks.append([g_idx, b_idx, block_name, False])
+                bindings.append({
+                    "group": g_idx,
+                    "binding": b_idx,
+                    "kind": kind,
+                    "access": access,
+                    "stages": stage_bit,
+                    "alignment": int(entry.get("alignment", 16)),
+                    "minByteSize": byte_size,
+                    "elementStride": byte_size,
+                    "physicalSlot": int(phys_slot),
+                    "members": flat_members,
+                })
+            elif kind in ("storage_buffer_ro", "storage_buffer_rw"):
+                flat_members = _flatten_v2_members(
+                    entry.get("members", []), source=source, allow_runtime_array=True,
+                )
+                inferred_end = max((m[4] + m[5] for m in flat_members), default=0)
+                byte_size = max(int(entry.get("blockSize", 0)), inferred_end)
+                if byte_size <= 0:
+                    raise ShaderError("shader_stage", f"storage buffer ({g_idx},{b_idx}) requires blockSize > 0", source)
+                elem_stride = int(entry.get("elementStride", 0)) or byte_size
+                if elem_stride <= 0:
+                    raise ShaderError("shader_stage", f"storage buffer ({g_idx},{b_idx}) requires elementStride > 0", source)
+                alignment = int(entry.get("alignment", 16))
+                if alignment <= 0 or (alignment & (alignment - 1)) != 0:
+                    raise ShaderError("shader_stage", f"storage buffer ({g_idx},{b_idx}) alignment must be power-of-2", source)
+                resources.append([g_idx, b_idx, kind, byte_size, flat_members])
+                bindings.append({
+                    "group": g_idx,
+                    "binding": b_idx,
+                    "kind": kind,
+                    "access": access,
+                    "stages": stage_bit,
+                    "alignment": alignment,
+                    "minByteSize": byte_size,
+                    "elementStride": elem_stride,
+                    "physicalSlot": int(phys_slot),
+                    "members": flat_members,
+                })
+            else:
+                resources.append([g_idx, b_idx, kind, 0, []])
+                bindings.append({
+                    "group": g_idx,
+                    "binding": b_idx,
+                    "kind": kind,
+                    "access": access,
+                    "stages": stage_bit,
+                    "alignment": 0,
+                    "minByteSize": 0,
+                    "elementStride": 0,
+                    "physicalSlot": int(phys_slot),
+                    "members": [],
+                })
+
+    if stage == "compute" and has_storage and "StorageBuffer" not in required_capabilities:
+        required_capabilities = sorted({*required_capabilities, "StorageBuffer"})
+
+    resources.sort(key=lambda r: (r[0], r[1]))
+    blocks.sort(key=lambda b: (b[0], b[1]))
+    bindings.sort(key=lambda b: (b["group"], b["binding"]))
+
+    pairs = []
+    seen_pairs = set()
+    raw_pairs = (
+        remap.get("combinedSamplers", [])
+        if is_essl
+        else (legacy_reflection.get("combinedSamplerPairs") or remap.get("combinedSamplers", []))
+    )
+    for p in raw_pairs:
+        ig, ib = int(p["image"][0]), int(p["image"][1])
+        sg, sb = int(p["sampler"][0]), int(p["sampler"][1])
+        key = (ig, ib, sg, sb)
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        name = str(p["uniform"]) if is_essl else ""
+        pairs.append([ig, ib, sg, sb, name, False])
+    pairs.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    metal = []
+    if (target, backend_type) == ("ios", "Metal"):
+        from .metal_bundle import metal_bindings
+        metal = metal_bindings(resources, stage)
+
+    out = {
+        "layout": {"inputs": inputs, "resources": resources},
+        "blocks": blocks,
+        "pairs": pairs,
+        "metalBindings": metal,
+        "bindings": bindings,
+    }
+    if stage == "compute":
+        out["workgroupSize"] = workgroup_size
+        out["sharedMemoryBytes"] = shared_memory_bytes
+        out["requiredCapabilities"] = required_capabilities
+    return out
+
+
+def summarize_program_resources(vs_refl, fs_refl, *, static_curve_reads=0):
+    """Summarize per-stage & total texture units, UBOs, storage slots, and static curve read upper bound."""
+    vs_pairs = vs_refl.get("pairs", [])
+    fs_pairs = fs_refl.get("pairs", [])
+    combined_pairs = {(p[0], p[1], p[2], p[3]) for p in vs_pairs} | {(p[0], p[1], p[2], p[3]) for p in fs_pairs}
+    vs_ubos = {(b[0], b[1]) for b in vs_refl.get("blocks", [])}
+    fs_ubos = {(b[0], b[1]) for b in fs_refl.get("blocks", [])}
+    vs_storage = sum(1 for r in vs_refl["layout"]["resources"] if r[2] in UNIFIED_STORAGE_KINDS)
+    fs_storage = sum(1 for r in fs_refl["layout"]["resources"] if r[2] in UNIFIED_STORAGE_KINDS)
+    int_inputs = sum(1 for inp in vs_refl["layout"]["inputs"] if inp[1] == "u32")
+    return {
+        "vsTextureUnits": len(vs_pairs),
+        "fsTextureUnits": len(fs_pairs),
+        "totalTextureUnits": len(combined_pairs),
+        "vsUniformBlocks": len(vs_ubos),
+        "fsUniformBlocks": len(fs_ubos),
+        "totalUniformBlocks": len(vs_ubos | fs_ubos),
+        "vsStorageResources": vs_storage,
+        "fsStorageResources": fs_storage,
+        "vertexInputCount": len(vs_refl["layout"]["inputs"]),
+        "integerVertexInputCount": int_inputs,
+        "staticCurveReadsUpperBound": int(static_curve_reads),
+    }
+
+
 def attributes(inputs, source):
     # SPIR-V only specifies location and type. Nova's default single-stream layout
     # is tightly packed in location order. Offsets are not guessed from source order.
@@ -307,7 +842,12 @@ def reflect(request, raw, cross):
             dims = value.get("array", [1])
             if len(dims) != 1 or dims[0] < 1 or not all(value.get("array_size_is_literal", [])):
                 raise ShaderError("binding", "unsupported descriptor array", source)
-            descriptor = "ReadOnlyStorageBuffer" if category == "ssbos" and value.get("readonly") else kind
+            if category == "ssbos" and value.get("readonly"):
+                descriptor = "ReadOnlyStorageBuffer"
+            elif category == "images" and value.get("readonly"):
+                descriptor = "ReadOnlyStorageTexture"
+            else:
+                descriptor = kind
             entry = dict(binding=binding, name=value["name"], type=descriptor, count=dims[0], visibility=visibility)
             if category in ("ubos", "ssbos"):
                 entry.update(blockSize=value["block_size"], members=members(value["type"]))

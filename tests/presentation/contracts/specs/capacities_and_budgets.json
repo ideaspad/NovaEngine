@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 1,
+  "contractId": "P00.b/capacities_and_budgets",
+  "purpose": "Frozen protocol capacity bounds, replay window parameters, memory arithmetic checks, existing 14-metric WASM gate anchor, and clean-rebuild reproducibility scope (P00.a, P00.b).",
+  "catalogLimitsNpacV1": {
+    "headerBytes": 32,
+    "recordBytes": 80,
+    "edgeBytes": 4,
+    "rootBytes": 4,
+    "minRecordsNonEmpty": 1,
+    "maxRecords": 16384,
+    "maxEdges": 1048576,
+    "maxEdgesPerRecord": 4096,
+    "maxCatalogFileBytes": 33554432,
+    "maxSinglePayloadBytes": 134217728,
+    "maxTotalPayloadBytes": 1073741824
+  },
+  "assetRuntimeBounds": {
+    "assetManagerSlots": 4096,
+    "maxReadersPerLoad": 16,
+    "defaultSingleAssetBudgetBytes": 16777216,
+    "defaultCandidateStagingBudgetBytes": 33554432,
+    "nat2MaxPages": 64,
+    "nat2MaxEntries": 4096,
+    "nsm1HeaderBytes": 64,
+    "nsm1RowBytes": 80,
+    "nsm1MaxRows": 4096
+  },
+  "scriptDualBridgeBatchLimits": {
+    "sceneCommandsMax": 1024,
+    "sceneCommandsOverflowTrigger": 1025,
+    "uiCommandsMax": 256,
+    "uiCommandsOverflowTrigger": 257,
+    "vfxCommandsMax": 64,
+    "vfxCommandsOverflowTrigger": 65,
+    "mixedTotalCommandsMax": 2048,
+    "mixedTotalCommandsOverflowTrigger": 2049,
+    "nanoEncodingOverflowVector": {
+      "spawn": 512,
+      "destroy": 512,
+      "transform": 512,
+      "props": 512,
+      "trailingCameraCommandIndex": 2049
+    },
+    "inboundActionQueueCapacity": 32,
+    "inboundActionDrainTestCount": 33,
+    "customFieldOverwriteLimit": 16,
+    "customFieldOverflowTrigger": 17
+  },
+  "vfxLimits": {
+    "maxSourceJsonBytes": 262144,
+    "maxJsonNestingDepth": 32,
+    "maxEmittersPerEffect": 16,
+    "maxBurstsPerEmitter": 8,
+    "maxOutputsPerEmitter": 4,
+    "maxCurveKeysPerEmitter": 8,
+    "maxCascadeDepth": 2,
+    "maxDeathEventsPerStep": 64,
+    "deathEventDropTrigger": 65,
+    "maxScriptVfxCommandsPerStep": 64,
+    "scriptVfxCommandStepFailTrigger": 65,
+    "confirmationQueueSteps": 4,
+    "confirmationQueueTotalEvents": 256,
+    "correctionWindowTicksW": 64,
+    "fourNodeContinuousReplayAnchorSamples": 93,
+    "analyticMaxLiveAgeSteps": 16777216,
+    "analyticWraparoundMaxSpanSteps": 4294967295
+  },
+  "renderer2dAndGeometryLimits": {
+    "instance2dStrideBytes": 48,
+    "vertex2dStrideBytes": 20,
+    "analyticBirthStrideBytes": 64,
+    "singleBatchMaxVertices": 65535,
+    "singleBatchMaxIndices": 196605,
+    "maxCustomMaterialTextures": 4,
+    "maxCustomMaterialUboBytes": 256,
+    "pagedParamRowBytes": 32,
+    "pagedParamRowsDefault": 128,
+    "shaderManifestMaxBytes": 4194304,
+    "shaderTableMaxEntries": 4096
+  },
+  "memoryAccountingArithmetic": {
+    "note": "Exact byte-accounting arithmetic formulas for V12/V13 verification; NOT approved hardware budgets.",
+    "rt512x512Rgba8ColorBytes": 1048576,
+    "rt1024x1024Rgba8ColorBytes": 4194304,
+    "rtResizeOverlapMinBytes": 5242880,
+    "rt257x129Rgba8RowBytes": 1028,
+    "rt257x129Rgba8TotalBytes": 132612,
+    "rt257x129Aligned256RowBytes": 1280,
+    "rt257x129Aligned256StagingBytes": 165120,
+    "rt514x258Rgba8TotalBytes": 530448,
+    "rtResizePlusStagingCombinedBytes": 828180,
+    "cpuVfx8192Particles44BBytes": 360448,
+    "cpuVfxLow2048Particles44BBytes": 90112,
+    "cpuVfxDualPoolOverlapBytes": 450560,
+    "instanceUpload8192x48BBytes": 393216,
+    "analyticBirth1024x64BBytes": 65536,
+    "analyticDirty8x64BBytes": 512,
+    "openStrip32768SectionsSplitVertices": 65538,
+    "openStrip32768SectionsIndices": 196602,
+    "openStrip32768SectionsU16PayloadBytes": 1703964
+  },
+  "samplingProtocol": {
+    "fixedTierRuns": 3,
+    "warmupSecondsPerRun": 30,
+    "sampleSecondsPerRun": 120,
+    "longSoakMinMinutes": 30,
+    "requiredPercentiles": ["P50", "P95", "P99", "max"]
+  },
+  "existingRegressionGateAnchor": {
+    "baselineFile": "ci/perf_baseline.json",
+    "metricCount": 14,
+    "wasmBrotliHardMaxBytes": 1200000,
+    "check02MaxScanPasses": 1,
+    "check02MaxSlotScans": 4096,
+    "check02ZeroOvershootAndLeaks": true
+  },
+  "reproducibilityComparisonScope": {
+    "deterministicMustMatchByteForByte": [
+      "npac_catalog_bytes_and_sha256",
+      "nef1_nsm1_nat2_spn1_payload_bytes_and_sha256",
+      "pso_prewarm_canonical_json_and_nvsh_sha256",
+      "manifest_after_volatile_strip_sha256",
+      "fixed_step_logic_fingerprint"
+    ],
+    "volatileFieldsExcludedFromByteDiff": [
+      "timestampUtc",
+      "buildDir",
+      "durationMs",
+      "stageTimingsMs",
+      "signature",
+      "signing.signatureHex",
+      "signing.signedAtUtc"
+    ]
+  }
+}

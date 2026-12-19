@@ -84,8 +84,17 @@ def _verify_dump(text, entry, stage, reflection):
         actual[slot] = name
     resources = reflection["layout"]["resources"]
     _check(len(actual) == len(resources), "resource count mismatch")
+    _dxil_kind = {
+        "buffer": "cb",
+        "texture": "t",
+        "sampler": "s",
+        "storage_buffer_ro": "t",
+        "storage_buffer_rw": "u",
+        "storage_texture_ro": "t",
+        "storage_texture_rw": "u",
+    }
     for group, binding, kind, size, members in resources:
-        slot = (group, binding, {"buffer": "cb", "texture": "t", "sampler": "s"}[kind])
+        slot = (group, binding, _dxil_kind[kind])
         _check(slot in actual, f"register or space mismatch {slot}")
         if kind != "buffer":
             continue
@@ -131,7 +140,7 @@ class DxilCompiler:
     def compile_stage(self, *, spirv, stage, source_entry, reflection, directory):
         _check(re.fullmatch(r"[a-zA-Z_]\w*", source_entry, re.ASCII), "invalid entry name")
         cross = ["--hlsl", "--shader-model", "60"]
-        profile = {"vertex": "vs_6_0", "fragment": "ps_6_0"}[stage]
+        profile = {"vertex": "vs_6_0", "fragment": "ps_6_0", "compute": "cs_6_0"}[stage]
         args = ["-T", profile, "-E", source_entry, "-Ges", "-WX", "-O3", "-Dpoint=nova_point"]
         (directory / "module.spv").write_bytes(spirv)
         self.tools.run("spirv-cross", ["module.spv", *cross, "--output", "stage.hlsl"], directory, source_entry)

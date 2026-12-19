@@ -15,7 +15,7 @@ namespace nova::rhi {
 namespace {
 
 std::atomic<u32> g_deviceEpochCounter{0};
-constexpr size_t kDirectWriteAlignment = 4;
+[[maybe_unused]] constexpr size_t kDirectWriteAlignment = 4;
 
 [[nodiscard]] u32 NextDeviceEpoch() noexcept {
     u32 current = g_deviceEpochCounter.load(std::memory_order_relaxed);
@@ -75,7 +75,854 @@ constexpr size_t kDirectWriteAlignment = 4;
     }
 }
 
+[[nodiscard]] bool ResolveDeviceAspects(Format format, TextureAspect requested, TextureAspect* out,
+                                        u32& outCount) noexcept {
+    const FormatInfo info = GetFormatInfo(format);
+    if (!info.known) {
+        return false;
+    }
+    if (requested == TextureAspect::Color) {
+        if (info.depth || info.stencil) {
+            return false;
+        }
+        out[0] = TextureAspect::Color;
+        outCount = 1u;
+        return true;
+    }
+    if (requested == TextureAspect::Depth) {
+        if (!info.depth) {
+            return false;
+        }
+        out[0] = TextureAspect::Depth;
+        outCount = 1u;
+        return true;
+    }
+    if (requested == TextureAspect::Stencil) {
+        if (!info.stencil) {
+            return false;
+        }
+        out[0] = TextureAspect::Stencil;
+        outCount = 1u;
+        return true;
+    }
+    if (requested == TextureAspect::All) {
+        if (info.depth && info.stencil) {
+            out[0] = TextureAspect::Depth;
+            out[1] = TextureAspect::Stencil;
+            outCount = 2u;
+            return true;
+        }
+        if (info.depth) {
+            out[0] = TextureAspect::Depth;
+            outCount = 1u;
+            return true;
+        }
+        if (info.stencil) {
+            out[0] = TextureAspect::Stencil;
+            outCount = 1u;
+            return true;
+        }
+        out[0] = TextureAspect::Color;
+        outCount = 1u;
+        return true;
+    }
+    return false;
+}
+
+void MergeBufferValidRange(detail::PodVec<BufferValidRange>& ranges, AllocatorContext allocator, u64 offset, u64 size) noexcept {
+    if (size == 0u) {
+        return;
+    }
+    if (!ranges.GetAllocator().IsValid()) {
+        ranges = detail::PodVec<BufferValidRange>(allocator);
+    }
+    if (!ranges.Reserve(ranges.Size() + 1u)) {
+        return;
+    }
+    const u64 end = offset + size;
+    BufferValidRange incoming{offset, size};
+    size_t pos = 0;
+    while (pos < ranges.Size() && ranges.TryGet(pos)->offset < offset) {
+        ++pos;
+    }
+    if (!ranges.TryPushBack(incoming)) {
+        return;
+    }
+    for (size_t i = ranges.Size() - 1u; i > pos; --i) {
+        *ranges.TryGet(i) = *ranges.TryGet(i - 1u);
+    }
+    *ranges.TryGet(pos) = incoming;
+    while (pos + 1u < ranges.Size()) {
+        BufferValidRange* cur = ranges.TryGet(pos);
+        BufferValidRange* next = ranges.TryGet(pos + 1u);
+        const u64 curEnd = cur->offset + cur->size;
+        if (next->offset > curEnd) {
+            break;
+        }
+        const u64 nextEnd = next->offset + next->size;
+        if (nextEnd > curEnd) {
+            cur->size = nextEnd - cur->offset;
+        }
+        for (size_t i = pos + 1u; i + 1u < ranges.Size(); ++i) {
+            *ranges.TryGet(i) = *ranges.TryGet(i + 1u);
+        }
+        ranges.PopBack();
+    }
+    while (pos > 0u) {
+        BufferValidRange* prev = ranges.TryGet(pos - 1u);
+        BufferValidRange* cur = ranges.TryGet(pos);
+        const u64 prevEnd = prev->offset + prev->size;
+        if (cur->offset > prevEnd) {
+            break;
+        }
+        const u64 curEnd = cur->offset + cur->size;
+        if (curEnd > prevEnd) {
+            prev->size = curEnd - prev->offset;
+        }
+        for (size_t i = pos; i + 1u < ranges.Size(); ++i) {
+            *ranges.TryGet(i) = *ranges.TryGet(i + 1u);
+        }
+        ranges.PopBack();
+        --pos;
+    }
+    (void)end;
+}
+
+[[nodiscard]] bool IsBufferRangeCovered(const detail::PodVec<BufferValidRange>& ranges, u64 offset, u64 size) noexcept {
+    if (size == 0u) {
+        return false;
+    }
+    const u64 end = offset + size;
+    u64 cursor = offset;
+    for (size_t i = 0; i < ranges.Size(); ++i) {
+        const BufferValidRange* r = ranges.TryGet(i);
+        const u64 rEnd = r->offset + r->size;
+        if (rEnd <= cursor) {
+            continue;
+        }
+        if (r->offset > cursor) {
+            return false;
+        }
+        if (rEnd >= end) {
+            return true;
+        }
+        cursor = rEnd;
+    }
+    return cursor >= end;
+}
+
 } // namespace
+
+namespace detail {
+
+namespace {
+
+[[nodiscard]] size_t HashBackendBucket(u64 backendId, size_t mask) noexcept {
+    u64 x = backendId;
+    x ^= x >> 33u;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33u;
+    x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33u;
+    return static_cast<size_t>(x) & mask;
+}
+
+[[nodiscard]] bool SafeMulBytes(size_t count, size_t stride, size_t& outBytes) noexcept {
+    if (stride == 0u || count > static_cast<size_t>(-1) / stride) {
+        return false;
+    }
+    outBytes = count * stride;
+    return true;
+}
+
+inline constexpr size_t kInvalidBackendBucket = static_cast<size_t>(-1);
+
+} // namespace
+
+// ---- RawResourceTable ------------------------------------------------------
+
+RawResourceTable::~RawResourceTable() noexcept { ReleaseStorage(); }
+
+RawResourceTable::RawResourceTable(RawResourceTable&& other) noexcept
+    : m_allocator(other.m_allocator),
+      m_ops(other.m_ops),
+      m_data(other.m_data),
+      m_size(other.m_size),
+      m_capacity(other.m_capacity),
+      m_liveCount(other.m_liveCount),
+      m_quarantinedCount(other.m_quarantinedCount),
+      m_maxCapacity(other.m_maxCapacity),
+      m_epoch(other.m_epoch),
+      m_freeHead(other.m_freeHead),
+      m_freeTail(other.m_freeTail) {
+    other.m_data = nullptr;
+    other.m_size = 0;
+    other.m_capacity = 0;
+    other.m_liveCount = 0;
+    other.m_quarantinedCount = 0;
+    other.m_epoch = 0;
+    other.m_freeHead = kInvalidIndex32;
+    other.m_freeTail = kInvalidIndex32;
+}
+
+RawResourceTable& RawResourceTable::operator=(RawResourceTable&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    ReleaseStorage();
+    m_allocator = other.m_allocator;
+    m_ops = other.m_ops;
+    m_data = other.m_data;
+    m_size = other.m_size;
+    m_capacity = other.m_capacity;
+    m_liveCount = other.m_liveCount;
+    m_quarantinedCount = other.m_quarantinedCount;
+    m_maxCapacity = other.m_maxCapacity;
+    m_epoch = other.m_epoch;
+    m_freeHead = other.m_freeHead;
+    m_freeTail = other.m_freeTail;
+    other.m_data = nullptr;
+    other.m_size = 0;
+    other.m_capacity = 0;
+    other.m_liveCount = 0;
+    other.m_quarantinedCount = 0;
+    other.m_epoch = 0;
+    other.m_freeHead = kInvalidIndex32;
+    other.m_freeTail = kInvalidIndex32;
+    return *this;
+}
+
+void RawResourceTable::ReleaseStorage() noexcept {
+    if (m_data != nullptr && m_ops != nullptr) {
+        u8* base = static_cast<u8*>(m_data);
+        for (size_t i = m_size; i > 0u; --i) {
+            m_ops->destroySlot(base + (i - 1u) * m_ops->slotSize);
+        }
+        (void)m_allocator.DeallocateRaw(m_data, m_capacity * m_ops->slotSize, m_ops->slotAlign);
+    }
+    m_data = nullptr;
+    m_size = 0;
+    m_capacity = 0;
+}
+
+bool RawResourceTable::Reserve(size_t newCapacity) noexcept {
+    if (newCapacity <= m_capacity) {
+        return true;
+    }
+    if (m_ops == nullptr || !m_allocator.IsValid()) {
+        return false;
+    }
+    size_t bytes = 0;
+    if (!SafeMulBytes(newCapacity, m_ops->slotSize, bytes)) {
+        return false;
+    }
+    void* fresh = m_allocator.AllocateRaw(bytes, m_ops->slotAlign);
+    if (fresh == nullptr) {
+        return false;
+    }
+    if (m_data != nullptr) {
+        u8* dst = static_cast<u8*>(fresh);
+        u8* src = static_cast<u8*>(m_data);
+        for (size_t i = 0; i < m_size; ++i) {
+            m_ops->relocateSlot(dst + i * m_ops->slotSize, src + i * m_ops->slotSize);
+        }
+        (void)m_allocator.DeallocateRaw(m_data, m_capacity * m_ops->slotSize, m_ops->slotAlign);
+    }
+    m_data = fresh;
+    m_capacity = newCapacity;
+    return true;
+}
+
+Result<void> RawResourceTable::Initialize(AllocatorContext allocator, size_t initialCapacity, u32 epoch,
+                                          size_t maxCapacity, size_t defaultMaxCapacity,
+                                          const ResourceTableOps* ops) noexcept {
+    constexpr size_t kHardLimit = static_cast<size_t>(kHandleIndexMask) + 1u;
+    if (!allocator.IsValid() || ops == nullptr || initialCapacity == 0u || epoch == 0u || epoch > kHandleEpochMask ||
+        initialCapacity > kHardLimit) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.ResourceTable", "invalid table init parameters", 1));
+    }
+    size_t effectiveMax = maxCapacity;
+    if (effectiveMax == 0u) {
+        effectiveMax = initialCapacity > defaultMaxCapacity ? initialCapacity : defaultMaxCapacity;
+    }
+    if (effectiveMax < initialCapacity || effectiveMax > kHardLimit) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.ResourceTable",
+                                                         "invalid table max capacity budget", 2));
+    }
+    size_t bytes = 0;
+    if (!SafeMulBytes(initialCapacity, ops->slotSize, bytes)) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.ResourceTable", "table allocation failed", 3));
+    }
+    void* fresh = allocator.AllocateRaw(bytes, ops->slotAlign);
+    if (fresh == nullptr) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.ResourceTable", "table allocation failed", 3));
+    }
+    ReleaseStorage();
+    m_allocator = allocator;
+    m_ops = ops;
+    m_data = fresh;
+    m_size = 0;
+    m_capacity = initialCapacity;
+    m_epoch = epoch;
+    m_liveCount = 0;
+    m_quarantinedCount = 0;
+    m_maxCapacity = effectiveMax;
+    m_freeHead = kInvalidIndex32;
+    m_freeTail = kInvalidIndex32;
+    return Result<void>::Success();
+}
+
+Result<u64> RawResourceTable::Add(void* record, u64 backendObjectId) noexcept {
+    if (m_epoch == 0u || m_ops == nullptr) {
+        return Result<u64>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.ResourceTable", "table not initialized", 1));
+    }
+    u8* base = static_cast<u8*>(m_data);
+    while (m_freeHead != kInvalidIndex32) {
+        const u32 index = m_freeHead;
+        if (base == nullptr || index >= m_size) {
+            m_freeHead = kInvalidIndex32;
+            m_freeTail = kInvalidIndex32;
+            break;
+        }
+        void* rawSlot = base + static_cast<size_t>(index) * m_ops->slotSize;
+        auto* hdr = static_cast<ResourceSlotHeader*>(rawSlot);
+        m_freeHead = hdr->nextFree;
+        if (m_freeHead == kInvalidIndex32) {
+            m_freeTail = kInvalidIndex32;
+        }
+        hdr->nextFree = kInvalidIndex32;
+        if (hdr->alive || hdr->quarantined) {
+            continue;
+        }
+        if (hdr->generation >= kHandleGenerationMask) {
+            hdr->quarantined = true;
+            ++m_quarantinedCount;
+            continue;
+        }
+        hdr->generation = hdr->generation == 0u ? 1u : hdr->generation + 1u;
+        hdr->alive = true;
+        hdr->backendId = backendObjectId;
+        m_ops->assignOrResetRecord(rawSlot, record);
+        ++m_liveCount;
+        const u64 h = (static_cast<u64>(m_epoch & kHandleEpochMask) << kHandleEpochShift) |
+                      (static_cast<u64>(hdr->generation & kHandleGenerationMask) << kHandleGenerationShift) |
+                      static_cast<u64>(index & kHandleIndexMask);
+        return Result<u64>::Success(h);
+    }
+
+    if (m_size >= m_maxCapacity) {
+        return Result<u64>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.ResourceTable",
+                                                        "resource table capacity budget exceeded", 2));
+    }
+    if (m_size >= m_capacity) {
+        size_t nextCap = m_capacity == 0u ? 1u : m_capacity;
+        nextCap = nextCap <= m_maxCapacity / 2u ? nextCap * 2u : m_maxCapacity;
+        if (nextCap <= m_size) {
+            nextCap = m_size + 1u;
+        }
+        if (nextCap > m_maxCapacity) {
+            nextCap = m_maxCapacity;
+        }
+        if (!Reserve(nextCap)) {
+            return Result<u64>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.ResourceTable", "table growth allocation failed", 3));
+        }
+    }
+    const size_t index = m_size;
+    void* rawSlot = static_cast<u8*>(m_data) + index * m_ops->slotSize;
+    m_ops->constructNewSlot(rawSlot, record);
+    auto* hdr = static_cast<ResourceSlotHeader*>(rawSlot);
+    hdr->alive = true;
+    hdr->quarantined = false;
+    hdr->generation = 1u;
+    hdr->nextFree = kInvalidIndex32;
+    hdr->backendId = backendObjectId;
+    ++m_size;
+    ++m_liveCount;
+    const u64 h = (static_cast<u64>(m_epoch & kHandleEpochMask) << kHandleEpochShift) |
+                  (static_cast<u64>(1u & kHandleGenerationMask) << kHandleGenerationShift) |
+                  static_cast<u64>(static_cast<u32>(index) & kHandleIndexMask);
+    return Result<u64>::Success(h);
+}
+
+const ResourceSlotHeader* RawResourceTable::ResolveConst(u64 handleRaw, ErrorCode& outError) const noexcept {
+    if (handleRaw == 0u) {
+        outError = ErrorCode::InvalidHandle;
+        return nullptr;
+    }
+    const u32 epoch = static_cast<u32>((handleRaw >> kHandleEpochShift) & kHandleEpochMask);
+    if (m_epoch == 0u || epoch != m_epoch) {
+        outError = ErrorCode::CrossContext;
+        return nullptr;
+    }
+    const u32 index = static_cast<u32>(handleRaw & kHandleIndexMask);
+    if (index >= m_size || m_data == nullptr || m_ops == nullptr) {
+        outError = ErrorCode::InvalidHandle;
+        return nullptr;
+    }
+    const auto* slot = reinterpret_cast<const ResourceSlotHeader*>(static_cast<const u8*>(m_data) +
+                                                                   static_cast<size_t>(index) * m_ops->slotSize);
+    const u32 gen = static_cast<u32>((handleRaw >> kHandleGenerationShift) & kHandleGenerationMask);
+    if (!slot->alive || slot->generation != gen) {
+        outError = ErrorCode::InvalidHandle;
+        return nullptr;
+    }
+    outError = ErrorCode::Ok;
+    return slot;
+}
+
+bool RawResourceTable::Remove(u64 handleRaw, ErrorCode& outError, u64& outBackendId) noexcept {
+    auto* slot = const_cast<ResourceSlotHeader*>(ResolveConst(handleRaw, outError));
+    if (slot == nullptr) {
+        return false;
+    }
+    const u32 index = static_cast<u32>(handleRaw & kHandleIndexMask);
+    outBackendId = slot->backendId;
+    slot->alive = false;
+    slot->backendId = 0;
+    m_ops->assignOrResetRecord(slot, nullptr);
+    --m_liveCount;
+    if (slot->generation >= kHandleGenerationMask) {
+        slot->quarantined = true;
+        slot->nextFree = kInvalidIndex32;
+        ++m_quarantinedCount;
+        return true;
+    }
+    slot->nextFree = kInvalidIndex32;
+    if (m_freeTail == kInvalidIndex32 || m_freeTail >= m_size) {
+        m_freeHead = index;
+        m_freeTail = index;
+    } else {
+        auto* tail = reinterpret_cast<ResourceSlotHeader*>(static_cast<u8*>(m_data) +
+                                                           static_cast<size_t>(m_freeTail) * m_ops->slotSize);
+        tail->nextFree = index;
+        m_freeTail = index;
+    }
+    return true;
+}
+
+bool RawResourceTable::GetBackendId(u64 handleRaw, u64& outBackendId, ErrorCode& outError) const noexcept {
+    const ResourceSlotHeader* slot = ResolveConst(handleRaw, outError);
+    if (slot == nullptr) {
+        return false;
+    }
+    outBackendId = slot->backendId;
+    return true;
+}
+
+// ---- RawBackendObjectTable -------------------------------------------------
+
+RawBackendObjectTable::~RawBackendObjectTable() noexcept { ReleaseStorage(); }
+
+RawBackendObjectTable::RawBackendObjectTable(RawBackendObjectTable&& other) noexcept
+    : m_allocator(other.m_allocator),
+      m_layout(other.m_layout),
+      m_liveData(other.m_liveData),
+      m_liveSize(other.m_liveSize),
+      m_liveCapacity(other.m_liveCapacity),
+      m_retiredData(other.m_retiredData),
+      m_retiredBucketCount(other.m_retiredBucketCount),
+      m_epoch(other.m_epoch),
+      m_maxSlotCapacity(other.m_maxSlotCapacity),
+      m_retiredMaxCapacity(other.m_retiredMaxCapacity),
+      m_liveCount(other.m_liveCount),
+      m_retiredCount(other.m_retiredCount) {
+    other.m_liveData = nullptr;
+    other.m_liveSize = 0;
+    other.m_liveCapacity = 0;
+    other.m_retiredData = nullptr;
+    other.m_retiredBucketCount = 0;
+    other.m_epoch = 0;
+    other.m_liveCount = 0;
+    other.m_retiredCount = 0;
+}
+
+RawBackendObjectTable& RawBackendObjectTable::operator=(RawBackendObjectTable&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    ReleaseStorage();
+    m_allocator = other.m_allocator;
+    m_layout = other.m_layout;
+    m_liveData = other.m_liveData;
+    m_liveSize = other.m_liveSize;
+    m_liveCapacity = other.m_liveCapacity;
+    m_retiredData = other.m_retiredData;
+    m_retiredBucketCount = other.m_retiredBucketCount;
+    m_epoch = other.m_epoch;
+    m_maxSlotCapacity = other.m_maxSlotCapacity;
+    m_retiredMaxCapacity = other.m_retiredMaxCapacity;
+    m_liveCount = other.m_liveCount;
+    m_retiredCount = other.m_retiredCount;
+    other.m_liveData = nullptr;
+    other.m_liveSize = 0;
+    other.m_liveCapacity = 0;
+    other.m_retiredData = nullptr;
+    other.m_retiredBucketCount = 0;
+    other.m_epoch = 0;
+    other.m_liveCount = 0;
+    other.m_retiredCount = 0;
+    return *this;
+}
+
+void RawBackendObjectTable::ReleaseStorage() noexcept {
+    if (m_liveData != nullptr) {
+        (void)m_allocator.DeallocateRaw(m_liveData, m_liveCapacity * m_layout.liveStride, m_layout.liveAlign);
+    }
+    if (m_retiredData != nullptr) {
+        (void)m_allocator.DeallocateRaw(m_retiredData, m_retiredBucketCount * m_layout.retiredStride,
+                                        m_layout.retiredAlign);
+    }
+    m_liveData = nullptr;
+    m_liveSize = 0;
+    m_liveCapacity = 0;
+    m_retiredData = nullptr;
+    m_retiredBucketCount = 0;
+}
+
+Result<void> RawBackendObjectTable::Initialize(AllocatorContext allocator, size_t initialSlotCapacity, u32 epoch,
+                                               size_t maxSlotCapacity, size_t defaultMaxSlotCapacity,
+                                               size_t retiredCapacity, const BackendTableLayout& layout) noexcept {
+    constexpr size_t kHardLimit = static_cast<size_t>(kHandleIndexMask) + 1u;
+    if (!allocator.IsValid() || initialSlotCapacity == 0u || epoch == 0u || epoch > kHandleEpochMask ||
+        initialSlotCapacity > kHardLimit || retiredCapacity == 0u) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BackendIndex",
+                                                         "invalid backend index init parameters", 1));
+    }
+    size_t effectiveMax = maxSlotCapacity;
+    if (effectiveMax == 0u) {
+        effectiveMax = initialSlotCapacity > defaultMaxSlotCapacity ? initialSlotCapacity : defaultMaxSlotCapacity;
+    }
+    if (effectiveMax < initialSlotCapacity || effectiveMax > kHardLimit) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BackendIndex",
+                                                         "invalid backend index slot budget", 2));
+    }
+    if (retiredCapacity > (static_cast<size_t>(1u) << 23u)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidArgument, "RHI.BackendIndex",
+                                                         "retired bucket budget overflow", 3));
+    }
+    size_t bucketCount = 16u;
+    while (bucketCount < retiredCapacity * 2u) {
+        bucketCount *= 2u;
+    }
+
+    size_t liveBytes = 0;
+    size_t retiredBytes = 0;
+    if (!SafeMulBytes(initialSlotCapacity, layout.liveStride, liveBytes)) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BackendIndex",
+                                                         "live slot table allocation failed", 4));
+    }
+    void* liveBuf = allocator.AllocateRaw(liveBytes, layout.liveAlign);
+    if (liveBuf == nullptr) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BackendIndex",
+                                                         "live slot table allocation failed", 4));
+    }
+    if (!SafeMulBytes(bucketCount, layout.retiredStride, retiredBytes)) {
+        (void)allocator.DeallocateRaw(liveBuf, liveBytes, layout.liveAlign);
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BackendIndex",
+                                                         "retired bucket table allocation failed", 5));
+    }
+    void* retiredBuf = allocator.AllocateRaw(retiredBytes, layout.retiredAlign);
+    if (retiredBuf == nullptr) {
+        (void)allocator.DeallocateRaw(liveBuf, liveBytes, layout.liveAlign);
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BackendIndex",
+                                                         "retired bucket table allocation failed", 5));
+    }
+    memset(retiredBuf, 0, retiredBytes);
+
+    ReleaseStorage();
+    m_allocator = allocator;
+    m_layout = layout;
+    m_liveData = liveBuf;
+    m_liveSize = 0;
+    m_liveCapacity = initialSlotCapacity;
+    m_retiredData = retiredBuf;
+    m_retiredBucketCount = bucketCount;
+    m_epoch = epoch;
+    m_maxSlotCapacity = effectiveMax;
+    m_retiredMaxCapacity = retiredCapacity;
+    m_liveCount = 0;
+    m_retiredCount = 0;
+    return Result<void>::Success();
+}
+
+void RawBackendObjectTable::Clear() noexcept {
+    if (m_liveData != nullptr && m_liveSize > 0u) {
+        memset(m_liveData, 0, m_liveSize * m_layout.liveStride);
+    }
+    if (m_retiredData != nullptr && m_retiredBucketCount > 0u) {
+        memset(m_retiredData, 0, m_retiredBucketCount * m_layout.retiredStride);
+    }
+    m_liveCount = 0;
+    m_retiredCount = 0;
+}
+
+void RawBackendObjectTable::ResetForNewEpoch(u32 newEpoch) noexcept {
+    Clear();
+    m_epoch = (newEpoch != 0u && newEpoch <= kHandleEpochMask) ? newEpoch : 0u;
+}
+
+Result<void> RawBackendObjectTable::Insert(u64 handleRaw, u64 backendId, const void* objSrc) noexcept {
+    if (m_epoch == 0u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.BackendIndex", "backend index not initialized", 1));
+    }
+    if (handleRaw == 0u || backendId == 0u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "RHI.BackendIndex", "invalid handle or backendId", 2));
+    }
+    const u32 hEpoch = static_cast<u32>((handleRaw >> kHandleEpochShift) & kHandleEpochMask);
+    if (hEpoch != m_epoch) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::CrossContext, "RHI.BackendIndex",
+                                                         "handle belongs to a different device epoch", 3));
+    }
+    const size_t index = static_cast<size_t>(handleRaw & kHandleIndexMask);
+    if (index >= m_maxSlotCapacity) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BackendIndex",
+                                                         "backend index slot budget exceeded", 4));
+    }
+    if (index >= m_liveSize) {
+        const size_t needed = index + 1u;
+        if (needed > m_liveCapacity) {
+            size_t nextCap = m_liveCapacity == 0u ? 1u : m_liveCapacity;
+            while (nextCap < needed && nextCap < m_maxSlotCapacity) {
+                nextCap = nextCap <= m_maxSlotCapacity / 2u ? nextCap * 2u : m_maxSlotCapacity;
+            }
+            if (nextCap < needed) {
+                nextCap = needed;
+            }
+            size_t bytes = 0;
+            if (!SafeMulBytes(nextCap, m_layout.liveStride, bytes)) {
+                return Result<void>::Failure(
+                        NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BackendIndex", "backend index growth failed", 5));
+            }
+            void* fresh = m_allocator.AllocateRaw(bytes, m_layout.liveAlign);
+            if (fresh == nullptr) {
+                return Result<void>::Failure(
+                        NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfMemory, "RHI.BackendIndex", "backend index growth failed", 5));
+            }
+            if (m_liveData != nullptr) {
+                if (m_liveSize > 0u) {
+                    memcpy(fresh, m_liveData, m_liveSize * m_layout.liveStride);
+                }
+                (void)m_allocator.DeallocateRaw(m_liveData, m_liveCapacity * m_layout.liveStride, m_layout.liveAlign);
+            }
+            m_liveData = fresh;
+            m_liveCapacity = nextCap;
+        }
+        memset(static_cast<u8*>(m_liveData) + m_liveSize * m_layout.liveStride, 0,
+               (needed - m_liveSize) * m_layout.liveStride);
+        m_liveSize = needed;
+    }
+    u8* slotBytes = static_cast<u8*>(m_liveData) + index * m_layout.liveStride;
+    auto* hdr = reinterpret_cast<BackendLiveSlotHeader*>(slotBytes);
+    if (hdr->occupied) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BackendIndex", "live backend slot is still occupied", 7));
+    }
+    hdr->occupied = true;
+    hdr->generation = static_cast<u32>((handleRaw >> kHandleGenerationShift) & kHandleGenerationMask);
+    hdr->handleRaw = handleRaw;
+    hdr->backendId = backendId;
+    memcpy(slotBytes + m_layout.liveObjOffset, objSrc, m_layout.objSize);
+    ++m_liveCount;
+    return Result<void>::Success();
+}
+
+BackendLiveSlotHeader* RawBackendObjectTable::ResolveLive(u64 handleRaw) const noexcept {
+    if (m_epoch == 0u || handleRaw == 0u || m_liveData == nullptr) {
+        return nullptr;
+    }
+    const u32 hEpoch = static_cast<u32>((handleRaw >> kHandleEpochShift) & kHandleEpochMask);
+    if (hEpoch != m_epoch) {
+        return nullptr;
+    }
+    const size_t index = static_cast<size_t>(handleRaw & kHandleIndexMask);
+    if (index >= m_liveSize) {
+        return nullptr;
+    }
+    const u32 hGen = static_cast<u32>((handleRaw >> kHandleGenerationShift) & kHandleGenerationMask);
+    auto* slot = reinterpret_cast<BackendLiveSlotHeader*>(static_cast<u8*>(m_liveData) + index * m_layout.liveStride);
+    if (!slot->occupied || slot->generation != hGen || slot->handleRaw != handleRaw) {
+        return nullptr;
+    }
+    return slot;
+}
+
+void* RawBackendObjectTable::Find(u64 handleRaw) const noexcept {
+    BackendLiveSlotHeader* slot = ResolveLive(handleRaw);
+    return slot != nullptr ? reinterpret_cast<u8*>(slot) + m_layout.liveObjOffset : nullptr;
+}
+
+size_t RawBackendObjectTable::FindRetiredBucket(u64 backendId) const noexcept {
+    if (backendId == 0u || m_retiredData == nullptr || m_retiredBucketCount == 0u) {
+        return kInvalidBackendBucket;
+    }
+    const size_t mask = m_retiredBucketCount - 1u;
+    size_t pos = HashBackendBucket(backendId, mask);
+    for (size_t probed = 0; probed < m_retiredBucketCount; ++probed) {
+        const auto* bucket = reinterpret_cast<const BackendRetiredBucketHeader*>(
+                static_cast<const u8*>(m_retiredData) + pos * m_layout.retiredStride);
+        if (!bucket->occupied) {
+            return kInvalidBackendBucket;
+        }
+        if (bucket->backendId == backendId) {
+            return pos;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return kInvalidBackendBucket;
+}
+
+Result<void> RawBackendObjectTable::DetachToRetired(u64 handleRaw, u64 expectedBackendId) noexcept {
+    if (m_epoch == 0u || m_retiredBucketCount == 0u) {
+        return Result<void>::Failure(
+                NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidState, "RHI.BackendIndex", "backend index not initialized", 1));
+    }
+    BackendLiveSlotHeader* slot = ResolveLive(handleRaw);
+    if (slot == nullptr || expectedBackendId == 0u || slot->backendId != expectedBackendId) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::InvalidHandle, "RHI.BackendIndex",
+                                                         "live backend object mismatch on retire", 2));
+    }
+    if (m_retiredCount >= m_retiredMaxCapacity) {
+        return Result<void>::Failure(NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BackendIndex",
+                                                         "retired backend object capacity exceeded", 3));
+    }
+    const size_t mask = m_retiredBucketCount - 1u;
+    size_t pos = HashBackendBucket(expectedBackendId, mask);
+    for (size_t probed = 0; probed < m_retiredBucketCount; ++probed) {
+        u8* bucketBytes = static_cast<u8*>(m_retiredData) + pos * m_layout.retiredStride;
+        auto* bucket = reinterpret_cast<BackendRetiredBucketHeader*>(bucketBytes);
+        if (!bucket->occupied) {
+            bucket->occupied = true;
+            bucket->handleRaw = slot->handleRaw;
+            bucket->backendId = expectedBackendId;
+            memcpy(bucketBytes + m_layout.retiredObjOffset,
+                   reinterpret_cast<const u8*>(slot) + m_layout.liveObjOffset, m_layout.objSize);
+            ++m_retiredCount;
+            memset(slot, 0, m_layout.liveStride);
+            --m_liveCount;
+            return Result<void>::Success();
+        }
+        if (bucket->backendId == expectedBackendId) {
+            return Result<void>::Failure(
+                    NOVA_RHI_MAKE_ERROR(ErrorCode::AlreadyExists, "RHI.BackendIndex", "duplicate retired backendId", 4));
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return Result<void>::Failure(
+            NOVA_RHI_MAKE_ERROR(ErrorCode::OutOfCapacity, "RHI.BackendIndex", "retired hash table saturated", 5));
+}
+
+void* RawBackendObjectTable::FindRetired(u64 backendId) const noexcept {
+    const size_t pos = FindRetiredBucket(backendId);
+    if (pos == kInvalidBackendBucket) {
+        return nullptr;
+    }
+    return static_cast<u8*>(m_retiredData) + pos * m_layout.retiredStride + m_layout.retiredObjOffset;
+}
+
+bool RawBackendObjectTable::TakeRetired(u64 backendId, void* outObj, u64* outHandleRaw) noexcept {
+    const size_t pos = FindRetiredBucket(backendId);
+    if (pos == kInvalidBackendBucket) {
+        return false;
+    }
+    u8* bytes = static_cast<u8*>(m_retiredData);
+    u8* targetBytes = bytes + pos * m_layout.retiredStride;
+    auto* target = reinterpret_cast<BackendRetiredBucketHeader*>(targetBytes);
+    memcpy(outObj, targetBytes + m_layout.retiredObjOffset, m_layout.objSize);
+    if (outHandleRaw != nullptr) {
+        *outHandleRaw = target->handleRaw;
+    }
+    const size_t mask = m_retiredBucketCount - 1u;
+    size_t hole = pos;
+    size_t cur = (pos + 1u) & mask;
+    for (;;) {
+        u8* curBytes = bytes + cur * m_layout.retiredStride;
+        auto* curBucket = reinterpret_cast<BackendRetiredBucketHeader*>(curBytes);
+        if (!curBucket->occupied) {
+            break;
+        }
+        const size_t ideal = HashBackendBucket(curBucket->backendId, mask);
+        const size_t distCur = (cur - ideal) & mask;
+        const size_t distHole = (hole - ideal) & mask;
+        if (distHole < distCur) {
+            memcpy(bytes + hole * m_layout.retiredStride, curBytes, m_layout.retiredStride);
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    memset(bytes + hole * m_layout.retiredStride, 0, m_layout.retiredStride);
+    --m_retiredCount;
+    return true;
+}
+
+bool RawBackendObjectTable::TakeImmediate(u64 handleRaw, u64 expectedBackendId, void* outObj) noexcept {
+    BackendLiveSlotHeader* slot = ResolveLive(handleRaw);
+    if (slot == nullptr || expectedBackendId == 0u || slot->backendId != expectedBackendId) {
+        return false;
+    }
+    memcpy(outObj, reinterpret_cast<const u8*>(slot) + m_layout.liveObjOffset, m_layout.objSize);
+    memset(slot, 0, m_layout.liveStride);
+    --m_liveCount;
+    return true;
+}
+
+bool RawBackendObjectTable::Take(u64 handleRaw, u64 backendId, void* outObj) noexcept {
+    if (TakeRetired(backendId, outObj, nullptr)) {
+        return true;
+    }
+    return TakeImmediate(handleRaw, backendId, outObj);
+}
+
+} // namespace detail
+
+GraphicsCapabilityReport QueryGraphicsCapabilities(const IDevice& device) noexcept {
+    const DeviceCaps caps = device.GetCaps();
+    GraphicsCapabilityReport report{};
+    report.backend = caps.backend;
+    report.tier = caps.tier;
+    report.isLiveHardwareReport = caps.limits.isLiveHardwareReport;
+    report.textureStages.maxVertexTextureUnits = EffectiveVertexTextureUnits(caps.limits);
+    report.textureStages.maxFragmentTextureUnits = EffectiveFragmentTextureUnits(caps.limits);
+    report.textureStages.maxCombinedTextureUnits = EffectiveCombinedTextureUnits(caps.limits);
+    report.textureStages.hasPerStageLimits = caps.limits.hasPerStageTextureUnitLimits;
+    report.vertexInput.maxVertexBuffers = caps.limits.maxVertexBuffers;
+    report.vertexInput.maxVertexAttributes = caps.limits.maxVertexAttributes;
+    report.vertexInput.maxVertexBufferStride =
+            caps.limits.maxVertexBufferStride == 0u ? 4096u : caps.limits.maxVertexBufferStride;
+    report.vertexInput.maxVertexBufferOffset = caps.limits.maxVertexBufferOffset;
+    report.vertexInput.supportsIntegerAttributes = caps.limits.supportsIntegerVertexAttributes;
+    report.vertexInput.supportsInstancedStepRate = caps.limits.supportsInstancedStepRate;
+    report.vertexInput.supportsVertexBufferOffset = caps.limits.supportsVertexBufferOffset;
+
+    const FormatCapabilities rgba8 = device.GetFormatCapabilities(Format::RGBA8Unorm);
+    const FormatCapabilities rgba8Srgb = device.GetFormatCapabilities(Format::RGBA8Srgb);
+    const FormatCapabilities r8 = device.GetFormatCapabilities(Format::R8Unorm);
+    const FormatCapabilities r32f = device.GetFormatCapabilities(Format::R32Float);
+    const FormatCapabilities rgba16f = device.GetFormatCapabilities(Format::RGBA16Float);
+    const FormatCapabilities d24s8 = device.GetFormatCapabilities(Format::D24UnormS8Uint);
+    const FormatCapabilities d32f = device.GetFormatCapabilities(Format::D32Float);
+    report.formats.rgba8Unorm = rgba8.status == CapabilityStatus::Supported && rgba8.sampled;
+    report.formats.rgba8UnormSrgb = rgba8Srgb.status == CapabilityStatus::Supported && rgba8Srgb.sampled;
+    report.formats.r8Unorm = r8.status == CapabilityStatus::Supported && r8.sampled;
+    report.formats.r32Float = r32f.status == CapabilityStatus::Supported && r32f.sampled;
+    report.formats.r32FloatLinearFilter = r32f.status == CapabilityStatus::Supported && r32f.linearFilter;
+    report.formats.rgba16Float = rgba16f.status == CapabilityStatus::Supported && rgba16f.sampled;
+    report.formats.d24UnormS8Uint = d24s8.status == CapabilityStatus::Supported && d24s8.sampled;
+    report.formats.d32Float = d32f.status == CapabilityStatus::Supported && d32f.sampled;
+
+    report.readback.rowAlignment = caps.limits.readbackRowAlignment == 0u ? 1u : caps.limits.readbackRowAlignment;
+    report.readback.offsetAlignment =
+            caps.limits.readbackOffsetAlignment == 0u ? 1u : caps.limits.readbackOffsetAlignment;
+    report.readback.supportsAsyncReadback = caps.limits.supportsAsyncReadback;
+    report.supportsDrawIndexedIndirect = caps.limits.supportsDrawIndexedIndirect;
+    return report;
+}
 
 RequirementReport CheckDeviceRequirements(const DeviceCaps& caps, const DeviceRequirements& requirements) noexcept {
     RequirementReport report;
@@ -115,6 +962,14 @@ RequirementReport CheckDeviceRequirements(const DeviceCaps& caps, const DeviceRe
                    actual.maxUniformBufferBindingSize);
         checkLimit("maxStorageBufferBindingSize", requested.maxStorageBufferBindingSize,
                    actual.maxStorageBufferBindingSize);
+        if (requested.hasPerStageTextureUnitLimits) {
+            checkLimit("maxVertexTextureImageUnits", requested.maxVertexTextureImageUnits,
+                       EffectiveVertexTextureUnits(actual));
+            checkLimit("maxFragmentTextureImageUnits", requested.maxFragmentTextureImageUnits,
+                       EffectiveFragmentTextureUnits(actual));
+            checkLimit("maxCombinedTextureImageUnits", requested.maxCombinedTextureImageUnits,
+                       EffectiveCombinedTextureUnits(actual));
+        }
     }
     report.satisfied = !mismatch.backendMismatch && mismatch.missingFeatures == Feature::None &&
                        mismatch.failedLimitCount == 0;
@@ -454,6 +1309,7 @@ Result<void> DeviceBase::ValidateAndTrackDirectBufferWrite(BufferHandle buffer, 
     if (offset == 0 && sizeBytes == record->desc.size) {
         record->contentsInvalidated = false;
     }
+    RecordCommittedBufferWrite(buffer, offset, sizeBytes);
     OnBufferWrite(buffer.value, offset, sizeBytes);
     return Result<void>::Success();
 }
@@ -585,6 +1441,7 @@ Result<BufferHandle> DeviceBase::CreateBuffer(const BufferDesc& desc) {
     }
     BufferRecord record;
     record.desc = normalized;
+    record.writtenRanges = detail::PodVec<BufferValidRange>(m_allocator);
     const u64 backendId = ++m_nextBackendId;
     Result<BufferHandle> added = m_buffers.Add(std::move(record), backendId);
     if (added.IsErr()) {
@@ -624,6 +1481,7 @@ Result<TextureHandle> DeviceBase::CreateTexture(const TextureDesc& desc) {
     TextureRecord record;
     record.desc = normalized;
     record.byteSize = byteSize;
+    record.writtenRegions = detail::PodVec<TextureWrittenRegion>(m_allocator);
     const u64 backendId = ++m_nextBackendId;
     Result<TextureHandle> added = m_textures.Add(std::move(record), backendId);
     if (added.IsErr()) {
@@ -733,22 +1591,39 @@ Result<BindGroupLayoutHandle> DeviceBase::CreateBindGroupLayout(const BindGroupL
     }
     NormalizedBindGroupLayoutDesc normalized;
     normalized.entries = Array<BindingLayoutEntry>(m_allocator);
-    BackendBindingRemap remap;
-    remap.bindings = Array<RemapBinding>(m_allocator);
     const Result<void> layoutResult =
             ValidateAndNormalizeBindGroupLayout(desc, m_caps.limits, normalized, nullptr);
     if (layoutResult.IsErr()) {
         return Result<BindGroupLayoutHandle>::Failure(
                 MakeError(layoutResult.Code(), "bind group layout validation failed", layoutResult.GetError().position));
     }
-    const Result<void> remapResult = BuildBackendBindingRemap(normalized, m_caps.limits, remap, nullptr);
-    if (remapResult.IsErr()) {
-        return Result<BindGroupLayoutHandle>::Failure(
-                MakeError(remapResult.Code(), "backend binding remap validation failed", remapResult.GetError().position));
+    u32 textureUnit = 0;
+    u32 stageTextureUse[3] = {0, 0, 0};
+    u32 stageSamplerUse[3] = {0, 0, 0};
+    for (size_t i = 0; i < normalized.entries.Size(); ++i) {
+        const BindingLayoutEntry& entry = *normalized.entries.TryGet(i);
+        if (entry.type == BindingType::SampledTexture || entry.type == BindingType::StorageTexture ||
+            entry.type == BindingType::Sampler) {
+            const u32 units = entry.count;
+            u32* stageUse = entry.type == BindingType::Sampler ? stageSamplerUse : stageTextureUse;
+            if (entry.count > 65535u || textureUnit > 65535u - units) {
+                return Result<BindGroupLayoutHandle>::Failure(
+                        MakeError(ErrorCode::OutOfCapacity, "texture unit overflow", static_cast<u32>(i + 1)));
+            }
+            for (u32 stage = 0; stage < 3u; ++stage) {
+                if (HasStage(entry.visibility, static_cast<ShaderStage>(1u << stage))) {
+                    if (units > m_caps.limits.maxSampledTexturesPerShaderStage - stageUse[stage]) {
+                        return Result<BindGroupLayoutHandle>::Failure(MakeError(
+                                ErrorCode::OutOfCapacity, "per-stage texture unit limit exceeded", static_cast<u32>(i + 1)));
+                    }
+                    stageUse[stage] += units;
+                }
+            }
+            textureUnit += units;
+        }
     }
     BindGroupLayoutRecord record;
     record.desc = std::move(normalized);
-    record.remap = std::move(remap);
     const u64 backendId = ++m_nextBackendId;
     Result<BindGroupLayoutHandle> added = m_bindGroupLayouts.Add(std::move(record), backendId);
     if (added.IsErr()) {
@@ -1036,7 +1911,9 @@ Result<RenderPipelineHandle> DeviceBase::CreateRenderPipeline(const RenderPipeli
         return Result<RenderPipelineHandle>::Failure(
                 MakeError(vertexResult.Code(), "vertex layout compilation failed", vertexResult.GetError().position));
     }
-    const Result<void> stateResult = ValidateRenderPipelineState(desc, m_caps.limits, nullptr, m_caps.tier);
+    RenderPipelineDesc stateDesc = desc;
+    stateDesc.programDesc = nullptr;
+    const Result<void> stateResult = ValidateRenderPipelineState(stateDesc, m_caps.limits, nullptr, m_caps.tier);
     if (stateResult.IsErr()) {
         return Result<RenderPipelineHandle>::Failure(
                 MakeError(stateResult.Code(), "render pipeline state validation failed", stateResult.GetError().position));
@@ -1236,41 +2113,52 @@ Result<SwapchainHandle> DeviceBase::CreateSwapchain(const SwapchainDesc&) {
 }
 #endif
 
-template <typename Tag, typename Record>
-Result<void> DeviceBase::BeginDestroy(ResourceTable<Tag, Record>& table, Handle<Tag> handle,
-                                      ResourceKind kind) noexcept {
+Result<void> DeviceBase::BeginDestroyCommon(ResourceKind kind, u64 handleRaw, bool found, u64 backendId,
+                                            ErrorCode lookupCode,
+                                            bool (*removeFn)(void* table, u64 handleRaw, ErrorCode& outCode) noexcept,
+                                            void* tablePtr) noexcept {
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
         return operational;
     }
-    ErrorCode code = ErrorCode::Ok;
-    u64 backendId = 0;
-    if (!table.GetBackendId(handle, backendId, code)) {
-        OnDeviceError(code, ResourceKindName(kind));
+    if (!found) {
+        OnDeviceError(lookupCode, ResourceKindName(kind));
         return Result<void>::Failure(
-                MakeError(code, "destroy target handle is stale, cross-device, or invalid"));
+                MakeError(lookupCode, "destroy target handle is stale, cross-device, or invalid"));
     }
     const bool inFlight = m_lastSubmittedToken.IsValid() && m_completedValue < m_lastSubmittedToken.value;
     if (inFlight) {
         const Result<void> enqueued =
-                m_deferred.Enqueue(backendId, kind, handle.value, backendId, m_lastSubmittedToken);
+                m_deferred.Enqueue(backendId, kind, handleRaw, backendId, m_lastSubmittedToken);
         if (enqueued.IsErr()) {
             return Result<void>::Failure(
                     MakeError(enqueued.Code(), "deferred deletion queue full or invalid"));
         }
     }
-    u64 removedBackendId = 0;
-    if (!table.Remove(handle, code, removedBackendId)) {
-        OnDeviceError(code, ResourceKindName(kind));
-        return Result<void>::Failure(
-                MakeError(code, "destroy target handle became invalid"));
+    ErrorCode removeCode = ErrorCode::Ok;
+    if (!removeFn(tablePtr, handleRaw, removeCode)) {
+        OnDeviceError(removeCode, ResourceKindName(kind));
+        return Result<void>::Failure(MakeError(removeCode, "destroy target handle became invalid"));
     }
     if (inFlight) {
-        OnBackendRetire(kind, handle.value, backendId, m_lastSubmittedToken);
+        OnBackendRetire(kind, handleRaw, backendId, m_lastSubmittedToken);
     } else {
-        OnBackendDestroy(kind, handle.value, backendId);
+        OnBackendDestroy(kind, handleRaw, backendId);
     }
     return Result<void>::Success();
+}
+
+template <typename Tag, typename Record>
+Result<void> DeviceBase::BeginDestroy(ResourceTable<Tag, Record>& table, Handle<Tag> handle,
+                                      ResourceKind kind) noexcept {
+    ErrorCode code = ErrorCode::Ok;
+    u64 backendId = 0;
+    const bool found = table.GetBackendId(handle, backendId, code);
+    auto removeThunk = [](void* ptr, u64 raw, ErrorCode& outCode) noexcept -> bool {
+        u64 removedId = 0;
+        return static_cast<ResourceTable<Tag, Record>*>(ptr)->Remove(Handle<Tag>(raw), outCode, removedId);
+    };
+    return BeginDestroyCommon(kind, handle.value, found, backendId, code, removeThunk, &table);
 }
 
 bool DeviceBase::BufferReferencedByBindGroup(u64 handleRaw) const noexcept {
@@ -1712,6 +2600,17 @@ Result<u64> DeviceBase::GetFenceValue(FenceHandle fence) const {
 }
 
 Result<void> DeviceBase::WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> data) {
+#if defined(__EMSCRIPTEN__) && defined(NOVA_SHIPPING) && NOVA_SHIPPING
+    // WebGL2Device overrides WriteBuffer directly; Null/ShippingProbe devices reuse
+    // ValidateAndTrackDirectBufferWrite without pulling in CPU UploadRing::Allocate.
+    if (m_caps.backend != BackendType::Null) {
+        return Result<void>::Failure(MakeError(ErrorCode::UnsupportedPlatform, "WriteBuffer requires backend override"));
+    }
+    if (data.Size() != 0 && data.Data() == nullptr) {
+        return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "non-empty WriteBuffer span has null data"));
+    }
+    return ValidateAndTrackDirectBufferWrite(buffer, offset, data.Size());
+#else
     const Result<void> operational = EnsureOperational();
     if (operational.IsErr()) {
         return operational;
@@ -1752,8 +2651,10 @@ Result<void> DeviceBase::WriteBuffer(BufferHandle buffer, u64 offset, Span<const
     if (offset == 0 && data.Size() == record->desc.size) {
         record->contentsInvalidated = false;
     }
+    RecordCommittedBufferWrite(buffer, offset, data.Size());
     OnBufferWrite(buffer.value, offset, data.Size());
     return Result<void>::Success();
+#endif
 }
 
 Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
@@ -1921,31 +2822,29 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                 }
                 return Result<void>::Success();
             }
-            case CommandOp::SetVertexBuffer: {
-                const CommandSetVertexBufferPayload* payload = rec.TryAs<CommandSetVertexBufferPayload>();
-                if (payload == nullptr || !dev.m_buffers.IsAlive(payload->buffer, code)) {
-                    return Result<void>::Failure(
-                            MakeError(payload == nullptr ? ErrorCode::InvalidState : code,
-                                      "vertex buffer is stale or invalid", pos));
-                }
-                if (ctx.IsBufferInvalidated(payload->buffer)) {
-                    return Result<void>::Failure(
-                            MakeError(ErrorCode::InvalidState,
-                                      "cannot read vertex buffer invalidated by partial submission failure", pos));
-                }
-                return Result<void>::Success();
-            }
+            case CommandOp::SetVertexBuffer:
             case CommandOp::SetIndexBuffer: {
-                const CommandSetIndexBufferPayload* payload = rec.TryAs<CommandSetIndexBufferPayload>();
-                if (payload == nullptr || !dev.m_buffers.IsAlive(payload->buffer, code)) {
-                    return Result<void>::Failure(
-                            MakeError(payload == nullptr ? ErrorCode::InvalidState : code,
-                                      "index buffer is stale or invalid", pos));
+                BufferHandle buf{};
+                if (rec.op == CommandOp::SetVertexBuffer) {
+                    const CommandSetVertexBufferPayload* payload = rec.TryAs<CommandSetVertexBufferPayload>();
+                    if (payload == nullptr) {
+                        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "invalid SetVertexBuffer", pos));
+                    }
+                    buf = payload->buffer;
+                } else {
+                    const CommandSetIndexBufferPayload* payload = rec.TryAs<CommandSetIndexBufferPayload>();
+                    if (payload == nullptr) {
+                        return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "invalid SetIndexBuffer", pos));
+                    }
+                    buf = payload->buffer;
                 }
-                if (ctx.IsBufferInvalidated(payload->buffer)) {
+                if (!dev.m_buffers.IsAlive(buf, code)) {
+                    return Result<void>::Failure(MakeError(code, "vertex or index buffer is stale or invalid", pos));
+                }
+                if (ctx.IsBufferInvalidated(buf)) {
                     return Result<void>::Failure(
                             MakeError(ErrorCode::InvalidState,
-                                      "cannot read index buffer invalidated by partial submission failure", pos));
+                                      "cannot read buffer invalidated by partial submission failure", pos));
                 }
                 return Result<void>::Success();
             }
@@ -2014,71 +2913,16 @@ Result<void> DeviceBase::PrepareSubmission(const CommandBuffer& commandBuffer,
                     return Result<void>::Failure(
                             MakeError(ErrorCode::InvalidArgument, "CopyBufferToTexture lacks CopySrc or CopyDst usage", pos));
                 }
-                if (payload->mipLevel >= dstTex->desc.mipLevels || payload->arrayLayer >= dstTex->desc.arrayLayers) {
+                BufferTextureCopyLayout copyLayout{};
+                const Result<void> layoutRes = ValidateBufferTextureCopyLayout(
+                        dstTex->desc, payload->mipLevel, payload->arrayLayer, payload->origin, payload->extent,
+                        payload->bytesPerRow, payload->rowsPerImage, false, false, copyLayout);
+                if (layoutRes.IsErr()) {
                     return Result<void>::Failure(
-                            MakeError(ErrorCode::InvalidArgument, "CopyBufferToTexture mip or layer out of range", pos));
-                }
-                Extent3D mipExtent{};
-                if (ComputeMipExtent(dstTex->desc, payload->mipLevel, mipExtent).IsErr() ||
-                    payload->extent.width == 0 || payload->extent.height == 0 || payload->extent.depth == 0 ||
-                    payload->origin.x > mipExtent.width || payload->extent.width > mipExtent.width - payload->origin.x ||
-                    payload->origin.y > mipExtent.height || payload->extent.height > mipExtent.height - payload->origin.y ||
-                    payload->origin.z > mipExtent.depth || payload->extent.depth > mipExtent.depth - payload->origin.z) {
-                    return Result<void>::Failure(
-                            MakeError(ErrorCode::InvalidArgument, "CopyBufferToTexture region out of bounds", pos));
-                }
-                const FormatInfo fmtInfo = GetFormatInfo(dstTex->desc.format);
-                if (!fmtInfo.known || fmtInfo.blockWidth == 0 || fmtInfo.blockHeight == 0 || fmtInfo.bytesPerBlock == 0) {
-                    return Result<void>::Failure(
-                            MakeError(ErrorCode::InvalidArgument, "CopyBufferToTexture unknown destination format", pos));
-                }
-                const u64 blocksX = (static_cast<u64>(payload->extent.width) + fmtInfo.blockWidth - 1u) / fmtInfo.blockWidth;
-                const u64 blocksY = (static_cast<u64>(payload->extent.height) + fmtInfo.blockHeight - 1u) / fmtInfo.blockHeight;
-                if (blocksX > UINT64_MAX / fmtInfo.bytesPerBlock) {
-                    return Result<void>::Failure(
-                            MakeError(ErrorCode::SizeOverflow, "CopyBufferToTexture row byte size overflow", pos));
-                }
-                const u64 minRowBytes = blocksX * fmtInfo.bytesPerBlock;
-                const u64 rowStride = payload->bytesPerRow == 0 ? minRowBytes : static_cast<u64>(payload->bytesPerRow);
-                const u64 rowCount = payload->rowsPerImage == 0 ? blocksY : static_cast<u64>(payload->rowsPerImage);
-                if (rowStride < minRowBytes || rowCount < blocksY) {
-                    return Result<void>::Failure(
-                            MakeError(ErrorCode::InvalidArgument, "CopyBufferToTexture bytesPerRow or rowsPerImage too small", pos));
-                }
-                u64 requiredBytes = 0;
-                const u64 depthSlices = static_cast<u64>(payload->extent.depth);
-                if (depthSlices == 1u) {
-                    if (blocksY == 1u) {
-                        requiredBytes = minRowBytes;
-                    } else {
-                        const u64 fullRows = blocksY - 1u;
-                        if (fullRows > UINT64_MAX / rowStride || minRowBytes > UINT64_MAX - fullRows * rowStride) {
-                            return Result<void>::Failure(
-                                    MakeError(ErrorCode::SizeOverflow, "CopyBufferToTexture byte size overflow", pos));
-                        }
-                        requiredBytes = fullRows * rowStride + minRowBytes;
-                    }
-                } else {
-                    if (rowCount > UINT64_MAX / rowStride) {
-                        return Result<void>::Failure(
-                                MakeError(ErrorCode::SizeOverflow, "CopyBufferToTexture slice stride overflow", pos));
-                    }
-                    const u64 sliceStride = rowCount * rowStride;
-                    const u64 leadingSlices = depthSlices - 1u;
-                    if (leadingSlices > UINT64_MAX / sliceStride) {
-                        return Result<void>::Failure(
-                                MakeError(ErrorCode::SizeOverflow, "CopyBufferToTexture depth size overflow", pos));
-                    }
-                    const u64 lastSliceBytes =
-                            blocksY == 1u ? minRowBytes : ((blocksY - 1u) * rowStride + minRowBytes);
-                    if (lastSliceBytes > UINT64_MAX - leadingSlices * sliceStride) {
-                        return Result<void>::Failure(
-                                MakeError(ErrorCode::SizeOverflow, "CopyBufferToTexture total size overflow", pos));
-                    }
-                    requiredBytes = leadingSlices * sliceStride + lastSliceBytes;
+                            MakeError(layoutRes.Code(), "CopyBufferToTexture layout is invalid", pos));
                 }
                 if (payload->bufferOffset > srcBuf->desc.size ||
-                    requiredBytes > srcBuf->desc.size - payload->bufferOffset) {
+                    copyLayout.requiredBytes > srcBuf->desc.size - payload->bufferOffset) {
                     return Result<void>::Failure(
                             MakeError(ErrorCode::InvalidArgument, "CopyBufferToTexture source buffer range out of bounds", pos));
                 }
@@ -2227,6 +3071,190 @@ DevicePreflightHandle DeviceBase::GetPreflightHandle() noexcept {
     return handle;
 }
 
+void DeviceBase::RecordCommittedBufferWrite(BufferHandle buffer, u64 offset, u64 sizeBytes) noexcept {
+    if (sizeBytes == 0u) {
+        return;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    BufferRecord* record = m_buffers.Find(buffer, code);
+    if (record == nullptr || offset > record->desc.size || sizeBytes > record->desc.size - offset) {
+        return;
+    }
+    MergeBufferValidRange(record->writtenRanges, m_allocator, offset, sizeBytes);
+}
+
+void DeviceBase::RecordCommittedTextureWrite(TextureHandle texture, u32 mipLevel, u32 arrayLayer,
+                                             TextureAspect aspect, Origin3D origin, Extent3D extent) noexcept {
+    if (extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    TextureRecord* record = m_textures.Find(texture, code);
+    if (record == nullptr || mipLevel >= record->desc.mipLevels || arrayLayer >= record->desc.arrayLayers) {
+        return;
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(record->desc, mipLevel, mipExtent).IsErr()) {
+        return;
+    }
+    if (origin.x >= mipExtent.width || origin.y >= mipExtent.height) {
+        return;
+    }
+    const u32 x0 = origin.x;
+    const u32 y0 = origin.y;
+    const u32 maxW = mipExtent.width - origin.x;
+    const u32 maxH = mipExtent.height - origin.y;
+    const u32 x1 = x0 + (extent.width > maxW ? maxW : extent.width);
+    const u32 y1 = y0 + (extent.height > maxH ? maxH : extent.height);
+    if (x1 <= x0 || y1 <= y0) {
+        return;
+    }
+    TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+    u32 aspectCount = 0;
+    if (!ResolveDeviceAspects(record->desc.format, aspect, aspects, aspectCount)) {
+        return;
+    }
+    if (!record->writtenRegions.GetAllocator().IsValid()) {
+        record->writtenRegions = detail::PodVec<TextureWrittenRegion>(m_allocator);
+    }
+    for (u32 a = 0; a < aspectCount; ++a) {
+        bool alreadyCovered = false;
+        size_t i = 0;
+        while (i < record->writtenRegions.Size()) {
+            const TextureWrittenRegion* r = record->writtenRegions.TryGet(i);
+            if (r->mipLevel == mipLevel && r->arrayLayer == arrayLayer && r->aspect == aspects[a]) {
+                if (r->x0 <= x0 && r->y0 <= y0 && r->x1 >= x1 && r->y1 >= y1) {
+                    alreadyCovered = true;
+                    break;
+                }
+                if (x0 <= r->x0 && y0 <= r->y0 && x1 >= r->x1 && y1 >= r->y1) {
+                    if (i + 1u < record->writtenRegions.Size()) {
+                        *record->writtenRegions.TryGet(i) =
+                                *record->writtenRegions.TryGet(record->writtenRegions.Size() - 1u);
+                    }
+                    record->writtenRegions.PopBack();
+                    continue;
+                }
+            }
+            ++i;
+        }
+        if (!alreadyCovered && record->writtenRegions.Reserve(record->writtenRegions.Size() + 1u)) {
+            (void)record->writtenRegions.TryPushBack(
+                    TextureWrittenRegion{mipLevel, arrayLayer, aspects[a], x0, y0, x1, y1});
+        }
+    }
+}
+
+bool DeviceBase::IsBufferRangeWritten(BufferHandle buffer, u64 offset, u64 size) const noexcept {
+    if (!m_initialized || m_lost) {
+        return false;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const BufferRecord* record = m_buffers.Find(buffer, code);
+    if (record == nullptr || record->contentsInvalidated) {
+        return false;
+    }
+    if (size == 0u) {
+        if (offset != 0u) {
+            return false;
+        }
+        size = record->desc.size;
+    }
+    if (offset > record->desc.size || size > record->desc.size - offset) {
+        return false;
+    }
+    return IsBufferRangeCovered(record->writtenRanges, offset, size);
+}
+
+Result<void> DeviceBase::GetBufferWrittenRanges(BufferHandle buffer, Array<BufferValidRange>& outRanges) const {
+    outRanges.Clear();
+    const Result<void> initialized = EnsureInitialized();
+    if (initialized.IsErr()) {
+        return initialized;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const BufferRecord* record = m_buffers.Find(buffer, code);
+    if (record == nullptr) {
+        return Result<void>::Failure(MakeError(code, "buffer handle is stale or invalid"));
+    }
+    if (record->contentsInvalidated || record->writtenRanges.Size() == 0u) {
+        return Result<void>::Success();
+    }
+    if (!outRanges.Reserve(record->writtenRanges.Size())) {
+        return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "written ranges output allocation failed"));
+    }
+    for (size_t i = 0; i < record->writtenRanges.Size(); ++i) {
+        if (!outRanges.TryPushBack(*record->writtenRanges.TryGet(i))) {
+            return Result<void>::Failure(MakeError(ErrorCode::OutOfMemory, "written ranges output push failed"));
+        }
+    }
+    return Result<void>::Success();
+}
+
+bool DeviceBase::IsTextureRegionWritten(TextureHandle texture, u32 mipLevel, u32 arrayLayer, TextureAspect aspect,
+                                        Origin3D origin, Extent3D extent) const noexcept {
+    if (!m_initialized || m_lost || extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return false;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const TextureRecord* record = m_textures.Find(texture, code);
+    if (record == nullptr || record->contentsInvalidated || mipLevel >= record->desc.mipLevels ||
+        arrayLayer >= record->desc.arrayLayers) {
+        return false;
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(record->desc, mipLevel, mipExtent).IsErr()) {
+        return false;
+    }
+    if (origin.x > mipExtent.width || extent.width > mipExtent.width - origin.x || origin.y > mipExtent.height ||
+        extent.height > mipExtent.height - origin.y || origin.z > mipExtent.depth ||
+        extent.depth > mipExtent.depth - origin.z) {
+        return false;
+    }
+    TextureAspect aspects[2] = {TextureAspect::Color, TextureAspect::Color};
+    u32 aspectCount = 0;
+    if (!ResolveDeviceAspects(record->desc.format, aspect, aspects, aspectCount)) {
+        return false;
+    }
+    const Rect2U target{origin.x, origin.y, origin.x + extent.width, origin.y + extent.height};
+    constexpr size_t kMaxLocalRects = 256u;
+    Rect2U rects[kMaxLocalRects]{};
+    for (u32 a = 0; a < aspectCount; ++a) {
+        size_t count = 0;
+        for (size_t i = 0; i < record->writtenRegions.Size(); ++i) {
+            const TextureWrittenRegion* r = record->writtenRegions.TryGet(i);
+            if (r->mipLevel == mipLevel && r->arrayLayer == arrayLayer && r->aspect == aspects[a]) {
+                if (count < kMaxLocalRects) {
+                    rects[count++] = Rect2U{r->x0, r->y0, r->x1, r->y1};
+                }
+            }
+        }
+        if (!IsRectCoveredByUnion2D(Span<const Rect2U>(rects, count), target)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DeviceBase::IsTextureSubresourceWritten(TextureHandle texture, u32 mipLevel, u32 arrayLayer,
+                                             TextureAspect aspect) const noexcept {
+    if (!m_initialized || m_lost) {
+        return false;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const TextureRecord* record = m_textures.Find(texture, code);
+    if (record == nullptr || record->contentsInvalidated || mipLevel >= record->desc.mipLevels ||
+        arrayLayer >= record->desc.arrayLayers) {
+        return false;
+    }
+    Extent3D mipExtent{};
+    if (ComputeMipExtent(record->desc, mipLevel, mipExtent).IsErr()) {
+        return false;
+    }
+    return IsTextureRegionWritten(texture, mipLevel, arrayLayer, aspect, Origin3D{0, 0, 0},
+                                  Extent3D{mipExtent.width, mipExtent.height, 1});
+}
+
 void DeviceBase::ReleasePreflightReservation(u64 reservationId) noexcept {
     if (reservationId != 0 && m_activePreflightReservationId == reservationId) {
         m_activePreflightReservationId = 0;
@@ -2264,8 +3292,8 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
     result.epoch = m_epoch;
     result.segmentCount = static_cast<u32>(request.segments.Size());
 
-    auto failPreflight = [&](ErrorCode code, u32 segIdx, u32 passId, u32 cmdByteOff, u32 uploadIdx,
-                             ResourceKind kind, u64 handle, const char* msg) noexcept {
+    auto makePreflightFailure = [&](ErrorCode code, u32 segIdx, u32 passId, u32 cmdByteOff, u32 uploadIdx,
+                                    ResourceKind kind, u64 handle, const char* msg) noexcept {
         result.ok = false;
         result.reservationId = 0;
         result.reservedUploadBytes = 0;
@@ -2281,93 +3309,78 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
         (void)msg;
         result.firstError.message = StringView();
 #else
-        result.firstError.message = StringView(msg);
+        result.firstError.message = StringView(msg != nullptr ? msg : "");
 #endif
         return Result<FramePreflightResult>::Success(result);
     };
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_PF_FAIL(code, seg, pass, off, up, kind, h, msg) \
+    makePreflightFailure((code), (seg), (pass), (off), (up), (kind), (h), nullptr)
+#else
+#define NOVA_PF_FAIL(code, seg, pass, off, up, kind, h, msg) \
+    makePreflightFailure((code), (seg), (pass), (off), (up), (kind), (h), (msg))
+#endif
 
     // 1. Validate every planned upload before any device write.
     u64 totalUploadBytes = 0;
     for (size_t i = 0; i < request.uploads.Size(); ++i) {
         const PlannedUploadDesc& up = request.uploads[i];
         if (request.segments.Size() > 0 && up.segmentIndex >= request.segments.Size()) {
-            return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                 up.uploadIndex, up.kind, up.handleRaw, "planned upload segmentIndex out of range");
+            return NOVA_PF_FAIL(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                up.uploadIndex, up.kind, up.handleRaw, "planned upload segmentIndex out of range");
         }
         ErrorCode code = ErrorCode::Ok;
         if (up.kind == ResourceKind::Buffer) {
             const BufferRecord* buf = m_buffers.Find(BufferHandle(up.handleRaw), code);
             if (buf == nullptr) {
-                return failPreflight(code, up.segmentIndex, kInvalidIndex32, kInvalidIndex32, up.uploadIndex,
-                                     ResourceKind::Buffer, up.handleRaw, "planned upload buffer is stale or invalid");
+                return NOVA_PF_FAIL(code, up.segmentIndex, kInvalidIndex32, kInvalidIndex32, up.uploadIndex,
+                                    ResourceKind::Buffer, up.handleRaw, "planned upload buffer is stale or invalid");
             }
             if (!HasUsage(buf->desc.usage, BufferUsage::CopyDst) &&
                 !HasUsage(buf->desc.usage, BufferUsage::MapWrite)) {
-                return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                     up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
-                                     "planned upload buffer lacks CopyDst/MapWrite usage");
+                return NOVA_PF_FAIL(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                    up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
+                                    "planned upload buffer lacks CopyDst/MapWrite usage");
             }
             if (up.byteOffset > buf->desc.size || up.byteSize > buf->desc.size - up.byteOffset) {
-                return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                     up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
-                                     "planned upload byte range exceeds buffer size");
+                return NOVA_PF_FAIL(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                    up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
+                                    "planned upload byte range exceeds buffer size");
             }
             if (up.commandByteOffset == kInvalidIndex32 && up.byteSize > 0) {
                 if (up.byteSize > UINT64_MAX - totalUploadBytes) {
-                    return failPreflight(ErrorCode::OutOfCapacity, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                         up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
-                                         "planned upload total bytes overflow");
+                    return NOVA_PF_FAIL(ErrorCode::OutOfCapacity, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                        up.uploadIndex, ResourceKind::Buffer, up.handleRaw,
+                                        "planned upload total bytes overflow");
                 }
                 totalUploadBytes += up.byteSize;
             }
         } else if (up.kind == ResourceKind::Texture) {
             const TextureRecord* tex = m_textures.Find(TextureHandle(up.handleRaw), code);
             if (tex == nullptr) {
-                return failPreflight(code, up.segmentIndex, kInvalidIndex32, kInvalidIndex32, up.uploadIndex,
-                                     ResourceKind::Texture, up.handleRaw, "planned upload texture is stale or invalid");
+                return NOVA_PF_FAIL(code, up.segmentIndex, kInvalidIndex32, kInvalidIndex32, up.uploadIndex,
+                                    ResourceKind::Texture, up.handleRaw, "planned upload texture is stale or invalid");
             }
             if (!HasUsage(tex->desc.usage, TextureUsage::CopyDst)) {
-                return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                     up.uploadIndex, ResourceKind::Texture, up.handleRaw,
-                                     "planned upload texture lacks CopyDst usage");
+                return NOVA_PF_FAIL(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                    up.uploadIndex, ResourceKind::Texture, up.handleRaw,
+                                    "planned upload texture lacks CopyDst usage");
             }
-            if (up.mipLevel >= tex->desc.mipLevels || up.arrayLayer >= tex->desc.arrayLayers) {
-                return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                     up.uploadIndex, ResourceKind::Texture, up.handleRaw,
-                                     "planned upload mip or array layer out of range");
-            }
-            Extent3D mipExtent{};
-            if (ComputeMipExtent(tex->desc, up.mipLevel, mipExtent).IsErr() || up.extent.width == 0 ||
-                up.extent.height == 0 || up.extent.depth == 0 || up.origin.x > mipExtent.width ||
-                up.extent.width > mipExtent.width - up.origin.x || up.origin.y > mipExtent.height ||
-                up.extent.height > mipExtent.height - up.origin.y || up.origin.z > mipExtent.depth ||
-                up.extent.depth > mipExtent.depth - up.origin.z) {
-                return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                     up.uploadIndex, ResourceKind::Texture, up.handleRaw,
-                                     "planned texture upload region out of bounds");
-            }
-            const FormatInfo fmtInfo = GetFormatInfo(tex->desc.format);
-            if (fmtInfo.known && fmtInfo.blockWidth > 0 && fmtInfo.blockHeight > 0 && fmtInfo.bytesPerBlock > 0) {
-                const u64 blocksX = (static_cast<u64>(up.extent.width) + fmtInfo.blockWidth - 1u) / fmtInfo.blockWidth;
-                const u64 blocksY = (static_cast<u64>(up.extent.height) + fmtInfo.blockHeight - 1u) / fmtInfo.blockHeight;
-                if (blocksX > UINT64_MAX / fmtInfo.bytesPerBlock) {
-                    return failPreflight(ErrorCode::SizeOverflow, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                         up.uploadIndex, ResourceKind::Texture, up.handleRaw,
-                                         "planned texture upload row byte size overflow");
-                }
-                const u64 minRowBytes = blocksX * fmtInfo.bytesPerBlock;
-                if ((up.bytesPerRow != 0 && static_cast<u64>(up.bytesPerRow) < minRowBytes) ||
-                    (up.rowsPerImage != 0 && static_cast<u64>(up.rowsPerImage) < blocksY)) {
-                    return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                         up.uploadIndex, ResourceKind::Texture, up.handleRaw,
-                                         "planned texture upload bytesPerRow or rowsPerImage too small");
-                }
+            BufferTextureCopyLayout copyLayout{};
+            const Result<void> layoutRes = ValidateBufferTextureCopyLayout(
+                    tex->desc, up.mipLevel, up.arrayLayer, up.origin, up.extent, up.bytesPerRow, up.rowsPerImage,
+                    false, false, copyLayout);
+            if (layoutRes.IsErr()) {
+                return NOVA_PF_FAIL(layoutRes.Code(), up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                    up.uploadIndex, ResourceKind::Texture, up.handleRaw,
+                                    "planned texture upload layout invalid");
             }
         } else {
-            return failPreflight(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                 up.uploadIndex, up.kind, up.handleRaw, "unsupported planned upload resource kind");
+            return NOVA_PF_FAIL(ErrorCode::InvalidArgument, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                up.uploadIndex, up.kind, up.handleRaw, "unsupported planned upload resource kind");
         }
     }
+#if !(defined(__EMSCRIPTEN__) && defined(NOVA_SHIPPING) && NOVA_SHIPPING)
     if (m_caps.backend != BackendType::WebGL2 && totalUploadBytes != 0) {
         // Free bytes alone cannot prove that each aligned write can fit
         // contiguously. Account for wrap, in-flight gaps and earlier uploads.
@@ -2379,37 +3392,41 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
             UploadAllocation scratch{};
             if (up.byteSize > m_uploadRing.FreeBytes() ||
                 m_uploadRing.Allocate(static_cast<size_t>(up.byteSize), kDirectWriteAlignment, {}, scratch).IsErr()) {
-                return failPreflight(ErrorCode::OutOfCapacity, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
-                                     up.uploadIndex, up.kind, up.handleRaw, "planned write cannot fit in UploadRing");
+                return NOVA_PF_FAIL(ErrorCode::OutOfCapacity, up.segmentIndex, kInvalidIndex32, kInvalidIndex32,
+                                    up.uploadIndex, up.kind, up.handleRaw, "planned write cannot fit in UploadRing");
             }
         }
     }
+#else
+    (void)totalUploadBytes;
+#endif
 
     // 2. Pre-validate every segment in order before any native command or write.
     if (static_cast<u64>(request.segments.Size()) > UINT64_MAX - m_lastSubmittedValue) {
-        return failPreflight(ErrorCode::OutOfCapacity, 0u, kInvalidIndex32, kInvalidIndex32, kInvalidIndex32,
-                             ResourceKind::Buffer, 0u, "submission counter would overflow for frame segments");
+        return NOVA_PF_FAIL(ErrorCode::OutOfCapacity, 0u, kInvalidIndex32, kInvalidIndex32, kInvalidIndex32,
+                            ResourceKind::Buffer, 0u, "submission counter would overflow for frame segments");
     }
     for (size_t s = 0; s < request.segments.Size(); ++s) {
         const PlannedSegmentDesc& seg = request.segments[s];
         if (seg.commandBuffer == nullptr) {
-            return failPreflight(ErrorCode::InvalidArgument, static_cast<u32>(s), seg.logicalPassId, 0u,
-                                 kInvalidIndex32, ResourceKind::Buffer, 0u, "planned segment commandBuffer is null");
+            return NOVA_PF_FAIL(ErrorCode::InvalidArgument, static_cast<u32>(s), seg.logicalPassId, 0u,
+                                kInvalidIndex32, ResourceKind::Buffer, 0u, "planned segment commandBuffer is null");
         }
         SubmissionToken candidate{};
         FramePreflightError error{};
         const Result<void> prep = PrepareSubmission(*seg.commandBuffer, candidate, &error);
         if (prep.IsErr()) {
-            return failPreflight(prep.Code(), static_cast<u32>(s), seg.logicalPassId, error.commandByteOffset,
-                                 kInvalidIndex32, error.resourceKind, error.resourceHandle, prep.GetError().message.Data());
+            return NOVA_PF_FAIL(prep.Code(), static_cast<u32>(s), seg.logicalPassId, error.commandByteOffset,
+                                kInvalidIndex32, error.resourceKind, error.resourceHandle, prep.GetError().message.Data());
         }
     }
 
     const Result<void> backendCheck = OnBackendPreflightFrame(request);
     if (backendCheck.IsErr()) {
-        return failPreflight(backendCheck.Code(), kInvalidIndex32, kInvalidIndex32, kInvalidIndex32, kInvalidIndex32,
-                             ResourceKind::Buffer, 0u, backendCheck.GetError().message.Data());
+        return NOVA_PF_FAIL(backendCheck.Code(), kInvalidIndex32, kInvalidIndex32, kInvalidIndex32, kInvalidIndex32,
+                            ResourceKind::Buffer, 0u, backendCheck.GetError().message.Data());
     }
+#undef NOVA_PF_FAIL
 
     const u64 reservationId = ++m_nextPreflightReservationId;
     m_activePreflightReservationId = reservationId;
@@ -2417,6 +3434,50 @@ Result<FramePreflightResult> DeviceBase::PreflightFrame(const FramePreflightRequ
     result.reservationId = reservationId;
     result.reservedUploadBytes = totalUploadBytes;
     return Result<FramePreflightResult>::Success(result);
+}
+
+void DeviceBase::MarkViewCommittedWritten(TextureViewHandle view, TextureAspect aspect,
+                                          bool clearInvalidated) noexcept {
+    if (!view.IsValid()) {
+        return;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const TextureViewRecord* viewRec = m_textureViews.Find(view, code);
+    if (viewRec == nullptr) {
+        return;
+    }
+    if (clearInvalidated) {
+        ClearResourceContentsInvalidated(ResourceKind::Texture, viewRec->texture.value);
+    }
+    const TextureRecord* texRec = m_textures.Find(viewRec->texture, code);
+    if (texRec == nullptr) {
+        return;
+    }
+    for (u32 m = 0; m < viewRec->desc.range.mipLevelCount; ++m) {
+        Extent3D mipExt{};
+        const u32 mip = viewRec->desc.range.baseMipLevel + m;
+        if (ComputeMipExtent(texRec->desc, mip, mipExt).IsOk()) {
+            for (u32 l = 0; l < viewRec->desc.range.layerCount; ++l) {
+                RecordCommittedTextureWrite(viewRec->texture, mip, viewRec->desc.range.baseArrayLayer + l, aspect,
+                                            Origin3D{0, 0, 0}, Extent3D{mipExt.width, mipExt.height, 1});
+            }
+        }
+    }
+}
+
+void DeviceBase::InvalidateTextureViewTarget(TextureViewHandle view) noexcept {
+    if (!view.IsValid()) {
+        return;
+    }
+    ErrorCode code = ErrorCode::Ok;
+    const TextureViewRecord* viewRec = m_textureViews.Find(view, code);
+    if (viewRec != nullptr) {
+        TextureRecord* tex = m_textures.Find(viewRec->texture, code);
+        if (tex != nullptr) {
+            tex->contentsInvalidated = true;
+            tex->writtenRegions.Clear();
+        }
+    }
 }
 
 SubmissionToken DeviceBase::PublishSubmission(const CommandBuffer& commandBuffer,
@@ -2432,23 +3493,22 @@ SubmissionToken DeviceBase::PublishSubmission(const CommandBuffer& commandBuffer
                 for (u32 i = 0; i < payload->colorCount; ++i) {
                     const RenderPassColorAttachment& att = payload->colorAttachments[i];
                     if (att.loadOp == LoadOp::Clear && att.storeOp == StoreOp::Store) {
-                        const TextureViewRecord* viewRec = m_textureViews.Find(att.view, code);
-                        if (viewRec != nullptr) {
-                            ClearResourceContentsInvalidated(ResourceKind::Texture, viewRec->texture.value);
-                        }
+                        MarkViewCommittedWritten(att.view, TextureAspect::Color, true);
                     }
                     if (att.resolveTarget.IsValid()) {
-                        const TextureViewRecord* resRec = m_textureViews.Find(att.resolveTarget, code);
-                        if (resRec != nullptr) {
-                            ClearResourceContentsInvalidated(ResourceKind::Texture, resRec->texture.value);
-                        }
+                        MarkViewCommittedWritten(att.resolveTarget, TextureAspect::Color, true);
                     }
                 }
-                if (payload->hasDepth != 0 && payload->depthAttachment.depthLoadOp == LoadOp::Clear &&
-                    payload->depthAttachment.depthStoreOp == StoreOp::Store) {
-                    const TextureViewRecord* depthRec = m_textureViews.Find(payload->depthAttachment.view, code);
-                    if (depthRec != nullptr) {
-                        ClearResourceContentsInvalidated(ResourceKind::Texture, depthRec->texture.value);
+                if (payload->hasDepth != 0) {
+                    const bool clearDepth = payload->depthAttachment.depthLoadOp == LoadOp::Clear &&
+                                            payload->depthAttachment.depthStoreOp == StoreOp::Store;
+                    const bool clearStencil = payload->depthAttachment.stencilLoadOp == LoadOp::Clear &&
+                                              payload->depthAttachment.stencilStoreOp == StoreOp::Store;
+                    if (clearDepth) {
+                        MarkViewCommittedWritten(payload->depthAttachment.view, TextureAspect::Depth, true);
+                    }
+                    if (clearStencil) {
+                        MarkViewCommittedWritten(payload->depthAttachment.view, TextureAspect::Stencil, false);
                     }
                 }
             }
@@ -2456,20 +3516,27 @@ SubmissionToken DeviceBase::PublishSubmission(const CommandBuffer& commandBuffer
             const CommandCopyBufferToBufferPayload* payload = rec.TryAs<CommandCopyBufferToBufferPayload>();
             if (payload != nullptr) {
                 BufferRecord* dstRec = m_buffers.Find(payload->destination, code);
-                if (dstRec != nullptr && payload->destinationOffset == 0 && payload->size == dstRec->desc.size) {
-                    dstRec->contentsInvalidated = false;
+                if (dstRec != nullptr) {
+                    if (payload->destinationOffset == 0 && payload->size == dstRec->desc.size) {
+                        dstRec->contentsInvalidated = false;
+                    }
+                    RecordCommittedBufferWrite(payload->destination, payload->destinationOffset, payload->size);
                 }
             }
         } else if (rec.op == CommandOp::CopyBufferToTexture) {
             const CommandCopyBufferToTexturePayload* payload = rec.TryAs<CommandCopyBufferToTexturePayload>();
             if (payload != nullptr) {
                 TextureRecord* dstTex = m_textures.Find(payload->texture, code);
-                if (dstTex != nullptr && dstTex->desc.mipLevels == 1u && dstTex->desc.arrayLayers == 1u &&
-                    payload->origin.x == 0 && payload->origin.y == 0 && payload->origin.z == 0 &&
-                    payload->extent.width == dstTex->desc.extent.width &&
-                    payload->extent.height == dstTex->desc.extent.height &&
-                    payload->extent.depth == dstTex->desc.extent.depth) {
-                    dstTex->contentsInvalidated = false;
+                if (dstTex != nullptr) {
+                    if (dstTex->desc.mipLevels == 1u && dstTex->desc.arrayLayers == 1u && payload->origin.x == 0 &&
+                        payload->origin.y == 0 && payload->origin.z == 0 &&
+                        payload->extent.width == dstTex->desc.extent.width &&
+                        payload->extent.height == dstTex->desc.extent.height &&
+                        payload->extent.depth == dstTex->desc.extent.depth) {
+                        dstTex->contentsInvalidated = false;
+                    }
+                    RecordCommittedTextureWrite(payload->texture, payload->mipLevel, payload->arrayLayer,
+                                                TextureAspect::All, payload->origin, payload->extent);
                 }
             }
         }
@@ -2495,32 +3562,11 @@ void DeviceBase::MarkPartialExecutionFailure(const CommandBuffer& commandBuffer,
             const CommandBeginRenderPassPayload* payload = rec.TryAs<CommandBeginRenderPassPayload>();
             if (payload != nullptr) {
                 for (u32 i = 0; i < payload->colorCount; ++i) {
-                    const TextureViewRecord* viewRec = m_textureViews.Find(payload->colorAttachments[i].view, code);
-                    if (viewRec != nullptr) {
-                        TextureRecord* tex = m_textures.Find(viewRec->texture, code);
-                        if (tex != nullptr) {
-                            tex->contentsInvalidated = true;
-                        }
-                    }
-                    if (payload->colorAttachments[i].resolveTarget.IsValid()) {
-                        const TextureViewRecord* resRec =
-                                m_textureViews.Find(payload->colorAttachments[i].resolveTarget, code);
-                        if (resRec != nullptr) {
-                            TextureRecord* tex = m_textures.Find(resRec->texture, code);
-                            if (tex != nullptr) {
-                                tex->contentsInvalidated = true;
-                            }
-                        }
-                    }
+                    InvalidateTextureViewTarget(payload->colorAttachments[i].view);
+                    InvalidateTextureViewTarget(payload->colorAttachments[i].resolveTarget);
                 }
                 if (payload->hasDepth != 0 && !payload->depthAttachment.depthReadOnly) {
-                    const TextureViewRecord* depthRec = m_textureViews.Find(payload->depthAttachment.view, code);
-                    if (depthRec != nullptr) {
-                        TextureRecord* tex = m_textures.Find(depthRec->texture, code);
-                        if (tex != nullptr) {
-                            tex->contentsInvalidated = true;
-                        }
-                    }
+                    InvalidateTextureViewTarget(payload->depthAttachment.view);
                 }
             }
         } else if (rec.op == CommandOp::CopyBufferToBuffer) {
@@ -2529,6 +3575,7 @@ void DeviceBase::MarkPartialExecutionFailure(const CommandBuffer& commandBuffer,
                 BufferRecord* dst = m_buffers.Find(payload->destination, code);
                 if (dst != nullptr) {
                     dst->contentsInvalidated = true;
+                    dst->writtenRanges.Clear();
                 }
             }
         } else if (rec.op == CommandOp::CopyBufferToTexture) {
@@ -2537,6 +3584,7 @@ void DeviceBase::MarkPartialExecutionFailure(const CommandBuffer& commandBuffer,
                 TextureRecord* dst = m_textures.Find(payload->texture, code);
                 if (dst != nullptr) {
                     dst->contentsInvalidated = true;
+                    dst->writtenRegions.Clear();
                 }
             }
         }

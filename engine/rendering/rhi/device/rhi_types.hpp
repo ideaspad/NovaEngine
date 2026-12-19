@@ -2,7 +2,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
+#include "memory/allocator.hpp"
 #include "sequence/error.hpp"
 #include "sequence/fixed_array.hpp"
 #include "sequence/optional.hpp"
@@ -195,7 +197,170 @@ struct Limits {
     u32 maxComputeWorkgroupSizeZ = 0;
     u32 maxPushConstantSize = 0;
     u32 maxBindlessResources = 0;
+    // Per-stage texture unit limits and vertex/readback capability metadata.
+    // When hasPerStageTextureUnitLimits is true, 0 means the stage truly has
+    // zero texture units (never masked behind maxSampledTexturesPerShaderStage).
+    u32 maxVertexTextureImageUnits = 0;
+    u32 maxFragmentTextureImageUnits = 0;
+    u32 maxCombinedTextureImageUnits = 0;
+    u32 maxVertexBufferStride = 4096u;
+    u64 maxVertexBufferOffset = 0xFFFFFFFFull;
+    u32 readbackRowAlignment = 1u;
+    u32 readbackOffsetAlignment = 1u;
+    bool hasPerStageTextureUnitLimits = false;
+    bool supportsIntegerVertexAttributes = true;
+    bool supportsInstancedStepRate = true;
+    bool supportsVertexBufferOffset = true;
+    bool supportsAsyncReadback = false;
+    bool supportsDrawIndexedIndirect = false;
+    bool isLiveHardwareReport = false;
 };
+
+[[nodiscard]] constexpr u32 EffectiveVertexTextureUnits(const Limits& limits) noexcept {
+    return limits.hasPerStageTextureUnitLimits ? limits.maxVertexTextureImageUnits
+                                               : limits.maxSampledTexturesPerShaderStage;
+}
+
+[[nodiscard]] constexpr u32 EffectiveFragmentTextureUnits(const Limits& limits) noexcept {
+    return limits.hasPerStageTextureUnitLimits ? limits.maxFragmentTextureImageUnits
+                                               : limits.maxSampledTexturesPerShaderStage;
+}
+
+[[nodiscard]] constexpr u32 EffectiveCombinedTextureUnits(const Limits& limits) noexcept {
+    if (limits.hasPerStageTextureUnitLimits) {
+        return limits.maxCombinedTextureImageUnits;
+    }
+    const u64 doubled = static_cast<u64>(limits.maxSampledTexturesPerShaderStage) * 2u;
+    return doubled > static_cast<u64>(UINT32_MAX) ? UINT32_MAX : static_cast<u32>(doubled);
+}
+
+struct BufferValidRange {
+    u64 offset = 0;
+    u64 size = 0;
+};
+
+struct TextureStageCapabilities {
+    u32 maxVertexTextureUnits = 0;
+    u32 maxFragmentTextureUnits = 0;
+    u32 maxCombinedTextureUnits = 0;
+    bool hasPerStageLimits = false;
+};
+
+struct VertexInputCapabilities {
+    u32 maxVertexBuffers = 0;
+    u32 maxVertexAttributes = 0;
+    u32 maxVertexBufferStride = 0;
+    u64 maxVertexBufferOffset = 0;
+    bool supportsIntegerAttributes = false;
+    bool supportsInstancedStepRate = false;
+    bool supportsVertexBufferOffset = false;
+};
+
+struct SampleableFormatSupport {
+    bool rgba8Unorm = false;
+    bool rgba8UnormSrgb = false;
+    bool r8Unorm = false;
+    bool r32Float = false;
+    bool r32FloatLinearFilter = false;
+    bool rgba16Float = false;
+    bool d24UnormS8Uint = false;
+    bool d32Float = false;
+};
+
+struct ReadbackCapabilities {
+    u32 rowAlignment = 1u;
+    u32 offsetAlignment = 1u;
+    bool supportsAsyncReadback = false;
+};
+
+struct GraphicsCapabilityReport {
+    BackendType backend = BackendType::Null;
+    DeviceTier tier = DeviceTier::Tier0;
+    bool isLiveHardwareReport = false;
+    TextureStageCapabilities textureStages{};
+    VertexInputCapabilities vertexInput{};
+    SampleableFormatSupport formats{};
+    ReadbackCapabilities readback{};
+    bool supportsDrawIndexedIndirect = false;
+};
+
+struct AnalyticDualStreamRequirement {
+    u32 minVertexTextureUnits = 1u;
+    u32 minFragmentTextureUnits = 1u;
+    u32 minCombinedTextureUnits = 2u;
+    u32 minVertexBuffers = 2u;
+    u32 minVertexAttributes = 10u;
+    u32 minVertexBufferStride = 64u;
+    u64 minVertexBufferOffset = 64u;
+    bool requireIntegerVertexAttributes = true;
+    bool requireInstancedStepRate = true;
+    bool requireR32FloatSampleable = true;
+    bool requireRgba8Sampleable = true;
+};
+
+enum AnalyticDualStreamMissingBits : u32 {
+    kMissingVertexTextureUnits = 1u << 0,
+    kMissingFragmentTextureUnits = 1u << 1,
+    kMissingCombinedTextureUnits = 1u << 2,
+    kMissingVertexBuffers = 1u << 3,
+    kMissingVertexAttributes = 1u << 4,
+    kMissingVertexBufferStride = 1u << 5,
+    kMissingVertexBufferOffset = 1u << 6,
+    kMissingIntegerVertexAttributes = 1u << 7,
+    kMissingInstancedStepRate = 1u << 8,
+    kMissingR32FloatSampleable = 1u << 9,
+    kMissingRgba8Sampleable = 1u << 10,
+};
+
+struct AnalyticDualStreamCheckResult {
+    bool supported = false;
+    u32 missingMask = 0;
+};
+
+[[nodiscard]] AnalyticDualStreamCheckResult CheckAnalyticDualStreamCapabilities(
+        const GraphicsCapabilityReport& report,
+        const AnalyticDualStreamRequirement& req = AnalyticDualStreamRequirement{}) noexcept;
+
+enum class DrawDispatchKind : u8 {
+    SkipZero = 0,
+    NonInstanced = 1,
+    Instanced = 2,
+};
+
+[[nodiscard]] constexpr DrawDispatchKind SelectDrawDispatchByLayout(bool layoutHasPerInstanceSlot, u32 elementCount,
+                                                                    u32 instanceCount) noexcept {
+    if (elementCount == 0u || instanceCount == 0u) {
+        return DrawDispatchKind::SkipZero;
+    }
+    return (layoutHasPerInstanceSlot || instanceCount > 1u) ? DrawDispatchKind::Instanced
+                                                            : DrawDispatchKind::NonInstanced;
+}
+
+struct Rect2U {
+    u32 x0 = 0;
+    u32 y0 = 0;
+    u32 x1 = 0;
+    u32 y1 = 0;
+};
+
+[[nodiscard]] bool IsRectCoveredByUnion2D(Span<const Rect2U> regions, Rect2U target) noexcept;
+
+#if defined(__clang__) || defined(__GNUC__)
+#define NOVA_RHI_COLD_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NOVA_RHI_COLD_NOINLINE __declspec(noinline)
+#else
+#define NOVA_RHI_COLD_NOINLINE
+#endif
+
+[[nodiscard]] NOVA_RHI_COLD_NOINLINE Error MakeRhiShippingError(ErrorCode code, u32 position = 0) noexcept;
+
+#if defined(NOVA_SHIPPING) && NOVA_SHIPPING
+#define NOVA_RHI_MAKE_ERROR(code, domain, msg, pos) ::nova::rhi::MakeRhiShippingError((code), (pos))
+#else
+#define NOVA_RHI_MAKE_ERROR(code, domain, msg, pos) \
+    ::nova::Error{(code), ::nova::StringView(domain), ::nova::StringView(msg), (pos)}
+#endif
 
 // Explicit availability: an unsupported/unknown capability is reported as
 // Unavailable, never silently confused with a supported zero limit.
@@ -494,5 +659,87 @@ struct CommandEncoderDescriptor {
     usize arenaCapacityBytes = 64u * 1024u;
     u32 commandLimit = 4096;
 };
+
+namespace detail {
+
+class RawPodVec {
+public:
+    RawPodVec() noexcept = default;
+    explicit RawPodVec(AllocatorContext allocator) noexcept : m_allocator(allocator) {}
+
+    void Clear() noexcept { m_size = 0; }
+    void PopBack() noexcept {
+        if (m_size > 0u) {
+            --m_size;
+        }
+    }
+    void Reset(size_t elemSize, size_t alignment) noexcept;
+    [[nodiscard]] bool Reserve(size_t newCapacity, size_t elemSize, size_t alignment) noexcept;
+    [[nodiscard]] bool TryPushBack(const void* elem, size_t elemSize) noexcept;
+    [[nodiscard]] bool AssignCopy(const void* source, size_t count, size_t elemSize, size_t alignment) noexcept;
+    void MoveFrom(RawPodVec& other, size_t elemSize, size_t alignment) noexcept;
+
+    [[nodiscard]] AllocatorContext GetAllocator() const noexcept { return m_allocator; }
+    [[nodiscard]] size_t Size() const noexcept { return m_size; }
+    [[nodiscard]] size_t Capacity() const noexcept { return m_capacity; }
+    [[nodiscard]] bool IsEmpty() const noexcept { return m_size == 0u; }
+    [[nodiscard]] void* Data() noexcept { return m_data; }
+    [[nodiscard]] const void* Data() const noexcept { return m_data; }
+
+private:
+    AllocatorContext m_allocator{};
+    void* m_data = nullptr;
+    size_t m_size = 0;
+    size_t m_capacity = 0;
+};
+
+template <typename T>
+class PodVec {
+    static_assert(std::is_trivially_copyable_v<T>, "PodVec requires a trivially copyable type");
+
+public:
+    PodVec() noexcept = default;
+    explicit PodVec(AllocatorContext allocator) noexcept : m_raw(allocator) {}
+    ~PodVec() { Reset(); }
+
+    PodVec(const PodVec&) = delete;
+    PodVec& operator=(const PodVec&) = delete;
+
+    PodVec(PodVec&& other) noexcept { m_raw.MoveFrom(other.m_raw, sizeof(T), alignof(T)); }
+
+    PodVec& operator=(PodVec&& other) noexcept {
+        if (this != &other) {
+            m_raw.MoveFrom(other.m_raw, sizeof(T), alignof(T));
+        }
+        return *this;
+    }
+
+    void Clear() noexcept { m_raw.Clear(); }
+    void PopBack() noexcept { m_raw.PopBack(); }
+    void Reset() noexcept { m_raw.Reset(sizeof(T), alignof(T)); }
+    [[nodiscard]] bool Reserve(size_t newCapacity) noexcept {
+        return m_raw.Reserve(newCapacity, sizeof(T), alignof(T));
+    }
+    [[nodiscard]] bool TryPushBack(const T& value) noexcept { return m_raw.TryPushBack(&value, sizeof(T)); }
+    [[nodiscard]] bool AssignCopy(const T* source, size_t count) noexcept {
+        return m_raw.AssignCopy(source, count, sizeof(T), alignof(T));
+    }
+
+    [[nodiscard]] AllocatorContext GetAllocator() const noexcept { return m_raw.GetAllocator(); }
+    [[nodiscard]] size_t Size() const noexcept { return m_raw.Size(); }
+    [[nodiscard]] size_t Capacity() const noexcept { return m_raw.Capacity(); }
+    [[nodiscard]] bool IsEmpty() const noexcept { return m_raw.IsEmpty(); }
+    [[nodiscard]] T* Data() noexcept { return static_cast<T*>(m_raw.Data()); }
+    [[nodiscard]] const T* Data() const noexcept { return static_cast<const T*>(m_raw.Data()); }
+    [[nodiscard]] T* TryGet(size_t index) noexcept { return index < Size() ? Data() + index : nullptr; }
+    [[nodiscard]] const T* TryGet(size_t index) const noexcept { return index < Size() ? Data() + index : nullptr; }
+    [[nodiscard]] Span<T> AsSpan() noexcept { return Span<T>(Data(), Size()); }
+    [[nodiscard]] Span<const T> AsSpan() const noexcept { return Span<const T>(Data(), Size()); }
+
+private:
+    RawPodVec m_raw;
+};
+
+} // namespace detail
 
 } // namespace nova::rhi

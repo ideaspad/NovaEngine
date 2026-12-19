@@ -10,8 +10,9 @@ from typing import Any
 
 from .baker_bridge import BakerBridgeError, verify_cooked_bundle_dir
 from .crypto import ed25519_verify, sha256_hex
+from .enhanced_profile import validate_presentation_profile_manifest
 from .path_safety import PathTraversalError, safe_join
-from .prewarm_v2 import ShaderPackageError, validate_pso_prewarm_v2
+from .prewarm_v2 import ShaderPackageError, extract_project_material_bindings, validate_pso_prewarm_v2
 from .profiles import (
     DEV_ONLY_MODULES, FEATURE_PROFILES, RETIRED_PROFILES, RETIRED_TARGETS, ResolveError, resolve_feature_profile,
 )
@@ -257,6 +258,13 @@ def _validate_shader_package(
     for source, container in (("build manifest", manifest), ("bootstrap", bootstrap)):
         if canonical_json_bytes(container.get("prewarmManifest")) != canonical_json_bytes(expected):
             errors.append(f"PREWARM_ERROR: {source} prewarm summary does not match shader package")
+    expected_project_materials = extract_project_material_bindings(package)
+    if expected_project_materials or "projectShaderMaterials" in manifest or "projectShaderMaterials" in bootstrap:
+        for source, container in (("build manifest", manifest), ("bootstrap", bootstrap)):
+            if canonical_json_bytes(container.get("projectShaderMaterials")) != canonical_json_bytes(expected_project_materials):
+                errors.append(
+                    f"PREWARM_ERROR [shader_coverage]: {source} projectShaderMaterials does not match shader package"
+                )
     # Both v1 stages and v2 Metal libraries are registered once per distinct bundle.
     required = {path} | {stage["bundlePath"] for stage in package["stages"]}
     for name in sorted(required):
@@ -514,6 +522,17 @@ def validate_manifest(
             manifest, root_dir, artifact_by_path, gpu_backend, errors,
             expected_min_ios=expected_min_ios, expected_msl=expected_msl,
         )
+
+    # 7e. Optional P24 presentationProfile integrity & anti-spoofing validation
+    bootstrap_for_pres: dict[str, Any] | None = None
+    if "content/bootstrap.pak" in artifact_by_path:
+        try:
+            b_obj = json.loads(safe_join(root_dir, "content/bootstrap.pak").read_bytes(), object_pairs_hook=_unique_fields)
+            if isinstance(b_obj, dict):
+                bootstrap_for_pres = b_obj
+        except (OSError, ValueError, PathTraversalError):
+            bootstrap_for_pres = None
+    validate_presentation_profile_manifest(manifest, bootstrap_for_pres, errors)
 
     # 7e. CookedBundle verification (WP-10 / nova_baker multi-asset bundle integrity)
     cooked_meta = manifest.get("cookedBundle")
