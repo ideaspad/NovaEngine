@@ -16,7 +16,7 @@
 
 ## 1. 引擎定位与六项设计原则
 
-按 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)），现阶段集中开发离线二维核心，**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品在桌面与移动浏览器分测，Windows 同时承担宿主机离线工具链运行）。小游戏平台、鸿蒙与领域 17 自研动画不纳入当前范围。开发者可以从命令行创建项目、检查、运行、调试、验证和导出。游戏首次启动、游玩和重开不依赖外部服务。各项能力及各平台当前实现缺口以实测和 [ADR-0024](adr/0024-four-platform-delivery.md) 为准。
+按 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)），现阶段集中开发离线二维核心，**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**（Web 制品在桌面与移动浏览器分测，Windows 同时承担宿主机离线工具链运行）。小游戏平台、鸿蒙与领域 17 自研动画不纳入当前范围。开发者可以从命令行创建项目、检查、运行、调试、验证和导出。游戏首次启动、游玩和重开不依赖外部服务。ADR-0024 记录决策时的实现快照。当前各端制品、实测版本与待验项见 [R32 交接](../reports/r32-status.md)。
 
 25 个保留领域、四方工程职责、10 个排除系统及平台边界见[范围与扩展边界](architecture/EXTENSIONS.md)。当前构建和验收不要求排除系统，也不为其预装空实现。
 
@@ -52,7 +52,7 @@
 
 ### 2.1 目标环境与能力边界
 
-- **产品验收**按 [ADR-0024](adr/0024-four-platform-delivery.md) 覆盖 **Windows、Android、iOS、Web（WASM + WebGL2）** 四个正式交付与开发验证目标（其中 Web 使用同一份制品在桌面与移动真机浏览器分别验证；Windows、Android、iOS 按各自运行壳与正式导出制品分别验证）。对齐规则与输入后核对权威轨迹，任一平台的结果均不得替代其他平台的触控、字体、图形后端与实际呈现验收；当前各平台实现与工具链缺口见 [ADR-0024](adr/0024-four-platform-delivery.md) 与 [platform.md](platform.md)。
+- **产品验收**按 [ADR-0024](adr/0024-four-platform-delivery.md) 覆盖 **Windows、Android、iOS、Web（WASM + WebGL2）** 四个正式交付与开发验证目标（其中 Web 使用同一份制品在桌面与移动真机浏览器分别验证；Windows、Android、iOS 按各自运行壳与正式导出制品分别验证）。对齐规则与输入后核对权威轨迹，任一平台的结果均不得替代其他平台的触控、字体、图形后端与实际呈现验收；平台契约见 [platform.md](platform.md)，同版复核按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)执行。
 - **能力组合**。Web 动态档须在可执行依赖不变时加载新玩法，并在同一构建上验证中文交互、包体、驻留和启动时间。静态档单列。跨语言、可移除扩展、图形后端与本地 Probe 的判据见[实验矩阵](./roadmap.md)。
 - **失败与恢复分别验收**。热更失败能保持原状态、坏包拒载能保留旧内容、设备丢失能重建都是正确性要求。恢复成功只能证明恢复机制有效，不能把原操作记作成功。不同硬件档采用不同算法时记录精度、功能和输出差异。
 
@@ -244,7 +244,7 @@ GameEngine/
 ├── ci/                             # 本地隔离构建、CTest 发现核验与性能回归门禁
 ├── scripts/                        # 文档/STL/看板与门禁自检脚本
 ├── templates/                      # 跨平台游戏导出模板（Web、Windows、Android、iOS）
-├── shells/                         # Windows(windows_dx12/)、Android、iOS、Web 平台运行壳与无头壳（重建/新增进度见 ADR-0024、ADR-0026）
+├── shells/                         # windows_dx12/、android/、ios/、web/、headless/
 ├── tools/                          # 宿主机离线工具：shader_compiler/, binding_generator/, asset_baker/, project_builder/, qa_cli/
 ├── tests/                          # 引擎与工具测试、回归检查及其输入
 └── docs/                           # 架构、模块契约、ADR/RFC、测试与部署规范

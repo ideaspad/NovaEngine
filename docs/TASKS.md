@@ -2,15 +2,17 @@
 
 **未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
 
+**R32 · 2026-12-18**　[当前交接](../reports/r32-status.md) · [任务台账](../specs/r32-work.md) · [25 领域 L4 复核](../reports/r32-domains.md)。基线 `7a737b2` 加 R32 改动。工程回归 46/46，性能 14/14，G16 桌面双档各 11 项通过。N04 已核四份同源包输入，待 Mac 同版验收及独立复核。25 个领域保持 L3，发布仍为 BLOCKED。
+
 **P00–P25 二维表现**　先看[阶段与共享写者](../specs/presentation-plan.md)，再查[工作包台账](../specs/presentation-work.md)和[验收行 V00–V17](engineering/PRESENTATION_ACCEPTANCE.md)。首包 P00 冻结输入。领写前同时核对渲染台账和实际登记。
 
-[当前交接](HANDOFF.md) · [研发路线图](../specs/implementation.md) · [规格目录](../specs/README.md) · [角色与登记](engineering/COLLABORATION.md)
+[历史交接](HANDOFF.md) · [研发路线图](../specs/implementation.md) · [规格目录](../specs/README.md) · [角色与登记](engineering/COLLABORATION.md)
 
-**领到 WP、G、N 编号时从[派工台账](../specs/rendering-work.md)开始。** 先定位唯一写者、交接版本和依赖，再按下方分包与验收表执行。旧 C 组、历史任务表和看板不能用来认领这些新行。
+**领到 WP、G、N 编号时从[R32 台账](../specs/r32-work.md)开始，并核对[原派工保留范围](../specs/rendering-work.md)。** 先定位唯一写者、交接版本和依赖，再按下方分包与验收表执行。旧 C 组、历史任务表和看板不能用来认领这些新行。
 
-**二维渲染整改**　[分包与交接](../specs/rendering-plan.md)中的 G00 文档、G01 六项契约已一次交付。[渲染规格](rfc/0013-rendering-architecture.md)、[原生规格](rfc/0014-native-graphics.md)（含 [ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal 正式定案）和[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)为同一版。G02–G16 按[派工台账](../specs/rendering-work.md)推进，N00–N04 待 G16 归档并释放共享写集后启动，不增加历史任务分母。
+**二维渲染整改**　[分包与交接](../specs/rendering-plan.md)中的 G00 文档、G01 六项契约已一次交付。[渲染规格](rfc/0013-rendering-architecture.md)、[原生规格](rfc/0014-native-graphics.md)（含 [ADR-0026](adr/0026-native-graphics.md) Windows DX12 / Android GLES3+Vulkan / iOS Metal 正式定案）和[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)为同一版。G16 和 WP-14 已有 R32 工程验收，N00–N03 已有各平台开发证据。按 [R32 台账](../specs/r32-work.md)复核 N04，不增加历史任务分母。
 
-**当前 P0 精简加固与并行分包 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md)**　Wave 0（`WP-00`）已落地契约冻结与文档对齐；Phase A（`WP-01` 至 `WP-06` 六路并行止血瘦身）→ Gate A → Phase B（`WP-07` 至 `WP-14` 端到端闭环）待启动。性能超红线在实现阶段仅实测留档、不改基线阈值。
+**P0 精简加固与并行分包 [RFC-0012](rfc/0012-p0-lean-playable-web-core.md)**　Wave 0（`WP-00`）已落地契约冻结与文档对齐；Phase A（`WP-01` 至 `WP-06` 六路并行止血瘦身）→ Gate A → Phase B（`WP-07` 至 `WP-14` 端到端闭环）为原计划顺序。WP-14 已完成 R31、R32 工程回归，产品放行仍被阻塞。性能超红线在实现阶段仅实测留档、不改基线阈值。
 
 **原核心实施包 [TASK-009-08 至 11](../specs/009-industrial/tasks.md)**　按[实施顺序](../specs/implementation.md)派发 25 个领域、30 个子项。先对照[写入范围](../specs/coverage.md)及[原表末尾 C 组](../specs/009-industrial/work.md)认领。技术方案见交付列链接，命令和交接规则见[执行说明](../specs/009-industrial/plan.md)。历史任务不重开。
 

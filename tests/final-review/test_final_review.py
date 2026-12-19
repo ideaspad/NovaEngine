@@ -768,6 +768,36 @@ class AuditTests(unittest.TestCase):
             "hardware": [dict(h, status="pass", measured=1, artifact_sha256=package, **identity) for h in verify.hardware_gaps()],
             "status": "approved",
         }
+        for value in (False, True, "  ", [], {}, float("nan"), float("inf"), [None], {"x": " "}):
+            for section in ("hardware", "gates"):
+                with self.subTest(value=value, section=section):
+                    invalid = copy.deepcopy(approved_audit)
+                    invalid[section][0]["measured"] = value
+                    self.assertEqual(verify.evaluate_gates(True, invalid, "release")["exit_code"], 2)
+        for field, value in (("batch_id", "  "), ("revision", True)):
+            invalid = copy.deepcopy(approved_audit)
+            for record in (invalid, *invalid["gates"], *invalid["hardware"]):
+                record[field] = value
+            self.assertEqual(verify.evaluate_gates(True, invalid, "release")["exit_code"], 2)
+        for field in ("fail", "not_run"):
+            invalid = copy.deepcopy(approved_audit)
+            invalid["suite_inventory"]["counts"][field] = 1
+            self.assertEqual(verify.evaluate_gates(True, invalid, "release")["exit_code"], 1)
+        for mutate in (lambda d: d.update(status=True),
+                       lambda d: d.update(status="unreviewed"),
+                       lambda d: d.update(status=" approved "),
+                       lambda d: d["suite_inventory"].update(required=1),
+                       lambda d: d["suite_inventory"]["rows"][0].update(name="other"),
+                       lambda d: d["suite_inventory"]["rows"][0].update(sha256=None),
+                       lambda d: d["suite_inventory"]["rows"].append(dict(d["suite_inventory"]["rows"][0], state="fail")),
+                       lambda d: d["suite_inventory"]["counts"].update(outside_batch=1)):
+            with self.subTest(mutation=mutate):
+                invalid = copy.deepcopy(approved_audit)
+                mutate(invalid)
+                self.assertEqual(verify.evaluate_gates(True, invalid, "release")["exit_code"], 2)
+        valid = copy.deepcopy(approved_audit)
+        valid["hardware"][0]["measured"] = {"missed": 0, "times_ms": [2, 3.5]}
+        self.assertEqual(verify.evaluate_gates(True, valid, "release")["exit_code"], 0)
         for mutate in (lambda d: d.pop("status"), lambda d: d.pop("web_artifact_sha256"),
                        lambda d: d["suite_inventory"].update(tier="nightly"),
                        lambda d: d["suite_inventory"]["rows"].pop(),
@@ -1065,6 +1095,30 @@ class ArchiveTests(unittest.TestCase):
                 verify.save(out / "budget_audit.json", invalid)
                 with self.assertRaises(ValueError):
                     verify.verify_archive_readback(out)
+
+    def test_archive_checks_release_summary_against_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "batch"
+            report = self.make_archive(out)
+            gates = verify.evaluate_gates(True, report["ledger"], "release")
+            report.update(status="blocked", product_release_gate="blocked", gate_mode="release",
+                          gates=gates, exit_code=2, local_regression="pass")
+            verify.save(out / "budget_audit.json", report)
+            self.assertEqual(verify.verify_archive_readback(out)["verified"], 9)
+            for mutate in (lambda r: r.update(status="approved"),
+                           lambda r: r.update(exit_code=0),
+                           lambda r: r.update(local_regression="fail"),
+                           lambda r: r.pop("gates"),
+                           lambda r: r.pop("status"),
+                           lambda r: r["gates"].update(release_blockers=[], release_blocker_count=0),
+                           lambda r: r["ledger"].update(status="approved"),
+                           lambda r: r["gates"].update(gate_mode="engineering")):
+                with self.subTest(mutation=mutate):
+                    invalid = copy.deepcopy(report)
+                    mutate(invalid)
+                    verify.save(out / "budget_audit.json", invalid)
+                    with self.assertRaises(ValueError):
+                        verify.verify_archive_readback(out)
 
     def test_prune_unreferenced_preserves_checked_artifacts_and_passes_readback(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -123,10 +123,18 @@ class Build:
         check(status.returncode == 0, str(log) + "\n" + text[-3500:])
         return text
 
+    def archive_hashes(self):
+        if "NOVA_VENDOR_LOCK" in os.environ:
+            LOCK["check_archives"](DAS_CACHE / self.target, self.target)
+        hashes = tuple(map(LOCK["digest"], self.archives))
+        if "NOVA_VENDOR_LOCK" not in os.environ:
+            check(hashes == LOCK["HASHES"][self.target], "vendor SHA-256 mismatch")
+        return {path.name: digest for path, digest in zip(self.archives, hashes, strict=True)}
+
     def core(self):
         check(self.run("revision", "git", "rev-parse", "HEAD", cwd=DEP) == LOCK["REV"], "daScript revision mismatch")
         check(not self.run("status", "git", "status", "--porcelain", cwd=DEP), "modified vendor tree")
-        check(tuple(map(LOCK["digest"], self.archives)) == LOCK["HASHES"][self.target], "vendor SHA-256 mismatch")
+        self.libraries = self.archive_hashes()
         ver_str = self.run("compiler", self.cxx, "--version")
         check("emcc" in ver_str.lower() or "emscripten" in ver_str.lower(), "compiler version")
         emcmake = EM / "emcmake.bat" if (EM / "emcmake.bat").is_file() else "emcmake"
@@ -261,10 +269,11 @@ class Build:
         )
         check(json.loads(imports), "wasm imports empty")
 
+        check(self.archive_hashes() == self.libraries, "vendor archives changed during verification")
         return dict(
             compiler=(self.out / "compiler.log").read_text(encoding="utf-8").splitlines()[0],
             node=node,
-            libraries=dict(zip([p.name for p in self.archives], LOCK["HASHES"][self.target])),
+            libraries=self.libraries,
             binary=LOCK["digest"](self.out / "stress_hot_reload.wasm"),
             checks=int(summary_match[1]),
             digest=digest_match[1],

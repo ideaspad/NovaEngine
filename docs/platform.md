@@ -1,15 +1,15 @@
 # 全平台抽象层与宿主壳规范（Platform Abstraction Layer & Shells）
 
 > [方案评审稿](./design-review.md) · **所属总纲**：[architecture.md](./architecture.md)<br>
-> **职责边界**　向二维运行时提供窗口表面、宿主帧循环、输入、异步虚拟文件系统和字形光栅化五项接口。公共头不得引入平台 SDK，扩展能力由壳按需注册。按 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**，小游戏平台与鸿蒙当前不纳入支持范围。各平台当前代码实现与待重建缺口见 [ADR-0024](adr/0024-four-platform-delivery.md)。
+> **职责边界**　向二维运行时提供窗口表面、宿主帧循环、输入、异步虚拟文件系统和字形光栅化五项接口。公共头不得引入平台 SDK，扩展能力由壳按需注册。按 [ADR-0020](adr/0020-core-scope.md) 与 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)），**Windows、Android、iOS、Web（WASM + WebGL2）均为正式游戏交付与开发验证目标**，小游戏平台与鸿蒙当前不纳入支持范围。各端实现、实测版本与待验项见 [R32 交接](../reports/r32-status.md)。
 
 ---
 
 ## 1. 全平台核心原则与 4 条架构红线
 
-原生图形按 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §2](rfc/0014-native-graphics.md) 的图形档、ABI 与工具链锁实施：Windows Native 已确立采用 **Direct3D 12（DX12，非 Vulkan）**，Android 保留 GLES3 + Vulkan 1.1 及以上，Web 保留 WebGL2，iOS 维持 Metal 推荐路线（MoltenVK 仅作独立备选）。平台壳交付带租约的表面、尺寸、方向、安全区、代次和生命周期事件，Runtime2D 统一发起呈现。Windows 端禁止以 WARP、Vulkan、Null 或浏览器作为静默回落。缺证目标不视为可运行。
+原生图形按 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §2](rfc/0014-native-graphics.md) 的图形档、ABI 与工具链锁实施：Windows Native 已确立采用 **Direct3D 12（DX12，非 Vulkan）**，Android 按 [ADR-0028](adr/0028-android-vulkan11.md) 支持 GLES3 与 Vulkan 1.1 及以上，Web 使用 WebGL2，iOS 使用 Metal（MoltenVK 仅作独立备选）。平台壳交付带租约的表面、尺寸、方向、安全区、代次和生命周期事件，Runtime2D 统一发起呈现。Windows 端禁止以 WARP、Vulkan、Null 或浏览器作为静默回落。缺证目标不视为可运行。
 
-1. **宿主驱动**　Web 入口由 `templates/web/` 生成，Android 运行壳位于 `shells/android/`，Windows（`shells/windows_dx12/` / `templates/windows/`）与 iOS（`shells/ios/` / `templates/ios/`）按 [ADR-0024](adr/0024-four-platform-delivery.md) 与 [ADR-0026](adr/0026-native-graphics.md) 纳入正式运行壳目标（重建/新建进度单列）。壳创建资源，Runtime2D 装配服务，内核借用服务。公共契约以 [host.hpp](../engine/platform/core/host.hpp) 为准。
+1. **宿主驱动**　Web 入口由 `templates/web/` 生成，Android 运行壳位于 `shells/android/`，Windows（`shells/windows_dx12/` / `templates/windows/`）与 iOS（`shells/ios/` / `templates/ios/`）已接入各自的原生运行壳。壳创建资源，Runtime2D 装配服务，内核借用服务。公共契约以 [host.hpp](../engine/platform/core/host.hpp) 为准。
 2. **反转主循环**　浏览器使用 `requestAnimationFrame`，Android 使用 `Choreographer`，iOS 使用 `CADisplayLink`，Windows 使用原生消息/帧泵循环。宿主交付单调时间，内核独占固定步累计与裁剪。无头测试可显式步进。
 3. **异步读取**　启动清单由壳校验，运行期按需读走 `IAsyncVFS`。同步辅助读取限无头测试与离线工具，运行时未提供的能力明确返回错误。
 4. **单线程可运行**　Web 主路径不要求共享内存或工作线程。异步结果在所属线程的提交点处理，禁止阻塞等待宿主事件。
@@ -22,16 +22,16 @@
 
 按 [ADR-0024](adr/0024-four-platform-delivery.md)（取代 [ADR-0021](adr/0021-drop-native-windows.md)）：
 - **Web（WASM + WebGL2）**：正式游戏交付与开发验证目标，桌面浏览器与移动浏览器使用同一 Web 制品分开验收；Emscripten WASM `30/30` + WASM ASan/UBSan/LSan 承担 Web 端核心单测与消毒回归；
-- **Windows（Native）**：正式游戏交付与开发验证目标（同时运行离线编译与打包工具链）；历史 ADR-0021 已清理原 Win32/Vulkan 壳与字形桥，现按 [ADR-0024](adr/0024-four-platform-delivery.md)、[ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §4.1](rfc/0014-native-graphics.md) 以 **Direct3D 12（DX12）** 重建 `engine/rendering/rhi/backends/d3d12/`、`shells/windows_dx12/`、`templates/windows/`、DirectWrite/GDI 系统字形桥与原生构建门禁；
-- **Android（Native）**：正式游戏交付与开发验证目标（`shells/android/`，覆盖 GLES3 / Android Vulkan），需补齐正式 APK/AAB 编译导出、真机完整游戏运行与长稳验收；
-- **iOS（Native）**：正式游戏交付与开发验证目标，需落地 `shells/ios/`、Metal 后端、CoreText 字形桥、macOS/Xcode 构建导出与真机验收。
+- **Windows（Native）**：正式游戏交付与开发验证目标（同时运行离线编译与打包工具链）；历史 ADR-0021 已清理原 Win32/Vulkan 壳与字形桥，现按 [ADR-0024](adr/0024-four-platform-delivery.md)、[ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §4.1](rfc/0014-native-graphics.md) 以 **Direct3D 12（DX12）** 接入 `engine/rendering/rhi/backends/d3d12/`、`shells/windows_dx12/`、`templates/windows/`、DirectWrite/GDI 系统字形桥与原生构建门禁；
+- **Android（Native）**：正式游戏交付与开发验证目标（`shells/android/`，覆盖 GLES3 / Android Vulkan），逐档验收正式 APK/AAB 编译导出、真机完整游戏运行与长稳；
+- **iOS（Native）**：正式游戏交付与开发验证目标，已接入 `shells/ios/`、Metal 后端与 CoreText 字形桥，正式构建导出与真机验收须在 Mac 上完成。
 
 | 目标平台 | C++ 编译工具链 | 图形表面与后端 | 帧循环驱动 | 虚拟文件系统 (`res://`) | 字形光栅化 (`IGlyphRasterizer`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Web（正式交付与验证）** | Emscripten | Canvas 与 WebGL2 | rAF | 启动用清单与 `fetch`，按需读按 §3 接入 | Canvas 2D |
-| **Windows（正式交付与验证 · 待按 DX12 重建）** | x64 MSVC C++20、Windows SDK | Win32 `HWND` + DXGI Flip Model 与 Direct3D 12（DX12） | Win32 消息与帧循环（`QueryPerformanceCounter`） | 本地只读包与异步 VFS（按 §3 接入） | DirectWrite / GDI 系统字体桥（待重建） |
+| **Windows（正式交付与验证）** | x64 MSVC C++20、Windows SDK | Win32 `HWND` + DXGI Flip Model 与 Direct3D 12（DX12） | Win32 消息与帧循环（`QueryPerformanceCounter`） | 本地只读包与异步 VFS（按 §3 接入） | DirectWrite / GDI 系统字体桥 |
 | **Android（正式交付与验证）** | arm64-v8a NDK Clang | `ANativeWindow` 对接 GLES3/EGL 与 Vulkan 1.1 及以上，分档构建 | `NovaActivity`、`SurfaceView` 与 `Choreographer` | APK/AAB 资产经 `AAssetManager`，按需读按 §3 接入 | 平台字体桥（按实际提供能力登记） |
-| **iOS（正式交付与验证 · 待落地）** | macOS / Xcode Apple Clang、iPhoneOS arm64 | UIKit / `CAMetalLayer` 对接 Metal | `UIViewController` 与 `CADisplayLink` | App Bundle 只读资产与异步 VFS（按 §3 接入） | CoreText 平台字体桥（待落地） |
+| **iOS（正式交付与验证）** | macOS / Xcode Apple Clang、iPhoneOS arm64 | UIKit / `CAMetalLayer` 对接 Metal | `UIViewController` 与 `CADisplayLink` | App Bundle 只读资产与异步 VFS（按 §3 接入） | CoreText 平台字体桥 |
 | **Headless（核心辅助测试）** | Emscripten / Node 与原生无头 | 无表面 | 显式固定步 | 内存挂载 | 确定性度量桩单测 |
 
 ### 2.1 领域 05 · 宿主能力与正式游戏验收
@@ -39,9 +39,9 @@
 | 宿主 | 现有证据与代码状态 | 验收目标 |
 | --- | --- | --- |
 | [Web](../shells/web/evidence.md) | Chrome 验证隐藏恢复、旋转取消按压；Redmi K20 Pro MIUI 浏览器 WebGL2 12/12 通过。原 WIRE-04 专项已退役，正式包设备恢复仍须独立留证 | 桌面与移动真机浏览器（含 Chrome Android、iOS Safari）实测缩放、上下文恢复、首帧可见与中文命中 |
-| Windows Native | 历史 ADR-0021 已删除原 Win32/Vulkan 壳与字形桥，**当前待按 DX12 重建** | 重建 `shells/windows_dx12/`、Direct3D 12 后端、DXGI Flip Model 表面、DirectWrite/GDI 字形与 `windows/D3D12` 正式导出后，验证 DPI 切换、窗口缩放、失焦、`DXGI_ERROR_DEVICE_REMOVED` 重建、中文命中与 30 分钟长稳 |
-| [Android Native](../tests/android/evidence.md) | 历史 GLES3 壳在 Redmi K20 Pro 完成触控、切后台、旋转、退出，双 ABI 已构建；Vulkan [契约及链接证据](../tests/vulkan_android/evidence.md)尚缺真机交换链运行；正式导出编译待打通 | 补齐正式 APK/AAB 编译导出，在真机重测完整游戏 GLES3/Vulkan、中文触控、前后台、安全区、旋转与长稳 |
-| iOS Native | 仅保留 `tools/project_builder` 模板框架，**当前缺运行壳、图形后端与真机实测** | 落地运行壳、图形后端、字体桥与正式 IPA 导出后，在物理 iOS 真机验证触控、中文、安全区、旋转、前后台与长稳 |
+| Windows Native | ADR-0021 删除的原 Win32/Vulkan 壳已由独立 DX12 壳取代。R29 开发包验证窗口与启动 | 核验 `windows/D3D12` 正式导出、DXGI Flip Model 表面、DirectWrite/GDI 字形、DPI 切换、窗口缩放、失焦、`DXGI_ERROR_DEVICE_REMOVED` 重建、中文命中与 30 分钟长稳 |
+| [Android Native](../tests/android/evidence.md) | 早期 GLES3 壳与 [Vulkan 探针](../tests/vulkan_android/evidence.md) 单列。R29 红米实测 GLES3、Vulkan 1.1 直装与通用包，Vulkan 完成五次热恢复 | 核验正式 APK/AAB 编译导出，在真机分档重测完整游戏、中文触控、前后台、安全区、旋转与长稳 |
+| iOS Native | [iPhone 12 开发签名 IPA](../reports/ios-N03-device.md) 已验证 Metal、方向、回放、恢复及标记文本，使用的样例与 Windows 外部游戏不同 | 核验正式 IPA 导出，在物理 iOS 真机验证同版游戏触控、中文输入、安全区、旋转、前后台与长稳 |
 | [Headless](../tests/harden_pal/evidence.md) | 内存 VFS、票据取消、暂停恢复 | PAL-01 至 05 对照逐步轨迹，呈现单列 |
 
 **同机对照**　可在同一台 Android 设备先运行原生测试壳，再用浏览器运行正式 Web 包。两边采用同源核心、相同规则、资源和输入轨迹时，对照固定步状态与首次分歧。分别记录 APK 与 Web 包摘要、后端、帧间隔和内存。规则或资源尚未对齐时只报各自的专项结果。[Android Vulkan 探针](../tests/vulkan_android/evidence.md)独立记录，测试壳的 GLES3 成绩也不能证明浏览器 WebGL2 已通过。
@@ -155,9 +155,9 @@
 
 **共同交接。** 主线程发布同代完整快照，设备线程只在租约内使用表面。尺寸为零、最小化、后台或暂时无 drawable 时停取图，禁止重复推进已提交的固定步。替换时先停旧代取图，待旧代在途呈现解除占用后交还旧表面。仅表面变化时重建表面和尺寸相关资源，设备丢失按[恢复契约](architecture/FAILURE_RECOVERY.md)换代。旧回调只清理旧资源。首绘核对同 tick 完整画面后放行输入，下一次真实输入只触发一次。表面代次、设备代次、提交令牌与实际显示结果分列。
 
-- **Android Native**：沿用 [NovaActivity](../shells/android/java/com/novaengine/android/NovaActivity.java) 的 `SurfaceHolder.Callback` 与 `Choreographer.FrameCallback`。Java 持有 Activity、SurfaceView 和帧回调，JNI 校验会话后将表面变化传给原生壳。原生壳配对管理窗口引用，先让图形后端停止使用旧窗口，再释放引用。Activity 恢复但尚未取得有效表面时继续等待。测试按 §3.1 分开记录 GLES3 与 Android Vulkan 后端，正式交付须补齐完整打包导出与真机长稳。
-- **Windows Native（待按 ADR-0024 / ADR-0026 / RFC-0014 以 DX12 重建）**：需新建/重建独立 Win32 运行壳（`shells/windows_dx12/`）、Direct3D 12 后端（`engine/rendering/rhi/backends/d3d12/`）与 DXGI Flip Model 表面、DirectWrite/GDI 平台系统字形光栅化、键鼠/手柄/Per-Monitor V2 DPI/窗口失焦与 `DXGI_ERROR_DEVICE_REMOVED`/`RESET` 设备丢失恢复路径，以及 `windows/D3D12` 正式可执行包导出。
-- **iOS Native（待按 ADR-0024 / RFC-0014 落地）**　新建 UIKit / `CADisplayLink` 运行壳、安全区与触控/IME 归一化、CoreText 字体桥、Metal 图形表面与前后台恢复路径。按 [RFC-0014 §5–7](rfc/0014-native-graphics.md) 验证 NVSH v2 离线库、已签名 IPA、对应安装制品与真机结果。
+- **Android Native**：沿用 [NovaActivity](../shells/android/java/com/novaengine/android/NovaActivity.java) 的 `SurfaceHolder.Callback` 与 `Choreographer.FrameCallback`。Java 持有 Activity、SurfaceView 和帧回调，JNI 校验会话后将表面变化传给原生壳。原生壳配对管理窗口引用，先让图形后端停止使用旧窗口，再释放引用。Activity 恢复但尚未取得有效表面时继续等待。测试按 §3.1 分开记录 GLES3 与 Android Vulkan 后端，正式交付须验证完整打包导出与真机长稳。
+- **Windows Native**　按 ADR-0024 / ADR-0026 / RFC-0014 验证独立 Win32 运行壳（`shells/windows_dx12/`）、Direct3D 12 后端（`engine/rendering/rhi/backends/d3d12/`）与 DXGI Flip Model 表面、DirectWrite/GDI 平台系统字形光栅化、键鼠/手柄/Per-Monitor V2 DPI/窗口失焦与 `DXGI_ERROR_DEVICE_REMOVED`/`RESET` 设备丢失恢复路径，以及 `windows/D3D12` 正式可执行包导出。
+- **iOS Native**　按 ADR-0024 / RFC-0014 验证 UIKit / `CADisplayLink` 运行壳、安全区与触控/IME 归一化、CoreText 字体桥、Metal 图形表面与前后台恢复路径。按 [RFC-0014 §5–7](rfc/0014-native-graphics.md) 验证 NVSH v2 离线库、已签名 IPA、对应安装制品与真机结果。
 
 Android 每档分别交已签名 APK、AAB 与从该 AAB 生成的安装包。Windows（D3D12）遵循 [RFC-0014 §4.1](rfc/0014-native-graphics.md) 的硬件适配器、Feature Level 12_0+、DXGI Flip Model 与 D3D12 Debug Layer/GBV/DRED 门槛；Android Vulkan 专职复用既有 `engine/rendering/rhi/backends/vulkan/` 并遵循 [RFC-0014 §4.2](rfc/0014-native-graphics.md) 实例与设备门槛。平台工厂仅交本平台表面能力，缺项不得转用另一后端或 WARP。
 

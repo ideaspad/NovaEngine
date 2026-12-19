@@ -1516,6 +1516,7 @@ void TestG11Core() noexcept {
 }
 
 void TestG11HudReuse() noexcept {
+    const int initialFailures = g_failures;
     TestRhiFixture fx;
     CHECK("G11-HUD", fx.Init());
 
@@ -1540,18 +1541,22 @@ void TestG11HudReuse() noexcept {
         ctx, StringView("<rml><head><link type=\"text/rcss\" href=\"g11.rcss\"/></head>"
                         "<body data-model=\"g11\"><div>{{ cjk }}</div></body></rml>"), StringView("hud.rml"));
     CHECK("G11-HUD", doc.IsOk());
-    // A changing HUD counter should reuse released CPU meshes after warm-up.
+    const auto renderLabel = [&](const char* label) noexcept {
+        CHECK("G11-HUD", ui.SetFieldText(ctx, StringView("g11"), StringView("cjk"), StringView(label)).IsOk());
+        CHECK("G11-HUD", ui.UpdateContext(ctx).IsOk());
+        fx.g2d.BeginFrame();
+        CHECK("G11-HUD", ui.RenderContext(ctx, &fx.g2d).IsOk());
+        ui.NotifyFrameSubmitted({});
+        return ui.GetRenderStats();
+    };
+
     // Keep text width constant and exercise all digits before sampling live bytes.
     size_t warmBytes = 0;
     const auto beforeCounter = ui.GetRenderStats();
     for (unsigned i = 0; i < 512u; ++i) {
         char label[24]{};
         snprintf(label, sizeof(label), "Score %06u", i);
-        CHECK("G11-HUD", ui.SetFieldText(ctx, StringView("g11"), StringView("cjk"), StringView(label)).IsOk());
-        CHECK("G11-HUD", ui.UpdateContext(ctx).IsOk());
-        fx.g2d.BeginFrame();
-        CHECK("G11-HUD", ui.RenderContext(ctx, &fx.g2d).IsOk());
-        ui.NotifyFrameSubmitted({});
+        renderLabel(label);
         if (i == 255u) {
             warmBytes = fx.heap.ActiveBytes();
         }
@@ -1563,7 +1568,52 @@ void TestG11HudReuse() noexcept {
     CHECK("G11-HUD", afterCounter.submissionRejections == beforeCounter.submissionRejections);
     CHECK("G11-HUD", fx.heap.ActiveBytes() <= warmBytes);
 
+    // A longer counter should reuse a previously released large mesh. Change
+    // both labels every time so an exact cache hit cannot mask capacity growth.
+    constexpr unsigned kWarmPairs = 4u;
+    constexpr unsigned kSamplePairs = 20u;
+    size_t pairWarmBytes = 0;
+    for (unsigned i = 0; i < kWarmPairs + kSamplePairs; ++i) {
+        char label[48]{};
+        const unsigned value = 1000u + i;
+        snprintf(label, sizeof(label), "Score %06u%06u%06u", value, value, value);
+        const auto longFrame = renderLabel(label);
+        snprintf(label, sizeof(label), "Score %06u", value);
+        const auto shortFrame = renderLabel(label);
+        CHECK("G11-HUD", longFrame.verticesLastFrame > shortFrame.verticesLastFrame);
+        CHECK("G11-HUD", longFrame.indicesLastFrame > shortFrame.indicesLastFrame);
+        CHECK("G11-HUD", shortFrame.verticesLastFrame == afterCounter.verticesLastFrame);
+        if (i + 1u == kWarmPairs) {
+            pairWarmBytes = fx.heap.ActiveBytes();
+        }
+    }
+    const auto afterPairs = ui.GetRenderStats();
+    printf("G11_PAIRS warm=%zu final=%zu compiled=%u\n", pairWarmBytes, size_t(fx.heap.ActiveBytes()),
+           afterPairs.compiledGeometries - afterCounter.compiledGeometries);
+    CHECK("G11-HUD", afterPairs.compiledGeometries >=
+                         afterCounter.compiledGeometries + 2u * (kWarmPairs + kSamplePairs));
+    CHECK("G11-HUD", fx.heap.ActiveBytes() <= pairWarmBytes);
+
+    // Returning to the same two labels should exercise exact cache hits.
+    const char* hotLabels[] = {"Score 123456789012345678", "Score 987654"};
+    const auto hotLong = renderLabel(hotLabels[0]);
+    const auto hotShort = renderLabel(hotLabels[1]);
+    CHECK("G11-HUD", hotLong.verticesLastFrame > hotShort.verticesLastFrame);
+    for (const char* label : hotLabels) {
+        const auto before = ui.GetRenderStats();
+        const auto frame = renderLabel(label);
+        CHECK("G11-HUD", frame.geometryCacheHits > before.geometryCacheHits);
+        CHECK("G11-HUD", frame.compiledGeometries == before.compiledGeometries);
+        CHECK("G11-HUD", frame.verticesLastFrame != before.verticesLastFrame);
+    }
+    const auto afterHot = ui.GetRenderStats();
+    CHECK("G11-HUD", afterHot.submissionRejections == afterCounter.submissionRejections);
+    CHECK("G11-HUD", afterHot.activeGeometries == afterCounter.activeGeometries);
     ui.Shutdown();
+    if (g_failures == initialFailures) {
+        printf("PASS G11-HUD pairs=%u hits=%llu\n", kSamplePairs,
+               static_cast<unsigned long long>(afterHot.geometryCacheHits - hotShort.geometryCacheHits));
+    }
 }
 
 int main() {

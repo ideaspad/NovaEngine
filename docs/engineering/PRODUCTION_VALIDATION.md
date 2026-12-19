@@ -4,7 +4,7 @@
 
 **适用时点**　以下任务由产品验收阶段在具备外部制品后执行。当前按[核心计划](../../specs/009-industrial/plan.md)推进引擎独立复用，保留这些条件和已有缺口，不将制作游戏分派给引擎模块。
 
-按 [ADR-0020](../adr/0020-core-scope.md) 与 [ADR-0024](../adr/0024-four-platform-delivery.md)，产品验收覆盖 **Windows、Android、iOS、Web（WASM / WebGL2，桌面与移动浏览器使用同一 Web 导出包分测）** 四个正式交付与开发验证目标。小游戏宿主及渠道、鸿蒙与自研动画系统不纳入当前验收。VFX、模拟和表现时钟继续验证。历史样例结果仅覆盖原制品，尚未重建的原生平台导出与真机记录标待验。
+按 [ADR-0020](../adr/0020-core-scope.md) 与 [ADR-0024](../adr/0024-four-platform-delivery.md)，产品验收覆盖 **Windows、Android、iOS、Web（WASM / WebGL2，桌面与移动浏览器使用同一 Web 导出包分测）** 四个正式交付与开发验证目标。小游戏宿主及渠道、鸿蒙与自研动画系统不纳入当前验收。VFX、模拟和表现时钟继续验证。各端开发包与设备记录见 [R32 交接](../../reports/r32-status.md)。历史样例结果仅覆盖原制品，正式导出与同版真机记录缺项标待验。
 
 **制品准备。** 按 [ADR-0030](../adr/0030-pre-release-iteration.md) 和[同版验收](COMPATIBILITY.md)，首次发布前允许破坏式迭代。使用当前模板、引擎、宿主、插件与工具，从当前项目源全量生成绑定、重烘焙并重编。归档目标、输入、依赖锁、契约与制品摘要。无需旧工程直接导入、未重编的旧插件加载或旧包启动成功。保留历史测试、反例和失败记录，使用本代制品复测等价风险。平台与供应商版本配对仍须核验。
 
@@ -23,9 +23,9 @@
 | --- | --- |
 | 桌面浏览器（Web） | 从实际发布目录加载 Web 包，校验内容摘要。记录浏览器、GPU 和 WebGL2 能力，验证真实呈现、中文首击、资源替换、丢失上下文后的首帧与下次操作。无头浏览器回读不能证明实际呈现。 |
 | 移动浏览器（Web） | 在预登记的真机浏览器（Android/iOS）运行同一 Web 包，逐机记录系统、浏览器、GPU、DPR 和安全区。检查触屏命中、中文输入、旋转、前后台恢复、内存压力与重开。桌面仿真不能替代。 |
-| Windows Native | 正式游戏交付与开发验证目标（待按 [ADR-0024](../adr/0024-four-platform-delivery.md) 与 [ADR-0026](../adr/0026-native-graphics.md) 落地 Direct3D 12 后端、`shells/windows_dx12/`、DXGI Flip Model 表面、字形与导出）。验证正式可执行包、窗口/DPI 缩放、键鼠手柄、中文命中、设备丢失恢复与 30 分钟长稳。 |
-| Android Native | 正式 APK/AAB 编译签名导出后，在物理真机分别验证 GLES3 与 Android Vulkan、中文触控、安全区、旋转、前后台与 30 分钟长稳。按 [ADR-0028](../adr/0028-android-vulkan11.md) 用同一 Vulkan 制品分验 1.1 基础路径与具备完整能力的 1.3 增强路径，指定后端不可用时明确拒绝。按[同机对照方法](../platform.md)与移动浏览器分列留证，互不替代。 |
-| iOS Native | 正式游戏交付与开发验证目标（待按 [ADR-0024](../adr/0024-four-platform-delivery.md) 落地运行壳、图形后端、CoreText 字体桥与正式 IPA 导出）。在物理 iOS 真机验证触控、中文输入、安全区、旋转、前后台与 30 分钟长稳。 |
+| Windows Native | 正式游戏交付与开发验证目标（按 [ADR-0024](../adr/0024-four-platform-delivery.md) 与 [ADR-0026](../adr/0026-native-graphics.md) 核验 Direct3D 12 后端、`shells/windows_dx12/`、DXGI Flip Model 表面、字形与导出）。验证正式可执行包、窗口/DPI 缩放、键鼠手柄、中文命中、设备丢失恢复与 30 分钟长稳。 |
+| Android Native | 正式游戏交付与开发验证目标。逐档核验正式 APK/AAB 编译签名导出，在物理真机分别验证 GLES3 与 Android Vulkan、中文触控、安全区、旋转、前后台与 30 分钟长稳。按 [ADR-0028](../adr/0028-android-vulkan11.md) 用同一 Vulkan 制品分验 1.1 基础路径与具备完整能力的 1.3 增强路径，指定后端不可用时明确拒绝。按[同机对照方法](../platform.md)与移动浏览器分列留证，互不替代。 |
+| iOS Native | 正式游戏交付与开发验证目标（按 [ADR-0024](../adr/0024-four-platform-delivery.md) 核验运行壳、图形后端、CoreText 字体桥与正式 IPA 导出）。在物理 iOS 真机验证触控、中文输入、安全区、旋转、前后台与 30 分钟长稳。 |
 | 本地工程对照 | Node/WASM 与无头执行仅对照实际启用的状态和逻辑，不替代四平台真实图形与真机验收。 |
 
 **CHECK-01 至 04、REG-02**　按[性能预算](PERFORMANCE_BUDGET.md)逐次记录冷启，另跑至少 30 分钟长稳，保留呈现间隔、积压、内存峰值、温升与退出回收。分轮注入 WebGL2 上下文丢失、并发取消、双包末项分配失败及迟到任务。验证旧资源只释放一次、失败不污染玩法、恢复后下一次操作有效。对照原生 0、1、多工作线程逐步指纹。

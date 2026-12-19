@@ -47,6 +47,12 @@ def checked(root: Path, name: str, expected: str) -> bytes:
     return data
 
 
+def validate_activity(source: bytes):
+    require(re.search(rb"\bnative\s+int\s+attachSurface\s*\(", source) and
+            not re.search(rb"\bnative\s+\w+\s+attach\s*\(", source),
+            "expected tri-state GameActivity.attachSurface JNI contract")
+
+
 def inputs(export: Path, package: Path, backend: str, trusted_key: str):
     identity = verify_inputs(export, package, trusted_key)
     meta = load(export / "build-manifest.json")
@@ -66,6 +72,7 @@ def inputs(export: Path, package: Path, backend: str, trusted_key: str):
     require(len(shaders) == 1, "expected one built-in NVSH")
     nvsh = checked(export, shaders[0], identity["nvsh"])
     sources = {name: checked(export, name, files[name]) for name in FILES}
+    validate_activity(sources["java/com/novaengine/game/GameActivity.java"])
     require(f"def backend = '{backend}'".encode() in sources["build.gradle"] and
             build.encode() in sources["AndroidManifest.xml"], "Android template identity mismatch")
     require(digest((export / "build-manifest.json").read_bytes()) == identity["manifestSha256"],
@@ -80,7 +87,8 @@ def validate_elf(data: bytes, backend: str, dynamic: str, prewarm: bytes, nvsh: 
     expected = {"libvulkan.so"} if backend == "Vulkan" else {"libGLESv3.so", "libEGL.so"}
     drivers = needed & {"libvulkan.so", "libGLESv3.so", "libGLESv2.so", "libEGL.so"}
     require(drivers == expected and "libc++_shared.so" not in needed, "wrong native dependencies")
-    for entry in ("boot", "attach", "detach", "shutdown", "lifecycle", "frame",
+    require(b"Java_com_novaengine_game_GameActivity_attach\0" not in data, "legacy game JNI entry attach")
+    for entry in ("boot", "attachSurface", "detach", "shutdown", "lifecycle", "frame",
                   "touch", "key", "back", "editing", "text"):
         require(b"Java_com_novaengine_game_GameActivity_" + entry.encode() + b"\0" in data,
                 f"missing game JNI entry {entry}")

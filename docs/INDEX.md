@@ -2,11 +2,13 @@
 
 **未发布期**　按 [ADR-0030](adr/0030-pre-release-iteration.md) 直接修改契约并整套重建，取消前版兼容要求。[特效主规格](vfx.md) · [粒子实施拆解](../specs/vfx-plan.md) · [专项验收](engineering/VFX_ACCEPTANCE.md)。
 
+**R32 · 2026-12-18**　[当前交接](../reports/r32-status.md) · [任务台账](../specs/r32-work.md) · [25 领域 L4 复核](../reports/r32-domains.md)。基线 `7a737b2` 加 R32 改动。工程回归 46/46，性能 14/14，G16 桌面双档各 11 项通过。N04 已核四份同源包输入，待 Mac 同版验收及独立复核。25 个领域保持 L3，发布仍为 BLOCKED。
+
 ## 研发与交付入口
 
 **二维游戏表现**　[选型边界](adr/0029-presentation.md)确定 RmlUi、官方 Spine、自研特效与对照方向。[技术方案](rfc/0016-presentation.md)串联 01–12、RenderTexture、动态绘图和两项接入。按[实施计划](../specs/presentation-plan.md)查阶段，按[台账](../specs/presentation-work.md)领取 P00–P25，按[验收矩阵](engineering/PRESENTATION_ACCEPTANCE.md)复测。
 
-**二维渲染整改**　从[架构一致性](adr/0025-architecture-consistency.md)、[渲染架构](rfc/0013-rendering-architecture.md)与[原生后端](rfc/0014-native-graphics.md)了解取舍。在[派工台账](../specs/rendering-work.md)登记，按[分包表](../specs/rendering-plan.md)查范围，按[集成契约](architecture/RUNTIME_INTEGRATION.md)交接，按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)复核。
+**二维渲染整改**　从[架构一致性](adr/0025-architecture-consistency.md)、[渲染架构](rfc/0013-rendering-architecture.md)与[原生后端](rfc/0014-native-graphics.md)了解取舍。查[R32 台账](../specs/r32-work.md)与[原派工记录](../specs/rendering-work.md)，按协作规程登记，按[分包表](../specs/rendering-plan.md)查范围，按[集成契约](architecture/RUNTIME_INTEGRATION.md)交接，按[验收矩阵](engineering/RENDERING_ACCEPTANCE.md)复核。
 
 历史 C 组从 [TASK-009-08 至 11 执行说明](../specs/009-industrial/plan.md)进入。各模块“实施决定”说明技术选择，C 组执行表规定交付结果，覆盖表规定写入范围。
 
@@ -16,7 +18,7 @@
 - 从 [Runtime2D 规格](runtime-2d.md)查[正式调用链](architecture/RUNTIME_INTEGRATION.md)、[游戏职责](architecture/GAME_BOUNDARY.md)和[失败恢复](architecture/FAILURE_RECOVERY.md)。
 - 验收前核对[性能预算](engineering/PERFORMANCE_BUDGET.md)、[兼容与迁移](engineering/COMPATIBILITY.md)、[本地隔离构建与终审回读](operations/DEPLOYMENT.md)和[独立作者及设备验证](engineering/PRODUCTION_VALIDATION.md)。
 
-[项目入口与子系统目录](../README.md) · [Agent 入口](../AGENTS.md) · [当前交接](HANDOFF.md) · [任务索引](TASKS.md) · [变更记录](../CHANGELOG.md)
+[项目入口与子系统目录](../README.md) · [Agent 入口](../AGENTS.md) · [历史交接](HANDOFF.md) · [任务索引](TASKS.md) · [变更记录](../CHANGELOG.md)
 
 [Claude Code 入口](../CLAUDE.md) 和 [Cursor 规则](../.cursor/rules/nova.mdc) 只指向公共指南。若工具从父仓库启动，显式提供 GameEngine/AGENTS.md 路径。
 

@@ -140,19 +140,24 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_boot
     return true;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL Java_com_novaengine_game_GameActivity_attach(
+// Private Java contract: 0 fatal, 1 attached, 2 transient surface change.
+extern "C" JNIEXPORT jint JNICALL Java_com_novaengine_game_GameActivity_attachSurface(
     JNIEnv* env, jclass, jlong id, jobject surface, jint w, jint h, jfloat density,
     jint top, jint bottom, jint left, jint right) {
-    if (!Live(id) || !surface || w <= 0 || h <= 0 || !(density > 0)) return false;
+    if (!Live(id) || !surface || w <= 0 || h <= 0 || !(density > 0)) return 0;
     current->Detach();
     const auto insets = camera::SafeAreaInsets{static_cast<float>(top), static_cast<float>(bottom),
                                                static_cast<float>(left), static_cast<float>(right)};
-    if (!current->graphics.Open(heap.Context(), current->profile, ANativeWindow_fromSurface(env, surface), w, h)) {
+    const auto result = current->graphics.Open(heap.Context(), current->profile,
+                                               ANativeWindow_fromSurface(env, surface), w, h);
+    if (result == GameDevice::OpenResult::RetrySurface) return 2;
+    if (result != GameDevice::OpenResult::Ready) {
         __android_log_write(ANDROID_LOG_ERROR, "NovaGame", "device or swapchain unavailable");
-        return false;
+        return 0;
     }
     __android_log_print(ANDROID_LOG_INFO, "NovaGame", "swapchain %dx%d density %.2f", w, h, density);
-    return current->Start(heap.Context(), w, h, density) && Check(current->app.UpdateSurface(w, h, density, insets));
+    if (!current->Start(heap.Context(), w, h, density)) return 0;
+    return Check(current->app.UpdateSurface(w, h, density, insets)) ? 1 : 0;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_novaengine_game_GameActivity_detach(JNIEnv*, jclass, jlong id) {

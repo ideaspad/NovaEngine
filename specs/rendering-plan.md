@@ -2,13 +2,15 @@
 
 **2026-12-17 一次定稿。** G00 文档和 G01 六项接口契约均已交付。下表把同一版架构按代码归属分包，W0–W4 只标识既有父包的依赖顺序。所有模块均使用本版规格，无需重新组织 G01 或另写方案。当时 G02–G16、N00–N04 均未开始代码实施。实际写权由台账登记，本表不授予代码写权，也不代替验证记录。
 
+**R32（2026-12-18）**　基线 `7a737b2` 已包含 G02–G16 与 N00–N03 的实施成果。G16、WP-14 的既有回归和三端原生开发包各有适用版本。N04 仍需按最终源码、同一资源、种子与轨迹复核。Windows 本机负责可执行的 Windows、Android 和 Web 验证，用户在 Mac 验收 iOS 原生与 Safari。进展见[当前状态](../reports/r32-status.md)、[R32 任务台账](r32-work.md)和 [25 领域复核](../reports/r32-domains.md)。
+
 [渲染设计](../docs/rfc/0013-rendering-architecture.md) · [原生后端设计](../docs/rfc/0014-native-graphics.md) · [任务索引](../docs/TASKS.md) · [父包与原始写集](../docs/rfc/0012-p0-lean-playable-web-core.md) · [验收矩阵](../docs/engineering/RENDERING_ACCEPTANCE.md) · [交付总表](../docs/engineering/PRODUCTION_READINESS.md) · [协作规程](../docs/engineering/COLLABORATION.md)
 
 **预发布迭代。** 按 [ADR-0030](../docs/adr/0030-pre-release-iteration.md)，以下 G/N 编号与平台载荷记录保留为该轮基线。下一代按[二维表现方案](presentation-plan.md)使用[同一容器格式](../docs/architecture/SHADER_PACKAGE.md)，每个目标从源重建图形与可选 Compute 用途。格式、槽号、操作码与 ABI 可直接修改。读写端、调用方、模板及测试代理同代重编，拒绝混装。无需双读、格式迁移或旧包正向回归。设备能力分档、同代替换失败与设备恢复仍按实际平台复验。
 
 ## 接单速查
 
-**先在[派工台账](rendering-work.md)按编号核对输入与锁。** 本文 §2–4 规定接口与写入上限。台账登记实际写者、文件与状态。[验收矩阵 §1.2](../docs/engineering/RENDERING_ACCEPTANCE.md)逐行规定失败条件。父包命令、Gate A 和最终回归按 [RFC-0012 §4–5](../docs/rfc/0012-p0-lean-playable-web-core.md)执行。已归档的 C 组只读。开发者不必从历史 Evidence 或聊天记录推断设计。
+**先在 [R32 台账](r32-work.md)和[原派工台账](rendering-work.md)按编号核对输入与锁。** 本文 §2–4 规定接口与写入上限。台账登记实际写者、文件与状态。[验收矩阵 §1.2](../docs/engineering/RENDERING_ACCEPTANCE.md)逐行规定失败条件。父包命令、Gate A 和最终回归按 [RFC-0012 §4–5](../docs/rfc/0012-p0-lean-playable-web-core.md)执行。已归档的 C 组只读。开发者不必从历史 Evidence 或聊天记录推断设计。
 
 | 领取项 | 开工前直接定位 | 必须交接的边界 |
 |---|---|---|
@@ -30,7 +32,7 @@
 | FR-003-03 / TEST-003-03 · TASK-003-03 | 10 / C10-01、09 / C09-01，CHECK-01、BUD-03 | 复用 BatchFrames2D、双几何布局和真实画序。补物理通道合并与禁合并对照、透明跨批、空帧和离屏消费 |
 | [SPEC-009](009-industrial/work.md) · C22-01 至 C22-05 | 22 Runtime2D，协作 Asset、UI、相机、VFX、构建器、PAL | 从已提交快照到真实宿主，复测输入、失效、切关、重建与第一次有效呈现。专用适配器通过不能替代正式导出 |
 
-**G00 文档登记**　以 2026-12-17 当前工作区、ADR-0024 和 RFC-0012 复审稿为基线。Git 根不可用，无可声明的提交号。集成负责人独占 RFC、总纲、分包、索引和交接。分工为 filament 维护原则、ADR 和第三方，local_graph 维护 Renderer2D，local_shader 维护 RHI，web_rhi 维护 Runtime2D 与集成，shader 编写验收矩阵。仅本轮文档，无源码或设备写权。核验记录见[交接](../docs/HANDOFF.md)。
+**G00 历史文档登记**　以 2026-12-17 当时工作区、ADR-0024 和 RFC-0012 复审稿为基线。Git 根不可用，无可声明的提交号。集成负责人独占 RFC、总纲、分包、索引和交接。分工为 filament 维护原则、ADR 和第三方，local_graph 维护 Renderer2D，local_shader 维护 RHI，web_rhi 维护 Runtime2D 与集成，shader 编写验收矩阵。仅本轮文档，无源码或设备写权。核验记录见[交接](../docs/HANDOFF.md)。
 
 ## 2. G01 六项接口契约（文档已交付）
 
@@ -81,7 +83,7 @@ flowchart TD
     P & T --> Z["N04 同版复核与缺口登记"]
 ```
 
-G00、G01 仅交付文档，其余为实施计划，角色指未来主责，尚未指派个人。写集以仓库根为基准，简写 R 指 `engine/rendering/`，T 指 `tests/`。路径简写只供阅读，登记时展开到真实文件或独占目录。超出原 WP 枚举的增补范围在本文及 RFC-0012 同步列明。公共头、同一测试文件和构建入口每次只交给一位写者。统一执行 §2。每行的退出条件与[矩阵 §2](../docs/engineering/RENDERING_ACCEPTANCE.md)及父包原验收累加。
+G00、G01 交付文档，表中角色标识职责范围，实际负责人见台账。写集以仓库根为基准，简写 R 指 `engine/rendering/`，T 指 `tests/`。路径简写只供阅读，登记时展开到真实文件或独占目录。超出原 WP 枚举的增补范围在本文及 RFC-0012 同步列明。公共头、同一测试文件和构建入口每次只交给一位写者。统一执行 §2。每行的退出条件与[矩阵 §2](../docs/engineering/RENDERING_ACCEPTANCE.md)及父包原验收累加。
 
 ### 生产者和设备（父包 W0、W1）
 
@@ -128,19 +130,19 @@ G06、G08、G11 可独立开始。G09 用冻结夹具准备，G12 可提前完�
 
 ## 4. 原生平台补齐计划
 
-Web 由 G15、G16 负责。其余三端（Android、Windows、iOS）与 Web 同属正式目标（[ADR-0024](../docs/adr/0024-four-platform-delivery.md)）。下表只规划新增工作，未分配源码写权。原 RFC-0012 中 Android 支线的可选性只适用于该轮 Web 收口。原生交付仍须独立完成。[RFC-0014](../docs/rfc/0014-native-graphics.md)列出原生后端、工具链、打包与撤回。正式决策记录见 [ADR-0026](../docs/adr/0026-native-graphics.md)。
+Web 由 G15、G16 负责。其余三端（Android、Windows、iOS）与 Web 同属正式目标（[ADR-0024](../docs/adr/0024-four-platform-delivery.md)）。下表保留各项依赖和交付要求，写权以当前登记为准。原 RFC-0012 中 Android 支线的可选性只适用于该轮 Web 收口。原生交付仍须独立完成。[RFC-0014](../docs/rfc/0014-native-graphics.md)列出原生后端、工具链、打包与撤回。正式决策记录见 [ADR-0026](../docs/adr/0026-native-graphics.md)，Android Vulkan 1.1 基线与 1.3 路径按 [ADR-0028](../docs/adr/0028-android-vulkan11.md) 分验。
 
 | 编号 / 主责 | 前置、拟写范围与交付顺序 | 独立验收与失败处置 |
 |---|---|---|
 | N00 / 平台集成 | G16 本轮归档并经 WP-14 交还共享写权。平台维护人与构建器负责人登记 `CMakeLists.txt`、`ci/check_ctest.py`、`tools/project_builder/`、目标清单及共享 PAL 变更。与 G12、G15、G16 串行交接 | 先保留已有 WASM 与 NDK 基线，再加显式目标档与不支持诊断。给各端分配工具链、GPU、独立制品目录与复核人。单端失败只撤回该适配及对应导出配置 |
-| N01 / Android | N00、G07、G13。复用 WP-P1-AND 交集。`engine/platform/gles3/`、`engine/platform/vulkan_android/`、`shells/android/`、`templates/android/`。先修目标档，再接窗口、字体、资源和正式打包 | 同源工程分别导出各档签名 APK 和 AAB，核验 AAB 生成的可安装包，分别验证 GLES3 与 Android Vulkan 的材质、回读方向、窗口销毁、前后台、输入与长稳。保留机型和驱动。开发壳结果不能代替正式包 |
+| N01 / Android | N00、G07、G13。复用 WP-P1-AND 交集。`engine/platform/gles3/`、`engine/platform/vulkan_android/`、`shells/android/`、`templates/android/`。复核目标档、窗口、字体、资源和正式打包 | 同源工程分别导出各档签名 APK 和 AAB，核验 AAB 生成的可安装包，分别验证 GLES3 与 Android Vulkan 的材质、回读方向、窗口销毁、前后台、输入与长稳。保留机型和驱动。开发壳结果不能代替正式包 |
 | N02 / Windows | 采用 x64 Win32 / MSVC / Direct3D 12（DX12 / DXIL，[ADR-0026](../docs/adr/0026-native-graphics.md)）设计，实施依赖 N00、G07、G13。落地 `engine/rendering/rhi/backends/d3d12/`、DXGI Flip Model 表面、DirectWrite/GDI 平台字形、`shells/windows_dx12/`、`templates/windows/`、`tests/rhi_d3d12/` 与 `tests/asan_native/` | 可独立运行的原生游戏包（`release-2d-windows-static`，仅链接 `rhi_d3d12`，不依赖 Vulkan SDK/VMA），覆盖窗口缩放、最小化、DPI/表面替换、D3D12 Debug Layer/GBV/DRED 校验与设备丢失恢复。重用图与命令协议，不从历史清理档恢复旧 Vulkan 壳 |
-| N03 / iOS | 采用 arm64 / Xcode / Apple Clang / Metal 设计，实施依赖 N00、G07、G13。先补离线目标及后端，再建 `shells/ios/`、CoreText、静态注册、`templates/ios/` 和 Xcode 导出 | macOS/Xcode 产出已签名 IPA 并安装，iOS 真机验证纹理方向、安全区、旋转、内存压力、恢复与长稳。缺少签发或设备时保留缺口，Safari 结果单列 |
+| N03 / iOS | 采用 arm64 / Xcode / Apple Clang / Metal 设计，实施依赖 N00、G07、G13。复核已接入的离线目标、后端、 `shells/ios/`、CoreText、静态注册、`templates/ios/` 和 Xcode 导出 | macOS/Xcode 产出已签名 IPA 并安装，iOS 真机验证纹理方向、安全区、旋转、内存压力、恢复与长稳。缺少签发或设备时保留缺口，Safari 结果单列 |
 | N04 / 交付复核 | G16、N01–N03。只汇总四端同源内容、目标制品、证据与剩余风险 | 逐端复核包摘要、环境、同输入画面、冷帧、长稳、错误恢复与实际可交互帧。缺任一目标则保留该端缺口，按 [ADR-0019](../docs/adr/0019-production-gates.md) 单独作发布判断 |
 
 ### N00 的共享路径和原生独占范围
 
-N00 只读盘点可以提前进行。G16 归档后，按台账逐次领用下表路径。原写者指职责归属，实际人员需明确登记。原生子项只依赖已验证的公共接口，不等待 N04 最终验收。
+N00 复核从现有目标注册和平台构建入口开始。更改前按台账逐次领用下表路径。原写者指职责归属，实际人员需明确登记。原生子项只依赖已验证的公共接口，不等待 N04 最终验收。
 
 | 写者 | 唯一范围与交付 |
 |---|---|

@@ -29,8 +29,10 @@ import java.nio.charset.StandardCharsets;
 public final class GameActivity extends Activity implements SurfaceHolder.Callback, Choreographer.FrameCallback {
     static { System.loadLibrary("nova_android_shell"); }
     private static native boolean boot(long id, String backend, String build);
-    private static native boolean attach(long id, Surface surface, int width, int height, float density,
-                                         int top, int bottom, int left, int right);
+    private static final int ATTACHED = 1, RETRY_SURFACE = 2;
+    // Use a distinct JNI symbol so a legacy boolean attach cannot consume a retry code.
+    private static native int attachSurface(long id, Surface surface, int width, int height, float density,
+                                            int top, int bottom, int left, int right);
     private static native void detach(long id);
     private static native void shutdown(long id);
     private static native boolean lifecycle(long id, boolean paused, boolean focused);
@@ -43,7 +45,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     private long session;
     private GameView view;
-    private boolean attached, resumed, focused, keyboard, failed;
+    private boolean attached, resumed, focused, keyboard, failed, pendingSurface;
     private int retries, recoveryFrames;
     private InputConnection currentConnection;
 
@@ -76,6 +78,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             .setCancelable(false).setPositiveButton(android.R.string.ok, (dialog, which) -> finish()).show();
     }
     private void stop() {
+        pendingSurface = false;
         Choreographer.getInstance().removeFrameCallback(this);
         keyboard(false);
         if (session != 0) shutdown(session);
@@ -97,6 +100,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
         if (session == 0) return;
         if (w < 1 || h < 1) { surfaceDestroyed(holder); return; }
+        // Coalesce size changes and read the live holder just before drawing.
+        pendingSurface = true;
+        sync();
+    }
+    private void attachLatest() {
+        pendingSurface = false;
+        SurfaceHolder holder = view.getHolder();
+        Rect bounds = holder.getSurfaceFrame();
+        int w = bounds.width(), h = bounds.height();
+        if (w < 1 || h < 1 || !holder.getSurface().isValid()) { retrySurface(); return; }
         WindowInsets insets = view.getRootWindowInsets();
         // Only the overlap with this view is unsafe. The system may already have inset the content.
         int[] origin = new int[2];
@@ -109,12 +122,23 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             bottom = Math.max(0, cutout.getSafeInsetBottom() - view.getRootView().getHeight() + origin[1] + h);
             right = Math.max(0, cutout.getSafeInsetRight() - view.getRootView().getWidth() + origin[0] + w);
         }
-        attached = attach(session, holder.getSurface(), w, h, getResources().getDisplayMetrics().density,
-                          top, bottom, left, right);
+        int result = attachSurface(session, holder.getSurface(), w, h, getResources().getDisplayMetrics().density,
+                                   top, bottom, left, right);
+        attached = result == ATTACHED;
+        if (result == RETRY_SURFACE) { retrySurface(); return; }
         if (!attached) { fail(); return; }
         sync();
     }
+    private void retrySurface() {
+        recoveryFrames = 0;
+        if (++retries > 2) { fail(); return; }
+        if (attached) detach(session);
+        attached = false;
+        pendingSurface = true;
+        sync();
+    }
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        pendingSurface = false;
         if (attached) detach(session);
         attached = false;
         sync();
@@ -122,23 +146,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void sync() {
         Choreographer clock = Choreographer.getInstance();
         clock.removeFrameCallback(this);
-        if (!attached) { keyboard(false); return; }
-        if (!lifecycle(session, !resumed, focused)) { fail(); return; }
-        if (resumed && focused) clock.postFrameCallback(this);
-        else keyboard(false);
+        if (attached && !lifecycle(session, !resumed, focused)) { fail(); return; }
+        if (!attached || !resumed || !focused) keyboard(false);
+        if ((attached || pendingSurface) && resumed && focused) clock.postFrameCallback(this);
     }
     @Override public void doFrame(long time) {
-        if (!attached || !resumed || !focused) return;
+        if (session == 0 || !resumed || !focused) return;
+        if (pendingSurface) { attachLatest(); return; }
+        if (!attached) return;
         int code = frame(session, time);
-        if (code == 0) {
-            recoveryFrames = 0;
-            if (++retries > 2) { fail(); return; }
-            SurfaceHolder holder = view.getHolder();
-            surfaceDestroyed(holder);
-            Rect bounds = holder.getSurfaceFrame();
-            if (holder.getSurface().isValid()) surfaceChanged(holder, 0, bounds.width(), bounds.height());
-            return;
-        }
+        if (code == 0) { retrySurface(); return; }
         // A first present can be followed by the same failure on the next
         // image. Restore retries only after sustained successful rendering.
         if (code == 1 && retries != 0 && ++recoveryFrames >= 60) {

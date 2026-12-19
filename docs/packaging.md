@@ -23,14 +23,14 @@
 
 [构建流程](../tools/project_builder/nova_builder/pipeline.py) 对 Web 默认采用 `runtime-2d`。命令行 `--runtime-mode` 和项目 `runtimeMode` 分别校验，任一处声明 `static` 或 `full-2d` 都会以 `retired_runtime_mode` 拒载。迁移时改用 `runtime-2d`，由工程提供布局、样式与玩法资源。`release-2d-web-static` 和 `release-2d-web-source` 仍是可选的构建 Profile。历史参数 `release-2d-minigame-static`、`release-2d-minigame-source` 及 `minigame_wx`、`minigame_tt` 继续按 [ADR-0020](adr/0020-core-scope.md) 拒载。[导出模式测试](../tests/export/test_delivery_modes.py)保留退役组合的拒载检查。
 
-**图形档。** 按 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §2.1](rfc/0014-native-graphics.md) 沿用 `--target`、`--profile`，新增 `--backend`。Android 必须显式指定 `GLES3` 或 `Vulkan`，两档各自构建和签发。Web、Windows、iOS 省略时分别使用唯一后端 `WebGL2`、`D3D12`、`Metal`（Windows 传入 `Vulkan` 等非表列值必须拒绝）。目标、Profile、工程声明与后端不一致就拒绝。五档文件定位见 [Shader 制品 §1](architecture/SHADER_PACKAGE.md)。
+**图形档。** 按 [ADR-0026](adr/0026-native-graphics.md) 与 [RFC-0014 §2.1](rfc/0014-native-graphics.md) 沿用 `--target`、`--profile`，新增 `--backend`。Android 必须显式指定 `GLES3` 或 `Vulkan`，两档各自构建和签发。按 [ADR-0028](adr/0028-android-vulkan11.md)，Vulkan 同一制品应覆盖 1.1 基础路径与具备完整能力的 1.3 增强路径，两条路径分别实测。Web、Windows、iOS 省略时分别使用唯一后端 `WebGL2`、`D3D12`、`Metal`（Windows 传入 `Vulkan` 等非表列值必须拒绝）。目标、Profile、工程声明与后端不一致就拒绝。五档文件定位见 [Shader 制品 §1](architecture/SHADER_PACKAGE.md)。
 
 ### 1.1 原生静态候选
 
 用 `nova_build.py export` 指定 `--project`、`--out`、`--target`、`--backend`、`--profile`、`--runtime-mode runtime-2d` 和独立的新目录 `--native-package-dir`。Windows 选 `release-2d-windows-static`，Android 与 iOS 选 `release-2d-mobile`。以 `--signing-key` 引用受控签名文件。清单中的 `nativePackageSha256` 绑定生成件索引。编译器、生成源码、原始备份和私钥均不得随游戏分发。
 
 - [原生候选构建器](../tools/project_builder/build_native.py) 支持 Windows 和 Android。传入 `--package` 指向导出目录，复用 `--native-package-dir`，以 `--trusted-public-key` 指定独立信任的 Ed25519 公钥十六进制，指定 `--dascript`、`--rmlui` 和全新仓外 `--output`。Windows 在 MSVC x64 开发环境中运行。Android 还需 `--ndk`，Vulkan 另需 `--vma` 指向头文件目录。`--check-only` 只校验输入。构建成功的 `native_build.json` 记录架构核验后的二进制摘要。
-- iOS 的预热清单与 NVSH v2 使用同一最低系统版本和 MSL 版本。缺 iPhoneOS 工具链或版本不符时拒绝设备库。按 [RFC-0014](rfc/0014-native-graphics.md) 在 Mac 上继续签发与验证。
+- iOS 的预热清单与 NVSH v2 使用同一最低系统版本和 MSL 版本。缺 iPhoneOS 工具链或版本不符时拒绝设备库。按 [RFC-0014](rfc/0014-native-graphics.md) 和 [iOS 运行壳说明](../shells/ios/README.md) 在 Mac 上签发与验证。
 - 受控导出另以 `--toolchain-lock`、`--toolchain-sha256`、`--toolchain-inventory` 传入已复核的工具链锁、批准摘要和实装清单。缺锁的开发候选保留 `unlocked_candidate` 标记。即使内容验签通过，仍需独立核验编译环境、平台签发、真机运行及发布条件。
 
 生成目录与项目源码分开维护。模板定制通过 `--overlay` 指向允许覆盖的文件，手工修改应保留在源工程中，成功发布时交付目录会被替换。
@@ -150,7 +150,7 @@ python -B tools/project_builder/nova_build.py validate --manifest ./dist/web-pla
 
 | 目标 | 工程与发行产物 | 必做门禁（由版本化 `PlatformPolicy` 驱动，不写死易变商店数字） |
 | :--- | :--- | :--- |
-| **Windows（正式交付）** | 原生 x64 可执行程序、运行库、静态脚本、NVSH v1 DXIL 包、内容包与签名清单 | 工具链锁（MSVC/WinSDK/DXC/`dxil.dll`）、PE 导入表与无 SDK 环境启动、签名与 PDB 调试符号分离、D3D12 Debug Layer/GBV 校验与实机实测（待按 ADR-0024 / ADR-0026 / RFC-0014 重建） |
+| **Windows（正式交付）** | 原生 x64 可执行程序、运行库、静态脚本、NVSH v1 DXIL 包、内容包与签名清单 | 工具链锁（MSVC/WinSDK/DXC/`dxil.dll`）、PE 导入表与无 SDK 环境启动、签名与 PDB 调试符号分离、D3D12 Debug Layer/GBV 校验与实机实测。已有 [Windows 运行壳](../shells/windows_dx12/CMakeLists.txt)，系统签发和 GPU 调试证据单列 |
 | **Android（正式交付）** | Gradle Wrapper、JNI ABI、签名 AAB/APK 及由 AAB 生成的安装包 | `min/target SDK`、ABI、权限声明、签名、GLES3/Vulkan 分档、前后台生命周期、真机实测 |
 | **iOS（正式交付）** | Xcode 工程 / Archive / 已签名 IPA | Provisioning、Entitlements、隐私声明、代码签名、严格禁 JIT、NVSH v2 Metal 库、真机实测 |
 | **Web（正式交付）** | HTML / JS / WASM / 压缩资产 Manifest | HTTPS、Cache/CORS/MIME、多线程时的 COOP/COEP、桌面与移动浏览器同包分测 |
@@ -282,7 +282,7 @@ public:
 
 [Godot Web 工作流](https://github.com/godotengine/godot/blob/4.5-stable/.github/workflows/web_builds.yml#L17-L36) 区分构建配置。Nova 的构建、验证、发布记录应核对相同的制品摘要和实际启用模块。仅清单、仅编译、专项执行和全量执行分别登记。
 
-- **CI 矩阵**　按 [ADR-0024](adr/0024-four-platform-delivery.md) 覆盖 Windows、Android、iOS、Web（桌面与移动浏览器共用同一 Web 制品分测）四个正式交付与开发验证目标。当前已落地的自动化工程门禁为 Emscripten WASM `30/30` CTest、Chrome WebGL2 与 Android NDK 基础验证；Windows 与 iOS 正式编译导出及真机/设备矩阵补齐前，对应平台均须诚实标记缺证，不得互相替代。
+- **CI 矩阵**　按 [ADR-0024](adr/0024-four-platform-delivery.md) 覆盖 Windows、Android、iOS、Web（桌面与移动浏览器共用同一 Web 制品分测）四个正式交付与开发验证目标。Emscripten WASM CTest、Chrome WebGL2 与 Android NDK 工程回归按批次留证。Windows D3D12 已有开发包实测，iOS Metal 已有 [iPhone 12 开发签名 IPA 复验](../reports/ios-N03-device.md)。N04 逐端比对同版引擎、游戏输入、制品和设备证据，缺少的正式工具链锁、发行签发或设备测试逐项标为待验。各批次范围见 [R32 交接](../reports/r32-status.md)。
 - **合规产物清单**：每次正式构建输出 **SBOM**、第三方开源与字体/商业库许可声明（如 Spine 商业许可提示）、`BuildId`、`build-manifest.json`、私有调试符号、测试报告与体积 Diff，并执行漏洞、密钥泄露与禁用 API 扫描及人工合规签核。
 - **GA 核心准入门槛**（按目标与已声明功能适用，裁除的功能须用制品证明不存在，未实现的必需项不可标为不适用）：
   - 纯 2D 静态 Profile 经符号表验证零编译器、零 DebugDraw、零 `AI Probe` 残留；

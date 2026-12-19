@@ -23,8 +23,9 @@ public:
     void Recover() noexcept override {}
 
     // Takes ownership of one ANativeWindow reference, including on failure.
-    [[nodiscard]] bool Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
-                            ANativeWindow* acquired, uint32_t width, uint32_t height) noexcept;
+    enum class OpenResult { Failed, Ready, RetrySurface };
+    [[nodiscard]] OpenResult Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
+                                  ANativeWindow* acquired, uint32_t width, uint32_t height) noexcept;
     void Close() noexcept;
 
 #if defined(NOVA_ANDROID_VULKAN)

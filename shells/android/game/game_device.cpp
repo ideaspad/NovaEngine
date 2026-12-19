@@ -3,6 +3,7 @@
 #include <android/log.h>
 #if defined(NOVA_ANDROID_VULKAN)
 #include "android_vulkan_surface.hpp"
+#include <vulkan/vulkan_core.h>
 #endif
 
 namespace nova::android_game {
@@ -43,14 +44,25 @@ bool Report(const Error& error) noexcept {
     return false;
 }
 
-bool GameDevice::Open(AllocatorContext allocator, rhi::GraphicsProfile profile, ANativeWindow* acquired,
-                      uint32_t width, uint32_t height) noexcept {
+static GameDevice::OpenResult OpenFailure(const Error& error) noexcept {
+    Report(error);
+    if (error.code == ErrorCode::SurfaceLost) return GameDevice::OpenResult::RetrySurface;
+#if defined(NOVA_ANDROID_VULKAN)
+    // Vulkan Status preserves VkResult in position. Other InvalidState errors are fatal.
+    if (error.code == ErrorCode::InvalidState && error.position == static_cast<uint32_t>(VK_ERROR_OUT_OF_DATE_KHR))
+        return GameDevice::OpenResult::RetrySurface;
+#endif
+    return GameDevice::OpenResult::Failed;
+}
+
+GameDevice::OpenResult GameDevice::Open(AllocatorContext allocator, rhi::GraphicsProfile profile,
+                                        ANativeWindow* acquired, uint32_t width, uint32_t height) noexcept {
     Close();
     window = acquired;
     extent = {width, height};
     if (!window || width == 0 || height == 0) {
         Close();
-        return false;
+        return OpenResult::RetrySurface;
     }
     rhi::DeviceDesc request{};
 #if defined(NOVA_ANDROID_VULKAN)
@@ -75,18 +87,19 @@ bool GameDevice::Open(AllocatorContext allocator, rhi::GraphicsProfile profile, 
     LogVulkanStartup(diagnostics, created.IsOk());
 #endif
     if (created.IsErr()) {
+        const auto failure = OpenFailure(created.GetError());
         Close();
-        return Report(created.GetError());
+        return failure;
     }
     device = std::move(created.Value());
     const auto result = device->CreateSwapchain({"NovaGame", this, width, height, 3, PreferredFormat(), true});
     if (result.IsErr()) {
-        Report(result.GetError());
+        const auto failure = OpenFailure(result.GetError());
         Close();
-        return false;
+        return failure;
     }
     chain = result.Value();
-    return true;
+    return OpenResult::Ready;
 }
 
 void GameDevice::Close() noexcept {

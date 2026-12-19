@@ -355,6 +355,8 @@ def main() -> int:
     for unit in EXPECTED_UNITS:
         require(f"PASS {unit} " in test_out, f"{abi}: missing pass line for {unit}")
     require("PASS G11-CORE " in test_out, f"{abi}: missing pass line for G11-CORE")
+    require(re.search(r"^PASS G11-HUD pairs=[1-9]\d* hits=[1-9]\d*$", test_out, re.M) is not None,
+            f"{abi}: missing G11-HUD alternating labels and cache hit evidence")
     require("NOVA_UI_TESTS passed_units=18/18 failures=0" in test_out, f"{abi}: test summary mismatch")
     require("C15_STACK bytes=65536" in test_out, "expected default 64 KiB Emscripten stack")
     summarize_costs(test_out, out_dir)

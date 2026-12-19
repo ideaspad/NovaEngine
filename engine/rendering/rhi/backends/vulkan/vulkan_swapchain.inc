@@ -123,7 +123,7 @@ Result<void> VulkanDevice::Impl::MakeChain(Chain& c, Format format, u32 desired,
     if (!size.width || !size.height || c.extent.width != size.width || c.extent.height != size.height ||
         size.width < caps.minImageExtent.width || size.height < caps.minImageExtent.height ||
         size.width > caps.maxImageExtent.width || size.height > caps.maxImageExtent.height) {
-        return Fail("surface extent changed");
+        return Fail("surface extent changed", ErrorCode::SurfaceLost);
     }
     ci.surface = nativeSurface;
     ci.minImageCount = desired < caps.minImageCount ? caps.minImageCount : desired;

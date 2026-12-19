@@ -59,6 +59,23 @@ class AndroidGamePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "arm64"):
             game.validate_elf(elf, "Vulkan", "", b"", b"")
 
+    def test_reject_legacy_attach_and_wrong_suffix(self):
+        elf = bytearray(64)
+        elf[:6] = b"\x7fELF\x02\x01"
+        elf[16:20] = b"\x03\x00\xb7\x00"
+        for name in "boot detach shutdown lifecycle frame touch key back editing text".split():
+            elf.extend(b"Java_com_novaengine_game_GameActivity_" + name.encode() + b"\0")
+        def validate(symbol):
+            data = elf + b"Java_com_novaengine_game_GameActivity_" + symbol + b"\0"
+            return game.validate_elf(data, "Vulkan", "Shared library: [libvulkan.so]", b"", b"")
+        self.assertEqual(validate(b"attachSurface"), ["libvulkan.so"])
+        for symbol in (b"attach", b"attachSurfaceLegacy", b"attachSurface\0Java_com_novaengine_game_GameActivity_attach"):
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(ValueError, "JNI"):
+                validate(symbol)
+        for source in (b"native boolean attach(", b"native boolean attachSurface(", b"native int attachSurface2("):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "JNI"):
+                game.validate_activity(source)
+
     def test_bad_digest_and_traversal(self):
         (self.root / "input").write_bytes(b"abc")
         with self.assertRaisesRegex(ValueError, "mismatch"):
@@ -72,6 +89,7 @@ class AndroidGamePackageTests(unittest.TestCase):
         self.assertEqual(set(meta["requiredFiles"]), set(game.FILES))
         self.assertEqual(meta["supportedAbis"], ["arm64-v8a"])
         java = (base / "GameActivity.java.tmpl").read_text(encoding="utf-8")
+        game.validate_activity(java.encode())
         cpp = (ROOT / "shells/android/game/game_bridge.cpp").read_text(encoding="utf-8")
         self.assertEqual(set(re.findall(r"static native \w+ (\w+)\(", java)),
                          set(re.findall(r"Java_com_novaengine_game_GameActivity_(\w+)\(", cpp)))

@@ -13,6 +13,11 @@ DRIVER = ROOT / "tests/wasm_budget_2d/chrome_verify.mjs"
 TIERS = ("tier_a", "tier_b")
 EARLY = {"startup", "first"}
 RENDER = "await new Promise((resolve, reject) => requestAnimationFrame(() => { try { resolve(b.render()); } catch (e) { reject(e); } }))"
+FRAME_HELPER = """const renderFrame = () => new Promise((resolve, reject) => {
+            requestAnimationFrame(() => {
+              try { resolve(b.render()); } catch (e) { reject(e); }
+            });
+          });"""
 PROBE = """await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
           throw new Error("PROBE " + JSON.stringify(b.shutdown()));
           """
@@ -21,19 +26,35 @@ PROBE = """await new Promise(requestAnimationFrame); await new Promise(requestAn
 def variants(source):
     """Refuse changed timing or ambiguous insertion points before writing any files."""
     flag = "'--enable-webgl',"
-    renders = [f"const {name}Snap = b.render();" for name in ("init", "mid", "ctrlEnd", "restart", "ruleB")]
+    scheduled = "renderFrame" in source or "const warm =" in source
+    draw = "await renderFrame()" if scheduled else "b.render()"
+    names = ["initSnap", "midSnap", "ctrlEndSnap", "restartSnap", "ruleBSnap"]
+    if scheduled:
+        names.append("warm")
+    renders = [f"const {name} = {draw};" for name in names]
     read = "const initRb = await b.readbackRgba();"
     shut = "const shut = b.shutdown();"
     anchors = [flag, renders[0], read, *renders[1:], shut]
     lines = [line.strip() for line in source.splitlines()]
     positions = [source.find(a) for a in anchors]
     if (any(source.count(a) != 1 or lines.count(a) != 1 for a in anchors) or positions != sorted(positions)
-            or source.count("b.render(") != len(renders) or source.count("b.shutdown(") != 1
-            or "--use-angle" in source or "--use-gl=" in source):
+            or source.count("b.render(") != (1 if scheduled else len(renders)) or source.count("b.shutdown(") != 1
+            or "--use-angle" in source or "--use-gl=" in source or "--enable-unsafe-swiftshader" in source):
         raise ValueError("unexpected Chrome driver anchors or renderer flags")
-    original = source.replace(flag, flag + " '--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader',")
-    raf = original.replace("b.render()", RENDER)
-    before_render = renders[0].replace("b.render()", RENDER)
+    base = source.replace(flag, flag + " '--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader',")
+    if scheduled:
+        if (source.count(FRAME_HELPER) != 1 or source.index(FRAME_HELPER) > positions[1]
+                or source.count("renderFrame") != len(renders) + 1 or source.count("requestAnimationFrame") != 1):
+            raise ValueError("unexpected Chrome frame helper or extra frame scheduling")
+        # Keep the current driver unchanged for RAF, including its C10 warm draw.
+        # The original label always denotes the synchronous control.
+        raf = base
+        original = base.replace(FRAME_HELPER, "").replace(draw, "b.render()")
+        before_render = renders[0]
+    else:
+        original = base
+        raf = original.replace(draw, RENDER)
+        before_render = renders[0].replace(draw, RENDER)
     return {
         "original": original,
         "raf": raf,

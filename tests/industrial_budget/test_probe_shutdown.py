@@ -40,19 +40,34 @@ class ShutdownProbeTests(unittest.TestCase):
         self.assertEqual(set(scripts), {"original", "raf", "first", "startup", "delayed"})
         for label, src in scripts.items():
             self.assertEqual(src.count("--use-angle=swiftshader"), 1)
-            self.assertEqual(src.count("b.render()"), 5)
-            self.assertEqual(src.count("resolve(b.render())"), 0 if label == "original" else 5)
+            sync = label == "original"
+            self.assertEqual(src.count("b.render()"), 6 if sync else 1)
+            self.assertEqual(src.count("resolve(b.render())"), 0 if sync else 1)
+            self.assertEqual(src.count("await renderFrame()"), 0 if sync else 6)
+            self.assertIn("const warm = " + ("b.render();" if sync else "await renderFrame();"), src)
+            self.assertIn("check(polls === snapshotPolls,", src)
             self.assertEqual(src.count("PROBE "), int(label in ("startup", "first")))
         self.assertLess(scripts["startup"].index("PROBE "), scripts["startup"].index("const initSnap ="))
         self.assertLess(scripts["first"].index("const initSnap ="), scripts["first"].index("PROBE "))
         self.assertLess(scripts["first"].index("PROBE "), scripts["first"].index("const initRb ="))
         self.assertIn("setTimeout(r, 500)); const shut = b.shutdown();", scripts["delayed"])
 
+    def test_legacy_synchronous_driver(self):
+        source = self.source.replace(probe.FRAME_HELPER, "").replace("await renderFrame()", "b.render()")
+        source = source.replace("const warm = b.render();", "")
+        for label, src in probe.variants(source).items():
+            self.assertEqual(src.count("b.render()"), 5)
+            self.assertEqual(src.count("resolve(b.render())"), 0 if label == "original" else 5)
+
     def test_anchor_drift_rejected_before_output(self):
         driver = self.base / "changed.mjs"
         for text in (self.source.replace("const midSnap =", "const renamed ="),
                      self.source + "\nconst shut = b.shutdown();",
                      self.source.replace("const initRb =", "// const initRb ="),
+                     self.source.replace("const warm = await renderFrame();", ""),
+                     self.source.replace("requestAnimationFrame(", "queueMicrotask("),
+                     self.source + "\nawait renderFrame();",
+                     self.source + "\n'--enable-unsafe-swiftshader',",
                      self.source.replace("'--enable-webgl',", "'--use-angle=d3d11',")):
             driver.write_text(text, encoding="utf-8")
             self.assertEqual(self.cli("--prepare-only", "--driver", driver), 2)

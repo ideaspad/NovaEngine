@@ -1,4 +1,7 @@
 """Regression tests for the wasm32 hot-reload stress verifier."""
+import hashlib
+import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
@@ -28,6 +31,45 @@ class HotReloadVerifierTests(unittest.TestCase):
                         guard(root / "cache")
                     with self.assertRaises(RuntimeError):
                         guard(project / "build")
+
+    def test_vendor_lock_checks_entire_batch_and_local_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pins = {}
+            for rel, key in (
+                ("native/nova_daslang_host.exe", "daslangHostSha256"),
+                ("wasm/libnova_das_nano.a", "libNanoWasmSha256"),
+                ("restore/libnova_das_isolated_oz.a", "libIsolatedOzWasmSha256"),
+                ("restore/libnova_das_full.a", "libFullWasmSha256"),
+                ("restore/libnova_das_uriparser.a", "libUriparserWasmSha256"),
+            ):
+                path = root / rel
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(key.encode())
+                pins[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+            lock = root / "artifacts.json"
+            lock.write_text(json.dumps(pins), encoding="utf-8")
+            build_type = verifier["Build"]
+            with patch.dict(build_type.__init__.__globals__, DAS_CACHE=root), patch.dict(
+                os.environ, NOVA_VENDOR_LOCK=str(lock), NOVA_RESTORE_CACHE_DIR=str(root / "restore")
+            ):
+                build = build_type(root / "out")
+                for path in build.archives:
+                    path.write_bytes((root / "restore" / path.name).read_bytes())
+                self.assertEqual(build.archive_hashes(), {
+                    "libnova_das_full.a": pins["libFullWasmSha256"],
+                    "libnova_das_uriparser.a": pins["libUriparserWasmSha256"],
+                })
+                lock.write_text(json.dumps(dict(pins, daslangHostSha256="0" * 64)), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch for daslangHostSha256"):
+                    build.archive_hashes()
+                lock.write_text(json.dumps(pins), encoding="utf-8")
+                build.archives[0].write_bytes(b"corrupt")
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch vs NOVA_VENDOR_LOCK"):
+                    build.archive_hashes()
+                del os.environ["NOVA_VENDOR_LOCK"]
+                with self.assertRaisesRegex(RuntimeError, "vendor SHA-256 mismatch"):
+                    build.archive_hashes()
 
     def test_second_run_must_have_one_bounded_sample(self):
         with tempfile.TemporaryDirectory() as tmp:

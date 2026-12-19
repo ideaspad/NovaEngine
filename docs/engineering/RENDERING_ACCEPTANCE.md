@@ -1,6 +1,8 @@
 # 渲染架构整改验收矩阵
 
-**正式验收规格，2026-12-17 定稿。** 本文落实 [RFC-0013](../rfc/0013-rendering-architecture.md) 和[渲染整改分包计划](../../specs/rendering-plan.md)的 G01 六项契约，依据 [ADR-0025](../adr/0025-architecture-consistency.md) 判定架构一致性，依据 [ADR-0024](../adr/0024-four-platform-delivery.md) 判定四平台覆盖。设计与验收口径已定稿。本文未执行代码改造或测试，G02 至 G16 和 N00 至 N04 的实现与验证分别留证。
+**正式验收规格，2026-12-17 定稿。** 本文落实 [RFC-0013](../rfc/0013-rendering-architecture.md) 和[渲染整改分包计划](../../specs/rendering-plan.md)的 G01 六项契约，依据 [ADR-0025](../adr/0025-architecture-consistency.md) 判定架构一致性，依据 [ADR-0024](../adr/0024-four-platform-delivery.md) 判定四平台覆盖。设计与验收口径已定稿。G02 至 G16 和 N00 至 N04 的实现与验证分别留证。
+
+**R32 复核起点（2026-12-18）**　以 `7a737b2` 为基线。见[当前状态](../../reports/r32-status.md)、[任务台账](../../specs/r32-work.md)和 [25 领域复核](../../reports/r32-domains.md)。§3 区分既有证据和本轮应交付的验收结果。
 
 ## 1. 追溯与范围
 
@@ -82,7 +84,7 @@ if ($LASTEXITCODE) { throw 'RHI Null verification failed' }
 | G15 | `harden_pal`、`python -B tests/web_host/verify.py --compiled --chrome "$env:NOVA_CHROME" --output "$out/web_host"`，与 G12 重跑 `export` | `verification.json` 仅证明通用探针。硬件、正式游戏与移动浏览器另列 |
 | G16 | [RFC-0012 §5.1–5.3](../rfc/0012-p0-lean-playable-web-core.md) 的两档各 11 条、工程实跑、归档回读及 14 项实测，核对 `soak_2d_lifecycle` | 各档按 §3 分端留证，附独立复核意见。模块长稳与正式包长稳分别判定 |
 | N00 | `python -B ci/verify_clean_build.py --with-android-ndk --output "$out/ndk"` 复核 WASM 与 NDK，另核新增目标实际发现清单和不支持诊断 | 可提前只读准备。G16 结束且 G12、G15 交还共享范围后再登记写入。保留变更前后报告 |
-| N01、N02、N03 | [RFC-0014 §3–7](../rfc/0014-native-graphics.md) 与 §3 正式制品。N01 的 `rhi_gles3`、`vulkan_android`、`android` 仅供原路径对照 | 原生正式构建与设备入口待落地。各端交实际导出、安装、运行及恢复命令与证据。缺工具、签发或设备按阻塞记录 |
+| N01、N02、N03 | [RFC-0014 §3–7](../rfc/0014-native-graphics.md) 与 §3 正式制品。N01 的 `rhi_gles3`、`vulkan_android`、`android` 仅供原路径对照 | [Android 打包](../../shells/android/package_game.py)、[Windows 运行壳](../../shells/windows_dx12/CMakeLists.txt)与 [iOS 导出](../../shells/ios/README.md)已接入。各端交实际导出、安装、运行及恢复命令与证据。缺工具、签发或设备按阻塞记录 |
 | N04 | 逐项核对 §3、§4 的源码、内容、工具链及制品身份 | N00 至 N03 合入后在最终同源版本重跑 G16 及各原生目标。旧 Web 批次仅作基线。由各端提交同版证据，N04 汇总并核对差异 |
 
 ## 2. 架构与功能矩阵
@@ -155,15 +157,22 @@ if ($LASTEXITCODE) { throw 'RHI Null verification failed' }
 
 ## 3. 四平台与恢复
 
-各平台复用同一来源、资源、种子和操作轨迹，各自冻结制品、驱动与输入适配。同一脚本档的桌面与移动行使用同一个 Web 包摘要，解释档与 Nano AOT 各自记录包摘要。下表列出需取得的证据，实际缺口以 [ADR-0024](../adr/0024-four-platform-delivery.md) 和[交付总表](PRODUCTION_READINESS.md)为准。
+各平台复用同一来源、资源、种子和操作轨迹，各自冻结制品、驱动与输入适配。同一脚本档的桌面与移动行使用同一个 Web 包摘要，解释档与 Nano AOT 各自记录包摘要。下表列出需取得的证据，判定口径以 [ADR-0024](../adr/0024-four-platform-delivery.md) 和[交付总表](PRODUCTION_READINESS.md)为准。
 
 | 正式目标 | 后端及制品 | 差异与恢复检查 |
 | --- | --- | --- |
-| Windows Native | Windows 正式运行包（`windows/D3D12`、`release-2d-windows-static`）与 Win32 / DXGI Flip Model 表面，按 [ADR-0026](../adr/0026-native-graphics.md) Windows x64 Direct3D 12 设计记录真实适配器与驱动 | 原生壳（`shells/windows_dx12/`）、`d3d12` 后端及导出待重建。检查 DPI 切换、缩放、最小化、零面积停取图、DXGI `ResizeBuffers`、`DXGI_ERROR_DEVICE_REMOVED`/`RESET` 重建、DirectWrite/GDI 字形及退出。隔离开发档保存 D3D12 Debug Layer、GPU-Based Validation（GBV）、`ID3D12InfoQueue`、DRED（缺调试层必失败）与 PIX/内存检测结果，禁止静默回退 WARP 或 Vulkan。清理前历史桌面 Vulkan 记录单列 |
+| Windows Native | Windows 正式运行包（`windows/D3D12`、`release-2d-windows-static`）与 Win32 / DXGI Flip Model 表面，按 [ADR-0026](../adr/0026-native-graphics.md) Windows x64 Direct3D 12 设计记录真实适配器与驱动 | 原生壳（`shells/windows_dx12/`）、`d3d12` 后端和导出已在开发包中使用。检查 DPI 切换、缩放、最小化、零面积停取图、DXGI `ResizeBuffers`、`DXGI_ERROR_DEVICE_REMOVED`/`RESET` 重建、DirectWrite/GDI 字形及退出。隔离开发档保存 D3D12 Debug Layer、GPU-Based Validation（GBV）、`ID3D12InfoQueue`、DRED（缺调试层必失败）与 PIX/内存检测结果，禁止静默回退 WARP 或 Vulkan。清理前历史桌面 Vulkan 记录单列 |
 | Android Native | 正式签名 APK、签名 AAB 与从该 AAB 生成的安装制品，GLES3 与 Vulkan 分列 | 物理真机覆盖表面销毁重建、旋转、前后台、输入法与字形、上传分块和长稳。开发壳、静态库及交叉编译只代表各自路径 |
 | iOS Native | macOS/Xcode 构建、签名 IPA 与物理设备 | 按 Metal 设计检查离线目标库、入口与绑定、目标 Shader、原生呈现、旋转与安全区、CoreText、前后台和重建。模板、模拟器或移动 Safari 不能替代原生验证 |
 | Web 桌面 | WASM + WebGL2 真实浏览器 | 覆盖默认帧缓冲与离屏再采样、Canvas 实际像素尺寸、外部 GL 状态扰动后缓存失效、堆增长、上下文丢失、恢复失败再试 |
 | Web 移动 | 同包分别在 Android Chrome、iOS Safari 实机运行 | 逐浏览器复核 DPR、触控、安全区、标签切换、中文动态字形、恢复首击及长稳。保留温升、降频和积压，桌面模拟移动视口另列 |
+
+**N04 在 R32 启动时仍待四端同源复核。** 以下记录分别绑定各自的源码、签名、输入和设备，不能拼成一次发布通过。
+
+- **Android**　R29 红米 K20 Pro 已跑开发签名的 GLES3 与 Vulkan 1.1.128 经典路径，分别覆盖直装 APK 与 AAB 派生包。按 [ADR-0028](../adr/0028-android-vulkan11.md) 单列 Vulkan 1.3 路径。正式签发、1.3 完整应用及系统输入法等仍需补证。
+- **Windows**　R29 已运行 D3D12 开发包。20 次新进程启动没有清理缓存，冷帧需另测。Debug Layer 与 GBV 仍需实测。
+- **Web**　R31 的 `8195e75` 桌面 Chrome 解释档与 Nano AOT 各通过 11/11，工程 46/46、性能 14/14，产品发布仍阻塞。红米 Chrome 短测与隔离候选的 31 分钟内存对照单列。合入 UI 修复后，按最终源码重跑受影响的 G16 与移动同包检查。
+- **iOS**　[Mac 的 iPhone 12 记录](../../reports/ios-N03-device.md)覆盖两份开发 IPA，含注入故障与键盘检查。R32 同源 IPA、真实触控及恢复首击、系统候选词、长稳、正式签发和 Safari 分项由用户在 Mac 复验。
 
 **统一恢复序列。** 分别在上传、绘制提交和截帧在途时注入失效。尺寸变化只重建失效链与相关目标，设备丢失则拒绝整代句柄、回调和完成令牌。丢失期间送入点击，第一次重建在最后一项失败，随后重试。核验失败期没有误触或旧对象发布，成功后首帧与同 tick 对照一致，活跃特效仍存在，下一次真实点击恰好生效一次。记录重试耗尽、关停及再启动。注入故障与真实驱动重置各自留证。
 

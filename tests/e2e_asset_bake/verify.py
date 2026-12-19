@@ -643,7 +643,7 @@ def run_stage4_project_builder(
 
     proj_cfg = {
         "projectName": "E2EBakeDemo",
-        "gameId": "com.novaengine.e2ebake",
+        "gameId": "nova_e2ebake",
         "channel": "e2e-release",
         "simulationMode": "script-driven",
         "entryScript": "scripts/main.das",
@@ -846,28 +846,35 @@ def run_stage4_project_builder(
 
     # Export 3: Compiled Web WASM delivery (signed + validated + Node WASM smoke)
     web_wasm_out = pdir / "export_web_compiled"
+    # Templates compile project shader passes. The executable accepts built-in layouts only.
+    compiled_proj = pdir / "compiled_project"
+    shutil.copytree(proj, compiled_proj)
+    compiled_config = compiled_proj / config.name
+    compiled_args = [
+        sys.executable, "-B", PROJECT_BUILDER, "export", "--project", compiled_proj, "--target", "web",
+        "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
+        "--signing-key", signing_key, "--compile-native",
+    ]
+    compiled_cfg = dict(proj_cfg)
+    del compiled_cfg["shaderPasses"]
+    for field, value, stage, code in (
+        ("gameId", "com.novaengine.e2ebake", "01_validate_config", "invalid_project_config"),
+        ("shaderPasses", passes, "04_cook_assets", "shader_coverage"),
+    ):
+        bad_out = pdir / f"neg_compiled_{field}"
+        compiled_config.write_text(json.dumps({**compiled_cfg, field: value}), encoding="utf-8")
+        rejected, _ = invoke(
+            log_dir, f"builder_neg_compiled_{field}", *compiled_args, "--out", bad_out,
+            expected_code=2, cwd=ROOT, env=env,
+        )
+        error = json.loads(rejected.stderr)
+        require(error["stage"] == stage and error["code"] == code
+                and error["details"]["field"] == field and not bad_out.exists(),
+                f"expected compiled Web {field} rejection before publication: {error}")
+    compiled_config.write_text(json.dumps(compiled_cfg), encoding="utf-8")
     res_wasm, _ = invoke(
-        log_dir,
-        "builder_export_web_compiled",
-        sys.executable,
-        "-B",
-        PROJECT_BUILDER,
-        "export",
-        "--project",
-        proj,
-        "--target",
-        "web",
-        "--profile",
-        "release-2d-web-static",
-        "--web-script-profile", "nano-aot",
-        "--out",
-        web_wasm_out,
-        "--signing-key",
-        signing_key,
-        "--compile-native",
-        timeout=1200,
-        cwd=ROOT,
-        env=env,
+        log_dir, "builder_export_web_compiled", *compiled_args, "--out", web_wasm_out,
+        timeout=1200, cwd=ROOT, env=env,
     )
     wasm_res = json.loads(res_wasm.stdout)
     require(wasm_res["ok"] and wasm_res["stagesCompleted"] == 9, f"compiled web export failed: {wasm_res}")

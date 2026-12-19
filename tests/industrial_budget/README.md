@@ -86,6 +86,8 @@ python -B tests/industrial_budget/probe_shutdown.py --prepare-only --output <仓
 python -B tests/industrial_budget/probe_shutdown.py --site <可信站点目录> --chrome <Chrome可执行文件> --output <另一仓外新目录>
 ```
 
+五种变体中，`original` 保留同步绘制对照，`raf` 使用动画帧调度。当前驱动原生按动画帧绘制，生成的同步对照也保留 C10 预热提交检查。`startup` 在首次绘制前关闭，`first` 在首次绘制后、回读前关闭，`delayed` 在末次绘制后等待 500 毫秒关闭。后三种均按动画帧绘制，提前关闭的路径除外。旧版五处同步绘制的驱动仍可通过 `--driver` 复查。
+
 执行前按协作规程预约设备和端口，准备 Node 和 Chrome。输出的 `summary.json` 区分主动提前关闭、驱动断言和工具错误。退出码 0 表示生成成功或诊断干净，1 表示断言失败或有残留，2 表示工具或输入错误。使用 SwiftShader 软件渲染，不能替代硬件门禁。
 
 E 快照双档的连续绘制均触发三槽在途。按动画帧调度可以到达关闭检查。无绘制时剩余资源为 0，首帧后为 1，按动画帧运行并延迟 500 毫秒关闭仍为 1。具体类型尚待分项采样。
