@@ -38,10 +38,14 @@ STARTUP_SCHEMA = re.compile(
 
 
 def find_host_cpp_compiler():
-    for candidate in ("clang++", "g++", "cl"):
+    candidates = ("cl", "g++", "clang++") if os.name == "nt" else ("clang++", "g++", "cl")
+    for candidate in candidates:
         found = shutil.which(candidate)
-        if found:
-            return candidate, found
+        if not found:
+            continue
+        if os.name == "nt" and candidate == "clang++" and "emsdk" in found.lower():
+            continue
+        return candidate, found
     return None, None
 
 

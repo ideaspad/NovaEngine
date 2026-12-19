@@ -330,13 +330,13 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
 
     const VkComputeBindingSpec scanSpecs[5] = {{0u, 1u}, {1u, 0u}, {3u, 0u}, {4u, 0u}, {5u, 0u}};
     const VkComputeBindingSpec compactSpecs[6] = {{0u, 1u}, {1u, 0u}, {2u, 0u}, {3u, 0u}, {4u, 0u}, {5u, 0u}};
-    const VkComputeBindingSpec emitSpecs[3] = {{0u, 1u}, {2u, 0u}, {9u, 0u}};
-    const VkComputeBindingSpec indirectSpecs[3] = {{0u, 1u}, {5u, 0u}, {7u, 0u}};
+    const VkComputeBindingSpec emitSpecs[5] = {{0u, 1u}, {1u, 0u}, {2u, 0u}, {5u, 0u}, {9u, 0u}};
+    const VkComputeBindingSpec indirectSpecs[4] = {{0u, 1u}, {2u, 0u}, {5u, 0u}, {7u, 0u}};
 
     const uint32_t pScan = nova_vk_compute_create_pipeline(ctx, scanW, scanWc, "main", scanSpecs, 5u);
     const uint32_t pCompact = nova_vk_compute_create_pipeline(ctx, compactW, compactWc, "main", compactSpecs, 6u);
-    const uint32_t pEmit = nova_vk_compute_create_pipeline(ctx, emitW, emitWc, "main", emitSpecs, 3u);
-    const uint32_t pIndirect = nova_vk_compute_create_pipeline(ctx, indirectW, indirectWc, "main", indirectSpecs, 3u);
+    const uint32_t pEmit = nova_vk_compute_create_pipeline(ctx, emitW, emitWc, "main", emitSpecs, 5u);
+    const uint32_t pIndirect = nova_vk_compute_create_pipeline(ctx, indirectW, indirectWc, "main", indirectSpecs, 4u);
     free(scanW);
     free(compactW);
     free(emitW);
@@ -431,13 +431,16 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
         {4u, bPrefixSums, 0u, sizeof(zeroU32), 0u, 0u},
         {5u, bBlockSums, 0u, 16u, 0u, 0u},
     };
-    const VkComputeBufferBindArg emitBind[3] = {
+    const VkComputeBufferBindArg emitBind[5] = {
         {0u, bSim, 0u, sizeof(sim), 0u, 1u},
+        {1u, bReadPage, 0u, kPageBytes, 0u, 0u},
         {2u, bWritePage, 0u, kPageBytes, 1u, 0u},
+        {5u, bBlockSums, 0u, 16u, 0u, 0u},
         {9u, bSpawnReqs, 0u, kSpawnBytes, 0u, 0u},
     };
-    const VkComputeBufferBindArg indirectBind[3] = {
+    const VkComputeBufferBindArg indirectBind[4] = {
         {0u, bSim, 0u, sizeof(sim), 0u, 1u},
+        {2u, bWritePage, 0u, kPageBytes, 0u, 0u},
         {5u, bBlockSums, 0u, 16u, 0u, 0u},
         {7u, bIndirectArgs, 0u, 32u, 1u, 0u},
     };
@@ -445,8 +448,8 @@ bool RunP19CompactionTest(void* ctx, const char* spvDir) noexcept {
     const VkComputeDispatchStep chain[4] = {
         {pScan, 1u, 1u, 1u, 5u, scanBind},
         {pCompact, 1u, 1u, 1u, 6u, compactBind},
-        {pEmit, 1u, 1u, 1u, 3u, emitBind},
-        {pIndirect, 1u, 1u, 1u, 3u, indirectBind},
+        {pEmit, 1u, 1u, 1u, 5u, emitBind},
+        {pIndirect, 1u, 1u, 1u, 4u, indirectBind},
     };
     const uint64_t sub = ok ? nova_vk_compute_submit_chain(ctx, chain, 4u) : 0u;
     ok = ok && sub != 0u && nova_vk_compute_wait(ctx, sub) != 0;

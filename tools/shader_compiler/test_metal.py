@@ -309,14 +309,15 @@ class MetalTranslationTests(unittest.TestCase):
             with self.assertRaisesRegex(ShaderError, "storage access"):
                 compiler.translate_stage(spirv=spirv, stage="compute", source_entry="computeMain", reflection=bad_access)
 
-        # 2. All 7 real production P19 particle compute kernels
+        # 2. All 8 real production P19/P24 particle compute kernels
         kernels = (
             ("cs_age_and_mark", [64, 1, 1], 4),
             ("cs_prefix_scan_local", [64, 1, 1], 5),
+            ("cs_prefix_scan_blocks", [64, 1, 1], 2),
             ("cs_prefix_add_back", [64, 1, 1], 3),
             ("cs_stable_compact", [64, 1, 1], 6),
-            ("cs_normal_emit", [64, 1, 1], 3),
-            ("cs_write_indirect_args", [1, 1, 1], 3),
+            ("cs_normal_emit", [64, 1, 1], 5),
+            ("cs_write_indirect_args", [1, 1, 1], 4),
             ("cs_write_drain_summary", [1, 1, 1], 3),
         )
         t0 = time.perf_counter()

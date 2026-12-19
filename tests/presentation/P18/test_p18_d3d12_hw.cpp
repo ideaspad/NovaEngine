@@ -494,15 +494,18 @@ void RunTestP19CompactionOnGpu(TestContext& ctx, D3D12Device& device, const char
         {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
     };
-    // Pass 3: cs_normal_emit (uses b0, t1, u0)
-    D3D12ComputeBinding emitB[3] = {
+    // Pass 3: cs_normal_emit (uses b0, t0, t1, u0, u3)
+    D3D12ComputeBinding emitB[5] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, readPageBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spawnBuf, 0u, sizeof(spawnReqsInit), 0u},
         {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writePageBuf, 0u, kPageBytes, 0u},
+        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
     };
-    // Pass 4: cs_write_indirect_args (uses b0, u3, u5)
-    D3D12ComputeBinding indB[3] = {
+    // Pass 4: cs_write_indirect_args (uses b0, u0, u3, u5)
+    D3D12ComputeBinding indB[4] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writePageBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indBuf, 0u, 20u, 20u},
     };
@@ -510,8 +513,8 @@ void RunTestP19CompactionOnGpu(TestContext& ctx, D3D12Device& device, const char
     D3D12ComputePassDesc passes[4]{};
     passes[0] = {csScan.AsSpan(), Span<const D3D12ComputeBinding>(scanB, 5u), 1u, 1u, 1u, true};
     passes[1] = {csCompact.AsSpan(), Span<const D3D12ComputeBinding>(compactB, 6u), 1u, 1u, 1u, true};
-    passes[2] = {csEmit.AsSpan(), Span<const D3D12ComputeBinding>(emitB, 3u), 1u, 1u, 1u, true};
-    passes[3] = {csIndirect.AsSpan(), Span<const D3D12ComputeBinding>(indB, 3u), 1u, 1u, 1u, true};
+    passes[2] = {csEmit.AsSpan(), Span<const D3D12ComputeBinding>(emitB, 5u), 1u, 1u, 1u, true};
+    passes[3] = {csIndirect.AsSpan(), Span<const D3D12ComputeBinding>(indB, 4u), 1u, 1u, 1u, true};
 
     const Result<void> execRes = device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(passes, 4u));
     if (execRes.IsErr()) {

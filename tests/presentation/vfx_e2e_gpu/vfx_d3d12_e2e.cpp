@@ -899,13 +899,16 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
         {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
     };
-    D3D12ComputeBinding b3[3] = {
+    D3D12ComputeBinding b3[5] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, stageBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spawnBuf, 0u, sizeof(spawnReqsInit), 0u},
         {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
+        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
     };
-    D3D12ComputeBinding b4[3] = {
+    D3D12ComputeBinding b4[4] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indCompBuf, 0u, 20u, 20u},
     };
@@ -922,8 +925,9 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
         {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, kCap * 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
     };
-    D3D12ComputeBinding b7[3] = {
+    D3D12ComputeBinding b7[4] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simDrawBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, writeBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indDrawBuf, 0u, 20u, 20u},
     };
@@ -932,11 +936,11 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
     passes[0] = {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(b0, 4u), 1u, 1u, 1u, true};
     passes[1] = {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(b1, 5u), 1u, 1u, 1u, true};
     passes[2] = {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(b2, 6u), 1u, 1u, 1u, true};
-    passes[3] = {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(b3, 3u), 1u, 1u, 1u, true};
-    passes[4] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b4, 3u), 1u, 1u, 1u, true};
+    passes[3] = {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(b3, 5u), 1u, 1u, 1u, true};
+    passes[4] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b4, 4u), 1u, 1u, 1u, true};
     passes[5] = {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(b5, 4u), 1u, 1u, 1u, true};
     passes[6] = {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(b6, 5u), 1u, 1u, 1u, true};
-    passes[7] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b7, 3u), 1u, 1u, 1u, true};
+    passes[7] = {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(b7, 4u), 1u, 1u, 1u, true};
 
     NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(passes, 8u)).IsOk());
 
@@ -1200,10 +1204,12 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
             {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, prefixBuf, 0u, 4u, 4u},
             {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
         };
-        D3D12ComputeBinding n20Emit[3] = {
+        D3D12ComputeBinding n20Emit[5] = {
             {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u20Buf, 0u, 256u, 0u},
+            {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, s20Buf, 0u, kPage1, 0u},
             {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, sp20Buf, 0u, sizeof(n20Spawns), 0u},
             {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, w20Buf, 0u, kPage1, 0u},
+            {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blockBuf, 0u, 4u, 4u},
         };
         D3D12ComputeBinding n30Age[4] = {
             {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, u30Buf, 0u, 256u, 0u},
@@ -1215,7 +1221,7 @@ GpuV01DrawHashes RunGpuCompactionAndDrawPipeline(TestContext& ctx, D3D12Device& 
             {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(n20Age, 4u), 1u, 1u, 1u, true},
             {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(n20Scan, 5u), 1u, 1u, 1u, true},
             {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(n20Comp, 6u), 1u, 1u, 1u, true},
-            {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(n20Emit, 3u), 1u, 1u, 1u, true},
+            {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(n20Emit, 5u), 1u, 1u, 1u, true},
             {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(n30Age, 4u), 1u, 1u, 1u, true},
         };
         NOVA_CHECK(ctx, device.ExecuteComputePasses(Span<const D3D12ComputePassDesc>(v01Passes, 5u)).IsOk());
@@ -1786,13 +1792,16 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
         {D3D12ComputeBinding::Kind::StructuredUav, 2u, 0u, pBuf, 0u, kCap * 4u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
     };
-    D3D12ComputeBinding bEmit[3] = {
+    D3D12ComputeBinding bEmit[5] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawSrv, 0u, 0u, sBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::RawSrv, 1u, 0u, spBuf, 0u, 4096u, 0u},
         {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
+        {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
     };
-    D3D12ComputeBinding bInd[3] = {
+    D3D12ComputeBinding bInd[4] = {
         {D3D12ComputeBinding::Kind::Cbv, 0u, 0u, simBuf, 0u, 256u, 0u},
+        {D3D12ComputeBinding::Kind::RawUav, 0u, 0u, wBuf, 0u, kPageBytes, 0u},
         {D3D12ComputeBinding::Kind::StructuredUav, 3u, 0u, blkBuf, 0u, 8u, 4u},
         {D3D12ComputeBinding::Kind::StructuredUav, 5u, 0u, indBuf, 0u, 20u, 20u},
     };
@@ -1800,8 +1809,8 @@ void RunCase6_RealPerf(TestContext& ctx, D3D12Device& device, AllocatorContext a
         {dxil.csAgeMark.AsSpan(), Span<const D3D12ComputeBinding>(bAge, 4u), 2u, 1u, 1u, true},
         {dxil.csPrefixScan.AsSpan(), Span<const D3D12ComputeBinding>(bScan, 5u), 2u, 1u, 1u, true},
         {dxil.csStableCompact.AsSpan(), Span<const D3D12ComputeBinding>(bComp, 6u), 2u, 1u, 1u, true},
-        {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(bEmit, 3u), 1u, 1u, 1u, true},
-        {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(bInd, 3u), 1u, 1u, 1u, true},
+        {dxil.csNormalEmit.AsSpan(), Span<const D3D12ComputeBinding>(bEmit, 5u), 1u, 1u, 1u, true},
+        {dxil.csWriteIndirect.AsSpan(), Span<const D3D12ComputeBinding>(bInd, 4u), 1u, 1u, 1u, true},
     };
 
     // Graphics pipeline for indirect draw perf
