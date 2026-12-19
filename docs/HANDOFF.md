@@ -1,5 +1,27 @@
 # 当前交接
 
+## 2026-12-19 · `HEAD b0e0fe6` 多端交付批次、双档 Android 实机与 46/46 终审交接
+
+- **统一基线与修复链**：统一主线 **`HEAD b0e0fe6e81f70320c05b07ffc0b3d0df8f015628`**（`70e1620 -> 7b0d803 -> 892476e -> b0e0fe6`，共 33 个提交；引擎/壳/工具代码与 `892476e` 完全一致，`b0e0fe6` 仅修正 `tests/diagnostics/verify.py` 7 头文件断言），完整交接清单与回执模板见 [Mac / 真机 / 签名交接规范](../reports/handoff-mac-device-signing.md) 及仓外归档包 `F:/NovaChecks/swarm-7b0d803/mac-handoff/`。
+- **自 `7b0d803` 实机与终审捕获并闭环的 5 项提交**：
+  1. `0ed9492`：`VulkanDevice::WriteBuffer` 补齐 `ValidateAndTrackDirectBufferWrite`（仅在 `vkFlushMappedMemoryRanges` 成功后标记），解决 Android Vulkan Frame 1 `[8] at 2`；
+  2. `607d453`：`AndroidFont::Query` 调用前清零复用 `metricsArray[0..5]` 并在 `status == 2` 时归零空白字形尺寸，根治空白字形乱码；
+  3. `f1f2635`：`tests/android/verify.py` `deploy()` 支持 `ANDROID_SERIAL` 多设备过滤（29/29 单测通过）；
+  4. `892476e`：`ResourceStateTracker::MarkExternalTextureRegionWritten` 传播三轴阶段/访问前沿并同步 `RenderOffscreenTarget` `ColorAttachment`，根治场景切换 `RHI.Vulkan [8] invalid image transition at 0`；
+  5. `b0e0fe6`：`tests/diagnostics/verify.py` 更新为精确断言 7 个公共头（含 `presentation_telemetry.hpp`），闭环首跑 `review-892476e`（`45/46`）捕获的陈旧计数。
+- **独立审计通过的多端同源实机证据（`F:/NovaChecks/swarm-7b0d803/` 与 `C:/AA/.temp/NovaEngine/review-b0e0fe6`）**：
+  - **四端同源封装（`batch-892476e`）**：冻结引擎 `clean_src/`（`1952` 文件，`combined_sha256=ccd7e05a...`）+ 外部游戏 `Starfall Survivor`（`131` 文件，`1df0f6e2...`），`n04_evidence.py --packages-only` **exit `0`**（`WebGL2`/`GLES3`/`Vulkan`/`D3D12` 4/4 Ed25519 验签通过、`contentSha256=1112f9fd0c89d94b...`、`Metal` 诚实标 `notSupplied`、`n04Accepted=false`、`releaseAccepted=false`）。
+  - **双 Android 真机跨档同包实证（同一 `892476e` `android-vulkan` `game.apk` `741b0efe...` / `universal.apk` `49c7d015...`）**：
+    - **`4875af18`**（Xiaomi 15 Pro / Adreno 830 / Android 17 / Vulkan `1.3.284`）：首次实机跑通 **`RFC-0017 policy=enhanced`**（`0` 回退、`0` 错误）、`tests/android/verify.py` 实机通过、Vulkan `enhanced` 20/20 冷启 + 252 实体战斗/64px 中文/5× HOME/旋转 PASS、GLES3 21/21 与 Vulkan 1.3 逐像素一致（`ef5ef0cc...`）、P18/P19/TD-021（58.6×–60.7× 提速，0 损坏）/GLES3 探针 PASS、Mobile Chrome 158 WebGL2 `TD-018` + 20/20 冷启 + **30.5 分钟长稳 PASS**（`110,003` 帧 `16.6ms`，预热后堆 `+4 B`，`0` GL 错）。诚实记录：`4875af18` Vulkan 1.3 `enhanced` 长稳运行 `11.0` 分钟（`23` 样本，锁定 120 FPS `8.326ms`，`Gfx=45,336 KB` 持平，`0` 错误）后于 `t=690s` 因物理 USB 断开中断，**不计为完整 30 分钟长稳**。
+    - **`4be26c9c`**（Redmi K20 Pro / Adreno 640 / Android 11 / Vulkan `1.1.128`）：跑通 **`RFC-0017 policy=classic`**（`0` 回退、精确 `totalSwapchainRebuilds=8`、`0` 错误）、20/20 逐字节同 RGB 冷启 + **30.52 分钟连续 Vulkan 1.1 长稳 PASS**（`graphicsKB delta=0 KiB`）、`f1f2635` GLES3 20/20 逐字节同 RGB 冷启 + **30.53 分钟连续 GLES3 长稳 PASS**（R32 Java 堆漂移已彻底消除：`javaKB OLS -1.524 KiB/min`）、Mobile Chrome 151 WebGL2 `TD-018` + 20/20 冷启 PASS（`readyPerfMs P50=1010.74ms`）。
+  - **桌面 RTX 3060 Ti 与 Windows 原生**：V12 真足时 `3×(>=30s+>=120s)` 配对 D3D12（`1.44M` 样本）与 Chrome 159 WebGL2（`971k` 样本）PASS（缺 GPU 计时标 `Unavailable`）；G16 双档（诚实保留 Dec-17 旧 `%TEMP%` 夹具 C03/C07/C08/C09 4 项偏差说明）+ 80/80 独立冷启 + **30.50 分钟桌面 Chrome 159 长稳 PASS**（`engineGlobalActiveBytes 0.0 B/min`、`0` GL 错）；Domain 03 原生 MSVC `0/1/2/4/8` 真多线程验证 PASS（`5.061×`/`4.581×` 提速、跨线程逐位一致、`0` 泄漏）；正式 `892476e` Windows D3D12 游戏 DirectWrite CJK + 40/40 冷启 + `DEVICE_REMOVED` GBV/DRED `0` 错/漏 + `30.14` 分钟长稳（DXGI Local VRAM `39.10 MiB` 零增，诚实披露 `1186.84s` 连续前景呈现 + `~10.3m` 桌面失焦暂停）。
+  - **完整 46/46 终审归档（`C:/AA/.temp/NovaEngine/review-b0e0fe6`）**：**`46/46` PASS**（`batch_id=9f6b5395a09e4850aac7e010ec460b5f`，`revision=980892d3...`，`30/30` WASM CTest，实机 `4be26c9c` `android` PASS，`address/undefined/leak=LIVE`，`uncategorized=0`，`post_run_clean=True`）、`--verify-archive` **exit `0`**（`46` 项 / `249` 文件）、独立 **`14/14` 性能回归门禁 PASS**（Tier A WASM **`356,916 B <= 357,852 B`**，`936 B` 余量；`evict4096_p50_us=278.80 us`，`ci/perf_baseline.json` 未修改）；保留首跑 `review-892476e`（`45/46`）历史失败记录。
+- **产品放行严格保持 `BLOCKED`（`L3 25/25`，`0 L4`）与剩余外部阻塞**：
+  1. **macOS 26.6+ / Xcode 27+ / iOS 15.0+ Metal & iOS Safari**（`N03` / `G17` / `N04` 第 5 目标 `ios/Metal`，Windows 侧仅完成主机契约 [metal-plan.md](../specs/metal-plan.md)）；
+  2. **非 Adreno Android 物理多 GPU**（ARM Mali Valhall + ARM Immortalis G715/G720+）、Vulkan 1.2 / 1.3-partial 配对实测，以及 `4875af18` 重连后补完完整 30.5 分钟 Vulkan 1.3 `enhanced` 长稳；
+  3. **正式生产发布签名与已批工具链锁**（正式 Ed25519、Google Play / Android Release Keystore、Apple Distribution、Windows Authenticode 与 Windows `minimumOS` 决策）；
+  4. **第 2 款独立外部游戏、独立 Web 发布复核及人工 `BLIND-03` / `PILOT-01..04`**（`budget_audit.json` 保留 18 项 `release_blockers`，`--gate-mode release` 失败关闭 exit `2`）。
+
 ## 2026-12-17 · B-1217-R2 停写交接：Gate A 14/14 与 Wave 1–3 / G15 全量通过，G16 暂停待续
 
 **按项目负责人 Option A（`#732`）于 2026-12-17 19:50 +08 干净停写交接。** 本轮承接 `B-1217-R`（`18da8cf` 基线工作树，未提交，保留全部历史 `B-1217-R` 记录与 45/461 分母），全部 `B-1217-R2` 源码写锁已在[派工台账](../specs/rendering-work.md)释放（`Done`/`Released`），未改动外部 `codex/lead` 预约或历史 `evidence.md`，`product_release_gate` 仍为 **`BLOCKED`**，N00–N04 维持 `Planned`。
