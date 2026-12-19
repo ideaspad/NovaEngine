@@ -35,14 +35,14 @@ static_assert(ComputeTailActiveLanes(0u, 64u) == 0u);
 static_assert(IsRangeWithinBuffer(0u, 20u, 20u));
 static_assert(!IsRangeWithinBuffer(4u, 20u, 20u));
 static_assert(!IsRangeWithinBuffer(UINT64_MAX - 8u, 20u, UINT64_MAX));
-static_assert(SampleCountToMask(1u) == kSampleCount1Bit);
-static_assert(SampleCountToMask(2u) == kSampleCount2Bit);
-static_assert(SampleCountToMask(4u) == kSampleCount4Bit);
-static_assert(SampleCountToMask(8u) == kSampleCount8Bit);
-static_assert(SampleCountToMask(0u) == 0u);
-static_assert(SampleCountToMask(3u) == 0u);
-static_assert(SampleCountToMask(6u) == 0u);
-static_assert(SampleCountToMask(16u) == 0u);
+static_assert(MsaaSampleCountToMask(1u) == kSampleCount1Bit);
+static_assert(MsaaSampleCountToMask(2u) == kSampleCount2Bit);
+static_assert(MsaaSampleCountToMask(4u) == kSampleCount4Bit);
+static_assert(MsaaSampleCountToMask(8u) == kSampleCount8Bit);
+static_assert(MsaaSampleCountToMask(0u) == 0u);
+static_assert(MsaaSampleCountToMask(3u) == 0u);
+static_assert(MsaaSampleCountToMask(6u) == 0u);
+static_assert(MsaaSampleCountToMask(16u) == 0u);
 static_assert(std::is_trivially_destructible_v<MetalDrainLatchStateMachine>,
               "MetalDrainLatchStateMachine must hold zero heap allocations");
 static_assert(std::is_trivially_destructible_v<MetalEnhancementEvaluation>,

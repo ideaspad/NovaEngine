@@ -380,7 +380,7 @@ inline constexpr u8 kSampleCount2Bit = 1u << 1;
 inline constexpr u8 kSampleCount4Bit = 1u << 2;
 inline constexpr u8 kSampleCount8Bit = 1u << 3;
 
-[[nodiscard]] constexpr u8 SampleCountToMask(u32 sampleCount) noexcept {
+[[nodiscard]] constexpr u8 MsaaSampleCountToMask(u32 sampleCount) noexcept {
     switch (sampleCount) {
         case 1u: return kSampleCount1Bit;
         case 2u: return kSampleCount2Bit;
@@ -432,14 +432,14 @@ struct MsaaGateResult {
     MsaaGateResult out{};
     out.effectiveSampleMask = IntersectMsaaSampleMask(caps, req.hasDepthAttachment);
 
-    const u8 requestedBit = SampleCountToMask(req.requestedSampleCount);
+    const u8 requestedBit = MsaaSampleCountToMask(req.requestedSampleCount);
     if (requestedBit == 0u) {
         out.decision = EnhancementDecision::Rejected;
         out.reason = EnhancementReason::MsaaSampleCountInvalid;
         return out;
     }
     if (req.hasDepthAttachment) {
-        if (SampleCountToMask(req.depthSampleCount) == 0u) {
+        if (MsaaSampleCountToMask(req.depthSampleCount) == 0u) {
             out.decision = EnhancementDecision::Rejected;
             out.reason = EnhancementReason::MsaaSampleCountInvalid;
             return out;
