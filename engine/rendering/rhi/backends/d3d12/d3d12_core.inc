@@ -17,12 +17,15 @@ Result<void> D3D12Device::Open(D3D12Surface& surface, D3D12Diagnostics& diagnost
     return r;
 }
 D3D12Device::~D3D12Device() {
-    if (!m_impl)
+    if (!m_impl) {
+        DestroyComputeCache();
         return;
+    }
     auto& p = *m_impl;
     if (m_initialized && !IsLost())
         (void)WaitIdle();
     EnqueueAllDeferredForTeardown();
+    DestroyComputeCache();
     for (auto& f : p.frames) {
         Drop(f.list);
         Drop(f.allocator);
@@ -187,6 +190,7 @@ void D3D12Device::OnDeviceLostMarked(ErrorCode) noexcept {
     p.obsolete = true;
     p.acquired = {};
     p.presentValue = 0;
+    FlushComputeCache();
     HRESULT reason = p.dev->GetDeviceRemovedReason();
     if (SUCCEEDED(reason) && FAILED(p.lastFatalHr))
         reason = p.lastFatalHr;

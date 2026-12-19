@@ -168,8 +168,8 @@ bool Mesh(D3D12Device& device, AllocatorContext allocator, const char* vsPath, c
     return true;
 }
 
-// Compute DXIL dispatch (tools/shader_compiler/fixtures/compute.slang: RWStructuredBuffer<uint> at u3, space3).
-bool ComputeCheck(D3D12Device& device, const char* csPath) {
+// Compute DXIL dispatch + Dimension 1 (Normal) cache hit/miss check.
+bool ComputeCheck(D3D12Device& device, D3D12Diagnostics& diag, const char* csPath) {
     ShaderBytes csBytes{};
     CHECK(ReadFileBytes(csPath, csBytes));
     constexpr u32 kCount = 64u;
@@ -200,28 +200,192 @@ bool ComputeCheck(D3D12Device& device, const char* csPath) {
     pass.groupCountZ = 1u;
     pass.emitUavBarriersAfter = true;
 
+    const u64 rsHits0 = diag.computeRootSigCacheHits;
+    const u64 rsMiss0 = diag.computeRootSigCacheMisses;
+    const u64 psoHits0 = diag.computePsoCacheHits;
+    const u64 psoMiss0 = diag.computePsoCacheMisses;
+
     auto execRes = device.ExecuteComputePasses({&pass, 1u});
     if (execRes.IsErr()) {
         printf("ComputeCheck err=%.*s hr=0x%08x\n", static_cast<int>(execRes.GetError().message.Size()),
                execRes.GetError().message.Data(), execRes.GetError().position);
     }
     CHECK(execRes.IsOk());
+    CHECK(diag.computeRootSigCacheMisses == rsMiss0 + 1u);
+    CHECK(diag.computePsoCacheMisses == psoMiss0 + 1u);
+    CHECK(diag.computeRootSigCacheHits == rsHits0);
+    CHECK(diag.computePsoCacheHits == psoHits0);
+    CHECK(diag.computeRootSigCacheEntries >= 1u && diag.computePsoCacheEntries >= 1u);
+
+    constexpr u32 kRepeatHits = 3u;
+    for (u32 rep = 0u; rep < kRepeatHits; ++rep) {
+        CHECK(device.ExecuteComputePasses({&pass, 1u}).IsOk());
+    }
+    CHECK(diag.computeRootSigCacheMisses == rsMiss0 + 1u);
+    CHECK(diag.computePsoCacheMisses == psoMiss0 + 1u);
+    CHECK(diag.computeRootSigCacheHits == rsHits0 + kRepeatHits);
+    CHECK(diag.computePsoCacheHits == psoHits0 + kRepeatHits);
 
     u32 readback[kCount]{};
     CHECK(device.ReadbackBuffer(buf, 0u, {reinterpret_cast<u8*>(readback), sizeof(readback)}).IsOk());
     for (u32 i = 0; i < kCount; ++i) {
-        if (readback[i] != initial[i] + 1u) {
-            printf("compute mismatch [%u] actual=%u expected=%u\n", i, readback[i], initial[i] + 1u);
+        if (readback[i] != initial[i] + 1u + kRepeatHits) {
+            printf("compute mismatch [%u] actual=%u expected=%u\n", i, readback[i], initial[i] + 1u + kRepeatHits);
             return false;
         }
     }
     CHECK(device.DestroyBuffer(buf).IsOk());
-    printf("compute DXIL 64/64 elements verified\n");
+    printf("compute DXIL 64/64 elements verified (cache misses=%llu/%llu hits=%llu/%llu entries=%u/%u)\n",
+           static_cast<unsigned long long>(diag.computeRootSigCacheMisses),
+           static_cast<unsigned long long>(diag.computePsoCacheMisses),
+           static_cast<unsigned long long>(diag.computeRootSigCacheHits),
+           static_cast<unsigned long long>(diag.computePsoCacheHits), diag.computeRootSigCacheEntries,
+           diag.computePsoCacheEntries);
+    return true;
+}
+
+// Dimension 2 (Boundary): bounded compute cache fill, LRU eviction, MRU hit retention, and multi-pass batch reuse.
+bool ComputeCacheBoundaryEvictionCheck(D3D12Device& device, D3D12Diagnostics& diag, const char* csPath) {
+    ShaderBytes csBytes{};
+    CHECK(ReadFileBytes(csPath, csBytes));
+    constexpr u32 kCount = 64u;
+    u32 initial[kCount]{};
+    u32 extraData[kCount]{};
+    for (u32 i = 0; i < kCount; ++i) {
+        initial[i] = 5000u + i * 5u;
+        extraData[i] = i;
+    }
+    auto bufRes = device.CreateBuffer(
+        {"cache_evict_uav", BufferUsage::Storage | BufferUsage::CopySrc | BufferUsage::CopyDst, MemoryType::GPUOnly,
+         sizeof(initial)});
+    auto extraRes = device.CreateBuffer(
+        {"cache_evict_srv", BufferUsage::Storage | BufferUsage::CopySrc | BufferUsage::CopyDst, MemoryType::GPUOnly,
+         sizeof(extraData)});
+    CHECK(bufRes.IsOk() && extraRes.IsOk());
+    const BufferHandle buf = bufRes.Value();
+    const BufferHandle extraBuf = extraRes.Value();
+    CHECK(device.WriteBuffer(buf, 0u, {reinterpret_cast<const u8*>(initial), sizeof(initial)}).IsOk());
+    CHECK(device.WriteBuffer(extraBuf, 0u, {reinterpret_cast<const u8*>(extraData), sizeof(extraData)}).IsOk());
+
+    auto makeBindings = [&](u32 variant, D3D12ComputeBinding (&out)[2]) {
+        out[0] = {};
+        out[0].kind = D3D12ComputeBinding::Kind::StructuredUav;
+        out[0].shaderRegister = 0u;
+        out[0].registerSpace = 0u;
+        out[0].buffer = buf;
+        out[0].byteOffset = 0u;
+        out[0].byteSize = sizeof(initial);
+        out[0].structureByteStride = sizeof(u32);
+
+        out[1] = {};
+        out[1].kind = D3D12ComputeBinding::Kind::StructuredSrv;
+        out[1].shaderRegister = 1u + variant;
+        out[1].registerSpace = 1u;
+        out[1].buffer = extraBuf;
+        out[1].byteOffset = 0u;
+        out[1].byteSize = sizeof(extraData);
+        out[1].structureByteStride = sizeof(u32);
+    };
+
+    constexpr u32 kOverfill = D3D12Device::kComputePsoCacheCapacity + 8u;
+    const u64 rsEvict0 = diag.computeRootSigCacheEvictions;
+    const u64 psoEvict0 = diag.computePsoCacheEvictions;
+    u32 totalDispatches = 0u;
+
+    for (u32 v = 0u; v < kOverfill; ++v) {
+        D3D12ComputeBinding bindings[2]{};
+        makeBindings(v, bindings);
+        D3D12ComputePassDesc pass{};
+        pass.dxilBytecode = {csBytes.data, csBytes.size};
+        pass.bindings = {bindings, 2u};
+        pass.groupCountX = kCount / 8u;
+        pass.groupCountY = 1u;
+        pass.groupCountZ = 1u;
+        pass.emitUavBarriersAfter = true;
+        CHECK(device.ExecuteComputePasses({&pass, 1u}).IsOk());
+        ++totalDispatches;
+        CHECK(diag.computeRootSigCacheEntries <= D3D12Device::kComputeRootSigCacheCapacity);
+        CHECK(diag.computePsoCacheEntries <= D3D12Device::kComputePsoCacheCapacity);
+    }
+
+    CHECK(diag.computeRootSigCacheEntries == D3D12Device::kComputeRootSigCacheCapacity);
+    CHECK(diag.computePsoCacheEntries == D3D12Device::kComputePsoCacheCapacity);
+    CHECK(diag.computeRootSigCacheEvictions >= rsEvict0 + 8u);
+    CHECK(diag.computePsoCacheEvictions >= psoEvict0 + 8u);
+
+    // Re-running the 4 most-recently-used variants must produce 4 hits, 0 misses, 0 evictions.
+    const u64 rsHitsBeforeMru = diag.computeRootSigCacheHits;
+    const u64 rsMissBeforeMru = diag.computeRootSigCacheMisses;
+    const u64 rsEvictBeforeMru = diag.computeRootSigCacheEvictions;
+    const u64 psoHitsBeforeMru = diag.computePsoCacheHits;
+    const u64 psoMissBeforeMru = diag.computePsoCacheMisses;
+    const u64 psoEvictBeforeMru = diag.computePsoCacheEvictions;
+    D3D12ComputeBinding batchBindings[4][2]{};
+    D3D12ComputePassDesc batchPasses[4]{};
+    for (u32 k = 0u; k < 4u; ++k) {
+        makeBindings(kOverfill - 4u + k, batchBindings[k]);
+        batchPasses[k].dxilBytecode = {csBytes.data, csBytes.size};
+        batchPasses[k].bindings = {batchBindings[k], 2u};
+        batchPasses[k].groupCountX = kCount / 8u;
+        batchPasses[k].groupCountY = 1u;
+        batchPasses[k].groupCountZ = 1u;
+        batchPasses[k].emitUavBarriersAfter = true;
+    }
+    CHECK(device.ExecuteComputePasses({batchPasses, 4u}).IsOk());
+    totalDispatches += 4u;
+    CHECK(diag.computeRootSigCacheHits == rsHitsBeforeMru + 4u);
+    CHECK(diag.computeRootSigCacheMisses == rsMissBeforeMru);
+    CHECK(diag.computeRootSigCacheEvictions == rsEvictBeforeMru);
+    CHECK(diag.computePsoCacheHits == psoHitsBeforeMru + 4u);
+    CHECK(diag.computePsoCacheMisses == psoMissBeforeMru);
+    CHECK(diag.computePsoCacheEvictions == psoEvictBeforeMru);
+
+    // Re-running variant 0 (evicted by LRU) must cleanly miss & evict one older entry without leaking COM objects.
+    const u64 rsMissBeforeOld = diag.computeRootSigCacheMisses;
+    const u64 rsEvictBeforeOld = diag.computeRootSigCacheEvictions;
+    const u64 psoMissBeforeOld = diag.computePsoCacheMisses;
+    const u64 psoEvictBeforeOld = diag.computePsoCacheEvictions;
+    D3D12ComputeBinding oldBindings[2]{};
+    makeBindings(0u, oldBindings);
+    D3D12ComputePassDesc oldPass{};
+    oldPass.dxilBytecode = {csBytes.data, csBytes.size};
+    oldPass.bindings = {oldBindings, 2u};
+    oldPass.groupCountX = kCount / 8u;
+    oldPass.groupCountY = 1u;
+    oldPass.groupCountZ = 1u;
+    oldPass.emitUavBarriersAfter = true;
+    CHECK(device.ExecuteComputePasses({&oldPass, 1u}).IsOk());
+    ++totalDispatches;
+    CHECK(diag.computeRootSigCacheMisses == rsMissBeforeOld + 1u);
+    CHECK(diag.computeRootSigCacheEvictions == rsEvictBeforeOld + 1u);
+    CHECK(diag.computePsoCacheMisses == psoMissBeforeOld + 1u);
+    CHECK(diag.computePsoCacheEvictions == psoEvictBeforeOld + 1u);
+    CHECK(diag.computeRootSigCacheEntries == D3D12Device::kComputeRootSigCacheCapacity);
+    CHECK(diag.computePsoCacheEntries == D3D12Device::kComputePsoCacheCapacity);
+
+    u32 readback[kCount]{};
+    CHECK(device.ReadbackBuffer(buf, 0u, {reinterpret_cast<u8*>(readback), sizeof(readback)}).IsOk());
+    for (u32 i = 0; i < kCount; ++i) {
+        if (readback[i] != initial[i] + totalDispatches) {
+            printf("eviction compute mismatch [%u] actual=%u expected=%u\n", i, readback[i],
+                   initial[i] + totalDispatches);
+            return false;
+        }
+    }
+    CHECK(device.DestroyBuffer(extraBuf).IsOk());
+    CHECK(device.DestroyBuffer(buf).IsOk());
+    printf("compute cache boundary eviction verified (cap=%u/%u dispatches=%u evictions=%llu/%llu hits=%llu/%llu)\n",
+           D3D12Device::kComputeRootSigCacheCapacity, D3D12Device::kComputePsoCacheCapacity, totalDispatches,
+           static_cast<unsigned long long>(diag.computeRootSigCacheEvictions),
+           static_cast<unsigned long long>(diag.computePsoCacheEvictions),
+           static_cast<unsigned long long>(diag.computeRootSigCacheHits),
+           static_cast<unsigned long long>(diag.computePsoCacheHits));
     return true;
 }
 
 // Dimension 3 (non-fatal failures): OOB upload rejection, bad DXIL & invalid PSO rejection with ZERO D3D12 errors.
-bool ExerciseInvalidInputsAndOob(D3D12Device& device, const char* vsPath, const char* psPath, const char* csPath) {
+bool ExerciseInvalidInputsAndOob(D3D12Device& device, const D3D12Diagnostics& diag, const char* vsPath,
+                                 const char* psPath, const char* csPath) {
     // 1. OOB buffer creation & WriteBuffer rejection + preservation of prior valid bytes.
     CHECK(device.CreateBuffer({"zero", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 0u}).IsErr());
     CHECK(device.CreateBuffer({"overflow", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU,
@@ -375,8 +539,18 @@ bool ExerciseInvalidInputsAndOob(D3D12Device& device, const char* vsPath, const 
         CHECK(device.DestroyShaderModule(vsMod).IsOk() && device.DestroyShaderModule(psMod).IsOk());
     }
 
-    // 3. Invalid compute passes: bad DXIL + OOB compute binding + misaligned CBV/Raw/Structured.
+    // 3. Invalid compute passes: bad DXIL + OOB compute binding + misaligned CBV/Raw/Structured + OOB dispatch.
+    // Must fail preflight cleanly without polluting the compute cache (0 D3D12 errors).
     {
+        const u64 rsHitsBefore = diag.computeRootSigCacheHits;
+        const u64 rsMissBefore = diag.computeRootSigCacheMisses;
+        const u64 rsEvictBefore = diag.computeRootSigCacheEvictions;
+        const u32 rsEntriesBefore = diag.computeRootSigCacheEntries;
+        const u64 psoHitsBefore = diag.computePsoCacheHits;
+        const u64 psoMissBefore = diag.computePsoCacheMisses;
+        const u64 psoEvictBefore = diag.computePsoCacheEvictions;
+        const u32 psoEntriesBefore = diag.computePsoCacheEntries;
+
         D3D12ComputeBinding b{};
         b.kind = D3D12ComputeBinding::Kind::StructuredUav;
         b.buffer = buf;
@@ -416,7 +590,29 @@ bool ExerciseInvalidInputsAndOob(D3D12Device& device, const char* vsPath, const 
             b.byteSize = 64u;
             badPass.groupCountX = 0u;
             CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+
+            // Dispatch groupCountX > 65535 (D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) rejected.
+            badPass.groupCountX = 65536u;
+            CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+
+            // Non-storage buffer bound as UAV rejected.
+            auto nonStorageRes = device.CreateBuffer(
+                {"non_storage", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 64u});
+            CHECK(nonStorageRes.IsOk());
+            b.buffer = nonStorageRes.Value();
+            badPass.groupCountX = 1u;
+            CHECK(device.ExecuteComputePasses({&badPass, 1u}).IsErr());
+            CHECK(device.DestroyBuffer(nonStorageRes.Value()).IsOk());
         }
+
+        CHECK(diag.computeRootSigCacheHits == rsHitsBefore);
+        CHECK(diag.computeRootSigCacheMisses == rsMissBefore);
+        CHECK(diag.computeRootSigCacheEvictions == rsEvictBefore);
+        CHECK(diag.computeRootSigCacheEntries == rsEntriesBefore);
+        CHECK(diag.computePsoCacheHits == psoHitsBefore);
+        CHECK(diag.computePsoCacheMisses == psoMissBefore);
+        CHECK(diag.computePsoCacheEvictions == psoEvictBefore);
+        CHECK(diag.computePsoCacheEntries == psoEntriesBefore);
     }
 
     CHECK(device.DestroyBuffer(buf).IsOk());
@@ -595,6 +791,9 @@ bool RetireByDeviceRemoved(D3D12Device& device, D3D12Diagnostics& log, Generatio
            static_cast<unsigned long>(log.dredPageFaultHr), log.dredNodeCount, log.dredTotalOps, log.dredCompletedOps,
            log.dredLastOp, log.dredLastCommandList, static_cast<unsigned long long>(log.faultAddress));
     CHECK(device.IsLost() && FAILED(log.removedReason));
+    CHECK(log.computeRootSigCacheEntries == 0u && log.computePsoCacheEntries == 0u);
+    if (log.computePsoCacheMisses > 0u)
+        CHECK(log.computeCacheFlushes >= 1u);
     if (log.validation) {
         // Live DRED API query must succeed (S_OK) on both auto-breadcrumbs and page fault outputs.
         // Note: synthetic CPU-side ID3D12Device5::RemoveDevice() on Windows 10 19041 does not trigger
@@ -626,6 +825,9 @@ bool RetireByDeviceReset(D3D12Device& device, D3D12Diagnostics& log, SwapchainHa
     const auto pres = device.Present(h, image.Value(), submit.Value());
     CHECK(pres.IsErr() && pres.GetError().code == ErrorCode::DeviceLost);
     CHECK(device.IsLost() && log.removedReason == DXGI_ERROR_DEVICE_RESET);
+    CHECK(log.computeRootSigCacheEntries == 0u && log.computePsoCacheEntries == 0u);
+    if (log.computePsoCacheMisses > 0u)
+        CHECK(log.computeCacheFlushes >= 1u);
     outPrevious = {submit.Value(), image.Value().texture, h, BufferHandle{}};
     printf("reset epoch=%u reason=0x%08lx lost=%u presents=%u\n", submit.Value().epoch,
            static_cast<unsigned long>(log.removedReason), static_cast<unsigned>(device.IsLost()), log.presents);
@@ -676,7 +878,7 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
                retired->token.epoch);
     }
     CHECK(device.ReconfigureSwapchain(h, 0, 0).IsErr());
-    CHECK(ExerciseInvalidInputsAndOob(device, vsPath, psPath, csPath));
+    CHECK(ExerciseInvalidInputsAndOob(device, diagnostics, vsPath, psPath, csPath));
 
     TextureHandle old{};
     for (u32 i = 0; i < 20; ++i) {
@@ -720,7 +922,7 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
             if (vsPath && psPath)
                 CHECK(Mesh(device, allocator, vsPath, psPath));
             if (csPath)
-                CHECK(ComputeCheck(device, csPath));
+                CHECK(ComputeCheck(device, diagnostics, csPath));
             auto canaryBuf = device.CreateBuffer(
                 {"canary", BufferUsage::Uniform | BufferUsage::CopyDst, MemoryType::CPUToGPU, 64u});
             CHECK(canaryBuf.IsOk());
@@ -763,8 +965,10 @@ bool Exercise(HWND window, D3D12Diagnostics& diagnostics, AllocatorContext alloc
     CHECK(device.DestroySwapchain(h).IsOk());
     if (vsPath && psPath)
         CHECK(Mesh(device, allocator, vsPath, psPath));
-    if (csPath)
-        CHECK(ComputeCheck(device, csPath));
+    if (csPath) {
+        CHECK(ComputeCheck(device, diagnostics, csPath));
+        CHECK(ComputeCacheBoundaryEvictionCheck(device, diagnostics, csPath));
+    }
     CHECK(device.WaitIdle().IsOk() && device.PendingDeferredCount() == 0);
     if (retired && retired->token.IsValid())
         CHECK(!device.IsComplete(retired->token) && device.GetTextureDesc(retired->texture).IsErr());
@@ -883,6 +1087,12 @@ bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator
     CHECK(retiredRemoved.token.IsValid() && FAILED(removedDiag.removedReason) && removedDiag.presents == 20u);
     CHECK(!removedDiag.errors && !removedDiag.warnings && !removedDiag.liveLeaks && !removedDiag.allocations &&
           !removedDiag.memoryBlocks);
+    CHECK(removedDiag.computeRootSigCacheEntries == 0u && removedDiag.computePsoCacheEntries == 0u);
+    if (csPath) {
+        CHECK(removedDiag.computeRootSigCacheMisses >= 1u && removedDiag.computeRootSigCacheHits >= 3u &&
+              removedDiag.computePsoCacheMisses >= 1u && removedDiag.computePsoCacheHits >= 3u &&
+              removedDiag.computeCacheFlushes >= 1u);
+    }
     CHECK(!alloc.ActiveBlocks() && !alloc.ActiveBytes());
     CHECK(removedDiag.suppressedMessages == 0u);
     if (validation) {
@@ -903,6 +1113,12 @@ bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator
           resetDiag.presents == 20u);
     CHECK(!resetDiag.errors && !resetDiag.warnings && !resetDiag.liveLeaks && !resetDiag.allocations &&
           !resetDiag.memoryBlocks);
+    CHECK(resetDiag.computeRootSigCacheEntries == 0u && resetDiag.computePsoCacheEntries == 0u);
+    if (csPath) {
+        CHECK(resetDiag.computeRootSigCacheMisses >= 1u && resetDiag.computeRootSigCacheHits >= 3u &&
+              resetDiag.computePsoCacheMisses >= 1u && resetDiag.computePsoCacheHits >= 3u &&
+              resetDiag.computeCacheFlushes >= 1u);
+    }
     CHECK(!alloc.ActiveBlocks() && !alloc.ActiveBytes());
     CHECK(resetDiag.suppressedMessages == 0u);
     printf("phase2_reset_teardown errors=%u warnings=%u liveLeaks=%u allocs=%u heaps=%u cpuBytes=%llu\n",
@@ -916,6 +1132,13 @@ bool Recovery(HWND window, D3D12Diagnostics& log, nova::rhi::test::TestAllocator
     CHECK(!log.removedReason && strcmp(removedDiag.adapter, log.adapter) == 0);
     CHECK(!log.errors && !log.warnings && !log.liveLeaks && !log.suppressedMessages);
     CHECK(!log.allocations && !log.memoryBlocks && !alloc.ActiveBlocks() && !alloc.ActiveBytes());
+    CHECK(log.computeRootSigCacheEntries == 0u && log.computePsoCacheEntries == 0u);
+    if (csPath) {
+        CHECK(log.computeRootSigCacheMisses >= 1u && log.computeRootSigCacheHits >= 7u &&
+              log.computePsoCacheMisses >= 1u && log.computePsoCacheHits >= 7u &&
+              log.computeRootSigCacheEvictions >= 8u && log.computePsoCacheEvictions >= 8u &&
+              log.computeCacheFlushes >= 1u);
+    }
     return true;
 }
 #endif
@@ -978,13 +1201,21 @@ int main(int argc, char** argv) {
     }
     DestroyWindow(window);
     printf("adapter=%s tier=%u validation=%u presents=%u resizes=%u dpi=%u waits=%llu errors=%u warnings=%u "
-           "liveLeaks=%u suppressed=%u allocations=%u heaps=%u cpuBytes=%llu\n",
+           "liveLeaks=%u suppressed=%u allocations=%u heaps=%u cpuBytes=%llu "
+           "csCacheRs=%llu/%llu/%llu csCachePso=%llu/%llu/%llu csCacheFlushes=%u\n",
            log.adapter, log.bindingTier, static_cast<unsigned>(log.validation), log.presents, log.swapchainResizes,
            log.dpi, static_cast<unsigned long long>(log.fenceWaits), log.errors, log.warnings, log.liveLeaks,
            log.suppressedMessages, log.allocations, log.memoryBlocks,
-           static_cast<unsigned long long>(alloc.ActiveBytes()));
+           static_cast<unsigned long long>(alloc.ActiveBytes()),
+           static_cast<unsigned long long>(log.computeRootSigCacheHits),
+           static_cast<unsigned long long>(log.computeRootSigCacheMisses),
+           static_cast<unsigned long long>(log.computeRootSigCacheEvictions),
+           static_cast<unsigned long long>(log.computePsoCacheHits),
+           static_cast<unsigned long long>(log.computePsoCacheMisses),
+           static_cast<unsigned long long>(log.computePsoCacheEvictions), log.computeCacheFlushes);
     return ok && log.presents >= 20u && !log.errors && !log.warnings && !log.liveLeaks && !log.suppressedMessages &&
-                   !log.allocations && !log.memoryBlocks && !alloc.ActiveBlocks()
+                   !log.allocations && !log.memoryBlocks && !log.computeRootSigCacheEntries &&
+                   !log.computePsoCacheEntries && !alloc.ActiveBlocks()
                ? 0
                : 1;
 }

@@ -55,6 +55,15 @@ struct D3D12Diagnostics {
     u32 swapchainResizes = 0;
     u32 suppressedMessages = 0;
     u32 dpi = 96;
+    u64 computeRootSigCacheHits = 0;
+    u64 computeRootSigCacheMisses = 0;
+    u64 computeRootSigCacheEvictions = 0;
+    u64 computePsoCacheHits = 0;
+    u64 computePsoCacheMisses = 0;
+    u64 computePsoCacheEvictions = 0;
+    u32 computeRootSigCacheEntries = 0;
+    u32 computePsoCacheEntries = 0;
+    u32 computeCacheFlushes = 0;
 };
 
 struct D3D12ComputeBinding {
@@ -104,6 +113,9 @@ struct D3D12IndirectDrawDesc {
 // Rebuild a fresh device on loss. No CPU fallback or implicit validation downgrade.
 class D3D12Device final : public DeviceBase {
 public:
+    static constexpr u32 kComputeRootSigCacheCapacity = 64u;
+    static constexpr u32 kComputePsoCacheCapacity = 64u;
+
     explicit D3D12Device(AllocatorContext allocator) noexcept;
     ~D3D12Device() override;
     [[nodiscard]] Result<void> Open(D3D12Surface& surface, D3D12Diagnostics& diagnostics, bool validation = false);
@@ -138,8 +150,12 @@ public:
 
 private:
     struct Impl;
+    struct ComputeCache;
     Impl* m_impl = nullptr;
+    ComputeCache* m_computeCache = nullptr;
     bool m_ready = false;
+    void FlushComputeCache() noexcept;
+    void DestroyComputeCache() noexcept;
     [[nodiscard]] Result<void> OnBackendPreflightFrame(const FramePreflightRequest& request) const noexcept override;
     void OnBackendDestroy(ResourceKind kind, u64 raw, u64 backendId) noexcept override;
     void OnDeviceLostMarked(ErrorCode reason) noexcept override;
