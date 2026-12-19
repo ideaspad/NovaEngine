@@ -613,6 +613,238 @@ inline void RunTd021BufferSyncTests(AllocatorContext alloc, CheckFn check) {
     (void)dev.DestroyBuffer(bufA);
     (void)dev.DestroyBuffer(bufB);
     (void)dev.DestroyBuffer(bufC);
+
+    // 12. VulkanDevice::WriteBuffer -> ValidateAndTrackDirectBufferWrite -> CopyBufferToTexture
+    //     ground-truth TD-015 tracking & zero-pollution failure rollback regression tests.
+    {
+        class DirectWriteVkMirrorDevice final : public DeviceBase {
+        public:
+            DirectWriteVkMirrorDevice(AllocatorContext a, const DeviceCaps& caps, const DeviceDesc& d) noexcept
+                : DeviceBase(a, caps, d) {}
+
+            bool trackDirectWrite = true;
+            bool hostVisible = true;
+            bool failFlush = false;
+            bool loseDeviceDuringWrite = false;
+            u32 onBufferWriteCount = 0u;
+
+            [[nodiscard]] Result<void> WriteBuffer(BufferHandle buffer, u64 offset, Span<const u8> bytes) override {
+                const Result<void> op = EnsureOperational();
+                if (op.IsErr()) {
+                    return op;
+                }
+                const Result<NormalizedBufferDesc> desc = GetBufferDesc(buffer);
+                if (desc.IsErr()) {
+                    return Result<void>::Failure(desc.GetError());
+                }
+                const NormalizedBufferDesc d = desc.Value();
+                if (offset > d.size || bytes.Size() > d.size - offset || (!bytes.Data() && bytes.Size()) ||
+                    (!HasUsage(d.usage, BufferUsage::CopyDst) && !HasUsage(d.usage, BufferUsage::MapWrite))) {
+                    return Result<void>::Failure(MakeError(ErrorCode::InvalidArgument, "upload range or usage"));
+                }
+                if (!bytes.Size()) {
+                    return ValidateAndTrackDirectBufferWrite(buffer, offset, 0u);
+                }
+                if (!hostVisible) {
+                    return Result<void>::Failure(MakeError(ErrorCode::InvalidState, "not host visible"));
+                }
+                if (loseDeviceDuringWrite) {
+                    MarkDeviceLost(ErrorCode::DeviceLost);
+                    return Result<void>::Failure(MakeError(ErrorCode::DeviceLost, "device lost"));
+                }
+                if (failFlush) {
+                    return Result<void>::Failure(MakeError(ErrorCode::InternalError, "flush mapped range"));
+                }
+                if (trackDirectWrite) {
+                    return ValidateAndTrackDirectBufferWrite(buffer, offset, bytes.Size());
+                }
+                return Result<void>::Success();
+            }
+
+        private:
+            void OnBufferWrite(u64 /*handleRaw*/, u64 /*offset*/, u64 /*sizeBytes*/) noexcept override {
+                ++onBufferWriteCount;
+            }
+        };
+
+        DeviceCaps vkCaps = NullDevice::NullCaps();
+        vkCaps.backend = BackendType::Vulkan;
+        DeviceDesc vkDesc{};
+        vkDesc.backend = BackendType::Vulkan;
+        DirectWriteVkMirrorDevice vkDev(alloc, vkCaps, vkDesc);
+        check(vkDev.IsInitialized(), "vk_writebuf_mirror_initialized");
+
+        BufferDesc stDesc{};
+        stDesc.size = 64u;
+        stDesc.usage = BufferUsage::CopySrc | BufferUsage::CopyDst | BufferUsage::MapWrite;
+        stDesc.memory = MemoryType::CPUToGPU;
+        auto stOk = vkDev.CreateBuffer(stDesc);
+        auto stUntracked = vkDev.CreateBuffer(stDesc);
+        auto stPartial = vkDev.CreateBuffer(stDesc);
+        auto stErr = vkDev.CreateBuffer(stDesc);
+        auto stStale = vkDev.CreateBuffer(stDesc);
+
+        BufferDesc roDesc{};
+        roDesc.size = 64u;
+        roDesc.usage = BufferUsage::Vertex;
+        roDesc.memory = MemoryType::GPUOnly;
+        auto stReadOnly = vkDev.CreateBuffer(roDesc);
+
+        TextureDesc vkTexDesc{};
+        vkTexDesc.dimension = TextureDimension::Dim2D;
+        vkTexDesc.extent = {4u, 4u, 1u};
+        vkTexDesc.mipLevels = 1u;
+        vkTexDesc.arrayLayers = 1u;
+        vkTexDesc.format = Format::RGBA8Unorm;
+        vkTexDesc.usage = TextureUsage::Sampled | TextureUsage::CopyDst;
+        auto texOk = vkDev.CreateTexture(vkTexDesc);
+        auto texUntracked = vkDev.CreateTexture(vkTexDesc);
+        auto texPartial = vkDev.CreateTexture(vkTexDesc);
+
+        check(stOk.IsOk() && stUntracked.IsOk() && stPartial.IsOk() && stErr.IsOk() && stStale.IsOk() &&
+                      stReadOnly.IsOk() && texOk.IsOk() && texUntracked.IsOk() && texPartial.IsOk(),
+              "vk_writebuf_create_resources");
+
+        if (stOk.IsOk() && stUntracked.IsOk() && stPartial.IsOk() && stErr.IsOk() && stStale.IsOk() &&
+            stReadOnly.IsOk() && texOk.IsOk() && texUntracked.IsOk() && texPartial.IsOk()) {
+            u8 pixels64[64]{};
+            for (u32 i = 0; i < 64u; ++i) {
+                pixels64[i] = static_cast<u8>(0xA0u + (i & 0x3Fu));
+            }
+
+            // (a) Happy path: WriteBuffer -> IsBufferRangeWritten -> CopyBufferToTexture -> IsTextureSubresourceWritten.
+            check(!vkDev.IsBufferRangeWritten(stOk.Value(), 0u, 64u), "vk_writebuf_initial_unwritten");
+            check(!vkDev.IsTextureSubresourceWritten(texOk.Value(), 0u, 0u, TextureAspect::Color),
+                  "vk_writebuf_tex_initial_unwritten");
+            check(vkDev.WriteBuffer(stOk.Value(), 0u, Span<const u8>(pixels64, 64u)).IsOk(),
+                  "vk_writebuf_direct_write_ok");
+            check(vkDev.IsBufferRangeWritten(stOk.Value(), 0u, 64u), "vk_writebuf_range_tracked");
+            check(vkDev.onBufferWriteCount == 1u, "vk_writebuf_hook_called");
+
+            auto submitCopy = [&](BufferHandle src, TextureHandle dst) -> bool {
+                CommandEncoder copyEnc;
+                if (copyEnc.Initialize(vkDev, alloc).IsErr()) {
+                    return false;
+                }
+                BufferTextureCopy copyDesc{};
+                copyDesc.buffer = src;
+                copyDesc.bufferOffset = 0u;
+                copyDesc.bytesPerRow = 16u;
+                copyDesc.rowsPerImage = 4u;
+                copyDesc.texture = dst;
+                copyDesc.extent = {4u, 4u, 1u};
+                if (copyEnc.CopyBufferToTexture(copyDesc).IsErr()) {
+                    return false;
+                }
+                auto cb = copyEnc.Finish();
+                if (cb.IsErr()) {
+                    return false;
+                }
+                return vkDev.Submit(cb.Value()).IsOk();
+            };
+
+            check(submitCopy(stOk.Value(), texOk.Value()), "vk_writebuf_copy_submit_ok");
+            check(vkDev.IsTextureSubresourceWritten(texOk.Value(), 0u, 0u, TextureAspect::Color),
+                  "vk_writebuf_copy_marks_tex_written");
+
+            // (b) Exact pre-fix regression contrast: omitting ValidateAndTrackDirectBufferWrite leaves
+            //     srcBuf->writtenRanges empty and CopyBufferToTexture fails to mark the texture written.
+            vkDev.trackDirectWrite = false;
+            check(vkDev.WriteBuffer(stUntracked.Value(), 0u, Span<const u8>(pixels64, 64u)).IsOk(),
+                  "vk_writebuf_untracked_write_ok");
+            check(!vkDev.IsBufferRangeWritten(stUntracked.Value(), 0u, 64u),
+                  "vk_writebuf_untracked_range_empty");
+            check(submitCopy(stUntracked.Value(), texUntracked.Value()), "vk_writebuf_untracked_copy_submit");
+            check(!vkDev.IsTextureSubresourceWritten(texUntracked.Value(), 0u, 0u, TextureAspect::Color),
+                  "vk_writebuf_untracked_leaves_tex_unwritten");
+            vkDev.trackDirectWrite = true;
+
+            // (c) Partial staging range writes: [0,32) alone must not launder [0,64) texture copy;
+            //     adding [32,64) covers [0,64) and marks texture written.
+            check(vkDev.WriteBuffer(stPartial.Value(), 0u, Span<const u8>(pixels64, 32u)).IsOk(),
+                  "vk_writebuf_partial_first_half");
+            check(vkDev.IsBufferRangeWritten(stPartial.Value(), 0u, 32u), "vk_writebuf_partial_0_32_tracked");
+            check(!vkDev.IsBufferRangeWritten(stPartial.Value(), 0u, 64u), "vk_writebuf_partial_0_64_incomplete");
+            check(submitCopy(stPartial.Value(), texPartial.Value()), "vk_writebuf_partial_copy_submit_1");
+            check(!vkDev.IsTextureSubresourceWritten(texPartial.Value(), 0u, 0u, TextureAspect::Color),
+                  "vk_writebuf_partial_does_not_launder_tex");
+            check(vkDev.WriteBuffer(stPartial.Value(), 32u, Span<const u8>(pixels64 + 32u, 32u)).IsOk(),
+                  "vk_writebuf_partial_second_half");
+            check(vkDev.IsBufferRangeWritten(stPartial.Value(), 0u, 64u), "vk_writebuf_partial_merged_full");
+            check(submitCopy(stPartial.Value(), texPartial.Value()), "vk_writebuf_partial_copy_submit_2");
+            check(vkDev.IsTextureSubresourceWritten(texPartial.Value(), 0u, 0u, TextureAspect::Color),
+                  "vk_writebuf_partial_complete_marks_tex_written");
+
+            // (d) Zero-pollution failure rollback checks on fresh unwritten buffer stErr.
+            const u32 writesBeforeErr = vkDev.onBufferWriteCount;
+            check(vkDev.WriteBuffer(stErr.Value(), 0u, Span<const u8>()).IsOk(), "vk_writebuf_zero_len_ok");
+            check(!vkDev.IsBufferRangeWritten(stErr.Value(), 0u, 1u), "vk_writebuf_zero_len_no_track");
+            check(vkDev.WriteBuffer(stErr.Value(), 65u, Span<const u8>()).Code() == ErrorCode::InvalidArgument,
+                  "vk_writebuf_zero_len_oob_rejected");
+            check(vkDev.WriteBuffer(stErr.Value(), 60u, Span<const u8>(pixels64, 8u)).Code() ==
+                          ErrorCode::InvalidArgument,
+                  "vk_writebuf_oob_rejected");
+            check(vkDev.WriteBuffer(stErr.Value(), UINT64_MAX, Span<const u8>(pixels64, 4u)).Code() ==
+                          ErrorCode::InvalidArgument,
+                  "vk_writebuf_overflow_rejected");
+            // ARR-01: Span(nullptr, N) clamps size to 0, so it acts as a no-op zero-length write with zero tracking.
+            check(vkDev.WriteBuffer(stErr.Value(), 0u, Span<const u8>(nullptr, 4u)).IsOk(),
+                  "vk_writebuf_null_span_clamps_empty");
+            check(!vkDev.IsBufferRangeWritten(stErr.Value(), 0u, 4u), "vk_writebuf_null_span_no_pollution");
+            check(vkDev.WriteBuffer(stReadOnly.Value(), 0u, Span<const u8>(pixels64, 8u)).Code() ==
+                          ErrorCode::InvalidArgument,
+                  "vk_writebuf_readonly_usage_rejected");
+            check(!vkDev.IsBufferRangeWritten(stReadOnly.Value(), 0u, 8u), "vk_writebuf_readonly_no_pollution");
+
+            const BufferHandle staleHandle = stStale.Value();
+            check(vkDev.DestroyBuffer(staleHandle).IsOk(), "vk_writebuf_destroy_stale");
+            check(vkDev.WriteBuffer(staleHandle, 0u, Span<const u8>(pixels64, 4u)).Code() == ErrorCode::InvalidHandle,
+                  "vk_writebuf_stale_handle_rejected");
+
+            DirectWriteVkMirrorDevice otherEpochDev(alloc, vkCaps, vkDesc);
+            auto otherBuf = otherEpochDev.CreateBuffer(stDesc);
+            check(otherBuf.IsOk(), "vk_writebuf_other_epoch_buf");
+            if (otherBuf.IsOk()) {
+                check(vkDev.WriteBuffer(otherBuf.Value(), 0u, Span<const u8>(pixels64, 4u)).Code() ==
+                              ErrorCode::CrossContext,
+                      "vk_writebuf_cross_epoch_rejected");
+                (void)otherEpochDev.DestroyBuffer(otherBuf.Value());
+            }
+
+            vkDev.hostVisible = false;
+            check(vkDev.WriteBuffer(stErr.Value(), 0u, Span<const u8>(pixels64, 16u)).IsErr(),
+                  "vk_writebuf_non_host_visible_rejected");
+            vkDev.hostVisible = true;
+            check(!vkDev.IsBufferRangeWritten(stErr.Value(), 0u, 16u), "vk_writebuf_non_host_visible_no_pollution");
+
+            vkDev.failFlush = true;
+            check(vkDev.WriteBuffer(stErr.Value(), 0u, Span<const u8>(pixels64, 16u)).IsErr(),
+                  "vk_writebuf_flush_fail_rejected");
+            vkDev.failFlush = false;
+            check(!vkDev.IsBufferRangeWritten(stErr.Value(), 0u, 16u), "vk_writebuf_flush_fail_no_pollution");
+
+            check(vkDev.onBufferWriteCount == writesBeforeErr, "vk_writebuf_failed_writes_no_hook");
+
+            vkDev.loseDeviceDuringWrite = true;
+            check(vkDev.WriteBuffer(stErr.Value(), 0u, Span<const u8>(pixels64, 16u)).Code() == ErrorCode::DeviceLost,
+                  "vk_writebuf_device_lost_rejected");
+            vkDev.loseDeviceDuringWrite = false;
+            check(!vkDev.IsBufferRangeWritten(stErr.Value(), 0u, 16u), "vk_writebuf_device_lost_no_pollution");
+            check(vkDev.WriteBuffer(stErr.Value(), 0u, Span<const u8>(pixels64, 16u)).Code() == ErrorCode::DeviceLost,
+                  "vk_writebuf_post_lost_rejected");
+            check(vkDev.onBufferWriteCount == writesBeforeErr, "vk_writebuf_lost_no_hook");
+
+            (void)vkDev.WaitIdle();
+            (void)vkDev.DestroyTexture(texPartial.Value());
+            (void)vkDev.DestroyTexture(texUntracked.Value());
+            (void)vkDev.DestroyTexture(texOk.Value());
+            (void)vkDev.DestroyBuffer(stReadOnly.Value());
+            (void)vkDev.DestroyBuffer(stErr.Value());
+            (void)vkDev.DestroyBuffer(stPartial.Value());
+            (void)vkDev.DestroyBuffer(stUntracked.Value());
+            (void)vkDev.DestroyBuffer(stOk.Value());
+        }
+    }
 }
 
 } // namespace nova::td021_test

@@ -1065,6 +1065,9 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
     if (r.IsErr()) {
         return r;
     }
+    if (!m_impl) {
+        return Fail("vulkan device not open", ErrorCode::InvalidState);
+    }
     auto desc = GetBufferDesc(buffer);
     if (desc.IsErr()) {
         return Result<void>::Failure(desc.GetError());
@@ -1075,7 +1078,7 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
         return Fail("upload range or usage", ErrorCode::InvalidArgument);
     }
     if (!bytes.Size()) {
-        return Ok();
+        return ValidateAndTrackDirectBufferWrite(buffer, offset, 0u);
     }
     if (bytes.Data() == nullptr) {
         return Fail("null write buffer bytes", ErrorCode::InvalidArgument);
@@ -1123,6 +1126,11 @@ Result<void> VulkanDevice::WriteBuffer(BufferHandle buffer, u64 offset, Span<con
     p.log.flushOffset = range.offset;
     p.log.flushBytes = range.size;
     r = p.Status(vkFlushMappedMemoryRanges(p.device, 1, &range), "flush mapped range");
+    if (r.IsOk()) {
+        // Track committed direct host write in DeviceBase ONLY after the flush
+        // succeeds so failed writes never pollute writtenRanges (TD-015).
+        r = ValidateAndTrackDirectBufferWrite(buffer, offset, bytes.Size());
+    }
     if (r.IsOk()) {
         const bool keepGpuState = p.bufferSync.HasActiveInFlight(buffer.value, o->overflowSubmit, m_completedValue) ||
                                   AnyAccess(o->state.access & AllWriteAccess());
