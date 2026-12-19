@@ -846,7 +846,7 @@ def run_stage4_project_builder(
 
     # Export 3: Compiled Web WASM delivery (signed + validated + Node WASM smoke)
     web_wasm_out = pdir / "export_web_compiled"
-    # Templates compile project shader passes. The executable accepts built-in layouts only.
+    # TD-019 allows valid project shaderPasses in compiled Web Runtime2D; invalid specs must fail before publication.
     compiled_proj = pdir / "compiled_project"
     shutil.copytree(proj, compiled_proj)
     compiled_config = compiled_proj / config.name
@@ -855,11 +855,15 @@ def run_stage4_project_builder(
         "--profile", "release-2d-web-static", "--web-script-profile", "nano-aot",
         "--signing-key", signing_key, "--compile-native",
     ]
+    invalid_shader_passes = [{
+        **passes[0],
+        "vertex": ["missing.vertex", "shaders/missing_pass.slang", "vertexMain"],
+    }]
     compiled_cfg = dict(proj_cfg)
     del compiled_cfg["shaderPasses"]
-    for field, value, stage, code in (
-        ("gameId", "com.novaengine.e2ebake", "01_validate_config", "invalid_project_config"),
-        ("shaderPasses", passes, "04_cook_assets", "shader_coverage"),
+    for field, value, stage, code, expected_field in (
+        ("gameId", "com.novaengine.e2ebake", "01_validate_config", "invalid_project_config", "gameId"),
+        ("shaderPasses", invalid_shader_passes, "04_cook_assets", "shader_artifact", "shaderPasses[0].vertex[1]"),
     ):
         bad_out = pdir / f"neg_compiled_{field}"
         compiled_config.write_text(json.dumps({**compiled_cfg, field: value}), encoding="utf-8")
@@ -869,7 +873,7 @@ def run_stage4_project_builder(
         )
         error = json.loads(rejected.stderr)
         require(error["stage"] == stage and error["code"] == code
-                and error["details"]["field"] == field and not bad_out.exists(),
+                and error["details"]["field"] == expected_field and not bad_out.exists(),
                 f"expected compiled Web {field} rejection before publication: {error}")
     compiled_config.write_text(json.dumps(compiled_cfg), encoding="utf-8")
     res_wasm, _ = invoke(
