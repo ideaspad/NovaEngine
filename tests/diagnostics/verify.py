@@ -133,8 +133,21 @@ def main():
     node_m = re.search(r"v(\d+)\.", node_ver)
     require(node_m and int(node_m.group(1)) >= 20, f"Node version >= 20 required, got: {node_ver}")
 
+    expected_headers = (
+        "debug_draw.hpp",
+        "diag_profile.hpp",
+        "diagnostics.hpp",
+        "log_crash.hpp",
+        "memory_pressure.hpp",
+        "presentation_telemetry.hpp",
+        "telemetry.hpp",
+    )
     headers = sorted(MODULE.glob("*.hpp"))
-    require(len(headers) == 6, f"expected 6 public headers in engine/diagnostics/, got {len(headers)}")
+    header_names = tuple(h.name for h in headers)
+    require(
+        len(headers) == len(expected_headers) and header_names == expected_headers,
+        f"expected {len(expected_headers)} public headers {list(expected_headers)} in engine/diagnostics/, got {len(headers)}: {list(header_names)}",
+    )
     all_sources = [*headers, *sorted(MODULE.glob("*.cpp")), *sorted(HERE.glob("*.hpp")), *sorted(HERE.glob("*.cpp"))]
     for source in all_sources:
         text = source.read_text(encoding="utf-8")
@@ -244,7 +257,16 @@ def main():
 
             found_src = ROOT / "engine/foundation/nova_foundation.cpp"
             found_obj = build / "nova_foundation.cpp.o"
-            diag_srcs = sorted(MODULE.glob("*.cpp"))
+            diag_srcs = [
+                MODULE / name
+                for name in (
+                    "debug_draw.cpp",
+                    "diag_profile.cpp",
+                    "log_crash.cpp",
+                    "memory_pressure.cpp",
+                    "telemetry.cpp",
+                )
+            ]
             target_srcs = {
                 "nova_diagnostics_tests": HERE / "test_diagnostics.cpp",
                 "nova_diagnostics_purity_probe": HERE / "purity_probe.cpp",
