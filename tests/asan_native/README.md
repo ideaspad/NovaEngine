@@ -1,4 +1,27 @@
-# N02 Windows x64 容器内存检测
+# N02 Windows x64 原生核心测试与容器内存检测
+
+本目录提供 Windows x64 MSVC C++20（`/W4 /WX /GR- /EHs-c-`，严格遵守 [ADR-0012](../../docs/adr/0012-stl-boundary.md) 零 STL）原生核心测试与 Sanitizer 活性验证入口，落位 [ADR-0024](../../docs/adr/0024-four-platform-delivery.md) 四平台验证补建，不改动根 `CMakeLists.txt`、`CMakePresets.json`、`ci/check_ctest.py` 或 `tests/final-review/` 登记表。
+
+## 1. 独立 CMake + 5 维度原生核心与 Sanitizer 入口（`run_native_tests.py`）
+
+包含独立工程 `CMakeLists.txt`、5 维度零 STL 探针 `native_san_probe.cpp` 与驱动脚本 `run_native_tests.py`：
+
+- **Release + Debug 原生 x64 CTest**：编译并运行 Foundation / Memory / Handle / Container Rollback / Scene / VFX（`nova_native_foundation_tests`、`nova_native_handle_tests`、`nova_native_container_san_tests`、`nova_native_scene_tests`、`nova_native_vfx_data_tests`、`nova_native_vfx_purity_probe`、`nova_native_san_probe`）并校对 PE32+ x64 与 JUnit 报告。
+- **5 维度实测**：Normal、Boundary、Failure（`oob_heap` / `oob_stack` / `uaf_heap` / `uaf_nova` / `invalid_handle` / `leak_nova` / Debug CRT `leak_raw`）、Recovery（OOM/提交回滚后恢复分配与执行）、Real Perf（QPC 高精度原生计时 + 0 泄漏）。
+- **诚实 MSVC `/fsanitize=address` 探测**：若选定工具集含 `clang_rt.asan_dynamic-x86_64.dll` 等 x64 ASan 运行库，则全量构建 ASan Release CTest（13/13）并实跑 LIVE 负例探针（必须非零退出且产出对应 ASan 诊断）；若宿主缺少 x64 ASan 运行库，则诚实记录 `BLOCKED` 与真实编译/链接报错，绝不伪造 `LIVE`。
+
+```powershell
+# 1) 使用默认 vcvars64.bat（若工具集缺 x64 ASan 运行库则诚实报告 BLOCKED）
+python -B tests/asan_native/run_native_tests.py --output "F:/NovaChecks/swarm-70e1620/n02-win-native-ctest/run-default"
+
+# 2) 指定匹配版本 MSVC x64 ASan 运行库目录运行全量 LIVE ASan 校验（加 --require-asan 强制阻断缺库）
+python -B tests/asan_native/run_native_tests.py --output "F:/NovaChecks/swarm-70e1620/n02-win-native-ctest/run-live-asan" --asan-root "<msvc-14.44-asan-root>" --require-asan
+
+# 3) Python 契约单测（覆盖 verify.py 与 run_native_tests.py）
+python -B -m unittest discover -s tests/asan_native -p "test_*.py" -v
+```
+
+## 2. 既有 SUST-01 MSVC ASan 入口（`verify.py`）
 
 在 x64 MSVC 开发者命令行中从仓库根目录运行。需要 C++20、Windows SDK 和匹配工具集版本的 x64 AddressSanitizer 运行库、导入库与符号解析器。输出目录必须在仓外且为空。
 
