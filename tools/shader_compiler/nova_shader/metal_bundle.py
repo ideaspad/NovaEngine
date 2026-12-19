@@ -20,9 +20,14 @@ _METAL_KIND_CLASS = {
     "storage_texture_rw": "texture",
     "sampler": "sampler",
 }
+_WRITABLE_STORAGE_KINDS = frozenset({"storage_buffer_rw", "storage_texture_rw"})
+METAL_STAGE_LIMITS = {"buffer": 31, "texture": 8, "sampler": 16}
+MIN_IOS_BASELINE = 15 << 16  # ADR-0031: iOS / iPadOS 15.0 (0x000F0000)
+MIN_MSL_BASELINE = (2 << 16) | (4 << 8)  # ADR-0031: MSL 2.4 (0x00020400)
 _STAGES = ("vertex", "fragment", "compute")
 _STAGE_CODE = {"vertex": 1, "fragment": 2, "compute": 4}
 _STAGE_BY_CODE = {1: "vertex", 2: "fragment", 4: "compute"}
+_MTLB_STAGE_TYPE = {"vertex": 0, "fragment": 1, "compute": 2}
 _ORIENTATIONS = ("Direct", "OffscreenFbo")
 _LIMIT = 64 << 20
 
@@ -33,12 +38,20 @@ def _require(condition, message, code="shader_stage"):
 
 
 def _lock(min_ios, msl_version):
-    _require(all(type(v) is int and 0x10000 <= v <= 0xFFFFFFFF for v in (min_ios, msl_version)),
-             "missing or invalid iPhoneOS/MSL lock", "shader_target")
+    _require(type(min_ios) is int and MIN_IOS_BASELINE <= min_ios <= 0xFFFFFFFF,
+             "iPhoneOS deployment target must be >= 15.0 (ADR-0031)", "shader_target")
+    _require(type(msl_version) is int and MIN_MSL_BASELINE <= msl_version <= 0xFFFFFFFF
+             and (msl_version & 0xFF) == 0 and ((msl_version >> 8) & 0xFF) <= 99,
+             "MSL target version must be >= 2.4 with zero patch (ADR-0031)", "shader_target")
 
 
 def validate_device_library(data, min_ios, msl_version):
-    """Check the linked MTLB target, independently of the NVSH metadata."""
+    """Check the linked MTLB target, independently of the NVSH metadata.
+
+    Returns a mapping {function_name: mtlb_type_or_None} for any functions carrying
+    NAME/TYPE tags in the MTLB function list (empty dict for minimal structural vectors).
+    """
+    _lock(min_ios, msl_version)
     # The executable platform byte combines the 64-bit flag with platform
     # 2 (iOS). An iOS simulator library has 0x87 instead of 0x82.
     _require(len(data) >= 92 and data[:6] == b"MTLB\x01\x00" and data[10:12] == b"\x00\x82",
@@ -52,13 +65,16 @@ def validate_device_library(data, min_ios, msl_version):
     count, = struct.unpack_from("<I", data, start)
     cursor = start + 4
     _require(count, "empty Metal function list")
+    functions = {}
     for _ in range(count):
         _require(cursor + 4 <= end, "truncated Metal function")
-        length, = struct.unpack_from("<I", data, cursor)
-        stop = cursor + length
-        _require(length >= 8 and stop <= end and data[stop - 4:stop] == b"ENDT", "invalid Metal function")
+        rec_length, = struct.unpack_from("<I", data, cursor)
+        stop = cursor + rec_length
+        _require(rec_length >= 8 and stop <= end and data[stop - 4:stop] == b"ENDT", "invalid Metal function")
         cursor += 4
-        found = False
+        found_vers = False
+        func_name = None
+        func_type = None
         while cursor < stop - 4:
             _require(cursor + 6 <= stop - 4, "truncated Metal function tag")
             tag, n = struct.unpack_from("<4sH", data, cursor)
@@ -66,26 +82,49 @@ def validate_device_library(data, min_ios, msl_version):
             _require(cursor + n <= stop - 4, "invalid Metal function tag size")
             if tag == b"VERS":
                 # VERS contains AIR major/minor followed by MSL major/minor.
-                _require(not found and n == 8 and struct.unpack_from("<HH", data, cursor + 4) ==
-                         (msl_version >> 16, (msl_version >> 8) & 255) and not msl_version & 255,
+                _require(not found_vers and n == 8, "invalid Metal version tag", "shader_target")
+                air_major, _air_minor, msl_major, msl_minor = struct.unpack_from("<4H", data, cursor)
+                _require(air_major > 0 and (msl_major, msl_minor) == (msl_version >> 16, (msl_version >> 8) & 255),
                          "Metal language version mismatch", "shader_target")
-                found = True
+                found_vers = True
+            elif tag == b"NAME":
+                raw_name = bytes(data[cursor:cursor + n])
+                _require(func_name is None and n >= 2 and raw_name[-1] == 0 and b"\x00" not in raw_name[:-1],
+                         "invalid Metal function NAME tag")
+                try:
+                    func_name = raw_name[:-1].decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ShaderError("shader_stage", "NVSH v2: invalid UTF-8 Metal function NAME") from exc
+                _require(func_name not in functions, "duplicate Metal function NAME in library")
+            elif tag == b"TYPE":
+                _require(func_type is None and n == 1, "invalid Metal function TYPE tag")
+                ft = data[cursor]
+                _require(ft in (0, 1, 2), "unsupported Metal function TYPE")
+                func_type = ft
             cursor += n
-        _require(found, "missing Metal language version")
+        _require(found_vers, "missing Metal language version")
+        if func_name is not None:
+            functions[func_name] = func_type
         cursor = stop
     _require(cursor == end, "invalid Metal function count")
+    return functions
 
 
 def metal_bindings(resources, stage):
     """Canonical Metal indices, independent for each stage and binding kind."""
+    _require(stage in _STAGES, "invalid Metal shader stage")
     slots = {"buffer": 2 if stage == "vertex" else 0, "texture": 0, "sampler": 0}
     result = []
     for group, binding, kind, *_ in resources:
         metal_kind = _METAL_KIND_CLASS.get(kind)
         _require(metal_kind in slots and type(group) is int and type(binding) is int
                  and 0 <= group < 4 and 0 <= binding < 16, "invalid resource slot")
+        if kind in _WRITABLE_STORAGE_KINDS:
+            _require(stage == "compute", "writable storage resource requires compute stage")
         _require(not result or result[-1][:2] < [group, binding], "unordered or duplicate resource")
-        result.append([group, binding, 0, metal_kind, slots[metal_kind]])
+        index = slots[metal_kind]
+        _require(index < METAL_STAGE_LIMITS[metal_kind], f"Metal {metal_kind} index exceeds stage limit")
+        result.append([group, binding, 0, metal_kind, index])
         slots[metal_kind] += 1
     return result
 
@@ -108,6 +147,7 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
     _require(1 <= len(stages) <= 4096, "invalid stage count")
     stages = sorted(stages, key=lambda st: st["variantKey"])
     libraries = {}
+    library_functions = {}
     bindings = bytearray()
     names = bytearray()
     records = []
@@ -121,19 +161,26 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
         digest = _digest(st["payloadSha256"])
         if digest not in libraries:
             _require(sha256(data).digest() == digest, "library digest mismatch")
-            validate_device_library(data, min_ios, msl_version)
+            library_functions[digest] = validate_device_library(data, min_ios, msl_version)
             libraries[digest] = data
         else:
             _require(libraries[digest] == data, "library digest collision")
         stage, orientation = st["stage"], st["outputOrientation"]
         _require(stage in _STAGES and orientation in _ORIENTATIONS
                  and (stage == "vertex" or orientation == "Direct"), "invalid stage or orientation")
-        name = st["entryPoint"]
-        _require(isinstance(name, str) and name and "\0" not in name, "invalid entry point")
+        name_str = st["entryPoint"]
+        _require(isinstance(name_str, str) and name_str and "\0" not in name_str, "invalid entry point")
+        lib_funcs = library_functions[digest]
+        if lib_funcs:
+            _require(name_str in lib_funcs, "entry point missing from Metal library")
+            if lib_funcs[name_str] is not None:
+                _require(lib_funcs[name_str] == _MTLB_STAGE_TYPE[stage],
+                         "Metal library function type disagrees with stage")
         try:
-            name = name.encode("utf-8")
+            name = name_str.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ShaderError("shader_stage", "invalid UTF-8 entry point") from exc
+        _require(len(name) <= 127, "entry point exceeds 127 UTF-8 bytes")
         mapping = st["reflection"]["metalBindings"]
         _require(mapping == metal_bindings(st["reflection"]["layout"]["resources"], stage),
                  "bindings do not match reflection")
@@ -184,6 +231,7 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
              and payload == (names + name_size + 7) & ~7 and payload < size, "invalid table ranges")
     _require(checksum == _checksum(raw), "checksum mismatch")
     libraries = []
+    library_functions = []
     cursor = names + name_size
     for i in range(nl):
         digest, offset, length, ios, msl = _LIBRARY.unpack_from(raw, lo + i * 48)
@@ -193,8 +241,9 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
                  and not any(raw[cursor:offset]), "invalid library range or padding")
         cursor = offset + length
         _require(sha256(memoryview(raw)[offset:cursor]).digest() == digest, "library digest mismatch")
-        validate_device_library(memoryview(raw)[offset:cursor], min_ios, msl_version)
+        funcs = validate_device_library(memoryview(raw)[offset:cursor], min_ios, msl_version)
         libraries.append(digest)
+        library_functions.append(funcs)
     _require(cursor == size, "trailing content")
     result, aliases, used = {}, {}, set()
     cursor, first, prev = names, 0, b""
@@ -203,7 +252,7 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
         _require(key > prev and sid in _STAGE_BY_CODE and direction in (0, 1) and not (sid != 1 and direction)
                  and pad == 0 and not any(tail), "invalid stage, order or reserved bytes")
         _require(lib < nl and start == first and start + count <= nm and off == cursor
-                 and length and off + length <= names + name_size, "invalid stage ranges")
+                 and 0 < length <= 127 and off + length <= names + name_size, "invalid stage ranges")
         try:
             name = raw[off:off + length].decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -216,6 +265,12 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
             mapping.append([g, b, elem, _KINDS[kind - 1], index])
         stage = _STAGE_BY_CODE[sid]
         _require(mapping == metal_bindings([(g, b, k) for g, b, _, k, _ in mapping], stage), "invalid resource mapping")
+        lib_funcs = library_functions[lib]
+        if lib_funcs:
+            _require(name in lib_funcs, "entry point missing from Metal library")
+            if lib_funcs[name] is not None:
+                _require(lib_funcs[name] == _MTLB_STAGE_TYPE[stage],
+                         "Metal library function type disagrees with stage")
         identity = (sid, layout, reflection, mapping)
         _require(aliases.setdefault((lib, name), identity) == identity, "conflicting library entry")
         used.add(lib)

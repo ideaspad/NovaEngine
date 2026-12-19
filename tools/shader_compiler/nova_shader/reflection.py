@@ -76,6 +76,39 @@ _LEGACY_TO_UNIFIED_KIND = {
 
 MAX_WORKGROUP_AXIS = 1024
 MAX_WORKGROUP_INVOCATIONS = 1024
+APPLE3_MAX_THREADS_PER_THREADGROUP = 512
+APPLE4_MAX_THREADS_PER_THREADGROUP = 1024
+APPLE3_MAX_THREADGROUP_MEMORY_BYTES = 16384
+APPLE4_MAX_THREADGROUP_MEMORY_BYTES = 32768
+
+
+def validate_metal_compute_limits(
+    workgroup_size,
+    shared_memory_bytes=0,
+    *,
+    max_threads_per_threadgroup=APPLE4_MAX_THREADS_PER_THREADGROUP,
+    max_threadgroup_memory_bytes=APPLE4_MAX_THREADGROUP_MEMORY_BYTES,
+    source="<reflection>",
+):
+    """Validate Metal compute threadgroup size and threadgroup memory against family/pipeline caps."""
+    if not isinstance(workgroup_size, (list, tuple)) or len(workgroup_size) != 3:
+        raise ShaderError("shader_stage", "compute stage missing 3D workgroupSize [x,y,z]", source)
+    if any(type(v) is not int or v <= 0 or v > MAX_WORKGROUP_AXIS for v in workgroup_size):
+        raise ShaderError("shader_stage", f"invalid compute workgroupSize {workgroup_size!r}", source)
+    invocations = workgroup_size[0] * workgroup_size[1] * workgroup_size[2]
+    if invocations > max_threads_per_threadgroup:
+        raise ShaderError(
+            "shader_stage",
+            f"Metal compute threadgroup invocations {invocations} exceed limit {max_threads_per_threadgroup}",
+            source,
+        )
+    if type(shared_memory_bytes) is not int or shared_memory_bytes < 0 or shared_memory_bytes > max_threadgroup_memory_bytes:
+        raise ShaderError(
+            "shader_stage",
+            f"Metal compute threadgroup memory {shared_memory_bytes!r} exceeds limit {max_threadgroup_memory_bytes}",
+            source,
+        )
+    return [int(workgroup_size[0]), int(workgroup_size[1]), int(workgroup_size[2])]
 
 _SCALAR_VEC_MAT_MAP = {
     "float": ("f32", 1, 1),
@@ -626,13 +659,19 @@ def reflect_to_unified(
     blocks = []
     bindings = []
     slot_counters = {}
-    has_storage = False
+    seen_slots = set()
+    explicit_phys_slots = set()
+    has_storage_buffer = False
+    has_storage_texture = False
     for grp in legacy_reflection["groups"]:
         g_idx = int(grp["group"])
         for entry in grp["entries"]:
             b_idx = int(entry["binding"])
             if not (0 <= g_idx < 4 and 0 <= b_idx < 16):
                 raise ShaderError("shader_stage", f"resource slot ({g_idx},{b_idx}) out of Nova bounds", source)
+            if (g_idx, b_idx) in seen_slots:
+                raise ShaderError("shader_stage", f"duplicate resource slot ({g_idx},{b_idx})", source)
+            seen_slots.add((g_idx, b_idx))
             if entry.get("count", 1) != 1:
                 raise ShaderError("shader_stage", f"unexpanded resource array at ({g_idx},{b_idx})", source)
             kind = _LEGACY_TO_UNIFIED_KIND.get(entry["type"])
@@ -645,11 +684,22 @@ def reflect_to_unified(
                         f"storage resource {kind!r} at ({g_idx},{b_idx}) is forbidden on ({target}, {backend_type})",
                         source,
                     )
-                has_storage = True
+                if kind in UNIFIED_WRITABLE_KINDS and stage != "compute":
+                    raise ShaderError(
+                        "shader_stage",
+                        f"writable storage resource {kind!r} at ({g_idx},{b_idx}) is only allowed in compute stage",
+                        source,
+                    )
+                if kind in ("storage_buffer_ro", "storage_buffer_rw"):
+                    has_storage_buffer = True
+                else:
+                    has_storage_texture = True
             access = UNIFIED_ACCESS_BY_KIND[kind]
             phys_slot = entry.get("physicalSlot")
             if phys_slot is None:
                 phys_slot = _compute_canonical_physical_slot(kind, g_idx, b_idx, stage, slot_counters)
+            else:
+                explicit_phys_slots.add((g_idx, b_idx))
             if kind == "buffer":
                 flat_members = _flatten_v2_members(entry.get("members", []), source=source)
                 byte_size = int(entry["blockSize"])
@@ -710,8 +760,13 @@ def reflect_to_unified(
                     "members": [],
                 })
 
-    if stage == "compute" and has_storage and "StorageBuffer" not in required_capabilities:
-        required_capabilities = sorted({*required_capabilities, "StorageBuffer"})
+    if stage == "compute":
+        caps = set(required_capabilities)
+        if has_storage_buffer:
+            caps.add("StorageBuffer")
+        if has_storage_texture:
+            caps.add("StorageTexture")
+        required_capabilities = sorted(caps)
 
     resources.sort(key=lambda r: (r[0], r[1]))
     blocks.sort(key=lambda b: (b[0], b[1]))
@@ -739,6 +794,11 @@ def reflect_to_unified(
     if (target, backend_type) == ("ios", "Metal"):
         from .metal_bundle import metal_bindings
         metal = metal_bindings(resources, stage)
+        metal_slot_by_key = {(row[0], row[1]): row[4] for row in metal}
+        for binding_desc in bindings:
+            slot_key = (binding_desc["group"], binding_desc["binding"])
+            if slot_key not in explicit_phys_slots and slot_key in metal_slot_by_key:
+                binding_desc["physicalSlot"] = metal_slot_by_key[slot_key]
 
     out = {
         "layout": {"inputs": inputs, "resources": resources},
@@ -866,6 +926,8 @@ def reflect(request, raw, cross):
         offset = min(field["offset"] for field in fields)
         end = max(field["offset"] + field["size"] for field in fields)
         push.append(dict(name=block["name"], visibility=visibility, offset=offset, size=end-offset, members=fields))
+    if stage == "compute" and raw.get("inputs"):
+        raise ShaderError("shader_stage", "compute stage must not declare vertex inputs", source)
     layout = attributes(raw.get("inputs", []) if stage == "vertex" else [], source)
     stage_interface = None
     if stage in ("vertex", "fragment"):
@@ -881,9 +943,20 @@ def reflect(request, raw, cross):
                 if "location" in v
             ],
         }
+    entry_meta = raw["entryPoints"][0]
+    workgroup_size = entry_meta.get("workgroup_size")
+    if stage == "compute":
+        spec_flags = entry_meta.get("workgroup_size_is_spec_constant_id") or []
+        if any(spec_flags):
+            raise ShaderError("shader_stage", "compute workgroupSize cannot use specialization constants", source)
+        if (not isinstance(workgroup_size, (list, tuple)) or len(workgroup_size) != 3
+                or any(type(v) is not int or v <= 0 or v > MAX_WORKGROUP_AXIS for v in workgroup_size)
+                or workgroup_size[0] * workgroup_size[1] * workgroup_size[2] > MAX_WORKGROUP_INVOCATIONS):
+            raise ShaderError("shader_stage", f"invalid compute workgroupSize {workgroup_size!r}", source)
+        workgroup_size = [int(workgroup_size[0]), int(workgroup_size[1]), int(workgroup_size[2])]
     result = dict(schema=1, entry=request.spec["entry"], stage=stage, vertexLayout=layout, groups=groups,
                   pushConstants=push, layoutSha256=digest(canonical([groups, layout, push])),
-                  workgroupSize=raw["entryPoints"][0].get("workgroup_size"))
+                  workgroupSize=workgroup_size)
     if stage_interface is not None:
         result["stageInterface"] = stage_interface
     return result

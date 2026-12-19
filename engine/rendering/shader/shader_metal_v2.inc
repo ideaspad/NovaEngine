@@ -5,15 +5,67 @@ namespace {
 constexpr uint64_t kMetalStageBytes = 128;
 constexpr uint64_t kMetalLibraryBytes = 48;
 constexpr uint64_t kMetalRemapBytes = 20;
+constexpr uint32_t kMinMetalIosVersion = 0x000F0000u; // ADR-0031: iOS / iPadOS 15.0
+constexpr uint32_t kMinMetalMslVersion = 0x00020400u; // ADR-0031: MSL 2.4
+constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
+
+[[nodiscard]] constexpr uint8_t ExpectedMtlbFunctionType(rhi::ShaderStage stage) noexcept {
+    switch (stage) {
+        case rhi::ShaderStage::Vertex: return 0u;
+        case rhi::ShaderStage::Fragment: return 1u;
+        case rhi::ShaderStage::Compute: return 2u;
+        default: return 0xFFu;
+    }
+}
+
+[[nodiscard]] bool ExtractMtlbFunctionMeta(const uint8_t* data, uint64_t recordStart, uint64_t stop,
+                                           StringView& outName, bool& outHasName,
+                                           uint8_t& outType, bool& outHasType) noexcept {
+    outName = {};
+    outHasName = false;
+    outType = 0xFFu;
+    outHasType = false;
+    uint64_t cursor = recordStart + 4u;
+    while (cursor < stop - 4u) {
+        if (cursor + 6u > stop - 4u) {
+            return false;
+        }
+        const uint8_t* tag = data + cursor;
+        const uint16_t n = ReadLe16(tag + 4u);
+        cursor += 6u + n;
+        if (cursor > stop - 4u) {
+            return false;
+        }
+        if (!memcmp(tag, "NAME", 4u)) {
+            if (outHasName || n < 2u || tag[6u + n - 1u] != 0u) {
+                return false;
+            }
+            const StringView candidate(reinterpret_cast<const char*>(tag + 6u), static_cast<size_t>(n - 1u));
+            if (candidate.ContainsEmbeddedNul() || !candidate.CheckUtf8().IsValid()) {
+                return false;
+            }
+            outName = candidate;
+            outHasName = true;
+        } else if (!memcmp(tag, "TYPE", 4u)) {
+            if (outHasType || n != 1u || tag[6u] > 2u) {
+                return false;
+            }
+            outType = tag[6u];
+            outHasType = true;
+        }
+    }
+    return true;
+}
 
 // A valid NVSH checksum authenticates neither the platform nor the actual
 // deployment target. Inspect each linked MTLB once, before exposing any stage.
 [[nodiscard]] bool MatchesDeviceLibrary(const uint8_t* data, uint32_t size, uint32_t minIos,
                                          uint32_t msl) noexcept {
     // MTLB executable, 64-bit iPhoneOS (2). Simulator (7) is a distinct target.
-    if (size < 92 || memcmp(data, "MTLB", 4) || ReadLe16(data + 4) != 1 || data[10] != 0 || data[11] != 0x82 ||
+    if (minIos < kMinMetalIosVersion || !(msl >> 16u) || (msl & 255u) || ((msl >> 8u) & 255u) > 99u ||
+        size < 92 || memcmp(data, "MTLB", 4) || ReadLe16(data + 4) != 1 || data[10] != 0 || data[11] != 0x82 ||
         ReadLe16(data + 12) != minIos >> 16 || data[14] != ((minIos >> 8) & 255u) || data[15] != (minIos & 255u) ||
-        ReadLe64(data + 16) != size || (msl & 255u)) {
+        ReadLe64(data + 16) != size) {
         return false;
     }
     const uint64_t start = ReadLe64(data + 24);
@@ -27,17 +79,22 @@ constexpr uint64_t kMetalRemapBytes = 20;
     const uint32_t count = ReadLe32(data + start);
     uint64_t cursor = start + 4;
     const uint64_t end = cursor + length;
+    bool hasAnyName = false;
     for (uint32_t i = 0; i < count; ++i) {
         if (cursor + 4 > end) {
             return false;
         }
+        const uint64_t recordStart = cursor;
         const uint32_t bytes = ReadLe32(data + cursor);
         const uint64_t stop = cursor + bytes;
         if (bytes < 8 || stop > end || memcmp(data + stop - 4, "ENDT", 4)) {
             return false;
         }
         cursor += 4;
-        bool found = false;
+        bool foundVers = false;
+        bool foundName = false;
+        bool foundType = false;
+        StringView currentName{};
         while (cursor < stop - 4) {
             if (cursor + 6 > stop - 4) {
                 return false;
@@ -50,19 +107,93 @@ constexpr uint64_t kMetalRemapBytes = 20;
             }
             // VERS contains AIR major/minor followed by MSL major/minor.
             if (!memcmp(tag, "VERS", 4)) {
-                if (found || n != 8 || ReadLe16(tag + 10) != msl >> 16 ||
+                if (foundVers || n != 8 || ReadLe16(tag + 6) == 0u || ReadLe16(tag + 10) != msl >> 16 ||
                     ReadLe16(tag + 12) != ((msl >> 8) & 255u)) {
                     return false;
                 }
-                found = true;
+                foundVers = true;
+            } else if (!memcmp(tag, "NAME", 4)) {
+                if (foundName || n < 2u || tag[6u + n - 1u] != 0u) {
+                    return false;
+                }
+                const StringView candidate(reinterpret_cast<const char*>(tag + 6u), static_cast<size_t>(n - 1u));
+                if (candidate.ContainsEmbeddedNul() || !candidate.CheckUtf8().IsValid()) {
+                    return false;
+                }
+                currentName = candidate;
+                foundName = true;
+                hasAnyName = true;
+            } else if (!memcmp(tag, "TYPE", 4)) {
+                if (foundType || n != 1u || tag[6u] > 2u) {
+                    return false;
+                }
+                foundType = true;
             }
         }
-        if (!found) {
+        if (!foundVers) {
             return false;
+        }
+        if (foundName) {
+            // Reject duplicate function names within the same library (zero heap allocation).
+            uint64_t scan = start + 4u;
+            while (scan < recordStart) {
+                const uint32_t prevBytes = ReadLe32(data + scan);
+                const uint64_t prevStop = scan + prevBytes;
+                StringView prevName{};
+                bool prevHasName = false;
+                uint8_t prevType = 0xFFu;
+                bool prevHasType = false;
+                if (!ExtractMtlbFunctionMeta(data, scan, prevStop, prevName, prevHasName, prevType, prevHasType)) {
+                    return false;
+                }
+                if (prevHasName && prevName == currentName) {
+                    return false;
+                }
+                scan = prevStop;
+            }
         }
         cursor = stop;
     }
+    (void)hasAnyName;
     return count && cursor == end;
+}
+
+// When an MTLB carries NAME/TYPE tags (every real Apple metallib and full
+// fixtures), verify the stage's entry point exists and matches the stage type.
+[[nodiscard]] bool VerifyMetalLibraryEntry(const uint8_t* data, uint32_t size,
+                                           StringView entryPoint, rhi::ShaderStage stage) noexcept {
+    const uint8_t expectedType = ExpectedMtlbFunctionType(stage);
+    if (expectedType == 0xFFu || size < 92u) {
+        return false;
+    }
+    const uint64_t start = ReadLe64(data + 24);
+    const uint64_t length = ReadLe64(data + 32);
+    const uint32_t count = ReadLe32(data + start);
+    uint64_t cursor = start + 4u;
+    const uint64_t end = cursor + length;
+    bool hasNamedFunctions = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t bytes = ReadLe32(data + cursor);
+        const uint64_t stop = cursor + bytes;
+        if (stop > end) {
+            return false;
+        }
+        StringView funcName{};
+        bool hasName = false;
+        uint8_t funcType = 0xFFu;
+        bool hasType = false;
+        if (!ExtractMtlbFunctionMeta(data, cursor, stop, funcName, hasName, funcType, hasType)) {
+            return false;
+        }
+        if (hasName) {
+            hasNamedFunctions = true;
+            if (funcName == entryPoint) {
+                return !hasType || funcType == expectedType;
+            }
+        }
+        cursor = stop;
+    }
+    return !hasNamedFunctions;
 }
 
 [[nodiscard]] bool IsMetalPadding(const uint8_t* raw, uint64_t start, uint64_t end, size_t size) noexcept {
@@ -79,8 +210,13 @@ constexpr uint64_t kMetalRemapBytes = 20;
 
 [[nodiscard]] bool ReadMetalBindings(Array<MetalBindingRemap>& out, const uint8_t* rows,
                                       uint32_t count, rhi::ShaderStage stage) noexcept {
-    // Vertex buffers 0 and 1 belong to the vertex streams. Slots are
-    // stage-local. The device can impose additional capability limits.
+    if ((stage != rhi::ShaderStage::Vertex && stage != rhi::ShaderStage::Fragment &&
+         stage != rhi::ShaderStage::Compute) ||
+        count > kMaxMetalBindingsPerStage) {
+        return false;
+    }
+    // Vertex buffers 0 and 1 belong to the vertex streams. Fragment and compute
+    // buffers start at 0. Slots are stage-local; the device may cap further.
     uint32_t next[] = {0u, stage == rhi::ShaderStage::Vertex ? 2u : 0u, 0u, 0u};
     uint32_t previous = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -128,10 +264,17 @@ Result<void> ShaderArtifactBundle::LoadMetalV2(AllocatorContext allocator, Span<
         return Result<void>::Failure(MakeArtifactError(ErrorCode::IncompatibleContent, message, pos));
     };
     const uint8_t* src = bytes.Data();
-    if (src[13] != 1u || src[14] != 1u || src[15] || !(options.metalMinIosVersion >> 16u) ||
-        !(options.metalMslVersion >> 16u)) {
-        return reject("expected locked iPhoneOS arm64 target");
+    if (src[13] != 1u || src[14] != 1u || src[15] ||
+        options.metalMinIosVersion < kMinMetalIosVersion ||
+        !(options.metalMslVersion >> 16u) || (options.metalMslVersion & 255u) ||
+        ((options.metalMslVersion >> 8u) & 255u) > 99u) {
+        return reject("expected locked iPhoneOS 15.0+ arm64 target");
     }
+#if (defined(NOVA_SHIPPING) && NOVA_SHIPPING) || (defined(__APPLE__) && TARGET_OS_IOS)
+    if (options.metalMslVersion < kMinMetalMslVersion) {
+        return reject("iPhoneOS shipping target requires MSL 2.4+");
+    }
+#endif
     const uint32_t stages = ReadLe32(src + 20);
     const uint32_t libraries = ReadLe32(src + 28);
     const uint32_t mappings = ReadLe32(src + 36);
@@ -201,7 +344,8 @@ Result<void> ShaderArtifactBundle::LoadMetalV2(AllocatorContext allocator, Span<
         const uint32_t nameSize = ReadLe32(row + 108);
         const uint32_t mapCount = ReadLe32(row + 116);
         if (libraryIndex >= libraries || ReadLe16(row + 98) || ReadLe64(row + 120) ||
-            ReadLe32(row + 104) != nextName || nextName + nameSize > namesEnd ||
+            ReadLe32(row + 104) != nextName || !nameSize || nameSize > kMaxEntryPointBytes ||
+            nextName + nameSize > namesEnd ||
             ReadLe32(row + 112) != nextMap || nextMap + mapCount > mappings) {
             return reject("invalid Metal stage references", i + 1u);
         }
@@ -230,6 +374,13 @@ Result<void> ShaderArtifactBundle::LoadMetalV2(AllocatorContext allocator, Span<
             !IsValidSurfaceKind(art.surfaceKind) ||
             (art.stage != rhi::ShaderStage::Vertex && art.surfaceKind != ShaderSurfaceKind::Direct)) {
             return reject("invalid Metal stage type, orientation or entry point", i + 1u);
+        }
+        if (art.stage == rhi::ShaderStage::Compute && options.metalMslVersion < kMinMetalMslVersion) {
+            return reject("Metal compute stage requires MSL 2.4+", i + 1u);
+        }
+        if (!VerifyMetalLibraryEntry(art.payload.Data(), static_cast<uint32_t>(art.payload.Size()),
+                                     art.entryPoint, art.stage)) {
+            return reject("Metal library missing entry point or stage type mismatch", i + 1u);
         }
         if (!ReadMetalBindings(staged.m_metalBindings, raw + mappingOffset + nextMap * kMetalRemapBytes,
                                mapCount, art.stage)) {
