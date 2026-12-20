@@ -48,8 +48,7 @@ def _lock(min_ios, msl_version):
 def validate_device_library(data, min_ios, msl_version):
     """Check the linked MTLB target, independently of the NVSH metadata.
 
-    Returns a mapping {function_name: mtlb_type_or_None} for any functions carrying
-    NAME/TYPE tags in the MTLB function list (empty dict for minimal structural vectors).
+    Every function must identify both its entry point and its stage.
     """
     _lock(min_ios, msl_version)
     # The executable platform byte combines the 64-bit flag with platform
@@ -103,8 +102,8 @@ def validate_device_library(data, min_ios, msl_version):
                 func_type = ft
             cursor += n
         _require(found_vers, "missing Metal language version")
-        if func_name is not None:
-            functions[func_name] = func_type
+        _require(func_name is not None and func_type is not None, "missing Metal function NAME or TYPE")
+        functions[func_name] = func_type
         cursor = stop
     _require(cursor == end, "invalid Metal function count")
     return functions
@@ -171,11 +170,8 @@ def serialize_nvsh_v2(stages, payloads_by_key, *, min_ios, msl_version):
         name_str = st["entryPoint"]
         _require(isinstance(name_str, str) and name_str and "\0" not in name_str, "invalid entry point")
         lib_funcs = library_functions[digest]
-        if lib_funcs:
-            _require(name_str in lib_funcs, "entry point missing from Metal library")
-            if lib_funcs[name_str] is not None:
-                _require(lib_funcs[name_str] == _MTLB_STAGE_TYPE[stage],
-                         "Metal library function type disagrees with stage")
+        _require(name_str in lib_funcs, "entry point missing from Metal library")
+        _require(lib_funcs[name_str] == _MTLB_STAGE_TYPE[stage], "Metal library function type disagrees with stage")
         try:
             name = name_str.encode("utf-8")
         except UnicodeEncodeError as exc:
@@ -266,11 +262,8 @@ def parse_nvsh_v2(raw, *, min_ios, msl_version):
         stage = _STAGE_BY_CODE[sid]
         _require(mapping == metal_bindings([(g, b, k) for g, b, _, k, _ in mapping], stage), "invalid resource mapping")
         lib_funcs = library_functions[lib]
-        if lib_funcs:
-            _require(name in lib_funcs, "entry point missing from Metal library")
-            if lib_funcs[name] is not None:
-                _require(lib_funcs[name] == _MTLB_STAGE_TYPE[stage],
-                         "Metal library function type disagrees with stage")
+        _require(name in lib_funcs, "entry point missing from Metal library")
+        _require(lib_funcs[name] == _MTLB_STAGE_TYPE[stage], "Metal library function type disagrees with stage")
         identity = (sid, layout, reflection, mapping)
         _require(aliases.setdefault((lib, name), identity) == identity, "conflicting library entry")
         used.add(lib)

@@ -17,9 +17,13 @@ METAL_PATH = "shaders/ios/Metal/shaders.nvsh"
 
 def library_fixture():
     # Minimal MTLB envelope for structural validation. The module is not executable.
-    data = bytearray(118)
-    struct.pack_into("<4s5HBBQQQ", data, 0, b"MTLB", 1, 2, 6, 0x8200, 15, 0, 0, len(data), 88, 22)
-    struct.pack_into("<QQII4s5H4s", data, 72, 114, 4, 1, 22, b"VERS", 8, 2, 4, 2, 4, b"ENDT")
+    records = b"".join(
+        struct.pack("<I4s5H4sH7s4sHB4s", 42, b"VERS", 8, 2, 4, 2, 4,
+                    b"NAME", 7, name, b"TYPE", 1, kind, b"ENDT")
+        for kind, name in enumerate((b"vsMain", b"fsMain")))
+    data = bytearray(92) + records + bytes(4)
+    struct.pack_into("<4s5HBBQQQ", data, 0, b"MTLB", 1, 2, 6, 0x8200, 15, 0, 0, len(data), 88, len(records))
+    struct.pack_into("<QQI", data, 72, 92 + len(records), 4, 2)
     return bytes(data)
 
 
@@ -194,7 +198,7 @@ class NativePrewarmTests(unittest.TestCase):
                 verify_nvsh_v2_bytes(reseal(bad), **LOCK)
 
     def test_rehashed_metal_device_target(self):
-        for index in (0, 11, 12, 14, 15, 16, 24, 32, 72, 80, 88, 92, 96, 100, 106, 108, 110):
+        for index in (0, 11, 12, 14, 15, 16, 24, 32, 72, 80, 88, 92, 96, 100, 106, 108, 110, 123, 130):
             bad = bytearray(metal_wire())
             bad[424 + index] ^= 5 if index == 11 else 128
             bad[344:376] = hashlib.sha256(bad[424:]).digest()
@@ -218,6 +222,10 @@ class NativePrewarmTests(unittest.TestCase):
             for pos in (120, 152, 392, 412):
                 changed = bytearray(blob)
                 changed[pos] ^= 1
+                if pos == 412:
+                    # Keep the wire entry and MTLB name consistent so the manifest must catch the drift.
+                    changed[changed.index(blob[412:418], 424)] ^= 1
+                    changed[344:376] = hashlib.sha256(changed[424:]).digest()
                 modified = reseal(changed)
                 verify_nvsh_v2_bytes(modified, **LOCK)
                 path.write_bytes(modified)

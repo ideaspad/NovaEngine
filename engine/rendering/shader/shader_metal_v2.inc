@@ -79,7 +79,6 @@ constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
     const uint32_t count = ReadLe32(data + start);
     uint64_t cursor = start + 4;
     const uint64_t end = cursor + length;
-    bool hasAnyName = false;
     for (uint32_t i = 0; i < count; ++i) {
         if (cursor + 4 > end) {
             return false;
@@ -122,7 +121,6 @@ constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
                 }
                 currentName = candidate;
                 foundName = true;
-                hasAnyName = true;
             } else if (!memcmp(tag, "TYPE", 4)) {
                 if (foundType || n != 1u || tag[6u] > 2u) {
                     return false;
@@ -130,10 +128,10 @@ constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
                 foundType = true;
             }
         }
-        if (!foundVers) {
+        if (!foundVers || !foundName || !foundType) {
             return false;
         }
-        if (foundName) {
+        {
             // Reject duplicate function names within the same library (zero heap allocation).
             uint64_t scan = start + 4u;
             while (scan < recordStart) {
@@ -154,12 +152,10 @@ constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
         }
         cursor = stop;
     }
-    (void)hasAnyName;
     return count && cursor == end;
 }
 
-// When an MTLB carries NAME/TYPE tags (every real Apple metallib and full
-// fixtures), verify the stage's entry point exists and matches the stage type.
+// Match the stage to a named function of the expected type in the validated library.
 [[nodiscard]] bool VerifyMetalLibraryEntry(const uint8_t* data, uint32_t size,
                                            StringView entryPoint, rhi::ShaderStage stage) noexcept {
     const uint8_t expectedType = ExpectedMtlbFunctionType(stage);
@@ -171,7 +167,6 @@ constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
     const uint32_t count = ReadLe32(data + start);
     uint64_t cursor = start + 4u;
     const uint64_t end = cursor + length;
-    bool hasNamedFunctions = false;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t bytes = ReadLe32(data + cursor);
         const uint64_t stop = cursor + bytes;
@@ -185,15 +180,12 @@ constexpr uint32_t kMaxMetalBindingsPerStage = 64u;
         if (!ExtractMtlbFunctionMeta(data, cursor, stop, funcName, hasName, funcType, hasType)) {
             return false;
         }
-        if (hasName) {
-            hasNamedFunctions = true;
-            if (funcName == entryPoint) {
-                return !hasType || funcType == expectedType;
-            }
+        if (hasName && funcName == entryPoint) {
+            return hasType && funcType == expectedType;
         }
         cursor = stop;
     }
-    return !hasNamedFunctions;
+    return false;
 }
 
 [[nodiscard]] bool IsMetalPadding(const uint8_t* raw, uint64_t start, uint64_t end, size_t size) noexcept {

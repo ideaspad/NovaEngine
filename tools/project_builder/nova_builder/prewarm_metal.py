@@ -23,8 +23,8 @@ _MTLB_STAGE_TYPE = {1: 0, 2: 1, 4: 2}
 _METAL_SLOT_LIMITS = (0, 31, 8, 16)
 
 
-def _inspect_device_library(data: memoryview, ios: int, msl: int) -> dict[str, int | None] | None:
-    """Independently check the MTLB header, function language versions, and optional NAME/TYPE tags."""
+def _inspect_device_library(data: memoryview, ios: int, msl: int) -> dict[str, int] | None:
+    """Independently check the MTLB header, function language versions, and required NAME/TYPE tags."""
     if (ios < MIN_IOS_BASELINE or msl < MIN_MSL_BASELINE or (msl & 255)
             or ((msl >> 8) & 255) > 99):
         return None
@@ -38,7 +38,7 @@ def _inspect_device_library(data: memoryview, ios: int, msl: int) -> dict[str, i
         return None
     count, = struct.unpack_from("<I", data, start)
     pos = start + 4
-    functions: dict[str, int | None] = {}
+    functions: dict[str, int] = {}
     for _ in range(count):
         if pos + 4 > end:
             return None
@@ -84,8 +84,9 @@ def _inspect_device_library(data: memoryview, ios: int, msl: int) -> dict[str, i
             pos += n
         if version != (msl >> 16, (msl >> 8) & 255):
             return None
-        if func_name is not None:
-            functions[func_name] = func_type
+        if func_name is None or func_type is None:
+            return None
+        functions[func_name] = func_type
         pos = limit + 4
     return functions if (count > 0 and pos == end) else None
 
@@ -132,7 +133,7 @@ def verify_nvsh_v2_bytes(
     require(raw[56:88] == _compute_nvsh_bundle_sha256(raw), "bundle checksum", "shader_artifact")
 
     libraries = []
-    library_functions: list[dict[str, int | None]] = []
+    library_functions: list[dict[str, int]] = []
     cursor = payload
     previous_digest = bytes(32)
     for i in range(libs):
@@ -181,10 +182,8 @@ def verify_nvsh_v2_bytes(
             raise ShaderPackageError("shader_stage", "Invalid Metal entry UTF-8", field=field, **ctx) from exc
         require("\0" not in name, f"{field}.entryPoint")
         lib_funcs = library_functions[lib]
-        if lib_funcs:
-            require(name in lib_funcs, f"{field}.entryPoint missing from MTLB")
-            if lib_funcs[name] is not None:
-                require(lib_funcs[name] == _MTLB_STAGE_TYPE[stage], f"{field}.stage disagrees with MTLB TYPE")
+        require(name in lib_funcs, f"{field}.entryPoint missing from MTLB")
+        require(lib_funcs[name] == _MTLB_STAGE_TYPE[stage], f"{field}.stage disagrees with MTLB TYPE")
         bindings = []
         slots = [0, 2 if stage == 1 else 0, 0, 0]
         previous_point = (-1, -1)

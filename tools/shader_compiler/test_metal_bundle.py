@@ -38,29 +38,7 @@ def library_fixture(
     ios_maj, ios_min, ios_pat = min_ios >> 16, (min_ios >> 8) & 0xFF, min_ios & 0xFF
     msl_maj, msl_min = msl_version >> 16, (msl_version >> 8) & 0xFF
     if functions is None:
-        # Exact minimal 118-byte structural vector (VERS only).
-        data = bytearray(118)
-        struct.pack_into(
-            "<4s4HBBBBQQQ",
-            data,
-            0,
-            b"MTLB",
-            1,
-            2,
-            6,
-            file_type | (platform_byte << 8),
-            ios_maj & 0xFF,
-            ios_maj >> 8,
-            ios_min,
-            ios_pat,
-            len(data),
-            88,
-            22,
-        )
-        # Re-pack deployment target cleanly as <HBB at offset 12.
-        struct.pack_into("<HBB", data, 12, ios_maj, ios_min, ios_pat)
-        struct.pack_into("<QQII4s5H4s", data, 72, 114, 4, 1, 22, b"VERS", 8, 2, 4, msl_maj, msl_min, b"ENDT")
-        return bytes(data)
+        functions = [("vertexMain", 0), ("fragmentMain", 1)]
 
     records = bytearray()
     for fname, ftype in functions:
@@ -327,7 +305,9 @@ class MetalBundleTests(unittest.TestCase):
 
     def test_reject_rehashed_metal_target(self):
         raw = serialize_nvsh_v2(*fixture(), **LOCK)
-        for index in (0, 11, 12, 14, 15, 16, 24, 32, 72, 80, 88, 92, 96, 100, 106, 108, 110):
+        vers = library_fixture().index(b"VERS", 92)
+        for index in (0, 11, 12, 14, 15, 16, 24, 32, 72, 80, 88, 92, 96, 100, 106, 108, 110,
+                      vers, vers + 4, vers + 10, vers + 12, vers + 14):
             blob = bytearray(library_fixture())
             blob[index] ^= 5 if index == 11 else 128
             with self.subTest(index=index), self.assertRaises(ShaderError):
@@ -339,6 +319,26 @@ class MetalBundleTests(unittest.TestCase):
             bad[56:88] = sha256(bad).digest()
             with self.subTest(index=index), self.assertRaises(ShaderError):
                 parse_nvsh_v2(bad, **LOCK)
+
+    def test_missing_function_tags_in_resealed_library(self):
+        # Even an unreferenced malformed record must fail. Include the former VERS-only vector.
+        for record in ((None, None), (None, 2), ("untyped", None)):
+            for records in ([record], [("vertexMain", 0), ("fragmentMain", 1), record]):
+                with self.subTest(records=records), self.assertRaisesRegex(ShaderError, "NAME or TYPE"):
+                    validate_device_library(library_fixture(functions=records), **LOCK)
+        raw = serialize_nvsh_v2(*compute_and_graphics_fixture(), **LOCK)
+        lib = struct.unpack_from("<I", raw, 32)[0]
+        start = struct.unpack_from("<I", raw, 52)[0]
+        for tag in (b"NAME", b"TYPE"):
+            bad = bytearray(raw)
+            bad[bad.rindex(tag, start)] = ord("Z")
+            bad[lib:lib + 32] = sha256(bad[start:]).digest()
+            bad[56:88] = bytes(32)
+            bad[56:88] = sha256(bad).digest()
+            with self.subTest(tag=tag), self.assertRaisesRegex(ShaderError, "NAME or TYPE"):
+                parse_nvsh_v2(bytes(bad), **LOCK)
+            with self.subTest(tag=tag), self.assertRaises(ShaderPackageError):
+                verify_nvsh_v2_bytes(bytes(bad), **PREWARM_LOCK)
 
     def test_reject_wrong_bindings_and_conflicting_entry(self):
         stages, data = fixture()

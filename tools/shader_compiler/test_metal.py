@@ -62,6 +62,9 @@ class MetalDriverTests(unittest.TestCase):
         compiler = MetalCompiler(None)
         expected_entry = target_entry or ("nova_" + stage)
         refl = reflection if reflection is not None else {"metalBindings": []}
+        if mtlb is None:
+            kind = {"vertex": 0, "fragment": 1, "compute": 2}[stage]
+            mtlb = library_fixture(functions=[(expected_entry, kind)])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             tool = root / "metal"
@@ -98,7 +101,7 @@ class MetalDriverTests(unittest.TestCase):
                         elif fault == "missing_entry":
                             blob = library_fixture(functions=[("other_func", 0)])
                         else:
-                            blob = mtlb if mtlb is not None else library_fixture()
+                            blob = mtlb
                         (cwd / "stage.metallib").write_bytes(blob)
                 return subprocess.CompletedProcess(argv, 0, output.encode(), b"")
 
@@ -111,7 +114,7 @@ class MetalDriverTests(unittest.TestCase):
                 )
             self.assertIsNone(fault)
             payload, entry, tools, options = result
-            self.assertEqual((payload, entry), (mtlb if mtlb is not None else library_fixture(), expected_entry))
+            self.assertEqual((payload, entry), (mtlb, expected_entry))
             self.assertEqual(invocations[-2:], [
                 ["metal", "-std=ios-metal2.4", "-mios-version-min=15.0", "-c", "-x", "metal", "-", "-o", "stage.air"],
                 ["metal", "-mios-version-min=15.0", "stage.air", "-o", "stage.metallib"],

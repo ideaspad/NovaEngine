@@ -610,6 +610,23 @@ bool TestWireCodecAndMalformation() {
         CHECK(pTr.errorLatch.First().code == ContractError::OutOfCapacity && pTr.errorLatch.First().opIndex == 257u);
     }
 
+    {
+        ScriptBatchBudgetTracker budget{};
+        constexpr ScriptUnifiedOpCode op = ScriptUnifiedOpCode::PresPrefabPrewarm;
+        constexpr ErrorStage stage = ErrorStage::FixedStepPreflight;
+        CHECK(budget.TryAcceptOp(op, kScriptMaxBatchPayloadBytes, stage));
+        CHECK(!budget.TryAcceptOp(op, 1u, stage));
+        CHECK(budget.errorLatch.First().requiredCapacity == kScriptMaxBatchPayloadBytes + 1u);
+        budget.Reset();
+        CHECK(budget.TryAcceptOp(op, 1u, stage));
+        CHECK(!budget.TryAcceptOp(op, UINT32_MAX, stage));
+        const FirstError first = budget.errorLatch.First();
+        CHECK(first.code == ContractError::OutOfCapacity && first.opIndex == 2u);
+        CHECK(first.requiredCapacity == UINT32_MAX && first.availableCapacity == kScriptMaxBatchPayloadBytes);
+        CHECK(!budget.TryAcceptOp(op, 1u, stage) && budget.errorLatch.First() == first);
+        CHECK(budget.totalOps == 1u && budget.payloadBytes == 1u);
+    }
+
     // V09 64-bit AssetGUID precision non-collision: 0020000000000000 vs 0020000000000001
     AssetGUID g0{}, g1{}, gZero{};
     CHECK(ParseAssetGuidHex("0020000000000000", 16u, g0));

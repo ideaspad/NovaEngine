@@ -96,10 +96,13 @@ def _make_valid_dxil_stage(tag: str, stage: str) -> bytes:
     return bytes(buf)
 
 
-def _make_valid_mtlb(min_ios: int = 0x000F0000, msl_version: int = 0x00020400) -> bytes:
+def _make_valid_mtlb(entry: str, stage: str, min_ios: int = 0x000F0000, msl_version: int = 0x00020400) -> bytes:
     """Minimal structural iPhoneOS arm64 MTLB test fixture matching metal_bundle.validate_device_library."""
     vers_payload = struct.pack("<HHHH", 2, 4, msl_version >> 16, (msl_version >> 8) & 0xFF)
-    func_body = b"VERS" + struct.pack("<H", len(vers_payload)) + vers_payload + b"ENDT"
+    name = entry.encode("utf-8") + b"\x00"
+    kind = {"vertex": 0, "fragment": 1, "compute": 2}[stage]
+    func_body = (struct.pack("<4sH", b"NAME", len(name)) + name + struct.pack("<4sHB", b"TYPE", 1, kind)
+                 + b"VERS" + struct.pack("<H", len(vers_payload)) + vers_payload + b"ENDT")
     func_entry = struct.pack("<I", 4 + len(func_body)) + func_body
     fn_list_start = 88
     fn_list_len = len(func_entry)
@@ -185,11 +188,10 @@ def _build_synthetic_v3_package(
     is_metal = (target, backend_type) == ("ios", "Metal")
     bundle_path = f"shaders/{target}/{backend_type}/shaders.nvsh"
     min_ios, msl_ver = 0x000F0000, 0x00020400
-    mtlb = _make_valid_mtlb(min_ios, msl_ver) if is_metal else b""
 
-    def _payload(tag: str, stage: str, inputs=(), sampler_names=(), orient="Direct", has_ubo=True) -> bytes:
+    def _payload(tag: str, stage: str, inputs=(), sampler_names=(), orient="Direct", has_ubo=True) -> bytes | None:
         if is_metal:
-            return mtlb
+            return None  # _add_stage builds the library with the actual entry point.
         if is_dxil:
             return _make_valid_dxil_stage(tag, stage)
         if is_essl:
@@ -217,6 +219,7 @@ def _build_synthetic_v3_package(
             ep = "main"
         elif is_metal:
             ep = f"nova_{sid.replace('.', '_')}_{orient}"
+            pay = _make_valid_mtlb(ep, stage, min_ios, msl_ver)
         else:
             ep = entry
         rec = build_stage_record_v3(
@@ -712,7 +715,7 @@ class P08ContractsAndReflectionTests(unittest.TestCase):
             "metalBindings": metal_cs["metalBindings"],
         }
         validate_reflection_v3(v3_cs_refl, stage="compute", target="ios", backend_type="Metal")
-        pay = _make_valid_mtlb()
+        pay = _make_valid_mtlb("nova_metal_cs", "compute")
         cs_st = build_stage_record_v3(
             target="ios", backend_type="Metal", stage="compute",
             entry_point="nova_metal_cs", output_orientation="Direct",
