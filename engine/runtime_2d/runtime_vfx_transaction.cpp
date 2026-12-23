@@ -357,17 +357,27 @@ Result<void> Runtime2DAppImpl::PrepareVfxOutputSet(VfxOutputResourceSet& candida
     };
 
     auto staged = candidate.Initialize(allocator, vfxOutputGeneration);
-    if (staged.IsErr()) return staged;
+    if (staged.IsErr()) {
+        candidate.Reset();
+        return staged;
+    }
     failNextVfxRebuildForTest = false;
     staged = candidate.StageRebuild(vfxOutputGeneration + 1u, fb, specs.AsSpan(), resolver);
-    if (staged.IsErr()) return staged;
-    return candidate.CommitRebuildAtFrameBoundary(nullptr);
+    if (staged.IsErr()) {
+        candidate.Reset();
+        return staged;
+    }
+    staged = candidate.CommitRebuildAtFrameBoundary(nullptr);
+    if (staged.IsErr()) {
+        candidate.Reset();
+    }
+    return staged;
 }
 
 void Runtime2DAppImpl::CommitVfxOutputSet(VfxOutputResourceSet&& prepared) noexcept {
     vfxOutputSet = std::move(prepared);
     vfxOutputGeneration = vfxOutputSet.ActiveDeviceGeneration();
-    vfxSystem.SetEmissionSuspended(false);
+    vfxSystem.SetEmissionSuspended(vfxOutputSet.IsDeviceLost());
     lastVfxRenderStats = {};
     lastVfxRenderStats.outputState = static_cast<VfxOutputState>(static_cast<uint8_t>(vfxOutputSet.State()));
     lastVfxRenderStats.activeDeviceGeneration = vfxOutputGeneration;
@@ -375,7 +385,7 @@ void Runtime2DAppImpl::CommitVfxOutputSet(VfxOutputResourceSet&& prepared) noexc
     lastVfxRenderStats.isMultiEmitterEffect = hasLoadedVfxEffect && loadedVfxEffect.IsValid();
     lastVfxRenderStats.emitterCount = lastVfxRenderStats.isMultiEmitterEffect
         ? static_cast<uint32_t>(loadedVfxEffect.Compiled().Emitters().Size())
-        : (vfxHandle.IsValid() ? 1u : 0u);
+        : (vfxHandle.IsValid() && vfxSystem.IsAlive(vfxHandle) ? 1u : 0u);
 }
 
 } // namespace nova::runtime2d

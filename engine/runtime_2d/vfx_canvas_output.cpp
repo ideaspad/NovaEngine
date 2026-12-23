@@ -67,6 +67,34 @@ namespace {
     return Vec2(inst.worldPosition.x + sx * c - sy * s, inst.worldPosition.y + sx * s + sy * c);
 }
 
+[[nodiscard]] Vec2 TransformLocalVector2D(Vec2 localVec, const vfx::EffectInstanceState& inst) noexcept {
+    const float sx = localVec.x * inst.worldScale.x;
+    const float sy = localVec.y * inst.worldScale.y;
+    float s = 0.0f;
+    float c = 1.0f;
+    vfx::DeterministicSinCos(inst.worldRotation, s, c);
+    return Vec2(sx * c - sy * s, sx * s + sy * c);
+}
+
+[[nodiscard]] bool ResolveEffectiveLocalSpace(bool authoredLocalSpace, const VfxRuntimeParamOverride* ov) noexcept {
+    if (ov == nullptr || ov->simSpace == VfxSimSpaceOverride::Authored) {
+        return authoredLocalSpace;
+    }
+    return ov->simSpace == VfxSimSpaceOverride::ForceLocal;
+}
+
+[[nodiscard]] const VfxRuntimeParamOverride* LookupRuntimeOverride(const VfxCanvasExtractionContext& domainCtx,
+                                                                   const vfx::EffectInstanceState& inst) noexcept {
+    if (domainCtx.runtimeOverrides == nullptr) {
+        return nullptr;
+    }
+    const uint32_t playGen = inst.instanceHandle.generation;
+    if (inst.instanceId == 0u || playGen == 0u) {
+        return nullptr;
+    }
+    return domainCtx.runtimeOverrides->FindCommitted(inst.instanceId, playGen, inst.emitterIndex);
+}
+
 [[nodiscard]] Vec2 SafeNormal2D(Vec2 dir) noexcept {
     const float lenSq = dir.x * dir.x + dir.y * dir.y;
     if (lenSq <= 1e-8f) {
@@ -339,6 +367,278 @@ void ComputeMatrixAxisScales(const Mat3& m, float& outScaleX, float& outScaleY) 
 } // namespace
 
 // ============================================================================
+// Dynamic Runtime Parameter Overrides & Telemetry Helpers
+// ============================================================================
+
+bool VfxStretchedBillboardParams::IsValid() const noexcept {
+    if (mode != VfxQuadAlignmentMode::Billboard && mode != VfxQuadAlignmentMode::VelocityStretched) {
+        return false;
+    }
+    return IsFiniteF32(velocityStretchScale) && velocityStretchScale >= 0.0f && IsFiniteF32(lengthScale) &&
+           lengthScale > 0.0f && IsFiniteF32(minStretchRatio) && minStretchRatio > 0.0f &&
+           IsFiniteF32(maxStretchRatio) && maxStretchRatio >= minStretchRatio && IsFiniteF32(minSpeedThreshold) &&
+           minSpeedThreshold >= 0.0f;
+}
+
+bool VfxRuntimeParamOverride::IsValid() const noexcept {
+    if (instanceId == 0u || playGeneration == 0u) {
+        return false;
+    }
+    if (!IsFiniteF32(emissionRateScale) || emissionRateScale < 0.0f) {
+        return false;
+    }
+    if (!IsFiniteF32(uniformScale) || uniformScale <= 0.0f) {
+        return false;
+    }
+    if (simSpace != VfxSimSpaceOverride::Authored && simSpace != VfxSimSpaceOverride::ForceLocal &&
+        simSpace != VfxSimSpaceOverride::ForceWorld) {
+        return false;
+    }
+    return stretch.IsValid();
+}
+
+uint32_t MultiplyVfxTintRGBA8(uint32_t colorRGBA, uint32_t tintRGBA) noexcept {
+    if (tintRGBA == 0xFFFFFFFFu) {
+        return colorRGBA;
+    }
+    uint32_t out = 0u;
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+        const uint32_t c = (colorRGBA >> shift) & 255u;
+        const uint32_t t = (tintRGBA >> shift) & 255u;
+        out |= ((c * t + 127u) / 255u) << shift;
+    }
+    return out;
+}
+
+const char* VfxFallbackReasonName(VfxFallbackReason reason) noexcept {
+    switch (reason) {
+        case VfxFallbackReason::None: return "None";
+        case VfxFallbackReason::AuthoredCpuOnly: return "AuthoredCpuOnly";
+        case VfxFallbackReason::BackendUnbound: return "BackendUnbound";
+        case VfxFallbackReason::ComputeDisabled: return "ComputeDisabled";
+        case VfxFallbackReason::UnsupportedBackend: return "UnsupportedBackend";
+        case VfxFallbackReason::MissingComputeFeature: return "MissingComputeFeature";
+        case VfxFallbackReason::MissingStorageBuffer: return "MissingStorageBuffer";
+        case VfxFallbackReason::MissingShaderVariant: return "MissingShaderVariant";
+        case VfxFallbackReason::UnsupportedAssetShape: return "UnsupportedAssetShape";
+        case VfxFallbackReason::AnalyticStatefulModule: return "AnalyticStatefulModule";
+        case VfxFallbackReason::TextureExtentExceeded: return "TextureExtentExceeded";
+        case VfxFallbackReason::DeviceLost: return "DeviceLost";
+        case VfxFallbackReason::BudgetExceeded: return "BudgetExceeded";
+    }
+    return "Unknown";
+}
+
+Result<void> VfxRuntimeOverrideTable::Initialize(AllocatorContext allocator, size_t initialCapacity) noexcept {
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid override allocator", 90u));
+    }
+    m_allocator = allocator;
+    m_committed = Array<VfxRuntimeParamOverride>(allocator);
+    m_staged = Array<VfxRuntimeParamOverride>(allocator);
+    if (initialCapacity > 0u && (!m_committed.Reserve(initialCapacity) || !m_staged.Reserve(initialCapacity))) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "override table reserve failed", 91u));
+    }
+    m_commitRevision = 0u;
+    m_initialized = true;
+    return Result<void>::Success();
+}
+
+void VfxRuntimeOverrideTable::Reset() noexcept {
+    m_committed.Reset();
+    m_staged.Reset();
+    m_commitRevision = 0u;
+    m_initialized = false;
+}
+
+size_t VfxRuntimeOverrideTable::FindIndex(const Array<VfxRuntimeParamOverride>& table, uint64_t instanceId,
+                                          uint32_t playGeneration, uint32_t emitterIndex) const noexcept {
+    for (size_t i = 0u; i < table.Size(); ++i) {
+        const VfxRuntimeParamOverride& e = table.Data()[i];
+        if (e.instanceId == instanceId && e.playGeneration == playGeneration && e.emitterIndex == emitterIndex) {
+            return i;
+        }
+    }
+    return table.Size();
+}
+
+Result<void> VfxRuntimeOverrideTable::StageOverride(const VfxRuntimeParamOverride& overrideParams) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidState, "override table uninitialized", 92u));
+    }
+    if (!overrideParams.IsValid()) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid runtime VFX override", 93u));
+    }
+    const size_t idx = FindIndex(m_staged, overrideParams.instanceId, overrideParams.playGeneration,
+                                 overrideParams.emitterIndex);
+    if (idx < m_staged.Size()) {
+        m_staged.Data()[idx] = overrideParams;
+        return Result<void>::Success();
+    }
+    if (m_staged.Size() >= m_staged.Capacity()) {
+        const size_t nextCap = m_staged.Capacity() == 0u ? 16u : m_staged.Capacity() * 2u;
+        if (!m_staged.Reserve(nextCap)) {
+            return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "staged override growth failed", 94u));
+        }
+    }
+    if (!m_staged.TryPushBack(overrideParams)) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "staged override push failed", 94u));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> VfxRuntimeOverrideTable::StageExplicitBurst(uint64_t instanceId, uint32_t playGeneration,
+                                                         uint32_t emitterIndex, uint32_t burstCount) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidState, "override table uninitialized", 95u));
+    }
+    if (instanceId == 0u || playGeneration == 0u || burstCount == 0u) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid explicit burst request", 95u));
+    }
+    const size_t stagedIdx = FindIndex(m_staged, instanceId, playGeneration, emitterIndex);
+    if (stagedIdx < m_staged.Size()) {
+        VfxRuntimeParamOverride& existing = m_staged.Data()[stagedIdx];
+        if (burstCount > UINT32_MAX - existing.pendingBurstCount) {
+            return Result<void>::Failure(MakeVfxOutputError(ErrorCode::Overflow, "explicit burst count overflow", 95u));
+        }
+        existing.pendingBurstCount += burstCount;
+        return Result<void>::Success();
+    }
+    VfxRuntimeParamOverride entry{};
+    if (const VfxRuntimeParamOverride* committed = FindCommitted(instanceId, playGeneration, emitterIndex)) {
+        entry = *committed;
+        entry.emitterIndex = emitterIndex;
+        if (burstCount > UINT32_MAX - entry.pendingBurstCount) {
+            return Result<void>::Failure(MakeVfxOutputError(ErrorCode::Overflow, "explicit burst count overflow", 95u));
+        }
+        entry.pendingBurstCount += burstCount;
+    } else {
+        entry.instanceId = instanceId;
+        entry.playGeneration = playGeneration;
+        entry.emitterIndex = emitterIndex;
+        entry.pendingBurstCount = burstCount;
+    }
+    return StageOverride(entry);
+}
+
+Result<void> VfxRuntimeOverrideTable::StageSimSpace(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                                    VfxSimSpaceOverride simSpace) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeVfxOutputError(ErrorCode::InvalidState, "override table uninitialized", 96u));
+    }
+    VfxRuntimeParamOverride entry{};
+    const size_t stagedIdx = FindIndex(m_staged, instanceId, playGeneration, emitterIndex);
+    if (stagedIdx < m_staged.Size()) {
+        entry = m_staged.Data()[stagedIdx];
+    } else if (const VfxRuntimeParamOverride* committed = FindCommitted(instanceId, playGeneration, emitterIndex)) {
+        entry = *committed;
+        entry.emitterIndex = emitterIndex;
+    } else {
+        entry.instanceId = instanceId;
+        entry.playGeneration = playGeneration;
+        entry.emitterIndex = emitterIndex;
+    }
+    entry.simSpace = simSpace;
+    return StageOverride(entry);
+}
+
+Result<uint32_t> VfxRuntimeOverrideTable::CommitStaged() noexcept {
+    if (!m_initialized) {
+        return Result<uint32_t>::Failure(MakeVfxOutputError(ErrorCode::InvalidState, "override table uninitialized", 97u));
+    }
+    if (m_staged.IsEmpty()) {
+        return Result<uint32_t>::Success(0u);
+    }
+    // Preflight required committed capacity before mutating committed state so commit is all-or-nothing.
+    size_t newEntries = 0u;
+    for (size_t i = 0u; i < m_staged.Size(); ++i) {
+        const VfxRuntimeParamOverride& s = m_staged.Data()[i];
+        if (!s.IsValid()) {
+            return Result<uint32_t>::Failure(
+                MakeVfxOutputError(ErrorCode::InvalidArgument, "invalid staged override at commit", 97u));
+        }
+        if (FindIndex(m_committed, s.instanceId, s.playGeneration, s.emitterIndex) == m_committed.Size()) {
+            ++newEntries;
+        }
+    }
+    if (newEntries > SIZE_MAX - m_committed.Size()) {
+        return Result<uint32_t>::Failure(MakeVfxOutputError(ErrorCode::OutOfCapacity, "override table overflow", 97u));
+    }
+    const size_t required = m_committed.Size() + newEntries;
+    if (required > m_committed.Capacity() && !m_committed.Reserve(required)) {
+        return Result<uint32_t>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "committed override reserve failed", 97u));
+    }
+
+    const uint32_t applied = static_cast<uint32_t>(m_staged.Size());
+    for (size_t i = 0u; i < m_staged.Size(); ++i) {
+        const VfxRuntimeParamOverride& s = m_staged.Data()[i];
+        const size_t idx = FindIndex(m_committed, s.instanceId, s.playGeneration, s.emitterIndex);
+        if (idx < m_committed.Size()) {
+            m_committed.Data()[idx] = s;
+        } else {
+            (void)m_committed.TryPushBack(s);
+        }
+    }
+    m_staged.Clear();
+    ++m_commitRevision;
+    return Result<uint32_t>::Success(applied);
+}
+
+void VfxRuntimeOverrideTable::RollbackStaged() noexcept { m_staged.Clear(); }
+
+void VfxRuntimeOverrideTable::RemoveInstance(uint64_t instanceId, uint32_t playGeneration) noexcept {
+    auto purge = [&](Array<VfxRuntimeParamOverride>& table) noexcept {
+        size_t i = 0u;
+        while (i < table.Size()) {
+            const VfxRuntimeParamOverride& e = table.Data()[i];
+            if (e.instanceId == instanceId && e.playGeneration == playGeneration) {
+                table.Data()[i] = table.Data()[table.Size() - 1u];
+                table.PopBack();
+            } else {
+                ++i;
+            }
+        }
+    };
+    purge(m_committed);
+    purge(m_staged);
+}
+
+uint32_t VfxRuntimeOverrideTable::ConsumeExplicitBurst(uint64_t instanceId, uint32_t playGeneration,
+                                                       uint32_t emitterIndex) noexcept {
+    size_t idx = FindIndex(m_committed, instanceId, playGeneration, emitterIndex);
+    if (idx == m_committed.Size() && emitterIndex != UINT32_MAX) {
+        idx = FindIndex(m_committed, instanceId, playGeneration, UINT32_MAX);
+    }
+    if (idx == m_committed.Size()) {
+        return 0u;
+    }
+    const uint32_t count = m_committed.Data()[idx].pendingBurstCount;
+    m_committed.Data()[idx].pendingBurstCount = 0u;
+    return count;
+}
+
+const VfxRuntimeParamOverride* VfxRuntimeOverrideTable::FindCommitted(uint64_t instanceId, uint32_t playGeneration,
+                                                                      uint32_t emitterIndex) const noexcept {
+    if (instanceId == 0u || playGeneration == 0u) {
+        return nullptr;
+    }
+    const VfxRuntimeParamOverride* fallbackAll = nullptr;
+    for (size_t i = 0u; i < m_committed.Size(); ++i) {
+        const VfxRuntimeParamOverride& e = m_committed.Data()[i];
+        if (e.instanceId != instanceId || e.playGeneration != playGeneration) {
+            continue;
+        }
+        if (e.emitterIndex == emitterIndex) {
+            return &e;
+        }
+        if (e.emitterIndex == UINT32_MAX) {
+            fallbackAll = &e;
+        }
+    }
+    return fallbackAll;
+}
+
+// ============================================================================
 // VfxOutputResourceSet
 // ============================================================================
 
@@ -531,6 +831,46 @@ void VfxOutputResourceSet::RebindTexture(StringView key, rhi::TextureHandle text
     }
 }
 
+void VfxOutputResourceSet::ClearBindingsForGeneration(uint32_t instanceGeneration) noexcept {
+    if (instanceGeneration == 0u) return;
+    auto purge = [&](Array<VfxOutputBindingOverride>& list) noexcept {
+        size_t i = 0u;
+        while (i < list.Size()) {
+            if (list.Data()[i].instanceGeneration == instanceGeneration) {
+                list.Data()[i] = list.Data()[list.Size() - 1u];
+                list.PopBack();
+            } else {
+                ++i;
+            }
+        }
+    };
+    purge(m_activeBindings);
+    purge(m_stagedBindings);
+}
+
+void VfxOutputResourceSet::ResetForDeviceGeneration(uint64_t nextDeviceGeneration,
+                                                    vfx::VfxSystem* vfxSystem) noexcept {
+    m_activeBindings.Clear();
+    m_stagedBindings.Clear();
+    m_fallbackTexture = rhi::TextureHandle{};
+    m_fallbackSampler = rhi::SamplerHandle{};
+    m_fallbackInstancedPipeline = rhi::RenderPipelineHandle{};
+    m_fallbackMeshPipeline = rhi::RenderPipelineHandle{};
+    m_stagedFallbackTexture = rhi::TextureHandle{};
+    m_stagedFallbackSampler = rhi::SamplerHandle{};
+    m_stagedFallbackInstancedPipeline = rhi::RenderPipelineHandle{};
+    m_stagedFallbackMeshPipeline = rhi::RenderPipelineHandle{};
+    m_stagedDeviceGeneration = 0u;
+    if (nextDeviceGeneration > m_activeDeviceGeneration) {
+        m_activeDeviceGeneration = nextDeviceGeneration;
+    }
+    m_state = VfxDeviceOutputState::DeviceLost;
+    m_lastRebuildError = Error{};
+    if (vfxSystem != nullptr) {
+        vfxSystem->SetEmissionSuspended(true);
+    }
+}
+
 const vfx::OutputConfig* VfxOutputResourceSet::FindBinding(uint32_t instanceGeneration, uint32_t emitterIndex,
                                                            uint32_t outputIndex,
                                                            vfx::OutputType expectedType) const noexcept {
@@ -621,6 +961,14 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
         return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "quad scratch growth failed", 4u));
     }
 
+    const VfxRuntimeParamOverride* dynOv = LookupRuntimeOverride(domainCtx, inst);
+    const bool effectiveLocalSpace = ResolveEffectiveLocalSpace(inst.localSpace, dynOv);
+    const uint32_t tintRgba = dynOv != nullptr ? dynOv->tintColorRGBA : 0xFFFFFFFFu;
+    const float uniformScale = dynOv != nullptr ? dynOv->uniformScale : 1.0f;
+    const bool stretchEnabled =
+        dynOv != nullptr && dynOv->stretch.mode == VfxQuadAlignmentMode::VelocityStretched &&
+        particles.HasAttr(vfx::Attr_Velocity);
+
     const bool hasSize = particles.HasAttr(vfx::Attr_Size);
     const bool hasColor = particles.HasAttr(vfx::Attr_Color);
     const bool hasRot = particles.HasAttr(vfx::Attr_Rotation);
@@ -629,6 +977,7 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     const float invRows = hasSubUv ? (1.0f / static_cast<float>(inst.subUvRows)) : 1.0f;
 
     const vfx::Vec3* positions = particles.positions.Data();
+    const vfx::Vec3* velocities = stretchEnabled ? particles.velocities.Data() : nullptr;
     const Vec2* sizes = hasSize ? particles.sizes.Data() : nullptr;
     const uint32_t* colors = hasColor ? particles.colorsRGBA.Data() : nullptr;
     const float* rotations = hasRot ? particles.rotations.Data() : nullptr;
@@ -638,21 +987,45 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     double batchCoveragePx2 = 0.0;
     const double areaScale =
         static_cast<double>(vpInfo.screenScaleX) * static_cast<double>(vpInfo.screenScaleY);
+    uint32_t stretchedCount = 0u;
 
     for (size_t i = 0u; i < count; ++i) {
         render::Instance2D quad{};
         Vec2 pos2(positions[i].x, positions[i].y);
-        if (inst.localSpace) {
-            pos2 = TransformLocal2D(pos2, inst);
+        if (effectiveLocalSpace) {
+            pos2 = TransformLocal2D(Vec2(pos2.x * uniformScale, pos2.y * uniformScale), inst);
         }
         quad.x = pos2.x;
         quad.y = pos2.y;
         const Vec2 sz = hasSize ? sizes[i] : Vec2(1.0f, 1.0f);
-        quad.sx = inst.localSpace ? (sz.x * inst.worldScale.x) : sz.x;
-        quad.sy = inst.localSpace ? (sz.y * inst.worldScale.y) : sz.y;
-        quad.rotation = (hasRot ? rotations[i] : 0.0f) + (inst.localSpace ? inst.worldRotation : 0.0f);
+        const float baseSx = (effectiveLocalSpace ? (sz.x * inst.worldScale.x) : sz.x) * uniformScale;
+        const float baseSy = (effectiveLocalSpace ? (sz.y * inst.worldScale.y) : sz.y) * uniformScale;
+        quad.sx = baseSx;
+        quad.sy = baseSy;
+        quad.rotation = (hasRot ? rotations[i] : 0.0f) + (effectiveLocalSpace ? inst.worldRotation : 0.0f);
+
+        if (stretchEnabled && velocities != nullptr) {
+            Vec2 vel2(velocities[i].x, velocities[i].y);
+            if (effectiveLocalSpace) {
+                vel2 = TransformLocalVector2D(vel2, inst);
+            }
+            const float speed = sqrtf(vel2.x * vel2.x + vel2.y * vel2.y);
+            if (IsFiniteF32(speed) && speed > dynOv->stretch.minSpeedThreshold) {
+                const float absBaseSx = fabsf(baseSx);
+                const float minLen = absBaseSx * dynOv->stretch.minStretchRatio;
+                const float maxLen = absBaseSx * dynOv->stretch.maxStretchRatio;
+                float targetLen = absBaseSx * dynOv->stretch.lengthScale + speed * dynOv->stretch.velocityStretchScale;
+                if (targetLen < minLen) targetLen = minLen;
+                if (targetLen > maxLen) targetLen = maxLen;
+                quad.sx = baseSx < 0.0f ? -targetLen : targetLen;
+                quad.rotation = atan2f(vel2.y, vel2.x);
+                ++stretchedCount;
+            }
+        }
+
         quad.zDepth = ResolveDepth(outCfg.zDepth + positions[i].z, groupMode);
-        quad.colorRGBA = vfx::EncodeColorForBlendMode(hasColor ? colors[i] : 0xFFFFFFFFu, outCfg.blendMode);
+        const uint32_t tintedColor = MultiplyVfxTintRGBA8(hasColor ? colors[i] : 0xFFFFFFFFu, tintRgba);
+        quad.colorRGBA = vfx::EncodeColorForBlendMode(tintedColor, outCfg.blendMode);
         quad.packedFlags = packedFlags;
         if (hasSubUv) {
             const uint32_t frame = static_cast<uint32_t>(frames[i]);
@@ -692,6 +1065,7 @@ Result<void> CanvasQuadOutput2D::ExtractCPU(const vfx::ParticleBufferSoA& partic
     }
     ++domainCtx.quadBatchesSubmitted;
     domainCtx.quadInstancesSubmitted += static_cast<uint32_t>(count);
+    domainCtx.stretchedQuadsSubmitted += stretchedCount;
     domainCtx.quadUploadBytes += static_cast<uint64_t>(count) * static_cast<uint64_t>(sizeof(render::Instance2D));
     domainCtx.estimatedQuadCoveragePx2 += batchCoveragePx2;
     return Result<void>::Success();
@@ -792,6 +1166,11 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
         return Result<void>::Failure(MakeVfxOutputError(ErrorCode::OutOfMemory, "trail scratch growth failed", 25u));
     }
 
+    const VfxRuntimeParamOverride* dynOv = LookupRuntimeOverride(domainCtx, inst);
+    const bool effectiveLocalSpace = ResolveEffectiveLocalSpace(inst.localSpace, dynOv);
+    const uint32_t tintRgba = dynOv != nullptr ? dynOv->tintColorRGBA : 0xFFFFFFFFu;
+    const float uniformScale = dynOv != nullptr ? dynOv->uniformScale : 1.0f;
+
     const float denom = static_cast<float>(ptCount - 1u);
     const double areaScale =
         static_cast<double>(vpInfo.screenScaleX) * static_cast<double>(vpInfo.screenScaleY);
@@ -804,22 +1183,23 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
         Vec2 cur(pt.position.x, pt.position.y);
         Vec2 pPrev = i > 0u ? Vec2(pts[i - 1u].position.x, pts[i - 1u].position.y) : cur;
         Vec2 pNext = (i + 1u) < ptCount ? Vec2(pts[i + 1u].position.x, pts[i + 1u].position.y) : cur;
-        if (inst.localSpace) {
-            cur = TransformLocal2D(cur, inst);
-            pPrev = TransformLocal2D(pPrev, inst);
-            pNext = TransformLocal2D(pNext, inst);
+        if (effectiveLocalSpace) {
+            cur = TransformLocal2D(Vec2(cur.x * uniformScale, cur.y * uniformScale), inst);
+            pPrev = TransformLocal2D(Vec2(pPrev.x * uniformScale, pPrev.y * uniformScale), inst);
+            pNext = TransformLocal2D(Vec2(pNext.x * uniformScale, pNext.y * uniformScale), inst);
         }
+        const float scaledWidth = pt.width * uniformScale;
 
         if (i > 0u) {
             const float dx = cur.x - prevWorld.x;
             const float dy = cur.y - prevWorld.y;
             const double segLen = sqrt(static_cast<double>(dx) * static_cast<double>(dx) +
                                        static_cast<double>(dy) * static_cast<double>(dy));
-            const double avgW = 0.5 * (static_cast<double>(fabsf(prevWidth)) + static_cast<double>(fabsf(pt.width)));
+            const double avgW = 0.5 * (static_cast<double>(fabsf(prevWidth)) + static_cast<double>(fabsf(scaledWidth)));
             trailCoveragePx2 += segLen * avgW * areaScale;
         }
         prevWorld = cur;
-        prevWidth = pt.width;
+        prevWidth = scaledWidth;
 
         Vec2 tangent(1.0f, 0.0f);
         if (i == 0u) {
@@ -830,13 +1210,14 @@ Result<void> CanvasTrailOutput2D::ExtractCPU(const vfx::ParticleBufferSoA&, cons
             tangent = Vec2(pNext.x - pPrev.x, pNext.y - pPrev.y);
         }
         const Vec2 n = SafeNormal2D(tangent);
-        const float halfW = pt.width * 0.5f;
+        const float halfW = scaledWidth * 0.5f;
         const float u = static_cast<float>(i) / denom;
+        const uint32_t tintedColor = MultiplyVfxTintRGBA8(pt.colorRGBA, tintRgba);
 
         render::Vertex2D v0{};
         v0.x = cur.x + n.x * halfW;
         v0.y = cur.y + n.y * halfW;
-        v0.colorRGBA = vfx::EncodeColorForBlendMode(pt.colorRGBA, outCfg.blendMode);
+        v0.colorRGBA = vfx::EncodeColorForBlendMode(tintedColor, outCfg.blendMode);
         v0.u = u;
         v0.v = 0.0f;
 

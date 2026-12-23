@@ -25,3 +25,7 @@ target_include_directories(nova_runtime_vfx PRIVATE "${_shell}")
 target_link_libraries(nova_runtime_vfx PRIVATE nova_runtime_2d nova_rhi_d3d12 user32)
 nova_add_live_vfx_shaders(nova_runtime_vfx)
 nova_apply_own_target_options(nova_runtime_vfx)
+
+add_executable(nova_runtime_vfx_bridge_tests test_runtime_vfx_bridge.cpp)
+target_link_libraries(nova_runtime_vfx_bridge_tests PRIVATE nova_runtime_2d nova_vfx_host_cook)
+nova_apply_own_target_options(nova_runtime_vfx_bridge_tests)

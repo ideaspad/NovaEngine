@@ -104,24 +104,54 @@ public:
     [[nodiscard]] Result<void> Start(const vfx::Nef1Plan& plan, const LiveVfxBackend& backend,
                                      Renderer2D& renderer, uint64_t world, uint64_t id,
                                      uint32_t generation, Vec2 origin, vfx::VfxPlayOptions options = {}) noexcept {
-        if (!backend.IsBound() || plan.Nodes().Size() != 1u || plan.Outputs().Size() != 1u ||
-            plan.Bursts().Size() != 1u || !plan.AlphaKeys().IsEmpty() ||
-            (plan.Outputs()[0].bundledCandidates & vfx::Nef1Path_Compute) == 0u) {
+        if (plan.Nodes().Size() != 1u || plan.Outputs().Size() != 1u || plan.Bursts().Size() != 1u ||
+            !plan.AlphaKeys().IsEmpty()) {
+            return Unsupported();
+        }
+        return StartNode(plan, 0u, backend, renderer, world, id, generation, origin, options);
+    }
+
+    // Starts one eligible node inside a single- or multi-node NEF1 plan on the live GPU burst path
+    // under the shared (world, instanceId, playGeneration) identity.
+    [[nodiscard]] Result<void> StartNode(const vfx::Nef1Plan& plan, uint32_t nodeRow, const LiveVfxBackend& backend,
+                                         Renderer2D& renderer, uint64_t world, uint64_t id,
+                                         uint32_t generation, Vec2 origin, vfx::VfxPlayOptions options = {}) noexcept {
+        if (!backend.IsBound() || nodeRow >= plan.Nodes().Size()) {
+            return Unsupported();
+        }
+        auto node = plan.Nodes()[nodeRow];
+        if (node.outputs.count != 1u || node.bursts.count != 1u || node.alphaKeys.count != 0u ||
+            node.deathEdges.count != 0u) {
+            return Unsupported();
+        }
+        const uint32_t outputRow = node.outputs.first;
+        const uint32_t burstRow = node.bursts.first;
+        if (outputRow >= plan.Outputs().Size() || burstRow >= plan.Bursts().Size()) {
+            return Unsupported();
+        }
+        const auto& outRow = plan.Outputs()[outputRow];
+        if ((outRow.bundledCandidates & vfx::Nef1Path_Compute) == 0u) {
             return Unsupported();
         }
         // Work on local transport values. The shared plan and shader layout stay immutable.
-        auto node = plan.Nodes()[0];
         node.velX *= options.scale;
         node.velY *= options.scale;
         node.speedLimit *= options.scale;
         node.sizeX *= options.scale;
         node.sizeY *= options.scale;
         const auto& hdr = plan.Header();
-        auto burst = plan.Bursts()[0];
+        auto burst = plan.Bursts()[burstRow];
         burst.count = options.Count(burst.count);
-        const bool trail = plan.Outputs()[0].kind == static_cast<uint8_t>(vfx::Nef1OutputKind::Trail);
-        if (plan.Histories().Size() != (trail ? 1u : 0u)) return Unsupported();
-        const auto* history = trail ? &plan.Histories()[0] : nullptr;
+        const bool trail = outRow.kind == static_cast<uint8_t>(vfx::Nef1OutputKind::Trail);
+        const vfx::Nef1HistoryRow* history = nullptr;
+        if (trail) {
+            if (outRow.historyRow < 0 || static_cast<size_t>(outRow.historyRow) >= plan.Histories().Size()) {
+                return Unsupported();
+            }
+            history = &plan.Histories()[static_cast<size_t>(outRow.historyRow)];
+        } else if (outRow.historyRow >= 0) {
+            return Unsupported();
+        }
         const bool timed = trail || burst.firstTimeNs != 0u;
         vfx::Nef1TimedWindow window{};
         if (timed && (!backend.supportsTimedTrail ||
@@ -130,16 +160,16 @@ public:
         const auto digest = timed ? vfx::Nef1TimedLayoutDigest() : vfx::Nef1BurstLayoutDigest();
         bool knownLayout = false;
         for (const auto& variant : plan.Variants()) {
-            if (variant.outputRow == 0u && variant.pathBit == vfx::Nef1Path_Compute &&
+            if (variant.outputRow == outputRow && variant.pathBit == vfx::Nef1Path_Compute &&
                 variant.layoutId == layout && variant.variantDigest == digest) {
                 knownLayout = true;
             }
         }
-        if (!knownLayout || plan.Outputs()[0].localOrder < INT16_MIN || plan.Outputs()[0].localOrder > INT16_MAX) {
+        if (!knownLayout || outRow.localOrder < INT16_MIN || outRow.localOrder > INT16_MAX) {
             return Unsupported();
         }
         if (burst.count == 0u || burst.count > node.maxParticles || burst.count > 4096u ||
-            node.deathEdges.count != 0u || !isfinite(origin.x) || !isfinite(origin.y)) {
+            !isfinite(origin.x) || !isfinite(origin.y)) {
             return Unsupported();
         }
         uint64_t life = 0u;
@@ -166,7 +196,7 @@ public:
             m_request.historyWidth = history->width * options.scale;
             m_request.keepTail = (history->flags & vfx::Nef1HistoryFlag_KeepTail) != 0u;
         }
-        m_order = plan.Outputs()[0].localOrder;
+        m_order = outRow.localOrder;
         m_origin = origin;
         m_renderer = &renderer;
         // A successful play receipt requires a working consumer, not merely
@@ -177,6 +207,18 @@ public:
             m_request = {};
         }
         return rc;
+    }
+
+    // Detaches any lease tied to a retired device generation and prepares for rebuild on the new generation.
+    void ResetForDeviceGeneration(uint64_t newDeviceGeneration, Renderer2D* newRenderer = nullptr) noexcept {
+        Detach();
+        m_image = {};
+        if (newRenderer != nullptr) {
+            m_renderer = newRenderer;
+        }
+        if (m_request.instanceId != 0u && newDeviceGeneration != 0u) {
+            m_request.deviceGeneration = newDeviceGeneration;
+        }
     }
 
     [[nodiscard]] Result<void> Draw(render::Graphics2D& graphics, const LiveVfxBackend& backend,
@@ -190,6 +232,18 @@ public:
     [[nodiscard]] Result<void> PrepareImage(const LiveVfxBackend& backend) noexcept { return Evaluate(backend); }
 
     [[nodiscard]] uint64_t CurrentStep() const noexcept { return m_request.step; }
+    [[nodiscard]] uint64_t LastCommittedStep() const noexcept { return m_lastCommittedStep; }
+    [[nodiscard]] uint64_t LeaseKey() const noexcept { return m_leaseKey; }
+    [[nodiscard]] uint64_t DeviceGeneration() const noexcept { return m_request.deviceGeneration; }
+    [[nodiscard]] uint32_t PlayGeneration() const noexcept { return m_request.playGeneration; }
+    [[nodiscard]] uint64_t InstanceId() const noexcept { return m_request.instanceId; }
+    [[nodiscard]] uint64_t WorldKey() const noexcept { return m_request.worldKey; }
+    [[nodiscard]] uint32_t ParticleCount() const noexcept { return m_request.particleCount; }
+    [[nodiscard]] uint32_t TextureSide() const noexcept { return m_request.textureSide; }
+    [[nodiscard]] Vec2 Origin() const noexcept { return m_origin; }
+    [[nodiscard]] int32_t LocalOrder() const noexcept { return m_order; }
+    [[nodiscard]] uint32_t LastDispatchCount() const noexcept { return m_image.dispatchCount; }
+    [[nodiscard]] bool IsBoundToBackend() const noexcept { return m_backend.IsBound(); }
     [[nodiscard]] rhi::TextureHandle PreparedTexture() const noexcept { return m_image.texture; }
 
     // All cameras consume the image published by the primary extraction. Reading it cannot acquire
@@ -212,9 +266,28 @@ public:
     [[nodiscard]] Result<void> DrawPrepared(render::Graphics2D& graphics, uint64_t stableOrder,
                                             const Renderer2D& renderer, uint64_t worldKey, uint64_t instanceId,
                                             uint32_t playGeneration) const noexcept {
+        return DrawPreparedStyled(graphics, stableOrder, renderer, worldKey, instanceId, playGeneration,
+                                  0xFFFFFFFFu, 1.0f, nullptr, 0.0f);
+    }
+
+    // Read-only styled draw for multi-camera reuse with dynamic tint, uniform scale, and socket transform.
+    [[nodiscard]] Result<void> DrawPreparedStyled(render::Graphics2D& graphics, uint64_t stableOrder,
+                                                  const Renderer2D& renderer, uint64_t worldKey, uint64_t instanceId,
+                                                  uint32_t playGeneration, uint32_t tintRgba, float uniformScale,
+                                                  const Vec2* originOverride = nullptr,
+                                                  float rotationRad = 0.0f) const noexcept {
+        if (!isfinite(uniformScale) || uniformScale <= 0.0f || !isfinite(rotationRad)) {
+            return Error{ErrorCode::InvalidArgument, "LiveVfx", "invalid GPU image style override"};
+        }
         Rect2 dst{};
         const auto checked = ReadPrepared(renderer, worldKey, instanceId, playGeneration, dst);
         if (!checked) return checked;
+        const Vec2 center = originOverride != nullptr ? *originOverride : m_origin;
+        if (!isfinite(center.x) || !isfinite(center.y)) {
+            return Error{ErrorCode::InvalidArgument, "LiveVfx", "non-finite GPU image origin"};
+        }
+        const float side = static_cast<float>(m_request.textureSide) * uniformScale;
+        dst = Rect2(Vec2(center.x - side * 0.5f, center.y - side * 0.5f), Vec2(side, side));
         render::DrawSubmitOptions opts{};
         opts.pipeline = m_renderer->QuadPremulPipeline();
         opts.sampler = m_renderer->NearestSampler();
@@ -223,8 +296,8 @@ public:
         opts.zIndex = static_cast<int16_t>(m_order);
         opts.explicitStableOrder = stableOrder;
         opts.entityStableId = m_request.instanceId;
-        return graphics.DrawImage(m_image.texture, Rect2(Vec2(0, 0), Vec2(1, 1)), dst, 0.0f, 0.35f,
-                                  0xFFFFFFFFu, opts);
+        return graphics.DrawImage(m_image.texture, Rect2(Vec2(0, 0), Vec2(1, 1)), dst, rotationRad, 0.35f,
+                                  tintRgba, opts);
     }
 
 private:

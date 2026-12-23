@@ -26,6 +26,141 @@ enum class VfxExecutionPath : uint8_t {
     ComputeGpu = 2u,
 };
 
+// Dynamic simulation-space override applied transactionally to a playing VFX instance.
+enum class VfxSimSpaceOverride : uint8_t {
+    Authored = 0u,
+    ForceLocal = 1u,
+    ForceWorld = 2u,
+};
+
+// Quad orientation mode for CPU/canvas quad extraction.
+enum class VfxQuadAlignmentMode : uint8_t {
+    Billboard = 0u,
+    VelocityStretched = 1u,
+};
+
+// Velocity-aligned stretched billboard parameters (strictly zero-STL POD).
+struct VfxStretchedBillboardParams {
+    VfxQuadAlignmentMode mode = VfxQuadAlignmentMode::Billboard;
+    float velocityStretchScale = 0.0f;
+    float lengthScale = 1.0f;
+    float minStretchRatio = 1.0f;
+    float maxStretchRatio = 16.0f;
+    float minSpeedThreshold = 1e-3f;
+
+    [[nodiscard]] bool IsValid() const noexcept;
+};
+
+// Transactional per-instance (and optional per-emitter) runtime parameter override.
+struct VfxRuntimeParamOverride {
+    uint64_t instanceId = 0u;
+    uint32_t playGeneration = 0u;
+    uint32_t emitterIndex = UINT32_MAX; // UINT32_MAX applies to all emitters of the instance.
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float emissionRateScale = 1.0f;
+    float uniformScale = 1.0f;
+    uint32_t pendingBurstCount = 0u;
+    VfxSimSpaceOverride simSpace = VfxSimSpaceOverride::Authored;
+    VfxStretchedBillboardParams stretch{};
+
+    [[nodiscard]] bool IsValid() const noexcept;
+};
+
+// Exact RGBA8 channel-wise tint multiplication matching VfxSystem (rounded half-up).
+[[nodiscard]] uint32_t MultiplyVfxTintRGBA8(uint32_t colorRGBA, uint32_t tintRGBA) noexcept;
+
+// Honest reason code when an Auto or GPU-capable instance routes to CPU or rejects GPU.
+enum class VfxFallbackReason : uint8_t {
+    None = 0u,
+    AuthoredCpuOnly = 1u,
+    BackendUnbound = 2u,
+    ComputeDisabled = 3u,
+    UnsupportedBackend = 4u,
+    MissingComputeFeature = 5u,
+    MissingStorageBuffer = 6u,
+    MissingShaderVariant = 7u,
+    UnsupportedAssetShape = 8u,
+    AnalyticStatefulModule = 9u,
+    TextureExtentExceeded = 10u,
+    DeviceLost = 11u,
+    BudgetExceeded = 12u,
+};
+
+[[nodiscard]] const char* VfxFallbackReasonName(VfxFallbackReason reason) noexcept;
+
+// Per-instance execution telemetry reporting actual GPU vs CPU path honestly.
+struct VfxInstanceExecutionTelemetry {
+    uint64_t worldKey = 0u;
+    uint64_t instanceId = 0u;
+    uint32_t playGeneration = 0u;
+    uint64_t deviceGeneration = 0u;
+    VfxExecutionPath actualPath = VfxExecutionPath::Cpu;
+    bool isHybridMultiNode = false;
+    uint32_t totalNodeCount = 0u;
+    uint32_t activeEmitterCount = 0u;
+    uint32_t gpuNodeCount = 0u;
+    uint32_t analyticNodeCount = 0u;
+    uint32_t cpuNodeCount = 0u;
+    uint32_t quadOutputCount = 0u;
+    uint32_t stretchedBillboardOutputCount = 0u;
+    uint32_t trailOutputCount = 0u;
+    uint32_t gpuImageOutputCount = 0u;
+    uint32_t aliveParticles = 0u;
+    uint32_t trailPointCount = 0u;
+    uint64_t acceptedSpawns = 0u;
+    uint64_t droppedSpawns = 0u;
+    uint64_t committedStep = 0u;
+    uint32_t gpuDispatchesThisStep = 0u;
+    uint32_t cameraReuseCount = 0u;
+    VfxFallbackReason fallbackReason = VfxFallbackReason::None;
+    bool deviceLost = false;
+};
+
+// Transactional per-instance runtime parameter override store (stage -> commit or rollback).
+// Rolling back staged mutations never breaks playback generation or leaks entries/handles.
+class VfxRuntimeOverrideTable {
+public:
+    VfxRuntimeOverrideTable() noexcept = default;
+    ~VfxRuntimeOverrideTable() = default;
+    VfxRuntimeOverrideTable(const VfxRuntimeOverrideTable&) = delete;
+    VfxRuntimeOverrideTable& operator=(const VfxRuntimeOverrideTable&) = delete;
+    VfxRuntimeOverrideTable(VfxRuntimeOverrideTable&&) noexcept = default;
+    VfxRuntimeOverrideTable& operator=(VfxRuntimeOverrideTable&&) noexcept = default;
+
+    [[nodiscard]] Result<void> Initialize(AllocatorContext allocator, size_t initialCapacity = 32u) noexcept;
+    void Reset() noexcept;
+
+    [[nodiscard]] Result<void> StageOverride(const VfxRuntimeParamOverride& overrideParams) noexcept;
+    [[nodiscard]] Result<void> StageExplicitBurst(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                                  uint32_t burstCount) noexcept;
+    [[nodiscard]] Result<void> StageSimSpace(uint64_t instanceId, uint32_t playGeneration, uint32_t emitterIndex,
+                                             VfxSimSpaceOverride simSpace) noexcept;
+    [[nodiscard]] Result<uint32_t> CommitStaged() noexcept;
+    void RollbackStaged() noexcept;
+
+    void RemoveInstance(uint64_t instanceId, uint32_t playGeneration) noexcept;
+    [[nodiscard]] uint32_t ConsumeExplicitBurst(uint64_t instanceId, uint32_t playGeneration,
+                                                uint32_t emitterIndex = UINT32_MAX) noexcept;
+
+    [[nodiscard]] const VfxRuntimeParamOverride* FindCommitted(uint64_t instanceId, uint32_t playGeneration,
+                                                               uint32_t emitterIndex = UINT32_MAX) const noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
+    [[nodiscard]] bool HasStagedChanges() const noexcept { return !m_staged.IsEmpty(); }
+    [[nodiscard]] uint32_t CommittedCount() const noexcept { return static_cast<uint32_t>(m_committed.Size()); }
+    [[nodiscard]] uint32_t StagedCount() const noexcept { return static_cast<uint32_t>(m_staged.Size()); }
+    [[nodiscard]] uint64_t CommitRevision() const noexcept { return m_commitRevision; }
+
+private:
+    [[nodiscard]] size_t FindIndex(const Array<VfxRuntimeParamOverride>& table, uint64_t instanceId,
+                                   uint32_t playGeneration, uint32_t emitterIndex) const noexcept;
+
+    AllocatorContext m_allocator{};
+    bool m_initialized = false;
+    uint64_t m_commitRevision = 0u;
+    Array<VfxRuntimeParamOverride> m_committed;
+    Array<VfxRuntimeParamOverride> m_staged;
+};
+
 // Lightweight POD segment reference for CanvasAnalyticOutput2D (avoids hard link on nova_vfx_analytic
 // from legacy standalone CPU-only test targets while staying 1:1 with AnalyticDrawSegment).
 struct VfxAnalyticSegmentRef {
@@ -160,6 +295,12 @@ public:
     // A new device always stages a full rebuild from the original keys.
     void RebindTexture(StringView key, rhi::TextureHandle texture) noexcept;
 
+    // Removes bindings belonging to one retired instance generation without affecting other live instances.
+    void ClearBindingsForGeneration(uint32_t instanceGeneration) noexcept;
+
+    // Resets all active and staged device bindings when a device generation is retired.
+    void ResetForDeviceGeneration(uint64_t nextDeviceGeneration, vfx::VfxSystem* vfxSystem = nullptr) noexcept;
+
     [[nodiscard]] const vfx::OutputConfig* FindBinding(uint32_t instanceGeneration, uint32_t emitterIndex,
                                                        uint32_t outputIndex,
                                                        vfx::OutputType expectedType) const noexcept;
@@ -277,6 +418,10 @@ struct VfxCanvasExtractionContext {
     // An offscreen world camera must not duplicate screen-space output.
     bool worldOutputsOnly = false;
 
+    // Optional committed dynamic runtime parameter overrides (tint, scale, stretch billboard, space toggle).
+    const VfxRuntimeOverrideTable* runtimeOverrides = nullptr;
+    uint32_t stretchedQuadsSubmitted = 0u;
+
     [[nodiscard]] uint64_t TotalUploadBytes() const noexcept {
         return quadUploadBytes + trailVertexUploadBytes + trailIndexUploadBytes + analyticBirthUploadBytes +
                analyticCompactUploadBytes + computeStateUploadBytes;
@@ -322,6 +467,7 @@ struct VfxCanvasExtractionContext {
         computeForceGpuRejectedCount = 0u;
         computeStateUploadBytes = 0u;
         lastComputeExclusion = vfx::compute::ComputeExclusionReason::None;
+        stretchedQuadsSubmitted = 0u;
     }
 };
 

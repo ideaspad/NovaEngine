@@ -9,6 +9,7 @@
 #include "runtime_app.hpp"
 #include "renderer_2d.hpp"
 #include "presentation/vfx/live_vfx_playback.hpp"
+#include "presentation/vfx/live_vfx_multi_node.hpp"
 #include "script_world_api.hpp"
 #include "vfx_cpu_runtime.hpp"
 #include "vfx_system.hpp"
@@ -1280,11 +1281,43 @@ bool Run(AllocatorContext allocator, IDevice* device, D3D12Device* gpu, const ch
 }
 } // namespace
 
+bool RuntimeOverrideBridgeSmoke(AllocatorContext allocator) noexcept {
+    VfxRuntimeOverrideTable table;
+    OK(table.Initialize(allocator, 8u));
+    VfxRuntimeParamOverride ov{};
+    ov.instanceId = 11u;
+    ov.playGeneration = 2u;
+    ov.emitterIndex = 0u;
+    ov.tintColorRGBA = 0x80C08040u;
+    ov.emissionRateScale = 1.5f;
+    ov.uniformScale = 2.0f;
+    ov.simSpace = VfxSimSpaceOverride::ForceLocal;
+    ov.stretch.mode = VfxQuadAlignmentMode::VelocityStretched;
+    ov.stretch.velocityStretchScale = 0.25f;
+    OK(table.StageOverride(ov));
+    OK(table.StageExplicitBurst(11u, 2u, 0u, 4u));
+    table.RollbackStaged();
+    REQUIRE(table.CommittedCount() == 0u && table.CommitRevision() == 0u);
+    OK(table.StageOverride(ov));
+    OK(table.StageExplicitBurst(11u, 2u, 0u, 4u));
+    const auto committed = table.CommitStaged();
+    OK(committed);
+    REQUIRE(committed.Value() == 1u && table.CommitRevision() == 1u);
+    const VfxRuntimeParamOverride* found = table.FindCommitted(11u, 2u, 0u);
+    REQUIRE(found != nullptr && found->tintColorRGBA == 0x80C08040u && found->uniformScale == 2.0f &&
+            found->simSpace == VfxSimSpaceOverride::ForceLocal);
+    REQUIRE(table.ConsumeExplicitBurst(11u, 2u, 0u) == 4u && table.ConsumeExplicitBurst(11u, 2u, 0u) == 0u);
+    table.RemoveInstance(11u, 2u);
+    REQUIRE(table.CommittedCount() == 0u);
+    puts("runtime VFX override bridge smoke passed");
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc != 4 && argc != 6 && argc != 7 && argc != 10) return 2;
     HeapAllocator heap;
     auto alloc = heap.Context();
-    if (!CandidateSpawn(alloc) || !BurstStyle(alloc)) return 1;
+    if (!CandidateSpawn(alloc) || !BurstStyle(alloc) || !RuntimeOverrideBridgeSmoke(alloc)) return 1;
     if (argc == 4) {
         if (!CheckSharedLeases(alloc, argv[1])) return 1;
         if (!CheckPlayOptions(alloc, argv[1])) return 1;

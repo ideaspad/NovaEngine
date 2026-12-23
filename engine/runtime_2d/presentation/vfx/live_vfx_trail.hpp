@@ -41,7 +41,11 @@ public:
     [[nodiscard]] Result<void> Draw(render::Graphics2D& graphics, Renderer2D& renderer,
                                     const vfx::VfxCpuExtractionOutput& source, const vfx::VfxOutputExtractionView& view,
                                     uint64_t stableOrder, const render::DrawSubmitOptions* group = nullptr,
-                                    float opacity = 1.0f, const Transform2D& map = Transform2D::Identity()) noexcept {
+                                    float opacity = 1.0f, const Transform2D& map = Transform2D::Identity(),
+                                    uint32_t tintRgba = 0xFFFFFFFFu, float widthScale = 1.0f) noexcept {
+        if (!isfinite(opacity) || opacity < 0.0f || !isfinite(widthScale) || widthScale <= 0.0f) {
+            return Error{ErrorCode::InvalidArgument, StringView("LiveVfx"), StringView("invalid trail style"), 0u};
+        }
         const size_t first = view.firstElement;
         const size_t count = view.elementCount;
         if (count < 2u || count > vfx::kNef1MaxHistoryCapacity || first > source.trailPoints.Size() ||
@@ -50,6 +54,11 @@ public:
             return Error{ErrorCode::OutOfCapacity, StringView("LiveVfx"), StringView("invalid trail range"), 0u};
         }
         const auto* points = source.trailPoints.Data() + first;
+        const float clampedOpacity = opacity > 1.0f ? 1.0f : opacity;
+        const uint32_t baseAlpha = static_cast<uint32_t>(clampedOpacity * 255.0f + 0.5f);
+        const uint32_t tintA = (tintRgba >> 24u) & 255u;
+        const uint32_t finalAlpha = (baseAlpha * tintA + 127u) / 255u;
+        const uint32_t finalColor = (tintRgba & 0x00FFFFFFu) | (finalAlpha << 24u);
         m_vertices.Clear();
         m_indices.Clear();
         for (size_t i = 0u; i < count; ++i) {
@@ -58,7 +67,7 @@ public:
             const double dx = static_cast<double>(next.x) - prev.x;
             const double dy = static_cast<double>(next.y) - prev.y;
             const double length = hypot(dx, dy);
-            const double halfWidth = 0.5 * points[i].width;
+            const double halfWidth = 0.5 * static_cast<double>(points[i].width) * static_cast<double>(widthScale);
             const float nx = static_cast<float>(length > 0.0 ? -dy * halfWidth / length : 0.0);
             const float ny = static_cast<float>(length > 0.0 ? dx * halfWidth / length : halfWidth);
             for (uint32_t side = 0u; side < 2u; ++side) {
@@ -67,7 +76,7 @@ public:
                 v.y = points[i].worldPos.y + (side == 0u ? ny : -ny);
                 v.u = static_cast<float>(i) / static_cast<float>(count - 1u);
                 v.v = static_cast<float>(side);
-                v.colorRGBA = 0xffffffu | (static_cast<uint32_t>(opacity * 255.0f + 0.5f) << 24u);
+                v.colorRGBA = finalColor;
                 (void)m_vertices.TryPushBack(v);
             }
             if (i != 0u) {

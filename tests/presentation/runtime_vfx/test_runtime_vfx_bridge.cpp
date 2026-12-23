@@ -1,0 +1,1075 @@
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <utility>
+
+#include "backends/null/null_device.hpp"
+#include "batcher2d.hpp"
+#include "data/nef1_compiler.hpp"
+#include "graphics2d.hpp"
+#include "memory/allocator.hpp"
+#include "presentation/vfx/live_vfx_multi_node.hpp"
+#include "renderer_2d.hpp"
+#include "vfx_canvas_output.hpp"
+#include "vfx_system.hpp"
+
+namespace {
+using namespace nova;
+using namespace nova::runtime2d;
+using namespace nova::rhi;
+
+#define REQUIRE(expr)                                                     \
+    do {                                                                  \
+        if (!(expr)) {                                                    \
+            printf("FAIL %d: %s\n", __LINE__, #expr);                     \
+            return false;                                                 \
+        }                                                                 \
+    } while (0)
+
+#define OK(expr)                                                                             \
+    do {                                                                                     \
+        auto res_ = (expr);                                                                  \
+        if (res_.IsErr()) {                                                                  \
+            printf("FAIL %d: %s (code=%u msg=%.*s)\n", __LINE__, #expr,                      \
+                   static_cast<unsigned>(res_.Code()),                                       \
+                   static_cast<int>(res_.GetError().message.Size()),                         \
+                   res_.GetError().message.Data() ? res_.GetError().message.Data() : "");    \
+            return false;                                                                    \
+        }                                                                                    \
+    } while (0)
+
+// Null device with Compute + StorageBuffer features enabled for deterministic bridge contract tests.
+class BridgeTestDevice final : public DeviceBase {
+public:
+    BridgeTestDevice(AllocatorContext allocator, const DeviceDesc& desc) noexcept
+        : DeviceBase(allocator, MakeCaps(), desc) {}
+
+private:
+    static DeviceCaps MakeCaps() noexcept {
+        DeviceCaps caps = NullDevice::NullCaps();
+        caps.features = caps.features | Feature::Compute | Feature::StorageBuffer;
+        return caps;
+    }
+};
+
+// Mock GPU live-image backend creating real RHI render targets on prepare and destroying them on retire.
+struct MockLiveGpuBackend {
+    struct LeaseSlot {
+        uint64_t leaseKey = 0u;
+        uint32_t playGeneration = 0u;
+        uint64_t deviceGeneration = 0u;
+        uint32_t textureSide = 0u;
+        TextureHandle texture{};
+        Unique<Renderer2D> donorRenderer;
+        uint32_t dispatchCount = 0u;
+    };
+
+    AllocatorContext allocator{};
+    IDevice* device = nullptr;
+    LeaseSlot slots[8]{};
+    uint32_t prepares = 0u;
+    uint32_t dispatches = 0u;
+    uint32_t retires = 0u;
+    uint32_t invalidCalls = 0u;
+    uint32_t liveTextures = 0u;
+
+    LeaseSlot* Find(uint64_t key, uint32_t playGen) noexcept {
+        for (auto& s : slots) {
+            if (s.leaseKey == key && s.playGeneration == playGen) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    LiveVfxBackend Bind() noexcept {
+        LiveVfxBackend b{};
+        b.context = this;
+        b.supportsTimedTrail = true;
+        b.prepare = [](void* ctx, const LiveVfxDispatch& req) noexcept -> Result<void> {
+            auto& self = *static_cast<MockLiveGpuBackend*>(ctx);
+            ++self.prepares;
+            if (self.device == nullptr || !self.allocator.IsValid() || req.instanceId == 0u ||
+                req.textureSide == 0u || self.Find(req.instanceId, req.playGeneration) != nullptr) {
+                ++self.invalidCalls;
+                return Error{ErrorCode::InvalidState, StringView("MockGpu"), StringView("duplicate or bad prepare"), 0u};
+            }
+            for (auto& s : self.slots) {
+                if (s.leaseKey != 0u) continue;
+                auto donor = MakeUnique<Renderer2D>(self.allocator);
+                if (!donor) {
+                    return Error{ErrorCode::OutOfMemory, StringView("MockGpu"), StringView("donor OOM"), 0u};
+                }
+                Renderer2DConfig rcfg{};
+                rcfg.allocator = self.allocator;
+                rcfg.device = self.device;
+                rcfg.width = req.textureSide;
+                rcfg.height = req.textureSide;
+                rcfg.createOffscreenTarget = true;
+                auto init = donor->Initialize(rcfg);
+                if (init.IsErr()) return init;
+                render::Graphics2D emptyGfx;
+                render::Batcher2D emptyBatcher;
+                auto gi = emptyGfx.Initialize(self.allocator, 8u, 16u, 32u);
+                if (gi.IsErr()) return gi;
+                auto bi = emptyBatcher.Initialize(self.allocator, 8u, 16u, 32u);
+                if (bi.IsErr()) return bi;
+                emptyGfx.BeginFrame();
+                donor->ConfigureGraphics(emptyGfx);
+                auto rf = donor->RenderFrame(emptyGfx, emptyBatcher, ColorF{0.0f, 0.0f, 0.0f, 0.0f});
+                if (rf.IsErr()) return rf;
+                auto wi = self.device->WaitIdle();
+                if (wi.IsErr()) return wi;
+
+                s.leaseKey = req.instanceId;
+                s.playGeneration = req.playGeneration;
+                s.deviceGeneration = req.deviceGeneration;
+                s.textureSide = req.textureSide;
+                s.texture = donor->ColorTexture();
+                s.donorRenderer = std::move(donor);
+                s.dispatchCount = 0u;
+                ++self.liveTextures;
+                return Result<void>::Success();
+            }
+            return Error{ErrorCode::OutOfCapacity, StringView("MockGpu"), StringView("lease table full"), 0u};
+        };
+        b.dispatchDraw = [](void* ctx, const LiveVfxDispatch& req) noexcept -> Result<LiveVfxImage> {
+            auto& self = *static_cast<MockLiveGpuBackend*>(ctx);
+            LeaseSlot* s = self.Find(req.instanceId, req.playGeneration);
+            if (s == nullptr || s->deviceGeneration != req.deviceGeneration) {
+                ++self.invalidCalls;
+                return Error{ErrorCode::StaleLease, StringView("MockGpu"), StringView("stale dispatch"), 0u};
+            }
+            ++self.dispatches;
+            ++s->dispatchCount;
+            LiveVfxImage img{};
+            img.texture = s->texture;
+            img.dispatchCount = 1u;
+            img.drawCount = 1u;
+            img.instanceId = req.instanceId;
+            img.step = req.step;
+            img.deviceGeneration = req.deviceGeneration;
+            img.playGeneration = req.playGeneration;
+            return Result<LiveVfxImage>::Success(img);
+        };
+        b.retire = [](void* ctx, uint64_t key, uint32_t playGen) noexcept {
+            auto& self = *static_cast<MockLiveGpuBackend*>(ctx);
+            LeaseSlot* s = self.Find(key, playGen);
+            if (s == nullptr || key == 0u) {
+                ++self.invalidCalls;
+                return;
+            }
+            if (s->donorRenderer) {
+                s->donorRenderer->Shutdown();
+                s->donorRenderer.Reset();
+                if (self.liveTextures > 0u) --self.liveTextures;
+            }
+            ++self.retires;
+            s->leaseKey = 0u;
+            s->playGeneration = 0u;
+            s->deviceGeneration = 0u;
+            s->textureSide = 0u;
+            s->texture = TextureHandle{};
+            s->dispatchCount = 0u;
+        };
+        return b;
+    }
+};
+
+// Compiles a Schema-2 Effect JSON into a Shared<vfx::Nef1Plan> using the production NEF1 compiler.
+bool CookPlan(AllocatorContext allocator, StringView json, bool includeBurstComputeVariant, bool includeAnalyticVariant,
+              Shared<vfx::Nef1Plan>& outPlan) noexcept {
+    vfx::Nef1CompileRequest req{};
+    req.verifyRoundTrip = true;
+    vfx::Nef1TargetVariantSpec variants[6]{};
+    uint32_t vCount = 0u;
+
+    auto pushVar = [&](uint64_t matGuid, uint8_t outKind, uint8_t pathBit, uint32_t layoutId,
+                       vfx::Sha256Digest digest, bool testRefl) noexcept {
+        vfx::Nef1TargetVariantSpec sp{};
+        sp.materialGuid = matGuid;
+        sp.outputKind = outKind;
+        sp.pathBit = pathBit;
+        sp.layoutId = layoutId;
+        sp.variantDigest = digest;
+        sp.useTestReflectionDigest = testRefl;
+        variants[vCount++] = sp;
+    };
+
+    const uint64_t kMatA = UINT64_C(0xAB00000000000101);
+    const uint64_t kMatB = UINT64_C(0xAB00000000000102);
+    pushVar(kMatA, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Cpu, 1u, {}, true);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Cpu, 1u, {}, true);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Trail), vfx::Nef1Path_Cpu, 3u, {}, true);
+    if (includeBurstComputeVariant) {
+        pushVar(kMatA, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Compute, vfx::kNef1BurstLayoutV1,
+                vfx::Nef1BurstLayoutDigest(), false);
+    }
+    if (includeAnalyticVariant) {
+        pushVar(kMatA, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Analytic, 2u, {}, true);
+    }
+    req.targetVariants = Span<const vfx::Nef1TargetVariantSpec>(variants, vCount);
+
+    vfx::Nef1Diagnostic diag{};
+    auto compiled = vfx::CompileEffectSourceToNef1(json, req, allocator, &diag);
+    if (compiled.IsErr()) {
+        printf("CookPlan failed: code=%u stage=%u field=%.*s msg=%.*s\n", static_cast<unsigned>(compiled.Code()),
+               static_cast<unsigned>(diag.stage), static_cast<int>(diag.FieldPathView().Size()),
+               diag.FieldPathView().Data() ? diag.FieldPathView().Data() : "",
+               static_cast<int>(diag.MessageView().Size()),
+               diag.MessageView().Data() ? diag.MessageView().Data() : "");
+        return false;
+    }
+    auto decoded = vfx::ValidateAndReadNef1Envelope(compiled.Value().Nbl1Blob(), allocator,
+                                                    &compiled.Value().EnvelopeSha256(), &diag);
+    if (decoded.IsErr()) {
+        printf("ValidateAndReadNef1Envelope failed: code=%u\n", static_cast<unsigned>(decoded.Code()));
+        return false;
+    }
+    outPlan = MakeShared<vfx::Nef1Plan>(allocator, std::move(decoded.Value()));
+    return outPlan.IsValid();
+}
+
+// 4-node heterogeneous Schema-2 Effect:
+// Node 0: Local Quad (emitterId 10)
+// Node 1: World Velocity-Stretched Quad (emitterId 20)
+// Node 2: Death-Cascade Child Quad (emitterId 30)
+// Node 3: World Trail/Ribbon (emitterId 40)
+constexpr const char kMultiNodeEffectJson[] = R"JSON({
+  "schema": 2,
+  "assetGuid": "ab00000000000001",
+  "clock": "visual",
+  "stepHz": 60,
+  "seed": 424242,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10,
+      "space": "local",
+      "maxParticles": 4,
+      "bursts": [{"time": 0, "count": 2}],
+      "lifetime": 1.0,
+      "size": [16, 16],
+      "angularVelocity": 1.0,
+      "outputs": [{"kind": "quad", "order": -2, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+    },
+    {
+      "emitterId": 20,
+      "space": "world",
+      "maxParticles": 4,
+      "bursts": [{"time": 0, "count": 2}],
+      "lifetime": 0.5,
+      "size": [10, 6],
+      "velocity": [80, 0],
+      "speedLimit": 120,
+      "outputs": [{"kind": "quad", "order": -1, "material": "ab00000000000102", "texture": "ab00000000000202"}]
+    },
+    {
+      "emitterId": 30,
+      "space": "world",
+      "maxParticles": 4,
+      "onDeath": {"source": 20, "count": 2, "inheritVelocity": 0.5},
+      "lifetime": 0.5,
+      "size": [4, 4],
+      "velocity": [10, 0],
+      "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]
+    },
+    {
+      "emitterId": 40,
+      "space": "world",
+      "maxParticles": 1,
+      "bursts": [{"time": 0, "count": 1}],
+      "lifetime": 1.0,
+      "velocity": [120, 0],
+      "outputs": [{
+        "kind": "trail",
+        "order": 1,
+        "material": "ab00000000000102",
+        "texture": "ab00000000000204",
+        "history": {"capacity": 32, "spacing": 1, "lifetime": 0.5, "width": 6, "keepTail": true}
+      }]
+    }
+  ]
+})JSON";
+
+// Single-node GPU live-burst sub-plan (eligible for ComputeGpu live image OR AnalyticGpu).
+constexpr const char kSingleBurstEffectJson[] = R"JSON({
+  "schema": 2,
+  "assetGuid": "ab00000000000002",
+  "clock": "visual",
+  "stepHz": 60,
+  "seed": 999111,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 100,
+      "space": "world",
+      "maxParticles": 4,
+      "bursts": [{"time": 0, "count": 2}],
+      "lifetime": 0.5,
+      "size": [20, 12],
+      "velocity": [60, 0],
+      "angularVelocity": 0.5,
+      "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+    }
+  ]
+})JSON";
+
+bool InitTestRenderer(AllocatorContext allocator, IDevice& device, Renderer2D& renderer) noexcept {
+    Renderer2DConfig cfg{};
+    cfg.allocator = allocator;
+    cfg.device = &device;
+    cfg.width = 640u;
+    cfg.height = 384u;
+    cfg.createOffscreenTarget = true;
+    return renderer.Initialize(cfg).IsOk();
+}
+
+// ============================================================================
+// Test 1: Multi-Node Heterogeneous Playback & Honest Execution Telemetry
+// ============================================================================
+bool TestMultiNodeHeterogeneousPlaybackAndTelemetry(AllocatorContext allocator) noexcept {
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    Shared<vfx::Nef1Plan> multiPlan;
+    Shared<vfx::Nef1Plan> gpuBurstPlan;
+    Shared<vfx::Nef1Plan> analyticPlan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, multiPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, false, gpuBurstPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), false, true, analyticPlan));
+
+    MockLiveGpuBackend mockGpu{};
+    mockGpu.allocator = allocator;
+    mockGpu.device = &device;
+    const LiveVfxBackend gpuBackend = mockGpu.Bind();
+
+    // Configure Node 1 as velocity-aligned stretched billboard.
+    LiveVfxNodeBridgeConfig node1Cfg{};
+    node1Cfg.nodeRow = 1u;
+    node1Cfg.stretch.mode = VfxQuadAlignmentMode::VelocityStretched;
+    node1Cfg.stretch.velocityStretchScale = 0.25f;
+    node1Cfg.stretch.lengthScale = 1.0f;
+    node1Cfg.stretch.minStretchRatio = 1.0f;
+    node1Cfg.stretch.maxStretchRatio = 8.0f;
+
+    LiveVfxMultiNodeStartDesc start{};
+    start.plan = multiPlan;
+    start.worldKey = 7u;
+    start.instanceId = 42u;
+    start.playGeneration = 3u;
+    start.requestedMode = vfx::Nef1SimMode::Auto;
+    start.vfxCaps.deviceCaps = device.GetCaps();
+    start.initialSocket = LiveVfxSocketTransform{101u, Vec2(200.0f, 150.0f), 0.0f, Vec2(1.0f, 1.0f), false};
+    start.computeEnabled = true;
+    start.nodeConfigs = Span<const LiveVfxNodeBridgeConfig>(&node1Cfg, 1u);
+
+    LiveVfxMultiNodeInstance fx;
+    OK(fx.Start(allocator, start, gpuBackend, renderer));
+    // Attach real cooked GPU live image sub-plan under the SAME (worldKey=7, instanceId=42, playGeneration=3).
+    OK(fx.AttachGpuLiveNode(gpuBurstPlan, gpuBackend, renderer, true));
+    REQUIRE(mockGpu.prepares == 1u && mockGpu.dispatches == 1u && mockGpu.liveTextures == 1u);
+
+    // Step 4 frames so trail accumulates >= 2 points and particles move.
+    OK(fx.AdvanceSteps(4u));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+    REQUIRE(mockGpu.dispatches == 2u); // Step 0 initial + Step 4 prepare.
+
+    const VfxInstanceExecutionTelemetry tel = fx.QueryTelemetry(1u);
+    REQUIRE(tel.worldKey == 7u && tel.instanceId == 42u && tel.playGeneration == 3u);
+    REQUIRE(tel.deviceGeneration == renderer.DeviceGeneration());
+    REQUIRE(tel.actualPath == VfxExecutionPath::ComputeGpu);
+    REQUIRE(tel.isHybridMultiNode);
+    REQUIRE(tel.totalNodeCount == 5u);
+    REQUIRE(tel.gpuNodeCount == 1u && tel.cpuNodeCount == 4u && tel.analyticNodeCount == 0u);
+    REQUIRE(tel.quadOutputCount >= 2u);
+    REQUIRE(tel.stretchedBillboardOutputCount >= 2u);
+    REQUIRE(tel.trailOutputCount == 1u);
+    REQUIRE(tel.gpuImageOutputCount == 1u);
+    REQUIRE(tel.activeEmitterCount >= 4u);
+    REQUIRE(tel.trailPointCount >= 2u);
+    REQUIRE(tel.committedStep == 4u);
+    REQUIRE(!tel.deviceLost);
+
+    // Verify draw into Graphics2D emits ALL 4 output classes under one instance ID.
+    render::Graphics2D gfx;
+    OK(gfx.Initialize(allocator, 64u, 256u, 512u));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    uint64_t stableOrder = 1000u;
+    LiveVfxCameraDrawStats drawStats{};
+    LiveVfxCameraView cam0{};
+    cam0.viewportId = 1u;
+    OK(fx.DrawPreparedForCamera(gfx, renderer, cam0, stableOrder, &drawStats));
+    REQUIRE(drawStats.reusedPreparedFrame);
+    REQUIRE(drawStats.quadsDrawn >= 2u);
+    REQUIRE(drawStats.stretchedQuadsDrawn >= 2u);
+    REQUIRE(drawStats.trailsDrawn == 1u);
+    REQUIRE(drawStats.gpuImagesDrawn == 1u);
+    REQUIRE(drawStats.culledOutputs == 0u);
+    REQUIRE(mockGpu.dispatches == 2u); // DrawPreparedForCamera NEVER dispatches GPU!
+
+    fx.Shutdown();
+    REQUIRE(mockGpu.retires == 1u && mockGpu.liveTextures == 0u && mockGpu.invalidCalls == 0u);
+
+    // Honest CPU fallback telemetry (Auto + unbound backend).
+    LiveVfxMultiNodeStartDesc cpuStart = start;
+    cpuStart.instanceId = 43u;
+    LiveVfxMultiNodeInstance cpuFx;
+    OK(cpuFx.Start(allocator, cpuStart, LiveVfxBackend{}, renderer));
+    const VfxInstanceExecutionTelemetry cpuTel = cpuFx.QueryTelemetry();
+    REQUIRE(cpuTel.actualPath == VfxExecutionPath::Cpu);
+    REQUIRE(!cpuTel.isHybridMultiNode);
+    REQUIRE(cpuTel.gpuNodeCount == 0u && cpuTel.cpuNodeCount == 4u);
+    REQUIRE(cpuTel.fallbackReason == VfxFallbackReason::BackendUnbound);
+    cpuFx.Shutdown();
+
+    // Honest AnalyticGpu telemetry when analytic capability + variant are verified.
+    LiveVfxMultiNodeStartDesc analyticStart{};
+    analyticStart.plan = analyticPlan;
+    analyticStart.worldKey = 7u;
+    analyticStart.instanceId = 44u;
+    analyticStart.playGeneration = 1u;
+    analyticStart.requestedMode = vfx::Nef1SimMode::Auto;
+    analyticStart.vfxCaps.deviceCaps = device.GetCaps();
+    analyticStart.vfxCaps.analyticPathVerified = true;
+    analyticStart.vfxCaps.analyticVertexSampling = true;
+    analyticStart.vfxCaps.analyticIntVertexAttrib = true;
+    analyticStart.vfxCaps.analyticCurveSlotAvailable = true;
+    analyticStart.analyticCaps.maxVertexTextureUnits = 1u;
+    analyticStart.analyticCaps.supportsIntegerVertexAttributes = true;
+    analyticStart.analyticCaps.r32FloatSampleable = true;
+    analyticStart.computeEnabled = false;
+    LiveVfxMultiNodeInstance analyticFx;
+    OK(analyticFx.Start(allocator, analyticStart, LiveVfxBackend{}, renderer));
+    const VfxInstanceExecutionTelemetry anTel = analyticFx.QueryTelemetry();
+    REQUIRE(anTel.actualPath == VfxExecutionPath::AnalyticGpu);
+    REQUIRE(anTel.analyticNodeCount == 1u && anTel.gpuNodeCount == 0u && anTel.cpuNodeCount == 0u);
+    REQUIRE(anTel.fallbackReason == VfxFallbackReason::None);
+    analyticFx.Shutdown();
+
+    // ForceGpu fail-closed rejection: MUST NOT silently fall back to CPU and MUST NOT leak leases.
+    LiveVfxMultiNodeStartDesc forceStart = start;
+    forceStart.instanceId = 45u;
+    forceStart.requestedMode = vfx::Nef1SimMode::ForceGpu;
+    LiveVfxMultiNodeInstance forceFx;
+    const auto rejected = forceFx.Start(allocator, forceStart, LiveVfxBackend{}, renderer);
+    REQUIRE(rejected.Code() == ErrorCode::UnsupportedPlatform);
+    REQUIRE(!forceFx.IsInitialized());
+    REQUIRE(mockGpu.prepares == mockGpu.retires && mockGpu.liveTextures == 0u);
+
+    renderer.Shutdown();
+    puts("PASS TestMultiNodeHeterogeneousPlaybackAndTelemetry");
+    return true;
+}
+
+// ============================================================================
+// Test 2: Transactional Dynamic Runtime Parameter Overrides + Rollback
+// ============================================================================
+bool TestTransactionalOverridesAndRollback(AllocatorContext allocator) noexcept {
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    Shared<vfx::Nef1Plan> multiPlan;
+    Shared<vfx::Nef1Plan> gpuBurstPlan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, multiPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, false, gpuBurstPlan));
+
+    MockLiveGpuBackend mockGpu{};
+    mockGpu.allocator = allocator;
+    mockGpu.device = &device;
+    const LiveVfxBackend gpuBackend = mockGpu.Bind();
+
+    LiveVfxNodeBridgeConfig rateNodeCfg{};
+    rateNodeCfg.nodeRow = 0u;
+    rateNodeCfg.extraSpawnRatePerSec = 60.0f; // 1 particle/step at 60 Hz when emissionRateScale == 1.0
+    rateNodeCfg.extraLifetimeSec = 2.0f;
+    rateNodeCfg.extraVelocity = Vec2(40.0f, 0.0f);
+    rateNodeCfg.extraSize = Vec2(8.0f, 4.0f);
+    rateNodeCfg.extraColorRGBA = 0xFFFFFFFFu;
+
+    LiveVfxMultiNodeStartDesc start{};
+    start.plan = multiPlan;
+    start.worldKey = 11u;
+    start.instanceId = 77u;
+    start.playGeneration = 5u;
+    start.vfxCaps.deviceCaps = device.GetCaps();
+    start.initialSocket = LiveVfxSocketTransform{500u, Vec2(100.0f, 100.0f), 0.0f, Vec2(1.0f, 1.0f), false};
+    start.nodeConfigs = Span<const LiveVfxNodeBridgeConfig>(&rateNodeCfg, 1u);
+    start.dynamicParticleCapacity = 10u; // Bounded cap to verify droppedSpawns honestly!
+
+    LiveVfxMultiNodeInstance fx;
+    OK(fx.Start(allocator, start, gpuBackend, renderer));
+    OK(fx.AttachGpuLiveNode(gpuBurstPlan, gpuBackend, renderer, false));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+
+    const uint32_t origGen = fx.PlayGeneration();
+    const uint64_t origRev = fx.OverrideRevision();
+    const uint64_t origFp = fx.PreparedContentFingerprint();
+
+    // 2a. Invalid override arguments fail cleanly without mutating committed or staged state.
+    REQUIRE(fx.StageEmissionRateScale(-1.0f).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageEmissionRateScale(NAN).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageUniformScale(0.0f).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageUniformScale(-2.0f).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageUniformScale(INFINITY).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageExplicitBurst(0u).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(fx.StageExplicitBurst(4u, 99u).Code() == ErrorCode::InvalidArgument);
+    REQUIRE(!fx.HasStagedOverrides());
+    REQUIRE(fx.OverrideRevision() == origRev);
+
+    // 2b. Stage all 5 dynamic overrides, then ROLLBACK -> zero state mutation, zero lease leak, playGeneration intact!
+    OK(fx.StageTint(0x802040FFu));
+    OK(fx.StageEmissionRateScale(3.0f));
+    OK(fx.StageUniformScale(2.5f));
+    OK(fx.StageExplicitBurst(6u, 0u));
+    OK(fx.StageSimSpace(VfxSimSpaceOverride::ForceLocal));
+    REQUIRE(fx.HasStagedOverrides());
+    fx.RollbackOverrides();
+    REQUIRE(!fx.HasStagedOverrides());
+    REQUIRE(fx.PlayGeneration() == origGen);
+    REQUIRE(fx.OverrideRevision() == origRev);
+    REQUIRE(fx.CommittedTintRGBA() == 0xFFFFFFFFu);
+    REQUIRE(fx.CommittedEmissionRateScale() == 1.0f);
+    REQUIRE(fx.CommittedUniformScale() == 1.0f);
+    REQUIRE(fx.CommittedSimSpace() == VfxSimSpaceOverride::Authored);
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u);
+    REQUIRE(fx.PreparedContentFingerprint() == origFp);
+    REQUIRE(mockGpu.prepares == 1u && mockGpu.retires == 0u && mockGpu.liveTextures == 1u);
+
+    // 2c. Stage & COMMIT overrides (tint, emissionRateScale=2.0, uniformScale=2.0, explicitBurst=12 -> overflows cap 10!).
+    OK(fx.StageTint(0x804080FFu));
+    OK(fx.StageEmissionRateScale(2.0f));
+    OK(fx.StageUniformScale(2.0f));
+    OK(fx.StageExplicitBurst(12u, 0u));
+    OK(fx.StageSimSpace(VfxSimSpaceOverride::ForceLocal));
+    OK(fx.CommitOverrides());
+    REQUIRE(!fx.HasStagedOverrides());
+    REQUIRE(fx.PlayGeneration() == origGen); // playGeneration NEVER broken by override commit!
+    REQUIRE(fx.OverrideRevision() == origRev + 1u);
+    REQUIRE(fx.PendingExplicitBurstCount() == 12u);
+
+    // Step 1 frame: 2 rate particles + 12 explicit burst = 14 requested into capacity 10 -> 10 alive, 4 dropped!
+    OK(fx.AdvanceSteps(1u));
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u); // Consumed once!
+    REQUIRE(fx.DynamicAliveCount() == 10u);
+    REQUIRE(fx.DynamicDroppedSpawns() == 4u);
+    const VfxInstanceExecutionTelemetry telBurst = fx.QueryTelemetry();
+    REQUIRE(telBurst.droppedSpawns >= 4u);
+
+    // Verify emissionRateScale == 0.0 suppresses new rate spawns on next step.
+    OK(fx.StageEmissionRateScale(0.0f));
+    OK(fx.CommitOverrides());
+    const uint64_t droppedBeforeZeroRate = fx.DynamicDroppedSpawns();
+    OK(fx.AdvanceSteps(2u));
+    REQUIRE(fx.DynamicDroppedSpawns() == droppedBeforeZeroRate);
+
+    // 2d. Verify Local-vs-World simulation space toggle with moving socket!
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+    const uint64_t localFpA = fx.PreparedContentFingerprint();
+    OK(fx.SetSocketTransform(LiveVfxSocketTransform{500u, Vec2(280.0f, 220.0f), 0.5f, Vec2(1.0f, 1.0f), false}));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+    const uint64_t localFpB = fx.PreparedContentFingerprint();
+    REQUIRE(localFpB != localFpA); // ForceLocal moves particles & GPU image with socket!
+
+    // Toggle to ForceWorld and move socket again: already-emitted world particles stay anchored!
+    OK(fx.StageSimSpace(VfxSimSpaceOverride::ForceWorld));
+    OK(fx.CommitOverrides());
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+    const uint64_t worldFpA = fx.PreparedContentFingerprint();
+    OK(fx.SetSocketTransform(LiveVfxSocketTransform{500u, Vec2(450.0f, 300.0f), 1.2f, Vec2(1.0f, 1.0f), false}));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+    const uint64_t worldFpB = fx.PreparedContentFingerprint();
+    REQUIRE(worldFpB == worldFpA); // World-space particles & GPU image stay anchored when socket moves without stepping!
+
+    fx.Shutdown();
+    REQUIRE(mockGpu.retires == 1u && mockGpu.liveTextures == 0u && mockGpu.invalidCalls == 0u);
+
+    // 2e. Verify VfxRuntimeOverrideTable + CanvasQuadOutput2D stretched billboard & tint/scale/space + CanvasTrailOutput2D!
+    VfxRuntimeOverrideTable ovTable;
+    OK(ovTable.Initialize(allocator, 8u));
+    VfxRuntimeParamOverride badOv{};
+    badOv.instanceId = 1u;
+    badOv.playGeneration = 1u;
+    badOv.uniformScale = -1.0f;
+    REQUIRE(ovTable.StageOverride(badOv).Code() == ErrorCode::InvalidArgument);
+
+    VfxRuntimeParamOverride goodOv{};
+    goodOv.instanceId = 1u;
+    goodOv.playGeneration = 1u;
+    goodOv.emitterIndex = 0u;
+    goodOv.tintColorRGBA = 0x804080C0u;
+    goodOv.uniformScale = 2.0f;
+    goodOv.simSpace = VfxSimSpaceOverride::ForceWorld;
+    goodOv.stretch.mode = VfxQuadAlignmentMode::VelocityStretched;
+    goodOv.stretch.velocityStretchScale = 0.5f;
+    goodOv.stretch.lengthScale = 1.0f;
+    goodOv.stretch.minStretchRatio = 1.0f;
+    goodOv.stretch.maxStretchRatio = 10.0f;
+
+    OK(ovTable.StageOverride(goodOv));
+    OK(ovTable.StageExplicitBurst(1u, 1u, 0u, 5u));
+    ovTable.RollbackStaged();
+    REQUIRE(ovTable.CommittedCount() == 0u && !ovTable.HasStagedChanges() && ovTable.CommitRevision() == 0u);
+
+    OK(ovTable.StageOverride(goodOv));
+    OK(ovTable.StageExplicitBurst(1u, 1u, 0u, 5u));
+    auto committed = ovTable.CommitStaged();
+    OK(committed);
+    REQUIRE(committed.Value() == 1u && ovTable.CommittedCount() == 1u && ovTable.CommitRevision() == 1u);
+    REQUIRE(ovTable.ConsumeExplicitBurst(1u, 1u, 0u) == 5u);
+    REQUIRE(ovTable.ConsumeExplicitBurst(1u, 1u, 0u) == 0u); // Consumed once!
+
+    vfx::VfxSystem vfxSys;
+    OK(vfxSys.Initialize(allocator, device.GetCaps(), 4u));
+    CanvasQuadOutput2D quadOut;
+    CanvasTrailOutput2D trailOut;
+    OK(quadOut.Initialize(allocator, 32u));
+    OK(trailOut.Initialize(allocator, 32u));
+    OK(vfxSys.RegisterOutput(&quadOut));
+    OK(vfxSys.RegisterOutput(&trailOut));
+
+    vfx::EmitterDesc em{};
+    em.emitterId = 801u;
+    em.simulation.maxParticles = 8u;
+    em.simulation.simMode = vfx::SimMode::CpuOnly;
+    em.burstCount = 1u;
+    em.bursts[0] = vfx::BurstEntry{0.0f, 3u, 1u, 0.1f};
+    em.lifetimeMin = em.lifetimeMax = 1.0f;
+    em.velocityMin = em.velocityMax = vfx::Vec3(0.0f, 100.0f, 0.0f); // Straight down (+Y) -> rotation == pi/2
+    em.initialSizeMin = em.initialSizeMax = Vec2(10.0f, 10.0f);
+    em.initialColorRGBA = 0xFFFFFFFFu;
+    em.ribbon.enabled = true;
+    em.ribbon.maxPoints = 8u;
+    em.ribbon.minVertexDistance = 1.0f;
+    em.ribbon.widthStart = 6.0f;
+    em.ribbon.widthEnd = 6.0f;
+    em.outputCount = 2u;
+    em.outputs[0].type = vfx::OutputType::CanvasQuad;
+    em.outputs[1].type = vfx::OutputType::CanvasTrail;
+    auto compEm = vfx::CompileEmitter(em);
+    OK(compEm);
+    auto h = vfxSys.SpawnEmitter(compEm.Value(), 1u, vfx::Vec3(50.0f, 50.0f, 0.0f));
+    OK(h);
+    OK(vfxSys.StepFixed(1u, 1.0f / 60.0f));
+    OK(vfxSys.SetEffectTransform(h.Value(), vfx::Vec3(80.0f, 50.0f, 0.0f)));
+    OK(vfxSys.StepFixed(1u, 1.0f / 60.0f));
+
+    render::Graphics2D gfx;
+    OK(gfx.Initialize(allocator, 32u, 128u, 256u));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+
+    VfxCanvasExtractionContext dctx{};
+    dctx.graphics = &gfx;
+    dctx.fallbackTexture = renderer.ParticleTexture();
+    dctx.fallbackSampler = renderer.NearestSampler();
+    dctx.fallbackInstancedPipeline = renderer.QuadAlphaPipeline();
+    dctx.fallbackMeshPipeline = renderer.MeshAlphaPipeline();
+    dctx.enableViewportCulling = false;
+    dctx.runtimeOverrides = &ovTable;
+
+    vfx::RenderExtractionContext rctx{};
+    rctx.worldKey = 1u;
+    rctx.userData = &dctx;
+    OK(vfxSys.Extract(rctx));
+    REQUIRE(dctx.quadInstancesSubmitted == 3u);
+    REQUIRE(dctx.stretchedQuadsSubmitted == 3u);
+    REQUIRE(dctx.trailMeshesSubmitted == 1u);
+    // Verify stretched quad rotation aligned to +Y velocity (pi/2), stretched sx = 10*2 + 100*0.5 = 70, tinted RGBA!
+    REQUIRE(gfx.Instances().Size() == 3u);
+    const render::Instance2D& q0 = gfx.Instances()[0];
+    REQUIRE(fabsf(q0.sx - 70.0f) < 1e-3f);
+    REQUIRE(fabsf(q0.sy - 20.0f) < 1e-3f);
+    REQUIRE(fabsf(q0.rotation - 1.5707963f) < 1e-3f);
+    REQUIRE(q0.colorRGBA == 0x804080C0u);
+
+    ovTable.RemoveInstance(1u, 1u);
+    REQUIRE(ovTable.CommittedCount() == 0u);
+    vfxSys.Shutdown();
+    renderer.Shutdown();
+    puts("PASS TestTransactionalOverridesAndRollback");
+    return true;
+}
+
+// ============================================================================
+// Test 3: Multi-Camera Read-Only Reuse (Zero Extra Dispatches & Per-Camera Culling)
+// ============================================================================
+bool TestMultiCameraReadOnlyReuse(AllocatorContext allocator) noexcept {
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    Shared<vfx::Nef1Plan> multiPlan;
+    Shared<vfx::Nef1Plan> gpuBurstPlan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, multiPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, false, gpuBurstPlan));
+
+    MockLiveGpuBackend mockGpu{};
+    mockGpu.allocator = allocator;
+    mockGpu.device = &device;
+    const LiveVfxBackend gpuBackend = mockGpu.Bind();
+
+    LiveVfxNodeBridgeConfig stretchCfg{};
+    stretchCfg.nodeRow = 1u;
+    stretchCfg.stretch.mode = VfxQuadAlignmentMode::VelocityStretched;
+    stretchCfg.stretch.velocityStretchScale = 0.2f;
+
+    LiveVfxMultiNodeStartDesc start{};
+    start.plan = multiPlan;
+    start.worldKey = 1u;
+    start.instanceId = 90u;
+    start.playGeneration = 2u;
+    start.vfxCaps.deviceCaps = device.GetCaps();
+    start.initialSocket = LiveVfxSocketTransform{1u, Vec2(200.0f, 180.0f), 0.0f, Vec2(1.0f, 1.0f), false};
+    start.nodeConfigs = Span<const LiveVfxNodeBridgeConfig>(&stretchCfg, 1u);
+
+    LiveVfxMultiNodeInstance fx;
+    OK(fx.Start(allocator, start, gpuBackend, renderer));
+    OK(fx.AttachGpuLiveNode(gpuBurstPlan, gpuBackend, renderer, false));
+    OK(fx.AdvanceSteps(3u));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+
+    const uint32_t dispatchesAfterPrepare = mockGpu.dispatches;
+    const uint64_t fpBeforeCameras = fx.PreparedContentFingerprint();
+
+    // 3 independent camera Graphics2D streams reading the SAME const prepared frame.
+    render::Graphics2D camGfx[3];
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        OK(camGfx[c].Initialize(allocator, 64u, 256u, 512u));
+        camGfx[c].BeginFrame();
+        renderer.ConfigureGraphics(camGfx[c]);
+    }
+
+    const LiveVfxMultiNodeInstance& readOnlyFx = fx;
+    LiveVfxCameraDrawStats stats[3]{};
+
+    // Camera 0: full unclipped main view
+    LiveVfxCameraView v0{};
+    v0.viewportId = 1u;
+    v0.enableCulling = false;
+    uint64_t order0 = 50000u;
+    OK(readOnlyFx.DrawPreparedForCamera(camGfx[0], renderer, v0, order0, &stats[0]));
+
+    // Camera 1: clipped view containing the effect around (200, 180)
+    LiveVfxCameraView v1{};
+    v1.viewportId = 2u;
+    v1.enableCulling = true;
+    v1.clipRect = vfx::VfxViewportClipRect{true, Vec2(0.0f, 0.0f), Vec2(640.0f, 384.0f)};
+    uint64_t order1 = 50000u;
+    OK(readOnlyFx.DrawPreparedForCamera(camGfx[1], renderer, v1, order1, &stats[1]));
+
+    // Camera 2: off-screen clipped view far away -> culls ALL outputs without affecting Cam0/Cam1!
+    LiveVfxCameraView v2{};
+    v2.viewportId = 3u;
+    v2.enableCulling = true;
+    v2.clipRect = vfx::VfxViewportClipRect{true, Vec2(2000.0f, 2000.0f), Vec2(2200.0f, 2200.0f)};
+    uint64_t order2 = 50000u;
+    OK(readOnlyFx.DrawPreparedForCamera(camGfx[2], renderer, v2, order2, &stats[2]));
+
+    // Zero additional GPU dispatches across all 3 cameras!
+    REQUIRE(mockGpu.dispatches == dispatchesAfterPrepare);
+    REQUIRE(fx.PreparedContentFingerprint() == fpBeforeCameras);
+
+    // Cam0 and Cam1 drew identical heterogeneous outputs; Cam2 culled everything cleanly.
+    REQUIRE(stats[0].quadsDrawn == stats[1].quadsDrawn && stats[0].quadsDrawn > 0u);
+    REQUIRE(stats[0].stretchedQuadsDrawn == stats[1].stretchedQuadsDrawn && stats[0].stretchedQuadsDrawn > 0u);
+    REQUIRE(stats[0].trailsDrawn == stats[1].trailsDrawn && stats[0].trailsDrawn == 1u);
+    REQUIRE(stats[0].gpuImagesDrawn == stats[1].gpuImagesDrawn && stats[0].gpuImagesDrawn == 1u);
+    REQUIRE(camGfx[0].Items().Size() == camGfx[1].Items().Size());
+
+    REQUIRE(stats[2].quadsDrawn == 0u && stats[2].stretchedQuadsDrawn == 0u && stats[2].trailsDrawn == 0u &&
+            stats[2].gpuImagesDrawn == 0u);
+    REQUIRE(stats[2].culledOutputs > 0u);
+    REQUIRE(camGfx[2].Items().Size() == 0u);
+
+    fx.Shutdown();
+    REQUIRE(mockGpu.retires == mockGpu.prepares && mockGpu.liveTextures == 0u && mockGpu.invalidCalls == 0u);
+    renderer.Shutdown();
+    puts("PASS TestMultiCameraReadOnlyReuse");
+    return true;
+}
+
+// ============================================================================
+// Test 4: Zero-Step Redraw Invariance
+// ============================================================================
+bool TestZeroStepRedrawInvariance(AllocatorContext allocator) noexcept {
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    Shared<vfx::Nef1Plan> multiPlan;
+    Shared<vfx::Nef1Plan> gpuBurstPlan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, multiPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, false, gpuBurstPlan));
+
+    MockLiveGpuBackend mockGpu{};
+    mockGpu.allocator = allocator;
+    mockGpu.device = &device;
+    const LiveVfxBackend gpuBackend = mockGpu.Bind();
+
+    LiveVfxNodeBridgeConfig rateCfg{};
+    rateCfg.nodeRow = 0u;
+    rateCfg.extraSpawnRatePerSec = 120.0f;
+    rateCfg.extraLifetimeSec = 1.0f;
+
+    LiveVfxMultiNodeStartDesc start{};
+    start.plan = multiPlan;
+    start.worldKey = 1u;
+    start.instanceId = 105u;
+    start.playGeneration = 1u;
+    start.vfxCaps.deviceCaps = device.GetCaps();
+    start.initialSocket = LiveVfxSocketTransform{1u, Vec2(300.0f, 200.0f), 0.0f, Vec2(1.0f, 1.0f), false};
+    start.nodeConfigs = Span<const LiveVfxNodeBridgeConfig>(&rateCfg, 1u);
+
+    LiveVfxMultiNodeInstance fx;
+    OK(fx.Start(allocator, start, gpuBackend, renderer));
+    OK(fx.AttachGpuLiveNode(gpuBurstPlan, gpuBackend, renderer, false));
+    OK(fx.AdvanceSteps(2u));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+
+    // Commit an explicit burst, then verify zero-step redraws do NOT consume it or advance anything!
+    OK(fx.StageExplicitBurst(4u, 0u));
+    OK(fx.CommitOverrides());
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+
+    const uint64_t stepBefore = fx.CommittedStep();
+    const uint64_t fpBefore = fx.PreparedContentFingerprint();
+    const uint32_t dispatchesBefore = mockGpu.dispatches;
+    const uint32_t dynamicBefore = fx.DynamicAliveCount();
+
+    render::Graphics2D gfxA, gfxB;
+    OK(gfxA.Initialize(allocator, 64u, 256u, 512u));
+    OK(gfxB.Initialize(allocator, 64u, 256u, 512u));
+    LiveVfxCameraView cam{};
+    cam.viewportId = 1u;
+
+    for (uint32_t redraw = 0u; redraw < 4u; ++redraw) {
+        auto dtSteps = fx.AdvanceDt(0u);
+        OK(dtSteps);
+        REQUIRE(dtSteps.Value() == 0u);
+        OK(fx.AdvanceSteps(0u));
+        OK(fx.PrepareFrame(gpuBackend, renderer));
+
+        REQUIRE(fx.CommittedStep() == stepBefore);
+        REQUIRE(fx.PreparedContentFingerprint() == fpBefore);
+        REQUIRE(mockGpu.dispatches == dispatchesBefore); // Zero extra GPU dispatches!
+        REQUIRE(fx.DynamicAliveCount() == dynamicBefore);
+        REQUIRE(fx.PendingExplicitBurstCount() == 4u); // Still pending until real non-zero step!
+
+        render::Graphics2D& g = (redraw == 0u) ? gfxA : gfxB;
+        g.BeginFrame();
+        renderer.ConfigureGraphics(g);
+        uint64_t ord = 100u;
+        LiveVfxCameraDrawStats ds{};
+        OK(fx.DrawPreparedForCamera(g, renderer, cam, ord, &ds));
+        if (redraw > 0u) {
+            REQUIRE(gfxA.Items().Size() == gfxB.Items().Size());
+            REQUIRE(gfxA.Instances().Size() == gfxB.Instances().Size());
+            REQUIRE(gfxA.MeshPayloads().Size() == gfxB.MeshPayloads().Size());
+        }
+    }
+
+    // Advancing 1 real step now consumes the pending burst and changes the fingerprint.
+    OK(fx.AdvanceSteps(1u));
+    OK(fx.PrepareFrame(gpuBackend, renderer));
+    REQUIRE(fx.CommittedStep() == stepBefore + 1u);
+    REQUIRE(fx.PendingExplicitBurstCount() == 0u);
+    REQUIRE(fx.DynamicAliveCount() > dynamicBefore);
+    REQUIRE(mockGpu.dispatches == dispatchesBefore + 1u);
+    REQUIRE(fx.PreparedContentFingerprint() != fpBefore);
+
+    fx.Shutdown();
+    REQUIRE(mockGpu.retires == mockGpu.prepares && mockGpu.liveTextures == 0u && mockGpu.invalidCalls == 0u);
+    renderer.Shutdown();
+    puts("PASS TestZeroStepRedrawInvariance");
+    return true;
+}
+
+// ============================================================================
+// Test 5: Device-Generation Reset Cleanup (Leak-Free Lease Retirement & Rebuild)
+// ============================================================================
+bool TestDeviceGenerationResetCleanup(AllocatorContext allocator) noexcept {
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device1(allocator, dd);
+    BridgeTestDevice device2(allocator, dd);
+    REQUIRE(device1.IsInitialized() && device2.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device1, renderer));
+    const uint32_t gen1 = renderer.DeviceGeneration();
+    REQUIRE(gen1 == 1u);
+
+    Shared<vfx::Nef1Plan> multiPlan;
+    Shared<vfx::Nef1Plan> gpuBurstPlan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, multiPlan));
+    REQUIRE(CookPlan(allocator, StringView(kSingleBurstEffectJson), true, false, gpuBurstPlan));
+
+    MockLiveGpuBackend mockGpu1{};
+    mockGpu1.allocator = allocator;
+    mockGpu1.device = &device1;
+    const LiveVfxBackend backend1 = mockGpu1.Bind();
+
+    LiveVfxMultiNodeStartDesc start{};
+    start.plan = multiPlan;
+    start.worldKey = 3u;
+    start.instanceId = 200u;
+    start.playGeneration = 9u;
+    start.vfxCaps.deviceCaps = device1.GetCaps();
+    start.initialSocket = LiveVfxSocketTransform{1u, Vec2(240.0f, 180.0f), 0.0f, Vec2(1.0f, 1.0f), false};
+
+    LiveVfxMultiNodeInstance fx;
+    OK(fx.Start(allocator, start, backend1, renderer));
+    OK(fx.AttachGpuLiveNode(gpuBurstPlan, backend1, renderer, false));
+    OK(fx.AdvanceSteps(2u));
+    OK(fx.PrepareFrame(backend1, renderer));
+    const uint64_t lease1 = fx.AttachedGpuLeaseKey(0u);
+    REQUIRE(lease1 > 0u);
+    REQUIRE(mockGpu1.prepares == 1u && mockGpu1.retires == 0u && mockGpu1.liveTextures == 1u);
+
+    // Trigger device loss: old lease MUST retire cleanly and stale draws MUST fail closed.
+    fx.MarkDeviceLost();
+    REQUIRE(fx.IsDeviceLost());
+    REQUIRE(!fx.HasPreparedFrame());
+    REQUIRE(mockGpu1.retires == 1u && mockGpu1.liveTextures == 0u && mockGpu1.invalidCalls == 0u);
+    REQUIRE(fx.QueryTelemetry().deviceLost);
+    REQUIRE(fx.QueryTelemetry().fallbackReason == VfxFallbackReason::DeviceLost);
+
+    render::Graphics2D gfx;
+    OK(gfx.Initialize(allocator, 64u, 256u, 512u));
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    uint64_t ord = 1u;
+    LiveVfxCameraView cam{};
+    REQUIRE(fx.DrawPreparedForCamera(gfx, renderer, cam, ord).Code() == ErrorCode::DeviceLost);
+    REQUIRE(fx.PrepareFrame(backend1, renderer).Code() == ErrorCode::DeviceLost);
+
+    // Rebind renderer onto device2 (advancing DeviceGeneration from 1 -> 2).
+    OK(renderer.RebindDevice(&device2, nullptr));
+    const uint32_t gen2 = renderer.DeviceGeneration();
+    REQUIRE(gen2 > gen1);
+
+    MockLiveGpuBackend mockGpu2{};
+    mockGpu2.allocator = allocator;
+    mockGpu2.device = &device2;
+    const LiveVfxBackend backend2 = mockGpu2.Bind();
+
+    // Non-increasing generation must be rejected.
+    REQUIRE(fx.ResetForDeviceGeneration(gen1, start.vfxCaps, &backend2, &renderer).Code() == ErrorCode::InvalidArgument);
+
+    // Reset to gen2: acquires fresh lease on device2, preserves instanceId & playGeneration, zero double-retire!
+    vfx::VfxInjectedCapabilities caps2 = start.vfxCaps;
+    caps2.deviceCaps = device2.GetCaps();
+    OK(fx.ResetForDeviceGeneration(gen2, caps2, &backend2, &renderer));
+    REQUIRE(!fx.IsDeviceLost());
+    REQUIRE(fx.InstanceId() == 200u && fx.PlayGeneration() == 9u);
+    REQUIRE(fx.DeviceGeneration() == gen2);
+    const uint64_t lease2 = fx.AttachedGpuLeaseKey(0u);
+    REQUIRE(lease2 > lease1);
+    REQUIRE(mockGpu1.retires == 1u && mockGpu1.invalidCalls == 0u);
+    REQUIRE(mockGpu2.prepares == 1u && mockGpu2.dispatches == 1u && mockGpu2.liveTextures == 1u);
+
+    gfx.BeginFrame();
+    renderer.ConfigureGraphics(gfx);
+    LiveVfxCameraDrawStats ds{};
+    OK(fx.DrawPreparedForCamera(gfx, renderer, cam, ord, &ds));
+    REQUIRE(ds.gpuImagesDrawn == 1u && ds.trailsDrawn == 1u && ds.quadsDrawn > 0u);
+
+    // Clean shutdown retires device2 lease with zero leaks.
+    fx.Shutdown();
+    REQUIRE(mockGpu2.retires == 1u && mockGpu2.liveTextures == 0u && mockGpu2.invalidCalls == 0u);
+
+    // Also verify VfxOutputResourceSet::ClearBindingsForGeneration & ResetForDeviceGeneration.
+    VfxOutputResourceSet resSet;
+    OK(resSet.Initialize(allocator, 1u));
+    VfxOutputFallbackKeys fb{};
+    (void)fb.textureKey.TrySet(StringView("particle"));
+    (void)fb.samplerKey.TrySet(StringView("nearest"));
+    (void)fb.instancedPipelineKey.TrySet(StringView("quad"));
+    (void)fb.meshPipelineKey.TrySet(StringView("mesh"));
+
+    VfxOutputBindingSpec specs[2]{};
+    specs[0].instanceGeneration = 10u;
+    specs[0].emitterIndex = 0u;
+    specs[0].outputIndex = 0u;
+    specs[0].baseConfig.type = vfx::OutputType::CanvasQuad;
+    specs[1].instanceGeneration = 20u;
+    specs[1].emitterIndex = 0u;
+    specs[1].outputIndex = 0u;
+    specs[1].baseConfig.type = vfx::OutputType::CanvasQuad;
+
+    VfxOutputDeviceResolver resolver{};
+    resolver.userData = &renderer;
+    resolver.resolveTexture = [](void* ud, StringView, vfx::OutputType) noexcept -> Result<TextureHandle> {
+        return Result<TextureHandle>::Success(static_cast<Renderer2D*>(ud)->ParticleTexture());
+    };
+    resolver.resolveSampler = [](void* ud, StringView, vfx::OutputType) noexcept -> Result<SamplerHandle> {
+        return Result<SamplerHandle>::Success(static_cast<Renderer2D*>(ud)->NearestSampler());
+    };
+    resolver.resolvePipeline = [](void* ud, StringView, vfx::OutputType t) noexcept -> Result<RenderPipelineHandle> {
+        auto* r = static_cast<Renderer2D*>(ud);
+        return Result<RenderPipelineHandle>::Success(t == vfx::OutputType::CanvasTrail ? r->MeshAlphaPipeline()
+                                                                                       : r->QuadAlphaPipeline());
+    };
+
+    OK(resSet.StageRebuild(2u, fb, Span<const VfxOutputBindingSpec>(specs, 2u), resolver));
+    OK(resSet.CommitRebuildAtFrameBoundary(nullptr));
+    REQUIRE(resSet.ActiveBindings().Size() == 2u);
+    resSet.ClearBindingsForGeneration(10u);
+    REQUIRE(resSet.ActiveBindings().Size() == 1u);
+    REQUIRE(resSet.FindBinding(10u, 0u, 0u, vfx::OutputType::CanvasQuad) == nullptr);
+    REQUIRE(resSet.FindBinding(20u, 0u, 0u, vfx::OutputType::CanvasQuad) != nullptr);
+
+    resSet.ResetForDeviceGeneration(3u, nullptr);
+    REQUIRE(resSet.IsDeviceLost());
+    REQUIRE(resSet.ActiveDeviceGeneration() == 3u);
+    REQUIRE(resSet.ActiveBindings().Size() == 0u);
+    OK(resSet.StageRebuild(4u, fb, Span<const VfxOutputBindingSpec>(specs + 1, 1u), resolver));
+    OK(resSet.CommitRebuildAtFrameBoundary(nullptr));
+    REQUIRE(!resSet.IsDeviceLost() && resSet.ActiveDeviceGeneration() == 4u && resSet.ActiveBindings().Size() == 1u);
+
+    resSet.Reset();
+    renderer.Shutdown();
+    puts("PASS TestDeviceGenerationResetCleanup");
+    return true;
+}
+
+} // namespace
+
+int main() {
+    HeapAllocator heap;
+    AllocatorContext allocator = heap.Context();
+    if (!TestMultiNodeHeterogeneousPlaybackAndTelemetry(allocator)) return 1;
+    if (!TestTransactionalOverridesAndRollback(allocator)) return 1;
+    if (!TestMultiCameraReadOnlyReuse(allocator)) return 1;
+    if (!TestZeroStepRedrawInvariance(allocator)) return 1;
+    if (!TestDeviceGenerationResetCleanup(allocator)) return 1;
+    puts("ALL Runtime2D VFX Bridge Regression Tests PASSED");
+    return 0;
+}
