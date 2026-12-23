@@ -24,11 +24,11 @@ constexpr T MaxVal(T a, T b) noexcept {
     return a > b ? a : b;
 }
 
-[[nodiscard]] constexpr bool IsFiniteNonNegative(float v) noexcept {
+[[nodiscard]] bool IsFiniteNonNegative(float v) noexcept {
     return isfinite(v) && v >= 0.0f;
 }
 
-[[nodiscard]] constexpr bool IsFinitePositive(float v) noexcept {
+[[nodiscard]] bool IsFinitePositive(float v) noexcept {
     return isfinite(v) && v > 0.0f;
 }
 
