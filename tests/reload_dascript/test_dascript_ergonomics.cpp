@@ -596,6 +596,593 @@ bool TestReloadSessionPermissionsAndDevInspect(AllocatorContext alloc) noexcept 
     return true;
 }
 
+bool TestReloadSessionC19SchemaEvolutionAndAliasMigration(AllocatorContext alloc) noexcept {
+    static constexpr const char* kEvolV1 =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"hp\", 100l, rw)\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int {\n"
+        "    let h = read_int_by_name(draft, \"hp\") - int64(delta)\n"
+        "    write_int_by_name(draft, \"hp\", h)\n"
+        "    write_float_by_name(draft, \"speed\", read_float_by_name(draft, \"speed\") + 0.75lf)\n"
+        "    return int(h)\n"
+        "}\n";
+
+    static constexpr const char* kEvolV2Alias =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 100l, rw)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int {\n"
+        "    let h = read_int_by_name(draft, \"health\")\n"
+        "    let aliasH = read_int_by_name(draft, \"hp\")\n"
+        "    if (h != aliasH) { panic(\"alias mismatch\") }\n"
+        "    let nextH = h + int64(delta)\n"
+        "    write_int_by_name(draft, \"health\", nextH)\n"
+        "    return int(nextH + read_int_by_name(draft, \"shield\"))\n"
+        "}\n";
+
+    static constexpr const char* kEvolRenameNoAlias =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"vitality\", 100l, rw)\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    static constexpr const char* kEvolCollideName =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 100l, rw)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "    define_field_alias(layout, 9ul, \"health\")\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    static constexpr const char* kEvolCollideAlias =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 100l, rw)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "    define_field_alias(layout, 9ul, \"hp\")\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    static constexpr const char* kEvolSelfAlias =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 100l, rw)\n"
+        "    define_field_alias(layout, 7ul, \"health\")\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    static constexpr const char* kEvolNarrowFloatToInt =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 100l, rw)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_int_named(layout, 8ul, 257ul, \"speed\", 2l, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    static constexpr const char* kEvolNarrowIntToBool =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_bool_named(layout, 7ul, 259ul, \"health\", true, rw)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    static constexpr const char* kEvolPermDowngrade =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    let ro = RELOAD_FLAG_READABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 100l, ro)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_float_named(layout, 8ul, 258ul, \"speed\", 1.5lf, rw)\n"
+        "    define_int_named(layout, 9ul, 257ul, \"shield\", 25l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int { return delta }\n";
+
+    constexpr ProgramId kProg = 91u;
+    constexpr TypeGUID kGuid = 0xC191u;
+
+    ReloadSession session(alloc);
+    ReloadDiagnostic diag{};
+    const DaScriptSource srcV1[] = {
+        {kProg, kGuid, "res://c19_v1.das", kEvolV1, nullptr, CompatibilityPolicy::StrictAliasRequired}};
+    DaScriptReloadFactory fV1(alloc, session, {srcV1, 1});
+    CHECK(fV1.Register(kProg, diag).IsOk());
+
+    auto instRes = session.CreateInstance(kProg, &diag);
+    CHECK(instRes.IsOk());
+    const InstanceHandle inst = instRes.Value();
+
+    // Mutate V1 live entity: hp 100 -> 73, speed 1.5 -> 2.25.
+    auto r1 = session.Call(inst, kDaScriptClick, 27, &diag);
+    CHECK(r1.IsOk() && r1.Value() == 73);
+
+    // Prepare + Commit V2: rename hp -> health (with alias "hp") + add shield (default 25).
+    const DaScriptSource srcV2[] = {
+        {kProg, kGuid, "res://c19_v2.das", kEvolV2Alias, nullptr, CompatibilityPolicy::StrictAliasRequired}};
+    DaScriptReloadFactory fV2(alloc, session, {srcV2, 1});
+    CHECK(session.PreparePrograms({&kProg, 1}, fV2.Factory(), &diag).IsOk());
+
+    DaScriptEvolutionSummary summary{};
+    CHECK(fV2.LastEvolutionSummary().hasDiff && fV2.LastEvolutionSummary().isCompatible);
+    CHECK(fV2.LastEvolutionSummary().renamedWithAliasCount == 1u && fV2.LastEvolutionSummary().addedFieldCount == 1u);
+    CHECK(QueryLastReloadEvolutionSummary(session, summary));
+    CHECK(summary.isCompatible && summary.breakingCount == 0u &&
+          summary.renamedWithAliasCount == 1u && summary.addedFieldCount == 1u);
+
+    CHECK(session.CommitPrepared(1u, &diag).IsOk());
+    CHECK(session.ProgramVersion(kProg) == 2u);
+
+    // Live entity value 73 preserved under "health" AND resolvable via alias "hp"; shield hydrated to 25!
+    uint64_t resolvedId = 0u;
+    bool viaAlias = false;
+    CHECK(ResolveActiveFieldByNameOrAlias(session, kProg, StringView("health"), resolvedId, &viaAlias));
+    CHECK(resolvedId == 7u && !viaAlias);
+    CHECK(ResolveActiveFieldByNameOrAlias(session, kProg, StringView("hp"), resolvedId, &viaAlias));
+    CHECK(resolvedId == 7u && viaAlias);
+    CHECK(ResolveActiveFieldByNameOrAlias(session, kProg, StringView("shield"), resolvedId, &viaAlias));
+    CHECK(resolvedId == 9u && !viaAlias);
+
+    const StateInstance* liveState = session.InstanceState(inst);
+    CHECK(liveState != nullptr);
+    int64_t liveHealth = 0;
+    int64_t liveShield = 0;
+    double liveSpeed = 0.0;
+    CHECK(liveState->Find(7u) && liveState->Find(7u)->TryGetInt64(liveHealth) && liveHealth == 73);
+    CHECK(liveState->Find(9u) && liveState->Find(9u)->TryGetInt64(liveShield) && liveShield == 25);
+    CHECK(liveState->Find(8u) && liveState->Find(8u)->TryGetFloat64(liveSpeed) && liveSpeed > 2.24 && liveSpeed < 2.26);
+
+    // Invoke V2: verifies "health" == "hp" (73), increments to 75, returns 75 + 25 = 100.
+    auto r2 = session.Call(inst, kDaScriptClick, 2, &diag);
+    CHECK(r2.IsOk() && r2.Value() == 100);
+
+    // Exercise C19 CompareActiveProgramSchema, FormatActiveProgramSchemaDiffJson,
+    // ExportInstanceToPropertyBag & MigratePropertyBagForProgram against a V3 ClassDB!
+    ClassDB dbV3(alloc);
+    {
+        TypeInfo ti;
+        ti.typeGuid = kGuid;
+        ti.schemaVersion = 3u;
+        ti.semanticVersion = SchemaSemVer{1u, 2u, 0u};
+        ti.compatibilityPolicy = CompatibilityPolicy::StrictAliasRequired;
+        char tbuf[64]{};
+        snprintf(tbuf, sizeof(tbuf), "ScriptType_%llu", static_cast<unsigned long long>(kGuid));
+        auto tn = dbV3.InternName(StringView(tbuf));
+        CHECK(tn.IsOk());
+        ti.name = tn.Value();
+        ti.properties = Array<PropertyInfo>(alloc);
+        ti.methods = Array<MethodInfo>(alloc);
+        ti.signals = Array<SignalInfo>(alloc);
+        ti.tombstoneFieldIds = Array<uint64_t>(alloc);
+
+        const PropertyFlags kRw =
+            PropertyFlags::Readable | PropertyFlags::Writable | PropertyFlags::Save | PropertyFlags::Observe;
+
+        PropertyInfo pHealth;
+        pHealth.stableFieldId = 7u;
+        pHealth.name = dbV3.InternName(StringView("vitality")).Value();
+        pHealth.variantType = VariantType::Int64;
+        pHealth.exactTypeGuid = 257u;
+        pHealth.flags = kRw;
+        pHealth.defaultValue = Variant::FromInt64(100);
+        CHECK(pHealth.evolution.TryAddAlias(dbV3.InternName(StringView("health")).Value()));
+        CHECK(pHealth.evolution.TryAddAlias(dbV3.InternName(StringView("hp")).Value()));
+
+        PropertyInfo pSpeed;
+        pSpeed.stableFieldId = 8u;
+        pSpeed.name = dbV3.InternName(StringView("speed")).Value();
+        pSpeed.variantType = VariantType::Float64;
+        pSpeed.exactTypeGuid = 258u;
+        pSpeed.flags = kRw;
+        pSpeed.defaultValue = Variant::FromFloat64(1.5);
+
+        PropertyInfo pShield;
+        pShield.stableFieldId = 9u;
+        pShield.name = dbV3.InternName(StringView("shield")).Value();
+        pShield.variantType = VariantType::Int64;
+        pShield.exactTypeGuid = 257u;
+        pShield.flags = kRw;
+        pShield.defaultValue = Variant::FromInt64(25);
+
+        PropertyInfo pArmor;
+        pArmor.stableFieldId = 10u;
+        pArmor.name = dbV3.InternName(StringView("armor")).Value();
+        pArmor.variantType = VariantType::Int64;
+        pArmor.exactTypeGuid = 257u;
+        pArmor.flags = kRw;
+        pArmor.defaultValue = Variant::FromInt64(12);
+
+        CHECK(ti.properties.Reserve(4) && ti.properties.TryPushBack(pHealth) && ti.properties.TryPushBack(pSpeed) &&
+              ti.properties.TryPushBack(pShield) && ti.properties.TryPushBack(pArmor));
+        CHECK(dbV3.RegisterType(ti).IsOk() && dbV3.Freeze().IsOk());
+
+        auto diffJson = FormatActiveProgramSchemaDiffJson(session, kProg, dbV3,
+                                                          CompatibilityPolicy::StrictAliasRequired, alloc);
+        CHECK(diffJson.IsOk());
+        CHECK(strstr(diffJson.Value().TryCStr(), "\"compatible\": true") != nullptr);
+        CHECK(strstr(diffJson.Value().TryCStr(), "\"PropertyRenamedWithAlias\"") != nullptr);
+        CHECK(strstr(diffJson.Value().TryCStr(), "\"PropertyAdded\"") != nullptr);
+
+        // Migrate exported live PropertyBag from V2 -> V3.
+        PropertyBag liveBag(alloc);
+        CHECK(ExportInstanceToPropertyBag(session, inst, kProg, liveBag).IsOk());
+        CHECK(liveBag.Count() == 3u);
+        MigrationReport migRep{};
+        CHECK(MigratePropertyBagForProgram(session, kProg, dbV3, liveBag, migRep,
+                                           CompatibilityPolicy::StrictAliasRequired)
+                  .IsOk());
+        CHECK(!migRep.rolledBack && migRep.fieldsRenamed == 1u && migRep.fieldsHydrated == 1u);
+        int64_t v3Vitality = 0;
+        int64_t v3Armor = 0;
+        CHECK(liveBag.FindById(7u) && liveBag.FindById(7u)->name == StringView("vitality") &&
+              liveBag.FindById(7u)->value.TryGetInt64(v3Vitality) && v3Vitality == 75);
+        CHECK(liveBag.FindById(10u) && liveBag.FindById(10u)->name == StringView("armor") &&
+              liveBag.FindById(10u)->value.TryGetInt64(v3Armor) && v3Armor == 12);
+
+        // Also migrate a legacy name-keyed bag containing only legacy alias "hp"=64!
+        PropertyBag nameBag(alloc);
+        nameBag.typeGuid = kGuid;
+        nameBag.schemaVersion = 2u;
+        nameBag.semanticVersion = SchemaSemVer{1u, 1u, 0u};
+        CHECK(nameBag.SetByName(StringView("hp"), Variant::FromInt64(64)).IsOk());
+        MigrationReport aliasRep{};
+        CHECK(MigratePropertyBagForProgram(session, kProg, dbV3, nameBag, aliasRep,
+                                           CompatibilityPolicy::StrictAliasRequired)
+                  .IsOk());
+        CHECK(!aliasRep.rolledBack && aliasRep.fieldsRenamed == 1u && aliasRep.fieldsHydrated == 3u);
+        int64_t migratedHp = 0;
+        CHECK(nameBag.FindById(7u) && nameBag.FindById(7u)->value.TryGetInt64(migratedHp) && migratedHp == 64);
+    }
+
+    auto verifyV2Intact = [&]() noexcept -> bool {
+        if (session.ProgramVersion(kProg) != 2u || session.PreparedProgramCount() != 0u) {
+            return false;
+        }
+        const StateInstance* st = session.InstanceState(inst);
+        int64_t hv = 0;
+        int64_t sv = 0;
+        double sp = 0.0;
+        return st != nullptr && st->Find(7u) && st->Find(7u)->TryGetInt64(hv) && hv == 75 &&
+               st->Find(9u) && st->Find(9u)->TryGetInt64(sv) && sv == 25 &&
+               st->Find(8u) && st->Find(8u)->TryGetFloat64(sp) && sp > 2.24 && sp < 2.26;
+    };
+
+    StructuredScriptDiagnostic sd{};
+
+    // 1. Reject rename without alias under StrictAliasRequired.
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_noalias.das", kEvolRenameNoAlias, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::IncompatibleContent);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Migration &&
+              sd.fieldId == 7u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(f.LastEvolutionSummary().firstBreakingKind == SchemaChangeKind::PropertyRenamedWithoutAlias);
+        CHECK(verifyV2Intact());
+    }
+
+    // 2. Reject alias colliding with another field's canonical name.
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_col_name.das", kEvolCollideName, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::AlreadyExists);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Schema &&
+              sd.fieldId == 9u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(verifyV2Intact());
+    }
+
+    // 3. Reject alias colliding with another field's alias.
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_col_alias.das", kEvolCollideAlias, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::AlreadyExists);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Schema &&
+              sd.fieldId == 9u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(verifyV2Intact());
+    }
+
+    // 4. Reject self-alias matching field's own canonical name.
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_self_alias.das", kEvolSelfAlias, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::InvalidArgument);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Schema &&
+              sd.fieldId == 7u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(verifyV2Intact());
+    }
+
+    // 5. Reject Float64 -> Int64 type narrowing.
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_narrow_f2i.das", kEvolNarrowFloatToInt, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::IncompatibleContent);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Migration &&
+              sd.fieldId == 8u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(f.LastEvolutionSummary().narrowedTypeCount == 1u &&
+              f.LastEvolutionSummary().firstBreakingKind == SchemaChangeKind::PropertyTypeNarrowed);
+        CHECK(verifyV2Intact());
+    }
+
+    // 6. Reject Int64 -> Bool type narrowing.
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_narrow_i2b.das", kEvolNarrowIntToBool, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::IncompatibleContent);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Migration &&
+              sd.fieldId == 7u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(f.LastEvolutionSummary().narrowedTypeCount == 1u &&
+              f.LastEvolutionSummary().firstBreakingKind == SchemaChangeKind::PropertyTypeNarrowed);
+        CHECK(verifyV2Intact());
+    }
+
+    // 7. Reject permission downgrade (Writable dropped).
+    {
+        const DaScriptSource bad[] = {
+            {kProg, kGuid, "res://c19_perm_down.das", kEvolPermDowngrade, nullptr,
+             CompatibilityPolicy::StrictAliasRequired}};
+        DaScriptReloadFactory f(alloc, session, {bad, 1});
+        CHECK(session.PreparePrograms({&kProg, 1}, f.Factory(), &diag).Code() == ErrorCode::IncompatibleContent);
+        CHECK(QueryReloadSessionDiagnostic(session, sd) && sd.category == DiagnosticCategory::Migration &&
+              sd.fieldId == 7u && sd.lastKnownGoodGeneration == 2u && sd.attemptedGeneration == 3u);
+        CHECK(f.LastEvolutionSummary().permissionDowngradeCount == 1u &&
+              f.LastEvolutionSummary().firstBreakingKind == SchemaChangeKind::PropertyPermissionDowngraded);
+        CHECK(verifyV2Intact());
+    }
+
+    printf("PASS C19-RELOAD-EVOL alias_rename=73->health shield_default=25 bag_migrated=1 "
+           "collisions_rejected=3 narrow_rejected=2 perm_rejected=1 strict_alias_rejected=1\n");
+    return true;
+}
+
+bool TestHost2DAliasMigrationAndRollback(AllocatorContext alloc) noexcept {
+    static constexpr const char* kHostAliasV1 =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=7 name=hp\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    let cur = get_field(ctx, 7l, 0l) - 15l\n"
+        "    set_field(ctx, 7l, cur)\n"
+        "    add_score(ctx, int(cur))\n"
+        "}\n";
+
+    static constexpr const char* kHostAliasV2 =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=7 name=health aliases=hp\n"
+        "// @nova.field id=10 name=shield\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    let total = get_field(ctx, 7l, 0l) + get_field(ctx, 10l, 0l)\n"
+        "    add_score(ctx, int(total))\n"
+        "}\n";
+
+    static constexpr const char* kHostAliasNoAlias =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=7 name=vitality\n"
+        "// @nova.field id=10 name=shield\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) { add_score(ctx, 1) }\n";
+
+    static constexpr const char* kHostAliasColName =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=7 name=health aliases=hp\n"
+        "// @nova.field id=10 name=shield aliases=health\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) { add_score(ctx, 1) }\n";
+
+    static constexpr const char* kHostAliasColAlias =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=7 name=health aliases=hp\n"
+        "// @nova.field id=10 name=shield aliases=hp\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) { add_score(ctx, 1) }\n";
+
+    static constexpr const char* kHostAliasColActive =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=7 name=health aliases=hp\n"
+        "// @nova.field id=10 name=shield\n"
+        "// @nova.field id=12 name=vitality aliases=hp\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) { add_score(ctx, 1) }\n";
+
+    static constexpr const char* kHostAliasV3CrossId =
+        "// @nova.policy strict_alias\n"
+        "// @nova.field id=10 name=shield\n"
+        "// @nova.field id=12 name=vitality aliases=health,hp\n"
+        "// @nova.field id=13 name=armor\n"
+        "options gen2\n"
+        "require nova_runtime2d\n"
+        "[export]\n"
+        "def on_step(var ctx : Runtime2DStepCtx) {\n"
+        "    let total = get_field(ctx, 12l, 0l) + get_field(ctx, 10l, 0l) + get_field(ctx, 13l, 0l)\n"
+        "    add_score(ctx, int(total))\n"
+        "}\n";
+
+    DasScriptHost2D host;
+    CHECK(host.Initialize(alloc).IsOk());
+
+    const uint32_t kRw = ScriptFieldReadable | ScriptFieldWritable | ScriptFieldSave | ScriptFieldObserve;
+    ScriptFieldSchemaDesc s1{};
+    s1.typeGuid = 0xC192u;
+    s1.fieldCount = 1u;
+    s1.fields[0] = ScriptFieldDesc{7u, 0x101u, 100, kRw};
+    CHECK(host.BindFieldSchema(s1).IsOk());
+    CHECK(host.LoadSource(StringView("host_alias_v1.das"), StringView(kHostAliasV1)).IsOk());
+
+    ScriptTickInput in{};
+    ScriptTickOutput out{};
+    in.simTick = 1u;
+    CHECK(host.Step(in, out).IsOk() && out.scoreDelta == 85); // hp: 100 -> 85
+
+    // V2: same-ID rename hp -> health (aliases=hp) + additive default shield=30.
+    ScriptFieldSchemaDesc s2 = s1;
+    s2.fieldCount = 2u;
+    s2.fields[1] = ScriptFieldDesc{10u, 0x101u, 30, kRw};
+    CHECK(host.PrepareReloadWithSchema(StringView("host_alias_v2.das"), StringView(kHostAliasV2), s2).IsOk());
+    CHECK(host.CommitPreparedReload().IsOk() && host.ProgramGeneration() == 2u);
+
+    in.simTick = 2u;
+    CHECK(host.Step(in, out).IsOk() && out.scoreDelta == 115); // 85 + 30
+
+    ScriptFieldKV exported[kMaxScriptFields]{};
+    uint32_t count = 0u;
+    int64_t val = 0;
+    StructuredScriptDiagnostic sd{};
+
+    // Reject (1) rename without alias under strict_alias.
+    CHECK(host.PrepareReloadWithSchema(StringView("host_noalias.das"), StringView(kHostAliasNoAlias), s2).Code() ==
+          ErrorCode::IncompatibleContent);
+    CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::Migration && sd.fieldId == 7u &&
+          sd.lastKnownGoodGeneration == 2u);
+
+    // Reject (2) alias colliding with another field's canonical name.
+    CHECK(host.PrepareReloadWithSchema(StringView("host_colname.das"), StringView(kHostAliasColName), s2).Code() ==
+          ErrorCode::AlreadyExists);
+    CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::Schema && sd.fieldId == 10u &&
+          sd.lastKnownGoodGeneration == 2u);
+
+    // Reject (3) alias colliding with another field's alias.
+    CHECK(host.PrepareReloadWithSchema(StringView("host_colalias.das"), StringView(kHostAliasColAlias), s2).Code() ==
+          ErrorCode::AlreadyExists);
+    CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::Schema && sd.fieldId == 10u &&
+          sd.lastKnownGoodGeneration == 2u);
+
+    // Reject (4) duplicate alias collision across active field 7 and new field 12.
+    ScriptFieldSchemaDesc sColActive = s2;
+    sColActive.fieldCount = 3u;
+    sColActive.fields[2] = ScriptFieldDesc{12u, 0x101u, 100, kRw};
+    CHECK(host.PrepareReloadWithSchema(StringView("host_colact.das"), StringView(kHostAliasColActive), sColActive)
+              .Code() == ErrorCode::AlreadyExists);
+    CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::Schema && sd.fieldId == 12u &&
+          sd.lastKnownGoodGeneration == 2u);
+
+    // Prepare V3 schema: tombstone 7, migrate live hp/health -> id=12 (vitality), keep 10 (shield), add 13 (armor=15).
+    ScriptFieldSchemaDesc s3{};
+    s3.typeGuid = 0xC192u;
+    s3.fieldCount = 3u;
+    s3.fields[0] = ScriptFieldDesc{10u, 0x101u, 30, kRw};
+    s3.fields[1] = ScriptFieldDesc{12u, 0x101u, 100, kRw};
+    s3.fields[2] = ScriptFieldDesc{13u, 0x101u, 15, kRw};
+    s3.tombstoneCount = 1u;
+    s3.tombstoneFieldIds[0] = 7u;
+
+    // Reject (5) cross-ID alias migration with type mismatch (exactTypeGuid 0x101 -> 0x102).
+    ScriptFieldSchemaDesc s3BadType = s3;
+    s3BadType.fields[1].exactTypeGuid = 0x102u;
+    CHECK(host.PrepareReloadWithSchema(StringView("host_v3_badtype.das"), StringView(kHostAliasV3CrossId), s3BadType)
+              .Code() == ErrorCode::IncompatibleContent);
+    CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::Migration && sd.fieldId == 12u &&
+          sd.lastKnownGoodGeneration == 2u);
+
+    // Reject (6) cross-ID alias migration with permission downgrade (Save dropped).
+    ScriptFieldSchemaDesc s3BadPerm = s3;
+    s3BadPerm.fields[1].flags = ScriptFieldReadable | ScriptFieldWritable | ScriptFieldObserve;
+    CHECK(host.PrepareReloadWithSchema(StringView("host_v3_badperm.das"), StringView(kHostAliasV3CrossId), s3BadPerm)
+              .Code() == ErrorCode::IncompatibleContent);
+    CHECK(QueryHostDiagnostic(host, sd) && sd.category == DiagnosticCategory::Migration && sd.fieldId == 12u &&
+          sd.lastKnownGoodGeneration == 2u);
+
+    // Confirm V2 is 100% intact after all 6 rejections!
+    CHECK(!host.HasPreparedReload() && host.ProgramGeneration() == 2u);
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk() && count == 2u);
+    CHECK(FindField(exported, count, 7u, val) && val == 85 && FindField(exported, count, 10u, val) && val == 30);
+
+    // Now valid V3 cross-ID alias migration succeeds: live 85 migrates 7 -> 12, shield=30 kept, armor=15 hydrated!
+    CHECK(host.PrepareReloadWithSchema(StringView("host_alias_v3.das"), StringView(kHostAliasV3CrossId), s3).IsOk());
+    CHECK(host.CommitPreparedReload().IsOk() && host.ProgramGeneration() == 3u);
+    CHECK(host.ExportState(Span<ScriptFieldKV>(exported, kMaxScriptFields), count).IsOk() && count == 3u);
+    CHECK(FindField(exported, count, 10u, val) && val == 30);
+    CHECK(FindField(exported, count, 12u, val) && val == 85);
+    CHECK(FindField(exported, count, 13u, val) && val == 15);
+    CHECK(!FindField(exported, count, 7u, val));
+
+    in.simTick = 3u;
+    CHECK(host.Step(in, out).IsOk() && out.scoreDelta == 130); // 85 + 30 + 15
+
+    host.Shutdown();
+    printf("PASS C19-HOST-ALIAS same_id_rename=85 cross_id_migrated=85 hydrated=30,15 "
+           "collisions_rejected=3 bad_evol_rejected=3 v3_total=130\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -603,7 +1190,9 @@ int main() {
     const bool ok = TestHost2DStructuredDiagnostics(heap.Context()) &&
                     TestHost2DStatePreservingAndRollback(heap.Context()) &&
                     TestHost2DDevWatchAndInspect(heap.Context()) &&
-                    TestReloadSessionPermissionsAndDevInspect(heap.Context());
+                    TestReloadSessionPermissionsAndDevInspect(heap.Context()) &&
+                    TestReloadSessionC19SchemaEvolutionAndAliasMigration(heap.Context()) &&
+                    TestHost2DAliasMigrationAndRollback(heap.Context());
     const bool clean = heap.ActiveCount() == 0u && heap.ActiveBytes() == 0u &&
                        heap.InvalidDeallocationCount() == 0u && heap.CrossContextDeallocationCount() == 0u;
     printf("ergonomics_checks=%u active=%llu bytes=%llu clean=%d\n", g_checks,

@@ -226,6 +226,348 @@ void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
     return Result<void>::Success();
 }
 
+constexpr uint32_t kMaxScriptFieldAliases = 8u;
+constexpr size_t kMaxScriptIdentBytes = 48u;
+
+struct ScriptFieldAliasEntry {
+    uint64_t stableFieldId = 0u;
+    char name[kMaxScriptIdentBytes]{};
+    uint32_t aliasCount = 0u;
+    char aliases[kMaxScriptFieldAliases][kMaxScriptIdentBytes]{};
+};
+
+struct ScriptFieldAliasTable {
+    ScriptFieldAliasEntry entries[kMaxScriptFields]{};
+    uint32_t count = 0u;
+    bool strictAliasRequired = false;
+};
+
+[[nodiscard]] bool IsValidScriptIdent(StringView s) noexcept {
+    if (s.IsEmpty() || s.Size() >= kMaxScriptIdentBytes) {
+        return false;
+    }
+    for (size_t i = 0u; i < s.Size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s.Data()[i]);
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool ParseUint64Decimal(StringView s, uint64_t& out) noexcept {
+    out = 0u;
+    if (s.IsEmpty()) {
+        return false;
+    }
+    for (size_t i = 0u; i < s.Size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s.Data()[i]);
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (out > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        out = out * 10u + digit;
+    }
+    return true;
+}
+
+[[nodiscard]] const ScriptFieldAliasEntry* FindAliasEntry(const ScriptFieldAliasTable& table,
+                                                          uint64_t stableFieldId) noexcept {
+    const uint32_t n = table.count <= kMaxScriptFields ? table.count : kMaxScriptFields;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (table.entries[i].stableFieldId == stableFieldId) {
+            return &table.entries[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool AliasEntryHasAlias(const ScriptFieldAliasEntry& entry, StringView alias) noexcept {
+    const uint32_t n = entry.aliasCount <= kMaxScriptFieldAliases ? entry.aliasCount : kMaxScriptFieldAliases;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (StringView(entry.aliases[i]) == alias) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool AliasEntriesShareAliasTarget(const ScriptFieldAliasEntry& oldEntry,
+                                                const ScriptFieldAliasEntry& newEntry) noexcept {
+    if (oldEntry.name[0] != '\0' && AliasEntryHasAlias(newEntry, StringView(oldEntry.name))) {
+        return true;
+    }
+    const uint32_t oldAliasCount =
+        oldEntry.aliasCount <= kMaxScriptFieldAliases ? oldEntry.aliasCount : kMaxScriptFieldAliases;
+    for (uint32_t i = 0u; i < oldAliasCount; ++i) {
+        if (oldEntry.aliases[i][0] != '\0' && AliasEntryHasAlias(newEntry, StringView(oldEntry.aliases[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] Result<void> ValidateScriptAliasTable(const ScriptFieldAliasTable& table,
+                                                    const ScriptFieldSchemaDesc* schema,
+                                                    char* diag, size_t diagCap,
+                                                    uint64_t* outFieldId = nullptr) noexcept {
+    if (outFieldId != nullptr) {
+        *outFieldId = 0u;
+    }
+    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos, uint64_t fid = 0u) noexcept {
+        if (outFieldId != nullptr) {
+            *outFieldId = fid;
+        }
+        CopyBoundedUtf8(diag, diagCap, msg);
+        return Result<void>::Failure(MakeScriptError(code, msg, pos));
+    };
+    if (table.count > kMaxScriptFields) {
+        return fail(ErrorCode::OutOfCapacity, "script field alias table exceeds 16-field limit", 60u);
+    }
+    for (uint32_t i = 0u; i < table.count; ++i) {
+        const ScriptFieldAliasEntry& e = table.entries[i];
+        if (e.stableFieldId == 0u) {
+            return fail(ErrorCode::InvalidArgument, "script field alias directive has zero id", 61u);
+        }
+        if (!IsValidScriptIdent(StringView(e.name))) {
+            return fail(ErrorCode::InvalidArgument, "script field alias directive has invalid name", 62u,
+                        e.stableFieldId);
+        }
+        if (schema != nullptr) {
+            if (IsSchemaTombstone(*schema, e.stableFieldId)) {
+                return fail(ErrorCode::IncompatibleContent,
+                            "script field alias directive references tombstoned field", 63u, e.stableFieldId);
+            }
+            if (FindSchemaField(*schema, e.stableFieldId) == nullptr) {
+                return fail(ErrorCode::NotFound, "script field alias directive references undeclared field", 64u,
+                            e.stableFieldId);
+            }
+        }
+        if (e.aliasCount > kMaxScriptFieldAliases) {
+            return fail(ErrorCode::OutOfCapacity, "script field alias count exceeds maximum", 65u, e.stableFieldId);
+        }
+        for (uint32_t a = 0u; a < e.aliasCount; ++a) {
+            const StringView aliasView(e.aliases[a]);
+            if (!IsValidScriptIdent(aliasView)) {
+                return fail(ErrorCode::InvalidArgument, "script field alias is empty or invalid", 66u,
+                            e.stableFieldId);
+            }
+            if (aliasView == StringView(e.name)) {
+                return fail(ErrorCode::InvalidArgument, "script field alias matches its own canonical name", 67u,
+                            e.stableFieldId);
+            }
+            for (uint32_t pa = 0u; pa < a; ++pa) {
+                if (StringView(e.aliases[pa]) == aliasView) {
+                    return fail(ErrorCode::AlreadyExists, "duplicate alias on same script field", 68u,
+                                e.stableFieldId);
+                }
+            }
+        }
+        for (uint32_t j = 0u; j < i; ++j) {
+            const ScriptFieldAliasEntry& prev = table.entries[j];
+            if (prev.stableFieldId == e.stableFieldId) {
+                return fail(ErrorCode::AlreadyExists, "duplicate @nova.field id directive", 69u, e.stableFieldId);
+            }
+            if (StringView(prev.name) == StringView(e.name)) {
+                return fail(ErrorCode::AlreadyExists, "duplicate canonical field name in script", 70u,
+                            e.stableFieldId);
+            }
+            for (uint32_t a = 0u; a < e.aliasCount; ++a) {
+                const StringView aliasView(e.aliases[a]);
+                if (StringView(prev.name) == aliasView) {
+                    return fail(ErrorCode::AlreadyExists,
+                                "script field alias collides with another field canonical name", 71u,
+                                e.stableFieldId);
+                }
+                if (AliasEntryHasAlias(prev, aliasView)) {
+                    return fail(ErrorCode::AlreadyExists,
+                                "script field alias collides with another field alias", 72u, e.stableFieldId);
+                }
+            }
+            if (AliasEntryHasAlias(prev, StringView(e.name))) {
+                return fail(ErrorCode::AlreadyExists,
+                            "script field canonical name collides with another field alias", 73u, e.stableFieldId);
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+// Parses optional pure-comment C19 schema metadata directives from daScript source:
+//   // @nova.policy strict_alias
+//   // @nova.field id=<u64> name=<ident> [aliases=<a1,a2,...>]
+[[nodiscard]] Result<void> ParseScriptFieldAliasDirectives(StringView dasSource,
+                                                           ScriptFieldAliasTable& out,
+                                                           char* diag, size_t diagCap,
+                                                           uint64_t* outFieldId = nullptr) noexcept {
+    out = ScriptFieldAliasTable{};
+    if (outFieldId != nullptr) {
+        *outFieldId = 0u;
+    }
+    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos, uint64_t fid = 0u) noexcept {
+        if (outFieldId != nullptr) {
+            *outFieldId = fid;
+        }
+        CopyBoundedUtf8(diag, diagCap, msg);
+        return Result<void>::Failure(MakeScriptError(code, msg, pos));
+    };
+
+    const char* data = dasSource.Data();
+    const size_t size = dasSource.Size();
+    size_t pos = 0u;
+    while (pos < size) {
+        size_t lineEnd = pos;
+        while (lineEnd < size && data[lineEnd] != '\n' && data[lineEnd] != '\r') {
+            ++lineEnd;
+        }
+        size_t cur = pos;
+        while (cur < lineEnd && (data[cur] == ' ' || data[cur] == '\t')) {
+            ++cur;
+        }
+        if (cur + 2u <= lineEnd && data[cur] == '/' && data[cur + 1u] == '/') {
+            cur += 2u;
+            while (cur < lineEnd && (data[cur] == ' ' || data[cur] == '\t')) {
+                ++cur;
+            }
+            const StringView rest(data + cur, lineEnd - cur);
+            if (rest.StartsWith(StringView("@nova.policy"))) {
+                size_t p = 12u;
+                while (p < rest.Size() && (rest.Data()[p] == ' ' || rest.Data()[p] == '\t')) {
+                    ++p;
+                }
+                size_t tokEnd = p;
+                while (tokEnd < rest.Size() && rest.Data()[tokEnd] != ' ' && rest.Data()[tokEnd] != '\t') {
+                    ++tokEnd;
+                }
+                const StringView policyTok(rest.Data() + p, tokEnd - p);
+                if (policyTok == StringView("strict_alias")) {
+                    out.strictAliasRequired = true;
+                } else if (policyTok == StringView("strict_backward")) {
+                    out.strictAliasRequired = false;
+                } else {
+                    return fail(ErrorCode::InvalidArgument, "unknown @nova.policy directive", 74u);
+                }
+            } else if (rest.StartsWith(StringView("@nova.field"))) {
+                if (out.count >= kMaxScriptFields) {
+                    return fail(ErrorCode::OutOfCapacity, "@nova.field directives exceed 16-field limit", 75u);
+                }
+                ScriptFieldAliasEntry entry{};
+                bool hasId = false;
+                bool hasName = false;
+                size_t p = 11u;
+                while (p < rest.Size()) {
+                    while (p < rest.Size() && (rest.Data()[p] == ' ' || rest.Data()[p] == '\t')) {
+                        ++p;
+                    }
+                    if (p >= rest.Size()) {
+                        break;
+                    }
+                    size_t tokEnd = p;
+                    while (tokEnd < rest.Size() && rest.Data()[tokEnd] != ' ' && rest.Data()[tokEnd] != '\t') {
+                        ++tokEnd;
+                    }
+                    const StringView tok(rest.Data() + p, tokEnd - p);
+                    p = tokEnd;
+                    if (tok.StartsWith(StringView("id="))) {
+                        const StringView val(tok.Data() + 3u, tok.Size() - 3u);
+                        uint64_t parsedId = 0u;
+                        if (!ParseUint64Decimal(val, parsedId) || parsedId == 0u) {
+                            return fail(ErrorCode::InvalidArgument, "invalid @nova.field id=", 76u);
+                        }
+                        entry.stableFieldId = parsedId;
+                        hasId = true;
+                    } else if (tok.StartsWith(StringView("name="))) {
+                        const StringView val(tok.Data() + 5u, tok.Size() - 5u);
+                        if (!IsValidScriptIdent(val)) {
+                            return fail(ErrorCode::InvalidArgument, "invalid @nova.field name=", 77u,
+                                        entry.stableFieldId);
+                        }
+                        CopyBoundedView(entry.name, sizeof(entry.name), val);
+                        hasName = true;
+                    } else if (tok.StartsWith(StringView("aliases="))) {
+                        const StringView list(tok.Data() + 8u, tok.Size() - 8u);
+                        if (list.IsEmpty()) {
+                            return fail(ErrorCode::InvalidArgument, "empty @nova.field aliases=", 78u,
+                                        entry.stableFieldId);
+                        }
+                        size_t aPos = 0u;
+                        while (aPos <= list.Size()) {
+                            size_t comma = aPos;
+                            while (comma < list.Size() && list.Data()[comma] != ',') {
+                                ++comma;
+                            }
+                            const StringView item(list.Data() + aPos, comma - aPos);
+                            if (!IsValidScriptIdent(item)) {
+                                return fail(ErrorCode::InvalidArgument, "invalid alias in @nova.field aliases=", 79u,
+                                            entry.stableFieldId);
+                            }
+                            if (entry.aliasCount >= kMaxScriptFieldAliases) {
+                                return fail(ErrorCode::OutOfCapacity, "too many aliases in @nova.field directive",
+                                            80u, entry.stableFieldId);
+                            }
+                            CopyBoundedView(entry.aliases[entry.aliasCount++], kMaxScriptIdentBytes, item);
+                            if (comma >= list.Size()) {
+                                break;
+                            }
+                            aPos = comma + 1u;
+                        }
+                    } else {
+                        return fail(ErrorCode::InvalidArgument, "unrecognized token in @nova.field directive", 81u,
+                                    entry.stableFieldId);
+                    }
+                }
+                if (!hasId || !hasName) {
+                    return fail(ErrorCode::InvalidArgument, "@nova.field requires id= and name=", 82u,
+                                entry.stableFieldId);
+                }
+                out.entries[out.count++] = entry;
+            }
+        }
+        pos = lineEnd;
+        while (pos < size && (data[pos] == '\r' || data[pos] == '\n')) {
+            ++pos;
+        }
+    }
+    return ValidateScriptAliasTable(out, nullptr, diag, diagCap, outFieldId);
+}
+
+[[nodiscard]] Result<void> CheckAliasTransition(const ScriptFieldAliasTable& currentAliases,
+                                                const ScriptFieldAliasTable& candidateAliases,
+                                                char* diag, size_t diagCap,
+                                                uint64_t* outFieldId = nullptr) noexcept {
+    if (outFieldId != nullptr) {
+        *outFieldId = 0u;
+    }
+    const bool strictAlias = currentAliases.strictAliasRequired || candidateAliases.strictAliasRequired;
+    if (!strictAlias) {
+        return Result<void>::Success();
+    }
+    const uint32_t curCount = currentAliases.count <= kMaxScriptFields ? currentAliases.count : kMaxScriptFields;
+    for (uint32_t i = 0u; i < curCount; ++i) {
+        const ScriptFieldAliasEntry& oldEntry = currentAliases.entries[i];
+        const ScriptFieldAliasEntry* nextEntry = FindAliasEntry(candidateAliases, oldEntry.stableFieldId);
+        if (nextEntry == nullptr) {
+            continue;
+        }
+        if (StringView(oldEntry.name) != StringView(nextEntry->name)) {
+            if (!AliasEntryHasAlias(*nextEntry, StringView(oldEntry.name))) {
+                if (outFieldId != nullptr) {
+                    *outFieldId = oldEntry.stableFieldId;
+                }
+                constexpr const char* msg = "property renamed without preserving previous name as alias";
+                CopyBoundedUtf8(diag, diagCap, msg);
+                return Result<void>::Failure(MakeScriptError(ErrorCode::IncompatibleContent, msg, 83u));
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
 [[nodiscard]] Result<void> CheckSchemaTransition(const ScriptFieldSchemaDesc& current,
                                                  const ScriptFieldSchemaDesc& candidate,
                                                  char* diag, size_t diagCap,
@@ -2218,6 +2560,7 @@ struct DasProgramCandidate {
     uint32_t version = 0u;
     bool hasSchema = false;
     ScriptFieldSchemaDesc schema{};
+    ScriptFieldAliasTable aliases{};
     bool hasStagedFields = false;
     ScriptFields stagedFields{};
     uint32_t preservedFieldCount = 0u;
@@ -2265,6 +2608,8 @@ struct InvocationCleanup {
                                                 bool hasCurrentSchema,
                                                 const ScriptFieldSchemaDesc& currentSchema,
                                                 const ScriptFieldSchemaDesc& targetSchema,
+                                                const ScriptFieldAliasTable* currentAliases,
+                                                const ScriptFieldAliasTable* candidateAliases,
                                                 ScriptFields& outFields,
                                                 uint32_t& outPreserved,
                                                 uint32_t& outAdded,
@@ -2303,9 +2648,12 @@ struct InvocationCleanup {
             ++outDropped;
         }
     }
-    // Initialize newly added fields from declared defaults without truncating.
+    // Initialize newly added fields from declared defaults without truncating,
+    // and migrate retired/tombstoned fields when a unique rename alias matches.
     // Preserve implicit defaults of previously declared untouched fields if the
     // new schema changes their defaultValue.
+    uint64_t migratedOldIds[kMaxScriptFields]{};
+    uint32_t migratedOldCount = 0u;
     for (uint32_t i = 0u; i < targetSchema.fieldCount; ++i) {
         const ScriptFieldDesc& desc = targetSchema.fields[i];
         // Read-only defaults are resolved by GetField. They must never enter
@@ -2335,6 +2683,91 @@ struct InvocationCleanup {
                 ++outPreserved;
                 continue;
             }
+
+            // Check C19 rename-alias migration from a retired/tombstoned V1 field.
+            if (hasCurrentSchema && currentAliases != nullptr && candidateAliases != nullptr) {
+                const ScriptFieldAliasEntry* candAlias = FindAliasEntry(*candidateAliases, desc.stableFieldId);
+                if (candAlias != nullptr && candAlias->aliasCount > 0u) {
+                    const ScriptFieldAliasEntry* matchedOld = nullptr;
+                    const uint32_t oldAliasCount =
+                        currentAliases->count <= kMaxScriptFields ? currentAliases->count : kMaxScriptFields;
+                    for (uint32_t oi = 0u; oi < oldAliasCount; ++oi) {
+                        const ScriptFieldAliasEntry& oldEntry = currentAliases->entries[oi];
+                        if (!AliasEntriesShareAliasTarget(oldEntry, *candAlias)) {
+                            continue;
+                        }
+                        if (FindSchemaField(targetSchema, oldEntry.stableFieldId) != nullptr) {
+                            outBadFieldId = desc.stableFieldId;
+                            CopyBoundedUtf8(diag, diagCap,
+                                            "script field alias collides with still-active field in target schema");
+                            return Result<void>::Failure(
+                                MakeScriptError(ErrorCode::AlreadyExists, "colliding active alias target", 84u));
+                        }
+                        if (matchedOld != nullptr) {
+                            outBadFieldId = desc.stableFieldId;
+                            CopyBoundedUtf8(diag, diagCap, "ambiguous colliding alias migration source");
+                            return Result<void>::Failure(
+                                MakeScriptError(ErrorCode::AlreadyExists, "ambiguous alias migration source", 85u));
+                        }
+                        matchedOld = &oldEntry;
+                    }
+                    if (matchedOld != nullptr) {
+                        for (uint32_t m = 0u; m < migratedOldCount; ++m) {
+                            if (migratedOldIds[m] == matchedOld->stableFieldId) {
+                                outBadFieldId = desc.stableFieldId;
+                                CopyBoundedUtf8(diag, diagCap, "multiple target fields claim the same alias source");
+                                return Result<void>::Failure(
+                                    MakeScriptError(ErrorCode::AlreadyExists, "duplicate alias migration claim", 86u));
+                            }
+                        }
+                        const ScriptFieldDesc* retiredDesc = FindSchemaField(currentSchema, matchedOld->stableFieldId);
+                        if (retiredDesc != nullptr) {
+                            if (retiredDesc->exactTypeGuid != desc.exactTypeGuid) {
+                                outBadFieldId = desc.stableFieldId;
+                                CopyBoundedUtf8(diag, diagCap, "aliased field changed exactTypeGuid");
+                                return Result<void>::Failure(
+                                    MakeScriptError(ErrorCode::IncompatibleContent, "aliased field type changed", 87u));
+                            }
+                            const uint32_t kContractFlags =
+                                ScriptFieldReadable | ScriptFieldWritable | ScriptFieldExport | ScriptFieldSave |
+                                ScriptFieldObserve;
+                            if ((retiredDesc->flags & kContractFlags & desc.flags) !=
+                                (retiredDesc->flags & kContractFlags)) {
+                                outBadFieldId = desc.stableFieldId;
+                                CopyBoundedUtf8(diag, diagCap, "aliased field downgraded contract permission flags");
+                                return Result<void>::Failure(
+                                    MakeScriptError(ErrorCode::IncompatibleContent,
+                                                    "aliased field permission downgraded", 88u));
+                            }
+                            bool hadLiveValue = false;
+                            int64_t migratedVal = retiredDesc->defaultValue;
+                            for (uint32_t k = 0u; k < curCount; ++k) {
+                                if (currentFields.entries[k].fieldId == matchedOld->stableFieldId) {
+                                    migratedVal = currentFields.entries[k].value;
+                                    hadLiveValue = true;
+                                    break;
+                                }
+                            }
+                            if (staged.count >= kMaxScriptFields) {
+                                outBadFieldId = desc.stableFieldId;
+                                CopyBoundedUtf8(diag, diagCap, "script field capacity exceeded during migration");
+                                return Result<void>::Failure(
+                                    MakeScriptError(ErrorCode::OutOfCapacity, "script field capacity exceeded", 17u));
+                            }
+                            staged.entries[staged.count++] = ScriptFieldKV{desc.stableFieldId, migratedVal};
+                            if (migratedOldCount < kMaxScriptFields) {
+                                migratedOldIds[migratedOldCount++] = matchedOld->stableFieldId;
+                            }
+                            if (hadLiveValue && outDropped > 0u) {
+                                --outDropped;
+                            }
+                            ++outPreserved;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             if (staged.count >= kMaxScriptFields) {
                 outBadFieldId = desc.stableFieldId;
                 CopyBoundedUtf8(diag, diagCap, "script field capacity exceeded during migration");
@@ -2379,6 +2812,7 @@ struct DasScriptHostImpl {
     ScriptFields fields{};
     bool hasSchema = false;
     ScriptFieldSchemaDesc schema{};
+    ScriptFieldAliasTable activeAliases{};
     char lastDiag[256]{};
     nova::dascript::StructuredScriptDiagnostic lastStructuredDiag{};
 
@@ -2584,6 +3018,44 @@ struct DasScriptHostImpl {
                 MakeScriptError(ErrorCode::Overflow, "script version exhausted", 19u));
         }
 
+        ScriptFieldAliasTable candidateAliases{};
+        {
+            uint64_t badAliasField = 0u;
+            Result<void> parsedAliases =
+                ParseScriptFieldAliasDirectives(dasSource, candidateAliases, lastDiag, sizeof(lastDiag), &badAliasField);
+            if (parsedAliases.IsErr()) {
+                ++bindingFailures;
+                RecordStructuredFailure(parsedAliases.Code(), nova::dascript::DiagnosticCategory::Schema,
+                                        vpath, 0u, 0u, lastDiag, badAliasField, attemptedGen);
+                emitRejected();
+                return Result<DasProgramCandidate*>::Failure(parsedAliases.GetError());
+            }
+            const ScriptFieldSchemaDesc* validateAgainst =
+                candidateSchema != nullptr ? candidateSchema : (hasSchema ? &schema : nullptr);
+            if (validateAgainst != nullptr && candidateAliases.count > 0u) {
+                Result<void> schemaAliasValid = ValidateScriptAliasTable(
+                    candidateAliases, validateAgainst, lastDiag, sizeof(lastDiag), &badAliasField);
+                if (schemaAliasValid.IsErr()) {
+                    ++bindingFailures;
+                    RecordStructuredFailure(schemaAliasValid.Code(), nova::dascript::DiagnosticCategory::Schema,
+                                            vpath, 0u, 0u, lastDiag, badAliasField, attemptedGen);
+                    emitRejected();
+                    return Result<DasProgramCandidate*>::Failure(schemaAliasValid.GetError());
+                }
+            }
+            if (isReload && activeAliases.count > 0u && candidateAliases.count > 0u) {
+                Result<void> aliasTransition =
+                    CheckAliasTransition(activeAliases, candidateAliases, lastDiag, sizeof(lastDiag), &badAliasField);
+                if (aliasTransition.IsErr()) {
+                    ++bindingFailures;
+                    RecordStructuredFailure(aliasTransition.Code(), nova::dascript::DiagnosticCategory::Migration,
+                                            vpath, 0u, 0u, lastDiag, badAliasField, attemptedGen);
+                    emitRejected();
+                    return Result<DasProgramCandidate*>::Failure(aliasTransition.GetError());
+                }
+            }
+        }
+
         ScriptFields stagedFields{};
         bool hasStagedFields = false;
         uint32_t stagedPreserved = 0u;
@@ -2605,9 +3077,12 @@ struct DasScriptHostImpl {
                 return Result<DasProgramCandidate*>::Failure(schemaCheck.GetError());
             }
             if (isReload) {
-                Result<void> stageRes = StageFieldsForSchema(fields, hasSchema, schema, *candidateSchema,
-                                                             stagedFields, stagedPreserved, stagedAdded, stagedDropped,
-                                                             badFieldId, lastDiag, sizeof(lastDiag));
+                Result<void> stageRes = StageFieldsForSchema(
+                    fields, hasSchema, schema, *candidateSchema,
+                    activeAliases.count > 0u ? &activeAliases : nullptr,
+                    candidateAliases.count > 0u ? &candidateAliases : nullptr,
+                    stagedFields, stagedPreserved, stagedAdded, stagedDropped,
+                    badFieldId, lastDiag, sizeof(lastDiag));
                 if (stageRes.IsErr()) {
                     ++bindingFailures;
                     RecordStructuredFailure(stageRes.Code(), nova::dascript::DiagnosticCategory::Migration,
@@ -2791,6 +3266,7 @@ struct DasScriptHostImpl {
             candidate->fnReset = resetFn;
             candidate->isWorldContext = isWorldMode;
             candidate->version = isReload ? (activeVersion + 1u) : 1u;
+            candidate->aliases = candidateAliases;
             if (candidateSchema != nullptr) {
                 candidate->hasSchema = true;
                 candidate->schema = *candidateSchema;
@@ -2853,6 +3329,7 @@ struct DasScriptHostImpl {
             schema = active->schema;
             hasSchema = true;
         }
+        activeAliases = active->aliases;
         if (active->hasStagedFields) {
             fields = active->stagedFields;
         }
@@ -3217,6 +3694,7 @@ Result<void> DasScriptHost2D::LoadSource(StringView moduleName, StringView dasSo
     DasProgramCandidate* oldActive = m_impl->active;
     m_impl->active = built.Value();
     ++m_impl->programGeneration;
+    m_impl->activeAliases = m_impl->active->aliases;
     m_impl->fields = ScriptFields{};
 #if NOVA_DASCRIPT_DEV_INSPECT
     const uint64_t loadNs = m_impl->active->prepareDurationNs;

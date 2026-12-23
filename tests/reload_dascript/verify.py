@@ -282,6 +282,8 @@ class Build:
             "PASS ERG-MIGRATE preserved=30,5 added_default=42,7 perms_rejected=4 untombstoned_drop_rejected=1 v3=180",
             "PASS ERG-DEV-HOST fields=2 reload_ns=50000 steps=3 history=2 watch_events=9",
             "PASS ERG-DEV-SESSION ro_write_rejected=1 perm_downgrade_rejected=1 fields=5 v2_val=30",
+            "PASS C19-RELOAD-EVOL alias_rename=73->health shield_default=25 bag_migrated=1 collisions_rejected=3 narrow_rejected=2 perm_rejected=1 strict_alias_rejected=1",
+            "PASS C19-HOST-ALIAS same_id_rename=85 cross_id_migrated=85 hydrated=30,15 collisions_rejected=3 bad_evol_rejected=3 v3_total=130",
             "active=0 bytes=0 clean=1",
         ]
         check(all(v in dev_out for v in dev_required) and "FAIL" not in dev_out,
@@ -305,7 +307,7 @@ class Build:
                  "core/lib/libnova_foundation.a", *self.archives, *wasm_flags, "-o", exe_ship)
         ship_out = self.run("ship_results", "node", exe_ship)
         print(ship_out, flush=True)
-        check("PASS SHIPPING-EXCLUSION dev_inspect=0 host_v2=35 sess_v1=10" in ship_out and
+        check("PASS SHIPPING-EXCLUSION dev_inspect=0 host_v2=35 sess_v1=10 sess_v2_alias=27" in ship_out and
               "active=0 bytes=0 clean=1" in ship_out and "FAIL" not in ship_out,
               "missing shipping_exclusion checks")
 

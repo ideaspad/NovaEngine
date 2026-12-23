@@ -85,24 +85,43 @@ bool RunShippingChecks(AllocatorContext alloc) noexcept {
     CHECK(exported[0].fieldId == 7u && exported[0].value == 35);
     host.Shutdown();
 
-    // ReloadSession Shipping check.
+    // ReloadSession Shipping check including C19 alias rename hot-reload & additive hydration.
     static constexpr const char* kSessV1 =
         "options gen2\n"
         "require nova_reload\n"
         "[export]\n"
         "def describe(var layout : ReloadLayout) {\n"
-        "    define_int(layout, 7ul, 4l)\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"hp\", 4l, rw)\n"
         "}\n"
         "[export]\n"
         "def click(var draft : ReloadState; delta : int) : int {\n"
-        "    let v = read_int(draft, 7ul) + int64(delta)\n"
-        "    write_int(draft, 7ul, v)\n"
+        "    let v = read_int_by_name(draft, \"hp\") + int64(delta)\n"
+        "    write_int_by_name(draft, \"hp\", v)\n"
+        "    return int(v)\n"
+        "}\n";
+
+    static constexpr const char* kSessV2 =
+        "options gen2\n"
+        "require nova_reload\n"
+        "[export]\n"
+        "def describe(var layout : ReloadLayout) {\n"
+        "    let rw = RELOAD_FLAG_READABLE | RELOAD_FLAG_WRITABLE | RELOAD_FLAG_SAVE | RELOAD_FLAG_OBSERVE\n"
+        "    define_int_named(layout, 7ul, 257ul, \"health\", 4l, rw)\n"
+        "    define_field_alias(layout, 7ul, \"hp\")\n"
+        "    define_int_named(layout, 8ul, 257ul, \"shield\", 15l, rw)\n"
+        "}\n"
+        "[export]\n"
+        "def click(var draft : ReloadState; delta : int) : int {\n"
+        "    let v = read_int_by_name(draft, \"health\") + read_int_by_name(draft, \"shield\") + int64(delta)\n"
+        "    write_int_by_name(draft, \"health\", v)\n"
         "    return int(v)\n"
         "}\n";
 
     ReloadSession session(alloc);
     ReloadDiagnostic rdiag{};
-    const DaScriptSource src[] = {{11u, 1011u, "res://ship_sess.das", kSessV1, nullptr}};
+    const DaScriptSource src[] = {
+        {11u, 1011u, "res://ship_sess.das", kSessV1, nullptr, CompatibilityPolicy::StrictAliasRequired}};
     DaScriptReloadFactory fac(alloc, session, {src, 1});
     CHECK(fac.Register(11u, rdiag).IsOk());
     auto inst = session.CreateInstance(11u, &rdiag);
@@ -110,7 +129,17 @@ bool RunShippingChecks(AllocatorContext alloc) noexcept {
     auto res = session.Call(inst.Value(), kDaScriptClick, 6, &rdiag);
     CHECK(res.IsOk() && res.Value() == 10);
 
-    printf("PASS SHIPPING-EXCLUSION dev_inspect=0 host_v2=35 sess_v1=10\n");
+    const ProgramId pid = 11u;
+    const DaScriptSource srcV2[] = {
+        {11u, 1011u, "res://ship_sess_v2.das", kSessV2, nullptr, CompatibilityPolicy::StrictAliasRequired}};
+    DaScriptReloadFactory facV2(alloc, session, {srcV2, 1});
+    CHECK(session.PreparePrograms({&pid, 1}, facV2.Factory(), &rdiag).IsOk());
+    CHECK(facV2.LastEvolutionSummary().isCompatible && facV2.LastEvolutionSummary().renamedWithAliasCount == 1u);
+    CHECK(session.CommitPrepared(1u, &rdiag).IsOk());
+    auto resV2 = session.Call(inst.Value(), kDaScriptClick, 2, &rdiag);
+    CHECK(resV2.IsOk() && resV2.Value() == 27); // preserved 10 + hydrated shield 15 + delta 2
+
+    printf("PASS SHIPPING-EXCLUSION dev_inspect=0 host_v2=35 sess_v1=10 sess_v2_alias=27\n");
     return true;
 }
 
