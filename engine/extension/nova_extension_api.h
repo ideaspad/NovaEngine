@@ -27,6 +27,37 @@ extern "C" {
 #define NOVA_EXT_ERR_INVALID_TOKEN 11
 #define NOVA_EXT_ERR_SHORT_STRUCT 12
 #define NOVA_EXT_ERR_OUT_OF_MEMORY 13
+#define NOVA_EXT_ERR_ABI_MAJOR_MISMATCH 14
+#define NOVA_EXT_ERR_ABI_RANGE_UNSUPPORTED 15
+#define NOVA_EXT_ERR_CAPABILITY_MISSING 16
+#define NOVA_EXT_ERR_DEPENDENCY_MISSING 17
+#define NOVA_EXT_ERR_DEPENDENCY_CYCLE 18
+#define NOVA_EXT_ERR_DEPENDENCY_IN_USE 19
+#define NOVA_EXT_ERR_UPGRADE_EXPORT_FAILED 20
+#define NOVA_EXT_ERR_UPGRADE_IMPORT_FAILED 21
+#define NOVA_EXT_ERR_UPGRADE_ROLLBACK_FAILED 22
+
+/* Host capability bitmask flags for cross-version negotiation. */
+#define NOVA_HOST_CAP_LANGUAGE_REGISTRY (1u << 0)
+#define NOVA_HOST_CAP_VALUE_API (1u << 1)
+#define NOVA_HOST_CAP_DOMAIN_ALLOC (1u << 2)
+#define NOVA_HOST_CAP_DEBUG_TRACE (1u << 3)
+#define NOVA_HOST_CAP_STATE_MIGRATION (1u << 4)
+#define NOVA_HOST_CAP_HOT_RELOAD (1u << 5)
+#define NOVA_HOST_CAP_TELEMETRY (1u << 6)
+#define NOVA_HOST_CAP_ASYNC_FENCE (1u << 7)
+#define NOVA_HOST_CAP_TRANSACTIONAL_UPGRADE (1u << 8)
+
+#define NOVA_HOST_CAP_DEFAULT_MASK \
+    (NOVA_HOST_CAP_LANGUAGE_REGISTRY | NOVA_HOST_CAP_VALUE_API | NOVA_HOST_CAP_DOMAIN_ALLOC | \
+     NOVA_HOST_CAP_DEBUG_TRACE | NOVA_HOST_CAP_STATE_MIGRATION | NOVA_HOST_CAP_HOT_RELOAD | \
+     NOVA_HOST_CAP_TRANSACTIONAL_UPGRADE)
+
+/* Optional feature flags negotiable between host and plugin. */
+#define NOVA_EXT_OPT_FEAT_ZERO_COPY_SNAPSHOT (1u << 0)
+#define NOVA_EXT_OPT_FEAT_INCREMENTAL_IMPORT (1u << 1)
+#define NOVA_EXT_OPT_FEAT_DIAGNOSTIC_TAGS (1u << 2)
+#define NOVA_EXT_OPT_FEAT_STRICT_SANDBOX (1u << 3)
 
 /* Language capability bit flags. */
 #define NOVA_LANG_CAP_COMPILE_SOURCE (1u << 0)
@@ -201,6 +232,53 @@ uint32_t NovaExtensionHost_ActiveAllocCount(const NovaExtensionHost* host);
 uint32_t NovaExtensionHost_ActiveAllocBytes(const NovaExtensionHost* host);
 uint32_t NovaExtensionHost_TraceCount(const NovaExtensionHost* host);
 NovaExtensionToken* NovaExtensionHost_ActiveToken(NovaExtensionHost* host);
+
+/* ---- C21 Structured capability & ABI-version range negotiation ---- */
+typedef struct NovaAbiVersion {
+    uint32_t major;
+    uint32_t minor;
+} NovaAbiVersion;
+
+typedef struct NovaExtensionHostProfile {
+    uint32_t struct_size;
+    NovaAbiVersion host_abi;
+    uint32_t host_capabilities;
+    uint32_t optional_features;
+} NovaExtensionHostProfile;
+
+#define NOVA_EXT_HOST_PROFILE_REQUIRED_SIZE \
+    (offsetof(NovaExtensionHostProfile, optional_features) + \
+     sizeof(((const NovaExtensionHostProfile*)0)->optional_features))
+
+typedef struct NovaPluginContract {
+    uint32_t struct_size;
+    NovaAbiVersion min_host_abi;
+    NovaAbiVersion max_host_abi;
+    uint32_t required_capabilities;
+    uint32_t optional_features;
+} NovaPluginContract;
+
+#define NOVA_PLUGIN_CONTRACT_REQUIRED_SIZE \
+    (offsetof(NovaPluginContract, optional_features) + \
+     sizeof(((const NovaPluginContract*)0)->optional_features))
+
+typedef struct NovaNegotiationResult {
+    int32_t status;
+    NovaAbiVersion negotiated_abi;
+    uint32_t missing_capabilities;
+    uint32_t negotiated_optional_features;
+    char diagnostic[NOVA_EXT_DIAGNOSTIC_CAPACITY];
+} NovaNegotiationResult;
+
+void NovaExtensionHost_FillDefaultProfile(NovaExtensionHostProfile* out_profile);
+int32_t NovaExtension_NegotiateContract(const NovaExtensionHostProfile* host_profile,
+                                        const NovaPluginContract* plugin_contract,
+                                        NovaNegotiationResult* out_result);
+int32_t NovaExtensionHost_InvokeEntryNegotiated(NovaExtensionHost* host, NovaExtensionInitInfo* info,
+                                                const NovaExtensionHostProfile* host_profile,
+                                                const NovaPluginContract* plugin_contract,
+                                                NovaExtensionEntryFn entry,
+                                                NovaNegotiationResult* out_result);
 
 #ifdef __cplusplus
 }

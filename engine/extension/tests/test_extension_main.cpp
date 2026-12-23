@@ -15,6 +15,8 @@
 #define NOVA_EXT_CHECK(context, ...) \
     (context).Check(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
 
+#include "test_c21_negotiation_upgrade.hpp"
+
 #if defined(__GNUC__) || defined(__clang__)
 #define NOVA_EXT_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -1384,6 +1386,12 @@ int main() {
     RunCase(context, "C21-01 same-generation rollback, first error, live instance and capacity",
             C21SameGenerationRollback);
     RunCase(context, "C21-01 isolated generations, stale baseline and cleanup retries", C21Replacement);
+    RunCase(context, "C21-NEG-01 ABI version range and capability negotiation",
+            nova_c21_tests::RunAbiRangeAndCapabilityNegotiation<TestContext>);
+    RunCase(context, "C21-DEP-01 multi-plugin dependency graph ordering, cycles and manager lifecycle",
+            nova_c21_tests::RunDependencyGraphAndManagerLifecycle<TestContext>);
+    RunCase(context, "C21-UPG-01 transactional live v1->v2 upgrade, state migration and atomic rollback",
+            nova_c21_tests::RunTransactionalLiveUpgradeSuccessAndRollback<TestContext>);
     printf("NOVA_EXTENSION_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases), static_cast<unsigned long long>(context.checks),
            static_cast<unsigned long long>(context.failures),

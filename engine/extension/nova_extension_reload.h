@@ -87,6 +87,159 @@ int32_t NovaExtension_Unload(NovaExtensionSlot* slot);
 int32_t NovaExtension_Pin(NovaExtensionToken* token, NovaExtensionPin* pin);
 int32_t NovaExtension_Unpin(NovaExtensionPin* pin);
 
+/* ---- C21 Multi-plugin dependency ordering & lifecycle manager ---- */
+#define NOVA_EXT_MAX_PLUGINS 16u
+#define NOVA_EXT_MAX_PLUGIN_ID 47u
+#define NOVA_EXT_MAX_DEPENDENCIES 8u
+
+typedef struct NovaPluginDependency {
+    const char* plugin_id;
+    uint32_t plugin_id_len;
+    NovaAbiVersion min_version; /* {0, 0} accepts any provider version */
+} NovaPluginDependency;
+
+typedef struct NovaPluginDescriptor {
+    uint32_t struct_size;
+    const char* plugin_id;
+    uint32_t plugin_id_len;
+    NovaAbiVersion plugin_version;
+    NovaPluginContract contract;
+    NovaExtensionImage image;
+    const NovaPluginDependency* dependencies;
+    uint32_t dependency_count;
+    const NovaExtensionState* initial_states;
+    uint32_t initial_state_count;
+} NovaPluginDescriptor;
+
+#define NOVA_PLUGIN_DESCRIPTOR_REQUIRED_SIZE \
+    (offsetof(NovaPluginDescriptor, initial_state_count) + \
+     sizeof(((const NovaPluginDescriptor*)0)->initial_state_count))
+
+typedef struct NovaManagedPlugin {
+    uint32_t in_use;
+    uint32_t loaded;
+    uint32_t plugin_id_len;
+    char plugin_id[NOVA_EXT_MAX_PLUGIN_ID + 1u];
+    NovaAbiVersion plugin_version;
+    NovaAbiVersion negotiated_abi;
+    uint32_t negotiated_optional_features;
+    uint32_t dependency_count;
+    uint32_t dependency_indices[NOVA_EXT_MAX_DEPENDENCIES];
+    NovaExtensionSlot slot;
+    uint64_t load_sequence;
+} NovaManagedPlugin;
+
+typedef struct NovaPluginManager {
+    NovaExtensionHostProfile host_profile;
+    NovaExtensionIdentity host_identity;
+    uint32_t plugin_count;
+    uint32_t loaded_count;
+    uint64_t next_load_sequence;
+    uint32_t load_order[NOVA_EXT_MAX_PLUGINS];
+    NovaManagedPlugin plugins[NOVA_EXT_MAX_PLUGINS];
+    char diagnostic[NOVA_EXT_DIAGNOSTIC_CAPACITY];
+} NovaPluginManager;
+
+/* Pure deterministic topological resolvers (load order and reverse unload order). */
+int32_t NovaPluginGraph_ResolveLoadOrder(const NovaPluginDescriptor* descriptors, uint32_t count,
+                                         uint32_t* out_order, char* out_diagnostic,
+                                         uint32_t diagnostic_capacity);
+int32_t NovaPluginGraph_ResolveUnloadOrder(const NovaPluginDescriptor* descriptors, uint32_t count,
+                                           uint32_t* out_order, char* out_diagnostic,
+                                           uint32_t diagnostic_capacity);
+
+/* Managed multi-plugin load/unload with contract negotiation, topological load,
+ * atomic rollback on load failure, and reverse-topological unload. */
+int32_t NovaPluginManager_Init(NovaPluginManager* manager, const NovaExtensionHostProfile* host_profile,
+                               const NovaExtensionIdentity* host_identity);
+int32_t NovaPluginManager_LoadAll(NovaPluginManager* manager, NovaPluginDescriptor* descriptors,
+                                  uint32_t count, uint32_t* out_load_order, uint32_t* out_loaded_count);
+int32_t NovaPluginManager_UnloadAll(NovaPluginManager* manager, uint32_t* out_unload_order,
+                                    uint32_t* out_unloaded_count);
+int32_t NovaPluginManager_UnloadOne(NovaPluginManager* manager, const char* plugin_id,
+                                    uint32_t plugin_id_len);
+NovaExtensionSlot* NovaPluginManager_FindSlot(NovaPluginManager* manager, const char* plugin_id,
+                                              uint32_t plugin_id_len);
+const char* NovaPluginManager_Diagnostic(const NovaPluginManager* manager);
+
+/* ---- C21 Transactional live plugin upgrade & state migration ---- */
+#define NOVA_UPGRADE_PHASE_IDLE 0u
+#define NOVA_UPGRADE_PHASE_PREPARED 1u
+#define NOVA_UPGRADE_PHASE_EXPORTED 2u
+#define NOVA_UPGRADE_PHASE_STAGED 3u
+#define NOVA_UPGRADE_PHASE_COMMITTED 4u
+#define NOVA_UPGRADE_PHASE_ROLLED_BACK 5u
+
+/* Optional export/import callbacks; NULL defaults to v1 snapshot and v2 restore. */
+typedef int32_t (*NovaUpgradeExportStateFn)(const NovaLanguageTableV1* v1_table, void* v1_instance,
+                                            const char* language_name, uint32_t language_len,
+                                            uint8_t* out_bytes, uint32_t out_capacity,
+                                            uint32_t* out_written, void* user_data);
+typedef int32_t (*NovaUpgradeImportStateFn)(const NovaLanguageTableV1* v2_table, void* v2_instance,
+                                            const char* language_name, uint32_t language_len,
+                                            const uint8_t* bytes, uint32_t byte_count,
+                                            void* user_data);
+
+typedef struct NovaUpgradeRequest {
+    uint32_t struct_size;
+    const NovaExtensionHostProfile* host_profile;
+    const NovaExtensionIdentity* host_identity;
+    const NovaPluginContract* candidate_contract;
+    NovaExtensionImage* candidate_image;
+    uint64_t baseline;
+    NovaUpgradeExportStateFn export_state;
+    NovaUpgradeImportStateFn import_state;
+    void* migration_user_data;
+} NovaUpgradeRequest;
+
+#define NOVA_UPGRADE_REQUEST_REQUIRED_SIZE \
+    (offsetof(NovaUpgradeRequest, migration_user_data) + \
+     sizeof(((const NovaUpgradeRequest*)0)->migration_user_data))
+
+typedef struct NovaUpgradeSnapshotRecord NovaUpgradeSnapshotRecord;
+
+typedef struct NovaUpgradeTransaction {
+    NovaExtensionSlot* slot;
+    NovaExtensionHostProfile host_profile;
+    NovaExtensionIdentity host_identity;
+    NovaPluginContract candidate_contract;
+    NovaExtensionImage* candidate_image;
+    NovaNegotiationResult negotiation;
+    NovaUpgradeExportStateFn export_state;
+    NovaUpgradeImportStateFn import_state;
+    void* migration_user_data;
+    uint64_t baseline;
+    uint32_t phase;
+    uint32_t exported_count;
+    uint32_t imported_count;
+    int32_t last_status;
+    int32_t cause_status;
+    int32_t cleanup_status;
+    NovaUpgradeSnapshotRecord* snapshots;
+    char diagnostic[NOVA_EXT_DIAGNOSTIC_CAPACITY];
+} NovaUpgradeTransaction;
+
+typedef struct NovaUpgradeResult {
+    int32_t status;
+    int32_t cause_status;
+    int32_t cleanup_status;
+    uint32_t final_phase;
+    uint32_t exported_count;
+    uint32_t imported_count;
+    uint32_t rolled_back;
+    NovaNegotiationResult negotiation;
+    char diagnostic[NOVA_EXT_DIAGNOSTIC_CAPACITY];
+} NovaUpgradeResult;
+
+int32_t NovaExtension_PrepareUpgrade(NovaUpgradeTransaction* tx, NovaExtensionSlot* slot,
+                                     const NovaUpgradeRequest* request);
+int32_t NovaExtension_ExportUpgradeState(NovaUpgradeTransaction* tx);
+int32_t NovaExtension_StageUpgradeCandidate(NovaUpgradeTransaction* tx);
+int32_t NovaExtension_CommitUpgrade(NovaUpgradeTransaction* tx);
+int32_t NovaExtension_RollbackUpgrade(NovaUpgradeTransaction* tx);
+int32_t NovaExtension_ExecuteUpgrade(NovaExtensionSlot* slot, const NovaUpgradeRequest* request,
+                                     NovaUpgradeResult* out_result);
+
 #ifdef __cplusplus
 }
 #endif
