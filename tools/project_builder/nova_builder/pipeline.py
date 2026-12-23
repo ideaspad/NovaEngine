@@ -55,6 +55,9 @@ from .profiles import (
     ResolveError,
     check_retired_profile,
     resolve_feature_profile,
+    validate_project_runtime_ui,
+    validate_runtime_config,
+    validate_ui_config,
 )
 from .templates_engine import render_template_dir
 
@@ -1193,6 +1196,8 @@ def _project_build_id(
     runtime_mode: str | None, web_script_profile: str, schema_hash: str, api_schema_sha256: str,
     feature_hash: str, source_fingerprints: dict[str, str], async_levels: bool,
     web_simulation_mode: str | None,
+    runtime_cfg: dict[str, Any] | None = None,
+    ui_cfg: dict[str, Any] | None = None,
 ) -> str:
     """Keep signed build identity and offline checks on the same canonical inputs."""
     build_id_seed = canonical_json_bytes({
@@ -1223,6 +1228,8 @@ def _project_build_id(
         **({"runtime2d": project_cfg.get("runtime2d", {})} if runtime_mode == "runtime-2d" else {}),
         **({"simulationMode": web_simulation_mode} if runtime_mode == "runtime-2d" and web_simulation_mode is not None else {}),
         **({"vfxJson": project_cfg.get("vfxJson")} if runtime_mode == "runtime-2d" and project_cfg.get("vfxJson") is not None else {}),
+        **({"runtime": runtime_cfg} if runtime_cfg else {}),
+        **({"ui": ui_cfg} if ui_cfg else {}),
         "policyVersion": policy["policyVersion"],
     })
     return "nova-" + sha256_hex(build_id_seed)[:16]
@@ -2626,6 +2633,10 @@ def run_export_pipeline(
     try:
         # ---- Stage 1: Validate config, lock SDK & PlatformPolicy ----
         _check_retired_animation_fields(project_cfg)
+        try:
+            runtime_cfg, ui_cfg = validate_project_runtime_ui(project_cfg)
+        except ResolveError as exc:
+            raise PipelineError("01_validate_config", exc.code, exc.message, exc.details) from exc
         web_simulation_mode: str | None = None
         if runtime_mode == "runtime-2d":
             web_simulation_mode = _resolve_web_simulation_mode(project_cfg)
@@ -2752,6 +2763,8 @@ def run_export_pipeline(
             api_schema_sha256=api_schema_sha256, feature_hash=feature_hash,
             source_fingerprints=source_fingerprints, async_levels=async_levels,
             web_simulation_mode=web_simulation_mode,
+            runtime_cfg=runtime_cfg,
+            ui_cfg=ui_cfg,
         )
         _record_stage(
             "03_freeze_ids",
@@ -3063,6 +3076,10 @@ def run_export_pipeline(
             bootstrap["presentationProfile"] = presentation_profile_meta
         if presentation_features_meta is not None:
             bootstrap["presentationFeatures"] = presentation_features_meta
+        if runtime_cfg:
+            bootstrap["runtime"] = runtime_cfg
+        if ui_cfg:
+            bootstrap["ui"] = ui_cfg
         if prewarm_summary is not None:
             bootstrap["prewarmManifest"] = prewarm_summary
         if project_shader_materials:
@@ -3417,6 +3434,8 @@ def run_export_pipeline(
             "delivery": delivery,
             "linkMapEvidence": link_map_evidence,
             **({"runtimeMode": runtime_mode} if runtime_mode is not None else {}),
+            **({"runtime": runtime_cfg} if runtime_cfg else {}),
+            **({"ui": ui_cfg} if ui_cfg else {}),
             **({"scriptBackend": runtime2d_script_backend} if runtime_mode == "runtime-2d" else {}),
             **({"webScriptProfile": web_script_profile} if target == "web" and runtime_mode == "runtime-2d" else {}),
             "strippedModules": resolved["strippedModules"],
@@ -3602,3 +3621,1638 @@ def run_export_pipeline(
         # Preserve redacted stage evidence without exposing an uncommitted signed manifest.
         (package_stage / "build-manifest.json").unlink(missing_ok=True)
         raise
+
+
+# ---------------------------------------------------------------------------
+# C25 Fast Preflight Check (`nova_build.py check --project <dir> [--json]`)
+# ---------------------------------------------------------------------------
+
+_CHECK_CATEGORIES = ("manifest", "paths", "script", "locales", "vfx")
+_VFX_SCHEMA2_CLOCKS = frozenset({"visual", "simulation"})
+_VFX_SCHEMA2_MODES = frozenset({"auto", "cpu", "gpu"})
+_VFX_SCHEMA2_RECOVERIES = frozenset({"continuous", "reset", "discard"})
+_VFX_SCHEMA2_SPACES = frozenset({"local", "world"})
+_VFX_SCHEMA2_OUTPUT_KINDS = frozenset({"quad", "trail", "ribbon", "mesh", "sprite"})
+_HEX16_LOWER_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _find_json_key_line(raw_text: str, key: str) -> int | None:
+    """Return 1-based line number of the first occurrence of JSON key `"<key>":`."""
+    pattern = re.compile(rf'"{re.escape(key)}"\s*:')
+    for idx, line in enumerate(raw_text.splitlines(), start=1):
+        if pattern.search(line):
+            return idx
+    return None
+
+
+def _find_json_string_line(raw_text: str, value: str) -> int | None:
+    """Return 1-based line number of the first occurrence of JSON string literal `"<value>"`."""
+    encoded = json.dumps(value)
+    for idx, line in enumerate(raw_text.splitlines(), start=1):
+        if encoded in line or value in line:
+            return idx
+    return None
+
+
+def _make_diagnostic(
+    *,
+    severity: str,
+    category: str,
+    code: str,
+    file: str,
+    message: str,
+    line: int | None = None,
+    column: int | None = None,
+    hint: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "severity": severity,
+        "category": category,
+        "code": code,
+        "file": file,
+        "line": line,
+        "column": column,
+        "message": message,
+        "hint": hint,
+    }
+
+
+def _check_dascript_syntax_and_entry(script_rel: str, text: str) -> list[dict[str, Any]]:
+    """Fast lexical/structural daScript syntax & entry check with exact file/line/column diagnostics."""
+    diags: list[dict[str, Any]] = []
+    n = len(text)
+    i = 0
+    line = 1
+    col = 1
+    stack: list[tuple[str, int, int]] = []
+    matching = {")": "(", "]": "[", "}": "{"}
+    closers = {"(": ")", "[": "]", "{": "}"}
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line += 1
+            col = 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            col += 2
+            while i < n and text[i] != "\n":
+                i += 1
+                col += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start_line, start_col = line, col
+            depth = 1
+            i += 2
+            col += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                    col += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                    col += 2
+                elif text[i] == "\n":
+                    line += 1
+                    col = 1
+                    i += 1
+                else:
+                    i += 1
+                    col += 1
+            if depth > 0:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="script",
+                    code="unterminated_block_comment",
+                    file=script_rel,
+                    line=start_line,
+                    column=start_col,
+                    message="Unterminated block comment '/* ... */'",
+                    hint="Close the block comment with '*/'.",
+                ))
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            start_line, start_col = line, col
+            i += 1
+            col += 1
+            closed = False
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    col += 2
+                    continue
+                if c == quote:
+                    closed = True
+                    i += 1
+                    col += 1
+                    break
+                if c == "\n":
+                    break
+                i += 1
+                col += 1
+            if not closed:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="script",
+                    code="unterminated_string_literal",
+                    file=script_rel,
+                    line=start_line,
+                    column=start_col,
+                    message=f"Unterminated {('string' if quote == '\"' else 'character')} literal",
+                    hint=f"Close the literal with {quote} before the end of the line.",
+                ))
+            continue
+        if ch in ("(", "[", "{"):
+            stack.append((ch, line, col))
+        elif ch in (")", "]", "}"):
+            if not stack:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="script",
+                    code="unmatched_closing_delimiter",
+                    file=script_rel,
+                    line=line,
+                    column=col,
+                    message=f"Unexpected closing '{ch}' without matching '{matching[ch]}'",
+                ))
+            elif stack[-1][0] != matching[ch]:
+                open_ch, open_line, open_col = stack[-1]
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="script",
+                    code="mismatched_delimiter",
+                    file=script_rel,
+                    line=line,
+                    column=col,
+                    message=(
+                        f"Mismatched delimiter '{ch}'; expected '{closers[open_ch]}' "
+                        f"to close '{open_ch}' opened at line {open_line}, column {open_col}"
+                    ),
+                ))
+                stack.pop()
+            else:
+                stack.pop()
+        i += 1
+        col += 1
+
+    for open_ch, open_line, open_col in stack:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="script",
+            code="unclosed_delimiter",
+            file=script_rel,
+            line=open_line,
+            column=open_col,
+            message=f"Unclosed '{open_ch}' (missing matching '{closers[open_ch]}')",
+        ))
+
+    # Strip comments line-by-line for entry function checks while keeping line numbers.
+    has_any_def = False
+    has_on_step = False
+    has_on_reset = False
+    has_require_runtime2d = False
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = re.sub(r"//.*$", "", raw_line).strip()
+        if re.match(r"^require\s+nova_runtime2d\b", stripped):
+            has_require_runtime2d = True
+        if re.match(r"^def\b", stripped):
+            if not re.match(r"^def\s+[A-Za-z_]\w*\s*\(", stripped):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="script",
+                    code="malformed_def_signature",
+                    file=script_rel,
+                    line=line_no,
+                    column=1,
+                    message=f"Malformed daScript function declaration: {stripped!r}",
+                    hint="Use 'def <name>(...)' syntax.",
+                ))
+            else:
+                has_any_def = True
+                if re.match(r"^def\s+on_step\s*\(", stripped):
+                    has_on_step = True
+                if re.match(r"^def\s+on_reset\s*\(", stripped):
+                    has_on_reset = True
+
+    if not has_any_def:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="script",
+            code="missing_script_function",
+            file=script_rel,
+            line=1,
+            column=1,
+            message=f"daScript entry '{script_rel}' must define at least one 'def <fn>(...)' function",
+        ))
+    if not has_on_step:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="script",
+            code="missing_on_step_entry",
+            file=script_rel,
+            line=1,
+            column=1,
+            message=f"script-driven entryScript '{script_rel}' must export 'def on_step(...)'",
+            hint="Add '[export]\\ndef on_step(var world : Runtime2DWorldCtx) { ... }'.",
+        ))
+    if not has_on_reset:
+        diags.append(_make_diagnostic(
+            severity="warning",
+            category="script",
+            code="missing_on_reset_entry",
+            file=script_rel,
+            line=1,
+            column=1,
+            message=f"entryScript '{script_rel}' does not define 'def on_reset(...)'",
+            hint="Define '[export] def on_reset(...)' to initialize deterministic starting state.",
+        ))
+    if not has_require_runtime2d:
+        diags.append(_make_diagnostic(
+            severity="warning",
+            category="script",
+            code="missing_runtime2d_require",
+            file=script_rel,
+            line=1,
+            column=1,
+            message=f"entryScript '{script_rel}' does not declare 'require nova_runtime2d'",
+        ))
+    return diags
+
+
+def _check_locale_csv_diagnostics(rel: str, payload: bytes) -> tuple[list[dict[str, Any]], set[str]]:
+    """Line-accurate CSV validation matching _locale_csv_sizes."""
+    diags: list[dict[str, Any]] = []
+    keys: set[str] = set()
+    if not payload or len(payload) > 16 * 1024 * 1024 or b"\0" in payload:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="locales",
+            code="invalid_locale_csv",
+            file=rel,
+            line=1,
+            message="Locale CSV must be non-empty, NUL-free, and at most 16 MiB",
+        ))
+        return diags, keys
+    try:
+        decoded = payload.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="locales",
+            code="invalid_locale_utf8",
+            file=rel,
+            line=1,
+            message=f"Locale CSV is not valid UTF-8 at byte {exc.start}: {exc.reason}",
+        ))
+        return diags, keys
+
+    rows = csv.reader(io.StringIO(decoded, newline=None), strict=True)
+    first = True
+    try:
+        for row in rows:
+            line_no = rows.line_num
+            if not row:
+                continue
+            if not 2 <= len(row) <= 4:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="invalid_locale_row",
+                    file=rel,
+                    line=line_no,
+                    message=f"Expected 2..4 columns in locale CSV, got {len(row)}",
+                ))
+                continue
+            is_header = first and row[:2] == ["key", "text"]
+            first = False
+            if is_header:
+                continue
+            key_str = row[0]
+            key_bytes = key_str.encode("utf-8")
+            if not re.fullmatch(rb"[A-Za-z0-9._:\-\x80-\xff]{1,96}", key_bytes):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="invalid_locale_key",
+                    file=rel,
+                    line=line_no,
+                    message=f"Invalid locale key {key_str!r}",
+                ))
+                continue
+            if key_str in keys:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="duplicate_locale_key",
+                    file=rel,
+                    line=line_no,
+                    message=f"Duplicate locale key {key_str!r}",
+                ))
+                continue
+            if len(row[1].encode("utf-8")) > 1024:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="locale_text_too_long",
+                    file=rel,
+                    line=line_no,
+                    message=f"Translation for key {key_str!r} exceeds 1024 UTF-8 bytes",
+                ))
+            if len(row) == 4 and len(row[3].encode("utf-8")) > 256:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="locale_note_too_long",
+                    file=rel,
+                    line=line_no,
+                    message=f"Note for key {key_str!r} exceeds 256 UTF-8 bytes",
+                ))
+            keys.add(key_str)
+            if len(keys) > 4096:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="locale_too_many_entries",
+                    file=rel,
+                    line=line_no,
+                    message="Locale CSV exceeds 4096 entries",
+                ))
+                break
+    except csv.Error as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="locales",
+            code="malformed_locale_csv",
+            file=rel,
+            line=rows.line_num or 1,
+            message=f"CSV parse error: {exc}",
+        ))
+    if first and not diags:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="locales",
+            code="empty_locale_csv",
+            file=rel,
+            line=1,
+            message="Locale CSV contains no records or header",
+        ))
+    return diags, keys
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _check_vfx_schema2_effect(rel: str, raw_bytes: bytes) -> list[dict[str, Any]]:
+    """Validate a Schema-2 VFX effect JSON document with exact file/line diagnostics."""
+    diags: list[dict[str, Any]] = []
+    if not raw_bytes or len(raw_bytes) > 1024 * 1024:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_size",
+            file=rel,
+            line=1,
+            message=f"Effect JSON '{rel}' must be non-empty and at most 1 MiB",
+        ))
+        return diags
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_utf8",
+            file=rel,
+            line=1,
+            message=f"Effect JSON '{rel}' is not valid UTF-8: {exc}",
+        ))
+        return diags
+    try:
+        obj = json.loads(
+            raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="malformed_effect_json",
+            file=rel,
+            line=exc.lineno,
+            column=exc.colno,
+            message=f"Malformed Effect JSON: {exc.msg}",
+        ))
+        return diags
+    except ValueError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="malformed_effect_json",
+            file=rel,
+            line=1,
+            message=f"Invalid Effect JSON: {exc}",
+        ))
+        return diags
+
+    if not isinstance(obj, dict):
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_schema",
+            file=rel,
+            line=1,
+            message="Schema-2 VFX effect root must be a JSON object",
+        ))
+        return diags
+
+    if obj.get("schema") != 2:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_schema_version",
+            file=rel,
+            line=_find_json_key_line(raw_text, "schema") or 1,
+            message=f"Expected Schema-2 VFX effect ('schema': 2), got {obj.get('schema')!r}",
+        ))
+    guid = obj.get("assetGuid")
+    if not isinstance(guid, str) or not _HEX16_LOWER_RE.fullmatch(guid):
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_guid",
+            file=rel,
+            line=_find_json_key_line(raw_text, "assetGuid") or 1,
+            message=f"Effect 'assetGuid' must be 16 lowercase hex chars, got {guid!r}",
+        ))
+    clock = obj.get("clock")
+    if clock not in _VFX_SCHEMA2_CLOCKS:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_clock",
+            file=rel,
+            line=_find_json_key_line(raw_text, "clock") or 1,
+            message=f"Effect 'clock' must be one of {sorted(_VFX_SCHEMA2_CLOCKS)}, got {clock!r}",
+        ))
+    step_hz = obj.get("stepHz")
+    if type(step_hz) is not int or not 1 <= step_hz <= 1000:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_step_hz",
+            file=rel,
+            line=_find_json_key_line(raw_text, "stepHz") or 1,
+            message=f"Effect 'stepHz' must be an integer in 1..1000, got {step_hz!r}",
+        ))
+    mode = obj.get("mode")
+    if mode not in _VFX_SCHEMA2_MODES:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_mode",
+            file=rel,
+            line=_find_json_key_line(raw_text, "mode") or 1,
+            message=f"Effect 'mode' must be one of {sorted(_VFX_SCHEMA2_MODES)}, got {mode!r}",
+        ))
+    recovery = obj.get("recovery")
+    if recovery not in _VFX_SCHEMA2_RECOVERIES:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_recovery",
+            file=rel,
+            line=_find_json_key_line(raw_text, "recovery") or 1,
+            message=f"Effect 'recovery' must be one of {sorted(_VFX_SCHEMA2_RECOVERIES)}, got {recovery!r}",
+        ))
+
+    emitters = obj.get("emitters")
+    if not isinstance(emitters, list) or not emitters:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_effect_emitters",
+            file=rel,
+            line=_find_json_key_line(raw_text, "emitters") or 1,
+            message="Schema-2 VFX effect must contain a non-empty 'emitters' array",
+        ))
+        return diags
+
+    seen_ids: set[int] = set()
+    on_death_refs: list[tuple[int, int]] = []
+    for idx, em in enumerate(emitters):
+        if not isinstance(em, dict):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_effect_emitter",
+                file=rel,
+                line=_find_json_key_line(raw_text, "emitters") or 1,
+                message=f"emitters[{idx}] must be a JSON object",
+            ))
+            continue
+        eid = em.get("emitterId")
+        if type(eid) is not int or eid <= 0 or eid in seen_ids:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_emitter_id",
+                file=rel,
+                line=_find_json_key_line(raw_text, "emitterId") or 1,
+                message=f"emitters[{idx}].emitterId must be a unique positive integer, got {eid!r}",
+            ))
+        else:
+            seen_ids.add(eid)
+        space = em.get("space")
+        if space not in _VFX_SCHEMA2_SPACES:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_emitter_space",
+                file=rel,
+                line=_find_json_key_line(raw_text, "space") or 1,
+                message=f"emitters[{idx}].space must be 'local' or 'world', got {space!r}",
+            ))
+        max_p = em.get("maxParticles")
+        if type(max_p) is not int or max_p < 1 or max_p > 65536:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_emitter_max_particles",
+                file=rel,
+                line=_find_json_key_line(raw_text, "maxParticles") or 1,
+                message=f"emitters[{idx}].maxParticles must be an integer in 1..65536, got {max_p!r}",
+            ))
+        lt = em.get("lifetime")
+        if not (_is_number(lt) and float(lt) > 0.0):
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_emitter_lifetime",
+                file=rel,
+                line=_find_json_key_line(raw_text, "lifetime") or 1,
+                message=f"emitters[{idx}].lifetime must be a positive number, got {lt!r}",
+            ))
+        if "size" in em:
+            sz = em["size"]
+            if not (isinstance(sz, list) and len(sz) == 2 and all(_is_number(v) and float(v) > 0.0 for v in sz)):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="vfx",
+                    code="invalid_emitter_size",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "size") or 1,
+                    message=f"emitters[{idx}].size must be a 2-element positive number array [w, h], got {sz!r}",
+                ))
+        if "onDeath" in em:
+            od = em["onDeath"]
+            if not isinstance(od, dict) or type(od.get("source")) is not int:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="vfx",
+                    code="invalid_emitter_on_death",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "onDeath") or 1,
+                    message=f"emitters[{idx}].onDeath must specify an integer 'source' emitterId",
+                ))
+            else:
+                on_death_refs.append((idx, od["source"]))
+        outputs = em.get("outputs")
+        if not isinstance(outputs, list) or not outputs:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_emitter_outputs",
+                file=rel,
+                line=_find_json_key_line(raw_text, "outputs") or 1,
+                message=f"emitters[{idx}].outputs must be a non-empty array",
+            ))
+            continue
+        for oidx, out_item in enumerate(outputs):
+            if not isinstance(out_item, dict):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="vfx",
+                    code="invalid_emitter_output",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "outputs") or 1,
+                    message=f"emitters[{idx}].outputs[{oidx}] must be an object",
+                ))
+                continue
+            okind = out_item.get("kind")
+            if okind not in _VFX_SCHEMA2_OUTPUT_KINDS:
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="vfx",
+                    code="invalid_output_kind",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, "kind") or 1,
+                    message=f"emitters[{idx}].outputs[{oidx}].kind must be one of {sorted(_VFX_SCHEMA2_OUTPUT_KINDS)}, got {okind!r}",
+                ))
+            for guid_field in ("material", "texture"):
+                gval = out_item.get(guid_field)
+                if not isinstance(gval, str) or not _HEX16_LOWER_RE.fullmatch(gval):
+                    diags.append(_make_diagnostic(
+                        severity="error",
+                        category="vfx",
+                        code=f"invalid_output_{guid_field}_guid",
+                        file=rel,
+                        line=_find_json_key_line(raw_text, guid_field) or 1,
+                        message=f"emitters[{idx}].outputs[{oidx}].{guid_field} must be a 16-char lowercase hex GUID, got {gval!r}",
+                    ))
+
+    for idx, src_id in on_death_refs:
+        if src_id not in seen_ids:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="dangling_on_death_source",
+                file=rel,
+                line=_find_json_key_line(raw_text, "onDeath") or 1,
+                message=f"emitters[{idx}].onDeath.source={src_id} does not match any emitterId in this effect",
+            ))
+    return diags
+
+
+def _check_vfx_schema1_emitter(
+    rel: str,
+    raw_bytes: bytes,
+    atlas: dict[str, Any] | None,
+    effect_compiler: Path | None,
+    env: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Validate a Schema-1 single emitter JSON with file/line diagnostics (+ optional P12 tool)."""
+    diags: list[dict[str, Any]] = []
+    if len(raw_bytes) > 256 * 1024:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="vfx_emitter_too_large",
+            file=rel,
+            line=1,
+            message=f"vfxJson '{rel}' exceeds the 256 KiB emitter limit ({len(raw_bytes)} bytes)",
+        ))
+        return diags
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_vfx_utf8",
+            file=rel,
+            line=1,
+            message=f"vfxJson '{rel}' is not valid UTF-8: {exc}",
+        ))
+        return diags
+    try:
+        obj = json.loads(raw_text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="malformed_vfx_json",
+            file=rel,
+            line=exc.lineno,
+            column=exc.colno,
+            message=f"Malformed vfxJson: {exc.msg}",
+        ))
+        return diags
+    except ValueError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="malformed_vfx_json",
+            file=rel,
+            line=1,
+            message=f"Invalid vfxJson: {exc}",
+        ))
+        return diags
+
+    if not isinstance(obj, dict) or not obj:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_vfx_emitter",
+            file=rel,
+            line=1,
+            message="vfxJson must be a non-empty JSON object",
+        ))
+        return diags
+    if obj.get("schema") == 2:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="schema2_in_vfx_json",
+            file=rel,
+            line=_find_json_key_line(raw_text, "schema") or 1,
+            message="vfxJson expects a Schema-1 single emitter; register Schema-2 effects via presentationCatalog or *.effect.json",
+        ))
+        return diags
+
+    try:
+        _validate_emitter_textures(rel, obj, atlas)
+    except PipelineError as exc:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_emitter_texture_key",
+            file=rel,
+            line=_find_json_key_line(raw_text, "textureKey") or 1,
+            message=exc.message,
+        ))
+
+    if "outputs" in obj and "materialKey" in obj:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="conflicting_emitter_outputs",
+            file=rel,
+            line=_find_json_key_line(raw_text, "materialKey") or 1,
+            message="Specify either 'outputs[]' or top-level 'materialKey', not both",
+        ))
+    lt_min = obj.get("lifetimeMin")
+    lt_max = obj.get("lifetimeMax")
+    if lt_min is None or lt_max is None:
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="missing_emitter_lifetime",
+            file=rel,
+            line=_find_json_key_line(raw_text, "lifetimeMin") or _find_json_key_line(raw_text, "lifetimeMax") or 1,
+            message="Schema-1 vfxJson requires both 'lifetimeMin' and 'lifetimeMax'",
+        ))
+    elif not (_is_number(lt_min) and _is_number(lt_max) and float(lt_min) > 0.0 and float(lt_max) >= float(lt_min)):
+        diags.append(_make_diagnostic(
+            severity="error",
+            category="vfx",
+            code="invalid_emitter_lifetime",
+            file=rel,
+            line=_find_json_key_line(raw_text, "lifetimeMin") or 1,
+            message=f"Expected 0 < lifetimeMin <= lifetimeMax, got ({lt_min!r}, {lt_max!r})",
+        ))
+    for sz_key in ("initialSizeMin", "initialSizeMax"):
+        if sz_key in obj:
+            val = obj[sz_key]
+            if not (isinstance(val, list) and len(val) == 2 and all(_is_number(v) and float(v) > 0.0 for v in val)):
+                diags.append(_make_diagnostic(
+                    severity="error",
+                    category="vfx",
+                    code="invalid_emitter_size",
+                    file=rel,
+                    line=_find_json_key_line(raw_text, sz_key) or 1,
+                    message=f"{sz_key} must be a 2-element positive array [w, h], got {val!r}",
+                ))
+    if "maxParticles" in obj:
+        mp = obj["maxParticles"]
+        if type(mp) is not int or mp < 1:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="invalid_emitter_max_particles",
+                file=rel,
+                line=_find_json_key_line(raw_text, "maxParticles") or 1,
+                message=f"maxParticles must be a positive integer, got {mp!r}",
+            ))
+
+    # Optional deep validation with host nova_vfx_cook_cli if configured.
+    if not diags and (effect_compiler is not None or env.get("NOVA_VFX_COOK_CLI", "").strip()):
+        try:
+            _validate_vfx_emitter(rel, raw_bytes, effect_compiler, env)
+        except PipelineError as exc:
+            diags.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code=exc.code,
+                file=rel,
+                line=1,
+                message=exc.message,
+            ))
+    return diags
+
+
+def run_project_check(
+    project_dir: Path,
+    *,
+    runner: Path | None = None,
+    effect_compiler: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """One-command fast preflight: manifest, asset path safety, script syntax/entry, locale graph, and VFX preflight."""
+    active_env = dict(os.environ if env is None else env)
+    diagnostics: list[dict[str, Any]] = []
+    root_raw = Path(project_dir)
+
+    def _summarize(resolved_str: str) -> dict[str, Any]:
+        per_cat: dict[str, dict[str, Any]] = {}
+        for cat in _CHECK_CATEGORIES:
+            cat_diags = [d for d in diagnostics if d["category"] == cat]
+            errs = sum(1 for d in cat_diags if d["severity"] == "error")
+            warns = sum(1 for d in cat_diags if d["severity"] == "warning")
+            per_cat[cat] = {"ok": errs == 0, "errors": errs, "warnings": warns}
+        total_err = sum(1 for d in diagnostics if d["severity"] == "error")
+        total_warn = sum(1 for d in diagnostics if d["severity"] == "warning")
+        return {
+            "schemaVersion": 1,
+            "ok": total_err == 0,
+            "project": resolved_str,
+            "checks": per_cat,
+            "errorCount": total_err,
+            "warningCount": total_warn,
+            "diagnostics": diagnostics,
+        }
+
+    if not root_raw.exists() or not root_raw.is_dir():
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="missing_project_dir",
+            file="nova.project.json",
+            line=1,
+            message=f"Project directory does not exist or is not a directory: {root_raw}",
+        ))
+        return _summarize(str(root_raw))
+
+    root = root_raw.resolve()
+    cfg_path = root / "nova.project.json"
+    if cfg_path.is_symlink():
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="paths",
+            code="symlink_rejected",
+            file="nova.project.json",
+            line=1,
+            message="nova.project.json must not be a symlink",
+        ))
+        return _summarize(str(root))
+    if not cfg_path.is_file():
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="missing_project_config",
+            file="nova.project.json",
+            line=1,
+            message=f"Missing nova.project.json in {root}",
+            hint="Run 'nova_build.py init <out-dir> --name <game_id>' to scaffold a valid project.",
+        ))
+        return _summarize(str(root))
+
+    try:
+        raw_cfg_text = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_project_config",
+            file="nova.project.json",
+            line=1,
+            message=f"Cannot read nova.project.json as UTF-8: {exc}",
+        ))
+        return _summarize(str(root))
+
+    try:
+        project_cfg = json.loads(
+            raw_cfg_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except json.JSONDecodeError as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="malformed_project_json",
+            file="nova.project.json",
+            line=exc.lineno,
+            column=exc.colno,
+            message=f"Malformed JSON in nova.project.json: {exc.msg}",
+        ))
+        return _summarize(str(root))
+    except ValueError as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_project_config",
+            file="nova.project.json",
+            line=1,
+            message=f"Invalid nova.project.json: {exc}",
+        ))
+        return _summarize(str(root))
+
+    if not isinstance(project_cfg, dict):
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_project_config",
+            file="nova.project.json",
+            line=1,
+            message="nova.project.json root must be a JSON object",
+        ))
+        return _summarize(str(root))
+
+    # ---- 1. Manifest Schema & Config Checks ----
+    try:
+        _check_retired_animation_fields(project_cfg)
+    except PipelineError as exc:
+        field = str(exc.details.get("field", "animJson")).split(".")[-1]
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, field),
+            message=exc.message,
+            hint=exc.details.get("migration"),
+        ))
+
+    proj_name = project_cfg.get("projectName")
+    if not isinstance(proj_name, str) or not proj_name:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="missing_project_name",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "projectName") or 1,
+            message="'projectName' must be a non-empty identifier string",
+        ))
+    else:
+        try:
+            validate_identifier(proj_name, label="projectName")
+        except PathTraversalError as exc:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_project_name",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "projectName"),
+                message=str(exc),
+            ))
+
+    game_id = project_cfg.get("gameId")
+    if not isinstance(game_id, str) or not game_id:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="missing_game_id",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "gameId") or 1,
+            message="'gameId' must be a non-empty identifier string",
+        ))
+    else:
+        try:
+            validate_identifier(game_id, label="gameId")
+            if game_id.endswith(".") or len(game_id.encode("utf-8")) > 63:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="manifest",
+                    code="invalid_game_id",
+                    file="nova.project.json",
+                    line=_find_json_key_line(raw_cfg_text, "gameId"),
+                    message=f"Invalid gameId '{game_id}': trailing dot or >63 bytes rejected",
+                ))
+            elif not re.fullmatch(r"[A-Za-z0-9_-]{1,47}", game_id):
+                diagnostics.append(_make_diagnostic(
+                    severity="warning",
+                    category="manifest",
+                    code="game_id_native_compat",
+                    file="nova.project.json",
+                    line=_find_json_key_line(raw_cfg_text, "gameId"),
+                    message=f"gameId '{game_id}' will be rejected by --compile-native / native exports (must match [A-Za-z0-9_-]{{1,47}})",
+                    hint="Use only ASCII letters, digits, '_' and '-' (1..47 chars) for compiled Web & native builds.",
+                ))
+        except PathTraversalError as exc:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_game_id",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "gameId"),
+                message=str(exc),
+            ))
+
+    try:
+        _check_runtime_mode(project_cfg.get("runtimeMode"), "web")
+    except PipelineError as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "runtimeMode"),
+            message=exc.message,
+        ))
+
+    try:
+        _resolve_web_simulation_mode(project_cfg)
+    except PipelineError as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "simulationMode") or 1,
+            message=exc.message,
+            hint=exc.details.get("migration"),
+        ))
+
+    # Optional runtime.workerThreads and ui.defaultTheme validation (checked independently for full diagnostics).
+    try:
+        validate_runtime_config(project_cfg.get("runtime"))
+    except ResolveError as exc:
+        field_key = str(exc.details.get("field", "runtime")).split(".")[-1]
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, field_key) or 1,
+            message=exc.message,
+        ))
+    try:
+        validate_ui_config(project_cfg.get("ui"))
+    except ResolveError as exc:
+        field_key = str(exc.details.get("field", "ui")).split(".")[-1]
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, field_key) or 1,
+            message=exc.message,
+        ))
+
+    r2d_raw = project_cfg.get("runtime2d", {})
+    if not isinstance(r2d_raw, dict):
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="invalid_runtime2d",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "runtime2d"),
+            message="'runtime2d' must be a JSON object",
+        ))
+        r2d_raw = {}
+    else:
+        for num_field, lo, hi in (("initialLevelId", 1, 1000000), ("width", 64, 4096), ("height", 64, 4096)):
+            if num_field in r2d_raw:
+                val = r2d_raw[num_field]
+                if type(val) is not int or not lo <= val <= hi:
+                    diagnostics.append(_make_diagnostic(
+                        severity="error",
+                        category="manifest",
+                        code="invalid_runtime2d_field",
+                        file="nova.project.json",
+                        line=_find_json_key_line(raw_cfg_text, num_field),
+                        message=f"runtime2d.{num_field} must be an integer in {lo}..{hi}, got {val!r}",
+                    ))
+        if "initialSceneName" in r2d_raw:
+            scene = r2d_raw["initialSceneName"]
+            if not isinstance(scene, str) or not scene.strip() or len(scene) > 47:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="manifest",
+                    code="invalid_runtime2d_field",
+                    file="nova.project.json",
+                    line=_find_json_key_line(raw_cfg_text, "initialSceneName"),
+                    message="runtime2d.initialSceneName must be a non-empty string of 1..47 chars",
+                ))
+
+    try:
+        _validate_subpackage_closure(project_cfg)
+    except PipelineError as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "subpackages") or 1,
+            message=exc.message,
+        ))
+
+    if "target" in project_cfg or "profile" in project_cfg:
+        chk_target = str(project_cfg.get("target", "web"))
+        chk_profile = str(project_cfg.get("profile", "release-2d-web-source"))
+        chk_backend = project_cfg.get("backend") or project_cfg.get("backendType") or project_cfg.get("gpuBackend")
+        try:
+            resolve_feature_profile(chk_target, chk_profile, project_cfg, backend=chk_backend)
+        except ResolveError as exc:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code=exc.code,
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "profile") or _find_json_key_line(raw_cfg_text, "target") or 1,
+                message=exc.message,
+            ))
+
+    # ---- 2. Asset Path Safety & Required Files Checks ----
+    validated_deps: dict[str, Path] = {}
+    raw_req_deps = project_cfg.get("requiredProjectFiles")
+    if not isinstance(raw_req_deps, list) or not raw_req_deps:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="paths",
+            code="missing_required_project_files",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "requiredProjectFiles") or 1,
+            message="'requiredProjectFiles' must be a non-empty array of relative POSIX asset paths",
+        ))
+        raw_req_deps = []
+
+    seen_deps: set[str] = set()
+    for dep in raw_req_deps:
+        if not isinstance(dep, str) or not dep.strip():
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="invalid_asset_path",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "requiredProjectFiles"),
+                message=f"requiredProjectFiles entry must be a non-empty string, got {dep!r}",
+            ))
+            continue
+        dep_line = _find_json_string_line(raw_cfg_text, dep)
+        if "\\" in dep:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="non_posix_asset_path",
+                file="nova.project.json",
+                line=dep_line,
+                message=f"Asset path '{dep}' must use forward slashes ('/')",
+            ))
+        if dep in seen_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="duplicate_required_file",
+                file="nova.project.json",
+                line=dep_line,
+                message=f"Duplicate requiredProjectFiles entry '{dep}'",
+            ))
+            continue
+        seen_deps.add(dep)
+        try:
+            disk_path = safe_join(root, dep, label="requiredProjectFiles entry")
+        except PathTraversalError as exc:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="path_traversal_rejected",
+                file="nova.project.json",
+                line=dep_line,
+                message=str(exc),
+                hint="All project assets must use safe relative paths inside the project root.",
+            ))
+            continue
+        unres = root.joinpath(*dep.split("/"))
+        if unres.is_symlink() or disk_path.is_symlink():
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="symlink_asset_rejected",
+                file="nova.project.json",
+                line=dep_line,
+                message=f"Asset '{dep}' must not be a symlink",
+            ))
+            continue
+        if not disk_path.is_file():
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="missing_project_file",
+                file="nova.project.json",
+                line=dep_line,
+                message=f"Declared asset '{dep}' does not exist on disk",
+            ))
+            continue
+        validated_deps[dep] = disk_path
+
+    # Validate additional path references outside requiredProjectFiles for traversal safety.
+    extra_path_refs: list[tuple[str, Any]] = [
+        ("entryScript", project_cfg.get("entryScript")),
+        ("runtime2d.entryScript", r2d_raw.get("entryScript")),
+        ("uiRml", project_cfg.get("uiRml")),
+        ("uiRcss", project_cfg.get("uiRcss")),
+        ("spritePng", project_cfg.get("spritePng")),
+        ("vfxJson", project_cfg.get("vfxJson")),
+        ("runtime2d.vfxJson", r2d_raw.get("vfxJson")),
+        ("runtime2d.atlasManifestJson", r2d_raw.get("atlasManifestJson")),
+        ("runtime2d.localeFallbackGraphJson", r2d_raw.get("localeFallbackGraphJson")),
+        ("runtime2d.actionMapJson", r2d_raw.get("actionMapJson")),
+    ]
+    for field_label, val in extra_path_refs:
+        if val is None:
+            continue
+        if not isinstance(val, str) or not val.strip():
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="invalid_asset_path",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, field_label.split(".")[-1]),
+                message=f"Field '{field_label}' must be a non-empty relative path string",
+            ))
+            continue
+        if val not in seen_deps:
+            try:
+                safe_join(root, val, label=field_label)
+            except PathTraversalError as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="paths",
+                    code="path_traversal_rejected",
+                    file="nova.project.json",
+                    line=_find_json_string_line(raw_cfg_text, val) or _find_json_key_line(raw_cfg_text, field_label.split(".")[-1]),
+                    message=str(exc),
+                ))
+
+    # Validate PNGs and optional atlas manifest in requiredProjectFiles.
+    png_sizes: dict[str, tuple[int, int]] = {}
+    for dep_name, dep_path in sorted(validated_deps.items()):
+        if dep_name.lower().endswith(".png"):
+            try:
+                png_sizes[dep_name] = _validate_png_bytes(dep_path.read_bytes(), dep_name)
+            except PipelineError as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="paths",
+                    code="invalid_png_asset",
+                    file=dep_name,
+                    line=1,
+                    message=exc.message,
+                ))
+
+    atlas_obj: dict[str, Any] | None = None
+    atlas_rel = r2d_raw.get("atlasManifestJson")
+    if atlas_rel is not None:
+        if not isinstance(atlas_rel, str) or atlas_rel not in validated_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="paths",
+                code="missing_atlas_manifest",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "atlasManifestJson"),
+                message=f"runtime2d.atlasManifestJson '{atlas_rel}' must be listed in requiredProjectFiles",
+            ))
+        else:
+            try:
+                atlas_text = validated_deps[atlas_rel].read_text(encoding="utf-8-sig")
+                atlas_obj = json.loads(
+                    atlas_text,
+                    parse_constant=_reject_json_constant,
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
+                _validate_atlas_manifest(atlas_rel, atlas_obj, png_sizes)
+            except json.JSONDecodeError as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="paths",
+                    code="malformed_atlas_json",
+                    file=atlas_rel,
+                    line=exc.lineno,
+                    column=exc.colno,
+                    message=f"Malformed atlas manifest JSON: {exc.msg}",
+                ))
+                atlas_obj = None
+            except (ValueError, PipelineError) as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="paths",
+                    code="invalid_atlas_manifest",
+                    file=atlas_rel,
+                    line=1,
+                    message=str(exc),
+                ))
+                atlas_obj = None
+
+    # Validate UI RML and RCSS presence & basic structure.
+    rml_rel = project_cfg.get("uiRml") or next((n for n in sorted(validated_deps) if n.lower().endswith(".rml")), None)
+    if not rml_rel or rml_rel not in validated_deps:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="missing_ui_rml",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "uiRml") or 1,
+            message="Project requires a non-empty .rml UI layout listed in requiredProjectFiles (uiRml)",
+        ))
+    else:
+        try:
+            rml_text = validated_deps[rml_rel].read_text(encoding="utf-8-sig")
+            if not rml_text.strip() or "<rml" not in rml_text.lower() or "<body" not in rml_text.lower():
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="manifest",
+                    code="invalid_ui_rml",
+                    file=rml_rel,
+                    line=1,
+                    message=f"UI RML layout '{rml_rel}' must contain valid <rml> and <body> elements",
+                ))
+        except UnicodeDecodeError as exc:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_ui_rml",
+                file=rml_rel,
+                line=1,
+                message=f"UI RML layout '{rml_rel}' is not valid UTF-8: {exc}",
+            ))
+
+    rcss_rel = project_cfg.get("uiRcss") or next((n for n in sorted(validated_deps) if n.lower().endswith(".rcss")), None)
+    if not rcss_rel or rcss_rel not in validated_deps:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="manifest",
+            code="missing_ui_rcss",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "uiRcss") or 1,
+            message="Project requires a non-empty .rcss stylesheet listed in requiredProjectFiles (uiRcss)",
+        ))
+    else:
+        try:
+            rcss_text = validated_deps[rcss_rel].read_text(encoding="utf-8-sig")
+            if not rcss_text.strip():
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="manifest",
+                    code="invalid_ui_rcss",
+                    file=rcss_rel,
+                    line=1,
+                    message=f"UI RCSS stylesheet '{rcss_rel}' must not be empty",
+                ))
+        except UnicodeDecodeError as exc:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="manifest",
+                code="invalid_ui_rcss",
+                file=rcss_rel,
+                line=1,
+                message=f"UI RCSS stylesheet '{rcss_rel}' is not valid UTF-8: {exc}",
+            ))
+
+    # ---- 3. Script Syntax & Entry Check ----
+    try:
+        entry_rel = _resolve_runtime2d_entry(project_cfg, validated_deps, stage="01_validate_config")
+    except PipelineError as exc:
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="script",
+            code=exc.code,
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "entryScript") or 1,
+            message=exc.message,
+        ))
+        entry_rel = None
+
+    if entry_rel is not None:
+        script_bytes = validated_deps[entry_rel].read_bytes()
+        if len(script_bytes) > 1024 * 1024:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="script",
+                code="script_too_large",
+                file=entry_rel,
+                line=1,
+                message=f"Entry script '{entry_rel}' exceeds 1 MiB ({len(script_bytes)} bytes)",
+            ))
+        else:
+            try:
+                script_text = script_bytes.decode("utf-8").removeprefix("\ufeff")
+            except UnicodeDecodeError as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="script",
+                    code="invalid_script_utf8",
+                    file=entry_rel,
+                    line=1,
+                    message=f"Invalid UTF-8 in '{entry_rel}' at byte {exc.start}: {exc.reason}",
+                ))
+            else:
+                if not script_text.strip() or "\x00" in script_text:
+                    diagnostics.append(_make_diagnostic(
+                        severity="error",
+                        category="script",
+                        code="invalid_script_source",
+                        file=entry_rel,
+                        line=1,
+                        message=f"Entry script '{entry_rel}' is empty or contains NUL bytes",
+                    ))
+                else:
+                    diagnostics.extend(_check_dascript_syntax_and_entry(entry_rel, script_text))
+                    if runner is not None:
+                        from .check_script import check_project_script
+
+                        runner_res = check_project_script(root, runner)
+                        if not runner_res["ok"]:
+                            diagnostics.append(_make_diagnostic(
+                                severity="error",
+                                category="script",
+                                code=str(runner_res.get("code", "script_compile_failed")),
+                                file=entry_rel,
+                                line=runner_res.get("line") or 1,
+                                column=runner_res.get("column"),
+                                message=str(runner_res.get("message", "Script runner failed")),
+                            ))
+
+    # ---- 4. Locale Tables & Fallback Graph Check ----
+    loc_cfg = project_cfg.get("locales", {})
+    if not isinstance(loc_cfg, dict):
+        diagnostics.append(_make_diagnostic(
+            severity="error",
+            category="locales",
+            code="invalid_locales_config",
+            file="nova.project.json",
+            line=_find_json_key_line(raw_cfg_text, "locales") or 1,
+            message="'locales' must be a JSON object mapping BCP-47 tags to CSV paths",
+        ))
+        locale_files: dict[str, str] = {}
+    else:
+        locale_files = dict(loc_cfg)
+        for tag in FIXED_LOCALES.values():
+            if tag not in locale_files:
+                matches = [p for p in validated_deps if p.rsplit("/", 1)[-1].lower() == tag.lower() + ".csv"]
+                if len(matches) > 1:
+                    diagnostics.append(_make_diagnostic(
+                        severity="error",
+                        category="locales",
+                        code="ambiguous_locale_file",
+                        file="nova.project.json",
+                        line=_find_json_key_line(raw_cfg_text, "locales") or 1,
+                        message=f"Duplicate locale CSV candidates for {tag!r}: {matches}",
+                    ))
+                elif matches:
+                    locale_files[tag] = matches[0]
+
+    locale_key_sets: dict[str, tuple[str, set[str]]] = {}
+    for tag, loc_rel in sorted(locale_files.items()):
+        if not isinstance(loc_rel, str) or loc_rel not in validated_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="locales",
+                code="missing_locale_file",
+                file="nova.project.json",
+                line=_find_json_string_line(raw_cfg_text, str(loc_rel)) or _find_json_key_line(raw_cfg_text, "locales") or 1,
+                message=f"Locale '{tag}' file '{loc_rel}' must be listed in requiredProjectFiles and exist on disk",
+            ))
+            continue
+        csv_diags, key_set = _check_locale_csv_diagnostics(loc_rel, validated_deps[loc_rel].read_bytes())
+        diagnostics.extend(csv_diags)
+        locale_key_sets[tag] = (loc_rel, key_set)
+
+    # Cross-locale key parity warning (helpful DX without blocking intentional fallback).
+    if len(locale_key_sets) > 1:
+        all_keys: set[str] = set()
+        for _, ks in locale_key_sets.values():
+            all_keys.update(ks)
+        for tag, (loc_rel, ks) in sorted(locale_key_sets.items()):
+            missing_keys = sorted(all_keys - ks)
+            if missing_keys:
+                sample = ", ".join(missing_keys[:5])
+                suffix = f" (+{len(missing_keys) - 5} more)" if len(missing_keys) > 5 else ""
+                diagnostics.append(_make_diagnostic(
+                    severity="warning",
+                    category="locales",
+                    code="locale_missing_keys",
+                    file=loc_rel,
+                    line=1,
+                    message=f"Locale '{tag}' is missing {len(missing_keys)} key(s) present in other locales: {sample}{suffix}",
+                ))
+
+    locale_graph_obj: Any = None
+    graph_rel = r2d_raw.get("localeFallbackGraphJson")
+    graph_ok = True
+    if "localeFallbackGraphJson" in r2d_raw:
+        if not isinstance(graph_rel, str) or graph_rel not in validated_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="locales",
+                code="missing_locale_graph",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "localeFallbackGraphJson") or 1,
+                message=f"runtime2d.localeFallbackGraphJson '{graph_rel}' must be listed in requiredProjectFiles",
+            ))
+            graph_ok = False
+        else:
+            try:
+                graph_text = validated_deps[graph_rel].read_text(encoding="utf-8-sig")
+                locale_graph_obj = json.loads(
+                    graph_text,
+                    parse_constant=_reject_json_constant,
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
+            except json.JSONDecodeError as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="malformed_locale_graph",
+                    file=graph_rel,
+                    line=exc.lineno,
+                    column=exc.colno,
+                    message=f"Malformed locale graph JSON: {exc.msg}",
+                ))
+                graph_ok = False
+            except ValueError as exc:
+                diagnostics.append(_make_diagnostic(
+                    severity="error",
+                    category="locales",
+                    code="invalid_locale_graph",
+                    file=graph_rel,
+                    line=1,
+                    message=f"Invalid locale graph JSON: {exc}",
+                ))
+                graph_ok = False
+    if graph_ok:
+        try:
+            resolve_locale_graph(r2d_raw, locale_files, locale_graph_obj)
+        except ValueError as exc:
+            err_file = graph_rel if isinstance(graph_rel, str) and graph_rel in validated_deps else "nova.project.json"
+            err_line = 1
+            if err_file == "nova.project.json":
+                err_line = _find_json_key_line(raw_cfg_text, "initialLocale") or _find_json_key_line(raw_cfg_text, "locales") or 1
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="locales",
+                code="invalid_locale_graph",
+                file=err_file,
+                line=err_line,
+                message=str(exc),
+            ))
+
+    # ---- 5. VFX / Emitter Preflight ----
+    if "vfxJson" in project_cfg or "vfxJson" in r2d_raw:
+        vfx_rel = project_cfg.get("vfxJson", r2d_raw.get("vfxJson"))
+        if not isinstance(vfx_rel, str) or vfx_rel not in validated_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="missing_vfx_json",
+                file="nova.project.json",
+                line=_find_json_key_line(raw_cfg_text, "vfxJson") or 1,
+                message=f"vfxJson '{vfx_rel}' must be listed in requiredProjectFiles",
+            ))
+        else:
+            diagnostics.extend(_check_vfx_schema1_emitter(
+                vfx_rel, validated_deps[vfx_rel].read_bytes(), atlas_obj, effect_compiler, active_env,
+            ))
+
+    # Discover Schema-2 effect JSONs from presentationCatalog (kind == Effect) and *.effect.json files.
+    effect_files: list[str] = []
+    seen_effects: set[str] = set()
+    pres_cat = project_cfg.get("presentationCatalog")
+    if isinstance(pres_cat, dict) and isinstance(pres_cat.get("assets"), list):
+        for item in pres_cat["assets"]:
+            if isinstance(item, dict) and item.get("kind") == "Effect":
+                ep = item.get("path")
+                if isinstance(ep, str) and ep not in seen_effects:
+                    seen_effects.add(ep)
+                    effect_files.append(ep)
+    for dep_name in sorted(validated_deps):
+        if dep_name.lower().endswith(".effect.json") and dep_name not in seen_effects:
+            seen_effects.add(dep_name)
+            effect_files.append(dep_name)
+
+    for eff_rel in effect_files:
+        if eff_rel not in validated_deps:
+            diagnostics.append(_make_diagnostic(
+                severity="error",
+                category="vfx",
+                code="missing_effect_file",
+                file="nova.project.json",
+                line=_find_json_string_line(raw_cfg_text, eff_rel) or 1,
+                message=f"Effect asset '{eff_rel}' must be listed in requiredProjectFiles and exist on disk",
+            ))
+            continue
+        diagnostics.extend(_check_vfx_schema2_effect(eff_rel, validated_deps[eff_rel].read_bytes()))
+
+    return _summarize(str(root))
+
+
+def format_check_report(report: dict[str, Any]) -> str:
+    """Render a concise human-readable preflight report with file:line diagnostics."""
+    lines = [f"NovaEngine Preflight Check: {report['project']}"]
+    for cat in _CHECK_CATEGORIES:
+        info = report["checks"][cat]
+        badge = "PASS" if info["ok"] else "FAIL"
+        suffix = f" ({info['errors']} errors, {info['warnings']} warnings)" if (info["errors"] or info["warnings"]) else ""
+        lines.append(f"  [{badge}] {cat}{suffix}")
+    if report["diagnostics"]:
+        lines.append("")
+        for diag in report["diagnostics"]:
+            loc = diag["file"]
+            if diag.get("line") is not None:
+                loc += f":{diag['line']}"
+                if diag.get("column") is not None:
+                    loc += f":{diag['column']}"
+            lines.append(f"  {loc}: {diag['severity']} [{diag['code']}] {diag['message']}")
+            if diag.get("hint"):
+                lines.append(f"    hint: {diag['hint']}")
+    verdict = "PASS" if report["ok"] else "FAIL"
+    lines.append(f"Result: {verdict} ({report['errorCount']} errors, {report['warningCount']} warnings)")
+    return "\n".join(lines)

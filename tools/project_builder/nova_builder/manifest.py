@@ -15,7 +15,14 @@ from .spine_admission import check_web_spine_receipt
 from .path_safety import PathTraversalError, safe_join
 from .prewarm_v2 import ShaderPackageError, extract_project_material_bindings, validate_pso_prewarm_v2
 from .profiles import (
-    DEV_ONLY_MODULES, FEATURE_PROFILES, RETIRED_PROFILES, RETIRED_TARGETS, ResolveError, resolve_feature_profile,
+    DEV_ONLY_MODULES,
+    FEATURE_PROFILES,
+    RETIRED_PROFILES,
+    RETIRED_TARGETS,
+    ResolveError,
+    resolve_feature_profile,
+    validate_runtime_config,
+    validate_ui_config,
 )
 
 DEV_LEAK_TOKENS = (
@@ -396,6 +403,43 @@ def _validate_presentation_catalog_manifest(
             errors.append(f"PRESENTATION_CATALOG_ERROR [{getattr(exc, 'code', 'invalid')}]: {exc}")
 
 
+def _validate_runtime_ui_manifest(
+    manifest: dict[str, Any],
+    bootstrap: dict[str, Any] | None,
+    errors: list[str],
+) -> None:
+    """Validate optional project-level runtime (workerThreads) and ui (defaultTheme) blocks."""
+    if "runtime" in manifest and manifest["runtime"] is not None:
+        try:
+            validate_runtime_config(manifest["runtime"])
+        except ResolveError as exc:
+            errors.append(f"RUNTIME_CONFIG_ERROR [{exc.code}]: {exc.message}")
+        else:
+            if (
+                isinstance(bootstrap, dict)
+                and "runtime" in bootstrap
+                and canonical_json_bytes(manifest["runtime"]) != canonical_json_bytes(bootstrap["runtime"])
+            ):
+                errors.append("RUNTIME_CONFIG_ERROR: build-manifest runtime disagrees with bootstrap.pak")
+    elif isinstance(bootstrap, dict) and "runtime" in bootstrap:
+        errors.append("RUNTIME_CONFIG_ERROR: bootstrap.pak declares runtime block missing from build-manifest.json")
+
+    if "ui" in manifest and manifest["ui"] is not None:
+        try:
+            validate_ui_config(manifest["ui"])
+        except ResolveError as exc:
+            errors.append(f"UI_CONFIG_ERROR [{exc.code}]: {exc.message}")
+        else:
+            if (
+                isinstance(bootstrap, dict)
+                and "ui" in bootstrap
+                and canonical_json_bytes(manifest["ui"]) != canonical_json_bytes(bootstrap["ui"])
+            ):
+                errors.append("UI_CONFIG_ERROR: build-manifest ui disagrees with bootstrap.pak")
+    elif isinstance(bootstrap, dict) and "ui" in bootstrap:
+        errors.append("UI_CONFIG_ERROR: bootstrap.pak declares ui block missing from build-manifest.json")
+
+
 def _validate_presentation_features_manifest(
     manifest: dict[str, Any],
     bootstrap: dict[str, Any] | None,
@@ -697,6 +741,7 @@ def validate_manifest(
         manifest, bootstrap_for_pres, root_dir, artifact_by_path, target, gpu_backend, errors
     )
     _validate_presentation_features_manifest(manifest, bootstrap_for_pres, gpu_backend, errors)
+    _validate_runtime_ui_manifest(manifest, bootstrap_for_pres, errors)
     try:
         check_web_spine_receipt(manifest, artifact_by_path)
     except ValueError as exc:

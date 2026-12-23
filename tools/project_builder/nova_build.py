@@ -1,11 +1,14 @@
-"""NovaEngine offline project builder CLI (PKG-01..04, EXPORT-01..08, REL-04).
+"""NovaEngine offline project builder CLI (PKG-01..04, EXPORT-01..08, REL-04, C25 DX).
 
 Subcommands:
-  nova_build.py export     --project <dir> --target <target> --profile <profile> --out <dir>
+  nova_build.py init         <out-dir> --name <game_id> [--template minimal|starter-2d] [--force]
+  nova_build.py doctor       [--json]
+  nova_build.py check        --project <dir> [--json]
+  nova_build.py export       --project <dir> --target <target> --profile <profile> --out <dir>
   nova_build.py check-script --project <dir> --runner <nova_check_script.js or native executable>
-  nova_build.py validate   --manifest <path>
-  nova_build.py diff-build --base <manifest1> --new <manifest2>
-  nova_build.py checklist  --manifests <m1> [m2 ...] --out <path>
+  nova_build.py validate     --manifest <path>
+  nova_build.py diff-build   --base <manifest1> --new <manifest2>
+  nova_build.py checklist    --manifests <m1> [m2 ...] --out <path>
 """
 from __future__ import annotations
 
@@ -22,14 +25,50 @@ REPO_ROOT = HERE.parents[1]
 if not sys.path or sys.path[0] != str(HERE):
     sys.path.insert(0, str(HERE))
 
+from nova_builder.doctor import format_doctor_report, run_doctor
 from nova_builder.manifest import diff_builds, generate_release_checklist, validate_manifest
-from nova_builder.pipeline import PipelineError, resolve_release_lock, run_export_pipeline
+from nova_builder.pipeline import (
+    PipelineError,
+    format_check_report,
+    resolve_release_lock,
+    run_export_pipeline,
+    run_project_check,
+)
 from nova_builder.profiles import FEATURE_PROFILES, PLATFORM_POLICIES
+from nova_builder.scaffold import TEMPLATES as SCAFFOLD_TEMPLATES
+from nova_builder.scaffold import ScaffoldError, format_scaffold_report, scaffold_project
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nova_build", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Scaffold a self-contained external NovaEngine 2D game project (ADR-0022)")
+    p_init.add_argument("out_dir", type=Path, help="Target output directory outside the NovaEngine repository")
+    p_init.add_argument("--name", required=True, dest="game_id", help="Safe gameId ([A-Za-z0-9][A-Za-z0-9_-]{0,46})")
+    p_init.add_argument(
+        "--template",
+        choices=SCAFFOLD_TEMPLATES,
+        default="starter-2d",
+        help="Starter project template (minimal or starter-2d)",
+    )
+    p_init.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory")
+    p_init.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_doc = sub.add_parser("doctor", help="Inspect local environment toolchains and per-target readiness")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON report")
+
+    p_fast_chk = sub.add_parser(
+        "check",
+        help="Fast project preflight: manifest, asset path safety, script syntax/entry, locales, and VFX",
+    )
+    p_fast_chk.add_argument("--project", type=Path, required=True, help="Directory containing nova.project.json")
+    p_fast_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON diagnostics")
+    p_fast_chk.add_argument("--runner", type=Path, default=None, help="Optional local nova_check_script runner")
+    p_fast_chk.add_argument(
+        "--effect-compiler", type=Path, default=None,
+        help="Optional local nova_vfx_cook_cli for deep Schema-1 emitter validation",
+    )
 
     p_exp = sub.add_parser("export", help="Run 9-stage offline build and atomic publish")
     p_exp.add_argument("--project", type=Path, required=True)
@@ -98,6 +137,36 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "init":
+            res = scaffold_project(
+                args.out_dir,
+                game_id=args.game_id,
+                template=args.template,
+                force=args.force,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_scaffold_report(res))
+            return 0
+        if args.command == "doctor":
+            res = run_doctor()
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_doctor_report(res))
+            return 0 if res["ok"] else 2
+        if args.command == "check":
+            res = run_project_check(
+                args.project,
+                runner=args.runner,
+                effect_compiler=args.effect_compiler,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_check_report(res))
+            return 0 if res["ok"] else 1
         if args.command == "check-script":
             from nova_builder.check_script import check_project_script
 
@@ -164,6 +233,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0
         return 1
+    except ScaffoldError as exc:
+        err = {"ok": False, "stage": "init", "code": exc.code, "message": exc.message, "details": exc.details}
+        print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
+        return 2
     except PipelineError as exc:
         err = {"ok": False, "stage": exc.stage, "code": exc.code, "message": exc.message, "details": exc.details}
         print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)

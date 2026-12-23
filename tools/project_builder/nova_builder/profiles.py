@@ -3,7 +3,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import re
 from typing import Any
+
+MIN_WORKER_THREADS = 0
+MAX_WORKER_THREADS = 8
+DEFAULT_WORKER_THREADS = "auto"
+DEFAULT_UI_THEME = "nova-dark"
+_UI_THEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class ResolveError(Exception):
@@ -394,6 +401,69 @@ def check_project_target(
             )
 
 
+def validate_runtime_config(raw: Any) -> dict[str, Any]:
+    """Validate optional project-level runtime configuration (e.g. runtime.workerThreads)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ResolveError(
+            "invalid_runtime_config",
+            "'runtime' must be a JSON object",
+            {"field": "runtime"},
+        )
+    out: dict[str, Any] = {}
+    if "workerThreads" in raw:
+        wt = raw["workerThreads"]
+        is_valid_int = type(wt) is int and MIN_WORKER_THREADS <= wt <= MAX_WORKER_THREADS
+        if not (is_valid_int or wt == "auto"):
+            raise ResolveError(
+                "invalid_worker_threads",
+                f"runtime.workerThreads must be an integer in {MIN_WORKER_THREADS}..{MAX_WORKER_THREADS} or 'auto' (got {wt!r})",
+                {
+                    "field": "runtime.workerThreads",
+                    "value": wt,
+                    "allowedRange": [MIN_WORKER_THREADS, MAX_WORKER_THREADS],
+                },
+            )
+        out["workerThreads"] = wt
+    return out
+
+
+def validate_ui_config(raw: Any) -> dict[str, Any]:
+    """Validate optional project-level UI configuration (e.g. ui.defaultTheme)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ResolveError(
+            "invalid_ui_config",
+            "'ui' must be a JSON object",
+            {"field": "ui"},
+        )
+    out: dict[str, Any] = {}
+    if "defaultTheme" in raw:
+        theme = raw["defaultTheme"]
+        if (
+            not isinstance(theme, str)
+            or not _UI_THEME_RE.fullmatch(theme)
+            or ".." in theme
+        ):
+            raise ResolveError(
+                "invalid_ui_theme",
+                f"ui.defaultTheme must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ without '..' (got {theme!r})",
+                {"field": "ui.defaultTheme", "value": theme},
+            )
+        out["defaultTheme"] = theme
+    return out
+
+
+def validate_project_runtime_ui(project_config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate optional top-level runtime and ui config sections from nova.project.json."""
+    return (
+        validate_runtime_config(project_config.get("runtime")),
+        validate_ui_config(project_config.get("ui")),
+    )
+
+
 def resolve_feature_profile(
     target: str, profile_name: str, project_config: dict[str, Any], *, backend: str | None = None,
 ) -> dict[str, Any]:
@@ -404,6 +474,7 @@ def resolve_feature_profile(
     if profile_name not in FEATURE_PROFILES:
         raise ResolveError("unknown_profile", f"Unknown FeatureProfile: {profile_name}", {"profile": profile_name})
     check_project_target(project_config, target, profile_name, policy)
+    runtime_cfg, ui_cfg = validate_project_runtime_ui(project_config)
     profile = FEATURE_PROFILES[profile_name]
 
     if target not in profile["supportedTargets"]:
@@ -618,7 +689,7 @@ def resolve_feature_profile(
         "hasMockPlatformSdk": "mock_platform_sdk" in enabled_set,
     }
 
-    return {
+    result: dict[str, Any] = {
         "target": target,
         "profile": profile_name,
         "policyVersion": policy["policyVersion"],
@@ -628,3 +699,8 @@ def resolve_feature_profile(
         "allowlist": allowlist,
         "capabilityTable": capability_table,
     }
+    if runtime_cfg:
+        result["runtimeConfig"] = runtime_cfg
+    if ui_cfg:
+        result["uiConfig"] = ui_cfg
+    return result
