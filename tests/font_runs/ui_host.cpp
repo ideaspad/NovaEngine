@@ -805,6 +805,293 @@ bool Run(HeapAllocator& heap, IGlyphRasterizer& raster) {
 }
 }
 
+#if defined(_WIN32)
+bool DirectWriteLayoutAndColorEmoji(HeapAllocator& heap, Win32GlyphRasterizer& host) {
+    const auto alloc = heap.Context();
+    rhi::DeviceDesc desc{};
+    desc.backend = rhi::BackendType::Null;
+    auto dev = rhi::NullDevice::Create(alloc, desc);
+    CHECK(dev);
+    render::Graphics2D graphics;
+    CHECK(graphics.Initialize(alloc, 256u, 2048u, 4096u));
+
+    UiSystem ui;
+    UiSystemConfig cfg{};
+    cfg.allocator = alloc;
+    cfg.device = dev.Value().Get();
+    cfg.graphics2D = &graphics;
+    cfg.rasterizer = &host;
+    cfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+    CHECK(ui.Initialize(cfg));
+
+    // 1. Mixed LTR/RTL BiDi layout queries via UiSystem + DirectWrite.
+    struct BidiCase {
+        const char* name;
+        const char* text;
+        UiTextDirection dir;
+    };
+    const BidiCase bidiCases[] = {
+        {"he-LTR", "ABC \xD7\x90\xD7\x91\xD7\x92 123", UiTextDirection::Ltr},
+        {"he-RTL", "ABC \xD7\x90\xD7\x91\xD7\x92 123", UiTextDirection::Rtl},
+        {"ar-LTR", "ABC \xD8\xB3\xD8\xB9\xD8\xB1 123", UiTextDirection::Ltr},
+        {"ar-RTL", "ABC \xD8\xB3\xD8\xB9\xD8\xB1 123", UiTextDirection::Rtl},
+    };
+    for (const BidiCase& bc : bidiCases) {
+        UiTextLayoutRequest req{};
+        req.family = "Segoe UI";
+        req.pixelSize = 32;
+        req.scale = 1.0f;
+        req.direction = bc.dir;
+
+        UiTextParagraphLayout layout{};
+        CHECK(ui.QueryParagraphLayout(bc.text, req, alloc, layout).IsOk());
+        CHECK(!layout.certifiedShaping);
+        CHECK(layout.source == UiTextLayoutSource::AtlasClusterMetrics);
+        CHECK(!layout.webCanvasClusterApiAvailable && !layout.usedWebCanvasFallback);
+        CHECK(!layout.fromCache && !layout.hasMissingGlyphs && !layout.hasUtf8Errors);
+        CHECK(layout.resolvedDirection == bc.dir);
+        CHECK(layout.lineCount == 1u && layout.runs.Size() >= 3u && layout.clusters.Size() == 11u);
+        CHECK(layout.totalWidthPx > 0.0f && layout.totalHeightPx > 0.0f);
+
+        const bool isRtl = (bc.dir == UiTextDirection::Rtl);
+        const auto& cA = layout.clusters.Data()[0];
+        const auto& cC = layout.clusters.Data()[2];
+        const auto& cRtlFirst = layout.clusters.Data()[4];
+        const auto& cRtlLast = layout.clusters.Data()[6];
+        const auto& cDig1 = layout.clusters.Data()[8];
+        const auto& cDig3 = layout.clusters.Data()[10];
+
+        CHECK(!cA.isRtl && (cA.bidiLevel & 1u) == 0u && cA.leadingX < cC.leadingX);
+        CHECK(cRtlFirst.isRtl && (cRtlFirst.bidiLevel & 1u) == 1u && cRtlFirst.leadingX > cRtlLast.leadingX);
+        CHECK(!cDig1.isRtl && (cDig1.bidiLevel & 1u) == 0u && cDig1.leadingX < cDig3.leadingX);
+        CHECK((cA.leadingX > cRtlFirst.leadingX) == isRtl);
+        CHECK((cA.visualOrder > cRtlFirst.visualOrder) == isRtl);
+        CHECK((cDig1.visualOrder < cA.visualOrder) == isRtl);
+
+        // Caret & HitTestPoint round-trip on every cluster.
+        for (size_t i = 0u; i < layout.clusters.Size(); ++i) {
+            const UiTextClusterInfo& c = layout.clusters.Data()[i];
+            const auto caretRes = ui.QueryLayoutCaret(layout, c.logicalStartByte);
+            CHECK(caretRes.IsOk());
+            CHECK(caretRes.Value().byteOffset == c.logicalStartByte);
+            CHECK(caretRes.Value().lineIndex == c.lineIndex);
+            CHECK(fabsf(caretRes.Value().x - c.leadingX) < 0.1f);
+            CHECK(caretRes.Value().isRtl == c.isRtl);
+
+            if (!c.isLineBreak && (c.maxX - c.minX) > 0.1f) {
+                const float midY = c.y + c.height * 0.5f;
+                const float leadProbeX = c.leadingX + 0.25f * (c.trailingX - c.leadingX);
+                const float trailProbeX = c.leadingX + 0.75f * (c.trailingX - c.leadingX);
+                const auto hitLead = ui.HitTestLayoutPoint(layout, leadProbeX, midY);
+                const auto hitTrail = ui.HitTestLayoutPoint(layout, trailProbeX, midY);
+                CHECK(hitLead.IsOk() && hitLead.Value() == c.logicalStartByte);
+                CHECK(hitTrail.IsOk() && hitTrail.Value() == c.logicalEndByte);
+            }
+        }
+
+        // End-of-text caret.
+        const auto endCaret = ui.QueryLayoutCaret(layout, layout.textLengthBytes);
+        CHECK(endCaret.IsOk() && endCaret.Value().byteOffset == layout.textLengthBytes);
+        CHECK(fabsf(endCaret.Value().x - cDig3.trailingX) < 0.1f);
+
+        // Selection rects count query + filled query.
+        const auto countOnly = ui.QueryLayoutSelectionRects(layout, 0u, layout.textLengthBytes, Span<UiRectF>{});
+        CHECK(countOnly.IsOk() && countOnly.Value() >= 3u);
+        UiRectF rects[32]{};
+        const auto filled =
+            ui.QueryLayoutSelectionRects(layout, 0u, layout.textLengthBytes, Span<UiRectF>(rects, 32u));
+        CHECK(filled.IsOk() && filled.Value() == countOnly.Value());
+        for (uint32_t r = 0u; r < filled.Value() && r < 32u; ++r) {
+            CHECK(!rects[r].IsEmpty());
+        }
+    }
+
+    // 2. Combining marks: "e\u0301X" -> 2 DirectWrite clusters, mid-cluster caret snap.
+    {
+        UiTextLayoutRequest req{};
+        req.family = "Segoe UI";
+        req.pixelSize = 32;
+        UiTextParagraphLayout layout{};
+        CHECK(ui.QueryParagraphLayout("e\xCC\x81X", req, alloc, layout).IsOk());
+        CHECK(layout.clusters.Size() == 2u);
+        CHECK(layout.clusters.Data()[0].logicalStartByte == 0u && layout.clusters.Data()[0].logicalEndByte == 3u);
+        CHECK(layout.clusters.Data()[1].logicalStartByte == 3u && layout.clusters.Data()[1].logicalEndByte == 4u);
+        const auto midCaret1 = ui.QueryLayoutCaret(layout, 1u);
+        const auto midCaret2 = ui.QueryLayoutCaret(layout, 2u);
+        CHECK(midCaret1.IsOk() && midCaret1.Value().byteOffset == 0u);
+        CHECK(midCaret2.IsOk() && midCaret2.Value().byteOffset == 0u);
+    }
+
+    // 3. Multi-line + COLR emoji + soft word wrap + cache hit & cache invalidation.
+    {
+        const char* multiText =
+            "Hello e\xCC\x81 123\nABC \xD7\x90\xD7\x91\xD7\x92 456\n\xF0\x9F\x98\x80 \xD8\xB3\xD8\xB9\xD8\xB1 789";
+        UiTextLayoutRequest req{};
+        req.family = "Segoe UI";
+        req.pixelSize = 28;
+        UiTextParagraphLayout first{};
+        CHECK(ui.QueryParagraphLayout(multiText, req, alloc, first).IsOk());
+        CHECK(!first.fromCache && first.lineCount == 3u && ui.IsParagraphLayoutCurrent(first));
+        const uint64_t epoch1 = ui.GetTextLayoutEpoch();
+        CHECK(first.layoutEpoch == epoch1);
+
+        // Cache hit.
+        UiTextParagraphLayout cached{};
+        CHECK(ui.QueryParagraphLayout(multiText, req, alloc, cached).IsOk());
+        CHECK(cached.fromCache && cached.layoutEpoch == epoch1 && cached.lineCount == 3u);
+
+        // Multi-line selection rects span all 3 lines.
+        UiRectF selRects[64]{};
+        const auto selRes =
+            ui.QueryLayoutSelectionRects(first, 0u, first.textLengthBytes, Span<UiRectF>(selRects, 64u));
+        CHECK(selRes.IsOk() && selRes.Value() >= 5u);
+
+        // Cache invalidation bumps epoch; old snapshot still supports fallback caret/hit-test/selection queries.
+        ui.InvalidateTextLayoutCache();
+        const uint64_t epoch2 = ui.GetTextLayoutEpoch();
+        CHECK(epoch2 > epoch1 && !ui.IsParagraphLayoutCurrent(first));
+        for (size_t i = 0u; i < first.clusters.Size(); ++i) {
+            const UiTextClusterInfo& c = first.clusters.Data()[i];
+            if (!c.isLineBreak && (c.maxX - c.minX) > 0.1f) {
+                const float probeX = c.leadingX + 0.25f * (c.trailingX - c.leadingX);
+                const float probeY = c.y + c.height * 0.5f;
+                const auto hit = ui.HitTestLayoutPoint(first, probeX, probeY);
+                CHECK(hit.IsOk() && hit.Value() == c.logicalStartByte);
+            }
+        }
+        const auto fallbackSel =
+            ui.QueryLayoutSelectionRects(first, 0u, first.textLengthBytes, Span<UiRectF>(selRects, 64u));
+        CHECK(fallbackSel.IsOk() && fallbackSel.Value() >= 3u);
+
+        // Re-query rebuilds cleanly with new epoch.
+        UiTextParagraphLayout rebuilt{};
+        CHECK(ui.QueryParagraphLayout(multiText, req, alloc, rebuilt).IsOk());
+        CHECK(!rebuilt.fromCache && rebuilt.layoutEpoch == epoch2 && ui.IsParagraphLayoutCurrent(rebuilt));
+
+        // Font invalidation also bumps layout epoch.
+        ui.InvalidateCodepointAndBumpFonts('A');
+        CHECK(ui.GetTextLayoutEpoch() > epoch2 && !ui.IsParagraphLayoutCurrent(rebuilt));
+
+        // Soft word wrap with maxWidthPx > 0.
+        UiTextLayoutRequest wrapReq{};
+        wrapReq.family = "Segoe UI";
+        wrapReq.pixelSize = 24;
+        wrapReq.maxWidthPx = 180.0f;
+        UiTextParagraphLayout wrapped{};
+        CHECK(ui.QueryParagraphLayout(
+                    "NovaEngine mixed \xD8\xB3\xD8\xB9\xD8\xB1 2026 \xF0\x9F\x98\x80 layout wrapping check", wrapReq,
+                    alloc, wrapped)
+                  .IsOk());
+        CHECK(wrapped.lineCount >= 2u && !wrapped.certifiedShaping);
+    }
+
+    // 4. End-to-end COLR color emoji rendering through UiSystem + RmlUi into RGBA8 color atlas pages.
+    {
+        auto* atlas = ui.GetAtlas();
+        CHECK(atlas != nullptr);
+        CHECK(atlas->Stats().activeColorPageCount == 0u);
+
+        const auto ctx = ui.CreateContext("color-emoji", 640, 240);
+        CHECK(ctx);
+        const char* rml =
+            "<rml><head><style>"
+            "body { font-family: Segoe UI; font-size: 36px; color: #102030; width: 100%; height: 100%; }"
+            "div { display: block; }"
+            "</style></head><body>"
+            "<div id='single'>\xF0\x9F\x98\x80</div>"
+            "<div id='zwj'>\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x92\xBB</div>"
+            "<div id='mono'>Hello ABC</div>"
+            "</body></rml>";
+        const auto doc = ui.LoadDocumentFromMemory(ctx.Value(), rml, "emoji.rml");
+        CHECK(doc);
+
+        ui.BeginFrame();
+        graphics.BeginFrame();
+        CHECK(ui.UpdateContext(ctx.Value()));
+        CHECK(ui.RenderContext(ctx.Value()));
+
+        // Verify RGBA8 color atlas page was populated by both ResolveColorGlyph ("😀") and ResolveColorRun ("👨‍💻").
+        CHECK(atlas->Stats().activeColorPageCount >= 1u);
+        CHECK(atlas->Stats().colorGlyphsRasterized >= 2u);
+        CHECK(atlas->Stats().placeholderFallbackCount == 0u);
+
+        const Span<const uint8_t> colorPixels = atlas->PagePixelsRgba8(0u);
+        CHECK(!colorPixels.IsEmpty());
+        uint32_t chromaticPx = 0u;
+        for (size_t i = 0u; i + 3u < colorPixels.Size(); i += 4u) {
+            if (colorPixels[i + 3u] > 0u &&
+                (colorPixels[i + 0u] != colorPixels[i + 1u] || colorPixels[i + 1u] != colorPixels[i + 2u])) {
+                ++chromaticPx;
+            }
+        }
+        CHECK(chromaticPx > 0u);
+
+        // Verify Graphics2D received both white-vertex color emoji quads (0xFFFFFFFF) and dark-tinted mono text quads.
+        bool sawWhiteColorQuad = false;
+        bool sawTintedMonoQuad = false;
+        const auto verts = graphics.MeshVertices();
+        CHECK(verts.Size() >= 12u);
+        for (size_t i = 0u; i < verts.Size(); ++i) {
+            if (verts.Data()[i].colorRGBA == 0xFFFFFFFFu) {
+                sawWhiteColorQuad = true;
+            } else if (verts.Data()[i].colorRGBA == render::PackRGBA8(0x10u, 0x20u, 0x30u, 0xFFu)) {
+                sawTintedMonoQuad = true;
+            }
+        }
+        CHECK(sawWhiteColorQuad && sawTintedMonoQuad);
+
+        // Submit frame & complete GPU work -> color page reader pins must cleanly release.
+        rhi::SubmissionToken dummyToken{};
+        CHECK(atlas->FlushDirtyUploads(&dummyToken).IsOk());
+        ui.NotifyFrameSubmitted(dummyToken);
+        dev.Value()->CompleteAllSubmissions();
+        CHECK(atlas->GetColorPageInfo(0u).pendingReaders == 0u);
+        CHECK(ui.DestroyContext(ctx.Value()));
+        printf("DirectWrite layout + COLR RGBA8 emoji OK (colorGlyphs=%llu chromaticPx=%u)\n",
+               static_cast<unsigned long long>(atlas->Stats().colorGlyphsRasterized), chromaticPx);
+    }
+
+    ui.Shutdown();
+
+    // 5. Graceful R8 fallback when color atlas pool is disabled (colorMaxPages == 0).
+    {
+        UiSystem fallbackUi;
+        UiSystemConfig fbCfg{};
+        fbCfg.allocator = alloc;
+        fbCfg.device = dev.Value().Get();
+        fbCfg.graphics2D = &graphics;
+        fbCfg.rasterizer = &host;
+        fbCfg.atlasConfig.colorMaxPages = 0u;
+        fbCfg.meshSubmitMode = UiMeshSubmitMode::CpuTransformed;
+        CHECK(fallbackUi.Initialize(fbCfg));
+        const auto ctx = fallbackUi.CreateContext("emoji-r8-fallback", 400, 120);
+        CHECK(ctx);
+        const auto doc = fallbackUi.LoadDocumentFromMemory(
+            ctx.Value(),
+            "<rml><head><style>body { font-family: Segoe UI; font-size: 32px; }</style></head>"
+            "<body>\xF0\x9F\x98\x80 \xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x92\xBB</body></rml>",
+            "fallback.rml");
+        CHECK(doc);
+        fallbackUi.BeginFrame();
+        graphics.BeginFrame();
+        CHECK(fallbackUi.UpdateContext(ctx.Value()));
+        CHECK(fallbackUi.RenderContext(ctx.Value()));
+        CHECK(!graphics.Items().IsEmpty());
+        CHECK(fallbackUi.GetAtlas()->Stats().activeColorPageCount == 0u);
+        CHECK(fallbackUi.GetAtlas()->Stats().colorGlyphsRasterized == 0u);
+        CHECK(fallbackUi.GetAtlas()->Stats().glyphsRasterized >= 1u);
+        CHECK(fallbackUi.GetAtlas()->Stats().placeholderFallbackCount == 0u);
+        fallbackUi.NotifyFrameSubmitted({});
+        dev.Value()->CompleteAllSubmissions();
+        CHECK(fallbackUi.DestroyContext(ctx.Value()));
+        fallbackUi.Shutdown();
+        printf("Color emoji graceful R8 fallback OK\n");
+    }
+
+    return true;
+}
+#endif
+
 int main() {
     HeapAllocator heap;
 #if defined(__EMSCRIPTEN__)
@@ -812,6 +1099,7 @@ int main() {
 #else
     Win32GlyphRasterizer host;
     if (!host.Open() || !Directions(heap, host) || heap.ActiveCount()) return 1;
+    if (!DirectWriteLayoutAndColorEmoji(heap, host) || heap.ActiveCount()) return 1;
 #endif
     if (!StripRun(heap, host, -2, true, false) || !StripRun(heap, host, 0, false, false) ||
         !StripRun(heap, host, 4, false, true) || heap.ActiveCount()) return 1;

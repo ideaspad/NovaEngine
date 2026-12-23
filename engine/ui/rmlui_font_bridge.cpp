@@ -9,6 +9,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dwrite.h>
+#include <dwrite_1.h>
 #endif
 
 namespace nova::ui::detail {
@@ -107,6 +109,50 @@ struct RunPlan {
     return plan;
 }
 
+[[nodiscard]] bool IsColorEmojiCandidateCodepoint(uint32_t cp) noexcept {
+    return (cp >= 0x1F000u && cp <= 0x1FAFFu) || (cp >= 0x2600u && cp <= 0x27BFu) ||
+           (cp >= 0x2300u && cp <= 0x23FFu) || (cp >= 0x2B00u && cp <= 0x2BFFu) ||
+           (cp >= 0x25A0u && cp <= 0x25FFu) || (cp >= 0x2190u && cp <= 0x21FFu) ||
+           cp == 0x00A9u || cp == 0x00AEu || cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u ||
+           cp == 0x24C2u || cp == 0x2934u || cp == 0x2935u || cp == 0x3030u || cp == 0x303Du || cp == 0x3297u ||
+           cp == 0x3299u || cp == 0xFE0Fu || cp == 0x20E3u;
+}
+
+[[nodiscard]] bool RunMayContainColorEmoji(StringView runUtf8) noexcept {
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(runUtf8.Data());
+    const size_t len = runUtf8.Size();
+    for (size_t pos = 0u; pos < len;) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
+        if (dec.error != Utf8Error::Ok) {
+            return false;
+        }
+        if (IsColorEmojiCandidateCodepoint(dec.codePoint)) {
+            return true;
+        }
+        pos += dec.byteLength;
+    }
+    return false;
+}
+
+[[nodiscard]] bool TryDecodeSingleCodepoint(StringView runUtf8, uint32_t& outCp) noexcept {
+    outCp = 0u;
+    if (runUtf8.IsEmpty() || runUtf8.Data() == nullptr) {
+        return false;
+    }
+    const Utf8Decoded dec = DecodeUtf8(reinterpret_cast<const uint8_t*>(runUtf8.Data()), runUtf8.Size(), 0u);
+    if (dec.error != Utf8Error::Ok || dec.byteLength != runUtf8.Size()) {
+        return false;
+    }
+    outCp = dec.codePoint;
+    return true;
+}
+
+[[nodiscard]] bool ShouldTryColorRun(const DynamicGlyphAtlas* atlas, const IGlyphRasterizer* rasterizer,
+                                     StringView runUtf8) noexcept {
+    return atlas != nullptr && rasterizer != nullptr && rasterizer->SupportsColorGlyphs() &&
+           atlas->Stats().colorMaxPages > 0u && RunMayContainColorEmoji(runUtf8);
+}
+
 [[nodiscard]] bool HasFontExtension(StringView path) noexcept {
     if (path.Size() < 4u) {
         return false;
@@ -160,6 +206,7 @@ void DeriveFamilyFromPath(StringView path, UiFixedText<64>& outFamily) noexcept 
 
 void NovaRmlFontEngine::Configure(AllocatorContext allocator, DynamicGlyphAtlas* atlas, IGlyphRasterizer* rasterizer,
                                   NovaRmlRenderInterface* render, NovaRmlFileInterface* files) noexcept {
+    ReleaseFontResources();
     m_render = render;
     m_files = files;
     m_allocator = allocator;
@@ -173,6 +220,9 @@ void NovaRmlFontEngine::Configure(AllocatorContext allocator, DynamicGlyphAtlas*
         m_layoutCache[i].text.Clear();
         m_layoutCache[i].runs.Clear();
         m_layoutCache[i].clusters.Clear();
+#if defined(_WIN32)
+        ReleaseCachedDWriteLayout(m_layoutCache[i]);
+#endif
     }
     m_layoutEpoch = 1u;
     m_layoutCacheSeq = 0u;
@@ -182,6 +232,14 @@ void NovaRmlFontEngine::Configure(AllocatorContext allocator, DynamicGlyphAtlas*
         m_pageUploadedGen[p] = 0u;
         m_pageUploaded[p] = false;
         m_pageTextureDirty[p] = true;
+    }
+    for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+        m_colorPageTextures[p].Release();
+        m_colorPageUploadedGen[p] = 0u;
+        m_colorPageUploadedGlyphCount[p] = 0u;
+        m_colorPageUploaded[p] = false;
+        m_colorPageTextureDirty[p] = true;
+        m_colorPagePinnedGen[p] = 0u;
     }
     m_versionBumps = 0u;
     m_generateStringCalls = 0u;
@@ -332,12 +390,37 @@ int NovaRmlFontEngine::GetStringWidth(Rml::FontFaceHandle handle, Rml::StringVie
         }
         const GlyphKey key = MakeGlyphKey(face, familyHash, cp, pixelSize);
         bool pageEvicted = false;
-        // Layout retains only the advance. No UV from this lookup escapes to a mesh.
-        const AtlasGlyphEntry entry = plan.whole
-            ? m_atlas->ResolveRunImpl(key, family, *m_rasterizer, StringView(text.begin() + plan.start, plan.end - plan.start),
-                                  plan.rtl, &pageEvicted, letterSpacingPx, true, false)
-            : m_atlas->ResolveImpl(key, family, *m_rasterizer, &pageEvicted, {}, false, 0, false, false);
-        if (plan.whole) offset = plan.end;
+        AtlasGlyphEntry entry{};
+        if (plan.whole) {
+            const StringView runView(text.begin() + plan.start, plan.end - plan.start);
+            if (ShouldTryColorRun(m_atlas, m_rasterizer, runView)) {
+                uint32_t singleCp = 0u;
+                const uint64_t missingBefore = m_atlas->Stats().missingCodepointCount;
+                const uint64_t colorFullBefore = m_atlas->Stats().colorAtlasFullCount;
+                if (!plan.rtl && letterSpacingPx == 0 && TryDecodeSingleCodepoint(runView, singleCp)) {
+                    const GlyphKey singleKey = MakeGlyphKey(face, familyHash, singleCp, pixelSize);
+                    entry = m_atlas->ResolveColorGlyph(singleKey, family, *m_rasterizer, &pageEvicted);
+                } else {
+                    entry = m_atlas->ResolveColorRun(key, family, *m_rasterizer, runView, plan.rtl, &pageEvicted,
+                                                     letterSpacingPx);
+                }
+                // Graceful R8 fallback when a wide color run cannot fit the color page pool.
+                if (entry.isPlaceholder && m_atlas->Stats().missingCodepointCount == missingBefore &&
+                    m_atlas->Stats().colorAtlasFullCount > colorFullBefore) {
+                    bool r8Evicted = false;
+                    entry = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, runView, plan.rtl, &r8Evicted,
+                                                    letterSpacingPx, true, false);
+                    pageEvicted = pageEvicted || r8Evicted;
+                }
+            } else {
+                // Layout retains only the advance. No UV from this lookup escapes to a mesh.
+                entry = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, runView, plan.rtl, &pageEvicted,
+                                                letterSpacingPx, true, false);
+            }
+            offset = plan.end;
+        } else {
+            entry = m_atlas->ResolveImpl(key, family, *m_rasterizer, &pageEvicted, {}, false, 0, false, false);
+        }
         if (pageEvicted) {
             evictedAny = true;
         }
@@ -378,8 +461,11 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
     const GlyphAtlasStats& aStats = m_atlas->Stats();
     const float invW = aStats.pageWidth > 0u ? (1.0f / static_cast<float>(aStats.pageWidth)) : 1.0f;
     const float invH = aStats.pageHeight > 0u ? (1.0f / static_cast<float>(aStats.pageHeight)) : 1.0f;
+    const float invColorW = aStats.colorPageWidth > 0u ? (1.0f / static_cast<float>(aStats.colorPageWidth)) : 1.0f;
+    const float invColorH = aStats.colorPageHeight > 0u ? (1.0f / static_cast<float>(aStats.colorPageHeight)) : 1.0f;
 
     uint32_t lastPage = UINT32_MAX;
+    bool lastPageIsColor = false;
 
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(text.begin());
     const size_t len = text.size();
@@ -405,11 +491,34 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
         const GlyphKey key = MakeGlyphKey(face, familyHash, cp, pixelSize);
         bool pageEvicted = false;
         const uint64_t missingBefore = aStats.missingCodepointCount;
-        const AtlasGlyphEntry glyph = plan.whole
-            ? m_atlas->ResolveRunImpl(key, family, *m_rasterizer, StringView(text.begin() + plan.start, plan.end - plan.start),
-                                  plan.rtl, &pageEvicted, letterSpacingPx, true)
-            : m_atlas->ResolveGlyph(key, family, *m_rasterizer, &pageEvicted);
-        if (plan.whole) offset = plan.end;
+        AtlasGlyphEntry glyph{};
+        if (plan.whole) {
+            const StringView runView(text.begin() + plan.start, plan.end - plan.start);
+            if (ShouldTryColorRun(m_atlas, m_rasterizer, runView)) {
+                uint32_t singleCp = 0u;
+                const uint64_t colorFullBefore = aStats.colorAtlasFullCount;
+                if (!plan.rtl && letterSpacingPx == 0 && TryDecodeSingleCodepoint(runView, singleCp)) {
+                    const GlyphKey singleKey = MakeGlyphKey(face, familyHash, singleCp, pixelSize);
+                    glyph = m_atlas->ResolveColorGlyph(singleKey, family, *m_rasterizer, &pageEvicted);
+                } else {
+                    glyph = m_atlas->ResolveColorRun(key, family, *m_rasterizer, runView, plan.rtl, &pageEvicted,
+                                                     letterSpacingPx);
+                }
+                if (glyph.isPlaceholder && aStats.missingCodepointCount == missingBefore &&
+                    aStats.colorAtlasFullCount > colorFullBefore) {
+                    bool r8Evicted = false;
+                    glyph = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, runView, plan.rtl, &r8Evicted,
+                                                    letterSpacingPx, true);
+                    pageEvicted = pageEvicted || r8Evicted;
+                }
+            } else {
+                glyph = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, runView, plan.rtl, &pageEvicted,
+                                                letterSpacingPx, true);
+            }
+            offset = plan.end;
+        } else {
+            glyph = m_atlas->ResolveGlyph(key, family, *m_rasterizer, &pageEvicted);
+        }
         if (pageEvicted) {
             evictedAny = true;
         }
@@ -422,16 +531,19 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
             if (m_render != nullptr) m_render->RejectDraw();
             return 0;
         }
-        if (glyph.bitmapWidth > 0 && glyph.bitmapHeight > 0 && glyph.pageIndex < kMaxAtlasPagesHardLimit) {
+        const bool isColorGlyph = glyph.isColorGlyph && glyph.pixelFormat == GlyphPixelFormat::RGBA8Unorm;
+        const uint32_t pageLimit = isColorGlyph ? kMaxColorAtlasPagesHardLimit : kMaxAtlasPagesHardLimit;
+        if (glyph.bitmapWidth > 0 && glyph.bitmapHeight > 0 && glyph.pageIndex < pageLimit) {
             const uint32_t p = glyph.pageIndex;
-            if (p != lastPage) {
+            if (p != lastPage || isColorGlyph != lastPageIsColor) {
                 // Merge adjacent lines only when they sample the same page.
                 // Regrouping non-adjacent pages would reorder overlapping ink.
                 if (evictedAny) {
                     OnAtlasPageEvicted();
                     evictedAny = false;
                 }
-                const auto texture = EnsurePageTexture(renderManager, p);
+                const auto texture =
+                    isColorGlyph ? EnsureColorPageTexture(renderManager, p) : EnsurePageTexture(renderManager, p);
                 if (!texture) {
                     BumpAllFaceVersions();
                     if (m_render != nullptr) m_render->RejectDraw();
@@ -442,29 +554,28 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
                     meshList.back().texture = texture;
                 }
                 lastPage = p;
+                lastPageIsColor = isColorGlyph;
             }
             Rml::Mesh& mesh = meshList.back().mesh;
             const uint32_t width = static_cast<uint32_t>(glyph.bitmapWidth);
-            const uint32_t strip = m_atlas->RunStripWidth(width);
-            const uint32_t atlasX = glyph.atlasX + (strip < width ? 1u : 0u);
-            uint32_t atlasY = glyph.atlasY;
-            for (uint32_t offsetX = 0; offsetX < width; offsetX += strip) {
-                const uint32_t band = width - offsetX < strip ? width - offsetX : strip;
-                const float x0 = originX + static_cast<float>(penX + static_cast<int64_t>(glyph.bearingX) + offsetX);
+            if (isColorGlyph) {
+                // Preserve full RGBA8 color emoji channels while honoring element alpha/opacity.
+                const Rml::ColourbPremultiplied quadColour(colour.alpha, colour.alpha, colour.alpha, colour.alpha);
+                const float x0 = originX + static_cast<float>(penX + static_cast<int64_t>(glyph.bearingX));
                 const float y0 = baselineY - static_cast<float>(glyph.bearingY);
-                const float x1 = x0 + static_cast<float>(band);
+                const float x1 = x0 + static_cast<float>(width);
                 const float y1 = y0 + static_cast<float>(glyph.bitmapHeight);
 
-                const float u0 = static_cast<float>(atlasX) * invW;
-                const float v0 = static_cast<float>(atlasY) * invH;
-                const float u1 = static_cast<float>(atlasX + static_cast<uint32_t>(band)) * invW;
-                const float v1 = static_cast<float>(atlasY + static_cast<uint32_t>(glyph.bitmapHeight)) * invH;
+                const float u0 = static_cast<float>(glyph.atlasX) * invColorW;
+                const float v0 = static_cast<float>(glyph.atlasY) * invColorH;
+                const float u1 = static_cast<float>(glyph.atlasX + width) * invColorW;
+                const float v1 = static_cast<float>(glyph.atlasY + static_cast<uint32_t>(glyph.bitmapHeight)) * invColorH;
 
                 const int baseVertex = static_cast<int>(mesh.vertices.size());
-                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y0), colour, Rml::Vector2f(u0, v0)});
-                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y0), colour, Rml::Vector2f(u1, v0)});
-                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y1), colour, Rml::Vector2f(u1, v1)});
-                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y1), colour, Rml::Vector2f(u0, v1)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y0), quadColour, Rml::Vector2f(u0, v0)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y0), quadColour, Rml::Vector2f(u1, v0)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y1), quadColour, Rml::Vector2f(u1, v1)});
+                mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y1), quadColour, Rml::Vector2f(u0, v1)});
 
                 mesh.indices.push_back(baseVertex + 0);
                 mesh.indices.push_back(baseVertex + 1);
@@ -472,7 +583,37 @@ int NovaRmlFontEngine::GenerateString(Rml::RenderManager& renderManager, Rml::Fo
                 mesh.indices.push_back(baseVertex + 0);
                 mesh.indices.push_back(baseVertex + 2);
                 mesh.indices.push_back(baseVertex + 3);
-                atlasY += static_cast<uint32_t>(glyph.bitmapHeight) + aStats.paddingPx;
+            } else {
+                const uint32_t strip = m_atlas->RunStripWidth(width);
+                const uint32_t atlasX = glyph.atlasX + (strip < width ? 1u : 0u);
+                uint32_t atlasY = glyph.atlasY;
+                for (uint32_t offsetX = 0; offsetX < width; offsetX += strip) {
+                    const uint32_t band = width - offsetX < strip ? width - offsetX : strip;
+                    const float x0 =
+                        originX + static_cast<float>(penX + static_cast<int64_t>(glyph.bearingX) + offsetX);
+                    const float y0 = baselineY - static_cast<float>(glyph.bearingY);
+                    const float x1 = x0 + static_cast<float>(band);
+                    const float y1 = y0 + static_cast<float>(glyph.bitmapHeight);
+
+                    const float u0 = static_cast<float>(atlasX) * invW;
+                    const float v0 = static_cast<float>(atlasY) * invH;
+                    const float u1 = static_cast<float>(atlasX + static_cast<uint32_t>(band)) * invW;
+                    const float v1 = static_cast<float>(atlasY + static_cast<uint32_t>(glyph.bitmapHeight)) * invH;
+
+                    const int baseVertex = static_cast<int>(mesh.vertices.size());
+                    mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y0), colour, Rml::Vector2f(u0, v0)});
+                    mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y0), colour, Rml::Vector2f(u1, v0)});
+                    mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x1, y1), colour, Rml::Vector2f(u1, v1)});
+                    mesh.vertices.push_back(Rml::Vertex{Rml::Vector2f(x0, y1), colour, Rml::Vector2f(u0, v1)});
+
+                    mesh.indices.push_back(baseVertex + 0);
+                    mesh.indices.push_back(baseVertex + 1);
+                    mesh.indices.push_back(baseVertex + 2);
+                    mesh.indices.push_back(baseVertex + 0);
+                    mesh.indices.push_back(baseVertex + 2);
+                    mesh.indices.push_back(baseVertex + 3);
+                    atlasY += static_cast<uint32_t>(glyph.bitmapHeight) + aStats.paddingPx;
+                }
             }
         }
 
@@ -498,13 +639,77 @@ void NovaRmlFontEngine::ReleaseFontResources() {
         m_layoutCache[i].text = String{};
         m_layoutCache[i].runs.Reset();
         m_layoutCache[i].clusters.Reset();
+#if defined(_WIN32)
+        ReleaseCachedDWriteLayout(m_layoutCache[i]);
+#endif
     }
+#if defined(_WIN32)
+    ReleaseDirectWrite();
+#endif
     for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
         m_pageTextures[p].Release();
         m_pageBridgeHandles[p] = 0u;
         m_pageTextureDirty[p] = true;
         m_pageUploadedGen[p] = 0u;
         m_pageUploaded[p] = false;
+    }
+    ReleaseColorPageResources();
+}
+
+void NovaRmlFontEngine::ReleaseColorPageResources() noexcept {
+    for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+        if (m_colorPagePinnedGen[p] != 0u && m_atlas != nullptr) {
+            m_atlas->UnpinColorPage(p, m_colorPagePinnedGen[p]);
+        }
+        m_colorPagePinnedGen[p] = 0u;
+        m_colorPageTextures[p].Release();
+        m_colorPageUploadedGen[p] = 0u;
+        m_colorPageUploadedGlyphCount[p] = 0u;
+        m_colorPageUploaded[p] = false;
+        m_colorPageTextureDirty[p] = true;
+    }
+}
+
+void NovaRmlFontEngine::PinUploadedColorPages() noexcept {
+    if (m_atlas == nullptr) {
+        return;
+    }
+    for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+        if (m_colorPageUploaded[p] && m_colorPagePinnedGen[p] == 0u) {
+            const uint32_t gen = m_colorPageUploadedGen[p];
+            if (gen != 0u && m_atlas->PinColorPage(p, gen)) {
+                m_colorPagePinnedGen[p] = gen;
+            }
+        }
+    }
+}
+
+void NovaRmlFontEngine::NotifyColorPagesSubmitted(rhi::SubmissionToken token, bool finalBatch) noexcept {
+    if (m_atlas == nullptr) {
+        for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+            m_colorPagePinnedGen[p] = 0u;
+        }
+        return;
+    }
+    for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+        const uint32_t pinnedGen = m_colorPagePinnedGen[p];
+        if (pinnedGen == 0u) {
+            continue;
+        }
+        if (token.IsValid()) {
+            (void)m_atlas->NotifyColorPageSubmitted(p, pinnedGen, token);
+        }
+        if (finalBatch) {
+            m_atlas->UnpinColorPage(p, pinnedGen);
+            m_colorPagePinnedGen[p] = 0u;
+        }
+    }
+}
+
+void NovaRmlFontEngine::MarkColorPageTexturesDirty() noexcept {
+    for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+        m_colorPageTextureDirty[p] = true;
+        m_colorPageUploaded[p] = false;
     }
 }
 
@@ -519,11 +724,23 @@ bool NovaRmlFontEngine::TakeWebFontChange() noexcept {
 }
 
 void NovaRmlFontEngine::CheckPageVersions() noexcept {
+    bool evicted = false;
     for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
         if (m_pageTextures[p] && m_atlas != nullptr && m_atlas->PageGeneration(p) != m_pageUploadedGen[p]) {
-            OnAtlasPageEvicted();
+            evicted = true;
             break;
         }
+    }
+    if (!evicted && m_atlas != nullptr) {
+        for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+            if (m_colorPageTextures[p] && m_atlas->ColorPageGeneration(p) != m_colorPageUploadedGen[p]) {
+                evicted = true;
+                break;
+            }
+        }
+    }
+    if (evicted) {
+        OnAtlasPageEvicted();
     }
     (void)SyncDirtyPageTextures();
 }
@@ -559,6 +776,16 @@ void NovaRmlFontEngine::OnAtlasPageEvicted() noexcept {
             evictedAny = true;
         }
     }
+    for (uint32_t p = 0; p < kMaxColorAtlasPagesHardLimit; ++p) {
+        if (m_atlas != nullptr && m_colorPageTextures[p] &&
+            m_atlas->ColorPageGeneration(p) != m_colorPageUploadedGen[p]) {
+            m_colorPageTextures[p].Release();
+            m_colorPageTextureDirty[p] = true;
+            m_colorPageUploaded[p] = false;
+            m_colorPageUploadedGlyphCount[p] = 0u;
+            evictedAny = true;
+        }
+    }
     if (evictedAny && m_render != nullptr) {
         m_render->NotifyExternalInvalidation(rhi::TextureHandle{}, UiBridgeTextureInvalidationReason::GlyphPageEvicted);
     }
@@ -572,6 +799,9 @@ void NovaRmlFontEngine::InvalidateLayoutCache() noexcept {
     }
     for (uint32_t i = 0; i < kMaxCachedParagraphLayouts; ++i) {
         m_layoutCache[i].valid = false;
+#if defined(_WIN32)
+        ReleaseCachedDWriteLayout(m_layoutCache[i]);
+#endif
     }
 }
 
@@ -648,14 +878,40 @@ Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_
         key.fontVersion = m_fontKeyVersion;
 
         bool pageEvicted = false;
-        const AtlasGlyphEntry entry = plan.whole
-            ? m_atlas->ResolveRunImpl(key, StringView("NovaCJK"), *m_rasterizer,
-                                  StringView(utf8.Data() + plan.start, plan.end - plan.start), plan.rtl, &pageEvicted, 0, true)
-            : m_atlas->ResolveGlyph(key, StringView("NovaCJK"), *m_rasterizer, &pageEvicted);
+        AtlasGlyphEntry entry{};
+        if (plan.whole) {
+            const StringView runView(utf8.Data() + plan.start, plan.end - plan.start);
+            if (ShouldTryColorRun(m_atlas, m_rasterizer, runView)) {
+                uint32_t singleCp = 0u;
+                const uint64_t missingBefore = m_atlas->Stats().missingCodepointCount;
+                const uint64_t colorFullBefore = m_atlas->Stats().colorAtlasFullCount;
+                if (!plan.rtl && TryDecodeSingleCodepoint(runView, singleCp)) {
+                    GlyphKey singleKey = key;
+                    singleKey.codepoint = singleCp;
+                    entry = m_atlas->ResolveColorGlyph(singleKey, StringView("NovaCJK"), *m_rasterizer, &pageEvicted);
+                } else {
+                    entry = m_atlas->ResolveColorRun(key, StringView("NovaCJK"), *m_rasterizer, runView, plan.rtl,
+                                                     &pageEvicted, 0);
+                }
+                if (entry.isPlaceholder && m_atlas->Stats().missingCodepointCount == missingBefore &&
+                    m_atlas->Stats().colorAtlasFullCount > colorFullBefore) {
+                    bool r8Evicted = false;
+                    entry = m_atlas->ResolveRunImpl(key, StringView("NovaCJK"), *m_rasterizer, runView, plan.rtl,
+                                                    &r8Evicted, 0, true);
+                    pageEvicted = pageEvicted || r8Evicted;
+                }
+            } else {
+                entry = m_atlas->ResolveRunImpl(key, StringView("NovaCJK"), *m_rasterizer, runView, plan.rtl,
+                                                &pageEvicted, 0, true);
+            }
+        } else {
+            entry = m_atlas->ResolveGlyph(key, StringView("NovaCJK"), *m_rasterizer, &pageEvicted);
+        }
         if (pageEvicted) {
             evictedAny = true;
         }
-        if (!entry.isPlaceholder && entry.bitmapWidth > 0 && entry.pageIndex < kMaxAtlasPagesHardLimit) {
+        if (!entry.isPlaceholder && !entry.isColorGlyph && entry.bitmapWidth > 0 &&
+            entry.pageIndex < kMaxAtlasPagesHardLimit) {
             out.pageMask |= 1u << entry.pageIndex;
         }
         widthAccum += static_cast<int64_t>(entry.advancePx);
@@ -869,6 +1125,20 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
     }
 
     const bool hasUtf8Errors = !utf8.IsEmpty() && !ValidateUtf8(utf8.Data(), utf8.Size()).IsValid();
+#if defined(_WIN32)
+    void* builtDWriteLayout = nullptr;
+    uint32_t builtDWriteUtf16Length = 0u;
+    Array<DWriteUnitEntry> builtDWriteUnits(m_allocator);
+    Array<DWriteLineEntry> builtDWriteLines(m_allocator);
+    bool builtViaDirectWrite = false;
+    if (!utf8.IsEmpty() && !hasUtf8Errors && utf8.Size() <= 65536u &&
+        m_rasterizer->BackendKind() == GlyphRasterizerBackend::WindowsDirectWrite) {
+        builtViaDirectWrite = TryBuildDirectWriteParagraphLayout(
+            utf8, family, clampedSize, effectiveScale, maxWidth, baseRtl, allocator, outLayout, builtDWriteLayout,
+            builtDWriteUtf16Length, builtDWriteUnits, builtDWriteLines);
+    }
+    if (!builtViaDirectWrite) {
+#endif
     bool hasMissingGlyphs = false;
     bool evictedAny = false;
     bool webHostAvailable = false;
@@ -1327,6 +1597,19 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
     outLayout.hasUtf8Errors = hasUtf8Errors;
     outLayout.runs = std::move(runs);
     outLayout.clusters = std::move(clusters);
+#if defined(_WIN32)
+    } else {
+        outLayout.layoutEpoch = m_layoutEpoch;
+        outLayout.fontVersion = static_cast<uint32_t>(PrimaryFontVersion(clampedSize));
+        outLayout.textLengthBytes = static_cast<uint32_t>(utf8.Size());
+        outLayout.source = UiTextLayoutSource::AtlasClusterMetrics;
+        outLayout.certifiedShaping = false;
+        outLayout.webCanvasClusterApiAvailable = false;
+        outLayout.usedWebCanvasFallback = false;
+        outLayout.fromCache = false;
+        outLayout.hasUtf8Errors = false;
+    }
+#endif
 
     // Store bounded copy into internal cache (skip giant texts > 8 KiB to protect memory budget).
     if (utf8.Size() <= 8192u && m_allocator.IsValid()) {
@@ -1344,6 +1627,9 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
         }
         CachedParagraphLayout& slot = m_layoutCache[victim];
         slot.valid = false;
+#if defined(_WIN32)
+        ReleaseCachedDWriteLayout(slot);
+#endif
         slot.text = String(m_allocator);
         slot.runs = Array<UiTextRunInfo>(m_allocator);
         slot.clusters = Array<UiTextClusterInfo>(m_allocator);
@@ -1384,11 +1670,786 @@ Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTe
             slot.usedWebCanvasFallback = outLayout.usedWebCanvasFallback;
             slot.hasMissingGlyphs = outLayout.hasMissingGlyphs;
             slot.hasUtf8Errors = outLayout.hasUtf8Errors;
+#if defined(_WIN32)
+            if (builtViaDirectWrite && builtDWriteLayout != nullptr) {
+                slot.dwriteLayout = builtDWriteLayout;
+                slot.dwriteUtf16Length = builtDWriteUtf16Length;
+                slot.dwriteUnits = std::move(builtDWriteUnits);
+                slot.dwriteLines = std::move(builtDWriteLines);
+                builtDWriteLayout = nullptr;
+            }
+#endif
         }
     }
+#if defined(_WIN32)
+    if (builtDWriteLayout != nullptr) {
+        static_cast<IDWriteTextLayout*>(builtDWriteLayout)->Release();
+        builtDWriteLayout = nullptr;
+    }
+#endif
 
     return Result<void>::Success();
 }
+
+#if defined(_WIN32)
+namespace {
+
+template <typename T>
+struct ScopedDWriteCom {
+    T* value = nullptr;
+    ScopedDWriteCom() noexcept = default;
+    ScopedDWriteCom(const ScopedDWriteCom&) = delete;
+    ScopedDWriteCom& operator=(const ScopedDWriteCom&) = delete;
+    ~ScopedDWriteCom() {
+        if (value != nullptr) {
+            value->Release();
+        }
+    }
+};
+
+struct DWriteCapturedRun {
+    uint32_t utf16Start = 0u;
+    uint32_t utf16Length = 0u;
+    uint32_t lineIndex = 0u;
+    uint32_t visualOrder = 0u;
+    uint8_t bidiLevel = 0u;
+};
+
+[[nodiscard]] uint32_t FindDWriteLineForUtf16(Span<const NovaRmlFontEngine::DWriteLineEntry> lines,
+                                              uint32_t utf16Pos) noexcept {
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(lines.Size()); ++i) {
+        const auto& line = lines[i];
+        if (utf16Pos >= line.utf16Start && utf16Pos < line.utf16Start + line.utf16Length) {
+            return i;
+        }
+    }
+    return lines.IsEmpty() ? 0u : static_cast<uint32_t>(lines.Size() - 1u);
+}
+
+class BridgeDWriteCaptureRenderer final : public IDWriteTextRenderer {
+public:
+    BridgeDWriteCaptureRenderer(Span<const NovaRmlFontEngine::DWriteLineEntry> lineEntries,
+                                Span<uint8_t> unitBidiLevels, Span<uint8_t> unitHasRun,
+                                Array<DWriteCapturedRun>& outRuns) noexcept
+        : m_lines(lineEntries), m_unitBidi(unitBidiLevels), m_unitHasRun(unitHasRun), m_runs(outRuns) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown) && iid != __uuidof(IDWriteTextRenderer) &&
+            iid != __uuidof(IDWritePixelSnapping)) {
+            return E_NOINTERFACE;
+        }
+        *out = static_cast<IDWriteTextRenderer*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --m_refs; }
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* disabled) override {
+        *disabled = TRUE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* matrix) override {
+        *matrix = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* value) override {
+        *value = 1.0f;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override {
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override {
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL,
+                                               IUnknown*) override {
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT, FLOAT, DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* run,
+                                           const DWRITE_GLYPH_RUN_DESCRIPTION* desc, IUnknown*) override {
+        if (!run || !desc || !desc->clusterMap || !run->glyphIndices || !run->glyphCount || !desc->stringLength ||
+            desc->textPosition >= m_unitBidi.Size() || desc->stringLength > m_unitBidi.Size() - desc->textPosition) {
+            return E_UNEXPECTED;
+        }
+        for (UINT32 i = 0u; i < run->glyphCount; ++i) {
+            if (run->glyphIndices[i] == 0u) {
+                hasMissingGlyph = true;
+            }
+        }
+        const uint32_t lineIdx = FindDWriteLineForUtf16(m_lines, desc->textPosition);
+        uint32_t lineVisualOrder = 0u;
+        for (size_t i = 0u; i < m_runs.Size(); ++i) {
+            if (m_runs.Data()[i].lineIndex == lineIdx) {
+                ++lineVisualOrder;
+            }
+        }
+        DWriteCapturedRun rec{};
+        rec.utf16Start = desc->textPosition;
+        rec.utf16Length = desc->stringLength;
+        rec.lineIndex = lineIdx;
+        rec.visualOrder = lineVisualOrder;
+        rec.bidiLevel = static_cast<uint8_t>(run->bidiLevel);
+        if (m_runs.Size() == m_runs.Capacity()) {
+            const size_t nextCap = m_runs.Capacity() == 0u ? 16u : (m_runs.Capacity() * 2u);
+            if (!m_runs.Reserve(nextCap)) {
+                failed = true;
+                return E_OUTOFMEMORY;
+            }
+        }
+        if (!m_runs.TryPushBack(rec)) {
+            failed = true;
+            return E_OUTOFMEMORY;
+        }
+        for (UINT32 i = 0u; i < desc->stringLength; ++i) {
+            m_unitBidi[desc->textPosition + i] = static_cast<uint8_t>(run->bidiLevel);
+            m_unitHasRun[desc->textPosition + i] = 1u;
+        }
+        return S_OK;
+    }
+
+    bool hasMissingGlyph = false;
+    bool failed = false;
+
+private:
+    Span<const NovaRmlFontEngine::DWriteLineEntry> m_lines;
+    Span<uint8_t> m_unitBidi;
+    Span<uint8_t> m_unitHasRun;
+    Array<DWriteCapturedRun>& m_runs;
+    ULONG m_refs = 1u;
+};
+
+} // namespace
+
+bool NovaRmlFontEngine::EnsureDirectWriteInitialized() noexcept {
+    if (m_dwriteFactory != nullptr && m_dwriteCollection != nullptr) {
+        return true;
+    }
+    using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+    HMODULE mod = GetModuleHandleW(L"dwrite.dll");
+    bool loadedHere = false;
+    if (mod == nullptr) {
+        mod = LoadLibraryW(L"dwrite.dll");
+        loadedHere = (mod != nullptr);
+    }
+    if (mod == nullptr) {
+        return false;
+    }
+    auto createFn = reinterpret_cast<DWriteCreateFactoryFn>(GetProcAddress(mod, "DWriteCreateFactory"));
+    if (createFn == nullptr) {
+        if (loadedHere) {
+            FreeLibrary(mod);
+        }
+        return false;
+    }
+    IDWriteFactory* factory = nullptr;
+    if (FAILED(createFn(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(&factory))) ||
+        factory == nullptr) {
+        if (loadedHere) {
+            FreeLibrary(mod);
+        }
+        return false;
+    }
+    IDWriteFontCollection* collection = nullptr;
+    if (FAILED(factory->GetSystemFontCollection(&collection)) || collection == nullptr) {
+        factory->Release();
+        if (loadedHere) {
+            FreeLibrary(mod);
+        }
+        return false;
+    }
+    m_dwriteFactory = factory;
+    m_dwriteCollection = collection;
+    if (loadedHere) {
+        m_dwriteLoadedModule = mod;
+    }
+    return true;
+}
+
+void NovaRmlFontEngine::ReleaseDirectWrite() noexcept {
+    if (m_dwriteCollection != nullptr) {
+        static_cast<IDWriteFontCollection*>(m_dwriteCollection)->Release();
+        m_dwriteCollection = nullptr;
+    }
+    if (m_dwriteFactory != nullptr) {
+        static_cast<IDWriteFactory*>(m_dwriteFactory)->Release();
+        m_dwriteFactory = nullptr;
+    }
+    if (m_dwriteLoadedModule != nullptr) {
+        FreeLibrary(static_cast<HMODULE>(m_dwriteLoadedModule));
+        m_dwriteLoadedModule = nullptr;
+    }
+}
+
+void NovaRmlFontEngine::ReleaseCachedDWriteLayout(CachedParagraphLayout& slot) noexcept {
+    if (slot.dwriteLayout != nullptr) {
+        static_cast<IDWriteTextLayout*>(slot.dwriteLayout)->Release();
+        slot.dwriteLayout = nullptr;
+    }
+    slot.dwriteUtf16Length = 0u;
+    slot.dwriteUnits.Reset();
+    slot.dwriteLines.Reset();
+}
+
+const NovaRmlFontEngine::CachedParagraphLayout* NovaRmlFontEngine::FindMatchingCachedDWriteLayout(
+    const UiTextParagraphLayout& layout) const noexcept {
+    if (layout.layoutEpoch == 0u || layout.layoutEpoch != m_layoutEpoch) {
+        return nullptr;
+    }
+    for (uint32_t i = 0u; i < kMaxCachedParagraphLayouts; ++i) {
+        const CachedParagraphLayout& entry = m_layoutCache[i];
+        if (!entry.valid || entry.dwriteLayout == nullptr || entry.layoutEpoch != layout.layoutEpoch ||
+            entry.fontVersion != layout.fontVersion || entry.text.Size() != layout.textLengthBytes ||
+            entry.lineCount != layout.lineCount || entry.resolvedDirection != layout.resolvedDirection ||
+            entry.clusters.Size() != layout.clusters.Size() || entry.runs.Size() != layout.runs.Size() ||
+            entry.totalWidthPx != layout.totalWidthPx || entry.totalHeightPx != layout.totalHeightPx) {
+            continue;
+        }
+        bool exact = true;
+        for (size_t c = 0u; c < layout.clusters.Size(); ++c) {
+            const UiTextClusterInfo& a = entry.clusters.Data()[c];
+            const UiTextClusterInfo& b = layout.clusters.Data()[c];
+            if (a.logicalStartByte != b.logicalStartByte || a.logicalEndByte != b.logicalEndByte ||
+                a.lineIndex != b.lineIndex || a.leadingX != b.leadingX || a.trailingX != b.trailingX) {
+                exact = false;
+                break;
+            }
+        }
+        if (exact) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+bool NovaRmlFontEngine::TryBuildDirectWriteParagraphLayout(
+    StringView utf8, StringView family, int32_t clampedSize, float effectiveScale, float maxWidth, bool baseRtl,
+    AllocatorContext allocator, UiTextParagraphLayout& outLayout, void*& outDWriteLayout, uint32_t& outUtf16Length,
+    Array<DWriteUnitEntry>& outUnits, Array<DWriteLineEntry>& outLines) noexcept {
+    outDWriteLayout = nullptr;
+    outUtf16Length = 0u;
+    if (!EnsureDirectWriteInitialized() || !m_allocator.IsValid() || !allocator.IsValid() || utf8.IsEmpty()) {
+        return false;
+    }
+    if (family.Size() > 512u || (family.Size() > 0u && (!family.Data() || memchr(family.Data(), 0, family.Size())))) {
+        return false;
+    }
+
+    // 1. Decode UTF-8 to UTF-16 and build exact unit-to-byte map.
+    Array<wchar_t> utf16(allocator);
+    Array<DWriteUnitEntry> units(m_allocator);
+    if (!utf16.Reserve(utf8.Size()) || !units.Reserve(utf8.Size())) {
+        return false;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    const size_t utf8Len = utf8.Size();
+    for (size_t pos = 0u; pos < utf8Len;) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, utf8Len, pos);
+        if (dec.error != Utf8Error::Ok || dec.byteLength == 0u || dec.codePoint > 0x10FFFFu ||
+            (dec.codePoint >= 0xD800u && dec.codePoint <= 0xDFFFu)) {
+            return false;
+        }
+        const uint32_t bStart = static_cast<uint32_t>(pos);
+        const uint32_t bLen = static_cast<uint32_t>(dec.byteLength);
+        if (dec.codePoint <= 0xFFFFu) {
+            DWriteUnitEntry u{};
+            u.utf8ByteStart = bStart;
+            u.utf8ByteLength = bLen;
+            if (!utf16.TryPushBack(static_cast<wchar_t>(dec.codePoint)) || !units.TryPushBack(u)) {
+                return false;
+            }
+        } else {
+            const uint32_t shifted = dec.codePoint - 0x10000u;
+            const wchar_t hi = static_cast<wchar_t>(0xD800u + (shifted >> 10u));
+            const wchar_t lo = static_cast<wchar_t>(0xDC00u + (shifted & 0x3FFu));
+            DWriteUnitEntry u{};
+            u.utf8ByteStart = bStart;
+            u.utf8ByteLength = bLen;
+            if (!utf16.TryPushBack(hi) || !utf16.TryPushBack(lo) || !units.TryPushBack(u) || !units.TryPushBack(u)) {
+                return false;
+            }
+        }
+        pos += dec.byteLength;
+    }
+    const uint32_t utf16Len = static_cast<uint32_t>(utf16.Size());
+    if (utf16Len == 0u) {
+        return false;
+    }
+
+    auto* factory = static_cast<IDWriteFactory*>(m_dwriteFactory);
+    auto* fonts = static_cast<IDWriteFontCollection*>(m_dwriteCollection);
+
+    wchar_t requested[513]{};
+    if (family.Size() > 0u && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family.Data(),
+                                                   static_cast<int>(family.Size()), requested, 512)) {
+        return false;
+    }
+    BOOL exists = FALSE;
+    UINT32 fontIndex = 0u;
+    if (*requested && FAILED(fonts->FindFamilyName(requested, &fontIndex, &exists))) {
+        return false;
+    }
+
+    ScopedDWriteCom<IDWriteTextFormat> format;
+    const float fontSizeDip = static_cast<float>(clampedSize) * effectiveScale;
+    const bool wordWrap = maxWidth > 0.0f;
+    const float layoutMaxW = wordWrap ? maxWidth : 8192.0f;
+    const float layoutMaxH = 65536.0f;
+    if (FAILED(factory->CreateTextFormat(exists ? requested : L"Segoe UI", fonts, DWRITE_FONT_WEIGHT_NORMAL,
+                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fontSizeDip, L"",
+                                         &format.value)) ||
+        FAILED(format.value->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+        FAILED(format.value->SetReadingDirection(baseRtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+                                                         : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT)) ||
+        FAILED(format.value->SetTextAlignment(baseRtl ? DWRITE_TEXT_ALIGNMENT_TRAILING
+                                                      : DWRITE_TEXT_ALIGNMENT_LEADING))) {
+        return false;
+    }
+
+    ScopedDWriteCom<IDWriteTextLayout> dwLayout;
+    if (FAILED(factory->CreateTextLayout(utf16.Data(), utf16Len, format.value, layoutMaxW, layoutMaxH,
+                                         &dwLayout.value)) ||
+        !dwLayout.value) {
+        return false;
+    }
+
+    DWRITE_TEXT_METRICS dwMetrics{};
+    if (FAILED(dwLayout.value->GetMetrics(&dwMetrics)) || dwMetrics.lineCount == 0u) {
+        return false;
+    }
+
+    // 2. Line metrics with genuine ERROR_INSUFFICIENT_BUFFER retry.
+    Array<DWRITE_LINE_METRICS> rawLines(allocator);
+    UINT32 actualLines = 0u;
+    {
+        uint32_t cap = 8u;
+        if (!rawLines.Reserve(cap)) return false;
+        for (uint32_t i = 0u; i < cap; ++i) (void)rawLines.TryPushBack(DWRITE_LINE_METRICS{});
+        HRESULT hr = dwLayout.value->GetLineMetrics(rawLines.Data(), cap, &actualLines);
+        if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
+            if (actualLines == 0u || !rawLines.Reserve(actualLines)) return false;
+            while (rawLines.Size() < actualLines) (void)rawLines.TryPushBack(DWRITE_LINE_METRICS{});
+            hr = dwLayout.value->GetLineMetrics(rawLines.Data(), actualLines, &actualLines);
+        }
+        if (FAILED(hr) || actualLines == 0u || actualLines > rawLines.Size()) return false;
+    }
+
+    Array<DWriteLineEntry> lineEntries(m_allocator);
+    if (!lineEntries.Reserve(actualLines)) {
+        return false;
+    }
+    uint32_t linePos = 0u;
+    float lineTop = dwMetrics.top;
+    for (UINT32 i = 0u; i < actualLines; ++i) {
+        const DWRITE_LINE_METRICS& lm = rawLines.Data()[i];
+        if (lm.length > utf16Len - linePos) {
+            return false;
+        }
+        DWriteLineEntry le{};
+        le.utf16Start = linePos;
+        le.utf16Length = lm.length;
+        le.newlineLength = lm.newlineLength;
+        le.top = lineTop;
+        le.height = lm.height;
+        if (!lineEntries.TryPushBack(le)) {
+            return false;
+        }
+        linePos += lm.length;
+        lineTop += lm.height;
+    }
+
+    // 3. Cluster metrics with genuine ERROR_INSUFFICIENT_BUFFER retry.
+    Array<DWRITE_CLUSTER_METRICS> rawClusters(allocator);
+    UINT32 actualClusters = 0u;
+    {
+        uint32_t cap = 16u;
+        if (!rawClusters.Reserve(cap)) return false;
+        for (uint32_t i = 0u; i < cap; ++i) (void)rawClusters.TryPushBack(DWRITE_CLUSTER_METRICS{});
+        HRESULT hr = dwLayout.value->GetClusterMetrics(rawClusters.Data(), cap, &actualClusters);
+        if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
+            if (actualClusters == 0u || !rawClusters.Reserve(actualClusters)) return false;
+            while (rawClusters.Size() < actualClusters) (void)rawClusters.TryPushBack(DWRITE_CLUSTER_METRICS{});
+            hr = dwLayout.value->GetClusterMetrics(rawClusters.Data(), actualClusters, &actualClusters);
+        }
+        if (FAILED(hr) || actualClusters == 0u || actualClusters > rawClusters.Size()) return false;
+    }
+
+    // 4. Synchronous Draw pass to capture real DirectWrite visual runs, BiDi levels, and missing glyphs.
+    Array<uint8_t> unitBidi(allocator);
+    Array<uint8_t> unitHasRun(allocator);
+    Array<DWriteCapturedRun> capturedRuns(allocator);
+    if (!ResizeBytes(unitBidi, utf16Len) || !ResizeBytes(unitHasRun, utf16Len) || !capturedRuns.Reserve(16u)) {
+        return false;
+    }
+    BridgeDWriteCaptureRenderer capture(lineEntries.AsSpan(), unitBidi.AsSpan(), unitHasRun.AsSpan(), capturedRuns);
+    if (FAILED(dwLayout.value->Draw(nullptr, &capture, 0.0f, 0.0f)) || capture.failed) {
+        return false;
+    }
+
+    // 5. Build logical UiTextClusterInfo array with real DirectWrite HitTestTextPosition coordinates.
+    Array<UiTextClusterInfo> clusters(allocator);
+    if (!clusters.Reserve(actualClusters)) {
+        return false;
+    }
+    uint32_t clusterStart = 0u;
+    for (UINT32 i = 0u; i < actualClusters; ++i) {
+        const DWRITE_CLUSTER_METRICS& cm = rawClusters.Data()[i];
+        if (cm.length == 0u || cm.length > utf16Len - clusterStart) {
+            return false;
+        }
+        FLOAT leadX = 0.0f;
+        FLOAT leadY = 0.0f;
+        FLOAT trailX = 0.0f;
+        FLOAT trailY = 0.0f;
+        DWRITE_HIT_TEST_METRICS leadHit{};
+        DWRITE_HIT_TEST_METRICS trailHit{};
+        if (FAILED(dwLayout.value->HitTestTextPosition(clusterStart, FALSE, &leadX, &leadY, &leadHit)) ||
+            FAILED(dwLayout.value->HitTestTextPosition(clusterStart, TRUE, &trailX, &trailY, &trailHit))) {
+            return false;
+        }
+        const uint32_t utf8Start = units.Data()[clusterStart].utf8ByteStart;
+        const DWriteUnitEntry& lastUnit = units.Data()[clusterStart + cm.length - 1u];
+        const uint32_t utf8End = lastUnit.utf8ByteStart + lastUnit.utf8ByteLength;
+        const uint32_t lineIdx = FindDWriteLineForUtf16(lineEntries.AsSpan(), clusterStart);
+
+        UiTextClusterInfo ci{};
+        ci.logicalStartByte = utf8Start;
+        ci.logicalEndByte = utf8End;
+        ci.lineIndex = lineIdx;
+        ci.bidiLevel = unitHasRun.Data()[clusterStart] != 0u ? unitBidi.Data()[clusterStart]
+                                                             : static_cast<uint8_t>(leadHit.bidiLevel);
+        ci.isRtl = (cm.isRightToLeft != 0);
+        ci.isLineBreak = (cm.isNewline != 0);
+        ci.leadingX = leadX;
+        ci.trailingX = trailX;
+        ci.minX = leadX < trailX ? leadX : trailX;
+        ci.maxX = leadX > trailX ? leadX : trailX;
+        ci.y = leadHit.top;
+        ci.height = leadHit.height > 0.0f ? leadHit.height : lineEntries.Data()[lineIdx].height;
+        if (!clusters.TryPushBack(ci)) {
+            return false;
+        }
+        for (uint32_t u = 0u; u < cm.length; ++u) {
+            units.Data()[clusterStart + u].clusterIndex = i;
+        }
+        clusterStart += cm.length;
+    }
+    if (clusterStart != utf16Len) {
+        return false;
+    }
+
+    // Assign per-line left-to-right visualOrder (zero-STL insertion sort on each line).
+    Array<uint32_t> lineOrder(allocator);
+    if (!lineOrder.Reserve(actualClusters)) {
+        return false;
+    }
+    for (uint32_t line = 0u; line < actualLines; ++line) {
+        lineOrder.Clear();
+        for (uint32_t c = 0u; c < actualClusters; ++c) {
+            if (clusters.Data()[c].lineIndex == line) {
+                (void)lineOrder.TryPushBack(c);
+            }
+        }
+        for (size_t i = 1u; i < lineOrder.Size(); ++i) {
+            const uint32_t keyIdx = lineOrder.Data()[i];
+            const UiTextClusterInfo& kc = clusters.Data()[keyIdx];
+            size_t j = i;
+            while (j > 0u) {
+                const uint32_t prevIdx = lineOrder.Data()[j - 1u];
+                const UiTextClusterInfo& pc = clusters.Data()[prevIdx];
+                bool keyBeforePrev = false;
+                if (kc.isLineBreak != pc.isLineBreak) {
+                    keyBeforePrev = !kc.isLineBreak;
+                } else if (fabsf(kc.minX - pc.minX) > 1e-4f) {
+                    keyBeforePrev = kc.minX < pc.minX;
+                } else {
+                    keyBeforePrev = keyIdx < prevIdx;
+                }
+                if (!keyBeforePrev) {
+                    break;
+                }
+                lineOrder.Data()[j] = prevIdx;
+                --j;
+            }
+            lineOrder.Data()[j] = keyIdx;
+        }
+        for (size_t v = 0u; v < lineOrder.Size(); ++v) {
+            clusters.Data()[lineOrder.Data()[v]].visualOrder = static_cast<uint32_t>(v);
+        }
+    }
+
+    // 6. Build logical-order UiTextRunInfo array from captured DirectWrite visual runs.
+    Array<UiTextRunInfo> runs(allocator);
+    if (capturedRuns.Size() > 0u && !runs.Reserve(capturedRuns.Size())) {
+        return false;
+    }
+    for (size_t r = 0u; r < capturedRuns.Size(); ++r) {
+        const DWriteCapturedRun& cr = capturedRuns.Data()[r];
+        const uint32_t firstCluster = units.Data()[cr.utf16Start].clusterIndex;
+        const uint32_t lastCluster = units.Data()[cr.utf16Start + cr.utf16Length - 1u].clusterIndex;
+        if (lastCluster < firstCluster || lastCluster >= actualClusters) {
+            continue;
+        }
+        float minX = clusters.Data()[firstCluster].minX;
+        float maxX = clusters.Data()[firstCluster].maxX;
+        float minY = clusters.Data()[firstCluster].y;
+        float maxY = clusters.Data()[firstCluster].y + clusters.Data()[firstCluster].height;
+        for (uint32_t c = firstCluster + 1u; c <= lastCluster; ++c) {
+            const UiTextClusterInfo& ci = clusters.Data()[c];
+            if (ci.minX < minX) minX = ci.minX;
+            if (ci.maxX > maxX) maxX = ci.maxX;
+            if (ci.y < minY) minY = ci.y;
+            if (ci.y + ci.height > maxY) maxY = ci.y + ci.height;
+        }
+        UiTextRunInfo ri{};
+        ri.logicalStartByte = clusters.Data()[firstCluster].logicalStartByte;
+        ri.logicalEndByte = clusters.Data()[lastCluster].logicalEndByte;
+        ri.lineIndex = cr.lineIndex;
+        ri.visualOrder = cr.visualOrder;
+        ri.clusterStart = firstCluster;
+        ri.clusterCount = (lastCluster - firstCluster) + 1u;
+        ri.bidiLevel = cr.bidiLevel;
+        ri.isRtl = (cr.bidiLevel & 1u) != 0u;
+        ri.x = minX;
+        ri.y = minY;
+        ri.width = maxX > minX ? (maxX - minX) : 0.0f;
+        ri.height = maxY > minY ? (maxY - minY) : lineEntries.Data()[cr.lineIndex].height;
+        if (!runs.TryPushBack(ri)) {
+            return false;
+        }
+    }
+    // Sort runs into logical (lineIndex, logicalStartByte) order while preserving DirectWrite visualOrder.
+    for (size_t i = 1u; i < runs.Size(); ++i) {
+        const UiTextRunInfo keyRun = runs.Data()[i];
+        size_t j = i;
+        while (j > 0u) {
+            const UiTextRunInfo& pr = runs.Data()[j - 1u];
+            const bool before = (keyRun.lineIndex < pr.lineIndex) ||
+                                (keyRun.lineIndex == pr.lineIndex && keyRun.logicalStartByte < pr.logicalStartByte);
+            if (!before) break;
+            runs.Data()[j] = pr;
+            --j;
+        }
+        runs.Data()[j] = keyRun;
+    }
+
+    const DWRITE_LINE_METRICS& firstLine = rawLines.Data()[0];
+    const float lineHeightPx = firstLine.height > 0.0f ? firstLine.height : (fontSizeDip * 1.2f);
+    const float ascentPx = firstLine.baseline > 0.0f ? firstLine.baseline : (fontSizeDip * 0.8f);
+    const float descentPx = lineHeightPx > ascentPx ? (lineHeightPx - ascentPx) : (fontSizeDip * 0.2f);
+    const DWRITE_READING_DIRECTION observedDir = dwLayout.value->GetReadingDirection();
+
+    outLayout.lineCount = actualLines;
+    outLayout.totalWidthPx = dwMetrics.widthIncludingTrailingWhitespace;
+    outLayout.totalHeightPx = dwMetrics.height;
+    outLayout.lineHeightPx = lineHeightPx;
+    outLayout.ascentPx = ascentPx;
+    outLayout.descentPx = descentPx;
+    outLayout.resolvedDirection =
+        (observedDir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT) ? UiTextDirection::Rtl : UiTextDirection::Ltr;
+    outLayout.hasMissingGlyphs = capture.hasMissingGlyph;
+    outLayout.runs = std::move(runs);
+    outLayout.clusters = std::move(clusters);
+
+    outDWriteLayout = dwLayout.value;
+    dwLayout.value = nullptr;
+    outUtf16Length = utf16Len;
+    outUnits = std::move(units);
+    outLines = std::move(lineEntries);
+    return true;
+}
+
+bool NovaRmlFontEngine::TryQueryDirectWriteCaret(const UiTextParagraphLayout& layout, uint32_t byteOffset,
+                                                 UiCaretGeometry& outCaret) const noexcept {
+    const CachedParagraphLayout* entry = FindMatchingCachedDWriteLayout(layout);
+    if (entry == nullptr || entry->dwriteLayout == nullptr || entry->dwriteUnits.IsEmpty()) {
+        return false;
+    }
+    auto* dwLayout = static_cast<IDWriteTextLayout*>(entry->dwriteLayout);
+    const uint32_t clamped = byteOffset > layout.textLengthBytes ? layout.textLengthBytes : byteOffset;
+
+    uint32_t targetUtf16 = 0u;
+    bool trailing = false;
+    uint32_t resolvedByte = clamped;
+    uint32_t targetLine = 0u;
+
+    if (clamped >= layout.textLengthBytes) {
+        const UiTextClusterInfo& last = entry->clusters.Data()[entry->clusters.Size() - 1u];
+        resolvedByte = last.logicalEndByte;
+        if (last.isLineBreak) {
+            targetUtf16 = entry->dwriteUtf16Length;
+            trailing = false;
+            targetLine = entry->lineCount > 0u ? (entry->lineCount - 1u) : 0u;
+        } else {
+            const uint32_t lastClusterIdx = static_cast<uint32_t>(entry->clusters.Size() - 1u);
+            uint32_t firstU = 0u;
+            while (firstU < entry->dwriteUtf16Length &&
+                   entry->dwriteUnits.Data()[firstU].clusterIndex != lastClusterIdx) {
+                ++firstU;
+            }
+            targetUtf16 = firstU;
+            trailing = true;
+            targetLine = last.lineIndex;
+        }
+    } else {
+        uint32_t matchedCluster = UINT32_MAX;
+        for (uint32_t c = 0u; c < static_cast<uint32_t>(entry->clusters.Size()); ++c) {
+            const UiTextClusterInfo& ci = entry->clusters.Data()[c];
+            if (clamped >= ci.logicalStartByte && clamped < ci.logicalEndByte) {
+                matchedCluster = c;
+                resolvedByte = ci.logicalStartByte;
+                targetLine = ci.lineIndex;
+                break;
+            }
+        }
+        if (matchedCluster == UINT32_MAX) {
+            return false;
+        }
+        uint32_t firstU = 0u;
+        while (firstU < entry->dwriteUtf16Length &&
+               entry->dwriteUnits.Data()[firstU].clusterIndex != matchedCluster) {
+            ++firstU;
+        }
+        if (firstU >= entry->dwriteUtf16Length) {
+            return false;
+        }
+        targetUtf16 = firstU;
+        trailing = false;
+    }
+
+    FLOAT x = 0.0f;
+    FLOAT y = 0.0f;
+    DWRITE_HIT_TEST_METRICS hit{};
+    if (FAILED(dwLayout->HitTestTextPosition(targetUtf16, trailing ? TRUE : FALSE, &x, &y, &hit))) {
+        return false;
+    }
+    outCaret.byteOffset = resolvedByte;
+    outCaret.lineIndex = targetLine;
+    outCaret.x = x;
+    outCaret.y = hit.top;
+    outCaret.height = hit.height > 0.0f ? hit.height : layout.lineHeightPx;
+    outCaret.isRtl = (hit.bidiLevel & 1u) != 0u;
+    return true;
+}
+
+bool NovaRmlFontEngine::TryHitTestDirectWritePoint(const UiTextParagraphLayout& layout, float x, float y,
+                                                   uint32_t& outByteOffset) const noexcept {
+    const CachedParagraphLayout* entry = FindMatchingCachedDWriteLayout(layout);
+    if (entry == nullptr || entry->dwriteLayout == nullptr || entry->dwriteUnits.IsEmpty()) {
+        return false;
+    }
+    auto* dwLayout = static_cast<IDWriteTextLayout*>(entry->dwriteLayout);
+    BOOL isTrailing = FALSE;
+    BOOL isInside = FALSE;
+    DWRITE_HIT_TEST_METRICS hit{};
+    if (FAILED(dwLayout->HitTestPoint(x, y, &isTrailing, &isInside, &hit))) {
+        return false;
+    }
+    if (hit.textPosition >= entry->dwriteUnits.Size()) {
+        outByteOffset = layout.textLengthBytes;
+        return true;
+    }
+    const uint32_t clusterIdx = entry->dwriteUnits.Data()[hit.textPosition].clusterIndex;
+    if (clusterIdx >= entry->clusters.Size()) {
+        return false;
+    }
+    const UiTextClusterInfo& ci = entry->clusters.Data()[clusterIdx];
+    if (ci.isLineBreak) {
+        outByteOffset = ci.logicalStartByte;
+    } else {
+        outByteOffset = (isTrailing != FALSE) ? ci.logicalEndByte : ci.logicalStartByte;
+    }
+    return true;
+}
+
+bool NovaRmlFontEngine::TryQueryDirectWriteSelectionRects(const UiTextParagraphLayout& layout, uint32_t loByte,
+                                                          uint32_t hiByte, Span<UiRectF> outRects,
+                                                          uint32_t& outCount) const noexcept {
+    outCount = 0u;
+    const CachedParagraphLayout* entry = FindMatchingCachedDWriteLayout(layout);
+    if (entry == nullptr || entry->dwriteLayout == nullptr || entry->dwriteUnits.IsEmpty()) {
+        return false;
+    }
+    if (loByte >= hiByte) {
+        return true;
+    }
+
+    // Map UTF-8 byte range [loByte, hiByte) to DirectWrite UTF-16 unit range [utf16Start, utf16End).
+    uint32_t utf16Start = entry->dwriteUtf16Length;
+    uint32_t utf16End = 0u;
+    for (uint32_t u = 0u; u < entry->dwriteUtf16Length; ++u) {
+        const uint32_t cIdx = entry->dwriteUnits.Data()[u].clusterIndex;
+        if (cIdx >= entry->clusters.Size()) {
+            continue;
+        }
+        const UiTextClusterInfo& ci = entry->clusters.Data()[cIdx];
+        if (ci.logicalEndByte > loByte && ci.logicalStartByte < hiByte) {
+            if (u < utf16Start) {
+                utf16Start = u;
+            }
+            if (u + 1u > utf16End) {
+                utf16End = u + 1u;
+            }
+        }
+    }
+    if (utf16Start >= utf16End) {
+        return true;
+    }
+
+    auto* dwLayout = static_cast<IDWriteTextLayout*>(entry->dwriteLayout);
+    DWRITE_HIT_TEST_METRICS stackBuf[64]{};
+    Array<DWRITE_HIT_TEST_METRICS> heapBuf(m_allocator);
+    DWRITE_HIT_TEST_METRICS* metricsPtr = stackBuf;
+    UINT32 cap = 64u;
+    UINT32 actual = 0u;
+    HRESULT hr = dwLayout->HitTestTextRange(utf16Start, utf16End - utf16Start, 0.0f, 0.0f, metricsPtr, cap, &actual);
+    if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
+        if (actual == 0u || !heapBuf.Reserve(actual)) {
+            return false;
+        }
+        for (UINT32 i = 0u; i < actual; ++i) {
+            (void)heapBuf.TryPushBack(DWRITE_HIT_TEST_METRICS{});
+        }
+        metricsPtr = heapBuf.Data();
+        cap = actual;
+        hr = dwLayout->HitTestTextRange(utf16Start, utf16End - utf16Start, 0.0f, 0.0f, metricsPtr, cap, &actual);
+    }
+    if (FAILED(hr) || actual > cap) {
+        return false;
+    }
+    uint32_t emitted = 0u;
+    for (UINT32 i = 0u; i < actual; ++i) {
+        const DWRITE_HIT_TEST_METRICS& m = metricsPtr[i];
+        if (!(m.width > 0.0f) || !(m.height > 0.0f)) {
+            continue;
+        }
+        if (emitted < outRects.Size()) {
+            outRects.Data()[emitted] = UiRectF{m.left, m.top, m.width, m.height};
+        }
+        ++emitted;
+    }
+    outCount = emitted;
+    return true;
+}
+#else
+bool NovaRmlFontEngine::TryQueryDirectWriteCaret(const UiTextParagraphLayout&, uint32_t,
+                                                 UiCaretGeometry&) const noexcept {
+    return false;
+}
+
+bool NovaRmlFontEngine::TryHitTestDirectWritePoint(const UiTextParagraphLayout&, float, float,
+                                                   uint32_t&) const noexcept {
+    return false;
+}
+
+bool NovaRmlFontEngine::TryQueryDirectWriteSelectionRects(const UiTextParagraphLayout&, uint32_t, uint32_t,
+                                                          Span<UiRectF>, uint32_t&) const noexcept {
+    return false;
+}
+#endif
 
 int32_t NovaRmlFontEngine::PrimaryFontVersion(int32_t pixelSize) const noexcept {
     for (uint32_t i = 0; i < kMaxFontFaces; ++i) {
@@ -1574,6 +2635,63 @@ bool NovaRmlFontEngine::UploadPageTextureToRml(uint32_t pageIndex, const Rml::Ca
         m_pageUploaded[pageIndex] = true;
         m_pageBridgeHandles[pageIndex] = m_render->LastGeneratedGlyphTextureHandle();
         m_atlas->ClearRgbaDirtyRects(pageIndex);
+    }
+    return ok;
+}
+
+Rml::Texture NovaRmlFontEngine::EnsureColorPageTexture(Rml::RenderManager& renderManager, uint32_t pageIndex) {
+    if (m_atlas == nullptr || pageIndex >= kMaxColorAtlasPagesHardLimit) {
+        return Rml::Texture{};
+    }
+    const uint32_t curGen = m_atlas->ColorPageGeneration(pageIndex);
+    const uint32_t curGlyphCount = m_atlas->GetColorPageInfo(pageIndex).glyphCount;
+    if (!m_colorPageTextures[pageIndex] || m_colorPageTextureDirty[pageIndex] ||
+        m_colorPageUploadedGen[pageIndex] != curGen || m_colorPageUploadedGlyphCount[pageIndex] != curGlyphCount) {
+        m_colorPageTextures[pageIndex].Release();
+        m_colorPageTextureDirty[pageIndex] = false;
+        m_colorPageUploadedGen[pageIndex] = curGen;
+        m_colorPageUploadedGlyphCount[pageIndex] = curGlyphCount;
+        m_colorPageUploaded[pageIndex] = false;
+        m_colorPageTextures[pageIndex] = renderManager.MakeCallbackTexture(
+            [this, pageIndex, curGen](const Rml::CallbackTextureInterface& texInterface) -> bool {
+                if (m_atlas->ColorPageGeneration(pageIndex) != curGen) {
+                    m_render->RejectDraw();
+                    return false;
+                }
+                if (UploadColorPageTextureToRml(pageIndex, texInterface)) {
+                    return true;
+                }
+                m_render->RejectDraw();
+                return false;
+            });
+    }
+    if (m_colorPagePinnedGen[pageIndex] == 0u && curGen != 0u && m_atlas->PinColorPage(pageIndex, curGen)) {
+        m_colorPagePinnedGen[pageIndex] = curGen;
+    }
+    return Rml::Texture(m_colorPageTextures[pageIndex]);
+}
+
+bool NovaRmlFontEngine::UploadColorPageTextureToRml(uint32_t pageIndex,
+                                                    const Rml::CallbackTextureInterface& texInterface) {
+    if (m_atlas == nullptr || m_render == nullptr || pageIndex >= kMaxColorAtlasPagesHardLimit) {
+        return false;
+    }
+    const Span<const uint8_t> rgba = m_atlas->PagePixelsRgba8(pageIndex);
+    const GlyphAtlasStats& st = m_atlas->Stats();
+    const size_t expectedBytes =
+        static_cast<size_t>(st.colorPageWidth) * static_cast<size_t>(st.colorPageHeight) * 4u;
+    if (rgba.Size() < expectedBytes || expectedBytes == 0u) {
+        return false;
+    }
+    // Keep m_glyphSource cleared so RenderInterface binds this RGBA8 color page without calling R8 PageGeneration/PinPage.
+    m_render->SetGlyphSource(nullptr, 0u, 0u);
+    const bool ok = texInterface.GenerateTexture(
+        Rml::Span<const Rml::byte>(rgba.Data(), expectedBytes),
+        Rml::Vector2i(static_cast<int>(st.colorPageWidth), static_cast<int>(st.colorPageHeight)));
+    if (ok) {
+        m_colorPageUploaded[pageIndex] = true;
+        m_colorPageUploadedGen[pageIndex] = m_atlas->ColorPageGeneration(pageIndex);
+        m_colorPageUploadedGlyphCount[pageIndex] = m_atlas->GetColorPageInfo(pageIndex).glyphCount;
     }
     return ok;
 }

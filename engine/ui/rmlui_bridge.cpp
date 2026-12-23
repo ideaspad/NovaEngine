@@ -2300,6 +2300,7 @@ Result<void> UiSystem::RenderContext(UiContextHandle context, render::Graphics2D
         }
     }
     m_impl->renderInterface.BeginContextRender(overrideGraphics2D, ctx->dpr);
+    m_impl->fontEngine.PinUploadedColorPages();
     AttachViewportOrigins(*ctx);
     ctx->rmlContext->Render();
     // Flush any dirty rects added during Render()'s GenerateString calls in-place before draw submission.
@@ -2332,6 +2333,7 @@ void UiSystem::NotifyBatchSubmitted(rhi::SubmissionToken token, bool finalBatch,
         return;
     }
     m_impl->renderInterface.NotifyFrameSubmitted(token, finalBatch, sampledTextures);
+    m_impl->fontEngine.NotifyColorPagesSubmitted(token, finalBatch);
     if (token.IsValid()) {
         m_impl->frameSubmitted = true;
     }
@@ -2348,6 +2350,7 @@ Result<void> UiSystem::RebindDevice(rhi::IDevice* newDevice) noexcept {
     if (!IsInitialized()) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
     }
+    m_impl->fontEngine.NotifyColorPagesSubmitted({}, true);
     const Result<void> renderRes = m_impl->renderInterface.RebindDevice(newDevice);
     if (renderRes.IsErr()) {
         return renderRes;
@@ -2356,6 +2359,7 @@ Result<void> UiSystem::RebindDevice(rhi::IDevice* newDevice) noexcept {
     if (atlasRes.IsErr()) {
         return atlasRes;
     }
+    m_impl->fontEngine.MarkColorPageTexturesDirty();
     m_impl->fontEngine.CheckPageVersions();
     m_impl->fontEngine.InvalidateLayoutCache();
     return Result<void>::Success();
@@ -3607,12 +3611,20 @@ Result<UiTextSelection> UiSystem::MoveTextCaret(UiContextHandle context, UiCaret
                         ctx->editSession.hasPreferredCaretX = true;
                     }
                     const float targetX = ctx->editSession.preferredCaretX;
+                    auto lineMidY = [&](uint32_t lineIdx) noexcept -> float {
+                        for (size_t i = 0u; i < layout.clusters.Size(); ++i) {
+                            const UiTextClusterInfo& c = layout.clusters.Data()[i];
+                            if (c.lineIndex == lineIdx && c.height > 0.0f) {
+                                return c.y + 0.5f * c.height;
+                            }
+                        }
+                        return (static_cast<float>(lineIdx) + 0.5f) * layout.lineHeightPx;
+                    };
                     if (lineDelta < 0) {
                         if (curCaret.lineIndex == 0u) {
                             nextFocus = 0u;
                         } else {
-                            const float targetY =
-                                (static_cast<float>(curCaret.lineIndex - 1u) + 0.5f) * layout.lineHeightPx;
+                            const float targetY = lineMidY(curCaret.lineIndex - 1u);
                             const Result<uint32_t> hit = HitTestLayoutPoint(layout, targetX, targetY);
                             nextFocus = hit.IsOk() ? hit.Value() : 0u;
                         }
@@ -3620,8 +3632,7 @@ Result<UiTextSelection> UiSystem::MoveTextCaret(UiContextHandle context, UiCaret
                         if (curCaret.lineIndex + 1u >= layout.lineCount) {
                             nextFocus = len;
                         } else {
-                            const float targetY =
-                                (static_cast<float>(curCaret.lineIndex + 1u) + 0.5f) * layout.lineHeightPx;
+                            const float targetY = lineMidY(curCaret.lineIndex + 1u);
                             const Result<uint32_t> hit = HitTestLayoutPoint(layout, targetX, targetY);
                             nextFocus = hit.IsOk() ? hit.Value() : len;
                         }
@@ -3887,6 +3898,12 @@ Result<UiCaretGeometry> UiSystem::QueryLayoutCaret(const UiTextParagraphLayout& 
         return Result<UiCaretGeometry>::Failure(MakeUiError(ErrorCode::InvalidArgument, "empty or uninitialized layout", 1));
     }
     const uint32_t clamped = byteOffset > layout.textLengthBytes ? layout.textLengthBytes : byteOffset;
+    if (IsInitialized()) {
+        UiCaretGeometry dwCaret{};
+        if (m_impl->fontEngine.TryQueryDirectWriteCaret(layout, clamped, dwCaret)) {
+            return Result<UiCaretGeometry>::Success(dwCaret);
+        }
+    }
     const bool baseRtl = (layout.resolvedDirection == UiTextDirection::Rtl);
 
     UiCaretGeometry out{};
@@ -3943,18 +3960,49 @@ Result<uint32_t> UiSystem::HitTestLayoutPoint(const UiTextParagraphLayout& layou
     if (layout.clusters.IsEmpty()) {
         return Result<uint32_t>::Success(0u);
     }
-
-    uint32_t targetLine = 0u;
-    if (y > 0.0f) {
-        const int32_t computed = static_cast<int32_t>(floorf(y / layout.lineHeightPx));
-        if (computed >= static_cast<int32_t>(layout.lineCount)) {
-            targetLine = layout.lineCount - 1u;
-        } else if (computed > 0) {
-            targetLine = static_cast<uint32_t>(computed);
+    if (IsInitialized()) {
+        uint32_t dwByteOffset = 0u;
+        if (m_impl->fontEngine.TryHitTestDirectWritePoint(layout, x, y, dwByteOffset)) {
+            return Result<uint32_t>::Success(dwByteOffset);
         }
     }
 
     const size_t n = layout.clusters.Size();
+    uint32_t targetLine = 0u;
+    bool matchedBand = false;
+    uint32_t highestClusterLine = 0u;
+    float highestClusterBottom = 0.0f;
+    for (size_t i = 0u; i < n; ++i) {
+        const UiTextClusterInfo& c = layout.clusters.Data()[i];
+        const float h = c.height > 0.0f ? c.height : layout.lineHeightPx;
+        const float bottom = c.y + h;
+        if (c.lineIndex >= highestClusterLine) {
+            highestClusterLine = c.lineIndex;
+            if (bottom > highestClusterBottom) {
+                highestClusterBottom = bottom;
+            }
+        }
+        if (y >= c.y && y < bottom) {
+            targetLine = c.lineIndex;
+            matchedBand = true;
+            break;
+        }
+    }
+    if (!matchedBand) {
+        if (y <= 0.0f) {
+            targetLine = 0u;
+        } else if (y >= highestClusterBottom && highestClusterLine + 1u < layout.lineCount) {
+            targetLine = layout.lineCount - 1u;
+        } else {
+            const int32_t computed = static_cast<int32_t>(floorf(y / layout.lineHeightPx));
+            if (computed >= static_cast<int32_t>(layout.lineCount)) {
+                targetLine = layout.lineCount - 1u;
+            } else if (computed > 0) {
+                targetLine = static_cast<uint32_t>(computed);
+            }
+        }
+    }
+
     const UiTextClusterInfo* leftmost = nullptr;
     const UiTextClusterInfo* rightmost = nullptr;
     const UiTextClusterInfo* lineBreak = nullptr;
@@ -4010,6 +4058,12 @@ Result<uint32_t> UiSystem::QueryLayoutSelectionRects(const UiTextParagraphLayout
     }
     if (lo >= hi || layout.clusters.IsEmpty()) {
         return Result<uint32_t>::Success(0u);
+    }
+    if (IsInitialized()) {
+        uint32_t dwRectCount = 0u;
+        if (m_impl->fontEngine.TryQueryDirectWriteSelectionRects(layout, lo, hi, outRects, dwRectCount)) {
+            return Result<uint32_t>::Success(dwRectCount);
+        }
     }
 
     const size_t n = layout.clusters.Size();

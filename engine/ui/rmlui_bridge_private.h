@@ -484,17 +484,43 @@ public:
     void CheckPageVersions() noexcept;
     // Uploads pending dirty glyph rects in-place onto existing stable RGBA8 page textures (0 full rebuilds).
     [[nodiscard]] uint32_t SyncDirtyPageTextures() noexcept;
+    void PinUploadedColorPages() noexcept;
+    void NotifyColorPagesSubmitted(rhi::SubmissionToken token, bool finalBatch) noexcept;
+    void MarkColorPageTexturesDirty() noexcept;
     void OnAtlasPageEvicted() noexcept;
     void BumpAllFaceVersions() noexcept;
     [[nodiscard]] Result<UiTextMetrics> MeasureDetailed(StringView utf8, int32_t pixelSize, float scale) noexcept;
     [[nodiscard]] Result<void> QueryParagraphLayout(StringView utf8, const UiTextLayoutRequest& request,
                                                     AllocatorContext allocator,
                                                     UiTextParagraphLayout& outLayout) noexcept;
+    [[nodiscard]] bool TryQueryDirectWriteCaret(const UiTextParagraphLayout& layout, uint32_t byteOffset,
+                                                UiCaretGeometry& outCaret) const noexcept;
+    [[nodiscard]] bool TryHitTestDirectWritePoint(const UiTextParagraphLayout& layout, float x, float y,
+                                                  uint32_t& outByteOffset) const noexcept;
+    [[nodiscard]] bool TryQueryDirectWriteSelectionRects(const UiTextParagraphLayout& layout, uint32_t loByte,
+                                                         uint32_t hiByte, Span<UiRectF> outRects,
+                                                         uint32_t& outCount) const noexcept;
     [[nodiscard]] uint64_t LayoutEpoch() const noexcept { return m_layoutEpoch; }
     void InvalidateLayoutCache() noexcept;
     [[nodiscard]] int32_t PrimaryFontVersion(int32_t pixelSize) const noexcept;
     [[nodiscard]] uint64_t VersionBumpCount() const noexcept { return m_versionBumps; }
     [[nodiscard]] uint64_t GenerateStringCallCount() const noexcept { return m_generateStringCalls; }
+
+#if defined(_WIN32)
+    struct DWriteUnitEntry {
+        uint32_t utf8ByteStart = 0u;
+        uint32_t utf8ByteLength = 0u;
+        uint32_t clusterIndex = 0u;
+    };
+
+    struct DWriteLineEntry {
+        uint32_t utf16Start = 0u;
+        uint32_t utf16Length = 0u;
+        uint32_t newlineLength = 0u;
+        float top = 0.0f;
+        float height = 0.0f;
+    };
+#endif
 
 private:
     struct FaceEntry {
@@ -536,6 +562,12 @@ private:
         String text{};
         Array<UiTextRunInfo> runs{};
         Array<UiTextClusterInfo> clusters{};
+#if defined(_WIN32)
+        void* dwriteLayout = nullptr;
+        uint32_t dwriteUtf16Length = 0u;
+        Array<DWriteUnitEntry> dwriteUnits{};
+        Array<DWriteLineEntry> dwriteLines{};
+#endif
     };
 
     void RefreshFaceMetrics(FaceEntry& face) noexcept;
@@ -549,6 +581,20 @@ private:
     Rml::Texture EnsurePageTexture(Rml::RenderManager& renderManager, uint32_t pageIndex);
     bool UploadPageTextureToRml(uint32_t pageIndex, const Rml::CallbackTextureInterface& texInterface);
     [[nodiscard]] bool SyncSinglePageDirtyRects(uint32_t pageIndex) noexcept;
+    Rml::Texture EnsureColorPageTexture(Rml::RenderManager& renderManager, uint32_t pageIndex);
+    bool UploadColorPageTextureToRml(uint32_t pageIndex, const Rml::CallbackTextureInterface& texInterface);
+    void ReleaseColorPageResources() noexcept;
+#if defined(_WIN32)
+    [[nodiscard]] bool EnsureDirectWriteInitialized() noexcept;
+    void ReleaseDirectWrite() noexcept;
+    static void ReleaseCachedDWriteLayout(CachedParagraphLayout& slot) noexcept;
+    [[nodiscard]] const CachedParagraphLayout* FindMatchingCachedDWriteLayout(
+        const UiTextParagraphLayout& layout) const noexcept;
+    [[nodiscard]] bool TryBuildDirectWriteParagraphLayout(
+        StringView utf8, StringView family, int32_t clampedSize, float effectiveScale, float maxWidth, bool baseRtl,
+        AllocatorContext allocator, UiTextParagraphLayout& outLayout, void*& outDWriteLayout,
+        uint32_t& outUtf16Length, Array<DWriteUnitEntry>& outUnits, Array<DWriteLineEntry>& outLines) noexcept;
+#endif
 
     AllocatorContext m_allocator{};
     DynamicGlyphAtlas* m_atlas = nullptr;
@@ -568,6 +614,17 @@ private:
     FixedArray<uint32_t, kMaxAtlasPagesHardLimit> m_pageUploadedGen{};
     FixedArray<bool, kMaxAtlasPagesHardLimit> m_pageUploaded{};
     FixedArray<bool, kMaxAtlasPagesHardLimit> m_pageTextureDirty{};
+    FixedArray<Rml::CallbackTexture, kMaxColorAtlasPagesHardLimit> m_colorPageTextures{};
+    FixedArray<uint32_t, kMaxColorAtlasPagesHardLimit> m_colorPageUploadedGen{};
+    FixedArray<uint32_t, kMaxColorAtlasPagesHardLimit> m_colorPageUploadedGlyphCount{};
+    FixedArray<bool, kMaxColorAtlasPagesHardLimit> m_colorPageUploaded{};
+    FixedArray<bool, kMaxColorAtlasPagesHardLimit> m_colorPageTextureDirty{};
+    FixedArray<uint32_t, kMaxColorAtlasPagesHardLimit> m_colorPagePinnedGen{};
+#if defined(_WIN32)
+    void* m_dwriteFactory = nullptr;
+    void* m_dwriteCollection = nullptr;
+    void* m_dwriteLoadedModule = nullptr;
+#endif
     uint64_t m_versionBumps = 0u;
     uint64_t m_generateStringCalls = 0u;
 };
