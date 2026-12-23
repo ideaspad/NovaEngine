@@ -23,6 +23,8 @@ inline constexpr u32 kMetalMaxComputeTextureSlots = 31u;
 inline constexpr u32 kMetalMaxComputeSamplerSlots = 16u;
 inline constexpr u32 kMetalMaxComputeBindings = 64u;
 inline constexpr u32 kMetalIndirectArgsAlignment = 4u;
+inline constexpr u32 kMetalThreadgroupMemoryAlignment = 16u;
+inline constexpr u32 kMetalMaxVfxComputeNodes = 16u;
 inline constexpr u32 kMetalDrainMaxGroups = 8u;
 inline constexpr u32 kMetalDrainMaxRingCapacity = 8u;
 
@@ -37,6 +39,7 @@ enum class ComputeContractError : u16 {
     InvalidThreadgroupDimensions,
     ThreadgroupInvocationsExceeded,
     ThreadgroupMemoryExceeded,
+    ThreadgroupMemoryUnaligned,
     DispatchGroupCountExceeded,
     InsideRenderPass,
     OutsideRenderPass,
@@ -52,9 +55,11 @@ enum class ComputeContractError : u16 {
     MissingPriorBarrier,
     MissingComputeToVertexBarrier,
     MissingComputeToIndirectBarrier,
+    ResourceHazard,
     MultiIndirectNotSupported,
     SingleIndirectNotSupported,
     IndirectArgsInvalid,
+    IndirectArgsOverlap,
     IndirectBufferTooSmall,
     IndirectOffsetUnaligned,
     DirectDrawInvalid,
@@ -81,6 +86,7 @@ enum class ComputeContractError : u16 {
         case ComputeContractError::InvalidThreadgroupDimensions: return "InvalidThreadgroupDimensions";
         case ComputeContractError::ThreadgroupInvocationsExceeded: return "ThreadgroupInvocationsExceeded";
         case ComputeContractError::ThreadgroupMemoryExceeded: return "ThreadgroupMemoryExceeded";
+        case ComputeContractError::ThreadgroupMemoryUnaligned: return "ThreadgroupMemoryUnaligned";
         case ComputeContractError::DispatchGroupCountExceeded: return "DispatchGroupCountExceeded";
         case ComputeContractError::InsideRenderPass: return "InsideRenderPass";
         case ComputeContractError::OutsideRenderPass: return "OutsideRenderPass";
@@ -96,9 +102,11 @@ enum class ComputeContractError : u16 {
         case ComputeContractError::MissingPriorBarrier: return "MissingPriorBarrier";
         case ComputeContractError::MissingComputeToVertexBarrier: return "MissingComputeToVertexBarrier";
         case ComputeContractError::MissingComputeToIndirectBarrier: return "MissingComputeToIndirectBarrier";
+        case ComputeContractError::ResourceHazard: return "ResourceHazard";
         case ComputeContractError::MultiIndirectNotSupported: return "MultiIndirectNotSupported";
         case ComputeContractError::SingleIndirectNotSupported: return "SingleIndirectNotSupported";
         case ComputeContractError::IndirectArgsInvalid: return "IndirectArgsInvalid";
+        case ComputeContractError::IndirectArgsOverlap: return "IndirectArgsOverlap";
         case ComputeContractError::IndirectBufferTooSmall: return "IndirectBufferTooSmall";
         case ComputeContractError::IndirectOffsetUnaligned: return "IndirectOffsetUnaligned";
         case ComputeContractError::DirectDrawInvalid: return "DirectDrawInvalid";
@@ -332,6 +340,9 @@ struct MetalComputeDispatchDesc {
     u32 threadgroupsX = 0u;
     u32 threadgroupsY = 1u;
     u32 threadgroupsZ = 1u;
+    // Dynamic threadgroup memory bound via setThreadgroupMemoryLength:atIndex: (16-byte aligned).
+    // Combined static + dynamic threadgroup memory MUST fit within limits.maxThreadgroupMemoryBytes.
+    u32 dynamicThreadgroupMemoryBytes = 0u;
     bool hasRequiredPriorBarrier = true;
     Span<const MetalComputeBufferBinding> bufferBindings{};
 };
@@ -365,6 +376,17 @@ struct MetalComputeDispatchValidation {
     }
     if (!desc.hasRequiredPriorBarrier) {
         result.error = ComputeContractError::MissingPriorBarrier;
+        return result;
+    }
+    if (desc.dynamicThreadgroupMemoryBytes != 0u &&
+        (desc.dynamicThreadgroupMemoryBytes % kMetalThreadgroupMemoryAlignment) != 0u) {
+        result.error = ComputeContractError::ThreadgroupMemoryUnaligned;
+        return result;
+    }
+    const u64 totalThreadgroupMemory =
+        static_cast<u64>(pipeline.threadgroupMemoryBytes) + static_cast<u64>(desc.dynamicThreadgroupMemoryBytes);
+    if (totalThreadgroupMemory > static_cast<u64>(limits.maxThreadgroupMemoryBytes)) {
+        result.error = ComputeContractError::ThreadgroupMemoryExceeded;
         return result;
     }
     if (desc.bufferBindings.Size() > 0u && desc.bufferBindings.Data() == nullptr) {
@@ -768,6 +790,213 @@ struct MetalSingleIndirectDrawDesc {
         return MetalComputeDrawMode::SingleIndexedIndirect;
     }
     return MetalComputeDrawMode::DirectInstanced;
+}
+
+// -----------------------------------------------------------------------------
+// Multi-Node VFX Compute Dispatch & Indirect Argument Buffer Validation
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] constexpr bool ByteRangesOverlap(u64 offsetA, u64 sizeA, u64 offsetB, u64 sizeB) noexcept {
+    if (sizeA == 0u || sizeB == 0u) {
+        return false;
+    }
+    const u64 endA = (offsetA > UINT64_MAX - sizeA) ? UINT64_MAX : (offsetA + sizeA);
+    const u64 endB = (offsetB > UINT64_MAX - sizeB) ? UINT64_MAX : (offsetB + sizeB);
+    return offsetA < endB && offsetB < endA;
+}
+
+[[nodiscard]] constexpr bool ByteRangeContains(u64 outerOffset, u64 outerSize, u64 innerOffset,
+                                               u64 innerSize) noexcept {
+    if (innerSize == 0u || outerSize == 0u || innerOffset < outerOffset) {
+        return false;
+    }
+    if (outerOffset > UINT64_MAX - outerSize || innerOffset > UINT64_MAX - innerSize) {
+        return false;
+    }
+    return (innerOffset + innerSize) <= (outerOffset + outerSize);
+}
+
+struct MetalVfxComputeNodeDesc {
+    u32 nodeId = 0u;
+    MetalComputePipelineDesc pipeline{};
+    MetalComputeDispatchDesc dispatch{};
+    // True when a compute-to-compute memory barrier separates this node from earlier nodes.
+    bool hasInterNodeMemoryBarrierBefore = false;
+    bool emitsDraw = false;
+    MetalComputeDrawMode drawMode = MetalComputeDrawMode::None;
+    MetalDirectInstancedDrawDesc directDraw{};
+    MetalSingleIndirectDrawDesc singleIndirectDraw{};
+};
+
+struct MetalVfxComputeBatchValidation {
+    ComputeContractError error = ComputeContractError::Ok;
+    bool isNoOp = false;
+    u32 nodesValidated = 0u;
+    u32 activeDispatches = 0u;
+    u32 totalThreadgroups = 0u;
+    u32 peakThreadgroupMemoryBytes = 0u;
+    u32 directDrawCount = 0u;
+    u32 singleIndirectDrawCount = 0u;
+    u32 failingNodeIndex = kInvalidIndex32;
+    u32 failingBindingIndex = kInvalidIndex32;
+};
+
+// Validates a multi-node VFX compute graph (emitter simulation, cascade compaction, trail update)
+// within one submission: checks per-node threadgroup memory caps, cross-node RAW/WAW buffer hazards,
+// and non-overlapping 20-byte indirect argument buffer slices across all indirect-drawing nodes.
+[[nodiscard]] inline MetalVfxComputeBatchValidation ValidateMultiNodeVfxComputeBatch(
+    Span<const MetalVfxComputeNodeDesc> nodes, const MetalComputeLimits& limits, u32 activeDeviceEpoch) noexcept {
+    MetalVfxComputeBatchValidation out{};
+    if (nodes.Size() > kMetalMaxVfxComputeNodes) {
+        out.error = ComputeContractError::DispatchGroupCountExceeded;
+        return out;
+    }
+    if (nodes.Size() > 0u && nodes.Data() == nullptr) {
+        out.error = ComputeContractError::InvalidBindingTable;
+        return out;
+    }
+    if (nodes.IsEmpty()) {
+        out.error = ComputeContractError::Ok;
+        out.isNoOp = true;
+        return out;
+    }
+
+    struct TrackedRange {
+        BufferHandle buffer{};
+        u64 offset = 0u;
+        u64 size = 0u;
+    };
+    constexpr u32 kMaxTrackedWrites = 64u;
+    TrackedRange unbarrieredWrites[kMaxTrackedWrites]{};
+    u32 unbarrieredWriteCount = 0u;
+
+    TrackedRange indirectSlices[kMetalMaxVfxComputeNodes]{};
+    u32 indirectSliceCount = 0u;
+
+    for (usize i = 0u; i < nodes.Size(); ++i) {
+        const MetalVfxComputeNodeDesc& node = nodes.Data()[i];
+        if (node.hasInterNodeMemoryBarrierBefore) {
+            unbarrieredWriteCount = 0u;
+        }
+
+        const MetalComputeDispatchValidation dv =
+            ValidateComputeDispatch(node.pipeline, node.dispatch, limits, activeDeviceEpoch);
+        if (dv.error != ComputeContractError::Ok) {
+            out.error = dv.error;
+            out.failingNodeIndex = static_cast<u32>(i);
+            out.failingBindingIndex = dv.failingBindingIndex;
+            return out;
+        }
+
+        // Cross-node RAW & WAW hazard check against writes since the last inter-node memory barrier.
+        for (usize b = 0u; b < node.dispatch.bufferBindings.Size(); ++b) {
+            const MetalComputeBufferBinding& binding = node.dispatch.bufferBindings.Data()[b];
+            for (u32 w = 0u; w < unbarrieredWriteCount; ++w) {
+                if (binding.handle == unbarrieredWrites[w].buffer &&
+                    ByteRangesOverlap(binding.offsetBytes, binding.rangeBytes, unbarrieredWrites[w].offset,
+                                      unbarrieredWrites[w].size)) {
+                    out.error = ComputeContractError::ResourceHazard;
+                    out.failingNodeIndex = static_cast<u32>(i);
+                    out.failingBindingIndex = static_cast<u32>(b);
+                    return out;
+                }
+            }
+        }
+
+        // Record this node's writable ranges for downstream hazard tracking.
+        for (usize b = 0u; b < node.dispatch.bufferBindings.Size(); ++b) {
+            const MetalComputeBufferBinding& binding = node.dispatch.bufferBindings.Data()[b];
+            if (binding.shaderWrites && !dv.isNoOp) {
+                if (unbarrieredWriteCount >= kMaxTrackedWrites) {
+                    out.error = ComputeContractError::InvalidBindingTable;
+                    out.failingNodeIndex = static_cast<u32>(i);
+                    out.failingBindingIndex = static_cast<u32>(b);
+                    return out;
+                }
+                unbarrieredWrites[unbarrieredWriteCount++] = {binding.handle, binding.offsetBytes, binding.rangeBytes};
+            }
+        }
+
+        const u32 nodeTgMem = node.pipeline.threadgroupMemoryBytes + node.dispatch.dynamicThreadgroupMemoryBytes;
+        if (nodeTgMem > out.peakThreadgroupMemoryBytes) {
+            out.peakThreadgroupMemoryBytes = nodeTgMem;
+        }
+        if (!dv.isNoOp) {
+            ++out.activeDispatches;
+            const u64 groups = static_cast<u64>(dv.effectiveGroupsX) * static_cast<u64>(dv.effectiveGroupsY) *
+                               static_cast<u64>(dv.effectiveGroupsZ);
+            if (groups > static_cast<u64>(UINT32_MAX - out.totalThreadgroups)) {
+                out.error = ComputeContractError::DispatchGroupCountExceeded;
+                out.failingNodeIndex = static_cast<u32>(i);
+                return out;
+            }
+            out.totalThreadgroups += static_cast<u32>(groups);
+        }
+
+        if (node.emitsDraw) {
+            if (node.drawMode == MetalComputeDrawMode::DirectInstanced) {
+                const MetalDrawValidationResult drawRes =
+                    ValidateDirectInstancedDraw(node.directDraw, limits, activeDeviceEpoch);
+                if (drawRes.error != ComputeContractError::Ok) {
+                    out.error = drawRes.error;
+                    out.failingNodeIndex = static_cast<u32>(i);
+                    return out;
+                }
+                ++out.directDrawCount;
+            } else if (node.drawMode == MetalComputeDrawMode::SingleIndexedIndirect) {
+                const MetalDrawValidationResult drawRes =
+                    ValidateSingleIndirectDraw(node.singleIndirectDraw, limits, activeDeviceEpoch);
+                if (drawRes.error != ComputeContractError::Ok) {
+                    out.error = drawRes.error;
+                    out.failingNodeIndex = static_cast<u32>(i);
+                    return out;
+                }
+                // Verify non-overlapping 20-byte argument slices when multiple nodes share an indirect buffer.
+                const BufferHandle argBuf = node.singleIndirectDraw.indirectBuffer;
+                const u64 argOff = node.singleIndirectDraw.indirectOffsetBytes;
+                for (u32 s = 0u; s < indirectSliceCount; ++s) {
+                    if (indirectSlices[s].buffer == argBuf &&
+                        ByteRangesOverlap(argOff, sizeof(MetalDrawIndexedIndirectArgs), indirectSlices[s].offset,
+                                          indirectSlices[s].size)) {
+                        out.error = ComputeContractError::IndirectArgsOverlap;
+                        out.failingNodeIndex = static_cast<u32>(i);
+                        return out;
+                    }
+                }
+                // If this node's compute pass wrote to the indirect argument buffer, its written slice
+                // must actually cover the 20-byte indirect draw offset being read.
+                bool boundArgBuffer = false;
+                bool argRangeCovered = false;
+                for (usize b = 0u; b < node.dispatch.bufferBindings.Size(); ++b) {
+                    const MetalComputeBufferBinding& binding = node.dispatch.bufferBindings.Data()[b];
+                    if (binding.shaderWrites && binding.handle == argBuf) {
+                        boundArgBuffer = true;
+                        if (ByteRangeContains(binding.offsetBytes, binding.rangeBytes, argOff,
+                                              sizeof(MetalDrawIndexedIndirectArgs))) {
+                            argRangeCovered = true;
+                            break;
+                        }
+                    }
+                }
+                if (boundArgBuffer && !argRangeCovered) {
+                    out.error = ComputeContractError::IndirectArgsInvalid;
+                    out.failingNodeIndex = static_cast<u32>(i);
+                    return out;
+                }
+                indirectSlices[indirectSliceCount++] = {argBuf, argOff, sizeof(MetalDrawIndexedIndirectArgs)};
+                ++out.singleIndirectDrawCount;
+            } else {
+                out.error = ComputeContractError::DirectDrawInvalid;
+                out.failingNodeIndex = static_cast<u32>(i);
+                return out;
+            }
+        }
+        ++out.nodesValidated;
+    }
+
+    out.error = ComputeContractError::Ok;
+    out.isNoOp = (out.activeDispatches == 0u && out.directDrawCount == 0u && out.singleIndirectDrawCount == 0u);
+    return out;
 }
 
 // -----------------------------------------------------------------------------

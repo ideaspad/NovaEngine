@@ -23,7 +23,7 @@ else()
 endif()
 add_test(NAME nova_ios_burst_host COMMAND nova_ios_burst_host)
 
-foreach(case IN ITEMS text_input package_mount resize_retry hardware_input)
+foreach(case IN ITEMS text_input package_mount resize_retry hardware_input core_text_layout)
     add_executable(nova_ios_${case} ${case}_test.cpp)
     target_compile_features(nova_ios_${case} PRIVATE cxx_std_20)
     target_include_directories(nova_ios_${case} PRIVATE .. "${engine}/foundation" "${engine}/input")

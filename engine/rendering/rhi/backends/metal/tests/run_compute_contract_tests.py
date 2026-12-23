@@ -120,7 +120,13 @@ def main() -> int:
     steps: list[dict[str, object]] = []
 
     # Step 1 & 2: Standalone header compilation checks (CPP_STYLE.md §2.2).
-    for header_name in ("metal_compute_contract.hpp", "metal_compute_draw.hpp", "metal_enhancement_policy.hpp"):
+    for header_name in (
+        "metal_contract.hpp",
+        "metal_compute_contract.hpp",
+        "metal_compute_draw.hpp",
+        "metal_enhancement_policy.hpp",
+        "metal_player_contract.hpp",
+    ):
         stub_cpp = out_dir / f"standalone_{header_name.replace('.hpp', '')}.cpp"
         stub_obj = out_dir / f"standalone_{header_name.replace('.hpp', '')}.obj"
         stub_cpp.write_text(f'#include "{header_name}"\nint StandaloneHeaderOk_{header_name.replace(".hpp", "")}() noexcept {{ return 0; }}\n', encoding="utf-8")
@@ -183,11 +189,19 @@ def main() -> int:
 
     report = {
         "scope": "HOST_CONTRACT_ONLY",
+        "verified_on_windows": [
+            "Standalone C++20 zero-STL compilation (/W4 /WX /EHs-c- /GR-) of metal_contract.hpp, metal_compute_contract.hpp, metal_compute_draw.hpp, metal_enhancement_policy.hpp, and metal_player_contract.hpp",
+            "Single-node & multi-node VFX compute dispatch, cross-node RAW/WAW hazard rejection, threadgroup memory cap & 16-byte alignment validation (Apple3=16KiB, Apple4+=32KiB, live-queried enforcement)",
+            "Direct instanced & single indexed indirect argument buffer validation (20-byte layout, disjoint multi-node slices, compute write coverage, multi-indirect rejection)",
+            "Classic Baseline & Enhanced Compute Metal Player auto-mount (Auto/CpuOnly/ForceGpu), mount ordering, and bounded 3-attempt device-lost recovery without catalog remount",
+            "N03-M07 deterministic compaction + drain-latch async receipt state machine and N03-M08 enhancement gating policies",
+        ],
         "mac_handoff_required": True,
         "mac_handoff_items": [
+            "Objective-C++ compilation of metal_device.mm and shells/ios/core_text.mm under Xcode 27 Apple Clang (-fobjc-arc -fno-exceptions -fno-rtti)",
             "Real MSL 2.4 compute kernel compilation via Xcode 27 xcrun metal/metallib",
-            "Physical iOS/iPadOS 15.0+ Apple3+ GPU compute dispatch, sentinel readback, direct & single indirect draw pixel verification",
-            "Physical iOS Memoryless / TextureArray / MSAA resolve / Argument Buffers GPU validation & timing/memory profiling",
+            "Physical iOS/iPadOS 15.0+ Apple3+ GPU compute dispatch, sentinel readback, direct & single indirect draw pixel verification, and CoreText real-device BiDi/emoji rendering",
+            "Physical iOS Memoryless / TextureArray / MSAA resolve / Argument Buffers GPU validation, Metal Player signed IPA auto-mount/recovery, & timing/memory profiling",
         ],
         "output_dir": str(out_dir),
         "vcvars64": str(vcvars) if vcvars else "PATH",

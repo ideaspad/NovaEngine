@@ -56,6 +56,8 @@ Result<void> MetalDevice::ConfigureComputeDraw(const ShaderModuleDesc& kernel, c
     NSError* error = nil;
     id<MTLComputePipelineState> compute = [impl.device newComputePipelineStateWithFunction:cs error:&error];
     if (!compute || compute.maxTotalThreadsPerThreadgroup < metal::kGroupSize ||
+        impl.session.caps.probe.maxThreadgroupMemoryLength.origin != metal::ValueOrigin::LiveQueried ||
+        impl.session.caps.probe.maxThreadgroupMemoryLength.value == 0u ||
         compute.staticThreadgroupMemoryLength > impl.session.caps.probe.maxThreadgroupMemoryLength.value) {
         impl.diagnostics->lastError = error.code;
         return MakeError(ErrorCode::UnsupportedPlatform, "Metal compute pipeline");

@@ -1,6 +1,7 @@
 #include "../metal_compute_contract.hpp"
 #include "../metal_compute_draw.hpp"
 #include "../metal_enhancement_policy.hpp"
+#include "../metal_player_contract.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -148,6 +149,30 @@ void TestLiveComputeDraw() {
     EXPECT(run(indirect) == ComputeContractError::StaleDeviceEpoch && !groups);
     draw.arguments = MakeTestBuffer(3, 1);
     EXPECT(run(indirect) == ComputeContractError::Ok && groups == 2u);
+
+    // Threadgroup memory cap & alignment checks in CheckDraw (Apple3=16 KiB, Apple4+=32 KiB).
+    EXPECT(CheckDraw(indirect, 3, draw, instances, args, 64, 16384u, groups, 0u) == ComputeContractError::Ok &&
+           groups == 2u);
+    EXPECT(CheckDraw(indirect, 3, draw, instances, args, 64, 16384u, groups, 16u) ==
+           ComputeContractError::ThreadgroupMemoryExceeded && !groups);
+    EXPECT(CheckDraw(indirect, 3, draw, instances, args, 64, 1024u, groups, 24u) ==
+           ComputeContractError::ThreadgroupMemoryUnaligned && !groups);
+    EXPECT(CheckDraw(indirect, 3, draw, instances, args, 64, 1024u, groups, 15360u) == ComputeContractError::Ok &&
+           groups == 2u);
+
+    const auto apple7Probe = MakeAppleFamilyReferenceProbe(AppleGpuFamily::Apple7, 17u, 0u);
+    const auto apple7Indirect = ComputeDrawCaps(apple7Probe, true);
+    EXPECT(CheckDraw(apple7Indirect, 3, draw, instances, args, 1024, 32768u, groups, 0u) == ComputeContractError::Ok &&
+           groups == 2u);
+    EXPECT(CheckDraw(apple7Indirect, 3, draw, instances, args, 1024, 32768u, groups, 16u) ==
+           ComputeContractError::ThreadgroupMemoryExceeded && !groups);
+
+    // Unqueried / QueryFailed maxThreadgroupMemoryLength MUST NOT pass silently.
+    DeviceProbe unqueriedTgProbe = apple7Probe;
+    unqueriedTgProbe.maxThreadgroupMemoryLength = {0u, ValueOrigin::QueryFailed};
+    const auto unqueriedTgCaps = ComputeDrawCaps(unqueriedTgProbe, true);
+    EXPECT(CheckDraw(unqueriedTgCaps, 3, draw, instances, args, 1024, 0u, groups, 0u) ==
+           ComputeContractError::MissingComputeFeature && !groups);
 }
 
 [[nodiscard]] MetalComputePipelineDesc MakeValidComputePipeline(u32 epoch,
@@ -165,6 +190,321 @@ void TestLiveComputeDraw() {
     pso.requiredBufferSlotMask = (1u << 0u) | (1u << 1u);
     pso.mapping = map;
     return pso;
+}
+
+// =============================================================================
+// Multi-Node VFX Compute Dispatch, Threadgroup Memory Cap & Indirect Args Suite
+// =============================================================================
+void TestMultiNodeVfxComputeAndIndirectArgs() noexcept {
+    printf("[MULTI-NODE VFX] Running multi-node compute graph, hazard, threadgroup-mem, and indirect args checks...\n");
+
+    const u32 epoch = 5u;
+    const MetalComputeLimits apple3 = MakeApple3ComputeLimits(/*enableSingleIndirect=*/true);
+    const MetalComputeLimits apple7 = MakeApple4PlusComputeLimits(/*enableSingleIndirect=*/true);
+    const MetalBindingRemap map2[2] = {{0u, 0u, 0u, 1u, 0u}, {0u, 1u, 0u, 1u, 1u}};
+
+    // 1. Normal 3-node VFX compute graph sharing one indirect argument buffer at disjoint 20-byte slices:
+    //    Node 0: Emitter simulation writes stateBufA + cascadeBuf
+    //    Node 1: (after barrier) Cascade compaction reads cascadeBuf, writes stateBufB & sharedArgBuf[0..20)
+    //            -> SingleIndexedIndirect draw at offset 0
+    //    Node 2: Trail ribbon update writes stateBufC & sharedArgBuf[32..52)
+    //            -> SingleIndexedIndirect draw at offset 32 (disjoint from [0..20)!)
+    const BufferHandle stateBufA = MakeTestBuffer(epoch, 10u);
+    const BufferHandle cascadeBuf = MakeTestBuffer(epoch, 11u);
+    const BufferHandle stateBufB = MakeTestBuffer(epoch, 12u);
+    const BufferHandle stateBufC = MakeTestBuffer(epoch, 13u);
+    const BufferHandle sharedArgBuf = MakeTestBuffer(epoch, 14u);
+
+    MetalComputePipelineDesc pso0 = MakeValidComputePipeline(epoch, {map2, 2u});
+    pso0.pipelineId = 0x5001u;
+    pso0.writableBufferSlotMask = (1u << 0u) | (1u << 1u);
+    pso0.threadgroupMemoryBytes = 4096u;
+
+    MetalComputePipelineDesc pso1 = MakeValidComputePipeline(epoch, {map2, 2u});
+    pso1.pipelineId = 0x5002u;
+    pso1.writableBufferSlotMask = (1u << 1u);
+    pso1.threadgroupMemoryBytes = 8192u;
+
+    MetalComputePipelineDesc pso2 = MakeValidComputePipeline(epoch, {map2, 2u});
+    pso2.pipelineId = 0x5003u;
+    pso2.writableBufferSlotMask = (1u << 0u) | (1u << 1u);
+    pso2.threadgroupMemoryBytes = 16384u;
+
+    const MetalComputeBufferBinding n0Binds[2] = {
+        {0u, stateBufA, BufferUsage::Storage, 0u, 2048u, 4096u, 32u, 32u, true},
+        {1u, cascadeBuf, BufferUsage::Storage, 0u, 1024u, 1024u, 16u, 16u, true},
+    };
+    const MetalComputeBufferBinding n1Binds[2] = {
+        {0u, cascadeBuf, BufferUsage::Storage, 0u, 1024u, 1024u, 16u, 16u, false},
+        {1u, sharedArgBuf, BufferUsage::Storage | BufferUsage::Indirect, 0u, 20u, 128u, 20u, 20u, true},
+    };
+    const MetalComputeBufferBinding n2Binds[2] = {
+        {0u, stateBufC, BufferUsage::Storage, 0u, 4096u, 4096u, 32u, 32u, true},
+        {1u, sharedArgBuf, BufferUsage::Storage | BufferUsage::Indirect, 32u, 20u, 128u, 20u, 20u, true},
+    };
+
+    MetalVfxComputeNodeDesc nodes[3]{};
+    nodes[0].nodeId = 100u;
+    nodes[0].pipeline = pso0;
+    nodes[0].dispatch.deviceEpoch = epoch;
+    nodes[0].dispatch.useItemCount1D = true;
+    nodes[0].dispatch.itemCount = 65u;
+    nodes[0].dispatch.dynamicThreadgroupMemoryBytes = 1024u;
+    nodes[0].dispatch.bufferBindings = {n0Binds, 2u};
+    nodes[0].emitsDraw = true;
+    nodes[0].drawMode = MetalComputeDrawMode::DirectInstanced;
+    nodes[0].directDraw = {epoch, true, 6u, 65u, 65u, 0u, 0, 0u, stateBufA, BufferUsage::Storage, 0u, 2048u, 4096u, true};
+
+    nodes[1].nodeId = 101u;
+    nodes[1].hasInterNodeMemoryBarrierBefore = true;
+    nodes[1].pipeline = pso1;
+    nodes[1].dispatch.deviceEpoch = epoch;
+    nodes[1].dispatch.useItemCount1D = true;
+    nodes[1].dispatch.itemCount = 128u;
+    nodes[1].dispatch.dynamicThreadgroupMemoryBytes = 2048u;
+    nodes[1].dispatch.bufferBindings = {n1Binds, 2u};
+    nodes[1].emitsDraw = true;
+    nodes[1].drawMode = MetalComputeDrawMode::SingleIndexedIndirect;
+    nodes[1].singleIndirectDraw.direct = {epoch, true, 6u, 128u, 64u, 0u, 0, 0u, stateBufB, BufferUsage::Storage,
+                                          0u, 4096u, 4096u, true};
+    nodes[1].singleIndirectDraw.indirectBuffer = sharedArgBuf;
+    nodes[1].singleIndirectDraw.indirectBufferUsage = BufferUsage::Storage | BufferUsage::Indirect;
+    nodes[1].singleIndirectDraw.indirectOffsetBytes = 0u;
+    nodes[1].singleIndirectDraw.indirectBufferTotalBytes = 128u;
+    nodes[1].singleIndirectDraw.drawCount = 1u;
+    nodes[1].singleIndirectDraw.visibleCapacity = 128u;
+    nodes[1].singleIndirectDraw.args = {6u, 64u, 0u, 0, 0u};
+    nodes[1].singleIndirectDraw.hasComputeWriteToIndirectReadBarrier = true;
+
+    nodes[2].nodeId = 102u;
+    nodes[2].hasInterNodeMemoryBarrierBefore = false; // Disjoint buffers & disjoint indirect slice [32..52)
+    nodes[2].pipeline = pso2;
+    nodes[2].dispatch.deviceEpoch = epoch;
+    nodes[2].dispatch.useItemCount1D = true;
+    nodes[2].dispatch.itemCount = 64u;
+    nodes[2].dispatch.dynamicThreadgroupMemoryBytes = 16384u; // 16384 + 16384 == 32768 exact Apple7 cap!
+    nodes[2].dispatch.bufferBindings = {n2Binds, 2u};
+    nodes[2].emitsDraw = true;
+    nodes[2].drawMode = MetalComputeDrawMode::SingleIndexedIndirect;
+    nodes[2].singleIndirectDraw.direct = {epoch, true, 6u, 64u, 32u, 0u, 0, 0u, stateBufC, BufferUsage::Storage,
+                                          0u, 4096u, 4096u, true};
+    nodes[2].singleIndirectDraw.indirectBuffer = sharedArgBuf;
+    nodes[2].singleIndirectDraw.indirectBufferUsage = BufferUsage::Storage | BufferUsage::Indirect;
+    nodes[2].singleIndirectDraw.indirectOffsetBytes = 32u;
+    nodes[2].singleIndirectDraw.indirectBufferTotalBytes = 128u;
+    nodes[2].singleIndirectDraw.drawCount = 1u;
+    nodes[2].singleIndirectDraw.visibleCapacity = 64u;
+    nodes[2].singleIndirectDraw.args = {6u, 32u, 0u, 0, 0u};
+    nodes[2].singleIndirectDraw.hasComputeWriteToIndirectReadBarrier = true;
+
+    const MetalVfxComputeBatchValidation okBatch = ValidateMultiNodeVfxComputeBatch({nodes, 3u}, apple7, epoch);
+    EXPECT(okBatch.error == ComputeContractError::Ok);
+    EXPECT(!okBatch.isNoOp);
+    EXPECT(okBatch.nodesValidated == 3u && okBatch.activeDispatches == 3u);
+    EXPECT(okBatch.totalThreadgroups == 5u); // 2 + 2 + 1
+    EXPECT(okBatch.peakThreadgroupMemoryBytes == 32768u);
+    EXPECT(okBatch.directDrawCount == 1u && okBatch.singleIndirectDrawCount == 2u);
+
+    // 2. Same 3-node batch rejected on Apple3 (node 2 static+dynamic=32768 > Apple3 16384 cap!).
+    const MetalVfxComputeBatchValidation a3CapFail = ValidateMultiNodeVfxComputeBatch({nodes, 3u}, apple3, epoch);
+    EXPECT(a3CapFail.error == ComputeContractError::ThreadgroupMemoryExceeded && a3CapFail.failingNodeIndex == 2u);
+
+    // 3. Unaligned dynamic threadgroup memory (24 B not 16-byte aligned) rejected cleanly.
+    nodes[2].dispatch.dynamicThreadgroupMemoryBytes = 24u;
+    const MetalVfxComputeBatchValidation unalignedTg = ValidateMultiNodeVfxComputeBatch({nodes, 3u}, apple7, epoch);
+    EXPECT(unalignedTg.error == ComputeContractError::ThreadgroupMemoryUnaligned && unalignedTg.failingNodeIndex == 2u);
+    nodes[2].dispatch.dynamicThreadgroupMemoryBytes = 16384u;
+
+    // 4. Missing inter-node memory barrier between Node 0 (writes cascadeBuf) and Node 1 (reads cascadeBuf) -> ResourceHazard!
+    nodes[1].hasInterNodeMemoryBarrierBefore = false;
+    const MetalVfxComputeBatchValidation rawHazard = ValidateMultiNodeVfxComputeBatch({nodes, 3u}, apple7, epoch);
+    EXPECT(rawHazard.error == ComputeContractError::ResourceHazard && rawHazard.failingNodeIndex == 1u &&
+           rawHazard.failingBindingIndex == 0u);
+    nodes[1].hasInterNodeMemoryBarrierBefore = true;
+
+    // 5. Overlapping indirect argument slices on sharedArgBuf (Node 1 uses [0..20), Node 2 tries [16..36)) -> IndirectArgsOverlap!
+    const MetalComputeBufferBinding overlapBinds[2] = {
+        {0u, stateBufC, BufferUsage::Storage, 0u, 4096u, 4096u, 32u, 32u, true},
+        {1u, sharedArgBuf, BufferUsage::Storage | BufferUsage::Indirect, 16u, 20u, 128u, 20u, 20u, true},
+    };
+    nodes[2].hasInterNodeMemoryBarrierBefore = true; // Even with a barrier, overlapping indirect slices in same render pass conflict!
+    nodes[2].dispatch.bufferBindings = {overlapBinds, 2u};
+    nodes[2].singleIndirectDraw.indirectOffsetBytes = 16u;
+    const MetalVfxComputeBatchValidation indOverlap = ValidateMultiNodeVfxComputeBatch({nodes, 3u}, apple7, epoch);
+    EXPECT(indOverlap.error == ComputeContractError::IndirectArgsOverlap && indOverlap.failingNodeIndex == 2u);
+
+    // 6. Mismatched compute write range vs indirect draw offset (compute wrote [32..52), draw reads [64..84)) -> IndirectArgsInvalid!
+    nodes[2].dispatch.bufferBindings = {n2Binds, 2u};
+    nodes[2].singleIndirectDraw.indirectOffsetBytes = 64u;
+    const MetalVfxComputeBatchValidation indMismatch = ValidateMultiNodeVfxComputeBatch({nodes, 3u}, apple7, epoch);
+    EXPECT(indMismatch.error == ComputeContractError::IndirectArgsInvalid && indMismatch.failingNodeIndex == 2u);
+
+    // 7. Empty batch -> no-op Ok; > kMetalMaxVfxComputeNodes -> rejected.
+    const MetalVfxComputeBatchValidation emptyBatch = ValidateMultiNodeVfxComputeBatch({}, apple7, epoch);
+    EXPECT(emptyBatch.error == ComputeContractError::Ok && emptyBatch.isNoOp);
+    MetalVfxComputeNodeDesc tooMany[kMetalMaxVfxComputeNodes + 1u]{};
+    EXPECT(ValidateMultiNodeVfxComputeBatch({tooMany, kMetalMaxVfxComputeNodes + 1u}, apple7, epoch).error ==
+           ComputeContractError::DispatchGroupCountExceeded);
+}
+
+// =============================================================================
+// Metal Player Auto-Mount & Recovery Parity (Classic + Enhanced Paths)
+// =============================================================================
+void TestMetalPlayerAutoMountAndRecoveryParity() noexcept {
+    printf("[PLAYER PARITY] Running Classic & Enhanced auto-mount, Auto/CpuOnly/ForceGpu, and recovery checks...\n");
+
+    const DeviceProbe apple7 = MakeAppleFamilyReferenceProbe(AppleGpuFamily::Apple7, 17u, 4u);
+    const DeviceProbe apple3 = MakeAppleFamilyReferenceProbe(AppleGpuFamily::Apple3, 15u, 0u);
+    const DeviceProbe apple2 = MakeAppleFamilyReferenceProbe(AppleGpuFamily::Apple2, 15u, 0u);
+
+    const MetalNvshBundleMetadata validBundle{
+        true, 2u, 3u, kMetalPlayerMinIosEncoded, kMetalPlayerMinMslEncoded, false, true, true, 64u, 4096u,
+    };
+
+    // 1. Classic Baseline path: Auto & CpuOnly succeed with compute OFF; ForceGpu rejected without Boot!
+    {
+        MetalPlayerManifestDesc classic{};
+        classic.manifestSigned = true;
+        classic.buildIdMatches = true;
+        classic.backendIsMetal = true;
+        classic.profile = MetalPresentationProfile::ClassicBaseline;
+        classic.vfxMode = MetalVfxExecutionMode::Auto;
+
+        MetalPlayerMountSession session{};
+        EXPECT(session.MountInitial(classic, apple7, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(session.Stage() == MetalMountStage::Ready && session.BootNotified() && session.CanAcceptInput());
+        EXPECT(!session.IsGpuComputeActive() && !session.IsGpuIndirectActive() &&
+               !session.Session().caps.effectiveCompute && session.CatalogMountCount() == 1u);
+        // Duplicate mount on active session rejected.
+        EXPECT(session.MountInitial(classic, apple7, 1u, {}) == MetalPlayerParityError::DuplicateMountRejected);
+
+        // Classic + ForceGpu MUST fail cleanly without Boot or catalog mount.
+        classic.vfxMode = MetalVfxExecutionMode::ForceGpu;
+        MetalPlayerMountSession forcedClassic{};
+        EXPECT(forcedClassic.MountInitial(classic, apple7, 1u, {}) ==
+               MetalPlayerParityError::ComputeRequiredButUnavailable);
+        EXPECT(!forcedClassic.BootNotified() && forcedClassic.CatalogMountCount() == 0u &&
+               forcedClassic.Stage() == MetalMountStage::Failed);
+    }
+
+    // 2. Enhanced Compute path: Auto (direct + indirect), CpuOnly, ForceGpu, PSO degradation, tampered bundle rejection.
+    {
+        MetalPlayerManifestDesc enhanced{};
+        enhanced.manifestSigned = true;
+        enhanced.buildIdMatches = true;
+        enhanced.backendIsMetal = true;
+        enhanced.profile = MetalPresentationProfile::EnhancedCompute;
+        enhanced.vfxMode = MetalVfxExecutionMode::Auto;
+        enhanced.allowIndirectDraw = true;
+        enhanced.computeBundle = validBundle;
+
+        // Auto on Apple7 with valid bundle -> GPU compute + single indirect active.
+        MetalPlayerMountSession sAuto{};
+        EXPECT(sAuto.MountInitial(enhanced, apple7, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(sAuto.IsGpuComputeActive() && sAuto.IsGpuIndirectActive() && !sAuto.DegradedToCpu());
+        EXPECT(sAuto.BootNotified() && sAuto.CatalogMountCount() == 1u);
+
+        // Auto on Apple3 when PSO static threadgroup memory (20 KiB) exceeds Apple3 (16 KiB) -> clean CPU fallback!
+        MetalPlayerManifestDesc heavyPso = enhanced;
+        heavyPso.computeBundle.psoStaticThreadgroupMemoryBytes = 20480u;
+        MetalPlayerMountSession sDegrade{};
+        EXPECT(sDegrade.MountInitial(heavyPso, apple3, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(!sDegrade.IsGpuComputeActive() && sDegrade.DegradedToCpu() && sDegrade.BootNotified());
+
+        // Same heavy PSO under ForceGpu -> rejected cleanly!
+        heavyPso.vfxMode = MetalVfxExecutionMode::ForceGpu;
+        MetalPlayerMountSession sForceFail{};
+        EXPECT(sForceFail.MountInitial(heavyPso, apple3, 1u, {}) ==
+               MetalPlayerParityError::ComputeRequiredButUnavailable);
+        EXPECT(!sForceFail.BootNotified() && sForceFail.CatalogMountCount() == 0u);
+
+        // Auto with Simulator library or bad digest -> ALWAYS rejected (never silently fallback on tampered bundle!).
+        MetalPlayerManifestDesc simBundle = enhanced;
+        simBundle.computeBundle.isSimulatorTarget = true;
+        MetalPlayerMountSession sSim{};
+        EXPECT(sSim.MountInitial(simBundle, apple7, 1u, {}) == MetalPlayerParityError::EnhancedBundleInvalid);
+        EXPECT(!sSim.BootNotified());
+
+        // CpuOnly on Enhanced profile -> bypasses GPU compute cleanly even without bundle!
+        MetalPlayerManifestDesc cpuOnly = enhanced;
+        cpuOnly.vfxMode = MetalVfxExecutionMode::CpuOnly;
+        cpuOnly.computeBundle = {};
+        MetalPlayerMountSession sCpu{};
+        EXPECT(sCpu.MountInitial(cpuOnly, apple7, 1u, {}) == MetalPlayerParityError::Ok);
+        EXPECT(!sCpu.IsGpuComputeActive() && !sCpu.DegradedToCpu() && sCpu.BootNotified());
+
+        // Apple2 rejected at device admission stage before presentation or catalog mount.
+        MetalPlayerMountSession sApple2{};
+        EXPECT(sApple2.MountInitial(enhanced, apple2, 1u, {}) == MetalPlayerParityError::DeviceAdmissionFailed);
+        EXPECT(!sApple2.BootNotified() && sApple2.CatalogMountCount() == 0u);
+    }
+
+    // 3. Mount failure ordering & clean retry (presentation bind fail -> catalog fail -> fresh retry succeeds).
+    {
+        MetalPlayerManifestDesc enhanced{};
+        enhanced.manifestSigned = true;
+        enhanced.buildIdMatches = true;
+        enhanced.backendIsMetal = true;
+        enhanced.profile = MetalPresentationProfile::EnhancedCompute;
+        enhanced.vfxMode = MetalVfxExecutionMode::ForceGpu;
+        enhanced.allowIndirectDraw = true;
+        enhanced.requireIndirectDraw = true;
+        enhanced.computeBundle = validBundle;
+
+        MetalPlayerMountSession s{};
+        EXPECT(s.MountInitial(enhanced, apple7, 1u, {false, true, true}) ==
+               MetalPlayerParityError::PresentationBindFailed);
+        EXPECT(!s.BootNotified() && s.CatalogMountCount() == 0u);
+
+        s.ResetAfterFailedMount();
+        EXPECT(s.MountInitial(enhanced, apple7, 1u, {true, false, true}) ==
+               MetalPlayerParityError::CatalogRegistrationFailed);
+        EXPECT(!s.BootNotified() && s.CatalogMountCount() == 0u && !s.IsPresentationBound());
+
+        s.ResetAfterFailedMount();
+        EXPECT(s.MountInitial(enhanced, apple7, 1u, {true, true, true}) == MetalPlayerParityError::Ok);
+        EXPECT(s.BootNotified() && s.CatalogMountCount() == 1u && s.IsGpuComputeActive() && s.IsGpuIndirectActive());
+
+        // 4. Device-lost & bounded 3-attempt recovery parity (no catalog remount, tick parity, epoch guard).
+        s.OnDeviceLost(/*lostSimTick=*/420u);
+        EXPECT(s.Stage() == MetalMountStage::Lost && !s.CanAcceptInput() && !s.IsPresentationBound() &&
+               !s.IsGpuComputeActive() && s.CatalogMountCount() == 1u);
+        EXPECT(s.ValidateRuntimeEpoch(1u) == MetalPlayerParityError::RebindBeforeDeviceReady);
+
+        // Attempt 1 fails: stale epoch 1 rejected.
+        EXPECT(s.AttemptRecovery(apple7, 1u, {true, true, true}, 420u) ==
+               MetalPlayerParityError::StaleEpochAfterRecovery);
+        EXPECT(s.RecoveryAttempts() == 1u && !s.CanAcceptInput());
+
+        // Attempt 2 fails: simulation tick drift (421 != 420) rejected!
+        EXPECT(s.AttemptRecovery(apple7, 2u, {true, true, true}, 421u) == MetalPlayerParityError::RecoveryTickDrift);
+        EXPECT(s.RecoveryAttempts() == 2u && !s.CanAcceptInput());
+
+        // Attempt 3 succeeds on epoch 3 with matching simTick 420; catalogMountCount remains 1!
+        EXPECT(s.AttemptRecovery(apple7, 3u, {true, true, true}, 420u) == MetalPlayerParityError::Ok);
+        EXPECT(s.Stage() == MetalMountStage::Recovering && !s.CanAcceptInput() && s.CatalogMountCount() == 1u &&
+               s.IsGpuComputeActive() && s.IsGpuIndirectActive());
+
+        // Wrong epoch first-visible-frame rejected; matching epoch 3 unlocks input & resets attempt budget!
+        EXPECT(s.OnFirstVisibleFrame(2u) == MetalPlayerParityError::StaleEpochAfterRecovery);
+        EXPECT(s.OnFirstVisibleFrame(3u) == MetalPlayerParityError::Ok);
+        EXPECT(s.Stage() == MetalMountStage::Ready && s.CanAcceptInput() && s.RecoveryAttempts() == 0u &&
+               s.SuccessfulRecoveries() == 1u && s.ActiveEpoch() == 3u);
+        EXPECT(s.ValidateRuntimeEpoch(1u) == MetalPlayerParityError::StaleEpochAfterRecovery);
+        EXPECT(s.ValidateRuntimeEpoch(3u) == MetalPlayerParityError::Ok);
+
+        // 5. Exhaustion check: 3 failed recovery attempts -> 4th returns RecoveryAttemptsExhausted (no backend switch).
+        s.OnDeviceLost(/*lostSimTick=*/500u);
+        EXPECT(s.AttemptRecovery(apple2, 4u, {true, true, true}, 500u) ==
+               MetalPlayerParityError::DeviceAdmissionFailed);
+        EXPECT(s.AttemptRecovery(apple2, 5u, {true, true, true}, 500u) ==
+               MetalPlayerParityError::DeviceAdmissionFailed);
+        EXPECT(s.AttemptRecovery(apple2, 6u, {true, true, true}, 500u) ==
+               MetalPlayerParityError::DeviceAdmissionFailed);
+        EXPECT(s.AttemptRecovery(apple7, 7u, {true, true, true}, 500u) ==
+               MetalPlayerParityError::RecoveryAttemptsExhausted);
+        EXPECT(s.Stage() == MetalMountStage::Failed && !s.CanAcceptInput() && s.CatalogMountCount() == 1u);
+    }
 }
 
 // =============================================================================
@@ -1109,6 +1449,8 @@ int main() {
     printf("========================================================================\n");
 
     TestLiveComputeDraw();
+    TestMultiNodeVfxComputeAndIndirectArgs();
+    TestMetalPlayerAutoMountAndRecoveryParity();
     TestDimension1Normal();
     TestDimension2Boundary();
     TestDimension3Failure();

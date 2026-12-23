@@ -37,9 +37,13 @@ struct ComputeDraw {
 [[nodiscard]] inline ComputeContractError CheckDraw(const CapabilityState& caps, u32 epoch, const ComputeDraw& draw,
                                                    const NormalizedBufferDesc& instances,
                                                    const NormalizedBufferDesc& arguments, u32 maxPsoThreads,
-                                                   u32 staticBytes, u32& groups) noexcept {
+                                                   u32 staticBytes, u32& groups, u32 dynamicBytes = 0u) noexcept {
     groups = 0;
     if (!caps.ready || !caps.effectiveCompute || !caps.effectiveStorageBuffer) {
+        return ComputeContractError::MissingComputeFeature;
+    }
+    if (caps.probe.maxThreadgroupMemoryLength.origin != ValueOrigin::LiveQueried ||
+        caps.probe.maxThreadgroupMemoryLength.value == 0u) {
         return ComputeContractError::MissingComputeFeature;
     }
     if (draw.indirect && !caps.effectiveDrawIndexedIndirect) {
@@ -66,10 +70,15 @@ struct ComputeDraw {
         return ComputeContractError::BufferRangeOutOfBounds;
     }
     const auto& negotiated = caps.effectiveCaps.limits;
-    MetalComputeLimits limits = MakeApple3ComputeLimits(caps.effectiveDrawIndexedIndirect);
+    const bool apple4Plus = static_cast<u8>(caps.probe.highestAppleFamily) >= static_cast<u8>(AppleGpuFamily::Apple4);
+    MetalComputeLimits limits = apple4Plus ? MakeApple4PlusComputeLimits(caps.effectiveDrawIndexedIndirect)
+                                           : MakeApple3ComputeLimits(caps.effectiveDrawIndexedIndirect);
     limits.maxStorageBufferBindingSize = negotiated.maxStorageBufferBindingSize;
-    limits.maxThreadsPerThreadgroupX = negotiated.maxComputeWorkgroupSizeX;
-    limits.maxThreadgroupMemoryBytes = caps.probe.maxThreadgroupMemoryLength.value;
+    limits.maxThreadsPerThreadgroupX = MinU32(limits.maxThreadsPerThreadgroupX, negotiated.maxComputeWorkgroupSizeX);
+    limits.maxTotalThreadsPerThreadgroup =
+        MinU32(limits.maxTotalThreadsPerThreadgroup, negotiated.maxComputeWorkgroupSizeX);
+    limits.maxThreadgroupMemoryBytes =
+        MinU32(limits.maxThreadgroupMemoryBytes, caps.probe.maxThreadgroupMemoryLength.value);
     limits.minStorageBufferOffsetAlignment = negotiated.minStorageBufferOffsetAlignment;
     const MetalBindingRemap slots[] = {{0, 0, 0, 1, 0}, {0, 1, 0, 1, 1}, {0, 2, 0, 1, 2}};
     MetalComputePipelineDesc pipeline{};
@@ -88,6 +97,7 @@ struct ComputeDraw {
     MetalComputeDispatchDesc dispatch{};
     dispatch.deviceEpoch = epoch;
     dispatch.useItemCount1D = true;
+    dispatch.dynamicThreadgroupMemoryBytes = dynamicBytes;
     // Trail lanes share one point ring and stride over the preflighted instance
     // range. Extra groups would duplicate stores and race on the indirect args.
     dispatch.itemCount = capacity ? kGroupSize : draw.count;
