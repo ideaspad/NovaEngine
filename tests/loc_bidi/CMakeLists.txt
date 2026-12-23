@@ -42,6 +42,7 @@ target_include_directories(nova_loc_bidi_foundation PUBLIC ${NOVA_FOUNDATION_DIR
 nova_loc_bidi_configure_cxx(nova_loc_bidi_foundation)
 
 add_library(nova_loc_bidi_localization STATIC
+    ${NOVA_LOC_DIR}/complex_text.cpp
     ${NOVA_LOC_DIR}/locale_id.cpp
     ${NOVA_LOC_DIR}/message_format.cpp
     ${NOVA_LOC_DIR}/string_table.cpp

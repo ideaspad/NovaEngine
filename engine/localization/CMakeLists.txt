@@ -14,6 +14,7 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 
 add_library(nova_localization STATIC
+    ${CMAKE_CURRENT_LIST_DIR}/complex_text.cpp
     ${CMAKE_CURRENT_LIST_DIR}/locale_id.cpp
     ${CMAKE_CURRENT_LIST_DIR}/message_format.cpp
     ${CMAKE_CURRENT_LIST_DIR}/string_table.cpp

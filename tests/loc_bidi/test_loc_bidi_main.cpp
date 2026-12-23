@@ -1789,6 +1789,215 @@ void Case04HotSwitch100RoundsStress(AllocatorContext allocator, DigestRecorder& 
     }
 }
 
+// ===========================================================================
+// CASE-05: C13 Complex-Text Layout Contract (UTF-8/16, Graphemes, BiDi,
+//          Multi-line Wrapping, Caret/Selection Geometry & OOM Hardening)
+// ===========================================================================
+struct LocBidiFailingAllocator final : IAllocator {
+    HeapAllocator heap;
+    uint32_t remainingAllowed = 0;
+
+    uint64_t InstanceId() const noexcept override { return heap.InstanceId(); }
+    void* Allocate(size_t bytes, size_t alignment) noexcept override {
+        if (remainingAllowed == 0) {
+            return nullptr;
+        }
+        --remainingAllowed;
+        return heap.Allocate(bytes, alignment);
+    }
+    bool Deallocate(void* ptr, size_t bytes, size_t alignment) noexcept override {
+        return heap.Deallocate(ptr, bytes, alignment);
+    }
+};
+
+void Case05ComplexTextLayoutContract(AllocatorContext allocator, DigestRecorder& digest) {
+    // 1. UTF-8 <-> UTF-16 offset round-trips across ASCII, combining marks, CJK, and surrogate pairs.
+    {
+        // "e\u0301" (3B, 2u16) + "中" (3B, 1u16) + "🚀" (4B, 2u16) + "👨‍👩‍👧‍👦" (25B, 11u16)
+        const StringView s(
+            "e\xCC\x81\xE4\xB8\xAD\xF0\x9F\x9A\x80"
+            "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6");
+        LOC_CHECK(s.Size() == 35);
+        const uint32_t u16Len = LOC_GET(MeasureUtf16Length(s));
+        LOC_CHECK(u16Len == 16);
+        digest.RecordU64(StringView("u16_len"), u16Len);
+
+        const uint32_t bOffsets[] = {0, 1, 3, 6, 10, 35};
+        const uint32_t uOffsets[] = {0, 1, 2, 3, 5, 16};
+        for (size_t i = 0; i < 6; ++i) {
+            LOC_CHECK(LOC_GET(Utf8ByteOffsetToUtf16Offset(s, bOffsets[i])) == uOffsets[i]);
+            LOC_CHECK(LOC_GET(Utf16OffsetToUtf8ByteOffset(s, uOffsets[i])) == bOffsets[i]);
+        }
+        // Reject mid-surrogate and mid-UTF-8 offsets.
+        LOC_ERR(Utf16OffsetToUtf8ByteOffset(s, 4), ErrorCode::InvalidArgument);  // middle of 🚀
+        LOC_ERR(Utf16OffsetToUtf8ByteOffset(s, 6), ErrorCode::InvalidArgument);  // middle of 👨
+        LOC_ERR(Utf8ByteOffsetToUtf16Offset(s, 7), ErrorCode::InvalidArgument);  // inside 🚀
+        LOC_ERR(Utf8ByteOffsetToUtf16Offset(s, 36), ErrorCode::InvalidArgument); // past end
+
+        // Segment into 4 grapheme clusters (combining mark + CJK + emoji + 7-cp ZWJ family).
+        Array<GraphemeClusterSpan> clusters(allocator);
+        LOC_OK(nova::i18n::SegmentGraphemeClusters(s, clusters));
+        LOC_CHECK(clusters.Size() == 4);
+        if (clusters.Size() == 4) {
+            LOC_CHECK(clusters[0].HasFlag(ClusterFlags::HasCombiningMarks) && clusters[0].combiningMarkCount == 1);
+            LOC_CHECK(clusters[1].script == ScriptRunKind::Cjk && !clusters[1].IsColorEmoji());
+            LOC_CHECK(clusters[2].IsColorEmoji() && clusters[2].HasFlag(ClusterFlags::SurrogatePair));
+            LOC_CHECK(clusters[3].IsColorEmoji() && clusters[3].HasFlag(ClusterFlags::HasZwj) &&
+                      clusters[3].codePointCount == 7 && clusters[3].utf16Length == 11);
+            digest.RecordU64(StringView("zwj_u16_len"), clusters[3].utf16Length);
+        }
+    }
+
+    // 2. Regional indicators, VS15/VS16, CRLF, and line-break scanner.
+    {
+        const StringView flagsAndCrLf(
+            "\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xAF\xF0\x9F\x87\xB5"
+            "\xE2\x9D\xA4\xEF\xB8\x8F\xE2\x9D\xA4\xEF\xB8\x8E\r\nHi");
+        Array<GraphemeClusterSpan> clusters(allocator);
+        LOC_OK(nova::i18n::SegmentGraphemeClusters(flagsAndCrLf, clusters));
+        // 🇺🇸, 🇯🇵, ❤️, ❤︎, \r\n, H, i -> 7 clusters
+        LOC_CHECK(clusters.Size() == 7);
+        if (clusters.Size() == 7) {
+            LOC_CHECK(clusters[0].HasFlag(ClusterFlags::RegionalIndicator) && clusters[0].IsColorEmoji());
+            LOC_CHECK(clusters[1].HasFlag(ClusterFlags::RegionalIndicator) && clusters[1].IsColorEmoji());
+            LOC_CHECK(clusters[2].IsColorEmoji() && clusters[2].HasFlag(ClusterFlags::HasVariationSelector));
+            LOC_CHECK(!clusters[3].IsColorEmoji() && clusters[3].HasFlag(ClusterFlags::HasVariationSelector));
+            LOC_CHECK(clusters[4].IsLineBreak() && clusters[4].byteLength == 2);
+            digest.RecordU64(StringView("flag_crlf_clusters"), clusters.Size());
+        }
+    }
+
+    // 3. Mixed LTR/RTL BiDi runs with BiDi isolates (LRI/PDI), logical<->visual bijection,
+    //    caret navigation, hit-testing, multi-line wrapping & selection rects.
+    {
+        const StringView bidiParagraph(
+            "\xD8\xA7\xD9\x84\xD9\x86\xD9\x82\xD8\xA7\xD8\xB7 " // النقاط
+            "\xE2\x81\xA6Nova 2026\xE2\x81\xA9 "                // LRI Nova 2026 PDI
+            "\xD8\xB4\xD9\x84\xD9\x88\xD9\x85\n"                // شلوم + \n
+            "Hi \xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x92\xBB");
+        ParagraphLayoutOptions opts{};
+        opts.baseDirection = TextDirection::Auto;
+        opts.maxWidth = 140.0f;
+        opts.lineHeight = 22.0f;
+        opts.defaultClusterAdvance = 10.0f;
+        opts.wideClusterAdvance = 16.0f;
+        opts.spaceAdvance = 6.0f;
+
+        auto layout = LOC_GET(LayoutParagraph(allocator, bidiParagraph, opts));
+        LOC_CHECK(!layout.certified);
+        LOC_CHECK(layout.resolvedDirection == TextDirection::Rtl);
+        LOC_CHECK(layout.LineCount() >= 2);
+        LOC_CHECK(layout.VisualRunCount() >= 4);
+
+        // Verify strict 1-to-1 logical <-> visual bijection across every cluster.
+        const uint32_t n = layout.ClusterCount();
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t vis = layout.LogicalToVisualCluster(i);
+            LOC_CHECK(vis < n);
+            LOC_CHECK(layout.VisualToLogicalCluster(vis) == i);
+        }
+        digest.RecordU64(StringView("bidi_clusters"), n);
+        digest.RecordU64(StringView("bidi_lines"), layout.LineCount());
+        digest.RecordU64(StringView("bidi_runs"), layout.VisualRunCount());
+
+        // Verify color emoji flag propagates onto the VisualRun containing 👩🏽‍💻.
+        bool sawEmojiRun = false;
+        bool sawRtlRun = false;
+        bool sawLtrRun = false;
+        for (size_t r = 0; r < layout.visualRuns.Size(); ++r) {
+            const VisualRun& run = layout.visualRuns[r];
+            if (run.hasColorEmoji) sawEmojiRun = true;
+            if (run.IsRtl()) sawRtlRun = true;
+            else sawLtrRun = true;
+            LOC_CHECK(run.logicalClusterCount > 0);
+            LOC_CHECK(run.byteOffset + run.byteLength <= bidiParagraph.Size());
+        }
+        LOC_CHECK(sawEmojiRun && sawRtlRun && sawLtrRun);
+
+        // Selection clamping inside multi-byte UTF-8 and inside ZWJ emoji snaps safely.
+        const uint32_t emojiStart = layout.clusters[n - 1u].byteOffset;
+        const SelectionRange midEmoji{1, emojiStart + 5u}; // byte 1 is inside 2-byte Arabic letter, +5 inside ZWJ emoji
+        const SelectionRange clamped = layout.ClampSelection(midEmoji);
+        LOC_CHECK(clamped.anchorByteOffset == 0);
+        LOC_CHECK(clamped.focusByteOffset == emojiStart);
+
+        // ComputeSelectionRects spans lines and mixed BiDi runs cleanly.
+        Array<SelectionRect> rects(allocator);
+        LOC_OK(layout.ComputeSelectionRects(SelectionRange{0, static_cast<uint32_t>(bidiParagraph.Size())}, rects));
+        LOC_CHECK(rects.Size() >= 2);
+        digest.RecordU64(StringView("sel_rect_count"), rects.Size());
+
+        // Caret logical sweep forward & backward across entire paragraph.
+        CaretPosition c = layout.ResolveCaret(0);
+        for (uint32_t i = 0; i < n; ++i) {
+            const CaretPosition next = layout.MoveCaretLogical(c, +1);
+            LOC_CHECK(next.clusterIndex == c.clusterIndex + 1u);
+            LOC_CHECK(next.byteOffset > c.byteOffset);
+            c = next;
+        }
+        LOC_CHECK(c.byteOffset == bidiParagraph.Size());
+        for (uint32_t i = 0; i < n; ++i) {
+            const CaretPosition prev = layout.MoveCaretLogical(c, -1);
+            LOC_CHECK(prev.clusterIndex + 1u == c.clusterIndex);
+            c = prev;
+        }
+        LOC_CHECK(c.byteOffset == 0);
+
+        // Hit-test every cluster center and verify it resolves to that cluster's start or end.
+        for (uint32_t i = 0; i < n; ++i) {
+            const GraphemeClusterSpan& cl = layout.clusters[i];
+            if (cl.advance <= 0.0f || cl.IsLineBreak()) {
+                continue;
+            }
+            const ParagraphLine& ln = layout.lines[cl.lineIndex];
+            const float cx = cl.VisualMinX() + 0.25f * cl.advance;
+            const float cy = ln.y + 0.5f * ln.height;
+            const CaretPosition hit = layout.HitTestPoint(cx, cy);
+            LOC_CHECK(hit.lineIndex == cl.lineIndex);
+            LOC_CHECK(hit.byteOffset == cl.byteOffset || hit.byteOffset == cl.ByteEnd());
+        }
+    }
+
+    // 4. Exhaustive OOM allocator-failure sweep under ASan/UBSan: 0 leaks, clean OutOfMemory.
+    {
+        const StringView oomInput(
+            "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 Hi \xE4\xB8\xAD\xE6\x96\x87 "
+            "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x92\xBB\r\nEnd");
+        ParagraphLayoutOptions opts{};
+        opts.maxWidth = 60.0f;
+        bool reachedSuccess = false;
+        uint32_t oomCount = 0;
+        for (uint32_t budget = 0; budget < 64u; ++budget) {
+            LocBidiFailingAllocator failAlloc;
+            failAlloc.remainingAllowed = budget;
+            {
+                const AllocatorContext ctx = MakeAllocatorContext(failAlloc);
+                auto layoutRes = LayoutParagraph(ctx, oomInput, opts);
+                if (layoutRes.IsErr()) {
+                    LOC_CHECK(layoutRes.Code() == ErrorCode::OutOfMemory);
+                    ++oomCount;
+                } else {
+                    Array<SelectionRect> rects(ctx);
+                    auto selRes = layoutRes.Value().ComputeSelectionRects(
+                        SelectionRange{0, static_cast<uint32_t>(oomInput.Size())}, rects);
+                    if (selRes.IsErr()) {
+                        LOC_CHECK(selRes.Code() == ErrorCode::OutOfMemory);
+                        ++oomCount;
+                    } else {
+                        reachedSuccess = true;
+                    }
+                }
+            }
+            LOC_CHECK(failAlloc.heap.ActiveCount() == 0 && failAlloc.heap.ActiveBytes() == 0);
+            if (reachedSuccess) {
+                break;
+            }
+        }
+        LOC_CHECK(reachedSuccess && oomCount >= 3);
+        digest.RecordU64(StringView("oom_sweep_passed"), reachedSuccess ? 1u : 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1798,6 +2007,7 @@ int main() {
     RunCase("CASE-02", "cjk_rtl_bidi_combining_fallback", &Case02CjkRtlBidiCombiningFallback);
     RunCase("CASE-03", "missing_key_dev_vs_shipping", &Case03MissingKeyDevVsShipping);
     RunCase("CASE-04", "hot_switch_100_rounds_stress", &Case04HotSwitch100RoundsStress);
+    RunCase("CASE-05", "c13_complex_text_layout_contract", &Case05ComplexTextLayoutContract);
 
     char globalSha[65]{};
     uint64_t globalFnv = 0;

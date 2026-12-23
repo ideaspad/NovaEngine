@@ -432,15 +432,15 @@ def build_and_run_target(
 
     runner.require(
         summary is not None
-        and summary["cases"] == 4
+        and summary["cases"] == 5
         and summary["failures"] == 0
         and summary["failed_cases"] == 0
         and "NOVA_LOC_BIDI_TESTS PASS" in stdout,
         f"{name} summary valid: {summary}",
     )
     runner.require(
-        len(cases) == 4 and all(c["status"] == "PASS" and c["leaks"] == 0 for c in cases.values()),
-        f"{name} all 4 cases PASS with 0 leaks",
+        len(cases) == 5 and all(c["status"] == "PASS" and c["leaks"] == 0 for c in cases.values()),
+        f"{name} all 5 cases PASS with 0 leaks",
     )
     runner.require(digest is not None and digest["records"] > 0, f"{name} digest emitted: {digest}")
     # Ensure ASan/UBSan produced zero sanitizer diagnostics on stderr

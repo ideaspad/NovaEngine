@@ -1167,6 +1167,7 @@ void TestLoc04(AllocatorContext allocator) {
 #include "index_cases.hpp"
 #include "transaction_cases.hpp"
 #include "cost_cases.hpp"
+#include "complex_text_cases.hpp"
 } // namespace
 
 int main() {
@@ -1181,7 +1182,7 @@ int main() {
             TestLang01, TestLang02, TestLang02ArgumentErrors, TestLang02PatternErrors, TestLang03,
             TestLoc01, TestLoc02, TestLoc03, TestLoc04,
             [](AllocatorContext) { TestC13Graph(); }, TestC13Index, TestTransactions,
-            [](AllocatorContext) { TestLocaleCosts(); },
+            [](AllocatorContext) { TestLocaleCosts(); }, TestC13ComplexText,
         };
         for (Test test : cases) {
             test(allocator);

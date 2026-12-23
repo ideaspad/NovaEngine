@@ -52,6 +52,10 @@ int main() {
         if (!formatted || formatted.Value().View() != nova::StringView("Hi")) {
             return 11;
         }
+        auto layout = nova::i18n::LayoutParagraph(allocator, "Hi \xE4\xB8\xAD\xE6\x96\x87");
+        if (!layout || layout.Value().certified || layout.Value().ClusterCount() != 5) {
+            return 13;
+        }
     }
     if (heap.ActiveCount() != 0 || heap.ActiveBytes() != 0) {
         return 12;

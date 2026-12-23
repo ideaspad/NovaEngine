@@ -21,9 +21,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FLAGS = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-fno-rtti"]
 TARGETS = ("nova_localization_tests", "nova_localization_purity_probe")
-HEADERS = ("localization.hpp", "locale_id.hpp", "message_format.hpp", "string_table.hpp", "localization_server.hpp")
+HEADERS = ("localization.hpp", "complex_text.hpp", "locale_id.hpp", "message_format.hpp", "string_table.hpp",
+           "localization_server.hpp")
 EXPECTED_GROUP_LINES = [f"{gid} ok" for gid in ("LANG-01", "LANG-02", "LANG-03", "LOC-01", "LOC-02", "LOC-03", "LOC-04",
-                                               "C13-graph", "C13-index", "C13-transactions", "C13-cost")]
+                                               "C13-graph", "C13-index", "C13-transactions", "C13-cost",
+                                               "C13-complex-text")]
 IMPORTS_SCRIPT = """const fs=require('fs');
 const mod=new WebAssembly.Module(fs.readFileSync(process.argv[1]));
 console.log(JSON.stringify(WebAssembly.Module.imports(mod)))"""
