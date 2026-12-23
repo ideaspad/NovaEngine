@@ -814,6 +814,217 @@ void TestGroup5Rel04ReleaseChecklistGate() noexcept {
           "REL-04 present Mock SDK blocked");
 }
 
+void TestGroup6SdkCompatibilityAndConsumerManifest() noexcept {
+    // 1. Strict zero-STL SemVer parsing & comparison
+    SemVer parsed{};
+    Check(ParseSemVer("0.1.0", parsed) && parsed.major == 0u && parsed.minor == 1u && parsed.patch == 0u,
+          "C25 ParseSemVer 0.1.0");
+    Check(ParseSemVer("1.12.34", parsed) && parsed.major == 1u && parsed.minor == 12u && parsed.patch == 34u,
+          "C25 ParseSemVer 1.12.34");
+    Check(!ParseSemVer("0.0.0", parsed), "C25 reject 0.0.0 SemVer");
+    Check(!ParseSemVer("01.2.3", parsed), "C25 reject leading zero SemVer");
+    Check(!ParseSemVer("1.2", parsed), "C25 reject short SemVer");
+    Check(!ParseSemVer("1.2.3.4", parsed), "C25 reject 4-part SemVer");
+    Check(!ParseSemVer("1.2.3-rc1", parsed), "C25 reject non-numeric suffix");
+    Check(!ParseSemVer("4294967296.0.0", parsed), "C25 reject uint32 overflow");
+    Check(CompareSemVer(SemVer{1, 2, 0}, SemVer{1, 2, 3}) < 0, "C25 CompareSemVer patch ordering");
+    Check(CompareSemVer(SemVer{1, 3, 0}, SemVer{1, 2, 9}) > 0, "C25 CompareSemVer minor ordering");
+    Check(CompareSemVer(SemVer{2, 0, 0}, SemVer{2, 0, 0}) == 0, "C25 CompareSemVer equal");
+
+    // 2. Release channel parsing & names
+    Check(ParseSdkReleaseChannel("stable") == SdkReleaseChannel::Stable, "C25 parse stable channel");
+    Check(ParseSdkReleaseChannel("lts") == SdkReleaseChannel::Lts, "C25 parse lts channel");
+    Check(ParseSdkReleaseChannel("rc") == SdkReleaseChannel::Candidate, "C25 parse rc alias");
+    Check(ParseSdkReleaseChannel("preview") == SdkReleaseChannel::Preview, "C25 parse preview channel");
+    Check(ParseSdkReleaseChannel("deprecated") == SdkReleaseChannel::Deprecated, "C25 parse deprecated channel");
+    Check(ParseSdkReleaseChannel("nightly-unknown") == SdkReleaseChannel::Unknown, "C25 unknown channel");
+    Check(strcmp(CompatibilityClassificationName(CompatibilityClassification::Compatible), "Compatible") == 0 &&
+              strcmp(CompatibilityClassificationName(CompatibilityClassification::MigrationRequired), "MigrationRequired") == 0 &&
+              strcmp(CompatibilityClassificationName(CompatibilityClassification::BreakingUpgrade), "BreakingUpgrade") == 0 &&
+              strcmp(CompatibilityClassificationName(CompatibilityClassification::UnsupportedChannel), "UnsupportedChannel") == 0,
+          "C25 compatibility classification names exact");
+
+    // 3. SDK compatibility negotiation across all 4 classifications
+    SdkCompatibilityPolicy policy{};
+    policy.sdkVersion = SemVer{1, 2, 5};
+    policy.minSupportedEngineVersion = SemVer{1, 1, 0};
+    policy.abiEpoch = 2;
+    policy.minSupportedAbiEpoch = 2;
+    policy.schemaVersion = 3;
+    policy.minSupportedSchemaVersion = 2;
+    policy.minSupportedRuntimeVersion = 4;
+    policy.channel = SdkReleaseChannel::Stable;
+    policy.allowedChannelMask = kSdkChannelStable | kSdkChannelLts;
+    policy.requireMigrationOnMinorJump = true;
+
+    // 3a. Compatible: same major/minor, older patch, matching ABI/schema, allowed channel
+    ConsumerSdkRequest compatReq{};
+    compatReq.targetSdkVersion = SemVer{1, 2, 1};
+    compatReq.engineVersion = SemVer{1, 2, 0};
+    compatReq.abiEpoch = 2;
+    compatReq.schemaVersion = 3;
+    compatReq.runtimeVersion = 4;
+    compatReq.channel = SdkReleaseChannel::Stable;
+    const SdkCompatibilityResult rCompat = NegotiateSdkCompatibility(policy, compatReq);
+    Check(rCompat.classification == CompatibilityClassification::Compatible && rCompat.canLoadWithoutMigration &&
+              !rCompat.requiresMigration && rCompat.flags == kCompatFlagNone,
+          "C25 same major/minor patch-compatible request -> Compatible");
+
+    // 3b. MigrationRequired: minor version jump within same major
+    ConsumerSdkRequest minorReq = compatReq;
+    minorReq.targetSdkVersion = SemVer{1, 1, 0};
+    const SdkCompatibilityResult rMinor = NegotiateSdkCompatibility(policy, minorReq);
+    Check(rMinor.classification == CompatibilityClassification::MigrationRequired && !rMinor.canLoadWithoutMigration &&
+              rMinor.requiresMigration && (rMinor.flags & kCompatFlagMinorMigrationNeeded) != 0u,
+          "C25 older minor SDK target -> MigrationRequired");
+
+    // 3c. MigrationRequired: older still-supported schema version
+    ConsumerSdkRequest oldSchemaReq = compatReq;
+    oldSchemaReq.schemaVersion = 2;
+    const SdkCompatibilityResult rSchemaMig = NegotiateSdkCompatibility(policy, oldSchemaReq);
+    Check(rSchemaMig.classification == CompatibilityClassification::MigrationRequired &&
+              (rSchemaMig.flags & kCompatFlagSchemaMigrationNeeded) != 0u,
+          "C25 older supported schema version -> MigrationRequired");
+
+    // 3d. BreakingUpgrade: major mismatch, consumer newer than SDK, ABI epoch mismatch, runtime/engine too old, schema out of range
+    ConsumerSdkRequest majorReq = compatReq;
+    majorReq.targetSdkVersion = SemVer{2, 0, 0};
+    const SdkCompatibilityResult rMajor = NegotiateSdkCompatibility(policy, majorReq);
+    Check(rMajor.classification == CompatibilityClassification::BreakingUpgrade &&
+              (rMajor.flags & kCompatFlagMajorMismatch) != 0u,
+          "C25 major mismatch -> BreakingUpgrade");
+
+    ConsumerSdkRequest newerReq = compatReq;
+    newerReq.targetSdkVersion = SemVer{1, 3, 0};
+    const SdkCompatibilityResult rNewer = NegotiateSdkCompatibility(policy, newerReq);
+    Check(rNewer.classification == CompatibilityClassification::BreakingUpgrade &&
+              (rNewer.flags & kCompatFlagConsumerNewerThanSdk) != 0u,
+          "C25 consumer newer than SDK -> BreakingUpgrade");
+
+    ConsumerSdkRequest badAbiReq = compatReq;
+    badAbiReq.abiEpoch = 1;
+    const SdkCompatibilityResult rBadAbi = NegotiateSdkCompatibility(policy, badAbiReq);
+    Check(rBadAbi.classification == CompatibilityClassification::BreakingUpgrade &&
+              (rBadAbi.flags & kCompatFlagAbiEpochMismatch) != 0u,
+          "C25 ABI epoch mismatch -> BreakingUpgrade");
+
+    ConsumerSdkRequest oldEngineReq = compatReq;
+    oldEngineReq.engineVersion = SemVer{1, 0, 9};
+    oldEngineReq.runtimeVersion = 2;
+    const SdkCompatibilityResult rOldEngine = NegotiateSdkCompatibility(policy, oldEngineReq);
+    Check(rOldEngine.classification == CompatibilityClassification::BreakingUpgrade &&
+              (rOldEngine.flags & kCompatFlagEngineTooOld) != 0u &&
+              (rOldEngine.flags & kCompatFlagRuntimeTooOld) != 0u,
+          "C25 engine & runtime below minimum -> BreakingUpgrade");
+
+    ConsumerSdkRequest badSchemaReq = compatReq;
+    badSchemaReq.schemaVersion = 1;
+    const SdkCompatibilityResult rBadSchema = NegotiateSdkCompatibility(policy, badSchemaReq);
+    Check(rBadSchema.classification == CompatibilityClassification::BreakingUpgrade &&
+              (rBadSchema.flags & kCompatFlagSchemaEpochMismatch) != 0u,
+          "C25 schema below minSupported -> BreakingUpgrade");
+
+    // 3e. UnsupportedChannel: preview disallowed by policy & deprecated channel
+    ConsumerSdkRequest previewReq = compatReq;
+    previewReq.channel = SdkReleaseChannel::Preview;
+    const SdkCompatibilityResult rPreview = NegotiateSdkCompatibility(policy, previewReq);
+    Check(rPreview.classification == CompatibilityClassification::UnsupportedChannel &&
+              (rPreview.flags & kCompatFlagUnsupportedChannel) != 0u,
+          "C25 preview channel disallowed -> UnsupportedChannel");
+
+    ConsumerSdkRequest depReq = compatReq;
+    depReq.channel = SdkReleaseChannel::Deprecated;
+    const SdkCompatibilityResult rDep = NegotiateSdkCompatibility(policy, depReq);
+    Check(rDep.classification == CompatibilityClassification::UnsupportedChannel &&
+              (rDep.flags & kCompatFlagChannelDeprecated) != 0u,
+          "C25 deprecated channel -> UnsupportedChannel");
+
+    // 4. PlatformTarget::OHOS = 5 placeholder remains untouched and explicitly unsupported
+    static_assert(static_cast<uint8_t>(PlatformTarget::OHOS) == 5u, "OHOS wire ID must remain 5");
+    Check(PlatformTargetToSdkBit(PlatformTarget::OHOS) == kSdkPlatformNone &&
+              PlatformTargetToSdkBit(PlatformTarget::MinigameWx) == kSdkPlatformNone &&
+              PlatformTargetToSdkBit(PlatformTarget::MinigameTt) == kSdkPlatformNone &&
+              PlatformTargetToSdkBit(PlatformTarget::Web) == kSdkPlatformWeb &&
+              PlatformTargetToSdkBit(PlatformTarget::Windows) == kSdkPlatformWindows &&
+              PlatformTargetToSdkBit(PlatformTarget::Android) == kSdkPlatformAndroid &&
+              PlatformTargetToSdkBit(PlatformTarget::IOS) == kSdkPlatformIOS,
+          "C25 retired OHOS/minigame map to 0 while formal four platforms map cleanly");
+
+    // 5. External consumer package manifest verification
+    ConsumerManifestRequirements reqs{};
+    reqs.installedSdkVersion = SemVer{0, 1, 0};
+    reqs.sdkAbiEpoch = 1;
+    reqs.minSupportedSchemaVersion = 1;
+    reqs.maxSupportedSchemaVersion = 1;
+    reqs.allowedChannelMask = kSdkChannelDefaultAllowed;
+    reqs.requiredPlatformMask = kSdkPlatformWeb | kSdkPlatformWindows;
+    reqs.supportedPlatformMask = kSdkPlatformFormalFourMask | kSdkPlatformHeadless;
+
+    ExternalConsumerManifest validManifest{};
+    validManifest.packageId = "com.partner.starfall";
+    validManifest.consumerVersion = "1.0.0";
+    validManifest.supportedSdkRange = SemVerRange{SemVer{0, 1, 0}, SemVer{0, 2, 0}, true};
+    validManifest.abiEpoch = 1;
+    validManifest.schemaVersion = 1;
+    validManifest.channel = SdkReleaseChannel::Stable;
+    validManifest.declaredPlatformMask = kSdkPlatformFormalFourMask;
+    validManifest.primaryTarget = PlatformTarget::Web;
+    validManifest.contentDigest = MakeDigest(kLogicDigestA);
+    validManifest.publicHeadersDigest = MakeDigest(kShellDigest);
+    validManifest.templatesDigest = MakeDigest(kDerivedDigest);
+    validManifest.requireHeaderAndTemplateDigests = true;
+
+    const ConsumerManifestVerificationResult vOk = VerifyExternalConsumerManifest(validManifest, reqs);
+    Check(vOk.valid && vOk.primaryError == ConsumerManifestError::None && vOk.errorFlags == kConsumerErrNone,
+          "C25 valid external consumer manifest accepted");
+
+    // 5a. Out-of-range SDK version rejected
+    ExternalConsumerManifest outOfRange = validManifest;
+    outOfRange.supportedSdkRange = SemVerRange{SemVer{0, 2, 0}, SemVer{0, 3, 0}, true};
+    const ConsumerManifestVerificationResult vRange = VerifyExternalConsumerManifest(outOfRange, reqs);
+    Check(!vRange.valid && vRange.primaryError == ConsumerManifestError::SdkVersionOutOfRange,
+          "C25 external consumer manifest SDK range mismatch rejected");
+
+    // 5b. Retired PlatformTarget::OHOS rejected
+    ExternalConsumerManifest ohosManifest = validManifest;
+    ohosManifest.primaryTarget = PlatformTarget::OHOS;
+    const ConsumerManifestVerificationResult vOhos = VerifyExternalConsumerManifest(ohosManifest, reqs);
+    Check(!vOhos.valid && vOhos.primaryError == ConsumerManifestError::UnsupportedPlatformRequested,
+          "C25 external consumer manifest targeting retired OHOS rejected");
+
+    // 5c. Missing required platform target (missing Windows) rejected with exact missing mask
+    ExternalConsumerManifest missingWin = validManifest;
+    missingWin.declaredPlatformMask = kSdkPlatformWeb;
+    const ConsumerManifestVerificationResult vMissingWin = VerifyExternalConsumerManifest(missingWin, reqs);
+    Check(!vMissingWin.valid && vMissingWin.primaryError == ConsumerManifestError::MissingRequiredPlatforms &&
+              vMissingWin.missingPlatformMask == kSdkPlatformWindows,
+          "C25 external consumer manifest missing required platform reports missingPlatformMask");
+
+    // 5d. Missing content digest and missing header/template digests rejected
+    ExternalConsumerManifest noDigest = validManifest;
+    noDigest.contentDigest = Digest32{};
+    const ConsumerManifestVerificationResult vNoDigest = VerifyExternalConsumerManifest(noDigest, reqs);
+    Check(!vNoDigest.valid && vNoDigest.primaryError == ConsumerManifestError::MissingContentDigest,
+          "C25 external consumer manifest missing contentDigest rejected");
+
+    ExternalConsumerManifest noHdrDigest = validManifest;
+    noHdrDigest.publicHeadersDigest = Digest32{};
+    noHdrDigest.templatesDigest = Digest32{};
+    const ConsumerManifestVerificationResult vNoHdr = VerifyExternalConsumerManifest(noHdrDigest, reqs);
+    Check(!vNoHdr.valid && (vNoHdr.errorFlags & kConsumerErrMissingHeaderDigest) != 0u &&
+              (vNoHdr.errorFlags & kConsumerErrMissingTemplateDigest) != 0u,
+          "C25 external consumer manifest missing header/template digests rejected");
+
+    // 5e. Traversal packageId & ABI mismatch rejected
+    ExternalConsumerManifest badId = validManifest;
+    badId.packageId = "../escape";
+    badId.abiEpoch = 99;
+    const ConsumerManifestVerificationResult vBadId = VerifyExternalConsumerManifest(badId, reqs);
+    Check(!vBadId.valid && vBadId.primaryError == ConsumerManifestError::InvalidPackageId &&
+              (vBadId.errorFlags & kConsumerErrAbiEpochMismatch) != 0u,
+          "C25 external consumer manifest invalid packageId & ABI mismatch rejected");
+}
+
 } // namespace
 
 int main() {
@@ -823,9 +1034,10 @@ int main() {
     TestGroup3Rel02PairedCommitAndRecovery();
     TestGroup4Rel03PlatformExtensionIsolation();
     TestGroup5Rel04ReleaseChecklistGate();
+    TestGroup6SdkCompatibilityAndConsumerManifest();
 
     const size_t leaks = allocator.ActiveCount() + allocator.ActiveBytes();
-    printf("NOVA_PACKAGING_TESTS tag=%s groups=5 checks=%d failures=%d leaks=%zu\n",
+    printf("NOVA_PACKAGING_TESTS tag=%s groups=6 checks=%d failures=%d leaks=%zu\n",
            PackagingVersionTag(), g_checks, g_failures, leaks);
     return (g_failures == 0 && leaks == 0) ? 0 : 1;
 }

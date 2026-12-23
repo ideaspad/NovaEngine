@@ -408,7 +408,7 @@ def main() -> None:
             )
 
             if target == "nova_packaging_tests":
-                require(re.search(r"NOVA_PACKAGING_TESTS tag=nova_packaging/0\.4-rel groups=5 checks=\d+ failures=0 leaks=0", text) is not None,
+                require(re.search(r"NOVA_PACKAGING_TESTS tag=nova_packaging/0\.4-rel groups=6 checks=\d+ failures=0 leaks=0", text) is not None,
                         f"{abi} runtime test output mismatch: {text}")
             else:
                 require(re.search(r"NOVA_PACKAGING_PURITY tag=nova_packaging/0\.4-rel sha8=[0-9a-f]{8} ios_verdict=uncertified leaks=0 ok", text) is not None,
@@ -416,6 +416,7 @@ def main() -> None:
 
     # ---- 4. Python unit tests ----
     run("python_unit_tests", sys.executable, "-B", "-m", "unittest", str(BUILDER / "test_project_builder.py"), "-v", cwd=ROOT)
+    run("python_sdk_pack_tests", sys.executable, "-B", "-m", "unittest", str(BUILDER / "test_sdk_pack.py"), "-v", cwd=ROOT)
 
     # ---- 5. End-to-end CLI verification (PKG-01..04, EXPORT-01..08, REL-04) ----
     sample_proj = write_sample_project(out / "sample_project")

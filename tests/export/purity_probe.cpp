@@ -33,6 +33,16 @@ int main() {
         return 2;
     }
 
+    SdkCompatibilityPolicy sdkPolicy{};
+    sdkPolicy.sdkVersion = SemVer{0, 1, 0};
+    sdkPolicy.minSupportedEngineVersion = SemVer{0, 1, 0};
+    ConsumerSdkRequest sdkReq{};
+    sdkReq.targetSdkVersion = SemVer{0, 1, 0};
+    sdkReq.engineVersion = SemVer{0, 1, 0};
+    if (NegotiateSdkCompatibility(sdkPolicy, sdkReq).classification != CompatibilityClassification::Compatible) {
+        return 4;
+    }
+
     if (allocator.ActiveCount() != 0 || allocator.ActiveBytes() != 0) {
         return 3;
     }
