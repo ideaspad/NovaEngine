@@ -468,6 +468,285 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
     }
 
+    private static final int CHAR_FLAG_RTL = 1;
+    private static final int CHAR_FLAG_COLOR_EMOJI = 2;
+    private static final int CHAR_FLAG_PARAGRAPH_RTL = 4;
+    private static final int HIT_FLAG_Y_CLAMPED = 8;
+    private static final int HIT_FLAG_X_CLAMPED = 16;
+    private static final int HIT_FLAG_OFFSET_CLAMPED = 32;
+
+    private static android.text.TextPaint buildTextPaint(byte[] name, float size, int weight, int style,
+                                                         int spacingPx) {
+        if (!Float.isFinite(size) || size <= 0.0f || size > 1024.0f || name == null) return null;
+        android.text.TextPaint paint = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        Typeface face = Typeface.create(new String(name, StandardCharsets.UTF_8), Typeface.NORMAL);
+        paint.setTypeface(Typeface.create(face, Math.min(1000, Math.max(1, weight)), style != 0));
+        paint.setTextSize(size);
+        if (spacingPx != 0) {
+            // The host layout already receives scaled pixels. TextPaint expects em.
+            float spacingEm = spacingPx / size;
+            if (!Float.isFinite(spacingEm)) return null;
+            paint.setLetterSpacing(spacingEm);
+            if (Math.round(paint.getLetterSpacing() * size) != spacingPx) return null;
+        }
+        return paint;
+    }
+
+    private static android.text.StaticLayout buildParagraphLayout(String text, android.text.TextPaint paint,
+                                                                  boolean rtl, float maxWidthPx) {
+        if (text == null || paint == null) return null;
+        int outerWidth;
+        if (Float.isFinite(maxWidthPx) && maxWidthPx > 0.0f) {
+            outerWidth = Math.max(1, (int)Math.ceil(maxWidthPx));
+        } else {
+            outerWidth = Math.max(1, (int)Math.ceil(android.text.Layout.getDesiredWidth(text, paint)) + 1);
+        }
+        if (outerWidth < 1 || outerWidth > 16384) return null;
+        return android.text.StaticLayout.Builder.obtain(text, 0, text.length(), paint, outerWidth)
+            .setTextDirection(rtl ? android.text.TextDirectionHeuristics.RTL : android.text.TextDirectionHeuristics.LTR)
+            .setIncludePad(true).setUseLineSpacingFromFallbacks(true).build();
+    }
+
+    private static boolean mayRenderColorEmoji(String text, int startIndex, int endIndex, int cp) {
+        if (cp >= 0x1F000 || (cp >= 0x203C && cp <= 0x32FF) || (cp >= 0xFE00 && cp <= 0xFE0F)) return true;
+        for (int i = startIndex; i < endIndex; ++i) {
+            char ch = text.charAt(i);
+            if (ch == '\uFE0F' || ch == '\u200D' || ch == '\u20E3') return true;
+        }
+        return false;
+    }
+
+    private static boolean isColorEmojiCluster(String cluster, android.text.TextPaint basePaint) {
+        if (cluster == null || cluster.isEmpty() || basePaint == null) return false;
+        Paint probePaint = new Paint(basePaint);
+        probePaint.setColor(0xFF000000);
+        Rect bounds = new Rect();
+        probePaint.getTextBounds(cluster, 0, cluster.length(), bounds);
+        int w = Math.min(64, Math.max(1, bounds.width() + 2));
+        int h = Math.min(64, Math.max(1, bounds.height() + 2));
+        if (bounds.isEmpty()) {
+            w = Math.min(64, Math.max(1, (int)Math.ceil(probePaint.measureText(cluster)) + 2));
+            h = Math.min(64, Math.max(1, (int)Math.ceil(probePaint.getTextSize()) + 2));
+        }
+        Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            float drawX = bounds.isEmpty() ? 1.0f : (1.0f - bounds.left);
+            float drawY = bounds.isEmpty() ? (h - 2.0f) : (1.0f - bounds.top);
+            canvas.drawText(cluster, drawX, drawY, probePaint);
+            int[] pixels = new int[w * h];
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
+            for (int px : pixels) {
+                // Monochrome glyphs drawn with opaque black only populate alpha (RGB == 0).
+                // Color emoji glyphs (CBDT/CBLC/COLR) emit non-zero RGB channels.
+                if ((px >>> 24) > 8 && (px & 0x00FFFFFF) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private static int layoutAnalyze(byte[] name, byte[] utf8, boolean rtl, float size, int weight, int style,
+                                     float maxWidthPx, int spacingPx, int[] outHeader, int[] outLineInts,
+                                     float[] outLineFloats, float[] outCharPrimaryX, float[] outCharSecondaryX,
+                                     int[] outCharFlags) {
+        if (utf8 == null || outHeader == null || outHeader.length < 6) return -1;
+        java.util.Arrays.fill(outHeader, 0, 6, 0);
+        if (utf8.length == 0) return 0;
+        android.text.TextPaint paint = buildTextPaint(name, size, weight, style, spacingPx);
+        if (paint == null) return -1;
+        String text = new String(utf8, StandardCharsets.UTF_8);
+        int utf16Len = text.length();
+        android.text.StaticLayout layout = buildParagraphLayout(text, paint, rtl, maxWidthPx);
+        if (layout == null) return -1;
+        int lineCount = layout.getLineCount();
+        int paraDir = lineCount > 0 ? layout.getParagraphDirection(0)
+            : (rtl ? android.text.Layout.DIR_RIGHT_TO_LEFT : android.text.Layout.DIR_LEFT_TO_RIGHT);
+        outHeader[0] = lineCount;
+        outHeader[1] = utf16Len;
+        outHeader[2] = paraDir;
+        outHeader[3] = layout.getWidth();
+        outHeader[4] = layout.getHeight();
+        outHeader[5] = 0;
+
+        int maxLines = (outLineInts != null && outLineFloats != null)
+            ? Math.min(outLineInts.length / 4, outLineFloats.length / 8) : 0;
+        if (outCharPrimaryX == null || outCharPrimaryX.length < utf16Len + 1 ||
+            outCharSecondaryX == null || outCharSecondaryX.length < utf16Len + 1 ||
+            outCharFlags == null || outCharFlags.length < utf16Len) {
+            return -2;
+        }
+        int writtenLines = Math.min(lineCount, maxLines);
+        for (int i = 0; i < writtenLines; ++i) {
+            int ib = i * 4;
+            outLineInts[ib] = layout.getLineStart(i);
+            outLineInts[ib + 1] = layout.getLineEnd(i);
+            outLineInts[ib + 2] = layout.getParagraphDirection(i);
+            outLineInts[ib + 3] = layout.getLineVisibleEnd(i);
+            int fb = i * 8;
+            outLineFloats[fb] = layout.getLineLeft(i);
+            outLineFloats[fb + 1] = layout.getLineRight(i);
+            outLineFloats[fb + 2] = layout.getLineWidth(i);
+            outLineFloats[fb + 3] = layout.getLineTop(i);
+            outLineFloats[fb + 4] = layout.getLineBottom(i);
+            outLineFloats[fb + 5] = layout.getLineBaseline(i);
+            outLineFloats[fb + 6] = -layout.getLineAscent(i);
+            outLineFloats[fb + 7] = layout.getLineDescent(i);
+        }
+        for (int u = 0; u <= utf16Len; ++u) {
+            outCharPrimaryX[u] = layout.getPrimaryHorizontal(u);
+            outCharSecondaryX[u] = layout.getSecondaryHorizontal(u);
+        }
+        int colorEmojiUnits = 0;
+        for (int u = 0; u < utf16Len; ) {
+            int cp = Character.codePointAt(text, u);
+            int step = Character.charCount(cp);
+            int next = u + step;
+            while (next < utf16Len) {
+                int nextCp = Character.codePointAt(text, next);
+                if (nextCp == 0xFE0F || nextCp == 0xFE0E || nextCp == 0x20E3 ||
+                    (nextCp >= 0x1F3FB && nextCp <= 0x1F3FF)) {
+                    next += Character.charCount(nextCp);
+                } else if (nextCp == 0x200D && next + 1 < utf16Len) {
+                    next += 1;
+                    int joinedCp = Character.codePointAt(text, next);
+                    next += Character.charCount(joinedCp);
+                } else {
+                    break;
+                }
+            }
+            boolean colorEmoji = mayRenderColorEmoji(text, u, next, cp) &&
+                isColorEmojiCluster(text.substring(u, next), paint);
+            for (int k = u; k < next; ++k) {
+                int lineIdx = layout.getLineForOffset(k);
+                int flags = 0;
+                if (layout.isRtlCharAt(k)) flags |= CHAR_FLAG_RTL;
+                if (colorEmoji) flags |= CHAR_FLAG_COLOR_EMOJI;
+                if (layout.getParagraphDirection(lineIdx) < 0) flags |= CHAR_FLAG_PARAGRAPH_RTL;
+                outCharFlags[k] = flags;
+            }
+            if (colorEmoji) ++colorEmojiUnits;
+            u = next;
+        }
+        outHeader[5] = colorEmojiUnits;
+        return lineCount > maxLines ? -2 : 1;
+    }
+
+    private static int layoutHitTest(byte[] name, byte[] utf8, boolean rtl, float size, int weight, int style,
+                                     float maxWidthPx, int spacingPx, float xPx, float yPx,
+                                     int[] outInts, float[] outFloats) {
+        if (utf8 == null || outInts == null || outInts.length < 4 || outFloats == null || outFloats.length < 6) {
+            return -1;
+        }
+        java.util.Arrays.fill(outInts, 0, 4, 0);
+        java.util.Arrays.fill(outFloats, 0, 6, 0.0f);
+        if (utf8.length == 0) return 0;
+        android.text.TextPaint paint = buildTextPaint(name, size, weight, style, spacingPx);
+        if (paint == null) return -1;
+        String text = new String(utf8, StandardCharsets.UTF_8);
+        int utf16Len = text.length();
+        android.text.StaticLayout layout = buildParagraphLayout(text, paint, rtl, maxWidthPx);
+        if (layout == null || layout.getLineCount() <= 0) return -1;
+        int totalHeight = layout.getHeight();
+        boolean yClamped = !Float.isFinite(yPx) || yPx < 0.0f || yPx > totalHeight;
+        int queryY = !Float.isFinite(yPx) ? 0 : Math.max(0, Math.min(totalHeight, Math.round(yPx)));
+        int line = layout.getLineForVertical(queryY);
+        float lineLeft = layout.getLineLeft(line);
+        float lineRight = layout.getLineRight(line);
+        boolean xClamped = !Float.isFinite(xPx) || xPx < lineLeft || xPx > lineRight;
+        float queryX = !Float.isFinite(xPx) ? lineLeft : Math.max(lineLeft, Math.min(lineRight, xPx));
+        int offset = layout.getOffsetForHorizontal(line, queryX);
+        int paraDir = layout.getParagraphDirection(line);
+        boolean isRtlChar = offset < utf16Len ? layout.isRtlCharAt(offset) : (paraDir < 0);
+        int flags = 0;
+        if (isRtlChar) flags |= CHAR_FLAG_RTL;
+        if (paraDir < 0) flags |= CHAR_FLAG_PARAGRAPH_RTL;
+        if (yClamped) flags |= HIT_FLAG_Y_CLAMPED;
+        if (xClamped) flags |= HIT_FLAG_X_CLAMPED;
+        outInts[0] = line;
+        outInts[1] = offset;
+        outInts[2] = flags;
+        outInts[3] = utf16Len;
+        outFloats[0] = layout.getPrimaryHorizontal(offset);
+        outFloats[1] = layout.getSecondaryHorizontal(offset);
+        outFloats[2] = layout.getLineTop(line);
+        outFloats[3] = layout.getLineBottom(line) - layout.getLineTop(line);
+        outFloats[4] = lineLeft;
+        outFloats[5] = layout.getLineWidth(line);
+        return 1;
+    }
+
+    private static int layoutCaretForOffset(byte[] name, byte[] utf8, boolean rtl, float size, int weight, int style,
+                                            float maxWidthPx, int spacingPx, int utf16Offset,
+                                            int[] outInts, float[] outFloats) {
+        if (utf8 == null || outInts == null || outInts.length < 4 || outFloats == null || outFloats.length < 6) {
+            return -1;
+        }
+        java.util.Arrays.fill(outInts, 0, 4, 0);
+        java.util.Arrays.fill(outFloats, 0, 6, 0.0f);
+        if (utf8.length == 0) return 0;
+        android.text.TextPaint paint = buildTextPaint(name, size, weight, style, spacingPx);
+        if (paint == null) return -1;
+        String text = new String(utf8, StandardCharsets.UTF_8);
+        int utf16Len = text.length();
+        android.text.StaticLayout layout = buildParagraphLayout(text, paint, rtl, maxWidthPx);
+        if (layout == null || layout.getLineCount() <= 0) return -1;
+        boolean offsetClamped = utf16Offset < 0 || utf16Offset > utf16Len;
+        int clamped = Math.max(0, Math.min(utf16Len, utf16Offset));
+        int line = layout.getLineForOffset(clamped);
+        int paraDir = layout.getParagraphDirection(line);
+        boolean isRtlChar = clamped < utf16Len ? layout.isRtlCharAt(clamped) : (paraDir < 0);
+        int flags = 0;
+        if (isRtlChar) flags |= CHAR_FLAG_RTL;
+        if (paraDir < 0) flags |= CHAR_FLAG_PARAGRAPH_RTL;
+        if (offsetClamped) flags |= HIT_FLAG_OFFSET_CLAMPED;
+        outInts[0] = line;
+        outInts[1] = clamped;
+        outInts[2] = flags;
+        outInts[3] = utf16Len;
+        outFloats[0] = layout.getPrimaryHorizontal(clamped);
+        outFloats[1] = layout.getSecondaryHorizontal(clamped);
+        outFloats[2] = layout.getLineTop(line);
+        outFloats[3] = layout.getLineBottom(line) - layout.getLineTop(line);
+        outFloats[4] = layout.getLineLeft(line);
+        outFloats[5] = layout.getLineWidth(line);
+        return 1;
+    }
+
+    private static int hasColorEmoji(byte[] name, byte[] utf8, float size, int weight, int style) {
+        if (utf8 == null) return -1;
+        if (utf8.length == 0) return 0;
+        android.text.TextPaint paint = buildTextPaint(name, size, weight, style, 0);
+        if (paint == null) return -1;
+        String text = new String(utf8, StandardCharsets.UTF_8);
+        int utf16Len = text.length();
+        for (int u = 0; u < utf16Len; ) {
+            int cp = Character.codePointAt(text, u);
+            int next = u + Character.charCount(cp);
+            while (next < utf16Len) {
+                int nextCp = Character.codePointAt(text, next);
+                if (nextCp == 0xFE0F || nextCp == 0xFE0E || nextCp == 0x20E3 ||
+                    (nextCp >= 0x1F3FB && nextCp <= 0x1F3FF)) {
+                    next += Character.charCount(nextCp);
+                } else if (nextCp == 0x200D && next + 1 < utf16Len) {
+                    next += 1;
+                    int joinedCp = Character.codePointAt(text, next);
+                    next += Character.charCount(joinedCp);
+                } else {
+                    break;
+                }
+            }
+            if (mayRenderColorEmoji(text, u, next, cp) && isColorEmojiCluster(text.substring(u, next), paint)) {
+                return 1;
+            }
+            u = next;
+        }
+        return 0;
+    }
+
     // StaticLayout uses Android's native shaping, bidi and font fallback on the entire
     // run. Preserve overhang padding independently of the logical advance.
     private static int glyphRun(byte[] name, byte[] utf8, boolean rtl, float size, int weight, int style,
