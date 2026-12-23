@@ -1,5 +1,11 @@
 # 工程欠项与风险
 
+## 2026-12-24 · 基线推送（`67e1e34`）与 Wave 1 演进同步（`affad42`）
+
+在 `67e1e34` 基线推送后，Wave 1（`67e1e34..affad42`，17 提交 / 137 文件）补齐了 15 项核心工程能力与契约单测，包括 C13 复杂文本契约（`certified = false`）、DirectWrite 正式桥与 RGBA8 彩色字形图集、C15 簇编辑/Web 回退与主题/虚拟列表/组件、C18 多组混合 GPU Compute 计划/解析扩展/NEF1 `preflight`/多节点桥接、C03/C22 显式 `WorkerPolicy` 与两阶段并行消费、C19 Schema 演进与迁移、C21 插件 ABI 区间协商与热升级、C20/C21 daScript 诊断/热重载加固/Shipping 排除钩子、C25 DX 工作流（`init`/`doctor`/`check`）与 [SDK 打包/兼容策略](../../tools/project_builder/nova_builder/sdk_pack.py)（含 [release_checklist.hpp](../../engine/packaging/release_checklist.hpp)）以及 iOS CoreText/Metal 主机对等契约；详见 [当前交接](../HANDOFF.md)。
+
+**诚实状态保持不变**：25 个保留领域成熟度维持 **`L3`（25/25，`0 L4/L5`）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false`**。TD-006（外部渠道依据与真实消费者）、TD-008（正式游戏真机热降频长稳）、TD-023（macOS/Xcode 27+、物理 iOS Metal/Safari、ARM Mali/Immortalis 非 Adreno 真机、正式签名/工具链锁、第 2 款外部游戏与 `BLIND-03`/`PILOT-01..04`）等外部阻塞项继续保持开放，不以主机契约或单元测试关闭。
+
 ## 2026-12-20 复核范围
 
 [本批复核](../../reports/maturity-audit.md)覆盖下表中 TD-011、TD-014 至 TD-030 相关调用点。保留既有复现、版本与结论，旧行号用于追溯原版本。当前实现按符号定位。
@@ -18,8 +24,8 @@
 | TD-003 | [桌面样本](../../probes/cost/evidence.md)有逐次冷启超限，移动浏览器待测 | 平台 | 按[范围迁移规划](../../specs/retired-0020.md)对同一 Web 包分设备留存冷启、驻留、交互及长稳原值 |
 | TD-004 | [封存 C41](../../tests/c41_swap/evidence.md) 已在 Chrome 验证零前端换包 | 脚本 | 独立作者复现新规则、拒载和回滚，再按设备复验同壳启动和峰值，保留原失败样本 |
 | TD-005 | [无头、渲染及纯基础配置](../../reports/2d-repair.md)已有本地验证 | 架构 | REG-01 复查公共头双向包含、首槽和旧代、直接依赖及最终链接，单列 [RFC-0005](../rfc/0005-entity-handle-unification.md) 的决策状态 |
-| TD-006 | 待决定，发布能力与 SDK 兼容年限 | 产品与发布 | 逐渠道依据、版本协商、真实外部消费者和明确适用范围 |
-| TD-008 | [CHECK-04](../../tests/check04_job_gameplay/evidence.md)有独立玩法模拟与排空证据；2026-12-19 于 `892476e` 补齐原生 MSVC x64 真多线程实测（`0/1/2/4/8` OS 工作线程、`3,708,919` 项检查、跨线程逐位一致摘要、`8` 线程 `ParallelForRange 5.061×` / 32 节点 DAG `4.581×` 提速、32,000 样本队列尾延迟与 `tests/job_stress` 原生 0 泄漏通过）。正式交付游戏消费多线程结果与真机热降频长稳仍待验 | 基础设施 | 在实际交付游戏中对照 0、1、多个工作线程，核对逐步摘要、帧耗、取消和排空，失败后可继续且无迟到写入 |
+| TD-006 | 待决定，发布能力与 SDK 兼容年限（2026-12-24 Wave 1 `bbf657b` 已落地 [sdk_pack.py](../../tools/project_builder/nova_builder/sdk_pack.py) 与 [release_checklist.hpp](../../engine/packaging/release_checklist.hpp) SemVer 兼容协商与 `upgrade-check` 契约，外部渠道依据与正式兼容年限待产品拍板） | 产品与发布 | 逐渠道依据、版本协商、真实外部消费者和明确适用范围 |
+| TD-008 | [CHECK-04](../../tests/check04_job_gameplay/evidence.md)有独立玩法模拟与排空证据；2026-12-19 于 `892476e` 补齐原生 MSVC x64 真多线程实测（`0/1/2/4/8` OS 工作线程、`3,708,919` 项检查、跨线程逐位一致摘要、`8` 线程 `ParallelForRange 5.061×` / 32 节点 DAG `4.581×` 提速、32,000 样本队列尾延迟与 `tests/job_stress` 原生 0 泄漏通过）；2026-12-24 Wave 1 `c4d0721` 增补显式 `WorkerPolicy`/`Reconfigure`、Runtime2D 两阶段并行变换+可见性消费及 [runtime2d_mt_parity.cpp](../../tests/job_stress/runtime2d_mt_parity.cpp)。正式交付游戏消费多线程结果与真机热降频长稳仍待验 | 基础设施 | 在实际交付游戏中对照 0、1、多个工作线程，核对逐步摘要、帧耗、取消和排空，失败后可继续且无迟到写入 |
 | TD-009 | 待验证，第三方私有桥和运行库成本 | 脚本、UI 与构建 | 独立消费者、真实绑定、异常恢复和组合成本有同构建证据 |
 | TD-010 | M5 自带游戏和专用验证器已退役。同一签名制品、两款独立游戏及独立作者验收仍待补齐 | 构建与玩法 | 按 [M4](../../specs/005-m4/work.md) 的 PKG-05、EXPORT-10 核对 Web 入口。由 GAME-01、GAME-02 验证从空目录制作、同一制品内脚本、中文交互、VFX、GPU 画面与失败恢复 |
 | TD-011 | 先复制后检查预算为历史反例。[CHECK-02](../../tests/check02_asset_evict/evidence.md)记录满载瞬时超调降至 0 B、4,096 项一次扫描。[CHECK-03](../../tests/check03_bundle_peak/evidence.md)覆盖 NullDevice 双包驻留与逐点 OOM | 资产与内存 | 保留原始超调与同条件复测，在同一冻结批次复核并发取消、持锁时间、旧租约和真实设备资源回收、回滚及重试 |

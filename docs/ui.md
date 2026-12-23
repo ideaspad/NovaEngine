@@ -131,14 +131,21 @@ public:
 ---
 
 ## 4. 字形、输入法与主题扩展
-- **多页动态字形图集 + 彩色 Emoji 支持**（RGBA8 图集页）；
-- **移动端/鸿蒙/桌面完整 IME 输入法候选框位置同步**（对接 `IInputBridge::SetSoftKeyboardVisible` 与光标坐标上报）；
-- **复杂文本 Shaping**。按[本地化要求](localization.md)核对双向文字、合字和字素簇的测量、显示与命中。单码点混排测试只覆盖对应样本。
-- **内置可复用游戏 UI 主题样式包**（滚动列表虚拟化、九宫格、弹窗动效过渡模板）。
+
+Wave 1（`67e1e34..affad42`）在 UI 层落地以下已接入工程能力（跨端真机/完整复杂语种认证仍按 [localization.md §6.2](./localization.md) 保持未认证状态）：
+
+- **多页动态字形图集 + RGBA8 彩色 Emoji 支持**：[glyph_atlas.hpp](../engine/ui/glyph_atlas.hpp) / `glyph_atlas.cpp` 扩展 `GlyphPixelFormat` 支持 `R8Unorm` 常规字形页与彩色 `RGBA8` 字形页，并在 `RasterizedGlyphInfo` 记录 `isColorGlyph` 与 `colorFallbackUsed`；Windows 经 [win32_glyph.hpp](../engine/ui/internal/win32_glyph.hpp) / [win32_glyph.cpp](../engine/ui/win32_glyph.cpp) 桥接 DirectWrite 彩色字形与复杂布局，覆盖测试见 [dwrite_bridge_tests.cpp](../tests/font_runs/dwrite_bridge_tests.cpp)。
+- **C15 字素簇感知文本编辑、段落布局查询与 Web Canvas 回退**：[ui_system.hpp](../engine/ui/ui_system.hpp) 新增 `UiCaretMove`、`UiTextDirection`、`UiTextLayoutSource`、`UiTextSelection`、`UiTextClusterInfo`、`UiTextRunInfo` 与 `UiCaretGeometry`，在 [rmlui_bridge.cpp](../engine/ui/rmlui_bridge.cpp)、[rmlui_font_bridge.cpp](../engine/ui/rmlui_font_bridge.cpp) 与 [web_canvas_glyph.cpp](../engine/ui/web_canvas_glyph.cpp) 接通字素簇光标导航、选区查询与 Web Canvas 回退。
+- **移动端/桌面 IME 输入法候选框位置同步**：对接 `IInputBridge::SetSoftKeyboardVisible` 与光标坐标上报（移动多端真机与 iOS 输入法仍待实机补测）。
+- **复杂文本 Shaping**：按[本地化要求](localization.md)核对双向文字、合字和字素簇的测量、显示与命中，当前保持 `certified = false`。
+- **事务性主题令牌、虚拟化列表与可复用游戏 UI 组件**：
+  - [ui_dom.hpp](../engine/ui/ui_dom.hpp) 与 [rmlui_data_model.cpp](../engine/ui/rmlui_data_model.cpp) 新增 `UiThemeToken` / `UiThemeDescriptor` / `UiThemeState`（支持事务性切换与失败回滚，配合 [ui_window_stack.hpp](../engine/ui/window_stack/ui_window_stack.hpp) 的 `UiTextureInvalidationReason::ThemeChanged`）以及 `UiVirtualizedListController`（`UiVirtualListConfig`、`UiVirtualListRange`、`UiVirtualListModelBindingConfig`）；
+  - [ui_window_stack.hpp](../engine/ui/window_stack/ui_window_stack.hpp) / `ui_window_stack.cpp` 新增 Toast 队列（`UiToastConfig`、`UiToastDesc`、`UiToastEntry`、`UiToastStats`）、Tabbed Panel（`UiTabDesc`）与 Modal Confirm Guard，并在 `UiWindowStackStats` 统计主题切换/回滚、标签切换与确认守卫拦截计数；
+  - 组件与主题回归套件见 [c15_components_suites.hpp](../tests/ui_window_stack/c15_components_suites.hpp) 与 [tests/ui_window_stack/verify.py](../tests/ui_window_stack/verify.py)。
 
 ## 5. 工业级验收（领域 15、16）
 
-**当前证据。** [MODEL-01 测试](../tests/ui/test_ui.cpp)与 [Runtime2D 的 HUD](../engine/runtime_2d/runtime_app.cpp) 均显式写字段。[DATA-03](../tests/data03_ui_autobind/evidence.md) 用[专项绑定器](../tests/data03_ui_autobind/data03_autobind.hpp)验证了局部脏刷新与恢复后首击。[WSTACK-01 至 07](../tests/ui_window_stack/evidence.md) 在 NullDevice 上覆盖四层窗口、焦点恢复、模态拦截和 50 轮开关。按 [ADR-0022](adr/0022-showcase-regression.md)，原 T02 专项已退役，绝对定位裁剪仍待重验。
+**当前证据。** [MODEL-01 测试](../tests/ui/test_ui.cpp)与 [Runtime2D 的 HUD](../engine/runtime_2d/runtime_app.cpp) 均显式写字段。[DATA-03](../tests/data03_ui_autobind/evidence.md) 用[专项绑定器](../tests/data03_ui_autobind/data03_autobind.hpp)验证了局部脏刷新与恢复后首击。[WSTACK-01 至 07](../tests/ui_window_stack/evidence.md) 在 NullDevice 上覆盖四层窗口、焦点恢复、模态拦截和 50 轮开关；Wave 1 增补 [c15_components_suites.hpp](../tests/ui_window_stack/c15_components_suites.hpp)（主题事务、虚拟列表、Toast/Tab/ConfirmGuard）与 [dwrite_bridge_tests.cpp](../tests/font_runs/dwrite_bridge_tests.cpp)（DirectWrite 复杂排版与 RGBA8 彩色字形）。按 [ADR-0022](adr/0022-showcase-regression.md)，原 T02 专项已退役，绝对定位裁剪仍待重验。
 
 以下决定沿用 PRD-003、PRD-006、[GAME-02](../specs/006-m5/work.md) 和 [DATA-02 至 DATA-04](../specs/009-industrial/work.md)。先以核心模块及真实消费者验证，产品验收按 [ADR-0024](adr/0024-four-platform-delivery.md) 分别覆盖 Windows、Android、iOS 与 Web（桌面与移动浏览器同一制品分测）四平台，并保持[现有等级](engineering/PRODUCTION_READINESS.md)，未落地/未实测平台保持待验。
 

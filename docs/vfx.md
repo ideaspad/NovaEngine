@@ -32,7 +32,7 @@
 
 **交付入口**　[加载接口](../engine/runtime_2d/runtime_app_ui_assets.cpp)提供两种兼容 JSON 装载方式。`LoadVfxEmitterJson` 选 High 档，`LoadVfxEffectJson` 接受多发射器和明确的质量参数。[项目导出](packaging.md)中的 `vfxJson` 限于 schema 1 的单发射器。正式目录使用 schema 2 的 Effect 和 NEF1 烘焙计划，按实际目标能力选取执行路径。两种输入的边界、迁移和失败语义见 [RFC-0019](rfc/0019-runtime-transactions.md)。
 
-**实测范围**　[FX-01 至 FX-05](../tests/vfx2d/evidence.md)覆盖模块和 NullDevice。[十万粒子压力测试](../tests/vfx_stress/evidence.md)仅计 CPU 更新，Node 单步峰值 118.842 ms 尚未归因。[多相机用例](../tests/presentation/runtime_vfx/test_live_vfx.cpp)核对同一逻辑步的 GPU 图像、CPU 四边形及拖尾复用，包含发布失败后的重试。[项目纹理用例](../tests/presentation/integration/test_vfx_texture_d3d12.cpp)核对换图、设备重建和画面。分端设备、复杂计划、性能和长稳仍按下列条件分别核验。
+**实测范围**　[FX-01 至 FX-05](../tests/vfx2d/evidence.md)覆盖模块和 NullDevice。[十万粒子压力测试](../tests/vfx_stress/evidence.md)仅计 CPU 更新，Node 单步峰值 118.842 ms 尚未归因。[多相机用例](../tests/presentation/runtime_vfx/test_live_vfx.cpp)核对同一逻辑步的 GPU 图像、CPU 四边形及拖尾复用，包含发布失败后的重试。[项目纹理用例](../tests/presentation/integration/test_vfx_texture_d3d12.cpp)核对换图、设备重建和画面。Wave 1（`67e1e34..affad42`）在 C18 增补多组混合 GPU Compute 计划、解析 GPU 扩展、NEF1 预检与 Runtime2D 多节点桥接实现及单元测试（见下表）；分端设备、复杂计划真机实绘、性能和长稳仍按下列条件分别核验。
 
 ### 18 实施决定
 
@@ -40,11 +40,13 @@
 
 | 已实现的边界 | 容量、时序及失败行为 |
 | --- | --- |
-| [数据加载](../engine/vfx/data/vfx_data_loader.cpp) | JSON 上限 256 KiB，单发射器最多 1,000,000 粒子。多发射器资产最多 16 个发射器，每个最多 8 条爆发配置、每条曲线 8 键、4 个输出。先校验原始配置，再套质量档、容量上限并重编译。Runtime2D 先建候选再替换，坏数据或实例池已满时保留旧效果。格式上限不代表设备预算。 |
+| [数据加载与 NEF1 预检](../engine/vfx/data/vfx_data_loader.cpp) | JSON 上限 256 KiB，单发射器最多 1,000,000 粒子。多发射器资产最多 16 个发射器，每个最多 8 条爆发配置、每条曲线 8 键、4 个输出。先校验原始配置，再套质量档、容量上限并重编译。Wave 1 在 [vfx_data_loader.hpp](../engine/vfx/data/vfx_data_loader.hpp)、[nef1_compiler.hpp](../engine/vfx/data/nef1_compiler.hpp) 与 [nef1_cook_cli.cpp](../engine/vfx/data/nef1_cook_cli.cpp) 增补 Schema-2 结构化作者诊断（`VfxLoadDiagnostic` / `VfxLoadDiagReason`）、NEF1 烘焙往返校验与 `nova_vfx_cook_cli preflight`（及 `compile --preflight-out`）预算预检（`Nef1PreflightReport`），由 [test_vfx_data_loader.cpp](../engine/vfx/tests/test_vfx_data_loader.cpp) 回归。Runtime2D 先建候选再替换，坏数据或实例池已满时保留旧效果。格式上限不代表设备预算。 |
+| [解析 GPU 路径](../engine/vfx/analytic/analytic_runtime.hpp) | Wave 1 扩展多发射器批处理推进与绘制切片（`AnalyticBatchAdvanceSummary` / `AnalyticBatchEmitterDrawItem`）、拉伸/序列帧对齐及严格状态模块拒载，由 [test_vfx_analytic_expanded.cpp](../engine/vfx/analytic/tests/test_vfx_analytic_expanded.cpp) 回归。 |
+| [Compute 混合多组计划与槽防护](../engine/vfx/compute/compute_plan.hpp) | Wave 1 落地多组混合 GPU Compute 选路与降质规划（`ComputeExecutionPath`、`ComputeDrawMode`、`ComputeRecoveryPolicy`）、[跨后端能力与路径对照矩阵](../engine/vfx/compute/compute_backend_matrix.hpp)（`ComputeBackendParityMatrix`，含 WebGL2 排除、Vulkan Classic 直绘与 ForceGpu 失败关闭校验）以及 [陈旧槽复用与排空防护](../engine/vfx/compute/compute_drain.hpp)（`GroupDrainLatch`、`AsyncSummaryTicket`、`SlotReuseSafetyReport`），由 [test_vfx_compute_plan.cpp](../engine/vfx/tests/test_vfx_compute_plan.cpp) 回归；iOS Metal 侧同步提供 [metal_compute_contract.hpp](../engine/rendering/rhi/backends/metal/metal_compute_contract.hpp) 主机契约（不替代 Mac/iOS 真机实测）。 |
 | [实例池与更新](../engine/vfx/vfx_system.cpp) | Runtime2D 配置 16 个实例槽。换池候选失败保留活动状态，代次耗尽拒绝复用。现行发射器独立 PCG32，死亡用末项填洞，更新采用先速度后位置的积分。只初始化剩余容量可接纳的数量，超额汇总为 droppedSpawns。已暂存和消费死亡事件，有队列和深度限制。 |
 | [固定步](../engine/runtime_2d/runtime_app_sim.cpp) | 现行 StageEffectTransform、PrepareFixedStep 可让步失败，已有提交与撤销路径。目标将显示模拟移出权威提交，保留确定性命令检查和失败步撤销。 |
 | [兼容画布](../engine/runtime_2d/vfx_canvas_output.cpp) | [运行时](../engine/runtime_2d/runtime_app_render.cpp)对各离屏相机独立投影和粗剔除，只提交启用实时表现的世界输出。屏幕输出保留在主视口。兼容发射器的 Quad 和 Trail 经 CPU 提取，Auto 使用可执行的 CPU 计划，无法执行的 ForceGpu 在装载前拒绝。 |
-| [目录特效](../engine/runtime_2d/presentation/vfx/live_vfx_playback.hpp) | 按世界、实例、播放代次、设备代次和逻辑步核对已经准备好的设备图像，其他相机只读复用。CPU 和 GPU 各自记录实际模拟步和资源交还，不能以枚举值、空录制、后端编译或桌面结果证明其他设备已执行。 |
+| [目录与多节点特效](../engine/runtime_2d/presentation/vfx/live_vfx_playback.hpp) | 按世界、实例、播放代次、设备代次和逻辑步核对已经准备好的设备图像，其他相机只读复用。Wave 1 新增 [live_vfx_multi_node.hpp](../engine/runtime_2d/presentation/vfx/live_vfx_multi_node.hpp)（`LiveVfxMultiNodeInstance`、`LiveVfxSocketTransform`、事务性参数覆盖与 `RollbackOverrides`、多相机裁剪及 `LiveVfxCameraDrawStats` 执行遥测），由 [test_runtime_vfx_bridge.cpp](../tests/presentation/runtime_vfx/test_runtime_vfx_bridge.cpp) 回归。CPU 和 GPU 各自记录实际模拟步和资源交还，不能以枚举值、空录制、后端编译或桌面结果证明其他设备已执行。 |
 | [工具预检](../engine/vfx/CMakeLists.txt) | [Web](../templates/web/runtime2d_main.cpp.tmpl)和[原生导出](../tools/project_builder/nova_builder/native_runtime.py)使用同版主机工具检查单发射器实际字节。启用内置画布时，显式采样器限定为 `nearest` 或 `linear`，Quad 的管线可用 `quad`，Trail 可用 `mesh` 或 `trail`。纹理键解析到内置图或项目图集中唯一的原始 PNG 路径，同号换图不重启发射器。显式排序组保持原值，默认组按画序规则分配。 |
 
 **成本核算**　当前更新按槽、发射器、活粒子、拖尾点、实际遍历的爆发配置与事件数计费，初始化项为 min(请求数, 可用数)。满池不能按请求粒子数估算循环。每视口另计可见数据、排序、提交和覆盖像素。简单条带 T ≥ 2 时有 2T 个顶点与 6(T−1) 个索引，断带按连续段求和。新增 GPU 路径需单列驻留、访存、提交和画面成本。

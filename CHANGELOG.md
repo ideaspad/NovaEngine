@@ -1,5 +1,14 @@
 # NovaEngine 变更记录
 
+## 2026-12-24 · 基线推送（`67e1e34`）与 Wave 1 十五项核心能力合入（`67e1e34..affad42`）
+
+- **基线同步（`67e1e34`）**：合入主干基线与 [iOS N04 复核记录](reports/ios-N04-d7763f4.md) 及 Metal shader/prewarm 修正。
+- **文本、字体与 UI 能力扩展（C13 / C15）**：新增 [C13 复杂文本布局契约与 Unicode 辅助](engine/localization/complex_text.hpp)（`certified = false`）；升级 [DirectWrite 正式复杂排版与 RGBA8 彩色 Emoji 字形图集桥](engine/ui/glyph_atlas.hpp)（[win32_glyph.hpp](engine/ui/internal/win32_glyph.hpp)、[dwrite_bridge_tests.cpp](tests/font_runs/dwrite_bridge_tests.cpp)）；新增 [C15 字素簇编辑、段落布局查询与 Web Canvas 回退](engine/ui/ui_system.hpp)；新增事务性主题令牌、`UiVirtualizedListController`、Toast 队列、标签页与模态确认守卫（[ui_dom.hpp](engine/ui/ui_dom.hpp)、[ui_window_stack.hpp](engine/ui/window_stack/ui_window_stack.hpp)、[c15_components_suites.hpp](tests/ui_window_stack/c15_components_suites.hpp)）。
+- **特效系统工业化扩展（C18）**：新增多组混合 GPU Compute 计划、跨后端对照矩阵与陈旧槽复用防护（[compute_plan.hpp](engine/vfx/compute/compute_plan.hpp)、[compute_backend_matrix.hpp](engine/vfx/compute/compute_backend_matrix.hpp)、[compute_drain.hpp](engine/vfx/compute/compute_drain.hpp)）；扩展解析 GPU 多发射器批处理切片、拉伸/序列帧对齐及严格状态模块拒载（[analytic_runtime.hpp](engine/vfx/analytic/analytic_runtime.hpp)）；新增 Schema-2 诊断、NEF1 烘焙加固与 `preflight` 预算预检（[nef1_compiler.hpp](engine/vfx/data/nef1_compiler.hpp)、[vfx_data_loader.hpp](engine/vfx/data/vfx_data_loader.hpp)）；新增 Runtime2D 多节点播放、事务性参数覆盖、挂点空间与遥测（[live_vfx_multi_node.hpp](engine/runtime_2d/presentation/vfx/live_vfx_multi_node.hpp)）。
+- **作业调度、反射、扩展与脚本工具链（C03 / C19 / C20 / C21 / C22）**：新增 [JobSystem](engine/kernel/jobs/jobs.hpp) 显式 `WorkerPolicy`、`Reconfigure`、`TotalMetrics` 与 Runtime2D 两阶段并行变换/可见性消费及原生 MT 一致性测试（[runtime2d_mt_parity.cpp](tests/job_stress/runtime2d_mt_parity.cpp)）；新增 [C19 跨版本 Schema 演进、差异比对、迁移与 JSON 往返](engine/reflection/registry/schema_evolution.hpp)；新增 [C21 插件 ABI 区间协商、依赖排序与事务性热升级](engine/extension/nova_extension_reload.h)；新增 [daScript 结构化诊断、保状态热重载加固与 Shipping 排除开发自省钩子](engine/modules/dascript/dascript_diagnostics.hpp)。
+- **开发者工作流、SDK 打包与 iOS/Metal 主机契约（C25 / N03）**：在 [nova_build.py](tools/project_builder/nova_build.py) 新增 `init` / `doctor` / `check` 及运行时/UI 配置 Schema 校验；新增 [sdk_pack.py](tools/project_builder/nova_builder/sdk_pack.py)（`pack` / `verify` / `upgrade-check`）与 [release_checklist.hpp](engine/packaging/release_checklist.hpp) SDK 兼容策略；新增 [iOS CoreText 复杂排版](shells/ios/core_text_layout.hpp)与 [Metal Compute/Player 主机对等契约](engine/rendering/rhi/backends/metal/metal_player_contract.hpp)。
+- **正式就绪度边界**：25 领域维持 **`L3`（25/25，`0 L4`）**，**`product_release_gate = BLOCKED`**，复杂文本保持 **`certified = false`**；macOS/Xcode 27+、物理 iOS 真机、ARM Mali/Immortalis 非 Adreno 真机及正式生产签名/盲测仍为外部阻塞。详见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+
 ## 2026-12-21 · 图集、角色换版和文字编辑
 
 - 使用图集子区域及各自的采样规则。Spine 绑定拒绝缺失和歧义挂点，角色换版后保留各实例原有的比例与页表。iOS 归档复核官方扩展来源和开关。
