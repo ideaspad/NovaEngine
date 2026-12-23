@@ -89,6 +89,8 @@ bool Run(HeapAllocator& heap) {
     candidate.source = "options gen2\n[export]\ndef broken(\n";
     CHECK(group.Load(candidate, diagnostic).Code() == ErrorCode::CompileFailed);
     CHECK(&actor->Program() == original && actor->Program().version == 1 && actor->State().fields[0].value == 10);
+    CHECK(language.LastDiagnostic().category == nova::dascript::DiagnosticCategory::Syntax &&
+          language.LastDiagnostic().line > 0u && language.LastKnownGoodGeneration() == 1u);
     printf("PASS VM-02 shared version=1 after compilation failure\n");
     for (const char* source : kInvalid) {
         candidate.source = source;
@@ -101,6 +103,8 @@ bool Run(HeapAllocator& heap) {
     CHECK(!peer->Call(-1, diagnostic));
     CHECK(diagnostic.error.position == 8 && strstr(diagnostic.detail, "injected hit failure") &&
           !strcmp(diagnostic.file, "res://score.das") && peer->State().fields[0].value == 0);
+    CHECK(language.LastDiagnostic().category == nova::dascript::DiagnosticCategory::RuntimeException &&
+          language.LastDiagnostic().line == 8u && language.LastDiagnostic().lastKnownGoodGeneration == 1u);
     auto retry = peer->Call(0, diagnostic);
     CHECK(retry && retry.Value() == 10 && diagnostic.error.IsOk());
     printf("PASS DVM-04 panic line=8 recovery=%d\n", retry.Value());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../dascript_diagnostics.hpp"
 #include "reload_session.hpp"
 
 namespace nova::reload {
@@ -27,6 +28,9 @@ public:
 
     [[nodiscard]] Result<void> Register(ProgramId program, ReloadDiagnostic& diagnostic) noexcept;
     [[nodiscard]] ProgramFactory Factory() noexcept { return {this, Prepare}; }
+    [[nodiscard]] const nova::dascript::StructuredScriptDiagnostic& LastDiagnostic() const noexcept {
+        return m_lastDiagnostic;
+    }
 
 private:
     static Result<Unique<IReloadProgram>> Prepare(void* context, ProgramId program, uint64_t version,
@@ -34,6 +38,15 @@ private:
     AllocatorContext m_allocator;
     ReloadSession& m_session;
     Span<const DaScriptSource> m_sources;
+    nova::dascript::StructuredScriptDiagnostic m_lastDiagnostic{};
 };
+
+#if NOVA_DASCRIPT_DEV_INSPECT
+// Dev-only inspection helper that merges active StateSchema metadata with an instance's live Variant values.
+// Strictly compiled out under NOVA_SHIPPING=1 / NOVA_DIAG_SHIPPING=1.
+[[nodiscard]] bool InspectReloadInstanceDevSnapshot(const ReloadSession& session, InstanceHandle instance,
+                                                    ProgramId programId,
+                                                    nova::dascript::DevScriptInspectSnapshot& out) noexcept;
+#endif
 
 } // namespace nova::reload

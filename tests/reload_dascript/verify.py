@@ -26,11 +26,12 @@ TC = Path(os.environ.get("NOVA_TOOLCHAIN_ROOT") or DEFAULT_TC)
 EM = TC / "emsdk/install/emscripten"
 DEP = Path(os.environ.get("DASCRIPT_DIR") or LOCK["DAS"])
 FLAGS = "-std=c++20 -O2 -Wall -Wextra -Werror -fno-rtti -ffp-contract=off".split()
-INCLUDES = ["-I" + str(p) for p in (MODULE, RELOAD, ROOT / "engine/foundation", ROOT / "engine/reflection")]
+INCLUDES = ["-I" + str(p) for p in (MODULE, MODULE.parent, RELOAD, ROOT / "engine/foundation", ROOT / "engine/reflection")]
 R2D_INCLUDES = [
     "-I" + str(p)
     for p in (
         RUNTIME2D,
+        MODULE.parent,
         ROOT / "engine/foundation",
         ROOT / "engine/input",
         ROOT / "engine/camera/2d",
@@ -38,6 +39,23 @@ R2D_INCLUDES = [
         HERE,
     )
 ]
+FORBIDDEN_SHIPPING_DEV_SYMBOLS = (
+    b"InspectHostDevSnapshot",
+    b"QueryHostDevErrorHistory",
+    b"ResetHostDevErrorHistory",
+    b"RegisterHostDevWatch",
+    b"UnregisterHostDevWatch",
+    b"SetHostDevClock",
+    b"InspectReloadDevSnapshot",
+    b"InspectReloadInstanceDevSnapshot",
+    b"QueryReloadDevErrorHistory",
+    b"ResetReloadDevErrorHistory",
+    b"RegisterReloadDevWatch",
+    b"UnregisterReloadDevWatch",
+    b"SetReloadDevClock",
+    b"DevInspectState",
+    b"ReloadSessionDevState",
+)
 FORBIDDEN_NANO_SYMBOLS = (
     b"das_yyparse",
     b"das2_yyparse",
@@ -228,6 +246,78 @@ class Build:
         check(not re.search(r"\bdas::|std::(?:vector|basic_string|map|set|function|shared_ptr)<", syms),
               "vendor or STL symbols in r2d_consumer.o")
         return output.splitlines()
+
+    def exercise_ergonomics_and_shipping(self):
+        # 1. Pure Foundation header closure check for dascript_diagnostics.hpp (Dev & Shipping).
+        diag_hdr = self.out / "diag_header.cpp"
+        diag_hdr.write_text('#include "dascript_diagnostics.hpp"\n')
+        for label, extra in (("diag_header_dev", []), ("diag_header_ship", ["-DNOVA_SHIPPING=1"])):
+            trace = self.run(label, self.cxx, *FLAGS, "-I" + str(MODULE.parent),
+                             "-I" + str(ROOT / "engine/foundation"), "-fno-exceptions", *extra,
+                             "-H", "-fsyntax-only", diag_hdr)
+            low = trace.lower().replace("\\", "/")
+            check("dascript-886801f9" not in low and "daScript/ast/" not in trace,
+                  f"{label} leaked daScript header")
+            check(not re.search(r"/c\+\+/v1/(?:vector|string|map|unordered_map|set|list|deque|iostream)\b|bits/stl_", low),
+                  f"{label} leaked STL header")
+
+        # 2. Dev ergonomics, structured diagnostics, state-preserving reload, rollback, and dev watch/inspect.
+        combined_inc = [*INCLUDES, *R2D_INCLUDES]
+        consumer = [self.cxx, *FLAGS, *combined_inc, "-fno-exceptions"]
+        self.run("erg_consumer", *consumer, "-c", HERE / "test_dascript_ergonomics.cpp", "-o", "erg_consumer.o")
+        exe_dev = self.out / "dascript_ergonomics.js"
+        wasm_flags = ["-fwasm-exceptions", "-sENVIRONMENT=node", "-sWASM_ASYNC_COMPILATION=0",
+                      "-sEXIT_RUNTIME=1", "-sALLOW_MEMORY_GROWTH=1", "-sINITIAL_MEMORY=33554432",
+                      "-sSTACK_SIZE=2097152"]
+        self.run("erg_link", self.cxx, "-O1", "-Wl,--gc-sections", "-Wl,-Map=dascript_ergonomics.map",
+                 "erg_consumer.o", "bridge.o", "r2d_bridge.o",
+                 "core/libnova_script_reload.a", "core/reflection/libnova_reflection.a",
+                 "core/lib/libnova_foundation.a", *self.archives, *wasm_flags, "-o", exe_dev)
+        dev_out = self.run("erg_results", "node", exe_dev)
+        dev_repeat = self.run("erg_results_repeat", "node", exe_dev)
+        check(dev_out == dev_repeat, "non-deterministic dascript_ergonomics repeat trace")
+        print(dev_out, flush=True)
+        dev_required = [
+            "PASS ERG-DIAG syntax_line=5 compile_line=5 policy=1 binding=1 runtime_panic_line=6 lkg_gen=1",
+            "PASS ERG-MIGRATE preserved=30,5 added_default=42,7 perms_rejected=4 untombstoned_drop_rejected=1 v3=180",
+            "PASS ERG-DEV-HOST fields=2 reload_ns=50000 steps=3 history=2 watch_events=9",
+            "PASS ERG-DEV-SESSION ro_write_rejected=1 perm_downgrade_rejected=1 fields=5 v2_val=30",
+            "active=0 bytes=0 clean=1",
+        ]
+        check(all(v in dev_out for v in dev_required) and "FAIL" not in dev_out,
+              "missing dascript_ergonomics checks")
+        erg_syms = self.run("erg_consumer_symbols", self.nm, "-C", "erg_consumer.o")
+        check(not re.search(r"\bdas::|std::(?:vector|basic_string|map|set|function|shared_ptr)<", erg_syms),
+              "vendor or STL symbols in erg_consumer.o")
+
+        # 3. Shipping exclusion build (-DNOVA_SHIPPING=1) + object & link-map zero-symbol audit!
+        ship_def = ["-DNOVA_SHIPPING=1"]
+        bridge_flags = [f for f in FLAGS if f != "-Werror"] + ["-Wno-unused-parameter"]
+        self.run("reload_bridge_ship", self.cxx, *FLAGS, *ship_def, *INCLUDES, *self.vendor_flags,
+                 "-c", MODULE / "dascript_reload.cpp", "-o", "reload_bridge_ship.o")
+        self.run("r2d_bridge_ship", self.cxx, *bridge_flags, *ship_def, *R2D_INCLUDES, *self.vendor_flags,
+                 "-c", RUNTIME2D / "script_bridge_das.cpp", "-o", "r2d_bridge_ship.o")
+        self.run("ship_consumer", *consumer, *ship_def, "-c", HERE / "test_shipping_exclusion.cpp", "-o", "ship_consumer.o")
+        exe_ship = self.out / "shipping_exclusion.js"
+        self.run("ship_link", self.cxx, "-O1", "-Wl,--gc-sections", "-Wl,-Map=shipping_exclusion.map",
+                 "ship_consumer.o", "reload_bridge_ship.o", "r2d_bridge_ship.o",
+                 "core/libnova_script_reload.a", "core/reflection/libnova_reflection.a",
+                 "core/lib/libnova_foundation.a", *self.archives, *wasm_flags, "-o", exe_ship)
+        ship_out = self.run("ship_results", "node", exe_ship)
+        print(ship_out, flush=True)
+        check("PASS SHIPPING-EXCLUSION dev_inspect=0 host_v2=35 sess_v1=10" in ship_out and
+              "active=0 bytes=0 clean=1" in ship_out and "FAIL" not in ship_out,
+              "missing shipping_exclusion checks")
+
+        ship_obj_syms = self.run("ship_obj_symbols", self.nm, "-C",
+                                 "reload_bridge_ship.o", "r2d_bridge_ship.o", "ship_consumer.o").encode("utf-8")
+        ship_map = (self.out / "shipping_exclusion.map").read_bytes()
+        leaked_obj = [s.decode() for s in FORBIDDEN_SHIPPING_DEV_SYMBOLS if s in ship_obj_syms]
+        leaked_map = [s.decode() for s in FORBIDDEN_SHIPPING_DEV_SYMBOLS if s in ship_map]
+        check(not leaked_obj, f"Shipping object files leaked dev watch/inspect symbols: {leaked_obj}")
+        check(not leaked_map, f"Shipping link map leaked dev watch/inspect symbols: {leaked_map}")
+        print("PASS SHIPPING-SYMBOL-AUDIT leaked_obj=0 leaked_map=0", flush=True)
+        return {"devResults": dev_out.splitlines(), "shippingResults": ship_out.splitlines()}
 
     def exercise_nano_contract(self):
         # Generate real Standalone Nano AOT C++ using read-only templates/web/runtime2d_nano_aot_module.das.
@@ -495,8 +585,10 @@ def main():
     build.bridge()
     reload_output = build.exercise()
     r2d_results = build.exercise_r2d_script_host()
+    ergonomics_results = build.exercise_ergonomics_and_shipping()
     nano_results = build.exercise_nano_contract()
     targets = {"wasm": build.audit(reload_output, r2d_results, nano_results)}
+    targets["wasm"]["ergonomicsAndShipping"] = ergonomics_results
     targets["wasm"]["worldModes"] = build.exercise_world_modes()
     check(sources == fingerprint(), "source tree changed during verification")
     report = dict(revision=LOCK["REV"], version=version[1], sources=sources, targets=targets, deterministic=True)

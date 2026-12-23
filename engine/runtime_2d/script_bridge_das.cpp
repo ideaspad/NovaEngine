@@ -5,12 +5,17 @@
 
 #include "script_host_2d.hpp"
 #include "script_world_api.hpp"
+#include "../modules/dascript/dascript_diagnostics.hpp"
 #include "../modules/dascript/dascript_runtime_lease.hpp"
 
+#include <atomic>
 #include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if NOVA_DASCRIPT_DEV_INSPECT
+#include <time.h>
+#endif
 
 #include <daScript/ast/ast_handle.h>
 #include <daScript/daScript.h>
@@ -167,8 +172,15 @@ void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
     return Error{code, StringView("Runtime2D.Script"), StringView(message), pos};
 }
 
-[[nodiscard]] Result<void> ValidateSchemaDesc(const ScriptFieldSchemaDesc& schema, char* diag, size_t diagCap) noexcept {
-    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos) noexcept {
+[[nodiscard]] Result<void> ValidateSchemaDesc(const ScriptFieldSchemaDesc& schema, char* diag, size_t diagCap,
+                                              uint64_t* outFieldId = nullptr) noexcept {
+    if (outFieldId != nullptr) {
+        *outFieldId = 0u;
+    }
+    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos, uint64_t fid = 0u) noexcept {
+        if (outFieldId != nullptr) {
+            *outFieldId = fid;
+        }
         CopyBoundedUtf8(diag, diagCap, msg);
         return Result<void>::Failure(MakeScriptError(code, msg, pos));
     };
@@ -188,7 +200,7 @@ void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
         }
         for (uint32_t j = 0u; j < i; ++j) {
             if (schema.tombstoneFieldIds[j] == tomb) {
-                return fail(ErrorCode::AlreadyExists, "duplicate tombstoneFieldId in script field schema", 23u);
+                return fail(ErrorCode::AlreadyExists, "duplicate tombstoneFieldId in script field schema", 23u, tomb);
             }
         }
     }
@@ -198,14 +210,16 @@ void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
             return fail(ErrorCode::InvalidArgument, "script field schema has zero stableFieldId", 24u);
         }
         if ((f.flags & ScriptFieldTransient) != 0u && (f.flags & ScriptFieldSave) != 0u) {
-            return fail(ErrorCode::InvalidArgument, "script field combines Transient and Save", 25u);
+            return fail(ErrorCode::InvalidArgument, "script field combines Transient and Save", 25u, f.stableFieldId);
         }
         if (IsSchemaTombstone(schema, f.stableFieldId)) {
-            return fail(ErrorCode::IncompatibleContent, "script field schema reuses tombstoneFieldId", 26u);
+            return fail(ErrorCode::IncompatibleContent, "script field schema reuses tombstoneFieldId", 26u,
+                        f.stableFieldId);
         }
         for (uint32_t j = 0u; j < i; ++j) {
             if (schema.fields[j].stableFieldId == f.stableFieldId) {
-                return fail(ErrorCode::AlreadyExists, "duplicate stableFieldId in script field schema", 27u);
+                return fail(ErrorCode::AlreadyExists, "duplicate stableFieldId in script field schema", 27u,
+                            f.stableFieldId);
             }
         }
     }
@@ -214,12 +228,19 @@ void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
 
 [[nodiscard]] Result<void> CheckSchemaTransition(const ScriptFieldSchemaDesc& current,
                                                  const ScriptFieldSchemaDesc& candidate,
-                                                 char* diag, size_t diagCap) noexcept {
-    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos) noexcept {
+                                                 char* diag, size_t diagCap,
+                                                 uint64_t* outFieldId = nullptr) noexcept {
+    if (outFieldId != nullptr) {
+        *outFieldId = 0u;
+    }
+    auto fail = [&](ErrorCode code, const char* msg, uint32_t pos, uint64_t fid = 0u) noexcept {
+        if (outFieldId != nullptr) {
+            *outFieldId = fid;
+        }
         CopyBoundedUtf8(diag, diagCap, msg);
         return Result<void>::Failure(MakeScriptError(code, msg, pos));
     };
-    Result<void> valid = ValidateSchemaDesc(candidate, diag, diagCap);
+    Result<void> valid = ValidateSchemaDesc(candidate, diag, diagCap, outFieldId);
     if (valid.IsErr()) {
         return valid;
     }
@@ -231,30 +252,48 @@ void CopyBoundedView(char* dst, size_t cap, StringView src) noexcept {
         const uint64_t tomb = current.tombstoneFieldIds[i];
         if (FindSchemaField(candidate, tomb) != nullptr) {
             return fail(ErrorCode::IncompatibleContent,
-                        "candidate schema reuses tombstoneFieldId", 29u);
+                        "candidate schema reuses tombstoneFieldId", 29u, tomb);
         }
         if (!IsSchemaTombstone(candidate, tomb)) {
             return fail(ErrorCode::IncompatibleContent,
-                        "candidate schema dropped tombstoneFieldId", 30u);
+                        "candidate schema dropped tombstoneFieldId", 30u, tomb);
         }
     }
     for (uint32_t i = 0u; i < current.fieldCount; ++i) {
         const ScriptFieldDesc& oldField = current.fields[i];
         const ScriptFieldDesc* nextField = FindSchemaField(candidate, oldField.stableFieldId);
         if (nextField == nullptr) {
+            if ((oldField.flags & (ScriptFieldSave | ScriptFieldObserve)) != 0u &&
+                !IsSchemaTombstone(candidate, oldField.stableFieldId)) {
+                return fail(ErrorCode::IncompatibleContent,
+                            "candidate schema removed published field without tombstoneFieldId",
+                            37u, oldField.stableFieldId);
+            }
             continue;
         }
         if (oldField.exactTypeGuid != nextField->exactTypeGuid) {
             return fail(ErrorCode::IncompatibleContent,
-                        "candidate schema changed exactTypeGuid for stableFieldId", 31u);
+                        "candidate schema changed exactTypeGuid for stableFieldId", 31u, oldField.stableFieldId);
+        }
+        if ((oldField.flags & ScriptFieldReadable) != 0u && (nextField->flags & ScriptFieldReadable) == 0u) {
+            return fail(ErrorCode::IncompatibleContent,
+                        "candidate schema lost Readable contract flag", 38u, oldField.stableFieldId);
+        }
+        if ((oldField.flags & ScriptFieldWritable) != 0u && (nextField->flags & ScriptFieldWritable) == 0u) {
+            return fail(ErrorCode::IncompatibleContent,
+                        "candidate schema lost Writable contract flag", 39u, oldField.stableFieldId);
+        }
+        if ((oldField.flags & ScriptFieldExport) != 0u && (nextField->flags & ScriptFieldExport) == 0u) {
+            return fail(ErrorCode::IncompatibleContent,
+                        "candidate schema lost Export contract flag", 40u, oldField.stableFieldId);
         }
         if ((oldField.flags & ScriptFieldSave) != 0u && (nextField->flags & ScriptFieldSave) == 0u) {
             return fail(ErrorCode::IncompatibleContent,
-                        "candidate schema lost Save contract flag", 32u);
+                        "candidate schema lost Save contract flag", 32u, oldField.stableFieldId);
         }
         if ((oldField.flags & ScriptFieldObserve) != 0u && (nextField->flags & ScriptFieldObserve) == 0u) {
             return fail(ErrorCode::IncompatibleContent,
-                        "candidate schema lost Observe contract flag", 33u);
+                        "candidate schema lost Observe contract flag", 33u, oldField.stableFieldId);
         }
     }
     return Result<void>::Success();
@@ -270,7 +309,8 @@ int64_t GetField(ScriptStepCtx& ctx, int64_t fieldId, int64_t defaultValue) {
     }
     const uint64_t id = static_cast<uint64_t>(fieldId);
     if (ctx.schema != nullptr) {
-        if (IsSchemaTombstone(*ctx.schema, id) || FindSchemaField(*ctx.schema, id) == nullptr) {
+        const ScriptFieldDesc* desc = FindSchemaField(*ctx.schema, id);
+        if (IsSchemaTombstone(*ctx.schema, id) || desc == nullptr || (desc->flags & ScriptFieldReadable) == 0u) {
             if (!ctx.fields->schemaViolation) {
                 ctx.fields->schemaViolation = true;
                 ctx.fields->invalidFieldId = id;
@@ -2174,11 +2214,18 @@ struct DasProgramCandidate {
     das::SimFunction* fnReset = nullptr;
     bool isWorldContext = false;
     String sourceCopy;
+    char sourcePath[128]{};
     uint32_t version = 0u;
     bool hasSchema = false;
     ScriptFieldSchemaDesc schema{};
     bool hasStagedFields = false;
     ScriptFields stagedFields{};
+    uint32_t preservedFieldCount = 0u;
+    uint32_t addedFieldCount = 0u;
+    uint32_t droppedFieldCount = 0u;
+#if NOVA_DASCRIPT_DEV_INSPECT
+    uint64_t prepareDurationNs = 0u;
+#endif
 
     explicit DasProgramCandidate(AllocatorContext alloc) noexcept : sourceCopy(alloc) {}
     ~DasProgramCandidate() {
@@ -2215,32 +2262,50 @@ struct InvocationCleanup {
 };
 
 [[nodiscard]] Result<void> StageFieldsForSchema(const ScriptFields& currentFields,
+                                                bool hasCurrentSchema,
+                                                const ScriptFieldSchemaDesc& currentSchema,
                                                 const ScriptFieldSchemaDesc& targetSchema,
                                                 ScriptFields& outFields,
+                                                uint32_t& outPreserved,
+                                                uint32_t& outAdded,
+                                                uint32_t& outDropped,
+                                                uint64_t& outBadFieldId,
                                                 char* diag, size_t diagCap) noexcept {
+    outPreserved = 0u;
+    outAdded = 0u;
+    outDropped = 0u;
+    outBadFieldId = 0u;
     ScriptFields staged{};
     const uint32_t curCount = currentFields.count <= kMaxScriptFields ? currentFields.count : kMaxScriptFields;
     // Preserve values for fields that remain in the target schema.
     for (uint32_t i = 0u; i < curCount; ++i) {
         const ScriptFieldKV& kv = currentFields.entries[i];
         if (IsSchemaTombstone(targetSchema, kv.fieldId)) {
+            ++outDropped;
             continue;
         }
         if (const ScriptFieldDesc* target = FindSchemaField(targetSchema, kv.fieldId)) {
             if ((target->flags & ScriptFieldWritable) == 0u) {
+                outBadFieldId = kv.fieldId;
                 CopyBoundedUtf8(diag, diagCap, "cannot retain script state in a read-only field");
                 return Result<void>::Failure(
                     MakeScriptError(ErrorCode::IncompatibleContent, "script field became read-only", i));
             }
             if (staged.count >= kMaxScriptFields) {
+                outBadFieldId = kv.fieldId;
                 CopyBoundedUtf8(diag, diagCap, "script field capacity exceeded during migration");
                 return Result<void>::Failure(
                     MakeScriptError(ErrorCode::OutOfCapacity, "script field capacity exceeded", 17u));
             }
             staged.entries[staged.count++] = kv;
+            ++outPreserved;
+        } else {
+            ++outDropped;
         }
     }
     // Initialize newly added fields from declared defaults without truncating.
+    // Preserve implicit defaults of previously declared untouched fields if the
+    // new schema changes their defaultValue.
     for (uint32_t i = 0u; i < targetSchema.fieldCount; ++i) {
         const ScriptFieldDesc& desc = targetSchema.fields[i];
         // Read-only defaults are resolved by GetField. They must never enter
@@ -2256,17 +2321,50 @@ struct InvocationCleanup {
             }
         }
         if (!exists) {
+            const ScriptFieldDesc* oldDesc = hasCurrentSchema ? FindSchemaField(currentSchema, desc.stableFieldId) : nullptr;
+            if (oldDesc != nullptr) {
+                if (oldDesc->defaultValue != desc.defaultValue) {
+                    if (staged.count >= kMaxScriptFields) {
+                        outBadFieldId = desc.stableFieldId;
+                        CopyBoundedUtf8(diag, diagCap, "script field capacity exceeded during migration");
+                        return Result<void>::Failure(
+                            MakeScriptError(ErrorCode::OutOfCapacity, "script field capacity exceeded", 17u));
+                    }
+                    staged.entries[staged.count++] = ScriptFieldKV{desc.stableFieldId, oldDesc->defaultValue};
+                }
+                ++outPreserved;
+                continue;
+            }
             if (staged.count >= kMaxScriptFields) {
+                outBadFieldId = desc.stableFieldId;
                 CopyBoundedUtf8(diag, diagCap, "script field capacity exceeded during migration");
                 return Result<void>::Failure(
                     MakeScriptError(ErrorCode::OutOfCapacity, "script field capacity exceeded", 17u));
             }
             staged.entries[staged.count++] = ScriptFieldKV{desc.stableFieldId, desc.defaultValue};
+            ++outAdded;
         }
     }
     outFields = staged;
     return Result<void>::Success();
 }
+
+#if NOVA_DASCRIPT_DEV_INSPECT
+[[nodiscard]] uint64_t DefaultHostMonotonicNs() noexcept {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+#else
+    struct timespec ts{};
+    if (timespec_get(&ts, TIME_UTC) == TIME_UTC) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+#endif
+    return 0u;
+}
+#endif
 
 } // namespace
 
@@ -2282,6 +2380,35 @@ struct DasScriptHostImpl {
     bool hasSchema = false;
     ScriptFieldSchemaDesc schema{};
     char lastDiag[256]{};
+    nova::dascript::StructuredScriptDiagnostic lastStructuredDiag{};
+
+#if NOVA_DASCRIPT_DEV_INSPECT
+    struct DevInspectState {
+        uint64_t lastReloadDurationNs = 0u;
+        uint64_t lastReloadGeneration = 0u;
+        uint32_t reloadSuccessCount = 0u;
+        uint32_t reloadFailureCount = 0u;
+        uint32_t lastPreservedFieldCount = 0u;
+        uint32_t lastAddedFieldCount = 0u;
+        uint32_t lastDroppedFieldCount = 0u;
+
+        uint64_t stepCount = 0u;
+        uint64_t lastStepDurationNs = 0u;
+        uint64_t maxStepDurationNs = 0u;
+        uint64_t totalStepDurationNs = 0u;
+
+        nova::dascript::StructuredScriptDiagnostic errorHistory[nova::dascript::kMaxDevErrorHistory]{};
+        uint32_t errorHistoryHead = 0u;
+        uint32_t errorHistoryCount = 0u;
+        uint32_t totalErrorCount = 0u;
+
+        nova::dascript::DevWatchCallback watchCallback = nullptr;
+        void* watchUserData = nullptr;
+        nova::dascript::DevMonotonicClockFn clockFn = nullptr;
+        void* clockUserData = nullptr;
+    };
+    DevInspectState dev{};
+#endif
 
     explicit DasScriptHostImpl(AllocatorContext alloc) noexcept : allocator(alloc) {}
     ~DasScriptHostImpl() {
@@ -2291,12 +2418,106 @@ struct DasScriptHostImpl {
         active = nullptr;
     }
 
+#if NOVA_DASCRIPT_DEV_INSPECT
+    [[nodiscard]] uint64_t SampleDevClockNs() const noexcept {
+        if (dev.clockFn != nullptr) {
+            return dev.clockFn(dev.clockUserData);
+        }
+        return DefaultHostMonotonicNs();
+    }
+
+    void PushDevError(const nova::dascript::StructuredScriptDiagnostic& diag) noexcept {
+        dev.errorHistory[dev.errorHistoryHead] = diag;
+        dev.errorHistoryHead = (dev.errorHistoryHead + 1u) % nova::dascript::kMaxDevErrorHistory;
+        if (dev.errorHistoryCount < nova::dascript::kMaxDevErrorHistory) {
+            ++dev.errorHistoryCount;
+        }
+        ++dev.totalErrorCount;
+    }
+
+    void EmitDevWatch(nova::dascript::DevWatchEventKind kind, uint64_t gen, uint64_t durationNs,
+                      uint32_t preserved = 0u, uint32_t added = 0u, uint32_t dropped = 0u) const noexcept {
+        if (dev.watchCallback == nullptr) {
+            return;
+        }
+        nova::dascript::DevWatchEvent ev{};
+        ev.kind = kind;
+        ev.generation = gen;
+        ev.durationNs = durationNs;
+        ev.preservedFields = preserved;
+        ev.addedFields = added;
+        ev.droppedFields = dropped;
+        ev.diagnostic = lastStructuredDiag;
+        dev.watchCallback(dev.watchUserData, ev);
+    }
+
+    void RecordStepTiming(uint64_t elapsedNs, bool failed, bool runtimeException) noexcept {
+        ++dev.stepCount;
+        dev.lastStepDurationNs = elapsedNs;
+        if (elapsedNs > dev.maxStepDurationNs) {
+            dev.maxStepDurationNs = elapsedNs;
+        }
+        dev.totalStepDurationNs += elapsedNs;
+        EmitDevWatch(failed ? (runtimeException ? nova::dascript::DevWatchEventKind::RuntimeError
+                                                : nova::dascript::DevWatchEventKind::StepFailed)
+                            : nova::dascript::DevWatchEventKind::StepCompleted,
+                     programGeneration, elapsedNs);
+    }
+#endif
+
+    void RecordStructuredFailure(ErrorCode code, nova::dascript::DiagnosticCategory category,
+                                 const char* sourceFile, uint32_t line, uint32_t column,
+                                 const char* message, uint64_t fieldId = 0u,
+                                 uint64_t attemptedGen = 0u) noexcept {
+        nova::dascript::StructuredScriptDiagnostic s{};
+        s.code = code;
+        s.category = category;
+        s.line = line;
+        s.column = column;
+        s.fieldId = fieldId;
+        s.lastKnownGoodGeneration = active != nullptr ? programGeneration : 0u;
+        s.attemptedGeneration = attemptedGen != 0u ? attemptedGen : s.lastKnownGoodGeneration;
+        const char* fileToCopy = (sourceFile != nullptr && sourceFile[0] != '\0')
+                                     ? sourceFile
+                                     : (active != nullptr ? active->sourcePath : "");
+        nova::dascript::detail::CopyUtf8Bounded(s.sourceFile, sizeof(s.sourceFile), fileToCopy);
+        nova::dascript::detail::CopyUtf8Bounded(s.message, sizeof(s.message), message);
+        lastStructuredDiag = s;
+#if NOVA_DASCRIPT_DEV_INSPECT
+        PushDevError(s);
+#endif
+    }
+
+    void ClearStructuredSuccess() noexcept {
+        lastStructuredDiag = nova::dascript::StructuredScriptDiagnostic{};
+        lastStructuredDiag.lastKnownGoodGeneration = active != nullptr ? programGeneration : 0u;
+        lastStructuredDiag.attemptedGeneration = lastStructuredDiag.lastKnownGoodGeneration;
+        if (active != nullptr) {
+            nova::dascript::detail::CopyUtf8Bounded(lastStructuredDiag.sourceFile,
+                                                    sizeof(lastStructuredDiag.sourceFile), active->sourcePath);
+        }
+    }
+
+    void FormatRuntimeExceptionDiag(const char* sourceFile, uint32_t line, uint32_t column,
+                                    const char* excMsg) noexcept {
+        if (sourceFile != nullptr && sourceFile[0] != '\0' && line != 0u) {
+            const int n = snprintf(lastDiag, sizeof(lastDiag), "%s:%u:%u: ", sourceFile,
+                                   static_cast<unsigned int>(line), static_cast<unsigned int>(column));
+            const size_t offset = n > 0 && static_cast<size_t>(n) < sizeof(lastDiag) ? static_cast<size_t>(n) : 0u;
+            CopyBoundedUtf8(lastDiag + offset, sizeof(lastDiag) - offset, excMsg);
+        } else {
+            CopyBoundedUtf8(lastDiag, sizeof(lastDiag), excMsg);
+        }
+    }
+
     Result<void> AcquireLease() noexcept {
         try {
             lease.Acquire(&InitRuntime2DDasCore, &RegisterRuntime2DModule, &FinalizeRuntime2DInit, &ShutdownRuntime2DDas);
             return Result<void>::Success();
         } catch (...) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "daScript runtime lease initialization failed");
+            RecordStructuredFailure(ErrorCode::InternalError, nova::dascript::DiagnosticCategory::Internal,
+                                    "", 0u, 0u, lastDiag);
             return Result<void>::Failure(
                 MakeScriptError(ErrorCode::InternalError, "daScript runtime lease init failed", 1u));
         }
@@ -2305,6 +2526,8 @@ struct DasScriptHostImpl {
     Result<void> FieldCapacityFailure() noexcept {
         constexpr const char* message = "script field capacity exceeded";
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), message);
+        RecordStructuredFailure(ErrorCode::OutOfCapacity, nova::dascript::DiagnosticCategory::Capacity,
+                                active != nullptr ? active->sourcePath : "", 0u, 0u, message);
         return Result<void>::Failure(MakeScriptError(ErrorCode::OutOfCapacity, message, 17u));
     }
 
@@ -2313,43 +2536,83 @@ struct DasScriptHostImpl {
         snprintf(msg, sizeof(msg), "script field schema violation field=%llu",
                  static_cast<unsigned long long>(fieldId));
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), msg);
+        RecordStructuredFailure(ErrorCode::IncompatibleContent, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                active != nullptr ? active->sourcePath : "", 0u, 0u, msg, fieldId);
         return Result<void>::Failure(
             MakeScriptError(ErrorCode::IncompatibleContent, "script field schema violation", 18u));
     }
 
     Result<DasProgramCandidate*> BuildCandidate(StringView moduleName, StringView dasSource, bool isReload,
                                                 const ScriptFieldSchemaDesc* candidateSchema) noexcept {
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tStartNs = SampleDevClockNs();
+#endif
+        const uint64_t attemptedGen = isReload ? (programGeneration + 1u) : (programGeneration + 1u);
+        auto emitRejected = [&]() noexcept {
+#if NOVA_DASCRIPT_DEV_INSPECT
+            if (isReload) {
+                const uint64_t tEndNs = SampleDevClockNs();
+                ++dev.reloadFailureCount;
+                EmitDevWatch(nova::dascript::DevWatchEventKind::ReloadRejected, attemptedGen,
+                             tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u);
+            }
+#endif
+        };
+
         if (moduleName.IsEmpty() || dasSource.IsEmpty() || moduleName.Size() >= kMaxModuleNameBytes ||
             dasSource.Size() > kMaxScriptSourceBytes ||
             memchr(moduleName.Data(), 0, moduleName.Size()) != nullptr ||
             memchr(dasSource.Data(), 0, dasSource.Size()) != nullptr) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "empty or invalid moduleName or dasSource");
+            RecordStructuredFailure(ErrorCode::InvalidArgument, nova::dascript::DiagnosticCategory::InputValidation,
+                                    "", 0u, 0u, lastDiag, 0u, attemptedGen);
+            emitRejected();
             return Result<DasProgramCandidate*>::Failure(
                 MakeScriptError(ErrorCode::InvalidArgument, "invalid script source", 1u));
         }
 
+        char vpath[128]{};
+        snprintf(vpath, sizeof(vpath), "res://%.*s", static_cast<int>(moduleName.Size()), moduleName.Data());
+
         const uint32_t activeVersion = active != nullptr ? active->version : 0u;
         if (isReload && activeVersion == UINT32_MAX) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "script version exhausted");
+            RecordStructuredFailure(ErrorCode::Overflow, nova::dascript::DiagnosticCategory::Capacity,
+                                    vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+            emitRejected();
             return Result<DasProgramCandidate*>::Failure(
                 MakeScriptError(ErrorCode::Overflow, "script version exhausted", 19u));
         }
 
         ScriptFields stagedFields{};
         bool hasStagedFields = false;
+        uint32_t stagedPreserved = 0u;
+        uint32_t stagedAdded = 0u;
+        uint32_t stagedDropped = 0u;
         if (candidateSchema != nullptr) {
-            Result<void> schemaCheck = (isReload && hasSchema)
-                                           ? CheckSchemaTransition(schema, *candidateSchema, lastDiag, sizeof(lastDiag))
-                                           : ValidateSchemaDesc(*candidateSchema, lastDiag, sizeof(lastDiag));
+            uint64_t badFieldId = 0u;
+            Result<void> schemaCheck =
+                (isReload && hasSchema)
+                    ? CheckSchemaTransition(schema, *candidateSchema, lastDiag, sizeof(lastDiag), &badFieldId)
+                    : ValidateSchemaDesc(*candidateSchema, lastDiag, sizeof(lastDiag), &badFieldId);
             if (schemaCheck.IsErr()) {
                 ++bindingFailures;
+                RecordStructuredFailure(schemaCheck.Code(),
+                                        (isReload && hasSchema) ? nova::dascript::DiagnosticCategory::Migration
+                                                                : nova::dascript::DiagnosticCategory::Schema,
+                                        vpath, 0u, 0u, lastDiag, badFieldId, attemptedGen);
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(schemaCheck.GetError());
             }
             if (isReload) {
-                Result<void> stageRes =
-                    StageFieldsForSchema(fields, *candidateSchema, stagedFields, lastDiag, sizeof(lastDiag));
+                Result<void> stageRes = StageFieldsForSchema(fields, hasSchema, schema, *candidateSchema,
+                                                             stagedFields, stagedPreserved, stagedAdded, stagedDropped,
+                                                             badFieldId, lastDiag, sizeof(lastDiag));
                 if (stageRes.IsErr()) {
                     ++bindingFailures;
+                    RecordStructuredFailure(stageRes.Code(), nova::dascript::DiagnosticCategory::Migration,
+                                            vpath, 0u, 0u, lastDiag, badFieldId, attemptedGen);
+                    emitRejected();
                     return Result<DasProgramCandidate*>::Failure(stageRes.GetError());
                 }
                 hasStagedFields = true;
@@ -2361,16 +2624,22 @@ struct DasScriptHostImpl {
             candidate = new (std::nothrow) DasProgramCandidate(allocator);
             if (candidate == nullptr) {
                 CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "candidate host OOM");
+                RecordStructuredFailure(ErrorCode::OutOfMemory, nova::dascript::DiagnosticCategory::Capacity,
+                                        vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::OutOfMemory, "candidate host OOM", 2u));
             }
             if (!candidate->sourceCopy.TryAssignCString(dasSource)) {
                 delete candidate;
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "source copy OOM");
+                RecordStructuredFailure(ErrorCode::OutOfMemory, nova::dascript::DiagnosticCategory::Capacity,
+                                        vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::OutOfMemory, "source copy OOM", 2u));
             }
-            char vpath[128]{};
-            snprintf(vpath, sizeof(vpath), "res://%.*s", static_cast<int>(moduleName.Size()), moduleName.Data());
+            CopyBoundedUtf8(candidate->sourcePath, sizeof(candidate->sourcePath), vpath);
 
             auto access = das::make_smart<das::FileAccess>();
             char builtin[512]{};
@@ -2395,12 +2664,20 @@ struct DasScriptHostImpl {
                     const size_t offset = n > 0 && static_cast<size_t>(n) < sizeof(lastDiag)
                                               ? static_cast<size_t>(n) : 0u;
                     CopyBoundedUtf8(lastDiag + offset, sizeof(lastDiag) - offset, error.what.c_str());
+                    RecordStructuredFailure(ErrorCode::InvalidArgument,
+                                            nova::dascript::detail::ClassifyCompileMessage(error.what.c_str()),
+                                            vpath, error.at.line, error.at.column, error.what.c_str(),
+                                            0u, attemptedGen);
                 } else {
                     const auto logStr = log.str();
-                    CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
-                                    logStr.empty() ? "daScript compile failed" : logStr.c_str());
+                    const char* msg = logStr.empty() ? "daScript compile failed" : logStr.c_str();
+                    CopyBoundedUtf8(lastDiag, sizeof(lastDiag), msg);
+                    RecordStructuredFailure(ErrorCode::InvalidArgument,
+                                            nova::dascript::DiagnosticCategory::Compile,
+                                            vpath, 0u, 0u, msg, 0u, attemptedGen);
                 }
                 delete candidate;
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::InvalidArgument, "daScript compile failed", 3u));
             }
@@ -2413,6 +2690,9 @@ struct DasScriptHostImpl {
                     delete candidate;
                     ++bindingFailures;
                     CopyBoundedUtf8(lastDiag, sizeof(lastDiag), msg);
+                    RecordStructuredFailure(ErrorCode::CompileFailed, nova::dascript::DiagnosticCategory::Policy,
+                                            vpath, 0u, 0u, msg, 0u, attemptedGen);
+                    emitRejected();
                     return Result<DasProgramCandidate*>::Failure(
                         MakeScriptError(ErrorCode::CompileFailed, "unapproved script option", 8u));
                 }
@@ -2421,15 +2701,30 @@ struct DasScriptHostImpl {
             candidate->context = new (std::nothrow) das::Context(candidate->program->getContextStackSize());
             if (candidate->context == nullptr) {
                 delete candidate;
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "daScript context OOM");
+                RecordStructuredFailure(ErrorCode::OutOfMemory, nova::dascript::DiagnosticCategory::Capacity,
+                                        vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::OutOfMemory, "daScript context OOM", 4u));
             }
             if (!candidate->program->simulate(*candidate->context, log)) {
+                uint32_t errLine = 0u;
+                uint32_t errCol = 0u;
+                const auto logStr = log.str();
+                const char* simMsg = logStr.empty() ? "daScript simulate failed" : logStr.c_str();
+                if (!candidate->program->errors.empty()) {
+                    const auto& err = candidate->program->errors[0];
+                    errLine = err.at.line;
+                    errCol = err.at.column;
+                    simMsg = err.what.c_str();
+                }
+                CopyBoundedUtf8(lastDiag, sizeof(lastDiag), simMsg);
+                RecordStructuredFailure(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::LinkSimulate,
+                                        vpath, errLine, errCol, simMsg, 0u, attemptedGen);
                 delete candidate;
                 ++bindingFailures;
-                const auto logStr = log.str();
-                CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
-                                logStr.empty() ? "daScript simulate failed" : logStr.c_str());
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::InvalidState, "daScript simulate failed", 5u));
             }
@@ -2452,6 +2747,9 @@ struct DasScriptHostImpl {
                 ++bindingFailures;
                 CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
                                 "missing or incompatible export on_step(var world: Runtime2DWorldCtx | Runtime2DStepCtx)");
+                RecordStructuredFailure(ErrorCode::IncompatibleContent, nova::dascript::DiagnosticCategory::Binding,
+                                        vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::IncompatibleContent, "invalid on_step signature", 6u));
             }
@@ -2460,6 +2758,9 @@ struct DasScriptHostImpl {
                 ++bindingFailures;
                 CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
                                 "hot-reload cannot switch between Runtime2DStepCtx and Runtime2DWorldCtx");
+                RecordStructuredFailure(ErrorCode::IncompatibleContent, nova::dascript::DiagnosticCategory::Binding,
+                                        vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+                emitRejected();
                 return Result<DasProgramCandidate*>::Failure(
                     MakeScriptError(ErrorCode::IncompatibleContent, "hot-reload script mode mismatch", 6u));
             }
@@ -2478,6 +2779,9 @@ struct DasScriptHostImpl {
                     CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
                                     isWorldMode ? "incompatible export on_reset(var world: Runtime2DWorldCtx)"
                                                 : "incompatible export on_reset(var ctx: Runtime2DStepCtx)");
+                    RecordStructuredFailure(ErrorCode::IncompatibleContent, nova::dascript::DiagnosticCategory::Binding,
+                                            vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+                    emitRejected();
                     return Result<DasProgramCandidate*>::Failure(
                         MakeScriptError(ErrorCode::IncompatibleContent, "invalid on_reset signature", 9u));
                 }
@@ -2492,12 +2796,26 @@ struct DasScriptHostImpl {
                 candidate->schema = *candidateSchema;
                 candidate->hasStagedFields = hasStagedFields;
                 candidate->stagedFields = stagedFields;
+                candidate->preservedFieldCount = stagedPreserved;
+                candidate->addedFieldCount = stagedAdded;
+                candidate->droppedFieldCount = stagedDropped;
+            } else if (isReload) {
+                candidate->preservedFieldCount = fields.count <= kMaxScriptFields ? fields.count : kMaxScriptFields;
             }
+#if NOVA_DASCRIPT_DEV_INSPECT
+            {
+                const uint64_t tEndNs = SampleDevClockNs();
+                candidate->prepareDurationNs = tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u;
+            }
+#endif
             return Result<DasProgramCandidate*>::Success(candidate);
         } catch (...) {
             delete candidate;
             ++bindingFailures;
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "daScript exception caught at bridge boundary");
+            RecordStructuredFailure(ErrorCode::InternalError, nova::dascript::DiagnosticCategory::Internal,
+                                    vpath, 0u, 0u, lastDiag, 0u, attemptedGen);
+            emitRejected();
             return Result<DasProgramCandidate*>::Failure(
                 MakeScriptError(ErrorCode::InternalError, "daScript bridge exception", 7u));
         }
@@ -2511,14 +2829,21 @@ struct DasScriptHostImpl {
 
     [[nodiscard]] Result<void> PendingReloadFailure() noexcept {
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "commit or cancel the prepared reload first");
+        RecordStructuredFailure(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                active != nullptr ? active->sourcePath : "", 0u, 0u, lastDiag);
         return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "prepared reload pending", 35u));
     }
 
     Result<void> CommitPrepared() noexcept {
         if (prepared == nullptr) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "no prepared reload candidate");
+            RecordStructuredFailure(ErrorCode::NotFound, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                    active != nullptr ? active->sourcePath : "", 0u, 0u, lastDiag);
             return Result<void>::Failure(MakeScriptError(ErrorCode::NotFound, "no prepared reload candidate", 34u));
         }
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tCommitStartNs = SampleDevClockNs();
+#endif
         // No-allocation, no-fail atomic swap of active candidate and staged state.
         DasProgramCandidate* oldActive = active;
         active = prepared;
@@ -2531,8 +2856,31 @@ struct DasScriptHostImpl {
         if (active->hasStagedFields) {
             fields = active->stagedFields;
         }
+        const uint32_t preserved = active->preservedFieldCount;
+        const uint32_t added = active->addedFieldCount;
+        const uint32_t dropped = active->droppedFieldCount;
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t prepNs = active->prepareDurationNs;
+#endif
         delete oldActive;
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+        ClearStructuredSuccess();
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tCommitEndNs = SampleDevClockNs();
+        const uint64_t commitNs = tCommitEndNs >= tCommitStartNs ? (tCommitEndNs - tCommitStartNs) : 0u;
+        dev.lastReloadDurationNs = prepNs + commitNs;
+        dev.lastReloadGeneration = programGeneration;
+        ++dev.reloadSuccessCount;
+        dev.lastPreservedFieldCount = preserved;
+        dev.lastAddedFieldCount = added;
+        dev.lastDroppedFieldCount = dropped;
+        EmitDevWatch(nova::dascript::DevWatchEventKind::ReloadCommitted, programGeneration,
+                     dev.lastReloadDurationNs, preserved, added, dropped);
+#else
+        (void)preserved;
+        (void)added;
+        (void)dropped;
+#endif
         return Result<void>::Success();
     }
 
@@ -2547,14 +2895,20 @@ struct DasScriptHostImpl {
         const StringView worldDigest = world.PresentationProtocolDigest();
         if (!worldDigest.IsEmpty() && worldDigest != StringView(kScriptPresentationProtocolDigestSha256)) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "presentation protocol digest mismatch");
+            RecordStructuredFailure(ErrorCode::IncompatibleContent, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                    active->sourcePath, 0u, 0u, lastDiag);
             const Error err = MakeScriptError(ErrorCode::IncompatibleContent, "presentation protocol digest mismatch", 40u);
             world.LatchScriptFault(err);
             return Result<void>::Failure(err);
         }
         if (fn == nullptr) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+            ClearStructuredSuccess();
             return Result<void>::Success();
         }
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tStartNs = SampleDevClockNs();
+#endif
         ScriptWorldBridgeCtx bridgeCtx{};
         bridgeCtx.world = &world;
         bridgeCtx.stepInfo = world.StepInfo();
@@ -2567,14 +2921,28 @@ struct DasScriptHostImpl {
             vec4f arg = das::cast<ScriptWorldBridgeCtx*>::from(&bridgeCtx);
             active->context->evalWithCatch(fn, &arg);
             if (const char* exc = active->context->getException()) {
-                CopyBoundedUtf8(lastDiag, sizeof(lastDiag),
-                                exc[0] != '\0' ? exc : opLabel);
+                const uint32_t line = active->context->exceptionAt.line;
+                const uint32_t col = active->context->exceptionAt.column;
+                const char* excMsg = exc[0] != '\0' ? exc : opLabel;
+                FormatRuntimeExceptionDiag(active->sourcePath, line, col, excMsg);
+                RecordStructuredFailure(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::RuntimeException,
+                                        active->sourcePath, line, col, excMsg);
+#if NOVA_DASCRIPT_DEV_INSPECT
+                const uint64_t tEndNs = SampleDevClockNs();
+                RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, true);
+#endif
                 const Error err = MakeScriptError(ErrorCode::InvalidState, opLabel, 41u);
                 world.LatchScriptFault(err);
                 return Result<void>::Failure(err);
             }
         } catch (...) {
             CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "C++ exception during daScript world invocation");
+            RecordStructuredFailure(ErrorCode::InternalError, nova::dascript::DiagnosticCategory::Internal,
+                                    active->sourcePath, 0u, 0u, lastDiag);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = SampleDevClockNs();
+            RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, true);
+#endif
             const Error err = MakeScriptError(ErrorCode::InternalError, "daScript world exception", 42u);
             world.LatchScriptFault(err);
             return Result<void>::Failure(err);
@@ -2584,6 +2952,12 @@ struct DasScriptHostImpl {
             const auto fe = bridgeCtx.batch.errorLatch.First();
             const Error err = MakeScriptError(ContractErrorToErrorCode(fe.code), "script batch error latched", fe.opIndex);
             CopyBoundedView(lastDiag, sizeof(lastDiag), err.message);
+            RecordStructuredFailure(err.code, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                    active->sourcePath, 0u, 0u, lastDiag, fe.fieldId);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = SampleDevClockNs();
+            RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, false);
+#endif
             if (!world.ErrorLatch().hasError) {
                 world.LatchFirstError(fe);
             }
@@ -2592,12 +2966,110 @@ struct DasScriptHostImpl {
         const ScriptErrorLatch latch = world.ErrorLatch();
         if (latch.hasError) {
             CopyBoundedView(lastDiag, sizeof(lastDiag), latch.firstError.message);
+            RecordStructuredFailure(latch.firstError.code, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                    active->sourcePath, 0u, 0u, lastDiag);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = SampleDevClockNs();
+            RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, false);
+#endif
             return Result<void>::Failure(latch.firstError);
         }
         CopyBoundedUtf8(lastDiag, sizeof(lastDiag), "ok");
+        ClearStructuredSuccess();
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tEndNs = SampleDevClockNs();
+        RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, false, false);
+#endif
         return Result<void>::Success();
     }
 };
+
+namespace {
+
+constexpr uint32_t kMaxRegisteredDasHosts = 64u;
+
+struct HostRegistryEntry {
+    const DasScriptHost2D* host = nullptr;
+    DasScriptHostImpl* impl = nullptr;
+};
+
+struct HostRegistry {
+    HostRegistryEntry entries[kMaxRegisteredDasHosts]{};
+    std::atomic<uint32_t> spinLock{0u};
+};
+
+HostRegistry& SharedHostRegistry() noexcept {
+    static HostRegistry s_registry{};
+    return s_registry;
+}
+
+void LockRegistry(HostRegistry& reg) noexcept {
+    while (reg.spinLock.exchange(1u, std::memory_order_acquire) != 0u) {
+    }
+}
+
+void UnlockRegistry(HostRegistry& reg) noexcept {
+    reg.spinLock.store(0u, std::memory_order_release);
+}
+
+void RegisterHostImpl(const DasScriptHost2D* host, DasScriptHostImpl* impl) noexcept {
+    if (host == nullptr || impl == nullptr) {
+        return;
+    }
+    HostRegistry& reg = SharedHostRegistry();
+    LockRegistry(reg);
+    for (uint32_t i = 0u; i < kMaxRegisteredDasHosts; ++i) {
+        if (reg.entries[i].host == host) {
+            reg.entries[i].impl = impl;
+            UnlockRegistry(reg);
+            return;
+        }
+    }
+    for (uint32_t i = 0u; i < kMaxRegisteredDasHosts; ++i) {
+        if (reg.entries[i].host == nullptr) {
+            reg.entries[i].host = host;
+            reg.entries[i].impl = impl;
+            UnlockRegistry(reg);
+            return;
+        }
+    }
+    UnlockRegistry(reg);
+}
+
+void UnregisterHostImpl(const DasScriptHost2D* host) noexcept {
+    if (host == nullptr) {
+        return;
+    }
+    HostRegistry& reg = SharedHostRegistry();
+    LockRegistry(reg);
+    for (uint32_t i = 0u; i < kMaxRegisteredDasHosts; ++i) {
+        if (reg.entries[i].host == host) {
+            reg.entries[i].host = nullptr;
+            reg.entries[i].impl = nullptr;
+            break;
+        }
+    }
+    UnlockRegistry(reg);
+}
+
+[[nodiscard]] DasScriptHostImpl* LookupHostImpl(const DasScriptHost2D* host) noexcept {
+    if (host == nullptr) {
+        return nullptr;
+    }
+    HostRegistry& reg = SharedHostRegistry();
+    LockRegistry(reg);
+    DasScriptHostImpl* found = nullptr;
+    for (uint32_t i = 0u; i < kMaxRegisteredDasHosts; ++i) {
+        if (reg.entries[i].host == host) {
+            found = reg.entries[i].impl;
+            break;
+        }
+    }
+    UnlockRegistry(reg);
+    return found;
+}
+
+} // namespace
 
 DasScriptHost2D::~DasScriptHost2D() {
     Shutdown();
@@ -2622,10 +3094,12 @@ Result<void> DasScriptHost2D::Initialize(AllocatorContext allocator) noexcept {
         Shutdown();
         return leaseRes;
     }
+    RegisterHostImpl(this, m_impl);
     return Result<void>::Success();
 }
 
 void DasScriptHost2D::Shutdown() noexcept {
+    UnregisterHostImpl(this);
     if (m_impl != nullptr) {
         m_impl->~DasScriptHostImpl();
         m_allocator.deallocate(m_allocator.state, m_impl, sizeof(DasScriptHostImpl), alignof(DasScriptHostImpl));
@@ -2674,15 +3148,23 @@ Result<void> DasScriptHost2D::BindFieldSchema(const ScriptFieldSchemaDesc& candi
     }
     if (m_impl->prepared != nullptr) {
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "cannot rebind schema while reload is prepared");
+        m_impl->RecordStructuredFailure(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::Schema,
+                                        m_impl->active != nullptr ? m_impl->active->sourcePath : "", 0u, 0u,
+                                        m_impl->lastDiag);
         return Result<void>::Failure(
             MakeScriptError(ErrorCode::InvalidState, "prepared reload pending", 35u));
     }
-    Result<void> check = m_impl->hasSchema
-                             ? CheckSchemaTransition(m_impl->schema, candidateSchema, m_impl->lastDiag,
-                                                     sizeof(m_impl->lastDiag))
-                             : ValidateSchemaDesc(candidateSchema, m_impl->lastDiag, sizeof(m_impl->lastDiag));
+    uint64_t badFieldId = 0u;
+    Result<void> check =
+        m_impl->hasSchema
+            ? CheckSchemaTransition(m_impl->schema, candidateSchema, m_impl->lastDiag, sizeof(m_impl->lastDiag),
+                                    &badFieldId)
+            : ValidateSchemaDesc(candidateSchema, m_impl->lastDiag, sizeof(m_impl->lastDiag), &badFieldId);
     if (check.IsErr()) {
         ++m_impl->bindingFailures;
+        m_impl->RecordStructuredFailure(check.Code(), nova::dascript::DiagnosticCategory::Schema,
+                                        m_impl->active != nullptr ? m_impl->active->sourcePath : "", 0u, 0u,
+                                        m_impl->lastDiag, badFieldId);
         return check;
     }
     // Validate currently held fields against the target schema before committing.
@@ -2699,6 +3181,7 @@ Result<void> DasScriptHost2D::BindFieldSchema(const ScriptFieldSchemaDesc& candi
     m_impl->schema = candidateSchema;
     m_impl->hasSchema = true;
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    m_impl->ClearStructuredSuccess();
     return Result<void>::Success();
 }
 
@@ -2735,8 +3218,17 @@ Result<void> DasScriptHost2D::LoadSource(StringView moduleName, StringView dasSo
     m_impl->active = built.Value();
     ++m_impl->programGeneration;
     m_impl->fields = ScriptFields{};
+#if NOVA_DASCRIPT_DEV_INSPECT
+    const uint64_t loadNs = m_impl->active->prepareDurationNs;
+#endif
     delete oldActive;
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    m_impl->ClearStructuredSuccess();
+#if NOVA_DASCRIPT_DEV_INSPECT
+    m_impl->dev.lastReloadDurationNs = loadNs;
+    m_impl->dev.lastReloadGeneration = m_impl->programGeneration;
+    m_impl->EmitDevWatch(nova::dascript::DevWatchEventKind::Load, m_impl->programGeneration, loadNs);
+#endif
     return Result<void>::Success();
 }
 
@@ -2746,6 +3238,9 @@ Result<void> DasScriptHost2D::PrepareReload(StringView moduleName, StringView da
     }
     if (m_impl->prepared != nullptr) {
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "prepared reload candidate already pending");
+        m_impl->RecordStructuredFailure(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                        m_impl->active != nullptr ? m_impl->active->sourcePath : "", 0u, 0u,
+                                        m_impl->lastDiag);
         return Result<void>::Failure(
             MakeScriptError(ErrorCode::InvalidState, "prepared reload already pending", 36u));
     }
@@ -2755,6 +3250,12 @@ Result<void> DasScriptHost2D::PrepareReload(StringView moduleName, StringView da
     }
     m_impl->prepared = built.Value();
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    m_impl->ClearStructuredSuccess();
+#if NOVA_DASCRIPT_DEV_INSPECT
+    m_impl->EmitDevWatch(nova::dascript::DevWatchEventKind::ReloadPrepared, m_impl->programGeneration + 1u,
+                         m_impl->prepared->prepareDurationNs, m_impl->prepared->preservedFieldCount,
+                         m_impl->prepared->addedFieldCount, m_impl->prepared->droppedFieldCount);
+#endif
     return Result<void>::Success();
 }
 
@@ -2765,6 +3266,9 @@ Result<void> DasScriptHost2D::PrepareReloadWithSchema(StringView moduleName, Str
     }
     if (m_impl->prepared != nullptr) {
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "prepared reload candidate already pending");
+        m_impl->RecordStructuredFailure(ErrorCode::InvalidState, nova::dascript::DiagnosticCategory::RuntimeContract,
+                                        m_impl->active != nullptr ? m_impl->active->sourcePath : "", 0u, 0u,
+                                        m_impl->lastDiag);
         return Result<void>::Failure(
             MakeScriptError(ErrorCode::InvalidState, "prepared reload already pending", 36u));
     }
@@ -2774,6 +3278,12 @@ Result<void> DasScriptHost2D::PrepareReloadWithSchema(StringView moduleName, Str
     }
     m_impl->prepared = built.Value();
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    m_impl->ClearStructuredSuccess();
+#if NOVA_DASCRIPT_DEV_INSPECT
+    m_impl->EmitDevWatch(nova::dascript::DevWatchEventKind::ReloadPrepared, m_impl->programGeneration + 1u,
+                         m_impl->prepared->prepareDurationNs, m_impl->prepared->preservedFieldCount,
+                         m_impl->prepared->addedFieldCount, m_impl->prepared->droppedFieldCount);
+#endif
     return Result<void>::Success();
 }
 
@@ -2786,8 +3296,14 @@ Result<void> DasScriptHost2D::CommitPreparedReload() noexcept {
 
 void DasScriptHost2D::CancelPreparedReload() noexcept {
     if (m_impl != nullptr && m_impl->prepared != nullptr) {
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t canceledGen = m_impl->programGeneration + 1u;
+#endif
         delete m_impl->prepared;
         m_impl->prepared = nullptr;
+#if NOVA_DASCRIPT_DEV_INSPECT
+        m_impl->EmitDevWatch(nova::dascript::DevWatchEventKind::ReloadCanceled, canceledGen, 0u);
+#endif
     }
 }
 
@@ -2858,6 +3374,9 @@ Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutpu
     if (m_impl->FieldsFrozen()) {
         return m_impl->PendingReloadFailure();
     }
+#if NOVA_DASCRIPT_DEV_INSPECT
+    const uint64_t tStartNs = m_impl->SampleDevClockNs();
+#endif
     // Commit fields and output together only after script execution, schema, and capacity checks pass.
     ScriptFields candidateFields = m_impl->fields;
     candidateFields.overflow = false;
@@ -2885,26 +3404,56 @@ Result<void> DasScriptHost2D::Step(const ScriptTickInput& input, ScriptTickOutpu
         vec4f arg = das::cast<ScriptStepCtx*>::from(&ctx);
         m_impl->active->context->evalWithCatch(m_impl->active->fnStep, &arg);
         if (const char* exc = m_impl->active->context->getException()) {
-            CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
-                            exc[0] != '\0' ? exc : "daScript runtime exception");
+            const uint32_t line = m_impl->active->context->exceptionAt.line;
+            const uint32_t col = m_impl->active->context->exceptionAt.column;
+            const char* excMsg = exc[0] != '\0' ? exc : "daScript runtime exception";
+            m_impl->FormatRuntimeExceptionDiag(m_impl->active->sourcePath, line, col, excMsg);
+            m_impl->RecordStructuredFailure(ErrorCode::InvalidState,
+                                            nova::dascript::DiagnosticCategory::RuntimeException,
+                                            m_impl->active->sourcePath, line, col, excMsg);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = m_impl->SampleDevClockNs();
+            m_impl->RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, true);
+#endif
             out = ScriptTickOutput{};
             return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "daScript runtime exception", 11u));
         }
 
         if (candidateFields.overflow) {
             out = ScriptTickOutput{};
-            return m_impl->FieldCapacityFailure();
+            Result<void> res = m_impl->FieldCapacityFailure();
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = m_impl->SampleDevClockNs();
+            m_impl->RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, false);
+#endif
+            return res;
         }
         if (candidateFields.schemaViolation) {
             out = ScriptTickOutput{};
-            return m_impl->FieldSchemaFailure(candidateFields.invalidFieldId);
+            Result<void> res = m_impl->FieldSchemaFailure(candidateFields.invalidFieldId);
+#if NOVA_DASCRIPT_DEV_INSPECT
+            const uint64_t tEndNs = m_impl->SampleDevClockNs();
+            m_impl->RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, false);
+#endif
+            return res;
         }
         m_impl->fields = candidateFields;
         out = candidateOut;
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+        m_impl->ClearStructuredSuccess();
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tEndNs = m_impl->SampleDevClockNs();
+        m_impl->RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, false, false);
+#endif
         return Result<void>::Success();
     } catch (...) {
         CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "C++ exception during daScript Step");
+        m_impl->RecordStructuredFailure(ErrorCode::InternalError, nova::dascript::DiagnosticCategory::Internal,
+                                        m_impl->active->sourcePath, 0u, 0u, m_impl->lastDiag);
+#if NOVA_DASCRIPT_DEV_INSPECT
+        const uint64_t tEndNs = m_impl->SampleDevClockNs();
+        m_impl->RecordStepTiming(tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u, true, true);
+#endif
         out = ScriptTickOutput{};
         return Result<void>::Failure(MakeScriptError(ErrorCode::InternalError, "daScript step exception", 12u));
     }
@@ -2997,12 +3546,19 @@ Result<void> DasScriptHost2D::Reset() noexcept {
             vec4f arg = das::cast<ScriptStepCtx*>::from(&ctx);
             m_impl->active->context->evalWithCatch(m_impl->active->fnReset, &arg);
             if (const char* exc = m_impl->active->context->getException()) {
-                CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag),
-                                exc[0] != '\0' ? exc : "daScript reset exception");
+                const uint32_t line = m_impl->active->context->exceptionAt.line;
+                const uint32_t col = m_impl->active->context->exceptionAt.column;
+                const char* excMsg = exc[0] != '\0' ? exc : "daScript reset exception";
+                m_impl->FormatRuntimeExceptionDiag(m_impl->active->sourcePath, line, col, excMsg);
+                m_impl->RecordStructuredFailure(ErrorCode::InvalidState,
+                                                nova::dascript::DiagnosticCategory::RuntimeException,
+                                                m_impl->active->sourcePath, line, col, excMsg);
                 return Result<void>::Failure(MakeScriptError(ErrorCode::InvalidState, "daScript reset exception", 15u));
             }
         } catch (...) {
             CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "C++ exception during daScript Reset");
+            m_impl->RecordStructuredFailure(ErrorCode::InternalError, nova::dascript::DiagnosticCategory::Internal,
+                                            m_impl->active->sourcePath, 0u, 0u, m_impl->lastDiag);
             return Result<void>::Failure(MakeScriptError(ErrorCode::InternalError, "daScript reset C++ exception", 16u));
         }
     }
@@ -3014,6 +3570,7 @@ Result<void> DasScriptHost2D::Reset() noexcept {
     }
     m_impl->fields = candidateFields;
     CopyBoundedUtf8(m_impl->lastDiag, sizeof(m_impl->lastDiag), "ok");
+    m_impl->ClearStructuredSuccess();
     return Result<void>::Success();
 }
 
@@ -3030,3 +3587,147 @@ StringView DasScriptHost2D::LastDiagnostic() const noexcept {
 }
 
 } // namespace nova::runtime2d
+
+namespace nova::dascript {
+
+bool QueryHostDiagnostic(const nova::runtime2d::DasScriptHost2D& host,
+                         StructuredScriptDiagnostic& out) noexcept {
+    out = StructuredScriptDiagnostic{};
+    const nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host);
+    if (impl == nullptr) {
+        return false;
+    }
+    out = impl->lastStructuredDiag;
+    return true;
+}
+
+#if NOVA_DASCRIPT_DEV_INSPECT
+bool InspectHostDevSnapshot(const nova::runtime2d::DasScriptHost2D& host,
+                            DevScriptInspectSnapshot& out) noexcept {
+    out = DevScriptInspectSnapshot{};
+    const nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host);
+    if (impl == nullptr) {
+        return false;
+    }
+    out.currentVersion = impl->active != nullptr ? impl->active->version : 0u;
+    out.activeGeneration = impl->active != nullptr ? impl->programGeneration : 0u;
+    out.boundTypeGuid = impl->hasSchema ? impl->schema.typeGuid : 0u;
+    if (impl->active != nullptr) {
+        detail::CopyUtf8Bounded(out.activeSourceFile, sizeof(out.activeSourceFile), impl->active->sourcePath);
+    }
+    out.lastReloadDurationNs = impl->dev.lastReloadDurationNs;
+    out.lastReloadGeneration = impl->dev.lastReloadGeneration;
+    out.reloadSuccessCount = impl->dev.reloadSuccessCount;
+    out.reloadFailureCount = impl->dev.reloadFailureCount;
+    out.lastPreservedFieldCount = impl->dev.lastPreservedFieldCount;
+    out.lastAddedFieldCount = impl->dev.lastAddedFieldCount;
+    out.lastDroppedFieldCount = impl->dev.lastDroppedFieldCount;
+    out.stepCount = impl->dev.stepCount;
+    out.lastStepDurationNs = impl->dev.lastStepDurationNs;
+    out.maxStepDurationNs = impl->dev.maxStepDurationNs;
+    out.totalStepDurationNs = impl->dev.totalStepDurationNs;
+    out.errorHistoryCount = impl->dev.errorHistoryCount;
+    out.totalErrorCount = impl->dev.totalErrorCount;
+
+    const uint32_t liveCount = impl->fields.count <= nova::runtime2d::kMaxScriptFields
+                                   ? impl->fields.count
+                                   : nova::runtime2d::kMaxScriptFields;
+    if (impl->hasSchema) {
+        const uint32_t schemaCount = impl->schema.fieldCount <= nova::runtime2d::kMaxScriptFields
+                                         ? impl->schema.fieldCount
+                                         : nova::runtime2d::kMaxScriptFields;
+        for (uint32_t i = 0u; i < schemaCount && out.boundFieldCount < kMaxDevBoundFields; ++i) {
+            const nova::runtime2d::ScriptFieldDesc& desc = impl->schema.fields[i];
+            DevBoundFieldInfo& dst = out.boundFields[out.boundFieldCount++];
+            dst = DevBoundFieldInfo{};
+            dst.stableFieldId = desc.stableFieldId;
+            dst.exactTypeGuid = desc.exactTypeGuid;
+            dst.defaultIntValue = desc.defaultValue;
+            dst.intValue = desc.defaultValue;
+            dst.flags = desc.flags;
+            dst.valueKind = DevFieldValueKind::Int64;
+            dst.readOnly = (desc.flags & nova::runtime2d::ScriptFieldWritable) == 0u;
+            dst.hasLiveValue = false;
+            for (uint32_t j = 0u; j < liveCount; ++j) {
+                if (impl->fields.entries[j].fieldId == desc.stableFieldId) {
+                    dst.intValue = impl->fields.entries[j].value;
+                    dst.hasLiveValue = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (uint32_t j = 0u; j < liveCount && out.boundFieldCount < kMaxDevBoundFields; ++j) {
+            DevBoundFieldInfo& dst = out.boundFields[out.boundFieldCount++];
+            dst = DevBoundFieldInfo{};
+            dst.stableFieldId = impl->fields.entries[j].fieldId;
+            dst.intValue = impl->fields.entries[j].value;
+            dst.valueKind = DevFieldValueKind::Int64;
+            dst.hasLiveValue = true;
+        }
+    }
+    return true;
+}
+
+bool QueryHostDevErrorHistory(const nova::runtime2d::DasScriptHost2D& host,
+                              Span<StructuredScriptDiagnostic> outEntries,
+                              uint32_t& outCount) noexcept {
+    outCount = 0u;
+    const nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host);
+    if (impl == nullptr) {
+        return false;
+    }
+    const uint32_t count = impl->dev.errorHistoryCount;
+    if (count == 0u) {
+        return true;
+    }
+    if (outEntries.Data() == nullptr || outEntries.Size() < count) {
+        return false;
+    }
+    const uint32_t oldest = (impl->dev.errorHistoryHead + kMaxDevErrorHistory - count) % kMaxDevErrorHistory;
+    for (uint32_t i = 0u; i < count; ++i) {
+        outEntries[i] = impl->dev.errorHistory[(oldest + i) % kMaxDevErrorHistory];
+    }
+    outCount = count;
+    return true;
+}
+
+void ResetHostDevErrorHistory(const nova::runtime2d::DasScriptHost2D& host) noexcept {
+    if (nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host)) {
+        impl->dev.errorHistoryHead = 0u;
+        impl->dev.errorHistoryCount = 0u;
+        impl->dev.totalErrorCount = 0u;
+    }
+}
+
+bool RegisterHostDevWatch(const nova::runtime2d::DasScriptHost2D& host,
+                          DevWatchCallback callback, void* userData) noexcept {
+    nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host);
+    if (impl == nullptr) {
+        return false;
+    }
+    impl->dev.watchCallback = callback;
+    impl->dev.watchUserData = userData;
+    return true;
+}
+
+void UnregisterHostDevWatch(const nova::runtime2d::DasScriptHost2D& host) noexcept {
+    if (nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host)) {
+        impl->dev.watchCallback = nullptr;
+        impl->dev.watchUserData = nullptr;
+    }
+}
+
+bool SetHostDevClock(const nova::runtime2d::DasScriptHost2D& host,
+                     DevMonotonicClockFn clockFn, void* userData) noexcept {
+    nova::runtime2d::DasScriptHostImpl* impl = nova::runtime2d::LookupHostImpl(&host);
+    if (impl == nullptr) {
+        return false;
+    }
+    impl->dev.clockFn = clockFn;
+    impl->dev.clockUserData = userData;
+    return true;
+}
+#endif
+
+} // namespace nova::dascript

@@ -672,6 +672,7 @@ def main() -> int:
     # 2. ADR-0012 / STL static scan on all G14 modified C++ files & templates.
     scan = runpy.run_path(str(ROOT / "scripts/check_docs.py"))["cpp_violations"]
     own_files = [
+        DAS_MODULE / "dascript_diagnostics.hpp",
         DAS_MODULE / "dascript_runtime_lease.hpp",
         DAS_MODULE / "dascript_language.hpp",
         DAS_MODULE / "reload/dascript_reload.hpp",
@@ -731,6 +732,7 @@ def main() -> int:
     render_nano_host_templates(legacy_gen, world_mode=False)
 
     header_checks = [
+        ("dascript_diagnostics.hpp", DAS_MODULE / "dascript_diagnostics.hpp", [DAS_MODULE, ROOT / "engine/foundation"]),
         ("dascript_runtime_lease.hpp", DAS_MODULE / "dascript_runtime_lease.hpp", [DAS_MODULE, ROOT / "engine/foundation"]),
         ("dascript_language.hpp", DAS_MODULE / "dascript_language.hpp",
          [DAS_MODULE, SCRIPTING, ROOT / "engine/foundation", ROOT / "engine/scene", ROOT / "engine/kernel/core",
@@ -766,8 +768,8 @@ def main() -> int:
         for entry in entries:
             path = Path(os.path.normpath(entry))
             low = path.as_posix().lower()
-            if path not in (DAS_MODULE / "dascript_runtime_lease.hpp", DAS_MODULE / "dascript_language.hpp",
-                            DAS_MODULE / "reload/dascript_reload.hpp"):
+            if path not in (DAS_MODULE / "dascript_diagnostics.hpp", DAS_MODULE / "dascript_runtime_lease.hpp",
+                            DAS_MODULE / "dascript_language.hpp", DAS_MODULE / "reload/dascript_reload.hpp"):
                 require("/dascript/" not in low and "dascript-886801f9" not in low,
                         f"{label} leaked daScript header {path}")
             require(path.name.lower() not in ("intrin.h", "windows.h"), f"{label} leaked platform header {path}")
