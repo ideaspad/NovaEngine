@@ -166,6 +166,8 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     destination = TypeInfo{};
     destination.typeGuid = source.typeGuid;
     destination.schemaVersion = source.schemaVersion;
+    destination.semanticVersion = source.semanticVersion;
+    destination.compatibilityPolicy = source.compatibilityPolicy;
     destination.size = source.size;
     destination.alignment = source.alignment;
     destination.isTriviallyRelocatable = source.isTriviallyRelocatable;
@@ -189,12 +191,27 @@ constexpr uint32_t kKnownPropertyFlagsMask =
         to.hint.minValue = from.hint.minValue;
         to.hint.maxValue = from.hint.maxValue;
         to.hint.step = from.hint.step;
+        to.evolution.isDeprecated = from.evolution.isDeprecated;
+        to.evolution.introducedInVersion = from.evolution.introducedInVersion;
+        to.evolution.deprecatedInVersion = from.evolution.deprecatedInVersion;
+        to.evolution.aliasCount = from.evolution.aliasCount;
         to.getter = from.getter;
         to.setter = from.setter;
         if (!InternRequired(names, from.name, to.name, "property name", error) ||
             !InternOptional(names, from.hint.group, to.hint.group, error) ||
-            !InternOptional(names, from.hint.tooltip, to.hint.tooltip, error)) {
+            !InternOptional(names, from.hint.tooltip, to.hint.tooltip, error) ||
+            !InternOptional(names, from.evolution.deprecationMessage, to.evolution.deprecationMessage, error)) {
             return false;
+        }
+        if (from.evolution.aliasCount > kMaxPropertyAliases) {
+            error = MakeError(ErrorCode::OutOfCapacity, "property alias count exceeds maximum",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        for (uint32_t a = 0; a < from.evolution.aliasCount; ++a) {
+            if (!InternRequired(names, from.evolution.aliases[a], to.evolution.aliases[a], "property alias", error)) {
+                return false;
+            }
         }
         if (!DeepCopyDefaultVariant(from.defaultValue, allocator, names, to.defaultValue,
                                     "invalid property default value", error)) {
@@ -441,6 +458,47 @@ constexpr uint32_t kKnownPropertyFlagsMask =
                               static_cast<uint32_t>(i));
             return false;
         }
+        if (property.evolution.introducedInVersion == 0) {
+            error = MakeError(ErrorCode::InvalidArgument, "property introducedInVersion must be non-zero",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        if (property.evolution.deprecatedInVersion != 0) {
+            if (!property.evolution.isDeprecated) {
+                error = MakeError(ErrorCode::InvalidArgument, "deprecatedInVersion requires isDeprecated=true",
+                                  static_cast<uint32_t>(i));
+                return false;
+            }
+            if (property.evolution.deprecatedInVersion < property.evolution.introducedInVersion) {
+                error = MakeError(ErrorCode::InvalidArgument, "deprecatedInVersion precedes introducedInVersion",
+                                  static_cast<uint32_t>(i));
+                return false;
+            }
+        }
+        if (property.evolution.aliasCount > kMaxPropertyAliases) {
+            error = MakeError(ErrorCode::OutOfCapacity, "property aliasCount exceeds maximum",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        for (uint32_t a = 0; a < property.evolution.aliasCount; ++a) {
+            const StringName& alias = property.evolution.aliases[a];
+            if (!IsValidRequiredName(alias)) {
+                error = MakeError(ErrorCode::InvalidArgument, "property alias is empty", static_cast<uint32_t>(i));
+                return false;
+            }
+            if (EqualName(alias, property.name)) {
+                error = MakeError(ErrorCode::InvalidArgument, "property alias matches canonical property name",
+                                  static_cast<uint32_t>(i));
+                return false;
+            }
+            for (uint32_t prevA = 0; prevA < a; ++prevA) {
+                if (EqualName(property.evolution.aliases[prevA], alias)) {
+                    error = MakeError(ErrorCode::AlreadyExists, "duplicate alias within property",
+                                      static_cast<uint32_t>(i));
+                    return false;
+                }
+            }
+        }
         for (size_t j = 0; j < i; ++j) {
             const PropertyInfo& previous = *properties.TryGet(j);
             if (previous.stableFieldId == property.stableFieldId) {
@@ -452,6 +510,27 @@ constexpr uint32_t kKnownPropertyFlagsMask =
                 error = MakeError(ErrorCode::AlreadyExists, "duplicate property name within type",
                                   static_cast<uint32_t>(i));
                 return false;
+            }
+            for (uint32_t a = 0; a < property.evolution.aliasCount; ++a) {
+                if (EqualName(previous.name, property.evolution.aliases[a])) {
+                    error = MakeError(ErrorCode::AlreadyExists, "property alias collides with another property name",
+                                      static_cast<uint32_t>(i));
+                    return false;
+                }
+                for (uint32_t pa = 0; pa < previous.evolution.aliasCount; ++pa) {
+                    if (EqualName(previous.evolution.aliases[pa], property.evolution.aliases[a])) {
+                        error = MakeError(ErrorCode::AlreadyExists, "property alias collides with another alias",
+                                          static_cast<uint32_t>(i));
+                        return false;
+                    }
+                }
+            }
+            for (uint32_t pa = 0; pa < previous.evolution.aliasCount; ++pa) {
+                if (EqualName(previous.evolution.aliases[pa], property.name)) {
+                    error = MakeError(ErrorCode::AlreadyExists, "property name collides with another property alias",
+                                      static_cast<uint32_t>(i));
+                    return false;
+                }
             }
         }
     }
@@ -571,6 +650,27 @@ constexpr uint32_t kKnownPropertyFlagsMask =
     if (type.schemaVersion == 0) {
         error = MakeError(ErrorCode::InvalidArgument, "schemaVersion must be non-zero", 0);
         return false;
+    }
+    if (!type.semanticVersion.IsValid()) {
+        error = MakeError(ErrorCode::InvalidArgument, "semanticVersion must be non-zero", 0);
+        return false;
+    }
+    if (!IsKnownCompatibilityPolicy(type.compatibilityPolicy)) {
+        error = MakeError(ErrorCode::InvalidArgument, "unknown compatibilityPolicy", 0);
+        return false;
+    }
+    for (size_t i = 0; i < type.properties.Size(); ++i) {
+        const PropertyInfo& prop = *type.properties.TryGet(i);
+        if (prop.evolution.introducedInVersion > type.schemaVersion) {
+            error = MakeError(ErrorCode::InvalidArgument, "property introducedInVersion exceeds type schemaVersion",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
+        if (prop.evolution.deprecatedInVersion > type.schemaVersion) {
+            error = MakeError(ErrorCode::InvalidArgument, "property deprecatedInVersion exceeds type schemaVersion",
+                              static_cast<uint32_t>(i));
+            return false;
+        }
     }
     if (!IsValidRequiredName(type.name)) {
         error = MakeError(ErrorCode::InvalidArgument, "type name is empty", 0);
@@ -844,6 +944,47 @@ const PropertyInfo* ClassDB::FindProperty(TypeID typeId, uint64_t stableFieldId)
     for (size_t i = 0; i < type->properties.Size(); ++i) {
         const PropertyInfo* property = type->properties.TryGet(i);
         if (property->stableFieldId == stableFieldId) {
+            return property;
+        }
+    }
+    return nullptr;
+}
+
+const PropertyInfo* ClassDB::FindPropertyByName(TypeID typeId, StringView name) const noexcept {
+    const TypeInfo* type = FindById(typeId);
+    if (type == nullptr || name.IsEmpty()) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < type->properties.Size(); ++i) {
+        const PropertyInfo* property = type->properties.TryGet(i);
+        if (property->name.IsValid() && property->name.View() == name) {
+            return property;
+        }
+    }
+    return nullptr;
+}
+
+const PropertyInfo* ClassDB::FindPropertyByNameOrAlias(TypeID typeId, StringView name,
+                                                       bool* outMatchedViaAlias) const noexcept {
+    if (outMatchedViaAlias != nullptr) {
+        *outMatchedViaAlias = false;
+    }
+    const TypeInfo* type = FindById(typeId);
+    if (type == nullptr || name.IsEmpty()) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < type->properties.Size(); ++i) {
+        const PropertyInfo* property = type->properties.TryGet(i);
+        if (property->name.IsValid() && property->name.View() == name) {
+            return property;
+        }
+    }
+    for (size_t i = 0; i < type->properties.Size(); ++i) {
+        const PropertyInfo* property = type->properties.TryGet(i);
+        if (property->evolution.HasAlias(name)) {
+            if (outMatchedViaAlias != nullptr) {
+                *outMatchedViaAlias = true;
+            }
             return property;
         }
     }

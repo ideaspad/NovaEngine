@@ -9,6 +9,7 @@ void RunRegistryTests(TestContext& context);
 void RunValueTests(TestContext& context);
 void RunCallTests(TestContext& context);
 void RunSchemaTests(TestContext& context);
+void RunSchemaEvolutionTests(TestContext& context);
 int EmitSampleSchemaToStdout();
 
 } // namespace nova::test
@@ -32,6 +33,7 @@ int main(int argc, char** argv) {
     RunValueTests(context);
     RunCallTests(context);
     RunSchemaTests(context);
+    RunSchemaEvolutionTests(context);
     printf("NOVA_REFLECTION_TESTS summary cases=%llu checks=%llu failures=%llu failed_cases=%llu\n",
            static_cast<unsigned long long>(context.cases),
            static_cast<unsigned long long>(context.checks),

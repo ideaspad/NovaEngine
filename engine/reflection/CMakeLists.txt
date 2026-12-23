@@ -3,6 +3,7 @@ add_library(nova_reflection STATIC
     ${CMAKE_CURRENT_LIST_DIR}/value/variant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/class_db.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/schema_export.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/schema_evolution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/call/call.cpp
 )
 target_include_directories(nova_reflection PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -17,6 +18,7 @@ if(NOVA_BUILD_REFLECTION_TESTS)
         ${CMAKE_CURRENT_LIST_DIR}/tests/test_value.cpp
         ${CMAKE_CURRENT_LIST_DIR}/tests/test_call.cpp
         ${CMAKE_CURRENT_LIST_DIR}/tests/test_schema.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/tests/test_schema_evolution.cpp
     )
     target_include_directories(nova_reflection_tests PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}

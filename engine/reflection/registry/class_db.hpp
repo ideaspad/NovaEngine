@@ -37,6 +37,10 @@ struct CompatibilityIssue {
         PropertyReadableFlagLost,
         PropertyAnimatableFlagLost,
         PropertyReplicatedFlagLost,
+        SemanticVersionDowngrade,
+        PropertyRemovedWithoutTombstone,
+        PropertyRenamedWithoutAlias,
+        PropertyTypeNarrowed,
     };
 
     Kind kind = Kind::None;
@@ -94,6 +98,9 @@ public:
     [[nodiscard]] const EnumInfo* FindEnumByGuid(TypeGUID guid) const noexcept;
     [[nodiscard]] const EnumInfo* FindEnumByName(StringView name) const noexcept;
     [[nodiscard]] const PropertyInfo* FindProperty(TypeID typeId, uint64_t stableFieldId) const noexcept;
+    [[nodiscard]] const PropertyInfo* FindPropertyByName(TypeID typeId, StringView name) const noexcept;
+    [[nodiscard]] const PropertyInfo* FindPropertyByNameOrAlias(TypeID typeId, StringView name,
+                                                                bool* outMatchedViaAlias = nullptr) const noexcept;
     [[nodiscard]] bool IsTombstoneFieldId(TypeID typeId, uint64_t stableFieldId) const noexcept;
     [[nodiscard]] const MethodInfo* FindMethod(TypeID typeId, MethodID methodId) const noexcept;
     [[nodiscard]] const TypeInfo* TypeAt(size_t index) const noexcept;
@@ -109,6 +116,10 @@ public:
     // Sorted by TypeGUID/enum GUID/stableFieldId/signature; paths, timestamps
     // and runtime dense IDs never appear in the output or its digest.
     [[nodiscard]] Result<String> ExportApiSchemaJson() const noexcept;
+
+    // Imports a canonical/exported API schema JSON document into this registry.
+    // Transactional: fails cleanly without modifying *this if validation fails.
+    [[nodiscard]] Result<void> ImportApiSchemaJson(StringView json) noexcept;
 
     // Deterministic 64-bit FNV-1a signature over the canonical exported API schema.
     [[nodiscard]] Result<uint64_t> ComputeSchemaHash() const noexcept;

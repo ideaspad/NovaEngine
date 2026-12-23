@@ -1,9 +1,12 @@
 #include "registry/class_db.hpp"
 
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <utility>
 
 #include "memory/capacity.hpp"
@@ -567,6 +570,19 @@ Result<String> ClassDB::ExportApiSchemaJson() const noexcept {
         writer.Raw("      \"schemaVersion\": ");
         writer.UInt(type->schemaVersion);
         writer.Raw(",\n");
+        writer.Raw("      \"semanticVersion\": {\n");
+        writer.Raw("        \"major\": ");
+        writer.UInt(type->semanticVersion.major);
+        writer.Raw(",\n");
+        writer.Raw("        \"minor\": ");
+        writer.UInt(type->semanticVersion.minor);
+        writer.Raw(",\n");
+        writer.Raw("        \"patch\": ");
+        writer.UInt(type->semanticVersion.patch);
+        writer.Raw("\n      },\n");
+        writer.Raw("      \"compatibilityPolicy\": ");
+        writer.Quoted(StringView(CompatibilityPolicyName(type->compatibilityPolicy)));
+        writer.Raw(",\n");
         writer.Raw("      \"size\": ");
         writer.UInt(type->size);
         writer.Raw(",\n");
@@ -611,7 +627,47 @@ Result<String> ClassDB::ExportApiSchemaJson() const noexcept {
             writer.Raw(",\n");
             writer.Raw("          \"defaultValue\": ");
             WriteDefaultValue(writer, property->defaultValue);
-            writer.Raw("\n");
+            writer.Raw(",\n");
+            writer.Raw("          \"deprecated\": ");
+            writer.Raw(property->evolution.isDeprecated ? "true" : "false");
+            writer.Raw(",\n");
+            writer.Raw("          \"introducedInVersion\": ");
+            writer.UInt(property->evolution.introducedInVersion);
+            writer.Raw(",\n");
+            writer.Raw("          \"deprecatedInVersion\": ");
+            writer.UInt(property->evolution.deprecatedInVersion);
+            writer.Raw(",\n");
+            writer.Raw("          \"deprecationMessage\": ");
+            writer.Quoted(property->evolution.deprecationMessage.IsValid()
+                                  ? property->evolution.deprecationMessage.View()
+                                  : StringView());
+            writer.Raw(",\n");
+            writer.Raw("          \"aliases\": [");
+            if (property->evolution.aliasCount != 0) {
+                StringView sortedAliases[kMaxPropertyAliases]{};
+                const uint32_t count = property->evolution.aliasCount <= kMaxPropertyAliases
+                                               ? property->evolution.aliasCount
+                                               : kMaxPropertyAliases;
+                for (uint32_t a = 0; a < count; ++a) {
+                    sortedAliases[a] = property->evolution.aliases[a].View();
+                }
+                for (uint32_t a = 1; a < count; ++a) {
+                    const StringView cur = sortedAliases[a];
+                    uint32_t j = a;
+                    while (j > 0 && CompareStringView(cur, sortedAliases[j - 1]) < 0) {
+                        sortedAliases[j] = sortedAliases[j - 1];
+                        --j;
+                    }
+                    sortedAliases[j] = cur;
+                }
+                for (uint32_t a = 0; a < count; ++a) {
+                    if (a != 0) {
+                        writer.Raw(", ");
+                    }
+                    writer.Quoted(sortedAliases[a]);
+                }
+            }
+            writer.Raw("]\n");
             writer.Raw("        }");
         }
         if (properties.Size() != 0) {
@@ -862,6 +918,11 @@ Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& baseline,
                         baseType->typeGuid, 0, curType->schemaVersion, baseType->name.View(), StringView(),
                         "type schemaVersion downgrade rejected");
         }
+        if (curType->semanticVersion < baseType->semanticVersion) {
+            return fail(CompatibilityIssue::Kind::SemanticVersionDowngrade, ErrorCode::VersionMismatch,
+                        baseType->typeGuid, 0, curType->semanticVersion.major, baseType->name.View(), StringView(),
+                        "type semanticVersion downgrade rejected");
+        }
         if (curType->name.View() != baseType->name.View()) {
             return fail(CompatibilityIssue::Kind::TypeRenamed, ErrorCode::IncompatibleContent, baseType->typeGuid, 0, 0,
                         baseType->name.View(), curType->name.View(), "type name changed for existing GUID");
@@ -933,6 +994,15 @@ Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& baseline,
                 return fail(CompatibilityIssue::Kind::PropertyReplicatedFlagLost, ErrorCode::IncompatibleContent,
                             baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
                             baseType->name.View(), baseProp->name.View(), "replicated property lost Replicated flag");
+            }
+            if ((curType->compatibilityPolicy == CompatibilityPolicy::StrictAliasRequired ||
+                 baseType->compatibilityPolicy == CompatibilityPolicy::StrictAliasRequired) &&
+                curProp->name.View() != baseProp->name.View() &&
+                !curProp->evolution.HasAlias(baseProp->name.View())) {
+                return fail(CompatibilityIssue::Kind::PropertyRenamedWithoutAlias, ErrorCode::IncompatibleContent,
+                            baseType->typeGuid, baseProp->stableFieldId, static_cast<uint32_t>(pStep),
+                            baseType->name.View(), baseProp->name.View(),
+                            "property renamed without recording previous name as alias");
             }
         }
 
@@ -1080,6 +1150,1470 @@ Result<void> ClassDB::CheckCompatibilityDetailed(const ClassDB& baseline,
 Result<void> ClassDB::CheckCompatibilityWith(const ClassDB& baseline) const noexcept {
     CompatibilityIssue firstIssue{};
     return CheckCompatibilityDetailed(baseline, firstIssue);
+}
+
+namespace {
+
+constexpr uint32_t kMaxJsonDepth = 32;
+
+struct JsonCursor {
+    const char* data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+    uint32_t depth = 0;
+    Error error{};
+
+    JsonCursor(StringView input) noexcept : data(input.Data()), size(input.Size()) {}
+
+    [[nodiscard]] bool Fail(ErrorCode code, const char* message) noexcept {
+        if (error.IsOk()) {
+            error = Error{code, StringView("Reflection.SchemaImport"), StringView(message),
+                          static_cast<uint32_t>(pos <= UINT32_MAX ? pos : UINT32_MAX)};
+        }
+        return false;
+    }
+
+    void SkipWhitespace() noexcept {
+        while (pos < size) {
+            const char c = data[pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+    }
+
+    [[nodiscard]] bool HasMore() const noexcept { return pos < size; }
+    [[nodiscard]] char Peek() const noexcept { return pos < size ? data[pos] : '\0'; }
+
+    [[nodiscard]] bool Consume(char expected) noexcept {
+        SkipWhitespace();
+        if (pos >= size || data[pos] != expected) {
+            return Fail(ErrorCode::InvalidEncoding, "unexpected JSON token");
+        }
+        ++pos;
+        return true;
+    }
+
+    [[nodiscard]] bool TryConsume(char expected) noexcept {
+        SkipWhitespace();
+        if (pos < size && data[pos] == expected) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ConsumeLiteral(const char* literal) noexcept {
+        SkipWhitespace();
+        const size_t len = strlen(literal);
+        if (pos + len > size || memcmp(data + pos, literal, len) != 0) {
+            return Fail(ErrorCode::InvalidEncoding, "unexpected JSON literal");
+        }
+        pos += len;
+        return true;
+    }
+
+    [[nodiscard]] bool ParseBool(bool& out) noexcept {
+        SkipWhitespace();
+        if (pos + 4 <= size && memcmp(data + pos, "true", 4) == 0) {
+            pos += 4;
+            out = true;
+            return true;
+        }
+        if (pos + 5 <= size && memcmp(data + pos, "false", 5) == 0) {
+            pos += 5;
+            out = false;
+            return true;
+        }
+        return Fail(ErrorCode::InvalidEncoding, "expected JSON boolean");
+    }
+
+    [[nodiscard]] bool ParseNull() noexcept { return ConsumeLiteral("null"); }
+
+    [[nodiscard]] static int HexDigit(char c) noexcept {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return 10 + (c - 'a');
+        }
+        if (c >= 'A' && c <= 'F') {
+            return 10 + (c - 'A');
+        }
+        return -1;
+    }
+
+    [[nodiscard]] static bool AppendUtf8(String& out, uint32_t codePoint) noexcept {
+        char buf[4];
+        size_t len = 0;
+        if (codePoint <= 0x7Fu) {
+            buf[0] = static_cast<char>(codePoint);
+            len = 1;
+        } else if (codePoint <= 0x7FFu) {
+            buf[0] = static_cast<char>(0xC0u | (codePoint >> 6));
+            buf[1] = static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            len = 2;
+        } else if (codePoint <= 0xFFFFu) {
+            buf[0] = static_cast<char>(0xE0u | (codePoint >> 12));
+            buf[1] = static_cast<char>(0x80u | ((codePoint >> 6) & 0x3Fu));
+            buf[2] = static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            len = 3;
+        } else if (codePoint <= 0x10FFFFu) {
+            buf[0] = static_cast<char>(0xF0u | (codePoint >> 18));
+            buf[1] = static_cast<char>(0x80u | ((codePoint >> 12) & 0x3Fu));
+            buf[2] = static_cast<char>(0x80u | ((codePoint >> 6) & 0x3Fu));
+            buf[3] = static_cast<char>(0x80u | (codePoint & 0x3Fu));
+            len = 4;
+        } else {
+            return false;
+        }
+        return out.TryAppend(StringView(buf, len));
+    }
+
+    [[nodiscard]] bool ParseString(String& out) noexcept {
+        out.Clear();
+        if (!Consume('"')) {
+            return false;
+        }
+        while (pos < size) {
+            const unsigned char c = static_cast<unsigned char>(data[pos++]);
+            if (c == '"') {
+                return true;
+            }
+            if (c < 0x20u) {
+                return Fail(ErrorCode::InvalidEncoding, "unescaped control character in JSON string");
+            }
+            if (c == '\\') {
+                if (pos >= size) {
+                    return Fail(ErrorCode::InvalidEncoding, "unterminated JSON escape");
+                }
+                const char esc = data[pos++];
+                char decoded = '\0';
+                switch (esc) {
+                    case '"': decoded = '"'; break;
+                    case '\\': decoded = '\\'; break;
+                    case '/': decoded = '/'; break;
+                    case 'b': decoded = '\b'; break;
+                    case 'f': decoded = '\f'; break;
+                    case 'n': decoded = '\n'; break;
+                    case 'r': decoded = '\r'; break;
+                    case 't': decoded = '\t'; break;
+                    case 'u': {
+                        if (pos + 4 > size) {
+                            return Fail(ErrorCode::InvalidEncoding, "truncated \\u escape");
+                        }
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const int d = HexDigit(data[pos++]);
+                            if (d < 0) {
+                                return Fail(ErrorCode::InvalidEncoding, "invalid hex digit in \\u escape");
+                            }
+                            cp = (cp << 4) | static_cast<uint32_t>(d);
+                        }
+                        if (!AppendUtf8(out, cp)) {
+                            return Fail(ErrorCode::OutOfMemory, "string escape allocation failed");
+                        }
+                        continue;
+                    }
+                    default:
+                        return Fail(ErrorCode::InvalidEncoding, "unknown JSON escape sequence");
+                }
+                if (!out.TryAppend(StringView(&decoded, 1))) {
+                    return Fail(ErrorCode::OutOfMemory, "string allocation failed");
+                }
+            } else {
+                const char raw = static_cast<char>(c);
+                if (!out.TryAppend(StringView(&raw, 1))) {
+                    return Fail(ErrorCode::OutOfMemory, "string allocation failed");
+                }
+            }
+        }
+        return Fail(ErrorCode::InvalidEncoding, "unterminated JSON string");
+    }
+
+    [[nodiscard]] static bool ParseDecimalUInt64(StringView text, uint64_t& out) noexcept {
+        if (text.IsEmpty()) {
+            return false;
+        }
+        uint64_t acc = 0;
+        for (size_t i = 0; i < text.Size(); ++i) {
+            const char c = text[i];
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            const uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (acc > (UINT64_MAX - digit) / 10u) {
+                return false;
+            }
+            acc = acc * 10u + digit;
+        }
+        out = acc;
+        return true;
+    }
+
+    [[nodiscard]] static bool ParseDecimalInt64(StringView text, int64_t& out) noexcept {
+        if (text.IsEmpty()) {
+            return false;
+        }
+        bool negative = false;
+        size_t i = 0;
+        if (text[0] == '-') {
+            negative = true;
+            i = 1;
+        } else if (text[0] == '+') {
+            i = 1;
+        }
+        if (i >= text.Size()) {
+            return false;
+        }
+        uint64_t acc = 0;
+        const uint64_t limit = negative ? (static_cast<uint64_t>(INT64_MAX) + 1u) : static_cast<uint64_t>(INT64_MAX);
+        for (; i < text.Size(); ++i) {
+            const char c = text[i];
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            const uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (acc > (limit - digit) / 10u) {
+                return false;
+            }
+            acc = acc * 10u + digit;
+        }
+        if (negative) {
+            out = (acc == static_cast<uint64_t>(INT64_MAX) + 1u) ? INT64_MIN : -static_cast<int64_t>(acc);
+        } else {
+            out = static_cast<int64_t>(acc);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool ParseUInt64Token(uint64_t& out, AllocatorContext allocator) noexcept {
+        SkipWhitespace();
+        if (Peek() == '"') {
+            String str(allocator);
+            if (!ParseString(str)) {
+                return false;
+            }
+            if (!ParseDecimalUInt64(str.View(), out)) {
+                return Fail(ErrorCode::InvalidEncoding, "invalid uint64 decimal string");
+            }
+            return true;
+        }
+        const size_t start = pos;
+        while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+            ++pos;
+        }
+        if (pos == start || !ParseDecimalUInt64(StringView(data + start, pos - start), out)) {
+            return Fail(ErrorCode::InvalidEncoding, "invalid uint64 JSON number");
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool ParseUInt32Token(uint32_t& out, AllocatorContext allocator) noexcept {
+        uint64_t value = 0;
+        if (!ParseUInt64Token(value, allocator)) {
+            return false;
+        }
+        if (value > UINT32_MAX) {
+            return Fail(ErrorCode::Overflow, "uint32 value overflow");
+        }
+        out = static_cast<uint32_t>(value);
+        return true;
+    }
+
+    [[nodiscard]] bool ParseInt64Token(int64_t& out, AllocatorContext allocator) noexcept {
+        SkipWhitespace();
+        if (Peek() == '"') {
+            String str(allocator);
+            if (!ParseString(str)) {
+                return false;
+            }
+            if (!ParseDecimalInt64(str.View(), out)) {
+                return Fail(ErrorCode::InvalidEncoding, "invalid int64 decimal string");
+            }
+            return true;
+        }
+        const size_t start = pos;
+        if (pos < size && (data[pos] == '-' || data[pos] == '+')) {
+            ++pos;
+        }
+        while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+            ++pos;
+        }
+        if (pos == start || !ParseDecimalInt64(StringView(data + start, pos - start), out)) {
+            return Fail(ErrorCode::InvalidEncoding, "invalid int64 JSON number");
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool ParseDoubleToken(double& out) noexcept {
+        SkipWhitespace();
+        const size_t start = pos;
+        while (pos < size) {
+            const char c = data[pos];
+            if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+        const size_t len = pos - start;
+        if (len == 0 || len >= 64) {
+            return Fail(ErrorCode::InvalidEncoding, "invalid JSON floating number");
+        }
+        char buf[64];
+        memcpy(buf, data + start, len);
+        buf[len] = '\0';
+        char* endPtr = nullptr;
+        const double value = strtod(buf, &endPtr);
+        if (endPtr != buf + len || !isfinite(value)) {
+            return Fail(ErrorCode::InvalidEncoding, "non-finite or malformed JSON float");
+        }
+        out = (value == 0.0) ? 0.0 : value;
+        return true;
+    }
+
+    [[nodiscard]] bool SkipValue(AllocatorContext allocator) noexcept {
+        SkipWhitespace();
+        if (!HasMore()) {
+            return Fail(ErrorCode::InvalidEncoding, "unexpected end of JSON");
+        }
+        if (depth >= kMaxJsonDepth) {
+            return Fail(ErrorCode::OutOfCapacity, "JSON nesting depth exceeded");
+        }
+        const char c = Peek();
+        if (c == '"') {
+            String ignored(allocator);
+            return ParseString(ignored);
+        }
+        if (c == 't') {
+            bool b = false;
+            return ParseBool(b);
+        }
+        if (c == 'f') {
+            bool b = false;
+            return ParseBool(b);
+        }
+        if (c == 'n') {
+            return ParseNull();
+        }
+        if (c == '{') {
+            ++depth;
+            if (!Consume('{')) {
+                return false;
+            }
+            if (!TryConsume('}')) {
+                String key(allocator);
+                for (;;) {
+                    if (!ParseString(key) || !Consume(':') || !SkipValue(allocator)) {
+                        return false;
+                    }
+                    if (TryConsume(',')) {
+                        continue;
+                    }
+                    if (!Consume('}')) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            --depth;
+            return true;
+        }
+        if (c == '[') {
+            ++depth;
+            if (!Consume('[')) {
+                return false;
+            }
+            if (!TryConsume(']')) {
+                for (;;) {
+                    if (!SkipValue(allocator)) {
+                        return false;
+                    }
+                    if (TryConsume(',')) {
+                        continue;
+                    }
+                    if (!Consume(']')) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+            --depth;
+            return true;
+        }
+        double ignoredNum = 0.0;
+        return ParseDoubleToken(ignoredNum);
+    }
+};
+
+[[nodiscard]] bool TryParseVariantTypeName(StringView name, VariantType& out) noexcept {
+    for (uint8_t i = 0; i < kVariantTypeCount; ++i) {
+        const VariantType candidate = static_cast<VariantType>(i);
+        if (name == StringView(VariantTypeName(candidate))) {
+            out = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool TryParsePropertyFlagName(StringView name, PropertyFlags& out) noexcept {
+    struct FlagEntry {
+        const char* label;
+        PropertyFlags flag;
+    };
+    static constexpr FlagEntry kEntries[] = {
+        {"Readable", PropertyFlags::Readable},     {"Writable", PropertyFlags::Writable},
+        {"Export", PropertyFlags::Export},         {"Observe", PropertyFlags::Observe},
+        {"Transient", PropertyFlags::Transient},   {"Save", PropertyFlags::Save},
+        {"Replicated", PropertyFlags::Replicated}, {"Animatable", PropertyFlags::Animatable},
+    };
+    for (size_t i = 0; i < sizeof(kEntries) / sizeof(kEntries[0]); ++i) {
+        if (name == StringView(kEntries[i].label)) {
+            out = kEntries[i].flag;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool ParseFloatArray(JsonCursor& cur, float* values, size_t count) noexcept {
+    if (!cur.Consume('[')) {
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (i != 0 && !cur.Consume(',')) {
+            return false;
+        }
+        double d = 0.0;
+        if (!cur.ParseDoubleToken(d)) {
+            return false;
+        }
+        values[i] = static_cast<float>(d);
+    }
+    return cur.Consume(']');
+}
+
+[[nodiscard]] bool ParseDefaultVariantObject(JsonCursor& cur, ClassDB& internTarget, AllocatorContext allocator,
+                                             Variant& outValue) noexcept {
+    if (!cur.Consume('{')) {
+        return false;
+    }
+    VariantType parsedType = VariantType::Nil;
+    bool hasType = false;
+    bool hasValue = false;
+    String key(allocator);
+    String typeStr(allocator);
+    // Two-pass tolerance: in exported schema "type" always precedes "value".
+    // If "value" ever precedes "type", we fail cleanly with InvalidEncoding.
+    if (!cur.TryConsume('}')) {
+        for (;;) {
+            if (!cur.ParseString(key) || !cur.Consume(':')) {
+                return false;
+            }
+            if (key.View() == StringView("type")) {
+                if (!cur.ParseString(typeStr) || !TryParseVariantTypeName(typeStr.View(), parsedType)) {
+                    return cur.Fail(ErrorCode::InvalidArgument, "unknown VariantType in defaultValue");
+                }
+                hasType = true;
+            } else if (key.View() == StringView("value")) {
+                if (!hasType) {
+                    return cur.Fail(ErrorCode::InvalidEncoding, "defaultValue requires 'type' before 'value'");
+                }
+                hasValue = true;
+                switch (parsedType) {
+                    case VariantType::Nil:
+                        if (!cur.ParseNull()) {
+                            return false;
+                        }
+                        outValue.SetNil();
+                        break;
+                    case VariantType::Bool: {
+                        bool b = false;
+                        if (!cur.ParseBool(b)) {
+                            return false;
+                        }
+                        outValue = Variant::FromBool(b);
+                        break;
+                    }
+                    case VariantType::Int64: {
+                        int64_t v = 0;
+                        if (!cur.ParseInt64Token(v, allocator)) {
+                            return false;
+                        }
+                        outValue = Variant::FromInt64(v);
+                        break;
+                    }
+                    case VariantType::Float64: {
+                        double v = 0.0;
+                        if (!cur.ParseDoubleToken(v)) {
+                            return false;
+                        }
+                        outValue = Variant::FromFloat64(v);
+                        break;
+                    }
+                    case VariantType::Vec2: {
+                        float v[2]{};
+                        if (!ParseFloatArray(cur, v, 2)) {
+                            return false;
+                        }
+                        outValue = Variant::FromVec2(Vec2(v[0], v[1]));
+                        break;
+                    }
+                    case VariantType::Vec3: {
+                        float v[3]{};
+                        if (!ParseFloatArray(cur, v, 3)) {
+                            return false;
+                        }
+                        outValue = Variant::FromVec3(Vec3{v[0], v[1], v[2]});
+                        break;
+                    }
+                    case VariantType::Vec4: {
+                        float v[4]{};
+                        if (!ParseFloatArray(cur, v, 4)) {
+                            return false;
+                        }
+                        outValue = Variant::FromVec4(Vec4{v[0], v[1], v[2], v[3]});
+                        break;
+                    }
+                    case VariantType::Quat: {
+                        float v[4]{};
+                        if (!ParseFloatArray(cur, v, 4)) {
+                            return false;
+                        }
+                        outValue = Variant::FromQuat(Quat{v[0], v[1], v[2], v[3]});
+                        break;
+                    }
+                    case VariantType::Color: {
+                        float v[4]{};
+                        if (!ParseFloatArray(cur, v, 4)) {
+                            return false;
+                        }
+                        outValue = Variant::FromColor(Color{v[0], v[1], v[2], v[3]});
+                        break;
+                    }
+                    case VariantType::Rect2: {
+                        float v[4]{};
+                        if (!ParseFloatArray(cur, v, 4)) {
+                            return false;
+                        }
+                        outValue = Variant::FromRect2(Rect2(Vec2(v[0], v[1]), Vec2(v[2], v[3])));
+                        break;
+                    }
+                    case VariantType::EntityHandle: {
+                        ReflectionEntityHandle handle{};
+                        if (!cur.Consume('{')) {
+                            return false;
+                        }
+                        if (!cur.TryConsume('}')) {
+                            String hk(allocator);
+                            for (;;) {
+                                if (!cur.ParseString(hk) || !cur.Consume(':')) {
+                                    return false;
+                                }
+                                if (hk.View() == StringView("index")) {
+                                    if (!cur.ParseUInt32Token(handle.index, allocator)) {
+                                        return false;
+                                    }
+                                } else if (hk.View() == StringView("generation")) {
+                                    if (!cur.ParseUInt32Token(handle.generation, allocator)) {
+                                        return false;
+                                    }
+                                } else if (!cur.SkipValue(allocator)) {
+                                    return false;
+                                }
+                                if (cur.TryConsume(',')) {
+                                    continue;
+                                }
+                                if (!cur.Consume('}')) {
+                                    return false;
+                                }
+                                break;
+                            }
+                        }
+                        outValue = Variant::FromEntityHandle(handle);
+                        break;
+                    }
+                    case VariantType::AssetHandle: {
+                        AssetHandle handle{};
+                        if (!cur.ParseUInt64Token(handle.guid, allocator)) {
+                            return false;
+                        }
+                        outValue = Variant::FromAssetHandle(handle);
+                        break;
+                    }
+                    case VariantType::StringName: {
+                        String text(allocator);
+                        if (!cur.ParseString(text)) {
+                            return false;
+                        }
+                        const Result<StringName> interned = internTarget.InternName(text.View());
+                        if (interned.IsErr()) {
+                            return cur.Fail(interned.Code(), "failed to intern default StringName");
+                        }
+                        outValue = Variant::FromStringName(interned.Value());
+                        break;
+                    }
+                    case VariantType::String: {
+                        String text(allocator);
+                        if (!cur.ParseString(text)) {
+                            return false;
+                        }
+                        if (!outValue.TrySetString(allocator, text.View())) {
+                            return cur.Fail(ErrorCode::OutOfMemory, "failed to allocate default String");
+                        }
+                        break;
+                    }
+                    case VariantType::Callable: {
+                        CallableRef ref{};
+                        if (!cur.Consume('{')) {
+                            return false;
+                        }
+                        if (!cur.TryConsume('}')) {
+                            String ck(allocator);
+                            for (;;) {
+                                if (!cur.ParseString(ck) || !cur.Consume(':')) {
+                                    return false;
+                                }
+                                if (ck.View() == StringView("target")) {
+                                    if (!cur.Consume('{')) {
+                                        return false;
+                                    }
+                                    if (!cur.TryConsume('}')) {
+                                        String tk(allocator);
+                                        for (;;) {
+                                            if (!cur.ParseString(tk) || !cur.Consume(':')) {
+                                                return false;
+                                            }
+                                            if (tk.View() == StringView("worldKey")) {
+                                                if (!cur.ParseUInt64Token(ref.target.worldKey, allocator)) {
+                                                    return false;
+                                                }
+                                            } else if (tk.View() == StringView("index")) {
+                                                if (!cur.ParseUInt32Token(ref.target.handle.index, allocator)) {
+                                                    return false;
+                                                }
+                                            } else if (tk.View() == StringView("generation")) {
+                                                if (!cur.ParseUInt32Token(ref.target.handle.generation, allocator)) {
+                                                    return false;
+                                                }
+                                            } else if (!cur.SkipValue(allocator)) {
+                                                return false;
+                                            }
+                                            if (cur.TryConsume(',')) {
+                                                continue;
+                                            }
+                                            if (!cur.Consume('}')) {
+                                                return false;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (ck.View() == StringView("methodId")) {
+                                    if (!cur.ParseUInt32Token(ref.methodId, allocator)) {
+                                        return false;
+                                    }
+                                } else if (ck.View() == StringView("scriptSlot")) {
+                                    if (!cur.ParseUInt32Token(ref.scriptSlot, allocator)) {
+                                        return false;
+                                    }
+                                } else if (!cur.SkipValue(allocator)) {
+                                    return false;
+                                }
+                                if (cur.TryConsume(',')) {
+                                    continue;
+                                }
+                                if (!cur.Consume('}')) {
+                                    return false;
+                                }
+                                break;
+                            }
+                        }
+                        outValue = Variant::FromCallable(ref);
+                        break;
+                    }
+                    case VariantType::Array:
+                    case VariantType::Dictionary:
+                        return cur.Fail(ErrorCode::UnsupportedPlatform, "unsupported defaultValue VariantType");
+                }
+            } else if (!cur.SkipValue(allocator)) {
+                return false;
+            }
+            if (cur.TryConsume(',')) {
+                continue;
+            }
+            if (!cur.Consume('}')) {
+                return false;
+            }
+            break;
+        }
+    }
+    if (!hasType || !hasValue) {
+        return cur.Fail(ErrorCode::InvalidEncoding, "incomplete defaultValue object");
+    }
+    return true;
+}
+
+[[nodiscard]] bool ParseParameterList(JsonCursor& cur, ClassDB& internTarget, AllocatorContext allocator,
+                                      Array<ParameterInfo>& outParams) noexcept {
+    if (!cur.Consume('[')) {
+        return false;
+    }
+    if (cur.TryConsume(']')) {
+        return true;
+    }
+    String key(allocator);
+    String str(allocator);
+    for (;;) {
+        if (!cur.Consume('{')) {
+            return false;
+        }
+        ParameterInfo param{};
+        if (!cur.TryConsume('}')) {
+            for (;;) {
+                if (!cur.ParseString(key) || !cur.Consume(':')) {
+                    return false;
+                }
+                if (key.View() == StringView("name")) {
+                    if (!cur.ParseString(str)) {
+                        return false;
+                    }
+                    const Result<StringName> interned = internTarget.InternName(str.View());
+                    if (interned.IsErr()) {
+                        return cur.Fail(interned.Code(), "failed to intern parameter name");
+                    }
+                    param.name = interned.Value();
+                } else if (key.View() == StringView("type")) {
+                    if (!cur.ParseString(str) || !TryParseVariantTypeName(str.View(), param.variantType)) {
+                        return cur.Fail(ErrorCode::InvalidArgument, "unknown parameter variant type");
+                    }
+                } else if (key.View() == StringView("exactTypeGuid")) {
+                    if (!cur.ParseUInt64Token(param.exactTypeGuid, allocator)) {
+                        return false;
+                    }
+                } else if (key.View() == StringView("enumTypeGuid")) {
+                    if (!cur.ParseUInt64Token(param.enumTypeGuid, allocator)) {
+                        return false;
+                    }
+                } else if (key.View() == StringView("mutableRef")) {
+                    if (!cur.ParseBool(param.isMutableRef)) {
+                        return false;
+                    }
+                } else if (key.View() == StringView("hasDefault")) {
+                    if (!cur.ParseBool(param.hasDefaultValue)) {
+                        return false;
+                    }
+                } else if (key.View() == StringView("defaultValue")) {
+                    cur.SkipWhitespace();
+                    if (cur.Peek() == 'n') {
+                        if (!cur.ParseNull()) {
+                            return false;
+                        }
+                    } else if (!ParseDefaultVariantObject(cur, internTarget, allocator, param.defaultValue)) {
+                        return false;
+                    }
+                } else if (!cur.SkipValue(allocator)) {
+                    return false;
+                }
+                if (cur.TryConsume(',')) {
+                    continue;
+                }
+                if (!cur.Consume('}')) {
+                    return false;
+                }
+                break;
+            }
+        }
+        if (!outParams.Reserve(outParams.Size() + 1) || !outParams.TryPushBack(param)) {
+            return cur.Fail(ErrorCode::OutOfMemory, "parameter array allocation failed");
+        }
+        if (cur.TryConsume(',')) {
+            continue;
+        }
+        return cur.Consume(']');
+    }
+}
+
+[[nodiscard]] bool ParseSemanticVersionObject(JsonCursor& cur, AllocatorContext allocator,
+                                              SchemaSemVer& outVer) noexcept {
+    if (!cur.Consume('{')) {
+        return false;
+    }
+    outVer = SchemaSemVer{0, 0, 0};
+    if (!cur.TryConsume('}')) {
+        String key(allocator);
+        for (;;) {
+            if (!cur.ParseString(key) || !cur.Consume(':')) {
+                return false;
+            }
+            if (key.View() == StringView("major")) {
+                if (!cur.ParseUInt32Token(outVer.major, allocator)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("minor")) {
+                if (!cur.ParseUInt32Token(outVer.minor, allocator)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("patch")) {
+                if (!cur.ParseUInt32Token(outVer.patch, allocator)) {
+                    return false;
+                }
+            } else if (!cur.SkipValue(allocator)) {
+                return false;
+            }
+            if (cur.TryConsume(',')) {
+                continue;
+            }
+            if (!cur.Consume('}')) {
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool ParsePropertyObject(JsonCursor& cur, ClassDB& internTarget, AllocatorContext allocator,
+                                       PropertyInfo& outProp) noexcept {
+    if (!cur.Consume('{')) {
+        return false;
+    }
+    outProp = PropertyInfo{};
+    String key(allocator);
+    String str(allocator);
+    if (!cur.TryConsume('}')) {
+        for (;;) {
+            if (!cur.ParseString(key) || !cur.Consume(':')) {
+                return false;
+            }
+            if (key.View() == StringView("stableFieldId")) {
+                if (!cur.ParseUInt64Token(outProp.stableFieldId, allocator)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("name")) {
+                if (!cur.ParseString(str)) {
+                    return false;
+                }
+                const Result<StringName> interned = internTarget.InternName(str.View());
+                if (interned.IsErr()) {
+                    return cur.Fail(interned.Code(), "failed to intern property name");
+                }
+                outProp.name = interned.Value();
+            } else if (key.View() == StringView("type")) {
+                if (!cur.ParseString(str) || !TryParseVariantTypeName(str.View(), outProp.variantType)) {
+                    return cur.Fail(ErrorCode::InvalidArgument, "unknown property variant type");
+                }
+            } else if (key.View() == StringView("exactTypeGuid")) {
+                if (!cur.ParseUInt64Token(outProp.exactTypeGuid, allocator)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("flags")) {
+                if (!cur.Consume('[')) {
+                    return false;
+                }
+                if (!cur.TryConsume(']')) {
+                    for (;;) {
+                        if (!cur.ParseString(str)) {
+                            return false;
+                        }
+                        PropertyFlags flag = PropertyFlags::None;
+                        if (!TryParsePropertyFlagName(str.View(), flag)) {
+                            return cur.Fail(ErrorCode::InvalidArgument, "unknown property flag name");
+                        }
+                        outProp.flags = outProp.flags | flag;
+                        if (cur.TryConsume(',')) {
+                            continue;
+                        }
+                        if (!cur.Consume(']')) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            } else if (key.View() == StringView("defaultValue")) {
+                if (!ParseDefaultVariantObject(cur, internTarget, allocator, outProp.defaultValue)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("deprecated")) {
+                if (!cur.ParseBool(outProp.evolution.isDeprecated)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("introducedInVersion")) {
+                if (!cur.ParseUInt32Token(outProp.evolution.introducedInVersion, allocator)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("deprecatedInVersion")) {
+                if (!cur.ParseUInt32Token(outProp.evolution.deprecatedInVersion, allocator)) {
+                    return false;
+                }
+            } else if (key.View() == StringView("deprecationMessage")) {
+                if (!cur.ParseString(str)) {
+                    return false;
+                }
+                if (!str.IsEmpty()) {
+                    const Result<StringName> interned = internTarget.InternName(str.View());
+                    if (interned.IsErr()) {
+                        return cur.Fail(interned.Code(), "failed to intern deprecationMessage");
+                    }
+                    outProp.evolution.deprecationMessage = interned.Value();
+                }
+            } else if (key.View() == StringView("aliases")) {
+                if (!cur.Consume('[')) {
+                    return false;
+                }
+                if (!cur.TryConsume(']')) {
+                    for (;;) {
+                        if (!cur.ParseString(str)) {
+                            return false;
+                        }
+                        const Result<StringName> interned = internTarget.InternName(str.View());
+                        if (interned.IsErr()) {
+                            return cur.Fail(interned.Code(), "failed to intern property alias");
+                        }
+                        if (!outProp.evolution.TryAddAlias(interned.Value())) {
+                            return cur.Fail(ErrorCode::OutOfCapacity, "duplicate or excessive property alias");
+                        }
+                        if (cur.TryConsume(',')) {
+                            continue;
+                        }
+                        if (!cur.Consume(']')) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            } else if (!cur.SkipValue(allocator)) {
+                return false;
+            }
+            if (cur.TryConsume(',')) {
+                continue;
+            }
+            if (!cur.Consume('}')) {
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+Result<void> ClassDB::ImportApiSchemaJson(StringView json) noexcept {
+    if (m_frozen) {
+        return Result<void>::Failure(MakeSchemaError(ErrorCode::InvalidState, "ClassDB is frozen"));
+    }
+    if (!m_allocator.IsValid()) {
+        return Result<void>::Failure(MakeSchemaError(ErrorCode::OutOfMemory, "ClassDB has no allocator"));
+    }
+    if (json.IsEmpty() || json.Data() == nullptr) {
+        return Result<void>::Failure(MakeSchemaError(ErrorCode::InvalidArgument, "schema JSON is empty"));
+    }
+
+    // Stage into a temporary ClassDB first so any parse/validation error leaves *this untouched.
+    ClassDB staged(m_allocator);
+    JsonCursor cur(json);
+    if (!cur.Consume('{')) {
+        return Result<void>::Failure(cur.error);
+    }
+
+    uint32_t schemaVersion = 0;
+    uint32_t abiMajor = 0;
+    uint32_t abiMinor = 0;
+    bool hasSchemaVersion = false;
+    bool hasAbi = false;
+
+    Array<EnumInfo> parsedEnums(m_allocator);
+    Array<TypeInfo> parsedTypes(m_allocator);
+    String key(m_allocator);
+    String str(m_allocator);
+
+    if (!cur.TryConsume('}')) {
+        for (;;) {
+            if (!cur.ParseString(key) || !cur.Consume(':')) {
+                return Result<void>::Failure(cur.error);
+            }
+            if (key.View() == StringView("schemaVersion")) {
+                if (!cur.ParseUInt32Token(schemaVersion, m_allocator)) {
+                    return Result<void>::Failure(cur.error);
+                }
+                hasSchemaVersion = true;
+            } else if (key.View() == StringView("abi")) {
+                if (!cur.Consume('{')) {
+                    return Result<void>::Failure(cur.error);
+                }
+                hasAbi = true;
+                if (!cur.TryConsume('}')) {
+                    String ak(m_allocator);
+                    for (;;) {
+                        if (!cur.ParseString(ak) || !cur.Consume(':')) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        if (ak.View() == StringView("major")) {
+                            if (!cur.ParseUInt32Token(abiMajor, m_allocator)) {
+                                return Result<void>::Failure(cur.error);
+                            }
+                        } else if (ak.View() == StringView("minor")) {
+                            if (!cur.ParseUInt32Token(abiMinor, m_allocator)) {
+                                return Result<void>::Failure(cur.error);
+                            }
+                        } else if (!cur.SkipValue(m_allocator)) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        if (cur.TryConsume(',')) {
+                            continue;
+                        }
+                        if (!cur.Consume('}')) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        break;
+                    }
+                }
+            } else if (key.View() == StringView("enums")) {
+                if (!cur.Consume('[')) {
+                    return Result<void>::Failure(cur.error);
+                }
+                if (!cur.TryConsume(']')) {
+                    for (;;) {
+                        if (!cur.Consume('{')) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        EnumInfo enumInfo{};
+                        enumInfo.values = Array<EnumValueInfo>(m_allocator);
+                        if (!cur.TryConsume('}')) {
+                            String ek(m_allocator);
+                            for (;;) {
+                                if (!cur.ParseString(ek) || !cur.Consume(':')) {
+                                    return Result<void>::Failure(cur.error);
+                                }
+                                if (ek.View() == StringView("guid")) {
+                                    if (!cur.ParseUInt64Token(enumInfo.enumGuid, m_allocator)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (ek.View() == StringView("name")) {
+                                    if (!cur.ParseString(str)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    const Result<StringName> interned = staged.InternName(str.View());
+                                    if (interned.IsErr()) {
+                                        return Result<void>::Failure(interned.GetError());
+                                    }
+                                    enumInfo.name = interned.Value();
+                                } else if (ek.View() == StringView("values")) {
+                                    if (!cur.Consume('[')) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    if (!cur.TryConsume(']')) {
+                                        for (;;) {
+                                            if (!cur.Consume('{')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            EnumValueInfo val{};
+                                            if (!cur.TryConsume('}')) {
+                                                String vk(m_allocator);
+                                                for (;;) {
+                                                    if (!cur.ParseString(vk) || !cur.Consume(':')) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    if (vk.View() == StringView("name")) {
+                                                        if (!cur.ParseString(str)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                        const Result<StringName> interned = staged.InternName(str.View());
+                                                        if (interned.IsErr()) {
+                                                            return Result<void>::Failure(interned.GetError());
+                                                        }
+                                                        val.name = interned.Value();
+                                                    } else if (vk.View() == StringView("value")) {
+                                                        if (!cur.ParseInt64Token(val.value, m_allocator)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                    } else if (!cur.SkipValue(m_allocator)) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    if (cur.TryConsume(',')) {
+                                                        continue;
+                                                    }
+                                                    if (!cur.Consume('}')) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if (!enumInfo.values.Reserve(enumInfo.values.Size() + 1) ||
+                                                !enumInfo.values.TryPushBack(val)) {
+                                                return Result<void>::Failure(
+                                                        MakeSchemaError(ErrorCode::OutOfMemory, "enum value alloc failed"));
+                                            }
+                                            if (cur.TryConsume(',')) {
+                                                continue;
+                                            }
+                                            if (!cur.Consume(']')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (!cur.SkipValue(m_allocator)) {
+                                    return Result<void>::Failure(cur.error);
+                                }
+                                if (cur.TryConsume(',')) {
+                                    continue;
+                                }
+                                if (!cur.Consume('}')) {
+                                    return Result<void>::Failure(cur.error);
+                                }
+                                break;
+                            }
+                        }
+                        if (!parsedEnums.Reserve(parsedEnums.Size() + 1) ||
+                            !parsedEnums.TryPushBack(std::move(enumInfo))) {
+                            return Result<void>::Failure(MakeSchemaError(ErrorCode::OutOfMemory, "enum alloc failed"));
+                        }
+                        if (cur.TryConsume(',')) {
+                            continue;
+                        }
+                        if (!cur.Consume(']')) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        break;
+                    }
+                }
+            } else if (key.View() == StringView("types")) {
+                if (!cur.Consume('[')) {
+                    return Result<void>::Failure(cur.error);
+                }
+                if (!cur.TryConsume(']')) {
+                    for (;;) {
+                        if (!cur.Consume('{')) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        TypeInfo typeInfo{};
+                        typeInfo.properties = Array<PropertyInfo>(m_allocator);
+                        typeInfo.methods = Array<MethodInfo>(m_allocator);
+                        typeInfo.signals = Array<SignalInfo>(m_allocator);
+                        typeInfo.tombstoneFieldIds = Array<uint64_t>(m_allocator);
+                        if (!cur.TryConsume('}')) {
+                            String tk(m_allocator);
+                            for (;;) {
+                                if (!cur.ParseString(tk) || !cur.Consume(':')) {
+                                    return Result<void>::Failure(cur.error);
+                                }
+                                if (tk.View() == StringView("guid")) {
+                                    if (!cur.ParseUInt64Token(typeInfo.typeGuid, m_allocator)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (tk.View() == StringView("name")) {
+                                    if (!cur.ParseString(str)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    const Result<StringName> interned = staged.InternName(str.View());
+                                    if (interned.IsErr()) {
+                                        return Result<void>::Failure(interned.GetError());
+                                    }
+                                    typeInfo.name = interned.Value();
+                                } else if (tk.View() == StringView("schemaVersion")) {
+                                    if (!cur.ParseUInt32Token(typeInfo.schemaVersion, m_allocator)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (tk.View() == StringView("semanticVersion")) {
+                                    if (!ParseSemanticVersionObject(cur, m_allocator, typeInfo.semanticVersion)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (tk.View() == StringView("compatibilityPolicy")) {
+                                    if (!cur.ParseString(str) ||
+                                        !TryParseCompatibilityPolicy(str.View(), typeInfo.compatibilityPolicy)) {
+                                        return Result<void>::Failure(
+                                                MakeSchemaError(ErrorCode::InvalidArgument, "unknown compatibilityPolicy"));
+                                    }
+                                } else if (tk.View() == StringView("size")) {
+                                    if (!cur.ParseUInt32Token(typeInfo.size, m_allocator)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (tk.View() == StringView("alignment")) {
+                                    if (!cur.ParseUInt32Token(typeInfo.alignment, m_allocator)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (tk.View() == StringView("triviallyRelocatable")) {
+                                    if (!cur.ParseBool(typeInfo.isTriviallyRelocatable)) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                } else if (tk.View() == StringView("properties")) {
+                                    if (!cur.Consume('[')) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    if (!cur.TryConsume(']')) {
+                                        for (;;) {
+                                            PropertyInfo prop{};
+                                            if (!ParsePropertyObject(cur, staged, m_allocator, prop)) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            if (!typeInfo.properties.Reserve(typeInfo.properties.Size() + 1) ||
+                                                !typeInfo.properties.TryPushBack(prop)) {
+                                                return Result<void>::Failure(
+                                                        MakeSchemaError(ErrorCode::OutOfMemory, "property alloc failed"));
+                                            }
+                                            if (cur.TryConsume(',')) {
+                                                continue;
+                                            }
+                                            if (!cur.Consume(']')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (tk.View() == StringView("methods")) {
+                                    if (!cur.Consume('[')) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    if (!cur.TryConsume(']')) {
+                                        for (;;) {
+                                            if (!cur.Consume('{')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            MethodInfo method{};
+                                            method.parameters = Array<ParameterInfo>(m_allocator);
+                                            if (!cur.TryConsume('}')) {
+                                                String mk(m_allocator);
+                                                for (;;) {
+                                                    if (!cur.ParseString(mk) || !cur.Consume(':')) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    if (mk.View() == StringView("name")) {
+                                                        if (!cur.ParseString(str)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                        const Result<StringName> interned = staged.InternName(str.View());
+                                                        if (interned.IsErr()) {
+                                                            return Result<void>::Failure(interned.GetError());
+                                                        }
+                                                        method.name = interned.Value();
+                                                    } else if (mk.View() == StringView("returnType")) {
+                                                        if (!cur.ParseString(str) ||
+                                                            !TryParseVariantTypeName(str.View(), method.returnType)) {
+                                                            return Result<void>::Failure(MakeSchemaError(
+                                                                    ErrorCode::InvalidArgument, "unknown method returnType"));
+                                                        }
+                                                    } else if (mk.View() == StringView("returnTypeGuid")) {
+                                                        if (!cur.ParseUInt64Token(method.returnTypeGuid, m_allocator)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                    } else if (mk.View() == StringView("hasSideEffects")) {
+                                                        if (!cur.ParseBool(method.hasSideEffects)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                    } else if (mk.View() == StringView("parameters")) {
+                                                        if (!ParseParameterList(cur, staged, m_allocator,
+                                                                                method.parameters)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                    } else if (!cur.SkipValue(m_allocator)) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    if (cur.TryConsume(',')) {
+                                                        continue;
+                                                    }
+                                                    if (!cur.Consume('}')) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if (!typeInfo.methods.Reserve(typeInfo.methods.Size() + 1) ||
+                                                !typeInfo.methods.TryPushBack(std::move(method))) {
+                                                return Result<void>::Failure(
+                                                        MakeSchemaError(ErrorCode::OutOfMemory, "method alloc failed"));
+                                            }
+                                            if (cur.TryConsume(',')) {
+                                                continue;
+                                            }
+                                            if (!cur.Consume(']')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (tk.View() == StringView("signals")) {
+                                    if (!cur.Consume('[')) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    if (!cur.TryConsume(']')) {
+                                        for (;;) {
+                                            if (!cur.Consume('{')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            SignalInfo sig{};
+                                            sig.payloadFields = Array<ParameterInfo>(m_allocator);
+                                            if (!cur.TryConsume('}')) {
+                                                String sk(m_allocator);
+                                                for (;;) {
+                                                    if (!cur.ParseString(sk) || !cur.Consume(':')) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    if (sk.View() == StringView("name")) {
+                                                        if (!cur.ParseString(str)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                        const Result<StringName> interned = staged.InternName(str.View());
+                                                        if (interned.IsErr()) {
+                                                            return Result<void>::Failure(interned.GetError());
+                                                        }
+                                                        sig.name = interned.Value();
+                                                    } else if (sk.View() == StringView("parameters")) {
+                                                        if (!ParseParameterList(cur, staged, m_allocator,
+                                                                                sig.payloadFields)) {
+                                                            return Result<void>::Failure(cur.error);
+                                                        }
+                                                    } else if (!cur.SkipValue(m_allocator)) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    if (cur.TryConsume(',')) {
+                                                        continue;
+                                                    }
+                                                    if (!cur.Consume('}')) {
+                                                        return Result<void>::Failure(cur.error);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            if (!typeInfo.signals.Reserve(typeInfo.signals.Size() + 1) ||
+                                                !typeInfo.signals.TryPushBack(std::move(sig))) {
+                                                return Result<void>::Failure(
+                                                        MakeSchemaError(ErrorCode::OutOfMemory, "signal alloc failed"));
+                                            }
+                                            if (cur.TryConsume(',')) {
+                                                continue;
+                                            }
+                                            if (!cur.Consume(']')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (tk.View() == StringView("tombstoneFieldIds")) {
+                                    if (!cur.Consume('[')) {
+                                        return Result<void>::Failure(cur.error);
+                                    }
+                                    if (!cur.TryConsume(']')) {
+                                        for (;;) {
+                                            uint64_t tombId = 0;
+                                            if (!cur.ParseUInt64Token(tombId, m_allocator)) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            if (!typeInfo.tombstoneFieldIds.Reserve(
+                                                        typeInfo.tombstoneFieldIds.Size() + 1) ||
+                                                !typeInfo.tombstoneFieldIds.TryPushBack(tombId)) {
+                                                return Result<void>::Failure(MakeSchemaError(
+                                                        ErrorCode::OutOfMemory, "tombstone alloc failed"));
+                                            }
+                                            if (cur.TryConsume(',')) {
+                                                continue;
+                                            }
+                                            if (!cur.Consume(']')) {
+                                                return Result<void>::Failure(cur.error);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if (!cur.SkipValue(m_allocator)) {
+                                    return Result<void>::Failure(cur.error);
+                                }
+                                if (cur.TryConsume(',')) {
+                                    continue;
+                                }
+                                if (!cur.Consume('}')) {
+                                    return Result<void>::Failure(cur.error);
+                                }
+                                break;
+                            }
+                        }
+                        if (!parsedTypes.Reserve(parsedTypes.Size() + 1) ||
+                            !parsedTypes.TryPushBack(std::move(typeInfo))) {
+                            return Result<void>::Failure(MakeSchemaError(ErrorCode::OutOfMemory, "type alloc failed"));
+                        }
+                        if (cur.TryConsume(',')) {
+                            continue;
+                        }
+                        if (!cur.Consume(']')) {
+                            return Result<void>::Failure(cur.error);
+                        }
+                        break;
+                    }
+                }
+            } else if (!cur.SkipValue(m_allocator)) {
+                return Result<void>::Failure(cur.error);
+            }
+            if (cur.TryConsume(',')) {
+                continue;
+            }
+            if (!cur.Consume('}')) {
+                return Result<void>::Failure(cur.error);
+            }
+            break;
+        }
+    }
+
+    cur.SkipWhitespace();
+    if (cur.HasMore()) {
+        return Result<void>::Failure(MakeSchemaError(ErrorCode::InvalidEncoding, "trailing tokens after schema JSON"));
+    }
+    if (!hasSchemaVersion || !hasAbi) {
+        return Result<void>::Failure(MakeSchemaError(ErrorCode::InvalidEncoding, "missing schemaVersion or abi header"));
+    }
+    const Result<void> abiCheck = ValidateReflectionAbi(schemaVersion, abiMajor, abiMinor);
+    if (abiCheck.IsErr()) {
+        return abiCheck;
+    }
+
+    // Validate all parsed enums and types in the staging ClassDB and check collisions against *this first.
+    for (size_t i = 0; i < parsedEnums.Size(); ++i) {
+        const EnumInfo& e = *parsedEnums.TryGet(i);
+        if (FindEnumByGuid(e.enumGuid) != nullptr || FindByGuid(e.enumGuid) != nullptr ||
+            FindEnumByName(e.name.View()) != nullptr || FindByName(e.name.View()) != nullptr) {
+            return Result<void>::Failure(MakeSchemaError(ErrorCode::AlreadyExists, "imported enum collides with ClassDB"));
+        }
+        const Result<void> reg = staged.RegisterEnum(e);
+        if (reg.IsErr()) {
+            return reg;
+        }
+    }
+    for (size_t i = 0; i < parsedTypes.Size(); ++i) {
+        const TypeInfo& t = *parsedTypes.TryGet(i);
+        if (FindByGuid(t.typeGuid) != nullptr || FindEnumByGuid(t.typeGuid) != nullptr ||
+            FindByName(t.name.View()) != nullptr || FindEnumByName(t.name.View()) != nullptr) {
+            return Result<void>::Failure(MakeSchemaError(ErrorCode::AlreadyExists, "imported type collides with ClassDB"));
+        }
+        const Result<TypeID> reg = staged.RegisterType(t);
+        if (reg.IsErr()) {
+            return Result<void>::Failure(reg.GetError());
+        }
+    }
+
+    // Reserve destination tables before committing so commit cannot partially fail on OOM.
+    const size_t nextEnums = m_enums.Size() + staged.EnumCount();
+    const size_t nextTypes = m_types.Size() + staged.TypeCount();
+    if (!m_enums.Reserve(nextEnums) || !m_enumByGuid.Reserve(nextEnums) || !m_enumByName.Reserve(nextEnums) ||
+        !m_types.Reserve(nextTypes) || !m_typeByGuid.Reserve(nextTypes) || !m_typeByName.Reserve(nextTypes)) {
+        return Result<void>::Failure(MakeSchemaError(ErrorCode::OutOfMemory, "ClassDB import reserve failed"));
+    }
+
+    // Commit enums then types from staged.
+    for (size_t i = 0; i < staged.EnumCount(); ++i) {
+        const Result<void> reg = RegisterEnum(*staged.EnumAt(i));
+        if (reg.IsErr()) {
+            return reg;
+        }
+    }
+    for (size_t i = 0; i < staged.TypeCount(); ++i) {
+        const Result<TypeID> reg = RegisterType(*staged.TypeAt(i));
+        if (reg.IsErr()) {
+            return Result<void>::Failure(reg.GetError());
+        }
+    }
+    return Result<void>::Success();
 }
 
 } // namespace nova
