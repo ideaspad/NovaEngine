@@ -84,6 +84,10 @@ struct AnalyticSegmentPlan {
     }
 };
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(16) on AnalyticBirthRecord
+#endif
 struct AnalyticLogicalSlot {
     bool occupied = false;
     uint32_t generation = 0u;
@@ -93,6 +97,9 @@ struct AnalyticLogicalSlot {
     uint64_t mirrorVersion = 0u;
     AnalyticBirthRecord record{};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct AnalyticPhysicalPage {
     rhi::BufferHandle buffer{};

@@ -49,6 +49,10 @@ struct AnalyticRecordStats {
                                                               const AnalyticRecordDrawParams& params) noexcept;
 
 // Per-viewport extraction summary produced by AnalyticParticleEmitter.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(16) on AnalyticFrameUniforms
+#endif
 struct AnalyticViewportFrameResult {
     uint16_t viewportId = 1u;
     uint64_t completedStep = 0u;
@@ -60,6 +64,9 @@ struct AnalyticViewportFrameResult {
     bool usedCompaction = false;
     AnalyticFrameUniforms uniforms{};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 // Analytic emitter configuration (matches Node 10 Halo & §6.1 wraparound vectors cleanly,
 // and supports C18 color/alpha gradient, angular velocity curve, velocity-aligned stretch, and flipbook UV).
@@ -174,6 +181,10 @@ struct AnalyticBatchAdvanceSummary {
     bool allDrained = false;
 };
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure padded due to alignas(16) on AnalyticFrameUniforms
+#endif
 struct AnalyticBatchEmitterDrawItem {
     uint32_t emitterIndex = 0u;
     uint64_t emitterId = 0u;
@@ -188,6 +199,9 @@ struct AnalyticBatchEmitterDrawItem {
     EmitterBounds2D worldBounds{};
     AnalyticFrameUniforms uniforms{};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct AnalyticMultiEmitterViewportBatch {
     uint16_t viewportId = 1u;
