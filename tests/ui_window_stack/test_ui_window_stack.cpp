@@ -1795,6 +1795,7 @@ uint64_t RunSuite09() noexcept {
 
 #include "c16_suites.hpp"
 #include "wp09_suites.hpp"
+#include "c15_components_suites.hpp"
 
 } // namespace
 
@@ -1805,14 +1806,15 @@ int main() {
     constexpr uint64_t (*suites[])() noexcept = {
         RunSuite01, RunSuite02, RunSuite03, RunSuite04, RunSuite05, RunSuite06, RunSuite07, RunSuite08, RunSuite09,
         nova_c16_tests::RunSuite10, nova_c16_tests::RunSuite11, nova_c16_tests::RunSuite12, nova_c16_tests::RunSuite13,
-        nova_wp09_tests::RunSuite14, nova_wp09_tests::RunSuite15, nova_wp09_tests::RunSuite16, nova_wp09_tests::RunSuite17
+        nova_wp09_tests::RunSuite14, nova_wp09_tests::RunSuite15, nova_wp09_tests::RunSuite16, nova_wp09_tests::RunSuite17,
+        nova_c15_components_tests::RunSuite18, nova_c15_components_tests::RunSuite19, nova_c15_components_tests::RunSuite20
     };
     for (auto runSuite : suites) {
         overallFp = FoldU64(overallFp, runSuite());
     }
 
-    printf("UI_WINDOW_STACK_TESTS suites=%d/17 checks=%" PRIu64 " failures=%" PRIu64
+    printf("UI_WINDOW_STACK_TESTS suites=%d/20 checks=%" PRIu64 " failures=%" PRIu64
            " allocs=%" PRIu64 "/%" PRIu64 " leaks=%" PRIu64 " overall_fp=%016" PRIx64 "\n",
            g_passedSuites, g_checks, g_failures, g_totalAllocs, g_totalDeallocs, g_totalLeaks, overallFp);
-    return (g_failures == 0u && g_passedSuites == 17 && g_totalLeaks == 0u) ? 0 : 1;
+    return (g_failures == 0u && g_passedSuites == 20 && g_totalLeaks == 0u) ? 0 : 1;
 }

@@ -9,9 +9,13 @@
 #include "math/transform2d.hpp"
 #include "memory/allocator.hpp"
 #include "sequence/array.hpp"
+#include "sequence/error.hpp"
+#include "sequence/span.hpp"
 #include "text/string_view.hpp"
 
 namespace nova::ui {
+
+class UiSystem;
 
 // Fixed-capacity UTF-8 text buffer for trivially copyable DOM/event/model snapshots.
 template <size_t Capacity>
@@ -381,6 +385,212 @@ struct UiStaleTextureTestResult {
     bool newAccepted = false;
     uint32_t newTextureDrawHits = 0u;
     uint32_t staleRejectionCountAfter = 0u;
+};
+
+// ---- Game UI Theme Token Registry & Transactional Theme Switch Types (C15/C16) ----
+
+enum class UiThemeTokenKind : uint8_t {
+    Color = 0,
+    SpacingPx = 1,
+    FontScale = 2,
+};
+
+struct UiThemeColor {
+    uint8_t r = 0u;
+    uint8_t g = 0u;
+    uint8_t b = 0u;
+    uint8_t a = 255u;
+
+    [[nodiscard]] constexpr bool operator==(const UiThemeColor& other) const noexcept {
+        return r == other.r && g == other.g && b == other.b && a == other.a;
+    }
+    [[nodiscard]] constexpr bool operator!=(const UiThemeColor& other) const noexcept { return !(*this == other); }
+};
+
+struct UiThemeToken {
+    UiFixedText<64> name{};
+    UiThemeTokenKind kind = UiThemeTokenKind::Color;
+    UiThemeColor color{};
+    float floatValue = 0.0f;
+
+    [[nodiscard]] static UiThemeToken MakeColor(StringView tokenName, uint8_t r, uint8_t g, uint8_t b,
+                                                uint8_t a = 255u) noexcept {
+        UiThemeToken t{};
+        t.name.Assign(tokenName);
+        t.kind = UiThemeTokenKind::Color;
+        t.color = UiThemeColor{r, g, b, a};
+        return t;
+    }
+
+    [[nodiscard]] static UiThemeToken MakeSpacing(StringView tokenName, float spacingPx) noexcept {
+        UiThemeToken t{};
+        t.name.Assign(tokenName);
+        t.kind = UiThemeTokenKind::SpacingPx;
+        t.floatValue = spacingPx;
+        return t;
+    }
+
+    [[nodiscard]] static UiThemeToken MakeFontScale(StringView tokenName, float fontScale) noexcept {
+        UiThemeToken t{};
+        t.name.Assign(tokenName);
+        t.kind = UiThemeTokenKind::FontScale;
+        t.floatValue = fontScale;
+        return t;
+    }
+};
+
+struct UiThemeDescriptor {
+    StringView themeId{};
+    Span<const UiThemeToken> tokens{};
+    StringView stylesheetPathOrContent{};
+    bool applyStylesheet = false;
+    bool isInlineStylesheet = false;
+    bool verifyCriticalHitTargets = true;
+};
+
+struct UiThemeState {
+    UiFixedText<64> activeThemeId{};
+    UiFixedText<64> pendingThemeId{};
+    uint64_t themeGeneration = 0u;
+    uint32_t registeredThemeCount = 0u;
+    uint32_t activeTokenCount = 0u;
+    bool hasPendingSwitch = false;
+    bool pendingInvalidated = false;
+};
+
+// ---- Virtualized List / Recycled Viewport-Window Data-Model Controller (C15) ----
+
+enum class UiVirtualListScrollAlign : uint8_t {
+    Nearest = 0,
+    Top = 1,
+    Center = 2,
+    Bottom = 3,
+};
+
+struct UiVirtualListConfig {
+    AllocatorContext allocator{};
+    float viewportHeightPx = 0.0f;
+    float itemStridePx = 0.0f;
+    uint32_t overscanRows = 2u;
+    // Bounded recycled slot/DOM-node pool size. If 0, auto-sized from viewportHeightPx / itemStridePx + overscan.
+    uint32_t maxPoolRows = 32u;
+    uint32_t totalItemCount = 0u;
+};
+
+struct UiVirtualListRowBinding {
+    uint32_t poolSlot = 0u;
+    uint32_t itemIndex = 0u;
+    uint64_t itemKey = 0u;
+    float offsetPx = 0.0f;
+    bool active = false;
+    bool selected = false;
+    bool isOverscan = false;
+};
+
+struct UiVirtualListRange {
+    uint32_t totalItemCount = 0u;
+    uint32_t visibleStart = 0u;
+    uint32_t visibleEnd = 0u;
+    uint32_t renderStart = 0u;
+    uint32_t renderEnd = 0u;
+    uint32_t activeSlotCount = 0u;
+    uint32_t poolCapacity = 0u;
+    bool truncatedByPoolCap = false;
+    float viewportHeightPx = 0.0f;
+    float itemStridePx = 0.0f;
+    float scrollOffsetPx = 0.0f;
+    float maxScrollOffsetPx = 0.0f;
+    float totalHeightPx = 0.0f;
+    float topSpacerPx = 0.0f;
+    float bottomSpacerPx = 0.0f;
+    int32_t selectedItemIndex = -1;
+    uint64_t selectedItemKey = 0u;
+    uint64_t revision = 0u;
+};
+
+struct UiVirtualListItemData {
+    uint64_t stableKey = 0u;
+    UiFixedText<128> primaryText{};
+    UiFixedText<128> secondaryText{};
+    int32_t badgeValue = 0;
+    bool enabled = true;
+};
+
+using UiVirtualListItemProviderFn = bool (*)(void* userData, uint32_t itemIndex,
+                                             UiVirtualListItemData& outItem) noexcept;
+
+struct UiVirtualListStats {
+    uint64_t scrollUpdates = 0u;
+    uint64_t slotRecycles = 0u;
+    uint64_t slotPreservedHits = 0u;
+    uint64_t modelFieldWrites = 0u;
+    uint64_t modelSyncCalls = 0u;
+    uint64_t resizeEvents = 0u;
+    uint64_t itemCountChanges = 0u;
+    uint32_t peakActiveSlots = 0u;
+    uint32_t poolCapacity = 0u;
+};
+
+struct UiVirtualListModelBindingConfig {
+    UiSystem* uiSystem = nullptr;
+    UiContextHandle context{};
+    StringView modelName{};
+    UiVirtualListItemProviderFn itemProvider = nullptr;
+    void* itemProviderUserData = nullptr;
+};
+
+struct UiVirtualizedListImpl;
+
+// Bounded-memory viewport-window virtualized list controller (inventory, chat, leaderboards).
+// Maintains O(poolCapacity) recycled slots independent of totalItemCount (1,000+ items),
+// with stable modular slot recycling, scroll clamping, dynamic insert/remove selection preservation,
+// and diff-suppressed RmlUi DataModel synchronization (zero-STL public boundary per ADR-0012).
+class UiVirtualizedListController {
+public:
+    static constexpr uint32_t kMaxOverscanRows = 32u;
+    static constexpr uint32_t kMaxBoundPoolRows = 64u;
+    static constexpr uint32_t kMaxPoolRowsHardLimit = 256u;
+
+    UiVirtualizedListController() noexcept = default;
+    ~UiVirtualizedListController();
+    UiVirtualizedListController(const UiVirtualizedListController&) = delete;
+    UiVirtualizedListController& operator=(const UiVirtualizedListController&) = delete;
+
+    [[nodiscard]] Result<void> Initialize(const UiVirtualListConfig& config) noexcept;
+    void Shutdown() noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept;
+
+    [[nodiscard]] Result<void> BindToDataModel(const UiVirtualListModelBindingConfig& config) noexcept;
+    void UnbindDataModel() noexcept;
+    [[nodiscard]] bool IsBoundToDataModel() const noexcept;
+    void SetItemProvider(UiVirtualListItemProviderFn provider, void* userData) noexcept;
+
+    [[nodiscard]] Result<void> SetTotalItemCount(uint32_t newTotalCount) noexcept;
+    [[nodiscard]] Result<void> NotifyItemsInserted(uint32_t insertIndex, uint32_t insertCount) noexcept;
+    [[nodiscard]] Result<void> NotifyItemsRemoved(uint32_t removeIndex, uint32_t removeCount) noexcept;
+
+    [[nodiscard]] Result<void> SetScrollOffset(float scrollOffsetPx) noexcept;
+    [[nodiscard]] Result<void> ScrollBy(float deltaPx) noexcept;
+    [[nodiscard]] Result<void> ScrollToIndex(uint32_t itemIndex,
+                                             UiVirtualListScrollAlign align = UiVirtualListScrollAlign::Nearest) noexcept;
+    [[nodiscard]] Result<void> SetViewportHeight(float viewportHeightPx) noexcept;
+    [[nodiscard]] Result<void> SetItemStride(float itemStridePx) noexcept;
+
+    [[nodiscard]] Result<void> SelectIndex(int32_t itemIndex, uint64_t stableKey = 0u) noexcept;
+    void ClearSelection() noexcept;
+    void InvalidateItem(uint32_t itemIndex) noexcept;
+    void InvalidateAllItems() noexcept;
+
+    // Pushes only changed summary/slot fields to the bound DataModel. Returns count of field updates queued.
+    [[nodiscard]] Result<uint32_t> SyncDataModel() noexcept;
+
+    [[nodiscard]] UiVirtualListRange GetRange() const noexcept;
+    [[nodiscard]] Span<const UiVirtualListRowBinding> GetPoolBindings() const noexcept;
+    [[nodiscard]] const UiVirtualListRowBinding* FindBindingForItem(uint32_t itemIndex) const noexcept;
+    [[nodiscard]] UiVirtualListStats GetStats() const noexcept;
+
+private:
+    UiVirtualizedListImpl* m_impl = nullptr;
 };
 
 } // namespace nova::ui

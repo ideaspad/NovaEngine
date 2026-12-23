@@ -140,6 +140,7 @@ enum class UiTextureInvalidationReason : uint8_t {
     FontChanged = 2,
     StackCleared = 3,
     StackShutdown = 4,
+    ThemeChanged = 5,
 };
 
 struct UiTextureInvalidationEvent {
@@ -333,6 +334,122 @@ struct UiWindowStackStats {
     uint64_t autoRelocalizeCount = 0u;
     uint32_t dynamicModelCount = 0u;
     uint32_t dynamicModelFieldCount = 0u;
+
+    // C15/C16 theme switching & reusable game component telemetry.
+    uint64_t themeSwitchSuccesses = 0u;
+    uint64_t themeSwitchFailures = 0u;
+    uint64_t themeRollbacks = 0u;
+    uint64_t tabSwitchCount = 0u;
+    uint64_t confirmGuardBlockedCount = 0u;
+};
+
+// ---- Reusable Game UI Component Types (Toast Queue, Tabbed Panel, Modal Confirm Guard) ----
+
+enum class UiToastPriority : uint8_t {
+    Low = 0,
+    Normal = 1,
+    High = 2,
+    Critical = 3,
+};
+
+enum class UiToastQueuePolicy : uint8_t {
+    RejectWhenFull = 0,
+    DropOldestLowestPriority = 1,
+    CoalesceByDedupeKey = 2,
+};
+
+struct UiToastConfig {
+    uint32_t maxVisible = 3u;
+    uint32_t maxQueued = 16u;
+    UiToastQueuePolicy overflowPolicy = UiToastQueuePolicy::DropOldestLowestPriority;
+    bool pauseTimersDuringModal = false;
+};
+
+struct UiToastDesc {
+    StringView title{};
+    StringView message{};
+    StringView dedupeKey{};
+    UiToastPriority priority = UiToastPriority::Normal;
+    float durationSeconds = 3.0f;
+    uint32_t categoryId = 0u;
+};
+
+struct UiToastEntry {
+    uint64_t toastId = 0u;
+    UiFixedText<64> dedupeKey{};
+    UiFixedText<64> title{};
+    UiFixedText<256> message{};
+    UiToastPriority priority = UiToastPriority::Normal;
+    float durationSeconds = 0.0f;
+    float remainingSeconds = 0.0f;
+    uint32_t repeatCount = 1u;
+    uint32_t categoryId = 0u;
+    bool visible = false;
+};
+
+struct UiToastStats {
+    uint64_t enqueuedCount = 0u;
+    uint64_t coalescedCount = 0u;
+    uint64_t droppedCount = 0u;
+    uint64_t expiredCount = 0u;
+    uint64_t dismissedCount = 0u;
+    uint32_t activeVisibleCount = 0u;
+    uint32_t queuedCount = 0u;
+};
+
+struct UiTabDesc {
+    StringView tabId{};
+    StringView triggerElementId{};
+    StringView panelElementId{};
+    StringView defaultFocusElementId{};
+    bool enabled = true;
+};
+
+struct UiTabGroupDesc {
+    StringView windowId{};
+    StringView groupId{};
+    Span<const UiTabDesc> tabs{};
+    uint32_t initialTabIndex = 0u;
+    bool wrapNavigation = true;
+};
+
+struct UiTabGroupState {
+    UiFixedText<64> windowId{};
+    UiFixedText<64> groupId{};
+    uint32_t tabCount = 0u;
+    uint32_t activeTabIndex = 0u;
+    UiFixedText<64> activeTabId{};
+    UiFixedText<64> activeSavedFocusElementId{};
+};
+
+enum class UiConfirmOutcome : uint8_t {
+    Pending = 0,
+    Confirmed = 1,
+    Canceled = 2,
+    DismissedByBack = 3,
+    DismissedByBackdrop = 4,
+    ClosedExternally = 5,
+};
+
+struct UiConfirmDialogDesc {
+    UiWindowDesc windowDesc{};
+    StringView confirmElementId{};
+    StringView cancelElementId{};
+    uint64_t requestTag = 0u;
+    float confirmArmDelaySeconds = 0.0f;
+    bool allowCancelBeforeArmed = true;
+    bool allowBackToCancel = true;
+    bool allowBackdropToCancel = false;
+    bool autoCloseOnDecision = true;
+};
+
+struct UiConfirmDialogResult {
+    UiFixedText<64> windowId{};
+    uint64_t requestTag = 0u;
+    UiConfirmOutcome outcome = UiConfirmOutcome::Pending;
+    bool guardBlockedPrematureConfirm = false;
+    uint32_t blockedConfirmAttempts = 0u;
+    uint32_t blockedRoutingAttempts = 0u;
 };
 
 struct UiWindowStackConfig {
@@ -487,6 +604,50 @@ public:
     [[nodiscard]] bool IsPendingLocaleRefreshInvalidated() const noexcept;
     [[nodiscard]] StringView GetActiveLocaleTag() const noexcept;
     [[nodiscard]] uint64_t GetActiveLocaleGeneration() const noexcept;
+
+    // Theme token registry & transactional theme switching (Prepare / Commit / Rollback).
+    [[nodiscard]] Result<void> RegisterTheme(const UiThemeDescriptor& desc) noexcept;
+    [[nodiscard]] Result<void> UnregisterTheme(StringView themeId) noexcept;
+    [[nodiscard]] bool HasTheme(StringView themeId) const noexcept;
+    [[nodiscard]] Result<void> PrepareThemeSwitch(StringView themeId) noexcept;
+    [[nodiscard]] Result<void> CommitThemeSwitch() noexcept;
+    void RollbackThemeSwitch() noexcept;
+    [[nodiscard]] Result<void> SwitchTheme(StringView themeId) noexcept;
+    [[nodiscard]] Result<UiThemeToken> GetActiveThemeToken(StringView tokenName) const noexcept;
+    [[nodiscard]] Result<UiThemeColor> GetThemeColor(StringView tokenName) const noexcept;
+    [[nodiscard]] Result<float> GetThemeSpacing(StringView tokenName) const noexcept;
+    [[nodiscard]] Result<float> GetThemeFontScale(StringView tokenName) const noexcept;
+    [[nodiscard]] UiThemeState GetThemeState() const noexcept;
+
+    // Reusable Game UI Component Helpers:
+    // 1. Toast / banner queue policy (priority, dedupe coalescing, bounded capacity, modal timer pause).
+    [[nodiscard]] Result<void> ConfigureToastQueue(const UiToastConfig& config) noexcept;
+    [[nodiscard]] Result<uint64_t> EnqueueToast(const UiToastDesc& desc) noexcept;
+    [[nodiscard]] Result<void> DismissToast(uint64_t toastId) noexcept;
+    void ClearToasts() noexcept;
+    void TickToasts(double deltaSeconds) noexcept;
+    [[nodiscard]] size_t GetVisibleToasts(Span<UiToastEntry> outEntries) const noexcept;
+    [[nodiscard]] size_t GetQueuedToasts(Span<UiToastEntry> outEntries) const noexcept;
+    [[nodiscard]] UiToastStats GetToastStats() const noexcept;
+
+    // 2. Tabbed panel state & per-tab focus restoration.
+    [[nodiscard]] Result<void> RegisterTabGroup(const UiTabGroupDesc& desc) noexcept;
+    [[nodiscard]] Result<void> UnregisterTabGroup(StringView windowId, StringView groupId) noexcept;
+    [[nodiscard]] Result<void> SelectTab(StringView windowId, StringView groupId, uint32_t tabIndex,
+                                         bool restoreFocus = true) noexcept;
+    [[nodiscard]] Result<void> SelectTabById(StringView windowId, StringView groupId, StringView tabId,
+                                             bool restoreFocus = true) noexcept;
+    [[nodiscard]] Result<uint32_t> CycleTab(StringView windowId, StringView groupId, int32_t delta,
+                                            bool restoreFocus = true) noexcept;
+    [[nodiscard]] Result<void> SetTabEnabled(StringView windowId, StringView groupId, StringView tabId,
+                                             bool enabled) noexcept;
+    [[nodiscard]] Result<UiTabGroupState> GetTabGroupState(StringView windowId, StringView groupId) const noexcept;
+
+    // 3. Modal confirm-dialog routing guard (strict Modal/Exclusive barrier, optional arm delay, single-shot outcome).
+    [[nodiscard]] Result<UiWindowHandle> PushConfirmDialog(const UiConfirmDialogDesc& desc) noexcept;
+    [[nodiscard]] bool IsConfirmDialogArmed(StringView windowId) const noexcept;
+    [[nodiscard]] Result<UiConfirmDialogResult> GetConfirmDialogResult(StringView windowId) const noexcept;
+    [[nodiscard]] UiConfirmDialogResult GetLastConfirmDialogResult() const noexcept;
 
     // Per-window DOM inspection & mutation helpers.
     [[nodiscard]] Result<void> GetWindowElementText(StringView windowId, StringView elementId,

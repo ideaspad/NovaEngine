@@ -97,6 +97,9 @@ EXPECTED_SUITES = (
     "WSTACK-15",
     "WSTACK-16",
     "WSTACK-17",
+    "WSTACK-18",
+    "WSTACK-19",
+    "WSTACK-20",
 )
 
 PERF_METRIC_RE = re.compile(r"^PERF_METRIC\s+(.*)$", re.M)
@@ -269,11 +272,17 @@ def main() -> int:
     test_src = HERE / "test_ui_window_stack.cpp"
     c16_hdr = HERE / "c16_suites.hpp"
     wp09_hdr = HERE / "wp09_suites.hpp"
+    c15_hdr = HERE / "c15_components_suites.hpp"
+    ui_dom_hdr = UI_DIR / "ui_dom.hpp"
+    rmlui_dm_cpp = UI_DIR / "rmlui_data_model.cpp"
     audit_source_purity(ws_hdr, allow_rmlui=False)
+    audit_source_purity(ui_dom_hdr, allow_rmlui=False)
     audit_source_purity(test_src, allow_rmlui=False)
     audit_source_purity(c16_hdr, allow_rmlui=False)
     audit_source_purity(wp09_hdr, allow_rmlui=False)
+    audit_source_purity(c15_hdr, allow_rmlui=False)
     audit_source_purity(ws_cpp, allow_rmlui=True)
+    audit_source_purity(rmlui_dm_cpp, allow_rmlui=True)
     audit_source_purity(ws_bridge, allow_rmlui=True)
 
     node_ver = run_cmd(out_dir, "node_version", ["node", "--version"], env)

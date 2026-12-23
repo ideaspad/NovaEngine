@@ -1,6 +1,8 @@
 #define NOVA_UI_INTERNAL_BRIDGE 1
 #include "rmlui_bridge_private.h"
 
+#include <stdio.h>
+
 namespace nova::ui {
 
 namespace detail {
@@ -874,6 +876,802 @@ size_t UiSystem::DrainActionEvents(UiContextHandle context, Span<UiActionEvent> 
     }
     ctx->actionQueueCount = remaining;
     return count;
+}
+
+// ---- Virtualized List / Recycled Viewport-Window Data-Model Controller (C15) ----
+
+struct UiVirtualizedListImpl {
+    struct CachedSlotMirror {
+        bool pushed = false;
+        bool active = false;
+        int32_t itemIndex = -1;
+        bool selected = false;
+        float offsetPx = 0.0f;
+        UiFixedText<128> primaryText{};
+        UiFixedText<128> secondaryText{};
+        int32_t badgeValue = 0;
+        bool dataDirty = true;
+    };
+
+    AllocatorContext allocator{};
+    bool initialized = false;
+    float viewportHeightPx = 0.0f;
+    float itemStridePx = 0.0f;
+    uint32_t overscanRows = 0u;
+    uint32_t poolCapacity = 0u;
+    uint32_t totalItemCount = 0u;
+    float scrollOffsetPx = 0.0f;
+    int32_t selectedItemIndex = -1;
+    uint64_t selectedItemKey = 0u;
+    uint64_t revision = 0u;
+
+    UiVirtualListRange range{};
+    UiVirtualListStats stats{};
+    Array<UiVirtualListRowBinding> poolBindings;
+    Array<CachedSlotMirror> mirrors;
+
+    // Optional RmlUi DataModel binding via UiSystem public API.
+    UiSystem* uiSystem = nullptr;
+    UiContextHandle context{};
+    UiFixedText<64> modelName{};
+    bool modelBound = false;
+    UiVirtualListItemProviderFn itemProvider = nullptr;
+    void* itemProviderUserData = nullptr;
+
+    // Diff-suppressed summary field mirror.
+    bool summaryPushed = false;
+    int32_t lastTotalCount = -1;
+    int32_t lastVisibleStart = -1;
+    int32_t lastVisibleEnd = -1;
+    int32_t lastRenderStart = -1;
+    int32_t lastRenderEnd = -1;
+    int32_t lastActiveSlots = -1;
+    int32_t lastSelectedIndex = -2;
+    float lastScrollOffsetPx = -1.0f;
+    float lastTotalHeightPx = -1.0f;
+    float lastTopSpacerPx = -1.0f;
+    float lastBottomSpacerPx = -1.0f;
+
+    explicit UiVirtualizedListImpl(AllocatorContext alloc) noexcept
+        : allocator(alloc), poolBindings(alloc), mirrors(alloc) {}
+
+    [[nodiscard]] static float ComputeTotalHeight(uint32_t itemCount, float stridePx) noexcept {
+        return static_cast<float>(static_cast<double>(itemCount) * static_cast<double>(stridePx));
+    }
+
+    [[nodiscard]] static float ClampScroll(float requested, float maxScroll) noexcept {
+        if (requested <= 0.0f || maxScroll <= 0.0f) {
+            return 0.0f;
+        }
+        return requested > maxScroll ? maxScroll : requested;
+    }
+
+    [[nodiscard]] uint64_t ResolveItemKey(uint32_t itemIndex) const noexcept {
+        if (itemProvider != nullptr) {
+            UiVirtualListItemData item{};
+            if (itemProvider(itemProviderUserData, itemIndex, item) && item.stableKey != 0u) {
+                return item.stableKey;
+            }
+        }
+        return static_cast<uint64_t>(itemIndex) + 1u;
+    }
+
+    void RecomputeWindow(bool markScrollUpdate) noexcept {
+        const double totalHeightD = static_cast<double>(totalItemCount) * static_cast<double>(itemStridePx);
+        const double maxScrollD = totalHeightD > static_cast<double>(viewportHeightPx)
+                                      ? (totalHeightD - static_cast<double>(viewportHeightPx))
+                                      : 0.0;
+        const float totalHeight = static_cast<float>(totalHeightD);
+        const float maxScroll = static_cast<float>(maxScrollD);
+        scrollOffsetPx = ClampScroll(scrollOffsetPx, maxScroll);
+
+        uint32_t visStart = 0u;
+        uint32_t visEnd = 0u;
+        uint32_t renStart = 0u;
+        uint32_t renEnd = 0u;
+        bool truncated = false;
+
+        if (totalItemCount > 0u) {
+            const double startRowD = std::floor(static_cast<double>(scrollOffsetPx) / static_cast<double>(itemStridePx));
+            const double endRowD =
+                std::ceil((static_cast<double>(scrollOffsetPx) + static_cast<double>(viewportHeightPx)) /
+                          static_cast<double>(itemStridePx));
+            visStart = startRowD <= 0.0 ? 0u
+                                        : (startRowD >= static_cast<double>(totalItemCount)
+                                               ? totalItemCount
+                                               : static_cast<uint32_t>(startRowD));
+            visEnd = endRowD <= 0.0 ? 0u
+                                    : (endRowD >= static_cast<double>(totalItemCount) ? totalItemCount
+                                                                                      : static_cast<uint32_t>(endRowD));
+            if (visEnd < visStart) {
+                visEnd = visStart;
+            }
+            renStart = visStart > overscanRows ? (visStart - overscanRows) : 0u;
+            const uint64_t desiredEnd = static_cast<uint64_t>(visEnd) + static_cast<uint64_t>(overscanRows);
+            renEnd = desiredEnd > static_cast<uint64_t>(totalItemCount) ? totalItemCount
+                                                                        : static_cast<uint32_t>(desiredEnd);
+            if (renEnd - renStart > poolCapacity) {
+                // Keep visibleStart covered first when poolCapacity is smaller than visible + 2*overscan.
+                if (visStart >= renStart) {
+                    const uint32_t desiredSpan = visEnd - visStart;
+                    if (desiredSpan >= poolCapacity) {
+                        renStart = visStart;
+                        renEnd = visStart + poolCapacity;
+                    } else {
+                        const uint32_t spare = poolCapacity - desiredSpan;
+                        const uint32_t lead = spare / 2u;
+                        renStart = visStart > lead ? (visStart - lead) : 0u;
+                        renEnd = renStart + poolCapacity;
+                        if (renEnd > totalItemCount) {
+                            renEnd = totalItemCount;
+                            renStart = renEnd > poolCapacity ? (renEnd - poolCapacity) : 0u;
+                        }
+                    }
+                } else {
+                    renEnd = renStart + poolCapacity;
+                }
+                truncated = true;
+            }
+        }
+
+        // Track which modular pool slots are active in the new window using stack/in-place pass (zero allocs).
+        for (uint32_t s = 0u; s < poolCapacity; ++s) {
+            UiVirtualListRowBinding& b = poolBindings.Data()[s];
+            const bool stillInWindow =
+                b.active && (b.itemIndex >= renStart) && (b.itemIndex < renEnd) && ((b.itemIndex % poolCapacity) == s);
+            if (!stillInWindow && b.active) {
+                b.active = false;
+                b.selected = false;
+                b.isOverscan = false;
+                b.itemIndex = 0u;
+                b.itemKey = 0u;
+                b.offsetPx = 0.0f;
+                mirrors.Data()[s].dataDirty = true;
+            }
+        }
+
+        for (uint32_t idx = renStart; idx < renEnd; ++idx) {
+            const uint32_t slot = idx % poolCapacity;
+            UiVirtualListRowBinding& b = poolBindings.Data()[slot];
+            const bool isSel = (selectedItemIndex >= 0) && (static_cast<uint32_t>(selectedItemIndex) == idx);
+            const bool isOver = (idx < visStart) || (idx >= visEnd);
+            const float offset = static_cast<float>(static_cast<double>(idx) * static_cast<double>(itemStridePx));
+            if (b.active && b.itemIndex == idx) {
+                ++stats.slotPreservedHits;
+                if (b.selected != isSel || b.offsetPx != offset) {
+                    mirrors.Data()[slot].dataDirty = true;
+                }
+                b.selected = isSel;
+                b.isOverscan = isOver;
+                b.offsetPx = offset;
+            } else {
+                ++stats.slotRecycles;
+                b.poolSlot = slot;
+                b.itemIndex = idx;
+                b.itemKey = isSel && selectedItemKey != 0u ? selectedItemKey : ResolveItemKey(idx);
+                b.offsetPx = offset;
+                b.active = true;
+                b.selected = isSel;
+                b.isOverscan = isOver;
+                mirrors.Data()[slot].dataDirty = true;
+            }
+        }
+
+        const uint32_t activeCount = renEnd - renStart;
+        if (activeCount > stats.peakActiveSlots) {
+            stats.peakActiveSlots = activeCount;
+        }
+        if (markScrollUpdate) {
+            ++stats.scrollUpdates;
+        }
+        ++revision;
+
+        range.totalItemCount = totalItemCount;
+        range.visibleStart = visStart;
+        range.visibleEnd = visEnd;
+        range.renderStart = renStart;
+        range.renderEnd = renEnd;
+        range.activeSlotCount = activeCount;
+        range.poolCapacity = poolCapacity;
+        range.truncatedByPoolCap = truncated;
+        range.viewportHeightPx = viewportHeightPx;
+        range.itemStridePx = itemStridePx;
+        range.scrollOffsetPx = scrollOffsetPx;
+        range.maxScrollOffsetPx = maxScroll;
+        range.totalHeightPx = totalHeight;
+        range.topSpacerPx = static_cast<float>(static_cast<double>(renStart) * static_cast<double>(itemStridePx));
+        range.bottomSpacerPx =
+            static_cast<float>(static_cast<double>(totalItemCount - renEnd) * static_cast<double>(itemStridePx));
+        range.selectedItemIndex = selectedItemIndex;
+        range.selectedItemKey = selectedItemKey;
+        range.revision = revision;
+    }
+};
+
+UiVirtualizedListController::~UiVirtualizedListController() { Shutdown(); }
+
+Result<void> UiVirtualizedListController::Initialize(const UiVirtualListConfig& config) noexcept {
+    Shutdown();
+    if (!config.allocator.IsValid()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "valid allocator required", 1));
+    }
+    if (!std::isfinite(config.viewportHeightPx) || config.viewportHeightPx <= 0.0f) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "viewportHeightPx must be > 0", 2));
+    }
+    if (!std::isfinite(config.itemStridePx) || config.itemStridePx <= 0.0f) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "itemStridePx must be > 0", 3));
+    }
+    if (config.overscanRows > kMaxOverscanRows) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "overscanRows exceeds limit", 4));
+    }
+    if (config.maxPoolRows > kMaxPoolRowsHardLimit) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "maxPoolRows exceeds hard limit", 5));
+    }
+    if (config.totalItemCount > static_cast<uint32_t>(INT32_MAX)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "totalItemCount exceeds INT32_MAX", 8));
+    }
+
+    uint32_t poolCap = config.maxPoolRows;
+    if (poolCap == 0u) {
+        const double visRows =
+            std::ceil(static_cast<double>(config.viewportHeightPx) / static_cast<double>(config.itemStridePx)) + 1.0;
+        const uint64_t desired =
+            static_cast<uint64_t>(visRows) + static_cast<uint64_t>(config.overscanRows) * 2u;
+        poolCap = desired == 0u ? 1u
+                                : (desired > kMaxPoolRowsHardLimit ? kMaxPoolRowsHardLimit
+                                                                   : static_cast<uint32_t>(desired));
+    }
+
+    void* mem = config.allocator.AllocateRaw(sizeof(UiVirtualizedListImpl), alignof(UiVirtualizedListImpl));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "UiVirtualizedListImpl OOM", 6));
+    }
+    UiVirtualizedListImpl* impl = ::new (mem) UiVirtualizedListImpl(config.allocator);
+    if (!impl->poolBindings.Reserve(poolCap) || !impl->mirrors.Reserve(poolCap)) {
+        impl->~UiVirtualizedListImpl();
+        config.allocator.DeallocateRaw(impl, sizeof(UiVirtualizedListImpl), alignof(UiVirtualizedListImpl));
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "virtual list pool OOM", 7));
+    }
+    for (uint32_t i = 0u; i < poolCap; ++i) {
+        UiVirtualListRowBinding b{};
+        b.poolSlot = i;
+        (void)impl->poolBindings.TryPushBack(b);
+        (void)impl->mirrors.TryPushBack(UiVirtualizedListImpl::CachedSlotMirror{});
+    }
+
+    impl->initialized = true;
+    impl->viewportHeightPx = config.viewportHeightPx;
+    impl->itemStridePx = config.itemStridePx;
+    impl->overscanRows = config.overscanRows;
+    impl->poolCapacity = poolCap;
+    impl->totalItemCount = config.totalItemCount;
+    impl->stats.poolCapacity = poolCap;
+    impl->RecomputeWindow(false);
+    m_impl = impl;
+    return Result<void>::Success();
+}
+
+void UiVirtualizedListController::Shutdown() noexcept {
+    if (m_impl == nullptr) {
+        return;
+    }
+    UiVirtualizedListImpl* impl = m_impl;
+    m_impl = nullptr;
+    const AllocatorContext alloc = impl->allocator;
+    impl->~UiVirtualizedListImpl();
+    alloc.DeallocateRaw(impl, sizeof(UiVirtualizedListImpl), alignof(UiVirtualizedListImpl));
+}
+
+bool UiVirtualizedListController::IsInitialized() const noexcept { return m_impl != nullptr && m_impl->initialized; }
+
+Result<void> UiVirtualizedListController::BindToDataModel(const UiVirtualListModelBindingConfig& config) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (m_impl->modelBound) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::AlreadyExists, "virtual list already bound to DataModel", 5));
+    }
+    if (config.uiSystem == nullptr || !config.uiSystem->IsInitialized() ||
+        !config.uiSystem->IsContextAlive(config.context)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidHandle, "invalid UiSystem or context", 2));
+    }
+    if (config.modelName.IsEmpty() || config.modelName.Size() >= 64u) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid virtual list modelName", 3));
+    }
+    if (m_impl->poolCapacity > kMaxBoundPoolRows) {
+        return Result<void>::Failure(
+            MakeUiError(ErrorCode::OutOfCapacity, "poolCapacity exceeds DataModel bound slot limit (64)", 4));
+    }
+
+    UiSystem& ui = *config.uiSystem;
+    const UiContextHandle ctx = config.context;
+    const Result<void> createRes = ui.CreateDataModel(ctx, config.modelName);
+    if (createRes.IsErr()) {
+        return createRes;
+    }
+
+    // Register 11 list-level summary fields.
+    const char* intSummaryNames[] = {"total_count",  "visible_start", "visible_end",   "render_start",
+                                     "render_end",   "active_slots",  "selected_index"};
+    for (const char* name : intSummaryNames) {
+        const Result<void> r = ui.RegisterFieldInt32(ctx, config.modelName, StringView(name), 0);
+        if (r.IsErr()) {
+            return r;
+        }
+    }
+    const char* floatSummaryNames[] = {"scroll_offset_px", "total_height_px", "top_spacer_px", "bottom_spacer_px"};
+    for (const char* name : floatSummaryNames) {
+        const Result<void> r = ui.RegisterFieldFloat32(ctx, config.modelName, StringView(name), 0.0f);
+        if (r.IsErr()) {
+            return r;
+        }
+    }
+
+    // Register 7 bounded fields per recycled pool slot (11 + 64 * 7 = 459 <= 512).
+    char fieldBuf[64]{};
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
+        Result<void> r = ui.RegisterFieldBool(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), false);
+        if (r.IsErr()) return r;
+
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
+        r = ui.RegisterFieldInt32(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), -1);
+        if (r.IsErr()) return r;
+
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_selected", static_cast<unsigned>(s));
+        r = ui.RegisterFieldBool(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), false);
+        if (r.IsErr()) return r;
+
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_offset_px", static_cast<unsigned>(s));
+        r = ui.RegisterFieldFloat32(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), 0.0f);
+        if (r.IsErr()) return r;
+
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_text", static_cast<unsigned>(s));
+        r = ui.RegisterFieldText(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), StringView());
+        if (r.IsErr()) return r;
+
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_subtext", static_cast<unsigned>(s));
+        r = ui.RegisterFieldText(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), StringView());
+        if (r.IsErr()) return r;
+
+        n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_badge", static_cast<unsigned>(s));
+        r = ui.RegisterFieldInt32(ctx, config.modelName, StringView(fieldBuf, static_cast<size_t>(n)), 0);
+        if (r.IsErr()) return r;
+    }
+
+    m_impl->uiSystem = config.uiSystem;
+    m_impl->context = config.context;
+    m_impl->modelName.Assign(config.modelName);
+    m_impl->itemProvider = config.itemProvider;
+    m_impl->itemProviderUserData = config.itemProviderUserData;
+    m_impl->modelBound = true;
+    m_impl->summaryPushed = false;
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        m_impl->mirrors.Data()[s].pushed = false;
+        m_impl->mirrors.Data()[s].dataDirty = true;
+    }
+    const Result<uint32_t> syncRes = SyncDataModel();
+    if (syncRes.IsErr()) {
+        return Result<void>::Failure(syncRes.GetError());
+    }
+    return Result<void>::Success();
+}
+
+void UiVirtualizedListController::UnbindDataModel() noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    m_impl->uiSystem = nullptr;
+    m_impl->context = UiContextHandle{};
+    m_impl->modelName.Clear();
+    m_impl->modelBound = false;
+    m_impl->summaryPushed = false;
+}
+
+bool UiVirtualizedListController::IsBoundToDataModel() const noexcept {
+    return IsInitialized() && m_impl->modelBound;
+}
+
+void UiVirtualizedListController::SetItemProvider(UiVirtualListItemProviderFn provider, void* userData) noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    m_impl->itemProvider = provider;
+    m_impl->itemProviderUserData = userData;
+    InvalidateAllItems();
+}
+
+Result<void> UiVirtualizedListController::SetTotalItemCount(uint32_t newTotalCount) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (newTotalCount > static_cast<uint32_t>(INT32_MAX)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "totalItemCount exceeds INT32_MAX", 2));
+    }
+    m_impl->totalItemCount = newTotalCount;
+    if (m_impl->selectedItemIndex >= 0 && static_cast<uint32_t>(m_impl->selectedItemIndex) >= newTotalCount) {
+        m_impl->selectedItemIndex = -1;
+        m_impl->selectedItemKey = 0u;
+    }
+    ++m_impl->stats.itemCountChanges;
+    m_impl->RecomputeWindow(false);
+    return Result<void>::Success();
+}
+
+Result<void> UiVirtualizedListController::NotifyItemsInserted(uint32_t insertIndex, uint32_t insertCount) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (insertIndex > m_impl->totalItemCount) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "insertIndex out of range", 2));
+    }
+    if (insertCount == 0u) {
+        return Result<void>::Success();
+    }
+    if (insertCount > (static_cast<uint32_t>(INT32_MAX) - m_impl->totalItemCount)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfCapacity, "item count overflow", 3));
+    }
+    m_impl->totalItemCount += insertCount;
+    if (m_impl->selectedItemIndex >= 0 && static_cast<uint32_t>(m_impl->selectedItemIndex) >= insertIndex) {
+        m_impl->selectedItemIndex += static_cast<int32_t>(insertCount);
+    }
+    // Invalidate slots at or after insertIndex because their item payloads shifted.
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        if (m_impl->poolBindings.Data()[s].active && m_impl->poolBindings.Data()[s].itemIndex >= insertIndex) {
+            m_impl->poolBindings.Data()[s].active = false;
+            m_impl->mirrors.Data()[s].dataDirty = true;
+        }
+    }
+    ++m_impl->stats.itemCountChanges;
+    m_impl->RecomputeWindow(false);
+    return Result<void>::Success();
+}
+
+Result<void> UiVirtualizedListController::NotifyItemsRemoved(uint32_t removeIndex, uint32_t removeCount) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (removeIndex > m_impl->totalItemCount || removeCount > (m_impl->totalItemCount - removeIndex)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "remove range out of bounds", 2));
+    }
+    if (removeCount == 0u) {
+        return Result<void>::Success();
+    }
+    const uint32_t removeEnd = removeIndex + removeCount;
+    if (m_impl->selectedItemIndex >= 0) {
+        const uint32_t sel = static_cast<uint32_t>(m_impl->selectedItemIndex);
+        if (sel >= removeIndex && sel < removeEnd) {
+            m_impl->selectedItemIndex = -1;
+            m_impl->selectedItemKey = 0u;
+        } else if (sel >= removeEnd) {
+            m_impl->selectedItemIndex = static_cast<int32_t>(sel - removeCount);
+        }
+    }
+    m_impl->totalItemCount -= removeCount;
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        if (m_impl->poolBindings.Data()[s].active && m_impl->poolBindings.Data()[s].itemIndex >= removeIndex) {
+            m_impl->poolBindings.Data()[s].active = false;
+            m_impl->mirrors.Data()[s].dataDirty = true;
+        }
+    }
+    ++m_impl->stats.itemCountChanges;
+    m_impl->RecomputeWindow(false);
+    return Result<void>::Success();
+}
+
+Result<void> UiVirtualizedListController::SetScrollOffset(float scrollOffsetPx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (!std::isfinite(scrollOffsetPx)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "non-finite scrollOffsetPx rejected", 2));
+    }
+    m_impl->scrollOffsetPx = scrollOffsetPx;
+    m_impl->RecomputeWindow(true);
+    return Result<void>::Success();
+}
+
+Result<void> UiVirtualizedListController::ScrollBy(float deltaPx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (!std::isfinite(deltaPx)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "non-finite deltaPx rejected", 2));
+    }
+    return SetScrollOffset(m_impl->scrollOffsetPx + deltaPx);
+}
+
+Result<void> UiVirtualizedListController::ScrollToIndex(uint32_t itemIndex, UiVirtualListScrollAlign align) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (m_impl->totalItemCount == 0u || itemIndex >= m_impl->totalItemCount) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "itemIndex out of range", 2));
+    }
+    const double itemTop = static_cast<double>(itemIndex) * static_cast<double>(m_impl->itemStridePx);
+    const double itemBottom = itemTop + static_cast<double>(m_impl->itemStridePx);
+    double target = static_cast<double>(m_impl->scrollOffsetPx);
+    switch (align) {
+        case UiVirtualListScrollAlign::Top:
+            target = itemTop;
+            break;
+        case UiVirtualListScrollAlign::Center:
+            target = itemTop - (static_cast<double>(m_impl->viewportHeightPx) - static_cast<double>(m_impl->itemStridePx)) * 0.5;
+            break;
+        case UiVirtualListScrollAlign::Bottom:
+            target = itemBottom - static_cast<double>(m_impl->viewportHeightPx);
+            break;
+        case UiVirtualListScrollAlign::Nearest:
+        default:
+            if (itemTop < target) {
+                target = itemTop;
+            } else if (itemBottom > target + static_cast<double>(m_impl->viewportHeightPx)) {
+                target = itemBottom - static_cast<double>(m_impl->viewportHeightPx);
+            }
+            break;
+    }
+    return SetScrollOffset(static_cast<float>(target));
+}
+
+Result<void> UiVirtualizedListController::SetViewportHeight(float viewportHeightPx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (!std::isfinite(viewportHeightPx) || viewportHeightPx <= 0.0f) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "viewportHeightPx must be > 0", 2));
+    }
+    m_impl->viewportHeightPx = viewportHeightPx;
+    ++m_impl->stats.resizeEvents;
+    m_impl->RecomputeWindow(false);
+    return Result<void>::Success();
+}
+
+Result<void> UiVirtualizedListController::SetItemStride(float itemStridePx) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (!std::isfinite(itemStridePx) || itemStridePx <= 0.0f) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "itemStridePx must be > 0", 2));
+    }
+    m_impl->itemStridePx = itemStridePx;
+    ++m_impl->stats.resizeEvents;
+    m_impl->RecomputeWindow(false);
+    return Result<void>::Success();
+}
+
+Result<void> UiVirtualizedListController::SelectIndex(int32_t itemIndex, uint64_t stableKey) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not initialized", 1));
+    }
+    if (itemIndex < 0) {
+        ClearSelection();
+        return Result<void>::Success();
+    }
+    if (static_cast<uint32_t>(itemIndex) >= m_impl->totalItemCount) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "selected itemIndex out of range", 2));
+    }
+    m_impl->selectedItemIndex = itemIndex;
+    m_impl->selectedItemKey =
+        stableKey != 0u ? stableKey : m_impl->ResolveItemKey(static_cast<uint32_t>(itemIndex));
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        UiVirtualListRowBinding& b = m_impl->poolBindings.Data()[s];
+        if (!b.active) {
+            continue;
+        }
+        const bool isSel = (static_cast<int32_t>(b.itemIndex) == itemIndex);
+        if (b.selected != isSel) {
+            b.selected = isSel;
+            if (isSel) {
+                b.itemKey = m_impl->selectedItemKey;
+            }
+            m_impl->mirrors.Data()[s].dataDirty = true;
+        }
+    }
+    m_impl->range.selectedItemIndex = m_impl->selectedItemIndex;
+    m_impl->range.selectedItemKey = m_impl->selectedItemKey;
+    ++m_impl->revision;
+    m_impl->range.revision = m_impl->revision;
+    return Result<void>::Success();
+}
+
+void UiVirtualizedListController::ClearSelection() noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    m_impl->selectedItemIndex = -1;
+    m_impl->selectedItemKey = 0u;
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        if (m_impl->poolBindings.Data()[s].selected) {
+            m_impl->poolBindings.Data()[s].selected = false;
+            m_impl->mirrors.Data()[s].dataDirty = true;
+        }
+    }
+    m_impl->range.selectedItemIndex = -1;
+    m_impl->range.selectedItemKey = 0u;
+    ++m_impl->revision;
+    m_impl->range.revision = m_impl->revision;
+}
+
+void UiVirtualizedListController::InvalidateItem(uint32_t itemIndex) noexcept {
+    if (!IsInitialized() || m_impl->poolCapacity == 0u) {
+        return;
+    }
+    const uint32_t slot = itemIndex % m_impl->poolCapacity;
+    if (m_impl->poolBindings.Data()[slot].active && m_impl->poolBindings.Data()[slot].itemIndex == itemIndex) {
+        m_impl->mirrors.Data()[slot].dataDirty = true;
+    }
+}
+
+void UiVirtualizedListController::InvalidateAllItems() noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        m_impl->mirrors.Data()[s].dataDirty = true;
+    }
+}
+
+Result<uint32_t> UiVirtualizedListController::SyncDataModel() noexcept {
+    if (!IsInitialized() || !m_impl->modelBound || m_impl->uiSystem == nullptr) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidState, "virtual list not bound to DataModel", 1));
+    }
+    if (!m_impl->uiSystem->IsInitialized() || !m_impl->uiSystem->IsContextAlive(m_impl->context)) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidHandle, "bound UI context is no longer alive", 2));
+    }
+
+    UiSystem& ui = *m_impl->uiSystem;
+    const UiContextHandle ctx = m_impl->context;
+    const StringView model = m_impl->modelName.View();
+    uint32_t writes = 0u;
+
+    auto syncInt = [&](const char* name, int32_t& mirror, int32_t value) noexcept -> Result<void> {
+        if (!m_impl->summaryPushed || mirror != value) {
+            const Result<void> r = ui.SetFieldInt32(ctx, model, StringView(name), value);
+            if (r.IsErr()) return r;
+            mirror = value;
+            ++writes;
+        }
+        return Result<void>::Success();
+    };
+    auto syncFloat = [&](const char* name, float& mirror, float value) noexcept -> Result<void> {
+        if (!m_impl->summaryPushed || mirror != value) {
+            const Result<void> r = ui.SetFieldFloat32(ctx, model, StringView(name), value);
+            if (r.IsErr()) return r;
+            mirror = value;
+            ++writes;
+        }
+        return Result<void>::Success();
+    };
+
+    const UiVirtualListRange& rg = m_impl->range;
+    Result<void> res = syncInt("total_count", m_impl->lastTotalCount, static_cast<int32_t>(rg.totalItemCount));
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncInt("visible_start", m_impl->lastVisibleStart, static_cast<int32_t>(rg.visibleStart));
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncInt("visible_end", m_impl->lastVisibleEnd, static_cast<int32_t>(rg.visibleEnd));
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncInt("render_start", m_impl->lastRenderStart, static_cast<int32_t>(rg.renderStart));
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncInt("render_end", m_impl->lastRenderEnd, static_cast<int32_t>(rg.renderEnd));
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncInt("active_slots", m_impl->lastActiveSlots, static_cast<int32_t>(rg.activeSlotCount));
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncInt("selected_index", m_impl->lastSelectedIndex, rg.selectedItemIndex);
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncFloat("scroll_offset_px", m_impl->lastScrollOffsetPx, rg.scrollOffsetPx);
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncFloat("total_height_px", m_impl->lastTotalHeightPx, rg.totalHeightPx);
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncFloat("top_spacer_px", m_impl->lastTopSpacerPx, rg.topSpacerPx);
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    res = syncFloat("bottom_spacer_px", m_impl->lastBottomSpacerPx, rg.bottomSpacerPx);
+    if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+    m_impl->summaryPushed = true;
+
+    char fieldBuf[64]{};
+    for (uint32_t s = 0u; s < m_impl->poolCapacity; ++s) {
+        UiVirtualizedListImpl::CachedSlotMirror& m = m_impl->mirrors.Data()[s];
+        if (m.pushed && !m.dataDirty) {
+            continue;
+        }
+        UiVirtualListRowBinding& b = m_impl->poolBindings.Data()[s];
+        UiVirtualListItemData item{};
+        if (b.active && m_impl->itemProvider != nullptr) {
+            if (!m_impl->itemProvider(m_impl->itemProviderUserData, b.itemIndex, item)) {
+                item = UiVirtualListItemData{};
+            } else if (item.stableKey != 0u) {
+                b.itemKey = item.stableKey;
+            }
+        }
+
+        const bool wantActive = b.active;
+        const int32_t wantIdx = b.active ? static_cast<int32_t>(b.itemIndex) : -1;
+        const bool wantSel = b.active && b.selected;
+        const float wantOff = b.active ? b.offsetPx : 0.0f;
+        const StringView wantText = b.active ? item.primaryText.View() : StringView();
+        const StringView wantSub = b.active ? item.secondaryText.View() : StringView();
+        const int32_t wantBadge = b.active ? item.badgeValue : 0;
+
+        if (!m.pushed || m.active != wantActive) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_active", static_cast<unsigned>(s));
+            res = ui.SetFieldBool(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantActive);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.active = wantActive;
+            ++writes;
+        }
+        if (!m.pushed || m.itemIndex != wantIdx) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_index", static_cast<unsigned>(s));
+            res = ui.SetFieldInt32(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantIdx);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.itemIndex = wantIdx;
+            ++writes;
+        }
+        if (!m.pushed || m.selected != wantSel) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_selected", static_cast<unsigned>(s));
+            res = ui.SetFieldBool(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantSel);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.selected = wantSel;
+            ++writes;
+        }
+        if (!m.pushed || m.offsetPx != wantOff) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_offset_px", static_cast<unsigned>(s));
+            res = ui.SetFieldFloat32(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantOff);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.offsetPx = wantOff;
+            ++writes;
+        }
+        if (!m.pushed || !m.primaryText.Equals(wantText)) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_text", static_cast<unsigned>(s));
+            res = ui.SetFieldText(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantText);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.primaryText.Assign(wantText);
+            ++writes;
+        }
+        if (!m.pushed || !m.secondaryText.Equals(wantSub)) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_subtext", static_cast<unsigned>(s));
+            res = ui.SetFieldText(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantSub);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.secondaryText.Assign(wantSub);
+            ++writes;
+        }
+        if (!m.pushed || m.badgeValue != wantBadge) {
+            const int n = snprintf(fieldBuf, sizeof(fieldBuf), "slot_%u_badge", static_cast<unsigned>(s));
+            res = ui.SetFieldInt32(ctx, model, StringView(fieldBuf, static_cast<size_t>(n)), wantBadge);
+            if (res.IsErr()) return Result<uint32_t>::Failure(res.GetError());
+            m.badgeValue = wantBadge;
+            ++writes;
+        }
+        m.pushed = true;
+        m.dataDirty = false;
+    }
+
+    ++m_impl->stats.modelSyncCalls;
+    m_impl->stats.modelFieldWrites += writes;
+    return Result<uint32_t>::Success(writes);
+}
+
+UiVirtualListRange UiVirtualizedListController::GetRange() const noexcept {
+    return IsInitialized() ? m_impl->range : UiVirtualListRange{};
+}
+
+Span<const UiVirtualListRowBinding> UiVirtualizedListController::GetPoolBindings() const noexcept {
+    if (!IsInitialized() || m_impl->poolBindings.IsEmpty()) {
+        return Span<const UiVirtualListRowBinding>{};
+    }
+    return Span<const UiVirtualListRowBinding>(m_impl->poolBindings.Data(), m_impl->poolBindings.Size());
+}
+
+const UiVirtualListRowBinding* UiVirtualizedListController::FindBindingForItem(uint32_t itemIndex) const noexcept {
+    if (!IsInitialized() || m_impl->poolCapacity == 0u) {
+        return nullptr;
+    }
+    const uint32_t slot = itemIndex % m_impl->poolCapacity;
+    const UiVirtualListRowBinding& b = m_impl->poolBindings.Data()[slot];
+    return (b.active && b.itemIndex == itemIndex) ? &b : nullptr;
+}
+
+UiVirtualListStats UiVirtualizedListController::GetStats() const noexcept {
+    return IsInitialized() ? m_impl->stats : UiVirtualListStats{};
 }
 
 } // namespace nova::ui

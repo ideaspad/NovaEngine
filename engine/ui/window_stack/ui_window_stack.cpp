@@ -52,6 +52,7 @@ constexpr uint32_t kMaxStepDedup = 64u;
     UiTextureInvalidationReason reason) noexcept {
     switch (reason) {
         case UiTextureInvalidationReason::LocaleChanged:
+        case UiTextureInvalidationReason::ThemeChanged:
             return UiBridgeTextureInvalidationReason::LocaleChanged;
         case UiTextureInvalidationReason::FontChanged:
             return UiBridgeTextureInvalidationReason::FontChanged;
@@ -696,6 +697,435 @@ struct PendingFieldLocaleUpdate {
     size_t textLen = 0u;
 };
 
+// ---- Theme, Toast, Tab, and Modal Confirm Guard Internal Types (lazily allocated) ----
+
+constexpr uint32_t kMaxRegisteredThemes = 32u;
+constexpr uint32_t kMaxTokensPerTheme = 128u;
+constexpr uint32_t kMaxToastVisibleLimit = 8u;
+constexpr uint32_t kMaxToastQueueLimit = 64u;
+constexpr uint32_t kMaxTabsPerGroup = 16u;
+constexpr uint32_t kMaxTabGroups = 32u;
+constexpr uint32_t kMaxConfirmGuards = 8u;
+
+[[nodiscard]] bool IsValidThemeTokenName(StringView name) noexcept {
+    if (name.IsEmpty() || name.Size() >= 64u) {
+        return false;
+    }
+    for (size_t i = 0u; i < name.Size(); ++i) {
+        const char c = name.Data()[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+                        c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool IsValidThemeToken(const UiThemeToken& token) noexcept {
+    if (!IsValidThemeTokenName(token.name.View())) {
+        return false;
+    }
+    switch (token.kind) {
+        case UiThemeTokenKind::Color:
+            return true;
+        case UiThemeTokenKind::SpacingPx:
+            return isfinite(token.floatValue) && token.floatValue >= 0.0f && token.floatValue <= 4096.0f;
+        case UiThemeTokenKind::FontScale:
+            return isfinite(token.floatValue) && token.floatValue >= 0.25f && token.floatValue <= 8.0f;
+    }
+    return false;
+}
+
+void FormatThemeColorHex(UiThemeColor c, char (&buf)[16]) noexcept {
+    (void)snprintf(buf, sizeof(buf), "#%02x%02x%02x%02x", static_cast<unsigned>(c.r), static_cast<unsigned>(c.g),
+                   static_cast<unsigned>(c.b), static_cast<unsigned>(c.a));
+}
+
+void FormatThemePx(float px, char (&buf)[32]) noexcept {
+    const float rounded = roundf(px);
+    if (fabsf(px - rounded) < 0.001f) {
+        (void)snprintf(buf, sizeof(buf), "%dpx", static_cast<int>(rounded));
+    } else {
+        (void)snprintf(buf, sizeof(buf), "%.2fpx", static_cast<double>(px));
+    }
+}
+
+void SetElementVisiblePreservingDisplay(Rml::ElementDocument* doc, Rml::Element* el, bool visible) noexcept {
+    if (doc == nullptr || el == nullptr) {
+        return;
+    }
+    if (!visible) {
+        if (el->GetComputedValues().display() != Rml::Style::Display::None && !el->HasAttribute("__nova_prev_display")) {
+            if (const Rml::Property* localDisp = el->GetLocalProperty(Rml::PropertyId::Display); localDisp != nullptr) {
+                const Rml::String prev = localDisp->ToString();
+                if (!prev.empty() && prev != "none") {
+                    el->SetAttribute("__nova_prev_display", prev);
+                }
+            }
+        }
+        el->SetProperty(Rml::PropertyId::Display, Rml::Property(Rml::Style::Display::None));
+        doc->UpdateDocument();
+    } else {
+        if (el->HasAttribute("__nova_prev_display")) {
+            const Rml::String prev = el->GetAttribute<Rml::String>("__nova_prev_display", Rml::String());
+            el->RemoveAttribute("__nova_prev_display");
+            if (!prev.empty() && prev != "none") {
+                el->SetProperty("display", prev);
+            } else {
+                el->RemoveProperty(Rml::PropertyId::Display);
+            }
+        } else {
+            el->RemoveProperty(Rml::PropertyId::Display);
+        }
+        doc->UpdateDocument();
+        if (el->GetComputedValues().display() == Rml::Style::Display::None) {
+            el->SetProperty(Rml::PropertyId::Display, Rml::Property(Rml::Style::Display::Block));
+            doc->UpdateDocument();
+        }
+    }
+}
+
+[[nodiscard]] Rml::Element* FindFirstFocusableInSubtree(Rml::Element* root, AllocatorContext allocator,
+                                                        uint64_t& scanCounter) noexcept {
+    if (root == nullptr) {
+        return nullptr;
+    }
+    ++scanCounter;
+    Array<Rml::Element*> stack(allocator);
+    if (!stack.Reserve(32u)) {
+        return nullptr;
+    }
+    Rml::Element* firstInteractive = nullptr;
+    (void)stack.TryPushBack(root);
+    while (!stack.IsEmpty()) {
+        Rml::Element* cur = stack.Data()[stack.Size() - 1u];
+        stack.PopBack();
+        if (cur == nullptr) {
+            continue;
+        }
+        if (cur != root) {
+            const Rml::String& tag = cur->GetTagName();
+            if (tag == "#text") {
+                continue;
+            }
+            if (IsElementFocusable(cur)) {
+                if (cur->HasAttribute("autofocus")) {
+                    return cur;
+                }
+                const bool interactive =
+                    IsInteractiveTag(tag) || cur->HasAttribute("data-event-click") || cur->HasAttribute("tabindex");
+                if (interactive && firstInteractive == nullptr) {
+                    firstInteractive = cur;
+                }
+            }
+        }
+        const int childCount = cur->GetNumChildren(false);
+        for (int i = childCount - 1; i >= 0; --i) {
+            Rml::Element* child = cur->GetChild(i);
+            if (child != nullptr && child->GetTagName() != "#text") {
+                if (stack.Size() >= stack.Capacity()) {
+                    if (!stack.Reserve(stack.Capacity() * 2u + 16u)) {
+                        break;
+                    }
+                }
+                (void)stack.TryPushBack(child);
+            }
+        }
+    }
+    return firstInteractive;
+}
+
+struct ThemeEntry {
+    UiFixedText<64> themeId{};
+    Array<UiThemeToken> tokens;
+    bool applyStylesheet = false;
+    bool isInlineStylesheet = false;
+    bool verifyCriticalHitTargets = true;
+    UiFixedText<128> stylesheetPath{};
+    String inlineStylesheet;
+
+    explicit ThemeEntry(AllocatorContext alloc) noexcept : tokens(alloc), inlineStylesheet(alloc) {}
+
+    [[nodiscard]] const UiThemeToken* FindToken(StringView name) const noexcept {
+        for (size_t i = 0u; i < tokens.Size(); ++i) {
+            if (tokens.Data()[i].name.Equals(name)) {
+                return &tokens.Data()[i];
+            }
+        }
+        return nullptr;
+    }
+};
+
+struct ThemeRuntime {
+    AllocatorContext allocator{};
+    Array<ThemeEntry*> themes;
+    int32_t activeThemeIndex = -1;
+    uint64_t themeGeneration = 0u;
+
+    bool hasPendingSwitch = false;
+    bool pendingInvalidated = false;
+    int32_t stagedThemeIndex = -1;
+    uint64_t stagedSurfaceVersion = 0u;
+    uint64_t stagedWorldKey = 0u;
+    uint64_t stagedStackMutationEpoch = 0u;
+    uint64_t stagedThemeGeneration = 0u;
+    Rml::SharedPtr<Rml::StyleSheetContainer> stagedSheet{};
+    Rml::SharedPtr<Rml::StyleSheetContainer> activeSheet{};
+
+    explicit ThemeRuntime(AllocatorContext alloc) noexcept : allocator(alloc), themes(alloc) {}
+
+    ~ThemeRuntime() {
+        stagedSheet.reset();
+        activeSheet.reset();
+        for (size_t i = 0u; i < themes.Size(); ++i) {
+            ThemeEntry* entry = themes.Data()[i];
+            if (entry != nullptr) {
+                entry->~ThemeEntry();
+                allocator.DeallocateRaw(entry, sizeof(ThemeEntry), alignof(ThemeEntry));
+            }
+        }
+    }
+
+    [[nodiscard]] int32_t FindThemeIndex(StringView themeId) const noexcept {
+        for (size_t i = 0u; i < themes.Size(); ++i) {
+            if (themes.Data()[i]->themeId.Equals(themeId)) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    }
+};
+
+struct ToastItemInternal {
+    UiToastEntry entry{};
+    uint64_t enqueueSeq = 0u;
+};
+
+struct ToastRuntime {
+    UiToastConfig config{};
+    uint64_t nextToastId = 1u;
+    uint64_t nextEnqueueSeq = 1u;
+    Array<ToastItemInternal> visible;
+    Array<ToastItemInternal> queued;
+    UiToastStats stats{};
+
+    explicit ToastRuntime(AllocatorContext alloc) noexcept : visible(alloc), queued(alloc) {}
+};
+
+struct TabEntryInternal {
+    UiFixedText<64> tabId{};
+    UiFixedText<64> triggerElementId{};
+    UiFixedText<64> panelElementId{};
+    UiFixedText<64> defaultFocusElementId{};
+    UiFixedText<64> savedFocusElementId{};
+    bool enabled = true;
+};
+
+struct TabGroupInternal {
+    UiFixedText<64> windowId{};
+    UiFixedText<64> groupId{};
+    Array<TabEntryInternal> tabs;
+    uint32_t activeTabIndex = 0u;
+    bool wrapNavigation = true;
+
+    explicit TabGroupInternal(AllocatorContext alloc) noexcept : tabs(alloc) {}
+};
+
+struct TabRuntime {
+    AllocatorContext allocator{};
+    Array<TabGroupInternal*> groups;
+
+    explicit TabRuntime(AllocatorContext alloc) noexcept : allocator(alloc), groups(alloc) {}
+
+    ~TabRuntime() {
+        for (size_t i = 0u; i < groups.Size(); ++i) {
+            TabGroupInternal* g = groups.Data()[i];
+            if (g != nullptr) {
+                g->~TabGroupInternal();
+                allocator.DeallocateRaw(g, sizeof(TabGroupInternal), alignof(TabGroupInternal));
+            }
+        }
+    }
+};
+
+enum class ConfirmClickAction : uint8_t {
+    NotGuarded = 0,
+    Block = 1,
+    AllowPassThrough = 2,
+    ConfirmedAutoClose = 3,
+    CanceledAutoClose = 4,
+};
+
+struct ConfirmGuardEntry {
+    UiWindowHandle handle{};
+    UiFixedText<64> windowId{};
+    UiFixedText<64> confirmElementId{};
+    UiFixedText<64> cancelElementId{};
+    uint64_t requestTag = 0u;
+    float remainingArmSeconds = 0.0f;
+    bool allowCancelBeforeArmed = true;
+    bool allowBackToCancel = true;
+    bool allowBackdropToCancel = false;
+    bool autoCloseOnDecision = true;
+    UiConfirmDialogResult result{};
+};
+
+struct ConfirmGuardRuntime {
+    Array<ConfirmGuardEntry> activeGuards;
+    UiConfirmDialogResult lastResult{};
+
+    explicit ConfirmGuardRuntime(AllocatorContext alloc) noexcept : activeGuards(alloc) {}
+};
+
+[[nodiscard]] bool ValidateThemeTokensAgainstDocument(Rml::ElementDocument* doc, const ThemeEntry& theme,
+                                                      AllocatorContext allocator,
+                                                      ErrorCode& outErrCode) noexcept {
+    outErrCode = ErrorCode::Ok;
+    if (doc == nullptr) {
+        return true;
+    }
+    Array<Rml::Element*> stack(allocator);
+    if (!stack.Reserve(32u)) {
+        outErrCode = ErrorCode::OutOfMemory;
+        return false;
+    }
+    (void)stack.TryPushBack(doc);
+    while (!stack.IsEmpty()) {
+        Rml::Element* el = stack.Data()[stack.Size() - 1u];
+        stack.PopBack();
+        if (el == nullptr) {
+            continue;
+        }
+        struct AttrCheck {
+            const char* attr;
+            UiThemeTokenKind expectedKind;
+        };
+        static constexpr AttrCheck kChecks[5] = {
+            {"data-theme-color", UiThemeTokenKind::Color},
+            {"data-theme-bg", UiThemeTokenKind::Color},
+            {"data-theme-padding", UiThemeTokenKind::SpacingPx},
+            {"data-theme-margin-top", UiThemeTokenKind::SpacingPx},
+            {"data-theme-font-scale", UiThemeTokenKind::FontScale},
+        };
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            if (!el->HasAttribute(kChecks[k].attr)) {
+                continue;
+            }
+            const Rml::String tokName = el->GetAttribute<Rml::String>(kChecks[k].attr, Rml::String());
+            const StringView sv(tokName.c_str(), tokName.size());
+            const UiThemeToken* tok = theme.FindToken(sv);
+            if (tok == nullptr) {
+                outErrCode = ErrorCode::NotFound;
+                return false;
+            }
+            if (tok->kind != kChecks[k].expectedKind) {
+                outErrCode = ErrorCode::IncompatibleContent;
+                return false;
+            }
+        }
+        const int childCount = el->GetNumChildren(false);
+        for (int c = childCount - 1; c >= 0; --c) {
+            Rml::Element* child = el->GetChild(c);
+            if (child != nullptr && child->GetTagName() != "#text") {
+                if (stack.Size() >= stack.Capacity()) {
+                    if (!stack.Reserve(stack.Capacity() * 2u + 16u)) {
+                        outErrCode = ErrorCode::OutOfMemory;
+                        return false;
+                    }
+                }
+                (void)stack.TryPushBack(child);
+            }
+        }
+    }
+    return true;
+}
+
+void ApplyThemeTokensToDocument(Rml::ElementDocument* doc, const ThemeEntry& theme,
+                                AllocatorContext allocator) noexcept {
+    if (doc == nullptr) {
+        return;
+    }
+    Array<Rml::Element*> stack(allocator);
+    if (!stack.Reserve(32u)) {
+        return;
+    }
+    (void)stack.TryPushBack(doc);
+    while (!stack.IsEmpty()) {
+        Rml::Element* el = stack.Data()[stack.Size() - 1u];
+        stack.PopBack();
+        if (el == nullptr) {
+            continue;
+        }
+        if (el->HasAttribute("data-theme-color")) {
+            const Rml::String tokName = el->GetAttribute<Rml::String>("data-theme-color", Rml::String());
+            if (const UiThemeToken* tok = theme.FindToken(StringView(tokName.c_str(), tokName.size()));
+                tok != nullptr && tok->kind == UiThemeTokenKind::Color) {
+                char hexBuf[16]{};
+                FormatThemeColorHex(tok->color, hexBuf);
+                el->SetProperty("color", Rml::String(hexBuf));
+            }
+        }
+        if (el->HasAttribute("data-theme-bg")) {
+            const Rml::String tokName = el->GetAttribute<Rml::String>("data-theme-bg", Rml::String());
+            if (const UiThemeToken* tok = theme.FindToken(StringView(tokName.c_str(), tokName.size()));
+                tok != nullptr && tok->kind == UiThemeTokenKind::Color) {
+                char hexBuf[16]{};
+                FormatThemeColorHex(tok->color, hexBuf);
+                el->SetProperty("background-color", Rml::String(hexBuf));
+            }
+        }
+        if (el->HasAttribute("data-theme-padding")) {
+            const Rml::String tokName = el->GetAttribute<Rml::String>("data-theme-padding", Rml::String());
+            if (const UiThemeToken* tok = theme.FindToken(StringView(tokName.c_str(), tokName.size()));
+                tok != nullptr && tok->kind == UiThemeTokenKind::SpacingPx) {
+                char pxBuf[32]{};
+                FormatThemePx(tok->floatValue, pxBuf);
+                el->SetProperty("padding", Rml::String(pxBuf));
+            }
+        }
+        if (el->HasAttribute("data-theme-margin-top")) {
+            const Rml::String tokName = el->GetAttribute<Rml::String>("data-theme-margin-top", Rml::String());
+            if (const UiThemeToken* tok = theme.FindToken(StringView(tokName.c_str(), tokName.size()));
+                tok != nullptr && tok->kind == UiThemeTokenKind::SpacingPx) {
+                char pxBuf[32]{};
+                FormatThemePx(tok->floatValue, pxBuf);
+                el->SetProperty("margin-top", Rml::String(pxBuf));
+            }
+        }
+        if (el->HasAttribute("data-theme-font-scale")) {
+            const Rml::String tokName = el->GetAttribute<Rml::String>("data-theme-font-scale", Rml::String());
+            if (const UiThemeToken* tok = theme.FindToken(StringView(tokName.c_str(), tokName.size()));
+                tok != nullptr && tok->kind == UiThemeTokenKind::FontScale) {
+                float basePx = 20.0f;
+                if (el->HasAttribute("data-base-font-px")) {
+                    const Rml::String baseStr = el->GetAttribute<Rml::String>("data-base-font-px", Rml::String());
+                    char* endPtr = nullptr;
+                    const float parsed = strtof(baseStr.c_str(), &endPtr);
+                    if (endPtr != baseStr.c_str() && isfinite(parsed) && parsed > 0.0f) {
+                        basePx = parsed;
+                    }
+                }
+                char pxBuf[32]{};
+                FormatThemePx(basePx * tok->floatValue, pxBuf);
+                el->SetProperty("font-size", Rml::String(pxBuf));
+            }
+        }
+        const int childCount = el->GetNumChildren(false);
+        for (int c = childCount - 1; c >= 0; --c) {
+            Rml::Element* child = el->GetChild(c);
+            if (child != nullptr && child->GetTagName() != "#text") {
+                if (stack.Size() >= stack.Capacity()) {
+                    if (!stack.Reserve(stack.Capacity() * 2u + 16u)) {
+                        break;
+                    }
+                }
+                (void)stack.TryPushBack(child);
+            }
+        }
+    }
+}
+
 } // namespace
 
 struct UiWindowStackImpl {
@@ -800,6 +1230,12 @@ struct UiWindowStackImpl {
     Array<DynamicModel*> dynamicModels;
     Array<UiActionEvent> actionQueue;
     Array<StepDedupKey> stepDedup;
+
+    // On-demand lazy pointers for theme registry, toasts, tabs, and modal confirm guard (0 bytes when unused!).
+    ThemeRuntime* themeRuntime = nullptr;
+    ToastRuntime* toastRuntime = nullptr;
+    TabRuntime* tabRuntime = nullptr;
+    ConfirmGuardRuntime* confirmRuntime = nullptr;
 
     UiWindowStackStats stats{};
 
@@ -1927,6 +2363,17 @@ struct UiWindowStackImpl {
         // Apply active locale to data-l10n / data-loc-key / data-i18n elements if a resolver is installed.
         ApplyBestEffortInitialLocalization(doc);
 
+        // Apply active theme tokens/stylesheet to newly activated windows when a theme is active.
+        if (themeRuntime != nullptr && themeRuntime->activeThemeIndex >= 0 &&
+            static_cast<size_t>(themeRuntime->activeThemeIndex) < themeRuntime->themes.Size()) {
+            const ThemeEntry* activeTheme = themeRuntime->themes.Data()[themeRuntime->activeThemeIndex];
+            if (!ws->hasCustomStyle && themeRuntime->activeSheet) {
+                doc->SetStyleSheetContainer(themeRuntime->activeSheet);
+            }
+            ApplyThemeTokensToDocument(doc, *activeTheme, allocator);
+            doc->UpdateDocument();
+        }
+
         // Verify first layout & required hit targets before touching live stack!
         if (ws->requiredHitCount > 0u) {
             Result<void> hitCheck = ValidateCandidateHitTargets(rmlCtx, doc, ws->requiredHitIds, ws->requiredHitCount,
@@ -1948,8 +2395,9 @@ struct UiWindowStackImpl {
                 MakeStackError(ErrorCode::InvalidState, "window font measurement failed"));
         }
 
-        // Invalidate any pending locale refresh before mutating the live stack!
+        // Invalidate any pending locale refresh or theme switch before mutating the live stack!
         InvalidatePendingLocaleRefresh(rmlCtx);
+        InvalidatePendingThemeSwitch();
 
         const bool insertAtBase = ws->isHudLayer && (count > 0u);
 
@@ -2115,6 +2563,9 @@ struct UiWindowStackImpl {
 
         // Notify Runtime2D / GPU cache to retire any external texture views tied to the closed window.
         EmitTextureInvalidation(UiTextureInvalidationReason::WindowClosed, closedHandle, closedWinId.View());
+        RemoveTabGroupsForWindow(closedWinId.View());
+        FinalizeConfirmGuardIfPending(closedWinId.View(), UiConfirmOutcome::ClosedExternally);
+        InvalidatePendingThemeSwitch();
 
         // Check pending same-ID reopen queue for any Preparing window waiting on this closed instance!
         for (uint32_t i = 0; i < pendingReopenCount; ++i) {
@@ -2375,6 +2826,381 @@ struct UiWindowStackImpl {
         stats.dynamicModelCount = 0u;
         stats.dynamicModelFieldCount = 0u;
     }
+
+    // ---- Lazy Theme / Toast / Tab / ConfirmGuard Runtime Helpers ----
+
+    [[nodiscard]] ThemeRuntime* EnsureThemeRuntime() noexcept {
+        if (themeRuntime != nullptr) {
+            return themeRuntime;
+        }
+        void* mem = allocator.AllocateRaw(sizeof(ThemeRuntime), alignof(ThemeRuntime));
+        if (mem == nullptr) {
+            return nullptr;
+        }
+        themeRuntime = ::new (mem) ThemeRuntime(allocator);
+        return themeRuntime;
+    }
+
+    void DestroyThemeRuntime() noexcept {
+        if (themeRuntime == nullptr) {
+            return;
+        }
+        themeRuntime->~ThemeRuntime();
+        allocator.DeallocateRaw(themeRuntime, sizeof(ThemeRuntime), alignof(ThemeRuntime));
+        themeRuntime = nullptr;
+    }
+
+    void InvalidatePendingThemeSwitch() noexcept {
+        if (themeRuntime != nullptr && themeRuntime->hasPendingSwitch && !themeRuntime->pendingInvalidated) {
+            themeRuntime->stagedSheet.reset();
+            themeRuntime->pendingInvalidated = true;
+        }
+    }
+
+    void SyncThemeDynamicModel(Rml::Context* rmlCtx, const ThemeEntry& theme) noexcept {
+        DynamicModel* model = FindDynamicModel(StringView("theme"));
+        if (model == nullptr || rmlCtx == nullptr) {
+            return;
+        }
+        auto findTokenByModelField = [&theme](StringView fieldName) noexcept -> const UiThemeToken* {
+            if (const UiThemeToken* exact = theme.FindToken(fieldName); exact != nullptr) {
+                return exact;
+            }
+            for (size_t i = 0u; i < theme.tokens.Size(); ++i) {
+                const UiThemeToken& cand = theme.tokens.Data()[i];
+                if (cand.name.length != fieldName.Size()) {
+                    continue;
+                }
+                bool match = true;
+                for (size_t k = 0u; k < fieldName.Size(); ++k) {
+                    const char tc = cand.name.data[k];
+                    const char norm = (tc == '.' || tc == '-') ? '_' : tc;
+                    if (norm != fieldName.Data()[k]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    return &cand;
+                }
+            }
+            return nullptr;
+        };
+        for (size_t f = 0u; f < model->fields.Size(); ++f) {
+            DynamicField* fld = model->fields.Data()[f];
+            if (fld == nullptr) {
+                continue;
+            }
+            const UiThemeToken* tok = findTokenByModelField(fld->name.View());
+            if (tok == nullptr) {
+                continue;
+            }
+            if (tok->kind == UiThemeTokenKind::Color && fld->kind == UiFieldType::Text) {
+                char hexBuf[16]{};
+                FormatThemeColorHex(tok->color, hexBuf);
+                const StringView sv(hexBuf, 9u);
+                if (fld->textValue.View() != sv && fld->textValue.TryAssign(sv)) {
+                    fld->declaredOnly = false;
+                    model->handle.DirtyVariable(Rml::String(fld->name.CStr(), fld->name.length));
+                    ++stats.dynamicModelDirtyNotifications;
+                }
+            } else if ((tok->kind == UiThemeTokenKind::SpacingPx || tok->kind == UiThemeTokenKind::FontScale) &&
+                       fld->kind == UiFieldType::Float32) {
+                if (fld->declaredOnly || fld->floatValue != tok->floatValue) {
+                    fld->declaredOnly = false;
+                    fld->floatValue = tok->floatValue;
+                    model->handle.DirtyVariable(Rml::String(fld->name.CStr(), fld->name.length));
+                    ++stats.dynamicModelDirtyNotifications;
+                }
+            }
+        }
+    }
+
+    [[nodiscard]] ToastRuntime* EnsureToastRuntime() noexcept {
+        if (toastRuntime != nullptr) {
+            return toastRuntime;
+        }
+        void* mem = allocator.AllocateRaw(sizeof(ToastRuntime), alignof(ToastRuntime));
+        if (mem == nullptr) {
+            return nullptr;
+        }
+        toastRuntime = ::new (mem) ToastRuntime(allocator);
+        return toastRuntime;
+    }
+
+    void DestroyToastRuntime() noexcept {
+        if (toastRuntime == nullptr) {
+            return;
+        }
+        toastRuntime->~ToastRuntime();
+        allocator.DeallocateRaw(toastRuntime, sizeof(ToastRuntime), alignof(ToastRuntime));
+        toastRuntime = nullptr;
+    }
+
+    static void SyncToastCounters(ToastRuntime& tr) noexcept {
+        tr.stats.activeVisibleCount = static_cast<uint32_t>(tr.visible.Size());
+        tr.stats.queuedCount = static_cast<uint32_t>(tr.queued.Size());
+    }
+
+    static void EraseToastAt(Array<ToastItemInternal>& arr, size_t idx) noexcept {
+        if (idx >= arr.Size()) {
+            return;
+        }
+        for (size_t i = idx; i + 1u < arr.Size(); ++i) {
+            arr.Data()[i] = arr.Data()[i + 1u];
+        }
+        arr.PopBack();
+    }
+
+    static void InsertQueuedToastSorted(Array<ToastItemInternal>& queued, const ToastItemInternal& item) noexcept {
+        size_t pos = queued.Size();
+        for (size_t i = 0u; i < queued.Size(); ++i) {
+            const ToastItemInternal& cur = queued.Data()[i];
+            if (static_cast<uint8_t>(item.entry.priority) > static_cast<uint8_t>(cur.entry.priority) ||
+                (item.entry.priority == cur.entry.priority && item.enqueueSeq < cur.enqueueSeq)) {
+                pos = i;
+                break;
+            }
+        }
+        (void)queued.TryPushBack(item);
+        for (size_t i = queued.Size() - 1u; i > pos; --i) {
+            queued.Data()[i] = queued.Data()[i - 1u];
+        }
+        queued.Data()[pos] = item;
+    }
+
+    static void PromoteQueuedToasts(ToastRuntime& tr) noexcept {
+        while (tr.visible.Size() < tr.config.maxVisible && !tr.queued.IsEmpty()) {
+            if (tr.visible.Size() >= tr.visible.Capacity()) {
+                if (!tr.visible.Reserve(tr.config.maxVisible)) {
+                    break;
+                }
+            }
+            ToastItemInternal next = tr.queued.Data()[0u];
+            EraseToastAt(tr.queued, 0u);
+            next.entry.visible = true;
+            (void)tr.visible.TryPushBack(next);
+        }
+        SyncToastCounters(tr);
+    }
+
+    void TickToastsInternal(double deltaSeconds) noexcept {
+        if (toastRuntime == nullptr || deltaSeconds <= 0.0) {
+            return;
+        }
+        if (toastRuntime->config.pauseTimersDuringModal && cachedModalBarrierIndex >= 0) {
+            return;
+        }
+        bool anyExpired = false;
+        size_t i = 0u;
+        while (i < toastRuntime->visible.Size()) {
+            ToastItemInternal& t = toastRuntime->visible.Data()[i];
+            const double rem = static_cast<double>(t.entry.remainingSeconds) - deltaSeconds;
+            if (rem <= 0.0) {
+                EraseToastAt(toastRuntime->visible, i);
+                ++toastRuntime->stats.expiredCount;
+                anyExpired = true;
+            } else {
+                t.entry.remainingSeconds = static_cast<float>(rem);
+                ++i;
+            }
+        }
+        if (anyExpired) {
+            PromoteQueuedToasts(*toastRuntime);
+        } else {
+            SyncToastCounters(*toastRuntime);
+        }
+    }
+
+    [[nodiscard]] TabRuntime* EnsureTabRuntime() noexcept {
+        if (tabRuntime != nullptr) {
+            return tabRuntime;
+        }
+        void* mem = allocator.AllocateRaw(sizeof(TabRuntime), alignof(TabRuntime));
+        if (mem == nullptr) {
+            return nullptr;
+        }
+        tabRuntime = ::new (mem) TabRuntime(allocator);
+        return tabRuntime;
+    }
+
+    void DestroyTabRuntime() noexcept {
+        if (tabRuntime == nullptr) {
+            return;
+        }
+        tabRuntime->~TabRuntime();
+        allocator.DeallocateRaw(tabRuntime, sizeof(TabRuntime), alignof(TabRuntime));
+        tabRuntime = nullptr;
+    }
+
+    [[nodiscard]] TabGroupInternal* FindTabGroup(StringView windowId, StringView groupId) noexcept {
+        if (tabRuntime == nullptr) {
+            return nullptr;
+        }
+        for (size_t i = 0u; i < tabRuntime->groups.Size(); ++i) {
+            TabGroupInternal* g = tabRuntime->groups.Data()[i];
+            if (g != nullptr && g->windowId.Equals(windowId) && g->groupId.Equals(groupId)) {
+                return g;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const TabGroupInternal* FindTabGroupConst(StringView windowId, StringView groupId) const noexcept {
+        if (tabRuntime == nullptr) {
+            return nullptr;
+        }
+        for (size_t i = 0u; i < tabRuntime->groups.Size(); ++i) {
+            const TabGroupInternal* g = tabRuntime->groups.Data()[i];
+            if (g != nullptr && g->windowId.Equals(windowId) && g->groupId.Equals(groupId)) {
+                return g;
+            }
+        }
+        return nullptr;
+    }
+
+    void RemoveTabGroupsForWindow(StringView windowId) noexcept {
+        if (tabRuntime == nullptr) {
+            return;
+        }
+        size_t i = 0u;
+        while (i < tabRuntime->groups.Size()) {
+            TabGroupInternal* g = tabRuntime->groups.Data()[i];
+            if (g != nullptr && g->windowId.Equals(windowId)) {
+                g->~TabGroupInternal();
+                allocator.DeallocateRaw(g, sizeof(TabGroupInternal), alignof(TabGroupInternal));
+                for (size_t j = i; j + 1u < tabRuntime->groups.Size(); ++j) {
+                    tabRuntime->groups.Data()[j] = tabRuntime->groups.Data()[j + 1u];
+                }
+                tabRuntime->groups.PopBack();
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    [[nodiscard]] ConfirmGuardRuntime* EnsureConfirmRuntime() noexcept {
+        if (confirmRuntime != nullptr) {
+            return confirmRuntime;
+        }
+        void* mem = allocator.AllocateRaw(sizeof(ConfirmGuardRuntime), alignof(ConfirmGuardRuntime));
+        if (mem == nullptr) {
+            return nullptr;
+        }
+        confirmRuntime = ::new (mem) ConfirmGuardRuntime(allocator);
+        return confirmRuntime;
+    }
+
+    void DestroyConfirmRuntime() noexcept {
+        if (confirmRuntime == nullptr) {
+            return;
+        }
+        confirmRuntime->~ConfirmGuardRuntime();
+        allocator.DeallocateRaw(confirmRuntime, sizeof(ConfirmGuardRuntime), alignof(ConfirmGuardRuntime));
+        confirmRuntime = nullptr;
+    }
+
+    [[nodiscard]] int32_t FindConfirmGuardIndex(StringView windowId) const noexcept {
+        if (confirmRuntime == nullptr) {
+            return -1;
+        }
+        for (size_t i = 0u; i < confirmRuntime->activeGuards.Size(); ++i) {
+            if (confirmRuntime->activeGuards.Data()[i].windowId.Equals(windowId)) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    }
+
+    void EraseConfirmGuardAt(size_t idx) noexcept {
+        if (confirmRuntime == nullptr || idx >= confirmRuntime->activeGuards.Size()) {
+            return;
+        }
+        for (size_t i = idx; i + 1u < confirmRuntime->activeGuards.Size(); ++i) {
+            confirmRuntime->activeGuards.Data()[i] = confirmRuntime->activeGuards.Data()[i + 1u];
+        }
+        confirmRuntime->activeGuards.PopBack();
+    }
+
+    void TickConfirmGuardsInternal(double deltaSeconds) noexcept {
+        if (confirmRuntime == nullptr || deltaSeconds <= 0.0) {
+            return;
+        }
+        for (size_t i = 0u; i < confirmRuntime->activeGuards.Size(); ++i) {
+            ConfirmGuardEntry& g = confirmRuntime->activeGuards.Data()[i];
+            if (g.remainingArmSeconds > 0.0f) {
+                const double rem = static_cast<double>(g.remainingArmSeconds) - deltaSeconds;
+                g.remainingArmSeconds = rem > 0.0 ? static_cast<float>(rem) : 0.0f;
+            }
+        }
+    }
+
+    void RecordConfirmGuardOutcome(StringView windowId, UiConfirmOutcome outcome) noexcept {
+        const int32_t idx = FindConfirmGuardIndex(windowId);
+        if (idx < 0) {
+            return;
+        }
+        ConfirmGuardEntry& g = confirmRuntime->activeGuards.Data()[static_cast<size_t>(idx)];
+        if (g.result.outcome == UiConfirmOutcome::Pending) {
+            g.result.outcome = outcome;
+            confirmRuntime->lastResult = g.result;
+        }
+    }
+
+    void FinalizeConfirmGuardIfPending(StringView windowId, UiConfirmOutcome fallbackOutcome) noexcept {
+        const int32_t idx = FindConfirmGuardIndex(windowId);
+        if (idx < 0) {
+            return;
+        }
+        ConfirmGuardEntry& g = confirmRuntime->activeGuards.Data()[static_cast<size_t>(idx)];
+        if (g.result.outcome == UiConfirmOutcome::Pending) {
+            g.result.outcome = fallbackOutcome;
+        }
+        confirmRuntime->lastResult = g.result;
+        EraseConfirmGuardAt(static_cast<size_t>(idx));
+    }
+
+    void NoteConfirmGuardBlockedRouting(StringView windowId) noexcept {
+        const int32_t idx = FindConfirmGuardIndex(windowId);
+        if (idx < 0) {
+            return;
+        }
+        ConfirmGuardEntry& g = confirmRuntime->activeGuards.Data()[static_cast<size_t>(idx)];
+        ++g.result.blockedRoutingAttempts;
+        ++stats.confirmGuardBlockedCount;
+    }
+
+    [[nodiscard]] ConfirmClickAction EvaluateConfirmGuardClick(StringView windowId, StringView elementId) noexcept {
+        const int32_t idx = FindConfirmGuardIndex(windowId);
+        if (idx < 0) {
+            return ConfirmClickAction::NotGuarded;
+        }
+        ConfirmGuardEntry& g = confirmRuntime->activeGuards.Data()[static_cast<size_t>(idx)];
+        if (g.confirmElementId.Equals(elementId)) {
+            if (g.remainingArmSeconds > 0.0f) {
+                g.result.guardBlockedPrematureConfirm = true;
+                ++g.result.blockedConfirmAttempts;
+                ++stats.confirmGuardBlockedCount;
+                return ConfirmClickAction::Block;
+            }
+            g.result.outcome = UiConfirmOutcome::Confirmed;
+            confirmRuntime->lastResult = g.result;
+            return g.autoCloseOnDecision ? ConfirmClickAction::ConfirmedAutoClose
+                                         : ConfirmClickAction::AllowPassThrough;
+        }
+        if (g.cancelElementId.Equals(elementId)) {
+            if (g.remainingArmSeconds > 0.0f && !g.allowCancelBeforeArmed) {
+                ++g.result.blockedRoutingAttempts;
+                ++stats.confirmGuardBlockedCount;
+                return ConfirmClickAction::Block;
+            }
+            g.result.outcome = UiConfirmOutcome::Canceled;
+            confirmRuntime->lastResult = g.result;
+            return g.autoCloseOnDecision ? ConfirmClickAction::CanceledAutoClose
+                                         : ConfirmClickAction::AllowPassThrough;
+        }
+        return ConfirmClickAction::AllowPassThrough;
+    }
 };
 
 // ---- UiWindowStack public method implementations ----
@@ -2435,6 +3261,10 @@ void UiWindowStack::Shutdown() noexcept {
         impl->pendingReopenCount = 0u;
         impl->cachedModalBarrierIndex = -1;
         impl->cachedExclusiveBaseIndex = 0;
+        impl->DestroyConfirmRuntime();
+        impl->DestroyTabRuntime();
+        impl->DestroyToastRuntime();
+        impl->DestroyThemeRuntime();
         impl->DestroyAllDynamicModels(rmlCtx);
         if (rmlCtx != nullptr) {
             UiWindowStackBridge::FlushContextUpdate(*impl->ui, impl->context);
@@ -2487,6 +3317,12 @@ Result<void> UiWindowStack::Update(double advanceSeconds) noexcept {
     }
     if (m_impl->ResolveLiveRmlContext() == nullptr) {
         return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (m_impl->toastRuntime != nullptr && advanceSeconds > 0.0) {
+        m_impl->TickToastsInternal(advanceSeconds);
+    }
+    if (m_impl->confirmRuntime != nullptr && advanceSeconds > 0.0) {
+        m_impl->TickConfirmGuardsInternal(advanceSeconds);
     }
     return m_impl->ui->UpdateContext(m_impl->context, advanceSeconds);
 }
@@ -3640,6 +4476,8 @@ Result<uint32_t> UiWindowStack::PopTo(StringView windowId) noexcept {
         }
 
         m_impl->ClearWindowSlotToIdle(slotIdx, rmlCtx);
+        m_impl->RemoveTabGroupsForWindow(poppedWinId.View());
+        m_impl->FinalizeConfirmGuardIfPending(poppedWinId.View(), UiConfirmOutcome::ClosedExternally);
         --m_impl->count;
         ++m_impl->stats.popCount;
         ++m_impl->stats.closeCompletedCount;
@@ -3745,6 +4583,23 @@ void UiWindowStack::ClearAll() noexcept {
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     if (m_impl->hasPendingRefresh) {
         m_impl->CleanupStagedRefresh(rmlCtx, false);
+    }
+    m_impl->InvalidatePendingThemeSwitch();
+    if (m_impl->tabRuntime != nullptr) {
+        while (!m_impl->tabRuntime->groups.IsEmpty()) {
+            TabGroupInternal* g = m_impl->tabRuntime->groups.Data()[m_impl->tabRuntime->groups.Size() - 1u];
+            m_impl->tabRuntime->groups.PopBack();
+            if (g != nullptr) {
+                g->~TabGroupInternal();
+                m_impl->allocator.DeallocateRaw(g, sizeof(TabGroupInternal), alignof(TabGroupInternal));
+            }
+        }
+    }
+    if (m_impl->confirmRuntime != nullptr) {
+        while (!m_impl->confirmRuntime->activeGuards.IsEmpty()) {
+            const UiFixedText<64> winId = m_impl->confirmRuntime->activeGuards.Data()[0u].windowId;
+            m_impl->FinalizeConfirmGuardIfPending(winId.View(), UiConfirmOutcome::ClosedExternally);
+        }
     }
     const bool hadLiveWindows = m_impl->count > 0u;
     const bool hadBarrier = m_impl->cachedModalBarrierIndex >= 0;
@@ -4011,6 +4866,8 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerDown(UiPointerId pointer
                     m_impl->capturedElementId = ws->backdropElementId;
                     m_impl->capturedElementPtr = nullptr;
                     res.captureStarted = true;
+                } else if (hit.hitBackdrop && ws->state == UiWindowState::Active && !ws->closeOnBackdropClick) {
+                    m_impl->NoteConfirmGuardBlockedRouting(ws->windowId.View());
                 }
             }
         }
@@ -4195,10 +5052,15 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(UiPointerId pointerId
         res.hitBackdrop = hit.hitBackdrop;
         res.blockedByModal = (capWs->mode != UiWindowMode::Overlay);
         res.hitWindowId = capWinId;
-        if (wasClickEligible && hit.orderIndex == capOrderIdx && hit.hitBackdrop && capWs->closeOnBackdropClick) {
-            ++m_impl->stats.popCount;
-            m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(capOrderIdx), true);
-            res.backdropClosedWindow = true;
+        if (wasClickEligible && hit.orderIndex == capOrderIdx && hit.hitBackdrop) {
+            if (capWs->closeOnBackdropClick) {
+                m_impl->RecordConfirmGuardOutcome(capWinId.View(), UiConfirmOutcome::DismissedByBackdrop);
+                ++m_impl->stats.popCount;
+                m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(capOrderIdx), true);
+                res.backdropClosedWindow = true;
+            } else {
+                m_impl->NoteConfirmGuardBlockedRouting(capWinId.View());
+            }
         }
         return Result<UiInputRouteResult>::Success(res);
     }
@@ -4215,6 +5077,18 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(UiPointerId pointerId
     }
 
     if (sameTarget) {
+        const ConfirmClickAction guardAction = m_impl->EvaluateConfirmGuardClick(capWinId.View(), capElId.View());
+        if (guardAction == ConfirmClickAction::Block) {
+            (void)rmlCtx->ProcessMouseLeave();
+            (void)rmlCtx->ProcessMouseButtonUp(0, 0);
+            res.consumed = true;
+            res.blockedByModal = true;
+            res.triggeredClick = false;
+            res.hitWindowId = capWinId;
+            res.hitElementId = capElId;
+            return Result<UiInputRouteResult>::Success(res);
+        }
+
         (void)rmlCtx->ProcessMouseMove(x, y, 0);
         if (rmlCtx->GetHoverElement() == hit.element) {
             (void)rmlCtx->ProcessMouseButtonUp(0, 0);
@@ -4229,6 +5103,16 @@ Result<UiInputRouteResult> UiWindowStack::ProcessPointerUp(UiPointerId pointerId
             hit.element->DispatchEvent(Rml::EventId::Click, params);
         }
         m_impl->SyncUiSystemContext(rmlCtx, true);
+
+        if (guardAction == ConfirmClickAction::ConfirmedAutoClose ||
+            guardAction == ConfirmClickAction::CanceledAutoClose) {
+            const int32_t stillIdx = m_impl->FindOrderIndexById(capWinId.View());
+            if (stillIdx >= 0) {
+                ++m_impl->stats.popCount;
+                m_impl->CloseWindowAtOrderIndex(rmlCtx, static_cast<uint32_t>(stillIdx), true);
+            }
+        }
+
         res.consumed = true;
         res.triggeredClick = true;
         res.hitWindowId = capWinId;
@@ -4301,6 +5185,7 @@ void UiWindowStack::OnWindowFocusLost() noexcept {
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     // docs/ui.md §5.2: blur during pending locale preparation invalidates candidate FIRST!
     m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    m_impl->InvalidatePendingThemeSwitch();
     // A platform blur may never produce the original key releases.
     m_impl->keyPresses = {};
     m_impl->CancelActivePointerCapture(true, true, true);
@@ -4321,6 +5206,7 @@ void UiWindowStack::OnSurfaceChanged(uint64_t newSurfaceVersion) noexcept {
     }
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    m_impl->InvalidatePendingThemeSwitch();
     m_impl->CancelActivePointerCapture(true, true, true);
 }
 
@@ -4344,6 +5230,7 @@ void UiWindowStack::OnWorldChanged(uint64_t newWorldKey) noexcept {
     }
     Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
     m_impl->InvalidatePendingLocaleRefresh(rmlCtx);
+    m_impl->InvalidatePendingThemeSwitch();
     // A world change also cancels reopens waiting behind a closing document. Their tickets
     // carry slot and document generations but cannot establish the new world's identity.
     bool canceled = false;
@@ -4536,6 +5423,7 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
             res.closedWindow = true;
             res.handledByWindowId = ws->windowId;
             res.closedWindowId = ws->windowId;
+            m_impl->RecordConfirmGuardOutcome(ws->windowId.View(), UiConfirmOutcome::DismissedByBack);
             if (static_cast<uint32_t>(i) + 1u < m_impl->count) {
                 ++m_impl->stats.closeMiddleCount;
             } else {
@@ -4556,6 +5444,7 @@ Result<UiBackActionResult> UiWindowStack::ProcessBackAction(uint64_t sequence) n
             res.handledByWindowId = ws->windowId;
             res.newTopWindowId = m_impl->slotPtrs[m_impl->order[m_impl->count - 1u]]->windowId;
             res.restoredFocusElementId = m_impl->focusedElementId;
+            m_impl->NoteConfirmGuardBlockedRouting(ws->windowId.View());
             ++m_impl->stats.modalBlockedBackActions;
             ++m_impl->stats.backActionsHandled;
             return Result<UiBackActionResult>::Success(res);
@@ -5299,6 +6188,1148 @@ StringView UiWindowStack::GetActiveLocaleTag() const noexcept {
 
 uint64_t UiWindowStack::GetActiveLocaleGeneration() const noexcept {
     return IsInitialized() ? m_impl->activeLocaleGeneration : 0u;
+}
+
+// ---- Theme Token Registry & Transactional Theme Switching ----
+
+Result<void> UiWindowStack::RegisterTheme(const UiThemeDescriptor& desc) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (desc.themeId.IsEmpty() || desc.themeId.Size() >= 64u || !IsValidUtf8NoNul(desc.themeId)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid themeId", 2));
+    }
+    if (desc.tokens.Size() > kMaxTokensPerTheme) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "theme token count exceeds max 128", 3));
+    }
+    for (size_t i = 0u; i < desc.tokens.Size(); ++i) {
+        if (!IsValidThemeToken(desc.tokens[i])) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid theme token", 4));
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (desc.tokens[j].name.Equals(desc.tokens[i].name.View())) {
+                return Result<void>::Failure(MakeStackError(ErrorCode::DuplicateKey, "duplicate theme token name", 5));
+            }
+        }
+    }
+    if (desc.applyStylesheet && desc.stylesheetPathOrContent.IsEmpty()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "empty theme stylesheet", 6));
+    }
+
+    ThemeRuntime* rt = m_impl->EnsureThemeRuntime();
+    if (rt == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ThemeRuntime alloc OOM", 7));
+    }
+    if (rt->FindThemeIndex(desc.themeId) >= 0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::AlreadyExists, "themeId already registered", 8));
+    }
+    if (rt->themes.Size() >= kMaxRegisteredThemes) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "max registered themes reached", 9));
+    }
+    if (rt->themes.Size() >= rt->themes.Capacity()) {
+        const size_t nextCap = rt->themes.Capacity() == 0u ? 4u : rt->themes.Capacity() * 2u;
+        if (!rt->themes.Reserve(nextCap > kMaxRegisteredThemes ? kMaxRegisteredThemes : nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "themes array OOM", 10));
+        }
+    }
+
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(ThemeEntry), alignof(ThemeEntry));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ThemeEntry alloc OOM", 11));
+    }
+    ThemeEntry* entry = ::new (mem) ThemeEntry(m_impl->allocator);
+    entry->themeId.Assign(desc.themeId);
+    entry->applyStylesheet = desc.applyStylesheet;
+    entry->isInlineStylesheet = desc.isInlineStylesheet;
+    entry->verifyCriticalHitTargets = desc.verifyCriticalHitTargets;
+
+    bool ok = true;
+    if (!desc.tokens.IsEmpty()) {
+        ok = entry->tokens.Reserve(desc.tokens.Size());
+        for (size_t i = 0u; ok && i < desc.tokens.Size(); ++i) {
+            ok = entry->tokens.TryPushBack(desc.tokens[i]);
+        }
+    }
+    if (ok && desc.applyStylesheet) {
+        if (desc.isInlineStylesheet) {
+            ok = entry->inlineStylesheet.TryAssign(desc.stylesheetPathOrContent);
+        } else {
+            if (desc.stylesheetPathOrContent.Size() >= 128u) {
+                ok = false;
+            } else {
+                entry->stylesheetPath.Assign(desc.stylesheetPathOrContent);
+            }
+        }
+    }
+    if (!ok) {
+        entry->~ThemeEntry();
+        m_impl->allocator.DeallocateRaw(entry, sizeof(ThemeEntry), alignof(ThemeEntry));
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "theme descriptor staging failed", 12));
+    }
+    (void)rt->themes.TryPushBack(entry);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::UnregisterTheme(StringView themeId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (m_impl->themeRuntime == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "theme not found", 2));
+    }
+    ThemeRuntime& rt = *m_impl->themeRuntime;
+    const int32_t idx = rt.FindThemeIndex(themeId);
+    if (idx < 0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "theme not found", 2));
+    }
+    if (idx == rt.activeThemeIndex || (rt.hasPendingSwitch && idx == rt.stagedThemeIndex)) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "cannot unregister active or staged theme", 3));
+    }
+    ThemeEntry* entry = rt.themes.Data()[static_cast<size_t>(idx)];
+    entry->~ThemeEntry();
+    m_impl->allocator.DeallocateRaw(entry, sizeof(ThemeEntry), alignof(ThemeEntry));
+    for (size_t i = static_cast<size_t>(idx); i + 1u < rt.themes.Size(); ++i) {
+        rt.themes.Data()[i] = rt.themes.Data()[i + 1u];
+    }
+    rt.themes.PopBack();
+    if (rt.activeThemeIndex > idx) {
+        --rt.activeThemeIndex;
+    }
+    if (rt.hasPendingSwitch && rt.stagedThemeIndex > idx) {
+        --rt.stagedThemeIndex;
+    }
+    return Result<void>::Success();
+}
+
+bool UiWindowStack::HasTheme(StringView themeId) const noexcept {
+    return IsInitialized() && m_impl->themeRuntime != nullptr && m_impl->themeRuntime->FindThemeIndex(themeId) >= 0;
+}
+
+Result<void> UiWindowStack::PrepareThemeSwitch(StringView themeId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (m_impl->themeRuntime == nullptr) {
+        ++m_impl->stats.themeSwitchFailures;
+        ++m_impl->stats.themeRollbacks;
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "theme not registered", 3));
+    }
+    ThemeRuntime& rt = *m_impl->themeRuntime;
+    if (rt.hasPendingSwitch) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "theme switch already pending", 4));
+    }
+    const int32_t candidateIdx = rt.FindThemeIndex(themeId);
+    if (candidateIdx < 0) {
+        ++m_impl->stats.themeSwitchFailures;
+        ++m_impl->stats.themeRollbacks;
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "theme not registered", 5));
+    }
+    const ThemeEntry& candidate = *rt.themes.Data()[static_cast<size_t>(candidateIdx)];
+
+    // 1. Validate & parse optional theme stylesheet into isolated StyleSheetContainer without mutating live DOM.
+    Rml::SharedPtr<Rml::StyleSheetContainer> parsedSheet{};
+    if (candidate.applyStylesheet) {
+        const StringView src = candidate.isInlineStylesheet ? candidate.inlineStylesheet.View()
+                                                            : candidate.stylesheetPath.View();
+        Result<Rml::SharedPtr<Rml::StyleSheetContainer>> sRes =
+            m_impl->ParseStyleSheet(src, candidate.isInlineStylesheet);
+        if (sRes.IsErr()) {
+            ++m_impl->stats.themeSwitchFailures;
+            ++m_impl->stats.themeRollbacks;
+            return Result<void>::Failure(sRes.GetError());
+        }
+        parsedSheet = std::move(sRes.Value());
+    }
+
+    // 2. Validate that all active windows' data-theme-* token references exist with matching kinds.
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws == nullptr || ws->state != UiWindowState::Active || ws->document == nullptr) {
+            continue;
+        }
+        ErrorCode tokenErr = ErrorCode::Ok;
+        if (!ValidateThemeTokensAgainstDocument(ws->document, candidate, m_impl->allocator, tokenErr)) {
+            ++m_impl->stats.themeSwitchFailures;
+            ++m_impl->stats.themeRollbacks;
+            return Result<void>::Failure(MakeStackError(
+                tokenErr, "active window references missing or mismatched theme token", 6));
+        }
+    }
+
+    // 3. Preflight layout & required hit-target integrity on isolated hidden candidates when stylesheet changes.
+    if (parsedSheet && candidate.verifyCriticalHitTargets) {
+        const int32_t exclusiveBase = m_impl->cachedExclusiveBaseIndex;
+        for (uint32_t i = 0u; i < m_impl->count; ++i) {
+            const WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+            if (ws == nullptr || ws->state != UiWindowState::Active || static_cast<int32_t>(i) < exclusiveBase) {
+                continue;
+            }
+            if (ws->requiredHitCount == 0u && ws->defaultFocusElementId.IsEmpty()) {
+                continue;
+            }
+            Result<Rml::ElementDocument*> candDocRes =
+                m_impl->LoadCandidateDocument(rmlCtx, ws->rmlPath.View(), ws->inlineRml.View(), ws->isInlineRml);
+            if (candDocRes.IsErr()) {
+                ++m_impl->stats.themeSwitchFailures;
+                ++m_impl->stats.themeRollbacks;
+                return Result<void>::Failure(candDocRes.GetError());
+            }
+            Rml::ElementDocument* candDoc = candDocRes.Value();
+            candDoc->SetStyleSheetContainer(parsedSheet);
+            ApplyThemeTokensToDocument(candDoc, candidate, m_impl->allocator);
+            candDoc->UpdateDocument();
+            const Result<void> hitRes = m_impl->ValidateCandidateHitTargets(
+                rmlCtx, candDoc, ws->requiredHitIds, ws->requiredHitCount, ws->defaultFocusElementId.View(), true,
+                false);
+            m_impl->CloseDocumentSafe(rmlCtx, candDoc, false);
+            UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+            if (hitRes.IsErr()) {
+                ++m_impl->stats.themeSwitchFailures;
+                ++m_impl->stats.themeRollbacks;
+                return hitRes;
+            }
+        }
+    }
+
+    rt.stagedThemeIndex = candidateIdx;
+    rt.stagedSheet = std::move(parsedSheet);
+    rt.stagedSurfaceVersion = m_impl->surfaceVersion;
+    rt.stagedWorldKey = m_impl->worldKey;
+    rt.stagedStackMutationEpoch = m_impl->stackMutationEpoch;
+    rt.stagedThemeGeneration = rt.themeGeneration;
+    rt.hasPendingSwitch = true;
+    rt.pendingInvalidated = false;
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::CommitThemeSwitch() noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (m_impl->themeRuntime == nullptr || !m_impl->themeRuntime->hasPendingSwitch) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "no pending theme switch", 3));
+    }
+    ThemeRuntime& rt = *m_impl->themeRuntime;
+    if (rt.pendingInvalidated || rt.stagedThemeIndex < 0 ||
+        static_cast<size_t>(rt.stagedThemeIndex) >= rt.themes.Size() ||
+        rt.stagedSurfaceVersion != m_impl->surfaceVersion || rt.stagedWorldKey != m_impl->worldKey ||
+        rt.stagedStackMutationEpoch != m_impl->stackMutationEpoch ||
+        rt.stagedThemeGeneration != rt.themeGeneration) {
+        ++m_impl->stats.themeSwitchFailures;
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::StaleLease, "pending theme switch invalidated before commit", 4));
+    }
+
+    // Preserve focus and scroll positions across active windows; cancel stale capture before relayout!
+    const UiFixedText<64> prevFocusedWindowId = m_impl->focusedWindowId;
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        m_impl->SaveScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+    }
+    if (m_impl->count > 0u) {
+        const int32_t focusOrderIdx = m_impl->FindOrderIndexById(prevFocusedWindowId.View());
+        if (focusOrderIdx >= 0) {
+            m_impl->SaveCurrentWindowFocus(rmlCtx,
+                                           *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(focusOrderIdx)]]);
+        }
+    }
+    m_impl->CancelActivePointerCapture(true, true, true);
+
+    rt.activeThemeIndex = rt.stagedThemeIndex;
+    rt.activeSheet = std::move(rt.stagedSheet);
+    rt.stagedSheet.reset();
+    rt.stagedThemeIndex = -1;
+    rt.hasPendingSwitch = false;
+    rt.pendingInvalidated = false;
+    ++rt.themeGeneration;
+
+    const ThemeEntry& activeTheme = *rt.themes.Data()[static_cast<size_t>(rt.activeThemeIndex)];
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[i]];
+        if (ws == nullptr || ws->state != UiWindowState::Active || ws->document == nullptr) {
+            continue;
+        }
+        if (activeTheme.applyStylesheet && rt.activeSheet) {
+            ws->document->SetStyleSheetContainer(rt.activeSheet);
+            ws->hasCustomStyle = true;
+            ws->isInlineStyle = activeTheme.isInlineStylesheet;
+            if (activeTheme.isInlineStylesheet) {
+                ws->stylePath.Clear();
+                (void)ws->inlineStyle.TryAssign(activeTheme.inlineStylesheet.View());
+            } else {
+                ws->stylePath = activeTheme.stylesheetPath;
+                ws->inlineStyle.Release();
+            }
+        }
+        ApplyThemeTokensToDocument(ws->document, activeTheme, m_impl->allocator);
+        ws->document->UpdateDocument();
+    }
+    m_impl->SyncThemeDynamicModel(rmlCtx, activeTheme);
+
+    UiWindowStackBridge::FlushContextUpdate(*m_impl->ui, m_impl->context);
+    m_impl->SyncVisibilityAndZOrder();
+    m_impl->RestoreFocusPreservingWindow(rmlCtx, prevFocusedWindowId.View(), true);
+    for (uint32_t i = 0u; i < m_impl->count; ++i) {
+        m_impl->RestoreScrollState(*m_impl->slotPtrs[m_impl->order[i]]);
+    }
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    m_impl->EmitTextureInvalidation(UiTextureInvalidationReason::ThemeChanged, UiWindowHandle{}, StringView());
+    ++m_impl->stats.themeSwitchSuccesses;
+    return Result<void>::Success();
+}
+
+void UiWindowStack::RollbackThemeSwitch() noexcept {
+    if (!IsInitialized() || m_impl->themeRuntime == nullptr || !m_impl->themeRuntime->hasPendingSwitch) {
+        return;
+    }
+    ThemeRuntime& rt = *m_impl->themeRuntime;
+    rt.stagedSheet.reset();
+    rt.stagedThemeIndex = -1;
+    rt.hasPendingSwitch = false;
+    rt.pendingInvalidated = false;
+    ++m_impl->stats.themeRollbacks;
+}
+
+Result<void> UiWindowStack::SwitchTheme(StringView themeId) noexcept {
+    const Result<void> prep = PrepareThemeSwitch(themeId);
+    if (prep.IsErr()) {
+        return prep;
+    }
+    const Result<void> comm = CommitThemeSwitch();
+    if (comm.IsErr()) {
+        RollbackThemeSwitch();
+        return comm;
+    }
+    return Result<void>::Success();
+}
+
+Result<UiThemeToken> UiWindowStack::GetActiveThemeToken(StringView tokenName) const noexcept {
+    if (!IsInitialized()) {
+        return Result<UiThemeToken>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (m_impl->themeRuntime == nullptr || m_impl->themeRuntime->activeThemeIndex < 0) {
+        return Result<UiThemeToken>::Failure(MakeStackError(ErrorCode::NotFound, "no active theme", 2));
+    }
+    const ThemeEntry* active = m_impl->themeRuntime->themes.Data()[static_cast<size_t>(m_impl->themeRuntime->activeThemeIndex)];
+    const UiThemeToken* tok = active->FindToken(tokenName);
+    if (tok == nullptr) {
+        return Result<UiThemeToken>::Failure(MakeStackError(ErrorCode::NotFound, "theme token not found", 3));
+    }
+    return Result<UiThemeToken>::Success(*tok);
+}
+
+Result<UiThemeColor> UiWindowStack::GetThemeColor(StringView tokenName) const noexcept {
+    const Result<UiThemeToken> tok = GetActiveThemeToken(tokenName);
+    if (tok.IsErr()) {
+        return Result<UiThemeColor>::Failure(tok.GetError());
+    }
+    if (tok.Value().kind != UiThemeTokenKind::Color) {
+        return Result<UiThemeColor>::Failure(MakeStackError(ErrorCode::InvalidArgument, "token is not Color", 4));
+    }
+    return Result<UiThemeColor>::Success(tok.Value().color);
+}
+
+Result<float> UiWindowStack::GetThemeSpacing(StringView tokenName) const noexcept {
+    const Result<UiThemeToken> tok = GetActiveThemeToken(tokenName);
+    if (tok.IsErr()) {
+        return Result<float>::Failure(tok.GetError());
+    }
+    if (tok.Value().kind != UiThemeTokenKind::SpacingPx) {
+        return Result<float>::Failure(MakeStackError(ErrorCode::InvalidArgument, "token is not SpacingPx", 4));
+    }
+    return Result<float>::Success(tok.Value().floatValue);
+}
+
+Result<float> UiWindowStack::GetThemeFontScale(StringView tokenName) const noexcept {
+    const Result<UiThemeToken> tok = GetActiveThemeToken(tokenName);
+    if (tok.IsErr()) {
+        return Result<float>::Failure(tok.GetError());
+    }
+    if (tok.Value().kind != UiThemeTokenKind::FontScale) {
+        return Result<float>::Failure(MakeStackError(ErrorCode::InvalidArgument, "token is not FontScale", 4));
+    }
+    return Result<float>::Success(tok.Value().floatValue);
+}
+
+UiThemeState UiWindowStack::GetThemeState() const noexcept {
+    UiThemeState st{};
+    if (!IsInitialized() || m_impl->themeRuntime == nullptr) {
+        return st;
+    }
+    const ThemeRuntime& rt = *m_impl->themeRuntime;
+    st.themeGeneration = rt.themeGeneration;
+    st.registeredThemeCount = static_cast<uint32_t>(rt.themes.Size());
+    st.hasPendingSwitch = rt.hasPendingSwitch;
+    st.pendingInvalidated = rt.pendingInvalidated;
+    if (rt.activeThemeIndex >= 0 && static_cast<size_t>(rt.activeThemeIndex) < rt.themes.Size()) {
+        const ThemeEntry* active = rt.themes.Data()[static_cast<size_t>(rt.activeThemeIndex)];
+        st.activeThemeId = active->themeId;
+        st.activeTokenCount = static_cast<uint32_t>(active->tokens.Size());
+    }
+    if (rt.hasPendingSwitch && rt.stagedThemeIndex >= 0 && static_cast<size_t>(rt.stagedThemeIndex) < rt.themes.Size()) {
+        st.pendingThemeId = rt.themes.Data()[static_cast<size_t>(rt.stagedThemeIndex)]->themeId;
+    }
+    return st;
+}
+
+// ---- Reusable Component Helper 1: Toast / Banner Queue Policy ----
+
+Result<void> UiWindowStack::ConfigureToastQueue(const UiToastConfig& config) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (config.maxVisible == 0u || config.maxVisible > kMaxToastVisibleLimit) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "maxVisible must be 1..8", 2));
+    }
+    if (config.maxQueued > kMaxToastQueueLimit) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "maxQueued exceeds 64", 3));
+    }
+    ToastRuntime* tr = m_impl->EnsureToastRuntime();
+    if (tr == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ToastRuntime OOM", 4));
+    }
+    if (!tr->visible.Reserve(config.maxVisible) ||
+        (config.maxQueued > 0u && !tr->queued.Reserve(config.maxQueued))) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "toast queue reserve OOM", 5));
+    }
+    tr->config = config;
+    // Trim excess visible toasts back into queue (or drop if queue full) when maxVisible shrinks.
+    while (tr->visible.Size() > tr->config.maxVisible) {
+        ToastItemInternal moved = tr->visible.Data()[tr->visible.Size() - 1u];
+        tr->visible.PopBack();
+        moved.entry.visible = false;
+        if (tr->queued.Size() < tr->config.maxQueued) {
+            UiWindowStackImpl::InsertQueuedToastSorted(tr->queued, moved);
+        } else {
+            ++tr->stats.droppedCount;
+        }
+    }
+    while (tr->queued.Size() > tr->config.maxQueued) {
+        tr->queued.PopBack();
+        ++tr->stats.droppedCount;
+    }
+    UiWindowStackImpl::PromoteQueuedToasts(*tr);
+    return Result<void>::Success();
+}
+
+Result<uint64_t> UiWindowStack::EnqueueToast(const UiToastDesc& desc) noexcept {
+    if (!IsInitialized()) {
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (!isfinite(desc.durationSeconds) || desc.durationSeconds <= 0.0f) {
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::InvalidArgument, "durationSeconds must be > 0", 2));
+    }
+    if ((desc.title.IsEmpty() && desc.message.IsEmpty()) || !IsValidUtf8NoNul(desc.title) ||
+        !IsValidUtf8NoNul(desc.message) || !IsValidUtf8NoNul(desc.dedupeKey)) {
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid toast text or UTF-8", 3));
+    }
+    ToastRuntime* tr = m_impl->EnsureToastRuntime();
+    if (tr == nullptr) {
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ToastRuntime OOM", 4));
+    }
+    if (tr->visible.Capacity() < tr->config.maxVisible && !tr->visible.Reserve(tr->config.maxVisible)) {
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::OutOfMemory, "toast visible reserve OOM", 5));
+    }
+    if (tr->config.maxQueued > 0u && tr->queued.Capacity() < tr->config.maxQueued &&
+        !tr->queued.Reserve(tr->config.maxQueued)) {
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::OutOfMemory, "toast queue reserve OOM", 6));
+    }
+
+    // 1. Dedupe coalescing across both visible and queued toasts.
+    if (!desc.dedupeKey.IsEmpty()) {
+        auto tryCoalesce = [&](Array<ToastItemInternal>& list) noexcept -> uint64_t {
+            for (size_t i = 0u; i < list.Size(); ++i) {
+                ToastItemInternal& cur = list.Data()[i];
+                if (cur.entry.dedupeKey.Equals(desc.dedupeKey)) {
+                    ++cur.entry.repeatCount;
+                    cur.entry.title.Assign(desc.title);
+                    cur.entry.message.Assign(desc.message);
+                    cur.entry.durationSeconds = desc.durationSeconds;
+                    cur.entry.remainingSeconds = desc.durationSeconds;
+                    if (static_cast<uint8_t>(desc.priority) > static_cast<uint8_t>(cur.entry.priority)) {
+                        cur.entry.priority = desc.priority;
+                    }
+                    ++tr->stats.coalescedCount;
+                    return cur.entry.toastId;
+                }
+            }
+            return 0u;
+        };
+        if (const uint64_t existingId = tryCoalesce(tr->visible); existingId != 0u) {
+            return Result<uint64_t>::Success(existingId);
+        }
+        if (const uint64_t existingId = tryCoalesce(tr->queued); existingId != 0u) {
+            return Result<uint64_t>::Success(existingId);
+        }
+    }
+
+    ToastItemInternal item{};
+    item.entry.toastId = tr->nextToastId++;
+    item.entry.dedupeKey.Assign(desc.dedupeKey);
+    item.entry.title.Assign(desc.title);
+    item.entry.message.Assign(desc.message);
+    item.entry.priority = desc.priority;
+    item.entry.durationSeconds = desc.durationSeconds;
+    item.entry.remainingSeconds = desc.durationSeconds;
+    item.entry.repeatCount = 1u;
+    item.entry.categoryId = desc.categoryId;
+    item.enqueueSeq = tr->nextEnqueueSeq++;
+
+    // 2. Direct display when a visible slot is free.
+    if (tr->visible.Size() < tr->config.maxVisible) {
+        item.entry.visible = true;
+        (void)tr->visible.TryPushBack(item);
+        ++tr->stats.enqueuedCount;
+        UiWindowStackImpl::SyncToastCounters(*tr);
+        return Result<uint64_t>::Success(item.entry.toastId);
+    }
+
+    // 3. Critical preemption: preempt the lowest-priority oldest visible toast if incoming is Critical and strictly higher.
+    if (desc.priority == UiToastPriority::Critical) {
+        size_t victimIdx = tr->visible.Size();
+        for (size_t i = 0u; i < tr->visible.Size(); ++i) {
+            const ToastItemInternal& v = tr->visible.Data()[i];
+            if (v.entry.priority < UiToastPriority::Critical) {
+                if (victimIdx == tr->visible.Size() ||
+                    static_cast<uint8_t>(v.entry.priority) < static_cast<uint8_t>(tr->visible.Data()[victimIdx].entry.priority) ||
+                    (v.entry.priority == tr->visible.Data()[victimIdx].entry.priority &&
+                     v.enqueueSeq < tr->visible.Data()[victimIdx].enqueueSeq)) {
+                    victimIdx = i;
+                }
+            }
+        }
+        if (victimIdx < tr->visible.Size()) {
+            ToastItemInternal preempted = tr->visible.Data()[victimIdx];
+            UiWindowStackImpl::EraseToastAt(tr->visible, victimIdx);
+            preempted.entry.visible = false;
+            item.entry.visible = true;
+            (void)tr->visible.TryPushBack(item);
+            if (tr->queued.Size() < tr->config.maxQueued) {
+                UiWindowStackImpl::InsertQueuedToastSorted(tr->queued, preempted);
+            } else if (tr->config.maxQueued > 0u &&
+                       tr->config.overflowPolicy == UiToastQueuePolicy::DropOldestLowestPriority) {
+                tr->queued.PopBack();
+                ++tr->stats.droppedCount;
+                UiWindowStackImpl::InsertQueuedToastSorted(tr->queued, preempted);
+            } else {
+                ++tr->stats.droppedCount;
+            }
+            ++tr->stats.enqueuedCount;
+            UiWindowStackImpl::SyncToastCounters(*tr);
+            return Result<uint64_t>::Success(item.entry.toastId);
+        }
+    }
+
+    // 4. Queue admission & overflow policy.
+    if (tr->config.maxQueued == 0u) {
+        ++tr->stats.droppedCount;
+        return Result<uint64_t>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "toast queue disabled/full", 7));
+    }
+    if (tr->queued.Size() >= tr->config.maxQueued) {
+        if (tr->config.overflowPolicy == UiToastQueuePolicy::RejectWhenFull ||
+            tr->config.overflowPolicy == UiToastQueuePolicy::CoalesceByDedupeKey) {
+            ++tr->stats.droppedCount;
+            return Result<uint64_t>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "toast queue full", 8));
+        }
+        // DropOldestLowestPriority: victim is the lowest-priority oldest entry in queued (sorted priority DESC, seq ASC).
+        size_t victimIdx = 0u;
+        for (size_t i = 1u; i < tr->queued.Size(); ++i) {
+            const ToastItemInternal& cur = tr->queued.Data()[i];
+            const ToastItemInternal& best = tr->queued.Data()[victimIdx];
+            if (static_cast<uint8_t>(cur.entry.priority) < static_cast<uint8_t>(best.entry.priority) ||
+                (cur.entry.priority == best.entry.priority && cur.enqueueSeq < best.enqueueSeq)) {
+                victimIdx = i;
+            }
+        }
+        if (static_cast<uint8_t>(item.entry.priority) <
+            static_cast<uint8_t>(tr->queued.Data()[victimIdx].entry.priority)) {
+            ++tr->stats.droppedCount;
+            return Result<uint64_t>::Failure(
+                MakeStackError(ErrorCode::OutOfCapacity, "incoming toast lower priority than full queue", 9));
+        }
+        UiWindowStackImpl::EraseToastAt(tr->queued, victimIdx);
+        ++tr->stats.droppedCount;
+    }
+
+    item.entry.visible = false;
+    UiWindowStackImpl::InsertQueuedToastSorted(tr->queued, item);
+    ++tr->stats.enqueuedCount;
+    UiWindowStackImpl::SyncToastCounters(*tr);
+    return Result<uint64_t>::Success(item.entry.toastId);
+}
+
+Result<void> UiWindowStack::DismissToast(uint64_t toastId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (m_impl->toastRuntime == nullptr || toastId == 0u) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "toastId not found", 2));
+    }
+    ToastRuntime& tr = *m_impl->toastRuntime;
+    for (size_t i = 0u; i < tr.visible.Size(); ++i) {
+        if (tr.visible.Data()[i].entry.toastId == toastId) {
+            UiWindowStackImpl::EraseToastAt(tr.visible, i);
+            ++tr.stats.dismissedCount;
+            UiWindowStackImpl::PromoteQueuedToasts(tr);
+            return Result<void>::Success();
+        }
+    }
+    for (size_t i = 0u; i < tr.queued.Size(); ++i) {
+        if (tr.queued.Data()[i].entry.toastId == toastId) {
+            UiWindowStackImpl::EraseToastAt(tr.queued, i);
+            ++tr.stats.dismissedCount;
+            UiWindowStackImpl::SyncToastCounters(tr);
+            return Result<void>::Success();
+        }
+    }
+    return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "toastId not found", 3));
+}
+
+void UiWindowStack::ClearToasts() noexcept {
+    if (!IsInitialized() || m_impl->toastRuntime == nullptr) {
+        return;
+    }
+    m_impl->toastRuntime->visible.Clear();
+    m_impl->toastRuntime->queued.Clear();
+    UiWindowStackImpl::SyncToastCounters(*m_impl->toastRuntime);
+}
+
+void UiWindowStack::TickToasts(double deltaSeconds) noexcept {
+    if (!IsInitialized() || !isfinite(deltaSeconds) || deltaSeconds <= 0.0) {
+        return;
+    }
+    m_impl->TickToastsInternal(deltaSeconds);
+}
+
+size_t UiWindowStack::GetVisibleToasts(Span<UiToastEntry> outEntries) const noexcept {
+    if (!IsInitialized() || m_impl->toastRuntime == nullptr || outEntries.IsEmpty()) {
+        return 0u;
+    }
+    const auto& v = m_impl->toastRuntime->visible;
+    const size_t n = v.Size() < outEntries.Size() ? v.Size() : outEntries.Size();
+    for (size_t i = 0u; i < n; ++i) {
+        outEntries.Data()[i] = v.Data()[i].entry;
+    }
+    return n;
+}
+
+size_t UiWindowStack::GetQueuedToasts(Span<UiToastEntry> outEntries) const noexcept {
+    if (!IsInitialized() || m_impl->toastRuntime == nullptr || outEntries.IsEmpty()) {
+        return 0u;
+    }
+    const auto& q = m_impl->toastRuntime->queued;
+    const size_t n = q.Size() < outEntries.Size() ? q.Size() : outEntries.Size();
+    for (size_t i = 0u; i < n; ++i) {
+        outEntries.Data()[i] = q.Data()[i].entry;
+    }
+    return n;
+}
+
+UiToastStats UiWindowStack::GetToastStats() const noexcept {
+    if (!IsInitialized() || m_impl->toastRuntime == nullptr) {
+        return UiToastStats{};
+    }
+    return m_impl->toastRuntime->stats;
+}
+
+// ---- Reusable Component Helper 2: Tabbed Panel State & Focus Restoration ----
+
+Result<void> UiWindowStack::RegisterTabGroup(const UiTabGroupDesc& desc) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    if (desc.windowId.IsEmpty() || desc.groupId.IsEmpty() || desc.groupId.Size() >= 64u || desc.tabs.IsEmpty() ||
+        desc.tabs.Size() > kMaxTabsPerGroup) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid tab group descriptor", 3));
+    }
+    const int32_t orderIdx = m_impl->FindOrderIndexById(desc.windowId);
+    if (orderIdx < 0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab group window not found", 4));
+    }
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    if (ws.state != UiWindowState::Active || ws.document == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "tab group window not active", 5));
+    }
+    if (desc.initialTabIndex >= desc.tabs.Size() || !desc.tabs[desc.initialTabIndex].enabled) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid or disabled initial tab", 6));
+    }
+    for (size_t i = 0u; i < desc.tabs.Size(); ++i) {
+        const UiTabDesc& td = desc.tabs[i];
+        if (td.tabId.IsEmpty() || td.tabId.Size() >= 64u || td.panelElementId.IsEmpty() ||
+            td.panelElementId.Size() >= 64u) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "invalid tab entry", 7));
+        }
+        if (FindElementByIdSafe(ws.document, td.panelElementId) == nullptr) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab panel element missing in DOM", 8));
+        }
+        for (size_t j = 0u; j < i; ++j) {
+            if (desc.tabs[j].tabId == td.tabId) {
+                return Result<void>::Failure(MakeStackError(ErrorCode::DuplicateKey, "duplicate tabId in group", 9));
+            }
+        }
+    }
+
+    TabRuntime* tr = m_impl->EnsureTabRuntime();
+    if (tr == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "TabRuntime OOM", 10));
+    }
+    if (m_impl->FindTabGroup(desc.windowId, desc.groupId) != nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::AlreadyExists, "tab group already registered", 11));
+    }
+    if (tr->groups.Size() >= kMaxTabGroups) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "max tab groups reached", 12));
+    }
+    if (tr->groups.Size() >= tr->groups.Capacity()) {
+        const size_t nextCap = tr->groups.Capacity() == 0u ? 4u : tr->groups.Capacity() * 2u;
+        if (!tr->groups.Reserve(nextCap > kMaxTabGroups ? kMaxTabGroups : nextCap)) {
+            return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "tab groups array OOM", 13));
+        }
+    }
+
+    void* mem = m_impl->allocator.AllocateRaw(sizeof(TabGroupInternal), alignof(TabGroupInternal));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "TabGroupInternal OOM", 14));
+    }
+    TabGroupInternal* group = ::new (mem) TabGroupInternal(m_impl->allocator);
+    group->windowId.Assign(desc.windowId);
+    group->groupId.Assign(desc.groupId);
+    group->activeTabIndex = desc.initialTabIndex;
+    group->wrapNavigation = desc.wrapNavigation;
+    if (!group->tabs.Reserve(desc.tabs.Size())) {
+        group->~TabGroupInternal();
+        m_impl->allocator.DeallocateRaw(group, sizeof(TabGroupInternal), alignof(TabGroupInternal));
+        return Result<void>::Failure(MakeStackError(ErrorCode::OutOfMemory, "tab entries OOM", 15));
+    }
+    for (size_t i = 0u; i < desc.tabs.Size(); ++i) {
+        TabEntryInternal te{};
+        te.tabId.Assign(desc.tabs[i].tabId);
+        te.triggerElementId.Assign(desc.tabs[i].triggerElementId);
+        te.panelElementId.Assign(desc.tabs[i].panelElementId);
+        te.defaultFocusElementId.Assign(desc.tabs[i].defaultFocusElementId);
+        te.enabled = desc.tabs[i].enabled;
+        (void)group->tabs.TryPushBack(te);
+    }
+    (void)tr->groups.TryPushBack(group);
+
+    // Synchronize initial panel visibility & trigger active markers.
+    for (size_t i = 0u; i < group->tabs.Size(); ++i) {
+        const bool isActive = (i == static_cast<size_t>(group->activeTabIndex));
+        const TabEntryInternal& te = group->tabs.Data()[i];
+        if (Rml::Element* panel = FindElementByIdSafe(ws.document, te.panelElementId.View()); panel != nullptr) {
+            SetElementVisiblePreservingDisplay(ws.document, panel, isActive);
+        }
+        if (Rml::Element* trig = FindElementByIdSafe(ws.document, te.triggerElementId.View()); trig != nullptr) {
+            trig->SetAttribute("data-active", isActive ? Rml::String("true") : Rml::String("false"));
+            trig->SetClass("tab-active", isActive);
+            if (!te.enabled) {
+                trig->SetAttribute("disabled", Rml::String("true"));
+            }
+        }
+    }
+    ws.document->UpdateDocument();
+
+    // If this window currently has focus, focus the initial tab's default target.
+    const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
+    if (ws.visible && !(barrierIdx >= 0 && orderIdx < barrierIdx) && m_impl->focusedWindowId.Equals(desc.windowId)) {
+        const TabEntryInternal& activeTab = group->tabs.Data()[group->activeTabIndex];
+        Rml::Element* focusTarget = FindElementByIdSafe(ws.document, activeTab.defaultFocusElementId.View());
+        if (!IsElementFocusable(focusTarget)) {
+            Rml::Element* panel = FindElementByIdSafe(ws.document, activeTab.panelElementId.View());
+            focusTarget = FindFirstFocusableInSubtree(panel, m_impl->allocator, m_impl->stats.fullTreeScanCount);
+        }
+        if (!IsElementFocusable(focusTarget)) {
+            focusTarget = FindElementByIdSafe(ws.document, activeTab.triggerElementId.View());
+        }
+        if (IsElementFocusable(focusTarget)) {
+            m_impl->ApplyFocusToWindow(rmlCtx, ws, focusTarget, FocusCandidateKind::Default, false);
+        }
+    }
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::UnregisterTabGroup(StringView windowId, StringView groupId) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (m_impl->tabRuntime == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 2));
+    }
+    TabRuntime& tr = *m_impl->tabRuntime;
+    for (size_t i = 0u; i < tr.groups.Size(); ++i) {
+        TabGroupInternal* g = tr.groups.Data()[i];
+        if (g != nullptr && g->windowId.Equals(windowId) && g->groupId.Equals(groupId)) {
+            g->~TabGroupInternal();
+            m_impl->allocator.DeallocateRaw(g, sizeof(TabGroupInternal), alignof(TabGroupInternal));
+            for (size_t j = i; j + 1u < tr.groups.Size(); ++j) {
+                tr.groups.Data()[j] = tr.groups.Data()[j + 1u];
+            }
+            tr.groups.PopBack();
+            return Result<void>::Success();
+        }
+    }
+    return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 2));
+}
+
+Result<void> UiWindowStack::SelectTab(StringView windowId, StringView groupId, uint32_t tabIndex,
+                                      bool restoreFocus) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    Rml::Context* rmlCtx = m_impl->ResolveLiveRmlContext();
+    if (rmlCtx == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidHandle, "UI context is no longer alive", 2));
+    }
+    TabGroupInternal* group = m_impl->FindTabGroup(windowId, groupId);
+    if (group == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 3));
+    }
+    if (tabIndex >= group->tabs.Size()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidArgument, "tabIndex out of range", 4));
+    }
+    if (!group->tabs.Data()[tabIndex].enabled) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "target tab is disabled", 5));
+    }
+    const int32_t orderIdx = m_impl->FindOrderIndexById(windowId);
+    if (orderIdx < 0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab window not found", 6));
+    }
+    WindowSlot& ws = *m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+    if (ws.state != UiWindowState::Active || ws.document == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "tab window not active", 7));
+    }
+    if (tabIndex == group->activeTabIndex) {
+        return Result<void>::Success();
+    }
+
+    TabEntryInternal& oldTab = group->tabs.Data()[group->activeTabIndex];
+    TabEntryInternal& newTab = group->tabs.Data()[tabIndex];
+
+    // Save focus inside the outgoing tab panel before hiding it!
+    if (m_impl->focusedWindowId.Equals(windowId) && !m_impl->focusedElementId.IsEmpty()) {
+        Rml::Element* oldPanel = FindElementByIdSafe(ws.document, oldTab.panelElementId.View());
+        Rml::Element* curFocus = FindElementByIdSafe(ws.document, m_impl->focusedElementId.View());
+        if (oldPanel != nullptr && curFocus != nullptr && IsElementDescendantOrSelf(oldPanel, curFocus)) {
+            oldTab.savedFocusElementId = m_impl->focusedElementId;
+        }
+    }
+
+    if (Rml::Element* oldPanel = FindElementByIdSafe(ws.document, oldTab.panelElementId.View()); oldPanel != nullptr) {
+        SetElementVisiblePreservingDisplay(ws.document, oldPanel, false);
+    }
+    if (Rml::Element* oldTrig = FindElementByIdSafe(ws.document, oldTab.triggerElementId.View()); oldTrig != nullptr) {
+        oldTrig->SetAttribute("data-active", Rml::String("false"));
+        oldTrig->SetClass("tab-active", false);
+    }
+
+    group->activeTabIndex = tabIndex;
+    if (Rml::Element* newPanel = FindElementByIdSafe(ws.document, newTab.panelElementId.View()); newPanel != nullptr) {
+        SetElementVisiblePreservingDisplay(ws.document, newPanel, true);
+    }
+    if (Rml::Element* newTrig = FindElementByIdSafe(ws.document, newTab.triggerElementId.View()); newTrig != nullptr) {
+        newTrig->SetAttribute("data-active", Rml::String("true"));
+        newTrig->SetClass("tab-active", true);
+    }
+    ws.document->UpdateDocument();
+
+    const int32_t barrierIdx = m_impl->cachedModalBarrierIndex;
+    if (restoreFocus && ws.visible && !(barrierIdx >= 0 && orderIdx < barrierIdx)) {
+        Rml::Element* target = nullptr;
+        FocusCandidateKind kind = FocusCandidateKind::Default;
+        bool isRestore = false;
+
+        if (!newTab.savedFocusElementId.IsEmpty()) {
+            Rml::Element* savedEl = FindElementByIdSafe(ws.document, newTab.savedFocusElementId.View());
+            if (IsElementFocusable(savedEl)) {
+                target = savedEl;
+                kind = FocusCandidateKind::Saved;
+                isRestore = true;
+            }
+        }
+        if (target == nullptr && !newTab.defaultFocusElementId.IsEmpty()) {
+            Rml::Element* defEl = FindElementByIdSafe(ws.document, newTab.defaultFocusElementId.View());
+            if (IsElementFocusable(defEl)) {
+                target = defEl;
+                kind = newTab.savedFocusElementId.IsEmpty() ? FocusCandidateKind::Default
+                                                            : FocusCandidateKind::FirstFocusable;
+                isRestore = !newTab.savedFocusElementId.IsEmpty();
+            }
+        }
+        if (target == nullptr) {
+            Rml::Element* newPanel = FindElementByIdSafe(ws.document, newTab.panelElementId.View());
+            if (Rml::Element* firstEl =
+                    FindFirstFocusableInSubtree(newPanel, m_impl->allocator, m_impl->stats.fullTreeScanCount);
+                firstEl != nullptr) {
+                target = firstEl;
+                kind = FocusCandidateKind::FirstFocusable;
+                isRestore = true;
+            }
+        }
+        if (target == nullptr && !newTab.triggerElementId.IsEmpty()) {
+            Rml::Element* trigEl = FindElementByIdSafe(ws.document, newTab.triggerElementId.View());
+            if (IsElementFocusable(trigEl)) {
+                target = trigEl;
+                kind = FocusCandidateKind::FirstFocusable;
+                isRestore = true;
+            }
+        }
+        if (target == nullptr) {
+            target = ws.document;
+            kind = FocusCandidateKind::WindowRoot;
+            isRestore = true;
+        }
+        m_impl->ApplyFocusToWindow(rmlCtx, ws, target, kind, isRestore);
+    }
+
+    ++m_impl->stats.tabSwitchCount;
+    m_impl->SyncUiSystemContext(rmlCtx, true);
+    return Result<void>::Success();
+}
+
+Result<void> UiWindowStack::SelectTabById(StringView windowId, StringView groupId, StringView tabId,
+                                          bool restoreFocus) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const TabGroupInternal* group = m_impl->FindTabGroupConst(windowId, groupId);
+    if (group == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 2));
+    }
+    for (size_t i = 0u; i < group->tabs.Size(); ++i) {
+        if (group->tabs.Data()[i].tabId.Equals(tabId)) {
+            return SelectTab(windowId, groupId, static_cast<uint32_t>(i), restoreFocus);
+        }
+    }
+    return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tabId not found in group", 3));
+}
+
+Result<uint32_t> UiWindowStack::CycleTab(StringView windowId, StringView groupId, int32_t delta,
+                                         bool restoreFocus) noexcept {
+    if (!IsInitialized()) {
+        return Result<uint32_t>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const TabGroupInternal* group = m_impl->FindTabGroupConst(windowId, groupId);
+    if (group == nullptr) {
+        return Result<uint32_t>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 2));
+    }
+    if (delta == 0 || group->tabs.Size() <= 1u) {
+        return Result<uint32_t>::Success(group->activeTabIndex);
+    }
+    const int32_t n = static_cast<int32_t>(group->tabs.Size());
+    const int32_t step = delta > 0 ? 1 : -1;
+    int32_t cur = static_cast<int32_t>(group->activeTabIndex);
+    for (int32_t tries = 0; tries < n; ++tries) {
+        int32_t next = cur + step;
+        if (next < 0 || next >= n) {
+            if (!group->wrapNavigation) {
+                return Result<uint32_t>::Success(group->activeTabIndex);
+            }
+            next = (next + n) % n;
+        }
+        cur = next;
+        if (group->tabs.Data()[static_cast<size_t>(cur)].enabled) {
+            const Result<void> sel = SelectTab(windowId, groupId, static_cast<uint32_t>(cur), restoreFocus);
+            if (sel.IsErr()) {
+                return Result<uint32_t>::Failure(sel.GetError());
+            }
+            return Result<uint32_t>::Success(static_cast<uint32_t>(cur));
+        }
+    }
+    return Result<uint32_t>::Success(group->activeTabIndex);
+}
+
+Result<void> UiWindowStack::SetTabEnabled(StringView windowId, StringView groupId, StringView tabId,
+                                          bool enabled) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    TabGroupInternal* group = m_impl->FindTabGroup(windowId, groupId);
+    if (group == nullptr) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 2));
+    }
+    int32_t targetIdx = -1;
+    uint32_t enabledCount = 0u;
+    for (size_t i = 0u; i < group->tabs.Size(); ++i) {
+        if (group->tabs.Data()[i].enabled) {
+            ++enabledCount;
+        }
+        if (group->tabs.Data()[i].tabId.Equals(tabId)) {
+            targetIdx = static_cast<int32_t>(i);
+        }
+    }
+    if (targetIdx < 0) {
+        return Result<void>::Failure(MakeStackError(ErrorCode::NotFound, "tabId not found", 3));
+    }
+    TabEntryInternal& tab = group->tabs.Data()[static_cast<size_t>(targetIdx)];
+    if (tab.enabled == enabled) {
+        return Result<void>::Success();
+    }
+    if (!enabled && enabledCount <= 1u) {
+        return Result<void>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "cannot disable the last enabled tab in group", 4));
+    }
+    tab.enabled = enabled;
+    const int32_t orderIdx = m_impl->FindOrderIndexById(windowId);
+    if (orderIdx >= 0) {
+        WindowSlot* ws = m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]];
+        if (ws != nullptr && ws->document != nullptr && !tab.triggerElementId.IsEmpty()) {
+            if (Rml::Element* trig = FindElementByIdSafe(ws->document, tab.triggerElementId.View()); trig != nullptr) {
+                if (enabled) {
+                    trig->RemoveAttribute("disabled");
+                } else {
+                    trig->SetAttribute("disabled", Rml::String("true"));
+                }
+            }
+        }
+    }
+    if (!enabled && static_cast<uint32_t>(targetIdx) == group->activeTabIndex) {
+        for (size_t i = 0u; i < group->tabs.Size(); ++i) {
+            if (group->tabs.Data()[i].enabled) {
+                return SelectTab(windowId, groupId, static_cast<uint32_t>(i), true);
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<UiTabGroupState> UiWindowStack::GetTabGroupState(StringView windowId, StringView groupId) const noexcept {
+    if (!IsInitialized()) {
+        return Result<UiTabGroupState>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const TabGroupInternal* group = m_impl->FindTabGroupConst(windowId, groupId);
+    if (group == nullptr) {
+        return Result<UiTabGroupState>::Failure(MakeStackError(ErrorCode::NotFound, "tab group not found", 2));
+    }
+    UiTabGroupState st{};
+    st.windowId = group->windowId;
+    st.groupId = group->groupId;
+    st.tabCount = static_cast<uint32_t>(group->tabs.Size());
+    st.activeTabIndex = group->activeTabIndex;
+    if (group->activeTabIndex < group->tabs.Size()) {
+        const TabEntryInternal& active = group->tabs.Data()[group->activeTabIndex];
+        st.activeTabId = active.tabId;
+        st.activeSavedFocusElementId = active.savedFocusElementId;
+    }
+    return Result<UiTabGroupState>::Success(st);
+}
+
+// ---- Reusable Component Helper 3: Modal Confirm-Dialog Routing Guard ----
+
+Result<UiWindowHandle> UiWindowStack::PushConfirmDialog(const UiConfirmDialogDesc& desc) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiWindowHandle>::Failure(MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    if (desc.windowDesc.mode != UiWindowMode::Modal && desc.windowDesc.mode != UiWindowMode::Exclusive) {
+        return Result<UiWindowHandle>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "confirm dialog must use Modal or Exclusive mode", 2));
+    }
+    if (desc.confirmElementId.IsEmpty() || desc.confirmElementId.Size() >= 64u || desc.cancelElementId.IsEmpty() ||
+        desc.cancelElementId.Size() >= 64u || desc.confirmElementId == desc.cancelElementId) {
+        return Result<UiWindowHandle>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "confirmElementId and cancelElementId must be distinct non-empty IDs", 3));
+    }
+    if (!isfinite(desc.confirmArmDelaySeconds) || desc.confirmArmDelaySeconds < 0.0f) {
+        return Result<UiWindowHandle>::Failure(
+            MakeStackError(ErrorCode::InvalidArgument, "confirmArmDelaySeconds must be finite >= 0", 4));
+    }
+
+    ConfirmGuardRuntime* crt = m_impl->EnsureConfirmRuntime();
+    if (crt == nullptr) {
+        return Result<UiWindowHandle>::Failure(MakeStackError(ErrorCode::OutOfMemory, "ConfirmGuardRuntime OOM", 5));
+    }
+    if (crt->activeGuards.Size() >= kMaxConfirmGuards) {
+        return Result<UiWindowHandle>::Failure(MakeStackError(ErrorCode::OutOfCapacity, "max confirm guards reached", 6));
+    }
+    if (crt->activeGuards.Size() >= crt->activeGuards.Capacity()) {
+        const size_t nextCap = crt->activeGuards.Capacity() == 0u ? 4u : crt->activeGuards.Capacity() * 2u;
+        if (!crt->activeGuards.Reserve(nextCap > kMaxConfirmGuards ? kMaxConfirmGuards : nextCap)) {
+            return Result<UiWindowHandle>::Failure(MakeStackError(ErrorCode::OutOfMemory, "confirm guards OOM", 7));
+        }
+    }
+
+    UiWindowDesc winDesc = desc.windowDesc;
+    winDesc.handleBackAction = desc.allowBackToCancel;
+    winDesc.closeOnBackdropClick = desc.allowBackdropToCancel;
+
+    const Result<UiWindowHandle> pushRes = PushWindow(winDesc);
+    if (pushRes.IsErr()) {
+        return pushRes;
+    }
+
+    // Verify both confirm & cancel interactive elements exist in the pushed dialog; roll back cleanly if missing!
+    const int32_t orderIdx = m_impl->FindOrderIndexByHandle(pushRes.Value());
+    Rml::ElementDocument* doc = (orderIdx >= 0) ? m_impl->slotPtrs[m_impl->order[static_cast<uint32_t>(orderIdx)]]->document
+                                                : nullptr;
+    if (doc == nullptr || FindElementByIdSafe(doc, desc.confirmElementId) == nullptr ||
+        FindElementByIdSafe(doc, desc.cancelElementId) == nullptr) {
+        (void)CloseWindow(pushRes.Value());
+        return Result<UiWindowHandle>::Failure(
+            MakeStackError(ErrorCode::NotFound, "confirm or cancel element missing in confirm dialog DOM", 8));
+    }
+
+    ConfirmGuardEntry entry{};
+    entry.handle = pushRes.Value();
+    entry.windowId.Assign(winDesc.windowId);
+    entry.confirmElementId.Assign(desc.confirmElementId);
+    entry.cancelElementId.Assign(desc.cancelElementId);
+    entry.requestTag = desc.requestTag;
+    entry.remainingArmSeconds = desc.confirmArmDelaySeconds;
+    entry.allowCancelBeforeArmed = desc.allowCancelBeforeArmed;
+    entry.allowBackToCancel = desc.allowBackToCancel;
+    entry.allowBackdropToCancel = desc.allowBackdropToCancel;
+    entry.autoCloseOnDecision = desc.autoCloseOnDecision;
+    entry.result.windowId = entry.windowId;
+    entry.result.requestTag = desc.requestTag;
+    entry.result.outcome = UiConfirmOutcome::Pending;
+
+    (void)crt->activeGuards.TryPushBack(entry);
+    crt->lastResult = entry.result;
+    return pushRes;
+}
+
+bool UiWindowStack::IsConfirmDialogArmed(StringView windowId) const noexcept {
+    if (!IsInitialized()) {
+        return false;
+    }
+    const int32_t idx = m_impl->FindConfirmGuardIndex(windowId);
+    if (idx < 0) {
+        return false;
+    }
+    return m_impl->confirmRuntime->activeGuards.Data()[static_cast<size_t>(idx)].remainingArmSeconds <= 0.0f;
+}
+
+Result<UiConfirmDialogResult> UiWindowStack::GetConfirmDialogResult(StringView windowId) const noexcept {
+    if (!IsInitialized()) {
+        return Result<UiConfirmDialogResult>::Failure(
+            MakeStackError(ErrorCode::InvalidState, "UiWindowStack not initialized", 1));
+    }
+    const int32_t idx = m_impl->FindConfirmGuardIndex(windowId);
+    if (idx >= 0) {
+        return Result<UiConfirmDialogResult>::Success(
+            m_impl->confirmRuntime->activeGuards.Data()[static_cast<size_t>(idx)].result);
+    }
+    if (m_impl->confirmRuntime != nullptr && m_impl->confirmRuntime->lastResult.windowId.Equals(windowId)) {
+        return Result<UiConfirmDialogResult>::Success(m_impl->confirmRuntime->lastResult);
+    }
+    return Result<UiConfirmDialogResult>::Failure(MakeStackError(ErrorCode::NotFound, "confirm dialog not found", 2));
+}
+
+UiConfirmDialogResult UiWindowStack::GetLastConfirmDialogResult() const noexcept {
+    if (!IsInitialized() || m_impl->confirmRuntime == nullptr) {
+        return UiConfirmDialogResult{};
+    }
+    return m_impl->confirmRuntime->lastResult;
 }
 
 // ---- Per-window DOM inspection & mutation helpers ----
