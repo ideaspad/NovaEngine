@@ -198,7 +198,9 @@ uint32_t AnalyticBirthPagePool::ExpireAtStep(uint64_t currentStep) noexcept {
     for (size_t i = 0u; i < m_liveOrder.Size(); ++i) {
         const uint32_t slotIdx = m_liveOrder[i];
         AnalyticLogicalSlot& slot = m_slots[slotIdx];
-        if (!slot.occupied || currentStep >= slot.expiryStep) {
+        const bool exceededAgeBound =
+            (currentStep >= slot.birthStep) && ((currentStep - slot.birthStep) >= kAnalyticMaxLiveAgeSteps);
+        if (!slot.occupied || currentStep >= slot.expiryStep || exceededAgeBound) {
             if (slot.occupied) {
                 slot.occupied = false;
                 ++expiredCount;

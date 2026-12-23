@@ -19,12 +19,12 @@ struct ViewportParams
 struct AnalyticFrameUniforms
 {
     uint4 stepSeedEmitterLo;     // (completedStepLo, instanceSeedLo, instanceSeedHi, emitterIdLo)
-    uint4 emitterHiCurveRows;    // (emitterIdHi, velXCurveRow, velYCurveRow, alphaCurveRow)
+    uint4 emitterHiCurveRows;    // (emitterIdHi, velXRow|colorRRow<<16, velYRow|colorGRow<<16, alphaRow|colorBRow<<16)
     float4 motionParams;         // (stepSec, accelX, accelY, orbitAngularVel)
-    float4 affineRow0;           // sim-to-viewport affine row 0 (x, y, tx, 0)
-    float4 affineRow1;           // sim-to-viewport affine row 1 (x, y, ty, 0)
-    uint4 curveCountsHeight;     // (velXRecordCount, velYRecordCount, alphaRecordCount, curveTableHeight)
-    uint4 sizeCurveRowsCounts;   // (sizeMinCurveRow, sizeMaxCurveRow, sizeMinRecordCount, sizeMaxRecordCount)
+    float4 affineRow0;           // sim-to-viewport affine row 0 (x, y, tx, velocityStretchScale)
+    float4 affineRow1;           // sim-to-viewport affine row 1 (x, y, ty, stretchBaseLengthScale)
+    uint4 curveCountsHeight;     // (velXCnt|colorRGBCnts, velYCnt|angVelCnt|flags<<16, alphaCnt|flipbookColsRowsStart, height|flipFrames<<16)
+    uint4 sizeCurveRowsCounts;   // (sizeMinRow|angVelRow<<16, sizeMaxRow|flipFpsFixed8<<16, sizeMinCnt|stretchMaxFixed8<<8, sizeMaxCnt)
     float4 tintRGBA;             // linear output tint RGBA
 };
 
@@ -42,7 +42,16 @@ struct AnalyticVertexOutput
 };
 
 static const uint kCurveWidth = 256u;
+static const uint kRngChannelFlipbookStart = 17u;
 static const uint kRngChannelSizeWeightX = 34u;
+static const uint kRngChannelSizeWeightY = 35u;
+
+static const uint kAnalyticFeatureVelocityStretch = 1u << 0u;
+static const uint kAnalyticFeatureFlipbookLoop = 1u << 1u;
+static const uint kAnalyticFeatureFlipbookRandomStart = 1u << 2u;
+static const uint kAnalyticFeatureFlipbookUseFps = 1u << 3u;
+static const uint kAnalyticFeaturePremultiplyAlpha = 1u << 4u;
+static const uint kAnalyticFeatureSizeSeparateXY = 1u << 5u;
 
 uint AnalyticHashChannel(uint seedLo, uint seedHi, uint emitterIdLo, uint emitterIdHi,
                          uint birthSeqLo, uint birthSeqHi, uint channel)
@@ -118,6 +127,85 @@ float4 UnpackLinearRGBA8(uint packed)
     return float4(r, g, b, a);
 }
 
+float2 SampleOptionalAnalyticCurve(uint row, uint recordCount, uint tableHeight, float u, float defaultValue)
+{
+    if (recordCount == 0u)
+    {
+        return float2(defaultValue, 0.0);
+    }
+    return SampleAnalyticCurve(row, recordCount, tableHeight, u);
+}
+
+float2 ApplyFlipbookUv(
+    float2 localUv,
+    uint birthSeqLo,
+    uint birthSeqHi,
+    uint featureFlags,
+    float ageSec,
+    float normalizedAge)
+{
+    uint cols = (analyticParams.curveCountsHeight.z >> 8u) & 0xFFu;
+    uint rows = (analyticParams.curveCountsHeight.z >> 16u) & 0xFFu;
+    if (cols == 0u || rows == 0u || (cols == 1u && rows == 1u))
+    {
+        return localUv;
+    }
+
+    uint startFrame = (analyticParams.curveCountsHeight.z >> 24u) & 0xFFu;
+    uint reqFrames = (analyticParams.curveCountsHeight.w >> 16u) & 0xFFFFu;
+    uint fpsFixed8 = (analyticParams.sizeCurveRowsCounts.y >> 16u) & 0xFFFFu;
+
+    uint totalCells = cols * rows;
+    uint effStart = min(startFrame, totalCells - 1u);
+    uint maxAvail = totalCells - effStart;
+    uint effFrames = (reqFrames == 0u || reqFrames > maxAvail) ? maxAvail : reqFrames;
+    effFrames = max(effFrames, 1u);
+
+    uint rndOffset = 0u;
+    if ((featureFlags & kAnalyticFeatureFlipbookRandomStart) != 0u)
+    {
+        uint h = AnalyticHashChannel(
+            analyticParams.stepSeedEmitterLo.y,
+            analyticParams.stepSeedEmitterLo.z,
+            analyticParams.stepSeedEmitterLo.w,
+            analyticParams.emitterHiCurveRows.x,
+            birthSeqLo,
+            birthSeqHi,
+            kRngChannelFlipbookStart);
+        rndOffset = h % effFrames;
+    }
+
+    uint rawFrame = 0u;
+    if ((featureFlags & kAnalyticFeatureFlipbookUseFps) != 0u && fpsFixed8 > 0u)
+    {
+        float fps = float(fpsFixed8) * (1.0 / 256.0);
+        float rawF = floor(max(ageSec, 0.0) * fps);
+        rawFrame = (rawF > 0.0) ? uint(rawF) : 0u;
+    }
+    else
+    {
+        uint idx = uint(floor(clamp(normalizedAge, 0.0, 1.0) * float(effFrames)));
+        rawFrame = min(idx, effFrames - 1u);
+    }
+
+    uint combined = rndOffset + rawFrame;
+    uint localFrame = ((featureFlags & kAnalyticFeatureFlipbookLoop) != 0u)
+                          ? (combined % effFrames)
+                          : min(combined, effFrames - 1u);
+    uint cell = effStart + localFrame;
+    uint col = cell % cols;
+    uint row = cell / cols;
+
+    float2 clampedUv = clamp(localUv, float2(0.0, 0.0), float2(1.0, 1.0));
+    float invCols = 1.0 / float(cols);
+    float invRows = 1.0 / float(rows);
+    float uMin = float(col) * invCols;
+    float vMin = float(row) * invRows;
+    float uMax = float(col + 1u) * invCols;
+    float vMax = float(row + 1u) * invRows;
+    return float2(uMin + (uMax - uMin) * clampedUv.x, vMin + (vMax - vMin) * clampedUv.y);
+}
+
 AnalyticVertexOutput EvaluateAnalyticVertexCommon(
     float2 localPos,
     float4 vertexColor,
@@ -134,17 +222,44 @@ AnalyticVertexOutput EvaluateAnalyticVertexCommon(
     uint completedStepLo = analyticParams.stepSeedEmitterLo.x;
     uint stepDelta = completedStepLo - birthStepLo;
     float t = float(stepDelta) * analyticParams.motionParams.x;
-    float lifetime = max(lifeDepthOrbit.x, 1e-6);
-    float u = clamp(t / lifetime, 0.0, 1.0);
+    float lifetime = lifeDepthOrbit.x;
+    float u = (lifetime > 0.0) ? clamp(t / lifetime, 0.0, 1.0) : 0.0;
 
-    uint tableHeight = analyticParams.curveCountsHeight.w;
-    float2 velXSample = SampleAnalyticCurve(analyticParams.emitterHiCurveRows.y, analyticParams.curveCountsHeight.x, tableHeight, u);
-    float2 velYSample = SampleAnalyticCurve(analyticParams.emitterHiCurveRows.z, analyticParams.curveCountsHeight.y, tableHeight, u);
-    float2 alphaSample = SampleAnalyticCurve(analyticParams.emitterHiCurveRows.w, analyticParams.curveCountsHeight.z, tableHeight, u);
-    float2 sizeMinSample = SampleAnalyticCurve(analyticParams.sizeCurveRowsCounts.x, analyticParams.sizeCurveRowsCounts.z, tableHeight, u);
-    float2 sizeMaxSample = SampleAnalyticCurve(analyticParams.sizeCurveRowsCounts.y, analyticParams.sizeCurveRowsCounts.w, tableHeight, u);
+    // Unpack per-emitter curve slice rows, record counts, and feature flags from 128 B UBO.
+    uint velXRow = analyticParams.emitterHiCurveRows.y & 0xFFFFu;
+    uint colorRRow = (analyticParams.emitterHiCurveRows.y >> 16u) & 0xFFFFu;
+    uint velYRow = analyticParams.emitterHiCurveRows.z & 0xFFFFu;
+    uint colorGRow = (analyticParams.emitterHiCurveRows.z >> 16u) & 0xFFFFu;
+    uint alphaRow = analyticParams.emitterHiCurveRows.w & 0xFFFFu;
+    uint colorBRow = (analyticParams.emitterHiCurveRows.w >> 16u) & 0xFFFFu;
+    uint sizeMinRow = analyticParams.sizeCurveRowsCounts.x & 0xFFFFu;
+    uint angVelRow = (analyticParams.sizeCurveRowsCounts.x >> 16u) & 0xFFFFu;
+    uint sizeMaxRow = analyticParams.sizeCurveRowsCounts.y & 0xFFFFu;
 
-    float wSize = AnalyticRandom01(
+    uint velXCount = analyticParams.curveCountsHeight.x & 0xFFu;
+    uint colorRCount = (analyticParams.curveCountsHeight.x >> 8u) & 0xFFu;
+    uint colorGCount = (analyticParams.curveCountsHeight.x >> 16u) & 0xFFu;
+    uint colorBCount = (analyticParams.curveCountsHeight.x >> 24u) & 0xFFu;
+    uint velYCount = analyticParams.curveCountsHeight.y & 0xFFu;
+    uint angVelCount = (analyticParams.curveCountsHeight.y >> 8u) & 0xFFu;
+    uint featureFlags = (analyticParams.curveCountsHeight.y >> 16u) & 0xFFFFu;
+    uint alphaCount = analyticParams.curveCountsHeight.z & 0xFFu;
+    uint tableHeight = analyticParams.curveCountsHeight.w & 0xFFFFu;
+    uint sizeMinCount = analyticParams.sizeCurveRowsCounts.z & 0xFFu;
+    uint stretchMaxFixed8 = (analyticParams.sizeCurveRowsCounts.z >> 8u) & 0xFFFFu;
+    uint sizeMaxCount = analyticParams.sizeCurveRowsCounts.w & 0xFFu;
+
+    float2 velXSample = SampleOptionalAnalyticCurve(velXRow, velXCount, tableHeight, u, 0.0);
+    float2 velYSample = SampleOptionalAnalyticCurve(velYRow, velYCount, tableHeight, u, 0.0);
+    float2 alphaSample = SampleOptionalAnalyticCurve(alphaRow, alphaCount, tableHeight, u, 1.0);
+    float2 sizeMinSample = SampleOptionalAnalyticCurve(sizeMinRow, sizeMinCount, tableHeight, u, 1.0);
+    float2 sizeMaxSample = SampleOptionalAnalyticCurve(sizeMaxRow, sizeMaxCount, tableHeight, u, 1.0);
+    float2 colorRSample = SampleOptionalAnalyticCurve(colorRRow, colorRCount, tableHeight, u, 1.0);
+    float2 colorGSample = SampleOptionalAnalyticCurve(colorGRow, colorGCount, tableHeight, u, 1.0);
+    float2 colorBSample = SampleOptionalAnalyticCurve(colorBRow, colorBCount, tableHeight, u, 1.0);
+    float2 angVelSample = SampleOptionalAnalyticCurve(angVelRow, angVelCount, tableHeight, u, 0.0);
+
+    float wSizeX = AnalyticRandom01(
         analyticParams.stepSeedEmitterLo.y,
         analyticParams.stepSeedEmitterLo.z,
         analyticParams.stepSeedEmitterLo.w,
@@ -152,21 +267,63 @@ AnalyticVertexOutput EvaluateAnalyticVertexCommon(
         birthSeqLo,
         birthSeqHi,
         kRngChannelSizeWeightX);
-    float sizeMul = lerp(sizeMinSample.x, sizeMaxSample.x, wSize);
-    float2 effSize = sizeRot.xy * sizeMul;
+    float wSizeY = wSizeX;
+    if ((featureFlags & kAnalyticFeatureSizeSeparateXY) != 0u)
+    {
+        wSizeY = AnalyticRandom01(
+            analyticParams.stepSeedEmitterLo.y,
+            analyticParams.stepSeedEmitterLo.z,
+            analyticParams.stepSeedEmitterLo.w,
+            analyticParams.emitterHiCurveRows.x,
+            birthSeqLo,
+            birthSeqHi,
+            kRngChannelSizeWeightY);
+    }
+    float sizeMulX = sizeMinSample.x + (sizeMaxSample.x - sizeMinSample.x) * wSizeX;
+    float sizeMulY = sizeMinSample.x + (sizeMaxSample.x - sizeMinSample.x) * wSizeY;
+    float2 effSize = float2(sizeRot.x * sizeMulX, sizeRot.y * sizeMulY);
 
     float orbitRadius = lifeDepthOrbit.z;
-    float orbitPhase0 = lifeDepthOrbit.w;
-    float orbitPhase1 = orbitPhase0 + analyticParams.motionParams.w * t;
-    float2 orbitOffset = float2(cos(orbitPhase1) - cos(orbitPhase0), sin(orbitPhase1) - sin(orbitPhase0)) * orbitRadius;
+    float2 orbitOffset = float2(0.0, 0.0);
+    float2 orbitVel = float2(0.0, 0.0);
+    if (orbitRadius != 0.0)
+    {
+        float orbitPhase0 = lifeDepthOrbit.w;
+        float orbitPhase1 = orbitPhase0 + analyticParams.motionParams.w * t;
+        float s0 = sin(orbitPhase0);
+        float c0 = cos(orbitPhase0);
+        float s1 = sin(orbitPhase1);
+        float c1 = cos(orbitPhase1);
+        orbitOffset = float2(c1 - c0, s1 - s0) * orbitRadius;
+        orbitVel = float2(-s1, c1) * (orbitRadius * analyticParams.motionParams.w);
+    }
 
     float halfT2 = 0.5 * t * t;
     float2 accel = analyticParams.motionParams.yz;
     float2 center = posVel.xy + posVel.zw * t + accel * halfT2 + lifetime * float2(velXSample.y, velYSample.y) + orbitOffset;
+    float2 velocity = posVel.zw + accel * t + float2(velXSample.x, velYSample.x) + orbitVel;
 
-    float angle = sizeRot.z + sizeRot.w * t;
+    float angle = sizeRot.z + sizeRot.w * t + lifetime * angVelSample.y;
     float c = cos(angle);
     float s = sin(angle);
+    if ((featureFlags & kAnalyticFeatureVelocityStretch) != 0u)
+    {
+        float speed = sqrt(velocity.x * velocity.x + velocity.y * velocity.y);
+        float stretch = analyticParams.affineRow1.w + speed * analyticParams.affineRow0.w;
+        if (stretchMaxFixed8 > 0u)
+        {
+            float maxStretch = float(stretchMaxFixed8) * (1.0 / 256.0);
+            stretch = min(stretch, maxStretch);
+        }
+        stretch = max(stretch, 0.0);
+        effSize.x *= stretch;
+        if (speed > 1e-5)
+        {
+            c = velocity.x / speed;
+            s = velocity.y / speed;
+        }
+    }
+
     float2 scaled = localPos * effSize;
     float2 simPos = center + float2(scaled.x * c - scaled.y * s, scaled.x * s + scaled.y * c);
 
@@ -177,16 +334,25 @@ AnalyticVertexOutput EvaluateAnalyticVertexCommon(
     float3 vpPoint = float3(vpX, vpY, 1.0);
     float ndcX = dot(frameParams.viewport.xyz, vpPoint);
     float ndcY = dot(frameParams.viewportY.xyz, vpPoint);
-    float outV = select(frameParams.viewport.w > 0.5, 1.0 - uv.y, uv.y);
+
+    float2 steppedUv = ApplyFlipbookUv(uv, birthSeqLo, birthSeqHi, featureFlags, t, u);
+    float outV = select(frameParams.viewport.w > 0.5, 1.0 - steppedUv.y, steppedUv.y);
 
     float4 initColor = UnpackLinearRGBA8(initialColorRGBA);
     float4 finalColor = initColor * vertexColor * analyticParams.tintRGBA;
+    finalColor.r *= colorRSample.x;
+    finalColor.g *= colorGSample.x;
+    finalColor.b *= colorBSample.x;
     finalColor.a *= alphaSample.x;
+    if ((featureFlags & kAnalyticFeaturePremultiplyAlpha) != 0u)
+    {
+        finalColor.rgb *= finalColor.a;
+    }
 
     AnalyticVertexOutput o;
     o.clip = float4(ndcX, ndcY, clamp(lifeDepthOrbit.y, 0.0, 1.0), 1.0);
     o.color = finalColor;
-    o.uv = float2(uv.x, outV);
+    o.uv = float2(steppedUv.x, outV);
     o.simCenter = center;
     return o;
 }

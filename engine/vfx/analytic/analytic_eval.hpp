@@ -35,6 +35,17 @@ static_assert(AnalyticHashChannel(1u, 0u, 7u, 0u, 0u, 0u, 1u) == 0x937b451du);
     return static_cast<float>(h >> 8u) / 16777216.0f;
 }
 
+// Evaluated flipbook/atlas frame selection & UV sub-rect (bit-identical to particle_analytic_common.slang).
+struct AnalyticFlipbookEval {
+    bool active = false;
+    uint32_t frameIndex = 0u;
+    uint32_t cellIndex = 0u;
+    uint32_t col = 0u;
+    uint32_t row = 0u;
+    Vec2 uvMin{0.0f, 0.0f};
+    Vec2 uvMax{1.0f, 1.0f};
+};
+
 // Evaluated analytic particle state mirroring the Slang / GLSL ES 3.00 vertex shader.
 struct AnalyticEvaluatedParticle {
     uint32_t stepDelta = 0u;
@@ -45,9 +56,18 @@ struct AnalyticEvaluatedParticle {
     Vec2 velocity{0.0f, 0.0f};
     Vec2 effectiveSize{0.0f, 0.0f};
     float rotationRad = 0.0f;
+    float angularVelocity = 0.0f;
+    float axisCos = 1.0f;
+    float axisSin = 0.0f;
+    float stretchFactor = 1.0f;
+    bool velocityAligned = false;
     float alphaMultiplier = 1.0f;
+    float colorMultiplierRGB[3] = {1.0f, 1.0f, 1.0f};
     float sizeMultiplier = 1.0f;
+    float sizeMultiplierY = 1.0f;
     float sizeRandomWeight = 0.0f;
+    float sizeRandomWeightY = 0.0f;
+    AnalyticFlipbookEval flipbook{};
     float linearRGBA[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     uint32_t encodedRGBA8 = 0xFFFFFFFFu;
     float depth = 0.0f;
@@ -60,6 +80,14 @@ struct AnalyticEvaluatedVertex {
     float v = 0.0f;
     float linearRGBA[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 };
+
+// Evaluates flipbook/atlas frame index & clamped UV bounds identically to particle_analytic_common.slang.
+[[nodiscard]] AnalyticFlipbookEval EvaluateAnalyticFlipbook(const AnalyticBirthRecord& record,
+                                                            const AnalyticFrameUniforms& uniforms, float ageSec,
+                                                            float normalizedAge) noexcept;
+
+// Transforms a local [0, 1] UV coordinate into the evaluated flipbook frame cell.
+[[nodiscard]] Vec2 ApplyAnalyticFlipbookUv(const AnalyticFlipbookEval& fb, Vec2 localUv) noexcept;
 
 // Evaluates particle center, velocity, rotation, size, alpha, and color identically to the analytic VS.
 [[nodiscard]] AnalyticEvaluatedParticle EvaluateAnalyticParticle(

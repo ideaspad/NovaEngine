@@ -400,15 +400,22 @@ Result<void> AnalyticCurvePage::Initialize(AllocatorContext allocator, uint32_t 
     m_texels = std::move(texels);
     m_rowRecordCounts = std::move(counts);
     m_height = height;
+    m_allocatedRows = 0u;
     m_contentDigest = 0u;
     m_initialized = true;
 
-    // Default rows 0..4 to identity/neutral curves: velX=0, velY=0, alpha=1, sizeMin=1, sizeMax=1.
+    // Default rows 0..4 (and 5..8 when height >= 9) to identity/neutral curves.
     (void)SetConstantRow(kCurveRowVelX, 0.0f);
     (void)SetConstantRow(kCurveRowVelY, 0.0f);
     (void)SetConstantRow(kCurveRowAlpha, 1.0f);
     (void)SetConstantRow(kCurveRowSizeMin, 1.0f);
     (void)SetConstantRow(kCurveRowSizeMax, 1.0f);
+    if (m_height >= kAnalyticCurveSliceRowCount) {
+        (void)SetConstantRow(kCurveRowColorR, 1.0f);
+        (void)SetConstantRow(kCurveRowColorG, 1.0f);
+        (void)SetConstantRow(kCurveRowColorB, 1.0f);
+        (void)SetConstantRow(kCurveRowAngularVel, 0.0f);
+    }
     FinalizeDigest();
     return Result<void>::Success();
 }
@@ -417,6 +424,7 @@ void AnalyticCurvePage::Reset() noexcept {
     m_texels.Reset();
     m_rowRecordCounts.Reset();
     m_height = 0u;
+    m_allocatedRows = 0u;
     m_contentDigest = 0u;
     m_initialized = false;
 }
@@ -474,6 +482,210 @@ Result<void> AnalyticCurvePage::SetConstantRow(uint32_t row, float constantValue
     }
     const AnalyticCurveRowBakeResult baked = MakeConstantAnalyticCurveRow(constantValue);
     return SetRowRecords(row, Span<const AnalyticCurveRecord>(baked.records.Data(), baked.recordCount));
+}
+
+Result<AnalyticCurveSlice> AnalyticCurvePage::AllocateEmitterSlice(uint32_t requestedRows) noexcept {
+    if (!m_initialized) {
+        return Result<AnalyticCurveSlice>::Failure(
+            MakeCurveError(ErrorCode::InvalidState, "AnalyticCurvePage uninitialized", 1u));
+    }
+    if (requestedRows < kAnalyticCurveSliceRowCount) {
+        return Result<AnalyticCurveSlice>::Failure(MakeCurveError(
+            ErrorCode::InvalidArgument, "emitter curve slice requires at least 9 rows", requestedRows));
+    }
+    if (requestedRows > m_height || m_allocatedRows > m_height - requestedRows) {
+        return Result<AnalyticCurveSlice>::Failure(MakeCurveError(
+            ErrorCode::OutOfCapacity, "curve page capacity exceeded allocating emitter slice", m_allocatedRows));
+    }
+
+    const uint32_t base = m_allocatedRows;
+    const AnalyticCurveSlice slice = MakeAnalyticCurveSlice(base, requestedRows);
+
+    (void)SetConstantRow(slice.velXRow, 0.0f);
+    (void)SetConstantRow(slice.velYRow, 0.0f);
+    (void)SetConstantRow(slice.alphaRow, 1.0f);
+    (void)SetConstantRow(slice.sizeMinRow, 1.0f);
+    (void)SetConstantRow(slice.sizeMaxRow, 1.0f);
+    (void)SetConstantRow(slice.colorRRow, 1.0f);
+    (void)SetConstantRow(slice.colorGRow, 1.0f);
+    (void)SetConstantRow(slice.colorBRow, 1.0f);
+    (void)SetConstantRow(slice.angularVelRow, 0.0f);
+
+    m_allocatedRows += requestedRows;
+    return Result<AnalyticCurveSlice>::Success(slice);
+}
+
+Result<void> AnalyticCurvePage::BakeColorGradientSlice(AnalyticCurveSlice& slice,
+                                                       Span<const AnalyticColorGradientKey> keys,
+                                                       const AnalyticCurveBakeOptions& options) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidState, "AnalyticCurvePage uninitialized", 1u));
+    }
+    if (keys.IsEmpty() || keys.Size() > kAnalyticMaxCurveRecordsPerRow) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidArgument, "invalid color gradient key count",
+                                                    static_cast<uint32_t>(keys.Size())));
+    }
+    if (slice.colorRRow >= m_height || slice.colorGRow >= m_height || slice.colorBRow >= m_height ||
+        slice.alphaRow >= m_height) {
+        return Result<void>::Failure(
+            MakeCurveError(ErrorCode::InvalidArgument, "color gradient slice rows out of curve page range", slice.baseRow));
+    }
+
+    FixedArray<AnalyticCurveKey, kAnalyticMaxCurveRecordsPerRow> rKeys{};
+    FixedArray<AnalyticCurveKey, kAnalyticMaxCurveRecordsPerRow> gKeys{};
+    FixedArray<AnalyticCurveKey, kAnalyticMaxCurveRecordsPerRow> bKeys{};
+    FixedArray<AnalyticCurveKey, kAnalyticMaxCurveRecordsPerRow> aKeys{};
+    for (size_t i = 0u; i < keys.Size(); ++i) {
+        rKeys[i] = AnalyticCurveKey{keys[i].u, keys[i].r, keys[i].isStep};
+        gKeys[i] = AnalyticCurveKey{keys[i].u, keys[i].g, keys[i].isStep};
+        bKeys[i] = AnalyticCurveKey{keys[i].u, keys[i].b, keys[i].isStep};
+        aKeys[i] = AnalyticCurveKey{keys[i].u, keys[i].a, keys[i].isStep};
+    }
+
+    // Preflight bake all 4 channels before mutating the curve page so errors leave prior curves intact.
+    const auto rBaked = BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(rKeys.Data(), keys.Size()), options);
+    if (rBaked.IsErr()) return Result<void>::Failure(rBaked.GetError());
+    const auto gBaked = BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(gKeys.Data(), keys.Size()), options);
+    if (gBaked.IsErr()) return Result<void>::Failure(gBaked.GetError());
+    const auto bBaked = BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(bKeys.Data(), keys.Size()), options);
+    if (bBaked.IsErr()) return Result<void>::Failure(bBaked.GetError());
+    const auto aBaked = BakeAnalyticCurveRow(Span<const AnalyticCurveKey>(aKeys.Data(), keys.Size()), options);
+    if (aBaked.IsErr()) return Result<void>::Failure(aBaked.GetError());
+
+    const auto rSet = SetRowRecords(slice.colorRRow,
+                                    Span<const AnalyticCurveRecord>(rBaked.Value().records.Data(), rBaked.Value().recordCount));
+    if (rSet.IsErr()) return rSet;
+    const auto gSet = SetRowRecords(slice.colorGRow,
+                                    Span<const AnalyticCurveRecord>(gBaked.Value().records.Data(), gBaked.Value().recordCount));
+    if (gSet.IsErr()) return gSet;
+    const auto bSet = SetRowRecords(slice.colorBRow,
+                                    Span<const AnalyticCurveRecord>(bBaked.Value().records.Data(), bBaked.Value().recordCount));
+    if (bSet.IsErr()) return bSet;
+    const auto aSet = SetRowRecords(slice.alphaRow,
+                                    Span<const AnalyticCurveRecord>(aBaked.Value().records.Data(), aBaked.Value().recordCount));
+    if (aSet.IsErr()) return aSet;
+
+    slice.hasColorGradient = true;
+    return Result<void>::Success();
+}
+
+Result<void> AnalyticCurvePage::BakeColorOverLifeSlice(AnalyticCurveSlice& slice,
+                                                       const ColorOverLifeConfig& colorCurve,
+                                                       const AlphaOverLifeConfig& alphaCurve,
+                                                       const AnalyticCurveBakeOptions& options) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidState, "AnalyticCurvePage uninitialized", 1u));
+    }
+    if (colorCurve.keyCount > kMaxCurveKeys || alphaCurve.keyCount > kMaxCurveKeys) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidArgument, "curve keyCount exceeds kMaxCurveKeys", 2u));
+    }
+
+    if (colorCurve.keyCount > 0u) {
+        FixedArray<AnalyticColorGradientKey, kMaxCurveKeys> grad{};
+        const bool isStep = (colorCurve.interpMode == CurveInterpMode::Step);
+        for (uint32_t i = 0u; i < colorCurve.keyCount; ++i) {
+            const uint32_t rgba = colorCurve.keys[i].colorRGBA;
+            grad[i].u = colorCurve.keys[i].t;
+            grad[i].r = static_cast<float>(rgba & 0xFFu) / 255.0f;
+            grad[i].g = static_cast<float>((rgba >> 8u) & 0xFFu) / 255.0f;
+            grad[i].b = static_cast<float>((rgba >> 16u) & 0xFFu) / 255.0f;
+            grad[i].a = static_cast<float>((rgba >> 24u) & 0xFFu) / 255.0f;
+            grad[i].isStep = (i > 0u) && isStep;
+        }
+        const auto gradRes = BakeColorGradientSlice(
+            slice, Span<const AnalyticColorGradientKey>(grad.Data(), colorCurve.keyCount), options);
+        if (gradRes.IsErr()) {
+            return gradRes;
+        }
+    }
+
+    if (alphaCurve.keyCount > 0u) {
+        FixedArray<AnalyticCurveKey, kMaxCurveKeys> aKeys{};
+        const bool isStep = (alphaCurve.interpMode == CurveInterpMode::Step);
+        for (uint32_t i = 0u; i < alphaCurve.keyCount; ++i) {
+            aKeys[i] = AnalyticCurveKey{alphaCurve.keys[i].t, alphaCurve.keys[i].alpha, (i > 0u) && isStep};
+        }
+        const auto alphaRes =
+            BakeAndSetRow(slice.alphaRow, Span<const AnalyticCurveKey>(aKeys.Data(), alphaCurve.keyCount), options);
+        if (alphaRes.IsErr()) {
+            return alphaRes;
+        }
+    }
+    return Result<void>::Success();
+}
+
+Result<void> AnalyticCurvePage::BakeSizeOverLifeSlice(AnalyticCurveSlice& slice, Span<const AnalyticCurveKey> minKeys,
+                                                      Span<const AnalyticCurveKey> maxKeys,
+                                                      const AnalyticCurveBakeOptions& options) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidState, "AnalyticCurvePage uninitialized", 1u));
+    }
+    const auto minBaked = BakeAnalyticCurveRow(minKeys, options);
+    if (minBaked.IsErr()) return Result<void>::Failure(minBaked.GetError());
+    const auto maxBaked = BakeAnalyticCurveRow(maxKeys, options);
+    if (maxBaked.IsErr()) return Result<void>::Failure(maxBaked.GetError());
+
+    const auto rMin = SetRowRecords(
+        slice.sizeMinRow, Span<const AnalyticCurveRecord>(minBaked.Value().records.Data(), minBaked.Value().recordCount));
+    if (rMin.IsErr()) return rMin;
+    return SetRowRecords(
+        slice.sizeMaxRow, Span<const AnalyticCurveRecord>(maxBaked.Value().records.Data(), maxBaked.Value().recordCount));
+}
+
+Result<void> AnalyticCurvePage::BakeAngularVelocitySlice(AnalyticCurveSlice& slice, Span<const AnalyticCurveKey> keys,
+                                                         const AnalyticCurveBakeOptions& options) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidState, "AnalyticCurvePage uninitialized", 1u));
+    }
+    if (slice.angularVelRow >= m_height) {
+        return Result<void>::Failure(
+            MakeCurveError(ErrorCode::InvalidArgument, "angular velocity slice row out of curve page range", slice.angularVelRow));
+    }
+    const auto res = BakeAndSetRow(slice.angularVelRow, keys, options);
+    if (res.IsOk()) {
+        slice.hasAngularVelCurve = true;
+    }
+    return res;
+}
+
+Result<void> AnalyticCurvePage::BakeVelocityOverLifeSlice(AnalyticCurveSlice& slice,
+                                                          Span<const AnalyticCurveKey> velXKeys,
+                                                          Span<const AnalyticCurveKey> velYKeys,
+                                                          const AnalyticCurveBakeOptions& options) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeCurveError(ErrorCode::InvalidState, "AnalyticCurvePage uninitialized", 1u));
+    }
+    const auto xBaked = BakeAnalyticCurveRow(velXKeys, options);
+    if (xBaked.IsErr()) return Result<void>::Failure(xBaked.GetError());
+    const auto yBaked = BakeAnalyticCurveRow(velYKeys, options);
+    if (yBaked.IsErr()) return Result<void>::Failure(yBaked.GetError());
+
+    const auto rX = SetRowRecords(
+        slice.velXRow, Span<const AnalyticCurveRecord>(xBaked.Value().records.Data(), xBaked.Value().recordCount));
+    if (rX.IsErr()) return rX;
+    return SetRowRecords(
+        slice.velYRow, Span<const AnalyticCurveRecord>(yBaked.Value().records.Data(), yBaked.Value().recordCount));
+}
+
+void AnalyticCurvePage::ApplyCurveSliceToUniforms(const AnalyticCurveSlice& slice,
+                                                  AnalyticFrameUniforms& uniforms) const noexcept {
+    SetAnalyticBaseCurveRows(uniforms, slice.velXRow, slice.velYRow, slice.alphaRow, slice.sizeMinRow, slice.sizeMaxRow);
+    SetAnalyticBaseRecordCounts(uniforms, RecordCount(slice.velXRow), RecordCount(slice.velYRow),
+                                RecordCount(slice.alphaRow), RecordCount(slice.sizeMinRow),
+                                RecordCount(slice.sizeMaxRow), m_height);
+    if (slice.hasColorGradient && slice.colorRRow < m_height && slice.colorGRow < m_height &&
+        slice.colorBRow < m_height) {
+        SetAnalyticColorCurveUniforms(uniforms, slice.colorRRow, slice.colorGRow, slice.colorBRow,
+                                      RecordCount(slice.colorRRow), RecordCount(slice.colorGRow),
+                                      RecordCount(slice.colorBRow));
+    } else {
+        SetAnalyticColorCurveUniforms(uniforms, 0u, 0u, 0u, 0u, 0u, 0u);
+    }
+    if (slice.hasAngularVelCurve && slice.angularVelRow < m_height) {
+        SetAnalyticAngularVelCurveUniforms(uniforms, slice.angularVelRow, RecordCount(slice.angularVelRow));
+    } else {
+        SetAnalyticAngularVelCurveUniforms(uniforms, 0u, 0u);
+    }
 }
 
 void AnalyticCurvePage::FinalizeDigest() noexcept {

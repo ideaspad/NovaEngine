@@ -83,6 +83,33 @@ public:
                                              const AnalyticCurveBakeOptions& options = {}) noexcept;
     [[nodiscard]] Result<void> SetConstantRow(uint32_t row, float constantValue) noexcept;
 
+    // Allocates a disjoint per-emitter row slice [baseRow, baseRow + requestedRows) in this curve page
+    // and initializes canonical slice rows to neutral defaults (vel=0, alpha=1, size=1, colorRGB=1, angVel=0).
+    [[nodiscard]] Result<AnalyticCurveSlice> AllocateEmitterSlice(
+        uint32_t requestedRows = kAnalyticCurveSliceRowCount) noexcept;
+
+    // Atomically bakes color/alpha gradient, size-over-life, angular velocity, or velocity curves into an
+    // allocated emitter slice (preflights all rows before mutating page storage).
+    [[nodiscard]] Result<void> BakeColorGradientSlice(AnalyticCurveSlice& slice,
+                                                      Span<const AnalyticColorGradientKey> keys,
+                                                      const AnalyticCurveBakeOptions& options = {}) noexcept;
+    [[nodiscard]] Result<void> BakeColorOverLifeSlice(AnalyticCurveSlice& slice,
+                                                      const ColorOverLifeConfig& colorCurve,
+                                                      const AlphaOverLifeConfig& alphaCurve,
+                                                      const AnalyticCurveBakeOptions& options = {}) noexcept;
+    [[nodiscard]] Result<void> BakeSizeOverLifeSlice(AnalyticCurveSlice& slice, Span<const AnalyticCurveKey> minKeys,
+                                                     Span<const AnalyticCurveKey> maxKeys,
+                                                     const AnalyticCurveBakeOptions& options = {}) noexcept;
+    [[nodiscard]] Result<void> BakeAngularVelocitySlice(AnalyticCurveSlice& slice, Span<const AnalyticCurveKey> keys,
+                                                        const AnalyticCurveBakeOptions& options = {}) noexcept;
+    [[nodiscard]] Result<void> BakeVelocityOverLifeSlice(AnalyticCurveSlice& slice,
+                                                         Span<const AnalyticCurveKey> velXKeys,
+                                                         Span<const AnalyticCurveKey> velYKeys,
+                                                         const AnalyticCurveBakeOptions& options = {}) noexcept;
+
+    // Packs an emitter's curve slice row indices and record counts into the 128-byte AnalyticFrameUniforms.
+    void ApplyCurveSliceToUniforms(const AnalyticCurveSlice& slice, AnalyticFrameUniforms& uniforms) const noexcept;
+
     // Finalizes content digest (FNV-1a 64-bit over canonical IEEE-754 float bits) for cache reuse.
     void FinalizeDigest() noexcept;
 
@@ -97,6 +124,10 @@ public:
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] uint32_t Width() const noexcept { return kAnalyticCurveTableWidth; }
     [[nodiscard]] uint32_t Height() const noexcept { return m_height; }
+    [[nodiscard]] uint32_t AllocatedRows() const noexcept { return m_allocatedRows; }
+    [[nodiscard]] uint32_t RemainingRows() const noexcept {
+        return m_height >= m_allocatedRows ? (m_height - m_allocatedRows) : 0u;
+    }
     [[nodiscard]] uint32_t RecordCount(uint32_t row) const noexcept {
         return row < m_rowRecordCounts.Size() ? m_rowRecordCounts[row] : 0u;
     }
@@ -112,6 +143,7 @@ private:
     Array<float> m_texels;
     Array<uint32_t> m_rowRecordCounts;
     uint32_t m_height = 0u;
+    uint32_t m_allocatedRows = 0u;
     uint64_t m_contentDigest = 0u;
     bool m_initialized = false;
 };

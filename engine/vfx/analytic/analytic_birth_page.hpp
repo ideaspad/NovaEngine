@@ -193,6 +193,9 @@ public:
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] uint32_t MaxParticles() const noexcept { return m_maxParticles; }
     [[nodiscard]] uint32_t AliveCount() const noexcept { return static_cast<uint32_t>(m_liveOrder.Size()); }
+    [[nodiscard]] uint32_t FreeSlotCount() const noexcept {
+        return m_maxParticles >= AliveCount() ? (m_maxParticles - AliveCount()) : 0u;
+    }
     [[nodiscard]] Span<const uint32_t> LiveSlotsInBirthOrder() const noexcept { return m_liveOrder.AsSpan(); }
     [[nodiscard]] Span<const AnalyticLogicalSlot> LogicalSlots() const noexcept { return m_slots.AsSpan(); }
     [[nodiscard]] const AnalyticPhysicalPage* TryGetPage(uint32_t pageIndex) const noexcept {

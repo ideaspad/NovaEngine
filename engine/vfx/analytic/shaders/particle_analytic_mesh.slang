@@ -1,4 +1,6 @@
-// P17 Analytic GPU Particle Shared Static Mesh Shader (shared Vertex2D mesh in slot 0 + 64 B birth stream in slot 1).
+// P17/C18 Analytic GPU Particle Shared Static Mesh Shader (shared Vertex2D mesh in slot 0 + 64 B birth stream in slot 1).
+// Supports per-emitter curve slices (color/alpha gradient, size, angular velocity), velocity-aligned stretch
+// alignment, and flipbook/atlas UV stepping bit-consistently with engine/vfx/analytic/analytic_eval.cpp.
 #include "particle_analytic_common.slang"
 
 AnalyticVertexOutput vertexMain(

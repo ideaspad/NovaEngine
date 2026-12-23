@@ -27,13 +27,21 @@ inline constexpr uint32_t kAnalyticCurveTableWidth = 256u;
 inline constexpr uint32_t kAnalyticCurveDefaultHeight = 8u;
 inline constexpr uint32_t kAnalyticMaxCurveRecordsPerRow = 64u;
 inline constexpr uint32_t kAnalyticCurveRowBytes = kAnalyticCurveTableWidth * sizeof(float);
+inline constexpr uint32_t kAnalyticMaxCurveTableHeight = 4096u;
+inline constexpr uint32_t kAnalyticMaxBatchEmitters = 16u;
 
 // Canonical curve row assignments in the R32Float analytic curve page (particle-analytic.md §3.1).
+// Multi-emitter batches allocate disjoint slices of kAnalyticCurveSliceRowCount rows per emitter.
 inline constexpr uint32_t kCurveRowVelX = 0u;
 inline constexpr uint32_t kCurveRowVelY = 1u;
 inline constexpr uint32_t kCurveRowAlpha = 2u;
 inline constexpr uint32_t kCurveRowSizeMin = 3u;
 inline constexpr uint32_t kCurveRowSizeMax = 4u;
+inline constexpr uint32_t kCurveRowColorR = 5u;
+inline constexpr uint32_t kCurveRowColorG = 6u;
+inline constexpr uint32_t kCurveRowColorB = 7u;
+inline constexpr uint32_t kCurveRowAngularVel = 8u;
+inline constexpr uint32_t kAnalyticCurveSliceRowCount = 9u;
 
 // Deterministic RNG channel indices (docs/architecture/presentation/vfx.md §4.2).
 inline constexpr uint32_t kRngChannelLifetime = 1u;
@@ -52,11 +60,100 @@ inline constexpr uint32_t kRngChannelInitColorR = 13u;
 inline constexpr uint32_t kRngChannelInitColorG = 14u;
 inline constexpr uint32_t kRngChannelInitColorB = 15u;
 inline constexpr uint32_t kRngChannelInitColorA = 16u;
+inline constexpr uint32_t kRngChannelFlipbookStart = 17u;
 inline constexpr uint32_t kRngChannelVelCurveWeightX = 32u;
 inline constexpr uint32_t kRngChannelVelCurveWeightY = 33u;
 inline constexpr uint32_t kRngChannelSizeCurveWeightX = 34u;
 inline constexpr uint32_t kRngChannelSizeCurveWeightY = 35u;
 inline constexpr uint32_t kRngChannelAngularVelCurveWeight = 36u;
+
+// Feature flags packed into the upper 16 bits of AnalyticFrameUniforms::velYRecordCount.
+enum AnalyticFeatureFlags : uint16_t {
+    AnalyticFeature_None = 0u,
+    AnalyticFeature_VelocityStretch = 1u << 0u,
+    AnalyticFeature_FlipbookLoop = 1u << 1u,
+    AnalyticFeature_FlipbookRandomStart = 1u << 2u,
+    AnalyticFeature_FlipbookUseFps = 1u << 3u,
+    AnalyticFeature_PremultiplyAlpha = 1u << 4u,
+    AnalyticFeature_SizeSeparateXY = 1u << 5u,
+};
+
+// Explicit stateful-module classification mask for strict analytic eligibility enforcement.
+// Any bit set here requires stateful per-step integration or history and MUST be rejected from Analytic.
+enum AnalyticStatefulModuleFlags : uint32_t {
+    AnalyticStateful_None = 0u,
+    AnalyticStateful_SpeedLimit = 1u << 0u,
+    AnalyticStateful_DynamicForces = 1u << 1u,
+    AnalyticStateful_NoiseCurl = 1u << 2u,
+    AnalyticStateful_Collision = 1u << 3u,
+    AnalyticStateful_DeathCascade = 1u << 4u,
+    AnalyticStateful_TrailHistory = 1u << 5u,
+    AnalyticStateful_Drag = 1u << 6u,
+    AnalyticStateful_CustomFeedback = 1u << 7u,
+};
+
+// Per-emitter slice inside a shared AnalyticCurvePage.
+struct AnalyticCurveSlice {
+    uint32_t baseRow = 0u;
+    uint32_t rowCount = kAnalyticCurveSliceRowCount;
+    uint32_t velXRow = kCurveRowVelX;
+    uint32_t velYRow = kCurveRowVelY;
+    uint32_t alphaRow = kCurveRowAlpha;
+    uint32_t sizeMinRow = kCurveRowSizeMin;
+    uint32_t sizeMaxRow = kCurveRowSizeMax;
+    uint32_t colorRRow = kCurveRowColorR;
+    uint32_t colorGRow = kCurveRowColorG;
+    uint32_t colorBRow = kCurveRowColorB;
+    uint32_t angularVelRow = kCurveRowAngularVel;
+    bool hasColorGradient = false;
+    bool hasAngularVelCurve = false;
+};
+
+[[nodiscard]] constexpr AnalyticCurveSlice MakeAnalyticCurveSlice(uint32_t baseRow,
+                                                                  uint32_t rowCount = kAnalyticCurveSliceRowCount) noexcept {
+    AnalyticCurveSlice slice{};
+    slice.baseRow = baseRow;
+    slice.rowCount = rowCount;
+    slice.velXRow = baseRow + kCurveRowVelX;
+    slice.velYRow = baseRow + kCurveRowVelY;
+    slice.alphaRow = baseRow + kCurveRowAlpha;
+    slice.sizeMinRow = baseRow + kCurveRowSizeMin;
+    slice.sizeMaxRow = baseRow + kCurveRowSizeMax;
+    slice.colorRRow = baseRow + kCurveRowColorR;
+    slice.colorGRow = baseRow + kCurveRowColorG;
+    slice.colorBRow = baseRow + kCurveRowColorB;
+    slice.angularVelRow = baseRow + kCurveRowAngularVel;
+    return slice;
+}
+
+// Velocity-aligned stretch billboard configuration (analytic closed-form velocity elongation).
+struct AnalyticStretchConfig {
+    bool enabled = false;
+    float lengthScale = 1.0f;   // Base length multiplier along velocity axis (>= 0)
+    float velocityScale = 0.0f; // Extra length multiplier per unit speed (>= 0)
+    float maxStretch = 0.0f;    // Optional upper cap on total stretch factor (0 = unclamped, <= 255.99)
+};
+
+// Flipbook / texture atlas frame-over-life UV stepping configuration.
+struct AnalyticFlipbookConfig {
+    uint16_t columns = 1u;          // Atlas columns (1..255)
+    uint16_t rows = 1u;             // Atlas rows (1..255)
+    uint16_t frameCount = 1u;       // Active animation frames (1..columns*rows)
+    uint16_t startFrame = 0u;       // First cell index in atlas (0..columns*rows - 1, <= 255)
+    float fps = 0.0f;               // 0 = normalized age over life; >0 = floor(ageSec * fps) (<= 255.99)
+    bool loop = true;               // Wrap frame index when fps/randomStart exceeds frameCount
+    bool randomStartFrame = false;  // Deterministic per-particle start offset via RNG channel 17
+};
+
+// Linear RGBA gradient key for analytic color-over-life curve baking.
+struct AnalyticColorGradientKey {
+    float u = 0.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    float a = 1.0f;
+    bool isStep = false;
+};
 
 // 64-byte analytic birth record bound at vertex slot 1 with per-instance step rate 1.
 // Locations 3..9 map directly to the Slang / GLSL ES 3.00 analytic vertex shader
@@ -201,11 +298,180 @@ inline void SetAffineFromMat3(AnalyticFrameUniforms& uniforms, const Mat3& m) no
     uniforms.affineRow0[0] = m.m[0][0];
     uniforms.affineRow0[1] = m.m[0][1];
     uniforms.affineRow0[2] = m.m[0][2];
-    uniforms.affineRow0[3] = 0.0f;
     uniforms.affineRow1[0] = m.m[1][0];
     uniforms.affineRow1[1] = m.m[1][1];
     uniforms.affineRow1[2] = m.m[1][2];
-    uniforms.affineRow1[3] = 0.0f;
+}
+
+// ============================================================================
+// 128-Byte AnalyticFrameUniforms Bit-Packing Helpers (Zero ABI Growth)
+//
+// Backward-compatible with P17: when upper bits are 0, behavior matches legacy
+// single-emitter Analytic GPU evaluation with zero extra curve fetches.
+//   velXCurveRow       : [0..15] velXRow        | [16..31] colorRRow
+//   velYCurveRow       : [0..15] velYRow        | [16..31] colorGRow
+//   alphaCurveRow      : [0..15] alphaRow       | [16..31] colorBRow
+//   sizeMinCurveRow    : [0..15] sizeMinRow     | [16..31] angularVelRow
+//   sizeMaxCurveRow    : [0..15] sizeMaxRow     | [16..31] flipbookFpsFixed8 (fps * 256)
+//   velXRecordCount    : [0..7] velXCnt | [8..15] colorRCnt | [16..23] colorGCnt | [24..31] colorBCnt
+//   velYRecordCount    : [0..7] velYCnt | [8..15] angVelCnt | [16..31] featureFlags
+//   alphaRecordCount   : [0..7] alphaCnt | [8..15] flipCols | [16..23] flipRows | [24..31] flipStart
+//   curveTableHeight   : [0..15] tableHeight    | [16..31] flipFrameCount
+//   sizeMinRecordCount : [0..7] sizeMinCnt      | [8..23] stretchMaxFixed8 (maxStretch * 256)
+//   sizeMaxRecordCount : [0..7] sizeMaxCnt
+//   affineRow0[3]      : velocityStretchScale (float)
+//   affineRow1[3]      : stretchBaseLengthScale (float)
+// ============================================================================
+
+[[nodiscard]] constexpr uint32_t PackAnalyticU16Pair(uint32_t lo, uint32_t hi) noexcept {
+    return (lo & 0xFFFFu) | ((hi & 0xFFFFu) << 16u);
+}
+
+[[nodiscard]] constexpr uint32_t UnpackAnalyticLo16(uint32_t v) noexcept { return v & 0xFFFFu; }
+[[nodiscard]] constexpr uint32_t UnpackAnalyticHi16(uint32_t v) noexcept { return (v >> 16u) & 0xFFFFu; }
+
+[[nodiscard]] constexpr uint16_t EncodeAnalyticFixed8(float v) noexcept {
+    if (!(v > 0.0f)) {
+        return 0u;
+    }
+    const float scaled = v * 256.0f + 0.5f;
+    if (scaled >= 65535.0f) {
+        return 65535u;
+    }
+    return static_cast<uint16_t>(scaled);
+}
+
+[[nodiscard]] constexpr float DecodeAnalyticFixed8(uint32_t fixed8) noexcept {
+    return static_cast<float>(fixed8 & 0xFFFFu) * (1.0f / 256.0f);
+}
+
+[[nodiscard]] constexpr uint16_t GetAnalyticFeatureFlags(const AnalyticFrameUniforms& u) noexcept {
+    return static_cast<uint16_t>((u.velYRecordCount >> 16u) & 0xFFFFu);
+}
+
+inline void SetAnalyticFeatureFlags(AnalyticFrameUniforms& u, uint16_t flags) noexcept {
+    u.velYRecordCount = (u.velYRecordCount & 0x0000FFFFu) | (static_cast<uint32_t>(flags) << 16u);
+}
+
+inline void EnableAnalyticFeatureFlags(AnalyticFrameUniforms& u, uint16_t flags) noexcept {
+    SetAnalyticFeatureFlags(u, static_cast<uint16_t>(GetAnalyticFeatureFlags(u) | flags));
+}
+
+inline void SetAnalyticBaseCurveRows(AnalyticFrameUniforms& u, uint32_t velXRow, uint32_t velYRow, uint32_t alphaRow,
+                                     uint32_t sizeMinRow, uint32_t sizeMaxRow) noexcept {
+    u.velXCurveRow = (u.velXCurveRow & 0xFFFF0000u) | (velXRow & 0xFFFFu);
+    u.velYCurveRow = (u.velYCurveRow & 0xFFFF0000u) | (velYRow & 0xFFFFu);
+    u.alphaCurveRow = (u.alphaCurveRow & 0xFFFF0000u) | (alphaRow & 0xFFFFu);
+    u.sizeMinCurveRow = (u.sizeMinCurveRow & 0xFFFF0000u) | (sizeMinRow & 0xFFFFu);
+    u.sizeMaxCurveRow = (u.sizeMaxCurveRow & 0xFFFF0000u) | (sizeMaxRow & 0xFFFFu);
+}
+
+inline void SetAnalyticBaseRecordCounts(AnalyticFrameUniforms& u, uint32_t velXCnt, uint32_t velYCnt, uint32_t alphaCnt,
+                                        uint32_t sizeMinCnt, uint32_t sizeMaxCnt, uint32_t tableHeight) noexcept {
+    u.velXRecordCount = (u.velXRecordCount & 0xFFFFFF00u) | (velXCnt & 0xFFu);
+    u.velYRecordCount = (u.velYRecordCount & 0xFFFFFF00u) | (velYCnt & 0xFFu);
+    u.alphaRecordCount = (u.alphaRecordCount & 0xFFFFFF00u) | (alphaCnt & 0xFFu);
+    u.sizeMinRecordCount = (u.sizeMinRecordCount & 0xFFFFFF00u) | (sizeMinCnt & 0xFFu);
+    u.sizeMaxRecordCount = (u.sizeMaxRecordCount & 0xFFFFFF00u) | (sizeMaxCnt & 0xFFu);
+    u.curveTableHeight = (u.curveTableHeight & 0xFFFF0000u) | (tableHeight & 0xFFFFu);
+}
+
+inline void SetAnalyticColorCurveUniforms(AnalyticFrameUniforms& u, uint32_t colorRRow, uint32_t colorGRow,
+                                          uint32_t colorBRow, uint32_t colorRCnt, uint32_t colorGCnt,
+                                          uint32_t colorBCnt) noexcept {
+    u.velXCurveRow = (u.velXCurveRow & 0x0000FFFFu) | ((colorRRow & 0xFFFFu) << 16u);
+    u.velYCurveRow = (u.velYCurveRow & 0x0000FFFFu) | ((colorGRow & 0xFFFFu) << 16u);
+    u.alphaCurveRow = (u.alphaCurveRow & 0x0000FFFFu) | ((colorBRow & 0xFFFFu) << 16u);
+    u.velXRecordCount = (u.velXRecordCount & 0x000000FFu) | ((colorRCnt & 0xFFu) << 8u) |
+                        ((colorGCnt & 0xFFu) << 16u) | ((colorBCnt & 0xFFu) << 24u);
+}
+
+inline void SetAnalyticAngularVelCurveUniforms(AnalyticFrameUniforms& u, uint32_t angularVelRow,
+                                               uint32_t angularVelCnt) noexcept {
+    u.sizeMinCurveRow = (u.sizeMinCurveRow & 0x0000FFFFu) | ((angularVelRow & 0xFFFFu) << 16u);
+    u.velYRecordCount = (u.velYRecordCount & 0xFFFF00FFu) | ((angularVelCnt & 0xFFu) << 8u);
+}
+
+inline void SetAnalyticStretchUniforms(AnalyticFrameUniforms& u, const AnalyticStretchConfig& stretch) noexcept {
+    uint16_t flags = static_cast<uint16_t>(GetAnalyticFeatureFlags(u) & ~AnalyticFeature_VelocityStretch);
+    if (stretch.enabled) {
+        flags = static_cast<uint16_t>(flags | AnalyticFeature_VelocityStretch);
+        u.affineRow0[3] = stretch.velocityScale;
+        u.affineRow1[3] = stretch.lengthScale;
+        const uint32_t maxFixed = EncodeAnalyticFixed8(stretch.maxStretch);
+        u.sizeMinRecordCount = (u.sizeMinRecordCount & 0xFF0000FFu) | ((maxFixed & 0xFFFFu) << 8u);
+    } else {
+        u.affineRow0[3] = 0.0f;
+        u.affineRow1[3] = 0.0f;
+        u.sizeMinRecordCount = (u.sizeMinRecordCount & 0xFF0000FFu);
+    }
+    SetAnalyticFeatureFlags(u, flags);
+}
+
+inline void SetAnalyticFlipbookUniforms(AnalyticFrameUniforms& u, const AnalyticFlipbookConfig& fb) noexcept {
+    uint16_t flags = static_cast<uint16_t>(
+        GetAnalyticFeatureFlags(u) &
+        ~(AnalyticFeature_FlipbookLoop | AnalyticFeature_FlipbookRandomStart | AnalyticFeature_FlipbookUseFps));
+    const bool active = (fb.columns > 1u || fb.rows > 1u) && fb.columns > 0u && fb.rows > 0u;
+    if (active) {
+        const uint32_t cols = fb.columns <= 255u ? fb.columns : 255u;
+        const uint32_t rows = fb.rows <= 255u ? fb.rows : 255u;
+        const uint32_t totalCells = cols * rows;
+        const uint32_t start = fb.startFrame <= 255u ? fb.startFrame : 255u;
+        const uint32_t frames = (fb.frameCount == 0u || fb.frameCount > totalCells) ? totalCells : fb.frameCount;
+        u.alphaRecordCount = (u.alphaRecordCount & 0x000000FFu) | (cols << 8u) | (rows << 16u) | (start << 24u);
+        u.curveTableHeight = (u.curveTableHeight & 0x0000FFFFu) | ((frames & 0xFFFFu) << 16u);
+        const uint16_t fpsFixed = EncodeAnalyticFixed8(fb.fps);
+        u.sizeMaxCurveRow = (u.sizeMaxCurveRow & 0x0000FFFFu) | (static_cast<uint32_t>(fpsFixed) << 16u);
+        if (fb.loop) {
+            flags = static_cast<uint16_t>(flags | AnalyticFeature_FlipbookLoop);
+        }
+        if (fb.randomStartFrame) {
+            flags = static_cast<uint16_t>(flags | AnalyticFeature_FlipbookRandomStart);
+        }
+        if (fb.fps > 0.0f && fpsFixed > 0u) {
+            flags = static_cast<uint16_t>(flags | AnalyticFeature_FlipbookUseFps);
+        }
+    } else {
+        u.alphaRecordCount = (u.alphaRecordCount & 0x000000FFu);
+        u.curveTableHeight = (u.curveTableHeight & 0x0000FFFFu);
+        u.sizeMaxCurveRow = (u.sizeMaxCurveRow & 0x0000FFFFu);
+    }
+    SetAnalyticFeatureFlags(u, flags);
+}
+
+[[nodiscard]] inline bool ValidateAnalyticStretchConfig(const AnalyticStretchConfig& stretch) noexcept {
+    if (!stretch.enabled) {
+        return true;
+    }
+    if (!IsFiniteFloat(stretch.lengthScale) || !IsFiniteFloat(stretch.velocityScale) ||
+        !IsFiniteFloat(stretch.maxStretch)) {
+        return false;
+    }
+    if (stretch.lengthScale < 0.0f || stretch.velocityScale < 0.0f || stretch.maxStretch < 0.0f) {
+        return false;
+    }
+    if (stretch.maxStretch > 255.99f) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool ValidateAnalyticFlipbookConfig(const AnalyticFlipbookConfig& fb) noexcept {
+    if (fb.columns == 0u || fb.rows == 0u || fb.columns > 255u || fb.rows > 255u) {
+        return false;
+    }
+    const uint32_t totalCells = static_cast<uint32_t>(fb.columns) * static_cast<uint32_t>(fb.rows);
+    if (fb.frameCount == 0u || fb.frameCount > totalCells) {
+        return false;
+    }
+    if (fb.startFrame > 255u || fb.startFrame >= totalCells) {
+        return false;
+    }
+    if (!IsFiniteFloat(fb.fps) || fb.fps < 0.0f || fb.fps > 255.99f) {
+        return false;
+    }
+    return true;
 }
 
 // Dual-stream vertex layout spec: slot 0 = 20 B Vertex2D, slot 1 = 64 B AnalyticBirthRecord.
@@ -270,6 +536,19 @@ enum class AnalyticRejectReason : uint8_t {
     DeviceLost = 20u,
     InvalidGeometrySlice = 21u,
     NoEquivalentCpuFallback = 22u,
+    // C18 strict stateful-integration & analytic feature rejection codes:
+    StatefulSpeedLimit = 23u,
+    StatefulDynamicForces = 24u,
+    StatefulNoiseCurl = 25u,
+    StatefulCollision = 26u,
+    StatefulDeathCascade = 27u,
+    StatefulTrailHistory = 28u,
+    StatefulDrag = 29u,
+    StatefulCustomFeedback = 30u,
+    UnsupportedCurveApproximation = 31u,
+    FlipbookConfigInvalid = 32u,
+    StretchConfigInvalid = 33u,
+    EmitterSliceBudgetExceeded = 34u,
 };
 
 [[nodiscard]] inline const char* AnalyticRejectReasonName(AnalyticRejectReason reason) noexcept {
@@ -297,8 +576,213 @@ enum class AnalyticRejectReason : uint8_t {
         case AnalyticRejectReason::DeviceLost: return "DeviceLost";
         case AnalyticRejectReason::InvalidGeometrySlice: return "InvalidGeometrySlice";
         case AnalyticRejectReason::NoEquivalentCpuFallback: return "NoEquivalentCpuFallback";
+        case AnalyticRejectReason::StatefulSpeedLimit: return "StatefulSpeedLimit";
+        case AnalyticRejectReason::StatefulDynamicForces: return "StatefulDynamicForces";
+        case AnalyticRejectReason::StatefulNoiseCurl: return "StatefulNoiseCurl";
+        case AnalyticRejectReason::StatefulCollision: return "StatefulCollision";
+        case AnalyticRejectReason::StatefulDeathCascade: return "StatefulDeathCascade";
+        case AnalyticRejectReason::StatefulTrailHistory: return "StatefulTrailHistory";
+        case AnalyticRejectReason::StatefulDrag: return "StatefulDrag";
+        case AnalyticRejectReason::StatefulCustomFeedback: return "StatefulCustomFeedback";
+        case AnalyticRejectReason::UnsupportedCurveApproximation: return "UnsupportedCurveApproximation";
+        case AnalyticRejectReason::FlipbookConfigInvalid: return "FlipbookConfigInvalid";
+        case AnalyticRejectReason::StretchConfigInvalid: return "StretchConfigInvalid";
+        case AnalyticRejectReason::EmitterSliceBudgetExceeded: return "EmitterSliceBudgetExceeded";
     }
     return "Unknown";
+}
+
+// Recommended planner routing target when an emitter/group is excluded from Analytic GPU.
+enum class AnalyticFallbackTarget : uint8_t {
+    None = 0u,         // Eligible for Analytic GPU
+    ComputeOrCpu = 1u, // Stateful integration/history required -> route to Compute GPU or CPU
+    CpuOnly = 2u,      // GPU paths unavailable -> route to CPU if equivalent path exists
+    Invalid = 3u,      // Authoring/config invalid -> reject outright
+};
+
+// Complete module descriptor for deterministic Analytic GPU eligibility classification.
+struct AnalyticEligibilityDesc {
+    uint32_t emitterId = 0u;
+    uint32_t statefulModuleMask = AnalyticStateful_None;
+
+    // Explicit stateful module flags (merged deterministically into statefulModuleMask).
+    bool hasSpeedLimit = false;
+    bool hasDynamicForces = false;
+    bool hasNoiseCurl = false;
+    bool hasCollision = false;
+    bool hasDeathCascade = false;
+    bool hasTrailHistory = false;
+    bool hasDrag = false;
+    bool hasCustomFeedback = false;
+
+    // Analytic-compatible module parameters validated for bounds.
+    uint32_t maxLiveAgeSteps = 1024u;
+    bool usesColorGradientCurve = false;
+    bool usesSizeOverLifeCurve = false;
+    bool usesAngularVelCurve = false;
+    bool usesVelocityCurve = false;
+    bool usesVelocityStretch = false;
+    bool usesFlipbook = false;
+    AnalyticStretchConfig stretch{};
+    AnalyticFlipbookConfig flipbook{};
+    uint32_t requiredCurveRows = kAnalyticCurveSliceRowCount;
+};
+
+struct AnalyticEligibilityResult {
+    bool eligible = false;
+    AnalyticRejectReason firstRejectReason = AnalyticRejectReason::None;
+    uint32_t rejectedStatefulMask = AnalyticStateful_None;
+    uint32_t offendingEmitterId = 0u;
+    AnalyticFallbackTarget recommendedFallback = AnalyticFallbackTarget::None;
+    StringView reasonText{};
+};
+
+[[nodiscard]] inline AnalyticRejectReason FirstStatefulRejectReason(uint32_t statefulMask,
+                                                                    StringView& outText) noexcept {
+    if ((statefulMask & AnalyticStateful_SpeedLimit) != 0u) {
+        outText = StringView("speed limit module requires per-step stateful velocity integration");
+        return AnalyticRejectReason::StatefulSpeedLimit;
+    }
+    if ((statefulMask & AnalyticStateful_DynamicForces) != 0u) {
+        outText = StringView("dynamic force field requires stateful per-step integration");
+        return AnalyticRejectReason::StatefulDynamicForces;
+    }
+    if ((statefulMask & AnalyticStateful_NoiseCurl) != 0u) {
+        outText = StringView("curl noise turbulence requires stateful velocity/position integration");
+        return AnalyticRejectReason::StatefulNoiseCurl;
+    }
+    if ((statefulMask & AnalyticStateful_Collision) != 0u) {
+        outText = StringView("particle collision requires stateful bounce/kill feedback");
+        return AnalyticRejectReason::StatefulCollision;
+    }
+    if ((statefulMask & AnalyticStateful_DeathCascade) != 0u) {
+        outText = StringView("death cascade sub-emitter requires parent death event queue");
+        return AnalyticRejectReason::StatefulDeathCascade;
+    }
+    if ((statefulMask & AnalyticStateful_TrailHistory) != 0u) {
+        outText = StringView("trail/ribbon output requires per-particle motion history buffer");
+        return AnalyticRejectReason::StatefulTrailHistory;
+    }
+    if ((statefulMask & AnalyticStateful_Drag) != 0u) {
+        outText = StringView("velocity drag requires stateful semi-implicit integration");
+        return AnalyticRejectReason::StatefulDrag;
+    }
+    if ((statefulMask & AnalyticStateful_CustomFeedback) != 0u) {
+        outText = StringView("custom feedback module requires previous-step state");
+        return AnalyticRejectReason::StatefulCustomFeedback;
+    }
+    outText = StringView{};
+    return AnalyticRejectReason::None;
+}
+
+// Deterministic classifier for Analytic GPU eligibility (docs/vfx.md §4).
+// Rejects any stateful module with a specific reason code so the planner routes to Compute or CPU.
+[[nodiscard]] inline AnalyticEligibilityResult ClassifyAnalyticEligibility(
+    const AnalyticEligibilityDesc& desc) noexcept {
+    AnalyticEligibilityResult res{};
+    res.offendingEmitterId = desc.emitterId;
+
+    uint32_t mask = desc.statefulModuleMask;
+    if (desc.hasSpeedLimit) mask |= AnalyticStateful_SpeedLimit;
+    if (desc.hasDynamicForces) mask |= AnalyticStateful_DynamicForces;
+    if (desc.hasNoiseCurl) mask |= AnalyticStateful_NoiseCurl;
+    if (desc.hasCollision) mask |= AnalyticStateful_Collision;
+    if (desc.hasDeathCascade) mask |= AnalyticStateful_DeathCascade;
+    if (desc.hasTrailHistory) mask |= AnalyticStateful_TrailHistory;
+    if (desc.hasDrag) mask |= AnalyticStateful_Drag;
+    if (desc.hasCustomFeedback) mask |= AnalyticStateful_CustomFeedback;
+
+    res.rejectedStatefulMask = mask;
+    if (mask != AnalyticStateful_None) {
+        res.eligible = false;
+        res.firstRejectReason = FirstStatefulRejectReason(mask, res.reasonText);
+        res.recommendedFallback = AnalyticFallbackTarget::ComputeOrCpu;
+        return res;
+    }
+
+    if (desc.maxLiveAgeSteps == 0u || desc.maxLiveAgeSteps > kAnalyticMaxLiveAgeSteps) {
+        res.eligible = false;
+        res.firstRejectReason = AnalyticRejectReason::LiveAgeExceeds24BitBound;
+        res.recommendedFallback = AnalyticFallbackTarget::ComputeOrCpu;
+        res.reasonText = StringView("particle live age exceeds 2^24 step precision bound");
+        return res;
+    }
+
+    if (desc.usesVelocityStretch && !ValidateAnalyticStretchConfig(desc.stretch)) {
+        res.eligible = false;
+        res.firstRejectReason = AnalyticRejectReason::StretchConfigInvalid;
+        res.recommendedFallback = AnalyticFallbackTarget::Invalid;
+        res.reasonText = StringView("invalid velocity-aligned stretch billboard parameters");
+        return res;
+    }
+
+    if (desc.usesFlipbook && !ValidateAnalyticFlipbookConfig(desc.flipbook)) {
+        res.eligible = false;
+        res.firstRejectReason = AnalyticRejectReason::FlipbookConfigInvalid;
+        res.recommendedFallback = AnalyticFallbackTarget::Invalid;
+        res.reasonText = StringView("invalid flipbook/atlas frame stepping configuration");
+        return res;
+    }
+
+    if (desc.requiredCurveRows > kAnalyticMaxCurveTableHeight) {
+        res.eligible = false;
+        res.firstRejectReason = AnalyticRejectReason::EmitterSliceBudgetExceeded;
+        res.recommendedFallback = AnalyticFallbackTarget::ComputeOrCpu;
+        res.reasonText = StringView("required analytic curve rows exceed maximum curve table height");
+        return res;
+    }
+
+    res.eligible = true;
+    res.firstRejectReason = AnalyticRejectReason::None;
+    res.recommendedFallback = AnalyticFallbackTarget::None;
+    res.reasonText = StringView("eligible for Analytic GPU evaluation");
+    return res;
+}
+
+// Directly classifies a runtime EmitterDesc for Analytic GPU eligibility.
+[[nodiscard]] inline AnalyticEligibilityResult ClassifyEmitterDescForAnalytic(
+    const EmitterDesc& desc, uint32_t stepHz = 60u, uint32_t extraStatefulMask = AnalyticStateful_None) noexcept {
+    AnalyticEligibilityDesc ed{};
+    ed.emitterId = static_cast<uint32_t>(desc.emitterId & UINT64_C(0xFFFFFFFF));
+    ed.statefulModuleMask = extraStatefulMask;
+    ed.hasDeathCascade = (desc.deathSubEmitterKey != 0u);
+    ed.hasDrag = (desc.drag > 0.0f);
+    ed.hasTrailHistory = desc.ribbon.enabled;
+    for (uint32_t i = 0u; i < desc.outputCount && i < kMaxOutputsPerEmitter; ++i) {
+        if (desc.outputs[i].type == OutputType::CanvasTrail) {
+            ed.hasTrailHistory = true;
+        }
+    }
+
+    if (stepHz == 0u || !IsFiniteFloat(desc.lifetimeMax) || desc.lifetimeMax <= 0.0f) {
+        ed.maxLiveAgeSteps = kAnalyticMaxLiveAgeSteps + 1u;
+    } else {
+        const double steps = static_cast<double>(desc.lifetimeMax) * static_cast<double>(stepHz);
+        if (steps > static_cast<double>(kAnalyticMaxLiveAgeSteps)) {
+            ed.maxLiveAgeSteps = kAnalyticMaxLiveAgeSteps + 1u;
+        } else {
+            const uint32_t s = static_cast<uint32_t>(steps);
+            ed.maxLiveAgeSteps = (static_cast<double>(s) < steps) ? (s + 1u) : (s > 0u ? s : 1u);
+        }
+    }
+
+    ed.usesColorGradientCurve = (desc.colorOverLife.keyCount > 0u || desc.alphaOverLife.keyCount > 0u);
+    ed.usesSizeOverLifeCurve = (desc.sizeOverLife.keyCount > 0u);
+    const bool hasSubUv = (desc.subUv.columns > 1u || desc.subUv.rows > 1u || desc.subUv.frameCount > 1u ||
+                           desc.subUv.columns == 0u || desc.subUv.rows == 0u || desc.subUv.frameCount == 0u);
+    if (hasSubUv) {
+        ed.usesFlipbook = true;
+        ed.flipbook.columns =
+            desc.subUv.columns <= 0xFFFFu ? static_cast<uint16_t>(desc.subUv.columns) : static_cast<uint16_t>(0xFFFFu);
+        ed.flipbook.rows =
+            desc.subUv.rows <= 0xFFFFu ? static_cast<uint16_t>(desc.subUv.rows) : static_cast<uint16_t>(0xFFFFu);
+        ed.flipbook.frameCount = desc.subUv.frameCount <= 0xFFFFu ? static_cast<uint16_t>(desc.subUv.frameCount)
+                                                                  : static_cast<uint16_t>(0xFFFFu);
+        ed.flipbook.fps = desc.subUv.fps;
+        ed.flipbook.loop = desc.subUv.loop;
+    }
+
+    return ClassifyAnalyticEligibility(ed);
 }
 
 struct AnalyticLayoutDiagnostic {
@@ -468,10 +952,16 @@ struct AnalyticDeviceCapabilities {
 struct AnalyticRouteRequest {
     SimMode requestedMode = SimMode::Auto;
     bool hasEquivalentCpuPath = true;
+    bool hasEquivalentComputePath = false;
     bool requiresHistoryOrFeedback = false;
+    uint32_t statefulModuleMask = AnalyticStateful_None;
     bool requiresCurveTexture = true;
     bool hasValidCurveSlotBinding = true;
     bool requireRngSeqAttributes = true;
+    bool usesVelocityStretch = false;
+    bool usesFlipbook = false;
+    AnalyticStretchConfig stretch{};
+    AnalyticFlipbookConfig flipbook{};
     uint32_t curveTableWidth = kAnalyticCurveTableWidth;
     uint32_t curveTableHeight = kAnalyticCurveDefaultHeight;
     uint32_t requiredVsTextureUnits = 1u;
@@ -484,6 +974,7 @@ enum class AnalyticResolvedPath : uint8_t {
     Rejected = 0u,
     Cpu = 1u,
     AnalyticGpu = 2u,
+    ComputeGpu = 3u,
 };
 
 struct AnalyticRoutingResult {
@@ -492,6 +983,7 @@ struct AnalyticRoutingResult {
     ErrorCode errorCode = ErrorCode::Ok;
     CapabilityDiagnosticCode diagnostic = CapabilityDiagnosticCode::Ok;
     AnalyticRejectReason firstRejectReason = AnalyticRejectReason::None;
+    uint32_t rejectedStatefulMask = AnalyticStateful_None;
     uint32_t detailLocation = 0u;
     StringView reasonText{};
 };
@@ -528,10 +1020,22 @@ struct AnalyticRoutingResult {
     StringView rejectMsg{};
     bool isContentOrLayoutError = false;
 
-    if (req.requiresHistoryOrFeedback) {
+    res.rejectedStatefulMask = req.statefulModuleMask;
+
+    if (req.statefulModuleMask != AnalyticStateful_None) {
+        reject = FirstStatefulRejectReason(req.statefulModuleMask, rejectMsg);
+    } else if (req.requiresHistoryOrFeedback) {
         reject = AnalyticRejectReason::RequiresHistoryOrFeedback;
         rejectMsg = StringView("dependency group requires history, feedback, or per-particle events");
-    } else if (req.maxLiveAgeSteps > kAnalyticMaxLiveAgeSteps) {
+    } else if (req.usesVelocityStretch && !ValidateAnalyticStretchConfig(req.stretch)) {
+        reject = AnalyticRejectReason::StretchConfigInvalid;
+        rejectMsg = StringView("invalid velocity-aligned stretch billboard parameters");
+        isContentOrLayoutError = true;
+    } else if (req.usesFlipbook && !ValidateAnalyticFlipbookConfig(req.flipbook)) {
+        reject = AnalyticRejectReason::FlipbookConfigInvalid;
+        rejectMsg = StringView("invalid flipbook/atlas frame stepping configuration");
+        isContentOrLayoutError = true;
+    } else if (req.maxLiveAgeSteps == 0u || req.maxLiveAgeSteps > kAnalyticMaxLiveAgeSteps) {
         reject = AnalyticRejectReason::LiveAgeExceeds24BitBound;
         rejectMsg = StringView("particle live age exceeds 2^24 step precision bound");
     } else if (!caps.supportsIntegerVertexAttributes) {
@@ -596,6 +1100,16 @@ struct AnalyticRoutingResult {
     res.detailLocation = rejectLoc;
     res.reasonText = rejectMsg;
 
+    // If Analytic was rejected for non-content reasons (e.g. stateful module or missing VS curve support)
+    // and an equivalent Compute GPU path is verified & available, route to ComputeGpu in both Auto and ForceGpu.
+    if (!isContentOrLayoutError && req.hasEquivalentComputePath) {
+        res.ok = true;
+        res.resolvedPath = AnalyticResolvedPath::ComputeGpu;
+        res.errorCode = ErrorCode::Ok;
+        res.diagnostic = CapabilityDiagnosticCode::Ok;
+        return res;
+    }
+
     if (req.requestedMode == SimMode::ForceGpu) {
         res.ok = false;
         res.resolvedPath = AnalyticResolvedPath::Rejected;
@@ -605,10 +1119,10 @@ struct AnalyticRoutingResult {
         return res;
     }
 
-    // Auto mode: fall back to CPU only when an equivalent CPU path exists.
-    // Note: explicit bad layout / missing curve slot in ForceGpu fails above; in Auto,
-    // missing analytic capability or curve binding allows equivalent CPU fallback if available.
-    if (req.hasEquivalentCpuPath) {
+    // Auto mode: fall back to CPU only when an equivalent CPU path exists and config itself is not invalid.
+    if (req.hasEquivalentCpuPath &&
+        reject != AnalyticRejectReason::FlipbookConfigInvalid &&
+        reject != AnalyticRejectReason::StretchConfigInvalid) {
         res.ok = true;
         res.resolvedPath = AnalyticResolvedPath::Cpu;
         res.errorCode = ErrorCode::Ok;
@@ -619,7 +1133,8 @@ struct AnalyticRoutingResult {
     res.ok = false;
     res.resolvedPath = AnalyticResolvedPath::Rejected;
     res.errorCode = isContentOrLayoutError ? ErrorCode::InvalidArgument : ErrorCode::UnsupportedPlatform;
-    res.diagnostic = CapabilityDiagnosticCode::UnsupportedCapability;
+    res.diagnostic = isContentOrLayoutError ? CapabilityDiagnosticCode::InvalidConfig
+                                            : CapabilityDiagnosticCode::UnsupportedCapability;
     return res;
 }
 
