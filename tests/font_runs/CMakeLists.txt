@@ -19,6 +19,12 @@ if(WIN32)
     add_test(NAME font_runs COMMAND font_runs)
     add_test(NAME locale COMMAND nova_localization_tests)
 
+    add_executable(dwrite_bridge_tests dwrite_bridge_tests.cpp "${root}/engine/ui/glyph_atlas.cpp" "${root}/engine/ui/win32_glyph.cpp")
+    target_include_directories(dwrite_bridge_tests PRIVATE "${root}/engine/ui")
+    target_link_libraries(dwrite_bridge_tests PRIVATE nova_foundation nova_rhi dwrite)
+    nova_apply_own_target_options(dwrite_bridge_tests)
+    add_test(NAME dwrite_bridge COMMAND dwrite_bridge_tests)
+
     add_executable(font_tables tables.cpp)
     target_link_libraries(font_tables PRIVATE nova_localization)
     nova_apply_own_target_options(font_tables)

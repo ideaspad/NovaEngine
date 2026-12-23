@@ -459,6 +459,20 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
         return Result<void>::Failure(
             MakeAtlasError(ErrorCode::InvalidArgument, "atlas page dimensions or page count out of range", 2));
     }
+    const uint32_t effectivePadding = config.paddingPx == 0u ? kGlyphAtlasPaddingPx : config.paddingPx;
+    if (config.colorMaxPages > kMaxColorAtlasPagesHardLimit) {
+        return Result<void>::Failure(
+            MakeAtlasError(ErrorCode::InvalidArgument, "color atlas page count out of range", 5));
+    }
+    if (config.colorMaxPages > 0u) {
+        if (config.colorPageWidth < 64u || config.colorPageHeight < 64u || config.colorPageWidth > 4096u ||
+            config.colorPageHeight > 4096u || config.colorPageWidth > (SIZE_MAX / 4u) / config.colorPageHeight ||
+            effectivePadding > (config.colorPageWidth - 14u) / 2u ||
+            effectivePadding > (config.colorPageHeight - 14u) / 2u) {
+            return Result<void>::Failure(
+                MakeAtlasError(ErrorCode::InvalidArgument, "color atlas page dimensions out of range", 6));
+        }
+    }
 
     m_allocator = allocator;
     m_config = config;
@@ -474,15 +488,46 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
     m_runs = Array<RunIdentity>(allocator);
     m_runCursor = 0;
     m_spareRun = kMaxRunIdentities;
+    m_colorRuns = Array<RunIdentity>(allocator);
+    m_colorRunCursor = 0;
+    m_colorSpareRun = kMaxRunIdentities;
     m_liveKeys = Array<GlyphKey>(allocator);
     m_scratchPixels = Array<uint8_t>(allocator);
     m_lastFlushedRects = Array<AtlasDirtyRect>(allocator);
+    m_colorGlyphMap = FlatHashMap<GlyphKey, AtlasGlyphEntry>(allocator);
+    m_liveColorKeys = Array<GlyphKey>(allocator);
+    m_colorScratchPixels = Array<uint8_t>(allocator);
+    m_lastFlushedColorRects = Array<AtlasDirtyRect>(allocator);
     m_retiredStaging = Array<RetiredStagingBuffer>(allocator);
 
     if (!m_liveKeys.Reserve(kInitialGlyphKeys) || !ResizeBytes(m_scratchPixels, 128u * 128u) ||
         !m_lastFlushedRects.Reserve(config.maxPages) || !m_retiredStaging.Reserve(8u)) {
         Shutdown();
         return Result<void>::Failure(MakeAtlasError(ErrorCode::OutOfMemory, "glyph atlas scratch allocation failed", 3));
+    }
+
+    for (uint32_t i = 0; i < kMaxColorAtlasPagesHardLimit; ++i) {
+        ColorPage& cp = m_colorPages[i];
+        cp.pageIndex = i;
+        if (++cp.pageGeneration == 0u) {
+            cp.pageGeneration = 1u;
+        }
+        cp.lastUsedFrame = 0u;
+        cp.rhiTexture = rhi::TextureHandle{};
+        cp.lastSubmittedToken = rhi::SubmissionToken{};
+        cp.lastUploadToken = rhi::SubmissionToken{};
+        cp.pendingReaders = 0u;
+        cp.active = false;
+        cp.pinnedInFrame = false;
+        cp.dirty = false;
+        cp.dirtyMinX = 0u;
+        cp.dirtyMinY = 0u;
+        cp.dirtyMaxX = 0u;
+        cp.dirtyMaxY = 0u;
+        cp.nextShelfY = 0u;
+        cp.glyphCount = 0u;
+        cp.shelves = Array<Shelf>(allocator);
+        cp.pixelsRgba8 = Array<uint8_t>(allocator);
     }
 
     const size_t pageBytes = static_cast<size_t>(m_config.pageWidth) * static_cast<size_t>(m_config.pageHeight);
@@ -518,6 +563,10 @@ Result<void> DynamicGlyphAtlas::Initialize(AllocatorContext allocator, const Gly
     m_stats.maxPages = m_config.maxPages;
     m_stats.paddingPx = m_config.paddingPx;
     m_stats.atlasVersion = 1u;
+    m_stats.colorPageWidth = m_config.colorPageWidth;
+    m_stats.colorPageHeight = m_config.colorPageHeight;
+    m_stats.colorMaxPages = m_config.colorMaxPages;
+    m_stats.colorMemoryBudgetBytes = m_config.colorMemoryBudgetBytes;
 
     // Activate page 0 and reserve placeholder glyph in top-left corner so it is always safe.
     Page& page0 = m_pages[0];
@@ -567,7 +616,8 @@ void DynamicGlyphAtlas::Shutdown() noexcept {
         const bool stagingInFlight = m_stagingBuffer.IsValid() && m_stagingLastUploadToken.IsValid() &&
                                      m_stagingLastUploadToken.epoch == m_deviceEpoch &&
                                      !m_device->IsComplete(m_stagingLastUploadToken);
-        if (InFlightPageCount() != 0u || stagingInFlight || !m_retiredStaging.IsEmpty()) {
+        if (InFlightPageCount() != 0u || InFlightColorPageCount() != 0u || stagingInFlight ||
+            !m_retiredStaging.IsEmpty()) {
             (void)m_device->WaitIdle();
         }
         for (size_t i = 0u; i < m_retiredStaging.Size(); ++i) {
@@ -580,6 +630,9 @@ void DynamicGlyphAtlas::Shutdown() noexcept {
         }
         for (uint32_t i = 0; i < kMaxAtlasPagesHardLimit; ++i) {
             DestroyPageTexture(m_pages[i]);
+        }
+        for (uint32_t i = 0; i < kMaxColorAtlasPagesHardLimit; ++i) {
+            DestroyColorPageTexture(m_colorPages[i]);
         }
     }
     m_retiredStaging.Reset();
@@ -597,11 +650,27 @@ void DynamicGlyphAtlas::Shutdown() noexcept {
         m_pages[i].shelves.Reset();
         m_pages[i].pixelsR8.Reset();
     }
+    for (uint32_t i = 0; i < kMaxColorAtlasPagesHardLimit; ++i) {
+        m_colorPages[i].rhiTexture = rhi::TextureHandle{};
+        m_colorPages[i].lastSubmittedToken = rhi::SubmissionToken{};
+        m_colorPages[i].lastUploadToken = rhi::SubmissionToken{};
+        m_colorPages[i].pendingReaders = 0u;
+        m_colorPages[i].active = false;
+        m_colorPages[i].pinnedInFrame = false;
+        m_colorPages[i].dirty = false;
+        m_colorPages[i].shelves.Reset();
+        m_colorPages[i].pixelsRgba8.Reset();
+    }
     m_glyphMap.Release();
     m_runs.Reset();
+    m_colorRuns.Reset();
     m_liveKeys.Reset();
     m_scratchPixels.Reset();
     m_lastFlushedRects.Reset();
+    m_colorGlyphMap.Release();
+    m_liveColorKeys.Reset();
+    m_colorScratchPixels.Reset();
+    m_lastFlushedColorRects.Reset();
     m_device = nullptr;
     m_deviceEpoch = 0u;
     m_initialized = false;
@@ -618,7 +687,8 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
     const bool stagingInFlight = releaseOld && m_stagingBuffer.IsValid() && m_stagingLastUploadToken.IsValid() &&
                                  m_stagingLastUploadToken.epoch == m_deviceEpoch &&
                                  !m_device->IsComplete(m_stagingLastUploadToken);
-    if (releaseOld && (InFlightPageCount() != 0u || stagingInFlight || !m_retiredStaging.IsEmpty())) {
+    if (releaseOld &&
+        (InFlightPageCount() != 0u || InFlightColorPageCount() != 0u || stagingInFlight || !m_retiredStaging.IsEmpty())) {
         const Result<void> waited = m_device->WaitIdle();
         if (waited.IsErr()) {
             if (newDevice != nullptr) {
@@ -631,6 +701,7 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
     }
     // Allocate the complete replacement before dropping any usable handle.
     FixedArray<rhi::TextureHandle, kMaxAtlasPagesHardLimit> replacement{};
+    FixedArray<rhi::TextureHandle, kMaxColorAtlasPagesHardLimit> colorReplacement{};
     if (newDevice != nullptr) {
         for (uint32_t i = 0; i < m_config.maxPages; ++i) {
             if (!m_pages[i].active) {
@@ -647,6 +718,26 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
             }
             replacement[i] = created.Value();
         }
+        for (uint32_t i = 0; i < m_config.colorMaxPages; ++i) {
+            if (!m_colorPages[i].active) {
+                continue;
+            }
+            const auto created = AllocateColorPageTexture(*newDevice);
+            if (created.IsErr()) {
+                for (uint32_t j = 0; j < m_config.maxPages; ++j) {
+                    if (replacement[j].IsValid()) {
+                        (void)newDevice->DestroyTexture(replacement[j]);
+                    }
+                }
+                for (uint32_t j = 0; j < i; ++j) {
+                    if (colorReplacement[j].IsValid()) {
+                        (void)newDevice->DestroyTexture(colorReplacement[j]);
+                    }
+                }
+                return Result<void>::Failure(created.GetError());
+            }
+            colorReplacement[i] = created.Value();
+        }
     }
     if (releaseOld) {
         for (size_t i = 0u; i < m_retiredStaging.Size(); ++i) {
@@ -659,6 +750,9 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
         }
         for (uint32_t i = 0; i < m_config.maxPages; ++i) {
             DestroyPageTexture(m_pages[i]);
+        }
+        for (uint32_t i = 0; i < m_config.colorMaxPages; ++i) {
+            DestroyColorPageTexture(m_colorPages[i]);
         }
     }
     m_retiredStaging.Clear();
@@ -686,6 +780,19 @@ Result<void> DynamicGlyphAtlas::RebindDevice(rhi::IDevice* newDevice) noexcept {
             // page a second time and consume the ring needed by mesh rebuilds.
         }
     }
+    for (uint32_t i = 0; i < m_config.colorMaxPages; ++i) {
+        ColorPage& page = m_colorPages[i];
+        page.rhiTexture = colorReplacement[i];
+        page.lastSubmittedToken = rhi::SubmissionToken{};
+        page.lastUploadToken = rhi::SubmissionToken{};
+        if (page.active) {
+            page.dirty = true;
+            page.dirtyMinX = 0u;
+            page.dirtyMinY = 0u;
+            page.dirtyMaxX = m_config.colorPageWidth;
+            page.dirtyMaxY = m_config.colorPageHeight;
+        }
+    }
     ++m_stats.atlasVersion;
     return Result<void>::Success();
 }
@@ -696,6 +803,9 @@ void DynamicGlyphAtlas::BeginFrame(uint64_t frameIndex) noexcept {
     ReclaimRetiredStagingBuffers();
     for (uint32_t i = 0; i < m_config.maxPages; ++i) {
         m_pages[i].pinnedInFrame = false;
+    }
+    for (uint32_t i = 0; i < m_config.colorMaxPages; ++i) {
+        m_colorPages[i].pinnedInFrame = false;
     }
 }
 
@@ -744,11 +854,64 @@ void DynamicGlyphAtlas::NotifyPageSubmitted(uint32_t pageIndex, rhi::SubmissionT
     (void)NotifyPageSubmitted(pageIndex, PageGeneration(pageIndex), token);
 }
 
+bool DynamicGlyphAtlas::PinColorPage(uint32_t pageIndex, uint32_t pageGeneration) noexcept {
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages) {
+        return false;
+    }
+    ColorPage& page = m_colorPages[pageIndex];
+    if (!page.active || page.pageGeneration != pageGeneration || page.pendingReaders == UINT32_MAX) {
+        return false;
+    }
+    ++page.pendingReaders;
+    page.lastUsedFrame = m_currentFrame;
+    return true;
+}
+
+void DynamicGlyphAtlas::UnpinColorPage(uint32_t pageIndex, uint32_t pageGeneration) noexcept {
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages) {
+        return;
+    }
+    ColorPage& page = m_colorPages[pageIndex];
+    if (page.pageGeneration == pageGeneration && page.pendingReaders > 0u) {
+        --page.pendingReaders;
+    }
+}
+
+bool DynamicGlyphAtlas::NotifyColorPageSubmitted(uint32_t pageIndex, uint32_t pageGeneration,
+                                                 rhi::SubmissionToken token) noexcept {
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages || !m_colorPages[pageIndex].active ||
+        m_colorPages[pageIndex].pageGeneration != pageGeneration || !token.IsValid() ||
+        token.epoch != m_deviceEpoch || m_device == nullptr || m_device->GetEpoch() != m_deviceEpoch) {
+        ++m_stats.rejectedPageSubmissions;
+        return false;
+    }
+    ColorPage& page = m_colorPages[pageIndex];
+    if (token.value > page.lastSubmittedToken.value) {
+        page.lastSubmittedToken = token;
+    }
+    page.lastUsedFrame = m_currentFrame;
+    ++m_stats.pageSampleSubmissions;
+    return true;
+}
+
+void DynamicGlyphAtlas::NotifyColorPageSubmitted(uint32_t pageIndex, rhi::SubmissionToken token) noexcept {
+    (void)NotifyColorPageSubmitted(pageIndex, ColorPageGeneration(pageIndex), token);
+}
+
 bool DynamicGlyphAtlas::IsPageInFlight(uint32_t pageIndex) const noexcept {
     if (!m_initialized || pageIndex >= m_config.maxPages || m_device == nullptr) {
         return false;
     }
     const Page& page = m_pages[pageIndex];
+    return (page.lastUploadToken.IsValid() && !m_device->IsComplete(page.lastUploadToken)) ||
+           (page.lastSubmittedToken.IsValid() && !m_device->IsComplete(page.lastSubmittedToken));
+}
+
+bool DynamicGlyphAtlas::IsColorPageInFlight(uint32_t pageIndex) const noexcept {
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages || m_device == nullptr) {
+        return false;
+    }
+    const ColorPage& page = m_colorPages[pageIndex];
     return (page.lastUploadToken.IsValid() && !m_device->IsComplete(page.lastUploadToken)) ||
            (page.lastSubmittedToken.IsValid() && !m_device->IsComplete(page.lastSubmittedToken));
 }
@@ -761,10 +924,28 @@ bool DynamicGlyphAtlas::IsUploadComplete(const Page& page) const noexcept {
         m_device->GetEpoch() == m_deviceEpoch && m_device->IsComplete(page.lastUploadToken));
 }
 
+bool DynamicGlyphAtlas::IsColorUploadComplete(const ColorPage& page) const noexcept {
+    if (!page.active || page.dirty) {
+        return false;
+    }
+    return m_device == nullptr || (page.lastUploadToken.IsValid() && !m_device->IsLost() &&
+        m_device->GetEpoch() == m_deviceEpoch && m_device->IsComplete(page.lastUploadToken));
+}
+
 uint32_t DynamicGlyphAtlas::InFlightPageCount() const noexcept {
     uint32_t count = 0u;
     for (uint32_t i = 0; i < m_config.maxPages; ++i) {
         if (IsPageInFlight(i)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t DynamicGlyphAtlas::InFlightColorPageCount() const noexcept {
+    uint32_t count = 0u;
+    for (uint32_t i = 0; i < m_config.colorMaxPages; ++i) {
+        if (IsColorPageInFlight(i)) {
             ++count;
         }
     }
@@ -812,6 +993,374 @@ AtlasGlyphEntry DynamicGlyphAtlas::ResolveGlyph(const GlyphKey& key, StringView 
 AtlasGlyphEntry DynamicGlyphAtlas::ResolveRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
                                               StringView text, bool rtl, bool* outPageEvicted, int32_t letterSpacingPx) noexcept {
     return ResolveRunImpl(key, family, rasterizer, text, rtl, outPageEvicted, letterSpacingPx, false);
+}
+
+AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorGlyph(const GlyphKey& key, StringView family,
+                                                     IGlyphRasterizer& rasterizer, bool* outPageEvicted) noexcept {
+    if (outPageEvicted != nullptr) {
+        *outPageEvicted = false;
+    }
+    if (key.codepoint > 0x10FFFFu) {
+        ++m_stats.missingCodepointCount;
+        ++m_stats.placeholderFallbackCount;
+        return MakePlaceholderEntry(key, key.pixelSize, static_cast<float>(key.scaleMilli) / 1000.0f);
+    }
+    if (!m_initialized || m_config.colorMaxPages == 0u || !rasterizer.SupportsColorGlyphs()) {
+        return ResolveGlyph(key, family, rasterizer, outPageEvicted);
+    }
+    bool fellBackToMonochrome = false;
+    const AtlasGlyphEntry colorEntry =
+        ResolveColorImpl(key, family, rasterizer, outPageEvicted, {}, false, 0, fellBackToMonochrome);
+    if (fellBackToMonochrome) {
+        return ResolveGlyph(key, family, rasterizer, outPageEvicted);
+    }
+    return colorEntry;
+}
+
+AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
+                                                   StringView text, bool rtl, bool* outPageEvicted,
+                                                   int32_t letterSpacingPx) noexcept {
+    constexpr uint32_t runBase = 0x110000u;
+    if (outPageEvicted != nullptr) {
+        *outPageEvicted = false;
+    }
+    if (!m_initialized || m_config.colorMaxPages == 0u || !rasterizer.SupportsColorGlyphs()) {
+        return ResolveRun(key, family, rasterizer, text, rtl, outPageEvicted, letterSpacingPx);
+    }
+    auto fail = [&]() noexcept {
+        ++m_stats.hostRasterizeFailureCount;
+        ++m_stats.placeholderFallbackCount;
+        if (m_initialized) {
+            m_pages[0].pinnedInFrame = true;
+        }
+        return MakePlaceholderEntry(key, key.pixelSize, static_cast<float>(key.scaleMilli) / 1000.0f);
+    };
+    GlyphRasterizeRequest bounds{};
+    bounds.runUtf8 = text;
+    bounds.letterSpacingPx = letterSpacingPx;
+    if (!bounds.IsValidRunSpacing()) {
+        return fail();
+    }
+    if (text.IsEmpty() || !text.Data() || text.Size() > 4096u || !rasterizer.SupportsTextRuns() ||
+        !ValidateUtf8(text.Data(), text.Size()).IsValid()) {
+        return fail();
+    }
+    for (size_t i = 0; i < m_colorRuns.Size(); ++i) {
+        const auto& entry = m_colorRuns.Data()[i];
+        if (entry.rtl == rtl && entry.letterSpacingPx == letterSpacingPx && entry.text.View() == text) {
+            key.codepoint = runBase + entry.id;
+            bool fellBackToMonochrome = false;
+            const AtlasGlyphEntry res = ResolveColorImpl(key, family, rasterizer, outPageEvicted, text, rtl,
+                                                         letterSpacingPx, fellBackToMonochrome);
+            if (fellBackToMonochrome) {
+                return ResolveRun(key, family, rasterizer, text, rtl, outPageEvicted, letterSpacingPx);
+            }
+            return res;
+        }
+    }
+
+    RunIdentity candidate(m_allocator);
+    if (!m_colorRuns.Reserve(kMaxRunIdentities)) {
+        return fail();
+    }
+    const bool full = m_colorRuns.Size() == kMaxRunIdentities;
+    const bool reuse = full && m_colorRuns.Data()[m_colorRunCursor].text.Capacity() >= text.Size();
+    if (!reuse && !candidate.text.TryAssign(text)) {
+        return fail();
+    }
+    candidate.rtl = rtl;
+    candidate.letterSpacingPx = letterSpacingPx;
+    candidate.id = full ? m_colorSpareRun : static_cast<uint16_t>(m_colorRuns.Size());
+    GlyphKey colorKey = key;
+    colorKey.codepoint = runBase + candidate.id;
+
+    bool fellBackToMonochrome = false;
+    const AtlasGlyphEntry result = ResolveColorImpl(colorKey, family, rasterizer, outPageEvicted, text, rtl,
+                                                    letterSpacingPx, fellBackToMonochrome);
+    if (fellBackToMonochrome) {
+        return ResolveRun(key, family, rasterizer, text, rtl, outPageEvicted, letterSpacingPx);
+    }
+    if (result.isPlaceholder) {
+        return result;
+    }
+    if (full) {
+        RunIdentity& victim = m_colorRuns.Data()[m_colorRunCursor];
+        if (reuse) {
+            if (!victim.text.TryAssign(text)) {
+                (void)InvalidateCodepoint(colorKey.codepoint);
+                return fail();
+            }
+            candidate.text = std::move(victim.text);
+        }
+        m_colorSpareRun = victim.id;
+        (void)InvalidateCodepoint(runBase + victim.id);
+        victim = std::move(candidate);
+        m_colorRunCursor = static_cast<uint16_t>((m_colorRunCursor + 1u) % kMaxRunIdentities);
+    } else {
+        (void)m_colorRuns.TryPushBack(std::move(candidate));
+    }
+    return result;
+}
+
+AtlasGlyphEntry DynamicGlyphAtlas::ResolveColorImpl(const GlyphKey& key, StringView family,
+                                                    IGlyphRasterizer& rasterizer, bool* outPageEvicted, StringView run,
+                                                    bool rtl, int32_t letterSpacingPx,
+                                                    bool& outFellBackToMonochrome) noexcept {
+    outFellBackToMonochrome = false;
+    if (outPageEvicted != nullptr) {
+        *outPageEvicted = false;
+    }
+    const float scale = static_cast<float>(key.scaleMilli) / 1000.0f;
+    if (!m_initialized || m_config.colorMaxPages == 0u) {
+        return MakePlaceholderEntry(key, key.pixelSize, scale);
+    }
+
+    if (AtlasGlyphEntry* existing = m_colorGlyphMap.Find(key); existing != nullptr) {
+        if (existing->pageIndex < m_config.colorMaxPages) {
+            ColorPage& page = m_colorPages[existing->pageIndex];
+            page.lastUsedFrame = m_currentFrame;
+            page.pinnedInFrame = true;
+            existing->uploadComplete = IsColorUploadComplete(page);
+            if (!existing->uploadComplete) {
+                ++m_stats.uploadPendingCount;
+            }
+        }
+        return *existing;
+    }
+
+    GlyphRasterizeRequest req{};
+    req.family = family;
+    req.fontFamilyHash = key.fontFamilyHash;
+    req.codepoint = run.IsEmpty() ? key.codepoint : 0xFFFCu;
+    req.runUtf8 = run;
+    req.runRtl = rtl;
+    req.letterSpacingPx = letterSpacingPx;
+    req.pixelSize = key.pixelSize;
+    req.weight = key.weight;
+    req.scale = scale;
+    req.style = key.style;
+
+    const uint32_t usableWidth = m_config.colorPageWidth - m_config.paddingPx * 2u;
+    const uint32_t usableHeight = m_config.colorPageHeight - m_config.paddingPx * 2u;
+    const size_t maxUsableBytes =
+        static_cast<size_t>(usableWidth) * static_cast<size_t>(usableHeight) * 4u;
+    {
+        const int32_t estPx = RoundToInt32(static_cast<float>(ClampPixelSize(key.pixelSize)) * ClampScale(scale));
+        const uint32_t estSide = estPx > 0 ? static_cast<uint32_t>(estPx) + 16u : 64u;
+        size_t estBytes = static_cast<size_t>(estSide) * static_cast<size_t>(estSide) * 4u;
+        if (estBytes > maxUsableBytes) {
+            estBytes = maxUsableBytes;
+        }
+        if (estBytes > m_colorScratchPixels.Size()) {
+            if (!ResizeBytes(m_colorScratchPixels, estBytes)) {
+                ++m_stats.colorAtlasFullCount;
+                ++m_stats.atlasFullCount;
+                ++m_stats.placeholderFallbackCount;
+                m_pages[0].pinnedInFrame = true;
+                return MakePlaceholderEntry(key, key.pixelSize, scale);
+            }
+        }
+    }
+
+    RasterizedGlyphInfo info{};
+    bool rasterOk = rasterizer.RasterizeColorGlyph(req, m_colorScratchPixels.AsSpan(), info);
+    if (!rasterOk && info.hostFailed && info.bitmapWidth > 0 && info.bitmapHeight > 0 &&
+        static_cast<uint32_t>(info.bitmapWidth) <= usableWidth &&
+        static_cast<uint32_t>(info.bitmapHeight) <= usableHeight) {
+        const uint64_t requiredBytes64 =
+            static_cast<uint64_t>(info.bitmapWidth) * static_cast<uint64_t>(info.bitmapHeight) * 4u;
+        if (requiredBytes64 > m_colorScratchPixels.Size() && requiredBytes64 <= maxUsableBytes &&
+            ResizeBytes(m_colorScratchPixels, static_cast<size_t>(requiredBytes64))) {
+            info = RasterizedGlyphInfo{};
+            rasterOk = rasterizer.RasterizeColorGlyph(req, m_colorScratchPixels.AsSpan(), info);
+        }
+    }
+    if (!rasterOk && !info.hostFailed && !info.isColorGlyph) {
+        outFellBackToMonochrome = true;
+        return {};
+    }
+    if (rasterOk && (info.appliedLetterSpacingPx != letterSpacingPx ||
+                     (letterSpacingPx && !info.isWhitespace && info.advancePx <= 0))) {
+        info.hostFailed = true;
+    }
+    const bool invalidBitmap =
+        info.isWhitespace || info.bitmapWidth <= 0 || info.bitmapHeight <= 0 ||
+        info.pixelFormat != GlyphPixelFormat::RGBA8Unorm ||
+        static_cast<uint64_t>(info.bitmapWidth) * static_cast<uint64_t>(info.bitmapHeight) * 4u >
+            m_colorScratchPixels.Size();
+    if (!rasterOk || !info.found || info.hostFailed || invalidBitmap) {
+        if (info.hostFailed || (rasterOk && invalidBitmap)) {
+            ++m_stats.hostRasterizeFailureCount;
+        } else {
+            ++m_stats.missingCodepointCount;
+        }
+        ++m_stats.placeholderFallbackCount;
+        m_pages[0].lastUsedFrame = m_currentFrame;
+        m_pages[0].pinnedInFrame = true;
+        return MakePlaceholderEntry(key, key.pixelSize, scale);
+    }
+
+    const uint32_t w = static_cast<uint32_t>(info.bitmapWidth);
+    const uint32_t h = static_cast<uint32_t>(info.bitmapHeight);
+    if (w > usableWidth || h > usableHeight) {
+        ++m_stats.colorAtlasFullCount;
+        ++m_stats.atlasFullCount;
+        ++m_stats.placeholderFallbackCount;
+        m_pages[0].pinnedInFrame = true;
+        return MakePlaceholderEntry(key, key.pixelSize, scale);
+    }
+
+    if (m_liveColorKeys.Capacity() == 0u && !m_liveColorKeys.Reserve(64u)) {
+        ++m_stats.colorAtlasFullCount;
+        ++m_stats.atlasFullCount;
+        ++m_stats.placeholderFallbackCount;
+        m_pages[0].pinnedInFrame = true;
+        return MakePlaceholderEntry(key, key.pixelSize, scale);
+    }
+    if ((m_liveColorKeys.Size() == m_liveColorKeys.Capacity() &&
+         !m_liveColorKeys.Reserve(m_liveColorKeys.Size() * 2u)) ||
+        !m_colorGlyphMap.Reserve(m_liveColorKeys.Size() + 1u)) {
+        ++m_stats.colorAtlasFullCount;
+        ++m_stats.atlasFullCount;
+        ++m_stats.placeholderFallbackCount;
+        m_pages[0].pinnedInFrame = true;
+        return MakePlaceholderEntry(key, key.pixelSize, scale);
+    }
+
+    uint32_t targetPage = UINT32_MAX;
+    uint32_t packedX = 0u;
+    uint32_t packedY = 0u;
+
+    // 1. Try existing active color pages.
+    for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
+        if (m_colorPages[p].active && TryPackInColorPage(m_colorPages[p], w, h, packedX, packedY)) {
+            targetPage = p;
+            break;
+        }
+    }
+
+    // 2. Lazily allocate an inactive color page if within the configured memory budget.
+    if (targetPage == UINT32_MAX) {
+        const uint64_t colorPageBytes =
+            static_cast<uint64_t>(m_config.colorPageWidth) * static_cast<uint64_t>(m_config.colorPageHeight) * 4u;
+        const bool withinBudget =
+            m_config.colorMemoryBudgetBytes == 0u ||
+            (m_stats.colorMemoryBytesAllocated <= m_config.colorMemoryBudgetBytes &&
+             colorPageBytes <= m_config.colorMemoryBudgetBytes - m_stats.colorMemoryBytesAllocated);
+        if (withinBudget) {
+            for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
+                if (!m_colorPages[p].active) {
+                    ColorPage& newPage = m_colorPages[p];
+                    if (newPage.pixelsRgba8.Size() != static_cast<size_t>(colorPageBytes)) {
+                        if (!newPage.shelves.Reserve(kMaxShelvesPerPage) ||
+                            !ResizeBytes(newPage.pixelsRgba8, static_cast<size_t>(colorPageBytes))) {
+                            newPage.pixelsRgba8.Reset();
+                            newPage.shelves.Reset();
+                            break;
+                        }
+                        m_stats.colorMemoryBytesAllocated += colorPageBytes;
+                    }
+                    newPage.active = true;
+                    newPage.lastUsedFrame = m_currentFrame;
+                    ResetColorPageLayout(newPage);
+                    if (m_device != nullptr && CreateColorPageTexture(newPage).IsErr()) {
+                        newPage.active = false;
+                        break;
+                    }
+                    ++m_stats.activeColorPageCount;
+                    if (TryPackInColorPage(newPage, w, h, packedX, packedY)) {
+                        targetPage = p;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Evict an idle, non-pinned, non-in-flight LRU color page.
+    if (targetPage == UINT32_MAX) {
+        bool blockedByInFlight = false;
+        int32_t evictIdx = FindEvictableColorPage(blockedByInFlight);
+        if (evictIdx < 0 && blockedByInFlight && !m_polledForEviction && m_device != nullptr) {
+            m_polledForEviction = true;
+            m_device->Poll();
+            if (!m_device->IsLost() && m_device->GetEpoch() == m_deviceEpoch) {
+                evictIdx = FindEvictableColorPage(blockedByInFlight);
+            } else {
+                blockedByInFlight = false;
+            }
+        }
+        if (evictIdx >= 0) {
+            const uint32_t p = static_cast<uint32_t>(evictIdx);
+            EvictColorPage(p);
+            if (outPageEvicted != nullptr) {
+                *outPageEvicted = true;
+            }
+            if (TryPackInColorPage(m_colorPages[p], w, h, packedX, packedY)) {
+                targetPage = p;
+            }
+        } else {
+            bool blockedByReader = false;
+            for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
+                if (m_colorPages[p].pendingReaders != 0u) {
+                    blockedByReader = true;
+                }
+            }
+            if (blockedByReader) {
+                ++m_stats.colorReaderEvictionBlockedCount;
+                ++m_stats.readerEvictionBlockedCount;
+            }
+            if (blockedByInFlight) {
+                ++m_stats.colorInFlightEvictionBlockedCount;
+                ++m_stats.inFlightEvictionBlockedCount;
+            }
+        }
+    }
+
+    if (targetPage == UINT32_MAX) {
+        ++m_stats.colorAtlasFullCount;
+        ++m_stats.atlasFullCount;
+        ++m_stats.placeholderFallbackCount;
+        m_pages[0].lastUsedFrame = m_currentFrame;
+        m_pages[0].pinnedInFrame = true;
+        return MakePlaceholderEntry(key, key.pixelSize, scale);
+    }
+
+    ColorPage& page = m_colorPages[targetPage];
+    const size_t pixelBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    BlitColorGlyphToPage(page, packedX, packedY, w, h, Span<const uint8_t>(m_colorScratchPixels.Data(), pixelBytes));
+    page.lastUsedFrame = m_currentFrame;
+    page.pinnedInFrame = true;
+    ++page.glyphCount;
+
+    AtlasGlyphEntry entry{};
+    entry.key = key;
+    entry.pageIndex = targetPage;
+    entry.pageGeneration = page.pageGeneration;
+    entry.atlasX = packedX;
+    entry.atlasY = packedY;
+    entry.advancePx = info.advancePx;
+    entry.bitmapWidth = info.bitmapWidth;
+    entry.bitmapHeight = info.bitmapHeight;
+    entry.bearingX = info.bearingX;
+    entry.bearingY = info.bearingY;
+    entry.actualFontId = info.actualFontId;
+    entry.actualScale = info.actualScale;
+    entry.isPlaceholder = false;
+    entry.isWhitespace = false;
+    entry.uploadComplete = false;
+    entry.pixelFormat = GlyphPixelFormat::RGBA8Unorm;
+    entry.isColorGlyph = true;
+
+    if (m_colorGlyphMap.TryInsert(key, entry) == FlatHashMap<GlyphKey, AtlasGlyphEntry>::MapStatus::Ok) {
+        (void)m_liveColorKeys.TryPushBack(key);
+        ++m_stats.colorGlyphsRasterized;
+        m_stats.liveColorGlyphCount = static_cast<uint32_t>(m_liveColorKeys.Size());
+        if (m_stats.liveColorGlyphCount > m_stats.peakColorGlyphCount) {
+            m_stats.peakColorGlyphCount = m_stats.liveColorGlyphCount;
+        }
+    }
+    return entry;
 }
 
 uint32_t DynamicGlyphAtlas::RunStripWidth(uint32_t width) const noexcept {
@@ -1175,6 +1724,9 @@ void DynamicGlyphAtlas::ForgetKeysOnFontVersionWrap() noexcept {
     m_glyphMap.Clear();
     m_liveKeys.Clear();
     m_stats.liveGlyphCount = 0u;
+    m_colorGlyphMap.Clear();
+    m_liveColorKeys.Clear();
+    m_stats.liveColorGlyphCount = 0u;
     ++m_stats.atlasVersion;
 }
 
@@ -1197,6 +1749,22 @@ uint32_t DynamicGlyphAtlas::InvalidateCodepoint(uint32_t codepoint) noexcept {
         m_liveKeys.PopBack();
     }
     m_stats.liveGlyphCount = static_cast<uint32_t>(m_liveKeys.Size());
+
+    size_t colorWriteIdx = 0u;
+    for (size_t i = 0; i < m_liveColorKeys.Size(); ++i) {
+        const GlyphKey k = m_liveColorKeys.Data()[i];
+        if (k.codepoint == codepoint) {
+            (void)m_colorGlyphMap.TryRemove(k);
+            ++removed;
+        } else {
+            m_liveColorKeys.Data()[colorWriteIdx++] = k;
+        }
+    }
+    while (m_liveColorKeys.Size() > colorWriteIdx) {
+        m_liveColorKeys.PopBack();
+    }
+    m_stats.liveColorGlyphCount = static_cast<uint32_t>(m_liveColorKeys.Size());
+
     if (removed > 0u) {
         ++m_stats.atlasVersion;
     }
@@ -1212,8 +1780,11 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         return Result<uint32_t>::Failure(MakeAtlasError(ErrorCode::InvalidState, "atlas not initialized", 1));
     }
     m_lastFlushedRects.Clear();
+    m_lastFlushedColorRects.Clear();
     uint32_t uploadedPages = 0u;
+    uint32_t uploadedColorPages = 0u;
     uint64_t totalDirtyBytes = 0u;
+    uint64_t totalColorDirtyBytes = 0u;
 
     for (uint32_t p = 0; p < m_config.maxPages; ++p) {
         Page& page = m_pages[p];
@@ -1229,6 +1800,31 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         const AtlasDirtyRect rect{p, page.dirtyMinX, page.dirtyMinY, rectW, rectH};
         (void)m_lastFlushedRects.TryPushBack(rect);
         totalDirtyBytes += static_cast<uint64_t>(rectW) * static_cast<uint64_t>(rectH);
+        ++uploadedPages;
+    }
+
+    for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
+        ColorPage& page = m_colorPages[p];
+        if (!page.active || !page.dirty) {
+            continue;
+        }
+        if (page.dirtyMaxX <= page.dirtyMinX || page.dirtyMaxY <= page.dirtyMinY) {
+            page.dirty = false;
+            continue;
+        }
+        if (m_lastFlushedColorRects.Capacity() < m_config.colorMaxPages &&
+            !m_lastFlushedColorRects.Reserve(m_config.colorMaxPages)) {
+            return Result<uint32_t>::Failure(
+                MakeAtlasError(ErrorCode::OutOfMemory, "color dirty rect tracking allocation failed", 7));
+        }
+        const uint32_t rectW = page.dirtyMaxX - page.dirtyMinX;
+        const uint32_t rectH = page.dirtyMaxY - page.dirtyMinY;
+        const AtlasDirtyRect rect{p, page.dirtyMinX, page.dirtyMinY, rectW, rectH};
+        (void)m_lastFlushedColorRects.TryPushBack(rect);
+        const uint64_t colorBytes = static_cast<uint64_t>(rectW) * static_cast<uint64_t>(rectH) * 4u;
+        totalColorDirtyBytes += colorBytes;
+        totalDirtyBytes += colorBytes;
+        ++uploadedColorPages;
         ++uploadedPages;
     }
 
@@ -1248,6 +1844,11 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
         for (size_t i = 0; i < m_lastFlushedRects.Size(); ++i) {
             const AtlasDirtyRect& r = m_lastFlushedRects.Data()[i];
             const uint64_t bytes = static_cast<uint64_t>(r.width) * static_cast<uint64_t>(r.height);
+            requiredStaging += AlignUpU64(bytes, 4u);
+        }
+        for (size_t i = 0; i < m_lastFlushedColorRects.Size(); ++i) {
+            const AtlasDirtyRect& r = m_lastFlushedColorRects.Data()[i];
+            const uint64_t bytes = static_cast<uint64_t>(r.width) * static_cast<uint64_t>(r.height) * 4u;
             requiredStaging += AlignUpU64(bytes, 4u);
         }
         requiredStaging = AlignUpU64(requiredStaging > 0u ? requiredStaging : 4u, 4u);
@@ -1359,6 +1960,57 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             stagingOffset += AlignUpU64(static_cast<uint64_t>(rectBytes), 4u);
         }
 
+        for (size_t i = 0; i < m_lastFlushedColorRects.Size(); ++i) {
+            const AtlasDirtyRect& r = m_lastFlushedColorRects.Data()[i];
+            ColorPage& page = m_colorPages[r.pageIndex];
+            if (!page.rhiTexture.IsValid()) {
+                const Result<void> texRes = CreateColorPageTexture(page);
+                if (texRes.IsErr()) {
+                    return Result<uint32_t>::Failure(texRes.GetError());
+                }
+            }
+            const size_t rowBytes = static_cast<size_t>(r.width) * 4u;
+            const size_t rectBytes = rowBytes * static_cast<size_t>(r.height);
+            const size_t pageStride = static_cast<size_t>(m_config.colorPageWidth) * 4u;
+            const uint8_t* pixels = page.pixelsRgba8.Data() + static_cast<size_t>(r.y) * pageStride +
+                                    static_cast<size_t>(r.x) * 4u;
+            if (r.width != m_config.colorPageWidth && r.height > 1u) {
+                uint8_t* packed = m_colorScratchPixels.Data();
+                if (rectBytes > m_colorScratchPixels.Size()) {
+                    if (!ResizeBytes(rowPack, rectBytes)) {
+                        return Result<uint32_t>::Failure(
+                            MakeAtlasError(ErrorCode::OutOfMemory, "color dirty rect pack allocation failed", 8));
+                    }
+                    packed = rowPack.Data();
+                }
+                for (size_t row = 0; row < r.height; ++row) {
+                    memcpy(packed + row * rowBytes, pixels + row * pageStride, rowBytes);
+                }
+                pixels = packed;
+            }
+            const Result<void> writeRes =
+                m_device->WriteBuffer(m_stagingBuffer, stagingOffset, Span<const uint8_t>(pixels, rectBytes));
+            if (writeRes.IsErr()) {
+                return Result<uint32_t>::Failure(writeRes.GetError());
+            }
+
+            rhi::BufferTextureCopy copy;
+            copy.buffer = m_stagingBuffer;
+            copy.bufferOffset = stagingOffset;
+            copy.bytesPerRow = static_cast<uint32_t>(rowBytes);
+            copy.rowsPerImage = r.height;
+            copy.texture = page.rhiTexture;
+            copy.mipLevel = 0u;
+            copy.arrayLayer = 0u;
+            copy.origin = rhi::Origin3D{r.x, r.y, 0u};
+            copy.extent = rhi::Extent3D{r.width, r.height, 1u};
+            const Result<void> copyRes = encoder.CopyBufferToTexture(copy);
+            if (copyRes.IsErr()) {
+                return Result<uint32_t>::Failure(copyRes.GetError());
+            }
+            stagingOffset += AlignUpU64(static_cast<uint64_t>(rectBytes), 4u);
+        }
+
         const Result<rhi::CommandBuffer> cmdBuf = encoder.Finish();
         if (cmdBuf.IsErr()) {
             return Result<uint32_t>::Failure(cmdBuf.GetError());
@@ -1386,10 +2038,25 @@ Result<uint32_t> DynamicGlyphAtlas::FlushDirtyUploads(rhi::SubmissionToken* outT
             page.lastUploadToken = submittedToken;
         }
     }
+    for (size_t i = 0; i < m_lastFlushedColorRects.Size(); ++i) {
+        ColorPage& page = m_colorPages[m_lastFlushedColorRects.Data()[i].pageIndex];
+        page.dirty = false;
+        page.dirtyMinX = m_config.colorPageWidth;
+        page.dirtyMinY = m_config.colorPageHeight;
+        page.dirtyMaxX = 0u;
+        page.dirtyMaxY = 0u;
+        if (submittedToken.IsValid()) {
+            page.lastUploadToken = submittedToken;
+        }
+    }
 
     ++m_stats.dirtyUploadCount;
     m_stats.dirtyUploadBytes += totalDirtyBytes;
     m_stats.lastDirtyUploadBytes = totalDirtyBytes;
+    if (uploadedColorPages > 0u) {
+        ++m_stats.colorDirtyUploadCount;
+        m_stats.colorDirtyUploadBytes += totalColorDirtyBytes;
+    }
     if (outToken != nullptr) {
         *outToken = submittedToken;
     }
@@ -1430,6 +2097,50 @@ Span<const uint8_t> DynamicGlyphAtlas::PagePixelsR8(uint32_t pageIndex) const no
         return Span<const uint8_t>{};
     }
     return m_pages[pageIndex].pixelsR8.AsSpan();
+}
+
+AtlasPageInfo DynamicGlyphAtlas::GetColorPageInfo(uint32_t pageIndex) const noexcept {
+    AtlasPageInfo info;
+    info.pixelFormat = GlyphPixelFormat::RGBA8Unorm;
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages) {
+        return info;
+    }
+    const ColorPage& page = m_colorPages[pageIndex];
+    info.pageIndex = page.pageIndex;
+    info.pageGeneration = page.pageGeneration;
+    info.lastUsedFrame = page.lastUsedFrame;
+    info.rhiTexture = page.rhiTexture;
+    info.lastSubmittedToken = page.lastSubmittedToken;
+    info.lastUploadToken = page.lastUploadToken;
+    info.pendingReaders = page.pendingReaders;
+    info.active = page.active;
+    info.pinnedInFrame = page.pinnedInFrame;
+    info.dirty = page.dirty;
+    if (page.dirty && page.dirtyMaxX > page.dirtyMinX && page.dirtyMaxY > page.dirtyMinY) {
+        info.dirtyRect = AtlasDirtyRect{
+            page.pageIndex,
+            page.dirtyMinX,
+            page.dirtyMinY,
+            page.dirtyMaxX - page.dirtyMinX,
+            page.dirtyMaxY - page.dirtyMinY,
+        };
+    }
+    info.glyphCount = page.glyphCount;
+    return info;
+}
+
+Span<const uint8_t> DynamicGlyphAtlas::PagePixelsRgba8(uint32_t pageIndex) const noexcept {
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages || !m_colorPages[pageIndex].active) {
+        return Span<const uint8_t>{};
+    }
+    return m_colorPages[pageIndex].pixelsRgba8.AsSpan();
+}
+
+uint32_t DynamicGlyphAtlas::ColorPageGeneration(uint32_t pageIndex) const noexcept {
+    if (!m_initialized || pageIndex >= m_config.colorMaxPages) {
+        return 0u;
+    }
+    return m_colorPages[pageIndex].pageGeneration;
 }
 
 bool DynamicGlyphAtlas::HasRgbaDirtyRects(uint32_t pageIndex) const noexcept {
@@ -1489,6 +2200,19 @@ Result<rhi::TextureHandle> DynamicGlyphAtlas::AllocatePageTexture(rhi::IDevice& 
     return device.CreateTexture(desc);
 }
 
+Result<rhi::TextureHandle> DynamicGlyphAtlas::AllocateColorPageTexture(rhi::IDevice& device) const noexcept {
+    rhi::TextureDesc desc;
+    desc.label = NOVA_ATLAS_LABEL("UI.GlyphAtlasColorPage");
+    desc.dimension = rhi::TextureDimension::Dim2D;
+    desc.format = rhi::Format::RGBA8Unorm;
+    desc.extent = rhi::Extent3D{m_config.colorPageWidth, m_config.colorPageHeight, 1u};
+    desc.mipLevels = 1u;
+    desc.arrayLayers = 1u;
+    desc.sampleCount = 1u;
+    desc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::CopyDst;
+    return device.CreateTexture(desc);
+}
+
 Result<void> DynamicGlyphAtlas::CreatePageTexture(Page& page) noexcept {
     if (m_device == nullptr) {
         return Result<void>::Success();
@@ -1501,7 +2225,26 @@ Result<void> DynamicGlyphAtlas::CreatePageTexture(Page& page) noexcept {
     return Result<void>::Success();
 }
 
+Result<void> DynamicGlyphAtlas::CreateColorPageTexture(ColorPage& page) noexcept {
+    if (m_device == nullptr) {
+        return Result<void>::Success();
+    }
+    const auto created = AllocateColorPageTexture(*m_device);
+    if (created.IsErr()) {
+        return Result<void>::Failure(created.GetError());
+    }
+    page.rhiTexture = created.Value();
+    return Result<void>::Success();
+}
+
 void DynamicGlyphAtlas::DestroyPageTexture(Page& page) noexcept {
+    if (m_device != nullptr && page.rhiTexture.IsValid() && !m_device->IsLost()) {
+        (void)m_device->DestroyTexture(page.rhiTexture);
+    }
+    page.rhiTexture = rhi::TextureHandle{};
+}
+
+void DynamicGlyphAtlas::DestroyColorPageTexture(ColorPage& page) noexcept {
     if (m_device != nullptr && page.rhiTexture.IsValid() && !m_device->IsLost()) {
         (void)m_device->DestroyTexture(page.rhiTexture);
     }
@@ -1809,6 +2552,178 @@ void DynamicGlyphAtlas::EvictPage(uint32_t pageIndex) noexcept {
     page.dirtyMaxY = m_config.pageHeight;
     page.rgbaFullPageDirty = true;
     page.rgbaDirtyRects.Clear();
+}
+
+void DynamicGlyphAtlas::ResetColorPageLayout(ColorPage& page) noexcept {
+    page.shelves.Clear();
+    page.glyphCount = 0u;
+    page.nextShelfY = m_config.paddingPx;
+    page.dirty = false;
+    page.dirtyMinX = m_config.colorPageWidth;
+    page.dirtyMinY = m_config.colorPageHeight;
+    page.dirtyMaxX = 0u;
+    page.dirtyMaxY = 0u;
+    if (!page.pixelsRgba8.IsEmpty()) {
+        memset(page.pixelsRgba8.Data(), 0, page.pixelsRgba8.Size());
+    }
+}
+
+bool DynamicGlyphAtlas::TryPackInColorPage(ColorPage& page, uint32_t width, uint32_t height, uint32_t& outX,
+                                           uint32_t& outY) noexcept {
+    const uint32_t pad = m_config.paddingPx;
+    const uint32_t twoPad = pad * 2u;
+    if (width == 0u || height == 0u || twoPad >= m_config.colorPageWidth || twoPad >= m_config.colorPageHeight ||
+        width > m_config.colorPageWidth - twoPad || height > m_config.colorPageHeight - twoPad) {
+        return false;
+    }
+
+    int32_t bestShelf = -1;
+    uint32_t bestWaste = UINT32_MAX;
+    for (size_t i = 0; i < page.shelves.Size(); ++i) {
+        const Shelf& s = page.shelves.Data()[i];
+        if (height <= s.height && s.cursorX <= m_config.colorPageWidth - pad &&
+            width <= m_config.colorPageWidth - pad - s.cursorX) {
+            const uint32_t waste = s.height - height;
+            if (waste < bestWaste) {
+                bestWaste = waste;
+                bestShelf = static_cast<int32_t>(i);
+                if (waste == 0u) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (bestShelf >= 0) {
+        Shelf& s = page.shelves.Data()[static_cast<size_t>(bestShelf)];
+        outX = s.cursorX;
+        outY = s.y;
+        s.cursorX += width + pad;
+        return true;
+    }
+
+    if (page.shelves.Size() >= kMaxShelvesPerPage) {
+        return false;
+    }
+    if (page.nextShelfY > m_config.colorPageHeight - pad || height > m_config.colorPageHeight - pad - page.nextShelfY) {
+        return false;
+    }
+    Shelf created;
+    created.y = page.nextShelfY;
+    created.height = height;
+    created.cursorX = pad + width + pad;
+    if (!page.shelves.TryPushBack(created)) {
+        return false;
+    }
+    outX = pad;
+    outY = created.y;
+    page.nextShelfY = created.y + height + pad;
+    return true;
+}
+
+void DynamicGlyphAtlas::BlitColorGlyphToPage(ColorPage& page, uint32_t dstX, uint32_t dstY, uint32_t width,
+                                             uint32_t height, Span<const uint8_t> srcRgba8) noexcept {
+    if (dstX >= m_config.colorPageWidth || dstY >= m_config.colorPageHeight ||
+        width > m_config.colorPageWidth - dstX || height > m_config.colorPageHeight - dstY) {
+        return;
+    }
+    const size_t rowBytes = static_cast<size_t>(width) * 4u;
+    if (srcRgba8.Size() < rowBytes * static_cast<size_t>(height)) {
+        return;
+    }
+    const size_t pageStride = static_cast<size_t>(m_config.colorPageWidth) * 4u;
+    for (uint32_t row = 0; row < height; ++row) {
+        const size_t dstOff = static_cast<size_t>(dstY + row) * pageStride + static_cast<size_t>(dstX) * 4u;
+        const size_t srcOff = static_cast<size_t>(row) * rowBytes;
+        memcpy(page.pixelsRgba8.Data() + dstOff, srcRgba8.Data() + srcOff, rowBytes);
+    }
+
+    const uint32_t pad = m_config.paddingPx;
+    const uint32_t minX = dstX >= pad ? (dstX - pad) : 0u;
+    const uint32_t minY = dstY >= pad ? (dstY - pad) : 0u;
+    const uint64_t endX64 = static_cast<uint64_t>(dstX) + static_cast<uint64_t>(width) + static_cast<uint64_t>(pad);
+    const uint64_t endY64 = static_cast<uint64_t>(dstY) + static_cast<uint64_t>(height) + static_cast<uint64_t>(pad);
+    const uint32_t maxX = endX64 <= m_config.colorPageWidth ? static_cast<uint32_t>(endX64) : m_config.colorPageWidth;
+    const uint32_t maxY = endY64 <= m_config.colorPageHeight ? static_cast<uint32_t>(endY64) : m_config.colorPageHeight;
+
+    if (!page.dirty) {
+        page.dirty = true;
+        page.dirtyMinX = minX;
+        page.dirtyMinY = minY;
+        page.dirtyMaxX = maxX;
+        page.dirtyMaxY = maxY;
+    } else {
+        if (minX < page.dirtyMinX) {
+            page.dirtyMinX = minX;
+        }
+        if (minY < page.dirtyMinY) {
+            page.dirtyMinY = minY;
+        }
+        if (maxX > page.dirtyMaxX) {
+            page.dirtyMaxX = maxX;
+        }
+        if (maxY > page.dirtyMaxY) {
+            page.dirtyMaxY = maxY;
+        }
+    }
+}
+
+int32_t DynamicGlyphAtlas::FindEvictableColorPage(bool& inFlight) const noexcept {
+    inFlight = false;
+    int32_t bestIdx = -1;
+    uint64_t oldestFrame = UINT64_MAX;
+    for (uint32_t p = 0; p < m_config.colorMaxPages; ++p) {
+        const ColorPage& page = m_colorPages[p];
+        if (!page.active || page.pinnedInFrame || page.pendingReaders != 0u) {
+            continue;
+        }
+        if (IsColorPageInFlight(p)) {
+            inFlight = true;
+            continue;
+        }
+        if (bestIdx < 0 || page.lastUsedFrame < oldestFrame ||
+            (page.lastUsedFrame == oldestFrame &&
+             page.pageGeneration < m_colorPages[static_cast<uint32_t>(bestIdx)].pageGeneration)) {
+            oldestFrame = page.lastUsedFrame;
+            bestIdx = static_cast<int32_t>(p);
+        }
+    }
+    return bestIdx;
+}
+
+void DynamicGlyphAtlas::EvictColorPage(uint32_t pageIndex) noexcept {
+    ColorPage& page = m_colorPages[pageIndex];
+
+    size_t writeIdx = 0u;
+    for (size_t i = 0; i < m_liveColorKeys.Size(); ++i) {
+        const GlyphKey k = m_liveColorKeys.Data()[i];
+        const AtlasGlyphEntry* entry = m_colorGlyphMap.Find(k);
+        if (entry != nullptr && entry->pageIndex == pageIndex) {
+            (void)m_colorGlyphMap.TryRemove(k);
+        } else {
+            m_liveColorKeys.Data()[writeIdx++] = k;
+        }
+    }
+    while (m_liveColorKeys.Size() > writeIdx) {
+        m_liveColorKeys.PopBack();
+    }
+    m_stats.liveColorGlyphCount = static_cast<uint32_t>(m_liveColorKeys.Size());
+
+    if (++page.pageGeneration == 0u) {
+        page.pageGeneration = 1u;
+    }
+    page.lastSubmittedToken = {};
+    page.lastUploadToken = {};
+    ++m_stats.colorPagesEvicted;
+    ++m_stats.colorPageGenerationBumps;
+    ++m_stats.atlasVersion;
+
+    ResetColorPageLayout(page);
+    page.dirty = true;
+    page.dirtyMinX = 0u;
+    page.dirtyMinY = 0u;
+    page.dirtyMaxX = m_config.colorPageWidth;
+    page.dirtyMaxY = m_config.colorPageHeight;
 }
 
 } // namespace nova::ui

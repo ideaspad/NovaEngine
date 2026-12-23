@@ -27,7 +27,17 @@ inline constexpr uint32_t kDefaultAtlasPageWidth = 1024u;
 inline constexpr uint32_t kDefaultAtlasPageHeight = 1024u;
 inline constexpr uint32_t kDefaultAtlasMaxPages = 2u;
 inline constexpr uint32_t kMaxAtlasPagesHardLimit = 4u;
+inline constexpr uint32_t kDefaultColorAtlasPageWidth = 512u;
+inline constexpr uint32_t kDefaultColorAtlasPageHeight = 512u;
+inline constexpr uint32_t kDefaultColorAtlasMaxPages = 2u;
+inline constexpr uint32_t kMaxColorAtlasPagesHardLimit = 4u;
+inline constexpr uint64_t kDefaultColorAtlasMemoryBudgetBytes = 8u * 1024u * 1024u;
 inline constexpr uint16_t kMaxGlyphPixelSize = 256u;
+
+enum class GlyphPixelFormat : uint8_t {
+    R8Unorm = 0,
+    RGBA8Unorm = 1,
+};
 
 // Guard synthetic DesktopGlyphRasterizer test fixture out of Shipping builds (RFC-0012 §5.1 #10).
 #if !defined(NOVA_UI_ENABLE_DESKTOP_RASTERIZER)
@@ -120,6 +130,10 @@ struct RasterizedGlyphInfo {
     bool isWhitespace = false;
     // A non-zero request must be acknowledged after successful host layout.
     int32_t appliedLetterSpacingPx = 0;
+    GlyphPixelFormat pixelFormat = GlyphPixelFormat::R8Unorm;
+    bool isColorGlyph = false;
+    bool colorFallbackUsed = false;
+    uint32_t colorFormatsDetected = 0;
 };
 
 // Host-pluggable glyph rasterizer interface (FONT-02 / FONT-03).
@@ -127,6 +141,7 @@ class IGlyphRasterizer {
 public:
     virtual ~IGlyphRasterizer() = default;
     [[nodiscard]] virtual bool SupportsTextRuns() const noexcept { return false; }
+    [[nodiscard]] virtual bool SupportsColorGlyphs() const noexcept { return false; }
 
     [[nodiscard]] virtual GlyphRasterizerBackend BackendKind() const noexcept = 0;
     [[nodiscard]] virtual FontFaceMetrics QueryFaceMetrics(StringView family, uint16_t pixelSize, uint16_t weight,
@@ -136,6 +151,16 @@ public:
     // returns false when missing (found=false) or host failed (hostFailed=true).
     [[nodiscard]] virtual bool RasterizeGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outR8Pixels,
                                               RasterizedGlyphInfo& outInfo) noexcept = 0;
+    // Writes premultiplied RGBA8 pixels row-major into outRgba8Pixels (width * height * 4 bytes).
+    // Returns true when a color glyph/run bitmap was produced (outInfo.pixelFormat == RGBA8Unorm).
+    // Returns false with outInfo.hostFailed == false when the glyph is monochrome or absent.
+    [[nodiscard]] virtual bool RasterizeColorGlyph(const GlyphRasterizeRequest& request, Span<uint8_t> outRgba8Pixels,
+                                                   RasterizedGlyphInfo& outInfo) noexcept {
+        (void)request;
+        (void)outRgba8Pixels;
+        outInfo = RasterizedGlyphInfo{};
+        return false;
+    }
 };
 
 [[nodiscard]] bool IsCjkCodepoint(uint32_t cp) noexcept;
@@ -309,6 +334,8 @@ struct AtlasGlyphEntry {
     bool isPlaceholder = false;
     bool isWhitespace = false;
     bool uploadComplete = false;
+    GlyphPixelFormat pixelFormat = GlyphPixelFormat::R8Unorm;
+    bool isColorGlyph = false;
 };
 
 struct GlyphAtlasConfig {
@@ -316,6 +343,10 @@ struct GlyphAtlasConfig {
     uint32_t pageHeight = kDefaultAtlasPageHeight;
     uint32_t maxPages = kDefaultAtlasMaxPages;
     uint32_t paddingPx = kGlyphAtlasPaddingPx;
+    uint32_t colorPageWidth = kDefaultColorAtlasPageWidth;
+    uint32_t colorPageHeight = kDefaultColorAtlasPageHeight;
+    uint32_t colorMaxPages = kDefaultColorAtlasMaxPages;
+    uint64_t colorMemoryBudgetBytes = kDefaultColorAtlasMemoryBudgetBytes;
 };
 
 struct GlyphAtlasStats {
@@ -343,6 +374,22 @@ struct GlyphAtlasStats {
     uint64_t pageSampleSubmissions = 0;
     uint64_t rejectedPageSubmissions = 0;
     uint64_t readerEvictionBlockedCount = 0;
+    uint32_t colorPageWidth = 0;
+    uint32_t colorPageHeight = 0;
+    uint32_t colorMaxPages = 0;
+    uint32_t activeColorPageCount = 0;
+    uint32_t liveColorGlyphCount = 0;
+    uint32_t peakColorGlyphCount = 0;
+    uint64_t colorGlyphsRasterized = 0;
+    uint64_t colorPagesEvicted = 0;
+    uint64_t colorPageGenerationBumps = 0;
+    uint64_t colorInFlightEvictionBlockedCount = 0;
+    uint64_t colorReaderEvictionBlockedCount = 0;
+    uint64_t colorAtlasFullCount = 0;
+    uint64_t colorMemoryBytesAllocated = 0;
+    uint64_t colorMemoryBudgetBytes = 0;
+    uint64_t colorDirtyUploadCount = 0;
+    uint64_t colorDirtyUploadBytes = 0;
 };
 
 struct AtlasPageInfo {
@@ -359,6 +406,7 @@ struct AtlasPageInfo {
     // lastSubmittedToken tracks sampling. Uploads have an independent fence.
     rhi::SubmissionToken lastUploadToken{};
     uint32_t pendingReaders = 0;
+    GlyphPixelFormat pixelFormat = GlyphPixelFormat::R8Unorm;
 };
 
 // Multi-page R8Unorm Shelf-Skyline dynamic glyph atlas with 1px padding,
@@ -392,6 +440,13 @@ public:
     // For synchronous callers that own the current generation only.
     void NotifyPageSubmitted(uint32_t pageIndex, rhi::SubmissionToken token) noexcept;
 
+    // Color-glyph (RGBA8Unorm) page reader pins and GPU submission fences.
+    [[nodiscard]] bool PinColorPage(uint32_t pageIndex, uint32_t pageGeneration) noexcept;
+    void UnpinColorPage(uint32_t pageIndex, uint32_t pageGeneration) noexcept;
+    [[nodiscard]] bool NotifyColorPageSubmitted(uint32_t pageIndex, uint32_t pageGeneration,
+                                                rhi::SubmissionToken token) noexcept;
+    void NotifyColorPageSubmitted(uint32_t pageIndex, rhi::SubmissionToken token) noexcept;
+
     // Resolves or rasterizes a glyph. Never evicts a page pinned in the current frame or in-flight on GPU.
     // Sets outPageEvicted = true when an idle LRU page was evicted and its pageGeneration incremented.
     [[nodiscard]] AtlasGlyphEntry ResolveGlyph(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
@@ -401,6 +456,18 @@ public:
     [[nodiscard]] AtlasGlyphEntry ResolveRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
                                             StringView text, bool rtl, bool* outPageEvicted = nullptr,
                                             int32_t letterSpacingPx = 0) noexcept;
+
+    // Resolves an RGBA8 color glyph (e.g. color emoji) into the bounded color page pool.
+    // Falls back to ResolveGlyph (R8Unorm) when the rasterizer reports a non-color glyph.
+    [[nodiscard]] AtlasGlyphEntry ResolveColorGlyph(const GlyphKey& key, StringView family,
+                                                    IGlyphRasterizer& rasterizer,
+                                                    bool* outPageEvicted = nullptr) noexcept;
+
+    // Resolves an RGBA8 color text run into the bounded color page pool.
+    // Falls back to ResolveRun (R8Unorm) when the rasterizer reports a non-color run.
+    [[nodiscard]] AtlasGlyphEntry ResolveColorRun(GlyphKey key, StringView family, IGlyphRasterizer& rasterizer,
+                                                  StringView text, bool rtl, bool* outPageEvicted = nullptr,
+                                                  int32_t letterSpacingPx = 0) noexcept;
 
     // Invalidates cached entries matching a codepoint (e.g., when recovering from missing/host failure).
     // Returns number of entries removed.
@@ -417,6 +484,14 @@ public:
     [[nodiscard]] Span<const AtlasDirtyRect> LastFlushedDirtyRects() const noexcept {
         return m_lastFlushedRects.AsSpan();
     }
+    [[nodiscard]] AtlasPageInfo GetColorPageInfo(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] Span<const uint8_t> PagePixelsRgba8(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] Span<const AtlasDirtyRect> LastFlushedColorDirtyRects() const noexcept {
+        return m_lastFlushedColorRects.AsSpan();
+    }
+    [[nodiscard]] uint32_t ColorPageGeneration(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] bool IsColorPageInFlight(uint32_t pageIndex) const noexcept;
+    [[nodiscard]] uint32_t InFlightColorPageCount() const noexcept;
     // Independent dirty-rect tracking for premultiplied RGBA8 UI page consumers (G11 / WP-08).
     // Decoupled from R8 FlushDirtyUploads() so callers can flush in either order without losing dirty rects.
     [[nodiscard]] bool HasRgbaDirtyRects(uint32_t pageIndex) const noexcept;
@@ -472,6 +547,27 @@ private:
         Array<uint8_t> pixelsR8;
     };
 
+    struct ColorPage {
+        uint32_t pageIndex = 0;
+        uint32_t pageGeneration = 0;
+        uint64_t lastUsedFrame = 0;
+        rhi::TextureHandle rhiTexture{};
+        rhi::SubmissionToken lastSubmittedToken{};
+        rhi::SubmissionToken lastUploadToken{};
+        uint32_t pendingReaders = 0;
+        bool active = false;
+        bool pinnedInFrame = false;
+        bool dirty = false;
+        uint32_t dirtyMinX = 0;
+        uint32_t dirtyMinY = 0;
+        uint32_t dirtyMaxX = 0;
+        uint32_t dirtyMaxY = 0;
+        uint32_t nextShelfY = 0;
+        uint32_t glyphCount = 0;
+        Array<Shelf> shelves;
+        Array<uint8_t> pixelsRgba8;
+    };
+
     struct RetiredStagingBuffer {
         rhi::BufferHandle buffer{};
         rhi::SubmissionToken retireAfter{};
@@ -481,17 +577,31 @@ private:
     void ReclaimRetiredStagingBuffers() noexcept;
 
     [[nodiscard]] bool IsUploadComplete(const Page& page) const noexcept;
+    [[nodiscard]] bool IsColorUploadComplete(const ColorPage& page) const noexcept;
     [[nodiscard]] Result<rhi::TextureHandle> AllocatePageTexture(rhi::IDevice& device) const noexcept;
+    [[nodiscard]] Result<rhi::TextureHandle> AllocateColorPageTexture(rhi::IDevice& device) const noexcept;
     [[nodiscard]] Result<void> CreatePageTexture(Page& page) noexcept;
+    [[nodiscard]] Result<void> CreateColorPageTexture(ColorPage& page) noexcept;
     void DestroyPageTexture(Page& page) noexcept;
+    void DestroyColorPageTexture(ColorPage& page) noexcept;
     void ResetPageLayout(Page& page, bool reservePlaceholder) noexcept;
+    void ResetColorPageLayout(ColorPage& page) noexcept;
     void WritePlaceholderIntoPage0() noexcept;
     [[nodiscard]] bool TryPackInPage(Page& page, uint32_t width, uint32_t height, uint32_t& outX,
                                      uint32_t& outY) noexcept;
+    [[nodiscard]] bool TryPackInColorPage(ColorPage& page, uint32_t width, uint32_t height, uint32_t& outX,
+                                          uint32_t& outY) noexcept;
     void BlitGlyphToPage(Page& page, uint32_t dstX, uint32_t dstY, uint32_t width, uint32_t height,
                          Span<const uint8_t> srcR8, uint32_t sourceWidth) noexcept;
+    void BlitColorGlyphToPage(ColorPage& page, uint32_t dstX, uint32_t dstY, uint32_t width, uint32_t height,
+                              Span<const uint8_t> srcRgba8) noexcept;
     [[nodiscard]] int32_t FindEvictablePage(uint32_t width, uint32_t height, bool& inFlight) const noexcept;
+    [[nodiscard]] int32_t FindEvictableColorPage(bool& inFlight) const noexcept;
     void EvictPage(uint32_t pageIndex) noexcept;
+    void EvictColorPage(uint32_t pageIndex) noexcept;
+    [[nodiscard]] AtlasGlyphEntry ResolveColorImpl(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
+                                                   bool* outPageEvicted, StringView run, bool rtl,
+                                                   int32_t letterSpacingPx, bool& outFellBackToMonochrome) noexcept;
 
     AllocatorContext m_allocator{};
     GlyphAtlasConfig m_config{};
@@ -502,6 +612,7 @@ private:
     uint64_t m_currentFrame = 1;
 
     FixedArray<Page, kMaxAtlasPagesHardLimit> m_pages{};
+    FixedArray<ColorPage, kMaxColorAtlasPagesHardLimit> m_colorPages{};
     struct RunIdentity {
         explicit RunIdentity(AllocatorContext context) noexcept : text(context) {}
         String text;
@@ -513,6 +624,9 @@ private:
     Array<RunIdentity> m_runs;
     uint16_t m_runCursor = 0;
     uint16_t m_spareRun = kMaxRunIdentities;
+    Array<RunIdentity> m_colorRuns;
+    uint16_t m_colorRunCursor = 0;
+    uint16_t m_colorSpareRun = kMaxRunIdentities;
     [[nodiscard]] AtlasGlyphEntry ResolveImpl(const GlyphKey& key, StringView family, IGlyphRasterizer& rasterizer,
                                              bool* outPageEvicted, StringView run, bool rtl,
                                              int32_t letterSpacingPx = 0, bool allowStrips = false, bool pinForDraw = true) noexcept;
@@ -520,6 +634,10 @@ private:
     Array<GlyphKey> m_liveKeys;
     Array<uint8_t> m_scratchPixels;
     Array<AtlasDirtyRect> m_lastFlushedRects;
+    FlatHashMap<GlyphKey, AtlasGlyphEntry> m_colorGlyphMap;
+    Array<GlyphKey> m_liveColorKeys;
+    Array<uint8_t> m_colorScratchPixels;
+    Array<AtlasDirtyRect> m_lastFlushedColorRects;
     rhi::BufferHandle m_stagingBuffer{};
     uint64_t m_stagingCapacity = 0;
     rhi::SubmissionToken m_stagingLastUploadToken{};
