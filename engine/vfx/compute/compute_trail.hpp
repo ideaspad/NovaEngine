@@ -193,8 +193,21 @@ public:
                                                      uint32_t maxVertexBudget = 65535u,
                                                      uint32_t maxIndexBudget = 196605u) const noexcept;
 
+    // Pure read-only per-viewport strip generation filtered to a single emitterId in a shared multi-emitter page.
+    [[nodiscard]] Result<void> BuildStripForEmitterViewport(uint32_t emitterId, const ComputeViewportRect2D& viewport,
+                                                            uint32_t maxTriangleBudget,
+                                                            ComputeTrailStripOutput& outStrip,
+                                                            uint32_t maxVertexBudget = 65535u,
+                                                            uint32_t maxIndexBudget = 196605u) const noexcept;
+
     // Exports live ordered points for cross-checking against P15 geometry strip builder.
     [[nodiscard]] Result<void> ExportP15Points(Array<ComputeTrailP15Point>& outPoints) const noexcept;
+
+    // Multi-emitter & playGeneration isolation helpers (preventing stale trail history leaking across reused slots).
+    [[nodiscard]] uint32_t LivePointCountForEmitter(uint32_t emitterId) const noexcept;
+    [[nodiscard]] uint32_t LivePointCountForPlayGeneration(uint32_t playGeneration) const noexcept;
+    [[nodiscard]] bool HasStalePlayGenerationRecords(uint32_t activePlayGeneration) const noexcept;
+    [[nodiscard]] uint32_t PurgeStalePlayGenerations(uint32_t activePlayGeneration) noexcept;
 
     [[nodiscard]] uint32_t LivePointCount() const noexcept { return static_cast<uint32_t>(m_records.Size()); }
     [[nodiscard]] uint32_t Capacity() const noexcept { return m_config.capacity; }

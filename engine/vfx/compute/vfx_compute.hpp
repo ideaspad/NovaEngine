@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compute_backend_matrix.hpp"
 #include "compute_drain.hpp"
 #include "compute_kernels.hpp"
 #include "compute_plan.hpp"

@@ -83,6 +83,7 @@ struct ComputeEffectRuntimeDesc {
     ComputeCascadeLimits cascadeLimits{};
     uint32_t asyncSummaryRingCapacity = kDefaultAsyncSummaryRingCapacity;
     Span<const ComputeEmitterRuntimeDesc> emitters{};
+    ComputeEffectBudgetLimits budgetLimits{};
 };
 
 // Bounded input history sample for continuous recovery (particle-compute.md §6, effect-asset.md §4).
@@ -222,9 +223,15 @@ public:
 
     // Resets simulation & drain latches for a new playGeneration with optional quality-tier emission scaling
     // (0=Minimal 25%, 1=Low 50%, 2=Medium 75%, 3=High 100%). Rejects old-playGeneration late tickets cleanly
-    // without emitting duplicate completion notifications.
+    // without emitting duplicate completion notifications. Refuses reuse while PresentPending or DeviceLost.
     [[nodiscard]] Result<void> ReplayWithNewPlayGeneration(uint32_t newPlayGeneration,
                                                            uint32_t qualityTier = 3u) noexcept;
+
+    // Guarded slot reuse requiring completion/cancel, resolved presentation, and GPU fence retirement.
+    // Prevents stale slot reuse on delayed completion or failed draw after compute dispatch.
+    [[nodiscard]] SlotReuseSafetyReport CheckSlotReuseSafety(uint64_t completedFenceValue) const noexcept;
+    [[nodiscard]] Result<void> TryReuseSlotWithFenceCheck(uint32_t newPlayGeneration, uint64_t completedFenceValue,
+                                                          uint32_t qualityTier = 3u) noexcept;
     [[nodiscard]] uint32_t ActiveQualityTier() const noexcept { return m_qualityTier; }
 
     // Injects device loss (invalidates old-device tickets, preserves bounded input history).
@@ -243,6 +250,9 @@ public:
     [[nodiscard]] uint64_t ActiveDeviceGeneration() const noexcept { return m_caps.deviceGeneration; }
     [[nodiscard]] const ComputeGroupGraphResult& GroupGraph() const noexcept { return m_groupGraph; }
     [[nodiscard]] const ComputeEffectPlanReport& PlanReport() const noexcept { return m_planReport; }
+    [[nodiscard]] const ComputeHybridExecutionSchedule& ExecutionSchedule() const noexcept {
+        return m_executionSchedule;
+    }
     [[nodiscard]] const ComputeCascadeStats& CascadeStats() const noexcept { return m_cascadeStats; }
     [[nodiscard]] const DrainCompletionCoordinator& DrainCoordinator() const noexcept { return m_drainCoordinator; }
     [[nodiscard]] DrainCompletionCoordinator& MutableDrainCoordinator() noexcept { return m_drainCoordinator; }
@@ -267,9 +277,10 @@ private:
         ComputeEmitterRuntimeDesc desc{};
         uint32_t groupId = 0u;
         uint32_t expireStepDelta = 1u;
-        uint32_t deathChildEmitterId = 0u;
-        uint32_t deathSpawnCount = 0u;
-        float deathInheritVelocity = 0.0f;
+        uint32_t deathChildCount = 0u;
+        FixedArray<uint32_t, kMaxComputeEmittersPerEffect> deathChildEmitterIds{};
+        FixedArray<uint32_t, kMaxComputeEmittersPerEffect> deathChildSpawnCounts{};
+        FixedArray<float, kMaxComputeEmittersPerEffect> deathChildInheritVelocities{};
         uint8_t cascadeDepth = 0u;
 
         StatePageLayout layout{};
@@ -315,6 +326,8 @@ private:
     ComputeDeviceCapabilities m_caps{};
     ComputeGroupGraphResult m_groupGraph{};
     ComputeEffectPlanReport m_planReport{};
+    ComputeHybridExecutionSchedule m_executionSchedule{};
+    ComputeEffectBudgetLimits m_budgetLimits{};
 
     uint64_t m_assetGuid = 0u;
     uint64_t m_worldKey = 0u;

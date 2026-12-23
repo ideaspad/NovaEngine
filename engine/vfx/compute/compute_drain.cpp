@@ -144,6 +144,88 @@ uint64_t AsyncSummaryRing::InvalidateDeviceGeneration(uint64_t lostDeviceGenerat
     return invalidated;
 }
 
+uint32_t AsyncSummaryRing::CountPendingForInstance(uint64_t worldKey, uint64_t instanceId,
+                                                   uint32_t playGeneration) const noexcept {
+    if (m_capacity == 0u || m_occupied == 0u) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (uint32_t offset = 0u; offset < m_occupied; ++offset) {
+        const uint32_t idx = (m_readCursor + offset) % m_capacity;
+        const AsyncSummaryTicket& ticket = m_slots[idx];
+        if (ticket.state == AsyncSummarySlotState::Free) {
+            continue;
+        }
+        if (ticket.worldKey == worldKey && ticket.instanceId == instanceId &&
+            (playGeneration == 0u || ticket.playGeneration == playGeneration)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint64_t AsyncSummaryRing::HighestPendingFenceValue(uint32_t deviceEpoch) const noexcept {
+    if (m_capacity == 0u || m_occupied == 0u) {
+        return 0u;
+    }
+    uint64_t highest = 0u;
+    for (uint32_t offset = 0u; offset < m_occupied; ++offset) {
+        const uint32_t idx = (m_readCursor + offset) % m_capacity;
+        const AsyncSummaryTicket& ticket = m_slots[idx];
+        if (ticket.state == AsyncSummarySlotState::Free) {
+            continue;
+        }
+        if (ticket.completionToken.epoch == deviceEpoch && ticket.completionToken.value > highest) {
+            highest = ticket.completionToken.value;
+        }
+    }
+    return highest;
+}
+
+uint64_t AsyncSummaryRing::ReclaimCompletedStaleTickets(uint64_t worldKey, uint64_t instanceId,
+                                                        uint32_t activePlayGeneration, uint32_t deviceEpoch,
+                                                        uint64_t completedFenceValue) noexcept {
+    if (m_capacity == 0u || m_occupied == 0u) {
+        return 0u;
+    }
+    FixedArray<AsyncSummaryTicket, kMaxAsyncSummaryRingCapacity> survivors{};
+    uint32_t survivingCount = 0u;
+    uint64_t reclaimed = 0u;
+
+    for (uint32_t offset = 0u; offset < m_occupied; ++offset) {
+        const uint32_t idx = (m_readCursor + offset) % m_capacity;
+        const AsyncSummaryTicket& ticket = m_slots[idx];
+        if (ticket.state == AsyncSummarySlotState::Free) {
+            continue;
+        }
+        const bool isStalePlayGen = (ticket.worldKey == worldKey && ticket.instanceId == instanceId &&
+                                     ticket.playGeneration != activePlayGeneration);
+        const bool fenceDone =
+            (ticket.completionToken.epoch == deviceEpoch && ticket.completionToken.value <= completedFenceValue);
+        if (isStalePlayGen && fenceDone) {
+            ++reclaimed;
+        } else {
+            survivors[survivingCount] = ticket;
+            survivors[survivingCount].slotIndex = survivingCount;
+            ++survivingCount;
+        }
+    }
+
+    if (reclaimed > 0u) {
+        for (uint32_t i = 0u; i < m_capacity; ++i) {
+            if (i < survivingCount) {
+                m_slots[i] = survivors[i];
+            } else {
+                m_slots[i] = AsyncSummaryTicket{};
+            }
+        }
+        m_occupied = survivingCount;
+        m_readCursor = 0u;
+        m_writeCursor = survivingCount % m_capacity;
+    }
+    return reclaimed;
+}
+
 // ============================================================================
 // DrainCompletionCoordinator
 // ============================================================================
@@ -189,6 +271,10 @@ Result<void> DrainCompletionCoordinator::ResetForNewPlayGeneration(uint64_t worl
     m_completionDispatched = false;
     m_suppressHistoryNotifications = false;
     m_hasPendingRetry = false;
+    m_postDispatchDrawFailed = false;
+    m_deviceLost = false;
+    m_failedDrawSubmitId = 0u;
+    m_highestSubmittedFence = 0u;
     m_confirmedCompletionStep = 0u;
 
     for (uint32_t g = 0u; g < kMaxComputeDependencyGroups; ++g) {
@@ -240,6 +326,9 @@ void DrainCompletionCoordinator::TrySubmitSummaries(uint64_t advanceSeq, uint64_
 
         if (m_ring.TryEnqueue(m_deviceGeneration, m_worldKey, m_instanceId, summary, completionToken)) {
             ++m_counters.summariesEnqueued;
+            if (completionToken.value > m_highestSubmittedFence) {
+                m_highestSubmittedFence = completionToken.value;
+            }
             m_groupSummaryPendingRetry[g] = false;
         } else {
             // Ring full: preserve GPU latched step and retry on next available poll/submit without blocking.
@@ -348,6 +437,7 @@ void DrainCompletionCoordinator::OnDeviceLost() noexcept {
     if (!m_initialized) {
         return;
     }
+    m_deviceLost = true;
     m_counters.ticketsInvalidatedOnDeviceLost += m_ring.InvalidateDeviceGeneration(m_deviceGeneration);
     // Keep m_completionDispatched intact (device loss MUST NOT reset already-dispatched completion!).
     // Unconfirmed latched groups will retry after rebuild.
@@ -366,6 +456,102 @@ void DrainCompletionCoordinator::OnDeviceRebuilt(uint64_t nextDeviceGeneration) 
         return;
     }
     m_deviceGeneration = nextDeviceGeneration;
+    m_deviceLost = false;
+    m_postDispatchDrawFailed = false;
+    m_failedDrawSubmitId = 0u;
+}
+
+void DrainCompletionCoordinator::MarkPostDispatchDrawFailed(uint64_t submitId) noexcept {
+    if (!m_initialized) {
+        return;
+    }
+    m_postDispatchDrawFailed = true;
+    m_failedDrawSubmitId = submitId;
+    ++m_counters.postDispatchDrawFailuresRecorded;
+}
+
+void DrainCompletionCoordinator::ResolvePostDispatchDrawFailure(uint64_t submitId) noexcept {
+    if (!m_initialized || !m_postDispatchDrawFailed) {
+        return;
+    }
+    if (submitId == 0u || submitId >= m_failedDrawSubmitId) {
+        m_postDispatchDrawFailed = false;
+        m_failedDrawSubmitId = 0u;
+    }
+}
+
+SlotReuseSafetyReport DrainCompletionCoordinator::CheckSlotReuseSafety(uint32_t deviceEpoch,
+                                                                       uint64_t completedFenceValue) const noexcept {
+    SlotReuseSafetyReport rep{};
+    if (!m_initialized) {
+        rep.blockReason = SlotReuseBlockReason::NotInitialized;
+        return rep;
+    }
+    rep.inFlightTicketCount = m_ring.CountPendingForInstance(m_worldKey, m_instanceId, m_playGeneration);
+    rep.highestPendingFence = m_ring.HighestPendingFenceValue(deviceEpoch);
+    if (m_highestSubmittedFence > rep.highestPendingFence) {
+        rep.highestPendingFence = m_highestSubmittedFence;
+    }
+    rep.failedDrawSubmitId = m_failedDrawSubmitId;
+
+    if (m_deviceLost) {
+        rep.blockReason = SlotReuseBlockReason::DeviceLostPendingRebuild;
+        return rep;
+    }
+    if (m_postDispatchDrawFailed) {
+        rep.blockReason = SlotReuseBlockReason::PostDispatchDrawFailed;
+        return rep;
+    }
+    if (!m_canceled && !m_completionDispatched) {
+        if (m_hasPendingRetry) {
+            rep.blockReason = SlotReuseBlockReason::PendingSummaryRetry;
+            return rep;
+        }
+        if (rep.inFlightTicketCount > 0u || completedFenceValue < rep.highestPendingFence) {
+            rep.blockReason = SlotReuseBlockReason::PendingAsyncSummaryInFlight;
+            return rep;
+        }
+        rep.blockReason = SlotReuseBlockReason::GroupStillRunning;
+        return rep;
+    }
+    // Even if canceled or completed, wait until GPU fence passes any in-flight tickets for this playGeneration.
+    if (rep.inFlightTicketCount > 0u && completedFenceValue < rep.highestPendingFence) {
+        rep.blockReason = SlotReuseBlockReason::PendingAsyncSummaryInFlight;
+        return rep;
+    }
+    if (completedFenceValue < m_highestSubmittedFence) {
+        rep.blockReason = SlotReuseBlockReason::PendingAsyncSummaryInFlight;
+        return rep;
+    }
+
+    rep.safeToReuse = true;
+    rep.blockReason = SlotReuseBlockReason::Safe;
+    return rep;
+}
+
+Result<void> DrainCompletionCoordinator::TryReuseSlotForNewPlayGeneration(
+    uint64_t worldKey, uint64_t instanceId, uint32_t newPlayGeneration, uint64_t deviceGeneration, uint32_t groupCount,
+    uint32_t deviceEpoch, uint64_t completedFenceValue) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeDrainError(ErrorCode::InvalidState, "DrainCompletionCoordinator not initialized", 10u));
+    }
+    if (newPlayGeneration == 0u || newPlayGeneration <= m_playGeneration) {
+        return Result<void>::Failure(
+            MakeDrainError(ErrorCode::InvalidArgument, "newPlayGeneration must strictly increase", 11u));
+    }
+    const SlotReuseSafetyReport safety = CheckSlotReuseSafety(deviceEpoch, completedFenceValue);
+    if (!safety.safeToReuse) {
+        ++m_counters.staleSlotReuseRejected;
+        return Result<void>::Failure(MakeDrainError(
+            ErrorCode::InvalidState,
+            "slot reuse rejected: delayed completion, pending summary, or post-dispatch draw failure still active",
+            static_cast<uint32_t>(safety.blockReason)));
+    }
+    // Reclaim any completed tickets from the previous playGeneration before activating the new generation.
+    m_counters.staleTicketsReclaimed += m_ring.ReclaimCompletedStaleTickets(
+        m_worldKey, m_instanceId, newPlayGeneration, deviceEpoch, completedFenceValue);
+    return ResetForNewPlayGeneration(worldKey, instanceId, newPlayGeneration, deviceGeneration, groupCount);
 }
 
 InstanceCompletionStatus DrainCompletionCoordinator::Status() const noexcept {

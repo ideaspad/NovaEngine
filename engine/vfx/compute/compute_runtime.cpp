@@ -95,6 +95,8 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
         pi.requiresStatefulHistory = ed.requiresStatefulHistory || ed.hasTrail || (ed.deathParentEmitterId != 0u);
         pi.hasTrailHistory = ed.hasTrail;
         pi.cpuEquivalentAvailable = ed.cpuEquivalentAvailable;
+        pi.deathSpawnCount = ed.deathSpawnCount;
+        pi.trailCapacity = ed.hasTrail ? ed.trailConfig.capacity : 0u;
         planInputs[i] = pi;
     }
 
@@ -104,11 +106,11 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
         return Result<void>::Failure(graphRes.GetError());
     }
 
-    // 2. Evaluate execution plan & ForceGpu capability gate atomically BEFORE allocating or mutating active state.
-    const Result<ComputeEffectPlanReport> planRes =
-        SelectComputeEffectPlan(graphRes.Value(), caps, desc.requestedMode, desc.recoveryPolicy);
-    if (planRes.IsErr()) {
-        return Result<void>::Failure(planRes.GetError());
+    // 2. Evaluate hybrid execution schedule & ForceGpu capability/budget gate atomically BEFORE allocating state.
+    const Result<ComputeHybridExecutionSchedule> schedRes = BuildHybridExecutionSchedule(
+        graphRes.Value(), caps, desc.requestedMode, desc.recoveryPolicy, desc.budgetLimits);
+    if (schedRes.IsErr()) {
+        return Result<void>::Failure(schedRes.GetError());
     }
 
     // 3. Build complete candidate emitter array before swapping into *this (zero partial publish on failure).
@@ -161,7 +163,7 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
         (void)candidateEmitters.TryPushBack(std::move(st));
     }
 
-    // Wire parent -> child death cascade metadata and cascade depths.
+    // Wire parent -> child death cascade fan-out metadata in deterministic child emitterId order.
     for (uint32_t i = 0u; i < n; ++i) {
         const uint32_t parentId = candidateEmitters[i].desc.deathParentEmitterId;
         if (parentId == 0u) {
@@ -169,28 +171,35 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
         }
         for (uint32_t j = 0u; j < n; ++j) {
             if (candidateEmitters[j].desc.emitterId == parentId) {
-                candidateEmitters[j].deathChildEmitterId = candidateEmitters[i].desc.emitterId;
-                candidateEmitters[j].deathSpawnCount = candidateEmitters[i].desc.deathSpawnCount;
-                candidateEmitters[j].deathInheritVelocity = candidateEmitters[i].desc.deathInheritVelocity;
+                EmitterState& parentEm = candidateEmitters[j];
+                if (parentEm.deathChildCount < kMaxComputeEmittersPerEffect) {
+                    const uint32_t slot = parentEm.deathChildCount++;
+                    parentEm.deathChildEmitterIds[slot] = candidateEmitters[i].desc.emitterId;
+                    parentEm.deathChildSpawnCounts[slot] = candidateEmitters[i].desc.deathSpawnCount;
+                    parentEm.deathChildInheritVelocities[slot] = candidateEmitters[i].desc.deathInheritVelocity;
+                }
                 break;
             }
         }
     }
-    for (uint32_t i = 0u; i < n; ++i) {
-        uint8_t d = 0u;
-        uint32_t curParent = candidateEmitters[i].desc.deathParentEmitterId;
-        while (curParent != 0u && d <= kMaxCascadeDepth) {
-            ++d;
-            uint32_t nextParent = 0u;
-            for (uint32_t j = 0u; j < n; ++j) {
-                if (candidateEmitters[j].desc.emitterId == curParent) {
-                    nextParent = candidateEmitters[j].desc.deathParentEmitterId;
-                    break;
-                }
+    for (uint32_t j = 0u; j < n; ++j) {
+        EmitterState& parentEm = candidateEmitters[j];
+        for (uint32_t a = 1u; a < parentEm.deathChildCount; ++a) {
+            const uint32_t idKey = parentEm.deathChildEmitterIds[a];
+            const uint32_t cntKey = parentEm.deathChildSpawnCounts[a];
+            const float inhKey = parentEm.deathChildInheritVelocities[a];
+            uint32_t b = a;
+            while (b > 0u && idKey < parentEm.deathChildEmitterIds[b - 1u]) {
+                parentEm.deathChildEmitterIds[b] = parentEm.deathChildEmitterIds[b - 1u];
+                parentEm.deathChildSpawnCounts[b] = parentEm.deathChildSpawnCounts[b - 1u];
+                parentEm.deathChildInheritVelocities[b] = parentEm.deathChildInheritVelocities[b - 1u];
+                --b;
             }
-            curParent = nextParent;
+            parentEm.deathChildEmitterIds[b] = idKey;
+            parentEm.deathChildSpawnCounts[b] = cntKey;
+            parentEm.deathChildInheritVelocities[b] = inhKey;
         }
-        candidateEmitters[i].cascadeDepth = d;
+        candidateEmitters[j].cascadeDepth = graphRes.Value().emitterCascadeDepth[j];
     }
 
     DrainCompletionCoordinator candidateDrain{};
@@ -214,7 +223,9 @@ Result<void> ComputeParticleRuntime::Initialize(AllocatorContext allocator, cons
     m_allocator = allocator;
     m_caps = caps;
     m_groupGraph = graphRes.Value();
-    m_planReport = planRes.Value();
+    m_executionSchedule = schedRes.Value();
+    m_planReport = m_executionSchedule.planReport;
+    m_budgetLimits = desc.budgetLimits;
     m_assetGuid = desc.assetGuid;
     m_worldKey = desc.worldKey;
     m_instanceId = desc.instanceId;
@@ -482,17 +493,39 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
         simParams.sizeOverLife = em.desc.sizeOverLife;
         simParams.colorOverLife = em.desc.colorOverLife;
         simParams.alphaOverLife = em.desc.alphaOverLife;
-        simParams.emitDeathEvents = (em.deathChildEmitterId != 0u && em.deathSpawnCount > 0u);
-        simParams.deathChildEmitterId = em.deathChildEmitterId;
-        simParams.deathSpawnCount = em.deathSpawnCount;
-        simParams.deathInheritVelocity = em.deathInheritVelocity;
+        simParams.emitDeathEvents = (em.deathChildCount > 0u && em.deathChildSpawnCounts[0u] > 0u);
+        simParams.deathChildEmitterId = em.deathChildCount > 0u ? em.deathChildEmitterIds[0u] : 0u;
+        simParams.deathSpawnCount = em.deathChildCount > 0u ? em.deathChildSpawnCounts[0u] : 0u;
+        simParams.deathInheritVelocity = em.deathChildCount > 0u ? em.deathChildInheritVelocities[0u] : 0.0f;
 
+        const size_t deathEventsBefore = stepDeathEvents.Size();
         Array<uint32_t> aliveBits(m_allocator);
         Array<ComputeParticleRecord> staging(m_allocator);
         const Result<uint32_t> ageRes =
             KernelAgeAndMark(readPage, simParams, targetStep, aliveBits, staging, stepDeathEvents);
         if (ageRes.IsErr()) {
             return Result<void>::Failure(ageRes.GetError());
+        }
+
+        // Multi-child fan-out: emit deterministic death events for additional children (triggerOrder = 1..deathChildCount-1).
+        if (em.deathChildCount > 1u && stepDeathEvents.Size() > deathEventsBefore) {
+            const size_t baseNewCount = stepDeathEvents.Size() - deathEventsBefore;
+            for (uint32_t c = 1u; c < em.deathChildCount; ++c) {
+                if (em.deathChildSpawnCounts[c] == 0u) {
+                    continue;
+                }
+                for (size_t eIdx = 0u; eIdx < baseNewCount; ++eIdx) {
+                    ComputeDeathEvent fanEv = stepDeathEvents[deathEventsBefore + eIdx];
+                    fanEv.childEmitterId = em.deathChildEmitterIds[c];
+                    fanEv.spawnCount = em.deathChildSpawnCounts[c];
+                    fanEv.inheritVelocity = em.deathChildInheritVelocities[c];
+                    fanEv.triggerOrder = c;
+                    if (!PushBackGrowing(stepDeathEvents, fanEv)) {
+                        return Result<void>::Failure(
+                            MakeRuntimeError(ErrorCode::OutOfMemory, "fan-out death event push failed", 19u));
+                    }
+                }
+            }
         }
 
         if (recordDiagnostics) {
@@ -644,8 +677,10 @@ Result<void> ComputeParticleRuntime::ExecuteSingleSubstepOnCandidates(
     }
 
     // Phase B: Sub-Emitter Cascade (after ALL emitters have compacted & accepted normal emissions).
+    // Processed in deterministic topological order (depth 1 before depth 2) for multi-level cascades.
     if (!stepDeathEvents.IsEmpty()) {
-        for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        for (uint32_t ord = 0u; ord < m_groupGraph.emitterCount; ++ord) {
+            const uint32_t i = m_groupGraph.topologicalOrder[ord];
             EmitterState& child = m_emitters[i];
             if (child.desc.deathParentEmitterId == 0u) {
                 continue;
@@ -950,8 +985,10 @@ Result<ComputeRoundResult> ComputeParticleRuntime::AdvanceSubsteps(
     round.simulationCommitted = true;
 
     if (fault.failPresentAfterSubmit) {
-        // Simulation was accepted by the device; ONLY presentation failed -> prohibit re-simulating!
+        // Simulation was accepted by the device; ONLY presentation failed -> prohibit re-simulating
+        // and block stale slot reuse until presentation is retried and resolved!
         m_deviceState = ComputeRuntimeDeviceState::PresentPending;
+        m_drainCoordinator.MarkPostDispatchDrawFailed(m_submitId);
         round.presentationSucceeded = false;
         return Result<ComputeRoundResult>::Success(round);
     }
@@ -969,6 +1006,7 @@ Result<void> ComputeParticleRuntime::RetryPresentationOnly() noexcept {
     }
     if (m_deviceState == ComputeRuntimeDeviceState::PresentPending) {
         m_deviceState = ComputeRuntimeDeviceState::Ready;
+        m_drainCoordinator.ResolvePostDispatchDrawFailure(m_submitId);
     }
     return Result<void>::Success();
 }
@@ -1007,12 +1045,14 @@ Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportReq
 
         const Result<void> visInit = draw.visibleList.Initialize(m_allocator, em.desc.maxParticles);
         if (visInit.IsErr()) {
+            outOutput.Clear();
             return visInit;
         }
         const Result<void> visRes = KernelBuildVisibleList(
             em.committedPage, request.viewport, m_lastCommittedAnchor, em.desc.localSpace, m_committedStep, m_stepDt,
             request.sortMode, em.desc.workgroupSize, m_allocator, draw.visibleList);
         if (visRes.IsErr()) {
+            outOutput.Clear();
             return visRes;
         }
 
@@ -1041,6 +1081,7 @@ Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportReq
         if (dec.selectedPath == ComputeExecutionPath::ComputeGpu) {
             const Result<void> pfDirect = PreflightComputeDirectDraw(draw.directDraw, m_caps, em.layout.layoutDigest);
             if (pfDirect.IsErr()) {
+                outOutput.Clear();
                 return pfDirect;
             }
         }
@@ -1054,6 +1095,7 @@ Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportReq
                 draw.visibleList.visibleCount, !fault.omitIndirectBarrier);
             const Result<void> pfInd = PreflightComputeIndirectDraw(draw.indirectDraw, m_caps, em.layout.layoutDigest);
             if (pfInd.IsErr()) {
+                outOutput.Clear();
                 return pfInd;
             }
         } else {
@@ -1065,11 +1107,13 @@ Result<void> ComputeParticleRuntime::ExtractForViewport(const ComputeViewportReq
             draw.hasTrailStrip = true;
             const Result<void> stInit = draw.trailStrip.Initialize(m_allocator);
             if (stInit.IsErr()) {
+                outOutput.Clear();
                 return stInit;
             }
             const Result<void> stripRes =
                 em.committedTrail.BuildStripForViewport(request.viewport, request.trailTriangleBudget, draw.trailStrip);
             if (stripRes.IsErr()) {
+                outOutput.Clear();
                 return stripRes;
             }
         }
@@ -1111,6 +1155,10 @@ Result<void> ComputeParticleRuntime::ReplayWithNewPlayGeneration(uint32_t newPla
     }
     if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::DeviceLost, "cannot replay while device lost", 56u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::PresentPending || m_drainCoordinator.HasUnresolvedDrawFailure()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "cannot reuse slot while post-dispatch presentation is pending", 59u));
     }
     if (newPlayGeneration == 0u || newPlayGeneration <= m_playGeneration) {
         return Result<void>::Failure(
@@ -1172,6 +1220,105 @@ Result<void> ComputeParticleRuntime::ReplayWithNewPlayGeneration(uint32_t newPla
     return Result<void>::Success();
 }
 
+SlotReuseSafetyReport ComputeParticleRuntime::CheckSlotReuseSafety(uint64_t completedFenceValue) const noexcept {
+    if (!m_initialized) {
+        return SlotReuseSafetyReport{};
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        SlotReuseSafetyReport rep =
+            m_drainCoordinator.CheckSlotReuseSafety(DeviceEpochFromGeneration(m_caps.deviceGeneration), completedFenceValue);
+        rep.safeToReuse = false;
+        rep.blockReason = SlotReuseBlockReason::DeviceLostPendingRebuild;
+        return rep;
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::PresentPending) {
+        SlotReuseSafetyReport rep =
+            m_drainCoordinator.CheckSlotReuseSafety(DeviceEpochFromGeneration(m_caps.deviceGeneration), completedFenceValue);
+        rep.safeToReuse = false;
+        rep.blockReason = SlotReuseBlockReason::PostDispatchDrawFailed;
+        return rep;
+    }
+    return m_drainCoordinator.CheckSlotReuseSafety(DeviceEpochFromGeneration(m_caps.deviceGeneration), completedFenceValue);
+}
+
+Result<void> ComputeParticleRuntime::TryReuseSlotWithFenceCheck(uint32_t newPlayGeneration,
+                                                                uint64_t completedFenceValue,
+                                                                uint32_t qualityTier) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "runtime uninitialized", 70u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::DeviceLost) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::DeviceLost, "cannot reuse slot while device lost", 71u));
+    }
+    if (m_deviceState == ComputeRuntimeDeviceState::PresentPending || m_drainCoordinator.HasUnresolvedDrawFailure()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "cannot reuse slot while post-dispatch presentation is pending", 72u));
+    }
+    if (newPlayGeneration == 0u || newPlayGeneration <= m_playGeneration) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "newPlayGeneration must strictly increase", 73u));
+    }
+    if (qualityTier > 3u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "qualityTier must be in 0..3", 74u));
+    }
+
+    const uint32_t epoch = DeviceEpochFromGeneration(m_caps.deviceGeneration);
+    const Result<void> guardedReset = m_drainCoordinator.TryReuseSlotForNewPlayGeneration(
+        m_worldKey, m_instanceId, newPlayGeneration, m_caps.deviceGeneration, m_groupGraph.groupCount, epoch,
+        completedFenceValue);
+    if (guardedReset.IsErr()) {
+        return guardedReset;
+    }
+
+    static constexpr uint32_t kTierScalePct[4] = {25u, 50u, 75u, 100u};
+    const uint32_t scalePct = kTierScalePct[qualityTier];
+
+    for (size_t i = 0u; i < m_emitters.Size(); ++i) {
+        EmitterState& em = m_emitters[i];
+        em.committedPage.ClearContents();
+        em.candidatePageA.ClearContents();
+        em.candidatePageB.ClearContents();
+        if (em.desc.hasTrail) {
+            (void)em.committedTrail.PurgeStalePlayGenerations(newPlayGeneration);
+            (void)em.candidateTrail.PurgeStalePlayGenerations(newPlayGeneration);
+            em.committedTrail.ClearHistory();
+            em.candidateTrail.ClearHistory();
+        }
+        em.committedTotalDropped = 0u;
+        em.candidateTotalDropped = 0u;
+        em.committedRateResidual = 0.0;
+        em.candidateRateResidual = 0.0;
+        for (uint32_t b = 0u; b < kMaxComputeBurstsPerEmitter; ++b) {
+            em.committedBurstCyclesFired[b] = 0u;
+            em.candidateBurstCyclesFired[b] = 0u;
+            if (b < em.desc.burstCount) {
+                const uint32_t baseCount = em.baseBurstCounts[b];
+                if (baseCount > 0u) {
+                    uint32_t scaled =
+                        static_cast<uint32_t>((static_cast<uint64_t>(baseCount) * scalePct + 50u) / 100u);
+                    if (scaled == 0u) {
+                        scaled = 1u;
+                    }
+                    em.desc.bursts[b].count = scaled > baseCount ? baseCount : scaled;
+                }
+            }
+        }
+    }
+
+    m_playGeneration = newPlayGeneration;
+    m_qualityTier = qualityTier;
+    m_committedStep = 0u;
+    m_stepZeroExecuted = false;
+    m_lastCommittedAnchor = Vec2(0.0f, 0.0f);
+    m_anchorHistory.Clear();
+    m_cascadeStats = ComputeCascadeStats{};
+    m_lastRoundDispatches.Clear();
+    m_lastRoundBarriers.Clear();
+    m_deviceState = ComputeRuntimeDeviceState::Ready;
+    return Result<void>::Success();
+}
+
 void ComputeParticleRuntime::MarkDeviceLost() noexcept {
     if (!m_initialized) {
         return;
@@ -1190,12 +1337,12 @@ Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabi
             MakeRuntimeError(ErrorCode::InvalidArgument, "new deviceGeneration must strictly increase", 61u));
     }
 
-    // Re-validate plan against rebuilt device capabilities (never reuse old pipelines!).
-    const Result<ComputeEffectPlanReport> newPlanRes =
-        SelectComputeEffectPlan(m_groupGraph, newCaps, m_requestedMode, m_recoveryPolicy);
-    if (newPlanRes.IsErr()) {
+    // Re-validate hybrid schedule against rebuilt device capabilities (never reuse old pipelines!).
+    const Result<ComputeHybridExecutionSchedule> newSchedRes = BuildHybridExecutionSchedule(
+        m_groupGraph, newCaps, m_requestedMode, m_recoveryPolicy, m_budgetLimits);
+    if (newSchedRes.IsErr()) {
         m_deviceState = ComputeRuntimeDeviceState::DeviceLost;
-        return Result<void>::Failure(newPlanRes.GetError());
+        return Result<void>::Failure(newSchedRes.GetError());
     }
 
     if (failLastPipelineRebuild) {
@@ -1211,7 +1358,8 @@ Result<void> ComputeParticleRuntime::RebuildAndRecover(const ComputeDeviceCapabi
     // Rebind new device epoch/capabilities and replay bounded input history from step 0 -> targetStep
     // with historical external notifications suppressed!
     m_caps = newCaps;
-    m_planReport = newPlanRes.Value();
+    m_executionSchedule = newSchedRes.Value();
+    m_planReport = m_executionSchedule.planReport;
     AssignDeviceHandles(DeviceEpochFromGeneration(newCaps.deviceGeneration));
     m_drainCoordinator.OnDeviceRebuilt(newCaps.deviceGeneration);
 

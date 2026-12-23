@@ -86,6 +86,24 @@ enum class InstanceCompletionStatus : uint8_t {
     Canceled = 3u,
 };
 
+enum class SlotReuseBlockReason : uint8_t {
+    Safe = 0u,
+    NotInitialized = 1u,
+    GroupStillRunning = 2u,
+    PendingAsyncSummaryInFlight = 3u,
+    PendingSummaryRetry = 4u,
+    PostDispatchDrawFailed = 5u,
+    DeviceLostPendingRebuild = 6u,
+};
+
+struct SlotReuseSafetyReport {
+    bool safeToReuse = false;
+    SlotReuseBlockReason blockReason = SlotReuseBlockReason::NotInitialized;
+    uint32_t inFlightTicketCount = 0u;
+    uint64_t highestPendingFence = 0u;
+    uint64_t failedDrawSubmitId = 0u;
+};
+
 struct DrainCoordinatorCounters {
     uint64_t summariesEnqueued = 0u;
     uint64_t summariesDelayedRingFull = 0u;
@@ -98,6 +116,9 @@ struct DrainCoordinatorCounters {
     uint64_t rebuildHistorySuppressed = 0u;
     uint64_t ticketsInvalidatedOnDeviceLost = 0u;
     uint64_t lastReclaimToken = 0u;
+    uint64_t staleSlotReuseRejected = 0u;
+    uint64_t postDispatchDrawFailuresRecorded = 0u;
+    uint64_t staleTicketsReclaimed = 0u;
 };
 
 // Bounded async summary ring (particle-runtime.md §4.2).
@@ -127,6 +148,16 @@ public:
 
     // Invalidates all tickets belonging to an obsolete deviceGeneration (e.g. device lost).
     [[nodiscard]] uint64_t InvalidateDeviceGeneration(uint64_t lostDeviceGeneration) noexcept;
+
+    // Inspects active in-flight / unread tickets for slot-reuse safety checks.
+    [[nodiscard]] uint32_t CountPendingForInstance(uint64_t worldKey, uint64_t instanceId,
+                                                   uint32_t playGeneration) const noexcept;
+    [[nodiscard]] uint64_t HighestPendingFenceValue(uint32_t deviceEpoch) const noexcept;
+
+    // Reclaims ONLY fence-completed tickets belonging to older playGenerations without touching active/in-flight slots.
+    [[nodiscard]] uint64_t ReclaimCompletedStaleTickets(uint64_t worldKey, uint64_t instanceId,
+                                                        uint32_t activePlayGeneration, uint32_t deviceEpoch,
+                                                        uint64_t completedFenceValue) noexcept;
 
 private:
     uint32_t m_capacity = 0u;
@@ -175,6 +206,22 @@ public:
     void OnDeviceLost() noexcept;
     void OnDeviceRebuilt(uint64_t nextDeviceGeneration) noexcept;
 
+    // Tracks post-dispatch draw/present failure so stale slot reuse is blocked until resolved.
+    void MarkPostDispatchDrawFailed(uint64_t submitId) noexcept;
+    void ResolvePostDispatchDrawFailure(uint64_t submitId) noexcept;
+    [[nodiscard]] bool HasUnresolvedDrawFailure() const noexcept { return m_postDispatchDrawFailed; }
+
+    // Evaluates whether this effect instance slot is safe to reclaim/reuse for a new playGeneration.
+    [[nodiscard]] SlotReuseSafetyReport CheckSlotReuseSafety(uint32_t deviceEpoch,
+                                                             uint64_t completedFenceValue) const noexcept;
+
+    // Guarded slot reuse: rejects with ErrorCode::InvalidState when delayed completion, pending summary retry,
+    // unresolved post-dispatch draw failure, or device loss prevents safe slot reuse.
+    [[nodiscard]] Result<void> TryReuseSlotForNewPlayGeneration(uint64_t worldKey, uint64_t instanceId,
+                                                                uint32_t newPlayGeneration, uint64_t deviceGeneration,
+                                                                uint32_t groupCount, uint32_t deviceEpoch,
+                                                                uint64_t completedFenceValue) noexcept;
+
     // Controls history notification suppression during continuous-recovery replay.
     void SetSuppressHistoryNotifications(bool suppress) noexcept { m_suppressHistoryNotifications = suppress; }
 
@@ -203,6 +250,10 @@ private:
     bool m_completionDispatched = false;
     bool m_suppressHistoryNotifications = false;
     bool m_hasPendingRetry = false;
+    bool m_postDispatchDrawFailed = false;
+    bool m_deviceLost = false;
+    uint64_t m_failedDrawSubmitId = 0u;
+    uint64_t m_highestSubmittedFence = 0u;
     uint64_t m_confirmedCompletionStep = 0u;
 
     FixedArray<GroupDrainLatch, kMaxComputeDependencyGroups> m_groupLatches{};

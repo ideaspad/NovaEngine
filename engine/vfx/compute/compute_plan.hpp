@@ -54,6 +54,12 @@ enum class ComputeExclusionReason : uint8_t {
     MissingKernelVariant = 16u,
     SingleIndirectNotSupported = 17u,
     TamperedCapability = 18u,
+    EffectStorageBudgetExceeded = 19u,
+    DispatchBudgetExceeded = 20u,
+    IndirectDrawBudgetExceeded = 21u,
+    BarrierPhaseBudgetExceeded = 22u,
+    CascadeFanOutBudgetExceeded = 23u,
+    GpuParticleBudgetExceeded = 24u,
 };
 
 [[nodiscard]] const char* ComputeExclusionReasonName(ComputeExclusionReason reason) noexcept;
@@ -112,12 +118,23 @@ struct ComputeEmitterPlanInput {
     bool requiresStatefulHistory = false; // speedLimit, state noise, dynamic force, cascade, trail
     bool hasTrailHistory = false;
     bool cpuEquivalentAvailable = true;
+
+    // Optional cascade fan-out & trail sizing metadata for cross-group budget aggregation.
+    uint32_t deathSpawnCount = 0u;
+    uint32_t trailCapacity = 0u;
+};
+
+struct ComputeGraphBuildOptions {
+    uint8_t maxCascadeDepth = kMaxCascadeDepth;
+    uint32_t maxFanOutChildrenPerParent = kMaxComputeEmittersPerEffect;
+    uint32_t maxCascadeFanOutBudgetPerStep = 0u; // 0 = unbounded at graph stage
 };
 
 // One locked dependency group (e.g. {10}, {20, 30}, {40} for the 4-node effect).
 // All members in a group MUST execute on the exact same backend (never GPU parent -> CPU child).
 struct ComputeDependencyGroup {
     uint32_t groupId = 0u;
+    uint32_t minEmitterId = 0u;
     uint32_t memberCount = 0u;
     FixedArray<uint32_t, kMaxComputeEmittersPerEffect> memberIndices{};
     FixedArray<uint32_t, kMaxComputeEmittersPerEffect> memberEmitterIds{};
@@ -136,12 +153,27 @@ struct ComputeDependencyGroup {
     uint32_t requiredComputeWriteBindings = 0u;
     uint32_t requiredVertexReadBindings = 0u;
     uint64_t estimatedStateBytes = 0u;
+
+    // Cross-group budget & cascade fan-out aggregates for hybrid planning.
+    uint32_t totalFanOutChildren = 0u;
+    uint32_t maxCascadeFanOutPerStep = 0u;
+    uint64_t estimatedTrailBytes = 0u;
+    uint64_t estimatedScratchBytes = 0u;
+    uint64_t estimatedTotalGpuBytes = 0u;
+    uint32_t estimatedDispatchesPerSubstep = 0u;
+    uint32_t estimatedBarrierPhases = 0u;
 };
 
 struct ComputeGroupGraphResult {
     uint32_t groupCount = 0u;
+    uint32_t emitterCount = 0u;
+    uint8_t maxEffectCascadeDepth = 0u;
+    uint32_t totalEstimatedCascadeFanOut = 0u;
     FixedArray<ComputeDependencyGroup, kMaxComputeDependencyGroups> groups{};
     FixedArray<uint32_t, kMaxComputeEmittersPerEffect> emitterToGroup{};
+    FixedArray<uint8_t, kMaxComputeEmittersPerEffect> emitterCascadeDepth{};
+    FixedArray<uint32_t, kMaxComputeEmittersPerEffect> emitterFanOutCount{};
+    FixedArray<uint32_t, kMaxComputeEmittersPerEffect> topologicalOrder{};
 };
 
 struct ComputeGroupPlanDecision {
@@ -167,11 +199,84 @@ struct ComputeEffectPlanReport {
     StringView reason{};
 };
 
+// Optional cross-group resource budget limits for hybrid multi-group scheduling (0 = unbounded).
+struct ComputeEffectBudgetLimits {
+    uint64_t maxTotalStorageBytes = 0u;
+    uint32_t maxTotalDispatchesPerSubstep = 0u;
+    uint32_t maxTotalIndirectDraws = 0u;
+    uint32_t maxTotalBarrierPhases = 0u;
+    uint32_t maxCascadeFanOutPerStep = 0u;
+    uint32_t maxTotalGpuParticles = 0u;
+};
+
+// Aggregated cross-group resource budget for an Effect's resolved execution schedule.
+struct ComputeAggregatedResourceBudget {
+    uint64_t totalStateStorageBytes = 0u;
+    uint64_t totalTrailStorageBytes = 0u;
+    uint64_t totalScratchStorageBytes = 0u;
+    uint64_t totalGpuStorageBytes = 0u;
+    uint64_t totalAnalyticBirthPageBytes = 0u;
+    uint32_t totalComputeDispatches = 0u;
+    uint32_t totalDirectDrawCalls = 0u;
+    uint32_t totalIndirectDrawCalls = 0u;
+    uint32_t totalAnalyticDrawCalls = 0u;
+    uint32_t totalCpuFallbackGroups = 0u;
+    uint32_t totalAnalyticGpuGroups = 0u;
+    uint32_t totalComputeGpuGroups = 0u;
+    uint32_t totalBarrierPhases = 0u;
+    uint32_t totalGpuParticles = 0u;
+    uint32_t totalCascadeFanOut = 0u;
+};
+
+enum class ComputeSchedulePhase : uint8_t {
+    UploadParams = 0u,
+    ComputeSimulate = 1u,
+    ComputeCascadeSync = 2u,
+    ComputeTrailUpdate = 3u,
+    CpuSimulate = 4u,
+    AnalyticVertexEval = 5u,
+    ComputeVisibilityAndIndirect = 6u,
+    BarrierSyncForDraw = 7u,
+    DrawSubmit = 8u,
+    DrainSummaryReadback = 9u,
+};
+
+[[nodiscard]] const char* ComputeSchedulePhaseName(ComputeSchedulePhase phase) noexcept;
+
+inline constexpr uint32_t kMaxScheduleStepsPerEffect = kMaxComputeDependencyGroups * 10u;
+
+struct ComputeScheduleStep {
+    uint32_t stepOrder = 0u;
+    uint32_t groupId = 0u;
+    ComputeSchedulePhase phase = ComputeSchedulePhase::UploadParams;
+    ComputeExecutionPath executionPath = ComputeExecutionPath::None;
+    ComputeDrawMode drawMode = ComputeDrawMode::None;
+    uint8_t cascadeDepthLevel = 0u;
+    uint32_t dispatchCount = 0u;
+    uint32_t barrierPhaseCount = 0u;
+    uint32_t indirectDrawCount = 0u;
+    uint64_t storageBytes = 0u;
+};
+
+// Unified deterministic hybrid execution schedule across all dependency groups in an Effect.
+struct ComputeHybridExecutionSchedule {
+    bool valid = false;
+    bool isHybrid = false;
+    ComputeEffectPlanReport planReport{};
+    ComputeAggregatedResourceBudget budget{};
+    uint32_t stepCount = 0u;
+    FixedArray<ComputeScheduleStep, kMaxScheduleStepsPerEffect> steps{};
+    uint64_t scheduleDigest = 0u;
+};
+
 // Validates the emitter dependency graph (unique non-zero IDs, valid parent references,
-// no self-loops/cycles, cascade depth <= kMaxCascadeDepth) and locks dependent emitters
+// no self-loops/cycles, cascade depth <= maxCascadeDepth, fan-out limits) and locks dependent emitters
 // into canonical Union-Find groups sorted by lowest emitterId.
 [[nodiscard]] Result<ComputeGroupGraphResult> BuildComputeDependencyGroups(
     Span<const ComputeEmitterPlanInput> emitters) noexcept;
+
+[[nodiscard]] Result<ComputeGroupGraphResult> BuildComputeDependencyGroups(
+    Span<const ComputeEmitterPlanInput> emitters, const ComputeGraphBuildOptions& options) noexcept;
 
 // Evaluates path routing and always returns the full diagnostic report (including per-group exclusion reasons).
 [[nodiscard]] ComputeEffectPlanReport EvaluateComputeEffectPlan(
@@ -187,5 +292,19 @@ struct ComputeEffectPlanReport {
 [[nodiscard]] Result<ComputeEffectPlanReport> SelectComputeEffectPlan(
     const ComputeGroupGraphResult& graph, const ComputeDeviceCapabilities& caps, SimMode requestedMode,
     ComputeRecoveryPolicy recoveryPolicy = ComputeRecoveryPolicy::Continuous) noexcept;
+
+// Evaluates a unified hybrid multi-group execution schedule with cross-group budget aggregation
+// and budget saturation handling (Auto degrades saturated groups to CPU; ForceGpu fails closed).
+[[nodiscard]] ComputeHybridExecutionSchedule EvaluateHybridExecutionSchedule(
+    const ComputeGroupGraphResult& graph, const ComputeDeviceCapabilities& caps, SimMode requestedMode,
+    ComputeRecoveryPolicy recoveryPolicy = ComputeRecoveryPolicy::Continuous,
+    const ComputeEffectBudgetLimits& budgetLimits = ComputeEffectBudgetLimits{}) noexcept;
+
+// Builds and validates a unified hybrid multi-group execution schedule; returns ErrorCode::UnsupportedPlatform
+// on fail-closed rejection (zero partial publish, never falling back to CPU under ForceGpu).
+[[nodiscard]] Result<ComputeHybridExecutionSchedule> BuildHybridExecutionSchedule(
+    const ComputeGroupGraphResult& graph, const ComputeDeviceCapabilities& caps, SimMode requestedMode,
+    ComputeRecoveryPolicy recoveryPolicy = ComputeRecoveryPolicy::Continuous,
+    const ComputeEffectBudgetLimits& budgetLimits = ComputeEffectBudgetLimits{}) noexcept;
 
 } // namespace nova::vfx::compute

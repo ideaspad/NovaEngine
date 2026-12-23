@@ -207,12 +207,15 @@ void ComputeTrailHistoryPage::ExpireAtStep(uint64_t currentStep) noexcept {
     }
     size_t writeIdx = 0u;
     for (size_t i = 0u; i < m_records.Size(); ++i) {
-        ComputeTrailPointRecord rec = m_records[i];
+        const ComputeTrailPointRecord rec = m_records[i];
         if (!rec.alive || currentStep >= rec.expireStep) {
             ++m_counters.samplesExpired;
-            // If the next record in sequence belonged to the same chain, it becomes a new segment head.
-            if ((i + 1u) < m_records.Size()) {
-                m_records[i + 1u].breakSegment = true;
+            // Promote ONLY the true chain successor (never break an unrelated interleaved emitter's chain).
+            for (size_t k = i + 1u; k < m_records.Size(); ++k) {
+                if (ShouldConnect(rec, m_records[k])) {
+                    m_records[k].breakSegment = true;
+                    break;
+                }
             }
             continue;
         }
@@ -230,6 +233,10 @@ Result<bool> ComputeTrailHistoryPage::AppendTrailSample(uint32_t ownerInstanceGe
                                                         bool forceBreak) noexcept {
     if (!m_initialized) {
         return Result<bool>::Failure(MakeTrailError(ErrorCode::InvalidState, "trail page uninitialized", 10u));
+    }
+    if (ownerInstanceGen == 0u || playGeneration == 0u || emitterId == 0u) {
+        return Result<bool>::Failure(MakeTrailError(
+            ErrorCode::InvalidArgument, "trail identity (instanceGen/playGen/emitterId) must be non-zero", 13u));
     }
     if (!IsFiniteVec2(position) || !IsFiniteF32(width) || width < 0.0f) {
         ++m_counters.nonFiniteRejected;
@@ -276,14 +283,18 @@ Result<bool> ComputeTrailHistoryPage::AppendTrailSample(uint32_t ownerInstanceGe
             ++m_counters.capacityOverflowCount;
             return Result<bool>::Failure(MakeTrailError(ErrorCode::OutOfCapacity, "trail history capacity exceeded", 12u));
         }
-        // Evict oldest point; promote its successor to new segment head so no cross-link occurs.
+        // Evict oldest point; promote its actual chain successor to new segment head so interleaved emitters stay intact.
+        const ComputeTrailPointRecord evicted = m_records[0u];
+        for (size_t k = 1u; k < m_records.Size(); ++k) {
+            if (ShouldConnect(evicted, m_records[k])) {
+                m_records[k].breakSegment = true;
+                break;
+            }
+        }
         for (size_t i = 1u; i < m_records.Size(); ++i) {
             m_records[i - 1u] = m_records[i];
         }
         m_records.PopBack();
-        if (!m_records.IsEmpty()) {
-            m_records[0u].breakSegment = true;
-        }
         ++m_counters.samplesEvicted;
     }
 
@@ -322,6 +333,10 @@ Result<bool> ComputeTrailHistoryPage::AppendRibbonPoint(uint32_t ownerInstanceGe
     if (!m_initialized) {
         return Result<bool>::Failure(MakeTrailError(ErrorCode::InvalidState, "ribbon page uninitialized", 20u));
     }
+    if (ownerInstanceGen == 0u || playGeneration == 0u || emitterId == 0u) {
+        return Result<bool>::Failure(MakeTrailError(
+            ErrorCode::InvalidArgument, "ribbon identity (instanceGen/playGen/emitterId) must be non-zero", 23u));
+    }
     if (!IsFiniteVec2(position) || !IsFiniteF32(width) || width < 0.0f) {
         ++m_counters.nonFiniteRejected;
         return Result<bool>::Failure(MakeTrailError(ErrorCode::InvalidArgument, "non-finite ribbon position or width", 21u));
@@ -359,13 +374,17 @@ Result<bool> ComputeTrailHistoryPage::AppendRibbonPoint(uint32_t ownerInstanceGe
             ++m_counters.capacityOverflowCount;
             return Result<bool>::Failure(MakeTrailError(ErrorCode::OutOfCapacity, "ribbon history capacity exceeded", 22u));
         }
+        const ComputeTrailPointRecord evicted = m_records[0u];
+        for (size_t k = 1u; k < m_records.Size(); ++k) {
+            if (ShouldConnect(evicted, m_records[k])) {
+                m_records[k].breakSegment = true;
+                break;
+            }
+        }
         for (size_t i = 1u; i < m_records.Size(); ++i) {
             m_records[i - 1u] = m_records[i];
         }
         m_records.PopBack();
-        if (!m_records.IsEmpty()) {
-            m_records[0u].breakSegment = true;
-        }
         ++m_counters.samplesEvicted;
     }
 
@@ -445,6 +464,15 @@ Result<void> ComputeTrailHistoryPage::BuildStripForViewport(const ComputeViewpor
                                                             ComputeTrailStripOutput& outStrip,
                                                             uint32_t maxVertexBudget,
                                                             uint32_t maxIndexBudget) const noexcept {
+    return BuildStripForEmitterViewport(0u, viewport, maxTriangleBudget, outStrip, maxVertexBudget, maxIndexBudget);
+}
+
+Result<void> ComputeTrailHistoryPage::BuildStripForEmitterViewport(uint32_t emitterIdFilter,
+                                                                   const ComputeViewportRect2D& viewport,
+                                                                   uint32_t maxTriangleBudget,
+                                                                   ComputeTrailStripOutput& outStrip,
+                                                                   uint32_t maxVertexBudget,
+                                                                   uint32_t maxIndexBudget) const noexcept {
     outStrip.Clear();
     if (!m_initialized) {
         return Result<void>::Failure(MakeTrailError(ErrorCode::InvalidState, "trail page uninitialized", 30u));
@@ -468,6 +496,9 @@ Result<void> ComputeTrailHistoryPage::BuildStripForViewport(const ComputeViewpor
         if (b.breakSegment || !b.alive) {
             return n;
         }
+        if (emitterIdFilter != 0u && b.emitterId != emitterIdFilter) {
+            return n;
+        }
         // Check immediate predecessor first (fast path for ordered histories), then scan backward for interleaved chains.
         if (idx > 0u && ShouldConnect(m_records[idx - 1u], b)) {
             return idx - 1u;
@@ -480,12 +511,27 @@ Result<void> ComputeTrailHistoryPage::BuildStripForViewport(const ComputeViewpor
         return n;
     };
 
-    float totalArcLength = 0.0f;
-    for (size_t i = 0u; i < n; ++i) {
-        if (m_records[i].cumulativeArcLength > totalArcLength) {
-            totalArcLength = m_records[i].cumulativeArcLength;
+    // Per-chain max arc length for Stretch UV so interleaved multi-emitter chains never distort each other's UVs.
+    auto chainMaxArcLength = [&](const ComputeTrailPointRecord& sample) noexcept -> float {
+        float maxArc = sample.cumulativeArcLength;
+        for (size_t k = 0u; k < n; ++k) {
+            const ComputeTrailPointRecord& r = m_records[k];
+            if (!r.alive) {
+                continue;
+            }
+            if (r.ownerInstanceGen != sample.ownerInstanceGen || r.playGeneration != sample.playGeneration ||
+                r.emitterId != sample.emitterId || r.bandId != sample.bandId) {
+                continue;
+            }
+            if (m_config.mode == ComputeTrailMode::TrailPerParticle && r.ownerBirthSeq != sample.ownerBirthSeq) {
+                continue;
+            }
+            if (r.cumulativeArcLength > maxArc) {
+                maxArc = r.cumulativeArcLength;
+            }
         }
-    }
+        return maxArc;
+    };
 
     for (size_t i = 1u; i < n; ++i) {
         const size_t predIdx = findPredecessorIndex(i);
@@ -568,7 +614,8 @@ Result<void> ComputeTrailHistoryPage::BuildStripForViewport(const ComputeViewpor
             ua = a.cumulativeArcLength / m_config.uvTilePeriod;
             ub = b.cumulativeArcLength / m_config.uvTilePeriod;
         } else {
-            const float denom = totalArcLength > 1e-6f ? totalArcLength : 1.0f;
+            const float chainMax = chainMaxArcLength(b);
+            const float denom = chainMax > 1e-6f ? chainMax : 1.0f;
             ua = a.cumulativeArcLength / denom;
             ub = b.cumulativeArcLength / denom;
         }
@@ -598,6 +645,65 @@ Result<void> ComputeTrailHistoryPage::BuildStripForViewport(const ComputeViewpor
     outStrip.triangleCount = static_cast<uint32_t>(outStrip.triangles.Size());
     outStrip.indirectTriangleArgs = DrawIndexedIndirectArgs{3u, outStrip.triangleCount, 0u, 0, 0u};
     return Result<void>::Success();
+}
+
+uint32_t ComputeTrailHistoryPage::LivePointCountForEmitter(uint32_t emitterId) const noexcept {
+    if (!m_initialized) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (size_t i = 0u; i < m_records.Size(); ++i) {
+        if (m_records[i].alive && m_records[i].emitterId == emitterId) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t ComputeTrailHistoryPage::LivePointCountForPlayGeneration(uint32_t playGeneration) const noexcept {
+    if (!m_initialized) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (size_t i = 0u; i < m_records.Size(); ++i) {
+        if (m_records[i].alive && m_records[i].playGeneration == playGeneration) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool ComputeTrailHistoryPage::HasStalePlayGenerationRecords(uint32_t activePlayGeneration) const noexcept {
+    if (!m_initialized) {
+        return false;
+    }
+    for (size_t i = 0u; i < m_records.Size(); ++i) {
+        if (m_records[i].alive && m_records[i].playGeneration != activePlayGeneration) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t ComputeTrailHistoryPage::PurgeStalePlayGenerations(uint32_t activePlayGeneration) noexcept {
+    if (!m_initialized || m_records.IsEmpty()) {
+        return 0u;
+    }
+    size_t writeIdx = 0u;
+    uint32_t purged = 0u;
+    for (size_t i = 0u; i < m_records.Size(); ++i) {
+        const ComputeTrailPointRecord& r = m_records[i];
+        if (!r.alive || r.playGeneration != activePlayGeneration) {
+            ++purged;
+            ++m_counters.samplesExpired;
+            continue;
+        }
+        m_records[writeIdx++] = r;
+    }
+    while (m_records.Size() > writeIdx) {
+        m_records.PopBack();
+    }
+    return purged;
 }
 
 Result<void> ComputeTrailHistoryPage::ExportP15Points(Array<ComputeTrailP15Point>& outPoints) const noexcept {
