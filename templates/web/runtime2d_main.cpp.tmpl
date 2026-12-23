@@ -23,6 +23,38 @@
 #include "text/string.hpp"
 #include "webgl2_device.hpp"
 
+// Optional project manifest runtime.workerThreads reader for Emscripten/WASM startup.
+// Returns 0 when absent, >0 UTF-8 JSON value byte length when present, or <0 on error/overflow.
+EM_JS(int, NovaJsRuntimeWorkerThreadsJson, (char* outBuf, uint32_t outCap), {
+    try {
+        if (typeof Module === 'undefined') return 0;
+        let hasValue = false;
+        let raw;
+        if (Object.prototype.hasOwnProperty.call(Module, 'novaRuntimeWorkerThreads')) {
+            raw = Module.novaRuntimeWorkerThreads;
+            hasValue = (raw !== undefined);
+        } else if (Module.novaManifestRuntime && typeof Module.novaManifestRuntime === 'object' &&
+                   Object.prototype.hasOwnProperty.call(Module.novaManifestRuntime, 'workerThreads')) {
+            raw = Module.novaManifestRuntime.workerThreads;
+            hasValue = (raw !== undefined);
+        } else if (Module.novaBuildManifest && Module.novaBuildManifest.runtime &&
+                   typeof Module.novaBuildManifest.runtime === 'object' &&
+                   Object.prototype.hasOwnProperty.call(Module.novaBuildManifest.runtime, 'workerThreads')) {
+            raw = Module.novaBuildManifest.runtime.workerThreads;
+            hasValue = (raw !== undefined);
+        }
+        if (!hasValue) return 0;
+        const encoded = JSON.stringify(raw);
+        if (typeof encoded !== 'string') return -2;
+        const need = lengthBytesUTF8(encoded) + 1;
+        if (need > outCap) return -1;
+        stringToUTF8(encoded, outBuf, outCap);
+        return need - 1;
+    } catch (_) {
+        return -2;
+    }
+});
+
 // The synchronous package hook is installed only on modules with startup assets.
 EM_JS(int, NovaJsMountInitialPackage, (), {
     try {
@@ -147,6 +179,79 @@ uint64_t gLastInputHostUs = 0u;
 char gCanvasSelector[128]{};
 char gBuildId[64]{};
 uint64_t gSessionId = 0u;
+
+struct WebWorkerThreadDiagnostics {
+    bool manifestSpecified = false;
+    int32_t requestedPolicy = static_cast<int32_t>(WorkerThreadPolicy::InlineZero);
+    uint32_t effectiveWorkers = 0u;
+    uint32_t hardwareConcurrency = 0u;
+    bool clampedForPlatform = false;
+};
+WebWorkerThreadDiagnostics gWorkerDiag{};
+
+[[nodiscard]] bool ParseWebWorkerThreadsValue(StringView valueJson, int32_t& outPolicy) noexcept {
+    outPolicy = static_cast<int32_t>(WorkerThreadPolicy::InlineZero);
+    const char* data = valueJson.Data();
+    const size_t size = valueJson.Size();
+    if (data == nullptr || size == 0u) {
+        return false;
+    }
+    size_t pos = 0u;
+    auto skipWs = [&]() noexcept {
+        while (pos < size && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n')) {
+            ++pos;
+        }
+    };
+    skipWs();
+    if (pos >= size) {
+        return false;
+    }
+    if (data[pos] == '"') {
+        ++pos;
+        char buf[16]{};
+        size_t len = 0u;
+        while (pos < size) {
+            const unsigned char c = static_cast<unsigned char>(data[pos++]);
+            if (c == '"') {
+                skipWs();
+                if (pos != size || StringView(buf, len) != StringView("auto")) {
+                    return false;
+                }
+                outPolicy = static_cast<int32_t>(WorkerThreadPolicy::Auto);
+                return true;
+            }
+            if (c < 0x20u || c == '\\' || len + 1u >= sizeof(buf)) {
+                return false;
+            }
+            buf[len++] = static_cast<char>(c);
+        }
+        return false;
+    }
+    if (data[pos] >= '0' && data[pos] <= '9') {
+        int32_t val = 0;
+        if (data[pos] == '0') {
+            ++pos;
+            if (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+                return false;
+            }
+        } else {
+            while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+                const int32_t d = static_cast<int32_t>(data[pos++] - '0');
+                if (val > 1000) {
+                    return false;
+                }
+                val = val * 10 + d;
+            }
+        }
+        skipWs();
+        if (pos != size || val < 0 || val > kMaxWorkerThreadCount) {
+            return false;
+        }
+        outPolicy = val;
+        return true;
+    }
+    return false;
+}
 
 static constexpr SimulationMode kCompiledSimulationMode = {{SIMULATION_MODE_ENUM}};
 static_assert(kCompiledSimulationMode == SimulationMode::ScriptDriven,
@@ -747,6 +852,7 @@ void ShutdownInternal(uint64_t& outLive, uint64_t& outPending, bool& outClean) n
     gReadbackRequested = false;
     gReadbackRgba.Reset();
     ResetHostPresentationState();
+    gWorkerDiag = WebWorkerThreadDiagnostics{};
     gCanvasSelector[0] = '\0';
     gBuildId[0] = '\0';
     gSessionId = 0u;
@@ -856,6 +962,37 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     if (!kSpineSelectionValid) {
         SetLastError("presentation: Spine vendor selection mismatch");
         return 0;
+    }
+    // Parse optional runtime.workerThreads from host manifest config BEFORE disturbing any active session.
+    // On Emscripten/WASM, valid values (0..8 or "auto") are explicitly clamped to InlineZero (0) while
+    // recording requested vs effective counts honestly; invalid values fail closed.
+    WebWorkerThreadDiagnostics pendingWorkerDiag{};
+    {
+        char workerJsonBuf[64]{};
+        const int workerJsonLen = NovaJsRuntimeWorkerThreadsJson(workerJsonBuf, sizeof(workerJsonBuf));
+        if (workerJsonLen < 0) {
+            SetLastError("runtime.workerThreads: invalid or oversized host configuration");
+            return 0;
+        }
+        if (workerJsonLen > 0) {
+            int32_t parsedPolicy = 0;
+            if (!ParseWebWorkerThreadsValue(StringView(workerJsonBuf, static_cast<size_t>(workerJsonLen)),
+                                            parsedPolicy)) {
+                SetLastError("runtime.workerThreads: invalid worker thread policy (expected 0..8 or \"auto\")");
+                return 0;
+            }
+            Result<ResolvedWorkerThreadConfig> resolved = ResolveWorkerThreadPolicy(parsedPolicy);
+            if (resolved.IsErr()) {
+                SetLastErrorView(resolved.GetError().message);
+                return 0;
+            }
+            pendingWorkerDiag.manifestSpecified = true;
+            pendingWorkerDiag.requestedPolicy = parsedPolicy;
+            pendingWorkerDiag.effectiveWorkers = 0u; // Explicit clamp to InlineZero on Emscripten/WASM.
+            pendingWorkerDiag.hardwareConcurrency = resolved.Value().hardwareConcurrency;
+            pendingWorkerDiag.clampedForPlatform =
+                (parsedPolicy != static_cast<int32_t>(WorkerThreadPolicy::InlineZero));
+        }
     }
     // The shipping host must provide both verified artifacts on every initialization.
     // Check the WASM memory intervals before taking a span or disturbing an active session.
@@ -1076,6 +1213,8 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     cfg.createOffscreenTarget = false;
     cfg.enableUi = true;
     cfg.headless = false;
+    // Emscripten/WASM explicitly clamps JobSystem execution to InlineZero (0 worker threads).
+    cfg.workerThreadCount = static_cast<uint32_t>(WorkerThreadPolicy::InlineZero);
     // C22-01 / C22-03 explicit driver convergence inputs (no legacy sandbox fallback).
     cfg.runtimeMode = RuntimeMode::Runtime2D;
     cfg.driverPolicy = DriverSelectionPolicy::ExplicitRequired;
@@ -1209,6 +1348,12 @@ EMSCRIPTEN_KEEPALIVE int nova_r2d_init(
     // gReadbackRgba is allocated lazily on-demand only when nova_r2d_consume_readback() is called.
     gReadbackRequested = false;
     gReadbackRgba.Reset();
+    {
+        const RuntimeJobDiagnostics jobDiag = gApp.QueryJobDiagnostics();
+        pendingWorkerDiag.effectiveWorkers = gApp.WorkerThreadCount();
+        pendingWorkerDiag.hardwareConcurrency = jobDiag.hardwareConcurrency;
+        gWorkerDiag = pendingWorkerDiag;
+    }
     gInitialized = true;
     WireAsyncReadProducerHooks();
     return 1;
@@ -2668,11 +2813,20 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
     w.Raw(",\"version\":");
     w.Str(gl.version);
     const ::nova::runtime2d::presentation::RuntimePresentationTelemetry presTel = ::nova::runtime2d::presentation::QueryRuntimePresentationTelemetry(gApp);
+    char requestedWorkerLiteral[16]{};
+    if (gWorkerDiag.requestedPolicy == static_cast<int32_t>(WorkerThreadPolicy::Auto)) {
+        snprintf(requestedWorkerLiteral, sizeof(requestedWorkerLiteral), "\"auto\"");
+    } else {
+        snprintf(requestedWorkerLiteral, sizeof(requestedWorkerLiteral), "%d",
+                 static_cast<int>(gWorkerDiag.requestedPolicy));
+    }
     snprintf(tmp, sizeof(tmp),
              "},\"presentation\":{\"initialized\":%s,\"catalogMounted\":%s,\"explicitEmptyCatalog\":%s,"
              "\"catalogMountEpoch\":%" PRIu64 ",\"catalogRecordCount\":%u,\"decodedNef1Count\":%u,"
              "\"decodedSpriteMapCount\":%u,\"materialActiveCount\":%u,\"materialStaleCount\":%u,"
              "\"spineEnabled\":%s,\"computeEnabled\":%s,\"computeRequestedMode\":%s},"
+             "\"workerThreads\":{\"manifestSpecified\":%s,\"requestedPolicy\":%d,\"requested\":%s,"
+             "\"effectiveWorkers\":%u,\"clampedForPlatform\":%s,\"hardwareConcurrency\":%u},"
              "\"heap\":{\"activeCount\":%llu,\"activeBytes\":%llu,\"invalidDeallocations\":%llu}}",
              presTel.initialized ? "true" : "false",
              presTel.catalogMounted ? "true" : "false",
@@ -2686,6 +2840,12 @@ EMSCRIPTEN_KEEPALIVE const char* nova_r2d_snapshot_json() {
              gPresProfile.spineEnabled ? "true" : "false",
              gPresProfile.computeEnabled ? "true" : "false",
              ComputeModeJsonLiteral(gPresProfile.computeRequestedMode),
+             gWorkerDiag.manifestSpecified ? "true" : "false",
+             static_cast<int>(gWorkerDiag.requestedPolicy),
+             requestedWorkerLiteral,
+             static_cast<unsigned>(gApp.WorkerThreadCount()),
+             gWorkerDiag.clampedForPlatform ? "true" : "false",
+             static_cast<unsigned>(gWorkerDiag.hardwareConcurrency),
              static_cast<unsigned long long>(gEngineHeap.ActiveCount()),
              static_cast<unsigned long long>(gEngineHeap.ActiveBytes()),
              static_cast<unsigned long long>(gEngineHeap.InvalidDeallocationCount()));

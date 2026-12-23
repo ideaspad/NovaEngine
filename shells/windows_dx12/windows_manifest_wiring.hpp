@@ -14,6 +14,7 @@
 #include "presentation/assembly/runtime_presentation_bridge.hpp"
 #include "sequence/error.hpp"
 #include "text/string_view.hpp"
+#include "windows_worker_config.hpp"
 
 namespace nova::rhi {
 class IDevice;
@@ -54,6 +55,11 @@ struct WindowsColdStartState {
     uint32_t catalogRecordCount = 0u;
     uint32_t registeredMaterialCount = 0u;
     uint32_t rebindCount = 0u;
+    bool workerConfigFromManifest = false;
+    int32_t requestedWorkerPolicy = 0;
+    uint32_t resolvedWorkerThreads = 0u;
+    uint32_t hardwareConcurrency = 0u;
+    bool workerClampedForPlatform = false;
     char resolvedPackageDir[512]{};
     WindowsColdStartMaterialRecord materials[runtime2d::presentation::kDefaultMaterialPipelineSlots]{};
 
@@ -70,12 +76,24 @@ struct WindowsColdStartState {
         catalogRecordCount = 0u;
         registeredMaterialCount = 0u;
         rebindCount = 0u;
+        workerConfigFromManifest = false;
+        requestedWorkerPolicy = 0;
+        resolvedWorkerThreads = 0u;
+        hardwareConcurrency = 0u;
+        workerClampedForPlatform = false;
         resolvedPackageDir[0] = '\0';
         for (size_t i = 0u; i < runtime2d::presentation::kDefaultMaterialPipelineSlots; ++i) {
             materials[i] = WindowsColdStartMaterialRecord{};
         }
     }
 };
+
+// Pre-reads optional runtime.workerThreads from build-manifest.json before JobSystem startup.
+// Missing manifest returns defaultPolicy cleanly; corrupt JSON or invalid runtime.workerThreads
+// fails closed.
+[[nodiscard]] Result<ManifestWorkerThreadConfig> LoadWindowsManifestWorkerConfig(
+    StringView explicitPackageDir, AllocatorContext allocator,
+    int32_t defaultPolicy = static_cast<int32_t>(runtime2d::WorkerThreadPolicy::Workers2)) noexcept;
 
 // Automatically resolves build-manifest.json (from explicitPackageDir, NOVA_WINDOWS_PACKAGE_DIR,
 // executable directory, or current working directory), verifies bootstrap.pak + artifacts + digests,

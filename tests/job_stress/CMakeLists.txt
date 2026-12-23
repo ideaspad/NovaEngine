@@ -66,6 +66,16 @@ if(NOT EMSCRIPTEN)
         target_link_libraries(nova_runtime2d_mt_parity PRIVATE nova_runtime_2d nova_jobs Threads::Threads)
         add_test(NAME native_runtime2d_mt_parity COMMAND nova_runtime2d_mt_parity)
         set_tests_properties(native_runtime2d_mt_parity PROPERTIES TIMEOUT 240)
+
+        # Wave 2 manifest runtime.workerThreads parsing, native startup plumbing & WASM clamp-to-0 suite.
+        add_executable(nova_manifest_worker_wiring
+            manifest_worker_wiring.cpp
+            "${root}/shells/windows_dx12/windows_manifest_wiring.cpp")
+        target_include_directories(nova_manifest_worker_wiring PRIVATE "${root}/shells/windows_dx12")
+        nova_apply_own_target_options(nova_manifest_worker_wiring)
+        target_link_libraries(nova_manifest_worker_wiring PRIVATE nova_runtime_2d nova_jobs Threads::Threads)
+        add_test(NAME native_manifest_worker_wiring COMMAND nova_manifest_worker_wiring)
+        set_tests_properties(native_manifest_worker_wiring PROPERTIES TIMEOUT 120)
     endif()
     return()
 elseif(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)

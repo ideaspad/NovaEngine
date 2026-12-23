@@ -1956,6 +1956,24 @@ Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, Packa
 
     m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D"), StringView("rt.init"),
                      StringView("Runtime2DApp initialized"));
+    {
+        char workerDiagMsg[160]{};
+        const uint32_t actualWorkers = m_impl->kernel ? m_impl->kernel->Jobs().Workers() : 0u;
+        const ResolvedWorkerThreadConfig& rw = resolvedWorkers.Value();
+        const int diagLen = snprintf(
+            workerDiagMsg, sizeof(workerDiagMsg),
+            "jobs_init requestedPolicy=%d resolvedWorkers=%u actualWorkers=%u hwConcurrency=%u clamped=%d",
+            static_cast<int>(rw.requestedPolicy), static_cast<unsigned>(rw.resolvedWorkers),
+            static_cast<unsigned>(actualWorkers), static_cast<unsigned>(rw.hardwareConcurrency),
+            rw.clampedForPlatform ? 1 : 0);
+        if (diagLen > 0) {
+            const size_t msgLen = static_cast<size_t>(diagLen) < sizeof(workerDiagMsg)
+                                      ? static_cast<size_t>(diagLen)
+                                      : (sizeof(workerDiagMsg) - 1u);
+            m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Jobs"), StringView("rt.jobs_init"),
+                             StringView(workerDiagMsg, msgLen));
+        }
+    }
     return Result<void>::Success();
 }
 

@@ -1175,6 +1175,46 @@ struct ParsedProfileSwitches {
 
 } // namespace
 
+Result<ManifestWorkerThreadConfig> LoadWindowsManifestWorkerConfig(StringView explicitPackageDir,
+                                                                   AllocatorContext allocator,
+                                                                   int32_t defaultPolicy) noexcept {
+    Result<ResolvedWorkerThreadConfig> defaultResolved = ResolveWorkerThreadPolicy(defaultPolicy);
+    if (defaultResolved.IsErr()) {
+        return defaultResolved.GetError();
+    }
+    ManifestWorkerThreadConfig fallback{};
+    fallback.config.policy = defaultPolicy;
+    fallback.resolved = defaultResolved.Value();
+    if (!allocator.IsValid()) {
+        return Result<ManifestWorkerThreadConfig>::Failure(
+            MakeWiringError(ErrorCode::InvalidState, "allocator not initialized for manifest worker config", 9u));
+    }
+
+    char pkgDir[512]{};
+    bool mustHaveManifest = false;
+    const bool foundDir = ResolvePackageDirectory(explicitPackageDir, pkgDir, sizeof(pkgDir), mustHaveManifest);
+    if (!foundDir) {
+        return Result<ManifestWorkerThreadConfig>::Success(fallback);
+    }
+
+    char manifestPath[768]{};
+    if (!JoinPath(manifestPath, sizeof(manifestPath), StringView(pkgDir), StringView("build-manifest.json"))) {
+        return Result<ManifestWorkerThreadConfig>::Failure(
+            MakeWiringError(ErrorCode::InvalidArgument, "package directory path too long", 12u));
+    }
+    Array<uint8_t> manifestRaw(allocator);
+    Result<void> readMan = ReadFileBounded(manifestPath, kMaxManifestBytes, allocator, manifestRaw);
+    if (readMan.IsErr()) {
+        // Missing manifest is deferred to LoadAndWireWindowsPackagePresentation so startup mount order is preserved.
+        if (readMan.Code() == ErrorCode::NotFound) {
+            return Result<ManifestWorkerThreadConfig>::Success(fallback);
+        }
+        return readMan.GetError();
+    }
+    const StringView manifestJson(reinterpret_cast<const char*>(manifestRaw.Data()), manifestRaw.Size());
+    return ParseManifestWorkerThreadConfig(manifestJson, defaultPolicy);
+}
+
 Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView explicitPackageDir,
                                                    WindowsColdStartState& outState, AllocatorContext allocator,
                                                    bool requireManifest) noexcept {
@@ -1404,6 +1444,27 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
         }
     }
 
+    // 3b. Parse & cross-check optional runtime.workerThreads (manifest <-> bootstrap.pak).
+    const int32_t currentWorkerPolicy = app.QueryJobDiagnostics().configuredPolicy;
+    Result<ManifestWorkerThreadConfig> mWorkerRes =
+        ParseManifestWorkerThreadConfig(manifestJson, currentWorkerPolicy);
+    if (mWorkerRes.IsErr()) {
+        return mWorkerRes.GetError();
+    }
+    Result<ManifestWorkerThreadConfig> bWorkerRes =
+        ParseManifestWorkerThreadConfig(bootJson, currentWorkerPolicy);
+    if (bWorkerRes.IsErr()) {
+        return bWorkerRes.GetError();
+    }
+    const ManifestWorkerThreadConfig& mWorker = mWorkerRes.Value();
+    const ManifestWorkerThreadConfig& bWorker = bWorkerRes.Value();
+    if (mWorker.hasRuntimeBlock != bWorker.hasRuntimeBlock ||
+        mWorker.hasWorkerThreads != bWorker.hasWorkerThreads ||
+        (mWorker.hasWorkerThreads && mWorker.config.policy != bWorker.config.policy)) {
+        return Result<void>::Failure(MakeWiringError(
+            ErrorCode::IncompatibleContent, "runtime.workerThreads disagrees between manifest and bootstrap", 31u));
+    }
+
     // 4. Load & SHA-256 verify NPAC catalog + payload + presentation_manifest.json BEFORE mutating Runtime2DApp.
     Array<uint8_t> catBytes(allocator);
     Array<uint8_t> payBytes(allocator);
@@ -1509,6 +1570,7 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
     }
 
     // 6. Commit resolved cold-start state for telemetry & device-loss rebind.
+    const RuntimeJobDiagnostics jobDiag = app.QueryJobDiagnostics();
     outState.manifestLoaded = true;
     outState.catalogMounted = catMeta.present;
     outState.explicitEmptyCatalog = catMeta.present && catMeta.explicitEmpty;
@@ -1520,6 +1582,11 @@ Result<void> LoadAndWireWindowsPackagePresentation(Runtime2DApp& app, StringView
     outState.computeDrawMode = prof.computeDrawMode;
     outState.catalogRecordCount = static_cast<uint32_t>(catMeta.recordCount);
     outState.registeredMaterialCount = parsedMatCount;
+    outState.workerConfigFromManifest = mWorker.hasWorkerThreads;
+    outState.requestedWorkerPolicy = jobDiag.configuredPolicy;
+    outState.resolvedWorkerThreads = app.WorkerThreadCount();
+    outState.hardwareConcurrency = jobDiag.hardwareConcurrency;
+    outState.workerClampedForPlatform = mWorker.resolved.clampedForPlatform;
     CopyBounded(outState.resolvedPackageDir, sizeof(outState.resolvedPackageDir), StringView(pkgDir));
     for (uint32_t i = 0u; i < parsedMatCount; ++i) {
         outState.materials[i] = parsedMats[i];

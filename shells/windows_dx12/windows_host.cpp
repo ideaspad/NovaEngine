@@ -590,6 +590,7 @@ void Report(const char* stage, const Error& error) noexcept {
                "\"x\":%.6f,\"y\":%.6f,\"fatal\":%d,\"errors\":%u,"
                "\"presCatalogMounted\":%d,\"presRecords\":%u,\"presMaterials\":%u,"
                "\"presSpine\":%d,\"presCompute\":%d,\"manifestLoaded\":%d,\"rebindCount\":%u,"
+               "\"workerPolicy\":%d,\"workerThreads\":%u,\"workerFromManifest\":%d,\"workerClamped\":%d,"
                "\"spineWorldDraws\":%u,\"spinePoseEvaluations\":%llu,"
                "\"sampled\":%d,\"hostUs\":%llu,\"level\":%u,\"world\":%llu,\"paused\":%d,"
                "\"actors\":%u,\"visible\":%u,\"boundsHash\":%llu,"
@@ -607,6 +608,10 @@ void Report(const char* stage, const Error& error) noexcept {
                presTel.catalogMounted ? 1 : 0, presTel.catalogRecordCount, presTel.materialActiveCount,
                host.coldStart.spineEnabled ? 1 : 0, host.coldStart.computeEnabled ? 1 : 0,
                host.coldStart.manifestLoaded ? 1 : 0, host.coldStart.rebindCount,
+               static_cast<int>(host.coldStart.requestedWorkerPolicy),
+               static_cast<unsigned>(host.coldStart.resolvedWorkerThreads),
+               host.coldStart.workerConfigFromManifest ? 1 : 0,
+               host.coldStart.workerClampedForPlatform ? 1 : 0,
                presTel.spineWorldDraws, presTel.spinePoseEvaluations, host.sampleTrace, now,
                frame.levelId, host.app.ActiveWorldKey(), frame.paused, frame.activeActorCount,
                visibility.visibleCount, visibility.visibilityHash,
@@ -800,6 +805,15 @@ int Start(HWND window, Host& host, Graphics& graphics, const GamePackage& packag
     if (startup.exitCode) {
         Report(startup.stage, startup.error);
         return startup.exitCode;
+    }
+    {
+        char workerDiag[160]{};
+        if (FormatWorkerStartupDiagnostics(workerDiag, sizeof(workerDiag), host.coldStart.requestedWorkerPolicy,
+                                           host.coldStart.resolvedWorkerThreads, host.coldStart.hardwareConcurrency,
+                                           host.coldStart.workerConfigFromManifest,
+                                           host.coldStart.workerClampedForPlatform) > 0u) {
+            fprintf(stderr, "windows/D3D12 startup %s\n", workerDiag);
+        }
     }
     ShowWindow(window, SW_SHOW);
     host.Focus(GetFocus() == window);
