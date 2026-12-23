@@ -11,7 +11,31 @@
 #include "presentation/vfx/live_vfx_multi_node.hpp"
 #include "renderer_2d.hpp"
 #include "vfx_canvas_output.hpp"
+#include "vfx_cpu_runtime.hpp"
 #include "vfx_system.hpp"
+
+namespace nova::runtime2d {
+[[nodiscard]] Result<void> EvaluateRuntimeNef1PlanTransaction(const vfx::Nef1Plan& plan, vfx::Nef1SimMode requestedMode,
+                                                              const vfx::VfxInjectedCapabilities& caps,
+                                                              vfx::VfxPlanTransactionReport& outReport) noexcept;
+[[nodiscard]] Result<void> StageRuntimeVfxOverrideTransaction(VfxRuntimeOverrideTable& table, vfx::VfxSystem& system,
+                                                              vfx::EffectInstanceHandle handle,
+                                                              const VfxRuntimeParamOverride& overrideParams) noexcept;
+[[nodiscard]] Result<uint32_t> CommitRuntimeVfxOverrideStepTransaction(
+    VfxRuntimeOverrideTable& table, vfx::VfxSystem& system, vfx::EffectInstanceHandle handle, uint64_t targetTick,
+    uint32_t simSteps, float fixedDt, Span<const vfx::FixedStepBurst> bursts = {}) noexcept;
+void RollbackRuntimeVfxOverrideTransaction(VfxRuntimeOverrideTable& table, vfx::VfxSystem& system) noexcept;
+[[nodiscard]] Result<void> RetireRuntimeVfxInstanceTransaction(VfxRuntimeOverrideTable& table,
+                                                               VfxOutputResourceSet& outputSet, vfx::VfxSystem& system,
+                                                               vfx::EffectInstanceHandle handle) noexcept;
+[[nodiscard]] Result<void> StageRuntimeVfxCpuOverrideTransaction(VfxRuntimeOverrideTable& table,
+                                                                 vfx::VfxCpuEffectInstance& cpuInstance,
+                                                                 const VfxRuntimeParamOverride& overrideParams) noexcept;
+[[nodiscard]] Result<uint32_t> CommitRuntimeVfxCpuOverrideTransaction(
+    VfxRuntimeOverrideTable& table, vfx::VfxCpuEffectInstance& cpuInstance) noexcept;
+void RollbackRuntimeVfxCpuOverrideTransaction(VfxRuntimeOverrideTable& table,
+                                              vfx::VfxCpuEffectInstance& cpuInstance) noexcept;
+} // namespace nova::runtime2d
 
 namespace {
 using namespace nova;
@@ -1060,6 +1084,404 @@ bool TestDeviceGenerationResetCleanup(AllocatorContext allocator) noexcept {
     return true;
 }
 
+// ============================================================================
+// Test 6: VfxSystem Multi-Emitter Overrides, Rollback, Zero-Step & Telemetry
+// ============================================================================
+bool TestVfxSystemMultiEmitterOverridesRollbackAndTelemetry(AllocatorContext allocator) noexcept {
+    DeviceDesc dd{};
+    dd.backend = BackendType::Null;
+    dd.uploadRingBytes = 4u * 1024u * 1024u;
+    BridgeTestDevice device(allocator, dd);
+    REQUIRE(device.IsInitialized());
+
+    Renderer2D renderer;
+    REQUIRE(InitTestRenderer(allocator, device, renderer));
+
+    vfx::VfxSystem sys;
+    OK(sys.Initialize(allocator, device.GetCaps(), 8u));
+    sys.SetActiveWorld(7u, true);
+
+    // Build a 2-emitter effect: Emitter 0 (small capacity=4 quad emitter) + Emitter 1 (ribbon trail emitter).
+    vfx::EmitterDesc em[2]{};
+    em[0].emitterId = 101u;
+    em[0].simulation.maxParticles = 4u;
+    em[0].simulation.simMode = vfx::SimMode::CpuOnly;
+    em[0].simulation.seed = UINT64_C(0x1122334455667788);
+    em[0].attributeMask = vfx::Attr_Position | vfx::Attr_Velocity | vfx::Attr_Color | vfx::Attr_Age |
+                          vfx::Attr_Lifetime | vfx::Attr_Size;
+    em[0].spawnRate = 60.0f; // 1 particle per 1/60s step at rateScale=1
+    em[0].lifetimeMin = 1.0f;
+    em[0].lifetimeMax = 1.0f;
+    em[0].initialSizeMin = Vec2(10.0f, 10.0f);
+    em[0].initialSizeMax = Vec2(10.0f, 10.0f);
+    em[0].initialColorRGBA = 0xFFFFFFFFu;
+    em[0].sizeOverLife.keys[0] = vfx::SizeKey{0.0f, Vec2(10.0f, 10.0f)};
+    em[0].sizeOverLife.keys[1] = vfx::SizeKey{1.0f, Vec2(10.0f, 10.0f)};
+    em[0].sizeOverLife.keyCount = 2u;
+    em[0].outputs[0].type = vfx::OutputType::CanvasQuad;
+    em[0].outputCount = 1u;
+
+    em[1].emitterId = 102u;
+    em[1].simulation.maxParticles = 8u;
+    em[1].simulation.simMode = vfx::SimMode::CpuOnly;
+    em[1].simulation.seed = UINT64_C(0x8877665544332211);
+    em[1].attributeMask = vfx::Attr_Position | vfx::Attr_Velocity | vfx::Attr_Color | vfx::Attr_Age |
+                          vfx::Attr_Lifetime | vfx::Attr_Size;
+    em[1].spawnRate = 0.0f;
+    em[1].lifetimeMin = 1.0f;
+    em[1].lifetimeMax = 1.0f;
+    em[1].initialSizeMin = Vec2(6.0f, 6.0f);
+    em[1].initialSizeMax = Vec2(6.0f, 6.0f);
+    em[1].initialColorRGBA = 0xFFFFFFFFu;
+    em[1].ribbon.enabled = true;
+    em[1].ribbon.maxPoints = 8u;
+    em[1].ribbon.pointLifetime = 1.0f;
+    em[1].ribbon.minVertexDistance = 1.0f;
+    em[1].ribbon.widthStart = 8.0f;
+    em[1].ribbon.widthEnd = 8.0f;
+    em[1].ribbon.colorStartRGBA = 0xFFFFFFFFu;
+    em[1].ribbon.colorEndRGBA = 0xFFFFFFFFu;
+    em[1].outputs[0].type = vfx::OutputType::CanvasTrail;
+    em[1].outputCount = 1u;
+
+    vfx::EffectAssetDesc assetDesc{UINT64_C(0x9001), Span<const vfx::EmitterDesc>(em, 2u)};
+    auto compiled = vfx::CompileEffectAsset(assetDesc, allocator);
+    REQUIRE(compiled.IsOk());
+
+    auto spawned = sys.SpawnEffect(compiled.Value(), 7u, vfx::Vec3(100.0f, 100.0f, 0.0f));
+    OK(spawned);
+    const vfx::EffectInstanceHandle handle = spawned.Value();
+
+    auto tel0 = sys.QueryInstanceTelemetry(handle);
+    OK(tel0);
+    REQUIRE(tel0.Value().totalEmitterCount == 2u);
+    REQUIRE(tel0.Value().activeEmitterCount == 2u);
+    REQUIRE(tel0.Value().cpuEmitterCount == 2u);
+    REQUIRE(tel0.Value().gpuEmitterCount == 0u);
+    REQUIRE(tel0.Value().actualPath == vfx::ResolvedSimBackend::Cpu);
+    REQUIRE(!tel0.Value().isHybridMultiEmitter);
+    REQUIRE(tel0.Value().overrideRevision == 0u);
+
+    VfxRuntimeOverrideTable overrideTable;
+    OK(overrideTable.Initialize(allocator, 8u));
+    VfxOutputResourceSet outputSet;
+    OK(outputSet.Initialize(allocator, 1u));
+
+    VfxOutputFallbackKeys fb{};
+    (void)fb.textureKey.TrySet(StringView("particle"));
+    (void)fb.samplerKey.TrySet(StringView("nearest"));
+    (void)fb.instancedPipelineKey.TrySet(StringView("quad"));
+    (void)fb.meshPipelineKey.TrySet(StringView("mesh"));
+    VfxOutputBindingSpec bindSpecs[2]{};
+    bindSpecs[0].instanceGeneration = handle.generation;
+    bindSpecs[0].emitterIndex = 0u;
+    bindSpecs[0].outputIndex = 0u;
+    bindSpecs[0].baseConfig.type = vfx::OutputType::CanvasQuad;
+    bindSpecs[1].instanceGeneration = handle.generation;
+    bindSpecs[1].emitterIndex = 1u;
+    bindSpecs[1].outputIndex = 0u;
+    bindSpecs[1].baseConfig.type = vfx::OutputType::CanvasTrail;
+    VfxOutputDeviceResolver resolver{};
+    resolver.userData = &renderer;
+    resolver.resolveTexture = [](void* ud, StringView, vfx::OutputType) noexcept -> Result<TextureHandle> {
+        return Result<TextureHandle>::Success(static_cast<Renderer2D*>(ud)->ParticleTexture());
+    };
+    resolver.resolveSampler = [](void* ud, StringView, vfx::OutputType) noexcept -> Result<SamplerHandle> {
+        return Result<SamplerHandle>::Success(static_cast<Renderer2D*>(ud)->NearestSampler());
+    };
+    resolver.resolvePipeline = [](void* ud, StringView, vfx::OutputType t) noexcept -> Result<RenderPipelineHandle> {
+        auto* r = static_cast<Renderer2D*>(ud);
+        return Result<RenderPipelineHandle>::Success(t == vfx::OutputType::CanvasTrail ? r->MeshAlphaPipeline()
+                                                                                       : r->QuadAlphaPipeline());
+    };
+    OK(outputSet.StageRebuild(2u, fb, Span<const VfxOutputBindingSpec>(bindSpecs, 2u), resolver));
+    OK(outputSet.CommitRebuildAtFrameBoundary(nullptr));
+    REQUIRE(outputSet.ActiveBindings().Size() == 2u);
+
+    const uint64_t fpInitial = sys.ComputeStateFingerprint();
+
+    // 1. Reject invalid override identity & overflow scale cleanly without mutating table or system.
+    VfxRuntimeParamOverride badOv{};
+    badOv.instanceId = tel0.Value().instanceId + 999u;
+    badOv.playGeneration = handle.generation;
+    badOv.emitterIndex = 0u;
+    REQUIRE(StageRuntimeVfxOverrideTransaction(overrideTable, sys, handle, badOv).Code() == ErrorCode::InvalidHandle);
+
+    badOv.instanceId = tel0.Value().instanceId;
+    badOv.uniformScale = 1.0e38f;
+    REQUIRE(StageRuntimeVfxOverrideTransaction(overrideTable, sys, handle, badOv).Code() == ErrorCode::Overflow);
+    REQUIRE(overrideTable.StagedCount() == 0u && overrideTable.CommittedCount() == 0u);
+    REQUIRE(sys.ComputeStateFingerprint() == fpInitial);
+
+    // 2. Stage valid overrides, then roll back -> zero state change, zero revision bump.
+    const uint32_t kTint = 0x804080C0u;
+    VfxRuntimeParamOverride ov{};
+    ov.instanceId = tel0.Value().instanceId;
+    ov.playGeneration = handle.generation;
+    ov.emitterIndex = 0u;
+    ov.tintColorRGBA = kTint;
+    ov.emissionRateScale = 2.0f;
+    ov.uniformScale = 2.5f;
+    ov.pendingBurstCount = 5u; // Exceeds emitter 0 capacity=4 -> deterministic droppedSpawns!
+    OK(StageRuntimeVfxOverrideTransaction(overrideTable, sys, handle, ov));
+    REQUIRE(overrideTable.StagedCount() == 1u);
+    RollbackRuntimeVfxOverrideTransaction(overrideTable, sys);
+    REQUIRE(overrideTable.StagedCount() == 0u && overrideTable.CommittedCount() == 0u);
+    REQUIRE(overrideTable.CommitRevision() == 0u);
+    REQUIRE(sys.ComputeStateFingerprint() == fpInitial);
+
+    // 3. Re-stage and verify zero-step redraw invariance (simSteps == 0 MUST NOT consume bursts or mutate state).
+    OK(StageRuntimeVfxOverrideTransaction(overrideTable, sys, handle, ov));
+    auto zeroStep = CommitRuntimeVfxOverrideStepTransaction(overrideTable, sys, handle, 1u, 0u, 1.0f / 60.0f);
+    OK(zeroStep);
+    REQUIRE(zeroStep.Value() == 0u);
+    REQUIRE(sys.SimulationTickCount() == 0u);
+    REQUIRE(sys.ComputeStateFingerprint() == fpInitial);
+    REQUIRE(overrideTable.StagedCount() == 1u); // Still staged, not consumed by zero-step redraw!
+
+    // 4. Commit 1 real fixed step -> tint, uniformScale, rateScale, and explicit burst take effect atomically!
+    auto committed = CommitRuntimeVfxOverrideStepTransaction(overrideTable, sys, handle, 1u, 1u, 1.0f / 60.0f);
+    OK(committed);
+    REQUIRE(committed.Value() == 1u);
+    REQUIRE(overrideTable.CommitRevision() == 1u);
+    REQUIRE(overrideTable.CommittedCount() == 1u);
+    REQUIRE(sys.SimulationTickCount() == 1u);
+
+    auto tel1 = sys.QueryInstanceTelemetry(handle);
+    OK(tel1);
+    REQUIRE(tel1.Value().aliveParticles == 4u);   // Emitter 0 capped at 4
+    REQUIRE(tel1.Value().droppedSpawns >= 3u);    // 2 (rateScale=2) + 5 (explicit burst) - 4 cap = 3 dropped
+    REQUIRE(tel1.Value().activeTrailPoints == 1u); // Emitter 1 appended first ribbon anchor
+    REQUIRE(tel1.Value().overrideRevision >= 1u);
+
+    const vfx::ParticleBufferSoA* buf0 = sys.TryGetParticleBuffer(handle, 0u);
+    const vfx::RibbonTrailBuffer* rib1 = sys.TryGetRibbonTrail(handle, 1u);
+    REQUIRE(buf0 != nullptr && buf0->aliveCount == 4u);
+    REQUIRE(buf0->colorsRGBA.Data()[0] == kTint);
+    REQUIRE(fabsf(buf0->sizes.Data()[0].x - 25.0f) < 1e-3f); // 10.0 * 2.5
+    REQUIRE(rib1 != nullptr && rib1->points.Size() == 1u);
+    REQUIRE(rib1->points.Data()[0].colorRGBA == kTint);
+    REQUIRE(fabsf(rib1->points.Data()[0].width - 20.0f) < 1e-3f); // 8.0 * 2.5
+
+    // 5. Duplicate targetTick failure rolls back both table and VfxSystem without corrupting live snapshot.
+    const uint64_t fpAfterStep1 = sys.ComputeStateFingerprint();
+    VfxRuntimeParamOverride ov2 = ov;
+    ov2.tintColorRGBA = 0xFF112233u;
+    ov2.pendingBurstCount = 2u;
+    OK(StageRuntimeVfxOverrideTransaction(overrideTable, sys, handle, ov2));
+    auto dupErr = CommitRuntimeVfxOverrideStepTransaction(overrideTable, sys, handle, 1u, 1u, 1.0f / 60.0f);
+    REQUIRE(dupErr.IsErr() && dupErr.Code() == ErrorCode::AlreadyExists);
+    REQUIRE(overrideTable.StagedCount() == 0u && overrideTable.CommitRevision() == 1u);
+    REQUIRE(sys.ComputeStateFingerprint() == fpAfterStep1);
+
+    // 6. Retire instance transactionally -> zero leaked handles, zero leaked override rows, zero leaked bindings.
+    OK(RetireRuntimeVfxInstanceTransaction(overrideTable, outputSet, sys, handle));
+    REQUIRE(!sys.IsAlive(handle));
+    REQUIRE(overrideTable.CommittedCount() == 0u && overrideTable.StagedCount() == 0u);
+    REQUIRE(outputSet.ActiveBindings().Size() == 0u);
+
+    outputSet.Reset();
+    overrideTable.Reset();
+    sys.Shutdown();
+    renderer.Shutdown();
+    puts("PASS TestVfxSystemMultiEmitterOverridesRollbackAndTelemetry");
+    return true;
+}
+
+// ============================================================================
+// Test 7: VfxCpuEffectInstance Multi-Node Overrides, Rollback, Zero-Step & Telemetry
+// ============================================================================
+bool TestVfxCpuRuntimeMultiNodeOverridesAndTelemetry(AllocatorContext allocator) noexcept {
+    Shared<vfx::Nef1Plan> plan;
+    REQUIRE(CookPlan(allocator, StringView(kMultiNodeEffectJson), false, false, plan));
+
+    vfx::VfxInjectedCapabilities caps{};
+    caps.deviceCaps = NullDevice::NullCaps();
+    vfx::VfxCpuEffectInstance cpu;
+    OK(cpu.Initialize(allocator, plan, 5u, 77u, 3u, vfx::Nef1SimMode::Auto, caps, Vec2(150.0f, 120.0f), 0u));
+
+    const vfx::VfxCpuExecutionTelemetry t0 = cpu.QueryExecutionTelemetry();
+    REQUIRE(t0.worldKey == 5u && t0.instanceId == 77u && t0.playGeneration == 3u);
+    REQUIRE(t0.totalNodeCount == 4u);
+    REQUIRE(t0.activeEmitterCount == 4u);
+    REQUIRE(t0.actualPath == vfx::VfxSelectedPath::Cpu);
+    REQUIRE(t0.cpuGroupCount == 3u && t0.analyticGroupCount == 0u && t0.computeGroupCount == 0u);
+    REQUIRE(t0.estimatedCpuBytes > 0u);
+    REQUIRE(t0.aliveParticles > 0u);
+    REQUIRE(t0.overrideRevision == 0u);
+
+    VfxRuntimeOverrideTable table;
+    OK(table.Initialize(allocator, 8u));
+
+    const uint64_t fp0 = cpu.ComputeStateFingerprint();
+    const uint32_t kTint = 0xCC22AAEEu;
+    VfxRuntimeParamOverride ov{};
+    ov.instanceId = 77u;
+    ov.playGeneration = 3u;
+    ov.emitterIndex = 0u; // Target node 0 (maxParticles=4, already has 2 live from t=0 burst)
+    ov.tintColorRGBA = kTint;
+    ov.emissionRateScale = 1.0f;
+    ov.uniformScale = 2.0f;
+    ov.pendingBurstCount = 5u; // 2 alive + 5 burst > 4 maxParticles -> 2 accepted + 3 dropped!
+
+    // Stage then rollback: zero mutation!
+    OK(StageRuntimeVfxCpuOverrideTransaction(table, cpu, ov));
+    REQUIRE(cpu.HasStagedOverrides() && table.HasStagedChanges());
+    RollbackRuntimeVfxCpuOverrideTransaction(table, cpu);
+    REQUIRE(!cpu.HasStagedOverrides() && !table.HasStagedChanges());
+    REQUIRE(cpu.OverrideRevision() == 0u && table.CommitRevision() == 0u);
+    REQUIRE(cpu.ComputeStateFingerprint() == fp0);
+
+    // Stage and commit cleanly.
+    OK(StageRuntimeVfxCpuOverrideTransaction(table, cpu, ov));
+    auto committed = CommitRuntimeVfxCpuOverrideTransaction(table, cpu);
+    OK(committed);
+    REQUIRE(committed.Value() == 1u);
+    REQUIRE(cpu.OverrideRevision() == 1u && table.CommitRevision() == 1u);
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 5u);
+
+    // Zero-step redraw invariance: AdvanceSteps(0) MUST NOT consume pendingBurstCount!
+    const uint64_t fpBeforeZero = cpu.ComputeStateFingerprint();
+    OK(cpu.AdvanceSteps(0u, {}));
+    REQUIRE(cpu.ComputeStateFingerprint() == fpBeforeZero);
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 5u);
+
+    // Atomic mixed-group rollback (injectFailLastGroup=true) MUST preserve pendingBurstCount!
+    auto failStep = cpu.AdvanceSteps(1u, {}, 1u, false, true);
+    REQUIRE(failStep.IsErr());
+    REQUIRE(cpu.ComputeStateFingerprint() == fpBeforeZero);
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 5u);
+
+    // Real 1-step advance consumes explicit burst, records dropped spawns, and applies tint/uniformScale on extract.
+    OK(cpu.AdvanceSteps(1u, {}));
+    REQUIRE(cpu.CommittedOverrides().pendingBurstCount == 0u);
+    const vfx::VfxCpuExecutionTelemetry t1 = cpu.QueryExecutionTelemetry();
+    REQUIRE(t1.droppedSpawns == 3u);
+    REQUIRE(cpu.NodeParticles(0u).Size() == 4u);
+
+    vfx::VfxCpuExtractionOutput out{Array<vfx::VfxOutputExtractionView>(allocator),
+                                    Array<vfx::VfxQuadInstanceCpu>(allocator),
+                                    Array<vfx::VfxTrailPointCpu>(allocator), 1u, 0u};
+    REQUIRE(out.views.Reserve(8u) && out.quads.Reserve(32u) && out.trailPoints.Reserve(64u));
+    OK(cpu.ExtractReadOnly(1u, 1u, 1u, {}, false, out));
+    REQUIRE(!out.quads.IsEmpty());
+    // Node 0 quad size was [16, 16]; with uniformScale=2.0 -> [32, 32] and tinted with kTint.
+    bool sawScaledTintedQuad = false;
+    for (size_t i = 0u; i < out.quads.Size(); ++i) {
+        const auto& q = out.quads.Data()[i];
+        if (fabsf(q.size.x - 32.0f) < 1e-3f && fabsf(q.size.y - 32.0f) < 1e-3f && q.straightRgba == kTint) {
+            sawScaledTintedQuad = true;
+            break;
+        }
+    }
+    REQUIRE(sawScaledTintedQuad);
+
+    table.Reset();
+    puts("PASS TestVfxCpuRuntimeMultiNodeOverridesAndTelemetry");
+    return true;
+}
+
+// ============================================================================
+// Test 8: NEF1 Multi-Node Budget Preflight, Hybrid Routing & ForceGpu Fail-Closed
+// ============================================================================
+bool TestRuntimeNef1PlanBudgetAndForceGpuFailClosed(AllocatorContext allocator) noexcept {
+    // Cook the 4-node multi-group NEF1 effect with BOTH Analytic and Compute variants bundled across all outputs.
+    vfx::Nef1CompileRequest req{};
+    req.verifyRoundTrip = true;
+    vfx::Nef1TargetVariantSpec variants[9]{};
+    uint32_t vCount = 0u;
+    auto pushVar = [&](uint64_t matGuid, uint8_t outKind, uint8_t pathBit, uint32_t layoutId) noexcept {
+        vfx::Nef1TargetVariantSpec sp{};
+        sp.materialGuid = matGuid;
+        sp.outputKind = outKind;
+        sp.pathBit = pathBit;
+        sp.layoutId = layoutId;
+        sp.useTestReflectionDigest = true;
+        variants[vCount++] = sp;
+    };
+    const uint64_t kMatA = UINT64_C(0xAB00000000000101);
+    const uint64_t kMatB = UINT64_C(0xAB00000000000102);
+    pushVar(kMatA, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Cpu, 1u);
+    pushVar(kMatA, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Analytic, 2u);
+    pushVar(kMatA, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Compute, 3u);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Cpu, 1u);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Analytic, 2u);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Quad), vfx::Nef1Path_Compute, 3u);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Trail), vfx::Nef1Path_Cpu, 4u);
+    pushVar(kMatB, static_cast<uint8_t>(vfx::Nef1OutputKind::Trail), vfx::Nef1Path_Compute, 5u);
+    req.targetVariants = Span<const vfx::Nef1TargetVariantSpec>(variants, vCount);
+
+    vfx::Nef1Diagnostic diag{};
+    auto compiled = vfx::CompileEffectSourceToNef1(StringView(kMultiNodeEffectJson), req, allocator, &diag);
+    REQUIRE(compiled.IsOk());
+    auto decoded = vfx::ValidateAndReadNef1Envelope(compiled.Value().Nbl1Blob(), allocator,
+                                                    &compiled.Value().EnvelopeSha256(), &diag);
+    REQUIRE(decoded.IsOk());
+    const vfx::Nef1Plan& plan = decoded.Value();
+
+    // Case A: ForceGpu with unverified GPU gates MUST fail closed with structured diagnostics!
+    vfx::VfxInjectedCapabilities cpuOnlyCaps{};
+    cpuOnlyCaps.deviceCaps = NullDevice::NullCaps();
+    vfx::VfxPlanTransactionReport repForceFail{};
+    auto rA = EvaluateRuntimeNef1PlanTransaction(plan, vfx::Nef1SimMode::ForceGpu, cpuOnlyCaps, repForceFail);
+    REQUIRE(rA.IsErr() && rA.Code() == ErrorCode::UnsupportedPlatform);
+    REQUIRE(!repForceFail.supported && repForceFail.forceGpuRejected);
+    REQUIRE(repForceFail.firstFailedGroupRow == 0u);
+    REQUIRE(repForceFail.firstFailureReason == vfx::VfxExclusionReason::UnverifiedGpuPathClosed);
+
+    // Case B: Auto with unverified GPU gates falls back honestly to CPU with non-zero budget estimate.
+    vfx::VfxPlanTransactionReport repAutoCpu{};
+    OK(EvaluateRuntimeNef1PlanTransaction(plan, vfx::Nef1SimMode::Auto, cpuOnlyCaps, repAutoCpu));
+    REQUIRE(repAutoCpu.supported && !repAutoCpu.forceGpuRejected && !repAutoCpu.isHybridMultiGroup);
+    REQUIRE(repAutoCpu.diagnostic == vfx::CapabilityDiagnosticCode::FallbackToCpu);
+    REQUIRE(repAutoCpu.budgetSummary.cpuGroupCount == 3u);
+    REQUIRE(repAutoCpu.budgetSummary.cpuBytes > 0u);
+    REQUIRE(repAutoCpu.totalMaxLiveSlots > 0u && repAutoCpu.totalMaxHistoryPoints > 0u);
+
+    // Case C: Verified Analytic + Compute GPU caps resolve a hybrid multi-group GPU schedule
+    // (Group 0 -> AnalyticGpu, Group 1 {death cascade} -> ComputeGpu, Group 2 {trail} -> ComputeGpu).
+    vfx::VfxInjectedCapabilities fullGpuCaps{};
+    fullGpuCaps.deviceCaps = NullDevice::NullCaps();
+    fullGpuCaps.deviceCaps.features = fullGpuCaps.deviceCaps.features | Feature::Compute | Feature::StorageBuffer;
+    fullGpuCaps.analyticPathVerified = true;
+    fullGpuCaps.analyticIntVertexAttrib = true;
+    fullGpuCaps.analyticVertexSampling = true;
+    fullGpuCaps.analyticCurveSlotAvailable = true;
+    fullGpuCaps.computePathVerified = true;
+    fullGpuCaps.computeEventQueueAvailable = true;
+    fullGpuCaps.computeHistoryPageAvailable = true;
+    fullGpuCaps.computeDirectDrawAvailable = true;
+    fullGpuCaps.computeReadbackReceiptAvailable = true;
+
+    vfx::VfxPlanTransactionReport repHybridGpu{};
+    OK(EvaluateRuntimeNef1PlanTransaction(plan, vfx::Nef1SimMode::ForceGpu, fullGpuCaps, repHybridGpu));
+    REQUIRE(repHybridGpu.supported && !repHybridGpu.forceGpuRejected);
+    REQUIRE(repHybridGpu.isHybridMultiGroup);
+    REQUIRE(repHybridGpu.budgetSummary.analyticGroupCount == 1u);
+    REQUIRE(repHybridGpu.budgetSummary.computeGroupCount == 2u);
+    REQUIRE(repHybridGpu.budgetSummary.cpuGroupCount == 0u);
+    REQUIRE(repHybridGpu.budgetSummary.totalGpuBytes > 0u);
+
+    // Case D: Exceeding GPU byte budget under ForceGpu fails closed with OutOfCapacity + BudgetExceeded!
+    vfx::VfxInjectedCapabilities tightBudgetCaps = fullGpuCaps;
+    tightBudgetCaps.maxGpuMemoryBytesBudget = 1u;
+    vfx::VfxPlanTransactionReport repBudgetFail{};
+    auto rD = EvaluateRuntimeNef1PlanTransaction(plan, vfx::Nef1SimMode::ForceGpu, tightBudgetCaps, repBudgetFail);
+    REQUIRE(rD.IsErr() && rD.Code() == ErrorCode::OutOfCapacity);
+    REQUIRE(!repBudgetFail.supported && repBudgetFail.forceGpuRejected);
+    REQUIRE(repBudgetFail.firstFailureReason == vfx::VfxExclusionReason::BudgetExceeded);
+
+    // Case E: Exceeding GPU byte budget under Auto degrades cleanly to CPU instead of crashing!
+    vfx::VfxPlanTransactionReport repBudgetDegrade{};
+    OK(EvaluateRuntimeNef1PlanTransaction(plan, vfx::Nef1SimMode::Auto, tightBudgetCaps, repBudgetDegrade));
+    REQUIRE(repBudgetDegrade.supported && !repBudgetDegrade.forceGpuRejected);
+    REQUIRE(repBudgetDegrade.budgetSummary.cpuGroupCount == 3u);
+    REQUIRE(repBudgetDegrade.budgetSummary.totalGpuBytes == 0u);
+
+    puts("PASS TestRuntimeNef1PlanBudgetAndForceGpuFailClosed");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1070,6 +1492,9 @@ int main() {
     if (!TestMultiCameraReadOnlyReuse(allocator)) return 1;
     if (!TestZeroStepRedrawInvariance(allocator)) return 1;
     if (!TestDeviceGenerationResetCleanup(allocator)) return 1;
+    if (!TestVfxSystemMultiEmitterOverridesRollbackAndTelemetry(allocator)) return 1;
+    if (!TestVfxCpuRuntimeMultiNodeOverridesAndTelemetry(allocator)) return 1;
+    if (!TestRuntimeNef1PlanBudgetAndForceGpuFailClosed(allocator)) return 1;
     puts("ALL Runtime2D VFX Bridge Regression Tests PASSED");
     return 0;
 }

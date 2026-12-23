@@ -391,6 +391,8 @@ void VfxSystem::Shutdown() noexcept {
     m_stagedPendingDeathEvents.Reset();
     m_stagedTransforms.Reset();
     m_stagedEmitting.Reset();
+    m_stagedOverrides.Reset();
+    m_stagedBursts.Reset();
     m_pendingDeathEvents.Reset();
     m_deathTemplates.Reset();
     m_seenStepEvents.Reset();
@@ -629,6 +631,8 @@ void VfxSystem::ReleaseSlot(EffectInstanceSlot& slot) noexcept {
     slot.emitting = false;
     slot.cascadeDepth = 0u;
     slot.autoRetire = false;
+    slot.overrides = VfxInstanceOverrides{};
+    slot.overrideRevision = 0u;
     if (m_activeInstanceCount > 0u) {
         --m_activeInstanceCount;
     }
@@ -745,6 +749,8 @@ Result<EffectInstanceHandle> VfxSystem::SpawnCompiledSpan(Span<const CompiledEmi
     slot.emitting = true;
     slot.cascadeDepth = cascadeDepth;
     slot.autoRetire = autoRetire;
+    slot.overrides = VfxInstanceOverrides{};
+    slot.overrideRevision = 0u;
     slot.emitters = std::move(built);
     m_spawnIndex = freeIndex;
     m_spawnCapability = candidateCapability;
@@ -874,6 +880,8 @@ Result<EffectInstanceHandle> VfxSystem::ReplaceCompiledSpan(EffectInstanceHandle
     // Phase 3: Commit in-place with a brand new generation so the old handle cannot mutate/destroy the new instance.
     PurgePendingEventsForHandle(handle.index, handle.generation);
     slot->emitters = std::move(built);
+    slot->overrides = VfxInstanceOverrides{};
+    slot->overrideRevision = 0u;
     slot->generation = m_nextGeneration;
     if (m_nextGeneration == UINT32_MAX) {
         m_generationExhausted = true;
@@ -1222,6 +1230,52 @@ Result<void> VfxSystem::SetEffectTransform(EffectInstanceHandle handle, Vec3 wor
     return Result<void>::Success();
 }
 
+Result<void> VfxSystem::ValidateInstanceOverrides(const EffectInstanceSlot& slot,
+                                                  const VfxInstanceOverrides& overrides) const noexcept {
+    if (!IsFiniteFloat(overrides.emissionRateScale) || overrides.emissionRateScale < 0.0f) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "invalid emissionRateScale", 1u));
+    }
+    if (!IsFiniteFloat(overrides.uniformScale) || !(overrides.uniformScale > 0.0f)) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "invalid uniformScale", 2u));
+    }
+    if (overrides.burstEmitterIndex != UINT32_MAX &&
+        static_cast<size_t>(overrides.burstEmitterIndex) >= slot.emitters.Size()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "burstEmitterIndex out of range", 3u));
+    }
+    if (overrides.uniformScale != 1.0f) {
+        for (size_t e = 0u; e < slot.emitters.Size(); ++e) {
+            const EmitterDesc& d = slot.emitters.Data()[e].compiled.desc;
+            if (!IsFiniteFloat(d.initialSizeMin.x * overrides.uniformScale) ||
+                !IsFiniteFloat(d.initialSizeMin.y * overrides.uniformScale) ||
+                !IsFiniteFloat(d.initialSizeMax.x * overrides.uniformScale) ||
+                !IsFiniteFloat(d.initialSizeMax.y * overrides.uniformScale)) {
+                return Result<void>::Failure(
+                    MakeSystemError(ErrorCode::Overflow, "VFX.System", "uniformScale overflows initial particle size",
+                                    static_cast<uint32_t>(e)));
+            }
+            for (uint32_t k = 0u; k < d.sizeOverLife.keyCount; ++k) {
+                const Vec2 ks = d.sizeOverLife.keys[k].size;
+                if (!IsFiniteFloat(ks.x * overrides.uniformScale) || !IsFiniteFloat(ks.y * overrides.uniformScale)) {
+                    return Result<void>::Failure(
+                        MakeSystemError(ErrorCode::Overflow, "VFX.System", "uniformScale overflows sizeOverLife curve",
+                                        static_cast<uint32_t>(e)));
+                }
+            }
+            if (d.ribbon.enabled &&
+                (!IsFiniteFloat(d.ribbon.widthStart * overrides.uniformScale) ||
+                 !IsFiniteFloat(d.ribbon.widthEnd * overrides.uniformScale))) {
+                return Result<void>::Failure(
+                    MakeSystemError(ErrorCode::Overflow, "VFX.System", "uniformScale overflows ribbon width",
+                                    static_cast<uint32_t>(e)));
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
 Result<void> VfxSystem::SetEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept {
     if (m_hasPreparedStep || HasPreparedSpawn()) {
         return Result<void>::Failure(
@@ -1234,6 +1288,64 @@ Result<void> VfxSystem::SetEffectEmitting(EffectInstanceHandle handle, bool emit
     }
     slot->emitting = emitting;
     return Result<void>::Success();
+}
+
+Result<void> VfxSystem::SetEffectOverrides(EffectInstanceHandle handle,
+                                           const VfxInstanceOverrides& overrides) noexcept {
+    if (m_hasPreparedStep || HasPreparedSpawn()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot change overrides during prepared step", 2u));
+    }
+    EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 1u));
+    }
+    const Result<void> valid = ValidateInstanceOverrides(*slot, overrides);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    slot->overrides = overrides;
+    ++slot->overrideRevision;
+    return Result<void>::Success();
+}
+
+Result<void> VfxSystem::TriggerEffectBurst(EffectInstanceHandle handle, uint32_t count,
+                                           uint32_t emitterIndex) noexcept {
+    if (m_hasPreparedStep || HasPreparedSpawn()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot trigger burst during prepared step", 2u));
+    }
+    EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 1u));
+    }
+    if (count == 0u) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "burst count must be > 0", 3u));
+    }
+    if (emitterIndex != UINT32_MAX && static_cast<size_t>(emitterIndex) >= slot->emitters.Size()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "burst emitterIndex out of range", 4u));
+    }
+    if (count > UINT32_MAX - slot->overrides.pendingBurstCount) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::Overflow, "VFX.System", "pending burst count overflow", 5u));
+    }
+    slot->overrides.pendingBurstCount += count;
+    slot->overrides.burstEmitterIndex = emitterIndex;
+    ++slot->overrideRevision;
+    return Result<void>::Success();
+}
+
+Result<VfxInstanceOverrides> VfxSystem::GetEffectOverrides(EffectInstanceHandle handle) const noexcept {
+    const EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<VfxInstanceOverrides>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 1u));
+    }
+    return Result<VfxInstanceOverrides>::Success(slot->overrides);
 }
 
 Result<void> VfxSystem::StopEffect(EffectInstanceHandle handle, bool clearParticlesAndTrails) noexcept {
@@ -1333,7 +1445,11 @@ void VfxSystem::SpawnAndInitParticle(const EffectInstanceSlot& slot, EmitterRunt
         const float ry = rng.NextFloat01();
         const Vec2 baseSize(LerpFloat(d.initialSizeMin.x, d.initialSizeMax.x, rx),
                             LerpFloat(d.initialSizeMin.y, d.initialSizeMax.y, ry));
-        buf.sizes.Data()[idx] = EvaluateSizeOverLife(d.sizeOverLife, 0.0f, baseSize);
+        Vec2 sz = EvaluateSizeOverLife(d.sizeOverLife, 0.0f, baseSize);
+        if (slot.overrides.uniformScale != 1.0f) {
+            sz = sz * slot.overrides.uniformScale;
+        }
+        buf.sizes.Data()[idx] = sz;
     }
 
     // 5. Color & AlphaOverLife blend curve
@@ -1341,6 +1457,9 @@ void VfxSystem::SpawnAndInitParticle(const EffectInstanceSlot& slot, EmitterRunt
         uint32_t col = EvaluateColorOverLife(d.colorOverLife, 0.0f, d.initialColorRGBA);
         if (d.alphaOverLife.keyCount > 0u) {
             col = ScaleAlphaRGBA8(col, EvaluateAlphaOverLife(d.alphaOverLife, 0.0f, 1.0f));
+        }
+        if (slot.overrides.tintColorRGBA != 0xFFFFFFFFu) {
+            col = TintParticle(col, slot.overrides.tintColorRGBA);
         }
         buf.colorsRGBA.Data()[idx] = col;
     }
@@ -1371,16 +1490,21 @@ void VfxSystem::StepRibbonTrail(const EffectInstanceSlot& slot, EmitterRuntime& 
     stepStats.trailPointsStepped += static_cast<uint64_t>(trail.points.Size());
 
     // 1. Age existing points and compact expired points while keeping chronological order.
+    const float trailScale = slot.overrides.uniformScale;
+    const uint32_t trailTint = slot.overrides.tintColorRGBA;
     size_t writeIdx = 0u;
     for (size_t readIdx = 0u; readIdx < trail.points.Size(); ++readIdx) {
         RibbonTrailPoint pt = trail.points.Data()[readIdx];
         pt.age += dt;
         if (pt.age < pt.lifetime) {
             const float normAge = Clamp01(pt.age / pt.lifetime);
-            pt.width = LerpFloat(cfg.widthStart, cfg.widthEnd, normAge);
+            pt.width = LerpFloat(cfg.widthStart, cfg.widthEnd, normAge) * trailScale;
             uint32_t col = LerpRGBA8(cfg.colorStartRGBA, cfg.colorEndRGBA, normAge);
             if (cfg.alphaOverLife.keyCount > 0u) {
                 col = ScaleAlphaRGBA8(col, EvaluateAlphaOverLife(cfg.alphaOverLife, normAge, 1.0f));
+            }
+            if (trailTint != 0xFFFFFFFFu) {
+                col = TintParticle(col, trailTint);
             }
             pt.colorRGBA = col;
             trail.points.Data()[writeIdx++] = pt;
@@ -1418,10 +1542,13 @@ void VfxSystem::StepRibbonTrail(const EffectInstanceSlot& slot, EmitterRuntime& 
         }
         RibbonTrailPoint fresh;
         fresh.position = anchor;
-        fresh.width = cfg.widthStart;
+        fresh.width = cfg.widthStart * trailScale;
         uint32_t freshCol = cfg.colorStartRGBA;
         if (cfg.alphaOverLife.keyCount > 0u) {
             freshCol = ScaleAlphaRGBA8(freshCol, EvaluateAlphaOverLife(cfg.alphaOverLife, 0.0f, 1.0f));
+        }
+        if (trailTint != 0xFFFFFFFFu) {
+            freshCol = TintParticle(freshCol, trailTint);
         }
         fresh.colorRGBA = freshCol;
         fresh.age = 0.0f;
@@ -1643,9 +1770,16 @@ Result<void> VfxSystem::ValidateStepPreconditions(uint32_t remainingSteps, float
             }
 
             if (slot.emitting && !m_emissionSuspended) {
+                const float effectiveSpawnRate =
+                    slot.overrides.emissionRateScale == 1.0f ? d.spawnRate : (d.spawnRate * slot.overrides.emissionRateScale);
+                if (!IsFiniteFloat(effectiveSpawnRate) || effectiveSpawnRate < 0.0f) {
+                    return Result<void>::Failure(
+                        MakeSystemError(ErrorCode::Overflow, "VFX.System", "scaled spawnRate overflow",
+                                        static_cast<uint32_t>(i)));
+                }
                 uint64_t rateSpawns = 0u;
                 float dummyAcc = 0.0f;
-                if (!ComputeRateSpawn(rt.spawnAccumulator, d.spawnRate, dt, rateSpawns, dummyAcc)) {
+                if (!ComputeRateSpawn(rt.spawnAccumulator, effectiveSpawnRate, dt, rateSpawns, dummyAcc)) {
                     return Result<void>::Failure(
                         MakeSystemError(ErrorCode::Overflow, "VFX.System", "spawnRate conversion overflow",
                                         static_cast<uint32_t>(i)));
@@ -1662,6 +1796,17 @@ Result<void> VfxSystem::ValidateStepPreconditions(uint32_t remainingSteps, float
                         }
                         requested += burstTotal;
                     }
+                }
+                if (slot.overrides.pendingBurstCount > 0u &&
+                    (slot.overrides.burstEmitterIndex == UINT32_MAX ||
+                     slot.overrides.burstEmitterIndex == static_cast<uint32_t>(e))) {
+                    const uint64_t explicitBurst = static_cast<uint64_t>(slot.overrides.pendingBurstCount);
+                    if (explicitBurst > UINT64_MAX - requested) {
+                        return Result<void>::Failure(
+                            MakeSystemError(ErrorCode::Overflow, "VFX.System", "explicit burst spawn overflow",
+                                            static_cast<uint32_t>(e)));
+                    }
+                    requested += explicitBurst;
                 }
                 const uint32_t surviving = buf.aliveCount - dyingCount;
                 const uint32_t available = buf.capacity > surviving ? (buf.capacity - surviving) : 0u;
@@ -1848,7 +1993,7 @@ void VfxSystem::ConsumePendingDeathEventsInternal() noexcept {
     m_pendingDeathEvents.Clear();
 }
 
-void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime, float dt,
+void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime, uint32_t emitterIndex, float dt,
                                VfxStepCostStats& stepStats) noexcept {
     const EmitterDesc& d = runtime.compiled.desc;
     ParticleBufferSoA& buf = runtime.buffer;
@@ -1900,26 +2045,39 @@ void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime
             Vec2* sizes = buf.sizes.Data();
             const float* ages = buf.ages.Data();
             const float* lifes = buf.lifetimes.Data();
+            const float uniformScale = slot.overrides.uniformScale;
             for (uint32_t i = 0u; i < count; ++i) {
                 const float norm = Clamp01(ages[i] / lifes[i]);
-                sizes[i] = EvaluateSizeOverLife(d.sizeOverLife, norm, sizes[i]);
-                if (!runtime.burstStyles.IsEmpty()) sizes[i] = sizes[i] * runtime.burstStyles[i].scale;
+                Vec2 sz = EvaluateSizeOverLife(d.sizeOverLife, norm, sizes[i]);
+                if (uniformScale != 1.0f) {
+                    sz = sz * uniformScale;
+                }
+                if (!runtime.burstStyles.IsEmpty()) {
+                    sz = sz * runtime.burstStyles[i].scale;
+                }
+                sizes[i] = sz;
             }
         }
 
-        if (buf.HasAttr(Attr_Color) && (d.colorOverLife.keyCount > 0u || d.alphaOverLife.keyCount > 0u) &&
+        if (buf.HasAttr(Attr_Color) &&
+            (d.colorOverLife.keyCount > 0u || d.alphaOverLife.keyCount > 0u ||
+             slot.overrides.tintColorRGBA != 0xFFFFFFFFu) &&
             buf.HasAttr(Attr_Age) && buf.HasAttr(Attr_Lifetime)) {
             uint32_t* colors = buf.colorsRGBA.Data();
             const float* ages = buf.ages.Data();
             const float* lifes = buf.lifetimes.Data();
             const bool hasColorCurve = d.colorOverLife.keyCount > 0u;
             const bool hasAlphaCurve = d.alphaOverLife.keyCount > 0u;
+            const uint32_t overrideTint = slot.overrides.tintColorRGBA;
             for (uint32_t i = 0u; i < count; ++i) {
                 const float norm = Clamp01(ages[i] / lifes[i]);
                 uint32_t col = hasColorCurve ? EvaluateColorOverLife(d.colorOverLife, norm, d.initialColorRGBA)
                                              : d.initialColorRGBA;
                 if (hasAlphaCurve) {
                     col = ScaleAlphaRGBA8(col, EvaluateAlphaOverLife(d.alphaOverLife, norm, 1.0f));
+                }
+                if (overrideTint != 0xFFFFFFFFu) {
+                    col = TintParticle(col, overrideTint);
                 }
                 colors[i] = runtime.burstStyles.IsEmpty() ? col : TintParticle(col, runtime.burstStyles[i].tint);
             }
@@ -1947,10 +2105,12 @@ void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime
     const float nextElapsed = runtime.elapsedTime + dt;
     if (slot.emitting && !m_emissionSuspended) {
         uint64_t requestedSpawns = 0u;
-        if (d.spawnRate > 0.0f) {
+        const float effectiveSpawnRate =
+            slot.overrides.emissionRateScale == 1.0f ? d.spawnRate : (d.spawnRate * slot.overrides.emissionRateScale);
+        if (effectiveSpawnRate > 0.0f) {
             uint64_t rateSpawns = 0u;
             float nextAcc = runtime.spawnAccumulator;
-            if (ComputeRateSpawn(runtime.spawnAccumulator, d.spawnRate, dt, rateSpawns, nextAcc)) {
+            if (ComputeRateSpawn(runtime.spawnAccumulator, effectiveSpawnRate, dt, rateSpawns, nextAcc)) {
                 runtime.spawnAccumulator = nextAcc;
                 requestedSpawns += rateSpawns;
             }
@@ -1963,6 +2123,10 @@ void VfxSystem::StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime
                 stepStats.burstCyclesMerged += static_cast<uint64_t>(dueCycles);
                 requestedSpawns += static_cast<uint64_t>(dueCycles) * static_cast<uint64_t>(burst.count);
             }
+        }
+        if (slot.overrides.pendingBurstCount > 0u &&
+            (slot.overrides.burstEmitterIndex == UINT32_MAX || slot.overrides.burstEmitterIndex == emitterIndex)) {
+            requestedSpawns += static_cast<uint64_t>(slot.overrides.pendingBurstCount);
         }
 
         // Only initialize the remaining free capacity; add excess to droppedSpawns in O(1) while preserving RNG.
@@ -2062,9 +2226,10 @@ Result<void> VfxSystem::StepFixed(uint32_t simSteps, float fixedDt) noexcept {
             for (size_t e = 0u; e < slot.emitters.Size(); ++e) {
                 EmitterRuntime& rt = slot.emitters.Data()[e];
                 if (rt.backend == ResolvedSimBackend::Cpu) {
-                    StepEmitterCpu(slot, rt, fixedDt, stepStats);
+                    StepEmitterCpu(slot, rt, static_cast<uint32_t>(e), fixedDt, stepStats);
                 }
             }
+            slot.overrides.pendingBurstCount = 0u;
         }
 
         // 3. Reclaim exhausted auto-retiring cascade children, then consume staged death events in FIFO order.
@@ -2099,6 +2264,8 @@ void VfxSystem::ReleaseStagedSlots() noexcept {
         slot.emitting = false;
         slot.cascadeDepth = 0u;
         slot.autoRetire = false;
+        slot.overrides = VfxInstanceOverrides{};
+        slot.overrideRevision = 0u;
     }
 }
 
@@ -2161,6 +2328,8 @@ Result<void> VfxSystem::CloneLiveToStaged() noexcept {
         dst.emitting = src.emitting;
         dst.cascadeDepth = src.cascadeDepth;
         dst.autoRetire = src.autoRetire;
+        dst.overrides = src.overrides;
+        dst.overrideRevision = src.overrideRevision;
 
         if (!src.occupied) {
             if (!dst.emitters.IsEmpty()) {
@@ -2312,6 +2481,94 @@ Result<void> VfxSystem::StageEffectEmitting(EffectInstanceHandle handle, bool em
     return Result<void>::Success();
 }
 
+Result<void> VfxSystem::StageEffectOverrides(EffectInstanceHandle handle,
+                                             const VfxInstanceOverrides& overrides) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep || HasPreparedSpawn()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot stage overrides after PrepareFixedStep", 2u));
+    }
+    const EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 3u));
+    }
+    const Result<void> valid = ValidateInstanceOverrides(*slot, overrides);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    for (size_t i = 0u; i < m_stagedOverrides.Size(); ++i) {
+        if (m_stagedOverrides.Data()[i].handle == handle) {
+            m_stagedOverrides.Data()[i].overrides = overrides;
+            return Result<void>::Success();
+        }
+    }
+    if (m_stagedOverrides.Capacity() == 0u) {
+        m_stagedOverrides = Array<StagedOverrideCmd>(m_allocator);
+        if (!m_stagedOverrides.Reserve(m_slots.Size())) {
+            return Result<void>::Failure(
+                MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged overrides", 5u));
+        }
+    }
+    if (m_stagedOverrides.Size() >= m_stagedOverrides.Capacity()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::OutOfCapacity, "VFX.System", "staged override queue full", 6u));
+    }
+    (void)m_stagedOverrides.TryPushBack(StagedOverrideCmd{handle, overrides});
+    return Result<void>::Success();
+}
+
+Result<void> VfxSystem::StageEffectBurst(EffectInstanceHandle handle, uint32_t count,
+                                         uint32_t emitterIndex) noexcept {
+    if (!m_initialized) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "VfxSystem not initialized", 1u));
+    }
+    if (m_hasPreparedStep || HasPreparedSpawn()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidState, "VFX.System", "cannot stage burst after PrepareFixedStep", 2u));
+    }
+    const EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 3u));
+    }
+    if (count == 0u) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "staged burst count must be > 0", 4u));
+    }
+    if (emitterIndex != UINT32_MAX && static_cast<size_t>(emitterIndex) >= slot->emitters.Size()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "staged burst emitterIndex out of range", 5u));
+    }
+    for (size_t i = 0u; i < m_stagedBursts.Size(); ++i) {
+        if (m_stagedBursts.Data()[i].handle == handle && m_stagedBursts.Data()[i].emitterIndex == emitterIndex) {
+            if (count > UINT32_MAX - m_stagedBursts.Data()[i].count) {
+                return Result<void>::Failure(
+                    MakeSystemError(ErrorCode::Overflow, "VFX.System", "staged burst count overflow", 6u));
+            }
+            m_stagedBursts.Data()[i].count += count;
+            return Result<void>::Success();
+        }
+    }
+    if (m_stagedBursts.Capacity() == 0u) {
+        m_stagedBursts = Array<StagedBurstCmd>(m_allocator);
+        if (!m_stagedBursts.Reserve(m_slots.Size())) {
+            return Result<void>::Failure(
+                MakeSystemError(ErrorCode::OutOfMemory, "VFX.System", "failed to reserve staged bursts", 7u));
+        }
+    }
+    if (m_stagedBursts.Size() >= m_stagedBursts.Capacity()) {
+        return Result<void>::Failure(
+            MakeSystemError(ErrorCode::OutOfCapacity, "VFX.System", "staged burst queue full", 8u));
+    }
+    (void)m_stagedBursts.TryPushBack(StagedBurstCmd{handle, count, emitterIndex});
+    return Result<void>::Success();
+}
+
 Result<void> VfxSystem::PrepareFixedStep(uint64_t targetTick, float fixedDt) noexcept {
     return PrepareFixedStepWithBursts(targetTick, fixedDt, {});
 }
@@ -2411,6 +2668,8 @@ Result<void> VfxSystem::PrepareFixedStepWithBursts(uint64_t targetTick, float fi
     const auto reject = [this](Error error) noexcept {
         m_stagedTransforms.Clear();
         m_stagedEmitting.Clear();
+        m_stagedOverrides.Clear();
+        m_stagedBursts.Clear();
         return Result<void>::Failure(error);
     };
     if (!IsFiniteFloat(fixedDt) || !(fixedDt > 0.0f)) {
@@ -2447,6 +2706,32 @@ Result<void> VfxSystem::PrepareFixedStepWithBursts(uint64_t targetTick, float fi
                                 static_cast<uint32_t>(i)));
         }
     }
+    for (size_t i = 0u; i < m_stagedOverrides.Size(); ++i) {
+        const EffectInstanceSlot* liveSlot = ResolveSlot(m_stagedOverrides.Data()[i].handle);
+        if (liveSlot == nullptr) {
+            return reject(
+                MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "staged override handle no longer valid",
+                                static_cast<uint32_t>(i)));
+        }
+        const Result<void> validOv = ValidateInstanceOverrides(*liveSlot, m_stagedOverrides.Data()[i].overrides);
+        if (validOv.IsErr()) {
+            return reject(validOv.GetError());
+        }
+    }
+    for (size_t i = 0u; i < m_stagedBursts.Size(); ++i) {
+        const EffectInstanceSlot* liveSlot = ResolveSlot(m_stagedBursts.Data()[i].handle);
+        if (liveSlot == nullptr) {
+            return reject(
+                MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "staged burst handle no longer valid",
+                                static_cast<uint32_t>(i)));
+        }
+        if (m_stagedBursts.Data()[i].emitterIndex != UINT32_MAX &&
+            static_cast<size_t>(m_stagedBursts.Data()[i].emitterIndex) >= liveSlot->emitters.Size()) {
+            return reject(
+                MakeSystemError(ErrorCode::InvalidArgument, "VFX.System", "staged burst emitterIndex out of range",
+                                static_cast<uint32_t>(i)));
+        }
+    }
 
     // Clone live state into reusable staging buffers (0 heap allocs in steady state).
     const Result<void> cloneRes = CloneLiveToStaged();
@@ -2457,7 +2742,7 @@ Result<void> VfxSystem::PrepareFixedStepWithBursts(uint64_t targetTick, float fi
         return reject(cloneRes.GetError());
     }
 
-    // Apply staged transforms & emitting commands strictly to staged slots.
+    // Apply staged transforms, emitting flags, runtime overrides, and explicit bursts strictly to staged slots.
     for (size_t i = 0u; i < m_stagedTransforms.Size(); ++i) {
         const StagedTransformCmd& cmd = m_stagedTransforms.Data()[i];
         EffectInstanceSlot& dst = m_stagedSlots.Data()[cmd.handle.index];
@@ -2468,6 +2753,24 @@ Result<void> VfxSystem::PrepareFixedStepWithBursts(uint64_t targetTick, float fi
     for (size_t i = 0u; i < m_stagedEmitting.Size(); ++i) {
         const StagedEmittingCmd& cmd = m_stagedEmitting.Data()[i];
         m_stagedSlots.Data()[cmd.handle.index].emitting = cmd.emitting;
+    }
+    for (size_t i = 0u; i < m_stagedOverrides.Size(); ++i) {
+        const StagedOverrideCmd& cmd = m_stagedOverrides.Data()[i];
+        EffectInstanceSlot& dst = m_stagedSlots.Data()[cmd.handle.index];
+        dst.overrides = cmd.overrides;
+        ++dst.overrideRevision;
+    }
+    for (size_t i = 0u; i < m_stagedBursts.Size(); ++i) {
+        const StagedBurstCmd& cmd = m_stagedBursts.Data()[i];
+        EffectInstanceSlot& dst = m_stagedSlots.Data()[cmd.handle.index];
+        if (cmd.count > UINT32_MAX - dst.overrides.pendingBurstCount) {
+            return reject(
+                MakeSystemError(ErrorCode::Overflow, "VFX.System", "staged explicit burst count overflow",
+                                static_cast<uint32_t>(i)));
+        }
+        dst.overrides.pendingBurstCount += cmd.count;
+        dst.overrides.burstEmitterIndex = cmd.emitterIndex;
+        ++dst.overrideRevision;
     }
 
     // Use the same preflight and execution as the direct path. Restore the live
@@ -2502,6 +2805,8 @@ bool VfxSystem::CommitPreparedStep() noexcept {
     m_preparedTargetTick = 0u;
     m_stagedTransforms.Clear();
     m_stagedEmitting.Clear();
+    m_stagedOverrides.Clear();
+    m_stagedBursts.Clear();
     return true;
 }
 
@@ -2510,6 +2815,8 @@ void VfxSystem::DiscardPreparedStep() noexcept {
     m_preparedTargetTick = 0u;
     m_stagedTransforms.Clear();
     m_stagedEmitting.Clear();
+    m_stagedOverrides.Clear();
+    m_stagedBursts.Clear();
     m_stagedPendingDeathEvents.Clear();
     // Free any newly allocated staged cascade children that do not correspond to live slots.
     const size_t n = m_stagedSlots.Size();
@@ -2574,6 +2881,8 @@ Result<void> VfxSystem::Extract(RenderExtractionContext& ctx) const noexcept {
                 state.outputIndex = o;
                 state.worldBounds = worldBounds;
                 state.stableOrder = slot.stableOrder;
+                state.tintColorRGBA = slot.overrides.tintColorRGBA;
+                state.uniformScale = slot.overrides.uniformScale;
 
                 const Result<void> res = handler->ExtractCPU(rt.buffer, state, ctx);
                 if (res.IsErr()) {
@@ -2663,6 +2972,48 @@ ResolvedSimBackend VfxSystem::GetInstanceBackend(EffectInstanceHandle handle, ui
     return slot->emitters.Data()[emitterIndex].backend;
 }
 
+Result<VfxInstanceTelemetry> VfxSystem::QueryInstanceTelemetry(EffectInstanceHandle handle) const noexcept {
+    const EffectInstanceSlot* slot = ResolveSlot(handle);
+    if (slot == nullptr) {
+        return Result<VfxInstanceTelemetry>::Failure(
+            MakeSystemError(ErrorCode::InvalidHandle, "VFX.System", "stale or invalid EffectInstanceHandle", 1u));
+    }
+    VfxInstanceTelemetry t{};
+    t.handle = handle;
+    t.instanceId = slot->instanceId;
+    t.worldKey = slot->worldKey;
+    t.totalEmitterCount = static_cast<uint32_t>(slot->emitters.Size());
+    t.emitting = slot->emitting;
+    t.overrideRevision = slot->overrideRevision;
+
+    for (size_t e = 0u; e < slot->emitters.Size(); ++e) {
+        const EmitterRuntime& rt = slot->emitters.Data()[e];
+        if (rt.backend == ResolvedSimBackend::GpuCompute) {
+            ++t.gpuEmitterCount;
+        } else if (rt.backend == ResolvedSimBackend::Cpu) {
+            ++t.cpuEmitterCount;
+        }
+        const uint32_t alive = rt.buffer.aliveCount;
+        const uint32_t trailPts = static_cast<uint32_t>(rt.ribbon.points.Size());
+        if (alive > 0u || trailPts > 0u || (slot->emitting && !m_emissionSuspended)) {
+            ++t.activeEmitterCount;
+        }
+        t.aliveParticles += alive;
+        t.activeTrailPoints += trailPts;
+        t.totalSpawned += rt.buffer.totalSpawned;
+        t.droppedSpawns += rt.buffer.droppedSpawns;
+    }
+    t.isHybridMultiEmitter = (t.gpuEmitterCount > 0u && t.cpuEmitterCount > 0u);
+    if (t.gpuEmitterCount > 0u) {
+        t.actualPath = ResolvedSimBackend::GpuCompute;
+    } else if (t.cpuEmitterCount > 0u) {
+        t.actualPath = ResolvedSimBackend::Cpu;
+    } else {
+        t.actualPath = ResolvedSimBackend::None;
+    }
+    return Result<VfxInstanceTelemetry>::Success(t);
+}
+
 uint8_t VfxSystem::GetInstanceCascadeDepth(EffectInstanceHandle handle) const noexcept {
     const EffectInstanceSlot* slot = ResolveSlot(handle);
     return slot != nullptr ? slot->cascadeDepth : 0u;
@@ -2688,6 +3039,14 @@ uint64_t VfxSystem::ComputeStateFingerprint(uint64_t seed) const noexcept {
         HashU32(hash, slot.emitting ? 1u : 0u);
         if (slot.stableOrder != 0u) {
             HashU64(hash, slot.stableOrder);
+        }
+        if (!slot.overrides.IsDefault() || slot.overrideRevision != 0u) {
+            HashU32(hash, slot.overrides.tintColorRGBA);
+            HashFloat(hash, slot.overrides.emissionRateScale);
+            HashFloat(hash, slot.overrides.uniformScale);
+            HashU32(hash, slot.overrides.pendingBurstCount);
+            HashU32(hash, slot.overrides.burstEmitterIndex);
+            HashU64(hash, slot.overrideRevision);
         }
         HashU32(hash, static_cast<uint32_t>(slot.emitters.Size()));
         for (size_t e = 0u; e < slot.emitters.Size(); ++e) {

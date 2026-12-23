@@ -214,6 +214,62 @@ struct VfxNodeRuntimeSnapshot {
     uint32_t trailPointCount = 0u;
 };
 
+// Dynamic per-instance runtime parameter overrides for VfxCpuEffectInstance (stage -> commit / rollback).
+struct VfxCpuRuntimeOverrides {
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float emissionRateScale = 1.0f;
+    float uniformScale = 1.0f;
+    uint32_t pendingBurstCount = 0u;
+    uint32_t burstNodeRow = UINT32_MAX; // UINT32_MAX targets all root (non-cascade-child) nodes.
+
+    [[nodiscard]] constexpr bool IsDefault() const noexcept {
+        return tintColorRGBA == 0xFFFFFFFFu && emissionRateScale == 1.0f && uniformScale == 1.0f &&
+               pendingBurstCount == 0u;
+    }
+};
+
+// Structured per-instance execution telemetry for VfxCpuEffectInstance (single- or multi-node NEF1 plan).
+struct VfxCpuExecutionTelemetry {
+    uint64_t worldKey = 0u;
+    uint64_t instanceId = 0u;
+    uint32_t playGeneration = 0u;
+    uint64_t deviceEpoch = 0u;
+    uint64_t currentStep = 0u;
+    VfxSelectedPath actualPath = VfxSelectedPath::None;
+    bool isHybridMultiGroup = false;
+    uint32_t totalNodeCount = 0u;
+    uint32_t activeEmitterCount = 0u;
+    uint32_t cpuGroupCount = 0u;
+    uint32_t analyticGroupCount = 0u;
+    uint32_t computeGroupCount = 0u;
+    uint32_t aliveParticles = 0u;
+    uint32_t activeTrailPoints = 0u;
+    uint64_t acceptedSpawns = 0u;
+    uint64_t droppedSpawns = 0u;
+    uint64_t estimatedCpuBytes = 0u;
+    uint64_t estimatedGpuBytes = 0u;
+    uint64_t overrideRevision = 0u;
+    bool finished = false;
+};
+
+// Combined NEF1 budget + execution-plan eligibility report used by runtime preflight transactions.
+struct VfxPlanTransactionReport {
+    bool supported = false;
+    ErrorCode errorCode = ErrorCode::Ok;
+    CapabilityDiagnosticCode diagnostic = CapabilityDiagnosticCode::Ok;
+    Nef1SimMode requestedMode = Nef1SimMode::Auto;
+    bool isHybridMultiGroup = false;
+    bool forceGpuRejected = false;
+    uint32_t emitterCount = 0u;
+    uint32_t groupCount = 0u;
+    uint32_t firstFailedGroupRow = UINT32_MAX;
+    VfxExclusionReason firstFailureReason = VfxExclusionReason::None;
+    uint32_t totalMaxLiveSlots = 0u;
+    uint32_t totalMaxHistoryPoints = 0u;
+    VfxPlanBudgetSummary budgetSummary{};
+    VfxPlanSelectionResult selection{};
+};
+
 struct VfxCpuExtractionOutput {
     Array<VfxOutputExtractionView> views;
     Array<VfxQuadInstanceCpu> quads;
@@ -366,6 +422,22 @@ public:
         m_drain.Cancel();
     }
 
+    // Transactional per-instance runtime parameter overrides (tint, rate scale, uniform scale, explicit burst).
+    // Rolling back staged mutations never mutates live particles, playGeneration, or overrideRevision.
+    [[nodiscard]] Result<void> StageOverrides(const VfxCpuRuntimeOverrides& overrides) noexcept;
+    [[nodiscard]] Result<void> StageTint(uint32_t tintColorRGBA) noexcept;
+    [[nodiscard]] Result<void> StageEmissionRateScale(float emissionRateScale) noexcept;
+    [[nodiscard]] Result<void> StageUniformScale(float uniformScale) noexcept;
+    [[nodiscard]] Result<void> StageExplicitBurst(uint32_t count, uint32_t nodeRow = UINT32_MAX) noexcept;
+    [[nodiscard]] Result<void> CommitOverrides() noexcept;
+    void RollbackOverrides() noexcept;
+    [[nodiscard]] bool HasStagedOverrides() const noexcept { return m_hasStagedOverrides; }
+    [[nodiscard]] const VfxCpuRuntimeOverrides& CommittedOverrides() const noexcept { return m_committedOverrides; }
+    [[nodiscard]] uint64_t OverrideRevision() const noexcept { return m_overrideRevision; }
+
+    // Structured per-instance execution telemetry across all nodes and dependency groups.
+    [[nodiscard]] VfxCpuExecutionTelemetry QueryExecutionTelemetry() const noexcept;
+
     // World/identity & inspection accessors
     [[nodiscard]] bool IsInitialized() const noexcept { return m_initialized; }
     [[nodiscard]] bool IsFinished() const noexcept {
@@ -433,6 +505,10 @@ private:
         Array<VfxFrozenDeathSnapshot> lastDeaths;
     };
 
+    [[nodiscard]] Result<void> ValidateOverrides(const VfxCpuRuntimeOverrides& overrides) const noexcept;
+    void EnsureStagedOverridesInitialized() noexcept;
+    [[nodiscard]] bool IsNodeTargetedByExplicitBurst(const Nef1Plan& plan, uint32_t nodeRow,
+                                                     uint32_t burstNodeRow) const noexcept;
     [[nodiscard]] Result<void> CloneNodeStates(const Array<NodeState>& src, Array<NodeState>& dst) noexcept;
     void ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor) noexcept;
     void ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevAnchor, Vec2 nextAnchor, uint32_t shardCount,
@@ -463,6 +539,10 @@ private:
     Array<NodeState> m_nodes;
     Array<VfxFrozenDeathSnapshot> m_lastDeathSnapshots;
     Array<VfxFrozenDeathSnapshot> m_stepDeathQueue;
+    VfxCpuRuntimeOverrides m_committedOverrides{};
+    VfxCpuRuntimeOverrides m_stagedOverrides{};
+    bool m_hasStagedOverrides = false;
+    uint64_t m_overrideRevision = 0u;
 };
 
 } // namespace nova::vfx

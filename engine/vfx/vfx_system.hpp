@@ -127,6 +127,39 @@ struct CascadeCounters {
     uint64_t deduplicatedStepEvents = 0u;
 };
 
+// Per-instance runtime parameter overrides applied dynamically during simulation & extraction.
+struct VfxInstanceOverrides {
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float emissionRateScale = 1.0f;
+    float uniformScale = 1.0f;
+    uint32_t pendingBurstCount = 0u;
+    uint32_t burstEmitterIndex = UINT32_MAX; // UINT32_MAX applies to all emitters of the instance.
+
+    [[nodiscard]] constexpr bool IsDefault() const noexcept {
+        return tintColorRGBA == 0xFFFFFFFFu && emissionRateScale == 1.0f && uniformScale == 1.0f &&
+               pendingBurstCount == 0u;
+    }
+};
+
+// Structured per-instance execution telemetry for single- or multi-emitter effects.
+struct VfxInstanceTelemetry {
+    EffectInstanceHandle handle{};
+    uint64_t instanceId = 0u;
+    uint64_t worldKey = 0u;
+    uint32_t totalEmitterCount = 0u;
+    uint32_t activeEmitterCount = 0u;
+    uint32_t gpuEmitterCount = 0u;
+    uint32_t cpuEmitterCount = 0u;
+    uint32_t aliveParticles = 0u;
+    uint32_t activeTrailPoints = 0u;
+    uint64_t totalSpawned = 0u;
+    uint64_t droppedSpawns = 0u;
+    ResolvedSimBackend actualPath = ResolvedSimBackend::None;
+    bool isHybridMultiEmitter = false;
+    bool emitting = false;
+    uint64_t overrideRevision = 0u;
+};
+
 // Read-only instance snapshot handed to IEffectOutput::ExtractCPU (docs/vfx.md §3).
 struct EffectInstanceState {
     uint64_t instanceId = 0u;
@@ -148,6 +181,8 @@ struct EffectInstanceState {
     uint32_t outputIndex = 0u;
     EmitterBounds2D worldBounds{};
     uint64_t stableOrder = 0u;
+    uint32_t tintColorRGBA = 0xFFFFFFFFu;
+    float uniformScale = 1.0f;
 };
 
 // Per-viewport extraction context (opaque userData decouples VFX Core from Renderer2D).
@@ -288,6 +323,11 @@ public:
                                                   float worldRotation = 0.0f,
                                                   Vec2 worldScale = Vec2(1.0f, 1.0f)) noexcept;
     [[nodiscard]] Result<void> SetEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept;
+    [[nodiscard]] Result<void> SetEffectOverrides(EffectInstanceHandle handle,
+                                                  const VfxInstanceOverrides& overrides) noexcept;
+    [[nodiscard]] Result<void> TriggerEffectBurst(EffectInstanceHandle handle, uint32_t count,
+                                                  uint32_t emitterIndex = UINT32_MAX) noexcept;
+    [[nodiscard]] Result<VfxInstanceOverrides> GetEffectOverrides(EffectInstanceHandle handle) const noexcept;
     [[nodiscard]] Result<void> StopEffect(EffectInstanceHandle handle, bool clearParticlesAndTrails = true) noexcept;
     [[nodiscard]] Result<void> DestroyEffect(EffectInstanceHandle handle) noexcept;
     [[nodiscard]] bool IsAlive(EffectInstanceHandle handle) const noexcept;
@@ -307,6 +347,10 @@ public:
                                                     float worldRotation = 0.0f,
                                                     Vec2 worldScale = Vec2(1.0f, 1.0f)) noexcept;
     [[nodiscard]] Result<void> StageEffectEmitting(EffectInstanceHandle handle, bool emitting) noexcept;
+    [[nodiscard]] Result<void> StageEffectOverrides(EffectInstanceHandle handle,
+                                                    const VfxInstanceOverrides& overrides) noexcept;
+    [[nodiscard]] Result<void> StageEffectBurst(EffectInstanceHandle handle, uint32_t count,
+                                                uint32_t emitterIndex = UINT32_MAX) noexcept;
     [[nodiscard]] Result<void> PrepareFixedStep(uint64_t targetTick, float fixedDt) noexcept;
     [[nodiscard]] Result<void> PrepareFixedStepWithBursts(uint64_t targetTick, float fixedDt,
                                                           Span<const FixedStepBurst> bursts) noexcept;
@@ -340,6 +384,7 @@ public:
                                                                    uint32_t emitterIndex = 0u) const noexcept;
     [[nodiscard]] ResolvedSimBackend GetInstanceBackend(EffectInstanceHandle handle,
                                                         uint32_t emitterIndex = 0u) const noexcept;
+    [[nodiscard]] Result<VfxInstanceTelemetry> QueryInstanceTelemetry(EffectInstanceHandle handle) const noexcept;
     [[nodiscard]] uint8_t GetInstanceCascadeDepth(EffectInstanceHandle handle) const noexcept;
     [[nodiscard]] uint64_t ComputeStateFingerprint(uint64_t seed = 0u) const noexcept;
 
@@ -403,6 +448,8 @@ private:
         bool emitting = true;
         uint8_t cascadeDepth = 0u;
         bool autoRetire = false;
+        VfxInstanceOverrides overrides{};
+        uint64_t overrideRevision = 0u;
         Array<EmitterRuntime> emitters;
 
         EffectInstanceSlot() noexcept = default;
@@ -425,6 +472,19 @@ private:
         bool emitting = true;
     };
 
+    struct StagedOverrideCmd {
+        EffectInstanceHandle handle{};
+        VfxInstanceOverrides overrides{};
+    };
+
+    struct StagedBurstCmd {
+        EffectInstanceHandle handle{};
+        uint32_t count = 0u;
+        uint32_t emitterIndex = UINT32_MAX;
+    };
+
+    [[nodiscard]] Result<void> ValidateInstanceOverrides(const EffectInstanceSlot& slot,
+                                                         const VfxInstanceOverrides& overrides) const noexcept;
     [[nodiscard]] EffectInstanceSlot* ResolveSlot(EffectInstanceHandle handle) noexcept;
     [[nodiscard]] const EffectInstanceSlot* ResolveSlot(EffectInstanceHandle handle) const noexcept;
     [[nodiscard]] Result<void> CloneLiveToStaged() noexcept;
@@ -446,7 +506,7 @@ private:
     void PurgePendingEventsForWorld(uint64_t activeWorldKey) noexcept;
     void PurgePendingEventsForHandle(uint32_t slotIndex, uint32_t generation) noexcept;
     void RecordStepEventKey(uint64_t worldKey, uint64_t simTick, uint64_t eventKey) noexcept;
-    void StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime, float dt,
+    void StepEmitterCpu(EffectInstanceSlot& slot, EmitterRuntime& runtime, uint32_t emitterIndex, float dt,
                         VfxStepCostStats& stepStats) noexcept;
     void SpawnAndInitParticle(const EffectInstanceSlot& slot, EmitterRuntime& runtime) noexcept;
     [[nodiscard]] Result<void> ApplyFixedStepBurst(const FixedStepBurst& burst) noexcept;
@@ -493,6 +553,8 @@ private:
     uint64_t m_lastPublishedWorldKey = 0u;
     Array<StagedTransformCmd> m_stagedTransforms;
     Array<StagedEmittingCmd> m_stagedEmitting;
+    Array<StagedOverrideCmd> m_stagedOverrides;
+    Array<StagedBurstCmd> m_stagedBursts;
     Array<EffectInstanceSlot> m_stagedSlots;
     Array<DeathEventRecord> m_stagedPendingDeathEvents;
     uint32_t m_stagedNextGeneration = 1u;

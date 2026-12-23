@@ -94,6 +94,8 @@ Result<void> Runtime2DAppImpl::SpawnCandidateVfx(uint64_t targetWorldKey, float 
         Result<uint32_t> spawned =
             vfxSystem.PrepareSpawnEmitter(*overrideEmitter, worldKey, vfx::Vec3(px, py, 0.0f));
         if (spawned.IsErr()) {
+            LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Vfx"), StringView("rt.vfx_spawn_rejected"),
+                     spawned.GetError().message, spawned.Code());
             return spawned.GetError();
         }
         outGeneration = spawned.Value();
@@ -103,6 +105,8 @@ Result<void> Runtime2DAppImpl::SpawnCandidateVfx(uint64_t targetWorldKey, float 
         Result<uint32_t> spawned =
             vfxSystem.PrepareSpawnEffect(loadedVfxEffect.Compiled(), worldKey, vfx::Vec3(px, py, 0.0f));
         if (spawned.IsErr()) {
+            LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Vfx"), StringView("rt.vfx_spawn_rejected"),
+                     spawned.GetError().message, spawned.Code());
             return spawned.GetError();
         }
         outGeneration = spawned.Value();
@@ -112,6 +116,8 @@ Result<void> Runtime2DAppImpl::SpawnCandidateVfx(uint64_t targetWorldKey, float 
         Result<uint32_t> spawned =
             vfxSystem.PrepareSpawnEmitter(loadedVfxEmitter.compiled, worldKey, vfx::Vec3(px, py, 0.0f));
         if (spawned.IsErr()) {
+            LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Vfx"), StringView("rt.vfx_spawn_rejected"),
+                     spawned.GetError().message, spawned.Code());
             return spawned.GetError();
         }
         outGeneration = spawned.Value();
@@ -136,13 +142,17 @@ Result<void> Runtime2DAppImpl::SpawnCandidateVfx(uint64_t targetWorldKey, float 
 void Runtime2DAppImpl::CommitCandidateVfx(uint64_t committedWorldKey, uint32_t pendingGeneration,
                                           uint64_t restoredSteps, VfxOutputResourceSet&& prepared) noexcept {
     // All bindings and any world replacement have succeeded. Publication now cannot fail.
+    const vfx::EffectInstanceHandle prevHandle = vfxHandle;
     const auto nextHandle = pendingGeneration ? vfxSystem.CommitPreparedSpawn() : vfx::EffectInstanceHandle{};
     const uint64_t worldKey = committedWorldKey != 0u ? committedWorldKey : 1u;
+    if (prevHandle.IsValid() && prevHandle != nextHandle) {
+        vfxOutputSet.ClearBindingsForGeneration(prevHandle.generation);
+    }
     if (worldKey != vfxSystem.ActiveWorldKey()) {
         vfxSystem.SetActiveWorld(worldKey, true);
-    } else if (vfxHandle != nextHandle && vfxSystem.IsAlive(vfxHandle)) {
+    } else if (prevHandle != nextHandle && vfxSystem.IsAlive(prevHandle)) {
         // Same-world reloads keep unrelated effects, but retire the previous active instance.
-        (void)vfxSystem.DestroyEffect(vfxHandle);
+        (void)vfxSystem.DestroyEffect(prevHandle);
     }
     vfxQuadOut.Reset();
     vfxTrailOut.Reset();
@@ -382,10 +392,288 @@ void Runtime2DAppImpl::CommitVfxOutputSet(VfxOutputResourceSet&& prepared) noexc
     lastVfxRenderStats.outputState = static_cast<VfxOutputState>(static_cast<uint8_t>(vfxOutputSet.State()));
     lastVfxRenderStats.activeDeviceGeneration = vfxOutputGeneration;
     lastVfxRenderStats.bindingCount = static_cast<uint32_t>(vfxOutputSet.ActiveBindings().Size());
+    if (vfxHandle.IsValid() && vfxSystem.IsAlive(vfxHandle)) {
+        const auto tel = vfxSystem.QueryInstanceTelemetry(vfxHandle);
+        if (tel.IsOk()) {
+            lastVfxRenderStats.emitterCount = tel.Value().totalEmitterCount;
+            lastVfxRenderStats.isMultiEmitterEffect =
+                (tel.Value().totalEmitterCount > 1u) || (hasLoadedVfxEffect && loadedVfxEffect.IsValid());
+            return;
+        }
+    }
     lastVfxRenderStats.isMultiEmitterEffect = hasLoadedVfxEffect && loadedVfxEffect.IsValid();
     lastVfxRenderStats.emitterCount = lastVfxRenderStats.isMultiEmitterEffect
         ? static_cast<uint32_t>(loadedVfxEffect.Compiled().Emitters().Size())
-        : (vfxHandle.IsValid() && vfxSystem.IsAlive(vfxHandle) ? 1u : 0u);
+        : 0u;
+}
+
+// ============================================================================
+// Wave 2 Runtime2D VFX Transaction & NEF1 Plan Preflight Wiring
+// ============================================================================
+
+Result<void> EvaluateRuntimeNef1PlanTransaction(const vfx::Nef1Plan& plan, vfx::Nef1SimMode requestedMode,
+                                                const vfx::VfxInjectedCapabilities& caps,
+                                                vfx::VfxPlanTransactionReport& outReport) noexcept {
+    outReport = vfx::VfxPlanTransactionReport{};
+    if (!plan.IsValid()) {
+        outReport.supported = false;
+        outReport.errorCode = ErrorCode::InvalidArgument;
+        outReport.diagnostic = vfx::CapabilityDiagnosticCode::InvalidConfig;
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid NEF1 plan", 70u));
+    }
+
+    const vfx::Nef1Header& hdr = plan.Header();
+    const auto authoredMode = static_cast<vfx::Nef1SimMode>(hdr.mode);
+    vfx::Nef1SimMode resolvedMode = requestedMode;
+    if (resolvedMode == vfx::Nef1SimMode::Auto) {
+        resolvedMode = authoredMode;
+    } else if (authoredMode != vfx::Nef1SimMode::Auto && resolvedMode != authoredMode) {
+        outReport.supported = false;
+        outReport.errorCode = ErrorCode::UnsupportedPlatform;
+        outReport.diagnostic = vfx::CapabilityDiagnosticCode::UnsupportedCapability;
+        outReport.requestedMode = resolvedMode;
+        outReport.forceGpuRejected =
+            (resolvedMode == vfx::Nef1SimMode::ForceGpu || authoredMode == vfx::Nef1SimMode::ForceGpu);
+        outReport.emitterCount = static_cast<uint32_t>(plan.Nodes().Size());
+        outReport.groupCount = static_cast<uint32_t>(plan.Groups().Size());
+        outReport.firstFailedGroupRow = 0u;
+        outReport.firstFailureReason = vfx::VfxExclusionReason::ModeDisallowed;
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::UnsupportedPlatform, "conflicting NEF1 authored and requested simulation modes",
+                             71u));
+    }
+
+    const vfx::Nef1BudgetReport budget = vfx::EstimateNef1PlanBudget(plan);
+    const vfx::VfxPlanSelectionResult sel = vfx::SelectExecutionPlan(plan, resolvedMode, caps);
+    const vfx::VfxPlanBudgetSummary summary = vfx::EstimateSelectedPlanBudget(plan, sel);
+
+    outReport.supported = sel.supported;
+    outReport.errorCode = sel.errorCode;
+    outReport.diagnostic = sel.diagnostic;
+    outReport.requestedMode = resolvedMode;
+    outReport.emitterCount = budget.emitterCount;
+    outReport.groupCount = sel.groupCount;
+    outReport.totalMaxLiveSlots = budget.totalMaxLiveSlots;
+    outReport.totalMaxHistoryPoints = budget.totalMaxHistoryPoints;
+    outReport.budgetSummary = summary;
+    outReport.selection = sel;
+    outReport.firstFailedGroupRow = sel.firstFailedGroupRow;
+
+    const uint32_t distinctPaths =
+        (summary.cpuGroupCount > 0u ? 1u : 0u) + (summary.analyticGroupCount > 0u ? 1u : 0u) +
+        (summary.computeGroupCount > 0u ? 1u : 0u);
+    outReport.isHybridMultiGroup = distinctPaths > 1u;
+    outReport.forceGpuRejected = (resolvedMode == vfx::Nef1SimMode::ForceGpu && !sel.supported);
+
+    if (!sel.supported && sel.firstFailedGroupRow < sel.groupCount) {
+        const vfx::VfxGroupPlanDecision& failed = sel.groups[sel.firstFailedGroupRow];
+        for (uint32_t i = 0u; i < failed.exclusionCount; ++i) {
+            if (failed.exclusions[i].reason != vfx::VfxExclusionReason::ModeDisallowed) {
+                outReport.firstFailureReason = failed.exclusions[i].reason;
+                break;
+            }
+        }
+        if (outReport.firstFailureReason == vfx::VfxExclusionReason::None && failed.exclusionCount > 0u) {
+            outReport.firstFailureReason = failed.exclusions[0u].reason;
+        }
+    }
+
+    if (!sel.supported) {
+        const char* msg = outReport.forceGpuRejected
+                              ? "ForceGpu rejected: required GPU execution path or budget unavailable"
+                              : (sel.errorCode == ErrorCode::OutOfCapacity
+                                     ? "NEF1 plan rejected: live slot, history, or memory budget exceeded"
+                                     : "NEF1 plan rejected: no eligible execution path for dependency group");
+        return Result<void>::Failure(MakeRuntimeError(sel.errorCode, msg, 72u));
+    }
+    return Result<void>::Success();
+}
+
+Result<void> StageRuntimeVfxOverrideTransaction(VfxRuntimeOverrideTable& table, vfx::VfxSystem& system,
+                                                vfx::EffectInstanceHandle handle,
+                                                const VfxRuntimeParamOverride& overrideParams) noexcept {
+    if (!table.IsInitialized() || !system.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "VFX override transaction uninitialized",
+                                                      73u));
+    }
+    if (!overrideParams.IsValid()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid runtime VFX override params",
+                                                      74u));
+    }
+    const auto telRes = system.QueryInstanceTelemetry(handle);
+    if (telRes.IsErr()) {
+        return Result<void>::Failure(telRes.GetError());
+    }
+    if (overrideParams.instanceId != telRes.Value().instanceId ||
+        overrideParams.playGeneration != handle.generation) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidHandle, "override identity does not match live VFX handle", 75u));
+    }
+
+    vfx::VfxInstanceOverrides sysOv{};
+    sysOv.tintColorRGBA = overrideParams.tintColorRGBA;
+    sysOv.emissionRateScale = overrideParams.emissionRateScale;
+    sysOv.uniformScale = overrideParams.uniformScale;
+    sysOv.pendingBurstCount = overrideParams.pendingBurstCount;
+    sysOv.burstEmitterIndex = overrideParams.emitterIndex;
+
+    const Result<void> stagedSys = system.StageEffectOverrides(handle, sysOv);
+    if (stagedSys.IsErr()) {
+        return stagedSys;
+    }
+    const Result<void> stagedTable = table.StageOverride(overrideParams);
+    if (stagedTable.IsErr()) {
+        system.DiscardPreparedStep();
+        return stagedTable;
+    }
+    return Result<void>::Success();
+}
+
+Result<uint32_t> CommitRuntimeVfxOverrideStepTransaction(VfxRuntimeOverrideTable& table, vfx::VfxSystem& system,
+                                                         vfx::EffectInstanceHandle handle, uint64_t targetTick,
+                                                         uint32_t simSteps, float fixedDt,
+                                                         Span<const vfx::FixedStepBurst> bursts) noexcept {
+    if (!table.IsInitialized() || !system.IsInitialized()) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "VFX override step transaction uninitialized", 76u));
+    }
+    // Strict zero-step redraw invariance: zero steps MUST NOT consume bursts or mutate simulation/table state.
+    if (simSteps == 0u) {
+        return Result<uint32_t>::Success(0u);
+    }
+    const auto telRes = system.QueryInstanceTelemetry(handle);
+    if (telRes.IsErr()) {
+        table.RollbackStaged();
+        system.DiscardPreparedStep();
+        return Result<uint32_t>::Failure(telRes.GetError());
+    }
+
+    const Result<void> prepared = system.PrepareFixedStepWithBursts(targetTick, fixedDt, bursts);
+    if (prepared.IsErr()) {
+        table.RollbackStaged();
+        system.DiscardPreparedStep();
+        return Result<uint32_t>::Failure(prepared.GetError());
+    }
+
+    const Result<uint32_t> committedTable = table.CommitStaged();
+    if (committedTable.IsErr()) {
+        table.RollbackStaged();
+        system.DiscardPreparedStep();
+        return Result<uint32_t>::Failure(committedTable.GetError());
+    }
+
+    // Consume explicit burst counters on the override table matching the single prepared fixed step.
+    const uint64_t instId = telRes.Value().instanceId;
+    (void)table.ConsumeExplicitBurst(instId, handle.generation, UINT32_MAX);
+    for (uint32_t e = 0u; e < telRes.Value().totalEmitterCount; ++e) {
+        (void)table.ConsumeExplicitBurst(instId, handle.generation, e);
+    }
+
+    if (!system.CommitPreparedStep()) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "failed to publish prepared VFX step", 77u));
+    }
+
+    if (simSteps > 1u) {
+        const Result<void> extra = system.StepFixed(simSteps - 1u, fixedDt);
+        if (extra.IsErr()) {
+            return Result<uint32_t>::Failure(extra.GetError());
+        }
+    }
+    return Result<uint32_t>::Success(committedTable.Value());
+}
+
+void RollbackRuntimeVfxOverrideTransaction(VfxRuntimeOverrideTable& table, vfx::VfxSystem& system) noexcept {
+    table.RollbackStaged();
+    system.DiscardPreparedStep();
+}
+
+Result<void> RetireRuntimeVfxInstanceTransaction(VfxRuntimeOverrideTable& table, VfxOutputResourceSet& outputSet,
+                                                 vfx::VfxSystem& system, vfx::EffectInstanceHandle handle) noexcept {
+    if (!system.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "VfxSystem uninitialized", 78u));
+    }
+    const auto telRes = system.QueryInstanceTelemetry(handle);
+    if (telRes.IsErr()) {
+        return Result<void>::Failure(telRes.GetError());
+    }
+    const uint64_t instId = telRes.Value().instanceId;
+    const uint32_t gen = handle.generation;
+    const Result<void> destroyed = system.DestroyEffect(handle);
+    if (destroyed.IsErr()) {
+        return destroyed;
+    }
+    if (table.IsInitialized()) {
+        table.RemoveInstance(instId, gen);
+    }
+    outputSet.ClearBindingsForGeneration(gen);
+    return Result<void>::Success();
+}
+
+Result<void> StageRuntimeVfxCpuOverrideTransaction(VfxRuntimeOverrideTable& table,
+                                                   vfx::VfxCpuEffectInstance& cpuInstance,
+                                                   const VfxRuntimeParamOverride& overrideParams) noexcept {
+    if (!table.IsInitialized() || !cpuInstance.IsInitialized()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "VFX CPU override transaction uninitialized", 79u));
+    }
+    if (!overrideParams.IsValid()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "invalid CPU runtime VFX override params", 80u));
+    }
+    if (overrideParams.instanceId != cpuInstance.InstanceId() ||
+        overrideParams.playGeneration != cpuInstance.PlayGeneration()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidHandle, "override identity does not match live CPU VFX instance", 81u));
+    }
+
+    vfx::VfxCpuRuntimeOverrides cpuOv{};
+    cpuOv.tintColorRGBA = overrideParams.tintColorRGBA;
+    cpuOv.emissionRateScale = overrideParams.emissionRateScale;
+    cpuOv.uniformScale = overrideParams.uniformScale;
+    cpuOv.pendingBurstCount = overrideParams.pendingBurstCount;
+    cpuOv.burstNodeRow = overrideParams.emitterIndex;
+
+    const Result<void> stagedCpu = cpuInstance.StageOverrides(cpuOv);
+    if (stagedCpu.IsErr()) {
+        return stagedCpu;
+    }
+    const Result<void> stagedTable = table.StageOverride(overrideParams);
+    if (stagedTable.IsErr()) {
+        cpuInstance.RollbackOverrides();
+        return stagedTable;
+    }
+    return Result<void>::Success();
+}
+
+Result<uint32_t> CommitRuntimeVfxCpuOverrideTransaction(VfxRuntimeOverrideTable& table,
+                                                        vfx::VfxCpuEffectInstance& cpuInstance) noexcept {
+    if (!table.IsInitialized() || !cpuInstance.IsInitialized()) {
+        return Result<uint32_t>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "VFX CPU override commit uninitialized", 82u));
+    }
+    const Result<uint32_t> committedTable = table.CommitStaged();
+    if (committedTable.IsErr()) {
+        table.RollbackStaged();
+        cpuInstance.RollbackOverrides();
+        return committedTable;
+    }
+    const Result<void> committedCpu = cpuInstance.CommitOverrides();
+    if (committedCpu.IsErr()) {
+        cpuInstance.RollbackOverrides();
+        return Result<uint32_t>::Failure(committedCpu.GetError());
+    }
+    const uint64_t instId = cpuInstance.InstanceId();
+    const uint32_t playGen = cpuInstance.PlayGeneration();
+    const uint32_t targetNode = cpuInstance.CommittedOverrides().burstNodeRow;
+    (void)table.ConsumeExplicitBurst(instId, playGen, targetNode);
+    return Result<uint32_t>::Success(committedTable.Value());
+}
+
+void RollbackRuntimeVfxCpuOverrideTransaction(VfxRuntimeOverrideTable& table,
+                                              vfx::VfxCpuEffectInstance& cpuInstance) noexcept {
+    table.RollbackStaged();
+    cpuInstance.RollbackOverrides();
 }
 
 } // namespace nova::runtime2d

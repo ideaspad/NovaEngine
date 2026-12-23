@@ -72,6 +72,19 @@ void HashF64(uint64_t& h, double v) noexcept {
                 static_cast<float>(static_cast<double>(v.y) * scale));
 }
 
+[[nodiscard]] uint32_t MultiplyCpuTintRGBA8(uint32_t colorRGBA, uint32_t tintRGBA) noexcept {
+    if (tintRGBA == 0xFFFFFFFFu) {
+        return colorRGBA;
+    }
+    uint32_t out = 0u;
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+        const uint32_t c = (colorRGBA >> shift) & 255u;
+        const uint32_t t = (tintRGBA >> shift) & 255u;
+        out |= ((c * t + 127u) / 255u) << shift;
+    }
+    return out;
+}
+
 } // namespace
 
 // ============================================================================
@@ -550,10 +563,15 @@ VfxCpuEffectInstance::VfxCpuEffectInstance(VfxCpuEffectInstance&& other) noexcep
       m_emitting(other.m_emitting),
       m_nodes(std::move(other.m_nodes)),
       m_lastDeathSnapshots(std::move(other.m_lastDeathSnapshots)),
-      m_stepDeathQueue(std::move(other.m_stepDeathQueue)) {
+      m_stepDeathQueue(std::move(other.m_stepDeathQueue)),
+      m_committedOverrides(other.m_committedOverrides),
+      m_stagedOverrides(other.m_stagedOverrides),
+      m_hasStagedOverrides(other.m_hasStagedOverrides),
+      m_overrideRevision(other.m_overrideRevision) {
     other.m_plan = nullptr;
     other.m_initialized = false;
     other.m_emitting = false;
+    other.m_hasStagedOverrides = false;
 }
 
 VfxCpuEffectInstance& VfxCpuEffectInstance::operator=(VfxCpuEffectInstance&& other) noexcept {
@@ -581,9 +599,14 @@ VfxCpuEffectInstance& VfxCpuEffectInstance::operator=(VfxCpuEffectInstance&& oth
     m_nodes = std::move(other.m_nodes);
     m_lastDeathSnapshots = std::move(other.m_lastDeathSnapshots);
     m_stepDeathQueue = std::move(other.m_stepDeathQueue);
+    m_committedOverrides = other.m_committedOverrides;
+    m_stagedOverrides = other.m_stagedOverrides;
+    m_hasStagedOverrides = other.m_hasStagedOverrides;
+    m_overrideRevision = other.m_overrideRevision;
     other.m_plan = nullptr;
     other.m_initialized = false;
     other.m_emitting = false;
+    other.m_hasStagedOverrides = false;
     return *this;
 }
 
@@ -653,6 +676,10 @@ Result<void> VfxCpuEffectInstance::Initialize(AllocatorContext allocator, const 
     m_currentAnchor = initialAnchor;
     m_emitting = true;
     m_cascadeStats = VfxCpuCascadeStats{};
+    m_committedOverrides = VfxCpuRuntimeOverrides{};
+    m_stagedOverrides = VfxCpuRuntimeOverrides{};
+    m_hasStagedOverrides = false;
+    m_overrideRevision = 0u;
 
     m_drain.Initialize(worldKey, instanceId, playGeneration, static_cast<uint32_t>(plan.Groups().Size()));
 
@@ -771,6 +798,218 @@ void VfxCpuEffectInstance::ExecuteInitialStep0(const Nef1Plan& plan, Vec2 anchor
     }
 }
 
+bool VfxCpuEffectInstance::IsNodeTargetedByExplicitBurst(const Nef1Plan& plan, uint32_t nodeRow,
+                                                         uint32_t burstNodeRow) const noexcept {
+    if (burstNodeRow != UINT32_MAX) {
+        return nodeRow == burstNodeRow;
+    }
+    const Span<const Nef1DeathEdgeRow> edges = plan.DeathEdges();
+    for (size_t i = 0u; i < edges.Size(); ++i) {
+        if (edges.Data()[i].childNodeRow == nodeRow) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<void> VfxCpuEffectInstance::ValidateOverrides(const VfxCpuRuntimeOverrides& overrides) const noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    if (!IsFiniteFloat(overrides.emissionRateScale) || overrides.emissionRateScale < 0.0f) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("invalid emissionRateScale"), 1u});
+    }
+    if (!IsFiniteFloat(overrides.uniformScale) || !(overrides.uniformScale > 0.0f)) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("invalid uniformScale"), 2u});
+    }
+    if (overrides.burstNodeRow != UINT32_MAX && static_cast<size_t>(overrides.burstNodeRow) >= m_nodes.Size()) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("burstNodeRow out of range"), 3u});
+    }
+    if (overrides.uniformScale != 1.0f) {
+        const Span<const Nef1NodeRow> nodes = m_plan->Nodes();
+        for (size_t i = 0u; i < nodes.Size(); ++i) {
+            const float combinedScale = m_nodes.Data()[i].play.scale * overrides.uniformScale;
+            if (!IsFiniteFloat(combinedScale) ||
+                !IsFiniteFloat(nodes.Data()[i].sizeX * combinedScale) ||
+                !IsFiniteFloat(nodes.Data()[i].sizeY * combinedScale)) {
+                return Result<void>::Failure(
+                    Error{ErrorCode::Overflow, StringView("VFX.CpuRef"), StringView("uniformScale overflows node size"),
+                          static_cast<uint32_t>(i)});
+            }
+        }
+        const Span<const Nef1HistoryRow> histories = m_plan->Histories();
+        for (size_t i = 0u; i < histories.Size(); ++i) {
+            if (!IsFiniteFloat(histories.Data()[i].width * overrides.uniformScale)) {
+                return Result<void>::Failure(
+                    Error{ErrorCode::Overflow, StringView("VFX.CpuRef"),
+                          StringView("uniformScale overflows trail width"), static_cast<uint32_t>(i)});
+            }
+        }
+    }
+    return Result<void>::Success();
+}
+
+void VfxCpuEffectInstance::EnsureStagedOverridesInitialized() noexcept {
+    if (!m_hasStagedOverrides) {
+        m_stagedOverrides = m_committedOverrides;
+        m_hasStagedOverrides = true;
+    }
+}
+
+Result<void> VfxCpuEffectInstance::StageOverrides(const VfxCpuRuntimeOverrides& overrides) noexcept {
+    const Result<void> valid = ValidateOverrides(overrides);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    m_stagedOverrides = overrides;
+    m_hasStagedOverrides = true;
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::StageTint(uint32_t tintColorRGBA) noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    EnsureStagedOverridesInitialized();
+    m_stagedOverrides.tintColorRGBA = tintColorRGBA;
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::StageEmissionRateScale(float emissionRateScale) noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    VfxCpuRuntimeOverrides candidate = m_hasStagedOverrides ? m_stagedOverrides : m_committedOverrides;
+    candidate.emissionRateScale = emissionRateScale;
+    const Result<void> valid = ValidateOverrides(candidate);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    m_stagedOverrides = candidate;
+    m_hasStagedOverrides = true;
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::StageUniformScale(float uniformScale) noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    VfxCpuRuntimeOverrides candidate = m_hasStagedOverrides ? m_stagedOverrides : m_committedOverrides;
+    candidate.uniformScale = uniformScale;
+    const Result<void> valid = ValidateOverrides(candidate);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    m_stagedOverrides = candidate;
+    m_hasStagedOverrides = true;
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::StageExplicitBurst(uint32_t count, uint32_t nodeRow) noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    if (count == 0u || (nodeRow != UINT32_MAX && static_cast<size_t>(nodeRow) >= m_nodes.Size())) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidArgument, StringView("VFX.CpuRef"), StringView("invalid explicit burst request"),
+                  0u});
+    }
+    VfxCpuRuntimeOverrides candidate = m_hasStagedOverrides ? m_stagedOverrides : m_committedOverrides;
+    if (count > UINT32_MAX - candidate.pendingBurstCount) {
+        return Result<void>::Failure(
+            Error{ErrorCode::Overflow, StringView("VFX.CpuRef"), StringView("explicit burst count overflow"), 0u});
+    }
+    candidate.pendingBurstCount += count;
+    candidate.burstNodeRow = nodeRow;
+    m_stagedOverrides = candidate;
+    m_hasStagedOverrides = true;
+    return Result<void>::Success();
+}
+
+Result<void> VfxCpuEffectInstance::CommitOverrides() noexcept {
+    if (!m_initialized || m_plan == nullptr) {
+        return Result<void>::Failure(
+            Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"), StringView("instance not initialized"), 0u});
+    }
+    if (!m_hasStagedOverrides) {
+        return Result<void>::Success();
+    }
+    const Result<void> valid = ValidateOverrides(m_stagedOverrides);
+    if (valid.IsErr()) {
+        return valid;
+    }
+    m_committedOverrides = m_stagedOverrides;
+    m_hasStagedOverrides = false;
+    ++m_overrideRevision;
+    return Result<void>::Success();
+}
+
+void VfxCpuEffectInstance::RollbackOverrides() noexcept {
+    m_hasStagedOverrides = false;
+    m_stagedOverrides = m_committedOverrides;
+}
+
+VfxCpuExecutionTelemetry VfxCpuEffectInstance::QueryExecutionTelemetry() const noexcept {
+    VfxCpuExecutionTelemetry t{};
+    if (!m_initialized || m_plan == nullptr) {
+        return t;
+    }
+    t.worldKey = m_worldKey;
+    t.instanceId = m_instanceId;
+    t.playGeneration = m_playGeneration;
+    t.deviceEpoch = m_deviceEpoch;
+    t.currentStep = m_currentStep;
+    t.totalNodeCount = static_cast<uint32_t>(m_nodes.Size());
+    t.overrideRevision = m_overrideRevision;
+    t.finished = IsFinished();
+
+    const VfxPlanBudgetSummary budget = EstimateSelectedPlanBudget(*m_plan, m_selection);
+    t.cpuGroupCount = budget.cpuGroupCount;
+    t.analyticGroupCount = budget.analyticGroupCount;
+    t.computeGroupCount = budget.computeGroupCount;
+    t.estimatedCpuBytes = budget.cpuBytes;
+    t.estimatedGpuBytes = budget.totalGpuBytes;
+
+    const uint32_t distinctPaths =
+        (t.cpuGroupCount > 0u ? 1u : 0u) + (t.analyticGroupCount > 0u ? 1u : 0u) +
+        (t.computeGroupCount > 0u ? 1u : 0u);
+    t.isHybridMultiGroup = distinctPaths > 1u;
+    if (t.computeGroupCount > 0u) {
+        t.actualPath = VfxSelectedPath::ComputeGpu;
+    } else if (t.analyticGroupCount > 0u) {
+        t.actualPath = VfxSelectedPath::AnalyticGpu;
+    } else if (t.cpuGroupCount > 0u) {
+        t.actualPath = VfxSelectedPath::Cpu;
+    } else {
+        t.actualPath = VfxSelectedPath::None;
+    }
+
+    for (size_t i = 0u; i < m_nodes.Size(); ++i) {
+        const NodeState& ns = m_nodes.Data()[i];
+        const uint32_t alive = static_cast<uint32_t>(ns.particles.Size());
+        const uint32_t trailPts = static_cast<uint32_t>(ns.trail.Size());
+        const bool hasPendingBurst =
+            m_emitting && m_committedOverrides.pendingBurstCount > 0u &&
+            IsNodeTargetedByExplicitBurst(*m_plan, static_cast<uint32_t>(i), m_committedOverrides.burstNodeRow);
+        if (alive > 0u || trailPts > 0u || hasPendingBurst || (m_emitting && !t.finished)) {
+            ++t.activeEmitterCount;
+        }
+        t.aliveParticles += alive;
+        t.activeTrailPoints += trailPts;
+        t.acceptedSpawns += ns.acceptedTotal;
+        t.droppedSpawns += ns.droppedTotal;
+    }
+    return t;
+}
+
 bool VfxCpuEffectInstance::IsGroupDrained(const Nef1Plan& plan, uint32_t groupRow) const noexcept {
     const Span<const Nef1NodeRow> nodes = plan.Nodes();
     for (uint32_t i = 0u; i < nodes.Size(); ++i) {
@@ -783,6 +1022,10 @@ bool VfxCpuEffectInstance::IsGroupDrained(const Nef1Plan& plan, uint32_t groupRo
             return false;
         }
         if (m_emitting) {
+            if (m_committedOverrides.pendingBurstCount > 0u &&
+                IsNodeTargetedByExplicitBurst(plan, i, m_committedOverrides.burstNodeRow)) {
+                return false;
+            }
             for (uint32_t bi = 0u; bi < nr.bursts.count; ++bi) {
                 if (!ns.burstFired[bi]) {
                     return false;
@@ -1000,7 +1243,14 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                         static_cast<float>(static_cast<double>(prevAnchor.y) +
                                            (static_cast<double>(nextAnchor.y) - static_cast<double>(prevAnchor.y)) *
                                                frac));
-                    for (uint32_t k = 0u; k < ns.play.Count(b.count); ++k) {
+                    const uint32_t baseBurstCount = ns.play.Count(b.count);
+                    const uint32_t scaledBurstCount =
+                        m_committedOverrides.emissionRateScale == 1.0f
+                            ? baseBurstCount
+                            : static_cast<uint32_t>(floor(static_cast<double>(baseBurstCount) *
+                                                              static_cast<double>(m_committedOverrides.emissionRateScale) +
+                                                          1e-9));
+                    for (uint32_t k = 0u; k < scaledBurstCount; ++k) {
                         if (ns.particles.Size() < nr.maxParticles) {
                             VfxCpuParticle p{};
                             p.birthSeq = ns.nextBirthSeq++;
@@ -1020,6 +1270,41 @@ void VfxCpuEffectInstance::ExecuteSingleSubstep(const Nef1Plan& plan, Vec2 prevA
                             // Full pool: reject WITHOUT consuming nextBirthSeq!
                             ++ns.droppedTotal;
                         }
+                    }
+                }
+            }
+        }
+
+        // Committed explicit runtime burst trigger (consumed once per non-zero substep).
+        if (m_committedOverrides.pendingBurstCount > 0u) {
+            const uint32_t explicitCount = m_committedOverrides.pendingBurstCount;
+            const uint32_t targetNode = m_committedOverrides.burstNodeRow;
+            m_committedOverrides.pendingBurstCount = 0u;
+            for (uint32_t nIdx = 0u; nIdx < nodes.Size(); ++nIdx) {
+                if (!IsNodeTargetedByExplicitBurst(plan, nIdx, targetNode)) {
+                    continue;
+                }
+                const Nef1NodeRow& nr = nodes.Data()[nIdx];
+                NodeState& ns = m_nodes.Data()[nIdx];
+                for (uint32_t k = 0u; k < explicitCount; ++k) {
+                    if (ns.particles.Size() < nr.maxParticles) {
+                        VfxCpuParticle p{};
+                        p.birthSeq = ns.nextBirthSeq++;
+                        p.birthStep = nextStep;
+                        p.lifetimeSteps = ns.lifetimeSteps;
+                        p.pos = (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? Vec2(0.0f, 0.0f)
+                                                                                         : nextAnchor;
+                        p.vel = ApplySpeedLimit(Vec2(nr.velX, nr.velY) * ns.play.scale, nr.speedLimit * ns.play.scale);
+                        p.size = Vec2(nr.sizeX, nr.sizeY) * ns.play.scale;
+                        p.rotationRad = 0.0f;
+                        p.angularVelocity = nr.angularVelocity;
+                        p.alphaMultiplier = plan.EvaluateNodeAlpha(nIdx, 0.0f);
+                        p.cascadeDepth = 0u;
+                        (void)ns.particles.TryPushBack(p);
+                        ++ns.acceptedTotal;
+                    } else {
+                        // Full pool: reject WITHOUT consuming nextBirthSeq!
+                        ++ns.droppedTotal;
                     }
                 }
             }
@@ -1199,6 +1484,7 @@ Result<void> VfxCpuEffectInstance::AdvanceSteps(uint32_t substeps, Span<const Ve
         const bool savedEmit = m_emitting;
         const VfxCpuCascadeStats savedStats = m_cascadeStats;
         const VfxDrainLatchState savedDrain = m_drain;
+        const VfxCpuRuntimeOverrides savedOverrides = m_committedOverrides;
 
         for (uint32_t s = 0u; s < substeps; ++s) {
             const Vec2 nextA = stepAnchors.IsEmpty() ? m_currentAnchor : stepAnchors.Data()[s];
@@ -1214,6 +1500,7 @@ Result<void> VfxCpuEffectInstance::AdvanceSteps(uint32_t substeps, Span<const Ve
         m_emitting = savedEmit;
         m_cascadeStats = savedStats;
         m_drain = savedDrain;
+        m_committedOverrides = savedOverrides;
         m_lastDeathSnapshots.Clear();
         return Result<void>::Failure(Error{ErrorCode::InvalidState, StringView("VFX.CpuRef"),
                                            StringView("last group failed pre-publish; rolled back atomically"),
@@ -1368,12 +1655,15 @@ Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t
                 Vec2 bMin(1e30f, 1e30f);
                 Vec2 bMax(-1e30f, -1e30f);
 
+                const float uScale = m_committedOverrides.uniformScale;
+                const uint32_t tintRgba = m_committedOverrides.tintColorRGBA;
                 for (size_t pi = 0u; pi < ns.particles.Size(); ++pi) {
                     const VfxCpuParticle& p = ns.particles.Data()[pi];
                     const Vec2 worldPos =
                         (nr.space == static_cast<uint8_t>(Nef1SpaceKind::Local)) ? (m_currentAnchor + p.pos) : p.pos;
-                    const float halfW = p.size.x * 0.5f;
-                    const float halfH = p.size.y * 0.5f;
+                    const Vec2 scaledSize(p.size.x * uScale, p.size.y * uScale);
+                    const float halfW = scaledSize.x * 0.5f;
+                    const float halfH = scaledSize.y * 0.5f;
                     const Vec2 pMin(worldPos.x - halfW, worldPos.y - halfH);
                     const Vec2 pMax(worldPos.x + halfW, worldPos.y + halfH);
                     if (!IntersectsClip(clip, pMin, pMax)) {
@@ -1382,14 +1672,14 @@ Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t
                     VfxQuadInstanceCpu q{};
                     q.birthSeq = p.birthSeq;
                     q.worldPos = worldPos;
-                    q.size = p.size;
+                    q.size = scaledSize;
                     q.rotationRad = p.rotationRad;
                     q.alphaMultiplier = p.alphaMultiplier;
                     q.normalizedAge = (p.lifetimeSteps > 0u)
                                           ? static_cast<float>(static_cast<double>(m_currentStep - p.birthStep) /
                                                                static_cast<double>(p.lifetimeSteps))
                                           : 1.0f;
-                    q.straightRgba = ScaleAlphaRGBA8(0xFFFFFFFFu, p.alphaMultiplier);
+                    q.straightRgba = MultiplyCpuTintRGBA8(ScaleAlphaRGBA8(0xFFFFFFFFu, p.alphaMultiplier), tintRgba);
                     q.localOrder = o.localOrder;
                     if (!out.quads.TryPushBack(q)) {
                         return Result<void>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.Extract"),
@@ -1418,7 +1708,7 @@ Result<void> VfxCpuEffectInstance::ExtractReadOnly(uint16_t viewportId, uint32_t
         } else {
             // Trail output (does NOT draw source particle itself; requires >= 2 trail points)
             const Nef1HistoryRow& hr = m_plan->Histories().Data()[static_cast<uint32_t>(o.historyRow)];
-            view.trailWidth = hr.width * ns.play.scale;
+            view.trailWidth = hr.width * ns.play.scale * m_committedOverrides.uniformScale;
             view.keepTail = (hr.flags & Nef1HistoryFlag_KeepTail) != 0u;
             if (ns.trail.Size() < 2u) {
                 view.kind = VfxOutputViewKind::Empty;
@@ -1607,6 +1897,14 @@ uint64_t VfxCpuEffectInstance::ComputeStateFingerprint(uint64_t seed) const noex
             HashF32(h, tp.worldPos.y);
             HashU64(h, tp.birthStep);
         }
+    }
+    if (!m_committedOverrides.IsDefault() || m_overrideRevision != 0u) {
+        HashU32(h, m_committedOverrides.tintColorRGBA);
+        HashF32(h, m_committedOverrides.emissionRateScale);
+        HashF32(h, m_committedOverrides.uniformScale);
+        HashU32(h, m_committedOverrides.pendingBurstCount);
+        HashU32(h, m_committedOverrides.burstNodeRow);
+        HashU64(h, m_overrideRevision);
     }
     return h;
 }
