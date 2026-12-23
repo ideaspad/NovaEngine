@@ -12,7 +12,10 @@
 #include "internal/ui_window_stack_bridge.hpp"
 
 #include <RmlUi/Core.h>
+#include <RmlUi/Core/Elements/ElementFormControlInput.h>
+#include <RmlUi/Core/Elements/ElementFormControlTextArea.h>
 #include <RmlUi/Core/RenderManager.h>
+#include <RmlUi/Core/TextInputContext.h>
 #include <RmlUi/Core/TextInputHandler.h>
 
 #include <cmath>
@@ -41,6 +44,7 @@ inline constexpr uint32_t kMaxStepDedup = 128u;
 inline constexpr uint32_t kMaxCompiledGeometries = 2048u;
 inline constexpr uint32_t kMaxBridgeTextures = 256u;
 inline constexpr uint32_t kMaxFontFaces = 64u;
+inline constexpr uint32_t kMaxCachedParagraphLayouts = 16u;
 inline constexpr uint32_t kHandleSlotMask = 0xFFFu;
 inline constexpr uint32_t kHandleGenShift = 12u;
 inline constexpr uint32_t kHandleGenMask = 0xFFFFFu;
@@ -87,6 +91,29 @@ void ExtractElementPlainText(const Rml::Element* element, UiFixedText<256>& outT
                                                         const Rml::ElementDocument* excludeDoc = nullptr) noexcept;
 [[nodiscard]] Rml::Input::KeyIdentifier TranslateKeyCodeToRml(uint32_t keyCode) noexcept;
 [[nodiscard]] int TranslateModifiersToRml(uint32_t modifiers) noexcept;
+
+// UTF-8 UAX #29 grapheme cluster, word, line, and codepoint boundary helpers (implemented in rmlui_bridge.cpp).
+[[nodiscard]] uint32_t SnapUtf8ToClusterBoundary(StringView utf8, uint32_t byteOffset,
+                                                 bool snapForward = false) noexcept;
+[[nodiscard]] uint32_t FindNextClusterBoundary(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t FindPrevClusterBoundary(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t FindNextWordBoundary(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t FindPrevWordBoundary(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t FindLineStartOffset(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t FindLineEndOffset(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t ConvertUtf8ByteToCodepointOffset(StringView utf8, uint32_t byteOffset) noexcept;
+[[nodiscard]] uint32_t ConvertCodepointToUtf8ByteOffset(StringView utf8, int32_t codepointOffset) noexcept;
+[[nodiscard]] bool IsRtlStrongCodepoint(uint32_t cp) noexcept;
+[[nodiscard]] bool IsLtrStrongCodepoint(uint32_t cp) noexcept;
+
+// Web Canvas TextMetrics cluster/selection probe & fallback bridge (implemented in web_canvas_glyph.cpp).
+void QueryWebCanvasTextMetricsCaps(bool& outHostAvailable, bool& outGetIndexFromOffset, bool& outGetTextClusters,
+                                   bool& outGetSelectionRects) noexcept;
+[[nodiscard]] bool MeasureWebCanvasLineClusters(StringView family, uint16_t pixelSize, uint16_t weight, uint8_t style,
+                                                float scale, bool rtl, StringView lineUtf8,
+                                                Span<const uint32_t> clusterByteEnds, Span<float> outClusterLeadingX,
+                                                Span<float> outClusterTrailingX,
+                                                bool& outUsedTextMetricsClusterApi) noexcept;
 
 class NovaTrackedDocument final : public Rml::ElementDocument {
 public:
@@ -460,6 +487,11 @@ public:
     void OnAtlasPageEvicted() noexcept;
     void BumpAllFaceVersions() noexcept;
     [[nodiscard]] Result<UiTextMetrics> MeasureDetailed(StringView utf8, int32_t pixelSize, float scale) noexcept;
+    [[nodiscard]] Result<void> QueryParagraphLayout(StringView utf8, const UiTextLayoutRequest& request,
+                                                    AllocatorContext allocator,
+                                                    UiTextParagraphLayout& outLayout) noexcept;
+    [[nodiscard]] uint64_t LayoutEpoch() const noexcept { return m_layoutEpoch; }
+    void InvalidateLayoutCache() noexcept;
     [[nodiscard]] int32_t PrimaryFontVersion(int32_t pixelSize) const noexcept;
     [[nodiscard]] uint64_t VersionBumpCount() const noexcept { return m_versionBumps; }
     [[nodiscard]] uint64_t GenerateStringCallCount() const noexcept { return m_generateStringCalls; }
@@ -475,6 +507,35 @@ private:
         int32_t version = 1;
         FontFaceMetrics cachedMetrics{};
         Rml::FontMetrics rmlMetrics{};
+    };
+
+    struct CachedParagraphLayout {
+        bool valid = false;
+        uint64_t lastUseSeq = 0u;
+        uint64_t textHash = 0u;
+        uint64_t layoutEpoch = 0u;
+        uint32_t familyHash = 0u;
+        uint32_t fontVersion = 0u;
+        int32_t pixelSize = 0;
+        uint16_t scaleMilli = 1000u;
+        int32_t maxWidthMilli = 0;
+        UiTextDirection requestedDirection = UiTextDirection::Auto;
+        UiTextDirection resolvedDirection = UiTextDirection::Ltr;
+        UiTextLayoutSource source = UiTextLayoutSource::AtlasClusterMetrics;
+        uint32_t lineCount = 0u;
+        float totalWidthPx = 0.0f;
+        float totalHeightPx = 0.0f;
+        float lineHeightPx = 0.0f;
+        float ascentPx = 0.0f;
+        float descentPx = 0.0f;
+        bool certifiedShaping = false;
+        bool webCanvasClusterApiAvailable = false;
+        bool usedWebCanvasFallback = false;
+        bool hasMissingGlyphs = false;
+        bool hasUtf8Errors = false;
+        String text{};
+        Array<UiTextRunInfo> runs{};
+        Array<UiTextClusterInfo> clusters{};
     };
 
     void RefreshFaceMetrics(FaceEntry& face) noexcept;
@@ -499,6 +560,9 @@ private:
     uint8_t m_fontKeyVersion = 1u;
     bool m_webFontChanged = false;
     FixedArray<FaceEntry, kMaxFontFaces> m_faces{};
+    FixedArray<CachedParagraphLayout, kMaxCachedParagraphLayouts> m_layoutCache{};
+    uint64_t m_layoutEpoch = 1u;
+    uint64_t m_layoutCacheSeq = 0u;
     FixedArray<Rml::CallbackTexture, kMaxAtlasPagesHardLimit> m_pageTextures{};
     FixedArray<Rml::TextureHandle, kMaxAtlasPagesHardLimit> m_pageBridgeHandles{};
     FixedArray<uint32_t, kMaxAtlasPagesHardLimit> m_pageUploadedGen{};
@@ -621,6 +685,20 @@ struct ContextSlot {
     UiFixedText<64> modalBackdropId{};
     UiKeyCaptureState keyCapture{};
     UiImeState ime{};
+    struct TextEditSession {
+        Rml::Element* element = nullptr;
+        uint64_t generation = 0u;
+        uint64_t syncedTextHash = 0u;
+        uint32_t syncedTextLen = 0u;
+        int32_t syncedRmlStart = -1;
+        int32_t syncedRmlEnd = -1;
+        uint32_t anchorByte = 0u;
+        uint32_t focusByte = 0u;
+        float preferredCaretX = -1.0f;
+        bool hasPreferredCaretX = false;
+        bool initialized = false;
+    };
+    TextEditSession editSession{};
     Rml::Element* focusedElement = nullptr;
     Rml::ElementDocument* focusedElementOwner = nullptr;
 

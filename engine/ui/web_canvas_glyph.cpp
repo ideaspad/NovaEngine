@@ -504,6 +504,149 @@ void WebCanvasGlyphRasterizer::ClearMetricsCache() noexcept {
     m_metricsCacheCursor = 0u;
 }
 
+#if defined(__EMSCRIPTEN__)
+
+EM_JS(int, NovaWebCanvasProbeTextMetricsCapsJs, (), {
+try{var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;
+if(!st||!st.ctx)return 0;
+var m=st.ctx.measureText("a");
+var mask=1;
+if(m&&typeof m.getIndexFromOffset==="function")mask|=2;
+if(m&&typeof m.getTextClusters==="function")mask|=4;
+if(m&&typeof m.getSelectionRects==="function")mask|=8;
+return mask;}catch(e){return 0;}
+});
+
+EM_JS(int, NovaWebCanvasMeasureLineClustersJs,
+      (const char* familyPtr, int familyLen, int scaledPx, int weight, int style, int rtl,
+       const char* linePtr, int lineLen, const uint32_t* byteEndsPtr, int clusterCount,
+       float* outLeadingX, float* outTrailingX), {
+try{if(!linePtr||lineLen<=0||!byteEndsPtr||clusterCount<=0||!outLeadingX||!outTrailingX)return 0;
+var g=typeof globalThis!=="undefined"?globalThis:self,st=g.__novaWebCanvasGlyphState;if(!st||!st.ctx)return 0;
+var cx=st.ctx;
+cx.font=st.fnt(familyPtr,familyLen,scaledPx,weight,style);
+cx.textBaseline="alphabetic";cx.textAlign="left";
+if("letterSpacing" in cx)cx.letterSpacing="0px";
+cx.direction=rtl?"rtl":"ltr";
+var fullStr=st.dec(linePtr,lineLen);
+var fullMetrics=cx.measureText(fullStr);
+var totalW=Number.isFinite(fullMetrics.width)&&fullMetrics.width>0?fullMetrics.width:0;
+var lb=outLeadingX>>2,tb=outTrailingX>>2,eb=byteEndsPtr>>2;
+// Compute UTF-16 code-unit end index for each UTF-8 cluster end byte offset.
+var u16Ends=new Int32Array(clusterCount);
+var prevByte=0,u16Pos=0;
+for(var i=0;i<clusterCount;++i){
+var endByte=HEAPU32[eb+i]|0;
+if(endByte<prevByte||endByte>lineLen)return 0;
+var seg=endByte>prevByte?st.dec(linePtr+prevByte,endByte-prevByte):"";
+u16Pos+=seg.length;u16Ends[i]=u16Pos;prevByte=endByte;}
+// Prefer browser TextMetrics.getSelectionRects when actually exposed by the host.
+if(fullMetrics&&typeof fullMetrics.getSelectionRects==="function"){
+var usedNative=true,prevU16=0;
+for(var k=0;k<clusterCount;++k){
+var curU16=u16Ends[k];
+var rects=curU16>prevU16?fullMetrics.getSelectionRects(prevU16,curU16):null;
+if(!rects||rects.length===0){usedNative=false;break;}
+var minX=rects[0].x,maxX=rects[0].x+rects[0].width;
+for(var r=1;r<rects.length;++r){
+var rx0=rects[r].x,rx1=rects[r].x+rects[r].width;
+if(rx0<minX)minX=rx0;if(rx1>maxX)maxX=rx1;}
+if(rtl){HEAPF32[lb+k]=maxX;HEAPF32[tb+k]=minX;}
+else{HEAPF32[lb+k]=minX;HEAPF32[tb+k]=maxX;}
+prevU16=curU16;}
+if(usedNative)return 2;}
+// Clean fallback when TextMetrics cluster/selection APIs are absent: measure cumulative
+// UTF-8 grapheme prefixes without ever claiming certified shaping.
+var prevW=0;
+for(var j=0;j<clusterCount;++j){
+var endB=HEAPU32[eb+j]|0;
+var prefixW=endB>=lineLen?totalW:(endB>0?cx.measureText(st.dec(linePtr,endB)).width:0);
+if(!Number.isFinite(prefixW)||prefixW<prevW)prefixW=prevW;
+if(rtl){
+HEAPF32[lb+j]=Math.max(0,totalW-prevW);
+HEAPF32[tb+j]=Math.max(0,totalW-prefixW);
+}else{
+HEAPF32[lb+j]=prevW;
+HEAPF32[tb+j]=prefixW;}
+prevW=prefixW;}
+return 1;}catch(e){return 0;}
+});
+
+#endif // defined(__EMSCRIPTEN__)
+
+namespace detail {
+
+void QueryWebCanvasTextMetricsCaps(bool& outHostAvailable, bool& outGetIndexFromOffset, bool& outGetTextClusters,
+                                   bool& outGetSelectionRects) noexcept {
+    outHostAvailable = false;
+    outGetIndexFromOffset = false;
+    outGetTextClusters = false;
+    outGetSelectionRects = false;
+#if defined(__EMSCRIPTEN__)
+    if (!IsWebCanvasGlyphAvailable()) {
+        return;
+    }
+    const int mask = NovaWebCanvasProbeTextMetricsCapsJs();
+    outHostAvailable = (mask & 1) != 0;
+    outGetIndexFromOffset = (mask & 2) != 0;
+    outGetTextClusters = (mask & 4) != 0;
+    outGetSelectionRects = (mask & 8) != 0;
+#endif
+}
+
+bool MeasureWebCanvasLineClusters(StringView family, uint16_t pixelSize, uint16_t weight, uint8_t style, float scale,
+                                  bool rtl, StringView lineUtf8, Span<const uint32_t> clusterByteEnds,
+                                  Span<float> outClusterLeadingX, Span<float> outClusterTrailingX,
+                                  bool& outUsedTextMetricsClusterApi) noexcept {
+    outUsedTextMetricsClusterApi = false;
+    if (lineUtf8.IsEmpty() || lineUtf8.Data() == nullptr || lineUtf8.Size() > 4096u || clusterByteEnds.IsEmpty() ||
+        outClusterLeadingX.Size() != clusterByteEnds.Size() || outClusterTrailingX.Size() != clusterByteEnds.Size()) {
+        return false;
+    }
+    if (!ValidateUtf8(lineUtf8.Data(), lineUtf8.Size()).IsValid()) {
+        return false;
+    }
+    uint32_t prev = 0u;
+    for (size_t i = 0u; i < clusterByteEnds.Size(); ++i) {
+        const uint32_t end = clusterByteEnds[i];
+        if (end < prev || end > lineUtf8.Size()) {
+            return false;
+        }
+        prev = end;
+    }
+#if defined(__EMSCRIPTEN__)
+    if (!IsWebCanvasGlyphAvailable()) {
+        return false;
+    }
+    const uint16_t clampedPx = ClampWebPixelSize(pixelSize);
+    const float effectiveScale = ClampWebScale(scale);
+    const int32_t scaledPx = RoundToInt32Web(static_cast<float>(clampedPx) * effectiveScale);
+    if (scaledPx < 1 || scaledPx > 512 || family.Size() > static_cast<size_t>(INT32_MAX) ||
+        clusterByteEnds.Size() > static_cast<size_t>(INT32_MAX)) {
+        return false;
+    }
+    const int rc = NovaWebCanvasMeasureLineClustersJs(
+        family.Data(), static_cast<int>(family.Size()), scaledPx, static_cast<int>(weight), static_cast<int>(style),
+        rtl ? 1 : 0, lineUtf8.Data(), static_cast<int>(lineUtf8.Size()), clusterByteEnds.Data(),
+        static_cast<int>(clusterByteEnds.Size()), outClusterLeadingX.Data(), outClusterTrailingX.Data());
+    if (rc <= 0) {
+        return false;
+    }
+    outUsedTextMetricsClusterApi = (rc == 2);
+    return true;
+#else
+    (void)family;
+    (void)pixelSize;
+    (void)weight;
+    (void)style;
+    (void)scale;
+    (void)rtl;
+    return false;
+#endif
+}
+
+} // namespace detail
+
 uint64_t WebCanvasGlyphRasterizer::MetricsJsCallCount() const noexcept { return m_metricsJsCalls; }
 
 } // namespace nova::ui

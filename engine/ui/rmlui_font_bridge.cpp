@@ -168,6 +168,14 @@ void NovaRmlFontEngine::Configure(AllocatorContext allocator, DynamicGlyphAtlas*
     for (uint32_t i = 0; i < kMaxFontFaces; ++i) {
         m_faces[i] = FaceEntry{};
     }
+    for (uint32_t i = 0; i < kMaxCachedParagraphLayouts; ++i) {
+        m_layoutCache[i].valid = false;
+        m_layoutCache[i].text.Clear();
+        m_layoutCache[i].runs.Clear();
+        m_layoutCache[i].clusters.Clear();
+    }
+    m_layoutEpoch = 1u;
+    m_layoutCacheSeq = 0u;
     for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
         m_pageTextures[p].Release();
         m_pageBridgeHandles[p] = 0u;
@@ -243,6 +251,8 @@ bool NovaRmlFontEngine::LoadFontFace(const Rml::String& fileName, int /*faceInde
     (void)FindOrCreateFaceIndex(derivedFamily.View(), 20, static_cast<uint16_t>(weight), 0u);
     if (registeredWeb) {
         HandleWebFontRegistered();
+    } else {
+        InvalidateLayoutCache();
     }
     return true;
 }
@@ -259,6 +269,8 @@ bool NovaRmlFontEngine::LoadFontFace(Rml::Span<const Rml::byte> data, int /*face
     (void)FindOrCreateFaceIndex(fam, 20, static_cast<uint16_t>(weight), static_cast<uint8_t>(style));
     if (registeredWeb) {
         HandleWebFontRegistered();
+    } else {
+        InvalidateLayoutCache();
     }
     return true;
 }
@@ -481,6 +493,12 @@ int NovaRmlFontEngine::GetVersion(Rml::FontFaceHandle handle) {
 }
 
 void NovaRmlFontEngine::ReleaseFontResources() {
+    InvalidateLayoutCache();
+    for (uint32_t i = 0; i < kMaxCachedParagraphLayouts; ++i) {
+        m_layoutCache[i].text = String{};
+        m_layoutCache[i].runs.Reset();
+        m_layoutCache[i].clusters.Reset();
+    }
     for (uint32_t p = 0; p < kMaxAtlasPagesHardLimit; ++p) {
         m_pageTextures[p].Release();
         m_pageBridgeHandles[p] = 0u;
@@ -547,6 +565,16 @@ void NovaRmlFontEngine::OnAtlasPageEvicted() noexcept {
     BumpAllFaceVersions();
 }
 
+void NovaRmlFontEngine::InvalidateLayoutCache() noexcept {
+    ++m_layoutEpoch;
+    if (m_layoutEpoch == 0u) {
+        m_layoutEpoch = 1u;
+    }
+    for (uint32_t i = 0; i < kMaxCachedParagraphLayouts; ++i) {
+        m_layoutCache[i].valid = false;
+    }
+}
+
 void NovaRmlFontEngine::BumpAllFaceVersions() noexcept {
     for (uint32_t i = 0; i < kMaxFontFaces; ++i) {
         if (m_faces[i].used) {
@@ -554,6 +582,7 @@ void NovaRmlFontEngine::BumpAllFaceVersions() noexcept {
         }
     }
     ++m_versionBumps;
+    InvalidateLayoutCache();
 }
 
 Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_t pixelSize, float scale) noexcept {
@@ -645,6 +674,720 @@ Result<UiTextMetrics> NovaRmlFontEngine::MeasureDetailed(StringView utf8, int32_
         OnAtlasPageEvicted();
     }
     return Result<UiTextMetrics>::Success(out);
+}
+
+namespace {
+
+enum class ClusterDirClass : uint8_t {
+    Neutral = 0,
+    Ltr = 1,
+    Rtl = 2,
+    Digit = 3,
+};
+
+[[nodiscard]] ClusterDirClass ClassifyClusterDirection(StringView clusterUtf8) noexcept {
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(clusterUtf8.Data());
+    const size_t len = clusterUtf8.Size();
+    size_t pos = 0u;
+    while (pos < len) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
+        if (dec.error != Utf8Error::Ok) {
+            return ClusterDirClass::Neutral;
+        }
+        pos += dec.byteLength;
+        const uint32_t cp = dec.codePoint;
+        if (IsRtlStrongCodepoint(cp)) {
+            return ClusterDirClass::Rtl;
+        }
+        if (IsLtrStrongCodepoint(cp)) {
+            return ClusterDirClass::Ltr;
+        }
+        if (cp >= '0' && cp <= '9') {
+            return ClusterDirClass::Digit;
+        }
+    }
+    return ClusterDirClass::Neutral;
+}
+
+[[nodiscard]] bool IsScalarFastCluster(StringView clusterUtf8, uint32_t& outCp) noexcept {
+    outCp = 0xFFFDu;
+    if (clusterUtf8.IsEmpty()) {
+        return false;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(clusterUtf8.Data());
+    const Utf8Decoded dec = DecodeUtf8(bytes, clusterUtf8.Size(), 0u);
+    if (dec.error != Utf8Error::Ok || dec.byteLength != clusterUtf8.Size()) {
+        return false;
+    }
+    const uint32_t cp = dec.codePoint;
+    outCp = cp;
+    return cp < 0x300u || (cp >= 0x2010u && cp <= 0x2027u) || (cp >= 0x3000u && cp <= 0x3029u) ||
+           (cp >= 0x3041u && cp <= 0x3098u) || (cp >= 0x309Bu && cp <= 0x30FFu) ||
+           (cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+           (cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+           (cp >= 0xFF01u && cp <= 0xFF5Eu) || cp == 0x200Bu;
+}
+
+[[nodiscard]] bool IsClusterSoftBreakAfter(StringView clusterUtf8) noexcept {
+    if (clusterUtf8.IsEmpty()) {
+        return false;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(clusterUtf8.Data());
+    const Utf8Decoded dec = DecodeUtf8(bytes, clusterUtf8.Size(), 0u);
+    if (dec.error != Utf8Error::Ok) {
+        return false;
+    }
+    const uint32_t cp = dec.codePoint;
+    return cp == ' ' || cp == '\t' || cp == '-' || IsLineBreakableAfter(cp);
+}
+
+[[nodiscard]] bool CopyLayoutToOutput(const Array<UiTextRunInfo>& srcRuns,
+                                      const Array<UiTextClusterInfo>& srcClusters, AllocatorContext allocator,
+                                      UiTextParagraphLayout& outLayout) noexcept {
+    outLayout.runs = Array<UiTextRunInfo>(allocator);
+    outLayout.clusters = Array<UiTextClusterInfo>(allocator);
+    if (srcRuns.Size() > 0u) {
+        if (!outLayout.runs.Reserve(srcRuns.Size())) {
+            return false;
+        }
+        for (size_t i = 0u; i < srcRuns.Size(); ++i) {
+            if (!outLayout.runs.TryPushBack(srcRuns.Data()[i])) {
+                return false;
+            }
+        }
+    }
+    if (srcClusters.Size() > 0u) {
+        if (!outLayout.clusters.Reserve(srcClusters.Size())) {
+            return false;
+        }
+        for (size_t i = 0u; i < srcClusters.Size(); ++i) {
+            if (!outLayout.clusters.TryPushBack(srcClusters.Data()[i])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+Result<void> NovaRmlFontEngine::QueryParagraphLayout(StringView utf8, const UiTextLayoutRequest& request,
+                                                     AllocatorContext allocator,
+                                                     UiTextParagraphLayout& outLayout) noexcept {
+    if (m_atlas == nullptr || m_rasterizer == nullptr) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "font engine not configured", 1));
+    }
+    if (!allocator.IsValid()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid paragraph layout allocator", 2));
+    }
+    if (utf8.Size() > static_cast<size_t>(UINT32_MAX)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "paragraph text exceeds 32-bit length", 3));
+    }
+    if (request.maxWidthPx != 0.0f && !std::isfinite(request.maxWidthPx)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidArgument, "non-finite maxWidthPx", 4));
+    }
+
+    const StringView family = request.family.IsEmpty() ? StringView("NovaCJK") : request.family;
+    const uint32_t familyHash = HashStringView32(family);
+    const int32_t clampedSize =
+        request.pixelSize <= 0
+            ? 20
+            : (request.pixelSize > static_cast<int32_t>(kMaxGlyphPixelSize)
+                   ? static_cast<int32_t>(kMaxGlyphPixelSize)
+                   : request.pixelSize);
+    const float effectiveScale =
+        (std::isfinite(request.scale) && request.scale >= 0.25f)
+            ? (request.scale <= 4.0f ? request.scale : 4.0f)
+            : 1.0f;
+    const uint16_t scaleMilli = static_cast<uint16_t>(RoundToInt32(effectiveScale * 1000.0f));
+    const float maxWidth = request.maxWidthPx > 0.0f ? request.maxWidthPx : 0.0f;
+    const int32_t maxWidthMilli = RoundToInt32(maxWidth * 1000.0f);
+    const uint32_t faceVersion = static_cast<uint32_t>(PrimaryFontVersion(clampedSize));
+    const uint64_t textHash = utf8.IsEmpty() ? UINT64_C(0x50415241)
+                                             : Hash64(utf8.Data(), utf8.Size(), UINT64_C(0x50415241));
+
+    // Check bounded cached paragraph layouts first.
+    for (uint32_t i = 0u; i < kMaxCachedParagraphLayouts; ++i) {
+        CachedParagraphLayout& entry = m_layoutCache[i];
+        if (entry.valid && entry.layoutEpoch == m_layoutEpoch && entry.fontVersion == faceVersion &&
+            entry.familyHash == familyHash && entry.pixelSize == clampedSize && entry.scaleMilli == scaleMilli &&
+            entry.maxWidthMilli == maxWidthMilli && entry.requestedDirection == request.direction &&
+            entry.textHash == textHash && entry.text.View() == utf8) {
+            entry.lastUseSeq = ++m_layoutCacheSeq;
+            outLayout.layoutEpoch = entry.layoutEpoch;
+            outLayout.fontVersion = entry.fontVersion;
+            outLayout.textLengthBytes = static_cast<uint32_t>(utf8.Size());
+            outLayout.lineCount = entry.lineCount;
+            outLayout.totalWidthPx = entry.totalWidthPx;
+            outLayout.totalHeightPx = entry.totalHeightPx;
+            outLayout.lineHeightPx = entry.lineHeightPx;
+            outLayout.ascentPx = entry.ascentPx;
+            outLayout.descentPx = entry.descentPx;
+            outLayout.resolvedDirection = entry.resolvedDirection;
+            outLayout.source = entry.source;
+            outLayout.certifiedShaping = false;
+            outLayout.webCanvasClusterApiAvailable = entry.webCanvasClusterApiAvailable;
+            outLayout.usedWebCanvasFallback = entry.usedWebCanvasFallback;
+            outLayout.fromCache = true;
+            outLayout.hasMissingGlyphs = entry.hasMissingGlyphs;
+            outLayout.hasUtf8Errors = entry.hasUtf8Errors;
+            if (!CopyLayoutToOutput(entry.runs, entry.clusters, allocator, outLayout)) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "layout cache copy OOM", 5));
+            }
+            return Result<void>::Success();
+        }
+    }
+
+    const FontFaceMetrics fm =
+        m_rasterizer->QueryFaceMetrics(family, static_cast<uint16_t>(clampedSize), 400u, effectiveScale);
+    const float lineHeightPx = fm.lineSpacing > 0.0f ? fm.lineSpacing : static_cast<float>(clampedSize) * 1.2f;
+    const float ascentPx = fm.ascent > 0.0f ? fm.ascent : static_cast<float>(clampedSize) * 0.8f;
+    const float descentPx = fm.descent >= 0.0f ? fm.descent : static_cast<float>(clampedSize) * 0.2f;
+
+    // Resolve paragraph base direction.
+    bool baseRtl = (request.direction == UiTextDirection::Rtl);
+    if (request.direction == UiTextDirection::Auto && !utf8.IsEmpty()) {
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+        const size_t len = utf8.Size();
+        size_t pos = 0u;
+        while (pos < len) {
+            const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
+            if (dec.error != Utf8Error::Ok) {
+                pos += 1u;
+                continue;
+            }
+            pos += dec.byteLength;
+            if (IsRtlStrongCodepoint(dec.codePoint)) {
+                baseRtl = true;
+                break;
+            }
+            if (IsLtrStrongCodepoint(dec.codePoint)) {
+                baseRtl = false;
+                break;
+            }
+        }
+    }
+
+    const bool hasUtf8Errors = !utf8.IsEmpty() && !ValidateUtf8(utf8.Data(), utf8.Size()).IsValid();
+    bool hasMissingGlyphs = false;
+    bool evictedAny = false;
+    bool webHostAvailable = false;
+    bool webHasIndexFromOffset = false;
+    bool webHasTextClusters = false;
+    bool webHasSelectionRects = false;
+    const bool isWebRasterizer = (m_rasterizer->BackendKind() == GlyphRasterizerBackend::WebCanvasAdapter);
+    if (isWebRasterizer) {
+        QueryWebCanvasTextMetricsCaps(webHostAvailable, webHasIndexFromOffset, webHasTextClusters,
+                                      webHasSelectionRects);
+    }
+    bool anyWebNativeClusterApi = false;
+    bool anyWebFallback = false;
+
+    Array<UiTextClusterInfo> clusters(allocator);
+    Array<UiTextRunInfo> runs(allocator);
+    if (!clusters.Reserve(utf8.Size() < 256u ? utf8.Size() + 1u : 256u) || !runs.Reserve(16u)) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "paragraph layout array reserve OOM", 6));
+    }
+
+    // Working buffers for hard-line cluster advances & visual line building.
+    struct RawCluster {
+        uint32_t startByte = 0u;
+        uint32_t endByte = 0u;
+        float advancePx = 0.0f;
+        ClusterDirClass dirClass = ClusterDirClass::Neutral;
+        bool isLineBreak = false;
+        bool breakableAfter = false;
+    };
+    Array<RawCluster> rawClusters(allocator);
+    Array<uint32_t> webEnds(allocator);
+    Array<float> webLeading(allocator);
+    Array<float> webTrailing(allocator);
+    Array<uint8_t> clusterLevels(allocator);
+    Array<uint32_t> visualIndices(allocator);
+
+    uint32_t currentLineIndex = 0u;
+    float maxObservedLineWidth = 0.0f;
+
+    auto finalizeVisualLine = [&](const RawCluster* lineClusters, size_t count, bool hasTrailingBreak,
+                                  const RawCluster* breakCluster) noexcept -> bool {
+        const float lineY = static_cast<float>(currentLineIndex) * lineHeightPx;
+        if (count == 0u) {
+            if (hasTrailingBreak && breakCluster != nullptr) {
+                UiTextClusterInfo brk{};
+                brk.logicalStartByte = breakCluster->startByte;
+                brk.logicalEndByte = breakCluster->endByte;
+                brk.lineIndex = currentLineIndex;
+                brk.visualOrder = 0u;
+                brk.bidiLevel = baseRtl ? 1u : 0u;
+                brk.isRtl = baseRtl;
+                brk.isLineBreak = true;
+                brk.leadingX = 0.0f;
+                brk.trailingX = 0.0f;
+                brk.minX = 0.0f;
+                brk.maxX = 0.0f;
+                brk.y = lineY;
+                brk.height = lineHeightPx;
+                if (clusters.Size() >= clusters.Capacity() &&
+                    !clusters.Reserve(clusters.Capacity() * 2u + 16u)) {
+                    return false;
+                }
+                if (!clusters.TryPushBack(brk)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        clusterLevels.Clear();
+        if (!clusterLevels.Reserve(count)) {
+            return false;
+        }
+        const uint8_t baseLevel = baseRtl ? 1u : 0u;
+        for (size_t i = 0u; i < count; ++i) {
+            const ClusterDirClass dc = lineClusters[i].dirClass;
+            uint8_t lvl = baseLevel;
+            if (dc == ClusterDirClass::Rtl) {
+                lvl = 1u;
+            } else if (dc == ClusterDirClass::Ltr) {
+                lvl = 0u;
+            } else if (dc == ClusterDirClass::Digit) {
+                // Digits always read LTR (even inside RTL base paragraphs, level 2 -> even).
+                lvl = baseRtl ? 2u : 0u;
+            } else {
+                lvl = 0xFFu; // Neutral resolved in second pass
+            }
+            if (!clusterLevels.TryPushBack(lvl)) {
+                return false;
+            }
+        }
+        // Resolve neutrals between strong/digit runs against neighboring direction or base direction.
+        for (size_t i = 0u; i < count; ++i) {
+            if (clusterLevels.Data()[i] != 0xFFu) {
+                continue;
+            }
+            uint8_t prevLvl = baseLevel;
+            for (size_t p = i; p > 0u; --p) {
+                if (clusterLevels.Data()[p - 1u] != 0xFFu) {
+                    prevLvl = clusterLevels.Data()[p - 1u];
+                    break;
+                }
+            }
+            uint8_t nextLvl = baseLevel;
+            for (size_t n = i + 1u; n < count; ++n) {
+                if (clusterLevels.Data()[n] != 0xFFu) {
+                    nextLvl = clusterLevels.Data()[n];
+                    break;
+                }
+            }
+            clusterLevels.Data()[i] = ((prevLvl & 1u) == (nextLvl & 1u)) ? ((prevLvl & 1u) ? 1u : 0u) : baseLevel;
+        }
+
+        // Partition line clusters into contiguous directional runs by level parity (LTR vs RTL).
+        struct TempRun {
+            size_t startIdx = 0u;
+            size_t count = 0u;
+            uint8_t level = 0u;
+            bool isRtl = false;
+            float width = 0.0f;
+            float x = 0.0f;
+        };
+        Array<TempRun> lineRuns(allocator);
+        if (!lineRuns.Reserve(8u)) {
+            return false;
+        }
+        for (size_t i = 0u; i < count;) {
+            const uint8_t lvl = clusterLevels.Data()[i];
+            const bool rtlRun = (lvl & 1u) != 0u;
+            size_t j = i + 1u;
+            float w = lineClusters[i].advancePx;
+            while (j < count && ((clusterLevels.Data()[j] & 1u) != 0u) == rtlRun) {
+                w += lineClusters[j].advancePx;
+                ++j;
+            }
+            TempRun tr{};
+            tr.startIdx = i;
+            tr.count = j - i;
+            tr.level = lvl;
+            tr.isRtl = rtlRun;
+            tr.width = w;
+            if (lineRuns.Size() >= lineRuns.Capacity() && !lineRuns.Reserve(lineRuns.Capacity() * 2u + 8u)) {
+                return false;
+            }
+            if (!lineRuns.TryPushBack(tr)) {
+                return false;
+            }
+            i = j;
+        }
+
+        // Compute visual left-to-right run ordering:
+        // - LTR base: runs placed left-to-right in logical order [0 .. numRuns-1].
+        // - RTL base: runs placed left-to-right in reversed logical order [numRuns-1 .. 0].
+        const size_t numRuns = lineRuns.Size();
+        float penX = 0.0f;
+        for (size_t v = 0u; v < numRuns; ++v) {
+            const size_t rIdx = baseRtl ? (numRuns - 1u - v) : v;
+            lineRuns.Data()[rIdx].x = penX;
+            penX += lineRuns.Data()[rIdx].width;
+        }
+        if (penX > maxObservedLineWidth) {
+            maxObservedLineWidth = penX;
+        }
+
+        // Emit UiTextClusterInfo in logical order with exact visualOrder, leadingX, trailingX, minX, maxX.
+        const uint32_t clusterBaseIdx = static_cast<uint32_t>(clusters.Size());
+        if (clusters.Size() + count + (hasTrailingBreak ? 1u : 0u) > clusters.Capacity()) {
+            if (!clusters.Reserve(clusters.Size() + count + 16u)) {
+                return false;
+            }
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            UiTextClusterInfo ci{};
+            ci.logicalStartByte = lineClusters[i].startByte;
+            ci.logicalEndByte = lineClusters[i].endByte;
+            ci.lineIndex = currentLineIndex;
+            ci.bidiLevel = clusterLevels.Data()[i];
+            ci.isRtl = (ci.bidiLevel & 1u) != 0u;
+            ci.y = lineY;
+            ci.height = lineHeightPx;
+            if (!clusters.TryPushBack(ci)) {
+                return false;
+            }
+        }
+
+        uint32_t nextVisualOrder = 0u;
+        for (size_t v = 0u; v < numRuns; ++v) {
+            const size_t rIdx = baseRtl ? (numRuns - 1u - v) : v;
+            const TempRun& tr = lineRuns.Data()[rIdx];
+            if (!tr.isRtl) {
+                float cx = tr.x;
+                for (size_t k = 0u; k < tr.count; ++k) {
+                    const size_t li = tr.startIdx + k;
+                    UiTextClusterInfo& ci = clusters.Data()[clusterBaseIdx + li];
+                    const float adv = lineClusters[li].advancePx;
+                    ci.visualOrder = nextVisualOrder++;
+                    ci.minX = cx;
+                    ci.maxX = cx + adv;
+                    ci.leadingX = ci.minX;
+                    ci.trailingX = ci.maxX;
+                    cx += adv;
+                }
+            } else {
+                // Inside an RTL run, visual left-to-right order is reversed from logical order:
+                // logical last cluster is leftmost, logical first cluster is rightmost (leadingX > trailingX).
+                float cx = tr.x;
+                for (size_t k = tr.count; k > 0u; --k) {
+                    const size_t li = tr.startIdx + (k - 1u);
+                    UiTextClusterInfo& ci = clusters.Data()[clusterBaseIdx + li];
+                    const float adv = lineClusters[li].advancePx;
+                    ci.visualOrder = nextVisualOrder++;
+                    ci.minX = cx;
+                    ci.maxX = cx + adv;
+                    ci.leadingX = ci.maxX;
+                    ci.trailingX = ci.minX;
+                    cx += adv;
+                }
+            }
+        }
+
+        if (hasTrailingBreak && breakCluster != nullptr) {
+            UiTextClusterInfo brk{};
+            brk.logicalStartByte = breakCluster->startByte;
+            brk.logicalEndByte = breakCluster->endByte;
+            brk.lineIndex = currentLineIndex;
+            brk.visualOrder = nextVisualOrder;
+            brk.bidiLevel = baseLevel;
+            brk.isRtl = baseRtl;
+            brk.isLineBreak = true;
+            brk.leadingX = baseRtl ? 0.0f : penX;
+            brk.trailingX = brk.leadingX;
+            brk.minX = brk.leadingX;
+            brk.maxX = brk.leadingX;
+            brk.y = lineY;
+            brk.height = lineHeightPx;
+            if (!clusters.TryPushBack(brk)) {
+                return false;
+            }
+        }
+
+        // Emit UiTextRunInfo in logical order with explicit visualOrder.
+        if (runs.Size() + numRuns > runs.Capacity()) {
+            if (!runs.Reserve(runs.Size() + numRuns + 8u)) {
+                return false;
+            }
+        }
+        for (size_t r = 0u; r < numRuns; ++r) {
+            const TempRun& tr = lineRuns.Data()[r];
+            UiTextRunInfo ri{};
+            ri.logicalStartByte = lineClusters[tr.startIdx].startByte;
+            ri.logicalEndByte = lineClusters[tr.startIdx + tr.count - 1u].endByte;
+            ri.lineIndex = currentLineIndex;
+            ri.visualOrder = static_cast<uint32_t>(baseRtl ? (numRuns - 1u - r) : r);
+            ri.clusterStart = clusterBaseIdx + static_cast<uint32_t>(tr.startIdx);
+            ri.clusterCount = static_cast<uint32_t>(tr.count);
+            ri.bidiLevel = tr.level;
+            ri.isRtl = tr.isRtl;
+            ri.x = tr.x;
+            ri.y = lineY;
+            ri.width = tr.width;
+            ri.height = lineHeightPx;
+            if (!runs.TryPushBack(ri)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Walk hard lines split on \r\n, \n, or \r.
+    const uint32_t totalLen = static_cast<uint32_t>(utf8.Size());
+    uint32_t pos = 0u;
+    bool endedWithHardBreak = false;
+    while (pos < totalLen) {
+        const uint32_t lineStart = pos;
+        uint32_t lineEnd = pos;
+        while (lineEnd < totalLen && utf8.Data()[lineEnd] != '\n' && utf8.Data()[lineEnd] != '\r') {
+            ++lineEnd;
+        }
+        uint32_t breakEnd = lineEnd;
+        if (breakEnd < totalLen) {
+            if (utf8.Data()[breakEnd] == '\r' && breakEnd + 1u < totalLen && utf8.Data()[breakEnd + 1u] == '\n') {
+                breakEnd += 2u;
+            } else {
+                breakEnd += 1u;
+            }
+        }
+        const bool hasBreak = (breakEnd > lineEnd);
+        endedWithHardBreak = hasBreak;
+
+        rawClusters.Clear();
+        const StringView lineSlice(utf8.Data() + lineStart, lineEnd - lineStart);
+        uint32_t relPos = 0u;
+        while (relPos < lineSlice.Size()) {
+            const uint32_t nextRel = FindNextClusterBoundary(lineSlice, relPos);
+            const uint32_t cLen = nextRel > relPos ? (nextRel - relPos) : 1u;
+            const StringView clusterView(lineSlice.Data() + relPos, cLen);
+            RawCluster rc{};
+            rc.startByte = lineStart + relPos;
+            rc.endByte = lineStart + relPos + cLen;
+            rc.dirClass = ClassifyClusterDirection(clusterView);
+            rc.breakableAfter = IsClusterSoftBreakAfter(clusterView);
+            if (rawClusters.Size() >= rawClusters.Capacity() &&
+                !rawClusters.Reserve(rawClusters.Capacity() * 2u + 32u)) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "cluster buffer OOM", 7));
+            }
+            if (!rawClusters.TryPushBack(rc)) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "cluster push OOM", 8));
+            }
+            relPos += cLen;
+        }
+
+        // Measure cluster advances for this hard line.
+        bool measuredViaWeb = false;
+        if (isWebRasterizer && webHostAvailable && !rawClusters.IsEmpty() && lineSlice.Size() <= 4096u &&
+            !hasUtf8Errors) {
+            webEnds.Clear();
+            webLeading.Clear();
+            webTrailing.Clear();
+            if (webEnds.Reserve(rawClusters.Size()) && webLeading.Reserve(rawClusters.Size()) &&
+                webTrailing.Reserve(rawClusters.Size())) {
+                for (size_t i = 0u; i < rawClusters.Size(); ++i) {
+                    (void)webEnds.TryPushBack(rawClusters.Data()[i].endByte - lineStart);
+                    (void)webLeading.TryPushBack(0.0f);
+                    (void)webTrailing.TryPushBack(0.0f);
+                }
+                bool usedNative = false;
+                if (MeasureWebCanvasLineClusters(family, static_cast<uint16_t>(clampedSize), 400u, 0u, fm.scale,
+                                                 baseRtl, lineSlice, webEnds.AsSpan(), webLeading.AsSpan(),
+                                                 webTrailing.AsSpan(), usedNative)) {
+                    measuredViaWeb = true;
+                    if (usedNative) {
+                        anyWebNativeClusterApi = true;
+                    } else {
+                        anyWebFallback = true;
+                    }
+                    for (size_t i = 0u; i < rawClusters.Size(); ++i) {
+                        const float spanW = fabsf(webTrailing.Data()[i] - webLeading.Data()[i]);
+                        rawClusters.Data()[i].advancePx = spanW;
+                    }
+                }
+            }
+        }
+
+        if (!measuredViaWeb) {
+            for (size_t i = 0u; i < rawClusters.Size(); ++i) {
+                RawCluster& rc = rawClusters.Data()[i];
+                const StringView cView(utf8.Data() + rc.startByte, rc.endByte - rc.startByte);
+                uint32_t scalarCp = 0xFFFDu;
+                const bool scalar = IsScalarFastCluster(cView, scalarCp);
+                if (scalar && IsZeroWidthWhitespace(scalarCp)) {
+                    rc.advancePx = 0.0f;
+                    continue;
+                }
+                GlyphKey key{};
+                key.fontFamilyHash = familyHash;
+                key.codepoint = scalar ? scalarCp : 0xFFFCu;
+                key.pixelSize = static_cast<uint16_t>(clampedSize);
+                key.weight = 400u;
+                key.scaleMilli = static_cast<uint16_t>(RoundToInt32(fm.scale * 1000.0f));
+                key.style = 0u;
+                key.fontVersion = m_fontKeyVersion;
+                bool pageEvicted = false;
+                AtlasGlyphEntry entry{};
+                if (!scalar && m_rasterizer->SupportsTextRuns()) {
+                    entry = m_atlas->ResolveRunImpl(key, family, *m_rasterizer, cView,
+                                                    rc.dirClass == ClusterDirClass::Rtl, &pageEvicted, 0, true, false);
+                } else {
+                    const uint8_t* cb = reinterpret_cast<const uint8_t*>(cView.Data());
+                    const Utf8Decoded dec = DecodeUtf8(cb, cView.Size(), 0u);
+                    key.codepoint = (dec.error == Utf8Error::Ok) ? dec.codePoint : 0xFFFDu;
+                    entry = m_atlas->ResolveImpl(key, family, *m_rasterizer, &pageEvicted, {}, false, 0, false, false);
+                }
+                if (pageEvicted) {
+                    evictedAny = true;
+                }
+                if (entry.isPlaceholder) {
+                    hasMissingGlyphs = true;
+                }
+                rc.advancePx = entry.advancePx > 0 ? static_cast<float>(entry.advancePx) : 0.0f;
+            }
+        }
+
+        RawCluster brkCluster{};
+        brkCluster.startByte = lineEnd;
+        brkCluster.endByte = breakEnd;
+        brkCluster.isLineBreak = true;
+
+        // Soft wrap into visual lines if maxWidth > 0, never splitting inside a grapheme cluster.
+        if (maxWidth > 0.0f && !rawClusters.IsEmpty()) {
+            size_t segStart = 0u;
+            while (segStart < rawClusters.Size()) {
+                float accumW = 0.0f;
+                size_t segEnd = segStart;
+                size_t lastBreakOpportunity = segStart;
+                while (segEnd < rawClusters.Size()) {
+                    const float nextW = accumW + rawClusters.Data()[segEnd].advancePx;
+                    if (segEnd > segStart && nextW > maxWidth) {
+                        break;
+                    }
+                    accumW = nextW;
+                    ++segEnd;
+                    if (rawClusters.Data()[segEnd - 1u].breakableAfter) {
+                        lastBreakOpportunity = segEnd;
+                    }
+                }
+                if (segEnd < rawClusters.Size() && lastBreakOpportunity > segStart) {
+                    segEnd = lastBreakOpportunity;
+                }
+                const bool isLastSegment = (segEnd >= rawClusters.Size());
+                if (!finalizeVisualLine(rawClusters.Data() + segStart, segEnd - segStart,
+                                        isLastSegment && hasBreak, &brkCluster)) {
+                    return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "visual line build OOM", 9));
+                }
+                ++currentLineIndex;
+                segStart = segEnd;
+            }
+        } else {
+            if (!finalizeVisualLine(rawClusters.Data(), rawClusters.Size(), hasBreak, &brkCluster)) {
+                return Result<void>::Failure(MakeUiError(ErrorCode::OutOfMemory, "hard line build OOM", 10));
+            }
+            ++currentLineIndex;
+        }
+        pos = breakEnd;
+    }
+
+    if (totalLen == 0u || endedWithHardBreak) {
+        ++currentLineIndex;
+    }
+    if (evictedAny) {
+        OnAtlasPageEvicted();
+    }
+
+    UiTextLayoutSource resolvedSource = UiTextLayoutSource::AtlasClusterMetrics;
+    if (anyWebNativeClusterApi && !anyWebFallback) {
+        resolvedSource = UiTextLayoutSource::WebCanvasTextMetrics;
+    } else if (anyWebFallback || (isWebRasterizer && webHostAvailable && !webHasSelectionRects && !webHasTextClusters)) {
+        resolvedSource = UiTextLayoutSource::WebCanvasPrefixFallback;
+    }
+
+    outLayout.layoutEpoch = m_layoutEpoch;
+    outLayout.fontVersion = static_cast<uint32_t>(PrimaryFontVersion(clampedSize));
+    outLayout.textLengthBytes = totalLen;
+    outLayout.lineCount = currentLineIndex;
+    outLayout.totalWidthPx = maxObservedLineWidth;
+    outLayout.totalHeightPx = static_cast<float>(currentLineIndex) * lineHeightPx;
+    outLayout.lineHeightPx = lineHeightPx;
+    outLayout.ascentPx = ascentPx;
+    outLayout.descentPx = descentPx;
+    outLayout.resolvedDirection = baseRtl ? UiTextDirection::Rtl : UiTextDirection::Ltr;
+    outLayout.source = resolvedSource;
+    outLayout.certifiedShaping = false;
+    outLayout.webCanvasClusterApiAvailable = isWebRasterizer && (webHasTextClusters || webHasSelectionRects);
+    outLayout.usedWebCanvasFallback = (resolvedSource == UiTextLayoutSource::WebCanvasPrefixFallback);
+    outLayout.fromCache = false;
+    outLayout.hasMissingGlyphs = hasMissingGlyphs;
+    outLayout.hasUtf8Errors = hasUtf8Errors;
+    outLayout.runs = std::move(runs);
+    outLayout.clusters = std::move(clusters);
+
+    // Store bounded copy into internal cache (skip giant texts > 8 KiB to protect memory budget).
+    if (utf8.Size() <= 8192u && m_allocator.IsValid()) {
+        uint32_t victim = 0u;
+        uint64_t oldestSeq = UINT64_MAX;
+        for (uint32_t i = 0u; i < kMaxCachedParagraphLayouts; ++i) {
+            if (!m_layoutCache[i].valid) {
+                victim = i;
+                break;
+            }
+            if (m_layoutCache[i].lastUseSeq < oldestSeq) {
+                oldestSeq = m_layoutCache[i].lastUseSeq;
+                victim = i;
+            }
+        }
+        CachedParagraphLayout& slot = m_layoutCache[victim];
+        slot.valid = false;
+        slot.text = String(m_allocator);
+        slot.runs = Array<UiTextRunInfo>(m_allocator);
+        slot.clusters = Array<UiTextClusterInfo>(m_allocator);
+        bool stored = slot.text.TryAssign(utf8);
+        if (stored && outLayout.runs.Size() > 0u) {
+            stored = slot.runs.Reserve(outLayout.runs.Size());
+            for (size_t i = 0u; stored && i < outLayout.runs.Size(); ++i) {
+                stored = slot.runs.TryPushBack(outLayout.runs.Data()[i]);
+            }
+        }
+        if (stored && outLayout.clusters.Size() > 0u) {
+            stored = slot.clusters.Reserve(outLayout.clusters.Size());
+            for (size_t i = 0u; stored && i < outLayout.clusters.Size(); ++i) {
+                stored = slot.clusters.TryPushBack(outLayout.clusters.Data()[i]);
+            }
+        }
+        if (stored) {
+            slot.valid = true;
+            slot.lastUseSeq = ++m_layoutCacheSeq;
+            slot.textHash = textHash;
+            slot.layoutEpoch = outLayout.layoutEpoch;
+            slot.familyHash = familyHash;
+            slot.fontVersion = outLayout.fontVersion;
+            slot.pixelSize = clampedSize;
+            slot.scaleMilli = scaleMilli;
+            slot.maxWidthMilli = maxWidthMilli;
+            slot.requestedDirection = request.direction;
+            slot.resolvedDirection = outLayout.resolvedDirection;
+            slot.source = outLayout.source;
+            slot.lineCount = outLayout.lineCount;
+            slot.totalWidthPx = outLayout.totalWidthPx;
+            slot.totalHeightPx = outLayout.totalHeightPx;
+            slot.lineHeightPx = outLayout.lineHeightPx;
+            slot.ascentPx = outLayout.ascentPx;
+            slot.descentPx = outLayout.descentPx;
+            slot.certifiedShaping = false;
+            slot.webCanvasClusterApiAvailable = outLayout.webCanvasClusterApiAvailable;
+            slot.usedWebCanvasFallback = outLayout.usedWebCanvasFallback;
+            slot.hasMissingGlyphs = outLayout.hasMissingGlyphs;
+            slot.hasUtf8Errors = outLayout.hasUtf8Errors;
+        }
+    }
+
+    return Result<void>::Success();
 }
 
 int32_t NovaRmlFontEngine::PrimaryFontVersion(int32_t pixelSize) const noexcept {

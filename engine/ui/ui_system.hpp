@@ -155,6 +155,141 @@ struct UiSystemConfig {
 
 struct UiSystemImpl;
 
+// Cluster-aware caret movement operations (C15).
+enum class UiCaretMove : uint8_t {
+    PrevCluster = 0,
+    NextCluster = 1,
+    PrevWord = 2,
+    NextWord = 3,
+    LineStart = 4,
+    LineEnd = 5,
+    LineUp = 6,
+    LineDown = 7,
+    DocumentStart = 8,
+    DocumentEnd = 9,
+};
+
+// Explicit paragraph direction for text layout queries (docs/localization.md §6.1).
+enum class UiTextDirection : uint8_t {
+    Auto = 0,
+    Ltr = 1,
+    Rtl = 2,
+};
+
+// Honest provenance for paragraph/run layout queries.
+// Fallback paths never silently claim certified complex-script shaping.
+enum class UiTextLayoutSource : uint8_t {
+    AtlasClusterMetrics = 0,
+    WebCanvasTextMetrics = 1,
+    WebCanvasPrefixFallback = 2,
+};
+
+// Directional selection and caret state in UTF-8 byte offsets.
+struct UiTextSelection {
+    uint32_t anchorByte = 0u;
+    uint32_t focusByte = 0u;
+    uint32_t startByte = 0u;
+    uint32_t endByte = 0u;
+    uint32_t textLengthBytes = 0u;
+    bool hasSelection = false;
+    bool isMultiLine = false;
+};
+
+// Floating-point rectangle in UI layout coordinates (px).
+struct UiRectF {
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+
+    [[nodiscard]] constexpr bool IsEmpty() const noexcept { return !(width > 0.0f) || !(height > 0.0f); }
+};
+
+// Per-grapheme-cluster logical/visual mapping returned by paragraph layout queries.
+struct UiTextClusterInfo {
+    uint32_t logicalStartByte = 0u;
+    uint32_t logicalEndByte = 0u;
+    uint32_t lineIndex = 0u;
+    uint32_t visualOrder = 0u;
+    uint8_t bidiLevel = 0u;
+    bool isRtl = false;
+    bool isLineBreak = false;
+    float leadingX = 0.0f;
+    float trailingX = 0.0f;
+    float minX = 0.0f;
+    float maxX = 0.0f;
+    float y = 0.0f;
+    float height = 0.0f;
+};
+
+// Per-run logical/visual segment within a laid-out paragraph.
+struct UiTextRunInfo {
+    uint32_t logicalStartByte = 0u;
+    uint32_t logicalEndByte = 0u;
+    uint32_t lineIndex = 0u;
+    uint32_t visualOrder = 0u;
+    uint32_t clusterStart = 0u;
+    uint32_t clusterCount = 0u;
+    uint8_t bidiLevel = 0u;
+    bool isRtl = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+};
+
+// Caret position and metrics returned from paragraph layout queries.
+struct UiCaretGeometry {
+    uint32_t byteOffset = 0u;
+    uint32_t lineIndex = 0u;
+    float x = 0.0f;
+    float y = 0.0f;
+    float height = 0.0f;
+    bool isRtl = false;
+};
+
+// Parameters for paragraph/run layout queries.
+struct UiTextLayoutRequest {
+    StringView family{};
+    int32_t pixelSize = 20;
+    float scale = 1.0f;
+    float maxWidthPx = 0.0f;
+    UiTextDirection direction = UiTextDirection::Auto;
+};
+
+// Zero-STL paragraph/run layout snapshot backed by caller-provided Foundation allocator.
+// layoutEpoch invalidates cleanly on font version bump, atlas page eviction, or locale swap.
+struct UiTextParagraphLayout {
+    uint64_t layoutEpoch = 0u;
+    uint32_t fontVersion = 0u;
+    uint32_t textLengthBytes = 0u;
+    uint32_t lineCount = 0u;
+    float totalWidthPx = 0.0f;
+    float totalHeightPx = 0.0f;
+    float lineHeightPx = 0.0f;
+    float ascentPx = 0.0f;
+    float descentPx = 0.0f;
+    UiTextDirection resolvedDirection = UiTextDirection::Ltr;
+    UiTextLayoutSource source = UiTextLayoutSource::AtlasClusterMetrics;
+    bool certifiedShaping = false;
+    bool webCanvasClusterApiAvailable = false;
+    bool usedWebCanvasFallback = false;
+    bool fromCache = false;
+    bool hasMissingGlyphs = false;
+    bool hasUtf8Errors = false;
+    Array<UiTextRunInfo> runs;
+    Array<UiTextClusterInfo> clusters;
+};
+
+// Honest Web Canvas TextMetrics extended API probe (docs/localization.md §6.1).
+struct UiWebCanvasTextCapabilities {
+    bool hostAvailable = false;
+    bool hasGetIndexFromOffset = false;
+    bool hasGetTextClusters = false;
+    bool hasGetSelectionRects = false;
+    bool certifiedShaping = false;
+};
+
 // Engine-facing RmlUi runtime owner (UI-01..03, GEOM-01..03, FONT-01..06, MODEL-01..04, HUD-01..02).
 // Public header strictly hides all RmlUi and STL types per ADR-0012.
 class UiSystem {
@@ -331,6 +466,42 @@ public:
     [[nodiscard]] Result<void> ImeCommitComposition(UiContextHandle context, StringView commitUtf8) noexcept;
     [[nodiscard]] Result<void> ImeCancelComposition(UiContextHandle context) noexcept;
     [[nodiscard]] UiImeState GetImeState(UiContextHandle context) const noexcept;
+
+    // Pure UTF-8 UAX #29 grapheme cluster boundary helpers (never split codepoints, combining marks, or ZWJ emoji).
+    [[nodiscard]] static uint32_t SnapToGraphemeBoundary(StringView utf8, uint32_t byteOffset,
+                                                         bool snapForward = false) noexcept;
+    [[nodiscard]] static uint32_t NextGraphemeCluster(StringView utf8, uint32_t byteOffset) noexcept;
+    [[nodiscard]] static uint32_t PrevGraphemeCluster(StringView utf8, uint32_t byteOffset) noexcept;
+
+    // Cluster-aware caret movement, selection manipulation, and grapheme-safe editing on the focused editable control.
+    [[nodiscard]] Result<UiTextSelection> GetTextSelection(UiContextHandle context) const noexcept;
+    [[nodiscard]] Result<UiTextSelection> SetTextSelection(UiContextHandle context, uint32_t anchorByte,
+                                                           uint32_t focusByte) noexcept;
+    [[nodiscard]] Result<UiTextSelection> SelectAllText(UiContextHandle context) noexcept;
+    [[nodiscard]] Result<UiTextSelection> MoveTextCaret(UiContextHandle context, UiCaretMove move,
+                                                        bool extendSelection = false) noexcept;
+    [[nodiscard]] Result<bool> DeleteTextSelection(UiContextHandle context) noexcept;
+    [[nodiscard]] Result<UiTextSelection> ReplaceTextSelection(UiContextHandle context,
+                                                               StringView replacementUtf8) noexcept;
+    [[nodiscard]] Result<bool> DeleteTextBackward(UiContextHandle context, bool byWord = false) noexcept;
+    [[nodiscard]] Result<bool> DeleteTextForward(UiContextHandle context, bool byWord = false) noexcept;
+    [[nodiscard]] Result<uint32_t> GetEditableText(UiContextHandle context, Span<char> outUtf8,
+                                                   uint32_t* outRequiredBytes = nullptr) const noexcept;
+
+    // Paragraph/run layout queries exposing logical UTF-8 offsets, visual order, caret x/y/height, and selection rects.
+    [[nodiscard]] Result<void> QueryParagraphLayout(StringView utf8, const UiTextLayoutRequest& request,
+                                                    AllocatorContext allocator,
+                                                    UiTextParagraphLayout& outLayout) noexcept;
+    [[nodiscard]] Result<UiCaretGeometry> QueryLayoutCaret(const UiTextParagraphLayout& layout,
+                                                           uint32_t byteOffset) const noexcept;
+    [[nodiscard]] Result<uint32_t> HitTestLayoutPoint(const UiTextParagraphLayout& layout, float x,
+                                                      float y) const noexcept;
+    [[nodiscard]] Result<uint32_t> QueryLayoutSelectionRects(const UiTextParagraphLayout& layout, uint32_t startByte,
+                                                             uint32_t endByte, Span<UiRectF> outRects) const noexcept;
+    [[nodiscard]] uint64_t GetTextLayoutEpoch() const noexcept;
+    [[nodiscard]] bool IsParagraphLayoutCurrent(const UiTextParagraphLayout& layout) const noexcept;
+    void InvalidateTextLayoutCache() noexcept;
+    [[nodiscard]] UiWebCanvasTextCapabilities GetWebCanvasTextCapabilities() const noexcept;
 
     // Diagnostics & self-tests for private render bridge boundary (GEOM-01..03).
     [[nodiscard]] UiRenderStats GetRenderStats() const noexcept;

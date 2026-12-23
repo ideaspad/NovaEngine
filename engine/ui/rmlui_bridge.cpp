@@ -579,6 +579,448 @@ int TranslateModifiersToRml(uint32_t modifiers) noexcept {
     return rmlMods;
 }
 
+// ---- UTF-8 UAX #29 Extended Grapheme Cluster, Word & Line Boundary Helpers ----
+
+bool IsRtlStrongCodepoint(uint32_t cp) noexcept {
+    return (cp >= 0x0590u && cp <= 0x08FFu) || (cp >= 0xFB1Du && cp <= 0xFDFFu) ||
+           (cp >= 0xFE70u && cp <= 0xFEFFu) || (cp >= 0x10800u && cp <= 0x10FFFu) ||
+           (cp >= 0x1E800u && cp <= 0x1EEFFu) || cp == 0x200Fu;
+}
+
+bool IsLtrStrongCodepoint(uint32_t cp) noexcept {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0u && cp <= 0x02AFu) ||
+           (cp >= 0x0370u && cp <= 0x052Fu) || (cp >= 0x0900u && cp <= 0x0DFFu) || IsCjkCodepoint(cp) ||
+           cp == 0x200Eu;
+}
+
+namespace {
+
+[[nodiscard]] bool IsGraphemeControl(uint32_t cp) noexcept {
+    return cp <= 0x001Fu || (cp >= 0x007Fu && cp <= 0x009Fu) || cp == 0x00ADu || cp == 0x061Cu ||
+           cp == 0x180Eu || cp == 0x200Bu || (cp >= 0x200Eu && cp <= 0x200Fu) ||
+           (cp >= 0x2028u && cp <= 0x202Eu) || (cp >= 0x2060u && cp <= 0x206Fu) || cp == 0xFEFFu;
+}
+
+[[nodiscard]] bool IsGraphemePrepend(uint32_t cp) noexcept {
+    return (cp >= 0x0600u && cp <= 0x0605u) || cp == 0x06DDu || cp == 0x070Fu || cp == 0x0890u || cp == 0x0891u ||
+           cp == 0x08E2u || cp == 0x110BDu || cp == 0x110CDu;
+}
+
+[[nodiscard]] bool IsGraphemeExtend(uint32_t cp) noexcept {
+    return (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x0483u && cp <= 0x0489u) ||
+           (cp >= 0x0591u && cp <= 0x05BDu) || cp == 0x05BFu || (cp >= 0x05C1u && cp <= 0x05C2u) ||
+           (cp >= 0x05C4u && cp <= 0x05C5u) || cp == 0x05C7u || (cp >= 0x0610u && cp <= 0x061Au) ||
+           (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u || (cp >= 0x06D6u && cp <= 0x06DCu) ||
+           (cp >= 0x06DFu && cp <= 0x06E4u) || (cp >= 0x06E7u && cp <= 0x06E8u) ||
+           (cp >= 0x06EAu && cp <= 0x06EDu) || (cp >= 0x0900u && cp <= 0x0903u) ||
+           (cp >= 0x093Au && cp <= 0x094Fu) || (cp >= 0x0951u && cp <= 0x0957u) ||
+           (cp >= 0x0962u && cp <= 0x0963u) || cp == 0x0E31u || (cp >= 0x0E34u && cp <= 0x0E3Au) ||
+           (cp >= 0x0E47u && cp <= 0x0E4Eu) || (cp >= 0x0F71u && cp <= 0x0F84u) ||
+           (cp >= 0x0F86u && cp <= 0x0F87u) || (cp >= 0x0F8Du && cp <= 0x0FBCu) ||
+           (cp >= 0x17B4u && cp <= 0x17D3u) || cp == 0x17DDu || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+           (cp >= 0x1DC0u && cp <= 0x1DFFu) || cp == 0x200Cu || (cp >= 0x20D0u && cp <= 0x20FFu) ||
+           (cp >= 0x302Au && cp <= 0x302Fu) || (cp >= 0x3099u && cp <= 0x309Au) ||
+           (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
+           (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0xE0020u && cp <= 0xE007Fu) ||
+           (cp >= 0xE0100u && cp <= 0xE01EFu);
+}
+
+[[nodiscard]] bool IsRegionalIndicator(uint32_t cp) noexcept { return cp >= 0x1F1E6u && cp <= 0x1F1FFu; }
+
+[[nodiscard]] bool IsExtendedPictographic(uint32_t cp) noexcept {
+    if (IsRegionalIndicator(cp)) {
+        return false;
+    }
+    return cp == 0x00A9u || cp == 0x00AEu || cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u ||
+           (cp >= 0x2194u && cp <= 0x2199u) || (cp >= 0x21A9u && cp <= 0x21AAu) ||
+           (cp >= 0x231Au && cp <= 0x231Bu) || cp == 0x2328u || cp == 0x23CFu ||
+           (cp >= 0x23E9u && cp <= 0x23F3u) || (cp >= 0x23F8u && cp <= 0x23FAu) || cp == 0x24C2u ||
+           (cp >= 0x25AAu && cp <= 0x25ABu) || cp == 0x25B6u || cp == 0x25C0u ||
+           (cp >= 0x25FBu && cp <= 0x25FEu) || (cp >= 0x2600u && cp <= 0x27BFu) ||
+           (cp >= 0x2934u && cp <= 0x2935u) || (cp >= 0x2B05u && cp <= 0x2B07u) ||
+           (cp >= 0x2B1Bu && cp <= 0x2B1Cu) || cp == 0x2B50u || cp == 0x2B55u || cp == 0x3030u || cp == 0x303Du ||
+           cp == 0x3297u || cp == 0x3299u || (cp >= 0x1F000u && cp <= 0x1FAFFu);
+}
+
+[[nodiscard]] bool IsDevanagariConsonant(uint32_t cp) noexcept {
+    return (cp >= 0x0915u && cp <= 0x0939u) || (cp >= 0x0958u && cp <= 0x095Fu);
+}
+
+[[nodiscard]] bool IsHangulL(uint32_t cp) noexcept {
+    return (cp >= 0x1100u && cp <= 0x115Fu) || (cp >= 0xA960u && cp <= 0xA97Cu);
+}
+
+[[nodiscard]] bool IsHangulV(uint32_t cp) noexcept {
+    return (cp >= 0x1160u && cp <= 0x11A7u) || (cp >= 0xD7B0u && cp <= 0xD7C6u);
+}
+
+[[nodiscard]] bool IsHangulT(uint32_t cp) noexcept {
+    return (cp >= 0x11A8u && cp <= 0x11FFu) || (cp >= 0xD7CBu && cp <= 0xD7FBu);
+}
+
+[[nodiscard]] bool IsHangulLV(uint32_t cp) noexcept {
+    return cp >= 0xAC00u && cp <= 0xD7A3u && ((cp - 0xAC00u) % 28u) == 0u;
+}
+
+[[nodiscard]] bool IsHangulLVT(uint32_t cp) noexcept {
+    return cp >= 0xAC00u && cp <= 0xD7A3u && ((cp - 0xAC00u) % 28u) != 0u;
+}
+
+// Advances one Extended Grapheme Cluster from a known cluster boundary `pos` within `utf8`.
+[[nodiscard]] uint32_t StepOneClusterFromBoundary(const uint8_t* bytes, uint32_t len, uint32_t pos) noexcept {
+    if (pos >= len) {
+        return len;
+    }
+    const Utf8Decoded first = DecodeUtf8(bytes, len, pos);
+    if (first.error != Utf8Error::Ok) {
+        return pos + 1u;
+    }
+    uint32_t cur = pos + first.byteLength;
+    uint32_t prevCp = first.codePoint;
+
+    // GB3: CR x LF
+    if (prevCp == '\r') {
+        if (cur < len && bytes[cur] == '\n') {
+            return cur + 1u;
+        }
+        return cur;
+    }
+    // GB4: (Control | CR | LF) ÷
+    if (prevCp == '\n' || IsGraphemeControl(prevCp)) {
+        return cur;
+    }
+
+    bool seenExtPic = IsExtendedPictographic(prevCp);
+    bool inZwjAfterExtPic = false;
+    bool seenIndicConsonant = IsDevanagariConsonant(prevCp);
+    bool seenIndicLinker = false;
+    uint32_t riCount = IsRegionalIndicator(prevCp) ? 1u : 0u;
+
+    while (cur < len) {
+        const Utf8Decoded next = DecodeUtf8(bytes, len, cur);
+        if (next.error != Utf8Error::Ok) {
+            break;
+        }
+        const uint32_t cp = next.codePoint;
+
+        // GB5: ÷ (Control | CR | LF)
+        if (cp == '\r' || cp == '\n' || IsGraphemeControl(cp)) {
+            break;
+        }
+
+        bool join = false;
+        // GB6, GB7, GB8: Hangul syllable sequences
+        if (IsHangulL(prevCp) && (IsHangulL(cp) || IsHangulV(cp) || IsHangulLV(cp) || IsHangulLVT(cp))) {
+            join = true;
+        } else if ((IsHangulLV(prevCp) || IsHangulV(prevCp)) && (IsHangulV(cp) || IsHangulT(cp))) {
+            join = true;
+        } else if ((IsHangulLVT(prevCp) || IsHangulT(prevCp)) && IsHangulT(cp)) {
+            join = true;
+        }
+        // GB9: x (Extend | ZWJ)
+        else if (IsGraphemeExtend(cp) || cp == 0x200Du) {
+            join = true;
+        }
+        // GB9b: Prepend x
+        else if (IsGraphemePrepend(prevCp)) {
+            join = true;
+        }
+        // GB9c: Indic conjunct (Devanagari Consonant ... Virama x Consonant)
+        else if (seenIndicConsonant && seenIndicLinker && IsDevanagariConsonant(cp)) {
+            join = true;
+        }
+        // GB11: Extended_Pictographic Extend* ZWJ x Extended_Pictographic
+        else if (inZwjAfterExtPic && IsExtendedPictographic(cp)) {
+            join = true;
+        }
+        // GB12, GB13: Regional Indicator pairs
+        else if (IsRegionalIndicator(cp) && (riCount & 1u) != 0u) {
+            join = true;
+        }
+
+        if (!join) {
+            break;
+        }
+
+        if (cp == 0x200Du) {
+            inZwjAfterExtPic = seenExtPic;
+        } else if (IsGraphemeExtend(cp)) {
+            inZwjAfterExtPic = false;
+            if (cp == 0x094Du) {
+                seenIndicLinker = seenIndicConsonant;
+            }
+        } else if (IsExtendedPictographic(cp)) {
+            seenExtPic = true;
+            inZwjAfterExtPic = false;
+        } else if (IsDevanagariConsonant(cp)) {
+            seenIndicConsonant = true;
+            seenIndicLinker = false;
+        } else if (IsRegionalIndicator(cp)) {
+            ++riCount;
+            seenExtPic = false;
+            inZwjAfterExtPic = false;
+        } else {
+            seenExtPic = false;
+            inZwjAfterExtPic = false;
+            seenIndicConsonant = false;
+            seenIndicLinker = false;
+            riCount = 0u;
+        }
+
+        prevCp = cp;
+        cur += next.byteLength;
+    }
+    return cur;
+}
+
+enum class WordCharKind : uint8_t {
+    Newline = 0,
+    Whitespace = 1,
+    Punctuation = 2,
+    Word = 3,
+    Cjk = 4,
+};
+
+[[nodiscard]] WordCharKind ClassifyClusterWordKind(StringView cluster) noexcept {
+    if (cluster.IsEmpty()) {
+        return WordCharKind::Whitespace;
+    }
+    const Utf8Decoded dec = DecodeUtf8(reinterpret_cast<const uint8_t*>(cluster.Data()), cluster.Size(), 0u);
+    if (dec.error != Utf8Error::Ok) {
+        return WordCharKind::Word;
+    }
+    const uint32_t cp = dec.codePoint;
+    if (cp == '\n' || cp == '\r') {
+        return WordCharKind::Newline;
+    }
+    if (cp == ' ' || cp == '\t' || cp == 0x00A0u || cp == 0x3000u) {
+        return WordCharKind::Whitespace;
+    }
+    if (IsCjkCodepoint(cp)) {
+        return WordCharKind::Cjk;
+    }
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_' || cp >= 0x80u) {
+        return WordCharKind::Word;
+    }
+    return WordCharKind::Punctuation;
+}
+
+} // namespace
+
+uint32_t FindLineStartOffset(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr) {
+        return 0u;
+    }
+    uint32_t pos = byteOffset > len ? len : byteOffset;
+    if (pos > 0u && pos < len && utf8.Data()[pos - 1u] == '\r' && utf8.Data()[pos] == '\n') {
+        --pos;
+    }
+    while (pos > 0u) {
+        const char prev = utf8.Data()[pos - 1u];
+        if (prev == '\n' || prev == '\r') {
+            break;
+        }
+        --pos;
+    }
+    return pos;
+}
+
+uint32_t FindLineEndOffset(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr) {
+        return 0u;
+    }
+    uint32_t pos = byteOffset > len ? len : byteOffset;
+    if (pos > 0u && pos < len && utf8.Data()[pos - 1u] == '\r' && utf8.Data()[pos] == '\n') {
+        --pos;
+    }
+    while (pos < len) {
+        const char c = utf8.Data()[pos];
+        if (c == '\n' || c == '\r') {
+            break;
+        }
+        ++pos;
+    }
+    return pos;
+}
+
+uint32_t SnapUtf8ToClusterBoundary(StringView utf8, uint32_t byteOffset, bool snapForward) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr || byteOffset == 0u) {
+        return 0u;
+    }
+    if (byteOffset >= len) {
+        return len;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    uint32_t cur = FindLineStartOffset(utf8, byteOffset);
+    while (cur < len) {
+        const uint32_t next = StepOneClusterFromBoundary(bytes, len, cur);
+        if (byteOffset == cur) {
+            return cur;
+        }
+        if (byteOffset < next) {
+            return snapForward ? next : cur;
+        }
+        cur = next;
+    }
+    return len;
+}
+
+uint32_t FindNextClusterBoundary(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr || byteOffset >= len) {
+        return len;
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    uint32_t cur = FindLineStartOffset(utf8, byteOffset);
+    while (cur < len) {
+        const uint32_t next = StepOneClusterFromBoundary(bytes, len, cur);
+        if (byteOffset < next) {
+            return next;
+        }
+        cur = next;
+    }
+    return len;
+}
+
+uint32_t FindPrevClusterBoundary(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr || byteOffset == 0u) {
+        return 0u;
+    }
+    const uint32_t target = byteOffset > len ? len : byteOffset;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    uint32_t lineStart = FindLineStartOffset(utf8, target);
+    if (target == lineStart && lineStart > 0u) {
+        // Target sits right after a line break; step back across the CR/LF/CRLF break cluster.
+        if (lineStart >= 2u && bytes[lineStart - 2u] == '\r' && bytes[lineStart - 1u] == '\n') {
+            return lineStart - 2u;
+        }
+        return lineStart - 1u;
+    }
+    uint32_t cur = lineStart;
+    while (cur < target) {
+        const uint32_t next = StepOneClusterFromBoundary(bytes, len, cur);
+        if (next >= target) {
+            return cur;
+        }
+        cur = next;
+    }
+    return cur;
+}
+
+uint32_t FindNextWordBoundary(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr) {
+        return 0u;
+    }
+    uint32_t pos = SnapUtf8ToClusterBoundary(utf8, byteOffset, false);
+    if (pos >= len) {
+        return len;
+    }
+    const uint32_t firstEnd = FindNextClusterBoundary(utf8, pos);
+    const WordCharKind firstKind = ClassifyClusterWordKind(StringView(utf8.Data() + pos, firstEnd - pos));
+    if (firstKind == WordCharKind::Newline) {
+        return firstEnd;
+    }
+    // Skip any leading whitespace first, then consume one contiguous class run (Word, Punctuation, or Cjk).
+    while (pos < len) {
+        const uint32_t next = FindNextClusterBoundary(utf8, pos);
+        const WordCharKind k = ClassifyClusterWordKind(StringView(utf8.Data() + pos, next - pos));
+        if (k != WordCharKind::Whitespace) {
+            break;
+        }
+        pos = next;
+    }
+    if (pos >= len) {
+        return len;
+    }
+    const uint32_t runFirstEnd = FindNextClusterBoundary(utf8, pos);
+    const WordCharKind runKind = ClassifyClusterWordKind(StringView(utf8.Data() + pos, runFirstEnd - pos));
+    pos = runFirstEnd;
+    if (runKind == WordCharKind::Newline) {
+        return pos;
+    }
+    while (pos < len) {
+        const uint32_t next = FindNextClusterBoundary(utf8, pos);
+        const WordCharKind k = ClassifyClusterWordKind(StringView(utf8.Data() + pos, next - pos));
+        if (k != runKind) {
+            break;
+        }
+        pos = next;
+    }
+    return pos;
+}
+
+uint32_t FindPrevWordBoundary(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    if (len == 0u || utf8.Data() == nullptr) {
+        return 0u;
+    }
+    uint32_t pos = SnapUtf8ToClusterBoundary(utf8, byteOffset, false);
+    if (pos == 0u) {
+        return 0u;
+    }
+    // Skip trailing whitespace before the caret.
+    while (pos > 0u) {
+        const uint32_t prev = FindPrevClusterBoundary(utf8, pos);
+        const WordCharKind k = ClassifyClusterWordKind(StringView(utf8.Data() + prev, pos - prev));
+        if (k != WordCharKind::Whitespace) {
+            break;
+        }
+        pos = prev;
+    }
+    if (pos == 0u) {
+        return 0u;
+    }
+    const uint32_t runLastStart = FindPrevClusterBoundary(utf8, pos);
+    const WordCharKind runKind = ClassifyClusterWordKind(StringView(utf8.Data() + runLastStart, pos - runLastStart));
+    pos = runLastStart;
+    if (runKind == WordCharKind::Newline) {
+        return pos;
+    }
+    while (pos > 0u) {
+        const uint32_t prev = FindPrevClusterBoundary(utf8, pos);
+        const WordCharKind k = ClassifyClusterWordKind(StringView(utf8.Data() + prev, pos - prev));
+        if (k != runKind) {
+            break;
+        }
+        pos = prev;
+    }
+    return pos;
+}
+
+uint32_t ConvertUtf8ByteToCodepointOffset(StringView utf8, uint32_t byteOffset) noexcept {
+    const uint32_t limit = byteOffset > utf8.Size() ? static_cast<uint32_t>(utf8.Size()) : byteOffset;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    uint32_t pos = 0u;
+    uint32_t count = 0u;
+    while (pos < limit) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, limit, pos);
+        pos += (dec.error == Utf8Error::Ok) ? dec.byteLength : 1u;
+        ++count;
+    }
+    return count;
+}
+
+uint32_t ConvertCodepointToUtf8ByteOffset(StringView utf8, int32_t codepointOffset) noexcept {
+    if (codepointOffset <= 0 || utf8.IsEmpty() || utf8.Data() == nullptr) {
+        return 0u;
+    }
+    const uint32_t len = static_cast<uint32_t>(utf8.Size());
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(utf8.Data());
+    uint32_t pos = 0u;
+    int32_t count = 0;
+    while (pos < len && count < codepointOffset) {
+        const Utf8Decoded dec = DecodeUtf8(bytes, len, pos);
+        pos += (dec.error == Utf8Error::Ok) ? dec.byteLength : 1u;
+        ++count;
+    }
+    return pos;
+}
+
 // ---- NovaRmlFileInterface ----
 
 Result<void> NovaRmlFileInterface::SetFile(StringView path, StringView contentUtf8) noexcept {
@@ -844,6 +1286,7 @@ void UiSystemImpl::InvalidateDocumentElementHandles(ContextSlot& ctx) noexcept {
     ctx.focusedElement = nullptr;
     ctx.focusedElementOwner = nullptr;
     ctx.ime = UiImeState{};
+    ctx.editSession = ContextSlot::TextEditSession{};
 }
 
 void UiSystemImpl::PruneStaleElementHandles(ContextSlot& ctx, const Rml::ElementDocument* closedDoc) noexcept {
@@ -874,6 +1317,7 @@ void UiSystemImpl::PruneStaleElementHandles(ContextSlot& ctx, const Rml::Element
             ctx.focusedElement = nullptr;
             ctx.focusedElementOwner = nullptr;
             ctx.ime = UiImeState{};
+            ctx.editSession = ContextSlot::TextEditSession{};
         }
     }
     if (ctx.primaryDocument != nullptr &&
@@ -1315,6 +1759,7 @@ Result<UiContextHandle> UiSystem::CreateContext(StringView name, int32_t width, 
     ctx.modalBackdropId.Clear();
     ctx.keyCapture.Reset();
     ctx.ime = UiImeState{};
+    ctx.editSession = ContextSlot::TextEditSession{};
     ctx.focusedElement = nullptr;
     ctx.focusedElementOwner = nullptr;
     for (uint32_t i = 0; i < kMaxDataModelsPerContext; ++i) {
@@ -1744,6 +2189,7 @@ void UiSystem::SetLocaleParticipation(UiContextHandle context, bool enabled, boo
         ctx->stepDedupCount = 0;
         if (retire) {
             Unsubscribe(*ctx);
+            m_impl->fontEngine.InvalidateLayoutCache();
             m_impl->renderInterface.NotifyExternalInvalidation(rhi::TextureHandle{},
                                                                UiBridgeTextureInvalidationReason::LocaleChanged);
         }
@@ -1911,6 +2357,7 @@ Result<void> UiSystem::RebindDevice(rhi::IDevice* newDevice) noexcept {
         return atlasRes;
     }
     m_impl->fontEngine.CheckPageVersions();
+    m_impl->fontEngine.InvalidateLayoutCache();
     return Result<void>::Success();
 }
 
@@ -1962,6 +2409,7 @@ Result<void> UiSystem::LoadFontFaceFromMemory(StringView family, Span<const uint
     if (!ok) {
         return Result<void>::Failure(MakeUiError(ErrorCode::InternalError, "Rml::LoadFontFace failed", 3));
     }
+    m_impl->fontEngine.InvalidateLayoutCache();
     for (uint32_t i = 0; i < kMaxContexts; ++i) {
         if (m_impl->contexts[i].alive) {
             m_impl->contexts[i].dirty = true;
@@ -2501,6 +2949,60 @@ bool UiWindowStackBridge::DispatchFocusedKey(UiSystem& ui, UiContextHandle conte
     const Rml::Input::KeyIdentifier rmlKey = TranslateKeyCodeToRml(keyCode);
     if (rmlKey != Rml::Input::KI_UNKNOWN) {
         const int rmlMods = TranslateModifiersToRml(modifiers);
+        const bool altOrMeta = (rmlMods & (Rml::Input::KM_ALT | Rml::Input::KM_META)) != 0;
+        const bool ctrl = (rmlMods & Rml::Input::KM_CTRL) != 0;
+        const bool shift = (rmlMods & Rml::Input::KM_SHIFT) != 0;
+
+        // Route editing & caret navigation keys on editable controls through cluster-aware handlers
+        // so Backspace/Delete/Arrow keys never split UTF-8 codepoints, combining marks, or ZWJ emoji.
+        if (pressed && !altOrMeta && !ctx->ime.composing && ui.WantsTextInput(context)) {
+            if (rmlKey == Rml::Input::KI_BACK) {
+                (void)ui.DeleteTextBackward(context, ctrl);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_DELETE) {
+                (void)ui.DeleteTextForward(context, ctrl);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_LEFT) {
+                (void)ui.MoveTextCaret(context, ctrl ? UiCaretMove::PrevWord : UiCaretMove::PrevCluster, shift);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_RIGHT) {
+                (void)ui.MoveTextCaret(context, ctrl ? UiCaretMove::NextWord : UiCaretMove::NextCluster, shift);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_HOME) {
+                (void)ui.MoveTextCaret(context, ctrl ? UiCaretMove::DocumentStart : UiCaretMove::LineStart, shift);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_END) {
+                (void)ui.MoveTextCaret(context, ctrl ? UiCaretMove::DocumentEnd : UiCaretMove::LineEnd, shift);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_UP) {
+                (void)ui.MoveTextCaret(context, UiCaretMove::LineUp, shift);
+                ctx->dirty = true;
+                return true;
+            }
+            if (rmlKey == Rml::Input::KI_DOWN) {
+                (void)ui.MoveTextCaret(context, UiCaretMove::LineDown, shift);
+                ctx->dirty = true;
+                return true;
+            }
+            if (ctrl && !shift && rmlKey == Rml::Input::KI_A) {
+                (void)ui.SelectAllText(context);
+                ctx->dirty = true;
+                return true;
+            }
+        }
+
         const bool enter = rmlKey == Rml::Input::KI_RETURN || rmlKey == Rml::Input::KI_NUMPADENTER;
         const int shortcuts = Rml::Input::KM_CTRL | Rml::Input::KM_ALT | Rml::Input::KM_META;
         const uint64_t target =
@@ -2768,6 +3270,840 @@ UiImeState UiSystem::GetImeState(UiContextHandle context) const noexcept {
     }
     const ContextSlot* ctx = m_impl->ResolveContextConst(context);
     return ctx != nullptr ? ctx->ime : UiImeState{};
+}
+
+// ---- Cluster-aware text editing, caret movement, selection & paragraph layout APIs (C15) ----
+
+namespace {
+
+[[nodiscard]] bool IsMultiLineEditable(const Rml::Element* el) noexcept {
+    return el != nullptr && el->GetTagName() == "textarea";
+}
+
+[[nodiscard]] bool ReadEditableValue(const Rml::Element* el, AllocatorContext allocator, String& outValue) noexcept {
+    outValue = String(allocator);
+    if (el == nullptr) {
+        return false;
+    }
+    if (const auto* input = rmlui_dynamic_cast<const Rml::ElementFormControlInput*>(el)) {
+        const Rml::String val = input->GetValue();
+        return outValue.TryAssign(StringView(val.c_str(), val.size()));
+    }
+    if (const auto* ta = rmlui_dynamic_cast<const Rml::ElementFormControlTextArea*>(el)) {
+        const Rml::String val = ta->GetValue();
+        return outValue.TryAssign(StringView(val.c_str(), val.size()));
+    }
+    const Rml::String attr = el->GetAttribute<Rml::String>("value", "");
+    return outValue.TryAssign(StringView(attr.c_str(), attr.size()));
+}
+
+[[nodiscard]] int32_t ReadEditableMaxLength(const Rml::Element* el) noexcept {
+    if (el == nullptr) {
+        return -1;
+    }
+    if (const auto* ta = rmlui_dynamic_cast<const Rml::ElementFormControlTextArea*>(el)) {
+        return ta->GetMaxLength();
+    }
+    return el->GetAttribute<int>("maxlength", -1);
+}
+
+void ReadRmlSelectionCp(const ContextSlot& ctx, const Rml::Element* el, int32_t& outStartCp,
+                        int32_t& outEndCp) noexcept {
+    int start = 0;
+    int end = 0;
+    if (ctx.keyboard.input != nullptr) {
+        ctx.keyboard.input->GetSelectionRange(start, end);
+    } else if (const auto* input = rmlui_dynamic_cast<const Rml::ElementFormControlInput*>(el)) {
+        input->GetSelection(&start, &end, nullptr);
+    } else if (const auto* ta = rmlui_dynamic_cast<const Rml::ElementFormControlTextArea*>(el)) {
+        ta->GetSelection(&start, &end, nullptr);
+    }
+    outStartCp = start >= 0 ? start : 0;
+    outEndCp = end >= start ? end : start;
+}
+
+[[nodiscard]] UiTextSelection BuildSelectionSnapshot(uint32_t anchorByte, uint32_t focusByte, uint32_t textLen,
+                                                     bool multiLine) noexcept {
+    UiTextSelection sel{};
+    sel.anchorByte = anchorByte > textLen ? textLen : anchorByte;
+    sel.focusByte = focusByte > textLen ? textLen : focusByte;
+    sel.startByte = sel.anchorByte < sel.focusByte ? sel.anchorByte : sel.focusByte;
+    sel.endByte = sel.anchorByte > sel.focusByte ? sel.anchorByte : sel.focusByte;
+    sel.textLengthBytes = textLen;
+    sel.hasSelection = (sel.startByte != sel.endByte);
+    sel.isMultiLine = multiLine;
+    return sel;
+}
+
+[[nodiscard]] bool SyncEditSessionFromControl(ContextSlot& ctx, Rml::Element& el, AllocatorContext allocator,
+                                              String& outValue) noexcept {
+    if (!ReadEditableValue(&el, allocator, outValue)) {
+        return false;
+    }
+    const StringView view = outValue.View();
+    const uint32_t len = static_cast<uint32_t>(view.Size());
+    const uint64_t hash = len > 0u ? Hash64(view.Data(), len, UINT64_C(0x45444954)) : UINT64_C(0x45444954);
+    int32_t rmlStartCp = 0;
+    int32_t rmlEndCp = 0;
+    ReadRmlSelectionCp(ctx, &el, rmlStartCp, rmlEndCp);
+
+    auto& sess = ctx.editSession;
+    const bool matches = sess.initialized && sess.element == &el && sess.generation == ctx.keyboard.generation &&
+                         sess.syncedTextLen == len && sess.syncedTextHash == hash &&
+                         sess.syncedRmlStart == rmlStartCp && sess.syncedRmlEnd == rmlEndCp;
+    if (!matches) {
+        const uint32_t startByte = SnapUtf8ToClusterBoundary(view, ConvertCodepointToUtf8ByteOffset(view, rmlStartCp), false);
+        const uint32_t endByte = SnapUtf8ToClusterBoundary(view, ConvertCodepointToUtf8ByteOffset(view, rmlEndCp), true);
+        sess.element = &el;
+        sess.generation = ctx.keyboard.generation;
+        sess.syncedTextHash = hash;
+        sess.syncedTextLen = len;
+        sess.syncedRmlStart = rmlStartCp;
+        sess.syncedRmlEnd = rmlEndCp;
+        sess.anchorByte = startByte;
+        sess.focusByte = endByte;
+        sess.preferredCaretX = -1.0f;
+        sess.hasPreferredCaretX = false;
+        sess.initialized = true;
+    } else {
+        sess.anchorByte = SnapUtf8ToClusterBoundary(view, sess.anchorByte, false);
+        sess.focusByte = SnapUtf8ToClusterBoundary(view, sess.focusByte, false);
+    }
+    return true;
+}
+
+void WriteRmlSelectionRange(UiSystemImpl& impl, ContextSlot& ctx, Rml::Element& el, StringView text,
+                            uint32_t anchorByte, uint32_t focusByte, bool preservePreferredX) noexcept {
+    const uint32_t len = static_cast<uint32_t>(text.Size());
+    const uint32_t snappedAnchor = SnapUtf8ToClusterBoundary(text, anchorByte, false);
+    const uint32_t snappedFocus = SnapUtf8ToClusterBoundary(text, focusByte, false);
+    const uint32_t startByte = snappedAnchor < snappedFocus ? snappedAnchor : snappedFocus;
+    const uint32_t endByte = snappedAnchor > snappedFocus ? snappedAnchor : snappedFocus;
+    const int32_t startCp = static_cast<int32_t>(ConvertUtf8ByteToCodepointOffset(text, startByte));
+    const int32_t endCp = static_cast<int32_t>(ConvertUtf8ByteToCodepointOffset(text, endByte));
+
+    impl.systemInterface.RouteKeyboard(&ctx.keyboard.caret);
+    if (ctx.keyboard.input != nullptr) {
+        ctx.keyboard.input->SetSelectionRange(startCp, endCp);
+    } else if (auto* input = rmlui_dynamic_cast<Rml::ElementFormControlInput*>(&el)) {
+        input->SetSelectionRange(startCp, endCp);
+    } else if (auto* ta = rmlui_dynamic_cast<Rml::ElementFormControlTextArea*>(&el)) {
+        ta->SetSelectionRange(startCp, endCp);
+    }
+
+    auto& sess = ctx.editSession;
+    sess.element = &el;
+    sess.generation = ctx.keyboard.generation;
+    sess.syncedTextLen = len;
+    sess.syncedTextHash = len > 0u ? Hash64(text.Data(), len, UINT64_C(0x45444954)) : UINT64_C(0x45444954);
+    sess.syncedRmlStart = startCp;
+    sess.syncedRmlEnd = endCp;
+    sess.anchorByte = snappedAnchor;
+    sess.focusByte = snappedFocus;
+    if (!preservePreferredX) {
+        sess.hasPreferredCaretX = false;
+    }
+    sess.initialized = true;
+    ctx.ime.caretPos = static_cast<int32_t>(snappedFocus);
+    ctx.dirty = true;
+}
+
+[[nodiscard]] bool WriteRmlValueAndCaret(UiSystemImpl& impl, ContextSlot& ctx, Rml::Element& el, StringView newText,
+                                         uint32_t newCaretByte) noexcept {
+    impl.systemInterface.RouteKeyboard(&ctx.keyboard.caret);
+    const Rml::String rmlVal = ToRmlStringSafe(newText);
+    if (auto* input = rmlui_dynamic_cast<Rml::ElementFormControlInput*>(&el)) {
+        input->SetValue(rmlVal);
+    } else if (auto* ta = rmlui_dynamic_cast<Rml::ElementFormControlTextArea*>(&el)) {
+        ta->SetValue(rmlVal);
+    } else {
+        el.SetAttribute("value", rmlVal);
+    }
+    ctx.ime.committedValue.Assign(newText);
+    WriteRmlSelectionRange(impl, ctx, el, newText, newCaretByte, newCaretByte, false);
+    return true;
+}
+
+[[nodiscard]] UiTextLayoutRequest BuildLayoutRequestForElement(const ContextSlot& ctx, Rml::Element& el) noexcept {
+    UiTextLayoutRequest req{};
+    req.scale = ctx.dpr > 0.0f ? ctx.dpr : 1.0f;
+    const float fontSize = el.GetComputedValues().font_size();
+    req.pixelSize = fontSize > 0.0f ? RoundToInt32(fontSize) : 20;
+    const Rml::Property* famProp = el.GetProperty(Rml::PropertyId::FontFamily);
+    if (famProp != nullptr && famProp->unit == Rml::Unit::STRING) {
+        const Rml::String& famStr = famProp->Get<Rml::String>();
+        req.family = StringView(famStr.c_str(), famStr.size());
+    }
+    const Rml::Style::Direction dir = el.GetComputedValues().direction();
+    if (dir == Rml::Style::Direction::Rtl) {
+        req.direction = UiTextDirection::Rtl;
+    } else if (dir == Rml::Style::Direction::Ltr) {
+        req.direction = UiTextDirection::Ltr;
+    } else {
+        req.direction = UiTextDirection::Auto;
+    }
+    if (IsMultiLineEditable(&el)) {
+        const Rml::Vector2f contentSize = el.GetBox().GetSize(Rml::BoxArea::Content);
+        if (contentSize.x > 0.0f) {
+            req.maxWidthPx = contentSize.x;
+        }
+    }
+    return req;
+}
+
+} // namespace
+
+uint32_t UiSystem::SnapToGraphemeBoundary(StringView utf8, uint32_t byteOffset, bool snapForward) noexcept {
+    return SnapUtf8ToClusterBoundary(utf8, byteOffset, snapForward);
+}
+
+uint32_t UiSystem::NextGraphemeCluster(StringView utf8, uint32_t byteOffset) noexcept {
+    return FindNextClusterBoundary(utf8, byteOffset);
+}
+
+uint32_t UiSystem::PrevGraphemeCluster(StringView utf8, uint32_t byteOffset) noexcept {
+    return FindPrevClusterBoundary(utf8, byteOffset);
+}
+
+Result<UiTextSelection> UiSystem::GetTextSelection(UiContextHandle context) const noexcept {
+    if (!IsInitialized()) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    const ContextSlot* ctx = m_impl->ResolveContextConst(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!ReadEditableValue(editable, m_impl->allocator, text)) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text read OOM", 3));
+    }
+    const StringView view = text.View();
+    const uint32_t len = static_cast<uint32_t>(view.Size());
+    const uint64_t hash = len > 0u ? Hash64(view.Data(), len, UINT64_C(0x45444954)) : UINT64_C(0x45444954);
+    int32_t rmlStartCp = 0;
+    int32_t rmlEndCp = 0;
+    ReadRmlSelectionCp(*ctx, editable, rmlStartCp, rmlEndCp);
+
+    const auto& sess = ctx->editSession;
+    const bool matches = sess.initialized && sess.element == editable && sess.generation == ctx->keyboard.generation &&
+                         sess.syncedTextLen == len && sess.syncedTextHash == hash &&
+                         sess.syncedRmlStart == rmlStartCp && sess.syncedRmlEnd == rmlEndCp;
+    const uint32_t anchorByte =
+        matches ? SnapUtf8ToClusterBoundary(view, sess.anchorByte, false)
+                : SnapUtf8ToClusterBoundary(view, ConvertCodepointToUtf8ByteOffset(view, rmlStartCp), false);
+    const uint32_t focusByte =
+        matches ? SnapUtf8ToClusterBoundary(view, sess.focusByte, false)
+                : SnapUtf8ToClusterBoundary(view, ConvertCodepointToUtf8ByteOffset(view, rmlEndCp), true);
+    return Result<UiTextSelection>::Success(
+        BuildSelectionSnapshot(anchorByte, focusByte, len, IsMultiLineEditable(editable)));
+}
+
+Result<UiTextSelection> UiSystem::SetTextSelection(UiContextHandle context, uint32_t anchorByte,
+                                                   uint32_t focusByte) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
+    }
+    WriteRmlSelectionRange(*m_impl, *ctx, *editable, text.View(), anchorByte, focusByte, false);
+    return Result<UiTextSelection>::Success(BuildSelectionSnapshot(
+        ctx->editSession.anchorByte, ctx->editSession.focusByte, static_cast<uint32_t>(text.Size()),
+        IsMultiLineEditable(editable)));
+}
+
+Result<UiTextSelection> UiSystem::SelectAllText(UiContextHandle context) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
+    }
+    const uint32_t len = static_cast<uint32_t>(text.Size());
+    WriteRmlSelectionRange(*m_impl, *ctx, *editable, text.View(), 0u, len, false);
+    return Result<UiTextSelection>::Success(BuildSelectionSnapshot(0u, len, len, IsMultiLineEditable(editable)));
+}
+
+Result<UiTextSelection> UiSystem::MoveTextCaret(UiContextHandle context, UiCaretMove move,
+                                                bool extendSelection) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
+    }
+    const StringView view = text.View();
+    const uint32_t len = static_cast<uint32_t>(view.Size());
+    const bool multiLine = IsMultiLineEditable(editable);
+    const uint32_t curAnchor = ctx->editSession.anchorByte;
+    const uint32_t curFocus = ctx->editSession.focusByte;
+    const uint32_t selStart = curAnchor < curFocus ? curAnchor : curFocus;
+    const uint32_t selEnd = curAnchor > curFocus ? curAnchor : curFocus;
+    const bool hasSel = (selStart != selEnd);
+
+    uint32_t nextFocus = curFocus;
+    bool keepPreferredX = false;
+
+    switch (move) {
+        case UiCaretMove::PrevCluster:
+            nextFocus = (!extendSelection && hasSel) ? selStart : FindPrevClusterBoundary(view, curFocus);
+            break;
+        case UiCaretMove::NextCluster:
+            nextFocus = (!extendSelection && hasSel) ? selEnd : FindNextClusterBoundary(view, curFocus);
+            break;
+        case UiCaretMove::PrevWord:
+            nextFocus = FindPrevWordBoundary(view, curFocus);
+            break;
+        case UiCaretMove::NextWord:
+            nextFocus = FindNextWordBoundary(view, curFocus);
+            break;
+        case UiCaretMove::LineStart:
+            nextFocus = multiLine ? FindLineStartOffset(view, curFocus) : 0u;
+            break;
+        case UiCaretMove::LineEnd:
+            nextFocus = multiLine ? FindLineEndOffset(view, curFocus) : len;
+            break;
+        case UiCaretMove::DocumentStart:
+            nextFocus = 0u;
+            break;
+        case UiCaretMove::DocumentEnd:
+            nextFocus = len;
+            break;
+        case UiCaretMove::LineUp:
+        case UiCaretMove::LineDown: {
+            const int32_t lineDelta = (move == UiCaretMove::LineUp) ? -1 : 1;
+            if (!multiLine) {
+                nextFocus = (lineDelta < 0) ? 0u : len;
+                break;
+            }
+            UiTextParagraphLayout layout{};
+            const UiTextLayoutRequest req = BuildLayoutRequestForElement(*ctx, *editable);
+            const Result<void> layoutRes = QueryParagraphLayout(view, req, m_impl->allocator, layout);
+            if (layoutRes.IsOk() && layout.lineCount > 0u) {
+                const Result<UiCaretGeometry> caretRes = QueryLayoutCaret(layout, curFocus);
+                if (caretRes.IsOk()) {
+                    const UiCaretGeometry& curCaret = caretRes.Value();
+                    if (!ctx->editSession.hasPreferredCaretX) {
+                        ctx->editSession.preferredCaretX = curCaret.x;
+                        ctx->editSession.hasPreferredCaretX = true;
+                    }
+                    const float targetX = ctx->editSession.preferredCaretX;
+                    if (lineDelta < 0) {
+                        if (curCaret.lineIndex == 0u) {
+                            nextFocus = 0u;
+                        } else {
+                            const float targetY =
+                                (static_cast<float>(curCaret.lineIndex - 1u) + 0.5f) * layout.lineHeightPx;
+                            const Result<uint32_t> hit = HitTestLayoutPoint(layout, targetX, targetY);
+                            nextFocus = hit.IsOk() ? hit.Value() : 0u;
+                        }
+                    } else {
+                        if (curCaret.lineIndex + 1u >= layout.lineCount) {
+                            nextFocus = len;
+                        } else {
+                            const float targetY =
+                                (static_cast<float>(curCaret.lineIndex + 1u) + 0.5f) * layout.lineHeightPx;
+                            const Result<uint32_t> hit = HitTestLayoutPoint(layout, targetX, targetY);
+                            nextFocus = hit.IsOk() ? hit.Value() : len;
+                        }
+                    }
+                    keepPreferredX = true;
+                    break;
+                }
+            }
+            // Fallback if layout could not be queried: jump to start/end of adjacent hard line.
+            if (lineDelta < 0) {
+                const uint32_t ls = FindLineStartOffset(view, curFocus);
+                nextFocus = ls > 0u ? FindLineStartOffset(view, FindPrevClusterBoundary(view, ls)) : 0u;
+            } else {
+                const uint32_t le = FindLineEndOffset(view, curFocus);
+                nextFocus = le < len ? FindNextClusterBoundary(view, le) : len;
+            }
+            break;
+        }
+    }
+
+    const uint32_t nextAnchor = extendSelection ? curAnchor : nextFocus;
+    WriteRmlSelectionRange(*m_impl, *ctx, *editable, view, nextAnchor, nextFocus, keepPreferredX);
+    return Result<UiTextSelection>::Success(
+        BuildSelectionSnapshot(ctx->editSession.anchorByte, ctx->editSession.focusByte, len, multiLine));
+}
+
+Result<bool> UiSystem::DeleteTextSelection(UiContextHandle context) noexcept {
+    if (!IsInitialized()) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
+    }
+    const StringView view = text.View();
+    const uint32_t startByte =
+        ctx->editSession.anchorByte < ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    const uint32_t endByte =
+        ctx->editSession.anchorByte > ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    if (startByte >= endByte) {
+        return Result<bool>::Success(false);
+    }
+    String updated(m_impl->allocator);
+    if (!updated.Reserve(view.Size() - (endByte - startByte) + 1u) ||
+        !updated.TryAppend(StringView(view.Data(), startByte)) ||
+        !updated.TryAppend(StringView(view.Data() + endByte, view.Size() - endByte))) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "delete selection OOM", 4));
+    }
+    (void)WriteRmlValueAndCaret(*m_impl, *ctx, *editable, updated.View(), startByte);
+    return Result<bool>::Success(true);
+}
+
+Result<UiTextSelection> UiSystem::ReplaceTextSelection(UiContextHandle context, StringView replacementUtf8) noexcept {
+    if (!IsInitialized()) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    if (replacementUtf8.ContainsEmbeddedNul() || !replacementUtf8.CheckUtf8().IsValid()) {
+        return Result<UiTextSelection>::Failure(
+            MakeUiError(ErrorCode::InvalidArgument, "invalid UTF-8 replacement text", 2));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 3));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 4));
+    }
+    const bool multiLine = IsMultiLineEditable(editable);
+    // Sanitize replacement for single-line inputs (strip CR/LF) while keeping valid clusters.
+    String sanitized(m_impl->allocator);
+    if (!sanitized.Reserve(replacementUtf8.Size() + 1u)) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "replacement sanitize OOM", 5));
+    }
+    if (multiLine) {
+        if (!sanitized.TryAssign(replacementUtf8)) {
+            return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "replacement copy OOM", 6));
+        }
+    } else {
+        for (size_t i = 0u; i < replacementUtf8.Size(); ++i) {
+            const char c = replacementUtf8.Data()[i];
+            if (c != '\r' && c != '\n') {
+                if (!sanitized.TryAppend(StringView(&c, 1u))) {
+                    return Result<UiTextSelection>::Failure(
+                        MakeUiError(ErrorCode::OutOfMemory, "replacement append OOM", 7));
+                }
+            }
+        }
+    }
+
+    const StringView view = text.View();
+    const uint32_t startByte =
+        ctx->editSession.anchorByte < ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    const uint32_t endByte =
+        ctx->editSession.anchorByte > ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+
+    // Respect maxlength on the control without ever splitting a grapheme cluster.
+    StringView insertView = sanitized.View();
+    const int32_t maxLenCp = ReadEditableMaxLength(editable);
+    if (maxLenCp >= 0) {
+        const uint32_t remainingCp =
+            ConvertUtf8ByteToCodepointOffset(StringView(view.Data(), startByte), startByte) +
+            ConvertUtf8ByteToCodepointOffset(StringView(view.Data() + endByte, view.Size() - endByte),
+                                             static_cast<uint32_t>(view.Size() - endByte));
+        const uint32_t allowedInsertCp =
+            static_cast<uint32_t>(maxLenCp) > remainingCp ? (static_cast<uint32_t>(maxLenCp) - remainingCp) : 0u;
+        uint32_t acceptedBytes = 0u;
+        uint32_t accumCp = 0u;
+        while (acceptedBytes < insertView.Size()) {
+            const uint32_t nextCluster = FindNextClusterBoundary(insertView, acceptedBytes);
+            const uint32_t clusterCp = ConvertUtf8ByteToCodepointOffset(
+                StringView(insertView.Data() + acceptedBytes, nextCluster - acceptedBytes),
+                nextCluster - acceptedBytes);
+            if (accumCp + clusterCp > allowedInsertCp) {
+                break;
+            }
+            accumCp += clusterCp;
+            acceptedBytes = nextCluster;
+        }
+        insertView = StringView(insertView.Data(), acceptedBytes);
+    }
+
+    String updated(m_impl->allocator);
+    const size_t newCap = view.Size() - (endByte - startByte) + insertView.Size() + 1u;
+    if (!updated.Reserve(newCap) || !updated.TryAppend(StringView(view.Data(), startByte)) ||
+        !updated.TryAppend(insertView) ||
+        !updated.TryAppend(StringView(view.Data() + endByte, view.Size() - endByte))) {
+        return Result<UiTextSelection>::Failure(MakeUiError(ErrorCode::OutOfMemory, "replace selection OOM", 8));
+    }
+    const uint32_t newCaret = startByte + static_cast<uint32_t>(insertView.Size());
+    (void)WriteRmlValueAndCaret(*m_impl, *ctx, *editable, updated.View(), newCaret);
+    return Result<UiTextSelection>::Success(
+        BuildSelectionSnapshot(newCaret, newCaret, static_cast<uint32_t>(updated.Size()), multiLine));
+}
+
+Result<bool> UiSystem::DeleteTextBackward(UiContextHandle context, bool byWord) noexcept {
+    if (!IsInitialized()) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
+    }
+    const StringView view = text.View();
+    uint32_t startByte =
+        ctx->editSession.anchorByte < ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    uint32_t endByte =
+        ctx->editSession.anchorByte > ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    if (startByte == endByte) {
+        if (startByte == 0u) {
+            return Result<bool>::Success(false);
+        }
+        startByte = byWord ? FindPrevWordBoundary(view, startByte) : FindPrevClusterBoundary(view, startByte);
+    }
+    if (startByte >= endByte) {
+        return Result<bool>::Success(false);
+    }
+    String updated(m_impl->allocator);
+    if (!updated.Reserve(view.Size() - (endByte - startByte) + 1u) ||
+        !updated.TryAppend(StringView(view.Data(), startByte)) ||
+        !updated.TryAppend(StringView(view.Data() + endByte, view.Size() - endByte))) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "delete backward OOM", 4));
+    }
+    (void)WriteRmlValueAndCaret(*m_impl, *ctx, *editable, updated.View(), startByte);
+    return Result<bool>::Success(true);
+}
+
+Result<bool> UiSystem::DeleteTextForward(UiContextHandle context, bool byWord) noexcept {
+    if (!IsInitialized()) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    ContextSlot* ctx = m_impl->ResolveContext(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!SyncEditSessionFromControl(*ctx, *editable, m_impl->allocator, text)) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text sync OOM", 3));
+    }
+    const StringView view = text.View();
+    uint32_t startByte =
+        ctx->editSession.anchorByte < ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    uint32_t endByte =
+        ctx->editSession.anchorByte > ctx->editSession.focusByte ? ctx->editSession.anchorByte : ctx->editSession.focusByte;
+    if (startByte == endByte) {
+        if (endByte >= view.Size()) {
+            return Result<bool>::Success(false);
+        }
+        endByte = byWord ? FindNextWordBoundary(view, endByte) : FindNextClusterBoundary(view, endByte);
+    }
+    if (startByte >= endByte) {
+        return Result<bool>::Success(false);
+    }
+    String updated(m_impl->allocator);
+    if (!updated.Reserve(view.Size() - (endByte - startByte) + 1u) ||
+        !updated.TryAppend(StringView(view.Data(), startByte)) ||
+        !updated.TryAppend(StringView(view.Data() + endByte, view.Size() - endByte))) {
+        return Result<bool>::Failure(MakeUiError(ErrorCode::OutOfMemory, "delete forward OOM", 4));
+    }
+    (void)WriteRmlValueAndCaret(*m_impl, *ctx, *editable, updated.View(), startByte);
+    return Result<bool>::Success(true);
+}
+
+Result<uint32_t> UiSystem::GetEditableText(UiContextHandle context, Span<char> outUtf8,
+                                           uint32_t* outRequiredBytes) const noexcept {
+    if (outRequiredBytes != nullptr) {
+        *outRequiredBytes = 0u;
+    }
+    if (!IsInitialized()) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    const ContextSlot* ctx = m_impl->ResolveContextConst(context);
+    Rml::Element* editable = EditableFocus(ctx);
+    if (ctx == nullptr || editable == nullptr) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidState, "no focused editable control", 2));
+    }
+    String text(m_impl->allocator);
+    if (!ReadEditableValue(editable, m_impl->allocator, text)) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::OutOfMemory, "editable text read OOM", 3));
+    }
+    const uint32_t required = static_cast<uint32_t>(text.Size());
+    if (outRequiredBytes != nullptr) {
+        *outRequiredBytes = required;
+    }
+    if (required > outUtf8.Size()) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::BufferTooSmall, "editable text buffer too small", required));
+    }
+    if (required > 0u) {
+        memcpy(outUtf8.Data(), text.Data(), required);
+    }
+    if (outUtf8.Size() > required) {
+        outUtf8.Data()[required] = '\0';
+    }
+    return Result<uint32_t>::Success(required);
+}
+
+Result<void> UiSystem::QueryParagraphLayout(StringView utf8, const UiTextLayoutRequest& request,
+                                            AllocatorContext allocator,
+                                            UiTextParagraphLayout& outLayout) noexcept {
+    if (!IsInitialized()) {
+        return Result<void>::Failure(MakeUiError(ErrorCode::InvalidState, "UiSystem not initialized", 1));
+    }
+    SyncWebFontLayout(*m_impl);
+    m_impl->fontEngine.CheckPageVersions();
+    return m_impl->fontEngine.QueryParagraphLayout(utf8, request, allocator, outLayout);
+}
+
+Result<UiCaretGeometry> UiSystem::QueryLayoutCaret(const UiTextParagraphLayout& layout,
+                                                   uint32_t byteOffset) const noexcept {
+    if (layout.lineCount == 0u || !(layout.lineHeightPx > 0.0f)) {
+        return Result<UiCaretGeometry>::Failure(MakeUiError(ErrorCode::InvalidArgument, "empty or uninitialized layout", 1));
+    }
+    const uint32_t clamped = byteOffset > layout.textLengthBytes ? layout.textLengthBytes : byteOffset;
+    const bool baseRtl = (layout.resolvedDirection == UiTextDirection::Rtl);
+
+    UiCaretGeometry out{};
+    out.byteOffset = clamped;
+    out.lineIndex = 0u;
+    out.x = 0.0f;
+    out.y = 0.0f;
+    out.height = layout.lineHeightPx;
+    out.isRtl = baseRtl;
+
+    const size_t n = layout.clusters.Size();
+    if (n == 0u) {
+        return Result<UiCaretGeometry>::Success(out);
+    }
+
+    for (size_t i = 0u; i < n; ++i) {
+        const UiTextClusterInfo& c = layout.clusters.Data()[i];
+        if (clamped >= c.logicalStartByte && clamped < c.logicalEndByte) {
+            // Snap to start of cluster (never split mid-cluster).
+            out.byteOffset = c.logicalStartByte;
+            out.lineIndex = c.lineIndex;
+            out.x = c.leadingX;
+            out.y = c.y;
+            out.height = c.height;
+            out.isRtl = c.isRtl;
+            return Result<UiCaretGeometry>::Success(out);
+        }
+    }
+
+    // Offset is at end of text (clamped == layout.textLengthBytes).
+    const UiTextClusterInfo& last = layout.clusters.Data()[n - 1u];
+    out.byteOffset = last.logicalEndByte;
+    if (last.isLineBreak) {
+        out.lineIndex = last.lineIndex + 1u;
+        out.x = 0.0f;
+        out.y = static_cast<float>(out.lineIndex) * layout.lineHeightPx;
+        out.height = layout.lineHeightPx;
+        out.isRtl = baseRtl;
+    } else {
+        out.lineIndex = last.lineIndex;
+        out.x = last.trailingX;
+        out.y = last.y;
+        out.height = last.height;
+        out.isRtl = last.isRtl;
+    }
+    return Result<UiCaretGeometry>::Success(out);
+}
+
+Result<uint32_t> UiSystem::HitTestLayoutPoint(const UiTextParagraphLayout& layout, float x,
+                                              float y) const noexcept {
+    if (layout.lineCount == 0u || !(layout.lineHeightPx > 0.0f) || !std::isfinite(x) || !std::isfinite(y)) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidArgument, "invalid layout or hit-test point", 1));
+    }
+    if (layout.clusters.IsEmpty()) {
+        return Result<uint32_t>::Success(0u);
+    }
+
+    uint32_t targetLine = 0u;
+    if (y > 0.0f) {
+        const int32_t computed = static_cast<int32_t>(floorf(y / layout.lineHeightPx));
+        if (computed >= static_cast<int32_t>(layout.lineCount)) {
+            targetLine = layout.lineCount - 1u;
+        } else if (computed > 0) {
+            targetLine = static_cast<uint32_t>(computed);
+        }
+    }
+
+    const size_t n = layout.clusters.Size();
+    const UiTextClusterInfo* leftmost = nullptr;
+    const UiTextClusterInfo* rightmost = nullptr;
+    const UiTextClusterInfo* lineBreak = nullptr;
+    for (size_t i = 0u; i < n; ++i) {
+        const UiTextClusterInfo& c = layout.clusters.Data()[i];
+        if (c.lineIndex != targetLine) {
+            continue;
+        }
+        if (c.isLineBreak) {
+            lineBreak = &c;
+            continue;
+        }
+        if (x >= c.minX && x <= c.maxX) {
+            const float mid = 0.5f * (c.minX + c.maxX);
+            if (!c.isRtl) {
+                return Result<uint32_t>::Success(x < mid ? c.logicalStartByte : c.logicalEndByte);
+            }
+            return Result<uint32_t>::Success(x > mid ? c.logicalStartByte : c.logicalEndByte);
+        }
+        if (leftmost == nullptr || c.minX < leftmost->minX) {
+            leftmost = &c;
+        }
+        if (rightmost == nullptr || c.maxX > rightmost->maxX) {
+            rightmost = &c;
+        }
+    }
+
+    if (leftmost == nullptr) {
+        // Empty line (either an empty line ending with a break, or trailing empty line after final \n).
+        if (lineBreak != nullptr) {
+            return Result<uint32_t>::Success(lineBreak->logicalStartByte);
+        }
+        return Result<uint32_t>::Success(layout.textLengthBytes);
+    }
+    if (x < leftmost->minX) {
+        return Result<uint32_t>::Success(leftmost->isRtl ? leftmost->logicalEndByte : leftmost->logicalStartByte);
+    }
+    return Result<uint32_t>::Success(rightmost->isRtl ? rightmost->logicalStartByte : rightmost->logicalEndByte);
+}
+
+Result<uint32_t> UiSystem::QueryLayoutSelectionRects(const UiTextParagraphLayout& layout, uint32_t startByte,
+                                                     uint32_t endByte, Span<UiRectF> outRects) const noexcept {
+    if (layout.lineCount == 0u || !(layout.lineHeightPx > 0.0f)) {
+        return Result<uint32_t>::Failure(MakeUiError(ErrorCode::InvalidArgument, "empty or uninitialized layout", 1));
+    }
+    uint32_t lo = startByte < endByte ? startByte : endByte;
+    uint32_t hi = startByte > endByte ? startByte : endByte;
+    if (lo > layout.textLengthBytes) {
+        lo = layout.textLengthBytes;
+    }
+    if (hi > layout.textLengthBytes) {
+        hi = layout.textLengthBytes;
+    }
+    if (lo >= hi || layout.clusters.IsEmpty()) {
+        return Result<uint32_t>::Success(0u);
+    }
+
+    const size_t n = layout.clusters.Size();
+    uint32_t totalRects = 0u;
+    for (uint32_t line = 0u; line < layout.lineCount; ++line) {
+        // Gather selected clusters on this line and iterate in ascending visualOrder
+        // so contiguous visual spans merge while bidi-disjoint spans stay separate.
+        uint32_t lineSelectedCount = 0u;
+        uint32_t maxVisualOrder = 0u;
+        for (size_t i = 0u; i < n; ++i) {
+            const UiTextClusterInfo& c = layout.clusters.Data()[i];
+            if (c.lineIndex != line || c.isLineBreak) {
+                continue;
+            }
+            if (c.logicalEndByte > lo && c.logicalStartByte < hi) {
+                ++lineSelectedCount;
+                if (c.visualOrder > maxVisualOrder) {
+                    maxVisualOrder = c.visualOrder;
+                }
+            }
+        }
+        if (lineSelectedCount == 0u) {
+            continue;
+        }
+        bool openRect = false;
+        UiRectF current{};
+        uint32_t lastVisualOrder = 0u;
+        for (uint32_t v = 0u; v <= maxVisualOrder; ++v) {
+            for (size_t i = 0u; i < n; ++i) {
+                const UiTextClusterInfo& c = layout.clusters.Data()[i];
+                if (c.lineIndex != line || c.isLineBreak || c.visualOrder != v) {
+                    continue;
+                }
+                const bool selected = (c.logicalEndByte > lo && c.logicalStartByte < hi);
+                if (!selected) {
+                    if (openRect) {
+                        if (totalRects < outRects.Size()) {
+                            outRects.Data()[totalRects] = current;
+                        }
+                        ++totalRects;
+                        openRect = false;
+                    }
+                    continue;
+                }
+                const float w = c.maxX - c.minX;
+                if (!openRect) {
+                    current = UiRectF{c.minX, c.y, w, c.height};
+                    openRect = true;
+                    lastVisualOrder = v;
+                } else if (v == lastVisualOrder + 1u && fabsf((current.x + current.width) - c.minX) <= 0.5f) {
+                    current.width = c.maxX - current.x;
+                    lastVisualOrder = v;
+                } else {
+                    if (totalRects < outRects.Size()) {
+                        outRects.Data()[totalRects] = current;
+                    }
+                    ++totalRects;
+                    current = UiRectF{c.minX, c.y, w, c.height};
+                    lastVisualOrder = v;
+                }
+            }
+        }
+        if (openRect) {
+            if (totalRects < outRects.Size()) {
+                outRects.Data()[totalRects] = current;
+            }
+            ++totalRects;
+        }
+    }
+    return Result<uint32_t>::Success(totalRects);
+}
+
+uint64_t UiSystem::GetTextLayoutEpoch() const noexcept {
+    return IsInitialized() ? m_impl->fontEngine.LayoutEpoch() : 0u;
+}
+
+bool UiSystem::IsParagraphLayoutCurrent(const UiTextParagraphLayout& layout) const noexcept {
+    return IsInitialized() && layout.layoutEpoch != 0u && layout.layoutEpoch == m_impl->fontEngine.LayoutEpoch();
+}
+
+void UiSystem::InvalidateTextLayoutCache() noexcept {
+    if (!IsInitialized()) {
+        return;
+    }
+    // Invalidate cached text-run layouts cleanly while preserving IME composition & input focus.
+    m_impl->fontEngine.InvalidateLayoutCache();
+}
+
+UiWebCanvasTextCapabilities UiSystem::GetWebCanvasTextCapabilities() const noexcept {
+    UiWebCanvasTextCapabilities caps{};
+    QueryWebCanvasTextMetricsCaps(caps.hostAvailable, caps.hasGetIndexFromOffset, caps.hasGetTextClusters,
+                                  caps.hasGetSelectionRects);
+    caps.certifiedShaping = false;
+    return caps;
 }
 
 UiRenderStats UiSystem::GetRenderStats() const noexcept {
