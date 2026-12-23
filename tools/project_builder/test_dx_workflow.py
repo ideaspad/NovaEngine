@@ -15,6 +15,14 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import nova_build
+from nova_builder.dev_watch import (
+    DevWatchSession,
+    analyze_schema2_effect_python,
+    capture_project_snapshot,
+    diff_snapshots,
+    run_dev_watch,
+    run_vfx_preflight,
+)
 from nova_builder.doctor import format_doctor_report, run_doctor
 from nova_builder.manifest import validate_manifest
 from nova_builder.pipeline import PipelineError, format_check_report, run_export_pipeline, run_project_check
@@ -492,6 +500,589 @@ class RuntimeAndUiConfigSchemaTests(unittest.TestCase):
                 )
             self.assertEqual(err.exception.stage, "01_validate_config")
             self.assertEqual(err.exception.code, "invalid_worker_threads")
+
+
+class UnifiedSdkCliTests(unittest.TestCase):
+    def test_sdk_pack_verify_and_upgrade_check_via_nova_build_cli(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-sdk-") as tmp:
+            root = Path(tmp)
+            sdk_out = root / "nova_sdk_0_1_0"
+            proj_dir = root / "consumer_game"
+            scaffold_project(proj_dir, game_id="sdk_consumer", template="minimal")
+
+            # 1. `nova_build.py sdk pack`
+            rc_pack, out_pack, err_pack = _run_cli([
+                "sdk", "pack",
+                "--out", str(sdk_out),
+                "--sdk-version", "0.1.0",
+                "--channel", "stable",
+            ])
+            self.assertEqual(rc_pack, 0, err_pack)
+            pack_res = json.loads(out_pack)
+            self.assertTrue(pack_res["ok"])
+            self.assertEqual(pack_res["sdkVersion"], "0.1.0")
+            manifest_path = Path(pack_res["manifestPath"])
+            self.assertTrue(manifest_path.is_file())
+            # Ensure new dev_watch.py is included in packaged builderTools.
+            sdk_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            builder_paths = {f["path"] for f in sdk_manifest["checksums"]["builderTools"]["files"]}
+            self.assertIn("tools/project_builder/nova_builder/dev_watch.py", builder_paths)
+
+            # 2. `nova_build.py sdk verify`
+            rc_ver, out_ver, err_ver = _run_cli([
+                "sdk", "verify",
+                "--sdk-manifest", str(manifest_path),
+            ])
+            self.assertEqual(rc_ver, 0, err_ver)
+            ver_res = json.loads(out_ver)
+            self.assertTrue(ver_res["ok"], ver_res["errors"])
+            self.assertGreater(ver_res["checkedFiles"], 0)
+
+            # 3. `nova_build.py sdk upgrade-check` -> Compatible (rc=0) & strict-pin MigrationRequired (rc=3)
+            rc_up, out_up, err_up = _run_cli([
+                "sdk", "upgrade-check",
+                "--sdk-manifest", str(manifest_path),
+                "--project", str(proj_dir),
+            ])
+            self.assertEqual(rc_up, 0, err_up)
+            up_res = json.loads(out_up)
+            self.assertEqual(up_res["classification"], "Compatible")
+
+            rc_pin, out_pin, _ = _run_cli([
+                "sdk", "upgrade-check",
+                "--sdk-manifest", str(manifest_path),
+                "--project", str(proj_dir),
+                "--strict-pin",
+            ])
+            self.assertEqual(rc_pin, 3)
+            pin_res = json.loads(out_pin)
+            self.assertEqual(pin_res["classification"], "MigrationRequired")
+            self.assertTrue(any(s["code"] == "unpinned_sdk_version" for s in pin_res["migrationSteps"]))
+
+            # 4. Breaking upgrade detection (retired target) -> rc=2
+            cfg_path = proj_dir / "nova.project.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["target"] = "ohos"
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            rc_brk, out_brk, _ = _run_cli([
+                "sdk", "upgrade-check",
+                "--sdk-manifest", str(manifest_path),
+                "--project", str(proj_dir),
+            ])
+            self.assertEqual(rc_brk, 2)
+            brk_res = json.loads(out_brk)
+            self.assertEqual(brk_res["classification"], "BreakingUpgrade")
+            self.assertTrue(any(b["code"] == "retired_target" for b in brk_res["breakingChanges"]))
+
+            # 5. Tampering a staged SDK file fails `nova_build.py sdk verify` with rc=2
+            staged_tool = sdk_out / "tools" / "project_builder" / "nova_build.py"
+            staged_tool.write_text("# tampered\n", encoding="utf-8")
+            rc_tamper, out_tamper, _ = _run_cli([
+                "sdk", "verify",
+                "--sdk-manifest", str(manifest_path),
+            ])
+            self.assertEqual(rc_tamper, 2)
+            tamper_res = json.loads(out_tamper)
+            self.assertFalse(tamper_res["ok"])
+            self.assertTrue(any("DIGEST_MISMATCH" in e for e in tamper_res["errors"]))
+
+    def test_sdk_pack_refuses_in_tree_destination(self) -> None:
+        in_tree = REPO_ROOT / "tmp_forbidden_sdk_stage"
+        rc, _, err = _run_cli(["sdk", "pack", "--out", str(in_tree)])
+        self.assertEqual(rc, 2)
+        payload = json.loads(err)
+        self.assertEqual(payload["stage"], "sdk")
+        self.assertEqual(payload["code"], "in_tree_destination_forbidden")
+        self.assertFalse(in_tree.exists())
+
+
+class DevWatchIncrementalTests(unittest.TestCase):
+    def _scaffold(self, base: Path) -> Path:
+        proj = base / "watch_game"
+        scaffold_project(proj, game_id="watch_demo", template="starter-2d")
+        return proj
+
+    def test_dev_once_json_and_text_cli(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-dev-") as tmp:
+            proj = self._scaffold(Path(tmp))
+
+            rc, out, err = _run_cli(["dev", "--project", str(proj), "--once", "--json"])
+            self.assertEqual(rc, 0, err)
+            lines = [ln for ln in out.splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            ev = json.loads(lines[0])
+            self.assertEqual(ev["event"], "initial_check")
+            self.assertEqual(ev["cycle"], 1)
+            self.assertTrue(ev["ok"])
+            self.assertFalse(ev["incremental"])
+            self.assertEqual(ev["errorCount"], 0)
+            self.assertGreaterEqual(ev["trackedFiles"], 8)
+            for dom in ("manifest", "paths", "script", "ui", "locales", "vfx"):
+                self.assertTrue(ev["checks"][dom]["ok"])
+
+            # Human-readable --once output
+            rc_txt, out_txt, err_txt = _run_cli(["dev", "--project", str(proj), "--once"])
+            self.assertEqual(rc_txt, 0, err_txt)
+            self.assertIn("initial_check", out_txt)
+            self.assertIn("PASS", out_txt)
+
+            # Invalid --interval fails cleanly with rc=2
+            rc_bad, _, err_bad = _run_cli(["dev", "--project", str(proj), "--interval", "0", "--once"])
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(json.loads(err_bad)["code"], "invalid_interval")
+
+    def test_dev_change_detection_diffing_and_incremental_domain_revalidation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-watch-inc-") as tmp:
+            proj = self._scaffold(Path(tmp))
+
+            # Snapshot diffing sanity check
+            snap_a = capture_project_snapshot(proj)
+            self.assertIn("nova.project.json", snap_a)
+            self.assertIn("scripts/main.das", snap_a)
+            self.assertIn("ui/hud.rcss", snap_a)
+            self.assertIn("locales/en.csv", snap_a)
+            self.assertIn("vfx/spark_burst.effect.json", snap_a)
+            self.assertFalse(diff_snapshots(snap_a, capture_project_snapshot(proj, previous=snap_a)).has_changes)
+
+            session = DevWatchSession(proj)
+            ev1 = session.step()
+            self.assertIsNotNone(ev1)
+            assert ev1 is not None
+            self.assertTrue(ev1["ok"])
+            self.assertEqual(ev1["cycle"], 1)
+
+            # No file edits -> step() returns None
+            self.assertIsNone(session.step())
+
+            # 1. Edit scripts/main.das to break syntax -> ONLY 'script' domain re-validated!
+            das_path = proj / "scripts/main.das"
+            orig_das = das_path.read_text(encoding="utf-8")
+            das_path.write_text('options gen2\n[export]\ndef broken() {\n    let s = "unterminated\n}\n', encoding="utf-8")
+            ev2 = session.step()
+            self.assertIsNotNone(ev2)
+            assert ev2 is not None
+            self.assertEqual(ev2["event"], "change_check")
+            self.assertEqual(ev2["cycle"], 2)
+            self.assertTrue(ev2["incremental"])
+            self.assertEqual(ev2["changes"]["modified"], ["scripts/main.das"])
+            self.assertEqual(ev2["validatedDomains"], ["script"])
+            self.assertEqual(ev2["skippedDomains"], ["manifest", "paths", "ui", "locales", "vfx"])
+            self.assertFalse(ev2["ok"])
+            self.assertFalse(ev2["checks"]["script"]["ok"])
+            self.assertTrue(ev2["checks"]["vfx"]["ok"])
+
+            # Restore script -> incremental pass returns ok=True
+            das_path.write_text(orig_das, encoding="utf-8")
+            ev3 = session.step()
+            assert ev3 is not None
+            self.assertTrue(ev3["ok"])
+            self.assertTrue(ev3["incremental"])
+            self.assertEqual(ev3["validatedDomains"], ["script"])
+
+            # 2. Edit ui/hud.rcss with unbalanced brace -> ONLY 'ui' domain re-validated!
+            rcss_path = proj / "ui/hud.rcss"
+            orig_rcss = rcss_path.read_text(encoding="utf-8")
+            rcss_path.write_text(orig_rcss + "\n#broken_rule {\n    color: #fff;\n", encoding="utf-8")
+            ev4 = session.step()
+            assert ev4 is not None
+            self.assertTrue(ev4["incremental"])
+            self.assertEqual(ev4["validatedDomains"], ["ui"])
+            self.assertFalse(ev4["ok"])
+            self.assertTrue(any(d["code"] == "unbalanced_rcss_braces" for d in ev4["diagnostics"]))
+            rcss_path.write_text(orig_rcss, encoding="utf-8")
+            ev5 = session.step()
+            assert ev5 is not None
+            self.assertTrue(ev5["ok"])
+
+            # 3. Edit locales/en.csv with duplicate key -> ONLY 'locales' domain re-validated!
+            csv_path = proj / "locales/en.csv"
+            orig_csv = csv_path.read_text(encoding="utf-8")
+            csv_path.write_text(orig_csv + "hud.title,Duplicate,,dup\n", encoding="utf-8")
+            ev6 = session.step()
+            assert ev6 is not None
+            self.assertTrue(ev6["incremental"])
+            self.assertEqual(ev6["validatedDomains"], ["locales"])
+            self.assertFalse(ev6["ok"])
+            self.assertTrue(any(d["code"] == "duplicate_locale_key" for d in ev6["diagnostics"]))
+            csv_path.write_text(orig_csv, encoding="utf-8")
+            ev7 = session.step()
+            assert ev7 is not None
+            self.assertTrue(ev7["ok"])
+
+            # 4. Add a cyclic Schema-2 effect in vfx/ -> ONLY 'vfx' domain re-validated!
+            cyclic_path = proj / "vfx/cycle_bad.effect.json"
+            cyclic_eff = {
+                "schema": 2,
+                "assetGuid": "ab00000000000099",
+                "clock": "visual",
+                "stepHz": 60,
+                "mode": "auto",
+                "recovery": "continuous",
+                "emitters": [
+                    {
+                        "emitterId": 10,
+                        "space": "world",
+                        "maxParticles": 8,
+                        "onDeath": {"source": 20, "count": 1},
+                        "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                    {
+                        "emitterId": 20,
+                        "space": "world",
+                        "maxParticles": 8,
+                        "onDeath": {"source": 10, "count": 1},
+                        "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                ],
+            }
+            cyclic_path.write_text(json.dumps(cyclic_eff, indent=2) + "\n", encoding="utf-8")
+            ev8 = session.step()
+            assert ev8 is not None
+            self.assertTrue(ev8["incremental"])
+            self.assertEqual(ev8["changes"]["added"], ["vfx/cycle_bad.effect.json"])
+            self.assertEqual(ev8["validatedDomains"], ["vfx"])
+            self.assertFalse(ev8["ok"])
+            self.assertTrue(any(d["code"] == "dependency_cycle" for d in ev8["diagnostics"]))
+
+            # Remove cyclic effect -> detected in 'removed' and project passes again
+            cyclic_path.unlink()
+            ev9 = session.step()
+            assert ev9 is not None
+            self.assertEqual(ev9["changes"]["removed"], ["vfx/cycle_bad.effect.json"])
+            self.assertTrue(ev9["ok"])
+
+            # 5. Edit nova.project.json -> triggers full validation (incremental=False)
+            cfg_path = proj / "nova.project.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["channel"] = "dev-watch"
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            ev10 = session.step()
+            assert ev10 is not None
+            self.assertFalse(ev10["incremental"])
+            self.assertEqual(ev10["validatedDomains"], ["manifest", "paths", "script", "ui", "locales", "vfx"])
+            self.assertTrue(ev10["ok"])
+
+    def test_dev_watch_loop_ndjson_and_clean_ctrl_c_exit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-watch-loop-") as tmp:
+            proj = self._scaffold(Path(tmp))
+            sleep_calls = 0
+
+            def _fake_sleep(_sec: float) -> None:
+                nonlocal sleep_calls
+                sleep_calls += 1
+                if sleep_calls == 1:
+                    # Trigger a real change between polls.
+                    das = proj / "scripts/main.das"
+                    das.write_text(das.read_text(encoding="utf-8") + "\n// watch touch\n", encoding="utf-8")
+                else:
+                    raise KeyboardInterrupt()
+
+            stdout = io.StringIO()
+            with patch("sys.stdout", stdout):
+                rc = run_dev_watch(proj, interval=0.1, once=False, as_json=True, sleep_fn=_fake_sleep)
+            self.assertEqual(rc, 0)
+            events = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0]["event"], "initial_check")
+            self.assertEqual(events[1]["event"], "change_check")
+            self.assertEqual(events[1]["changes"]["modified"], ["scripts/main.das"])
+            self.assertTrue(events[1]["incremental"])
+
+
+class VfxPreflightCliTests(unittest.TestCase):
+    def _multi_node_effect(self) -> dict:
+        return {
+            "schema": 2,
+            "assetGuid": "ab00000000000042",
+            "clock": "visual",
+            "stepHz": 120,
+            "seed": 1337,
+            "mode": "auto",
+            "recovery": "continuous",
+            "emitters": [
+                # Group 0: 3-node valid cascade (depth 2): 10 -> 20 -> 30
+                {
+                    "emitterId": 10,
+                    "space": "world",
+                    "maxParticles": 32,
+                    "bursts": [{"time": 0.0, "count": 16}],
+                    "lifetime": 0.5,
+                    "size": [10, 10],
+                    "alpha": [[0, 0], [0.2, 1], [1, 0]],
+                    "outputs": [{
+                        "kind": "quad",
+                        "order": 0,
+                        "material": "ab00000000000101",
+                        "texture": "ab00000000000201",
+                    }],
+                },
+                {
+                    "emitterId": 20,
+                    "space": "world",
+                    "maxParticles": 48,
+                    "onDeath": {"source": 10, "count": 2},
+                    "lifetime": 0.4,
+                    "outputs": [{
+                        "kind": "trail",
+                        "order": 1,
+                        "material": "ab00000000000102",
+                        "texture": "ab00000000000202",
+                        "history": {"capacity": 16, "spacing": 2.0, "lifetime": 0.25, "width": 4.0, "keepTail": True},
+                    }],
+                },
+                {
+                    "emitterId": 30,
+                    "space": "world",
+                    "maxParticles": 64,
+                    "onDeath": {"source": 20, "count": 1},
+                    "lifetime": 0.3,
+                    "outputs": [{
+                        "kind": "quad",
+                        "order": 2,
+                        "material": "ab00000000000103",
+                        "texture": "ab00000000000203",
+                    }],
+                },
+                # Group 1: Independent analytic-eligible burst emitter 40
+                {
+                    "emitterId": 40,
+                    "space": "local",
+                    "maxParticles": 20,
+                    "bursts": [{"time": 0.0, "count": 10}],
+                    "lifetime": 0.6,
+                    "outputs": [{
+                        "kind": "quad",
+                        "order": 0,
+                        "material": "ab00000000000104",
+                        "texture": "ab00000000000204",
+                    }],
+                },
+            ],
+        }
+
+    def test_vfx_preflight_valid_multi_node_and_budget_summary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-vfx-ok-") as tmp:
+            proj = Path(tmp) / "vfx_proj"
+            scaffold_project(proj, game_id="vfx_demo", template="minimal")
+            multi_path = proj / "vfx/cascade_burst.effect.json"
+            multi_path.write_text(json.dumps(self._multi_node_effect(), indent=2) + "\n", encoding="utf-8")
+
+            # Also test Schema-1 emitter inclusion
+            s1_path = proj / "vfx/legacy_s1.json"
+            s1_path.write_text(
+                json.dumps({
+                    "schema": 1,
+                    "maxParticles": 24,
+                    "lifetimeMin": 0.2,
+                    "lifetimeMax": 0.8,
+                    "initialSizeMin": [4, 4],
+                    "initialSizeMax": [8, 8],
+                    "textureKey": "particle",
+                }, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            cfg_path = proj / "nova.project.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["vfxJson"] = "vfx/legacy_s1.json"
+            cfg["requiredProjectFiles"].extend(["vfx/cascade_burst.effect.json", "vfx/legacy_s1.json"])
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                rc, out, err = _run_cli(["vfx-preflight", "--project", str(proj), "--json"])
+            self.assertEqual(rc, 0, err)
+            report = json.loads(out)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["analyzer"], "python_fallback")
+            self.assertEqual(report["effectCount"], 3)
+            self.assertEqual(report["passedCount"], 3)
+            self.assertEqual(report["failedCount"], 0)
+
+            by_path = {e["path"]: e for e in report["effects"]}
+            multi = by_path["vfx/cascade_burst.effect.json"]
+            self.assertTrue(multi["ok"])
+            self.assertEqual(multi["emitterCount"], 4)
+            self.assertEqual(multi["groupCount"], 2)
+            self.assertEqual(multi["deathEdgeCount"], 2)
+            self.assertEqual(multi["maxCascadeDepth"], 2)
+            self.assertEqual(multi["totals"]["maxLiveSlots"], 32 + 48 + 64 + 20)
+            self.assertEqual(multi["totals"]["maxHistoryPoints"], 48 * 16)
+            self.assertEqual(multi["totals"]["maxCascadeBirthRequestsPerStep"], 32 * 2 + 48 * 1)
+            self.assertEqual(multi["groups"][0]["semanticCandidates"], ["cpu", "compute"])
+            self.assertEqual(multi["groups"][1]["semanticCandidates"], ["cpu", "analytic", "compute"])
+            self.assertEqual(len(multi["recommendedPathsByTier"]), 4)
+
+            s1 = by_path["vfx/legacy_s1.json"]
+            self.assertTrue(s1["ok"])
+            self.assertEqual(s1["schema"], 1)
+            self.assertEqual(s1["totals"]["maxLiveSlots"], 24)
+
+            # Single-effect CLI targeting + human-readable report
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                rc_one, out_one, err_one = _run_cli([
+                    "vfx-preflight", "--project", str(proj), "--effect", "vfx/cascade_burst.effect.json",
+                ])
+            self.assertEqual(rc_one, 0, err_one)
+            self.assertIn("vfx/cascade_burst.effect.json", out_one)
+            self.assertIn("Result: PASS", out_one)
+
+    def test_vfx_preflight_rejects_cycles_self_ref_and_excess_cascade_depth(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-vfx-bad-") as tmp:
+            proj = Path(tmp) / "vfx_bad"
+            scaffold_project(proj, game_id="vfx_bad_demo", template="minimal")
+
+            # 1. 2-node onDeath cycle (10 -> 20 -> 10)
+            cycle_path = proj / "vfx/cycle.effect.json"
+            cycle_doc = {
+                "schema": 2,
+                "assetGuid": "ab00000000000051",
+                "clock": "visual",
+                "stepHz": 60,
+                "mode": "auto",
+                "recovery": "continuous",
+                "emitters": [
+                    {
+                        "emitterId": 10,
+                        "space": "world",
+                        "maxParticles": 16,
+                        "onDeath": {"source": 20, "count": 1},
+                        "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                    {
+                        "emitterId": 20,
+                        "space": "world",
+                        "maxParticles": 16,
+                        "onDeath": {"source": 10, "count": 1},
+                        "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                ],
+            }
+            cycle_path.write_text(json.dumps(cycle_doc, indent=2) + "\n", encoding="utf-8")
+
+            with patch("nova_builder.dev_watch._resolve_optional_effect_compiler", return_value=None):
+                rc, out, _ = _run_cli([
+                    "vfx-preflight", "--project", str(proj), "--effect", "vfx/cycle.effect.json", "--json",
+                ])
+            self.assertEqual(rc, 1)
+            rep = json.loads(out)
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["failedCount"], 1)
+            errs = rep["effects"][0]["errors"]
+            cyc_errs = [e for e in errs if e["code"] == "dependency_cycle"]
+            self.assertEqual(len(cyc_errs), 1)
+            self.assertEqual(set(cyc_errs[0]["idChain"]), {10, 20})
+
+            # 2. Self-reference rejection
+            self_doc = {
+                "schema": 2,
+                "assetGuid": "ab00000000000052",
+                "clock": "visual",
+                "stepHz": 60,
+                "mode": "auto",
+                "recovery": "continuous",
+                "emitters": [{
+                    "emitterId": 7,
+                    "space": "world",
+                    "maxParticles": 8,
+                    "onDeath": {"source": 7, "count": 1},
+                    "lifetime": 0.5,
+                    "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                }],
+            }
+            self_res = analyze_schema2_effect_python(json.dumps(self_doc).encode("utf-8"), "self.effect.json")
+            self.assertFalse(self_res["ok"])
+            self.assertTrue(any(e["code"] == "self_reference" for e in self_res["errors"]))
+
+            # 3. Cascade depth 3 (exceeds NEF1 max depth 2): 1 -> 2 -> 3 -> 4
+            deep_doc = {
+                "schema": 2,
+                "assetGuid": "ab00000000000053",
+                "clock": "visual",
+                "stepHz": 60,
+                "mode": "auto",
+                "recovery": "continuous",
+                "emitters": [
+                    {
+                        "emitterId": 1, "space": "world", "maxParticles": 8,
+                        "bursts": [{"time": 0, "count": 4}], "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                    {
+                        "emitterId": 2, "space": "world", "maxParticles": 8,
+                        "onDeath": {"source": 1, "count": 1}, "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                    {
+                        "emitterId": 3, "space": "world", "maxParticles": 8,
+                        "onDeath": {"source": 2, "count": 1}, "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                    {
+                        "emitterId": 4, "space": "world", "maxParticles": 8,
+                        "onDeath": {"source": 3, "count": 1}, "lifetime": 0.5,
+                        "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}],
+                    },
+                ],
+            }
+            deep_res = analyze_schema2_effect_python(json.dumps(deep_doc).encode("utf-8"), "deep.effect.json")
+            self.assertFalse(deep_res["ok"])
+            self.assertTrue(any(e["code"] == "cascade_depth_exceeded" for e in deep_res["errors"]))
+
+            # 4. Path traversal on --effect rejected with rc=2
+            rc_trav, _, err_trav = _run_cli([
+                "vfx-preflight", "--project", str(proj), "--effect", "../escape.effect.json", "--json",
+            ])
+            self.assertEqual(rc_trav, 2)
+            self.assertEqual(json.loads(err_trav)["code"], "path_traversal_rejected")
+
+    def test_vfx_preflight_uses_native_nef1_cook_cli_when_available(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nova-dx-vfx-cli-") as tmp:
+            root = Path(tmp)
+            proj = root / "vfx_native"
+            scaffold_project(proj, game_id="vfx_native_demo", template="minimal")
+            fake_cli = root / "nova_vfx_cook_cli"
+            fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            canned_native = {
+                "ok": True,
+                "assetGuid": "ab00000000000010",
+                "sourceSha256": "0" * 64,
+                "stepHz": 120,
+                "mode": "auto",
+                "qualityTier": "high",
+                "emitterCount": 1,
+                "groupCount": 1,
+                "outputCount": 1,
+                "deathEdgeCount": 0,
+                "totals": {
+                    "maxLiveSlots": 16,
+                    "maxHistoryPoints": 0,
+                    "maxParentEventsPerStep": 0,
+                    "maxCascadeBirthRequestsPerStep": 0,
+                },
+                "estimatedPeakMemoryBytes": {"cpu": 1024, "analytic": 512, "compute": 768, "planBody": 400},
+                "groups": [],
+                "recommendedPathsByTier": [],
+                "warnings": [],
+            }
+
+            class _Proc:
+                returncode = 0
+                stdout = json.dumps(canned_native).encode("utf-8")
+                stderr = b""
+
+            with patch("nova_builder.dev_watch.subprocess.run", return_value=_Proc()) as mock_run:
+                rep = run_vfx_preflight(proj, effect_compiler=fake_cli)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["analyzer"], "nef1_cook_cli")
+            self.assertEqual(rep["effects"][0]["analyzer"], "nef1_cook_cli")
+            self.assertEqual(rep["totals"]["maxLiveSlots"], 16)
+            mock_run.assert_called_once()
+            invoked_argv = mock_run.call_args[0][0]
+            self.assertEqual(invoked_argv[1], "preflight")
 
 
 if __name__ == "__main__":

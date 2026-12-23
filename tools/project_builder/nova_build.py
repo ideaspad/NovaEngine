@@ -1,14 +1,17 @@
 """NovaEngine offline project builder CLI (PKG-01..04, EXPORT-01..08, REL-04, C25 DX).
 
 Subcommands:
-  nova_build.py init         <out-dir> --name <game_id> [--template minimal|starter-2d] [--force]
-  nova_build.py doctor       [--json]
-  nova_build.py check        --project <dir> [--json]
-  nova_build.py export       --project <dir> --target <target> --profile <profile> --out <dir>
-  nova_build.py check-script --project <dir> --runner <nova_check_script.js or native executable>
-  nova_build.py validate     --manifest <path>
-  nova_build.py diff-build   --base <manifest1> --new <manifest2>
-  nova_build.py checklist    --manifests <m1> [m2 ...] --out <path>
+  nova_build.py init          <out-dir> --name <game_id> [--template minimal|starter-2d] [--force]
+  nova_build.py doctor        [--json]
+  nova_build.py check         --project <dir> [--json]
+  nova_build.py dev           --project <dir> [--interval 0.5] [--once] [--json]
+  nova_build.py vfx-preflight --project <dir> [--effect <path>] [--json]
+  nova_build.py sdk           pack|verify|upgrade-check ...
+  nova_build.py export        --project <dir> --target <target> --profile <profile> --out <dir>
+  nova_build.py check-script  --project <dir> --runner <nova_check_script.js or native executable>
+  nova_build.py validate      --manifest <path>
+  nova_build.py diff-build    --base <manifest1> --new <manifest2>
+  nova_build.py checklist     --manifests <m1> [m2 ...] --out <path>
 """
 from __future__ import annotations
 
@@ -25,6 +28,12 @@ REPO_ROOT = HERE.parents[1]
 if not sys.path or sys.path[0] != str(HERE):
     sys.path.insert(0, str(HERE))
 
+from nova_builder.dev_watch import (
+    DevWatchError,
+    format_vfx_preflight_report,
+    run_dev_watch,
+    run_vfx_preflight,
+)
 from nova_builder.doctor import format_doctor_report, run_doctor
 from nova_builder.manifest import diff_builds, generate_release_checklist, validate_manifest
 from nova_builder.pipeline import (
@@ -37,6 +46,13 @@ from nova_builder.pipeline import (
 from nova_builder.profiles import FEATURE_PROFILES, PLATFORM_POLICIES
 from nova_builder.scaffold import TEMPLATES as SCAFFOLD_TEMPLATES
 from nova_builder.scaffold import ScaffoldError, format_scaffold_report, scaffold_project
+from nova_builder.sdk_pack import (
+    VALID_SDK_CHANNELS,
+    SdkPackError,
+    check_project_upgrade,
+    pack_sdk,
+    verify_sdk_package,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,6 +85,79 @@ def main(argv: list[str] | None = None) -> int:
         "--effect-compiler", type=Path, default=None,
         help="Optional local nova_vfx_cook_cli for deep Schema-1 emitter validation",
     )
+
+    p_dev = sub.add_parser(
+        "dev",
+        help="Incremental polling project watcher across nova.project.json, scripts/, ui/, locales/, and vfx/",
+    )
+    p_dev.add_argument("--project", type=Path, required=True, help="Directory containing nova.project.json")
+    p_dev.add_argument(
+        "--interval", type=float, default=0.5,
+        help="Polling interval in seconds (default: 0.5)",
+    )
+    p_dev.add_argument("--once", action="store_true", help="Run a single validation pass and exit")
+    p_dev.add_argument("--json", action="store_true", dest="as_json", help="Emit NDJSON structured events")
+    p_dev.add_argument("--runner", type=Path, default=None, help="Optional local nova_check_script runner")
+    p_dev.add_argument(
+        "--effect-compiler", type=Path, default=None,
+        help="Optional local nova_vfx_cook_cli for native VFX preflight",
+    )
+
+    p_vfx = sub.add_parser(
+        "vfx-preflight",
+        help="Run Schema-1/Schema-2 VFX validation and budget preflight across project effects",
+    )
+    p_vfx.add_argument("--project", type=Path, default=None, help="Project directory containing nova.project.json")
+    p_vfx.add_argument(
+        "--effect", type=Path, default=None,
+        help="Optional single VFX effect JSON path (relative to --project or absolute)",
+    )
+    p_vfx.add_argument("--tier", type=int, default=0, choices=(0, 1, 2, 3), help="Quality tier 0=high..3=minimal")
+    p_vfx.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON report")
+    p_vfx.add_argument(
+        "--effect-compiler", type=Path, default=None,
+        help="Optional local nova_vfx_cook_cli (falls back to deterministic pure-Python analyzer when absent)",
+    )
+
+    p_sdk = sub.add_parser(
+        "sdk",
+        help="Formal NovaEngine SDK packaging, integrity verification, and project upgrade compatibility checks",
+    )
+    sdk_sub = p_sdk.add_subparsers(dest="sdk_command", required=True)
+
+    p_sdk_pack = sdk_sub.add_parser("pack", help="Package a reproducible out-of-tree NovaEngine SDK staging directory")
+    p_sdk_pack.add_argument("--out", type=Path, required=True, help="Out-of-tree destination directory")
+    p_sdk_pack.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="NovaEngine repository root")
+    p_sdk_pack.add_argument("--sdk-version", default=None, help="SDK SemVer override (default: CMakeLists.txt VERSION)")
+    p_sdk_pack.add_argument(
+        "--channel", default="stable", choices=VALID_SDK_CHANNELS, help="SDK release channel",
+    )
+    p_sdk_pack.add_argument(
+        "--min-engine-version", default=None, help="Minimum supported engine SemVer (default: sdk-version)",
+    )
+    p_sdk_pack.add_argument("--git-commit", default=None, help="Explicit 40-hex git commit override")
+    p_sdk_pack.add_argument("--signing-key", type=Path, default=None, help="Optional Ed25519 signing key JSON")
+    p_sdk_pack.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+
+    p_sdk_verify = sdk_sub.add_parser("verify", help="Verify sdk_manifest.json integrity and staged file checksums")
+    p_sdk_verify.add_argument("--sdk-manifest", type=Path, required=True, help="Path to staged sdk_manifest.json")
+    p_sdk_verify.add_argument(
+        "--trusted-public-key", action="append", default=None, help="Trusted Ed25519 public key hex",
+    )
+    p_sdk_verify.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
+
+    p_sdk_up = sdk_sub.add_parser(
+        "upgrade-check",
+        help="Compare an external project's nova.project.json against an SDK manifest",
+    )
+    p_sdk_up.add_argument("--sdk-manifest", type=Path, required=True, help="Path to sdk_manifest.json")
+    p_sdk_up.add_argument("--project", type=Path, required=True, help="Project directory or nova.project.json path")
+    p_sdk_up.add_argument(
+        "--strict-pin",
+        action="store_true",
+        help="Require nova.project.json to explicitly pin sdkVersion (else MigrationRequired)",
+    )
+    p_sdk_up.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output (default)")
 
     p_exp = sub.add_parser("export", help="Run 9-stage offline build and atomic publish")
     p_exp.add_argument("--project", type=Path, required=True)
@@ -167,6 +256,60 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(format_check_report(res))
             return 0 if res["ok"] else 1
+        if args.command == "dev":
+            return run_dev_watch(
+                args.project,
+                interval=args.interval,
+                once=args.once,
+                as_json=args.as_json,
+                runner=args.runner,
+                effect_compiler=args.effect_compiler,
+            )
+        if args.command == "vfx-preflight":
+            res = run_vfx_preflight(
+                args.project,
+                effect_path=args.effect,
+                tier=args.tier,
+                effect_compiler=args.effect_compiler,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2, sort_keys=True))
+            else:
+                print(format_vfx_preflight_report(res))
+            return 0 if res["ok"] else 1
+        if args.command == "sdk":
+            if args.sdk_command == "pack":
+                res = pack_sdk(
+                    out_dir=args.out,
+                    repo_root=args.repo_root,
+                    sdk_version=args.sdk_version,
+                    channel=args.channel,
+                    min_supported_engine_version=args.min_engine_version,
+                    git_commit=args.git_commit,
+                    signing_key_path=args.signing_key,
+                )
+                print(json.dumps(res, indent=2, sort_keys=True))
+                return 0
+            if args.sdk_command == "verify":
+                res = verify_sdk_package(
+                    args.sdk_manifest,
+                    trusted_public_keys_hex=args.trusted_public_key,
+                )
+                print(json.dumps(res, indent=2, sort_keys=True))
+                return 0 if res["ok"] else 2
+            if args.sdk_command == "upgrade-check":
+                res = check_project_upgrade(
+                    args.sdk_manifest,
+                    args.project,
+                    strict_pin=args.strict_pin,
+                )
+                print(json.dumps(res, indent=2, sort_keys=True))
+                if res["classification"] == "Compatible":
+                    return 0
+                if res["classification"] == "MigrationRequired":
+                    return 3
+                return 2
+            return 2
         if args.command == "check-script":
             from nova_builder.check_script import check_project_script
 
@@ -233,6 +376,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2, sort_keys=True))
             return 0
         return 1
+    except DevWatchError as exc:
+        err = {"ok": False, "stage": args.command, "code": exc.code, "message": exc.message, "details": exc.details}
+        print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
+        return 2
+    except SdkPackError as exc:
+        err = {"ok": False, "stage": "sdk", "code": exc.code, "message": exc.message, "details": exc.details}
+        print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
+        return 2
     except ScaffoldError as exc:
         err = {"ok": False, "stage": "init", "code": exc.code, "message": exc.message, "details": exc.details}
         print(json.dumps(err, indent=2, sort_keys=True), file=sys.stderr)
