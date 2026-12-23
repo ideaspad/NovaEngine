@@ -184,13 +184,52 @@ struct Sha256State {
     return true;
 }
 
+[[nodiscard]] inline bool CheckedMulU64Local(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0u && b > UINT64_MAX / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] inline bool CheckedAddU64Local(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > UINT64_MAX - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] inline uint64_t SatAddU64(uint64_t a, uint64_t b) noexcept {
+    uint64_t out = 0u;
+    return CheckedAddU64Local(a, b, out) ? out : UINT64_MAX;
+}
+
+[[nodiscard]] inline uint64_t SatMulU64(uint64_t a, uint64_t b) noexcept {
+    uint64_t out = 0u;
+    return CheckedMulU64Local(a, b, out) ? out : UINT64_MAX;
+}
+
+[[nodiscard]] inline uint64_t AlignUpU64Local(uint64_t value, uint64_t align) noexcept {
+    if (align == 0u || (align & (align - 1u)) != 0u) {
+        return value;
+    }
+    const uint64_t mask = align - 1u;
+    if (value > UINT64_MAX - mask) {
+        return UINT64_MAX;
+    }
+    return (value + mask) & ~mask;
+}
+
 Result<Nef1Plan> FailPlan(Nef1Diagnostic* diag, ErrorCode code, Nef1DiagStage stage, uint16_t bodyVersion,
                           uint64_t assetGuid, const char* tableName, uint32_t rowIndex, uint32_t byteOffset,
-                          const char* message, uint32_t emitterId = 0u, uint32_t badValue = 0u) noexcept {
+                          const char* message, uint32_t emitterId = 0u, uint32_t badValue = 0u,
+                          Nef1DiagReason reason = Nef1DiagReason::SemanticMismatch) noexcept {
     if (diag != nullptr) {
         diag->Reset();
         diag->code = code;
         diag->stage = stage;
+        diag->reason = reason;
         diag->bodyVersion = bodyVersion;
         diag->assetGuid = assetGuid;
         diag->emitterId = emitterId;
@@ -268,10 +307,7 @@ struct UnionFind16 {
     if (a.guid != b.guid) {
         return a.guid < b.guid;
     }
-    if (a.variant != b.variant) {
-        return a.variant < b.variant;
-    }
-    return a.catalogKind < b.catalogKind;
+    return a.variant < b.variant;
 }
 
 } // namespace
@@ -480,17 +516,17 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
     }
     if (!allocator.IsValid()) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, 0u, 0u, "HEADER", 0u, 0u,
-                        "invalid allocator");
+                        "invalid allocator", 0u, 0u, Nef1DiagReason::AllocationFailed);
     }
     if (body.Data() == nullptr || body.Size() < kNef1HeaderBytes) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, 0u, 0u, "HEADER", 0u, 0u,
-                        "NEF1 body truncated below 144-byte header");
+                        "NEF1 body truncated below 144-byte header", 0u, 0u, Nef1DiagReason::HeaderTruncated);
     }
 
     const uint8_t* ptr = body.Data();
     if (ptr[0] != 'N' || ptr[1] != 'E' || ptr[2] != 'F' || ptr[3] != '1') {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, 0u, 0u, "HEADER", 0u, 0u,
-                        "invalid NEF1 magic");
+                        "invalid NEF1 magic", 0u, 0u, Nef1DiagReason::HeaderBadMagic);
     }
 
     Nef1Header hdr{};
@@ -520,55 +556,68 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
 
     if (hdr.bodyVersion != kNef1BodyVersion) {
         return FailPlan(outDiag, ErrorCode::VersionMismatch, Nef1DiagStage::Structure, hdr.bodyVersion,
-                        hdr.assetGuid, "HEADER", 0u, 4u, "unsupported NEF1 bodyVersion");
+                        hdr.assetGuid, "HEADER", 0u, 4u, "unsupported NEF1 bodyVersion", 0u, hdr.bodyVersion,
+                        Nef1DiagReason::HeaderUnsupportedVersion);
     }
     if (hdr.headerSize != kNef1HeaderBytes) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 6u, "NEF1 headerSize must be 144");
+                        "HEADER", 0u, 6u, "NEF1 headerSize must be 144", 0u, hdr.headerSize,
+                        Nef1DiagReason::HeaderUnsupportedVersion);
     }
     if (static_cast<size_t>(hdr.totalBodyBytes) != body.Size()) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 8u, "NEF1 totalBodyBytes does not match payload size");
+                        "HEADER", 0u, 8u, "NEF1 totalBodyBytes does not match payload size", 0u, hdr.totalBodyBytes,
+                        Nef1DiagReason::SectionLayoutCorrupt);
     }
     if (hdr.sourceSchema != kNef1SourceSchema) {
         return FailPlan(outDiag, ErrorCode::VersionMismatch, Nef1DiagStage::Structure, hdr.bodyVersion,
-                        hdr.assetGuid, "HEADER", 0u, 12u, "NEF1 sourceSchema must be 2");
+                        hdr.assetGuid, "HEADER", 0u, 12u, "NEF1 sourceSchema must be 2", 0u, hdr.sourceSchema,
+                        Nef1DiagReason::InvalidSchemaVersion);
     }
     if (hdr.qualityTier > 3u) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 14u, "invalid NEF1 qualityTier");
+                        "HEADER", 0u, 14u, "invalid NEF1 qualityTier", 0u, hdr.qualityTier,
+                        Nef1DiagReason::HeaderUnknownFlags);
     }
     if (hdr.clock != static_cast<uint8_t>(Nef1ClockKind::Visual)) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 15u, "unsupported NEF1 clock");
+                        "HEADER", 0u, 15u, "unsupported NEF1 clock", 0u, hdr.clock,
+                        Nef1DiagReason::HeaderUnknownFlags);
     }
     if (hdr.assetGuid == 0u) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 16u, "NEF1 assetGuid must be non-zero");
+                        "HEADER", 0u, 16u, "NEF1 assetGuid must be non-zero", 0u, 0u,
+                        Nef1DiagReason::InvalidGuid);
     }
     if (hdr.stepHz == 0u) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 36u, "NEF1 stepHz must be positive");
+                        "HEADER", 0u, 36u, "NEF1 stepHz must be positive", 0u, 0u,
+                        Nef1DiagReason::InvalidNumericValue);
     }
     if (hdr.mode > static_cast<uint8_t>(Nef1SimMode::ForceGpu)) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 38u, "invalid NEF1 sim mode");
+                        "HEADER", 0u, 38u, "invalid NEF1 sim mode", 0u, hdr.mode,
+                        Nef1DiagReason::HeaderUnknownFlags);
     }
     if (hdr.recovery != static_cast<uint8_t>(Nef1RecoveryPolicy::Continuous)) {
         return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 39u, "unsupported NEF1 recovery policy");
+                        "HEADER", 0u, 39u, "unsupported NEF1 recovery policy", 0u, hdr.recovery,
+                        Nef1DiagReason::HeaderUnknownFlags);
     }
     if ((hdr.featureBits & ~Nef1Feature_AllKnown) != 0u) {
         return FailPlan(outDiag, ErrorCode::VersionMismatch, Nef1DiagStage::Structure, hdr.bodyVersion,
-                        hdr.assetGuid, "HEADER", 0u, 40u, "unknown NEF1 featureBits");
+                        hdr.assetGuid, "HEADER", 0u, 40u, "unknown NEF1 featureBits", 0u, hdr.featureBits,
+                        Nef1DiagReason::HeaderUnknownFlags);
     }
     if (hdr.reserved0 != 0u) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 60u, "non-zero NEF1 header reserved0");
+                        "HEADER", 0u, 60u, "non-zero NEF1 header reserved0", 0u, hdr.reserved0,
+                        Nef1DiagReason::HeaderUnknownFlags);
     }
     if (hdr.reserved1 != 0u) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 136u, "non-zero NEF1 header reserved1");
+                        "HEADER", 0u, 136u, "non-zero NEF1 header reserved1", 0u,
+                        static_cast<uint32_t>(hdr.reserved1 & 0xFFFFFFFFu), Nef1DiagReason::HeaderUnknownFlags);
     }
 
     // Section count bounds (effect-cook.md §3.3).
@@ -628,20 +677,23 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
         if (sec.offset != cursor || sec.offset > hdr.totalBodyBytes) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
                             hdr.assetGuid, kSectionNames[s], 0u, hdrOffsetPos,
-                            "NEF1 section offset out of bounds or non-contiguous");
+                            "NEF1 section offset out of bounds or non-contiguous", 0u, sec.offset,
+                            Nef1DiagReason::SectionLayoutCorrupt);
         }
         const uint32_t remainingBytes = hdr.totalBodyBytes - cursor;
         const uint32_t maxRowsFitting = remainingBytes / kSectionRowSizes[s];
         if (sec.count > maxRowsFitting) {
             return FailPlan(outDiag, ErrorCode::OutOfCapacity, Nef1DiagStage::Structure, hdr.bodyVersion,
                             hdr.assetGuid, kSectionNames[s], 0u, hdrCountPos,
-                            "NEF1 section row count exceeds remaining body bytes");
+                            "NEF1 section row count exceeds remaining body bytes", 0u, sec.count,
+                            Nef1DiagReason::SectionLayoutCorrupt);
         }
         cursor += sec.count * kSectionRowSizes[s];
     }
     if (cursor != hdr.totalBodyBytes) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion, hdr.assetGuid,
-                        "HEADER", 0u, 8u, "NEF1 trailing unconsumed bytes after section V");
+                        "HEADER", 0u, 8u, "NEF1 trailing unconsumed bytes after section V", 0u, cursor,
+                        Nef1DiagReason::SectionLayoutCorrupt);
     }
 
     // Allocate & decode all nine tables.
@@ -681,9 +733,11 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
                             hdr.assetGuid, "G", i, off, "invalid G minEmitterId or empty memberBitmap");
         }
-        if ((row.semanticCandidates & ~Nef1Path_AllKnown) != 0u || (row.bundledCandidates & ~Nef1Path_AllKnown) != 0u) {
+        if ((row.semanticCandidates & ~Nef1Path_AllKnown) != 0u || (row.bundledCandidates & ~Nef1Path_AllKnown) != 0u ||
+            row.semanticCandidates == 0u || row.bundledCandidates == 0u) {
             return FailPlan(outDiag, ErrorCode::VersionMismatch, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "G", i, off + 6u, "unknown path bits in G row");
+                            hdr.assetGuid, "G", i, off + 6u, "unknown or empty path bits in G row", row.minEmitterId,
+                            row.bundledCandidates, Nef1DiagReason::HeaderUnknownFlags);
         }
         (void)plan.m_groups.TryPushBack(row);
     }
@@ -788,9 +842,11 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
         row.authoredOrder = ReadLe32(r + 12u);
         uint64_t step = 0u;
         uint32_t rem = 0u;
-        if (row.count == 0u || !CheckedTimeNsToDueStep(row.firstTimeNs, hdr.stepHz, step, rem)) {
+        if (row.count == 0u || row.count > kNef1MaxParticlesHardCap ||
+            !CheckedTimeNsToDueStep(row.firstTimeNs, hdr.stepHz, step, rem)) {
             return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "B", i, off, "invalid B burst count or timestamp overflow");
+                            hdr.assetGuid, "B", i, off, "invalid B burst count or timestamp overflow", 0u, row.count,
+                            Nef1DiagReason::InvalidNumericValue);
         }
         (void)plan.m_bursts.TryPushBack(row);
     }
@@ -805,12 +861,17 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
         row.childCount = ReadLe32(r + 4u);
         if (!ReadFiniteF32(r + 8u, row.inheritVelocity)) {
             return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "E", i, off + 8u, "non-finite inheritVelocity in E row");
+                            hdr.assetGuid, "E", i, off + 8u, "non-finite inheritVelocity in E row", 0u, 0u,
+                            Nef1DiagReason::InvalidNumericValue);
         }
         row.reserved = ReadLe32(r + 12u);
-        if (row.parentNodeRow >= nCount || row.childNodeRow >= nCount || row.childCount == 0u || row.reserved != 0u) {
+        if (row.parentNodeRow >= nCount || row.childNodeRow >= nCount || row.childCount == 0u ||
+            row.childCount > kNef1MaxParticlesHardCap || row.reserved != 0u) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "E", i, off, "invalid E edge indices, zero childCount, or non-zero reserved");
+                            hdr.assetGuid, "E", i, off,
+                            "invalid E edge indices, childCount out of range, or non-zero reserved", 0u, row.reserved,
+                            row.reserved != 0u ? Nef1DiagReason::HeaderUnknownFlags
+                                               : Nef1DiagReason::InvalidNumericValue);
         }
         (void)plan.m_deathEdges.TryPushBack(row);
     }
@@ -881,12 +942,14 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
         if (row.variants.count == 0u || row.variants.count > 3u ||
             !CheckContiguousSpan(row.variants, vCursor, vCount, vCursor)) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "O", i, off + 16u, "invalid or non-contiguous V span in O row");
+                            hdr.assetGuid, "O", i, off + 16u, "invalid or non-contiguous V span in O row", 0u,
+                            row.variants.first, Nef1DiagReason::SpanOutOfBounds);
         }
         if ((row.bundledCandidates & ~static_cast<uint32_t>(Nef1Path_AllKnown)) != 0u ||
             row.bundledCandidates == 0u) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "O", i, off + 28u, "invalid O bundledCandidates");
+                            hdr.assetGuid, "O", i, off + 28u, "invalid O bundledCandidates", 0u,
+                            row.bundledCandidates, Nef1DiagReason::HeaderUnknownFlags);
         }
         (void)plan.m_outputs.TryPushBack(row);
     }
@@ -917,7 +980,9 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
             !CheckedLifetimeNsToSteps(row.lifetimeNs, hdr.stepHz, histSteps) || !(row.spacing >= 0.0f) ||
             !(row.width > 0.0f)) {
             return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "H", i, off, "invalid H history parameters");
+                            hdr.assetGuid, "H", i, off, "invalid H history parameters", 0u, row.flags,
+                            (row.flags & ~Nef1HistoryFlag_AllKnown) != 0u ? Nef1DiagReason::HeaderUnknownFlags
+                                                                          : Nef1DiagReason::OutputHistoryInvalid);
         }
         (void)plan.m_histories.TryPushBack(row);
     }
@@ -935,11 +1000,14 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
             (row.catalogKind != static_cast<uint16_t>(Nef1CatalogKind::Texture) &&
              row.catalogKind != static_cast<uint16_t>(Nef1CatalogKind::Material))) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "D", i, off, "invalid D guid, kind, or non-zero reserved");
+                            hdr.assetGuid, "D", i, off, "invalid D guid, kind, or non-zero reserved", 0u,
+                            row.reserved != 0u ? row.reserved : row.catalogKind,
+                            row.reserved != 0u ? Nef1DiagReason::HeaderUnknownFlags : Nef1DiagReason::InvalidGuid);
         }
         if (i > 0u && !DepLess(plan.m_deps.Data()[i - 1u], row)) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "D", i, off, "D rows must be strictly sorted ascending");
+                            hdr.assetGuid, "D", i, off, "D rows must be strictly sorted ascending by (guid, variant)",
+                            0u, i, Nef1DiagReason::SectionLayoutCorrupt);
         }
         (void)plan.m_deps.TryPushBack(row);
     }
@@ -957,7 +1025,11 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
         if (row.outputRow >= oCount || !IsSinglePathBit(row.pathBit) || row.reserved != 0u || row.layoutId == 0u ||
             row.variantDigest.IsZero()) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Structure, hdr.bodyVersion,
-                            hdr.assetGuid, "V", i, off, "invalid V outputRow, pathBit, reserved, layoutId, or digest");
+                            hdr.assetGuid, "V", i, off, "invalid V outputRow, pathBit, reserved, layoutId, or digest",
+                            0u, row.reserved != 0u ? row.reserved : row.pathBit,
+                            (!IsSinglePathBit(row.pathBit) || row.reserved != 0u)
+                                ? Nef1DiagReason::HeaderUnknownFlags
+                                : Nef1DiagReason::SemanticMismatch);
         }
         (void)plan.m_variants.TryPushBack(row);
     }
@@ -1000,15 +1072,26 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
                             hdr.assetGuid, "N", i, nodeOff + 48u, "node burst or death edge count out of range",
                             node.emitterId);
         }
-        for (uint32_t b = 1u; b < node.bursts.count; ++b) {
-            const Nef1BurstRow& prev = plan.m_bursts.Data()[node.bursts.first + b - 1u];
+        uint32_t seenBurstOrders = 0u;
+        for (uint32_t b = 0u; b < node.bursts.count; ++b) {
             const Nef1BurstRow& cur = plan.m_bursts.Data()[node.bursts.first + b];
-            if (cur.firstTimeNs < prev.firstTimeNs ||
-                (cur.firstTimeNs == prev.firstTimeNs && cur.authoredOrder <= prev.authoredOrder)) {
+            const uint32_t bOff = hdr.sections[2u].offset + (node.bursts.first + b) * kNef1RowBytesB;
+            if (cur.authoredOrder >= node.bursts.count || ((seenBurstOrders & (1u << cur.authoredOrder)) != 0u)) {
                 return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Semantic, hdr.bodyVersion,
-                                hdr.assetGuid, "B", node.bursts.first + b,
-                                hdr.sections[2u].offset + (node.bursts.first + b) * kNef1RowBytesB,
-                                "burst rows not sorted by (firstTimeNs, authoredOrder)", node.emitterId);
+                                hdr.assetGuid, "B", node.bursts.first + b, bOff + 12u,
+                                "burst authoredOrder out of range or duplicated within node", node.emitterId,
+                                cur.authoredOrder, Nef1DiagReason::SemanticMismatch);
+            }
+            seenBurstOrders |= (1u << cur.authoredOrder);
+            if (b > 0u) {
+                const Nef1BurstRow& prev = plan.m_bursts.Data()[node.bursts.first + b - 1u];
+                if (cur.firstTimeNs < prev.firstTimeNs ||
+                    (cur.firstTimeNs == prev.firstTimeNs && cur.authoredOrder <= prev.authoredOrder)) {
+                    return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Semantic, hdr.bodyVersion,
+                                    hdr.assetGuid, "B", node.bursts.first + b, bOff,
+                                    "burst rows not sorted by (firstTimeNs, authoredOrder)", node.emitterId,
+                                    cur.authoredOrder, Nef1DiagReason::ModuleDependencyOrderViolation);
+                }
             }
         }
 
@@ -1359,11 +1442,30 @@ Result<Nef1Plan> ValidateAndReadNef1Body(Span<const uint8_t> body, AllocatorCont
                             fileG.minEmitterId, fileG.semanticCandidates);
         }
         const uint8_t expBundled = static_cast<uint8_t>(expG.bundledCandidates & expG.semanticCandidates);
-        if ((fileG.bundledCandidates & ~expG.semanticCandidates) != 0u || fileG.bundledCandidates != expBundled) {
+        if (expBundled == 0u || (fileG.bundledCandidates & ~expG.semanticCandidates) != 0u ||
+            fileG.bundledCandidates != expBundled) {
             return FailPlan(outDiag, ErrorCode::InvalidArgument, Nef1DiagStage::Semantic, hdr.bodyVersion,
                             hdr.assetGuid, "G", g, gOff + 7u,
                             "G bundledCandidates does not match intersection of semantic & output candidates",
-                            fileG.minEmitterId, fileG.bundledCandidates);
+                            fileG.minEmitterId, fileG.bundledCandidates, Nef1DiagReason::SemanticMismatch);
+        }
+        // Verify each output belonging to this group advertises the exact group bundledCandidates bitmask.
+        for (uint32_t i = 0u; i < nCount; ++i) {
+            if ((expG.memberBitmap & (1u << i)) == 0u) {
+                continue;
+            }
+            const Nef1NodeRow& node = plan.m_nodes.Data()[i];
+            for (uint32_t oi = 0u; oi < node.outputs.count; ++oi) {
+                const uint32_t oRow = node.outputs.first + oi;
+                const Nef1OutputRow& out = plan.m_outputs.Data()[oRow];
+                if (out.bundledCandidates != fileG.bundledCandidates) {
+                    return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Semantic, hdr.bodyVersion,
+                                    hdr.assetGuid, "O", oRow,
+                                    hdr.sections[5u].offset + oRow * kNef1RowBytesO + 28u,
+                                    "O bundledCandidates disagrees with owning group bundledCandidates",
+                                    node.emitterId, out.bundledCandidates, Nef1DiagReason::SemanticMismatch);
+                }
+            }
         }
         if (fileG.maxLiveSlots != expG.maxLiveSlots || fileG.maxHistoryPoints != expG.maxHistoryPoints ||
             fileG.maxParentEventsPerStep != expG.maxParentEvents ||
@@ -1421,21 +1523,275 @@ Result<Nef1Plan> ValidateAndReadNef1Envelope(Span<const uint8_t> nbl1Blob, Alloc
     }
     if (nbl1Blob.Data() == nullptr || nbl1Blob.Size() < kNbl1EnvelopeBytes + kNef1HeaderBytes) {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Envelope, 0u, 0u, "NBL1", 0u, 0u,
-                        "NBL1 blob truncated");
+                        "NBL1 blob truncated", 0u, static_cast<uint32_t>(nbl1Blob.Size()),
+                        Nef1DiagReason::EnvelopeTruncated);
     }
     if (nbl1Blob[0] != 'N' || nbl1Blob[1] != 'B' || nbl1Blob[2] != 'L' || nbl1Blob[3] != '1') {
         return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Envelope, 0u, 0u, "NBL1", 0u, 0u,
-                        "invalid NBL1 envelope magic");
+                        "invalid NBL1 envelope magic", 0u, 0u, Nef1DiagReason::EnvelopeBadMagic);
     }
     if (expectedEnvelopeSha256 != nullptr) {
         const Sha256Digest actual = ComputeSha256(nbl1Blob);
         if (actual != *expectedEnvelopeSha256) {
             return FailPlan(outDiag, ErrorCode::InvalidEncoding, Nef1DiagStage::Envelope, 0u, 0u, "NBL1", 0u, 0u,
-                            "NBL1 outer SHA-256 digest mismatch");
+                            "NBL1 outer SHA-256 digest mismatch", 0u, 0u, Nef1DiagReason::EnvelopeDigestMismatch);
         }
     }
     Span<const uint8_t> body(nbl1Blob.Data() + kNbl1EnvelopeBytes, nbl1Blob.Size() - kNbl1EnvelopeBytes);
     return ValidateAndReadNef1Body(body, allocator, outDiag);
+}
+
+// ============================================================================
+// Deterministic NEF1 Peak Memory Budget & Per-Tier Path Estimator
+// ============================================================================
+
+namespace {
+
+[[nodiscard]] uint64_t ComputeGroupCpuBytes(uint32_t liveSlots, uint32_t quadOutputs, uint32_t historyPoints,
+                                            uint32_t parentEvents, uint32_t cascadeRequests) noexcept {
+    const uint64_t perSlot = kNef1CpuParticleSlotBytes + kNef1CpuCompactionScratchBytes;
+    uint64_t total = SatMulU64(liveSlots, perSlot);
+    if (quadOutputs > 0u) {
+        total = SatAddU64(total, SatMulU64(SatMulU64(liveSlots, quadOutputs), kNef1CpuQuadUploadBytes));
+    }
+    if (historyPoints > 0u) {
+        const uint64_t trailStore = SatMulU64(historyPoints, kNef1CpuTrailPointBytes);
+        const uint64_t trailUpload = SatMulU64(historyPoints, kNef1CpuTrailUploadPerPointBytes);
+        total = SatAddU64(total, SatAddU64(trailStore, trailUpload));
+    }
+    if (parentEvents > 0u) {
+        total = SatAddU64(total, SatMulU64(parentEvents, kNef1CpuDeathSnapshotBytes));
+    }
+    if (cascadeRequests > 0u) {
+        total = SatAddU64(total, SatMulU64(cascadeRequests, 16u));
+    }
+    return total;
+}
+
+[[nodiscard]] uint64_t ComputeGroupAnalyticBytes(uint32_t liveSlots, uint32_t alphaCurveCount,
+                                                 uint32_t nodeCount) noexcept {
+    const uint64_t birthStream = AlignUpU64Local(SatMulU64(liveSlots, kNef1AnalyticBirthRecordBytes), 64u);
+    const uint64_t uniforms = SatMulU64(nodeCount > 0u ? nodeCount : 1u, kNef1AnalyticUniformBytes);
+    const uint64_t curveRows = SatMulU64(alphaCurveCount, kNef1AnalyticCurveRowBytes);
+    return SatAddU64(SatAddU64(birthStream, uniforms), curveRows);
+}
+
+[[nodiscard]] uint64_t ComputeGroupComputeBytes(uint32_t liveSlots, uint32_t nodeCount, uint32_t quadOutputs,
+                                                uint32_t trailOutputs, uint32_t historyPoints, uint32_t alphaCurves,
+                                                uint32_t parentEvents, uint32_t cascadeRequests) noexcept {
+    // Double-buffered (ping-pong) resident SoA state pages aligned to 256 bytes.
+    const uint64_t singlePageRaw =
+        SatAddU64(SatMulU64(nodeCount > 0u ? nodeCount : 1u, kNef1ComputePageHeaderBytes),
+                  SatMulU64(liveSlots, kNef1ComputeParticleSlotBytes));
+    const uint64_t pingPongPages = SatMulU64(AlignUpU64Local(singlePageRaw, kNef1ComputePageAlignBytes), 2u);
+    // Visible index list (u32 per live slot) + indirect draw args per output.
+    const uint64_t visibleList = AlignUpU64Local(SatMulU64(liveSlots, sizeof(uint32_t)), kNef1ComputePageAlignBytes);
+    const uint64_t indirectArgs =
+        AlignUpU64Local(SatMulU64(SatAddU64(quadOutputs, trailOutputs), kNef1ComputeIndirectEntryBytes), 64u);
+    uint64_t total = SatAddU64(SatAddU64(pingPongPages, visibleList), indirectArgs);
+
+    if (historyPoints > 0u) {
+        const uint64_t histBuf =
+            AlignUpU64Local(SatMulU64(historyPoints, kNef1ComputeTrailPointBytes), kNef1ComputePageAlignBytes);
+        total = SatAddU64(total, histBuf);
+    }
+    if (alphaCurves > 0u) {
+        total = SatAddU64(total, SatMulU64(alphaCurves, kNef1AnalyticCurveRowBytes));
+    }
+    if (parentEvents > 0u) {
+        const uint64_t evBuf =
+            AlignUpU64Local(SatMulU64(parentEvents, kNef1ComputeEventRecordBytes), kNef1ComputePageAlignBytes);
+        total = SatAddU64(total, evBuf);
+    }
+    if (cascadeRequests > 0u) {
+        const uint64_t reqBuf =
+            AlignUpU64Local(SatMulU64(cascadeRequests, kNef1ComputeBirthRequestBytes), kNef1ComputePageAlignBytes);
+        total = SatAddU64(total, reqBuf);
+    }
+    return total;
+}
+
+[[nodiscard]] uint32_t ScaleSlotsForTier(uint32_t slots, uint32_t nodeCount, uint8_t tier) noexcept {
+    if (slots == 0u) {
+        return 0u;
+    }
+    uint32_t divisor = 1u;
+    switch (tier) {
+        case 0u: divisor = 1u; break;
+        case 1u: divisor = 2u; break;
+        case 2u: divisor = 4u; break;
+        case 3u: divisor = 8u; break;
+        default: divisor = 1u; break;
+    }
+    const uint32_t scaled = slots / divisor;
+    const uint32_t minFloor = nodeCount > 0u ? nodeCount : 1u;
+    return scaled >= minFloor ? scaled : (minFloor <= slots ? minFloor : slots);
+}
+
+[[nodiscard]] uint32_t ScaleHistoryForTier(uint32_t historyPoints, uint8_t tier) noexcept {
+    if (historyPoints == 0u) {
+        return 0u;
+    }
+    if (tier == 0u) {
+        return historyPoints;
+    }
+    if (tier == 1u) {
+        const uint32_t half = historyPoints / 2u;
+        return half >= 2u ? half : historyPoints;
+    }
+    // Low/Minimal preserve trail existence when authored, capping history at 1/4 (min 2 points).
+    const uint32_t quarter = historyPoints / 4u;
+    return quarter >= 2u ? quarter : (historyPoints >= 2u ? 2u : historyPoints);
+}
+
+[[nodiscard]] uint8_t RecommendGroupPathForTier(uint8_t semanticCandidates, uint8_t simMode, uint8_t tier) noexcept {
+    if (simMode == static_cast<uint8_t>(Nef1SimMode::CpuOnly)) {
+        return (semanticCandidates & Nef1Path_Cpu) != 0u ? static_cast<uint8_t>(Nef1Path_Cpu)
+                                                         : static_cast<uint8_t>(Nef1Path_None);
+    }
+    if (simMode == static_cast<uint8_t>(Nef1SimMode::ForceGpu)) {
+        if ((semanticCandidates & Nef1Path_Analytic) != 0u) {
+            return Nef1Path_Analytic;
+        }
+        if ((semanticCandidates & Nef1Path_Compute) != 0u) {
+            return Nef1Path_Compute;
+        }
+        return Nef1Path_None;
+    }
+    // Auto mode: High/Medium prefer Analytic -> Compute -> CPU; Low prefers Analytic -> CPU; Minimal prefers CPU.
+    if (tier <= 1u) {
+        if ((semanticCandidates & Nef1Path_Analytic) != 0u) {
+            return Nef1Path_Analytic;
+        }
+        if ((semanticCandidates & Nef1Path_Compute) != 0u) {
+            return Nef1Path_Compute;
+        }
+        return (semanticCandidates & Nef1Path_Cpu) != 0u ? static_cast<uint8_t>(Nef1Path_Cpu)
+                                                         : static_cast<uint8_t>(Nef1Path_None);
+    }
+    if (tier == 2u) {
+        if ((semanticCandidates & Nef1Path_Analytic) != 0u) {
+            return Nef1Path_Analytic;
+        }
+        return (semanticCandidates & Nef1Path_Cpu) != 0u ? static_cast<uint8_t>(Nef1Path_Cpu)
+                                                         : static_cast<uint8_t>(Nef1Path_None);
+    }
+    return (semanticCandidates & Nef1Path_Cpu) != 0u ? static_cast<uint8_t>(Nef1Path_Cpu)
+                                                     : static_cast<uint8_t>(Nef1Path_None);
+}
+
+} // namespace
+
+Nef1BudgetReport EstimateNef1PlanBudget(const Nef1Plan& plan) noexcept {
+    Nef1BudgetReport report{};
+    if (!plan.IsValid()) {
+        return report;
+    }
+
+    const Nef1Header& hdr = plan.Header();
+    const Span<const Nef1GroupRow> groups = plan.Groups();
+    const Span<const Nef1NodeRow> nodes = plan.Nodes();
+    const Span<const Nef1OutputRow> outputs = plan.Outputs();
+
+    report.valid = true;
+    report.assetGuid = hdr.assetGuid;
+    report.stepHz = hdr.stepHz;
+    report.simMode = hdr.mode;
+    report.qualityTier = hdr.qualityTier;
+    report.emitterCount = static_cast<uint32_t>(nodes.Size());
+    report.groupCount = static_cast<uint32_t>(groups.Size());
+    report.outputCount = static_cast<uint32_t>(outputs.Size());
+    report.deathEdgeCount = static_cast<uint32_t>(plan.DeathEdges().Size());
+    report.totalMaxLiveSlots = hdr.maxLiveSlots;
+    report.totalMaxHistoryPoints = hdr.maxHistoryPoints;
+    report.totalMaxParentEventsPerStep = hdr.maxParentEventsPerStep;
+    report.totalMaxCascadeBirthRequestsPerStep = hdr.maxCascadeBirthRequestsPerStep;
+    report.planBodyBytes = hdr.totalBodyBytes;
+
+    for (uint32_t g = 0u; g < report.groupCount; ++g) {
+        const Nef1GroupRow& gr = groups.Data()[g];
+        Nef1GroupBudgetEstimate& est = report.groups[g];
+        est = Nef1GroupBudgetEstimate{};
+        est.groupRow = g;
+        est.minEmitterId = gr.minEmitterId;
+        est.memberBitmap = gr.memberBitmap;
+        est.maxLiveSlots = gr.maxLiveSlots;
+        est.maxHistoryPoints = gr.maxHistoryPoints;
+        est.maxParentEventsPerStep = gr.maxParentEventsPerStep;
+        est.maxCascadeBirthRequestsPerStep = gr.maxCascadeBirthRequestsPerStep;
+        est.semanticCandidates = gr.semanticCandidates;
+        est.bundledCandidates = gr.bundledCandidates;
+
+        for (size_t ni = 0u; ni < nodes.Size(); ++ni) {
+            const Nef1NodeRow& nr = nodes.Data()[ni];
+            if (nr.groupRow != g) {
+                continue;
+            }
+            ++est.nodeCount;
+            if (nr.alphaKeys.count > 0u) {
+                ++est.alphaCurveCount;
+            }
+            for (uint32_t oi = 0u; oi < nr.outputs.count; ++oi) {
+                const Nef1OutputRow& o = outputs.Data()[nr.outputs.first + oi];
+                if (o.kind == static_cast<uint8_t>(Nef1OutputKind::Trail)) {
+                    ++est.trailOutputCount;
+                } else {
+                    ++est.quadOutputCount;
+                }
+            }
+        }
+
+        if ((gr.semanticCandidates & Nef1Path_Cpu) != 0u) {
+            est.peakCpuBytes = ComputeGroupCpuBytes(est.maxLiveSlots, est.quadOutputCount, est.maxHistoryPoints,
+                                                    est.maxParentEventsPerStep, est.maxCascadeBirthRequestsPerStep);
+            report.peakCpuBytes = SatAddU64(report.peakCpuBytes, est.peakCpuBytes);
+        }
+        if ((gr.semanticCandidates & Nef1Path_Analytic) != 0u) {
+            est.peakAnalyticBytes = ComputeGroupAnalyticBytes(est.maxLiveSlots, est.alphaCurveCount, est.nodeCount);
+            report.peakAnalyticBytes = SatAddU64(report.peakAnalyticBytes, est.peakAnalyticBytes);
+        }
+        if ((gr.semanticCandidates & Nef1Path_Compute) != 0u) {
+            est.peakComputeBytes = ComputeGroupComputeBytes(
+                est.maxLiveSlots, est.nodeCount, est.quadOutputCount, est.trailOutputCount, est.maxHistoryPoints,
+                est.alphaCurveCount, est.maxParentEventsPerStep, est.maxCascadeBirthRequestsPerStep);
+            report.peakComputeBytes = SatAddU64(report.peakComputeBytes, est.peakComputeBytes);
+        }
+    }
+
+    for (uint8_t tier = 0u; tier < 4u; ++tier) {
+        Nef1TierPathRecommendation& tr = report.tierRecommendations[tier];
+        tr = Nef1TierPathRecommendation{};
+        tr.qualityTier = tier;
+        tr.allGroupsSatisfied = true;
+
+        for (uint32_t g = 0u; g < report.groupCount; ++g) {
+            const Nef1GroupBudgetEstimate& ge = report.groups[g];
+            const uint32_t scaledSlots = ScaleSlotsForTier(ge.maxLiveSlots, ge.nodeCount, tier);
+            const uint32_t scaledHist = ScaleHistoryForTier(ge.maxHistoryPoints, tier);
+            tr.scaledLiveSlots += scaledSlots;
+            tr.scaledHistoryPoints += scaledHist;
+
+            const uint8_t recPath = RecommendGroupPathForTier(ge.semanticCandidates, hdr.mode, tier);
+            tr.recommendedGroupPaths[g] = recPath;
+            if (recPath == Nef1Path_None) {
+                tr.allGroupsSatisfied = false;
+            } else if (recPath == Nef1Path_Cpu) {
+                const uint64_t b = ComputeGroupCpuBytes(scaledSlots, ge.quadOutputCount, scaledHist,
+                                                        ge.maxParentEventsPerStep, ge.maxCascadeBirthRequestsPerStep);
+                tr.estimatedCpuBytes = SatAddU64(tr.estimatedCpuBytes, b);
+            } else if (recPath == Nef1Path_Analytic) {
+                const uint64_t b = ComputeGroupAnalyticBytes(scaledSlots, ge.alphaCurveCount, ge.nodeCount);
+                tr.estimatedAnalyticBytes = SatAddU64(tr.estimatedAnalyticBytes, b);
+            } else if (recPath == Nef1Path_Compute) {
+                const uint64_t b = ComputeGroupComputeBytes(
+                    scaledSlots, ge.nodeCount, ge.quadOutputCount, ge.trailOutputCount, scaledHist,
+                    ge.alphaCurveCount, ge.maxParentEventsPerStep, ge.maxCascadeBirthRequestsPerStep);
+                tr.estimatedComputeBytes = SatAddU64(tr.estimatedComputeBytes, b);
+            }
+        }
+    }
+
+    return report;
 }
 
 } // namespace nova::vfx

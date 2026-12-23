@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "hash/hash.hpp"
+#include "memory/ownership.hpp"
 
 namespace nova::vfx {
 
@@ -53,9 +54,17 @@ struct ParsedOutput {
     ParsedHistory history{};
 };
 
+struct ParsedAlphaKeyMeta {
+    double rawAge = 0.0;
+    double rawMultiplier = 1.0;
+    uint32_t byteOffset = 0u;
+    bool hasQuantizationDrift = false;
+};
+
 struct ParsedEmitter {
     uint32_t sourceIndex = 0u;
     uint32_t objByteOffset = 0u;
+    uint32_t lifetimeByteOffset = 0u;
     uint32_t emitterId = 0u;
     uint8_t space = 0u;
     uint32_t maxParticles = 0u;
@@ -67,10 +76,12 @@ struct ParsedEmitter {
     float angularVelocity = 0.0f;
     float speedLimit = 0.0f;
     bool hasSpeedLimit = false;
+    uint32_t speedLimitByteOffset = 0u;
     FixedArray<ParsedBurst, kNef1MaxBurstsPerNode> bursts{};
     uint32_t burstCount = 0u;
     ParsedDeathTrigger onDeath{};
     FixedArray<Nef1AlphaKeyRow, kNef1MaxCurveKeys> alphaKeys{};
+    FixedArray<ParsedAlphaKeyMeta, kNef1MaxCurveKeys> alphaKeyMeta{};
     uint32_t alphaKeyCount = 0u;
     FixedArray<ParsedOutput, kNef1MaxOutputsPerNode> outputs{};
     uint32_t outputCount = 0u;
@@ -128,7 +139,9 @@ public:
     [[nodiscard]] const Error& GetError() const noexcept { return m_error; }
 
     bool Fail(ErrorCode code, const char* msg, StringView fieldPath = {}, uint32_t offsetOverride = UINT32_MAX,
-              uint32_t emitterId = 0u, uint32_t badValue = 0u, uint64_t assetGuid = 0u) noexcept {
+              uint32_t emitterId = 0u, uint32_t badValue = 0u, uint64_t assetGuid = 0u,
+              Nef1DiagReason reason = Nef1DiagReason::SyntaxError,
+              uint32_t emitterSourceIndex = UINT32_MAX) noexcept {
         if (!m_error.IsOk()) {
             return false;
         }
@@ -138,8 +151,10 @@ public:
             m_diag->Reset();
             m_diag->code = code;
             m_diag->stage = m_stage;
+            m_diag->reason = reason;
             m_diag->assetGuid = assetGuid;
             m_diag->emitterId = emitterId;
+            m_diag->emitterSourceIndex = emitterSourceIndex;
             m_diag->badValue = badValue;
             m_diag->byteOffset = off;
             if (!fieldPath.IsEmpty()) {
@@ -401,13 +416,14 @@ public:
         return true;
     }
 
-    bool ReadFiniteF32(float& outVal, uint32_t& outOffset, StringView path) noexcept {
+    bool ReadFiniteF64AndF32(double& outDouble, float& outFloat, uint32_t& outOffset, StringView path) noexcept {
         StringView tok;
         if (!ReadNumberToken(tok, outOffset, path)) {
             return false;
         }
         if (tok.Size() >= 96u) {
-            return Fail(ErrorCode::InvalidArgument, "numeric token too long", path, outOffset);
+            return Fail(ErrorCode::InvalidArgument, "numeric token too long", path, outOffset, 0u, 0u, 0u,
+                        Nef1DiagReason::InvalidNumericValue);
         }
         char buf[96]{};
         memcpy(buf, tok.Data(), tok.Size());
@@ -415,15 +431,39 @@ public:
         char* endPtr = nullptr;
         const double d = strtod(buf, &endPtr);
         if (endPtr != buf + tok.Size() || isfinite(d) == 0) {
-            return Fail(ErrorCode::InvalidArgument, "non-finite floating point value", path, outOffset);
+            return Fail(ErrorCode::InvalidArgument, "non-finite floating point value", path, outOffset, 0u, 0u, 0u,
+                        Nef1DiagReason::InvalidNumericValue);
         }
         const float f = static_cast<float>(d);
         if (isfinite(f) == 0) {
-            return Fail(ErrorCode::InvalidArgument, "float32 overflow (Inf)", path, outOffset);
+            return Fail(ErrorCode::InvalidArgument, "float32 overflow (Inf)", path, outOffset, 0u, 0u, 0u,
+                        Nef1DiagReason::InvalidNumericValue);
         }
-        // Normalize -0.0f -> +0.0f
-        outVal = (f == 0.0f) ? 0.0f : f;
+        outDouble = (d == 0.0) ? 0.0 : d;
+        outFloat = (f == 0.0f) ? 0.0f : f;
         return true;
+    }
+
+    bool ReadFiniteF32(float& outVal, uint32_t& outOffset, StringView path) noexcept {
+        double d = 0.0;
+        return ReadFiniteF64AndF32(d, outVal, outOffset, path);
+    }
+
+    bool ReadVec2WithRawF64(double& outRawX, double& outRawY, float& outX, float& outY, StringView path) noexcept {
+        if (!BeginArray(path)) {
+            return false;
+        }
+        uint32_t off = 0u;
+        if (!ReadFiniteF64AndF32(outRawX, outX, off, path)) {
+            return false;
+        }
+        if (!ConsumeChar(',')) {
+            return Fail(ErrorCode::InvalidEncoding, "expected ',' in 2-element vector", path);
+        }
+        if (!ReadFiniteF64AndF32(outRawY, outY, off, path)) {
+            return false;
+        }
+        return EndArray(path);
     }
 
     // Exact decimal seconds -> integer nanoseconds (effect-cook.md §3.1: rejects non-integer ns!).
@@ -458,7 +498,7 @@ public:
                     ++fracDigits;
                 } else if (d != 0u) {
                     return Fail(ErrorCode::InvalidArgument, "time value is not an exact integer number of nanoseconds",
-                                path, outOffset);
+                                path, outOffset, 0u, 0u, 0u, Nef1DiagReason::NonIntegerNanoseconds);
                 }
                 ++i;
             }
@@ -538,7 +578,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                 return false;
             }
             if (!rootKeys.TryInsert(key)) {
-                s.Fail(ErrorCode::InvalidEncoding, "duplicate root key in effect JSON", StringView("/"), keyOff);
+                s.Fail(ErrorCode::InvalidEncoding, "duplicate root key in effect JSON", StringView("/"), keyOff, 0u,
+                       0u, outDoc.assetGuid, Nef1DiagReason::DuplicateKey);
                 outErr = s.GetError();
                 return false;
             }
@@ -555,7 +596,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                     return false;
                 }
                 if (v != kNef1SourceSchema) {
-                    s.Fail(ErrorCode::VersionMismatch, "source schema must be 2", StringView("/schema"), off);
+                    s.Fail(ErrorCode::VersionMismatch, "source schema must be 2", StringView("/schema"), off, 0u,
+                           static_cast<uint32_t>(v), outDoc.assetGuid, Nef1DiagReason::InvalidSchemaVersion);
                     outErr = s.GetError();
                     return false;
                 }
@@ -571,13 +613,13 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                 uint64_t guid = 0u;
                 if (!ParseNef1GuidHex16(sv, guid)) {
                     s.Fail(ErrorCode::InvalidArgument, "assetGuid must be non-zero 16-char lowercase hex",
-                           StringView("/assetGuid"), off);
+                           StringView("/assetGuid"), off, 0u, 0u, 0u, Nef1DiagReason::InvalidGuid);
                     outErr = s.GetError();
                     return false;
                 }
                 if (expectedGuid != 0u && guid != expectedGuid) {
                     s.Fail(ErrorCode::InvalidArgument, "assetGuid does not match expected GUID",
-                           StringView("/assetGuid"), off, 0u, 0u, guid);
+                           StringView("/assetGuid"), off, 0u, 0u, guid, Nef1DiagReason::GuidMismatch);
                     outErr = s.GetError();
                     return false;
                 }
@@ -770,10 +812,11 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                     if (em.lifetimeNs == 0u) {
                                         s.Fail(ErrorCode::InvalidArgument, "lifetime must be positive",
                                                StringView(fieldPath, strlen(fieldPath)), off, em.emitterId, 0u,
-                                               outDoc.assetGuid);
+                                               outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue, emIdx);
                                         outErr = s.GetError();
                                         return false;
                                     }
+                                    em.lifetimeByteOffset = off;
                                     hasLife = true;
                                 } else if (ek == StringView("size")) {
                                     MakePath1(fieldPath, "/emitters/", emIdx, "/size");
@@ -814,11 +857,12 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                     if (!(em.speedLimit > 0.0f)) {
                                         s.Fail(ErrorCode::InvalidArgument, "speedLimit when enabled must be > 0",
                                                StringView(fieldPath, strlen(fieldPath)), off, em.emitterId, 0u,
-                                               outDoc.assetGuid);
+                                               outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue, emIdx);
                                         outErr = s.GetError();
                                         return false;
                                     }
                                     em.hasSpeedLimit = true;
+                                    em.speedLimitByteOffset = off;
                                 } else if (ek == StringView("bursts")) {
                                     MakePath1(fieldPath, "/emitters/", emIdx, "/bursts");
                                     if (!s.BeginArray(StringView(fieldPath, strlen(fieldPath)))) {
@@ -1040,24 +1084,42 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                             if (em.alphaKeyCount >= kNef1MaxCurveKeys) {
                                                 s.Fail(ErrorCode::OutOfCapacity, "alpha curve exceeds 8 keys",
                                                        StringView(fieldPath, strlen(fieldPath)), s.Pos(), em.emitterId,
-                                                       0u, outDoc.assetGuid);
+                                                       em.alphaKeyCount + 1u, outDoc.assetGuid,
+                                                       Nef1DiagReason::CurveValueOutOfRange, emIdx);
                                                 outErr = s.GetError();
                                                 return false;
                                             }
-                                            Nef1AlphaKeyRow& kRow = em.alphaKeys[em.alphaKeyCount];
-                                            const uint32_t off = s.Pos();
-                                            if (!s.ReadVec2(kRow.normalizedAge, kRow.multiplier,
-                                                            StringView(fieldPath, strlen(fieldPath)))) {
+                                            const uint32_t kIdx = em.alphaKeyCount;
+                                            char kPath[128]{};
+                                            MakePath2(kPath, "/emitters/", emIdx, "/alpha/", kIdx, "");
+                                            Nef1AlphaKeyRow& kRow = em.alphaKeys[kIdx];
+                                            ParsedAlphaKeyMeta& kMeta = em.alphaKeyMeta[kIdx];
+                                            kMeta = ParsedAlphaKeyMeta{};
+                                            s.SkipWs();
+                                            kMeta.byteOffset = s.Pos();
+                                            if (!s.ReadVec2WithRawF64(kMeta.rawAge, kMeta.rawMultiplier,
+                                                                      kRow.normalizedAge, kRow.multiplier,
+                                                                      StringView(kPath, strlen(kPath)))) {
                                                 outErr = s.GetError();
                                                 return false;
                                             }
-                                            if (kRow.normalizedAge < 0.0f || kRow.normalizedAge > 1.0f ||
+                                            if (kMeta.rawAge < 0.0 || kMeta.rawAge > 1.0 || kRow.normalizedAge < 0.0f ||
+                                                kRow.normalizedAge > 1.0f || kMeta.rawMultiplier < 0.0 ||
                                                 kRow.multiplier < 0.0f) {
-                                                s.Fail(ErrorCode::InvalidArgument, "alpha key out of range",
-                                                       StringView(fieldPath, strlen(fieldPath)), off, em.emitterId, 0u,
-                                                       outDoc.assetGuid);
+                                                s.Fail(ErrorCode::InvalidArgument,
+                                                       "alpha key age must be in [0,1] and multiplier >= 0",
+                                                       StringView(kPath, strlen(kPath)), kMeta.byteOffset, em.emitterId,
+                                                       kIdx, outDoc.assetGuid, Nef1DiagReason::CurveValueOutOfRange,
+                                                       emIdx);
                                                 outErr = s.GetError();
                                                 return false;
+                                            }
+                                            constexpr double kCurveQuantDriftWarnTol = 1e-5;
+                                            if (fabs(kMeta.rawAge - static_cast<double>(kRow.normalizedAge)) >
+                                                    kCurveQuantDriftWarnTol ||
+                                                fabs(kMeta.rawMultiplier - static_cast<double>(kRow.multiplier)) >
+                                                    kCurveQuantDriftWarnTol) {
+                                                kMeta.hasQuantizationDrift = true;
                                             }
                                             ++em.alphaKeyCount;
                                             if (!s.ConsumeChar(',')) {
@@ -1069,21 +1131,55 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                         outErr = s.GetError();
                                         return false;
                                     }
-                                    if (em.alphaKeyCount < 2u || em.alphaKeys[0u].normalizedAge != 0.0f ||
-                                        em.alphaKeys[em.alphaKeyCount - 1u].normalizedAge != 1.0f) {
+                                    if (em.alphaKeyCount < 2u) {
                                         s.Fail(ErrorCode::InvalidArgument,
                                                "alpha curve requires 2..8 keys spanning [0, 1]",
-                                               StringView(fieldPath, strlen(fieldPath)), ekOff, em.emitterId, 0u,
-                                               outDoc.assetGuid);
+                                               StringView(fieldPath, strlen(fieldPath)), ekOff, em.emitterId,
+                                               em.alphaKeyCount, outDoc.assetGuid, Nef1DiagReason::CurveEndpointInvalid,
+                                               emIdx);
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    if (em.alphaKeys[0u].normalizedAge != 0.0f || em.alphaKeyMeta[0u].rawAge != 0.0) {
+                                        char kPath[128]{};
+                                        MakePath2(kPath, "/emitters/", emIdx, "/alpha/", 0u, "");
+                                        s.Fail(ErrorCode::InvalidArgument, "alpha curve first key age must be 0",
+                                               StringView(kPath, strlen(kPath)), em.alphaKeyMeta[0u].byteOffset,
+                                               em.emitterId, 0u, outDoc.assetGuid, Nef1DiagReason::CurveEndpointInvalid,
+                                               emIdx);
+                                        outErr = s.GetError();
+                                        return false;
+                                    }
+                                    const uint32_t lastKi = em.alphaKeyCount - 1u;
+                                    if (em.alphaKeys[lastKi].normalizedAge != 1.0f ||
+                                        em.alphaKeyMeta[lastKi].rawAge != 1.0) {
+                                        char kPath[128]{};
+                                        MakePath2(kPath, "/emitters/", emIdx, "/alpha/", lastKi, "");
+                                        s.Fail(ErrorCode::InvalidArgument, "alpha curve last key age must be 1",
+                                               StringView(kPath, strlen(kPath)), em.alphaKeyMeta[lastKi].byteOffset,
+                                               em.emitterId, lastKi, outDoc.assetGuid,
+                                               Nef1DiagReason::CurveEndpointInvalid, emIdx);
                                         outErr = s.GetError();
                                         return false;
                                     }
                                     for (uint32_t ki = 1u; ki < em.alphaKeyCount; ++ki) {
-                                        if (!(em.alphaKeys[ki].normalizedAge > em.alphaKeys[ki - 1u].normalizedAge)) {
+                                        char kPath[128]{};
+                                        MakePath2(kPath, "/emitters/", emIdx, "/alpha/", ki, "");
+                                        if (!(em.alphaKeyMeta[ki].rawAge > em.alphaKeyMeta[ki - 1u].rawAge)) {
                                             s.Fail(ErrorCode::InvalidArgument,
                                                    "alpha curve keys must be strictly increasing",
-                                                   StringView(fieldPath, strlen(fieldPath)), ekOff, em.emitterId, 0u,
-                                                   outDoc.assetGuid);
+                                                   StringView(kPath, strlen(kPath)), em.alphaKeyMeta[ki].byteOffset,
+                                                   em.emitterId, ki, outDoc.assetGuid,
+                                                   Nef1DiagReason::CurveNotStrictlyIncreasing, emIdx);
+                                            outErr = s.GetError();
+                                            return false;
+                                        }
+                                        if (!(em.alphaKeys[ki].normalizedAge > em.alphaKeys[ki - 1u].normalizedAge)) {
+                                            s.Fail(ErrorCode::InvalidArgument,
+                                                   "alpha curve keys collapse after float32 quantization",
+                                                   StringView(kPath, strlen(kPath)), em.alphaKeyMeta[ki].byteOffset,
+                                                   em.emitterId, ki, outDoc.assetGuid,
+                                                   Nef1DiagReason::CurveQuantizationCollapse, emIdx);
                                             outErr = s.GetError();
                                             return false;
                                         }
@@ -1244,80 +1340,100 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                                                     outErr = s.GetError();
                                                                     return false;
                                                                 }
+                                                                char hfPath[128]{};
                                                                 if (hk == StringView("capacity")) {
+                                                                    MakePath2(hfPath, "/emitters/", emIdx, "/outputs/",
+                                                                              oIdx, "/history/capacity");
                                                                     uint64_t cap = 0u;
                                                                     uint32_t off = 0u;
                                                                     if (!s.ReadU64(cap, off,
-                                                                                   StringView(ofPath,
-                                                                                              strlen(ofPath)))) {
+                                                                                   StringView(hfPath,
+                                                                                              strlen(hfPath)))) {
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     if (cap < 2u || cap > kNef1MaxHistoryCapacity) {
                                                                         s.Fail(ErrorCode::InvalidArgument,
                                                                                "history.capacity must be in 2..32767",
-                                                                               StringView(ofPath, strlen(ofPath)), off,
-                                                                               em.emitterId, 0u, outDoc.assetGuid);
+                                                                               StringView(hfPath, strlen(hfPath)), off,
+                                                                               em.emitterId, static_cast<uint32_t>(cap),
+                                                                               outDoc.assetGuid,
+                                                                               Nef1DiagReason::OutputHistoryInvalid,
+                                                                               emIdx);
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     po.history.capacity = static_cast<uint32_t>(cap);
                                                                     hasCap = true;
                                                                 } else if (hk == StringView("spacing")) {
+                                                                    MakePath2(hfPath, "/emitters/", emIdx, "/outputs/",
+                                                                              oIdx, "/history/spacing");
                                                                     uint32_t off = 0u;
                                                                     if (!s.ReadFiniteF32(
                                                                             po.history.spacing, off,
-                                                                            StringView(ofPath, strlen(ofPath)))) {
+                                                                            StringView(hfPath, strlen(hfPath)))) {
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     if (po.history.spacing < 0.0f) {
                                                                         s.Fail(ErrorCode::InvalidArgument,
                                                                                "history.spacing must be >= 0",
-                                                                               StringView(ofPath, strlen(ofPath)), off,
-                                                                               em.emitterId, 0u, outDoc.assetGuid);
+                                                                               StringView(hfPath, strlen(hfPath)), off,
+                                                                               em.emitterId, 0u, outDoc.assetGuid,
+                                                                               Nef1DiagReason::OutputHistoryInvalid,
+                                                                               emIdx);
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     hasSp = true;
                                                                 } else if (hk == StringView("lifetime")) {
+                                                                    MakePath2(hfPath, "/emitters/", emIdx, "/outputs/",
+                                                                              oIdx, "/history/lifetime");
                                                                     uint32_t off = 0u;
                                                                     if (!s.ReadExactSecondsToNs(
                                                                             po.history.lifetimeNs, off,
-                                                                            StringView(ofPath, strlen(ofPath)))) {
+                                                                            StringView(hfPath, strlen(hfPath)))) {
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     if (po.history.lifetimeNs == 0u) {
                                                                         s.Fail(ErrorCode::InvalidArgument,
                                                                                "history.lifetime must be > 0",
-                                                                               StringView(ofPath, strlen(ofPath)), off,
-                                                                               em.emitterId, 0u, outDoc.assetGuid);
+                                                                               StringView(hfPath, strlen(hfPath)), off,
+                                                                               em.emitterId, 0u, outDoc.assetGuid,
+                                                                               Nef1DiagReason::OutputHistoryInvalid,
+                                                                               emIdx);
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     hasHLife = true;
                                                                 } else if (hk == StringView("width")) {
+                                                                    MakePath2(hfPath, "/emitters/", emIdx, "/outputs/",
+                                                                              oIdx, "/history/width");
                                                                     uint32_t off = 0u;
                                                                     if (!s.ReadFiniteF32(
                                                                             po.history.width, off,
-                                                                            StringView(ofPath, strlen(ofPath)))) {
+                                                                            StringView(hfPath, strlen(hfPath)))) {
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     if (!(po.history.width > 0.0f)) {
                                                                         s.Fail(ErrorCode::InvalidArgument,
                                                                                "history.width must be > 0",
-                                                                               StringView(ofPath, strlen(ofPath)), off,
-                                                                               em.emitterId, 0u, outDoc.assetGuid);
+                                                                               StringView(hfPath, strlen(hfPath)), off,
+                                                                               em.emitterId, 0u, outDoc.assetGuid,
+                                                                               Nef1DiagReason::OutputHistoryInvalid,
+                                                                               emIdx);
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
                                                                     hasW = true;
                                                                 } else if (hk == StringView("keepTail")) {
+                                                                    MakePath2(hfPath, "/emitters/", emIdx, "/outputs/",
+                                                                              oIdx, "/history/keepTail");
                                                                     if (!s.ReadBool(
                                                                             po.history.keepTail,
-                                                                            StringView(ofPath, strlen(ofPath)))) {
+                                                                            StringView(hfPath, strlen(hfPath)))) {
                                                                         outErr = s.GetError();
                                                                         return false;
                                                                     }
@@ -1325,7 +1441,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                                                     s.Fail(ErrorCode::InvalidArgument,
                                                                            "unknown field in history",
                                                                            StringView(ofPath, strlen(ofPath)), hkOff,
-                                                                           em.emitterId, 0u, outDoc.assetGuid);
+                                                                           em.emitterId, 0u, outDoc.assetGuid,
+                                                                           Nef1DiagReason::UnknownField, emIdx);
                                                                     outErr = s.GetError();
                                                                     return false;
                                                                 }
@@ -1367,7 +1484,19 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                                 s.Fail(ErrorCode::InvalidArgument,
                                                        "output requires kind, order, material, texture",
                                                        StringView(oPath, strlen(oPath)), po.objByteOffset,
-                                                       em.emitterId, 0u, outDoc.assetGuid);
+                                                       em.emitterId, 0u, outDoc.assetGuid,
+                                                       Nef1DiagReason::MissingRequiredField, emIdx);
+                                                outErr = s.GetError();
+                                                return false;
+                                            }
+                                            if (po.materialGuid == po.textureGuid) {
+                                                char tfPath[128]{};
+                                                MakePath2(tfPath, "/emitters/", emIdx, "/outputs/", oIdx, "/texture");
+                                                s.Fail(ErrorCode::InvalidArgument,
+                                                       "output material and texture GUID cannot be identical",
+                                                       StringView(tfPath, strlen(tfPath)), po.textureByteOffset,
+                                                       em.emitterId, 0u, outDoc.assetGuid,
+                                                       Nef1DiagReason::OutputTextureKindMismatch, emIdx);
                                                 outErr = s.GetError();
                                                 return false;
                                             }
@@ -1375,7 +1504,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                                 !po.history.present) {
                                                 s.Fail(ErrorCode::InvalidArgument, "trail output requires history",
                                                        StringView(oPath, strlen(oPath)), po.objByteOffset,
-                                                       em.emitterId, 0u, outDoc.assetGuid);
+                                                       em.emitterId, 0u, outDoc.assetGuid,
+                                                       Nef1DiagReason::OutputHistoryInvalid, emIdx);
                                                 outErr = s.GetError();
                                                 return false;
                                             }
@@ -1383,7 +1513,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                                 po.history.present) {
                                                 s.Fail(ErrorCode::InvalidArgument, "quad output forbids history",
                                                        StringView(oPath, strlen(oPath)), po.history.byteOffset,
-                                                       em.emitterId, 0u, outDoc.assetGuid);
+                                                       em.emitterId, 0u, outDoc.assetGuid,
+                                                       Nef1DiagReason::OutputHistoryInvalid, emIdx);
                                                 outErr = s.GetError();
                                                 return false;
                                             }
@@ -1395,7 +1526,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                                                     prev.textureGuid == po.textureGuid) {
                                                     s.Fail(ErrorCode::InvalidArgument, "duplicate output on emitter",
                                                            StringView(oPath, strlen(oPath)), po.objByteOffset,
-                                                           em.emitterId, 0u, outDoc.assetGuid);
+                                                           em.emitterId, oIdx, outDoc.assetGuid,
+                                                           Nef1DiagReason::OutputDuplicate, emIdx);
                                                     outErr = s.GetError();
                                                     return false;
                                                 }
@@ -1430,7 +1562,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                             s.Fail(ErrorCode::InvalidArgument,
                                    "emitter missing required emitterId/space/maxParticles/lifetime/outputs",
                                    StringView(emPath, strlen(emPath)), em.objByteOffset, em.emitterId, 0u,
-                                   outDoc.assetGuid);
+                                   outDoc.assetGuid, Nef1DiagReason::MissingRequiredField, emIdx);
                             outErr = s.GetError();
                             return false;
                         }
@@ -1440,7 +1572,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                             s.Fail(ErrorCode::InvalidArgument,
                                    "emitter must declare either non-empty bursts or onDeath (exclusively)",
                                    StringView(emPath, strlen(emPath)), em.objByteOffset, em.emitterId, 0u,
-                                   outDoc.assetGuid);
+                                   outDoc.assetGuid, Nef1DiagReason::ModuleDependencyOrderViolation, emIdx);
                             outErr = s.GetError();
                             return false;
                         }
@@ -1473,9 +1605,66 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
     if (!hasSchema || !hasGuid || !hasClock || !hasStepHz || !hasSeed || !hasMode || !hasRecovery || !hasEmitters ||
         outDoc.emitterCount == 0u) {
         s.Fail(ErrorCode::InvalidArgument, "effect JSON missing required root fields or empty emitters",
-               StringView("/"), 0u, 0u, 0u, outDoc.assetGuid);
+               StringView("/"), 0u, 0u, 0u, outDoc.assetGuid, Nef1DiagReason::MissingRequiredField);
         outErr = s.GetError();
         return false;
+    }
+
+    // Cross-emitter time/step overflow validation and material/texture GUID kind collision detection.
+    for (uint32_t i = 0u; i < outDoc.emitterCount; ++i) {
+        const ParsedEmitter& em = outDoc.emitters[i];
+        uint64_t steps = 0u;
+        if (!CheckedLifetimeNsToSteps(em.lifetimeNs, outDoc.stepHz, steps)) {
+            char p[128]{};
+            MakePath1(p, "/emitters/", i, "/lifetime");
+            s.Fail(ErrorCode::OutOfCapacity, "emitter lifetime overflows step count at stepHz",
+                   StringView(p, strlen(p)), em.lifetimeByteOffset, em.emitterId, outDoc.stepHz, outDoc.assetGuid,
+                   Nef1DiagReason::InvalidNumericValue, i);
+            outErr = s.GetError();
+            return false;
+        }
+        for (uint32_t bi = 0u; bi < em.burstCount; ++bi) {
+            uint64_t dueStep = 0u;
+            uint32_t remNs = 0u;
+            if (!CheckedTimeNsToDueStep(em.bursts[bi].timeNs, outDoc.stepHz, dueStep, remNs)) {
+                char p[128]{};
+                MakePath2(p, "/emitters/", i, "/bursts/", bi, "/time");
+                s.Fail(ErrorCode::OutOfCapacity, "burst timestamp overflows step index at stepHz",
+                       StringView(p, strlen(p)), em.bursts[bi].byteOffset, em.emitterId, outDoc.stepHz,
+                       outDoc.assetGuid, Nef1DiagReason::InvalidNumericValue, i);
+                outErr = s.GetError();
+                return false;
+            }
+        }
+        for (uint32_t oi = 0u; oi < em.outputCount; ++oi) {
+            const ParsedOutput& po = em.outputs[oi];
+            if (po.history.present) {
+                uint64_t hSteps = 0u;
+                if (!CheckedLifetimeNsToSteps(po.history.lifetimeNs, outDoc.stepHz, hSteps)) {
+                    char p[128]{};
+                    MakePath2(p, "/emitters/", i, "/outputs/", oi, "/history/lifetime");
+                    s.Fail(ErrorCode::OutOfCapacity, "history lifetime overflows step count at stepHz",
+                           StringView(p, strlen(p)), po.history.byteOffset, em.emitterId, outDoc.stepHz,
+                           outDoc.assetGuid, Nef1DiagReason::OutputHistoryInvalid, i);
+                    outErr = s.GetError();
+                    return false;
+                }
+            }
+            for (uint32_t j = 0u; j < outDoc.emitterCount; ++j) {
+                for (uint32_t oj = 0u; oj < outDoc.emitters[j].outputCount; ++oj) {
+                    if (po.textureGuid == outDoc.emitters[j].outputs[oj].materialGuid) {
+                        char p[128]{};
+                        MakePath2(p, "/emitters/", i, "/outputs/", oi, "/texture");
+                        s.Fail(ErrorCode::InvalidArgument,
+                               "texture GUID conflicts with material GUID declared elsewhere in effect",
+                               StringView(p, strlen(p)), po.textureByteOffset, em.emitterId, 0u, outDoc.assetGuid,
+                               Nef1DiagReason::OutputTextureKindMismatch, i);
+                        outErr = s.GetError();
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     // Graph validation: unique emitterIds, parent resolution, cycles, self-ref, cascade depth <= 2!
@@ -1486,7 +1675,7 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                 MakePath1(p, "/emitters/", i, "/emitterId");
                 s.Fail(ErrorCode::InvalidArgument, "duplicate emitterId", StringView(p, strlen(p)),
                        outDoc.emitters[i].objByteOffset, outDoc.emitters[i].emitterId, outDoc.emitters[i].emitterId,
-                       outDoc.assetGuid);
+                       outDoc.assetGuid, Nef1DiagReason::DuplicateEmitterId, i);
                 outErr = s.GetError();
                 return false;
             }
@@ -1511,7 +1700,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
         MakePath1(p, "/emitters/", i, "/onDeath/source");
         if (found < 0) {
             s.Fail(ErrorCode::NotFound, "onDeath.source references unknown emitterId", StringView(p, strlen(p)),
-                   em.onDeath.sourceByteOffset, em.emitterId, em.onDeath.sourceEmitterId, outDoc.assetGuid);
+                   em.onDeath.sourceByteOffset, em.emitterId, em.onDeath.sourceEmitterId, outDoc.assetGuid,
+                   Nef1DiagReason::MissingParentEmitter, i);
             if (outDiag != nullptr) {
                 outDiag->PushChainId(em.emitterId);
                 outDiag->PushChainId(em.onDeath.sourceEmitterId);
@@ -1521,7 +1711,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
         }
         if (static_cast<uint32_t>(found) == i) {
             s.Fail(ErrorCode::InvalidArgument, "self-referencing onDeath.source", StringView(p, strlen(p)),
-                   em.onDeath.sourceByteOffset, em.emitterId, em.onDeath.sourceEmitterId, outDoc.assetGuid);
+                   em.onDeath.sourceByteOffset, em.emitterId, em.onDeath.sourceEmitterId, outDoc.assetGuid,
+                   Nef1DiagReason::SelfReference, i);
             if (outDiag != nullptr) {
                 outDiag->PushChainId(em.emitterId);
                 outDiag->PushChainId(em.emitterId);
@@ -1548,7 +1739,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
                 MakePath1(p, "/emitters/", i, "/onDeath/source");
                 s.Fail(ErrorCode::InvalidArgument, "cycle detected in onDeath dependency graph",
                        StringView(p, strlen(p)), outDoc.emitters[i].onDeath.sourceByteOffset,
-                       outDoc.emitters[i].emitterId, outDoc.emitters[i].onDeath.sourceEmitterId, outDoc.assetGuid);
+                       outDoc.emitters[i].emitterId, outDoc.emitters[i].onDeath.sourceEmitterId, outDoc.assetGuid,
+                       Nef1DiagReason::DependencyCycle, i);
                 if (outDiag != nullptr) {
                     for (uint32_t k = 0u; k < chainLen; ++k) {
                         outDiag->PushChainId(chain[k]);
@@ -1569,7 +1761,8 @@ bool ParseSourceDocument(StringView utf8Json, uint64_t expectedGuid, Nef1DiagSta
             MakePath1(p, "/emitters/", i, "/onDeath/source");
             s.Fail(ErrorCode::OutOfCapacity, "onDeath cascade depth exceeds 2", StringView(p, strlen(p)),
                    outDoc.emitters[i].onDeath.sourceByteOffset, outDoc.emitters[i].emitterId,
-                   outDoc.emitters[i].onDeath.sourceEmitterId, outDoc.assetGuid);
+                   outDoc.emitters[i].onDeath.sourceEmitterId, outDoc.assetGuid,
+                   Nef1DiagReason::CascadeDepthExceeded, i);
             if (outDiag != nullptr) {
                 for (uint32_t k = 0u; k < chainLen; ++k) {
                     outDiag->PushChainId(chain[k]);
@@ -1687,6 +1880,22 @@ struct UnionFindCompile {
     }
 };
 
+struct CompileScratch {
+    struct TempGroup {
+        uint8_t root = 0u;
+        Nef1GroupRow row{};
+    };
+    FixedArray<Nef1DepRow, 2u * kNef1MaxOutputsPerNode * kNef1MaxNodes> depRows{};
+    FixedArray<Nef1NodeRow, kNef1MaxNodes> nodes{};
+    FixedArray<Nef1BurstRow, kNef1MaxBurstsPerNode * kNef1MaxNodes> bursts{};
+    FixedArray<Nef1DeathEdgeRow, kNef1MaxNodes> edges{};
+    FixedArray<Nef1AlphaKeyRow, kNef1MaxCurveKeys * kNef1MaxNodes> alphaKeys{};
+    FixedArray<Nef1OutputRow, kNef1MaxOutputsPerNode * kNef1MaxNodes> outputs{};
+    FixedArray<Nef1HistoryRow, kNef1MaxOutputsPerNode * kNef1MaxNodes> histories{};
+    FixedArray<Nef1VariantRow, 3u * kNef1MaxOutputsPerNode * kNef1MaxNodes> variants{};
+    FixedArray<TempGroup, kNef1MaxNodes> tempGroups{};
+};
+
 } // namespace
 
 // ============================================================================
@@ -1703,7 +1912,12 @@ Result<Nef1ScanResult> ScanEffectSourceJson(StringView utf8Json, uint64_t expect
             Error{ErrorCode::InvalidArgument, StringView("VFX.NEF1.Scanner"), StringView("invalid allocator"), 0u});
     }
 
-    ParsedEffectDoc doc{};
+    Unique<ParsedEffectDoc> docBox = MakeUnique<ParsedEffectDoc>(allocator);
+    if (!docBox) {
+        return Result<Nef1ScanResult>::Failure(
+            Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Scanner"), StringView("OOM allocating parser doc"), 0u});
+    }
+    ParsedEffectDoc& doc = *docBox;
     Error err{};
     if (!ParseSourceDocument(utf8Json, expectedGuid, Nef1DiagStage::Scan, doc, outDiag, err)) {
         return Result<Nef1ScanResult>::Failure(err);
@@ -1765,11 +1979,23 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
                                                         StringView("invalid allocator or qualityTier"), 0u});
     }
 
-    ParsedEffectDoc doc{};
+    Unique<ParsedEffectDoc> docBox = MakeUnique<ParsedEffectDoc>(allocator);
+    if (!docBox) {
+        return Result<Nef1CompileResult>::Failure(
+            Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Compiler"), StringView("OOM allocating parser doc"), 0u});
+    }
+    ParsedEffectDoc& doc = *docBox;
     Error err{};
     if (!ParseSourceDocument(utf8Json, req.expectedGuid, Nef1DiagStage::Compile, doc, outDiag, err)) {
         return Result<Nef1CompileResult>::Failure(err);
     }
+
+    Unique<CompileScratch> scratchBox = MakeUnique<CompileScratch>(allocator);
+    if (!scratchBox) {
+        return Result<Nef1CompileResult>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Compiler"),
+                                                        StringView("OOM allocating compile scratch"), 0u});
+    }
+    CompileScratch& sc = *scratchBox;
 
     const uint32_t nCount = doc.emitterCount;
 
@@ -1801,8 +2027,10 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
                     outDiag->Reset();
                     outDiag->code = ErrorCode::NotFound;
                     outDiag->stage = Nef1DiagStage::Compile;
+                    outDiag->reason = Nef1DiagReason::UnregisteredDependency;
                     outDiag->assetGuid = doc.assetGuid;
                     outDiag->emitterId = em.emitterId;
+                    outDiag->emitterSourceIndex = i;
                     outDiag->byteOffset = po.materialByteOffset;
                     outDiag->SetFieldPath(StringView(p, strlen(p)));
                     outDiag->SetMessage(StringView("material GUID not registered in dependency catalog"));
@@ -1818,8 +2046,10 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
                     outDiag->Reset();
                     outDiag->code = ErrorCode::NotFound;
                     outDiag->stage = Nef1DiagStage::Compile;
+                    outDiag->reason = Nef1DiagReason::UnregisteredDependency;
                     outDiag->assetGuid = doc.assetGuid;
                     outDiag->emitterId = em.emitterId;
+                    outDiag->emitterSourceIndex = i;
                     outDiag->byteOffset = po.textureByteOffset;
                     outDiag->SetFieldPath(StringView(p, strlen(p)));
                     outDiag->SetMessage(StringView("texture GUID not registered in dependency catalog"));
@@ -1871,7 +2101,7 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
     }
 
     // 3. Build sorted unique D table.
-    FixedArray<Nef1DepRow, 2u * kNef1MaxOutputsPerNode * kNef1MaxNodes> depRows{};
+    auto& depRows = sc.depRows;
     uint32_t dCount = 0u;
     auto addDep = [&](uint64_t guid, uint16_t kind) noexcept -> void {
         uint32_t depVar = req.variant;
@@ -1919,16 +2149,16 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
     };
 
     // 4. Build B, E, K, H, N (initial), O (initial) tables in topological order.
-    FixedArray<Nef1NodeRow, kNef1MaxNodes> nodes{};
-    FixedArray<Nef1BurstRow, kNef1MaxBurstsPerNode * kNef1MaxNodes> bursts{};
+    auto& nodes = sc.nodes;
+    auto& bursts = sc.bursts;
     uint32_t bCount = 0u;
-    FixedArray<Nef1DeathEdgeRow, kNef1MaxNodes> edges{};
+    auto& edges = sc.edges;
     uint32_t eCount = 0u;
-    FixedArray<Nef1AlphaKeyRow, kNef1MaxCurveKeys * kNef1MaxNodes> alphaKeys{};
+    auto& alphaKeys = sc.alphaKeys;
     uint32_t kCount = 0u;
-    FixedArray<Nef1OutputRow, kNef1MaxOutputsPerNode * kNef1MaxNodes> outputs{};
+    auto& outputs = sc.outputs;
     uint32_t oCount = 0u;
-    FixedArray<Nef1HistoryRow, kNef1MaxOutputsPerNode * kNef1MaxNodes> histories{};
+    auto& histories = sc.histories;
     uint32_t hCount = 0u;
 
     UnionFindCompile uf;
@@ -2038,11 +2268,8 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
     }
 
     // 5. Build dependency groups G sorted by minEmitterId, compute semanticCandidates & budgets.
-    struct TempGroup {
-        uint8_t root = 0u;
-        Nef1GroupRow row{};
-    };
-    FixedArray<TempGroup, kNef1MaxNodes> tempGroups{};
+    using TempGroup = CompileScratch::TempGroup;
+    auto& tempGroups = sc.tempGroups;
     uint32_t gCount = 0u;
 
     for (uint32_t t = 0u; t < nCount; ++t) {
@@ -2269,6 +2496,7 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
                 outDiag->Reset();
                 outDiag->code = ErrorCode::UnsupportedPlatform;
                 outDiag->stage = Nef1DiagStage::Compile;
+                outDiag->reason = Nef1DiagReason::OutputMissingTargetVariant;
                 outDiag->assetGuid = doc.assetGuid;
                 outDiag->emitterId = gr.minEmitterId;
                 outDiag->SetTableName(StringView("G"));
@@ -2282,7 +2510,7 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
         gr.bundledCandidates = groupBundled;
     }
 
-    FixedArray<Nef1VariantRow, 3u * kNef1MaxOutputsPerNode * kNef1MaxNodes> variants{};
+    auto& variants = sc.variants;
     uint32_t vCount = 0u;
     for (uint32_t o = 0u; o < oCount; ++o) {
         const uint32_t g = nodes[outputs[o].nodeRow].groupRow;
@@ -2325,8 +2553,27 @@ Result<Nef1CompileResult> CompileEffectSourceToNef1(StringView utf8Json, const N
     if (totalParentEvents > parentLimit ||
         (req.maxLiveSlotsLimit != 0u && totalLiveSlots > req.maxLiveSlotsLimit) ||
         (req.maxHistoryPointsLimit != 0u && totalHistoryPoints > req.maxHistoryPointsLimit)) {
-        return Result<Nef1CompileResult>::Failure(Error{ErrorCode::OutOfCapacity, StringView("VFX.NEF1.Compiler"),
-                                                        StringView("effect exceeds configured capacity budget"), 0u});
+        const char* budgetMsg = "effect exceeds configured capacity budget";
+        uint32_t badVal = totalLiveSlots;
+        if (totalParentEvents > parentLimit) {
+            budgetMsg = "total parent death events per step exceed configured limit";
+            badVal = totalParentEvents;
+        } else if (req.maxHistoryPointsLimit != 0u && totalHistoryPoints > req.maxHistoryPointsLimit) {
+            budgetMsg = "total trail history points exceed configured limit";
+            badVal = totalHistoryPoints;
+        }
+        if (outDiag != nullptr) {
+            outDiag->Reset();
+            outDiag->code = ErrorCode::OutOfCapacity;
+            outDiag->stage = Nef1DiagStage::Compile;
+            outDiag->reason = Nef1DiagReason::BudgetExceeded;
+            outDiag->assetGuid = doc.assetGuid;
+            outDiag->badValue = badVal;
+            outDiag->SetFieldPath(StringView("/emitters"));
+            outDiag->SetMessage(StringView(budgetMsg));
+        }
+        return Result<Nef1CompileResult>::Failure(
+            Error{ErrorCode::OutOfCapacity, StringView("VFX.NEF1.Compiler"), StringView(budgetMsg), 0u});
     }
 
     // 8. Compute section offsets & serialize canonical NBL1 + NEF1 v1 little-endian stream.
@@ -2537,6 +2784,7 @@ Result<Nef1Plan> ReadbackValidateNef1(Span<const uint8_t> nbl1Blob, const Nef1Re
             outDiag->Reset();
             outDiag->code = ErrorCode::InvalidArgument;
             outDiag->stage = Nef1DiagStage::Readback;
+            outDiag->reason = Nef1DiagReason::GuidMismatch;
             outDiag->assetGuid = hdr.assetGuid;
             outDiag->SetTableName(StringView("HEADER"));
             outDiag->byteOffset = 16u;
@@ -2550,6 +2798,7 @@ Result<Nef1Plan> ReadbackValidateNef1(Span<const uint8_t> nbl1Blob, const Nef1Re
             outDiag->Reset();
             outDiag->code = ErrorCode::InvalidArgument;
             outDiag->stage = Nef1DiagStage::Readback;
+            outDiag->reason = Nef1DiagReason::SemanticMismatch;
             outDiag->assetGuid = hdr.assetGuid;
             outDiag->SetTableName(StringView("HEADER"));
             outDiag->byteOffset = 32u;
@@ -2563,6 +2812,7 @@ Result<Nef1Plan> ReadbackValidateNef1(Span<const uint8_t> nbl1Blob, const Nef1Re
             outDiag->Reset();
             outDiag->code = ErrorCode::InvalidArgument;
             outDiag->stage = Nef1DiagStage::Readback;
+            outDiag->reason = Nef1DiagReason::SemanticMismatch;
             outDiag->assetGuid = hdr.assetGuid;
             outDiag->SetTableName(StringView("HEADER"));
             outDiag->byteOffset = 14u;
@@ -2572,6 +2822,405 @@ Result<Nef1Plan> ReadbackValidateNef1(Span<const uint8_t> nbl1Blob, const Nef1Re
                                                StringView("qualityTier mismatch"), 14u});
     }
     return res;
+}
+
+// ============================================================================
+// Artist & CI Preflight Analysis + Deterministic JSON Serialization
+// ============================================================================
+
+namespace {
+
+bool AppendStr(Array<char>& out, const char* data, size_t len) noexcept {
+    if (len == 0u) {
+        return true;
+    }
+    if (out.Size() + len > out.Capacity()) {
+        size_t nextCap = out.Capacity() == 0u ? 1024u : out.Capacity() * 2u;
+        while (nextCap < out.Size() + len) {
+            if (nextCap > (SIZE_MAX / 2u)) {
+                return false;
+            }
+            nextCap *= 2u;
+        }
+        if (!out.Reserve(nextCap)) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        if (!out.TryPushBack(data[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AppendLiteral(Array<char>& out, const char* lit) noexcept {
+    return AppendStr(out, lit, strlen(lit));
+}
+
+bool AppendJsonEscapedString(Array<char>& out, StringView sv) noexcept {
+    if (!AppendLiteral(out, "\"")) {
+        return false;
+    }
+    for (size_t i = 0u; i < sv.Size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(sv[i]);
+        if (c == '"' || c == '\\') {
+            char esc[2] = {'\\', static_cast<char>(c)};
+            if (!AppendStr(out, esc, 2u)) {
+                return false;
+            }
+        } else if (c == '\n') {
+            if (!AppendLiteral(out, "\\n")) return false;
+        } else if (c == '\r') {
+            if (!AppendLiteral(out, "\\r")) return false;
+        } else if (c == '\t') {
+            if (!AppendLiteral(out, "\\t")) return false;
+        } else if (c < 0x20u) {
+            char hex[8]{};
+            const int n = snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned>(c));
+            if (n <= 0 || !AppendStr(out, hex, static_cast<size_t>(n))) return false;
+        } else {
+            const char ch = static_cast<char>(c);
+            if (!AppendStr(out, &ch, 1u)) return false;
+        }
+    }
+    return AppendLiteral(out, "\"");
+}
+
+bool AppendU64(Array<char>& out, uint64_t val) noexcept {
+    char buf[32]{};
+    const int n = snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(val));
+    return n > 0 && AppendStr(out, buf, static_cast<size_t>(n));
+}
+
+bool AppendPathBitArray(Array<char>& out, uint8_t mask) noexcept {
+    if (!AppendLiteral(out, "[")) return false;
+    bool first = true;
+    static constexpr uint8_t kBits[3] = {Nef1Path_Cpu, Nef1Path_Analytic, Nef1Path_Compute};
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if ((mask & kBits[i]) != 0u) {
+            if (!first && !AppendLiteral(out, ",")) return false;
+            first = false;
+            const char* name = Nef1PathBitName(kBits[i]);
+            if (!AppendJsonEscapedString(out, StringView(name, strlen(name)))) return false;
+        }
+    }
+    return AppendLiteral(out, "]");
+}
+
+void PushWarning(Array<Nef1AuthoringWarning>& warnings, Nef1WarningCode code, uint32_t emitterId, uint32_t byteOffset,
+                 StringView fieldPath, StringView message) noexcept {
+    Nef1AuthoringWarning w{};
+    w.code = code;
+    w.emitterId = emitterId;
+    w.byteOffset = byteOffset;
+    const size_t fpLen = fieldPath.Size() < (sizeof(w.fieldPath) - 1u) ? fieldPath.Size() : (sizeof(w.fieldPath) - 1u);
+    if (fpLen > 0u && fieldPath.Data() != nullptr) {
+        memcpy(w.fieldPath, fieldPath.Data(), fpLen);
+    }
+    const size_t msgLen = message.Size() < (sizeof(w.message) - 1u) ? message.Size() : (sizeof(w.message) - 1u);
+    if (msgLen > 0u && message.Data() != nullptr) {
+        memcpy(w.message, message.Data(), msgLen);
+    }
+    if (warnings.Size() == warnings.Capacity()) {
+        const size_t nextCap = warnings.Capacity() == 0u ? 16u : warnings.Capacity() * 2u;
+        if (!warnings.Reserve(nextCap)) {
+            return;
+        }
+    }
+    (void)warnings.TryPushBack(w);
+}
+
+} // namespace
+
+Result<Nef1PreflightReport> PreflightEffectSourceJson(StringView utf8Json, const Nef1CompileRequest& req,
+                                                      AllocatorContext allocator, Nef1Diagnostic* outDiag) noexcept {
+    if (outDiag != nullptr) {
+        outDiag->Reset();
+    }
+    if (!allocator.IsValid()) {
+        return Result<Nef1PreflightReport>::Failure(Error{ErrorCode::InvalidArgument, StringView("VFX.NEF1.Preflight"),
+                                                          StringView("invalid allocator"), 0u});
+    }
+
+    // Parse source document for rich source-offset authoring warnings (heap-allocated to keep WASM stack lean).
+    Unique<ParsedEffectDoc> docBox = MakeUnique<ParsedEffectDoc>(allocator);
+    if (!docBox) {
+        return Result<Nef1PreflightReport>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Preflight"),
+                                                          StringView("OOM allocating parser doc"), 0u});
+    }
+    ParsedEffectDoc& doc = *docBox;
+    Error parseErr{};
+    if (!ParseSourceDocument(utf8Json, req.expectedGuid, Nef1DiagStage::Compile, doc, outDiag, parseErr)) {
+        return Result<Nef1PreflightReport>::Failure(parseErr);
+    }
+
+    Nef1CompileRequest compileReq = req;
+    compileReq.verifyRoundTrip = true;
+    Result<Nef1CompileResult> compiled = CompileEffectSourceToNef1(utf8Json, compileReq, allocator, outDiag);
+    if (compiled.IsErr()) {
+        return Result<Nef1PreflightReport>::Failure(compiled.GetError());
+    }
+
+    const Nef1CompileResult& cr = compiled.Value();
+    const Nef1Plan& plan = cr.VerifiedPlan();
+    const Nef1BudgetReport budget = EstimateNef1PlanBudget(plan);
+
+    Nef1PreflightReport report;
+    report.m_budget = budget;
+    report.m_sourceSha256 = ComputeSha256(utf8Json);
+    report.m_bodySha256 = cr.BodySha256();
+    report.m_envelopeSha256 = cr.EnvelopeSha256();
+    report.m_blobBytes = static_cast<uint32_t>(cr.Nbl1Blob().Size());
+    report.m_bodyBytes = static_cast<uint32_t>(cr.Nef1Body().Size());
+    report.m_warnings = Array<Nef1AuthoringWarning>(allocator);
+    report.m_excluded = Array<Nef1ExcludedCandidate>(allocator);
+
+    const Span<const Nef1ExcludedCandidate> exSpan = cr.ExcludedCandidates();
+    if (!exSpan.IsEmpty()) {
+        if (!report.m_excluded.Reserve(exSpan.Size())) {
+            return Result<Nef1PreflightReport>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Preflight"),
+                                                              StringView("OOM copying excluded candidates"), 0u});
+        }
+        for (size_t i = 0u; i < exSpan.Size(); ++i) {
+            (void)report.m_excluded.TryPushBack(exSpan.Data()[i]);
+        }
+    }
+
+    // Collect deterministic authoring & budget warnings in canonical source order.
+    for (uint32_t i = 0u; i < doc.emitterCount; ++i) {
+        const ParsedEmitter& em = doc.emitters[i];
+        char pathBuf[128]{};
+
+        // 1. Alpha curve float32 quantization drift warning.
+        for (uint32_t ki = 0u; ki < em.alphaKeyCount; ++ki) {
+            if (em.alphaKeyMeta[ki].hasQuantizationDrift) {
+                MakePath2(pathBuf, "/emitters/", i, "/alpha/", ki, "");
+                PushWarning(report.m_warnings, Nef1WarningCode::CurveQuantizationDrift, em.emitterId,
+                            em.alphaKeyMeta[ki].byteOffset, StringView(pathBuf, strlen(pathBuf)),
+                            StringView("alpha key value drifts > 1e-5 after float32 quantization"));
+            }
+        }
+
+        // 2. Burst exceeds maxParticles warning (spawns will be dropped when pool fills).
+        uint64_t totalBursts = 0u;
+        for (uint32_t bi = 0u; bi < em.burstCount; ++bi) {
+            totalBursts += em.bursts[bi].count;
+            if (em.bursts[bi].count > em.maxParticles) {
+                MakePath2(pathBuf, "/emitters/", i, "/bursts/", bi, "/count");
+                PushWarning(report.m_warnings, Nef1WarningCode::BurstExceedsMaxParticles, em.emitterId,
+                            em.bursts[bi].byteOffset, StringView(pathBuf, strlen(pathBuf)),
+                            StringView("single burst count exceeds emitter maxParticles; excess spawns will drop"));
+            }
+        }
+        if (em.burstCount > 1u && totalBursts > em.maxParticles) {
+            MakePath1(pathBuf, "/emitters/", i, "/bursts");
+            PushWarning(report.m_warnings, Nef1WarningCode::BurstExceedsMaxParticles, em.emitterId, em.objByteOffset,
+                        StringView(pathBuf, strlen(pathBuf)),
+                        StringView("cumulative burst spawns exceed maxParticles; overlapping waves may drop spawns"));
+        }
+
+        // 3. Single-step lifetime warning.
+        uint64_t lifeSteps = 0u;
+        if (CheckedLifetimeNsToSteps(em.lifetimeNs, doc.stepHz, lifeSteps) && lifeSteps <= 1u) {
+            MakePath1(pathBuf, "/emitters/", i, "/lifetime");
+            PushWarning(report.m_warnings, Nef1WarningCode::ShortLifetimeSingleStep, em.emitterId,
+                        em.lifetimeByteOffset, StringView(pathBuf, strlen(pathBuf)),
+                        StringView("emitter lifetime resolves to <= 1 simulation step at configured stepHz"));
+        }
+
+        // 4. Speed limit set on stationary emitter without onDeath inheritance.
+        if (em.hasSpeedLimit && !em.onDeath.present && em.velX == 0.0f && em.velY == 0.0f) {
+            MakePath1(pathBuf, "/emitters/", i, "/speedLimit");
+            PushWarning(report.m_warnings, Nef1WarningCode::UnusedSpeedLimitSlack, em.emitterId,
+                        em.speedLimitByteOffset, StringView(pathBuf, strlen(pathBuf)),
+                        StringView("speedLimit is set with zero velocity and no death inheritance; disables analytic GPU path"));
+        }
+
+        // 5. High per-emitter output count warning.
+        if (em.outputCount >= 3u) {
+            MakePath1(pathBuf, "/emitters/", i, "/outputs");
+            PushWarning(report.m_warnings, Nef1WarningCode::HighOutputCountPerEmitter, em.emitterId, em.objByteOffset,
+                        StringView(pathBuf, strlen(pathBuf)),
+                        StringView("emitter declares >= 3 outputs; review overdraw and draw-call multiplier"));
+        }
+    }
+
+    // Group-level & effect-level warnings.
+    for (uint32_t g = 0u; g < budget.groupCount; ++g) {
+        const Nef1GroupBudgetEstimate& ge = budget.groups[g];
+        if ((ge.semanticCandidates & Nef1Path_Analytic) == 0u) {
+            PushWarning(report.m_warnings, Nef1WarningCode::AnalyticExcludedByFeature, ge.minEmitterId, 0u,
+                        StringView("/emitters"),
+                        StringView("dependency group excluded from analytic GPU path by speedLimit, onDeath, or trail"));
+        }
+        if (doc.mode == static_cast<uint8_t>(Nef1SimMode::ForceGpu) &&
+            (ge.bundledCandidates & (Nef1Path_Analytic | Nef1Path_Compute)) == 0u) {
+            PushWarning(report.m_warnings, Nef1WarningCode::ForceGpuWithoutBundledGpu, ge.minEmitterId, 0u,
+                        StringView("/mode"),
+                        StringView("mode is force_gpu but dependency group has no bundled GPU variant"));
+        }
+    }
+
+    if (budget.totalMaxLiveSlots > 4096u) {
+        PushWarning(report.m_warnings, Nef1WarningCode::HighLiveSlotCount, 0u, 0u, StringView("/emitters"),
+                    StringView("total maxLiveSlots exceeds 4096 advisory threshold"));
+    }
+    if (budget.totalMaxHistoryPoints > 4096u || budget.peakCpuBytes > (UINT64_C(1024) * 1024u)) {
+        PushWarning(report.m_warnings, Nef1WarningCode::LargeHistoryFootprint, 0u, 0u, StringView("/emitters"),
+                    StringView("estimated peak CPU memory or trail history exceeds 1 MiB / 4096-point advisory"));
+    }
+    if (budget.totalMaxCascadeBirthRequestsPerStep > 64u) {
+        PushWarning(report.m_warnings, Nef1WarningCode::CascadeAmplificationHigh, 0u, 0u, StringView("/emitters"),
+                    StringView("cascade birth requests per step exceed 64 advisory threshold"));
+    }
+
+    report.m_valid = true;
+    return Result<Nef1PreflightReport>::Success(std::move(report));
+}
+
+Result<void> FormatPreflightReportJson(const Nef1PreflightReport& report, Array<char>& outJson) noexcept {
+    if (!report.IsValid()) {
+        return Result<void>::Failure(Error{ErrorCode::InvalidArgument, StringView("VFX.NEF1.Preflight"),
+                                           StringView("invalid preflight report"), 0u});
+    }
+    outJson.Clear();
+
+    const Nef1BudgetReport& b = report.Budget();
+    char guidHex[17]{};
+    char srcSha[65]{};
+    char envSha[65]{};
+    char bodySha[65]{};
+    FormatNef1GuidHex16(b.assetGuid, guidHex);
+    FormatSha256Hex(report.SourceSha256(), srcSha);
+    FormatSha256Hex(report.EnvelopeSha256(), envSha);
+    FormatSha256Hex(report.BodySha256(), bodySha);
+
+    bool ok = true;
+    ok = ok && AppendLiteral(outJson, "{\"ok\":true,\"assetGuid\":") &&
+         AppendJsonEscapedString(outJson, StringView(guidHex, 16u));
+    ok = ok && AppendLiteral(outJson, ",\"sourceSha256\":") &&
+         AppendJsonEscapedString(outJson, StringView(srcSha, 64u));
+    ok = ok && AppendLiteral(outJson, ",\"envelopeSha256\":") &&
+         AppendJsonEscapedString(outJson, StringView(envSha, 64u));
+    ok = ok && AppendLiteral(outJson, ",\"bodySha256\":") &&
+         AppendJsonEscapedString(outJson, StringView(bodySha, 64u));
+    ok = ok && AppendLiteral(outJson, ",\"blobBytes\":") && AppendU64(outJson, report.BlobBytes());
+    ok = ok && AppendLiteral(outJson, ",\"bodyBytes\":") && AppendU64(outJson, report.BodyBytes());
+    ok = ok && AppendLiteral(outJson, ",\"stepHz\":") && AppendU64(outJson, b.stepHz);
+    const char* modeName = Nef1SimModeName(b.simMode);
+    const char* tierName = Nef1QualityTierName(b.qualityTier);
+    ok = ok && AppendLiteral(outJson, ",\"mode\":") &&
+         AppendJsonEscapedString(outJson, StringView(modeName, strlen(modeName)));
+    ok = ok && AppendLiteral(outJson, ",\"qualityTier\":") &&
+         AppendJsonEscapedString(outJson, StringView(tierName, strlen(tierName)));
+    ok = ok && AppendLiteral(outJson, ",\"emitterCount\":") && AppendU64(outJson, b.emitterCount);
+    ok = ok && AppendLiteral(outJson, ",\"groupCount\":") && AppendU64(outJson, b.groupCount);
+    ok = ok && AppendLiteral(outJson, ",\"outputCount\":") && AppendU64(outJson, b.outputCount);
+    ok = ok && AppendLiteral(outJson, ",\"deathEdgeCount\":") && AppendU64(outJson, b.deathEdgeCount);
+
+    ok = ok && AppendLiteral(outJson, ",\"totals\":{\"maxLiveSlots\":") && AppendU64(outJson, b.totalMaxLiveSlots);
+    ok = ok && AppendLiteral(outJson, ",\"maxHistoryPoints\":") && AppendU64(outJson, b.totalMaxHistoryPoints);
+    ok = ok && AppendLiteral(outJson, ",\"maxParentEventsPerStep\":") &&
+         AppendU64(outJson, b.totalMaxParentEventsPerStep);
+    ok = ok && AppendLiteral(outJson, ",\"maxCascadeBirthRequestsPerStep\":") &&
+         AppendU64(outJson, b.totalMaxCascadeBirthRequestsPerStep);
+    ok = ok && AppendLiteral(outJson, "}");
+
+    ok = ok && AppendLiteral(outJson, ",\"estimatedPeakMemoryBytes\":{\"cpu\":") && AppendU64(outJson, b.peakCpuBytes);
+    ok = ok && AppendLiteral(outJson, ",\"analytic\":") && AppendU64(outJson, b.peakAnalyticBytes);
+    ok = ok && AppendLiteral(outJson, ",\"compute\":") && AppendU64(outJson, b.peakComputeBytes);
+    ok = ok && AppendLiteral(outJson, ",\"planBody\":") && AppendU64(outJson, b.planBodyBytes);
+    ok = ok && AppendLiteral(outJson, "}");
+
+    ok = ok && AppendLiteral(outJson, ",\"groups\":[");
+    for (uint32_t g = 0u; g < b.groupCount && ok; ++g) {
+        const Nef1GroupBudgetEstimate& ge = b.groups[g];
+        if (g > 0u) ok = ok && AppendLiteral(outJson, ",");
+        ok = ok && AppendLiteral(outJson, "{\"groupRow\":") && AppendU64(outJson, ge.groupRow);
+        ok = ok && AppendLiteral(outJson, ",\"minEmitterId\":") && AppendU64(outJson, ge.minEmitterId);
+        ok = ok && AppendLiteral(outJson, ",\"memberBitmap\":") && AppendU64(outJson, ge.memberBitmap);
+        ok = ok && AppendLiteral(outJson, ",\"nodeCount\":") && AppendU64(outJson, ge.nodeCount);
+        ok = ok && AppendLiteral(outJson, ",\"maxLiveSlots\":") && AppendU64(outJson, ge.maxLiveSlots);
+        ok = ok && AppendLiteral(outJson, ",\"maxHistoryPoints\":") && AppendU64(outJson, ge.maxHistoryPoints);
+        ok = ok && AppendLiteral(outJson, ",\"maxParentEventsPerStep\":") &&
+             AppendU64(outJson, ge.maxParentEventsPerStep);
+        ok = ok && AppendLiteral(outJson, ",\"maxCascadeBirthRequestsPerStep\":") &&
+             AppendU64(outJson, ge.maxCascadeBirthRequestsPerStep);
+        ok = ok && AppendLiteral(outJson, ",\"semanticCandidates\":") &&
+             AppendPathBitArray(outJson, ge.semanticCandidates);
+        ok = ok && AppendLiteral(outJson, ",\"bundledCandidates\":") &&
+             AppendPathBitArray(outJson, ge.bundledCandidates);
+        ok = ok && AppendLiteral(outJson, ",\"peakCpuBytes\":") && AppendU64(outJson, ge.peakCpuBytes);
+        ok = ok && AppendLiteral(outJson, ",\"peakAnalyticBytes\":") && AppendU64(outJson, ge.peakAnalyticBytes);
+        ok = ok && AppendLiteral(outJson, ",\"peakComputeBytes\":") && AppendU64(outJson, ge.peakComputeBytes);
+        ok = ok && AppendLiteral(outJson, "}");
+    }
+    ok = ok && AppendLiteral(outJson, "]");
+
+    ok = ok && AppendLiteral(outJson, ",\"recommendedPathsByTier\":[");
+    for (uint8_t t = 0u; t < 4u && ok; ++t) {
+        const Nef1TierPathRecommendation& tr = b.tierRecommendations[t];
+        const char* tName = Nef1QualityTierName(t);
+        if (t > 0u) ok = ok && AppendLiteral(outJson, ",");
+        ok = ok && AppendLiteral(outJson, "{\"tier\":") &&
+             AppendJsonEscapedString(outJson, StringView(tName, strlen(tName)));
+        ok = ok && AppendLiteral(outJson, ",\"scaledLiveSlots\":") && AppendU64(outJson, tr.scaledLiveSlots);
+        ok = ok && AppendLiteral(outJson, ",\"scaledHistoryPoints\":") && AppendU64(outJson, tr.scaledHistoryPoints);
+        ok = ok && AppendLiteral(outJson, ",\"estimatedCpuBytes\":") && AppendU64(outJson, tr.estimatedCpuBytes);
+        ok = ok && AppendLiteral(outJson, ",\"estimatedAnalyticBytes\":") &&
+             AppendU64(outJson, tr.estimatedAnalyticBytes);
+        ok = ok && AppendLiteral(outJson, ",\"estimatedComputeBytes\":") &&
+             AppendU64(outJson, tr.estimatedComputeBytes);
+        ok = ok && AppendLiteral(outJson, ",\"allGroupsSatisfied\":") &&
+             AppendLiteral(outJson, tr.allGroupsSatisfied ? "true" : "false");
+        ok = ok && AppendLiteral(outJson, ",\"groupPaths\":[");
+        for (uint32_t g = 0u; g < b.groupCount && ok; ++g) {
+            if (g > 0u) ok = ok && AppendLiteral(outJson, ",");
+            const char* pName = Nef1PathBitName(tr.recommendedGroupPaths[g]);
+            ok = ok && AppendJsonEscapedString(outJson, StringView(pName, strlen(pName)));
+        }
+        ok = ok && AppendLiteral(outJson, "]}");
+    }
+    ok = ok && AppendLiteral(outJson, "]");
+
+    ok = ok && AppendLiteral(outJson, ",\"excludedCandidates\":[");
+    const Span<const Nef1ExcludedCandidate> exSpan = report.ExcludedCandidates();
+    for (size_t i = 0u; i < exSpan.Size() && ok; ++i) {
+        const Nef1ExcludedCandidate& ex = exSpan.Data()[i];
+        const char* pName = Nef1PathBitName(ex.pathBit);
+        if (i > 0u) ok = ok && AppendLiteral(outJson, ",");
+        ok = ok && AppendLiteral(outJson, "{\"groupRow\":") && AppendU64(outJson, ex.groupRow);
+        ok = ok && AppendLiteral(outJson, ",\"minEmitterId\":") && AppendU64(outJson, ex.minEmitterId);
+        ok = ok && AppendLiteral(outJson, ",\"path\":") &&
+             AppendJsonEscapedString(outJson, StringView(pName, strlen(pName)));
+        ok = ok && AppendLiteral(outJson, ",\"reason\":") &&
+             AppendJsonEscapedString(outJson, StringView(ex.reason, strlen(ex.reason)));
+        ok = ok && AppendLiteral(outJson, "}");
+    }
+    ok = ok && AppendLiteral(outJson, "]");
+
+    ok = ok && AppendLiteral(outJson, ",\"warnings\":[");
+    const Span<const Nef1AuthoringWarning> wSpan = report.Warnings();
+    for (size_t i = 0u; i < wSpan.Size() && ok; ++i) {
+        const Nef1AuthoringWarning& w = wSpan.Data()[i];
+        const char* wCode = Nef1WarningCodeName(w.code);
+        if (i > 0u) ok = ok && AppendLiteral(outJson, ",");
+        ok = ok && AppendLiteral(outJson, "{\"code\":") &&
+             AppendJsonEscapedString(outJson, StringView(wCode, strlen(wCode)));
+        ok = ok && AppendLiteral(outJson, ",\"emitterId\":") && AppendU64(outJson, w.emitterId);
+        ok = ok && AppendLiteral(outJson, ",\"byteOffset\":") && AppendU64(outJson, w.byteOffset);
+        ok = ok && AppendLiteral(outJson, ",\"fieldPath\":") && AppendJsonEscapedString(outJson, w.FieldPathView());
+        ok = ok && AppendLiteral(outJson, ",\"message\":") && AppendJsonEscapedString(outJson, w.MessageView());
+        ok = ok && AppendLiteral(outJson, "}");
+    }
+    ok = ok && AppendLiteral(outJson, "]}");
+
+    if (!ok) {
+        return Result<void>::Failure(Error{ErrorCode::OutOfMemory, StringView("VFX.NEF1.Preflight"),
+                                           StringView("OOM serializing preflight JSON"), 0u});
+    }
+    return Result<void>::Success();
 }
 
 } // namespace nova::vfx

@@ -66,26 +66,81 @@ bool WriteWholeFile(const char* path, Span<const uint8_t> bytes) noexcept {
     return written == bytes.Size();
 }
 
+void PrintEscapedJsonString(FILE* stream, const char* s) noexcept {
+    fputc('"', stream);
+    if (s != nullptr) {
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p != '\0'; ++p) {
+            if (*p == '"' || *p == '\\') {
+                fputc('\\', stream);
+                fputc(static_cast<int>(*p), stream);
+            } else if (*p == '\n') {
+                fputs("\\n", stream);
+            } else if (*p == '\r') {
+                fputs("\\r", stream);
+            } else if (*p == '\t') {
+                fputs("\\t", stream);
+            } else if (*p < 0x20u) {
+                fprintf(stream, "\\u%04x", static_cast<unsigned>(*p));
+            } else {
+                fputc(static_cast<int>(*p), stream);
+            }
+        }
+    }
+    fputc('"', stream);
+}
+
 void PrintDiagJson(const Nef1Diagnostic& d) noexcept {
     char guidHex[17]{};
     FormatNef1GuidHex16(d.assetGuid, guidHex);
     fprintf(stderr,
-            "{\"ok\":false,\"stage\":%u,\"code\":%u,\"assetGuid\":\"%s\",\"emitterId\":%u,"
-            "\"badValue\":%u,\"table\":\"%s\",\"row\":%u,\"byteOffset\":%u,\"fieldPath\":\"%s\",\"message\":\"%s\"}\n",
-            static_cast<unsigned>(d.stage), static_cast<unsigned>(d.code), guidHex, d.emitterId, d.badValue,
-            d.tableName, d.rowIndex, d.byteOffset, d.fieldPath, d.message);
+            "{\"ok\":false,\"stage\":%u,\"code\":%u,\"reason\":\"%s\",\"assetGuid\":\"%s\",\"emitterId\":%u,"
+            "\"badValue\":%u,\"table\":",
+            static_cast<unsigned>(d.stage), static_cast<unsigned>(d.code), d.ReasonName(), guidHex, d.emitterId,
+            d.badValue);
+    PrintEscapedJsonString(stderr, d.tableName);
+    fprintf(stderr, ",\"row\":%u,\"byteOffset\":%u,\"fieldPath\":", d.rowIndex, d.byteOffset);
+    PrintEscapedJsonString(stderr, d.fieldPath);
+    fprintf(stderr, ",\"message\":");
+    PrintEscapedJsonString(stderr, d.message);
+    if (d.idChainCount > 0u) {
+        fprintf(stderr, ",\"idChain\":[");
+        for (uint32_t i = 0u; i < d.idChainCount; ++i) {
+            fprintf(stderr, "%s%u", i == 0u ? "" : ",", d.idChain[i]);
+        }
+        fprintf(stderr, "]");
+    }
+    fprintf(stderr, "}\n");
+}
+
+void ConfigureTargetVariants(Nef1CompileRequest& req, Nef1TargetVariantSpec liveVariants[5], bool testReflection,
+                             bool liveBurst, bool liveTimed) noexcept {
+    if (testReflection) {
+        req.useDefaultTestReflection = true;
+        req.targetVariants = {};
+        return;
+    }
+    req.useDefaultTestReflection = false;
+    constexpr uint8_t quad = static_cast<uint8_t>(Nef1OutputKind::Quad);
+    constexpr uint8_t trail = static_cast<uint8_t>(Nef1OutputKind::Trail);
+    liveVariants[0] = {0u, quad, Nef1Path_Cpu, 1u, ComputeSha256(StringView("NEF1/CpuQuad/1")), false};
+    liveVariants[1] = {0u, trail, Nef1Path_Cpu, 3u, ComputeSha256(StringView("NEF1/CpuTrail/1")), false};
+    liveVariants[2] = {0u, quad, Nef1Path_Compute, kNef1BurstLayoutV1, Nef1BurstLayoutDigest(), false};
+    liveVariants[3] = {0u, quad, Nef1Path_Compute, kNef1TimedLayoutV1, Nef1TimedLayoutDigest(), false};
+    liveVariants[4] = {0u, trail, Nef1Path_Compute, kNef1TimedLayoutV1, Nef1TimedLayoutDigest(), false};
+    req.targetVariants = {liveVariants, liveTimed ? 5u : (liveBurst ? 3u : 2u)};
 }
 
 } // namespace
 
-// Host-only CLI entry point for P09 Asset Baker (effect-cook.md §1):
+// Host-only CLI entry point for P09 Asset Baker & CI Preflight (effect-cook.md §1):
 //   nova_vfx_cook_cli validate-emitter <schema-1.json>
-//   nova_vfx_cook_cli scan     <source.json> [expectedGuidHex16]
-//   nova_vfx_cook_cli compile  <source.json> <output.nbl1> [--tier 0..3] [--variant N] [--test-reflection|--live-burst|--live-timed]
-//   nova_vfx_cook_cli readback <input.nbl1>  [expectedSha256Hex]
+//   nova_vfx_cook_cli scan      <source.json> [expectedGuidHex16]
+//   nova_vfx_cook_cli compile   <source.json> <output.nbl1> [--tier 0..3] [--variant N] [--test-reflection|--live-burst|--live-timed] [--preflight-out <report.json>]
+//   nova_vfx_cook_cli preflight <source.json> [--tier 0..3] [--variant N] [--test-reflection|--live-burst|--live-timed]
+//   nova_vfx_cook_cli readback  <input.nbl1>  [expectedSha256Hex]
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: nova_vfx_cook_cli <scan|compile|readback|validate-emitter> <input> [args...]\n");
+        fprintf(stderr, "Usage: nova_vfx_cook_cli <scan|compile|preflight|readback|validate-emitter> <input> [args...]\n");
         return 2;
     }
 
@@ -102,15 +157,20 @@ int main(int argc, char** argv) {
     if (op == StringView("validate-emitter")) {
         if (argc != 3) return 2;
         const StringView src(reinterpret_cast<const char*>(inputBytes.Data()), inputBytes.Size());
+        VfxLoadDiagnostic loadDiag{};
         VfxLoadOptions opts{};
         opts.tier = VfxQualityTier::High;
         opts.builtinCanvas = true;
+        opts.diagnostic = &loadDiag;
         const auto result = LoadEmitterFromJson(src, opts);
         if (result.IsErr()) {
             const Error& e = result.GetError();
-            fprintf(stderr, "VFX emitter rejected (code=%u, position=%u): %.*s\n",
-                    static_cast<unsigned>(e.code), static_cast<unsigned>(e.position),
-                    static_cast<int>(e.message.Size()), e.message.Data());
+            fprintf(stderr,
+                    "VFX emitter rejected (code=%u, reason=%s, emitterId=%llu, fieldPath=%s, position=%u): %.*s\n",
+                    static_cast<unsigned>(e.code), loadDiag.ReasonName(),
+                    static_cast<unsigned long long>(loadDiag.emitterId),
+                    loadDiag.fieldPath[0] != '\0' ? loadDiag.fieldPath : "/",
+                    static_cast<unsigned>(e.position), static_cast<int>(e.message.Size()), e.message.Data());
             return 1;
         }
         char sha[65]{};
@@ -151,6 +211,54 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (op == StringView("preflight")) {
+        Nef1CompileRequest req{};
+        Nef1TargetVariantSpec liveVariants[5]{};
+        bool liveBurst = false;
+        bool liveTimed = false;
+        bool testReflection = false;
+        req.verifyRoundTrip = true;
+        for (int i = 3; i < argc; ++i) {
+            const StringView arg(argv[i], strlen(argv[i]));
+            if (arg == StringView("--tier") && i + 1 < argc) {
+                req.qualityTier = static_cast<uint8_t>(strtoul(argv[++i], nullptr, 10));
+            } else if (arg == StringView("--variant") && i + 1 < argc) {
+                req.variant = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+            } else if (arg == StringView("--test-reflection")) {
+                testReflection = true;
+            } else if (arg == StringView("--live-burst")) {
+                liveBurst = true;
+            } else if (arg == StringView("--live-timed")) {
+                liveTimed = true;
+            } else {
+                fprintf(stderr, "invalid preflight option\n");
+                return 2;
+            }
+        }
+        if (testReflection && (liveBurst || liveTimed)) {
+            fprintf(stderr, "test reflection cannot be combined with a production burst layout\n");
+            return 2;
+        }
+        ConfigureTargetVariants(req, liveVariants, testReflection, liveBurst, liveTimed);
+        const StringView src(reinterpret_cast<const char*>(inputBytes.Data()), inputBytes.Size());
+        Result<Nef1PreflightReport> pf = PreflightEffectSourceJson(src, req, alloc, &diag);
+        if (pf.IsErr()) {
+            PrintDiagJson(diag);
+            return 1;
+        }
+        Array<char> jsonBuf(alloc);
+        const Result<void> fmt = FormatPreflightReportJson(pf.Value(), jsonBuf);
+        if (fmt.IsErr()) {
+            fprintf(stderr, "{\"ok\":false,\"message\":\"failed to serialize preflight report\"}\n");
+            return 4;
+        }
+        if (!jsonBuf.IsEmpty()) {
+            (void)fwrite(jsonBuf.Data(), 1u, jsonBuf.Size(), stdout);
+        }
+        fputc('\n', stdout);
+        return 0;
+    }
+
     if (op == StringView("compile")) {
         if (argc < 4) {
             fprintf(stderr, "{\"ok\":false,\"message\":\"compile requires output path\"}\n");
@@ -161,6 +269,7 @@ int main(int argc, char** argv) {
         bool liveBurst = false;
         bool liveTimed = false;
         bool testReflection = false;
+        const char* preflightOutPath = nullptr;
         req.useDefaultTestReflection = false;
         req.verifyRoundTrip = true;
         for (int i = 4; i < argc; ++i) {
@@ -175,27 +284,18 @@ int main(int argc, char** argv) {
                 liveBurst = true;
             } else if (arg == StringView("--live-timed")) {
                 liveTimed = true;
+            } else if (arg == StringView("--preflight-out") && i + 1 < argc) {
+                preflightOutPath = argv[++i];
             } else {
                 fprintf(stderr, "invalid compile option\n");
                 return 2;
             }
         }
-        if (testReflection) {
-            if (liveBurst || liveTimed) {
-                fprintf(stderr, "test reflection cannot be combined with a production burst layout\n");
-                return 2;
-            }
-            req.useDefaultTestReflection = true;
-        } else {
-            constexpr uint8_t quad = static_cast<uint8_t>(Nef1OutputKind::Quad);
-            constexpr uint8_t trail = static_cast<uint8_t>(Nef1OutputKind::Trail);
-            liveVariants[0] = {0u, quad, Nef1Path_Cpu, 1u, ComputeSha256(StringView("NEF1/CpuQuad/1")), false};
-            liveVariants[1] = {0u, trail, Nef1Path_Cpu, 3u, ComputeSha256(StringView("NEF1/CpuTrail/1")), false};
-            liveVariants[2] = {0u, quad, Nef1Path_Compute, kNef1BurstLayoutV1, Nef1BurstLayoutDigest(), false};
-            liveVariants[3] = {0u, quad, Nef1Path_Compute, kNef1TimedLayoutV1, Nef1TimedLayoutDigest(), false};
-            liveVariants[4] = {0u, trail, Nef1Path_Compute, kNef1TimedLayoutV1, Nef1TimedLayoutDigest(), false};
-            req.targetVariants = {liveVariants, liveTimed ? 5u : (liveBurst ? 3u : 2u)};
+        if (testReflection && (liveBurst || liveTimed)) {
+            fprintf(stderr, "test reflection cannot be combined with a production burst layout\n");
+            return 2;
         }
+        ConfigureTargetVariants(req, liveVariants, testReflection, liveBurst, liveTimed);
         StringView src(reinterpret_cast<const char*>(inputBytes.Data()), inputBytes.Size());
         Result<Nef1CompileResult> r = CompileEffectSourceToNef1(src, req, alloc, &diag);
         if (r.IsErr()) {
@@ -205,6 +305,21 @@ int main(int argc, char** argv) {
         if (!WriteWholeFile(argv[3], r.Value().Nbl1Blob())) {
             fprintf(stderr, "{\"ok\":false,\"message\":\"failed to write output blob\"}\n");
             return 4;
+        }
+        if (preflightOutPath != nullptr) {
+            Result<Nef1PreflightReport> pf = PreflightEffectSourceJson(src, req, alloc, &diag);
+            if (pf.IsErr()) {
+                PrintDiagJson(diag);
+                return 1;
+            }
+            Array<char> jsonBuf(alloc);
+            if (FormatPreflightReportJson(pf.Value(), jsonBuf).IsErr() || !jsonBuf.TryPushBack('\n') ||
+                !WriteWholeFile(preflightOutPath,
+                                Span<const uint8_t>(reinterpret_cast<const uint8_t*>(jsonBuf.Data()),
+                                                    jsonBuf.Size()))) {
+                fprintf(stderr, "{\"ok\":false,\"message\":\"failed to write preflight report\"}\n");
+                return 4;
+            }
         }
         char envSha[65]{};
         char bodySha[65]{};

@@ -69,6 +69,88 @@ struct VfxTierOverride {
     bool ribbonEnabled = true;
 };
 
+enum class VfxLoadDiagReason : uint16_t {
+    None = 0u,
+    EmptyInput = 1u,
+    SizeLimitExceeded = 2u,
+    InvalidUtf8 = 3u,
+    JsonSyntaxError = 4u,
+    DuplicateKey = 5u,
+    UnknownField = 6u,
+    MissingRequiredField = 7u,
+    UnsupportedSchema = 8u,
+    InvalidRangeOrValue = 9u,
+    InvalidCurveOrGradient = 10u,
+    CurveQuantizationCollapse = 11u,
+    InvalidColorFormat = 12u,
+    InvalidBlendOrSortGroup = 13u,
+    InvalidOutputBinding = 14u,
+    DuplicateEmitterNameOrId = 15u,
+    CascadeReferenceInvalid = 16u,
+    CascadeCycleDetected = 17u,
+    CascadeDepthExceeded = 18u,
+    CapabilityUnsupported = 19u,
+    CompileValidationFailed = 20u,
+    OutOfMemory = 21u,
+};
+
+[[nodiscard]] inline const char* VfxLoadDiagReasonName(VfxLoadDiagReason reason) noexcept {
+    switch (reason) {
+        case VfxLoadDiagReason::None: return "none";
+        case VfxLoadDiagReason::EmptyInput: return "empty_input";
+        case VfxLoadDiagReason::SizeLimitExceeded: return "size_limit_exceeded";
+        case VfxLoadDiagReason::InvalidUtf8: return "invalid_utf8";
+        case VfxLoadDiagReason::JsonSyntaxError: return "json_syntax_error";
+        case VfxLoadDiagReason::DuplicateKey: return "duplicate_key";
+        case VfxLoadDiagReason::UnknownField: return "unknown_field";
+        case VfxLoadDiagReason::MissingRequiredField: return "missing_required_field";
+        case VfxLoadDiagReason::UnsupportedSchema: return "unsupported_schema";
+        case VfxLoadDiagReason::InvalidRangeOrValue: return "invalid_range_or_value";
+        case VfxLoadDiagReason::InvalidCurveOrGradient: return "invalid_curve_or_gradient";
+        case VfxLoadDiagReason::CurveQuantizationCollapse: return "curve_quantization_collapse";
+        case VfxLoadDiagReason::InvalidColorFormat: return "invalid_color_format";
+        case VfxLoadDiagReason::InvalidBlendOrSortGroup: return "invalid_blend_or_sort_group";
+        case VfxLoadDiagReason::InvalidOutputBinding: return "invalid_output_binding";
+        case VfxLoadDiagReason::DuplicateEmitterNameOrId: return "duplicate_emitter_name_or_id";
+        case VfxLoadDiagReason::CascadeReferenceInvalid: return "cascade_reference_invalid";
+        case VfxLoadDiagReason::CascadeCycleDetected: return "cascade_cycle_detected";
+        case VfxLoadDiagReason::CascadeDepthExceeded: return "cascade_depth_exceeded";
+        case VfxLoadDiagReason::CapabilityUnsupported: return "capability_unsupported";
+        case VfxLoadDiagReason::CompileValidationFailed: return "compile_validation_failed";
+        case VfxLoadDiagReason::OutOfMemory: return "out_of_memory";
+    }
+    return "unknown";
+}
+
+struct VfxLoadDiagnostic {
+    ErrorCode code = ErrorCode::Ok;
+    VfxLoadDiagReason reason = VfxLoadDiagReason::None;
+    uint64_t emitterId = 0u;
+    uint32_t emitterIndex = UINT32_MAX;
+    uint32_t byteOffset = 0u;
+    char fieldPath[128]{};
+    char message[160]{};
+
+    void Reset() noexcept { *this = VfxLoadDiagnostic{}; }
+    void SetFieldPath(StringView path) noexcept {
+        memset(fieldPath, 0, sizeof(fieldPath));
+        const size_t n = path.Size() < (sizeof(fieldPath) - 1u) ? path.Size() : (sizeof(fieldPath) - 1u);
+        if (n > 0u && path.Data() != nullptr) {
+            memcpy(fieldPath, path.Data(), n);
+        }
+    }
+    void SetMessage(StringView msg) noexcept {
+        memset(message, 0, sizeof(message));
+        const size_t n = msg.Size() < (sizeof(message) - 1u) ? msg.Size() : (sizeof(message) - 1u);
+        if (n > 0u && msg.Data() != nullptr) {
+            memcpy(message, msg.Data(), n);
+        }
+    }
+    [[nodiscard]] const char* ReasonName() const noexcept { return VfxLoadDiagReasonName(reason); }
+    [[nodiscard]] StringView FieldPathView() const noexcept { return StringView(fieldPath, strlen(fieldPath)); }
+    [[nodiscard]] StringView MessageView() const noexcept { return StringView(message, strlen(message)); }
+};
+
 struct VfxLoadOptions {
     VfxQualityTier tier = VfxQualityTier::High;
     // Optional upper cap applied after tier resolution (0 = use kMaxParticlesHardCap).
@@ -76,6 +158,8 @@ struct VfxLoadOptions {
     VfxResourceResolver resolver{};
     // Opt in to the player's schema-1 canvas contract. Custom loaders keep their own bindings.
     bool builtinCanvas = false;
+    // Optional structured authoring diagnostic sink populated on failure.
+    VfxLoadDiagnostic* diagnostic = nullptr;
 };
 
 // Schema 1 can describe a custom renderer. The player and its host tool

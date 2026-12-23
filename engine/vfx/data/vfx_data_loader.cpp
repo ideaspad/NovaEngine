@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <utility>
@@ -81,27 +82,99 @@ void MixStr(uint64_t& h, StringView sv) noexcept {
 
 class JsonReader {
 public:
-    explicit JsonReader(StringView src) noexcept : m_src(src) {}
+    explicit JsonReader(StringView src, VfxLoadDiagnostic* diag = nullptr) noexcept : m_src(src), m_diag(diag) {
+        if (m_diag != nullptr) {
+            m_diag->Reset();
+        }
+        m_fieldPath[0] = '/';
+        m_fieldPath[1] = '\0';
+    }
 
     [[nodiscard]] uint32_t Pos() const noexcept { return m_pos; }
     [[nodiscard]] const Error& GetError() const noexcept { return m_error; }
 
-    bool Fail(ErrorCode code, const char* msg) noexcept {
+    void SetEmitterContext(uint32_t emitterIndex, uint64_t emitterId) noexcept {
+        m_emitterIndex = emitterIndex;
+        m_emitterId = emitterId;
+    }
+
+    void SetEmitterId(uint64_t emitterId) noexcept { m_emitterId = emitterId; }
+
+    void SetFieldPath(StringView path) noexcept {
+        memset(m_fieldPath, 0, sizeof(m_fieldPath));
+        const size_t n = path.Size() < (sizeof(m_fieldPath) - 1u) ? path.Size() : (sizeof(m_fieldPath) - 1u);
+        if (n > 0u && path.Data() != nullptr) {
+            memcpy(m_fieldPath, path.Data(), n);
+        } else {
+            m_fieldPath[0] = '/';
+        }
+    }
+
+    void SetEmitterFieldPath(const char* suffix) noexcept {
+        if (m_emitterIndex == UINT32_MAX) {
+            snprintf(m_fieldPath, sizeof(m_fieldPath), "%s", suffix);
+        } else {
+            snprintf(m_fieldPath, sizeof(m_fieldPath), "/emitters/%u%s", m_emitterIndex, suffix);
+        }
+    }
+
+    void SetEmitterIndexedFieldPath(const char* arrName, uint32_t idx, const char* suffix) noexcept {
+        if (m_emitterIndex == UINT32_MAX) {
+            snprintf(m_fieldPath, sizeof(m_fieldPath), "/%s/%u%s", arrName, idx, suffix);
+        } else {
+            snprintf(m_fieldPath, sizeof(m_fieldPath), "/emitters/%u/%s/%u%s", m_emitterIndex, arrName, idx, suffix);
+        }
+    }
+
+    bool FailWithReason(ErrorCode code, VfxLoadDiagReason reason, const char* msg,
+                        uint32_t posOverride = UINT32_MAX) noexcept {
         if (m_error.IsOk()) {
-            m_error = MakeErr(code, msg, m_pos);
+            const uint32_t pos = (posOverride == UINT32_MAX) ? m_pos : posOverride;
+            m_error = MakeErr(code, msg, pos);
+            if (m_diag != nullptr) {
+                m_diag->Reset();
+                m_diag->code = code;
+                m_diag->reason = reason;
+                m_diag->emitterId = m_emitterId;
+                m_diag->emitterIndex = m_emitterIndex;
+                m_diag->byteOffset = pos;
+                m_diag->SetFieldPath(StringView(m_fieldPath, strlen(m_fieldPath)));
+                m_diag->SetMessage(StringView(msg));
+            }
         }
         return false;
     }
 
+    bool Fail(ErrorCode code, const char* msg) noexcept {
+        VfxLoadDiagReason reason = VfxLoadDiagReason::JsonSyntaxError;
+        if (code == ErrorCode::DuplicateKey) {
+            reason = VfxLoadDiagReason::DuplicateKey;
+        } else if (code == ErrorCode::VersionMismatch) {
+            reason = VfxLoadDiagReason::UnsupportedSchema;
+        } else if (code == ErrorCode::InvalidHandle) {
+            reason = VfxLoadDiagReason::InvalidOutputBinding;
+        } else if (code == ErrorCode::UnsupportedPlatform) {
+            reason = VfxLoadDiagReason::CapabilityUnsupported;
+        } else if (code == ErrorCode::OutOfMemory) {
+            reason = VfxLoadDiagReason::OutOfMemory;
+        } else if (code == ErrorCode::InvalidArgument || code == ErrorCode::OutOfCapacity ||
+                   code == ErrorCode::Overflow) {
+            reason = VfxLoadDiagReason::InvalidRangeOrValue;
+        }
+        return FailWithReason(code, reason, msg);
+    }
+
     bool ValidateInput(size_t maxBytes) noexcept {
         if (m_src.Data() == nullptr || m_src.IsEmpty()) {
-            return Fail(ErrorCode::InvalidArgument, "empty JSON input");
+            return FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::EmptyInput, "empty JSON input");
         }
         if (m_src.Size() > maxBytes) {
-            return Fail(ErrorCode::OutOfCapacity, "JSON input exceeds byte limit");
+            return FailWithReason(ErrorCode::OutOfCapacity, VfxLoadDiagReason::SizeLimitExceeded,
+                                  "JSON input exceeds byte limit");
         }
         if (m_src.ContainsEmbeddedNul() || !m_src.CheckUtf8().IsValid()) {
-            return Fail(ErrorCode::InvalidEncoding, "invalid UTF-8 or embedded NUL in JSON");
+            return FailWithReason(ErrorCode::InvalidEncoding, VfxLoadDiagReason::InvalidUtf8,
+                                  "invalid UTF-8 or embedded NUL in JSON");
         }
         return true;
     }
@@ -379,7 +452,7 @@ public:
         return true;
     }
 
-    bool ReadFloat(float& out) noexcept {
+    bool ReadFloatWithRawDouble(double& outRaw, float& out) noexcept {
         SkipWs();
         const uint32_t start = m_pos;
         if (!ScanNumberToken()) {
@@ -388,17 +461,26 @@ public:
         const uint32_t len = m_pos - start;
         char buf[64]{};
         if (len == 0u || len >= sizeof(buf)) {
-            return Fail(ErrorCode::InvalidEncoding, "number token too long");
+            return FailWithReason(ErrorCode::InvalidEncoding, VfxLoadDiagReason::JsonSyntaxError,
+                                  "number token too long", start);
         }
         memcpy(buf, m_src.Data() + start, len);
         buf[len] = '\0';
         char* end = nullptr;
-        const float val = strtof(buf, &end);
-        if (end != buf + len || !IsFiniteFloat(val)) {
-            return Fail(ErrorCode::InvalidArgument, "non-finite or invalid float");
+        const double dval = strtod(buf, &end);
+        const float val = static_cast<float>(dval);
+        if (end != buf + len || isfinite(dval) == 0 || !IsFiniteFloat(val)) {
+            return FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue,
+                                  "non-finite or invalid float", start);
         }
+        outRaw = (dval == 0.0) ? 0.0 : dval;
         out = (val == 0.0f) ? 0.0f : val;
         return true;
+    }
+
+    bool ReadFloat(float& out) noexcept {
+        double raw = 0.0;
+        return ReadFloatWithRawDouble(raw, out);
     }
 
     bool ReadVec2(Vec2& out) noexcept {
@@ -547,6 +629,10 @@ private:
     }
 
     StringView m_src{};
+    VfxLoadDiagnostic* m_diag = nullptr;
+    uint32_t m_emitterIndex = UINT32_MAX;
+    uint64_t m_emitterId = 0u;
+    char m_fieldPath[128]{};
     uint32_t m_pos = 0u;
     uint32_t m_depth = 0u;
     Error m_error{};
@@ -728,9 +814,10 @@ bool ParseInitShapeObject(JsonReader& r, InitShapeConfig& out) noexcept {
     return true;
 }
 
-bool ParseSizeKeyObject(JsonReader& r, SizeKey& out) noexcept {
+bool ParseSizeKeyObject(JsonReader& r, SizeKey& out, double& outRawT) noexcept {
     if (!r.BeginObject()) return false;
     SizeKey k{};
+    outRawT = 0.0;
     uint32_t seen = 0u;
     constexpr uint32_t kT = 1u << 0;
     constexpr uint32_t kSize = 1u << 1;
@@ -744,28 +831,31 @@ bool ParseSizeKeyObject(JsonReader& r, SizeKey& out) noexcept {
             if (key == StringView("t")) {
                 if (seen & kT) return r.Fail(ErrorCode::DuplicateKey, "duplicate sizeKey.t");
                 seen |= kT;
-                if (!r.ReadFloat(k.t)) return false;
+                if (!r.ReadFloatWithRawDouble(outRawT, k.t)) return false;
             } else if (key == StringView("size")) {
                 if (seen & kSize) return r.Fail(ErrorCode::DuplicateKey, "duplicate sizeKey.size");
                 seen |= kSize;
                 if (!r.ReadVec2(k.size)) return false;
             } else {
-                return r.Fail(ErrorCode::InvalidArgument, "unknown field in sizeOverLife key");
+                return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField,
+                                        "unknown field in sizeOverLife key");
             }
             if (!r.ConsumeChar(',')) break;
         }
     }
     if (!r.EndObject()) return false;
     if ((seen & (kT | kSize)) != (kT | kSize)) {
-        return r.Fail(ErrorCode::InvalidArgument, "sizeOverLife key missing t or size");
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::MissingRequiredField,
+                                "sizeOverLife key missing t or size");
     }
     out = k;
     return true;
 }
 
-bool ParseColorKeyObject(JsonReader& r, ColorKey& out) noexcept {
+bool ParseColorKeyObject(JsonReader& r, ColorKey& out, double& outRawT) noexcept {
     if (!r.BeginObject()) return false;
     ColorKey k{};
+    outRawT = 0.0;
     uint32_t seen = 0u;
     constexpr uint32_t kT = 1u << 0;
     constexpr uint32_t kColor = 1u << 1;
@@ -779,28 +869,31 @@ bool ParseColorKeyObject(JsonReader& r, ColorKey& out) noexcept {
             if (key == StringView("t")) {
                 if (seen & kT) return r.Fail(ErrorCode::DuplicateKey, "duplicate colorKey.t");
                 seen |= kT;
-                if (!r.ReadFloat(k.t)) return false;
+                if (!r.ReadFloatWithRawDouble(outRawT, k.t)) return false;
             } else if (key == StringView("color")) {
                 if (seen & kColor) return r.Fail(ErrorCode::DuplicateKey, "duplicate colorKey.color");
                 seen |= kColor;
                 if (!r.ReadColorRGBA(k.colorRGBA)) return false;
             } else {
-                return r.Fail(ErrorCode::InvalidArgument, "unknown field in colorOverLife key");
+                return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField,
+                                        "unknown field in colorOverLife key");
             }
             if (!r.ConsumeChar(',')) break;
         }
     }
     if (!r.EndObject()) return false;
     if ((seen & (kT | kColor)) != (kT | kColor)) {
-        return r.Fail(ErrorCode::InvalidArgument, "colorOverLife key missing t or color");
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::MissingRequiredField,
+                                "colorOverLife key missing t or color");
     }
     out = k;
     return true;
 }
 
-bool ParseAlphaKeyObject(JsonReader& r, AlphaKey& out) noexcept {
+bool ParseAlphaKeyObject(JsonReader& r, AlphaKey& out, double& outRawT) noexcept {
     if (!r.BeginObject()) return false;
     AlphaKey k{};
+    outRawT = 0.0;
     uint32_t seen = 0u;
     constexpr uint32_t kT = 1u << 0;
     constexpr uint32_t kAlpha = 1u << 1;
@@ -814,22 +907,44 @@ bool ParseAlphaKeyObject(JsonReader& r, AlphaKey& out) noexcept {
             if (key == StringView("t")) {
                 if (seen & kT) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaKey.t");
                 seen |= kT;
-                if (!r.ReadFloat(k.t)) return false;
+                if (!r.ReadFloatWithRawDouble(outRawT, k.t)) return false;
             } else if (key == StringView("alpha")) {
                 if (seen & kAlpha) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaKey.alpha");
                 seen |= kAlpha;
                 if (!r.ReadFloat(k.alpha)) return false;
             } else {
-                return r.Fail(ErrorCode::InvalidArgument, "unknown field in alphaOverLife key");
+                return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField,
+                                        "unknown field in alphaOverLife key");
             }
             if (!r.ConsumeChar(',')) break;
         }
     }
     if (!r.EndObject()) return false;
     if ((seen & (kT | kAlpha)) != (kT | kAlpha)) {
-        return r.Fail(ErrorCode::InvalidArgument, "alphaOverLife key missing t or alpha");
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::MissingRequiredField,
+                                "alphaOverLife key missing t or alpha");
     }
     out = k;
+    return true;
+}
+
+bool ValidateCurveKeyMonotonicity(JsonReader& r, const char* curveName, uint32_t keyIdx, double prevRawT,
+                                  float prevFloatT, double curRawT, float curFloatT, uint32_t keyPos) noexcept {
+    r.SetEmitterIndexedFieldPath(curveName, keyIdx, "/t");
+    if (curRawT < 0.0 || curRawT > 1.0 || curFloatT < 0.0f || curFloatT > 1.0f) {
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidCurveOrGradient,
+                                "curve key timestamp t must be in [0, 1]", keyPos);
+    }
+    if (keyIdx > 0u) {
+        if (curRawT < prevRawT) {
+            return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidCurveOrGradient,
+                                    "curve key timestamps must be non-decreasing", keyPos);
+        }
+        if (curRawT > prevRawT && curFloatT <= prevFloatT) {
+            return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::CurveQuantizationCollapse,
+                                    "distinct curve key timestamps collapsed to equal float32 values", keyPos);
+        }
+    }
     return true;
 }
 
@@ -942,12 +1057,29 @@ bool ParseRibbonObject(JsonReader& r, RibbonTrailConfig& out) noexcept {
                 if (seen & kAlphaOverLife) return r.Fail(ErrorCode::DuplicateKey, "duplicate ribbon.alphaOverLife");
                 seen |= kAlphaOverLife;
                 if (!r.BeginArray()) return false;
+                double prevRawT = 0.0;
+                float prevFloatT = 0.0f;
                 if (r.Peek() != ']') {
                     for (;;) {
                         if (rb.alphaOverLife.keyCount >= kMaxCurveKeys) {
                             return r.Fail(ErrorCode::OutOfCapacity, "ribbon.alphaOverLife exceeds kMaxCurveKeys");
                         }
-                        if (!ParseAlphaKeyObject(r, rb.alphaOverLife.keys[rb.alphaOverLife.keyCount])) return false;
+                        const uint32_t kIdx = rb.alphaOverLife.keyCount;
+                        const uint32_t keyPos = r.Pos();
+                        double curRawT = 0.0;
+                        if (!ParseAlphaKeyObject(r, rb.alphaOverLife.keys[kIdx], curRawT)) return false;
+                        if (!ValidateCurveKeyMonotonicity(r, "ribbon/alphaOverLife", kIdx, prevRawT, prevFloatT,
+                                                          curRawT, rb.alphaOverLife.keys[kIdx].t, keyPos)) {
+                            return false;
+                        }
+                        if (rb.alphaOverLife.keys[kIdx].alpha < 0.0f || rb.alphaOverLife.keys[kIdx].alpha > 1.0f) {
+                            r.SetEmitterIndexedFieldPath("ribbon/alphaOverLife", kIdx, "/alpha");
+                            return r.FailWithReason(ErrorCode::InvalidArgument,
+                                                    VfxLoadDiagReason::InvalidCurveOrGradient,
+                                                    "ribbon.alphaOverLife alpha must be in [0, 1]", keyPos);
+                        }
+                        prevRawT = curRawT;
+                        prevFloatT = rb.alphaOverLife.keys[kIdx].t;
                         ++rb.alphaOverLife.keyCount;
                         if (!r.ConsumeChar(',')) break;
                     }
@@ -1011,7 +1143,7 @@ uint32_t DefaultCanvasGroup(const OutputConfig& output) noexcept {
     return 0u;
 }
 
-bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKeys& outKeys,
+bool ParseOutputObject(JsonReader& r, uint32_t outputIdx, OutputConfig& outCfg, VfxOutputResourceKeys& outKeys,
                        const VfxLoadOptions& options) noexcept {
     if (!r.BeginObject()) return false;
     OutputConfig o{};
@@ -1039,87 +1171,109 @@ bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKey
             if (!r.ReadString(keyBuf, sizeof(keyBuf), keyLen) || !r.ExpectColon()) return false;
             const StringView key(keyBuf, keyLen);
             if (key == StringView("type")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/type");
                 if (seen & kType) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.type");
                 seen |= kType;
                 char buf[32]{};
                 size_t len = 0u;
                 if (!r.ReadString(buf, sizeof(buf), len) || !ParseOutputType(StringView(buf, len), o.type)) {
-                    return r.Fail(ErrorCode::InvalidArgument, "unknown output.type");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidOutputBinding,
+                                            "unknown output.type");
                 }
             } else if (key == StringView("canvasTarget")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/canvasTarget");
                 if (seen & kCanvas) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.canvasTarget");
                 seen |= kCanvas;
                 char buf[32]{};
                 size_t len = 0u;
                 if (!r.ReadString(buf, sizeof(buf), len) || !ParseCanvasTarget(StringView(buf, len), o.canvasTarget)) {
-                    return r.Fail(ErrorCode::InvalidArgument, "unknown output.canvasTarget");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidOutputBinding,
+                                            "unknown output.canvasTarget");
                 }
             } else if (key == StringView("materialKey")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/materialKey");
                 if (seen & kMat) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.materialKey");
                 seen |= kMat;
                 if (!r.ReadKey(rk.materialKey)) return false;
             } else if (key == StringView("textureKey")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/textureKey");
                 if (seen & kTex) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.textureKey");
                 seen |= kTex;
                 if (!r.ReadKey(rk.textureKey)) return false;
             } else if (key == StringView("samplerKey")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/samplerKey");
                 if (seen & kSampler) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.samplerKey");
                 seen |= kSampler;
                 if (!r.ReadKey(rk.samplerKey)) return false;
             } else if (key == StringView("pipelineKey")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/pipelineKey");
                 if (seen & kPipe) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.pipelineKey");
                 seen |= kPipe;
                 if (!r.ReadKey(rk.pipelineKey)) return false;
             } else if (key == StringView("blendMode")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/blendMode");
                 if (seen & kBlend) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.blendMode");
                 seen |= kBlend;
                 char buf[32]{};
                 size_t len = 0u;
                 if (!r.ReadString(buf, sizeof(buf), len) || !ParseBlendModeName(StringView(buf, len), rk.blendMode)) {
-                    return r.Fail(ErrorCode::InvalidArgument, "unknown blendMode");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                            "unknown blendMode");
                 }
             } else if (key == StringView("sortingLayer")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/sortingLayer");
                 if (seen & kSortLayer) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.sortingLayer");
                 seen |= kSortLayer;
                 int32_t v = 0;
                 if (!r.ReadI32(v) || v < INT16_MIN || v > INT16_MAX) {
-                    return r.Fail(ErrorCode::InvalidArgument, "sortingLayer out of int16 range");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                            "sortingLayer out of int16 range");
                 }
                 o.sortingLayer = static_cast<int16_t>(v);
             } else if (key == StringView("zIndex")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/zIndex");
                 if (seen & kZIndex) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.zIndex");
                 seen |= kZIndex;
                 int32_t v = 0;
                 if (!r.ReadI32(v) || v < INT16_MIN || v > INT16_MAX) {
-                    return r.Fail(ErrorCode::InvalidArgument, "zIndex out of int16 range");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                            "zIndex out of int16 range");
                 }
                 o.zIndex = static_cast<int16_t>(v);
             } else if (key == StringView("groupOrder")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/groupOrder");
                 if (seen & kGroup) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.groupOrder");
                 seen |= kGroup;
                 if (!r.ReadU32(o.groupOrder)) return false;
             } else if (key == StringView("zDepth")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/zDepth");
                 if (seen & kZDepth) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.zDepth");
                 seen |= kZDepth;
                 if (!r.ReadFloat(o.zDepth)) return false;
             } else if (key == StringView("sortBackToFront")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/sortBackToFront");
                 if (seen & kSortB2F) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.sortBackToFront");
                 seen |= kSortB2F;
                 if (!r.ReadBool(o.sortBackToFront)) return false;
             } else if (key == StringView("isOpaque")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/isOpaque");
                 if (seen & kOpaque) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.isOpaque");
                 seen |= kOpaque;
                 if (!r.ReadBool(o.isOpaque)) return false;
             } else if (key == StringView("drawOrderMode")) {
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/drawOrderMode");
                 if (seen & kDrawOrder) return r.Fail(ErrorCode::DuplicateKey, "duplicate output.drawOrderMode");
                 seen |= kDrawOrder;
                 char buf[sizeof("explicit_depth_opaque_front_to_back")]{};
                 size_t len = 0u;
                 if (!r.ReadString(buf, sizeof(buf), len) || !ParseDrawOrderMode(StringView(buf, len), o.drawOrderMode)) {
-                    return r.Fail(ErrorCode::InvalidArgument, "unknown output.drawOrderMode");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                            "unknown output.drawOrderMode");
                 }
             } else {
-                return r.Fail(ErrorCode::InvalidArgument, "unknown field in output");
+                r.SetEmitterIndexedFieldPath("outputs", outputIdx, "");
+                return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField,
+                                        "unknown field in output");
             }
             if (!r.ConsumeChar(',')) break;
         }
@@ -1131,12 +1285,26 @@ bool ParseOutputObject(JsonReader& r, OutputConfig& outCfg, VfxOutputResourceKey
     if (!(seen & kSortB2F) && IsOpaqueBlendMode(rk.blendMode)) {
         o.sortBackToFront = false;
     }
+    if (o.isOpaque && !IsOpaqueBlendMode(rk.blendMode)) {
+        r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/isOpaque");
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                "isOpaque=true conflicts with transparent blendMode");
+    }
+    if (o.zDepth < 0.0f || o.zDepth > 1.0f) {
+        r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/zDepth");
+        return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                "output zDepth must be in [0, 1]");
+    }
     if (options.builtinCanvas) {
         if (!IsCanvasSamplerKey(rk.samplerKey.View())) {
-            return r.Fail(ErrorCode::InvalidHandle, "unknown canvas samplerKey");
+            r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/samplerKey");
+            return r.FailWithReason(ErrorCode::InvalidHandle, VfxLoadDiagReason::InvalidOutputBinding,
+                                    "unknown canvas samplerKey");
         }
         if (!IsCanvasPipelineKey(rk.pipelineKey.View(), o.type)) {
-            return r.Fail(ErrorCode::InvalidHandle, "pipelineKey does not match canvas output type");
+            r.SetEmitterIndexedFieldPath("outputs", outputIdx, "/pipelineKey");
+            return r.FailWithReason(ErrorCode::InvalidHandle, VfxLoadDiagReason::InvalidOutputBinding,
+                                    "pipelineKey does not match canvas output type");
         }
         if (!(seen & kGroup)) o.groupOrder = DefaultCanvasGroup(o);
     }
@@ -1377,22 +1545,30 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
             const StringView key(keyBuf, keyLen);
 
             if (allowSchema && key == StringView("schema")) {
+                r.SetFieldPath(StringView("/schema"));
                 if (seen & kSchema) return r.Fail(ErrorCode::DuplicateKey, "duplicate schema");
                 seen |= kSchema;
                 uint32_t schema = 0u;
                 if (!r.ReadU32(schema)) return false;
-                if (schema != 1u) return r.Fail(ErrorCode::VersionMismatch, "unsupported VFX schema version");
+                if (schema != 1u) {
+                    return r.FailWithReason(ErrorCode::VersionMismatch, VfxLoadDiagReason::UnsupportedSchema,
+                                            "unsupported VFX schema version (use NEF1 compiler for schema 2)");
+                }
             } else if (key == StringView("name")) {
+                r.SetEmitterFieldPath("/name");
                 if (seen & kName) return r.Fail(ErrorCode::DuplicateKey, "duplicate emitter.name");
                 seen |= kName;
                 if (!r.ReadKey(name)) return false;
             } else if (key == StringView("emitterId")) {
+                r.SetEmitterFieldPath("/emitterId");
                 if (seen & kEmitterId) return r.Fail(ErrorCode::DuplicateKey, "duplicate emitterId");
                 seen |= kEmitterId;
                 if (!r.ReadU64(desc.emitterId) || desc.emitterId == 0u) {
                     return r.Fail(ErrorCode::InvalidArgument, "emitterId must be > 0");
                 }
+                r.SetEmitterId(desc.emitterId);
             } else if (key == StringView("maxParticles")) {
+                r.SetEmitterFieldPath("/maxParticles");
                 if (seen & kMaxParticles) return r.Fail(ErrorCode::DuplicateKey, "duplicate maxParticles");
                 seen |= kMaxParticles;
                 if (!r.ReadU32(desc.simulation.maxParticles) || desc.simulation.maxParticles == 0u ||
@@ -1543,45 +1719,72 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                 seen |= kDrag;
                 if (!r.ReadFloat(desc.drag)) return false;
             } else if (key == StringView("sizeOverLife")) {
+                r.SetEmitterFieldPath("/sizeOverLife");
                 if (seen & kSizeOverLife) return r.Fail(ErrorCode::DuplicateKey, "duplicate sizeOverLife");
                 seen |= kSizeOverLife;
                 if (!r.BeginArray()) return false;
+                double prevRawT = 0.0;
+                float prevFloatT = 0.0f;
                 if (r.Peek() != ']') {
                     for (;;) {
                         if (desc.sizeOverLife.keyCount >= kMaxCurveKeys) {
                             return r.Fail(ErrorCode::OutOfCapacity, "sizeOverLife keyCount exceeds kMaxCurveKeys");
                         }
-                        if (!ParseSizeKeyObject(r, desc.sizeOverLife.keys[desc.sizeOverLife.keyCount])) return false;
+                        const uint32_t kIdx = desc.sizeOverLife.keyCount;
+                        const uint32_t keyPos = r.Pos();
+                        double curRawT = 0.0;
+                        if (!ParseSizeKeyObject(r, desc.sizeOverLife.keys[kIdx], curRawT)) return false;
+                        if (!ValidateCurveKeyMonotonicity(r, "sizeOverLife", kIdx, prevRawT, prevFloatT, curRawT,
+                                                          desc.sizeOverLife.keys[kIdx].t, keyPos)) {
+                            return false;
+                        }
+                        prevRawT = curRawT;
+                        prevFloatT = desc.sizeOverLife.keys[kIdx].t;
                         ++desc.sizeOverLife.keyCount;
                         if (!r.ConsumeChar(',')) break;
                     }
                 }
                 if (!r.EndArray()) return false;
             } else if (key == StringView("colorOverLife")) {
+                r.SetEmitterFieldPath("/colorOverLife");
                 if (seen & kColorOverLife) return r.Fail(ErrorCode::DuplicateKey, "duplicate colorOverLife");
                 seen |= kColorOverLife;
                 if (!r.BeginArray()) return false;
+                double prevRawT = 0.0;
+                float prevFloatT = 0.0f;
                 if (r.Peek() != ']') {
                     for (;;) {
                         if (desc.colorOverLife.keyCount >= kMaxCurveKeys) {
                             return r.Fail(ErrorCode::OutOfCapacity, "colorOverLife keyCount exceeds kMaxCurveKeys");
                         }
-                        if (!ParseColorKeyObject(r, desc.colorOverLife.keys[desc.colorOverLife.keyCount])) return false;
+                        const uint32_t kIdx = desc.colorOverLife.keyCount;
+                        const uint32_t keyPos = r.Pos();
+                        double curRawT = 0.0;
+                        if (!ParseColorKeyObject(r, desc.colorOverLife.keys[kIdx], curRawT)) return false;
+                        if (!ValidateCurveKeyMonotonicity(r, "colorOverLife", kIdx, prevRawT, prevFloatT, curRawT,
+                                                          desc.colorOverLife.keys[kIdx].t, keyPos)) {
+                            return false;
+                        }
+                        prevRawT = curRawT;
+                        prevFloatT = desc.colorOverLife.keys[kIdx].t;
                         ++desc.colorOverLife.keyCount;
                         if (!r.ConsumeChar(',')) break;
                     }
                 }
                 if (!r.EndArray()) return false;
             } else if (key == StringView("subUv")) {
+                r.SetEmitterFieldPath("/subUv");
                 if (seen & kSubUv) return r.Fail(ErrorCode::DuplicateKey, "duplicate subUv");
                 seen |= kSubUv;
                 hasSubUvConfig = true;
                 if (!ParseSubUvObject(r, desc.subUv)) return false;
             } else if (key == StringView("ribbon")) {
+                r.SetEmitterFieldPath("/ribbon");
                 if (seen & kRibbon) return r.Fail(ErrorCode::DuplicateKey, "duplicate ribbon");
                 seen |= kRibbon;
                 if (!ParseRibbonObject(r, desc.ribbon)) return false;
             } else if (key == StringView("outputs")) {
+                r.SetEmitterFieldPath("/outputs");
                 if (seen & kOutputs) return r.Fail(ErrorCode::DuplicateKey, "duplicate outputs");
                 seen |= kOutputs;
                 if (!r.BeginArray()) return false;
@@ -1590,8 +1793,8 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                         if (desc.outputCount >= kMaxOutputsPerEmitter) {
                             return r.Fail(ErrorCode::OutOfCapacity, "outputCount exceeds kMaxOutputsPerEmitter");
                         }
-                        if (!ParseOutputObject(r, desc.outputs[desc.outputCount], outputKeys[outputKeyCount],
-                                               options)) {
+                        if (!ParseOutputObject(r, desc.outputCount, desc.outputs[desc.outputCount],
+                                               outputKeys[outputKeyCount], options)) {
                             return false;
                         }
                         ++desc.outputCount;
@@ -1653,15 +1856,33 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                     return r.Fail(ErrorCode::InvalidArgument, "deathSubEmitterKey must be > 0");
                 }
             } else if (key == StringView("alphaOverLife")) {
+                r.SetEmitterFieldPath("/alphaOverLife");
                 if (seen & kAlphaOverLife) return r.Fail(ErrorCode::DuplicateKey, "duplicate alphaOverLife");
                 seen |= kAlphaOverLife;
                 if (!r.BeginArray()) return false;
+                double prevRawT = 0.0;
+                float prevFloatT = 0.0f;
                 if (r.Peek() != ']') {
                     for (;;) {
                         if (desc.alphaOverLife.keyCount >= kMaxCurveKeys) {
                             return r.Fail(ErrorCode::OutOfCapacity, "alphaOverLife keyCount exceeds kMaxCurveKeys");
                         }
-                        if (!ParseAlphaKeyObject(r, desc.alphaOverLife.keys[desc.alphaOverLife.keyCount])) return false;
+                        const uint32_t kIdx = desc.alphaOverLife.keyCount;
+                        const uint32_t keyPos = r.Pos();
+                        double curRawT = 0.0;
+                        if (!ParseAlphaKeyObject(r, desc.alphaOverLife.keys[kIdx], curRawT)) return false;
+                        if (!ValidateCurveKeyMonotonicity(r, "alphaOverLife", kIdx, prevRawT, prevFloatT, curRawT,
+                                                          desc.alphaOverLife.keys[kIdx].t, keyPos)) {
+                            return false;
+                        }
+                        if (desc.alphaOverLife.keys[kIdx].alpha < 0.0f || desc.alphaOverLife.keys[kIdx].alpha > 1.0f) {
+                            r.SetEmitterIndexedFieldPath("alphaOverLife", kIdx, "/alpha");
+                            return r.FailWithReason(ErrorCode::InvalidArgument,
+                                                    VfxLoadDiagReason::InvalidCurveOrGradient,
+                                                    "alphaOverLife alpha must be in [0, 1]", keyPos);
+                        }
+                        prevRawT = curRawT;
+                        prevFloatT = desc.alphaOverLife.keys[kIdx].t;
                         ++desc.alphaOverLife.keyCount;
                         if (!r.ConsumeChar(',')) break;
                     }
@@ -1713,6 +1934,7 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
 
     if (!(seen & kEmitterId)) {
         desc.emitterId = DeriveNonZeroKeyHash64(name.View());
+        r.SetEmitterId(desc.emitterId);
     }
     if (!hasExplicitAttributes) {
         if (hasRotationConfig) desc.attributeMask |= Attr_Rotation;
@@ -1750,7 +1972,8 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
         if (authoredCheck.IsErr()) {
             const ErrorCode errCode = authoredCheck.GetError().code;
             outAsset = LoadedEmitterAsset{};
-            return r.Fail(errCode, "emitter failed validation");
+            r.SetEmitterFieldPath("");
+            return r.FailWithReason(errCode, VfxLoadDiagReason::CompileValidationFailed, "emitter failed validation");
         }
     }
 
@@ -1759,7 +1982,9 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
 
     if (options.builtinCanvas) {
         if (!EvaluateSimCapability({}, desc.simulation.simMode).supported) {
-            return r.Fail(ErrorCode::UnsupportedPlatform, "simMode requires an unavailable canvas simulator");
+            r.SetEmitterFieldPath("/simMode");
+            return r.FailWithReason(ErrorCode::UnsupportedPlatform, VfxLoadDiagReason::CapabilityUnsupported,
+                                    "simMode requires an unavailable canvas simulator");
         }
         for (uint32_t i = 0u; i < desc.outputCount; ++i) {
             const auto& a = desc.outputs[i];
@@ -1769,7 +1994,9 @@ bool ParseEmitterBody(JsonReader& r, bool allowSchema, const VfxLoadOptions& opt
                 if (a.canvasTarget == b.canvasTarget && a.sortingLayer == b.sortingLayer &&
                     a.zIndex == b.zIndex && a.groupOrder == b.groupOrder &&
                     CanvasDrawOrder(a) != CanvasDrawOrder(b)) {
-                    return r.Fail(ErrorCode::InvalidArgument, "conflicting canvas draw order in output group");
+                    r.SetEmitterIndexedFieldPath("outputs", i, "/groupOrder");
+                    return r.FailWithReason(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidBlendOrSortGroup,
+                                            "conflicting canvas draw order in output group");
                 }
             }
         }
@@ -1815,15 +2042,30 @@ bool ParseQualityTierName(StringView name, VfxQualityTier& outTier) noexcept {
 }
 
 Result<LoadedEmitterAsset> LoadEmitterFromJson(StringView json, const VfxLoadOptions& options) noexcept {
+    if (options.diagnostic != nullptr) {
+        options.diagnostic->Reset();
+    }
     if (static_cast<uint8_t>(options.tier) >= static_cast<uint8_t>(VfxQualityTier::Count)) {
+        if (options.diagnostic != nullptr) {
+            options.diagnostic->code = ErrorCode::InvalidArgument;
+            options.diagnostic->reason = VfxLoadDiagReason::InvalidRangeOrValue;
+            options.diagnostic->SetFieldPath(StringView("/qualityTier"));
+            options.diagnostic->SetMessage(StringView("invalid VfxQualityTier"));
+        }
         return Result<LoadedEmitterAsset>::Failure(
             detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "invalid VfxQualityTier"));
     }
     if (options.maxParticleBudgetCap > kMaxParticlesHardCap) {
+        if (options.diagnostic != nullptr) {
+            options.diagnostic->code = ErrorCode::InvalidArgument;
+            options.diagnostic->reason = VfxLoadDiagReason::InvalidRangeOrValue;
+            options.diagnostic->SetFieldPath(StringView("/maxParticleBudgetCap"));
+            options.diagnostic->SetMessage(StringView("maxParticleBudgetCap exceeds kMaxParticlesHardCap"));
+        }
         return Result<LoadedEmitterAsset>::Failure(
             detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "maxParticleBudgetCap exceeds kMaxParticlesHardCap"));
     }
-    detail_vfx_loader::JsonReader r(json);
+    detail_vfx_loader::JsonReader r(json, options.diagnostic);
     if (!r.ValidateInput(kMaxVfxJsonBytes)) {
         return Result<LoadedEmitterAsset>::Failure(r.GetError());
     }
@@ -1845,20 +2087,38 @@ Result<void> ReloadEmitterFromJson(LoadedEmitterAsset& target, StringView json, 
 
 Result<LoadedEffectAsset> LoadEffectFromJson(StringView json, AllocatorContext allocator,
                                              const VfxLoadOptions& options) noexcept {
+    if (options.diagnostic != nullptr) {
+        options.diagnostic->Reset();
+    }
+    auto failEffect = [&](ErrorCode code, VfxLoadDiagReason reason, const char* path, const char* msg,
+                          uint32_t pos = 0u, uint32_t emIdx = UINT32_MAX, uint64_t emId = 0u) noexcept
+        -> Result<LoadedEffectAsset> {
+        if (options.diagnostic != nullptr) {
+            options.diagnostic->Reset();
+            options.diagnostic->code = code;
+            options.diagnostic->reason = reason;
+            options.diagnostic->emitterIndex = emIdx;
+            options.diagnostic->emitterId = emId;
+            options.diagnostic->byteOffset = pos;
+            options.diagnostic->SetFieldPath(StringView(path));
+            options.diagnostic->SetMessage(StringView(msg));
+        }
+        return Result<LoadedEffectAsset>::Failure(detail_vfx_loader::MakeErr(code, msg, pos));
+    };
+
     if (!allocator.IsValid()) {
-        return Result<LoadedEffectAsset>::Failure(
-            detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "invalid allocator"));
+        return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::OutOfMemory, "/", "invalid allocator");
     }
     if (static_cast<uint8_t>(options.tier) >= static_cast<uint8_t>(VfxQualityTier::Count)) {
-        return Result<LoadedEffectAsset>::Failure(
-            detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "invalid VfxQualityTier"));
+        return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue, "/qualityTier",
+                          "invalid VfxQualityTier");
     }
     if (options.maxParticleBudgetCap > kMaxParticlesHardCap) {
-        return Result<LoadedEffectAsset>::Failure(
-            detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "maxParticleBudgetCap exceeds kMaxParticlesHardCap"));
+        return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue, "/maxParticleBudgetCap",
+                          "maxParticleBudgetCap exceeds kMaxParticlesHardCap");
     }
 
-    detail_vfx_loader::JsonReader r(json);
+    detail_vfx_loader::JsonReader r(json, options.diagnostic);
     if (!r.ValidateInput(kMaxVfxJsonBytes) || !r.BeginObject()) {
         return Result<LoadedEffectAsset>::Failure(r.GetError());
     }
@@ -1885,56 +2145,72 @@ Result<LoadedEffectAsset> LoadEffectFromJson(StringView json, AllocatorContext a
             }
             const StringView key(keyBuf, keyLen);
             if (key == StringView("schema")) {
+                r.SetFieldPath(StringView("/schema"));
                 if (seen & kSchema) {
-                    return Result<LoadedEffectAsset>::Failure(
-                        detail_vfx_loader::MakeErr(ErrorCode::DuplicateKey, "duplicate schema", r.Pos()));
+                    return failEffect(ErrorCode::DuplicateKey, VfxLoadDiagReason::DuplicateKey, "/schema",
+                                      "duplicate schema", r.Pos());
                 }
                 seen |= kSchema;
                 uint32_t schema = 0u;
                 if (!r.ReadU32(schema)) return Result<LoadedEffectAsset>::Failure(r.GetError());
                 if (schema != 1u) {
-                    return Result<LoadedEffectAsset>::Failure(
-                        detail_vfx_loader::MakeErr(ErrorCode::VersionMismatch, "unsupported effect schema", r.Pos()));
+                    return failEffect(ErrorCode::VersionMismatch, VfxLoadDiagReason::UnsupportedSchema, "/schema",
+                                      "unsupported effect schema (use NEF1 compiler for schema 2)", r.Pos());
                 }
             } else if (key == StringView("name")) {
+                r.SetFieldPath(StringView("/name"));
                 if (seen & kName) {
-                    return Result<LoadedEffectAsset>::Failure(
-                        detail_vfx_loader::MakeErr(ErrorCode::DuplicateKey, "duplicate effect.name", r.Pos()));
+                    return failEffect(ErrorCode::DuplicateKey, VfxLoadDiagReason::DuplicateKey, "/name",
+                                      "duplicate effect.name", r.Pos());
                 }
                 seen |= kName;
                 if (!r.ReadKey(effectName)) return Result<LoadedEffectAsset>::Failure(r.GetError());
             } else if (key == StringView("assetGuid")) {
+                r.SetFieldPath(StringView("/assetGuid"));
                 if (seen & kGuid) {
-                    return Result<LoadedEffectAsset>::Failure(
-                        detail_vfx_loader::MakeErr(ErrorCode::DuplicateKey, "duplicate assetGuid", r.Pos()));
+                    return failEffect(ErrorCode::DuplicateKey, VfxLoadDiagReason::DuplicateKey, "/assetGuid",
+                                      "duplicate assetGuid", r.Pos());
                 }
                 seen |= kGuid;
                 if (!r.ReadU64(assetGuid) || assetGuid == 0u) {
-                    return Result<LoadedEffectAsset>::Failure(
-                        detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "assetGuid must be > 0", r.Pos()));
+                    return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::InvalidRangeOrValue, "/assetGuid",
+                                      "assetGuid must be > 0", r.Pos());
                 }
             } else if (key == StringView("emitters")) {
+                r.SetFieldPath(StringView("/emitters"));
                 if (seen & kEmitters) {
-                    return Result<LoadedEffectAsset>::Failure(
-                        detail_vfx_loader::MakeErr(ErrorCode::DuplicateKey, "duplicate emitters", r.Pos()));
+                    return failEffect(ErrorCode::DuplicateKey, VfxLoadDiagReason::DuplicateKey, "/emitters",
+                                      "duplicate emitters", r.Pos());
                 }
                 seen |= kEmitters;
                 if (!r.BeginArray()) return Result<LoadedEffectAsset>::Failure(r.GetError());
                 if (r.Peek() != ']') {
                     for (;;) {
-                        if (emitterDescs.Size() >= kMaxEmittersPerEffect) {
-                            return Result<LoadedEffectAsset>::Failure(
-                                detail_vfx_loader::MakeErr(ErrorCode::OutOfCapacity,
-                                                           "emitter count exceeds kMaxEmittersPerEffect", r.Pos()));
+                        const uint32_t emIdx = static_cast<uint32_t>(emitterDescs.Size());
+                        if (emIdx >= kMaxEmittersPerEffect) {
+                            return failEffect(ErrorCode::OutOfCapacity, VfxLoadDiagReason::InvalidRangeOrValue,
+                                              "/emitters", "emitter count exceeds kMaxEmittersPerEffect", r.Pos(),
+                                              emIdx);
                         }
+                        r.SetEmitterContext(emIdx, 0u);
                         LoadedEmitterAsset loadedEm{};
                         if (!detail_vfx_loader::ParseEmitterBody(r, false, options, loadedEm)) {
                             return Result<LoadedEffectAsset>::Failure(r.GetError());
                         }
                         for (size_t prev = 0u; prev < emitterNames.Size(); ++prev) {
                             if (emitterNames.Data()[prev] == loadedEm.name) {
-                                return Result<LoadedEffectAsset>::Failure(
-                                    detail_vfx_loader::MakeErr(ErrorCode::DuplicateKey, "duplicate emitter name", r.Pos()));
+                                char p[128]{};
+                                snprintf(p, sizeof(p), "/emitters/%u/name", emIdx);
+                                return failEffect(ErrorCode::DuplicateKey, VfxLoadDiagReason::DuplicateEmitterNameOrId,
+                                                  p, "duplicate emitter name", r.Pos(), emIdx,
+                                                  loadedEm.compiled.desc.emitterId);
+                            }
+                            if (emitterDescs.Data()[prev].emitterId == loadedEm.compiled.desc.emitterId) {
+                                char p[128]{};
+                                snprintf(p, sizeof(p), "/emitters/%u/emitterId", emIdx);
+                                return failEffect(ErrorCode::DuplicateKey, VfxLoadDiagReason::DuplicateEmitterNameOrId,
+                                                  p, "duplicate emitterId in effect", r.Pos(), emIdx,
+                                                  loadedEm.compiled.desc.emitterId);
                             }
                         }
                         LoadedEmitterOutputKeys emOutKeys{};
@@ -1943,17 +2219,19 @@ Result<LoadedEffectAsset> LoadEffectFromJson(StringView json, AllocatorContext a
                         if (!detail_vfx_loader::GrowAndPush(emitterDescs, loadedEm.compiled.desc, kMaxEmittersPerEffect) ||
                             !detail_vfx_loader::GrowAndPush(emitterNames, loadedEm.name, kMaxEmittersPerEffect) ||
                             !detail_vfx_loader::GrowAndPush(emitterOutputKeys, emOutKeys, kMaxEmittersPerEffect)) {
-                            return Result<LoadedEffectAsset>::Failure(
-                                detail_vfx_loader::MakeErr(ErrorCode::OutOfMemory, "effect emitter allocation failed", r.Pos()));
+                            return failEffect(ErrorCode::OutOfMemory, VfxLoadDiagReason::OutOfMemory, "/emitters",
+                                              "effect emitter allocation failed", r.Pos(), emIdx,
+                                              loadedEm.compiled.desc.emitterId);
                         }
                         detail_vfx_loader::MixU64(emitterDataHashMix, loadedEm.dataHash);
                         if (!r.ConsumeChar(',')) break;
                     }
                 }
+                r.SetEmitterContext(UINT32_MAX, 0u);
                 if (!r.EndArray()) return Result<LoadedEffectAsset>::Failure(r.GetError());
             } else {
-                return Result<LoadedEffectAsset>::Failure(
-                    detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "unknown field in effect", r.Pos()));
+                return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::UnknownField, "/",
+                                  "unknown field in effect", r.Pos());
             }
             if (!r.ConsumeChar(',')) break;
         }
@@ -1962,9 +2240,63 @@ Result<LoadedEffectAsset> LoadEffectFromJson(StringView json, AllocatorContext a
         return Result<LoadedEffectAsset>::Failure(r.GetError());
     }
     if ((seen & (kName | kEmitters)) != (kName | kEmitters) || emitterDescs.IsEmpty()) {
-        return Result<LoadedEffectAsset>::Failure(
-            detail_vfx_loader::MakeErr(ErrorCode::InvalidArgument, "effect requires name and non-empty emitters"));
+        return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::MissingRequiredField, "/",
+                          "effect requires name and non-empty emitters");
     }
+
+    // Validate internal deathSubEmitterKey cascades for cycles, self-references, and cascade depth <= 2.
+    const uint32_t emCount = static_cast<uint32_t>(emitterDescs.Size());
+    FixedArray<int16_t, kMaxEmittersPerEffect> nextChildIdx{};
+    for (uint32_t i = 0u; i < emCount; ++i) {
+        nextChildIdx[i] = -1;
+        const uint64_t targetKey = emitterDescs.Data()[i].deathSubEmitterKey;
+        if (targetKey == 0u) {
+            continue;
+        }
+        if (targetKey == emitterDescs.Data()[i].emitterId) {
+            char p[128]{};
+            snprintf(p, sizeof(p), "/emitters/%u/deathSubEmitterKey", i);
+            return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::CascadeCycleDetected, p,
+                              "self-referencing deathSubEmitterKey", 0u, i, emitterDescs.Data()[i].emitterId);
+        }
+        for (uint32_t j = 0u; j < emCount; ++j) {
+            if (emitterDescs.Data()[j].emitterId == targetKey) {
+                nextChildIdx[i] = static_cast<int16_t>(j);
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < emCount; ++i) {
+        if (nextChildIdx[i] < 0) {
+            continue;
+        }
+        FixedArray<bool, kMaxEmittersPerEffect> visited{};
+        uint32_t cur = i;
+        uint32_t depth = 0u;
+        while (true) {
+            if (visited[cur]) {
+                char p[128]{};
+                snprintf(p, sizeof(p), "/emitters/%u/deathSubEmitterKey", i);
+                return failEffect(ErrorCode::InvalidArgument, VfxLoadDiagReason::CascadeCycleDetected, p,
+                                  "cycle detected in deathSubEmitterKey cascade", 0u, i,
+                                  emitterDescs.Data()[i].emitterId);
+            }
+            visited[cur] = true;
+            if (nextChildIdx[cur] < 0) {
+                break;
+            }
+            ++depth;
+            if (depth > kMaxCascadeDepth) {
+                char p[128]{};
+                snprintf(p, sizeof(p), "/emitters/%u/deathSubEmitterKey", i);
+                return failEffect(ErrorCode::OutOfCapacity, VfxLoadDiagReason::CascadeDepthExceeded, p,
+                                  "deathSubEmitterKey cascade depth exceeds 2", 0u, i,
+                                  emitterDescs.Data()[i].emitterId);
+            }
+            cur = static_cast<uint32_t>(nextChildIdx[cur]);
+        }
+    }
+
     if (!(seen & kGuid)) {
         assetGuid = detail_vfx_loader::DeriveNonZeroKeyHash64(effectName.View());
     }
@@ -1972,7 +2304,8 @@ Result<LoadedEffectAsset> LoadEffectFromJson(StringView json, AllocatorContext a
     const EffectAssetDesc assetDesc{assetGuid, emitterDescs.AsSpan()};
     Result<CompiledEffectAsset> compiled = CompileEffectAsset(assetDesc, allocator);
     if (compiled.IsErr()) {
-        return Result<LoadedEffectAsset>::Failure(compiled.GetError());
+        return failEffect(compiled.GetError().code, VfxLoadDiagReason::CompileValidationFailed, "/",
+                          "effect failed compilation", compiled.GetError().position);
     }
 
     uint64_t hash = kFnvOffsetBasis64;

@@ -150,6 +150,7 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
     const Nef1Header& hdr = plan.Header();
     const Span<const Nef1GroupRow> groups = plan.Groups();
     out.groupCount = static_cast<uint32_t>(groups.Size());
+    const Nef1BudgetReport budget = EstimateNef1PlanBudget(plan);
 
     // Instance-wide budget check before selecting any group.
     if ((caps.maxLiveSlotsBudget != 0u && hdr.maxLiveSlots > caps.maxLiveSlotsBudget) ||
@@ -174,9 +175,28 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
 
     bool allResolved = true;
     bool anyFallbackToCpu = false;
+    bool anyByteBudgetExceeded = false;
+    uint64_t accumCpuBytes = 0u;
+    uint64_t accumAnalyticBytes = 0u;
+    uint64_t accumComputeBytes = 0u;
+
+    auto fitsCpuBudget = [&](uint64_t addBytes) noexcept -> bool {
+        if (caps.maxCpuMemoryBytesBudget == 0u) {
+            return true;
+        }
+        return addBytes <= caps.maxCpuMemoryBytesBudget && accumCpuBytes <= caps.maxCpuMemoryBytesBudget - addBytes;
+    };
+    auto fitsGpuBudget = [&](uint64_t addBytes) noexcept -> bool {
+        if (caps.maxGpuMemoryBytesBudget == 0u) {
+            return true;
+        }
+        const uint64_t curGpu = accumAnalyticBytes + accumComputeBytes;
+        return addBytes <= caps.maxGpuMemoryBytesBudget && curGpu <= caps.maxGpuMemoryBytesBudget - addBytes;
+    };
 
     for (uint32_t g = 0u; g < out.groupCount; ++g) {
         const Nef1GroupRow& gr = groups.Data()[g];
+        const Nef1GroupBudgetEstimate& ge = budget.groups[g];
         VfxGroupPlanDecision& dec = out.groups[g];
         dec = VfxGroupPlanDecision{};
         dec.groupRow = g;
@@ -191,9 +211,14 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
         if (requestedMode == Nef1SimMode::CpuOnly) {
             RecordExclusion(dec, Nef1Path_Analytic, VfxExclusionReason::ModeDisallowed, gr.minEmitterId);
             RecordExclusion(dec, Nef1Path_Compute, VfxExclusionReason::ModeDisallowed, gr.minEmitterId);
-            const VfxExclusionReason cpuRes = CheckCpuCandidate(plan, g, caps, offenderId);
+            VfxExclusionReason cpuRes = CheckCpuCandidate(plan, g, caps, offenderId);
+            if (cpuRes == VfxExclusionReason::None && !fitsCpuBudget(ge.peakCpuBytes)) {
+                cpuRes = VfxExclusionReason::BudgetExceeded;
+                anyByteBudgetExceeded = true;
+            }
             if (cpuRes == VfxExclusionReason::None) {
                 dec.selectedPath = VfxSelectedPath::Cpu;
+                accumCpuBytes += ge.peakCpuBytes;
             } else {
                 RecordExclusion(dec, Nef1Path_Cpu, cpuRes, offenderId);
                 allResolved = false;
@@ -203,14 +228,24 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
             }
         } else if (requestedMode == Nef1SimMode::ForceGpu) {
             RecordExclusion(dec, Nef1Path_Cpu, VfxExclusionReason::ModeDisallowed, gr.minEmitterId);
-            const VfxExclusionReason anaRes = CheckAnalyticCandidate(plan, g, caps, offenderId, offenderOut);
+            VfxExclusionReason anaRes = CheckAnalyticCandidate(plan, g, caps, offenderId, offenderOut);
+            if (anaRes == VfxExclusionReason::None && !fitsGpuBudget(ge.peakAnalyticBytes)) {
+                anaRes = VfxExclusionReason::BudgetExceeded;
+                anyByteBudgetExceeded = true;
+            }
             if (anaRes == VfxExclusionReason::None) {
                 dec.selectedPath = VfxSelectedPath::AnalyticGpu;
+                accumAnalyticBytes += ge.peakAnalyticBytes;
             } else {
                 RecordExclusion(dec, Nef1Path_Analytic, anaRes, offenderId, offenderOut);
-                const VfxExclusionReason cmpRes = CheckComputeCandidate(plan, g, caps, offenderId, offenderOut);
+                VfxExclusionReason cmpRes = CheckComputeCandidate(plan, g, caps, offenderId, offenderOut);
+                if (cmpRes == VfxExclusionReason::None && !fitsGpuBudget(ge.peakComputeBytes)) {
+                    cmpRes = VfxExclusionReason::BudgetExceeded;
+                    anyByteBudgetExceeded = true;
+                }
                 if (cmpRes == VfxExclusionReason::None) {
                     dec.selectedPath = VfxSelectedPath::ComputeGpu;
+                    accumComputeBytes += ge.peakComputeBytes;
                 } else {
                     RecordExclusion(dec, Nef1Path_Compute, cmpRes, offenderId, offenderOut);
                     allResolved = false;
@@ -221,19 +256,34 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
             }
         } else if (requestedMode == Nef1SimMode::Auto) {
             // Priority: Analytic -> Compute -> CPU (effect-cook.md §3, vfx.md §2)
-            const VfxExclusionReason anaRes = CheckAnalyticCandidate(plan, g, caps, offenderId, offenderOut);
+            VfxExclusionReason anaRes = CheckAnalyticCandidate(plan, g, caps, offenderId, offenderOut);
+            if (anaRes == VfxExclusionReason::None && !fitsGpuBudget(ge.peakAnalyticBytes)) {
+                anaRes = VfxExclusionReason::BudgetExceeded;
+                anyByteBudgetExceeded = true;
+            }
             if (anaRes == VfxExclusionReason::None) {
                 dec.selectedPath = VfxSelectedPath::AnalyticGpu;
+                accumAnalyticBytes += ge.peakAnalyticBytes;
             } else {
                 RecordExclusion(dec, Nef1Path_Analytic, anaRes, offenderId, offenderOut);
-                const VfxExclusionReason cmpRes = CheckComputeCandidate(plan, g, caps, offenderId, offenderOut);
+                VfxExclusionReason cmpRes = CheckComputeCandidate(plan, g, caps, offenderId, offenderOut);
+                if (cmpRes == VfxExclusionReason::None && !fitsGpuBudget(ge.peakComputeBytes)) {
+                    cmpRes = VfxExclusionReason::BudgetExceeded;
+                    anyByteBudgetExceeded = true;
+                }
                 if (cmpRes == VfxExclusionReason::None) {
                     dec.selectedPath = VfxSelectedPath::ComputeGpu;
+                    accumComputeBytes += ge.peakComputeBytes;
                 } else {
                     RecordExclusion(dec, Nef1Path_Compute, cmpRes, offenderId, offenderOut);
-                    const VfxExclusionReason cpuRes = CheckCpuCandidate(plan, g, caps, offenderId);
+                    VfxExclusionReason cpuRes = CheckCpuCandidate(plan, g, caps, offenderId);
+                    if (cpuRes == VfxExclusionReason::None && !fitsCpuBudget(ge.peakCpuBytes)) {
+                        cpuRes = VfxExclusionReason::BudgetExceeded;
+                        anyByteBudgetExceeded = true;
+                    }
                     if (cpuRes == VfxExclusionReason::None) {
                         dec.selectedPath = VfxSelectedPath::Cpu;
+                        accumCpuBytes += ge.peakCpuBytes;
                         anyFallbackToCpu = true;
                     } else {
                         RecordExclusion(dec, Nef1Path_Cpu, cpuRes, offenderId);
@@ -255,7 +305,7 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
 
     if (!allResolved) {
         out.supported = false;
-        out.errorCode = ErrorCode::UnsupportedPlatform;
+        out.errorCode = anyByteBudgetExceeded ? ErrorCode::OutOfCapacity : ErrorCode::UnsupportedPlatform;
         out.diagnostic = CapabilityDiagnosticCode::UnsupportedCapability;
         return out;
     }
@@ -264,6 +314,9 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
     out.errorCode = ErrorCode::Ok;
     out.diagnostic = (requestedMode == Nef1SimMode::Auto && anyFallbackToCpu) ? CapabilityDiagnosticCode::FallbackToCpu
                                                                               : CapabilityDiagnosticCode::Ok;
+    out.estimatedCpuMemoryBytes = accumCpuBytes;
+    out.estimatedAnalyticMemoryBytes = accumAnalyticBytes;
+    out.estimatedComputeMemoryBytes = accumComputeBytes;
 
     uint64_t h = kFnvOffsetBasis64 ^ Mix64(plan.PlanDigest64());
     MixU32Local(h, static_cast<uint32_t>(requestedMode));
@@ -274,6 +327,38 @@ VfxPlanSelectionResult SelectExecutionPlan(const Nef1Plan& plan, Nef1SimMode req
     }
     out.selectionDigest64 = h;
     return out;
+}
+
+VfxPlanBudgetSummary EstimateSelectedPlanBudget(const Nef1Plan& plan,
+                                                const VfxPlanSelectionResult& selection) noexcept {
+    VfxPlanBudgetSummary sum{};
+    if (!plan.IsValid() || !selection.supported) {
+        return sum;
+    }
+    const Nef1BudgetReport budget = EstimateNef1PlanBudget(plan);
+    sum.planBodyBytes = budget.planBodyBytes;
+    const uint32_t count = selection.groupCount <= budget.groupCount ? selection.groupCount : budget.groupCount;
+    for (uint32_t g = 0u; g < count; ++g) {
+        const Nef1GroupBudgetEstimate& ge = budget.groups[g];
+        switch (selection.groups[g].selectedPath) {
+            case VfxSelectedPath::Cpu:
+                sum.cpuBytes += ge.peakCpuBytes;
+                ++sum.cpuGroupCount;
+                break;
+            case VfxSelectedPath::AnalyticGpu:
+                sum.analyticBytes += ge.peakAnalyticBytes;
+                ++sum.analyticGroupCount;
+                break;
+            case VfxSelectedPath::ComputeGpu:
+                sum.computeBytes += ge.peakComputeBytes;
+                ++sum.computeGroupCount;
+                break;
+            case VfxSelectedPath::None:
+                break;
+        }
+    }
+    sum.totalGpuBytes = sum.analyticBytes + sum.computeBytes;
+    return sum;
 }
 
 // ============================================================================

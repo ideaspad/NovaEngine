@@ -190,12 +190,143 @@ enum class Nef1DiagStage : uint8_t {
     Readback = 6u,
 };
 
+enum class Nef1DiagReason : uint16_t {
+    None = 0u,
+    SyntaxError = 1u,
+    DuplicateKey = 2u,
+    UnknownField = 3u,
+    MissingRequiredField = 4u,
+    InvalidSchemaVersion = 5u,
+    InvalidGuid = 6u,
+    GuidMismatch = 7u,
+    InvalidNumericValue = 8u,
+    NonIntegerNanoseconds = 9u,
+    DuplicateEmitterId = 10u,
+    MissingParentEmitter = 11u,
+    SelfReference = 12u,
+    DependencyCycle = 13u,
+    CascadeDepthExceeded = 14u,
+    ModuleDependencyOrderViolation = 15u,
+    CurveEndpointInvalid = 16u,
+    CurveNotStrictlyIncreasing = 17u,
+    CurveQuantizationCollapse = 18u,
+    CurveValueOutOfRange = 19u,
+    OutputDuplicate = 20u,
+    OutputMaterialKindMismatch = 21u,
+    OutputTextureKindMismatch = 22u,
+    OutputHistoryInvalid = 23u,
+    OutputBlendSortConflict = 24u,
+    OutputMissingTargetVariant = 25u,
+    UnregisteredDependency = 26u,
+    BudgetExceeded = 27u,
+    EnvelopeTruncated = 28u,
+    EnvelopeBadMagic = 29u,
+    EnvelopeDigestMismatch = 30u,
+    HeaderTruncated = 31u,
+    HeaderBadMagic = 32u,
+    HeaderUnsupportedVersion = 33u,
+    HeaderUnknownFlags = 34u,
+    SectionLayoutCorrupt = 35u,
+    SpanOutOfBounds = 36u,
+    SemanticMismatch = 37u,
+    AllocationFailed = 38u,
+};
+
+[[nodiscard]] inline const char* Nef1DiagReasonName(Nef1DiagReason reason) noexcept {
+    switch (reason) {
+        case Nef1DiagReason::None: return "none";
+        case Nef1DiagReason::SyntaxError: return "syntax_error";
+        case Nef1DiagReason::DuplicateKey: return "duplicate_key";
+        case Nef1DiagReason::UnknownField: return "unknown_field";
+        case Nef1DiagReason::MissingRequiredField: return "missing_required_field";
+        case Nef1DiagReason::InvalidSchemaVersion: return "invalid_schema_version";
+        case Nef1DiagReason::InvalidGuid: return "invalid_guid";
+        case Nef1DiagReason::GuidMismatch: return "guid_mismatch";
+        case Nef1DiagReason::InvalidNumericValue: return "invalid_numeric_value";
+        case Nef1DiagReason::NonIntegerNanoseconds: return "non_integer_nanoseconds";
+        case Nef1DiagReason::DuplicateEmitterId: return "duplicate_emitter_id";
+        case Nef1DiagReason::MissingParentEmitter: return "missing_parent_emitter";
+        case Nef1DiagReason::SelfReference: return "self_reference";
+        case Nef1DiagReason::DependencyCycle: return "dependency_cycle";
+        case Nef1DiagReason::CascadeDepthExceeded: return "cascade_depth_exceeded";
+        case Nef1DiagReason::ModuleDependencyOrderViolation: return "module_dependency_order_violation";
+        case Nef1DiagReason::CurveEndpointInvalid: return "curve_endpoint_invalid";
+        case Nef1DiagReason::CurveNotStrictlyIncreasing: return "curve_not_strictly_increasing";
+        case Nef1DiagReason::CurveQuantizationCollapse: return "curve_quantization_collapse";
+        case Nef1DiagReason::CurveValueOutOfRange: return "curve_value_out_of_range";
+        case Nef1DiagReason::OutputDuplicate: return "output_duplicate";
+        case Nef1DiagReason::OutputMaterialKindMismatch: return "output_material_kind_mismatch";
+        case Nef1DiagReason::OutputTextureKindMismatch: return "output_texture_kind_mismatch";
+        case Nef1DiagReason::OutputHistoryInvalid: return "output_history_invalid";
+        case Nef1DiagReason::OutputBlendSortConflict: return "output_blend_sort_conflict";
+        case Nef1DiagReason::OutputMissingTargetVariant: return "output_missing_target_variant";
+        case Nef1DiagReason::UnregisteredDependency: return "unregistered_dependency";
+        case Nef1DiagReason::BudgetExceeded: return "budget_exceeded";
+        case Nef1DiagReason::EnvelopeTruncated: return "envelope_truncated";
+        case Nef1DiagReason::EnvelopeBadMagic: return "envelope_bad_magic";
+        case Nef1DiagReason::EnvelopeDigestMismatch: return "envelope_digest_mismatch";
+        case Nef1DiagReason::HeaderTruncated: return "header_truncated";
+        case Nef1DiagReason::HeaderBadMagic: return "header_bad_magic";
+        case Nef1DiagReason::HeaderUnsupportedVersion: return "header_unsupported_version";
+        case Nef1DiagReason::HeaderUnknownFlags: return "header_unknown_flags";
+        case Nef1DiagReason::SectionLayoutCorrupt: return "section_layout_corrupt";
+        case Nef1DiagReason::SpanOutOfBounds: return "span_out_of_bounds";
+        case Nef1DiagReason::SemanticMismatch: return "semantic_mismatch";
+        case Nef1DiagReason::AllocationFailed: return "allocation_failed";
+    }
+    return "unknown";
+}
+
+enum class Nef1WarningCode : uint16_t {
+    None = 0u,
+    CurveQuantizationDrift = 1u,
+    BurstExceedsMaxParticles = 2u,
+    HighLiveSlotCount = 3u,
+    LargeHistoryFootprint = 4u,
+    CascadeAmplificationHigh = 5u,
+    ShortLifetimeSingleStep = 6u,
+    AnalyticExcludedByFeature = 7u,
+    ForceGpuWithoutBundledGpu = 8u,
+    UnusedSpeedLimitSlack = 9u,
+    HighOutputCountPerEmitter = 10u,
+};
+
+[[nodiscard]] inline const char* Nef1WarningCodeName(Nef1WarningCode code) noexcept {
+    switch (code) {
+        case Nef1WarningCode::None: return "none";
+        case Nef1WarningCode::CurveQuantizationDrift: return "curve_quantization_drift";
+        case Nef1WarningCode::BurstExceedsMaxParticles: return "burst_exceeds_max_particles";
+        case Nef1WarningCode::HighLiveSlotCount: return "high_live_slot_count";
+        case Nef1WarningCode::LargeHistoryFootprint: return "large_history_footprint";
+        case Nef1WarningCode::CascadeAmplificationHigh: return "cascade_amplification_high";
+        case Nef1WarningCode::ShortLifetimeSingleStep: return "short_lifetime_single_step";
+        case Nef1WarningCode::AnalyticExcludedByFeature: return "analytic_excluded_by_feature";
+        case Nef1WarningCode::ForceGpuWithoutBundledGpu: return "force_gpu_without_bundled_gpu";
+        case Nef1WarningCode::UnusedSpeedLimitSlack: return "unused_speed_limit_slack";
+        case Nef1WarningCode::HighOutputCountPerEmitter: return "high_output_count_per_emitter";
+    }
+    return "unknown";
+}
+
+struct Nef1AuthoringWarning {
+    Nef1WarningCode code = Nef1WarningCode::None;
+    uint32_t emitterId = 0u;
+    uint32_t byteOffset = 0u;
+    char fieldPath[128]{};
+    char message[160]{};
+
+    [[nodiscard]] StringView FieldPathView() const noexcept { return StringView(fieldPath, strlen(fieldPath)); }
+    [[nodiscard]] StringView MessageView() const noexcept { return StringView(message, strlen(message)); }
+};
+
 struct Nef1Diagnostic {
     ErrorCode code = ErrorCode::Ok;
     Nef1DiagStage stage = Nef1DiagStage::None;
+    Nef1DiagReason reason = Nef1DiagReason::None;
     uint16_t bodyVersion = 0u;
     uint64_t assetGuid = 0u;
     uint32_t emitterId = 0u;
+    uint32_t emitterSourceIndex = UINT32_MAX;
     uint32_t badValue = 0u;
     uint32_t rowIndex = 0u;
     uint32_t byteOffset = 0u;
@@ -210,6 +341,7 @@ struct Nef1Diagnostic {
     void SetTableName(StringView table) noexcept;
     void SetMessage(StringView msg) noexcept;
     void PushChainId(uint32_t id) noexcept;
+    [[nodiscard]] const char* ReasonName() const noexcept { return Nef1DiagReasonName(reason); }
     [[nodiscard]] StringView FieldPathView() const noexcept;
     [[nodiscard]] StringView TableNameView() const noexcept;
     [[nodiscard]] StringView MessageView() const noexcept;
@@ -441,5 +573,112 @@ private:
 [[nodiscard]] Result<Nef1Plan> ValidateAndReadNef1Envelope(Span<const uint8_t> nbl1Blob, AllocatorContext allocator,
                                                            const Sha256Digest* expectedEnvelopeSha256 = nullptr,
                                                            Nef1Diagnostic* outDiag = nullptr) noexcept;
+
+// ============================================================================
+// Deterministic NEF1 Peak Memory Budget & Per-Tier Path Estimator
+// (Foundation-only; shared by runtime plan selection & host preflight CLI)
+// ============================================================================
+
+inline constexpr uint64_t kNef1CpuParticleSlotBytes = 64u;
+inline constexpr uint64_t kNef1CpuCompactionScratchBytes = 8u;
+inline constexpr uint64_t kNef1CpuQuadUploadBytes = 48u;
+inline constexpr uint64_t kNef1CpuTrailPointBytes = 24u;
+inline constexpr uint64_t kNef1CpuTrailUploadPerPointBytes = 88u; // 2*32B vertices + 6*4B indices
+inline constexpr uint64_t kNef1CpuDeathSnapshotBytes = 32u;
+
+inline constexpr uint64_t kNef1AnalyticBirthRecordBytes = 64u;
+inline constexpr uint64_t kNef1AnalyticUniformBytes = 160u; // 128B frame + 32B viewport
+inline constexpr uint64_t kNef1AnalyticCurveRowBytes = 1024u; // 256 * f32
+
+inline constexpr uint64_t kNef1ComputePageHeaderBytes = 64u;
+inline constexpr uint64_t kNef1ComputeParticleSlotBytes = 60u; // Base resident SoA layout
+inline constexpr uint64_t kNef1ComputePageAlignBytes = 256u;
+inline constexpr uint64_t kNef1ComputeEventRecordBytes = 32u;
+inline constexpr uint64_t kNef1ComputeBirthRequestBytes = 32u;
+inline constexpr uint64_t kNef1ComputeTrailPointBytes = 32u;
+inline constexpr uint64_t kNef1ComputeIndirectEntryBytes = 20u;
+
+[[nodiscard]] inline const char* Nef1PathBitName(uint8_t pathBit) noexcept {
+    switch (pathBit) {
+        case Nef1Path_Cpu: return "cpu";
+        case Nef1Path_Analytic: return "analytic";
+        case Nef1Path_Compute: return "compute";
+        default: return "none";
+    }
+}
+
+[[nodiscard]] inline const char* Nef1QualityTierName(uint8_t tier) noexcept {
+    switch (tier) {
+        case 0u: return "high";
+        case 1u: return "medium";
+        case 2u: return "low";
+        case 3u: return "minimal";
+        default: return "unknown";
+    }
+}
+
+[[nodiscard]] inline const char* Nef1SimModeName(uint8_t mode) noexcept {
+    switch (mode) {
+        case static_cast<uint8_t>(Nef1SimMode::CpuOnly): return "cpu_only";
+        case static_cast<uint8_t>(Nef1SimMode::Auto): return "auto";
+        case static_cast<uint8_t>(Nef1SimMode::ForceGpu): return "force_gpu";
+        default: return "unknown";
+    }
+}
+
+struct Nef1GroupBudgetEstimate {
+    uint32_t groupRow = 0u;
+    uint32_t minEmitterId = 0u;
+    uint16_t memberBitmap = 0u;
+    uint32_t nodeCount = 0u;
+    uint32_t quadOutputCount = 0u;
+    uint32_t trailOutputCount = 0u;
+    uint32_t alphaCurveCount = 0u;
+    uint32_t maxLiveSlots = 0u;
+    uint32_t maxHistoryPoints = 0u;
+    uint32_t maxParentEventsPerStep = 0u;
+    uint32_t maxCascadeBirthRequestsPerStep = 0u;
+    uint8_t semanticCandidates = 0u;
+    uint8_t bundledCandidates = 0u;
+    uint64_t peakCpuBytes = 0u;
+    uint64_t peakAnalyticBytes = 0u;
+    uint64_t peakComputeBytes = 0u;
+};
+
+struct Nef1TierPathRecommendation {
+    uint8_t qualityTier = 0u;
+    uint32_t scaledLiveSlots = 0u;
+    uint32_t scaledHistoryPoints = 0u;
+    uint64_t estimatedCpuBytes = 0u;
+    uint64_t estimatedAnalyticBytes = 0u;
+    uint64_t estimatedComputeBytes = 0u;
+    FixedArray<uint8_t, kNef1MaxNodes> recommendedGroupPaths{};
+    bool allGroupsSatisfied = false;
+};
+
+struct Nef1BudgetReport {
+    bool valid = false;
+    uint64_t assetGuid = 0u;
+    uint16_t stepHz = 0u;
+    uint8_t simMode = 0u;
+    uint8_t qualityTier = 0u;
+    uint32_t emitterCount = 0u;
+    uint32_t groupCount = 0u;
+    uint32_t outputCount = 0u;
+    uint32_t deathEdgeCount = 0u;
+    uint32_t totalMaxLiveSlots = 0u;
+    uint32_t totalMaxHistoryPoints = 0u;
+    uint32_t totalMaxParentEventsPerStep = 0u;
+    uint32_t totalMaxCascadeBirthRequestsPerStep = 0u;
+    uint64_t peakCpuBytes = 0u;
+    uint64_t peakAnalyticBytes = 0u;
+    uint64_t peakComputeBytes = 0u;
+    uint64_t planBodyBytes = 0u;
+    FixedArray<Nef1GroupBudgetEstimate, kNef1MaxNodes> groups{};
+    FixedArray<Nef1TierPathRecommendation, 4u> tierRecommendations{};
+};
+
+// Computes deterministic peak CPU/Analytic/Compute memory estimates and per-tier recommended paths.
+[[nodiscard]] Nef1BudgetReport EstimateNef1PlanBudget(const Nef1Plan& plan) noexcept;
 
 } // namespace nova::vfx

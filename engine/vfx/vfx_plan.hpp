@@ -90,6 +90,8 @@ struct VfxInjectedCapabilities {
     // Optional instance budget caps (0 = unbounded)
     uint32_t maxLiveSlotsBudget = 0u;
     uint32_t maxHistoryPointsBudget = 0u;
+    uint64_t maxCpuMemoryBytesBudget = 0u;
+    uint64_t maxGpuMemoryBytesBudget = 0u;
 };
 
 struct VfxCandidateExclusion {
@@ -120,7 +122,25 @@ struct VfxPlanSelectionResult {
     uint32_t groupCount = 0u;
     uint32_t firstFailedGroupRow = UINT32_MAX;
     uint64_t selectionDigest64 = 0u;
+    uint64_t estimatedCpuMemoryBytes = 0u;
+    uint64_t estimatedAnalyticMemoryBytes = 0u;
+    uint64_t estimatedComputeMemoryBytes = 0u;
 };
+
+struct VfxPlanBudgetSummary {
+    uint64_t cpuBytes = 0u;
+    uint64_t analyticBytes = 0u;
+    uint64_t computeBytes = 0u;
+    uint64_t totalGpuBytes = 0u;
+    uint64_t planBodyBytes = 0u;
+    uint32_t cpuGroupCount = 0u;
+    uint32_t analyticGroupCount = 0u;
+    uint32_t computeGroupCount = 0u;
+};
+
+// Summarizes estimated peak memory bytes across selected paths for a resolved execution plan.
+[[nodiscard]] VfxPlanBudgetSummary EstimateSelectedPlanBudget(const Nef1Plan& plan,
+                                                              const VfxPlanSelectionResult& selection) noexcept;
 
 // Pure deterministic plan selection across all dependency groups in `plan`.
 // Auto: tries Analytic -> Compute -> CPU per group; fails whole instance if ANY group has no valid path.

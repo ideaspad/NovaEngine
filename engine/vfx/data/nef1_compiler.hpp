@@ -151,6 +151,41 @@ struct Nef1ReadbackRequest {
     const Sha256Digest* expectedEnvelopeSha256 = nullptr;
 };
 
+class Nef1PreflightReport {
+public:
+    Nef1PreflightReport() noexcept = default;
+    ~Nef1PreflightReport() = default;
+    Nef1PreflightReport(const Nef1PreflightReport&) = delete;
+    Nef1PreflightReport& operator=(const Nef1PreflightReport&) = delete;
+    Nef1PreflightReport(Nef1PreflightReport&&) noexcept = default;
+    Nef1PreflightReport& operator=(Nef1PreflightReport&&) noexcept = default;
+
+    [[nodiscard]] bool IsValid() const noexcept { return m_valid && m_budget.valid; }
+    [[nodiscard]] const Nef1BudgetReport& Budget() const noexcept { return m_budget; }
+    [[nodiscard]] const Sha256Digest& SourceSha256() const noexcept { return m_sourceSha256; }
+    [[nodiscard]] const Sha256Digest& BodySha256() const noexcept { return m_bodySha256; }
+    [[nodiscard]] const Sha256Digest& EnvelopeSha256() const noexcept { return m_envelopeSha256; }
+    [[nodiscard]] uint32_t BlobBytes() const noexcept { return m_blobBytes; }
+    [[nodiscard]] uint32_t BodyBytes() const noexcept { return m_bodyBytes; }
+    [[nodiscard]] Span<const Nef1AuthoringWarning> Warnings() const noexcept { return m_warnings.AsSpan(); }
+    [[nodiscard]] Span<const Nef1ExcludedCandidate> ExcludedCandidates() const noexcept { return m_excluded.AsSpan(); }
+
+private:
+    friend Result<Nef1PreflightReport> PreflightEffectSourceJson(StringView utf8Json, const Nef1CompileRequest& req,
+                                                                 AllocatorContext allocator,
+                                                                 Nef1Diagnostic* outDiag) noexcept;
+
+    bool m_valid = false;
+    Nef1BudgetReport m_budget{};
+    Sha256Digest m_sourceSha256{};
+    Sha256Digest m_bodySha256{};
+    Sha256Digest m_envelopeSha256{};
+    uint32_t m_blobBytes = 0u;
+    uint32_t m_bodyBytes = 0u;
+    Array<Nef1AuthoringWarning> m_warnings;
+    Array<Nef1ExcludedCandidate> m_excluded;
+};
+
 // Stage 1 (Scan): validate raw UTF-8 source JSON and extract direct dependencies with exact source paths & offsets.
 [[nodiscard]] Result<Nef1ScanResult> ScanEffectSourceJson(StringView utf8Json, uint64_t expectedGuid,
                                                           AllocatorContext allocator,
@@ -165,5 +200,14 @@ struct Nef1ReadbackRequest {
 [[nodiscard]] Result<Nef1Plan> ReadbackValidateNef1(Span<const uint8_t> nbl1Blob, const Nef1ReadbackRequest& req,
                                                     AllocatorContext allocator,
                                                     Nef1Diagnostic* outDiag = nullptr) noexcept;
+
+// Artist & CI Preflight: compile, verify round-trip, estimate peak CPU/Analytic/Compute budgets,
+// recommend per-tier execution paths, and emit actionable authoring warnings.
+[[nodiscard]] Result<Nef1PreflightReport> PreflightEffectSourceJson(StringView utf8Json, const Nef1CompileRequest& req,
+                                                                    AllocatorContext allocator,
+                                                                    Nef1Diagnostic* outDiag = nullptr) noexcept;
+
+// Serialize a Nef1PreflightReport to deterministic, canonical single-line JSON (zero-STL).
+[[nodiscard]] Result<void> FormatPreflightReportJson(const Nef1PreflightReport& report, Array<char>& outJson) noexcept;
 
 } // namespace nova::vfx

@@ -1,4 +1,11 @@
 #include "vfx_data_loader.hpp"
+#include "vfx_plan.hpp"
+
+#ifndef NOVA_VFX_TEST_EXTERNAL_COMPILER
+#include "nef1_compiler.cpp"
+#else
+#include "nef1_compiler.hpp"
+#endif
 
 #include <inttypes.h>
 #include <math.h>
@@ -782,6 +789,558 @@ void TestGroup4_ValidationAndNonPollution(TestState& t, AllocatorContext alloc) 
     ++t.groups;
 }
 
+// ============================================================================
+// C18 Schema-2 Authoring Diagnostics, Multi-Node NEF1 Cooking, Budget & Fuzz
+// ============================================================================
+
+static const char* kSchema2FourNodeJson = R"JSON({
+  "schema": 2,
+  "assetGuid": "ab00000000000001",
+  "clock": "visual",
+  "stepHz": 120,
+  "seed": 424242,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {
+      "emitterId": 10, "space": "local", "maxParticles": 1,
+      "bursts": [{"time": 0, "count": 1}],
+      "lifetime": 0.75, "size": [48, 48], "angularVelocity": 2,
+      "alpha": [[0, 0], [0.5, 1], [1, 0]],
+      "outputs": [{"kind": "quad", "order": -2, "material": "ab00000000000101", "texture": "ab00000000000201"}]
+    },
+    {
+      "emitterId": 20, "space": "world", "maxParticles": 1,
+      "bursts": [{"time": 0.0125, "count": 1}, {"time": 0.2625, "count": 2}],
+      "lifetime": 0.25, "size": [16, 16], "velocity": [0, -12], "speedLimit": 12,
+      "outputs": [{"kind": "quad", "order": -1, "material": "ab00000000000102", "texture": "ab00000000000202"}]
+    },
+    {
+      "emitterId": 30, "space": "world", "maxParticles": 2,
+      "onDeath": {"source": 20, "count": 2, "inheritVelocity": 0.5},
+      "lifetime": 0.25, "size": [3, 3], "velocity": [6, 0],
+      "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]
+    },
+    {
+      "emitterId": 40, "space": "world", "maxParticles": 1,
+      "bursts": [{"time": 0, "count": 1}],
+      "lifetime": 0.5, "velocity": [120, 0],
+      "outputs": [{"kind": "trail", "order": 1, "material": "ab00000000000102", "texture": "ab00000000000204",
+                   "history": {"capacity": 32, "spacing": 1, "lifetime": 0.125, "width": 2, "keepTail": true}}]
+    }
+  ]
+})JSON";
+
+static const char* kSchema2SixteenNodeOrderedJson = R"JSON({
+  "schema": 2,
+  "assetGuid": "ab00000000000016",
+  "clock": "visual",
+  "stepHz": 60,
+  "seed": 13579,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {"emitterId": 100, "space": "local", "maxParticles": 8, "bursts": [{"time": 0.25, "count": 2}, {"time": 0, "count": 4}], "lifetime": 1.0, "alpha": [[0, 0], [0.5, 1], [1, 0]], "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 101, "space": "world", "maxParticles": 4, "onDeath": {"source": 100, "count": 2, "inheritVelocity": 0.25}, "lifetime": 0.5, "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 102, "space": "world", "maxParticles": 4, "onDeath": {"source": 101, "count": 1, "inheritVelocity": 0.5}, "lifetime": 0.25, "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 103, "space": "world", "maxParticles": 6, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.5, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 104, "space": "world", "maxParticles": 4, "onDeath": {"source": 103, "count": 1, "inheritVelocity": 0.1}, "lifetime": 0.5, "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000102", "texture": "ab00000000000202"}]},
+    {"emitterId": 105, "space": "world", "maxParticles": 4, "onDeath": {"source": 104, "count": 2, "inheritVelocity": 0.2}, "lifetime": 0.25, "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000102", "texture": "ab00000000000203"}]},
+    {"emitterId": 106, "space": "world", "maxParticles": 2, "bursts": [{"time": 0, "count": 1}], "lifetime": 0.5, "velocity": [40, 0], "outputs": [{"kind": "trail", "order": 0, "material": "ab00000000000102", "texture": "ab00000000000204", "history": {"capacity": 16, "spacing": 1, "lifetime": 0.25, "width": 3, "keepTail": true}}]},
+    {"emitterId": 107, "space": "local", "maxParticles": 16, "bursts": [{"time": 0, "count": 4}], "lifetime": 1.0, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 108, "space": "local", "maxParticles": 16, "bursts": [{"time": 0, "count": 4}], "lifetime": 1.0, "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 109, "space": "local", "maxParticles": 16, "bursts": [{"time": 0, "count": 4}], "lifetime": 1.0, "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 110, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "velocity": [10, -10], "speedLimit": 20, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 111, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 112, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 113, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 114, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 115, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000203"}]}
+  ]
+})JSON";
+
+// Same 16 emitters authored in reverse order: must cook to the EXACT SAME NEF1 bytes and SHA-256!
+static const char* kSchema2SixteenNodeReversedJson = R"JSON({
+  "schema": 2,
+  "assetGuid": "ab00000000000016",
+  "clock": "visual",
+  "stepHz": 60,
+  "seed": 13579,
+  "mode": "auto",
+  "recovery": "continuous",
+  "emitters": [
+    {"emitterId": 115, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 114, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 113, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 112, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 111, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 110, "space": "world", "maxParticles": 8, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.75, "velocity": [10, -10], "speedLimit": 20, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 109, "space": "local", "maxParticles": 16, "bursts": [{"time": 0, "count": 4}], "lifetime": 1.0, "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 108, "space": "local", "maxParticles": 16, "bursts": [{"time": 0, "count": 4}], "lifetime": 1.0, "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 107, "space": "local", "maxParticles": 16, "bursts": [{"time": 0, "count": 4}], "lifetime": 1.0, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 106, "space": "world", "maxParticles": 2, "bursts": [{"time": 0, "count": 1}], "lifetime": 0.5, "velocity": [40, 0], "outputs": [{"kind": "trail", "order": 0, "material": "ab00000000000102", "texture": "ab00000000000204", "history": {"capacity": 16, "spacing": 1, "lifetime": 0.25, "width": 3, "keepTail": true}}]},
+    {"emitterId": 105, "space": "world", "maxParticles": 4, "onDeath": {"source": 104, "count": 2, "inheritVelocity": 0.2}, "lifetime": 0.25, "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000102", "texture": "ab00000000000203"}]},
+    {"emitterId": 104, "space": "world", "maxParticles": 4, "onDeath": {"source": 103, "count": 1, "inheritVelocity": 0.1}, "lifetime": 0.5, "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000102", "texture": "ab00000000000202"}]},
+    {"emitterId": 103, "space": "world", "maxParticles": 6, "bursts": [{"time": 0, "count": 2}], "lifetime": 0.5, "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]},
+    {"emitterId": 102, "space": "world", "maxParticles": 4, "onDeath": {"source": 101, "count": 1, "inheritVelocity": 0.5}, "lifetime": 0.25, "outputs": [{"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}]},
+    {"emitterId": 101, "space": "world", "maxParticles": 4, "onDeath": {"source": 100, "count": 2, "inheritVelocity": 0.25}, "lifetime": 0.5, "outputs": [{"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"}]},
+    {"emitterId": 100, "space": "local", "maxParticles": 8, "bursts": [{"time": 0.25, "count": 2}, {"time": 0, "count": 4}], "lifetime": 1.0, "alpha": [[0, 0], [0.5, 1], [1, 0]], "outputs": [{"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"}]}
+  ]
+})JSON";
+
+void TestSchema1StructuredDiagnostics(TestState& t, AllocatorContext alloc) noexcept {
+    // 1. Curve quantization collapse in sizeOverLife
+    {
+        VfxLoadDiagnostic diag{};
+        VfxLoadOptions opts{};
+        opts.diagnostic = &diag;
+        static const char* kQuantCollapse = R"JSON({
+          "name": "quant_em", "emitterId": 701, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0,
+          "sizeOverLife": [
+            {"t": 0.0, "size": [4, 4]},
+            {"t": 0.50000001, "size": [6, 6]},
+            {"t": 0.50000002, "size": [8, 8]},
+            {"t": 1.0, "size": [2, 2]}
+          ]
+        })JSON";
+        const auto res = LoadEmitterFromJson(StringView(kQuantCollapse), opts);
+        VFX_DATA_CHECK(t, res.IsErr());
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::CurveQuantizationCollapse);
+        VFX_DATA_CHECK(t, diag.emitterId == 701u);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/sizeOverLife/2/t"));
+    }
+
+    // 2. Opaque + transparent blend mode conflict reports exact output fieldPath & emitterId
+    {
+        VfxLoadDiagnostic diag{};
+        VfxLoadOptions opts{};
+        opts.diagnostic = &diag;
+        static const char* kBlendConflict = R"JSON({
+          "name": "blend_em", "emitterId": 702, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0,
+          "outputs": [{"type": "canvas_quad", "blendMode": "additive", "isOpaque": true}]
+        })JSON";
+        const auto res = LoadEmitterFromJson(StringView(kBlendConflict), opts);
+        VFX_DATA_CHECK(t, res.IsErr());
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::InvalidBlendOrSortGroup);
+        VFX_DATA_CHECK(t, diag.emitterId == 702u);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/outputs/0/isOpaque"));
+    }
+
+    // 3. Schema-2 JSON passed to Schema-1 loader reports UnsupportedSchema at /schema
+    {
+        VfxLoadDiagnostic diag{};
+        VfxLoadOptions opts{};
+        opts.diagnostic = &diag;
+        const auto res = LoadEffectFromJson(StringView(kSchema2FourNodeJson), alloc, opts);
+        VFX_DATA_CHECK(t, res.IsErr() && res.Code() == ErrorCode::VersionMismatch);
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::UnsupportedSchema);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/schema"));
+    }
+
+    // 4. Multi-emitter Schema-1 duplicate emitterId & deathSubEmitterKey cycle & depth > 2 diagnostics
+    {
+        VfxLoadDiagnostic diag{};
+        VfxLoadOptions opts{};
+        opts.diagnostic = &diag;
+        static const char* kDupIdFx = R"JSON({
+          "name": "dup_id_fx",
+          "emitters": [
+            {"name": "a", "emitterId": 500, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0},
+            {"name": "b", "emitterId": 500, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0}
+          ]
+        })JSON";
+        const auto dupRes = LoadEffectFromJson(StringView(kDupIdFx), alloc, opts);
+        VFX_DATA_CHECK(t, dupRes.Code() == ErrorCode::DuplicateKey);
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::DuplicateEmitterNameOrId);
+        VFX_DATA_CHECK(t, diag.emitterId == 500u && diag.emitterIndex == 1u);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/emitters/1/emitterId"));
+
+        static const char* kCycleFx = R"JSON({
+          "name": "cycle_fx",
+          "emitters": [
+            {"name": "a", "emitterId": 601, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0, "deathSubEmitterKey": 602},
+            {"name": "b", "emitterId": 602, "maxParticles": 8, "lifetimeMin": 0.5, "lifetimeMax": 1.0, "deathSubEmitterKey": 601}
+          ]
+        })JSON";
+        const auto cycRes = LoadEffectFromJson(StringView(kCycleFx), alloc, opts);
+        VFX_DATA_CHECK(t, cycRes.IsErr());
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::CascadeCycleDetected);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/emitters/0/deathSubEmitterKey"));
+
+        static const char* kDepth3Fx = R"JSON({
+          "name": "depth3_fx",
+          "emitters": [
+            {"name": "n0", "emitterId": 701, "maxParticles": 4, "lifetimeMin": 0.5, "lifetimeMax": 1.0, "deathSubEmitterKey": 702},
+            {"name": "n1", "emitterId": 702, "maxParticles": 4, "lifetimeMin": 0.5, "lifetimeMax": 1.0, "deathSubEmitterKey": 703},
+            {"name": "n2", "emitterId": 703, "maxParticles": 4, "lifetimeMin": 0.5, "lifetimeMax": 1.0, "deathSubEmitterKey": 704},
+            {"name": "n3", "emitterId": 704, "maxParticles": 4, "lifetimeMin": 0.5, "lifetimeMax": 1.0}
+          ]
+        })JSON";
+        const auto d3Res = LoadEffectFromJson(StringView(kDepth3Fx), alloc, opts);
+        VFX_DATA_CHECK(t, d3Res.Code() == ErrorCode::OutOfCapacity);
+        VFX_DATA_CHECK(t, diag.reason == VfxLoadDiagReason::CascadeDepthExceeded);
+        VFX_DATA_CHECK(t, diag.FieldPathView() == StringView("/emitters/0/deathSubEmitterKey"));
+    }
+}
+
+void TestSchema2MultiNodeCascadeAndDiagnostics(TestState& t, AllocatorContext alloc) noexcept {
+    Nef1Diagnostic diag{};
+
+    // 1. Canonical 4-node golden vector exact 1092B & SHA-256
+    Nef1CompileRequest req{};
+    req.expectedGuid = UINT64_C(0xab00000000000001);
+    req.useDefaultTestReflection = true;
+    req.verifyRoundTrip = true;
+    const Result<Nef1CompileResult> fourComp = CompileEffectSourceToNef1(
+        StringView(kSchema2FourNodeJson, strlen(kSchema2FourNodeJson)), req, alloc, &diag);
+    VFX_DATA_CHECK(t, fourComp.IsOk());
+    if (fourComp.IsOk()) {
+        char shaHex[65]{};
+        FormatSha256Hex(fourComp.Value().EnvelopeSha256(), shaHex);
+        VFX_DATA_CHECK(t, fourComp.Value().Nbl1Blob().Size() == 1092u);
+        VFX_DATA_CHECK(t, fourComp.Value().Nef1Body().Size() == 1088u);
+        VFX_DATA_CHECK(t, strcmp(shaHex, "af7eac9417e902e748ad3b3b8d5224ee0b3254bd9f140ec7f0cc11e1aae9cadb") == 0);
+    }
+
+    // 2. Complex 16-emitter multi-cascade effect: source order permutation -> bit-identical NEF1!
+    Nef1CompileRequest req16{};
+    req16.expectedGuid = UINT64_C(0xab00000000000016);
+    req16.useDefaultTestReflection = true;
+    req16.verifyRoundTrip = true;
+    const Result<Nef1CompileResult> compA = CompileEffectSourceToNef1(
+        StringView(kSchema2SixteenNodeOrderedJson, strlen(kSchema2SixteenNodeOrderedJson)), req16, alloc, &diag);
+    const Result<Nef1CompileResult> compB = CompileEffectSourceToNef1(
+        StringView(kSchema2SixteenNodeReversedJson, strlen(kSchema2SixteenNodeReversedJson)), req16, alloc, &diag);
+    VFX_DATA_CHECK(t, compA.IsOk() && compB.IsOk());
+    if (compA.IsOk() && compB.IsOk()) {
+        VFX_DATA_CHECK(t, compA.Value().EnvelopeSha256() == compB.Value().EnvelopeSha256());
+        VFX_DATA_CHECK(t, compA.Value().Nbl1Blob().Size() == compB.Value().Nbl1Blob().Size());
+        VFX_DATA_CHECK(t, memcmp(compA.Value().Nbl1Blob().Data(), compB.Value().Nbl1Blob().Data(),
+                                 compA.Value().Nbl1Blob().Size()) == 0);
+        const Nef1Plan& p16 = compA.Value().VerifiedPlan();
+        VFX_DATA_CHECK(t, p16.Nodes().Size() == 16u);
+        VFX_DATA_CHECK(t, p16.DeathEdges().Size() == 4u);
+        VFX_DATA_CHECK(t, p16.Groups().Size() == 12u); // Two 3-node cascade groups + 10 single-node groups
+        // Verify bursts on node 100 were canonically sorted by (firstTimeNs, authoredOrder)
+        const Nef1NodeRow& n100 = p16.Nodes().Data()[0u];
+        VFX_DATA_CHECK(t, n100.emitterId == 100u && n100.bursts.count == 2u);
+        VFX_DATA_CHECK(t, p16.Bursts().Data()[n100.bursts.first].firstTimeNs == 0u);
+        VFX_DATA_CHECK(t, p16.Bursts().Data()[n100.bursts.first + 1u].firstTimeNs == UINT64_C(250000000));
+    }
+
+    // 3. Cycle detection (self-ref, 2-node, 3-node, rho-shaped) & cascade depth > 2 with exact reason & idChain
+    {
+        static const char* kSelfRef = R"JSON({"schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[
+          {"emitterId":10,"space":"world","maxParticles":1,"onDeath":{"source":10,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}
+        ]})JSON";
+        VFX_DATA_CHECK(t, ScanEffectSourceJson(StringView(kSelfRef), 0u, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::SelfReference && diag.emitterId == 10u &&
+                          diag.badValue == 10u && diag.idChainCount == 2u &&
+                          diag.FieldPathView() == StringView("/emitters/0/onDeath/source"));
+
+        static const char* kCycle3 = R"JSON({"schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[
+          {"emitterId":10,"space":"world","maxParticles":1,"onDeath":{"source":30,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]},
+          {"emitterId":20,"space":"world","maxParticles":1,"onDeath":{"source":10,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000202"}]},
+          {"emitterId":30,"space":"world","maxParticles":1,"onDeath":{"source":20,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000203"}]}
+        ]})JSON";
+        VFX_DATA_CHECK(t, ScanEffectSourceJson(StringView(kCycle3), 0u, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::DependencyCycle && diag.idChainCount == 4u &&
+                          diag.idChain[0] == 10u && diag.idChain[1] == 30u && diag.idChain[2] == 20u &&
+                          diag.idChain[3] == 10u);
+
+        static const char* kDepth3 = R"JSON({"schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[
+          {"emitterId":10,"space":"world","maxParticles":1,"bursts":[{"time":0,"count":1}],"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]},
+          {"emitterId":20,"space":"world","maxParticles":1,"onDeath":{"source":10,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000202"}]},
+          {"emitterId":30,"space":"world","maxParticles":1,"onDeath":{"source":20,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000203"}]},
+          {"emitterId":40,"space":"world","maxParticles":1,"onDeath":{"source":30,"count":1},"lifetime":1,"outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000204"}]}
+        ]})JSON";
+        VFX_DATA_CHECK(t, ScanEffectSourceJson(StringView(kDepth3), 0u, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::CascadeDepthExceeded && diag.emitterId == 40u &&
+                          diag.idChainCount == 4u &&
+                          diag.FieldPathView() == StringView("/emitters/3/onDeath/source"));
+    }
+
+    // 4. Curve quantization collapse, material/texture GUID collision, history subfield path, budget exceeded
+    {
+        static const char* kAlphaQuantCollapse = R"JSON({"schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[
+          {"emitterId":11,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":1,
+           "alpha":[[0,0],[0.50000001,0.5],[0.50000002,0.8],[1,0]],
+           "outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000201"}]}
+        ]})JSON";
+        VFX_DATA_CHECK(t, ScanEffectSourceJson(StringView(kAlphaQuantCollapse), 0u, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::CurveQuantizationCollapse && diag.emitterId == 11u &&
+                          diag.FieldPathView() == StringView("/emitters/0/alpha/2"));
+
+        static const char* kGuidKindConflict = R"JSON({"schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[
+          {"emitterId":12,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":1,
+           "outputs":[{"kind":"quad","order":0,"material":"ab00000000000101","texture":"ab00000000000101"}]}
+        ]})JSON";
+        VFX_DATA_CHECK(t, ScanEffectSourceJson(StringView(kGuidKindConflict), 0u, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::OutputTextureKindMismatch && diag.emitterId == 12u &&
+                          diag.FieldPathView() == StringView("/emitters/0/outputs/0/texture"));
+
+        static const char* kBadHistWidth = R"JSON({"schema":2,"assetGuid":"ab00000000000001","clock":"visual","stepHz":60,"seed":1,"mode":"auto","recovery":"continuous","emitters":[
+          {"emitterId":13,"space":"world","maxParticles":4,"bursts":[{"time":0,"count":1}],"lifetime":1,
+           "outputs":[{"kind":"trail","order":0,"material":"ab00000000000102","texture":"ab00000000000204",
+                       "history":{"capacity":8,"spacing":1,"lifetime":0.25,"width":0}}]}
+        ]})JSON";
+        VFX_DATA_CHECK(t, ScanEffectSourceJson(StringView(kBadHistWidth), 0u, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::OutputHistoryInvalid && diag.emitterId == 13u &&
+                          diag.FieldPathView() == StringView("/emitters/0/outputs/0/history/width"));
+
+        // Budget exceeded diagnostic on compile
+        Nef1CompileRequest tightReq = req;
+        tightReq.maxLiveSlotsLimit = 3u; // 4-node effect needs 5 live slots
+        VFX_DATA_CHECK(t, CompileEffectSourceToNef1(StringView(kSchema2FourNodeJson), tightReq, alloc, &diag).IsErr());
+        VFX_DATA_CHECK(t, diag.reason == Nef1DiagReason::BudgetExceeded && diag.badValue == 5u &&
+                          diag.FieldPathView() == StringView("/emitters"));
+    }
+}
+
+void TestBudgetPreflightAndPlanSelection(TestState& t, AllocatorContext alloc) noexcept {
+    Nef1Diagnostic diag{};
+    Nef1CompileRequest req{};
+    req.expectedGuid = UINT64_C(0xab00000000000001);
+    req.useDefaultTestReflection = true;
+    req.verifyRoundTrip = true;
+
+    const Result<Nef1PreflightReport> pfA = PreflightEffectSourceJson(
+        StringView(kSchema2FourNodeJson, strlen(kSchema2FourNodeJson)), req, alloc, &diag);
+    const Result<Nef1PreflightReport> pfB = PreflightEffectSourceJson(
+        StringView(kSchema2FourNodeJson, strlen(kSchema2FourNodeJson)), req, alloc, &diag);
+    VFX_DATA_CHECK(t, pfA.IsOk() && pfB.IsOk());
+    if (pfA.IsErr() || pfB.IsErr()) {
+        return;
+    }
+
+    const Nef1BudgetReport& b = pfA.Value().Budget();
+    VFX_DATA_CHECK(t, b.valid && b.emitterCount == 4u && b.groupCount == 3u && b.outputCount == 4u &&
+                          b.deathEdgeCount == 1u);
+    VFX_DATA_CHECK(t, b.totalMaxLiveSlots == 5u && b.totalMaxHistoryPoints == 32u &&
+                          b.totalMaxParentEventsPerStep == 1u && b.totalMaxCascadeBirthRequestsPerStep == 2u);
+    VFX_DATA_CHECK(t, b.peakCpuBytes > 0u && b.peakAnalyticBytes > 0u && b.peakComputeBytes > 0u);
+    // Group 0 (emitter 10) is Analytic-eligible; Groups 1 & 2 are NOT Analytic-eligible (peakAnalyticBytes == 0).
+    VFX_DATA_CHECK(t, b.groups[0].peakAnalyticBytes > 0u && b.groups[1].peakAnalyticBytes == 0u &&
+                          b.groups[2].peakAnalyticBytes == 0u);
+    // Per-tier recommendations: High -> [Analytic, Compute, Compute], Low -> [Analytic, Cpu, Cpu], Minimal -> [Cpu, Cpu, Cpu]
+    VFX_DATA_CHECK(t, b.tierRecommendations[0].allGroupsSatisfied);
+    VFX_DATA_CHECK(t, b.tierRecommendations[0].recommendedGroupPaths[0] == Nef1Path_Analytic &&
+                          b.tierRecommendations[0].recommendedGroupPaths[1] == Nef1Path_Compute &&
+                          b.tierRecommendations[0].recommendedGroupPaths[2] == Nef1Path_Compute);
+    VFX_DATA_CHECK(t, b.tierRecommendations[2].recommendedGroupPaths[0] == Nef1Path_Analytic &&
+                          b.tierRecommendations[2].recommendedGroupPaths[1] == Nef1Path_Cpu &&
+                          b.tierRecommendations[2].recommendedGroupPaths[2] == Nef1Path_Cpu);
+    VFX_DATA_CHECK(t, b.tierRecommendations[3].recommendedGroupPaths[0] == Nef1Path_Cpu &&
+                          b.tierRecommendations[3].recommendedGroupPaths[1] == Nef1Path_Cpu &&
+                          b.tierRecommendations[3].recommendedGroupPaths[2] == Nef1Path_Cpu);
+    // Monotonic scaled history across tiers
+    VFX_DATA_CHECK(t, b.tierRecommendations[0].scaledHistoryPoints >= b.tierRecommendations[1].scaledHistoryPoints &&
+                          b.tierRecommendations[1].scaledHistoryPoints >= b.tierRecommendations[2].scaledHistoryPoints);
+
+    // Verify expected authoring warnings fired (burst count 2 > maxParticles 1 on emitter 20, plus analytic exclusions)
+    bool sawBurstWarn = false;
+    bool sawAnalyticExcl = false;
+    for (size_t i = 0u; i < pfA.Value().Warnings().Size(); ++i) {
+        const Nef1AuthoringWarning& w = pfA.Value().Warnings().Data()[i];
+        if (w.code == Nef1WarningCode::BurstExceedsMaxParticles && w.emitterId == 20u) {
+            sawBurstWarn = true;
+        }
+        if (w.code == Nef1WarningCode::AnalyticExcludedByFeature) {
+            sawAnalyticExcl = true;
+        }
+    }
+    VFX_DATA_CHECK(t, sawBurstWarn && sawAnalyticExcl);
+
+    // Deterministic JSON serialization: identical byte-for-byte across repeated calls!
+    Array<char> jsonA(alloc);
+    Array<char> jsonB(alloc);
+    VFX_DATA_CHECK(t, FormatPreflightReportJson(pfA.Value(), jsonA).IsOk());
+    VFX_DATA_CHECK(t, FormatPreflightReportJson(pfB.Value(), jsonB).IsOk());
+    VFX_DATA_CHECK(t, jsonA.Size() > 200u && jsonA.Size() == jsonB.Size());
+    VFX_DATA_CHECK(t, memcmp(jsonA.Data(), jsonB.Data(), jsonA.Size()) == 0);
+    // Check key fields appear in JSON output
+    VFX_DATA_CHECK(t, jsonA.TryPushBack('\0'));
+    VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"estimatedPeakMemoryBytes\":{") != nullptr);
+    VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"recommendedPathsByTier\":[") != nullptr);
+    VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"warnings\":[") != nullptr);
+    VFX_DATA_CHECK(t, strstr(jsonA.Data(), "\"burst_exceeds_max_particles\"") != nullptr);
+
+    // Additional authoring warnings: UnusedSpeedLimitSlack, ShortLifetimeSingleStep, HighOutputCountPerEmitter, ForceGpuWithoutBundledGpu
+    {
+        static const char* kWarnRichJson = R"JSON({
+          "schema": 2, "assetGuid": "ab00000000000099", "clock": "visual", "stepHz": 60, "seed": 7,
+          "mode": "force_gpu", "recovery": "continuous",
+          "emitters": [{
+            "emitterId": 99, "space": "world", "maxParticles": 4,
+            "bursts": [{"time": 0, "count": 1}],
+            "lifetime": 0.01, "speedLimit": 10,
+            "outputs": [
+              {"kind": "quad", "order": 0, "material": "ab00000000000101", "texture": "ab00000000000201"},
+              {"kind": "quad", "order": 1, "material": "ab00000000000101", "texture": "ab00000000000202"},
+              {"kind": "quad", "order": 2, "material": "ab00000000000101", "texture": "ab00000000000203"}
+            ]
+          }]
+        })JSON";
+        Nef1CompileRequest wReq{};
+        wReq.useDefaultTestReflection = true;
+        wReq.verifyRoundTrip = true;
+        const Result<Nef1PreflightReport> wPf = PreflightEffectSourceJson(StringView(kWarnRichJson), wReq, alloc, &diag);
+        VFX_DATA_CHECK(t, wPf.IsOk());
+        if (wPf.IsOk()) {
+            bool sawShort = false, sawSlack = false, sawHighOut = false, sawForceGpu = false;
+            for (size_t i = 0u; i < wPf.Value().Warnings().Size(); ++i) {
+                const Nef1WarningCode c = wPf.Value().Warnings().Data()[i].code;
+                if (c == Nef1WarningCode::ShortLifetimeSingleStep) sawShort = true;
+                if (c == Nef1WarningCode::UnusedSpeedLimitSlack) sawSlack = true;
+                if (c == Nef1WarningCode::HighOutputCountPerEmitter) sawHighOut = true;
+                if (c == Nef1WarningCode::ForceGpuWithoutBundledGpu) sawForceGpu = true;
+            }
+            VFX_DATA_CHECK(t, sawShort && sawSlack && sawHighOut && sawForceGpu);
+        }
+    }
+
+    // Verify SelectExecutionPlan byte-level memory budget enforcement in vfx_plan.cpp
+    {
+        const Result<Nef1CompileResult> comp = CompileEffectSourceToNef1(
+            StringView(kSchema2FourNodeJson, strlen(kSchema2FourNodeJson)), req, alloc, &diag);
+        VFX_DATA_CHECK(t, comp.IsOk());
+        if (comp.IsOk()) {
+            const Nef1Plan& plan = comp.Value().VerifiedPlan();
+            VfxInjectedCapabilities caps{};
+            const VfxPlanSelectionResult okSel = SelectExecutionPlan(plan, Nef1SimMode::CpuOnly, caps);
+            VFX_DATA_CHECK(t, okSel.supported && okSel.estimatedCpuMemoryBytes == b.peakCpuBytes);
+            const VfxPlanBudgetSummary sum = EstimateSelectedPlanBudget(plan, okSel);
+            VFX_DATA_CHECK(t, sum.cpuBytes == b.peakCpuBytes && sum.cpuGroupCount == 3u && sum.totalGpuBytes == 0u);
+
+            // Exact budget passes; 1 byte below rejects with OutOfCapacity + BudgetExceeded!
+            caps.maxCpuMemoryBytesBudget = b.peakCpuBytes;
+            VFX_DATA_CHECK(t, SelectExecutionPlan(plan, Nef1SimMode::CpuOnly, caps).supported);
+            caps.maxCpuMemoryBytesBudget = b.peakCpuBytes - 1u;
+            const VfxPlanSelectionResult overSel = SelectExecutionPlan(plan, Nef1SimMode::CpuOnly, caps);
+            VFX_DATA_CHECK(t, !overSel.supported && overSel.errorCode == ErrorCode::OutOfCapacity);
+        }
+    }
+}
+
+void TestMalformedAndFuzzedNef1Rejection(TestState& t, AllocatorContext alloc) noexcept {
+    Nef1Diagnostic diag{};
+    Nef1CompileRequest req{};
+    req.expectedGuid = UINT64_C(0xab00000000000001);
+    req.useDefaultTestReflection = true;
+    req.verifyRoundTrip = true;
+    const Result<Nef1CompileResult> comp = CompileEffectSourceToNef1(
+        StringView(kSchema2FourNodeJson, strlen(kSchema2FourNodeJson)), req, alloc, &diag);
+    VFX_DATA_CHECK(t, comp.IsOk());
+    if (comp.IsErr()) {
+        return;
+    }
+
+    const Span<const uint8_t> validBlob = comp.Value().Nbl1Blob();
+    VFX_DATA_CHECK(t, validBlob.Size() == 1092u);
+
+    // 1. Exhaustive truncation sweep: EVERY prefix 0..1091 MUST fail closed cleanly!
+    for (size_t len = 0u; len < validBlob.Size(); ++len) {
+        const Result<Nef1Plan> r =
+            ValidateAndReadNef1Envelope(Span<const uint8_t>(validBlob.Data(), len), alloc, nullptr, &diag);
+        VFX_DATA_CHECK(t, r.IsErr());
+    }
+
+    // 2. Trailing garbage bytes rejected
+    Array<uint8_t> mutated(alloc);
+    VFX_DATA_CHECK(t, mutated.Reserve(validBlob.Size() + 8u));
+    for (size_t i = 0u; i < validBlob.Size(); ++i) {
+        (void)mutated.TryPushBack(validBlob.Data()[i]);
+    }
+    (void)mutated.TryPushBack(0u);
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr());
+
+    auto resetMutated = [&]() noexcept {
+        mutated.Clear();
+        for (size_t i = 0u; i < validBlob.Size(); ++i) {
+            (void)mutated.TryPushBack(validBlob.Data()[i]);
+        }
+    };
+
+    // 3. Unknown flags & reserved fields rejected fail-closed across header & tables
+    // (a) Unknown header featureBits (body offset 40)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 40u] |= 0x80u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::HeaderUnknownFlags);
+
+    // (b) Non-zero reserved0 (body offset 60) & reserved1 (body offset 136)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 60u] = 1u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::HeaderUnknownFlags);
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 136u] = 1u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::HeaderUnknownFlags);
+
+    // (c) Unknown G path bits (body offset 144 + 6)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 144u + 6u] |= 0x10u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::HeaderUnknownFlags);
+
+    // (d) Unknown H history flags (body offset 768 + 4)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 768u + 4u] |= 0x04u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::HeaderUnknownFlags);
+
+    // (e) Non-zero V reserved byte (body offset 888 + 3)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 888u + 3u] = 1u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::HeaderUnknownFlags);
+
+    // (f) Non-canonical -0.0f in K table (body offset 616: age 0.0f -> 0x80000000)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 616u + 3u] = 0x80u;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr());
+
+    // (g) Duplicate burst authoredOrder on node 20 (B rows at body offset 536 + 16*1 and 536 + 16*2)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 536u + 32u + 12u] = 0u; // change authoredOrder 1 -> 0
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.stage == Nef1DiagStage::Semantic);
+
+    // (h) Burst count exceeding hard cap (B[0].count at body offset 536 + 8)
+    resetMutated();
+    mutated.Data()[kNbl1EnvelopeBytes + 536u + 8u] = 0xFFu;
+    mutated.Data()[kNbl1EnvelopeBytes + 536u + 9u] = 0xFFu;
+    mutated.Data()[kNbl1EnvelopeBytes + 536u + 10u] = 0xFFu;
+    VFX_DATA_CHECK(t, ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag).IsErr() &&
+                          diag.reason == Nef1DiagReason::InvalidNumericValue);
+
+    // 4. Deterministic 256-case byte-mutation fuzz sweep across structural & semantic fields
+    uint32_t rng = 0xC18F00Du;
+    uint32_t fuzzRejected = 0u;
+    for (uint32_t iter = 0u; iter < 256u; ++iter) {
+        resetMutated();
+        rng = rng * 1664525u + 1013904223u;
+        const size_t pos = static_cast<size_t>(rng % validBlob.Size());
+        rng = rng * 1664525u + 1013904223u;
+        const uint8_t mask = static_cast<uint8_t>((rng & 0x7Fu) | 0x01u);
+        mutated.Data()[pos] ^= mask;
+        // Must NEVER crash or leak; outer envelope check MUST reject 100% of single-byte mutations!
+        const Result<Nef1Plan> shaCheck =
+            ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, &comp.Value().EnvelopeSha256(), &diag);
+        const Nef1DiagReason expReason =
+            (pos < kNbl1EnvelopeBytes) ? Nef1DiagReason::EnvelopeBadMagic : Nef1DiagReason::EnvelopeDigestMismatch;
+        VFX_DATA_CHECK(t, shaCheck.IsErr() && diag.reason == expReason);
+        // Also exercise raw body structural+semantic parser directly (without outer SHA check)
+        const Result<Nef1Plan> bodyCheck =
+            ValidateAndReadNef1Envelope(mutated.AsSpan(), alloc, nullptr, &diag);
+        if (bodyCheck.IsErr()) {
+            ++fuzzRejected;
+        }
+    }
+    VFX_DATA_CHECK(t, fuzzRejected > 100u);
+}
+
 } // namespace
 
 int main() {
@@ -792,6 +1351,15 @@ int main() {
         TestGroup2_QualityTiersAndBudgetCap(t, heap.Context());
         TestGroup3_MultiEmitterEffectReplay(t, heap.Context());
         TestGroup4_ValidationAndNonPollution(t, heap.Context());
+
+        const uint32_t beforeNef1Checks = t.checks;
+        const uint32_t beforeNef1Fails = t.failures;
+        TestSchema1StructuredDiagnostics(t, heap.Context());
+        TestSchema2MultiNodeCascadeAndDiagnostics(t, heap.Context());
+        TestBudgetPreflightAndPlanSelection(t, heap.Context());
+        TestMalformedAndFuzzedNef1Rejection(t, heap.Context());
+        printf("NEF1_COOK_AUTHORING_TESTS checks=%u failures=%u\n", t.checks - beforeNef1Checks,
+               t.failures - beforeNef1Fails);
     }
 
     const uint64_t leaks = heap.ActiveCount() + heap.ActiveBytes() + heap.InvalidDeallocationCount() +
