@@ -1,6 +1,8 @@
 #include "runtime_app_internal.hpp"
 #include "presentation/ui_slot/live_ui_slot.hpp"
 
+#include <stdlib.h>
+
 #include "core/pipeline_cache.hpp"
 #include "shader/shader_package.hpp"
 #include "shader/shader_pipeline_contract.hpp"
@@ -16,6 +18,12 @@ Result<void> Runtime2DAppImpl::TextOnlyLocaleConsumer::PrepareLocale(const i18n:
 }
 
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+namespace {
+void EnsureRuntimeUiThemesBootstrapped(Runtime2DAppImpl& impl) noexcept;
+void ResetRuntimeUiComponentsForWorldChange(Runtime2DAppImpl& impl) noexcept;
+void DestroyRuntimeUiComponentSidecar(const Runtime2DAppImpl* impl) noexcept;
+} // namespace
+
 void Runtime2DAppImpl::OnWindowStackExternalTextureInvalidated(void* userData,
                                                                const ui::UiTextureInvalidationEvent&) noexcept {
     auto* self = static_cast<Runtime2DAppImpl*>(userData);
@@ -76,6 +84,7 @@ void Runtime2DAppImpl::OnWindowWorldChanged() noexcept {
     }
     // The stack owns all pending documents, including deferred synchronous reopens.
     preparingWindows.Clear();
+    ResetRuntimeUiComponentsForWorldChange(*this);
     uiWindowStack.OnWorldChanged(activeWorldKey);
 }
 
@@ -229,6 +238,7 @@ Result<void> Runtime2DAppImpl::SwitchLocaleTransactional(
     }
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
     if (uiEnabled && uiWindowStack.IsInitialized()) {
+        EnsureRuntimeUiThemesBootstrapped(*this);
         (void)uiWindowStack.SetLocale(nextLocale, loc->Generation());
         (void)uiWindowStack.Update(0.0);
     }
@@ -846,6 +856,9 @@ void UnregisterLivePresentationByImpl(const Runtime2DAppImpl* impl) noexcept {
     if (impl == nullptr) {
         return;
     }
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    DestroyRuntimeUiComponentSidecar(impl);
+#endif
     for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
         if (g_livePresentationHosts[i].impl == impl) {
             g_livePresentationHosts[i].rendererKey = nullptr;
@@ -3600,5 +3613,1213 @@ RuntimePresentationTelemetry QueryRuntimePresentationTelemetry(const Runtime2DAp
 }
 
 } // namespace presentation
+
+// ============================================================================
+// Wave 2: Runtime2D UI Theme Bootstrap, Project Theme JSON Mounting,
+// Virtualized List, Toast, Tab Group & Confirm-Dialog Component Lifecycle
+// (Strictly zero-STL per ADR-0012)
+// ============================================================================
+
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+namespace {
+
+struct TrackedTabGroupRef {
+    bool active = false;
+    ui::UiFixedText<64> windowId{};
+    ui::UiFixedText<64> groupId{};
+};
+
+struct TrackedVirtualListSlot {
+    bool active = false;
+    bool worldScoped = true;
+    uint32_t id = 0u;
+    ui::UiVirtualizedListController controller{};
+};
+
+struct RuntimeUiComponentSidecar {
+    const Runtime2DAppImpl* owner = nullptr;
+    bool themesBootstrapped = false;
+    uint32_t nextVirtualListId = 1u;
+    FixedArray<TrackedTabGroupRef, 32u> trackedTabs{};
+    FixedArray<TrackedVirtualListSlot, 8u> virtualLists{};
+
+    void ShutdownVirtualLists(bool worldScopedOnly) noexcept {
+        for (size_t i = 0u; i < virtualLists.Size(); ++i) {
+            auto& slot = virtualLists[i];
+            if (!slot.active) {
+                continue;
+            }
+            if (worldScopedOnly && !slot.worldScoped) {
+                continue;
+            }
+            slot.controller.Shutdown();
+            slot.active = false;
+            slot.id = 0u;
+            slot.worldScoped = true;
+        }
+    }
+
+    void ClearAll() noexcept {
+        ShutdownVirtualLists(false);
+        for (size_t i = 0u; i < trackedTabs.Size(); ++i) {
+            trackedTabs[i] = TrackedTabGroupRef{};
+        }
+        themesBootstrapped = false;
+        nextVirtualListId = 1u;
+        owner = nullptr;
+    }
+};
+
+RuntimeUiComponentSidecar g_uiComponentSidecars[presentation::kMaxAttachedRuntimeApps]{};
+
+[[nodiscard]] RuntimeUiComponentSidecar* FindUiComponentSidecar(const Runtime2DAppImpl* impl) noexcept {
+    if (impl == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
+        if (g_uiComponentSidecars[i].owner == impl) {
+            return &g_uiComponentSidecars[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] RuntimeUiComponentSidecar* EnsureUiComponentSidecar(const Runtime2DAppImpl* impl) noexcept {
+    if (impl == nullptr) {
+        return nullptr;
+    }
+    if (RuntimeUiComponentSidecar* existing = FindUiComponentSidecar(impl)) {
+        return existing;
+    }
+    for (size_t i = 0u; i < presentation::kMaxAttachedRuntimeApps; ++i) {
+        if (g_uiComponentSidecars[i].owner == nullptr) {
+            g_uiComponentSidecars[i].ClearAll();
+            g_uiComponentSidecars[i].owner = impl;
+            return &g_uiComponentSidecars[i];
+        }
+    }
+    return nullptr;
+}
+
+void DestroyRuntimeUiComponentSidecar(const Runtime2DAppImpl* impl) noexcept {
+    if (RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl)) {
+        sidecar->ClearAll();
+    }
+}
+
+void RegisterBuiltinThemeIfMissing(ui::UiWindowStack& stack, StringView themeId,
+                                   Span<const ui::UiThemeToken> tokens) noexcept {
+    if (stack.HasTheme(themeId)) {
+        return;
+    }
+    ui::UiThemeDescriptor desc{};
+    desc.themeId = themeId;
+    desc.tokens = tokens;
+    desc.applyStylesheet = false;
+    desc.isInlineStylesheet = false;
+    desc.verifyCriticalHitTargets = true;
+    (void)stack.RegisterTheme(desc);
+}
+
+void EnsureRuntimeUiThemesBootstrapped(Runtime2DAppImpl& impl) noexcept {
+    if (!impl.uiEnabled || !impl.uiWindowStack.IsInitialized()) {
+        return;
+    }
+    RuntimeUiComponentSidecar* sidecar = EnsureUiComponentSidecar(&impl);
+    if (sidecar != nullptr && sidecar->themesBootstrapped) {
+        return;
+    }
+
+    const ui::UiThemeToken defaultTokens[10] = {
+        ui::UiThemeToken::MakeColor(StringView("color.panel.bg"), 0xF4u, 0xF6u, 0xF9u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.surface.bg"), 0xFFu, 0xFFu, 0xFFu, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.primary"), 0x11u, 0x18u, 0x27u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.secondary"), 0x4Bu, 0x55u, 0x63u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.accent"), 0x25u, 0x63u, 0xEBu, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.border"), 0xCBu, 0xD5u, 0xE1u, 0xFFu),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.panel"), 12.0f),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.gap"), 8.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.body"), 1.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.title"), 1.15f),
+    };
+    const ui::UiThemeToken darkTokens[10] = {
+        ui::UiThemeToken::MakeColor(StringView("color.panel.bg"), 0x16u, 0x1Bu, 0x26u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.surface.bg"), 0x0Fu, 0x14u, 0x1Eu, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.primary"), 0xE2u, 0xE8u, 0xF0u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.secondary"), 0x94u, 0xA3u, 0xB8u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.accent"), 0x38u, 0xBDu, 0xF8u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.border"), 0x33u, 0x41u, 0x55u, 0xFFu),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.panel"), 12.0f),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.gap"), 8.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.body"), 1.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.title"), 1.15f),
+    };
+    const ui::UiThemeToken novaDarkTokens[10] = {
+        ui::UiThemeToken::MakeColor(StringView("color.panel.bg"), 0x12u, 0x18u, 0x26u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.surface.bg"), 0x0Bu, 0x0Fu, 0x19u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.primary"), 0xF1u, 0xF5u, 0xF9u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.secondary"), 0x94u, 0xA3u, 0xB8u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.accent"), 0x60u, 0xA5u, 0xFAu, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.border"), 0x29u, 0x35u, 0x48u, 0xFFu),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.panel"), 14.0f),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.gap"), 8.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.body"), 1.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.title"), 1.2f),
+    };
+    const ui::UiThemeToken highContrastTokens[10] = {
+        ui::UiThemeToken::MakeColor(StringView("color.panel.bg"), 0x00u, 0x00u, 0x00u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.surface.bg"), 0x00u, 0x00u, 0x00u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.primary"), 0xFFu, 0xFFu, 0xFFu, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.text.secondary"), 0xFFu, 0xEEu, 0x00u, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.accent"), 0x00u, 0xFFu, 0xFFu, 0xFFu),
+        ui::UiThemeToken::MakeColor(StringView("color.border"), 0xFFu, 0xFFu, 0xFFu, 0xFFu),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.panel"), 18.0f),
+        ui::UiThemeToken::MakeSpacing(StringView("spacing.gap"), 12.0f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.body"), 1.2f),
+        ui::UiThemeToken::MakeFontScale(StringView("font.scale.title"), 1.35f),
+    };
+
+    RegisterBuiltinThemeIfMissing(impl.uiWindowStack, StringView("default"), Span<const ui::UiThemeToken>(defaultTokens, 10u));
+    RegisterBuiltinThemeIfMissing(impl.uiWindowStack, StringView("dark"), Span<const ui::UiThemeToken>(darkTokens, 10u));
+    RegisterBuiltinThemeIfMissing(impl.uiWindowStack, StringView("nova-dark"),
+                                  Span<const ui::UiThemeToken>(novaDarkTokens, 10u));
+    RegisterBuiltinThemeIfMissing(impl.uiWindowStack, StringView("high_contrast"),
+                                  Span<const ui::UiThemeToken>(highContrastTokens, 10u));
+
+    if (impl.uiWindowStack.GetThemeState().activeThemeId.IsEmpty()) {
+        const Result<void> prep = impl.uiWindowStack.PrepareThemeSwitch(StringView("default"));
+        if (prep.IsOk()) {
+            const Result<void> comm = impl.uiWindowStack.CommitThemeSwitch();
+            if (comm.IsErr()) {
+                impl.uiWindowStack.RollbackThemeSwitch();
+            }
+        } else {
+            impl.uiWindowStack.RollbackThemeSwitch();
+        }
+    }
+
+    if (sidecar != nullptr) {
+        sidecar->themesBootstrapped = true;
+    }
+}
+
+void ResetRuntimeUiComponentsForWorldChange(Runtime2DAppImpl& impl) noexcept {
+    if (!impl.uiWindowStack.IsInitialized()) {
+        return;
+    }
+    // 1. Discard any staged in-flight theme switch without disturbing the active theme.
+    impl.uiWindowStack.RollbackThemeSwitch();
+
+    // 2. Clear transient world toasts so expired/old world banners do not bleed into the new world.
+    impl.uiWindowStack.ClearToasts();
+
+    // 3. Close any active pending confirm dialogs (leaving regular HUD & non-confirm windows intact).
+    bool closedConfirmDialog = false;
+    const uint32_t depth = impl.uiWindowStack.GetStackDepth();
+    FixedArray<ui::UiFixedText<64>, ui::UiWindowStack::kMaxWindowStackDepth> confirmIds{};
+    uint32_t confirmCount = 0u;
+    for (uint32_t i = depth; i > 0u; --i) {
+        const StringView winId = impl.uiWindowStack.GetWindowIdAt(i - 1u);
+        if (winId.IsEmpty()) {
+            continue;
+        }
+        const Result<ui::UiConfirmDialogResult> res = impl.uiWindowStack.GetConfirmDialogResult(winId);
+        if (res.IsOk() && res.Value().outcome == ui::UiConfirmOutcome::Pending &&
+            confirmCount < ui::UiWindowStack::kMaxWindowStackDepth) {
+            confirmIds[confirmCount++].Assign(winId);
+        }
+    }
+    for (uint32_t i = 0u; i < confirmCount; ++i) {
+        if (impl.uiWindowStack.CloseWindow(confirmIds[i].View()).IsOk()) {
+            closedConfirmDialog = true;
+        }
+    }
+    if (closedConfirmDialog && impl.renderer.IsInitialized()) {
+        impl.renderer.InvalidateAllExternalTextureViews();
+    }
+
+    // 4. Reset runtime-tracked tab groups and world-scoped virtualized list controllers.
+    if (RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(&impl)) {
+        for (size_t i = 0u; i < sidecar->trackedTabs.Size(); ++i) {
+            if (sidecar->trackedTabs[i].active) {
+                (void)impl.uiWindowStack.UnregisterTabGroup(sidecar->trackedTabs[i].windowId.View(),
+                                                            sidecar->trackedTabs[i].groupId.View());
+                sidecar->trackedTabs[i] = TrackedTabGroupRef{};
+            }
+        }
+        sidecar->ShutdownVirtualLists(true);
+    }
+}
+
+// Match tools/project_builder/nova_builder/profiles.py: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'.
+[[nodiscard]] bool IsValidProjectUiThemeId(StringView id) noexcept {
+    if (id.IsEmpty() || id.Size() > 63u || id.Data() == nullptr) {
+        return false;
+    }
+    const char first = id.Data()[0];
+    const bool firstOk = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+                         (first >= '0' && first <= '9');
+    if (!firstOk) {
+        return false;
+    }
+    for (size_t i = 0u; i < id.Size(); ++i) {
+        const char c = id.Data()[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) {
+            return false;
+        }
+        if (c == '.' && i + 1u < id.Size() && id.Data()[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool ParseHexNibble(char c, uint8_t& out) noexcept {
+    if (c >= '0' && c <= '9') {
+        out = static_cast<uint8_t>(c - '0');
+        return true;
+    }
+    if (c >= 'a' && c <= 'f') {
+        out = static_cast<uint8_t>(10 + (c - 'a'));
+        return true;
+    }
+    if (c >= 'A' && c <= 'F') {
+        out = static_cast<uint8_t>(10 + (c - 'A'));
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ParseHexColorRgba(StringView s, ui::UiThemeColor& out) noexcept {
+    if (s.Data() == nullptr || (s.Size() != 7u && s.Size() != 9u) || s.Data()[0] != '#') {
+        return false;
+    }
+    uint8_t bytes[4] = {0u, 0u, 0u, 255u};
+    const size_t pairs = (s.Size() - 1u) / 2u;
+    for (size_t i = 0u; i < pairs; ++i) {
+        uint8_t hi = 0u;
+        uint8_t lo = 0u;
+        if (!ParseHexNibble(s.Data()[1u + i * 2u], hi) || !ParseHexNibble(s.Data()[2u + i * 2u], lo)) {
+            return false;
+        }
+        bytes[i] = static_cast<uint8_t>((hi << 4u) | lo);
+    }
+    out = ui::UiThemeColor{bytes[0], bytes[1], bytes[2], bytes[3]};
+    return true;
+}
+
+// Minimal, bounded, strictly zero-STL JSON cursor for project UI theme configuration.
+struct UiThemeJsonCursor {
+    const char* data = nullptr;
+    size_t size = 0u;
+    size_t pos = 0u;
+
+    void SkipWs() noexcept {
+        while (pos < size) {
+            const char c = data[pos];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++pos;
+            } else {
+                break;
+            }
+        }
+    }
+
+    [[nodiscard]] bool Eof() noexcept {
+        SkipWs();
+        return pos >= size;
+    }
+
+    [[nodiscard]] char Peek() noexcept {
+        SkipWs();
+        return pos < size ? data[pos] : '\0';
+    }
+
+    [[nodiscard]] bool Consume(char expected) noexcept {
+        SkipWs();
+        if (pos < size && data[pos] == expected) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ParseString(String& out) noexcept {
+        out.Clear();
+        if (!Consume('"')) {
+            return false;
+        }
+        while (pos < size) {
+            const char c = data[pos++];
+            if (c == '"') {
+                return true;
+            }
+            if (static_cast<unsigned char>(c) < 0x20u) {
+                return false;
+            }
+            if (c == '\\') {
+                if (pos >= size) {
+                    return false;
+                }
+                const char esc = data[pos++];
+                char decoded = '\0';
+                switch (esc) {
+                    case '"': decoded = '"'; break;
+                    case '\\': decoded = '\\'; break;
+                    case '/': decoded = '/'; break;
+                    case 'b': decoded = '\b'; break;
+                    case 'f': decoded = '\f'; break;
+                    case 'n': decoded = '\n'; break;
+                    case 'r': decoded = '\r'; break;
+                    case 't': decoded = '\t'; break;
+                    default: return false;
+                }
+                if (!out.TryAppend(StringView(&decoded, 1u))) {
+                    return false;
+                }
+            } else {
+                if (!out.TryAppend(StringView(&c, 1u))) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ParseBool(bool& out) noexcept {
+        SkipWs();
+        if (pos + 4u <= size && memcmp(data + pos, "true", 4u) == 0) {
+            pos += 4u;
+            out = true;
+            return true;
+        }
+        if (pos + 5u <= size && memcmp(data + pos, "false", 5u) == 0) {
+            pos += 5u;
+            out = false;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool ParseNumber(double& out) noexcept {
+        SkipWs();
+        if (pos >= size) {
+            return false;
+        }
+        const size_t start = pos;
+        if (data[pos] == '-') {
+            ++pos;
+        }
+        size_t digits = 0u;
+        while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+            ++pos;
+            ++digits;
+        }
+        if (digits == 0u) {
+            return false;
+        }
+        if (pos < size && data[pos] == '.') {
+            ++pos;
+            size_t frac = 0u;
+            while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+                ++pos;
+                ++frac;
+            }
+            if (frac == 0u) {
+                return false;
+            }
+        }
+        if (pos < size && (data[pos] == 'e' || data[pos] == 'E')) {
+            ++pos;
+            if (pos < size && (data[pos] == '+' || data[pos] == '-')) {
+                ++pos;
+            }
+            size_t expDigits = 0u;
+            while (pos < size && data[pos] >= '0' && data[pos] <= '9') {
+                ++pos;
+                ++expDigits;
+            }
+            if (expDigits == 0u) {
+                return false;
+            }
+        }
+        const size_t len = pos - start;
+        if (len == 0u || len >= 64u) {
+            return false;
+        }
+        char buf[64]{};
+        memcpy(buf, data + start, len);
+        buf[len] = '\0';
+        char* endPtr = nullptr;
+        const double val = strtod(buf, &endPtr);
+        if (endPtr != buf + len || !isfinite(val)) {
+            return false;
+        }
+        out = val;
+        return true;
+    }
+
+    [[nodiscard]] bool SkipValue(uint32_t depth = 0u) noexcept {
+        if (depth > 32u) {
+            return false;
+        }
+        const char ch = Peek();
+        if (ch == '"') {
+            ++pos;
+            while (pos < size) {
+                const char c = data[pos++];
+                if (c == '"') {
+                    return true;
+                }
+                if (static_cast<unsigned char>(c) < 0x20u) {
+                    return false;
+                }
+                if (c == '\\') {
+                    if (pos >= size) {
+                        return false;
+                    }
+                    ++pos;
+                }
+            }
+            return false;
+        }
+        if (ch == '{') {
+            ++pos;
+            if (Consume('}')) {
+                return true;
+            }
+            while (true) {
+                if (Peek() != '"' || !SkipValue(depth + 1u) || !Consume(':') || !SkipValue(depth + 1u)) {
+                    return false;
+                }
+                if (Consume(',')) {
+                    continue;
+                }
+                return Consume('}');
+            }
+        }
+        if (ch == '[') {
+            ++pos;
+            if (Consume(']')) {
+                return true;
+            }
+            while (true) {
+                if (!SkipValue(depth + 1u)) {
+                    return false;
+                }
+                if (Consume(',')) {
+                    continue;
+                }
+                return Consume(']');
+            }
+        }
+        if (ch == 't' && pos + 4u <= size && memcmp(data + pos, "true", 4u) == 0) {
+            pos += 4u;
+            return true;
+        }
+        if (ch == 'f' && pos + 5u <= size && memcmp(data + pos, "false", 5u) == 0) {
+            pos += 5u;
+            return true;
+        }
+        if (ch == 'n' && pos + 4u <= size && memcmp(data + pos, "null", 4u) == 0) {
+            pos += 4u;
+            return true;
+        }
+        double dummy = 0.0;
+        return ParseNumber(dummy);
+    }
+};
+
+struct ParsedProjectTheme {
+    ui::UiFixedText<64> themeId{};
+    Array<ui::UiThemeToken> tokens;
+    String stylesheet;
+    bool applyStylesheet = false;
+    bool isInlineStylesheet = false;
+    bool verifyCriticalHitTargets = true;
+
+    explicit ParsedProjectTheme(AllocatorContext alloc) noexcept : tokens(alloc), stylesheet(alloc) {}
+};
+
+[[nodiscard]] bool ParseThemeTokenObject(UiThemeJsonCursor& cur, AllocatorContext alloc,
+                                         ui::UiThemeToken& outTok) noexcept {
+    if (!cur.Consume('{')) {
+        return false;
+    }
+    String name(alloc);
+    String kindStr(alloc);
+    String valStr(alloc);
+    bool hasName = false;
+    bool hasKind = false;
+    bool hasValStr = false;
+    bool hasValNum = false;
+    double valNum = 0.0;
+    bool hasR = false;
+    bool hasG = false;
+    bool hasB = false;
+    double rVal = 0.0;
+    double gVal = 0.0;
+    double bVal = 0.0;
+    double aVal = 255.0;
+
+    if (!cur.Consume('}')) {
+        String key(alloc);
+        while (true) {
+            if (!cur.ParseString(key) || !cur.Consume(':')) {
+                return false;
+            }
+            const StringView kv = key.View();
+            if (kv == StringView("name")) {
+                if (!cur.ParseString(name)) return false;
+                hasName = true;
+            } else if (kv == StringView("kind") || kv == StringView("type")) {
+                if (!cur.ParseString(kindStr)) return false;
+                hasKind = true;
+            } else if (kv == StringView("value")) {
+                if (cur.Peek() == '"') {
+                    if (!cur.ParseString(valStr)) return false;
+                    hasValStr = true;
+                } else {
+                    if (!cur.ParseNumber(valNum)) return false;
+                    hasValNum = true;
+                }
+            } else if (kv == StringView("r")) {
+                if (!cur.ParseNumber(rVal)) return false;
+                hasR = true;
+            } else if (kv == StringView("g")) {
+                if (!cur.ParseNumber(gVal)) return false;
+                hasG = true;
+            } else if (kv == StringView("b")) {
+                if (!cur.ParseNumber(bVal)) return false;
+                hasB = true;
+            } else if (kv == StringView("a")) {
+                if (!cur.ParseNumber(aVal)) return false;
+            } else {
+                if (!cur.SkipValue(1u)) return false;
+            }
+            if (cur.Consume(',')) {
+                continue;
+            }
+            if (!cur.Consume('}')) {
+                return false;
+            }
+            break;
+        }
+    }
+
+    if (!hasName || name.View().IsEmpty() || name.View().Size() >= 64u) {
+        return false;
+    }
+    const StringView k = hasKind ? kindStr.View() : (hasValStr || hasR ? StringView("color") : StringView("spacing"));
+    if (k == StringView("color")) {
+        ui::UiThemeColor c{};
+        if (hasValStr) {
+            if (!ParseHexColorRgba(valStr.View(), c)) {
+                return false;
+            }
+        } else if (hasR && hasG && hasB) {
+            if (rVal < 0.0 || rVal > 255.0 || gVal < 0.0 || gVal > 255.0 || bVal < 0.0 || bVal > 255.0 ||
+                aVal < 0.0 || aVal > 255.0) {
+                return false;
+            }
+            c = ui::UiThemeColor{static_cast<uint8_t>(rVal), static_cast<uint8_t>(gVal),
+                                 static_cast<uint8_t>(bVal), static_cast<uint8_t>(aVal)};
+        } else {
+            return false;
+        }
+        outTok = ui::UiThemeToken::MakeColor(name.View(), c.r, c.g, c.b, c.a);
+        return true;
+    }
+    if (k == StringView("spacing") || k == StringView("spacingPx")) {
+        if (!hasValNum) {
+            return false;
+        }
+        outTok = ui::UiThemeToken::MakeSpacing(name.View(), static_cast<float>(valNum));
+        return true;
+    }
+    if (k == StringView("fontScale") || k == StringView("font_scale")) {
+        if (!hasValNum) {
+            return false;
+        }
+        outTok = ui::UiThemeToken::MakeFontScale(name.View(), static_cast<float>(valNum));
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ParseSingleProjectThemeObject(UiThemeJsonCursor& cur, AllocatorContext alloc,
+                                                 ParsedProjectTheme& outTheme) noexcept {
+    if (!cur.Consume('{')) {
+        return false;
+    }
+    String key(alloc);
+    String strVal(alloc);
+    if (!cur.Consume('}')) {
+        while (true) {
+            if (!cur.ParseString(key) || !cur.Consume(':')) {
+                return false;
+            }
+            const StringView kv = key.View();
+            if (kv == StringView("id") || kv == StringView("themeId")) {
+                if (!cur.ParseString(strVal) || !IsValidProjectUiThemeId(strVal.View())) {
+                    return false;
+                }
+                outTheme.themeId.Assign(strVal.View());
+            } else if (kv == StringView("stylesheet") || kv == StringView("rcss")) {
+                if (!cur.ParseString(outTheme.stylesheet)) {
+                    return false;
+                }
+                outTheme.applyStylesheet = !outTheme.stylesheet.View().IsEmpty();
+            } else if (kv == StringView("inlineStylesheet")) {
+                if (!cur.ParseBool(outTheme.isInlineStylesheet)) {
+                    return false;
+                }
+            } else if (kv == StringView("verifyCriticalHitTargets")) {
+                if (!cur.ParseBool(outTheme.verifyCriticalHitTargets)) {
+                    return false;
+                }
+            } else if (kv == StringView("tokens")) {
+                if (!cur.Consume('[')) {
+                    return false;
+                }
+                if (!cur.Consume(']')) {
+                    while (true) {
+                        ui::UiThemeToken tok{};
+                        if (!ParseThemeTokenObject(cur, alloc, tok)) {
+                            return false;
+                        }
+                        if (outTheme.tokens.Size() >= outTheme.tokens.Capacity()) {
+                            const size_t nextCap = outTheme.tokens.Capacity() == 0u ? 8u : outTheme.tokens.Capacity() * 2u;
+                            if (!outTheme.tokens.Reserve(nextCap)) {
+                                return false;
+                            }
+                        }
+                        if (!outTheme.tokens.TryPushBack(tok)) {
+                            return false;
+                        }
+                        if (cur.Consume(',')) {
+                            continue;
+                        }
+                        if (!cur.Consume(']')) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                if (!cur.SkipValue(1u)) {
+                    return false;
+                }
+            }
+            if (cur.Consume(',')) {
+                continue;
+            }
+            if (!cur.Consume('}')) {
+                return false;
+            }
+            break;
+        }
+    }
+    return !outTheme.themeId.IsEmpty();
+}
+
+[[nodiscard]] bool ParseUiThemeSectionFields(UiThemeJsonCursor& cur, AllocatorContext alloc,
+                                             ui::UiFixedText<64>& outDefaultTheme, bool& outHasDefaultTheme,
+                                             Array<ParsedProjectTheme>& outThemes) noexcept {
+    if (!cur.Consume('{')) {
+        return false;
+    }
+    if (cur.Consume('}')) {
+        return true;
+    }
+    String key(alloc);
+    String strVal(alloc);
+    while (true) {
+        if (!cur.ParseString(key) || !cur.Consume(':')) {
+            return false;
+        }
+        const StringView kv = key.View();
+        if (kv == StringView("defaultTheme")) {
+            if (!cur.ParseString(strVal) || !IsValidProjectUiThemeId(strVal.View())) {
+                return false;
+            }
+            outDefaultTheme.Assign(strVal.View());
+            outHasDefaultTheme = true;
+        } else if (kv == StringView("themes")) {
+            if (!cur.Consume('[')) {
+                return false;
+            }
+            if (!cur.Consume(']')) {
+                while (true) {
+                    ParsedProjectTheme parsed(alloc);
+                    if (!ParseSingleProjectThemeObject(cur, alloc, parsed)) {
+                        return false;
+                    }
+                    if (outThemes.Size() >= outThemes.Capacity()) {
+                        const size_t nextCap = outThemes.Capacity() == 0u ? 4u : outThemes.Capacity() * 2u;
+                        if (!outThemes.Reserve(nextCap)) {
+                            return false;
+                        }
+                    }
+                    if (!outThemes.TryPushBack(std::move(parsed))) {
+                        return false;
+                    }
+                    if (cur.Consume(',')) {
+                        continue;
+                    }
+                    if (!cur.Consume(']')) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        } else if (kv == StringView("ui")) {
+            if (!ParseUiThemeSectionFields(cur, alloc, outDefaultTheme, outHasDefaultTheme, outThemes)) {
+                return false;
+            }
+        } else {
+            if (!cur.SkipValue(1u)) {
+                return false;
+            }
+        }
+        if (cur.Consume(',')) {
+            continue;
+        }
+        return cur.Consume('}');
+    }
+}
+
+} // namespace
+
+Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp& app, StringView themeConfigJsonUtf8) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 160u));
+    }
+    if (!impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 160u));
+    }
+    if (themeConfigJsonUtf8.IsEmpty() || themeConfigJsonUtf8.ContainsEmbeddedNul() ||
+        !themeConfigJsonUtf8.CheckUtf8().IsValid()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI theme config JSON", 160u));
+    }
+
+    EnsureRuntimeUiThemesBootstrapped(*impl);
+
+    UiThemeJsonCursor cur{themeConfigJsonUtf8.Data(), themeConfigJsonUtf8.Size(), 0u};
+    ui::UiFixedText<64> defaultTheme{};
+    bool hasDefaultTheme = false;
+    Array<ParsedProjectTheme> parsedThemes(impl->uiAllocator);
+    if (!ParseUiThemeSectionFields(cur, impl->uiAllocator, defaultTheme, hasDefaultTheme, parsedThemes) || !cur.Eof()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "malformed UI theme config JSON", 160u));
+    }
+
+    // Atomically register all newly parsed themes; unregister them if any entry in the batch fails.
+    Array<ui::UiFixedText<64>> newlyRegistered(impl->uiAllocator);
+    if (!parsedThemes.IsEmpty() && !newlyRegistered.Reserve(parsedThemes.Size())) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "theme batch reserve OOM", 160u));
+    }
+    for (size_t i = 0u; i < parsedThemes.Size(); ++i) {
+        const ParsedProjectTheme& pt = parsedThemes.Data()[i];
+        ui::UiThemeDescriptor desc{};
+        desc.themeId = pt.themeId.View();
+        desc.tokens = Span<const ui::UiThemeToken>(pt.tokens.Data(), pt.tokens.Size());
+        desc.stylesheetPathOrContent = pt.stylesheet.View();
+        desc.applyStylesheet = pt.applyStylesheet;
+        desc.isInlineStylesheet = pt.isInlineStylesheet;
+        desc.verifyCriticalHitTargets = pt.verifyCriticalHitTargets;
+
+        const Result<void> regRes = impl->uiWindowStack.RegisterTheme(desc);
+        if (regRes.IsErr()) {
+            for (size_t k = newlyRegistered.Size(); k > 0u; --k) {
+                (void)impl->uiWindowStack.UnregisterTheme(newlyRegistered.Data()[k - 1u].View());
+            }
+            return regRes;
+        }
+        (void)newlyRegistered.TryPushBack(pt.themeId);
+    }
+
+    if (hasDefaultTheme) {
+        const Result<void> prep = impl->uiWindowStack.PrepareThemeSwitch(defaultTheme.View());
+        if (prep.IsErr()) {
+            impl->uiWindowStack.RollbackThemeSwitch();
+            impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
+                           prep.GetError().message, prep.GetError().code);
+            return prep;
+        }
+        const Result<void> comm = impl->uiWindowStack.CommitThemeSwitch();
+        if (comm.IsErr()) {
+            impl->uiWindowStack.RollbackThemeSwitch();
+            impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
+                           comm.GetError().message, comm.GetError().code);
+            return comm;
+        }
+        if (impl->renderer.IsInitialized()) {
+            impl->renderer.InvalidateAllExternalTextureViews();
+        }
+        impl->CancelHudPress();
+        (void)impl->uiWindowStack.Update(0.0);
+        impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Ui"), StringView("rt.theme_applied"),
+                       defaultTheme.View());
+    }
+    return Result<void>::Success();
+}
+
+Result<void> RegisterRuntimeUiTheme(Runtime2DApp& app, const ui::UiThemeDescriptor& desc) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 161u));
+    }
+    EnsureRuntimeUiThemesBootstrapped(*impl);
+    return impl->uiWindowStack.RegisterTheme(desc);
+}
+
+Result<void> SwitchRuntimeUiTheme(Runtime2DApp& app, StringView themeId) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 162u));
+    }
+    EnsureRuntimeUiThemesBootstrapped(*impl);
+    const Result<void> prep = impl->uiWindowStack.PrepareThemeSwitch(themeId);
+    if (prep.IsErr()) {
+        impl->uiWindowStack.RollbackThemeSwitch();
+        impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
+                       prep.GetError().message, prep.GetError().code);
+        return prep;
+    }
+    const Result<void> comm = impl->uiWindowStack.CommitThemeSwitch();
+    if (comm.IsErr()) {
+        impl->uiWindowStack.RollbackThemeSwitch();
+        impl->LogEvent(diag::LogLevel::Warn, StringView("Runtime2D.Ui"), StringView("rt.theme_switch_rejected"),
+                       comm.GetError().message, comm.GetError().code);
+        return comm;
+    }
+    if (impl->renderer.IsInitialized()) {
+        impl->renderer.InvalidateAllExternalTextureViews();
+    }
+    impl->CancelHudPress();
+    (void)impl->uiWindowStack.Update(0.0);
+    impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Ui"), StringView("rt.theme_applied"), themeId);
+    return Result<void>::Success();
+}
+
+ui::UiThemeState QueryRuntimeUiThemeState(const Runtime2DApp& app) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return ui::UiThemeState{};
+    }
+    return impl->uiWindowStack.GetThemeState();
+}
+
+Result<ui::UiThemeColor> QueryRuntimeUiThemeColor(const Runtime2DApp& app, StringView tokenName) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<ui::UiThemeColor>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 162u));
+    }
+    return impl->uiWindowStack.GetThemeColor(tokenName);
+}
+
+Result<float> QueryRuntimeUiThemeSpacing(const Runtime2DApp& app, StringView tokenName) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<float>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 162u));
+    }
+    return impl->uiWindowStack.GetThemeSpacing(tokenName);
+}
+
+Result<float> QueryRuntimeUiThemeFontScale(const Runtime2DApp& app, StringView tokenName) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<float>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 162u));
+    }
+    return impl->uiWindowStack.GetThemeFontScale(tokenName);
+}
+
+Result<void> ConfigureRuntimeUiToastQueue(Runtime2DApp& app, const ui::UiToastConfig& config) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 163u));
+    }
+    return impl->uiWindowStack.ConfigureToastQueue(config);
+}
+
+Result<uint64_t> EnqueueRuntimeUiToast(Runtime2DApp& app, const ui::UiToastDesc& desc) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 163u));
+    }
+    return impl->uiWindowStack.EnqueueToast(desc);
+}
+
+Result<void> DismissRuntimeUiToast(Runtime2DApp& app, uint64_t toastId) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 163u));
+    }
+    return impl->uiWindowStack.DismissToast(toastId);
+}
+
+void ClearRuntimeUiToasts(Runtime2DApp& app) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl != nullptr && impl->uiEnabled && impl->uiWindowStack.IsInitialized()) {
+        impl->uiWindowStack.ClearToasts();
+    }
+}
+
+ui::UiToastStats QueryRuntimeUiToastStats(const Runtime2DApp& app) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return ui::UiToastStats{};
+    }
+    return impl->uiWindowStack.GetToastStats();
+}
+
+size_t QueryRuntimeUiVisibleToasts(const Runtime2DApp& app, Span<ui::UiToastEntry> outEntries) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return 0u;
+    }
+    return impl->uiWindowStack.GetVisibleToasts(outEntries);
+}
+
+Result<void> RegisterRuntimeUiTabGroup(Runtime2DApp& app, const ui::UiTabGroupDesc& desc) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 164u));
+    }
+    RuntimeUiComponentSidecar* sidecar = EnsureUiComponentSidecar(impl);
+    if (sidecar == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "UI sidecar table full", 164u));
+    }
+    size_t freeIdx = sidecar->trackedTabs.Size();
+    for (size_t i = 0u; i < sidecar->trackedTabs.Size(); ++i) {
+        if (!sidecar->trackedTabs[i].active) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == sidecar->trackedTabs.Size()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "tracked tab table full", 164u));
+    }
+    const Result<void> reg = impl->uiWindowStack.RegisterTabGroup(desc);
+    if (reg.IsErr()) {
+        return reg;
+    }
+    sidecar->trackedTabs[freeIdx].active = true;
+    sidecar->trackedTabs[freeIdx].windowId.Assign(desc.windowId);
+    sidecar->trackedTabs[freeIdx].groupId.Assign(desc.groupId);
+    return Result<void>::Success();
+}
+
+Result<void> SelectRuntimeUiTab(Runtime2DApp& app, StringView windowId, StringView groupId, uint32_t tabIndex,
+                                bool restoreFocus) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 164u));
+    }
+    return impl->uiWindowStack.SelectTab(windowId, groupId, tabIndex, restoreFocus);
+}
+
+Result<ui::UiTabGroupState> QueryRuntimeUiTabGroupState(const Runtime2DApp& app, StringView windowId,
+                                                        StringView groupId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<ui::UiTabGroupState>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 164u));
+    }
+    return impl->uiWindowStack.GetTabGroupState(windowId, groupId);
+}
+
+Result<ui::UiWindowHandle> PushRuntimeUiConfirmDialog(Runtime2DApp& app, const ui::UiConfirmDialogDesc& desc) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<ui::UiWindowHandle>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 165u));
+    }
+    const Result<ui::UiWindowHandle> pushed = impl->uiWindowStack.PushConfirmDialog(desc);
+    if (pushed.IsOk()) {
+        impl->CancelHudPress();
+        (void)impl->uiWindowStack.Update(0.0);
+    }
+    return pushed;
+}
+
+bool IsRuntimeUiConfirmDialogArmed(const Runtime2DApp& app, StringView windowId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return false;
+    }
+    return impl->uiWindowStack.IsConfirmDialogArmed(windowId);
+}
+
+Result<ui::UiConfirmDialogResult> QueryRuntimeUiConfirmDialogResult(const Runtime2DApp& app,
+                                                                    StringView windowId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return Result<ui::UiConfirmDialogResult>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "UI window stack unavailable", 165u));
+    }
+    return impl->uiWindowStack.GetConfirmDialogResult(windowId);
+}
+
+ui::UiConfirmDialogResult QueryLastRuntimeUiConfirmDialogResult(const Runtime2DApp& app) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized()) {
+        return ui::UiConfirmDialogResult{};
+    }
+    return impl->uiWindowStack.GetLastConfirmDialogResult();
+}
+
+Result<uint32_t> CreateRuntimeUiVirtualList(Runtime2DApp& app, StringView modelName, float viewportHeightPx,
+                                            float itemStridePx, uint32_t totalItemCount, uint32_t overscanRows,
+                                            uint32_t maxPoolRows, ui::UiVirtualListItemProviderFn provider,
+                                            void* userData, bool worldScoped) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled || !impl->uiWindowStack.IsInitialized() || !impl->uiSystem.IsInitialized()) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 166u));
+    }
+    RuntimeUiComponentSidecar* sidecar = EnsureUiComponentSidecar(impl);
+    if (sidecar == nullptr) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "UI sidecar table full", 166u));
+    }
+    size_t freeIdx = sidecar->virtualLists.Size();
+    for (size_t i = 0u; i < sidecar->virtualLists.Size(); ++i) {
+        if (!sidecar->virtualLists[i].active) {
+            freeIdx = i;
+            break;
+        }
+    }
+    if (freeIdx == sidecar->virtualLists.Size()) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "virtual list table full", 166u));
+    }
+
+    TrackedVirtualListSlot& slot = sidecar->virtualLists[freeIdx];
+    ui::UiVirtualListConfig cfg{};
+    cfg.allocator = impl->uiAllocator;
+    cfg.viewportHeightPx = viewportHeightPx;
+    cfg.itemStridePx = itemStridePx;
+    cfg.overscanRows = overscanRows;
+    cfg.maxPoolRows = maxPoolRows;
+    cfg.totalItemCount = totalItemCount;
+
+    Result<void> step = slot.controller.Initialize(cfg);
+    if (step.IsErr()) {
+        return step.GetError();
+    }
+    if (!modelName.IsEmpty()) {
+        ui::UiVirtualListModelBindingConfig bindCfg{};
+        bindCfg.uiSystem = &impl->uiSystem;
+        bindCfg.context = impl->uiWindowStack.GetContext();
+        bindCfg.modelName = modelName;
+        bindCfg.itemProvider = provider;
+        bindCfg.itemProviderUserData = userData;
+        step = slot.controller.BindToDataModel(bindCfg);
+        if (step.IsErr()) {
+            slot.controller.Shutdown();
+            return step.GetError();
+        }
+        const Result<uint32_t> synced = slot.controller.SyncDataModel();
+        if (synced.IsErr()) {
+            slot.controller.Shutdown();
+            return synced.GetError();
+        }
+    }
+    slot.active = true;
+    slot.worldScoped = worldScoped;
+    slot.id = sidecar->nextVirtualListId++;
+    return Result<uint32_t>::Success(slot.id);
+}
+
+Result<uint32_t> ScrollRuntimeUiVirtualList(Runtime2DApp& app, uint32_t listId, float scrollOffsetPx) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    if (impl == nullptr || !impl->uiEnabled) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "UI system unavailable", 166u));
+    }
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || listId == 0u) {
+        return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+    }
+    for (size_t i = 0u; i < sidecar->virtualLists.Size(); ++i) {
+        auto& slot = sidecar->virtualLists[i];
+        if (slot.active && slot.id == listId) {
+            const Result<void> scrolled = slot.controller.SetScrollOffset(scrollOffsetPx);
+            if (scrolled.IsErr()) {
+                return scrolled.GetError();
+            }
+            if (slot.controller.IsBoundToDataModel()) {
+                return slot.controller.SyncDataModel();
+            }
+            return Result<uint32_t>::Success(0u);
+        }
+    }
+    return Result<uint32_t>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+}
+
+Result<ui::UiVirtualListRange> QueryRuntimeUiVirtualListRange(const Runtime2DApp& app, uint32_t listId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    const RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || listId == 0u) {
+        return Result<ui::UiVirtualListRange>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+    }
+    for (size_t i = 0u; i < sidecar->virtualLists.Size(); ++i) {
+        const auto& slot = sidecar->virtualLists[i];
+        if (slot.active && slot.id == listId) {
+            return Result<ui::UiVirtualListRange>::Success(slot.controller.GetRange());
+        }
+    }
+    return Result<ui::UiVirtualListRange>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+}
+
+Result<ui::UiVirtualListStats> QueryRuntimeUiVirtualListStats(const Runtime2DApp& app, uint32_t listId) noexcept {
+    const Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    const RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || listId == 0u) {
+        return Result<ui::UiVirtualListStats>::Failure(
+            MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+    }
+    for (size_t i = 0u; i < sidecar->virtualLists.Size(); ++i) {
+        const auto& slot = sidecar->virtualLists[i];
+        if (slot.active && slot.id == listId) {
+            return Result<ui::UiVirtualListStats>::Success(slot.controller.GetStats());
+        }
+    }
+    return Result<ui::UiVirtualListStats>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+}
+
+Result<void> DestroyRuntimeUiVirtualList(Runtime2DApp& app, uint32_t listId) noexcept {
+    Runtime2DAppImpl* impl = LookupLivePresentationImpl(app);
+    RuntimeUiComponentSidecar* sidecar = FindUiComponentSidecar(impl);
+    if (sidecar == nullptr || listId == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+    }
+    for (size_t i = 0u; i < sidecar->virtualLists.Size(); ++i) {
+        auto& slot = sidecar->virtualLists[i];
+        if (slot.active && slot.id == listId) {
+            slot.controller.Shutdown();
+            slot.active = false;
+            slot.id = 0u;
+            slot.worldScoped = true;
+            return Result<void>::Success();
+        }
+    }
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::NotFound, "virtual list not found", 166u));
+}
+#else
+Result<void> MountRuntimeUiThemeConfigJson(Runtime2DApp&, StringView) noexcept {
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 160u));
+}
+Result<void> SwitchRuntimeUiTheme(Runtime2DApp&, StringView) noexcept {
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 162u));
+}
+Result<void> DismissRuntimeUiToast(Runtime2DApp&, uint64_t) noexcept {
+    return Result<void>::Failure(MakeRuntimeError(ErrorCode::UnsupportedPlatform, "UI disabled at build time", 163u));
+}
+void ClearRuntimeUiToasts(Runtime2DApp&) noexcept {}
+#endif
 
 } // namespace nova::runtime2d

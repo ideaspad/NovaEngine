@@ -1,12 +1,173 @@
 #include "runtime_app_internal.hpp"
 
+#include <stdlib.h>
+
 namespace nova::runtime2d {
 
 using namespace internal;
 
-// Prepared window and binding tokens are owned by one transaction until commit or reverse cancellation.
+// Prepared window, theme, and binding tokens are owned by one transaction until commit or reverse cancellation.
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
 namespace {
+
+constexpr const char* kRuntimeUiCommandModel = "__nova_ui";
+
+struct StagedThemeTxEntry {
+    const StagedUiTransaction* tx = nullptr;
+    ui::UiWindowStack* stack = nullptr;
+    size_t entryIndex = SIZE_MAX;
+};
+
+StagedThemeTxEntry g_stagedThemeTxs[16]{};
+
+[[nodiscard]] StagedThemeTxEntry* FindStagedThemeTx(const StagedUiTransaction* tx) noexcept {
+    if (tx == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (g_stagedThemeTxs[i].tx == tx) {
+            return &g_stagedThemeTxs[i];
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool RecordStagedThemeTx(const StagedUiTransaction* tx, ui::UiWindowStack* stack,
+                                       size_t entryIndex) noexcept {
+    if (StagedThemeTxEntry* existing = FindStagedThemeTx(tx)) {
+        existing->stack = stack;
+        existing->entryIndex = entryIndex;
+        return true;
+    }
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (g_stagedThemeTxs[i].tx == nullptr) {
+            g_stagedThemeTxs[i].tx = tx;
+            g_stagedThemeTxs[i].stack = stack;
+            g_stagedThemeTxs[i].entryIndex = entryIndex;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClearStagedThemeTx(const StagedUiTransaction* tx) noexcept {
+    if (StagedThemeTxEntry* existing = FindStagedThemeTx(tx)) {
+        existing->tx = nullptr;
+        existing->stack = nullptr;
+        existing->entryIndex = SIZE_MAX;
+    }
+}
+
+[[nodiscard]] bool ParsePositiveFloatAscii(StringView s, float& outVal) noexcept {
+    if (s.IsEmpty() || s.Size() >= 32u) {
+        return false;
+    }
+    char buf[32]{};
+    memcpy(buf, s.Data(), s.Size());
+    buf[s.Size()] = '\0';
+    char* endPtr = nullptr;
+    const double parsed = strtod(buf, &endPtr);
+    if (endPtr == buf || endPtr != buf + s.Size() || !isfinite(parsed) || parsed <= 0.0 || parsed > 86400.0) {
+        return false;
+    }
+    outVal = static_cast<float>(parsed);
+    return true;
+}
+
+[[nodiscard]] bool ParseToastPriorityField(StringView s, ui::UiToastPriority& outPriority) noexcept {
+    if (s.IsEmpty() || s == StringView("normal") || s == StringView("1")) {
+        outPriority = ui::UiToastPriority::Normal;
+        return true;
+    }
+    if (s == StringView("low") || s == StringView("0")) {
+        outPriority = ui::UiToastPriority::Low;
+        return true;
+    }
+    if (s == StringView("high") || s == StringView("2")) {
+        outPriority = ui::UiToastPriority::High;
+        return true;
+    }
+    if (s == StringView("critical") || s == StringView("3")) {
+        outPriority = ui::UiToastPriority::Critical;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] size_t SplitPipeFields(StringView payload, StringView* outParts, size_t maxParts) noexcept {
+    if (maxParts == 0u) {
+        return 0u;
+    }
+    size_t count = 0u;
+    size_t start = 0u;
+    for (size_t i = 0u; i <= payload.Size(); ++i) {
+        if (i == payload.Size() || payload.Data()[i] == '|') {
+            if (count < maxParts) {
+                outParts[count++] = StringView(payload.Data() + start, i - start);
+            } else {
+                return maxParts + 1u;
+            }
+            start = i + 1u;
+        }
+    }
+    return count;
+}
+
+// Payload: "title|message" or "title|message|durationSec" or "title|message|durationSec|priority|dedupeKey".
+[[nodiscard]] bool ParseStagedToastEnqueue(StringView payload, ui::UiToastDesc& outDesc) noexcept {
+    outDesc = ui::UiToastDesc{};
+    if (payload.IsEmpty() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[5]{};
+    const size_t n = SplitPipeFields(payload, parts, 5u);
+    if (n < 2u || n > 5u) {
+        return false;
+    }
+    if (parts[0].Size() >= 64u || parts[1].IsEmpty() || parts[1].Size() >= 256u) {
+        return false;
+    }
+    outDesc.title = parts[0];
+    outDesc.message = parts[1];
+    outDesc.durationSeconds = 3.0f;
+    outDesc.priority = ui::UiToastPriority::Normal;
+    if (n >= 3u && !parts[2].IsEmpty()) {
+        if (!ParsePositiveFloatAscii(parts[2], outDesc.durationSeconds)) {
+            return false;
+        }
+    }
+    if (n >= 4u && !parts[3].IsEmpty()) {
+        if (!ParseToastPriorityField(parts[3], outDesc.priority)) {
+            return false;
+        }
+    }
+    if (n >= 5u) {
+        if (parts[4].Size() >= 64u) {
+            return false;
+        }
+        outDesc.dedupeKey = parts[4];
+    }
+    return true;
+}
+
+// Payload: "windowId|groupId|tabId".
+[[nodiscard]] bool ParseStagedTabSelect(StringView payload, StringView& outWinId, StringView& outGroupId,
+                                        StringView& outTabId) noexcept {
+    if (payload.IsEmpty() || !payload.CheckUtf8().IsValid()) {
+        return false;
+    }
+    StringView parts[3]{};
+    const size_t n = SplitPipeFields(payload, parts, 3u);
+    if (n != 3u || parts[0].IsEmpty() || parts[0].Size() >= 64u || parts[1].IsEmpty() || parts[1].Size() >= 64u ||
+        parts[2].IsEmpty() || parts[2].Size() >= 64u) {
+        return false;
+    }
+    outWinId = parts[0];
+    outGroupId = parts[1];
+    outTabId = parts[2];
+    return true;
+}
+
 ui::UiWindowDesc BuildWindowDescFromStagedOp(const StagedUiOp& op) noexcept {
     ui::UiWindowDesc desc{};
     desc.windowId = StringView(op.modelOrWinId);
@@ -33,6 +194,12 @@ ui::UiWindowDesc BuildWindowDescFromStagedOp(const StagedUiOp& op) noexcept {
 
 void Runtime2DAppImpl::CancelStagedUiTransaction(StagedUiTransaction& tx) noexcept {
 #if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    if (StagedThemeTxEntry* themeTx = FindStagedThemeTx(&tx)) {
+        if (uiEnabled && uiWindowStack.IsInitialized() && themeTx->stack == &uiWindowStack) {
+            uiWindowStack.RollbackThemeSwitch();
+        }
+        ClearStagedThemeTx(&tx);
+    }
     if (uiEnabled && uiWindowStack.IsInitialized()) {
         for (size_t i = tx.entries.Size(); i > 0u; --i) {
             PreparedUiOpEntry& entry = tx.entries.Data()[i - 1u];
@@ -155,6 +322,98 @@ Result<void> Runtime2DAppImpl::PrepareStagedScriptUiOps(const ScriptWorldContext
                 const StringView fieldName(op.fieldOrRml);
                 if (modelName.IsEmpty() || modelName.Size() >= 64u || fieldName.IsEmpty() || fieldName.Size() >= 64u) {
                     return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid UI model or field name", 18u));
+                }
+                // Reserved transactional runtime UI component commands ("__nova_ui").
+                if (modelName == StringView(kRuntimeUiCommandModel)) {
+                    if (fieldName == StringView("theme.switch")) {
+                        if (op.kind != StagedUiOpKind::BindText) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "theme.switch requires text themeId", 18u));
+                        }
+                        const StringView themeId(op.textOrStyle);
+                        if (themeId.IsEmpty() || themeId.Size() >= 64u || !themeId.CheckUtf8().IsValid()) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid staged themeId", 18u));
+                        }
+                        // Last-wins within a single transaction: replace an earlier staged theme switch cleanly.
+                        if (StagedThemeTxEntry* prev = FindStagedThemeTx(&outTx)) {
+                            if (prev->entryIndex < outTx.entries.Size()) {
+                                outTx.entries.Data()[prev->entryIndex].skipOnCommit = true;
+                            }
+                            uiWindowStack.RollbackThemeSwitch();
+                            ClearStagedThemeTx(&outTx);
+                        }
+                        const Result<void> prepTheme = uiWindowStack.PrepareThemeSwitch(themeId);
+                        if (prepTheme.IsErr()) {
+                            return failPrepare(prepTheme.GetError());
+                        }
+                        const size_t themeEntryIdx = outTx.entries.Size();
+                        if (!RecordStagedThemeTx(&outTx, &uiWindowStack, themeEntryIdx)) {
+                            uiWindowStack.RollbackThemeSwitch();
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfCapacity, "staged theme tx table full", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            uiWindowStack.RollbackThemeSwitch();
+                            ClearStagedThemeTx(&outTx);
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("toast.enqueue")) {
+                        ui::UiToastDesc toastDesc{};
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedToastEnqueue(StringView(op.textOrStyle), toastDesc)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid staged toast.enqueue payload", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("toast.dismiss")) {
+                        if (op.kind != StagedUiOpKind::BindInt32 || op.i32Val < 0) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid staged toast.dismiss id", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("toast.clear")) {
+                        if (op.kind != StagedUiOpKind::BindBool) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "toast.clear requires bool", 18u));
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    if (fieldName == StringView("tab.select")) {
+                        StringView winId{};
+                        StringView groupId{};
+                        StringView tabId{};
+                        if (op.kind != StagedUiOpKind::BindText ||
+                            !ParseStagedTabSelect(StringView(op.textOrStyle), winId, groupId, tabId)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid staged tab.select payload", 18u));
+                        }
+                        const Result<ui::UiTabGroupState> groupState = uiWindowStack.GetTabGroupState(winId, groupId);
+                        if (groupState.IsErr()) {
+                            return failPrepare(groupState.GetError());
+                        }
+                        PreparedUiOpEntry entry{};
+                        entry.op = op;
+                        if (!outTx.entries.TryPushBack(entry)) {
+                            return failPrepare(MakeRuntimeError(ErrorCode::OutOfMemory, "staged UI tx push OOM", 18u));
+                        }
+                        break;
+                    }
+                    return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "unknown __nova_ui command", 18u));
                 }
                 if (op.kind == StagedUiOpKind::BindFloat32 && !isfinite(op.f32Val)) {
                     return failPrepare(MakeRuntimeError(ErrorCode::InvalidArgument, "non-finite UI float bind", 18u));
@@ -347,6 +606,28 @@ Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx
         return Result<void>::Success();
     }
     Result<void> result = Result<void>::Success();
+#if defined(NOVA_RUNTIME2D_HAS_UI) && (NOVA_RUNTIME2D_HAS_UI == 1)
+    // Commit any prepared theme switch BEFORE window stack mutations bump stackMutationEpoch,
+    // so both CommitThemeSwitch() validates cleanly and windows pushed in the same step inherit the new theme.
+    if (StagedThemeTxEntry* themeTx = FindStagedThemeTx(&tx)) {
+        const size_t themeIdx = themeTx->entryIndex;
+        ClearStagedThemeTx(&tx);
+        if (!uiEnabled || !uiWindowStack.IsInitialized()) {
+            result = MakeRuntimeError(ErrorCode::InvalidState, "UI closed after theme preparation", 18u);
+        } else {
+            result = uiWindowStack.CommitThemeSwitch();
+            if (result.IsOk()) {
+                if (themeIdx < tx.entries.Size()) {
+                    tx.entries.Data()[themeIdx].skipOnCommit = true;
+                }
+                if (renderer.IsInitialized()) {
+                    renderer.InvalidateAllExternalTextureViews();
+                }
+                CancelHudPress();
+            }
+        }
+    }
+#endif
     for (size_t i = 0u; i < tx.entries.Size() && result.IsOk(); ++i) {
         PreparedUiOpEntry& entry = tx.entries.Data()[i];
         if (entry.skipOnCommit) {
@@ -367,6 +648,46 @@ Result<void> Runtime2DAppImpl::CommitStagedUiTransaction(StagedUiTransaction& tx
         if (!uiEnabled || !uiWindowStack.IsInitialized()) {
             result = MakeRuntimeError(ErrorCode::InvalidState, "UI closed after window preparation", 19u);
             break;
+        }
+        if ((op.kind == StagedUiOpKind::BindInt32 || op.kind == StagedUiOpKind::BindFloat32 ||
+             op.kind == StagedUiOpKind::BindBool || op.kind == StagedUiOpKind::BindText) &&
+            StringView(op.modelOrWinId) == StringView(kRuntimeUiCommandModel)) {
+            const StringView fieldName(op.fieldOrRml);
+            if (fieldName == StringView("toast.enqueue")) {
+                ui::UiToastDesc toastDesc{};
+                if (!ParseStagedToastEnqueue(StringView(op.textOrStyle), toastDesc)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid toast.enqueue payload", 18u);
+                } else {
+                    const Result<uint64_t> enq = uiWindowStack.EnqueueToast(toastDesc);
+                    if (enq.IsErr()) {
+                        result = enq.GetError();
+                    }
+                }
+            } else if (fieldName == StringView("toast.dismiss")) {
+                if (op.i32Val > 0) {
+                    (void)uiWindowStack.DismissToast(static_cast<uint64_t>(op.i32Val));
+                } else {
+                    ui::UiToastEntry first{};
+                    if (uiWindowStack.GetVisibleToasts(Span<ui::UiToastEntry>(&first, 1u)) > 0u &&
+                        first.toastId != 0u) {
+                        (void)uiWindowStack.DismissToast(first.toastId);
+                    }
+                }
+            } else if (fieldName == StringView("toast.clear")) {
+                if (op.boolVal) {
+                    uiWindowStack.ClearToasts();
+                }
+            } else if (fieldName == StringView("tab.select")) {
+                StringView winId{};
+                StringView groupId{};
+                StringView tabId{};
+                if (!ParseStagedTabSelect(StringView(op.textOrStyle), winId, groupId, tabId)) {
+                    result = MakeRuntimeError(ErrorCode::InvalidArgument, "invalid tab.select payload", 18u);
+                } else {
+                    result = uiWindowStack.SelectTabById(winId, groupId, tabId, true);
+                }
+            }
+            continue;
         }
         switch (op.kind) {
             case StagedUiOpKind::BindInt32:
