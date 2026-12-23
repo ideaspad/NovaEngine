@@ -3,6 +3,21 @@
 #include <atomic>
 
 namespace nova::jobs {
+inline constexpr unsigned kMaxWorkers = 8u;
+
+// Explicit validated worker-thread policy:
+// - Auto (-1): clamp(hardware_concurrency - 1, 0, kMaxWorkers) on native, 0 on Emscripten/WASM.
+// - InlineZero (0): inline execution with 0 worker threads.
+// - 1..kMaxWorkers: explicit worker count clamped to hardware_concurrency - 1 and kMaxWorkers (0 on Emscripten/WASM).
+enum class WorkerPolicy : int32_t {
+    Auto = -1,
+    InlineZero = 0,
+};
+
+[[nodiscard]] bool IsValidWorkerPolicy(int32_t policy) noexcept;
+[[nodiscard]] unsigned HardwareConcurrency() noexcept;
+[[nodiscard]] unsigned ResolveWorkerCount(int32_t policy) noexcept;
+
 // Mark caller-held critical sections that cannot safely enter a pool barrier.
 class NoWaitScope {
 public:
@@ -28,6 +43,17 @@ struct Metrics {
     uint64_t emptyWakes = 0;
     // Only the first min(returned, kMaxNodes) completed nodes are recorded.
     unsigned completion[kMaxNodes]{};
+    unsigned waves = 0;
+};
+struct CumulativeMetrics {
+    uint64_t claimed = 0;
+    uint64_t returned = 0;
+    uint64_t stolen = 0;
+    uint32_t queuePeak = 0;
+    uint64_t waves = 0;
+    uint64_t sleeps = 0;
+    uint64_t wakes = 0;
+    uint64_t emptyWakes = 0;
 };
 struct Chunk {
     unsigned start = 0;
@@ -53,6 +79,10 @@ public:
     // Worker count is best effort. On a thread launch failure, join the partial
     // pool and run inline until Stop/Start. Workers() reports the actual count.
     [[nodiscard]] Result<void> Start(AllocatorContext allocator, unsigned requested);
+    // Reconfigure active pool with explicit validated policy (-1=Auto, 0=InlineZero, 1..8).
+    // Rejects calls inside job callbacks, NoWaitScope, active batches, or with invalid policy
+    // while leaving the existing pool and session intact.
+    [[nodiscard]] Result<void> Reconfigure(AllocatorContext allocator, int32_t policy);
     [[nodiscard]] Result<void> Submit(const Plan& plan, Identity ticket, Work work, void* context,
                                       Release release = nullptr);
     [[nodiscard]] Result<bool> Pump(unsigned budget);
@@ -64,6 +94,7 @@ public:
     [[nodiscard]] Metrics Last() const {
         return m_last;
     }
+    [[nodiscard]] CumulativeMetrics TotalMetrics() const noexcept;
     [[nodiscard]] Metrics Progress() const;
     [[nodiscard]] bool CancellationRequested() const;
     [[nodiscard]] bool Busy() const {
@@ -79,6 +110,10 @@ private:
     Plan m_plan;
     Metrics m_current{};
     Metrics m_last{};
+    CumulativeMetrics m_total{};
+    uint64_t m_retiredSleeps = 0;
+    uint64_t m_retiredWakes = 0;
+    uint64_t m_retiredEmptyWakes = 0;
     Identity m_ticket{};
     Work m_work = nullptr;
     Release m_release = nullptr;

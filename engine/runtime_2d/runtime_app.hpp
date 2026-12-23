@@ -146,6 +146,83 @@ struct PresentationAutoMountReport {
     uint32_t deviceGeneration = 0u;
 };
 
+// Explicit validated worker-thread policy for Runtime2D startup and reconfiguration (C03 / C22).
+// Pure Foundation ABI: zero STL, JobSystem, or OS header leaks (ADR-0012).
+// - Auto (-1): hardware_concurrency - 1 capped at 8 on native; always clamped to 0 on Emscripten/WASM.
+// - InlineZero (0): single-threaded inline execution (0 worker threads).
+// - Explicit 1..8: requested worker count clamped to min(requested, hardware_concurrency - 1, 8) on native,
+//   and always 0 on Emscripten/WASM.
+// Values < -1 or > 8 are rejected with ErrorCode::InvalidArgument.
+enum class WorkerThreadPolicy : int32_t {
+    Auto = -1,
+    InlineZero = 0,
+    Workers1 = 1,
+    Workers2 = 2,
+    Workers3 = 3,
+    Workers4 = 4,
+    Workers5 = 5,
+    Workers6 = 6,
+    Workers7 = 7,
+    Workers8 = 8,
+};
+
+inline constexpr int32_t kMinWorkerThreadPolicy = -1;
+inline constexpr int32_t kMaxWorkerThreadCount = 8;
+inline constexpr uint32_t kWorkerThreadsAuto = UINT32_MAX;
+
+struct WorkerThreadConfig {
+    int32_t policy = static_cast<int32_t>(WorkerThreadPolicy::Auto);
+    uint32_t visibilityChunkSize = 64u;
+    uint32_t transformChunkSize = 64u;
+};
+
+struct ResolvedWorkerThreadConfig {
+    int32_t requestedPolicy = 0;
+    uint32_t hardwareConcurrency = 0u;
+    uint32_t resolvedWorkers = 0u;
+    bool clampedForPlatform = false;
+    bool valid = false;
+};
+
+// Pure inspection/validation of worker-thread policy (zero allocation, zero state mutation).
+[[nodiscard]] ResolvedWorkerThreadConfig InspectWorkerThreadPolicy(int32_t policy) noexcept;
+[[nodiscard]] Result<ResolvedWorkerThreadConfig> ResolveWorkerThreadPolicy(int32_t policy) noexcept;
+
+// Per-actor world transform & bounds candidate computed via JobSystem::ParallelForRange
+// before visibility culling and consumed by subsequent simulation/render stages (C03 / C22).
+struct ActorTransformCandidate {
+    uint64_t entityHandle = 0u;
+    uint32_t actorIndex = 0u;
+    Transform2D resolvedWorld = Transform2D::Identity();
+    Rect2 worldBounds{};
+    float width = 0.0f;
+    float height = 0.0f;
+    uint32_t boundsHash = 0u;
+    bool active = false;
+};
+
+// Cumulative JobSystem & parallel simulation diagnostics reported by Runtime2D (C03 / C22).
+struct RuntimeJobDiagnostics {
+    int32_t configuredPolicy = 0;
+    uint32_t activeWorkerCount = 0u;
+    uint32_t hardwareConcurrency = 0u;
+    uint32_t visibilityChunkSize = 64u;
+    uint32_t transformChunkSize = 64u;
+    uint64_t claimed = 0u;
+    uint64_t returned = 0u;
+    uint64_t stolen = 0u;
+    uint32_t queuePeak = 0u;
+    uint64_t waves = 0u;
+    uint64_t sleeps = 0u;
+    uint64_t wakes = 0u;
+    uint64_t emptyWakes = 0u;
+    uint64_t staleTicketsRejected = 0u;
+    uint64_t transformPassesCommitted = 0u;
+    uint64_t visibilityPassesCommitted = 0u;
+    uint64_t lastTransformHash = 0u;
+    uint64_t lastVisibilityHash = 0u;
+};
+
 struct Runtime2DAppImpl;
 
 // Single convergence point for runtimeMode / simulationMode / ownership / conflict resolution (C22-01).
@@ -197,6 +274,10 @@ public:
     Runtime2DApp& operator=(const Runtime2DApp&) = delete;
 
     [[nodiscard]] Result<void> Initialize(const ProjectConfig& config) noexcept;
+    // Explicit startup with validated worker-thread policy and parallel chunk sizes (C03 / C22).
+    // Rejects invalid policy/chunk sizes or non-waitable callers without disturbing an existing session.
+    [[nodiscard]] Result<void> InitializeWithWorkers(const ProjectConfig& config,
+                                                     const WorkerThreadConfig& workerConfig) noexcept;
     // Called synchronously, once, after device/kernel publication and before
     // the initial script reset. Only register resources and bind backends here.
     // The context is borrowed for the call. Failure unwinds the whole startup.
@@ -417,17 +498,32 @@ public:
 
     // JobSystem worker thread status, visibility results & explicit deterministic worker dispatch pass.
     [[nodiscard]] uint32_t WorkerThreadCount() const noexcept;
+    // Live worker-thread policy reconfiguration on the owner thread between frames/steps.
+    // Rejects calls inside job callbacks, NoWaitScope, active steps, busy pools, or with invalid
+    // policy/chunk sizes while keeping the existing session and worker pool intact.
+    [[nodiscard]] Result<void> ReconfigureWorkerThreads(int32_t policy) noexcept;
+    [[nodiscard]] Result<void> ReconfigureWorkerThreads(const WorkerThreadConfig& workerConfig) noexcept;
+    [[nodiscard]] RuntimeJobDiagnostics QueryJobDiagnostics() const noexcept;
     // Nonempty synchronous passes reject a worker, a NoWaitScope or a busy pool
     // before borrowing scratch data. Retry from the owner once it can wait.
     [[nodiscard]] Result<uint64_t> RunWorkerJobPass(uint32_t itemCount = 32u) noexcept;
     [[nodiscard]] Result<uint64_t> RunWorkerJobPassWithGrain(uint32_t itemCount, uint32_t grain) noexcept;
     void SetVisibilityJobGrain(uint32_t grain) noexcept;
     [[nodiscard]] uint32_t VisibilityJobGrain() const noexcept;
+    void SetTransformJobGrain(uint32_t grain) noexcept;
+    [[nodiscard]] uint32_t TransformJobGrain() const noexcept;
     [[nodiscard]] Result<RuntimeWorldTicket> BeginWorldJobTicket() noexcept;
     [[nodiscard]] Result<void> CompleteWorldJobTicket(const RuntimeWorldTicket& ticket) noexcept;
+    // Commits staged parallel transform + visibility candidate outputs only if the ticket matches
+    // the active session, WorldKey, and world data generation. Stale tickets are discarded with zero writes.
+    [[nodiscard]] Result<void> CommitWorldJobResults(const RuntimeWorldTicket& ticket,
+                                                     Span<const ActorTransformCandidate> transforms,
+                                                     Span<const ActorVisibilityResult> visibility) noexcept;
     [[nodiscard]] uint64_t ActiveWorldKey() const noexcept;
     [[nodiscard]] SimulationMode ActiveSimulationMode() const noexcept;
     [[nodiscard]] ResolvedDriverBinding ActiveDriverBinding() const noexcept;
+    [[nodiscard]] Span<const ActorTransformCandidate> LastActorTransformCandidates() const noexcept;
+    [[nodiscard]] Span<const ActorTransformCandidate> LastVisualActorTransformCandidates() const noexcept;
     [[nodiscard]] Span<const ActorVisibilityResult> LastActorVisibility() const noexcept;
     [[nodiscard]] Span<const ActorVisibilityResult> LastVisualActorVisibility() const noexcept;
     [[nodiscard]] VisibilityPassStats LastFixedStepVisibilityStats() const noexcept;
@@ -543,6 +639,8 @@ public:
     [[nodiscard]] const MemoryAccounting* MemoryLedger() const noexcept;
 
 private:
+    [[nodiscard]] Result<void> InitializeInternal(const ProjectConfig& config, PackageMount mount, void* context,
+                                                  uint32_t visibilityChunkSize, uint32_t transformChunkSize) noexcept;
     [[nodiscard]] bool CanDriveWorld() const noexcept;
 #if !defined(NOVA_SHIPPING) || !NOVA_SHIPPING
     // Exercise asynchronous stack delivery without exposing UI implementation headers.

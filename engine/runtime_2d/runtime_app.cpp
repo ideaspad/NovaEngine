@@ -7,6 +7,16 @@ namespace nova::runtime2d {
 
 using namespace internal;
 
+namespace internal {
+[[nodiscard]] Result<void> CreateRuntimeJobPipelineState(Runtime2DAppImpl& impl, int32_t configuredPolicy,
+                                                         uint32_t visibilityGrain, uint32_t transformGrain,
+                                                         uint32_t entityCapacity) noexcept;
+void DestroyRuntimeJobPipelineState(Runtime2DAppImpl& impl) noexcept;
+void UpdateRuntimeJobPipelineConfig(Runtime2DAppImpl& impl, int32_t configuredPolicy, uint32_t visibilityGrain,
+                                    uint32_t transformGrain) noexcept;
+[[nodiscard]] RuntimeJobDiagnostics BuildRuntimeJobDiagnostics(const Runtime2DAppImpl& impl) noexcept;
+} // namespace internal
+
 namespace {
 
 std::atomic<uint64_t> gNextRuntimeSessionId{1u};
@@ -1197,6 +1207,43 @@ Result<ResolvedDriverBinding> ResolveDriverSelection(const ProjectConfig& config
 }
 
 // ============================================================================
+// Worker-Thread Policy Inspection & Validation (C03 / C22)
+// ============================================================================
+
+ResolvedWorkerThreadConfig InspectWorkerThreadPolicy(int32_t policy) noexcept {
+    ResolvedWorkerThreadConfig out{};
+    out.requestedPolicy = policy;
+    out.hardwareConcurrency = jobs::HardwareConcurrency();
+    out.valid = jobs::IsValidWorkerPolicy(policy);
+    if (!out.valid) {
+        return out;
+    }
+    out.resolvedWorkers = jobs::ResolveWorkerCount(policy);
+#if defined(__EMSCRIPTEN__) || (defined(NOVA_SINGLE_THREADED) && NOVA_SINGLE_THREADED)
+    out.clampedForPlatform = (policy != 0);
+#else
+    const uint32_t available = out.hardwareConcurrency > 1u ? (out.hardwareConcurrency - 1u) : 0u;
+    const uint32_t capped = available > jobs::kMaxWorkers ? jobs::kMaxWorkers : available;
+    if (policy == static_cast<int32_t>(WorkerThreadPolicy::Auto)) {
+        out.clampedForPlatform = (available > jobs::kMaxWorkers) || (out.hardwareConcurrency <= 1u);
+    } else if (policy > 0) {
+        out.clampedForPlatform = (static_cast<uint32_t>(policy) > capped);
+    }
+#endif
+    return out;
+}
+
+Result<ResolvedWorkerThreadConfig> ResolveWorkerThreadPolicy(int32_t policy) noexcept {
+    const ResolvedWorkerThreadConfig info = InspectWorkerThreadPolicy(policy);
+    if (!info.valid) {
+        return Result<ResolvedWorkerThreadConfig>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidArgument,
+            "stage=jobs_config: invalid worker thread policy (expected Auto=-1, InlineZero=0, or 1..8)", 16u));
+    }
+    return Result<ResolvedWorkerThreadConfig>::Success(info);
+}
+
+// ============================================================================
 // Runtime2DApp Lifecycle (Initialize, Shutdown, AdvanceFrame, Pause/Suspend, DeviceLost/Rebind)
 // ============================================================================
 
@@ -1206,13 +1253,42 @@ Result<void> Runtime2DApp::Initialize(const ProjectConfig& config) noexcept {
     return InitializeWithPackage(config, nullptr, nullptr);
 }
 
+Result<void> Runtime2DApp::InitializeWithWorkers(const ProjectConfig& config,
+                                                 const WorkerThreadConfig& workerConfig) noexcept {
+    if (!jobs::JobSystem::CanWait()) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "stage=init: worker startup requires a waitable owner", 1u);
+    }
+    Result<ResolvedWorkerThreadConfig> resolvedWorkers = ResolveWorkerThreadPolicy(workerConfig.policy);
+    if (resolvedWorkers.IsErr()) {
+        return resolvedWorkers.GetError();
+    }
+    if (workerConfig.visibilityChunkSize == 0u || workerConfig.transformChunkSize == 0u) {
+        return MakeRuntimeError(ErrorCode::InvalidArgument,
+                                "stage=jobs_config: visibilityChunkSize and transformChunkSize must be > 0", 16u);
+    }
+    ProjectConfig merged = config;
+    merged.workerThreadCount = static_cast<uint32_t>(workerConfig.policy);
+    return InitializeInternal(merged, nullptr, nullptr, workerConfig.visibilityChunkSize,
+                              workerConfig.transformChunkSize);
+}
+
 Result<void> Runtime2DApp::InitializeWithPackage(const ProjectConfig& config, PackageMount mount,
                                                  void* context) noexcept {
+    return InitializeInternal(config, mount, context, 64u, 64u);
+}
+
+Result<void> Runtime2DApp::InitializeInternal(const ProjectConfig& config, PackageMount mount, void* context,
+                                              uint32_t visibilityChunkSize, uint32_t transformChunkSize) noexcept {
     if (!jobs::JobSystem::CanWait()) {
         return MakeRuntimeError(ErrorCode::InvalidState, "stage=init: worker startup requires a waitable owner", 1u);
     }
     if (m_impl && m_impl->mountingPackage) {
         return MakeRuntimeError(ErrorCode::InvalidState, "stage=package: recursive initialization", 1u);
+    }
+    const int32_t requestedWorkerPolicy = static_cast<int32_t>(config.workerThreadCount);
+    Result<ResolvedWorkerThreadConfig> resolvedWorkers = ResolveWorkerThreadPolicy(requestedWorkerPolicy);
+    if (resolvedWorkers.IsErr()) {
+        return resolvedWorkers.GetError();
     }
     Shutdown();
     if (m_impl != nullptr || m_retainedImplStorage != nullptr) {
@@ -1392,6 +1468,9 @@ Result<void> Runtime2DApp::InitializeWithPackage(const ProjectConfig& config, Pa
                     !m_impl->scriptWorldCtx->Reserve(m_impl->sceneEntityCapacity))) {
             step = Result<void>::Failure(
                 MakeRuntimeError(ErrorCode::OutOfMemory, "stage=scene: candidate storage reserve failed", 8u));
+        } else {
+            step = CreateRuntimeJobPipelineState(*m_impl, requestedWorkerPolicy, visibilityChunkSize,
+                                                 transformChunkSize, m_impl->sceneEntityCapacity);
         }
     }
 
@@ -1752,11 +1831,7 @@ Result<void> Runtime2DApp::InitializeWithPackage(const ProjectConfig& config, Pa
         ecfg.maxFrameDelta = config.maxFrameDelta > 0.0 ? config.maxFrameDelta : kDefaultMaxFrameDelta;
         ecfg.maxSubSteps = config.maxSubSteps > 0u ? config.maxSubSteps : kDefaultMaxSubSteps;
         ecfg.headless = config.headless;
-#if defined(__EMSCRIPTEN__)
-        ecfg.workers = 0u;
-#else
-        ecfg.workers = config.workerThreadCount;
-#endif
+        ecfg.workers = resolvedWorkers.Value().resolvedWorkers;
         m_impl->kernel = MakeUnique<EngineApp>(m_impl->allocator, ecfg);
         if (!m_impl->kernel) {
             step = Result<void>::Failure(
@@ -2058,6 +2133,7 @@ void Runtime2DApp::Shutdown() noexcept {
             m_impl->extractBindingsScratch.Reset();
             m_impl->extractIndicesScratch.Reset();
             m_impl->visibleBindingsScratch.Reset();
+            DestroyRuntimeJobPipelineState(*m_impl);
 
             m_impl->hostServices.Reset();
             m_impl->subsystemsShutDown = true;
@@ -2764,6 +2840,59 @@ Span<const ActorVisibilityResult> Runtime2DApp::LastVisualActorVisibility() cons
         return Span<const ActorVisibilityResult>{};
     }
     return Span<const ActorVisibilityResult>(m_impl->visualVisibility.Data(), m_impl->visualVisibilityCount);
+}
+
+Result<void> Runtime2DApp::ReconfigureWorkerThreads(int32_t policy) noexcept {
+    WorkerThreadConfig cfg{};
+    cfg.policy = policy;
+    cfg.visibilityChunkSize = VisibilityJobGrain() > 0u ? VisibilityJobGrain() : 64u;
+    cfg.transformChunkSize = TransformJobGrain() > 0u ? TransformJobGrain() : 64u;
+    return ReconfigureWorkerThreads(cfg);
+}
+
+Result<void> Runtime2DApp::ReconfigureWorkerThreads(const WorkerThreadConfig& workerConfig) noexcept {
+    if (!IsInitialized() || !m_impl->kernel) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "stage=jobs_reconfigure: Runtime2DApp not initialized", 16u));
+    }
+    if (!jobs::JobSystem::CanWait()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState,
+            "stage=jobs_reconfigure: cannot reconfigure worker threads inside job callback or NoWaitScope", 16u));
+    }
+    if (m_impl->stepActive || m_impl->mountingPackage || m_impl->kernel->Jobs().Busy()) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidState, "stage=jobs_reconfigure: cannot reconfigure while step or job batch is active",
+            16u));
+    }
+    Result<ResolvedWorkerThreadConfig> resolved = ResolveWorkerThreadPolicy(workerConfig.policy);
+    if (resolved.IsErr()) {
+        return resolved.GetError();
+    }
+    if (workerConfig.visibilityChunkSize == 0u || workerConfig.transformChunkSize == 0u) {
+        return Result<void>::Failure(MakeRuntimeError(
+            ErrorCode::InvalidArgument,
+            "stage=jobs_reconfigure: visibilityChunkSize and transformChunkSize must be > 0", 16u));
+    }
+    Result<void> reconf = m_impl->kernel->Jobs().Reconfigure(m_impl->jobsAllocator, workerConfig.policy);
+    if (reconf.IsErr()) {
+        return reconf;
+    }
+    m_impl->visibilityJobGrain = workerConfig.visibilityChunkSize;
+    UpdateRuntimeJobPipelineConfig(*m_impl, workerConfig.policy, workerConfig.visibilityChunkSize,
+                                   workerConfig.transformChunkSize);
+    m_impl->LogEvent(diag::LogLevel::Info, StringView("Runtime2D.Jobs"), StringView("rt.jobs_reconfigure"),
+                     StringView("JobSystem worker pool reconfigured"));
+    return Result<void>::Success();
+}
+
+RuntimeJobDiagnostics Runtime2DApp::QueryJobDiagnostics() const noexcept {
+    if (m_impl == nullptr) {
+        RuntimeJobDiagnostics out{};
+        out.hardwareConcurrency = jobs::HardwareConcurrency();
+        return out;
+    }
+    return BuildRuntimeJobDiagnostics(*m_impl);
 }
 
 VisibilityPassStats Runtime2DApp::LastFixedStepVisibilityStats() const noexcept {

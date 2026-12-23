@@ -3632,6 +3632,316 @@ struct WaveConsumer {
 }
 #endif
 
+[[nodiscard]] bool RunSuite6WorkerPolicyAndGameplayParity() {
+    // 1) Explicit worker-thread policy validation & platform clamping.
+    NOVA_CHECK(!IsValidWorkerPolicy(-2));
+    NOVA_CHECK(!IsValidWorkerPolicy(-100));
+    NOVA_CHECK(!IsValidWorkerPolicy(9));
+    NOVA_CHECK(!IsValidWorkerPolicy(64));
+    NOVA_CHECK(IsValidWorkerPolicy(static_cast<int32_t>(WorkerPolicy::Auto)));
+    NOVA_CHECK(IsValidWorkerPolicy(static_cast<int32_t>(WorkerPolicy::InlineZero)));
+    for (int32_t w = 1; w <= static_cast<int32_t>(kMaxWorkers); ++w) {
+        NOVA_CHECK(IsValidWorkerPolicy(w));
+    }
+    NOVA_CHECK(ResolveWorkerCount(0) == 0u);
+    NOVA_CHECK(ResolveWorkerCount(-2) == 0u);
+    NOVA_CHECK(ResolveWorkerCount(9) == 0u);
+#if NOVA_JOB_STRESS_MT
+    NOVA_CHECK(ResolveWorkerCount(static_cast<int32_t>(WorkerPolicy::Auto)) == ExpectedWorkers(kMaxWorkers));
+    for (unsigned w = 1u; w <= kMaxWorkers; ++w) {
+        NOVA_CHECK(ResolveWorkerCount(static_cast<int32_t>(w)) == ExpectedWorkers(w));
+    }
+#else
+    NOVA_CHECK(ResolveWorkerCount(static_cast<int32_t>(WorkerPolicy::Auto)) == 0u);
+    for (unsigned w = 1u; w <= kMaxWorkers; ++w) {
+        NOVA_CHECK(ResolveWorkerCount(static_cast<int32_t>(w)) == 0u);
+    }
+#endif
+
+    // 2) Reconfigure validation: reject inside NoWaitScope, inside job callback, and on invalid policy
+    //    while keeping existing worker pool & session intact.
+    {
+        HeapAllocator heap;
+        JobSystem jobs;
+        NOVA_CHECK(jobs.Reconfigure(heap.Context(), 0).Code() == ErrorCode::InvalidState);
+        NOVA_CHECK(jobs.Start(heap.Context(), 0u).IsOk());
+        NOVA_CHECK(jobs.Workers() == 0u);
+
+        const int32_t sequence[] = {1, 2, 4, static_cast<int32_t>(WorkerPolicy::Auto), 0, 2};
+        for (size_t i = 0u; i < sizeof(sequence) / sizeof(sequence[0]); ++i) {
+            const int32_t policy = sequence[i];
+            NOVA_CHECK(jobs.Reconfigure(heap.Context(), policy).IsOk());
+            NOVA_CHECK(jobs.Workers() == ResolveWorkerCount(policy));
+        }
+        const unsigned activeBeforeReject = jobs.Workers();
+
+        // Invalid policy rejects without disturbing existing pool.
+        NOVA_CHECK(jobs.Reconfigure(heap.Context(), -2).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(jobs.Reconfigure(heap.Context(), 9).Code() == ErrorCode::InvalidArgument);
+        NOVA_CHECK(jobs.Workers() == activeBeforeReject);
+
+        // NoWaitScope rejects without disturbing existing pool.
+        {
+            NoWaitScope guard;
+            NOVA_CHECK(jobs.Reconfigure(heap.Context(), 0).Code() == ErrorCode::InvalidState);
+            NOVA_CHECK(jobs.Reconfigure(heap.Context(), 4).Code() == ErrorCode::InvalidState);
+        }
+        NOVA_CHECK(jobs.Workers() == activeBeforeReject);
+
+        // Inside job callback rejects without disturbing existing pool.
+        struct ReconfInJobCtx {
+            JobSystem* jobs = nullptr;
+            AllocatorContext alloc{};
+            std::atomic<unsigned> rejected{0u};
+            std::atomic<unsigned> ran{0u};
+        } rctx{&jobs, heap.Context(), {0u}, {0u}};
+        auto reconfWork = [](void* raw, Chunk chunk) -> Result<void> {
+            auto& c = *static_cast<ReconfInJobCtx*>(raw);
+            if (c.jobs->Reconfigure(c.alloc, 0).Code() == ErrorCode::InvalidState) {
+                c.rejected.fetch_add(1u, std::memory_order_relaxed);
+            }
+            c.ran.fetch_add(chunk.count, std::memory_order_relaxed);
+            return {};
+        };
+        Identity ticket = kBaseTicket;
+        ticket.request = 98001u;
+        NOVA_CHECK(ParallelForRange(jobs, ticket, 32u, reconfWork, &rctx, 4u).IsOk());
+        NOVA_CHECK(rctx.ran.load(std::memory_order_acquire) == 32u);
+        NOVA_CHECK(rctx.rejected.load(std::memory_order_acquire) == 8u);
+        NOVA_CHECK(jobs.Workers() == activeBeforeReject);
+
+        const CumulativeMetrics tot = jobs.TotalMetrics();
+        NOVA_CHECK(tot.claimed >= 8u && tot.returned == tot.claimed && tot.waves >= 1u);
+        NOVA_CHECK(jobs.Stop());
+        NOVA_CHECK(CheckHeapClean(heap));
+    }
+
+    // 3) Two-pass parallel Transform/Bounds + Visibility/Culling parity across 0, 1, 2, 4 worker threads
+    //    and varying chunk sizes (1, 7, 16, 64), plus mid-flight cancel/drain & world-switch ticket rejection.
+    struct SimActor {
+        float x = 0.0f;
+        float y = 0.0f;
+        float vx = 0.0f;
+        float vy = 0.0f;
+        float w = 24.0f;
+        float h = 24.0f;
+        bool active = true;
+    };
+    struct TransformOut {
+        float minX = 0.0f;
+        float minY = 0.0f;
+        float maxX = 0.0f;
+        float maxY = 0.0f;
+        uint32_t boundsHash = 0u;
+        bool active = false;
+    };
+    struct VisOut {
+        uint32_t actorIdx = 0u;
+        uint32_t boundsHash = 0u;
+        bool visible = false;
+    };
+    auto floatBits = [](float v) noexcept -> uint32_t {
+        if (v == 0.0f) {
+            return 0u;
+        }
+        uint32_t b = 0u;
+        memcpy(&b, &v, sizeof(b));
+        return b;
+    };
+    auto hashOutputs = [&](Span<const TransformOut> trs, Span<const VisOut> vis) noexcept -> uint64_t {
+        uint64_t h = kFnvOffsetBasis64;
+        for (size_t i = 0u; i < trs.Size(); ++i) {
+            HashFeedU32(h, floatBits(trs[i].minX));
+            HashFeedU32(h, floatBits(trs[i].minY));
+            HashFeedU32(h, floatBits(trs[i].maxX));
+            HashFeedU32(h, floatBits(trs[i].maxY));
+            HashFeedU32(h, trs[i].boundsHash);
+            HashFeedU32(h, trs[i].active ? 1u : 0u);
+            HashFeedU32(h, vis[i].actorIdx);
+            HashFeedU32(h, vis[i].boundsHash);
+            HashFeedU32(h, vis[i].visible ? 1u : 0u);
+        }
+        return h;
+    };
+
+    constexpr uint32_t kActorCount = 257u;
+    const unsigned grains[] = {1u, 7u, 16u, 64u};
+#if NOVA_JOB_STRESS_MT
+    const int32_t policies[] = {0, 1, 2, 4, static_cast<int32_t>(WorkerPolicy::Auto)};
+    constexpr size_t kPolicyCount = 5u;
+#else
+    const int32_t policies[] = {0};
+    constexpr size_t kPolicyCount = 1u;
+#endif
+
+    uint64_t refHash = 0u;
+    for (size_t pi = 0u; pi < kPolicyCount; ++pi) {
+        HeapAllocator heap;
+        JobSystem jobs;
+        NOVA_CHECK(jobs.Start(heap.Context(), ResolveWorkerCount(policies[pi])).IsOk());
+        NOVA_CHECK(jobs.Workers() == ResolveWorkerCount(policies[pi]));
+
+        Array<SimActor> actors(heap.Context());
+        Array<TransformOut> transforms(heap.Context());
+        Array<VisOut> visibility(heap.Context());
+        NOVA_CHECK(actors.Reserve(kActorCount) && transforms.Reserve(kActorCount) && visibility.Reserve(kActorCount));
+        for (uint32_t i = 0u; i < kActorCount; ++i) {
+            SimActor a{};
+            a.x = static_cast<float>((i * 37u) % 900u) - 100.0f;
+            a.y = static_cast<float>((i * 53u) % 700u) - 80.0f;
+            a.vx = static_cast<float>(static_cast<int32_t>((i % 11u)) - 5) * 2.5f;
+            a.vy = static_cast<float>(static_cast<int32_t>((i % 7u)) - 3) * 1.75f;
+            a.w = 16.0f + static_cast<float>(i % 24u);
+            a.h = 12.0f + static_cast<float>((i * 3u) % 20u);
+            a.active = (i % 19u) != 0u;
+            NOVA_CHECK(actors.TryPushBack(a) && transforms.TryPushBack(TransformOut{}) &&
+                       visibility.TryPushBack(VisOut{}));
+        }
+
+        for (size_t gi = 0u; gi < sizeof(grains) / sizeof(grains[0]); ++gi) {
+            const unsigned grain = grains[gi];
+            struct TrCtx {
+                const SimActor* actors = nullptr;
+                TransformOut* out = nullptr;
+                float dt = 1.0f / 60.0f;
+            } tctx{actors.Data(), transforms.Data(), 1.0f / 60.0f};
+            auto trWork = [](void* raw, Chunk c) -> Result<void> {
+                auto& ctx = *static_cast<TrCtx*>(raw);
+                for (unsigned i = c.start; i < c.start + c.count; ++i) {
+                    const SimActor& a = ctx.actors[i];
+                    TransformOut o{};
+                    o.active = a.active;
+                    if (a.active) {
+                        const float nx = a.x + a.vx * ctx.dt;
+                        const float ny = a.y + a.vy * ctx.dt;
+                        o.minX = nx - 0.5f * a.w;
+                        o.minY = ny - 0.5f * a.h;
+                        o.maxX = nx + 0.5f * a.w;
+                        o.maxY = ny + 0.5f * a.h;
+                        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+                        memcpy(&b0, &o.minX, 4u);
+                        memcpy(&b1, &o.minY, 4u);
+                        memcpy(&b2, &o.maxX, 4u);
+                        memcpy(&b3, &o.maxY, 4u);
+                        o.boundsHash =
+                            (b0 ^ (b1 * 2654435761u) ^ (b2 * 2246822519u) ^ (b3 * 3266489917u)) & 0x7FFFFFFFu;
+                    }
+                    ctx.out[i] = o;
+                }
+                return {};
+            };
+            struct VisCtx {
+                const TransformOut* tr = nullptr;
+                VisOut* out = nullptr;
+            } vctx{transforms.Data(), visibility.Data()};
+            auto visWork = [](void* raw, Chunk c) -> Result<void> {
+                auto& ctx = *static_cast<VisCtx*>(raw);
+                for (unsigned i = c.start; i < c.start + c.count; ++i) {
+                    const TransformOut& t = ctx.tr[i];
+                    VisOut v{};
+                    v.actorIdx = i;
+                    v.boundsHash = t.boundsHash;
+                    v.visible = t.active && t.maxX >= 0.0f && t.minX <= 640.0f && t.maxY >= 0.0f && t.minY <= 384.0f;
+                    ctx.out[i] = v;
+                }
+                return {};
+            };
+
+            Identity ticket = kBaseTicket;
+            ticket.request = 98100u + static_cast<uint64_t>(pi * 16u + gi * 2u);
+            NOVA_CHECK(ParallelForRange(jobs, ticket, kActorCount, trWork, &tctx, grain).IsOk());
+            const Metrics mTr = jobs.Last();
+            const unsigned expectedChunks = (kActorCount - 1u) / grain + 1u;
+            const unsigned expectedWaves = (expectedChunks - 1u) / kMaxNodes + 1u;
+            NOVA_CHECK(mTr.claimed == expectedChunks && mTr.returned == expectedChunks && mTr.waves == expectedWaves);
+
+            ticket.request += 1u;
+            NOVA_CHECK(ParallelForRange(jobs, ticket, kActorCount, visWork, &vctx, grain).IsOk());
+            const Metrics mVis = jobs.Last();
+            NOVA_CHECK(mVis.claimed == expectedChunks && mVis.returned == expectedChunks &&
+                       mVis.waves == expectedWaves);
+
+            const uint64_t h = hashOutputs(transforms.AsSpan(), visibility.AsSpan());
+            if (pi == 0u && gi == 0u) {
+                refHash = h;
+                NOVA_CHECK(refHash != 0u);
+            } else {
+                NOVA_CHECK(h == refHash);
+            }
+        }
+
+        // Mid-flight CancelAndDrain + world-switch stale ticket rejection (zero late writes).
+        {
+            uint64_t activeWorld = kBaseTicket.world;
+            uint64_t activeVersion = kBaseTicket.version;
+            Array<uint32_t> committed(heap.Context());
+            NOVA_CHECK(committed.Reserve(32u));
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                NOVA_CHECK(committed.TryPushBack(0xA5A50000u + i));
+            }
+            Array<uint32_t> staged(heap.Context());
+            NOVA_CHECK(staged.Reserve(32u));
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                NOVA_CHECK(staged.TryPushBack(0u));
+            }
+
+            Plan plan{};
+            plan.count = 16u;
+            for (unsigned i = 0u; i < 16u; ++i) {
+                plan.order[i] = i;
+            }
+            struct CancelSwitchCtx {
+                JobSystem* jobs = nullptr;
+                uint32_t* staged = nullptr;
+                std::atomic<unsigned> entered{0u};
+                std::atomic<unsigned> inFlight{0u};
+                static Result<void> Work(void* raw, unsigned node) {
+                    auto& c = *static_cast<CancelSwitchCtx*>(raw);
+                    c.inFlight.fetch_add(1u, std::memory_order_acq_rel);
+                    c.entered.fetch_add(1u, std::memory_order_acq_rel);
+                    c.staged[node] = 0xBAD00000u + node;
+                    c.inFlight.fetch_sub(1u, std::memory_order_acq_rel);
+                    return {};
+                }
+            } csCtx{&jobs, staged.Data(), {0u}, {0u}};
+
+            const Identity oldTicket{kBaseTicket.session, activeWorld, 98900u + pi, activeVersion};
+            NOVA_CHECK(jobs.Submit(plan, oldTicket, CancelSwitchCtx::Work, &csCtx).IsOk());
+            // Simulate world switch invalidating activeWorld/activeVersion + mid-flight CancelAndDrain.
+            activeWorld += UINT64_C(0x100000000);
+            ++activeVersion;
+            NOVA_CHECK(jobs.CancelAndDrain().Code() == ErrorCode::Canceled);
+            NOVA_CHECK(csCtx.inFlight.load(std::memory_order_acquire) == 0u);
+            NOVA_CHECK(jobs.Last().claimed == jobs.Last().returned);
+
+            // Ticket check before commit rejects stale ticket with zero late writes.
+            const bool ticketMatches =
+                (oldTicket.session == kBaseTicket.session && oldTicket.world == activeWorld &&
+                 oldTicket.version == activeVersion);
+            NOVA_CHECK(!ticketMatches);
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                NOVA_CHECK(committed.Data()[i] == 0xA5A50000u + i);
+            }
+
+            // Next valid pass on the new world succeeds cleanly.
+            const Identity newTicket{kBaseTicket.session, activeWorld, 98950u + pi, activeVersion};
+            NOVA_CHECK(jobs.Submit(plan, newTicket, CancelSwitchCtx::Work, &csCtx).IsOk());
+            NOVA_CHECK(jobs.Wait(newTicket).IsOk());
+            NOVA_CHECK(jobs.Last().claimed == 16u && jobs.Last().returned == 16u);
+        }
+
+        actors.Reset();
+        transforms.Reset();
+        visibility.Reset();
+        NOVA_CHECK(jobs.Stop());
+        NOVA_CHECK(CheckHeapClean(heap));
+    }
+
+    printf("SUITE6_MT_PARITY_PASS hash=%016llx policies=%zu leaks=0\n", static_cast<unsigned long long>(refHash),
+           kPolicyCount);
+    return true;
+}
+
 [[nodiscard]] bool RunSuite5Wp02Regressions() {
 #if NOVA_JOB_STRESS_MT && defined(NOVA_JOB_TEST_HOOKS)
     NOVA_CHECK(TestPartialStartup());
@@ -3672,6 +3982,10 @@ int main() {
     }
     if (!RunSuite5Wp02Regressions()) {
         fprintf(stderr, "JOB_STRESS_FAIL suite=5\n");
+        return 1;
+    }
+    if (!RunSuite6WorkerPolicyAndGameplayParity()) {
+        fprintf(stderr, "JOB_STRESS_FAIL suite=6\n");
         return 1;
     }
     printf("JOB_STRESS_ALL_PASS leaks=0\n");

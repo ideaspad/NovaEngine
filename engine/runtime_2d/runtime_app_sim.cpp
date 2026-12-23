@@ -1,9 +1,249 @@
 #include "runtime_app_internal.hpp"
 #include "runtime_transform.hpp"
 
+#if !defined(__EMSCRIPTEN__) && (!defined(NOVA_SINGLE_THREADED) || !NOVA_SINGLE_THREADED)
+#include <mutex>
+#define NOVA_RUNTIME2D_JOB_REGISTRY_LOCK 1
+#else
+#define NOVA_RUNTIME2D_JOB_REGISTRY_LOCK 0
+#endif
+
 namespace nova::runtime2d {
 
 using namespace internal;
+
+namespace internal {
+
+struct RuntimeJobPipelineState {
+    int32_t configuredPolicy = 0;
+    uint32_t transformJobGrain = 64u;
+    uint64_t staleTicketsRejected = 0u;
+    uint64_t transformPassesCommitted = 0u;
+    uint64_t visibilityPassesCommitted = 0u;
+    uint64_t lastTransformHash = 0u;
+    uint64_t visualTransformHash = 0u;
+
+    // Candidate ticket identity verified before atomic commit in PublishCandidateVisibilityForActiveWorld().
+    uint64_t candidateSessionId = 0u;
+    WorldKey candidateTargetWorldKey = 0u;
+    uint64_t candidateExpectedWorldVersion = 0u;
+    uint64_t candidateTransformHash = 0u;
+    bool candidateTransformsValid = false;
+
+    struct FrozenTransformInput {
+        uint64_t entityHandle = 0u;
+        Transform2D world = Transform2D::Identity();
+        Transform2D prevWorld = Transform2D::Identity();
+        float width = 0.0f;
+        float height = 0.0f;
+        float pivotX = 0.5f;
+        float pivotY = 0.5f;
+        float alpha = 1.0f;
+        bool active = false;
+        bool hasPrev = false;
+        bool hasSprite = false;
+        bool interpolate = false;
+    };
+
+    Array<FrozenTransformInput> frozenTransformInputs;
+    Array<ActorTransformCandidate> candidateTransforms;
+    Array<ActorTransformCandidate> committedTransforms;
+    Array<ActorTransformCandidate> visualTransforms;
+
+    explicit RuntimeJobPipelineState(AllocatorContext alloc) noexcept
+        : frozenTransformInputs(alloc),
+          candidateTransforms(alloc),
+          committedTransforms(alloc),
+          visualTransforms(alloc) {}
+};
+
+namespace {
+
+constexpr size_t kMaxJobPipelineEntries = 256u;
+
+struct JobPipelineRegistrySlot {
+    const Runtime2DAppImpl* owner = nullptr;
+    RuntimeJobPipelineState* state = nullptr;
+};
+
+JobPipelineRegistrySlot gJobPipelineSlots[kMaxJobPipelineEntries]{};
+#if NOVA_RUNTIME2D_JOB_REGISTRY_LOCK
+std::mutex gJobPipelineRegistryMutex;
+#endif
+
+[[nodiscard]] RuntimeJobPipelineState* LookupRuntimeJobPipelineState(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+#if NOVA_RUNTIME2D_JOB_REGISTRY_LOCK
+    std::lock_guard<std::mutex> guard(gJobPipelineRegistryMutex);
+#endif
+    for (size_t i = 0u; i < kMaxJobPipelineEntries; ++i) {
+        if (gJobPipelineSlots[i].owner == owner) {
+            return gJobPipelineSlots[i].state;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool RegisterRuntimeJobPipelineState(const Runtime2DAppImpl* owner,
+                                                   RuntimeJobPipelineState* state) noexcept {
+#if NOVA_RUNTIME2D_JOB_REGISTRY_LOCK
+    std::lock_guard<std::mutex> guard(gJobPipelineRegistryMutex);
+#endif
+    for (size_t i = 0u; i < kMaxJobPipelineEntries; ++i) {
+        if (gJobPipelineSlots[i].owner == owner) {
+            gJobPipelineSlots[i].state = state;
+            return true;
+        }
+    }
+    for (size_t i = 0u; i < kMaxJobPipelineEntries; ++i) {
+        if (gJobPipelineSlots[i].owner == nullptr) {
+            gJobPipelineSlots[i].owner = owner;
+            gJobPipelineSlots[i].state = state;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] RuntimeJobPipelineState* UnregisterRuntimeJobPipelineState(const Runtime2DAppImpl* owner) noexcept {
+    if (owner == nullptr) {
+        return nullptr;
+    }
+#if NOVA_RUNTIME2D_JOB_REGISTRY_LOCK
+    std::lock_guard<std::mutex> guard(gJobPipelineRegistryMutex);
+#endif
+    for (size_t i = 0u; i < kMaxJobPipelineEntries; ++i) {
+        if (gJobPipelineSlots[i].owner == owner) {
+            RuntimeJobPipelineState* st = gJobPipelineSlots[i].state;
+            gJobPipelineSlots[i].owner = nullptr;
+            gJobPipelineSlots[i].state = nullptr;
+            return st;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] uint64_t ComputeTransformCandidatesHash(Span<const ActorTransformCandidate> candidates) noexcept {
+    if (candidates.IsEmpty()) {
+        return 0u;
+    }
+    HashBuilder h;
+    h.U32(static_cast<uint32_t>(candidates.Size()));
+    for (size_t i = 0u; i < candidates.Size(); ++i) {
+        const ActorTransformCandidate& c = candidates[i];
+        h.U64(c.entityHandle);
+        h.U32(c.actorIndex);
+        h.U8(c.active ? 1u : 0u);
+        if (c.active) {
+            h.F32(c.resolvedWorld.m00);
+            h.F32(c.resolvedWorld.m01);
+            h.F32(c.resolvedWorld.m02);
+            h.F32(c.resolvedWorld.m10);
+            h.F32(c.resolvedWorld.m11);
+            h.F32(c.resolvedWorld.m12);
+            h.F32(c.worldBounds.position.x);
+            h.F32(c.worldBounds.position.y);
+            h.F32(c.worldBounds.size.x);
+            h.F32(c.worldBounds.size.y);
+            h.U32(c.boundsHash);
+        }
+    }
+    return h.Finish();
+}
+
+} // namespace
+
+void DestroyRuntimeJobPipelineState(Runtime2DAppImpl& impl) noexcept {
+    RuntimeJobPipelineState* state = UnregisterRuntimeJobPipelineState(&impl);
+    if (state != nullptr) {
+        state->~RuntimeJobPipelineState();
+        (void)impl.jobsAllocator.DeallocateRaw(state, sizeof(RuntimeJobPipelineState),
+                                               alignof(RuntimeJobPipelineState));
+    }
+}
+
+Result<void> CreateRuntimeJobPipelineState(Runtime2DAppImpl& impl, int32_t configuredPolicy, uint32_t visibilityGrain,
+                                           uint32_t transformGrain, uint32_t entityCapacity) noexcept {
+    DestroyRuntimeJobPipelineState(impl);
+    void* mem = impl.jobsAllocator.AllocateRaw(sizeof(RuntimeJobPipelineState), alignof(RuntimeJobPipelineState));
+    if (mem == nullptr) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "job pipeline state alloc failed", 8u));
+    }
+    auto* state = new (mem) RuntimeJobPipelineState(impl.jobsAllocator);
+    state->configuredPolicy = configuredPolicy;
+    state->transformJobGrain = transformGrain > 0u ? transformGrain : 64u;
+    impl.visibilityJobGrain = visibilityGrain > 0u ? visibilityGrain : 64u;
+    if (!state->frozenTransformInputs.Reserve(entityCapacity) || !state->candidateTransforms.Reserve(entityCapacity) ||
+        !state->committedTransforms.Reserve(entityCapacity) || !state->visualTransforms.Reserve(entityCapacity)) {
+        state->~RuntimeJobPipelineState();
+        (void)impl.jobsAllocator.DeallocateRaw(state, sizeof(RuntimeJobPipelineState),
+                                               alignof(RuntimeJobPipelineState));
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "job transform buffer reserve failed", 8u));
+    }
+    if (!RegisterRuntimeJobPipelineState(&impl, state)) {
+        state->~RuntimeJobPipelineState();
+        (void)impl.jobsAllocator.DeallocateRaw(state, sizeof(RuntimeJobPipelineState),
+                                               alignof(RuntimeJobPipelineState));
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfCapacity, "job pipeline registry full", 8u));
+    }
+    return Result<void>::Success();
+}
+
+void UpdateRuntimeJobPipelineConfig(Runtime2DAppImpl& impl, int32_t configuredPolicy, uint32_t visibilityGrain,
+                                    uint32_t transformGrain) noexcept {
+    if (visibilityGrain > 0u) {
+        impl.visibilityJobGrain = visibilityGrain;
+    }
+    if (RuntimeJobPipelineState* state = LookupRuntimeJobPipelineState(&impl)) {
+        state->configuredPolicy = configuredPolicy;
+        if (transformGrain > 0u) {
+            state->transformJobGrain = transformGrain;
+        }
+    }
+}
+
+RuntimeJobDiagnostics BuildRuntimeJobDiagnostics(const Runtime2DAppImpl& impl) noexcept {
+    RuntimeJobDiagnostics out{};
+    out.hardwareConcurrency = jobs::HardwareConcurrency();
+    out.visibilityChunkSize = impl.visibilityJobGrain > 0u ? impl.visibilityJobGrain : 64u;
+    out.lastVisibilityHash = impl.lastVisibilityHash;
+    if (impl.kernel) {
+        const jobs::JobSystem& js = impl.kernel->Jobs();
+        const jobs::CumulativeMetrics tot = js.TotalMetrics();
+        out.activeWorkerCount = static_cast<uint32_t>(js.Workers());
+        out.claimed = tot.claimed;
+        out.returned = tot.returned;
+        out.stolen = tot.stolen;
+        out.queuePeak = tot.queuePeak;
+        out.waves = tot.waves;
+        out.sleeps = tot.sleeps;
+        out.wakes = tot.wakes;
+        out.emptyWakes = tot.emptyWakes;
+    }
+    if (const RuntimeJobPipelineState* state = LookupRuntimeJobPipelineState(&impl)) {
+        out.configuredPolicy = state->configuredPolicy;
+        out.transformChunkSize = state->transformJobGrain;
+        out.staleTicketsRejected = state->staleTicketsRejected;
+        out.transformPassesCommitted = state->transformPassesCommitted;
+        out.visibilityPassesCommitted = state->visibilityPassesCommitted;
+        out.lastTransformHash = state->lastTransformHash;
+    }
+    return out;
+}
+
+void InvalidateRuntimeJobCandidates(Runtime2DAppImpl& impl) noexcept {
+    if (RuntimeJobPipelineState* state = LookupRuntimeJobPipelineState(&impl)) {
+        state->candidateTransformsValid = false;
+        state->candidateSessionId = 0u;
+        state->candidateTargetWorldKey = 0u;
+        state->candidateExpectedWorldVersion = 0u;
+        state->candidateTransformHash = 0u;
+    }
+}
+
+} // namespace internal
 
 namespace {
 
@@ -120,7 +360,8 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteDeterministicJobBatch(uint32_t itemCou
     return Result<uint64_t>::Success(acc);
 }
 
-// Single merged visibility pass using jobs::ParallelForRange (zero Fact heap sort, zero 64-actor cap!).
+// End-to-end two-stage parallel transform/bounds + visibility/culling pass using jobs::ParallelForRange
+// (zero Fact heap sort, configurable chunk sizes, verified world session + WorldKey + generation ticket).
 Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene,
                                                          const camera::Camera2DSystem& sourceCamera,
                                                          camera::CameraSample sample, uint64_t simTick,
@@ -131,74 +372,99 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene
     if (!jobs::JobSystem::CanWait() || (kernel && kernel->Jobs().Busy())) {
         return MakeRuntimeError(ErrorCode::InvalidState, "visibility pass cannot wait", 11u);
     }
+    RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(this);
+    if (aux == nullptr) {
+        return MakeRuntimeError(ErrorCode::InvalidState, "job pipeline state uninitialized", 11u);
+    }
+
+    const bool isFixedPass = (sample == camera::CameraSample::FixedTick);
+    const bool useInterpolation =
+        (sample == camera::CameraSample::InterpolatedVisual) && (lastClockState.interpolationAlpha < 1.0f);
+    const float interpAlpha = lastClockState.interpolationAlpha;
+
+    // 0. Freeze raw read-only entity snapshot (NO transform/bounds math on main thread!).
     const auto& pool = scene.Entities();
     const uint32_t cap = pool.Capacity();
-    frozenVisibilityActors.Clear();
+    aux->frozenTransformInputs.Clear();
     for (uint32_t slot = 0u; slot < cap; ++slot) {
         const EntityHandle h = pool.At(slot);
         if (!h.IsValid() || !pool.IsAlive(h)) {
             continue;
         }
-        VisibilityInput vi{};
+        RuntimeJobPipelineState::FrozenTransformInput fi{};
+        fi.entityHandle = h.raw;
         const MetaComponent* mc = scene.GetMeta(h);
-        vi.active = (mc == nullptr) || mc->active;
-        if (vi.active) {
+        fi.active = (mc == nullptr) || mc->active;
+        if (fi.active) {
             const auto* node = scene.Tree().Get(h);
             if (node == nullptr) {
                 return Result<uint64_t>::Failure(
                     MakeRuntimeError(ErrorCode::InvalidHandle, "entity missing from refreshed hierarchy", slot));
             }
-            vi.world = node->worldMatrix;
-            // Freeze exactly the transform used for extraction. A sprite crossing
-            // the edge of the viewport can still be visible between fixed ticks.
-            if (sample == camera::CameraSample::InterpolatedVisual && lastClockState.interpolationAlpha < 1.0f) {
+            fi.world = node->worldMatrix;
+            fi.interpolate = useInterpolation;
+            fi.alpha = interpAlpha;
+            if (useInterpolation) {
                 const PrevTransform2DComponent* prev = scene.GetPrevTransform2D(h);
                 if (prev != nullptr && prev->valid) {
-                    vi.world = InterpolateSpriteTransform(prev->worldMatrix, node->worldMatrix,
-                                                          lastClockState.interpolationAlpha);
+                    fi.prevWorld = prev->worldMatrix;
+                    fi.hasPrev = true;
                 }
             }
             const Sprite2DComponent* sp = scene.GetSprite2D(h);
             const EntityPropsComponent* pr = scene.GetEntityProps(h);
-            vi.width = sp != nullptr ? sp->size.x : (pr != nullptr ? pr->width : 24.0f);
-            vi.height = sp != nullptr ? sp->size.y : (pr != nullptr ? pr->height : 24.0f);
+            fi.width = sp != nullptr ? sp->size.x : (pr != nullptr ? pr->width : 24.0f);
+            fi.height = sp != nullptr ? sp->size.y : (pr != nullptr ? pr->height : 24.0f);
             if (sp != nullptr) {
-                // DrawImage rotates around its center. Convert the authored pivot
-                // to that center before both visibility and sprite submission.
-                const float dx = (0.5f - sp->pivot.x) * vi.width;
-                const float dy = (0.5f - sp->pivot.y) * vi.height;
-                vi.world.m02 += vi.world.m00 * dx + vi.world.m01 * dy;
-                vi.world.m12 += vi.world.m10 * dx + vi.world.m11 * dy;
+                fi.hasSprite = true;
+                fi.pivotX = sp->pivot.x;
+                fi.pivotY = sp->pivot.y;
             }
         }
-        if (!frozenVisibilityActors.TryPushBack(vi)) {
-            return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "visibility input OOM", slot));
+        if (!aux->frozenTransformInputs.TryPushBack(fi)) {
+            return Result<uint64_t>::Failure(
+                MakeRuntimeError(ErrorCode::OutOfMemory, "transform input OOM", slot));
         }
     }
 
-    const uint32_t n = static_cast<uint32_t>(frozenVisibilityActors.Size());
-    outStats.tag = sample == camera::CameraSample::FixedTick ? VisibilityPassTag::FixedStepGameplay
-                                                             : VisibilityPassTag::VisualInterpolated;
+    const uint32_t n = static_cast<uint32_t>(aux->frozenTransformInputs.Size());
+    outStats.tag = isFixedPass ? VisibilityPassTag::FixedStepGameplay : VisibilityPassTag::VisualInterpolated;
     outStats.worldKey = scene.Key();
     outStats.simTick = simTick;
-    outStats.passSeq = sample == camera::CameraSample::FixedTick ? nextFixedVisSeq + 1u : ++nextVisualVisSeq;
+    outStats.passSeq = isFixedPass ? nextFixedVisSeq + 1u : ++nextVisualVisSeq;
     outStats.actorCount = n;
 
+    Array<ActorTransformCandidate>& targetTransforms = isFixedPass ? aux->candidateTransforms : aux->visualTransforms;
+    frozenVisibilityActors.Clear();
     outResults.Clear();
+    targetTransforms.Clear();
+
     if (!kernel || !worldManager || activeWorldKey == 0u || n == 0u) {
         outCount = 0u;
         outHash = 0u;
         outStats.visibleCount = 0u;
         outStats.culledCount = 0u;
         outStats.visibilityHash = 0u;
+        if (isFixedPass) {
+            aux->candidateSessionId = runtimeSessionId;
+            aux->candidateTargetWorldKey = scene.Key();
+            aux->candidateExpectedWorldVersion =
+                (scene.Key() == activeWorldKey) ? worldDataVersion : (worldDataVersion + 1u);
+            aux->candidateTransformHash = 0u;
+            aux->candidateTransformsValid = true;
+        } else {
+            aux->visualTransformHash = 0u;
+        }
         return Result<uint64_t>::Success(0u);
     }
 
-    if (!outResults.Reserve(n)) {
+    if (!frozenVisibilityActors.Reserve(n) || !outResults.Reserve(n) || !targetTransforms.Reserve(n)) {
         return Result<uint64_t>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "visibility result OOM", 11u));
     }
     for (uint32_t i = 0u; i < n; ++i) {
+        (void)frozenVisibilityActors.TryPushBack(VisibilityInput{});
         (void)outResults.TryPushBack(ActorVisibilityResult{});
+        (void)targetTransforms.TryPushBack(ActorTransformCandidate{});
     }
 
     render::ViewBounds2D viewBounds{};
@@ -227,21 +493,98 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene
     }
     const WorldTicket worldTicket = wtRes.Value();
 
+    // Pass 1: Parallel Transform & Bounds Candidate Computation (JobSystem::ParallelForRange).
+    // Each worker owns a disjoint slice [chunk.start, chunk.start + chunk.count) and writes both
+    // ActorTransformCandidate and frozenVisibilityActors (directly consumed by StageExtractImpl).
+    struct TransformRangeCtx {
+        const RuntimeJobPipelineState::FrozenTransformInput* inputs = nullptr;
+        ActorTransformCandidate* candidates = nullptr;
+        VisibilityInput* visInputs = nullptr;
+    } tctx{aux->frozenTransformInputs.Data(), targetTransforms.Data(), frozenVisibilityActors.Data()};
+
+    auto transformRangeWork = [](void* raw, jobs::Chunk chunk) -> Result<void> {
+        const unsigned start = chunk.start;
+        const unsigned end = start + chunk.count;
+        auto* tc = static_cast<TransformRangeCtx*>(raw);
+        for (unsigned idx = start; idx < end; ++idx) {
+            const RuntimeJobPipelineState::FrozenTransformInput& in = tc->inputs[idx];
+            ActorTransformCandidate cand{};
+            cand.entityHandle = in.entityHandle;
+            cand.actorIndex = idx;
+            cand.active = in.active;
+            VisibilityInput vi{};
+            vi.active = in.active;
+            if (in.active) {
+                Transform2D resolved = in.world;
+                if (in.interpolate && in.hasPrev && in.alpha < 1.0f) {
+                    resolved = InterpolateSpriteTransform(in.prevWorld, in.world, in.alpha);
+                }
+                if (in.hasSprite) {
+                    // DrawImage rotates around its center. Convert the authored pivot
+                    // to that center before both visibility and sprite submission.
+                    const float dx = (0.5f - in.pivotX) * in.width;
+                    const float dy = (0.5f - in.pivotY) * in.height;
+                    resolved.m02 += resolved.m00 * dx + resolved.m01 * dy;
+                    resolved.m12 += resolved.m10 * dx + resolved.m11 * dy;
+                }
+                const Rect2 localRect(Vec2(-0.5f * in.width, -0.5f * in.height), Vec2(in.width, in.height));
+                cand.resolvedWorld = resolved;
+                cand.worldBounds = render::ComputeTransformedRectBounds2D(resolved, localRect);
+                cand.width = in.width;
+                cand.height = in.height;
+                const uint32_t b0 = FloatToCanonicalBits(cand.worldBounds.position.x);
+                const uint32_t b1 = FloatToCanonicalBits(cand.worldBounds.position.y);
+                const uint32_t b2 = FloatToCanonicalBits(cand.worldBounds.size.x);
+                const uint32_t b3 = FloatToCanonicalBits(cand.worldBounds.size.y);
+                cand.boundsHash =
+                    (b0 ^ (b1 * 2654435761u) ^ (b2 * 2246822519u) ^ (b3 * 3266489917u)) & 0x7FFFFFFFu;
+                vi.world = resolved;
+                vi.width = in.width;
+                vi.height = in.height;
+            }
+            tc->candidates[idx] = cand;
+            tc->visInputs[idx] = vi;
+        }
+        return Result<void>::Success();
+    };
+
+    const uint32_t effTransformGrain = aux->transformJobGrain > 0u ? aux->transformJobGrain : 64u;
+    const uint32_t effVisGrain = visibilityJobGrain > 0u ? visibilityJobGrain : 64u;
+    const uint64_t tStartNs = SampleMonotonicNs();
+    const jobs::Identity transformTicket{worldTicket.session, worldTicket.world, ++jobRequestSeq, worldTicket.version};
+    Result<void> r1 = jobs::ParallelForRange(kernel->Jobs(), transformTicket, n, transformRangeWork, &tctx,
+                                             effTransformGrain);
+    if (r1.IsErr()) {
+        if (invokeTestHook) {
+            const uint64_t tFailNs = SampleMonotonicNs();
+            lastStepJobWaitNs = tFailNs >= tStartNs ? (tFailNs - tStartNs) : 0u;
+        }
+        (void)worldManager->CancelWorldTicket(worldTicket);
+        if (isFixedPass) {
+            InvalidateRuntimeJobCandidates(*this);
+        }
+        return r1.GetError();
+    }
+    const jobs::Metrics m1 = kernel->Jobs().Last();
+    jobsDispatched += m1.claimed;
+    jobsCompleted += m1.returned;
+
+    // Pass 2: Parallel Visibility / Culling consuming Pass 1 ActorTransformCandidate outputs.
     struct VisRangeCtx {
-        const VisibilityInput* actors = nullptr;
+        const ActorTransformCandidate* candidates = nullptr;
         ActorVisibilityResult* results = nullptr;
         render::ViewBounds2D view{};
         bool hasView = false;
         uint64_t tick = 0u;
         void* hookCtx = nullptr;
         Result<void> (*hookFn)(void*, uint64_t, uint32_t) noexcept = nullptr;
-    } ctx{frozenVisibilityActors.Data(),
-          outResults.Data(),
-          viewBounds,
-          hasViewBounds,
-          simTick,
-          invokeTestHook ? visibilityJobHookContext : nullptr,
-          invokeTestHook ? visibilityJobHook : nullptr};
+    } vctx{targetTransforms.Data(),
+           outResults.Data(),
+           viewBounds,
+           hasViewBounds,
+           simTick,
+           invokeTestHook ? visibilityJobHookContext : nullptr,
+           invokeTestHook ? visibilityJobHook : nullptr};
 
     auto rangeWork = [](void* raw, jobs::Chunk chunk) -> Result<void> {
         const unsigned start = chunk.start;
@@ -254,19 +597,14 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene
                     return hr;
                 }
             }
-            const VisibilityInput& a = vc->actors[idx];
+            const ActorTransformCandidate& cand = vc->candidates[idx];
             ActorVisibilityResult res{};
             res.actorIndex = idx;
-            res.active = a.active;
-            if (a.active) {
-                const Rect2 localRect(Vec2(-0.5f * a.width, -0.5f * a.height), Vec2(a.width, a.height));
-                res.worldBounds = render::ComputeTransformedRectBounds2D(a.world, localRect);
+            res.active = cand.active;
+            if (cand.active) {
+                res.worldBounds = cand.worldBounds;
                 res.visible = !vc->hasView || render::IsBoundsVisible2D(res.worldBounds, vc->view);
-                const uint32_t b0 = FloatToCanonicalBits(res.worldBounds.position.x);
-                const uint32_t b1 = FloatToCanonicalBits(res.worldBounds.position.y);
-                const uint32_t b2 = FloatToCanonicalBits(res.worldBounds.size.x);
-                const uint32_t b3 = FloatToCanonicalBits(res.worldBounds.size.y);
-                res.boundsHash = (b0 ^ (b1 * 2654435761u) ^ (b2 * 2246822519u) ^ (b3 * 3266489917u)) & 0x7FFFFFFFu;
+                res.boundsHash = cand.boundsHash;
             } else {
                 res.visible = false;
                 res.boundsHash = 0u;
@@ -276,26 +614,53 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene
         return Result<void>::Success();
     };
 
-    const uint32_t effGrain = visibilityJobGrain > 0u ? visibilityJobGrain : 64u;
-    const uint64_t tStartNs = SampleMonotonicNs();
-    const jobs::Identity ticket{worldTicket.session, worldTicket.world, ++jobRequestSeq, worldTicket.version};
-    Result<void> r = jobs::ParallelForRange(kernel->Jobs(), ticket, n, rangeWork, &ctx, effGrain);
+    const jobs::Identity visTicket{worldTicket.session, worldTicket.world, ++jobRequestSeq, worldTicket.version};
+    Result<void> r2 = jobs::ParallelForRange(kernel->Jobs(), visTicket, n, rangeWork, &vctx, effVisGrain);
     const uint64_t tEndNs = SampleMonotonicNs();
     if (invokeTestHook) {
         lastStepJobWaitNs = tEndNs >= tStartNs ? (tEndNs - tStartNs) : 0u;
     }
-    if (r.IsErr()) {
+    if (r2.IsErr()) {
         (void)worldManager->CancelWorldTicket(worldTicket);
-        return r.GetError();
+        if (isFixedPass) {
+            InvalidateRuntimeJobCandidates(*this);
+        }
+        return r2.GetError();
+    }
+    const jobs::Metrics m2 = kernel->Jobs().Last();
+    jobsDispatched += m2.claimed;
+    jobsCompleted += m2.returned;
+
+    // Verify world session + WorldKey + generation ticket before accepting parallel outputs.
+    if (worldTicket.session != runtimeSessionId || worldTicket.world != activeWorldKey ||
+        worldTicket.version != worldDataVersion) {
+        (void)worldManager->CancelWorldTicket(worldTicket);
+        ++aux->staleTicketsRejected;
+        if (isFixedPass) {
+            InvalidateRuntimeJobCandidates(*this);
+        }
+        outResults.Clear();
+        targetTransforms.Clear();
+        outCount = 0u;
+        outHash = 0u;
+        return MakeRuntimeError(ErrorCode::StaleLease, "world session/key/generation changed during parallel pass",
+                                11u);
     }
     Result<void> consumed = worldManager->ConsumeWorldTicket(worldTicket);
     if (consumed.IsErr()) {
+        ++aux->staleTicketsRejected;
+        if (isFixedPass) {
+            InvalidateRuntimeJobCandidates(*this);
+        }
+        outResults.Clear();
+        targetTransforms.Clear();
+        outCount = 0u;
+        outHash = 0u;
         return consumed.GetError();
     }
 
-    const jobs::Metrics m = kernel->Jobs().Last();
-    jobsDispatched += m.claimed;
-    jobsCompleted += m.returned;
+    const uint64_t transformHash =
+        ComputeTransformCandidatesHash(Span<const ActorTransformCandidate>(targetTransforms.Data(), n));
 
     uint64_t acc = UINT64_C(0xCBF29CE484222325);
     uint32_t visCnt = 0u;
@@ -317,12 +682,38 @@ Result<uint64_t> Runtime2DAppImpl::ExecuteVisibilityPass(const SceneWorld& scene
     outStats.visibleCount = visCnt;
     outStats.culledCount = cullCnt;
     outStats.visibilityHash = acc;
+    if (isFixedPass) {
+        aux->candidateSessionId = runtimeSessionId;
+        aux->candidateTargetWorldKey = scene.Key();
+        aux->candidateExpectedWorldVersion =
+            (scene.Key() == activeWorldKey) ? worldDataVersion : (worldDataVersion + 1u);
+        aux->candidateTransformHash = transformHash;
+        aux->candidateTransformsValid = true;
+    } else {
+        aux->visualTransformHash = transformHash;
+    }
     return Result<uint64_t>::Success(acc);
 }
 
 void Runtime2DAppImpl::PublishCandidateVisibilityForActiveWorld() noexcept {
     if (!candidateVisibilityValid) {
         return;
+    }
+    if (RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(this)) {
+        if (!aux->candidateTransformsValid || aux->candidateSessionId != runtimeSessionId ||
+            aux->candidateTargetWorldKey != activeWorldKey ||
+            aux->candidateExpectedWorldVersion != worldDataVersion) {
+            // Deterministically discard stale candidate results with zero late writes.
+            ++aux->staleTicketsRejected;
+            InvalidateRuntimeJobCandidates(*this);
+            candidateVisibilityValid = false;
+            return;
+        }
+        std::swap(aux->committedTransforms, aux->candidateTransforms);
+        aux->lastTransformHash = aux->candidateTransformHash;
+        ++aux->transformPassesCommitted;
+        ++aux->visibilityPassesCommitted;
+        InvalidateRuntimeJobCandidates(*this);
     }
     // Both buffers belong to the same jobs domain. Publishing cannot allocate or fail.
     std::swap(actorVisibility, candidateActorVisibility);
@@ -1238,6 +1629,7 @@ void Runtime2DAppImpl::CommitCandidateWorldTransitionNoFail(CandidateWorldTransi
 
 void Runtime2DAppImpl::AbortCandidateWorldTransition(CandidateWorldTransition& trans, Error primaryErr) noexcept {
     candidateVisibilityValid = false;
+    InvalidateRuntimeJobCandidates(*this);
     if (trans.pendingVfxGeneration != 0u) {
         CancelCandidateVfx(trans.pendingVfxGeneration);
     }
@@ -1587,6 +1979,7 @@ void Runtime2DAppImpl::OnFixedStepRollback(uint64_t /*committedTick*/, Stage /*f
     }
 
     candidateVisibilityValid = false;
+    InvalidateRuntimeJobCandidates(*this);
 
     if (stepVfxPrepared) {
         vfxSystem.DiscardPreparedStep();
@@ -1813,6 +2206,7 @@ void Runtime2DAppImpl::StageFirst(float dt) noexcept {
     stepLocaleChanged = false;
     stepWasRestart = false;
     candidateVisibilityValid = false;
+    InvalidateRuntimeJobCandidates(*this);
     lastStepStructureChanges = 0u;
     lastStepCandidateBytes = sizeof(WorldMetaState);
     lastStepJobWaitNs = 0u;
@@ -2260,6 +2654,44 @@ uint32_t Runtime2DApp::VisibilityJobGrain() const noexcept {
     return m_impl != nullptr ? m_impl->visibilityJobGrain : 0u;
 }
 
+void Runtime2DApp::SetTransformJobGrain(uint32_t grain) noexcept {
+    if (m_impl != nullptr && grain > 0u) {
+        if (RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl)) {
+            aux->transformJobGrain = grain;
+        }
+    }
+}
+
+uint32_t Runtime2DApp::TransformJobGrain() const noexcept {
+    if (m_impl == nullptr) {
+        return 0u;
+    }
+    const RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl);
+    return aux != nullptr ? aux->transformJobGrain : 64u;
+}
+
+Span<const ActorTransformCandidate> Runtime2DApp::LastActorTransformCandidates() const noexcept {
+    if (m_impl == nullptr) {
+        return Span<const ActorTransformCandidate>{};
+    }
+    const RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl);
+    if (aux == nullptr || aux->committedTransforms.IsEmpty()) {
+        return Span<const ActorTransformCandidate>{};
+    }
+    return aux->committedTransforms.AsSpan();
+}
+
+Span<const ActorTransformCandidate> Runtime2DApp::LastVisualActorTransformCandidates() const noexcept {
+    if (m_impl == nullptr) {
+        return Span<const ActorTransformCandidate>{};
+    }
+    const RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl);
+    if (aux == nullptr || aux->visualTransforms.IsEmpty()) {
+        return Span<const ActorTransformCandidate>{};
+    }
+    return aux->visualTransforms.AsSpan();
+}
+
 Result<RuntimeWorldTicket> Runtime2DApp::BeginWorldJobTicket() noexcept {
     if (!IsInitialized() || !m_impl->worldManager || m_impl->activeWorldKey == 0u) {
         return Result<RuntimeWorldTicket>::Failure(
@@ -2277,12 +2709,143 @@ Result<void> Runtime2DApp::CompleteWorldJobTicket(const RuntimeWorldTicket& tick
     if (!IsInitialized() || !m_impl->worldManager) {
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "WorldManager uninitialized", 42u));
     }
+    RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl);
     const WorldTicket wt{ticket.session, ticket.worldKey, ticket.request, ticket.version};
-    if (ticket.worldKey == m_impl->activeWorldKey && ticket.version != m_impl->worldDataVersion) {
+    if (!ticket.IsValid()) {
+        if (aux != nullptr) {
+            ++aux->staleTicketsRejected;
+        }
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid world job ticket", 42u));
+    }
+    if (ticket.session != m_impl->runtimeSessionId) {
+        if (aux != nullptr) {
+            ++aux->staleTicketsRejected;
+        }
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::CrossContext, "world ticket session mismatch", 42u));
+    }
+    if (ticket.worldKey != m_impl->activeWorldKey) {
+        if (aux != nullptr) {
+            ++aux->staleTicketsRejected;
+        }
+        (void)m_impl->worldManager->CancelWorldTicket(wt);
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "world ticket worldKey expired", 42u));
+    }
+    if (ticket.version != m_impl->worldDataVersion) {
+        if (aux != nullptr) {
+            ++aux->staleTicketsRejected;
+        }
         (void)m_impl->worldManager->CancelWorldTicket(wt);
         return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "world ticket version expired", 42u));
     }
-    return m_impl->worldManager->ConsumeWorldTicket(wt);
+    Result<void> consumed = m_impl->worldManager->ConsumeWorldTicket(wt);
+    if (consumed.IsErr() && aux != nullptr) {
+        ++aux->staleTicketsRejected;
+    }
+    return consumed;
+}
+
+Result<void> Runtime2DApp::CommitWorldJobResults(const RuntimeWorldTicket& ticket,
+                                                 Span<const ActorTransformCandidate> transforms,
+                                                 Span<const ActorVisibilityResult> visibility) noexcept {
+    if (!IsInitialized() || !m_impl->worldManager || !m_impl->kernel) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidState, "Runtime2DApp not initialized", 43u));
+    }
+    if (!jobs::JobSystem::CanWait() || m_impl->stepActive || m_impl->worldQuarantined ||
+        m_impl->kernel->Jobs().Busy()) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "cannot commit world job results in current state", 43u));
+    }
+    RuntimeJobPipelineState* aux = LookupRuntimeJobPipelineState(m_impl);
+    if (aux == nullptr) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidState, "job pipeline state uninitialized", 43u));
+    }
+    const WorldTicket wt{ticket.session, ticket.worldKey, ticket.request, ticket.version};
+    if (!ticket.IsValid()) {
+        ++aux->staleTicketsRejected;
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::InvalidArgument, "invalid world job ticket", 43u));
+    }
+    if (ticket.session != m_impl->runtimeSessionId) {
+        ++aux->staleTicketsRejected;
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::CrossContext, "world ticket session mismatch", 43u));
+    }
+    if (ticket.worldKey != m_impl->activeWorldKey) {
+        ++aux->staleTicketsRejected;
+        (void)m_impl->worldManager->CancelWorldTicket(wt);
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "stale worldKey in commit ticket", 43u));
+    }
+    if (ticket.version != m_impl->worldDataVersion) {
+        ++aux->staleTicketsRejected;
+        (void)m_impl->worldManager->CancelWorldTicket(wt);
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::StaleLease, "stale version in commit ticket", 43u));
+    }
+    Result<void> validated = m_impl->worldManager->ValidateWorldTicket(wt);
+    if (validated.IsErr()) {
+        ++aux->staleTicketsRejected;
+        return validated;
+    }
+    if (transforms.Size() != visibility.Size() ||
+        (!transforms.IsEmpty() && (transforms.Data() == nullptr || visibility.Data() == nullptr))) {
+        return Result<void>::Failure(
+            MakeRuntimeError(ErrorCode::InvalidArgument, "mismatched transform/visibility result spans", 43u));
+    }
+    const uint32_t n = static_cast<uint32_t>(transforms.Size());
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (transforms[i].actorIndex != i || visibility[i].actorIndex != i) {
+            return Result<void>::Failure(
+                MakeRuntimeError(ErrorCode::InvalidArgument, "non-canonical actorIndex in staged job results", 43u));
+        }
+    }
+    if (!aux->candidateTransforms.Reserve(n) || !m_impl->candidateActorVisibility.Reserve(n)) {
+        return Result<void>::Failure(MakeRuntimeError(ErrorCode::OutOfMemory, "job result commit reserve failed", 43u));
+    }
+    Result<void> consumed = m_impl->worldManager->ConsumeWorldTicket(wt);
+    if (consumed.IsErr()) {
+        ++aux->staleTicketsRejected;
+        return consumed;
+    }
+
+    aux->candidateTransforms.Clear();
+    m_impl->candidateActorVisibility.Clear();
+    uint64_t visHash = UINT64_C(0xCBF29CE484222325);
+    uint32_t visCnt = 0u;
+    uint32_t cullCnt = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        (void)aux->candidateTransforms.TryPushBack(transforms[i]);
+        (void)m_impl->candidateActorVisibility.TryPushBack(visibility[i]);
+        const uint32_t packed = (visibility[i].boundsHash << 1u) | (visibility[i].visible ? 1u : 0u);
+        visHash = Hash64(&packed, sizeof(packed), visHash);
+        if (visibility[i].active) {
+            if (visibility[i].visible) {
+                ++visCnt;
+            } else {
+                ++cullCnt;
+            }
+        }
+    }
+    if (n == 0u) {
+        visHash = 0u;
+    }
+    m_impl->candidateActorVisibilityCount = n;
+    m_impl->candidateVisibilityHash = visHash;
+    m_impl->candidateFixedVisibilityStats.tag = VisibilityPassTag::FixedStepGameplay;
+    m_impl->candidateFixedVisibilityStats.worldKey = m_impl->activeWorldKey;
+    m_impl->candidateFixedVisibilityStats.simTick = m_impl->meta.simTick;
+    m_impl->candidateFixedVisibilityStats.passSeq = m_impl->nextFixedVisSeq + 1u;
+    m_impl->candidateFixedVisibilityStats.actorCount = n;
+    m_impl->candidateFixedVisibilityStats.visibleCount = visCnt;
+    m_impl->candidateFixedVisibilityStats.culledCount = cullCnt;
+    m_impl->candidateFixedVisibilityStats.visibilityHash = visHash;
+    m_impl->candidateVisibilityValid = true;
+
+    aux->candidateSessionId = m_impl->runtimeSessionId;
+    aux->candidateTargetWorldKey = m_impl->activeWorldKey;
+    aux->candidateExpectedWorldVersion = m_impl->worldDataVersion;
+    aux->candidateTransformHash = ComputeTransformCandidatesHash(transforms);
+    aux->candidateTransformsValid = true;
+
+    m_impl->PublishCandidateVisibilityForActiveWorld();
+    return Result<void>::Success();
 }
 
 } // namespace nova::runtime2d

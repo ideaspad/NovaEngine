@@ -24,7 +24,6 @@
 
 namespace nova::jobs {
 namespace {
-constexpr unsigned kMaxWorkers = 8;
 thread_local const JobSystem* runningPool = nullptr;
 thread_local unsigned noWaitDepth = 0;
 Error Fail(ErrorCode code, StringView message) {
@@ -135,6 +134,51 @@ NoWaitScope::~NoWaitScope() {
 bool JobSystem::CanWait() noexcept {
     return !runningPool && !noWaitDepth;
 }
+bool IsValidWorkerPolicy(int32_t policy) noexcept {
+    return policy >= static_cast<int32_t>(WorkerPolicy::Auto) && policy <= static_cast<int32_t>(kMaxWorkers);
+}
+unsigned HardwareConcurrency() noexcept {
+#if NOVA_NATIVE_WORKERS
+    return std::thread::hardware_concurrency();
+#else
+    return 1u;
+#endif
+}
+unsigned ResolveWorkerCount(int32_t policy) noexcept {
+#if NOVA_NATIVE_WORKERS
+    if (!IsValidWorkerPolicy(policy) || policy == 0) {
+        return 0u;
+    }
+    const unsigned hardware = std::thread::hardware_concurrency();
+    const unsigned available = hardware > 1u ? hardware - 1u : 0u;
+    const unsigned cappedAvailable = available > kMaxWorkers ? kMaxWorkers : available;
+    if (policy == static_cast<int32_t>(WorkerPolicy::Auto)) {
+        return cappedAvailable;
+    }
+    const unsigned requested = static_cast<unsigned>(policy);
+    return requested < cappedAvailable ? requested : cappedAvailable;
+#else
+    (void)policy;
+    return 0u;
+#endif
+}
+CumulativeMetrics JobSystem::TotalMetrics() const noexcept {
+    CumulativeMetrics out = m_total;
+#if NOVA_NATIVE_WORKERS
+    if (m_started && m_pool) {
+        std::lock_guard<std::mutex> guard(m_pool->lock);
+        out = m_total;
+        out.sleeps = m_retiredSleeps + m_pool->sleeps;
+        out.wakes = m_retiredWakes + m_pool->wakes;
+        out.emptyWakes = m_retiredEmptyWakes + m_pool->emptyWakes;
+        return out;
+    }
+#endif
+    out.sleeps = m_retiredSleeps;
+    out.wakes = m_retiredWakes;
+    out.emptyWakes = m_retiredEmptyWakes;
+    return out;
+}
 Metrics JobSystem::Progress() const {
     if (!m_started) {
         return m_last;
@@ -166,6 +210,10 @@ Result<void> JobSystem::Start(AllocatorContext allocator, unsigned requested) {
     }
     m_current = {};
     m_last = {};
+    m_total = {};
+    m_retiredSleeps = 0;
+    m_retiredWakes = 0;
+    m_retiredEmptyWakes = 0;
     m_ready = 0;
     m_running = 0;
     m_remaining = 0;
@@ -194,6 +242,57 @@ Result<void> JobSystem::Start(AllocatorContext allocator, unsigned requested) {
     (void)requested;
 #endif
     m_started = true;
+    return {};
+}
+Result<void> JobSystem::Reconfigure(AllocatorContext allocator, int32_t policy) {
+    if (!m_started || !m_pool) {
+        return Fail(ErrorCode::InvalidState, "not started");
+    }
+    if (!CanWait()) {
+        return Fail(ErrorCode::InvalidState, "cannot reconfigure inside job callback or NoWaitScope");
+    }
+    if (!IsValidWorkerPolicy(policy)) {
+        return Fail(ErrorCode::InvalidArgument, "invalid worker thread policy");
+    }
+    if (!allocator.IsValid()) {
+        return Fail(ErrorCode::InvalidArgument, "invalid allocator");
+    }
+    {
+#if NOVA_NATIVE_WORKERS
+        std::lock_guard<std::mutex> guard(m_pool->lock);
+#endif
+        if (m_active || m_closed) {
+            return Fail(ErrorCode::InvalidState, "busy or closed");
+        }
+    }
+    Unique<Pool> newPool = MakeUnique<Pool>(allocator);
+    if (!newPool) {
+        return Fail(ErrorCode::OutOfMemory, "pool");
+    }
+    const unsigned targetWorkers = ResolveWorkerCount(policy);
+#if NOVA_NATIVE_WORKERS
+    m_pool->StopThreads(m_workers);
+    m_retiredSleeps += m_pool->sleeps;
+    m_retiredWakes += m_pool->wakes;
+    m_retiredEmptyWakes += m_pool->emptyWakes;
+#endif
+    m_pool = std::move(newPool);
+    m_workers = targetWorkers;
+    m_ready = 0;
+    m_running = 0;
+    m_remaining = 0;
+    m_cancel = false;
+    m_failed = false;
+    m_abortRequested.store(false, std::memory_order_release);
+#if NOVA_NATIVE_WORKERS
+    for (unsigned i = 0; i < m_workers; ++i) {
+        if (!m_pool->threads[i].Launch(*this, i)) {
+            m_pool->StopThreads(i);
+            m_workers = 0;
+            break;
+        }
+    }
+#endif
     return {};
 }
 JobSystem::~JobSystem() {
@@ -240,6 +339,9 @@ bool JobSystem::Stop() {
     (void)CancelAndDrain();
 #if NOVA_NATIVE_WORKERS
     m_pool->StopThreads(m_workers);
+    m_retiredSleeps += m_pool->sleeps;
+    m_retiredWakes += m_pool->wakes;
+    m_retiredEmptyWakes += m_pool->emptyWakes;
 #endif
     m_pool.Reset();
     m_started = false;
@@ -251,6 +353,9 @@ void JobSystem::Enqueue(unsigned node, unsigned owner) {
     m_pool->queues[owner].Push(node);
     if (++m_ready > m_current.peakReady) {
         m_current.peakReady = m_ready;
+    }
+    if (m_ready > m_total.queuePeak) {
+        m_total.queuePeak = m_ready;
     }
 }
 Result<void> JobSystem::Submit(const Plan& plan, Identity ticket, Work work, void* context, Release release) {
@@ -284,6 +389,8 @@ Result<void> JobSystem::SubmitPlan(const Plan& plan, Identity ticket, Work work,
         if (!continueRange) {
             m_current = {};
         }
+        ++m_current.waves;
+        ++m_total.waves;
         m_errors.Fill({});
         m_remaining = plan.count;
         for (unsigned i = 0; i < plan.count; ++i) {
@@ -327,8 +434,10 @@ unsigned JobSystem::Claim(unsigned worker) {
         --m_ready;
         ++m_running;
         ++m_current.claimed;
+        ++m_total.claimed;
         if (offset) {
             ++m_current.stolen;
+            ++m_total.stolen;
         }
         return queue.Pop(offset || !m_workers);
     }
@@ -360,6 +469,7 @@ unsigned JobSystem::Complete(unsigned node, unsigned worker) {
         m_current.completion[m_current.returned] = node;
     }
     ++m_current.returned;
+    ++m_total.returned;
     if (m_failed || m_cancel) {
         if (!m_running) {
             m_remaining = 0;
@@ -563,7 +673,12 @@ Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, 
         while (start < count) {
             const unsigned left = count - start;
             const unsigned len = left < grain ? left : grain;
+            if ((chunkIndex % kMaxNodes) == 0u) {
+                ++jobs.m_current.waves;
+                ++jobs.m_total.waves;
+            }
             ++jobs.m_current.claimed;
+            ++jobs.m_total.claimed;
 #if NOVA_NATIVE_WORKERS
             guard.unlock();
 #endif
@@ -575,6 +690,7 @@ Result<void> ParallelForRange(JobSystem& jobs, Identity ticket, unsigned count, 
                 jobs.m_current.completion[jobs.m_current.returned] = chunkIndex;
             }
             ++jobs.m_current.returned;
+            ++jobs.m_total.returned;
             // Match Wait(): Close revokes the ticket even if the claimed
             // callback reports a failure as it returns from cancellation.
             if (jobs.m_cancel) {
